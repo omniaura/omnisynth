@@ -148,14 +148,25 @@ export const Mutators = {
   },
 
   reverse(steps: Step[]): Step[] {
-    return [...steps].reverse();
+    const result = [...steps];
+    const unlocked = steps.map((step, index) => (step.lock ? -1 : index)).filter((index) => index >= 0);
+    const reversed = unlocked.map((index) => steps[index]).reverse();
+    unlocked.forEach((index, i) => {
+      result[index] = reversed[i];
+    });
+    return result;
   },
 
   rotate(steps: Step[], n = 1): Step[] {
-    const len = steps.length;
-    if (len === 0) return steps;
-    const shift = ((n % len) + len) % len;
-    return [...steps.slice(shift), ...steps.slice(0, shift)];
+    const result = [...steps];
+    const unlocked = steps.map((step, index) => (step.lock ? -1 : index)).filter((index) => index >= 0);
+    if (unlocked.length === 0) return result;
+    const shift = ((n % unlocked.length) + unlocked.length) % unlocked.length;
+    const values = unlocked.map((index) => steps[index]);
+    unlocked.forEach((index, i) => {
+      result[index] = values[(i + shift) % unlocked.length];
+    });
+    return result;
   },
 
   /** Bjorklund-style distribution of `hits` across `totalSteps`, optionally rotated. */

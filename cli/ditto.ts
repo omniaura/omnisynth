@@ -225,7 +225,7 @@ function run(bin: string, args: string[], timeoutMs = 60_000): Promise<{ code: n
   return new Promise((resolve) => {
     execFile(bin, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env: process.env }, (error, stdout, stderr) => {
       const code = error ? (typeof (error as NodeJS.ErrnoException & { code?: unknown }).code === "number" ? Number((error as { code?: number }).code) : 1) : 0;
-      resolve({ code, stdout: String(stdout), stderr: String(stderr || (error && !stdout ? error.message : "")) });
+      resolve({ code, stdout: String(stdout), stderr: String(stderr || (error ? error.message : "")) });
     });
   });
 }

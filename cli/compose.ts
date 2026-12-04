@@ -193,7 +193,7 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
           if (!payload.trim()) return "Error: empty code.";
           if (name === "check_strudel" || name === "check_song" || name === "submit") {
             report.checks++;
-            const checked = isStrudel ? await checkStrudel(payload, { host, seed: opts.seed, samples: banksFor(payload), cycles: 16 }) : await checkSongJson(payload, host!, opts.seed ?? 0);
+            const checked = isStrudel ? await checkStrudel(payload, { host, seed: opts.seed, meter: opts.meter, samples: banksFor(payload), cycles: 16 }) : await checkSongJson(payload, host!, opts.seed ?? 0);
             const errors = ("errors" in checked && Array.isArray(checked.errors) ? checked.errors : []) as string[];
             if (!checked.ok) {
               if (lastErrors === 0) report.repairs++;

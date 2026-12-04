@@ -36,7 +36,11 @@ function load(): SecretMap {
       if (!safeStorage.isEncryptionAvailable()) {
         throw new Error("safeStorage unavailable: stored secrets cannot be decrypted");
       }
-      out[k] = safeStorage.decryptString(Buffer.from(v.slice(4), "base64"));
+      try {
+        out[k] = safeStorage.decryptString(Buffer.from(v.slice(4), "base64"));
+      } catch {
+        // This entry cannot be recovered with the current keychain; allow the remaining store to load.
+      }
     } else if (v.startsWith("raw:")) {
       out[k] = v.slice(4);
     }

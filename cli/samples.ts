@@ -126,6 +126,17 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
       }
       else if (res.status === 429 || res.status >= 500) {
         lastError = new Error(`HTTP ${res.status} for ${url}`);
+        if (attempt < 2) {
+          const retryAfter = res.headers.get("retry-after");
+          const retryAfterSeconds = retryAfter === null ? NaN : Number(retryAfter);
+          const retryAfterDate = retryAfter === null || Number.isFinite(retryAfterSeconds) ? NaN : Date.parse(retryAfter);
+          const delayMs = Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0
+            ? retryAfterSeconds * 1000
+            : Number.isFinite(retryAfterDate) && retryAfterDate > Date.now()
+              ? retryAfterDate - Date.now()
+              : 500 * (attempt + 1);
+          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+        }
         continue;
       } else stats.failures.push(`${url} (HTTP ${res.status})`);
       return entry;

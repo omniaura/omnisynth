@@ -6,15 +6,9 @@
  *   node scripts/bridge-smoke.mjs            # expects OmniSynth running
  */
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { discoveryPath } from "../shared/bridge-discovery.ts";
 
-const file =
-  process.platform === "darwin"
-    ? join(homedir(), "Library", "Application Support", "OmniSynth", "bridge.json")
-    : process.platform === "win32"
-      ? join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), "OmniSynth", "bridge.json")
-      : join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "omnisynth", "bridge.json");
+const file = discoveryPath();
 const info = JSON.parse(readFileSync(file, "utf8"));
 const base = `http://127.0.0.1:${info.port}`;
 const auth = { Authorization: `Bearer ${info.token}`, "Content-Type": "application/json" };

@@ -360,11 +360,15 @@ export function parseModSource(input: unknown): ModSource {
   switch (raw.type) {
     case "lfo":
     case "random":
-      if (!isRate) throw new Error(`source "${raw.type}" requires a rate`);
+    case "steps": {
+      if (!isRate || (typeof raw.rate === "number" && (!Number.isFinite(raw.rate) || raw.rate <= 0))) throw new Error(`source "${raw.type}" requires a positive rate`);
+      if (typeof raw.rate === "string") {
+        const seconds = Tone.Time(raw.rate).toSeconds();
+        if (!Number.isFinite(seconds) || seconds <= 0) throw new Error(`source "${raw.type}" requires a valid positive rate`);
+      }
+      if (raw.type === "steps" && (!Array.isArray(raw.values) || !raw.values.every((value) => typeof value === "number"))) throw new Error('source "steps" requires numeric values');
       break;
-    case "steps":
-      if (!isRate || !Array.isArray(raw.values) || !raw.values.every((value) => typeof value === "number")) throw new Error('source "steps" requires a rate and numeric values');
-      break;
+    }
     case "follower":
       if (typeof raw.track !== "string") throw new Error('source "follower" requires a track id');
       break;

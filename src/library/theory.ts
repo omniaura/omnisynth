@@ -69,14 +69,14 @@ export function chordNotes(key: string, mode: string, numeral: string, octave = 
   let rootSemis = root + degreeInterval;
   if (p.flat) rootSemis -= 1;
   const third = p.quality === "major" ? 4 : 3;
-  const fifth = p.quality === "dim" ? 6 : 7;
+  const fifth = p.ext.startsWith("+") ? 8 : p.quality === "dim" ? 6 : 7;
   let semis = [0, third, fifth];
   const e = p.ext.toLowerCase();
   if (e.startsWith("sus2")) semis = [0, 2, 7];
   else if (e.startsWith("sus4")) semis = [0, 5, 7];
-  if (e.includes("maj7")) semis.push(11);
+  if (e.includes("maj7") || e.includes("maj9")) semis.push(11);
   else if (e.includes("7")) semis.push(10);
-  if (e.includes("9") || e.includes("add9")) semis.push(14);
+  if (e.includes("9")) semis.push(14);
   if (e.includes("6")) semis.push(9);
   return semis.map((s) => {
     const n = rootSemis + s;

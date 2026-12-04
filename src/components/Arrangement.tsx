@@ -13,11 +13,10 @@ export default function Arrangement() {
     [arr[i], arr[j]] = [arr[j], arr[i]];
     // setArrangement rewinds to the first section; reordering should keep the one playing.
     const current = engine.getCurrentSection()?.id;
-    const bar = engine.currentBar;
     engine.setArrangement(arr);
     if (current && arr.includes(current)) {
       engine.jumpToSection(current);
-      engine.currentBar = bar;
+    }
     }
   }
 

@@ -26,8 +26,10 @@ export interface DoctorReport {
 }
 
 function which(cmd: string): string | null {
-  const r = spawnSync("/usr/bin/env", ["which", cmd], { encoding: "utf8" });
-  return r.status === 0 ? r.stdout.trim() || null : null;
+  const bin = process.platform === "win32" ? "where" : "/usr/bin/env";
+  const args = process.platform === "win32" ? [cmd] : ["which", cmd];
+  const r = spawnSync(bin, args, { encoding: "utf8" });
+  return r.status === 0 ? r.stdout.trim().split(/\r?\n/)[0] || null : null;
 }
 
 export function doctorReport(version: string): DoctorReport {

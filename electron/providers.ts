@@ -94,17 +94,15 @@ function claudeCodeProvider(): ProviderInfo {
   const settingsEnv = (settings?.env as Record<string, string> | undefined) ?? {};
   const baseUrl = env.ANTHROPIC_BASE_URL || settingsEnv.ANTHROPIC_BASE_URL;
   const token = env.ANTHROPIC_AUTH_TOKEN || settingsEnv.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY;
-  const installed = which("claude");
-  if (!installed) {
-    return { id: "claude-code", label: "Claude Code", baseUrl: "", authenticated: false, note: "claude CLI not found" };
-  }
   if (!baseUrl || !token) {
     return {
       id: "claude-code",
       label: "Claude Code",
       baseUrl: "",
       authenticated: false,
-      note: "Claude Code is installed but not configured with an OpenAI-compatible gateway (ANTHROPIC_BASE_URL)",
+      note: installed
+        ? "Claude Code is installed but not configured with an OpenAI-compatible gateway (ANTHROPIC_BASE_URL)"
+        : "claude CLI not found",
     };
   }
   const url = baseUrl.replace(/\/+$/, "");
@@ -178,7 +176,7 @@ function dittoProvider(): ProviderInfo {
     return {
       id: "ditto",
       label: "Ditto Router (Claude Code key)",
-      baseUrl: DITTO_ROUTER_URL,
+      baseUrl: dittoRouterBaseUrl(),
       authenticated: true,
       source: "ANTHROPIC_AUTH_TOKEN",
       defaultModel: env.ANTHROPIC_MODEL,

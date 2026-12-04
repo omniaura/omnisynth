@@ -76,13 +76,25 @@ export function serve(headScript?: string): Promise<{ server: Server; origin: st
       return;
     }
     const file = resolve(PAGE_OUT, "." + (path === "/" ? "/index.html" : path));
-    if (!file.startsWith(PAGE_OUT + sep) || !existsSync(file) || statSync(file).isDirectory()) {
+    if (!file.startsWith(PAGE_OUT + sep)) {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
+    let body: Buffer | string;
+    try {
+      if (statSync(file).isDirectory()) {
+        res.statusCode = 404;
+        res.end();
+        return;
+      }
+      body = readFileSync(file);
+    } catch {
       res.statusCode = 404;
       res.end();
       return;
     }
     res.setHeader("Content-Type", MIME[extname(file)] ?? "application/octet-stream");
-    let body: Buffer | string = readFileSync(file);
     if (headScript && extname(file) === ".html") body = body.toString("utf8").replace(/<head>/i, () => `<head><script>${headScript}</script>`);
     res.end(body);
   });
@@ -179,7 +191,10 @@ export function installPlaywrightChromium(log: (m: string) => void = (m) => proc
   const pkg = playwrightPackageDir();
   if (!pkg) throw new Error("playwright-core is not installed next to the CLI; reinstall omnisynth");
   log(`downloading headless Chromium (~90 MB, one time) into the Playwright cache…`);
-  const r = spawnSync(process.execPath, [join(pkg, "cli.js"), "install", PLAYWRIGHT_BROWSER], { stdio: ["ignore", "inherit", "inherit"] });
+  const r = spawnSync(process.execPath, [join(pkg, "cli.js"), "install", PLAYWRIGHT_BROWSER], {
+    stdio: ["ignore", "inherit", "inherit"],
+    env: inElectronMain() ? { ...process.env, ELECTRON_RUN_AS_NODE: "1" } : process.env,
+  });
   if (r.status !== 0) throw new Error(`Chromium download failed (exit ${r.status ?? r.signal}); retry with: omnisynth setup`);
 }
 

@@ -60,7 +60,8 @@ const BARS = " ▁▂▃▄▅▆▇█";
 
 export function analyzePcm(channels: Float32Array[], sampleRate: number, opts: { file?: string; bitDepth?: number; windowSec?: number } = {}): AnalyzeReport {
   const frames = channels[0]?.length ?? 0;
-  const windowSec = opts.windowSec ?? 2;
+  const requestedWindowSec = opts.windowSec ?? 2;
+  const windowSec = Number.isFinite(requestedWindowSec) ? Math.max(0.01, requestedWindowSec) : 2;
   const win = Math.max(1, Math.round(windowSec * sampleRate));
   const energy: EnergyWindow[] = [];
   for (let start = 0; start < frames; start += win) {

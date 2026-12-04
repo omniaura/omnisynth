@@ -50,6 +50,8 @@ export function secondsPerBar(bpm: number, meter: [number, number]): number {
 export function songLength(song: SongFile, fallbackBars = 8): { seconds: number; bars: number; sections: Array<{ id: string; bars: number; meter: [number, number]; bpm: number; start: number; seconds: number }> } {
   const bpm = song.bpm ?? 120;
   const meter = song.timeSignature ?? [4, 4];
+  if (song.sections != null && !Array.isArray(song.sections)) throw new Error("song.sections must be an array");
+  if (song.arrangement != null && !Array.isArray(song.arrangement)) throw new Error("song.arrangement must be an array");
   const byId = new Map((song.sections ?? []).map((s) => [s.id, s]));
   const arrangement = song.arrangement ?? [];
   const unknown = arrangement.filter((id) => !byId.has(id));
@@ -444,7 +446,9 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
     if (s?.bpm !== undefined && s.bpm !== null && (typeof s.bpm !== "number" || s.bpm < 40 || s.bpm > 300)) errors.push(`${where}: bpm must be 40..300`);
     for (const key of Object.keys(s?.trackPatterns ?? {})) if (!ids.has(key)) warnings.push(`${where}: trackPatterns has unknown track "${key}"`);
   }
-  for (const id of song.arrangement ?? []) if (!sectionIds.has(id)) errors.push(`arrangement references unknown section "${id}"`);
+  const arrangementIds = Array.isArray(song.arrangement) ? song.arrangement : [];
+  if (song.arrangement != null && !Array.isArray(song.arrangement)) errors.push("arrangement must be an array");
+  for (const id of arrangementIds) if (!sectionIds.has(id)) errors.push(`arrangement references unknown section "${id}"`);
   if (sections.length && !(song.arrangement ?? []).length) warnings.push("sections exist but arrangement is empty; only the main patterns play");
   const length = errors.length ? { seconds: 0, bars: 0, sections: [] } : songLength(song);
   const meters = [...new Set([song.timeSignature, ...sections.map((s) => s.timeSignature)].filter(Boolean).map((t) => `${t![0]}/${t![1]}`))];

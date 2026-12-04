@@ -104,7 +104,7 @@ export function cellular(steps: Step[], rule = 90, seedMode: "pattern" | "random
  * Default rules grow a motif into a longer, self-similar line.
  */
 export function lsystem(key: string, scale: string, axiom = "0 2 4 .", rules: Record<string, string> = { "0": "0 2", "2": "4 .", "4": "2 0 +4", ".": ". 0" }, depth = 2, octave = 4, length = 32, duration = "8n"): Step[] {
-  let s = axiom.trim().split(/\s+/);
+  let s = axiom.trim().replace(/([+-])(?=\d)/g, "$1 ").split(/\s+/);
   for (let d = 0; d < depth; d++) s = s.flatMap((sym) => (rules[sym] ? rules[sym].trim().replace(/([+-])(?=\d)/g, "$1 ").split(/\s+/) : [sym]));
   const notes = scaleNotes(key, scale, octave - 1, octave + 2);
   const degrees = Math.floor(notes.length / 4);

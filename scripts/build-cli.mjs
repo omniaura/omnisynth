@@ -135,6 +135,10 @@ export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = 
   rmSync(dirname(stage), { recursive: true, force: true });
   cpSync(out, stage, { recursive: true });
   cpSync(realpathSync(join(ROOT, "node_modules", "playwright-core")), join(stage, "node_modules", "playwright-core"), { recursive: true, dereference: true });
+  writeFileSync(
+    join(stage, "THIRD_PARTY_NOTICES.txt"),
+    notices(new Map([...bundled, ["playwright-core", realpathSync(join(ROOT, "node_modules", "playwright-core"))]])),
+  );
   mkdirSync(join(ROOT, "release"), { recursive: true });
   const file = join(ROOT, "release", `${name}.tar.gz`);
   // Stable ordering and ownership so rebuilding the same commit gives the same contents.

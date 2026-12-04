@@ -29,9 +29,15 @@ function post(provider: Awaited<ReturnType<typeof resolveProvider>>, body: Recor
 }
 
 export async function chat(req: ChatRequest): Promise<ChatResponse> {
-  const provider = await resolveProvider(req.provider);
   const controller = new AbortController();
   if (req.requestId) inflight.set(req.requestId, controller);
+  let provider: Awaited<ReturnType<typeof resolveProvider>>;
+  try {
+    provider = await resolveProvider(req.provider);
+  } catch (error) {
+    if (req.requestId && inflight.get(req.requestId) === controller) inflight.delete(req.requestId);
+    throw error;
+  }
 
   const body: Record<string, unknown> = {
     model: req.model,

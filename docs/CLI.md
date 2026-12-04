@@ -151,11 +151,15 @@ Reads WAV directly and anything else through `ffmpeg` (first audio stream;
 (dBFS), integrated loudness (LUFS, BS.1770-4), RMS, clipped fraction,
 leading/trailing silence, tempo, key, brightness (spectral centroid), bass
 share and energy per window (RMS, peak and 0–1 relative energy, plus a
-sparkline). Exits 1 when the file is silent. To bound memory, analyze decodes at
-most one hour (`OMNISYNTH_ANALYZE_MAX_SECONDS`) and about 1.5 GiB of float audio;
-longer input is analyzed from the start and the report sets `truncatedAtSec`.
-The bound is on the decoded float32 size (a 16-bit WAV doubles in memory).
-Non-WAV input needs `ffprobe` as well as `ffmpeg`.
+sparkline). Exits 1 when the file is silent.
+
+WAVs in PCM or IEEE float (including WAVE_FORMAT_EXTENSIBLE) decode directly;
+everything else (A-law, µ-law, ADPCM, mp3, m4a, mp4, flac, …) goes through
+`ffmpeg`, resampled to 48 kHz stereo for analysis. To bound memory, analyze
+looks at most at the first hour (`OMNISYNTH_ANALYZE_MAX_SECONDS`) and about
+1.5 GiB of decoded float audio. `analyzedSeconds` and `truncated` in the report
+come from the samples actually decoded (ffmpeg is asked for one frame past the
+limit), never from container metadata.
 
 - **Tempo** (`bpm`, `bpmConfidence`, `bpmAlternative`): spectral-flux onsets,
   autocorrelation and a comb score over 1–4 beat periods with a tempo prior
@@ -176,8 +180,10 @@ omnisynth normalize <audio> --out out.wav [--lufs -14] [--ceiling -1] [--fade-in
 
 Normalizes an existing file (WAV, or anything ffmpeg reads) exactly as
 `render --normalize` does, writing WAV (24-bit by default). Pass the input path
-as `--out` to overwrite it. It never writes a prefix: input longer than fits in
-memory (the same bound as `analyze`) is refused with a hint to split it first.
+as `--out` to overwrite it. It never writes a prefix: it decodes the whole file
+at its own sample rate and refuses, with a hint to split it first, when the
+decoded float32 audio (frames × channels × 4 bytes, as actually produced) is
+over about 1.5 GiB.
 
 ### sounds
 

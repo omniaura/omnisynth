@@ -48,8 +48,12 @@ export interface AnalyzeReport {
   /** Leading/trailing silence below -60 dBFS, seconds. */
   leadingSilenceSec: number;
   trailingSilenceSec: number;
-  /** Set when the input was longer than analyze decodes (OMNISYNTH_ANALYZE_MAX_SECONDS, ~1.5 GiB of audio). */
-  truncatedAtSec?: number;
+  /** Seconds actually analyzed (from the samples decoded). */
+  analyzedSeconds?: number;
+  /** True when the input was longer than analyze decodes (OMNISYNTH_ANALYZE_MAX_SECONDS). */
+  truncated?: boolean;
+  /** "wav" (decoded directly) or "ffmpeg" (resampled to 48 kHz stereo for analysis). */
+  decodedVia?: "wav" | "ffmpeg";
 }
 
 const BARS = " ▁▂▃▄▅▆▇█";
@@ -108,32 +112,30 @@ export function analyzePcm(channels: Float32Array[], sampleRate: number, opts: {
   };
 }
 
-/** Longest stretch analyze decodes (memory bound); override with OMNISYNTH_ANALYZE_MAX_SECONDS. */
+/** Longest stretch analyze decodes; override with OMNISYNTH_ANALYZE_MAX_SECONDS. */
 export function maxAnalyzeSeconds(): number {
   const v = Number(process.env.OMNISYNTH_ANALYZE_MAX_SECONDS);
   return Number.isFinite(v) && v > 0 ? v : 3600;
 }
-/** Decoded float audio held in memory at most (stereo float32); longer input is analyzed up to this. */
-const MAX_DECODED_BYTES = 1.5 * 1024 ** 3;
+/** Decoded float32 audio held in memory at most (OMNISYNTH_MAX_DECODED_BYTES overrides, for tests). */
+function maxDecodedBytes(): number {
+  const v = Number(process.env.OMNISYNTH_MAX_DECODED_BYTES);
+  return Number.isFinite(v) && v > 0 ? v : 1.5 * 1024 ** 3;
+}
+/** analyze resamples ffmpeg-decoded input to this rate, so its size bound needs no probing. */
+const ANALYSIS_RATE = 48000;
 
-/** Sample rate and duration of the first audio stream, from ffprobe. Throws when they cannot be read. */
-function probe(file: string): { sampleRate: number; duration: number | null } {
-  let out: string;
-  try {
-    out = execFileSync(process.env.OMNISYNTH_FFPROBE || "ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate:format=duration", "-of", "json", file], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
-  } catch (error) {
-    const missing = (error as { code?: string }).code === "ENOENT";
-    throw new Error(`cannot read ${file}: ${missing ? "ffprobe is not installed (needed for non-WAV input)" : "ffprobe could not read it"}`);
-  }
-  const info = JSON.parse(out) as { streams?: Array<{ sample_rate?: string }>; format?: { duration?: string } };
-  const sampleRate = Number(info.streams?.[0]?.sample_rate);
-  if (!Number.isFinite(sampleRate) || sampleRate <= 0) throw new Error(`cannot read ${file}: no audio stream with a sample rate`);
-  const duration = Number(info.format?.duration);
-  return { sampleRate, duration: Number.isFinite(duration) && duration > 0 ? duration : null };
+export interface WavHeader {
+  /** Format tag; for WAVE_FORMAT_EXTENSIBLE, the subformat's tag. */
+  format: number;
+  sampleRate: number;
+  channels: number;
+  bitDepth: number;
+  frames: number;
 }
 
-/** WAV header facts without decoding samples: lets the size gate use the decoded (float32) size. */
-function wavInfo(file: string): { sampleRate: number; channels: number; frames: number } | null {
+/** WAV header facts without decoding samples. Null when the file is not RIFF/RF64 WAVE. */
+export function readWavHeader(file: string): WavHeader | null {
   const fd = openSync(file, "r");
   try {
     const head = new Uint8Array(1 << 20);
@@ -143,25 +145,23 @@ function wavInfo(file: string): { sampleRate: number; channels: number; frames: 
     const tag = (o: number) => String.fromCharCode(bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]);
     if (n < 12 || (tag(0) !== "RIFF" && tag(0) !== "RF64") || tag(8) !== "WAVE") return null;
     let offset = 12;
-    let channels = 0;
-    let sampleRate = 0;
-    let bitDepth = 0;
+    let fmt: Omit<WavHeader, "frames"> | null = null;
     let rf64Data: number | undefined;
     while (offset + 8 <= n) {
       const id = tag(offset);
       const size = view.getUint32(offset + 4, true);
       const body = offset + 8;
       if (id === "fmt " && body + 16 <= n) {
-        channels = view.getUint16(body + 2, true);
-        sampleRate = view.getUint32(body + 4, true);
-        bitDepth = view.getUint16(body + 14, true);
+        let format = view.getUint16(body, true);
+        if (format === 0xfffe && size >= 40 && body + 26 <= n) format = view.getUint16(body + 24, true);
+        fmt = { format, channels: view.getUint16(body + 2, true), sampleRate: view.getUint32(body + 4, true), bitDepth: view.getUint16(body + 14, true) };
       } else if (id === "ds64" && body + 16 <= n) {
         rf64Data = view.getUint32(body + 8, true) + view.getUint32(body + 12, true) * 2 ** 32;
       } else if (id === "data") {
-        const total = statSync(file).size - body;
-        const dataBytes = Math.min(size === 0xffffffff ? (rf64Data ?? total) : size, total);
-        if (!channels || !sampleRate || !bitDepth) return null;
-        return { sampleRate, channels, frames: Math.floor(dataBytes / ((bitDepth / 8) * channels)) };
+        if (!fmt || !fmt.channels || !fmt.bitDepth) return null;
+        const available = statSync(file).size - body;
+        const dataBytes = Math.min(size === 0xffffffff ? (rf64Data ?? available) : size, available);
+        return { ...fmt, frames: Math.floor(dataBytes / ((fmt.bitDepth / 8) * fmt.channels)) };
       }
       offset = body + size + (size % 2);
     }
@@ -172,56 +172,83 @@ function wavInfo(file: string): { sampleRate: number; channels: number; frames: 
 }
 
 export interface DecodeOptions {
-  /** Analyze may look at a prefix of long input; normalize must not (default true). */
-  allowTruncate?: boolean;
+  /**
+   * "analyze" (default): decode at most maxAnalyzeSeconds() and report truncation from the
+   * samples received. "normalize": decode everything or refuse; never a prefix.
+   */
+  mode?: "analyze" | "normalize";
+}
+
+export type DecodedAudio = DecodedWav & { via: "wav" | "ffmpeg"; analyzedSeconds: number; truncated: boolean };
+
+function tooLarge(file: string, bytes: number): Error {
+  return new Error(`${file} decodes to ${(bytes / 1024 ** 3).toFixed(2)} GiB of float audio, more than this command holds in memory (${(maxDecodedBytes() / 1024 ** 3).toFixed(2)} GiB); split it first, e.g. ffmpeg -i in -f segment -segment_time 1800 part%02d.wav`);
+}
+
+function runFfmpeg(file: string, args: string[], tmp: string): void {
+  try {
+    execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-v", "error", "-nostdin", "-y", "-i", file, "-map", "0:a:0", ...args, "-c:a", "pcm_f32le", "-rf64", "auto", tmp], { stdio: ["ignore", "ignore", "pipe"], maxBuffer: 64 * 1024 * 1024 });
+  } catch (error) {
+    const detail = (error as { code?: string }).code === "ENOENT" ? "ffmpeg is not installed" : String((error as { stderr?: Buffer }).stderr ?? (error as Error).message).trim().split("\n").slice(-1)[0];
+    throw new Error(`cannot decode ${file}: ffmpeg failed: ${detail}`);
+  }
 }
 
 /**
- * Decode WAV directly; anything else (mp3, m4a, mp4, flac, ogg, aiff, …), and
- * WAVs whose decoded float32 samples exceed the memory bound, through ffmpeg
- * to 32-bit float WAV at the source sample rate (first audio stream). At most
- * maxAnalyzeSeconds() and ~1.5 GiB of decoded audio are held; longer input is
- * cut to that prefix with `truncatedAtSec` set, or refused when
- * `allowTruncate` is false.
+ * Decode audio for analyze or normalize.
+ *
+ * WAVs in PCM or IEEE float (format 1 or 3, including EXTENSIBLE subformats)
+ * decode directly; anything else (A-law, µ-law, ADPCM, mp3, m4a, mp4, flac, …)
+ * goes through ffmpeg. Memory is bounded by the decoded float32 size computed
+ * from what the decoder actually produced (frames × real channel count × 4).
+ *
+ * analyze: ffmpeg input is resampled to 48 kHz stereo and decoded with `-t` one
+ * frame past maxAnalyzeSeconds(); a direct WAV longer than that is cut. Whether
+ * the input was longer comes from the samples received, never from metadata.
+ * normalize: decode everything at the source rate, or refuse when it is too large.
  */
-export function decodeAudioFile(file: string, opts: DecodeOptions = {}): DecodedWav & { via: "wav" | "ffmpeg"; truncatedAtSec?: number } {
-  const allowTruncate = opts.allowTruncate !== false;
-  const limit = maxAnalyzeSeconds();
-  const tooLong = (seconds: number, sampleRate: number) =>
-    new Error(`${file} is ${Math.round(seconds)} s at ${sampleRate} Hz, more than fits in memory for this command (${Math.floor(Math.min(limit, MAX_DECODED_BYTES / (sampleRate * 2 * 4)))} s); split it first, e.g. ffmpeg -i in -f segment -segment_time 1800 part%02d.wav`);
-  const info = wavInfo(file);
-  if (info) {
-    const capFrames = Math.floor(Math.min(limit * info.sampleRate, MAX_DECODED_BYTES / (Math.max(2, info.channels) * 4)));
-    const decodedBytes = info.frames * info.channels * 4;
-    if (info.frames > capFrames && !allowTruncate) throw tooLong(info.frames / info.sampleRate, info.sampleRate);
-    if (decodedBytes <= MAX_DECODED_BYTES && statSync(file).size <= MAX_DECODED_BYTES * 2) {
+export function decodeAudioFile(file: string, opts: DecodeOptions = {}): DecodedAudio {
+  const mode = opts.mode ?? "analyze";
+  const limitSeconds = maxAnalyzeSeconds();
+  const header = readWavHeader(file);
+  if (header && (header.format === 1 || header.format === 3)) {
+    const decodedBytes = header.frames * header.channels * 4;
+    if (mode === "normalize" && decodedBytes > maxDecodedBytes()) throw tooLarge(file, decodedBytes);
+    const capFrames = Math.floor(limitSeconds * header.sampleRate);
+    if (decodedBytes <= maxDecodedBytes()) {
       const wav = decodeWav(new Uint8Array(readFileSync(file)));
-      if (wav.channels[0].length > capFrames) return { ...wav, channels: wav.channels.map((c) => c.slice(0, capFrames)), via: "wav", truncatedAtSec: round(capFrames / wav.sampleRate, 3) };
-      return { ...wav, via: "wav" };
+      const frames = wav.channels[0]?.length ?? 0;
+      if (mode === "analyze" && frames > capFrames) {
+        return { ...wav, channels: wav.channels.map((c) => c.slice(0, capFrames)), via: "wav", analyzedSeconds: round(capFrames / wav.sampleRate, 3), truncated: true };
+      }
+      return { ...wav, via: "wav", analyzedSeconds: round(frames / wav.sampleRate, 3), truncated: false };
     }
+    // Too large to decode whole: analyze takes the ffmpeg path below (bounded by -t).
   }
-  // Decode to a temporary file (not a pipe), capped by duration so memory stays bounded.
-  const { sampleRate, duration } = probe(file);
-  const cap = Math.min(limit, Math.floor(MAX_DECODED_BYTES / (sampleRate * 2 * 4)));
-  const truncated = duration !== null && duration > cap + 0.05;
-  if (truncated && !allowTruncate) throw tooLong(duration!, sampleRate);
   const dir = mkdtempSync(join(tmpdir(), "omnisynth-decode-"));
   const tmp = join(dir, "audio.wav");
   try {
-    execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-v", "error", "-nostdin", "-y", "-i", file, "-map", "0:a:0", "-t", String(cap), "-ac", "2", "-ar", String(sampleRate), "-c:a", "pcm_f32le", "-rf64", "auto", tmp], {
-      stdio: ["ignore", "ignore", "pipe"],
-      maxBuffer: 64 * 1024 * 1024,
-    });
+    if (mode === "normalize") {
+      runFfmpeg(file, [], tmp);
+      // Exact decoded size from what ffmpeg produced (float32, real channel count).
+      const produced = readWavHeader(tmp);
+      if (!produced) throw new Error(`cannot decode ${file}: ffmpeg produced no audio`);
+      const bytes = produced.frames * produced.channels * 4;
+      if (bytes > maxDecodedBytes()) throw tooLarge(file, bytes);
+      const out = readFileSync(tmp);
+      const wav = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)));
+      return { ...wav, via: "ffmpeg", analyzedSeconds: round(wav.channels[0].length / wav.sampleRate, 3), truncated: false };
+    }
+    const seconds = Math.min(limitSeconds, Math.floor(maxDecodedBytes() / (ANALYSIS_RATE * 2 * 4)));
+    const capFrames = Math.floor(seconds * ANALYSIS_RATE);
+    // One frame more than we keep: receiving it is the evidence that the input is longer.
+    runFfmpeg(file, ["-ac", "2", "-ar", String(ANALYSIS_RATE), "-t", ((capFrames + 1) / ANALYSIS_RATE).toFixed(6)], tmp);
     const out = readFileSync(tmp);
-    const decoded = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)));
-    // Without a container duration, reaching the cap exactly is the only evidence of more input.
-    const hitCap = truncated || (duration === null && decoded.channels[0].length >= Math.floor(cap * decoded.sampleRate));
-    if (hitCap && !allowTruncate) throw tooLong(decoded.channels[0].length / decoded.sampleRate, decoded.sampleRate);
-    return { ...decoded, via: "ffmpeg", ...(hitCap ? { truncatedAtSec: cap } : {}) };
-  } catch (ffmpegError) {
-    if ((ffmpegError as Error).message?.includes("more than fits in memory")) throw ffmpegError;
-    const detail = (ffmpegError as { code?: string }).code === "ENOENT" ? "ffmpeg is not installed" : String((ffmpegError as { stderr?: Buffer }).stderr ?? (ffmpegError as Error).message).trim().split("\n").slice(-1)[0];
-    throw new Error(`cannot decode ${file}: ffmpeg failed: ${detail}`);
+    const wav = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)));
+    const frames = wav.channels[0]?.length ?? 0;
+    const truncated = frames > capFrames;
+    const channels = truncated ? wav.channels.map((c) => c.slice(0, capFrames)) : wav.channels;
+    return { ...wav, channels, via: "ffmpeg", analyzedSeconds: round(channels[0].length / wav.sampleRate, 3), truncated };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -249,13 +276,13 @@ function fixStreamedWav(bytes: Uint8Array): Uint8Array {
 export function analyzeFile(file: string, windowSec = 2): AnalyzeReport {
   const audio = decodeAudioFile(file);
   const report = analyzePcm(audio.channels, audio.sampleRate, { file, bitDepth: audio.bitDepth, windowSec });
-  return audio.truncatedAtSec ? { ...report, truncatedAtSec: audio.truncatedAtSec } : report;
+  return { ...report, analyzedSeconds: audio.analyzedSeconds, truncated: audio.truncated, decodedVia: audio.via };
 }
 
 export function formatAnalyze(r: AnalyzeReport): string {
   const lines = [
     `${r.file}`,
-    `  duration     ${r.durationSec}s @ ${r.sampleRate} Hz, ${r.channels} ch, ${r.bitDepth}-bit${r.truncatedAtSec ? ` (input is longer; analyzed the first ${r.truncatedAtSec}s)` : ""}`,
+    `  duration     ${r.durationSec}s @ ${r.sampleRate} Hz, ${r.channels} ch, ${r.bitDepth}-bit${r.truncated ? ` (input is longer; analyzed the first ${r.analyzedSeconds}s)` : ""}${r.decodedVia === "ffmpeg" ? " via ffmpeg" : ""}`,
     `  loudness     ${r.lufs} LUFS integrated, RMS ${r.rmsDb} dBFS, peak ${r.peakDb} dBFS${r.clippedFraction > 0 ? `, clipped ${(r.clippedFraction * 100).toFixed(3)}%` : ""}`,
     `  tempo        ≈${r.bpm} BPM (confidence ${r.bpmConfidence}${r.bpmConfidence < 0.15 ? ", low: treat as a guess" : ""}; alternative ${r.bpmAlternative})`,
     `  key          ≈${r.key} (confidence ${r.keyConfidence}${r.keyConfidence < 0.15 ? ", low" : ""}; also ${r.keyAlternatives.join(", ")})`,

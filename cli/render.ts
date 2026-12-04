@@ -3,7 +3,7 @@
  * variant of upstream renderPatternAudio that returns PCM; .omnisynth.json
  * songs render with the real Tone engine on Tone's OfflineContext.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
 import { fetchChannels, openRenderHost, type RenderHost } from "./browser.ts";
@@ -377,20 +377,27 @@ export function directiveIntent(code: string): string[] {
   return [...code.matchAll(/^\s*\/\/\s*@intent\s+(.+)$/gm)].flatMap((m) => m[1].split(/[\s,]+/)).map((x) => x.trim().toLowerCase()).filter(Boolean);
 }
 
-/** Remove `<base>.orbitN.<ext>` files from an earlier render that this render did not produce. */
+/**
+ * Remove stems an earlier render recorded in `<base>.stems.json` that this render did not
+ * produce. Only files the manifest lists (and that carry the expected orbit file name) are
+ * deleted: a look-alike file this renderer never wrote is left alone.
+ */
 function removeStaleStems(out: string, produced: number[]): string[] {
-  const ext = extname(out) || ".wav";
-  const base = basename(out, ext);
-  const dir = dirname(out);
-  if (!existsSync(dir)) return [];
+  const manifestPath = stemManifestPath(out);
+  if (!existsSync(manifestPath)) return [];
+  let recorded: Array<{ orbit?: unknown; file?: unknown }> = [];
+  try {
+    recorded = (JSON.parse(readFileSync(manifestPath, "utf8")) as { stems?: typeof recorded }).stems ?? [];
+  } catch {
+    return [];
+  }
   const removed: string[] = [];
-  const re = new RegExp(`^${base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.orbit(\\d+)${ext.replace(".", "\\.")}$`);
-  for (const f of readdirSync(dir)) {
-    const m = re.exec(f);
-    if (m && !produced.includes(Number(m[1]))) {
-      rmSync(join(dir, f), { force: true });
-      removed.push(f);
-    }
+  for (const st of recorded) {
+    if (!st || !Number.isInteger(st.orbit) || produced.includes(st.orbit as number)) continue;
+    const path = stemPath(out, st.orbit as number);
+    if (st.file !== basename(path) || !existsSync(path)) continue;
+    rmSync(path, { force: true });
+    removed.push(basename(path));
   }
   return removed;
 }

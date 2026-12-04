@@ -3,7 +3,7 @@
 // Needs Chromium and the example's sample banks (downloaded once, then cached).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
@@ -18,7 +18,11 @@ const cli = (args: string[]) => JSON.parse(execFileSync(process.execPath, [bin, 
 
 test("render → mixcheck → phone → master → describe on cli/examples/dusty-86", { timeout: 1_200_000 }, () => {
   const mix = join(dir, "dusty.wav");
+  // A look-alike file render never wrote must survive stem cleanup.
+  const lookalike = join(dir, "dusty.orbit9.wav");
+  writeFileSync(lookalike, "not a stem");
   const render = cli(["render", example, "--out", mix, "--cycles", "8", "--stems", "--seed", "1"]);
+  assert.ok(existsSync(lookalike));
   assert.equal(render.ok, true);
   assert.ok(render.stems.length >= 1);
   const manifest = JSON.parse(readFileSync(join(dir, "dusty.stems.json"), "utf8"));
@@ -51,6 +55,12 @@ test("render → mixcheck → phone → master → describe on cli/examples/dust
   assert.ok(truePeakDb(out.channels) <= -1);
   assert.ok(m.mixcheck.after.scores.headphones >= m.mixcheck.before.scores.headphones - 5, "balanced master must not make headphones much worse");
   assert.ok(existsSync(join(dir, "mastered", "dusty.orbit1.wav")));
+
+  // Re-render without --stems: recorded stems and the manifest go, the look-alike stays.
+  cli(["render", example, "--out", mix, "--cycles", "2", "--seed", "1"]);
+  assert.ok(!existsSync(join(dir, "dusty.orbit1.wav")));
+  assert.ok(!existsSync(join(dir, "dusty.stems.json")));
+  assert.ok(existsSync(lookalike));
 
   const d = cli(["describe", mastered]);
   assert.ok(Math.abs(d.bpm - 86) < 3 || Math.abs(d.bpm - 172) < 5, `${d.bpm}`);

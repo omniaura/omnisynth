@@ -17,7 +17,6 @@ export default function Arrangement() {
     if (current && arr.includes(current)) {
       engine.jumpToSection(current);
     }
-    }
   }
 
   function addSection(): void {

@@ -67,6 +67,9 @@ export function createRunHandle(): RunHandle {
   return handle;
 }
 
+/** Tools that only read state (get_state, list_library, search_conversation_history, …). */
+const READ_ONLY_TOOL = /^(get|list|read|search)_/;
+
 export async function orchestrate(opts: {
   provider: ProviderId;
   model: string;
@@ -88,6 +91,8 @@ export async function orchestrate(opts: {
   const availableTools = () => toolDefinitions().filter((tool) => opts.allowHistory !== false || !["search_conversation_history", "read_conversation_turn"].includes(tool.function.name));
   const maxTurns = opts.maxTurns ?? 40;
   let noToolTurns = 0;
+  /** A tool that edits the song succeeded this run; prose alone no longer ends it without `done`. */
+  let changedSong = false;
 
   for (let turn = 0; turn < maxTurns; turn++) {
     if (handle.cancelled) throw new Error("cancelled");
@@ -117,6 +122,11 @@ export async function orchestrate(opts: {
       }
       // A text answer may complete an ordinary question; do not force tool use.
       if (noToolTurns < 3 && !text.trim()) continue;
+      // Mid-build narration ("next I'll add the bass") is not a finish: ask for the rest or `done`.
+      if (changedSong && noToolTurns < 3) {
+        messages.push({ role: "user", content: "You have changed the song but have not called done. Continue building with tool calls, or call done with a short summary if the song is complete." });
+        continue;
+      }
       return text.trim() ? text : "The model returned no answer. Try sending your message again.";
     }
     noToolTurns = 0;
@@ -152,6 +162,7 @@ export async function orchestrate(opts: {
       messages.push({ role: "tool", tool_call_id: call.id, name, content: result });
       checkpoint();
       if (!ok) batchFailed = true;
+      else if (!READ_ONLY_TOOL.test(name)) changedSong = true;
       if (name === "done" && !batchFailed) {
         onEvent({ type: "done", text: result });
         return result;

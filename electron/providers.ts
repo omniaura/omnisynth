@@ -94,7 +94,9 @@ function claudeCodeProvider(): ProviderInfo {
   const settingsEnv = (settings?.env as Record<string, string> | undefined) ?? {};
   const baseUrl = env.ANTHROPIC_BASE_URL || settingsEnv.ANTHROPIC_BASE_URL;
   const token = env.ANTHROPIC_AUTH_TOKEN || settingsEnv.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY;
+  // A configured gateway works without the claude CLI; the CLI only refines the note.
   if (!baseUrl || !token) {
+    const installed = which("claude");
     return {
       id: "claude-code",
       label: "Claude Code",

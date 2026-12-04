@@ -41,10 +41,11 @@ jobs:
           set -euo pipefail
           version="$(jq -r .version package.json)"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          # Complete = the app zip is attached (the last upload). A partial
-          # release (e.g. a failed tap update) is resumed by the next run.
+          # Complete = the app checksum file is attached; the app job uploads it
+          # last, after the cask update. A partial release (a failed tap or cask
+          # update, a failed app build) is resumed by the next run.
           assets="$(gh release view "v$version" --json assets -q '.assets[].name' 2>/dev/null || true)"
-          if grep -q "^OmniSynth-$version-mac-arm64.*\.zip$" <<<"$assets"; then
+          if grep -q "^OmniSynth-$version-mac-arm64.*\.sha256$" <<<"$assets"; then
             echo "::notice::Release v$version is complete; bump package.json version to release again."
             echo "release=false" >> "$GITHUB_OUTPUT"
           else
@@ -230,8 +231,9 @@ jobs:
             mv "OmniSynth-$VERSION-mac-arm64.dmg" "$dmg"
           fi
           shasum -a 256 "$zip" "$dmg" > "OmniSynth-$VERSION-mac-arm64$suffix.sha256"
-          gh release upload "v$VERSION" "$zip" "$dmg" "OmniSynth-$VERSION-mac-arm64$suffix.sha256" --clobber
+          gh release upload "v$VERSION" "$zip" "$dmg" --clobber
           echo "zip_sha256=$(shasum -a 256 "$zip" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "checksums=release/OmniSynth-$VERSION-mac-arm64$suffix.sha256" >> "$GITHUB_OUTPUT"
       - name: Update Casks/omnisynth-app.rb in omniaura/homebrew-tap (signed releases only)
         if: steps.signing.outputs.signed == 'true'
         env:
@@ -255,3 +257,9 @@ jobs:
           git add Casks/omnisynth-app.rb
           git commit -m "chore: update omnisynth-app cask to $VERSION"
           git push origin HEAD:main
+      - name: Mark the release complete (checksums are uploaded last)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CHECKSUMS: ${{ steps.upload.outputs.checksums }}
+        run: gh release upload "v$VERSION" "$CHECKSUMS" --clobber

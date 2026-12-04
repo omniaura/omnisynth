@@ -5,7 +5,7 @@ This is an Apple silicon pipeline for the Electron product, which is on `main`.
 ## Release workflow
 
 `.github/workflows/release.yml` runs on every push to `main` and releases
-`v<package.json version>` once: when that release already has its app zip,
+`v<package.json version>` once: when that release already has its app checksum file (uploaded last),
 nothing happens; a partial release (for example a failed tap update) is resumed
 by the next run, reusing the already-published CLI tarball. Bump `version` in a pull request to cut the next release.
 

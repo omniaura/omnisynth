@@ -861,8 +861,8 @@ export class AudioEngine {
     if (section && this.currentBar >= section.bars) {
       this.currentBar = 0;
       this.currentSectionIndex = (this.currentSectionIndex + 1) % this.arrangement.length;
-        this.tracks.forEach((t) => (t.stepIndex = 0));
-        this.applySectionPatterns();
+      this.tracks.forEach((t) => (t.stepIndex = 0));
+      this.applySectionPatterns();
       this.applySectionTransport(time === undefined ? undefined : time + Tone.Time(subdivision).toSeconds());
       this.notifySection();
     }

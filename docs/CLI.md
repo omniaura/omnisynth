@@ -17,6 +17,7 @@ failure (render/check errors, silent audio from `analyze`, app not running for
 - [Tempo, cycles and meters](#tempo-cycles-and-meters)
 - [Sounds, sample banks and the offline cache](#sounds-sample-banks-and-the-offline-cache)
 - [Rendering details](#rendering-details)
+- [Agentic mixing](#agentic-mixing)
 - [Ditto integration](#ditto-integration)
 - [Strudel cookbook](#strudel-cookbook)
 - [Tests](#tests)
@@ -61,6 +62,11 @@ render page (`dist-cli/pkg`, what the app bundles); `--tarball` also writes
 | `check <file>` | Evaluate without rendering: errors, unknown sounds, onsets per cycle (Strudel) or structure and section timeline (Tone) |
 | `analyze <audio>` | Duration, peak, integrated LUFS, RMS, tempo and key estimates with confidence, brightness, energy over time (WAV, or anything ffmpeg reads: mp4, m4a, mp3, flac…) |
 | `normalize <audio> --out x.wav` | Loudness-normalize an existing file (BS.1770 LUFS target + limiter) |
+| `mixcheck <mix.wav>` | Mix analysis as text: band energy per bar, stem masking, flams, kick/bass, loudness/LRA/true peak, stereo/mono, harshness/mud, phone translation, prioritized Strudel fixes, optional spectrogram PNG ([Agentic mixing](#agentic-mixing)) |
+| `phone <audio> --out p.wav` | Render a phone/laptop speaker simulation |
+| `master <audio> --out m.wav` | Deterministic mastering for phones and headphones, with mixcheck before/after and optional mastered stems |
+| `listen <audio>` | A listening model's timestamped critique and scores (Ditto Router, Gemini API fallback) |
+| `describe <audio>` | Tempo, key, sections and instrument families per section, no model |
 | `sounds` | Synths, General MIDI soundfonts, sample-bank sounds, Tone instruments, effects, bank presets |
 | `compose "<brief>" --out song.strudel` | The Producer writes, checks, repairs (and optionally renders) a track on Ditto Router credits |
 | `remember <file>` | Save a track you made to your Ditto memories |
@@ -90,7 +96,10 @@ omnisynth render <file.strudel|.js|.omnisynth.json> --out track.wav [flags]
 | `--tail S` | Extra seconds after the last onset so reverb and delay tails ring out |
 | `--normalize LUFS` | Normalize integrated loudness (ITU-R BS.1770-4, K-weighted, gated) to the target, then peak-limit; see [Loudness](#loudness) |
 | `--ceiling dBFS` | Limiter ceiling with `--normalize`, default -1 |
-| `--stems` | Also write one WAV per Strudel orbit: `track.orbit1.wav`, `track.orbit2.wav`, …. Each orbit renders separately with the same voices and random streams, ducking from other orbits still applied, and the mix's exact per-sample gain (normalize + limiter), so the stems sum to the mix |
+| `--stems` | Also write one WAV per Strudel orbit: `track.orbit1.wav`, `track.orbit2.wav`, …. Each orbit renders separately with the same voices and random streams, ducking from other orbits still applied, and the mix's exact per-sample gain (normalize + limiter), so the stems sum to the mix |. Stems from an earlier render that this one did not produce are removed, and `track.stems.json` lists what was written (mixcheck reads it). A stem that peaks above full scale on its own is written as 32-bit float instead of clipping
+| `--mix FILE` | Post-render mix chain: per-orbit and master EQ, exciter, saturation, compression, mono-below, width ([render mix chain](#the-render-mix-chain---mix-mix---mono-below)); an `@mix` comment in the file works too |
+| `--mono-below HZ` | Make the mix mono below this frequency before `--normalize` |
+| `--strict` | Exit 1 when any note was dropped or any sample failed to load (the WAV is still written) |
 | `--start S` / `--from-cycle N` | Render a range starting at S seconds / cycle N. Up to 4 s of pre-roll is rendered and dropped so notes and tails that began earlier carry in. Tone songs render from the top and are trimmed |
 | `--max-polyphony N` | Strudel voice limit (the oldest sounding voice fades out over 0.25 s). Default unlimited offline; `setMaxPolyphony(n)` in the code works too |
 | `--timeout S` | Abort a render that takes longer than S seconds (default 300 + 6× the audio length); a render never hangs |
@@ -398,6 +407,285 @@ limiter gain reduction; if that is more than ~6 dB, lower the loudest layer
 (streaming/web video), -16 (podcasts/spoken word beds), -23 (broadcast).
 Sample peak is reported, not true peak.
 
+## Agentic mixing
+
+An agent cannot hear the track it writes. These commands turn audio into text
+it can act on: measurements with bar numbers and Strudel-phrased fixes
+(`mixcheck`), what a phone speaker does to the mix (`phone`), a deterministic
+mastering chain that reports what it changed (`master`), a listening model's
+critique with timestamps (`listen`), and a plain summary of what is where
+(`describe`).
+
+### The loop
+
+```sh
+omnisynth render song.strudel --out mix/track.wav --stems                     # one WAV per orbit + mix/track.stems.json
+omnisynth mixcheck mix/track.wav --stems mix --cps 0.38 --target both --png mix/spec.png
+#   → fix what it lists, in Strudel (hpf/lpf, gains, rests, octaves) or in the file's @mix chain
+omnisynth render song.strudel --out mix/track.wav --stems                     # again, until the [high] items are gone
+omnisynth master mix/track.wav --out final.wav --target balanced --stems-in mix --stems-out mix/mastered
+omnisynth listen final.wav --brief "what it should be" --with-phone           # ears: timestamps + scores
+```
+
+`mixcheck --target both` scores the mix for headphones and for a phone at
+once. `master --target balanced` (the default) must translate to both: it
+prints `mixcheck` before and after and warns when the headphones score drops.
+`listen --with-phone` sends the phone simulation as a second clip, so the
+model says what disappears on a phone.
+
+### mixcheck
+
+```
+omnisynth mixcheck <mix.wav> [--stems dir|file|label=file]… [--label orbit2=rhodes] [--role kick=drums]
+                   [--bpm N --meter 4/4 | --cps N] [--offset S] [--target phone|headphones|both]
+                   [--profile iphone|android-small|laptop] [--exclude STEM|FILE]… [--voice F] [--sfx F]
+                   [--allow-ratchets] [--png out.png] [--fail-on SCORE] [--verbose] [--json]
+```
+
+Text output is written for an LLM: a prioritized fix list first, then the
+measurements. Each finding carries its severity and its source, `[mix]`
+(measured on the full mix) or `[stems: a, b]` (a per-part diagnosis), plus
+concrete fixes:
+
+```
+ 2. [high] [stems: rhodes, piano+choir] bars 29–32 (cycles 28–31, 1:13.7–1:24.3): rhodes (keys/pad) and
+    piano+choir (keys/pad) overlap 36% in 140 Hz–1.8 kHz (piano+choir is louder, rhodes gets masked)
+      → split the range: .lpf(500) on rhodes and .hpf(500) on piano+choir, or move rhodes up an octave
+```
+
+With `--bpm`/`--meter` or `--cps` everything is per bar: "bar N" is Strudel
+cycle N-1, and both are printed. Without a tempo, windows are 2 s (`--window`).
+
+What it measures:
+
+| Area | How |
+| --- | --- |
+| Band energy over time | STFT (4096 points at 48 kHz) summed into sub <60, low 60–250, low-mid 250–500, mid 500–2k, presence 2–5k and air 5k+ Hz, per bar or window (dB table with `--verbose`, sparklines always) |
+| Kick vs bass | 35–160 Hz envelope: how far each kick rises over the sustained low end (want ≥ 6 dB). With stems, how often the bass stem is within 6 dB of each kick |
+| Masking (stems) | Per pair of stems, per third octave, per frame: overlap = Dice score of the two amplitudes (100% = same level in the same bands at the same time; 6 dB apart = 67%; a pad under stabs ≈ 35–45%). Runs of bars at ≥ 33% become findings with the shared range, e.g. "350 Hz–2.5 kHz" |
+| Flams and doubled transients | 1 ms onset envelope above 1.5 kHz; a second attack 5–40 ms after the first that repeats on the same step with the same gap, bar after bar. Evenly spaced rolls (ply, ratchets) are ignored; `--allow-ratchets` or `// @intent ratchets` turns the check off. Across drum stems: onsets 5–40 ms apart, and which stem is late |
+| Loudness and dynamics | BS.1770-4 integrated LUFS, 4x-oversampled true peak, EBU R128 LRA, short-term and momentary max, crest factor, PLR |
+| Stereo and mono | Per band side share and L/R correlation, mono fold-down loss per band |
+| Harshness, mud, tilt | Third-octave long-term spectrum against a neutral -4.5 dB/octave tilt: excess at 2–5 kHz (harsh) and 200–500 Hz (mud) |
+| Phone translation | The phone profile's speaker response: energy kept per band; bass harmonic support (energy at the bass's 2nd–8th harmonics in 280 Hz–1.2 kHz vs its fundamental; ≥ -6 dB on a full mix reads on a phone); kick audibility (how far the phone mix rises in 1–4 kHz and 300 Hz–1 kHz at each kick, and with a drum stem the kick transient against the phone mix) |
+
+**Scores.** `headphones` and `phone` are 0–100 (100 = nothing flagged),
+heuristic, and computed only from `[mix]` findings: the same file gives the
+same scores with or without `--stems` and for every `--target` (a phone-only
+run still computes the phone score the same way). The scoring version
+(`mixcheck-3`) is printed; compare scores only within one version.
+
+**Stems.** `render --stems` writes `track.orbitN.wav` and `track.stems.json`;
+`--stems <dir>` reads that manifest, so stems left over from an earlier render
+are not picked up. Without a manifest every audio file in the directory except
+the mix is a stem. Stem roles (drums, bass, keys/pad, lead/high, texture) are
+guessed from spectral flatness, decay time and whether low hits repeat one
+pitch (a kick) or move (a bass line); guesses print with `?` and `--role`
+overrides them. When the stems no longer sum to the mix (mastered or
+re-rendered since), mixcheck says so and the `[mix]` findings stay
+authoritative.
+
+**Soundtracks.** For a finished video mix, pass the narration and sound
+effects with `--voice`/`--sfx` (or `--exclude`): they are subtracted from the
+mix so speech and UI sounds are not read as music problems.
+
+**PNG.** `--png` writes a labeled spectrogram (log frequency, band lines,
+m:ss and bar ticks, the phone version underneath, and the flagged findings
+on the same time axis) for a vision model.
+
+`mixcheck` exits 0 whenever the analysis ran. `--fail-on 70` exits 1 when a
+reported score is below 70 (for CI).
+
+### phone
+
+```
+omnisynth phone <audio> --out phone.wav [--profile iphone|android-small|laptop] [--json]
+```
+
+Renders the mix as a small speaker plays it: fold-down to mono (laptop keeps
+30% width), a steep Butterworth high-pass (iPhone 300 Hz 36 dB/oct,
+android-small 350 Hz 48 dB/oct, laptop 180 Hz), the speaker's presence
+resonance (+5 dB at 2.7 kHz on iPhone, +7 dB at 3 kHz on android-small), a
+low-mid dip and top roll-off, then small-driver compression and a limiter,
+level-matched to the input. The report lists, per band, the input's energy
+share and how much of it the speaker keeps. `mixcheck --target phone` uses
+the same profile's linear response.
+
+### master
+
+```
+omnisynth master <audio> --out final.wav [--target balanced|phone|headphones] [--lufs -14] [--ceiling -1]
+                 [--mono-below 120] [--exciter 0–2] [--preserve-dynamics] [--loudness-first]
+                 [--stems-in DIR --stems-out DIR] [--bpm N --meter 4/4 | --cps N] [--no-check] [--json]
+```
+
+A deterministic chain; every decision comes from measurements and is
+reported:
+
+1. High-pass 25 Hz (35 Hz for phone), and mono below 120 Hz (the side
+   channel is high-passed with a Linkwitz-Riley filter).
+2. Corrective EQ: a high shelf at 4.5 kHz that moves the tilt halfway to
+   neutral (±2 dB at most), a narrow mud cut at 240 Hz when 200–500 Hz is
+   over neutral, and a static 3.2 kHz cut when 2–5 kHz is. `phone` adds -1.5
+   dB at 2.7 kHz (the speaker's resonance) and a -3 dB shelf at 80 Hz.
+3. Psychoacoustic bass exciter (balanced 0.4, phone 0.7, headphones off): the
+   40–150 Hz band is normalized by an instant-attack envelope and fed through
+   Chebyshev polynomials T2 and T3 (plus T4 and T5 for phone), which turn a
+   sine into exactly its 2nd, 3rd… harmonics. They are kept to 280 Hz–1.2 kHz,
+   delay-compensated so they line up with the bass attack, and added in
+   parallel. A phone then suggests the missing fundamental. If the exciter
+   would leave the bass harmonics weaker than the input's, it is topped up.
+   Above about 1 the harmonics smear and muddy (mixcheck will say so).
+4. 4-band compression (120 Hz / 2 kHz / 5 kHz, Linkwitz-Riley with allpass
+   compensation) that only touches peaks more than 6 dB above each band's own
+   2 s level, at most 3 dB (4 for phone), so a quiet intro and a loud drop keep
+   their levels. The 2–5 kHz band is keyed to the mids instead: it is pulled
+   down where it jumps above its usual relation to 500 Hz–2 kHz (dynamic
+   de-harsh).
+5. Loudness to `--lufs`, a soft clipper for transient overs (up to 4 dB, 2
+   with `--preserve-dynamics`), and a true-peak limiter (4x oversampled) at
+   `--ceiling`, with a 2 dB limiter budget (1 with `--preserve-dynamics`). If
+   the target needs more than that, master stops short and says so;
+   `--loudness-first` pushes anyway.
+
+`--preserve-dynamics` also skips the multiband stage: use it for music whose
+quiet and loud moments are the point. Master warns when the loudness range or
+the section contrast (short-term loudness P95 - P10) shrinks by more than 1.5
+LU / 2 dB, and when the limiter works hard.
+
+`--stems-in DIR --stems-out DIR` writes the stems through exactly the same
+processing (same EQ, multiband gain curves and per-sample loudness, clipper
+and limiter gain, and the exciter's harmonics on the stem with the most
+40–150 Hz energy), as 32-bit float, so they sum to the mastered mix and
+`mixcheck --stems` on mastered material is consistent.
+
+Unless `--no-check`, master runs mixcheck on the input and the output and
+prints both scores, the tonal and dynamic numbers, the bass harmonics and the
+findings before and after.
+
+### listen
+
+```
+omnisynth listen <audio> [--brief "intent"] [--focus mix|arrangement|phone|all] [--compare other.wav]
+                 [--with-phone] [--profile iphone] [--model gemini-4-neon] [--via auto|router|gemini]
+                 [--key-file FILE] [--max-seconds 600] [--save notes.md] [--json]
+```
+
+A multimodal listening model (default Gemini 4 Neon) hears the track and
+writes a producer's critique: clutter and masking, groove and flams, low end,
+tone, dynamics and stereo (`--focus mix`), sections, build and density
+(`arrangement`), or what survives a phone (`phone`). Every note has a
+timestamp. The reply ends in a JSON block that listen parses into `scores`
+(genre authenticity, mix clarity, arrangement, phone translation, overall,
+1–10) and `issues` (start, end, category, instruments, note, fix).
+
+Clip A is the track (mp3 at 128 kb/s through ffmpeg, or a 24 kHz 16-bit WAV
+without ffmpeg). `--compare` adds another version as clip B, and
+`--with-phone` adds the phone simulation of clip A.
+
+Transport:
+
+1. **Ditto Router** (default), on the same credentials as `compose`, with
+   OpenAI-format `input_audio` parts and model `google/gemini-4-neon`.
+   Ditto-funded endpoints may answer `503 managed_media_unavailable` for
+   audio until media pricing ships;
+2. then **the Gemini API directly** (`models/<model>:generateContent`,
+   `inline_data` audio, `maxOutputTokens` 32768 because thinking tokens count
+   against it). The key comes from `--key-file` or `GEMINI_API_KEY`. It is
+   read once, sent only in the `x-goog-api-key` header, and redacted from
+   every message.
+
+`--via router` or `--via gemini` forces one path.
+
+### describe
+
+```
+omnisynth describe <audio> [--json]
+```
+
+No model. Tempo and key (the `analyze` estimators), sections found from
+energy and spectral novelty in 1 s windows, labeled A, B, A' when similar,
+and which instrument families are present in each section: kick, snare/clap,
+hats/cymbals, bass, chords/pads, lead/melody and noise/texture, estimated
+from band energies, onset rates (10 ms windows so crackle does not count as
+hits), spectral flatness and whether low hits repeat one pitch. Use it to
+sanity-check an arrangement ("the bass is missing in B", "the drop starts at
+1:13"), not as a transcription.
+
+### The render mix chain (`--mix`, `@mix`, `--mono-below`)
+
+Strudel has filters but no peaking or shelving EQ, multiband dynamics or a
+harmonic exciter. `render` can apply them after rendering, per orbit and on
+the mix, from a JSON file (`--mix mix.json`) or a comment in the Strudel file:
+
+```js
+/* @mix {
+  "orbits": {
+    "2": { "eq": [{ "type": "peak", "hz": 2600, "db": -3, "q": 1.2 }, { "type": "hpf", "hz": 200 }] },
+    "3": { "exciter": { "from": 40, "to": 150, "amount": 0.6, "mix": 0.7 }, "monoBelow": 150 }
+  },
+  "master": { "monoBelow": 150, "eq": [{ "type": "lowshelf", "hz": 200, "db": -1.5 }] }
+} */
+```
+
+Per orbit or `master`: `gain` (dB), `eq` (bands of `peak`, `lowshelf`,
+`highshelf`, `hpf`, `lpf`, `notch` with `hz`, `db`, `q`, and `order` for
+hpf/lpf), `hpf`/`lpf` shorthands, `exciter` (`from`, `to`, `amount` 0–1 for
+drive toward higher harmonics, `mix` 0–2 for level against the source band,
+`lo`/`hi` for where the harmonics go), `saturate` (tanh drive 0–1),
+`compress` (`thresholdDb`, `ratio`, `attackMs`, `releaseMs`, `makeupDb`),
+`monoBelow` (Hz) and `width` (0 = mono … 2). With orbit settings, render
+renders every orbit separately, processes each, and sums them into the mix
+before `--normalize`. The report lists what was applied. `--mono-below 150`
+is the one-flag version for the mix.
+
+### Phone-speaker checklist
+
+- [ ] `mixcheck --target phone`: no `[high]` phone findings. The phone score
+  is ≥ 75.
+- [ ] **Bass is carried by harmonics.** Bass harmonics in 280 Hz–1.2 kHz are
+  ≥ -6 dB on the mix. If not, use an `exciter` on the bass orbit (`@mix`), an
+  octave-up double (`.superimpose(x => x.add(note(12)).gain(0.3).hpf(250))`),
+  or `master --target balanced|phone`.
+- [ ] **The kick reads.** The phone mix rises at least 4 dB in 1–4 kHz at
+  each kick. If not, layer a beater click (`stack(kick, kick.s("rim").hpf(2000).lpf(5000).gain(0.15))`)
+  or saturate the kick orbit.
+- [ ] **Nothing harsh.** 2–5 kHz is no more than about +2 dB over neutral: the
+  speaker adds +5–7 dB there. Low-pass the brightest part, or let master
+  de-harsh.
+- [ ] **Mono-safe.** Correlation is above 0.3, there is no mono fold-down loss
+  in the mids, and the low end is mono (`--mono-below 120`, no `.jux`/`.pan`
+  on bass or kick).
+- [ ] **Hooks live in 300 Hz–5 kHz.** A melody below C3 vanishes on a phone.
+- [ ] **True peak ≤ -1 dBTP.** Phone codecs and small-driver limiters clip
+  earlier than a DAC.
+- [ ] `listen --with-phone`: the model agrees that the groove and hook
+  survive.
+
+### Strudel gotchas the mixing loop surfaced
+
+`check` warns about these:
+
+- `"…"` and backtick strings are mini-notation patterns, not JS strings.
+  `"a b".replaceAll(…)` fails with "pat.replaceAll is not a function". Use
+  single quotes in helpers.
+- `note("e1").add(12)` does not transpose by semitones; use `.add(note(12))`
+  or `.transpose(12)`. `n(…).add(12)` adds scale steps.
+- `.mask()` gates where events start: a whole-bar note that starts in an
+  unmasked step plays the whole bar. Cut it first with `.struct("x*16")` or
+  `.segment(16)`.
+- `.shape`, `.distort` and `.crush` barely change `gm_*` soundfont voices in
+  a render; use the mix chain's `exciter` or `saturate` on that orbit.
+- `.nudge()` shifts samples only, and `.late`/`.early` with a continuous
+  signal (`rand`, `perlin`) shift whole spans by one value offline. Use a
+  stepwise pattern such as `.late("<0 0.01 0.005>")` for humanized timing.
+
+`render --strict` exits 1 when any note was dropped (a sample failed to
+download or decode, for example) and lists the dropped notes by sound.
+Samples that answer 404 are cached as missing for a day
+(`OMNISYNTH_NEGATIVE_CACHE_SECONDS`), so a broken sample is not re-downloaded
+on every render.
+
 ## Ditto integration
 
 `omnisynth` and the Ditto CLI (`heyditto`) work together:
@@ -684,8 +972,11 @@ stack(
 ## Tests
 
 ```sh
-bun run test:cli         # argument parsing, WAV encode/decode, BS.1770, limiter, timelines
-bun run test:cli:smoke   # renders, determinism, >128-voice level, stems sum, Tone meter/tempo, analyze, compose loop, recipes
+bun run test:cli         # argument parsing, WAV encode/decode, BS.1770, limiter, timelines, mixing DSP
+                         # (band energies, flams vs ratchets, mono compatibility, exciter 2f/3f, true peak
+                         # for every exciter level, mastered stems summing, score consistency, listen fallback)
+bun run test:cli:smoke   # renders, determinism, >128-voice level, stems sum, Tone meter/tempo, analyze, compose loop,
+                         # recipes, and render → mixcheck → phone → master → describe on cli/examples
 bun run typecheck
 ```
 

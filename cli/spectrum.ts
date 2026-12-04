@@ -480,8 +480,9 @@ export function detectOnsets(x: Float32Array, sampleRate: number, opts: { minRis
     const peak = Math.max(db[i], db[i + 1], db[i + 2], db[i + 3]);
     if (peak - floor < minRise || peak < minDb) continue;
     if (i - last < refractory) continue;
-    // Require the attack to start here: this step is already well above the floor.
-    if (db[i] - floor < minRise / 2) continue;
+    // Edge-triggered: this step crosses half the rise and the previous one had not, so a
+    // decaying hit cannot retrigger against the silence before it.
+    if (db[i] - floor < minRise / 2 || db[i - 1] - floor >= minRise / 2) continue;
     // Walk back to the midpoint crossing for a stable time.
     const mid = floor + (peak - floor) / 2;
     let j = i;

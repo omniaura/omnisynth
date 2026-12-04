@@ -91,8 +91,8 @@ export function lintStrudel(code: string): string[] {
   const hints: string[] = [];
   if (/\.(pianoroll|punchcard|scope|spiral)\(/.test(code)) hints.push("visual functions are ignored when rendering");
   if (/note\(\s*["'`][^)]*\)[^\n;]*?\.add\(\s*-?\d/.test(code)) hints.push("note(…).add(12) does not transpose by semitones in Strudel; use .add(note(12)) or .transpose(12) (n(…).add(12) adds scale steps)");
-  if (/(voicing\(\)|\.legato\(\s*[1-9]|\.slow\()[^\n;]*\.mask\(/.test(code)) hints.push(".mask() only gates where events start: a whole-bar note that starts in an unmasked step plays for the whole bar. Cut long notes first with .struct(\"x*16\") or .segment(16), then .mask(…)");
-  if (/s\(\s*["'`]gm_[^)]*\)[^\n;]*\.(shape|distort|crush)\(/.test(code)) hints.push("gm_* soundfont voices barely respond to .shape/.distort/.crush when rendered; for upper harmonics use the render mix chain on that orbit (// @mix {\"orbits\":{\"N\":{\"exciter\":{…}}}} or \"saturate\")");
+  if (/(voicing\(\)|\.legato\(\s*[1-9])[^\n;,]*\.mask\(/.test(code)) hints.push(".mask() only gates where events start: a whole-bar note that starts in an unmasked step plays for the whole bar. Cut long notes first with .struct(\"x*16\") or .segment(16), then .mask(…)");
+  if (/s\(\s*["'`]gm_[^)]*\)[^\n;]*\.(shape|distort)\(/.test(code)) hints.push("gm_* soundfont voices barely respond to .shape/.distort when rendered; for upper harmonics use the render mix chain on that orbit (// @mix {\"orbits\":{\"N\":{\"exciter\":{…}}}} or \"saturate\")");
   if (/\.nudge\(/.test(code)) hints.push(".nudge() shifts samples only (superdough's sampler), not synths or soundfonts; use .late()/.early() with a number or stepwise pattern for timing");
   if (/\.(late|early)\(\s*(rand|perlin|sine|cosine|saw|square|tri|irand)\b/.test(code)) hints.push(".late/.early with a continuous signal (rand, perlin…) is sampled per query, not per note, so offline renders shift whole spans by one value; use a stepwise pattern such as .late(\"<0 0.01 0.005>\") for humanized timing");
   const quoted = QUOTED_STRING_METHOD.exec(code);

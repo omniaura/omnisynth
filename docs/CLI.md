@@ -47,7 +47,8 @@ until its sources change.
 | --- | --- |
 | `render <file> --out track.wav` | Render a `.strudel`/`.js` file or an `.omnisynth.json` song to WAV |
 | `check <file>` | Evaluate without rendering: errors, unknown sounds, onsets per cycle (Strudel) or structure and section timeline (Tone) |
-| `analyze <wav>` | Duration, peak, integrated LUFS, RMS, BPM/key estimate, brightness, energy over time |
+| `analyze <audio>` | Duration, peak, integrated LUFS, RMS, tempo and key estimates with confidence, brightness, energy over time (WAV, or anything ffmpeg reads: mp4, m4a, mp3, flac…) |
+| `normalize <audio> --out x.wav` | Loudness-normalize an existing file (BS.1770 LUFS target + limiter) |
 | `sounds` | Synths, General MIDI soundfonts, sample-bank sounds, Tone instruments, effects, bank presets |
 | `compose "<brief>" --out song.strudel` | The Producer writes, checks, repairs (and optionally renders) a track on Ditto Router credits |
 | `remember <file>` | Save a track you made to your Ditto memories |
@@ -77,7 +78,10 @@ omnisynth render <file.strudel|.js|.omnisynth.json> --out track.wav [flags]
 | `--tail S` | Extra seconds after the last onset so reverb and delay tails ring out |
 | `--normalize LUFS` | Normalize integrated loudness (ITU-R BS.1770-4, K-weighted, gated) to the target, then peak-limit; see [Loudness](#loudness) |
 | `--ceiling dBFS` | Limiter ceiling with `--normalize`, default -1 |
-| `--stems` | Also write one WAV per Strudel orbit: `track.orbit1.wav`, `track.orbit2.wav`, … |
+| `--stems` | Also write one WAV per Strudel orbit: `track.orbit1.wav`, `track.orbit2.wav`, …. Each orbit renders separately with the same voices and random streams, ducking from other orbits still applied, and the mix's exact per-sample gain (normalize + limiter), so the stems sum to the mix |
+| `--start S` / `--from-cycle N` | Render a range starting at S seconds / cycle N. Up to 4 s of pre-roll is rendered and dropped so notes and tails that began earlier carry in. Tone songs render from the top and are trimmed |
+| `--max-polyphony N` | Strudel voice limit (the oldest sounding voice fades out over 0.25 s). Default unlimited offline; `setMaxPolyphony(n)` in the code works too |
+| `--timeout S` | Abort a render that takes longer than S seconds (default 300 + 6× the audio length); a render never hangs |
 | `--engine tone\|strudel` | For song files: which engine to render (default: the song's selected engine) |
 | `--samples BANK` | Load a sample bank preset or URL first (repeatable, or comma-separated) |
 | `--seed N` | Seed for `Math.random` (noise, reverb impulses, Tone/OmniSynth randomness). Default 0 |
@@ -111,8 +115,23 @@ omnisynth check <file> [--cycles 8] [--bpm N --meter B/U | --cps N] [--samples B
 Strudel: evaluates the code, loads the banks it names, queries `--cycles`
 cycles, and reports evaluation errors, every sound name that is not loaded,
 tempo, onsets per cycle, the sounds used (with their type) and orbits. It also
-lints mistakes that evaluate but play nothing (for example `Cmaj7` chord
-symbols, which voice to nothing; write `C^7`). Tone songs: validates structure
+warns about things that evaluate but play nothing or break at render time:
+
+- chord symbols the voicing dictionary does not know (`Cmaj7`, `B7sus4`,
+  `C9sus4`, `G7sus2` …), even when other layers keep the bar busy; see the
+  spellings list in the cookbook;
+- `stack()` layers or `arrange()` sections that produce no events in any
+  checked cycle;
+- note values that are not notes, including `not a note: "object"` (a pattern
+  ended up inside a note, usually from string concatenation or `note(note(…))`);
+- soundfont notes whose zone does not decode in the chosen font (for example
+  `gm_vibraphone` from D6 up); render plays them from the next font variant;
+- mini-notation parse errors get a hint: double quotes and backticks are
+  mini-notation in Strudel, use single quotes for plain JS strings.
+
+The bpm in the report uses the meter from `--meter`, `setMeter(11, 8)` /
+`setMeter("11/8")` in the code, or a `// @meter 11/8` comment; without one it
+is the 4/4 equivalent. Tone songs: validates structure
 and instrument names and prints the section timeline (start, bars, meter,
 tempo). Typical runtime is 0.3–1 s, so call it on every draft.
 
@@ -124,16 +143,36 @@ tempo). Typical runtime is 0.3–1 s, so call it on every draft.
 ### analyze
 
 ```
-omnisynth analyze <file.wav> [--window 2] [--json]
+omnisynth analyze <audio> [--window 2] [--json]
 ```
 
-Reports duration, sample rate, peak (dBFS), integrated loudness (LUFS,
-BS.1770-4), RMS, clipped fraction, leading/trailing silence, estimated BPM and
-key, brightness (spectral centroid), bass share and energy per window (RMS,
-peak and 0–1 relative energy, plus a sparkline). The BPM/key/brightness
-estimates come from the app's own `src/lib/audio-analysis.ts`; treat the BPM as
-a rough check (swing and half-time often fold to a related tempo). Exits 1 when
-the file is silent.
+Reads WAV directly and anything else through `ffmpeg` (first audio stream;
+`OMNISYNTH_FFMPEG` overrides the binary). Reports duration, sample rate, peak
+(dBFS), integrated loudness (LUFS, BS.1770-4), RMS, clipped fraction,
+leading/trailing silence, tempo, key, brightness (spectral centroid), bass
+share and energy per window (RMS, peak and 0–1 relative energy, plus a
+sparkline). Exits 1 when the file is silent.
+
+- **Tempo** (`bpm`, `bpmConfidence`, `bpmAlternative`): spectral-flux onsets,
+  autocorrelation and a comb score over 1–4 beat periods with a tempo prior
+  centered at 100 bpm, refined to 0.1 bpm. Swung material reads correctly
+  (72–94 bpm hip hop with `swingBy` in tests); fast tempos can fold to half
+  (140 → 70). Below 0.15 confidence, treat it as a guess and look at the
+  alternative.
+- **Key** (`key`, `keyConfidence`, `keyAlternatives`): energy chroma correlated
+  with Krumhansl-Kessler profiles plus a bass-tonic bonus. Diatonic material
+  reads correctly; modal music (dorian, mixolydian) often reports the parallel
+  or relative key, and confidence is low when it is ambiguous.
+
+### normalize
+
+```
+omnisynth normalize <audio> --out out.wav [--lufs -14] [--ceiling -1] [--fade-in S] [--fade-out S] [--bit-depth 24] [--json]
+```
+
+Normalizes an existing file (WAV, or anything ffmpeg reads) exactly as
+`render --normalize` does, writing WAV (24-bit by default). Pass the input path
+as `--out` to overwrite it.
 
 ### sounds
 
@@ -270,10 +309,25 @@ download. Render reports include `cache: { hits, misses, failures }`.
 isolated Strudel frame plus `@strudel/soundfonts`, evaluates the code with the
 Strudel transpiler, queries the pattern over the render span (`queryArc` with
 the cycle tempo) and schedules each onset, in time order, into superdough on an
-`OfflineAudioContext`. This is upstream `renderPatternAudio` with two changes:
-the buffer is returned as PCM instead of downloaded through an `<a>` tag, and
-stems are produced by rendering each orbit's haps separately. Output is written
-as stereo WAV.
+`OfflineAudioContext`. This starts from upstream `renderPatternAudio`, with
+these changes:
+
+- The buffer is returned as PCM instead of downloaded through an `<a>` tag.
+- Voices are scheduled while rendering, in onset order, about 0.2 s ahead of
+  the render position at fixed suspension points, instead of all before
+  rendering starts. Released voices leave the graph, so render time is linear
+  in length (96 s of drums renders in about 2 s).
+- Superdough's voice stealing is turned off. It assumes a live clock: offline,
+  once 128 notes were scheduled, every new note faded an older sample voice
+  from t=0, and kicks sank 10–15 dB over long renders. `--max-polyphony` /
+  `setMaxPolyphony()` apply a limit against the voices actually sounding.
+- A note that fails (an undecodable soundfont zone, a bad value) is logged and
+  skipped instead of stalling the render; soundfont zones that do not decode
+  are first retried from the instrument's next font variant.
+- Stems render each orbit in a fresh page (no audio nodes shared across
+  contexts) and get the mix's gain envelope.
+
+Output is written as stereo WAV.
 
 **Tone songs.** The real `AudioEngine` runs on a Tone `OfflineContext` backed by
 a native `OfflineAudioContext`, which stays the global Tone context for the
@@ -282,8 +336,8 @@ offline, so Transport scheduling, sections, per-section meter/tempo,
 modulation, automation and evolution happen as in the app. Reverb impulse
 responses are generated before the clock runs. The engine starts its transport
 50 ms in, so Tone renders begin with 50 ms of silence. Tone songs render at
-roughly 2–4× real time; Strudel renders at 2–50× real time depending on voice
-count and per-voice effects.
+roughly 2–4× real time; Strudel renders at 10–50× real time depending on voice
+count and per-voice effects, linear in length.
 
 **Determinism.** `Math.random` is replaced with a seeded generator (`--seed`)
 before any page script runs and in every AudioWorklet scope; every render runs
@@ -392,7 +446,7 @@ General rules for genre results:
   (`gretsch:13` kick, `:20` snare, `:21` ghost, `:19` ride, `:4` closed hat,
   `:10` foot hat) and `crackle`. `omnisynth sounds --bank <preset>` lists names.
 - **Harmony.** `chord("<Dm9 G13 C^9>").voicing()` voice-leads chord symbols
-  (iReal notation: `^7` = major 7th, `m9`, `7#9`, `7b13`, `^7#11`, `7alt`).
+  in iReal notation; see [chord spellings](#chord-spellings) below.
   `n("0 2 4").chord(...).mode("root:d2").voicing()` picks chord tones for bass.
   `n("0 2 4 6").scale("D3:dorian")` writes scale degrees.
 - **Keys.** `s("gm_epiano1")` (Rhodes), `gm_epiano2` (DX), `piano` (Salamander,
@@ -407,6 +461,44 @@ General rules for genre results:
   `.lastOf(4, f)` for fills, `.lpf(sine.range(400, 3000).slow(8))` for sweeps.
 - **Mix.** Keep layer gains 0.2–0.9 and let `--normalize -14` set loudness;
   use `.orbit(n)` to split layers for `--stems` and ducking.
+- **Group levels: use `.postgain()`.** `gain` is a per-event control, so
+  `stack(a.gain(0.8), b.gain(0.3)).gain(0.5)` replaces both layers' gains with
+  0.5. `stack(a.gain(0.8), b.gain(0.3)).postgain(0.5)` scales the group and
+  keeps the balance. Same for `arrange` sections and helper functions that
+  return stacks.
+- **Quotes.** Double quotes and backticks are mini-notation in Strudel
+  (`"bd ~ sd"`, `` `<a b>` ``). Use single quotes for plain JavaScript strings:
+  labels, object keys, values you build with `+` or `.join()`. A plain string
+  in double quotes is parsed as a pattern, and `"<" + p + ">"` with a pattern
+  `p` fails with a mini-notation parse error or `not a note: "object"`. To
+  build a pattern from strings, join them in single quotes and call
+  `mini('<' + parts.join(' ') + '>')`.
+- **Breaks.** `breaks125` is a one-bar loop recorded at 125 bpm.
+  `s("breaks125").fit().chop(16)` follows your tempo: `fit()` stretches the
+  sample to the event (one cycle), `chop(16)` cuts it into 16 slices that each
+  play in their own slot, so you can mask or re-sequence hits and it stays
+  locked to `setcpm`. `.slice(16, "0 2 4 …")` picks slices in a new order.
+  `.speed(92/125)` changes the playback rate and pitch together: the loop plays
+  at 92 bpm but a fourth lower and darker, which suits a dusty layer under the
+  chopped one but does not stay in sync if the tempo changes.
+
+### Chord spellings
+
+The voicing dictionary (`@strudel/tonal`, iReal Pro symbols) recognizes, on
+any root (`C`, `Db`, `F#` …):
+
+| Quality | Spellings |
+| --- | --- |
+| Triads | `C` (major), `Cm` / `C-`, `Co` (diminished), `Caug`, `Csus`, `C5` |
+| Major | `C^`, `C^7` (also `CM7`), `C^9` (also `CM9`), `C^13`, `C^7#11`, `C^9#11`, `C^7#5`, `C6`, `C69`, `Cadd9`, `C2` |
+| Minor | `Cm7` / `C-7`, `Cm9`, `Cm11`, `Cm6`, `Cm69`, `Cm^7`, `Cm^9`, `Cmadd9`, `Cmb6`, `Cm#5` |
+| Dominant | `C7`, `C9`, `C11`, `C13`, `C7b9`, `C7#9`, `C7#11`, `C7b5`, `C7#5`, `C9#11`, `C9b5`, `C9#5`, `C7b13`, `C7#9#5`, `C7#9b5`, `C7#9#11`, `C7b9#11`, `C7b9b5`, `C7b9#5`, `C7b9#9`, `C7b9b13`, `C7alt`, `C13#11`, `C13b9`, `C13#9` |
+| Suspended | `C7sus`, `C9sus`, `C13sus`, `C7b9sus`, `C7b13sus`, `C7susadd3` |
+| Half / fully diminished | `Ch`, `Ch7` / `Cm7b5`, `Ch9`, `Co7` |
+
+Not recognized (they voice to nothing, and `check` warns): `Cmaj7` (write
+`C^7`), `Cmin7` (write `Cm7`), `Cdim7` (write `Co7`), `C7sus4` / `B7sus4`
+(write `C7sus`), `C9sus4` (write `C9sus`), `G7sus2`, `Cm7#5`.
 
 Two complete ~50 s tracks made with these techniques are in `cli/examples/`:
 `dusty-86.strudel` (boom bap / trip hop, 86 bpm, MPC60 + break + Rhodes + upright)
@@ -526,6 +618,23 @@ stack(
 )
 ```
 
+### Breaks: fit().chop() vs speed()
+
+```js
+// @samples dirt
+// Layering a break at the song tempo, 92 bpm. breaks125 is a one-bar loop recorded at 125 bpm.
+// fit() stretches each event's sample to the event length (so the whole loop spans one cycle),
+// chop(16) cuts it into 16 slices that each play in their own slot: tempo follows setcpm and
+// the slices can be re-sequenced or masked. speed() instead changes playback rate and pitch
+// together: speed(92/125) plays the loop at 92 bpm but a fourth lower and darker.
+setcpm(92/4)
+stack(
+  s("breaks125").fit().chop(16).mask("1 1 1 1 1 1 1 1 1 1 1 1 <1 0> 1 1 1").postgain(0.7),
+  s("breaks125").speed(92/125).lpf(900).postgain(0.25),
+  s("bd ~ ~ bd ~ ~ bd ~").gain(0.6)
+).postgain(0.9)
+```
+
 ### Lofi texture (crackle, coarse, crush)
 
 ```js
@@ -543,7 +652,7 @@ stack(
 
 ```sh
 bun run test:cli         # argument parsing, WAV encode/decode, BS.1770, limiter, timelines
-bun run test:cli:smoke   # headless renders, determinism, Tone meter/tempo changes, compose loop, recipes
+bun run test:cli:smoke   # renders, determinism, >128-voice level, stems sum, Tone meter/tempo, analyze, compose loop, recipes
 bun run typecheck
 ```
 
@@ -556,8 +665,8 @@ runs against a local mock of Ditto Router and spends no credits.
 - Rendering needs Playwright's Chromium (or `OMNISYNTH_CHROMIUM`).
 - Determinism is exact except for the ≤ 1 LSB summation-order residue
   described above.
-- Strudel stems are per orbit. Global effects that cross orbits (ducking one
-  orbit from another) are applied only in the full mix.
+- Strudel stems are per orbit. With `--max-polyphony`, voice stealing is
+  decided per stem pass, so stems sum to the mix only approximately.
 - Tone songs render the arrangement once (no loop); `--seconds` longer than the
   arrangement loops it as the app does.
 - The bridge commands need the desktop app running; without it `status` reports

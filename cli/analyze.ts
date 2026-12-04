@@ -2,10 +2,12 @@
  * `omnisynth analyze`: measurements an agent can use as a listening proxy.
  * Tempo/key/brightness come from the app's own analysis (src/lib/audio-analysis.ts).
  */
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { analyzeChannels } from "../src/lib/audio-analysis.ts";
 import { integratedLoudness, rmsDb, round, samplePeak, toDb } from "./dsp.ts";
-import { decodeWav } from "./wav.ts";
+import { estimateKey, estimateTempo } from "./music-features.ts";
+import { decodeWav, type DecodedWav } from "./wav.ts";
 
 export interface EnergyWindow {
   start: number;
@@ -31,7 +33,11 @@ export interface AnalyzeReport {
   silent: boolean;
   bpm: number;
   bpmConfidence: number;
+  /** Second-best tempo (often the half/double or the 3/2 swing alias). */
+  bpmAlternative: number;
   key: string;
+  keyConfidence: number;
+  keyAlternatives: string[];
   brightnessHz: number;
   bassRatio: number;
   windowSec: number;
@@ -69,6 +75,8 @@ export function analyzePcm(channels: Float32Array[], sampleRate: number, opts: {
   let trail = 0;
   while (trail < frames - lead && !loudAt(frames - 1 - trail)) trail++;
   const features = frames > sampleRate ? analyzeChannels(channels, sampleRate) : null;
+  const tempo = estimateTempo(channels, sampleRate);
+  const key = estimateKey(channels, sampleRate);
   return {
     file: opts.file ?? "",
     durationSec: round(frames / sampleRate, 3),
@@ -80,9 +88,12 @@ export function analyzePcm(channels: Float32Array[], sampleRate: number, opts: {
     rmsDb: round(rmsDb(channels)),
     clippedFraction: round(clipped / Math.max(1, frames * channels.length), 6),
     silent: peak < threshold,
-    bpm: features?.bpm ?? 0,
-    bpmConfidence: features?.bpmConfidence ?? 0,
-    key: features ? `${features.key} ${features.scale}` : "",
+    bpm: tempo.bpm,
+    bpmConfidence: tempo.confidence,
+    bpmAlternative: tempo.alternative,
+    key: key.key,
+    keyConfidence: key.confidence,
+    keyAlternatives: key.alternatives,
     brightnessHz: features?.brightnessHz ?? 0,
     bassRatio: features?.bassRatio ?? 0,
     windowSec,
@@ -93,9 +104,47 @@ export function analyzePcm(channels: Float32Array[], sampleRate: number, opts: {
   };
 }
 
+/**
+ * Decode WAV directly; anything else (mp3, m4a, mp4, flac, ogg, aiff, …) through
+ * ffmpeg to 32-bit float WAV at the source sample rate (first audio stream).
+ */
+export function decodeAudioFile(file: string): DecodedWav & { via: "wav" | "ffmpeg" } {
+  const bytes = new Uint8Array(readFileSync(file));
+  try {
+    return { ...decodeWav(bytes), via: "wav" };
+  } catch (error) {
+    let out: Buffer;
+    try {
+      out = execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-v", "error", "-nostdin", "-i", file, "-map", "0:a:0", "-ac", "2", "-c:a", "pcm_f32le", "-f", "wav", "-"], { maxBuffer: 2 * 1024 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (ffmpegError) {
+      const detail = (ffmpegError as { code?: string; stderr?: Buffer }).code === "ENOENT" ? "ffmpeg is not installed" : String((ffmpegError as { stderr?: Buffer }).stderr ?? ffmpegError).trim().split("\n").slice(-1)[0];
+      throw new Error(`cannot decode ${file}: not a WAV (${(error as Error).message}) and ffmpeg failed: ${detail}`);
+    }
+    // ffmpeg writes a streaming header with unknown sizes; patch the data size to what we got.
+    const wav = new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+    return { ...decodeWav(fixStreamedWav(wav)), via: "ffmpeg" };
+  }
+}
+
+function fixStreamedWav(bytes: Uint8Array): Uint8Array {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 12;
+  while (offset + 8 <= bytes.length) {
+    const id = String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+    const size = view.getUint32(offset + 4, true);
+    if (id === "data") {
+      const actual = bytes.length - offset - 8;
+      if (size === 0xffffffff || size === 0 || size > actual) view.setUint32(offset + 4, actual, true);
+      break;
+    }
+    offset += 8 + size + (size % 2);
+  }
+  return bytes;
+}
+
 export function analyzeFile(file: string, windowSec = 2): AnalyzeReport {
-  const wav = decodeWav(new Uint8Array(readFileSync(file)));
-  return analyzePcm(wav.channels, wav.sampleRate, { file, bitDepth: wav.bitDepth, windowSec });
+  const audio = decodeAudioFile(file);
+  return analyzePcm(audio.channels, audio.sampleRate, { file, bitDepth: audio.bitDepth, windowSec });
 }
 
 export function formatAnalyze(r: AnalyzeReport): string {
@@ -103,7 +152,8 @@ export function formatAnalyze(r: AnalyzeReport): string {
     `${r.file}`,
     `  duration     ${r.durationSec}s @ ${r.sampleRate} Hz, ${r.channels} ch, ${r.bitDepth}-bit`,
     `  loudness     ${r.lufs} LUFS integrated, RMS ${r.rmsDb} dBFS, peak ${r.peakDb} dBFS${r.clippedFraction > 0 ? `, clipped ${(r.clippedFraction * 100).toFixed(3)}%` : ""}`,
-    `  tempo/key    ≈${r.bpm} BPM (confidence ${r.bpmConfidence}), ≈${r.key}`,
+    `  tempo        ≈${r.bpm} BPM (confidence ${r.bpmConfidence}${r.bpmConfidence < 0.15 ? ", low: treat as a guess" : ""}; alternative ${r.bpmAlternative})`,
+    `  key          ≈${r.key} (confidence ${r.keyConfidence}${r.keyConfidence < 0.15 ? ", low" : ""}; also ${r.keyAlternatives.join(", ")})`,
     `  timbre       brightness ${r.brightnessHz} Hz, bass share ${Math.round(r.bassRatio * 100)}%`,
     `  silence      ${r.silent ? "SILENT" : `lead ${r.leadingSilenceSec}s, tail ${r.trailingSilenceSec}s`}`,
     `  energy/${r.windowSec}s   ${r.energySparkline}`,

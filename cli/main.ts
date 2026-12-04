@@ -6,7 +6,10 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
-import { analyzeFile, formatAnalyze } from "./analyze.ts";
+import { analyzeFile, decodeAudioFile, formatAnalyze } from "./analyze.ts";
+import { applyFades, integratedLoudness, normalizeLoudness, round, samplePeak, toDb } from "./dsp.ts";
+import { encodeWav } from "./wav.ts";
+import { writeFileSync } from "node:fs";
 import { ArgError, bool, bpmToCps, formatHelp, list, num, parseArgs, parseMeter, str, type FlagSpecs } from "./args.ts";
 import { bridgeCall, bridgeGenerate, bridgeState, bridgeStatus, bridgeTools } from "./bridge-client.ts";
 import { openRenderHost } from "./browser.ts";
@@ -72,9 +75,22 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
     flags: { cycles: { type: "number", description: "cycles to query (default 8)" }, ...tempo, engine: { type: "string", value: "tone|strudel", description: "for song files" }, ...assets, ...common },
   },
   analyze: {
-    usage: "omnisynth analyze <file.wav> [--window 2] [--json]",
-    summary: "duration, peak, integrated LUFS, RMS, BPM/key estimate, energy over time",
+    usage: "omnisynth analyze <audio> [--window 2] [--json]",
+    summary: "duration, peak, integrated LUFS, RMS, tempo and key estimates, energy over time (WAV, or anything ffmpeg reads)",
     flags: { window: { type: "number", value: "S", description: "energy window seconds (default 2)" }, ...common },
+  },
+  normalize: {
+    usage: "omnisynth normalize <audio> --out out.wav [--lufs -14] [--ceiling -1] [--fade-in S] [--fade-out S] [--json]",
+    summary: "loudness-normalize an existing file (any WAV, or anything ffmpeg reads) to WAV",
+    flags: {
+      out: { type: "string", value: "FILE", description: "output WAV (required; may equal the input to overwrite it)" },
+      lufs: { type: "number", value: "LUFS", description: "integrated loudness target (default -14)" },
+      ceiling: { type: "number", value: "dBFS", description: "limiter ceiling (default -1)" },
+      "fade-in": { type: "number", value: "S", description: "fade-in seconds before normalizing" },
+      "fade-out": { type: "number", value: "S", description: "fade-out seconds before normalizing" },
+      "bit-depth": { type: "number", description: "16, 24 (default) or 32 (float)" },
+      ...common,
+    },
   },
   sounds: {
     usage: "omnisynth sounds [--bank tidal-drum-machines] [--type sample] [--filter bd] [--json]",
@@ -132,7 +148,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
   },
 };
 
-const ORDER = ["render", "check", "analyze", "sounds", "compose", "remember", "status", "tools", "call", "state", "generate"];
+const ORDER = ["render", "check", "analyze", "normalize", "sounds", "compose", "remember", "status", "tools", "call", "state", "generate"];
 
 function mainHelp(): string {
   return [
@@ -288,10 +304,26 @@ async function run(argv: string[]): Promise<number> {
       return 0;
     }
     case "analyze": {
-      const file = needFile(positionals[0], "WAV file");
+      const file = needFile(positionals[0], "audio file");
       const report = analyzeFile(file, num(flags, "window") ?? 2);
       out(json, report, () => formatAnalyze(report));
       return report.silent ? 1 : 0;
+    }
+    case "normalize": {
+      const file = needFile(positionals[0], "audio file");
+      const outPath = str(flags, "out");
+      if (!outPath) throw new ArgError("--out is required (pass the input path to overwrite it)");
+      const bitDepth = num(flags, "bit-depth") ?? 24;
+      if (![16, 24, 32].includes(bitDepth)) throw new ArgError("--bit-depth must be 16, 24 or 32");
+      const target = num(flags, "lufs") ?? -14;
+      const audio = decodeAudioFile(file);
+      applyFades(audio.channels, audio.sampleRate, num(flags, "fade-in") ?? 0, num(flags, "fade-out") ?? 0);
+      const report = normalizeLoudness(audio.channels, audio.sampleRate, target, num(flags, "ceiling") ?? -1);
+      if (!Number.isFinite(report.inputLufs)) throw new Fail(`${basename(file)} is silent; nothing to normalize`, report);
+      writeFileSync(resolve(outPath), encodeWav(audio.channels, audio.sampleRate, bitDepth as BitDepth));
+      const payload = { ok: true, input: file, out: resolve(outPath), decodedVia: audio.via, sampleRate: audio.sampleRate, ...report, lufs: round(integratedLoudness(audio.channels, audio.sampleRate)), peakDb: round(toDb(samplePeak(audio.channels))) };
+      out(json, payload, () => `wrote ${payload.out}: ${report.inputLufs} → ${payload.lufs} LUFS (gain ${report.gainDb} dB, limiter ${report.limiterReductionDb} dB, peak ${payload.peakDb} dBFS)`);
+      return 0;
     }
     case "sounds": {
       const banks = resolveBanks(list(flags, "bank"));

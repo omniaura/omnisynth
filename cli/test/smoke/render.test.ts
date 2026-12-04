@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
+import { execFileSync } from "node:child_process";
 import { analyzeFile } from "../../analyze.ts";
 import { openRenderHost, type RenderHost } from "../../browser.ts";
 import { checkStrudel, loadInput, renderInput } from "../../render.ts";
@@ -201,4 +202,68 @@ test("check flags unknown chord symbols, silent layers, non-notes, mini-notation
   const call = await checkStrudel(`setMeter(7, 8)\nsetcpm(112/3.5)\ns("sbd*7")`, { host });
   assert.deepEqual(call.meter, [7, 8]);
   assert.equal(call.bpm, 112);
+});
+
+test("stems sum to the mix (filters, reverb, ducking, normalize + limiter)", async () => {
+  const file = join(dir, "stems.strudel");
+  writeFileSync(
+    file,
+    `setcpm(100/4)
+stack(
+  s("sbd*4").duckorbit(3).duckdepth(0.8).gain(0.9).orbit(1),
+  s("white*8").hpf(800).decay(0.05).sustain(0).gain(0.3).orbit(2),
+  note("<c2 eb2>").s("sawtooth").lpf(600).room(0.4).sustain(0.8).gain(0.3).orbit(3),
+  s("crackle*8").density(0.1).gain(0.4).orbit(4)
+)`,
+  );
+  const out = join(dir, "mixdown.wav");
+  const r = await renderInput(loadInput(file), { out, cycles: 6, stems: true, normalize: -12, fadeOut: 1, host, seed: 9 });
+  assert.equal(r.ok, true, r.error ?? "");
+  assert.deepEqual(r.stems?.map((s) => s.orbit), [1, 2, 3, 4]);
+  for (const s of r.stems ?? []) assert.ok(s.lufs > -60, `orbit ${s.orbit} stem is silent (${s.lufs} LUFS)`);
+  const mix = decodeWav(new Uint8Array(readFileSync(out))).channels;
+  const stems = (r.stems ?? []).map((s) => decodeWav(new Uint8Array(readFileSync(s.path))).channels);
+  let err = 0;
+  let sig = 0;
+  for (let c = 0; c < 2; c++) {
+    for (let i = 0; i < mix[c].length; i++) {
+      let sum = 0;
+      for (const st of stems) sum += st[c][i];
+      err += (sum - mix[c][i]) ** 2;
+      sig += mix[c][i] ** 2;
+    }
+  }
+  const residualDb = 10 * Math.log10(err / sig);
+  assert.ok(residualDb < -50, `stems differ from the mix by ${residualDb.toFixed(1)} dB`);
+});
+
+const hasFfmpeg = (() => {
+  try {
+    execFileSync("ffmpeg", ["-version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+test("analyze estimates key and swung tempo, and reads ffmpeg formats", async () => {
+  const keyFile = join(dir, "fmaj.strudel");
+  writeFileSync(keyFile, `setcpm(90/4)\nstack(chord("<F^7 Bb^7 C7 F^7>").voicing().s("triangle").gain(0.25), note("<f2 bb1 c2 f2>").s("sine").gain(0.4), s("sbd*4").gain(0.5))`);
+  const keyWav = join(dir, "fmaj.wav");
+  await renderInput(loadInput(keyFile), { out: keyWav, cycles: 12, host });
+  const k = analyzeFile(keyWav);
+  assert.equal(k.key, "F major", JSON.stringify({ key: k.key, alt: k.keyAlternatives }));
+  const swingFile = join(dir, "swing.strudel");
+  writeFileSync(swingFile, `setcpm(86/4)\nstack(s("sbd ~ ~ sbd ~ ~ sbd ~, ~ ~ ~ ~ white ~ ~ ~").gain(0.8), s("white*16").hpf(8000).decay(0.03).sustain(0).gain("[0.2 0.08]*8")).swingBy(1/6, 4)`);
+  const swingWav = join(dir, "swing.wav");
+  await renderInput(loadInput(swingFile), { out: swingWav, seconds: 30, host });
+  const t = analyzeFile(swingWav);
+  assert.ok(Math.abs(t.bpm - 86) <= 1.5, `swung 86 bpm estimated as ${t.bpm} (alt ${t.bpmAlternative})`);
+  if (hasFfmpeg) {
+    const m4a = join(dir, "fmaj.m4a");
+    execFileSync("ffmpeg", ["-v", "error", "-y", "-i", keyWav, "-c:a", "aac", m4a]);
+    const a = analyzeFile(m4a);
+    assert.ok(Math.abs(a.durationSec - k.durationSec) < 0.1);
+    assert.equal(a.key, "F major");
+  }
 });

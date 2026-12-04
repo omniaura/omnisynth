@@ -1,0 +1,567 @@
+# OmniSynth CLI
+
+`omnisynth` is the agent-facing command line for OmniSynth. It renders
+Strudel code and OmniSynth songs to WAV without the app, checks code in a
+fraction of a second, measures audio, lists every sound it can call, composes
+tracks with the Producer on Ditto Router credits, and drives the desktop app
+through its local bridge when the app is running.
+
+Everything is non-interactive. Every command takes `--json` (machine-readable
+stdout) and `--quiet` (no progress on stderr). Exit codes: `0` success, `1`
+failure (render/check errors, silent audio from `analyze`, app not running for
+`status`), `2` usage error. With `--json`, failures print
+`{ "ok": false, "error": "…", "detail": {…} }` on stdout.
+
+- [Install and run](#install-and-run)
+- [Commands](#commands)
+- [Tempo, cycles and meters](#tempo-cycles-and-meters)
+- [Sounds, sample banks and the offline cache](#sounds-sample-banks-and-the-offline-cache)
+- [Rendering details](#rendering-details)
+- [Ditto integration](#ditto-integration)
+- [Strudel cookbook](#strudel-cookbook)
+- [Tests](#tests)
+- [Limitations](#limitations)
+
+## Install and run
+
+From a checkout (after `bun install`):
+
+```sh
+bun cli/omnisynth.mjs --help      # Bun
+node cli/omnisynth.mjs --help     # Node >= 22 (TypeScript is type-stripped)
+npm link && omnisynth --help      # put the `omnisynth` bin on PATH
+```
+
+The CLI is a development tool that runs from a checkout with dev dependencies
+installed: rendering runs in headless Chromium through Playwright, and
+`playwright-core` and `@strudel/soundfonts` are dev dependencies, so neither is
+added to the packaged desktop app. If Chromium is missing: `bunx playwright-core install
+chromium-headless-shell`, or point `OMNISYNTH_CHROMIUM` at a Chrome/Chromium
+binary. The first command builds the headless render page
+(`cli/render-page/` → `dist-cli/render-page/`) with Vite; later commands reuse it
+until its sources change.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `render <file> --out track.wav` | Render a `.strudel`/`.js` file or an `.omnisynth.json` song to WAV |
+| `check <file>` | Evaluate without rendering: errors, unknown sounds, onsets per cycle (Strudel) or structure and section timeline (Tone) |
+| `analyze <wav>` | Duration, peak, integrated LUFS, RMS, BPM/key estimate, brightness, energy over time |
+| `sounds` | Synths, General MIDI soundfonts, sample-bank sounds, Tone instruments, effects, bank presets |
+| `compose "<brief>" --out song.strudel` | The Producer writes, checks, repairs (and optionally renders) a track on Ditto Router credits |
+| `remember <file>` | Save a track you made to your Ditto memories |
+| `status` | Is the desktop app running? Bridge port, version, current song |
+| `tools` | The running app's DAW tool catalog |
+| `call <tool> --args '{…}'` | Run one DAW tool in the running app |
+| `state` | The running app's compact song state |
+| `generate "<prompt>"` | Run the in-app Producer on a prompt |
+
+### render
+
+```
+omnisynth render <file.strudel|.js|.omnisynth.json> --out track.wav [flags]
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--out FILE` | Output WAV (required) |
+| `--seconds N` | Length in seconds. Strudel default: 8 cycles. Tone default: one pass through the arrangement (8 bars if there is none) |
+| `--cycles N` | Length in Strudel cycles (one cycle = one bar). Strudel only |
+| `--bpm N` | Quarter-note BPM. Strudel: overrides `setcpm`/`setcps` in the code using `--meter` (default 4/4). Tone: sets the song tempo and scales every section tempo by the same ratio, so tempo changes are kept |
+| `--cps N` | Strudel cycles per second; overrides the code and `--bpm` |
+| `--meter B/U` | e.g. `7/8`. Strudel: used to turn `--bpm` into cps. Tone: replaces the song's default meter (sections with their own meter keep it) |
+| `--sample-rate N` | Hz, default 48000 |
+| `--bit-depth 16\|24\|32` | 16 (default) and 24 are PCM, 32 is IEEE float |
+| `--fade-in S` / `--fade-out S` | Sine fades, applied before normalization |
+| `--tail S` | Extra seconds after the last onset so reverb and delay tails ring out |
+| `--normalize LUFS` | Normalize integrated loudness (ITU-R BS.1770-4, K-weighted, gated) to the target, then peak-limit; see [Loudness](#loudness) |
+| `--ceiling dBFS` | Limiter ceiling with `--normalize`, default -1 |
+| `--stems` | Also write one WAV per Strudel orbit: `track.orbit1.wav`, `track.orbit2.wav`, … |
+| `--engine tone\|strudel` | For song files: which engine to render (default: the song's selected engine) |
+| `--samples BANK` | Load a sample bank preset or URL first (repeatable, or comma-separated) |
+| `--seed N` | Seed for `Math.random` (noise, reverb impulses, Tone/OmniSynth randomness). Default 0 |
+| `--offline` | Never touch the network; only cached assets |
+| `--analyze` | Append the `analyze` report of the output |
+
+Inputs:
+
+- **Strudel** (`.strudel`, `.js`, anything not JSON): upstream Strudel 1.3 code,
+  exactly what the app's Strudel engine runs. `setcpm`/`setcps`, `samples()`,
+  `$:` labels, `hush`, `all`/`each` work. Visual functions (`pianoroll`,
+  `scope`, …) are accepted and ignored.
+- **OmniSynth song** (`.omnisynth.json`): rendered by the real Tone engine
+  (`src/engine/engine.ts`) with its sections, per-section meter and tempo,
+  arrangement, patches, FX, modulation and evolution. If the project file
+  carries Strudel code (`strudel.code`) and Strudel was the selected engine, the
+  Strudel code is rendered instead; `--engine` picks explicitly.
+
+```sh
+omnisynth render beat.strudel --out beat.wav --cycles 16 --tail 2 --fade-out 3 --normalize -14
+omnisynth render songs/fractal-syncopation-engine.omnisynth.json --out fractal.wav --seconds 60
+omnisynth render groove.strudel --out groove.wav --bpm 112 --meter 7/8 --cycles 24 --stems
+```
+
+### check
+
+```
+omnisynth check <file> [--cycles 8] [--bpm N --meter B/U | --cps N] [--samples BANK] [--json]
+```
+
+Strudel: evaluates the code, loads the banks it names, queries `--cycles`
+cycles, and reports evaluation errors, every sound name that is not loaded,
+tempo, onsets per cycle, the sounds used (with their type) and orbits. It also
+lints mistakes that evaluate but play nothing (for example `Cmaj7` chord
+symbols, which voice to nothing; write `C^7`). Tone songs: validates structure
+and instrument names and prints the section timeline (start, bars, meter,
+tempo). Typical runtime is 0.3–1 s, so call it on every draft.
+
+```json
+{ "ok": true, "cps": 0.5333, "secondsPerCycle": 1.875, "eventsPerCycle": [29, 30, 29, 30],
+  "sounds": { "gm_epiano1": { "events": 120, "type": "soundfont" } }, "orbits": [1], "warnings": [] }
+```
+
+### analyze
+
+```
+omnisynth analyze <file.wav> [--window 2] [--json]
+```
+
+Reports duration, sample rate, peak (dBFS), integrated loudness (LUFS,
+BS.1770-4), RMS, clipped fraction, leading/trailing silence, estimated BPM and
+key, brightness (spectral centroid), bass share and energy per window (RMS,
+peak and 0–1 relative energy, plus a sparkline). The BPM/key/brightness
+estimates come from the app's own `src/lib/audio-analysis.ts`; treat the BPM as
+a rough check (swing and half-time often fold to a related tempo). Exits 1 when
+the file is silent.
+
+### sounds
+
+```
+omnisynth sounds [--bank BANK]... [--type synth|soundfont|sample|tone|effects|banks] [--filter TEXT] [--json]
+```
+
+Lists Strudel synths (`sine`, `sawtooth`, `supersaw`, `sbd`, `white`, `crackle`, …),
+the 125 General MIDI soundfont instruments (`gm_epiano1`, `gm_acoustic_bass`, …),
+sample names in the banks you pass (with the number of variants, e.g.
+`gretsch(24)`, usable as `s("gretsch:13")` or `.n(13)`), the Tone engine's
+instrument ids and effect types. `--type banks` prints the bank presets and
+their licenses.
+
+### compose
+
+```
+omnisynth compose "<brief>" --out song.strudel [--engine strudel|tone] [--meter 7/8] [--bpm 112]
+  [--key "D dorian"] [--seconds 90] [--taste] [--remember] [--render track.wav] [--normalize -14]
+  [--model ID] [--max-turns 16] [--samples BANK] [--seed N] [--json]
+```
+
+See [Ditto integration](#ditto-integration).
+
+### remember
+
+```
+omnisynth remember <file> [--note "intro music for the onboarding video"] [--json]
+```
+
+Saves a short memory about a WAV, Strudel file or song to Ditto with
+`heyditto save --source omnisynth --source-context <file name>`.
+
+### Bridge commands (desktop app running)
+
+```
+omnisynth status [--json]
+omnisynth tools [--json]
+omnisynth call <tool> --args '{"bpm": 112}' [--json]
+omnisynth state [--json]
+omnisynth generate "<prompt>" [--attach file]... [--mode new|iterate] [--no-wait] [--json]
+```
+
+These read the bridge discovery file described in
+[DITTO_DESKTOP.md](DITTO_DESKTOP.md) (`~/Library/Application Support/OmniSynth/bridge.json`
+on macOS, `%APPDATA%\OmniSynth\bridge.json` on Windows,
+`$XDG_CONFIG_HOME/omnisynth/bridge.json` on Linux; `OMNISYNTH_QA_USER_DATA_DIR`
+overrides), check `GET /health`, and call `GET /tools`, `POST /tools/:name`,
+`GET /state` and `POST /generate` with the per-launch bearer token. The token is
+never printed. `status` exits 1 when the app is not running and says whether a
+stale discovery file was found.
+
+```sh
+omnisynth status --json
+omnisynth call set_bpm --args '{"bpm": 112}'
+omnisynth call evaluate_strudel --args "$(jq -Rs '{code: .}' groove.strudel)"
+omnisynth generate "make the hats evolve every 2 bars" --mode iterate
+```
+
+## Tempo, cycles and meters
+
+Strudel counts time in **cycles**. The CLI (like Strudel's `setcpm(bpm/4)`
+idiom) treats one cycle as one bar, and BPM always means quarter notes per
+minute:
+
+```
+cps = bpm / 60 / (beats × 4 / unit)        setcpm(bpm / (beats × 4 / unit))
+4/4 at 120 bpm  → cps 0.5     setcpm(120/4)
+7/8 at 112 bpm  → cps 0.5333  setcpm(112/3.5)   (a 7/8 bar is 3.5 quarter notes)
+5/4 at 100 bpm  → cps 0.3333  setcpm(100/5)
+11/8 at 132 bpm → cps 0.4     setcpm(132/5.5)
+```
+
+Inside one cycle, the number of steps sets the subdivision: `"bd ~ sd bd ~ sd ~"`
+is a 7/8 bar of eighth notes when the cycle is 3.5 quarter notes long. For
+meters that change while the pulse stays fixed, make one cycle one quarter note
+(`setcpm(bpm)`), slow each one-bar pattern to its length (5/4 → `.slow(5)`,
+11/8 → `.slow(5.5)`, 7/8 → `.slow(3.5)`) and sequence the sections with
+`arrange([cycles, pattern], …)`. See the odd-meter recipe.
+
+`setcpm`/`setcps` in the code set the render tempo. `--bpm`/`--cps` override
+them for that render only. `check` reports `cps`, `secondsPerCycle` and the
+4/4-equivalent BPM.
+
+Tone songs carry `bpm`, `timeSignature` and per-section `timeSignature`/`bpm`
+overrides; the renderer uses the engine's own Transport, so odd meters (7/8,
+5/4, 11/8, 13/16 …) and tempo changes between sections render exactly as the
+app plays them. The section's tempo takes effect on the bar line where it
+starts. `check` on a song prints the timeline.
+
+## Sounds, sample banks and the offline cache
+
+Built in, no download: Strudel synths (`sine`, `square`, `triangle`, `sawtooth`,
+`supersaw`, `pulse`, `sbd`, `white`, `pink`, `brown`, `crackle`, the `z_*`
+ZZFX sounds) and the General MIDI soundfonts from `@strudel/soundfonts`
+(fetched on first use, then cached).
+
+Sample banks are the ones the strudel.cc REPL loads. Name them with
+`--samples`, with a directive comment anywhere in the code, or with explicit
+`samples(...)` calls:
+
+```js
+// @samples tidal-drum-machines,piano,dirt
+samples('github:tidalcycles/dirt-samples')   // also works; the CLI awaits it before rendering
+```
+
+| Preset | Contents | License |
+| --- | --- | --- |
+| `tidal-drum-machines` | Classic drum machines from `felixroos/dough-samples` (RolandTR808, RolandTR909, LinnDrum, AkaiMPC60, …) via `.bank("RolandTR808")`, plus the strudel.cc short aliases (`tr808`, …) | No license file upstream (ritchse / geikha `tidal-drum-machines`, distributed for TidalCycles/Strudel use). Treat as unlicensed vintage drum-machine samples: fine for sketches; clear rights before commercial release |
+| `piano` | Salamander Grand Piano (`s("piano")`) | CC-BY 3.0, Alexander Holm (credit required) |
+| `vcsl` | Versilian Community Sample Library: orchestral, percussion, world | CC0 1.0 |
+| `emusp12` | E-mu SP-12 kit (`.bank("EmuSP12")`) | No license file upstream (`felixroos/dough-samples`) |
+| `dirt-lite` | The small Dirt-Samples subset strudel.cc preloads | No license file upstream (`tidalcycles/Dirt-Samples`) |
+| `dirt` | Full Dirt-Samples via `github:tidalcycles/dirt-samples`: breaks (`breaks125`, `breaks165`, `amencutup`), `gretsch` jazz kit, `jazz`, `bd`, `sn`, `hh`, `crackle`… | No license file upstream; collected for TidalCycles. Some breaks are sampled records: do not assume commercial clearance |
+| `mridangam` | Mridangam strokes | CC-BY-SA 4.0, Arthur Carabott; performer Harishankar V Menon |
+| `uzu-drumkit` | Minimal electronic kit made for Strudel | Unlicense |
+| `default` | Everything strudel.cc preloads (tidal-drum-machines, piano, dirt-lite, emusp12, vcsl, mridangam) | Union of the above |
+| General MIDI soundfonts (`gm_*`) | WebAudioFont data (`felixroos/webaudiofontdata`), FluidR3 / GeneralUser GS / JCLive / Aspirin / Chaos SF2 sources | Mixed per source font: FluidR3 is MIT, GeneralUser GS has its own permissive license; check `surikov/webaudiofont` (GPL-3.0 player) and `felixroos/webaudiofontdata` before redistribution |
+
+Any `https://…` sample map or `github:user/repo[/branch]` works too.
+
+**Cache.** Every HTTP(S) request the render page makes (sample maps, sample
+audio, soundfont data) is intercepted with Playwright route handling and served
+from `~/.cache/omnisynth/samples/<host>/<sha256(url)>` (`$XDG_CACHE_HOME` and
+`OMNISYNTH_CACHE_DIR` override). Misses are downloaded once and stored with a
+small JSON sidecar (URL, status, content type, fetch time). After a render has
+succeeded once, re-rendering the same file needs no network and produces the
+same audio; `--offline` turns any cache miss into an error instead of a
+download. Render reports include `cache: { hits, misses, failures }`.
+
+## Rendering details
+
+**Strudel.** The render page imports the same Strudel 1.3 packages as the app's
+isolated Strudel frame plus `@strudel/soundfonts`, evaluates the code with the
+Strudel transpiler, queries the pattern over the render span (`queryArc` with
+the cycle tempo) and schedules each onset, in time order, into superdough on an
+`OfflineAudioContext`. This is upstream `renderPatternAudio` with two changes:
+the buffer is returned as PCM instead of downloaded through an `<a>` tag, and
+stems are produced by rendering each orbit's haps separately. Output is written
+as stereo WAV.
+
+**Tone songs.** The real `AudioEngine` runs on a Tone `OfflineContext` backed by
+a native `OfflineAudioContext`, which stays the global Tone context for the
+whole render. `importSong` + `play` run unchanged; Tone emulates its clock
+offline, so Transport scheduling, sections, per-section meter/tempo,
+modulation, automation and evolution happen as in the app. Reverb impulse
+responses are generated before the clock runs. The engine starts its transport
+50 ms in, so Tone renders begin with 50 ms of silence. Tone songs render at
+roughly 2–4× real time; Strudel renders at 2–50× real time depending on voice
+count and per-voice effects.
+
+**Determinism.** `Math.random` is replaced with a seeded generator (`--seed`)
+before any page script runs and in every AudioWorklet scope; every render runs
+in a fresh page; reverb impulse responses must be ready before rendering; and
+the `ended` handlers that superdough and Tone use to release voices are queued
+and applied at fixed suspension points of the offline render instead of
+whenever the main thread gets to them. Same input + same seed + same cached
+assets therefore give the same audio. One residue remains: Chromium sums the
+inputs of a node in an internal order that changes between processes, so where
+three or more voices overlap at one node a few samples can differ in the last
+float bits (at most 1 LSB at 16-bit, i.e. below -90 dBFS). The smoke tests
+assert this bound.
+
+### Loudness
+
+`--normalize LUFS` is integrated-loudness normalization, not peak or RMS
+normalization: it measures BS.1770-4 loudness (K-weighting, 400 ms blocks with
+75 % overlap, -70 LUFS absolute gate, -10 LU relative gate), applies the gain
+to reach the target, then runs a deterministic stereo-linked look-ahead peak
+limiter (5 ms look-ahead, 60 ms release) to keep sample peaks at or below
+`--ceiling` (default -1 dBFS), re-measures and repeats (three passes, with
+measurements rounded to 0.01 LU so the result is reproducible). The report lists input/output LUFS, total gain and the deepest
+limiter gain reduction; if that is more than ~6 dB, lower the loudest layer
+(usually the kick) rather than pushing the target. Common targets: -14
+(streaming/web video), -16 (podcasts/spoken word beds), -23 (broadcast).
+Sample peak is reported, not true peak.
+
+## Ditto integration
+
+`omnisynth` and the Ditto CLI (`heyditto`) work together:
+
+**Credentials.** `compose` sends inference to Ditto Router
+(`https://router.heyditto.ai/v1`, OpenAI-compatible `/chat/completions`) on your
+Ditto credits. Credential order:
+
+1. `OMNISYNTH_DITTO_KEY`: a router key, used as is.
+2. Your Ditto account from `DITTO_API_KEY` or the `heyditto login` config
+   (`~/.config/heyditto/cli/config.json`; `DITTO_CONFIG_DIR`/`XDG_CONFIG_HOME`
+   respected), the same file the desktop app reads (`shared/ditto-cli-login.ts`,
+   used by `electron/ditto.ts`). The account key is exchanged for a key on the
+   app's own `omnisynth-*` inference endpoint, exactly as the app's "Create
+   endpoint" does: passthrough mode, memory recall and **recording off**. The CLI
+   reuses an existing `omnisynth-*` endpoint (shared with the desktop app) or
+   creates one, mints a key named "OmniSynth CLI on <host>", and caches it in
+   `~/.config/omnisynth/cli-endpoint.json` (mode 0600). This matters: requests
+   made with the bare account key are recorded by the router into your memories,
+   so compose prompts would show up in later `--taste` searches. If the exchange
+   fails, the CLI falls back to the account key and says so in
+   `credentialWarning`.
+
+Keys are never printed; error bodies are redacted. `DITTO_ROUTER_BASE` and
+`DITTO_API_BASE` override the hosts. The report includes the credit balance
+before the run (`GET /v1/key`, which needs an endpoint key) and the run's cost.
+
+**compose.** The Producer runs headlessly with the app's Strudel composition
+instruction (`STRUDEL_SYSTEM` in `src/agent/instructions.ts`, shared with the
+in-app orchestrator) plus a CLI addendum and this document's cookbook. Its
+tools are:
+
+| Tool | Does |
+| --- | --- |
+| `check_strudel(code)` | the `check` command; errors and onsets per cycle come back as JSON |
+| `render_preview(code, seconds ≤ 20)` | offline render + `analyze` (LUFS, peak, energy per second, BPM estimate) |
+| `submit(code, title, notes)` | final answer; checked again, errors are returned for repair |
+
+It loops (default 16 turns) until a submission passes `check`. The output file
+gets a header comment (title, model, brief). With `--render`, the full track is
+rendered for `--seconds` with `--normalize` (default -14 LUFS) and a short
+fade-out, and the `analyze` report is included. `--engine tone` writes an
+`.omnisynth.json` SongFile instead, validated with `check_song` (structure,
+instrument ids, then a 2 s load into the real engine).
+
+`--meter`, `--bpm` and `--key` become explicit instructions, including the
+exact `setcpm(...)` expression for the meter.
+
+**Taste (`--taste`).** Runs
+`heyditto search "<taste queries>" "music like: <brief>" --output json --limit 5`
+and folds the de-duplicated memory titles and previews into the prompt as
+untrusted reference context. (heyditto 3.26 has no `--json` flag; `--output
+json` is its JSON switch.)
+
+**Remember (`--remember`, or `omnisynth remember <file>`).** Saves
+`OmniSynth composed "<title>" (<engine, meter, bpm, key>) from the brief: … <notes>`
+with `heyditto save --source omnisynth --source-context <file name> --output json`.
+Only the file name is sent, never a path. Opt-in only.
+
+```sh
+omnisynth compose "warm 7/8 jazz fusion for a product launch video, Rhodes and fretless bass" \
+  --meter 7/8 --bpm 120 --key "D dorian" --seconds 50 --taste --remember \
+  --out launch.strudel --render launch.wav --json
+```
+
+## Strudel cookbook
+
+Every recipe below is a file in `cli/recipes/` and is checked by
+`cli/test/smoke/recipes.test.ts`. Render any of them with
+`omnisynth render cli/recipes/<name>.strudel --out x.wav --cycles 8`.
+
+General rules for genre results:
+
+- **Tempo first.** `setcpm(bpm/4)` for 4/4; see the table above for odd meters.
+- **Real drums come from samples.** `// @samples tidal-drum-machines` and
+  `.bank("AkaiMPC60")` (boom bap), `"RolandTR808"` (trap, electro),
+  `"RolandTR909"` (house/techno), `"LinnDrum"` (80s); `// @samples dirt` for
+  `breaks125`/`breaks165`/`amencutup` breaks, the `gretsch` jazz kit
+  (`gretsch:13` kick, `:20` snare, `:21` ghost, `:19` ride, `:4` closed hat,
+  `:10` foot hat) and `crackle`. `omnisynth sounds --bank <preset>` lists names.
+- **Harmony.** `chord("<Dm9 G13 C^9>").voicing()` voice-leads chord symbols
+  (iReal notation: `^7` = major 7th, `m9`, `7#9`, `7b13`, `^7#11`, `7alt`).
+  `n("0 2 4").chord(...).mode("root:d2").voicing()` picks chord tones for bass.
+  `n("0 2 4 6").scale("D3:dorian")` writes scale degrees.
+- **Keys.** `s("gm_epiano1")` (Rhodes), `gm_epiano2` (DX), `piano` (Salamander,
+  needs `piano` bank), `gm_vibraphone`, `gm_drawbar_organ`, `gm_string_ensemble_1`.
+  **Bass:** `gm_acoustic_bass` (upright), `gm_electric_bass_finger`,
+  `gm_fretless_bass`, `gm_synth_bass_1`, or `s("sine")` sub.
+- **Groove.** `.swingBy(1/6, 4)` swings 16ths (try 1/8–1/5), `.degradeBy(0.1)`
+  and `.sometimesBy(0.2, x => x.ply(2))` humanize, `.gain("[0.5 0.3]*4")`
+  accents.
+- **Structure.** `arrange([bars, pattern], …)` for sections, `"<a b c>"` to
+  alternate per cycle, `.mask("<1 0 1 1>")` to drop layers, `.every(4, f)` /
+  `.lastOf(4, f)` for fills, `.lpf(sine.range(400, 3000).slow(8))` for sweeps.
+- **Mix.** Keep layer gains 0.2–0.9 and let `--normalize -14` set loudness;
+  use `.orbit(n)` to split layers for `--stems` and ducking.
+
+Two complete ~50 s tracks made with these techniques are in `cli/examples/`:
+`dusty-86.strudel` (boom bap / trip hop, 86 bpm, MPC60 + break + Rhodes + upright)
+and `fusion-7-8.strudel` (7/8 jazz fusion, Gretsch kit, Rhodes, finger bass,
+vibraphone). Render them with
+`omnisynth render cli/examples/dusty-86.strudel --out dusty.wav --cycles 18 --tail 2 --fade-out 3 --normalize -14`
+and `… fusion-7-8.strudel --out fusion.wav --cycles 30 --tail 2.5 --fade-out 3 --normalize -14`.
+
+### Boom bap / conscious hip hop drums with swing
+
+```js
+// @samples tidal-drum-machines,dirt
+// Boom bap / conscious hip hop drums, 88 bpm, MPC-style swing.
+setcpm(88/4)
+stack(
+  s("bd ~ ~ bd ~ ~ bd ~, ~ ~ sd ~").bank("AkaiMPC60").gain(0.9),
+  s("hh*8").bank("AkaiMPC60").gain("[0.5 0.3]*4"),
+  s("~ ~ ~ ~ ~ ~ ~ oh").bank("AkaiMPC60").gain(0.35).mask("<0 1>")
+).swingBy(1/6, 4)
+```
+
+### Trip hop
+
+```js
+// @samples dirt
+// Trip hop: slowed break, sub bass, dark Rhodes, dub delay. 76 bpm.
+setcpm(76/4)
+stack(
+  s("breaks165").fit().slice(8, "0 ~ 2 3 4 ~ 6 [7 7]").speed(0.88).lpf(5000).gain(0.7),
+  note("<a1 a1 f1 g1>").s("sine").decay(0.6).sustain(0.4).lpf(220).gain(0.6),
+  chord("<Am9 Am9 F^7 G7sus2>").voicing().s("gm_epiano1").room(0.4).delay(0.3).delaytime(3/8).delayfeedback(0.45).gain(0.4)
+)
+```
+
+### Jazz fusion in 7/8
+
+```js
+// 7/8 jazz fusion: one cycle = one bar of 7/8 (2+2+3), 112 quarter-note bpm.
+setcpm(112/3.5)
+stack(
+  s("sbd ~ ~ ~ sbd ~ ~, ~ ~ ~ ~ ~ ~ white").gain("0.8 0.4"),
+  s("white*7").hpf(9000).decay(0.04).sustain(0).gain("0.25 0.12 0.18 0.12 0.25 0.12 0.15"),
+  note("<[d2 ~ d2 a2 ~ c3 ~] [g2 ~ g2 d3 ~ f3 e3]>").s("gm_electric_bass_finger").gain(0.8),
+  chord("<Dm9 G13>").voicing().s("gm_epiano1").struct("~ x ~ x ~ ~ x").gain(0.45).room(0.3)
+)
+```
+
+### Prog: changing meters (5/4, 11/8, 7/8) at a steady pulse
+
+```js
+// Changing meters at a steady pulse: 5/4 → 11/8 → 7/8, four bars each.
+// Here one cycle is one quarter note (setcpm(bpm)), so a bar of 5/4 is 5 cycles,
+// 11/8 is 5.5 cycles and 7/8 is 3.5 cycles: write one bar per pattern and .slow() it to its length.
+// arrange([cycles, pattern], …) then plays each section for exactly that many cycles.
+setcpm(120)
+const five   = stack(s("sbd ~ white sbd white").gain(0.7),             note("d3 f3 a3 c4 e4").s("triangle"))
+const eleven = stack(s("sbd ~ ~ white ~ sbd ~ ~ white ~ ~").gain(0.7), note("d3 ~ f3 ~ a3 ~ c4 ~ e4 ~ g4").s("triangle"))
+const seven  = stack(s("sbd ~ white ~ sbd white ~").gain(0.7),         note("d3 f3 a3 c4 a3 f3 e3").s("triangle"))
+arrange(
+  [4 * 5,   five.slow(5)],
+  [4 * 5.5, eleven.slow(5.5)],
+  [4 * 3.5, seven.slow(3.5)]
+).decay(0.15).sustain(0).gain(0.35)
+```
+
+### Rhodes / piano voicings
+
+```js
+// Rhodes voicings with voicing(): chord symbols in, voice-led notes out.
+setcpm(84/4)
+stack(
+  chord("<Dm9 G13 C^9 A7b13>").voicing().s("gm_epiano1").struct("x ~ ~ x ~ x ~ ~").gain(0.5).room(0.35),
+  n("<0 3 1 2>").chord("<Dm9 G13 C^9 A7b13>").mode("root:d2").voicing().s("gm_acoustic_bass").gain(0.8)
+)
+```
+
+### Bass lines
+
+```js
+// Bass lines: scale degrees with n().scale(), octave jumps and slides on a sine sub + gm bass.
+setcpm(92/4)
+stack(
+  n("0 ~ 0 7 ~ 5 ~ 3").scale("D2:dorian").s("gm_fretless_bass").gain(0.8),
+  n("0 ~ ~ ~ 0 ~ ~ ~").scale("D1:dorian").s("sine").decay(0.4).sustain(0.2).gain(0.5)
+)
+```
+
+### Arrangement over time (arrange, every, mask, filter sweep)
+
+```js
+// @samples tidal-drum-machines
+// Arrangement over time: arrange() sections, every() fills, mask() drop-outs, a filter sweep.
+setcpm(90/4)
+const drums = stack(
+  s("bd ~ ~ bd ~ ~ bd ~").bank("RolandTR808"),
+  s("~ sd").bank("RolandTR808").every(4, (x) => x.ply(2)),
+  s("hh*8").bank("RolandTR808").gain(0.4)
+)
+const keys = chord("<Am7 Dm7 F^7 E7>").voicing().s("gm_epiano1").gain(0.4)
+const bass = note("<a1 d2 f1 e1>").s("gm_acoustic_bass").gain(0.8)
+arrange(
+  [4, stack(keys.lpf(sine.range(400, 3000).slow(4)))],
+  [8, stack(drums, keys, bass)],
+  [4, stack(drums.mask("<1 0 1 1>"), bass)],
+  [8, stack(drums, keys, bass)]
+)
+```
+
+### Sidechain-style ducking
+
+```js
+// Sidechain-style ducking: the kick on orbit 1 ducks the pad on orbit 2 (superdough duckorbit).
+setcpm(124/4)
+stack(
+  s("sbd*4").duckorbit(2).duckattack(0.2).duckdepth(0.9).gain(0.8),
+  chord("<Cm9 Ab^7>").voicing().s("sawtooth").lpf(1800).attack(0.05).release(0.3).gain(0.25).orbit(2)
+)
+```
+
+### Lofi texture (crackle, coarse, crush)
+
+```js
+// @samples dirt
+// Lofi texture: vinyl crackle, bit-crushed and sample-rate-reduced keys, a wobbly lowpass.
+setcpm(72/4)
+stack(
+  s("crackle*8").density(0.08).gain(0.5),
+  chord("<F^9 Em7 Dm9 C^9>").voicing().s("gm_epiano1").coarse(3).crush(7).lpf(sine.range(1200, 2600).slow(8)).gain(0.45),
+  s("bd ~ ~ bd, ~ sn").gain(0.7).lpf(3500)
+)
+```
+
+## Tests
+
+```sh
+bun run test:cli         # argument parsing, WAV encode/decode, BS.1770, limiter, timelines
+bun run test:cli:smoke   # headless renders, determinism, Tone meter/tempo changes, compose loop, recipes
+bun run typecheck
+```
+
+The smoke tests need Chromium. The recipe test downloads the sample banks the
+recipes name on its first run and uses the cache afterwards; the compose test
+runs against a local mock of Ditto Router and spends no credits.
+
+## Limitations
+
+- Rendering needs Playwright's Chromium (or `OMNISYNTH_CHROMIUM`).
+- Determinism is exact except for the ≤ 1 LSB summation-order residue
+  described above.
+- Strudel stems are per orbit. Global effects that cross orbits (ducking one
+  orbit from another) are applied only in the full mix.
+- Tone songs render the arrangement once (no loop); `--seconds` longer than the
+  arrangement loops it as the app does.
+- The bridge commands need the desktop app running; without it `status` reports
+  "not running" and the other bridge commands fail with that message.
+- `compose` quality depends on the model; it always returns code that passes
+  `check`, which is not proof that it sounds good. Listen, or use `analyze` as a
+  proxy (loudness, energy curve, silence).

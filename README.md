@@ -10,7 +10,7 @@ editable track out of synthesizers, step sequencers, effects and audio-reactive
 visuals. Made for the Aphex Twin / Autechre / Four Tet lineage and anyone making
 EDM.
 
-Built with Electron + SolidJS + Tone.js + Hydra. Inference runs through
+Built with Electron + SolidJS + Tone.js + Strudel + Hydra. Inference runs through
 [Ditto Router](https://router.heyditto.ai) (sign in with your Ditto account),
 OpenRouter (for [Jev](https://openrouter.ai/typesafe/jev-router)), Ollama, or
 whatever coding agent on your machine already has a gateway configured.
@@ -19,11 +19,12 @@ Logo assets and source: [branding](assets/branding/README.md).
 
 ## License
 
-The full Electron app is released under AGPL-3.0-only; see [LICENSE](LICENSE).
-Hydra remains part of this app. The current DAW uses Tone.js; restoring a
-Strudel live-coding surface is a separate follow-up. See
+OmniSynth application source is licensed under [GNU AGPL version 3 only](LICENSE).
+Third-party projects retain their own licenses, including Strudel, Hydra and
+Tone.js; this repository's license does not replace their upstream terms. See
 [licensing and source delivery](docs/LICENSING.md) for upstream attribution.
-The independent `bevy-slice/` retains its own MIT license.
+The independent Bevy experiment remains [MIT licensed](bevy-slice/LICENSE).
+Earlier revisions retain the licenses granted with those revisions.
 
 ## How it works
 

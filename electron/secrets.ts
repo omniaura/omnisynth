@@ -60,11 +60,15 @@ function save(map: SecretMap): void {
 }
 
 export function getSecret(key: string): string | undefined {
-  if (!safeStorage.isEncryptionAvailable()) {
+  // Only touch the keychain when an encrypted entry exists (load()); probing
+  // safeStorage up front can block on a locked keychain. If the store cannot
+  // be decrypted, a plaintext entry still answers instead of throwing.
+  try {
+    return load()[key];
+  } catch {
     const value = readRaw()?.[key];
     return typeof value === "string" && value.startsWith("raw:") ? value.slice(4) : undefined;
   }
-  return load()[key];
 }
 
 export function setSecret(key: string, value: string): void {

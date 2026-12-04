@@ -115,7 +115,13 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
       const res = await fetch(url, { signal: AbortSignal.timeout(30000), headers: { "User-Agent": "omnisynth-cli" } });
       const body = Buffer.from(await res.arrayBuffer());
       const entry = { status: res.status, contentType: res.headers.get("content-type") ?? "application/octet-stream", body };
-      if (res.ok) writeCache(url, entry);
+      if (res.ok) {
+        try {
+          writeCache(url, entry);
+        } catch {
+          // Cache persistence is best-effort; return the successfully fetched entry.
+        }
+      }
       else stats.failures.push(`${url} (HTTP ${res.status})`);
       return entry;
     } catch (error) {

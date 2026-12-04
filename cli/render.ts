@@ -27,6 +27,7 @@ export function loadInput(file: string, engine?: "tone" | "strudel"): LoadedInpu
     } catch (error) {
       throw new Error(`${file}: invalid JSON (${(error as Error).message})`);
     }
+    if (typeof song !== "object" || song === null || Array.isArray(song)) throw new Error(`${file}: not an OmniSynth song (top-level JSON value must be an object)`);
     const hasStrudel = typeof song.strudel?.code === "string" && song.strudel.code.trim().length > 0;
     const pick = engine ?? (hasStrudel && (song.strudel?.selected || !song.tracks?.length) ? "strudel" : "tone");
     if (pick === "strudel") {
@@ -275,7 +276,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
     if (opts.bpm !== undefined) song = withSongTempo(song, opts.bpm);
     if (opts.meter) song = withSongMeter(song, opts.meter);
     const length = songLength(song);
-    const seconds = opts.seconds ?? Math.min(length.seconds, 900);
+  const seconds = opts.seconds ?? length.seconds;
     const total = seconds + (opts.tail ?? 0);
     const r = (await host.page.evaluate((o) => window.omnisynthRender.renderTone(o), { id: "tone", song, seconds: total, sampleRate, seed })) as { ok: boolean; error: string | null; frames: number; totalBars: number; logs: string[] };
     if (!r.ok) return { ok: false, error: r.error, engine: "tone", input: input.source, seed, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
@@ -303,8 +304,8 @@ function meterError(value: unknown, where: string): string | null {
 export function validateSong(song: SongFile, instruments: string[]): { ok: boolean; errors: string[]; warnings: string[]; lengthSec: number; bars: number; tracks: number; sections: number; meters: string[] } {
   const errors: string[] = [];
   const warnings: string[] = [];
-  const known = new Set([...instruments, ...(song.customPatches ?? []).map((p) => p.id)]);
   if (typeof song !== "object" || !song) return { ok: false, errors: ["song is not an object"], warnings, lengthSec: 0, bars: 0, tracks: 0, sections: 0, meters: [] };
+  const known = new Set([...instruments, ...(song.customPatches ?? []).map((p) => p.id)]);
   if (typeof song.bpm !== "number" || song.bpm < 40 || song.bpm > 300) errors.push(`bpm must be 40..300, got ${song.bpm}`);
   const m = meterError(song.timeSignature, "song");
   if (m) errors.push(m);

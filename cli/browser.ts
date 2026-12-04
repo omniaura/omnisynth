@@ -127,48 +127,54 @@ export async function openRenderHost(opts: HostOptions = {}): Promise<RenderHost
     server.close();
     throw new Error(`could not launch headless Chromium (${(error as Error).message.split("\n")[0]}). Install it with: bunx playwright-core install chromium-headless-shell, or set OMNISYNTH_CHROMIUM to a Chrome/Chromium binary.`);
   }
-  const context = await browser.newContext();
-  const stats: CacheStats = { hits: 0, misses: 0, failures: [] };
-  await context.addInitScript({ content: initScript(opts.seed ?? 0) });
-  await context.route("**/*", async (route) => {
-    const url = route.request().url();
-    if (url.startsWith(origin) || url.startsWith("data:") || url.startsWith("blob:")) return route.continue();
-    if (!/^https?:/.test(url) || route.request().method() !== "GET") return route.abort();
-    try {
-      const entry = await cachedFetch(url, Boolean(opts.offline), stats);
-      await route.fulfill({ status: entry.status, contentType: entry.contentType, body: entry.body, headers: { "Access-Control-Allow-Origin": "*" } });
-    } catch (error) {
-      log(`asset unavailable: ${(error as Error).message}`);
-      await route.abort("internetdisconnected");
-    }
-  });
-  const openPage = async () => {
-    const page = await context.newPage();
-    page.on("pageerror", (error) => log(`page error: ${error.message}`));
-    await page.goto(`${origin}/index.html`);
-    await page.waitForFunction(() => document.title === "omnisynth-render-ready", undefined, { timeout: 30000 });
-    await page.evaluate(() => window.omnisynthRender.init());
-    return page;
-  };
-  let used = false;
-  const host: RenderHost = {
-    page: await openPage(),
-    stats,
-    async fresh() {
-      if (used) {
-        const old = host.page;
-        host.page = await openPage();
-        await old.close().catch(() => {});
+  try {
+    const context = await browser.newContext();
+    const stats: CacheStats = { hits: 0, misses: 0, failures: [] };
+    await context.addInitScript({ content: initScript(opts.seed ?? 0) });
+    await context.route("**/*", async (route) => {
+      const url = route.request().url();
+      if (url.startsWith(origin) || url.startsWith("data:") || url.startsWith("blob:")) return route.continue();
+      if (!/^https?:/.test(url) || route.request().method() !== "GET") return route.abort();
+      try {
+        const entry = await cachedFetch(url, Boolean(opts.offline), stats);
+        await route.fulfill({ status: entry.status, contentType: entry.contentType, body: entry.body, headers: { "Access-Control-Allow-Origin": "*" } });
+      } catch (error) {
+        log(`asset unavailable: ${(error as Error).message}`);
+        await route.abort("internetdisconnected");
       }
-      used = true;
-      return host.page;
-    },
-    async close() {
-      await browser?.close().catch(() => {});
-      server.close();
-    },
-  };
-  return host;
+    });
+    const openPage = async () => {
+      const page = await context.newPage();
+      page.on("pageerror", (error) => log(`page error: ${error.message}`));
+      await page.goto(`${origin}/index.html`);
+      await page.waitForFunction(() => document.title === "omnisynth-render-ready", undefined, { timeout: 30000 });
+      await page.evaluate(() => window.omnisynthRender.init());
+      return page;
+    };
+    let used = false;
+    const host: RenderHost = {
+      page: await openPage(),
+      stats,
+      async fresh() {
+        if (used) {
+          const old = host.page;
+          host.page = await openPage();
+          await old.close().catch(() => {});
+        }
+        used = true;
+        return host.page;
+      },
+      async close() {
+        await browser?.close().catch(() => {});
+        server.close();
+      },
+    };
+    return host;
+  } catch (error) {
+    await browser?.close().catch(() => {});
+    server.close();
+    throw error;
+  }
 }
 
 /** Pull a rendered result out of the page as Float32 channels (chunked base64). */

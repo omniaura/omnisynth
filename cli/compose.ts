@@ -212,7 +212,9 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
           }
           if (name === "render_preview") {
             report.previews++;
-            const seconds = Math.max(2, Math.min(maxPreview, Number(args.seconds ?? 12)));
+            const rawSeconds = Number(args.seconds ?? 12);
+            if (!Number.isFinite(rawSeconds)) return "Error: seconds must be a finite number.";
+            const seconds = Math.max(2, Math.min(maxPreview, rawSeconds));
             const file = join(scratch, `preview-${report.previews}.wav`);
             const input = isStrudel ? { kind: "strudel" as const, code: payload, source: "preview" } : { kind: "tone" as const, song: JSON.parse(payload) as SongFile, source: "preview" };
             const r = await renderInput(input, { out: file, seconds, seed: opts.seed, host, samples: banksFor(payload) });

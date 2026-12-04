@@ -87,7 +87,7 @@ export function decodeWav(bytes: Uint8Array): DecodedWav {
   const float = format === 3;
   if (format !== 1 && format !== 3) throw new Error(`unsupported WAV format ${format}; use PCM or IEEE float`);
   const bytesPerSample = bitDepth / 8;
-  if (![1, 2, 3, 4].includes(bytesPerSample) || (float && bitDepth !== 32 && bitDepth !== 64)) throw new Error(`unsupported bit depth ${bitDepth}`);
+  if ((!float && ![1, 2, 3, 4].includes(bytesPerSample)) || (float && bitDepth !== 32 && bitDepth !== 64)) throw new Error(`unsupported bit depth ${bitDepth}`);
   const frames = Math.floor(data.length / (bytesPerSample * channelCount));
   const channels = Array.from({ length: channelCount }, () => new Float32Array(frames));
   let p = data.start;

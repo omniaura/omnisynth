@@ -473,7 +473,7 @@ async function run(argv: string[]): Promise<number> {
 }
 
 export async function main(argv = process.argv.slice(2)): Promise<number> {
-  const json = argv.includes("--json");
+  const json = argv.some((arg) => arg === "--json" || /^--json=(true|1|yes)$/i.test(arg));
   try {
     return await run(argv);
   } catch (error) {

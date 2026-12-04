@@ -27,15 +27,21 @@ function newestMtime(path: string): number {
 
 let building: Promise<void> | null = null;
 export function ensureRenderPage(log: (m: string) => void = () => {}): Promise<void> {
-  return (building ??= (async () => {
-    const built = join(PAGE_OUT, "index.html");
-    const sources = [PAGE_SRC, join(ROOT, "src", "engine"), join(ROOT, "package.json"), join(ROOT, "bun.lock"), join(ROOT, "vite.cli-render.config.ts")];
-    const stale = !existsSync(built) || Math.max(...sources.map(newestMtime)) > statSync(built).mtimeMs;
-    if (!stale) return;
-    log("building headless render page (one time)…");
-    const { build } = await import("vite");
-    await build({ configFile: join(ROOT, "vite.cli-render.config.ts"), root: PAGE_SRC, logLevel: "error" });
-  })());
+  if (!building) {
+    building = (async () => {
+      const built = join(PAGE_OUT, "index.html");
+      const sources = [PAGE_SRC, join(ROOT, "src", "engine"), join(ROOT, "package.json"), join(ROOT, "bun.lock"), join(ROOT, "vite.cli-render.config.ts")];
+      const stale = !existsSync(built) || Math.max(...sources.map(newestMtime)) > statSync(built).mtimeMs;
+      if (!stale) return;
+      log("building headless render page (one time)…");
+      const { build } = await import("vite");
+      await build({ configFile: join(ROOT, "vite.cli-render.config.ts"), root: PAGE_SRC, logLevel: "error" });
+    })().catch((error) => {
+      building = null;
+      throw error;
+    });
+  }
+  return building;
 }
 
 const MIME: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".json": "application/json", ".wasm": "application/wasm" };

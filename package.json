@@ -20,8 +20,8 @@
     "test:package": "node scripts/package-smoke.mjs",
     "icons": "node scripts/generate-app-icons.mjs",
     "omnisynth": "node cli/omnisynth.mjs",
-    "test:cli": "node --test cli/test/*.test.ts",
-    "test:cli:smoke": "node --test cli/test/smoke/*.test.ts"
+    "test:cli": "node --experimental-strip-types --test cli/test/*.test.ts",
+    "test:cli:smoke": "node --experimental-strip-types --test cli/test/smoke/*.test.ts"
   },
   "license": "AGPL-3.0-only",
   "dependencies": {

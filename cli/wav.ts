@@ -21,6 +21,7 @@ export function encodeWav(channels: Float32Array[], sampleRate: number, bitDepth
   const bytesPerSample = bitDepth / 8;
   const blockAlign = bytesPerSample * channels.length;
   const dataBytes = frames * blockAlign;
+  if (dataBytes > 0xffffffff - 36) throw new Error("encodeWav: sample data exceeds the RIFF size limit; RF64 is not supported");
   const out = new Uint8Array(44 + dataBytes);
   const view = new DataView(out.buffer);
   const ascii = (offset: number, text: string) => {

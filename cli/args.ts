@@ -87,8 +87,10 @@ export function parseArgs(argv: string[], specs: FlagSpecs): ParsedArgs {
     let raw = inline;
     if (raw === undefined) {
       const next = argv[i + 1];
-      // A following token is a value unless it is another --flag; negative numbers are values.
-      if (next === undefined || (next.startsWith("--") && !NUMBER.test(next))) throw new ArgError(`--${name} needs a value`);
+      // A following token is a value unless it is another option; negative numbers are values.
+      const looksLikeOption =
+        next !== undefined && (next.startsWith("--") || (next.startsWith("-") && next.length > 1 && !NUMBER.test(next)));
+      if (next === undefined || looksLikeOption) throw new ArgError(`--${name} needs a value`);
       raw = next;
       i++;
     }

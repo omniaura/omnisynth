@@ -144,7 +144,12 @@ export async function checkStrudel(code: string, opts: CheckOptions = {}): Promi
   const host = opts.host ?? (await openRenderHost({ seed: opts.seed, offline: opts.offline, log: opts.log }));
   try {
     const banks = resolveBanks([...(opts.samples ?? []), ...directiveBanks(code)]);
-    const report = (await host.page.evaluate((o) => window.omnisynthRender.check(o), { code, cps: opts.cps, cycles: opts.cycles ?? 8, banks, seed: opts.seed ?? 0, chords: chordSymbols(code) })) as CheckReport;
+    const report = (await withWatchdog(
+      host.page.evaluate((o) => window.omnisynthRender.check(o), { code, cps: opts.cps, cycles: opts.cycles ?? 8, banks, seed: opts.seed ?? 0, chords: chordSymbols(code) }) as Promise<CheckReport>,
+      opts as RenderOptions,
+      "check",
+      host,
+    )) as CheckReport;
     const meter = opts.meter ?? report.meter ?? directiveMeter(code);
     if (meter && report.cps) {
       report.meter = meter;
@@ -370,6 +375,9 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
     let song = input.song;
     if (opts.bpm !== undefined) song = withSongTempo(song, opts.bpm);
     if (opts.meter) song = withSongMeter(song, opts.meter);
+    const instruments = ((await host.page.evaluate(() => window.omnisynthRender.toneInstruments())) as { all: string[] }).all;
+    const validation = validateSong(song, instruments);
+    if (!validation.ok) return { ok: false, error: validation.errors.join("; "), engine: "tone", input: input.source, seed, cache: cache(), logs: [], renderMs: Date.now() - started };
     const length = songLength(song);
     const seconds = opts.seconds ?? length.seconds;
     if (opts.fromCycle !== undefined) throw new Error("--from-cycle applies to Strudel; use --start <seconds> for Tone songs");

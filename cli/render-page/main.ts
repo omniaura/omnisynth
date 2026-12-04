@@ -209,7 +209,7 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
       let patterns: StrudelPattern[] = [];
       let soloActive = false;
       for (const [key, value] of Object.entries(pPatterns)) {
-        const solo = key.length > 1 && key.startsWith("S");
+        const solo = /^S\d+$/.test(key);
         if (solo && !soloActive) {
           patterns = [];
           soloActive = true;

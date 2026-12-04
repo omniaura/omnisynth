@@ -740,7 +740,7 @@ async function renderStrudel(opts: {
   const evaluated = await evaluateCode(opts.code, opts.cps);
   if (!evaluated.pattern) return { ok: false, error: evaluated.error, logs: [...logs] };
   let pattern = evaluated.pattern;
-  if (opts.patternSeed && typeof pattern.seed === "function") pattern = pattern.seed(opts.patternSeed);
+  if (opts.patternSeed != null && typeof pattern.seed === "function") pattern = pattern.seed(opts.patternSeed);
   const tempo = evaluated.cps;
   const seconds = opts.seconds ?? (opts.cycles ?? 8) / tempo;
   const start = Math.max(0, opts.start ?? 0);

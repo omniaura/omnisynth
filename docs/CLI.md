@@ -408,8 +408,8 @@ Ditto credits. Credential order:
    `~/.config/omnisynth/cli-endpoint.json` (mode 0600). This matters: requests
    made with the bare account key are recorded by the router into your memories,
    so compose prompts would show up in later `--taste` searches. If the exchange
-   fails, the CLI falls back to the account key and says so in
-   `credentialWarning`.
+   fails, `compose` stops with an error; the account key is never sent to the
+   router.
 
 Keys are never printed; error bodies are redacted. `DITTO_ROUTER_BASE` and
 `DITTO_API_BASE` override the hosts. The report includes the credit balance

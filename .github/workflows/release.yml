@@ -189,7 +189,8 @@ jobs:
             echo "signed=false" >> "$GITHUB_OUTPUT"
           else
             umask 077
-            printf '%s' "$APPLE_API_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/omnisynth-notary.p8"
+            # macOS base64 decodes with -D (GNU's --decode is not portable to older macOS).
+            printf '%s' "$APPLE_API_KEY_BASE64" | base64 -D > "$RUNNER_TEMP/omnisynth-notary.p8"
             echo "signed=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Build, sign and notarize OmniSynth

@@ -107,8 +107,9 @@ async function ensureEndpointKey(accountKey: string, log: (m: string) => void): 
 /**
  * Credential order: OMNISYNTH_DITTO_KEY (used as is), then the Ditto account
  * from DITTO_API_KEY or the heyditto CLI login, exchanged for an OmniSynth
- * endpoint key (recording off). If that exchange fails the account key is
- * used directly, with a warning: Ditto Router records account-key requests.
+ * endpoint key (recording off). If that exchange fails the call fails: the
+ * account key is never sent to Ditto Router (Router may record account-key
+ * requests as memories, and the key is broader than inference).
  */
 export async function resolveRouterCredential(log: (m: string) => void = () => {}): Promise<RouterCredential> {
   const baseUrl = `${dittoRouterBase()}/v1`;
@@ -122,9 +123,10 @@ export async function resolveRouterCredential(log: (m: string) => void = () => {
     const e = await ensureEndpointKey(accountKey, log);
     return { baseUrl, apiKey: e.key, source: `${source} → endpoint ${e.slug}`, endpoint: { id: e.endpointId, slug: e.slug } };
   } catch (error) {
-    const warning = `could not use an OmniSynth endpoint (${redact((error as Error).message, accountKey)}); using the account key directly, so Ditto Router may record these prompts as memories`;
-    log(warning);
-    return { baseUrl, apiKey: accountKey, source, warning };
+    throw new Error(
+      `could not get an OmniSynth endpoint key from your Ditto account (${redact((error as Error).message, accountKey)}). ` +
+        "The account key is never sent to Ditto Router. Run `heyditto login` again, create an inference endpoint in Ditto, or set OMNISYNTH_DITTO_KEY to an endpoint key.",
+    );
   }
 }
 

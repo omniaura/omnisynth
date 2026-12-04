@@ -57,7 +57,8 @@ export async function bridgeStatus(): Promise<BridgeStatus> {
   try {
     const res = await fetch(`http://127.0.0.1:${d.port}/health`, { signal: AbortSignal.timeout(2000) });
     const health = (await res.json()) as Record<string, unknown>;
-    const running = res.ok && health.ok === true && health.pid === d.pid;
+    // A bridge that is shutting down still answers /health but without its version.
+    const running = res.ok && health.ok === true && health.pid === d.pid && typeof health.version === "string" && health.version === d.version;
     return { ...base, ...info, running, health, ...(running ? {} : { stale: true, error: `bridge health check failed on port ${d.port} (HTTP ${res.status}); expected pid ${d.pid} with ok=true.` }) };
   } catch (error) {
     return { ...base, ...info, stale: true, error: `discovery file is stale (no /health on port ${d.port}): ${(error as Error).message}` };
@@ -101,7 +102,9 @@ export async function bridgeCall(tool: string, args: Record<string, unknown>): P
 }
 
 export async function bridgeState(): Promise<unknown> {
-  return (await authed("GET", "/state")).body;
+  const r = await authed("GET", "/state");
+  if (r.status !== 200) throw new Error(`GET /state: HTTP ${r.status} ${JSON.stringify(r.body).slice(0, 300)}`);
+  return r.body;
 }
 
 export async function bridgeGenerate(prompt: string, opts: { attachments?: string[]; mode?: "new" | "iterate"; wait?: boolean }): Promise<{ ok: boolean; summary?: string; error?: string; accepted?: boolean }> {

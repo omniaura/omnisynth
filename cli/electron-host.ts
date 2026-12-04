@@ -113,6 +113,9 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     return host;
   } catch (error) {
     for (const win of windows) destroy(win);
+    ses.protocol.unhandle("http");
+    ses.protocol.unhandle("https");
+    server.closeAllConnections();
     server.close();
     throw error;
   }

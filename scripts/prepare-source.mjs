@@ -1,5 +1,5 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, readdirSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 
@@ -15,12 +15,24 @@ export function prepareSource(destination, root = process.cwd()) {
     "LICENSE", "README.md", "third-party", "package.json", "bun.lock", "tsconfig.json",
     "tsconfig.node.json", "vite.config.ts", "electron-builder.json"];
   const excluded = new Set([".git", "node_modules", ".tmp", ".env", ".npmrc", ".DS_Store"]);
-  const copy = (from, to) => cpSync(from, to, { recursive: true, dereference: true,
-    filter: (path) => {
-      const base = path.split(/[\\/]/).at(-1);
-      try { return realpathSync(path) === resolve(path) && !excluded.has(base) && !base.startsWith(".env."); } catch { return false; }
-    } });
-  for (const entry of entries) if (existsSync(join(root, entry))) copy(join(root, entry), join(source, entry));
+  // Symlinks are followed only while their target stays inside `boundary` (the
+  // checkout, or the dependency's own directory); links that escape it, dangling
+  // links and excluded names (also as link targets) are skipped.
+  const name = (path) => path.split(/[\\/]/).at(-1);
+  const copy = (from, to, boundary = from) => {
+    const limit = realpathSync(boundary);
+    const prefix = limit.endsWith(sep) ? limit : limit + sep;
+    cpSync(from, to, { recursive: true, dereference: true,
+      filter: (path) => {
+        const base = name(path);
+        try {
+          const real = realpathSync(path);
+          const target = name(real);
+          return (real === limit || real.startsWith(prefix)) && !excluded.has(base) && !excluded.has(target) && !base.startsWith(".env.") && !target.startsWith(".env.");
+        } catch { return false; }
+      } });
+  };
+  for (const entry of entries) if (existsSync(join(root, entry))) copy(join(root, entry), join(source, entry), root);
   cpSync(join(root, "LICENSE"), join(destination, "LICENSE"));
   const resolvePackage = (name, from) => {
     if (!/^(@[a-z0-9_.-]+\/)?[a-z0-9_.-]+$/i.test(name)) throw new Error("Invalid package name in dependency closure");

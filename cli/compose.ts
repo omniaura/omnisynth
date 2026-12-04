@@ -244,7 +244,7 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
     report.title = title;
     report.notes = notes;
     if (isStrudel) {
-      const header = [`// ${title}`, `// omnisynth compose · Ditto Router (${model})`, `// brief: ${opts.brief.replace(/\s+/g, " ").slice(0, 200)}`].join("\n");
+      const header = [`// ${title.replace(/[\r\n\u2028\u2029]+/g, " ")}`, `// omnisynth compose · Ditto Router (${model})`, `// brief: ${opts.brief.replace(/\s+/g, " ").slice(0, 200)}`].join("\n");
       // Bank directives first, so later renders of the saved file resolve the same banks.
       const bankList = [...new Set(banksFor(text))];
       const banks = bankList.length ? `// @samples ${bankList.join(",")}\n` : "";

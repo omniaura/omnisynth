@@ -273,7 +273,7 @@ export default function TrackList() {
         <h2>Tracks</h2>
         <span class="muted">{song.tracks.length}</span>
         <div class="spacer" />
-        <button class="btn-ghost small" onClick={() => void addEmptyTrack()} data-testid="add-track">
+        <button class="btn-ghost small" onClick={() => void addEmptyTrack().catch((error) => store.showToast(error instanceof Error ? error.message : String(error)))} data-testid="add-track">
           + Track
         </button>
       </div>

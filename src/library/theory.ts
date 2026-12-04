@@ -76,7 +76,8 @@ export function chordNotes(key: string, mode: string, numeral: string, octave = 
   if (e.startsWith("sus2")) semis = [0, 2, 7];
   else if (e.startsWith("sus4")) semis = [0, 5, 7];
   if (e.includes("maj7") || e.includes("maj9")) semis.push(11);
-  else if (e.includes("7")) semis.push(10);
+  // vii°7 is fully diminished (a diminished seventh); viiø7 / m7b5 keep the minor seventh.
+  else if (e.includes("7")) semis.push(p.quality === "dim" && !/ø|m7b5|half/.test(e) ? 9 : 10);
   if (e.includes("9")) semis.push(14);
   if (e.includes("6")) semis.push(9);
   return semis.map((s) => {

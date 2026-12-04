@@ -14,6 +14,7 @@ const bridge: OmniSynthBridge = {
   platform: process.platform,
   // Passed by the main process (app.getVersion()), so Finder launches report it too.
   version: process.argv.find((a) => a.startsWith("--omnisynth-version="))?.slice("--omnisynth-version=".length) ?? "",
+  qaAutoConsent: process.argv.includes("--omnisynth-qa-consent"),
   providers: {
     detect: () => ipcRenderer.invoke(IPC.providersDetect),
     setKey: (provider, key) => ipcRenderer.invoke(IPC.providersSetKey, provider, key),

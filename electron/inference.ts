@@ -83,7 +83,7 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
     if (!choice?.message) throw new Error(`${req.provider} returned no choices`);
     return { id: data.id, model: data.model, message: choice.message, finish_reason: choice.finish_reason, usage: data.usage };
   } finally {
-    if (req.requestId) inflight.delete(req.requestId);
+    if (req.requestId && inflight.get(req.requestId) === controller) inflight.delete(req.requestId);
   }
 }
 

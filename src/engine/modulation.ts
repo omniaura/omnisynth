@@ -95,15 +95,25 @@ export class ModMatrix {
   start(): void {
     if (this.tick) return;
     this.tick = new Tone.Loop((time) => this.step(time), "32n").start(0);
-    // Audio-rate LFOs follow the tick; skip any already running (add() may have started it).
-    for (const live of this.mods.values()) if (live.lfo && live.lfo.state !== "started") live.lfo.start();
+    // Audio-rate LFOs follow the tick: start waiting ones, and re-attach any stop() released.
+    for (const live of this.mods.values()) {
+      if (live.lfo) {
+        if (live.lfo.state !== "started") live.lfo.start();
+        continue;
+      }
+      const source = live.mod.source;
+      if (source.type !== "lfo" || source.shape === "sh" || source.shape === "random" || !linearCurve(live.mod)) continue;
+      const handle = this.resolve(live.mod.target);
+      if (handle?.signal) this.startAudioLfo(live, handle);
+    }
   }
 
   stop(): void {
     this.tick?.stop();
     this.tick?.dispose();
     this.tick = null;
-    for (const live of this.mods.values()) if (live.lfo?.state === "started") live.lfo.stop();
+    // Release audio-rate targets back to their pre-LFO values while stopped; start() re-attaches.
+    for (const live of this.mods.values()) this.stopAudioLfo(live, true);
   }
 
   setBands(bands: number[]): void {

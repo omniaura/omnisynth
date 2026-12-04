@@ -153,11 +153,13 @@ export function genetic(steps: Step[], ctx: EvolveContext, targets: GeneticTarge
     else q = Mutators.humanize(q, mutation);
     return q;
   };
-  let pop = [steps, ...Array.from({ length: population - 1 }, () => mutate(steps))];
+  // A population below 3 leaves no offspring after the elite; clamp to a viable size.
+  const size = Number.isFinite(population) ? Math.max(3, Math.floor(population)) : 12;
+  let pop = [steps, ...Array.from({ length: size - 1 }, () => mutate(steps))];
   for (let g = 0; g < generations; g++) {
     pop.sort((a, b) => fitness(b) - fitness(a));
-    const elite = pop.slice(0, Math.max(2, Math.floor(population / 3)));
-    pop = [...elite, ...Array.from({ length: population - elite.length }, () => mutate(elite[Math.floor(Math.random() * elite.length)]))];
+    const elite = pop.slice(0, Math.max(2, Math.floor(size / 3)));
+    pop = [...elite, ...Array.from({ length: size - elite.length }, () => mutate(elite[Math.floor(Math.random() * elite.length)]))];
   }
   pop.sort((a, b) => fitness(b) - fitness(a));
   return pop[0].map((s, i) => (steps[i]?.lock ? { ...steps[i] } : s));
@@ -231,6 +233,8 @@ export function constrain(steps: Step[], rule: EvolveRule, ctx: EvolveContext): 
   const d = density(steps);
   const lo = rule.min_density ?? 0.06;
   const hi = rule.max_density ?? 0.9;
+  // An empty pattern has no slots for densityMorph to fill; seed a 16-step euclidean line.
+  if (steps.length === 0 && lo > 0) return Mutators.euclidean(Math.max(1, Math.min(16, Math.ceil(lo * 16))), 16, 0.8, ctx.isDrum ? null : `${ctx.key}3`, ctx.subdivision);
   if (d < lo) return Mutators.densityMorph(steps, lo, fill);
   if (d > hi) return Mutators.densityMorph(steps, hi, fill);
   return steps;
@@ -254,8 +258,13 @@ export function parseRules(input: unknown): EvolveRule[] {
         return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 1;
       })(),
       ops: rule.ops,
-      min_density: rule.min_density,
-      max_density: rule.max_density,
+      // Clamp to 0..1 and order the bounds so constrain() cannot oscillate between them.
+      ...(() => {
+        const clamp = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : d);
+        const lo = clamp(rule.min_density, 0.06);
+        const hi = clamp(rule.max_density, 0.9);
+        return { min_density: rule.min_density === undefined && rule.max_density === undefined ? undefined : Math.min(lo, hi), max_density: rule.min_density === undefined && rule.max_density === undefined ? undefined : Math.max(lo, hi) };
+      })(),
       max_generations: rule.max_generations,
       fired: 0,
     };

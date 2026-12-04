@@ -228,7 +228,9 @@ fn update(
             state.audio_errors
         );
     }
-    if !capture.captured && time.elapsed_secs() > 0.5 {
+    // Capture after the smoke test's ~3 s of input, but still before a shorter --exit-after deadline.
+    let capture_at = capture.exit_after.map_or(3.0, |limit| (limit - 0.5).clamp(0.5, 3.0));
+    if !capture.captured && time.elapsed_secs() > capture_at {
         if let Some(path) = &capture.path {
             commands
                 .spawn(Screenshot::primary_window())

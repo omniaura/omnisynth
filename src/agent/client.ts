@@ -92,7 +92,13 @@ export async function cancelChat(requestId: string): Promise<void> {
 export async function listModels(provider: ProviderId): Promise<ModelInfo[]> {
   const b = bridge();
   if (b) return b.inference.models(provider);
-  return [];
+  const base = BROWSER_BASES[provider];
+  if (!base) return [];
+  const key = browserKey(provider);
+  const res = await fetch(`${base}/models`, { headers: { Accept: "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) }, signal: AbortSignal.timeout(10000) });
+  if (!res.ok) throw new Error(`${provider} /models: HTTP ${res.status}`);
+  const data = (await res.json()) as { data?: Array<{ id: string; name?: string }> };
+  return (data.data ?? []).map((m) => ({ id: m.id, name: m.name }));
 }
 
 export function newRequestId(): string {

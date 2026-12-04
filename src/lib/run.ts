@@ -102,9 +102,9 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
     if (input) store.pushLog({ type: "status", text: `Job from ${(input.source || "another app").slice(0, 80)}` });
     // Credit-aware: read the router balance and clamp the budget tier before spending.
     const credits = (await bridge()?.ditto.credits().catch(() => null)) ?? null;
-    // Only a run that spends Ditto credits is clamped by the Ditto balance.
-    const usesDitto = store.settings.orchestrateProvider === "ditto" || (!store.settings.skipPerceive && attachments.length > 0 && store.settings.perceiveProvider === "ditto");
-    const tier = effectiveTier(usesDitto ? credits?.balance : null);
+    // Only a stage that spends Ditto credits is clamped by the Ditto balance.
+    const perceiveTier = effectiveTier(store.settings.perceiveProvider === "ditto" ? credits?.balance : null);
+    const tier = effectiveTier(store.settings.orchestrateProvider === "ditto" ? credits?.balance : null);
     store.setCredits(credits ?? null);
     if (tier !== store.settings.budget) store.pushLog({ type: "status", text: `Balance ${credits?.balance?.toFixed(2)} ${credits?.currency ?? ""} — running ${tier} instead of ${store.settings.budget}` });
 
@@ -114,7 +114,7 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
     const wantsPerceive = !store.settings.skipPerceive && attachments.length > 0;
     if (wantsPerceive) {
       store.setRunning("perceiving");
-      const { provider, model } = resolveModel("perceive", tier);
+      const { provider, model } = resolveModel("perceive", perceiveTier);
       store.pushLog({ type: "status", text: `Perceiving with ${model || provider}…` });
       brief = await perceive({ provider: provider as never, model, prompt, attachments, signal: handle });
       if (!input) store.setBrief(brief);

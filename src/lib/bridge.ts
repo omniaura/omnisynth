@@ -15,26 +15,41 @@ const privateHistoryTool = (name: string) => name === "search_conversation_histo
  */
 
 /**
- * `confirmDiscard`: a deep link (any web page can open omnisynth://) must ask
- * before replacing the song; an authenticated bridge call states its mode
- * explicitly and has nobody at the window to answer a modal, so it does not.
+ * Every externally triggered generation (an authenticated bridge call from
+ * another local app, or an omnisynth:// deep link that any web page can open)
+ * spends the user's provider credits, so the person at the window approves
+ * each one. Only the disposable QA profile pre-approves (bridge.qaAutoConsent).
  */
-async function generate(args: BridgeGenerateArgs, confirmDiscard: boolean): Promise<{ summary: string; state: Record<string, unknown> }> {
+function consent(args: BridgeGenerateArgs, via: "bridge" | "deep link"): boolean {
+  if (desktopBridge()?.qaAutoConsent) return true;
+  const source = typeof args.source === "string" && args.source.trim() ? `${args.source.trim().slice(0, 60)} (${via})` : via === "bridge" ? "Another app on this Mac (bridge)" : "A link (omnisynth://)";
+  const prompt = args.prompt.trim().slice(0, 300) || "(attachments only)";
+  const replaces = args.mode === "new" && engine.tracks.size > 0 ? "\n\nThis starts a new song and discards the current one." : "";
+  return window.confirm(`${source} asks OmniSynth to generate music with your AI provider. This may use credits.\n\nPrompt: "${prompt}"${replaces}\n\nAllow?`);
+}
+
+async function generate(args: BridgeGenerateArgs, via: "bridge" | "deep link"): Promise<{ summary: string; state: Record<string, unknown> }> {
   await engine.init();
   if (store.running() !== "idle") throw new Error("OmniSynth is already generating; try again when the current run finishes.");
   if (!args.prompt.trim() && !(args.attachments?.length)) {
     throw new Error("A prompt or attachment is required.");
   }
+  if (!consent(args, via)) throw new Error("Declined in OmniSynth: the user did not approve this generation.");
   if (args.mode === "new") {
-    if (confirmDiscard && engine.tracks.size > 0 && !window.confirm("Start a new song and discard the current one?")) {
-      return { summary: "Cancelled.", state: compactState(engine.getState()) };
-    }
     engine.clear();
     store.setBrief(null);
   }
   const result = await runGenerate({ prompt: args.prompt, attachments: args.attachments ?? [], source: typeof args.source === "string" ? args.source : undefined });
   if (result.status === "error") throw new Error(result.summary);
   return { summary: result.summary, state: compactState(engine.getState()) };
+}
+
+/** Bridge edits run one at a time: two calls must not interleave on the shared engine across awaits. */
+let bridgeQueue: Promise<unknown> = Promise.resolve();
+function serialize<T>(work: () => Promise<T>): Promise<T> {
+  const next = bridgeQueue.then(work, work);
+  bridgeQueue = next.catch(() => {});
+  return next;
 }
 
 export function installBridgeHandlers(): () => void {
@@ -49,10 +64,12 @@ export function installBridgeHandlers(): () => void {
         return compactState(engine.getState());
       case "tool": {
         if (privateHistoryTool(call.name ?? "")) throw new Error("Conversation history is private to the local Producer chat.");
-        // The Producer is editing the same engine; an external edit mid-run would race it.
-        if (store.running() !== "idle") throw new Error("OmniSynth is generating; tool calls are accepted when the current run finishes.");
-        await engine.init();
-        const result = await executeTool(call.name ?? "", (call.args as Record<string, unknown>) ?? {}, toolContext);
+        const result = await serialize(async () => {
+          // The Producer is editing the same engine; an external edit mid-run would race it.
+          if (store.running() !== "idle") throw new Error("OmniSynth is generating; tool calls are accepted when the current run finishes.");
+          await engine.init();
+          return executeTool(call.name ?? "", (call.args as Record<string, unknown>) ?? {}, toolContext);
+        });
         if (result.startsWith("Error")) throw new Error(result.replace(/^Error:?\s*/, ""));
         store.pushLog({ type: "tool_call", text: `${call.name} (via bridge)`, tool: call.name });
         store.pushLog({ type: "tool_result", text: result.length > 300 ? `${result.slice(0, 300)}…` : result, tool: call.name, ok: true });
@@ -66,7 +83,8 @@ export function installBridgeHandlers(): () => void {
         if ("attachments" in args && args.attachments !== undefined && !Array.isArray(args.attachments)) {
           throw new Error("generate attachments must be an array");
         }
-        return generate(args as BridgeGenerateArgs, false);
+        // Wait for in-flight bridge edits so a job never starts mid-edit; edits arriving during the run are rejected above.
+        return bridgeQueue.then(() => generate(args as BridgeGenerateArgs, "bridge"));
       }
       default:
         throw new Error(`unknown bridge call ${(call as { kind: string }).kind}`);
@@ -74,7 +92,7 @@ export function installBridgeHandlers(): () => void {
   });
   const offGenerate = b.bridge.onGenerateRequest((args) => {
     store.setComposerOpen(true);
-    void generate(args, true).catch((err) => store.showToast((err as Error).message));
+    void generate(args, "deep link").catch((err) => store.showToast((err as Error).message));
   });
   return () => {
     offCall();

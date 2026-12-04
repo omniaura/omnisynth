@@ -115,7 +115,7 @@ export async function perceive(opts: { provider: ProviderId; model: string; prom
   } catch {
     // Invalid JSON gets the same one repair turn as missing fields.
   }
-  const missing = brief ? missingFields(brief) : [];
+  const missing = brief ? [...missingRequired(raw), ...missingFields(brief)] : [];
   if (!brief || missing.length) {
     messages.push({ role: "assistant", content: raw });
     const issue = brief ? `These fields were empty: ${missing.join(", ")}.` : "The previous response was not valid JSON.";
@@ -130,6 +130,20 @@ export async function perceive(opts: { provider: ProviderId; model: string; prom
     if (stillMissing.length) throw new Error(`perceive: brief still missing fields after retry: ${stillMissing.join(", ")}`);
   }
   return brief;
+}
+
+/** bpm/key/scale the model left out; parseBrief would fill defaults, so check the raw JSON (first pass only). */
+function missingRequired(raw: string): string[] {
+  try {
+    const obj = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] ?? "{}") as Record<string, unknown>;
+    const out: string[] = [];
+    if (!(Number(obj.bpm) > 0)) out.push("bpm");
+    if (typeof obj.key !== "string" || !/^[A-Ga-g]/.test(obj.key.trim())) out.push("key");
+    if (typeof obj.scale !== "string" || !obj.scale.trim()) out.push("scale");
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 function missingFields(b: Brief): string[] {

@@ -513,9 +513,12 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       const ok = engine.removeModulation(id) || engine.mods.removeAutomation(id);
       return ok ? `Removed "${id}".` : `Error: no modulation or automation "${id}"`;
     }
-    case "set_macro":
-      engine.setMacro(String(args.name), argNum(args, "value") ?? 0);
-      return `Macro ${args.name} = ${args.value}.`;
+    case "set_macro": {
+      const value = argNum(args, "value");
+      if (value === undefined) return "Error: numeric value required";
+      engine.setMacro(String(args.name), value);
+      return `Macro ${args.name} = ${value}.`;
+    }
 
     case "create_section": {
       const s = engine.createSection(String(args.id), String(args.name ?? args.id), argNum(args, "bars") ?? 8, { timeSignature: ts(args), bpm: argNum(args, "bpm") });

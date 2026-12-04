@@ -60,7 +60,8 @@ interface RendererReply {
   error?: string;
 }
 
-const MAX_BODY_BYTES = 32 * 1024 * 1024;
+// One 50 MiB attachment inline is ~67 MiB of base64 plus JSON.
+const MAX_BODY_BYTES = 72 * 1024 * 1024;
 
 
 export class Bridge {
@@ -186,7 +187,7 @@ export class Bridge {
         const call = this.callRenderer({ kind: "generate", args: { ...body, attachments } }, wait ? 15 * 60_000 : 5000);
         if (!wait) return json(res, 202, { ok: true, accepted: true });
         const r = await call;
-        return json(res, r.ok ? 200 : 500, { ok: r.ok, ...(typeof r.result === "object" && r.result ? (r.result as object) : {}), error: r.error });
+        return json(res, r.ok ? 200 : /not open|timed out/.test(r.error ?? "") ? 503 : 500, { ok: r.ok, ...(typeof r.result === "object" && r.result ? (r.result as object) : {}), error: r.error });
       }
       if (url.pathname === "/mcp" && req.method === "POST") {
         let rpc: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };

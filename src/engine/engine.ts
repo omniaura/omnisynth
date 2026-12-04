@@ -165,6 +165,7 @@ const PARAM_RANGES: Record<string, [number, number]> = {
   attackNoise: [0.1, 20],
   bpm: [40, 300],
   gain: [0, 2],
+  maxPolyphony: [1, 32],
 };
 
 function rangeFor(name: string): [number, number] {

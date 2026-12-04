@@ -9,7 +9,7 @@ import type { Attachment, ChatRequest, ProviderId } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
 import { detectProviders } from "./providers";
 import { cancelChat, chat, listModels } from "./inference";
-import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints, logout, readDittoSession, useEndpoint } from "./ditto";
+import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints, logout, readDittoSession, routerKey, useEndpoint } from "./ditto";
 import { deleteSecret, setSecret } from "./secrets";
 import { Bridge } from "./bridge";
 import { loginEnv } from "./providers";
@@ -115,7 +115,8 @@ function createWindow(): void {
     trafficLightPosition: { x: 14, y: 14 },
     webPreferences: {
       preload: join(__dirname, "preload.cjs"),
-      additionalArguments: [`--omnisynth-version=${app.getVersion()}`],
+      // Only a disposable QA profile pre-approves external generate requests (smoke tests have nobody to click).
+      additionalArguments: [`--omnisynth-version=${app.getVersion()}`, ...(qaUserData ? ["--omnisynth-qa-consent"] : [])],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
@@ -171,9 +172,19 @@ function readAttachment(path: string): Attachment | null {
   const ext = extname(path).toLowerCase();
   const kind: Attachment["kind"] | null = IMAGE_EXT.has(ext) ? "image" : AUDIO_EXT.has(ext) ? "audio" : TEXT_EXT.has(ext) ? "text" : null;
   if (!kind) return null;
-  const size = statSync(path).size;
+  let size: number;
+  let buf: Buffer;
+  try {
+    size = statSync(path).size;
+  } catch {
+    return null; // vanished or unreadable: skip it, keep the others
+  }
   if (size > MAX_ATTACHMENT_BYTES) throw new Error(`${basename(path)} is ${Math.round(size / 1024 / 1024)} MB; attachments are limited to ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB`);
-  const buf = readFileSync(path);
+  try {
+    buf = readFileSync(path);
+  } catch {
+    return null;
+  }
   return {
     id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
     kind,
@@ -204,9 +215,8 @@ function registerIpc(): void {
 
   ipcMain.handle(IPC.dittoStatus, () => dittoStatus());
   ipcMain.handle(IPC.dittoCredits, async () => {
-    const session = readDittoSession();
-    const env = loginEnv();
-    const key = session.endpointKey || (env.ANTHROPIC_BASE_URL?.includes("router.heyditto.ai") ? env.ANTHROPIC_AUTH_TOKEN : undefined) || session.accountKey;
+    // Router keys only: an account key (above all a Ditto Desktop one) never goes to the router.
+    const key = routerKey(readDittoSession(), loginEnv());
     if (!key) return null;
     try {
       return await creditSnapshot(key);

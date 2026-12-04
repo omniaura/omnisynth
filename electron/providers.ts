@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import type { ProviderId, ProviderInfo } from "../shared/ipc";
 import { getSecret } from "./secrets";
-import { dittoRouterBaseUrl, readDittoSession } from "./ditto";
+import { dittoRouterBaseUrl, readDittoSession, routerKey } from "./ditto";
 
 export const DITTO_ROUTER_URL = "https://router.heyditto.ai/v1";
 export const OPENROUTER_URL = "https://openrouter.ai/api/v1";
@@ -65,6 +65,7 @@ function which(bin: string): boolean {
 }
 
 let cachedLoginEnv: NodeJS.ProcessEnv | undefined;
+let loginEnvFailedAt = 0;
 /**
  * A packaged macOS app launched from Finder inherits a minimal environment, so
  * read the user's login shell once to find things like nvm/bun bins and the
@@ -72,6 +73,8 @@ let cachedLoginEnv: NodeJS.ProcessEnv | undefined;
  */
 export function loginEnv(): NodeJS.ProcessEnv {
   if (cachedLoginEnv) return cachedLoginEnv;
+  // A failing shell profile is retried at most once a minute: each attempt blocks the main process up to 4 s.
+  if (loginEnvFailedAt && Date.now() - loginEnvFailedAt < 60_000) return { ...process.env };
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (process.platform !== "darwin" && process.platform !== "linux") return (cachedLoginEnv = env);
   try {
@@ -83,7 +86,7 @@ export function loginEnv(): NodeJS.ProcessEnv {
     }
     cachedLoginEnv = env;
   } catch {
-    /* fall back to the inherited env; retry on the next call */
+    loginEnvFailedAt = Date.now(); // fall back to the inherited env; retry after a minute
   }
   return env;
 }
@@ -263,9 +266,7 @@ export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider>
   const env = loginEnv();
   switch (id) {
     case "ditto": {
-      const session = readDittoSession();
-      const key = session.endpointKey || env.ANTHROPIC_AUTH_TOKEN;
-      return { baseUrl: info.baseUrl, apiKey: key };
+      return { baseUrl: info.baseUrl, apiKey: routerKey(readDittoSession(), env) };
     }
     case "openrouter":
       return {

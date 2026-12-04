@@ -103,8 +103,21 @@ export function dittoStatus(): DittoStatus {
   };
 }
 
+/**
+ * The key that may be sent to Ditto Router: the minted endpoint key, or a
+ * Claude Code token already configured for the router. Never an account key:
+ * account keys (and Ditto Desktop's, which is bound to its issuing host) only
+ * go to the account API through api().
+ */
+export function routerKey(session: Session, env: NodeJS.ProcessEnv): string | undefined {
+  if (session.endpointKey) return session.endpointKey;
+  return env.ANTHROPIC_BASE_URL?.includes("router.heyditto.ai") ? env.ANTHROPIC_AUTH_TOKEN : undefined;
+}
+
 /** GET /v1/key on the router: the credit snapshot for whichever key powers inference. */
 export async function creditSnapshot(key: string): Promise<CreditSnapshot> {
+  const session = readDittoSession();
+  if (session.accountKey && key === session.accountKey && session.endpointKey !== key) throw new Error("refusing to send an account key to the router");
   const res = await fetch(`${ROUTER_BASE}/v1/key`, { headers: { Authorization: `Bearer ${key}`, Accept: "application/json" }, signal: AbortSignal.timeout(8000) });
   if (!res.ok) throw new Error(`router /v1/key: HTTP ${res.status}`);
   const body = (await res.json()) as { data?: Record<string, unknown> };

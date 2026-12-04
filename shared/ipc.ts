@@ -171,6 +171,8 @@ export interface BridgeGenerateArgs {
 export interface OmniSynthBridge {
   platform: NodeJS.Platform;
   version: string;
+  /** Isolated QA profile only (OMNISYNTH_QA_USER_DATA_DIR): external generate requests are pre-approved. */
+  qaAutoConsent: boolean;
   providers: {
     detect(): Promise<ProviderInfo[]>;
     setKey(provider: ProviderId, key: string): Promise<void>;

@@ -473,13 +473,20 @@ async function run(argv: string[]): Promise<number> {
         const a = decodeAudioFile(s.path, { mode: "normalize" });
         return { name: s.name, path: s.path, channels: a.channels, sampleRate: a.sampleRate };
       });
-      const excluded = excludeArgs.map((x) => {
+      const excludedByPath = new Map<string, (typeof allStems)[number]>();
+      for (const x of excludeArgs) {
         const named = allStems.find((st) => st.name === x || st.path === resolve(x));
-        if (named) return named;
-        const p = needFile(x, "excluded stem");
-        const a = decodeAudioFile(p, { mode: "normalize" });
-        return { name: basename(p), path: p, channels: a.channels, sampleRate: a.sampleRate };
-      });
+        let ex: (typeof allStems)[number];
+        if (named) {
+          ex = named;
+        } else {
+          const p = needFile(x, "excluded stem");
+          const a = decodeAudioFile(p, { mode: "normalize" });
+          ex = { name: basename(p), path: p, channels: a.channels, sampleRate: a.sampleRate };
+        }
+        excludedByPath.set(resolve(ex.path), ex);
+      }
+      const excluded = [...excludedByPath.values()];
       const stems = allStems.filter((st) => !excluded.includes(st));
       // Music only: the mix minus narration / UI sounds, so their transients and bands are not
       // read as music-on-music problems.
@@ -600,7 +607,7 @@ async function run(argv: string[]): Promise<number> {
     }
     case "describe": {
       const file = needFile(positionals[0], "audio file");
-      const audio = decodeAudioFile(file);
+        const audio = decodeAudioFile(file, { mode: "normalize" });
       const report = describePcm(audio.channels, audio.sampleRate, file);
       out(json, report, () => formatDescribe(report));
       return 0;

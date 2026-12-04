@@ -489,7 +489,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
         orbits: r.orbits,
         maxPolyphony: r.maxPolyphony,
         ...(r.stolenVoices ? { stolenVoices: r.stolenVoices } : {}),
-        ...(r.skippedVoices ? { skippedVoices: r.skippedVoices, dropped: droppedSummary(logs) } : {}),
+        ...{ ...(r.skippedVoices ? { skippedVoices: r.skippedVoices } : {}), ...(r.skippedVoices || droppedSummary(logs).length ? { dropped: droppedSummary(logs) } : {}) },
         output,
         ...(opts.stems ? { stems } : {}),
         ...(mixConfig || opts.monoBelow ? { mix: mixDone } : {}),

@@ -123,7 +123,7 @@ export function describePcm(channels: Float32Array[], sampleRate: number, file =
       tonalHigh += (1 - Math.min(1, top.flat * 10)) * top.e;
     }
     const bandDb = band.map((p) => powDb(p / Math.max(1, frames)));
-    const count = (ts: number[]) => ts.filter((t) => t >= a && t < b).length / (b - a);
+    const count = (ts: number[]) => b > a ? ts.filter((t) => t >= a && t < b).length / (b - a) : 0;
     const rms = rmsEnvelope(m.subarray(Math.floor(a * sr), Math.floor(b * sr)), sr, 1000 * (b - a), 1000 * (b - a))[0] ?? 0;
     feats.push({
       t: a,

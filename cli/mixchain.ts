@@ -50,6 +50,7 @@ function validateFx(where: string, fx: unknown): FxSettings {
   const f = fx as FxSettings;
   const isNum = (v: unknown) => typeof v === "number" && Number.isFinite(v);
   for (const k of ["gain", "hpf", "lpf", "saturate", "monoBelow", "width"] as const) if (f[k] !== undefined && !isNum(f[k])) throw new Error(`${where}.${k}: expected a number`);
+  if (f.saturate !== undefined && (f.saturate < 0 || f.saturate > 1)) throw new Error(`${where}.saturate must be 0..1`);
   if (f.eq !== undefined) {
     if (!Array.isArray(f.eq)) throw new Error(`${where}.eq: expected an array of bands`);
     f.eq.forEach((b, i) => {
@@ -64,7 +65,7 @@ function validateFx(where: string, fx: unknown): FxSettings {
     if (!f.exciter || typeof f.exciter !== "object" || Array.isArray(f.exciter)) throw new Error(`${where}.exciter: expected an object`);
     for (const k of ["from", "to", "amount", "mix", "lo", "hi"] as const) if (f.exciter[k] !== undefined && !isNum(f.exciter[k])) throw new Error(`${where}.exciter.${k}: expected a number`);
     if (f.exciter.from !== undefined && f.exciter.from <= 0) throw new Error(`${where}.exciter.from must be > 0`);
-    if (f.exciter.to !== undefined && f.exciter.to <= (f.exciter.from ?? 40)) throw new Error(`${where}.exciter.to must be above from`);
+    if ((f.exciter.to ?? 150) <= (f.exciter.from ?? 40)) throw new Error(`${where}.exciter.to must be above from`);
   }
   if (f.compress !== undefined) {
     if (!f.compress || typeof f.compress !== "object" || Array.isArray(f.compress)) throw new Error(`${where}.compress: expected an object`);

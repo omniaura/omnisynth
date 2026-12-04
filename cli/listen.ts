@@ -184,10 +184,16 @@ async function viaRouter(model: string, prompt: string, clips: Clip[], log: (m: 
   if (!res.ok) {
     const msg = `Ditto Router HTTP ${res.status}: ${redact(text.slice(0, 400), cred.apiKey)}`;
     // Audio is not available on this endpoint (e.g. Ditto-funded media) or the model rejects audio parts.
-    if (/managed_media_unavailable/.test(text) || (res.status >= 400 && /input_audio|audio input|media/i.test(text) && res.status !== 401)) throw new MediaUnavailable(msg);
+    const unsupportedStatus = [400, 404, 415, 422].includes(res.status);
+    if (/managed_media_unavailable/.test(text) || (unsupportedStatus && /input_audio|audio input|media/i.test(text))) throw new MediaUnavailable(msg);
     throw new Error(msg);
   }
-  const j = JSON.parse(text) as { choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>; usage?: unknown; model?: string };
+  let j: { choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>; usage?: unknown; model?: string };
+  try {
+    j = JSON.parse(text) as typeof j;
+  } catch {
+    throw new Error(`Ditto Router returned a non-JSON reply (HTTP ${res.status}): ${redact(text.slice(0, 300), cred.apiKey)}`);
+  }
   const c = j.choices?.[0]?.message?.content;
   const out = typeof c === "string" ? c : Array.isArray(c) ? c.map((p) => p.text ?? "").join("") : "";
   if (!out.trim()) throw new Error(`Ditto Router returned an empty reply: ${redact(text.slice(0, 300), cred.apiKey)}`);
@@ -208,11 +214,16 @@ async function viaGemini(key: string, model: string, prompt: string, clips: Clip
   for (const c of clips) parts.push({ text: `Clip ${c.label} (${c.description}):` }, { inline_data: { mime_type: c.format === "mp3" ? "audio/mp3" : "audio/wav", data: b64(c.data) } });
   // Thinking tokens count against maxOutputTokens; a small budget returns an empty reply.
   const body = { contents: [{ role: "user", parts }], generationConfig: { temperature: 0.4, maxOutputTokens: 32768 } };
+  const bodyJson = JSON.stringify(body);
+  if (Buffer.byteLength(bodyJson, "utf8") > 19_000_000)
+    throw new Error("Gemini inline request exceeds the safe 19 MB limit; reduce clip duration or remove clips");
   const base = process.env.OMNISYNTH_GEMINI_BASE || "https://generativelanguage.googleapis.com";
   const res = await fetch(`${base}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: "POST",
     headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    body: bodyJson,
+    signal: AbortSignal.timeout(600_000),
+  });
     signal: AbortSignal.timeout(600_000),
   });
   const text = await res.text();

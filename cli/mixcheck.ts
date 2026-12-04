@@ -815,7 +815,7 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
       where: fmtSpan(longest[0], longest[1]),
       start: grid.windows[longest[0]].start,
       end: grid.windows[longest[1]].end,
-      message: `kick buried in sustained low end: below 160 Hz the kick rises only ${round(median(longest.map((i) => lowWindowStats[i].punch ?? 0)), 1)} dB over the sustained bass (want ≥ 6 dB); ${Math.round(lowSustained * 100)}% of the low end is sustained`,
+        message: `kick buried in sustained low end: below 160 Hz the kick rises only ${round(median(Array.from({ length: longest[1] - longest[0] + 1 }, (_, offset) => lowWindowStats[longest[0] + offset].punch ?? 0)), 1)} dB over the sustained bass (want ≥ 6 dB); ${Math.round(lowSustained * 100)}% of the low end is sustained`,
       fixes: ["shorten the bass releases (.release(0.1) or .legato(0.6)) so the low end breathes between kicks", "duck the bass with the kick (.duckorbit on the kick, bass on its own orbit)"],
     });
   }

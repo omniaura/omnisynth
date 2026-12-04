@@ -37,6 +37,17 @@ export interface Pattern {
 export const STEPS_PER_BAR: Record<Subdivision, number> = { "4n": 4, "8n": 8, "16n": 16, "32n": 32 };
 
 /** Steps per bar for a subdivision under a time signature (beats/unit). */
+/** A playable meter: 1..32 whole beats of a 1, 2, 4, 8, 16 or 32 note (same bounds as the CLI's song check). */
+export function isValidMeter(value: unknown): value is [number, number] {
+  if (!Array.isArray(value) || value.length !== 2) return false;
+  const [beats, unit] = value as unknown[];
+  return Number.isInteger(beats) && (beats as number) >= 1 && (beats as number) <= 32 && [1, 2, 4, 8, 16, 32].includes(unit as number);
+}
+
+export function meterOrThrow(value: unknown): [number, number] {
+  if (!isValidMeter(value)) throw new Error(`unsupported time signature ${JSON.stringify(value)}: beats must be a whole number 1-32 and the unit 1, 2, 4, 8, 16 or 32`);
+  return value;
+}
 export function stepsPerBar(subdivision: Subdivision, beatsPerBar = 4, unit = 4): number {
   return Math.max(1, Math.round((STEPS_PER_BAR[subdivision] * beatsPerBar) / unit));
 }
@@ -172,11 +183,9 @@ export const Mutators = {
   /** Bjorklund-style distribution of `hits` across `totalSteps`, optionally rotated. */
   euclidean(hits: number, totalSteps: number, velocity = 0.8, note: string | null = null, duration = "16n", rotation = 0): Step[] {
     const pattern: Step[] = [];
-    let bucket = 0;
+    // Bresenham form: step 0 is always a hit, so E(3,8) is the tresillo x..x..x. and E(4,16) is four on the floor.
     for (let i = 0; i < totalSteps; i++) {
-      bucket += hits;
-      if (bucket >= totalSteps) {
-        bucket -= totalSteps;
+      if ((i * hits) % totalSteps < hits) {
         pattern.push(note ? { note, duration, velocity } : { hit: true, duration, velocity });
       } else {
         pattern.push({ rest: true });

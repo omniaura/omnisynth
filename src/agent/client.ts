@@ -63,7 +63,8 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${key || "ollama"}` },
       body: JSON.stringify({ model: req.model, messages: req.messages, tools: req.tools, tool_choice: req.tools ? (req.tool_choice ?? "auto") : undefined, temperature: req.temperature, max_tokens: req.max_tokens, response_format: req.response_format }),
-      signal: controller.signal,
+      // Same 10-minute bound as the desktop path, still cancellable.
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10 * 60 * 1000)]),
     });
     if (!res.ok) throw new Error(`${req.provider}: HTTP ${res.status} ${await res.text()}`);
     const data = (await res.json()) as { choices?: Array<{ message: ChatResponse["message"]; finish_reason?: string }> };
@@ -71,6 +72,9 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
     if (!choice?.message) throw new Error(`${req.provider} returned no choices`);
     return { message: choice.message, finish_reason: choice.finish_reason };
   } catch (err) {
+    if (typeof err === "object" && err !== null && "name" in err && err.name === "TimeoutError") {
+      throw new Error(`${req.provider}: no response within 10 minutes`);
+    }
     if (typeof err === "object" && err !== null && "name" in err && err.name === "AbortError") {
       throw new Error("cancelled");
     }

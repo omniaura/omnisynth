@@ -15,6 +15,15 @@ const STAGE_HELP: Record<"perceive" | "orchestrate", string> = {
   orchestrate: "The producer agent that calls DAW tools. Jev (typesafe/jev-router) via OpenRouter is the reference; any tool-calling model works.",
 };
 
+/** Refresh after a Ditto or provider action; a failed refresh is reported, never thrown into a `void` click handler. */
+async function refreshAfter(report: (message: string) => void, ...refreshers: Array<() => unknown>): Promise<void> {
+  try {
+    for (const refresh of refreshers) await refresh();
+  } catch (e) {
+    report(e instanceof Error ? e.message : String(e));
+  }
+}
+
 function DittoCard() {
   const b = bridge();
   const [status, { refetch }] = createResource<DittoStatus | undefined>(async () => {
@@ -65,8 +74,7 @@ function DittoCard() {
       setBusy(null);
       setCode(null);
     }
-    await refetch();
-    await refreshProviders();
+    await refreshAfter(setErr, refetch, refreshProviders);
   }
 
   async function createEndpoint(): Promise<void> {
@@ -81,8 +89,7 @@ function DittoCard() {
       setErr(e instanceof Error ? e.message : String(e));
     }
     setBusy(null);
-    await refetch();
-    await refreshProviders();
+    await refreshAfter(setErr, refetch, refreshProviders);
   }
 
   async function signOut(): Promise<void> {
@@ -93,8 +100,7 @@ function DittoCard() {
       setErr(e instanceof Error ? e.message : String(e));
       return;
     }
-    await refetch();
-    await refreshProviders();
+    await refreshAfter(setErr, refetch, refreshProviders);
   }
 
   return (
@@ -208,7 +214,7 @@ function KeyCard(props: { provider: ProviderId; title: string; placeholder: stri
       return;
     }
     setVal("");
-    await refreshProviders();
+    await refreshAfter((m) => store.showToast(`Refreshing providers failed: ${m}`), refreshProviders);
     store.showToast(`${props.title} key saved`);
   }
   async function clear(): Promise<void> {
@@ -220,7 +226,7 @@ function KeyCard(props: { provider: ProviderId; title: string; placeholder: stri
       store.showToast(`Clearing ${props.title} key failed: ${e instanceof Error ? e.message : String(e)}`);
       return;
     }
-    await refreshProviders();
+    await refreshAfter((m) => store.showToast(`Refreshing providers failed: ${m}`), refreshProviders);
   }
   return (
     <div class="card">

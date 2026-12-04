@@ -83,7 +83,13 @@ export class Bridge {
   async start(): Promise<BridgeInfo> {
     if (this.info) return this.info;
     const token = randomBytes(24).toString("base64url");
-    const server = createServer((req, res) => void this.handle(req, res, token));
+    // Any escaped error answers 500 instead of becoming an unhandled rejection in the main process.
+    const server = createServer((req, res) => {
+      this.handle(req, res, token).catch(() => {
+        if (!res.headersSent) json(res, 500, { error: "internal_error" });
+        else res.end();
+      });
+    });
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(Number(process.env.OMNISYNTH_BRIDGE_PORT) || 0, "127.0.0.1", () => resolve());
@@ -142,7 +148,13 @@ export class Bridge {
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse, token: string): Promise<void> {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    // A malformed request target (e.g. http://x:99999/) must be a 400, not an unhandled rejection in main.
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", "http://127.0.0.1");
+    } catch {
+      return json(res, 400, { error: "invalid_request_target" });
+    }
     if (req.method === "GET" && url.pathname.startsWith("/strudel/")) {
       if (req.headers.host !== `127.0.0.1:${this.info?.port}`) {
         return json(res, 403, { error: "forbidden_origin" });

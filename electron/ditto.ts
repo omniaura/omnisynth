@@ -41,7 +41,8 @@ function trustedApiBase(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   try {
     const url = new URL(raw);
-    const local = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "::1";
+    // URL.hostname keeps IPv6 brackets: http://[::1]:8080 has hostname "[::1]".
+    const local = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
     if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) return undefined;
     return raw.replace(/\/+$/, "");
   } catch {
@@ -111,7 +112,12 @@ export function dittoStatus(): DittoStatus {
  */
 export function routerKey(session: Session, env: NodeJS.ProcessEnv): string | undefined {
   if (session.endpointKey) return session.endpointKey;
-  return env.ANTHROPIC_BASE_URL?.includes("router.heyditto.ai") ? env.ANTHROPIC_AUTH_TOKEN : undefined;
+  // Exact host match: a substring test would accept https://evil.example/?h=router.heyditto.ai.
+  try {
+    return new URL(env.ANTHROPIC_BASE_URL ?? "").hostname === "router.heyditto.ai" ? env.ANTHROPIC_AUTH_TOKEN : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** GET /v1/key on the router: the credit snapshot for whichever key powers inference. */
@@ -211,8 +217,8 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
         body: { device_code: code.device_code, grant_type: "urn:ietf:params:oauth:grant-type:device_code" },
       });
     } catch (error) {
-      // A dropped connection, a rate limit or a 5xx is transient: keep polling until the deadline.
-      if (error instanceof TypeError || (error instanceof Error && /failed: HTTP (429|5\d\d)\b/.test(error.message))) continue;
+      // A dropped connection, a stalled request (20 s timeout), a rate limit or a 5xx is transient: keep polling until the deadline.
+      if (error instanceof TypeError || (error instanceof Error && (error.name === "TimeoutError" || /failed: HTTP (429|5\d\d)\b/.test(error.message)))) continue;
       throw error;
     }
     switch (result.status) {

@@ -1,4 +1,4 @@
-import { MarkovChain, Mutators, scaleNotes, type Step } from "./patterns";
+import { MarkovChain, Mutators, STEPS_PER_BAR, scaleNotes, type Step, type Subdivision } from "./patterns";
 
 /**
  * Evolution engine: generative algorithms and bar-synced rules that mutate
@@ -53,11 +53,17 @@ export function density(steps: Step[]): number {
   return steps.filter((s) => !s.rest).length / steps.length;
 }
 
-/** Fraction of hits landing off the beat (odd 16ths / "e" and "a"). */
-export function syncopation(steps: Step[]): number {
+/**
+ * Fraction of hits landing off the beat on the pattern's own grid: the off-8th
+ * on an 8n grid, odd 16ths ("e" and "a") on 16n/32n grids, never on a 4n grid.
+ */
+export function syncopation(steps: Step[], subdivision: string = "16n"): number {
   const hits = steps.map((s, i) => (!s.rest ? i : -1)).filter((i) => i >= 0);
   if (!hits.length) return 0;
-  return hits.filter((i) => i % 4 === 1 || i % 4 === 3).length / hits.length;
+  const perBeat = (STEPS_PER_BAR[subdivision as Subdivision] ?? 16) / 4;
+  if (perBeat <= 1) return 0;
+  const offBeat = (i: number) => (perBeat === 2 ? i % 2 === 1 : Math.floor(((i % perBeat) * 4) / perBeat) % 2 === 1);
+  return hits.filter(offBeat).length / hits.length;
 }
 
 export function similarity(a: Step[], b: Step[]): number {
@@ -139,7 +145,7 @@ export function genetic(steps: Step[], ctx: EvolveContext, targets: GeneticTarge
   const fitness = (p: Step[]) => {
     let f = 0;
     if (targets.density !== undefined) f -= Math.abs(density(p) - targets.density) * 2;
-    if (targets.syncopation !== undefined) f -= Math.abs(syncopation(p) - targets.syncopation);
+    if (targets.syncopation !== undefined) f -= Math.abs(syncopation(p, ctx.subdivision) - targets.syncopation);
     if (targets.similarity !== undefined) f -= Math.abs(similarity(p, ctx.seed) - targets.similarity);
     return f;
   };
@@ -179,8 +185,11 @@ export function applyOp(steps: Step[], op: EvolveOp, ctx: EvolveContext): Step[]
     }
     case "cellular":
       return cellular(steps, op.rule ?? 90, op.seed ?? "pattern", op.wrap ?? true, fill);
-    case "lsystem":
-      return lsystem(ctx.key, ctx.scale, op.axiom, op.rules, op.depth ?? 2, op.octave ?? 4, steps.length || 32, ctx.subdivision);
+    case "lsystem": {
+      // Keep locked steps in place, like the other generators; pad so locks past a short result survive.
+      const generated = lsystem(ctx.key, ctx.scale, op.axiom, op.rules, op.depth ?? 2, op.octave ?? 4, steps.length || 32, ctx.subdivision);
+      return Array.from({ length: Math.max(steps.length, generated.length) }, (_, i) => (steps[i]?.lock ? steps[i] : (generated[i] ?? { rest: true })));
+    }
     case "genetic":
       return genetic(steps, ctx, { density: op.density, syncopation: op.syncopation, similarity: op.similarity }, op.generations, op.population, op.mutation);
     case "euclid_morph": {

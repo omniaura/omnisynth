@@ -64,6 +64,9 @@ interface Live {
   /** The signal an audio-rate LFO drives, and its value before Tone zeroed it on connect. */
   lfoTarget?: ParamHandle["signal"];
   lfoBase?: number;
+  /** The handle the sampled path writes, and its value before the first write (restored on remove). */
+  sampledHandle?: ParamHandle;
+  sampledBase?: number;
   follower?: Tone.Meter;
   followerGain?: Tone.Gain;
   /** Live node feeding the follower tap; disconnected on teardown so no stale edges accumulate. */
@@ -162,6 +165,14 @@ export class ModMatrix {
     if (!live) return false;
     this.stopAudioLfo(live, true);
     this.detachFollower(live);
+    // The sampled path overwrote its target every tick; put back the value it had before.
+    if (live.sampledHandle && live.sampledBase !== undefined) {
+      try {
+        live.sampledHandle.set(live.sampledBase, 0.03);
+      } catch {
+        /* target node already disposed with its track */
+      }
+    }
     this.mods.delete(id);
     this.values.delete(id);
     return true;
@@ -295,6 +306,10 @@ export class ModMatrix {
       const handle = live.handle;
       if (!handle) continue;
       const clamped = Math.max(handle.min, Math.min(handle.max, value));
+      if (live.sampledHandle !== handle) {
+        live.sampledHandle = handle;
+        live.sampledBase = handle.get();
+      }
       handle.set(clamped, 0.03);
       this.values.set(m.id, clamped);
       snapshot[m.id] = clamped;

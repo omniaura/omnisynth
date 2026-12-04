@@ -62,9 +62,11 @@ function StepStrip(props: { track: TrackState; onToggle: (i: number) => void }) 
         ctx.fillStyle = accent;
         ctx.fillRect(x + 0.5, 2, Math.max(1, cw - 1), h - 4);
         ctx.globalAlpha = 1;
-        if (s.ratchet && s.ratchet > 1) {
+        // Same 1-4 clamp the engine plays, so a huge ratchet cannot stall the draw loop.
+        const ratchet = Math.max(1, Math.min(4, Math.round(Number.isFinite(s.ratchet) ? s.ratchet! : 1)));
+        if (ratchet > 1) {
           ctx.fillStyle = "rgba(255,255,255,0.8)";
-          for (let r = 1; r < s.ratchet; r++) ctx.fillRect(x + (cw * r) / s.ratchet, 2, 1, h - 4);
+          for (let r = 1; r < ratchet; r++) ctx.fillRect(x + (cw * r) / ratchet, 2, 1, h - 4);
         }
         if (s.prob !== undefined && s.prob < 1) {
           ctx.fillStyle = "rgba(0,0,0,0.35)";
@@ -152,14 +154,22 @@ function TrackRow(props: { track: TrackState }) {
     engine.updateTrack(props.track.id, { notes });
   }
 
+  /** The pattern as it was when the editor opened; Apply refuses if the grid changed it since. */
+  let editorSnapshot = "";
+
   function openEditor(): void {
-    setNotesText(JSON.stringify(props.track.pattern.notes));
+    editorSnapshot = JSON.stringify(props.track.pattern.notes);
+    setNotesText(editorSnapshot);
     setEditing(true);
   }
 
   function applyNotes(): void {
     try {
-const parsed: unknown = JSON.parse(notesText());
+      if (JSON.stringify(props.track.pattern.notes) !== editorSnapshot) {
+        store.showToast("The pattern changed while the editor was open; reopen it before applying");
+        return;
+      }
+      const parsed: unknown = JSON.parse(notesText());
         if (
           !Array.isArray(parsed) ||
           parsed.some((step) => {
@@ -173,7 +183,7 @@ const parsed: unknown = JSON.parse(notesText());
               (s.hit === undefined || typeof s.hit === "boolean") &&
               (s.note === undefined || validNote) &&
               (s.velocity === undefined || typeof s.velocity === "number") &&
-              (s.ratchet === undefined || typeof s.ratchet === "number") &&
+              (s.ratchet === undefined || (typeof s.ratchet === "number" && Number.isInteger(s.ratchet) && s.ratchet >= 1 && s.ratchet <= 4)) &&
               (s.prob === undefined || (typeof s.prob === "number" && s.prob >= 0 && s.prob <= 1)) &&
                 (s.cond === undefined || typeof s.cond === "string") &&
                 (s.nudge === undefined || typeof s.nudge === "number") &&

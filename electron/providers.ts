@@ -40,8 +40,14 @@ function codexConfig(path: string): { baseUrl?: string; envKey?: string; model?:
   }
   const tables: Array<{ name: string; body: string }> = [];
   let current = { name: "", body: "" };
+  // Track multiline strings ("""…""" / '''…''') so a "[table]" line inside one is not taken as a header.
+  let inMultiline: string | null = null;
   for (const line of text.split(/\r?\n/)) {
-    const header = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/.exec(line);
+    const delims = line.match(/"""|'''/g) ?? [];
+    let opened: string | null = inMultiline;
+    for (const d of delims) opened = opened === null ? d : opened === d ? null : opened;
+    const header = inMultiline === null && /^\s*\[([^\]]+)\]\s*(?:#.*)?$/.exec(line);
+    inMultiline = opened;
     if (header) {
       tables.push(current);
       current = { name: header[1].trim().replace(/"/g, ""), body: "" };
@@ -57,7 +63,9 @@ function codexConfig(path: string): { baseUrl?: string; envKey?: string; model?:
 
 function which(bin: string): boolean {
   try {
-    execFileSync(process.platform === "win32" ? "where" : "/usr/bin/which", [bin], { stdio: "ignore", env: loginEnv(), timeout: 4000 });
+    // POSIX `command -v` via /bin/sh: works where /usr/bin/which is absent (minimal Linux images).
+    if (process.platform === "win32") execFileSync("where", [bin], { stdio: "ignore", env: loginEnv(), timeout: 4000 });
+    else execFileSync("/bin/sh", ["-c", 'command -v "$1" >/dev/null 2>&1', "sh", bin], { stdio: "ignore", env: loginEnv(), timeout: 4000 });
     return true;
   } catch {
     return false;

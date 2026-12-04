@@ -235,7 +235,7 @@ kbd { font-family: var(--font-mono); font-size: 10px; opacity: 0.7; margin-left:
 }
 .step.beat { border-color: var(--border-strong); }
 .step.on {
-  background: color-mix(in srgb, var(--accent-primary) calc(var(--vel) * 100%), var(--bg-tertiary));
+  background: color-mix(in srgb, var(--accent-primary) clamp(0%, calc(var(--vel) * 100%), 100%), var(--bg-tertiary));
   border-color: transparent;
 }
 .step.now { box-shadow: 0 0 0 1px var(--accent-secondary) inset, 0 0 10px rgba(0, 255, 204, 0.5); }

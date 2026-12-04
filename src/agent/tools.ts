@@ -442,9 +442,12 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       const state = engine.updateTrack(id, updates);
       return `Track "${id}" updated (${state.instrument}, ${state.stepCount} steps).`;
     }
-    case "remove_track":
-      engine.removeTrack(String(args.id));
-      return `Track "${args.id}" removed.`;
+    case "remove_track": {
+      const id = String(args.id);
+      if (!engine.getState().tracks.some((t) => t.id === id)) return `Error: no track "${id}"`;
+      engine.removeTrack(id);
+      return `Track "${id}" removed.`;
+    }
     case "mute_track": {
       if (typeof args.muted !== "boolean") return "Error: muted must be true or false";
       engine.setMute(String(args.id), args.muted);

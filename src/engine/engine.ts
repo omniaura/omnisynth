@@ -1,6 +1,6 @@
 import * as Tone from "tone";
 import { DRUM_INSTRUMENTS, INSTRUMENT_PRESETS, MEMBRANE_INSTRUMENTS, MONO_TYPES, type EffectConfig, type Patch, type SynthType } from "./presets";
-import { expandToBars, parseSteps, stepFires, stepsPerBar, type Pattern, type Step, type Subdivision } from "./patterns";
+import { expandToBars, isValidMeter, meterOrThrow, parseSteps, stepFires, stepsPerBar, type Pattern, type Step, type Subdivision } from "./patterns";
 import { ModMatrix, type Automation, type Modulation, type ParamHandle } from "./modulation";
 import { applyOp, constrain, parseRules, type EvolveContext, type EvolveRule } from "./evolution";
 
@@ -275,7 +275,8 @@ export class AudioEngine {
   }
 
   setTimeSignature(beats: number, unit: number): void {
-    this.timeSignature = [beats, unit];
+    // An invalid unit (0, 3, NaN…) makes stepsPerBar non-finite and stalls the bar clock.
+    this.timeSignature = meterOrThrow([beats, unit]);
     if (this.started) Tone.getTransport().timeSignature = this.timeSignature;
     this.emitChange();
   }
@@ -991,7 +992,7 @@ export class AudioEngine {
 
   // --- Sections / arrangement ---
   createSection(id: string, name: string, bars: number, opts: { timeSignature?: [number, number]; bpm?: number } = {}): Section {
-    const section: Section = { id, name, bars, timeSignature: opts.timeSignature, bpm: opts.bpm, trackPatterns: {} };
+    const section: Section = { id, name, bars, timeSignature: opts.timeSignature === undefined ? undefined : meterOrThrow(opts.timeSignature), bpm: opts.bpm, trackPatterns: {} };
     const [b, u] = section.timeSignature ?? this.timeSignature;
     this.tracks.forEach((t, trackId) => {
       section.trackPatterns[trackId] = expandToBars(t.config.pattern.notes, t.config.pattern.subdivision, bars, b, u);
@@ -1007,7 +1008,7 @@ export class AudioEngine {
     if (!s) throw new Error(`no section "${id}"`);
     if (updates.name !== undefined) s.name = updates.name;
     if (updates.bars) s.bars = updates.bars;
-    if (updates.timeSignature !== undefined) s.timeSignature = updates.timeSignature ?? undefined;
+    if (updates.timeSignature !== undefined) s.timeSignature = updates.timeSignature === null ? undefined : meterOrThrow(updates.timeSignature);
     if (updates.bpm !== undefined) s.bpm = updates.bpm ?? undefined;
     if (this.getCurrentSection()?.id === id) this.applySectionTransport();
     this.emitChange();
@@ -1275,7 +1276,8 @@ export class AudioEngine {
     this.totalBars = 0;
     this.bpm = song.bpm ?? 120;
     Tone.getTransport().bpm.value = this.bpm;
-    this.timeSignature = song.timeSignature ?? [4, 4];
+    // A song file with a broken meter falls back to 4/4 rather than stalling the bar clock.
+    this.timeSignature = isValidMeter(song.timeSignature) ? song.timeSignature : [4, 4];
     Tone.getTransport().timeSignature = this.timeSignature;
     this.key = song.key ?? "C";
     this.scale = song.scale ?? "minor";
@@ -1299,7 +1301,7 @@ export class AudioEngine {
       }
       if (seed) track.seed = seed;
     }
-    for (const s of song.sections ?? []) this.sections.set(s.id, { ...s, trackPatterns: { ...s.trackPatterns } });
+    for (const s of song.sections ?? []) this.sections.set(s.id, { ...s, timeSignature: isValidMeter(s.timeSignature) ? s.timeSignature : undefined, trackPatterns: { ...s.trackPatterns } });
     this.arrangement = (song.arrangement ?? []).filter((id) => this.sections.has(id));
     this.setMasterFx(song.masterFx ?? []);
     for (const [k, v] of Object.entries(song.macros ?? {})) this.mods.setMacro(k, v);

@@ -481,16 +481,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       } else if (existsSync(stemManifestPath(opts.out))) {
         // Only clean up stems an earlier render recorded in its manifest; never delete
         // look-alike files this renderer has no record of writing.
-        const removed: string[] = [];
-        const manifest = JSON.parse(readFileSync(stemManifestPath(opts.out), "utf8")) as { stems?: Array<{ orbit: number; file: string }> };
-        for (const stem of manifest.stems ?? []) {
-          if (!stem || !Number.isInteger(stem.orbit) || typeof stem.file !== "string" || stem.file !== basename(stemPath(opts.out, stem.orbit))) continue;
-          const path = stemPath(opts.out, stem.orbit);
-          if (existsSync(path)) {
-            rmSync(path, { force: true });
-            removed.push(basename(path));
-          }
-        }
+          const removed = removeStaleStems(opts.out, []);
         if (removed.length) logs.push(`removed stems from an earlier render that this one did not produce: ${removed.join(", ")}`);
         rmSync(stemManifestPath(opts.out), { force: true });
       }

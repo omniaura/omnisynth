@@ -316,7 +316,8 @@ async function run(argv: string[]): Promise<number> {
       const bitDepth = num(flags, "bit-depth") ?? 24;
       if (![16, 24, 32].includes(bitDepth)) throw new ArgError("--bit-depth must be 16, 24 or 32");
       const target = num(flags, "lufs") ?? -14;
-      const audio = decodeAudioFile(file);
+      // Never write a prefix: refuse input longer than fits in memory instead of truncating it.
+      const audio = decodeAudioFile(file, { allowTruncate: false });
       applyFades(audio.channels, audio.sampleRate, num(flags, "fade-in") ?? 0, num(flags, "fade-out") ?? 0);
       const report = normalizeLoudness(audio.channels, audio.sampleRate, target, num(flags, "ceiling") ?? -1);
       if (!Number.isFinite(report.inputLufs)) throw new Fail(`${basename(file)} is silent; nothing to normalize`, report);

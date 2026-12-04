@@ -28,6 +28,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun run test:cli
+      - run: bun run test:engine
       - run: bun run test:release
       - run: bun test scripts/conversation.test.ts
       - name: Build unsigned package (no signing credentials)

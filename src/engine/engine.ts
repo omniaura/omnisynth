@@ -712,6 +712,7 @@ export class AudioEngine {
     const existing = this.tracks.get(config.id);
     const seed = existing?.seed ?? config.pattern.notes.map((s) => ({ ...s }));
     const rules = existing?.rules ?? [];
+    const existingIndex = existing ? [...this.tracks.keys()].indexOf(config.id) : -1;
     if (existing) this.removeTrack(config.id, false, true);
 
     const synth = this.createSynth(config.instrument);
@@ -814,7 +815,16 @@ export class AudioEngine {
     }, subdivision);
 
     if (this.isPlaying) track.loop.start(Tone.getTransport().nextSubdivision("1m"));
+    // A rebuilt track keeps its place: the first track owns the bar clock (advanceBarClock).
+    const order = existing ? [...this.tracks.keys()] : null;
     this.tracks.set(config.id, track);
+    if (order) {
+      const index = existingIndex < 0 ? order.length : existingIndex;
+      order.splice(index, 0, config.id);
+      const entries = order.map((k) => [k, this.tracks.get(k)!] as const);
+      this.tracks.clear();
+      for (const [k, v] of entries) this.tracks.set(k, v);
+    }
     this.mods.invalidate();
 
     this.sections.forEach((section) => {
@@ -1249,13 +1259,13 @@ export class AudioEngine {
     Tone.getTransport().timeSignature = this.timeSignature;
     this.key = song.key ?? "C";
     this.scale = song.scale ?? "minor";
-      for (const [id, preset] of Object.entries(INSTRUMENT_PRESETS)) {
-        if (preset.custom) delete INSTRUMENT_PRESETS[id];
-      }
-      for (const patch of song.customPatches ?? []) {
-        const { id, ...rest } = patch;
-        INSTRUMENT_PRESETS[id] = { ...rest, custom: true };
-      }
+    for (const [id, preset] of Object.entries(INSTRUMENT_PRESETS)) {
+      if (preset.custom) delete INSTRUMENT_PRESETS[id];
+    }
+    for (const patch of song.customPatches ?? []) {
+      const { id, ...rest } = patch;
+      INSTRUMENT_PRESETS[id] = { ...rest, custom: true };
+    }
     for (const { muted, rules, seed, config } of tracks) {
       this.addTrack(config);
       const track = this.tracks.get(config.id)!;

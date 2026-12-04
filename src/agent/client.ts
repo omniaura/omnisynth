@@ -56,6 +56,7 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
   if (!base) throw new Error(`provider ${req.provider} unavailable in browser mode`);
   const controller = new AbortController();
   if (req.requestId) browserInflight.set(req.requestId, controller);
+  try {
     const key = browserKey(req.provider);
     if (req.provider !== "ollama" && !key) throw new Error(`${req.provider} is not configured: add a key in Settings`);
     const res = await fetch(`${base}/chat/completions`, {

@@ -1,6 +1,15 @@
 import { contextBridge, ipcRenderer } from "electron";
 import { IPC, type BridgeCall, type BridgeGenerateArgs, type DittoDeviceCode, type OmniSynthBridge } from "../shared/ipc";
 
+// Generate requests (deep links) can arrive after did-finish-load but before the
+// renderer subscribes; buffer them here, from preload time, until a handler exists.
+const generateHandlers = new Set<(args: BridgeGenerateArgs) => void>();
+const pendingGenerate: BridgeGenerateArgs[] = [];
+ipcRenderer.on(IPC.bridgeGenerateRequest, (_e: unknown, args: BridgeGenerateArgs) => {
+  if (generateHandlers.size === 0) pendingGenerate.push(args);
+  else for (const handler of generateHandlers) handler(args);
+});
+
 const bridge: OmniSynthBridge = {
   platform: process.platform,
   // Passed by the main process (app.getVersion()), so Finder launches report it too.
@@ -52,9 +61,9 @@ const bridge: OmniSynthBridge = {
       return () => ipcRenderer.removeListener(IPC.bridgeCall, listener);
     },
     onGenerateRequest: (handler) => {
-      const listener = (_e: unknown, args: BridgeGenerateArgs) => handler(args);
-      ipcRenderer.on(IPC.bridgeGenerateRequest, listener);
-      return () => ipcRenderer.removeListener(IPC.bridgeGenerateRequest, listener);
+      generateHandlers.add(handler);
+      for (const args of pendingGenerate.splice(0)) handler(args);
+      return () => generateHandlers.delete(handler);
     },
   },
 };

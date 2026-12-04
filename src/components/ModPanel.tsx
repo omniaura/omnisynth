@@ -12,7 +12,7 @@ export default function ModPanel() {
   const [events, setEvents] = createSignal<EvolveEvent[]>([]);
 
   onMount(() => {
-    engine.mods.subscribe((v) => setValues(v));
+    onCleanup(engine.mods.subscribe((v) => setValues(v)));
     const off = engine.onEvolve((e) => setEvents((list) => [e, ...list].slice(0, 12)));
     onCleanup(off);
   });

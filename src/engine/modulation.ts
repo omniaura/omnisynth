@@ -111,8 +111,12 @@ export class ModMatrix {
   setMacro(name: string, value: number): void {
     this.macros.set(name, Math.max(0, Math.min(1, value)));
   }
-  subscribe(cb: (v: Record<string, number>) => void): void {
+  /** Receive live modulation values; returns an unsubscribe. */
+  subscribe(cb: (v: Record<string, number>) => void): () => void {
     this.onValues = cb;
+    return () => {
+      if (this.onValues === cb) this.onValues = null;
+    };
   }
 
   add(mod: Modulation): Modulation {

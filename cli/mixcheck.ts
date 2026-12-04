@@ -6,7 +6,7 @@
  * All numbers are deterministic. Thresholds are heuristics tuned on rendered
  * Strudel mixes; they flag what to look at, they are not a verdict.
  */
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { round } from "./dsp.ts";
 import { bandSurvival, phoneLinear, phoneProfile, type BandSurvival } from "./phone.ts";
@@ -41,6 +41,9 @@ import {
 
 export type Target = "phone" | "headphones" | "both";
 
+/** Bumped whenever thresholds or score weights change, so scores from different runs are comparable only within one version. */
+export const SCORING_VERSION = "mixcheck-3";
+
 export interface AudioInput {
   name: string;
   path: string;
@@ -56,6 +59,10 @@ export interface MixcheckOptions {
   target?: Target;
   profile?: string;
   stems?: AudioInput[];
+  /** Stem roles given by the user (name → role); overrides the guess. */
+  roles?: Record<string, StemRole["role"]>;
+  /** Fast repeated hits on one stem are intentional (ply/ratchets): do not report them as doubled transients. */
+  allowRatchets?: boolean;
 }
 
 export type Severity = "high" | "medium" | "low";
@@ -70,11 +77,15 @@ export interface Finding {
   end?: number;
   message: string;
   fixes: string[];
+  /** What the finding was measured on: "mix" (scored) or "stems: a, b" (diagnostic, not scored). */
+  source: string;
 }
 
 export interface StemRole {
   name: string;
   role: "drums" | "bass" | "keys/pad" | "lead/high" | "texture";
+  /** "auto" (a guess from the audio) or "given" (--role / manifest). */
+  roleFrom: "auto" | "given";
   /** Median seconds for a hit to fall 15 dB (capped at 1): small = percussive. */
   decaySec: number;
   /** Spectral flatness 100 Hz–8 kHz (0 tonal … 1 noise). */
@@ -133,10 +144,13 @@ export interface MixcheckReport {
   stereo: { correlation: number; monoLossDb: number; bands: Array<{ band: string; width: number; correlation: number; monoLossDb: number }> };
   lowEnd: { kickPunchDb: number | null; sustainedShare: number; buriedWindows: number[]; kickBassOverlap?: number; kickStem?: string; bassStem?: string };
   stems?: StemRole[];
+  /** How well the stems sum to this mix (correlation, level of the sum vs the mix in dB). */
+  stemsMatch?: { correlation: number; levelDb: number };
   masking?: MaskingRun[];
   flams: FlamRun[];
-  phone?: { profile: string; bands: BandSurvival[]; energyKept: number; stems?: Array<{ name: string; kept: number; lostPct: number }>; bassHarmonics?: { supportDb: number; source: string }; kick?: { midRiseDb: number; highRiseDb: number; kickToMixDb?: number; reads: "both" | "click-only" | "body-only" | "lost" } };
+  phone?: { profile: string; bands: BandSurvival[]; energyKept: number; stems?: Array<{ name: string; kept: number; lostPct: number }>; bassHarmonics?: { supportDb: number; source: string; stemDb?: number; stem?: string }; kick?: { midRiseDb: number; highRiseDb: number; kickToMixDb?: number; reads: "both" | "click-only" | "body-only" | "lost" } };
   scores: { headphones?: number; phone?: number };
+  scoringVersion: string;
   findings: Finding[];
 }
 
@@ -236,14 +250,22 @@ function flatness(sp: SpectralFrames): number {
  * FFT (2.9 Hz bins) over the first 340 ms of the hit.
  */
 export function samePitchShare(x: Float32Array, sampleRate: number): number {
+  const pitches = lowHitPitches(x, sampleRate).map((h) => h.semitone);
+  if (pitches.length < 6) return 0;
+  const m = median(pitches);
+  return pitches.filter((p) => Math.abs(p - m) <= 1).length / pitches.length;
+}
+
+/** Low-band hits (< 200 Hz) with the pitch of each (semitones above A1 = 55 Hz). */
+export function lowHitPitches(x: Float32Array, sampleRate: number): Array<{ t: number; semitone: number }> {
   const low = filtered(x, butterworth("lowpass", 200, sampleRate, 4));
   const on = detectOnsets(low, sampleRate, { minRiseDb: 9, floorMs: 30, refractoryMs: 80, relMinDb: -24, winMs: 10 });
   const size = 16384;
   const binHz = sampleRate / size;
   const re = new Float64Array(size);
   const im = new Float64Array(size);
-  const pitches: number[] = [];
-  for (const o of on.slice(0, 200)) {
+  const pitches: Array<{ t: number; semitone: number }> = [];
+  for (const o of on.slice(0, 2000)) {
     const start = Math.round(o.t * sampleRate);
     const len = Math.min(size, Math.round(0.34 * sampleRate), x.length - start);
     if (len < sampleRate * 0.05) continue;
@@ -253,11 +275,9 @@ export function samePitchShare(x: Float32Array, sampleRate: number): number {
     fft(re, im);
     let kb = Math.ceil(35 / binHz);
     for (let k = kb; k <= Math.floor(200 / binHz); k++) if (re[k] ** 2 + im[k] ** 2 > re[kb] ** 2 + im[kb] ** 2) kb = k;
-    pitches.push(12 * Math.log2((kb * binHz) / 55));
+    pitches.push({ t: o.t, semitone: 12 * Math.log2((kb * binHz) / 55) });
   }
-  if (pitches.length < 6) return 0;
-  const m = median(pitches);
-  return pitches.filter((p) => Math.abs(p - m) <= 1).length / pitches.length;
+  return pitches;
 }
 
 function classify(name: string, channels: Float32Array[], sampleRate: number, spec: SpectralFrames): StemRole {
@@ -275,7 +295,7 @@ function classify(name: string, channels: Float32Array[], sampleRate: number, sp
   else if (low > 0.55) role = decay < 300 && samePitchShare(m, sampleRate) >= 0.8 ? "drums" : "bass";
   else if (c > 2500) role = "lead/high";
   else role = "keys/pad";
-  return { name, role, decaySec: round(Math.min(1, decay / 1000), 3), flatness: round(flat, 3), bandShares: shares, lufs, centroidHz: c };
+  return { name, role, roleFrom: "auto", decaySec: round(Math.min(1, decay / 1000), 3), flatness: round(flat, 3), bandShares: shares, lufs, centroidHz: c };
 }
 
 /** Positions (16th steps in the bar) that occur most often among onsets. */
@@ -332,8 +352,12 @@ function doubledTransients(x: Float32Array, sampleRate: number): Array<{ t: numb
     return o.peakDb >= near[Math.floor(near.length * 0.9)] - 18;
   });
   const out: Array<{ t: number; ms: number }> = [];
+  // A ratchet or roll (ply) is a chain of three or more evenly spaced hits; a flam is two.
+  const gap = (i: number) => (i >= 1 && i < on.length ? (on[i].t - on[i - 1].t) * 1000 : Infinity);
+  const even = (a: number, b: number) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 0.2 * Math.max(a, b);
   for (let i = 1; i < on.length; i++) {
     const ms = (on[i].t - on[i - 1].t) * 1000;
+    if (even(ms, gap(i - 1)) || even(ms, gap(i + 1))) continue;
     // The second attack must be a real hit (a clear new rise, not far below the first), not ripple in a tail.
     if (ms >= 5 && ms <= 40 && on[i].riseDb >= 8 && on[i].peakDb > on[i - 1].peakDb - 12) out.push({ t: on[i - 1].t, ms: round(ms, 1) });
   }
@@ -576,7 +600,8 @@ export function bassHarmonicSupport(x: Float32Array, sampleRate: number): number
       const k = Math.round(hz / sp.binHz);
       harm += Math.max(c[k - 1] ?? 0, c[k], c[k + 1] ?? 0);
     }
-    if (fund > 0) vals.push(10 * Math.log10(Math.max(harm, 1e-20) / fund));
+    // Floor at -60 dB: no harmonics at all is "none", not a log of zero.
+    if (fund > 0) vals.push(Math.max(-60, 10 * Math.log10(Math.max(harm, 1e-20) / fund)));
   });
   return vals.length >= 10 ? round(median(vals), 1) : null;
 }
@@ -592,7 +617,7 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
   const profileId = opts.profile ?? "iphone";
   const grid = windowGrid(duration, { bpm: opts.bpm, meter: opts.meter, windowSec: opts.windowSec, offset: opts.offset });
   const findings: Finding[] = [];
-  const add = (f: Finding) => findings.push(f);
+  const add = (f: Omit<Finding, "source"> & { source?: string }) => findings.push({ ...f, source: f.source ?? "mix" });
   const fmtSpan = (from: number, to: number) => spanLabel(grid, from, to);
 
   // Loudness and dynamics.
@@ -680,6 +705,7 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
   let masking: MaskingRun[] | undefined;
   const stemSpecs: StemSpec[] = [];
   const flams: FlamRun[] = [];
+  let stemsMatch: { correlation: number; levelDb: number } | undefined;
   const stems = (opts.stems ?? []).map((s) => {
     if (s.sampleRate !== sr) throw new Error(`stem ${s.name} is ${s.sampleRate} Hz but the mix is ${sr} Hz; render stems and mix at the same rate`);
     const n = Math.min(frames, s.channels[0]?.length ?? 0);
@@ -690,14 +716,44 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
     for (const s of stems) {
       const sp = spectralFrames([mono(s.channels)], sr);
       stemSpecs.push({ name: s.name, spec: sp });
-      roles.push(classify(s.name, s.channels, sr, sp));
+      const given = opts.roles?.[s.name];
+      const r = classify(s.name, s.channels, sr, sp);
+      roles.push(given ? { ...r, role: given, roleFrom: "given" } : r);
     }
+    // Stems that no longer sum to this mix (mastered, re-rendered or edited since) make stem
+    // findings unreliable: the mix stays authoritative and the report says so.
+    const sum = channels.map((c, ch) => {
+      const out = new Float32Array(c.length);
+      for (const st of stems) {
+        const src = st.channels[ch] ?? st.channels[0];
+        for (let i = 0; i < src.length; i++) out[i] += src[i];
+      }
+      return out;
+    });
+    let xy = 0;
+    let xx = 0;
+    let yy = 0;
+    for (let ch = 0; ch < channels.length; ch++) {
+      const a = channels[ch];
+      const b = sum[ch];
+      for (let i = 0; i < a.length; i += 4) {
+        xy += a[i] * b[i];
+        xx += a[i] * a[i];
+        yy += b[i] * b[i];
+      }
+    }
+    const corr = xx > 0 && yy > 0 ? xy / Math.sqrt(xx * yy) : 0;
+    stemsMatch = { correlation: round(corr, 3), levelDb: round(10 * Math.log10(Math.max(1e-20, yy) / Math.max(1e-20, xx)), 1) };
     // Ignore stems that are essentially silent.
     const audible = stemSpecs.filter((_, i) => Number.isFinite(roles![i].lufs) && roles![i].lufs > -60);
     masking = audible.length > 1 ? maskingRuns(audible, grid) : [];
   }
   const roleOf = (name: string) => roles?.find((r) => r.name === name)?.role;
-  const nameRole = (name: string) => (roleOf(name) ? `${name} (${roleOf(name)})` : name);
+  const nameRole = (name: string) => {
+    const r = roles?.find((x) => x.name === name);
+    return r ? `${name} (${r.role}${r.roleFrom === "auto" ? "?" : ""})` : name;
+  };
+  const stemSource = (...names: string[]) => `stems: ${names.join(", ")}`;
 
   // Kick/bass with stems: kicks from drum stems with real low end; bass from bass stems.
   if (roles) {
@@ -733,20 +789,23 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
       if (kOn.length >= 4 && conflict / kOn.length >= 0.4) {
         const r = eventRuns(grid, conflictTimes.map((t) => ({ t, ms: 0 })), 1);
         const longest = r.sort((x, y) => y.to - y.from - (x.to - x.from))[0];
+        // The mix decides how bad it is: ducking, mastering and the other parts all act there.
+        const mixPunch = kickPunch ?? 0;
         add({
           kind: "kick-bass",
-          severity: conflict / kOn.length >= 0.7 ? "high" : "medium",
+          source: stemSource(kickStem.name, bassStem.name),
+          severity: mixPunch < 6 ? "high" : mixPunch < 9 ? "medium" : "low",
           weight: 70 * (conflict / kOn.length),
           where: longest ? fmtSpan(longest.from, longest.to) : undefined,
           start: longest ? grid.windows[longest.from].start : undefined,
           end: longest ? grid.windows[longest.to].end : undefined,
-          message: `kick/bass conflict: on ${Math.round((conflict / kOn.length) * 100)}% of kicks in ${kickStem.name}, ${bassStem.name} is within 6 dB of the kick in 35–160 Hz, so the kick has no room to punch`,
+          message: `kick/bass conflict: on ${Math.round((conflict / kOn.length) * 100)}% of kicks in ${kickStem.name}, ${bassStem.name} is within 6 dB of the kick in 35–160 Hz; in the full mix the kick rises ${mixPunch} dB over the sustained low end (${mixPunch < 6 ? "buried" : mixPunch < 9 ? "thin" : "fine, so this is minor"})`,
           fixes: [`shorten the bass notes so they stop before the next kick: .release(0.1) or .legato(0.6) on ${bassStem.name}`, `duck the bass under the kick: put the bass on its own orbit and add .duckorbit(<bass orbit>).duckdepth(0.6).duckattack(0.15) to the kick`, `or split the range: .hpf(70) on the bass and let the kick own the sub, or .lpf(90) on the kick's sub and keep the bass at 80–160 Hz`],
         });
       }
     }
   }
-  if (!roles && kickPunch !== null && buried.length >= Math.max(2, grid.windows.length * 0.2)) {
+  if (kickPunch !== null && buried.length >= Math.max(2, grid.windows.length * 0.2)) {
     const r = runs(grid.windows.map((_, i) => buried.includes(i)));
     const longest = r.sort((x, y) => y[1] - y[0] - (x[1] - x[0]))[0];
     add({
@@ -792,6 +851,7 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
     }
     add({
       kind: "masking",
+      source: stemSource(run.a, run.b),
       severity: pairWeight(run) === 1 && run.overlap >= 0.35 && len >= 3 ? "high" : "medium",
       weight: (40 + 40 * run.overlap + Math.min(20, len * 2)) * (0.5 + pairWeight(run) / 2),
       where: run.where,
@@ -806,7 +866,8 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
   // Flams only matter on percussive parts loud enough to hear; crackle and noise are impulsive by design.
   const loudest = Math.max(...(roles ?? []).map((r) => (Number.isFinite(r.lufs) ? r.lufs : -200)));
   const drumIdx = stems.map((_, i) => i).filter((i) => roles?.[i].role === "drums" && roles[i].lufs > loudest - 18);
-  const flamSources: Array<{ name: string; x: Float32Array }> = stems.length ? drumIdx.map((i) => ({ name: stems[i].name, x: mono(stems[i].channels) })) : [{ name: "the mix", x: m }];
+  // The mix is always checked (scored); drum stems add a per-part diagnosis.
+  const flamSources: Array<{ name: string; x: Float32Array }> = opts.allowRatchets ? [] : [{ name: "the mix", x: m }, ...drumIdx.map((i) => ({ name: stems[i].name, x: mono(stems[i].channels) }))];
   for (const src of flamSources) {
     const ev = doubledTransients(src.x, sr);
     for (const r of flamClusters(grid, ev)) {
@@ -843,6 +904,7 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
     const within = f.source.startsWith("within ");
     add({
       kind: "flam",
+      source: f.source === "within the mix" ? "mix" : stemSource(...f.source.replace(/^within /, "").split(" vs ")),
       severity: rate >= 2 && bars >= 2 ? "high" : "medium",
       weight: 45 + Math.min(35, rate * 8) + Math.min(10, bars),
       where: f.where,
@@ -899,8 +961,9 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
   if (Number.isFinite(loud.integratedLufs) && (loud.integratedLufs < -20 || loud.integratedLufs > -9)) add({ kind: "loudness", severity: "low", weight: 15, message: `integrated loudness ${loud.integratedLufs} LUFS; streaming normalizes to about -14`, fixes: ["omnisynth master --lufs -14"] });
 
   // Phone.
+  // Always measured, so the phone score is the same whatever --target asks to show.
   let phone: MixcheckReport["phone"];
-  if (target !== "headphones") {
+  {
     const p = phoneProfile(profileId);
     const surv = bandSurvival(channels, sr, p);
     const lowShare = surv.bands[0].inputShare + surv.bands[1].inputShare;
@@ -923,8 +986,10 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
     const band = (x: Float32Array, lo: number, hi: number) => filtered(x, [...butterworth("highpass", lo, sr, 4), ...butterworth("lowpass", hi, sr, 4)]);
     const clickEnv = rmsEnvelope(band(phoneMono, 1000, 4000), sr, 5, 10);
     const bodyEnv = rmsEnvelope(band(phoneMono, 300, 1000), sr, 5, 10);
+    // The verdict comes from the mix (low-band hits in the mix); a kick stem adds the kick-only ratio.
     const kickSrc = lowEnd.kickStem ? stems.find((s) => s.name === lowEnd.kickStem) : undefined;
-    const kickTimes = (kickSrc ? detectOnsets(filtered(mono(kickSrc.channels), butterworth("lowpass", 160, sr, 4)), sr, { minRiseDb: 9, floorMs: 30, refractoryMs: 100, relMinDb: -20, winMs: 10 }) : lowOnsets).map((o) => o.t);
+    const kickTimes = lowOnsets.map((o) => o.t);
+    const stemKickTimes = kickSrc ? detectOnsets(filtered(mono(kickSrc.channels), butterworth("lowpass", 160, sr, 4)), sr, { minRiseDb: 9, floorMs: 30, refractoryMs: 100, relMinDb: -20, winMs: 10 }).map((o) => o.t) : [];
     const peakAfter = (env: Float32Array, t0: number) => {
       const i = Math.round((t0 * 1000) / 5);
       let v = 0;
@@ -948,17 +1013,17 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
       if (kickSrc) {
         // Kick-only signal: the drum stem's hits that start in the low band, 1–4 kHz through the phone, 30 ms after each kick.
         const kEnv = rmsEnvelope(band(phoneLinear(kickSrc.channels, sr, p)[0], 1000, 4000), sr, 5, 10);
-        kickToMixDb = round(median(kickTimes.map((t0) => {
+        kickToMixDb = round(median(stemKickTimes.map((t0) => {
           const k = peakAfter(kEnv, t0);
           const mx = peakAfter(clickEnv, t0);
           return k > 0 && mx > 0 ? 20 * Math.log10(k / mx) : -60;
         })), 1);
       }
-      const clickOk = clickRise >= 4 && (kickToMixDb === undefined || kickToMixDb >= -6);
+      const clickOk = clickRise >= 4;
       const bodyOk = bodyRise >= 4;
       const reads = clickOk && bodyOk ? "both" : clickOk ? "click-only" : bodyOk ? "body-only" : "lost";
       phone.kick = { midRiseDb: bodyRise, highRiseDb: clickRise, ...(kickToMixDb !== undefined ? { kickToMixDb } : {}), reads };
-      const ratio = kickToMixDb !== undefined ? `; the kick is ${kickToMixDb} dB against the rest of the phone mix in 1–4 kHz (want ≥ -6)` : "";
+      const ratio = kickToMixDb !== undefined ? `; from the ${kickSrc!.name} stem, the kick transient is ${kickToMixDb} dB against the phone mix in 1–4 kHz (want ≥ -6)` : "";
       if (!clickOk)
         add({
           kind: "phone-kick",
@@ -967,24 +1032,27 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
           message: reads === "lost" ? `on phone: the kick nearly vanishes: at each kick the phone mix rises only ${clickRise} dB in 1–4 kHz and ${bodyRise} dB in 300 Hz–1 kHz${ratio}` : `on phone: the kick has some body at 300 Hz–1 kHz (+${bodyRise} dB) but no click: 1–4 kHz rises only ${clickRise} dB at each kick${ratio}`,
           fixes: [
             "give the kick a beater click in 1–4 kHz: stack(kick, kick.s(\"rim\").hpf(2000).lpf(5000).gain(0.15)) or a short noise tick (s(\"white\").decay(0.012).sustain(0).hpf(1500).gain(0.12) on the kick's steps)",
-            "saturate the kick for upper harmonics: .shape(0.25) or .distort(\"0.3:0.5\") on the kick",
+            "saturate the kick for upper harmonics: .shape(0.25) on sample/synth kicks, or \"saturate\": 0.3 on the kick's orbit in the render mix chain (// @mix)",
             "make room at the kick: the parts that fill 1–4 kHz on the kick's steps (hats, keys) can dip there (.duckorbit from the kick)",
           ],
         });
     }
+    // The mix decides (mastering and every part act there). On a full mix, chord tones that
+    // coincide with bass harmonics inflate support by ~6 dB, hence the stricter bar; the bass
+    // stem's own figure is reported beside it.
     const bassStemInput = stems.find((s) => s.name === lowEnd.bassStem) ?? stems.find((s) => roleOf(s.name) === "bass");
-    const support = bassHarmonicSupport(bassStemInput ? mono(bassStemInput.channels) : m, sr);
-    if (support !== null) phone.bassHarmonics = { supportDb: support, source: bassStemInput ? bassStemInput.name : "the mix (chords inflate this; pass --stems)" };
-    // On a full mix, chord tones that coincide with bass harmonics inflate support by ~6 dB.
-    const supportBar = bassStemInput ? -12 : -6;
+    const support = bassHarmonicSupport(m, sr);
+    const stemSupport = bassStemInput ? bassHarmonicSupport(mono(bassStemInput.channels), sr) : null;
+    if (support !== null) phone.bassHarmonics = { supportDb: support, source: "the mix (bar -6 dB: chords inflate it)", ...(stemSupport !== null ? { stemDb: stemSupport, stem: bassStemInput!.name } : {}) };
+    const supportBar = -6;
     if (lowShare > 0.25 && lowKept < 0.3 && (support === null || support < supportBar)) {
       const bassStem = phone.stems?.find((s) => s.name === lowEnd.bassStem) ?? phone.stems?.filter((s) => roleOf(s.name) === "bass").sort((a, b) => b.lostPct - a.lostPct)[0];
       add({
         kind: "phone-bass",
         severity: lowShare > 0.4 ? "high" : "medium",
         weight: 55 + lowShare * 40,
-        message: `on phone: ${Math.round(lowShare * 100)}% of the mix's energy is below 250 Hz and the speaker keeps ${Math.round(lowKept * 100)}% of it${bassStem ? `; ${bassStem.name} loses ${bassStem.lostPct}% of its energy` : ""}; its harmonics in 280 Hz–1.2 kHz sit ${support ?? "n/a"} dB under its fundamental (want ≥ ${supportBar}${bassStemInput ? "" : " on a full mix; pass --stems for the exact bass measure"}). The bass line vanishes on a phone`,
-        fixes: [`add upper harmonics to the bass: .shape(0.3) or .distort("0.4:0.5") on ${bassStem?.name ?? "the bass"} (or a .coarse/.crush layer)`, `double the bass an octave up quietly: .superimpose(x => x.add(note(12)).gain(0.3).hpf(250))`, "omnisynth master --target phone (or balanced) adds 2nd/3rd harmonics of 40–150 Hz so the bass is heard through the missing fundamental"],
+        message: `on phone: ${Math.round(lowShare * 100)}% of the mix's energy is below 250 Hz and the speaker keeps ${Math.round(lowKept * 100)}% of it${bassStem ? `; ${bassStem.name} loses ${bassStem.lostPct}% of its energy` : ""}; bass harmonics in 280 Hz–1.2 kHz sit ${support ?? "n/a"} dB under the fundamental in the mix (want ≥ ${supportBar})${stemSupport !== null ? `, ${stemSupport} dB on the ${bassStemInput!.name} stem alone (want ≥ -12)` : ""}. The bass line vanishes on a phone`,
+        fixes: [`run the bass orbit through the render mix chain's exciter: // @mix {"orbits":{"<bass orbit>":{"exciter":{"from":40,"to":150,"amount":0.6,"mix":0.7}}}} (works on any voice; .shape/.distort barely touch gm_* soundfonts)`, `double the bass an octave up quietly: .superimpose(x => x.add(note(12)).gain(0.3).hpf(250))`, "or omnisynth master --target phone / balanced, whose exciter adds 2nd–5th harmonics of 40–150 Hz so the bass is heard through the missing fundamental"],
       });
     }
     const presence = surv.bands[4];
@@ -993,11 +1061,16 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
 
   // Scores (heuristic, 100 = nothing flagged).
   const sev = { high: 1, medium: 0.55, low: 0.25 };
-  const penalty = (kinds: string[] | null, scale: number) => findings.filter((f) => !kinds || kinds.includes(f.kind)).reduce((s, f) => s + sev[f.severity] * scale, 0);
-  const scores: MixcheckReport["scores"] = {};
+  // Headline scores use only findings measured on the mix, so they are the same with or
+  // without --stems and for every --target (stem findings are diagnosis, not score).
+  const penalty = (kinds: string[]) => findings.filter((f) => f.source === "mix" && kinds.includes(f.kind)).reduce((s, f) => s + sev[f.severity] * 12, 0);
   const hpKinds = ["kick-bass", "masking", "flam", "harshness", "mud", "dark", "bright", "stereo-low", "true-peak", "crushed", "loudness", "mono"];
-  if (target !== "phone") scores.headphones = Math.max(0, Math.round(100 - penalty(hpKinds, 12)));
-  if (target !== "headphones") scores.phone = Math.max(0, Math.round(100 - penalty([...hpKinds.filter((k) => k !== "stereo-low"), "phone-kick", "phone-bass", "phone-harsh"], 12) - (findings.some((f) => f.kind === "mono") ? 10 : 0)));
+  const headphones = Math.max(0, Math.round(100 - penalty(hpKinds)));
+  const phoneScore = Math.max(0, Math.round(100 - penalty([...hpKinds.filter((k) => k !== "stereo-low"), "phone-kick", "phone-bass", "phone-harsh"]) - (findings.some((f) => f.kind === "mono" && f.source === "mix") ? 10 : 0)));
+  const scores: MixcheckReport["scores"] = { ...(target !== "phone" ? { headphones } : {}), ...(target !== "headphones" ? { phone: phoneScore } : {}) };
+  // --target headphones does not list phone findings (they are still measured).
+  if (target === "headphones") for (let i = findings.length - 1; i >= 0; i--) if (findings[i].kind.startsWith("phone-")) findings.splice(i, 1);
+  if (target === "headphones") phone = undefined;
 
   findings.sort((a, b) => b.weight - a.weight);
   return {
@@ -1016,10 +1089,12 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
     stereo,
     lowEnd,
     ...(roles ? { stems: roles } : {}),
+    ...(stemsMatch ? { stemsMatch } : {}),
     ...(masking ? { masking: masking.slice(0, 20) } : {}),
     flams: flams.slice(0, 20),
     ...(phone ? { phone } : {}),
     scores,
+    scoringVersion: SCORING_VERSION,
     findings,
   };
 }
@@ -1030,11 +1105,12 @@ export function formatMixcheck(r: MixcheckReport, opts: { verbose?: boolean } = 
   const L: string[] = [];
   const g = r.grid;
   L.push(`mixcheck ${basename(r.file)} · ${formatTime(r.durationSec)} · ${r.sampleRate} Hz ${r.channels === 1 ? "mono" : "stereo"} · ${g.kind === "bars" ? `bars of ${round(g.seconds, 3)} s (${round(g.bpm ?? 0, 2)} bpm ${g.meter?.join("/")}${g.offset ? `, bar 1 at ${g.offset}s` : ""}); bar N = Strudel cycle N-1` : `${g.seconds} s windows (pass --bpm/--meter or --cps for bars)`} · target ${r.target}${r.target !== "headphones" ? ` (phone profile ${r.profile})` : ""}`);
-  L.push(`scores (heuristic; 100 = nothing flagged): ${Object.entries(r.scores).map(([k, v]) => `${k} ${v}`).join(" · ")}`);
+  L.push(`scores (${r.scoringVersion}; heuristic, 100 = nothing flagged; from the mix only, so the same with or without --stems): ${Object.entries(r.scores).map(([k, v]) => `${k} ${v}`).join(" · ")}`);
   L.push("");
   L.push(r.findings.length ? "FIXES IN PRIORITY ORDER" : "FIXES: nothing flagged");
+  if (r.stemsMatch && (r.stemsMatch.correlation < 0.9 || Math.abs(r.stemsMatch.levelDb) > 3)) L.push(`note: the stems do not sum to this mix (correlation ${r.stemsMatch.correlation}, level ${r.stemsMatch.levelDb} dB); were they rendered before the mix was mastered or changed? Findings marked [stems] may not apply; [mix] findings and the scores are authoritative.`);
   r.findings.forEach((f, i) => {
-    L.push(`${String(i + 1).padStart(2)}. [${f.severity}] ${f.message}`);
+    L.push(`${String(i + 1).padStart(2)}. [${f.severity}] [${f.source}] ${f.message}`);
     for (const x of f.fixes) L.push(`      → ${x}`);
   });
   L.push("");
@@ -1056,13 +1132,14 @@ export function formatMixcheck(r: MixcheckReport, opts: { verbose?: boolean } = 
     L.push(`ON A PHONE (${r.phone.profile}, linear speaker response)`);
     L.push(`  the speaker reproduces ${Math.round(r.phone.energyKept * 100)}% of the energy; per band level change: ${r.phone.bands.map((b) => `${b.band} ${b.kept > 0 ? signed(round(10 * Math.log10(b.kept), 1)) : "-∞"} dB`).join(" · ")}`);
     if (r.phone.kick) L.push(`  kick on phone: at each kick the phone mix rises +${r.phone.kick.highRiseDb} dB in 1–4 kHz (click) and +${r.phone.kick.midRiseDb} dB in 300 Hz–1 kHz (body)${r.phone.kick.kickToMixDb !== undefined ? `; kick transient-to-mix in 1–4 kHz ${r.phone.kick.kickToMixDb} dB` : ""} → ${r.phone.kick.reads === "lost" ? "nearly vanishes" : r.phone.kick.reads}`);
-    if (r.phone.bassHarmonics) L.push(`  bass harmonics in 280 Hz–1.2 kHz: ${r.phone.bassHarmonics.supportDb} dB vs its fundamental (≥ -12 reads on a phone; measured on ${r.phone.bassHarmonics.source})`);
+    if (r.phone.bassHarmonics) L.push(`  bass harmonics in 280 Hz–1.2 kHz vs the fundamental: ${r.phone.bassHarmonics.supportDb <= -60 ? "none" : `${r.phone.bassHarmonics.supportDb} dB`} in the mix (≥ -6 reads)${r.phone.bassHarmonics.stemDb !== undefined ? `; ${r.phone.bassHarmonics.stemDb <= -60 ? "none" : `${r.phone.bassHarmonics.stemDb} dB`} on the ${r.phone.bassHarmonics.stem} stem alone (≥ -12 reads)` : ""}`);
     for (const s of r.phone.stems ?? []) L.push(`  ${s.name.padEnd(14)} loses ${s.lostPct}% of its energy on phone`);
   }
   if (r.stems?.length) {
     L.push("");
     L.push("STEMS");
-    for (const s of r.stems) L.push(`  ${s.name.padEnd(14)} ${s.role.padEnd(10)} ${String(s.lufs).padStart(6)} LUFS · centroid ${formatHz(s.centroidHz)} · hits decay in ${Math.round(s.decaySec * 1000)} ms · ${BANDS.map((b) => `${b.id} ${Math.round(s.bandShares[b.id] * 100)}%`).join(" ")}`);
+    L.push("  (role? = guessed from the audio; set it with --role stem=drums|bass|keys/pad|lead/high|texture)");
+    for (const s of r.stems) L.push(`  ${s.name.padEnd(14)} ${(s.role + (s.roleFrom === "auto" ? "?" : "")).padEnd(11)} ${String(s.lufs).padStart(6)} LUFS · centroid ${formatHz(s.centroidHz)} · hits decay in ${Math.round(s.decaySec * 1000)} ms · ${BANDS.map((b) => `${b.id} ${Math.round(s.bandShares[b.id] * 100)}%`).join(" ")}`);
   }
   if (r.masking?.length) {
     L.push("");
@@ -1100,7 +1177,7 @@ function signed(v: number): string {
  * file, or `label=path`. Render stems are named by orbit (track.orbit2.wav →
  * orbit2); `--label orbit2=rhodes` renames them.
  */
-export function stemPaths(values: string[], mixPath: string, labels: Record<string, string> = {}): Array<{ name: string; path: string }> {
+export function stemPaths(values: string[], mixPath: string, labels: Record<string, string> = {}, intent: string[] = []): Array<{ name: string; path: string }> {
   const out: Array<{ name: string; path: string }> = [];
   const audio = /\.(wav|flac|mp3|m4a|aif|aiff|ogg)$/i;
   const nameOf = (p: string) => {
@@ -1115,6 +1192,16 @@ export function stemPaths(values: string[], mixPath: string, labels: Record<stri
     if (!existsSync(abs)) throw new Error(`no such stem: ${path}`);
     if (statSync(abs).isDirectory()) {
       const files = readdirSync(abs).sort();
+      // render --stems writes <mix>.stems.json listing the stems it produced; prefer it over
+      // globbing, so stems left from an earlier render are not picked up.
+      const manifests = files.filter((f) => f.endsWith(".stems.json"));
+      const manifest = manifests.find((f) => join(abs, f.replace(/\.stems\.json$/, "")) === mixPath.replace(/\.[^.]+$/, "")) ?? (manifests.length === 1 ? manifests[0] : undefined);
+      if (manifest) {
+        const m = JSON.parse(readFileSync(join(abs, manifest), "utf8")) as { stems?: Array<{ file: string }>; intent?: string[] };
+        for (const st of m.stems ?? []) out.push({ name: nameOf(st.file), path: join(abs, st.file) });
+        intent.push(...(m.intent ?? []));
+        continue;
+      }
       // render --stems writes track.wav beside track.orbitN.wav: that file is the mix, not a stem.
       const mixes = new Set(files.map((f) => /^(.*)\.orbit\d+\.[^.]+$/.exec(f)?.[1]).filter((b): b is string => !!b));
       for (const f of files) {
@@ -1131,6 +1218,18 @@ export function stemPaths(values: string[], mixPath: string, labels: Record<stri
     for (let i = 2; seen.has(n); i++) n = `${s.name}-${i}`;
     s.name = n;
     seen.add(n);
+  }
+  return out;
+}
+
+const ROLES = ["drums", "bass", "keys/pad", "lead/high", "texture"] as const;
+
+/** --role orbit1=drums,orbit3=bass */
+export function parseRoles(values: string[]): Record<string, StemRole["role"]> {
+  const out: Record<string, StemRole["role"]> = {};
+  for (const [k, v] of Object.entries(parseLabels(values))) {
+    if (!(ROLES as readonly string[]).includes(v)) throw new Error(`--role ${k}=${v}: role must be one of ${ROLES.join(", ")}`);
+    out[k] = v as StemRole["role"];
   }
   return out;
 }

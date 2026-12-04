@@ -3,7 +3,7 @@
  * variant of upstream renderPatternAudio that returns PCM; .omnisynth.json
  * songs render with the real Tone engine on Tone's OfflineContext.
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
 import { fetchChannels, openRenderHost, type RenderHost } from "./browser.ts";
@@ -90,6 +90,11 @@ export function withSongMeter(song: SongFile, meter: [number, number]): SongFile
 export function lintStrudel(code: string): string[] {
   const hints: string[] = [];
   if (/\.(pianoroll|punchcard|scope|spiral)\(/.test(code)) hints.push("visual functions are ignored when rendering");
+  if (/note\(\s*["'`][^)]*\)[^\n;]*?\.add\(\s*-?\d/.test(code)) hints.push("note(…).add(12) does not transpose by semitones in Strudel; use .add(note(12)) or .transpose(12) (n(…).add(12) adds scale steps)");
+  if (/(voicing\(\)|\.legato\(\s*[1-9]|\.slow\()[^\n;]*\.mask\(/.test(code)) hints.push(".mask() only gates where events start: a whole-bar note that starts in an unmasked step plays for the whole bar. Cut long notes first with .struct(\"x*16\") or .segment(16), then .mask(…)");
+  if (/s\(\s*["'`]gm_[^)]*\)[^\n;]*\.(shape|distort|crush)\(/.test(code)) hints.push("gm_* soundfont voices barely respond to .shape/.distort/.crush when rendered; for upper harmonics use the render mix chain on that orbit (// @mix {\"orbits\":{\"N\":{\"exciter\":{…}}}} or \"saturate\")");
+  if (/\.nudge\(/.test(code)) hints.push(".nudge() shifts samples only (superdough's sampler), not synths or soundfonts; use .late()/.early() with a number or stepwise pattern for timing");
+  if (/\.(late|early)\(\s*(rand|perlin|sine|cosine|saw|square|tri|irand)\b/.test(code)) hints.push(".late/.early with a continuous signal (rand, perlin…) is sampled per query, not per note, so offline renders shift whole spans by one value; use a stepwise pattern such as .late(\"<0 0.01 0.005>\") for humanized timing");
   const quoted = QUOTED_STRING_METHOD.exec(code);
   if (quoted) hints.push(`${quoted[0].trim()}…: double-quoted strings are mini-notation patterns in Strudel, not JS strings, so .${quoted[1]} fails at runtime ("pat.${quoted[1]} is not a function"). Use single quotes for plain strings in helpers (backticks are mini-notation too): 'a b'.${quoted[1]}(…)`);
   return hints;
@@ -296,6 +301,8 @@ export interface RenderReport {
   maxPolyphony?: number | null;
   stolenVoices?: number;
   skippedVoices?: number;
+  /** Notes that did not sound, by sound name (sample failed to load or decode, bad parameters…). */
+  dropped?: Array<{ sound: string; count: number; reason: string }>;
   sections?: ReturnType<typeof songLength>["sections"];
   output?: FileReport;
   stems?: Array<FileReport & { orbit: number; events: number }>;
@@ -340,9 +347,51 @@ function finish(channels: Float32Array[], sampleRate: number, path: string, opts
   };
 }
 
+/** Group "skipped a X event at …: reason" log lines by sound. */
+export function droppedSummary(logs: string[]): Array<{ sound: string; count: number; reason: string }> {
+  const by = new Map<string, { count: number; reason: string }>();
+  for (const l of logs) {
+    const m = /^skipped an? (.+?) event at [\d.]+s: (.*)$/.exec(l);
+    if (!m) continue;
+    const e = by.get(m[1]) ?? { count: 0, reason: m[2] };
+    e.count++;
+    by.set(m[1], e);
+  }
+  return [...by.entries()].map(([sound, e]) => ({ sound, ...e })).sort((a, b) => b.count - a.count);
+}
+
 export function stemPath(out: string, orbit: number): string {
   const ext = extname(out) || ".wav";
   return join(dirname(out), `${basename(out, ext)}.orbit${orbit}${ext}`);
+}
+
+/** `track.stems.json` beside `track.wav`: which stems this render produced (mixcheck reads it). */
+export function stemManifestPath(out: string): string {
+  const ext = extname(out) || ".wav";
+  return join(dirname(out), `${basename(out, ext)}.stems.json`);
+}
+
+/** `// @intent ratchets, swing` directives: deliberate choices mixcheck should not flag. */
+export function directiveIntent(code: string): string[] {
+  return [...code.matchAll(/^\s*\/\/\s*@intent\s+(.+)$/gm)].flatMap((m) => m[1].split(/[\s,]+/)).map((x) => x.trim().toLowerCase()).filter(Boolean);
+}
+
+/** Remove `<base>.orbitN.<ext>` files from an earlier render that this render did not produce. */
+function removeStaleStems(out: string, produced: number[]): string[] {
+  const ext = extname(out) || ".wav";
+  const base = basename(out, ext);
+  const dir = dirname(out);
+  if (!existsSync(dir)) return [];
+  const removed: string[] = [];
+  const re = new RegExp(`^${base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.orbit(\\d+)${ext.replace(".", "\\.")}$`);
+  for (const f of readdirSync(dir)) {
+    const m = re.exec(f);
+    if (m && !produced.includes(Number(m[1]))) {
+      rmSync(join(dir, f), { force: true });
+      removed.push(f);
+    }
+  }
+  return removed;
 }
 
 export async function renderInput(input: LoadedInput, opts: RenderOptions): Promise<RenderReport> {
@@ -415,6 +464,12 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
         // master settings they no longer sum exactly to the mix.
         const master = finished.envelope ?? new Float32Array(r.frames).fill(1);
         for (const st of stemAudio) stems.push({ ...finish(st.channels, sampleRate, stemPath(opts.out, st.orbit), opts, master).report, orbit: st.orbit, events: st.events });
+        const removed = removeStaleStems(opts.out, stemAudio.map((st) => st.orbit));
+        if (removed.length) logs.push(`removed stems from an earlier render that this one did not produce: ${removed.join(", ")}`);
+        writeFileSync(
+          stemManifestPath(opts.out),
+          JSON.stringify({ mix: basename(opts.out), source: basename(input.source), seed, sampleRate, intent: directiveIntent(input.code), masterProcessing: mixDone.master.length > 0, stems: stems.map((st) => ({ orbit: st.orbit, file: basename(st.path), events: st.events, lufs: st.lufs, bitDepth: st.bitDepth })) }, null, 2) + "\n",
+        );
       }
       return {
         ok: true,
@@ -430,7 +485,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
         orbits: r.orbits,
         maxPolyphony: r.maxPolyphony,
         ...(r.stolenVoices ? { stolenVoices: r.stolenVoices } : {}),
-        ...(r.skippedVoices ? { skippedVoices: r.skippedVoices } : {}),
+        ...(r.skippedVoices ? { skippedVoices: r.skippedVoices, dropped: droppedSummary(logs) } : {}),
         output,
         ...(opts.stems ? { stems } : {}),
         ...(mixConfig || opts.monoBelow ? { mix: mixDone } : {}),

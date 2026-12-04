@@ -1,0 +1,286 @@
+/**
+ * `omnisynth listen`: audio to text through a multimodal listening model
+ * (Gemini). Returns a producer's critique with timestamps and scores, so an
+ * agent that cannot hear gets ears.
+ *
+ * Path 1, Ditto Router: OpenAI-format `input_audio` parts on the heyditto
+ * login (cli/ditto.ts). Ditto-funded endpoints may answer 503
+ * `managed_media_unavailable` for audio; then:
+ * Path 2, Google's Gemini API directly with GEMINI_API_KEY or --key-file
+ * (`generateContent`, `inline_data` audio). The key is read once, sent only
+ * in the x-goog-api-key header, and redacted from every error.
+ */
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { round } from "./dsp.ts";
+import { redact, resolveRouterCredential } from "./ditto.ts";
+import { simulatePhone } from "./phone.ts";
+import { applyFilters, butterworth } from "./spectrum.ts";
+import { encodeWav } from "./wav.ts";
+
+export const DEFAULT_LISTEN_MODEL = "gemini-4-neon";
+
+export type Focus = "mix" | "arrangement" | "phone" | "all";
+
+export interface Clip {
+  label: string;
+  description: string;
+  data: Uint8Array;
+  format: "mp3" | "wav";
+}
+
+export interface ListenIssue {
+  start?: string;
+  end?: string;
+  category?: string;
+  instruments?: string[];
+  note: string;
+  fix?: string;
+}
+
+export interface ListenReport {
+  ok: true;
+  file: string;
+  model: string;
+  via: "router" | "gemini";
+  fallbackReason?: string;
+  focus: Focus;
+  clips: Array<{ label: string; description: string; format: string; bytes: number }>;
+  critique: string;
+  scores?: Record<string, number | null>;
+  issues?: ListenIssue[];
+  usage?: unknown;
+}
+
+// ---------------------------------------------------------------- audio encoding
+
+function hasFfmpeg(): boolean {
+  try {
+    execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 16-bit WAV at ≤ 24 kHz (low-passed, decimated) when ffmpeg is missing: small enough to send inline. */
+function smallWav(channels: Float32Array[], sampleRate: number): Uint8Array {
+  const factor = Math.max(1, Math.floor(sampleRate / 24000));
+  if (factor === 1) return encodeWav(channels, sampleRate, 16);
+  const out = channels.map((c) => {
+    const lp = applyFilters(Float32Array.from(c), butterworth("lowpass", (sampleRate / factor) * 0.45, sampleRate, 8));
+    const d = new Float32Array(Math.floor(lp.length / factor));
+    for (let i = 0; i < d.length; i++) d[i] = lp[i * factor];
+    return d;
+  });
+  return encodeWav(out, Math.round(sampleRate / factor), 16);
+}
+
+/** Encode PCM as mp3 (128 kb/s via ffmpeg) or, without ffmpeg, a small WAV. */
+export function encodeClip(channels: Float32Array[], sampleRate: number, maxSeconds?: number): { data: Uint8Array; format: "mp3" | "wav" } {
+  const frames = maxSeconds ? Math.min(channels[0].length, Math.round(maxSeconds * sampleRate)) : channels[0].length;
+  const cut = channels.map((c) => c.subarray(0, frames));
+  if (!hasFfmpeg()) return { data: smallWav(cut, sampleRate), format: "wav" };
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-listen-"));
+  try {
+    const wav = join(dir, "in.wav");
+    const mp3 = join(dir, "out.mp3");
+    writeFileSync(wav, encodeWav(cut, sampleRate, 16));
+    execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-v", "error", "-nostdin", "-y", "-i", wav, "-vn", "-ac", "2", "-b:a", "128k", mp3], { stdio: ["ignore", "ignore", "pipe"] });
+    return { data: new Uint8Array(readFileSync(mp3)), format: "mp3" };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export function phoneClip(channels: Float32Array[], sampleRate: number, profile = "iphone", maxSeconds?: number): { data: Uint8Array; format: "mp3" | "wav" } {
+  const sim = simulatePhone(channels, sampleRate, profile);
+  const ch = sim.channels.length === 1 ? [sim.channels[0], sim.channels[0]] : sim.channels;
+  return encodeClip(ch, sampleRate, maxSeconds);
+}
+
+// ---------------------------------------------------------------- prompt
+
+const FOCUS: Record<Focus, string> = {
+  mix: `Focus on the MIX:
+1. Overlap and clutter: instruments that collide, double each other, or mask each other in frequency (low end especially); name each instrument and the frequency region.
+2. Groove and timing: flams, doubled or smeared transients, layers out of sync; separate intentional swing from mistakes.
+3. Low end: kick vs bass, boom, mud; does the kick punch?
+4. Tone: harshness (2–5 kHz), dullness, sounds that read cheap or out of genre.
+5. Dynamics, loudness and stereo: squashed, pumping, too wide, mono problems.`,
+  arrangement: `Focus on the ARRANGEMENT:
+1. Sections: where each starts and ends, and whether transitions land.
+2. Build and release: too busy or too empty where; does energy arrive where it should?
+3. Parts: which parts carry each section, which ones fight for the same role.
+4. Harmony and melody: clashes, out-of-key notes, a hook that works or not.
+5. Length and pacing: repetition that drags, moments that are too short.`,
+  phone: `Focus on how this plays on a PHONE SPEAKER (mono, nothing below ~300 Hz, a 2–4 kHz resonance):
+1. What disappears: bass line, kick, pads, low vocals.
+2. What gets harsh or piercing.
+3. Whether the groove and the hooks still read.
+4. Concrete fixes: harmonics or saturation on the bass, a click on the kick, de-harsh 2–4 kHz, parts in 300 Hz–5 kHz, mono-compatible stereo.`,
+  all: "",
+};
+FOCUS.all = `${FOCUS.mix}\n\nThen the arrangement:\n${FOCUS.arrangement.split("\n").slice(1).join("\n")}`;
+
+export function buildPrompt(opts: { brief?: string; focus: Focus; durationSec: number; clips: Clip[] }): string {
+  const clipLines = opts.clips.map((c) => `- Clip ${c.label}: ${c.description}`).join("\n");
+  return `You are a senior music producer and mix engineer giving notes to a composer who cannot hear the track (an AI agent writing Strudel code). Listen carefully and be concrete.
+
+Clips:
+${clipLines}
+Clip A is ${opts.durationSec.toFixed(1)} seconds long. Use mm:ss timestamps measured from the start of each clip.
+${opts.brief ? `\nThe composer's intent: ${opts.brief}\n` : ""}
+${FOCUS[opts.focus]}
+${opts.clips.some((c) => c.label === "C" || /phone/i.test(c.description)) && opts.focus !== "phone" ? `\nPhone speakers: for the phone clip, say what disappears or gets harsh and whether the groove and hooks still read.\n` : ""}${opts.clips.some((c) => /compare|other version/i.test(c.description)) ? "\nCompare the versions: which is better and why, point by point.\n" : ""}
+Then list the 5 highest-impact changes in order, each concrete enough to act on in code (e.g. "high-pass the Rhodes at 200 Hz", "drop the chopped break under the MPC snare from 1:13", "add .shape(0.3) to the bass for upper harmonics").
+
+Plain prose and lists, no preamble. End with exactly one fenced JSON block:
+\`\`\`json
+{"scores": {"genre_authenticity": 1-10, "mix_clarity": 1-10, "arrangement": 1-10, "phone_translation": 1-10 or null, "overall": 1-10},
+ "issues": [{"start": "m:ss", "end": "m:ss", "category": "masking|groove|low-end|tone|dynamics|stereo|arrangement|harmony|sound|phone", "instruments": ["…"], "note": "…", "fix": "…"}]}
+\`\`\``;
+}
+
+/** Pull the trailing JSON block (scores and issues) out of the model's reply. */
+export function parseCritique(text: string): { critique: string; scores?: Record<string, number | null>; issues?: ListenIssue[] } {
+  const blocks = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)];
+  for (const b of blocks.reverse()) {
+    try {
+      const j = JSON.parse(b[1]) as { scores?: Record<string, number | null>; issues?: ListenIssue[] };
+      if (j && (j.scores || j.issues)) return { critique: text.replace(b[0], "").trim(), scores: j.scores, issues: Array.isArray(j.issues) ? j.issues : undefined };
+    } catch {
+      /* not this block */
+    }
+  }
+  return { critique: text.trim() };
+}
+
+// ---------------------------------------------------------------- transports
+
+export class MediaUnavailable extends Error {}
+
+function b64(data: Uint8Array): string {
+  return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64");
+}
+
+async function viaRouter(model: string, prompt: string, clips: Clip[], log: (m: string) => void): Promise<{ text: string; usage?: unknown; model: string }> {
+  const cred = await resolveRouterCredential(log);
+  const content: unknown[] = [{ type: "text", text: prompt }];
+  for (const c of clips) content.push({ type: "text", text: `Clip ${c.label} (${c.description}):` }, { type: "input_audio", input_audio: { data: b64(c.data), format: c.format } });
+  const res = await fetch(`${cred.baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${cred.apiKey}`, "Content-Type": "application/json", Accept: "application/json", "User-Agent": "omnisynth-cli", "X-Title": "OmniSynth CLI" },
+    body: JSON.stringify({ model, messages: [{ role: "user", content }], temperature: 0.4, max_tokens: 32768 }),
+    signal: AbortSignal.timeout(600_000),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    const msg = `Ditto Router HTTP ${res.status}: ${redact(text.slice(0, 400), cred.apiKey)}`;
+    // Audio is not available on this endpoint (e.g. Ditto-funded media) or the model rejects audio parts.
+    if (/managed_media_unavailable/.test(text) || (res.status >= 400 && /input_audio|audio input|media/i.test(text) && res.status !== 401)) throw new MediaUnavailable(msg);
+    throw new Error(msg);
+  }
+  const j = JSON.parse(text) as { choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>; usage?: unknown; model?: string };
+  const c = j.choices?.[0]?.message?.content;
+  const out = typeof c === "string" ? c : Array.isArray(c) ? c.map((p) => p.text ?? "").join("") : "";
+  if (!out.trim()) throw new Error(`Ditto Router returned an empty reply: ${redact(text.slice(0, 300), cred.apiKey)}`);
+  return { text: out, usage: j.usage, model: j.model ?? model };
+}
+
+export function readGeminiKey(keyFile?: string): string | undefined {
+  if (keyFile) {
+    const k = readFileSync(keyFile, "utf8").trim();
+    if (!k) throw new Error(`--key-file ${keyFile} is empty`);
+    return k;
+  }
+  return process.env.GEMINI_API_KEY?.trim() || undefined;
+}
+
+async function viaGemini(key: string, model: string, prompt: string, clips: Clip[]): Promise<{ text: string; usage?: unknown; model: string }> {
+  const parts: unknown[] = [{ text: prompt }];
+  for (const c of clips) parts.push({ text: `Clip ${c.label} (${c.description}):` }, { inline_data: { mime_type: c.format === "mp3" ? "audio/mp3" : "audio/wav", data: b64(c.data) } });
+  // Thinking tokens count against maxOutputTokens; a small budget returns an empty reply.
+  const body = { contents: [{ role: "user", parts }], generationConfig: { temperature: 0.4, maxOutputTokens: 32768 } };
+  const base = process.env.OMNISYNTH_GEMINI_BASE || "https://generativelanguage.googleapis.com";
+  const res = await fetch(`${base}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+    method: "POST",
+    headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(600_000),
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${redact(text.slice(0, 500), key)}`);
+  const j = JSON.parse(text) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> }; finishReason?: string }>; usageMetadata?: unknown; promptFeedback?: unknown };
+  const out = (j.candidates ?? []).flatMap((c) => c.content?.parts ?? []).filter((p) => !p.thought).map((p) => p.text ?? "").join("");
+  if (!out.trim()) throw new Error(`Gemini returned no text (finish ${j.candidates?.[0]?.finishReason ?? "?"}, usage ${JSON.stringify(j.usageMetadata)}, feedback ${JSON.stringify(j.promptFeedback)})`);
+  return { text: out, usage: j.usageMetadata, model };
+}
+
+export interface ListenOptions {
+  file: string;
+  durationSec: number;
+  clips: Clip[];
+  brief?: string;
+  focus?: Focus;
+  model?: string;
+  via?: "auto" | "router" | "gemini";
+  keyFile?: string;
+  log?: (m: string) => void;
+}
+
+export async function listen(o: ListenOptions): Promise<ListenReport> {
+  const log = o.log ?? (() => {});
+  const focus = o.focus ?? "all";
+  const model = o.model ?? DEFAULT_LISTEN_MODEL;
+  const routerModel = model.includes("/") ? model : `google/${model}`;
+  const geminiModel = model.replace(/^google\//, "");
+  const prompt = buildPrompt({ brief: o.brief, focus, durationSec: o.durationSec, clips: o.clips });
+  const via = o.via ?? "auto";
+  let reply: { text: string; usage?: unknown; model: string } | undefined;
+  let used: "router" | "gemini" = "router";
+  let fallbackReason: string | undefined;
+  if (via !== "gemini") {
+    try {
+      log(`listening with ${routerModel} on Ditto Router…`);
+      reply = await viaRouter(routerModel, prompt, o.clips, log);
+    } catch (error) {
+      const fallback = error instanceof MediaUnavailable || via === "auto";
+      if (via === "router" || !fallback) throw error;
+      fallbackReason = (error as Error).message;
+      log(`Ditto Router could not take the audio (${fallbackReason.slice(0, 160)}); falling back to the Gemini API`);
+    }
+  }
+  if (!reply) {
+    const key = readGeminiKey(o.keyFile);
+    if (!key) throw new Error(`${fallbackReason ? `Ditto Router could not take the audio (${fallbackReason}). ` : ""}Set GEMINI_API_KEY or pass --key-file to use the Gemini API directly.`);
+    log(`listening with ${geminiModel} on the Gemini API…`);
+    reply = await viaGemini(key, geminiModel, prompt, o.clips);
+    used = "gemini";
+  }
+  const parsed = parseCritique(reply.text);
+  return {
+    ok: true,
+    file: o.file,
+    model: reply.model,
+    via: used,
+    ...(fallbackReason ? { fallbackReason } : {}),
+    focus,
+    clips: o.clips.map((c) => ({ label: c.label, description: c.description, format: c.format, bytes: c.data.byteLength })),
+    ...parsed,
+    usage: reply.usage,
+  };
+}
+
+export function formatListen(r: ListenReport): string {
+  const L = [`listen ${basename(r.file)} · ${r.model} via ${r.via === "router" ? "Ditto Router" : "Gemini API"}${r.fallbackReason ? " (Router fallback)" : ""} · focus ${r.focus} · clips ${r.clips.map((c) => `${c.label} ${round(c.bytes / 1e6, 1)} MB ${c.format}`).join(", ")}`];
+  if (r.scores) L.push(`scores: ${Object.entries(r.scores).map(([k, v]) => `${k.replace(/_/g, " ")} ${v ?? "n/a"}`).join(" · ")}`);
+  L.push("", r.critique);
+  if (r.issues?.length) {
+    L.push("", "ISSUES (timestamped)");
+    for (const i of r.issues) L.push(`  ${i.start ?? "?"}${i.end ? `–${i.end}` : ""} [${i.category ?? "?"}] ${i.instruments?.length ? `${i.instruments.join(", ")}: ` : ""}${i.note}${i.fix ? ` → ${i.fix}` : ""}`);
+  }
+  return L.join("\n");
+}

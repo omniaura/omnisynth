@@ -54,7 +54,7 @@ function codexConfig(path: string): { baseUrl?: string; envKey?: string; model?:
     } else current.body += line + "\n";
   }
   tables.push(current);
-  const get = (body: string | undefined, key: string) => body?.match(new RegExp(`^\\s*${key}\\s*=\\s*"([^"]+)"`, "m"))?.[1];
+  const get = (body: string | undefined, key: string) => body?.match(new RegExp(`^\\s*${key}\\s*=\\s*(?:"([^"]+)"|'([^']+)')`, "m"))?.slice(1).find((value) => value !== undefined);
   const top = tables[0].body;
   const provider = get(top, "model_provider");
   const scope = provider ? tables.find((t) => t.name === `model_providers.${provider}`)?.body : top;
@@ -194,7 +194,7 @@ function dittoProvider(): ProviderInfo {
   }
   // Claude Code pointed at Ditto Router counts as a Ditto credential too.
   const env = loginEnv();
-  if (env.ANTHROPIC_BASE_URL?.includes("router.heyditto.ai") && env.ANTHROPIC_AUTH_TOKEN) {
+  if (routerKey(session, env)) {
     return {
       id: "ditto",
       label: "Ditto Router (Claude Code key)",

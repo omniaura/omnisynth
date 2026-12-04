@@ -308,7 +308,7 @@ async function checkSongJson(json: string, host: RenderHost, seed: number): Prom
   if (!v.ok) return { ...v, ok: false };
   const file = join(tmpdir(), `omnisynth-check-${process.pid}-${Date.now()}.wav`);
   try {
-    const r = await renderInput({ kind: "tone", song, source: "check" }, { out: file, seconds: 2, seed, host });
+    const r = await renderInput({ kind: "tone", song, source: "check" }, { out: file, seconds: songLength(song).seconds, seed, host });
     if (!r.ok) return { ...v, ok: false, errors: [`engine: ${r.error}`] };
     const engineErrors = (r.logs ?? []).filter((l) => /error|unknown/i.test(l));
     return { ...v, ok: true, errors: [], engineWarnings: engineErrors.slice(0, 8), timeline: songLength(song).sections };

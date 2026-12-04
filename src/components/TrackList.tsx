@@ -175,7 +175,7 @@ function TrackRow(props: { track: TrackState }) {
           parsed.some((step) => {
             if (step === null || typeof step !== "object" || Array.isArray(step)) return true;
             const s = step as Record<string, unknown>;
-            const isPitch = (note: unknown): note is string => typeof note === "string" && /^[A-Ga-g](?:#|b)?-?\d+$/.test(note);
+            const isPitch = (note: unknown): note is string => typeof note === "string" && note.length > 0;
             const validNote = isPitch(s.note) || (Array.isArray(s.note) && s.note.length > 0 && s.note.every(isPitch));
             return !(
               (s.rest === true || s.hit === true || validNote) &&

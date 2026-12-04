@@ -14,6 +14,7 @@ cask "omnisynth-app" do
 
   app "OmniSynth.app"
   # The app's bundled CLI: runs on the app's own Electron and Chromium.
+  conflicts_with formula: "omnisynth"
   binary "#{appdir}/OmniSynth.app/Contents/Resources/bin/omnisynth"
 
   zap trash: [

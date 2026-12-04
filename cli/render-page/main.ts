@@ -793,10 +793,9 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
     await engine.importSong(opts.song);
     await Promise.all(reverbReady);
     await engine.play();
-    const buffer = await renderDeterministically(raw, () => context.render(false));
-    const errors = engine.getState().tracks.length ? [] : ["song has no tracks"];
-    const data = buffer.toArray() as Float32Array | Float32Array[];
-    const channels = Array.isArray(data) ? data : [data, data];
+      const buffer = await renderDeterministically(raw, () => context.render());
+      const errors = engine.getState().tracks.length ? [] : ["song has no tracks"];
+      const channels = [buffer.getChannelData(0), buffer.getChannelData(1)];
     results.set(opts.id, { channels, sampleRate: opts.sampleRate });
     return { ok: errors.length === 0, error: errors[0] ?? null, frames: channels[0].length, totalBars: engine.totalBars, logs: [...logs] };
   } catch (error) {

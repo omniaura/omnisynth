@@ -55,7 +55,7 @@ export async function bridgeStatus(): Promise<BridgeStatus> {
   if (!d) return { ...base, error: "OmniSynth is not running (no bridge discovery file)." };
   const info = { port: d.port, pid: d.pid, version: d.version, startedAt: d.startedAt, protocol: d.protocol };
   try {
-    const res = await fetch(`http://127.0.0.1:${d.port}/health`, { signal: AbortSignal.timeout(2000) });
+    const res = await fetch(`http://127.0.0.1:${d.port}/health`, { headers: { Authorization: `Bearer ${d.token}` }, signal: AbortSignal.timeout(2000) });
     const health = (await res.json()) as Record<string, unknown>;
     // A bridge that is shutting down still answers /health but without its version.
     const running = res.ok && health.ok === true && health.pid === d.pid && typeof health.version === "string" && health.version === d.version;

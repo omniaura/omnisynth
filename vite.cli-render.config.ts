@@ -6,5 +6,5 @@ export default defineConfig({
   root: "cli/render-page",
   base: "./",
   logLevel: "warn",
-  build: { outDir: "../../dist-cli/render-page", emptyOutDir: true, target: "es2022", chunkSizeWarningLimit: 8000, reportCompressedSize: false },
+  build: { outDir: "../../dist-cli/render-page", emptyOutDir: false, target: "es2022", chunkSizeWarningLimit: 8000, reportCompressedSize: false },
 });

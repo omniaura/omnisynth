@@ -251,7 +251,7 @@ function registerIpc(): void {
     if (result.canceled) return [];
     return result.filePaths.map(readAttachment).filter((a): a is Attachment => a !== null);
   });
-  ipcMain.handle(IPC.filesReadPaths, (_e, paths: string[]) => paths.map(readAttachment).filter((a): a is Attachment => a !== null));
+  ipcMain.handle(IPC.filesReadPaths, () => []);
   ipcMain.handle(IPC.filesSaveJson, async (_e, suggestedName: string, json: string) => {
     const result = await dialog.showSaveDialog(win!, { defaultPath: suggestedName, filters: [{ name: "OmniSynth song", extensions: ["omnisynth.json", "json"] }] });
     if (result.canceled || !result.filePath) return null;

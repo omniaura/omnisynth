@@ -37,7 +37,12 @@ export interface Settings {
 function loadSettings(): Settings {
   try {
     const raw = localStorage.getItem("omnisynth.settings");
-    if (raw) return { ...defaultSettings(), ...(JSON.parse(raw) as Partial<Settings>) };
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<Settings>;
+        const settings = { ...defaultSettings(), ...parsed };
+        if (!["frugal", "balanced", "lavish"].includes(settings.budget)) settings.budget = "balanced";
+        return settings;
+      }
   } catch {
     /* ignore */
   }

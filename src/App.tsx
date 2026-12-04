@@ -31,7 +31,7 @@ export default function App() {
   function onKeyDown(e: KeyboardEvent): void {
     const target = e.target as HTMLElement;
     const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable;
-    if (typing) return;
+    if (typing || (store.settingsOpen() && (e.key === " " || e.key === "f" || e.key === "F"))) return;
     if (e.key === " ") {
       // Space on a focused control activates it (keyboard access); elsewhere it toggles the transport.
       if (target.closest("button, a[href], summary, [role='button'], [role='checkbox'], [role='switch'], [role='tab'], [role='menuitem'], [role='option']")) return;
@@ -71,8 +71,10 @@ export default function App() {
     const resume = () => void engine.init();
     window.addEventListener("pointerdown", resume, { once: true });
     onCleanup(() => window.removeEventListener("pointerdown", resume));
-    // Debug/QA handle (scripts/qa.mjs reads state and drives tools through it).
-    (window as unknown as { __omnisynth: unknown }).__omnisynth = { engine, store, tools: (name: string, args: Record<string, unknown>) => executeTool(name, args, toolContext) };
+    // Debug/QA handle; keep it out of production builds.
+    if (import.meta.env.DEV) {
+      (window as unknown as { __omnisynth: unknown }).__omnisynth = { engine, store, tools: (name: string, args: Record<string, unknown>) => executeTool(name, args, toolContext) };
+    }
   });
   onCleanup(() => {
     document.removeEventListener("keydown", onKeyDown);

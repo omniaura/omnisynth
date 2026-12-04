@@ -889,6 +889,7 @@ export class AudioEngine {
     t.muted = muted;
     t.solo = solo;
     if (wasPlaying) t.loop.start(0);
+    this.applySectionPatterns();
   }
 
   removeTrack(id: string, emit = true, keepMods = false): void {
@@ -1070,8 +1071,10 @@ export class AudioEngine {
   }
 
   jumpToSection(idOrIndex: string | number): void {
-    if (typeof idOrIndex === "number") this.currentSectionIndex = idOrIndex % Math.max(1, this.arrangement.length);
-    else {
+    if (typeof idOrIndex === "number") {
+      const n = Math.max(1, this.arrangement.length);
+      this.currentSectionIndex = ((Math.trunc(idOrIndex) % n) + n) % n;
+    } else {
       const idx = this.arrangement.indexOf(idOrIndex);
       if (idx < 0) throw new Error(`section "${idOrIndex}" is not in the arrangement`);
       this.currentSectionIndex = idx;

@@ -28,7 +28,8 @@ export function prepareSource(destination, root = process.cwd()) {
         try {
           const real = realpathSync(path);
           const target = name(real);
-          return (real === limit || real.startsWith(prefix)) && !excluded.has(base) && !excluded.has(target) && !base.startsWith(".env.") && !target.startsWith(".env.");
+          const parent = realpathSync(dirname(path));
+          return (real === limit || real.startsWith(prefix)) && !(real !== path && path.startsWith(real + sep)) && !excluded.has(base) && !excluded.has(target) && !base.startsWith(".env.") && !target.startsWith(".env.");
         } catch { return false; }
       } });
   };

@@ -47,7 +47,9 @@ class Omnisynth < Formula
     # `check` evaluates the pattern in Chromium, which the test sandbox does not
     # download: it must fail fast and say how to get it.
     (testpath/"beat.strudel").write 's("bd*4")'
-    output = shell_output("#{bin}/omnisynth check #{testpath}/beat.strudel --offline 2>&1", 1)
+      with_env("PLAYWRIGHT_BROWSERS_PATH" => (testpath/"pw-browsers").to_s, "OMNISYNTH_CHROMIUM" => nil) do
+        output = shell_output("#{bin}/omnisynth check #{testpath}/beat.strudel --offline 2>&1", 1)
+      end
     assert_match "omnisynth setup", output
   end
 end

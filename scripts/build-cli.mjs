@@ -72,7 +72,20 @@ export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = 
   if (renderPage === output || renderPage.startsWith(outputPrefix) || output.startsWith(`${renderPage}${sep}`)) {
     throw new Error(`--out must not overlap ${renderPage}`);
   }
-  rmSync(out, { recursive: true, force: true });
+  if (existsSync(output)) {
+    const entries = readdirSync(output);
+    if (entries.length > 0) {
+      let isPreviousCliBuild = false;
+      try {
+        const previous = JSON.parse(readFileSync(join(output, "package.json"), "utf8"));
+        isPreviousCliBuild = previous.name === "omnisynth-cli" && previous.bin?.omnisynth === "cli/omnisynth.mjs";
+      } catch {}
+      if (!isPreviousCliBuild) {
+        throw new Error(`--out ${output} is non-empty and not a previous CLI build; clear it or choose another directory`);
+      }
+    }
+  }
+  rmSync(output, { recursive: true, force: true });
   const esbuild = await import("esbuild");
   const result = await esbuild.build({
     entryPoints: [join(ROOT, "cli", "bundle-entry.ts")],

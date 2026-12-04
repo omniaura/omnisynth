@@ -87,7 +87,8 @@ export function decodeWav(bytes: Uint8Array): DecodedWav {
       rf64DataSize = view.getUint32(body + 8, true) + view.getUint32(body + 12, true) * 2 ** 32;
     } else if (id === "data") {
       const declared = size === 0xffffffff ? (rf64DataSize ?? bytes.length - body) : size;
-      data = { start: body, length: Math.min(declared, bytes.length - body) };
+      if (declared > bytes.length - body) throw new Error(`WAV data chunk declares ${declared} bytes but only ${bytes.length - body} are present (file truncated?)`);
+      data = { start: body, length: declared };
       if (size === 0xffffffff) break;
     }
     offset = body + size + (size % 2);
@@ -105,7 +106,10 @@ export function decodeWav(bytes: Uint8Array): DecodedWav {
   for (let i = 0; i < frames; i++) {
     for (let c = 0; c < channelCount; c++) {
       let v: number;
-      if (float) v = bitDepth === 64 ? view.getFloat64(p, true) : view.getFloat32(p, true);
+      if (float) {
+        v = bitDepth === 64 ? view.getFloat64(p, true) : view.getFloat32(p, true);
+        if (!Number.isFinite(v)) v = 0;
+      }
       else if (bitDepth === 8) v = (bytes[p] - 128) / 128;
       else if (bitDepth === 16) v = view.getInt16(p, true) / 0x8000;
       else if (bitDepth === 24) {

@@ -138,6 +138,7 @@ export class ModMatrix {
   }
 
   add(mod: Modulation): Modulation {
+    parseModSource(mod.source);
     const handle = this.resolve(mod.target);
     if (!handle) throw new Error(`unknown parameter "${mod.target}"`);
     if (mod.source.type === "follower" && !this.followerSource(mod.source.track)) {

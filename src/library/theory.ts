@@ -70,7 +70,7 @@ export function chordNotes(key: string, mode: string, numeral: string, octave = 
   // minor ♭VI and VI name the same chord instead of lowering it a second time.
   const rootSemis = p.flat ? root + SCALE_INTERVALS.major[p.degree] - 1 : root + degreeInterval;
   const third = p.quality === "major" ? 4 : 3;
-  const fifth = p.ext.startsWith("+") ? 8 : p.quality === "dim" ? 6 : 7;
+  const fifth = p.ext.startsWith("+") ? 8 : p.quality === "dim" || /ø|m7b5|half/.test(p.ext.toLowerCase()) ? 6 : 7;
   let semis = [0, third, fifth];
   const e = p.ext.toLowerCase();
   if (e.startsWith("sus2")) semis = [0, 2, 7];

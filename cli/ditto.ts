@@ -200,17 +200,10 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
         signal: signal ?? AbortSignal.timeout(240_000),
       });
     } catch (error) {
-      // Cancellation and the 240 s timeout end the call: a timed-out completion may still have been processed (and billed).
       if (signal?.aborted || (error as Error).name === "AbortError" || (error as Error).name === "TimeoutError") throw error;
-      lastError = new Error(`Ditto Router request failed: ${redact((error as Error).message, cred.apiKey)}`);
-      continue;
+      throw new Error(`Ditto Router request failed: ${redact((error as Error).message, cred.apiKey)}`);
     }
     const text = await res.text();
-    if (res.status === 429 || res.status >= 500) {
-      lastError = new Error(`Ditto Router HTTP ${res.status}: ${redact(text.slice(0, 300), cred.apiKey)}`);
-      await new Promise<void>((resolve, reject) => { let timer: ReturnType<typeof setTimeout> | undefined; const cleanup = () => signal?.removeEventListener("abort", abort); const abort = () => { if (timer !== undefined) clearTimeout(timer); cleanup(); reject(signal?.reason ?? new Error("Aborted")); }; timer = setTimeout(() => { cleanup(); resolve(); }, 1500 * (attempt + 1)); if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true }); });
-      continue;
-    }
     if (res.status === 401 && cred.endpoint) {
       dropCachedEndpointKey();
       if (!credentialRetried && attempt < 2) {

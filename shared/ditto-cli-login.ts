@@ -17,7 +17,9 @@ export function heydittoConfigDir(): string {
 
 export function readHeydittoCliConfig(): HeydittoCliConfig | undefined {
   try {
-    return JSON.parse(readFileSync(join(heydittoConfigDir(), "config.json"), "utf-8")) as HeydittoCliConfig;
+    const parsed: unknown = JSON.parse(readFileSync(join(heydittoConfigDir(), "config.json"), "utf-8"));
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    return parsed as HeydittoCliConfig;
   } catch {
     return undefined;
   }

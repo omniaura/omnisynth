@@ -126,7 +126,7 @@ export async function perceive(opts: { provider: ProviderId; model: string; prom
     } catch (error) {
       throw new Error(`perceive: model returned invalid JSON after retry (${(error as Error).message})`);
     }
-    const stillMissing = missingFields(brief);
+    const stillMissing = [...missingRequired(raw), ...missingFields(brief)];
     if (stillMissing.length) throw new Error(`perceive: brief still missing fields after retry: ${stillMissing.join(", ")}`);
   }
   return brief;

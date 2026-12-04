@@ -330,6 +330,7 @@ export function parseSteps(input: unknown): Step[] {
       if (o.hit !== undefined && typeof o.hit !== "boolean") throw new Error("step hit must be a boolean");
       if (o.rest !== undefined && typeof o.rest !== "boolean") throw new Error("step rest must be a boolean");
       if (o.note === undefined && o.hit !== true && o.rest !== true) throw new Error('each step needs a "note", "hit": true or "rest": true');
+        if (o.cond !== undefined && (typeof o.cond !== "string" || !/^\s*!?\d+:\d+\s*$/.test(o.cond))) throw new Error('step cond must look like "n:of" or "!n:of", e.g. "1:4"');
       return o as Step;
     }
     if (typeof s === "object") throw new Error("a step must be an object, a note string, or a rest");

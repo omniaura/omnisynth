@@ -61,7 +61,8 @@ export function songLength(song: SongFile, fallbackBars = 8): { seconds: number;
   let t = 0;
   let bars = 0;
   const sections = order.map((id) => {
-    const s = byId.get(id)!;
+      const s = byId.get(id)!;
+      if (!Number.isInteger(s.bars) || s.bars < 1) throw new Error(`section "${id}" must have a positive integer bars count (got ${JSON.stringify(s.bars)})`);
     const m = s.timeSignature ?? meter;
     const b = s.bpm ?? bpm;
     const seconds = s.bars * secondsPerBar(b, m);
@@ -150,6 +151,8 @@ export async function checkStrudel(code: string, opts: CheckOptions = {}): Promi
   try {
     const banks = resolveBanks([...(opts.samples ?? []), ...directiveBanks(code)]);
     // Model- or user-supplied code can loop forever; the watchdog bounds the check like a render.
+    const failuresBefore = host.stats.failures.length;
+    const cacheWarningsBefore = host.stats.cacheWarnings.length;
     const report = (await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.check(o), { code, cps: opts.cps, cycles: opts.cycles ?? 8, banks, seed: opts.seed ?? 0, chords: chordSymbols(code) }) as Promise<CheckReport>, { out: "", timeoutMs: 120_000 }, "check", host)) as CheckReport;
     const meter = opts.meter ?? report.meter ?? directiveMeter(code);
     if (meter && report.cps) {
@@ -159,8 +162,8 @@ export async function checkStrudel(code: string, opts: CheckOptions = {}): Promi
     const warnings: string[] = [...lintStrudel(code), ...(report.warnings ?? [])];
     if (report.ok && report.totalEvents === 0) warnings.push("pattern produced no events");
     if (report.ok && report.silentCycles) warnings.push(`${report.silentCycles} of ${report.cycles} cycles have no onsets`);
-    if (host.stats.failures.length) warnings.push(...host.stats.failures.map((u) => `asset failed: ${u}`));
-    if (host.stats.cacheWarnings.length) warnings.push(...host.stats.cacheWarnings.map((u) => `cache write failed (offline re-renders will miss it): ${u}`));
+    if (host.stats.failures.length > failuresBefore) warnings.push(...host.stats.failures.slice(failuresBefore).map((u) => `asset failed: ${u}`));
+    if (host.stats.cacheWarnings.length > cacheWarningsBefore) warnings.push(...host.stats.cacheWarnings.slice(cacheWarningsBefore).map((u) => `cache write failed (offline re-renders will miss it): ${u}`));
     return { ...report, warnings };
   } finally {
     if (!opts.host) await host.close();

@@ -233,7 +233,7 @@ export function normalizeLoudness(channels: Float32Array[], sampleRate: number, 
     inputLufs: round(inputLufs),
     gainDb: round(gainDb),
     limiterReductionDb: round(limiterReductionDb),
-    outputLufs: round(integratedLoudness(channels, sampleRate)),
+    outputLufs: round(Math.max(-180, integratedLoudness(channels, sampleRate))),
     outputPeakDb: round(toDb(samplePeak(channels))),
   };
 }

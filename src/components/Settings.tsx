@@ -335,7 +335,7 @@ export default function Settings() {
               <div class="card">
                 <div class="card-head">
                   <h3>On this computer</h3>
-                  <button class="btn-ghost small" onClick={() => void refreshProviders()}>
+                  <button class="btn-ghost small" onClick={() => void refreshAfter((m) => store.showToast(`Rescanning providers failed: ${m}`), refreshProviders)}>
                     Rescan
                   </button>
                 </div>

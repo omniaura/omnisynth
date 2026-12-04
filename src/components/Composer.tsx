@@ -13,7 +13,7 @@ import Conversation from "./Conversation";
 
 async function fileToAttachment(file: File): Promise<Attachment | null> {
   const kind: Attachment["kind"] | null = file.type.startsWith("image/") ? "image" : file.type.startsWith("audio/") ? "audio" : file.type.startsWith("text/") || /\.(md|txt|json|lrc)$/i.test(file.name) ? "text" : null;
-  if (!kind) return null;
+  if (!kind || file.size > 50 * 1024 * 1024) return null;
   const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
   if (kind === "text") return { id, kind, name: file.name, mime: file.type || "text/plain", data: await file.text(), size: file.size };
   const buf = new Uint8Array(await file.arrayBuffer());

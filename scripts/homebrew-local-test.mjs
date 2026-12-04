@@ -27,8 +27,10 @@ const tapDir = join(execFileSync("brew", ["--repository"], { encoding: "utf8", e
 if (!existsSync(tapDir)) brew("tap-new", "--no-git", TAP);
 mkdirSync(join(tapDir, "Formula"), { recursive: true });
 mkdirSync(join(tapDir, "Casks"), { recursive: true });
-writeFileSync(join(tapDir, "Formula", "omnisynth.rb"), renderHomebrew("formula", { version, sha256, url: `file://${tarball}` }));
+writeFileSync(join(tapDir, "Formula", "omnisynth.rb"), renderHomebrew("formula", { version, sha256, url: `file://${tarball.split("/").map(encodeURIComponent).join("/")}` }));
 writeFileSync(join(tapDir, "Casks", "omnisynth-app.rb"), renderHomebrew("cask", { version, sha256: "0".repeat(64) }));
+let operationError;
+let operationFailed = false;
 try {
   brew("install", "--build-from-source", `${TAP}/omnisynth`);
   brew("test", `${TAP}/omnisynth`);
@@ -39,13 +41,21 @@ try {
     execFileSync(bin, ["doctor"], { stdio: "inherit" });
     execFileSync(bin, ["render", resolve("cli/examples/fusion-7-8.strudel"), "--seconds", "8", "--out", resolve(".tmp/brew-render.wav")], { stdio: "inherit" });
   }
-} finally {
-  if (!keep) {
-    try {
-      brew("uninstall", `${TAP}/omnisynth`);
-    } catch {
-      /* not installed */
-    }
+} catch (error) {
+  operationFailed = true;
+  operationError = error;
+}
+if (!keep) {
+  try {
+    brew("uninstall", `${TAP}/omnisynth`);
+  } catch {
+    /* not installed */
+  }
+  try {
     brew("untap", TAP);
+  } catch (error) {
+    if (!operationFailed) throw error;
+    console.error("Failed to untap after the test already failed:", error);
   }
 }
+if (operationFailed) throw operationError;

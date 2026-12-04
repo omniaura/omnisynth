@@ -3,7 +3,9 @@
  * Tempo/key/brightness come from the app's own analysis (src/lib/audio-analysis.ts).
  */
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { analyzeChannels } from "../src/lib/audio-analysis.ts";
 import { integratedLoudness, rmsDb, round, samplePeak, toDb } from "./dsp.ts";
 import { estimateKey, estimateTempo } from "./music-features.ts";
@@ -113,16 +115,19 @@ export function decodeAudioFile(file: string): DecodedWav & { via: "wav" | "ffmp
   try {
     return { ...decodeWav(bytes), via: "wav" };
   } catch (error) {
-    let out: Buffer;
+    // Decode to a temporary file (not a pipe) so long recordings are not capped by a buffer size.
+    const dir = mkdtempSync(join(tmpdir(), "omnisynth-decode-"));
+    const tmp = join(dir, "audio.wav");
     try {
-      out = execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-v", "error", "-nostdin", "-i", file, "-map", "0:a:0", "-ac", "2", "-c:a", "pcm_f32le", "-f", "wav", "-"], { maxBuffer: 2 * 1024 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+      execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-v", "error", "-nostdin", "-y", "-i", file, "-map", "0:a:0", "-ac", "2", "-c:a", "pcm_f32le", "-rf64", "auto", tmp], { stdio: ["ignore", "ignore", "pipe"] });
+      const out = readFileSync(tmp);
+      return { ...decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength))), via: "ffmpeg" };
     } catch (ffmpegError) {
-      const detail = (ffmpegError as { code?: string; stderr?: Buffer }).code === "ENOENT" ? "ffmpeg is not installed" : String((ffmpegError as { stderr?: Buffer }).stderr ?? ffmpegError).trim().split("\n").slice(-1)[0];
+      const detail = (ffmpegError as { code?: string }).code === "ENOENT" ? "ffmpeg is not installed" : String((ffmpegError as { stderr?: Buffer }).stderr ?? (ffmpegError as Error).message).trim().split("\n").slice(-1)[0];
       throw new Error(`cannot decode ${file}: not a WAV (${(error as Error).message}) and ffmpeg failed: ${detail}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
-    // ffmpeg writes a streaming header with unknown sizes; patch the data size to what we got.
-    const wav = new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
-    return { ...decodeWav(fixStreamedWav(wav)), via: "ffmpeg" };
   }
 }
 

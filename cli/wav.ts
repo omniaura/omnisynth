@@ -61,7 +61,8 @@ export function encodeWav(channels: Float32Array[], sampleRate: number, bitDepth
 export function decodeWav(bytes: Uint8Array): DecodedWav {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const tag = (offset: number) => String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
-  if (bytes.length < 12 || tag(0) !== "RIFF" || tag(8) !== "WAVE") throw new Error("not a RIFF/WAVE file");
+  // RF64 (ffmpeg -rf64 auto for > 4 GiB) has the same layout with 0xFFFFFFFF chunk sizes.
+  if (bytes.length < 12 || (tag(0) !== "RIFF" && tag(0) !== "RF64") || tag(8) !== "WAVE") throw new Error("not a RIFF/WAVE file");
   let offset = 12;
   let format = 0;
   let channelCount = 0;
@@ -79,7 +80,7 @@ export function decodeWav(bytes: Uint8Array): DecodedWav {
       bitDepth = view.getUint16(body + 14, true);
       if (format === 0xfffe && size >= 40) format = view.getUint16(body + 24, true);
     } else if (id === "data") {
-      data = { start: body, length: Math.min(size, bytes.length - body) };
+      data = { start: body, length: size === 0xffffffff ? bytes.length - body : Math.min(size, bytes.length - body) };
     }
     offset = body + size + (size % 2);
   }

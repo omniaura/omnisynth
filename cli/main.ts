@@ -489,3 +489,15 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     return usage ? 2 : 1;
   }
 }
+
+/**
+ * Run the CLI and exit. Waits for stdout and stderr to flush (piped output is
+ * asynchronous in Node) and then exits explicitly, so neither truncated
+ * output nor a lingering Chromium handle can affect the result.
+ */
+export async function runAndExit(argv = process.argv.slice(2)): Promise<never> {
+  const code = await main(argv);
+  const drain = (stream: NodeJS.WriteStream) => new Promise<void>((resolve) => (stream.writableLength ? stream.write("", () => resolve()) : resolve()));
+  await Promise.race([Promise.all([drain(process.stdout), drain(process.stderr)]), new Promise((r) => setTimeout(r, 5000).unref())]);
+  process.exit(code);
+}

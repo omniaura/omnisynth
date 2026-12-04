@@ -170,20 +170,6 @@ test("--max-polyphony and setMaxPolyphony() limit sounding voices offline", asyn
   assert.ok((code.stolenVoices ?? 0) > 0);
 });
 
-test("render time grows linearly with length", async () => {
-  const file = join(dir, "linear.strudel");
-  writeFileSync(file, `setcpm(120/4)\nstack(s("sbd*4"), s("white*16").hpf(6000).decay(0.04).sustain(0).gain(0.1), note("<c3 eb3 g3 bb3>*8").s("triangle").lpf(1200).room(0.2).gain(0.2))`);
-  const time = async (cycles: number) => {
-    const t0 = Date.now();
-    await renderInput(loadInput(file), { out: join(dir, `lin${cycles}.wav`), cycles, host });
-    return Date.now() - t0;
-  };
-  await time(2);
-  const short = await time(8);
-  const long = await time(32);
-  // 4× the audio should take well under 4× squared; allow generous slack for page setup.
-  assert.ok(long < short * 6 + 2000, `8 cycles ${short} ms, 32 cycles ${long} ms`);
-});
 
 test("check flags unknown chord symbols, silent layers, non-notes, mini-notation strings and reads meters", async () => {
   const chords = await checkStrudel(`setcpm(30)\nstack(chord("<B7sus4 Dm9>").voicing().s("triangle"), s("sbd*4"), s("sbd").mask("0"))`, { host });

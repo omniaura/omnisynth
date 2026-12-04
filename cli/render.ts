@@ -216,7 +216,7 @@ function startSeconds(opts: RenderOptions, cps?: number): number | undefined {
 }
 
 /** Reject if a render takes longer than the watchdog allows (never hang). */
-export async function withWatchdog<T>(work: Promise<T>, opts: RenderOptions, what: string): Promise<T> {
+export async function withWatchdog<T>(work: Promise<T>, opts: RenderOptions, what: string, host?: RenderHost): Promise<T> {
   const audioSeconds = (opts.seconds ?? 60) + (opts.tail ?? 0);
   const limit = opts.timeoutMs ?? 300_000 + audioSeconds * 6000;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -225,6 +225,12 @@ export async function withWatchdog<T>(work: Promise<T>, opts: RenderOptions, wha
   });
   try {
     return await Promise.race([work, timeout]);
+  } catch (error) {
+    // A timed-out evaluation keeps running in its page; replace the page so later work on a
+    // shared host does not run beside it.
+    if (host && /watchdog/.test((error as Error).message)) await host.recover().catch(() => {});
+    work.catch(() => {});
+    throw error;
   } finally {
     clearTimeout(timer);
   }
@@ -316,7 +322,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
         cps = opts.bpm / 60 / ((meter[0] * 4) / meter[1]);
       }
       const request = { code: input.code, cps, seconds: opts.seconds, cycles: opts.cycles, start: startSeconds(opts, cps), tail: opts.tail ?? 0, sampleRate, seed, banks, maxPolyphony: opts.maxPolyphony };
-      const r = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "main", ...request }) as Promise<StrudelResult>, opts, "render");
+      const r = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "main", ...request }) as Promise<StrudelResult>, opts, "render", host);
       if (!r.ok) return { ok: false, error: r.error, engine: "strudel", input: input.source, seed, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
       const mix = await fetchChannels(host.page, "main", r.frames);
       const finished = finish(mix, sampleRate, opts.out, opts);
@@ -329,7 +335,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
         const master = finished.envelope ?? new Float32Array(r.frames).fill(1);
         for (const orbit of r.orbits) {
           await host.fresh();
-          const s = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "stem", ...request, orbit }) as Promise<StrudelResult>, opts, `stem ${orbit}`);
+          const s = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "stem", ...request, orbit }) as Promise<StrudelResult>, opts, `stem ${orbit}`, host);
           if (!s.ok) throw new Error(`stem for orbit ${orbit} failed: ${s.error}`);
           const channels = await fetchChannels(host.page, "stem", s.frames);
           stems.push({ ...finish(channels, sampleRate, stemPath(opts.out, orbit), opts, master).report, orbit, events: s.events });
@@ -373,6 +379,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       host.page.evaluate((o) => window.omnisynthRender.renderTone(o), { id: "tone", song, seconds: total, sampleRate, seed }) as Promise<{ ok: boolean; error: string | null; frames: number; totalBars: number; logs: string[] }>,
       { ...opts, seconds: total },
       "Tone render",
+      host,
     );
     if (!r.ok) return { ok: false, error: r.error, engine: "tone", input: input.source, seed, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
     let mix = await fetchChannels(host.page, "tone", r.frames);

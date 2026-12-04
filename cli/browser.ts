@@ -9,7 +9,7 @@ import { createServer, type Server } from "node:http";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium, type Browser, type Page } from "playwright-core";
+import { chromium, type Browser, type BrowserServer, type Page } from "playwright-core";
 import { cachedFetch, type CacheStats } from "./samples.ts";
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -99,6 +99,8 @@ export interface RenderHost {
    * same page draw different random numbers, so every render starts fresh.
    */
   fresh(): Promise<Page>;
+  /** Replace a page whose work timed out with a fresh one. */
+  recover(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -117,13 +119,17 @@ export async function openRenderHost(opts: HostOptions = {}): Promise<RenderHost
   await ensureRenderPage(log);
   const { server, origin } = await serve();
   let browser: Browser | undefined;
+  let chromiumServer: BrowserServer | undefined;
   try {
-    browser = await chromium.launch({
+    // launchServer keeps a handle on the Chromium process so a hung close can be killed.
+    chromiumServer = await chromium.launchServer({
       headless: true,
       executablePath: chromiumPath(),
       args: ["--autoplay-policy=no-user-gesture-required", "--disable-background-timer-throttling", "--disable-renderer-backgrounding"],
     });
+    browser = await chromium.connect(chromiumServer.wsEndpoint());
   } catch (error) {
+    chromiumServer?.process().kill("SIGKILL");
     server.close();
     throw new Error(`could not launch headless Chromium (${(error as Error).message.split("\n")[0]}). Install it with: bunx playwright-core install chromium-headless-shell, or set OMNISYNTH_CHROMIUM to a Chrome/Chromium binary.`);
   }
@@ -152,6 +158,19 @@ export async function openRenderHost(opts: HostOptions = {}): Promise<RenderHost
       return page;
     };
     let used = false;
+    const shutdown = async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timedOut = await Promise.race([
+        Promise.all([browser?.close().catch(() => {}), chromiumServer?.close().catch(() => {})]).then(() => false),
+        new Promise<boolean>((r) => {
+          timer = setTimeout(() => r(true), 5000);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (timedOut) chromiumServer?.process().kill("SIGKILL");
+      server.closeAllConnections();
+      server.close();
+    };
     const host: RenderHost = {
       page: await openPage(),
       stats,
@@ -164,15 +183,19 @@ export async function openRenderHost(opts: HostOptions = {}): Promise<RenderHost
         used = true;
         return host.page;
       },
-      async close() {
-          await Promise.race([browser?.close().catch(() => {}), new Promise<void>((r) => setTimeout(r, 5000).unref())]);
-        server.closeAllConnections();
-        server.close();
+      async recover() {
+        // Abandon a page whose evaluation timed out: it may still be rendering.
+        const old = host.page;
+        host.page = await openPage();
+        used = false;
+        await old.close({ runBeforeUnload: false }).catch(() => {});
       },
+      close: shutdown,
     };
     return host;
   } catch (error) {
     await browser?.close().catch(() => {});
+    chromiumServer?.process().kill("SIGKILL");
     server.close();
     throw error;
   }

@@ -97,7 +97,7 @@ export function chordSymbols(code: string): string[] {
   for (const src of sources) {
     for (const token of src.split(/[\s<>[\]{}(),|!@*%?~]+/)) {
       const t = token.replace(/:\d+$/, "").trim();
-      if (/^[A-Ga-g][#b]?/.test(t) && !/^[a-g][#b]?-?\d+$/.test(t)) symbols.add(t);
+      if (/^[A-Ga-g][#b]?(?:$|(?:m(?:aj)?|maj|sus|dim|aug|alt|add|\^|\d|\(|[+#b°ø-])[A-Za-z0-9+#b°ø()^/-]*)$/.test(t) && !/^[a-g][#b]?-?\d+$/.test(t)) symbols.add(t);
     }
   }
   return [...symbols];
@@ -211,7 +211,7 @@ type StrudelResult = {
 function startSeconds(opts: RenderOptions, cps?: number): number | undefined {
   if (opts.start !== undefined && opts.fromCycle !== undefined) throw new Error("use --start or --from-cycle, not both");
   if (opts.fromCycle === undefined) return opts.start;
-  if (cps === undefined) return undefined;
+  if (cps === undefined) throw new Error("--from-cycle requires --bpm or --cps");
   return opts.fromCycle / cps;
 }
 

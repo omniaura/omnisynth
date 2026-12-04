@@ -165,7 +165,7 @@ export async function openRenderHost(opts: HostOptions = {}): Promise<RenderHost
         return host.page;
       },
       async close() {
-        await Promise.race([browser?.close().catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
+          await Promise.race([browser?.close().catch(() => {}), new Promise<void>((r) => setTimeout(r, 5000).unref())]);
         server.closeAllConnections();
         server.close();
       },

@@ -174,7 +174,15 @@ export function limit(channels: Float32Array[], sampleRate: number, ceilingDb = 
     for (const c of channels) c[i] *= gain;
   }
   // Guard against residual overs from the release smoothing.
-  for (const c of channels) for (let i = 0; i < frames; i++) c[i] = Math.max(-ceiling, Math.min(ceiling, c[i]));
+  for (let i = 0; i < frames; i++) {
+    let peak = 0;
+    for (const c of channels) peak = Math.max(peak, Math.abs(c[i]));
+    if (peak > ceiling) {
+      const correction = (ceiling / peak) * (1 - 1e-7);
+      if (envelope) envelope[i] *= correction;
+      for (const c of channels) c[i] *= correction;
+    }
+  }
   return maxReduction;
 }
 

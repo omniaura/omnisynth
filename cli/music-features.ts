@@ -112,21 +112,32 @@ function stft(x: Float32Array, sr: number, size: number, hop: number, maxFrames 
 export function estimateTempo(channels: Float32Array[], sampleRate: number): TempoEstimate {
   const { x, sr } = monoDown(channels, sampleRate);
   if (x.length < sr * 4) return { bpm: 0, confidence: 0, alternative: 0 };
-  const spec = stft(x, sr, 1024, 256, 1e9);
-  const fps = 1 / spec.hopSeconds;
-  // Spectral flux on log magnitudes, summed over bins up to ~8 kHz.
-  const top = Math.min(spec.frames[0].length, Math.round(8000 / spec.binHz));
-  const flux = new Float64Array(spec.frames.length);
-  let prev: Float64Array | null = null;
-  for (let f = 0; f < spec.frames.length; f++) {
-    const cur = new Float64Array(top);
-    for (let k = 0; k < top; k++) cur[k] = Math.log1p(100 * spec.frames[f][k]);
-    if (prev) {
+  const size = 1024;
+  const hop = 256;
+  const fps = sr / hop;
+  const count = Math.max(0, Math.floor((x.length - size) / hop) + 1);
+  const window = new Float64Array(size);
+  for (let i = 0; i < size; i++) window[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / size);
+  const top = Math.min(size / 2, Math.round(8000 / (sr / size)));
+  const re = new Float64Array(size);
+  const im = new Float64Array(size);
+  const flux = new Float64Array(count);
+  let prev = new Float64Array(top);
+  let cur = new Float64Array(top);
+  for (let f = 0; f < count; f++) {
+    const off = f * hop;
+    for (let i = 0; i < size; i++) {
+      re[i] = x[off + i] * window[i];
+      im[i] = 0;
+    }
+    fft(re, im);
+    for (let k = 0; k < top; k++) cur[k] = Math.log1p(100 * Math.hypot(re[k], im[k]));
+    if (f > 0) {
       let s = 0;
       for (let k = 0; k < top; k++) s += Math.max(0, cur[k] - prev[k]);
       flux[f] = s;
     }
-    prev = cur;
+    [prev, cur] = [cur, prev];
   }
   // Remove the local mean (adaptive threshold) and half-wave rectify.
   const w = Math.round(fps * 0.5);
@@ -200,8 +211,8 @@ function pearson(a: number[], b: number[]): number {
 
 export function estimateKey(channels: Float32Array[], sampleRate: number): KeyEstimate {
   const { x, sr } = monoDown(channels, sampleRate);
-  if (x.length < sr) return { key: "", confidence: 0, alternatives: [] };
   const size = 8192;
+  if (x.length < Math.max(sr, size)) return { key: "", confidence: 0, alternatives: [] };
   const spec = stft(x, sr, size, 4096, 1500);
   const chroma = new Array(12).fill(0);
   const bass = new Array(12).fill(0);

@@ -438,7 +438,6 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
     if (!s?.id) errors.push(`${where}: id is required`);
     else if (sectionIds.has(s.id)) errors.push(`${where}: duplicate id`);
     else sectionIds.add(s.id);
-    else sectionIds.add(s.id);
     if (!Number.isInteger(s?.bars) || s.bars < 1) errors.push(`${where}: bars must be a positive integer`);
     const sm = meterError(s?.timeSignature, where);
     if (sm) errors.push(sm);

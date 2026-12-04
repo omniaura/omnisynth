@@ -193,7 +193,8 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
         signal: signal ?? AbortSignal.timeout(240_000),
       });
     } catch (error) {
-      if (signal?.aborted || (error as Error).name === "AbortError") throw error;
+      // Cancellation and the 240 s timeout end the call: a timed-out completion may still have been processed (and billed).
+      if (signal?.aborted || (error as Error).name === "AbortError" || (error as Error).name === "TimeoutError") throw error;
       lastError = new Error(`Ditto Router request failed: ${redact((error as Error).message, cred.apiKey)}`);
       continue;
     }
@@ -212,11 +213,6 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
       }
     }
     if (!res.ok) throw new Error(`Ditto Router HTTP ${res.status}: ${redact(text.slice(0, 500), cred.apiKey)}`);
-    const json = JSON.parse(text) as { choices?: Array<{ message: ChatMessage; finish_reason: string }>; usage?: ChatResult["usage"]; model?: string };
-    const choice = json.choices?.[0];
-    if (!choice) throw new Error(`Ditto Router returned no choices: ${redact(text.slice(0, 300), cred.apiKey)}`);
-    return { message: choice.message, finishReason: choice.finish_reason, usage: json.usage, model: json.model };
-  }
     const json = JSON.parse(text) as { choices?: Array<{ message: ChatMessage; finish_reason: string }>; usage?: ChatResult["usage"]; model?: string };
     const choice = json.choices?.[0];
     if (!choice) throw new Error(`Ditto Router returned no choices: ${redact(text.slice(0, 300), cred.apiKey)}`);

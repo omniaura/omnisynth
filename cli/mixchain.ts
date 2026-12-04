@@ -63,16 +63,16 @@ function validateFx(where: string, fx: unknown): FxSettings {
   }
   if (f.exciter !== undefined) {
     if (!f.exciter || typeof f.exciter !== "object" || Array.isArray(f.exciter)) throw new Error(`${where}.exciter: expected an object`);
-    const EXCITER_KEYS = new Set(["from", "to", "amount", "mix", "lo", "hi"]);
-    for (const k of Object.keys(f.exciter)) if (!EXCITER_KEYS.has(k)) throw new Error(`${where}.exciter: unknown setting "${k}" (${[...EXCITER_KEYS].join(", ")})`);
+    const exciterKeys = ["from", "to", "amount", "mix", "lo", "hi"];
+    for (const k of Object.keys(f.exciter)) if (!exciterKeys.includes(k)) throw new Error(`${where}.exciter: unknown setting "${k}" (${exciterKeys.join(", ")})`);
     for (const k of ["from", "to", "amount", "mix", "lo", "hi"] as const) if (f.exciter[k] !== undefined && !isNum(f.exciter[k])) throw new Error(`${where}.exciter.${k}: expected a number`);
     if (f.exciter.from !== undefined && f.exciter.from <= 0) throw new Error(`${where}.exciter.from must be > 0`);
     if ((f.exciter.to ?? 150) <= (f.exciter.from ?? 40)) throw new Error(`${where}.exciter.to must be above from`);
   }
   if (f.compress !== undefined) {
     if (!f.compress || typeof f.compress !== "object" || Array.isArray(f.compress)) throw new Error(`${where}.compress: expected an object`);
-    const COMPRESS_KEYS = new Set(["thresholdDb", "ratio", "attackMs", "releaseMs", "makeupDb"]);
-    for (const k of Object.keys(f.compress)) if (!COMPRESS_KEYS.has(k)) throw new Error(`${where}.compress: unknown setting "${k}" (${[...COMPRESS_KEYS].join(", ")})`);
+    const compressKeys = ["thresholdDb", "ratio", "attackMs", "releaseMs", "makeupDb"];
+    for (const k of Object.keys(f.compress)) if (!compressKeys.includes(k)) throw new Error(`${where}.compress: unknown setting "${k}" (${compressKeys.join(", ")})`);
     if (!isNum(f.compress.thresholdDb) || !isNum(f.compress.ratio) || f.compress.ratio < 1) throw new Error(`${where}.compress needs thresholdDb and ratio >= 1`);
     for (const k of ["attackMs", "releaseMs", "makeupDb"] as const) if (f.compress[k] !== undefined && !isNum(f.compress[k])) throw new Error(`${where}.compress.${k}: expected a number`);
     if ((f.compress.attackMs ?? 10) <= 0) throw new Error(`${where}.compress.attackMs must be > 0`);

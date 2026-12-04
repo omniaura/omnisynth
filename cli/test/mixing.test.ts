@@ -386,3 +386,11 @@ test("bar positions follow the meter", async () => {
   assert.equal(positionsLabel([2, 3], [7, 8]), "on beat 2, beat 2 +1/16");
   assert.equal(loudnessStats([sine(1, 1000), sine(1, 1000)], sr).shortTermMaxLufs, null);
 });
+
+test("formatTime carries rounded seconds; mix chain rejects nested typos", async () => {
+  const { formatTime } = await import("../spectrum.ts");
+  assert.equal(formatTime(59.96), "1:00.0");
+  assert.equal(formatTime(73.74), "1:13.7");
+  assert.throws(() => parseMixConfig({ master: { exciter: { amout: 0.6 } } }), /unknown setting "amout"/);
+  assert.throws(() => parseMixConfig({ master: { compress: { thresholdDb: -20, ratio: 2, knee: 3 } } }), /unknown setting "knee"/);
+});

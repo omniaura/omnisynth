@@ -106,7 +106,7 @@ const QUOTED_STRING_METHOD = /"[^"\n]*"\s*\.\s*(replaceAll|replace|split|padStar
 /** Explain errors whose cause is not obvious from the message. */
 export function explainError(error: string, code: string): string {
   const m = /\.(\w+) is not a function/.exec(error);
-  if (m && (QUOTED_STRING_METHOD.test(code) || /\b(replaceAll|replace|split|padStart|padEnd|toUpperCase|toLowerCase|trim|startsWith|endsWith|includes|indexOf|charAt|charCodeAt|repeat|concat|localeCompare|match|matchAll|at|codePointAt|normalize)\b/.test(m[1]))) {
+  if (m && (QUOTED_STRING_METHOD.test(code) || /\b(replaceAll|replace|split|padStart|padEnd|toUpperCase|toLowerCase|trim|trimStart|trimEnd|startsWith|endsWith|includes|indexOf|lastIndexOf|charAt|charCodeAt|codePointAt|repeat|concat|localeCompare|match|matchAll|at|normalize|substring|toLocaleUpperCase|toLocaleLowerCase)\b/.test(m[1]))) {
     return `${error}. Hint: in Strudel, a double-quoted "…" (or backtick) string is mini-notation (a Pattern), so string methods such as .${m[1]} do not exist on it. Write plain JS strings in single quotes ('a b'.${m[1]}(…)); backticks are mini-notation too.`;
   }
   return error;
@@ -325,10 +325,11 @@ function finish(channels: Float32Array[], sampleRate: number, path: string, opts
     normalize = normalizeLoudness(channels, sampleRate, opts.normalize, opts.ceiling ?? -1, envelope);
   }
   mkdirSync(dirname(path), { recursive: true });
-  // A stem carries the mix's gain envelope but can still peak above full scale (other stems
-  // cancel it in the mix). Integer WAV would clip it, so such a stem is written as 32-bit float.
+  // Anything still above full scale here (an unnormalized render, a mix chain that boosted it,
+  // or a stem whose peaks other stems cancel in the mix) would clip in integer WAV, so it is
+  // written as 32-bit float instead; the report says so.
   let bitDepth: BitDepth = opts.bitDepth ?? 16;
-if (bitDepth !== 32 && samplePeak(channels) > 1) bitDepth = 32;
+  if (bitDepth !== 32 && samplePeak(channels) > 1) bitDepth = 32;
   writeFileSync(path, encodeWav(channels, sampleRate, bitDepth));
   return {
     report: {
@@ -470,11 +471,11 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
           stemManifestPath(opts.out),
           JSON.stringify({ mix: basename(opts.out), source: basename(input.source), seed, sampleRate, intent: directiveIntent(input.code), masterProcessing: mixDone.master.length > 0, stems: stems.map((st) => ({ orbit: st.orbit, file: basename(st.path), events: st.events, lufs: st.lufs, bitDepth: st.bitDepth })) }, null, 2) + "\n",
         );
-      } else {
-        if (existsSync(stemManifestPath(opts.out))) {
-          const removed = removeStaleStems(opts.out, []);
-          if (removed.length) logs.push(`removed stems from an earlier render that this one did not produce: ${removed.join(", ")}`);
-        }
+      } else if (existsSync(stemManifestPath(opts.out))) {
+        // Only clean up stems an earlier render recorded in its manifest; never delete
+        // look-alike files this renderer has no record of writing.
+        const removed = removeStaleStems(opts.out, []);
+        if (removed.length) logs.push(`removed stems from an earlier render that this one did not produce: ${removed.join(", ")}`);
         rmSync(stemManifestPath(opts.out), { force: true });
       }
       return {

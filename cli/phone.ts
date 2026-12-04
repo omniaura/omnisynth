@@ -223,8 +223,8 @@ export function phoneCommand(file: string, channels: Float32Array[], sampleRate:
   const survival = bandSurvival(channels, sampleRate, p, linear);
   const sim = simulatePhone(channels, sampleRate, profileId, linear);
   const outCh = sim.channels.length === 1 ? [sim.channels[0], sim.channels[0]] : sim.channels;
-  const inCh = channels.length === 1 ? [channels[0], channels[0]] : channels;
-  const inStats = loudnessStats(inCh, sampleRate);
+  // Measure a mono input on the same duplicated-channel basis as the mono output.
+  const inStats = loudnessStats(channels.length === 1 ? [channels[0], channels[0]] : channels, sampleRate);
   const outStats = loudnessStats(outCh, sampleRate);
   return {
     channels: outCh,

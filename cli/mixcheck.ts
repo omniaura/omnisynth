@@ -395,7 +395,7 @@ function flamClusters(grid: WindowGrid, events: Array<{ t: number; ms: number }>
   };
   const groups = new Map<string, Array<{ t: number; ms: number }>>();
   for (const e of events) {
-  for (const e of events) {
+    // Signed: a cross-stem flam where A leads and one where B leads need opposite fixes.
     const key = `${step(e.t)}:${Math.round(e.ms / 10)}`;
     groups.set(key, [...(groups.get(key) ?? []), e]);
   }
@@ -407,16 +407,13 @@ function flamClusters(grid: WindowGrid, events: Array<{ t: number; ms: number }>
     const m = median(gaps);
     return g.length / span >= 0.5 && median(gaps.map((v) => Math.abs(v - m))) <= 3;
   });
-  // Merge groups that share a signed gap bucket and overlap in time.
+  // Merge groups that share a gap bucket and overlap in time.
   const merged: Array<Array<{ t: number; ms: number }>> = [];
   for (const g of strong.sort((a, b) => a[0].t - b[0].t)) {
     const gap = Math.round(median(g.map((e) => e.ms)) / 10);
     const lo = Math.min(...g.map((e) => e.t));
     const hi = Math.max(...g.map((e) => e.t));
     const into = merged.find((m) => Math.round(median(m.map((e) => e.ms)) / 10) === gap && Math.min(...m.map((e) => e.t)) <= hi + grid.seconds && Math.max(...m.map((e) => e.t)) >= lo - grid.seconds);
-    if (into) into.push(...g);
-    else merged.push([...g]);
-  }
     if (into) into.push(...g);
     else merged.push([...g]);
   }
@@ -804,20 +801,17 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
         const r = eventRuns(grid, conflictTimes.map((t) => ({ t, ms: 0 })), 1);
         const longest = r.sort((x, y) => y.to - y.from - (x.to - x.from))[0];
         // The mix decides how bad it is: ducking, mastering and the other parts all act there.
-          const mixPunch = kickPunch;
-          add({
-            kind: "kick-bass",
-            source: stemSource(kickStem.name, bassStem.name),
-            severity: mixPunch === null ? "medium" : mixPunch < 6 ? "high" : mixPunch < 9 ? "medium" : "low",
-            weight: 70 * (conflict / kOn.length),
-            where: longest ? fmtSpan(longest.from, longest.to) : undefined,
-            start: longest ? grid.windows[longest.from].start : undefined,
-            end: longest ? grid.windows[longest.to].end : undefined,
-            message: mixPunch === null
-              ? `kick/bass conflict: on ${Math.round((conflict / kOn.length) * 100)}% of kicks in ${kickStem.name}, ${bassStem.name} is within 6 dB of the kick in 35–160 Hz; full-mix kick punch could not be measured`
-              : `kick/bass conflict: on ${Math.round((conflict / kOn.length) * 100)}% of kicks in ${kickStem.name}, ${bassStem.name} is within 6 dB of the kick in 35–160 Hz; in the full mix the kick rises ${mixPunch} dB over the sustained low end (${mixPunch < 6 ? "buried" : mixPunch < 9 ? "thin" : "fine, so this is minor"})`,
-            fixes: [`shorten the bass notes so they stop before the next kick: .release(0.1) or .legato(0.6) on ${bassStem.name}`, `duck the bass under the kick: put the bass on its own orbit and add .duckorbit(<bass orbit>).duckdepth(0.6).duckattack(0.15) to the kick`, `or split the range: .hpf(70) on the bass and let the kick own the sub, or .lpf(90) on the kick's sub and keep the bass at 80–160 Hz`],
-          });
+        const mixPunch = kickPunch;
+        add({
+          kind: "kick-bass",
+          source: stemSource(kickStem.name, bassStem.name),
+          severity: mixPunch === null ? "medium" : mixPunch < 6 ? "high" : mixPunch < 9 ? "medium" : "low",
+          weight: 70 * (conflict / kOn.length),
+          where: longest ? fmtSpan(longest.from, longest.to) : undefined,
+          start: longest ? grid.windows[longest.from].start : undefined,
+          end: longest ? grid.windows[longest.to].end : undefined,
+          message: `kick/bass conflict: on ${Math.round((conflict / kOn.length) * 100)}% of kicks in ${kickStem.name}, ${bassStem.name} is within 6 dB of the kick in 35–160 Hz; ${mixPunch === null ? "; the full mix has too few clear kicks to measure the kick's punch there" : `; in the full mix the kick rises ${mixPunch} dB over the sustained low end (${mixPunch < 6 ? "buried" : mixPunch < 9 ? "thin" : "fine, so this is minor"})`}`,
+          fixes: [`shorten the bass notes so they stop before the next kick: .release(0.1) or .legato(0.6) on ${bassStem.name}`, `duck the bass under the kick: put the bass on its own orbit and add .duckorbit(<bass orbit>).duckdepth(0.6).duckattack(0.15) to the kick`, `or split the range: .hpf(70) on the bass and let the kick own the sub, or .lpf(90) on the kick's sub and keep the bass at 80–160 Hz`],
         });
       }
     }

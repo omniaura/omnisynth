@@ -43,12 +43,10 @@ export function formatHz(hz: number): string {
 }
 
 export function formatTime(sec: number): string {
-  let m = Math.floor(sec / 60);
-  let s = Math.round((sec - m * 60) * 10) / 10;
-  if (s >= 60) {
-    m += 1;
-    s = 0;
-  }
+  // Round first, then carry: 59.96 s is "1:00.0", not "0:60.0".
+  const tenths = Math.round(sec * 10);
+  const m = Math.floor(tenths / 600);
+  const s = (tenths - m * 600) / 10;
   return `${m}:${s < 10 ? "0" : ""}${s.toFixed(1)}`;
 }
 
@@ -427,6 +425,7 @@ export function tilt(levels: number[]): Tilt {
   const excl = (lo: number, hi: number) => {
     const rest = fit.filter((p) => THIRD_OCTAVES[p.i] < lo || THIRD_OCTAVES[p.i] > hi);
     const o = rest.reduce((s, p) => s + levels[p.i] - REFERENCE_TILT * x[p.i], 0) / Math.max(1, rest.length);
+    // The anchor uses 100 Hz–10 kHz; the measured region uses every valid band (air reaches 16 kHz).
     const sel = THIRD_OCTAVES.map((c, i) => ({ c, i })).filter(({ c, i }) => c >= lo && c <= hi && levels[i] > -150);
     return sel.length ? sel.reduce((s, p) => s + (levels[p.i] - (o + REFERENCE_TILT * x[p.i])), 0) / sel.length : 0;
   };

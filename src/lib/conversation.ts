@@ -73,12 +73,24 @@ export const conversation = createRoot(() => {
   let writes = Promise.resolve();
   let loaded: Promise<void> | undefined;
 
+  /** The turn whose next write is already queued; that write snapshots its latest state. */
+  let queued: ConversationTurn | undefined;
+
   function persist(): void {
     if (!active) return;
-    const snapshot = structuredClone(active);
-    writes = writes.catch(() => undefined).then(() => write(snapshot));
+    const turn = active;
+    // The view only needs new array identities; events and messages are replaced, never mutated.
+    const view = { ...turn, events: [...turn.events], messages: [...turn.messages] };
+    setTurns((all) => all.map((t) => t.id === view.id ? view : t));
+    // Coalesce storage: one queued write per turn clones the turn when it runs, so a burst
+    // of checkpoints costs one full-turn copy instead of one per event.
+    if (queued === turn) return;
+    queued = turn;
+    writes = writes.catch(() => undefined).then(() => {
+      if (queued === turn) queued = undefined;
+      return write(structuredClone(turn));
+    });
     void writes.catch(() => setError("Chat history could not be saved. Keep this window open and export your song."));
-    setTurns((all) => all.map((turn) => turn.id === snapshot.id ? snapshot : turn));
   }
 
   function load(): Promise<void> {

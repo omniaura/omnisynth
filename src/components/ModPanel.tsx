@@ -61,7 +61,7 @@ export default function ModPanel() {
                 <span class="mod-value">
                   {a.from} → {a.to} / {a.bars}b
                 </span>
-                <button class="chip danger" onClick={() => { engine.mods.removeAutomation(a.id); }} title="Remove">
+                <button class="chip danger" onClick={() => engine.removeAutomation(a.id)} title="Remove">
                   ×
                 </button>
               </div>

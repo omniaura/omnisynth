@@ -685,6 +685,11 @@ export class AudioEngine {
     this.mods.addAutomation(a, this.totalBars);
     this.emitChange();
   }
+  removeAutomation(id: string): boolean {
+    const ok = this.mods.removeAutomation(id);
+    this.emitChange();
+    return ok;
+  }
   setMacro(name: string, value: number): void {
     this.mods.setMacro(name, value);
     this.emitChange();
@@ -692,10 +697,9 @@ export class AudioEngine {
 
   // --- Tracks ---
   addTrack(config: TrackConfig): TrackState {
-      if (!this.started) throw new Error("engine not started");
-      if (config.id === "bpm" || config.id === "master") {
-        throw new Error(`track id "${config.id}" is reserved by the parameter graph`);
-      }
+    if (!this.started) throw new Error("engine not started");
+    // Modulation targets are paths like bpm, master.volume, <track>.volume: those roots are reserved.
+    if (config.id === "bpm" || config.id === "master") throw new Error(`track id "${config.id}" is reserved by the parameter graph`);
     const existing = this.tracks.get(config.id);
     const seed = existing?.seed ?? config.pattern.notes.map((s) => ({ ...s }));
     const rules = existing?.rules ?? [];

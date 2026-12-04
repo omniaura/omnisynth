@@ -59,7 +59,7 @@ app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 let win: BrowserWindow | null = null;
 const bridge = new Bridge({ window: () => win, readAttachments: (paths) => paths.map(readAttachment).filter((a): a is Attachment => a !== null) });
 /** A deep-link job that arrived before the renderer finished loading. */
-let pendingGenerate: { prompt: string; mode?: "new" | "iterate"; source?: string } | null = null;
+const pendingGenerate: Array<{ prompt: string; mode?: "new" | "iterate"; source?: string }> = [];
 
 // omnisynth://generate?prompt=...&mode=new — Ditto Desktop and the shell can open the app with a job.
 const PROTOCOL = "omnisynth";
@@ -80,7 +80,7 @@ function handleDeepLink(raw: string): void {
         source: url.searchParams.get("source") ?? "deep-link",
       };
       if (win && !win.isDestroyed() && !win.webContents.isLoading()) win.webContents.send(IPC.bridgeGenerateRequest, args);
-      else pendingGenerate = args;
+      else pendingGenerate.push(args);
       win?.show();
       win?.focus();
     }
@@ -115,6 +115,7 @@ function createWindow(): void {
     trafficLightPosition: { x: 14, y: 14 },
     webPreferences: {
       preload: join(__dirname, "preload.cjs"),
+      additionalArguments: [`--omnisynth-version=${app.getVersion()}`],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
@@ -132,10 +133,7 @@ function createWindow(): void {
     void win.loadFile(join(__dirname, "../dist/index.html"));
   }
   win.webContents.on("did-finish-load", () => {
-    if (pendingGenerate && win) {
-      win.webContents.send(IPC.bridgeGenerateRequest, pendingGenerate);
-      pendingGenerate = null;
-    }
+    while (win && pendingGenerate.length) win.webContents.send(IPC.bridgeGenerateRequest, pendingGenerate.shift());
   });
   win.on("closed", () => {
     win = null;

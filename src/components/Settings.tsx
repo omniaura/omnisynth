@@ -62,7 +62,6 @@ function DittoCard() {
     setBusy("Creating your OmniSynth endpoint…");
     try {
       await b.ditto.createEndpoint();
-      await b.ditto.createEndpoint();
       if (store.settings.autoProvider) store.updateSettings({ orchestrateProvider: "ditto", perceiveProvider: "ditto" });
       store.showToast("Ditto Router endpoint ready");
     } catch (e) {

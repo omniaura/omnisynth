@@ -3,7 +3,8 @@ import { IPC, type BridgeCall, type BridgeGenerateArgs, type DittoDeviceCode, ty
 
 const bridge: OmniSynthBridge = {
   platform: process.platform,
-  version: process.env.npm_package_version ?? "",
+  // Passed by the main process (app.getVersion()), so Finder launches report it too.
+  version: process.argv.find((a) => a.startsWith("--omnisynth-version="))?.slice("--omnisynth-version=".length) ?? "",
   providers: {
     detect: () => ipcRenderer.invoke(IPC.providersDetect),
     setKey: (provider, key) => ipcRenderer.invoke(IPC.providersSetKey, provider, key),

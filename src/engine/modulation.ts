@@ -137,7 +137,8 @@ export class ModMatrix {
         const lfo = new Tone.LFO({ frequency: mod.source.rate as Tone.Unit.Frequency, min: lo, max: hi, type: shape as Tone.ToneOscillatorType });
         if (mod.source.phase) lfo.phase = mod.source.phase;
         lfo.connect(handle.signal as unknown as Tone.InputNode);
-        lfo.start();
+        // Run only while the matrix runs; start() activates it otherwise.
+        if (this.tick) lfo.start();
         live.lfo = lfo;
       }
     } else if (mod.source.type === "follower") {
@@ -338,7 +339,7 @@ export class ModMatrix {
       const lfo = new Tone.LFO({ frequency: source.rate as Tone.Unit.Frequency, min: lo, max: hi, type: shape as Tone.ToneOscillatorType });
       if (source.phase) lfo.phase = source.phase;
       lfo.connect(handle.signal as unknown as Tone.InputNode);
-      lfo.start();
+      if (this.tick) lfo.start();
       live.lfo = lfo;
     }
   }

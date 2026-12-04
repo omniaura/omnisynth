@@ -216,9 +216,26 @@ function customProvider(): ProviderInfo {
   };
 }
 
+/** One provider's failure (e.g. an unreadable stored secret) must not hide the others. */
+function safely(id: ProviderId, label: string, detect: () => ProviderInfo): ProviderInfo {
+  try {
+    return detect();
+  } catch (error) {
+    return { id, label, baseUrl: "", authenticated: false, note: `could not read its settings: ${(error as Error).message}` };
+  }
+}
+
 export async function detectProviders(): Promise<ProviderInfo[]> {
-  const [ollama] = await Promise.all([ollamaProvider()]);
-  return [dittoProvider(), openrouterProvider(), claudeCodeProvider(), codexProvider(), opencodeProvider(), ollama, customProvider()];
+  const ollama = await ollamaProvider().catch((error: unknown): ProviderInfo => ({ id: "ollama", label: "Ollama", baseUrl: "", authenticated: false, note: (error as Error).message }));
+  return [
+    safely("ditto", "Ditto Router", dittoProvider),
+    safely("openrouter", "OpenRouter", openrouterProvider),
+    safely("claude-code", "Claude Code", claudeCodeProvider),
+    safely("codex", "Codex", codexProvider),
+    safely("opencode", "OpenCode", opencodeProvider),
+    ollama,
+    safely("custom", "Custom OpenAI-compatible", customProvider),
+  ];
 }
 
 export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider> {

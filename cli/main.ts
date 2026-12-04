@@ -315,7 +315,7 @@ async function run(argv: string[]): Promise<number> {
       for (const k of ["start", "from-cycle", "fade-in", "fade-out", "tail"]) if (num(flags, k) !== undefined && !(num(flags, k)! >= 0)) throw new ArgError(`--${k} must be >= 0`);
       if (num(flags, "max-polyphony") !== undefined && !(Number.isInteger(num(flags, "max-polyphony")) && num(flags, "max-polyphony")! > 0)) throw new ArgError("--max-polyphony must be a positive integer");
       for (const k of ["seconds", "cycles", "bpm", "cps", "timeout"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
-      if (num(flags, "mono-below") !== undefined && !(num(flags, "mono-below")! > 0)) throw new ArgError("--mono-below must be positive");
+      if (num(flags, "mono-below") !== undefined && num(flags, "mono-below")! < 0) throw new ArgError("--mono-below must be >= 0 (0 disables)");
       let mixConfig: MixConfig | undefined;
       if (str(flags, "mix")) {
         const mixFile = needFile(str(flags, "mix"), "--mix file");
@@ -565,7 +565,7 @@ async function run(argv: string[]): Promise<number> {
       const worse = cmp && (cmp.after.scores.headphones ?? 0) < (cmp.before.scores.headphones ?? 0);
       const payload = { ok: true, input: file, out: resolve(outPath), ...report, ...(masteredStems ? { stems: masteredStems } : {}), ...(cmp ? { mixcheck: cmp, headphonesWorse: worse } : {}) };
       out(json, payload, () => {
-        const lines = [`wrote ${payload.out} (${target}): ${report.inputLufs} → ${report.outputLufs} LUFS, true peak ${report.outputTruePeakDb} dBTP`, "changes:", ...report.changes.map((c) => `  - ${c}`), `dynamics: loudness range ${report.dynamics.lraBefore} → ${report.dynamics.lraAfter} LU · section contrast ${Number.isFinite(report.dynamics.contrastBefore) ? report.dynamics.contrastBefore : "n/a"} → ${Number.isFinite(report.dynamics.contrastAfter) ? report.dynamics.contrastAfter : "n/a"} dB · limiter budget ${report.peakBudgetDb === Infinity || report.peakBudgetDb === null ? "none (--loudness-first)" : `${report.peakBudgetDb} dB`}`, ...report.warnings.map((w) => `warning: ${w}`)];
+        const lines = [`wrote ${payload.out} (${target}): ${report.inputLufs} → ${report.outputLufs} LUFS, true peak ${report.outputTruePeakDb} dBTP`, "changes:", ...report.changes.map((c) => `  - ${c}`), `dynamics: loudness range ${report.dynamics.lraBefore} → ${report.dynamics.lraAfter} LU · section contrast ${Number.isFinite(report.dynamics.contrastBefore) ? report.dynamics.contrastBefore : "n/a"} → ${Number.isFinite(report.dynamics.contrastAfter) ? report.dynamics.contrastAfter : "n/a"} dB · limiter budget ${report.peakBudgetDb === null ? "none (--loudness-first)" : `${report.peakBudgetDb} dB`}`, ...report.warnings.map((w) => `warning: ${w}`)];
         if (masteredStems) lines.push(`mastered stems (32-bit float, sum to the mastered mix) in ${masteredStems.dir}: ${masteredStems.files.join(", ")}${masteredStems.harmonicsTo ? `; exciter harmonics added to ${masteredStems.harmonicsTo}` : ""}`);
         if (cmp) {
           lines.push("mixcheck before → after:");

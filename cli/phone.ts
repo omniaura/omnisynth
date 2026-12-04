@@ -172,7 +172,7 @@ export function bandSurvival(channels: Float32Array[], sampleRate: number, p: Ph
   const totalOut = BANDS.reduce((a, _, k) => a + sum(output, k), 0);
   const bands = BANDS.map((b, k) => {
     const i = sum(input, k);
-    return { band: b.id, label: b.label, kept: i > 0 ? round(Math.min(2, sum(output, k) / i), 3) : 0, inputShare: total > 0 ? round(i / total, 3) : 0 };
+    return { band: b.id, label: b.label, kept: i > 0 ? round(sum(output, k) / i, 3) : 0, inputShare: total > 0 ? round(i / total, 3) : 0 };
   });
   return { bands, totalKept: total > 0 ? round(totalOut / total, 3) : 0 };
 }

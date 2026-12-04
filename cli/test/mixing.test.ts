@@ -394,3 +394,12 @@ test("formatTime carries rounded seconds; mix chain rejects nested typos", async
   assert.throws(() => parseMixConfig({ master: { exciter: { amout: 0.6 } } }), /unknown setting "amout"/);
   assert.throws(() => parseMixConfig({ master: { compress: { thresholdDb: -20, ratio: 2, knee: 3 } } }), /unknown setting "knee"/);
 });
+
+test("fourth review round: gain range, trailing @mix, silent stats, uncapped band ratio", async () => {
+  assert.throws(() => parseMixConfig({ master: { gain: 800 } }), /between -120 and 24/);
+  assert.equal(directiveMix('s("bd") // @mix {"master": {"monoBelow": 150}}')?.master?.monoBelow, 150);
+  const silent = loudnessStats([new Float32Array(sr * 4), new Float32Array(sr * 4)], sr);
+  assert.ok(!Number.isNaN(silent.plr) && !Number.isNaN(silent.crestDb));
+  const b = bandSurvival([sine(2, 3000), sine(2, 3000)], sr, phoneProfile("android-small"));
+  assert.ok(b.bands[4].kept > 2, `${b.bands[4].kept}`);
+});

@@ -50,6 +50,7 @@ function validateFx(where: string, fx: unknown): FxSettings {
   const f = fx as FxSettings;
   const isNum = (v: unknown) => typeof v === "number" && Number.isFinite(v);
   for (const k of ["gain", "hpf", "lpf", "saturate", "monoBelow", "width"] as const) if (f[k] !== undefined && !isNum(f[k])) throw new Error(`${where}.${k}: expected a number`);
+  if (f.gain !== undefined && (f.gain < -120 || f.gain > 24)) throw new Error(`${where}.gain must be between -120 and 24 dB`);
   if (f.saturate !== undefined && (f.saturate < 0 || f.saturate > 1)) throw new Error(`${where}.saturate must be 0..1`);
   if (f.eq !== undefined) {
     if (!Array.isArray(f.eq)) throw new Error(`${where}.eq: expected an array of bands`);
@@ -104,7 +105,7 @@ export function parseMixConfig(raw: unknown, source = "mix config"): MixConfig {
 /** `// @mix {json}` on one line, or a `/* @mix {json} *\/` block. */
 export function directiveMix(code: string): MixConfig | undefined {
   const block = /\/\*\s*@mix\s+([\s\S]*?)\*\//.exec(code);
-  const line = /^\s*\/\/\s*@mix\s+(.+)$/m.exec(code);
+  const line = /(?:^|\s)\/\/\s*@mix\s+(.+)$/m.exec(code);
   const text = block?.[1] ?? line?.[1];
   if (!text) return undefined;
   let raw: unknown;

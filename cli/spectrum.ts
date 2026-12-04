@@ -642,10 +642,11 @@ export function loudnessStats(channels: Float32Array[], sampleRate: number): Lou
     truePeakDb: tp,
     samplePeakDb: round(toDb(peak)),
     lra: round(lra, 1),
-    shortTermMaxLufs: st.length ? round(Math.max(...st), 1) : null,
-    momentaryMaxLufs: mom.length ? round(Math.max(...mom), 1) : null,
-    plr: round(tp - integrated, 1),
-    crestDb: round(toDb(peak) - rms, 1),
+    shortTermMaxLufs: st.length ? round(st.reduce((a, b) => (b > a ? b : a), -Infinity), 1) : null,
+    momentaryMaxLufs: mom.length ? round(mom.reduce((a, b) => (b > a ? b : a), -Infinity), 1) : null,
+    // Silence: keep the -Infinity sentinel instead of -Infinity - -Infinity = NaN.
+    plr: round(Number.isFinite(integrated) ? tp - integrated : -Infinity, 1),
+    crestDb: round(Number.isFinite(rms) ? toDb(peak) - rms : -Infinity, 1),
     rmsDb: round(rms),
     shortTerm,
   };

@@ -116,7 +116,10 @@ export function exciter(channels: Float32Array[], sampleRate: number, o: Exciter
   let bestScore = -Infinity;
   for (let lag = 0; lag <= 40; lag++) {
     let acc = 0;
-    for (let i = 0; i + lag < envH.length && i < envDry.length; i++) acc += envDry[i] * envH[i + lag];
+    // Mean over the overlap, so larger lags are not penalized for having fewer products.
+    const overlap = Math.min(envDry.length, envH.length - lag);
+    for (let i = 0; i < overlap; i++) acc += envDry[i] * envH[i + lag];
+    acc /= Math.max(1, overlap);
     if (acc > bestScore) [bestScore, bestLag] = [acc, lag];
   }
   if (bestLag > 0) {
@@ -367,7 +370,7 @@ export interface MasterReport {
   /** Loudness range and section contrast (short-term P95 - P10) before → after. */
   dynamics: { lraBefore: number; lraAfter: number; contrastBefore: number; contrastAfter: number };
   /** Limiting allowed for loudness, dB (the soft clipper has its own 4 dB, 2 with --preserve-dynamics). */
-  peakBudgetDb: number;
+  peakBudgetDb: number | null;
 }
 
 function contrast(shortTerm: number[]): number {
@@ -525,7 +528,8 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
     ...(ex ? { exciter: ex } : {}),
     crestDb: before.crestDb,
     dynamics,
-    peakBudgetDb: budget,
+    // null = no budget (--loudness-first); Infinity would serialize to null anyway, untyped.
+    peakBudgetDb: Number.isFinite(budget) ? budget : null,
     plan: { eq, monoBelow: mb > 0 && channels.length > 1 ? mb : 0, ...(harmonics ? { harmonics } : {}), ...(mbr ? { bandGains: mbr.bandGains } : {}), post },
   };
 }

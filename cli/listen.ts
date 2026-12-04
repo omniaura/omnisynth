@@ -70,7 +70,7 @@ function smallWav(channels: Float32Array[], sampleRate: number): Uint8Array {
   const factor = Math.max(1, Math.ceil(sampleRate / 24000));
   if (factor === 1) return encodeWav(channels, sampleRate, 16);
   const out = channels.map((c) => {
-    const lp = applyFilters(Float32Array.from(c), butterworth("lowpass", (sampleRate / factor) * 0.45, sampleRate, 8));
+    const lp = applyFilters(Float32Array.from(c), butterworth("lowpass", (sampleRate / factor) * 0.4, sampleRate, 8));
     const d = new Float32Array(Math.floor(lp.length / factor));
     for (let i = 0; i < d.length; i++) d[i] = lp[i * factor];
     return d;
@@ -184,8 +184,9 @@ async function viaRouter(model: string, prompt: string, clips: Clip[], log: (m: 
   if (!res.ok) {
     const msg = `Ditto Router HTTP ${res.status}: ${redact(text.slice(0, 400), cred.apiKey)}`;
     // Audio is not available on this endpoint (e.g. Ditto-funded media) or the model rejects audio parts.
-    const unsupportedStatus = [400, 404, 415, 422].includes(res.status);
-    if (/managed_media_unavailable/.test(text) || (unsupportedStatus && /input_audio|audio input|media/i.test(text))) throw new MediaUnavailable(msg);
+    const unsupportedStatus = [400, 404, 413, 415, 422].includes(res.status);
+    // 413: the Router will not take this much inline audio; the Gemini path has its own clear limit.
+    if (res.status === 413 || /managed_media_unavailable/.test(text) || (unsupportedStatus && /input_audio|audio input|media/i.test(text))) throw new MediaUnavailable(msg);
     throw new Error(msg);
   }
   let j: { choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>; usage?: unknown; model?: string };

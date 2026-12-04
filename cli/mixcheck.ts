@@ -591,7 +591,9 @@ export function bassHarmonicSupport(x: Float32Array, sampleRate: number): number
     for (let k = lo; k <= hi; k++) e += c[k];
     return e;
   });
-  const maxE = Math.max(0, ...energy);
+  // A loop, not Math.max(...energy): long files exceed the engine's argument limit.
+  let maxE = 0;
+  for (const e of energy) if (e > maxE) maxE = e;
   if (maxE <= 0) return null;
   const vals: number[] = [];
   cols.forEach((c, f) => {

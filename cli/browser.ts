@@ -1,20 +1,32 @@
 /**
  * Headless Chromium host for the render page. Builds cli/render-page with
- * Vite when the build is missing or stale, serves it on 127.0.0.1, launches
- * Playwright's Chromium, seeds Math.random (main thread and AudioWorklets)
- * for deterministic output, and routes every external request through the
- * sample cache.
+ * Vite when the build is missing or stale, serves it on 127.0.0.1, seeds
+ * Math.random (main thread and AudioWorklets) for deterministic output, and
+ * routes every external request through the sample cache.
+ *
+ * Two hosts share one interface: inside the OmniSynth app (the CLI running in
+ * Electron's main process) the page lives in a hidden BrowserWindow on the
+ * app's own Chromium (cli/electron-host.ts); everywhere else Playwright drives
+ * its headless Chromium, installed into the user cache on first use.
  */
 import { createServer, type Server } from "node:http";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
+import { homedir } from "node:os";
+import { spawnSync } from "node:child_process";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium, type Browser, type BrowserServer, type Page } from "playwright-core";
+import type { Browser, BrowserServer, Page } from "playwright-core";
 import { cachedFetch, type CacheStats } from "./samples.ts";
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PAGE_SRC = join(ROOT, "cli", "render-page");
-const PAGE_OUT = join(ROOT, "dist-cli", "render-page");
+export const PAGE_OUT = join(ROOT, "dist-cli", "render-page");
+
+/** The CLI is running inside Electron's main process (the app's bundled launcher). */
+export function inElectronMain(): boolean {
+  return Boolean(process.versions.electron) && (process as { type?: string }).type === "browser";
+}
 
 function newestMtime(path: string): number {
   if (!existsSync(path)) return 0;
@@ -29,6 +41,9 @@ let building: Promise<void> | null = null;
 export function ensureRenderPage(log: (m: string) => void = () => {}): Promise<void> {
   return (building ??= (async () => {
     const built = join(PAGE_OUT, "index.html");
+    // Installed builds (app bundle, Homebrew) ship the page prebuilt and no sources.
+    if (existsSync(built) && !existsSync(PAGE_SRC)) return;
+    if (!existsSync(PAGE_SRC)) throw new Error(`render page missing at ${PAGE_OUT}; reinstall omnisynth`);
     const sources = [PAGE_SRC, join(ROOT, "src", "engine"), join(ROOT, "package.json"), join(ROOT, "bun.lock"), join(ROOT, "vite.cli-render.config.ts")];
     const stale = !existsSync(built) || Math.max(...sources.map(newestMtime)) > statSync(built).mtimeMs;
     if (!stale) return;
@@ -40,7 +55,12 @@ export function ensureRenderPage(log: (m: string) => void = () => {}): Promise<v
 
 const MIME: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".json": "application/json", ".wasm": "application/wasm" };
 
-function serve(): Promise<{ server: Server; origin: string }> {
+/**
+ * Serve the built render page on 127.0.0.1. `headScript` is inlined as the
+ * first script of index.html (hosts without an init-script API use it to seed
+ * randomness before any page script runs).
+ */
+export function serve(headScript?: string): Promise<{ server: Server; origin: string }> {
   const server = createServer((req, res) => {
     const path = decodeURIComponent(new URL(req.url ?? "/", "http://x").pathname);
     const file = resolve(PAGE_OUT, "." + (path === "/" ? "/index.html" : path));
@@ -50,7 +70,9 @@ function serve(): Promise<{ server: Server; origin: string }> {
       return;
     }
     res.setHeader("Content-Type", MIME[extname(file)] ?? "application/octet-stream");
-    res.end(readFileSync(file));
+    let body: Buffer | string = readFileSync(file);
+    if (headScript && extname(file) === ".html") body = body.toString("utf8").replace(/<head>/i, () => `<head><script>${headScript}</script>`);
+    res.end(body);
   });
   return new Promise((ok, fail) => {
     server.once("error", fail);
@@ -69,7 +91,7 @@ function serve(): Promise<{ server: Server; origin: string }> {
  */
 const PRNG = (seed: number) => `(()=>{let s=${seed >>> 0}||0x9e3779b9;const r=()=>{s=(s+0x6D2B79F5)|0;let t=Math.imul(s^(s>>>15),1|s);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296;};Math.random=r;globalThis.__omnisynthReseed=(n)=>{s=(n>>>0)||0x9e3779b9;};})();`;
 
-function initScript(seed: number): string {
+export function initScript(seed: number): string {
   return `${PRNG(seed)}
 (() => {
   const proto = globalThis.AudioWorklet && AudioWorklet.prototype;
@@ -90,15 +112,18 @@ function initScript(seed: number): string {
 })();`;
 }
 
+/** The slice of a page the render code uses: evaluate a function with one JSON argument. */
+export type RenderPage = Pick<Page, "evaluate">;
+
 export interface RenderHost {
-  page: Page;
+  page: RenderPage;
   stats: CacheStats;
   /**
    * Replace the page with a fresh one. Superdough keeps module state (noise
    * buffers, node pools, reverb buses) that would make a second render in the
    * same page draw different random numbers, so every render starts fresh.
    */
-  fresh(): Promise<Page>;
+  fresh(): Promise<RenderPage>;
   /** Replace a page whose work timed out with a fresh one. */
   recover(): Promise<void>;
   close(): Promise<void>;
@@ -114,9 +139,60 @@ function chromiumPath(): string | undefined {
   return process.env.OMNISYNTH_CHROMIUM || undefined;
 }
 
+const PLAYWRIGHT_BROWSER = "chromium-headless-shell";
+
+function playwrightPackageDir(): string | null {
+  try {
+    return dirname(createRequire(import.meta.url).resolve("playwright-core/package.json"));
+  } catch {
+    return null;
+  }
+}
+
+/** Where Playwright keeps (or would keep) the headless Chromium this CLI launches. */
+export function playwrightChromium(): { version: string | null; revision: string | null; dir: string | null; installed: boolean } {
+  const pkg = playwrightPackageDir();
+  if (!pkg) return { version: null, revision: null, dir: null, installed: false };
+  const version = (JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")) as { version: string }).version;
+  const browsers = (JSON.parse(readFileSync(join(pkg, "browsers.json"), "utf8")) as { browsers: Array<{ name: string; revision: string }> }).browsers;
+  const revision = browsers.find((b) => b.name === PLAYWRIGHT_BROWSER)?.revision ?? null;
+  const env = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  const base = env && env !== "0" ? env : process.platform === "darwin" ? join(homedir(), "Library", "Caches", "ms-playwright") : process.platform === "win32" ? join(process.env.LOCALAPPDATA ?? homedir(), "ms-playwright") : join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "ms-playwright");
+  const dir = revision ? join(env === "0" ? join(pkg, ".local-browsers") : base, `${PLAYWRIGHT_BROWSER.replaceAll("-", "_")}-${revision}`) : null;
+  return { version, revision, dir, installed: Boolean(dir && existsSync(join(dir, "INSTALLATION_COMPLETE"))) };
+}
+
+/** Download Playwright's headless Chromium into the user cache (`omnisynth setup`). */
+export function installPlaywrightChromium(log: (m: string) => void = (m) => process.stderr.write(m + "\n")): void {
+  const pkg = playwrightPackageDir();
+  if (!pkg) throw new Error("playwright-core is not installed next to the CLI; reinstall omnisynth");
+  log(`downloading headless Chromium (~90 MB, one time) into the Playwright cache…`);
+  const r = spawnSync(process.execPath, [join(pkg, "cli.js"), "install", PLAYWRIGHT_BROWSER], { stdio: ["ignore", "inherit", "inherit"] });
+  if (r.status !== 0) throw new Error(`Chromium download failed (exit ${r.status ?? r.signal}); retry with: omnisynth setup`);
+}
+
+/** Open a render host on the best renderer available to this runtime. */
 export async function openRenderHost(opts: HostOptions = {}): Promise<RenderHost> {
+  if (inElectronMain() && !process.env.OMNISYNTH_CHROMIUM) {
+    const { openElectronRenderHost } = await import("./electron-host.ts");
+    return openElectronRenderHost(opts);
+  }
+  return openPlaywrightRenderHost(opts);
+}
+
+export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<RenderHost> {
   const log = opts.log ?? (() => {});
   await ensureRenderPage(log);
+  let chromium: typeof import("playwright-core").chromium;
+  try {
+    ({ chromium } = await import("playwright-core"));
+  } catch {
+    throw new Error("playwright-core is not installed; run `bun install` (source checkout) or reinstall omnisynth");
+  }
+  // First use of an installed CLI: fetch Chromium instead of failing (unless told not to).
+  if (!chromiumPath() && !playwrightChromium().installed && !opts.offline && process.env.OMNISYNTH_NO_BROWSER_DOWNLOAD !== "1") {
+    installPlaywrightChromium();
+  }
   const { server, origin } = await serve();
   let browser: Browser | undefined;
   let chromiumServer: BrowserServer | undefined;
@@ -131,7 +207,7 @@ export async function openRenderHost(opts: HostOptions = {}): Promise<RenderHost
   } catch (error) {
     chromiumServer?.process().kill("SIGKILL");
     server.close();
-    throw new Error(`could not launch headless Chromium (${(error as Error).message.split("\n")[0]}). Install it with: bunx playwright-core install chromium-headless-shell, or set OMNISYNTH_CHROMIUM to a Chrome/Chromium binary.`);
+    throw new Error(`could not launch headless Chromium (${(error as Error).message.split("\n")[0]}). Install it with: omnisynth setup, or set OMNISYNTH_CHROMIUM to a Chrome/Chromium binary.`);
   }
   try {
     const context = await browser.newContext();
@@ -171,13 +247,14 @@ export async function openRenderHost(opts: HostOptions = {}): Promise<RenderHost
       server.closeAllConnections();
       server.close();
     };
+    let current: Page = await openPage();
     const host: RenderHost = {
-      page: await openPage(),
+      page: current,
       stats,
       async fresh() {
         if (used) {
-          const old = host.page;
-          host.page = await openPage();
+          const old = current;
+          host.page = current = await openPage();
           await old.close().catch(() => {});
         }
         used = true;
@@ -185,8 +262,8 @@ export async function openRenderHost(opts: HostOptions = {}): Promise<RenderHost
       },
       async recover() {
         // Abandon a page whose evaluation timed out: it may still be rendering.
-        const old = host.page;
-        host.page = await openPage();
+        const old = current;
+        host.page = current = await openPage();
         used = false;
         await old.close({ runBeforeUnload: false }).catch(() => {});
       },
@@ -202,7 +279,7 @@ export async function openRenderHost(opts: HostOptions = {}): Promise<RenderHost
 }
 
 /** Pull a rendered result out of the page as Float32 channels (chunked base64). */
-export async function fetchChannels(page: Page, id: string, frames: number): Promise<Float32Array[]> {
+export async function fetchChannels(page: RenderPage, id: string, frames: number): Promise<Float32Array[]> {
   const channels: Float32Array[] = [];
   const chunkFrames = 1 << 20;
   for (let c = 0; c < 2; c++) {

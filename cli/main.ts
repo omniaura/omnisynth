@@ -12,7 +12,8 @@ import { encodeWav } from "./wav.ts";
 import { writeFileSync } from "node:fs";
 import { ArgError, bool, bpmToCps, formatHelp, list, num, parseArgs, parseMeter, str, type FlagSpecs } from "./args.ts";
 import { bridgeCall, bridgeGenerate, bridgeState, bridgeStatus, bridgeTools } from "./bridge-client.ts";
-import { openRenderHost } from "./browser.ts";
+import { inElectronMain, installPlaywrightChromium, openRenderHost, playwrightChromium } from "./browser.ts";
+import { doctorReport, formatDoctor } from "./doctor.ts";
 import { compose } from "./compose.ts";
 import { saveMemory } from "./ditto.ts";
 import { checkStrudel, loadInput, renderInput, songLength, validateSong } from "./render.ts";
@@ -128,6 +129,12 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
     summary: "save a track you made to Ditto as a memory (heyditto save)",
     flags: { note: { type: "string", value: "TEXT", description: "what it is / what it is for" }, ...common },
   },
+  doctor: { usage: "omnisynth doctor [--json]", summary: "which runtime and renderer the CLI uses, and whether a render can run", flags: { ...common } },
+  setup: {
+    usage: "omnisynth setup [--force]",
+    summary: "download the headless Chromium renders use (Node/Homebrew installs; the app uses its own)",
+    flags: { force: { type: "boolean", description: "download again even if installed" }, ...common },
+  },
   status: { usage: "omnisynth status [--json]", summary: "is the desktop app running? bridge port, version, current song", flags: { ...common } },
   tools: { usage: "omnisynth tools [--json]", summary: "list the running app's DAW tools (bridge GET /tools)", flags: { ...common } },
   call: {
@@ -148,7 +155,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
   },
 };
 
-const ORDER = ["render", "check", "analyze", "normalize", "sounds", "compose", "remember", "status", "tools", "call", "state", "generate"];
+const ORDER = ["render", "check", "analyze", "normalize", "sounds", "compose", "remember", "doctor", "setup", "status", "tools", "call", "state", "generate"];
 
 function mainHelp(): string {
   return [
@@ -421,6 +428,27 @@ async function run(argv: string[]): Promise<number> {
       const content = `Made with OmniSynth: ${basename(file)} (${facts}).${note ? ` ${note}` : ""}`;
       const saved = await saveMemory(content, { sourceContext: basename(file) });
       out(json, { ok: true, content, ...saved }, () => `saved to Ditto${saved.id ? ` (${saved.id})` : ""}: ${content}`);
+      return 0;
+    }
+    case "doctor": {
+      const r = doctorReport(VERSION);
+      out(json, r, () => formatDoctor(r));
+      return r.ok ? 0 : 1;
+    }
+    case "setup": {
+      if (inElectronMain() || process.env.OMNISYNTH_CHROMIUM) {
+        out(json, { ok: true, downloaded: false }, () => "nothing to set up: this install renders with " + (process.env.OMNISYNTH_CHROMIUM ? "OMNISYNTH_CHROMIUM" : "the OmniSynth app's built-in Chromium"));
+        return 0;
+      }
+      const before = playwrightChromium();
+      if (before.installed && !bool(flags, "force")) {
+        out(json, { ok: true, downloaded: false, path: before.dir }, () => `headless Chromium already installed at ${before.dir}`);
+        return 0;
+      }
+      installPlaywrightChromium(log);
+      const after = playwrightChromium();
+      if (!after.installed) throw new Fail("Chromium download did not complete");
+      out(json, { ok: true, downloaded: true, path: after.dir }, () => `headless Chromium installed at ${after.dir}`);
       return 0;
     }
     case "status": {

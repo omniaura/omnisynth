@@ -24,22 +24,34 @@ failure (render/check errors, silent audio from `analyze`, app not running for
 
 ## Install and run
 
-From a checkout (after `bun install`):
+Three ways to get `omnisynth`, all the same program:
 
-```sh
-bun cli/omnisynth.mjs --help      # Bun
-node cli/omnisynth.mjs --help     # Node >= 22 (TypeScript is type-stripped)
-npm link && omnisynth --help      # put the `omnisynth` bin on PATH
-```
+| Install | Runs on | Renders with |
+|---|---|---|
+| **OmniSynth.app** (menu: *Install 'omnisynth' Command in PATH…*) | the app's own Electron; no Node, Bun or download | the app's built-in Chromium, in a hidden window |
+| **Homebrew**: `brew install omniaura/tap/omnisynth` | Homebrew's Node | Playwright's headless Chromium, downloaded on first render (`omnisynth setup`) |
+| **Checkout** (after `bun install`): `bun cli/omnisynth.mjs` or `node cli/omnisynth.mjs` (Node >= 22 strips the TypeScript) | Bun or Node | Playwright's headless Chromium (`omnisynth setup`) |
 
-The CLI is a development tool that runs from a checkout with dev dependencies
-installed: rendering runs in headless Chromium through Playwright, and
-`playwright-core` and `@strudel/soundfonts` are dev dependencies, so neither is
-added to the packaged desktop app. If Chromium is missing: `bunx playwright-core install
-chromium-headless-shell`, or point `OMNISYNTH_CHROMIUM` at a Chrome/Chromium
-binary. The first command builds the headless render page
-(`cli/render-page/` → `dist-cli/render-page/`) with Vite; later commands reuse it
-until its sources change.
+`omnisynth doctor` prints which runtime and renderer are in use, where the
+render page and sample cache live, and anything missing (`--json` for agents).
+The app's launcher is `OmniSynth.app/Contents/Resources/bin/omnisynth`; the menu
+item symlinks it into `/usr/local/bin` (or `~/.local/bin` when that is not
+writable) and tells you if the directory is not on your PATH. Symlink it
+yourself if you prefer; the launcher follows the link back to the app.
+
+Without the app, rendering needs a headless Chromium: the first render (or
+`omnisynth setup`) downloads Playwright's build (about 90 MB) into
+`~/Library/Caches/ms-playwright`. `--offline` and
+`OMNISYNTH_NO_BROWSER_DOWNLOAD=1` never download it; `OMNISYNTH_CHROMIUM`
+points at any Chrome/Chromium binary instead. In a checkout the first command
+builds the headless render page (`cli/render-page/` → `dist-cli/render-page/`)
+with Vite and rebuilds it when its sources change; installed copies ship it
+prebuilt.
+
+`node scripts/build-cli.mjs` precompiles the CLI to one ESM file plus the
+render page (`dist-cli/pkg`, what the app bundles); `--tarball` also writes
+`release/omnisynth-cli-<version>.tar.gz` (what Homebrew installs, with
+`playwright-core` vendored). See [packaging/homebrew](../packaging/homebrew/README.md).
 
 ## Commands
 
@@ -673,7 +685,9 @@ runs against a local mock of Ditto Router and spends no credits.
 
 ## Limitations
 
-- Rendering needs Playwright's Chromium (or `OMNISYNTH_CHROMIUM`).
+- Rendering needs a Chromium: the app's own (bundled CLI), Playwright's
+  (downloaded on first use or by `omnisynth setup`), or `OMNISYNTH_CHROMIUM`.
+  `check` and `sounds` evaluate in it too; `analyze` and `normalize` do not.
 - Determinism is exact except for the ≤ 1 LSB summation-order residue
   described above.
 - Strudel stems are per orbit. With `--max-polyphony`, voice stealing is

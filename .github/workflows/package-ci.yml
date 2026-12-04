@@ -26,6 +26,8 @@ jobs:
         with:
           node-version: 22.23.4
       - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run test:cli
       - run: bun run test:release
       - run: bun test scripts/conversation.test.ts
       - name: Build unsigned package (no signing credentials)
@@ -34,6 +36,24 @@ jobs:
         run: node scripts/verify-macos.mjs --unsigned
       - name: Verify continuing producer conversation (isolated model fixture)
         run: node scripts/conversation-smoke.mjs .tmp/conversation-qa release/mac-arm64/OmniSynth.app/Contents/MacOS/OmniSynth
+      - name: Bundled CLI renders with no Node or Bun on PATH
+        run: |
+          set -euo pipefail
+          env -i PATH=/usr/bin:/bin HOME="$HOME" release/mac-arm64/OmniSynth.app/Contents/Resources/bin/omnisynth doctor
+          env -i PATH=/usr/bin:/bin HOME="$HOME" release/mac-arm64/OmniSynth.app/Contents/Resources/bin/omnisynth \
+            render cli/examples/dusty-86.strudel --seconds 4 --out "$RUNNER_TEMP/app-cli.wav"
+      - name: Homebrew CLI tarball installs and runs outside the checkout
+        run: |
+          set -euo pipefail
+          node scripts/build-cli.mjs --tarball
+          version="$(node -p 'require("./package.json").version')"
+          mkdir -p "$RUNNER_TEMP/cli"
+          tar -xzf "release/omnisynth-cli-$version.tar.gz" -C "$RUNNER_TEMP/cli"
+          cli="$RUNNER_TEMP/cli/omnisynth-cli-$version/cli/omnisynth.mjs"
+          test "$(node "$cli" --version)" = "$version"
+          node "$cli" setup
+          node "$cli" doctor
+          node "$cli" render cli/examples/fusion-7-8.strudel --seconds 4 --out "$RUNNER_TEMP/brew-cli.wav"
       - name: Stage only conversation evidence for retention
         if: always()
         run: |
@@ -45,6 +65,8 @@ jobs:
           done
       - name: Retain private QA evidence
         if: always()
+        # Organization artifact storage can be full; retention must not fail QA.
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: omnisynth-unsigned-${{ github.run_id }}-${{ github.run_attempt }}

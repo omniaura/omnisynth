@@ -1,9 +1,40 @@
 # Independent OmniSynth macOS releases (SYNTH-31)
 
-This is an Apple silicon pipeline for the Electron product. `main` still has
-the older AuraJam/Tauri prototype; the implementation is stacked above
-OmniSynth PR #4 (`synth-53-knowledge-library`). Do not release the Tauri app
-under this pipeline or merge the existing product stack as a signing shortcut.
+This is an Apple silicon pipeline for the Electron product, which is on `main`.
+
+## Release workflow
+
+`.github/workflows/release.yml` runs on every push to `main` and releases
+`v<package.json version>` once: if that GitHub Release exists, nothing
+happens. Bump `version` in a pull request to cut the next release.
+
+1. **cli** (Ubuntu, no environment): typecheck, CLI and release tests, then
+   `node scripts/build-cli.mjs --tarball`, a smoke test of the unpacked
+   tarball, and `gh release create v<version>` with
+   `omnisynth-cli-<version>.tar.gz` and its `.sha256`. With
+   `HOMEBREW_TAP_GITHUB_TOKEN` it writes `Formula/omnisynth.rb` (rendered by
+   `scripts/homebrew-formula.mjs` from `packaging/homebrew/`) to
+   `omniaura/homebrew-tap` main; without it, it logs a notice and skips.
+2. **app** (macOS, `omnisynth-release` environment, so it waits for the
+   required reviewer): builds the app with the bundled CLI, verifies the
+   DMG/ZIP payload and that `Contents/Resources/bin/omnisynth` renders with no
+   Node on PATH, and uploads the zip, DMG and checksums to the same release.
+   It signs and notarizes **only** when all of `APPLE_CERTIFICATE_BASE64`,
+   `APPLE_CERTIFICATE_PASSWORD`, `APPLE_API_KEY_BASE64`, `APPLE_API_KEY_ID` and
+   `APPLE_API_ISSUER_ID` are present; otherwise it logs a notice and uploads
+   `OmniSynth-<version>-mac-arm64-unsigned.{zip,dmg}`. Only a signed build
+   updates `Casks/omnisynth-app.rb` in the tap.
+
+Secret names follow `omniaura/mac-runner`. They map onto electron-builder as
+`CSC_LINK` ← `APPLE_CERTIFICATE_BASE64` (base64 `.p12`), `CSC_KEY_PASSWORD` ←
+`APPLE_CERTIFICATE_PASSWORD`, `APPLE_API_KEY` ← a temporary `.p8` decoded from
+`APPLE_API_KEY_BASE64`, `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER` ←
+`APPLE_API_ISSUER_ID`. Notarization uses the App Store Connect API key only;
+mac-runner's Apple ID fallback (`APPLE_ID`, `APPLE_ID_PASSWORD`,
+`APPLE_TEAM_ID`) is deliberately not used because `scripts/release-config.mjs`
+rejects ambient Apple ID credentials. Put the Apple secrets on the
+`omnisynth-release` environment and `HOMEBREW_TAP_GITHUB_TOKEN` (contents:
+write on `omniaura/homebrew-tap`) on the repository.
 
 Ditto's current reference is `ditto-assistant/ditto-app`, not the retired
 desktop repository. Its Desktop Release run
@@ -88,34 +119,32 @@ Existing Ditto Actions secrets cannot be read back or reused automatically.
    Keychain Access themselves. Do not mint another certificate or export its
    private key automatically. Store any export outside the checkout with
    owner-only permissions. Do not paste keys/passwords into chat, logs or PRs.
-3. Configure these **environment** secrets: `MAC_CSC_LINK` (base64 `.p12`),
-   `MAC_CSC_KEY_PASSWORD`, `APPLE_API_KEY_P8` (original `.p8` text),
-   `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`. The two identifiers must belong to
-   that key. GitHub's environment secret forms are suitable. For an explicitly
-   authorized CLI upload, use stdin/files, for example:
+3. Configure these **environment** secrets (the same names as
+   `omniaura/mac-runner`): `APPLE_CERTIFICATE_BASE64` (base64 `.p12`),
+   `APPLE_CERTIFICATE_PASSWORD`, `APPLE_API_KEY_BASE64` (base64 `.p8`),
+   `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID`. The two identifiers must belong
+   to that key. GitHub's environment secret forms are suitable. For an
+   explicitly authorized CLI upload, use stdin/files, for example:
 
    ```sh
-   base64 < /owner/private/DeveloperID.p12 | gh secret set MAC_CSC_LINK --repo omniaura/omnisynth --env omnisynth-release
-   gh secret set MAC_CSC_KEY_PASSWORD --repo omniaura/omnisynth --env omnisynth-release
-   gh secret set APPLE_API_KEY_P8 --repo omniaura/omnisynth --env omnisynth-release < /owner/private/AuthKey_KEYID.p8
+   base64 < /owner/private/DeveloperID.p12 | gh secret set APPLE_CERTIFICATE_BASE64 --repo omniaura/omnisynth --env omnisynth-release
+   gh secret set APPLE_CERTIFICATE_PASSWORD --repo omniaura/omnisynth --env omnisynth-release
+   base64 < /owner/private/AuthKey_KEYID.p8 | gh secret set APPLE_API_KEY_BASE64 --repo omniaura/omnisynth --env omnisynth-release
    gh secret set APPLE_API_KEY_ID --repo omniaura/omnisynth --env omnisynth-release
-   gh secret set APPLE_API_ISSUER --repo omniaura/omnisynth --env omnisynth-release
+   gh secret set APPLE_API_ISSUER_ID --repo omniaura/omnisynth --env omnisynth-release
+   gh secret set HOMEBREW_TAP_GITHUB_TOKEN --repo omniaura/omnisynth
    gh secret list --repo omniaura/omnisynth --env omnisynth-release
    ```
 
    Commands without stdin prompt privately. Secret names/listing prove only
    configuration presence. A successful signed run is required to prove values.
-4. Once the workflow exists on the default branch and the exact reviewed ref
-   is approved, dispatch **OmniSynth Desktop Release** on that ref with
-   `create_draft=false`. It retains private Actions artifacts for 14 days and
-   removes its temporary `.p8` even on failure. Review signature/notary logs,
-   provenance, screenshot and checksums before accepting a candidate.
-5. For a reviewable GitHub draft, dispatch with `create_draft=true`. After the
-   signed job succeeds, a separate job with `contents: write` downloads only
-   that run's artifact, validates provenance/checksums and creates a draft
-   prerelease in this repository at the built SHA. A draft remains private
-   even if the repository later becomes public. The workflow never publishes
-   a draft, makes a repository public, or activates an updater.
+4. The next release (a `version` bump merged to `main`) then signs and
+   notarizes in the **app** job after the environment reviewer approves it,
+   and removes the temporary `.p8` even on failure. Review the signature and
+   notary logs before announcing the cask. The workflow never activates an
+   updater.
+5. To sign an already published version, delete nothing: bump the patch
+   version instead, so every release keeps one immutable set of assets.
 
 If human keychain/passkey access is needed, the owner completes that prompt.
 Do not lower keychain protections or move signing credentials to another host

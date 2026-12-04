@@ -44,12 +44,17 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 `omnisynth` renders Strudel code and OmniSynth songs to WAV headlessly, checks
 and analyzes them, lists every callable sound, composes tracks with the
 Producer on Ditto Router credits (with your Ditto memories as taste), and
-drives the running app through its bridge:
+drives the running app through its bridge. The desktop app ships it (menu:
+*Install 'omnisynth' Command in PATH…*), or install just the CLI:
 
 ```sh
-bun cli/omnisynth.mjs render cli/recipes/fusion-7-8.strudel --out fusion.wav --cycles 16 --normalize -14
-bun cli/omnisynth.mjs compose "dusty boom bap, 86 bpm" --out beat.strudel --render beat.wav --taste
+brew install omniaura/tap/omnisynth
+omnisynth doctor
+omnisynth render cli/examples/fusion-7-8.strudel --out fusion.wav --cycles 16 --normalize -14
+omnisynth compose "dusty boom bap, 86 bpm" --out beat.strudel --render beat.wav --taste
 ```
+
+From a checkout, `bun cli/omnisynth.mjs …` runs the same commands.
 
 Full agent-facing reference and a Strudel cookbook: [docs/CLI.md](docs/CLI.md).
 

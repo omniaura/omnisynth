@@ -330,7 +330,16 @@ export function parseSteps(input: unknown): Step[] {
       if (o.hit !== undefined && typeof o.hit !== "boolean") throw new Error("step hit must be a boolean");
       if (o.rest !== undefined && typeof o.rest !== "boolean") throw new Error("step rest must be a boolean");
       if (o.note === undefined && o.hit !== true && o.rest !== true) throw new Error('each step needs a "note", "hit": true or "rest": true');
-        if (o.cond !== undefined && (typeof o.cond !== "string" || !/^\s*!?\d+:\d+\s*$/.test(o.cond))) throw new Error('step cond must look like "n:of" or "!n:of", e.g. "1:4"');
+      if (o.cond !== undefined) {
+        if (typeof o.cond !== "string") throw new Error('step cond must look like "n:of" or "!n:of", e.g. "1:4"');
+        const match = /^\s*!?(\d+):(\d+)\s*$/.exec(o.cond);
+        if (!match) throw new Error('step cond must look like "n:of" or "!n:of", e.g. "1:4"');
+        const n = Number(match[1]);
+        const of = Number(match[2]);
+        if (!Number.isSafeInteger(n) || !Number.isSafeInteger(of) || n < 1 || of < 1 || n > of) {
+          throw new Error(`step cond "${o.cond}" is out of range: n must be 1..of with of > 0`);
+        }
+      }
       return o as Step;
     }
     if (typeof s === "object") throw new Error("a step must be an object, a note string, or a rest");

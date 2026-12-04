@@ -67,7 +67,7 @@ export default function App() {
     onCleanup(uninstallBridge);
     document.addEventListener("keydown", onKeyDown);
     document.addEventListener("pointermove", onPointerMove);
-    void refreshProviders();
+    void refreshProviders().catch((error) => store.showToast(error instanceof Error ? error.message : String(error)));
     // Resume the audio context on first interaction so Play is instant.
     const resume = () => void engine.init();
     window.addEventListener("pointerdown", resume, { once: true });
@@ -108,7 +108,7 @@ export default function App() {
                     </button>
                   </div>
                   <div class="visuals-editor">
-                    <CodeEditor label="hydra" code={store.visuals} onCodeChange={setDraft} onEvaluate={() => store.setVisuals(draft())} />
+                    <CodeEditor label="hydra" code={draft} onCodeChange={setDraft} onEvaluate={() => store.setVisuals(draft())} />
                   </div>
                 </section>
               </Show>

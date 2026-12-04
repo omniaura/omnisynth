@@ -101,7 +101,7 @@ export default function Composer() {
       // Desktop: the main process reads dropped files (50 MB cap, type sniffing).
       let added: Attachment[] = b ? await b.files.readDropped(list) : [];
       if (!b || added.length === 0) added = (await Promise.all(list.map(fileToAttachment))).filter((a): a is Attachment => a !== null);
-      if (added.length < list.length) store.showToast("Some files were skipped (images, audio and text only)");
+      if (added.length < list.length) store.showToast("Some files were skipped (unsupported type, over the 50MB limit, or unreadable)");
       store.setAttachments([...store.attachments(), ...added]);
     } catch (err) {
       store.showToast(`Could not attach files: ${String(err)}`);

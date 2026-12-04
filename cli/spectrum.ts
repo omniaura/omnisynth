@@ -43,8 +43,12 @@ export function formatHz(hz: number): string {
 }
 
 export function formatTime(sec: number): string {
-  const m = Math.floor(sec / 60);
-  const s = sec - m * 60;
+  let m = Math.floor(sec / 60);
+  let s = Math.round((sec - m * 60) * 10) / 10;
+  if (s >= 60) {
+    m += 1;
+    s = 0;
+  }
   return `${m}:${s < 10 ? "0" : ""}${s.toFixed(1)}`;
 }
 
@@ -423,7 +427,7 @@ export function tilt(levels: number[]): Tilt {
   const excl = (lo: number, hi: number) => {
     const rest = fit.filter((p) => THIRD_OCTAVES[p.i] < lo || THIRD_OCTAVES[p.i] > hi);
     const o = rest.reduce((s, p) => s + levels[p.i] - REFERENCE_TILT * x[p.i], 0) / Math.max(1, rest.length);
-    const sel = fit.filter((p) => THIRD_OCTAVES[p.i] >= lo && THIRD_OCTAVES[p.i] <= hi);
+    const sel = THIRD_OCTAVES.map((c, i) => ({ c, i })).filter(({ c, i }) => c >= lo && c <= hi && levels[i] > -150);
     return sel.length ? sel.reduce((s, p) => s + (levels[p.i] - (o + REFERENCE_TILT * x[p.i])), 0) / sel.length : 0;
   };
   return { slopeDbPerOct: round(slope, 2), mudDb: round(excl(200, 500), 1), harshDb: round(excl(2000, 5000), 1), lowDb: round(resid(25, 100), 1), airDb: round(excl(6300, 16000), 1) };

@@ -103,16 +103,17 @@ export function describePcm(channels: Float32Array[], sampleRate: number, file =
       const col = sp.columns![f];
       // Flatness 2–10 kHz (noise) and peakiness 250 Hz–2 kHz / 2–5 kHz (tonal content).
       const fl = (lo: number, hi: number) => {
-        const k0 = Math.round(lo / sp.binHz);
-        const k1 = Math.round(hi / sp.binHz);
-        let e = 0;
-        let lg = 0;
-        for (let k = k0; k < k1; k++) {
-          const p = col[k] + 1e-14;
-          e += p;
-          lg += Math.log(p);
-        }
-        return { flat: Math.exp(lg / (k1 - k0)) / (e / (k1 - k0)), e };
+          const k0 = Math.min(col.length, Math.round(lo / sp.binHz));
+          const k1 = Math.min(col.length, Math.round(hi / sp.binHz));
+          if (k1 <= k0) return { flat: 0, e: 0 };
+          let e = 0;
+          let lg = 0;
+          for (let k = k0; k < k1; k++) {
+            const p = col[k] + 1e-14;
+            e += p;
+            lg += Math.log(p);
+          }
+          return { flat: Math.exp(lg / (k1 - k0)) / (e / (k1 - k0)), e };
       };
       const hiF = fl(2000, 10000);
       flatNum += hiF.flat * hiF.e;

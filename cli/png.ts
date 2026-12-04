@@ -163,7 +163,7 @@ function drawSpectrogram(cv: Canvas, x0: number, top: number, w: number, h: numb
       if (db > max) max = db;
     }
   }
-  for (let r = 0; r < h; r++) for (let x = 0; x < w; x++) cv.set(x0 + x, top + r, colormap((img[r * w + x] - (max - dbRange)) / dbRange));
+  for (let r = 0; r < h; r++) for (let x = 0; x < w; x++) cv.set(x0 + x, top + r, colormap(max > -200 ? (img[r * w + x] - (max - dbRange)) / dbRange : 0));
   // Band boundaries and labels.
   for (const b of BANDS.slice(1)) cv.hline(x0, x0 + w - 1, yOf(b.lo, top, h), [120, 200, 255], 6);
   for (const b of BANDS) {

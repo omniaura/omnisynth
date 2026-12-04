@@ -477,7 +477,9 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       return list.map((p) => `${p.path}=${p.value} [${p.min}..${p.max}]`).join("\n");
     }
     case "set_param": {
-      const v = engine.setParam(String(args.path), argNum(args, "value") ?? 0, argNum(args, "ramp_seconds") ?? 0.02);
+        const value = argNum(args, "value");
+        if (value === undefined) return "Error: numeric value required";
+        const v = engine.setParam(String(args.path), value, argNum(args, "ramp_seconds") ?? 0.02);
       return `${args.path} = ${Math.round(v * 1000) / 1000}.`;
     }
     case "automate_param": {

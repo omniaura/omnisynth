@@ -79,6 +79,11 @@ export default function Transport(props: { onToggleView: () => void }) {
             const [b, u] = e.currentTarget.value.split("/").map(Number);
             engine.setTimeSignature(b, u);
           }}>
+            {!['4/4', '3/4', '6/8', '7/8', '5/4'].includes(`${song.timeSignature[0]}/${song.timeSignature[1]}`) && (
+              <option value={`${song.timeSignature[0]}/${song.timeSignature[1]}`}>
+                {`${song.timeSignature[0]}/${song.timeSignature[1]}`}
+              </option>
+            )}
             {["4/4", "3/4", "6/8", "7/8", "5/4"].map((s) => (
               <option value={s}>{s}</option>
             ))}

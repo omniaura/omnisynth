@@ -34,7 +34,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   const { server, origin } = await serve(initScript(opts.seed ?? 0));
   const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
   // In-memory partition: nothing is written to the app's profile.
-  const ses: Session = session.fromPartition(`omnisynth-cli-render-${process.pid}`);
+  const ses: Session = session.fromPartition(`omnisynth-cli-render-${process.pid}-${new URL(origin).port}`);
   const handler = async (request: Request): Promise<Response> => {
     const url = request.url;
     if (url.startsWith(origin)) return net.fetch(request, { bypassCustomProtocolHandlers: true });

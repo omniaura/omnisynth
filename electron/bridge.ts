@@ -188,7 +188,15 @@ export class Bridge {
         return json(res, r.ok ? 200 : 500, { ok: r.ok, ...(typeof r.result === "object" && r.result ? (r.result as object) : {}), error: r.error });
       }
       if (url.pathname === "/mcp" && req.method === "POST") {
-        const rpc = (await readJson(req)) as { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
+        let rpc: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
+        try {
+          rpc = (await readJson(req)) as { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
+        } catch (err) {
+          if (err instanceof Error && err.message.startsWith("invalid JSON body:")) {
+            return json(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } });
+          }
+          throw err;
+        }
         if (!Object.prototype.hasOwnProperty.call(rpc, "id") && typeof rpc.method === "string" && rpc.method.startsWith("notifications/")) {
           res.statusCode = 202;
           res.end();

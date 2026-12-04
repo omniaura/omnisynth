@@ -15,7 +15,17 @@ try {
   const errors = [];
   page.on("pageerror", (value) => errors.push(value.message));
   await page.getByTestId("app").waitFor();
-  const info = JSON.parse(readFileSync(join(profile, "bridge.json"), "utf8"));
+  let info;
+  for (let i = 0; i < 100; i++) {
+    try {
+      info = JSON.parse(readFileSync(join(profile, "bridge.json"), "utf8"));
+      break;
+    } catch (error) {
+      if (i === 99) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  assert.ok(info, "bridge.json never appeared");
   const headers = { Authorization: `Bearer ${info.token}`, "Content-Type": "application/json" };
   const base = `http://127.0.0.1:${info.port}`;
   const tool = async (name, args = {}) => {

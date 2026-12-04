@@ -57,7 +57,7 @@ export function density(steps: Step[]): number {
 export function syncopation(steps: Step[]): number {
   const hits = steps.map((s, i) => (!s.rest ? i : -1)).filter((i) => i >= 0);
   if (!hits.length) return 0;
-  return hits.filter((i) => i % 4 !== 0).length / hits.length;
+  return hits.filter((i) => i % 4 === 1 || i % 4 === 3).length / hits.length;
 }
 
 export function similarity(a: Step[], b: Step[]): number {
@@ -169,7 +169,7 @@ export function applyOp(steps: Step[], op: EvolveOp, ctx: EvolveContext): Step[]
     case "markov": {
       const chain = new MarkovChain(op.order ?? 2);
       chain.train(steps);
-      const len = op.length ?? steps.length;
+      const len = Math.max(1, Math.floor(Number.isFinite(op.length) ? op.length! : steps.length));
       const generated = chain.generate(steps, len, op.temperature ?? 1);
       return generated.length < len ? steps : generated.map((s, i) => (steps[i]?.lock ? steps[i] : s));
     }

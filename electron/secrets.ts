@@ -60,6 +60,10 @@ function save(map: SecretMap): void {
 }
 
 export function getSecret(key: string): string | undefined {
+  if (!safeStorage.isEncryptionAvailable()) {
+    const value = readRaw()?.[key];
+    return typeof value === "string" && value.startsWith("raw:") ? value.slice(4) : undefined;
+  }
   return load()[key];
 }
 

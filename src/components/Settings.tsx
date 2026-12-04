@@ -17,11 +17,25 @@ const STAGE_HELP: Record<"perceive" | "orchestrate", string> = {
 
 function DittoCard() {
   const b = bridge();
-  const [status, { refetch }] = createResource<DittoStatus | undefined>(async () => b?.ditto.status());
+  const [status, { refetch }] = createResource<DittoStatus | undefined>(async () => {
+    try {
+      return await b?.ditto.status();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+      return undefined;
+    }
+  });
   const [credits, { refetch: refetchCredits }] = createResource(status, async (s) => {
-    const c = s?.loggedIn ? (await b?.ditto.credits()) ?? null : null;
-    store.setCredits(c);
-    return c;
+    if (!s?.loggedIn) return null;
+    try {
+      const c = (await b?.ditto.credits()) ?? null;
+      store.setCredits(c);
+      return c;
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+      return null;
+    }
+  });
   });
   const sourceLabel = () => {
     switch (status()?.source) {

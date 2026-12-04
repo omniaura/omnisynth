@@ -201,7 +201,7 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
     const text = await res.text();
     if (res.status === 429 || res.status >= 500) {
       lastError = new Error(`Ditto Router HTTP ${res.status}: ${redact(text.slice(0, 300), cred.apiKey)}`);
-      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      await new Promise<void>((resolve, reject) => { let timer: ReturnType<typeof setTimeout> | undefined; const cleanup = () => signal?.removeEventListener("abort", abort); const abort = () => { if (timer !== undefined) clearTimeout(timer); cleanup(); reject(signal?.reason ?? new Error("Aborted")); }; timer = setTimeout(() => { cleanup(); resolve(); }, 1500 * (attempt + 1)); if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true }); });
       continue;
     }
     if (res.status === 401 && cred.endpoint) {

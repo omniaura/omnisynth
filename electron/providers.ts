@@ -108,6 +108,15 @@ function claudeCodeProvider(): ProviderInfo {
     };
   }
   const url = baseUrl.replace(/\/+$/, "");
+  if (new URL(url).hostname === "api.anthropic.com") {
+    return {
+      id: "claude-code",
+      label: "Claude Code",
+      baseUrl: "",
+      authenticated: false,
+      note: "ANTHROPIC_BASE_URL points to Anthropic's native API, not an OpenAI-compatible gateway",
+    };
+  }
   return {
     id: "claude-code",
     label: "Claude Code's gateway",

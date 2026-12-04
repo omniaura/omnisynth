@@ -164,7 +164,7 @@ export function estimateTempo(channels: Float32Array[], sampleRate: number): Tem
     const hi = Math.min(maxLag, l + 2);
     let best = 0;
     for (let k = lo; k <= hi; k++) best = Math.max(best, acf[k]);
-    return best * (1 - 0.1 * t);
+    return best;
   };
   const scores: Array<{ bpm: number; score: number }> = [];
   for (let bpm = 55; bpm <= 200; bpm += 0.5) {
@@ -186,7 +186,7 @@ export function estimateTempo(channels: Float32Array[], sampleRate: number): Tem
       for (const k of [l - 1, l + 1]) if (k >= 1 && k < maxLag && acf[k] > acf[l]) l = k;
       const [a, b, c] = [acf[l - 1], acf[l], acf[l + 1]];
       const denom = a - 2 * b + c;
-      const shift = denom < 0 ? Math.max(-0.5, Math.min(0.5, (0.5 * (a - c)) / denom)) : 0;
+      const shift = l > 1 && denom < 0 ? Math.max(-0.5, Math.min(0.5, (0.5 * (a - c)) / denom)) : 0;
       const refined = (60 * fps * beats) / (l + shift);
       return Math.abs(refined - bpm) / bpm < 0.03 ? refined : bpm;
     }

@@ -185,7 +185,9 @@ export const Mutators = {
     return rotation ? Mutators.rotate(pattern, rotation) : pattern;
   },
 
-  densityMorph(steps: Step[], targetDensity: number, fill: Step = { hit: true, duration: "16n" }): Step[] {
+  densityMorph(steps: Step[], targetDensity: number, fill?: Step): Step[] {
+    const inferredNote = steps.find((s) => !s.rest && s.note)?.note;
+    const defaultFill: Step = fill ?? (inferredNote ? { note: inferredNote, duration: "16n" } : { hit: true, duration: "16n" });
     const result = steps.map((s) => ({ ...s }));
     if (result.length === 0) return result;
     const active = result.filter((s) => !s.rest).length;
@@ -195,7 +197,7 @@ export const Mutators = {
       const restIdx = result.map((s, i) => (s.rest && !s.lock ? i : -1)).filter((i) => i >= 0);
       for (let i = 0; i < Math.min(toAdd, restIdx.length); i++) {
         const idx = restIdx.splice(Math.floor(Math.random() * restIdx.length), 1)[0];
-        result[idx] = { ...fill, velocity: 0.6 + Math.random() * 0.3 };
+        result[idx] = { ...defaultFill, velocity: 0.6 + Math.random() * 0.3 };
       }
     } else if (targetDensity < current) {
       const toRemove = Math.round((current - targetDensity) * result.length);
@@ -230,7 +232,7 @@ export const Mutators = {
         const upper = Math.max(1, Math.min(4, Math.floor(maxRatchet)));
         return { ...s, ratchet: upper < 2 ? 1 : 2 + Math.floor(Math.random() * (upper - 1)) };
       }
-      return { ...s, ratchet: undefined };
+      return { ...s };
     });
   },
 

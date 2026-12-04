@@ -367,6 +367,7 @@ export function parseModSource(input: unknown): ModSource {
         if (!Number.isFinite(seconds) || seconds <= 0) throw new Error(`source "${raw.type}" requires a valid positive rate`);
       }
       if (raw.type === "steps" && (!Array.isArray(raw.values) || !raw.values.every((value) => typeof value === "number"))) throw new Error('source "steps" requires numeric values');
+      if (raw.type === "lfo" && raw.shape !== undefined && (typeof raw.shape !== "string" || !["sine", "triangle", "sawtooth", "square", "random", "sh"].includes(raw.shape))) throw new Error('source "lfo" has an invalid shape');
       break;
     }
     case "follower":

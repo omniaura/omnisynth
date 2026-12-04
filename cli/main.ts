@@ -501,7 +501,7 @@ async function run(argv: string[]): Promise<number> {
 }
 
 export async function main(argv = process.argv.slice(2)): Promise<number> {
-  const json = argv.includes("--json");
+  const json = argv.slice(0, argv.indexOf("--") === -1 ? argv.length : argv.indexOf("--")).reduce((enabled, arg) => arg === "--json" ? true : arg === "--no-json" ? false : /^--json=(true|1|yes)$/i.test(arg) ? true : /^--json=(false|0|no)$/i.test(arg) ? false : enabled, false);
   try {
     return await run(argv);
   } catch (error) {

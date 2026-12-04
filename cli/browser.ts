@@ -51,9 +51,8 @@ export function ensureRenderPage(log: (m: string) => void = () => {}): Promise<v
     const { build } = await import("vite");
     await build({ configFile: join(ROOT, "vite.cli-render.config.ts"), root: PAGE_SRC, logLevel: "error" });
   })());
-  return attempt.catch((error) => {
-    building = null;
-    throw error;
+  return attempt.finally(() => {
+    if (building === attempt) building = null;
   });
 }
 

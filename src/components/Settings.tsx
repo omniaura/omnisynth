@@ -273,7 +273,11 @@ function StagePicker(props: { stage: "perceive" | "orchestrate" }) {
           list={`models-${props.stage}`}
           placeholder={authenticated().find((p) => p.id === providerId())?.defaultModel || (providerId() === "ditto" ? "endpoint's model" : props.stage === "orchestrate" ? "typesafe/jev-router" : "google/gemini-3.5-flash-lite")}
           value={store.settings[modelKey]}
-          onChange={(e) => store.updateSettings({ [modelKey]: e.currentTarget.value.trim() })}
+          onChange={(e) => {
+            const model = e.currentTarget.value.trim();
+            // An explicit model choice must survive the auto-provider refresh, which clears models.
+            store.updateSettings(model ? { [modelKey]: model, autoProvider: false } : { [modelKey]: model });
+          }}
           data-testid={`${props.stage}-model`}
         />
         <datalist id={`models-${props.stage}`}>

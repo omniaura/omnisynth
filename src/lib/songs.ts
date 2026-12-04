@@ -94,9 +94,10 @@ export function deleteSong(key: string): void {
 export async function exportSongFile(): Promise<void> {
   const file = exportProject(store.songName());
   const json = JSON.stringify(file, null, 2);
+  const fileName = `${(store.songName() || "song").replace(/[\\/:]/g, "-")}.omnisynth.json`;
   const b = bridge();
   if (b) {
-    const path = await b.files.saveJson(`${store.songName() || "song"}.omnisynth.json`, json);
+    const path = await b.files.saveJson(fileName, json);
     if (path) store.showToast(`Exported to ${path}`);
     return;
   }
@@ -104,21 +105,28 @@ export async function exportSongFile(): Promise<void> {
   const a = document.createElement("a");
   const url = URL.createObjectURL(blob);
   a.href = url;
-  a.download = `${store.songName() || "song"}.omnisynth.json`;
+  a.download = fileName;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
 export async function importSongFile(): Promise<void> {
   const b = bridge();
-  if (!b) return;
-  const json = await b.files.openJson();
-  if (!json) return;
-  const file = JSON.parse(json) as ProjectFile;
-  await importProject(file);
-  if (file.visuals) store.setVisuals(file.visuals);
-  store.setSongName(file.name ?? "Imported");
-  store.showToast(`Imported "${file.name ?? "song"}"`);
+  if (!b) {
+    store.showToast("Song import is only available in the desktop app");
+    return;
+  }
+  try {
+    const json = await b.files.openJson();
+    if (!json) return;
+    const file = JSON.parse(json) as ProjectFile;
+    await importProject(file);
+    if (file.visuals) store.setVisuals(file.visuals);
+    store.setSongName(file.name ?? "Imported");
+    store.showToast(`Imported "${file.name ?? "song"}"`);
+  } catch (err) {
+    store.showToast(`Could not import song file: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 export const toolContext: ToolContext = {

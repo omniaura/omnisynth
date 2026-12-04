@@ -20,7 +20,17 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
   let canvasRef: HTMLCanvasElement | undefined;
   let hydra: Hydra | null = null;
   let raf = 0;
-  const audio = { fft: [0, 0, 0, 0], level: 0 };
+  // Standard Hydra sketches call a.setBins()/a.setSmooth()/a.show(); our bands are fixed, so these are no-ops.
+  const audio = {
+    fft: [0, 0, 0, 0],
+    level: 0,
+    setBins: (_n: number) => {},
+    setSmooth: (_s: number) => {},
+    setCutoff: (_c: number) => {},
+    setScale: (_s: number) => {},
+    show: () => {},
+    hide: () => {},
+  };
   const bins = new Uint8Array(256);
 
   function tickAudio(): void {

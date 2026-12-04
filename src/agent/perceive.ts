@@ -76,8 +76,9 @@ async function attachmentParts(attachments: Attachment[], sendAudio: boolean): P
         textNotes.push(`Audio "${a.name}" attached (could not decode locally: ${(err as Error).message}).`);
       }
       if (sendAudio) {
-        const format = a.mime.includes("wav") ? "wav" : "mp3";
-        parts.push({ type: "input_audio", input_audio: { data: a.data, format } });
+        // input_audio only accepts wav and mp3; other containers keep the local analysis note only.
+        const format = a.mime.includes("wav") ? "wav" : a.mime.includes("mpeg") || a.mime.includes("mp3") ? "mp3" : undefined;
+        if (format) parts.push({ type: "input_audio", input_audio: { data: a.data, format } });
       }
     } else textNotes.push(`--- ${a.name} ---\n${a.data.slice(0, 6000)}`);
   }
@@ -100,7 +101,11 @@ export async function perceive(opts: { provider: ProviderId; model: string; prom
   // gateways; strict json_schema modes have returned partial objects.
   messages[0].content += `\n\nJSON schema (every key is required, fill all of them):\n${JSON.stringify(BRIEF_SCHEMA)}`;
   const ask = async () => {
-    const res = await chat({ provider: opts.provider, model: opts.model, messages, requestId });
+    if (opts.signal?.cancelled) throw new Error("cancelled");
+    const res = await chat({ provider: opts.provider, model: opts.model, messages, requestId }).catch((err: unknown) => {
+      if (opts.signal?.cancelled) throw new Error("cancelled");
+      throw err;
+    });
     return typeof res.message.content === "string" ? res.message.content : (res.message.content ?? []).map((c) => (c.type === "text" ? c.text : "")).join("");
   };
   let raw = await ask();

@@ -6,6 +6,9 @@ import { execFileSync } from "node:child_process";
 // Package the actual checkout and installed production closure. Never sweep a
 // workspace, home directory, local profile or environment file into an archive.
 export function prepareSource(destination, root = process.cwd()) {
+  // Canonicalize so a checkout reached through a symlinked path (e.g. /tmp on
+  // macOS) is not rejected wholesale by the no-symlink filter below.
+  root = realpathSync(root);
   const source = join(destination, "source");
   mkdirSync(source, { recursive: true });
   const entries = ["src", "electron", "shared", "strudel", "vite.strudel.config.ts", "docs", "scripts", "build", "assets", "public", ".github",

@@ -94,7 +94,10 @@ export async function orchestrate(opts: {
     const requestId = newRequestId();
     handle.requestId = requestId;
     // Patch ids created mid-run must appear in the instrument enum for the next call.
-    const res = await chat({ provider: opts.provider, model: opts.model, messages, tools: availableTools(), tool_choice: "auto", requestId, max_tokens: 16000 });
+    const res = await chat({ provider: opts.provider, model: opts.model, messages, tools: availableTools(), tool_choice: "auto", requestId, max_tokens: 16000 }).catch((err: unknown) => {
+      if (handle.cancelled) throw new Error("cancelled");
+      throw err;
+    });
     const msg = res.message;
     messages.push({ role: "assistant", content: msg.content ?? null, tool_calls: msg.tool_calls });
     checkpoint();
@@ -117,6 +120,9 @@ export async function orchestrate(opts: {
     }
     noToolTurns = 0;
 
+    // A `done` only ends the run when it and every earlier call in the batch succeeded;
+    // otherwise the model sees the errors on its next turn and can repair them.
+    let batchFailed = false;
     for (const call of calls) {
       if (handle.cancelled) throw new Error("cancelled");
       const name = call.function.name;
@@ -127,6 +133,7 @@ export async function orchestrate(opts: {
         onEvent({ type: "tool_result", text: result, tool: name, ok: false });
         messages.push({ role: "tool", tool_call_id: call.id, name, content: result });
         checkpoint();
+        batchFailed = true;
         continue;
       }
       const args = parseArgs(call);
@@ -143,7 +150,8 @@ export async function orchestrate(opts: {
       onEvent({ type: "tool_result", text: result.length > 400 ? `${result.slice(0, 400)}…` : result, tool: name, ok });
       messages.push({ role: "tool", tool_call_id: call.id, name, content: result });
       checkpoint();
-      if (name === "done") {
+      if (!ok) batchFailed = true;
+      if (name === "done" && !batchFailed) {
         onEvent({ type: "done", text: result });
         return result;
       }

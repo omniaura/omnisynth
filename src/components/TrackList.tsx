@@ -88,20 +88,31 @@ function StepStrip(props: { track: TrackState; onToggle: (i: number) => void }) 
   }
 
   // Redraw when the pattern changes; the playhead is a separate element so it never triggers a redraw.
+  // reconcile() updates steps in place, so track every field draw() reads, not just the array.
   createEffect(() => {
-    void props.track.pattern.notes;
-    void props.track.pattern.notes.length;
+    const notes = props.track.pattern.notes;
+    for (let i = 0; i < notes.length; i++) {
+      const s = notes[i];
+      void s.rest;
+      void s.velocity;
+      void s.ratchet;
+      void s.prob;
+      void s.lock;
+    }
     queueMicrotask(draw);
   });
-  createEffect(() => {
-    const i = current();
+  function placePlayhead(i: number): void {
     if (!playhead || !canvas) return;
     const n = props.track.pattern.notes.length || 1;
     playhead.style.transform = `translateX(${(i / n) * canvas.clientWidth}px)`;
     playhead.style.width = `${Math.max(2, canvas.clientWidth / n)}px`;
-  });
+  }
+  createEffect(() => placePlayhead(current()));
   onMount(() => {
-    const ro = new ResizeObserver(() => draw());
+    const ro = new ResizeObserver(() => {
+      draw();
+      placePlayhead(current());
+    });
     if (canvas) ro.observe(canvas);
     onCleanup(() => ro.disconnect());
   });

@@ -886,7 +886,14 @@ export class AudioEngine {
     if (needsRebuild) {
       this.rebuildTrack(config);
       const rebuilt = this.tracks.get(id)!;
-      if (updates.notes) rebuilt.seed = updates.notes.map((s) => ({ ...s }));
+      if (updates.notes) {
+        rebuilt.seed = updates.notes.map((s) => ({ ...s }));
+        const section = this.getCurrentSection();
+        if (section) section.trackPatterns[id] = updates.notes;
+      }
+      // addTrack starts from the base pattern; restore the playing section's pattern.
+      this.applySectionPatterns();
+      this.emitChange();
       return this.trackState(rebuilt);
     }
     track.config = config;
@@ -1203,6 +1210,11 @@ export class AudioEngine {
   }
 
   async importSong(song: SongFile): Promise<void> {
+    // Parse every track before tearing anything down so a malformed file leaves the current song intact.
+    const tracks = (song.tracks ?? []).map((t) => {
+      const { muted, rules, seed, ...config } = t;
+      return { muted, rules, seed, config: { ...config, pattern: { subdivision: config.pattern?.subdivision ?? "16n", notes: parseSteps(config.pattern?.notes ?? []) } } };
+    });
     await this.init();
     this.stop();
     this.mods.clear();
@@ -1221,9 +1233,8 @@ export class AudioEngine {
       const { id, ...rest } = patch;
       INSTRUMENT_PRESETS[id] = { ...rest, custom: true };
     }
-    for (const t of song.tracks ?? []) {
-      const { muted, rules, seed, ...config } = t;
-      this.addTrack({ ...config, pattern: { subdivision: config.pattern.subdivision ?? "16n", notes: parseSteps(config.pattern.notes) } });
+    for (const { muted, rules, seed, config } of tracks) {
+      this.addTrack(config);
       const track = this.tracks.get(config.id)!;
       if (muted) track.muted = true;
       if (rules) {

@@ -1,0 +1,6 @@
+// Sidechain-style ducking: the kick on orbit 1 ducks the pad on orbit 2 (superdough duckorbit).
+setcpm(124/4)
+stack(
+  s("sbd*4").duckorbit(2).duckattack(0.2).duckdepth(0.9).gain(0.8),
+  chord("<Cm9 Ab^7>").voicing().s("sawtooth").lpf(1800).attack(0.05).release(0.3).gain(0.25).orbit(2)
+)

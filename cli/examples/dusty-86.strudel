@@ -1,0 +1,33 @@
+// Dusty boom bap / trip hop at 86 bpm: MPC60 drums with swing, a slowed break,
+// lofi Rhodes, upright bass, Salamander piano motif, vinyl crackle.
+// @samples tidal-drum-machines,dirt,piano
+setcpm(86/4)
+
+const kick  = s("bd ~ ~ bd ~ ~ [~ bd] ~, ~ ~ ~ ~ ~ ~ bd ~").bank("AkaiMPC60").gain(0.95).lpf(4000)
+const snare = s("~ ~ sd ~ ~ ~ sd ~").bank("AkaiMPC60").gain(0.8).room(0.15)
+const hats  = s("hh*8").bank("AkaiMPC60").gain("[0.42 0.22]*4").hpf(3000)
+                .sometimesBy(0.15, (x) => x.ply(2)).degradeBy(0.08)
+const opens = s("~ ~ ~ ~ ~ ~ ~ oh").bank("AkaiMPC60").gain(0.28).mask("<0 1 0 1>")
+const drums = stack(kick, snare, hats, opens).swingBy(1/6, 4)
+
+const brk   = s("breaks125").fit().slice(16, "0 ~ 2 ~ 4 5 ~ 7 8 ~ 10 ~ 12 ~ 14 15")
+                .speed(0.69).lpf(2600).hpf(180).coarse(2).gain(0.35)
+
+const chords = "<Ebm9 Ebm9 B^7 Bb7#9>"
+const rhodes = chord(chords).voicing().s("gm_epiano1")
+                .struct("[x ~ ~ x] [~ ~ x ~] [~ x ~ ~] [~ ~ ~ ~]")
+                .coarse(2).crush(9).lpf(sine.range(1400, 2800).slow(16))
+                .room(0.35).gain(0.5)
+const bass  = n("<[0 ~ ~ 0 ~ ~ 4 ~] [0 ~ ~ 0 ~ 2 ~ 4] [0 ~ ~ 0 ~ ~ 4 ~] [0 ~ 3 ~ ~ 0 ~ ~]>")
+                .chord(chords).mode("root:eb1").voicing().s("gm_acoustic_bass").lpf(900).gain(1.1)
+const keys  = note("<[bb4 ~ db5 ~ eb5 ~ ~ ~] [~ ~ ~ ~ gb4 ~ f4 ~] [eb4 ~ ~ ~ ~ ~ ~ ~] ~>")
+                .s("piano").gain(0.38).room(0.4).delay(0.25).delaytime(3/8).delayfeedback(0.35)
+const dust  = s("crackle*8").density(0.12).gain(0.55).hpf(1200)
+
+arrange(
+  [2, stack(rhodes.lpf(900), dust, bass.gain(0.6))],
+  [8, stack(drums, rhodes, bass, dust, keys.mask("<0 0 1 1>"))],
+  [2, stack(brk, rhodes, dust, s("~ ~ sd ~").bank("AkaiMPC60").gain(0.5).room(0.5))],
+  [4, stack(drums, brk.gain(0.22), rhodes, bass, keys, dust)],
+  [2, stack(rhodes.lpf(700), dust, kick.mask("<1 0>").gain(0.6))]
+)

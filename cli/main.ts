@@ -1,0 +1,504 @@
+/**
+ * omnisynth — command-line interface for OmniSynth. Headless rendering,
+ * checking and analysis of Strudel code and OmniSynth songs, Producer
+ * composition on Ditto Router credits, and control of the running app
+ * through its local bridge. See docs/CLI.md.
+ */
+import { existsSync, readFileSync } from "node:fs";
+import { basename, resolve } from "node:path";
+import { analyzeFile, decodeAudioFile, formatAnalyze } from "./analyze.ts";
+import { applyFades, integratedLoudness, normalizeLoudness, round, samplePeak, toDb } from "./dsp.ts";
+import { encodeWav } from "./wav.ts";
+import { writeFileSync } from "node:fs";
+import { ArgError, bool, bpmToCps, formatHelp, list, num, parseArgs, parseMeter, str, type FlagSpecs } from "./args.ts";
+import { bridgeCall, bridgeGenerate, bridgeState, bridgeStatus, bridgeTools } from "./bridge-client.ts";
+import { openRenderHost } from "./browser.ts";
+import { compose } from "./compose.ts";
+import { saveMemory } from "./ditto.ts";
+import { checkStrudel, loadInput, renderInput, songLength, validateSong } from "./render.ts";
+import { BANK_PRESETS, cacheDir, resolveBanks } from "./samples.ts";
+import type { BitDepth } from "./wav.ts";
+
+const VERSION = (() => {
+  try {
+    return (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
+  } catch {
+    return "0.0.0";
+  }
+})();
+
+const common: FlagSpecs = {
+  json: { type: "boolean", description: "machine-readable JSON on stdout" },
+  quiet: { type: "boolean", description: "no progress on stderr" },
+};
+const tempo: FlagSpecs = {
+  bpm: { type: "number", description: "quarter-note BPM; for Strudel overrides setcpm/setcps (cps = bpm/60/(beats*4/unit))" },
+  cps: { type: "number", description: "Strudel cycles per second (overrides setcpm/setcps and --bpm)" },
+  meter: { type: "string", value: "B/U", description: "meter used to turn --bpm into cps (Strudel) or the song meter (Tone), e.g. 7/8" },
+};
+const assets: FlagSpecs = {
+  samples: { type: "string", multiple: true, value: "BANK", description: `sample bank preset or URL (${Object.keys(BANK_PRESETS).join(", ")})` },
+  seed: { type: "number", description: "seed for Math.random and noise (default 0)" },
+  offline: { type: "boolean", description: "never touch the network; only cached assets" },
+};
+
+const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; notes?: string }> = {
+  render: {
+    usage: "omnisynth render <file.strudel|.js|.omnisynth.json> --out track.wav [flags]",
+    summary: "render Strudel code or an OmniSynth song to WAV, headless and faster than real time",
+    flags: {
+      out: { type: "string", value: "FILE", description: "output WAV (required)" },
+      seconds: { type: "number", description: "length in seconds (Strudel default 8 cycles; Tone default one pass of the arrangement)" },
+      cycles: { type: "number", description: "length in Strudel cycles (bars)" },
+      ...tempo,
+      "sample-rate": { type: "number", description: "Hz (default 48000)" },
+      "bit-depth": { type: "number", description: "16 (default), 24 or 32 (float)" },
+      "fade-in": { type: "number", value: "S", description: "fade-in seconds" },
+      "fade-out": { type: "number", value: "S", description: "fade-out seconds" },
+      tail: { type: "number", value: "S", description: "extra seconds after the last onset for reverb/delay tails" },
+      start: { type: "number", value: "S", description: "render from this time (seconds); notes and tails from before it carry over" },
+      "from-cycle": { type: "number", value: "N", description: "render from this Strudel cycle (same as --start N/cps)" },
+      "max-polyphony": { type: "number", description: "Strudel voice limit (oldest voice fades out); default unlimited offline, setMaxPolyphony() in code also works" },
+      timeout: { type: "number", value: "S", description: "abort a render that takes longer than this (default 300 + 6× the audio length)" },
+      normalize: { type: "number", value: "LUFS", description: "normalize integrated loudness (BS.1770) to this target, e.g. -14, then peak-limit" },
+      ceiling: { type: "number", value: "dBFS", description: "limiter ceiling with --normalize (default -1)" },
+      stems: { type: "boolean", description: "also write one WAV per Strudel orbit (track.orbitN.wav)" },
+      engine: { type: "string", value: "tone|strudel", description: "for song files: which engine to render (default: the song's selected engine)" },
+      analyze: { type: "boolean", description: "include analyze output for the rendered file" },
+      ...assets,
+      ...common,
+    },
+  },
+  check: {
+    usage: "omnisynth check <file> [flags]",
+    summary: "evaluate without rendering: errors, unknown sounds, onsets per cycle (Strudel) or structure and timeline (Tone)",
+    flags: { cycles: { type: "number", description: "cycles to query (default 8)" }, ...tempo, engine: { type: "string", value: "tone|strudel", description: "for song files" }, ...assets, ...common },
+  },
+  analyze: {
+    usage: "omnisynth analyze <audio> [--window 2] [--json]",
+    summary: "duration, peak, integrated LUFS, RMS, tempo and key estimates, energy over time (WAV, or anything ffmpeg reads)",
+    flags: { window: { type: "number", value: "S", description: "energy window seconds (default 2)" }, ...common },
+  },
+  normalize: {
+    usage: "omnisynth normalize <audio> --out out.wav [--lufs -14] [--ceiling -1] [--fade-in S] [--fade-out S] [--json]",
+    summary: "loudness-normalize an existing file (any WAV, or anything ffmpeg reads) to WAV",
+    flags: {
+      out: { type: "string", value: "FILE", description: "output WAV (required; may equal the input to overwrite it)" },
+      lufs: { type: "number", value: "LUFS", description: "integrated loudness target (default -14)" },
+      ceiling: { type: "number", value: "dBFS", description: "limiter ceiling (default -1)" },
+      "fade-in": { type: "number", value: "S", description: "fade-in seconds before normalizing" },
+      "fade-out": { type: "number", value: "S", description: "fade-out seconds before normalizing" },
+      "bit-depth": { type: "number", description: "16, 24 (default) or 32 (float)" },
+      ...common,
+    },
+  },
+  sounds: {
+    usage: "omnisynth sounds [--bank tidal-drum-machines] [--type sample] [--filter bd] [--json]",
+    summary: "list synths, General MIDI soundfonts, sample-bank sounds, Tone instruments and effects",
+    flags: {
+      bank: { type: "string", multiple: true, value: "BANK", description: "load a sample bank preset or URL and list its sounds" },
+      type: { type: "string", value: "KIND", description: "synth | soundfont | sample | tone | effects | banks" },
+      filter: { type: "string", value: "TEXT", description: "substring filter on names" },
+      offline: assets.offline,
+      ...common,
+    },
+  },
+  compose: {
+    usage: 'omnisynth compose "<brief>" --out song.strudel [flags]',
+    summary: "the Producer writes, checks and repairs a track on Ditto Router credits",
+    flags: {
+      out: { type: "string", value: "FILE", description: "output .strudel (or .omnisynth.json with --engine tone)" },
+      engine: { type: "string", value: "strudel|tone", description: "default strudel" },
+      meter: { type: "string", value: "B/U", description: "e.g. 7/8" },
+      bpm: { type: "number", description: "quarter-note BPM" },
+      key: { type: "string", value: "KEY", description: 'e.g. "D dorian"' },
+      seconds: { type: "number", description: "target length (default 60)" },
+      taste: { type: "boolean", description: "fold music taste from your Ditto memories into the brief (heyditto search)" },
+      remember: { type: "boolean", description: "save what was made to Ditto as a memory (heyditto save)" },
+      render: { type: "string", value: "WAV", description: "also render the full track" },
+      normalize: { type: "number", value: "LUFS", description: "loudness target for --render (default -14)" },
+      model: { type: "string", value: "ID", description: "Ditto Router model (default anthropic/claude-sonnet-5.5)" },
+      "max-turns": { type: "number", description: "producer turns (default 16)" },
+      ...assets,
+      ...common,
+    },
+  },
+  remember: {
+    usage: 'omnisynth remember <file> [--note "…"] [--json]',
+    summary: "save a track you made to Ditto as a memory (heyditto save)",
+    flags: { note: { type: "string", value: "TEXT", description: "what it is / what it is for" }, ...common },
+  },
+  status: { usage: "omnisynth status [--json]", summary: "is the desktop app running? bridge port, version, current song", flags: { ...common } },
+  tools: { usage: "omnisynth tools [--json]", summary: "list the running app's DAW tools (bridge GET /tools)", flags: { ...common } },
+  call: {
+    usage: "omnisynth call <tool> --args '{\"bpm\":112}' [--json]",
+    summary: "run one DAW tool in the running app (bridge POST /tools/:name)",
+    flags: { args: { type: "string", value: "JSON", description: "tool arguments as a JSON object (default {})" }, ...common },
+  },
+  state: { usage: "omnisynth state [--json]", summary: "the running app's compact song state (bridge GET /state)", flags: { ...common } },
+  generate: {
+    usage: 'omnisynth generate "<prompt>" [--attach file]… [--mode new|iterate] [--no-wait] [--json]',
+    summary: "run the in-app Producer on a prompt (bridge POST /generate)",
+    flags: {
+      attach: { type: "string", multiple: true, value: "FILE", description: "attachment path (audio, image, notes)" },
+      mode: { type: "string", value: "new|iterate", description: "default new" },
+      wait: { type: "boolean", description: "wait for the job to finish (default); --no-wait returns once the app accepts it" },
+      ...common,
+    },
+  },
+};
+
+const ORDER = ["render", "check", "analyze", "normalize", "sounds", "compose", "remember", "status", "tools", "call", "state", "generate"];
+
+function mainHelp(): string {
+  return [
+    `omnisynth ${VERSION} — OmniSynth from the command line`,
+    "",
+    "Usage: omnisynth <command> [args] [--flags]",
+    "",
+    "Commands:",
+    ...ORDER.map((c) => `  ${c.padEnd(10)} ${SPECS[c].summary}`),
+    "",
+    "Run `omnisynth <command> --help` for flags. Reference: docs/CLI.md",
+  ].join("\n");
+}
+
+class Fail extends Error {
+  readonly payload?: unknown;
+  constructor(message: string, payload?: unknown) {
+    super(message);
+    this.payload = payload;
+  }
+}
+
+function out(json: boolean, value: unknown, text: () => string): void {
+  process.stdout.write(json ? JSON.stringify(value, null, 2) + "\n" : text() + "\n");
+}
+
+function needFile(path: string | undefined, what: string): string {
+  if (!path) throw new ArgError(`missing ${what}`);
+  const abs = resolve(path);
+  if (!existsSync(abs)) throw new Fail(`no such file: ${path}`);
+  return abs;
+}
+
+function engineFlag(value: string | undefined): "tone" | "strudel" | undefined {
+  if (value === undefined) return undefined;
+  if (value !== "tone" && value !== "strudel") throw new ArgError("--engine must be tone or strudel");
+  return value;
+}
+
+async function run(argv: string[]): Promise<number> {
+  const [command, ...rest] = argv;
+  if (!command || command === "--help" || command === "-h" || command === "help") {
+    process.stdout.write(mainHelp() + "\n");
+    return 0;
+  }
+  if (command === "--version" || command === "-v" || command === "version") {
+    process.stdout.write(VERSION + "\n");
+    return 0;
+  }
+  const spec = SPECS[command];
+  if (!spec) throw new ArgError(`unknown command "${command}". Commands: ${ORDER.join(", ")}`);
+  const { positionals, flags } = parseArgs(rest, spec.flags);
+  if (flags.help) {
+    process.stdout.write(formatHelp(spec.usage, spec.flags, spec.notes) + "\n");
+    return 0;
+  }
+  const json = bool(flags, "json");
+  const quiet = bool(flags, "quiet");
+  const log = (m: string) => {
+    if (!quiet) process.stderr.write(`omnisynth: ${m}\n`);
+  };
+  const meter = str(flags, "meter") ? parseMeter(str(flags, "meter")!) : undefined;
+  const seed = num(flags, "seed");
+
+  switch (command) {
+    case "render": {
+      const file = needFile(positionals[0], "input file");
+      const outPath = str(flags, "out");
+      if (!outPath) throw new ArgError("--out is required");
+      if (num(flags, "seconds") !== undefined && num(flags, "cycles") !== undefined) throw new ArgError("use --seconds or --cycles, not both");
+      const bitDepth = (num(flags, "bit-depth") ?? 16) as BitDepth;
+      if (![16, 24, 32].includes(bitDepth)) throw new ArgError("--bit-depth must be 16, 24 or 32");
+      for (const k of ["start", "from-cycle"]) if (num(flags, k) !== undefined && !(num(flags, k)! >= 0)) throw new ArgError(`--${k} must be >= 0`);
+      if (num(flags, "max-polyphony") !== undefined && !(Number.isInteger(num(flags, "max-polyphony")) && num(flags, "max-polyphony")! > 0)) throw new ArgError("--max-polyphony must be a positive integer");
+      for (const k of ["seconds", "cycles", "bpm", "cps", "timeout"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
+      const input = loadInput(file, engineFlag(str(flags, "engine")));
+      log(`rendering ${basename(file)} (${input.kind})…`);
+      const report = await renderInput(input, {
+        out: resolve(outPath),
+        seconds: num(flags, "seconds"),
+        cycles: num(flags, "cycles"),
+        bpm: num(flags, "bpm"),
+        cps: num(flags, "cps"),
+        meter,
+        sampleRate: num(flags, "sample-rate"),
+        bitDepth,
+        fadeIn: num(flags, "fade-in"),
+        fadeOut: num(flags, "fade-out"),
+        tail: num(flags, "tail"),
+        start: num(flags, "start"),
+        fromCycle: num(flags, "from-cycle"),
+        maxPolyphony: num(flags, "max-polyphony"),
+        timeoutMs: num(flags, "timeout") !== undefined ? num(flags, "timeout")! * 1000 : undefined,
+        seed,
+        normalize: num(flags, "normalize"),
+        ceiling: num(flags, "ceiling"),
+        stems: bool(flags, "stems"),
+        samples: list(flags, "samples"),
+        offline: bool(flags, "offline"),
+        log,
+      });
+      const analysis = report.ok && bool(flags, "analyze") ? analyzeFile(report.output!.path) : undefined;
+      const payload = analysis ? { ...report, analyze: analysis } : report;
+      if (!report.ok) throw new Fail(`render failed: ${report.error}`, payload);
+      out(json, payload, () => {
+        const o = report.output!;
+        const lines = [
+          `wrote ${o.path}`,
+          `  ${o.durationSec}s @ ${o.sampleRate} Hz ${o.bitDepth}-bit · ${o.lufs} LUFS · peak ${o.peakDb} dBFS · ${report.engine}${report.cps ? ` · cps ${report.cps} (${report.secondsPerCycle} s per cycle)` : ""}${report.bpm ? ` · ${report.bpm} bpm${report.meter ? ` in ${report.meter.join("/")}` : ""}` : ""} · seed ${report.seed}`,
+        ];
+        if (o.normalize) lines.push(`  normalized ${o.normalize.inputLufs} → ${o.normalize.outputLufs} LUFS (gain ${o.normalize.gainDb} dB, limiter ${o.normalize.limiterReductionDb} dB)`);
+        if (report.events !== undefined) lines.push(`  ${report.events} events over ${report.cycles} cycles, orbits ${report.orbits?.join(",")}`);
+        if (report.sections?.length) lines.push(`  sections: ${report.sections.map((s) => `${s.id} ${s.bars}×${s.meter.join("/")}@${s.bpm}`).join(" → ")}`);
+        for (const s of report.stems ?? []) lines.push(`  stem orbit ${s.orbit}: ${s.path} (${s.events} events, ${s.lufs} LUFS)`);
+        lines.push(`  assets: ${report.cache.hits} cached, ${report.cache.misses} downloaded${report.cache.failures.length ? `, ${report.cache.failures.length} failed` : ""}${report.cache.cacheWarnings?.length ? `, ${report.cache.cacheWarnings.length} not cached (cache write failed)` : ""}`);
+        for (const l of report.logs ?? []) lines.push(`  log: ${l}`);
+        if (analysis) lines.push(formatAnalyze(analysis));
+        return lines.join("\n");
+      });
+      return 0;
+    }
+    case "check": {
+      const file = needFile(positionals[0], "input file");
+      const input = loadInput(file, engineFlag(str(flags, "engine")));
+      if (input.kind === "tone") {
+        const host = await openRenderHost({ seed, offline: true, log });
+        try {
+          const instruments = ((await host.page.evaluate(() => window.omnisynthRender.toneInstruments())) as { all: string[] }).all;
+          const v = validateSong(input.song, instruments);
+          const payload = { ...v, engine: "tone", input: file, timeline: v.ok ? songLength(input.song).sections : [] };
+          if (!v.ok) throw new Fail(`check failed: ${v.errors[0]}`, payload);
+          out(json, payload, () => [`ok: ${basename(file)} · Tone song · ${v.tracks} tracks · ${v.sections} sections · ${v.bars} bars · ${v.lengthSec}s · meters ${v.meters.join(", ")}`, ...payload.timeline.map((s) => `  ${String(s.start).padStart(8)}s  ${s.id.padEnd(12)} ${s.bars} bars of ${s.meter.join("/")} at ${s.bpm} bpm`), ...v.warnings.map((w) => `  warning: ${w}`)].join("\n"));
+        } finally {
+          await host.close();
+        }
+        return 0;
+      }
+      let cps = num(flags, "cps");
+      if (cps === undefined && num(flags, "bpm") !== undefined) cps = bpmToCps(num(flags, "bpm")!, meter ?? [4, 4]);
+      const report = await checkStrudel(input.code, { cps, meter, cycles: num(flags, "cycles"), samples: list(flags, "samples"), seed, offline: bool(flags, "offline"), log });
+      const payload = { engine: "strudel", input: file, ...report };
+      if (!report.ok) throw new Fail(`check failed: ${report.error}`, payload);
+      out(json, payload, () =>
+        [
+          `ok: ${basename(file)} · cps ${report.cps} · ${Math.round((report.secondsPerCycle ?? 0) * 1000) / 1000} s per cycle (${report.meter ? `= ${report.bpm} bpm in ${report.meter.join("/")}` : `= ${report.bpm4} bpm if a cycle is a 4/4 bar; add // @meter 7/8 or setMeter(7, 8) for other meters`})`,
+          `  events per cycle: ${report.eventsPerCycle?.join(" ")}`,
+          `  sounds: ${Object.entries(report.sounds ?? {}).map(([n, s]) => `${n}×${s.events} (${s.type})`).join(", ")}`,
+          `  orbits: ${report.orbits?.join(", ")}`,
+          ...(report.warnings ?? []).map((w) => `  warning: ${w}`),
+          ...(report.logs ?? []).map((l) => `  log: ${l}`),
+        ].join("\n"),
+      );
+      return 0;
+    }
+    case "analyze": {
+      const file = needFile(positionals[0], "audio file");
+      const report = analyzeFile(file, num(flags, "window") ?? 2);
+      out(json, report, () => formatAnalyze(report));
+      return report.silent ? 1 : 0;
+    }
+    case "normalize": {
+      const file = needFile(positionals[0], "audio file");
+      const outPath = str(flags, "out");
+      if (!outPath) throw new ArgError("--out is required (pass the input path to overwrite it)");
+      const bitDepth = num(flags, "bit-depth") ?? 24;
+      if (![16, 24, 32].includes(bitDepth)) throw new ArgError("--bit-depth must be 16, 24 or 32");
+      const target = num(flags, "lufs") ?? -14;
+      // Never write a prefix: refuse input longer than fits in memory instead of truncating it.
+      const audio = decodeAudioFile(file, { mode: "normalize" });
+      applyFades(audio.channels, audio.sampleRate, num(flags, "fade-in") ?? 0, num(flags, "fade-out") ?? 0);
+      const report = normalizeLoudness(audio.channels, audio.sampleRate, target, num(flags, "ceiling") ?? -1);
+      if (!Number.isFinite(report.inputLufs)) throw new Fail(`${basename(file)} is silent; nothing to normalize`, report);
+      writeFileSync(resolve(outPath), encodeWav(audio.channels, audio.sampleRate, bitDepth as BitDepth));
+      const payload = { ok: true, input: file, out: resolve(outPath), decodedVia: audio.via, sampleRate: audio.sampleRate, ...report, lufs: round(integratedLoudness(audio.channels, audio.sampleRate)), peakDb: round(toDb(samplePeak(audio.channels))) };
+      out(json, payload, () => `wrote ${payload.out}: ${report.inputLufs} → ${payload.lufs} LUFS (gain ${report.gainDb} dB, limiter ${report.limiterReductionDb} dB, peak ${payload.peakDb} dBFS)`);
+      return 0;
+    }
+    case "sounds": {
+      const banks = resolveBanks(list(flags, "bank"));
+      const type = str(flags, "type");
+      const filter = str(flags, "filter")?.toLowerCase();
+      if (type === "banks") {
+        const payload = { cache: cacheDir().replace(process.env.HOME ?? "\u0000", "~"), banks: BANK_PRESETS };
+        out(json, payload, () => Object.entries(BANK_PRESETS).map(([k, v]) => `${k.padEnd(20)} ${v.description}\n${"".padEnd(20)} license: ${v.license}`).join("\n"));
+        return 0;
+      }
+      const host = await openRenderHost({ offline: bool(flags, "offline"), log });
+      try {
+        const r = (await host.page.evaluate((b) => window.omnisynthRender.listSounds({ banks: b }), banks)) as {
+          groups: Record<string, Array<{ name: string; variants?: number }>>;
+          fromBanks: string[];
+          tone: { all: string[] };
+          effects: string[];
+        };
+        const match = (n: string) => !filter || n.toLowerCase().includes(filter);
+        const groups: Record<string, string[]> = {
+          synth: r.groups.synth.map((s) => s.name).filter(match),
+          soundfont: r.groups.soundfont.map((s) => s.name).filter(match),
+          sample: (banks.length ? r.groups.sample.filter((s) => r.fromBanks.includes(s.name)) : r.groups.sample)
+            .filter((s) => !s.name.startsWith("_") && match(s.name))
+            .map((s) => (s.variants && s.variants > 1 ? `${s.name}(${s.variants})` : s.name)),
+          tone: r.tone.all.filter(match),
+          effects: r.effects.filter(match),
+        };
+        const pick = type ? { [type]: groups[type] } : groups;
+        if (type && !groups[type]) throw new ArgError("--type must be synth, soundfont, sample, tone, effects or banks");
+        const payload = { banks: list(flags, "bank"), ...pick, cache: host.stats };
+        out(json, payload, () =>
+          [
+            ...Object.entries(pick).map(([k, names]) => `${k} (${names.length}${k === "sample" && !banks.length ? "; pass --bank to load a sample bank" : ""}):\n  ${names.join(" ") || "(none)"}`),
+            ...(type ? [] : ["", `sample bank presets: ${Object.keys(BANK_PRESETS).join(", ")} (omnisynth sounds --type banks for licenses)`]),
+          ].join("\n"),
+        );
+      } finally {
+        await host.close();
+      }
+      return 0;
+    }
+    case "compose": {
+      const brief = positionals.join(" ").trim();
+      if (!brief) throw new ArgError('missing brief, e.g. omnisynth compose "dusty boom bap, 86 bpm" --out beat.strudel');
+      const outPath = str(flags, "out");
+      if (!outPath) throw new ArgError("--out is required");
+      const engine = engineFlag(str(flags, "engine")) ?? "strudel";
+      log(`composing with the Producer on Ditto Router (${engine})…`);
+      const report = await compose({
+        brief,
+        engine,
+        out: resolve(outPath),
+        meter,
+        bpm: num(flags, "bpm"),
+        key: str(flags, "key"),
+        seconds: num(flags, "seconds") ?? 60,
+        taste: bool(flags, "taste"),
+        remember: bool(flags, "remember"),
+        render: str(flags, "render") ? resolve(str(flags, "render")!) : undefined,
+        normalize: num(flags, "normalize"),
+        model: str(flags, "model"),
+        maxTurns: num(flags, "max-turns"),
+        seed,
+        samples: list(flags, "samples"),
+        offline: bool(flags, "offline"),
+        log,
+      });
+      if (!report.ok) throw new Fail(`compose failed: ${report.error}`, report);
+      out(json, report, () => {
+        const lines = [`wrote ${report.out} — "${report.title}"`, `  ${report.notes ?? ""}`, `  ${report.turns} turns, ${report.checks} checks, ${report.repairs} repairs, ${report.previews} previews · ${report.model} via ${report.credential} · $${report.usage.costUsd.toFixed(4)}`];
+        if (report.credits?.balance != null) lines.push(`  Ditto credits before this run: ${report.credits.balance.toFixed(2)} ${report.credits.currency}`);
+        if (report.credentialWarning) lines.push(`  warning: ${report.credentialWarning}`);
+        if (report.taste) lines.push(`  taste: ${report.taste.memories} Ditto memories${report.taste.error ? ` (error: ${report.taste.error})` : ""}`);
+        const r = report.render as { output?: { path: string; durationSec: number; lufs: number; peakDb: number } } | undefined;
+        if (r?.output) lines.push(`  rendered ${r.output.path}: ${r.output.durationSec}s, ${r.output.lufs} LUFS, peak ${r.output.peakDb} dBFS`);
+        if (report.analyze) lines.push(formatAnalyze(report.analyze as ReturnType<typeof analyzeFile>));
+        if (report.remembered) lines.push(report.remembered.error ? `  remember failed: ${report.remembered.error}` : `  saved to Ditto${report.remembered.id ? ` (${report.remembered.id})` : ""}`);
+        return lines.join("\n");
+      });
+      return 0;
+    }
+    case "remember": {
+      const file = needFile(positionals[0], "file");
+      const note = str(flags, "note");
+      let facts = "";
+      if (file.endsWith(".wav")) {
+        const a = analyzeFile(file);
+        facts = `${a.durationSec}s, ≈${a.bpm} BPM, ${a.lufs} LUFS`;
+      } else {
+        const input = loadInput(file);
+        facts = input.kind === "tone" ? `Tone song, ${input.song.bpm} BPM, ${input.song.timeSignature?.join("/")}, key ${input.song.key} ${input.song.scale}` : `Strudel code (${input.code.split("\n")[0].replace(/^\/\/\s*/, "").slice(0, 80)})`;
+      }
+      const content = `Made with OmniSynth: ${basename(file)} (${facts}).${note ? ` ${note}` : ""}`;
+      const saved = await saveMemory(content, { sourceContext: basename(file) });
+      out(json, { ok: true, content, ...saved }, () => `saved to Ditto${saved.id ? ` (${saved.id})` : ""}: ${content}`);
+      return 0;
+    }
+    case "status": {
+      const s = await bridgeStatus();
+      out(json, s, () => (s.running ? `OmniSynth ${s.version} running · bridge 127.0.0.1:${s.port} · pid ${s.pid}${s.health?.song ? ` · song ${JSON.stringify(s.health.song)}` : ""}` : `${s.error}${s.installedApp ? ` Installed at ${s.installedApp}.` : " Not installed in /Applications."}`));
+      return s.running ? 0 : 1;
+    }
+    case "tools": {
+      const tools = await bridgeTools();
+      out(json, tools, () => tools.map((t) => `${t.name.padEnd(28)} ${(t.description ?? "").split("\n")[0].slice(0, 110)}`).join("\n"));
+      return 0;
+    }
+    case "call": {
+      const name = positionals[0];
+      if (!name) throw new ArgError("missing tool name (see omnisynth tools)");
+      let args: Record<string, unknown> = {};
+      const raw = str(flags, "args");
+      if (raw) {
+        try {
+          args = JSON.parse(raw) as Record<string, unknown>;
+        } catch (error) {
+          throw new ArgError(`--args is not valid JSON: ${(error as Error).message}`);
+        }
+        if (typeof args !== "object" || Array.isArray(args) || !args) throw new ArgError("--args must be a JSON object");
+      }
+      const r = await bridgeCall(name, args);
+      if (!r.ok) throw new Fail(`${name} failed: ${r.error}`, r);
+      out(json, r, () => (typeof r.result === "string" ? r.result : JSON.stringify(r.result, null, 2)));
+      return 0;
+    }
+    case "state": {
+      const s = await bridgeState();
+      out(json, s, () => JSON.stringify(s, null, 2));
+      return 0;
+    }
+    case "generate": {
+      const prompt = positionals.join(" ").trim();
+      if (!prompt) throw new ArgError("missing prompt");
+      const mode = str(flags, "mode") ?? "new";
+      if (mode !== "new" && mode !== "iterate") throw new ArgError("--mode must be new or iterate");
+      const attachments = list(flags, "attach").map((p) => needFile(p, "attachment"));
+      log("sending the job to the running app…");
+      const r = await bridgeGenerate(prompt, { attachments, mode, wait: flags.wait !== false });
+      if (!r.ok) throw new Fail(`generate failed: ${r.error}`, r);
+      out(json, r, () => (r.accepted ? "accepted (running in the app)" : (r.summary ?? "done")));
+      return 0;
+    }
+  }
+  return 0;
+}
+
+export async function main(argv = process.argv.slice(2)): Promise<number> {
+  const json = argv.some((arg) => arg === "--json" || /^--json=(true|1|yes)$/i.test(arg));
+  try {
+    return await run(argv);
+  } catch (error) {
+    const usage = error instanceof ArgError;
+    const message = (error as Error).message;
+    if (json) process.stdout.write(JSON.stringify({ ok: false, error: message, ...(error instanceof Fail && error.payload && typeof error.payload === "object" ? { detail: error.payload } : {}) }, null, 2) + "\n");
+    process.stderr.write(`omnisynth: ${message}\n${usage ? "Run `omnisynth --help` or `omnisynth <command> --help`.\n" : ""}`);
+    const detail = error instanceof Fail ? (error.payload as { errors?: unknown; logs?: unknown } | undefined) : undefined;
+    if (!json && detail) {
+      const errors = Array.isArray(detail.errors) ? detail.errors.slice(1) : [];
+      for (const e of errors) process.stderr.write(`  error: ${String(e)}\n`);
+      for (const l of Array.isArray(detail.logs) ? detail.logs.slice(0, 10) : []) process.stderr.write(`  log: ${String(l)}\n`);
+    }
+    return usage ? 2 : 1;
+  }
+}
+
+/**
+ * Run the CLI and exit. Waits for stdout and stderr to flush (piped output is
+ * asynchronous in Node) and then exits explicitly, so neither truncated
+ * output nor a lingering Chromium handle can affect the result.
+ */
+export async function runAndExit(argv = process.argv.slice(2)): Promise<never> {
+  const code = await main(argv);
+  const drain = (stream: NodeJS.WriteStream) => new Promise<void>((resolve) => (stream.writableLength ? stream.write("", () => resolve()) : resolve()));
+  await Promise.race([Promise.all([drain(process.stdout), drain(process.stderr)]), new Promise((r) => setTimeout(r, 5000).unref())]);
+  process.exit(code);
+}

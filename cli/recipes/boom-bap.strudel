@@ -1,0 +1,8 @@
+// @samples tidal-drum-machines,dirt
+// Boom bap / conscious hip hop drums, 88 bpm, MPC-style swing.
+setcpm(88/4)
+stack(
+  s("bd ~ ~ bd ~ ~ bd ~, ~ ~ sd ~").bank("AkaiMPC60").gain(0.9),
+  s("hh*8").bank("AkaiMPC60").gain("[0.5 0.3]*4"),
+  s("~ ~ ~ ~ ~ ~ ~ oh").bank("AkaiMPC60").gain(0.35).mask("<0 1>")
+).swingBy(1/6, 4)

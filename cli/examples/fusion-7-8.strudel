@@ -1,0 +1,32 @@
+// 7/8 jazz fusion at 120 bpm (quarter note): one cycle = one bar of 7/8 grouped 2+2+3.
+// Gretsch jazz kit (Dirt-Samples), soundfont Rhodes (gm_epiano1), finger bass, vibraphone lead.
+// @samples dirt
+setcpm(120/3.5)
+
+const ride  = s("gretsch:19 ~ gretsch:19 gretsch:19 gretsch:19 ~ gretsch:19").gain("0.42 0 0.3 0.25 0.4 0 0.28")
+const feet  = s("~ ~ gretsch:10 ~ gretsch:10 ~ ~").gain(0.35)
+const kick  = s("<[gretsch:13 ~ ~ ~ gretsch:13 ~ ~] [gretsch:13 ~ ~ gretsch:13 ~ ~ gretsch:13]>").gain(0.9)
+const snare = stack(s("~ ~ gretsch:20 ~ ~ ~ gretsch:20").gain(0.6),
+                    s("~ gretsch:21 ~ ~ gretsch:21 ~ ~").gain(0.22).degradeBy(0.6))
+const fill  = s("[gretsch:12 gretsch:12] [gretsch:15 gretsch:15] [gretsch:22 gretsch:21 gretsch:22]").gain(0.7)
+const drums = stack(ride, feet, kick, snare).lastOf(4, () => stack(ride, fill, kick.gain(0.7)))
+
+const changes = "<Dm9 Dm9 G13 G13 Bb^7#11 Bb^7#11 A7#9 A7b13>"
+const rhodes = chord(changes).voicing().s("gm_epiano1")
+                 .struct("<[x ~ ~ x ~ x ~] [~ x ~ ~ x ~ x]>").velocity("0.7 0.55 0.6")
+                 .room(0.3).gain(0.55)
+const bass   = n("<[0 ~ 0 4 ~ 2 3] [0 ~ 4 ~ 5 4 2]>").chord(changes).mode("root:d1")
+                 .voicing().s("gm_electric_bass_finger").lpf(1400).gain(1.0)
+const lead   = n(`<[7 ~ 9 ~ 11 ~ 9] [8 7 ~ 5 ~ 4 ~] [9 ~ 11 12 ~ 11 9] [~ ~ ~ 7 8 9 11]
+                   [13 ~ 12 ~ 11 9 ~] [8 ~ 7 ~ 5 ~ 4] [6 ~ 4 ~ 3 ~ 1] [~ ~ ~ ~ ~ ~ ~]>`)
+                 .scale("D3:dorian").s("gm_vibraphone").room(0.4).delay(0.2).delaytime(1/4).gain(0.55)
+const hits   = chord("<Bb^7#11 A7#9>").voicing().s("gm_epiano1").struct("x ~ x ~ ~ x ~").gain(0.6)
+const pad    = chord(changes).voicing().s("gm_string_ensemble_1").attack(0.4).release(1).gain(0.18)
+
+arrange(
+  [4, stack(rhodes.lpf(1800), ride.gain(0.6), bass.mask("<0 0 1 1>"))],
+  [8, stack(drums, rhodes, bass)],
+  [8, stack(drums, rhodes.gain(0.4), bass, lead, pad)],
+  [6, stack(drums, hits, bass.fast(1), pad.gain(0.25), s("gretsch:7").struct("x ~ ~ ~ ~ ~ ~").gain(0.35).mask("<1 0>"))],
+  [4, stack(rhodes.lpf(sine.range(600, 2400).slow(4)), ride.gain(0.5), bass.mask("<1 1 1 0>"))]
+)

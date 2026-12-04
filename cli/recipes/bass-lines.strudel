@@ -1,0 +1,6 @@
+// Bass lines: scale degrees with n().scale(), octave jumps and slides on a sine sub + gm bass.
+setcpm(92/4)
+stack(
+  n("0 ~ 0 7 ~ 5 ~ 3").scale("D2:dorian").s("gm_fretless_bass").gain(0.8),
+  n("0 ~ ~ ~ 0 ~ ~ ~").scale("D1:dorian").s("sine").decay(0.4).sustain(0.2).gain(0.5)
+)

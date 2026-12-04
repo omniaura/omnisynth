@@ -41,8 +41,11 @@ jobs:
           set -euo pipefail
           version="$(jq -r .version package.json)"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          if gh release view "v$version" >/dev/null 2>&1; then
-            echo "::notice::Release v$version already exists; bump package.json version to release again."
+          # Complete = the app zip is attached (the last upload). A partial
+          # release (e.g. a failed tap update) is resumed by the next run.
+          assets="$(gh release view "v$version" --json assets -q '.assets[].name' 2>/dev/null || true)"
+          if grep -q "^OmniSynth-$version-mac-arm64.*\.zip$" <<<"$assets"; then
+            echo "::notice::Release v$version is complete; bump package.json version to release again."
             echo "release=false" >> "$GITHUB_OUTPUT"
           else
             echo "release=true" >> "$GITHUB_OUTPUT"
@@ -85,13 +88,26 @@ jobs:
           test "$(node "$cli" --version)" = "$VERSION"
           node "$cli" doctor
           ! grep -R "/home/runner" "$dir/omnisynth-cli-$VERSION/cli" "$dir/omnisynth-cli-$VERSION/package.json"
-      - name: Create the release with the CLI tarball
+      - name: Create the release with the CLI tarball (or resume a partial one)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           cd release
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            # Resuming: keep the published tarball byte-for-byte (the tap may already pin its sha256).
+            assets="$(gh release view "v$VERSION" --json assets -q '.assets[].name')"
+            if grep -qx "omnisynth-cli-$VERSION.tar.gz" <<<"$assets"; then
+              rm -f "omnisynth-cli-$VERSION.tar.gz"
+              gh release download "v$VERSION" -p "omnisynth-cli-$VERSION.tar.gz"
+            else
+              sha256sum "omnisynth-cli-$VERSION.tar.gz" > "omnisynth-cli-$VERSION.tar.gz.sha256"
+              gh release upload "v$VERSION" "omnisynth-cli-$VERSION.tar.gz" "omnisynth-cli-$VERSION.tar.gz.sha256"
+            fi
+            echo "SHA256=$(sha256sum "omnisynth-cli-$VERSION.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+            exit 0
+          fi
           sha="$(sha256sum "omnisynth-cli-$VERSION.tar.gz" | cut -d' ' -f1)"
           echo "$sha  omnisynth-cli-$VERSION.tar.gz" > "omnisynth-cli-$VERSION.tar.gz.sha256"
           notes="$RUNNER_TEMP/notes.md"

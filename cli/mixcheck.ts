@@ -996,16 +996,17 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
       for (let q = Math.max(0, i - 1); q < Math.min(env.length, i + 8); q++) v = Math.max(v, env[q]);
       return v;
     };
-    const rise = (env: Float32Array) =>
-      median(
-        kickTimes.map((t0) => {
+      const rise = (env: Float32Array) => {
+        const vals: number[] = [];
+        for (const t0 of kickTimes) {
           const i = Math.round((t0 * 1000) / 5);
           let before = 1e9;
           for (let q = Math.max(0, i - 12); q < i - 1; q++) before = Math.min(before, env[q]);
           const after = peakAfter(env, t0);
-          return before > 0 && before < 1e9 && after > 0 ? 20 * Math.log10(after / before) : 0;
-        }),
-      );
+          if (before > 0 && before < 1e9 && after > 0) vals.push(20 * Math.log10(after / before));
+        }
+        return vals.length ? median(vals) : 0;
+      };
     if (kickTimes.length >= 4) {
       const bodyRise = round(rise(bodyEnv), 1);
       const clickRise = round(rise(clickEnv), 1);
@@ -1236,10 +1237,10 @@ export function parseRoles(values: string[]): Record<string, StemRole["role"]> {
 
 export function parseLabels(values: string[]): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const v of values.flatMap((x) => x.split(","))) {
-    const [k, name] = v.split("=");
+    const eq = v.indexOf("=");
+    const k = eq < 0 ? "" : v.slice(0, eq);
+    const name = eq < 0 ? "" : v.slice(eq + 1);
     if (!k || !name) throw new Error(`--label expects stem=name, got "${v}"`);
     out[k.trim()] = name.trim();
-  }
   return out;
 }

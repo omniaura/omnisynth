@@ -87,7 +87,7 @@ export function phoneFilters(p: PhoneProfile, sampleRate: number): Biquad[] {
 export function phoneLinear(channels: Float32Array[], sampleRate: number, p: PhoneProfile): Float32Array[] {
   const filters = phoneFilters(p, sampleRate);
   if (p.width <= 0 || channels.length < 2) return [applyFilters(mono(channels), filters)];
-  const [L, R] = channels;
+  const [L, R] = channels.length > 2 ? [mono(channels), mono(channels)] : channels;
   const l = new Float32Array(L.length);
   const r = new Float32Array(L.length);
   for (let i = 0; i < L.length; i++) {
@@ -143,7 +143,7 @@ export interface PhoneSim {
 export function simulatePhone(channels: Float32Array[], sampleRate: number, profileId = "iphone"): PhoneSim {
   const p = phoneProfile(profileId);
   const out = phoneLinear(channels, sampleRate, p);
-  const before = integratedLoudness(channels, sampleRate);
+  const before = integratedLoudness(channels.length === 1 ? [channels[0], channels[0]] : channels, sampleRate);
   const after = integratedLoudness(out.length === 1 ? [out[0], out[0]] : out, sampleRate);
   if (Number.isFinite(before) && Number.isFinite(after)) {
     const g = Math.pow(10, (before - after) / 20);

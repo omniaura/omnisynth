@@ -102,7 +102,10 @@ export interface CacheStats {
 }
 
 /** 404/410 answers are remembered for a day, so a broken sample is not re-downloaded on every render. */
-const NEGATIVE_TTL_MS = Number(process.env.OMNISYNTH_NEGATIVE_CACHE_SECONDS ?? 86400) * 1000;
+const configuredNegativeTtlMs = Number(process.env.OMNISYNTH_NEGATIVE_CACHE_SECONDS ?? 86400) * 1000;
+const NEGATIVE_TTL_MS = Number.isFinite(configuredNegativeTtlMs) && configuredNegativeTtlMs >= 0
+  ? configuredNegativeTtlMs
+  : 86400 * 1000;
 
 function negativePath(url: string): string {
   const { file } = keyFor(url);

@@ -55,9 +55,24 @@ function validateFx(where: string, fx: unknown): FxSettings {
     f.eq.forEach((b, i) => {
       if (!b || typeof b !== "object" || !["peak", "lowshelf", "highshelf", "hpf", "lpf", "notch"].includes(b.type)) throw new Error(`${where}.eq[${i}].type must be peak, lowshelf, highshelf, hpf, lpf or notch`);
       if (!isNum(b.hz) || b.hz <= 0) throw new Error(`${where}.eq[${i}].hz must be a positive number`);
+      if (b.db !== undefined && !isNum(b.db)) throw new Error(`${where}.eq[${i}].db must be a number`);
+      if (b.q !== undefined && (!isNum(b.q) || b.q <= 0)) throw new Error(`${where}.eq[${i}].q must be a positive number`);
+      if (b.order !== undefined && (!isNum(b.order) || b.order <= 0)) throw new Error(`${where}.eq[${i}].order must be a positive number`);
     });
   }
-  if (f.compress !== undefined && (!isNum(f.compress.thresholdDb) || !isNum(f.compress.ratio) || f.compress.ratio < 1)) throw new Error(`${where}.compress needs thresholdDb and ratio >= 1`);
+  if (f.exciter !== undefined) {
+    if (!f.exciter || typeof f.exciter !== "object" || Array.isArray(f.exciter)) throw new Error(`${where}.exciter: expected an object`);
+    for (const k of ["from", "to", "amount", "mix", "lo", "hi"] as const) if (f.exciter[k] !== undefined && !isNum(f.exciter[k])) throw new Error(`${where}.exciter.${k}: expected a number`);
+    if (f.exciter.from !== undefined && f.exciter.from <= 0) throw new Error(`${where}.exciter.from must be > 0`);
+    if (f.exciter.to !== undefined && f.exciter.to <= (f.exciter.from ?? 40)) throw new Error(`${where}.exciter.to must be above from`);
+  }
+  if (f.compress !== undefined) {
+    if (!f.compress || typeof f.compress !== "object" || Array.isArray(f.compress)) throw new Error(`${where}.compress: expected an object`);
+    if (!isNum(f.compress.thresholdDb) || !isNum(f.compress.ratio) || f.compress.ratio < 1) throw new Error(`${where}.compress needs thresholdDb and ratio >= 1`);
+    for (const k of ["attackMs", "releaseMs", "makeupDb"] as const) if (f.compress[k] !== undefined && !isNum(f.compress[k])) throw new Error(`${where}.compress.${k}: expected a number`);
+    if ((f.compress.attackMs ?? 10) <= 0) throw new Error(`${where}.compress.attackMs must be > 0`);
+    if ((f.compress.releaseMs ?? 120) <= 0) throw new Error(`${where}.compress.releaseMs must be > 0`);
+  }
   if (f.width !== undefined && (f.width < 0 || f.width > 2)) throw new Error(`${where}.width must be 0..2`);
   return f;
 }
@@ -71,7 +86,11 @@ export function parseMixConfig(raw: unknown, source = "mix config"): MixConfig {
     if (typeof r.orbits !== "object" || r.orbits === null || Array.isArray(r.orbits)) throw new Error(`${source}.orbits: expected an object keyed by orbit number`);
     for (const [k, v] of Object.entries(r.orbits)) {
       if (!/^\d+$/.test(k)) throw new Error(`${source}.orbits: keys are orbit numbers, got "${k}"`);
-      orbits[k] = validateFx(`${source}.orbits.${k}`, v);
+      const orbit = Number(k);
+      if (!Number.isSafeInteger(orbit)) throw new Error(`${source}.orbits: key "${k}" is not a safe orbit number`);
+      const normalizedKey = String(orbit);
+      if (Object.prototype.hasOwnProperty.call(orbits, normalizedKey)) throw new Error(`${source}.orbits: duplicate orbit number "${normalizedKey}"`);
+      orbits[normalizedKey] = validateFx(`${source}.orbits.${k}`, v);
     }
   }
   return { ...(r.orbits !== undefined ? { orbits } : {}), ...(r.master !== undefined ? { master: validateFx(`${source}.master`, r.master) } : {}) };

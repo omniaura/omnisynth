@@ -620,11 +620,11 @@ export function loudnessStats(channels: Float32Array[], sampleRate: number): Lou
   const rms = toDb(Math.sqrt(acc / Math.max(1, count)));
   const tp = truePeakDb(channels);
   const shortTerm: number[] = [];
-  for (let k = 10; k <= steps.length; k += 10) {
-    const lo = Math.max(0, k - 30);
+  for (let k = 30; k <= steps.length; k += 10) {
     let z = 0;
-    for (let j = lo; j < k; j++) z += steps[j];
-    shortTerm.push(round(lufs(z / (k - lo)), 1));
+    for (let j = k - 30; j < k; j++) z += steps[j];
+    shortTerm.push(round(lufs(z / 30), 1));
+  }
   }
   return {
     integratedLufs: round(integrated),

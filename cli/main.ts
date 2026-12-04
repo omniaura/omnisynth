@@ -458,7 +458,7 @@ async function run(argv: string[]): Promise<number> {
       for (const k of ["bpm", "cps", "window"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
       const m4 = meter ?? [4, 4];
       const bpm = num(flags, "cps") !== undefined ? num(flags, "cps")! * 60 * ((m4[0] * 4) / m4[1]) : num(flags, "bpm");
-      const mixAudio = decodeAudioFile(file);
+      const mixAudio = decodeAudioFile(file, { mode: "normalize" });
       let labels: Record<string, string>;
       let roles: ReturnType<typeof parseRoles>;
       try {
@@ -470,15 +470,16 @@ async function run(argv: string[]): Promise<number> {
       const intent: string[] = [];
       const excludeArgs = [...list(flags, "exclude"), ...list(flags, "voice"), ...list(flags, "sfx")];
       const allStems = stemPaths(list(flags, "stems"), file, labels, intent).map((s) => {
-        const a = decodeAudioFile(s.path);
+        const a = decodeAudioFile(s.path, { mode: "normalize" });
         return { name: s.name, path: s.path, channels: a.channels, sampleRate: a.sampleRate };
       });
       const excluded = excludeArgs.map((x) => {
         const named = allStems.find((st) => st.name === x || st.path === resolve(x));
         if (named) return named;
         const p = needFile(x, "excluded stem");
-        const a = decodeAudioFile(p);
+        const a = decodeAudioFile(p, { mode: "normalize" });
         return { name: basename(p), path: p, channels: a.channels, sampleRate: a.sampleRate };
+      });
       });
       const stems = allStems.filter((st) => !excluded.includes(st));
       // Music only: the mix minus narration / UI sounds, so their transients and bands are not
@@ -528,6 +529,9 @@ async function run(argv: string[]): Promise<number> {
       if (![16, 24, 32].includes(bitDepth)) throw new ArgError("--bit-depth must be 16, 24 or 32");
       const audio = decodeAudioFile(file, { mode: "normalize" });
       const m4 = meter ?? [4, 4];
+      for (const k of ["bpm", "cps"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
+      const mb = num(flags, "mono-below");
+      if (mb !== undefined && mb < 0) throw new ArgError("--mono-below must be >= 0 (0 disables)");
       const bpm = num(flags, "cps") !== undefined ? num(flags, "cps")! * 60 * ((m4[0] * 4) / m4[1]) : num(flags, "bpm");
       const check = (channels: Float32Array[]) => mixcheck({ name: basename(file), path: file, channels, sampleRate: audio.sampleRate }, { bpm, meter: bpm ? m4 : undefined, target: "both" });
       const before = flags["no-check"] ? undefined : check(audio.channels);
@@ -580,6 +584,7 @@ async function run(argv: string[]): Promise<number> {
       if (!PHONE_PROFILES[profile]) throw new ArgError(`--profile must be one of ${Object.keys(PHONE_PROFILES).join(", ")}`);
       const keyFile = str(flags, "key-file") ? needFile(str(flags, "key-file"), "--key-file") : undefined;
       const maxSeconds = num(flags, "max-seconds") ?? 600;
+      if (!(maxSeconds > 0)) throw new ArgError("--max-seconds must be positive");
       const audio = decodeAudioFile(file);
       const dur = audio.channels[0].length / audio.sampleRate;
       const clips: Clip[] = [{ label: "A", description: `the track${dur > maxSeconds ? ` (first ${maxSeconds} s)` : ""}`, ...encodeClip(audio.channels, audio.sampleRate, maxSeconds) }];

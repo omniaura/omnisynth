@@ -89,7 +89,7 @@ export function describePcm(channels: Float32Array[], sampleRate: number, file =
   for (let w = 0; w < nWin; w++) {
     const a = w * win;
     const b = Math.min(dur, a + win);
-    const f0 = Math.floor(a / sp.hopSec);
+    const f0 = Math.min(Math.floor(a / sp.hopSec), Math.max(0, sp.frames - 1));
     const f1 = Math.max(f0 + 1, Math.floor(b / sp.hopSec));
     const band = new Array(BANDS.length).fill(0);
     let flatNum = 0;
@@ -164,18 +164,18 @@ export function describePcm(channels: Float32Array[], sampleRate: number, file =
   }
   bounds.push(nWin);
   // Sections and their families.
-  const maxRms = Math.max(...feats.map((f) => f.rmsDb));
-  const maxLow = Math.max(1e-9, ...feats.map((f) => f.sustainedLow));
-  const maxMid = Math.max(...feats.map((f) => f.tonalMid));
-  const maxHigh = Math.max(...feats.map((f) => f.tonalHigh));
-  const sections: Section[] = [];
-  const signatures: number[][] = [];
-  for (let s = 0; s < bounds.length - 1; s++) {
-    const ws = feats.slice(bounds[s], bounds[s + 1]);
-    const mean = (g: (f: WindowFeatures) => number) => ws.reduce((a, f) => a + g(f), 0) / Math.max(1, ws.length);
-    const level = mean((f) => f.rmsDb);
-    const rate = (r: number, hi: number): Presence => (r < 0.15 ? "none" : r < hi * 0.4 ? "low" : r < hi ? "present" : "strong");
-    const rel = (db: number, max: number): Presence => (db < max - 30 ? "none" : db < max - 18 ? "low" : db < max - 8 ? "present" : "strong");
+    const maxRms = Math.max(-90, ...feats.map((f) => f.rmsDb));
+    const maxLow = Math.max(1e-9, ...feats.map((f) => f.sustainedLow));
+    const maxMid = Math.max(...feats.map((f) => f.tonalMid));
+    const maxHigh = Math.max(...feats.map((f) => f.tonalHigh));
+    const sections: Section[] = [];
+    const signatures: number[][] = [];
+    for (let s = 0; s < bounds.length - 1; s++) {
+      const ws = feats.slice(bounds[s], bounds[s + 1]);
+      const mean = (g: (f: WindowFeatures) => number) => ws.reduce((a, f) => a + g(f), 0) / Math.max(1, ws.length);
+      const level = mean((f) => f.rmsDb);
+      const rate = (r: number, hi: number): Presence => (r < 0.15 ? "none" : r < hi * 0.4 ? "low" : r < hi ? "present" : "strong");
+      const rel = (db: number, max: number): Presence => (db < -90 ? "none" : db < Math.max(max, -90) - 30 ? "none" : db < Math.max(max, -90) - 18 ? "low" : db < Math.max(max, -90) - 8 ? "present" : "strong");
     const families: Record<string, Presence> = {
       kick: rate(mean((f) => f.kickRate), 2),
       "snare/clap": rate(mean((f) => f.snareRate), 2),
@@ -197,7 +197,7 @@ export function describePcm(channels: Float32Array[], sampleRate: number, file =
       match.count++;
       letters.push(`${match.letter}${"'".repeat(match.count - 1)}`);
     } else {
-      const letter = String.fromCharCode(65 + seen.length);
+      const letter = seen.length < 26 ? String.fromCharCode(65 + seen.length) : `S${seen.length + 1}`;
       seen.push({ letter, sig, count: 1 });
       letters.push(letter);
     }

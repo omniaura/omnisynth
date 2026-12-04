@@ -470,6 +470,10 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
           stemManifestPath(opts.out),
           JSON.stringify({ mix: basename(opts.out), source: basename(input.source), seed, sampleRate, intent: directiveIntent(input.code), masterProcessing: mixDone.master.length > 0, stems: stems.map((st) => ({ orbit: st.orbit, file: basename(st.path), events: st.events, lufs: st.lufs, bitDepth: st.bitDepth })) }, null, 2) + "\n",
         );
+      } else {
+        const removed = removeStaleStems(opts.out, []);
+        if (removed.length) logs.push(`removed stems from an earlier render that this one did not produce: ${removed.join(", ")}`);
+        rmSync(stemManifestPath(opts.out), { force: true });
       }
       return {
         ok: true,

@@ -687,7 +687,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
         } catch (error) {
           // superdough schedules a duck callback at t - 10 ms, which throws for a hit in the
           // first 10 ms of the render. Play the hit without that one duck rather than drop it.
-          if (value.duckorbit === undefined || onset >= 0.02) throw error;
+          if (value.duckorbit === undefined || onset >= 0.01) throw error;
           delete value.duckorbit;
           pushLog(`duckorbit on the hit at ${onset.toFixed(3)}s was skipped (superdough cannot duck in the first 10 ms)`);
           await playVoice(value, onset, hap.duration.valueOf() / o.tempo, o.tempo, hap.whole!.begin.valueOf());

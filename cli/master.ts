@@ -372,7 +372,7 @@ export interface MasterReport {
 
 function contrast(shortTerm: number[]): number {
   const v = shortTerm.filter((x) => Number.isFinite(x) && x > -70).sort((a, b) => a - b);
-  if (v.length < 4) return 0;
+  if (v.length < 4) return NaN;
   return round(v[Math.floor(v.length * 0.95)] - v[Math.floor(v.length * 0.1)], 1);
 }
 
@@ -474,7 +474,7 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
   for (let pass = 0; pass < 3; pass++) {
     const cur = round(integratedLoudness(channels, sampleRate), 2);
     let step = round(lufsTarget - cur, 2);
-    const over = toDb(samplePeak(channels)) + step - ceiling;
+    const over = truePeakDb(channels) + step - ceiling;
     const allowance = Math.max(0, clipMax - clipperDb) + Math.max(0, limitBudget - limiterDb);
     if (over > allowance) {
       const allowed = round(step - (over - allowance), 2);

@@ -67,7 +67,7 @@ function hasFfmpeg(): boolean {
 
 /** 16-bit WAV at ≤ 24 kHz (low-passed, decimated) when ffmpeg is missing: small enough to send inline. */
 function smallWav(channels: Float32Array[], sampleRate: number): Uint8Array {
-  const factor = Math.max(1, Math.floor(sampleRate / 24000));
+  const factor = Math.max(1, Math.ceil(sampleRate / 24000));
   if (factor === 1) return encodeWav(channels, sampleRate, 16);
   const out = channels.map((c) => {
     const lp = applyFilters(Float32Array.from(c), butterworth("lowpass", (sampleRate / factor) * 0.45, sampleRate, 8));
@@ -88,8 +88,12 @@ export function encodeClip(channels: Float32Array[], sampleRate: number, maxSeco
     const wav = join(dir, "in.wav");
     const mp3 = join(dir, "out.mp3");
     writeFileSync(wav, encodeWav(cut, sampleRate, 16));
-    execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-v", "error", "-nostdin", "-y", "-i", wav, "-vn", "-ac", "2", "-b:a", "128k", mp3], { stdio: ["ignore", "ignore", "pipe"] });
-    return { data: new Uint8Array(readFileSync(mp3)), format: "mp3" };
+    try {
+      execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-v", "error", "-nostdin", "-y", "-i", wav, "-vn", "-ac", "2", "-b:a", "128k", mp3], { stdio: ["ignore", "ignore", "pipe"] });
+      return { data: new Uint8Array(readFileSync(mp3)), format: "mp3" };
+    } catch {
+      return { data: smallWav(cut, sampleRate), format: "wav" };
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -247,7 +251,7 @@ export async function listen(o: ListenOptions): Promise<ListenReport> {
       log(`listening with ${routerModel} on Ditto Router…`);
       reply = await viaRouter(routerModel, prompt, o.clips, log);
     } catch (error) {
-      const fallback = error instanceof MediaUnavailable || via === "auto";
+      const fallback = error instanceof MediaUnavailable;
       if (via === "router" || !fallback) throw error;
       fallbackReason = (error as Error).message;
       log(`Ditto Router could not take the audio (${fallbackReason.slice(0, 160)}); falling back to the Gemini API`);

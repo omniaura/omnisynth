@@ -429,7 +429,6 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
     else if (!t.pattern.notes.length) warnings.push(`${where}: empty pattern`);
     if (t?.pattern?.subdivision && !SUBDIVISIONS.has(t.pattern.subdivision)) errors.push(`${where}: subdivision must be 4n, 8n, 16n or 32n`);
   }
-  const sectionIds = new Set<string>();
   const sections = Array.isArray(song.sections) ? song.sections : [];
   if (song.sections != null && !Array.isArray(song.sections)) errors.push("sections must be an array");
   const sectionIds = new Set<string>();

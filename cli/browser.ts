@@ -55,6 +55,7 @@ export function ensureRenderPage(log: (m: string) => void = () => {}): Promise<v
     building = null;
     throw error;
   });
+}
 
 const MIME: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".json": "application/json", ".wasm": "application/wasm" };
 

@@ -90,14 +90,15 @@ export class ModMatrix {
   start(): void {
     if (this.tick) return;
     this.tick = new Tone.Loop((time) => this.step(time), "32n").start(0);
-    for (const live of this.mods.values()) live.lfo?.start();
+    // Audio-rate LFOs follow the tick; skip any already running (add() may have started it).
+    for (const live of this.mods.values()) if (live.lfo && live.lfo.state !== "started") live.lfo.start();
   }
 
   stop(): void {
     this.tick?.stop();
     this.tick?.dispose();
     this.tick = null;
-    for (const live of this.mods.values()) live.lfo?.stop();
+    for (const live of this.mods.values()) if (live.lfo?.state === "started") live.lfo.stop();
   }
 
   setBands(bands: number[]): void {

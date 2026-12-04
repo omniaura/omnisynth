@@ -38,6 +38,8 @@ test("errors: unknown flag, missing value, bad number, short options", () => {
   assert.throws(() => parseArgs(["--bogus"], specs), ArgError);
   assert.throws(() => parseArgs(["--out"], specs), /needs a value/);
   assert.throws(() => parseArgs(["--out", "--json"], specs), /needs a value/);
+  assert.throws(() => parseArgs(["--out", "-x"], specs), /needs a value/);
+  assert.equal(str(parseArgs(["--out", "-"], specs).flags, "out"), "-");
   assert.throws(() => parseArgs(["--seconds", "ten"], specs), /expects a number/);
   assert.throws(() => parseArgs(["-o", "x"], specs), /short option/);
   assert.throws(() => parseArgs(["--stems=maybe"], specs), /boolean/);

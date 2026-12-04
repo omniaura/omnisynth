@@ -26,6 +26,9 @@
     "test:cli:smoke": "node --test cli/test/smoke/*.test.ts"
   },
   "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=22.18"
+  },
   "dependencies": {
     "@codemirror/commands": "^6.10.1",
     "@codemirror/lang-javascript": "^6.2.4",

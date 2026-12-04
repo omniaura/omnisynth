@@ -9,12 +9,13 @@ cask "omnisynth-app" do
   desc "LLM-native DAW for electronic music"
   homepage "https://github.com/omniaura/omnisynth"
 
+  # The bundled launcher installs as `omnisynth`, like the CLI formula.
+  conflicts_with formula: "omnisynth"
   depends_on arch: :arm64
   depends_on macos: :monterey
 
   app "OmniSynth.app"
   # The app's bundled CLI: runs on the app's own Electron and Chromium.
-  conflicts_with formula: "omnisynth"
   binary "#{appdir}/OmniSynth.app/Contents/Resources/bin/omnisynth"
 
   zap trash: [

@@ -14,7 +14,7 @@ import { bpmToCps } from "./args.ts";
 import { ROOT, openRenderHost, type RenderHost } from "./browser.ts";
 import { DEFAULT_COMPOSE_MODEL, TASTE_QUERIES, chat, credits, resolveRouterCredential, saveMemory, searchTaste, tasteToText, type ChatMessage, type ToolDefinition } from "./ditto.ts";
 import { checkStrudel, renderInput, songLength, validateSong, type CheckReport } from "./render.ts";
-import { BANK_PRESETS, directiveBanks } from "./samples.ts";
+import { BANK_PRESETS, directiveBanks, resolveBanks, urlPolicy } from "./samples.ts";
 
 export interface ComposeOptions {
   brief: string;
@@ -147,7 +147,9 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
         opts.log(`taste lookup failed: ${(error as Error).message}`);
       }
     }
-    host = await openRenderHost({ seed: opts.seed, offline: opts.offline, log: opts.log });
+    // The model writes the code: its assets may only come from known sample hosts or
+    // hosts the user named with --samples (never internal or IP-literal addresses).
+    host = await openRenderHost({ seed: opts.seed, offline: opts.offline, log: opts.log, allowUrl: urlPolicy(resolveBanks(opts.samples ?? [])) });
     const maxPreview = 20;
     const isStrudel = opts.engine === "strudel";
     const tone = isStrudel ? null : ((await host.page.evaluate(() => window.omnisynthRender.toneInstruments())) as { all: string[] });
@@ -162,7 +164,8 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
     ].filter(Boolean).join("\n\n");
     const messages: ChatMessage[] = [{ role: "system", content: system }, { role: "user", content: user }];
     const tools = isStrudel ? strudelTools(maxPreview) : toneTools(maxPreview);
-    const banksFor = (code: string) => [...(opts.samples ?? []), ...directiveBanks(code)];
+    // Directive banks in generated code are limited to presets; URLs only come from the user's --samples.
+    const banksFor = (code: string) => [...(opts.samples ?? []), ...directiveBanks(code).filter((name) => Object.hasOwn(BANK_PRESETS, name))];
     const maxTurns = opts.maxTurns ?? 16;
     let final: { text: string; title: string; notes: string } | null = null;
     let lastErrors = 0;

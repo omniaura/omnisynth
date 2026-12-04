@@ -53,6 +53,21 @@ function filter(input: Float32Array, f: Biquad): Float64Array {
   return out;
 }
 
+/**
+ * BS.1770 channel weights for the usual WAV channel orders: front channels 1.0,
+ * surrounds 1.41, LFE excluded (4 = quad L R Ls Rs, 5 = L R C Ls Rs,
+ * 6 = 5.1 and 8 = 7.1 as L R C LFE …). Other counts weight every channel 1.0.
+ */
+export function loudnessWeights(count: number): number[] {
+  const layouts: Record<number, number[]> = {
+    4: [1, 1, 1.41, 1.41],
+    5: [1, 1, 1, 1.41, 1.41],
+    6: [1, 1, 1, 0, 1.41, 1.41],
+    8: [1, 1, 1, 0, 1.41, 1.41, 1.41, 1.41],
+  };
+  return layouts[count] ?? Array.from({ length: count }, () => 1);
+}
+
 /** Integrated loudness in LUFS (BS.1770-4, 400 ms blocks, 75% overlap, -70 LUFS absolute and -10 LU relative gates). */
 export function integratedLoudness(channels: Float32Array[], sampleRate: number): number {
   const frames = channels[0]?.length ?? 0;
@@ -60,7 +75,9 @@ export function integratedLoudness(channels: Float32Array[], sampleRate: number)
   const hop = Math.round(0.1 * sampleRate);
   if (frames < block) return -Infinity;
   const [shelf, hp] = kWeightingFilters(sampleRate);
-  const weighted = channels.slice(0, 2).map((c) => {
+  const gains = loudnessWeights(channels.length);
+  const measured = channels.map((c, i) => ({ c, g: gains[i] })).filter((x) => x.g > 0);
+  const weighted = measured.map(({ c }) => {
     const a = filter(c, shelf);
     const f32 = new Float32Array(a.length);
     for (let i = 0; i < a.length; i++) f32[i] = a[i];
@@ -75,7 +92,7 @@ export function integratedLoudness(channels: Float32Array[], sampleRate: number)
   const powers: number[] = [];
   for (let start = 0; start + block <= frames; start += hop) {
     let z = 0;
-    for (const p of prefix) z += (p[start + block] - p[start]) / block;
+    for (let ch = 0; ch < prefix.length; ch++) z += (measured[ch].g * (prefix[ch][start + block] - prefix[ch][start])) / block;
     powers.push(z);
   }
   const lufs = (z: number) => -0.691 + 10 * Math.log10(z);

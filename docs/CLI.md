@@ -317,6 +317,15 @@ samples('github:tidalcycles/dirt-samples')   // also works; the CLI awaits it be
 
 Any `https://…` sample map or `github:user/repo[/branch]` works too.
 
+**Where assets may come from.** `render`, `check` and `sounds` run your own
+files, which may load assets from anywhere. `compose` runs model-written code,
+so its render host fetches only over https from the hosts the presets and
+soundfonts use (`raw.githubusercontent.com`, `felixroos.github.io`,
+`shabda.ndre.gr`, `codeberg.org`) plus hosts you pass with `--samples`.
+`// @samples` directives in generated code may only name presets, and
+loopback, private, link-local and IP-literal addresses are refused unless you
+named them yourself. Blocked requests show up as `asset failed: … (blocked: …)`.
+
 **Cache.** Every HTTP(S) request the render page makes (sample maps, sample
 audio, soundfont data) is intercepted with Playwright route handling and served
 from `~/.cache/omnisynth/samples/<host>/<sha256(url)>` (`$XDG_CACHE_HOME` and

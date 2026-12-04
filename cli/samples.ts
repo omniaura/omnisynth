@@ -149,6 +149,46 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
+/**
+ * Hosts the bank presets and Strudel's soundfont/sample loaders fetch from.
+ * `compose` runs model-written code, so its render host only reaches these
+ * (plus hosts the user named with --samples); see urlPolicy().
+ */
+export const TRUSTED_ASSET_HOSTS = ["raw.githubusercontent.com", "felixroos.github.io", "shabda.ndre.gr", "codeberg.org"];
+
+/** Hostname a sample source fetches from (github: shorthands go to raw.githubusercontent.com). */
+export function sourceHost(source: string): string | null {
+  const raw = source.replace(/^alias:/, "");
+  if (raw.startsWith("github:")) return "raw.githubusercontent.com";
+  return URL.parse(raw)?.hostname.toLowerCase() ?? null;
+}
+
+/** Loopback, private, link-local, unique-local, `.local`/`.internal` names and every IP literal. */
+export function isInternalHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal") || !h.includes(".")) return true;
+  return /^[\d.]+$/.test(h) || h.includes(":");
+}
+
+/**
+ * URL policy for a render host that runs untrusted (model-written) code:
+ * https only, to TRUSTED_ASSET_HOSTS or a host the user passed via --samples.
+ * Returns why a URL is blocked, or null when it may be fetched.
+ */
+export function urlPolicy(userSources: string[] = []): (url: string) => string | null {
+  const userHosts = new Set(userSources.map(sourceHost).filter((h): h is string => Boolean(h)));
+  return (url) => {
+    const u = URL.parse(url);
+    if (!u) return "not a URL";
+    const host = u.hostname.toLowerCase();
+    if (userHosts.has(host)) return null;
+    if (u.protocol !== "https:") return "only https asset URLs are allowed for generated code";
+    if (isInternalHost(host)) return "internal and IP-literal hosts are blocked for generated code";
+    if (!TRUSTED_ASSET_HOSTS.includes(host)) return `host ${host} is not a known sample host; pass it with --samples to allow it`;
+    return null;
+  };
+}
+
 /** Banks named by `// @samples a,b` directive comments in Strudel code. */
 export function directiveBanks(code: string): string[] {
   const out: string[] = [];

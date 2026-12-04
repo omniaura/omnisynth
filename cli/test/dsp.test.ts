@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applyFades, integratedLoudness, limit, normalizeLoudness, samplePeak, toDb } from "../dsp.ts";
+import { applyFades, integratedLoudness, limit, loudnessWeights, normalizeLoudness, samplePeak, toDb } from "../dsp.ts";
 import { analyzePcm } from "../analyze.ts";
 import { chordSymbols, directiveMeter, secondsPerBar, songLength, withSongTempo } from "../render.ts";
 import { directiveBanks, resolveBanks } from "../samples.ts";
@@ -93,4 +93,16 @@ test("chord symbols are collected from literals and constants; @meter directives
   assert.deepEqual(chordSymbols(code).sort(), ["Ab^9", "B7sus4", "C9sus4", "Db^9", "Eb13sus", "Fm9"]);
   assert.deepEqual(directiveMeter("// @meter 11/8\nsetcpm(24)"), [11, 8]);
   assert.equal(directiveMeter("setcpm(24)"), undefined);
+});
+
+test("loudness weights multichannel layouts per BS.1770 (LFE excluded, surrounds +1.5 dB)", () => {
+  const sr = 48000;
+  const tone = (amp: number) => Float32Array.from({ length: sr * 2 }, (_, i) => amp * Math.sin((2 * Math.PI * 1000 * i) / sr));
+  const silent = () => new Float32Array(sr * 2);
+  const front = integratedLoudness([tone(0.25), tone(0.25)], sr);
+  const withLfe = integratedLoudness([tone(0.25), tone(0.25), silent(), tone(0.9), silent(), silent()], sr);
+  assert.ok(Math.abs(withLfe - front) < 0.01, `LFE changed loudness: ${front} vs ${withLfe}`);
+  const quadSurroundOnly = integratedLoudness([silent(), silent(), tone(0.25), tone(0.25)], sr);
+  assert.ok(Math.abs(quadSurroundOnly - front - 10 * Math.log10(1.41)) < 0.01, `${quadSurroundOnly} vs ${front}`);
+  assert.deepEqual(loudnessWeights(2), [1, 1]);
 });

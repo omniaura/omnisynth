@@ -156,6 +156,8 @@ export interface HostOptions {
   seed?: number;
   offline?: boolean;
   log?: (message: string) => void;
+  /** Gate for external asset URLs (see samples.ts urlPolicy): a reason blocks the request. */
+  allowUrl?: (url: string) => string | null;
 }
 
 function chromiumPath(): string | undefined {
@@ -244,6 +246,12 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
       // Compare parsed origins: a prefix match would let http://127.0.0.1:PORT@other.host/ through.
       if (url.startsWith("data:") || url.startsWith("blob:") || URL.parse(url)?.origin === origin) return route.continue();
       if (!/^https?:/.test(url) || route.request().method() !== "GET") return route.abort();
+      const blocked = opts.allowUrl?.(url);
+      if (blocked) {
+        stats.failures.push(`${url} (blocked: ${blocked})`);
+        log(`asset blocked: ${url} (${blocked})`);
+        return route.abort("blockedbyclient");
+      }
       try {
         const entry = await cachedFetch(url, Boolean(opts.offline), stats);
         await route.fulfill({ status: entry.status, contentType: entry.contentType, body: entry.body, headers: { "Access-Control-Allow-Origin": "*" } });

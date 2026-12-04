@@ -534,5 +534,12 @@ export async function runAndExit(argv = process.argv.slice(2)): Promise<never> {
   const code = await main(argv);
   const drain = (stream: NodeJS.WriteStream) => new Promise<void>((resolve) => (stream.writableLength ? stream.write("", () => resolve()) : resolve()));
   await Promise.race([Promise.all([drain(process.stdout), drain(process.stderr)]), new Promise((r) => setTimeout(r, 5000).unref())]);
+  // Inside the app's Electron, exit through Electron (it tears down renderers and
+  // the GPU process in order); process.exit there can race renderer shutdown.
+  if (inElectronMain()) {
+    const { app } = await import("electron");
+    app.exit(code);
+    return new Promise<never>(() => {});
+  }
   process.exit(code);
 }

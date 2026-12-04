@@ -40,6 +40,12 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     if (new URL(url).origin === origin) return net.fetch(request, { bypassCustomProtocolHandlers: true });
     // Same as the Playwright host (route.abort): a network error, not an HTTP response.
     if (request.method !== "GET") return Response.error();
+    const blocked = opts.allowUrl?.(url);
+    if (blocked) {
+      stats.failures.push(`${url} (blocked: ${blocked})`);
+      log(`asset blocked: ${url} (${blocked})`);
+      return Response.error();
+    }
     try {
       const entry = await cachedFetch(url, Boolean(opts.offline), stats);
       return new Response(new Uint8Array(entry.body), { status: entry.status, headers: { "Content-Type": entry.contentType, "Access-Control-Allow-Origin": "*" } });
@@ -78,6 +84,17 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   const destroy = (win: ElectronWindow) => {
     if (!win.isDestroyed()) win.destroy();
   };
+  /** Destroy a window and wait (bounded) until Electron reports it closed, so exit never races renderer teardown. */
+  const closeWindow = (win: ElectronWindow) =>
+    new Promise<void>((resolve) => {
+      if (win.isDestroyed()) return resolve();
+      const timer = setTimeout(resolve, 3000);
+      win.once("closed", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      win.destroy();
+    });
 
   try {
     let current = await openPage();
@@ -103,7 +120,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
         destroy(old);
       },
       async close() {
-        for (const win of windows) destroy(win);
+        await Promise.all([...windows].map(closeWindow));
         ses.protocol.unhandle("http");
         ses.protocol.unhandle("https");
         server.closeAllConnections();

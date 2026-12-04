@@ -61,8 +61,8 @@ export function songLength(song: SongFile, fallbackBars = 8): { seconds: number;
   let t = 0;
   let bars = 0;
   const sections = order.map((id) => {
-      const s = byId.get(id)!;
-      if (!Number.isInteger(s.bars) || s.bars < 1) throw new Error(`section "${id}" must have a positive integer bars count (got ${JSON.stringify(s.bars)})`);
+    const s = byId.get(id)!;
+    if (!Number.isInteger(s.bars) || s.bars < 1) throw new Error(`section "${id}" must have a positive integer bars count (got ${JSON.stringify(s.bars)})`);
     const m = s.timeSignature ?? meter;
     const b = s.bpm ?? bpm;
     const seconds = s.bars * secondsPerBar(b, m);

@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { _electron as electron } from "playwright-core";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { withCleanup } from "./with-cleanup.mjs";
 
 const executablePath = process.argv[2];
 if (!executablePath) throw new Error("Usage: node scripts/package-smoke.mjs /path/to/OmniSynth.app/Contents/MacOS/OmniSynth");
 mkdirSync(".tmp", { recursive: true });
+// A report or screenshot from an earlier run must never stand in for this one.
+for (const stale of ["release/package-qa.json", "release/package-qa.png", "release/package-qa-failure.png"]) rmSync(stale, { force: true });
 const root = mkdtempSync(resolve(".tmp/package-qa-"));
 const home = join(root, "home");
 const profile = join(home, "Library", "Application Support", "OmniSynth");

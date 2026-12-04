@@ -52,9 +52,7 @@ try {
     return response.json();
   };
   await page.getByTestId("music-engine").selectOption("strudel");
-  const invalid = await tool("evaluate_strudel", { code: "stack(" });
-  assert.equal(invalid.ok, true, JSON.stringify(invalid));
-  assert.match(invalid.result, /^Error:/);
+  assert.equal((await tool("evaluate_strudel", { code: "stack(" })).ok, false);
   const evaluated = await tool("evaluate_strudel", { code: 'setcpm(30); note("c3 eb3 g3 bb3").s("sine").gain(0.2)' });
   assert.equal(evaluated.ok, true, evaluated.error);
   assert.equal(JSON.parse(evaluated.result).playing, true);

@@ -233,7 +233,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
       const page = await context.newPage();
       page.on("pageerror", (error) => log(`page error: ${error.message}`));
       await page.goto(`${origin}/index.html`);
-      await page.waitForFunction(() => typeof window.omnisynthRender !== "undefined", undefined, { timeout: 30000 });
+      await page.waitForFunction(() => document.title === "omnisynth-render-ready", undefined, { timeout: 30000 });
       await page.evaluate(() => window.omnisynthRender.init());
       return page;
     };

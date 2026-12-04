@@ -114,34 +114,30 @@ export function estimateTempo(channels: Float32Array[], sampleRate: number): Tem
   if (x.length < sr * 4) return { bpm: 0, confidence: 0, alternative: 0 };
   const size = 1024;
   const hop = 256;
-  const hop = 256;
+  const fps = sr / hop;
   const count = Math.max(0, Math.floor((x.length - size) / hop) + 1);
-  const stride = Math.max(1, Math.ceil(count / 60000));
-  const frameCount = Math.ceil(count / stride);
-  const fps = sr / (hop * stride);
   const window = new Float64Array(size);
   for (let i = 0; i < size; i++) window[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / size);
   const top = Math.min(size / 2, Math.round(8000 / (sr / size)));
   const re = new Float64Array(size);
   const im = new Float64Array(size);
-  const flux = new Float64Array(frameCount);
+  const flux = new Float64Array(count);
   let prev = new Float64Array(top);
   let cur = new Float64Array(top);
-  for (let frame = 0; frame < frameCount; frame++) {
-    const off = frame * stride * hop;
+  for (let f = 0; f < count; f++) {
+    const off = f * hop;
     for (let i = 0; i < size; i++) {
       re[i] = x[off + i] * window[i];
       im[i] = 0;
     }
     fft(re, im);
     for (let k = 0; k < top; k++) cur[k] = Math.log1p(100 * Math.hypot(re[k], im[k]));
-    if (frame > 0) {
+    if (f > 0) {
       let s = 0;
       for (let k = 0; k < top; k++) s += Math.max(0, cur[k] - prev[k]);
-      flux[frame] = s;
+      flux[f] = s;
     }
     [prev, cur] = [cur, prev];
-  }
   }
   // Remove the local mean (adaptive threshold) and half-wave rectify.
   const w = Math.round(fps * 0.5);

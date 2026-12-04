@@ -36,7 +36,6 @@ function DittoCard() {
       return null;
     }
   });
-  });
   const sourceLabel = () => {
     switch (status()?.source) {
       case "cli":

@@ -158,7 +158,6 @@ export function estimateTempo(channels: Float32Array[], sampleRate: number): Tem
   const at = (lagFloat: number) => {
     const l = Math.floor(lagFloat);
     if (l < 1 || l + 1 > maxLag) return 0;
-    const t = lagFloat - l;
     // Peak-pick within ±1 frame to absorb tempo quantization.
     const lo = Math.max(1, l - 1);
     const hi = Math.min(maxLag, l + 2);

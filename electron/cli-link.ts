@@ -61,7 +61,7 @@ export function planCliLink(launcher: string, opts: { home: string; path: string
       else if (/\/Cellar\/|\/homebrew\//i.test(to)) {
         skipped.push(`${target}: managed by Homebrew (${to})`);
         continue;
-      else if (/OmniSynth\.app\/Contents\/Resources\/bin\/omnisynth$/i.test(to)) action = "replace";
+      } else if (/OmniSynth\.app\/Contents\/Resources\/bin\/omnisynth$/i.test(to)) action = "replace";
       else {
         skipped.push(`${target}: an unrelated link is already there`);
         continue;

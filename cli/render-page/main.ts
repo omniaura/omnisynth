@@ -627,6 +627,17 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
     const onset = hap.whole!.begin.valueOf() / o.tempo - o.from;
     if (onset >= 0 && onset < o.seconds) voices.push({ index: i + 1, hap, onset });
   });
+  // superdough creates an orbit's bus when that orbit first plays, and `duckorbit` fails
+  // ("duck target orbit N does not exist") when its target has not played yet, which is
+  // always the case in a stem pass for another orbit. Create every orbit and duck target up front.
+  const orbitNums = new Set<number>();
+  for (const v of voices) {
+    const value = v.hap.value as Record<string, unknown> | null;
+    orbitNums.add(orbitOf(v.hap));
+    for (const d of [value?.duckorbit].flat()) if (d !== undefined && d !== null && Number.isFinite(Number(d))) orbitNums.add(Number(d));
+  }
+  const controller = (webaudio as unknown as { getSuperdoughAudioController?: () => { getOrbit: (n: number, channels: number[]) => unknown } }).getSuperdoughAudioController?.();
+  for (const n of [...orbitNums].sort((a, b) => a - b)) controller?.getOrbit(n, [0, 1]);
   const active: Array<{ end: number; handle: { node?: { gain?: AudioParam }; stop?: (t: number) => void } }> = [];
   let next = 0;
   let stolen = 0;
@@ -671,7 +682,16 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
         } as typeof WeakRef;
       }
       try {
-        await playVoice(value, onset, hap.duration.valueOf() / o.tempo, o.tempo, hap.whole!.begin.valueOf());
+        try {
+          await playVoice(value, onset, hap.duration.valueOf() / o.tempo, o.tempo, hap.whole!.begin.valueOf());
+        } catch (error) {
+          // superdough schedules a duck callback at t - 10 ms, which throws for a hit in the
+          // first 10 ms of the render. Play the hit without that one duck rather than drop it.
+          if (value.duckorbit === undefined || onset >= 0.02) throw error;
+          delete value.duckorbit;
+          pushLog(`duckorbit on the hit at ${onset.toFixed(3)}s was skipped (superdough cannot duck in the first 10 ms)`);
+          await playVoice(value, onset, hap.duration.valueOf() / o.tempo, o.tempo, hap.whole!.begin.valueOf());
+        }
       } catch (error) {
         skipped++;
         pushLog(`skipped a ${String(value.s ?? value.note ?? "voice")} event at ${onset.toFixed(2)}s: ${error instanceof Error ? error.message : String(error)}`);

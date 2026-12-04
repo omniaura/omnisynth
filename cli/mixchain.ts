@@ -1,0 +1,139 @@
+/**
+ * Post-render mix chain for `render`: per-orbit and master processing that
+ * Strudel itself lacks (peaking and shelf EQ, compression, a harmonic bass
+ * exciter, saturation, mono below a frequency, width), configured from a
+ * `--mix mix.json` file or an `@mix` comment in the Strudel file:
+ *
+ *   /* @mix {
+ *     "orbits": {
+ *       "2": { "eq": [{ "type": "peak", "hz": 2600, "db": -3, "q": 1.2 }, { "type": "hpf", "hz": 200 }] },
+ *       "3": { "exciter": { "from": 40, "to": 150, "amount": 0.6, "mix": 0.7 }, "monoBelow": 150 }
+ *     },
+ *     "master": { "monoBelow": 150, "eq": [{ "type": "peak", "hz": 200, "db": -1.5 }] }
+ *   } *\/
+ *
+ * or a single line: `// @mix {"master": {"monoBelow": 150}}`.
+ * With orbit settings, render renders every orbit as a stem, processes each,
+ * and sums them into the mix before --normalize.
+ */
+import { round } from "./dsp.ts";
+import { compress } from "./phone.ts";
+import { applyEq, type EqBand, exciter, type ExciterOptions, monoBelow, saturate } from "./master.ts";
+
+export interface FxSettings {
+  /** dB. */
+  gain?: number;
+  eq?: EqBand[];
+  /** Shorthands for one hpf/lpf band (Hz). */
+  hpf?: number;
+  lpf?: number;
+  exciter?: ExciterOptions;
+  /** tanh saturation drive 0..1. */
+  saturate?: number;
+  compress?: { thresholdDb: number; ratio: number; attackMs?: number; releaseMs?: number; makeupDb?: number };
+  /** Hz below which this signal is mono. */
+  monoBelow?: number;
+  /** Stereo width: 0 = mono, 1 = unchanged, up to 2. */
+  width?: number;
+}
+
+export interface MixConfig {
+  orbits?: Record<string, FxSettings>;
+  master?: FxSettings;
+}
+
+const FX_KEYS = new Set(["gain", "eq", "hpf", "lpf", "exciter", "saturate", "compress", "monoBelow", "width"]);
+
+function validateFx(where: string, fx: unknown): FxSettings {
+  if (typeof fx !== "object" || fx === null || Array.isArray(fx)) throw new Error(`${where}: expected an object`);
+  for (const k of Object.keys(fx)) if (!FX_KEYS.has(k)) throw new Error(`${where}: unknown setting "${k}" (${[...FX_KEYS].join(", ")})`);
+  const f = fx as FxSettings;
+  const isNum = (v: unknown) => typeof v === "number" && Number.isFinite(v);
+  for (const k of ["gain", "hpf", "lpf", "saturate", "monoBelow", "width"] as const) if (f[k] !== undefined && !isNum(f[k])) throw new Error(`${where}.${k}: expected a number`);
+  if (f.eq !== undefined) {
+    if (!Array.isArray(f.eq)) throw new Error(`${where}.eq: expected an array of bands`);
+    f.eq.forEach((b, i) => {
+      if (!b || typeof b !== "object" || !["peak", "lowshelf", "highshelf", "hpf", "lpf", "notch"].includes(b.type)) throw new Error(`${where}.eq[${i}].type must be peak, lowshelf, highshelf, hpf, lpf or notch`);
+      if (!isNum(b.hz) || b.hz <= 0) throw new Error(`${where}.eq[${i}].hz must be a positive number`);
+    });
+  }
+  if (f.compress !== undefined && (!isNum(f.compress.thresholdDb) || !isNum(f.compress.ratio) || f.compress.ratio < 1)) throw new Error(`${where}.compress needs thresholdDb and ratio >= 1`);
+  if (f.width !== undefined && (f.width < 0 || f.width > 2)) throw new Error(`${where}.width must be 0..2`);
+  return f;
+}
+
+export function parseMixConfig(raw: unknown, source = "mix config"): MixConfig {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error(`${source}: expected a JSON object with "orbits" and/or "master"`);
+  for (const k of Object.keys(raw)) if (k !== "orbits" && k !== "master") throw new Error(`${source}: unknown key "${k}" (orbits, master)`);
+  const r = raw as MixConfig;
+  const orbits: Record<string, FxSettings> = {};
+  if (r.orbits !== undefined) {
+    if (typeof r.orbits !== "object" || r.orbits === null || Array.isArray(r.orbits)) throw new Error(`${source}.orbits: expected an object keyed by orbit number`);
+    for (const [k, v] of Object.entries(r.orbits)) {
+      if (!/^\d+$/.test(k)) throw new Error(`${source}.orbits: keys are orbit numbers, got "${k}"`);
+      orbits[k] = validateFx(`${source}.orbits.${k}`, v);
+    }
+  }
+  return { ...(r.orbits !== undefined ? { orbits } : {}), ...(r.master !== undefined ? { master: validateFx(`${source}.master`, r.master) } : {}) };
+}
+
+/** `// @mix {json}` on one line, or a `/* @mix {json} *\/` block. */
+export function directiveMix(code: string): MixConfig | undefined {
+  const block = /\/\*\s*@mix\s+([\s\S]*?)\*\//.exec(code);
+  const line = /^\s*\/\/\s*@mix\s+(.+)$/m.exec(code);
+  const text = block?.[1] ?? line?.[1];
+  if (!text) return undefined;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (error) {
+    throw new Error(`@mix directive is not valid JSON: ${(error as Error).message}`);
+  }
+  return parseMixConfig(raw, "@mix");
+}
+
+/** Apply settings in place: gain, EQ, exciter, saturation, compression, mono-below, width. Returns what was done. */
+export function applyFx(channels: Float32Array[], sampleRate: number, fx: FxSettings): string[] {
+  const done: string[] = [];
+  if (fx.gain) {
+    const g = Math.pow(10, fx.gain / 20);
+    for (const c of channels) for (let i = 0; i < c.length; i++) c[i] *= g;
+    done.push(`gain ${fx.gain} dB`);
+  }
+  const bands: EqBand[] = [...(fx.hpf ? [{ type: "hpf" as const, hz: fx.hpf }] : []), ...(fx.lpf ? [{ type: "lpf" as const, hz: fx.lpf }] : []), ...(fx.eq ?? [])];
+  if (bands.length) {
+    applyEq(channels, sampleRate, bands);
+    done.push(`eq ${bands.map((b) => `${b.type} ${b.hz} Hz${b.db !== undefined ? ` ${b.db} dB` : ""}`).join(", ")}`);
+  }
+  if (fx.exciter) {
+    const r = exciter(channels, sampleRate, fx.exciter);
+    done.push(`exciter ${fx.exciter.from ?? 40}–${fx.exciter.to ?? 150} Hz → harmonics at ${r.addedDb} dB`);
+  }
+  if (fx.saturate) {
+    saturate(channels, fx.saturate);
+    done.push(`saturate ${fx.saturate}`);
+  }
+  if (fx.compress) {
+    const gr = compress(channels, sampleRate, { attackMs: 10, releaseMs: 120, ...fx.compress });
+    done.push(`compress ${fx.compress.ratio}:1 at ${fx.compress.thresholdDb} dB (max ${round(gr, 1)} dB)`);
+  }
+  if (fx.monoBelow) {
+    monoBelow(channels, sampleRate, fx.monoBelow);
+    done.push(`mono below ${fx.monoBelow} Hz`);
+  }
+  if (fx.width !== undefined && fx.width !== 1 && channels.length > 1) {
+    const [L, R] = channels;
+    for (let i = 0; i < L.length; i++) {
+      const m = (L[i] + R[i]) / 2;
+      const s = ((L[i] - R[i]) / 2) * fx.width;
+      L[i] = m + s;
+      R[i] = m - s;
+    }
+    done.push(`width ${fx.width}`);
+  }
+  return done;
+}
+
+export function hasOrbitFx(mix: MixConfig | undefined): boolean {
+  return !!mix?.orbits && Object.keys(mix.orbits).length > 0;
+}

@@ -1,6 +1,7 @@
 /**
  * RIFF/WAVE encoding and decoding for the CLI. Encoding is deterministic
- * (no dither): float samples are clipped to [-1, 1] and rounded.
+ * (no dither): integer formats clip to [-1, 1] and round; 32-bit float keeps
+ * values beyond full scale (so a float render or stem never clips).
  */
 
 export type BitDepth = 16 | 24 | 32;
@@ -45,7 +46,7 @@ export function encodeWav(channels: Float32Array[], sampleRate: number, bitDepth
   for (let i = 0; i < frames; i++) {
     for (const channel of channels) {
       const raw = channel[i];
-      const s = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0;
+      const s = Number.isFinite(raw) ? (float ? raw : Math.max(-1, Math.min(1, raw))) : 0;
       if (float) view.setFloat32(offset, s, true);
       else if (bitDepth === 16) view.setInt16(offset, Math.round(s < 0 ? s * 0x8000 : s * 0x7fff), true);
       else {

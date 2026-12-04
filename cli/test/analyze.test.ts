@@ -91,3 +91,11 @@ test("A-law and other non-PCM WAVs go through ffmpeg; truncation comes from samp
   });
   withEnv({ OMNISYNTH_MAX_DECODED_BYTES: "100000" }, () => assert.throws(() => decodeAudioFile(alaw, { mode: "normalize" }), /holds in memory/));
 });
+
+test("a tiny analyze limit still analyzes at least one second", () => {
+  withEnv({ OMNISYNTH_ANALYZE_MAX_SECONDS: "0.0001" }, () => {
+    const r = decodeAudioFile(wav(3));
+    assert.equal(r.analyzedSeconds, 1);
+    assert.equal(r.truncated, true);
+  });
+});

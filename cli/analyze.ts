@@ -115,7 +115,8 @@ export function analyzePcm(channels: Float32Array[], sampleRate: number, opts: {
 /** Longest stretch analyze decodes; override with OMNISYNTH_ANALYZE_MAX_SECONDS. */
 export function maxAnalyzeSeconds(): number {
   const v = Number(process.env.OMNISYNTH_ANALYZE_MAX_SECONDS);
-  return Number.isFinite(v) && v > 0 ? v : 3600;
+  // At least one second, so a tiny setting cannot yield an empty analysis.
+  return Number.isFinite(v) && v > 0 ? Math.max(1, v) : 3600;
 }
 /** Decoded float32 audio held in memory at most (OMNISYNTH_MAX_DECODED_BYTES overrides, for tests). */
 function maxDecodedBytes(): number {
@@ -219,7 +220,7 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
       const wav = decodeWav(new Uint8Array(readFileSync(file)));
       const frames = wav.channels[0]?.length ?? 0;
       if (mode === "analyze" && frames > capFrames) {
-        return { ...wav, channels: wav.channels.map((c) => c.slice(0, capFrames)), via: "wav", analyzedSeconds: round(capFrames / wav.sampleRate, 3), truncated: true };
+        return { ...wav, channels: wav.channels.map((c) => c.subarray(0, capFrames)), via: "wav", analyzedSeconds: round(capFrames / wav.sampleRate, 3), truncated: true };
       }
       return { ...wav, via: "wav", analyzedSeconds: round(frames / wav.sampleRate, 3), truncated: false };
     }
@@ -229,12 +230,15 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
   const tmp = join(dir, "audio.wav");
   try {
     if (mode === "normalize") {
-      runFfmpeg(file, [], tmp);
-      // Exact decoded size from what ffmpeg produced (float32, real channel count).
+      // -fs stops ffmpeg once the output passes the bound, so an oversized input never
+      // fills the disk; reaching the limit means the audio is too large.
+      const limitBytes = maxDecodedBytes() + 4096;
+      runFfmpeg(file, ["-fs", String(limitBytes)], tmp);
       const produced = readWavHeader(tmp);
       if (!produced) throw new Error(`cannot decode ${file}: ffmpeg produced no audio`);
+      // Exact decoded size from what ffmpeg produced (float32, real channel count).
       const bytes = produced.frames * produced.channels * 4;
-      if (bytes > maxDecodedBytes()) throw tooLarge(file, bytes);
+      if (bytes > maxDecodedBytes() || statSync(tmp).size >= limitBytes) throw tooLarge(file, Math.max(bytes, statSync(tmp).size));
       const out = readFileSync(tmp);
       const wav = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)));
       return { ...wav, via: "ffmpeg", analyzedSeconds: round(wav.channels[0].length / wav.sampleRate, 3), truncated: false };
@@ -247,7 +251,7 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
     const wav = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)));
     const frames = wav.channels[0]?.length ?? 0;
     const truncated = frames > capFrames;
-    const channels = truncated ? wav.channels.map((c) => c.slice(0, capFrames)) : wav.channels;
+    const channels = truncated ? wav.channels.map((c) => c.subarray(0, capFrames)) : wav.channels;
     return { ...wav, channels, via: "ffmpeg", analyzedSeconds: round(channels[0].length / wav.sampleRate, 3), truncated };
   } finally {
     rmSync(dir, { recursive: true, force: true });

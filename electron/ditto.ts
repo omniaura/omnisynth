@@ -1,10 +1,8 @@
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import type { CreditSnapshot, DittoDeviceCode, DittoEndpoint, DittoStatus } from "../shared/ipc";
 import { deleteSecret, getSecret, setSecret } from "./secrets";
 import { detectDittoDesktop } from "./ditto-desktop";
+import { readHeydittoCliConfig, type HeydittoCliConfig } from "../shared/ditto-cli-login";
 
 /**
  * "Sign in with Ditto": the same browser device flow the heyditto CLI uses,
@@ -35,13 +33,8 @@ interface Session {
   endpoint?: DittoEndpoint;
 }
 
-function cliConfig(): { apiKey?: string; defaultEndpoint?: string } | undefined {
-  const dir = process.env.DITTO_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "heyditto", "cli");
-  try {
-    return JSON.parse(readFileSync(join(dir, "config.json"), "utf-8")) as { apiKey?: string; defaultEndpoint?: string };
-  } catch {
-    return undefined;
-  }
+function cliConfig(): HeydittoCliConfig | undefined {
+  return readHeydittoCliConfig();
 }
 
 /** The account credential: app login, then DITTO_API_KEY, then the heyditto CLI, then Ditto Desktop's linked account. */

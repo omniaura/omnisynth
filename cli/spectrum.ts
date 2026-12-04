@@ -58,7 +58,7 @@ export interface Biquad {
   a2: number;
 }
 
-export type FilterKind = "lowpass" | "highpass" | "bandpass" | "peak" | "lowshelf" | "highshelf";
+export type FilterKind = "lowpass" | "highpass" | "bandpass" | "notch" | "peak" | "lowshelf" | "highshelf";
 
 /** RBJ cookbook biquad. `gainDb` applies to peak and shelves; `q` is Q (shelves use slope 1 when q is omitted). */
 export function biquad(kind: FilterKind, freq: number, sampleRate: number, q = Math.SQRT1_2, gainDb = 0): Biquad {
@@ -90,6 +90,14 @@ export function biquad(kind: FilterKind, freq: number, sampleRate: number, q = M
       b0 = alpha;
       b1 = 0;
       b2 = -alpha;
+      a0 = 1 + alpha;
+      a1 = -2 * cos;
+      a2 = 1 - alpha;
+      break;
+    case "notch":
+      b0 = 1;
+      b1 = -2 * cos;
+      b2 = 1;
       a0 = 1 + alpha;
       a1 = -2 * cos;
       a2 = 1 - alpha;
@@ -624,7 +632,6 @@ export function loudnessStats(channels: Float32Array[], sampleRate: number): Lou
     let z = 0;
     for (let j = k - 30; j < k; j++) z += steps[j];
     shortTerm.push(round(lufs(z / 30), 1));
-  }
   }
   return {
     integratedLufs: round(integrated),

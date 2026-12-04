@@ -364,3 +364,14 @@ test("listen: managed_media_unavailable on Ditto Router falls back to the Gemini
     server.close();
   }
 });
+
+test("notch EQ rejects its center frequency; label names keep '='", async () => {
+  const { eqFilters } = await import("../master.ts");
+  assert.ok(responseDb(eqFilters([{ type: "notch", hz: 1000, q: 4 }], sr), 1000, sr) < -60);
+  assert.ok(Math.abs(responseDb(eqFilters([{ type: "notch", hz: 1000, q: 4 }], sr), 100, sr)) < 0.5);
+  const { parseLabels } = await import("../mixcheck.ts");
+  assert.equal(parseLabels(["orbit2=rhodes=v2"]).orbit2, "rhodes=v2");
+  const p = parseMixConfig({ orbits: { "007": { gain: -1 } } });
+  assert.deepEqual(Object.keys(p.orbits ?? {}), ["7"]);
+  assert.throws(() => parseMixConfig({ master: { eq: [{ type: "peak", hz: 100, q: 0 }] } }), /q must be/);
+});

@@ -32,7 +32,7 @@ export function eqFilters(bands: EqBand[], sampleRate: number): Biquad[] {
   for (const b of bands) {
     if (!(b.hz > 0)) throw new Error(`EQ band needs hz > 0: ${JSON.stringify(b)}`);
     if (b.type === "hpf" || b.type === "lpf") out.push(...butterworth(b.type === "hpf" ? "highpass" : "lowpass", b.hz, sampleRate, Math.max(2, Math.round((b.order ?? 2) / 2) * 2)));
-    else if (b.type === "notch") out.push(biquad("peak", b.hz, sampleRate, b.q ?? 4, b.db ?? -12));
+    else if (b.type === "notch") out.push(biquad("notch", b.hz, sampleRate, b.q ?? 4));
     else if (b.type === "peak" || b.type === "lowshelf" || b.type === "highshelf") out.push(biquad(b.type, b.hz, sampleRate, b.q ?? (b.type === "peak" ? 1 : Math.SQRT1_2), b.db ?? 0));
     else throw new Error(`unknown EQ type "${(b as EqBand).type}" (peak, lowshelf, highshelf, hpf, lpf, notch)`);
   }

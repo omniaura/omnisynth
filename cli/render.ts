@@ -307,7 +307,7 @@ export interface RenderReport {
   output?: FileReport;
   stems?: Array<FileReport & { orbit: number; events: number }>;
   /** What the mix chain did, per orbit and on the master. */
-  mix?: { source: "--mix" | "@mix"; orbits: Record<string, string[]>; master: string[] };
+  mix?: { source: "--mix" | "@mix" | "--mono-below"; orbits: Record<string, string[]>; master: string[] };
   cache: { hits: number; misses: number; failures: string[]; cacheWarnings: string[] };
   logs?: string[];
   renderMs: number;
@@ -418,7 +418,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       await host.page.evaluate((i) => window.omnisynthRender.release(i), "main");
       const logs = [...r.logs];
       const mixConfig = opts.mix ?? directiveMix(input.code);
-      const mixSource: "--mix" | "@mix" = opts.mix ? "--mix" : "@mix";
+      const mixSource: "--mix" | "@mix" | "--mono-below" = opts.mix ? "--mix" : mixConfig ? "@mix" : "--mono-below";
       const mixDone: NonNullable<RenderReport["mix"]> = { source: mixSource, orbits: {}, master: [] };
       for (const k of Object.keys(mixConfig?.orbits ?? {})) if (!r.orbits.includes(Number(k))) logs.push(`mix chain: orbit ${k} has no events in this render; its settings were skipped`);
       // Orbit settings and --stems both need each orbit rendered on its own. Each renders in a
@@ -522,7 +522,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
     // The Tone engine cannot seek, so a range renders from the top and is trimmed.
     const skip = Math.round(start * sampleRate);
     if (skip) mix = mix.map((c) => c.slice(skip));
-    const toneMix: RenderReport["mix"] = opts.mix?.master || opts.monoBelow ? { source: "--mix", orbits: {}, master: [] } : undefined;
+    const toneMix: RenderReport["mix"] = opts.mix?.master || opts.monoBelow ? { source: opts.mix ? "--mix" : "--mono-below", orbits: {}, master: [] } : undefined;
     if (opts.mix?.master) toneMix!.master.push(...applyFx(mix, sampleRate, opts.mix.master));
     if (opts.monoBelow) {
       monoBelow(mix, sampleRate, opts.monoBelow);

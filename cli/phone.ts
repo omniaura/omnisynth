@@ -165,7 +165,7 @@ export interface BandSurvival {
 /** Per-band energy kept by the speaker's linear response, and the input's band shares. */
 export function bandSurvival(channels: Float32Array[], sampleRate: number, p: PhoneProfile): { bands: BandSurvival[]; totalKept: number } {
   const input = spectralFrames([mono(channels)], sampleRate);
-  const output = spectralFrames(phoneLinear(channels, sampleRate, p).slice(0, 1), sampleRate);
+  const output = spectralFrames([mono(phoneLinear(channels, sampleRate, p))], sampleRate);
   const sum = (s: typeof input, k: number) => s.band.reduce((a, f) => a + f[k], 0);
   const total = BANDS.reduce((a, _, k) => a + sum(input, k), 0);
   const totalOut = BANDS.reduce((a, _, k) => a + sum(output, k), 0);

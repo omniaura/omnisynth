@@ -972,7 +972,7 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
     if (stems.length) {
       phone.stems = stems.map((s) => {
         const before = spectralFrames([mono(s.channels)], sr);
-        const after = spectralFrames(phoneLinear(s.channels, sr, p).slice(0, 1), sr);
+        const after = spectralFrames([mono(phoneLinear(s.channels, sr, p))], sr);
         const e = (x: SpectralFrames) => x.band.reduce((a, f) => a + f.reduce((q, v) => q + v, 0), 0);
         const kept = e(before) > 0 ? e(after) / e(before) : 0;
         return { name: s.name, kept: round(kept, 2), lostPct: Math.round(Math.max(0, 1 - kept) * 100) };
@@ -982,7 +982,7 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
     // heard only through its beater/click and upper harmonics, mostly 1–4 kHz. Two measures at
     // each kick: the rise of the phone mix in 1–4 kHz (and in 300 Hz–1 kHz for body), and, with
     // a drum stem, the kick transient's level against the whole phone mix in 1–4 kHz.
-    const phoneMono = phoneLinear(channels, sr, p)[0];
+    const phoneMono = mono(phoneLinear(channels, sr, p));
     const band = (x: Float32Array, lo: number, hi: number) => filtered(x, [...butterworth("highpass", lo, sr, 4), ...butterworth("lowpass", hi, sr, 4)]);
     const clickEnv = rmsEnvelope(band(phoneMono, 1000, 4000), sr, 5, 10);
     const bodyEnv = rmsEnvelope(band(phoneMono, 300, 1000), sr, 5, 10);
@@ -1013,7 +1013,7 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
       let kickToMixDb: number | undefined;
       if (kickSrc) {
         // Kick-only signal: the drum stem's hits that start in the low band, 1–4 kHz through the phone, 30 ms after each kick.
-        const kEnv = rmsEnvelope(band(phoneLinear(kickSrc.channels, sr, p)[0], 1000, 4000), sr, 5, 10);
+        const kEnv = rmsEnvelope(band(mono(phoneLinear(kickSrc.channels, sr, p)), 1000, 4000), sr, 5, 10);
         kickToMixDb = round(median(stemKickTimes.map((t0) => {
           const k = peakAfter(kEnv, t0);
           const mx = peakAfter(clickEnv, t0);
@@ -1237,10 +1237,13 @@ export function parseRoles(values: string[]): Record<string, StemRole["role"]> {
 
 export function parseLabels(values: string[]): Record<string, string> {
   const out: Record<string, string> = {};
+  for (const v of values.flatMap((x) => x.split(","))) {
+    // Split at the first "=" only, so a name may itself contain "=".
     const eq = v.indexOf("=");
     const k = eq < 0 ? "" : v.slice(0, eq);
     const name = eq < 0 ? "" : v.slice(eq + 1);
-    if (!k || !name) throw new Error(`--label expects stem=name, got "${v}"`);
+    if (!k.trim() || !name.trim()) throw new Error(`--label expects stem=name, got "${v}"`);
     out[k.trim()] = name.trim();
+  }
   return out;
 }

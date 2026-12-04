@@ -480,7 +480,6 @@ async function run(argv: string[]): Promise<number> {
         const a = decodeAudioFile(p, { mode: "normalize" });
         return { name: basename(p), path: p, channels: a.channels, sampleRate: a.sampleRate };
       });
-      });
       const stems = allStems.filter((st) => !excluded.includes(st));
       // Music only: the mix minus narration / UI sounds, so their transients and bands are not
       // read as music-on-music problems.
@@ -559,7 +558,7 @@ async function run(argv: string[]): Promise<number> {
       const worse = cmp && (cmp.after.scores.headphones ?? 0) < (cmp.before.scores.headphones ?? 0);
       const payload = { ok: true, input: file, out: resolve(outPath), ...report, ...(masteredStems ? { stems: masteredStems } : {}), ...(cmp ? { mixcheck: cmp, headphonesWorse: worse } : {}) };
       out(json, payload, () => {
-        const lines = [`wrote ${payload.out} (${target}): ${report.inputLufs} → ${report.outputLufs} LUFS, true peak ${report.outputTruePeakDb} dBTP`, "changes:", ...report.changes.map((c) => `  - ${c}`), `dynamics: loudness range ${report.dynamics.lraBefore} → ${report.dynamics.lraAfter} LU · section contrast ${report.dynamics.contrastBefore} → ${report.dynamics.contrastAfter} dB · limiter budget ${report.peakBudgetDb === Infinity || report.peakBudgetDb === null ? "none (--loudness-first)" : `${report.peakBudgetDb} dB`}`, ...report.warnings.map((w) => `warning: ${w}`)];
+        const lines = [`wrote ${payload.out} (${target}): ${report.inputLufs} → ${report.outputLufs} LUFS, true peak ${report.outputTruePeakDb} dBTP`, "changes:", ...report.changes.map((c) => `  - ${c}`), `dynamics: loudness range ${report.dynamics.lraBefore} → ${report.dynamics.lraAfter} LU · section contrast ${Number.isFinite(report.dynamics.contrastBefore) ? report.dynamics.contrastBefore : "n/a"} → ${Number.isFinite(report.dynamics.contrastAfter) ? report.dynamics.contrastAfter : "n/a"} dB · limiter budget ${report.peakBudgetDb === Infinity || report.peakBudgetDb === null ? "none (--loudness-first)" : `${report.peakBudgetDb} dB`}`, ...report.warnings.map((w) => `warning: ${w}`)];
         if (masteredStems) lines.push(`mastered stems (32-bit float, sum to the mastered mix) in ${masteredStems.dir}: ${masteredStems.files.join(", ")}${masteredStems.harmonicsTo ? `; exciter harmonics added to ${masteredStems.harmonicsTo}` : ""}`);
         if (cmp) {
           lines.push("mixcheck before → after:");

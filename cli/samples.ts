@@ -142,6 +142,7 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
       return entry;
     } catch (error) {
       lastError = error;
+      if (attempt < 2) await new Promise<void>((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
     }
   }
   stats.failures.push(url);

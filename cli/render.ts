@@ -298,8 +298,9 @@ function finish(channels: Float32Array[], sampleRate: number, path: string, opts
       sampleRate,
       channels: channels.length,
       bitDepth: opts.bitDepth ?? 16,
-      peakDb: round(toDb(samplePeak(channels))),
-      lufs: round(integratedLoudness(channels, sampleRate)),
+      // Silence measures -Infinity, which JSON would turn into null.
+      peakDb: round(Math.max(-180, toDb(samplePeak(channels)))),
+      lufs: round(Math.max(-180, integratedLoudness(channels, sampleRate))),
       ...(normalize ? { normalize } : {}),
     },
     envelope,

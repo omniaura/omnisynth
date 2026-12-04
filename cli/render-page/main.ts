@@ -178,7 +178,11 @@ function init(): Promise<void> {
     webaudio.registerSynthSounds();
     webaudio.registerZZFXSounds?.();
     soundfonts.registerSoundfonts();
-  })());
+  })().catch((error) => {
+    // A failed setup must not poison later calls: let the next init() retry.
+    initialized = null;
+    throw error;
+  }));
 }
 
 async function evaluateCode(code: string, cpsOverride?: number): Promise<{ pattern: StrudelPattern | null; error: string | null; cps: number }> {

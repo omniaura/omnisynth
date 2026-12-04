@@ -84,6 +84,7 @@ async function generate() {
     ? args[args.indexOf("--prompt") + 1]
     : "Dark, driving 134 BPM acid techno with a rubbery 303 line, tight kick, offbeat hats, a short intro into a drop and an eerie break. Visuals: strobing magenta on black.";
   await t("prompt").fill(prompt);
+  const logBefore = await page.locator('[data-testid="conversation"] .chat-message, [data-testid="conversation"] .chat-activity').count();
   await t("generate").click();
   const started = Date.now();
   let sawBusy = false;
@@ -98,8 +99,10 @@ async function generate() {
     if (!busy) break;
   }
   console.log();
-  // A run that never showed Cancel never started; do not report it as a finished generation.
-  if (!sawBusy) throw new Error("generation never started (no Cancel button appeared); see the conversation log");
+  // A run that never showed Cancel and added nothing to the conversation never started;
+  // a fast run can finish between samples, so new conversation entries also count.
+  const logAfter = await page.locator('[data-testid="conversation"] .chat-message, [data-testid="conversation"] .chat-activity').count();
+  if (!sawBusy && logAfter <= logBefore) throw new Error("generation never started (no Cancel button appeared); see the conversation log");
   const log = await page.locator('[data-testid="conversation"] .chat-message, [data-testid="conversation"] .chat-activity').allInnerTexts();
   console.log("--- run log ---");
   for (const l of log) console.log(l);

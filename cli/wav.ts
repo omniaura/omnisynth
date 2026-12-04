@@ -35,6 +35,7 @@ export function encodeWav(channels: Float32Array[], sampleRate: number, bitDepth
   view.setUint16(20, float ? 3 : 1, true);
   view.setUint16(22, channels.length, true);
   view.setUint32(24, sampleRate, true);
+  if (sampleRate * blockAlign > 0xffffffff) throw new Error("encodeWav: byte rate exceeds the WAV header field");
   view.setUint32(28, sampleRate * blockAlign, true);
   view.setUint16(32, blockAlign, true);
   view.setUint16(34, bitDepth, true);

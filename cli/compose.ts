@@ -245,8 +245,10 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
     report.notes = notes;
     if (isStrudel) {
       const header = [`// ${title}`, `// omnisynth compose · Ditto Router (${model})`, `// brief: ${opts.brief.replace(/\s+/g, " ").slice(0, 200)}`].join("\n");
-      const banks = opts.samples?.length ? `// @samples ${opts.samples.join(",")}\n` : "";
-      writeFileSync(opts.out, `${header}\n${banks}${text.trim()}\n`);
+      // Bank directives first, so later renders of the saved file resolve the same banks.
+      const bankList = [...new Set(banksFor(text))];
+      const banks = bankList.length ? `// @samples ${bankList.join(",")}\n` : "";
+      writeFileSync(opts.out, `${banks}${header}\n${text.trim()}\n`);
     } else {
       const song = JSON.parse(text) as SongFile;
       writeFileSync(opts.out, JSON.stringify({ ...song, name: song.name || title }, null, 2) + "\n");

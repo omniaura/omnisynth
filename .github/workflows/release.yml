@@ -248,6 +248,7 @@ jobs:
             exit 0
           fi
           git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/omniaura/homebrew-tap.git" "$RUNNER_TEMP/tap"
+          mkdir -p "$RUNNER_TEMP/tap/Casks"
           node scripts/homebrew-formula.mjs cask --version "$VERSION" --sha256 "$ZIP_SHA256" > "$RUNNER_TEMP/tap/Casks/omnisynth-app.rb"
           cd "$RUNNER_TEMP/tap"
           git config user.name "github-actions[bot]"

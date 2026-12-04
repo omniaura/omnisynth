@@ -69,6 +69,8 @@ console.warn = (...args: unknown[]) => {
 // --- Strudel scope (mirrors @strudel/core repl's injected helpers) ---
 let cps = 0.5;
 let cpsLocked = false;
+/** setMaxPolyphony(n) from the code; offline renders otherwise never steal voices. */
+let userPolyphony: number | undefined;
 let pPatterns: Record<string, StrudelPattern> = {};
 let anonymousIndex = 0;
 let allTransforms: Array<(p: StrudelPattern) => StrudelPattern> = [];
@@ -116,6 +118,11 @@ function init(): Promise<void> {
         eachTransform = transform;
         return core.silence;
       },
+      setMaxPolyphony: (n: unknown) => {
+        const v = Math.floor(unpure(n));
+        userPolyphony = Number.isFinite(v) && v > 0 ? v : undefined;
+        return core.silence;
+      },
       samples: (...args: unknown[]) => track(webaudio.samples(...args)),
       aliasBank: (...args: unknown[]) => track(webaudio.aliasBank(...args)),
     };
@@ -152,6 +159,7 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
   resetScope();
   cps = 0.5;
   cpsLocked = false;
+  userPolyphony = undefined;
   if (cpsOverride && cpsOverride > 0) {
     cps = cpsOverride;
     cpsLocked = true;
@@ -379,10 +387,13 @@ async function renderDeterministically<T>(context: OfflineAudioContext, start: (
   };
   for (let t = step; t < context.length / context.sampleRate; t += step) {
     void context.suspend(t).then(async () => {
-      // Let already-posted `ended` events reach the queue, then apply them here.
-      await settle();
-      flushEnded();
-      await context.resume();
+      try {
+        // Let already-posted `ended` events reach the queue, then apply them here.
+        await settle();
+        flushEnded();
+      } finally {
+        await context.resume();
+      }
     });
   }
   deferEnded = true;
@@ -394,35 +405,140 @@ async function renderDeterministically<T>(context: OfflineAudioContext, start: (
   }
 }
 
-async function renderHaps(haps: Hap[], o: { tempo: number; seconds: number; tail: number; sampleRate: number; maxPolyphony: number; seed: number }): Promise<Rendered> {
+interface VoiceOptions {
+  tempo: number;
+  /** Render span in seconds of the pattern timeline: [from, from + seconds + tail). */
+  from: number;
+  seconds: number;
+  tail: number;
+  sampleRate: number;
+  seed: number;
+  /** Voice limit (oldest voice fades out over 0.25 s when exceeded); undefined = unlimited. */
+  maxPolyphony?: number;
+  /** Stem pass: only voices on this orbit sound; ducking from other orbits still applies. */
+  orbit?: number;
+}
+
+const orbitOf = (hap: Hap) => Number((hap.value as Record<string, unknown> | null)?.orbit ?? 1);
+
+/**
+ * Offline Strudel rendering, streamed. Voices are handed to superdough in onset
+ * order a short window ahead of the render position, at fixed suspension
+ * points, instead of all before rendering starts. That keeps the live graph
+ * small (render time stays linear in length) and lets released voices leave
+ * the graph. Superdough's own voice stealing (which assumes a live clock and,
+ * offline, fades every earlier note from t=0) is disabled; a polyphony limit
+ * from --max-polyphony or setMaxPolyphony() is applied here against the
+ * voices actually sounding at each onset.
+ */
+async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { scheduled: number; stolen: number; skipped: number }> {
   window.__omnisynthReseed?.(o.seed);
-  const frames = Math.max(1, Math.ceil((o.seconds + o.tail) * o.sampleRate));
+  const duration = o.seconds + o.tail;
+  const frames = Math.max(1, Math.ceil(duration * o.sampleRate));
   const context = new OfflineAudioContext(2, frames, o.sampleRate);
   webaudio.setAudioContext(context);
   webaudio.setSuperdoughAudioController(null);
   webaudio.resetGlobalEffects();
-  await webaudio.initAudio({ maxPolyphony: o.maxPolyphony });
-  // Calling superdough in ascending onset order matters for graph-state controls like `cut`.
-  // Each voice gets its own random stream derived from (seed, voice index): voices that draw
-  // random numbers (crackle, noise) then do not depend on how async work interleaves.
-  let index = 0;
-  for (const hap of haps) {
-    const onset = hap.whole!.begin.valueOf() / o.tempo;
-    if (onset >= o.seconds) break;
-    window.__omnisynthReseed?.(Math.imul(o.seed + 1, 0x9e3779b1) ^ Math.imul(++index, 0x85ebca6b));
-    try {
+  await webaudio.initAudio({ maxPolyphony: 1e9 });
+  webaudio.setMaxPolyphony(1e9);
+  const quantum = 128 / o.sampleRate;
+  const step = Math.max(quantum, Math.round(SUSPEND_EVERY_SECONDS / quantum) * quantum);
+  // Each voice is scheduled at least one step before its onset (latency compensation
+  // such as `stretch` moves onsets up to 40 ms earlier).
+  const ahead = 2 * step;
+  type Voice = { index: number; hap: Hap; onset: number };
+  const voices: Voice[] = [];
+  haps.forEach((hap, i) => {
+    const onset = hap.whole!.begin.valueOf() / o.tempo - o.from;
+    if (onset >= 0 && onset < o.seconds) voices.push({ index: i + 1, hap, onset });
+  });
+  const active: Array<{ end: number; handle: { node?: { gain?: AudioParam }; stop?: (t: number) => void } }> = [];
+  let next = 0;
+  let stolen = 0;
+  let skipped = 0;
+  const NativeWeakRef = globalThis.WeakRef;
+  const schedule = async (until: number) => {
+    while (next < voices.length && voices[next].onset < until) {
+      const { index, hap, onset } = voices[next++];
       hap.ensureObjectValue();
-      // superdough mutates the value it gets (bank prefix, duration); haps can share
-      // value objects (ply, stems re-render), so hand it a copy.
-      await webaudio.superdough({ ...(hap.value as Record<string, unknown>) }, onset, hap.duration.valueOf() / o.tempo, o.tempo, hap.whole!.begin.valueOf());
-    } catch (error) {
-      pushLog(error instanceof Error ? error.message : String(error));
+      const value = { ...(hap.value as Record<string, unknown>) };
+      const sounding = o.orbit === undefined || orbitOf(hap) === o.orbit;
+      if (!sounding) {
+        // Keep other orbits' ducking in a stem pass; nothing else from them.
+        if (value.duckorbit === undefined) continue;
+        value.gain = 0;
+      }
+      // Each voice draws from its own random stream (seed, voice index), so voices that use
+      // randomness (noise, crackle) do not depend on how async work interleaves.
+      window.__omnisynthReseed?.(Math.imul(o.seed + 1, 0x9e3779b1) ^ Math.imul(index, 0x85ebca6b));
+      if (o.maxPolyphony) {
+        for (let i = active.length - 1; i >= 0; i--) if (active[i].end <= onset) active.splice(i, 1);
+        while (active.length >= o.maxPolyphony) {
+          const victim = active.shift()!;
+          const gain = victim.handle.node?.gain;
+          try {
+            gain?.cancelAndHoldAtTime(onset);
+            gain?.linearRampToValueAtTime(0, onset + 0.25);
+            victim.handle.stop?.(onset + 0.25);
+          } catch {
+            /* already stopped */
+          }
+          stolen++;
+        }
+      }
+      const captured: unknown[] = [];
+      if (o.maxPolyphony) {
+        globalThis.WeakRef = class extends NativeWeakRef<object> {
+          constructor(target: object) {
+            super(target);
+            captured.push(target);
+          }
+        } as typeof WeakRef;
+      }
+      try {
+        await webaudio.superdough(value, onset, hap.duration.valueOf() / o.tempo, o.tempo, hap.whole!.begin.valueOf());
+      } catch (error) {
+        skipped++;
+        pushLog(`skipped a ${String(value.s ?? value.note ?? "voice")} event at ${onset.toFixed(2)}s: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        globalThis.WeakRef = NativeWeakRef;
+      }
+      if (o.maxPolyphony && sounding) {
+        const handle = captured.reverse().find((c) => c && typeof c === "object" && ("node" in c || "stop" in c)) as (typeof active)[number]["handle"] | undefined;
+        const release = Number(value.release ?? 0.1);
+        if (handle) active.push({ end: onset + hap.duration.valueOf() / o.tempo + (Number.isFinite(release) ? release : 0.1), handle });
+      }
     }
-  }
+  };
+  const settle = async () => {
+    for (let i = 0; i < 2; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+  await schedule(ahead);
   await impulseResponsesReady();
-  const buffer = await renderDeterministically(context, () => context.startRendering());
+  for (let t = step; t < duration; t += step) {
+    void context.suspend(t).then(async () => {
+      try {
+        await settle();
+        flushEnded();
+        await schedule(t + ahead);
+        await impulseResponsesReady();
+      } catch (error) {
+        pushLog(`render step at ${t.toFixed(2)}s: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        await context.resume();
+      }
+    });
+  }
+  deferEnded = true;
+  let buffer: AudioBuffer;
+  try {
+    buffer = await context.startRendering();
+  } finally {
+    deferEnded = false;
+    flushEnded();
+  }
   webaudio.resetGlobalEffects();
-  return { channels: [buffer.getChannelData(0), buffer.getChannelData(1)], sampleRate: buffer.sampleRate };
+  return { channels: [buffer.getChannelData(0), buffer.getChannelData(1)], sampleRate: buffer.sampleRate, scheduled: next, stolen, skipped };
 }
 
 async function renderStrudel(opts: {
@@ -431,13 +547,16 @@ async function renderStrudel(opts: {
   cps?: number;
   seconds?: number;
   cycles?: number;
+  /** Start of the rendered range, in seconds of the pattern timeline. */
+  start?: number;
   tail?: number;
   sampleRate: number;
-  stems?: boolean;
   maxPolyphony?: number;
   seed: number;
   patternSeed?: number;
   banks?: string[];
+  /** Stem pass: render only this orbit. */
+  orbit?: number;
 }) {
   await loadBanks(opts.banks ?? []);
   logs.length = 0;
@@ -448,22 +567,33 @@ async function renderStrudel(opts: {
   if (opts.patternSeed && typeof pattern.seed === "function") pattern = pattern.seed(opts.patternSeed);
   const tempo = evaluated.cps;
   const seconds = opts.seconds ?? (opts.cycles ?? 8) / tempo;
-  const cycles = seconds * tempo;
-  const haps = onsetHaps(pattern, 0, cycles, tempo);
-  const common = { tempo, seconds, tail: opts.tail ?? 0, sampleRate: opts.sampleRate, maxPolyphony: opts.maxPolyphony ?? 128, seed: opts.seed };
-  results.set(opts.id, await renderHaps(haps, common));
-  const orbitOf = (hap: Hap) => Number((hap.value as Record<string, unknown> | null)?.orbit ?? 1);
-  const orbits = [...new Set(haps.map(orbitOf))].sort((a, b) => a - b);
-  const stems: Array<{ id: string; orbit: number; events: number }> = [];
-  if (opts.stems) {
-    for (const orbit of orbits) {
-      const subset = haps.filter((hap) => orbitOf(hap) === orbit);
-      const id = `${opts.id}:orbit${orbit}`;
-      results.set(id, await renderHaps(subset, common));
-      stems.push({ id, orbit, events: subset.length });
-    }
-  }
-  return { ok: true, error: null, cps: tempo, seconds, cycles, events: haps.length, orbits, stems, frames: results.get(opts.id)!.channels[0].length, logs: [...logs] };
+  const start = Math.max(0, opts.start ?? 0);
+  // Pre-roll so notes and effect tails that began before the range are heard in it.
+  const preroll = Math.min(start, 4);
+  const from = start - preroll;
+  const haps = onsetHaps(pattern, 0, (start + seconds) * tempo, tempo);
+  const polyphony = opts.maxPolyphony ?? userPolyphony;
+  const r = await renderVoices(haps, { tempo, from, seconds: preroll + seconds, tail: opts.tail ?? 0, sampleRate: opts.sampleRate, seed: opts.seed, maxPolyphony: polyphony, orbit: opts.orbit });
+  const skip = Math.round(preroll * opts.sampleRate);
+  const channels = skip ? r.channels.map((c) => c.slice(skip)) : r.channels;
+  results.set(opts.id, { channels, sampleRate: r.sampleRate });
+  const inRange = haps.filter((h) => h.whole!.begin.valueOf() / tempo >= start);
+  const orbits = [...new Set(inRange.map(orbitOf))].sort((a, b) => a - b);
+  return {
+    ok: true,
+    error: null,
+    cps: tempo,
+    seconds,
+    start,
+    cycles: seconds * tempo,
+    events: (opts.orbit === undefined ? inRange : inRange.filter((h) => orbitOf(h) === opts.orbit)).length,
+    orbits,
+    maxPolyphony: polyphony ?? null,
+    stolenVoices: r.stolen,
+    skippedVoices: r.skipped,
+    frames: channels[0].length,
+    logs: [...logs],
+  };
 }
 
 // --- Tone (real OmniSynth engine on an offline context) ---

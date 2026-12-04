@@ -153,3 +153,33 @@ test("Tone engine honors per-section meter and tempo changes (4/4@120 → 7/8@90
   // The engine starts its transport 50 ms in (engine.play), so measure from the first click.
   assert.ok(Math.abs(t[16] - t[0] - 4) < 0.012, `section change at ${t[16] - t[0]} s`);
 });
+
+test("--max-polyphony and setMaxPolyphony() limit sounding voices offline", async () => {
+  const file = join(dir, "poly.strudel");
+  writeFileSync(file, `setcpm(60/4)\nnote("c3 e3 g3 b3").s("sine").sustain(1).release(2).gain(0.2)`);
+  const unlimited = await renderInput(loadInput(file), { out: join(dir, "p0.wav"), cycles: 2, host });
+  assert.equal(unlimited.maxPolyphony, null);
+  assert.equal(unlimited.stolenVoices, undefined);
+  const flag = await renderInput(loadInput(file), { out: join(dir, "p1.wav"), cycles: 2, host, maxPolyphony: 2 });
+  assert.equal(flag.maxPolyphony, 2);
+  assert.ok((flag.stolenVoices ?? 0) > 0);
+  writeFileSync(file, `setcpm(60/4)\nsetMaxPolyphony(2)\nnote("c3 e3 g3 b3").s("sine").sustain(1).release(2).gain(0.2)`);
+  const code = await renderInput(loadInput(file), { out: join(dir, "p2.wav"), cycles: 2, host });
+  assert.equal(code.maxPolyphony, 2);
+  assert.ok((code.stolenVoices ?? 0) > 0);
+});
+
+test("render time grows linearly with length", async () => {
+  const file = join(dir, "linear.strudel");
+  writeFileSync(file, `setcpm(120/4)\nstack(s("sbd*4"), s("white*16").hpf(6000).decay(0.04).sustain(0).gain(0.1), note("<c3 eb3 g3 bb3>*8").s("triangle").lpf(1200).room(0.2).gain(0.2))`);
+  const time = async (cycles: number) => {
+    const t0 = Date.now();
+    await renderInput(loadInput(file), { out: join(dir, `lin${cycles}.wav`), cycles, host });
+    return Date.now() - t0;
+  };
+  await time(2);
+  const short = await time(8);
+  const long = await time(32);
+  // 4× the audio should take well under 4× squared; allow generous slack for page setup.
+  assert.ok(long < short * 6 + 2000, `8 cycles ${short} ms, 32 cycles ${long} ms`);
+});

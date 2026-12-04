@@ -127,7 +127,7 @@ export function applyGain(channels: Float32Array[], gain: number): void {
  * reaches the needed reduction before each peak (5 ms look-ahead) and
  * recovers with a 60 ms exponential release. Keeps sample peaks ≤ ceiling.
  */
-export function limit(channels: Float32Array[], sampleRate: number, ceilingDb = -1): number {
+export function limit(channels: Float32Array[], sampleRate: number, ceilingDb = -1, envelope?: Float32Array): number {
   const ceiling = Math.pow(10, ceilingDb / 20);
   const frames = channels[0]?.length ?? 0;
   if (samplePeak(channels) <= ceiling) return 0;
@@ -170,6 +170,7 @@ export function limit(channels: Float32Array[], sampleRate: number, ceilingDb = 
     if (i > look) acc -= env[i - look - 1];
     const gain = acc / Math.min(i + 1, look + 1);
     maxReduction = Math.max(maxReduction, -toDb(gain));
+    if (envelope) envelope[i] *= gain;
     for (const c of channels) c[i] *= gain;
   }
   // Guard against residual overs from the release smoothing.
@@ -187,8 +188,12 @@ export interface NormalizeReport {
   outputPeakDb: number;
 }
 
-/** Normalize integrated loudness to `targetLufs`, then limit sample peaks to `ceilingDb`. */
-export function normalizeLoudness(channels: Float32Array[], sampleRate: number, targetLufs: number, ceilingDb = -1): NormalizeReport {
+/**
+ * Normalize integrated loudness to `targetLufs`, then limit sample peaks to `ceilingDb`.
+ * When `envelope` is given (length = frames, initially 1), it receives the total per-sample
+ * gain applied, so stems can be processed identically to the mix.
+ */
+export function normalizeLoudness(channels: Float32Array[], sampleRate: number, targetLufs: number, ceilingDb = -1, envelope?: Float32Array): NormalizeReport {
   const inputLufs = integratedLoudness(channels, sampleRate);
   if (!Number.isFinite(inputLufs)) {
     return { mode: "lufs", targetLufs, inputLufs, gainDb: 0, limiterReductionDb: 0, outputLufs: inputLufs, outputPeakDb: toDb(samplePeak(channels)) };
@@ -203,8 +208,9 @@ export function normalizeLoudness(channels: Float32Array[], sampleRate: number, 
     const step = round(targetLufs - current, 2);
     if (step === 0) break;
     applyGain(channels, Math.pow(10, step / 20));
+    if (envelope) applyGain([envelope], Math.pow(10, step / 20));
     gainDb += step;
-    limiterReductionDb = Math.max(limiterReductionDb, limit(channels, sampleRate, ceilingDb));
+    limiterReductionDb = Math.max(limiterReductionDb, limit(channels, sampleRate, ceilingDb, envelope));
     current = round(integratedLoudness(channels, sampleRate), 2);
   }
   return {

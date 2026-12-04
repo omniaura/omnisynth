@@ -53,6 +53,10 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
       "fade-in": { type: "number", value: "S", description: "fade-in seconds" },
       "fade-out": { type: "number", value: "S", description: "fade-out seconds" },
       tail: { type: "number", value: "S", description: "extra seconds after the last onset for reverb/delay tails" },
+      start: { type: "number", value: "S", description: "render from this time (seconds); notes and tails from before it carry over" },
+      "from-cycle": { type: "number", value: "N", description: "render from this Strudel cycle (same as --start N/cps)" },
+      "max-polyphony": { type: "number", description: "Strudel voice limit (oldest voice fades out); default unlimited offline, setMaxPolyphony() in code also works" },
+      timeout: { type: "number", value: "S", description: "abort a render that takes longer than this (default 300 + 6× the audio length)" },
       normalize: { type: "number", value: "LUFS", description: "normalize integrated loudness (BS.1770) to this target, e.g. -14, then peak-limit" },
       ceiling: { type: "number", value: "dBFS", description: "limiter ceiling with --normalize (default -1)" },
       stems: { type: "boolean", description: "also write one WAV per Strudel orbit (track.orbitN.wav)" },
@@ -201,7 +205,9 @@ async function run(argv: string[]): Promise<number> {
       if (num(flags, "seconds") !== undefined && num(flags, "cycles") !== undefined) throw new ArgError("use --seconds or --cycles, not both");
       const bitDepth = (num(flags, "bit-depth") ?? 16) as BitDepth;
       if (![16, 24, 32].includes(bitDepth)) throw new ArgError("--bit-depth must be 16, 24 or 32");
-      for (const k of ["seconds", "cycles", "bpm", "cps"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
+      for (const k of ["start", "from-cycle"]) if (num(flags, k) !== undefined && !(num(flags, k)! >= 0)) throw new ArgError(`--${k} must be >= 0`);
+      if (num(flags, "max-polyphony") !== undefined && !(Number.isInteger(num(flags, "max-polyphony")) && num(flags, "max-polyphony")! > 0)) throw new ArgError("--max-polyphony must be a positive integer");
+      for (const k of ["seconds", "cycles", "bpm", "cps", "timeout"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
       const input = loadInput(file, engineFlag(str(flags, "engine")));
       log(`rendering ${basename(file)} (${input.kind})…`);
       const report = await renderInput(input, {
@@ -216,6 +222,10 @@ async function run(argv: string[]): Promise<number> {
         fadeIn: num(flags, "fade-in"),
         fadeOut: num(flags, "fade-out"),
         tail: num(flags, "tail"),
+        start: num(flags, "start"),
+        fromCycle: num(flags, "from-cycle"),
+        maxPolyphony: num(flags, "max-polyphony"),
+        timeoutMs: num(flags, "timeout") !== undefined ? num(flags, "timeout")! * 1000 : undefined,
         seed,
         normalize: num(flags, "normalize"),
         ceiling: num(flags, "ceiling"),

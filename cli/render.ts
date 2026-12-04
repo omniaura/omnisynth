@@ -149,8 +149,54 @@ export interface RenderOptions {
   samples?: string[];
   engine?: "tone" | "strudel";
   offline?: boolean;
+  /** Start of the rendered range in seconds (Strudel and Tone). */
+  start?: number;
+  /** Start of the rendered range in cycles (Strudel). */
+  fromCycle?: number;
+  /** Strudel voice limit; default unlimited offline (setMaxPolyphony() in code also works). */
+  maxPolyphony?: number;
+  /** Wall-clock limit for one render in ms (default 5 min + 6× the audio length). */
+  timeoutMs?: number;
   host?: RenderHost;
   log?: (m: string) => void;
+}
+
+type StrudelResult = {
+  ok: boolean;
+  error: string | null;
+  cps: number;
+  seconds: number;
+  start: number;
+  cycles: number;
+  events: number;
+  orbits: number[];
+  maxPolyphony: number | null;
+  stolenVoices: number;
+  skippedVoices: number;
+  frames: number;
+  logs: string[];
+};
+
+function startSeconds(opts: RenderOptions, cps?: number): number | undefined {
+  if (opts.start !== undefined && opts.fromCycle !== undefined) throw new Error("use --start or --from-cycle, not both");
+  if (opts.fromCycle === undefined) return opts.start;
+  if (cps === undefined) return undefined;
+  return opts.fromCycle / cps;
+}
+
+/** Reject if a render takes longer than the watchdog allows (never hang). */
+export async function withWatchdog<T>(work: Promise<T>, opts: RenderOptions, what: string): Promise<T> {
+  const audioSeconds = (opts.seconds ?? 60) + (opts.tail ?? 0);
+  const limit = opts.timeoutMs ?? 300_000 + audioSeconds * 6000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} did not finish within ${Math.round(limit / 1000)} s (watchdog); the render page may have crashed`)), limit);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export interface FileReport {
@@ -174,9 +220,13 @@ export interface RenderReport {
   secondsPerCycle?: number;
   bpm?: number;
   meter?: [number, number];
+  start?: number;
   cycles?: number;
   events?: number;
   orbits?: number[];
+  maxPolyphony?: number | null;
+  stolenVoices?: number;
+  skippedVoices?: number;
   sections?: ReturnType<typeof songLength>["sections"];
   output?: FileReport;
   stems?: Array<FileReport & { orbit: number; events: number }>;
@@ -185,26 +235,31 @@ export interface RenderReport {
   renderMs: number;
 }
 
-function finish(channels: Float32Array[], sampleRate: number, path: string, opts: RenderOptions, master?: { gainDb: number; limiter: boolean }): FileReport {
+function finish(channels: Float32Array[], sampleRate: number, path: string, opts: RenderOptions, master?: Float32Array): { report: FileReport; envelope?: Float32Array } {
   applyFades(channels, sampleRate, opts.fadeIn ?? 0, opts.fadeOut ?? 0);
   let normalize: NormalizeReport | undefined;
-  if (opts.normalize !== undefined && !master) normalize = normalizeLoudness(channels, sampleRate, opts.normalize, opts.ceiling ?? -1);
-  else if (master) {
-    // Stems get the same gain as the mix so they sum back to it.
-    const g = Math.pow(10, master.gainDb / 20);
-    for (const c of channels) for (let i = 0; i < c.length; i++) c[i] *= g;
+  let envelope: Float32Array | undefined;
+  if (master) {
+    // Stems get the mix's exact per-sample gain (normalize gain and limiter), so they sum to it.
+    for (const c of channels) for (let i = 0; i < c.length; i++) c[i] *= master[i] ?? 1;
+  } else if (opts.normalize !== undefined) {
+    envelope = new Float32Array(channels[0].length).fill(1);
+    normalize = normalizeLoudness(channels, sampleRate, opts.normalize, opts.ceiling ?? -1, envelope);
   }
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, encodeWav(channels, sampleRate, opts.bitDepth ?? 16));
   return {
-    path,
-    durationSec: round(channels[0].length / sampleRate, 3),
-    sampleRate,
-    channels: channels.length,
-    bitDepth: opts.bitDepth ?? 16,
-    peakDb: round(toDb(samplePeak(channels))),
-    lufs: round(integratedLoudness(channels, sampleRate)),
-    ...(normalize ? { normalize } : {}),
+    report: {
+      path,
+      durationSec: round(channels[0].length / sampleRate, 3),
+      sampleRate,
+      channels: channels.length,
+      bitDepth: opts.bitDepth ?? 16,
+      peakDb: round(toDb(samplePeak(channels))),
+      lufs: round(integratedLoudness(channels, sampleRate)),
+      ...(normalize ? { normalize } : {}),
+    },
+    envelope,
   };
 }
 
@@ -229,28 +284,27 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
         const meter = opts.meter ?? [4, 4];
         cps = opts.bpm / 60 / ((meter[0] * 4) / meter[1]);
       }
-      const r = (await host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), {
-        id: "main",
-        code: input.code,
-        cps,
-        seconds: opts.seconds,
-        cycles: opts.cycles,
-        tail: opts.tail ?? 0,
-        sampleRate,
-        stems: opts.stems,
-        seed,
-        banks,
-      })) as { ok: boolean; error: string | null; cps: number; seconds: number; cycles: number; events: number; orbits: number[]; stems: Array<{ id: string; orbit: number; events: number }>; frames: number; logs: string[] };
+      const request = { code: input.code, cps, seconds: opts.seconds, cycles: opts.cycles, start: startSeconds(opts, cps), tail: opts.tail ?? 0, sampleRate, seed, banks, maxPolyphony: opts.maxPolyphony };
+      const r = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "main", ...request }) as Promise<StrudelResult>, opts, "render");
       if (!r.ok) return { ok: false, error: r.error, engine: "strudel", input: input.source, seed, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
       const mix = await fetchChannels(host.page, "main", r.frames);
-      const output = finish(mix, sampleRate, opts.out, opts);
+      const finished = finish(mix, sampleRate, opts.out, opts);
+      const output = finished.report;
+      const logs = [...r.logs];
       const stems: RenderReport["stems"] = [];
-      for (const stem of r.stems ?? []) {
-        const channels = await fetchChannels(host.page, stem.id, r.frames);
-        const master = { gainDb: output.normalize?.gainDb ?? 0, limiter: false };
-        stems.push({ ...finish(channels, sampleRate, stemPath(opts.out, stem.orbit), opts, master), orbit: stem.orbit, events: stem.events });
+      if (opts.stems) {
+        // Each orbit renders in its own fresh page (no audio nodes shared across contexts) with
+        // the same voice indexes and random streams as the mix, then gets the mix's gain envelope.
+        const master = finished.envelope ?? new Float32Array(r.frames).fill(1);
+        for (const orbit of r.orbits) {
+          await host.fresh();
+          const s = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "stem", ...request, orbit }) as Promise<StrudelResult>, opts, `stem ${orbit}`);
+          if (!s.ok) throw new Error(`stem for orbit ${orbit} failed: ${s.error}`);
+          const channels = await fetchChannels(host.page, "stem", s.frames);
+          stems.push({ ...finish(channels, sampleRate, stemPath(opts.out, orbit), opts, master).report, orbit, events: s.events });
+          logs.push(...s.logs.filter((l) => !logs.includes(l)));
+        }
       }
-      await host.page.evaluate(() => window.omnisynthRender.release("main"));
       return {
         ok: true,
         engine: "strudel",
@@ -259,13 +313,17 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
         cps: round(r.cps, 6),
         secondsPerCycle: round(1 / r.cps, 6),
         ...(opts.meter && opts.bpm ? { bpm: opts.bpm, meter: opts.meter } : {}),
+        ...(r.start ? { start: round(r.start, 6) } : {}),
         cycles: round(r.cycles, 3),
         events: r.events,
         orbits: r.orbits,
+        maxPolyphony: r.maxPolyphony,
+        ...(r.stolenVoices ? { stolenVoices: r.stolenVoices } : {}),
+        ...(r.skippedVoices ? { skippedVoices: r.skippedVoices } : {}),
         output,
         ...(opts.stems ? { stems } : {}),
         cache: cache(),
-        logs: r.logs,
+        logs,
         renderMs: Date.now() - started,
       };
     }
@@ -276,14 +334,23 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
     if (opts.bpm !== undefined) song = withSongTempo(song, opts.bpm);
     if (opts.meter) song = withSongMeter(song, opts.meter);
     const length = songLength(song);
-  const seconds = opts.seconds ?? length.seconds;
-    const total = seconds + (opts.tail ?? 0);
-    const r = (await host.page.evaluate((o) => window.omnisynthRender.renderTone(o), { id: "tone", song, seconds: total, sampleRate, seed })) as { ok: boolean; error: string | null; frames: number; totalBars: number; logs: string[] };
+    const seconds = opts.seconds ?? length.seconds;
+    if (opts.fromCycle !== undefined) throw new Error("--from-cycle applies to Strudel; use --start <seconds> for Tone songs");
+    const start = Math.max(0, opts.start ?? 0);
+    const total = start + seconds + (opts.tail ?? 0);
+    const r = await withWatchdog(
+      host.page.evaluate((o) => window.omnisynthRender.renderTone(o), { id: "tone", song, seconds: total, sampleRate, seed }) as Promise<{ ok: boolean; error: string | null; frames: number; totalBars: number; logs: string[] }>,
+      { ...opts, seconds: total },
+      "Tone render",
+    );
     if (!r.ok) return { ok: false, error: r.error, engine: "tone", input: input.source, seed, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
-    const mix = await fetchChannels(host.page, "tone", r.frames);
-    const output = finish(mix, sampleRate, opts.out, opts);
+    let mix = await fetchChannels(host.page, "tone", r.frames);
+    // The Tone engine cannot seek, so a range renders from the top and is trimmed.
+    const skip = Math.round(start * sampleRate);
+    if (skip) mix = mix.map((c) => c.slice(skip));
+    const output = finish(mix, sampleRate, opts.out, opts).report;
     await host.page.evaluate(() => window.omnisynthRender.release("tone"));
-    return { ok: true, engine: "tone", input: input.source, seed, bpm: song.bpm, sections: length.sections, output, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
+    return { ok: true, engine: "tone", input: input.source, seed, bpm: song.bpm, ...(start ? { start } : {}), sections: length.sections, output, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
   } finally {
     if (!opts.host) await host.close();
   }

@@ -118,8 +118,8 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
       if (res.ok) {
         try {
           writeCache(url, entry);
-        } catch {
-          // Cache persistence is best-effort; return the successfully fetched entry.
+        } catch (error) {
+          stats.failures.push(`${url} (cache write failed: ${String(error)})`);
         }
       }
       else stats.failures.push(`${url} (HTTP ${res.status})`);

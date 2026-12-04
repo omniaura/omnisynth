@@ -57,7 +57,8 @@ export async function bridgeStatus(): Promise<BridgeStatus> {
   try {
     const res = await fetch(`http://127.0.0.1:${d.port}/health`, { signal: AbortSignal.timeout(2000) });
     const health = (await res.json()) as Record<string, unknown>;
-    return { ...base, ...info, running: res.ok && health.ok === true && health.pid === d.pid, health };
+    const running = res.ok && health.ok === true && health.pid === d.pid;
+    return { ...base, ...info, running, health, ...(running ? {} : { stale: true, error: `bridge health check failed on port ${d.port} (HTTP ${res.status}); expected pid ${d.pid} with ok=true.` }) };
   } catch (error) {
     return { ...base, ...info, stale: true, error: `discovery file is stale (no /health on port ${d.port}): ${(error as Error).message}` };
   }

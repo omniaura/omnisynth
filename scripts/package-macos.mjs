@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { releaseConfig, packagingEnv } from "./release-config.mjs";
 import { withCleanup } from "./with-cleanup.mjs";
 import { prepareSource } from "./prepare-source.mjs";
+import { buildCli } from "./build-cli.mjs";
 
 if (process.platform !== "darwin") throw new Error("macOS packaging must run on a Mac.");
 const unsigned = process.argv.includes("--unsigned");
@@ -21,6 +22,10 @@ const snapshot = mkdtempSync(resolve(".tmp/omnisynth-package-"));
 await withCleanup(async () => {
 const resources = join(snapshot, "license-resources");
 prepareSource(resources);
+// The `omnisynth` CLI ships inside the app: precompiled JS plus the render
+// page, run by the app's own Electron through Resources/bin/omnisynth.
+const cli = join(snapshot, "omnisynth-cli");
+await buildCli({ out: cli });
 for (const dir of ["dist", "dist-electron"]) cpSync(dir, join(snapshot, dir), { recursive: true });
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
 const metadata = Object.fromEntries(["name", "productName", "version", "description", "type", "main", "license"].map((key) => [key, pkg[key]]));
@@ -29,7 +34,11 @@ config.directories = { app: snapshot, output: resolve("release"), buildResources
 config.mac.icon = resolve(config.mac.icon);
 config.mac.entitlements = resolve(config.mac.entitlements);
 config.mac.entitlementsInherit = resolve(config.mac.entitlementsInherit);
-config.extraResources = [{ from: resources, to: "licensing" }];
+config.extraResources = [
+  { from: resources, to: "licensing" },
+  { from: cli, to: "omnisynth-cli" },
+  { from: resolve("build/bin/omnisynth"), to: "bin/omnisynth" },
+];
 const { build, Platform, Arch } = await import("electron-builder");
 const targets = process.argv.includes("--dir") ? ["dir"] : ["dmg", "zip"];
 console.log(`OmniSynth release: signing=${!unsigned} notarization=${!unsigned}`);

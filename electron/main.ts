@@ -1,7 +1,9 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
-import { readFileSync, writeFileSync } from "node:fs";
+import { app, BrowserWindow, dialog, ipcMain, Menu, shell, type MenuItemConstructorOptions } from "electron";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { applyCliLink, planCliLink } from "./cli-link";
 import type { Attachment, ChatRequest, ProviderId } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
 import { detectProviders } from "./providers";
@@ -21,6 +23,29 @@ app.setName("OmniSynth");
 const qaUserData = process.env.OMNISYNTH_QA_USER_DATA_DIR;
 if (qaUserData) app.setPath("userData", qaUserData);
 
+// `OmniSynth --omnisynth-cli <args>` is the bundled `omnisynth` command
+// (Contents/Resources/bin/omnisynth). It runs the precompiled CLI in this main
+// process and renders in hidden windows on the app's Chromium: no window, no
+// dock icon, no bridge, no single-instance lock (it runs beside the open app).
+const CLI_FLAG = "--omnisynth-cli";
+const cliMode = process.argv.includes(CLI_FLAG);
+/** The precompiled CLI (scripts/build-cli.mjs). */
+const cliRoot = app.isPackaged ? join(process.resourcesPath, "omnisynth-cli") : join(__dirname, "..", "dist-cli", "pkg");
+if (cliMode) {
+  app.dock?.hide();
+  app.commandLine.appendSwitch("log-level", "3");
+  // A separate profile so the CLI never contends with the running app's.
+  if (!qaUserData) app.setPath("userData", join(app.getPath("appData"), "OmniSynth", "cli-profile"));
+  const args = process.argv.slice(process.argv.indexOf(CLI_FLAG) + 1);
+  const entry = join(cliRoot, "cli", "omnisynth.mjs");
+  import(pathToFileURL(entry).href)
+    .then((cli: { runAndExit: (argv: string[]) => Promise<never> }) => cli.runAndExit(args))
+    .catch((err: unknown) => {
+      process.stderr.write(`omnisynth: could not start the bundled CLI at ${entry}: ${(err as Error).message}\n`);
+      app.exit(1);
+    });
+}
+
 // QA automation: OMNISYNTH_QA_PORT exposes the Chrome DevTools protocol so a
 // driver (Playwright over CDP) can control the packaged app end to end.
 if (process.env.OMNISYNTH_QA_PORT) {
@@ -37,7 +62,7 @@ let pendingGenerate: { prompt: string; mode?: "new" | "iterate"; source?: string
 
 // omnisynth://generate?prompt=...&mode=new — Ditto Desktop and the shell can open the app with a job.
 const PROTOCOL = "omnisynth";
-if (!qaUserData) {
+if (!qaUserData && !cliMode) {
   if (process.defaultApp && process.argv.length >= 2) app.setAsDefaultProtocolClient(PROTOCOL, process.execPath, [process.argv[1]]);
   else app.setAsDefaultProtocolClient(PROTOCOL);
 }
@@ -63,7 +88,7 @@ function handleDeepLink(raw: string): void {
   }
 }
 
-if (!app.requestSingleInstanceLock()) app.quit();
+if (!cliMode && !app.requestSingleInstanceLock()) app.quit();
 app.on("second-instance", (_e, argv) => {
   const link = argv.find((a) => a.startsWith(`${PROTOCOL}://`));
   if (link) handleDeepLink(link);
@@ -231,7 +256,74 @@ function registerIpc(): void {
   });
 }
 
+/** Symlink Contents/Resources/bin/omnisynth into a PATH directory, after explaining what it does. */
+async function installCliCommand(): Promise<void> {
+  const launcher = join(process.resourcesPath, "bin", "omnisynth");
+  if (!app.isPackaged || !existsSync(launcher)) {
+    await dialog.showMessageBox({ type: "info", message: "The omnisynth command ships with the packaged app.", detail: "From a source checkout, run: bun cli/omnisynth.mjs --help" });
+    return;
+  }
+  if (launcher.startsWith("/Volumes/") || launcher.includes("/AppTranslocation/")) {
+    await dialog.showMessageBox({ type: "warning", message: "Move OmniSynth to Applications first.", detail: "The command links into this copy of the app, so it must not run from a disk image or a temporary location." });
+    return;
+  }
+  const shellPath = loginEnv().PATH ?? process.env.PATH ?? "";
+  const plan = planCliLink(launcher, { home: homedir(), path: shellPath });
+  if (!plan) {
+    await dialog.showMessageBox({ type: "error", message: "No writable directory for the omnisynth command.", detail: `Link it yourself:\n  ln -s "${launcher}" /usr/local/bin/omnisynth` });
+    return;
+  }
+  const pathNote = plan.onPath ? "" : `\n\n${plan.dir} is not on your PATH yet. Add this to your shell profile:\n  export PATH="${plan.dir}:$PATH"`;
+  const { response } = await dialog.showMessageBox({
+    type: "question",
+    buttons: [plan.action === "current" ? "OK" : "Install", "Cancel"],
+    defaultId: 0,
+    cancelId: 1,
+    message: plan.action === "current" ? "The omnisynth command is already installed." : "Install the omnisynth command?",
+    detail:
+      "OmniSynth includes `omnisynth`, a command-line tool that renders, checks and analyzes Strudel code and OmniSynth songs headlessly with this app's own engine, and drives the open app. It is handy in a terminal and for coding agents.\n\n" +
+      `${plan.action === "current" ? "Linked" : plan.action === "replace" ? "This replaces an older link" : "This creates a link"}:\n  ${plan.target} → ${launcher}` +
+      `${plan.skipped.length ? `\n\nSkipped: ${plan.skipped.join("; ")}` : ""}${pathNote}\n\nIf you move OmniSynth.app, install the command again.`,
+  });
+  if (response !== 0 || plan.action === "current") return;
+  try {
+    applyCliLink(plan, launcher);
+    await dialog.showMessageBox({ type: "info", message: "Installed the omnisynth command.", detail: `Try:\n  omnisynth doctor\n  omnisynth --help${pathNote}` });
+  } catch (err) {
+    await dialog.showMessageBox({ type: "error", message: "Could not install the omnisynth command.", detail: `${(err as Error).message}\n\nLink it yourself:\n  ln -s "${launcher}" "${plan.target}"` });
+  }
+}
+
+function installMenu(): void {
+  if (process.platform !== "darwin") return;
+  const template: MenuItemConstructorOptions[] = [
+    {
+      label: app.name,
+      submenu: [
+        { role: "about" },
+        { type: "separator" },
+        { label: "Install 'omnisynth' Command in PATH…", click: () => void installCliCommand() },
+        { type: "separator" },
+        { role: "services" },
+        { type: "separator" },
+        { role: "hide" },
+        { role: "hideOthers" },
+        { role: "unhide" },
+        { type: "separator" },
+        { role: "quit" },
+      ],
+    },
+    { role: "fileMenu" },
+    { role: "editMenu" },
+    { role: "viewMenu" },
+    { role: "windowMenu" },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 app.whenReady().then(async () => {
+  if (cliMode) return;
+  installMenu();
   registerIpc();
   createWindow();
   try {

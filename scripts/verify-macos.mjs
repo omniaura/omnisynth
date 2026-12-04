@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { withCleanup } from "./with-cleanup.mjs";
 
@@ -45,12 +45,23 @@ await withCleanup(async () => {
     const licensing = join(app, "Contents/Resources/licensing");
     assert.equal(digest(join(licensing, "LICENSE")), digest("LICENSE"), "Packaged application license mismatch");
     assert.equal(digest(join(licensing, "source/electron/bridge.ts")), digest("electron/bridge.ts"), "Corresponding source mismatch");
+    assert.equal(digest(join(licensing, "source/cli/main.ts")), digest("cli/main.ts"), "Bundled CLI corresponding source mismatch");
     const inventory = JSON.parse(readFileSync(join(licensing, "source/dependency-inventory.json"), "utf8"));
     assert.ok(inventory.some((p) => p.name === "hydra-synth"), "Hydra source/notices missing");
     assert.ok(inventory.some((p) => p.name === "tone"), "Tone source/notices missing");
     assert.ok(inventory.some((p) => p.name === "@strudel/web"), "Strudel source/notices missing");
     const upstream = JSON.parse(readFileSync("third-party/strudel-source.json", "utf8"));
     assert.equal(digest(join(licensing, "upstream/strudel-source.tar.gz")), upstream.sha256, "Preferred-form Strudel source missing or mismatched");
+    // The bundled `omnisynth` CLI: launcher, precompiled JS and render page, runnable with no Node on PATH.
+    const launcher = join(app, "Contents/Resources/bin/omnisynth");
+    for (const file of ["Contents/Resources/bin/omnisynth", "Contents/Resources/omnisynth-cli/cli/omnisynth.mjs",
+      "Contents/Resources/omnisynth-cli/dist-cli/render-page/index.html", "Contents/Resources/omnisynth-cli/LICENSE"]) {
+      assert.equal(digest(join(app, file)), digest(join(unpacked, file)), "Bundled CLI payload mismatch");
+    }
+    assert.ok(statSync(launcher).mode & 0o111, "Bundled omnisynth launcher is not executable");
+    assert.ok(!readFileSync(join(app, "Contents/Resources/omnisynth-cli/cli/omnisynth.mjs"), "utf8").includes("/Users/"), "Bundled CLI embeds a local path");
+    const cliVersion = execFileSync(launcher, ["--version"], { encoding: "utf8", env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME ?? "/tmp" }, timeout: 60000 }).trim();
+    assert.equal(cliVersion, pkg.version, "Bundled omnisynth --version mismatch");
     if (signed) {
       run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", app]);
       const details = spawnSync("/usr/bin/codesign", ["-dv", "--verbose=4", app], { encoding: "utf8" });

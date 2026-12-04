@@ -85,6 +85,7 @@ export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = 
     metafile: true,
     logLevel: "warning",
     legalComments: "inline",
+    absWorkingDir: ROOT,
   });
   for (const input of Object.keys(result.metafile.inputs)) note(resolve(ROOT, input));
 

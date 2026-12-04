@@ -137,7 +137,7 @@ function TrackRow(props: { track: TrackState }) {
   const [editing, setEditing] = createSignal(false);
   const [notesText, setNotesText] = createSignal("");
   const current = () => store.currentStep[props.track.id] ?? -1;
-  const isDrum = () => props.track.pattern.notes.every((s) => s.rest || s.hit);
+  const isDrum = () => props.track.isDrum;
   const dense = () => props.track.pattern.notes.length > BUTTON_GRID_MAX;
 
   function toggleStep(i: number): void {

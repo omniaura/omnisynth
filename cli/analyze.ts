@@ -244,8 +244,9 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
       const wav = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)));
       return { ...wav, via: "ffmpeg", analyzedSeconds: round(wav.channels[0].length / wav.sampleRate, 3), truncated: false };
     }
-    const seconds = Math.min(limitSeconds, Math.floor(maxDecodedBytes() / (ANALYSIS_RATE * 2 * 4)));
-    const capFrames = Math.floor(seconds * ANALYSIS_RATE);
+    const maxFrames = Math.floor(maxDecodedBytes() / (2 * 4));
+    if (maxFrames < 2) throw tooLarge(file, 2 * 2 * 4);
+    const capFrames = Math.min(Math.floor(limitSeconds * ANALYSIS_RATE), maxFrames - 1);
     // One frame more than we keep: receiving it is the evidence that the input is longer.
     runFfmpeg(file, ["-ac", "2", "-ar", String(ANALYSIS_RATE), "-t", ((capFrames + 1) / ANALYSIS_RATE).toFixed(6)], tmp);
     const out = readFileSync(tmp);

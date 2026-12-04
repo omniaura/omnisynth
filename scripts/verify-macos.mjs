@@ -79,6 +79,6 @@ await withCleanup(async () => {
   () => { if (!mountedDisk || detachedDisk) rmSync(root, { recursive: true, force: true }); },
 ]);
 const files = [dmg, zip];
-writeFileSync("release/SHA256SUMS.txt", files.map((path) => `${digest(path)}  ${path.slice(path.lastIndexOf("/") + 1)}\n`).join(""));
+writeFileSync("release/SHA256SUMS.txt", files.map((path) => { const name = path.slice(path.lastIndexOf("/") + 1); const publishedName = signed ? name : name.replace(/(-mac-arm64)(\.(?:dmg|zip))$/, "$1-unsigned$2"); return `${digest(path)}  ${publishedName}\n`; }).join(""));
 writeFileSync("release/provenance.json", JSON.stringify({ repository: "omniaura/omnisynth", sourceSha: run("git", ["rev-parse", "HEAD"]).trim(), workflowSha: process.env.GITHUB_SHA || null, runId: process.env.GITHUB_RUN_ID || null, version: pkg.version, architecture: "arm64", iconSha256: digest("build/icon.icns"), signed, notarizationVerified: signed, published: false, updaterEnabled: false }, null, 2));
 console.log(`Verified DMG and ZIP; signing/notarization checked=${signed}. Publication and updater remain inactive.`);

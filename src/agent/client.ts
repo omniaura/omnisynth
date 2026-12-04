@@ -27,12 +27,23 @@ function browserKey(provider: ProviderId): string {
 export async function detectProviders(): Promise<ProviderInfo[]> {
   const b = bridge();
   if (b) return b.providers.detect();
-  return (Object.keys(BROWSER_BASES) as ProviderId[]).map((id) => ({
-    id,
-    label: id,
-    baseUrl: BROWSER_BASES[id]!,
-    authenticated: Boolean(browserKey(id)) || id === "ollama",
-    note: "browser mode: key stored in localStorage",
+  return Promise.all((Object.keys(BROWSER_BASES) as ProviderId[]).map(async (id) => {
+    let authenticated = Boolean(browserKey(id));
+    if (id === "ollama") {
+      try {
+        const res = await fetch("http://127.0.0.1:11434/api/tags", { signal: AbortSignal.timeout(800) });
+        authenticated = res.ok;
+      } catch {
+        authenticated = false;
+      }
+    }
+    return {
+      id,
+      label: id,
+      baseUrl: BROWSER_BASES[id]!,
+      authenticated,
+      note: "browser mode: key stored in localStorage",
+    };
   }));
 }
 
@@ -45,10 +56,11 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
   if (!base) throw new Error(`provider ${req.provider} unavailable in browser mode`);
   const controller = new AbortController();
   if (req.requestId) browserInflight.set(req.requestId, controller);
-  try {
+    const key = browserKey(req.provider);
+    if (req.provider !== "ollama" && !key) throw new Error(`${req.provider} is not configured: add a key in Settings`);
     const res = await fetch(`${base}/chat/completions`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${browserKey(req.provider) || "ollama"}` },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key || "ollama"}` },
       body: JSON.stringify({ model: req.model, messages: req.messages, tools: req.tools, tool_choice: req.tools ? (req.tool_choice ?? "auto") : undefined, temperature: req.temperature, max_tokens: req.max_tokens, response_format: req.response_format }),
       signal: controller.signal,
     });

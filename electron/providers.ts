@@ -57,7 +57,7 @@ function codexConfig(path: string): { baseUrl?: string; envKey?: string; model?:
 
 function which(bin: string): boolean {
   try {
-    execFileSync("/usr/bin/which", [bin], { stdio: "ignore", env: loginEnv(), timeout: 4000 });
+    execFileSync(process.platform === "win32" ? "where" : "/usr/bin/which", [bin], { stdio: "ignore", env: loginEnv(), timeout: 4000 });
     return true;
   } catch {
     return false;
@@ -72,19 +72,20 @@ let cachedLoginEnv: NodeJS.ProcessEnv | undefined;
  */
 export function loginEnv(): NodeJS.ProcessEnv {
   if (cachedLoginEnv) return cachedLoginEnv;
-  cachedLoginEnv = { ...process.env };
-  if (process.platform !== "darwin" && process.platform !== "linux") return cachedLoginEnv;
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (process.platform !== "darwin" && process.platform !== "linux") return (cachedLoginEnv = env);
   try {
     const shell = process.env.SHELL || "/bin/zsh";
     const out = execFileSync(shell, ["-ilc", "env"], { encoding: "utf-8", timeout: 4000, stdio: ["ignore", "pipe", "ignore"] });
     for (const line of out.split("\n")) {
       const i = line.indexOf("=");
-      if (i > 0) cachedLoginEnv[line.slice(0, i)] = line.slice(i + 1);
+      if (i > 0) env[line.slice(0, i)] = line.slice(i + 1);
     }
+    cachedLoginEnv = env;
   } catch {
-    /* fall back to the inherited env */
+    /* fall back to the inherited env; retry on the next call */
   }
-  return cachedLoginEnv;
+  return env;
 }
 
 function claudeCodeProvider(): ProviderInfo {

@@ -488,9 +488,18 @@ export class AudioEngine {
 
   setMasterFx(chain: EffectConfig[]): void {
     if (!this.started) throw new Error("engine not started");
+    const nodes: Tone.ToneAudioNode[] = [];
+    try {
+      for (const fx of chain) {
+        const node = this.createEffect(fx);
+        if (node) nodes.push(node);
+      }
+    } catch (err) {
+      nodes.forEach((n) => n.dispose());
+      throw err;
+    }
     this.masterFx.forEach((n) => n.dispose());
     this.master.disconnect();
-    const nodes = chain.map((fx) => this.createEffect(fx)).filter((n): n is Tone.ToneAudioNode => n !== null);
     const path: Tone.ToneAudioNode[] = [this.master, ...nodes, this.limiter];
     for (let i = 0; i < path.length - 1; i++) path[i].connect(path[i + 1]);
     this.master.connect(this.analyser!);
@@ -1240,10 +1249,13 @@ export class AudioEngine {
     Tone.getTransport().timeSignature = this.timeSignature;
     this.key = song.key ?? "C";
     this.scale = song.scale ?? "minor";
-    for (const patch of song.customPatches ?? []) {
-      const { id, ...rest } = patch;
-      INSTRUMENT_PRESETS[id] = { ...rest, custom: true };
-    }
+      for (const [id, preset] of Object.entries(INSTRUMENT_PRESETS)) {
+        if (preset.custom) delete INSTRUMENT_PRESETS[id];
+      }
+      for (const patch of song.customPatches ?? []) {
+        const { id, ...rest } = patch;
+        INSTRUMENT_PRESETS[id] = { ...rest, custom: true };
+      }
     for (const { muted, rules, seed, config } of tracks) {
       this.addTrack(config);
       const track = this.tracks.get(config.id)!;

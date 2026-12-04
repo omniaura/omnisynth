@@ -297,7 +297,7 @@ export function parseSteps(input: unknown): Step[] {
   if (!Array.isArray(raw)) throw new Error("notes must be a JSON array of step objects");
   return raw.map((s) => {
     if (s === null || s === "-" || s === "." || s === "~") return { rest: true };
-    if (typeof s === "string") return { note: s };
+    if (typeof s === "string") return /^(x|X)$/.test(s) ? { hit: true } : { note: s };
     if (typeof s === "number") return s ? { hit: true } : { rest: true };
     if (typeof s === "object") return s as Step;
     return { rest: true };

@@ -60,7 +60,8 @@ export function integratedLoudness(channels: Float32Array[], sampleRate: number)
   const hop = Math.round(0.1 * sampleRate);
   if (frames < block) return -Infinity;
   const [shelf, hp] = kWeightingFilters(sampleRate);
-  const weighted = channels.slice(0, 2).map((c) => {
+  if (channels.length > 2) throw new Error(`integratedLoudness supports at most 2 channels, got ${channels.length}`);
+  const weighted = channels.map((c) => {
     const a = filter(c, shelf);
     const f32 = new Float32Array(a.length);
     for (let i = 0; i < a.length; i++) f32[i] = a[i];

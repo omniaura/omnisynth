@@ -92,10 +92,10 @@ export default function Transport(props: { onToggleView: () => void }) {
       </div>
 
       <div class="transport-right">
-        <button class="btn-ghost" onClick={() => saveSong(store.songName() || "Untitled")} title="Save to library">
+        <button class="btn-ghost" onClick={() => { try { saveSong(store.songName() || "Untitled"); } catch { store.showToast("Could not save song (storage unavailable or full)"); } }} title="Save to library">
           Save
         </button>
-        <button class="btn-ghost" onClick={() => void exportSongFile()} title="Export .omnisynth.json">
+        <button class="btn-ghost" onClick={() => void exportSongFile().catch((error) => store.showToast(`Export failed: ${error instanceof Error ? error.message : String(error)}`))} title="Export .omnisynth.json">
           Export
         </button>
         <button class="btn-ghost" onClick={() => void importSongFile()} title="Import song file">

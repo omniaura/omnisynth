@@ -73,7 +73,7 @@ export function similarity(a: Step[], b: Step[]): number {
 }
 
 /** Elementary cellular automaton over the on/off mask of the pattern. */
-export function cellular(steps: Step[], rule = 90, seedMode: "pattern" | "random" | "center" = "pattern", wrap = true, fill: Step): Step[] {
+export function cellular(steps: Step[], rule = 90, seedMode: "pattern" | "random" | "center" = "pattern", wrap = true, fill: Step = { hit: true, duration: "16n" }): Step[] {
   const n = steps.length || 16;
   let cells: number[];
   if (seedMode === "random") cells = Array.from({ length: n }, () => (Math.random() < 0.3 ? 1 : 0));

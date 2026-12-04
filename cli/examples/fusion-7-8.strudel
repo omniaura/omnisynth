@@ -1,6 +1,7 @@
 // 7/8 jazz fusion at 120 bpm (quarter note): one cycle = one bar of 7/8 grouped 2+2+3.
 // Gretsch jazz kit (Dirt-Samples), soundfont Rhodes (gm_epiano1), finger bass, vibraphone lead.
 // @samples dirt
+// @meter 7/8
 setcpm(120/3.5)
 
 const ride  = s("gretsch:19 ~ gretsch:19 gretsch:19 gretsch:19 ~ gretsch:19").gain("0.42 0 0.3 0.25 0.4 0 0.28")

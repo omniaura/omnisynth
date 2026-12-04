@@ -51,7 +51,7 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
     let res = await post(provider, body, controller.signal);
     let text = await res.text();
     // Retry once without sampling params when the model rejects them.
-    if (!res.ok && /temperature|top_p/i.test(text) && ("temperature" in body || "top_p" in body)) {
+    if (res.status === 400 && /(?:temperature|top_p).{0,80}(?:unsupported|not supported|not allowed|unrecognized|unknown)|(?:unsupported|not supported|not allowed|unrecognized|unknown).{0,80}(?:temperature|top_p)/i.test(text) && "temperature" in body) {
       delete body.temperature;
       delete body.top_p;
       res = await post(provider, body, controller.signal);

@@ -182,6 +182,7 @@ export function redact(text: string, key?: string): string {
 
 export async function chat(cred: RouterCredential, body: { model: string; messages: ChatMessage[]; tools?: ToolDefinition[]; temperature?: number; max_tokens?: number }, signal?: AbortSignal): Promise<ChatResult> {
   let lastError: Error | undefined;
+  let credentialRetried = false;
   for (let attempt = 0; attempt < 3; attempt++) {
     let res: Response;
     try {
@@ -202,8 +203,20 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
       await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
       continue;
     }
-    if (res.status === 401 && cred.endpoint) dropCachedEndpointKey();
+    if (res.status === 401 && cred.endpoint) {
+      dropCachedEndpointKey();
+      if (!credentialRetried && attempt < 2) {
+        credentialRetried = true;
+        cred = await resolveRouterCredential();
+        continue;
+      }
+    }
     if (!res.ok) throw new Error(`Ditto Router HTTP ${res.status}: ${redact(text.slice(0, 500), cred.apiKey)}`);
+    const json = JSON.parse(text) as { choices?: Array<{ message: ChatMessage; finish_reason: string }>; usage?: ChatResult["usage"]; model?: string };
+    const choice = json.choices?.[0];
+    if (!choice) throw new Error(`Ditto Router returned no choices: ${redact(text.slice(0, 300), cred.apiKey)}`);
+    return { message: choice.message, finishReason: choice.finish_reason, usage: json.usage, model: json.model };
+  }
     const json = JSON.parse(text) as { choices?: Array<{ message: ChatMessage; finish_reason: string }>; usage?: ChatResult["usage"]; model?: string };
     const choice = json.choices?.[0];
     if (!choice) throw new Error(`Ditto Router returned no choices: ${redact(text.slice(0, 300), cred.apiKey)}`);

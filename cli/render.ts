@@ -420,7 +420,7 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
   if (m) errors.push(m);
   if (!Array.isArray(song.tracks) || !song.tracks.length) errors.push("tracks must be a non-empty array");
   const ids = new Set<string>();
-  for (const [i, t] of (song.tracks ?? []).entries()) {
+  for (const [i, t] of (Array.isArray(song.tracks) ? song.tracks : []).entries()) {
     const where = `tracks[${i}]${t?.id ? ` (${t.id})` : ""}`;
     if (!t?.id) errors.push(`${where}: id is required`);
     else if (ids.has(t.id)) errors.push(`${where}: duplicate id`);
@@ -436,8 +436,8 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
   for (const [i, s] of sections.entries()) {
     const where = `sections[${i}]${s?.id ? ` (${s.id})` : ""}`;
     if (!s?.id) errors.push(`${where}: id is required`);
-    if (!s?.id) errors.push(`${where}: id is required`);
     else if (sectionIds.has(s.id)) errors.push(`${where}: duplicate id`);
+    else sectionIds.add(s.id);
     else sectionIds.add(s.id);
     if (!Number.isInteger(s?.bars) || s.bars < 1) errors.push(`${where}: bars must be a positive integer`);
     const sm = meterError(s?.timeSignature, where);

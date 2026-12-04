@@ -554,7 +554,7 @@ async function playVoice(value: Record<string, unknown>, onset: number, duration
     await webaudio.superdough({ ...value }, onset, duration, tempo, cycle);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const name = String(value.s ?? "").toLowerCase();
+    const name = soundName(value) ?? String(value.s ?? "").toLowerCase();
     const fonts = (webaudio.soundMap.get()[name] as { data?: { fonts?: string[] } } | undefined)?.data?.fonts;
     if (!/no soundfont buffer/.test(message) || !fonts?.length) throw error;
     const first = Number(value.n ?? 0) || 0;

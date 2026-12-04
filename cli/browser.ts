@@ -66,7 +66,15 @@ const MIME: Record<string, string> = { ".html": "text/html", ".js": "text/javasc
  */
 export function serve(headScript?: string): Promise<{ server: Server; origin: string }> {
   const server = createServer((req, res) => {
-    const path = decodeURIComponent(new URL(req.url ?? "/", "http://x").pathname);
+    const raw = new URL(req.url ?? "/", "http://x").pathname;
+    let path: string;
+    try {
+      path = decodeURIComponent(raw);
+    } catch {
+      res.statusCode = 400;
+      res.end();
+      return;
+    }
     const file = resolve(PAGE_OUT, "." + (path === "/" ? "/index.html" : path));
     if (!file.startsWith(PAGE_OUT + sep) || !existsSync(file) || statSync(file).isDirectory()) {
       res.statusCode = 404;

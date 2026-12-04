@@ -31,15 +31,23 @@ export async function analyzeAudio(base64: string, mime: string): Promise<AudioF
   const ctx = new OfflineAudioContext(1, 1, 22050);
   const buffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
   void mime;
-  // Mono mixdown, analyze at most 90 s from 10% in to skip silence/intros.
-  const sr = buffer.sampleRate;
-  const total = buffer.length;
-  const start = Math.floor(total * 0.1);
-  const len = Math.min(total - start, sr * 90);
+  const channels = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
+  // Analyze at most 90 s from 10% in to skip silence/intros.
+  return analyzeChannels(channels, buffer.sampleRate, { skipFraction: 0.1, maxSeconds: 90 });
+}
+
+/**
+ * Pure analysis of decoded PCM channels (no Web Audio needed), shared by the
+ * renderer and the `omnisynth analyze` CLI. `skipFraction`/`maxSeconds` pick
+ * the analyzed window; the defaults analyze the whole signal.
+ */
+export function analyzeChannels(channels: Float32Array[], sr: number, opts: { skipFraction?: number; maxSeconds?: number } = {}): AudioFeatures {
+  const total = channels[0]?.length ?? 0;
+  const start = Math.floor(total * (opts.skipFraction ?? 0));
+  const len = Math.max(0, Math.min(total - start, opts.maxSeconds ? Math.floor(sr * opts.maxSeconds) : Infinity));
   const mono = new Float32Array(len);
-  for (let c = 0; c < buffer.numberOfChannels; c++) {
-    const data = buffer.getChannelData(c);
-    for (let i = 0; i < len; i++) mono[i] += data[start + i] / buffer.numberOfChannels;
+  for (const data of channels) {
+    for (let i = 0; i < len; i++) mono[i] += data[start + i] / channels.length;
   }
 
   // Onset envelope via frame RMS differences.
@@ -143,7 +151,7 @@ export async function analyzeAudio(base64: string, mime: string): Promise<AudioF
   const meanRms = rms.reduce((a, b) => a + b, 0) / Math.max(1, frames);
 
   return {
-    durationSec: Math.round(buffer.duration),
+    durationSec: Math.round(total / sr),
     bpm,
     bpmConfidence: Math.round(bpmConfidence * 100) / 100,
     key,

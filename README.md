@@ -38,6 +38,20 @@ The independent `bevy-slice/` retains its own MIT license.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+## Command line
+
+`omnisynth` renders Strudel code and OmniSynth songs to WAV headlessly, checks
+and analyzes them, lists every callable sound, composes tracks with the
+Producer on Ditto Router credits (with your Ditto memories as taste), and
+drives the running app through its bridge:
+
+```sh
+bun cli/omnisynth.mjs render cli/recipes/fusion-7-8.strudel --out fusion.wav --cycles 16 --normalize -14
+bun cli/omnisynth.mjs compose "dusty boom bap, 86 bpm" --out beat.strudel --render beat.wav --taste
+```
+
+Full agent-facing reference and a Strudel cookbook: [docs/CLI.md](docs/CLI.md).
+
 ## Works with Ditto Desktop
 
 Install [Ditto Desktop](https://github.com/ditto-assistant/ditto-desktop) and

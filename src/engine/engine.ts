@@ -747,7 +747,7 @@ export class AudioEngine {
     track.loop = new Tone.Loop((time) => {
       const steps = track.current.notes;
       if (!steps || steps.length === 0) {
-        this.advanceBarClock(track, subdivision);
+        this.advanceBarClock(track, subdivision, time);
         return;
       }
       const idx = track.stepIndex % steps.length;
@@ -755,7 +755,7 @@ export class AudioEngine {
       const step = steps[idx];
       track.stepIndex++;
 
-      this.advanceBarClock(track, subdivision);
+      this.advanceBarClock(track, subdivision, time);
       Tone.getDraw().schedule(() => {
         for (const l of this.stepListeners) l({ trackId: config.id, step: idx });
       }, time);
@@ -808,8 +808,12 @@ export class AudioEngine {
     return this.trackState(track);
   }
 
-  /** Only the first track's clock advances the bar counter; bars drive sections, automation and evolution. */
-  private advanceBarClock(track: Track, subdivision: Subdivision): void {
+  /**
+   * Only the first track's clock advances the bar counter; bars drive sections, automation and evolution.
+   * `time` is the scheduled time of the step that completes the bar, so a section's tempo takes
+   * effect one step later, exactly on the next bar line (not during the bar's last step).
+   */
+  private advanceBarClock(track: Track, subdivision: Subdivision, time?: number): void {
     const first = this.tracks.keys().next().value;
     if (first !== track.config.id) return;
     this.barSteps++;
@@ -829,7 +833,7 @@ export class AudioEngine {
       this.currentBar = 0;
       this.currentSectionIndex = (this.currentSectionIndex + 1) % this.arrangement.length;
       this.applySectionPatterns();
-      this.applySectionTransport();
+      this.applySectionTransport(time === undefined ? undefined : time + Tone.Time(subdivision).toSeconds());
       this.notifySection();
     }
     this.emitChange();
@@ -1033,8 +1037,8 @@ export class AudioEngine {
     });
   }
 
-  /** Apply the current section's meter/tempo overrides (or the song defaults). */
-  private applySectionTransport(): void {
+  /** Apply the current section's meter/tempo overrides (or the song defaults), at `at` (the next bar line) when known. */
+  private applySectionTransport(at?: number): void {
     if (!this.started) return;
     const section = this.getCurrentSection();
     const ts = section?.timeSignature ?? this.timeSignature;
@@ -1043,7 +1047,8 @@ export class AudioEngine {
     const curArr = Array.isArray(cur) ? cur : [cur, 4];
     if (curArr[0] !== ts[0] || curArr[1] !== ts[1]) transport.timeSignature = ts;
     const bpm = section?.bpm ?? this.bpm;
-    if (Math.abs(transport.bpm.value - bpm) > 0.01) transport.bpm.rampTo(bpm, 0.05);
+    if (at !== undefined) transport.bpm.setValueAtTime(bpm, at);
+    else if (Math.abs(transport.bpm.value - bpm) > 0.01) transport.bpm.rampTo(bpm, 0.05);
     this.barSteps = 0;
   }
 

@@ -1,0 +1,16 @@
+// @samples tidal-drum-machines
+// Arrangement over time: arrange() sections, every() fills, mask() drop-outs, a filter sweep.
+setcpm(90/4)
+const drums = stack(
+  s("bd ~ ~ bd ~ ~ bd ~").bank("RolandTR808"),
+  s("~ sd").bank("RolandTR808").every(4, (x) => x.ply(2)),
+  s("hh*8").bank("RolandTR808").gain(0.4)
+)
+const keys = chord("<Am7 Dm7 F^7 E7>").voicing().s("gm_epiano1").gain(0.4)
+const bass = note("<a1 d2 f1 e1>").s("gm_acoustic_bass").gain(0.8)
+arrange(
+  [4, stack(keys.lpf(sine.range(400, 3000).slow(4)))],
+  [8, stack(drums, keys, bass)],
+  [4, stack(drums.mask("<1 0 1 1>"), bass)],
+  [8, stack(drums, keys, bass)]
+)

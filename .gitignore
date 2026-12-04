@@ -5,3 +5,4 @@ release
 .tmp
 .DS_Store
 .tmp/
+dist-cli

@@ -1,0 +1,13 @@
+// Changing meters at a steady pulse: 5/4 → 11/8 → 7/8, four bars each.
+// Here one cycle is one quarter note (setcpm(bpm)), so a bar of 5/4 is 5 cycles,
+// 11/8 is 5.5 cycles and 7/8 is 3.5 cycles: write one bar per pattern and .slow() it to its length.
+// arrange([cycles, pattern], …) then plays each section for exactly that many cycles.
+setcpm(120)
+const five   = stack(s("sbd ~ white sbd white").gain(0.7),             note("d3 f3 a3 c4 e4").s("triangle"))
+const eleven = stack(s("sbd ~ ~ white ~ sbd ~ ~ white ~ ~").gain(0.7), note("d3 ~ f3 ~ a3 ~ c4 ~ e4 ~ g4").s("triangle"))
+const seven  = stack(s("sbd ~ white ~ sbd white ~").gain(0.7),         note("d3 f3 a3 c4 a3 f3 e3").s("triangle"))
+arrange(
+  [4 * 5,   five.slow(5)],
+  [4 * 5.5, eleven.slow(5.5)],
+  [4 * 3.5, seven.slow(3.5)]
+).decay(0.15).sustain(0).gain(0.35)

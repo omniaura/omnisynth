@@ -1,0 +1,8 @@
+// @samples dirt
+// Lofi texture: vinyl crackle, bit-crushed and sample-rate-reduced keys, a wobbly lowpass.
+setcpm(72/4)
+stack(
+  s("crackle*8").density(0.08).gain(0.5),
+  chord("<F^9 Em7 Dm9 C^9>").voicing().s("gm_epiano1").coarse(3).crush(7).lpf(sine.range(1200, 2600).slow(8)).gain(0.45),
+  s("bd ~ ~ bd, ~ sn").gain(0.7).lpf(3500)
+)

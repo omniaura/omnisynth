@@ -1,8 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { bridgeDir, discoveryPath } from "../shared/bridge-discovery";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { app, BrowserWindow } from "electron";
 import type { Attachment } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
@@ -61,23 +60,7 @@ interface RendererReply {
 }
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
-const DISCOVERY_FILE = "bridge.json";
 
-export function bridgeDir(): string {
-  if (process.env.OMNISYNTH_QA_USER_DATA_DIR) return process.env.OMNISYNTH_QA_USER_DATA_DIR;
-  switch (process.platform) {
-    case "darwin":
-      return join(homedir(), "Library", "Application Support", "OmniSynth");
-    case "win32":
-      return join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), "OmniSynth");
-    default:
-      return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "omnisynth");
-  }
-}
-
-export function discoveryPath(): string {
-  return join(bridgeDir(), DISCOVERY_FILE);
-}
 
 export class Bridge {
   private server: Server | null = null;

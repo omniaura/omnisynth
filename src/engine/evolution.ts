@@ -260,9 +260,12 @@ export function parseRules(input: unknown): EvolveRule[] {
       ops: rule.ops,
       // Clamp to 0..1 and order the bounds so constrain() cannot oscillate between them.
       ...(() => {
-        const clamp = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : d);
-        const lo = clamp(rule.min_density, 0.06);
-        const hi = clamp(rule.max_density, 0.9);
+        const clamp = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : undefined);
+        const parsedLo = clamp(rule.min_density);
+        const parsedHi = clamp(rule.max_density);
+        // A one-sided rule leaves the other side open, so a max below the default minimum still holds.
+        const lo = parsedLo ?? (parsedHi !== undefined ? 0 : 0.06);
+        const hi = parsedHi ?? (parsedLo !== undefined ? 1 : 0.9);
         return { min_density: rule.min_density === undefined && rule.max_density === undefined ? undefined : Math.min(lo, hi), max_density: rule.min_density === undefined && rule.max_density === undefined ? undefined : Math.max(lo, hi) };
       })(),
       max_generations: rule.max_generations,

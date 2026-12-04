@@ -95,7 +95,8 @@ export function installBridgeHandlers(): () => void {
   });
   const offGenerate = b.bridge.onGenerateRequest((args) => {
     store.setComposerOpen(true);
-    void generate(args, "deep link").catch((err) => store.showToast((err as Error).message));
+    // Like a bridge generate: wait for in-flight bridge edits before starting.
+    void bridgeQueue.then(() => generate(args, "deep link")).catch((err) => store.showToast((err as Error).message));
   });
   return () => {
     offCall();

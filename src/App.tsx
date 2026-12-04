@@ -33,6 +33,8 @@ export default function App() {
     const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable;
     if (typing) return;
     if (e.key === " ") {
+      // Space on a focused control activates it (keyboard access); elsewhere it toggles the transport.
+      if (target.closest("button, a[href], summary, [role='button'], [role='checkbox'], [role='switch'], [role='tab'], [role='menuitem'], [role='option']")) return;
       e.preventDefault();
       if (engine.isPlaying || strudel.status().playing) void strudel.stop();
       else void strudel.play().catch((error) => store.showToast(error.message));

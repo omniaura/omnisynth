@@ -327,6 +327,8 @@ export class ModMatrix {
    * when the modulation is removed.
    */
   private startAudioLfo(live: Live, handle: ParamHandle): void {
+    // Connecting zeroes the target, so attach only while the matrix runs; start() attaches the rest.
+    if (!this.tick) return;
     const mod = live.mod;
     const source = mod.source as Extract<ModSource, { type: "lfo" }>;
     const a = mod.offset + (mod.bipolar ? -Math.abs(mod.depth) : Math.min(0, mod.depth));
@@ -339,8 +341,7 @@ export class ModMatrix {
     const lfo = new Tone.LFO({ frequency: source.rate as Tone.Unit.Frequency, min: lo, max: hi, type: (source.shape ?? "sine") as Tone.ToneOscillatorType });
     if (source.phase) lfo.phase = source.phase;
     lfo.connect(handle.signal as unknown as Tone.InputNode);
-    // Run only while the matrix runs; start() activates it otherwise.
-    if (this.tick) lfo.start();
+    lfo.start();
     live.lfo = lfo;
   }
 

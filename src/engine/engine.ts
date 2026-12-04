@@ -77,7 +77,10 @@ export interface TrackState {
   solo: boolean;
   pattern: Pattern;
   stepCount: number;
+  /** Addressable chain (<track>.fx.<index>): the patch's effects, then the track's own. */
   fx: EffectConfig[];
+  /** The track's own effects only: what setTrackFx replaces (round-trips; fx would duplicate the patch's). */
+  trackFx: EffectConfig[];
   rules: EvolveRule[];
   modCount: number;
 }
@@ -979,6 +982,7 @@ export class AudioEngine {
       stepCount: t.current.notes.length,
       // The addressable chain: patch effects first, then track effects (<track>.fx.<index>).
       fx: [...(INSTRUMENT_PRESETS[t.config.instrument]?.effects ?? []), ...(t.config.fx ?? [])],
+      trackFx: [...(t.config.fx ?? [])],
       // Shallow copies so the UI store sees `fired` counters change.
       rules: t.rules.map((r) => ({ ...r })),
       modCount: this.mods.list().filter((m) => m.target.startsWith(`${t.config.id}.`) || (m.source.type === "follower" && m.source.track === t.config.id)).length,

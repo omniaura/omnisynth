@@ -132,18 +132,51 @@ export async function perceive(opts: { provider: ProviderId; model: string; prom
   return brief;
 }
 
+/**
+ * The first balanced {...} in the reply that parses as JSON. Prose with braces
+ * around the brief would break a greedy first-{ to last-} match.
+ */
+export function extractJsonObject(raw: string): Record<string, unknown> | null {
+  for (let start = raw.indexOf("{"); start >= 0; start = raw.indexOf("{", start + 1)) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < raw.length; i++) {
+      const c = raw[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (c === "\\") escaped = true;
+        else if (c === '"') inString = false;
+        continue;
+      }
+      if (c === '"') inString = true;
+      else if (c === "{") depth++;
+      else if (c === "}" && --depth === 0) {
+        try {
+          const value = JSON.parse(raw.slice(start, i + 1)) as unknown;
+          if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+        } catch {
+          /* not JSON; try the next opening brace */
+        }
+        break;
+      }
+    }
+  }
+  return null;
+}
+
+/** A key that names a root note: "F#", "Bb minor", "Am", not "aeolian" or "dorian". */
+const KEY_ROOT = /^[A-Ga-g][#b]?(?:m(?:in(?:or)?)?|maj(?:or)?)?\d*(?=$|[\s,(/-])/;
+
 /** bpm/key/scale the model left out; parseBrief would fill defaults, so check the raw JSON (first pass only). */
 function missingRequired(raw: string): string[] {
-  try {
-    const obj = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] ?? "{}") as Record<string, unknown>;
-    const out: string[] = [];
-    if (!(Number(obj.bpm) > 0)) out.push("bpm");
-    if (typeof obj.key !== "string" || !/^[A-Ga-g]/.test(obj.key.trim())) out.push("key");
-    if (typeof obj.scale !== "string" || !obj.scale.trim()) out.push("scale");
-    return out;
-  } catch {
-    return [];
-  }
+  const obj = extractJsonObject(raw);
+  if (!obj) return [];
+  const out: string[] = [];
+  if (!(Number(obj.bpm) > 0)) out.push("bpm");
+  if (typeof obj.key !== "string" || !KEY_ROOT.test(obj.key.trim())) out.push("key");
+  if (typeof obj.scale !== "string" || !obj.scale.trim()) out.push("scale");
+  return out;
 }
 
 function missingFields(b: Brief): string[] {
@@ -158,9 +191,9 @@ function missingFields(b: Brief): string[] {
 }
 
 export function parseBrief(raw: string): Brief {
-  const match = raw.match(/\{[\s\S]*\}/);
-  if (!match) throw new Error("perceive: model returned no JSON");
-  const obj = JSON.parse(match[0]) as Partial<Brief>;
+  const found = extractJsonObject(raw);
+  if (!found) throw new Error("perceive: model returned no JSON");
+  const obj = found as Partial<Brief>;
   const arr = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : typeof v === "string" && v ? [v] : []);
   return {
     title: String(obj.title ?? "Untitled"),

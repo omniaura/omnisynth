@@ -48,8 +48,16 @@ function load(): SecretMap {
   return out;
 }
 
-function save(map: SecretMap): void {
+/**
+ * Encrypt and write `map`. Encrypted entries in `previous` that load() could
+ * not decrypt (so are missing from `map`) are carried over unchanged instead
+ * of being deleted by the rewrite.
+ */
+function save(map: SecretMap, previous: Record<string, string> = {}): void {
   const raw: Record<string, string> = {};
+  for (const [k, v] of Object.entries(previous)) {
+    if (!Object.hasOwn(map, k) && typeof v === "string" && v.startsWith("enc:")) raw[k] = v;
+  }
   for (const [k, v] of Object.entries(map)) {
     if (!safeStorage.isEncryptionAvailable()) {
       throw new Error("safeStorage unavailable: refusing to store secrets in plaintext");
@@ -72,9 +80,10 @@ export function getSecret(key: string): string | undefined {
 }
 
 export function setSecret(key: string, value: string): void {
+  const stored = readRaw() ?? {};
   const map = load();
   map[key] = value;
-  save(map);
+  save(map, stored);
 }
 
 /**

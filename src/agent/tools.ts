@@ -123,7 +123,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
     ),
     def(
       "set_track_fx",
-      "Replace a track's FX chain (after the patch's own effects). Each effect's params become addressable as <track>.fx.<index>.<param>.",
+      "Replace a track's own FX chain (after the patch's own effects; state reports it as trackFx, while fx lists the full addressable chain). Each effect's params become addressable as <track>.fx.<index>.<param>, indexed after the patch's effects.",
       { id: { type: "string" }, fx: { type: "string", description: FX_DOC } },
       ["id", "fx"],
     ),

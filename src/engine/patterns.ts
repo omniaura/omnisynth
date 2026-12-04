@@ -50,10 +50,10 @@ export function stepFires(step: Step, pass: number): boolean {
       const negate = m[1] === "!";
       const n = Number(m[2]);
       const of = Number(m[3]);
-      if (of > 0 && n >= 1 && n <= of) {
-        const hit = ((pass - 1) % of) + 1 === n;
-        if (negate ? hit : !hit) return false;
-      }
+      // An out-of-range condition ("5:4") never fires rather than silently firing every pass.
+      if (!(of > 0 && n >= 1 && n <= of)) return false;
+      const hit = ((pass - 1) % of) + 1 === n;
+      if (negate ? hit : !hit) return false;
     }
   }
   if (step.prob !== undefined && step.prob < 1 && Math.random() > step.prob) return false;
@@ -313,7 +313,7 @@ export function parseSteps(input: unknown): Step[] {
   return raw.map((s) => {
     if (s === null || s === "-" || s === "." || s === "~") return { rest: true };
     if (typeof s === "string") return /^(x|X)$/.test(s) ? { hit: true } : { note: s };
-    if (typeof s === "number") return s ? { hit: true } : { rest: true };
+    if (typeof s === "number" || typeof s === "boolean") return s ? { hit: true } : { rest: true };
     if (typeof s === "object" && !Array.isArray(s)) {
       const o = s as Record<string, unknown>;
       const validNote = typeof o.note === "string" || (Array.isArray(o.note) && o.note.length > 0 && o.note.every((n) => typeof n === "string"));

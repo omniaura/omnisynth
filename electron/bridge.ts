@@ -174,7 +174,7 @@ export class Bridge {
         const args = (await readJson(req)) as Record<string, unknown>;
         const r = await this.callRenderer({ kind: "tool", name, args }, 60_000);
         // A closed window or a renderer timeout is unavailability, not a bad request.
-        return json(res, r.ok ? 200 : /not open|timed out/.test(r.error ?? "") ? 503 : 400, { ok: r.ok, result: r.result, error: r.error });
+        return json(res, r.ok ? 200 : /not open|timed out|shutting down/.test(r.error ?? "") ? 503 : 400, { ok: r.ok, result: r.result, error: r.error });
       }
       if (url.pathname === "/generate" && req.method === "POST") {
         const body = (await readJson(req)) as GenerateRequest;
@@ -187,7 +187,7 @@ export class Bridge {
         const call = this.callRenderer({ kind: "generate", args: { ...body, attachments } }, wait ? 15 * 60_000 : 5000);
         if (!wait) return json(res, 202, { ok: true, accepted: true });
         const r = await call;
-        return json(res, r.ok ? 200 : /not open|timed out/.test(r.error ?? "") ? 503 : 500, { ok: r.ok, ...(typeof r.result === "object" && r.result ? (r.result as object) : {}), error: r.error });
+        return json(res, r.ok ? 200 : /not open|timed out|shutting down/.test(r.error ?? "") ? 503 : 500, { ok: r.ok, ...(typeof r.result === "object" && r.result ? (r.result as object) : {}), error: r.error });
       }
       if (url.pathname === "/mcp" && req.method === "POST") {
         let rpc: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };

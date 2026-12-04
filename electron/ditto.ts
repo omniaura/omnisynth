@@ -150,6 +150,8 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
     method: init.method ?? "GET",
     headers,
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    // A stalled management call must fail promptly instead of hanging login or endpoint actions.
+    signal: AbortSignal.timeout(20_000),
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");

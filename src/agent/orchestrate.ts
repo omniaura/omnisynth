@@ -107,7 +107,8 @@ export async function orchestrate(opts: {
       throw err;
     });
     const msg = res.message;
-    messages.push({ role: "assistant", content: msg.content ?? null, tool_calls: msg.tool_calls });
+    // An assistant turn with neither text nor tool calls must still carry content ("") for OpenAI-compatible APIs.
+    messages.push({ role: "assistant", content: msg.content ?? (msg.tool_calls?.length ? null : ""), tool_calls: msg.tool_calls });
     checkpoint();
 
     const calls = msg.tool_calls ?? [];

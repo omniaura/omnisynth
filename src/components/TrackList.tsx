@@ -144,8 +144,11 @@ function TrackRow(props: { track: TrackState }) {
     const notes = props.track.pattern.notes.map((s) => ({ ...s }));
     const s = notes[i];
     if (!s) return;
-    if (s.rest) notes[i] = isDrum() ? { hit: true, velocity: 0.85 } : { note: `${store.song.key}3`, duration: props.track.pattern.subdivision, velocity: 0.8 };
-    else notes[i] = { rest: true };
+    // Toggling off keeps the step's note/hit and settings, so toggling back on restores them.
+    if (s.rest) {
+      if (s.hit || s.note !== undefined) notes[i] = { ...s, rest: false };
+      else notes[i] = isDrum() ? { hit: true, velocity: 0.85 } : { note: `${store.song.key}3`, duration: props.track.pattern.subdivision, velocity: 0.8 };
+    } else notes[i] = { ...s, rest: true };
     engine.updateTrack(props.track.id, { notes });
   }
 
@@ -162,7 +165,8 @@ const parsed: unknown = JSON.parse(notesText());
           parsed.some((step) => {
             if (step === null || typeof step !== "object" || Array.isArray(step)) return true;
             const s = step as Record<string, unknown>;
-            const validNote = typeof s.note === "string" || (Array.isArray(s.note) && s.note.every((note) => typeof note === "string"));
+            const isPitch = (note: unknown): note is string => typeof note === "string" && /^[A-Ga-g](?:#|b)?-?\d+$/.test(note);
+            const validNote = isPitch(s.note) || (Array.isArray(s.note) && s.note.length > 0 && s.note.every(isPitch));
             return !(
               (s.rest === true || s.hit === true || validNote) &&
               (s.rest === undefined || typeof s.rest === "boolean") &&

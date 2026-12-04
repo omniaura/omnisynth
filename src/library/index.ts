@@ -1,4 +1,4 @@
-import { INSTRUMENT_PRESETS } from "../engine/presets";
+import { INSTRUMENT_PRESETS, SCALE_INTERVALS } from "../engine/presets";
 import { engine } from "../engine/engine";
 import { scaleNotes, type Step } from "../engine/patterns";
 import { PATCH_BY_ID, PATCH_LIBRARY, searchPatches, type LibraryPatch } from "./patches";
@@ -63,8 +63,18 @@ export function usePattern(id: string, opts: UsePatternOptions = {}): { pattern:
     if (pattern.role === "chords") {
       // Chord rhythms carry no degrees: voice each hit as the key's tonic triad (swap in use_progression chords for changes).
       const octave = opts.octave ?? 3;
-      const scaleTones = scaleNotes(opts.key ?? engine.key, opts.scale ?? engine.scale, octave, octave + 1);
-      const triad = [scaleTones[0], scaleTones[2], scaleTones[4]].filter(Boolean);
+      const scaleName = opts.scale ?? engine.scale;
+      const scaleTones = scaleNotes(opts.key ?? engine.key, scaleName, octave, octave + 1);
+      // Pick the third and fifth by interval, not by index: in a five-note scale index 2/4 is not a triad.
+      const intervals = SCALE_INTERVALS[scaleName] ?? SCALE_INTERVALS.minor;
+      const byInterval = (candidates: number[]) => {
+        for (const semis of candidates) {
+          const i = intervals.indexOf(semis);
+          if (i >= 0) return scaleTones[i];
+        }
+        return undefined;
+      };
+      const triad = [scaleTones[0], byInterval([3, 4]) ?? scaleTones[2], byInterval([7, 6, 8]) ?? scaleTones[4]].filter(Boolean);
       steps = steps.map((s) => {
         if (!s.hit) return s;
         const { hit: _hit, ...rest } = s;
@@ -122,7 +132,10 @@ export function applyTemplate(id: string, opts: { scale?: number } = {}): { sect
   const recipes: Record<string, string> = {};
   for (const s of tpl.sections) {
     const bars = Math.max(2, Math.round((s.bars * scale) / 2) * 2);
-    engine.createSection(s.id, s.name, bars, { timeSignature: s.timeSignature, bpm: s.bpmScale ? Math.round(engine.bpm * s.bpmScale) : undefined });
+    const meta = { timeSignature: s.timeSignature, bpm: s.bpmScale ? Math.round(engine.bpm * s.bpmScale) : undefined };
+    // Re-applying keeps patterns already written into an existing section; only its shape is updated.
+    if (engine.sections.has(s.id)) engine.updateSection(s.id, { name: s.name, bars, timeSignature: meta.timeSignature ?? null, bpm: meta.bpm ?? null });
+    else engine.createSection(s.id, s.name, bars, meta);
     recipes[s.id] = `${s.name} (${bars} bars${s.timeSignature ? `, ${s.timeSignature.join("/")}` : ""}, energy ${s.energy}): ${s.recipe}`;
   }
   engine.setArrangement(tpl.arrangement);

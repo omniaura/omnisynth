@@ -34,8 +34,13 @@ function dispose(): Promise<void> {
 window.addEventListener("pagehide", () => void dispose().catch(() => {}));
 window.addEventListener("unload", () => void dispose().catch(() => {}));
 
+// Only the app may drive this frame: its file:// window in production or the
+// Vite dev server. The asset server's CSP frame-ancestors allows the same set,
+// so no other page can embed the frame in the first place.
+const TRUSTED_PARENTS = new Set(["file://", "http://localhost:1420", "http://127.0.0.1:1420"]);
+
 window.addEventListener("message", (event) => {
-  if (event.source !== parent || event.data?.channel !== "omnisynth-strudel") return;
+  if (event.source !== parent || !TRUSTED_PARENTS.has(event.origin) || event.data?.channel !== "omnisynth-strudel") return;
   const { id, action, code, operation } = event.data;
   if (!Number.isSafeInteger(id) || !Number.isSafeInteger(operation)) return;
   if (action === "dispose") {

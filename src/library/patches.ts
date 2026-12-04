@@ -584,5 +584,5 @@ export function patchesForRole(role: LibraryPatch["role"]): LibraryPatch[] {
 
 export function searchPatches(query: string): LibraryPatch[] {
   const q = query.toLowerCase().split(/[\s,]+/).filter(Boolean);
-  return PATCH_LIBRARY.filter((p) => q.every((t) => p.id.includes(t) || p.role.includes(t) || p.tags.some((x) => x.includes(t)) || p.reference.toLowerCase().includes(t)));
+  return PATCH_LIBRARY.filter((p) => q.every((t) => p.id.includes(t) || p.role.includes(t) || p.tags.some((x) => x.includes(t)) || p.reference.toLowerCase().includes(t) || (p.mix.note?.toLowerCase().includes(t) ?? false)));
 }

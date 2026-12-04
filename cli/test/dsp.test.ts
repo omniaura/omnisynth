@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { applyFades, integratedLoudness, limit, normalizeLoudness, samplePeak, toDb } from "../dsp.ts";
 import { analyzePcm } from "../analyze.ts";
-import { secondsPerBar, songLength, withSongTempo } from "../render.ts";
+import { chordSymbols, directiveMeter, secondsPerBar, songLength, withSongTempo } from "../render.ts";
 import { directiveBanks, resolveBanks } from "../samples.ts";
 import type { SongFile } from "../../src/engine/engine.ts";
 
@@ -86,4 +86,11 @@ test("sample bank presets and directives", () => {
   assert.ok(resolveBanks(["tidal-drum-machines"]).some((s) => s.startsWith("alias:")));
   assert.deepEqual(resolveBanks(["github:user/repo"]), ["github:user/repo"]);
   assert.throws(() => resolveBanks(["nope"]), /unknown sample bank/);
+});
+
+test("chord symbols are collected from literals and constants; @meter directives parse", () => {
+  const code = `const prog = "<Ab^9 Fm9 [Db^9 Eb13sus]>"\nchord(prog).voicing()\nchord("<B7sus4 C9sus4>")\nnote("c3 e3")`;
+  assert.deepEqual(chordSymbols(code).sort(), ["Ab^9", "B7sus4", "C9sus4", "Db^9", "Eb13sus", "Fm9"]);
+  assert.deepEqual(directiveMeter("// @meter 11/8\nsetcpm(24)"), [11, 8]);
+  assert.equal(directiveMeter("setcpm(24)"), undefined);
 });

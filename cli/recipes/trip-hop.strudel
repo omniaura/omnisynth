@@ -4,5 +4,5 @@ setcpm(76/4)
 stack(
   s("breaks165").fit().slice(8, "0 ~ 2 3 4 ~ 6 [7 7]").speed(0.88).lpf(5000).gain(0.7),
   note("<a1 a1 f1 g1>").s("sine").decay(0.6).sustain(0.4).lpf(220).gain(0.6),
-  chord("<Am9 Am9 F^7 G7sus2>").voicing().s("gm_epiano1").room(0.4).delay(0.3).delaytime(3/8).delayfeedback(0.45).gain(0.4)
+  chord("<Am9 Am9 F^7 G7sus>").voicing().s("gm_epiano1").room(0.4).delay(0.3).delaytime(3/8).delayfeedback(0.45).gain(0.4)
 )

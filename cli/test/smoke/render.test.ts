@@ -183,3 +183,22 @@ test("render time grows linearly with length", async () => {
   // 4× the audio should take well under 4× squared; allow generous slack for page setup.
   assert.ok(long < short * 6 + 2000, `8 cycles ${short} ms, 32 cycles ${long} ms`);
 });
+
+test("check flags unknown chord symbols, silent layers, non-notes, mini-notation strings and reads meters", async () => {
+  const chords = await checkStrudel(`setcpm(30)\nstack(chord("<B7sus4 Dm9>").voicing().s("triangle"), s("sbd*4"), s("sbd").mask("0"))`, { host });
+  assert.equal(chords.ok, true);
+  assert.ok(chords.warnings?.some((w) => /does not know.*B7sus4/.test(w)), chords.warnings?.join("; "));
+  assert.ok(chords.warnings?.some((w) => /stack 3 of 3 produced no events/.test(w)), chords.warnings?.join("; "));
+  const object = await checkStrudel(`note(note("c3")).s("sine")`, { host });
+  assert.equal(object.ok, false);
+  assert.match(object.error ?? "", /not a note: "object"/);
+  const mini = await checkStrudel(`const p = note("c3 e3")\nnote("<" + p + ">").s("sine")`, { host });
+  assert.equal(mini.ok, false);
+  assert.match(mini.error ?? "", /single quotes/);
+  const directive = await checkStrudel(`// @meter 11/8\nsetcpm(132/5.5)\ns("sbd*11")`, { host });
+  assert.deepEqual(directive.meter, [11, 8]);
+  assert.equal(directive.bpm, 132);
+  const call = await checkStrudel(`setMeter(7, 8)\nsetcpm(112/3.5)\ns("sbd*7")`, { host });
+  assert.deepEqual(call.meter, [7, 8]);
+  assert.equal(call.bpm, 112);
+});

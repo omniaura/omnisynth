@@ -129,7 +129,7 @@ export async function openRenderHost(opts: HostOptions = {}): Promise<RenderHost
   }
   try {
     const context = await browser.newContext();
-    const stats: CacheStats = { hits: 0, misses: 0, failures: [] };
+    const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
     await context.addInitScript({ content: initScript(opts.seed ?? 0) });
     await context.route("**/*", async (route) => {
       const url = route.request().url();
@@ -165,7 +165,8 @@ export async function openRenderHost(opts: HostOptions = {}): Promise<RenderHost
         return host.page;
       },
       async close() {
-        await browser?.close().catch(() => {});
+        await Promise.race([browser?.close().catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
+        server.closeAllConnections();
         server.close();
       },
     };

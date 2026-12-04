@@ -247,7 +247,7 @@ async function run(argv: string[]): Promise<number> {
         if (report.events !== undefined) lines.push(`  ${report.events} events over ${report.cycles} cycles, orbits ${report.orbits?.join(",")}`);
         if (report.sections?.length) lines.push(`  sections: ${report.sections.map((s) => `${s.id} ${s.bars}×${s.meter.join("/")}@${s.bpm}`).join(" → ")}`);
         for (const s of report.stems ?? []) lines.push(`  stem orbit ${s.orbit}: ${s.path} (${s.events} events, ${s.lufs} LUFS)`);
-        lines.push(`  assets: ${report.cache.hits} cached, ${report.cache.misses} downloaded${report.cache.failures.length ? `, ${report.cache.failures.length} failed` : ""}`);
+        lines.push(`  assets: ${report.cache.hits} cached, ${report.cache.misses} downloaded${report.cache.failures.length ? `, ${report.cache.failures.length} failed` : ""}${report.cache.cacheWarnings?.length ? `, ${report.cache.cacheWarnings.length} not cached (cache write failed)` : ""}`);
         for (const l of report.logs ?? []) lines.push(`  log: ${l}`);
         if (analysis) lines.push(formatAnalyze(analysis));
         return lines.join("\n");
@@ -272,12 +272,12 @@ async function run(argv: string[]): Promise<number> {
       }
       let cps = num(flags, "cps");
       if (cps === undefined && num(flags, "bpm") !== undefined) cps = bpmToCps(num(flags, "bpm")!, meter ?? [4, 4]);
-      const report = await checkStrudel(input.code, { cps, cycles: num(flags, "cycles"), samples: list(flags, "samples"), seed, offline: bool(flags, "offline"), log });
+      const report = await checkStrudel(input.code, { cps, meter, cycles: num(flags, "cycles"), samples: list(flags, "samples"), seed, offline: bool(flags, "offline"), log });
       const payload = { engine: "strudel", input: file, ...report };
       if (!report.ok) throw new Fail(`check failed: ${report.error}`, payload);
       out(json, payload, () =>
         [
-          `ok: ${basename(file)} · cps ${report.cps} · ${Math.round((report.secondsPerCycle ?? 0) * 1000) / 1000} s per cycle (= ${report.bpm4} bpm if a cycle is a 4/4 bar)`,
+          `ok: ${basename(file)} · cps ${report.cps} · ${Math.round((report.secondsPerCycle ?? 0) * 1000) / 1000} s per cycle (${report.meter ? `= ${report.bpm} bpm in ${report.meter.join("/")}` : `= ${report.bpm4} bpm if a cycle is a 4/4 bar; add // @meter 7/8 or setMeter(7, 8) for other meters`})`,
           `  events per cycle: ${report.eventsPerCycle?.join(" ")}`,
           `  sounds: ${Object.entries(report.sounds ?? {}).map(([n, s]) => `${n}×${s.events} (${s.type})`).join(", ")}`,
           `  orbits: ${report.orbits?.join(", ")}`,

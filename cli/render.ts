@@ -81,11 +81,32 @@ export function withSongMeter(song: SongFile, meter: [number, number]): SongFile
 /** Static hints for mistakes that evaluate fine but play nothing. */
 export function lintStrudel(code: string): string[] {
   const hints: string[] = [];
-  const chords = [...code.matchAll(/chord\(\s*["'`]([^"'`]*)["'`]/g)].map((m) => m[1]).join(" ");
-  if (/maj/i.test(chords)) hints.push('chord symbols use iReal notation: write C^7 / C^9 / C^7#11, not Cmaj7 (maj chords voice to nothing)');
-  if (/-7\b|min7/i.test(chords)) hints.push("minor chords are written Cm7 / Cm9 in the voicing dictionary");
   if (/\.(pianoroll|punchcard|scope|spiral)\(/.test(code)) hints.push("visual functions are ignored when rendering");
   return hints;
+}
+
+/** Chord symbols written in chord("...") literals or in string constants passed to chord(name). */
+export function chordSymbols(code: string): string[] {
+  const sources: string[] = [];
+  for (const m of code.matchAll(/chord\(\s*(["'`])([^"'`]*)\1/g)) sources.push(m[2]);
+  for (const m of code.matchAll(/chord\(\s*([A-Za-z_$][\w$]*)\s*\)/g)) {
+    const def = new RegExp(`(?:const|let|var)\\s+${m[1].replace(/\$/g, "\\$")}\\s*=\\s*(["'\`])([^"'\`]*)\\1`).exec(code);
+    if (def) sources.push(def[2]);
+  }
+  const symbols = new Set<string>();
+  for (const src of sources) {
+    for (const token of src.split(/[\s<>[\]{}(),|!@*%?~]+/)) {
+      const t = token.replace(/:\d+$/, "").trim();
+      if (/^[A-Ga-g][#b]?/.test(t) && !/^[a-g][#b]?-?\d+$/.test(t)) symbols.add(t);
+    }
+  }
+  return [...symbols];
+}
+
+/** Meter from a `// @meter 11/8` directive comment. */
+export function directiveMeter(code: string): [number, number] | undefined {
+  const m = /^\s*\/\/\s*@meter\s+(\d+)\s*\/\s*(\d+)/m.exec(code);
+  return m ? [Number(m[1]), Number(m[2])] : undefined;
 }
 
 export interface CheckOptions {
@@ -94,6 +115,8 @@ export interface CheckOptions {
   samples?: string[];
   seed?: number;
   offline?: boolean;
+  /** Meter for the bpm report (else `setMeter()` or a `// @meter` directive, else 4/4). */
+  meter?: [number, number];
   host?: RenderHost;
   log?: (m: string) => void;
 }
@@ -111,6 +134,8 @@ export interface CheckReport {
   silentCycles?: number;
   sounds?: Record<string, { events: number; type: string }>;
   orbits?: number[];
+  meter?: [number, number] | null;
+  bpm?: number;
   logs?: string[];
   warnings?: string[];
 }
@@ -119,11 +144,17 @@ export async function checkStrudel(code: string, opts: CheckOptions = {}): Promi
   const host = opts.host ?? (await openRenderHost({ seed: opts.seed, offline: opts.offline, log: opts.log }));
   try {
     const banks = resolveBanks([...(opts.samples ?? []), ...directiveBanks(code)]);
-    const report = (await host.page.evaluate((o) => window.omnisynthRender.check(o), { code, cps: opts.cps, cycles: opts.cycles ?? 8, banks, seed: opts.seed ?? 0 })) as CheckReport;
-    const warnings: string[] = lintStrudel(code);
+    const report = (await host.page.evaluate((o) => window.omnisynthRender.check(o), { code, cps: opts.cps, cycles: opts.cycles ?? 8, banks, seed: opts.seed ?? 0, chords: chordSymbols(code) })) as CheckReport;
+    const meter = opts.meter ?? report.meter ?? directiveMeter(code);
+    if (meter && report.cps) {
+      report.meter = meter;
+      report.bpm = round(report.cps * 60 * ((meter[0] * 4) / meter[1]), 3);
+    }
+    const warnings: string[] = [...lintStrudel(code), ...(report.warnings ?? [])];
     if (report.ok && report.totalEvents === 0) warnings.push("pattern produced no events");
     if (report.ok && report.silentCycles) warnings.push(`${report.silentCycles} of ${report.cycles} cycles have no onsets`);
     if (host.stats.failures.length) warnings.push(...host.stats.failures.map((u) => `asset failed: ${u}`));
+    if (host.stats.cacheWarnings.length) warnings.push(...host.stats.cacheWarnings.map((u) => `cache write failed (offline re-renders will miss it): ${u}`));
     return { ...report, warnings };
   } finally {
     if (!opts.host) await host.close();
@@ -230,7 +261,7 @@ export interface RenderReport {
   sections?: ReturnType<typeof songLength>["sections"];
   output?: FileReport;
   stems?: Array<FileReport & { orbit: number; events: number }>;
-  cache: { hits: number; misses: number; failures: string[] };
+  cache: { hits: number; misses: number; failures: string[]; cacheWarnings: string[] };
   logs?: string[];
   renderMs: number;
 }
@@ -274,7 +305,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
   const sampleRate = opts.sampleRate ?? 48000;
   if (sampleRate < 8000 || sampleRate > 192000 || !Number.isInteger(sampleRate)) throw new Error("--sample-rate must be an integer between 8000 and 192000");
   const host = opts.host ?? (await openRenderHost({ seed, offline: opts.offline, log: opts.log }));
-  const cache = () => ({ hits: host.stats.hits, misses: host.stats.misses, failures: [...host.stats.failures] });
+  const cache = () => ({ hits: host.stats.hits, misses: host.stats.misses, failures: [...host.stats.failures], cacheWarnings: [...host.stats.cacheWarnings] });
   try {
     await host.fresh();
     if (input.kind === "strudel") {

@@ -71,6 +71,12 @@ let cps = 0.5;
 let cpsLocked = false;
 /** setMaxPolyphony(n) from the code; offline renders otherwise never steal voices. */
 let userPolyphony: number | undefined;
+/** setMeter(11, 8) / setMeter("11/8") from the code: only used to report bpm. */
+let userMeter: [number, number] | undefined;
+/** Layers passed to stack()/arrange() during the last evaluation, for `check`. */
+let recordedLayers: Array<{ group: number; index: number; of: number; kind: string; pattern: StrudelPattern }> = [];
+let recordedGroups = 0;
+let recording = false;
 let pPatterns: Record<string, StrudelPattern> = {};
 let anonymousIndex = 0;
 let allTransforms: Array<(p: StrudelPattern) => StrudelPattern> = [];
@@ -118,6 +124,27 @@ function init(): Promise<void> {
         eachTransform = transform;
         return core.silence;
       },
+      setMeter: (beats: unknown, unit?: unknown) => {
+        const m = typeof beats === "string" ? /^\s*(\d+)\s*\/\s*(\d+)\s*$/.exec(beats) : null;
+        const b = m ? Number(m[1]) : Math.floor(unpure(beats));
+        const u = m ? Number(m[2]) : Math.floor(unpure(unit ?? 4));
+        if (b > 0 && u > 0) userMeter = [b, u];
+        return core.silence;
+      },
+      stack: (...layers: StrudelPattern[]) => {
+        if (recording) {
+          const group = ++recordedGroups;
+          layers.forEach((pattern, i) => core.isPattern(pattern) && recordedLayers.push({ group, index: i + 1, of: layers.length, kind: "stack", pattern }));
+        }
+        return core.stack(...layers);
+      },
+      arrange: (...sections: Array<[number, StrudelPattern]>) => {
+        if (recording) {
+          const group = ++recordedGroups;
+          sections.forEach((section, i) => Array.isArray(section) && core.isPattern(section[1]) && recordedLayers.push({ group, index: i + 1, of: sections.length, kind: "arrange section", pattern: section[1] }));
+        }
+        return core.arrange(...sections);
+      },
       setMaxPolyphony: (n: unknown) => {
         const v = Math.floor(unpure(n));
         userPolyphony = Number.isFinite(v) && v > 0 ? v : undefined;
@@ -160,13 +187,22 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
   cps = 0.5;
   cpsLocked = false;
   userPolyphony = undefined;
+  userMeter = undefined;
+  recordedLayers = [];
+  recordedGroups = 0;
   if (cpsOverride && cpsOverride > 0) {
     cps = cpsOverride;
     cpsLocked = true;
   }
   pendingLoads.length = 0;
   try {
-    let { pattern } = (await core.evaluate(code, transpilerModule.transpiler)) as { pattern: StrudelPattern };
+    recording = true;
+    let pattern: StrudelPattern;
+    try {
+      ({ pattern } = (await core.evaluate(code, transpilerModule.transpiler)) as { pattern: StrudelPattern });
+    } finally {
+      recording = false;
+    }
     const loads = await Promise.allSettled(pendingLoads);
     for (const load of loads) if (load.status === "rejected") pushLog(`sample bank failed to load: ${(load.reason as Error)?.message ?? load.reason}`);
     if (Object.keys(pPatterns).length) {
@@ -188,7 +224,9 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
     if (!Number.isFinite(cps) || cps <= 0) return { pattern: null, error: `Invalid tempo: cps=${cps}. Use setcpm(BPM/4) or setcps(n) with a positive number.`, cps };
     return { pattern, error: null, cps };
   } catch (error) {
-    return { pattern: null, error: error instanceof Error ? error.message : String(error), cps };
+    let message = error instanceof Error ? error.message : String(error);
+    if (/\[mini\] parse error/.test(message)) message += ' Hint: double quotes and backticks are mini-notation in Strudel; use single quotes for plain JS strings (labels, string concatenation).';
+    return { pattern: null, error: message, cps };
   }
 }
 
@@ -211,9 +249,10 @@ function onsetHaps(pattern: StrudelPattern, begin: number, end: number, cpsValue
     .sort((a, b) => a.whole!.begin.valueOf() - b.whole!.begin.valueOf());
 }
 
-async function check(opts: { code: string; cps?: number; cycles?: number; banks?: string[]; seed?: number }) {
-  await loadBanks(opts.banks ?? []);
+async function check(opts: { code: string; cps?: number; cycles?: number; banks?: string[]; seed?: number; chords?: string[] }) {
   logs.length = 0;
+  const bankError = await tryLoadBanks(opts.banks ?? []);
+  if (bankError) return { ok: false, error: bankError, errors: [bankError], logs: [...logs] };
   window.__omnisynthReseed?.(opts.seed ?? 0);
   const { pattern, error, cps: tempo } = await evaluateCode(opts.code, opts.cps);
   if (!pattern) return { ok: false, error, cps: tempo, logs: [...logs] };
@@ -236,6 +275,17 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
         }
         const value = hap.value as Record<string, unknown>;
         orbits.add(Number(value.orbit ?? 1));
+        if (value.note !== undefined && typeof value.note !== "number") {
+          try {
+            core.noteToMidi(value.note);
+          } catch {
+            valueErrors.add(
+              typeof value.note === "object"
+                ? `not a note: "object": a pattern ended up inside a note value (often a pattern concatenated into a string, or note(note(...))); combine patterns with .add()/stack()/cat() instead`
+                : `not a note: "${String(value.note)}"`,
+            );
+          }
+        }
         const name = soundName(value);
         if (!name) {
           valueErrors.add(`event has no sound or note: ${JSON.stringify(value).slice(0, 120)}`);
@@ -252,6 +302,55 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
   }
   const errors = [...(queryError ? [queryError] : []), ...[...unknown].map((n) => `sound "${n}" is not loaded (check spelling, bank, or add samples(...) / --samples)`), ...valueErrors];
   const silentCycles = eventsPerCycle.filter((n) => n === 0).length;
+  const warnings: string[] = [];
+  // Layers that never sound: each stack()/arrange() argument queried on its own timeline.
+  const groups = new Set(recordedLayers.map((l) => l.group));
+  for (const layer of recordedLayers) {
+    try {
+      let count = 0;
+      for (let c = 0; c < cycles && count === 0; c++) count += onsetHaps(layer.pattern, c, c + 1, tempo).length;
+      if (count === 0) warnings.push(`${layer.kind} ${layer.index} of ${layer.of}${groups.size > 1 ? ` (call ${layer.group} of ${groups.size})` : ""} produced no events in ${cycles} cycles`);
+    } catch {
+      /* the layer's own error surfaces in the full query */
+    }
+  }
+  // Chord symbols the voicing dictionary does not know voice to nothing.
+  const unknownChords: string[] = [];
+  for (const symbol of opts.chords ?? []) {
+    try {
+      const chordFn = (globalThis as unknown as { chord(s: string): { voicing(): StrudelPattern } }).chord;
+      if (!chordFn(symbol).voicing().queryArc(0, 1).length) unknownChords.push(symbol);
+    } catch {
+      unknownChords.push(symbol);
+    }
+  }
+  if (unknownChords.length) warnings.push(`chord symbols the voicing dictionary does not know (they voice to nothing): ${unknownChords.join(", ")}. Use iReal spellings such as C^7, Cm9, C7sus, C9sus, C13sus, C7#9, C7b13, C^7#11, C7alt, Cm7b5, Co7`);
+  // Soundfont zones that do not decode are played from another font variant by render; say so here.
+  const fontChecks = new Map<string, { name: string; note: unknown; n: number }>();
+  for (let c = 0; c < Math.min(cycles, 32) && fontChecks.size < 48; c++) {
+    for (const hap of onsetHaps(pattern, c, c + 1, tempo)) {
+      const value = hap.value as Record<string, unknown> | null;
+      if (!value || typeof value !== "object") continue;
+      const name = soundName(value);
+      if (!name || known[name]?.data?.type !== "soundfont") continue;
+      const note = value.note ?? value.freq ?? value.n;
+      const key = `${name}|${String(note)}|${String(value.n ?? 0)}`;
+      if (!fontChecks.has(key)) fontChecks.set(key, { name, note: value.note ?? (value.freq ? undefined : "c3"), n: Number(value.n ?? 0) || 0 });
+    }
+  }
+  if (fontChecks.size) {
+    const ac = new OfflineAudioContext(1, 128, 44100);
+    for (const { name, note, n } of fontChecks.values()) {
+      const fonts = (known[name]?.data as { fonts?: string[] } | undefined)?.fonts ?? [];
+      const font = fonts[n % Math.max(1, fonts.length)];
+      if (!font || note === undefined) continue;
+      try {
+        await soundfonts.getFontBufferSource(font, { note }, ac);
+      } catch {
+        warnings.push(`${name} note ${String(note)} does not decode in font variant n=${n} (${font}); render plays it from the next font variant (set .n() to choose one)`);
+      }
+    }
+  }
   return {
     ok: errors.length === 0,
     error: errors[0] ?? null,
@@ -265,8 +364,20 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
     silentCycles,
     sounds,
     orbits: [...orbits].sort((a, b) => a - b),
+    meter: userMeter ?? null,
+    warnings,
     logs: [...logs],
   };
+}
+
+/** Load banks; a failure becomes an error message for the result report instead of a throw. */
+async function tryLoadBanks(banks: string[]): Promise<string | null> {
+  try {
+    await loadBanks(banks);
+    return null;
+  } catch (error) {
+    return `sample bank failed to load: ${error instanceof Error ? error.message : String(error)}`;
+  }
 }
 
 const loadedBanks = new Set<string>();
@@ -280,6 +391,33 @@ async function loadBanks(banks: string[]): Promise<void> {
     loadedBanks.add(spec);
   }
 }
+
+/**
+ * @strudel/soundfonts decodes zone data with decodeAudioData(buffer, resolve)
+ * and no error callback, so a zone Chromium cannot decode (gm_vibraphone at D6
+ * and above) left the note's promise pending forever and the render hung.
+ * Settle such calls: the success callback gets null, the loader throws "no
+ * soundfont buffer", and the note is skipped with a log line.
+ */
+(() => {
+  const proto = BaseAudioContext.prototype;
+  const decode = proto.decodeAudioData;
+  proto.decodeAudioData = function (this: BaseAudioContext, data: ArrayBuffer, success?: DecodeSuccessCallback | null, failure?: DecodeErrorCallback | null) {
+    const promise = decode.call(this, data);
+    if (!success && !failure) return promise;
+    return promise.then(
+      (buffer) => {
+        success?.(buffer);
+        return buffer;
+      },
+      (error: DOMException) => {
+        if (failure) failure(error);
+        else success?.(null as unknown as AudioBuffer);
+        return null as unknown as AudioBuffer;
+      },
+    );
+  } as typeof proto.decodeAudioData;
+})();
 
 /**
  * Deterministic offline rendering. Superdough and Tone release finished voices
@@ -405,6 +543,39 @@ async function renderDeterministically<T>(context: OfflineAudioContext, start: (
   }
 }
 
+const fontFallbacks = new Map<string, number>();
+/**
+ * Play one voice. Some General MIDI soundfont zones do not decode in Chromium
+ * (gm_vibraphone from D6 up in the default JCLive font); then the same note is
+ * played from the instrument's next font variant (`n`), which is logged once.
+ */
+async function playVoice(value: Record<string, unknown>, onset: number, duration: number, tempo: number, cycle: number): Promise<void> {
+  try {
+    await webaudio.superdough({ ...value }, onset, duration, tempo, cycle);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const name = String(value.s ?? "").toLowerCase();
+    const fonts = (webaudio.soundMap.get()[name] as { data?: { fonts?: string[] } } | undefined)?.data?.fonts;
+    if (!/no soundfont buffer/.test(message) || !fonts?.length) throw error;
+    const first = Number(value.n ?? 0) || 0;
+    for (let k = 1; k < Math.min(fonts.length, 6); k++) {
+      const n = (first + k) % fonts.length;
+      try {
+        await webaudio.superdough({ ...value, n }, onset, duration, tempo, cycle);
+        const key = `${name}:${String(value.note ?? value.freq)}`;
+        if (!fontFallbacks.has(key)) {
+          fontFallbacks.set(key, n);
+          pushLog(`${name} note ${String(value.note ?? value.freq)} does not decode in font ${first}; played from font variant n=${n} (${fonts[n]})`);
+        }
+        return;
+      } catch {
+        /* try the next variant */
+      }
+    }
+    throw error;
+  }
+}
+
 interface VoiceOptions {
   tempo: number;
   /** Render span in seconds of the pattern timeline: [from, from + seconds + tail). */
@@ -496,7 +667,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
         } as typeof WeakRef;
       }
       try {
-        await webaudio.superdough(value, onset, hap.duration.valueOf() / o.tempo, o.tempo, hap.whole!.begin.valueOf());
+        await playVoice(value, onset, hap.duration.valueOf() / o.tempo, o.tempo, hap.whole!.begin.valueOf());
       } catch (error) {
         skipped++;
         pushLog(`skipped a ${String(value.s ?? value.note ?? "voice")} event at ${onset.toFixed(2)}s: ${error instanceof Error ? error.message : String(error)}`);
@@ -558,8 +729,9 @@ async function renderStrudel(opts: {
   /** Stem pass: render only this orbit. */
   orbit?: number;
 }) {
-  await loadBanks(opts.banks ?? []);
   logs.length = 0;
+  const bankError = await tryLoadBanks(opts.banks ?? []);
+  if (bankError) return { ok: false, error: bankError, logs: [...logs] };
   window.__omnisynthReseed?.(opts.seed);
   const evaluated = await evaluateCode(opts.code, opts.cps);
   if (!evaluated.pattern) return { ok: false, error: evaluated.error, logs: [...logs] };

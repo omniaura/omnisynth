@@ -95,6 +95,8 @@ export interface CacheStats {
   hits: number;
   misses: number;
   failures: string[];
+  /** Fetched fine but could not be written to the cache (offline re-renders will miss it). */
+  cacheWarnings: string[];
 }
 
 /** Fetch through the cache. With `offline`, misses fail instead of touching the network. */
@@ -119,7 +121,7 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
         try {
           writeCache(url, entry);
         } catch (error) {
-          stats.failures.push(`${url} (cache write failed: ${String(error)})`);
+          stats.cacheWarnings.push(`${url}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
       else stats.failures.push(`${url} (HTTP ${res.status})`);

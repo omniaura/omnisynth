@@ -52,3 +52,13 @@ test("sample kick level stays constant (±0.5 dB) across 28 bars with dense hats
   const spread = Math.max(...peaks) - Math.min(...peaks);
   assert.ok(spread <= 0.5, `kick level spread ${spread.toFixed(2)} dB: ${peaks.map((p) => p.toFixed(1)).join(" ")}`);
 });
+
+test("soundfont zones that do not decode fall back to another font variant instead of hanging", async () => {
+  const file = join(dir, "vib.strudel");
+  writeFileSync(file, `setcpm(30)\nnote("c4 d6 g6").s("gm_vibraphone")`);
+  const r = await renderInput(loadInput(file), { out: join(dir, "vib.wav"), cycles: 1, host, timeoutMs: 60000 });
+  assert.equal(r.ok, true, r.error ?? "");
+  assert.ok(r.logs?.some((l) => /d6 does not decode in font 0; played from font variant/.test(l)), r.logs?.join("; "));
+  assert.equal(r.skippedVoices, undefined);
+  assert.ok((r.output?.peakDb ?? -99) > -40);
+});

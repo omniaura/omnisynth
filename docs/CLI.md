@@ -65,7 +65,7 @@ render page (`dist-cli/pkg`, what the app bundles); `--tarball` also writes
 | `mixcheck <mix.wav>` | Mix analysis as text: band energy per bar, stem masking, flams, kick/bass, loudness/LRA/true peak, stereo/mono, harshness/mud, phone translation, prioritized Strudel fixes, optional spectrogram PNG ([Agentic mixing](#agentic-mixing)) |
 | `phone <audio> --out p.wav` | Render a phone/laptop speaker simulation |
 | `master <audio> --out m.wav` | Deterministic mastering for phones and headphones, with mixcheck before/after and optional mastered stems |
-| `listen <audio>` | A listening model's timestamped critique and scores (Ditto Router, Gemini API fallback) |
+| `listen <audio>` | A listening model's timestamped critique and scores (on Ditto Router credits; Gemini API key as a fallback) |
 | `describe <audio>` | Tempo, key, sections and instrument families per section, no model |
 | `sounds` | Synths, General MIDI soundfonts, sample-bank sounds, Tone instruments, effects, bank presets |
 | `compose "<brief>" --out song.strudel` | The Producer writes, checks, repairs (and optionally renders) a track on Ditto Router credits |
@@ -585,15 +585,18 @@ without ffmpeg). `--compare` adds another version as clip B, and
 
 Transport:
 
-1. **Ditto Router** (default), on the same credentials as `compose`, with
-   OpenAI-format `input_audio` parts and model `google/gemini-4-neon`.
-   Ditto-funded endpoints may answer `503 managed_media_unavailable` for
-   audio until media pricing ships;
-2. then **the Gemini API directly** (`models/<model>:generateContent`,
-   `inline_data` audio, `maxOutputTokens` 32768 because thinking tokens count
-   against it). The key comes from `--key-file` or `GEMINI_API_KEY`. It is
-   read once, sent only in the `x-goog-api-key` header, and redacted from
-   every message.
+1. **Ditto Router** (the default; no Gemini key needed). It uses the same
+   Ditto login and credits as `compose`, with OpenAI-format `input_audio`
+   parts, model `google/gemini-4-neon` and `max_tokens` 32768. Gemini's
+   reasoning counts against that limit: a 15 s clip used about 6,300
+   reasoning tokens of 9,000, and small limits come back empty.
+2. **The Gemini API directly**, for people without a Ditto login, or when
+   Router answers `503 managed_media_unavailable` (an endpoint that cannot
+   take audio). It calls `models/<model>:generateContent` with `inline_data`
+   audio and `maxOutputTokens` 32768. The key comes from `--key-file` or
+   `GEMINI_API_KEY`. It is read once, sent only in the `x-goog-api-key`
+   header, and redacted from every message. Router authentication and other
+   errors are reported rather than silently retried elsewhere.
 
 `--via router` or `--via gemini` forces one path.
 

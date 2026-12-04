@@ -215,8 +215,8 @@ async function viaGemini(key: string, model: string, prompt: string, clips: Clip
   // Thinking tokens count against maxOutputTokens; a small budget returns an empty reply.
   const body = { contents: [{ role: "user", parts }], generationConfig: { temperature: 0.4, maxOutputTokens: 32768 } };
   const bodyJson = JSON.stringify(body);
-  if (Buffer.byteLength(bodyJson, "utf8") > 19_000_000)
-    throw new Error("Gemini inline request exceeds the safe 19 MB limit; reduce clip duration or remove clips");
+  // The Gemini API caps inline requests at 20 MB; fail clearly instead of with an opaque 400.
+  if (Buffer.byteLength(bodyJson, "utf8") > 19_000_000) throw new Error(`the clips are ${(Buffer.byteLength(bodyJson, "utf8") / 1e6).toFixed(1)} MB inline, over the Gemini API's ~20 MB request limit; use --max-seconds, or drop --compare/--with-phone`);
   const base = process.env.OMNISYNTH_GEMINI_BASE || "https://generativelanguage.googleapis.com";
   const res = await fetch(`${base}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: "POST",
@@ -224,11 +224,14 @@ async function viaGemini(key: string, model: string, prompt: string, clips: Clip
     body: bodyJson,
     signal: AbortSignal.timeout(600_000),
   });
-    signal: AbortSignal.timeout(600_000),
-  });
   const text = await res.text();
   if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${redact(text.slice(0, 500), key)}`);
-  const j = JSON.parse(text) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> }; finishReason?: string }>; usageMetadata?: unknown; promptFeedback?: unknown };
+  let j: { candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> }; finishReason?: string }>; usageMetadata?: unknown; promptFeedback?: unknown };
+  try {
+    j = JSON.parse(text) as typeof j;
+  } catch {
+    throw new Error(`Gemini returned a non-JSON reply (HTTP ${res.status}): ${redact(text.slice(0, 300), key)}`);
+  }
   const out = (j.candidates ?? []).flatMap((c) => c.content?.parts ?? []).filter((p) => !p.thought).map((p) => p.text ?? "").join("");
   if (!out.trim()) throw new Error(`Gemini returned no text (finish ${j.candidates?.[0]?.finishReason ?? "?"}, usage ${JSON.stringify(j.usageMetadata)}, feedback ${JSON.stringify(j.promptFeedback)})`);
   return { text: out, usage: j.usageMetadata, model };

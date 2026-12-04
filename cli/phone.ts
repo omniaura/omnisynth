@@ -140,9 +140,10 @@ export interface PhoneSim {
  * the input's integrated loudness before the driver's compressor, then the
  * compressor and a limiter.
  */
-export function simulatePhone(channels: Float32Array[], sampleRate: number, profileId = "iphone"): PhoneSim {
+export function simulatePhone(channels: Float32Array[], sampleRate: number, profileId = "iphone", linear?: Float32Array[]): PhoneSim {
   const p = phoneProfile(profileId);
-  const out = phoneLinear(channels, sampleRate, p);
+  // `linear` (phoneLinear's output for this profile) is reused and processed in place.
+  const out = linear ?? phoneLinear(channels, sampleRate, p);
   const before = integratedLoudness(channels.length === 1 ? [channels[0], channels[0]] : channels, sampleRate);
   const after = integratedLoudness(out.length === 1 ? [out[0], out[0]] : out, sampleRate);
   if (Number.isFinite(before) && Number.isFinite(after)) {
@@ -163,9 +164,9 @@ export interface BandSurvival {
 }
 
 /** Per-band energy kept by the speaker's linear response, and the input's band shares. */
-export function bandSurvival(channels: Float32Array[], sampleRate: number, p: PhoneProfile): { bands: BandSurvival[]; totalKept: number } {
+export function bandSurvival(channels: Float32Array[], sampleRate: number, p: PhoneProfile, linear?: Float32Array[]): { bands: BandSurvival[]; totalKept: number } {
   const input = spectralFrames([mono(channels)], sampleRate);
-  const output = spectralFrames([mono(phoneLinear(channels, sampleRate, p))], sampleRate);
+  const output = spectralFrames([mono(linear ?? phoneLinear(channels, sampleRate, p))], sampleRate);
   const sum = (s: typeof input, k: number) => s.band.reduce((a, f) => a + f[k], 0);
   const total = BANDS.reduce((a, _, k) => a + sum(input, k), 0);
   const totalOut = BANDS.reduce((a, _, k) => a + sum(output, k), 0);
@@ -217,11 +218,13 @@ export function formatPhone(r: PhoneReport): string {
 
 export function phoneCommand(file: string, channels: Float32Array[], sampleRate: number, out: string, profileId: string): { report: PhoneReport; channels: Float32Array[] } {
   const p = phoneProfile(profileId);
-  const sim = simulatePhone(channels, sampleRate, profileId);
+  // One linear pass: measure band survival on it first, then the simulation processes it in place.
+  const linear = phoneLinear(channels, sampleRate, p);
+  const survival = bandSurvival(channels, sampleRate, p, linear);
+  const sim = simulatePhone(channels, sampleRate, profileId, linear);
   const outCh = sim.channels.length === 1 ? [sim.channels[0], sim.channels[0]] : sim.channels;
   const inStats = loudnessStats(channels, sampleRate);
   const outStats = loudnessStats(outCh, sampleRate);
-  const survival = bandSurvival(channels, sampleRate, p);
   return {
     channels: outCh,
     report: {

@@ -304,7 +304,8 @@ function commonPositions(times: number[], grid: WindowGrid): number[] | undefine
   const counts = new Map<number, number>();
   for (const t of times) {
     const rel = (t - grid.offset) / grid.seconds;
-    const pos = Math.round((rel - Math.floor(rel)) * 16) % 16;
+    const steps = stepsPerBar(grid.meter);
+    const pos = Math.round((rel - Math.floor(rel)) * steps) % steps;
     counts.set(pos, (counts.get(pos) ?? 0) + 1);
   }
   const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]);
@@ -312,13 +313,21 @@ function commonPositions(times: number[], grid: WindowGrid): number[] | undefine
   return sorted.filter(([, n]) => n >= Math.max(2, top * 0.5)).map(([p]) => p).sort((a, b) => a - b);
 }
 
+/** Sixteenth-note steps in one bar of a meter: 16 in 4/4, 12 in 3/4, 14 in 7/8. */
+export function stepsPerBar(meter: [number, number] = [4, 4]): number {
+  return Math.max(1, Math.round((meter[0] * 16) / meter[1]));
+}
+
+/** Step numbers (sixteenths from the downbeat) as counts: "beat 2", "2&", or "beat 3 +1/16" in non-quarter meters. */
 export function positionsLabel(pos: number[] | undefined, meter: [number, number] = [4, 4]): string {
   if (!pos?.length) return "";
-  const per = 16 / meter[0];
+  // Sixteenths per counted beat (the meter's unit): 4 for x/4, 2 for x/8, 1 for x/16.
+  const per = Math.max(1, Math.round(16 / meter[1]));
   const names = pos.map((p) => {
     const beat = Math.floor(p / per) + 1;
     const sub = p % per;
-    return sub === 0 ? `beat ${beat}` : `${beat}${["", "e", "&", "a"][Math.round((sub / per) * 4)] ?? `+${sub}/16`}`;
+    if (sub === 0) return `beat ${beat}`;
+    return per === 4 ? `${beat}${["", "e", "&", "a"][sub]}` : `beat ${beat} +${sub}/16`;
   });
   return names.length <= 4 ? `on ${names.join(", ")}` : `on ${names.slice(0, 4).join(", ")}…`;
 }
@@ -381,7 +390,8 @@ function flamClusters(grid: WindowGrid, events: Array<{ t: number; ms: number }>
   if (grid.kind !== "bars") return eventRuns(grid, events, 2).map((r) => ({ ...r }));
   const step = (t: number) => {
     const rel = (t - grid.offset) / grid.seconds;
-    return Math.round((rel - Math.floor(rel)) * 16) % 16;
+    const steps = stepsPerBar(grid.meter);
+    return Math.round((rel - Math.floor(rel)) * steps) % steps;
   };
   const groups = new Map<string, Array<{ t: number; ms: number }>>();
   for (const e of events) {
@@ -1117,7 +1127,7 @@ export function formatMixcheck(r: MixcheckReport, opts: { verbose?: boolean } = 
   L.push("");
   const ld = r.loudness;
   L.push("LOUDNESS AND DYNAMICS");
-  L.push(`  ${ld.integratedLufs} LUFS integrated · true peak ${ld.truePeakDb} dBTP (sample ${ld.samplePeakDb}) · LRA ${ld.lra} LU · PLR ${ld.plr} dB · crest ${ld.crestDb} dB · short-term max ${ld.shortTermMaxLufs} LUFS`);
+  L.push(`  ${ld.integratedLufs} LUFS integrated · true peak ${ld.truePeakDb} dBTP (sample ${ld.samplePeakDb}) · LRA ${ld.lra} LU · PLR ${ld.plr} dB · crest ${ld.crestDb} dB · short-term max ${ld.shortTermMaxLufs !== null && Number.isFinite(ld.shortTermMaxLufs) ? `${ld.shortTermMaxLufs} LUFS` : "n/a (under 3 s)"}`);
   L.push("");
   L.push("TONAL BALANCE");
   L.push(`  energy share: ${BANDS.map((b) => `${b.id} ${Math.round(r.bandShares[b.id] * 100)}%`).join(" · ")}`);

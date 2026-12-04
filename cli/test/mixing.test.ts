@@ -375,3 +375,14 @@ test("notch EQ rejects its center frequency; label names keep '='", async () => 
   assert.deepEqual(Object.keys(p.orbits ?? {}), ["7"]);
   assert.throws(() => parseMixConfig({ master: { eq: [{ type: "peak", hz: 100, q: 0 }] } }), /q must be/);
 });
+
+test("bar positions follow the meter", async () => {
+  const { stepsPerBar, positionsLabel } = await import("../mixcheck.ts");
+  assert.equal(stepsPerBar([4, 4]), 16);
+  assert.equal(stepsPerBar([3, 4]), 12);
+  assert.equal(stepsPerBar([7, 8]), 14);
+  assert.equal(positionsLabel([4, 6], [4, 4]), "on beat 2, 2&");
+  assert.equal(positionsLabel([8], [3, 4]), "on beat 3");
+  assert.equal(positionsLabel([2, 3], [7, 8]), "on beat 2, beat 2 +1/16");
+  assert.equal(loudnessStats([sine(1, 1000), sine(1, 1000)], sr).shortTermMaxLufs, null);
+});

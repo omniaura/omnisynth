@@ -583,8 +583,9 @@ export interface LoudnessStats {
   samplePeakDb: number;
   /** EBU R128 loudness range (LU), short-term 3 s, -20 LU relative gate, P95 - P10. */
   lra: number;
-  shortTermMaxLufs: number;
-  momentaryMaxLufs: number;
+  /** Null when the clip has no complete 3 s (short-term) or 400 ms (momentary) window. */
+  shortTermMaxLufs: number | null;
+  momentaryMaxLufs: number | null;
   /** Peak-to-loudness ratio: true peak - integrated loudness. */
   plr: number;
   /** Crest factor: sample peak - RMS, dB. */
@@ -638,8 +639,8 @@ export function loudnessStats(channels: Float32Array[], sampleRate: number): Lou
     truePeakDb: tp,
     samplePeakDb: round(toDb(peak)),
     lra: round(lra, 1),
-    shortTermMaxLufs: round(st.length ? Math.max(...st) : -Infinity, 1),
-    momentaryMaxLufs: round(mom.length ? Math.max(...mom) : -Infinity, 1),
+    shortTermMaxLufs: st.length ? round(Math.max(...st), 1) : null,
+    momentaryMaxLufs: mom.length ? round(Math.max(...mom), 1) : null,
     plr: round(tp - integrated, 1),
     crestDb: round(toDb(peak) - rms, 1),
     rmsDb: round(rms),

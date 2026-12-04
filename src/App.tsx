@@ -14,6 +14,7 @@ import { engine } from "./engine/engine";
 import { store } from "./stores/app";
 import { refreshProviders } from "./lib/run";
 import { installBridgeHandlers } from "./lib/bridge";
+import { bridge } from "./agent/client";
 import { registerLibraryPatches } from "./library";
 import { executeTool } from "./agent/tools";
 import { toolContext } from "./lib/songs";
@@ -72,7 +73,7 @@ export default function App() {
     window.addEventListener("pointerdown", resume, { once: true });
     onCleanup(() => window.removeEventListener("pointerdown", resume));
     // Debug/QA handle; keep it out of production builds.
-    if (import.meta.env.DEV) {
+    if (import.meta.env.DEV || bridge()?.qa) {
       (window as unknown as { __omnisynth: unknown }).__omnisynth = { engine, store, tools: (name: string, args: Record<string, unknown>) => executeTool(name, args, toolContext) };
     }
   });

@@ -1,9 +1,9 @@
-import { execFileSync } from "node:child_process";
 import type { CreditSnapshot, DittoDeviceCode, DittoEndpoint, DittoStatus } from "../shared/ipc";
-import { loginEnv } from "./providers";
+import { which } from "./providers";
 import { deleteSecret, getSecret, setSecret } from "./secrets";
 import { detectDittoDesktop } from "./ditto-desktop";
 import { readHeydittoCliConfig, type HeydittoCliConfig } from "../shared/ditto-cli-login";
+import { errorMessage } from "../shared/errors";
 
 /**
  * "Sign in with Ditto": the same browser device flow the heyditto CLI uses,
@@ -21,6 +21,10 @@ export const DEFAULT_ENDPOINT_MODEL = "anthropic/claude-sonnet-5.5";
 const SECRET_ACCOUNT_KEY = "ditto.accountKey";
 const SECRET_ENDPOINT_KEY = "ditto.endpointKey";
 const SECRET_ENDPOINT = "ditto.endpoint";
+/** Server id of the stored endpoint key, so a replaced or signed-out key can be revoked. */
+const SECRET_ENDPOINT_KEY_ID = "ditto.endpointKeyId";
+/** Bumped by logout and by each new login, so a stale device-login poll can't store credentials. */
+let loginGeneration = 0;
 
 export function dittoRouterBaseUrl(): string {
   return `${ROUTER_BASE}/v1`;
@@ -82,13 +86,8 @@ export function readDittoSession(): Session {
 }
 
 export function cliInstalled(): boolean {
-  try {
-    // Finder-launched apps inherit a minimal PATH; look where the user's shell would.
-    execFileSync(process.platform === "win32" ? "where" : "/usr/bin/which", ["heyditto"], { stdio: "ignore", env: loginEnv(), timeout: 4000 });
-    return true;
-  } catch {
-    return false;
-  }
+  // Finder-launched apps inherit a minimal PATH; look where the user's shell would (PATH scan, no subprocess).
+  return which("heyditto");
 }
 
 export function dittoStatus(): DittoStatus {
@@ -191,6 +190,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Runs the device flow; `onCode` receives the code + URL to show/open, resolves once the key is minted. */
 export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Promise<void> {
+  const generation = ++loginGeneration;
   const code = await api<DeviceCodeResponse>("/api/v2/mcp/device-code", {
     method: "POST",
     auth: false,
@@ -224,6 +224,8 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
     switch (result.status) {
       case "ok":
         if (!result.accessToken) throw new Error("login succeeded but no key was returned");
+        // Signed out (or a newer login started) while this one was polling: drop the result.
+        if (generation !== loginGeneration) throw new Error("login was cancelled");
         setSecret(SECRET_ACCOUNT_KEY, result.accessToken);
         return;
       case "slow_down":
@@ -241,9 +243,25 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
   throw new Error("timed out waiting for browser approval");
 }
 
-export function logout(): void {
+/** Revoke the stored endpoint key on the server (best effort; needs the account key). */
+async function revokeStoredKey(): Promise<void> {
+  const keyId = getSecret(SECRET_ENDPOINT_KEY_ID);
+  const raw = getSecret(SECRET_ENDPOINT);
+  if (!keyId || !raw) return;
+  try {
+    const endpoint = JSON.parse(raw) as DittoEndpoint;
+    await api(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys/${encodeURIComponent(keyId)}`, { method: "DELETE" });
+  } catch (error) {
+    console.warn("[omnisynth] could not revoke the previous endpoint key:", errorMessage(error));
+  }
+}
+
+export async function logout(): Promise<void> {
+  loginGeneration++;
+  await revokeStoredKey();
   deleteSecret(SECRET_ACCOUNT_KEY);
   deleteSecret(SECRET_ENDPOINT_KEY);
+  deleteSecret(SECRET_ENDPOINT_KEY_ID);
   deleteSecret(SECRET_ENDPOINT);
 }
 
@@ -260,13 +278,17 @@ export async function listEndpoints(): Promise<DittoEndpoint[]> {
 }
 
 async function mintKey(endpoint: DittoEndpoint): Promise<void> {
-  const key = await api<{ key?: string }>(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys`, {
+  const key = await api<{ key?: string; id?: string }>(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys`, {
     method: "POST",
     body: { name: `OmniSynth on ${process.env.HOSTNAME || "this Mac"}` },
   });
   if (!key.key) throw new Error("key creation succeeded but no plaintext key was returned");
+  // The new key replaces the stored one: revoke the old key so it doesn't stay live.
+  await revokeStoredKey();
   setSecret(SECRET_ENDPOINT_KEY, key.key);
   setSecret(SECRET_ENDPOINT, JSON.stringify(endpoint));
+  if (key.id) setSecret(SECRET_ENDPOINT_KEY_ID, key.id);
+  else deleteSecret(SECRET_ENDPOINT_KEY_ID);
 }
 
 /** Reuses an existing omnisynth-* endpoint when present, otherwise creates one; always mints a fresh key for this install. */

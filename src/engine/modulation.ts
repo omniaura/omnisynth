@@ -67,6 +67,11 @@ interface Live {
   /** The handle the sampled path writes, and its value before the first write (restored on remove). */
   sampledHandle?: ParamHandle;
   sampledBase?: number;
+  /** Last value the sampled path wrote; restore only if nothing else changed the target since. */
+  sampledLast?: number;
+  /** Follower envelope with separate attack/release (the meter only supplies the raw level). */
+  envelope?: number;
+  envelopeAt?: number;
   follower?: Tone.Meter;
   followerGain?: Tone.Gain;
   /** Live node feeding the follower tap; disconnected on teardown so no stale edges accumulate. */
@@ -169,7 +174,10 @@ export class ModMatrix {
     // The sampled path overwrote its target every tick; put back the value it had before.
     if (live.sampledHandle && live.sampledBase !== undefined) {
       try {
-        live.sampledHandle.set(live.sampledBase, 0.03);
+        // If an automation or the user moved the target since our last write, keep their value.
+        const current = live.sampledHandle.get();
+        const untouched = live.sampledLast === undefined || Math.abs(current - live.sampledLast) <= 1e-3 * Math.max(1, Math.abs(live.sampledLast));
+        if (untouched) live.sampledHandle.set(live.sampledBase, 0.03);
       } catch {
         /* target node already disposed with its track */
       }
@@ -260,7 +268,14 @@ export class ModMatrix {
       }
       case "follower": {
         const v = live.follower ? (live.follower.getValue() as number) : 0;
-        const n = Math.min(1, Math.max(0, v * 4));
+        const level = Math.min(1, Math.max(0, v * 4));
+        // One-pole envelope with separate attack (rising) and release (falling) times.
+        const env = live.envelope ?? level;
+        const dt = live.envelopeAt === undefined ? 0 : Math.max(0, time - live.envelopeAt);
+        const tau = level > env ? followerTime(s.attack, 0.01) : followerTime(s.release, 0.15);
+        const n = dt === 0 ? env : env + (level - env) * (1 - Math.exp(-dt / Math.max(0.001, tau)));
+        live.envelope = n;
+        live.envelopeAt = time;
         return s.invert ? 1 - n : n;
       }
       case "random": {
@@ -312,6 +327,7 @@ export class ModMatrix {
         live.sampledBase = handle.get();
       }
       handle.set(clamped, 0.03);
+      live.sampledLast = clamped;
       this.values.set(m.id, clamped);
       snapshot[m.id] = clamped;
     }
@@ -374,10 +390,9 @@ export class ModMatrix {
     live.lfoBase = undefined;
   }
 
-  /** A normalised meter acts as the envelope follower; smoothing approximates attack/release. */
+  /** A lightly smoothed meter supplies the level; sourceValue applies attack/release. */
   private attachFollower(live: Live, src: Tone.ToneAudioNode): void {
-    const source = live.mod.source as Extract<ModSource, { type: "follower" }>;
-    const follower = new Tone.Meter({ normalRange: true, smoothing: followerSmoothing(source.attack, source.release) });
+    const follower = new Tone.Meter({ normalRange: true, smoothing: 0.2 });
     const tap = new Tone.Gain(1);
     src.connect(tap);
     tap.connect(follower);
@@ -402,10 +417,8 @@ export class ModMatrix {
   }
 }
 
-function followerSmoothing(attack: unknown, release: unknown): number {
-  const a = typeof attack === "number" && Number.isFinite(attack) && attack >= 0 ? attack : 0.01;
-  const r = typeof release === "number" && Number.isFinite(release) && release >= 0 ? release : 0.15;
-  return Math.max(0.05, Math.min(0.98, 1 - 1 / (1 + (a + r) * 20)));
+function followerTime(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
 function linearCurve(mod: Modulation): boolean {

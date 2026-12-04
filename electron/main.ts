@@ -12,7 +12,7 @@ import { cancelChat, chat, listModels } from "./inference";
 import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints, logout, readDittoSession, routerKey, useEndpoint } from "./ditto";
 import { deleteSecret, setSecret } from "./secrets";
 import { Bridge } from "./bridge";
-import { loginEnv } from "./providers";
+import { loginEnv, warmLoginEnv } from "./providers";
 import type { BridgeReply } from "../shared/ipc";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
@@ -116,7 +116,11 @@ function createWindow(): void {
     webPreferences: {
       preload: join(__dirname, "preload.cjs"),
       // Only a disposable QA profile pre-approves external generate requests (smoke tests have nobody to click).
-      additionalArguments: [`--omnisynth-version=${app.getVersion()}`, ...(qaUserData ? ["--omnisynth-qa-consent"] : [])],
+      additionalArguments: [
+        `--omnisynth-version=${app.getVersion()}`,
+        ...(qaUserData ? ["--omnisynth-qa-consent"] : []),
+        ...(qaUserData || process.env.OMNISYNTH_QA_PORT ? ["--omnisynth-qa"] : []),
+      ],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
@@ -251,7 +255,23 @@ function registerIpc(): void {
     if (result.canceled) return [];
     return result.filePaths.map(readAttachment).filter((a): a is Attachment => a !== null);
   });
-  ipcMain.handle(IPC.filesReadPaths, () => []);
+  // Paths the user dropped onto the window, recorded by the preload's capture-phase
+  // drop listener. Each grant is good for one read within a minute; anything else
+  // (a path the page made up) is refused.
+  const dropped = new Map<string, number>();
+  const fromMainWindow = (e: Electron.IpcMainInvokeEvent) => Boolean(win && !win.isDestroyed() && e.sender === win.webContents);
+  ipcMain.handle(IPC.filesGrantDropped, (e, paths: unknown) => {
+    if (!fromMainWindow(e) || !Array.isArray(paths)) return;
+    const expires = Date.now() + 60_000;
+    for (const p of paths.slice(0, 64)) if (typeof p === "string" && p) dropped.set(p, expires);
+  });
+  ipcMain.handle(IPC.filesReadPaths, (e, paths: unknown) => {
+    if (!fromMainWindow(e) || !Array.isArray(paths)) return [];
+    const now = Date.now();
+    const allowed = paths.filter((p): p is string => typeof p === "string" && (dropped.get(p) ?? 0) >= now);
+    for (const p of allowed) dropped.delete(p);
+    return allowed.map(readAttachment).filter((a): a is Attachment => a !== null);
+  });
   ipcMain.handle(IPC.filesSaveJson, async (_e, suggestedName: string, json: string) => {
     const result = await dialog.showSaveDialog(win!, { defaultPath: suggestedName, filters: [{ name: "OmniSynth song", extensions: ["omnisynth.json", "json"] }] });
     if (result.canceled || !result.filePath) return null;
@@ -337,6 +357,8 @@ function installMenu(): void {
 
 app.whenReady().then(async () => {
   if (cliMode) return;
+  // Read the login-shell environment off the main thread before the first IPC needs it.
+  void warmLoginEnv();
   installMenu();
   registerIpc();
   createWindow();

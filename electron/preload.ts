@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
 import { IPC, type BridgeCall, type BridgeGenerateArgs, type DittoDeviceCode, type OmniSynthBridge } from "../shared/ipc";
 
 // Generate requests (deep links) can arrive after did-finish-load but before the
@@ -10,11 +10,28 @@ ipcRenderer.on(IPC.bridgeGenerateRequest, (_e: unknown, args: BridgeGenerateArgs
   else for (const handler of generateHandlers) handler(args);
 });
 
+// Dropped files: the isolated preload world sees the real drop event before the
+// page does and tells the main process which paths the user dropped. Pages can't
+// forge a drop of arbitrary local files (constructed File objects have no path),
+// so files:readPaths serves only what arrived this way.
+let pendingGrant: Promise<unknown> = Promise.resolve();
+window.addEventListener(
+  "drop",
+  (event) => {
+    const paths = Array.from(event.dataTransfer?.files ?? [])
+      .map((file) => webUtils.getPathForFile(file))
+      .filter(Boolean);
+    if (paths.length) pendingGrant = ipcRenderer.invoke(IPC.filesGrantDropped, paths);
+  },
+  true,
+);
+
 const bridge: OmniSynthBridge = {
   platform: process.platform,
   // Passed by the main process (app.getVersion()), so Finder launches report it too.
   version: process.argv.find((a) => a.startsWith("--omnisynth-version="))?.slice("--omnisynth-version=".length) ?? "",
   qaAutoConsent: process.argv.includes("--omnisynth-qa-consent"),
+  qa: process.argv.includes("--omnisynth-qa"),
   providers: {
     detect: () => ipcRenderer.invoke(IPC.providersDetect),
     setKey: (provider, key) => ipcRenderer.invoke(IPC.providersSetKey, provider, key),
@@ -43,7 +60,11 @@ const bridge: OmniSynthBridge = {
   },
   files: {
     pick: (kinds) => ipcRenderer.invoke(IPC.filesPick, kinds),
-    readPaths: (paths) => ipcRenderer.invoke(IPC.filesReadPaths, paths),
+    readDropped: async (files) => {
+      await pendingGrant.catch(() => {});
+      const paths = files.map((file) => webUtils.getPathForFile(file)).filter(Boolean);
+      return paths.length ? ipcRenderer.invoke(IPC.filesReadPaths, paths) : [];
+    },
     saveJson: (name, json) => ipcRenderer.invoke(IPC.filesSaveJson, name, json),
     openJson: () => ipcRenderer.invoke(IPC.filesOpenJson),
   },

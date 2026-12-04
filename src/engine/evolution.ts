@@ -1,4 +1,10 @@
-import { MarkovChain, Mutators, STEPS_PER_BAR, scaleNotes, type Step, type Subdivision } from "./patterns";
+import { MarkovChain, Mutators, STEPS_PER_BAR, normalizeNote, scaleNotes, type Step, type Subdivision } from "./patterns";
+
+/** The tonic of a free-form key ("Eb minor", "f#", "C") as a note name; fill notes are built from it. */
+function tonic(key: string): string {
+  const m = /^\s*([A-Ga-g][#b]?)/.exec(key ?? "");
+  return normalizeNote(m ? m[1] : "C");
+}
 
 /**
  * Evolution engine: generative algorithms and bar-synced rules that mutate
@@ -141,7 +147,7 @@ export interface GeneticTargets {
 
 /** Hill-climb a population of mutated variants toward the fitness targets. */
 export function genetic(steps: Step[], ctx: EvolveContext, targets: GeneticTargets, generations = 6, population = 12, mutation = 0.15): Step[] {
-  const fill: Step = ctx.isDrum ? { hit: true, duration: "16n" } : { note: `${ctx.key}3`, duration: "8n" };
+  const fill: Step = ctx.isDrum ? { hit: true, duration: "16n" } : { note: `${tonic(ctx.key)}3`, duration: "8n" };
   const fitness = (p: Step[]) => {
     let f = 0;
     if (targets.density !== undefined) f -= Math.abs(density(p) - targets.density) * 2;
@@ -173,7 +179,7 @@ export function genetic(steps: Step[], ctx: EvolveContext, targets: GeneticTarge
 
 /** Applies one op to a pattern; param_walk/reset are handled by the engine. */
 export function applyOp(steps: Step[], op: EvolveOp, ctx: EvolveContext): Step[] {
-  const fill: Step = ctx.isDrum ? { hit: true, duration: "16n" } : { note: `${ctx.key}3`, duration: "8n" };
+  const fill: Step = ctx.isDrum ? { hit: true, duration: "16n" } : { note: `${tonic(ctx.key)}3`, duration: "8n" };
   const hits = steps.filter((s) => !s.rest).length;
   switch (op.type) {
     case "markov": {
@@ -197,7 +203,7 @@ export function applyOp(steps: Step[], op: EvolveOp, ctx: EvolveContext): Step[]
       const maxHits = Math.max(1, steps.length - 1);
       const target = Math.min(maxHits, Math.max(op.min ?? 1, Math.min(op.max ?? maxHits, hits + delta)));
       const sample = steps.find((s) => !s.rest) ?? fill;
-      const note = ctx.isDrum ? null : Array.isArray(sample.note) ? sample.note[0] : (sample.note ?? `${ctx.key}3`);
+      const note = ctx.isDrum ? null : Array.isArray(sample.note) ? sample.note[0] : (sample.note ?? `${tonic(ctx.key)}3`);
       const pat = Mutators.euclidean(target, steps.length || 16, sample.velocity ?? 0.8, note, sample.duration ?? ctx.subdivision, op.rotation ?? 0);
       return pat.map((s, i) => (steps[i]?.lock ? steps[i] : s));
     }
@@ -238,12 +244,12 @@ export function applyOp(steps: Step[], op: EvolveOp, ctx: EvolveContext): Step[]
 
 /** Enforce rule constraints after ops so evolution never collapses to silence or noise. */
 export function constrain(steps: Step[], rule: EvolveRule, ctx: EvolveContext): Step[] {
-  const fill: Step = ctx.isDrum ? { hit: true, duration: "16n" } : { note: `${ctx.key}3`, duration: "8n" };
+  const fill: Step = ctx.isDrum ? { hit: true, duration: "16n" } : { note: `${tonic(ctx.key)}3`, duration: "8n" };
   const d = density(steps);
   const lo = rule.min_density ?? 0.06;
   const hi = rule.max_density ?? 0.9;
   // An empty pattern has no slots for densityMorph to fill; seed a 16-step euclidean line.
-  if (steps.length === 0 && lo > 0) return Mutators.euclidean(Math.max(1, Math.min(16, Math.ceil(lo * 16))), 16, 0.8, ctx.isDrum ? null : `${ctx.key}3`, ctx.subdivision);
+  if (steps.length === 0 && lo > 0) return Mutators.euclidean(Math.max(1, Math.min(16, Math.ceil(lo * 16))), 16, 0.8, ctx.isDrum ? null : `${tonic(ctx.key)}3`, ctx.subdivision);
   if (d < lo) return Mutators.densityMorph(steps, lo, fill);
   if (d > hi) return Mutators.densityMorph(steps, hi, fill);
   return steps;

@@ -173,6 +173,8 @@ export interface OmniSynthBridge {
   version: string;
   /** Isolated QA profile only (OMNISYNTH_QA_USER_DATA_DIR): external generate requests are pre-approved. */
   qaAutoConsent: boolean;
+  /** Launched for QA automation (QA profile or debugging port): exposes the window.__omnisynth handle. */
+  qa: boolean;
   providers: {
     detect(): Promise<ProviderInfo[]>;
     setKey(provider: ProviderId, key: string): Promise<void>;
@@ -198,7 +200,12 @@ export interface OmniSynthBridge {
   };
   files: {
     pick(kinds: Array<"image" | "audio" | "text">): Promise<Attachment[]>;
-    readPaths(paths: string[]): Promise<Attachment[]>;
+    /**
+     * Read files the user dropped onto the window. Takes the dropped File
+     * objects; the preload resolves their paths and the main process serves only
+     * paths it saw arrive in a real drop (never arbitrary paths from the page).
+     */
+    readDropped(files: File[]): Promise<Attachment[]>;
     saveJson(suggestedName: string, json: string): Promise<string | null>;
     openJson(): Promise<string | null>;
   };
@@ -231,6 +238,7 @@ export const IPC = {
   dittoUseEndpoint: "ditto:useEndpoint",
   filesPick: "files:pick",
   filesReadPaths: "files:readPaths",
+  filesGrantDropped: "files:grantDropped",
   filesSaveJson: "files:saveJson",
   filesOpenJson: "files:openJson",
   shellOpenExternal: "shell:openExternal",

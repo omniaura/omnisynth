@@ -1,6 +1,6 @@
 import * as Tone from "tone";
 import { DRUM_INSTRUMENTS, INSTRUMENT_PRESETS, MEMBRANE_INSTRUMENTS, MONO_TYPES, type EffectConfig, type Patch, type SynthType } from "./presets";
-import { expandToBars, isValidMeter, meterOrThrow, parseSteps, stepFires, stepsPerBar, type Pattern, type Step, type Subdivision } from "./patterns";
+import { STEPS_PER_BAR, expandToBars, isValidMeter, meterOrThrow, parseSteps, stepFires, stepsPerBar, type Pattern, type Step, type Subdivision } from "./patterns";
 import { ModMatrix, type Automation, type Modulation, type ParamHandle } from "./modulation";
 import { applyOp, constrain, parseRules, type EvolveContext, type EvolveRule } from "./evolution";
 
@@ -714,6 +714,8 @@ export class AudioEngine {
     if (!this.started) throw new Error("engine not started");
     // Modulation targets are paths like bpm, master.volume, <track>.volume: those roots are reserved.
     if (config.id === "bpm" || config.id === "master") throw new Error(`track id "${config.id}" is reserved by the parameter graph`);
+    const sub = config.pattern.subdivision;
+    if (sub !== undefined && !Object.hasOwn(STEPS_PER_BAR, sub)) throw new Error(`track "${config.id}": subdivision must be one of ${Object.keys(STEPS_PER_BAR).join(", ")}`);
     const existing = this.tracks.get(config.id);
     const seed = existing?.seed ?? config.pattern.notes.map((s) => ({ ...s }));
     const rules = existing?.rules ?? [];
@@ -1120,7 +1122,9 @@ export class AudioEngine {
   setEvolution(trackId: string, rules: EvolveRule[]): void {
     const t = this.tracks.get(trackId);
     if (!t) throw new Error(`no track "${trackId}"`);
-    t.rules = rules.map((r) => ({ ...r, fired: 0 }));
+    // Rules that survive (same id) keep their generation count, so max_generations still holds.
+    const previous = new Map(t.rules.map((r) => [r.id, r.fired ?? 0]));
+    t.rules = rules.map((r) => ({ ...r, fired: previous.get(r.id) ?? 0 }));
     this.emitChange();
   }
 
@@ -1266,7 +1270,9 @@ export class AudioEngine {
     // Parse every track before tearing anything down so a malformed file leaves the current song intact.
     const tracks = (song.tracks ?? []).map((t) => {
       const { muted, rules, seed, ...config } = t;
-      return { muted, rules, seed, config: { ...config, pattern: { subdivision: config.pattern?.subdivision ?? "16n", notes: parseSteps(config.pattern?.notes ?? []) } } };
+      // A song file can carry anything: unknown subdivisions fall back to 16n instead of producing an empty loop.
+      const subdivision = config.pattern?.subdivision && Object.hasOwn(STEPS_PER_BAR, config.pattern.subdivision) ? config.pattern.subdivision : "16n";
+      return { muted, rules, seed, config: { ...config, pattern: { subdivision, notes: parseSteps(config.pattern?.notes ?? []) } } };
     });
     await this.init();
     this.stop();

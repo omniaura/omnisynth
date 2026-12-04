@@ -1,7 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { execFileSync } from "node:child_process";
+import { delimiter, join } from "node:path";
+import { execFile, execFileSync } from "node:child_process";
 import type { ProviderId, ProviderInfo } from "../shared/ipc";
 import { getSecret } from "./secrets";
 import { dittoRouterBaseUrl, readDittoSession, routerKey } from "./ditto";
@@ -61,15 +61,48 @@ function codexConfig(path: string): { baseUrl?: string; envKey?: string; model?:
   return { baseUrl: get(scope, "base_url"), envKey: get(scope, "env_key"), model: get(top, "model") };
 }
 
-function which(bin: string): boolean {
-  try {
-    // POSIX `command -v` via /bin/sh: works where /usr/bin/which is absent (minimal Linux images).
-    if (process.platform === "win32") execFileSync("where", [bin], { stdio: "ignore", env: loginEnv(), timeout: 4000 });
-    else execFileSync("/bin/sh", ["-c", 'command -v "$1" >/dev/null 2>&1', "sh", bin], { stdio: "ignore", env: loginEnv(), timeout: 4000 });
-    return true;
-  } catch {
-    return false;
+/**
+ * Is `bin` an executable on the user's login PATH? Scans PATH directly (no
+ * child process), so provider detection never blocks the main process on a
+ * slow `which`/shell; works without /usr/bin/which.
+ */
+export function which(bin: string): boolean {
+  const exts = process.platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";") : [""];
+  for (const dir of (loginEnv().PATH ?? "").split(delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = join(dir, bin + ext);
+      try {
+        accessSync(candidate, constants.X_OK);
+        if (statSync(candidate).isFile()) return true;
+      } catch {
+        /* not here */
+      }
+    }
   }
+  return false;
+}
+
+/**
+ * Read the login-shell environment without blocking (call once at startup);
+ * later loginEnv() calls then hit the cache instead of spawning a shell.
+ */
+export function warmLoginEnv(): Promise<void> {
+  if (cachedLoginEnv || (process.platform !== "darwin" && process.platform !== "linux")) return Promise.resolve();
+  return new Promise((resolve) => {
+    const shell = process.env.SHELL || "/bin/zsh";
+    execFile(shell, ["-ilc", "env"], { encoding: "utf-8", timeout: 4000 }, (error, out) => {
+      if (!error && !cachedLoginEnv) {
+        const env: NodeJS.ProcessEnv = { ...process.env };
+        for (const line of out.split("\n")) {
+          const i = line.indexOf("=");
+          if (i > 0) env[line.slice(0, i)] = line.slice(i + 1);
+        }
+        cachedLoginEnv = env;
+      }
+      resolve();
+    });
+  });
 }
 
 let cachedLoginEnv: NodeJS.ProcessEnv | undefined;

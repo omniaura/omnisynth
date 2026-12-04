@@ -1,0 +1,339 @@
+/**
+ * Input loading, `check` and `render` for the CLI. Strudel code renders via a
+ * variant of upstream renderPatternAudio that returns PCM; .omnisynth.json
+ * songs render with the real Tone engine on Tone's OfflineContext.
+ */
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, extname, join } from "node:path";
+import type { SongFile } from "../src/engine/engine.ts";
+import { fetchChannels, openRenderHost, type RenderHost } from "./browser.ts";
+import { applyFades, integratedLoudness, normalizeLoudness, round, samplePeak, toDb, type NormalizeReport } from "./dsp.ts";
+import { directiveBanks, resolveBanks } from "./samples.ts";
+import { encodeWav, type BitDepth } from "./wav.ts";
+
+export type LoadedInput =
+  | { kind: "strudel"; code: string; source: string }
+  | { kind: "tone"; song: SongFile; source: string };
+
+type ProjectFile = SongFile & { strudel?: { code?: string; selected?: boolean } };
+
+export function loadInput(file: string, engine?: "tone" | "strudel"): LoadedInput {
+  const text = readFileSync(file, "utf8");
+  const ext = extname(file).toLowerCase();
+  if (ext === ".json" || file.endsWith(".omnisynth.json")) {
+    let song: ProjectFile;
+    try {
+      song = JSON.parse(text) as ProjectFile;
+    } catch (error) {
+      throw new Error(`${file}: invalid JSON (${(error as Error).message})`);
+    }
+    const hasStrudel = typeof song.strudel?.code === "string" && song.strudel.code.trim().length > 0;
+    const pick = engine ?? (hasStrudel && (song.strudel?.selected || !song.tracks?.length) ? "strudel" : "tone");
+    if (pick === "strudel") {
+      if (!hasStrudel) throw new Error(`${file} has no Strudel code (song.strudel.code); use --engine tone`);
+      return { kind: "strudel", code: song.strudel!.code!, source: file };
+    }
+    if (!Array.isArray(song.tracks)) throw new Error(`${file} is not an OmniSynth song (no tracks array)`);
+    return { kind: "tone", song, source: file };
+  }
+  if (engine === "tone") throw new Error("--engine tone needs an .omnisynth.json song");
+  return { kind: "strudel", code: text, source: file };
+}
+
+/** Seconds per bar for a meter at a quarter-note bpm. */
+export function secondsPerBar(bpm: number, meter: [number, number]): number {
+  return (60 / bpm) * meter[0] * (4 / meter[1]);
+}
+
+/** Length of one pass through the arrangement (or `fallbackBars` of the song meter when there is none). */
+export function songLength(song: SongFile, fallbackBars = 8): { seconds: number; bars: number; sections: Array<{ id: string; bars: number; meter: [number, number]; bpm: number; start: number; seconds: number }> } {
+  const bpm = song.bpm ?? 120;
+  const meter = song.timeSignature ?? [4, 4];
+  const byId = new Map((song.sections ?? []).map((s) => [s.id, s]));
+  const order = (song.arrangement ?? []).filter((id) => byId.has(id));
+  if (!order.length) return { seconds: fallbackBars * secondsPerBar(bpm, meter), bars: fallbackBars, sections: [] };
+  let t = 0;
+  let bars = 0;
+  const sections = order.map((id) => {
+    const s = byId.get(id)!;
+    const m = s.timeSignature ?? meter;
+    const b = s.bpm ?? bpm;
+    const seconds = s.bars * secondsPerBar(b, m);
+    const entry = { id, bars: s.bars, meter: m, bpm: b, start: round(t, 3), seconds: round(seconds, 3) };
+    t += seconds;
+    bars += s.bars;
+    return entry;
+  });
+  return { seconds: t, bars, sections };
+}
+
+/** Override a song's tempo; section tempos scale by the same ratio so tempo changes are kept. */
+export function withSongTempo(song: SongFile, bpm: number): SongFile {
+  const ratio = bpm / (song.bpm || 120);
+  return { ...song, bpm, sections: (song.sections ?? []).map((s) => (s.bpm ? { ...s, bpm: Math.round(s.bpm * ratio * 1000) / 1000 } : s)) };
+}
+
+export function withSongMeter(song: SongFile, meter: [number, number]): SongFile {
+  return { ...song, timeSignature: meter };
+}
+
+/** Static hints for mistakes that evaluate fine but play nothing. */
+export function lintStrudel(code: string): string[] {
+  const hints: string[] = [];
+  const chords = [...code.matchAll(/chord\(\s*["'`]([^"'`]*)["'`]/g)].map((m) => m[1]).join(" ");
+  if (/maj/i.test(chords)) hints.push('chord symbols use iReal notation: write C^7 / C^9 / C^7#11, not Cmaj7 (maj chords voice to nothing)');
+  if (/-7\b|min7/i.test(chords)) hints.push("minor chords are written Cm7 / Cm9 in the voicing dictionary");
+  if (/\.(pianoroll|punchcard|scope|spiral)\(/.test(code)) hints.push("visual functions are ignored when rendering");
+  return hints;
+}
+
+export interface CheckOptions {
+  cps?: number;
+  cycles?: number;
+  samples?: string[];
+  seed?: number;
+  offline?: boolean;
+  host?: RenderHost;
+  log?: (m: string) => void;
+}
+
+export interface CheckReport {
+  ok: boolean;
+  error: string | null;
+  errors?: string[];
+  cps?: number;
+  bpm4?: number;
+  secondsPerCycle?: number;
+  cycles?: number;
+  eventsPerCycle?: number[];
+  totalEvents?: number;
+  silentCycles?: number;
+  sounds?: Record<string, { events: number; type: string }>;
+  orbits?: number[];
+  logs?: string[];
+  warnings?: string[];
+}
+
+export async function checkStrudel(code: string, opts: CheckOptions = {}): Promise<CheckReport> {
+  const host = opts.host ?? (await openRenderHost({ seed: opts.seed, offline: opts.offline, log: opts.log }));
+  try {
+    const banks = resolveBanks([...(opts.samples ?? []), ...directiveBanks(code)]);
+    const report = (await host.page.evaluate((o) => window.omnisynthRender.check(o), { code, cps: opts.cps, cycles: opts.cycles ?? 8, banks, seed: opts.seed ?? 0 })) as CheckReport;
+    const warnings: string[] = lintStrudel(code);
+    if (report.ok && report.totalEvents === 0) warnings.push("pattern produced no events");
+    if (report.ok && report.silentCycles) warnings.push(`${report.silentCycles} of ${report.cycles} cycles have no onsets`);
+    if (host.stats.failures.length) warnings.push(...host.stats.failures.map((u) => `asset failed: ${u}`));
+    return { ...report, warnings };
+  } finally {
+    if (!opts.host) await host.close();
+  }
+}
+
+export interface RenderOptions {
+  out: string;
+  seconds?: number;
+  cycles?: number;
+  bpm?: number;
+  cps?: number;
+  meter?: [number, number];
+  sampleRate?: number;
+  bitDepth?: BitDepth;
+  fadeIn?: number;
+  fadeOut?: number;
+  tail?: number;
+  seed?: number;
+  normalize?: number;
+  ceiling?: number;
+  stems?: boolean;
+  samples?: string[];
+  engine?: "tone" | "strudel";
+  offline?: boolean;
+  host?: RenderHost;
+  log?: (m: string) => void;
+}
+
+export interface FileReport {
+  path: string;
+  durationSec: number;
+  sampleRate: number;
+  channels: number;
+  bitDepth: number;
+  peakDb: number;
+  lufs: number;
+  normalize?: NormalizeReport;
+}
+
+export interface RenderReport {
+  ok: boolean;
+  error?: string | null;
+  engine: "strudel" | "tone";
+  input: string;
+  seed: number;
+  cps?: number;
+  secondsPerCycle?: number;
+  bpm?: number;
+  meter?: [number, number];
+  cycles?: number;
+  events?: number;
+  orbits?: number[];
+  sections?: ReturnType<typeof songLength>["sections"];
+  output?: FileReport;
+  stems?: Array<FileReport & { orbit: number; events: number }>;
+  cache: { hits: number; misses: number; failures: string[] };
+  logs?: string[];
+  renderMs: number;
+}
+
+function finish(channels: Float32Array[], sampleRate: number, path: string, opts: RenderOptions, master?: { gainDb: number; limiter: boolean }): FileReport {
+  applyFades(channels, sampleRate, opts.fadeIn ?? 0, opts.fadeOut ?? 0);
+  let normalize: NormalizeReport | undefined;
+  if (opts.normalize !== undefined && !master) normalize = normalizeLoudness(channels, sampleRate, opts.normalize, opts.ceiling ?? -1);
+  else if (master) {
+    // Stems get the same gain as the mix so they sum back to it.
+    const g = Math.pow(10, master.gainDb / 20);
+    for (const c of channels) for (let i = 0; i < c.length; i++) c[i] *= g;
+  }
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, encodeWav(channels, sampleRate, opts.bitDepth ?? 16));
+  return {
+    path,
+    durationSec: round(channels[0].length / sampleRate, 3),
+    sampleRate,
+    channels: channels.length,
+    bitDepth: opts.bitDepth ?? 16,
+    peakDb: round(toDb(samplePeak(channels))),
+    lufs: round(integratedLoudness(channels, sampleRate)),
+    ...(normalize ? { normalize } : {}),
+  };
+}
+
+export function stemPath(out: string, orbit: number): string {
+  const ext = extname(out) || ".wav";
+  return join(dirname(out), `${basename(out, ext)}.orbit${orbit}${ext}`);
+}
+
+export async function renderInput(input: LoadedInput, opts: RenderOptions): Promise<RenderReport> {
+  const started = Date.now();
+  const seed = opts.seed ?? 0;
+  const sampleRate = opts.sampleRate ?? 48000;
+  if (sampleRate < 8000 || sampleRate > 192000 || !Number.isInteger(sampleRate)) throw new Error("--sample-rate must be an integer between 8000 and 192000");
+  const host = opts.host ?? (await openRenderHost({ seed, offline: opts.offline, log: opts.log }));
+  const cache = () => ({ hits: host.stats.hits, misses: host.stats.misses, failures: [...host.stats.failures] });
+  try {
+    await host.fresh();
+    if (input.kind === "strudel") {
+      const banks = resolveBanks([...(opts.samples ?? []), ...directiveBanks(input.code)]);
+      let cps = opts.cps;
+      if (cps === undefined && opts.bpm !== undefined) {
+        const meter = opts.meter ?? [4, 4];
+        cps = opts.bpm / 60 / ((meter[0] * 4) / meter[1]);
+      }
+      const r = (await host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), {
+        id: "main",
+        code: input.code,
+        cps,
+        seconds: opts.seconds,
+        cycles: opts.cycles,
+        tail: opts.tail ?? 0,
+        sampleRate,
+        stems: opts.stems,
+        seed,
+        banks,
+      })) as { ok: boolean; error: string | null; cps: number; seconds: number; cycles: number; events: number; orbits: number[]; stems: Array<{ id: string; orbit: number; events: number }>; frames: number; logs: string[] };
+      if (!r.ok) return { ok: false, error: r.error, engine: "strudel", input: input.source, seed, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
+      const mix = await fetchChannels(host.page, "main", r.frames);
+      const output = finish(mix, sampleRate, opts.out, opts);
+      const stems: RenderReport["stems"] = [];
+      for (const stem of r.stems ?? []) {
+        const channels = await fetchChannels(host.page, stem.id, r.frames);
+        const master = { gainDb: output.normalize?.gainDb ?? 0, limiter: false };
+        stems.push({ ...finish(channels, sampleRate, stemPath(opts.out, stem.orbit), opts, master), orbit: stem.orbit, events: stem.events });
+      }
+      await host.page.evaluate(() => window.omnisynthRender.release("main"));
+      return {
+        ok: true,
+        engine: "strudel",
+        input: input.source,
+        seed,
+        cps: round(r.cps, 6),
+        secondsPerCycle: round(1 / r.cps, 6),
+        ...(opts.meter && opts.bpm ? { bpm: opts.bpm, meter: opts.meter } : {}),
+        cycles: round(r.cycles, 3),
+        events: r.events,
+        orbits: r.orbits,
+        output,
+        ...(opts.stems ? { stems } : {}),
+        cache: cache(),
+        logs: r.logs,
+        renderMs: Date.now() - started,
+      };
+    }
+    // Tone song
+    if (opts.cycles !== undefined) throw new Error("--cycles applies to Strudel; use --seconds (or omit it to render the whole arrangement) for Tone songs");
+    if (opts.stems) throw new Error("--stems is supported for Strudel orbits only");
+    let song = input.song;
+    if (opts.bpm !== undefined) song = withSongTempo(song, opts.bpm);
+    if (opts.meter) song = withSongMeter(song, opts.meter);
+    const length = songLength(song);
+    const seconds = opts.seconds ?? Math.min(length.seconds, 900);
+    const total = seconds + (opts.tail ?? 0);
+    const r = (await host.page.evaluate((o) => window.omnisynthRender.renderTone(o), { id: "tone", song, seconds: total, sampleRate, seed })) as { ok: boolean; error: string | null; frames: number; totalBars: number; logs: string[] };
+    if (!r.ok) return { ok: false, error: r.error, engine: "tone", input: input.source, seed, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
+    const mix = await fetchChannels(host.page, "tone", r.frames);
+    const output = finish(mix, sampleRate, opts.out, opts);
+    await host.page.evaluate(() => window.omnisynthRender.release("tone"));
+    return { ok: true, engine: "tone", input: input.source, seed, bpm: song.bpm, sections: length.sections, output, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
+  } finally {
+    if (!opts.host) await host.close();
+  }
+}
+
+const SUBDIVISIONS = new Set(["4n", "8n", "16n", "32n"]);
+const UNITS = new Set([1, 2, 4, 8, 16, 32]);
+
+function meterError(value: unknown, where: string): string | null {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value) || value.length !== 2) return `${where}: timeSignature must be [beats, unit]`;
+  const [b, u] = value as number[];
+  if (!Number.isInteger(b) || b < 1 || b > 32 || !UNITS.has(u)) return `${where}: unsupported timeSignature ${JSON.stringify(value)}`;
+  return null;
+}
+
+/** Structural validation of a Tone song file, without audio. */
+export function validateSong(song: SongFile, instruments: string[]): { ok: boolean; errors: string[]; warnings: string[]; lengthSec: number; bars: number; tracks: number; sections: number; meters: string[] } {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const known = new Set([...instruments, ...(song.customPatches ?? []).map((p) => p.id)]);
+  if (typeof song !== "object" || !song) return { ok: false, errors: ["song is not an object"], warnings, lengthSec: 0, bars: 0, tracks: 0, sections: 0, meters: [] };
+  if (typeof song.bpm !== "number" || song.bpm < 40 || song.bpm > 300) errors.push(`bpm must be 40..300, got ${song.bpm}`);
+  const m = meterError(song.timeSignature, "song");
+  if (m) errors.push(m);
+  if (!Array.isArray(song.tracks) || !song.tracks.length) errors.push("tracks must be a non-empty array");
+  const ids = new Set<string>();
+  for (const [i, t] of (song.tracks ?? []).entries()) {
+    const where = `tracks[${i}]${t?.id ? ` (${t.id})` : ""}`;
+    if (!t?.id) errors.push(`${where}: id is required`);
+    else if (ids.has(t.id)) errors.push(`${where}: duplicate id`);
+    else ids.add(t.id);
+    if (!known.has(t?.instrument)) errors.push(`${where}: unknown instrument "${t?.instrument}"`);
+    if (!t?.pattern || !Array.isArray(t.pattern.notes)) errors.push(`${where}: pattern.notes must be an array`);
+    else if (!t.pattern.notes.length) warnings.push(`${where}: empty pattern`);
+    if (t?.pattern?.subdivision && !SUBDIVISIONS.has(t.pattern.subdivision)) errors.push(`${where}: subdivision must be 4n, 8n, 16n or 32n`);
+  }
+  const sectionIds = new Set<string>();
+  for (const [i, s] of (song.sections ?? []).entries()) {
+    const where = `sections[${i}]${s?.id ? ` (${s.id})` : ""}`;
+    if (!s?.id) errors.push(`${where}: id is required`);
+    else sectionIds.add(s.id);
+    if (!Number.isInteger(s?.bars) || s.bars < 1) errors.push(`${where}: bars must be a positive integer`);
+    const sm = meterError(s?.timeSignature, where);
+    if (sm) errors.push(sm);
+    if (s?.bpm !== undefined && s.bpm !== null && (typeof s.bpm !== "number" || s.bpm < 40 || s.bpm > 300)) errors.push(`${where}: bpm must be 40..300`);
+    for (const key of Object.keys(s?.trackPatterns ?? {})) if (!ids.has(key)) warnings.push(`${where}: trackPatterns has unknown track "${key}"`);
+  }
+  for (const id of song.arrangement ?? []) if (!sectionIds.has(id)) errors.push(`arrangement references unknown section "${id}"`);
+  if ((song.sections ?? []).length && !(song.arrangement ?? []).length) warnings.push("sections exist but arrangement is empty; only the main patterns play");
+  const length = errors.length ? { seconds: 0, bars: 0, sections: [] } : songLength(song);
+  const meters = [...new Set([song.timeSignature, ...(song.sections ?? []).map((s) => s.timeSignature)].filter(Boolean).map((t) => `${t![0]}/${t![1]}`))];
+  return { ok: errors.length === 0, errors, warnings, lengthSec: round(length.seconds, 3), bars: length.bars, tracks: song.tracks?.length ?? 0, sections: song.sections?.length ?? 0, meters };
+}

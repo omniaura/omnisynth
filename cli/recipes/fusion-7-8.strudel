@@ -1,0 +1,8 @@
+// 7/8 jazz fusion: one cycle = one bar of 7/8 (2+2+3), 112 quarter-note bpm.
+setcpm(112/3.5)
+stack(
+  s("sbd ~ ~ ~ sbd ~ ~, ~ ~ ~ ~ ~ ~ white").gain("0.8 0.4"),
+  s("white*7").hpf(9000).decay(0.04).sustain(0).gain("0.25 0.12 0.18 0.12 0.25 0.12 0.15"),
+  note("<[d2 ~ d2 a2 ~ c3 ~] [g2 ~ g2 d3 ~ f3 e3]>").s("gm_electric_bass_finger").gain(0.8),
+  chord("<Dm9 G13>").voicing().s("gm_epiano1").struct("~ x ~ x ~ ~ x").gain(0.45).room(0.3)
+)

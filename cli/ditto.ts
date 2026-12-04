@@ -1,0 +1,276 @@
+/**
+ * Ditto integration for the CLI: Ditto Router inference on the heyditto CLI
+ * login (same credential the desktop app reads, see electron/ditto.ts), and
+ * Ditto memories through the `heyditto` binary (search for taste, save for
+ * --remember). Keys are never printed.
+ */
+import { execFile } from "node:child_process";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, hostname } from "node:os";
+import { dirname, join } from "node:path";
+import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../shared/ditto-cli-login.ts";
+
+export const DEFAULT_COMPOSE_MODEL = "anthropic/claude-sonnet-5.5";
+
+export interface RouterCredential {
+  baseUrl: string;
+  apiKey: string;
+  source: string;
+  /** Endpoint the key belongs to (passthrough, recording off), when known. */
+  endpoint?: { id: string; slug: string };
+  warning?: string;
+}
+
+interface CachedEndpointKey {
+  endpointId: string;
+  slug: string;
+  key: string;
+  accountFingerprint: string;
+}
+
+function endpointCachePath(): string {
+  return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "omnisynth", "cli-endpoint.json");
+}
+
+/** A non-reversible tag so a cached endpoint key is dropped when the Ditto login changes. */
+function fingerprint(accountKey: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < accountKey.length; i++) h = Math.imul(h ^ accountKey.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(16);
+}
+
+async function management<T>(accountKey: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`${dittoApiBase()}${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { Authorization: `Bearer ${accountKey}`, Accept: "application/json", "User-Agent": "omnisynth-cli", ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(20000),
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`${path}: HTTP ${res.status} ${redact(text.slice(0, 200), accountKey)}`);
+  return JSON.parse(text) as T;
+}
+
+/**
+ * The same endpoint the desktop app provisions (electron/ditto.ts
+ * createEndpoint): an `omnisynth-*` endpoint in passthrough mode with memory
+ * recall and recording off, so compose prompts are not written into the
+ * user's memories. Reuses an existing one; mints a key named for this CLI and
+ * caches it (0600) under ~/.config/omnisynth/cli-endpoint.json.
+ */
+async function ensureEndpointKey(accountKey: string, log: (m: string) => void): Promise<CachedEndpointKey> {
+  const fp = fingerprint(accountKey);
+  try {
+    const cached = JSON.parse(readFileSync(endpointCachePath(), "utf8")) as CachedEndpointKey;
+    if (cached.key && cached.accountFingerprint === fp) return cached;
+  } catch {
+    /* none cached */
+  }
+  type Rec = { id: string; slug: string; name: string; model: string };
+  const list = await management<{ endpoints?: Rec[] }>(accountKey, "/api/v5/inference/endpoints");
+  let endpoint = (list.endpoints ?? []).find((e) => e.slug.startsWith("omnisynth"));
+  if (!endpoint) {
+    const created = await management<Rec | { endpoint: Rec }>(accountKey, "/api/v5/inference/endpoints", {
+      name: "OmniSynth",
+      slug: `omnisynth-${Math.random().toString(36).slice(2, 6)}`,
+      model: DEFAULT_COMPOSE_MODEL,
+      systemPrompt: "",
+      modelMode: "passthrough",
+      streamGranularity: "final",
+      routingMode: "balanced",
+      recallEnabled: false,
+      recordEnabled: false,
+      memoryDepth: 0,
+      tools: [],
+      maxToolRounds: 0,
+      contextCompaction: "off",
+    });
+    endpoint = "endpoint" in created ? created.endpoint : created;
+    log(`created Ditto endpoint ${endpoint.slug} (passthrough, memory recording off) for OmniSynth`);
+  }
+  const minted = await management<{ key?: string }>(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys`, { name: `OmniSynth CLI on ${hostname().split(".")[0] || "this machine"}` });
+  if (!minted.key) throw new Error("endpoint key creation returned no key");
+  const entry: CachedEndpointKey = { endpointId: endpoint.id, slug: endpoint.slug, key: minted.key, accountFingerprint: fp };
+  const path = endpointCachePath();
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify(entry, null, 2), { mode: 0o600 });
+  chmodSync(path, 0o600);
+  log(`minted an OmniSynth CLI key on ${endpoint.slug}`);
+  return entry;
+}
+
+/**
+ * Credential order: OMNISYNTH_DITTO_KEY (used as is), then the Ditto account
+ * from DITTO_API_KEY or the heyditto CLI login, exchanged for an OmniSynth
+ * endpoint key (recording off). If that exchange fails the account key is
+ * used directly, with a warning: Ditto Router records account-key requests.
+ */
+export async function resolveRouterCredential(log: (m: string) => void = () => {}): Promise<RouterCredential> {
+  const baseUrl = `${dittoRouterBase()}/v1`;
+  const explicit = process.env.OMNISYNTH_DITTO_KEY?.trim();
+  if (explicit) return { baseUrl, apiKey: explicit, source: "OMNISYNTH_DITTO_KEY" };
+  const envKey = process.env.DITTO_API_KEY?.trim();
+  const accountKey = envKey || readHeydittoCliConfig()?.apiKey;
+  const source = envKey ? "DITTO_API_KEY" : "heyditto CLI login";
+  if (!accountKey) throw new Error("No Ditto credential. Run `heyditto login` (or set DITTO_API_KEY) to compose on Ditto Router credits.");
+  try {
+    const e = await ensureEndpointKey(accountKey, log);
+    return { baseUrl, apiKey: e.key, source: `${source} → endpoint ${e.slug}`, endpoint: { id: e.endpointId, slug: e.slug } };
+  } catch (error) {
+    const warning = `could not use an OmniSynth endpoint (${redact((error as Error).message, accountKey)}); using the account key directly, so Ditto Router may record these prompts as memories`;
+    log(warning);
+    return { baseUrl, apiKey: accountKey, source, warning };
+  }
+}
+
+/** Forget a cached endpoint key (e.g. after the router rejects it). */
+export function dropCachedEndpointKey(): void {
+  try {
+    writeFileSync(endpointCachePath(), "{}", { mode: 0o600 });
+  } catch {
+    /* ignore */
+  }
+}
+
+export interface Credits {
+  balance: number | null;
+  currency: string;
+  topUpUrl?: string;
+}
+
+/** Router credit snapshot (GET /v1/key); needs an endpoint key. */
+export async function credits(cred: RouterCredential): Promise<Credits | null> {
+  try {
+    const res = await fetch(`${cred.baseUrl}/key`, { headers: { Authorization: `Bearer ${cred.apiKey}`, Accept: "application/json" }, signal: AbortSignal.timeout(8000) });
+    if (!res.ok) return null;
+    const d = ((await res.json()) as { data?: Record<string, unknown> }).data ?? {};
+    return { balance: typeof d.balance === "number" ? d.balance : null, currency: String(d.currency ?? "USD"), topUpUrl: typeof d.top_up_url === "string" ? d.top_up_url : undefined };
+  } catch {
+    return null;
+  }
+}
+
+export interface ChatMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string | null;
+  tool_calls?: ToolCall[];
+  tool_call_id?: string;
+  name?: string;
+}
+export interface ToolCall {
+  id: string;
+  type: "function";
+  function: { name: string; arguments: string };
+}
+export interface ToolDefinition {
+  type: "function";
+  function: { name: string; description: string; parameters: Record<string, unknown> };
+}
+export interface ChatResult {
+  message: ChatMessage;
+  finishReason: string;
+  usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: number };
+  model?: string;
+}
+
+/** Redact anything that looks like a bearer key before it reaches stdout/stderr. */
+export function redact(text: string, key?: string): string {
+  let out = text;
+  if (key) out = out.split(key).join("[redacted]");
+  return out.replace(/\b(ditto|sk|or)[-_][A-Za-z0-9_-]{12,}\b/g, "[redacted]");
+}
+
+export async function chat(cred: RouterCredential, body: { model: string; messages: ChatMessage[]; tools?: ToolDefinition[]; temperature?: number; max_tokens?: number }, signal?: AbortSignal): Promise<ChatResult> {
+  let lastError: Error | undefined;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let res: Response;
+    try {
+      res = await fetch(`${cred.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${cred.apiKey}`, "Content-Type": "application/json", Accept: "application/json", "User-Agent": "omnisynth-cli", "X-Title": "OmniSynth CLI" },
+        body: JSON.stringify({ ...body, tool_choice: body.tools?.length ? "auto" : undefined }),
+        signal: signal ?? AbortSignal.timeout(240_000),
+      });
+    } catch (error) {
+      lastError = new Error(`Ditto Router request failed: ${redact((error as Error).message, cred.apiKey)}`);
+      continue;
+    }
+    const text = await res.text();
+    if (res.status === 429 || res.status >= 500) {
+      lastError = new Error(`Ditto Router HTTP ${res.status}: ${redact(text.slice(0, 300), cred.apiKey)}`);
+      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      continue;
+    }
+    if (res.status === 401 && cred.endpoint) dropCachedEndpointKey();
+    if (!res.ok) throw new Error(`Ditto Router HTTP ${res.status}: ${redact(text.slice(0, 500), cred.apiKey)}`);
+    const json = JSON.parse(text) as { choices?: Array<{ message: ChatMessage; finish_reason: string }>; usage?: ChatResult["usage"]; model?: string };
+    const choice = json.choices?.[0];
+    if (!choice) throw new Error(`Ditto Router returned no choices: ${redact(text.slice(0, 300), cred.apiKey)}`);
+    return { message: choice.message, finishReason: choice.finish_reason, usage: json.usage, model: json.model };
+  }
+  throw lastError ?? new Error("Ditto Router request failed");
+}
+
+function run(bin: string, args: string[], timeoutMs = 60_000): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(bin, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env: process.env }, (error, stdout, stderr) => {
+      const code = error ? (typeof (error as NodeJS.ErrnoException & { code?: unknown }).code === "number" ? Number((error as { code?: number }).code) : 1) : 0;
+      resolve({ code, stdout: String(stdout), stderr: String(stderr || (error && !stdout ? error.message : "")) });
+    });
+  });
+}
+
+export function heydittoBin(): string {
+  return process.env.HEYDITTO_BIN || "heyditto";
+}
+
+export interface TasteMemory {
+  id: string;
+  title?: string;
+  preview?: string;
+  timestamp?: string;
+  source?: string;
+}
+
+/**
+ * Music taste from the user's Ditto memories: `heyditto search <queries…>
+ * --output json`. (heyditto 3.26 has no `--json` flag; `--output json` is the
+ * JSON switch.) Returns de-duplicated memory previews.
+ */
+export async function searchTaste(queries: string[], limit = 6): Promise<{ memories: TasteMemory[]; command: string }> {
+  const args = ["search", ...queries, "--output", "json", "--limit", String(limit)];
+  const command = `${heydittoBin()} ${args.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(" ")}`;
+  const r = await run(heydittoBin(), args);
+  if (r.code !== 0) throw new Error(`heyditto search failed (exit ${r.code}): ${redact(r.stderr.trim().slice(0, 300))}`);
+  const parsed = JSON.parse(r.stdout) as { memories?: TasteMemory[]; results?: Array<{ memories?: TasteMemory[] }> };
+  const all = [...(parsed.memories ?? []), ...(parsed.results ?? []).flatMap((x) => x.memories ?? [])];
+  const seen = new Set<string>();
+  const memories = all.filter((m) => m?.id && !seen.has(m.id) && seen.add(m.id)).map(({ id, title, preview, timestamp, source }) => ({ id, title, preview, timestamp, source }));
+  return { memories, command };
+}
+
+export const TASTE_QUERIES = ["my music taste favorite artists and genres", "songs and albums I love", "music production style preferences"];
+
+export function tasteToText(memories: TasteMemory[], max = 10): string {
+  return memories
+    .slice(0, max)
+    .map((m) => `- ${m.title ? `${m.title}: ` : ""}${(m.preview ?? "").replace(/\s+/g, " ").slice(0, 280)}`)
+    .join("\n");
+}
+
+/** Save a memory with `heyditto save … --output json`. */
+export async function saveMemory(content: string, opts: { sourceContext?: string; response?: string } = {}): Promise<{ id?: string; raw: unknown }> {
+  const args = ["save", content, "--source", "omnisynth", "--output", "json"];
+  if (opts.sourceContext) args.push("--source-context", opts.sourceContext);
+  if (opts.response) args.push("--response", opts.response);
+  const r = await run(heydittoBin(), args);
+  if (r.code !== 0) throw new Error(`heyditto save failed (exit ${r.code}): ${redact(r.stderr.trim().slice(0, 300))}`);
+  let raw: unknown = r.stdout.trim();
+  try {
+    raw = JSON.parse(r.stdout);
+  } catch {
+    /* text output */
+  }
+  const id = typeof raw === "object" && raw ? ((raw as { id?: string; memory?: { id?: string }; pairID?: string }).id ?? (raw as { memory?: { id?: string } }).memory?.id ?? (raw as { pairID?: string }).pairID) : undefined;
+  return { id, raw };
+}

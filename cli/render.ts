@@ -413,7 +413,8 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
   const errors: string[] = [];
   const warnings: string[] = [];
   if (typeof song !== "object" || !song) return { ok: false, errors: ["song is not an object"], warnings, lengthSec: 0, bars: 0, tracks: 0, sections: 0, meters: [] };
-  const known = new Set([...instruments, ...(song.customPatches ?? []).map((p) => p.id)]);
+  if (song.customPatches != null && !Array.isArray(song.customPatches)) errors.push("customPatches must be an array");
+  const known = new Set([...instruments, ...(Array.isArray(song.customPatches) ? song.customPatches : []).map((p) => p.id)]);
   if (typeof song.bpm !== "number" || song.bpm < 40 || song.bpm > 300) errors.push(`bpm must be 40..300, got ${song.bpm}`);
   const m = meterError(song.timeSignature, "song");
   if (m) errors.push(m);
@@ -435,6 +436,8 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
   for (const [i, s] of sections.entries()) {
     const where = `sections[${i}]${s?.id ? ` (${s.id})` : ""}`;
     if (!s?.id) errors.push(`${where}: id is required`);
+    if (!s?.id) errors.push(`${where}: id is required`);
+    else if (sectionIds.has(s.id)) errors.push(`${where}: duplicate id`);
     else sectionIds.add(s.id);
     if (!Number.isInteger(s?.bars) || s.bars < 1) errors.push(`${where}: bars must be a positive integer`);
     const sm = meterError(s?.timeSignature, where);

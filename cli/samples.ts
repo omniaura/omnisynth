@@ -124,7 +124,10 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
           stats.cacheWarnings.push(`${url}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
-      else stats.failures.push(`${url} (HTTP ${res.status})`);
+      else if (res.status === 429 || res.status >= 500) {
+        lastError = new Error(`HTTP ${res.status} for ${url}`);
+        continue;
+      } else stats.failures.push(`${url} (HTTP ${res.status})`);
       return entry;
     } catch (error) {
       lastError = error;
@@ -137,6 +140,6 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
 /** Banks named by `// @samples a,b` directive comments in Strudel code. */
 export function directiveBanks(code: string): string[] {
   const out: string[] = [];
-  for (const m of code.matchAll(/^\s*\/\/\s*@samples\s+(.+)$/gm)) out.push(...m[1].split(/[,\s]+/).filter(Boolean));
+  for (const m of code.matchAll(/^\s*\/\/\s*@samples[ \t]+(.+)$/gm)) out.push(...m[1].split(/[,\s]+/).filter(Boolean));
   return out;
 }

@@ -692,7 +692,10 @@ export class AudioEngine {
 
   // --- Tracks ---
   addTrack(config: TrackConfig): TrackState {
-    if (!this.started) throw new Error("engine not started");
+      if (!this.started) throw new Error("engine not started");
+      if (config.id === "bpm" || config.id === "master") {
+        throw new Error(`track id "${config.id}" is reserved by the parameter graph`);
+      }
     const existing = this.tracks.get(config.id);
     const seed = existing?.seed ?? config.pattern.notes.map((s) => ({ ...s }));
     const rules = existing?.rules ?? [];

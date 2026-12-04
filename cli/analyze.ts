@@ -70,7 +70,8 @@ export function analyzePcm(channels: Float32Array[], sampleRate: number, opts: {
     energy.push({ start: round(start / sampleRate, 2), end: round(end / sampleRate, 2), rmsDb: round(rmsDb(channels, start, end), 1), peakDb: round(toDb(peak), 1), energy: 0 });
   }
   const linear = energy.map((w) => (Number.isFinite(w.rmsDb) ? Math.pow(10, w.rmsDb / 20) : 0));
-  const loudest = Math.max(1e-9, ...linear);
+  let loudest = 1e-9;
+  for (const v of linear) if (v > loudest) loudest = v;
   energy.forEach((w, i) => (w.energy = round(linear[i] / loudest, 2)));
   const peak = samplePeak(channels);
   const clipLevel = Math.pow(10, -0.1 / 20);

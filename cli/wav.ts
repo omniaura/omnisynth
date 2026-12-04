@@ -74,13 +74,13 @@ export function decodeWav(bytes: Uint8Array): DecodedWav {
     const id = tag(offset);
     const size = view.getUint32(offset + 4, true);
     const body = offset + 8;
-    if (id === "fmt ") {
+    if (id === "fmt " && size >= 16 && body + 16 <= bytes.length) {
       format = view.getUint16(body, true);
       channelCount = view.getUint16(body + 2, true);
       sampleRate = view.getUint32(body + 4, true);
       bitDepth = view.getUint16(body + 14, true);
-      if (format === 0xfffe && size >= 40) format = view.getUint16(body + 24, true);
-    } else if (id === "ds64" && size >= 16) {
+      if (format === 0xfffe && size >= 40 && body + 40 <= bytes.length) format = view.getUint16(body + 24, true);
+    } else if (id === "ds64" && size >= 16 && body + 16 <= bytes.length) {
       // RF64: the 64-bit data size lives in ds64 (bytes 8..15 of its body).
       rf64DataSize = view.getUint32(body + 8, true) + view.getUint32(body + 12, true) * 2 ** 32;
     } else if (id === "data") {
@@ -95,7 +95,9 @@ export function decodeWav(bytes: Uint8Array): DecodedWav {
   if (format !== 1 && format !== 3) throw new Error(`unsupported WAV format ${format}; use PCM or IEEE float`);
   const bytesPerSample = bitDepth / 8;
   if ((!float && ![1, 2, 3, 4].includes(bytesPerSample)) || (float && bitDepth !== 32 && bitDepth !== 64)) throw new Error(`unsupported bit depth ${bitDepth}`);
-  const frames = Math.floor(data.length / (bytesPerSample * channelCount));
+  const frameSize = bytesPerSample * channelCount;
+  if (data.length % frameSize !== 0) throw new Error("WAV data chunk ends mid-frame");
+  const frames = data.length / frameSize;
   const channels = Array.from({ length: channelCount }, () => new Float32Array(frames));
   let p = data.start;
   for (let i = 0; i < frames; i++) {

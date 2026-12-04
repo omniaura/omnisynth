@@ -418,12 +418,12 @@ async function run(argv: string[]): Promise<number> {
       const file = needFile(positionals[0], "file");
       const note = str(flags, "note");
       let facts = "";
-      if (file.endsWith(".wav")) {
-        const a = analyzeFile(file);
-        facts = `${a.durationSec}s, ≈${a.bpm} BPM, ${a.lufs} LUFS`;
-      } else {
+      if (file.endsWith(".strudel") || file.endsWith(".js") || file.endsWith(".omnisynth.json")) {
         const input = loadInput(file);
         facts = input.kind === "tone" ? `Tone song, ${input.song.bpm} BPM, ${input.song.timeSignature?.join("/")}, key ${input.song.key} ${input.song.scale}` : `Strudel code (${input.code.split("\n")[0].replace(/^\/\/\s*/, "").slice(0, 80)})`;
+      } else {
+        const a = analyzeFile(file);
+        facts = `${a.durationSec}s, ≈${a.bpm} BPM, ${a.lufs} LUFS`;
       }
       const content = `Made with OmniSynth: ${basename(file)} (${facts}).${note ? ` ${note}` : ""}`;
       const saved = await saveMemory(content, { sourceContext: basename(file) });

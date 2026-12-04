@@ -24,7 +24,7 @@ function post(provider: Awaited<ReturnType<typeof resolveProvider>>, body: Recor
       ...(provider.headers ?? {}),
     },
     body: JSON.stringify(body),
-    signal,
+    signal: AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]),
   });
 }
 

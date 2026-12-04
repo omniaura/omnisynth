@@ -16,6 +16,7 @@ const initialization = initStrudel({
   onUpdateState: (value: { error?: Error }) => { error = value.error?.message ?? null; },
   onEvalError: (value: Error) => { error = value.message; },
 }).then(() => { ready = true; message({ type: "ready" }); });
+void initialization.catch((value) => { error = value instanceof Error ? value.message : String(value); });
 
 let disposal: Promise<void> | undefined;
 function dispose(): Promise<void> {

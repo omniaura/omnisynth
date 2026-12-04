@@ -116,10 +116,13 @@ export class ModMatrix {
   }
 
   add(mod: Modulation): Modulation {
-    this.remove(mod.id);
-    const live: Live = { mod, phase: 0, shValue: Math.random(), lastStep: -1, smoothed: 0 };
     const handle = this.resolve(mod.target);
     if (!handle) throw new Error(`unknown parameter "${mod.target}"`);
+    if (mod.source.type === "follower" && !this.followerSource(mod.source.track)) {
+      throw new Error(`follower: unknown track "${mod.source.track}"`);
+    }
+    this.remove(mod.id);
+    const live: Live = { mod, phase: 0, shValue: Math.random(), lastStep: -1, smoothed: 0 };
 
     if (mod.source.type === "lfo") {
       const shape = mod.source.shape ?? "sine";

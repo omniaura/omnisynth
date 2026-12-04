@@ -65,6 +65,12 @@ export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = 
   // 2. CLI as one ESM file. playwright-core stays external (it ships browser
   // tooling and resource files); vite and electron are only reached in dev or
   // inside the app.
+  const output = resolve(out);
+  const renderPage = resolve(ROOT, "dist-cli", "render-page");
+  const outputPrefix = output.endsWith(sep) ? output : `${output}${sep}`;
+  if (renderPage === output || renderPage.startsWith(outputPrefix) || output.startsWith(`${renderPage}${sep}`)) {
+    throw new Error(`--out must not overlap ${renderPage}`);
+  }
   rmSync(out, { recursive: true, force: true });
   const esbuild = await import("esbuild");
   const result = await esbuild.build({
@@ -152,5 +158,9 @@ export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = 
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const outIndex = process.argv.indexOf("--out");
-  await buildCli({ out: outIndex > 0 ? resolve(process.argv[outIndex + 1]) : undefined, tarball: process.argv.includes("--tarball") });
+  const outArg = outIndex > 0 ? process.argv[outIndex + 1] : undefined;
+  if (outIndex > 0 && (!outArg || outArg.startsWith("-"))) {
+    throw new Error("--out requires a path");
+  }
+  await buildCli({ out: outArg ? resolve(outArg) : undefined, tarball: process.argv.includes("--tarball") });
 }

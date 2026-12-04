@@ -189,6 +189,11 @@ export class Bridge {
       }
       if (url.pathname === "/mcp" && req.method === "POST") {
         const rpc = (await readJson(req)) as { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
+        if (!Object.prototype.hasOwnProperty.call(rpc, "id") && typeof rpc.method === "string" && rpc.method.startsWith("notifications/")) {
+          res.statusCode = 202;
+          res.end();
+          return;
+        }
         return json(res, 200, await this.mcp(rpc));
       }
       if (url.pathname === "/mcp" && (req.method === "GET" || req.method === "DELETE")) {

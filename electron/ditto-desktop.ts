@@ -28,7 +28,7 @@ export interface DittoDesktopInstall {
 
 function candidateHomes(): string[] {
   const out = new Set<string>();
-  for (const v of [process.env.DITTO_DESKTOP_HOME, process.env.T3CODE_HOME]) if (v) out.add(v);
+  for (const v of [process.env.DITTO_DESKTOP_HOME, process.env.DITTO_HOME, process.env.T3CODE_HOME]) if (v) out.add(v);
   out.add(join(homedir(), ".t3"));
   out.add(join(homedir(), ".ditto"));
   return [...out];

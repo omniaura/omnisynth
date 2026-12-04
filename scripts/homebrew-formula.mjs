@@ -18,7 +18,7 @@ export function renderHomebrew(kind, { version, sha256, url }) {
   let text = readFileSync(join(ROOT, "packaging", "homebrew", file), "utf8");
   const replace = (pattern, value, what) => {
     if (!pattern.test(text)) throw new Error(`${file}: no ${what} line to replace`);
-    text = text.replace(pattern, value);
+    text = text.replace(pattern, () => value);
   };
   replace(/^  sha256 ".*"$/m, `  sha256 "${sha256}"`, "sha256");
   if (kind === "formula") {

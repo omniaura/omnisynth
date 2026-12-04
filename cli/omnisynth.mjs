@@ -11,6 +11,6 @@ if (isBun || process.features?.typescript) {
   await runAndExit();
 } else {
   const entry = fileURLToPath(new URL("./main-entry.ts", import.meta.url));
-  const r = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", entry, ...process.argv.slice(2)], { stdio: "inherit" });
+  const r = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", entry, ...process.argv.slice(2)], { stdio: "inherit", env: process.versions.electron ? { ...process.env, ELECTRON_RUN_AS_NODE: "1" } : process.env });
   process.exitCode = r.status ?? 1;
 }

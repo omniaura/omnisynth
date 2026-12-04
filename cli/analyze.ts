@@ -205,8 +205,9 @@ function runFfmpeg(file: string, args: string[], tmp: string): void {
  *
  * WAVs in PCM or IEEE float (format 1 or 3, including EXTENSIBLE subformats)
  * decode directly; anything else (A-law, µ-law, ADPCM, mp3, m4a, mp4, flac, …)
- * goes through ffmpeg. Memory is bounded by the decoded float32 size computed
- * from what the decoder actually produced (frames × real channel count × 4).
+ * goes through ffmpeg. The decoded float32 size (frames × real channel count × 4)
+ * is bounded by maxDecodedBytes(); while decoding, the encoded input is also
+ * held (no extra copy), so peak memory is the encoded size plus that bound.
  *
  * analyze: ffmpeg input is resampled to 48 kHz stereo and decoded with `-t` one
  * frame past maxAnalyzeSeconds(); a direct WAV longer than that is cut. Whether
@@ -217,12 +218,15 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
   const mode = opts.mode ?? "analyze";
   const limitSeconds = maxAnalyzeSeconds();
   const header = readWavHeader(file);
-  if (header && (header.format === 1 || header.format === 3)) {
+  // Only depths decodeWav handles go direct; anything else (e.g. 12- or 20-bit PCM) falls back to ffmpeg.
+  const directDepth = header && ((header.format === 1 && [8, 16, 24, 32].includes(header.bitDepth)) || (header.format === 3 && [32, 64].includes(header.bitDepth)));
+  if (header && directDepth) {
     const decodedBytes = header.frames * header.channels * 4;
     if (mode === "normalize" && decodedBytes > maxDecodedBytes()) throw tooLarge(file, decodedBytes);
     const capFrames = Math.floor(limitSeconds * header.sampleRate);
     if (decodedBytes <= maxDecodedBytes()) {
-      const wav = decodeWav(new Uint8Array(readFileSync(file)));
+      const raw = readFileSync(file);
+      const wav = decodeWav(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
       const frames = wav.channels[0]?.length ?? 0;
       if (mode === "analyze" && frames > capFrames) {
         return { ...wav, channels: wav.channels.map((c) => c.subarray(0, capFrames)), via: "wav", analyzedSeconds: round(capFrames / wav.sampleRate, 3), truncated: true };

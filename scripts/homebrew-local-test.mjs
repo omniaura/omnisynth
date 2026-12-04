@@ -17,7 +17,7 @@ const version = JSON.parse(readFileSync("package.json", "utf8")).version;
 const tarball = resolve(`release/omnisynth-cli-${version}.tar.gz`);
 if (!existsSync(tarball)) throw new Error(`${tarball} is missing; run node scripts/build-cli.mjs --tarball`);
 const sha256 = createHash("sha256").update(readFileSync(tarball)).digest("hex");
-const env = { ...process.env, HOMEBREW_NO_AUTO_UPDATE: "1", HOMEBREW_NO_INSTALL_FROM_API: "1", HOMEBREW_NO_ENV_HINTS: "1" };
+const env = { ...process.env, HOMEBREW_NO_AUTO_UPDATE: "1", HOMEBREW_NO_INSTALL_FROM_API: "1", HOMEBREW_NO_ENV_HINTS: "1", HOMEBREW_DEVELOPER: "1" };
 const brew = (...args) => {
   console.log(`$ brew ${args.join(" ")}`);
   execFileSync("brew", args, { stdio: "inherit", env });

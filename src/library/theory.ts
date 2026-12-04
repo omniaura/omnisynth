@@ -66,8 +66,9 @@ export function chordNotes(key: string, mode: string, numeral: string, octave = 
   const p = parseNumeral(numeral);
   const degreeInterval = intervals[p.degree];
   if (degreeInterval === undefined) throw new Error(`numeral degree ${p.degree} out of range for mode "${mode}"`);
-  let rootSemis = root + degreeInterval;
-  if (p.flat) rootSemis -= 1;
+  // A ♭ prefix is relative to the major scale (♭VI = minor sixth above the tonic), so in
+  // minor ♭VI and VI name the same chord instead of lowering it a second time.
+  const rootSemis = p.flat ? root + SCALE_INTERVALS.major[p.degree] - 1 : root + degreeInterval;
   const third = p.quality === "major" ? 4 : 3;
   const fifth = p.ext.startsWith("+") ? 8 : p.quality === "dim" ? 6 : 7;
   let semis = [0, third, fifth];

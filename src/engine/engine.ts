@@ -1019,6 +1019,7 @@ export class AudioEngine {
         ? Math.min(removedIndex, this.arrangement.length - 1)
         : 0;
       this.currentBar = 0;
+      this.barSteps = 0;
       this.applySectionPatterns();
       this.applySectionTransport();
       this.notifySection();
@@ -1040,10 +1041,20 @@ export class AudioEngine {
   setArrangement(sectionIds: string[]): void {
     const unknown = sectionIds.filter((id) => !this.sections.has(id));
     if (unknown.length) throw new Error(`unknown sections: ${unknown.join(", ")}`);
+    // During playback keep the current section (and its bar) when it is still arranged; otherwise start over.
+    const currentId = this.isPlaying ? this.getCurrentSection()?.id : undefined;
     this.arrangement = [...sectionIds];
-    this.currentSectionIndex = 0;
-    this.applySectionPatterns();
-    this.applySectionTransport();
+    const kept = currentId === undefined ? -1 : this.arrangement.indexOf(currentId);
+    if (kept >= 0) {
+      this.currentSectionIndex = kept;
+    } else {
+      this.currentSectionIndex = 0;
+      this.currentBar = 0;
+      this.barSteps = 0;
+      this.applySectionPatterns();
+      this.applySectionTransport();
+      this.notifySection();
+    }
     this.emitChange();
   }
 
@@ -1060,6 +1071,7 @@ export class AudioEngine {
       this.currentSectionIndex = idx;
     }
     this.currentBar = 0;
+    this.barSteps = 0;
     this.applySectionPatterns();
     this.applySectionTransport();
     this.notifySection();
@@ -1086,7 +1098,8 @@ export class AudioEngine {
     const bpm = section?.bpm ?? this.bpm;
     if (at !== undefined) transport.bpm.setValueAtTime(bpm, at);
     else if (Math.abs(transport.bpm.value - bpm) > 0.01) transport.bpm.rampTo(bpm, 0.05);
-    this.barSteps = 0;
+    // A scheduled application lands on a bar line; an immediate one (rename, tempo edit) must not lose bar progress.
+    if (at !== undefined) this.barSteps = 0;
   }
 
   private notifySection(): void {
@@ -1154,7 +1167,8 @@ export class AudioEngine {
     for (const [id, t] of this.tracks) {
       for (const rule of t.rules) {
         if (rule.max_generations !== undefined && (rule.fired ?? 0) >= rule.max_generations) continue;
-        if (this.totalBars % rule.every !== 0) continue;
+        // `every` counts section-local bars (currentBar restarts with each section).
+        if (this.currentBar % rule.every !== 0) continue;
         if ((rule.prob ?? 1) < 1 && Math.random() > (rule.prob ?? 1)) continue;
         try {
           this.applyRule(id, rule);
@@ -1299,6 +1313,7 @@ export class AudioEngine {
         }
       }
     this.applySectionPatterns();
+    this.applySectionTransport();
     this.emitChange();
   }
 

@@ -118,7 +118,8 @@ export default function Composer() {
   function onKey(e: KeyboardEvent): void {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
-      void runGenerate();
+      // Same gate as the hidden Send button: one run at a time.
+      if (store.running() === "idle") void runGenerate();
     }
   }
 

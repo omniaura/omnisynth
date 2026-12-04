@@ -119,6 +119,8 @@ export function lsystem(key: string, scale: string, axiom = "0 2 4 .", rules: Re
       const deg = Number(sym) % degrees;
       const note = notes[Math.min(notes.length - 1, oct * degrees + deg)];
       out.push({ note, duration, velocity: 0.6 + Math.random() * 0.3 });
+    } else if (sym !== "[" && sym !== "]") {
+      throw new Error(`unknown L-system symbol "${sym}" (use single digits, ".", "+", "-")`);
     }
   }
   while (out.length < Math.min(length, 8)) out.push({ rest: true });
@@ -181,7 +183,8 @@ export function applyOp(steps: Step[], op: EvolveOp, ctx: EvolveContext): Step[]
       return genetic(steps, ctx, { density: op.density, syncopation: op.syncopation, similarity: op.similarity }, op.generations, op.population, op.mutation);
     case "euclid_morph": {
       const delta = op.delta ?? (Math.random() < 0.5 ? -1 : 1);
-      const target = Math.max(op.min ?? 1, Math.min(op.max ?? steps.length - 1, hits + delta));
+      const maxHits = Math.max(1, steps.length - 1);
+      const target = Math.min(maxHits, Math.max(op.min ?? 1, Math.min(op.max ?? maxHits, hits + delta)));
       const sample = steps.find((s) => !s.rest) ?? fill;
       const note = ctx.isDrum ? null : Array.isArray(sample.note) ? sample.note[0] : (sample.note ?? `${ctx.key}3`);
       const pat = Mutators.euclidean(target, steps.length || 16, sample.velocity ?? 0.8, note, sample.duration ?? ctx.subdivision, op.rotation ?? 0);
@@ -246,6 +249,7 @@ export function parseRules(input: unknown): EvolveRule[] {
         return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 4;
       })(),
       prob: (() => {
+        if (rule.prob === null || rule.prob === undefined) return 1;
         const n = Number(rule.prob);
         return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 1;
       })(),

@@ -61,8 +61,13 @@ type FollowerSource = (trackId: string) => Tone.ToneAudioNode | null;
 interface Live {
   mod: Modulation;
   lfo?: Tone.LFO;
+  /** The signal an audio-rate LFO drives, and its value before Tone zeroed it on connect. */
+  lfoTarget?: ParamHandle["signal"];
+  lfoBase?: number;
   follower?: Tone.Meter;
   followerGain?: Tone.Gain;
+  /** Live node feeding the follower tap; disconnected on teardown so no stale edges accumulate. */
+  followerSrc?: Tone.ToneAudioNode;
   /** Cached target handle; cleared by invalidate() when the node graph changes. */
   handle?: ParamHandle | null;
   phase: number;
@@ -132,29 +137,11 @@ export class ModMatrix {
       const shape = mod.source.shape ?? "sine";
       // A non-linear curve needs the sampled path; an audio-rate LFO sweeps linearly.
       const audioRate = handle.signal && shape !== "sh" && shape !== "random" && linearCurve(mod);
-      if (audioRate) {
-        // Audio-rate: use the same modulation endpoints as the sampled path.
-        const a = mod.offset + (mod.bipolar ? -Math.abs(mod.depth) : Math.min(0, mod.depth));
-        const b = mod.offset + (mod.bipolar ? Math.abs(mod.depth) : Math.max(0, mod.depth));
-        const lo = Math.max(handle.min, Math.min(handle.max, a));
-        const hi = Math.max(handle.min, Math.min(handle.max, b));
-        const lfo = new Tone.LFO({ frequency: mod.source.rate as Tone.Unit.Frequency, min: lo, max: hi, type: shape as Tone.ToneOscillatorType });
-        if (mod.source.phase) lfo.phase = mod.source.phase;
-        lfo.connect(handle.signal as unknown as Tone.InputNode);
-        // Run only while the matrix runs; start() activates it otherwise.
-        if (this.tick) lfo.start();
-        live.lfo = lfo;
-      }
+      if (audioRate) this.startAudioLfo(live, handle);
     } else if (mod.source.type === "follower") {
       const src = this.followerSource(mod.source.track);
       if (!src) throw new Error(`follower: unknown track "${mod.source.track}"`);
-      // A normalised meter acts as the envelope follower; smoothing approximates attack/release.
-      const follower = new Tone.Meter({ normalRange: true, smoothing: Math.max(0.05, Math.min(0.98, 1 - 1 / (1 + ((mod.source.attack ?? 0.01) + (mod.source.release ?? 0.15)) * 20))) });
-      const tap = new Tone.Gain(1);
-      src.connect(tap);
-      tap.connect(follower);
-      live.follower = follower;
-      live.followerGain = tap;
+      this.attachFollower(live, src);
     }
     this.mods.set(mod.id, live);
     return mod;
@@ -163,10 +150,8 @@ export class ModMatrix {
   remove(id: string): boolean {
     const live = this.mods.get(id);
     if (!live) return false;
-    live.lfo?.stop();
-    live.lfo?.dispose();
-    live.follower?.dispose();
-    live.followerGain?.dispose();
+    this.stopAudioLfo(live, true);
+    this.detachFollower(live);
     this.mods.delete(id);
     this.values.delete(id);
     return true;
@@ -311,42 +296,89 @@ export class ModMatrix {
   invalidate(): void {
     for (const live of this.mods.values()) {
       live.handle = undefined;
-      live.lfo?.stop();
-      live.lfo?.dispose();
-      live.lfo = undefined;
+      this.stopAudioLfo(live, false);
       const source = live.mod.source;
       if (source.type === "follower") {
-        live.follower?.dispose();
-        live.followerGain?.dispose();
-        live.follower = undefined;
-        live.followerGain = undefined;
+        this.detachFollower(live);
         const src = this.followerSource(source.track);
-        if (src) {
-          const follower = new Tone.Meter({ normalRange: true, smoothing: Math.max(0.05, Math.min(0.98, 1 - 1 / (1 + ((source.attack ?? 0.01) + (source.release ?? 0.15)) * 20))) });
-          const tap = new Tone.Gain(1);
-          src.connect(tap);
-          tap.connect(follower);
-          live.follower = follower;
-          live.followerGain = tap;
-        }
+        if (src) this.attachFollower(live, src);
         continue;
       }
       if (source.type !== "lfo" || source.shape === "sh" || source.shape === "random" || !linearCurve(live.mod)) continue;
       const handle = this.resolve(live.mod.target);
-      if (!handle?.signal) continue;
-      const shape = source.shape ?? "sine";
-      const mod = live.mod;
-      const a = mod.offset + (mod.bipolar ? -Math.abs(mod.depth) : Math.min(0, mod.depth));
-      const b = mod.offset + (mod.bipolar ? Math.abs(mod.depth) : Math.max(0, mod.depth));
-      const lo = Math.max(handle.min, Math.min(handle.max, a));
-      const hi = Math.max(handle.min, Math.min(handle.max, b));
-      const lfo = new Tone.LFO({ frequency: source.rate as Tone.Unit.Frequency, min: lo, max: hi, type: shape as Tone.ToneOscillatorType });
-      if (source.phase) lfo.phase = source.phase;
-      lfo.connect(handle.signal as unknown as Tone.InputNode);
-      if (this.tick) lfo.start();
-      live.lfo = lfo;
+      if (handle?.signal) this.startAudioLfo(live, handle);
     }
   }
+
+  /**
+   * Drive an audio-rate parameter with a Tone.LFO spanning the same endpoints
+   * as the sampled path. Connecting zeroes the parameter (Tone's connectSignal
+   * makes the LFO's output absolute), so the prior value is kept to restore
+   * when the modulation is removed.
+   */
+  private startAudioLfo(live: Live, handle: ParamHandle): void {
+    const mod = live.mod;
+    const source = mod.source as Extract<ModSource, { type: "lfo" }>;
+    const a = mod.offset + (mod.bipolar ? -Math.abs(mod.depth) : Math.min(0, mod.depth));
+    const b = mod.offset + (mod.bipolar ? Math.abs(mod.depth) : Math.max(0, mod.depth));
+    const lo = Math.max(handle.min, Math.min(handle.max, a));
+    const hi = Math.max(handle.min, Math.min(handle.max, b));
+    // Same node as before (e.g. invalidate on an unchanged master chain): it still reads 0, keep the saved base.
+    live.lfoBase = live.lfoTarget === handle.signal && live.lfoBase !== undefined ? live.lfoBase : handle.get();
+    live.lfoTarget = handle.signal;
+    const lfo = new Tone.LFO({ frequency: source.rate as Tone.Unit.Frequency, min: lo, max: hi, type: (source.shape ?? "sine") as Tone.ToneOscillatorType });
+    if (source.phase) lfo.phase = source.phase;
+    lfo.connect(handle.signal as unknown as Tone.InputNode);
+    // Run only while the matrix runs; start() activates it otherwise.
+    if (this.tick) lfo.start();
+    live.lfo = lfo;
+  }
+
+  /** Dispose an audio-rate LFO; with `restore`, put the parameter back to its pre-LFO value. */
+  private stopAudioLfo(live: Live, restore: boolean): void {
+    if (!live.lfo) return;
+    live.lfo.stop();
+    live.lfo.dispose();
+    live.lfo = undefined;
+    if (!restore) return;
+    const handle = this.resolve(live.mod.target);
+    if (handle && handle.signal === live.lfoTarget && live.lfoBase !== undefined) handle.set(live.lfoBase);
+    live.lfoTarget = undefined;
+    live.lfoBase = undefined;
+  }
+
+  /** A normalised meter acts as the envelope follower; smoothing approximates attack/release. */
+  private attachFollower(live: Live, src: Tone.ToneAudioNode): void {
+    const source = live.mod.source as Extract<ModSource, { type: "follower" }>;
+    const follower = new Tone.Meter({ normalRange: true, smoothing: followerSmoothing(source.attack, source.release) });
+    const tap = new Tone.Gain(1);
+    src.connect(tap);
+    tap.connect(follower);
+    live.follower = follower;
+    live.followerGain = tap;
+    live.followerSrc = src;
+  }
+
+  private detachFollower(live: Live): void {
+    if (live.followerSrc && live.followerGain) {
+      try {
+        live.followerSrc.disconnect(live.followerGain);
+      } catch {
+        /* source already disposed with its track */
+      }
+    }
+    live.follower?.dispose();
+    live.followerGain?.dispose();
+    live.follower = undefined;
+    live.followerGain = undefined;
+    live.followerSrc = undefined;
+  }
+}
+
+function followerSmoothing(attack: unknown, release: unknown): number {
+  const a = typeof attack === "number" && Number.isFinite(attack) && attack >= 0 ? attack : 0.01;
+  const r = typeof release === "number" && Number.isFinite(release) && release >= 0 ? release : 0.15;
+  return Math.max(0.05, Math.min(0.98, 1 - 1 / (1 + (a + r) * 20)));
 }
 
 function linearCurve(mod: Modulation): boolean {
@@ -368,10 +400,15 @@ export function parseModSource(input: unknown): ModSource {
       }
       if (raw.type === "steps" && (!Array.isArray(raw.values) || !raw.values.every((value) => typeof value === "number"))) throw new Error('source "steps" requires numeric values');
       if (raw.type === "lfo" && raw.shape !== undefined && (typeof raw.shape !== "string" || !["sine", "triangle", "sawtooth", "square", "random", "sh"].includes(raw.shape))) throw new Error('source "lfo" has an invalid shape');
+      if (raw.type === "lfo" && raw.phase !== undefined && (typeof raw.phase !== "number" || !Number.isFinite(raw.phase))) throw new Error('source "lfo" requires a finite phase');
       break;
     }
     case "follower":
       if (typeof raw.track !== "string") throw new Error('source "follower" requires a track id');
+      for (const key of ["attack", "release"] as const) {
+        const v = raw[key];
+        if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) throw new Error(`source "follower" ${key} must be a non-negative number of seconds`);
+      }
       break;
     case "band":
       if (raw.band !== 0 && raw.band !== 1 && raw.band !== 2 && raw.band !== 3) throw new Error('source "band" requires band 0..3');

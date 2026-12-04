@@ -291,8 +291,8 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("use_patch", "Register a library patch as an instrument (optionally under a new id) so add_track can use it. Returns its mix guidance (volume, octave, grid).", { id: { type: "string", description: "library patch id, e.g. bass-303" }, as: { type: "string", description: "instrument id to register as (default: the patch id)" } }, ["id"]),
     def(
       "use_pattern",
-      "Resolve a library rhythm/bass/arp grid into concrete steps (JSON) you can pass to add_track / update_track / set_section_pattern. Melodic patterns are pitched into the song key.",
-      { id: { type: "string" }, bars: { type: "integer", description: "repeat for N bars (default 1)" }, octave: { type: "integer", description: "melodic roles: octave for degree 1 (default 2)" }, key: { type: "string" }, scale: { type: "string", enum: SCALE_NAMES }, swing_ms: { type: "number", description: "override swing nudge on offbeat 16ths" } },
+      "Resolve a library rhythm/bass/arp grid into concrete steps (JSON) you can pass to add_track / update_track / set_section_pattern. Melodic patterns are pitched into the song key; chord-role rhythms are voiced as the tonic triad (replace with use_progression chords for changes).",
+      { id: { type: "string" }, bars: { type: "integer", description: "repeat for N bars (default 1)" }, octave: { type: "integer", description: "melodic roles: octave for degree 1 (default 2; chord rhythms default 3)" }, key: { type: "string" }, scale: { type: "string", enum: SCALE_NAMES }, swing_ms: { type: "number", description: "override swing nudge on offbeat 16ths" } },
       ["id"],
     ),
     def(

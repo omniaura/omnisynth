@@ -214,7 +214,9 @@ export const Mutators = {
   transposeScale(steps: Step[], degrees: number, key: string, scale: string): Step[] {
     const notes = scaleNotes(key, scale, 0, 8);
     const move = (n: string): string => {
-      const idx = notes.indexOf(n);
+      // scaleNotes spells with NOTE_NAMES; map enharmonics (D#4 → Eb4) before looking up.
+      const match = /^([A-Ga-g](?:#|b)?)(-?\d+)$/.exec(n);
+      const idx = notes.indexOf(match ? `${normalizeNote(match[1])}${match[2]}` : n);
       if (idx < 0) return n;
       return notes[Math.max(0, Math.min(notes.length - 1, idx + degrees))];
     };
@@ -312,7 +314,16 @@ export function parseSteps(input: unknown): Step[] {
     if (s === null || s === "-" || s === "." || s === "~") return { rest: true };
     if (typeof s === "string") return /^(x|X)$/.test(s) ? { hit: true } : { note: s };
     if (typeof s === "number") return s ? { hit: true } : { rest: true };
-    if (typeof s === "object") return s as Step;
+    if (typeof s === "object" && !Array.isArray(s)) {
+      const o = s as Record<string, unknown>;
+      const validNote = typeof o.note === "string" || (Array.isArray(o.note) && o.note.length > 0 && o.note.every((n) => typeof n === "string"));
+      if (o.note !== undefined && !validNote) throw new Error("step note must be a string or an array of strings");
+      if (o.hit !== undefined && typeof o.hit !== "boolean") throw new Error("step hit must be a boolean");
+      if (o.rest !== undefined && typeof o.rest !== "boolean") throw new Error("step rest must be a boolean");
+      if (o.note === undefined && o.hit !== true && o.rest !== true) throw new Error('each step needs a "note", "hit": true or "rest": true');
+      return o as Step;
+    }
+    if (typeof s === "object") throw new Error("a step must be an object, a note string, or a rest");
     return { rest: true };
   });
 }

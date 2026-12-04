@@ -172,7 +172,8 @@ export class Bridge {
         const name = decodeURIComponent(url.pathname.slice("/tools/".length));
         const args = (await readJson(req)) as Record<string, unknown>;
         const r = await this.callRenderer({ kind: "tool", name, args }, 60_000);
-        return json(res, r.ok ? 200 : 400, { ok: r.ok, result: r.result, error: r.error });
+        // A closed window or a renderer timeout is unavailability, not a bad request.
+        return json(res, r.ok ? 200 : /not open|timed out/.test(r.error ?? "") ? 503 : 400, { ok: r.ok, result: r.result, error: r.error });
       }
       if (url.pathname === "/generate" && req.method === "POST") {
         const body = (await readJson(req)) as GenerateRequest;

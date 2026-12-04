@@ -16,7 +16,11 @@ const initialization = initStrudel({
   onUpdateState: (value: { error?: Error }) => { error = value.error?.message ?? null; },
   onEvalError: (value: Error) => { error = value.message; },
 }).then(() => { ready = true; message({ type: "ready" }); });
-void initialization.catch((value) => { error = value instanceof Error ? value.message : String(value); });
+void initialization.catch((value) => {
+  error = value instanceof Error ? value.message : String(value);
+  // Tell the parent now instead of letting it wait out its 15 s timeout.
+  message({ type: "init-error", error });
+});
 
 let disposal: Promise<void> | undefined;
 function dispose(): Promise<void> {

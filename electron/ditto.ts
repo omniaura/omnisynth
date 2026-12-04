@@ -30,8 +30,23 @@ interface Session {
   loggedIn: boolean;
   source?: "app" | "cli" | "env" | "ditto-desktop";
   accountKey?: string;
+  /** Management API host the account key belongs to (Ditto Desktop accounts may use another one). */
+  apiBaseUrl?: string;
   endpointKey?: string;
   endpoint?: DittoEndpoint;
+}
+
+/** A linked account's API host, accepted only over https (or http to this machine). */
+function trustedApiBase(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const url = new URL(raw);
+    const local = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "::1";
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) return undefined;
+    return raw.replace(/\/+$/, "");
+  } catch {
+    return undefined;
+  }
 }
 
 function cliConfig(): HeydittoCliConfig | undefined {
@@ -57,7 +72,11 @@ export function readDittoSession(): Session {
   const cli = cliConfig();
   if (cli?.apiKey) return { loggedIn: true, source: "cli", accountKey: cli.apiKey, endpointKey, endpoint };
   const desktop = detectDittoDesktop();
-  if (desktop?.account) return { loggedIn: true, source: "ditto-desktop", accountKey: desktop.account.apiKey, endpointKey, endpoint };
+  if (desktop?.account) {
+    // Send this key only to the host it was issued for; never to the default API.
+    const apiBaseUrl = trustedApiBase(desktop.account.apiBaseUrl);
+    if (apiBaseUrl) return { loggedIn: true, source: "ditto-desktop", accountKey: desktop.account.apiKey, apiBaseUrl, endpointKey, endpoint };
+  }
   return { loggedIn: false, endpointKey, endpoint };
 }
 
@@ -107,12 +126,14 @@ export async function creditSnapshot(key: string): Promise<CreditSnapshot> {
 async function api<T>(path: string, init: { method?: string; body?: unknown; auth?: boolean } = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json", "User-Agent": "omnisynth-desktop" };
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
+  let base = API_BASE;
   if (init.auth !== false) {
-    const key = readDittoSession().accountKey;
-    if (!key) throw new Error("Not signed in with Ditto");
-    headers.Authorization = `Bearer ${key}`;
+    const session = readDittoSession();
+    if (!session.accountKey) throw new Error("Not signed in with Ditto");
+    headers.Authorization = `Bearer ${session.accountKey}`;
+    base = session.apiBaseUrl ?? API_BASE;
   }
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(`${base}${path}`, {
     method: init.method ?? "GET",
     headers,
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
@@ -175,8 +196,8 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
         body: { device_code: code.device_code, grant_type: "urn:ietf:params:oauth:grant-type:device_code" },
       });
     } catch (error) {
-      // A dropped connection or a 5xx is transient: keep polling until the deadline.
-      if (error instanceof TypeError || (error instanceof Error && /failed: HTTP 5\d\d\b/.test(error.message))) continue;
+      // A dropped connection, a rate limit or a 5xx is transient: keep polling until the deadline.
+      if (error instanceof TypeError || (error instanceof Error && /failed: HTTP (429|5\d\d)\b/.test(error.message))) continue;
       throw error;
     }
     switch (result.status) {

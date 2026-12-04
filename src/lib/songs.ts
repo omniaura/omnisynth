@@ -83,7 +83,7 @@ export async function loadSong(key: string): Promise<string> {
   await importProject(file);
   if (file.visuals) store.setVisuals(file.visuals);
   store.setSongName(file.name ?? "Untitled");
-  return `Loaded "${file.name}" (${file.tracks.length} tracks, ${file.bpm} BPM).`;
+  return `Loaded "${file.name ?? "Untitled"}" (${file.tracks?.length ?? 0} tracks, ${file.bpm ?? "?"} BPM).`;
 }
 
 export function deleteSong(key: string): void {

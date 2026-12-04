@@ -58,7 +58,12 @@ export default function Transport(props: { onToggleView: () => void }) {
         </button>
         <label class="field">
           <span>{strudel.selected() === "strudel" ? "Tone BPM" : "BPM"}</span>
-          <input disabled={strudel.selected() === "strudel"} type="number" min="40" max="300" value={song.bpm} onChange={(e) => engine.setBPM(Number(e.currentTarget.value))} data-testid="bpm" />
+          <input disabled={strudel.selected() === "strudel"} type="number" min="40" max="300" value={song.bpm} onChange={(e) => {
+            const bpm = Number(e.currentTarget.value);
+            // An emptied or out-of-range field must not reach the transport (Number("") is 0).
+            if (e.currentTarget.value.trim() !== "" && Number.isFinite(bpm) && bpm >= 40 && bpm <= 300) engine.setBPM(bpm);
+            else e.currentTarget.value = String(song.bpm);
+          }} data-testid="bpm" />
         </label>
         <label class="field">
           <span>Key</span>

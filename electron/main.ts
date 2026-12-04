@@ -1,5 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, shell, type MenuItemConstructorOptions } from "electron";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -164,10 +164,15 @@ const MIME: Record<string, string> = {
   ".lrc": "text/plain",
 };
 
+/** Larger files would block the main process (sync read + base64) and exceed every model's attachment limit. */
+const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+
 function readAttachment(path: string): Attachment | null {
   const ext = extname(path).toLowerCase();
   const kind: Attachment["kind"] | null = IMAGE_EXT.has(ext) ? "image" : AUDIO_EXT.has(ext) ? "audio" : TEXT_EXT.has(ext) ? "text" : null;
   if (!kind) return null;
+  const size = statSync(path).size;
+  if (size > MAX_ATTACHMENT_BYTES) throw new Error(`${basename(path)} is ${Math.round(size / 1024 / 1024)} MB; attachments are limited to ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB`);
   const buf = readFileSync(path);
   return {
     id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,

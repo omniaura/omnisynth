@@ -1,4 +1,4 @@
-import { Show, createSignal, onCleanup, onMount } from "solid-js";
+import { createEffect, Show, createSignal, onCleanup, onMount } from "solid-js";
 import "./App.css";
 import HydraCanvas from "./components/HydraCanvas";
 import Transport from "./components/Transport";
@@ -21,6 +21,8 @@ import { toolContext } from "./lib/songs";
 export default function App() {
   const [visualError, setVisualError] = createSignal<string | null>(null);
   const [draft, setDraft] = createSignal(store.visuals());
+  // Song loads and the visuals tool replace the store value; Run must not write an older draft back.
+  createEffect(() => setDraft(store.visuals()));
   const [cursorHidden, setCursorHidden] = createSignal(false);
   let cursorTimer: ReturnType<typeof setTimeout> | undefined;
 

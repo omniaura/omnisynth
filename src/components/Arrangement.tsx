@@ -11,12 +11,8 @@ export default function Arrangement() {
     const j = i + dir;
     if (j < 0 || j >= arr.length) return;
     [arr[i], arr[j]] = [arr[j], arr[i]];
-    // setArrangement rewinds to the first section; reordering should keep the one playing.
-    const current = engine.getCurrentSection()?.id;
+    // setArrangement keeps the playing section and its bar when it stays arranged.
     engine.setArrangement(arr);
-    if (current && arr.includes(current)) {
-      engine.jumpToSection(current);
-    }
   }
 
   function addSection(): void {

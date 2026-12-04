@@ -280,8 +280,11 @@ export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider>
       return { baseUrl: info.baseUrl, apiKey: env.ANTHROPIC_AUTH_TOKEN || settingsEnv.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY };
     }
     case "codex": {
-      const envKeyName = codexConfig(join(homedir(), ".codex", "config.toml")).envKey || "OPENAI_API_KEY";
-      return { baseUrl: info.baseUrl, apiKey: env[envKeyName] };
+      // Host and key from one read of the config, so an edit between detection and here cannot pair them wrongly.
+      const { baseUrl, envKey } = codexConfig(join(homedir(), ".codex", "config.toml"));
+      const apiKey = env[envKey || "OPENAI_API_KEY"];
+      if (!baseUrl || !apiKey) throw new Error("Codex configuration changed while resolving the provider; try again");
+      return { baseUrl: baseUrl.replace(/\/+$/, ""), apiKey };
     }
     case "opencode": {
       const auth = readJson(join(homedir(), ".local", "share", "opencode", "auth.json"));

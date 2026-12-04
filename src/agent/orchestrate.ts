@@ -69,6 +69,8 @@ export function createRunHandle(): RunHandle {
 
 /** Tools that only read state (get_state, list_library, search_conversation_history, …). */
 const READ_ONLY_TOOL = /^(get|list|read|search)_/;
+/** Transport controls change playback, not the song. */
+const TRANSPORT_TOOL = new Set(["play", "stop"]);
 
 export async function orchestrate(opts: {
   provider: ProviderId;
@@ -127,6 +129,11 @@ export async function orchestrate(opts: {
         messages.push({ role: "user", content: "You have changed the song but have not called done. Continue building with tool calls, or call done with a short summary if the song is complete." });
         continue;
       }
+      // An external job (bridge/deep link) has nobody to answer a plan or clarifying question.
+      if (opts.allowHistory === false && noToolTurns < 3) {
+        messages.push({ role: "user", content: "Nobody is available to reply. If this job asks for music changes, make them now with tool calls and then call done; if it was only a question, call done with your answer." });
+        continue;
+      }
       return text.trim() ? text : "The model returned no answer. Try sending your message again.";
     }
     noToolTurns = 0;
@@ -162,7 +169,7 @@ export async function orchestrate(opts: {
       messages.push({ role: "tool", tool_call_id: call.id, name, content: result });
       checkpoint();
       if (!ok) batchFailed = true;
-      else if (!READ_ONLY_TOOL.test(name)) changedSong = true;
+      else if (!READ_ONLY_TOOL.test(name) && !TRANSPORT_TOOL.has(name)) changedSong = true;
       if (name === "done" && !batchFailed) {
         onEvent({ type: "done", text: result });
         return result;

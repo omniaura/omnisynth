@@ -170,7 +170,7 @@ const parsed: unknown = JSON.parse(notesText());
               (s.note === undefined || validNote) &&
               (s.velocity === undefined || typeof s.velocity === "number") &&
               (s.ratchet === undefined || typeof s.ratchet === "number") &&
-              (s.prob === undefined || typeof s.prob === "number") &&
+              (s.prob === undefined || (typeof s.prob === "number" && s.prob >= 0 && s.prob <= 1)) &&
                 (s.cond === undefined || typeof s.cond === "string") &&
                 (s.nudge === undefined || typeof s.nudge === "number") &&
                 (s.slide === undefined || typeof s.slide === "number") &&

@@ -73,7 +73,7 @@ export const PATTERN_LIBRARY: LibraryPattern[] = [
   { id: "techno-ride-16", role: "perc", genre: ["techno"], bpm: [128, 140], subdivision: "16n", grid: "Xgxgxgxgxgxgxgxg" },
   { id: "techno-perc-3-step", role: "perc", genre: ["techno", "hypnotic"], bpm: [128, 140], subdivision: "16n", grid: "x..x..x..x..x..x", notes: "3-step cycle against 4/4 (polymeter), hypnotic" },
   { id: "techno-perc-5-step", role: "perc", genre: ["techno", "hypnotic", "idm"], bpm: [125, 140], subdivision: "16n", grid: "x....x....x....x", notes: "5-step cycle; pair with 3-step for a 15-step phase" },
-  { id: "acid-bass-16", role: "bass", genre: ["acid", "techno", "acid-house"], bpm: [120, 135], subdivision: "16n", grid: "X.x.X.xxX.x.X.x.", degrees: [1, 1, 8, 1, 3, 1, 1, 5, 8], notes: "303: accents on X, slide every 3rd/4th note, octave jumps; velocity 0.6 normal / 1.0 accent" },
+  { id: "acid-bass-16", role: "bass", genre: ["acid", "techno", "acid-house"], bpm: [120, 135], subdivision: "16n", grid: "X.x.X.xxX.x.X.x.", degrees: [1, 1, 8, 1, 3, 1, 1, 5, 8], notes: "303: accents on X, slide every 3rd/4th note, octave jumps; velocity 0.8 normal (x) / 1.0 accent (X)" },
   { id: "techno-stab-dub", role: "chords", genre: ["dub-techno", "techno"], bpm: [120, 130], subdivision: "16n", grid: "...x.......x....", notes: "Dub chord every other offbeat, long delay feedback" },
 
   // ── TRANCE (136-142) ──

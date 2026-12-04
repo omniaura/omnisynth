@@ -53,6 +53,7 @@ async function initialize(): Promise<void> {
         if (event.source !== iframe.contentWindow || event.origin !== origin || event.data?.channel !== "omnisynth-strudel") return;
         const data = event.data;
         if (data.type === "ready") { clearTimeout(timer); resolve(); return; }
+        if (data.type === "init-error") { clearTimeout(timer); window.removeEventListener("message", receive); reject(new Error(`Strudel engine failed to initialize: ${typeof data.error === "string" ? data.error : "unknown error"}`)); return; }
         if (data.type === "meter") { if (data.operation === revision) update(data); return; }
         if (data.type !== "reply") return;
         const call = pending.get(data.id);

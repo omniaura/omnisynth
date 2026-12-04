@@ -109,13 +109,23 @@ export async function perceive(opts: { provider: ProviderId; model: string; prom
     return typeof res.message.content === "string" ? res.message.content : (res.message.content ?? []).map((c) => (c.type === "text" ? c.text : "")).join("");
   };
   let raw = await ask();
-  let brief = parseBrief(raw);
-  const missing = missingFields(brief);
-  if (missing.length) {
-    messages.push({ role: "assistant", content: raw });
-    messages.push({ role: "user", content: `These fields were empty: ${missing.join(", ")}. Return the complete JSON object again with every field filled.` });
-    raw = await ask();
+  let brief: Brief | null = null;
+  try {
     brief = parseBrief(raw);
+  } catch {
+    // Invalid JSON gets the same one repair turn as missing fields.
+  }
+  const missing = brief ? missingFields(brief) : [];
+  if (!brief || missing.length) {
+    messages.push({ role: "assistant", content: raw });
+    const issue = brief ? `These fields were empty: ${missing.join(", ")}.` : "The previous response was not valid JSON.";
+    messages.push({ role: "user", content: `${issue} Return the complete JSON object again with every field filled.` });
+    raw = await ask();
+    try {
+      brief = parseBrief(raw);
+    } catch (error) {
+      throw new Error(`perceive: model returned invalid JSON after retry (${(error as Error).message})`);
+    }
     const stillMissing = missingFields(brief);
     if (stillMissing.length) throw new Error(`perceive: brief still missing fields after retry: ${stillMissing.join(", ")}`);
   }

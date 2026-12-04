@@ -60,6 +60,17 @@ export function usePattern(id: string, opts: UsePatternOptions = {}): { pattern:
     });
   } else {
     steps = gridToSteps(pattern.grid, { swingMs: swing, duration: pattern.subdivision === "4n" ? "4n" : pattern.subdivision === "8n" ? "8n" : pattern.subdivision === "32n" ? "32n" : "16n" });
+    if (pattern.role === "chords") {
+      // Chord rhythms carry no degrees: voice each hit as the key's tonic triad (swap in use_progression chords for changes).
+      const octave = opts.octave ?? 3;
+      const scaleTones = scaleNotes(opts.key ?? engine.key, opts.scale ?? engine.scale, octave, octave + 1);
+      const triad = [scaleTones[0], scaleTones[2], scaleTones[4]].filter(Boolean);
+      steps = steps.map((s) => {
+        if (!s.hit) return s;
+        const { hit: _hit, ...rest } = s;
+        return { ...rest, note: triad };
+      });
+    }
   }
   const bars = Math.max(1, opts.bars ?? 1);
   const out: Step[] = [];
@@ -97,7 +108,8 @@ export function useProgression(id: string, opts: { key?: string; mode?: string; 
   for (const c of chords) {
     for (let b = 0; b < beats; b++) {
       chordSteps.push(b === 0 ? { note: c.notes, duration: beats === 2 ? "2n" : beats === 4 ? "1m" : beats === 8 ? "2m" : "1m", velocity: 0.75 } : { rest: true });
-      bassSteps.push(b % 2 === 0 ? { note: c.bass, duration: "4n", velocity: b === 0 ? 0.9 : 0.7 } : { rest: true });
+      // One root per 4-beat bar (a chord longer than a bar restates it each bar).
+      bassSteps.push(b % 4 === 0 ? { note: c.bass, duration: "4n", velocity: b === 0 ? 0.9 : 0.7 } : { rest: true });
     }
   }
   return { id, key, mode, beatsPerChord: beats, chords, chordSteps, bassSteps };

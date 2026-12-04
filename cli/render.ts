@@ -481,7 +481,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       } else if (existsSync(stemManifestPath(opts.out))) {
         // Only clean up stems an earlier render recorded in its manifest; never delete
         // look-alike files this renderer has no record of writing.
-          const removed = removeStaleStems(opts.out, []);
+        const removed = removeStaleStems(opts.out, []);
         if (removed.length) logs.push(`removed stems from an earlier render that this one did not produce: ${removed.join(", ")}`);
         rmSync(stemManifestPath(opts.out), { force: true });
       }

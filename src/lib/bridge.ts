@@ -64,12 +64,15 @@ export function installBridgeHandlers(): () => void {
         return compactState(engine.getState());
       case "tool": {
         if (privateHistoryTool(call.name ?? "")) throw new Error("Conversation history is private to the local Producer chat.");
-        const result = await serialize(async () => {
+        const run = async () => {
           // The Producer is editing the same engine; an external edit mid-run would race it.
           if (store.running() !== "idle") throw new Error("OmniSynth is generating; tool calls are accepted when the current run finishes.");
           await engine.init();
           return executeTool(call.name ?? "", (call.args as Record<string, unknown>) ?? {}, toolContext);
-        });
+        };
+        // evaluate_strudel is newest-wins by design (a later evaluation supersedes an
+        // earlier one still running), so it must not wait behind it in the queue.
+        const result = await (call.name === "evaluate_strudel" ? run() : serialize(run));
         if (result.startsWith("Error")) throw new Error(result.replace(/^Error:?\s*/, ""));
         store.pushLog({ type: "tool_call", text: `${call.name} (via bridge)`, tool: call.name });
         store.pushLog({ type: "tool_result", text: result.length > 300 ? `${result.slice(0, 300)}…` : result, tool: call.name, ok: true });

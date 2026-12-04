@@ -6,6 +6,7 @@ import { compactState, executeTool, toolDefinitions, type ToolContext } from "./
 import { KNOWLEDGE } from "../library/knowledge";
 import { strudel } from "../engine/strudel";
 import { STRUDEL_SYSTEM, SYSTEM } from "./instructions";
+import { errorMessage } from "../../shared/errors";
 
 /**
  * Stage 2 — Orchestrate. A tool-calling agent loop that turns the brief into
@@ -144,7 +145,7 @@ export async function orchestrate(opts: {
         result = "__parse_error" in args ? `Error: arguments were not valid JSON: ${String(args.__parse_error).slice(0, 200)}` : await executeTool(name, args, opts.ctx);
         ok = !result.startsWith("Error");
       } catch (err) {
-        result = `Error: ${(err as Error).message}`;
+        result = `Error: ${errorMessage(err)}`;
         ok = false;
       }
       onEvent({ type: "tool_result", text: result.length > 400 ? `${result.slice(0, 400)}…` : result, tool: name, ok });

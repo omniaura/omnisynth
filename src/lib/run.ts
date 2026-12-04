@@ -5,6 +5,7 @@ import { engine } from "../engine/engine";
 import { store } from "../stores/app";
 import { toolContext } from "./songs";
 import { conversation } from "./conversation";
+import { errorMessage } from "../../shared/errors";
 
 /**
  * Drives one "generate" run: Perceive (optional) → Orchestrate, writing
@@ -129,7 +130,7 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
     store.setStatus("");
     store.showToast(summary.length > 160 ? `${summary.slice(0, 160)}…` : summary);
   } catch (err) {
-    const msg = (err as Error).message;
+    const msg = errorMessage(err);
     outcome = handle.cancelled || msg === "cancelled" ? "cancelled" : "error";
     summary = outcome === "cancelled" ? "Cancelled." : msg;
     if (outcome !== "cancelled") {

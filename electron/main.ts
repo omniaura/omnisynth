@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { applyCliLink, planCliLink } from "./cli-link";
+import { errorMessage } from "../shared/errors";
 import type { Attachment, ChatRequest, ProviderId } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
 import { detectProviders } from "./providers";
@@ -41,7 +42,7 @@ if (cliMode) {
   import(pathToFileURL(entry).href)
     .then((cli: { runAndExit: (argv: string[]) => Promise<never> }) => cli.runAndExit(args))
     .catch((err: unknown) => {
-      process.stderr.write(`omnisynth: could not start the bundled CLI at ${entry}: ${(err as Error).message}\n`);
+      process.stderr.write(`omnisynth: could not start the bundled CLI at ${entry}: ${errorMessage(err)}\n`);
       app.exit(1);
     });
 }
@@ -220,7 +221,7 @@ function registerIpc(): void {
       });
       return { ok: true };
     } catch (err) {
-      return { ok: false, error: (err as Error).message };
+      return { ok: false, error: errorMessage(err) };
     }
   });
   ipcMain.handle(IPC.dittoLogout, () => logout());

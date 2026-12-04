@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import type { CreditSnapshot, DittoDeviceCode, DittoEndpoint, DittoStatus } from "../shared/ipc";
+import { loginEnv } from "./providers";
 import { deleteSecret, getSecret, setSecret } from "./secrets";
 import { detectDittoDesktop } from "./ditto-desktop";
 import { readHeydittoCliConfig, type HeydittoCliConfig } from "../shared/ditto-cli-login";
@@ -62,7 +63,8 @@ export function readDittoSession(): Session {
 
 export function cliInstalled(): boolean {
   try {
-    execFileSync(process.platform === "win32" ? "where" : "/usr/bin/which", ["heyditto"], { stdio: "ignore" });
+    // Finder-launched apps inherit a minimal PATH; look where the user's shell would.
+    execFileSync(process.platform === "win32" ? "where" : "/usr/bin/which", ["heyditto"], { stdio: "ignore", env: loginEnv(), timeout: 4000 });
     return true;
   } catch {
     return false;
@@ -165,17 +167,18 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
   while (Date.now() < deadline) {
     await sleep(wait);
     wait = interval;
-      let result: DeviceTokenResponse;
-      try {
-        result = await api<DeviceTokenResponse>("/api/v2/mcp/device-token", {
-          method: "POST",
-          auth: false,
-          body: { device_code: code.device_code, grant_type: "urn:ietf:params:oauth:grant-type:device_code" },
-        });
-      } catch (error) {
-        if (error instanceof TypeError || (error instanceof Error && /failed: HTTP 5\d\d\b/.test(error.message))) continue;
-        throw error;
-      }
+    let result: DeviceTokenResponse;
+    try {
+      result = await api<DeviceTokenResponse>("/api/v2/mcp/device-token", {
+        method: "POST",
+        auth: false,
+        body: { device_code: code.device_code, grant_type: "urn:ietf:params:oauth:grant-type:device_code" },
+      });
+    } catch (error) {
+      // A dropped connection or a 5xx is transient: keep polling until the deadline.
+      if (error instanceof TypeError || (error instanceof Error && /failed: HTTP 5\d\d\b/.test(error.message))) continue;
+      throw error;
+    }
     switch (result.status) {
       case "ok":
         if (!result.accessToken) throw new Error("login succeeded but no key was returned");

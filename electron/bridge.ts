@@ -6,6 +6,7 @@ import { app, BrowserWindow } from "electron";
 import type { Attachment } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
 import { serveStrudel } from "./strudel-assets";
+import { errorMessage } from "../shared/errors";
 
 /**
  * The OmniSynth bridge: a loopback HTTP + MCP (streamable HTTP, JSON-RPC)
@@ -198,7 +199,7 @@ export class Bridge {
       }
       return json(res, 404, { error: "not_found" });
     } catch (err) {
-      return json(res, 500, { error: (err as Error).message });
+      return json(res, 500, { error: errorMessage(err) });
     }
   }
 

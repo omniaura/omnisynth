@@ -26,13 +26,33 @@ function readJson(path: string): Record<string, unknown> | undefined {
 }
 
 /** Reads a TOML-ish `key = "value"` from a small config file without a parser dependency. */
-function readTomlString(path: string, key: string): string | undefined {
+/**
+ * Codex's active provider: `base_url`/`env_key` from the `[model_providers.<name>]`
+ * table named by top-level `model_provider` (or top-level keys when none is
+ * set), so a key is never paired with another provider's host.
+ */
+function codexConfig(path: string): { baseUrl?: string; envKey?: string; model?: string } {
+  let text: string;
   try {
-    const m = readFileSync(path, "utf-8").match(new RegExp(`^\\s*${key}\\s*=\\s*"([^"]+)"`, "m"));
-    return m?.[1];
+    text = readFileSync(path, "utf-8");
   } catch {
-    return undefined;
+    return {};
   }
+  const tables: Array<{ name: string; body: string }> = [];
+  let current = { name: "", body: "" };
+  for (const line of text.split(/\r?\n/)) {
+    const header = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/.exec(line);
+    if (header) {
+      tables.push(current);
+      current = { name: header[1].trim().replace(/"/g, ""), body: "" };
+    } else current.body += line + "\n";
+  }
+  tables.push(current);
+  const get = (body: string | undefined, key: string) => body?.match(new RegExp(`^\\s*${key}\\s*=\\s*"([^"]+)"`, "m"))?.[1];
+  const top = tables[0].body;
+  const provider = get(top, "model_provider");
+  const scope = provider ? tables.find((t) => t.name === `model_providers.${provider}`)?.body : top;
+  return { baseUrl: get(scope, "base_url"), envKey: get(scope, "env_key"), model: get(top, "model") };
 }
 
 function which(bin: string): boolean {
@@ -102,10 +122,9 @@ function codexProvider(): ProviderInfo {
   if (!which("codex") && !existsSync(cfg)) {
     return { id: "codex", label: "Codex", baseUrl: "", authenticated: false, note: "codex CLI not found" };
   }
-  const baseUrl = readTomlString(cfg, "base_url");
-  const envKeyName = readTomlString(cfg, "env_key") || "OPENAI_API_KEY";
+  const { baseUrl, envKey, model } = codexConfig(cfg);
+  const envKeyName = envKey || "OPENAI_API_KEY";
   const key = loginEnv()[envKeyName];
-  const model = readTomlString(cfg, "model");
   if (!baseUrl || !key) {
     return { id: "codex", label: "Codex", baseUrl: "", authenticated: false, note: "Codex found but no OpenAI-compatible provider configured" };
   }
@@ -234,8 +253,7 @@ export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider>
       return { baseUrl: info.baseUrl, apiKey: env.ANTHROPIC_AUTH_TOKEN || settingsEnv.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY };
     }
     case "codex": {
-      const cfg = join(homedir(), ".codex", "config.toml");
-      const envKeyName = readTomlString(cfg, "env_key") || "OPENAI_API_KEY";
+      const envKeyName = codexConfig(join(homedir(), ".codex", "config.toml")).envKey || "OPENAI_API_KEY";
       return { baseUrl: info.baseUrl, apiKey: env[envKeyName] };
     }
     case "opencode": {

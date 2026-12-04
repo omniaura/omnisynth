@@ -1,13 +1,14 @@
 import type { ChatToolDefinition } from "../../shared/ipc";
 import { AudioEngine, engine, type SongState } from "../engine/engine";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS, OSCILLATOR_TYPES, SCALE_NAMES, SYNTH_TYPES, type EffectConfig, type Patch, type SynthType } from "../engine/presets";
-import { Mutators, describeSteps, normalizeNote, parseSteps, type Subdivision } from "../engine/patterns";
+import { Mutators, STEPS_PER_BAR, describeSteps, normalizeNote, parseSteps, type Subdivision } from "../engine/patterns";
 import { EVOLVE_OP_DOC, cellular as caStep, lsystem as lsys, parseRules } from "../engine/evolution";
 import { MOD_SOURCE_DOC, parseModSource, type Modulation } from "../engine/modulation";
 import { applyTemplate, listLibrary, usePatch, usePattern, useProgression } from "../library";
 import { KNOWLEDGE } from "../library/knowledge";
 import { strudel } from "../engine/strudel";
 import { conversation } from "../lib/conversation";
+import { errorMessage } from "../../shared/errors";
 
 /**
  * The DAW tool surface the orchestrator agent calls. Definitions are
@@ -364,6 +365,10 @@ function ts(args: Record<string, unknown>): [number, number] | undefined {
   return b ? [b, u ?? 4] : undefined;
 }
 
+function isSubdivision(value: unknown): value is Subdivision {
+  return typeof value === "string" && Object.hasOwn(STEPS_PER_BAR, value);
+}
+
 export async function executeTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
   if (name === "search_conversation_history") {
     const before = args.before == null ? Infinity : Number(args.before);
@@ -377,7 +382,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
   }
   if (name === "evaluate_strudel") {
     if (typeof args.code !== "string") return "Error: Strudel code is required.";
-    try { return await strudel.evaluate(args.code); } catch (error) { return `Error: ${(error as Error).message}`; }
+    try { return await strudel.evaluate(args.code); } catch (error) { return `Error: ${errorMessage(error)}`; }
   }
   if (name === "strudel_status") return JSON.stringify({ engine: strudel.selected(), code: strudel.code(), ...strudel.status() });
   if (name === "select_music_engine") {
@@ -403,6 +408,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       return `Time signature ${engine.timeSignature.join("/")}.`;
 
     case "add_track": {
+      if (args.subdivision !== undefined && !isSubdivision(args.subdivision)) return `Error: subdivision must be one of ${Object.keys(STEPS_PER_BAR).join(", ")}`;
       const notes = parseSteps(args.notes);
       const instrument = String(args.instrument);
       if (!INSTRUMENT_PRESETS[instrument]) return `Error: unknown instrument "${instrument}". Available: ${instrumentEnum().join(", ")}`;
@@ -427,7 +433,10 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       if (argNum(args, "volume") !== undefined) updates.volume = argNum(args, "volume");
       if (argNum(args, "pan") !== undefined) updates.pan = argNum(args, "pan");
       if (args.name) updates.name = String(args.name);
-      if (args.subdivision) updates.pattern = { subdivision: args.subdivision as Subdivision } as never;
+      if (args.subdivision) {
+        if (!isSubdivision(args.subdivision)) return `Error: subdivision must be one of ${Object.keys(STEPS_PER_BAR).join(", ")}`;
+        updates.pattern = { subdivision: args.subdivision } as never;
+      }
       if (args.notes) updates.notes = parseSteps(args.notes);
       if (args.fx !== undefined) updates.fx = parseFx(args.fx);
       const state = engine.updateTrack(id, updates);
@@ -436,11 +445,11 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     case "remove_track":
       engine.removeTrack(String(args.id));
       return `Track "${args.id}" removed.`;
-      case "mute_track": {
-        if (typeof args.muted !== "boolean") return "Error: muted must be true or false";
-        engine.setMute(String(args.id), args.muted);
-        return `Track "${args.id}" ${args.muted ? "muted" : "unmuted"}.`;
-      }
+    case "mute_track": {
+      if (typeof args.muted !== "boolean") return "Error: muted must be true or false";
+      engine.setMute(String(args.id), args.muted);
+      return `Track "${args.id}" ${args.muted ? "muted" : "unmuted"}.`;
+    }
 
     case "create_patch": {
       const id = String(args.id ?? args.name);

@@ -2,6 +2,10 @@ import { createRoot, createSignal } from "solid-js";
 import type { ChatMessage, Attachment } from "../../shared/ipc";
 import type { RunEvent } from "../agent/orchestrate";
 
+/** Tool calls/results kept per turn (the newest); replies are always kept. */
+const MAX_TOOL_EVENTS = 400;
+const isToolEvent = (event: RunEvent) => event.type === "tool_call" || event.type === "tool_result";
+
 export interface ConversationTurn {
   id: string;
   at: number;
@@ -111,9 +115,13 @@ export const conversation = createRoot(() => {
   }
 
   function event(event: RunEvent): void {
-    if (!active) return;
-    active.events = [...active.events, event];
-    if (event.type !== "status") persist();
+    // Status lines only drive the live status bar; nothing reads them from history.
+    if (!active || event.type === "status") return;
+    const events = [...active.events, event];
+    // Bound a turn's stored history: keep every reply, drop the oldest tool activity.
+    let excess = events.filter(isToolEvent).length - MAX_TOOL_EVENTS;
+    active.events = excess > 0 ? events.filter((e) => !(isToolEvent(e) && excess-- > 0)) : events;
+    persist();
   }
 
   function messages(messages: ChatMessage[]): void {

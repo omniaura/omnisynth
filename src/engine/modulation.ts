@@ -122,7 +122,8 @@ export class ModMatrix {
 
     if (mod.source.type === "lfo") {
       const shape = mod.source.shape ?? "sine";
-      const audioRate = handle.signal && shape !== "sh" && shape !== "random";
+      // A non-linear curve needs the sampled path; an audio-rate LFO sweeps linearly.
+      const audioRate = handle.signal && shape !== "sh" && shape !== "random" && linearCurve(mod);
       if (audioRate) {
         // Audio-rate: use the same modulation endpoints as the sampled path.
         const a = mod.offset + (mod.bipolar ? -Math.abs(mod.depth) : Math.min(0, mod.depth));
@@ -321,7 +322,7 @@ export class ModMatrix {
         }
         continue;
       }
-      if (source.type !== "lfo" || source.shape === "sh" || source.shape === "random") continue;
+      if (source.type !== "lfo" || source.shape === "sh" || source.shape === "random" || !linearCurve(live.mod)) continue;
       const handle = this.resolve(live.mod.target);
       if (!handle?.signal) continue;
       const shape = source.shape ?? "sine";
@@ -337,6 +338,10 @@ export class ModMatrix {
       live.lfo = lfo;
     }
   }
+}
+
+function linearCurve(mod: Modulation): boolean {
+  return !mod.curve || mod.curve === 1;
 }
 
 export function parseModSource(input: unknown): ModSource {

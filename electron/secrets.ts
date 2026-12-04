@@ -13,13 +13,22 @@ function filePath(): string {
   return join(app.getPath("userData"), "secrets.json");
 }
 
-function load(): SecretMap {
-  let raw: Record<string, string>;
+function readRaw(): Record<string, string> | null {
   try {
-    raw = JSON.parse(readFileSync(filePath(), "utf-8")) as Record<string, string>;
+    return JSON.parse(readFileSync(filePath(), "utf-8")) as Record<string, string>;
   } catch {
-    return {};
+    return null;
   }
+}
+
+function writeRaw(raw: Record<string, string>): void {
+  mkdirSync(app.getPath("userData"), { recursive: true });
+  writeFileSync(filePath(), JSON.stringify(raw, null, 2), { mode: 0o600 });
+}
+
+function load(): SecretMap {
+  const raw = readRaw();
+  if (!raw) return {};
   const out: SecretMap = {};
   for (const [k, v] of Object.entries(raw)) {
     if (typeof v !== "string") continue;
@@ -38,13 +47,12 @@ function load(): SecretMap {
 function save(map: SecretMap): void {
   const raw: Record<string, string> = {};
   for (const [k, v] of Object.entries(map)) {
-      if (!safeStorage.isEncryptionAvailable()) {
-        throw new Error("safeStorage unavailable: refusing to store secrets in plaintext");
-      }
-      raw[k] = `enc:${safeStorage.encryptString(v).toString("base64")}`;
+    if (!safeStorage.isEncryptionAvailable()) {
+      throw new Error("safeStorage unavailable: refusing to store secrets in plaintext");
+    }
+    raw[k] = `enc:${safeStorage.encryptString(v).toString("base64")}`;
   }
-  mkdirSync(app.getPath("userData"), { recursive: true });
-  writeFileSync(filePath(), JSON.stringify(raw, null, 2), { mode: 0o600 });
+  writeRaw(raw);
 }
 
 export function getSecret(key: string): string | undefined {
@@ -57,8 +65,13 @@ export function setSecret(key: string, value: string): void {
   save(map);
 }
 
+/**
+ * Remove one entry from the stored file without decrypting the others, so
+ * sign-out and "clear key" work even when the keychain is unavailable.
+ */
 export function deleteSecret(key: string): void {
-  const map = load();
-  delete map[key];
-  save(map);
+  const raw = readRaw();
+  if (!raw || !Object.hasOwn(raw, key)) return;
+  delete raw[key];
+  writeRaw(raw);
 }

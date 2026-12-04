@@ -3,6 +3,7 @@ import type Hydra from "hydra-synth";
 import { engine } from "../engine/engine";
 import { store } from "../stores/app";
 import { strudel } from "../engine/strudel";
+import { errorMessage } from "../../shared/errors";
 
 /**
  * Full-window Hydra canvas. Visual code from the store (user- or agent-written)
@@ -102,7 +103,7 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
       ro.observe(canvas);
       raf = requestAnimationFrame(tickAudio);
       evaluate(store.visuals());
-    })().catch((error) => props.onError((error as Error).message));
+    })().catch((error) => props.onError(errorMessage(error)));
   });
 
   function evaluate(code: string): void {
@@ -141,7 +142,7 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
       props.onError(null);
     } catch (err) {
       console.error("Hydra eval error:", err);
-      props.onError((err as Error).message);
+      props.onError(errorMessage(err));
     }
   }
 

@@ -1220,7 +1220,7 @@ export class AudioEngine {
     });
     await this.init();
     this.stop();
-this.mods.clear();
+    this.mods.clear();
     this.mods.macros.clear();
     [...this.tracks.keys()].forEach((id) => this.removeTrack(id, false));
     this.sections.clear();

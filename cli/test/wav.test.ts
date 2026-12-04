@@ -61,3 +61,31 @@ test("rejects bad input", () => {
   assert.throws(() => encodeWav([new Float32Array(2), new Float32Array(3)], 48000));
   assert.throws(() => decodeWav(new Uint8Array(20)), /RIFF/);
 });
+
+test("RF64: data size comes from ds64 and trailing chunks are not audio", () => {
+  const pcm = encodeWav([tone(1000, 8000)], 8000, 16);
+  const fmt = pcm.subarray(12, 36);
+  const data = pcm.subarray(44);
+  const ds64 = new Uint8Array(8 + 28);
+  const dv = new DataView(ds64.buffer);
+  ds64.set([0x64, 0x73, 0x36, 0x34]);
+  dv.setUint32(4, 28, true);
+  dv.setUint32(8 + 8, data.length, true);
+  const trailing = new Uint8Array([0x4c, 0x49, 0x53, 0x54, 4, 0, 0, 0, 1, 2, 3, 4]);
+  const out = new Uint8Array(12 + ds64.length + fmt.length + 8 + data.length + trailing.length);
+  const v = new DataView(out.buffer);
+  out.set([0x52, 0x46, 0x36, 0x34]);
+  v.setUint32(4, 0xffffffff, true);
+  out.set([0x57, 0x41, 0x56, 0x45], 8);
+  let o = 12;
+  out.set(ds64, o);
+  o += ds64.length;
+  out.set(fmt, o);
+  o += fmt.length;
+  out.set([0x64, 0x61, 0x74, 0x61], o);
+  v.setUint32(o + 4, 0xffffffff, true);
+  out.set(data, o + 8);
+  out.set(trailing, o + 8 + data.length);
+  const d = decodeWav(out);
+  assert.equal(d.channels[0].length, 1000);
+});

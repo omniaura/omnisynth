@@ -151,7 +151,9 @@ Reads WAV directly and anything else through `ffmpeg` (first audio stream;
 (dBFS), integrated loudness (LUFS, BS.1770-4), RMS, clipped fraction,
 leading/trailing silence, tempo, key, brightness (spectral centroid), bass
 share and energy per window (RMS, peak and 0–1 relative energy, plus a
-sparkline). Exits 1 when the file is silent.
+sparkline). Exits 1 when the file is silent. To bound memory, analyze decodes at
+most one hour (`OMNISYNTH_ANALYZE_MAX_SECONDS`) and about 1.5 GiB of float audio;
+longer input is analyzed from the start and the report sets `truncatedAtSec`.
 
 - **Tempo** (`bpm`, `bpmConfidence`, `bpmAlternative`): spectral-flux onsets,
   autocorrelation and a comb score over 1–4 beat periods with a tempo prior

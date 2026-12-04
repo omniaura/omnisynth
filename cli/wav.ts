@@ -69,6 +69,7 @@ export function decodeWav(bytes: Uint8Array): DecodedWav {
   let sampleRate = 0;
   let bitDepth = 0;
   let data: { start: number; length: number } | null = null;
+  let rf64DataSize: number | undefined;
   while (offset + 8 <= bytes.length) {
     const id = tag(offset);
     const size = view.getUint32(offset + 4, true);
@@ -79,8 +80,13 @@ export function decodeWav(bytes: Uint8Array): DecodedWav {
       sampleRate = view.getUint32(body + 4, true);
       bitDepth = view.getUint16(body + 14, true);
       if (format === 0xfffe && size >= 40) format = view.getUint16(body + 24, true);
+    } else if (id === "ds64" && size >= 16) {
+      // RF64: the 64-bit data size lives in ds64 (bytes 8..15 of its body).
+      rf64DataSize = view.getUint32(body + 8, true) + view.getUint32(body + 12, true) * 2 ** 32;
     } else if (id === "data") {
-      data = { start: body, length: size === 0xffffffff ? bytes.length - body : Math.min(size, bytes.length - body) };
+      const declared = size === 0xffffffff ? (rf64DataSize ?? bytes.length - body) : size;
+      data = { start: body, length: Math.min(declared, bytes.length - body) };
+      if (size === 0xffffffff) break;
     }
     offset = body + size + (size % 2);
   }

@@ -206,7 +206,11 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
       dropCachedEndpointKey();
       if (!retriedAfter401) {
         retriedAfter401 = true;
-        cred = await resolveRouterCredential();
+        const fresh = await resolveRouterCredential();
+        if (!fresh.endpoint) {
+          throw new Error(`Ditto Router endpoint key refresh failed: ${redact(fresh.warning ?? "refusing to send prompts with the account key", fresh.apiKey)}`);
+        }
+        cred = fresh;
         attempt--;
         continue;
       }

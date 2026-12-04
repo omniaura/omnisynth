@@ -1048,7 +1048,7 @@ export class AudioEngine {
     if (curArr[0] !== ts[0] || curArr[1] !== ts[1]) transport.timeSignature = ts;
     const bpm = section?.bpm ?? this.bpm;
     if (at !== undefined) {
-      transport.bpm.cancelScheduledValues(Tone.now());
+      transport.bpm.cancelScheduledValues(at);
       transport.bpm.setValueAtTime(bpm, at);
     } else if (Math.abs(transport.bpm.value - bpm) > 0.01) transport.bpm.rampTo(bpm, 0.05);
     else transport.bpm.cancelScheduledValues(Tone.now());

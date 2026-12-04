@@ -131,8 +131,19 @@ export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = 
   mkdirSync(join(ROOT, "release"), { recursive: true });
   const file = join(ROOT, "release", `${name}.tar.gz`);
   // Stable ordering and ownership so rebuilding the same commit gives the same contents.
+  const entries = [];
+  const collect = (dir, relative) => {
+    entries.push(relative);
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const child = `${relative}/${entry.name}`;
+      if (entry.isDirectory()) collect(join(dir, entry.name), child);
+      else entries.push(child);
+    }
+  };
+  collect(stage, name);
+  entries.sort();
   const owner = process.platform === "darwin" ? ["--uid", "0", "--gid", "0", "--uname", "root", "--gname", "wheel"] : ["--owner=0", "--group=0", "--numeric-owner", "--sort=name"];
-  execFileSync("tar", ["-czf", file, ...owner, "-C", dirname(stage), name], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+  execFileSync("tar", ["-czf", file, ...owner, ...(process.platform === "darwin" ? ["-n"] : ["--no-recursion"]), "-C", dirname(stage), ...entries], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
   rmSync(dirname(stage), { recursive: true, force: true });
   const sha256 = execFileSync("shasum", ["-a", "256", file], { encoding: "utf8" }).split(" ")[0];
   log(`tarball ${file}\nsha256 ${sha256}`);

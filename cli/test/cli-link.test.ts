@@ -31,7 +31,7 @@ test("links into the first writable directory and reports PATH membership", () =
   }
 });
 
-test("falls back to ~/.local/bin (created) when the system directory is not writable", () => {
+test("falls back to ~/.local/bin (created) when the system directory is not writable", { skip: process.getuid?.() === 0 }, () => {
   const s = scratch();
   try {
     chmodSync(s.sys, 0o555);

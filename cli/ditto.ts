@@ -192,6 +192,7 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
         signal: signal ?? AbortSignal.timeout(240_000),
       });
     } catch (error) {
+      if (signal?.aborted || (error as Error).name === "AbortError") throw error;
       lastError = new Error(`Ditto Router request failed: ${redact((error as Error).message, cred.apiKey)}`);
       continue;
     }

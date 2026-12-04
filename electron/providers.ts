@@ -203,8 +203,16 @@ export async function detectProviders(): Promise<ProviderInfo[]> {
 }
 
 export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider> {
-  const infos = await detectProviders();
-  const info = infos.find((p) => p.id === id);
+  const providers: Record<ProviderId, () => Promise<ProviderInfo>> = {
+    ditto: async () => dittoProvider(),
+    openrouter: async () => openrouterProvider(),
+    "claude-code": async () => claudeCodeProvider(),
+    codex: async () => codexProvider(),
+    opencode: async () => opencodeProvider(),
+    ollama: ollamaProvider,
+    custom: async () => customProvider(),
+  };
+  const info = await providers[id]();
   if (!info?.authenticated) throw new Error(`${info?.label ?? id} is not configured: ${info?.note ?? "no credentials"}`);
   const env = loginEnv();
   switch (id) {

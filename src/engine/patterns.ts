@@ -285,8 +285,9 @@ function vvel(v: number): number {
 export function normalizeNote(name: string): string {
   const map: Record<string, string> = { Db: "C#", "D#": "Eb", Gb: "F#", "G#": "Ab", "A#": "Bb", Cb: "B", "E#": "F", Fb: "E", "B#": "C" };
   const trimmed = name.trim();
-  // Models write keys as "eb" or "F#M"; canonicalize to "Eb"/"F#" casing before mapping.
-  const cased = trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
+  // Models write keys with mode suffixes, such as "F#M" or "Eb minor".
+  const base = trimmed.replace(/\s*(?:major|minor|maj|min|m)\s*$/i, "").trim();
+  const cased = base.charAt(0).toUpperCase() + base.slice(1).toLowerCase();
   return map[cased] ?? cased;
 }
 

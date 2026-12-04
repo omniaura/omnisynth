@@ -90,12 +90,14 @@ export class ModMatrix {
   start(): void {
     if (this.tick) return;
     this.tick = new Tone.Loop((time) => this.step(time), "32n").start(0);
+    for (const live of this.mods.values()) live.lfo?.start();
   }
 
   stop(): void {
     this.tick?.stop();
     this.tick?.dispose();
     this.tick = null;
+    for (const live of this.mods.values()) live.lfo?.stop();
   }
 
   setBands(bands: number[]): void {

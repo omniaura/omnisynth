@@ -18,7 +18,7 @@ export function prepareSource(destination, root = process.cwd()) {
   const copy = (from, to) => cpSync(from, to, { recursive: true, dereference: true,
     filter: (path) => {
       const base = path.split(/[\\/]/).at(-1);
-      return realpathSync(path) === resolve(path) && !excluded.has(base) && !base.startsWith(".env.");
+      try { return realpathSync(path) === resolve(path) && !excluded.has(base) && !base.startsWith(".env."); } catch { return false; }
     } });
   for (const entry of entries) if (existsSync(join(root, entry))) copy(join(root, entry), join(source, entry));
   cpSync(join(root, "LICENSE"), join(destination, "LICENSE"));
@@ -83,6 +83,6 @@ export function prepareSource(destination, root = process.cwd()) {
   return inventory;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname)) {
+if (process.argv[1] && resolve(process.argv[1]) === resolve(decodeURIComponent(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")))) {
   prepareSource(resolve(process.argv[2] ?? ".tmp/source-bundle"));
 }

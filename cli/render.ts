@@ -51,7 +51,10 @@ export function songLength(song: SongFile, fallbackBars = 8): { seconds: number;
   const bpm = song.bpm ?? 120;
   const meter = song.timeSignature ?? [4, 4];
   const byId = new Map((song.sections ?? []).map((s) => [s.id, s]));
-  const order = (song.arrangement ?? []).filter((id) => byId.has(id));
+  const arrangement = song.arrangement ?? [];
+  const unknown = arrangement.filter((id) => !byId.has(id));
+  if (unknown.length) throw new Error(`arrangement references unknown section(s): ${unknown.join(", ")}`);
+  const order = arrangement;
   if (!order.length) return { seconds: fallbackBars * secondsPerBar(bpm, meter), bars: fallbackBars, sections: [] };
   let t = 0;
   let bars = 0;
@@ -427,7 +430,10 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
     if (t?.pattern?.subdivision && !SUBDIVISIONS.has(t.pattern.subdivision)) errors.push(`${where}: subdivision must be 4n, 8n, 16n or 32n`);
   }
   const sectionIds = new Set<string>();
-  for (const [i, s] of (song.sections ?? []).entries()) {
+  const sections = Array.isArray(song.sections) ? song.sections : [];
+  if (song.sections != null && !Array.isArray(song.sections)) errors.push("sections must be an array");
+  const sectionIds = new Set<string>();
+  for (const [i, s] of sections.entries()) {
     const where = `sections[${i}]${s?.id ? ` (${s.id})` : ""}`;
     if (!s?.id) errors.push(`${where}: id is required`);
     else sectionIds.add(s.id);
@@ -438,8 +444,8 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
     for (const key of Object.keys(s?.trackPatterns ?? {})) if (!ids.has(key)) warnings.push(`${where}: trackPatterns has unknown track "${key}"`);
   }
   for (const id of song.arrangement ?? []) if (!sectionIds.has(id)) errors.push(`arrangement references unknown section "${id}"`);
-  if ((song.sections ?? []).length && !(song.arrangement ?? []).length) warnings.push("sections exist but arrangement is empty; only the main patterns play");
+  if (sections.length && !(song.arrangement ?? []).length) warnings.push("sections exist but arrangement is empty; only the main patterns play");
   const length = errors.length ? { seconds: 0, bars: 0, sections: [] } : songLength(song);
-  const meters = [...new Set([song.timeSignature, ...(song.sections ?? []).map((s) => s.timeSignature)].filter(Boolean).map((t) => `${t![0]}/${t![1]}`))];
-  return { ok: errors.length === 0, errors, warnings, lengthSec: round(length.seconds, 3), bars: length.bars, tracks: song.tracks?.length ?? 0, sections: song.sections?.length ?? 0, meters };
+  const meters = [...new Set([song.timeSignature, ...sections.map((s) => s.timeSignature)].filter(Boolean).map((t) => `${t![0]}/${t![1]}`))];
+  return { ok: errors.length === 0, errors, warnings, lengthSec: round(length.seconds, 3), bars: length.bars, tracks: song.tracks?.length ?? 0, sections: sections.length, meters };
 }

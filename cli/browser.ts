@@ -39,7 +39,7 @@ function newestMtime(path: string): number {
 
 let building: Promise<void> | null = null;
 export function ensureRenderPage(log: (m: string) => void = () => {}): Promise<void> {
-  return (building ??= (async () => {
+  const attempt = (building ??= (async () => {
     const built = join(PAGE_OUT, "index.html");
     // Installed builds (app bundle, Homebrew) ship the page prebuilt and no sources.
     if (existsSync(built) && !existsSync(PAGE_SRC)) return;
@@ -51,7 +51,10 @@ export function ensureRenderPage(log: (m: string) => void = () => {}): Promise<v
     const { build } = await import("vite");
     await build({ configFile: join(ROOT, "vite.cli-render.config.ts"), root: PAGE_SRC, logLevel: "error" });
   })());
-}
+  return attempt.catch((error) => {
+    building = null;
+    throw error;
+  });
 
 const MIME: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".json": "application/json", ".wasm": "application/wasm" };
 

@@ -30,9 +30,13 @@ export async function refreshProviders(): Promise<void> {
       store.updateSettings({ orchestrateProvider: preferred.id, perceiveProvider: preferred.id, orchestrateModel: "", perceiveModel: "" });
     }
   } else if (!valid(s.orchestrateProvider) || !valid(s.perceiveProvider)) {
+    const keepOrchestrate = valid(s.orchestrateProvider);
+    const keepPerceive = valid(s.perceiveProvider);
     store.updateSettings({
-      orchestrateProvider: valid(s.orchestrateProvider) ? s.orchestrateProvider : preferred.id,
-      perceiveProvider: valid(s.perceiveProvider) ? s.perceiveProvider : preferred.id,
+      orchestrateProvider: keepOrchestrate ? s.orchestrateProvider : preferred.id,
+      perceiveProvider: keepPerceive ? s.perceiveProvider : preferred.id,
+      orchestrateModel: keepOrchestrate ? s.orchestrateModel : "",
+      perceiveModel: keepPerceive ? s.perceiveModel : "",
     });
   }
 }

@@ -165,11 +165,17 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
   while (Date.now() < deadline) {
     await sleep(wait);
     wait = interval;
-    const result = await api<DeviceTokenResponse>("/api/v2/mcp/device-token", {
-      method: "POST",
-      auth: false,
-      body: { device_code: code.device_code, grant_type: "urn:ietf:params:oauth:grant-type:device_code" },
-    });
+      let result: DeviceTokenResponse;
+      try {
+        result = await api<DeviceTokenResponse>("/api/v2/mcp/device-token", {
+          method: "POST",
+          auth: false,
+          body: { device_code: code.device_code, grant_type: "urn:ietf:params:oauth:grant-type:device_code" },
+        });
+      } catch (error) {
+        if (error instanceof TypeError || (error instanceof Error && /failed: HTTP 5\d\d\b/.test(error.message))) continue;
+        throw error;
+      }
     switch (result.status) {
       case "ok":
         if (!result.accessToken) throw new Error("login succeeded but no key was returned");

@@ -53,8 +53,10 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
       signal: controller.signal,
     });
     if (!res.ok) throw new Error(`${req.provider}: HTTP ${res.status} ${await res.text()}`);
-    const data = (await res.json()) as { choices: Array<{ message: ChatResponse["message"]; finish_reason?: string }> };
-    return { message: data.choices[0].message, finish_reason: data.choices[0].finish_reason };
+    const data = (await res.json()) as { choices?: Array<{ message: ChatResponse["message"]; finish_reason?: string }> };
+    const choice = data.choices?.[0];
+    if (!choice?.message) throw new Error(`${req.provider} returned no choices`);
+    return { message: choice.message, finish_reason: choice.finish_reason };
   } catch (err) {
     if (typeof err === "object" && err !== null && "name" in err && err.name === "AbortError") {
       throw new Error("cancelled");

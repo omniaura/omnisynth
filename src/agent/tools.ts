@@ -436,9 +436,11 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     case "remove_track":
       engine.removeTrack(String(args.id));
       return `Track "${args.id}" removed.`;
-    case "mute_track":
-      engine.setMute(String(args.id), Boolean(args.muted));
-      return `Track "${args.id}" ${args.muted ? "muted" : "unmuted"}.`;
+      case "mute_track": {
+        if (typeof args.muted !== "boolean") return "Error: muted must be true or false";
+        engine.setMute(String(args.id), args.muted);
+        return `Track "${args.id}" ${args.muted ? "muted" : "unmuted"}.`;
+      }
 
     case "create_patch": {
       const id = String(args.id ?? args.name);

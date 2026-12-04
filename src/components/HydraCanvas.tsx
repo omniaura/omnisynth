@@ -38,6 +38,7 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
       const bands = strudel.status().bands;
       bands.forEach((band, i) => { audio.fft[i] = audio.fft[i] * 0.6 + band * 0.4; });
       audio.level = strudel.status().rms;
+      engine.setAudioBands(audio.fft);
       raf = requestAnimationFrame(tickAudio);
       return;
     }

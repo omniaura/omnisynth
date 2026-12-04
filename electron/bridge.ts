@@ -255,7 +255,8 @@ export class Bridge {
           return reply({ content: [{ type: "text", text }], isError: !r.ok });
         }
         const r = await this.callRenderer({ kind: "tool", name, args }, 60_000);
-        return reply({ content: [{ type: "text", text: r.ok ? String(r.result) : `Error: ${r.error}` }], isError: !r.ok });
+        const text = r.ok ? (typeof r.result === "string" ? r.result : JSON.stringify(r.result) ?? String(r.result)) : `Error: ${r.error}`;
+        return reply({ content: [{ type: "text", text }], isError: !r.ok });
       }
       default:
         return error(-32601, `method not found: ${rpc.method}`);

@@ -107,7 +107,7 @@ export function lsystem(key: string, scale: string, axiom = "0 2 4 .", rules: Re
   let s = axiom.trim().split(/\s+/);
   for (let d = 0; d < depth; d++) s = s.flatMap((sym) => (rules[sym] ? rules[sym].trim().replace(/([+-])(?=\d)/g, "$1 ").split(/\s+/) : [sym]));
   const notes = scaleNotes(key, scale, octave - 1, octave + 2);
-  const degrees = 7;
+  const degrees = Math.floor(notes.length / 4);
   let oct = 1; // index offset into the 4-octave table (start at `octave`)
   const out: Step[] = [];
   for (const sym of s) {

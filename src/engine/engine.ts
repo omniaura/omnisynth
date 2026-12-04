@@ -516,7 +516,10 @@ export class AudioEngine {
       return { path, get: () => this.bpm, set: (v, r) => this.setBPM(v, r ?? 0.05), min: 40, max: 300, unit: "bpm" };
     }
     if (parts[0] === "master") {
-      if (parts[1] === "volume") return this.signalHandle(path, this.master.gain as unknown as Tone.Signal<"number">, 0, 1.5);
+      if (parts[1] === "volume") {
+        if (!this.master) return null;
+        return this.signalHandle(path, this.master.gain as unknown as Tone.Signal<"number">, 0, 1.5);
+      }
       if (parts[1] === "fx") {
         const node = this.masterFx[Number(parts[2])];
         if (!node) return null;
@@ -897,12 +900,12 @@ export class AudioEngine {
       return this.trackState(rebuilt);
     }
     track.config = config;
-    track.current = config.pattern;
     if (updates.notes) {
       track.seed = updates.notes.map((s) => ({ ...s }));
       const section = this.getCurrentSection();
       if (section) section.trackPatterns[id] = updates.notes;
     }
+    this.applySectionPatterns();
     if (updates.volume !== undefined) track.channel.volume.rampTo(updates.volume, 0.05);
     if (updates.pan !== undefined) track.panner.pan.rampTo(updates.pan, 0.05);
     this.emitChange();
@@ -1217,7 +1220,8 @@ export class AudioEngine {
     });
     await this.init();
     this.stop();
-    this.mods.clear();
+this.mods.clear();
+    this.mods.macros.clear();
     [...this.tracks.keys()].forEach((id) => this.removeTrack(id, false));
     this.sections.clear();
     this.arrangement = [];

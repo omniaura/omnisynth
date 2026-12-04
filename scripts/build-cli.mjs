@@ -12,6 +12,7 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -156,7 +157,7 @@ export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = 
   const owner = process.platform === "darwin" ? ["--uid", "0", "--gid", "0", "--uname", "root", "--gname", "wheel"] : ["--owner=0", "--group=0", "--numeric-owner", "--sort=name"];
   execFileSync("tar", ["-czf", file, ...owner, ...(process.platform === "darwin" ? ["-n"] : ["--no-recursion"]), "-C", dirname(stage), ...entries], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
   rmSync(dirname(stage), { recursive: true, force: true });
-  const sha256 = execFileSync("shasum", ["-a", "256", file], { encoding: "utf8" }).split(" ")[0];
+  const sha256 = createHash("sha256").update(readFileSync(file)).digest("hex");
   log(`tarball ${file}\nsha256 ${sha256}`);
   return { out, version: pkg.version, tarball: file, sha256 };
 }

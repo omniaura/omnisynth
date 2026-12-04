@@ -37,8 +37,9 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   const ses: Session = session.fromPartition(`omnisynth-cli-render-${process.pid}-${new URL(origin).port}`);
   const handler = async (request: Request): Promise<Response> => {
     const url = request.url;
-    if (url.startsWith(origin)) return net.fetch(request, { bypassCustomProtocolHandlers: true });
-    if (request.method !== "GET") return new Response(null, { status: 405 });
+    if (new URL(url).origin === origin) return net.fetch(request, { bypassCustomProtocolHandlers: true });
+    // Same as the Playwright host (route.abort): a network error, not an HTTP response.
+    if (request.method !== "GET") return Response.error();
     try {
       const entry = await cachedFetch(url, Boolean(opts.offline), stats);
       return new Response(new Uint8Array(entry.body), { status: entry.status, headers: { "Content-Type": entry.contentType, "Access-Control-Allow-Origin": "*" } });

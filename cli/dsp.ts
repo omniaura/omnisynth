@@ -165,10 +165,12 @@ export function limit(channels: Float32Array[], sampleRate: number, ceilingDb = 
   }
   let acc = 0;
   let maxReduction = 0;
+  const applied = new Float32Array(frames);
   for (let i = 0; i < frames; i++) {
     acc += env[i];
     if (i > look) acc -= env[i - look - 1];
     const gain = acc / Math.min(i + 1, look + 1);
+    applied[i] = gain;
     maxReduction = Math.max(maxReduction, -toDb(gain));
     if (envelope) envelope[i] *= gain;
     for (const c of channels) c[i] *= gain;
@@ -179,6 +181,7 @@ export function limit(channels: Float32Array[], sampleRate: number, ceilingDb = 
     for (const c of channels) peak = Math.max(peak, Math.abs(c[i]));
     if (peak > ceiling) {
       const correction = (ceiling / peak) * (1 - 1e-7);
+      maxReduction = Math.max(maxReduction, -toDb(applied[i] * correction));
       if (envelope) envelope[i] *= correction;
       for (const c of channels) c[i] *= correction;
     }
@@ -214,7 +217,8 @@ export function normalizeLoudness(channels: Float32Array[], sampleRate: number, 
   let current = round(inputLufs, 2);
   for (let pass = 0; pass < 3; pass++) {
     const step = round(targetLufs - current, 2);
-    if (step === 0) break;
+    // A pass that pushed the signal under the absolute gate measures -Infinity: stop, never apply an infinite gain.
+    if (step === 0 || !Number.isFinite(step)) break;
     applyGain(channels, Math.pow(10, step / 20));
     if (envelope) applyGain([envelope], Math.pow(10, step / 20));
     gainDb += step;

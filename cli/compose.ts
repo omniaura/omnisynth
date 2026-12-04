@@ -168,7 +168,7 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
     let lastErrors = 0;
     for (let turn = 0; turn < maxTurns && !final; turn++) {
       report.turns = turn + 1;
-      const res = await chat(cred, { model, messages, tools, max_tokens: 16000 });
+      const res = await chat(cred, { model, messages, tools, max_tokens: 16000 }, undefined, opts.log);
       report.usage.promptTokens += res.usage?.prompt_tokens ?? 0;
       report.usage.completionTokens += res.usage?.completion_tokens ?? 0;
       report.usage.costUsd += res.usage?.cost ?? 0;
@@ -232,6 +232,8 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
           content = `Error: ${(error as Error).message}`;
         }
         messages.push({ role: "tool", tool_call_id: call.id, content });
+        // An accepted submit ends the batch: nothing later may replace or follow it.
+        if (final) break;
       }
     }
     if (!final) {
@@ -252,14 +254,21 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
     report.out = opts.out;
     report.ok = true;
     if (opts.render) {
-      const code = readFileSync(opts.out, "utf8");
-      const input = isStrudel ? { kind: "strudel" as const, code, source: opts.out } : { kind: "tone" as const, song: JSON.parse(code) as SongFile, source: opts.out };
-      const rendered = await renderInput(input, { out: opts.render, seconds: opts.seconds, seed: opts.seed, host, samples: banksFor(code), normalize: opts.normalize ?? -14, fadeOut: Math.min(4, opts.seconds / 10) });
-      report.render = rendered;
-      if (rendered.ok) report.analyze = analyzeFile(opts.render, 2);
-      else {
+      try {
+        const code = readFileSync(opts.out, "utf8");
+        const input = isStrudel ? { kind: "strudel" as const, code, source: opts.out } : { kind: "tone" as const, song: JSON.parse(code) as SongFile, source: opts.out };
+        const rendered = await renderInput(input, { out: opts.render, seconds: opts.seconds, seed: opts.seed, host, samples: banksFor(code), normalize: opts.normalize ?? -14, fadeOut: Math.min(4, opts.seconds / 10) });
+        report.render = rendered;
+        if (rendered.ok) report.analyze = analyzeFile(opts.render, 2);
+        else {
+          report.ok = false;
+          report.error = `render failed: ${rendered.error}`;
+        }
+      } catch (error) {
+        // The composed file is already written; return the report with the failure instead of throwing.
+        report.render = { ok: false, error: (error as Error).message };
         report.ok = false;
-        report.error = `render failed: ${rendered.error}`;
+        report.error = `render failed: ${(error as Error).message}`;
       }
     }
     if (opts.remember && report.ok) {

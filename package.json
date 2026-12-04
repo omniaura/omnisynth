@@ -1,5 +1,6 @@
 {
   "name": "omnisynth",
+  "private": true,
   "productName": "OmniSynth",
   "version": "0.2.0",
   "description": "LLM-native DAW for electronic music: multimodal prompts in, synthesis out.",

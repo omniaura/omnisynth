@@ -16,7 +16,7 @@ import { inElectronMain, installPlaywrightChromium, openRenderHost, playwrightCh
 import { doctorReport, formatDoctor } from "./doctor.ts";
 import { compose } from "./compose.ts";
 import { saveMemory } from "./ditto.ts";
-import { checkStrudel, loadInput, renderInput, songLength, validateSong } from "./render.ts";
+import { checkStrudel, loadInput, renderInput, songLength, validateSong, withSongMeter, withSongTempo } from "./render.ts";
 import { BANK_PRESETS, cacheDir, resolveBanks } from "./samples.ts";
 import type { BitDepth } from "./wav.ts";
 
@@ -226,9 +226,10 @@ async function run(argv: string[]): Promise<number> {
       const outPath = str(flags, "out");
       if (!outPath) throw new ArgError("--out is required");
       if (num(flags, "seconds") !== undefined && num(flags, "cycles") !== undefined) throw new ArgError("use --seconds or --cycles, not both");
+      if (num(flags, "start") !== undefined && num(flags, "from-cycle") !== undefined) throw new ArgError("use --start or --from-cycle, not both");
       const bitDepth = (num(flags, "bit-depth") ?? 16) as BitDepth;
       if (![16, 24, 32].includes(bitDepth)) throw new ArgError("--bit-depth must be 16, 24 or 32");
-      for (const k of ["start", "from-cycle"]) if (num(flags, k) !== undefined && !(num(flags, k)! >= 0)) throw new ArgError(`--${k} must be >= 0`);
+      for (const k of ["start", "from-cycle", "fade-in", "fade-out", "tail"]) if (num(flags, k) !== undefined && !(num(flags, k)! >= 0)) throw new ArgError(`--${k} must be >= 0`);
       if (num(flags, "max-polyphony") !== undefined && !(Number.isInteger(num(flags, "max-polyphony")) && num(flags, "max-polyphony")! > 0)) throw new ArgError("--max-polyphony must be a positive integer");
       for (const k of ["seconds", "cycles", "bpm", "cps", "timeout"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
       const input = loadInput(file, engineFlag(str(flags, "engine")));
@@ -284,8 +285,12 @@ async function run(argv: string[]): Promise<number> {
         const host = await openRenderHost({ seed, offline: true, log });
         try {
           const instruments = ((await host.page.evaluate(() => window.omnisynthRender.toneInstruments())) as { all: string[] }).all;
-          const v = validateSong(input.song, instruments);
-          const payload = { ...v, engine: "tone", input: file, timeline: v.ok ? songLength(input.song).sections : [] };
+          // Same overrides as `render` for Tone songs (--bpm scales section tempos, --meter sets the song meter).
+          let song = input.song;
+          if (num(flags, "bpm") !== undefined) song = withSongTempo(song, num(flags, "bpm")!);
+          if (meter) song = withSongMeter(song, meter);
+          const v = validateSong(song, instruments);
+          const payload = { ...v, engine: "tone", input: file, timeline: v.ok ? songLength(song).sections : [] };
           if (!v.ok) throw new Fail(`check failed: ${v.errors[0]}`, payload);
           out(json, payload, () => [`ok: ${basename(file)} · Tone song · ${v.tracks} tracks · ${v.sections} sections · ${v.bars} bars · ${v.lengthSec}s · meters ${v.meters.join(", ")}`, ...payload.timeline.map((s) => `  ${String(s.start).padStart(8)}s  ${s.id.padEnd(12)} ${s.bars} bars of ${s.meter.join("/")} at ${s.bpm} bpm`), ...v.warnings.map((w) => `  warning: ${w}`)].join("\n"));
         } finally {
@@ -324,6 +329,7 @@ async function run(argv: string[]): Promise<number> {
       if (![16, 24, 32].includes(bitDepth)) throw new ArgError("--bit-depth must be 16, 24 or 32");
       const target = num(flags, "lufs") ?? -14;
       // Never write a prefix: refuse input longer than fits in memory instead of truncating it.
+      for (const k of ["fade-in", "fade-out"]) if (num(flags, k) !== undefined && !(num(flags, k)! >= 0)) throw new ArgError(`--${k} must be >= 0`);
       const audio = decodeAudioFile(file, { mode: "normalize" });
       applyFades(audio.channels, audio.sampleRate, num(flags, "fade-in") ?? 0, num(flags, "fade-out") ?? 0);
       const report = normalizeLoudness(audio.channels, audio.sampleRate, target, num(flags, "ceiling") ?? -1);

@@ -20,6 +20,12 @@ test("cask gets the version and checksum and links the bundled launcher", () => 
   assert.match(text, /binary "#\{appdir\}\/OmniSynth\.app\/Contents\/Resources\/bin\/omnisynth"/);
 });
 
+test("accepts prerelease versions and refuses URLs that could escape the Ruby string", () => {
+  assert.match(renderHomebrew("formula", { version: "1.2.3-rc.1", sha256: sha }), /omnisynth-cli-1\.2\.3-rc\.1\.tar\.gz"$/m);
+  assert.throws(() => renderHomebrew("formula", { version: "1.2.3", sha256: sha, url: "https://x/#{system(1)}" }), /unsafe formula url/);
+  assert.throws(() => renderHomebrew("formula", { version: "1.2.3", sha256: sha, url: 'https://x/a".tar.gz' }), /unsafe formula url/);
+});
+
 test("rejects malformed input", () => {
   assert.throws(() => renderHomebrew("formula", { version: "v1.2", sha256: sha }), /invalid version/);
   assert.throws(() => renderHomebrew("formula", { version: "1.2.3", sha256: "abc" }), /sha256/);

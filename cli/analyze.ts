@@ -79,7 +79,10 @@ export function analyzePcm(channels: Float32Array[], sampleRate: number, opts: {
   let clipped = 0;
   for (const c of channels) for (let i = 0; i < c.length; i++) if (Math.abs(c[i]) >= clipLevel) clipped++;
   const threshold = Math.pow(10, -60 / 20);
-  const loudAt = (i: number) => channels.some((c) => Math.abs(c[i]) > threshold);
+  const loudAt = (i: number) => {
+    for (const c of channels) if (Math.abs(c[i]) > threshold) return true;
+    return false;
+  };
   let lead = 0;
   while (lead < frames && !loudAt(lead)) lead++;
   let trail = 0;

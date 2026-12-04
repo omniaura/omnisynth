@@ -149,7 +149,8 @@ export async function checkStrudel(code: string, opts: CheckOptions = {}): Promi
   const host = opts.host ?? (await openRenderHost({ seed: opts.seed, offline: opts.offline, log: opts.log }));
   try {
     const banks = resolveBanks([...(opts.samples ?? []), ...directiveBanks(code)]);
-    const report = (await host.page.evaluate((o) => window.omnisynthRender.check(o), { code, cps: opts.cps, cycles: opts.cycles ?? 8, banks, seed: opts.seed ?? 0, chords: chordSymbols(code) })) as CheckReport;
+    // Model- or user-supplied code can loop forever; the watchdog bounds the check like a render.
+    const report = (await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.check(o), { code, cps: opts.cps, cycles: opts.cycles ?? 8, banks, seed: opts.seed ?? 0, chords: chordSymbols(code) }) as Promise<CheckReport>, { out: "", timeoutMs: 120_000 }, "check", host)) as CheckReport;
     const meter = opts.meter ?? report.meter ?? directiveMeter(code);
     if (meter && report.cps) {
       report.meter = meter;
@@ -330,6 +331,8 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       const r = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "main", ...request }) as Promise<StrudelResult>, opts, "render", host);
       if (!r.ok) return { ok: false, error: r.error, engine: "strudel", input: input.source, seed, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
       const mix = await fetchChannels(host.page, "main", r.frames);
+      // Free the page-side PCM now: a shared host keeps the page for later checks.
+      await host.page.evaluate((i) => window.omnisynthRender.release(i), "main");
       const finished = finish(mix, sampleRate, opts.out, opts);
       const output = finished.report;
       const logs = [...r.logs];
@@ -343,6 +346,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
           const s = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "stem", ...request, orbit }) as Promise<StrudelResult>, opts, `stem ${orbit}`, host);
           if (!s.ok) throw new Error(`stem for orbit ${orbit} failed: ${s.error}`);
           const channels = await fetchChannels(host.page, "stem", s.frames);
+          await host.page.evaluate((i) => window.omnisynthRender.release(i), "stem");
           stems.push({ ...finish(channels, sampleRate, stemPath(opts.out, orbit), opts, master).report, orbit, events: s.events });
           logs.push(...s.logs.filter((l) => !logs.includes(l)));
         }
@@ -388,11 +392,11 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
     );
     if (!r.ok) return { ok: false, error: r.error, engine: "tone", input: input.source, seed, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
     let mix = await fetchChannels(host.page, "tone", r.frames);
+    await host.page.evaluate(() => window.omnisynthRender.release("tone"));
     // The Tone engine cannot seek, so a range renders from the top and is trimmed.
     const skip = Math.round(start * sampleRate);
     if (skip) mix = mix.map((c) => c.slice(skip));
     const output = finish(mix, sampleRate, opts.out, opts).report;
-    await host.page.evaluate(() => window.omnisynthRender.release("tone"));
     return { ok: true, engine: "tone", input: input.source, seed, bpm: song.bpm, ...(start ? { start } : {}), sections: length.sections, output, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
   } finally {
     if (!opts.host) await host.close();
@@ -416,7 +420,11 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
   const warnings: string[] = [];
   if (typeof song !== "object" || !song) return { ok: false, errors: ["song is not an object"], warnings, lengthSec: 0, bars: 0, tracks: 0, sections: 0, meters: [] };
   if (song.customPatches != null && !Array.isArray(song.customPatches)) errors.push("customPatches must be an array");
-  const known = new Set([...instruments, ...(Array.isArray(song.customPatches) ? song.customPatches : []).map((p) => p.id)]);
+  const patches = (Array.isArray(song.customPatches) ? song.customPatches : []) as unknown[];
+  patches.forEach((p, i) => {
+    if (!p || typeof p !== "object") errors.push(`customPatches[${i}]: patch must be an object`);
+  });
+  const known = new Set([...instruments, ...patches.flatMap((p) => (p && typeof p === "object" && typeof (p as { id?: unknown }).id === "string" ? [(p as { id: string }).id] : []))]);
   if (typeof song.bpm !== "number" || song.bpm < 40 || song.bpm > 300) errors.push(`bpm must be 40..300, got ${song.bpm}`);
   const m = meterError(song.timeSignature, "song");
   if (m) errors.push(m);

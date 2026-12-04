@@ -241,7 +241,8 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     await context.addInitScript({ content: initScript(opts.seed ?? 0) });
     await context.route("**/*", async (route) => {
       const url = route.request().url();
-      if (url.startsWith(origin) || url.startsWith("data:") || url.startsWith("blob:")) return route.continue();
+      // Compare parsed origins: a prefix match would let http://127.0.0.1:PORT@other.host/ through.
+      if (url.startsWith("data:") || url.startsWith("blob:") || URL.parse(url)?.origin === origin) return route.continue();
       if (!/^https?:/.test(url) || route.request().method() !== "GET") return route.abort();
       try {
         const entry = await cachedFetch(url, Boolean(opts.offline), stats);

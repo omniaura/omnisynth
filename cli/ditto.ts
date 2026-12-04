@@ -92,10 +92,15 @@ async function ensureEndpointKey(accountKey: string, log: (m: string) => void): 
   if (!minted.key) throw new Error("endpoint key creation returned no key");
   const entry: CachedEndpointKey = { endpointId: endpoint.id, slug: endpoint.slug, key: minted.key, accountFingerprint: fp };
   const path = endpointCachePath();
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify(entry, null, 2), { mode: 0o600 });
-  chmodSync(path, 0o600);
-  log(`minted an OmniSynth CLI key on ${endpoint.slug}`);
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(entry, null, 2), { mode: 0o600 });
+    chmodSync(path, 0o600);
+    log(`minted an OmniSynth CLI key on ${endpoint.slug}`);
+  } catch (error) {
+    // Still use the key just minted rather than discarding it for the account key.
+    log(`minted an OmniSynth CLI key on ${endpoint.slug} but could not cache it (${(error as Error).message}); the next run will mint another`);
+  }
   return entry;
 }
 
@@ -180,7 +185,7 @@ export function redact(text: string, key?: string): string {
   return out.replace(/\b(ditto|sk|or)[-_][A-Za-z0-9_-]{12,}\b/g, "[redacted]");
 }
 
-export async function chat(cred: RouterCredential, body: { model: string; messages: ChatMessage[]; tools?: ToolDefinition[]; temperature?: number; max_tokens?: number }, signal?: AbortSignal): Promise<ChatResult> {
+export async function chat(cred: RouterCredential, body: { model: string; messages: ChatMessage[]; tools?: ToolDefinition[]; temperature?: number; max_tokens?: number }, signal?: AbortSignal, log: (m: string) => void = () => {}): Promise<ChatResult> {
   let lastError: Error | undefined;
   let credentialRetried = false;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -208,7 +213,7 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
       dropCachedEndpointKey();
       if (!credentialRetried && attempt < 2) {
         credentialRetried = true;
-        cred = await resolveRouterCredential();
+        cred = await resolveRouterCredential(log);
         continue;
       }
     }

@@ -24,6 +24,8 @@ concurrency:
 
 jobs:
   plan:
+    # A manual dispatch from another ref must never publish that ref as a release.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:

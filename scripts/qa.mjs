@@ -86,16 +86,20 @@ async function generate() {
   await t("prompt").fill(prompt);
   await t("generate").click();
   const started = Date.now();
+  let sawBusy = false;
   // Wait until the run finishes (Generate button returns) or 6 minutes pass.
   while (Date.now() - started < 360000) {
     await page.waitForTimeout(2000);
     const busy = await page.locator('[data-testid="cancel"]').count();
+    if (busy) sawBusy = true;
     const log = await page.locator('[data-testid="conversation"] .chat-message, [data-testid="conversation"] .chat-activity').allInnerTexts();
     const last = log[log.length - 1];
     if (last) process.stdout.write(`\r${String(log.length).padStart(3)} ${last.slice(0, 110).padEnd(110)}`);
     if (!busy) break;
   }
   console.log();
+  // A run that never showed Cancel never started; do not report it as a finished generation.
+  if (!sawBusy) throw new Error("generation never started (no Cancel button appeared); see the conversation log");
   const log = await page.locator('[data-testid="conversation"] .chat-message, [data-testid="conversation"] .chat-activity').allInnerTexts();
   console.log("--- run log ---");
   for (const l of log) console.log(l);

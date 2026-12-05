@@ -4,32 +4,98 @@
 
 # OmniSynth
 
-Live coding audio-visual studio: [Strudel](https://strudel.cc/) for sound, [Hydra](https://hydra.ojack.xyz/) for visuals. Built with SolidJS + Vite.
+An LLM-native DAW for electronic music. Give it a multisensory prompt — words,
+reference images, a song, your notes — and a producer agent builds a playable,
+editable track out of synthesizers, step sequencers, effects and audio-reactive
+visuals. Made for the Aphex Twin / Autechre / Four Tet lineage and anyone making
+EDM.
+
+Built with Electron + SolidJS + Tone.js + Strudel + Hydra. Inference runs through
+[Ditto Router](https://router.heyditto.ai) (sign in with your Ditto account),
+OpenRouter (for [Jev](https://openrouter.ai/typesafe/jev-router)), Ollama, or
+whatever coding agent on your machine already has a gateway configured.
 
 Logo assets and source: [branding](assets/branding/README.md).
-
-## Status
-
-This default branch contains the original Tauri prototype. The full Electron
-application, including Tone.js, Hydra, Strudel and Producer chat, is being
-prepared in [the release pull request](https://github.com/omniaura/omnisynth/pull/13).
-The separate [Bevy experiment](bevy-slice/) explores a smaller native slice.
 
 ## License
 
 OmniSynth application source is licensed under [GNU AGPL version 3 only](LICENSE).
-Third-party projects retain their own licenses, including Strudel and Hydra;
-this repository's license does not replace their upstream terms.
+Third-party projects retain their own licenses, including Strudel, Hydra and
+Tone.js; this repository's license does not replace their upstream terms. See
+[licensing and source delivery](docs/LICENSING.md) for upstream attribution.
 The independent Bevy experiment remains [MIT licensed](bevy-slice/LICENSE).
 Earlier revisions retain the licenses granted with those revisions.
 
-Public source availability does not mean a signed desktop release is ready.
-Binary packaging, signing, notarization and release verification are tracked
-separately in the release pull request.
+## How it works
+
+1. **Perceive** — a cheap multimodal model turns the prompt and attachments
+   into a creative brief: mood, tempo, key, energy curve, sound palette, visual
+   palette. Attached audio is also analyzed locally (BPM, key, energy curve).
+2. **Orchestrate** — a tool-calling producer agent builds the song: designs
+   patches, adds tracks, writes sections and the arrangement, sets visuals,
+   hits play.
+3. **Edit** — everything it made is a normal DAW object you can tweak: steps,
+   instruments, faders, sections. Prompt again to iterate.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Command line
+
+`omnisynth` renders Strudel code and OmniSynth songs to WAV headlessly, checks
+and analyzes them, lists every callable sound, composes tracks with the
+Producer on Ditto Router credits (with your Ditto memories as taste), and
+drives the running app through its bridge. The desktop app ships it (menu:
+*Install 'omnisynth' Command in PATH…*), or install just the CLI:
+
+```sh
+brew install omniaura/tap/omnisynth
+omnisynth doctor
+omnisynth render cli/examples/fusion-7-8.strudel --out fusion.wav --cycles 16 --normalize -14
+omnisynth compose "dusty boom bap, 86 bpm" --out beat.strudel --render beat.wav --taste
+```
+
+From a checkout, `bun cli/omnisynth.mjs …` runs the same commands.
+
+Full agent-facing reference and a Strudel cookbook: [docs/CLI.md](docs/CLI.md).
+
+## Works with Ditto Desktop
+
+Install [Ditto Desktop](https://github.com/ditto-assistant/ditto-desktop) and
+its agents get `omnisynth_*` tools whenever OmniSynth is open: ask for music in
+any chat and hear it here. Both apps share one Sign in with Ditto, and runs are
+budgeted against your Ditto Router credits. OmniSynth also exposes an MCP
+server any client can mount. See [docs/DITTO_DESKTOP.md](docs/DITTO_DESKTOP.md).
 
 ## Development
 
 ```sh
 bun install
-bun run dev
+bun run dev          # Vite + Electron
+bun run typecheck
+bun run dist:unsigned # internal Apple silicon DMG + ZIP, no signing credentials
+bun run dist          # requires Developer ID signing + notarization credentials
 ```
+
+QA against a running app: `OMNISYNTH_QA_PORT=9333 bun run dev` then
+`node scripts/qa.mjs smoke|generate|attach|edit`.
+
+Signed releases, private candidate QA, owner credential setup and coexistence
+with Ditto are documented in [docs/MACOS_RELEASE.md](docs/MACOS_RELEASE.md).
+The release workflow creates private artifacts or a draft only; public
+publication and updater activation remain separate owner decisions.
+
+## Tracking
+
+Work is tracked in Jira project **SYNTH**: https://omniaura-team.atlassian.net/jira/software/projects/SYNTH/boards/37
+
+Epics: Electron shell (SYNTH-4), DAW engine (SYNTH-5), multimodal pipeline
+(SYNTH-6), inference providers (SYNTH-7), visuals (SYNTH-8), packaging/QA
+(SYNTH-9). Jev on Ditto Router is tracked as SYNTH-24.
+
+## Lineage
+
+OmniSynth started in 2019 as a SuperCollider sound engine with a Kivy GUI and
+hardware controllers ([omnisynth-dev](https://github.com/omniaura/omnisynth-dev),
+[omnisynth-dsp](https://github.com/omniaura/omnisynth-dsp)). The engine and
+agent tool surface here are ported from
+[MIDI Gen](https://github.com/omarzanji/midi-gen).

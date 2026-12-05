@@ -1,0 +1,24 @@
+#!/bin/sh
+# omnisynth: the command-line tool bundled in OmniSynth.app
+# (Contents/Resources/bin/omnisynth). Runs the precompiled CLI with the app's
+# own Electron and renders on the app's own Chromium: no Node, Bun or browser
+# download needed. Symlink it anywhere on PATH (the app menu does this).
+set -e
+self="$0"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in
+    /*) self="$link" ;;
+    *) self="$(dirname "$self")/$link" ;;
+  esac
+done
+resources="$(cd "$(dirname "$self")/.." && pwd -P)"
+app_binary="$resources/../MacOS/OmniSynth"
+if [ ! -x "$app_binary" ]; then
+  echo "omnisynth: cannot find the OmniSynth app next to this launcher ($resources)" >&2
+  exit 1
+fi
+export OMNISYNTH_INSTALL="${OMNISYNTH_INSTALL:-app}"
+# Never let an inherited ELECTRON_RUN_AS_NODE turn the app into plain Node here.
+unset ELECTRON_RUN_AS_NODE
+exec "$app_binary" --omnisynth-cli "$@"

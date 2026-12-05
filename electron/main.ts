@@ -18,6 +18,7 @@ import {
   isSafeExternalUrl,
   isTrustedAppUrl,
   isValidProviderId,
+  parseQaPort,
   sanitizeSuggestedFilename,
   validateCustomBaseUrl,
 } from "./ipc-guard";
@@ -60,10 +61,10 @@ if (cliMode) {
 
 // QA automation: OMNISYNTH_QA_PORT exposes the Chrome DevTools protocol so a
 // driver (Playwright over CDP) can control the packaged app end to end.
-if (process.env.OMNISYNTH_QA_PORT) {
-  app.commandLine.appendSwitch("remote-debugging-port", process.env.OMNISYNTH_QA_PORT);
+const qaPort = parseQaPort(process.env.OMNISYNTH_QA_PORT);
+if (qaPort) {
+  app.commandLine.appendSwitch("remote-debugging-port", qaPort);
   // Only local DevTools pages may open the debugging socket (Playwright's client sends no Origin).
-  const qaPort = process.env.OMNISYNTH_QA_PORT;
   app.commandLine.appendSwitch("remote-allow-origins", `http://127.0.0.1:${qaPort},http://localhost:${qaPort}`);
 }
 // Web Audio must be allowed to start without a user gesture inside the DAW.
@@ -144,7 +145,7 @@ function createWindow(): void {
       additionalArguments: [
         `--omnisynth-version=${app.getVersion()}`,
         ...(qaUserData ? ["--omnisynth-qa-consent"] : []),
-        ...(qaUserData || process.env.OMNISYNTH_QA_PORT ? ["--omnisynth-qa"] : []),
+        ...(qaUserData || qaPort ? ["--omnisynth-qa"] : []),
       ],
       contextIsolation: true,
       nodeIntegration: false,

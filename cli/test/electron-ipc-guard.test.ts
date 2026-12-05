@@ -12,11 +12,21 @@ import {
   isSafeExternalUrl,
   isTrustedAppUrl,
   isValidProviderId,
+  parseQaPort,
   resolveAllowedBridgeAttachmentPath,
   sanitizeSuggestedFilename,
   validateCustomBaseUrl,
 } from "../../electron/ipc-guard.ts";
 import { formatGenerateConsent } from "../../shared/consent.ts";
+
+test("parseQaPort accepts only valid numeric TCP ports and rejects remote-allow-origins injection", () => {
+  assert.equal(parseQaPort("9222"), "9222");
+  assert.equal(parseQaPort(" 1 "), "1");
+  assert.equal(parseQaPort("65535"), "65535");
+  for (const bad of ["", "0", "65536", "9222,*", "9222,https://evil.example", "-1", "abc", null, undefined]) {
+    assert.equal(parseQaPort(bad), null, `should reject ${String(bad)}`);
+  }
+});
 
 test("IPC provider IDs and secret-storage allowlists reject arbitrary keys and prototype properties", () => {
   for (const id of ["ditto", "openrouter", "ollama", "claude-code", "codex", "opencode", "custom"]) {

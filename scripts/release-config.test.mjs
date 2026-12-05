@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -51,6 +51,13 @@ test("OmniSynth's bundle, protocol and artifact identity cannot overwrite Ditto"
   assert.deepEqual(config.protocols.flatMap((p) => p.schemes), ["omnisynth"]);
   assert.equal(config.artifactName, "${productName}-${version}-${os}-${arch}.${ext}");
   assert.equal(config.mac.hardenedRuntime, true);
+  assert.equal(config.electronFuses.runAsNode, false);
+  assert.equal(config.electronFuses.enableNodeOptionsEnvironmentVariable, false);
+  assert.equal(config.electronFuses.enableEmbeddedAsarIntegrityValidation, true);
+  assert.equal(config.electronFuses.onlyLoadAppFromAsar, true);
+  assert.equal(config.electronFuses.resetAdHocDarwinSignature, true);
+  const entitlements = readFileSync(new URL("../build/entitlements.mac.plist", import.meta.url), "utf8");
+  assert.equal(entitlements.includes("com.apple.security.device.audio-input"), false, "Unused microphone entitlement should not be granted");
   assert.equal(packagingEnv({ PATH: "/heyditto/bin:/usr/bin" }, false).PATH.split(":")[0], "/usr/bin");
 });
 

@@ -309,8 +309,13 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
     if (key.id) setSecret(SECRET_ENDPOINT_KEY_ID, key.id);
     else deleteSecret(SECRET_ENDPOINT_KEY_ID);
   } catch (error) {
-    // Not stored (or only partly stored) means never revocable later: revoke the new key now, on the same account.
-    if (previousKeyId && previousEndpointRaw) {
+    // The first write may fail before replacing the working credential; revoke the new key first.
+    if (key.id) {
+      await api(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys/${encodeURIComponent(key.id)}`, { method: "DELETE", session }).catch((revokeError: unknown) =>
+        console.warn("[omnisynth] could not revoke an endpoint key that failed to store:", errorMessage(revokeError)),
+      );
+    }
+    if (newKeyStored && previousKeyId && previousEndpointRaw) {
       try {
         const previousEndpoint = JSON.parse(previousEndpointRaw) as DittoEndpoint;
         await api(`/api/v5/inference/endpoints/${encodeURIComponent(previousEndpoint.id)}/keys/${encodeURIComponent(previousKeyId)}`, { method: "DELETE", session });
@@ -318,17 +323,14 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
         console.warn("[omnisynth] could not revoke the previous endpoint key:", errorMessage(revokeError));
       }
     }
-    for (const secret of [SECRET_ENDPOINT_KEY, SECRET_ENDPOINT_KEY_ID, SECRET_ENDPOINT] as const) {
-      try {
-        deleteSecret(secret);
-      } catch (cleanupError: unknown) {
-        console.warn("[omnisynth] could not clear a partially stored endpoint credential:", errorMessage(cleanupError));
+    if (newKeyStored) {
+      for (const secret of [SECRET_ENDPOINT_KEY, SECRET_ENDPOINT_KEY_ID, SECRET_ENDPOINT] as const) {
+        try {
+          deleteSecret(secret);
+        } catch (cleanupError: unknown) {
+          console.warn("[omnisynth] could not clear a partially stored endpoint credential:", errorMessage(cleanupError));
+        }
       }
-    }
-    if (key.id) {
-      await api(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys/${encodeURIComponent(key.id)}`, { method: "DELETE", session }).catch((revokeError: unknown) =>
-        console.warn("[omnisynth] could not revoke an endpoint key that failed to store:", errorMessage(revokeError)),
-      );
     }
     throw error;
   }

@@ -234,9 +234,10 @@ export function phoneCommand(file: string, channels: Float32Array[], sampleRate:
       out,
       profile: p.id,
       description: p.description,
-      inputLufs: inStats.integratedLufs,
-      outputLufs: outStats.integratedLufs,
-      outputTruePeakDb: outStats.truePeakDb,
+      // Silence or a clip too short to gate measures -Infinity; report the -180 floor instead.
+      inputLufs: Math.max(-180, inStats.integratedLufs),
+      outputLufs: Math.max(-180, outStats.integratedLufs),
+      outputTruePeakDb: Math.max(-180, outStats.truePeakDb),
       compressorDb: sim.compressorDb,
       limiterDb: sim.limiterDb,
       bands: survival.bands,

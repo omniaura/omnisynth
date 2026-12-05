@@ -403,3 +403,14 @@ test("fourth review round: gain range, trailing @mix, silent stats, uncapped ban
   const b = bandSurvival([sine(2, 3000), sine(2, 3000)], sr, phoneProfile("android-small"));
   assert.ok(b.bands[4].kept > 2, `${b.bands[4].kept}`);
 });
+
+test("fifth review round: positive filter shorthands, mono stems upmix in mastered stems", () => {
+  assert.throws(() => parseMixConfig({ master: { hpf: 0 } }), /must be a positive number/);
+  const mix = testMix(4);
+  // The test mix is dual-mono, so one mono stem is the whole mix (copied before mastering).
+  const monoStem = [Float32Array.from(mix[0])];
+  const { plan } = master(mix, sr, { target: "balanced" });
+  applyPlanToStems([{ name: "all", channels: monoStem }], sr, plan);
+  assert.equal(monoStem.length, 2);
+  assert.ok(Math.abs(monoStem[1][sr] - mix[1][sr]) < 1e-3);
+});

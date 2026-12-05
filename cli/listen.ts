@@ -171,7 +171,8 @@ function b64(data: Uint8Array): string {
 }
 
 async function viaRouter(model: string, prompt: string, clips: Clip[], log: (m: string) => void): Promise<{ text: string; usage?: unknown; model: string }> {
-  const cred = await resolveRouterCredential(log);
+  // The endpoint key must be for this model: endpoints are reused only for the same model.
+  const cred = await resolveRouterCredential(log, model);
   const content: unknown[] = [{ type: "text", text: prompt }];
   for (const c of clips) content.push({ type: "text", text: `Clip ${c.label} (${c.description}):` }, { type: "input_audio", input_audio: { data: b64(c.data), format: c.format } });
   const res = await fetch(`${cred.baseUrl}/chat/completions`, {

@@ -682,16 +682,14 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
         } as typeof WeakRef;
       }
       try {
-        try {
-          await playVoice(value, onset, hap.duration.valueOf() / o.tempo, o.tempo, hap.whole!.begin.valueOf());
-        } catch (error) {
-          // superdough schedules a duck callback at t - 10 ms, which throws for a hit in the
-          // first 10 ms of the render. Play the hit without that one duck rather than drop it.
-          if (value.duckorbit === undefined || onset >= 0.01) throw error;
+        // superdough schedules a duck callback at t - 10 ms, which throws for a hit in the first
+        // 10 ms of the render. Drop that one duck up front (not as a retry, so unrelated
+        // playback errors still reach the handler below).
+        if (value.duckorbit !== undefined && onset < 0.01) {
           delete value.duckorbit;
           pushLog(`duckorbit on the hit at ${onset.toFixed(3)}s was skipped (superdough cannot duck in the first 10 ms)`);
-          await playVoice(value, onset, hap.duration.valueOf() / o.tempo, o.tempo, hap.whole!.begin.valueOf());
         }
+        await playVoice(value, onset, hap.duration.valueOf() / o.tempo, o.tempo, hap.whole!.begin.valueOf());
       } catch (error) {
         skipped++;
         pushLog(`skipped a ${String(value.s ?? value.note ?? "voice")} event at ${onset.toFixed(2)}s: ${error instanceof Error ? error.message : String(error)}`);

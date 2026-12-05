@@ -433,6 +433,9 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       // fresh page (no audio nodes shared across contexts) with the same voice indexes and
       // random streams as the mix.
       const stemAudio: Array<{ orbit: number; channels: Float32Array[]; events: number }> = [];
+      // Per-orbit passes apply a voice limit on their own, so with a finite limit their sum would
+      // keep voices the main render stole.
+      if (hasOrbitFx(mixConfig) && r.maxPolyphony != null && Number.isFinite(r.maxPolyphony) && r.maxPolyphony > 0 && r.maxPolyphony < 1e9) throw new Error("orbit mix-chain settings cannot be combined with --max-polyphony / setMaxPolyphony(): each orbit would apply the voice limit on its own; use master settings, or render without a voice limit");
       if (opts.stems || hasOrbitFx(mixConfig)) {
         for (const orbit of r.orbits) {
           await host.fresh();

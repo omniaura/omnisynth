@@ -50,6 +50,7 @@ function validateFx(where: string, fx: unknown): FxSettings {
   const f = fx as FxSettings;
   const isNum = (v: unknown) => typeof v === "number" && Number.isFinite(v);
   for (const k of ["gain", "hpf", "lpf", "saturate", "monoBelow", "width"] as const) if (f[k] !== undefined && !isNum(f[k])) throw new Error(`${where}.${k}: expected a number`);
+  for (const k of ["hpf", "lpf"] as const) if (f[k] !== undefined && f[k]! <= 0) throw new Error(`${where}.${k} must be a positive number (Hz)`);
   if (f.gain !== undefined && (f.gain < -120 || f.gain > 24)) throw new Error(`${where}.gain must be between -120 and 24 dB`);
   if (f.saturate !== undefined && (f.saturate < 0 || f.saturate > 1)) throw new Error(`${where}.saturate must be 0..1`);
   if (f.eq !== undefined) {

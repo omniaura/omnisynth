@@ -552,12 +552,19 @@ export function applyPlanToStems(stems: Array<{ name: string; channels: Float32A
     }
   }
   for (const st of stems) {
+    // Per-channel gains need one stem channel per mix channel. A mono stem feeds every mix
+    // channel equally, so it is upmixed; a stem with more channels than the mix cannot map.
+    if (st.channels.length > plan.post.length) throw new Error(`stem "${st.name}" has ${st.channels.length} channels but the mix has ${plan.post.length}; mastered stems would not sum to the mastered mix`);
+    if (st.channels.length < plan.post.length) {
+      if (st.channels.length !== 1) throw new Error(`stem "${st.name}" has ${st.channels.length} channels but the mix has ${plan.post.length}`);
+      while (st.channels.length < plan.post.length) st.channels.push(Float32Array.from(st.channels[0]));
+    }
     applyEq(st.channels, sampleRate, plan.eq);
     if (plan.monoBelow) monoBelow(st.channels, sampleRate, plan.monoBelow);
     if (plan.harmonics && st.name === harmonicsTo) for (const c of st.channels) for (let i = 0; i < c.length && i < plan.harmonics.length; i++) c[i] += plan.harmonics[i];
     if (plan.bandGains) applyBandGains(st.channels, sampleRate, plan.bandGains);
     st.channels.forEach((c, ch) => {
-      const p = plan.post[ch] ?? plan.post[0];
+      const p = plan.post[ch];
       for (let i = 0; i < c.length && i < p.length; i++) c[i] *= p[i];
     });
   }

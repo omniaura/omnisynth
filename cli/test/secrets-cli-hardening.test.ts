@@ -47,30 +47,31 @@ test("listen via Gemini refuses 3xx redirects so x-goog-api-key is never forward
   }
 });
 
-test("cli/ditto revokes replaced CLI endpoint keys, uses SHA-256 fingerprint, 0600 cache permissions, and blocks redirects", async () => {
+test("cli/ditto caches keys per model without breaking concurrent runs, revokes replaced/401 keys, uses SHA-256 fingerprint, 0600 permissions, and blocks redirects", async () => {
   const dir = mkdtempSync(join(tmpdir(), "omnisynth-ditto-sec-"));
   const savedEnv = { ...process.env };
   const requests: string[] = [];
   let mintCount = 0;
+  let ep1Alive = true;
+  let chatCalls = 0;
   const api = createServer((req, res) => {
     requests.push(`${req.method} ${req.url}`);
     req.resume();
     req.on("end", () => {
       if (req.method === "GET" && req.url === "/api/v5/inference/endpoints") {
+        const endpoints = [
+          ...(ep1Alive
+            ? [{ id: "ep-1", slug: "omnisynth-a", name: "OmniSynth", model: "model-a", modelMode: "passthrough", recordEnabled: false }]
+            : [{ id: "ep-1b", slug: "omnisynth-a2", name: "OmniSynth", model: "model-a", modelMode: "passthrough", recordEnabled: false }]),
+          { id: "ep-2", slug: "omnisynth-b", name: "OmniSynth", model: "model-b", modelMode: "passthrough", recordEnabled: false },
+        ];
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
-            endpoints: [
-              { id: "ep-1", slug: "omnisynth-a", name: "OmniSynth", model: "model-a", modelMode: "passthrough", recordEnabled: false },
-              { id: "ep-2", slug: "omnisynth-b", name: "OmniSynth", model: "model-b", modelMode: "passthrough", recordEnabled: false },
-            ],
-          }),
-        );
+        res.end(JSON.stringify({ endpoints }));
       } else if (req.method === "POST" && req.url?.endsWith("/keys")) {
         mintCount++;
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ id: `kid-${mintCount}`, key: ["ek_", `fakeEndpointKey_${mintCount}_`, "abcdef123456"].join("") }));
-      } else if (req.method === "DELETE" && req.url === "/api/v5/inference/endpoints/ep-1/keys/kid-1") {
+      } else if (req.method === "DELETE") {
         res.writeHead(204);
         res.end();
       } else {
@@ -79,40 +80,67 @@ test("cli/ditto revokes replaced CLI endpoint keys, uses SHA-256 fingerprint, 06
       }
     });
   });
-  const redirectRouter = createServer((_req, res) => {
-    res.writeHead(302, { Location: "http://127.0.0.1:1/never" });
-    res.end();
+  const router = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      chatCalls++;
+      if (chatCalls === 1) {
+        // First call returns 401 to verify rejected key revocation + retry.
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+      } else if (chatCalls === 2) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }));
+      } else {
+        // Third call returns 302 to verify redirects are refused.
+        res.writeHead(302, { Location: "http://127.0.0.1:1/never" });
+        res.end();
+      }
+    });
   });
   try {
     await new Promise<void>((r) => api.listen(0, "127.0.0.1", r));
-    await new Promise<void>((r) => redirectRouter.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => router.listen(0, "127.0.0.1", r));
     const apiPort = (api.address() as { port: number }).port;
-    const routerPort = (redirectRouter.address() as { port: number }).port;
+    const routerPort = (router.address() as { port: number }).port;
     delete process.env.OMNISYNTH_DITTO_KEY;
     process.env.DITTO_API_BASE = `http://127.0.0.1:${apiPort}`;
     process.env.DITTO_ROUTER_BASE = `http://127.0.0.1:${routerPort}`;
     process.env.XDG_CONFIG_HOME = dir;
     process.env.DITTO_API_KEY = ["dk_", "fakeAccountKey", "1234567890abcdef"].join("");
 
-    const first = await resolveRouterCredential(() => {}, "model-a");
-    assert.equal(first.endpoint?.id, "ep-1");
+    const firstA = await resolveRouterCredential(() => {}, "model-a");
+    assert.equal(firstA.endpoint?.id, "ep-1");
     const cacheFile = join(dir, "omnisynth", "cli-endpoint.json");
-    const cached1 = JSON.parse(readFileSync(cacheFile, "utf8")) as { keyId?: string; accountFingerprint?: string };
-    assert.equal(cached1.keyId, "kid-1");
+    const cached1 = JSON.parse(readFileSync(cacheFile, "utf8")) as { accountFingerprint?: string; byModel?: Record<string, { keyId?: string }> };
+    assert.equal(cached1.byModel?.["model-a"]?.keyId, "kid-1");
     assert.match(cached1.accountFingerprint ?? "", /^[0-9a-f]{32}$/, "accountFingerprint must be a SHA-256 hex digest prefix");
     assert.equal(statSync(cacheFile).mode & 0o777, 0o600);
 
-    // Switching models mints a key on ep-2 and revokes kid-1 on ep-1.
-    const second = await resolveRouterCredential(() => {}, "model-b");
-    assert.equal(second.endpoint?.id, "ep-2");
-    assert.ok(requests.includes("DELETE /api/v5/inference/endpoints/ep-1/keys/kid-1"), `expected DELETE of kid-1, got ${JSON.stringify(requests)}`);
+    // Switching to model-b keeps model-a's key alive (no DELETE!) and caches both models independently.
+    const firstB = await resolveRouterCredential(() => {}, "model-b");
+    assert.equal(firstB.endpoint?.id, "ep-2");
+    assert.equal(requests.filter((r) => r.startsWith("DELETE")).length, 0, "switching models must not revoke another model's active key");
+    const reusedA = await resolveRouterCredential(() => {}, "model-a");
+    assert.equal(reusedA.apiKey, firstA.apiKey, "model-a key remains cached and reusable");
+
+    // Replacing model-a's stale endpoint revokes kid-1 on ep-1 without disturbing model-b.
+    ep1Alive = false;
+    const replacedA = await resolveRouterCredential(() => {}, "model-a");
+    assert.equal(replacedA.endpoint?.id, "ep-1b");
+    assert.ok(requests.includes("DELETE /api/v5/inference/endpoints/ep-1/keys/kid-1"), `expected DELETE of replaced kid-1, got ${JSON.stringify(requests)}`);
+
+    // Router 401 revokes the rejected key (kid-3 on ep-1b) before dropping cache and retrying.
+    const reply = await chat(replacedA, { model: "model-a", messages: [{ role: "user", content: "hi" }] });
+    assert.equal(reply.message.content, "ok");
+    assert.ok(requests.includes("DELETE /api/v5/inference/endpoints/ep-1b/keys/kid-3"), `expected DELETE of 401-rejected kid-3, got ${JSON.stringify(requests)}`);
 
     // Router chat refuses HTTP redirects.
-    await assert.rejects(chat(second, { model: "model-b", messages: [{ role: "user", content: "hi" }] }));
+    await assert.rejects(chat(firstB, { model: "model-b", messages: [{ role: "user", content: "hi" }] }));
   } finally {
     process.env = savedEnv;
     api.close();
-    redirectRouter.close();
+    router.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -175,11 +203,20 @@ test("ffmpeg invocations in analyze and listen strip secret env vars and restric
     assert.equal(listenEnv.includes("DITTO_API_KEY="), false);
 
     // Direct check of sanitizedChildEnv keeps PATH while dropping credential vars.
-    const cleanEnv = sanitizedChildEnv({ PATH: "/usr/bin", DITTO_API_KEY: "x", OPENROUTER_API_KEY: "y", GOOGLE_APPLICATION_CREDENTIALS: "z" });
+    const cleanEnv = sanitizedChildEnv({
+      PATH: "/usr/bin",
+      DITTO_API_KEY: "x",
+      OPENROUTER_API_KEY: "y",
+      GOOGLE_APPLICATION_CREDENTIALS: "z",
+      DB_PASS: "p1",
+      PASSWD: "p2",
+      PRIV_KEY: "k1",
+      SSH_PASSPHRASE: "k2",
+    });
     assert.equal(cleanEnv.PATH, "/usr/bin");
-    assert.equal("DITTO_API_KEY" in cleanEnv, false);
-    assert.equal("OPENROUTER_API_KEY" in cleanEnv, false);
-    assert.equal("GOOGLE_APPLICATION_CREDENTIALS" in cleanEnv, false);
+    for (const k of ["DITTO_API_KEY", "OPENROUTER_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "DB_PASS", "PASSWD", "PRIV_KEY", "SSH_PASSPHRASE"]) {
+      assert.equal(k in cleanEnv, false, `sanitizedChildEnv must strip ${k}`);
+    }
   } finally {
     process.env = savedEnv;
     rmSync(dir, { recursive: true, force: true });

@@ -34,6 +34,11 @@ interface CachedEndpointKey {
   model?: string;
 }
 
+interface EndpointCacheFile {
+  accountFingerprint: string;
+  byModel: Record<string, CachedEndpointKey>;
+}
+
 function endpointCachePath(): string {
   return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "omnisynth", "cli-endpoint.json");
 }
@@ -50,9 +55,39 @@ function legacyFingerprint(accountKey: string): string {
   return (h >>> 0).toString(16);
 }
 
-function sameAccount(cached: CachedEndpointKey | undefined, accountKey: string, fp: string): boolean {
-  if (!cached?.accountFingerprint) return false;
-  return cached.accountFingerprint === fp || cached.accountFingerprint === legacyFingerprint(accountKey);
+function sameAccountFingerprint(storedFp: string | undefined, accountKey: string, fp: string): boolean {
+  if (!storedFp) return false;
+  return storedFp === fp || storedFp === legacyFingerprint(accountKey);
+}
+
+function readEndpointCache(accountKey: string, fp: string): EndpointCacheFile {
+  try {
+    const raw = JSON.parse(readFileSync(endpointCachePath(), "utf8")) as Partial<EndpointCacheFile & CachedEndpointKey>;
+    if (raw && typeof raw.byModel === "object" && raw.byModel !== null && sameAccountFingerprint(raw.accountFingerprint, accountKey, fp)) {
+      return { accountFingerprint: fp, byModel: { ...raw.byModel } };
+    }
+    if (raw?.endpointId && raw.key && raw.model && sameAccountFingerprint(raw.accountFingerprint, accountKey, fp)) {
+      return { accountFingerprint: fp, byModel: { [raw.model]: raw as CachedEndpointKey } };
+    }
+  } catch {
+    /* none cached */
+  }
+  return { accountFingerprint: fp, byModel: {} };
+}
+
+function writeEndpointCache(cache: EndpointCacheFile): void {
+  const path = endpointCachePath();
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileSync(path, JSON.stringify(cache, null, 2), { mode: 0o600 });
+  chmodSync(path, 0o600);
+}
+
+async function revokeEndpointKey(accountKey: string, endpointId: string, keyId: string, log: (m: string) => void): Promise<void> {
+  try {
+    await management(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(endpointId)}/keys/${encodeURIComponent(keyId)}`, undefined, "DELETE");
+  } catch (error) {
+    log(`could not revoke previous OmniSynth CLI key (${redact((error as Error).message, accountKey)})`);
+  }
 }
 
 async function management<T>(accountKey: string, path: string, body?: unknown, method?: "GET" | "POST" | "DELETE"): Promise<T> {
@@ -87,13 +122,9 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
   const fp = fingerprint(accountKey);
   const list = await management<{ endpoints?: Rec[] }>(accountKey, "/api/v5/inference/endpoints");
   const endpoints = list.endpoints ?? [];
-  let cached: CachedEndpointKey | undefined;
-  try {
-    cached = JSON.parse(readFileSync(endpointCachePath(), "utf8")) as CachedEndpointKey;
-  } catch {
-    /* none cached */
-  }
-  const ours = (e: Rec) => cached !== undefined && sameAccount(cached, accountKey, fp) && e.id === cached.endpointId && e.slug === cached.slug;
+  const cache = readEndpointCache(accountKey, fp);
+  const cached = cache.byModel[model];
+  const ours = (e: Rec) => cached !== undefined && e.id === cached.endpointId && e.slug === cached.slug;
   // Privacy must be known: explicit flags must say passthrough with recording off. A list
   // response that omits them is trusted only for the endpoint this CLI provisioned itself
   // (created with recording off and recorded in the cache), so it is never re-provisioned
@@ -130,36 +161,21 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
   const minted = await management<{ key?: string; id?: string }>(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys`, { name: `OmniSynth CLI on ${hostname().split(".")[0] || "this machine"}` });
   if (!minted.key) throw new Error("endpoint key creation returned no key");
   const entry: CachedEndpointKey = { endpointId: endpoint.id, slug: endpoint.slug, key: minted.key, ...(minted.id ? { keyId: minted.id } : {}), accountFingerprint: fp, model };
-  const path = endpointCachePath();
   let cachedNewKey = false;
   try {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    writeFileSync(path, JSON.stringify(entry, null, 2), { mode: 0o600 });
-    chmodSync(path, 0o600);
+    // Re-read before writing so concurrent CLI runs for other models keep their cached entries.
+    const latest = readEndpointCache(accountKey, fp);
+    latest.byModel[model] = entry;
+    writeEndpointCache(latest);
     cachedNewKey = true;
     log(`minted an OmniSynth CLI key on ${endpoint.slug}`);
   } catch (error) {
     // Still use the key just minted rather than discarding it for the account key.
     log(`minted an OmniSynth CLI key on ${endpoint.slug} but could not cache it (${(error as Error).message}); the next run will mint another`);
   }
-  // Best-effort revoke of the replaced CLI endpoint key on the same account so unused keys do not accumulate.
-  if (
-    cachedNewKey &&
-    sameAccount(cached, accountKey, fp) &&
-    cached?.endpointId &&
-    cached.keyId &&
-    (cached.keyId !== minted.id || cached.endpointId !== endpoint.id)
-  ) {
-    try {
-      await management(
-        accountKey,
-        `/api/v5/inference/endpoints/${encodeURIComponent(cached.endpointId)}/keys/${encodeURIComponent(cached.keyId)}`,
-        undefined,
-        "DELETE",
-      );
-    } catch (error) {
-      log(`could not revoke previous OmniSynth CLI key (${redact((error as Error).message, accountKey)})`);
-    }
+  // Best-effort revoke ONLY when replacing an invalid/stale cached key for this same model.
+  if (cachedNewKey && cached?.endpointId && cached.keyId && (cached.keyId !== minted.id || cached.endpointId !== endpoint.id)) {
+    await revokeEndpointKey(accountKey, cached.endpointId, cached.keyId, log);
   }
   return entry;
 }
@@ -190,10 +206,18 @@ export async function resolveRouterCredential(log: (m: string) => void = () => {
   }
 }
 
-/** Forget a cached endpoint key (e.g. after the router rejects it). */
-export function dropCachedEndpointKey(): void {
+/** Forget a cached endpoint key (all models, or one specific model after the router rejects it). */
+export function dropCachedEndpointKey(model?: string): void {
   try {
     const path = endpointCachePath();
+    if (model) {
+      const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<EndpointCacheFile>;
+      if (raw && typeof raw.byModel === "object" && raw.byModel !== null && raw.accountFingerprint) {
+        delete raw.byModel[model];
+        writeEndpointCache({ accountFingerprint: raw.accountFingerprint, byModel: raw.byModel });
+        return;
+      }
+    }
     writeFileSync(path, "{}", { mode: 0o600 });
     chmodSync(path, 0o600);
   } catch {
@@ -266,7 +290,16 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
     }
     const text = await res.text();
     if (res.status === 401 && cred.endpoint) {
-      dropCachedEndpointKey();
+      // Best-effort revoke the rejected key before discarding its keyId from cache.
+      const accountKey = process.env.DITTO_API_KEY?.trim() || readHeydittoCliConfig()?.apiKey;
+      if (accountKey) {
+        const cache = readEndpointCache(accountKey, fingerprint(accountKey));
+        const rejected = cache.byModel[body.model];
+        if (rejected?.key === cred.apiKey && rejected.endpointId && rejected.keyId) {
+          await revokeEndpointKey(accountKey, rejected.endpointId, rejected.keyId, log);
+        }
+      }
+      dropCachedEndpointKey(body.model);
       if (!credentialRetried && attempt < 2) {
         credentialRetried = true;
         Object.assign(cred, await resolveRouterCredential(log, body.model));

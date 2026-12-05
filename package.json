@@ -11,7 +11,7 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit -p tsconfig.json && vite build && vite build --config vite.strudel.config.ts",
+    "build": "tsc --noEmit -p tsconfig.json && vite build && vite build --config vite.strudel.config.ts && vite build --config vite.hydra.config.ts",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "dist": "bun run build && node scripts/package-macos.mjs",
@@ -25,6 +25,7 @@
     "dist:cli": "node scripts/build-cli.mjs --tarball",
     "test:cli": "node --test cli/test/*.test.ts",
     "test:engine": "bun test src/engine src/library",
+    "test:ui": "bun test src/components",
     "test:cli:smoke": "node --test cli/test/smoke/*.test.ts"
   },
   "license": "AGPL-3.0-only",

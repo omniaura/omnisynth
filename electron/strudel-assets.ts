@@ -3,19 +3,31 @@ import { readFile } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
 import type { ServerResponse } from "node:http";
 
-// Only the separately built, unprivileged Strudel frame is served here.
-// Its HTTP origin differs from the credentialed file:// application.
-export async function serveStrudel(pathname: string, res: ServerResponse): Promise<void> {
-  const root = resolve(app.getAppPath(), "dist/strudel");
+// Only the separately built, unprivileged frames are served here: the Strudel
+// audio engine (/strudel/) and the Hydra visuals (/hydra/). Their HTTP origin
+// differs from the credentialed file:// application, and neither frame gets
+// the app's preload.
+const ANCESTORS = "frame-ancestors file: http://localhost:1420 http://127.0.0.1:1420";
+const FRAMES = {
+  strudel: `default-src 'none'; script-src 'self' 'unsafe-eval'; worker-src 'self' blob:; connect-src 'self' https: data: blob:; media-src 'self' https: data: blob:; style-src 'self' 'unsafe-inline'; ${ANCESTORS}`,
+  // Visuals only draw: no network, no workers, no media beyond what WebGL needs.
+  hydra: `default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; ${ANCESTORS}`,
+} as const;
+const MIME: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm" };
+
+export async function serveFrame(frame: keyof typeof FRAMES, pathname: string, res: ServerResponse): Promise<void> {
+  const root = resolve(app.getAppPath(), "dist", frame);
   try {
-    const file = resolve(root, decodeURIComponent(pathname.slice("/strudel/".length)) || "index.html");
-    const mime: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm" };
-    if (!file.startsWith(root + sep) || !mime[extname(file)]) { res.writeHead(404).end(); return; }
+    const file = resolve(root, decodeURIComponent(pathname.slice(`/${frame}/`.length)) || "index.html");
+    if (!file.startsWith(root + sep) || !MIME[extname(file)]) { res.writeHead(404).end(); return; }
     const data = await readFile(file);
-    res.setHeader("Content-Type", mime[extname(file)]);
+    res.setHeader("Content-Type", MIME[extname(file)]);
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Cache-Control", "no-store");
-      res.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'self' 'unsafe-eval'; worker-src 'self' blob:; connect-src 'self' https: data: blob:; media-src 'self' https: data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors file: http://localhost:1420 http://127.0.0.1:1420");
+    res.setHeader("Content-Security-Policy", FRAMES[frame]);
+    // The Hydra frame runs with an opaque origin (sandbox without allow-same-origin),
+    // so its module scripts are cross-origin fetches. These are public build files.
+    if (frame === "hydra") res.setHeader("Access-Control-Allow-Origin", "*");
     res.end(data);
   } catch { res.writeHead(404).end(); }
 }

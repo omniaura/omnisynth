@@ -1,152 +1,114 @@
 import { onMount, onCleanup, createEffect } from "solid-js";
-import type Hydra from "hydra-synth";
 import { engine } from "../engine/engine";
 import { store } from "../stores/app";
 import { strudel } from "../engine/strudel";
+import { bridge } from "../agent/client";
 import { errorMessage } from "../../shared/errors";
 
 /**
- * Full-window Hydra canvas. Visual code from the store (user- or agent-written)
- * is evaluated against Hydra's synth with an `a.fft` object we drive from the
- * engine's AnalyserNode (4 bands, 0..1), so sketches react to the music.
+ * Full-window Hydra visuals behind the DAW. Sketches are user- or
+ * agent-written code, so they never run in this privileged renderer: they run
+ * in an isolated frame (hydra/, served by the bridge asset server) sandboxed
+ * to `allow-scripts` only, with an opaque origin and no preload, so a sketch
+ * cannot reach window.omnisynth (files, secrets, bridge, Ditto). This
+ * component only posts the code and the engine's 4 audio bands (0..1) to that
+ * frame and shows the errors it reports.
  */
 
-interface HydraSynth {
-  [fn: string]: unknown;
-  render: (o?: unknown) => void;
-  hush: () => void;
-}
+const CHANNEL = "omnisynth-hydra";
 
 export default function HydraCanvas(props: { onError: (msg: string | null) => void }) {
-  let canvasRef: HTMLCanvasElement | undefined;
-  let hydra: Hydra | null = null;
+  let frameRef: HTMLIFrameElement | undefined;
   let raf = 0;
-  // Standard Hydra sketches call a.setBins()/a.setSmooth()/a.show(); our bands are fixed, so these are no-ops.
-  const audio = {
-    fft: [0, 0, 0, 0],
-    level: 0,
-    setBins: (_n: number) => {},
-    setSmooth: (_s: number) => {},
-    setCutoff: (_c: number) => {},
-    setScale: (_s: number) => {},
-    show: () => {},
-    hide: () => {},
-  };
+  let ready = false;
+  let nextID = 0;
+  let latestID = 0;
+  const fft = [0, 0, 0, 0];
+  let level = 0;
+  let lastSent = 0;
   const bins = new Uint8Array(256);
 
-  function tickAudio(): void {
+  const send = (message: Record<string, unknown>) => {
+    // Opaque-origin frame: target "*" but only ever this frame's own window.
+    frameRef?.contentWindow?.postMessage({ channel: CHANNEL, ...message }, "*");
+  };
+
+  function tickAudio(now: number): void {
     if (strudel.selected() === "strudel") {
       const bands = strudel.status().bands;
-      bands.forEach((band, i) => { audio.fft[i] = audio.fft[i] * 0.6 + band * 0.4; });
-      audio.level = strudel.status().rms;
-      engine.setAudioBands(audio.fft);
-      raf = requestAnimationFrame(tickAudio);
-      return;
+      bands.forEach((band, i) => { fft[i] = fft[i] * 0.6 + band * 0.4; });
+      level = strudel.status().rms;
+    } else {
+      const node = engine.analyserNode;
+      if (node) {
+        node.getByteFrequencyData(bins);
+        // Split the spectrum into 4 log-ish bands: bass, low-mid, high-mid, treble.
+        const ranges: Array<[number, number]> = [[1, 6], [6, 24], [24, 80], [80, 200]];
+        let total = 0;
+        ranges.forEach(([lo, hi], i) => {
+          let sum = 0;
+          for (let k = lo; k < hi; k++) sum += bins[k];
+          const v = sum / (hi - lo) / 255;
+          fft[i] = fft[i] * 0.6 + v * 0.4;
+          total += v;
+        });
+        level = total / 4;
+      }
     }
-    const node = engine.analyserNode;
-    if (node) {
-      node.getByteFrequencyData(bins);
-      // Split the spectrum into 4 log-ish bands: bass, low-mid, high-mid, treble.
-      const ranges: Array<[number, number]> = [
-        [1, 6],
-        [6, 24],
-        [24, 80],
-        [80, 200],
-      ];
-      let total = 0;
-      ranges.forEach(([lo, hi], i) => {
-        let sum = 0;
-        for (let k = lo; k < hi; k++) sum += bins[k];
-        const v = sum / (hi - lo) / 255;
-        audio.fft[i] = audio.fft[i] * 0.6 + v * 0.4;
-        total += v;
-      });
-      audio.level = total / 4;
-      engine.setAudioBands(audio.fft);
+    engine.setAudioBands(fft);
+    // ~30 messages a second is plenty for visuals.
+    if (ready && now - lastSent >= 33) {
+      lastSent = now;
+      send({ type: "audio", fft: [...fft], level });
     }
     raf = requestAnimationFrame(tickAudio);
   }
 
+  function evaluate(code: string): void {
+    if (!ready) return;
+    latestID = ++nextID;
+    send({ type: "code", id: latestID, code });
+  }
+
   onMount(() => {
-    let disposed = false;
-    let ro: ResizeObserver | undefined;
+    const receive = (event: MessageEvent) => {
+      // Only this component's own frame; its origin is opaque ("null").
+      if (!frameRef || event.source !== frameRef.contentWindow || event.data?.channel !== CHANNEL) return;
+      const data = event.data as { type?: string; id?: number; ok?: boolean; error?: unknown };
+      if (data.type === "ready") {
+        ready = true;
+        evaluate(store.visuals());
+        return;
+      }
+      // Only the newest evaluation's result is shown.
+      if (data.type === "result" && data.id === latestID) {
+        props.onError(data.ok ? null : typeof data.error === "string" ? data.error.slice(0, 2000) : "Hydra evaluation failed");
+      }
+    };
+    window.addEventListener("message", receive);
+    raf = requestAnimationFrame(tickAudio);
     onCleanup(() => {
-      disposed = true;
-      ro?.disconnect();
+      window.removeEventListener("message", receive);
       cancelAnimationFrame(raf);
     });
-
     void (async () => {
-      const canvas = canvasRef;
-      if (!canvas) return;
-      const HydraModule = await import("hydra-synth");
-      const HydraClass = HydraModule.default;
-      if (disposed) return;
-      canvas.width = canvas.clientWidth;
-      canvas.height = canvas.clientHeight;
-      hydra = new HydraClass({
-        canvas,
-        detectAudio: false,
-        enableStreamCapture: false,
-        autoLoop: true,
-        makeGlobal: false,
-        numSources: 4,
-        numOutputs: 4,
-        precision: "mediump",
-      });
-      ro = new ResizeObserver(() => {
-        if (!hydra) return;
-        canvas.width = canvas.clientWidth;
-        canvas.height = canvas.clientHeight;
-        hydra.setResolution(canvas.width, canvas.height);
-      });
-      ro.observe(canvas);
-      raf = requestAnimationFrame(tickAudio);
-      evaluate(store.visuals());
+      const info = await bridge()?.bridge.info();
+      if (!info?.port) throw new Error("Visuals need the OmniSynth desktop bridge.");
+      if (frameRef) frameRef.src = `http://127.0.0.1:${info.port}/hydra/index.html`;
     })().catch((error) => props.onError(errorMessage(error)));
   });
 
-  function evaluate(code: string): void {
-    if (!hydra) return;
-    if (!code.trim()) {
-      props.onError(null);
-      return;
-    }
-    const synth = hydra.synth as unknown as HydraSynth;
-    // Sketches run inside `with (scope)`: Hydra sources/outputs are bound to
-    // the synth, while `time`, `bpm`, `a` and `level` resolve live on every
-    // frame so `() => Math.sin(time)` keeps working after evaluation.
-    const live: Record<string, () => unknown> = {
-      time: () => synth.time,
-      bpm: () => synth.bpm,
-      width: () => synth.width,
-      height: () => synth.height,
-      mouse: () => synth.mouse,
-      a: () => audio,
-      level: () => () => audio.level,
-    };
-    const scope = new Proxy(Object.create(null) as Record<string, unknown>, {
-      has: (_t, key) => typeof key === "string" && (key in live || key in synth) && !(key in globalThis),
-      get: (_t, key) => {
-        if (typeof key !== "string") return undefined;
-        if (key in live) return live[key]();
-        const v = synth[key];
-        return typeof v === "function" ? (v as (...args: unknown[]) => unknown).bind(synth) : v;
-      },
-    });
-    try {
-      // Reset outputs so stale chains don't keep rendering under the new sketch.
-      synth.hush();
-      const fn = new Function("scope", `with (scope) {\n${code}\n}`);
-      fn(scope);
-      props.onError(null);
-    } catch (err) {
-      console.error("Hydra eval error:", err);
-      props.onError(errorMessage(err));
-    }
-  }
-
   createEffect(() => evaluate(store.visuals()));
 
-  return <canvas ref={canvasRef} class="hydra-canvas" />;
+  return (
+    <iframe
+      ref={frameRef}
+      class="hydra-canvas"
+      title="Visuals"
+      // allow-scripts only: an opaque origin with no access to the app, its storage or its preload.
+      sandbox="allow-scripts"
+      aria-hidden="true"
+      tabindex="-1"
+    />
+  );
 }

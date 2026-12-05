@@ -36,7 +36,7 @@ jobs:
       - name: Unit tests defined by this tree
         run: |
           set -euo pipefail
-          for script in test:engine test:cli test:release; do
+          for script in test:engine test:ui test:cli test:release; do
             if jq -e --arg s "$script" '.scripts[$s]' package.json >/dev/null; then
               echo "::group::$script"
               bun run "$script"

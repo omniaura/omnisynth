@@ -5,7 +5,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { app, BrowserWindow } from "electron";
 import type { Attachment } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
-import { serveStrudel } from "./strudel-assets";
+import { serveFrame } from "./strudel-assets";
 import { errorMessage } from "../shared/errors";
 
 /**
@@ -155,11 +155,12 @@ export class Bridge {
     } catch {
       return json(res, 400, { error: "invalid_request_target" });
     }
-    if (req.method === "GET" && url.pathname.startsWith("/strudel/")) {
+    const frame = url.pathname.startsWith("/strudel/") ? "strudel" : url.pathname.startsWith("/hydra/") ? "hydra" : null;
+    if (req.method === "GET" && frame) {
       if (req.headers.host !== `127.0.0.1:${this.info?.port}`) {
         return json(res, 403, { error: "forbidden_origin" });
       }
-      return serveStrudel(url.pathname, res);
+      return serveFrame(frame, url.pathname, res);
     }
     res.setHeader("Cache-Control", "no-store");
     // Loopback only; still refuse browser cross-origin use so a web page can't drive the DAW.

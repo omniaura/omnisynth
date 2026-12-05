@@ -104,8 +104,7 @@ function isStaleLockDir(lockDir: string, staleMs: number): boolean {
   const st = statSync(lockDir);
   const age = Date.now() - st.mtimeMs;
   if (age <= staleMs) return false;
-  // Guard against PID reuse only after a long grace period (10x staleMs, min 5m).
-  if (age > Math.max(staleMs * 10, 300_000)) return true;
+  // Always check the owner PID; a live process may be suspended while holding the lock.
   try {
     const owner = readFileSync(join(lockDir, "owner"), "utf8").trim();
     const pid = Number(owner.split(":")[0]);
@@ -170,7 +169,12 @@ export function withEndpointCacheLock<T>(
       looksStale = isStaleLockDir(lockDir, staleMs);
     } catch {
       /* lock vanished between EEXIST and stat */
+      if (Date.now() >= deadline) {
+        throw new Error("timed out waiting for OmniSynth CLI endpoint cache lock");
+      }
+      sleepSync(10);
       continue;
+    }
     }
     if (looksStale) {
       opts.onBeforeReclaim?.();

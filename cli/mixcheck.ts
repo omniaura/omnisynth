@@ -1214,16 +1214,17 @@ export function stemPaths(values: string[], mixPath: string, labels: Record<stri
         const m = JSON.parse(readFileSync(join(abs, manifest), "utf8")) as { stems?: Array<{ file: string }>; intent?: string[] };
         const realDir = realpathSync(abs);
         const inside = (child: string, parent: string) => {
-          const c = process.platform === "win32" ? child.toLowerCase() : child;
-          const p = process.platform === "win32" ? parent.toLowerCase() : parent;
-          return c.startsWith(p.endsWith(sep) ? p : `${p}${sep}`);
+          return child.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
         };
         for (const st of Array.isArray(m.stems) ? m.stems : []) {
           if (typeof st?.file !== "string" || !st.file.trim()) throw new Error(`${manifest}: stem entry is missing a file path`);
           const candidate = resolve(abs, st.file);
-          if (!inside(candidate, abs)) throw new Error(`${manifest}: stem path "${st.file}" escapes stems directory`);
-          if (existsSync(candidate) && !inside(realpathSync(candidate), realDir)) {
-            throw new Error(`${manifest}: stem symlink "${st.file}" escapes stems directory`);
+          const exists = existsSync(candidate);
+          const checkedPath = exists ? realpathSync(candidate) : candidate;
+          const checkedParent = exists ? realDir : abs;
+          if (!inside(checkedPath, checkedParent)) throw new Error(`${manifest}: stem path "${st.file}" escapes stems directory`);
+          out.push({ name: nameOf(st.file), path: candidate });
+        }
           }
           out.push({ name: nameOf(st.file), path: candidate });
         }

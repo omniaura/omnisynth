@@ -9,14 +9,11 @@ cask "omnisynth-app" do
   desc "LLM-native DAW for electronic music"
   homepage "https://github.com/omniaura/omnisynth"
 
-  # The bundled launcher installs as `omnisynth`, like the CLI formula.
-  conflicts_with formula: "omnisynth"
   depends_on arch: :arm64
   depends_on macos: :monterey
 
   app "OmniSynth.app"
-  # The app's bundled CLI: runs on the app's own Electron and Chromium.
-  binary "#{appdir}/OmniSynth.app/Contents/Resources/bin/omnisynth"
+  binary "#{appdir}/OmniSynth.app/Contents/Resources/bin/omnisynth", target: "omnisynth-app-cli"
 
   zap trash: [
     "~/.cache/omnisynth",
@@ -30,8 +27,7 @@ cask "omnisynth-app" do
   ]
 
   caveats <<~EOS
-    This cask installs the app and links its bundled `omnisynth` command, so it
-    conflicts with the `omnisynth` formula (the Node-based CLI). Install one or
-    the other.
+    Run `omnisynth-app-cli` to use the app's bundled CLI with Electron's Chromium.
+    The separate `omnisynth` formula provides the Node-based CLI.
   EOS
 end

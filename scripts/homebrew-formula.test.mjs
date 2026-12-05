@@ -17,7 +17,7 @@ test("cask gets the version and checksum and links the bundled launcher", () => 
   const text = renderHomebrew("cask", { version: "1.2.3", sha256: sha });
   assert.match(text, /^  version "1\.2\.3"$/m);
   assert.match(text, new RegExp(`^  sha256 "${sha}"$`, "m"));
-  assert.match(text, /binary "#\{appdir\}\/OmniSynth\.app\/Contents\/Resources\/bin\/omnisynth"/);
+  assert.match(text, /binary "#\{appdir\}\/OmniSynth\.app\/Contents\/Resources\/bin\/omnisynth", target: "omnisynth-app-cli"/);
 });
 
 test("accepts prerelease versions and refuses URLs that could escape the Ruby string", () => {

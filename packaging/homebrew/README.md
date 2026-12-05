@@ -7,7 +7,7 @@ and submit both files to the tap in a pull request.
 | File | Tap path | Installs | Published |
 |---|---|---|---|
 | `omnisynth.rb` | `Formula/omnisynth.rb` | `brew install omniaura/tap/omnisynth`: the CLI on Homebrew's Node; Chromium is fetched on first render (`omnisynth setup`) | every release |
-| `omnisynth-app.rb` | `Casks/omnisynth-app.rb` | `brew install --cask omniaura/tap/omnisynth-app`: OmniSynth.app plus its bundled `omnisynth` | only once a release is Developer ID signed and notarized |
+| `omnisynth-app.rb` | `Casks/omnisynth-app.rb` | `brew install --cask omniaura/tap/omnisynth-app`: OmniSynth.app plus its bundled `omnisynth-app-cli` | only once a release is Developer ID signed and notarized |
 
 Homebrew needs the SHA-256 of the actual published assets. Download
 `SHA256SUMS.txt`, the CLI tarball and signed ZIP from the same release and
@@ -23,8 +23,8 @@ node scripts/homebrew-formula.mjs cask --version "$version" --sha256 "$zip_hash"
 ```
 
 Set `tap` to the tap checkout and create its `Formula` and `Casks` directories
-before generating the files. Test each installation separately because both
-packages provide `omnisynth`.
+before generating the files. Test the formula with `brew test omniaura/tap/omnisynth` and run
+`omnisynth-app-cli --version` after installing the cask.
 
 Validate a formula change locally without publishing anything:
 

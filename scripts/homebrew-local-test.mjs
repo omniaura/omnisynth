@@ -10,6 +10,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { renderHomebrew } from "./homebrew-formula.mjs";
 
 const keep = process.argv.includes("--keep");
@@ -22,20 +23,29 @@ const brew = (...args) => {
   console.log(`$ brew ${args.join(" ")}`);
   execFileSync("brew", args, { stdio: "inherit", env });
 };
-const TAP = "omniaura/omnisynth-local";
-const tapDir = join(execFileSync("brew", ["--repository"], { encoding: "utf8", env }).trim(), "Library", "Taps", "omniaura", "homebrew-omnisynth-local");
-if (!existsSync(tapDir)) brew("tap-new", "--no-git", TAP);
-mkdirSync(join(tapDir, "Formula"), { recursive: true });
-mkdirSync(join(tapDir, "Casks"), { recursive: true });
-writeFileSync(join(tapDir, "Formula", "omnisynth.rb"), renderHomebrew("formula", { version, sha256, url: `file://${tarball.split("/").map(encodeURIComponent).join("/")}` }));
-writeFileSync(join(tapDir, "Casks", "omnisynth-app.rb"), renderHomebrew("cask", { version, sha256: "0".repeat(64) }));
+const tap = `omniaura/omnisynth-local-${process.pid}`;
+const formula = `${tap}/omnisynth`;
+const cask = `${tap}/omnisynth-app`;
+const tapDir = join(execFileSync("brew", ["--repository"], { encoding: "utf8", env }).trim(), "Library", "Taps", "omniaura", `homebrew-omnisynth-local-${process.pid}`);
+const installed = execFileSync("brew", ["list", "--formula", "--full-name"], { encoding: "utf8", env });
+if (installed.trim().split("\n").some((name) => name.split("/").at(-1) === "omnisynth")) {
+  throw new Error("Run the Homebrew QA on a runner without an existing omnisynth formula.");
+}
+brew("tap-new", "--no-git", tap);
 let operationError;
 let operationFailed = false;
 try {
-  brew("install", "--build-from-source", `${TAP}/omnisynth`);
-  brew("test", `${TAP}/omnisynth`);
-  brew("audit", "--strict", `${TAP}/omnisynth`);
-  brew("style", TAP);
+  mkdirSync(join(tapDir, "Formula"), { recursive: true });
+  mkdirSync(join(tapDir, "Casks"), { recursive: true });
+  writeFileSync(join(tapDir, "Formula", "omnisynth.rb"), renderHomebrew("formula", { version, sha256, url: pathToFileURL(tarball).href }));
+  writeFileSync(join(tapDir, "Casks", "omnisynth-app.rb"), renderHomebrew("cask", { version, sha256: "0".repeat(64) }));
+  brew("trust", "--formula", formula);
+  brew("trust", "--cask", cask);
+  brew("info", "--cask", cask);
+  brew("install", "--build-from-source", formula);
+  brew("test", formula);
+  brew("audit", "--strict", formula);
+  brew("style", tap);
   if (!process.argv.includes("--no-render")) {
     const bin = join(execFileSync("brew", ["--prefix"], { encoding: "utf8", env }).trim(), "bin", "omnisynth");
     execFileSync(bin, ["doctor"], { stdio: "inherit" });
@@ -47,12 +57,14 @@ try {
 }
 if (!keep) {
   try {
-    brew("uninstall", `${TAP}/omnisynth`);
+    brew("uninstall", "--formula", formula);
   } catch {
     /* not installed */
   }
   try {
-    brew("untap", TAP);
+    brew("untrust", "--formula", formula);
+    brew("untrust", "--cask", cask);
+    brew("untap", tap);
   } catch (error) {
     if (!operationFailed) throw error;
     console.error("Failed to untap after the test already failed:", error);

@@ -54,6 +54,10 @@ omnisynth render cli/examples/fusion-7-8.strudel --out fusion.wav --cycles 16 --
 omnisynth compose "dusty boom bap, 86 bpm" --out beat.strudel --render beat.wav --taste
 ```
 
+On Apple silicon, install the desktop app with
+`brew install --cask omniaura/tap/omnisynth-app`. Homebrew exposes the app's
+bundled CLI as `omnisynth-app-cli`.
+
 From a checkout, `bun cli/omnisynth.mjs …` runs the same commands.
 
 Full agent-facing reference and a Strudel cookbook: [docs/CLI.md](docs/CLI.md).

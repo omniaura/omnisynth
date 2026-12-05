@@ -1,4 +1,8 @@
 node_modules
 dist
+dist-electron
+release
+.tmp
 .DS_Store
 .tmp/
+dist-cli

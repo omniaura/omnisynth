@@ -109,7 +109,7 @@ jobs:
             echo
             echo "Download the signed and notarized DMG or ZIP for Apple silicon Macs."
             echo
-            echo 'The standalone CLI runs on Node 22.18 or later. Unpack the tarball and run `node cli/omnisynth.mjs --help`. The desktop app bundles the CLI and has an Install Command in PATH menu item.'
+            echo "The standalone CLI runs on Node 22.18 or later. Unpack the tarball and run \`node cli/omnisynth.mjs --help\`. The desktop app bundles the CLI and has an Install Command in PATH menu item."
           } > "$notes"
           gh release create "v$VERSION" --draft --target "$GITHUB_SHA" \
             --title "OmniSynth $VERSION" --notes-file "$notes" \

@@ -65,17 +65,27 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
   const fp = fingerprint(accountKey);
   const list = await management<{ endpoints?: Rec[] }>(accountKey, "/api/v5/inference/endpoints");
   const endpoints = list.endpoints ?? [];
+  let cached: CachedEndpointKey | undefined;
   try {
-    const cached = JSON.parse(readFileSync(endpointCachePath(), "utf8")) as CachedEndpointKey;
-    const cachedEndpoint = endpoints.find(
-      (e) => e.id === cached.endpointId && e.slug === cached.slug && e.slug.startsWith("omnisynth") && e.model === model && e.modelMode === "passthrough" && e.recordEnabled === false,
-    );
-    if (cached.key && cached.accountFingerprint === fp && cached.model === model && cachedEndpoint) return cached;
+    cached = JSON.parse(readFileSync(endpointCachePath(), "utf8")) as CachedEndpointKey;
   } catch {
     /* none cached */
   }
+  const ours = (e: Rec) => cached !== undefined && cached.accountFingerprint === fp && e.id === cached.endpointId && e.slug === cached.slug;
+  // Privacy must be known: explicit flags must say passthrough with recording off. A list
+  // response that omits them is trusted only for the endpoint this CLI provisioned itself
+  // (created with recording off and recorded in the cache), so it is never re-provisioned
+  // on every call, and an unknown endpoint is never assumed to be private.
+  const privateEndpoint = (e: Rec) =>
+    e.slug.startsWith("omnisynth") &&
+    e.model === model &&
+    (e.modelMode === undefined || e.modelMode === "passthrough") &&
+    (e.recordEnabled === undefined || e.recordEnabled === false) &&
+    ((e.modelMode !== undefined && e.recordEnabled !== undefined) || ours(e));
+  const cachedEndpoint = endpoints.find((e) => ours(e) && privateEndpoint(e));
+  if (cached?.key && cached.model === model && cachedEndpoint) return cached;
   // Only an OmniSynth endpoint configured for this model with memory recording off: requests must not run through another model's endpoint or one that records prompts.
-  let endpoint = endpoints.find((e) => e.slug.startsWith("omnisynth") && e.model === model && e.modelMode === "passthrough" && e.recordEnabled === false);
+  let endpoint = endpoints.find(privateEndpoint);
   if (!endpoint) {
     const created = await management<Rec | { endpoint: Rec }>(accountKey, "/api/v5/inference/endpoints", {
       name: "OmniSynth",

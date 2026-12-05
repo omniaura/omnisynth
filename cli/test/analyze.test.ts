@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { decodeAudioFile, readWavHeader } from "../analyze.ts";
+import { analyzePcm, decodeAudioFile, formatAnalyze, readWavHeader } from "../analyze.ts";
 import { estimateKey, estimateTempo } from "../music-features.ts";
 import { encodeWav } from "../wav.ts";
 
@@ -107,4 +107,31 @@ test("short clips report tempo and key as unavailable (null), not 0 or \"\"", ()
   assert.equal(estimateTempo([half, half], sr).bpm, null);
   assert.equal(estimateTempo([half, half], sr).alternative, null);
   assert.equal(estimateKey([half, half], sr).key, null);
+});
+
+test("a zero-length data chunk followed by LIST is empty; a streamed zero size is not", () => {
+  const pcm = encodeWav([new Float32Array(4800).fill(0.25)], 48000, 16);
+  // Empty data chunk, then a LIST chunk.
+  const list = Buffer.concat([Buffer.from("LIST"), Buffer.from([4, 0, 0, 0]), Buffer.from("INFO")]);
+  const head = Buffer.from(pcm.subarray(0, 44));
+  head.writeUInt32LE(0, 40);
+  const empty = Buffer.concat([head, list]);
+  empty.writeUInt32LE(empty.length - 8, 4);
+  const emptyFile = join(dir, "empty-data-list.wav");
+  writeFileSync(emptyFile, empty);
+  assert.equal(readWavHeader(emptyFile)?.frames, 0);
+  // Streamed: data size 0 but the samples follow directly.
+  const streamed = Buffer.from(pcm);
+  streamed.writeUInt32LE(0, 40);
+  const streamedFile = join(dir, "streamed-zero.wav");
+  writeFileSync(streamedFile, streamed);
+  assert.equal(readWavHeader(streamedFile)?.frames, 4800);
+  assert.equal(decodeAudioFile(streamedFile).channels[0].length, 4800);
+});
+
+test("tempo explains why it is unavailable", () => {
+  const sr = 48000;
+  const report = (seconds: number) => formatAnalyze(analyzePcm([new Float32Array(sr * seconds)], sr, { file: "x.wav" }));
+  assert.match(report(2), /tempo\s+unavailable \(clip shorter than 4 s\)/);
+  assert.match(report(6), /tempo\s+unavailable \(no steady onsets to measure\)/);
 });

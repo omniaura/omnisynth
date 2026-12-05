@@ -3,9 +3,9 @@
  * policies, and desktop session network filtering. Kept free of Electron runtime
  * imports so it can be unit-tested directly under Node/Bun.
  */
-import { realpathSync } from "node:fs";
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { isIP } from "node:net";
-import { basename, resolve, sep } from "node:path";
+import { basename, isAbsolute, resolve, sep } from "node:path";
 import type { ProviderId } from "../shared/ipc";
 
 export const VALID_PROVIDER_IDS: ReadonlySet<string> = new Set<ProviderId>([
@@ -38,18 +38,204 @@ export function parseQaPort(raw: unknown): string | null {
   return Number.isInteger(port) && port >= 1 && port <= 65535 ? String(port) : null;
 }
 
-/** Validate a custom OpenAI-compatible base URL: https anywhere, or http only to loopback, with no embedded credentials. */
+/** Validate an OpenAI-compatible or Ditto API base URL: https anywhere, or http only to loopback, with no embedded credentials or query/fragment. */
 export function validateCustomBaseUrl(raw: unknown): string {
   if (typeof raw !== "string" || !raw.trim()) throw new Error("custom base URL is required");
   const u = URL.parse(raw.trim());
   if (!u) throw new Error("custom base URL is not a valid URL");
   if (u.username || u.password) throw new Error("custom base URL must not contain embedded credentials");
+  if (u.search || u.hash) throw new Error("custom base URL must not contain query parameters or fragments");
   const host = u.hostname.toLowerCase();
   const loopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
   if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) {
     throw new Error("custom base URL must use https:// (or http:// on localhost/127.0.0.1/[::1])");
   }
   return u.href.replace(/\/+$/, "");
+}
+
+function advanceTomlMultiline(line: string, state: '"""' | "'''" | null): '"""' | "'''" | null {
+  let i = 0;
+  while (i < line.length) {
+    if (state !== null) {
+      if (line.startsWith(state, i)) {
+        if (state === '"""') {
+          let backslashes = 0;
+          for (let j = i - 1; j >= 0 && line[j] === "\\"; j--) backslashes++;
+          if (backslashes % 2 === 1) {
+            i += 1;
+            continue;
+          }
+        }
+        state = null;
+        i += 3;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    const ch = line[i];
+    if (ch === "#") break;
+    if (line.startsWith('"""', i)) {
+      state = '"""';
+      i += 3;
+      continue;
+    }
+    if (line.startsWith("'''", i)) {
+      state = "'''";
+      i += 3;
+      continue;
+    }
+    if (ch === '"') {
+      i += 1;
+      while (i < line.length && line[i] !== '"') {
+        i += line[i] === "\\" ? 2 : 1;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      i += 1;
+      while (i < line.length && line[i] !== "'") i += 1;
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  return state;
+}
+
+const UNSAFE_ENV_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/**
+ * Parse Codex's TOML config (`~/.codex/config.toml`) safely without a parser dependency:
+ * skips multiline string contents so embedded lines cannot spoof `base_url`/`env_key`,
+ * isolates `[[array_of_tables]]` blocks, validates `base_url` via `validateCustomBaseUrl`,
+ * and fails closed if an explicit `env_key` or `model_provider` is invalid.
+ */
+export function parseCodexConfig(text: string): { baseUrl?: string; envKey?: string; model?: string } {
+  const tables = new Map<string, Map<string, string | null>>();
+  let current = new Map<string, string | null>();
+  tables.set("", current);
+  let inMultiline: '"""' | "'''" | null = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (inMultiline !== null) {
+      inMultiline = advanceTomlMultiline(line, inMultiline);
+      continue;
+    }
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (/^\s*\[\[[^\]]+\]\]\s*(?:#.*)?$/.test(line)) {
+      // Array-of-tables entries do not belong to the preceding [table].
+      current = new Map<string, string | null>();
+      continue;
+    }
+    const header = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/.exec(line);
+    if (header) {
+      const name = header[1].trim().replace(/["']/g, "").replace(/\s*\.\s*/g, ".");
+      current = tables.get(name) ?? new Map<string, string | null>();
+      tables.set(name, current);
+      continue;
+    }
+    const kv = /^\s*([A-Za-z0-9_-]+)\s*=\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)')\s*(?:#.*)?$/.exec(line);
+    if (kv) {
+      const key = kv[1];
+      const val = kv[2] ?? kv[3] ?? "";
+      if (!current.has(key)) current.set(key, val);
+      continue;
+    }
+    // Record non-string/multiline assignments as invalid (null) so explicit invalid values fail closed.
+    const anyAssign = /^\s*([A-Za-z0-9_-]+)\s*=/.exec(line);
+    if (anyAssign && !current.has(anyAssign[1])) {
+      const closedMultiline = /^\s*[A-Za-z0-9_-]+\s*=\s*(?:"""([^"\\\r\n]*)"""|'''([^'\r\n]*)''')\s*(?:#.*)?$/.exec(line);
+      if (closedMultiline) {
+        current.set(anyAssign[1], closedMultiline[1] ?? closedMultiline[2] ?? "");
+        continue;
+      } else {
+        current.set(anyAssign[1], null);
+      }
+    }
+    inMultiline = advanceTomlMultiline(line, inMultiline);
+  }
+  const top = tables.get("")!;
+  const rawModel = top.get("model");
+  const model = typeof rawModel === "string" && rawModel.length > 0 ? rawModel : undefined;
+  const hasProvider = top.has("model_provider");
+  const provider = top.get("model_provider");
+  if (hasProvider && (typeof provider !== "string" || !provider)) {
+    return { model };
+  }
+  const scope = hasProvider ? tables.get(`model_providers.${provider}`) : top;
+  if (!scope) return { model };
+
+  const hasEnvKey = scope.has("env_key");
+  const rawEnvKey = scope.get("env_key");
+  if (hasEnvKey && (typeof rawEnvKey !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(rawEnvKey) || UNSAFE_ENV_KEYS.has(rawEnvKey))) {
+    // Never fall back to OPENAI_API_KEY when a provider explicitly configured an invalid env_key.
+    return { model };
+  }
+  const envKey = typeof rawEnvKey === "string" ? rawEnvKey : undefined;
+
+  const rawBaseUrl = scope.get("base_url");
+  let baseUrl: string | undefined;
+  if (typeof rawBaseUrl === "string" && rawBaseUrl) {
+    try {
+      baseUrl = validateCustomBaseUrl(rawBaseUrl);
+    } catch {
+      baseUrl = undefined;
+    }
+  }
+  return { baseUrl, envKey, model };
+}
+
+/**
+ * Build a portable shell command that emits marker-framed, NUL-separated `KEY=VALUE`
+ * entries via `/usr/bin/env awk` (works on macOS BSD awk and Linux gawk/mawk without `env -0`,
+ * works in both POSIX and csh-family shells without the `command` builtin, and bypasses
+ * interactive shell functions that might shadow `awk`, `printf`, or `env`).
+ */
+export function buildLoginEnvCommand(marker: string): string {
+  if (!/^[A-Za-z0-9_]+$/.test(marker)) throw new Error("invalid login-env framing marker");
+  return `/usr/bin/env awk -v m='${marker}' 'BEGIN{printf "%s%c",m,0; for(k in ENVIRON) printf "%s=%s%c",k,ENVIRON[k],0; printf "%s%c",m,0}'`;
+}
+
+/**
+ * Parse NUL-separated `KEY=VALUE` output so multiline variable values cannot forge new env keys.
+ * When `marker` is provided, extracts only the slice framed by exact `<marker>\0` start and end
+ * sentinels and returns `null` if framing is missing or ambiguous so callers do not cache partial reads.
+ */
+export function parseEnvNullSeparated(raw: string): Record<string, string>;
+export function parseEnvNullSeparated(raw: string, marker: string): Record<string, string> | null;
+export function parseEnvNullSeparated(raw: string, marker?: string): Record<string, string> | null {
+  let content = raw;
+  if (marker !== undefined) {
+    const parts = raw.split(`${marker}\0`);
+    if (parts.length !== 3) return null;
+    content = parts[1];
+  }
+  const out = Object.create(null) as Record<string, string>;
+  for (const entry of content.split("\0")) {
+    if (!entry) continue;
+    const eq = entry.indexOf("=");
+    if (eq <= 0) continue;
+    const key = entry.slice(0, eq);
+    if (UNSAFE_ENV_KEYS.has(key) || /[\u0000-\u001f\u007f]/.test(key)) continue;
+    out[key] = entry.slice(eq + 1);
+  }
+  return out;
+}
+
+/** Validate SHELL is an absolute path to an executable file before spawning it for login-env discovery. */
+export function resolveSafeLoginShell(rawShell: unknown, platform: NodeJS.Platform = process.platform): string {
+  const fallback = platform === "darwin" ? "/bin/zsh" : "/bin/sh";
+  if (typeof rawShell !== "string" || !rawShell.trim() || /[\u0000-\u001f\u007f]/.test(rawShell)) return fallback;
+  const candidate = rawShell.trim();
+  if (!isAbsolute(candidate)) return fallback;
+  try {
+    accessSync(candidate, constants.X_OK);
+    return statSync(candidate).isFile() ? candidate : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 /** Only http(s) URLs may be opened via shell.openExternal or window.open. */

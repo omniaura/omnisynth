@@ -1,4 +1,5 @@
 import type { CreditSnapshot, DittoDeviceCode, DittoEndpoint, DittoStatus } from "../shared/ipc";
+import { validateCustomBaseUrl } from "./ipc-guard";
 import { which } from "./providers";
 import { deleteSecret, getSecret, setSecret } from "./secrets";
 import { detectDittoDesktop } from "./ditto-desktop";
@@ -41,15 +42,11 @@ interface Session {
   endpoint?: DittoEndpoint;
 }
 
-/** A linked account's API host, accepted only over https (or http to this machine). */
+/** A linked account's API host, accepted only over https (or http to loopback), with no credentials, query, or fragment. */
 function trustedApiBase(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   try {
-    const url = new URL(raw);
-    // URL.hostname keeps IPv6 brackets: http://[::1]:8080 has hostname "[::1]".
-    const local = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
-    if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) return undefined;
-    return raw.replace(/\/+$/, "");
+    return validateCustomBaseUrl(raw);
   } catch {
     return undefined;
   }
@@ -112,9 +109,10 @@ export function dittoStatus(): DittoStatus {
  */
 export function routerKey(session: Session, env: NodeJS.ProcessEnv): string | undefined {
   if (session.endpointKey) return session.endpointKey;
-  // Exact host match: a substring test would accept https://evil.example/?h=router.heyditto.ai.
+  // Exact host match on a validated HTTPS URL: rejects plaintext http, credentials, query/fragment, and substring spoofs.
   try {
-    return new URL(env.ANTHROPIC_BASE_URL ?? "").hostname === "router.heyditto.ai" ? env.ANTHROPIC_AUTH_TOKEN : undefined;
+    const validated = validateCustomBaseUrl(env.ANTHROPIC_BASE_URL);
+    return new URL(validated).hostname === "router.heyditto.ai" ? env.ANTHROPIC_AUTH_TOKEN : undefined;
   } catch {
     return undefined;
   }

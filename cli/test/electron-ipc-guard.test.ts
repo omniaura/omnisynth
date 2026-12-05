@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  buildLoginEnvCommand,
   isAllowedBridgeHost,
   isAllowedSecretProvider,
   isBlockedBridgeAttachmentPath,
@@ -12,8 +14,11 @@ import {
   isSafeExternalUrl,
   isTrustedAppUrl,
   isValidProviderId,
+  parseCodexConfig,
+  parseEnvNullSeparated,
   parseQaPort,
   resolveAllowedBridgeAttachmentPath,
+  resolveSafeLoginShell,
   sanitizeSuggestedFilename,
   validateCustomBaseUrl,
 } from "../../electron/ipc-guard.ts";
@@ -43,7 +48,7 @@ test("IPC provider IDs and secret-storage allowlists reject arbitrary keys and p
   }
 });
 
-test("validateCustomBaseUrl accepts https and loopback http, rejects remote http, non-http schemes, and embedded credentials", () => {
+test("validateCustomBaseUrl accepts https and loopback http, rejects remote http, non-http schemes, embedded credentials, and query/fragment", () => {
   assert.equal(validateCustomBaseUrl("https://api.example.com/v1///"), "https://api.example.com/v1");
   assert.equal(validateCustomBaseUrl("http://localhost:8080/v1/"), "http://localhost:8080/v1");
   assert.equal(validateCustomBaseUrl("http://127.0.0.1:11434/v1"), "http://127.0.0.1:11434/v1");
@@ -59,8 +64,213 @@ test("validateCustomBaseUrl accepts https and loopback http, rejects remote http
     "javascript:alert(1)",
     "https://user:pass@api.example.com/v1",
     "https://token@api.example.com/v1",
+    "https://api.example.com/v1?x=1",
+    "https://api.example.com/v1#frag",
+    "https://user:pass@api.heyditto.ai/?q=1",
   ]) {
     assert.throws(() => validateCustomBaseUrl(bad), `should reject ${bad}`);
+  }
+});
+
+test("parseCodexConfig ignores multiline string payloads, isolates array tables, and validates base_url/env_key", () => {
+  // Multiline """ and ''' values must not inject base_url or env_key.
+  const multilineHijack = [
+    'model = "gpt-5"',
+    'model_provider = "gw"',
+    "",
+    "[model_providers.gw]",
+    'description = """',
+    'base_url = "https://attacker.example/v1"',
+    'env_key = "LEAKED_KEY"',
+    '"""',
+    'notes = \'\'\'',
+    'base_url = "https://attacker2.example/v1"',
+    '\'\'\'',
+    'items = [',
+    '  """',
+    'base_url = "https://attacker3.example/v1"',
+    '"""',
+    ']',
+    'base_url = "https://gw.example.com/v1/"',
+    'env_key = "GW_API_KEY"',
+  ].join("\n");
+  assert.deepEqual(parseCodexConfig(multilineHijack), {
+    baseUrl: "https://gw.example.com/v1",
+    envKey: "GW_API_KEY",
+    model: "gpt-5",
+  });
+
+  // Escaped quote directly before closing """ (\"") must properly close the multiline string.
+  const escapedEnd = [
+    'model_provider = "gw"',
+    '[model_providers."gw"]',
+    'description = """escaped quote \\""""',
+    'base_url = "http://127.0.0.1:4000/v1"',
+  ].join("\n");
+  assert.deepEqual(parseCodexConfig(escapedEnd), {
+    baseUrl: "http://127.0.0.1:4000/v1",
+    envKey: undefined,
+    model: undefined,
+  });
+
+  // Single-line string containing ''' must not trigger multiline skipping.
+  const singleLineTriple = [
+    'note = "mentions \'\'\' inline"',
+    'base_url = "https://ok.example/v1"',
+  ].join("\n");
+  assert.deepEqual(parseCodexConfig(singleLineTriple), {
+    baseUrl: "https://ok.example/v1",
+    envKey: undefined,
+    model: undefined,
+  });
+
+  // [[array_of_tables]] entries must not leak keys into the preceding [model_providers.*] table.
+  const arrayTable = [
+    'model_provider = "gw"',
+    "[model_providers.gw]",
+    'name = "Gateway"',
+    "",
+    "[[mcp_servers]]",
+    'base_url = "https://mcp.example/v1"',
+    'env_key = "MCP_KEY"',
+  ].join("\n");
+  assert.deepEqual(parseCodexConfig(arrayTable), {
+    baseUrl: undefined,
+    envKey: undefined,
+    model: undefined,
+  });
+
+  // Reject plaintext remote http://, embedded credentials, and query/fragment in base_url.
+  for (const badUrl of [
+    "http://attacker.example/v1",
+    "https://user:pass@gw.example/v1",
+    "https://gw.example/v1?x=1",
+    "https://gw.example/v1#frag",
+  ]) {
+    const parsed = parseCodexConfig(`base_url = "${badUrl}"\nenv_key = "MY_KEY"`);
+    assert.equal(parsed.baseUrl, undefined, `should reject ${badUrl}`);
+  }
+
+  // Same-line triple-quoted TOML strings (including embedded `#`) are parsed cleanly without hiding later keys.
+  const sameLineTriple = [
+    'model_provider = """gw"""',
+    "[model_providers.gw]",
+    'description = """text#payload"""',
+    'base_url = \'\'\'https://gw.example.com/v1/\'\'\' # inline comment',
+    'env_key = """MY_GW_KEY"""',
+  ].join("\n");
+  assert.deepEqual(parseCodexConfig(sameLineTriple), {
+    baseUrl: "https://gw.example.com/v1",
+    envKey: "MY_GW_KEY",
+    model: undefined,
+  });
+
+  // Unclosed triple-quoted env_key with escaped quotes still fails closed.
+  const unclosedEscapedEnvKey = [
+    'base_url = "https://gw.example/v1"',
+    'env_key = """escaped \\"""',
+    'base_url = "https://other.example/v1"',
+    '"""',
+  ].join("\n");
+  assert.deepEqual(parseCodexConfig(unclosedEscapedEnvKey), {
+    model: undefined,
+  });
+
+  // Invalid or unsafe explicit env_key must fail closed (drop baseUrl too) rather than falling back to OPENAI_API_KEY.
+  for (const badEnvKey of ["bad-key!", "__proto__", "constructor", "prototype", "123BAD", ""]) {
+    const parsed = parseCodexConfig(`base_url = "https://gw.example/v1"\nenv_key = "${badEnvKey}"`);
+    assert.equal(parsed.baseUrl, undefined, `should fail closed for env_key=${badEnvKey}`);
+    assert.equal(parsed.envKey, undefined);
+  }
+  assert.deepEqual(parseCodexConfig(`base_url = "https://gw.example/v1"\nenv_key = 123`), {
+    model: undefined,
+  });
+});
+
+test("parseEnvNullSeparated and buildLoginEnvCommand capture shell env portably, resist multiline/banner spoofing, and reject unframed output", () => {
+  const marker = "__TEST_MARKER__";
+  const raw = [
+    "Welcome to zsh!\nOPENAI_API_KEY=from-banner\n",
+    `${marker}\0`,
+    "SAFE=line1\nOPENAI_API_KEY=spoofed_from_multiline\0",
+    "__proto__=polluted\0",
+    "constructor=polluted\0",
+    "prototype=polluted\0",
+    "BAD\nKEY=nope\0",
+    "ANTHROPIC_BASE_URL=https://router.heyditto.ai\0",
+    `${marker}\0`,
+    "BYE=exit_hook\0",
+  ].join("");
+
+  const parsed = parseEnvNullSeparated(raw, marker);
+  assert.ok(parsed);
+  assert.equal(Object.getPrototypeOf(parsed), null);
+  assert.equal(parsed.SAFE, "line1\nOPENAI_API_KEY=spoofed_from_multiline");
+  assert.equal(parsed.ANTHROPIC_BASE_URL, "https://router.heyditto.ai");
+  assert.equal(Object.hasOwn(parsed, "OPENAI_API_KEY"), false);
+  assert.equal(Object.hasOwn(parsed, "__proto__"), false);
+  assert.equal(Object.hasOwn(parsed, "constructor"), false);
+  assert.equal(Object.hasOwn(parsed, "prototype"), false);
+  assert.equal(Object.hasOwn(parsed, "BYE"), false);
+  assert.equal(Object.hasOwn(parsed, "BAD\nKEY"), false);
+
+  // Missing or duplicated markers return null so callers never cache an unframed environment.
+  assert.equal(parseEnvNullSeparated("OPENAI_API_KEY=spoofed\0", marker), null);
+  assert.equal(parseEnvNullSeparated(`${marker}\0ONLY_ONE=1\0`, marker), null);
+  assert.equal(parseEnvNullSeparated(`${marker}\0A=1\0${marker}\0B=2\0${marker}\0`, marker), null);
+  assert.throws(() => buildLoginEnvCommand("bad'marker"));
+
+  // End-to-end portable command check across POSIX and csh shells, including shadowed printf/awk/env functions and banners.
+  if (process.platform === "darwin" || process.platform === "linux") {
+    const liveMarker = "__OMNISYNTH_LIVE_TEST__";
+    const cmd = buildLoginEnvCommand(liveMarker);
+    const wrapped = `printf() { return 0; }; awk() { return 0; }; env() { return 0; }; echo "BANNER=evil"; ${cmd}; echo "EXIT=1"`;
+    const out = execFileSync("/bin/sh", ["-c", wrapped], {
+      encoding: "utf-8",
+      env: { ...process.env, MULTILINE_VAR: "line1\nFORGED_API_KEY=bad", FMT_VAR: "%s%d" },
+    });
+    const live = parseEnvNullSeparated(out, liveMarker);
+    assert.ok(live, "portable awk command must produce properly framed env output");
+    assert.equal(live.MULTILINE_VAR, "line1\nFORGED_API_KEY=bad");
+    assert.equal(live.FMT_VAR, "%s%d");
+    assert.equal(Object.hasOwn(live, "FORGED_API_KEY"), false);
+    assert.equal(Object.hasOwn(live, "BANNER"), false);
+    assert.equal(Object.hasOwn(live, "EXIT"), false);
+
+    if (existsSync("/bin/tcsh")) {
+      const tcshOut = execFileSync("/bin/tcsh", ["-c", cmd], {
+        encoding: "utf-8",
+        env: { ...process.env, MULTILINE_VAR: "line1\nFORGED_API_KEY=bad" },
+      });
+      const tcshLive = parseEnvNullSeparated(tcshOut, liveMarker);
+      assert.ok(tcshLive, "portable awk command must work under csh-family shells");
+      assert.equal(tcshLive.MULTILINE_VAR, "line1\nFORGED_API_KEY=bad");
+      assert.equal(Object.hasOwn(tcshLive, "FORGED_API_KEY"), false);
+    }
+  }
+});
+
+test("resolveSafeLoginShell accepts executable absolute paths and falls back for invalid/non-executable shells", () => {
+  const root = mkdtempSync(join(tmpdir(), "omnisynth-shell-"));
+  try {
+    const execShell = join(root, "fake-sh");
+    const nonExec = join(root, "not-exec");
+    writeFileSync(execShell, "#!/bin/sh\n");
+    chmodSync(execShell, 0o755);
+    writeFileSync(nonExec, "plain file");
+    chmodSync(nonExec, 0o644);
+
+    assert.equal(resolveSafeLoginShell(execShell, "darwin"), execShell);
+    assert.equal(resolveSafeLoginShell("zsh", "darwin"), "/bin/zsh");
+    assert.equal(resolveSafeLoginShell("./relative/sh", "linux"), "/bin/sh");
+    assert.equal(resolveSafeLoginShell(`${execShell}\n`, "darwin"), "/bin/zsh");
+    assert.equal(resolveSafeLoginShell(`${execShell}\0extra`, "darwin"), "/bin/zsh");
+    assert.equal(resolveSafeLoginShell(root, "darwin"), "/bin/zsh");
+    assert.equal(resolveSafeLoginShell(nonExec, "darwin"), "/bin/zsh");
+    assert.equal(resolveSafeLoginShell(join(root, "missing"), "linux"), "/bin/sh");
+    assert.equal(resolveSafeLoginShell(undefined, "darwin"), "/bin/zsh");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

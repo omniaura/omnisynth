@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { bridgeDir, discoveryPath } from "../shared/bridge-discovery";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { app, BrowserWindow } from "electron";
 import type { Attachment, RendererBridgeInfo } from "../shared/ipc";
@@ -147,10 +147,23 @@ export class Bridge {
     this.server = server;
     this.info = { port, token, pid: process.pid, version: app.getVersion(), appPath: app.getPath("exe"), startedAt: new Date().toISOString(), protocol: 1 };
     try {
-      mkdirSync(bridgeDir(), { recursive: true, mode: 0o700 });
+      const dir = bridgeDir();
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      chmodSync(dir, 0o700);
       const path = discoveryPath();
-      writeFileSync(path, JSON.stringify(this.info, null, 2), { mode: 0o600 });
-      chmodSync(path, 0o600);
+      const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+      try {
+        writeFileSync(tmp, JSON.stringify(this.info, null, 2), { mode: 0o600, flag: "wx" });
+        chmodSync(tmp, 0o600);
+        renameSync(tmp, path);
+      } catch (writeErr) {
+        try {
+          rmSync(tmp, { force: true });
+        } catch {
+          /* ignore */
+        }
+        throw writeErr;
+      }
     } catch (err) {
       this.stop();
       throw err;

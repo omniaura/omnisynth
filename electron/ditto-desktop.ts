@@ -57,8 +57,14 @@ export function detectDittoDesktop(): DittoDesktopInstall | null {
     const secret = join(userdata, "secrets", "ditto-account.bin");
     if (existsSync(secret)) {
       try {
-        const parsed = JSON.parse(readFileSync(secret, "utf8")) as { apiKey?: string; apiBaseUrl?: string; linkedAt?: string };
-        if (parsed.apiKey && parsed.apiBaseUrl) found.account = { apiKey: parsed.apiKey, apiBaseUrl: parsed.apiBaseUrl, linkedAt: parsed.linkedAt, home };
+        const parsed: unknown = JSON.parse(readFileSync(secret, "utf8"));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const rec = parsed as Record<string, unknown>;
+          const apiKey = typeof rec.apiKey === "string" && rec.apiKey.trim() ? rec.apiKey : undefined;
+          const apiBaseUrl = typeof rec.apiBaseUrl === "string" && rec.apiBaseUrl.trim() ? rec.apiBaseUrl : undefined;
+          const linkedAt = typeof rec.linkedAt === "string" ? rec.linkedAt : undefined;
+          if (apiKey && apiBaseUrl) found.account = { apiKey, apiBaseUrl, linkedAt, home };
+        }
       } catch {
         /* unreadable: treat as not linked */
       }

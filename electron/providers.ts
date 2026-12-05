@@ -1,9 +1,10 @@
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { execFile } from "node:child_process";
 import type { ProviderId, ProviderInfo } from "../shared/ipc";
-import { isValidProviderId } from "./ipc-guard";
+import { buildLoginEnvCommand, isValidProviderId, parseCodexConfig, parseEnvNullSeparated, resolveSafeLoginShell, validateCustomBaseUrl } from "./ipc-guard";
 import { getSecret } from "./secrets";
 import { dittoRouterBaseUrl, readDittoSession, routerKey } from "./ditto";
 
@@ -19,46 +20,34 @@ export interface ResolvedProvider {
 
 function readJson(path: string): Record<string, unknown> | undefined {
   try {
-    return JSON.parse(readFileSync(path, "utf-8")) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf-8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
   } catch {
     return undefined;
   }
 }
 
-/** Reads a TOML-ish `key = "value"` from a small config file without a parser dependency. */
+function ownString(obj: Record<string, unknown> | undefined, key: string): string | undefined {
+  if (!obj || !Object.hasOwn(obj, key)) return undefined;
+  const val = obj[key];
+  return typeof val === "string" && val.length > 0 ? val : undefined;
+}
+
+function asRecord(val: unknown): Record<string, unknown> | undefined {
+  return val && typeof val === "object" && !Array.isArray(val) ? (val as Record<string, unknown>) : undefined;
+}
+
 /**
  * Codex's active provider: `base_url`/`env_key` from the `[model_providers.<name>]`
  * table named by top-level `model_provider` (or top-level keys when none is
  * set), so a key is never paired with another provider's host.
  */
 function codexConfig(path: string): { baseUrl?: string; envKey?: string; model?: string } {
-  let text: string;
   try {
-    text = readFileSync(path, "utf-8");
+    return parseCodexConfig(readFileSync(path, "utf-8"));
   } catch {
     return {};
   }
-  const tables: Array<{ name: string; body: string }> = [];
-  let current = { name: "", body: "" };
-  // Track multiline strings ("""…""" / '''…''') so a "[table]" line inside one is not taken as a header.
-  let inMultiline: string | null = null;
-  for (const line of text.split(/\r?\n/)) {
-    const delims = line.match(/"""|'''/g) ?? [];
-    let opened: string | null = inMultiline;
-    for (const d of delims) opened = opened === null ? d : opened === d ? null : opened;
-    const header = inMultiline === null && /^\s*\[([^\]]+)\]\s*(?:#.*)?$/.exec(line);
-    inMultiline = opened;
-    if (header) {
-      tables.push(current);
-      current = { name: header[1].trim().replace(/"/g, ""), body: "" };
-    } else current.body += line + "\n";
-  }
-  tables.push(current);
-  const get = (body: string | undefined, key: string) => body?.match(new RegExp(`^\\s*${key}\\s*=\\s*(?:"([^"]+)"|'([^']+)')`, "m"))?.slice(1).find((value) => value !== undefined);
-  const top = tables[0].body;
-  const provider = get(top, "model_provider");
-  const scope = provider ? tables.find((t) => t.name === `model_providers.${provider}`)?.body : top;
-  return { baseUrl: get(scope, "base_url"), envKey: get(scope, "env_key"), model: get(top, "model") };
 }
 
 /**
@@ -94,15 +83,19 @@ export function warmLoginEnv(): Promise<void> {
   // A failing shell profile is retried at most once a minute.
   if (loginEnvFailedAt && Date.now() - loginEnvFailedAt < 60_000) return Promise.resolve();
   return (warming = new Promise<void>((resolve) => {
-    const shell = process.env.SHELL || "/bin/zsh";
-    execFile(shell, ["-ilc", "env"], { encoding: "utf-8", timeout: 4000 }, (error, out) => {
+    const shell = resolveSafeLoginShell(process.env.SHELL);
+    const marker = `__OMNISYNTH_ENV_${randomBytes(8).toString("hex")}__`;
+    // Uses `/usr/bin/env awk` (no `env -0` or POSIX-only `command` builtin) so macOS/Linux and POSIX/csh shells all work.
+    const cmd = buildLoginEnvCommand(marker);
+    execFile(shell, ["-ilc", cmd], { encoding: "utf-8", timeout: 4000, maxBuffer: 2 * 1024 * 1024 }, (error, out) => {
       if (!error && !cachedLoginEnv) {
-        const env: NodeJS.ProcessEnv = { ...process.env };
-        for (const line of out.split("\n")) {
-          const i = line.indexOf("=");
-          if (i > 0) env[line.slice(0, i)] = line.slice(i + 1);
+        const parsed = parseEnvNullSeparated(out, marker);
+        if (!parsed) {
+          loginEnvFailedAt = Date.now();
+        } else {
+          const env = Object.assign(Object.create(null), process.env, parsed) as NodeJS.ProcessEnv;
+          cachedLoginEnv = env;
         }
-        cachedLoginEnv = env;
       } else if (error) loginEnvFailedAt = Date.now();
       warming = null;
       resolve();
@@ -119,7 +112,7 @@ let loginEnvFailedAt = 0;
  */
 export function loginEnv(): NodeJS.ProcessEnv {
   if (cachedLoginEnv) return cachedLoginEnv;
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  const env = Object.assign(Object.create(null), process.env) as NodeJS.ProcessEnv;
   if (process.platform !== "darwin" && process.platform !== "linux") return (cachedLoginEnv = env);
   // Never spawn the login shell synchronously from provider/IPC paths: start the
   // asynchronous read (cached once it succeeds) and answer with the inherited env.
@@ -130,9 +123,9 @@ export function loginEnv(): NodeJS.ProcessEnv {
 function claudeCodeProvider(): ProviderInfo {
   const env = loginEnv();
   const settings = readJson(join(homedir(), ".claude", "settings.json"));
-  const settingsEnv = (settings?.env as Record<string, string> | undefined) ?? {};
-  const baseUrl = env.ANTHROPIC_BASE_URL || settingsEnv.ANTHROPIC_BASE_URL;
-  const token = env.ANTHROPIC_AUTH_TOKEN || settingsEnv.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY;
+  const settingsEnv = asRecord(settings?.env);
+  const baseUrl = env.ANTHROPIC_BASE_URL || ownString(settingsEnv, "ANTHROPIC_BASE_URL");
+  const token = env.ANTHROPIC_AUTH_TOKEN || ownString(settingsEnv, "ANTHROPIC_AUTH_TOKEN") || env.ANTHROPIC_API_KEY;
   // A configured gateway works without the claude CLI; the CLI only refines the note.
   if (!baseUrl || !token) {
     const installed = which("claude");
@@ -146,7 +139,18 @@ function claudeCodeProvider(): ProviderInfo {
         : "claude CLI not found",
     };
   }
-  const url = baseUrl.replace(/\/+$/, "");
+  let url: string;
+  try {
+    url = validateCustomBaseUrl(baseUrl);
+  } catch (error) {
+    return {
+      id: "claude-code",
+      label: "Claude Code",
+      baseUrl: "",
+      authenticated: false,
+      note: `ANTHROPIC_BASE_URL is not a trusted gateway URL: ${(error as Error).message}`,
+    };
+  }
   if (new URL(url).hostname === "api.anthropic.com") {
     return {
       id: "claude-code",
@@ -162,7 +166,7 @@ function claudeCodeProvider(): ProviderInfo {
     baseUrl: url.endsWith("/v1") ? url : `${url}/v1`,
     authenticated: true,
     source: "ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN",
-    defaultModel: env.ANTHROPIC_MODEL || settingsEnv.ANTHROPIC_MODEL || "",
+    defaultModel: env.ANTHROPIC_MODEL || ownString(settingsEnv, "ANTHROPIC_MODEL") || "",
   };
 }
 
@@ -173,11 +177,12 @@ function codexProvider(): ProviderInfo {
   }
   const { baseUrl, envKey, model } = codexConfig(cfg);
   const envKeyName = envKey || "OPENAI_API_KEY";
-  const key = loginEnv()[envKeyName];
+  const env = loginEnv();
+  const key = Object.hasOwn(env, envKeyName) ? env[envKeyName] : undefined;
   if (!baseUrl || !key) {
     return { id: "codex", label: "Codex", baseUrl: "", authenticated: false, note: "Codex found but no OpenAI-compatible provider configured" };
   }
-  return { id: "codex", label: "Codex's provider", baseUrl: baseUrl.replace(/\/+$/, ""), authenticated: true, source: cfg, defaultModel: model };
+  return { id: "codex", label: "Codex's provider", baseUrl, authenticated: true, source: cfg, defaultModel: model };
 }
 
 function opencodeProvider(): ProviderInfo {
@@ -185,8 +190,8 @@ function opencodeProvider(): ProviderInfo {
   if (!which("opencode") && !auth) {
     return { id: "opencode", label: "OpenCode", baseUrl: "", authenticated: false, note: "opencode CLI not found" };
   }
-  const or = auth?.openrouter as { key?: string } | undefined;
-  if (or?.key) {
+  const key = ownString(asRecord(auth?.openrouter), "key");
+  if (key) {
     return { id: "opencode", label: "OpenCode (OpenRouter key)", baseUrl: OPENROUTER_URL, authenticated: true, source: "~/.local/share/opencode/auth.json" };
   }
   return { id: "opencode", label: "OpenCode", baseUrl: "", authenticated: false, note: "OpenCode found but no OpenAI-compatible key stored" };
@@ -194,7 +199,7 @@ function opencodeProvider(): ProviderInfo {
 
 async function ollamaProvider(): Promise<ProviderInfo> {
   try {
-    const res = await fetch("http://127.0.0.1:11434/api/tags", { signal: AbortSignal.timeout(800) });
+    const res = await fetch("http://127.0.0.1:11434/api/tags", { redirect: "error", signal: AbortSignal.timeout(800) });
     if (res.ok) {
       const body = (await res.json()) as { models?: Array<{ name: string }> };
       // Skip embedding-only models; prefer something that can follow tool-calling prompts.
@@ -256,14 +261,35 @@ function openrouterProvider(): ProviderInfo {
 }
 
 function customProvider(): ProviderInfo {
-  const baseUrl = getSecret("custom.baseUrl");
-  return {
-    id: "custom",
-    label: "Custom OpenAI-compatible",
-    baseUrl: baseUrl ?? "",
-    authenticated: Boolean(baseUrl),
-    defaultModel: getSecret("custom.model"),
-  };
+  const rawBaseUrl = getSecret("custom.baseUrl");
+  if (!rawBaseUrl) {
+    return {
+      id: "custom",
+      label: "Custom OpenAI-compatible",
+      baseUrl: "",
+      authenticated: false,
+      defaultModel: getSecret("custom.model"),
+    };
+  }
+  try {
+    const baseUrl = validateCustomBaseUrl(rawBaseUrl);
+    return {
+      id: "custom",
+      label: "Custom OpenAI-compatible",
+      baseUrl,
+      authenticated: true,
+      defaultModel: getSecret("custom.model"),
+    };
+  } catch (error) {
+    return {
+      id: "custom",
+      label: "Custom OpenAI-compatible",
+      baseUrl: "",
+      authenticated: false,
+      defaultModel: getSecret("custom.model"),
+      note: `Stored custom base URL is invalid: ${(error as Error).message}`,
+    };
+  }
 }
 
 /** One provider's failure (e.g. an unreadable stored secret) must not hide the others. */
@@ -318,19 +344,20 @@ export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider>
     case "claude-code": {
       // Mirror claudeCodeProvider(): detection accepts a token from ~/.claude/settings.json too.
       const settings = readJson(join(homedir(), ".claude", "settings.json"));
-      const settingsEnv = (settings?.env as Record<string, string> | undefined) ?? {};
-      return { baseUrl: info.baseUrl, apiKey: env.ANTHROPIC_AUTH_TOKEN || settingsEnv.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY };
+      const settingsEnv = asRecord(settings?.env);
+      return { baseUrl: info.baseUrl, apiKey: env.ANTHROPIC_AUTH_TOKEN || ownString(settingsEnv, "ANTHROPIC_AUTH_TOKEN") || env.ANTHROPIC_API_KEY };
     }
     case "codex": {
       // Host and key from one read of the config, so an edit between detection and here cannot pair them wrongly.
       const { baseUrl, envKey } = codexConfig(join(homedir(), ".codex", "config.toml"));
-      const apiKey = env[envKey || "OPENAI_API_KEY"];
+      const envKeyName = envKey || "OPENAI_API_KEY";
+      const apiKey = Object.hasOwn(env, envKeyName) ? env[envKeyName] : undefined;
       if (!baseUrl || !apiKey) throw new Error("Codex configuration changed while resolving the provider; try again");
-      return { baseUrl: baseUrl.replace(/\/+$/, ""), apiKey };
+      return { baseUrl, apiKey };
     }
     case "opencode": {
       const auth = readJson(join(homedir(), ".local", "share", "opencode", "auth.json"));
-      return { baseUrl: info.baseUrl, apiKey: (auth?.openrouter as { key?: string } | undefined)?.key };
+      return { baseUrl: info.baseUrl, apiKey: ownString(asRecord(auth?.openrouter), "key") };
     }
     case "ollama":
       return { baseUrl: info.baseUrl, apiKey: "ollama" };

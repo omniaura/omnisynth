@@ -52,7 +52,7 @@ try {
     try {
       info = JSON.parse(readFileSync(join(profile, "bridge.json"), "utf8"));
     } catch (error) {
-      if (error?.code !== "ENOENT" || Date.now() >= deadline) throw error;
+      if ((error?.code !== "ENOENT" && !(error instanceof SyntaxError)) || Date.now() >= deadline) throw error;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   }

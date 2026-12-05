@@ -33,10 +33,12 @@ jobs:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
       - run: bun run typecheck
       - run: bun run build
-      - name: Unit tests defined by this tree
+      - name: Unit tests (every src/**/*.test.ts)
+        run: bun test ./src
+      - name: CLI and release tests defined by this tree
         run: |
           set -euo pipefail
-          for script in test:engine test:ui test:cli test:release; do
+          for script in test:cli test:release; do
             if jq -e --arg s "$script" '.scripts[$s]' package.json >/dev/null; then
               echo "::group::$script"
               bun run "$script"

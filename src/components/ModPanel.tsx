@@ -84,7 +84,7 @@ export default function ModPanel() {
                 <span class="mod-src">every {rule.every}b{rule.prob !== undefined && rule.prob < 1 ? ` p${rule.prob}` : ""}</span>
                 <span class="mod-target">{rule.ops.map((o) => o.type).join(" · ")}</span>
                 <span class="mod-value">×{rule.fired ?? 0}{rule.max_generations ? `/${rule.max_generations}` : ""}</span>
-                <button class="chip" onClick={() => engine.applyRule(track, rule)} title="Evolve now">
+                <button class="chip" onClick={() => engine.evolveNow(track, index)} title="Evolve now">
                   ▸
                 </button>
                 <button class="chip danger" onClick={() => {

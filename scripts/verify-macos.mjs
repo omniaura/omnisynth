@@ -1,0 +1,90 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
+import { resolve, join } from "node:path";
+import { withCleanup } from "./with-cleanup.mjs";
+
+if (process.platform !== "darwin") throw new Error("macOS artifact verification requires a Mac.");
+const signed = !process.argv.includes("--unsigned");
+const run = (command, args) => execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+const digest = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
+const selectedIconSha256 = "9d94363ab870b79a8f972fcab737a2d4fa846769df058666e96109fc97ff77fc";
+assert.equal(digest("build/icon.icns"), selectedIconSha256, "Source icon differs from the owner-selected Light loom icon");
+const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+const sourceSha = run("git", ["rev-parse", "HEAD"]).trim();
+const dmg = resolve(`release/OmniSynth-${pkg.version}-mac-arm64.dmg`);
+const zip = resolve(`release/OmniSynth-${pkg.version}-mac-arm64.zip`);
+assert.ok(existsSync(dmg) && existsSync(zip), "Both DMG and ZIP must exist");
+run("/usr/bin/hdiutil", ["verify", dmg]);
+if (signed) {
+  run("/usr/bin/codesign", ["--verify", "--strict", "--verbose=2", dmg]);
+  run("/usr/bin/xcrun", ["stapler", "validate", dmg]);
+}
+mkdirSync(".tmp", { recursive: true });
+const root = mkdtempSync(resolve(".tmp/artifact-qa-"));
+const mount = join(root, "mount");
+const zipDir = join(root, "zip");
+const unpacked = resolve("release/mac-arm64/OmniSynth.app");
+let mountedDisk = false;
+await withCleanup(async () => {
+  mkdirSync(mount);
+  run("/usr/bin/ditto", ["-x", "-k", zip, zipDir]);
+  run("/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-mountpoint", mount, dmg]);
+  mountedDisk = true;
+  const mounted = join(mount, "OmniSynth.app");
+  for (const app of [unpacked, mounted, join(zipDir, "OmniSynth.app")]) {
+    const plist = (key) => run("/usr/libexec/PlistBuddy", ["-c", `Print :${key}`, join(app, "Contents/Info.plist")]).trim();
+    assert.equal(plist("CFBundleIdentifier"), "com.omniaura.omnisynth");
+    assert.equal(plist("CFBundleExecutable"), "OmniSynth");
+    assert.equal(plist("CFBundleURLTypes:0:CFBundleURLSchemes:0"), "omnisynth");
+    const iconName = plist("CFBundleIconFile");
+    const iconFile = iconName.endsWith(".icns") ? iconName : `${iconName}.icns`;
+    assert.equal(digest(join(app, "Contents/Resources", iconFile)), selectedIconSha256, "Packaged app icon differs from the selected Light loom icon");
+    for (const file of ["Contents/MacOS/OmniSynth", "Contents/Resources/app.asar",
+      "Contents/Resources/licensing/LICENSE", "Contents/Resources/licensing/THIRD_PARTY_NOTICES.txt",
+      "Contents/Resources/licensing/source/electron/bridge.ts", "Contents/Resources/licensing/source/bun.lock"]) {
+      assert.equal(digest(join(app, file)), digest(join(unpacked, file)), "DMG/ZIP payload mismatch");
+    }
+    const licensing = join(app, "Contents/Resources/licensing");
+    assert.equal(readFileSync(join(licensing, "BUILD_SHA"), "utf8").trim(), sourceSha, "Packaged build does not match this checkout commit");
+    assert.equal(digest(join(licensing, "LICENSE")), digest("LICENSE"), "Packaged application license mismatch");
+    assert.equal(digest(join(licensing, "source/electron/bridge.ts")), digest("electron/bridge.ts"), "Corresponding source mismatch");
+    assert.equal(digest(join(licensing, "source/cli/main.ts")), digest("cli/main.ts"), "Bundled CLI corresponding source mismatch");
+    const inventory = JSON.parse(readFileSync(join(licensing, "source/dependency-inventory.json"), "utf8"));
+    assert.ok(inventory.some((p) => p.name === "hydra-synth"), "Hydra source/notices missing");
+    assert.ok(inventory.some((p) => p.name === "tone"), "Tone source/notices missing");
+    assert.ok(inventory.some((p) => p.name === "@strudel/web"), "Strudel source/notices missing");
+    const upstream = JSON.parse(readFileSync("third-party/strudel-source.json", "utf8"));
+    assert.equal(digest(join(licensing, "upstream/strudel-source.tar.gz")), upstream.sha256, "Preferred-form Strudel source missing or mismatched");
+    // The bundled `omnisynth` CLI: launcher, precompiled JS and render page, runnable with no Node on PATH.
+    const launcher = join(app, "Contents/Resources/bin/omnisynth");
+    for (const file of ["Contents/Resources/bin/omnisynth", "Contents/Resources/omnisynth-cli/cli/omnisynth.mjs",
+      "Contents/Resources/omnisynth-cli/dist-cli/render-page/index.html", "Contents/Resources/omnisynth-cli/LICENSE"]) {
+      assert.equal(digest(join(app, file)), digest(join(unpacked, file)), "Bundled CLI payload mismatch");
+    }
+    assert.ok(statSync(launcher).mode & 0o111, "Bundled omnisynth launcher is not executable");
+    assert.ok(!readFileSync(join(app, "Contents/Resources/omnisynth-cli/cli/omnisynth.mjs"), "utf8").includes("/Users/"), "Bundled CLI embeds a local path");
+    const cliVersion = execFileSync(launcher, ["--version"], { encoding: "utf8", env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME ?? "/tmp" }, timeout: 60000 }).trim();
+    assert.equal(cliVersion, pkg.version, "Bundled omnisynth --version mismatch");
+    if (signed) {
+      run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", app]);
+      const details = spawnSync("/usr/bin/codesign", ["-dv", "--verbose=4", app], { encoding: "utf8" });
+      assert.equal(details.status, 0);
+      assert.match(details.stderr, /TeamIdentifier=HS4W876DT9(?:\n|$)/);
+      assert.match(details.stderr, /Authority=Developer ID Application: Omni Aura LLC/);
+      assert.match(details.stderr, /flags=.*runtime/);
+      run("/usr/sbin/spctl", ["--assess", "--type", "execute", "--verbose=2", app]);
+      run("/usr/bin/xcrun", ["stapler", "validate", app]);
+    }
+  }
+  execFileSync(process.execPath, ["scripts/package-smoke.mjs", join(mount, "OmniSynth.app/Contents/MacOS/OmniSynth")], { stdio: "inherit" });
+}, [
+  () => { if (mountedDisk) { try { run("/usr/bin/hdiutil", ["detach", mount]); } catch { run("/usr/bin/hdiutil", ["detach", "-force", mount]); } mountedDisk = false; } },
+  () => rmSync(zipDir, { recursive: true, force: true }),
+  () => { if (!mountedDisk) rmSync(root, { recursive: true, force: true }); },
+]);
+const files = [dmg, zip];
+writeFileSync("release/SHA256SUMS.txt", files.map((path) => `${digest(path)}  ${path.slice(path.lastIndexOf("/") + 1)}\n`).join(""));
+writeFileSync("release/provenance.json", JSON.stringify({ repository: "omniaura/omnisynth", sourceSha, workflowSha: process.env.GITHUB_SHA || null, runId: process.env.GITHUB_RUN_ID || null, version: pkg.version, architecture: "arm64", iconSha256: digest("build/icon.icns"), signed, notarizationVerified: signed, published: false, updaterEnabled: false }, null, 2));
+console.log(`Verified DMG and ZIP; signing/notarization checked=${signed}. Publication and updater remain inactive.`);

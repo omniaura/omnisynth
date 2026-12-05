@@ -312,8 +312,11 @@ export function toolDefinitions(): ChatToolDefinition[] {
 
 function argNum(args: Record<string, unknown>, k: string): number | undefined {
   const v = args[k];
-  if (typeof v === "number") return v;
-  if (typeof v === "string" && v.trim() !== "" && !Number.isNaN(Number(v))) return Number(v);
+  if (typeof v === "number") return Number.isFinite(v) ? v : undefined;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : undefined;
+  }
   return undefined;
 }
 

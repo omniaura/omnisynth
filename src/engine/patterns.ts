@@ -328,10 +328,10 @@ export function normalizeNote(name: string): string {
 }
 
 /** Parses a notes argument that may arrive as JSON text or as an array. */
-export function parseSteps(input: unknown): Step[] {
+export function parseSteps(input: unknown, max = MAX_STEPS): Step[] {
   const raw = typeof input === "string" ? (JSON.parse(input) as unknown) : input;
   if (!Array.isArray(raw)) throw new Error("notes must be a JSON array of step objects");
-  if (raw.length > MAX_STEPS) throw new Error(`notes array exceeds maximum length of ${MAX_STEPS} steps`);
+  if (raw.length > max) throw new Error(`notes array exceeds maximum length of ${max} steps`);
   return raw.map((s) => {
     if (s === null || s === "-" || s === "." || s === "~") return { rest: true };
     if (typeof s === "string") return /^(x|X)$/.test(s) ? { hit: true } : { note: s };

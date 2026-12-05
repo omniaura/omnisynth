@@ -1,6 +1,6 @@
 import * as Tone from "tone";
 import { DRUM_INSTRUMENTS, INSTRUMENT_PRESETS, MEMBRANE_INSTRUMENTS, MONO_TYPES, type EffectConfig, type Patch, type SynthType } from "./presets";
-import { STEPS_PER_BAR, expandToBars, isValidMeter, meterOrThrow, parseSteps, stepFires, stepsPerBar, type Pattern, type Step, type Subdivision } from "./patterns";
+import { MAX_EXPANDED_STEPS, STEPS_PER_BAR, expandToBars, isValidMeter, meterOrThrow, parseSteps, stepFires, stepsPerBar, type Pattern, type Step, type Subdivision } from "./patterns";
 import { ModMatrix, type Automation, type Modulation, type ParamHandle } from "./modulation";
 import { applyOp, constrain, parseRules, type EvolveContext, type EvolveRule } from "./evolution";
 
@@ -258,6 +258,7 @@ function sanitizePlainValue(value: unknown, depth: number): unknown {
       if (!isSafeParamSegment(k)) continue;
       const clean = sanitizePlainValue(v, depth + 1);
       if (clean === undefined) continue;
+      // Deliberately clamp voice/oscillator allocation keys at any nesting depth (e.g. PolySynth voice/oscillator options).
       if (k === "count" && typeof clean === "number") out[k] = Math.max(1, Math.min(8, Math.round(clean)));
       else if (k === "spread" && typeof clean === "number") out[k] = Math.max(0, Math.min(100, clean));
       else if (k === "maxPolyphony" && typeof clean === "number") out[k] = Math.max(1, Math.min(32, Math.round(clean)));
@@ -1133,7 +1134,16 @@ export class AudioEngine {
   updateTrack(id: string, updates: Partial<Omit<TrackConfig, "id">> & { notes?: Step[] }): TrackState {
     const track = this.tracks.get(id);
     if (!track) throw new Error(`no track "${id}"`);
-    const config: TrackConfig = { ...track.config, ...updates, id, pattern: { ...track.config.pattern, ...(updates.pattern ?? {}) } };
+    const safeVolume = updates.volume !== undefined ? clampFinite(updates.volume, track.config.volume, -60, 6) : track.config.volume;
+    const safePan = updates.pan !== undefined ? clampFinite(updates.pan, track.config.pan ?? 0, -1, 1) : track.config.pan;
+    const config: TrackConfig = {
+      ...track.config,
+      ...updates,
+      id,
+      volume: safeVolume,
+      pan: safePan,
+      pattern: { ...track.config.pattern, ...(updates.pattern ?? {}) },
+    };
     if (updates.notes) config.pattern = { ...config.pattern, notes: updates.notes };
 
     const needsRebuild =
@@ -1158,8 +1168,8 @@ export class AudioEngine {
       if (section) section.trackPatterns[id] = updates.notes;
     }
     this.applySectionPatterns();
-    if (updates.volume !== undefined) track.channel.volume.rampTo(updates.volume, 0.05);
-    if (updates.pan !== undefined) track.panner.pan.rampTo(updates.pan, 0.05);
+    if (updates.volume !== undefined) track.channel.volume.rampTo(safeVolume, 0.05);
+    if (updates.pan !== undefined) track.panner.pan.rampTo(safePan ?? 0, 0.05);
     this.emitChange();
     return this.trackState(track);
   }
@@ -1627,7 +1637,8 @@ export class AudioEngine {
         for (const [trackId, patternSteps] of Object.entries(s.trackPatterns)) {
           if (!isSafeEngineKey(trackId)) continue;
           try {
-            cleanPatterns[trackId] = parseSteps(patternSteps);
+            // Section patterns legitimately expand up to MAX_EXPANDED_STEPS (e.g., 256 bars of 32n = 8192 steps).
+            cleanPatterns[trackId] = parseSteps(patternSteps, MAX_EXPANDED_STEPS);
           } catch (err) {
             console.warn(`skip section ${s.id} pattern for ${trackId}:`, (err as Error).message);
           }

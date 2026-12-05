@@ -1,6 +1,7 @@
 // Run with `bun run test:engine` (bun test src/engine src/library).
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import * as Tone from "tone";
 import { AudioEngine, MAX_SECTION_BARS, isAllowedSynthType, isSafeEngineKey, isSafeParamSegment, sanitizeFxList } from "./engine";
 import { applyOp, cellular, genetic, lsystem, parseRules, type EvolveContext } from "./evolution";
 import { ModMatrix } from "./modulation";
@@ -164,6 +165,97 @@ describe("importSong validation", () => {
         }),
         /invalid track id/,
       );
+    }
+  });
+
+  test("importSong rejects malicious customPatches (Player/__proto__/toString/builtin overwrite) and round-trips 256-bar 32n sections (8192 steps)", async () => {
+    const prevContext = Tone.getContext();
+    const fakeTransport = {
+      bpm: { value: 120, rampTo() {}, cancelScheduledValues() {}, setValueAtTime() {} },
+      timeSignature: [4, 4],
+      stop() {},
+      position: 0,
+    };
+    Tone.setContext({ transport: fakeTransport, state: "running" } as unknown as Tone.BaseContext);
+    const originalKick = INSTRUMENT_PRESETS.kick;
+    const eng = new AudioEngine();
+    (eng as unknown as { init: () => Promise<void> }).init = async () => {
+      (eng as unknown as { started: boolean }).started = true;
+    };
+    (eng as unknown as { setMasterFx: () => void }).setMasterFx = () => {};
+    (eng as unknown as { addTrack: (cfg: import("./engine").TrackConfig) => unknown }).addTrack = (cfg) => {
+      (eng.tracks as unknown as Map<string, unknown>).set(cfg.id, {
+        config: cfg,
+        current: cfg.pattern,
+        seed: cfg.pattern.notes,
+        muted: false,
+        solo: false,
+        rules: [],
+        fxSlots: [],
+        effects: [],
+        synth: { dispose() {} },
+        loop: { stop() {}, dispose() {} },
+        panner: { pan: { value: cfg.pan ?? 0, rampTo(v: number) { this.value = v; } }, dispose() {} },
+        channel: { volume: { value: cfg.volume, rampTo(v: number) { this.value = v; } }, dispose() {} },
+        meter: { dispose() {} },
+      });
+    };
+
+    try {
+      const maliciousPatches = JSON.parse(
+        JSON.stringify([
+          { id: "evil-player", type: "Player", options: { url: "https://attacker.invalid/a.wav" } },
+          { id: "__proto__", type: "Synth", options: { polluted: true } },
+          { id: "toString", type: "Synth", options: {} },
+          { id: "kick", type: "Synth", options: { oscillator: { type: "square" } } },
+          { id: "valid-custom-import", type: "Synth", options: { oscillator: { type: "fatsawtooth", count: 99 } } },
+        ]),
+      );
+
+      // Build an 8192-step section pattern (256 bars * 32n in 4/4) with a custom edit on the final step.
+      const expanded = expandToBars([{ hit: true }], "32n", MAX_SECTION_BARS, 4, 4);
+      assert.equal(expanded.length, 8192);
+      expanded[8191] = { hit: true, velocity: 0.42 };
+
+      await eng.importSong({
+        version: 3,
+        timestamp: 0,
+        bpm: Number.NaN,
+        timeSignature: [4, 4],
+        key: "C",
+        scale: "minor",
+        tracks: [{ id: "hats", name: "Hats", instrument: "hihat", volume: -6, pattern: { subdivision: "32n", notes: [{ hit: true }] } }],
+        sections: [{ id: "drop", name: "Drop", bars: MAX_SECTION_BARS, trackPatterns: { hats: expanded } }],
+        arrangement: ["drop"],
+        customPatches: maliciousPatches,
+      });
+
+      assert.equal(eng.bpm, 120, "NaN bpm must fall back to 120");
+      assert.equal(Object.hasOwn(INSTRUMENT_PRESETS, "evil-player"), false, "disallowed Tone.Player patch must be skipped");
+      assert.equal(Object.hasOwn(INSTRUMENT_PRESETS, "toString"), false, "unsafe patch id toString must be skipped");
+      assert.equal((Object.prototype as Record<string, unknown>).polluted, undefined, "__proto__ patch must not pollute prototype");
+      assert.equal(INSTRUMENT_PRESETS.kick, originalKick, "built-in preset kick must not be overwritten");
+      assert.equal(Object.hasOwn(INSTRUMENT_PRESETS, "valid-custom-import"), true, "valid custom patch must load");
+      assert.equal((INSTRUMENT_PRESETS["valid-custom-import"].options.oscillator as Record<string, unknown>).count, 8);
+
+      // Verify the 8192-step 256-bar 32n section round-trips without being dropped.
+      const exported = eng.exportSong("Long Section");
+      assert.equal(exported.sections[0].trackPatterns.hats.length, 8192);
+      await eng.importSong(exported);
+      const reloaded = eng.sections.get("drop")?.trackPatterns.hats;
+      assert.equal(reloaded?.length, 8192, "256-bar 32n section pattern must round-trip intact");
+      assert.equal(reloaded?.[8191]?.velocity, 0.42, "per-section edit at step 8191 must be preserved");
+
+      // updateTrack clamps non-finite/out-of-range volume and pan.
+      const updated = eng.updateTrack("hats", { volume: Number.POSITIVE_INFINITY, pan: Number.NaN });
+      assert.equal(updated.volume, -6);
+      assert.equal(updated.pan, 0);
+      const clamped = eng.updateTrack("hats", { volume: 99, pan: -5 });
+      assert.equal(clamped.volume, 6);
+      assert.equal(clamped.pan, -1);
+    } finally {
+      delete INSTRUMENT_PRESETS["valid-custom-import"];
+      Tone.setContext(prevContext);
     }
   });
 

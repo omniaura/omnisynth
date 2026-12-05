@@ -414,7 +414,13 @@ function registerIpc(): void {
     assertMainFrame(e);
     const result = await dialog.showOpenDialog(win!, { properties: ["openFile"], filters: [{ name: "OmniSynth song", extensions: ["json"] }] });
     if (result.canceled || !result.filePaths[0]) return null;
-    return readFileSync(result.filePaths[0], "utf-8");
+    const filePath = result.filePaths[0];
+    const MAX_SONG_JSON_BYTES = 16 * 1024 * 1024;
+    const size = statSync(filePath).size;
+    if (size > MAX_SONG_JSON_BYTES) {
+      throw new Error(`song file is ${Math.round(size / 1024 / 1024)} MB; song files are limited to ${MAX_SONG_JSON_BYTES / 1024 / 1024} MB`);
+    }
+    return readFileSync(filePath, "utf-8");
   });
 
   ipcMain.handle(IPC.shellOpenExternal, (e, url: string) => {

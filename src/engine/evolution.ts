@@ -1,4 +1,9 @@
-import { MarkovChain, Mutators, STEPS_PER_BAR, normalizeNote, scaleNotes, type Step, type Subdivision } from "./patterns";
+import { MAX_STEPS, MarkovChain, Mutators, STEPS_PER_BAR, normalizeNote, scaleNotes, type Step, type Subdivision } from "./patterns";
+
+const MAX_RULES_PER_TRACK = 32;
+const MAX_OPS_PER_RULE = 32;
+const MAX_GENETIC_POPULATION = 64;
+const MAX_GENETIC_GENERATIONS = 50;
 
 /** The tonic of a free-form key ("Eb minor", "f#", "C") as a note name; fill notes are built from it. */
 function tonic(key: string): string {
@@ -86,11 +91,11 @@ export function similarity(a: Step[], b: Step[]): number {
 
 /** Elementary cellular automaton over the on/off mask of the pattern. */
 export function cellular(steps: Step[], rule = 90, seedMode: "pattern" | "random" | "center" = "pattern", wrap = true, fill: Step = { hit: true, duration: "16n" }): Step[] {
-  const n = steps.length || 16;
+  const n = Math.min(MAX_STEPS, steps.length || 16);
   let cells: number[];
   if (seedMode === "random") cells = Array.from({ length: n }, () => (Math.random() < 0.3 ? 1 : 0));
   else if (seedMode === "center") cells = Array.from({ length: n }, (_, i) => (i === Math.floor(n / 2) ? 1 : 0));
-  else cells = steps.map((s) => (s.rest ? 0 : 1));
+  else cells = steps.slice(0, n).map((s) => (s.rest ? 0 : 1));
   const next: number[] = [];
   for (let i = 0; i < n; i++) {
     const l = wrap ? cells[(i - 1 + n) % n] : (cells[i - 1] ?? 0);
@@ -116,25 +121,31 @@ export function cellular(steps: Step[], rule = 90, seedMode: "pattern" | "random
  * Default rules grow a motif into a longer, self-similar line.
  */
 export function lsystem(key: string, scale: string, axiom = "0 2 4 .", rules: Record<string, string> = { "0": "0 2", "2": "4 .", "4": "2 0 +4", ".": ". 0" }, depth = 2, octave = 4, length = 32, duration = "8n"): Step[] {
-  let s = axiom.trim().replace(/([+-])(?=\d)/g, "$1 ").split(/\s+/);
+  const safeAxiom = typeof axiom === "string" ? axiom.slice(0, 4096) : "0 2 4 .";
+  const safeRules = rules && typeof rules === "object" && !Array.isArray(rules) ? rules : {};
+  const safeDepth = Number.isFinite(depth) ? Math.max(0, Math.min(6, Math.floor(depth))) : 2;
+  const safeOctave = Number.isFinite(octave) ? Math.max(0, Math.min(8, Math.floor(octave))) : 4;
+  const safeLength = Number.isFinite(length) ? Math.max(1, Math.min(MAX_STEPS, Math.floor(length))) : 32;
+  let s = safeAxiom.trim().replace(/([+-])(?=\d)/g, "$1 ").split(/\s+/).filter(Boolean);
   const maxSymbols = 4096;
-  for (let d = 0; d < depth && d < 6 && s.length < maxSymbols; d++) {
+  for (let d = 0; d < safeDepth && s.length < maxSymbols; d++) {
     const next: string[] = [];
     for (const sym of s) {
-      const replacement = rules[sym]
-        ? rules[sym].trim().replace(/([+-])(?=\d)/g, "$1 ").split(/\s+/)
+      const ruleVal = Object.hasOwn(safeRules, sym) && typeof safeRules[sym] === "string" ? safeRules[sym] : undefined;
+      const replacement = ruleVal
+        ? ruleVal.trim().replace(/([+-])(?=\d)/g, "$1 ").split(/\s+/).filter(Boolean)
         : [sym];
       next.push(...replacement.slice(0, maxSymbols - next.length));
       if (next.length >= maxSymbols) break;
     }
     s = next;
   }
-  const notes = scaleNotes(key, scale, octave - 1, octave + 2);
+  const notes = scaleNotes(key, scale, safeOctave - 1, safeOctave + 2);
   const degrees = Math.floor(notes.length / 4);
   let oct = 1; // index offset into the 4-octave table (start at `octave`)
   const out: Step[] = [];
   for (const sym of s) {
-    if (out.length >= length) break;
+    if (out.length >= safeLength) break;
     if (sym === "+") oct = Math.min(3, oct + 1);
     else if (sym === "-") oct = Math.max(0, oct - 1);
     else if (sym === ".") out.push({ rest: true });
@@ -146,7 +157,7 @@ export function lsystem(key: string, scale: string, axiom = "0 2 4 .", rules: Re
       throw new Error(`unknown L-system symbol "${sym}" (use single digits, ".", "+", "-")`);
     }
   }
-  while (out.length < Math.min(length, 8)) out.push({ rest: true });
+  while (out.length < Math.min(safeLength, 8)) out.push({ rest: true });
   return out;
 }
 
@@ -158,6 +169,7 @@ export interface GeneticTargets {
 
 /** Hill-climb a population of mutated variants toward the fitness targets. */
 export function genetic(steps: Step[], ctx: EvolveContext, targets: GeneticTargets, generations = 6, population = 12, mutation = 0.15): Step[] {
+  const mut = Number.isFinite(mutation) ? Math.max(0, Math.min(1, mutation)) : 0.15;
   const fill: Step = ctx.isDrum ? { hit: true, duration: "16n" } : { note: `${tonic(ctx.key)}3`, duration: "8n" };
   const fitness = (p: Step[]) => {
     let f = 0;
@@ -169,17 +181,18 @@ export function genetic(steps: Step[], ctx: EvolveContext, targets: GeneticTarge
   const mutate = (p: Step[]): Step[] => {
     let q = p.map((s) => ({ ...s }));
     const roll = Math.random();
-    if (roll < 0.3) q = Mutators.dropout(q, mutation);
-    else if (roll < 0.55) q = Mutators.densityMorph(q, Math.min(1, density(q) + (Math.random() - 0.5) * mutation * 2), fill);
+    if (roll < 0.3) q = Mutators.dropout(q, mut);
+    else if (roll < 0.55) q = Mutators.densityMorph(q, Math.min(1, density(q) + (Math.random() - 0.5) * mut * 2), fill);
     else if (roll < 0.7) q = Mutators.rotate(q, Math.random() < 0.5 ? 1 : -1);
     else if (roll < 0.85 && !ctx.isDrum) q = Mutators.transposeScale(q, Math.random() < 0.5 ? 1 : -1, ctx.key, ctx.scale);
-    else q = Mutators.humanize(q, mutation);
+    else q = Mutators.humanize(q, mut);
     return q;
   };
-  // A population below 3 leaves no offspring after the elite; clamp to a viable size.
-  const size = Number.isFinite(population) ? Math.max(3, Math.floor(population)) : 12;
+  // Bound population and generations so malformed song rules cannot stall or OOM the renderer.
+  const size = Number.isFinite(population) ? Math.max(3, Math.min(MAX_GENETIC_POPULATION, Math.floor(population))) : 12;
+  const gens = Number.isFinite(generations) ? Math.max(1, Math.min(MAX_GENETIC_GENERATIONS, Math.floor(generations))) : 6;
   let pop = [steps, ...Array.from({ length: size - 1 }, () => mutate(steps))];
-  for (let g = 0; g < generations; g++) {
+  for (let g = 0; g < gens; g++) {
     pop.sort((a, b) => fitness(b) - fitness(a));
     const elite = pop.slice(0, Math.max(2, Math.floor(size / 3)));
     pop = [...elite, ...Array.from({ length: size - elite.length }, () => mutate(elite[Math.floor(Math.random() * elite.length)]))];
@@ -196,7 +209,7 @@ export function applyOp(steps: Step[], op: EvolveOp, ctx: EvolveContext): Step[]
     case "markov": {
       const chain = new MarkovChain(op.order ?? 2);
       chain.train(steps);
-      const len = Math.max(1, Math.floor(Number.isFinite(op.length) ? op.length! : steps.length));
+      const len = Math.max(1, Math.min(MAX_STEPS, Math.floor(Number.isFinite(op.length) ? op.length! : steps.length)));
       const generated = chain.generate(steps, len, op.temperature ?? 1);
       return generated.length < len ? steps : generated.map((s, i) => (steps[i]?.lock ? steps[i] : s));
     }
@@ -269,11 +282,13 @@ export function constrain(steps: Step[], rule: EvolveRule, ctx: EvolveContext): 
 export function parseRules(input: unknown): EvolveRule[] {
   const raw = typeof input === "string" ? (JSON.parse(input) as unknown) : input;
   const list = Array.isArray(raw) ? raw : [raw];
+  if (list.length > MAX_RULES_PER_TRACK) throw new Error(`at most ${MAX_RULES_PER_TRACK} evolution rules per track`);
   return list.map((r, i) => {
     const rule = r as Partial<EvolveRule>;
     if (!rule || !Array.isArray(rule.ops) || rule.ops.length === 0) throw new Error(`rule ${i}: ops[] required`);
+    if (rule.ops.length > MAX_OPS_PER_RULE) throw new Error(`rule ${i}: at most ${MAX_OPS_PER_RULE} ops per rule`);
     return {
-      id: rule.id ?? `rule-${i + 1}`,
+      id: typeof rule.id === "string" && rule.id ? rule.id : `rule-${i + 1}`,
       every: (() => {
         const n = Number(rule.every ?? 4);
         return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 4;
@@ -294,7 +309,7 @@ export function parseRules(input: unknown): EvolveRule[] {
         const hi = parsedHi ?? (parsedLo !== undefined ? 1 : 0.9);
         return { min_density: rule.min_density === undefined && rule.max_density === undefined ? undefined : Math.min(lo, hi), max_density: rule.min_density === undefined && rule.max_density === undefined ? undefined : Math.max(lo, hi) };
       })(),
-      max_generations: rule.max_generations,
+      max_generations: typeof rule.max_generations === "number" && Number.isFinite(rule.max_generations) && rule.max_generations >= 1 ? Math.floor(rule.max_generations) : undefined,
       fired: 0,
     };
   });

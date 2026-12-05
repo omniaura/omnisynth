@@ -4,21 +4,31 @@ import { bridge } from "../agent/client";
 import type { ToolContext } from "../agent/tools";
 import { strudel } from "../engine/strudel";
 
+const MAX_VISUALS_CHARS = 32_000;
+
+export function isValidSongKey(key: unknown): key is string {
+  return typeof key === "string" && key.startsWith("omnisynth.song.") && key.length > "omnisynth.song.".length && key.length <= 256;
+}
+
 type ProjectFile = SongFile & { strudel?: { code: string; selected: boolean } };
 function exportProject(name: string): ProjectFile {
   return { ...engine.exportSong(name, store.visuals()), strudel: { code: strudel.code(), selected: strudel.selected() === "strudel" } };
 }
 async function importProject(file: ProjectFile): Promise<void> {
+  if (!file || typeof file !== "object" || Array.isArray(file)) {
+    throw new Error("song file must be a JSON object");
+  }
   await strudel.stop();
   await engine.importSong(file);
-  if (file.strudel && typeof file.strudel.code === "string") {
+  if (file.strudel && typeof file.strudel === "object" && typeof file.strudel.code === "string") {
     try {
       strudel.setCode(file.strudel.code);
     } catch {
-      store.showToast(`Strudel code from "${file.name ?? "project"}" could not be loaded.`);
+      const label = typeof file.name === "string" ? file.name : "project";
+      store.showToast(`Strudel code from "${label}" could not be loaded.`);
     }
   }
-  await strudel.select(file.strudel?.selected ? "strudel" : "tone");
+  await strudel.select(file.strudel && typeof file.strudel === "object" && file.strudel.selected === true ? "strudel" : "tone");
 }
 
 /** Song persistence: a local library in localStorage plus file export/import through the shell. */
@@ -77,16 +87,19 @@ export function listSongs(): SavedSong[] {
 }
 
 export async function loadSong(key: string): Promise<string> {
+  if (!isValidSongKey(key)) throw new Error(`invalid song key "${key}"`);
   const raw = localStorage.getItem(key);
   if (!raw) throw new Error(`song "${key}" not found`);
   const file = JSON.parse(raw) as ProjectFile;
   await importProject(file);
-  if (file.visuals) store.setVisuals(file.visuals);
-  store.setSongName(file.name ?? "Untitled");
-  return `Loaded "${file.name ?? "Untitled"}" (${file.tracks?.length ?? 0} tracks, ${file.bpm ?? "?"} BPM).`;
+  if (typeof file.visuals === "string" && file.visuals.length <= MAX_VISUALS_CHARS) store.setVisuals(file.visuals);
+  const name = typeof file.name === "string" && file.name.trim() ? file.name : "Untitled";
+  store.setSongName(name);
+  return `Loaded "${name}" (${Array.isArray(file.tracks) ? file.tracks.length : 0} tracks, ${file.bpm ?? "?"} BPM).`;
 }
 
 export function deleteSong(key: string): void {
+  if (!isValidSongKey(key)) return;
   localStorage.removeItem(key);
   localStorage.setItem(INDEX_KEY, JSON.stringify(index().filter((k) => k !== key)));
 }
@@ -121,9 +134,10 @@ export async function importSongFile(): Promise<void> {
     if (!json) return;
     const file = JSON.parse(json) as ProjectFile;
     await importProject(file);
-    if (file.visuals) store.setVisuals(file.visuals);
-    store.setSongName(file.name ?? "Imported");
-    store.showToast(`Imported "${file.name ?? "song"}"`);
+    if (typeof file.visuals === "string" && file.visuals.length <= MAX_VISUALS_CHARS) store.setVisuals(file.visuals);
+    const name = typeof file.name === "string" && file.name.trim() ? file.name : "Imported";
+    store.setSongName(name);
+    store.showToast(`Imported "${name}"`);
   } catch (err) {
     store.showToast(`Could not import song file: ${err instanceof Error ? err.message : String(err)}`);
   }

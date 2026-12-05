@@ -22,12 +22,14 @@ Running log of verified vulnerabilities, fixes, clean audits, and owner-only act
 | 2026-12-05 | CLI / Bridge Client | `cli/bridge-client.ts` accepted out-of-range ports / empty tokens from `bridge.json`, omitted `redirect: "error"` on authenticated bridge fetches, and returned bridge error bodies/messages without redacting the bearer token. | Medium | #34 | Fixed |
 | 2026-12-05 | CLI / Secrets Cache | `cli/ditto.ts` performed unsynchronized read-modify-write and in-place writes to `cli-endpoint.json`, allowing concurrent CLI processes for different models to overwrite each other's cached endpoint keys or leave partial writes. | Medium | #34 | Fixed |
 | 2026-12-05 | Native Slice / Bridge | `bevy-slice/src/bridge.rs` compared `Authorization` bearer tokens with non-constant-time `!=` and created its bridge directory with default `0755` permissions instead of `0700` on Unix. | Low | #34 | Fixed |
+| 2026-12-05 | Renderer / Engine Deserialization | `src/engine/engine.ts` (`createSynth`, `createPatch`, `importSong`) resolved `Tone[preset.type]` dynamically without restricting to `SYNTH_TYPES` (allowing `Player`/`Sampler`/`Convolver`/`UserMedia` instantiation from imported `.omnisynth.json` or tool calls), permitted `importSong` to clobber built-in presets or `__proto__`, and walked prototype chains (`__proto__`/`constructor`/`Object.prototype`) in `resolveParam`/`nodeHandle`/`rangeFor`/`writePath`/`nest`. | High | TBD | In Progress |
+| 2026-12-05 | Renderer / Engine & Songs Bounds | Unbounded parameters in `importSong` (`sections.bars`, `bpm`, collection counts, unvalidated `seed`/`trackPatterns`), `createEffect` (`reverb.decay`, `chebyshev.order`), generative ops (`genetic` population/generations, `markov` length, `euclidean`/`scaleSequence`/`cellular`/`usePattern`/`expandToBars`, `lsystem` prototype key crash), unscoped `localStorage` keys in `loadSong`/`deleteSong`, and uncapped `filesOpenJson` file size enabled renderer DoS/OOM or non-song `localStorage` access. | Medium | TBD | In Progress |
 
 ## Open / Queued Areas (Next Passes)
 
 - Remaining dev-only `electron-builder` transitive advisories (`tar@7`, `minimatch@10`, `glob@14` awaiting upstream `electron-builder` / `@electron/asar` major bumps).
 - Note on `enableNodeCliInspectArguments`: kept enabled in `electron-builder.json` because `scripts/verify-macos.mjs` / `scripts/package-smoke.mjs` launch the packaged app via Playwright `_electron.launch()` (`--inspect=0`); reconsider disabling on signed builds if Package QA migrates to a non-inspector driver.
-- Renderer / song-JSON import (`src/lib/songs.ts`, `src/engine/engine.ts`) and external provider config-file parsers (`electron/providers.ts`, `electron/ditto-desktop.ts`) fuzzing and bounds review.
+- External provider config-file parsers (`electron/providers.ts`, `electron/ditto.ts`, `electron/secrets.ts`) URL/TOML/atomic-write hardening.
 
 ## Areas Reviewed Clean
 

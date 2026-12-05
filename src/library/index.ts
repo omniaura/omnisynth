@@ -14,18 +14,20 @@ import { ARRANGEMENT_BY_ID, ARRANGEMENTS, PROGRESSION_BY_ID, PROGRESSIONS, chord
 
 export function registerLibraryPatches(): void {
   for (const p of PATCH_LIBRARY) {
-    if (!INSTRUMENT_PRESETS[p.id]) INSTRUMENT_PRESETS[p.id] = { type: p.type, options: p.options, effects: p.effects, name: p.id, custom: false };
+    if (!Object.hasOwn(INSTRUMENT_PRESETS, p.id)) INSTRUMENT_PRESETS[p.id] = { type: p.type, options: p.options, effects: p.effects, name: p.id, custom: false };
   }
 }
 
 export function usePatch(id: string, as?: string): { instrument: string; patch: LibraryPatch } {
-  const patch = PATCH_BY_ID[id];
+  const patch = Object.hasOwn(PATCH_BY_ID, id) ? PATCH_BY_ID[id] : undefined;
   if (!patch) throw new Error(`no library patch "${id}". Try list_library kind=patch query=…`);
   const instrument = as ?? id;
-  if (as && as !== id && INSTRUMENT_PRESETS[as]) throw new Error(`instrument "${as}" already exists; choose a new id`);
+  if (as && as !== id && Object.hasOwn(INSTRUMENT_PRESETS, as)) throw new Error(`instrument "${as}" already exists; choose a new id`);
   // Library presets are registered at startup; make sure before deciding whether to create one.
-  if (!INSTRUMENT_PRESETS[id]) registerLibraryPatches();
-  if (!(instrument === id && INSTRUMENT_PRESETS[id]?.custom === false)) engine.createPatch(instrument, { type: patch.type, options: patch.options, effects: patch.effects, name: instrument });
+  if (!Object.hasOwn(INSTRUMENT_PRESETS, id)) registerLibraryPatches();
+  if (!(instrument === id && Object.hasOwn(INSTRUMENT_PRESETS, id) && INSTRUMENT_PRESETS[id]?.custom === false)) {
+    engine.createPatch(instrument, { type: patch.type, options: patch.options, effects: patch.effects, name: instrument });
+  }
   return { instrument, patch };
 }
 
@@ -41,14 +43,14 @@ export interface UsePatternOptions {
 }
 
 export function usePattern(id: string, opts: UsePatternOptions = {}): { pattern: LibraryPattern; steps: Step[] } {
-  const pattern = PATTERN_BY_ID[id];
+  const pattern = Object.hasOwn(PATTERN_BY_ID, id) ? PATTERN_BY_ID[id] : undefined;
   if (!pattern) throw new Error(`no library pattern "${id}". Try list_library kind=pattern query=…`);
   const swing = opts.swingMs ?? pattern.swingMs;
   let steps: Step[];
   if (pattern.degrees && pattern.degrees.length) {
     const key = opts.key ?? engine.key;
     const scale = opts.scale ?? engine.scale;
-    const octave = opts.octave ?? 2;
+    const octave = Number.isFinite(opts.octave) ? Math.max(0, Math.min(8, Math.floor(opts.octave!))) : 2;
     const notes = scaleNotes(key, scale, octave - 1, octave + 2);
     const base = scaleNotes(key, scale, octave - 1, octave - 1).length; // index of degree 1 at `octave`
     const chars = pattern.grid.replace(/\s+/g, "").split("");
@@ -64,11 +66,11 @@ export function usePattern(id: string, opts: UsePatternOptions = {}): { pattern:
     steps = gridToSteps(pattern.grid, { swingMs: swing, duration: pattern.subdivision === "4n" ? "4n" : pattern.subdivision === "8n" ? "8n" : pattern.subdivision === "32n" ? "32n" : "16n" });
     if (pattern.role === "chords") {
       // Chord rhythms carry no degrees: voice each hit as the key's tonic triad (swap in use_progression chords for changes).
-      const octave = opts.octave ?? 3;
+      const octave = Number.isFinite(opts.octave) ? Math.max(0, Math.min(8, Math.floor(opts.octave!))) : 3;
       const scaleName = opts.scale ?? engine.scale;
       const scaleTones = scaleNotes(opts.key ?? engine.key, scaleName, octave, octave + 1);
       // Pick the third and fifth by interval, not by index: in a five-note scale index 2/4 is not a triad.
-      const intervals = SCALE_INTERVALS[scaleName] ?? SCALE_INTERVALS.minor;
+      const intervals = Object.hasOwn(SCALE_INTERVALS, scaleName) ? SCALE_INTERVALS[scaleName] : SCALE_INTERVALS.minor;
       const byInterval = (candidates: number[]) => {
         for (const semis of candidates) {
           const i = intervals.indexOf(semis);
@@ -84,7 +86,7 @@ export function usePattern(id: string, opts: UsePatternOptions = {}): { pattern:
       });
     }
   }
-  const bars = Math.max(1, opts.bars ?? 1);
+  const bars = Number.isFinite(opts.bars) ? Math.max(1, Math.min(256, Math.floor(opts.bars!))) : 1;
   const out: Step[] = [];
   for (let b = 0; b < bars; b++) out.push(...steps.map((s) => ({ ...s })));
   return { pattern, steps: out };
@@ -103,12 +105,12 @@ export interface ProgressionResult {
 }
 
 export function useProgression(id: string, opts: { key?: string; mode?: string; voicing?: Voicing; octave?: number; bassOctave?: number } = {}): ProgressionResult {
-  const prog = PROGRESSION_BY_ID[id];
+  const prog = Object.hasOwn(PROGRESSION_BY_ID, id) ? PROGRESSION_BY_ID[id] : undefined;
   if (!prog) throw new Error(`no progression "${id}". Try list_library kind=progression query=…`);
   const key = opts.key ?? engine.key;
   const mode = opts.mode ?? prog.mode;
-  const octave = opts.octave ?? 3;
-  const bassOctave = opts.bassOctave ?? 1;
+  const octave = Number.isFinite(opts.octave) ? Math.max(0, Math.min(8, Math.floor(opts.octave!))) : 3;
+  const bassOctave = Number.isFinite(opts.bassOctave) ? Math.max(0, Math.min(8, Math.floor(opts.bassOctave!))) : 1;
   const chords = prog.numerals.map((numeral) => {
     const raw = chordNotes(key, mode, numeral, octave);
     const bass = chordNotes(key, mode, numeral, bassOctave)[0];
@@ -128,7 +130,7 @@ export function useProgression(id: string, opts: { key?: string; mode?: string; 
 }
 
 export function applyTemplate(id: string, opts: { scale?: number } = {}): { sections: string[]; arrangement: string[]; recipes: Record<string, string> } {
-  const tpl = ARRANGEMENT_BY_ID[id];
+  const tpl = Object.hasOwn(ARRANGEMENT_BY_ID, id) ? ARRANGEMENT_BY_ID[id] : undefined;
   if (!tpl) throw new Error(`no arrangement template "${id}". Try list_library kind=arrangement query=…`);
   const scale = Math.max(0.25, Math.min(2, opts.scale ?? 1));
   const recipes: Record<string, string> = {};

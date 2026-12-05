@@ -17,7 +17,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
@@ -35,13 +35,19 @@ jobs:
       - run: bun run build
       - name: Unit tests (every src/**/*.test.ts)
         run: bun test ./src
-      - name: CLI and release tests defined by this tree
+      - name: CLI unit tests (every cli/test/*.test.ts)
         run: |
           set -euo pipefail
-          for script in test:cli test:release; do
-            if jq -e --arg s "$script" '.scripts[$s]' package.json >/dev/null; then
-              echo "::group::$script"
-              bun run "$script"
-              echo "::endgroup::"
-            fi
-          done
+          if [ -d cli/test ]; then node --test 'cli/test/*.test.ts'; fi
+      - name: CLI smoke tests (every cli/test/smoke/*.test.ts, headless Chromium)
+        run: |
+          set -euo pipefail
+          if [ -d cli/test/smoke ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+            node node_modules/playwright-core/cli.js install --with-deps chromium-headless-shell
+            node --test 'cli/test/smoke/*.test.ts'
+          fi
+      - name: Release tests defined by this tree
+        run: |
+          set -euo pipefail
+          if jq -e '.scripts["test:release"]' package.json >/dev/null; then bun run test:release; fi

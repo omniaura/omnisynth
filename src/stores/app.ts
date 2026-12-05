@@ -1,58 +1,171 @@
-import { createSignal } from "solid-js";
+import { createSignal, createRoot } from "solid-js";
+import { createStore, reconcile } from "solid-js/store";
+import type { Attachment, CreditSnapshot, ProviderId, ProviderInfo } from "../../shared/ipc";
+import { engine, type SongState } from "../engine/engine";
+import type { Brief } from "../agent/perceive";
+import type { RunEvent } from "../agent/orchestrate";
+import { conversation } from "../lib/conversation";
 
-// Default example code
-const DEFAULT_STRUDEL_CODE = `// Strudel pattern - Press Ctrl+Enter to run
-s("bd sd:2 bd sd")
-  .speed(1)
-  .room(0.3)`;
+/** Renderer-wide reactive state. Engine state is mirrored here via engine.onChange. */
 
-const DEFAULT_HYDRA_CODE = `// Hydra visuals - Press Ctrl+Enter to run
-osc(10, 0.1, 0.8)
-  .color(1, 0.5, 0.8)
-  .rotate(0, 0.1)
+const DEFAULT_VISUALS = `// OmniSynth visuals — a.fft[0..3] are audio bands (bass..treble)
+osc(8, 0.05, 0.6)
+  .color(1.0, 0.2, 0.4)
+  .rotate(0.1, 0.02)
+  .modulate(noise(2, 0.1), () => 0.1 + a.fft[0] * 0.4)
+  .kaleid(3)
+  .brightness(() => a.fft[1] * 0.3 - 0.1)
   .out()`;
 
-// Strudel and Hydra code
-export const [strudelCode, setStrudelCode] = createSignal(DEFAULT_STRUDEL_CODE);
-export const [hydraCode, setHydraCode] = createSignal(DEFAULT_HYDRA_CODE);
-
-// Playback state
-export const [isPlaying, setIsPlaying] = createSignal(false);
-
-// View mode: true = fullscreen visuals, false = code mode
-export const [isViewMode, setIsViewMode] = createSignal(false);
-
-// Modal states
-export const [isSettingsOpen, setIsSettingsOpen] = createSignal(false);
-export const [isAIPromptOpen, setIsAIPromptOpen] = createSignal(false);
-
-// AI settings (persisted to localStorage)
-const storedProvider = localStorage.getItem("ai_provider") as "ollama" | "openrouter" | null;
-const storedModel = localStorage.getItem("ai_model");
-const storedApiKey = localStorage.getItem("openrouter_api_key");
-
-export const [aiProvider, setAIProviderInternal] = createSignal<"ollama" | "openrouter">(
-  storedProvider || "ollama"
-);
-export const [aiModel, setAIModelInternal] = createSignal(storedModel || "");
-export const [openrouterApiKey, setOpenrouterApiKeyInternal] = createSignal(storedApiKey || "");
-
-// Persist settings to localStorage
-export function setAIProvider(provider: "ollama" | "openrouter") {
-  setAIProviderInternal(provider);
-  localStorage.setItem("ai_provider", provider);
+export interface LogEntry extends RunEvent {
+  id: number;
+  at: number;
 }
 
-export function setAIModel(model: string) {
-  setAIModelInternal(model);
-  localStorage.setItem("ai_model", model);
+export interface Settings {
+  perceiveProvider: ProviderId;
+  perceiveModel: string;
+  orchestrateProvider: ProviderId;
+  orchestrateModel: string;
+  skipPerceive: boolean;
+  /** True until the user picks a provider by hand; auto-selection may then change it. */
+  autoProvider: boolean;
+  /** How much inference to spend per run; the router balance is the ceiling. */
+  budget: "frugal" | "balanced" | "lavish";
 }
 
-export function setOpenrouterApiKey(key: string) {
-  setOpenrouterApiKeyInternal(key);
-  localStorage.setItem("openrouter_api_key", key);
+function loadSettings(): Settings {
+  try {
+    const raw = localStorage.getItem("omnisynth.settings");
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<Settings>;
+        const settings = { ...defaultSettings(), ...parsed };
+        if (!["frugal", "balanced", "lavish"].includes(settings.budget)) settings.budget = "balanced";
+        return settings;
+      }
+  } catch {
+    /* ignore */
+  }
+  return defaultSettings();
 }
 
-// Audio state
-export const [audioAnalyser, setAudioAnalyser] = createSignal<AnalyserNode | null>(null);
+function defaultSettings(): Settings {
+  return { perceiveProvider: "ditto", perceiveModel: "", orchestrateProvider: "ditto", orchestrateModel: "", skipPerceive: false, autoProvider: true, budget: "balanced" };
+}
 
+export const store = createRoot(() => {
+  const [song, setSong] = createStore<SongState>(engine.getState());
+  const [currentStep, setCurrentStep] = createStore<Record<string, number>>({});
+  const [visuals, setVisualsSignal] = createSignal(localStorage.getItem("omnisynth.visuals") ?? DEFAULT_VISUALS);
+  const [attachments, setAttachments] = createSignal<Attachment[]>([]);
+  const [prompt, setPrompt] = createSignal(localStorage.getItem("omnisynth.prompt") ?? "");
+  const [brief, setBrief] = createSignal<Brief | null>(null);
+  const [log, setLog] = createSignal<LogEntry[]>([]);
+  const [running, setRunning] = createSignal<"idle" | "perceiving" | "orchestrating">("idle");
+  const [status, setStatus] = createSignal("");
+  const [providers, setProviders] = createSignal<ProviderInfo[]>([]);
+  const [settings, setSettingsStore] = createStore<Settings>(loadSettings());
+  const [settingsOpen, setSettingsOpen] = createSignal(false);
+  const [visualsOpen, setVisualsOpen] = createSignal(false);
+  const [composerOpen, setComposerOpen] = createSignal(true);
+  const [songName, setSongName] = createSignal("Untitled");
+  const [toast, setToast] = createSignal<string | null>(null);
+  const [view, setView] = createSignal<"studio" | "visualizer">("studio");
+  const [credits, setCredits] = createSignal<CreditSnapshot | null>(null);
+  let logId = 0;
+  let promptRevision = 0;
+  let toastTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // Playhead updates arrive per step per track (hundreds/s); batch them into one store write per frame.
+  const pendingSteps = new Map<string, number>();
+  let stepFrame = 0;
+  engine.onChange((state) => {
+    setSong(reconcile(state));
+    // Drop playhead entries for removed tracks (cheap: only when a stale id exists).
+    const live = new Set(state.tracks.map((track) => track.id));
+    if (Object.keys(currentStep).some((id) => !live.has(id))) {
+      setCurrentStep(reconcile(Object.fromEntries(Object.entries(currentStep).filter(([id]) => live.has(id)))));
+      for (const id of [...pendingSteps.keys()]) if (!live.has(id)) pendingSteps.delete(id);
+    }
+  });
+  engine.onStep(({ trackId, step }) => {
+    pendingSteps.set(trackId, step);
+    if (stepFrame) return;
+    stepFrame = requestAnimationFrame(() => {
+      stepFrame = 0;
+      const live = new Set(song.tracks.map((track) => track.id));
+      const batch = Object.fromEntries([...pendingSteps].filter(([id]) => live.has(id)));
+      pendingSteps.clear();
+      setCurrentStep(batch);
+    });
+  });
+
+  function setVisuals(code: string): void {
+    setVisualsSignal(code);
+    localStorage.setItem("omnisynth.visuals", code);
+  }
+
+  function updateSettings(patch: Partial<Settings>): void {
+    setSettingsStore(patch);
+    localStorage.setItem("omnisynth.settings", JSON.stringify({ ...settings, ...patch }));
+  }
+
+  function pushLog(e: RunEvent): void {
+    conversation.event(e);
+    setLog((l) => [...l.slice(-199), { ...e, id: logId++, at: Date.now() }]);
+    if (e.type === "status") setStatus(e.text);
+  }
+
+  function showToast(text: string): void {
+    setToast(text);
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => setToast(null), 3200);
+  }
+
+  function savePrompt(p: string): void {
+    promptRevision++;
+    setPrompt(p);
+    localStorage.setItem("omnisynth.prompt", p);
+  }
+
+  return {
+    song,
+    currentStep,
+    visuals,
+    setVisuals,
+    attachments,
+    setAttachments,
+    prompt,
+    setPrompt: savePrompt,
+    promptRevision: () => promptRevision,
+    brief,
+    setBrief,
+    log,
+    pushLog,
+    clearLog: () => setLog([]),
+    running,
+    setRunning,
+    status,
+    setStatus,
+    providers,
+    setProviders,
+    settings,
+    updateSettings,
+    settingsOpen,
+    setSettingsOpen,
+    visualsOpen,
+    setVisualsOpen,
+    composerOpen,
+    setComposerOpen,
+    songName,
+    setSongName,
+    toast,
+    showToast,
+    view,
+    setView,
+    credits,
+    setCredits,
+  };
+});
+
+export type Store = typeof store;

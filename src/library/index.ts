@@ -23,6 +23,8 @@ export function usePatch(id: string, as?: string): { instrument: string; patch: 
   if (!patch) throw new Error(`no library patch "${id}". Try list_library kind=patch query=…`);
   const instrument = as ?? id;
   if (as && as !== id && INSTRUMENT_PRESETS[as]) throw new Error(`instrument "${as}" already exists; choose a new id`);
+  // Library presets are registered at startup; make sure before deciding whether to create one.
+  if (!INSTRUMENT_PRESETS[id]) registerLibraryPatches();
   if (!(instrument === id && INSTRUMENT_PRESETS[id]?.custom === false)) engine.createPatch(instrument, { type: patch.type, options: patch.options, effects: patch.effects, name: instrument });
   return { instrument, patch };
 }

@@ -1,0 +1,128 @@
+import type { ChatRequest, ChatResponse, ModelInfo, OmniSynthBridge, ProviderId, ProviderInfo } from "../../shared/ipc";
+
+/**
+ * Thin wrapper over the desktop bridge. In Electron every call goes through
+ * the main process; in a plain browser (vite dev without electron) we fall
+ * back to direct fetch so the UI still works for quick iteration.
+ */
+
+export function bridge(): OmniSynthBridge | undefined {
+  return window.omnisynth;
+}
+
+export function isDesktop(): boolean {
+  return Boolean(window.omnisynth);
+}
+
+const BROWSER_BASES: Partial<Record<ProviderId, string>> = {
+  openrouter: "https://openrouter.ai/api/v1",
+  ditto: "https://router.heyditto.ai/v1",
+  ollama: "http://127.0.0.1:11434/v1",
+};
+
+/**
+ * Browser mode (vite dev without Electron) keeps provider keys in memory only:
+ * persistent storage would leave them readable by any script on the origin
+ * after the tab closes. Keys stored there by older builds are removed.
+ */
+const browserKeys = new Map<ProviderId, string>();
+try {
+  for (const id of Object.keys(BROWSER_BASES)) localStorage.removeItem(`omnisynth.browserKey.${id}`);
+} catch {
+  /* storage unavailable */
+}
+
+function browserKey(provider: ProviderId): string {
+  return browserKeys.get(provider) ?? "";
+}
+
+/** Set (or clear, with an empty key) a provider key for this browser-mode session. */
+export function setBrowserKey(provider: ProviderId, key: string): void {
+  if (key) browserKeys.set(provider, key);
+  else browserKeys.delete(provider);
+}
+
+export async function detectProviders(): Promise<ProviderInfo[]> {
+  const b = bridge();
+  if (b) return b.providers.detect();
+  return Promise.all((Object.keys(BROWSER_BASES) as ProviderId[]).map(async (id) => {
+    let authenticated = Boolean(browserKey(id));
+    if (id === "ollama") {
+      try {
+        const res = await fetch("http://127.0.0.1:11434/api/tags", { signal: AbortSignal.timeout(800) });
+        authenticated = res.ok;
+      } catch {
+        authenticated = false;
+      }
+    }
+    return {
+      id,
+      label: id,
+      baseUrl: BROWSER_BASES[id]!,
+      authenticated,
+      note: "browser mode: key kept for this session only",
+    };
+  }));
+}
+
+const browserInflight = new Map<string, AbortController>();
+
+export async function chat(req: ChatRequest): Promise<ChatResponse> {
+  const b = bridge();
+  if (b) return b.inference.chat(req);
+  const base = BROWSER_BASES[req.provider];
+  if (!base) throw new Error(`provider ${req.provider} unavailable in browser mode`);
+  const controller = new AbortController();
+  if (req.requestId) browserInflight.set(req.requestId, controller);
+  try {
+    const key = browserKey(req.provider);
+    if (req.provider !== "ollama" && !key) throw new Error(`${req.provider} is not configured: add a key in Settings`);
+    const res = await fetch(`${base}/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key || "ollama"}` },
+      body: JSON.stringify({ model: req.model, messages: req.messages, tools: req.tools, tool_choice: req.tools ? (req.tool_choice ?? "auto") : undefined, temperature: req.temperature, max_tokens: req.max_tokens, response_format: req.response_format }),
+      // Same 10-minute bound as the desktop path, still cancellable.
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10 * 60 * 1000)]),
+    });
+    if (!res.ok) throw new Error(`${req.provider}: HTTP ${res.status} ${await res.text()}`);
+    const data = (await res.json()) as { choices?: Array<{ message: ChatResponse["message"]; finish_reason?: string }> };
+    const choice = data.choices?.[0];
+    if (!choice?.message) throw new Error(`${req.provider} returned no choices`);
+    return { message: choice.message, finish_reason: choice.finish_reason };
+  } catch (err) {
+    if (typeof err === "object" && err !== null && "name" in err && err.name === "TimeoutError") {
+      throw new Error(`${req.provider}: no response within 10 minutes`);
+    }
+    if (typeof err === "object" && err !== null && "name" in err && err.name === "AbortError") {
+      throw new Error("cancelled");
+    }
+    throw err;
+  } finally {
+    if (req.requestId && browserInflight.get(req.requestId) === controller) browserInflight.delete(req.requestId);
+  }
+}
+
+export async function cancelChat(requestId: string): Promise<void> {
+  const b = bridge();
+  if (b) {
+    await b.inference.cancel(requestId);
+    return;
+  }
+  browserInflight.get(requestId)?.abort();
+}
+
+export async function listModels(provider: ProviderId): Promise<ModelInfo[]> {
+  const b = bridge();
+  if (b) return b.inference.models(provider);
+  const base = BROWSER_BASES[provider];
+  if (!base) return [];
+  const key = browserKey(provider);
+  const res = await fetch(`${base}/models`, { headers: { Accept: "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) }, signal: AbortSignal.timeout(10000) });
+  if (!res.ok) throw new Error(`${provider} /models: HTTP ${res.status}`);
+  const data = (await res.json()) as { data?: Array<{ id: string; name?: string }> };
+  return (data.data ?? []).map((m) => ({ id: m.id, name: m.name }));
+}
+
+export function newRequestId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}

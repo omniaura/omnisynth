@@ -175,7 +175,6 @@ export function withEndpointCacheLock<T>(
       sleepSync(10);
       continue;
     }
-    }
     if (looksStale) {
       opts.onBeforeReclaim?.();
       // Serialize stale-lock recovery behind reclaimDir and re-verify staleness inside it so a

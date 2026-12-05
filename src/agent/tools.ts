@@ -419,9 +419,11 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       const notes = parseSteps(args.notes);
       const instrument = String(args.instrument);
       if (!INSTRUMENT_PRESETS[instrument]) return `Error: unknown instrument "${instrument}". Available: ${instrumentEnum().join(", ")}`;
+      const id = typeof args.id === "string" ? args.id.trim() : typeof args.id === "number" ? String(args.id) : "";
+      if (!id) return "Error: track id required";
       const state = engine.addTrack({
-        id: String(args.id),
-        name: String(args.name ?? args.id),
+        id,
+        name: String(args.name ?? id),
         instrument,
         volume: argNum(args, "volume") ?? -8,
         pan: argNum(args, "pan") ?? 0,

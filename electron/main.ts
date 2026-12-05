@@ -186,6 +186,31 @@ const MIME: Record<string, string> = {
 /** Larger files would block the main process (sync read + base64) and exceed every model's attachment limit. */
 const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 
+/**
+ * Read picked or dropped files. A file over the size limit is skipped so the rest
+ * still attach, and the user is told which files were skipped and why.
+ */
+function readAttachmentsReportingSkips(paths: string[]): Attachment[] {
+  const skipped: string[] = [];
+  const out: Attachment[] = [];
+  for (const p of paths) {
+    try {
+      const a = readAttachment(p);
+      if (a) out.push(a);
+    } catch (error) {
+      skipped.push(errorMessage(error));
+    }
+  }
+  if (skipped.length && win && !win.isDestroyed()) {
+    void dialog.showMessageBox(win, {
+      type: "warning",
+      message: skipped.length === 1 ? "A file was not attached" : `${skipped.length} files were not attached`,
+      detail: skipped.join("\n"),
+    });
+  }
+  return out;
+}
+
 function readAttachment(path: string): Attachment | null {
   const ext = extname(path).toLowerCase();
   const kind: Attachment["kind"] | null = IMAGE_EXT.has(ext) ? "image" : AUDIO_EXT.has(ext) ? "audio" : TEXT_EXT.has(ext) ? "text" : null;
@@ -272,15 +297,7 @@ function registerIpc(): void {
     if (kinds.includes("text")) filters.push({ name: "Text", extensions: [...TEXT_EXT].map((x) => x.slice(1)) });
     const result = await dialog.showOpenDialog(win!, { properties: ["openFile", "multiSelections"], filters });
     if (result.canceled) return [];
-    return result.filePaths
-      .map((p) => {
-        try {
-          return readAttachment(p);
-        } catch {
-          return null;
-        }
-      })
-      .filter((a): a is Attachment => a !== null);
+    return readAttachmentsReportingSkips(result.filePaths);
   });
   // Paths the user dropped onto the window, recorded by the preload's capture-phase
   // drop listener. Each grant is good for one read within a minute; anything else
@@ -300,15 +317,7 @@ function registerIpc(): void {
     const allowed = paths.filter((p): p is string => typeof p === "string" && (dropped.get(p) ?? 0) >= now);
     for (const p of allowed) dropped.delete(p);
     // One oversized or unreadable file is skipped; the rest of the drop still attaches.
-    return allowed
-      .map((p) => {
-        try {
-          return readAttachment(p);
-        } catch {
-          return null;
-        }
-      })
-      .filter((a): a is Attachment => a !== null);
+    return readAttachmentsReportingSkips(allowed);
   });
   ipcMain.handle(IPC.filesSaveJson, async (_e, suggestedName: string, json: string) => {
     const result = await dialog.showSaveDialog(win!, { defaultPath: suggestedName, filters: [{ name: "OmniSynth song", extensions: ["omnisynth.json", "json"] }] });

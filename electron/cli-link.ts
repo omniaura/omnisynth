@@ -75,6 +75,19 @@ export function planCliLink(launcher: string, opts: { home: string; path: string
 export function applyCliLink(plan: CliLinkPlan, launcher: string): void {
   if (plan.action === "current") return;
   mkdirSync(plan.dir, { recursive: true });
-  if (plan.action === "replace") unlinkSync(plan.target);
+  if (plan.action === "replace") {
+    // The target may have changed since planning (e.g. Homebrew linked its own omnisynth):
+    // only ever replace a link that still points at an OmniSynth app launcher.
+    let to = "";
+    try {
+      if (lstatSync(plan.target).isSymbolicLink()) to = readlinkSync(plan.target);
+    } catch {
+      to = "";
+    }
+    if (!to || /\/Cellar\/|\/homebrew\//i.test(to) || !/OmniSynth\.app\/Contents\/Resources\/bin\/omnisynth$/i.test(to)) {
+      throw new Error(`${plan.target} changed since the link was planned; not replacing it`);
+    }
+    unlinkSync(plan.target);
+  }
   symlinkSync(launcher, plan.target);
 }

@@ -24,12 +24,11 @@ if (signed) {
 mkdirSync(".tmp", { recursive: true });
 const root = mkdtempSync(resolve(".tmp/artifact-qa-"));
 const mount = join(root, "mount");
+const zipDir = join(root, "zip");
 const unpacked = resolve("release/mac-arm64/OmniSynth.app");
 let mountedDisk = false;
-let detachedDisk = false;
 await withCleanup(async () => {
   mkdirSync(mount);
-  const zipDir = join(root, "zip");
   run("/usr/bin/ditto", ["-x", "-k", zip, zipDir]);
   run("/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-mountpoint", mount, dmg]);
   mountedDisk = true;
@@ -81,8 +80,9 @@ await withCleanup(async () => {
   }
   execFileSync(process.execPath, ["scripts/package-smoke.mjs", join(mount, "OmniSynth.app/Contents/MacOS/OmniSynth")], { stdio: "inherit" });
 }, [
-  () => { if (mountedDisk) { try { run("/usr/bin/hdiutil", ["detach", mount]); } catch { run("/usr/bin/hdiutil", ["detach", "-force", mount]); } mountedDisk = false; detachedDisk = true; } },
-  () => { if (!mountedDisk || detachedDisk) rmSync(root, { recursive: true, force: true }); },
+  () => { if (mountedDisk) { try { run("/usr/bin/hdiutil", ["detach", mount]); } catch { run("/usr/bin/hdiutil", ["detach", "-force", mount]); } mountedDisk = false; } },
+  () => rmSync(zipDir, { recursive: true, force: true }),
+  () => { if (!mountedDisk) rmSync(root, { recursive: true, force: true }); },
 ]);
 const files = [dmg, zip];
 writeFileSync("release/SHA256SUMS.txt", files.map((path) => `${digest(path)}  ${path.slice(path.lastIndexOf("/") + 1)}\n`).join(""));

@@ -9,11 +9,12 @@
 // Layout (same in the app's Resources/omnisynth-cli and in the tarball):
 //   cli/omnisynth.mjs  dist-cli/render-page/  docs/CLI.md  package.json
 //   LICENSE  NOTICE.txt  THIRD_PARTY_NOTICES.txt  [node_modules/playwright-core]
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -100,6 +101,9 @@ export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = 
     logLevel: "warning",
     legalComments: "inline",
     absWorkingDir: ROOT,
+  }).catch((error) => {
+    rmSync(output, { recursive: true, force: true });
+    throw error;
   });
   for (const input of Object.keys(result.metafile.inputs)) note(resolve(ROOT, input));
 
@@ -155,7 +159,7 @@ export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = 
   );
   mkdirSync(join(ROOT, "release"), { recursive: true });
   const file = join(ROOT, "release", `${name}.tar.gz`);
-  // Stable ordering and ownership so rebuilding the same commit gives the same contents.
+  // Keep archive order, timestamps, and ownership independent of the checkout.
   const entries = [];
   const collect = (dir, relative) => {
     entries.push(relative);
@@ -167,8 +171,11 @@ export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = 
   };
   collect(stage, name);
   entries.sort();
-  const owner = process.platform === "darwin" ? ["--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root"] : ["--owner=0", "--group=0", "--numeric-owner", "--sort=name"];
-  execFileSync("tar", ["-czf", file, ...owner, ...(process.platform === "darwin" ? ["-n"] : ["--no-recursion"]), "-C", dirname(stage), ...entries], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+  for (const entry of entries) utimesSync(join(dirname(stage), entry), 0, 0);
+  const archiveOptions = process.platform === "darwin"
+    ? ["--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root", "-n", "--options", "gzip:!timestamp"]
+    : ["--owner=0", "--group=0", "--numeric-owner", "--sort=name", "--no-recursion"];
+  execFileSync("tar", ["-czf", file, ...archiveOptions, "-C", dirname(stage), ...entries], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
   rmSync(dirname(stage), { recursive: true, force: true });
   const sha256 = createHash("sha256").update(readFileSync(file)).digest("hex");
   log(`tarball ${file}\nsha256 ${sha256}`);
@@ -176,10 +183,9 @@ export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = 
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const outIndex = process.argv.indexOf("--out");
-  const outArg = outIndex > 0 ? process.argv[outIndex + 1] : undefined;
-  if (outIndex > 0 && (!outArg || outArg.startsWith("-"))) {
-    throw new Error("--out requires a path");
-  }
-  await buildCli({ out: outArg ? resolve(outArg) : undefined, tarball: process.argv.includes("--tarball") });
+  const { values } = parseArgs({
+    options: { out: { type: "string" }, tarball: { type: "boolean" } },
+  });
+  if (values.out === "") throw new Error("--out requires a path");
+  await buildCli({ out: values.out ? resolve(values.out) : undefined, tarball: values.tarball });
 }

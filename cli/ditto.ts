@@ -5,8 +5,8 @@
  * --remember). Keys are never printed.
  */
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../shared/ditto-cli-login.ts";
@@ -75,11 +75,171 @@ function readEndpointCache(accountKey: string, fp: string): EndpointCacheFile {
   return { accountFingerprint: fp, byModel: {} };
 }
 
-function writeEndpointCache(cache: EndpointCacheFile): void {
-  const path = endpointCachePath();
+const CACHE_LOCK_TIMEOUT_MS = 3000;
+const CACHE_LOCK_STALE_MS = 30_000;
+const SLEEP_BUF = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function sleepSync(ms: number): void {
+  if (SLEEP_BUF) {
+    Atomics.wait(SLEEP_BUF, 0, 0, ms);
+    return;
+  }
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    /* fallback */
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function isStaleLockDir(lockDir: string, staleMs: number): boolean {
+  const st = statSync(lockDir);
+  const age = Date.now() - st.mtimeMs;
+  if (age <= staleMs) return false;
+  // Always check the owner PID; a live process may be suspended while holding the lock.
+  try {
+    const owner = readFileSync(join(lockDir, "owner"), "utf8").trim();
+    const pid = Number(owner.split(":")[0]);
+    if (isProcessAlive(pid)) return false;
+  } catch {
+    /* missing/unreadable owner file on an aged lock: treat as stale */
+  }
+  return true;
+}
+
+function tryCreateLockDir(dir: string, ownerToken: string): boolean {
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw err;
+  }
+  try {
+    writeFileSync(join(dir, "owner"), ownerToken, { mode: 0o600, flag: "wx" });
+    return true;
+  } catch (err) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+}
+
+function releaseLockDir(dir: string, ownerToken: string): void {
+  try {
+    if (readFileSync(join(dir, "owner"), "utf8").trim() === ownerToken) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  } catch {
+    /* ignore cleanup errors */
+  }
+}
+
+/** @internal Exported for concurrency regression tests. */
+export function withEndpointCacheLock<T>(
+  path: string,
+  fn: () => T,
+  opts: { staleMs?: number; timeoutMs?: number; onBeforeReclaim?: () => void } = {},
+): T {
+  const staleMs = Math.max(opts.staleMs ?? CACHE_LOCK_STALE_MS, 100);
+  const timeoutMs = opts.timeoutMs ?? CACHE_LOCK_TIMEOUT_MS;
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writeFileSync(path, JSON.stringify(cache, null, 2), { mode: 0o600 });
-  chmodSync(path, 0o600);
+  const lockDir = `${path}.lock`;
+  const reclaimDir = `${path}.lock.reclaim`;
+  const ownerToken = `${process.pid}:${randomBytes(8).toString("hex")}`;
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+  while (!acquired) {
+    if (tryCreateLockDir(lockDir, ownerToken)) {
+      acquired = true;
+      break;
+    }
+    let looksStale = false;
+    try {
+      looksStale = isStaleLockDir(lockDir, staleMs);
+    } catch {
+      /* lock vanished between EEXIST and stat */
+      if (Date.now() >= deadline) {
+        throw new Error("timed out waiting for OmniSynth CLI endpoint cache lock");
+      }
+      sleepSync(10);
+      continue;
+    }
+    if (looksStale) {
+      opts.onBeforeReclaim?.();
+      // Serialize stale-lock recovery behind reclaimDir and re-verify staleness inside it so a
+      // waiter paused after the initial stale check can never remove a freshly acquired lock.
+      const reclaimToken = `${process.pid}:${randomBytes(8).toString("hex")}`;
+      if (tryCreateLockDir(reclaimDir, reclaimToken)) {
+        try {
+          let stillStale = false;
+          try {
+            stillStale = isStaleLockDir(lockDir, staleMs);
+          } catch {
+            stillStale = false;
+          }
+          if (stillStale) {
+            rmSync(lockDir, { recursive: true, force: true });
+            if (tryCreateLockDir(lockDir, ownerToken)) {
+              acquired = true;
+            }
+          }
+        } finally {
+          releaseLockDir(reclaimDir, reclaimToken);
+        }
+        if (acquired) break;
+        // Re-check timeout before retrying if another process already holds a fresh lock.
+      } else {
+        try {
+          if (isStaleLockDir(reclaimDir, staleMs)) {
+            rmSync(reclaimDir, { recursive: true, force: true });
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    if (Date.now() >= deadline) {
+      throw new Error("timed out waiting for OmniSynth CLI endpoint cache lock");
+    }
+    sleepSync(10);
+  }
+  try {
+    return fn();
+  } finally {
+    releaseLockDir(lockDir, ownerToken);
+  }
+}
+
+function writeEndpointCacheAtomic(path: string, content: string): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, content, { mode: 0o600, flag: "wx" });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, path);
+  } catch (err) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+}
+
+function writeEndpointCache(cache: EndpointCacheFile): void {
+  writeEndpointCacheAtomic(endpointCachePath(), JSON.stringify(cache, null, 2));
 }
 
 async function revokeEndpointKey(accountKey: string, endpointId: string, keyId: string, log: (m: string) => void): Promise<void> {
@@ -163,10 +323,12 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
   const entry: CachedEndpointKey = { endpointId: endpoint.id, slug: endpoint.slug, key: minted.key, ...(minted.id ? { keyId: minted.id } : {}), accountFingerprint: fp, model };
   let cachedNewKey = false;
   try {
-    // Re-read before writing so concurrent CLI runs for other models keep their cached entries.
-    const latest = readEndpointCache(accountKey, fp);
-    latest.byModel[model] = entry;
-    writeEndpointCache(latest);
+    withEndpointCacheLock(endpointCachePath(), () => {
+      // Re-read under lock so concurrent CLI runs for other models keep their cached entries.
+      const latest = readEndpointCache(accountKey, fp);
+      latest.byModel[model] = entry;
+      writeEndpointCache(latest);
+    });
     cachedNewKey = true;
     log(`minted an OmniSynth CLI key on ${endpoint.slug}`);
   } catch (error) {
@@ -210,16 +372,24 @@ export async function resolveRouterCredential(log: (m: string) => void = () => {
 export function dropCachedEndpointKey(model?: string): void {
   try {
     const path = endpointCachePath();
-    if (model) {
-      const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<EndpointCacheFile>;
-      if (raw && typeof raw.byModel === "object" && raw.byModel !== null && raw.accountFingerprint) {
-        delete raw.byModel[model];
-        writeEndpointCache({ accountFingerprint: raw.accountFingerprint, byModel: raw.byModel });
-        return;
+    if (!existsSync(path)) return;
+    withEndpointCacheLock(path, () => {
+      if (!existsSync(path)) return;
+      if (model) {
+        try {
+          const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<EndpointCacheFile & CachedEndpointKey>;
+          if (raw && typeof raw.byModel === "object" && raw.byModel !== null && raw.accountFingerprint) {
+            delete raw.byModel[model];
+            writeEndpointCache({ accountFingerprint: raw.accountFingerprint, byModel: raw.byModel });
+            return;
+          }
+          if (raw && raw.model && raw.model !== model) return;
+        } catch {
+          /* corrupt cache file: reset below */
+        }
       }
-    }
-    writeFileSync(path, "{}", { mode: 0o600 });
-    chmodSync(path, 0o600);
+      writeEndpointCacheAtomic(path, "{}");
+    });
   } catch {
     /* ignore */
   }

@@ -19,12 +19,15 @@ Running log of verified vulnerabilities, fixes, clean audits, and owner-only act
 | 2026-12-05 | Packaging / Electron Fuses | Packaged `OmniSynth.app` shipped with default Electron fuses (`RunAsNode=true`, `EnableNodeOptionsEnvironmentVariable=true`, `EnableEmbeddedAsarIntegrityValidation=false`, `OnlyLoadAppFromAsar=false`), allowing `ELECTRON_RUN_AS_NODE=1` arbitrary Node execution inside the signed macOS app binary and skipping `app.asar` integrity validation; `build/entitlements.mac.plist` also granted unused `com.apple.security.device.audio-input`. | High | #33 | Fixed |
 | 2026-12-05 | Supply Chain / Dependencies | `bun audit` reported 76 advisories (1 critical, 46 high, 22 moderate, 7 low), including 12 Electron advisories (`electron@39.8.10`), High `zod@4.6.5` memory exhaustion, 10 Vite advisories (`vite@7.3.0`), and critical/high transitive advisories (`cross-spawn`, `rollup`, `undici`, `postcss`, `nanoid`, `picomatch`, `browserslist`, `source-map-js`, `extract-zip`). | High | #33 | Fixed |
 | 2026-12-05 | Electron / QA Flags | `electron/main.ts` interpolated `OMNISYNTH_QA_PORT` unsanitized into Chromium's `remote-allow-origins` switch (e.g., `9222,*` injected wildcard origins). | Medium | #33 | Fixed |
+| 2026-12-05 | CLI / Bridge Client | `cli/bridge-client.ts` accepted out-of-range ports / empty tokens from `bridge.json`, omitted `redirect: "error"` on authenticated bridge fetches, and returned bridge error bodies/messages without redacting the bearer token. | Medium | #34 | Fixed |
+| 2026-12-05 | CLI / Secrets Cache | `cli/ditto.ts` performed unsynchronized read-modify-write and in-place writes to `cli-endpoint.json`, allowing concurrent CLI processes for different models to overwrite each other's cached endpoint keys or leave partial writes. | Medium | #34 | Fixed |
+| 2026-12-05 | Native Slice / Bridge | `bevy-slice/src/bridge.rs` compared `Authorization` bearer tokens with non-constant-time `!=` and created its bridge directory with default `0755` permissions instead of `0700` on Unix. | Low | #34 | Fixed |
 
 ## Open / Queued Areas (Next Passes)
 
-- `bevy-slice` bridge/runtime review, `cli/bridge-client.ts` redirect/redaction hardening, and cross-process locking for `cli-endpoint.json`.
 - Remaining dev-only `electron-builder` transitive advisories (`tar@7`, `minimatch@10`, `glob@14` awaiting upstream `electron-builder` / `@electron/asar` major bumps).
 - Note on `enableNodeCliInspectArguments`: kept enabled in `electron-builder.json` because `scripts/verify-macos.mjs` / `scripts/package-smoke.mjs` launch the packaged app via Playwright `_electron.launch()` (`--inspect=0`); reconsider disabling on signed builds if Package QA migrates to a non-inspector driver.
+- Renderer / song-JSON import (`src/lib/songs.ts`, `src/engine/engine.ts`) and external provider config-file parsers (`electron/providers.ts`, `electron/ditto-desktop.ts`) fuzzing and bounds review.
 
 ## Areas Reviewed Clean
 
@@ -32,6 +35,7 @@ Running log of verified vulnerabilities, fixes, clean audits, and owner-only act
 | --- | --- | --- |
 | 2026-12-05 | GitHub Actions workflows (`.github/workflows/*.yml`) | All 4 workflows pin third-party actions to full commit SHAs, set `persist-credentials: false`, default to `permissions: contents: read` (only `release.yml` escalates on `refs/heads/main` with `omnisynth-release` environment), and avoid `pull_request_target` or untrusted event interpolation in `run:`. |
 | 2026-12-05 | Hydra iframe isolation (`hydra/`, `src/components/HydraCanvas.tsx`, `electron/strudel-assets.ts`) | Still runs in `sandbox="allow-scripts"` (opaque origin, no preload, no `window.omnisynth`), `hydra` CSP enforces `default-src 'none'` with no network access, and static/runtime tests pass. |
+| 2026-12-05 | `bevy-slice` native engine, audio, and QA scripts (`bevy-slice/src/{main,engine,audio}.rs`, `bevy-slice/scripts/*.py`) | Bounded HTTP parser (8 KiB header/body caps, 1s/4s timeouts), loopback-only `Host` + `Origin` rejection, `O_CREAT|O_EXCL` `0600` `bridge.json`, validated MIDI/BPM/gain ranges, bounded 64-item command queue, and owned-process-only QA cleanup (bridge auth timing & dir mode hardened in #34). |
 
 ## Owner Actions
 

@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { redactSecrets } from "../../shared/redact.ts";
 import { decodeAudioFile } from "../analyze.ts";
-import { chat, redact, resolveRouterCredential, saveMemory, searchTaste } from "../ditto.ts";
+import { bridgeCall, bridgeGenerate, bridgeState, bridgeStatus, bridgeTools, readDiscovery } from "../bridge-client.ts";
+import { chat, dropCachedEndpointKey, redact, resolveRouterCredential, saveMemory, searchTaste, withEndpointCacheLock } from "../ditto.ts";
 import { sanitizedChildEnv } from "../env.ts";
 import { encodeClip, listen } from "../listen.ts";
 import { stemPaths } from "../mixcheck.ts";
@@ -285,6 +288,293 @@ test("heyditto searchTaste and saveMemory terminate options with -- before user 
     assert.ok(saveArgv.includes("--response=--evil-resp"));
   } finally {
     process.env = savedEnv;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("bridge-client validates discovery port/token, blocks 3xx redirects, and redacts bearer token from errors", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-bridge-client-sec-"));
+  const savedEnv = { ...process.env };
+  let sinkHit = false;
+  const sink = createServer((_req, res) => {
+    sinkHit = true;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, pid: 1, version: "0.2.1" }));
+  });
+  const rogue = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      const sinkPort = (sink.address() as { port: number }).port;
+      if (req.url === "/health" || req.url === "/state") {
+        res.writeHead(302, { Location: `http://127.0.0.1:${sinkPort}/hijack` });
+        res.end();
+        return;
+      }
+      if (req.url === "/tools") {
+        res.writeHead(500, { "Content-Type": "text/plain" });
+        res.end(`upstream failed auth=${req.headers.authorization ?? ""}`);
+        return;
+      }
+      if (req.url === "/tools/ping") {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: `rejected token ${req.headers.authorization ?? ""}` }));
+        return;
+      }
+      if (req.url === "/generate") {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: `gen error ${req.headers.authorization ?? ""}` }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  try {
+    await new Promise<void>((r) => sink.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => rogue.listen(0, "127.0.0.1", r));
+    process.env.OMNISYNTH_QA_USER_DATA_DIR = dir;
+    const bridgeJson = join(dir, "bridge.json");
+
+    // Out-of-range ports, empty tokens, and CR/LF tokens are rejected.
+    for (const bad of [
+      { port: 0, token: "valid-token", pid: 1, version: "0.2.1" },
+      { port: -1, token: "valid-token", pid: 1, version: "0.2.1" },
+      { port: 65536, token: "valid-token", pid: 1, version: "0.2.1" },
+      { port: 9999, token: "", pid: 1, version: "0.2.1" },
+      { port: 9999, token: "   ", pid: 1, version: "0.2.1" },
+      { port: 9999, token: "tok\r\nX-Injected: 1", pid: 1, version: "0.2.1" },
+    ]) {
+      writeFileSync(bridgeJson, JSON.stringify(bad));
+      assert.equal(readDiscovery(), null, `invalid discovery should be rejected: ${JSON.stringify(bad)}`);
+    }
+
+    const fakeToken = ["bridgeSecTok", "OpaqueTest987654321"].join("_");
+    const roguePort = (rogue.address() as { port: number }).port;
+    writeFileSync(bridgeJson, JSON.stringify({ port: roguePort, token: fakeToken, pid: 1, version: "0.2.1" }));
+    assert.equal(readDiscovery()?.port, roguePort);
+
+    // /health refuses 302 redirects and never hits sink.
+    const status = await bridgeStatus();
+    assert.equal(status.running, false);
+    assert.equal(status.stale, true);
+    assert.equal(sinkHit, false, "bridgeStatus must not follow 3xx redirects");
+    assert.equal((status.error ?? "").includes(fakeToken), false, "bridgeStatus error must not leak token");
+
+    // /state refuses 302 redirects and never hits sink.
+    await assert.rejects(bridgeState(), (err: Error) => {
+      assert.equal(err.message.includes(fakeToken), false);
+      return true;
+    });
+    assert.equal(sinkHit, false, "bridgeState must not follow 3xx redirects");
+
+    // /tools error text redacts echoed bearer token.
+    await assert.rejects(bridgeTools(), (err: Error) => {
+      assert.equal(err.message.includes(fakeToken), false, `bridgeTools leaked token: ${err.message}`);
+      return true;
+    });
+
+    // /tools/:name and /generate redact bearer tokens from JSON error strings.
+    const callRes = await bridgeCall("ping", {});
+    assert.equal(callRes.ok, false);
+    assert.equal((callRes.error ?? "").includes(fakeToken), false, `bridgeCall leaked token: ${callRes.error}`);
+
+    const genRes = await bridgeGenerate("hi", { wait: true });
+    assert.equal(genRes.ok, false);
+    assert.equal((genRes.error ?? "").includes(fakeToken), false, `bridgeGenerate leaked token: ${genRes.error}`);
+  } finally {
+    process.env = savedEnv;
+    rogue.close();
+    sink.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cli/ditto serializes concurrent multi-process cache writes, recovers stale locks, replaces symlinks atomically, and preserves other models on drop", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-ditto-lock-sec-"));
+  const savedEnv = { ...process.env };
+  const models = ["model-a", "model-b", "model-c", "model-d"];
+  let mintCount = 0;
+  const barrier: Array<import("node:http").ServerResponse> = [];
+  const api = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (req.method === "GET" && req.url === "/api/v5/inference/endpoints") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            endpoints: models.map((m, i) => ({
+              id: `ep-${i + 1}`,
+              slug: `omnisynth-${i + 1}`,
+              name: "OmniSynth",
+              model: m,
+              modelMode: "passthrough",
+              recordEnabled: false,
+            })),
+          }),
+        );
+      } else if (req.method === "POST" && req.url?.endsWith("/keys")) {
+        // Release all 4 child processes simultaneously so they contend on cli-endpoint.json.
+        barrier.push(res);
+        if (barrier.length === models.length) {
+          for (const r of barrier.splice(0)) {
+            mintCount++;
+            r.writeHead(200, { "Content-Type": "application/json" });
+            r.end(JSON.stringify({ id: `kid-${mintCount}`, key: ["ek_", `concurrentKey_${mintCount}_`, "abcdef123456"].join("") }));
+          }
+        }
+      } else {
+        res.writeHead(404);
+        res.end("{}");
+      }
+    });
+  });
+
+  try {
+    await new Promise<void>((r) => api.listen(0, "127.0.0.1", r));
+    const apiPort = (api.address() as { port: number }).port;
+    const fakeAccountKey = ["dk_", "concurrentAccountKey", "1234567890ab"].join("");
+    const cacheDir = join(dir, "omnisynth");
+    const cacheFile = join(cacheDir, "cli-endpoint.json");
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+
+    // Pre-plant a stale lock (>30s old) AND a symlink at cli-endpoint.json pointing to an outside sentinel file.
+    const staleLock = `${cacheFile}.lock`;
+    mkdirSync(staleLock, { mode: 0o700 });
+    const oldTime = new Date(Date.now() - 60_000);
+    utimesSync(staleLock, oldTime, oldTime);
+
+    const outsideSentinel = join(dir, "outside-sentinel.txt");
+    writeFileSync(outsideSentinel, "DO_NOT_OVERWRITE");
+    symlinkSync(outsideSentinel, cacheFile);
+
+    const dittoUrl = pathToFileURL(resolve(dirname(fileURLToPath(import.meta.url)), "../ditto.ts")).href;
+    const workerPath = join(dir, "worker.mjs");
+    writeFileSync(
+      workerPath,
+      `import { resolveRouterCredential } from ${JSON.stringify(dittoUrl)};\nawait resolveRouterCredential(() => {}, process.argv[2]);\n`,
+    );
+
+    const workerEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      DITTO_API_KEY: fakeAccountKey,
+      DITTO_API_BASE: `http://127.0.0.1:${apiPort}`,
+      XDG_CONFIG_HOME: dir,
+    };
+    delete workerEnv.OMNISYNTH_DITTO_KEY;
+
+    await Promise.all(
+      models.map(
+        (model) =>
+          new Promise<void>((resolveChild, rejectChild) => {
+            const child = spawn(process.execPath, [workerPath, model], { env: workerEnv, stdio: ["ignore", "pipe", "pipe"] });
+            let stderr = "";
+            child.stderr.on("data", (d: Buffer) => {
+              stderr += d.toString();
+            });
+            child.on("error", rejectChild);
+            child.on("exit", (code) => {
+              if (code === 0) resolveChild();
+              else rejectChild(new Error(`worker ${model} exited ${code}: ${stderr}`));
+            });
+          }),
+      ),
+    );
+
+    // Atomic rename must replace the symlink instead of writing through it.
+    assert.equal(readFileSync(outsideSentinel, "utf8"), "DO_NOT_OVERWRITE", "atomic write must not follow symlink at cli-endpoint.json");
+    assert.equal(lstatSync(cacheFile).isSymbolicLink(), false, "cli-endpoint.json should now be a regular file");
+    assert.equal(statSync(cacheFile).mode & 0o777, 0o600, "cli-endpoint.json must stay 0600");
+
+    // All 4 concurrent models must survive in cli-endpoint.json.
+    const cache = JSON.parse(readFileSync(cacheFile, "utf8")) as { byModel?: Record<string, { keyId?: string }> };
+    assert.deepEqual(Object.keys(cache.byModel ?? {}).sort(), models);
+
+    // Dropping one model under lock preserves the remaining 3 models and 0600 permissions.
+    process.env.XDG_CONFIG_HOME = dir;
+    dropCachedEndpointKey("model-b");
+    const afterDrop = JSON.parse(readFileSync(cacheFile, "utf8")) as { byModel?: Record<string, { keyId?: string }> };
+    assert.deepEqual(Object.keys(afterDrop.byModel ?? {}).sort(), ["model-a", "model-c", "model-d"]);
+    assert.equal(statSync(cacheFile).mode & 0o777, 0o600);
+  } finally {
+    process.env = savedEnv;
+    api.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("withEndpointCacheLock prevents a paused stale-lock waiter from stealing a newly acquired lock", () => {
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-lock-race-sec-"));
+  try {
+    const cacheFile = join(dir, "cli-endpoint.json");
+    const lockDir = `${cacheFile}.lock`;
+    const ownerFile = join(lockDir, "owner");
+
+    // Plant an aged stale lock (60s old, no live owner).
+    mkdirSync(lockDir, { mode: 0o700 });
+    const oldTime = new Date(Date.now() - 60_000);
+    utimesSync(lockDir, oldTime, oldTime);
+
+    let waiterBEntered = false;
+    let waiterAEntered = false;
+    const waiterBOwner = `${process.pid}:waiter-b-fresh`;
+
+    // Waiter A observes the stale lock, pauses in onBeforeReclaim while Waiter B reclaims it
+    // and holds a fresh lock; Waiter A must NOT remove Waiter B's fresh lock.
+    assert.throws(
+      () =>
+        withEndpointCacheLock(
+          cacheFile,
+          () => {
+            waiterAEntered = true;
+          },
+          {
+            staleMs: 500,
+            timeoutMs: 120,
+            onBeforeReclaim: () => {
+              if (waiterBEntered) return;
+              waiterBEntered = true;
+              // Waiter B reclaims the stale lock first, then holds a fresh lock.
+              withEndpointCacheLock(cacheFile, () => {}, { staleMs: 500, timeoutMs: 200 });
+              mkdirSync(lockDir, { mode: 0o700 });
+              writeFileSync(ownerFile, waiterBOwner, { mode: 0o600 });
+            },
+          },
+        ),
+      /timed out waiting for OmniSynth CLI endpoint cache lock/,
+    );
+    assert.equal(waiterBEntered, true);
+    assert.equal(waiterAEntered, false, "paused waiter must not enter critical section while fresh lock is held");
+    assert.equal(readFileSync(ownerFile, "utf8"), waiterBOwner, "fresh lock held by Waiter B must remain untouched");
+
+    // Even if Waiter B's lock ages past staleMs, a live owner PID must not be evicted.
+    utimesSync(lockDir, oldTime, oldTime);
+    assert.throws(
+      () =>
+        withEndpointCacheLock(
+          cacheFile,
+          () => {
+            waiterAEntered = true;
+          },
+          { staleMs: 500, timeoutMs: 80 },
+        ),
+      /timed out waiting for OmniSynth CLI endpoint cache lock/,
+    );
+    assert.equal(waiterAEntered, false);
+    assert.equal(readFileSync(ownerFile, "utf8"), waiterBOwner, "aged lock owned by a live PID must remain untouched");
+
+    // Once the lock's owner is missing/dead and aged, recovery succeeds and cleans up cleanly.
+    rmSync(ownerFile, { force: true });
+    utimesSync(lockDir, oldTime, oldTime);
+    let recovered = false;
+    withEndpointCacheLock(
+      cacheFile,
+      () => {
+        recovered = true;
+      },
+      { staleMs: 500, timeoutMs: 300 },
+    );
+    assert.equal(recovered, true);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

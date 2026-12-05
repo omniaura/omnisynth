@@ -134,6 +134,33 @@ pub fn data_dir() -> PathBuf {
 fn header(request: &Request, name: &str) -> Option<String> {
     request.headers.get(&name.to_ascii_lowercase()).cloned()
 }
+/// Constant-time comparison so response timing does not reveal bearer token bytes.
+fn same_secret(given: &str, expected: &str) -> bool {
+    let a = given.as_bytes();
+    let b = expected.as_bytes();
+    let mut diff = a.len() ^ b.len();
+    for (i, &exp) in b.iter().enumerate() {
+        let got = a.get(i).copied().unwrap_or(0);
+        diff |= usize::from(std::hint::black_box(got ^ exp));
+    }
+    std::hint::black_box(diff) == 0
+}
+fn create_private_dir(directory: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
 fn reply(request: Request, status: u16, body: Value) {
     respond(request.stream, status, body);
 }
@@ -192,7 +219,11 @@ fn handle(request: Request, token: &str, port: u16, control: &Controller) {
         );
         return;
     }
-    if header(&request, "Authorization").as_deref() != Some(&format!("Bearer {token}")) {
+    let expected = format!("Bearer {token}");
+    if !header(&request, "Authorization")
+        .as_deref()
+        .is_some_and(|given| same_secret(given, &expected))
+    {
         reply(request, 401, json!({"error":"Authentication required"}));
         return;
     }
@@ -270,7 +301,7 @@ impl Bridge {
         let mut bytes = [0_u8; 32];
         getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+        create_private_dir(directory).map_err(|e| e.to_string())?;
         let path = directory.join("bridge.json");
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -281,8 +312,10 @@ impl Bridge {
         }
         let mut file = options.open(&path).map_err(|e| format!("Cannot claim {}: {e}. Another slice may be running; inspect a stale file before removing it.", path.display()))?;
         let discovery = json!({"app_id":APP_ID,"version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"port":port,"token":token,"url":format!("http://127.0.0.1:{port}/mcp")});
-        file.write_all(discovery.to_string().as_bytes())
-            .map_err(|e| e.to_string())?;
+        if let Err(error) = file.write_all(discovery.to_string().as_bytes()) {
+            let _ = fs::remove_file(&path);
+            return Err(error.to_string());
+        }
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
         let auth = token.clone();
@@ -376,5 +409,42 @@ mod tests {
             assert_eq!(worker.join().unwrap(), expected);
             assert!(started.elapsed() < Duration::from_secs(3));
         }
+    }
+    #[test]
+    fn constant_time_secret_comparison_handles_matches_mismatches_and_lengths() {
+        assert!(same_secret("Bearer abc123", "Bearer abc123"));
+        assert!(same_secret("", ""));
+        assert!(!same_secret("Bearer abc124", "Bearer abc123"));
+        assert!(!same_secret("Xearer abc123", "Bearer abc123"));
+        assert!(!same_secret("Bearer abc12", "Bearer abc123"));
+        assert!(!same_secret("Bearer abc1234", "Bearer abc123"));
+        assert!(!same_secret("", "Bearer abc123"));
+        assert!(!same_secret("Bearer abc123", ""));
+    }
+    #[test]
+    fn bridge_start_creates_private_directory_and_discovery_file() {
+        let mut suffix = [0_u8; 8];
+        getrandom::fill(&mut suffix).unwrap();
+        let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let base = std::env::temp_dir().join(format!(
+            "omnisynth-bevy-bridge-test-{}-{hex}",
+            std::process::id()
+        ));
+        let dir = base.join("profile");
+        let (_engine, control) = crate::engine::Engine::new(48000);
+        let bridge = Bridge::start(control, &dir).unwrap();
+        assert!(bridge.path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(&bridge.path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+        let path = bridge.path.clone();
+        drop(bridge);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

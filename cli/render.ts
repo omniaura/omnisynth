@@ -8,7 +8,7 @@ import { basename, dirname, extname, join } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
 import { fetchChannels, openRenderHost, type RenderHost } from "./browser.ts";
 import { applyFades, integratedLoudness, normalizeLoudness, round, samplePeak, toDb, type NormalizeReport } from "./dsp.ts";
-import { directiveBanks, resolveBanks } from "./samples.ts";
+import { directiveBanks, renderUrlPolicy, resolveBanks } from "./samples.ts";
 import { encodeWav, type BitDepth } from "./wav.ts";
 import { applyFx, directiveMix, hasOrbitFx, type MixConfig } from "./mixchain.ts";
 import { monoBelow } from "./master.ts";
@@ -168,7 +168,9 @@ export interface CheckReport {
 }
 
 export async function checkStrudel(code: string, opts: CheckOptions = {}): Promise<CheckReport> {
-  const host = opts.host ?? (await openRenderHost({ seed: opts.seed, offline: opts.offline, log: opts.log }));
+  // Only CLI --samples origins (never untrusted // @samples directives in code) may opt into non-https or internal hosts.
+  const userSources = resolveBanks(opts.samples ?? []);
+  const host = opts.host ?? (await openRenderHost({ seed: opts.seed, offline: opts.offline, log: opts.log, allowUrl: renderUrlPolicy(userSources), userSources }));
   try {
     const banks = resolveBanks([...(opts.samples ?? []), ...directiveBanks(code)]);
     // Model- or user-supplied code can loop forever; the watchdog bounds the check like a render.
@@ -407,7 +409,8 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
   const seed = opts.seed ?? 0;
   const sampleRate = opts.sampleRate ?? 48000;
   if (sampleRate < 8000 || sampleRate > 192000 || !Number.isInteger(sampleRate)) throw new Error("--sample-rate must be an integer between 8000 and 192000");
-  const host = opts.host ?? (await openRenderHost({ seed, offline: opts.offline, log: opts.log }));
+  const userSources = resolveBanks(opts.samples ?? []);
+  const host = opts.host ?? (await openRenderHost({ seed, offline: opts.offline, log: opts.log, allowUrl: renderUrlPolicy(userSources), userSources }));
   const cache = () => ({ hits: host.stats.hits, misses: host.stats.misses, failures: [...host.stats.failures], cacheWarnings: [...host.stats.cacheWarnings] });
   try {
     await host.fresh();

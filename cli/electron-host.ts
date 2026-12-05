@@ -10,7 +10,7 @@
  * fresh page per render.
  */
 import type { BrowserWindow as ElectronWindow, Session } from "electron";
-import { cachedFetch, type CacheStats } from "./samples.ts";
+import { cachedFetch, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
 import { ensureRenderPage, initScript, serve, type HostOptions, type RenderHost, type RenderPage } from "./browser.ts";
 
 /** Run `fn(arg)` in the page and return its (awaited) result, preserving page-side error messages. */
@@ -31,24 +31,36 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   const { app, BrowserWindow, net, session } = await import("electron");
   await app.whenReady();
   await ensureRenderPage(log);
-  const { server, origin } = await serve(initScript(opts.seed ?? 0));
+  const userSources = opts.userSources ?? [];
+  const allowUrl = opts.allowUrl ?? renderUrlPolicy(userSources);
+  const internalOrigins = userInternalOrigins(userSources);
+  const { server, origin } = await serve(initScript(opts.seed ?? 0), { allowHttpOrigins: userHttpOrigins(userSources) });
   const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
   // In-memory partition: nothing is written to the app's profile.
   const ses: Session = session.fromPartition(`omnisynth-cli-render-${process.pid}-${new URL(origin).port}`);
+  ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  ses.setPermissionCheckHandler(() => false);
+  // Defense in depth beside the render page's CSP: block WebSockets and non-http(s) network schemes.
+  ses.webRequest.onBeforeRequest({ urls: ["ws://*/*", "wss://*/*", "ftp://*/*"] }, (details, callback) => {
+    stats.failures.push(`${details.url} (blocked: protocol is not allowed in the render host)`);
+    log(`request blocked: ${details.url}`);
+    callback({ cancel: true });
+  });
   const handler = async (request: Request): Promise<Response> => {
     const url = request.url;
     if (new URL(url).origin === origin) return net.fetch(request, { bypassCustomProtocolHandlers: true });
     // Same as the Playwright host (route.abort): a network error, not an HTTP response.
     if (request.method !== "GET") return Response.error();
-    const blocked = opts.allowUrl?.(url);
+    const blocked = allowUrl(url);
     if (blocked) {
       stats.failures.push(`${url} (blocked: ${blocked})`);
       log(`asset blocked: ${url} (${blocked})`);
       return Response.error();
     }
     try {
-      const entry = await cachedFetch(url, Boolean(opts.offline), stats);
-      return new Response(new Uint8Array(entry.body), { status: entry.status, headers: { "Content-Type": entry.contentType, "Access-Control-Allow-Origin": "*" } });
+      const allowInternal = internalOrigins.has(URL.parse(url)?.origin.toLowerCase() ?? "");
+      const entry = await cachedFetch(url, Boolean(opts.offline), stats, { allowInternal });
+      return new Response(new Uint8Array(entry.body), { status: entry.status, headers: { "Content-Type": entry.contentType, "Access-Control-Allow-Origin": origin } });
     } catch (error) {
       log(`asset unavailable: ${(error as Error).message}`);
       return Response.error();
@@ -67,6 +79,11 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     });
     windows.add(win);
     win.on("closed", () => windows.delete(win));
+    win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    win.webContents.on("will-attach-webview", (event) => event.preventDefault());
+    win.webContents.on("will-navigate", (event, navUrl) => {
+      if (URL.parse(navUrl)?.origin !== origin) event.preventDefault();
+    });
     win.webContents.on("console-message", (event) => {
       const e = event as unknown as { level?: string; message?: string };
       if (e.level === "error") log(`page error: ${e.message ?? ""}`);
@@ -121,6 +138,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
       },
       async close() {
         await Promise.all([...windows].map(closeWindow));
+        ses.webRequest.onBeforeRequest(null);
         ses.protocol.unhandle("http");
         ses.protocol.unhandle("https");
         server.closeAllConnections();
@@ -130,6 +148,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     return host;
   } catch (error) {
     for (const win of windows) destroy(win);
+    ses.webRequest.onBeforeRequest(null);
     ses.protocol.unhandle("http");
     ses.protocol.unhandle("https");
     server.closeAllConnections();

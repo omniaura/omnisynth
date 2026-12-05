@@ -1,6 +1,25 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { BANK_PRESETS, TRUSTED_ASSET_HOSTS, isInternalHost, sourceHost, urlPolicy } from "../samples.ts";
+import { createServer } from "node:http";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  BANK_PRESETS,
+  PolicyError,
+  TRUSTED_ASSET_HOSTS,
+  cachedFetch,
+  isInternalHost,
+  isInternalIp,
+  renderUrlPolicy,
+  resolveBanks,
+  sourceHost,
+  urlPolicy,
+  userHttpOrigins,
+  userInternalOrigins,
+  type CacheStats,
+} from "../samples.ts";
+import { renderPageCsp, sanitizedBrowserEnv, serve } from "../browser.ts";
 
 test("every preset source fetches from a trusted host", () => {
   for (const preset of Object.values(BANK_PRESETS)) {
@@ -8,7 +27,7 @@ test("every preset source fetches from a trusted host", () => {
   }
 });
 
-test("generated code cannot reach internal, IP-literal, plain-http or unknown hosts", () => {
+test("generated code cannot reach internal, trailing-dot, IP-literal, plain-http or unknown hosts", () => {
   const allow = urlPolicy();
   assert.equal(allow("https://raw.githubusercontent.com/felixroos/dough-samples/main/piano.json"), null);
   assert.equal(allow("https://felixroos.github.io/webaudiofontdata/sound/0000_JCLive_sf2_file.js"), null);
@@ -17,18 +36,215 @@ test("generated code cannot reach internal, IP-literal, plain-http or unknown ho
     "https://127.0.0.1/x.json",
     "https://169.254.169.254/latest/meta-data/",
     "https://[::1]/x",
+    "https://[::ffff:127.0.0.1]/x",
     "https://10.0.0.5/x",
     "https://localhost/x",
+    "https://localhost./x",
+    "https://sub.localhost./x",
     "https://printer.local/x",
+    "https://printer.local./x",
+    "https://metadata.google.internal./x",
     "https://intranet/x",
     "http://raw.githubusercontent.com/x.json",
     "https://evil.example.com/x.json",
+    "file:///etc/passwd",
   ]) assert.ok(allow(url), url);
+  for (const h of ["localhost.", "sub.localhost.", "printer.local.", "metadata.google.internal.", "router.home.arpa.", "0x7f.0.0.1", "2130706433"]) {
+    assert.equal(isInternalHost(h), true, h);
+  }
 });
 
-test("hosts the user passed with --samples are allowed, whatever their scheme", () => {
-  const allow = urlPolicy(["http://192.168.1.20:8000/strudel.json", "github:tidalcycles/dirt-samples"]);
+test("user --samples allow exact origins only (no scheme downgrade or port pivot)", () => {
+  const allow = urlPolicy(["http://192.168.1.20:8000/strudel.json", "github:tidalcycles/dirt-samples", "https://samples.example.com:8443/pack.json"]);
   assert.equal(allow("http://192.168.1.20:8000/kick.wav"), null);
+  assert.ok(allow("http://192.168.1.20:6379/secret"), "must block other port on same host");
+  assert.ok(allow("https://192.168.1.20:8000/kick.wav"), "must block scheme pivot on same host");
   assert.ok(allow("http://192.168.1.21/kick.wav"));
+  assert.equal(allow("https://raw.githubusercontent.com/tidalcycles/dirt-samples/main/strudel.json"), null);
+  assert.ok(allow("http://raw.githubusercontent.com/tidalcycles/dirt-samples/main/strudel.json"), "github: source must not allow plaintext http");
+  assert.equal(allow("https://samples.example.com:8443/snare.wav"), null);
+  assert.ok(allow("http://samples.example.com:8443/snare.wav"), "https --samples must not allow plaintext http");
+  assert.ok(allow("https://samples.example.com:9000/snare.wav"), "https --samples must not allow other port");
   assert.equal(isInternalHost("raw.githubusercontent.com"), false);
+  assert.deepEqual(userHttpOrigins(["http://192.168.1.20:8000/strudel.json", "https://samples.example.com/a.json"]), ["http://192.168.1.20:8000"]);
+  assert.equal(userInternalOrigins(["github:tidalcycles/dirt-samples"]).size, 0, "known public preset hosts are never exempted from DNS IP checks");
+  assert.equal(userInternalOrigins(["http://192.168.1.20:8000/strudel.json"]).has("http://192.168.1.20:8000"), true);
+});
+
+test("renderUrlPolicy allows public https assets while blocking internal hosts and plain http unless passed via --samples", () => {
+  const allow = renderUrlPolicy(["http://127.0.0.1:8787/samples.json"]);
+  assert.equal(allow("https://cdn.example.org/kit.json"), null);
+  assert.equal(allow("http://127.0.0.1:8787/kick.wav"), null);
+  assert.ok(allow("http://127.0.0.1:8788/secret"));
+  assert.ok(allow("http://cdn.example.org/kit.json"));
+  assert.ok(allow("https://localhost./secret"));
+  assert.ok(allow("https://169.254.169.254/latest/meta-data/"));
+  assert.throws(() => resolveBanks(["alias:file:///etc/passwd"]), /unknown sample bank/);
+  assert.throws(() => resolveBanks(["alias:javascript:alert(1)"]), /unknown sample bank/);
+});
+
+test("isInternalIp covers IPv4 private/reserved and IPv6 loopback/ULA/link-local/mapped ranges", () => {
+  for (const ip of [
+    "0.0.0.0",
+    "10.0.0.1",
+    "100.64.0.1",
+    "127.0.0.1",
+    "169.254.169.254",
+    "172.16.0.1",
+    "172.31.255.254",
+    "192.168.1.1",
+    "198.18.0.1",
+    "224.0.0.1",
+    "255.255.255.255",
+    "::",
+    "::1",
+    "[::1]",
+    "::ffff:127.0.0.1",
+    "::ffff:7f00:1",
+    "::ffff:169.254.169.254",
+    "::ffff:10.0.0.1",
+    "::ffff:0:127.0.0.1",
+    "64:ff9b::127.0.0.1",
+    "64:ff9b:1::1",
+    "2002:7f00:0001::1",
+    "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+    "fc00::1",
+    "fd12:3456:789a::1",
+    "fe80::1",
+    "fe80::1%en0",
+    "ff02::1",
+  ]) {
+    assert.equal(isInternalIp(ip), true, ip);
+  }
+  for (const ip of ["1.1.1.1", "8.8.8.8", "185.199.108.133", "172.32.0.1", "2606:4700:4700::1111", "::ffff:1.1.1.1"]) {
+    assert.equal(isInternalIp(ip), false, ip);
+  }
+});
+
+test("cachedFetch blocks DNS resolution to internal IPs, blocks redirects, caps response size, and prevents cache dir escape", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-cache-test-"));
+  const prevCache = process.env.OMNISYNTH_CACHE_DIR;
+  process.env.OMNISYNTH_CACHE_DIR = join(dir, "samples");
+  let hits = 0;
+  const server = createServer((req, res) => {
+    hits++;
+    if (req.url === "/redirect") {
+      res.statusCode = 302;
+      res.setHeader("Location", "http://127.0.0.1/internal");
+      res.end();
+      return;
+    }
+    if (req.url === "/big-header") {
+      res.setHeader("Content-Length", "1024");
+      res.end(Buffer.alloc(1024, 65));
+      return;
+    }
+    if (req.url === "/big-stream") {
+      res.write(Buffer.alloc(128, 66));
+      res.write(Buffer.alloc(128, 66));
+      res.end();
+      return;
+    }
+    res.setHeader("Content-Type", "application/json");
+    res.end('{"ok":true}');
+  });
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const port = (server.address() as { port: number }).port;
+  const freshStats = (): CacheStats => ({ hits: 0, misses: 0, failures: [], cacheWarnings: [] });
+  try {
+    // 1. DNS resolving to internal IP (IPv4 or IPv4-mapped IPv6) is blocked before connecting.
+    for (const badAddr of [
+      { address: "127.0.0.1", family: 4 },
+      { address: "::ffff:127.0.0.1", family: 6 },
+      { address: "169.254.169.254", family: 4 },
+    ]) {
+      const stats = freshStats();
+      await assert.rejects(
+        cachedFetch(`http://rebind.example:${port}/secret`, false, stats, { lookup: async () => [badAddr] }),
+        (err: Error) => err instanceof PolicyError && /blocked resolved internal IP/.test(err.message),
+      );
+    }
+    assert.equal(hits, 0, "server must not be contacted when DNS resolves to an internal IP");
+
+    // 2. Direct internal IP literal is blocked when allowInternal is false.
+    await assert.rejects(
+      cachedFetch(`http://127.0.0.1:${port}/ok`, false, freshStats()),
+      (err: Error) => err instanceof PolicyError && /blocked internal IP/.test(err.message),
+    );
+    assert.equal(hits, 0);
+
+    // 3. Explicit allowInternal allows fetching from a local --samples server, but still blocks redirects and oversize bodies.
+    const okStats = freshStats();
+    const okEntry = await cachedFetch(`http://127.0.0.1:${port}/ok`, false, okStats, { allowInternal: true, maxBytes: 100 });
+    assert.equal(okEntry.status, 200);
+    assert.equal(okEntry.body.toString("utf8"), '{"ok":true}');
+
+    await assert.rejects(
+      cachedFetch(`http://127.0.0.1:${port}/redirect`, false, freshStats(), { allowInternal: true }),
+      (err: Error) => err instanceof PolicyError && /redirects are not allowed/.test(err.message),
+    );
+    await assert.rejects(
+      cachedFetch(`http://127.0.0.1:${port}/big-header`, false, freshStats(), { allowInternal: true, maxBytes: 100 }),
+      (err: Error) => err instanceof PolicyError && /exceeds maximum size/.test(err.message),
+    );
+    await assert.rejects(
+      cachedFetch(`http://127.0.0.1:${port}/big-stream`, false, freshStats(), { allowInternal: true, maxBytes: 100 }),
+      (err: Error) => err instanceof PolicyError && /exceeds maximum size/.test(err.message),
+    );
+
+    // 4. Hostname ".." never escapes cacheDir().
+    const dotStats = freshStats();
+    await assert.rejects(cachedFetch("http://../escape", true, dotStats), /offline and not cached/);
+    assert.equal(existsSync(dir), true);
+    assert.deepEqual(readdirSync(dir), ["samples"]);
+  } finally {
+    server.close();
+    if (prevCache === undefined) delete process.env.OMNISYNTH_CACHE_DIR;
+    else process.env.OMNISYNTH_CACHE_DIR = prevCache;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sanitizedBrowserEnv strips secret env vars and renderPageCsp + serve enforce Host and block WebSockets", async () => {
+  const cleaned = sanitizedBrowserEnv({
+    PATH: "/usr/bin",
+    HOME: "/tmp/h",
+    PLAYWRIGHT_BROWSERS_PATH: "/tmp/pw",
+    DITTO_API_KEY: "dk_fake_" + "123",
+    OMNISYNTH_DITTO_KEY: "ek_fake_" + "456",
+    GEMINI_API_KEY: "AIza_fake_" + "789",
+    OPENROUTER_API_KEY: "sk-or-fake-" + "000",
+    ANTHROPIC_AUTH_TOKEN: "tok_fake_" + "111",
+    OPENAI_API_KEY: "sk-fake-" + "222",
+  });
+  assert.equal(cleaned.PATH, "/usr/bin");
+  assert.equal(cleaned.PLAYWRIGHT_BROWSERS_PATH, "/tmp/pw");
+  for (const k of ["DITTO_API_KEY", "OMNISYNTH_DITTO_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"]) {
+    assert.equal(Object.hasOwn(cleaned, k), false, `${k} must be stripped from Chromium env`);
+  }
+
+  const csp = renderPageCsp(["http://192.168.1.20:8000"]);
+  assert.match(csp, /default-src 'none'/);
+  assert.match(csp, /frame-src 'none'/);
+  assert.match(csp, /object-src 'none'/);
+  assert.doesNotMatch(csp, /\bws:|\bwss:/);
+  assert.match(csp, /connect-src 'self' https: http:\/\/192\.168\.1\.20:8000 data: blob:/);
+
+  const { server, origin } = await serve();
+  try {
+    const port = Number(new URL(origin).port);
+    // Spoofed Host header (DNS rebinding) is refused with 403.
+    const { request } = await import("node:http");
+    const status = await new Promise<number>((ok, fail) => {
+      const req = request({ hostname: "127.0.0.1", port, path: "/index.html", headers: { Host: "evil.example" } }, (res) => {
+        res.resume();
+        ok(res.statusCode ?? 0);
+      });
+      req.on("error", fail);
+      req.end();
+    });
+    assert.equal(status, 403);
+  } finally {
+    server.close();
+  }
 });

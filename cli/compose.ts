@@ -148,8 +148,9 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
       }
     }
     // The model writes the code: its assets may only come from known sample hosts or
-    // hosts the user named with --samples (never internal or IP-literal addresses).
-    host = await openRenderHost({ seed: opts.seed, offline: opts.offline, log: opts.log, allowUrl: urlPolicy(resolveBanks(opts.samples ?? [])) });
+    // exact origins the user named with --samples (never internal or IP-literal addresses).
+    const userSources = resolveBanks(opts.samples ?? []);
+    host = await openRenderHost({ seed: opts.seed, offline: opts.offline, log: opts.log, allowUrl: urlPolicy(userSources), userSources });
     const maxPreview = 20;
     const isStrudel = opts.engine === "strudel";
     const tone = isStrudel ? null : ((await host.page.evaluate(() => window.omnisynthRender.toneInstruments())) as { all: string[] });

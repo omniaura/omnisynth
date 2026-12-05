@@ -1214,8 +1214,8 @@ export function stemPaths(values: string[], mixPath: string, labels: Record<stri
         const m = JSON.parse(readFileSync(join(abs, manifest), "utf8")) as { stems?: Array<{ file: string }>; intent?: string[] };
         const realDir = realpathSync(abs);
         const inside = (child: string, parent: string) => {
-          const c = process.platform === "darwin" || process.platform === "win32" ? child.toLowerCase() : child;
-          const p = process.platform === "darwin" || process.platform === "win32" ? parent.toLowerCase() : parent;
+          const c = process.platform === "win32" ? child.toLowerCase() : child;
+          const p = process.platform === "win32" ? parent.toLowerCase() : parent;
           return c.startsWith(p.endsWith(sep) ? p : `${p}${sep}`);
         };
         for (const st of Array.isArray(m.stems) ? m.stems : []) {

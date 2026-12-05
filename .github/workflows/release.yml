@@ -1,6 +1,11 @@
 name: Release
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - package.json
+      - .github/workflows/release.yml
   workflow_dispatch:
 
 permissions:
@@ -11,13 +16,47 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  package:
+  plan:
     if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Detect an unreleased version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(jq -er .version package.json)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a stable release version in package.json."
+            exit 1
+          fi
+          tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name')"
+          if grep -Fxq "v$version" <<<"$tags"; then
+            echo "::notice::Version v$version already has a tag. Bump package.json to release the current tree."
+            exit 0
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: plan
+    if: needs.plan.outputs.version != ''
     runs-on: macos-15
     environment: omnisynth-release
     timeout-minutes: 60
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    outputs:
+      cli_sha256: ${{ steps.publish.outputs.cli_sha256 }}
+      zip_sha256: ${{ steps.publish.outputs.zip_sha256 }}
     steps:
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
@@ -44,20 +83,14 @@ jobs:
               exit 1
             fi
           done
-          version="$(node -p 'require("./package.json").version')"
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Expected a stable release version in package.json."
-            exit 1
-          fi
-          # Include drafts. An existing release or tag must never be overwritten
-          # or associated with packages built from a different commit.
+          # The contents-write token can see drafts. Recheck the tag after
+          # approval because the version might have been released while waiting.
           releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
           tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name')"
-          if grep -Fxq "v$version" <<<"$releases" || grep -Fxq "v$version" <<<"$tags"; then
-            echo "::error::Version v$version already has a release or tag. Resume its draft or bump the version."
+          if grep -Fxq "v$VERSION" <<<"$releases" || grep -Fxq "v$VERSION" <<<"$tags"; then
+            echo "::error::Version v$VERSION already has a release or tag. Inspect its assets or bump the version."
             exit 1
           fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
       - run: bun install --frozen-lockfile
       - run: bun run test:engine
       - run: bun run test:cli
@@ -95,14 +128,17 @@ jobs:
         run: |
           node scripts/build-cli.mjs --tarball
           node scripts/homebrew-local-test.mjs
-      - name: Create a draft with the verified artifacts
+      - name: Publish the verified artifacts
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cd release
           tarball="omnisynth-cli-$VERSION.tar.gz"
+          archive="OmniSynth-$VERSION-mac-arm64.zip"
           shasum -a 256 "$tarball" >> SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt
           notes="$RUNNER_TEMP/omnisynth-release-notes.md"
           {
             echo "OmniSynth $VERSION built from $GITHUB_SHA."
@@ -111,7 +147,76 @@ jobs:
             echo
             echo "The standalone CLI runs on Node 22.18 or later. Unpack the tarball and run \`node cli/omnisynth.mjs --help\`. The desktop app bundles the CLI and has an Install Command in PATH menu item."
           } > "$notes"
-          gh release create "v$VERSION" --draft --target "$GITHUB_SHA" \
+          # gh creates a draft internally and publishes after all uploads succeed.
+          gh release create "v$VERSION" --target "$GITHUB_SHA" \
             --title "OmniSynth $VERSION" --notes-file "$notes" \
-            "OmniSynth-$VERSION-mac-arm64.dmg" "OmniSynth-$VERSION-mac-arm64.zip" \
+            "OmniSynth-$VERSION-mac-arm64.dmg" "$archive" \
             "$tarball" SHA256SUMS.txt provenance.json
+          # Check that the tag GitHub published resolves to the verified commit.
+          commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/v$VERSION" --jq .sha)"
+          test "$commit" = "$GITHUB_SHA"
+          echo "cli_sha256=$(shasum -a 256 "$tarball" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "zip_sha256=$(shasum -a 256 "$archive" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  update-tap:
+    needs: [plan, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      CLI_SHA256: ${{ needs.package.outputs.cli_sha256 }}
+      ZIP_SHA256: ${{ needs.package.outputs.zip_sha256 }}
+    steps:
+      - name: Check that the tap can follow the current release
+        id: tap
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning::Published OmniSynth. Set HOMEBREW_TAP_GITHUB_TOKEN to automate the tap update."
+            exit 0
+          fi
+          unset TAP_TOKEN
+          release="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest")"
+          if [ "$(jq -er .tag_name <<<"$release")" != "v$VERSION" ]; then
+            echo "::notice::A different version is now latest. Skipping the tap update for v$VERSION."
+            exit 0
+          fi
+          jq -e --arg cli "omnisynth-cli-$VERSION.tar.gz" --arg zip "OmniSynth-$VERSION-mac-arm64.zip" \
+            --arg cli_digest "sha256:$CLI_SHA256" --arg zip_digest "sha256:$ZIP_SHA256" '
+              any(.assets[]; .name == $cli and .digest == $cli_digest) and
+              any(.assets[]; .name == $zip and .digest == $zip_digest)
+            ' <<<"$release" >/dev/null
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        if: steps.tap.outputs.configured == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        if: steps.tap.outputs.configured == 'true'
+        with:
+          repository: omniaura/homebrew-tap
+          ref: main
+          path: homebrew-tap
+          persist-credentials: false
+      - name: Generate the formula and cask for the published release
+        if: steps.tap.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p homebrew-tap/Formula homebrew-tap/Casks
+          node scripts/homebrew-formula.mjs formula --version "$VERSION" --sha256 "$CLI_SHA256" > homebrew-tap/Formula/omnisynth.rb
+          node scripts/homebrew-formula.mjs cask --version "$VERSION" --sha256 "$ZIP_SHA256" > homebrew-tap/Casks/omnisynth-app.rb
+      - name: Commit both tap entries together
+        if: steps.tap.outputs.configured == 'true'
+        working-directory: homebrew-tap
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git add Formula/omnisynth.rb Casks/omnisynth-app.rb
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "chore: update OmniSynth to $VERSION"
+          git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:main

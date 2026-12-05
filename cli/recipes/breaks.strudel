@@ -1,0 +1,12 @@
+// @samples dirt
+// Layering a break at the song tempo, 92 bpm. breaks125 is a one-bar loop recorded at 125 bpm.
+// fit() stretches each event's sample to the event length (so the whole loop spans one cycle),
+// chop(16) cuts it into 16 slices that each play in their own slot: tempo follows setcpm and
+// the slices can be re-sequenced or masked. speed() instead changes playback rate and pitch
+// together: speed(92/125) plays the loop at 92 bpm but a fourth lower and darker.
+setcpm(92/4)
+stack(
+  s("breaks125").fit().chop(16).mask("1 1 1 1 1 1 1 1 1 1 1 1 <1 0> 1 1 1").postgain(0.7),
+  s("breaks125").speed(92/125).lpf(900).postgain(0.25),
+  s("bd ~ ~ bd ~ ~ bd ~").gain(0.6)
+).postgain(0.9)

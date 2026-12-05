@@ -1241,7 +1241,13 @@ export class AudioEngine {
     const rule = this.tracks.get(trackId)?.rules[index];
     if (!rule) return null;
     if (rule.max_generations !== undefined && (rule.fired ?? 0) >= rule.max_generations) return null;
-    return this.applyRule(trackId, rule);
+    try {
+      return this.applyRule(trackId, rule);
+    } catch (err) {
+      // A malformed or stale rule must not throw out of a UI click; same handling as runEvolution.
+      console.warn(`evolution ${trackId}/${rule.id}:`, (err as Error).message);
+      return null;
+    }
   }
 
   /** Called on every bar boundary. */

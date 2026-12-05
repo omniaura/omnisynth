@@ -1,0 +1,19 @@
+{
+  "version": 3,
+  "name": "Meter and tempo click test",
+  "timestamp": 0,
+  "bpm": 120,
+  "timeSignature": [4, 4],
+  "key": "C",
+  "scale": "minor",
+  "tracks": [
+    { "id": "click", "name": "Click", "instrument": "kick", "volume": -6, "pan": 0, "pattern": { "subdivision": "8n", "notes": [{ "hit": true, "velocity": 1 }] } }
+  ],
+  "sections": [
+    { "id": "four", "name": "4/4 at 120", "bars": 2, "trackPatterns": {} },
+    { "id": "seven", "name": "7/8 at 90", "bars": 2, "timeSignature": [7, 8], "bpm": 90, "trackPatterns": {} }
+  ],
+  "arrangement": ["four", "seven"],
+  "customPatches": [],
+  "masterFx": []
+}

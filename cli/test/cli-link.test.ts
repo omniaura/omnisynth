@@ -1,0 +1,68 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { applyCliLink, planCliLink } from "../../electron/cli-link.ts";
+
+function scratch(): { root: string; sys: string; home: string; launcher: string; done: () => void } {
+  const root = mkdtempSync(join(tmpdir(), "omnisynth-link-"));
+  const sys = join(root, "usr-local-bin");
+  const home = join(root, "home");
+  mkdirSync(sys);
+  mkdirSync(home);
+  const launcher = join(root, "OmniSynth.app", "Contents", "Resources", "bin", "omnisynth");
+  return { root, sys, home, launcher, done: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+test("links into the first writable directory and reports PATH membership", () => {
+  const s = scratch();
+  try {
+    const plan = planCliLink(s.launcher, { home: s.home, path: `/usr/bin:${s.sys}`, dirs: [s.sys, join(s.home, ".local", "bin")] })!;
+    assert.equal(plan.target, join(s.sys, "omnisynth"));
+    assert.equal(plan.action, "create");
+    assert.equal(plan.onPath, true);
+    applyCliLink(plan, s.launcher);
+    assert.equal(readlinkSync(plan.target), s.launcher);
+    const again = planCliLink(s.launcher, { home: s.home, path: s.sys, dirs: [s.sys] })!;
+    assert.equal(again.action, "current");
+  } finally {
+    s.done();
+  }
+});
+
+test("falls back to ~/.local/bin (created) when the system directory is not writable", { skip: process.getuid?.() === 0 }, () => {
+  const s = scratch();
+  try {
+    chmodSync(s.sys, 0o555);
+    const local = join(s.home, ".local", "bin");
+    const plan = planCliLink(s.launcher, { home: s.home, path: "/usr/bin", dirs: [s.sys, local] })!;
+    assert.equal(plan.dir, local);
+    assert.equal(plan.onPath, false);
+    assert.match(plan.skipped[0], /not writable/);
+    applyCliLink(plan, s.launcher);
+    assert.ok(lstatSync(join(local, "omnisynth")).isSymbolicLink());
+  } finally {
+    chmodSync(s.sys, 0o755);
+    s.done();
+  }
+});
+
+test("replaces an older app link but never a regular file or a Homebrew link", () => {
+  const s = scratch();
+  try {
+    symlinkSync("/Applications/Old/OmniSynth.app/Contents/Resources/bin/omnisynth", join(s.sys, "omnisynth"));
+    assert.equal(planCliLink(s.launcher, { home: s.home, path: "", dirs: [s.sys] })!.action, "replace");
+    rmSync(join(s.sys, "omnisynth"));
+    symlinkSync("../Cellar/omnisynth/0.2.0/bin/omnisynth", join(s.sys, "omnisynth"));
+    assert.equal(planCliLink(s.launcher, { home: s.home, path: "", dirs: [s.sys] }), null);
+    rmSync(join(s.sys, "omnisynth"));
+    writeFileSync(join(s.sys, "omnisynth"), "#!/bin/sh\n");
+    const local = join(s.home, ".local", "bin");
+    const plan = planCliLink(s.launcher, { home: s.home, path: "", dirs: [s.sys, local] })!;
+    assert.equal(plan.dir, local);
+    assert.match(plan.skipped[0], /not a link/);
+  } finally {
+    s.done();
+  }
+});

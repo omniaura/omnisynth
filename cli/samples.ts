@@ -101,12 +101,37 @@ export interface CacheStats {
   cacheWarnings: string[];
 }
 
+/** 404/410 answers are remembered for a day, so a broken sample is not re-downloaded on every render. */
+const configuredNegativeTtlMs = Number(process.env.OMNISYNTH_NEGATIVE_CACHE_SECONDS ?? 86400) * 1000;
+const NEGATIVE_TTL_MS = Number.isFinite(configuredNegativeTtlMs) && configuredNegativeTtlMs >= 0
+  ? configuredNegativeTtlMs
+  : 86400 * 1000;
+
+function negativePath(url: string): string {
+  const { file } = keyFor(url);
+  return `${file}.missing.json`;
+}
+
+export function readNegative(url: string): { status: number; at: string } | null {
+  try {
+    const n = JSON.parse(readFileSync(negativePath(url), "utf8")) as { status: number; at: string };
+    return Date.now() - Date.parse(n.at) < NEGATIVE_TTL_MS ? n : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Fetch through the cache. With `offline`, misses fail instead of touching the network. */
 export async function cachedFetch(url: string, offline: boolean, stats: CacheStats): Promise<CacheEntry> {
   const cached = readCache(url);
   if (cached) {
     stats.hits++;
     return cached;
+  }
+  const missing = readNegative(url);
+  if (missing) {
+    stats.failures.push(`${url} (HTTP ${missing.status}, cached as missing since ${missing.at})`);
+    return { status: missing.status, contentType: "text/plain", body: Buffer.alloc(0) };
   }
   if (offline) {
     stats.failures.push(url);
@@ -143,7 +168,18 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
           await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
         }
         continue;
-      } else stats.failures.push(`${url} (HTTP ${res.status})`);
+      } else {
+        stats.failures.push(`${url} (HTTP ${res.status})`);
+        if (res.status === 404 || res.status === 410) {
+          try {
+            const { dir } = keyFor(url);
+            mkdirSync(dir, { recursive: true });
+            writeFileSync(negativePath(url), JSON.stringify({ url, status: res.status, at: new Date().toISOString() }));
+          } catch {
+            /* best effort */
+          }
+        }
+      }
       return entry;
     } catch (error) {
       lastError = error;

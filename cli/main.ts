@@ -4,8 +4,8 @@
  * composition on Ditto Router credits, and control of the running app
  * through its local bridge. See docs/CLI.md.
  */
-import { existsSync, readFileSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import { analyzeFile, decodeAudioFile, formatAnalyze } from "./analyze.ts";
 import { applyFades, integratedLoudness, normalizeLoudness, round, samplePeak, toDb } from "./dsp.ts";
 import { encodeWav } from "./wav.ts";
@@ -19,6 +19,12 @@ import { saveMemory } from "./ditto.ts";
 import { checkStrudel, loadInput, renderInput, songLength, validateSong, withSongMeter, withSongTempo } from "./render.ts";
 import { BANK_PRESETS, cacheDir, resolveBanks } from "./samples.ts";
 import type { BitDepth } from "./wav.ts";
+import { formatMixcheck, mixcheck, parseLabels, parseRoles, stemPaths, type Target } from "./mixcheck.ts";
+import { formatPhone, PHONE_PROFILES, phoneCommand } from "./phone.ts";
+import { applyPlanToStems, master, type MasterTarget } from "./master.ts";
+import { parseMixConfig, type MixConfig } from "./mixchain.ts";
+import { type Clip, DEFAULT_LISTEN_MODEL, encodeClip, type Focus, formatListen, listen, phoneClip } from "./listen.ts";
+import { describePcm, formatDescribe } from "./describe.ts";
 
 const VERSION = (() => {
   try {
@@ -64,8 +70,11 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
       normalize: { type: "number", value: "LUFS", description: "normalize integrated loudness (BS.1770) to this target, e.g. -14, then peak-limit" },
       ceiling: { type: "number", value: "dBFS", description: "limiter ceiling with --normalize (default -1)" },
       stems: { type: "boolean", description: "also write one WAV per Strudel orbit (track.orbitN.wav)" },
+      mix: { type: "string", value: "FILE", description: "post-render mix chain JSON: per-orbit and master eq, exciter, saturate, compress, monoBelow, width (or an @mix comment in the file)" },
+      "mono-below": { type: "number", value: "HZ", description: "make the mix mono below this frequency before --normalize, e.g. 150" },
       engine: { type: "string", value: "tone|strudel", description: "for song files: which engine to render (default: the song's selected engine)" },
       analyze: { type: "boolean", description: "include analyze output for the rendered file" },
+      strict: { type: "boolean", description: "exit 1 when any note was dropped or any sample failed to load (the WAV is still written)" },
       ...assets,
       ...common,
     },
@@ -129,6 +138,80 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
     summary: "save a track you made to Ditto as a memory (heyditto save)",
     flags: { note: { type: "string", value: "TEXT", description: "what it is / what it is for" }, ...common },
   },
+  mixcheck: {
+    usage: "omnisynth mixcheck <mix.wav> [--stems dir|file|label=file]… [--bpm N --meter 4/4 | --cps N] [--target phone|headphones|both] [--png out.png] [--json]",
+    summary: "mix analysis as text: band energy per bar, masking between stems, flams, kick/bass, loudness, stereo, phone translation, prioritized Strudel fixes",
+    flags: {
+      stems: { type: "string", multiple: true, value: "PATH", description: "stem files, a directory of stems, or label=file (render --stems writes track.orbitN.wav)" },
+      label: { type: "string", multiple: true, value: "STEM=NAME", description: "rename stems, e.g. orbit2=rhodes (comma-separated or repeated)" },
+      role: { type: "string", multiple: true, value: "STEM=ROLE", description: "set a stem's role instead of guessing: drums, bass, keys/pad, lead/high, texture (e.g. kick=drums,sub=bass)" },
+      exclude: { type: "string", multiple: true, value: "STEM|FILE", description: "not music (narration, UI sounds): subtracted from the mix before analysis and left out of stem checks; a --stems name or a file" },
+      voice: { type: "string", multiple: true, value: "FILE", description: "narration stem (same as --exclude)" },
+      sfx: { type: "string", multiple: true, value: "FILE", description: "sound-effects stem (same as --exclude)" },
+      "fail-on": { type: "number", value: "SCORE", description: "exit 1 when a reported score is below this (CI); otherwise mixcheck exits 0 whenever the analysis ran" },
+      "allow-ratchets": { type: "boolean", description: "fast repeated hits are intentional (ply/rolls): skip doubled-transient checks (also // @intent ratchets in the rendered file)" },
+      ...tempo,
+      offset: { type: "number", value: "S", description: "seconds where bar 1 starts (default 0)" },
+      window: { type: "number", value: "S", description: "window seconds when no tempo is given (default 2)" },
+      target: { type: "string", value: "T", description: "phone | headphones | both (default both)" },
+      profile: { type: "string", value: "DEVICE", description: `phone profile for --target phone/both (${Object.keys(PHONE_PROFILES).join(", ")}; default iphone)` },
+      png: { type: "string", value: "FILE", description: "also write a labeled spectrogram PNG (for a vision model)" },
+      verbose: { type: "boolean", description: "full per-window band table and more masking/flam rows" },
+      ...common,
+    },
+  },
+  phone: {
+    usage: "omnisynth phone <audio> --out phone.wav [--profile iphone|android-small|laptop] [--json]",
+    summary: "render what a mix sounds like on a phone or laptop speaker (mono fold-down, steep high-pass, resonance, driver compression)",
+    flags: {
+      out: { type: "string", value: "FILE", description: "output WAV (required)" },
+      profile: { type: "string", value: "DEVICE", description: `${Object.keys(PHONE_PROFILES).join(" | ")} (default iphone)` },
+      "bit-depth": { type: "number", description: "16, 24 (default) or 32 (float)" },
+      ...common,
+    },
+  },
+  master: {
+    usage: "omnisynth master <audio> --out mastered.wav [--target balanced|phone|headphones] [--lufs -14] [--json]",
+    summary: "deterministic mastering: low-end mono, corrective EQ, bass exciter for phones, multiband + de-harsh, clipper, -1 dBTP limiter; reports mixcheck before/after",
+    flags: {
+      out: { type: "string", value: "FILE", description: "output WAV (required)" },
+      target: { type: "string", value: "T", description: "balanced (default: phones and headphones) | phone | headphones" },
+      lufs: { type: "number", value: "LUFS", description: "integrated loudness target (default -14)" },
+      ceiling: { type: "number", value: "dBTP", description: "true-peak ceiling (default -1)" },
+      "mono-below": { type: "number", value: "HZ", description: "mono below this frequency (default 120; 0 = off)" },
+      exciter: { type: "number", value: "MIX", description: "bass exciter level 0–2 (default 0.4 balanced, 0.7 phone, 0 headphones)" },
+      "preserve-dynamics": { type: "boolean", description: "no multiband, at most 2 dB of soft clipping and 1 dB of limiting (default 4 and 2): intentional drops and builds keep their size" },
+      "loudness-first": { type: "boolean", description: "reach --lufs whatever the peak reduction costs" },
+      "stems-in": { type: "string", value: "DIR", description: "stems of this mix (render --stems output); with --stems-out, writes them mastered so they sum to the mastered mix" },
+      "stems-out": { type: "string", value: "DIR", description: "where to write mastered stems (same file names)" },
+      ...tempo,
+      "bit-depth": { type: "number", description: "16, 24 (default) or 32 (float)" },
+      "no-check": { type: "boolean", description: "skip the mixcheck before/after comparison" },
+      ...common,
+    },
+  },
+  listen: {
+    usage: 'omnisynth listen <audio> [--brief "intent"] [--focus mix|arrangement|phone|all] [--compare other.wav] [--with-phone] [--model ID] [--key-file F] [--json]',
+    summary: "audio to text: a listening model (Gemini) critiques the track with timestamps and scores; Ditto Router first, Gemini API fallback",
+    flags: {
+      brief: { type: "string", value: "TEXT", description: "what the track is meant to be (genre, tempo, key, moments)" },
+      focus: { type: "string", value: "F", description: "mix | arrangement | phone | all (default all)" },
+      compare: { type: "string", value: "FILE", description: "a second version to compare against" },
+      "with-phone": { type: "boolean", description: "also send the phone-speaker simulation of the track" },
+      profile: { type: "string", value: "DEVICE", description: `phone profile for --with-phone (${Object.keys(PHONE_PROFILES).join(", ")}; default iphone)` },
+      model: { type: "string", value: "ID", description: `listening model (default ${DEFAULT_LISTEN_MODEL}; google/… on Ditto Router)` },
+      via: { type: "string", value: "PATH", description: "auto (default: Ditto Router, then Gemini API) | router | gemini" },
+      "key-file": { type: "string", value: "FILE", description: "file holding a Gemini API key for the fallback (else GEMINI_API_KEY); never printed" },
+      "max-seconds": { type: "number", value: "S", description: "send at most this many seconds of each clip (default 600)" },
+      save: { type: "string", value: "FILE", description: "also write the critique as Markdown" },
+      ...common,
+    },
+  },
+  describe: {
+    usage: "omnisynth describe <audio> [--json]",
+    summary: "deterministic summary: tempo, key, sections from energy and novelty, instrument families per section (no model)",
+    flags: { ...common },
+  },
   doctor: { usage: "omnisynth doctor [--json]", summary: "which runtime and renderer the CLI uses, and whether a render can run", flags: { ...common } },
   setup: {
     usage: "omnisynth setup [--force]",
@@ -155,7 +238,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
   },
 };
 
-const ORDER = ["render", "check", "analyze", "normalize", "sounds", "compose", "remember", "doctor", "setup", "status", "tools", "call", "state", "generate"];
+const ORDER = ["render", "check", "analyze", "normalize", "mixcheck", "phone", "master", "listen", "describe", "sounds", "compose", "remember", "doctor", "setup", "status", "tools", "call", "state", "generate"];
 
 function mainHelp(): string {
   return [
@@ -232,6 +315,18 @@ async function run(argv: string[]): Promise<number> {
       for (const k of ["start", "from-cycle", "fade-in", "fade-out", "tail"]) if (num(flags, k) !== undefined && !(num(flags, k)! >= 0)) throw new ArgError(`--${k} must be >= 0`);
       if (num(flags, "max-polyphony") !== undefined && !(Number.isInteger(num(flags, "max-polyphony")) && num(flags, "max-polyphony")! > 0)) throw new ArgError("--max-polyphony must be a positive integer");
       for (const k of ["seconds", "cycles", "bpm", "cps", "timeout"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
+      if (num(flags, "mono-below") !== undefined && num(flags, "mono-below")! < 0) throw new ArgError("--mono-below must be >= 0 (0 disables)");
+      let mixConfig: MixConfig | undefined;
+      if (str(flags, "mix")) {
+        const mixFile = needFile(str(flags, "mix"), "--mix file");
+        let raw: unknown;
+        try {
+          raw = JSON.parse(readFileSync(mixFile, "utf8"));
+        } catch (error) {
+          throw new ArgError(`--mix ${str(flags, "mix")}: invalid JSON (${(error as Error).message})`);
+        }
+        mixConfig = parseMixConfig(raw, basename(mixFile));
+      }
       const input = loadInput(file, engineFlag(str(flags, "engine")));
       log(`rendering ${basename(file)} (${input.kind})…`);
       const report = await renderInput(input, {
@@ -254,6 +349,8 @@ async function run(argv: string[]): Promise<number> {
         normalize: num(flags, "normalize"),
         ceiling: num(flags, "ceiling"),
         stems: bool(flags, "stems"),
+        mix: mixConfig,
+        monoBelow: num(flags, "mono-below"),
         samples: list(flags, "samples"),
         offline: bool(flags, "offline"),
         log,
@@ -261,6 +358,11 @@ async function run(argv: string[]): Promise<number> {
       const analysis = report.ok && bool(flags, "analyze") ? analyzeFile(report.output!.path) : undefined;
       const payload = analysis ? { ...report, analyze: analysis } : report;
       if (!report.ok) throw new Fail(`render failed: ${report.error}`, payload);
+      const problems = (report.skippedVoices ?? 0) + report.cache.failures.length;
+      if (bool(flags, "strict") && problems) {
+        out(json, { ...payload, ok: false, error: `--strict: ${report.skippedVoices ?? 0} notes dropped, ${report.cache.failures.length} samples failed` }, () => [`wrote ${report.output!.path}, but --strict failed:`, ...(report.dropped ?? []).map((d) => `  DROPPED ${d.count} × ${d.sound}: ${d.reason}`), ...report.cache.failures.map((f) => `  sample failed: ${f}`)].join("\n"));
+        return 1;
+      }
       out(json, payload, () => {
         const o = report.output!;
         const lines = [
@@ -270,9 +372,15 @@ async function run(argv: string[]): Promise<number> {
         if (o.normalize) lines.push(`  normalized ${o.normalize.inputLufs} → ${o.normalize.outputLufs} LUFS (gain ${o.normalize.gainDb} dB, limiter ${o.normalize.limiterReductionDb} dB)`);
         if (report.events !== undefined) lines.push(`  ${report.events} events over ${report.cycles} cycles, orbits ${report.orbits?.join(",")}`);
         if (report.sections?.length) lines.push(`  sections: ${report.sections.map((s) => `${s.id} ${s.bars}×${s.meter.join("/")}@${s.bpm}`).join(" → ")}`);
-        for (const s of report.stems ?? []) lines.push(`  stem orbit ${s.orbit}: ${s.path} (${s.events} events, ${s.lufs} LUFS)`);
+        for (const s of report.stems ?? []) lines.push(`  stem orbit ${s.orbit}: ${s.path} (${s.events} events, ${s.lufs} LUFS${s.note ? `; ${s.note}` : ""})`);
+        if (report.mix) {
+          for (const [orbit, done] of Object.entries(report.mix.orbits)) lines.push(`  mix (${report.mix.source}) orbit ${orbit}: ${done.join(" · ") || "nothing"}`);
+          if (report.mix.master.length) lines.push(`  mix (${report.mix.source}) master: ${report.mix.master.join(" · ")}`);
+        }
         lines.push(`  assets: ${report.cache.hits} cached, ${report.cache.misses} downloaded${report.cache.failures.length ? `, ${report.cache.failures.length} failed` : ""}${report.cache.cacheWarnings?.length ? `, ${report.cache.cacheWarnings.length} not cached (cache write failed)` : ""}`);
-        for (const l of report.logs ?? []) lines.push(`  log: ${l}`);
+        for (const l of (report.logs ?? []).filter((x) => !/^skipped an? /.test(x))) lines.push(`  log: ${l}`);
+        for (const d of report.dropped ?? []) lines.push(`  DROPPED ${d.count} × ${d.sound}: ${d.reason}`);
+        for (const f of report.cache.failures) lines.push(`  sample failed: ${f}`);
         if (analysis) lines.push(formatAnalyze(analysis));
         return lines.join("\n");
       });
@@ -338,6 +446,170 @@ async function run(argv: string[]): Promise<number> {
       writeFileSync(resolve(outPath), encodeWav(audio.channels, audio.sampleRate, bitDepth as BitDepth));
       const payload = { ok: true, input: file, out: resolve(outPath), decodedVia: audio.via, sampleRate: audio.sampleRate, ...report, lufs: round(integratedLoudness(audio.channels, audio.sampleRate)), peakDb: round(toDb(samplePeak(audio.channels))) };
       out(json, payload, () => `wrote ${payload.out}: ${report.inputLufs} → ${payload.lufs} LUFS (gain ${report.gainDb} dB, limiter ${report.limiterReductionDb} dB, peak ${payload.peakDb} dBFS)`);
+      return 0;
+    }
+    case "mixcheck": {
+      const file = needFile(positionals[0], "mix file");
+      const target = (str(flags, "target") ?? "both") as Target;
+      if (!["phone", "headphones", "both"].includes(target)) throw new ArgError("--target must be phone, headphones or both");
+      const profile = str(flags, "profile") ?? "iphone";
+      if (!PHONE_PROFILES[profile]) throw new ArgError(`--profile must be one of ${Object.keys(PHONE_PROFILES).join(", ")}`);
+      if (num(flags, "bpm") !== undefined && num(flags, "cps") !== undefined) throw new ArgError("use --bpm or --cps, not both");
+      for (const k of ["bpm", "cps", "window"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
+      const m4 = meter ?? [4, 4];
+      const bpm = num(flags, "cps") !== undefined ? num(flags, "cps")! * 60 * ((m4[0] * 4) / m4[1]) : num(flags, "bpm");
+      const mixAudio = decodeAudioFile(file, { mode: "normalize" });
+      let labels: Record<string, string>;
+      let roles: ReturnType<typeof parseRoles>;
+      try {
+        labels = parseLabels(list(flags, "label"));
+        roles = parseRoles(list(flags, "role"));
+      } catch (error) {
+        throw new ArgError((error as Error).message);
+      }
+      const intent: string[] = [];
+      const excludeArgs = [...list(flags, "exclude"), ...list(flags, "voice"), ...list(flags, "sfx")];
+      const allStems = stemPaths(list(flags, "stems"), file, labels, intent).map((s) => {
+        const a = decodeAudioFile(s.path, { mode: "normalize" });
+        return { name: s.name, path: s.path, channels: a.channels, sampleRate: a.sampleRate };
+      });
+      const excludedByPath = new Map<string, (typeof allStems)[number]>();
+      for (const x of excludeArgs) {
+        const named = allStems.find((st) => st.name === x || st.path === resolve(x));
+        let ex: (typeof allStems)[number];
+        if (named) {
+          ex = named;
+        } else {
+          const p = needFile(x, "excluded stem");
+          const a = decodeAudioFile(p, { mode: "normalize" });
+          ex = { name: basename(p), path: p, channels: a.channels, sampleRate: a.sampleRate };
+        }
+        excludedByPath.set(resolve(ex.path), ex);
+      }
+      const excluded = [...excludedByPath.values()];
+      const stems = allStems.filter((st) => !excluded.includes(st));
+      // Music only: the mix minus narration / UI sounds, so their transients and bands are not
+      // read as music-on-music problems.
+      for (const ex of excluded) {
+        if (ex.sampleRate !== mixAudio.sampleRate) throw new Fail(`excluded stem ${ex.name} is ${ex.sampleRate} Hz but the mix is ${mixAudio.sampleRate} Hz`);
+        mixAudio.channels.forEach((c, ch) => {
+          const src = ex.channels[ch] ?? ex.channels[0];
+          for (let i = 0; i < c.length && i < src.length; i++) c[i] -= src[i];
+        });
+      }
+      if (excluded.length) log(`subtracted ${excluded.map((e) => e.name).join(", ")} from the mix (analyzing the music only)`);
+      log(`analyzing ${basename(file)}${stems.length ? ` with ${stems.length} stems (${stems.map((s) => s.name).join(", ")})` : ""}…`);
+      const report = mixcheck({ name: basename(file), path: file, channels: mixAudio.channels, sampleRate: mixAudio.sampleRate }, { bpm, meter: bpm ? m4 : undefined, offset: num(flags, "offset"), windowSec: num(flags, "window"), target, profile, stems, roles, allowRatchets: bool(flags, "allow-ratchets") || intent.includes("ratchets") });
+      let png: string | undefined;
+      if (str(flags, "png")) {
+        const { writeMixcheckPng } = await import("./png.ts");
+        png = resolve(str(flags, "png")!);
+        writeMixcheckPng(png, mixAudio.channels, mixAudio.sampleRate, report);
+      }
+      const payload = { ...report, ...(png ? { png } : {}), ...(excluded.length ? { excluded: excluded.map((e) => e.name) } : {}) };
+      out(json, payload, () => (excluded.length ? `analyzing the music only: subtracted ${excluded.map((e) => e.name).join(", ")} from the mix\n` : "") + formatMixcheck(report, { verbose: bool(flags, "verbose") }) + (png ? `\n\nwrote spectrogram ${png}` : ""));
+      const failOn = num(flags, "fail-on");
+      return failOn !== undefined && Object.values(report.scores).some((v) => (v ?? 100) < failOn) ? 1 : 0;
+    }
+    case "phone": {
+      const file = needFile(positionals[0], "audio file");
+      const outPath = str(flags, "out");
+      if (!outPath) throw new ArgError("--out is required");
+      const profile = str(flags, "profile") ?? "iphone";
+      if (!PHONE_PROFILES[profile]) throw new ArgError(`--profile must be one of ${Object.keys(PHONE_PROFILES).join(", ")}`);
+      const bitDepth = num(flags, "bit-depth") ?? 24;
+      if (![16, 24, 32].includes(bitDepth)) throw new ArgError("--bit-depth must be 16, 24 or 32");
+      const audio = decodeAudioFile(file, { mode: "normalize" });
+      const { report, channels } = phoneCommand(file, audio.channels, audio.sampleRate, resolve(outPath), profile);
+      writeFileSync(resolve(outPath), encodeWav(channels, audio.sampleRate, bitDepth as BitDepth));
+      out(json, report, () => formatPhone(report));
+      return 0;
+    }
+    case "master": {
+      const file = needFile(positionals[0], "audio file");
+      const outPath = str(flags, "out");
+      if (!outPath) throw new ArgError("--out is required");
+      const target = (str(flags, "target") ?? "balanced") as MasterTarget;
+      if (!["balanced", "phone", "headphones"].includes(target)) throw new ArgError("--target must be balanced, phone or headphones");
+      const bitDepth = num(flags, "bit-depth") ?? 24;
+      if (![16, 24, 32].includes(bitDepth)) throw new ArgError("--bit-depth must be 16, 24 or 32");
+      const audio = decodeAudioFile(file, { mode: "normalize" });
+      const m4 = meter ?? [4, 4];
+      for (const k of ["bpm", "cps"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
+      const mb = num(flags, "mono-below");
+      if (mb !== undefined && mb < 0) throw new ArgError("--mono-below must be >= 0 (0 disables)");
+      const bpm = num(flags, "cps") !== undefined ? num(flags, "cps")! * 60 * ((m4[0] * 4) / m4[1]) : num(flags, "bpm");
+      const check = (channels: Float32Array[]) => mixcheck({ name: basename(file), path: file, channels, sampleRate: audio.sampleRate }, { bpm, meter: bpm ? m4 : undefined, target: "both" });
+      const before = flags["no-check"] ? undefined : check(audio.channels);
+      log(`mastering ${basename(file)} for ${target}…`);
+      if (!!str(flags, "stems-in") !== !!str(flags, "stems-out")) throw new ArgError("--stems-in and --stems-out go together");
+      const ex = num(flags, "exciter");
+      if (ex !== undefined && !(ex >= 0 && ex <= 2)) throw new ArgError("--exciter must be 0..2");
+      const { plan, ...report } = master(audio.channels, audio.sampleRate, { target, lufs: num(flags, "lufs"), ceilingDb: num(flags, "ceiling"), monoBelow: num(flags, "mono-below"), exciterMix: ex, preserveDynamics: bool(flags, "preserve-dynamics"), loudnessFirst: bool(flags, "loudness-first") });
+      writeFileSync(resolve(outPath), encodeWav(audio.channels, audio.sampleRate, bitDepth as BitDepth));
+      let masteredStems: { dir: string; files: string[]; harmonicsTo?: string } | undefined;
+      if (str(flags, "stems-in")) {
+        const inDir = needFile(str(flags, "stems-in"), "--stems-in directory");
+        const outDir = resolve(str(flags, "stems-out")!);
+        mkdirSync(outDir, { recursive: true });
+        const stemList = stemPaths([inDir], file).map((p) => ({ ...p, audio: decodeAudioFile(p.path, { mode: "normalize" }) }));
+        for (const st of stemList) if (st.audio.sampleRate !== audio.sampleRate) throw new Fail(`stem ${st.name} is ${st.audio.sampleRate} Hz but the mix is ${audio.sampleRate} Hz`);
+        const r = applyPlanToStems(stemList.map((st) => ({ name: st.name, channels: st.audio.channels })), audio.sampleRate, plan);
+        // Mastered stems can exceed full scale on their own; float keeps them summing to the mix.
+        for (const st of stemList) writeFileSync(join(outDir, basename(st.path).replace(/\.[^.]+$/, ".wav")), encodeWav(st.audio.channels, audio.sampleRate, 32));
+        masteredStems = { dir: outDir, files: stemList.map((st) => basename(st.path).replace(/\.[^.]+$/, ".wav")), ...(r.harmonicsTo ? { harmonicsTo: r.harmonicsTo } : {}) };
+      }
+      const after = flags["no-check"] ? undefined : check(audio.channels);
+      const summary = (r: ReturnType<typeof check>) => ({ scores: r.scores, lufs: r.loudness.integratedLufs, truePeakDb: r.loudness.truePeakDb, plr: r.loudness.plr, lra: r.loudness.lra, harshDb: r.tilt.harshDb, mudDb: r.tilt.mudDb, slope: r.tilt.slopeDbPerOct, phoneLowKept: r.phone ? round(r.phone.bands[0].kept * r.phone.bands[0].inputShare + r.phone.bands[1].kept * r.phone.bands[1].inputShare, 3) : undefined, phoneKick: r.phone?.kick?.reads, bassHarmonicsDb: r.phone?.bassHarmonics?.supportDb, findings: r.findings.map((f) => `[${f.severity}] ${f.kind}`) });
+      const cmp = before && after ? { before: summary(before), after: summary(after) } : undefined;
+      const worse = cmp && (cmp.after.scores.headphones ?? 0) < (cmp.before.scores.headphones ?? 0);
+      const payload = { ok: true, input: file, out: resolve(outPath), ...report, ...(masteredStems ? { stems: masteredStems } : {}), ...(cmp ? { mixcheck: cmp, headphonesWorse: worse } : {}) };
+      out(json, payload, () => {
+        const lines = [`wrote ${payload.out} (${target}): ${report.inputLufs} → ${report.outputLufs} LUFS, true peak ${report.outputTruePeakDb} dBTP`, "changes:", ...report.changes.map((c) => `  - ${c}`), `dynamics: loudness range ${report.dynamics.lraBefore} → ${report.dynamics.lraAfter} LU · section contrast ${Number.isFinite(report.dynamics.contrastBefore) ? report.dynamics.contrastBefore : "n/a"} → ${Number.isFinite(report.dynamics.contrastAfter) ? report.dynamics.contrastAfter : "n/a"} dB · limiter budget ${report.peakBudgetDb === null ? "none (--loudness-first)" : `${report.peakBudgetDb} dB`}`, ...report.warnings.map((w) => `warning: ${w}`)];
+        if (masteredStems) lines.push(`mastered stems (32-bit float, sum to the mastered mix) in ${masteredStems.dir}: ${masteredStems.files.join(", ")}${masteredStems.harmonicsTo ? `; exciter harmonics added to ${masteredStems.harmonicsTo}` : ""}`);
+        if (cmp) {
+          lines.push("mixcheck before → after:");
+          lines.push(`  scores: headphones ${cmp.before.scores.headphones} → ${cmp.after.scores.headphones}, phone ${cmp.before.scores.phone} → ${cmp.after.scores.phone}`);
+          lines.push(`  harsh 2–5 kHz ${cmp.before.harshDb} → ${cmp.after.harshDb} dB · mud ${cmp.before.mudDb} → ${cmp.after.mudDb} dB · tilt ${cmp.before.slope} → ${cmp.after.slope} dB/oct · PLR ${cmp.before.plr} → ${cmp.after.plr} dB · LRA ${cmp.before.lra} → ${cmp.after.lra} LU`);
+          if (cmp.before.phoneLowKept !== undefined) lines.push(`  on phone: bass harmonics ${cmp.before.bassHarmonicsDb ?? "n/a"} → ${cmp.after.bassHarmonicsDb ?? "n/a"} dB vs fundamental in the mix (≥ -6 reads) · kick ${cmp.before.phoneKick ?? "n/a"} → ${cmp.after.phoneKick ?? "n/a"}`);
+          lines.push(`  findings before: ${cmp.before.findings.join(", ") || "none"}`);
+          lines.push(`  findings after:  ${cmp.after.findings.join(", ") || "none"}`);
+          if (worse) lines.push("  warning: the headphones score dropped; try --target headphones or a lower --exciter");
+        }
+        return lines.join("\n");
+      });
+      return 0;
+    }
+    case "listen": {
+      const file = needFile(positionals[0], "audio file");
+      const focus = (str(flags, "focus") ?? "all") as Focus;
+      if (!["mix", "arrangement", "phone", "all"].includes(focus)) throw new ArgError("--focus must be mix, arrangement, phone or all");
+      const via = (str(flags, "via") ?? "auto") as "auto" | "router" | "gemini";
+      if (!["auto", "router", "gemini"].includes(via)) throw new ArgError("--via must be auto, router or gemini");
+      const profile = str(flags, "profile") ?? "iphone";
+      if (!PHONE_PROFILES[profile]) throw new ArgError(`--profile must be one of ${Object.keys(PHONE_PROFILES).join(", ")}`);
+      const keyFile = str(flags, "key-file") ? needFile(str(flags, "key-file"), "--key-file") : undefined;
+      const maxSeconds = num(flags, "max-seconds") ?? 600;
+      if (!(maxSeconds > 0)) throw new ArgError("--max-seconds must be positive");
+      const audio = decodeAudioFile(file);
+      const dur = audio.channels[0].length / audio.sampleRate;
+      const clips: Clip[] = [{ label: "A", description: `the track${dur > maxSeconds ? ` (first ${maxSeconds} s)` : ""}`, ...encodeClip(audio.channels, audio.sampleRate, maxSeconds) }];
+      if (str(flags, "compare")) {
+        const other = needFile(str(flags, "compare"), "--compare file");
+        const b = decodeAudioFile(other);
+        clips.push({ label: "B", description: `another version to compare (${basename(other)})`, ...encodeClip(b.channels, b.sampleRate, maxSeconds) });
+      }
+      if (bool(flags, "with-phone") || focus === "phone") clips.push({ label: String.fromCharCode(65 + clips.length), description: `Clip A played through a simulated ${profile} speaker (mono, nothing below ~300 Hz, 2–4 kHz resonance, small-driver compression)`, ...phoneClip(audio.channels, audio.sampleRate, profile, maxSeconds) });
+      const report = await listen({ file, durationSec: Math.min(dur, maxSeconds), clips, brief: str(flags, "brief"), focus, model: str(flags, "model"), via, keyFile, log });
+      if (str(flags, "save")) writeFileSync(resolve(str(flags, "save")!), `# Listening notes: ${basename(file)} (${report.model} via ${report.via})\n\n${formatListen(report)}\n`);
+      out(json, report, () => formatListen(report));
+      return 0;
+    }
+    case "describe": {
+      const file = needFile(positionals[0], "audio file");
+        const audio = decodeAudioFile(file, { mode: "normalize" });
+      const report = describePcm(audio.channels, audio.sampleRate, file);
+      out(json, report, () => formatDescribe(report));
       return 0;
     }
     case "sounds": {

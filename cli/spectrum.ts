@@ -1,0 +1,733 @@
+/**
+ * Shared DSP for the agentic-mixing commands (mixcheck, phone, master,
+ * describe): RBJ biquads and Butterworth / Linkwitz-Riley cascades, an STFT
+ * that reports per-band and per-third-octave power for L, R and their cross
+ * term, onset detection at 1 ms resolution, 4x-oversampled true peak, and
+ * EBU R128 short-term loudness and loudness range. Everything is
+ * deterministic: same input, same numbers.
+ */
+import { integratedLoudness, round, toDb } from "./dsp.ts";
+
+// ---------------------------------------------------------------- bands
+
+export interface Band {
+  id: string;
+  label: string;
+  lo: number;
+  hi: number;
+}
+
+/** The six mix bands every report uses. */
+export const BANDS: Band[] = [
+  { id: "sub", label: "sub <60 Hz", lo: 20, hi: 60 },
+  { id: "low", label: "low 60–250 Hz", lo: 60, hi: 250 },
+  { id: "lowmid", label: "low-mid 250–500 Hz", lo: 250, hi: 500 },
+  { id: "mid", label: "mid 500 Hz–2 kHz", lo: 500, hi: 2000 },
+  { id: "presence", label: "presence 2–5 kHz", lo: 2000, hi: 5000 },
+  { id: "air", label: "air 5 kHz+", lo: 5000, hi: 20000 },
+];
+
+/** ISO third-octave centers 25 Hz–16 kHz. */
+export const THIRD_OCTAVES: number[] = Array.from({ length: 29 }, (_, i) => 1000 * Math.pow(2, (i - 16) / 3));
+
+export function thirdOctaveEdges(center: number): [number, number] {
+  return [center / Math.pow(2, 1 / 6), center * Math.pow(2, 1 / 6)];
+}
+
+export function formatHz(hz: number): string {
+  if (hz >= 1000) {
+    const k = hz / 1000;
+    return `${k >= 10 ? Math.round(k) : Math.round(k * 10) / 10} kHz`;
+  }
+  return `${hz >= 100 ? Math.round(hz / 10) * 10 : Math.round(hz)} Hz`;
+}
+
+export function formatTime(sec: number): string {
+  // Round first, then carry: 59.96 s is "1:00.0", not "0:60.0".
+  const tenths = Math.round(sec * 10);
+  const m = Math.floor(tenths / 600);
+  const s = (tenths - m * 600) / 10;
+  return `${m}:${s < 10 ? "0" : ""}${s.toFixed(1)}`;
+}
+
+// ---------------------------------------------------------------- filters
+
+export interface Biquad {
+  b0: number;
+  b1: number;
+  b2: number;
+  a1: number;
+  a2: number;
+}
+
+export type FilterKind = "lowpass" | "highpass" | "bandpass" | "notch" | "peak" | "lowshelf" | "highshelf";
+
+/** RBJ cookbook biquad. `gainDb` applies to peak and shelves; `q` is Q (shelves use slope 1 when q is omitted). */
+export function biquad(kind: FilterKind, freq: number, sampleRate: number, q = Math.SQRT1_2, gainDb = 0): Biquad {
+  const f = Math.min(freq, sampleRate * 0.49);
+  const w0 = (2 * Math.PI * f) / sampleRate;
+  const cos = Math.cos(w0);
+  const sin = Math.sin(w0);
+  const A = Math.pow(10, gainDb / 40);
+  const alpha = sin / (2 * q);
+  let b0: number, b1: number, b2: number, a0: number, a1: number, a2: number;
+  switch (kind) {
+    case "lowpass":
+      b0 = (1 - cos) / 2;
+      b1 = 1 - cos;
+      b2 = (1 - cos) / 2;
+      a0 = 1 + alpha;
+      a1 = -2 * cos;
+      a2 = 1 - alpha;
+      break;
+    case "highpass":
+      b0 = (1 + cos) / 2;
+      b1 = -(1 + cos);
+      b2 = (1 + cos) / 2;
+      a0 = 1 + alpha;
+      a1 = -2 * cos;
+      a2 = 1 - alpha;
+      break;
+    case "bandpass":
+      b0 = alpha;
+      b1 = 0;
+      b2 = -alpha;
+      a0 = 1 + alpha;
+      a1 = -2 * cos;
+      a2 = 1 - alpha;
+      break;
+    case "notch":
+      b0 = 1;
+      b1 = -2 * cos;
+      b2 = 1;
+      a0 = 1 + alpha;
+      a1 = -2 * cos;
+      a2 = 1 - alpha;
+      break;
+    case "peak":
+      b0 = 1 + alpha * A;
+      b1 = -2 * cos;
+      b2 = 1 - alpha * A;
+      a0 = 1 + alpha / A;
+      a1 = -2 * cos;
+      a2 = 1 - alpha / A;
+      break;
+    case "lowshelf":
+    case "highshelf": {
+      const s = 2 * Math.sqrt(A) * alpha;
+      const sign = kind === "lowshelf" ? 1 : -1;
+      b0 = A * (A + 1 - sign * (A - 1) * cos + s);
+      b1 = sign * 2 * A * (A - 1 - sign * (A + 1) * cos);
+      b2 = A * (A + 1 - sign * (A - 1) * cos - s);
+      a0 = A + 1 + sign * (A - 1) * cos + s;
+      a1 = -sign * 2 * (A - 1 + sign * (A + 1) * cos);
+      a2 = A + 1 + sign * (A - 1) * cos - s;
+      break;
+    }
+  }
+  return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
+}
+
+/** Q values of the second-order sections of an order-N Butterworth (N even). */
+export function butterworthQs(order: number): number[] {
+  const qs: number[] = [];
+  for (let k = 0; k < order / 2; k++) qs.push(1 / (2 * Math.sin(((2 * k + 1) * Math.PI) / (2 * order))));
+  return qs;
+}
+
+/** Butterworth low/high-pass of an even order as a biquad cascade. */
+export function butterworth(kind: "lowpass" | "highpass", freq: number, sampleRate: number, order = 4): Biquad[] {
+  return butterworthQs(order).map((q) => biquad(kind, freq, sampleRate, q));
+}
+
+/** Linkwitz-Riley 4th order (two 2nd-order Butterworths): LP + HP sum to an allpass. */
+export function linkwitzRiley(kind: "lowpass" | "highpass", freq: number, sampleRate: number): Biquad[] {
+  const s = biquad(kind, freq, sampleRate, Math.SQRT1_2);
+  return [s, { ...s }];
+}
+
+/** Filter in place through a cascade (transposed direct form II, float64 state). */
+export function applyFilters(x: Float32Array, filters: Biquad[]): Float32Array {
+  for (const f of filters) {
+    let z1 = 0;
+    let z2 = 0;
+    for (let i = 0; i < x.length; i++) {
+      const v = x[i];
+      const y = f.b0 * v + z1;
+      z1 = f.b1 * v - f.a1 * y + z2;
+      z2 = f.b2 * v - f.a2 * y;
+      x[i] = y;
+    }
+  }
+  return x;
+}
+
+/** A filtered copy. */
+export function filtered(x: Float32Array, filters: Biquad[]): Float32Array {
+  return applyFilters(Float32Array.from(x), filters);
+}
+
+/** Magnitude response of a cascade at `freq`, dB. */
+export function responseDb(filters: Biquad[], freq: number, sampleRate: number): number {
+  const w = (2 * Math.PI * freq) / sampleRate;
+  let db = 0;
+  for (const f of filters) {
+    const re = (c0: number, c1: number, c2: number) => c0 + c1 * Math.cos(w) + c2 * Math.cos(2 * w);
+    const im = (c1: number, c2: number) => -(c1 * Math.sin(w) + c2 * Math.sin(2 * w));
+    const num = Math.hypot(re(f.b0, f.b1, f.b2), im(f.b1, f.b2));
+    const den = Math.hypot(re(1, f.a1, f.a2), im(f.a1, f.a2));
+    db += 20 * Math.log10(num / den);
+  }
+  return db;
+}
+
+export function mono(channels: Float32Array[]): Float32Array {
+  const n = channels[0]?.length ?? 0;
+  if (channels.length === 1) return Float32Array.from(channels[0]);
+  const out = new Float32Array(n);
+  const g = 1 / channels.length;
+  for (const c of channels) for (let i = 0; i < n; i++) out[i] += c[i] * g;
+  return out;
+}
+
+/** Pad a 1-channel input to stereo (same array twice) so L/R math always works. */
+export function stereo(channels: Float32Array[]): [Float32Array, Float32Array] {
+  return [channels[0], channels[1] ?? channels[0]];
+}
+
+// ---------------------------------------------------------------- FFT / STFT
+
+export function fft(re: Float64Array, im: Float64Array): void {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      let t = re[i];
+      re[i] = re[j];
+      re[j] = t;
+      t = im[i];
+      im[i] = im[j];
+      im[j] = t;
+    }
+  }
+  for (let size = 2; size <= n; size <<= 1) {
+    const half = size >> 1;
+    const ang = (-2 * Math.PI) / size;
+    const wr = Math.cos(ang);
+    const wi = Math.sin(ang);
+    for (let i = 0; i < n; i += size) {
+      let cr = 1;
+      let ci = 0;
+      for (let j = 0; j < half; j++) {
+        const k = i + j;
+        const l = k + half;
+        const tr = re[l] * cr - im[l] * ci;
+        const ti = re[l] * ci + im[l] * cr;
+        re[l] = re[k] - tr;
+        im[l] = im[k] - ti;
+        re[k] += tr;
+        im[k] += ti;
+        const ncr = cr * wr - ci * wi;
+        ci = cr * wi + ci * wr;
+        cr = ncr;
+      }
+    }
+  }
+}
+
+export interface SpectralFrames {
+  sampleRate: number;
+  size: number;
+  hop: number;
+  /** Seconds per frame step. */
+  hopSec: number;
+  frames: number;
+  /** Per frame × band power (mono = (L+R)/2), BANDS order. */
+  band: Float64Array[];
+  /** Per frame × third-octave power of the mono sum, THIRD_OCTAVES order. */
+  third: Float64Array[];
+  /** Per frame × band: |L|², |R|², Re(L·R̄). Only with `stereo: true`. */
+  ll?: Float64Array[];
+  rr?: Float64Array[];
+  lr?: Float64Array[];
+  /** Long-term average power per FFT bin (mono), for tilt and spectrograms. */
+  ltas: Float64Array;
+  /** Optional per-frame log-magnitude columns for a spectrogram image. */
+  columns?: Float32Array[];
+  binHz: number;
+}
+
+/**
+ * Hann-windowed STFT summarized per band. 4096-point frames at 48 kHz (11.7 Hz
+ * bins, enough for the sub band) with 50% overlap: ~23 frames per second.
+ */
+export function spectralFrames(channels: Float32Array[], sampleRate: number, opts: { stereo?: boolean; size?: number; columns?: boolean } = {}): SpectralFrames {
+  const size = opts.size ?? (sampleRate > 60000 ? 8192 : 4096);
+  const hop = size / 2;
+  const [L, R] = stereo(channels);
+  const n = L.length;
+  const count = n >= size ? Math.floor((n - size) / hop) + 1 : n > 0 ? 1 : 0;
+  const binHz = sampleRate / size;
+  const win = new Float64Array(size);
+  for (let i = 0; i < size; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / size);
+  // Normalize so a full-scale sine reads ~0 dB band power (power of the analytic amplitude).
+  let wsum = 0;
+  for (let i = 0; i < size; i++) wsum += win[i];
+  const norm = 2 / wsum;
+  const bandOf = new Int8Array(size / 2).fill(-1);
+  const thirdOf = new Int8Array(size / 2).fill(-1);
+  for (let k = 1; k < size / 2; k++) {
+    const hz = k * binHz;
+    bandOf[k] = BANDS.findIndex((b) => hz >= b.lo && hz < b.hi);
+    thirdOf[k] = THIRD_OCTAVES.findIndex((c) => {
+      const [lo, hi] = thirdOctaveEdges(c);
+      return hz >= lo && hz < hi;
+    });
+  }
+  const lre = new Float64Array(size);
+  const lim = new Float64Array(size);
+  const rre = new Float64Array(size);
+  const rim = new Float64Array(size);
+  const band: Float64Array[] = [];
+  const third: Float64Array[] = [];
+  const ll: Float64Array[] = [];
+  const rr: Float64Array[] = [];
+  const lr: Float64Array[] = [];
+  const columns: Float32Array[] = [];
+  const ltas = new Float64Array(size / 2);
+  const wantStereo = opts.stereo && channels.length > 1;
+  for (let f = 0; f < count; f++) {
+    const off = f * hop;
+    for (let i = 0; i < size; i++) {
+      const a = off + i < n ? L[off + i] : 0;
+      const b = off + i < n ? R[off + i] : 0;
+      if (wantStereo) {
+        lre[i] = a * win[i];
+        rre[i] = b * win[i];
+        rim[i] = 0;
+      } else lre[i] = ((a + b) / 2) * win[i];
+      lim[i] = 0;
+    }
+    fft(lre, lim);
+    if (wantStereo) fft(rre, rim);
+    const bp = new Float64Array(BANDS.length);
+    const tp = new Float64Array(THIRD_OCTAVES.length);
+    const fl = wantStereo ? new Float64Array(BANDS.length) : undefined;
+    const fr = wantStereo ? new Float64Array(BANDS.length) : undefined;
+    const fx = wantStereo ? new Float64Array(BANDS.length) : undefined;
+    const col = opts.columns ? new Float32Array(size / 2) : undefined;
+    for (let k = 1; k < size / 2; k++) {
+      let p: number;
+      if (wantStereo) {
+        const ar = lre[k] * norm;
+        const ai = lim[k] * norm;
+        const br = rre[k] * norm;
+        const bi = rim[k] * norm;
+        const mr = (ar + br) / 2;
+        const mi = (ai + bi) / 2;
+        p = mr * mr + mi * mi;
+        const bi2 = bandOf[k];
+        if (bi2 >= 0) {
+          fl![bi2] += ar * ar + ai * ai;
+          fr![bi2] += br * br + bi * bi;
+          fx![bi2] += ar * br + ai * bi;
+        }
+      } else {
+        const ar = lre[k] * norm;
+        const ai = lim[k] * norm;
+        p = ar * ar + ai * ai;
+      }
+      ltas[k] += p;
+      if (bandOf[k] >= 0) bp[bandOf[k]] += p;
+      if (thirdOf[k] >= 0) tp[thirdOf[k]] += p;
+      if (col) col[k] = p;
+    }
+    band.push(bp);
+    third.push(tp);
+    if (wantStereo) {
+      ll.push(fl!);
+      rr.push(fr!);
+      lr.push(fx!);
+    }
+    if (col) columns.push(col);
+  }
+  if (count) for (let k = 0; k < ltas.length; k++) ltas[k] /= count;
+  return {
+    sampleRate,
+    size,
+    hop,
+    hopSec: hop / sampleRate,
+    frames: count,
+    band,
+    third,
+    ...(wantStereo ? { ll, rr, lr } : {}),
+    ltas,
+    ...(opts.columns ? { columns } : {}),
+    binHz,
+  };
+}
+
+export function powDb(p: number): number {
+  return p > 1e-20 ? 10 * Math.log10(p) : -200;
+}
+
+/** Long-term average spectrum in third octaves, dB. */
+export function thirdOctaveLtas(s: SpectralFrames): number[] {
+  return THIRD_OCTAVES.map((c) => {
+    const [lo, hi] = thirdOctaveEdges(c);
+    let p = 0;
+    for (let k = Math.max(1, Math.ceil(lo / s.binHz)); k < s.ltas.length && k * s.binHz < hi; k++) p += s.ltas[k];
+    return powDb(p);
+  });
+}
+
+export interface Tilt {
+  /** Free least-squares slope of the third-octave LTAS, 100 Hz–10 kHz, dB per octave. */
+  slopeDbPerOct: number;
+  /** Mean residual vs the reference tilt (dB) in 200–500 Hz (mud) and 2–5 kHz (harshness), and below 100 Hz. */
+  mudDb: number;
+  harshDb: number;
+  lowDb: number;
+  airDb: number;
+}
+
+/**
+ * Average mixes fall about 4.5 dB per octave in third-octave bands above ~100 Hz
+ * (pink noise is flat per third octave; mixes are darker). A fixed-slope line is
+ * fitted through 100 Hz–10 kHz, and the residual over a region says whether the
+ * mix has more energy there than a neutral tilt would.
+ */
+export const REFERENCE_TILT = -4.5;
+
+export function tilt(levels: number[]): Tilt {
+  const x = THIRD_OCTAVES.map((c) => Math.log2(c / 1000));
+  const fit = THIRD_OCTAVES.map((c, i) => ({ c, i })).filter(({ c, i }) => c >= 100 && c <= 10000 && levels[i] > -150);
+  if (fit.length < 4) return { slopeDbPerOct: 0, mudDb: 0, harshDb: 0, lowDb: 0, airDb: 0 };
+  const mx = fit.reduce((s, p) => s + x[p.i], 0) / fit.length;
+  const my = fit.reduce((s, p) => s + levels[p.i], 0) / fit.length;
+  let num = 0;
+  let den = 0;
+  for (const p of fit) {
+    num += (x[p.i] - mx) * (levels[p.i] - my);
+    den += (x[p.i] - mx) ** 2;
+  }
+  const slope = den ? num / den : 0;
+  const offset = my - REFERENCE_TILT * mx;
+  const resid = (lo: number, hi: number) => {
+    const sel = THIRD_OCTAVES.map((c, i) => ({ c, i })).filter(({ c, i }) => c >= lo && c <= hi && levels[i] > -150);
+    if (!sel.length) return 0;
+    return sel.reduce((s, p) => s + (levels[p.i] - (offset + REFERENCE_TILT * x[p.i])), 0) / sel.length;
+  };
+  // The fit is anchored on the whole 100 Hz–10 kHz range, so a hump in one region
+  // also lifts the line; measure each region against the line fitted without it.
+  const excl = (lo: number, hi: number) => {
+    const rest = fit.filter((p) => THIRD_OCTAVES[p.i] < lo || THIRD_OCTAVES[p.i] > hi);
+    const o = rest.reduce((s, p) => s + levels[p.i] - REFERENCE_TILT * x[p.i], 0) / Math.max(1, rest.length);
+    // The anchor uses 100 Hz–10 kHz; the measured region uses every valid band (air reaches 16 kHz).
+    const sel = THIRD_OCTAVES.map((c, i) => ({ c, i })).filter(({ c, i }) => c >= lo && c <= hi && levels[i] > -150);
+    return sel.length ? sel.reduce((s, p) => s + (levels[p.i] - (o + REFERENCE_TILT * x[p.i])), 0) / sel.length : 0;
+  };
+  return { slopeDbPerOct: round(slope, 2), mudDb: round(excl(200, 500), 1), harshDb: round(excl(2000, 5000), 1), lowDb: round(resid(25, 100), 1), airDb: round(excl(6300, 16000), 1) };
+}
+
+// ---------------------------------------------------------------- envelopes and onsets
+
+/** RMS envelope in `stepMs` steps over a `winMs` window. Returns values per step. */
+export function rmsEnvelope(x: Float32Array, sampleRate: number, stepMs = 1, winMs = 2): Float32Array {
+  const step = Math.max(1, Math.round((stepMs / 1000) * sampleRate));
+  const win = Math.max(1, Math.round((winMs / 1000) * sampleRate));
+  const prefix = new Float64Array(x.length + 1);
+  for (let i = 0; i < x.length; i++) prefix[i + 1] = prefix[i] + x[i] * x[i];
+  const count = Math.floor(x.length / step);
+  const out = new Float32Array(count);
+  for (let k = 0; k < count; k++) {
+    const a = k * step;
+    const b = Math.min(x.length, a + win);
+    out[k] = Math.sqrt((prefix[b] - prefix[a]) / Math.max(1, b - a));
+  }
+  return out;
+}
+
+export interface Onset {
+  /** Seconds. */
+  t: number;
+  /** Rise in dB above the preceding floor. */
+  riseDb: number;
+  /** Peak level (dBFS) of the attack. */
+  peakDb: number;
+}
+
+/**
+ * Onsets at ~1 ms resolution: the log RMS envelope (2 ms window, 1 ms steps)
+ * rises at least `minRiseDb` above the minimum of the previous `floorMs`, and
+ * the attack peaks above `minDb`. The onset time is the first step at or above
+ * the midpoint (in dB) between floor and peak, which is stable for clicks and
+ * drum hits. `refractoryMs` stops one attack from counting twice; keep it
+ * below 5 ms to see flams.
+ */
+export function detectOnsets(x: Float32Array, sampleRate: number, opts: { minRiseDb?: number; floorMs?: number; refractoryMs?: number; minDb?: number; relMinDb?: number; jump?: boolean; winMs?: number } = {}): Onset[] {
+  const minRise = opts.minRiseDb ?? 9;
+  const floorSteps = opts.floorMs ?? (opts.jump ? 3 : 6);
+  const refractory = opts.refractoryMs ?? 4;
+  // 2 ms resolves clicks; low-frequency material needs a longer window or the waveform itself ripples.
+  const env = rmsEnvelope(x, sampleRate, 1, opts.winMs ?? 2);
+  const db = new Float32Array(env.length);
+  let peakAll = -200;
+  for (let i = 0; i < env.length; i++) {
+    db[i] = env[i] > 1e-9 ? 20 * Math.log10(env[i]) : -180;
+    if (db[i] > peakAll) peakAll = db[i];
+  }
+  const minDb = Math.max(opts.minDb ?? -60, peakAll + (opts.relMinDb ?? -40));
+  const onsets: Onset[] = [];
+  let last = -1e9;
+  for (let i = floorSteps; i < db.length - 3; i++) {
+    // "jump" mode measures the rise over the loudest of the previous few ms, so a
+    // second attack on top of a decaying first one still counts (doubled transients).
+    let floor = opts.jump ? -1e9 : 1e9;
+    for (let k = i - floorSteps; k < i; k++) floor = opts.jump ? Math.max(floor, db[k]) : Math.min(floor, db[k]);
+    // Peak of the next 3 ms: the attack.
+    const peak = Math.max(db[i], db[i + 1], db[i + 2], db[i + 3]);
+    if (peak - floor < minRise || peak < minDb) continue;
+    if (i - last < refractory) continue;
+    // Edge-triggered: this step crosses half the rise and the previous one had not, so a
+    // decaying hit cannot retrigger against the silence before it.
+    if (db[i] - floor < minRise / 2 || db[i - 1] - floor >= minRise / 2) continue;
+    // Walk back to the midpoint crossing for a stable time.
+    const mid = floor + (peak - floor) / 2;
+    let j = i;
+    while (j > i - floorSteps && db[j - 1] >= mid) j--;
+    onsets.push({ t: j / 1000 + 0.001, riseDb: round(peak - floor, 1), peakDb: round(peak, 1) });
+    last = i;
+    // Skip to the attack peak so the same rise does not retrigger.
+    i += 2;
+  }
+  return onsets;
+}
+
+/** Peak-follower envelope: instant attack (per sample), exponential release. */
+export function peakFollower(x: Float32Array, sampleRate: number, releaseMs: number): Float32Array {
+  const rel = Math.exp(-1 / ((releaseMs / 1000) * sampleRate));
+  const out = new Float32Array(x.length);
+  let e = 0;
+  for (let i = 0; i < x.length; i++) {
+    const a = Math.abs(x[i]);
+    e = a > e ? a : e * rel;
+    out[i] = e;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- loudness
+
+/** 4x oversampled true peak (ITU-R BS.1770-4 Annex 2 style, 48-tap windowed-sinc polyphase), dBTP. */
+export function truePeakDb(channels: Float32Array[]): number {
+  const taps = 12;
+  const phases = 4;
+  const kernel: Float64Array[] = [];
+  for (let p = 0; p < phases; p++) {
+    const k = new Float64Array(taps * 2);
+    for (let t = -taps; t < taps; t++) {
+      const x = t - p / phases;
+      const sinc = x === 0 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
+      const w = 0.5 + 0.5 * Math.cos((Math.PI * x) / (taps + 1));
+      k[t + taps] = sinc * w;
+    }
+    kernel.push(k);
+  }
+  let peak = 0;
+  for (const c of channels) {
+    for (let i = 0; i < c.length; i++) {
+      const a = Math.abs(c[i]);
+      if (a > peak) peak = a;
+    }
+    for (let i = 0; i < c.length; i++) {
+      // Only interpolate where a sample is near the running peak; others cannot exceed it.
+      if (Math.abs(c[i]) < peak * 0.5) continue;
+      for (let p = 1; p < phases; p++) {
+        let acc = 0;
+        const k = kernel[p];
+        for (let t = -taps; t < taps; t++) {
+          const j = i - t;
+          if (j >= 0 && j < c.length) acc += c[j] * k[t + taps];
+        }
+        const a = Math.abs(acc);
+        if (a > peak) peak = a;
+      }
+    }
+  }
+  return round(toDb(peak), 2);
+}
+
+/** K-weighted mean-square per 100 ms step (BS.1770 K-weighting via dsp.ts), summed over channels. */
+function kWeightedSteps(channels: Float32Array[], sampleRate: number): { steps: Float64Array; step: number } {
+  // K-weighting: +4 dB high shelf at ~1.68 kHz and a 38 Hz high-pass (BS.1770).
+  const shelf = biquad("highshelf", 1681.97, sampleRate, 0.7072, 3.9998);
+  const hp = biquad("highpass", 38.135, sampleRate, 0.5003);
+  const step = Math.round(0.1 * sampleRate);
+  const n = channels[0]?.length ?? 0;
+  const count = Math.floor(n / step);
+  const steps = new Float64Array(count);
+  for (const c of channels.slice(0, 2)) {
+    const w = filtered(c, [shelf, hp]);
+    for (let k = 0; k < count; k++) {
+      let acc = 0;
+      for (let i = k * step; i < (k + 1) * step; i++) acc += w[i] * w[i];
+      steps[k] += acc / step;
+    }
+  }
+  return { steps, step };
+}
+
+export interface LoudnessStats {
+  integratedLufs: number;
+  truePeakDb: number;
+  samplePeakDb: number;
+  /** EBU R128 loudness range (LU), short-term 3 s, -20 LU relative gate, P95 - P10. */
+  lra: number;
+  /** Null when the clip has no complete 3 s (short-term) or 400 ms (momentary) window. */
+  shortTermMaxLufs: number | null;
+  momentaryMaxLufs: number | null;
+  /** Peak-to-loudness ratio: true peak - integrated loudness. */
+  plr: number;
+  /** Crest factor: sample peak - RMS, dB. */
+  crestDb: number;
+  rmsDb: number;
+  /** Short-term loudness per second (3 s window ending at each second), for timelines. */
+  shortTerm: number[];
+}
+
+export function loudnessStats(channels: Float32Array[], sampleRate: number): LoudnessStats {
+  const integrated = integratedLoudness(channels, sampleRate);
+  const { steps } = kWeightedSteps(channels, sampleRate);
+  const lufs = (z: number) => (z > 0 ? -0.691 + 10 * Math.log10(z) : -Infinity);
+  const windowed = (len: number) => {
+    const out: number[] = [];
+    for (let k = len; k <= steps.length; k++) {
+      let z = 0;
+      for (let j = k - len; j < k; j++) z += steps[j];
+      out.push(lufs(z / len));
+    }
+    return out;
+  };
+  const st = windowed(30);
+  const mom = windowed(4);
+  const gated = st.filter((v) => v > -70);
+  const rel = gated.length ? lufs(gated.reduce((s, v) => s + Math.pow(10, (v + 0.691) / 10), 0) / gated.length) - 20 : -Infinity;
+  const pool = gated.filter((v) => v > rel).sort((a, b) => a - b);
+  const pct = (p: number) => pool[Math.min(pool.length - 1, Math.max(0, Math.round((p / 100) * (pool.length - 1))))];
+  const lra = pool.length > 1 ? pct(95) - pct(10) : 0;
+  let peak = 0;
+  let acc = 0;
+  let count = 0;
+  for (const c of channels) {
+    for (let i = 0; i < c.length; i++) {
+      const a = Math.abs(c[i]);
+      if (a > peak) peak = a;
+      acc += c[i] * c[i];
+    }
+    count += c.length;
+  }
+  const rms = toDb(Math.sqrt(acc / Math.max(1, count)));
+  const tp = truePeakDb(channels);
+  const shortTerm: number[] = [];
+  for (let k = 30; k <= steps.length; k += 10) {
+    let z = 0;
+    for (let j = k - 30; j < k; j++) z += steps[j];
+    shortTerm.push(round(lufs(z / 30), 1));
+  }
+  return {
+    integratedLufs: round(integrated),
+    truePeakDb: tp,
+    samplePeakDb: round(toDb(peak)),
+    lra: round(lra, 1),
+    shortTermMaxLufs: st.length ? round(st.reduce((a, b) => (b > a ? b : a), -Infinity), 1) : null,
+    momentaryMaxLufs: mom.length ? round(mom.reduce((a, b) => (b > a ? b : a), -Infinity), 1) : null,
+    // Silence: keep the -Infinity sentinel instead of -Infinity - -Infinity = NaN.
+    plr: round(Number.isFinite(integrated) ? tp - integrated : -Infinity, 1),
+    crestDb: round(Number.isFinite(rms) ? toDb(peak) - rms : -Infinity, 1),
+    rmsDb: round(rms),
+    shortTerm,
+  };
+}
+
+// ---------------------------------------------------------------- windows (bars or seconds)
+
+export interface TimeWindow {
+  index: number;
+  start: number;
+  end: number;
+  /** 1-based bar number when windows are bars. */
+  bar?: number;
+}
+
+export interface WindowGrid {
+  kind: "bars" | "seconds";
+  /** Seconds per window. */
+  seconds: number;
+  windows: TimeWindow[];
+  bpm?: number;
+  meter?: [number, number];
+  offset: number;
+}
+
+/** Bars from quarter-note BPM and a meter (Strudel: one cycle = one bar), else fixed windows. */
+export function windowGrid(durationSec: number, opts: { bpm?: number; meter?: [number, number]; windowSec?: number; offset?: number }): WindowGrid {
+  const offset = opts.offset ?? 0;
+  if (opts.bpm && opts.bpm > 0) {
+    const meter = opts.meter ?? [4, 4];
+    const seconds = ((meter[0] * 4) / meter[1]) * (60 / opts.bpm);
+    const windows: TimeWindow[] = [];
+    for (let i = 0, t = offset; t < durationSec - 0.05; i++, t += seconds) windows.push({ index: i, start: round(t, 3), end: round(Math.min(durationSec, t + seconds), 3), bar: i + 1 });
+    return { kind: "bars", seconds, windows, bpm: opts.bpm, meter, offset };
+  }
+  const seconds = opts.windowSec ?? 2;
+  const windows: TimeWindow[] = [];
+  for (let i = 0, t = offset; t < durationSec - 0.05; i++, t += seconds) windows.push({ index: i, start: round(t, 3), end: round(Math.min(durationSec, t + seconds), 3) });
+  return { kind: "seconds", seconds, windows, offset };
+}
+
+/** "bars 29–31 (cycles 28–30, 1:13.7–1:21.6)" or "1:12.0–1:20.0". */
+export function spanLabel(grid: WindowGrid, from: number, to: number): string {
+  const a = grid.windows[from];
+  const b = grid.windows[to];
+  const time = `${formatTime(a.start)}–${formatTime(b.end)}`;
+  if (grid.kind === "bars") return from === to ? `bar ${a.bar} (cycle ${a.index}, ${time})` : `bars ${a.bar}–${b.bar} (cycles ${a.index}–${b.index}, ${time})`;
+  return time;
+}
+
+/** Sum of per-frame values over the frames inside each window. */
+export function perWindow(frames: Float64Array[], hopSec: number, frameSec: number, grid: WindowGrid): Float64Array[] {
+  const width = frames[0]?.length ?? 0;
+  return grid.windows.map((w) => {
+    const acc = new Float64Array(width);
+    let n = 0;
+    for (let f = 0; f < frames.length; f++) {
+      const center = f * hopSec + frameSec / 2;
+      if (center < w.start || center >= w.end) continue;
+      for (let k = 0; k < width; k++) acc[k] += frames[f][k];
+      n++;
+    }
+    if (n) for (let k = 0; k < width; k++) acc[k] /= n;
+    return acc;
+  });
+}
+
+/** Group consecutive true indices into [from, to] runs. */
+export function runs(flags: boolean[]): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  for (let i = 0; i < flags.length; i++) {
+    if (!flags[i]) continue;
+    let j = i;
+    while (j + 1 < flags.length && flags[j + 1]) j++;
+    out.push([i, j]);
+    i = j;
+  }
+  return out;
+}
+
+export const SPARK = " ▁▂▃▄▅▆▇█";
+export function sparkline(values: number[], lo: number, hi: number): string {
+  return values.map((v) => SPARK[Math.max(0, Math.min(8, Math.round(((v - lo) / Math.max(1e-9, hi - lo)) * 8)))]).join("");
+}

@@ -5,10 +5,12 @@
  * --remember). Keys are never printed.
  */
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../shared/ditto-cli-login.ts";
+import { redactSecrets } from "../shared/redact.ts";
 
 export const DEFAULT_COMPOSE_MODEL = "anthropic/claude-sonnet-5.5";
 
@@ -25,6 +27,8 @@ interface CachedEndpointKey {
   endpointId: string;
   slug: string;
   key: string;
+  /** Server id of the cached endpoint key, so a replaced key can be revoked. */
+  keyId?: string;
   accountFingerprint: string;
   /** Model the endpoint serves; a key is reused only for the same model. */
   model?: string;
@@ -34,22 +38,40 @@ function endpointCachePath(): string {
   return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "omnisynth", "cli-endpoint.json");
 }
 
-/** A non-reversible tag so a cached endpoint key is dropped when the Ditto login changes. */
+/** A non-reversible SHA-256 tag so a cached endpoint key is dropped when the Ditto login changes. */
 function fingerprint(accountKey: string): string {
+  return createHash("sha256").update(accountKey).digest("hex").slice(0, 32);
+}
+
+/** Legacy 32-bit FNV-1a tag recognized only when upgrading/revoking an existing cache file. */
+function legacyFingerprint(accountKey: string): string {
   let h = 2166136261;
   for (let i = 0; i < accountKey.length; i++) h = Math.imul(h ^ accountKey.charCodeAt(i), 16777619);
   return (h >>> 0).toString(16);
 }
 
-async function management<T>(accountKey: string, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${dittoApiBase()}${path}`, {
-    method: body === undefined ? "GET" : "POST",
-    headers: { Authorization: `Bearer ${accountKey}`, Accept: "application/json", "User-Agent": "omnisynth-cli", ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(20000),
-  });
+function sameAccount(cached: CachedEndpointKey | undefined, accountKey: string, fp: string): boolean {
+  if (!cached?.accountFingerprint) return false;
+  return cached.accountFingerprint === fp || cached.accountFingerprint === legacyFingerprint(accountKey);
+}
+
+async function management<T>(accountKey: string, path: string, body?: unknown, method?: "GET" | "POST" | "DELETE"): Promise<T> {
+  const verb = method ?? (body === undefined ? "GET" : "POST");
+  let res: Response;
+  try {
+    res = await fetch(`${dittoApiBase()}${path}`, {
+      method: verb,
+      headers: { Authorization: `Bearer ${accountKey}`, Accept: "application/json", "User-Agent": "omnisynth-cli", ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.timeout(20000),
+    });
+  } catch (error) {
+    throw new Error(`${verb} ${path}: ${redact((error as Error).message, accountKey)}`);
+  }
   const text = await res.text();
   if (!res.ok) throw new Error(`${path}: HTTP ${res.status} ${redact(text.slice(0, 200), accountKey)}`);
+  if (res.status === 204 || !text.trim()) return undefined as T;
   return JSON.parse(text) as T;
 }
 
@@ -71,7 +93,7 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
   } catch {
     /* none cached */
   }
-  const ours = (e: Rec) => cached !== undefined && cached.accountFingerprint === fp && e.id === cached.endpointId && e.slug === cached.slug;
+  const ours = (e: Rec) => cached !== undefined && sameAccount(cached, accountKey, fp) && e.id === cached.endpointId && e.slug === cached.slug;
   // Privacy must be known: explicit flags must say passthrough with recording off. A list
   // response that omits them is trusted only for the endpoint this CLI provisioned itself
   // (created with recording off and recorded in the cache), so it is never re-provisioned
@@ -105,18 +127,39 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
     endpoint = "endpoint" in created ? created.endpoint : created;
     log(`created Ditto endpoint ${endpoint.slug} (passthrough, memory recording off) for OmniSynth`);
   }
-  const minted = await management<{ key?: string }>(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys`, { name: `OmniSynth CLI on ${hostname().split(".")[0] || "this machine"}` });
+  const minted = await management<{ key?: string; id?: string }>(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys`, { name: `OmniSynth CLI on ${hostname().split(".")[0] || "this machine"}` });
   if (!minted.key) throw new Error("endpoint key creation returned no key");
-  const entry: CachedEndpointKey = { endpointId: endpoint.id, slug: endpoint.slug, key: minted.key, accountFingerprint: fp, model };
+  const entry: CachedEndpointKey = { endpointId: endpoint.id, slug: endpoint.slug, key: minted.key, ...(minted.id ? { keyId: minted.id } : {}), accountFingerprint: fp, model };
   const path = endpointCachePath();
+  let cachedNewKey = false;
   try {
-    mkdirSync(dirname(path), { recursive: true });
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     writeFileSync(path, JSON.stringify(entry, null, 2), { mode: 0o600 });
     chmodSync(path, 0o600);
+    cachedNewKey = true;
     log(`minted an OmniSynth CLI key on ${endpoint.slug}`);
   } catch (error) {
     // Still use the key just minted rather than discarding it for the account key.
     log(`minted an OmniSynth CLI key on ${endpoint.slug} but could not cache it (${(error as Error).message}); the next run will mint another`);
+  }
+  // Best-effort revoke of the replaced CLI endpoint key on the same account so unused keys do not accumulate.
+  if (
+    cachedNewKey &&
+    sameAccount(cached, accountKey, fp) &&
+    cached?.endpointId &&
+    cached.keyId &&
+    (cached.keyId !== minted.id || cached.endpointId !== endpoint.id)
+  ) {
+    try {
+      await management(
+        accountKey,
+        `/api/v5/inference/endpoints/${encodeURIComponent(cached.endpointId)}/keys/${encodeURIComponent(cached.keyId)}`,
+        undefined,
+        "DELETE",
+      );
+    } catch (error) {
+      log(`could not revoke previous OmniSynth CLI key (${redact((error as Error).message, accountKey)})`);
+    }
   }
   return entry;
 }
@@ -150,7 +193,9 @@ export async function resolveRouterCredential(log: (m: string) => void = () => {
 /** Forget a cached endpoint key (e.g. after the router rejects it). */
 export function dropCachedEndpointKey(): void {
   try {
-    writeFileSync(endpointCachePath(), "{}", { mode: 0o600 });
+    const path = endpointCachePath();
+    writeFileSync(path, "{}", { mode: 0o600 });
+    chmodSync(path, 0o600);
   } catch {
     /* ignore */
   }
@@ -165,7 +210,7 @@ export interface Credits {
 /** Router credit snapshot (GET /v1/key); needs an endpoint key. */
 export async function credits(cred: RouterCredential): Promise<Credits | null> {
   try {
-    const res = await fetch(`${cred.baseUrl}/key`, { headers: { Authorization: `Bearer ${cred.apiKey}`, Accept: "application/json" }, signal: AbortSignal.timeout(8000) });
+    const res = await fetch(`${cred.baseUrl}/key`, { headers: { Authorization: `Bearer ${cred.apiKey}`, Accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(8000) });
     if (!res.ok) return null;
     const d = ((await res.json()) as { data?: Record<string, unknown> }).data ?? {};
     return { balance: typeof d.balance === "number" ? d.balance : null, currency: String(d.currency ?? "USD"), topUpUrl: typeof d.top_up_url === "string" ? d.top_up_url : undefined };
@@ -199,9 +244,7 @@ export interface ChatResult {
 
 /** Redact anything that looks like a bearer key before it reaches stdout/stderr. */
 export function redact(text: string, key?: string): string {
-  let out = text;
-  if (key) out = out.split(key).join("[redacted]");
-  return out.replace(/\b(ditto|sk|or)[-_][A-Za-z0-9_-]{12,}\b/g, "[redacted]");
+  return redactSecrets(text, key);
 }
 
 export async function chat(cred: RouterCredential, body: { model: string; messages: ChatMessage[]; tools?: ToolDefinition[]; temperature?: number; max_tokens?: number }, signal?: AbortSignal, log: (m: string) => void = () => {}): Promise<ChatResult> {
@@ -214,6 +257,7 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
         method: "POST",
         headers: { Authorization: `Bearer ${cred.apiKey}`, "Content-Type": "application/json", Accept: "application/json", "User-Agent": "omnisynth-cli", "X-Title": "OmniSynth CLI" },
         body: JSON.stringify({ ...body, tool_choice: body.tools?.length ? "auto" : undefined }),
+        redirect: "error",
         signal: signal ?? AbortSignal.timeout(240_000),
       });
     } catch (error) {
@@ -265,7 +309,7 @@ export interface TasteMemory {
  * JSON switch.) Returns de-duplicated memory previews.
  */
 export async function searchTaste(queries: string[], limit = 6): Promise<{ memories: TasteMemory[]; command: string }> {
-  const args = ["search", ...queries, "--output", "json", "--limit", String(limit)];
+  const args = ["search", "--output", "json", "--limit", String(limit), "--", ...queries];
   const command = `${heydittoBin()} ${args.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(" ")}`;
   const r = await run(heydittoBin(), args);
   if (r.code !== 0) throw new Error(`heyditto search failed (exit ${r.code}): ${redact(r.stderr.trim().slice(0, 300))}`);
@@ -287,9 +331,10 @@ export function tasteToText(memories: TasteMemory[], max = 10): string {
 
 /** Save a memory with `heyditto save … --output json`. */
 export async function saveMemory(content: string, opts: { sourceContext?: string; response?: string } = {}): Promise<{ id?: string; raw: unknown }> {
-  const args = ["save", content, "--source", "omnisynth", "--output", "json"];
-  if (opts.sourceContext) args.push("--source-context", opts.sourceContext);
-  if (opts.response) args.push("--response", opts.response);
+  const args = ["save", "--source", "omnisynth", "--output", "json"];
+  if (opts.sourceContext) args.push(`--source-context=${opts.sourceContext}`);
+  if (opts.response) args.push(`--response=${opts.response}`);
+  args.push("--", content);
   const r = await run(heydittoBin(), args);
   if (r.code !== 0) throw new Error(`heyditto save failed (exit ${r.code}): ${redact(r.stderr.trim().slice(0, 300))}`);
   let raw: unknown = r.stdout.trim();

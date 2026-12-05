@@ -1,4 +1,5 @@
 import type { ChatRequest, ChatResponse, ModelInfo, OmniSynthBridge, ProviderId, ProviderInfo } from "../../shared/ipc";
+import { redactSecrets } from "../../shared/redact";
 
 /**
  * Thin wrapper over the desktop bridge. In Electron every call goes through
@@ -81,10 +82,11 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${key || "ollama"}` },
       body: JSON.stringify({ model: req.model, messages: req.messages, tools: req.tools, tool_choice: req.tools ? (req.tool_choice ?? "auto") : undefined, temperature: req.temperature, max_tokens: req.max_tokens, response_format: req.response_format }),
+      redirect: "error",
       // Same 10-minute bound as the desktop path, still cancellable.
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10 * 60 * 1000)]),
     });
-    if (!res.ok) throw new Error(`${req.provider}: HTTP ${res.status} ${await res.text()}`);
+    if (!res.ok) throw new Error(`${req.provider}: HTTP ${res.status} ${redactSecrets(await res.text(), key).slice(0, 500)}`);
     const data = (await res.json()) as { choices?: Array<{ message: ChatResponse["message"]; finish_reason?: string }> };
     const choice = data.choices?.[0];
     if (!choice?.message) throw new Error(`${req.provider} returned no choices`);
@@ -117,7 +119,7 @@ export async function listModels(provider: ProviderId): Promise<ModelInfo[]> {
   const base = BROWSER_BASES[provider];
   if (!base) return [];
   const key = browserKey(provider);
-  const res = await fetch(`${base}/models`, { headers: { Accept: "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) }, signal: AbortSignal.timeout(10000) });
+  const res = await fetch(`${base}/models`, { headers: { Accept: "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) }, redirect: "error", signal: AbortSignal.timeout(10000) });
   if (!res.ok) throw new Error(`${provider} /models: HTTP ${res.status}`);
   const data = (await res.json()) as { data?: Array<{ id: string; name?: string }> };
   return (data.data ?? []).map((m) => ({ id: m.id, name: m.name }));

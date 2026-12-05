@@ -139,6 +139,8 @@ jobs:
           archive="OmniSynth-$VERSION-mac-arm64.zip"
           shasum -a 256 "$tarball" >> SHA256SUMS.txt
           shasum -a 256 -c SHA256SUMS.txt
+          jq '.published = true' provenance.json > "$RUNNER_TEMP/published-provenance.json"
+          mv "$RUNNER_TEMP/published-provenance.json" provenance.json
           notes="$RUNNER_TEMP/omnisynth-release-notes.md"
           {
             echo "OmniSynth $VERSION built from $GITHUB_SHA."
@@ -147,14 +149,19 @@ jobs:
             echo
             echo "The standalone CLI runs on Node 22.18 or later. Unpack the tarball and run \`node cli/omnisynth.mjs --help\`. The desktop app bundles the CLI and has an Install Command in PATH menu item."
           } > "$notes"
-          # gh creates a draft internally and publishes after all uploads succeed.
-          gh release create "v$VERSION" --target "$GITHUB_SHA" \
+          gh release create "v$VERSION" --draft --target "$GITHUB_SHA" \
             --title "OmniSynth $VERSION" --notes-file "$notes" \
             "OmniSynth-$VERSION-mac-arm64.dmg" "$archive" \
             "$tarball" SHA256SUMS.txt provenance.json
-          # Check that the tag GitHub published resolves to the verified commit.
+          # Bind the tag to the build before publishing the uploaded draft.
+          tag_ref="refs/tags/v$VERSION"
+          refs="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$VERSION")"
+          if ! jq -e --arg ref "$tag_ref" 'any(.[]; .ref == $ref)' <<<"$refs" >/dev/null; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="$tag_ref" -f sha="$GITHUB_SHA" >/dev/null
+          fi
           commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/v$VERSION" --jq .sha)"
           test "$commit" = "$GITHUB_SHA"
+          gh release edit "v$VERSION" --draft=false --verify-tag
           echo "cli_sha256=$(shasum -a 256 "$tarball" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "zip_sha256=$(shasum -a 256 "$archive" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 

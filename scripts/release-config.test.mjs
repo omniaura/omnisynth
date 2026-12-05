@@ -14,6 +14,7 @@ test("signed release fails closed for every absent credential", () => {
     const env = { CSC_LINK: "synthetic certificate", APPLE_API_KEY: key, APPLE_API_KEY_ID: "fixture", APPLE_API_ISSUER: "fixture" };
     assert.equal(releaseConfig(env).forceCodeSigning, true);
     assert.equal(releaseConfig(env).mac.notarize, true);
+    assert.equal(releaseConfig(env).dmg.sign, true);
     for (const name of Object.keys(env)) {
       const missing = { ...env };
       delete missing[name];
@@ -27,6 +28,7 @@ test("unsigned is explicit, ignores auto discovery and cannot publish", () => {
   const config = releaseConfig({}, { unsigned: true });
   assert.equal(config.mac.identity, null);
   assert.equal(config.mac.notarize, false);
+  assert.equal(config.dmg.sign, false);
   assert.equal(config.publish, null);
   assert.equal(packagingEnv({ PATH: "/malicious/bin" }, true).CSC_IDENTITY_AUTO_DISCOVERY, "false");
 });

@@ -1,18 +1,30 @@
 # Homebrew packaging
 
 Source of truth for OmniSynth's entries in
-[omniaura/homebrew-tap](https://github.com/omniaura/homebrew-tap). The release
-workflow (`.github/workflows/release.yml`) fills in `version`/`url`/`sha256`
-and pushes them to the tap.
+[omniaura/homebrew-tap](https://github.com/omniaura/homebrew-tap). Generate the entries from the checked assets of the published GitHub Release
+and submit both files to the tap in a pull request.
 
 | File | Tap path | Installs | Published |
 |---|---|---|---|
 | `omnisynth.rb` | `Formula/omnisynth.rb` | `brew install omniaura/tap/omnisynth`: the CLI on Homebrew's Node; Chromium is fetched on first render (`omnisynth setup`) | every release |
 | `omnisynth-app.rb` | `Casks/omnisynth-app.rb` | `brew install --cask omniaura/tap/omnisynth-app`: OmniSynth.app plus its bundled `omnisynth` | only once a release is Developer ID signed and notarized |
 
-The cask stays here until then: an unsigned app downloaded through Homebrew is
-quarantined and Gatekeeper refuses to open it. The sha256 values committed here
-are placeholders; the workflow writes the real ones into the tap copy.
+Homebrew needs the SHA-256 of the actual published assets. Download
+`SHA256SUMS.txt`, the CLI tarball and signed ZIP from the same release and
+verify the checksums. From the OmniSynth checkout, set `version` to the
+published version without its leading `v` and `assets` to that download
+directory. Run:
+
+```sh
+cli_hash=$(shasum -a 256 "$assets/omnisynth-cli-$version.tar.gz" | cut -d' ' -f1)
+zip_hash=$(shasum -a 256 "$assets/OmniSynth-$version-mac-arm64.zip" | cut -d' ' -f1)
+node scripts/homebrew-formula.mjs formula --version "$version" --sha256 "$cli_hash" > "$tap/Formula/omnisynth.rb"
+node scripts/homebrew-formula.mjs cask --version "$version" --sha256 "$zip_hash" > "$tap/Casks/omnisynth-app.rb"
+```
+
+Set `tap` to the tap checkout and create its `Formula` and `Casks` directories
+before generating the files. Test each installation separately because both
+packages provide `omnisynth`.
 
 Validate a formula change locally without publishing anything:
 

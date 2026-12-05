@@ -20,6 +20,7 @@ export function releaseConfig(env, { unsigned = false } = {}) {
       if (!existsSync(env.APPLE_API_KEY)) throw new Error("APPLE_API_KEY must name a readable .p8 file.");
     }
     config.forceCodeSigning = true;
+    config.dmg = { sign: true };
     config.mac.notarize = true;
     if (env.CSC_NAME) config.mac.identity = env.CSC_NAME;
   }

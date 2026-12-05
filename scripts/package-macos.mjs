@@ -20,27 +20,44 @@ if (execFileSync("/usr/bin/which", ["ditto"], { encoding: "utf8" }).trim() !== "
 mkdirSync(".tmp", { recursive: true });
 const snapshot = mkdtempSync(resolve(".tmp/omnisynth-package-"));
 await withCleanup(async () => {
-const resources = join(snapshot, "license-resources");
-prepareSource(resources);
-// The `omnisynth` CLI ships inside the app: precompiled JS plus the render
-// page, run by the app's own Electron through Resources/bin/omnisynth.
-const cli = join(snapshot, "omnisynth-cli");
-await buildCli({ out: cli });
-for (const dir of ["dist", "dist-electron"]) cpSync(dir, join(snapshot, dir), { recursive: true });
-const pkg = JSON.parse(readFileSync("package.json", "utf8"));
-const metadata = Object.fromEntries(["name", "productName", "version", "description", "type", "main", "license"].map((key) => [key, pkg[key]]));
-writeFileSync(join(snapshot, "package.json"), JSON.stringify({ ...metadata, private: true, dependencies: {} }, null, 2));
-config.directories = { app: snapshot, output: resolve("release"), buildResources: resolve("build") };
-config.mac.icon = resolve(config.mac.icon);
-config.mac.entitlements = resolve(config.mac.entitlements);
-config.mac.entitlementsInherit = resolve(config.mac.entitlementsInherit);
-config.extraResources = [
-  { from: resources, to: "licensing" },
-  { from: cli, to: "omnisynth-cli" },
-  { from: resolve("build/bin/omnisynth"), to: "bin/omnisynth" },
-];
-const { build, Platform, Arch } = await import("electron-builder");
-const targets = process.argv.includes("--dir") ? ["dir"] : ["dmg", "zip"];
-console.log(`OmniSynth release: signing=${!unsigned} notarization=${!unsigned}`);
-await build({ config, targets: Platform.MAC.createTarget(targets, Arch.arm64), publish: "never" });
+  const resources = join(snapshot, "license-resources");
+  prepareSource(resources);
+  // The `omnisynth` CLI ships inside the app: precompiled JS plus the render
+  // page, run by the app's own Electron through Resources/bin/omnisynth.
+  const cli = join(snapshot, "omnisynth-cli");
+  await buildCli({ out: cli });
+  for (const dir of ["dist", "dist-electron"]) cpSync(dir, join(snapshot, dir), { recursive: true });
+  const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+  const metadata = Object.fromEntries(["name", "productName", "version", "description", "type", "main", "license"].map((key) => [key, pkg[key]]));
+  writeFileSync(join(snapshot, "package.json"), JSON.stringify({ ...metadata, private: true, dependencies: {} }, null, 2));
+  config.directories = { app: snapshot, output: resolve("release"), buildResources: resolve("build") };
+  config.mac.icon = resolve(config.mac.icon);
+  config.mac.entitlements = resolve(config.mac.entitlements);
+  config.mac.entitlementsInherit = resolve(config.mac.entitlementsInherit);
+  config.extraResources = [
+    { from: resources, to: "licensing" },
+    { from: cli, to: "omnisynth-cli" },
+    { from: resolve("build/bin/omnisynth"), to: "bin/omnisynth" },
+  ];
+  const { build, Platform, Arch } = await import("electron-builder");
+  const targets = process.argv.includes("--dir") ? ["dir"] : ["dmg", "zip"];
+  console.log(`OmniSynth release: signing=${!unsigned} notarization=${!unsigned}`);
+  await build({ config, targets: Platform.MAC.createTarget(targets, Arch.arm64), publish: "never" });
+  if (!unsigned && targets.includes("dmg")) {
+    // Builder notarizes and staples the app before making the ZIP. The DMG
+    // also needs its own ticket so Gatekeeper can assess it offline.
+    const dmg = join(config.directories.output, `OmniSynth-${pkg.version}-mac-arm64.dmg`);
+    const credentials = process.env.APPLE_KEYCHAIN_PROFILE
+      ? ["--keychain-profile", process.env.APPLE_KEYCHAIN_PROFILE,
+        ...(process.env.APPLE_KEYCHAIN ? ["--keychain", process.env.APPLE_KEYCHAIN] : [])]
+      : ["--key", process.env.APPLE_API_KEY, "--key-id", process.env.APPLE_API_KEY_ID,
+        "--issuer", process.env.APPLE_API_ISSUER];
+    const result = JSON.parse(execFileSync("/usr/bin/xcrun", [
+      "notarytool", "submit", dmg, ...credentials, "--wait", "--output-format", "json",
+    ], { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }));
+    if (result.status !== "Accepted") {
+      throw new Error(`DMG notarization returned ${result.status} (submission ${result.id}).`);
+    }
+    execFileSync("/usr/bin/xcrun", ["stapler", "staple", dmg], { stdio: "inherit" });
+  }
 }, [() => rmSync(snapshot, { recursive: true, force: true })]);

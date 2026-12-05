@@ -43,18 +43,10 @@ jobs:
           env -i PATH=/usr/bin:/bin HOME="$HOME" release/mac-arm64/OmniSynth.app/Contents/Resources/bin/omnisynth doctor
           env -i PATH=/usr/bin:/bin HOME="$HOME" release/mac-arm64/OmniSynth.app/Contents/Resources/bin/omnisynth \
             render cli/examples/dusty-86.strudel --seconds 4 --out "$RUNNER_TEMP/app-cli.wav"
-      - name: Homebrew CLI tarball installs and runs outside the checkout
+      - name: Install and test the standalone CLI through Homebrew
         run: |
-          set -euo pipefail
           node scripts/build-cli.mjs --tarball
-          version="$(node -p 'require("./package.json").version')"
-          mkdir -p "$RUNNER_TEMP/cli"
-          tar -xzf "release/omnisynth-cli-$version.tar.gz" -C "$RUNNER_TEMP/cli"
-          cli="$RUNNER_TEMP/cli/omnisynth-cli-$version/cli/omnisynth.mjs"
-          test "$(node "$cli" --version)" = "$version"
-          node "$cli" setup
-          node "$cli" doctor
-          node "$cli" render cli/examples/fusion-7-8.strudel --seconds 4 --out "$RUNNER_TEMP/brew-cli.wav"
+          node scripts/homebrew-local-test.mjs
       - name: Stage only conversation evidence for retention
         if: always()
         run: |

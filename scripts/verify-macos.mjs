@@ -16,6 +16,10 @@ const dmg = resolve(`release/OmniSynth-${pkg.version}-mac-arm64.dmg`);
 const zip = resolve(`release/OmniSynth-${pkg.version}-mac-arm64.zip`);
 assert.ok(existsSync(dmg) && existsSync(zip), "Both DMG and ZIP must exist");
 run("/usr/bin/hdiutil", ["verify", dmg]);
+if (signed) {
+  run("/usr/bin/codesign", ["--verify", "--strict", "--verbose=2", dmg]);
+  run("/usr/bin/xcrun", ["stapler", "validate", dmg]);
+}
 mkdirSync(".tmp", { recursive: true });
 const root = mkdtempSync(resolve(".tmp/artifact-qa-"));
 const mount = join(root, "mount");

@@ -303,8 +303,10 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
   }
   const previousKeyId = getSecret(SECRET_ENDPOINT_KEY_ID);
   const previousEndpointRaw = getSecret(SECRET_ENDPOINT);
+  let newKeyStored = false;
   try {
     setSecret(SECRET_ENDPOINT_KEY, key.key);
+    newKeyStored = true;
     setSecret(SECRET_ENDPOINT, JSON.stringify(endpoint));
     if (key.id) setSecret(SECRET_ENDPOINT_KEY_ID, key.id);
     else deleteSecret(SECRET_ENDPOINT_KEY_ID);

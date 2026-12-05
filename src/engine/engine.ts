@@ -47,6 +47,8 @@ interface Track {
   synth: SynthNode;
   /** Patch effects followed by track effects. */
   effects: Tone.ToneAudioNode[];
+  /** Runtime node per entry of the addressable chain (<track>.fx.<i>); null where an unknown effect was skipped. */
+  fxSlots: (Tone.ToneAudioNode | null)[];
   patchFxCount: number;
   panner: Tone.Panner;
   channel: Tone.Volume;
@@ -191,6 +193,8 @@ export class AudioEngine {
   private started = false;
   private master!: Tone.Gain;
   private masterFx: Tone.ToneAudioNode[] = [];
+  /** Runtime node per configured master effect (master.fx.<i>); null where an unknown effect was skipped. */
+  private masterFxSlots: (Tone.ToneAudioNode | null)[] = [];
   private masterFxConfig: EffectConfig[] = [];
   private limiter!: Tone.Limiter;
   analyser: Tone.Analyser | null = null;
@@ -310,8 +314,13 @@ export class AudioEngine {
 
   stop(): void {
     if (!this.started) return;
-    Tone.getTransport().stop();
-    Tone.getTransport().position = 0;
+    const transport = Tone.getTransport();
+    transport.stop();
+    transport.position = 0;
+    // A section change may have scheduled a tempo change ahead; drop it so a restart
+    // does not apply the previous section's tempo late (start() re-applies the section).
+    transport.bpm.cancelScheduledValues(0);
+    transport.bpm.value = this.bpm;
     this.tracks.forEach((t) => {
       t.loop.stop();
       t.stepIndex = 0;
@@ -417,6 +426,7 @@ export class AudioEngine {
       }
       case "stereowidener": {
         const n = new Tone.StereoWidener(num(fx.width, 0.75));
+        wet(n);
         return n;
       }
       case "pitchshift": {
@@ -475,6 +485,10 @@ export class AudioEngine {
 
   /** Registers a runtime patch so it can be used as an instrument. */
   createPatch(id: string, patch: Patch): Patch {
+    // Builtin and library presets are not session patches: replacing one would mark it
+    // custom, and the next song import (which drops custom patches) would delete it.
+    const existing = INSTRUMENT_PRESETS[id];
+    if (existing && existing.custom !== true) throw new Error(`instrument "${id}" is a built-in or library preset; choose a new id`);
     INSTRUMENT_PRESETS[id] = { ...patch, custom: true, name: patch.name ?? id };
     for (const track of [...this.tracks.values()]) {
       if (track.config.instrument === id) this.rebuildTrack(track.config);
@@ -494,9 +508,11 @@ export class AudioEngine {
   setMasterFx(chain: EffectConfig[]): void {
     if (!this.started) throw new Error("engine not started");
     const nodes: Tone.ToneAudioNode[] = [];
+    const slots: (Tone.ToneAudioNode | null)[] = [];
     try {
       for (const fx of chain) {
         const node = this.createEffect(fx);
+        slots.push(node);
         if (node) nodes.push(node);
       }
     } catch (err) {
@@ -510,6 +526,7 @@ export class AudioEngine {
     this.master.connect(this.analyser!);
     if (this.analyserNode) Tone.connect(this.master, this.analyserNode);
     this.masterFx = nodes;
+    this.masterFxSlots = slots;
     this.masterFxConfig = chain;
     this.mods.invalidate();
     this.emitChange();
@@ -535,7 +552,7 @@ export class AudioEngine {
         return this.signalHandle(path, this.master.gain as unknown as Tone.Signal<"number">, 0, 1.5);
       }
       if (parts[1] === "fx") {
-        const node = this.masterFx[Number(parts[2])];
+        const node = this.masterFxSlots[Number(parts[2])];
         if (!node) return null;
         return this.nodeHandle(path, node, parts.slice(3));
       }
@@ -551,7 +568,7 @@ export class AudioEngine {
       case "synth":
         return this.nodeHandle(path, track.synth, parts.slice(2));
       case "fx": {
-        const node = track.effects[Number(parts[2])];
+        const node = track.fxSlots[Number(parts[2])];
         if (!node) return null;
         return this.nodeHandle(path, node, parts.slice(3));
       }
@@ -657,12 +674,12 @@ export class AudioEngine {
       push(`${id}.volume`);
       push(`${id}.pan`);
       scanNode(`${id}.synth`, t.synth);
-      t.effects.forEach((fx, i) => scanNode(`${id}.fx.${i}`, fx));
+      t.fxSlots.forEach((fx, i) => fx && scanNode(`${id}.fx.${i}`, fx));
     }
     if (!trackId) {
       push("bpm");
       push("master.volume");
-      this.masterFx.forEach((fx, i) => scanNode(`master.fx.${i}`, fx));
+      this.masterFxSlots.forEach((fx, i) => fx && scanNode(`master.fx.${i}`, fx));
     }
     return out;
   }
@@ -723,15 +740,18 @@ export class AudioEngine {
     const synth = this.createSynth(config.instrument);
     const preset = INSTRUMENT_PRESETS[config.instrument];
     const effects: Tone.ToneAudioNode[] = [];
+    const fxSlots: (Tone.ToneAudioNode | null)[] = [];
     let patchFxCount = 0;
     try {
       for (const fx of preset?.effects ?? []) {
         const node = this.createEffect(fx);
+        fxSlots.push(node);
         if (node) effects.push(node);
       }
       patchFxCount = effects.length;
       for (const fx of config.fx ?? []) {
         const node = this.createEffect(fx);
+        fxSlots.push(node);
         if (node) effects.push(node);
       }
     } catch (err) {
@@ -759,6 +779,7 @@ export class AudioEngine {
       config,
       synth,
       effects,
+      fxSlots,
       patchFxCount,
       panner,
       channel,
@@ -1130,7 +1151,7 @@ export class AudioEngine {
     if (!t) throw new Error(`no track "${trackId}"`);
     // Rules that survive (same id) keep their generation count, so max_generations still holds.
     const previous = new Map(t.rules.map((r) => [r.id, r.fired ?? 0]));
-      t.rules = parseRules(rules).map((r) => ({ ...r, fired: previous.get(r.id) ?? 0 }));
+    t.rules = parseRules(rules).map((r) => ({ ...r, fired: previous.get(r.id) ?? 0 }));
     this.emitChange();
   }
 
@@ -1321,7 +1342,11 @@ export class AudioEngine {
       }
       if (seed) track.seed = seed;
     }
-    for (const s of song.sections ?? []) this.sections.set(s.id, { ...s, timeSignature: isValidMeter(s.timeSignature) ? s.timeSignature : undefined, trackPatterns: { ...s.trackPatterns } });
+    for (const s of song.sections ?? []) {
+      // A section needs a whole number of bars or the bar clock never leaves it.
+      const bars = Number.isFinite(s.bars) && s.bars >= 1 ? Math.floor(s.bars) : 4;
+      this.sections.set(s.id, { ...s, bars, timeSignature: isValidMeter(s.timeSignature) ? s.timeSignature : undefined, trackPatterns: { ...s.trackPatterns } });
+    }
     this.arrangement = (song.arrangement ?? []).filter((id) => this.sections.has(id));
     this.setMasterFx(song.masterFx ?? []);
     for (const [k, v] of Object.entries(song.macros ?? {})) this.mods.setMacro(k, v);

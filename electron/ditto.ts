@@ -141,12 +141,13 @@ export async function creditSnapshot(key: string): Promise<CreditSnapshot> {
   };
 }
 
-async function api<T>(path: string, init: { method?: string; body?: unknown; auth?: boolean } = {}): Promise<T> {
+async function api<T>(path: string, init: { method?: string; body?: unknown; auth?: boolean; session?: Session } = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json", "User-Agent": "omnisynth-desktop" };
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
   let base = API_BASE;
   if (init.auth !== false) {
-    const session = readDittoSession();
+    // A captured session lets an in-flight action clean up after a sign-out cleared the stored one.
+    const session = init.session ?? readDittoSession();
     if (!session.accountKey) throw new Error("Not signed in with Ditto");
     headers.Authorization = `Bearer ${session.accountKey}`;
     base = session.apiBaseUrl ?? API_BASE;
@@ -278,11 +279,23 @@ export async function listEndpoints(): Promise<DittoEndpoint[]> {
 }
 
 async function mintKey(endpoint: DittoEndpoint): Promise<void> {
+  const generation = loginGeneration;
+  const session = readDittoSession();
   const key = await api<{ key?: string; id?: string }>(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys`, {
     method: "POST",
     body: { name: `OmniSynth on ${process.env.HOSTNAME || "this Mac"}` },
+    session,
   });
   if (!key.key) throw new Error("key creation succeeded but no plaintext key was returned");
+  // Signed out (or signed in again) while the key was being created: never store it, and revoke it.
+  if (generation !== loginGeneration) {
+    if (key.id) {
+      await api(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys/${encodeURIComponent(key.id)}`, { method: "DELETE", session }).catch((error: unknown) =>
+        console.warn("[omnisynth] could not revoke a key minted during sign-out:", errorMessage(error)),
+      );
+    }
+    throw new Error("signed out while the endpoint key was being created");
+  }
   const previousKeyId = getSecret(SECRET_ENDPOINT_KEY_ID);
   const previousEndpointRaw = getSecret(SECRET_ENDPOINT);
   setSecret(SECRET_ENDPOINT_KEY, key.key);

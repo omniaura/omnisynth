@@ -20,8 +20,26 @@ const BROWSER_BASES: Partial<Record<ProviderId, string>> = {
   ollama: "http://127.0.0.1:11434/v1",
 };
 
+/**
+ * Browser mode (vite dev without Electron) keeps provider keys in memory only:
+ * persistent storage would leave them readable by any script on the origin
+ * after the tab closes. Keys stored there by older builds are removed.
+ */
+const browserKeys = new Map<ProviderId, string>();
+try {
+  for (const id of Object.keys(BROWSER_BASES)) localStorage.removeItem(`omnisynth.browserKey.${id}`);
+} catch {
+  /* storage unavailable */
+}
+
 function browserKey(provider: ProviderId): string {
-  return localStorage.getItem(`omnisynth.browserKey.${provider}`) ?? "";
+  return browserKeys.get(provider) ?? "";
+}
+
+/** Set (or clear, with an empty key) a provider key for this browser-mode session. */
+export function setBrowserKey(provider: ProviderId, key: string): void {
+  if (key) browserKeys.set(provider, key);
+  else browserKeys.delete(provider);
 }
 
 export async function detectProviders(): Promise<ProviderInfo[]> {
@@ -42,7 +60,7 @@ export async function detectProviders(): Promise<ProviderInfo[]> {
       label: id,
       baseUrl: BROWSER_BASES[id]!,
       authenticated,
-      note: "browser mode: key stored in localStorage",
+      note: "browser mode: key kept for this session only",
     };
   }));
 }

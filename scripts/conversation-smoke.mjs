@@ -46,7 +46,16 @@ try {
   await page.evaluate(() => window.__omnisynth.store.updateSettings({ skipPerceive: true }));
   await page.getByTestId("music-engine").selectOption("strudel");
   await page.getByTestId("prompt").fill("Unsent draft survives reload");
-  const info = JSON.parse(readFileSync(join(profile, "bridge.json"), "utf8"));
+  // The bridge starts after the window; wait (bounded) for its discovery file.
+  let info;
+  for (const deadline = Date.now() + 15000; info === undefined; ) {
+    try {
+      info = JSON.parse(readFileSync(join(profile, "bridge.json"), "utf8"));
+    } catch (error) {
+      if (error?.code !== "ENOENT" || Date.now() >= deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
   const base = `http://127.0.0.1:${info.port}`;
   const headers = { Authorization: `Bearer ${info.token}`, "Content-Type": "application/json" };
   const tool = async (name, args = {}) => {

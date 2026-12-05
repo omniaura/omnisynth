@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { applyOp, syncopation, type EvolveContext } from "./evolution";
-import { Mutators, isValidMeter, meterOrThrow, type Step } from "./patterns";
+import { Mutators, isValidMeter, meterOrThrow, parseSteps, type Step } from "./patterns";
 
 const ctx: EvolveContext = { key: "C", scale: "minor", isDrum: false, seed: [], subdivision: "8n" };
 
@@ -40,5 +40,16 @@ describe("rhythm helpers", () => {
     const offEights: Step[] = [{ rest: true }, { hit: true }, { rest: true }, { hit: true }];
     assert.equal(syncopation(offEights, "8n"), 1);
     assert.equal(syncopation([{ hit: true }, { hit: true }, { hit: true }, { hit: true }], "16n"), 0.5);
+  });
+});
+
+describe("step field validation", () => {
+  test("rejects non-numeric numeric fields and clamps out-of-range ones", () => {
+    assert.throws(() => parseSteps([{ note: "C4", ratchet: "x" }]), /ratchet/);
+    assert.throws(() => parseSteps([{ note: "C4", velocity: Number.NaN }]), /velocity/);
+    const [step] = parseSteps([{ note: "C4", velocity: 1.4, ratchet: 7.6, prob: -1 }]);
+    assert.equal(step.velocity, 1);
+    assert.equal(step.ratchet, 4);
+    assert.equal(step.prob, 0);
   });
 });

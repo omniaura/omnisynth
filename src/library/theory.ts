@@ -250,7 +250,17 @@ export const PROGRESSION_BY_ID: Record<string, Progression> = Object.fromEntries
 
 export function searchProgressions(query: string): Progression[] {
   const q = query.toLowerCase().split(/[\s,]+/).filter(Boolean);
-  return PROGRESSIONS.filter((p) => q.every((t) => p.id.toLowerCase().includes(t) || p.mood.some((m) => m.includes(t)) || p.genres.some((g) => g.includes(t)) || p.name.toLowerCase().includes(t)));
+  return PROGRESSIONS.filter((p) =>
+    q.every(
+      (t) =>
+        p.id.toLowerCase().includes(t) ||
+        p.mode.includes(t) ||
+        p.numerals.some((n) => n.toLowerCase().includes(t)) ||
+        p.mood.some((m) => m.includes(t)) ||
+        p.genres.some((g) => g.includes(t)) ||
+        p.name.toLowerCase().includes(t),
+    ),
+  );
 }
 
 export function searchArrangements(query: string): ArrangementTemplate[] {

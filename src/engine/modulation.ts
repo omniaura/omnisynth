@@ -109,8 +109,7 @@ export class ModMatrix {
         if (live.lfo.state !== "started") live.lfo.start();
         continue;
       }
-      const source = live.mod.source;
-      if (source.type !== "lfo" || source.shape === "sh" || source.shape === "random" || !linearCurve(live.mod)) continue;
+      if (!audioRateLfo(live.mod)) continue;
       const handle = this.resolve(live.mod.target);
       if (handle?.signal) this.startAudioLfo(live, handle);
     }
@@ -153,9 +152,7 @@ export class ModMatrix {
     const live: Live = { mod, phase: 0, shValue: Math.random(), lastStep: -1, smoothed: 0 };
 
     if (mod.source.type === "lfo") {
-      const shape = mod.source.shape ?? "sine";
-      // A non-linear curve needs the sampled path; an audio-rate LFO sweeps linearly.
-      const audioRate = handle.signal && shape !== "sh" && shape !== "random" && linearCurve(mod);
+      const audioRate = handle.signal && audioRateLfo(mod);
       if (audioRate) this.startAudioLfo(live, handle);
     } else if (mod.source.type === "follower") {
       const src = this.followerSource(mod.source.track);
@@ -346,7 +343,7 @@ export class ModMatrix {
         if (src) this.attachFollower(live, src);
         continue;
       }
-      if (source.type !== "lfo" || source.shape === "sh" || source.shape === "random" || !linearCurve(live.mod)) continue;
+      if (!audioRateLfo(live.mod)) continue;
       const handle = this.resolve(live.mod.target);
       if (handle?.signal) this.startAudioLfo(live, handle);
     }
@@ -370,7 +367,8 @@ export class ModMatrix {
     // Same node as before (e.g. invalidate on an unchanged master chain): it still reads 0, keep the saved base.
     live.lfoBase = live.lfoTarget === handle.signal && live.lfoBase !== undefined ? live.lfoBase : handle.get();
     live.lfoTarget = handle.signal;
-const frequency = typeof source.rate === "number" ? source.rate : 1 / Tone.Time(source.rate).toSeconds();
+    // audioRateLfo() admits only numeric (Hz) rates; tempo-synced ones stay sampled.
+    const frequency = source.rate as number;
     const lfo = new Tone.LFO({ frequency, min: lo, max: hi, type: (source.shape ?? "sine") as Tone.ToneOscillatorType });
     if (source.phase) lfo.phase = source.phase;
     lfo.connect(handle.signal as unknown as Tone.InputNode);
@@ -424,6 +422,17 @@ function followerTime(value: unknown, fallback: number): number {
 
 function linearCurve(mod: Modulation): boolean {
   return !mod.curve || mod.curve === 1;
+}
+
+/**
+ * Whether an LFO can run as an audio-rate Tone.LFO. Sample-and-hold and random
+ * shapes, non-linear curves and tempo-synced rates ("4n", "1m") stay on the
+ * sampled path: it applies the curve and re-reads Tone.Time(rate) every tick, so
+ * it follows BPM changes that a fixed-frequency oscillator would not.
+ */
+function audioRateLfo(mod: Modulation): boolean {
+  const source = mod.source;
+  return source.type === "lfo" && source.shape !== "sh" && source.shape !== "random" && typeof source.rate === "number" && linearCurve(mod);
 }
 
 export function parseModSource(input: unknown): ModSource {

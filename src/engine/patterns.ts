@@ -332,6 +332,18 @@ export function parseSteps(input: unknown): Step[] {
       if (o.hit !== undefined && typeof o.hit !== "boolean") throw new Error("step hit must be a boolean");
       if (o.rest !== undefined && typeof o.rest !== "boolean") throw new Error("step rest must be a boolean");
       if (o.note === undefined && o.hit !== true && o.rest !== true) throw new Error('each step needs a "note", "hit": true or "rest": true');
+      // Numeric fields must be finite numbers (a string ratchet became NaN and silenced the step);
+      // in-type values outside the documented range are clamped rather than rejected.
+      const ranges: Array<[keyof Step, number, number]> = [["velocity", 0, 1], ["prob", 0, 1], ["nudge", -50, 50], ["ratchet", 1, 4], ["slide", 0, 10]];
+      for (const [name, min, max] of ranges) {
+        const value = (o as Record<string, unknown>)[name];
+        if (value === undefined) continue;
+        if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`step ${name} must be a number ${min}..${max}`);
+        const clamped = Math.max(min, Math.min(max, name === "ratchet" ? Math.round(value) : value));
+        (o as Record<string, unknown>)[name] = clamped;
+      }
+      if (o.duration !== undefined && typeof o.duration !== "string") throw new Error('step duration must be a string such as "8n"');
+      if (o.lock !== undefined && typeof o.lock !== "boolean") throw new Error("step lock must be a boolean");
       if (o.cond !== undefined) {
         if (typeof o.cond !== "string") throw new Error('step cond must look like "n:of" or "!n:of", e.g. "1:4"');
         const match = /^\s*!?(\d+):(\d+)\s*$/.exec(o.cond);

@@ -1,7 +1,7 @@
 import { For, Show, createResource, createSignal } from "solid-js";
 import type { DittoDeviceCode, DittoStatus, ModelInfo, ProviderId } from "../../shared/ipc";
 import { store } from "../stores/app";
-import { bridge, isDesktop, listModels } from "../agent/client";
+import { bridge, isDesktop, listModels, setBrowserKey } from "../agent/client";
 import { refreshProviders } from "../lib/run";
 
 /**
@@ -213,7 +213,7 @@ function KeyCard(props: { provider: ProviderId; title: string; placeholder: stri
     try {
       const key = val().trim();
       if (b) await b.providers.setKey(props.provider, key);
-      else localStorage.setItem(`omnisynth.browserKey.${props.provider}`, key);
+      else setBrowserKey(props.provider, key);
     } catch (e) {
       store.showToast(`Saving ${props.title} key failed: ${e instanceof Error ? e.message : String(e)}`);
       return;
@@ -226,7 +226,7 @@ function KeyCard(props: { provider: ProviderId; title: string; placeholder: stri
     const b = bridge();
     try {
       if (b) await b.providers.clearKey(props.provider);
-      else localStorage.removeItem(`omnisynth.browserKey.${props.provider}`);
+      else setBrowserKey(props.provider, "");
     } catch (e) {
       store.showToast(`Clearing ${props.title} key failed: ${e instanceof Error ? e.message : String(e)}`);
       return;
@@ -333,7 +333,7 @@ export default function Settings() {
 
             <section>
               <h3 class="section-title">Providers</h3>
-              <Show when={isDesktop()} fallback={<p class="muted">Running in a browser: keys are kept in localStorage. Use the desktop app for Ditto sign-in and local agent detection.</p>}>
+              <Show when={isDesktop()} fallback={<p class="muted">Running in a browser: keys are kept in memory for this session only. Use the desktop app for Ditto sign-in and local agent detection.</p>}>
                 <DittoCard />
               </Show>
               <KeyCard provider="openrouter" title="OpenRouter" placeholder="sk-or-…" help="Needed for Jev (typesafe/jev-router) and the full OpenRouter catalog." />

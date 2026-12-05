@@ -36,7 +36,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const [kind, ...rest] = process.argv.slice(2);
   const opt = (name) => {
     const i = rest.indexOf(`--${name}`);
-    return i >= 0 ? rest[i + 1] : undefined;
+    if (i < 0) return undefined;
+    // An explicit option without a value is an error, not a request for the default.
+    if (i + 1 >= rest.length || rest[i + 1].startsWith("--")) throw new Error(`--${name} requires a value`);
+    return rest[i + 1];
   };
   process.stdout.write(renderHomebrew(kind, { version: opt("version"), sha256: opt("sha256"), url: opt("url") }));
 }

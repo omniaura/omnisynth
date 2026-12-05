@@ -52,7 +52,9 @@ export function prepareSource(destination, root = process.cwd()) {
     if (rootPackage.dependencies["@strudel/web"] !== upstream.version) throw new Error("Update the preferred-form Strudel source pin with the package version.");
     const cache = join(root, ".tmp/upstream", "strudel-" + upstream.commit + ".tar.gz");
     mkdirSync(dirname(cache), { recursive: true });
-    if (!existsSync(cache)) execFileSync("curl", ["--fail", "--location", "--silent", "--show-error", "--max-time", "60", upstream.url, "-o", cache], { timeout: 65000, stdio: "inherit" });
+    // A partial or corrupt earlier download must not count as a cache hit.
+    const cached = existsSync(cache) ? createHash("sha256").update(readFileSync(cache)).digest("hex") : null;
+    if (cached !== upstream.sha256) execFileSync("curl", ["--fail", "--location", "--silent", "--show-error", "--max-time", "60", upstream.url, "-o", cache], { timeout: 65000, stdio: "inherit" });
     const digest = createHash("sha256").update(readFileSync(cache)).digest("hex");
     if (digest !== upstream.sha256) throw new Error("Preferred-form Strudel source checksum mismatch.");
     mkdirSync(join(destination, "upstream"), { recursive: true });

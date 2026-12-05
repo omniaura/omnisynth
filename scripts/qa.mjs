@@ -11,7 +11,8 @@ import { chromium } from "playwright-core";
 import { mkdirSync } from "node:fs";
 
 const args = process.argv.slice(2);
-const scenario = args.find((a) => !a.startsWith("--")) ?? "smoke";
+// The first positional argument that is not the value of --port/--prompt/--files.
+const scenario = args.find((a, i) => !a.startsWith("--") && !["--port", "--prompt", "--files"].includes(args[i - 1])) ?? "smoke";
 const port = args.includes("--port") ? args[args.indexOf("--port") + 1] : process.env.OMNISYNTH_QA_PORT || "9333";
 const outDir = "/tmp/omnisynth-qa";
 mkdirSync(outDir, { recursive: true });
@@ -74,6 +75,7 @@ async function smoke() {
   await page.waitForTimeout(1500);
   const playing = await page.evaluate(() => document.querySelector('[data-testid="play"]')?.classList.contains("playing"));
   console.log("playing:", playing);
+  if (!playing) throw new Error("playback did not start");
   await shot("03-track-playing");
   await t("play").click();
 }
@@ -135,16 +137,28 @@ async function edit() {
 }
 
 async function attach() {
-  // Attach files through the bridge (the native dialog can't be automated) then generate.
-  await page.waitForSelector('[data-testid="app"]', { timeout: 15000 });
+  // The native dialog can't be automated, and the main process reads only files the
+  // user actually dropped. So drop real files: CDP puts them on a file input (page
+  // code cannot), and dispatching a drop with them takes the same path as a user's.
+  await page.waitForSelector('[data-testid="composer"]', { timeout: 15000 });
   const paths = args.includes("--files") ? args[args.indexOf("--files") + 1].split(",") : ["/tmp/omnisynth-qa/assets/mood.png", "/tmp/omnisynth-qa/assets/ref.wav", "/tmp/omnisynth-qa/assets/notes.md"];
-  const added = await page.evaluate(async (p) => {
-    const atts = await window.omnisynth.files.readPaths(p);
-    window.__omnisynth.store.setAttachments(atts);
-    return atts.map((a) => `${a.kind}:${a.name}:${a.size}`);
-  }, paths);
-  console.log("attached:", added);
+  const input = await page.evaluateHandle(() => {
+    const el = document.createElement("input");
+    el.type = "file";
+    el.multiple = true;
+    el.style.display = "none";
+    document.body.appendChild(el);
+    return el;
+  });
+  await input.setInputFiles(paths);
+  await page.evaluate((el) => {
+    const transfer = new DataTransfer();
+    for (const file of el.files) transfer.items.add(file);
+    document.querySelector('[data-testid="composer"]').dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }));
+    el.remove();
+  }, input);
   await page.waitForSelector(".attachment");
+  console.log("attached:", await page.locator(".attachment").allTextContents());
   await shot("07-attachments");
   await generate();
 }

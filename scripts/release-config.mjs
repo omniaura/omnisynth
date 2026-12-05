@@ -2,6 +2,11 @@ import { existsSync, readFileSync } from "node:fs";
 
 export function releaseConfig(env, { unsigned = false } = {}) {
   const config = JSON.parse(readFileSync(new URL("../electron-builder.json", import.meta.url), "utf8"));
+  config.electronFuses = {
+    ...(config.electronFuses ?? {}),
+    // Unsigned arm64 bundles need an ad-hoc signature after flipping fuses; signed builds are signed by electron-builder right afterward.
+    resetAdHocDarwinSignature: unsigned,
+  };
   if (unsigned) {
     config.mac.identity = null;
     config.mac.notarize = false;

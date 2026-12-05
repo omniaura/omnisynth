@@ -38,6 +38,8 @@ await withCleanup(async () => {
     assert.equal(plist("CFBundleIdentifier"), "com.omniaura.omnisynth");
     assert.equal(plist("CFBundleExecutable"), "OmniSynth");
     assert.equal(plist("CFBundleURLTypes:0:CFBundleURLSchemes:0"), "omnisynth");
+    assert.equal(plist("ElectronAsarIntegrity:Resources/app.asar:algorithm"), "SHA256");
+    assert.match(plist("ElectronAsarIntegrity:Resources/app.asar:hash"), /^[0-9a-f]{64}$/i, "Missing SHA-256 ElectronAsarIntegrity hash in Info.plist");
     const iconName = plist("CFBundleIconFile");
     const iconFile = iconName.endsWith(".icns") ? iconName : `${iconName}.icns`;
     assert.equal(digest(join(app, "Contents/Resources", iconFile)), selectedIconSha256, "Packaged app icon differs from the selected Light loom icon");
@@ -67,6 +69,25 @@ await withCleanup(async () => {
     assert.ok(!readFileSync(join(app, "Contents/Resources/omnisynth-cli/cli/omnisynth.mjs"), "utf8").includes("/Users/"), "Bundled CLI embeds a local path");
     const cliVersion = execFileSync(launcher, ["--version"], { encoding: "utf8", env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME ?? "/tmp" }, timeout: 60000 }).trim();
     assert.equal(cliVersion, pkg.version, "Bundled omnisynth --version mismatch");
+    // Electron fuses: ELECTRON_RUN_AS_NODE and NODE_OPTIONS must never execute arbitrary JS inside the signed binary.
+    const appBinary = join(app, "Contents/MacOS/OmniSynth");
+    const runAsNodeProbe = spawnSync(appBinary, ["--omnisynth-cli", "--version"], {
+      encoding: "utf8",
+      env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME ?? "/tmp", ELECTRON_RUN_AS_NODE: "1" },
+      timeout: 30000,
+    });
+    assert.equal(runAsNodeProbe.status, 0, `With runAsNode=false, ELECTRON_RUN_AS_NODE=1 must be ignored (stderr: ${runAsNodeProbe.stderr})`);
+    assert.equal(runAsNodeProbe.stdout.trim(), pkg.version, "ELECTRON_RUN_AS_NODE=1 must not divert OmniSynth into plain Node");
+    const nodeOptDir = mkdtempSync(join(root, "node-opt-"));
+    const nodeOptPayload = join(nodeOptDir, "probe.cjs");
+    writeFileSync(nodeOptPayload, 'process.stderr.write("NODE_OPTIONS_BYPASS\\n");\n');
+    const nodeOptProbe = spawnSync(appBinary, ["--omnisynth-cli", "--version"], {
+      encoding: "utf8",
+      env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME ?? "/tmp", NODE_OPTIONS: `--require=${nodeOptPayload}` },
+      timeout: 30000,
+    });
+    assert.equal((nodeOptProbe.stderr || "").includes("NODE_OPTIONS_BYPASS"), false, "NODE_OPTIONS must not inject code into packaged OmniSynth");
+    assert.equal(nodeOptProbe.stdout.trim(), pkg.version);
     if (signed) {
       run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", app]);
       const details = spawnSync("/usr/bin/codesign", ["-dv", "--verbose=4", app], { encoding: "utf8" });

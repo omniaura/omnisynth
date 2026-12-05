@@ -29,6 +29,15 @@ export function isAllowedSecretProvider(value: unknown): value is "openrouter" |
   return typeof value === "string" && ALLOWED_SECRET_PROVIDERS.has(value);
 }
 
+/** Validate OMNISYNTH_QA_PORT as a strict TCP port number (1..65535) so commas/wildcards cannot inject remote-allow-origins. */
+export function parseQaPort(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!/^\d{1,5}$/.test(trimmed)) return null;
+  const port = Number(trimmed);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? String(port) : null;
+}
+
 /** Validate a custom OpenAI-compatible base URL: https anywhere, or http only to loopback, with no embedded credentials. */
 export function validateCustomBaseUrl(raw: unknown): string {
   if (typeof raw !== "string" || !raw.trim()) throw new Error("custom base URL is required");

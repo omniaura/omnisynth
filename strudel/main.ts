@@ -81,9 +81,12 @@ window.addEventListener("message", (event) => {
 
 const samples = new Float32Array(1024);
 const spectrum = new Uint8Array(512);
-setInterval(() => {
+let meter: ReturnType<typeof setInterval> | undefined;
+meter = setInterval(() => {
+  if (disposal) { if (meter !== undefined) clearInterval(meter); return; }
   if (!ready) return;
   const node = getAnalyserById(1, 1024);
+  if (!node) return;
   node.getFloatTimeDomainData(samples);
   node.getByteFrequencyData(spectrum);
   let energy = 0;

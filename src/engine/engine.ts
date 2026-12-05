@@ -1037,8 +1037,18 @@ export class AudioEngine {
     const s = this.sections.get(id);
     if (!s) throw new Error(`no section "${id}"`);
     if (updates.name !== undefined) s.name = updates.name;
-    if (updates.bars) s.bars = updates.bars;
+    if (updates.bars !== undefined) {
+      if (!Number.isFinite(updates.bars) || updates.bars < 1) throw new Error("section bars must be >= 1");
+      s.bars = Math.floor(updates.bars);
+    }
     if (updates.timeSignature !== undefined) s.timeSignature = updates.timeSignature === null ? undefined : meterOrThrow(updates.timeSignature);
+    if (updates.bars !== undefined || updates.timeSignature !== undefined) {
+      const [b, u] = s.timeSignature ?? this.timeSignature;
+      this.tracks.forEach((t, trackId) => {
+        const notes = s.trackPatterns[trackId] ?? t.config.pattern.notes;
+        s.trackPatterns[trackId] = expandToBars(notes, t.config.pattern.subdivision, s.bars, b, u);
+      });
+    }
     if (updates.bpm !== undefined) s.bpm = updates.bpm ?? undefined;
     if (this.getCurrentSection()?.id === id) this.applySectionTransport();
     this.emitChange();

@@ -243,7 +243,7 @@ export class ModMatrix {
         if (live.lfo) return null; // audio-rate, nothing to do per tick
         const hz = typeof s.rate === "number" ? s.rate : 1 / Tone.Time(s.rate).toSeconds();
         const period = 1 / Math.max(0.001, hz);
-        const ph = ((time % period) / period + (s.phase ?? 0) / 360) % 1;
+        const ph = ((((time % period) / period + (s.phase ?? 0) / 360) % 1) + 1) % 1;
         if (s.shape === "sh" || s.shape === "random") {
           const step = Math.floor(time / period);
           if (step !== live.lastStep) {

@@ -312,10 +312,7 @@ async function checkSongJson(json: string, host: RenderHost, seed: number): Prom
   const file = join(tmpdir(), `omnisynth-check-${process.pid}-${Date.now()}.wav`);
   try {
   const length = songLength(song);
-  const maxCheckSeconds = 90;
-  if (length.seconds > maxCheckSeconds) {
-    return { ...v, ok: false, errors: [`song length ${length.seconds}s exceeds the ${maxCheckSeconds}s check limit`] };
-  }
+  // Render the complete arrangement so later sections are validated too.
   const r = await renderInput({ kind: "tone", song, source: "check" }, { out: file, seconds: length.seconds, seed, host });
     if (!r.ok) return { ...v, ok: false, errors: [`engine: ${r.error}`] };
     const engineErrors = (r.logs ?? []).filter((l) => /error|unknown/i.test(l));

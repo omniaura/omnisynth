@@ -29,9 +29,11 @@ export interface DescribeReport {
   ok: true;
   file: string;
   durationSec: number;
-  bpm: number;
+  /** Null when there is no clear pulse (music-features). */
+  bpm: number | null;
   bpmConfidence: number;
-  key: string;
+  /** Null when there is no clear key. */
+  key: string | null;
   keyConfidence: number;
   lufs: number;
   sections: Section[];

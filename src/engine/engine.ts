@@ -115,7 +115,7 @@ export interface SongFile {
   timeSignature: [number, number];
   key: string;
   scale: string;
-  tracks: Array<TrackConfig & { muted?: boolean; rules?: EvolveRule[]; seed?: Step[] }>;
+  tracks: Array<TrackConfig & { muted?: boolean; solo?: boolean; rules?: EvolveRule[]; seed?: Step[] }>;
   sections: Section[];
   arrangement: string[];
   customPatches: Array<Patch & { id: string }>;
@@ -1289,7 +1289,7 @@ export class AudioEngine {
       timeSignature: this.timeSignature,
       key: this.key,
       scale: this.scale,
-      tracks: [...this.tracks.values()].map((t) => ({ ...t.config, muted: t.muted, rules: t.rules, seed: t.seed })),
+      tracks: [...this.tracks.values()].map((t) => ({ ...t.config, muted: t.muted, solo: t.solo, rules: t.rules, seed: t.seed })),
       sections: [...this.sections.values()].map((s) => ({ ...s, trackPatterns: { ...s.trackPatterns } })),
       arrangement: [...this.arrangement],
       customPatches: Object.entries(INSTRUMENT_PRESETS)
@@ -1306,10 +1306,10 @@ export class AudioEngine {
   async importSong(song: SongFile): Promise<void> {
     // Parse every track before tearing anything down so a malformed file leaves the current song intact.
     const tracks = (song.tracks ?? []).map((t) => {
-      const { muted, rules, seed, ...config } = t;
+      const { muted, solo, rules, seed, ...config } = t;
       // A song file can carry anything: unknown subdivisions fall back to 16n instead of producing an empty loop.
       const subdivision = config.pattern?.subdivision && Object.hasOwn(STEPS_PER_BAR, config.pattern.subdivision) ? config.pattern.subdivision : "16n";
-      return { muted, rules, seed, config: { ...config, pattern: { subdivision, notes: parseSteps(config.pattern?.notes ?? []) } } };
+      return { muted, solo, rules, seed, config: { ...config, pattern: { subdivision, notes: parseSteps(config.pattern?.notes ?? []) } } };
     });
     await this.init();
     this.stop();
@@ -1334,7 +1334,7 @@ export class AudioEngine {
       const { id, ...rest } = patch;
       INSTRUMENT_PRESETS[id] = { ...rest, custom: true };
     }
-      for (const { muted, rules, seed, config } of tracks) {
+      for (const { muted, solo, rules, seed, config } of tracks) {
         try {
           this.addTrack(config);
         } catch (err) {
@@ -1342,7 +1342,8 @@ export class AudioEngine {
           continue;
         }
         const track = this.tracks.get(config.id)!;
-      if (muted) track.muted = true;
+        if (muted) track.muted = true;
+        if (solo) track.solo = true;
       if (rules) {
         try {
           track.rules = parseRules(rules).map((r) => ({ ...r, fired: 0 }));

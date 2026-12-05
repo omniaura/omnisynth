@@ -1,0 +1,114 @@
+import { onMount, onCleanup, createEffect } from "solid-js";
+import { engine } from "../engine/engine";
+import { store } from "../stores/app";
+import { strudel } from "../engine/strudel";
+import { bridge } from "../agent/client";
+import { errorMessage } from "../../shared/errors";
+
+/**
+ * Full-window Hydra visuals behind the DAW. Sketches are user- or
+ * agent-written code, so they never run in this privileged renderer: they run
+ * in an isolated frame (hydra/, served by the bridge asset server) sandboxed
+ * to `allow-scripts` only, with an opaque origin and no preload, so a sketch
+ * cannot reach window.omnisynth (files, secrets, bridge, Ditto). This
+ * component only posts the code and the engine's 4 audio bands (0..1) to that
+ * frame and shows the errors it reports.
+ */
+
+const CHANNEL = "omnisynth-hydra";
+
+export default function HydraCanvas(props: { onError: (msg: string | null) => void }) {
+  let frameRef: HTMLIFrameElement | undefined;
+  let raf = 0;
+  let ready = false;
+  let nextID = 0;
+  let latestID = 0;
+  const fft = [0, 0, 0, 0];
+  let level = 0;
+  let lastSent = 0;
+  const bins = new Uint8Array(256);
+
+  const send = (message: Record<string, unknown>) => {
+    // Opaque-origin frame: target "*" but only ever this frame's own window.
+    frameRef?.contentWindow?.postMessage({ channel: CHANNEL, ...message }, "*");
+  };
+
+  function tickAudio(now: number): void {
+    if (strudel.selected() === "strudel") {
+      const bands = strudel.status().bands;
+      bands.forEach((band, i) => { fft[i] = fft[i] * 0.6 + band * 0.4; });
+      level = strudel.status().rms;
+    } else {
+      const node = engine.analyserNode;
+      if (node) {
+        node.getByteFrequencyData(bins);
+        // Split the spectrum into 4 log-ish bands: bass, low-mid, high-mid, treble.
+        const ranges: Array<[number, number]> = [[1, 6], [6, 24], [24, 80], [80, 200]];
+        let total = 0;
+        ranges.forEach(([lo, hi], i) => {
+          let sum = 0;
+          for (let k = lo; k < hi; k++) sum += bins[k];
+          const v = sum / (hi - lo) / 255;
+          fft[i] = fft[i] * 0.6 + v * 0.4;
+          total += v;
+        });
+        level = total / 4;
+      }
+    }
+    engine.setAudioBands(fft);
+    // ~30 messages a second is plenty for visuals.
+    if (ready && now - lastSent >= 33) {
+      lastSent = now;
+      send({ type: "audio", fft: [...fft], level });
+    }
+    raf = requestAnimationFrame(tickAudio);
+  }
+
+  function evaluate(code: string): void {
+    if (!ready) return;
+    latestID = ++nextID;
+    send({ type: "code", id: latestID, code });
+  }
+
+  onMount(() => {
+    const receive = (event: MessageEvent) => {
+      // Only this component's own frame; its origin is opaque ("null").
+      if (!frameRef || event.source !== frameRef.contentWindow || event.data?.channel !== CHANNEL) return;
+      const data = event.data as { type?: string; id?: number; ok?: boolean; error?: unknown };
+      if (data.type === "ready") {
+        ready = true;
+        evaluate(store.visuals());
+        return;
+      }
+      // Only the newest evaluation's result is shown.
+      if (data.type === "result" && data.id === latestID) {
+        props.onError(data.ok ? null : typeof data.error === "string" ? data.error.slice(0, 2000) : "Hydra evaluation failed");
+      }
+    };
+    window.addEventListener("message", receive);
+    raf = requestAnimationFrame(tickAudio);
+    onCleanup(() => {
+      window.removeEventListener("message", receive);
+      cancelAnimationFrame(raf);
+    });
+    void (async () => {
+      const info = await bridge()?.bridge.info();
+      if (!info?.port) throw new Error("Visuals need the OmniSynth desktop bridge.");
+      if (frameRef) frameRef.src = `http://127.0.0.1:${info.port}/hydra/index.html`;
+    })().catch((error) => props.onError(errorMessage(error)));
+  });
+
+  createEffect(() => evaluate(store.visuals()));
+
+  return (
+    <iframe
+      ref={frameRef}
+      class="hydra-canvas"
+      title="Visuals"
+      // allow-scripts only: an opaque origin with no access to the app, its storage or its preload.
+      sandbox="allow-scripts"
+      aria-hidden="true"
+      tabindex="-1"
+    />
+  );
+}

@@ -1,0 +1,64 @@
+// Run with `bun run test:ui`. Static checks of the visuals isolation contract:
+// agent- or user-written Hydra code runs only in the sandboxed hydra/ frame,
+// never in the privileged renderer that has window.omnisynth. The runtime
+// check (window.omnisynth undefined inside the frame) is in
+// scripts/conversation-smoke.mjs, run by Package QA on the packaged app.
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const read = (path: string) => readFileSync(join(ROOT, path), "utf8");
+
+test("HydraCanvas hosts the sketch in an allow-scripts-only iframe and talks only to it", () => {
+  const src = read("src/components/HydraCanvas.tsx");
+  const sandboxes = [...src.matchAll(/sandbox="([^"]*)"/g)].map((m) => m[1]);
+  assert.deepEqual(sandboxes, ["allow-scripts"], "exactly one iframe, sandboxed to allow-scripts (no allow-same-origin)");
+  assert.match(src, /<iframe/);
+  assert.match(src, /\/hydra\/index\.html/);
+  for (const call of src.matchAll(/([\w?.]+)\.postMessage\(/g)) {
+    assert.match(call[1], /frameRef\?*\.contentWindow\?*$/, `postMessage only to the hydra frame, not ${call[1]}`);
+  }
+  assert.match(src, /event\.source\s*!==\s*frameRef\.contentWindow/, "messages accepted only from the hydra frame");
+});
+
+function sources(dir: string): string[] {
+  return readdirSync(join(ROOT, dir)).flatMap((name) => {
+    const path = join(dir, name);
+    if (statSync(join(ROOT, path)).isDirectory()) return sources(path);
+    return /\.(ts|tsx)$/.test(name) && !/\.test\.tsx?$/.test(name) ? [path] : [];
+  });
+}
+
+test("the renderer never evaluates code", () => {
+  for (const file of sources("src")) {
+    const src = read(file);
+    assert.doesNotMatch(src, /(^|[^\w.$])eval\s*\(/, `${file} calls eval`);
+    assert.doesNotMatch(src, /new\s+Function\s*\(/, `${file} uses new Function`);
+    assert.doesNotMatch(src, /(^|[^\w.$])Function\s*\(/, `${file} calls Function()`);
+  }
+});
+
+test("the preload never reaches sub-frames", () => {
+  assert.doesNotMatch(read("electron/main.ts"), /nodeIntegrationInSubFrames\s*:\s*true/);
+});
+
+test("the hydra frame has no privileged surface and checks who is talking", () => {
+  const src = read("hydra/main.ts").replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+  assert.doesNotMatch(src, /omnisynth\s*[.?[]/, "no window.omnisynth access");
+  assert.doesNotMatch(src, /parent\.document/);
+  assert.doesNotMatch(src, /\brequire\s*\(/);
+  assert.match(src, /event\.source\s*!==\s*parent/);
+  assert.match(src, /event\.origin/, "validates the sender's origin");
+});
+
+test("the asset server's hydra CSP allows no network access", () => {
+  const src = read("electron/strudel-assets.ts");
+  const csp = /hydra:\s*`([^`]*)`/.exec(src)?.[1];
+  assert.ok(csp, "hydra CSP defined");
+  assert.match(csp!, /default-src 'none'/);
+  const connect = /connect-src ([^;]*)/.exec(csp!)?.[1]?.trim();
+  assert.ok(connect === undefined || connect === "'none'" || connect === "'self'", `connect-src must be none/self, got ${connect}`);
+});

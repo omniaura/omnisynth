@@ -22,6 +22,6 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src", "electron", "shared", "strudel", "cli"],
+  "include": ["src", "electron", "shared", "strudel", "hydra", "cli"],
   "references": [{ "path": "./tsconfig.node.json" }]
 }

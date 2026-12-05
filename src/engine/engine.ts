@@ -1233,6 +1233,17 @@ export class AudioEngine {
     return steps;
   }
 
+  /**
+   * "Evolve now" from the UI: apply the track's live rule at `index` (the UI holds
+   * copies), honouring max_generations and counting the generation like a bar would.
+   */
+  evolveNow(trackId: string, index: number): Step[] | null {
+    const rule = this.tracks.get(trackId)?.rules[index];
+    if (!rule) return null;
+    if (rule.max_generations !== undefined && (rule.fired ?? 0) >= rule.max_generations) return null;
+    return this.applyRule(trackId, rule);
+  }
+
   /** Called on every bar boundary. */
   private runEvolution(): void {
     for (const [id, t] of this.tracks) {

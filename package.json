@@ -8,11 +8,12 @@
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit -p tsconfig.json && vite build && vite build --config vite.strudel.config.ts",
+    "build": "tsc --noEmit -p tsconfig.json && vite build && vite build --config vite.strudel.config.ts && vite build --config vite.hydra.config.ts",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "icons": "node scripts/generate-app-icons.mjs",
-    "test:engine": "bun test src/engine src/library"
+    "test:engine": "bun test src/engine src/library",
+    "test:ui": "bun test src/components"
   },
   "license": "AGPL-3.0-only",
   "engines": {

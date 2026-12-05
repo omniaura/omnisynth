@@ -146,7 +146,12 @@ export function parseCodexConfig(text: string): { baseUrl?: string; envKey?: str
     // Record non-string/multiline assignments as invalid (null) so explicit invalid values fail closed.
     const anyAssign = /^\s*([A-Za-z0-9_-]+)\s*=/.exec(line);
     if (anyAssign && !current.has(anyAssign[1])) {
-      current.set(anyAssign[1], null);
+      const closedMultiline = /^\s*[A-Za-z0-9_-]+\s*=\s*(?:"""(.*?)"""|'''(.*?)''')\s*(?:#.*)?$/.exec(line);
+      if (closedMultiline) {
+        current.set(anyAssign[1], closedMultiline[1] ?? closedMultiline[2] ?? "");
+      } else {
+        current.set(anyAssign[1], null);
+      }
     }
     inMultiline = advanceTomlMultiline(line, inMultiline);
   }

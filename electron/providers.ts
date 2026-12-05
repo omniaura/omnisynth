@@ -118,9 +118,6 @@ export function loginEnv(): NodeJS.ProcessEnv {
   if (loginEnvFailedAt && Date.now() - loginEnvFailedAt < 60_000) return { ...process.env };
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (process.platform !== "darwin" && process.platform !== "linux") return (cachedLoginEnv = env);
-    // Do not synchronously spawn a login shell from provider/IPC paths; warmLoginEnv()
-    // will populate the cache asynchronously if it succeeds.
-    return env;
   return env;
 }
 

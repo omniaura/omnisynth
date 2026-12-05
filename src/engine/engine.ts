@@ -941,6 +941,8 @@ export class AudioEngine {
     if (!keepMods) {
       this.sections.forEach((s) => delete s.trackPatterns[id]);
       this.mods.removeForTrack(id);
+      // A track recreated with the same id must not inherit the removed one's resize source.
+      for (const key of [...this.sectionSources.keys()]) if (key.endsWith(`\u0000${id}`)) this.sectionSources.delete(key);
     }
     if (emit) this.emitChange();
   }

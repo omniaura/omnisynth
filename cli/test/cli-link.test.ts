@@ -66,3 +66,25 @@ test("replaces an older app link but never a regular file or a Homebrew link", (
     s.done();
   }
 });
+
+test("a replace plan refuses a target that changed since it was planned", () => {
+  const s = scratch();
+  try {
+    const target = join(s.sys, "omnisynth");
+    symlinkSync("/Applications/Old/OmniSynth.app/Contents/Resources/bin/omnisynth", target);
+    const plan = planCliLink(s.launcher, { home: s.home, path: "", dirs: [s.sys] })!;
+    assert.equal(plan.action, "replace");
+    // Homebrew links its own omnisynth before the user confirms.
+    rmSync(target);
+    symlinkSync("../Cellar/omnisynth/0.2.0/bin/omnisynth", target);
+    assert.throws(() => applyCliLink(plan, s.launcher), /changed since the link was planned/);
+    assert.equal(readlinkSync(target), "../Cellar/omnisynth/0.2.0/bin/omnisynth", "the Homebrew link is left alone");
+    // Still an OmniSynth launcher: replaced.
+    rmSync(target);
+    symlinkSync("/Applications/Other/OmniSynth.app/Contents/Resources/bin/omnisynth", target);
+    applyCliLink(plan, s.launcher);
+    assert.equal(readlinkSync(target), s.launcher);
+  } finally {
+    s.done();
+  }
+});

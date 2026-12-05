@@ -105,6 +105,36 @@ try {
       if (event.data?.channel === "qa-audio-closed") globalThis.qaClosedAudio.push(event.data.state);
     });
   });
+  // Visuals isolation: Hydra sketches (user- or agent-written) run in a sandboxed,
+  // opaque-origin frame with no preload, so they cannot reach the app's APIs.
+  await page.waitForFunction(() => [...document.querySelectorAll("iframe")].some((f) => f.src.includes("/hydra/index.html")), undefined, { timeout: 15000 });
+  const sandbox = await page.evaluate(() => [...document.querySelectorAll("iframe")].find((f) => f.src.includes("/hydra/index.html")).getAttribute("sandbox"));
+  assert.equal(sandbox, "allow-scripts", "The visuals frame must be sandboxed to allow-scripts only");
+  let visualsFrame;
+  for (const deadline = Date.now() + 15000; !visualsFrame && Date.now() < deadline; await new Promise((resolve) => setTimeout(resolve, 100))) {
+    visualsFrame = page.frames().find((frame) => frame.url().includes("/hydra/index.html"));
+  }
+  assert.ok(visualsFrame, "The isolated visuals frame did not load");
+  const isolation = await visualsFrame.evaluate(() => {
+    let parentReadable = true;
+    try { void parent.document.title; } catch { parentReadable = false; }
+    return { omnisynth: typeof window.omnisynth, require: typeof globalThis.require, origin: self.origin, parentReadable };
+  });
+  assert.deepEqual(isolation, { omnisynth: "undefined", require: "undefined", origin: "null", parentReadable: false }, "Visuals frame is not isolated: " + JSON.stringify(isolation));
+  await page.evaluate(() => {
+    globalThis.qaHydraResults = [];
+    window.addEventListener("message", (event) => { if (event.data?.channel === "omnisynth-hydra" && event.data.type === "result") globalThis.qaHydraResults.push(event.data); });
+  });
+  const hydraResult = async () => {
+    await page.waitForFunction(() => globalThis.qaHydraResults.length > 0, undefined, { timeout: 10000 });
+    return page.evaluate(() => globalThis.qaHydraResults.pop());
+  };
+  await tool("set_visuals", { code: "osc(10, 0.1, () => a.fft[0] * 2).rotate(() => time * 0.1).out()" });
+  assert.equal((await hydraResult()).ok, true, "A valid sketch failed in the visuals frame");
+  await page.evaluate(() => { globalThis.qaHydraResults = []; });
+  await tool("set_visuals", { code: "window.omnisynth.files.saveJson('x', '{}')" });
+  const blocked = await hydraResult();
+  assert.equal(blocked.ok, false, "A sketch reached window.omnisynth");
   const observedAudioFrame = page.frames().find((frame) => frame.url().includes("/strudel/index.html"));
   assert.ok(observedAudioFrame);
   await observedAudioFrame.evaluate(() => {
@@ -241,7 +271,7 @@ try {
   assert.equal(nextSearch.matches[0].id, "old-0");
   assert.equal(nextSearch.nextBefore, null);
   assert.deepEqual(errors, []);
-  writeFileSync(join(out, "proof.json"), JSON.stringify({ passed: true, checks: ["multi-turn context", "tool transcript replay", "question without mutation or auto-play", "syntax recovery", "AbortError cancel", "reload history", "reload draft and engine", "bridge draft preservation", "bridge history privacy", "62-turn archive", "older history search", "older message scroll anchor", "Tone preservation", "first valid syntax repair", "single ordinary-question request", "single padded reply in view and history", "overlapping evaluation ownership", "prompt stop", "expired queue does not play", "closed audio context before frame disposal"], limitations: ["Deterministic model fixture; actual model prompt QA is separate"] }, null, 2));
+  writeFileSync(join(out, "proof.json"), JSON.stringify({ passed: true, checks: ["multi-turn context", "tool transcript replay", "question without mutation or auto-play", "syntax recovery", "AbortError cancel", "reload history", "reload draft and engine", "bridge draft preservation", "bridge history privacy", "62-turn archive", "older history search", "older message scroll anchor", "Tone preservation", "first valid syntax repair", "single ordinary-question request", "single padded reply in view and history", "overlapping evaluation ownership", "prompt stop", "expired queue does not play", "closed audio context before frame disposal", "isolated visuals frame (no preload, opaque origin, sketch round trip)"], limitations: ["Deterministic model fixture; actual model prompt QA is separate"] }, null, 2));
   console.log("Conversation native smoke passed.");
 } catch (error) {
   try { await (await app.firstWindow()).screenshot({ path: join(out, "failure.png") }); } catch {}

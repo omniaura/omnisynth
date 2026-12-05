@@ -61,6 +61,9 @@ Artifacts in `release/`:
 * `SHA256SUMS.txt`, `provenance.json`, `package-qa.json`, `package-qa.png`.
 
 `bun run dist:dir` writes an unpacked development app under `release/dir/`.
+Package QA builds with `dist:unsigned`, whose app lands in `release/mac-arm64/`; to
+run the packaged smoke locally against a `dist:dir` build, point it at
+`release/dir/mac-arm64/OmniSynth.app/Contents/MacOS/OmniSynth` instead.
 Archive verification checks the build commit embedded in the app so an archive
 from an older checkout cannot be reported as the current release.
 

@@ -101,14 +101,14 @@ export default function Composer() {
       // Desktop: the main process reads each dropped file (50 MB cap, type by extension).
       // A file it doesn't take (e.g. an image with an unusual extension) still gets the
       // renderer's MIME-based reader, so a mixed drop never silently loses files.
+      // One request for the whole drop, so main reports every skipped file in a single
+      // warning; files main did not take fall back to the renderer's reader.
+      const fromMain: Array<Attachment | null> = b ? await b.files.readDropped(list).catch(() => list.map(() => null)) : list.map(() => null);
       const added: Attachment[] = [];
-      for (const file of list) {
-        const fromMain = b ? await b.files.readDropped([file]).catch(() => [] as Attachment[]) : [];
-        if (fromMain.length) added.push(...fromMain);
-        else {
-          const local = await fileToAttachment(file);
-          if (local) added.push(local);
-        }
+      for (const [i, file] of list.entries()) {
+        // Matched by position, so two dropped files with the same name stay distinct.
+        const attachment = fromMain[i] ?? (await fileToAttachment(file));
+        if (attachment) added.push(attachment);
       }
       if (added.length < list.length) store.showToast("Some files were skipped (unsupported type, over the 50MB limit, or unreadable)");
       store.setAttachments([...store.attachments(), ...added]);

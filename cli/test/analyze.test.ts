@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { decodeAudioFile, readWavHeader } from "../analyze.ts";
+import { estimateKey, estimateTempo } from "../music-features.ts";
 import { encodeWav } from "../wav.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "omnisynth-analyze-"));
@@ -98,4 +99,12 @@ test("a tiny analyze limit still analyzes at least one second", () => {
     assert.equal(r.analyzedSeconds, 1);
     assert.equal(r.truncated, true);
   });
+});
+
+test("short clips report tempo and key as unavailable (null), not 0 or \"\"", () => {
+  const sr = 48000;
+  const half = new Float32Array(sr / 2).map((_, i) => Math.sin((2 * Math.PI * 440 * i) / sr) * 0.3);
+  assert.equal(estimateTempo([half, half], sr).bpm, null);
+  assert.equal(estimateTempo([half, half], sr).alternative, null);
+  assert.equal(estimateKey([half, half], sr).key, null);
 });

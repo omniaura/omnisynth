@@ -55,6 +55,9 @@ jobs:
           node "$cli" setup
           node "$cli" doctor
           node "$cli" render cli/examples/fusion-7-8.strudel --seconds 4 --out "$RUNNER_TEMP/brew-cli.wav"
+      - name: CLI smoke tests (renders, determinism, stems, analyze, compose loop, recipes)
+        # Chromium was installed into the Playwright cache by `omnisynth setup` above.
+        run: bun run test:cli:smoke
       - name: Stage only conversation evidence for retention
         if: always()
         run: |

@@ -178,11 +178,12 @@ limit), never from container metadata.
   centered at 100 bpm, refined to 0.1 bpm. Swung material reads correctly
   (72–94 bpm hip hop with `swingBy` in tests); fast tempos can fold to half
   (140 → 70). Below 0.15 confidence, treat it as a guess and look at the
-  alternative.
+  alternative. Clips under 4 s report `bpm` and `bpmAlternative` as `null`.
 - **Key** (`key`, `keyConfidence`, `keyAlternatives`): energy chroma correlated
   with Krumhansl-Kessler profiles plus a bass-tonic bonus. Diatonic material
   reads correctly; modal music (dorian, mixolydian) often reports the parallel
-  or relative key, and confidence is low when it is ambiguous.
+  or relative key, and confidence is low when it is ambiguous. Clips under 1 s
+  report `key` as `null`.
 
 ### normalize
 

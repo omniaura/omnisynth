@@ -26,6 +26,8 @@ interface CachedEndpointKey {
   slug: string;
   key: string;
   accountFingerprint: string;
+  /** Model the endpoint serves; a key is reused only for the same model. */
+  model?: string;
 }
 
 function endpointCachePath(): string {
@@ -58,22 +60,23 @@ async function management<T>(accountKey: string, path: string, body?: unknown): 
  * user's memories. Reuses an existing one; mints a key named for this CLI and
  * caches it (0600) under ~/.config/omnisynth/cli-endpoint.json.
  */
-async function ensureEndpointKey(accountKey: string, log: (m: string) => void): Promise<CachedEndpointKey> {
+async function ensureEndpointKey(accountKey: string, model: string, log: (m: string) => void): Promise<CachedEndpointKey> {
   const fp = fingerprint(accountKey);
   try {
     const cached = JSON.parse(readFileSync(endpointCachePath(), "utf8")) as CachedEndpointKey;
-    if (cached.key && cached.accountFingerprint === fp) return cached;
+    if (cached.key && cached.accountFingerprint === fp && cached.model === model) return cached;
   } catch {
     /* none cached */
   }
   type Rec = { id: string; slug: string; name: string; model: string };
   const list = await management<{ endpoints?: Rec[] }>(accountKey, "/api/v5/inference/endpoints");
-  let endpoint = (list.endpoints ?? []).find((e) => e.slug.startsWith("omnisynth"));
+  // Only an OmniSynth endpoint configured for this model: requests must not run through another model's endpoint.
+  let endpoint = (list.endpoints ?? []).find((e) => e.slug.startsWith("omnisynth") && e.model === model);
   if (!endpoint) {
     const created = await management<Rec | { endpoint: Rec }>(accountKey, "/api/v5/inference/endpoints", {
       name: "OmniSynth",
       slug: `omnisynth-${Math.random().toString(36).slice(2, 6)}`,
-      model: DEFAULT_COMPOSE_MODEL,
+      model,
       systemPrompt: "",
       modelMode: "passthrough",
       streamGranularity: "final",
@@ -90,7 +93,7 @@ async function ensureEndpointKey(accountKey: string, log: (m: string) => void): 
   }
   const minted = await management<{ key?: string }>(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys`, { name: `OmniSynth CLI on ${hostname().split(".")[0] || "this machine"}` });
   if (!minted.key) throw new Error("endpoint key creation returned no key");
-  const entry: CachedEndpointKey = { endpointId: endpoint.id, slug: endpoint.slug, key: minted.key, accountFingerprint: fp };
+  const entry: CachedEndpointKey = { endpointId: endpoint.id, slug: endpoint.slug, key: minted.key, accountFingerprint: fp, model };
   const path = endpointCachePath();
   try {
     mkdirSync(dirname(path), { recursive: true });
@@ -111,7 +114,7 @@ async function ensureEndpointKey(accountKey: string, log: (m: string) => void): 
  * account key is never sent to Ditto Router (Router may record account-key
  * requests as memories, and the key is broader than inference).
  */
-export async function resolveRouterCredential(log: (m: string) => void = () => {}): Promise<RouterCredential> {
+export async function resolveRouterCredential(log: (m: string) => void = () => {}, model: string = DEFAULT_COMPOSE_MODEL): Promise<RouterCredential> {
   const baseUrl = `${dittoRouterBase()}/v1`;
   const explicit = process.env.OMNISYNTH_DITTO_KEY?.trim();
   if (explicit) return { baseUrl, apiKey: explicit, source: "OMNISYNTH_DITTO_KEY" };
@@ -120,7 +123,7 @@ export async function resolveRouterCredential(log: (m: string) => void = () => {
   const source = envKey ? "DITTO_API_KEY" : "heyditto CLI login";
   if (!accountKey) throw new Error("No Ditto credential. Run `heyditto login` (or set DITTO_API_KEY) to compose on Ditto Router credits.");
   try {
-    const e = await ensureEndpointKey(accountKey, log);
+    const e = await ensureEndpointKey(accountKey, model, log);
     return { baseUrl, apiKey: e.key, source: `${source} → endpoint ${e.slug}`, endpoint: { id: e.endpointId, slug: e.slug } };
   } catch (error) {
     throw new Error(
@@ -208,7 +211,7 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
       dropCachedEndpointKey();
       if (!credentialRetried && attempt < 2) {
         credentialRetried = true;
-        cred = await resolveRouterCredential(log);
+        cred = await resolveRouterCredential(log, body.model);
         continue;
       }
     }

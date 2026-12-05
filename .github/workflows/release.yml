@@ -46,7 +46,17 @@ jobs:
           # Complete = the app checksum file is attached; the app job uploads it
           # last, after the cask update. A partial release (a failed tap or cask
           # update, a failed app build) is resumed by the next run.
-          assets="$(gh release view "v$version" --json assets -q '.assets[].name' 2>/dev/null || true)"
+          # Only "release not found" means there is no release yet; any other
+          # lookup failure (API, auth, rate limit) fails the run instead of republishing.
+          if ! assets="$(gh release view "v$version" --json assets -q '.assets[].name' 2>"$RUNNER_TEMP/release-lookup.err")"; then
+            if grep -qi "release not found" "$RUNNER_TEMP/release-lookup.err"; then
+              assets=""
+            else
+              cat "$RUNNER_TEMP/release-lookup.err" >&2
+              echo "::error::Could not look up release v$version; not publishing."
+              exit 1
+            fi
+          fi
           if grep -q "^OmniSynth-$version-mac-arm64.*\.sha256$" <<<"$assets"; then
             echo "::notice::Release v$version is complete; bump package.json version to release again."
             echo "release=false" >> "$GITHUB_OUTPUT"

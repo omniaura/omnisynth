@@ -21,14 +21,16 @@ const MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29,
 const MINOR = [6.33, 2.68, 3.52, 5.38, 2.6, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
 
 export interface TempoEstimate {
-  bpm: number;
+  /** null when the clip is too short (< 4 s) to estimate. */
+  bpm: number | null;
   confidence: number;
-  /** Next best tempo that is not within 4% of the winner. */
-  alternative: number;
+  /** Next best tempo that is not within 4% of the winner (null when unavailable). */
+  alternative: number | null;
 }
 
 export interface KeyEstimate {
-  key: string;
+  /** null when the clip is too short (< 1 s) to estimate. */
+  key: string | null;
   confidence: number;
   alternatives: string[];
 }
@@ -111,7 +113,7 @@ function stft(x: Float32Array, sr: number, size: number, hop: number, maxFrames 
 
 export function estimateTempo(channels: Float32Array[], sampleRate: number): TempoEstimate {
   const { x, sr } = monoDown(channels, sampleRate);
-  if (x.length < sr * 4) return { bpm: 0, confidence: 0, alternative: 0 };
+  if (x.length < sr * 4) return { bpm: null, confidence: 0, alternative: null };
   const size = 1024;
   const hop = 256;
   const fps = sr / hop;
@@ -160,7 +162,7 @@ export function estimateTempo(channels: Float32Array[], sampleRate: number): Tem
     if (l < 1 || l + 1 > maxLag) return 0;
     // Peak-pick within ±1 frame to absorb tempo quantization.
     const lo = Math.max(1, l - 1);
-    const hi = Math.min(maxLag, l + 2);
+    const hi = Math.min(maxLag, l + 1);
     let best = 0;
     for (let k = lo; k <= hi; k++) best = Math.max(best, acf[k]);
     return best;
@@ -211,7 +213,7 @@ function pearson(a: number[], b: number[]): number {
 export function estimateKey(channels: Float32Array[], sampleRate: number): KeyEstimate {
   const { x, sr } = monoDown(channels, sampleRate);
   const size = 8192;
-  if (x.length < Math.max(sr, size)) return { key: "", confidence: 0, alternatives: [] };
+  if (x.length < Math.max(sr, size)) return { key: null, confidence: 0, alternatives: [] };
   const spec = stft(x, sr, size, 4096, 1500);
   const chroma = new Array(12).fill(0);
   const bass = new Array(12).fill(0);

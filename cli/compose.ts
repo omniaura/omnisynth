@@ -129,8 +129,8 @@ Effect types: reverb, freeverb, delay, pingpong, chorus, vibrato, distortion, sa
 Tools: check_song(song_json) (must pass), render_preview(song_json, seconds), submit(song_json, title, notes). Never ask questions.`;
 
 export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
-  const cred = await resolveRouterCredential(opts.log);
   const model = opts.model ?? DEFAULT_COMPOSE_MODEL;
+  const cred = await resolveRouterCredential(opts.log, model);
   const report: ComposeReport = { ok: false, engine: opts.engine, model, credential: cred.source, ...(cred.warning ? { credentialWarning: cred.warning } : {}), credits: await credits(cred), turns: 0, checks: 0, repairs: 0, previews: 0, usage: { promptTokens: 0, completionTokens: 0, costUsd: 0 } };
   const scratch = mkdtempSync(join(tmpdir(), "omnisynth-compose-"));
   let host: RenderHost | undefined;

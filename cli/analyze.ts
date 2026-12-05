@@ -33,11 +33,13 @@ export interface AnalyzeReport {
   /** Fraction of samples at or above -0.1 dBFS. */
   clippedFraction: number;
   silent: boolean;
-  bpm: number;
+  /** null: the clip is too short to estimate (< 4 s). */
+  bpm: number | null;
   bpmConfidence: number;
-  /** Second-best tempo (often the half/double or the 3/2 swing alias). */
-  bpmAlternative: number;
-  key: string;
+  /** Second-best tempo (often the half/double or the 3/2 swing alias); null with bpm. */
+  bpmAlternative: number | null;
+  /** null: the clip is too short to estimate (< 1 s). */
+  key: string | null;
   keyConfidence: number;
   keyAlternatives: string[];
   brightnessHz: number;
@@ -298,8 +300,8 @@ export function formatAnalyze(r: AnalyzeReport): string {
     `${r.file}`,
     `  duration     ${r.durationSec}s @ ${r.sampleRate} Hz, ${r.channels} ch, ${r.bitDepth}-bit${r.truncated ? ` (input is longer; analyzed the first ${r.analyzedSeconds}s)` : ""}${r.decodedVia === "ffmpeg" ? " via ffmpeg" : ""}`,
     `  loudness     ${r.lufs} LUFS integrated, RMS ${r.rmsDb} dBFS, peak ${r.peakDb} dBFS${r.clippedFraction > 0 ? `, clipped ${(r.clippedFraction * 100).toFixed(3)}%` : ""}`,
-    `  tempo        ≈${r.bpm} BPM (confidence ${r.bpmConfidence}${r.bpmConfidence < 0.15 ? ", low: treat as a guess" : ""}; alternative ${r.bpmAlternative})`,
-    `  key          ≈${r.key} (confidence ${r.keyConfidence}${r.keyConfidence < 0.15 ? ", low" : ""}; also ${r.keyAlternatives.join(", ")})`,
+    r.bpm === null ? `  tempo        unavailable (clip shorter than 4 s)` : `  tempo        ≈${r.bpm} BPM (confidence ${r.bpmConfidence}${r.bpmConfidence < 0.15 ? ", low: treat as a guess" : ""}; alternative ${r.bpmAlternative})`,
+    r.key === null ? `  key          unavailable (clip shorter than 1 s)` : `  key          ≈${r.key} (confidence ${r.keyConfidence}${r.keyConfidence < 0.15 ? ", low" : ""}; also ${r.keyAlternatives.join(", ")})`,
     `  timbre       brightness ${r.brightnessHz} Hz, bass share ${Math.round(r.bassRatio * 100)}%`,
     `  silence      ${r.silent ? "SILENT" : `lead ${r.leadingSilenceSec}s, tail ${r.trailingSilenceSec}s`}`,
     `  energy/${r.windowSec}s   ${r.energySparkline}`,

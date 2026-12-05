@@ -88,7 +88,9 @@ function writeCache(url: string, entry: CacheEntry): void {
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, entry.body);
   renameSync(tmp, file);
-  writeFileSync(meta, JSON.stringify({ url, status: entry.status, contentType: entry.contentType, fetchedAt: new Date().toISOString(), bytes: entry.body.length }));
+  const metaTmp = `${meta}.${process.pid}.tmp`;
+  writeFileSync(metaTmp, JSON.stringify({ url, status: entry.status, contentType: entry.contentType, fetchedAt: new Date().toISOString(), bytes: entry.body.length }));
+  renameSync(metaTmp, meta);
 }
 
 export interface CacheStats {
@@ -114,7 +116,7 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
   let lastError: unknown;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(30000), headers: { "User-Agent": "omnisynth-cli" } });
+      const res = await fetch(url, { signal: AbortSignal.timeout(30000), redirect: "error", headers: { "User-Agent": "omnisynth-cli" } });
       const body = Buffer.from(await res.arrayBuffer());
       const entry = { status: res.status, contentType: res.headers.get("content-type") ?? "application/octet-stream", body };
       if (res.ok) {
@@ -130,11 +132,14 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
           const retryAfter = res.headers.get("retry-after");
           const retryAfterSeconds = retryAfter === null ? NaN : Number(retryAfter);
           const retryAfterDate = retryAfter === null || Number.isFinite(retryAfterSeconds) ? NaN : Date.parse(retryAfter);
-          const delayMs = Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0
-            ? retryAfterSeconds * 1000
-            : Number.isFinite(retryAfterDate) && retryAfterDate > Date.now()
-              ? retryAfterDate - Date.now()
-              : 500 * (attempt + 1);
+          const delayMs = Math.min(
+            Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0
+              ? retryAfterSeconds * 1000
+              : Number.isFinite(retryAfterDate) && retryAfterDate > Date.now()
+                ? retryAfterDate - Date.now()
+                : 500 * (attempt + 1),
+            5000,
+          );
           await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
         }
         continue;

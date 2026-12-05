@@ -23,7 +23,7 @@ const files = [...readdirSync(dir).map((f) => join(dir, f)), ...readdirSync(exam
 for (const path of files) {
   const file = path.slice(resolve(".").length + 1);
   test(`recipe ${file}`, async () => {
-    const r = await checkStrudel(readFileSync(path, "utf8"), { host, cycles: 8 });
+    const r = await checkStrudel(readFileSync(path, "utf8"), { host, cycles: 32 });
     assert.equal(r.ok, true, `${file}: ${r.errors?.join("; ")}`);
     assert.ok((r.totalEvents ?? 0) > 0, `${file}: no events`);
     assert.deepEqual(r.warnings?.filter((w) => !/cycles have no onsets/.test(w)), [], `${file}: ${r.warnings?.join("; ")}`);

@@ -298,6 +298,7 @@ async function run(argv: string[]): Promise<number> {
         }
         return 0;
       }
+      for (const k of ["cycles", "bpm", "cps"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
       let cps = num(flags, "cps");
       if (cps === undefined && num(flags, "bpm") !== undefined) cps = bpmToCps(num(flags, "bpm")!, meter ?? [4, 4]);
       const report = await checkStrudel(input.code, { cps, meter, cycles: num(flags, "cycles"), samples: list(flags, "samples"), seed, offline: bool(flags, "offline"), log });
@@ -429,7 +430,7 @@ async function run(argv: string[]): Promise<number> {
         facts = input.kind === "tone" ? `Tone song, ${input.song.bpm} BPM, ${input.song.timeSignature?.join("/")}, key ${input.song.key} ${input.song.scale}` : `Strudel code (${input.code.split("\n")[0].replace(/^\/\/\s*/, "").slice(0, 80)})`;
       } else {
         const a = analyzeFile(file);
-        facts = `${a.durationSec}s, ≈${a.bpm} BPM, ${a.lufs} LUFS`;
+        facts = `${a.durationSec}s, ${a.bpm === null ? "tempo unavailable" : `≈${a.bpm} BPM`}, ${a.lufs} LUFS`;
       }
       const content = `Made with OmniSynth: ${basename(file)} (${facts}).${note ? ` ${note}` : ""}`;
       const saved = await saveMemory(content, { sourceContext: basename(file) });

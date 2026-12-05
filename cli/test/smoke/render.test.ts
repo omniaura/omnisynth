@@ -244,7 +244,7 @@ test("analyze estimates key and swung tempo, and reads ffmpeg formats", async ()
   const swingWav = join(dir, "swing.wav");
   await renderInput(loadInput(swingFile), { out: swingWav, seconds: 30, host });
   const t = analyzeFile(swingWav);
-  assert.ok(Math.abs(t.bpm - 86) <= 1.5, `swung 86 bpm estimated as ${t.bpm} (alt ${t.bpmAlternative})`);
+  assert.ok(t.bpm !== null && Math.abs(t.bpm - 86) <= 1.5, `swung 86 bpm estimated as ${t.bpm} (alt ${t.bpmAlternative})`);
   if (hasFfmpeg) {
     const m4a = join(dir, "fmaj.m4a");
     execFileSync("ffmpeg", ["-v", "error", "-y", "-i", keyWav, "-c:a", "aac", m4a]);

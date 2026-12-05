@@ -47,3 +47,33 @@ test("an explicit endpoint key is used as is", async () => {
     process.env = env;
   }
 });
+
+test("an existing OmniSynth endpoint is reused only when it serves the requested model", async () => {
+  const env = { ...process.env };
+  const realFetch = globalThis.fetch;
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-cred-"));
+  const calls: Array<{ url: string; body?: Record<string, unknown> }> = [];
+  try {
+    delete process.env.OMNISYNTH_DITTO_KEY;
+    process.env.DITTO_API_KEY = ACCOUNT_KEY;
+    process.env.XDG_CONFIG_HOME = dir;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+      calls.push({ url, body });
+      if (url.endsWith("/api/v5/inference/endpoints") && !body) return Response.json({ endpoints: [{ id: "e1", slug: "omnisynth-abcd", name: "OmniSynth", model: "other/model" }] });
+      if (url.endsWith("/api/v5/inference/endpoints") && body) return Response.json({ id: "e2", slug: body.slug, name: "OmniSynth", model: body.model });
+      if (url.includes("/endpoints/e2/keys")) return Response.json({ key: "ek_for_e2" });
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+    const cred = await resolveRouterCredential(() => {}, "wanted/model");
+    assert.equal(cred.apiKey, "ek_for_e2");
+    const created = calls.find((c) => c.url.endsWith("/api/v5/inference/endpoints") && c.body);
+    assert.equal(created?.body?.model, "wanted/model", "a new endpoint is created for the requested model");
+    assert.ok(!calls.some((c) => c.url.includes("/endpoints/e1/keys")), "the other model's endpoint is not reused");
+  } finally {
+    globalThis.fetch = realFetch;
+    process.env = env;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

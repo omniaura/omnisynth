@@ -6,10 +6,10 @@ Running log of verified vulnerabilities, fixes, clean audits, and owner-only act
 
 | Date | Area | Finding | Severity | PR | Status |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-05 | Network / CLI render | `omnisynth render`, `check`, and `sounds` ran untrusted Strudel code with no SSRF URL policy and injected `Access-Control-Allow-Origin: *`, allowing loopback/metadata reads and exfiltration. | High | This PR | Fixed |
-| 2026-12-05 | Network / CLI render | WebSocket (`ws://`/`wss://`) bypassed `urlPolicy`, `allowUrl`, and `--offline` in both Playwright (`context.route`) and Electron (`ses.protocol.handle`) render hosts; render-page server lacked CSP and `Host` validation; Electron render window lacked navigation/popup/webview/permission blocks. | High | This PR | Fixed |
-| 2026-12-05 | Network / CLI samples | `cli/samples.ts` had trailing-dot internal host bypasses (`localhost.`, `*.internal.`), bare-hostname `--samples` scheme/port downgrade (`github:` allowed plaintext `http://raw.githubusercontent.com`), `alias:` non-http(s) acceptance, no DNS IP validation/pinning (DNS rebinding & IPv4-mapped IPv6), unbounded asset response size, cache dir `..` escape, and concurrent write temp-file race. | High | This PR | Fixed |
-| 2026-12-05 | CLI / Secrets | Headless Chromium launched by `cli/browser.ts` inherited API-key/token environment variables (`DITTO_API_KEY`, `OMNISYNTH_DITTO_KEY`, `GEMINI_API_KEY`, etc.). | Medium | This PR | Fixed |
+| 2026-12-05 | Network / CLI render | `omnisynth render`, `check`, and `sounds` ran untrusted Strudel code with no SSRF URL policy and injected `Access-Control-Allow-Origin: *`, allowing loopback/metadata reads and exfiltration. | High | #30 | Fixed |
+| 2026-12-05 | Network / CLI render | WebSocket (`ws://`/`wss://`) bypassed `urlPolicy`, `allowUrl`, and `--offline` in both Playwright (`context.route`) and Electron (`ses.protocol.handle`) render hosts; render-page server lacked CSP and `Host` validation; Electron render window lacked navigation/popup/webview/permission blocks. | High | #30 | Fixed |
+| 2026-12-05 | Network / CLI samples | `cli/samples.ts` had trailing-dot internal host bypasses (`localhost.`, `*.internal.`), bare-hostname `--samples` scheme/port downgrade (`github:` allowed plaintext `http://raw.githubusercontent.com`), `alias:` non-http(s) acceptance, no DNS IP validation/pinning (DNS rebinding & IPv4-mapped IPv6), unbounded asset response size, cache dir `..` escape, and concurrent write temp-file race. | High | #30 | Fixed |
+| 2026-12-05 | CLI / Secrets | Headless Chromium launched by `cli/browser.ts` inherited API-key/token environment variables (`DITTO_API_KEY`, `OMNISYNTH_DITTO_KEY`, `GEMINI_API_KEY`, etc.). | Medium | #30 | Fixed |
 
 ## Open / Queued Areas (Next Passes)
 

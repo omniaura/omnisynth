@@ -218,17 +218,11 @@ Both Mac workflows now pass the built OmniSynth executable to the conversation
 fixture. It verifies packaged identity and the launched executable path.
 Checkout-mode native QA remains available on Boat; it is not packaged proof.
 
-The owner selected protected GitHub signing on November 8. Live organization
-metadata reports `omniaura` on Free. Creating `omnisynth-release` with a required
-owner reviewer, self-review prevention and disabled administrator bypass returned
-HTTP 422 because the billing plan does not support required reviewers. GitHub
-left an empty unprotected environment despite the error; its secret list was
-empty, and that newly created environment was removed. No signing secret was
-uploaded. GitHub's [environment availability documentation](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
-requires Enterprise for required-reviewer protection in a private repository;
-Team alone does not provide that rule. Owner-managed Enterprise access and
-artifact retention remain blockers. Do not silently replace this with an
-unprotected environment or repository secrets.
+The November 8 attempt to configure required reviewers failed while the
+repository was private and its GitHub plan lacked that feature. The public
+repository now has a protected release environment. The owner approved
+self-review on December 5. The environment still requires a reviewer, allows
+deployments from `main`, and disables administrator bypass.
 
 References: [electron-builder v26 macOS options](https://www.electron.build/v26/docs/mac/),
 [Electron notarization](https://github.com/electron/notarize),

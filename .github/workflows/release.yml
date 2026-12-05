@@ -33,6 +33,11 @@ jobs:
         run: |
           set -euo pipefail
           version="$(jq -er .version package.json)"
+          prerelease='^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ "$GITHUB_EVENT_NAME" == push && "$version" =~ $prerelease ]]; then
+            echo "::notice::Skipping prerelease version $version."
+            exit 0
+          fi
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Expected a stable release version in package.json."
             exit 1
@@ -205,6 +210,7 @@ jobs:
         if: steps.tap.outputs.configured == 'true'
         with:
           repository: omniaura/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
           ref: main
           path: homebrew-tap
           persist-credentials: false

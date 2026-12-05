@@ -274,7 +274,7 @@ function sanitizePlainOptions(value: unknown): Record<string, unknown> {
   return clean && typeof clean === "object" && !Array.isArray(clean) ? (clean as Record<string, unknown>) : {};
 }
 
-function sanitizeFxList(input: unknown): EffectConfig[] {
+export function sanitizeFxList(input: unknown): EffectConfig[] {
   if (!Array.isArray(input)) return [];
   const out: EffectConfig[] = [];
   for (const item of input.slice(0, MAX_FX_PER_CHAIN)) {
@@ -1535,8 +1535,9 @@ export class AudioEngine {
     const tracks = rawTracks.map((t) => {
       if (!t || typeof t !== "object" || Array.isArray(t)) throw new Error("song track entry must be an object");
       const { muted, solo, rules, seed, ...config } = t;
-      if (!isSafeEngineKey(config.id)) throw new Error(`invalid track id "${String(config.id)}"`);
-      const { muted, solo, rules, seed, ...config } = t;
+      if (!isSafeEngineKey(config.id) || config.id === "bpm" || config.id === "master") {
+        throw new Error(`invalid track id "${String(config.id)}"`);
+      }
       // A song file can carry anything: unknown subdivisions fall back to 16n instead of producing an empty loop.
       const subdivision = config.pattern?.subdivision && Object.hasOwn(STEPS_PER_BAR, config.pattern.subdivision) ? config.pattern.subdivision : "16n";
       const parsedNotes = parseSteps(config.pattern?.notes ?? []);

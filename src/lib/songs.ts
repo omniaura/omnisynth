@@ -18,6 +18,9 @@ async function importProject(file: ProjectFile): Promise<void> {
   if (!file || typeof file !== "object" || Array.isArray(file)) {
     throw new Error("song file must be a JSON object");
   }
+  if (typeof file.visuals === "string" && file.visuals.length > MAX_VISUALS_CHARS) {
+    throw new Error(`visuals sketch exceeds ${MAX_VISUALS_CHARS.toLocaleString()} characters`);
+  }
   await strudel.stop();
   await engine.importSong(file);
   if (file.strudel && typeof file.strudel === "object" && typeof file.strudel.code === "string") {
@@ -34,6 +37,13 @@ async function importProject(file: ProjectFile): Promise<void> {
 /** Song persistence: a local library in localStorage plus file export/import through the shell. */
 
 const INDEX_KEY = "omnisynth.songs";
+const SONG_KEY_PREFIX = "omnisynth.song.";
+const MAX_SONG_SLUG_CHARS = 200;
+
+export function songKeyBase(name: string): string {
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, MAX_SONG_SLUG_CHARS) || "untitled";
+  return `${SONG_KEY_PREFIX}${slug}`;
+}
 
 export interface SavedSong {
   key: string;
@@ -52,7 +62,7 @@ function index(): string[] {
 }
 
 export function saveSong(name: string): string {
-  const baseKey = `omnisynth.song.${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+  const baseKey = songKeyBase(name);
   const file = exportProject(name);
   let key = baseKey;
   for (let suffix = 1; ; suffix++) {
@@ -92,7 +102,7 @@ export async function loadSong(key: string): Promise<string> {
   if (!raw) throw new Error(`song "${key}" not found`);
   const file = JSON.parse(raw) as ProjectFile;
   await importProject(file);
-  if (typeof file.visuals === "string" && file.visuals.length <= MAX_VISUALS_CHARS) store.setVisuals(file.visuals);
+  if (typeof file.visuals === "string") store.setVisuals(file.visuals);
   const name = typeof file.name === "string" && file.name.trim() ? file.name : "Untitled";
   store.setSongName(name);
   return `Loaded "${name}" (${Array.isArray(file.tracks) ? file.tracks.length : 0} tracks, ${file.bpm ?? "?"} BPM).`;
@@ -134,7 +144,7 @@ export async function importSongFile(): Promise<void> {
     if (!json) return;
     const file = JSON.parse(json) as ProjectFile;
     await importProject(file);
-    if (typeof file.visuals === "string" && file.visuals.length <= MAX_VISUALS_CHARS) store.setVisuals(file.visuals);
+    if (typeof file.visuals === "string") store.setVisuals(file.visuals);
     const name = typeof file.name === "string" && file.name.trim() ? file.name : "Imported";
     store.setSongName(name);
     store.showToast(`Imported "${name}"`);

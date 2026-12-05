@@ -1,8 +1,9 @@
 // Run with `bun run test:engine` (bun test src/engine src/library).
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { AudioEngine, MAX_SECTION_BARS, isAllowedSynthType, isSafeEngineKey, isSafeParamSegment } from "./engine";
+import { AudioEngine, MAX_SECTION_BARS, isAllowedSynthType, isSafeEngineKey, isSafeParamSegment, sanitizeFxList } from "./engine";
 import { applyOp, cellular, genetic, lsystem, parseRules, type EvolveContext } from "./evolution";
+import { ModMatrix } from "./modulation";
 import { MAX_EXPANDED_STEPS, MAX_STEPS, Mutators, expandToBars, parseSteps, scaleNotes, type Step } from "./patterns";
 import { INSTRUMENT_PRESETS } from "./presets";
 import { usePatch, usePattern } from "../library/index";
@@ -145,5 +146,79 @@ describe("importSong validation", () => {
       }),
       /maximum length/,
     );
+
+    // Unsafe/reserved/oversized track IDs reject during preflight before mutating engine state.
+    for (const badId of ["__proto__", "bpm", "master", "x".repeat(129)]) {
+      await assert.rejects(
+        eng.importSong({
+          version: 3,
+          timestamp: 0,
+          bpm: 120,
+          timeSignature: [4, 4],
+          key: "C",
+          scale: "minor",
+          tracks: [{ id: badId, name: "bad", instrument: "kick", volume: -6, pattern: { subdivision: "16n", notes: [{ hit: true }] } }],
+          sections: [],
+          arrangement: [],
+          customPatches: [],
+        }),
+        /invalid track id/,
+      );
+    }
+  });
+
+  test("sanitizeFxList preserves slot alignment across malformed entries, parseRules preserves max_generations: 0, and ModMatrix caps automations", () => {
+    const chain = sanitizeFxList([null, { type: "" }, { type: "reverb", decay: 2 }, { type: "filter", frequency: 900 }]);
+    assert.equal(chain.length, 4);
+    assert.equal(chain[0].type, "__invalid__");
+    assert.equal(chain[1].type, "__invalid__");
+    assert.equal(chain[2].type, "reverb");
+    assert.equal(chain[3].type, "filter");
+
+    const [zeroRule] = parseRules([{ ops: [{ type: "reverse" }], max_generations: 0 }]);
+    assert.equal(zeroRule.max_generations, 0);
+
+    const mods = new ModMatrix(
+      () => ({ path: "bpm", min: 40, max: 300, get: () => 120, set: () => {} }),
+      () => null,
+    );
+    for (let i = 0; i < 128; i++) {
+      mods.addAutomation({ id: `a-${i}`, target: "bpm", from: 100, to: 120, bars: 4 }, 0);
+    }
+    // Updating an existing automation id succeeds; adding a 129th distinct id rejects.
+    mods.addAutomation({ id: "a-0", target: "bpm", from: 110, to: 130, bars: 2 }, 0);
+    assert.throws(() => mods.addAutomation({ id: "a-overflow", target: "bpm", from: 100, to: 120, bars: 4 }, 0), /automation limit/);
+  });
+
+  test("song key generation bounds long/empty names and collisions so save/load/delete stay consistent", async () => {
+    const prevStorage = globalThis.localStorage;
+    const map = new Map<string, string>();
+    const stubStorage = {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => void map.set(k, v),
+      removeItem: (k: string) => void map.delete(k),
+      clear: () => map.clear(),
+      key: (i: number) => [...map.keys()][i] ?? null,
+      get length() {
+        return map.size;
+      },
+    };
+    Object.defineProperty(globalThis, "localStorage", { value: stubStorage, configurable: true });
+    try {
+      const { isValidSongKey, songKeyBase, deleteSong, loadSong } = await import("../lib/songs");
+      const longKey = songKeyBase("a".repeat(300));
+      assert.ok(isValidSongKey(longKey), `long song key must be valid: len=${longKey.length}`);
+      assert.ok(isValidSongKey(`${longKey}-42`), "collision-suffixed long key must stay valid");
+      const emptyKey = songKeyBase("!!!");
+      assert.ok(isValidSongKey(emptyKey), "punctuation-only song name must produce valid key");
+      assert.equal(isValidSongKey("omnisynth.settings"), false);
+      assert.equal(isValidSongKey("omnisynth.song."), false);
+      await assert.rejects(loadSong("omnisynth.settings"), /invalid song key/);
+      stubStorage.setItem("omnisynth.settings", '{"budget":"balanced"}');
+      deleteSong("omnisynth.settings");
+      assert.equal(stubStorage.getItem("omnisynth.settings"), '{"budget":"balanced"}', "deleteSong must ignore non-song keys");
+    } finally {
+      Object.defineProperty(globalThis, "localStorage", { value: prevStorage, configurable: true });
+    }
   });
 });

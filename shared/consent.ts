@@ -10,13 +10,14 @@ export function formatGenerateConsent(
   via: "bridge" | "deep link",
   hasTracks: boolean,
 ): string {
+  const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f]/g, " ");
   const source =
     typeof args.source === "string" && args.source.trim()
-      ? `${args.source.trim().slice(0, 60)} (${via})`
+      ? `${clean(args.source.trim().slice(0, 60))} (${via})`
       : via === "bridge"
         ? "Another app on this Mac (bridge)"
         : "A link (omnisynth://)";
-  const prompt = args.prompt.trim().slice(0, 300) || "(attachments only)";
+  const prompt = clean(args.prompt.trim()).slice(0, 300) || "(attachments only)";
   const files: string[] = [
     ...(args.attachmentPaths ?? []).map((p) => `  • ${p}`),
     ...(args.inlineAttachments ?? []).map((a) => `  • ${a.name?.trim() || "attachment"} (${a.kind?.trim() || "file"}, inline)`),

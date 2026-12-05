@@ -69,7 +69,7 @@ export function isTrustedAppUrl(frameUrl: string, opts: { appIndexUrl: string; d
     return Boolean(dev && (dev.protocol === "http:" || dev.protocol === "https:") && actual.origin === dev.origin);
   }
   const expected = URL.parse(opts.appIndexUrl);
-  return Boolean(expected && actual.protocol === "file:" && expected.protocol === "file:" && actual.pathname === expected.pathname);
+  return Boolean(expected && actual.protocol === "file:" && expected.protocol === "file:" && actual.host === expected.host && actual.pathname === expected.pathname);
 }
 
 /** Validate the HTTP Host header on the loopback bridge server to block DNS rebinding. */
@@ -252,7 +252,13 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
   if (u.protocol === "devtools:" || u.protocol === "chrome-extension:") return false;
   if (ctx.devUrl) {
     const dev = URL.parse(ctx.devUrl);
-    if (dev && u.host === dev.host && (u.protocol === "http:" || u.protocol === "https:" || u.protocol === "ws:" || u.protocol === "wss:")) {
+    const sourceUrl = ctx.resourceType === "mainFrame" ? ctx.url : ctx.frameUrl;
+    if (
+      dev && sourceUrl &&
+      isTrustedAppUrl(sourceUrl, { appIndexUrl: ctx.appIndexUrl, devUrl: ctx.devUrl }) &&
+      u.host === dev.host &&
+      (u.protocol === "http:" || u.protocol === "https:" || u.protocol === "ws:" || u.protocol === "wss:")
+    ) {
       return false;
     }
   }

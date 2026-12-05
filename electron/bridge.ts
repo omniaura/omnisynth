@@ -73,7 +73,7 @@ class BridgeAttachmentBlockedError extends Error {
   }
 }
 
-const ATTACHMENT_GRANT_TTL_MS = 5 * 60_000;
+const ATTACHMENT_GRANT_TTL_MS = 20 * 60_000;
 
 export class Bridge {
   private server: Server | null = null;
@@ -122,7 +122,8 @@ export class Bridge {
     const verifiedPaths: string[] = [];
     for (const expectedRealPath of grant.paths) {
       const check = resolveAllowedBridgeAttachmentPath(expectedRealPath, policyOpts);
-      if (check.ok && check.realPath === expectedRealPath) verifiedPaths.push(check.realPath);
+      if (!check.ok || check.realPath !== expectedRealPath) throw new Error("An attachment changed or became unavailable after consent; please retry.");
+      verifiedPaths.push(check.realPath);
     }
     return verifiedPaths.length ? this.readAttachments(verifiedPaths) : [];
   }
@@ -331,7 +332,8 @@ export class Bridge {
     }
     const paths: string[] = [];
     const policyOpts = this.attachmentPolicyOpts();
-    for (const p of rawPaths.slice(0, 64)) {
+    if (rawPaths.length > 64) throw new BridgeAttachmentBlockedError("too many file-path attachments (maximum 64)");
+    for (const p of rawPaths) {
       const check = resolveAllowedBridgeAttachmentPath(p, policyOpts);
       if (!check.ok) throw new BridgeAttachmentBlockedError(check.reason);
       paths.push(check.realPath);

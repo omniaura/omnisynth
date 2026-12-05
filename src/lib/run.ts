@@ -115,6 +115,7 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
     if (wantsPerceive) {
       store.setRunning("perceiving");
       const { provider, model } = resolveModel("perceive", perceiveTier);
+      if (!model) throw new Error(`No model selected for ${provider}; pick a perception model in Settings.`);
       store.pushLog({ type: "status", text: `Perceiving with ${model || provider}…` });
       brief = await perceive({ provider: provider as never, model, prompt, attachments, signal: handle });
       if (!input) store.setBrief(brief);
@@ -124,6 +125,7 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
 
     store.setRunning("orchestrating");
     const { provider, model, maxTurns } = resolveModel("orchestrate", tier);
+    if (!model) throw new Error(`No model selected for ${provider}; pick a producer model in Settings.`);
     store.pushLog({ type: "status", text: `Producing with ${model || provider} (${tier})…` });
     const history = input ? [] : await conversation.context();
     summary = await orchestrate({ provider: provider as never, model, prompt, brief, ctx: toolContext, onEvent: store.pushLog, handle, maxTurns, history, allowHistory: !input, onMessages: conversation.messages });

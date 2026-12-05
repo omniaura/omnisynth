@@ -67,13 +67,18 @@ function DittoCard() {
     setBusy("Waiting for browser approval…");
     try {
       const res = await b.ditto.login((c) => setCode(c));
-      if (!res.ok) setErr(res.error ?? "login failed");
+      if (!res.ok) {
+        setErr(res.error ?? "login failed");
+        return;
+      }
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
+      return;
     } finally {
       setBusy(null);
       setCode(null);
     }
+    // Only after a successful sign-in, so a refresh error never hides why sign-in failed.
     await refreshAfter(setErr, refetch, refreshProviders);
   }
 

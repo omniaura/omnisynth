@@ -17,7 +17,7 @@ export default function ModPanel() {
     onCleanup(off);
   });
 
-  const rules = () => song.tracks.flatMap((t) => t.rules.map((r) => ({ track: t.id, rule: r })));
+  const rules = () => song.tracks.flatMap((t) => t.rules.map((r, index) => ({ track: t.id, rule: r, index })));
   const hasContent = () => song.modulations.length + song.automations.length + rules().length + Object.keys(song.macros).length > 0;
 
   return (
@@ -78,7 +78,7 @@ export default function ModPanel() {
             )}
           </For>
           <For each={rules()}>
-            {({ track, rule }) => (
+            {({ track, rule, index }) => (
               <div class="mod-row rule">
                 <span class="mod-id">{track}</span>
                 <span class="mod-src">every {rule.every}b{rule.prob !== undefined && rule.prob < 1 ? ` p${rule.prob}` : ""}</span>
@@ -89,7 +89,8 @@ export default function ModPanel() {
                 </button>
                 <button class="chip danger" onClick={() => {
                   const currentTrack = engine.getState().tracks.find((t) => t.id === track);
-                  if (currentTrack) engine.setEvolution(track, currentTrack.rules.filter((r) => r.id !== rule.id));
+                  // Remove this row only; rules may share an id.
+                  if (currentTrack) engine.setEvolution(track, currentTrack.rules.filter((_, i) => i !== index));
                 }} title="Remove rule">
                   ×
                 </button>

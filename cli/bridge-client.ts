@@ -6,6 +6,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { discoveryPath } from "../shared/bridge-discovery.ts";
+import { redactSecrets } from "../shared/redact.ts";
 
 export interface Discovery {
   port: number;
@@ -37,12 +38,18 @@ function installedApp(): string | null {
   return candidates.find((p) => existsSync(p)) ?? null;
 }
 
+function isValidBridgePort(port: unknown): port is number {
+  return typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 export function readDiscovery(): Discovery | null {
   const path = discoveryPath();
   if (!existsSync(path)) return null;
   try {
-    const d = JSON.parse(readFileSync(path, "utf8")) as Discovery;
-    return Number.isInteger(d.port) && typeof d.token === "string" ? d : null;
+    const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const d = raw as Discovery;
+    return isValidBridgePort(d.port) && typeof d.token === "string" && d.token.trim().length > 0 && !/[\r\n]/.test(d.token) ? d : null;
   } catch {
     return null;
   }
@@ -55,29 +62,36 @@ export async function bridgeStatus(): Promise<BridgeStatus> {
   if (!d) return { ...base, error: "OmniSynth is not running (no bridge discovery file)." };
   const info = { port: d.port, pid: d.pid, version: d.version, startedAt: d.startedAt, protocol: d.protocol };
   try {
-    const res = await fetch(`http://127.0.0.1:${d.port}/health`, { headers: { Authorization: `Bearer ${d.token}` }, signal: AbortSignal.timeout(5000) });
-    const health = (await res.json()) as Record<string, unknown>;
+    const res = await fetch(`http://127.0.0.1:${d.port}/health`, {
+      headers: { Authorization: `Bearer ${d.token}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+    });
+    const rawHealth: unknown = await res.json();
+    const health = rawHealth && typeof rawHealth === "object" && !Array.isArray(rawHealth) ? (rawHealth as Record<string, unknown>) : {};
     // A bridge that is shutting down still answers /health but without its version.
     const running = res.ok && health.ok === true && health.pid === d.pid && typeof health.version === "string" && health.version === d.version;
     return { ...base, ...info, running, health, ...(running ? {} : { stale: true, error: `bridge health check failed on port ${d.port} (HTTP ${res.status}); expected pid ${d.pid} with ok=true.` }) };
   } catch (error) {
-    return { ...base, ...info, stale: true, error: `discovery file is stale (no /health on port ${d.port}): ${(error as Error).message}` };
+    return { ...base, ...info, stale: true, error: `discovery file is stale (no /health on port ${d.port}): ${redactSecrets((error as Error).message, d.token)}` };
   }
 }
 
-async function authed<T>(method: "GET" | "POST", path: string, body?: unknown, timeoutMs = 120_000): Promise<{ status: number; body: T }> {
+async function authed<T>(method: "GET" | "POST", path: string, body?: unknown, timeoutMs = 120_000): Promise<{ status: number; body: T; redact: (text: string) => string }> {
   const d = readDiscovery();
   if (!d) throw new Error("OmniSynth is not running (no bridge discovery file). Open the app first.");
+  const redact = (text: string) => redactSecrets(text, d.token);
   let res: Response;
   try {
     res = await fetch(`http://127.0.0.1:${d.port}${path}`, {
       method,
       headers: { Authorization: `Bearer ${d.token}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
       body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
-    throw new Error(`OmniSynth bridge on port ${d.port} did not answer (${(error as Error).message}); the app may have quit.`);
+    throw new Error(`OmniSynth bridge on port ${d.port} did not answer (${redact((error as Error).message)}); the app may have quit.`);
   }
   const text = await res.text();
   let parsed: unknown = text;
@@ -86,24 +100,25 @@ async function authed<T>(method: "GET" | "POST", path: string, body?: unknown, t
   } catch {
     /* non-JSON */
   }
-  return { status: res.status, body: parsed as T };
+  return { status: res.status, body: parsed as T, redact };
 }
 
 export async function bridgeTools(): Promise<Array<{ name: string; description: string; parameters?: unknown }>> {
   const r = await authed<Array<{ name: string; description: string; parameters?: unknown }> | { tools?: Array<{ name: string; description: string }> }>("GET", "/tools");
-  if (r.status !== 200) throw new Error(`GET /tools: HTTP ${r.status} ${JSON.stringify(r.body).slice(0, 300)}`);
+  if (r.status !== 200) throw new Error(`GET /tools: HTTP ${r.status} ${r.redact(JSON.stringify(r.body).slice(0, 4096)).slice(0, 300)}`);
   return Array.isArray(r.body) ? r.body : (r.body.tools ?? []);
 }
 
 export async function bridgeCall(tool: string, args: Record<string, unknown>): Promise<{ ok: boolean; result?: unknown; error?: string }> {
   const r = await authed<{ ok: boolean; result?: unknown; error?: string }>("POST", `/tools/${encodeURIComponent(tool)}`, args);
-  if (typeof r.body !== "object" || r.body === null) return { ok: false, error: `HTTP ${r.status}: ${String(r.body).slice(0, 300)}` };
+  if (typeof r.body !== "object" || r.body === null) return { ok: false, error: `HTTP ${r.status}: ${r.redact(String(r.body).slice(0, 4096)).slice(0, 300)}` };
+  if (typeof r.body.error === "string") return { ...r.body, error: r.redact(r.body.error) };
   return r.body;
 }
 
 export async function bridgeState(): Promise<unknown> {
   const r = await authed("GET", "/state");
-  if (r.status !== 200) throw new Error(`GET /state: HTTP ${r.status} ${JSON.stringify(r.body).slice(0, 300)}`);
+  if (r.status !== 200) throw new Error(`GET /state: HTTP ${r.status} ${r.redact(JSON.stringify(r.body).slice(0, 4096)).slice(0, 300)}`);
   return r.body;
 }
 
@@ -114,5 +129,7 @@ export async function bridgeGenerate(prompt: string, opts: { attachments?: strin
     { prompt, attachments: (opts.attachments ?? []).map((path) => ({ path })), mode: opts.mode ?? "new", source: "omnisynth-cli", wait: opts.wait !== false },
     16 * 60_000,
   );
-  return typeof r.body === "object" && r.body ? r.body : { ok: false, error: `HTTP ${r.status}` };
+  if (typeof r.body !== "object" || !r.body) return { ok: false, error: `HTTP ${r.status}: ${r.redact(String(r.body ?? "").slice(0, 4096)).slice(0, 300)}` };
+  if (typeof r.body.error === "string") return { ...r.body, error: r.redact(r.body.error) };
+  return r.body;
 }

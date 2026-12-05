@@ -77,3 +77,43 @@ test("an existing OmniSynth endpoint is reused only when it serves the requested
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("an endpoint whose list entry omits its privacy flags is reused only if this CLI provisioned it", async () => {
+  const env = { ...process.env };
+  const realFetch = globalThis.fetch;
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-cred-"));
+  let created = 0;
+  let minted = 0;
+  const endpoints: Array<Record<string, unknown>> = [{ id: "stranger", slug: "omnisynth-zzzz", name: "OmniSynth", model: "wanted/model" }];
+  try {
+    delete process.env.OMNISYNTH_DITTO_KEY;
+    process.env.DITTO_API_KEY = ACCOUNT_KEY;
+    process.env.XDG_CONFIG_HOME = dir;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+      if (url.endsWith("/api/v5/inference/endpoints") && !body) return Response.json({ endpoints });
+      if (url.endsWith("/api/v5/inference/endpoints") && body) {
+        created++;
+        // The list will report it without modelMode / recordEnabled.
+        endpoints.push({ id: "mine", slug: body.slug, name: "OmniSynth", model: body.model });
+        return Response.json({ id: "mine", slug: body.slug, name: "OmniSynth", model: body.model });
+      }
+      if (url.includes("/endpoints/mine/keys")) {
+        minted++;
+        return Response.json({ key: "ek_mine", id: "k1" });
+      }
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+    const first = await resolveRouterCredential(() => {}, "wanted/model");
+    assert.equal(first.apiKey, "ek_mine", "an unknown endpoint without privacy flags is not assumed private");
+    const second = await resolveRouterCredential(() => {}, "wanted/model");
+    assert.equal(second.apiKey, "ek_mine");
+    assert.equal(created, 1, "the CLI's own endpoint is reused, not re-provisioned");
+    assert.equal(minted, 1, "its cached key is reused, not re-minted");
+  } finally {
+    globalThis.fetch = realFetch;
+    process.env = env;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

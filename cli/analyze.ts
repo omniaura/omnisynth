@@ -33,7 +33,7 @@ export interface AnalyzeReport {
   /** Fraction of samples at or above -0.1 dBFS. */
   clippedFraction: number;
   silent: boolean;
-  /** null: the clip is too short to estimate (< 4 s). */
+  /** null: no estimate (clip shorter than 4 s, or no detectable onsets, e.g. silence). */
   bpm: number | null;
   bpmConfidence: number;
   /** Second-best tempo (often the half/double or the 3/2 swing alias); null with bpm. */
@@ -168,7 +168,11 @@ export function readWavHeader(file: string): WavHeader | null {
       } else if (id === "data") {
         if (!fmt || !fmt.channels || !fmt.bitDepth) return null;
         const available = statSync(file).size - body;
-        const dataBytes = Math.min(size === 0xffffffff ? (rf64Data ?? available) : size, available);
+        // A zero size is a streamed (unpatched) header only when audio follows; a genuinely
+        // empty data chunk is followed by further RIFF chunks (LIST, cue …) or nothing.
+        const nextIsChunk = size === 0 && body + 8 <= n && /^[A-Za-z0-9 _-]{4}$/.test(tag(body)) && body + 8 + view.getUint32(body + 4, true) <= statSync(file).size;
+        const streamed = size === 0xffffffff || (size === 0 && available > 0 && !nextIsChunk);
+        const dataBytes = Math.min(streamed ? (rf64Data ?? available) : size, available);
         return { ...fmt, frames: Math.floor(dataBytes / ((fmt.bitDepth / 8) * fmt.channels)) };
       }
       offset = body + size + (size % 2);
@@ -228,7 +232,8 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
     const capFrames = Math.floor(limitSeconds * header.sampleRate);
     if (decodedBytes <= maxDecodedBytes()) {
       const raw = readFileSync(file);
-      const wav = decodeWav(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+      // Patch a streamed (unknown-size) header the same way the ffmpeg path does.
+      const wav = decodeWav(fixStreamedWav(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)));
       const frames = wav.channels[0]?.length ?? 0;
       if (mode === "analyze" && frames > capFrames) {
         return { ...wav, channels: wav.channels.map((c) => c.subarray(0, capFrames)), via: "wav", analyzedSeconds: round(capFrames / wav.sampleRate, 3), truncated: true };
@@ -281,7 +286,10 @@ function fixStreamedWav(bytes: Uint8Array): Uint8Array {
       const actual = bytes.length - offset - 8;
       // Keep the RF64 sentinel (the real size is in ds64); otherwise patch an unknown size.
       if (rf64 && size === 0xffffffff) break;
-      if (size === 0xffffffff || size === 0 || size > actual) view.setUint32(offset + 4, Math.min(actual, 0xfffffffe), true);
+      // A zero size followed by another RIFF chunk is a genuinely empty data chunk, not a streamed one.
+      const body = offset + 8;
+      const nextIsChunk = size === 0 && body + 8 <= bytes.length && /^[A-Za-z0-9 _-]{4}$/.test(String.fromCharCode(bytes[body], bytes[body + 1], bytes[body + 2], bytes[body + 3])) && body + 8 + view.getUint32(body + 4, true) <= bytes.length;
+      if (size === 0xffffffff || (size === 0 && !nextIsChunk) || size > actual) view.setUint32(offset + 4, Math.min(actual, 0xfffffffe), true);
       break;
     }
     offset += 8 + size + (size % 2);
@@ -300,7 +308,7 @@ export function formatAnalyze(r: AnalyzeReport): string {
     `${r.file}`,
     `  duration     ${r.durationSec}s @ ${r.sampleRate} Hz, ${r.channels} ch, ${r.bitDepth}-bit${r.truncated ? ` (input is longer; analyzed the first ${r.analyzedSeconds}s)` : ""}${r.decodedVia === "ffmpeg" ? " via ffmpeg" : ""}`,
     `  loudness     ${r.lufs} LUFS integrated, RMS ${r.rmsDb} dBFS, peak ${r.peakDb} dBFS${r.clippedFraction > 0 ? `, clipped ${(r.clippedFraction * 100).toFixed(3)}%` : ""}`,
-    r.bpm === null ? `  tempo        unavailable (clip shorter than 4 s)` : `  tempo        ≈${r.bpm} BPM (confidence ${r.bpmConfidence}${r.bpmConfidence < 0.15 ? ", low: treat as a guess" : ""}; alternative ${r.bpmAlternative})`,
+    r.bpm === null ? `  tempo        unavailable (${r.durationSec < 4 ? "clip shorter than 4 s" : "no steady onsets to measure"})` : `  tempo        ≈${r.bpm} BPM (confidence ${r.bpmConfidence}${r.bpmConfidence < 0.15 ? ", low: treat as a guess" : ""}; alternative ${r.bpmAlternative})`,
     r.key === null ? `  key          unavailable (clip shorter than 1 s)` : `  key          ≈${r.key} (confidence ${r.keyConfidence}${r.keyConfidence < 0.15 ? ", low" : ""}; also ${r.keyAlternatives.join(", ")})`,
     `  timbre       brightness ${r.brightnessHz} Hz, bass share ${Math.round(r.bassRatio * 100)}%`,
     `  silence      ${r.silent ? "SILENT" : `lead ${r.leadingSilenceSec}s, tail ${r.trailingSilenceSec}s`}`,

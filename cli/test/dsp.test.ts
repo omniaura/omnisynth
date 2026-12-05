@@ -106,3 +106,12 @@ test("loudness weights multichannel layouts per BS.1770 (LFE excluded, surrounds
   assert.ok(Math.abs(quadSurroundOnly - front - 10 * Math.log10(1.41)) < 0.01, `${quadSurroundOnly} vs ${front}`);
   assert.deepEqual(loudnessWeights(2), [1, 1]);
 });
+
+test("normalize reports silent input explicitly so callers can refuse it", () => {
+  const silent = [new Float32Array(48000), new Float32Array(48000)];
+  const r = normalizeLoudness(silent, 48000, -14);
+  assert.equal(r.silent, true);
+  assert.equal(r.gainDb, 0);
+  const tone = [Float32Array.from({ length: 48000 }, (_, i) => 0.1 * Math.sin((2 * Math.PI * 440 * i) / 48000))];
+  assert.equal(normalizeLoudness(tone, 48000, -14).silent, false);
+});

@@ -21,7 +21,7 @@ const MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29,
 const MINOR = [6.33, 2.68, 3.52, 5.38, 2.6, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
 
 export interface TempoEstimate {
-  /** null when the clip is too short (< 4 s) to estimate. */
+  /** null when no estimate is possible: clip shorter than 4 s, or no detectable onsets. */
   bpm: number | null;
   confidence: number;
   /** Next best tempo that is not within 4% of the winner (null when unavailable). */
@@ -70,18 +70,57 @@ function fft(re: Float64Array, im: Float64Array): void {
   }
 }
 
-/** Mono mix decimated by an integer factor toward ~22 kHz (simple averaging is fine for these features). */
-function monoDown(channels: Float32Array[], sampleRate: number): { x: Float32Array; sr: number } {
+/**
+ * Mono mix decimated by an integer factor toward ~22 kHz, over frames [start, end).
+ * Plain block averaging is enough for key chroma; `antialias` low-passes with a
+ * windowed-sinc FIR first, so cymbal and hi-hat energy above the new Nyquist does
+ * not fold into the onset band the tempo estimate listens to.
+ */
+function monoDown(channels: Float32Array[], sampleRate: number, opts: { start?: number; end?: number; antialias?: boolean } = {}): { x: Float32Array; sr: number } {
   const factor = Math.max(1, Math.round(sampleRate / 22050));
-  const n = Math.floor((channels[0]?.length ?? 0) / factor);
+  const total = channels[0]?.length ?? 0;
+  const start = Math.max(0, Math.min(total, opts.start ?? 0));
+  const end = Math.max(start, Math.min(total, opts.end ?? total));
+  const n = Math.floor((end - start) / factor);
   const x = new Float32Array(n);
-  for (let i = 0; i < n; i++) {
+  const mono = (j: number) => {
+    if (j < 0 || j >= total) return 0;
     let acc = 0;
-    for (const c of channels) for (let k = 0; k < factor; k++) acc += c[i * factor + k];
-    x[i] = acc / (factor * channels.length);
+    for (const c of channels) acc += c[j];
+    return acc / channels.length;
+  };
+  if (!opts.antialias || factor === 1) {
+    for (let i = 0; i < n; i++) {
+      let acc = 0;
+      for (let k = 0; k < factor; k++) acc += mono(start + i * factor + k);
+      x[i] = acc / factor;
+    }
+    return { x, sr: sampleRate / factor };
+  }
+  const taps = 8 * factor * 2 + 1;
+  const half = (taps - 1) / 2;
+  const cutoff = 0.45 / factor; // cycles per input sample, just under the new Nyquist
+  const h = new Float64Array(taps);
+  let sum = 0;
+  for (let k = 0; k < taps; k++) {
+    const m = k - half;
+    const sinc = m === 0 ? 2 * cutoff : Math.sin(2 * Math.PI * cutoff * m) / (Math.PI * m);
+    const blackman = 0.42 - 0.5 * Math.cos((2 * Math.PI * k) / (taps - 1)) + 0.08 * Math.cos((4 * Math.PI * k) / (taps - 1));
+    h[k] = sinc * blackman;
+    sum += h[k];
+  }
+  for (let k = 0; k < taps; k++) h[k] /= sum;
+  for (let i = 0; i < n; i++) {
+    const centre = start + i * factor;
+    let acc = 0;
+    for (let k = 0; k < taps; k++) acc += h[k] * mono(centre + k - half);
+    x[i] = acc;
   }
   return { x, sr: sampleRate / factor };
 }
+
+/** Tempo is stable across a track: estimate it from at most this many seconds around the middle. */
+const TEMPO_WINDOW_SECONDS = 120;
 
 interface Spectra {
   frames: Float64Array[];
@@ -112,7 +151,10 @@ function stft(x: Float32Array, sr: number, size: number, hop: number, maxFrames 
 }
 
 export function estimateTempo(channels: Float32Array[], sampleRate: number): TempoEstimate {
-  const { x, sr } = monoDown(channels, sampleRate);
+  const total = channels[0]?.length ?? 0;
+  const span = Math.min(total, Math.round(TEMPO_WINDOW_SECONDS * sampleRate));
+  const start = Math.floor((total - span) / 2);
+  const { x, sr } = monoDown(channels, sampleRate, { start, end: start + span, antialias: true });
   if (x.length < sr * 4) return { bpm: null, confidence: 0, alternative: null };
   const size = 1024;
   const hop = 256;
@@ -193,6 +235,7 @@ export function estimateTempo(channels: Float32Array[], sampleRate: number): Tem
     }
     return bpm;
   };
+  if (best.score <= 0) return { bpm: null, confidence: 0, alternative: null };
   return { bpm: Math.round(refine(best.bpm) * 10) / 10, confidence: Math.round(confidence * 100) / 100, alternative: Math.round(alt.bpm) };
 }
 

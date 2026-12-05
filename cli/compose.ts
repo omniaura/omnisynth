@@ -299,7 +299,10 @@ function summarizeCheck(c: CheckReport | Record<string, unknown>): Record<string
   return { ok: r.ok, cps: r.cps, bpmIn44: r.bpm4, secondsPerCycle: r.secondsPerCycle, eventsPerCycle: r.eventsPerCycle, silentCycles: r.silentCycles, sounds: r.sounds, orbits: r.orbits, warnings: r.warnings };
 }
 
-async function checkSongJson(json: string, host: RenderHost, seed: number): Promise<Record<string, unknown> & { ok: boolean; errors: string[] }> {
+/** Upper bound on the engine render that checks a composed Tone song (the song itself may be longer). */
+export const CHECK_RENDER_SECONDS = 180;
+
+export async function checkSongJson(json: string, host: RenderHost, seed: number): Promise<Record<string, unknown> & { ok: boolean; errors: string[] }> {
   let song: SongFile;
   try {
     song = JSON.parse(json) as SongFile;
@@ -311,10 +314,15 @@ async function checkSongJson(json: string, host: RenderHost, seed: number): Prom
   if (!v.ok) return { ...v, ok: false };
   const file = join(tmpdir(), `omnisynth-check-${process.pid}-${Date.now()}.wav`);
   try {
-    const r = await renderInput({ kind: "tone", song, source: "check" }, { out: file, seconds: songLength(song).seconds, seed, host });
+    const length = songLength(song);
+    // validateSong already checked every section statically. The engine check renders at
+    // most CHECK_RENDER_SECONDS, so long songs are accepted and huge arrangements stay cheap.
+    const checkedSeconds = Math.min(length.seconds, CHECK_RENDER_SECONDS);
+    const r = await renderInput({ kind: "tone", song, source: "check" }, { out: file, seconds: checkedSeconds, seed, host });
     if (!r.ok) return { ...v, ok: false, errors: [`engine: ${r.error}`] };
     const engineErrors = (r.logs ?? []).filter((l) => /error|unknown/i.test(l));
-    return { ...v, ok: true, errors: [], engineWarnings: engineErrors.slice(0, 8), timeline: songLength(song).sections };
+    const partial = checkedSeconds < length.seconds ? [`engine check rendered the first ${checkedSeconds} s of ${Math.round(length.seconds)} s; later sections were validated without rendering`] : [];
+    return { ...v, ok: true, errors: [], engineWarnings: [...engineErrors.slice(0, 8), ...partial], checkedSeconds, timeline: length.sections };
   } finally {
     rmSync(file, { force: true });
   }

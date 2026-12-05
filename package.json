@@ -24,7 +24,7 @@
     "build:cli": "node scripts/build-cli.mjs",
     "dist:cli": "node scripts/build-cli.mjs --tarball",
     "test:cli": "node --test cli/test/*.test.ts",
-    "test:engine": "bun test src/engine",
+    "test:engine": "bun test src/engine src/library",
     "test:cli:smoke": "node --test cli/test/smoke/*.test.ts"
   },
   "license": "AGPL-3.0-only",

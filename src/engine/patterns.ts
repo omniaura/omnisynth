@@ -102,8 +102,7 @@ export class MarkovChain {
       }
       const next = { ...weightedPick(options, temperature) };
       out.push(next);
-      context = [...context.slice(1), next];
-      if (context.length < this.order) context = [...seed.slice(-(this.order - context.length)), ...context];
+        context = [...context, next].slice(-this.order);
     }
     return out;
   }

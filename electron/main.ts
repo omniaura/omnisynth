@@ -270,7 +270,16 @@ function registerIpc(): void {
     const now = Date.now();
     const allowed = paths.filter((p): p is string => typeof p === "string" && (dropped.get(p) ?? 0) >= now);
     for (const p of allowed) dropped.delete(p);
-    return allowed.map(readAttachment).filter((a): a is Attachment => a !== null);
+    // One oversized or unreadable file is skipped; the rest of the drop still attaches.
+    return allowed
+      .map((p) => {
+        try {
+          return readAttachment(p);
+        } catch {
+          return null;
+        }
+      })
+      .filter((a): a is Attachment => a !== null);
   });
   ipcMain.handle(IPC.filesSaveJson, async (_e, suggestedName: string, json: string) => {
     const result = await dialog.showSaveDialog(win!, { defaultPath: suggestedName, filters: [{ name: "OmniSynth song", extensions: ["omnisynth.json", "json"] }] });

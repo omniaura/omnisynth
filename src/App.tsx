@@ -32,7 +32,7 @@ export default function App() {
   function onKeyDown(e: KeyboardEvent): void {
     const target = e.target as HTMLElement;
     const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable;
-    if (typing || (store.settingsOpen() && (e.key === " " || e.key === "f" || e.key === "F"))) return;
+    if ((typing && e.key !== "Escape") || (store.settingsOpen() && (e.key === " " || e.key === "f" || e.key === "F"))) return;
     if (e.key === " ") {
       // Space on a focused control activates it (keyboard access); elsewhere it toggles the transport.
       if (target.closest("button, a[href], summary, [role='button'], [role='checkbox'], [role='switch'], [role='tab'], [role='menuitem'], [role='option']")) return;
@@ -69,7 +69,7 @@ export default function App() {
     document.addEventListener("pointermove", onPointerMove);
     void refreshProviders().catch((error) => store.showToast(error instanceof Error ? error.message : String(error)));
     // Resume the audio context on first interaction so Play is instant.
-    const resume = () => void engine.init();
+    const resume = () => void engine.init().catch((error) => store.showToast(error instanceof Error ? error.message : String(error)));
     window.addEventListener("pointerdown", resume, { once: true });
     onCleanup(() => window.removeEventListener("pointerdown", resume));
     // Debug/QA handle; keep it out of production builds.

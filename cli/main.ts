@@ -334,7 +334,7 @@ async function run(argv: string[]): Promise<number> {
       const audio = decodeAudioFile(file, { mode: "normalize" });
       applyFades(audio.channels, audio.sampleRate, num(flags, "fade-in") ?? 0, num(flags, "fade-out") ?? 0);
       const report = normalizeLoudness(audio.channels, audio.sampleRate, target, num(flags, "ceiling") ?? -1);
-      if (!Number.isFinite(report.inputLufs)) throw new Fail(`${basename(file)} is silent; nothing to normalize`, report);
+      if (report.silent) throw new Fail(`${basename(file)} is silent; nothing to normalize`, report);
       writeFileSync(resolve(outPath), encodeWav(audio.channels, audio.sampleRate, bitDepth as BitDepth));
       const payload = { ok: true, input: file, out: resolve(outPath), decodedVia: audio.via, sampleRate: audio.sampleRate, ...report, lufs: round(integratedLoudness(audio.channels, audio.sampleRate)), peakDb: round(toDb(samplePeak(audio.channels))) };
       out(json, payload, () => `wrote ${payload.out}: ${report.inputLufs} → ${payload.lufs} LUFS (gain ${report.gainDb} dB, limiter ${report.limiterReductionDb} dB, peak ${payload.peakDb} dBFS)`);

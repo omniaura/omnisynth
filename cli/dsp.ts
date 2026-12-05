@@ -208,6 +208,8 @@ export function limit(channels: Float32Array[], sampleRate: number, ceilingDb = 
 
 export interface NormalizeReport {
   mode: "lufs";
+  /** The input had no measurable loudness; nothing was changed. */
+  silent: boolean;
   targetLufs: number;
   inputLufs: number;
   gainDb: number;
@@ -226,7 +228,7 @@ export function normalizeLoudness(channels: Float32Array[], sampleRate: number, 
   if (!Number.isFinite(inputLufs)) {
     // Silence: finite -180 dB floors so JSON reports keep numbers (not null), like the render report.
     const floor = (db: number) => round(Math.max(-180, db));
-    return { mode: "lufs", targetLufs, inputLufs: floor(inputLufs), gainDb: 0, limiterReductionDb: 0, outputLufs: floor(inputLufs), outputPeakDb: floor(toDb(samplePeak(channels))) };
+    return { mode: "lufs", silent: true, targetLufs, inputLufs: floor(inputLufs), gainDb: 0, limiterReductionDb: 0, outputLufs: floor(inputLufs), outputPeakDb: floor(toDb(samplePeak(channels))) };
   }
   // Gain, limit, re-measure: limiting lowers loudness, so take a fixed number of passes toward
   // the target. Measurements are rounded to 0.01 LU and the pass count is fixed so that
@@ -246,6 +248,7 @@ export function normalizeLoudness(channels: Float32Array[], sampleRate: number, 
   }
   return {
     mode: "lufs",
+    silent: false,
     targetLufs,
     inputLufs: round(inputLufs),
     gainDb: round(gainDb),

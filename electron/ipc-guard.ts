@@ -148,7 +148,7 @@ export function parseCodexConfig(text: string): { baseUrl?: string; envKey?: str
     if (anyAssign && !current.has(anyAssign[1])) {
       const closedMultiline = /^\s*[A-Za-z0-9_-]+\s*=\s*(?:"""([^"\\\r\n]*)"""|'''([^'\r\n]*)''')\s*(?:#.*)?$/.exec(line);
       if (closedMultiline) {
-current.set(anyAssign[1], closedMultiline[1] ?? closedMultiline[2] ?? "");
+        current.set(anyAssign[1], closedMultiline[1] ?? closedMultiline[2] ?? "");
         continue;
       } else {
         current.set(anyAssign[1], null);
@@ -188,13 +188,14 @@ current.set(anyAssign[1], closedMultiline[1] ?? closedMultiline[2] ?? "");
 }
 
 /**
- * Build a portable POSIX shell command that emits marker-framed, NUL-separated `KEY=VALUE`
- * entries via `command awk` (works on macOS BSD awk and Linux gawk/mawk without `env -0`,
- * and bypasses interactive shell functions that might shadow `awk` or `printf`).
+ * Build a portable shell command that emits marker-framed, NUL-separated `KEY=VALUE`
+ * entries via `/usr/bin/env awk` (works on macOS BSD awk and Linux gawk/mawk without `env -0`,
+ * works in both POSIX and csh-family shells without the `command` builtin, and bypasses
+ * interactive shell functions that might shadow `awk`, `printf`, or `env`).
  */
 export function buildLoginEnvCommand(marker: string): string {
   if (!/^[A-Za-z0-9_]+$/.test(marker)) throw new Error("invalid login-env framing marker");
-  return `command awk -v m='${marker}' 'BEGIN{printf "%s%c",m,0; for(k in ENVIRON) printf "%s=%s%c",k,ENVIRON[k],0; printf "%s%c",m,0}'`;
+  return `/usr/bin/env awk -v m='${marker}' 'BEGIN{printf "%s%c",m,0; for(k in ENVIRON) printf "%s=%s%c",k,ENVIRON[k],0; printf "%s%c",m,0}'`;
 }
 
 /**

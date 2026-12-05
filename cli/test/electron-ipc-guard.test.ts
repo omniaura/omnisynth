@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -151,10 +151,11 @@ test("parseCodexConfig ignores multiline string payloads, isolates array tables,
     assert.equal(parsed.baseUrl, undefined, `should reject ${badUrl}`);
   }
 
-  // Same-line triple-quoted TOML strings are parsed cleanly for both basic and literal forms.
+  // Same-line triple-quoted TOML strings (including embedded `#`) are parsed cleanly without hiding later keys.
   const sameLineTriple = [
     'model_provider = """gw"""',
     "[model_providers.gw]",
+    'description = """text#payload"""',
     'base_url = \'\'\'https://gw.example.com/v1/\'\'\' # inline comment',
     'env_key = """MY_GW_KEY"""',
   ].join("\n");
@@ -219,11 +220,11 @@ test("parseEnvNullSeparated and buildLoginEnvCommand capture shell env portably,
   assert.equal(parseEnvNullSeparated(`${marker}\0A=1\0${marker}\0B=2\0${marker}\0`, marker), null);
   assert.throws(() => buildLoginEnvCommand("bad'marker"));
 
-  // End-to-end portable command check on POSIX shells, including shadowed printf/awk functions and banners.
+  // End-to-end portable command check across POSIX and csh shells, including shadowed printf/awk/env functions and banners.
   if (process.platform === "darwin" || process.platform === "linux") {
     const liveMarker = "__OMNISYNTH_LIVE_TEST__";
     const cmd = buildLoginEnvCommand(liveMarker);
-    const wrapped = `printf() { return 0; }; awk() { return 0; }; echo "BANNER=evil"; ${cmd}; echo "EXIT=1"`;
+    const wrapped = `printf() { return 0; }; awk() { return 0; }; env() { return 0; }; echo "BANNER=evil"; ${cmd}; echo "EXIT=1"`;
     const out = execFileSync("/bin/sh", ["-c", wrapped], {
       encoding: "utf-8",
       env: { ...process.env, MULTILINE_VAR: "line1\nFORGED_API_KEY=bad", FMT_VAR: "%s%d" },
@@ -235,6 +236,17 @@ test("parseEnvNullSeparated and buildLoginEnvCommand capture shell env portably,
     assert.equal(Object.hasOwn(live, "FORGED_API_KEY"), false);
     assert.equal(Object.hasOwn(live, "BANNER"), false);
     assert.equal(Object.hasOwn(live, "EXIT"), false);
+
+    if (existsSync("/bin/tcsh")) {
+      const tcshOut = execFileSync("/bin/tcsh", ["-c", cmd], {
+        encoding: "utf-8",
+        env: { ...process.env, MULTILINE_VAR: "line1\nFORGED_API_KEY=bad" },
+      });
+      const tcshLive = parseEnvNullSeparated(tcshOut, liveMarker);
+      assert.ok(tcshLive, "portable awk command must work under csh-family shells");
+      assert.equal(tcshLive.MULTILINE_VAR, "line1\nFORGED_API_KEY=bad");
+      assert.equal(Object.hasOwn(tcshLive, "FORGED_API_KEY"), false);
+    }
   }
 });
 

@@ -17,7 +17,7 @@ import { doctorReport, formatDoctor } from "./doctor.ts";
 import { compose } from "./compose.ts";
 import { saveMemory } from "./ditto.ts";
 import { checkStrudel, loadInput, renderInput, songLength, validateSong, withSongMeter, withSongTempo } from "./render.ts";
-import { BANK_PRESETS, cacheDir, resolveBanks } from "./samples.ts";
+import { BANK_PRESETS, cacheDir, renderUrlPolicy, resolveBanks } from "./samples.ts";
 import type { BitDepth } from "./wav.ts";
 import { formatMixcheck, mixcheck, parseLabels, parseRoles, stemPaths, type Target } from "./mixcheck.ts";
 import { formatPhone, PHONE_PROFILES, phoneCommand } from "./phone.ts";
@@ -621,7 +621,7 @@ async function run(argv: string[]): Promise<number> {
         out(json, payload, () => Object.entries(BANK_PRESETS).map(([k, v]) => `${k.padEnd(20)} ${v.description}\n${"".padEnd(20)} license: ${v.license}`).join("\n"));
         return 0;
       }
-      const host = await openRenderHost({ offline: bool(flags, "offline"), log });
+      const host = await openRenderHost({ offline: bool(flags, "offline"), log, allowUrl: renderUrlPolicy(banks), userSources: banks });
       try {
         const r = (await host.page.evaluate((b) => window.omnisynthRender.listSounds({ banks: b }), banks)) as {
           groups: Record<string, Array<{ name: string; variants?: number }>>;

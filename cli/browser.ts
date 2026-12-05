@@ -17,7 +17,7 @@ import { spawnSync } from "node:child_process";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Browser, BrowserServer, Page } from "playwright-core";
-import { cachedFetch, type CacheStats } from "./samples.ts";
+import { cachedFetch, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PAGE_SRC = join(ROOT, "cli", "render-page");
@@ -58,13 +58,38 @@ export function ensureRenderPage(log: (m: string) => void = () => {}): Promise<v
 
 const MIME: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".json": "application/json", ".wasm": "application/wasm" };
 
+/** Strip API keys and tokens from the environment passed to untrusted-code Chromium child processes. */
+export function sanitizedBrowserEnv(base: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (v === undefined) continue;
+    if (/(?:^|_)(?:API_?KEYS?|AUTH_?TOKENS?|ACCESS_?TOKENS?|SECRETS?|PASSWORDS?|CREDENTIALS?|PRIVATE_?KEYS?|TOKENS?|DITTO_?KEYS?|KEYS?)(?:_|$)/i.test(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+/** Build the Content-Security-Policy for the headless render page (no ws:/wss:, no frames/objects, https + explicit --samples http origins only). */
+export function renderPageCsp(allowHttpOrigins: string[] = []): string {
+  const extraHttp = allowHttpOrigins.filter((o) => /^http:\/\/[^\s;,'"<>]+$/i.test(o)).join(" ");
+  const net = ["'self'", "https:", ...(extraHttp ? [extraHttp] : []), "data:", "blob:"].join(" ");
+  return `default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; worker-src 'self' blob:; connect-src ${net}; media-src ${net}; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
+}
+
 /**
  * Serve the built render page on 127.0.0.1. `headScript` is inlined as the
  * first script of index.html (hosts without an init-script API use it to seed
  * randomness before any page script runs).
  */
-export function serve(headScript?: string): Promise<{ server: Server; origin: string }> {
+export function serve(headScript?: string, opts: { allowHttpOrigins?: string[] } = {}): Promise<{ server: Server; origin: string }> {
+  let expectedHost = "";
+  const csp = renderPageCsp(opts.allowHttpOrigins);
   const server = createServer((req, res) => {
+    if (expectedHost && req.headers.host !== expectedHost) {
+      res.statusCode = 403;
+      res.end();
+      return;
+    }
     const raw = new URL(req.url ?? "/", "http://x").pathname;
     let path: string;
     try {
@@ -94,6 +119,9 @@ export function serve(headScript?: string): Promise<{ server: Server; origin: st
       return;
     }
     res.setHeader("Content-Type", MIME[extname(file)] ?? "application/octet-stream");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Security-Policy", csp);
     if (headScript && extname(file) === ".html") body = body.toString("utf8").replace(/<head>/i, () => `<head><script>${headScript}</script>`);
     res.end(body);
   });
@@ -102,7 +130,8 @@ export function serve(headScript?: string): Promise<{ server: Server; origin: st
     server.listen(0, "127.0.0.1", () => {
       const address = server.address();
       if (!address || typeof address === "string") return fail(new Error("no server address"));
-      ok({ server, origin: `http://127.0.0.1:${address.port}` });
+      expectedHost = `127.0.0.1:${address.port}`;
+      ok({ server, origin: `http://${expectedHost}` });
     });
   });
 }
@@ -156,8 +185,10 @@ export interface HostOptions {
   seed?: number;
   offline?: boolean;
   log?: (message: string) => void;
-  /** Gate for external asset URLs (see samples.ts urlPolicy): a reason blocks the request. */
+  /** Gate for external asset URLs (see samples.ts urlPolicy/renderUrlPolicy): a reason blocks the request. */
   allowUrl?: (url: string) => string | null;
+  /** Sample sources explicitly passed by the user via --samples/--bank (trusted for CSP and LAN opt-in). */
+  userSources?: string[];
 }
 
 function chromiumPath(): string | undefined {
@@ -221,7 +252,10 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
   if (!chromiumPath() && !playwrightChromium().installed && !opts.offline && process.env.OMNISYNTH_NO_BROWSER_DOWNLOAD !== "1") {
     installPlaywrightChromium();
   }
-  const { server, origin } = await serve();
+  const userSources = opts.userSources ?? [];
+  const allowUrl = opts.allowUrl ?? renderUrlPolicy(userSources);
+  const internalOrigins = userInternalOrigins(userSources);
+  const { server, origin } = await serve(undefined, { allowHttpOrigins: userHttpOrigins(userSources) });
   let browser: Browser | undefined;
   let chromiumServer: BrowserServer | undefined;
   try {
@@ -229,6 +263,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     chromiumServer = await chromium.launchServer({
       headless: true,
       executablePath: chromiumPath(),
+      env: sanitizedBrowserEnv(),
       args: ["--autoplay-policy=no-user-gesture-required", "--disable-background-timer-throttling", "--disable-renderer-backgrounding"],
     });
     browser = await chromium.connect(chromiumServer.wsEndpoint());
@@ -241,20 +276,27 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     const context = await browser.newContext();
     const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
     await context.addInitScript({ content: initScript(opts.seed ?? 0) });
+    // Defense in depth beside the render page's CSP: block WebSockets so untrusted code cannot bypass route() or --offline.
+    await context.routeWebSocket("**/*", (ws) => {
+      stats.failures.push(`${ws.url()} (blocked: WebSockets are not allowed in the render host)`);
+      log(`websocket blocked: ${ws.url()}`);
+      void ws.close({ code: 1008, reason: "WebSockets are blocked in the render host" });
+    });
     await context.route("**/*", async (route) => {
       const url = route.request().url();
       // Compare parsed origins: a prefix match would let http://127.0.0.1:PORT@other.host/ through.
       if (url.startsWith("data:") || url.startsWith("blob:") || URL.parse(url)?.origin === origin) return route.continue();
       if (!/^https?:/.test(url) || route.request().method() !== "GET") return route.abort();
-      const blocked = opts.allowUrl?.(url);
+      const blocked = allowUrl(url);
       if (blocked) {
         stats.failures.push(`${url} (blocked: ${blocked})`);
         log(`asset blocked: ${url} (${blocked})`);
         return route.abort("blockedbyclient");
       }
       try {
-        const entry = await cachedFetch(url, Boolean(opts.offline), stats);
-        await route.fulfill({ status: entry.status, contentType: entry.contentType, body: entry.body, headers: { "Access-Control-Allow-Origin": "*" } });
+        const allowInternal = internalOrigins.has(URL.parse(url)?.origin.toLowerCase() ?? "");
+        const entry = await cachedFetch(url, Boolean(opts.offline), stats, { allowInternal });
+        await route.fulfill({ status: entry.status, contentType: entry.contentType, body: entry.body, headers: { "Access-Control-Allow-Origin": origin } });
       } catch (error) {
         log(`asset unavailable: ${(error as Error).message}`);
         await route.abort("internetdisconnected");

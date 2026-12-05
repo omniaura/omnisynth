@@ -85,7 +85,7 @@ export function warmLoginEnv(): Promise<void> {
   return (warming = new Promise<void>((resolve) => {
     const shell = resolveSafeLoginShell(process.env.SHELL);
     const marker = `__OMNISYNTH_ENV_${randomBytes(8).toString("hex")}__`;
-    const cmd = buildLoginEnvCommand(marker);
+    const cmd = /\/(?:sh|bash|zsh|dash|ksh|ash)$/.test(shell) ? buildLoginEnvCommand(marker) : `printf '%s\\000' '${marker}' && env -0 && printf '%s\\000' '${marker}'`;
     execFile(shell, ["-ilc", cmd], { encoding: "utf-8", timeout: 4000, maxBuffer: 2 * 1024 * 1024 }, (error, out) => {
       if (!error && !cachedLoginEnv) {
         const parsed = parseEnvNullSeparated(out, marker);

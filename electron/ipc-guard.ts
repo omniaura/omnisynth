@@ -148,7 +148,8 @@ export function parseCodexConfig(text: string): { baseUrl?: string; envKey?: str
     if (anyAssign && !current.has(anyAssign[1])) {
       const closedMultiline = /^\s*[A-Za-z0-9_-]+\s*=\s*(?:"""([^"\\\r\n]*)"""|'''([^'\r\n]*)''')\s*(?:#.*)?$/.exec(line);
       if (closedMultiline) {
-        current.set(anyAssign[1], closedMultiline[1] ?? closedMultiline[2] ?? "");
+current.set(anyAssign[1], closedMultiline[1] ?? closedMultiline[2] ?? "");
+        continue;
       } else {
         current.set(anyAssign[1], null);
       }

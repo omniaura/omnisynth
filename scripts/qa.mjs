@@ -12,8 +12,22 @@ import { mkdirSync } from "node:fs";
 
 const args = process.argv.slice(2);
 // The first positional argument that is not the value of --port/--prompt/--files.
-const scenario = args.find((a, i) => !a.startsWith("--") && !["--port", "--prompt", "--files"].includes(args[i - 1])) ?? "smoke";
-const port = args.includes("--port") ? args[args.indexOf("--port") + 1] : process.env.OMNISYNTH_QA_PORT || "9333";
+const optionValues = new Map();
+let positionalScenario;
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg.startsWith("--")) {
+    if (!["--port", "--prompt", "--files"].includes(arg)) throw new Error(`Unknown option: ${arg}`);
+    const value = args[i + 1];
+    if (value === undefined || value.startsWith("--")) throw new Error(`${arg} requires a value`);
+    optionValues.set(arg, value);
+    i++;
+  } else if (positionalScenario === undefined) {
+    positionalScenario = arg;
+  }
+}
+const scenario = positionalScenario ?? "smoke";
+const port = optionValues.get("--port") ?? process.env.OMNISYNTH_QA_PORT ?? "9333";
 const outDir = "/tmp/omnisynth-qa";
 mkdirSync(outDir, { recursive: true });
 

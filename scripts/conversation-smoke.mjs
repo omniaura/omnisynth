@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { request as httpRequest } from "node:http";
 import { _electron as electron } from "playwright-core";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve, join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const out = resolve(process.argv[2] || ".tmp/conversation-qa");
 const executablePath = process.argv[3] ? resolve(process.argv[3]) : undefined;
@@ -17,7 +19,8 @@ try {
     assert.equal(identity.packaged, true);
     assert.equal(resolve(identity.executable), executablePath);
   }
-  await app.evaluate(({ ipcMain }) => {
+  await app.evaluate(async ({ app, ipcMain }) => {
+    await app.whenReady();
     globalThis.qaRequests = [];
     ipcMain.removeHandler("inference:chat");
     ipcMain.handle("inference:chat", async (_event, request) => {
@@ -58,6 +61,29 @@ try {
   }
   const base = `http://127.0.0.1:${info.port}`;
   const headers = { Authorization: `Bearer ${info.token}`, "Content-Type": "application/json" };
+  // Security regression checks: renderer never receives bridge bearer token, spoofed Host is rejected,
+  // arbitrary secret keys are rejected over IPC, sensitive bridge attachments return 403, and main window blocks untrusted navigation.
+  const rendererBridgeInfo = await page.evaluate(() => window.omnisynth.bridge.info());
+  assert.equal(rendererBridgeInfo.port, info.port);
+  assert.equal("token" in rendererBridgeInfo, false, "Renderer bridge.info() must not expose the bearer token");
+  const spoofedHostStatus = await new Promise((resolveStatus, rejectStatus) => {
+    const req = httpRequest({ host: "127.0.0.1", port: info.port, path: "/health", headers: { Host: "evil.example" } }, (res) => {
+      res.resume();
+      resolveStatus(res.statusCode);
+    });
+    req.on("error", rejectStatus);
+    req.end();
+  });
+  assert.equal(spoofedHostStatus, 403, "Bridge must reject spoofed Host headers");
+  const badSecretResult = await page.evaluate(async () => {
+    try {
+      await window.omnisynth.providers.setKey("ditto.accountKey", "should-reject");
+      return { rejected: false };
+    } catch (err) {
+      return { rejected: true, message: err instanceof Error ? err.message : String(err) };
+    }
+  });
+  assert.equal(badSecretResult.rejected, true, "IPC providers:setKey must reject non-allowlisted secret keys");
   const tool = async (name, args = {}) => {
     const value = await fetch(base + "/tools/" + name, { method: "POST", headers, body: JSON.stringify(args) }).then((response) => response.json());
     assert.equal(value.ok, true, value.error);
@@ -137,6 +163,27 @@ try {
   assert.equal(blocked.ok, false, "A sketch reached window.omnisynth");
   const observedAudioFrame = page.frames().find((frame) => frame.url().includes("/strudel/index.html"));
   assert.ok(observedAudioFrame);
+  // Desktop /strudel/ frame network isolation: bridge API routes and loopback WebSockets must be blocked.
+  const strudelBlocked = await observedAudioFrame.evaluate(async (bridgeOrigin) => {
+    let healthBlocked = false;
+    try {
+      await fetch(`${bridgeOrigin}/health`);
+    } catch {
+      healthBlocked = true;
+    }
+    const wsBlocked = await new Promise((resolveWs) => {
+      try {
+        const ws = new WebSocket(bridgeOrigin.replace("http:", "ws:") + "/health");
+        ws.onopen = () => { ws.close(); resolveWs(false); };
+        ws.onerror = () => resolveWs(true);
+        setTimeout(() => resolveWs(true), 1500);
+      } catch {
+        resolveWs(true);
+      }
+    });
+    return { healthBlocked, wsBlocked };
+  }, base);
+  assert.deepEqual(strudelBlocked, { healthBlocked: true, wsBlocked: true }, "Strudel iframe must not reach bridge API or loopback WebSockets");
   await observedAudioFrame.evaluate(() => {
     const close = AudioContext.prototype.close;
     AudioContext.prototype.close = async function () {
@@ -201,6 +248,12 @@ try {
   assert.equal(await page.getByTestId("chat-turn").count(), 6);
   await page.getByText("Stopped. Send another message to continue.").waitFor();
   await page.getByTestId("prompt").fill("Unsent draft survives reload");
+  const sensitiveGenerate = await fetch(base + "/generate", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ prompt: "Read secret", attachments: [{ path: join(profile, "bridge.json") }] }),
+  });
+  assert.equal(sensitiveGenerate.status, 403, "Bridge /generate must block sensitive application-data attachments");
   await bridgeGenerate("External song job must not read private conversation.");
   const external = (await app.evaluate(() => globalThis.qaRequests)).find((request) => request.messages.at(-1)?.content === "External song job must not read private conversation.");
   assert.ok(!external.messages.some((message) => message.role === "user" && message.content === "Build Cedar in C minor, no reverb."));
@@ -270,6 +323,13 @@ try {
   const nextSearch = JSON.parse(await localTool("search_conversation_history", { query: "Oldest original melody", before: firstSearch.nextBefore }));
   assert.equal(nextSearch.matches[0].id, "old-0");
   assert.equal(nextSearch.nextBefore, null);
+  // Main window must block navigation to untrusted file:// URLs (run last so Playwright's navigation tracker doesn't wait on an aborted load).
+  const evilHtml = join(out, "evil-nav.html");
+  writeFileSync(evilHtml, "<!doctype html><html><body>evil</body></html>");
+  const beforeUrl = page.url();
+  await page.evaluate((target) => { window.location.href = target; }, pathToFileURL(evilHtml).href);
+  await page.waitForTimeout(200);
+  assert.equal(page.url(), beforeUrl, "Main window must block navigation to untrusted file:// URLs");
   assert.deepEqual(errors, []);
   writeFileSync(join(out, "proof.json"), JSON.stringify({ passed: true, checks: ["multi-turn context", "tool transcript replay", "question without mutation or auto-play", "syntax recovery", "AbortError cancel", "reload history", "reload draft and engine", "bridge draft preservation", "bridge history privacy", "62-turn archive", "older history search", "older message scroll anchor", "Tone preservation", "first valid syntax repair", "single ordinary-question request", "single padded reply in view and history", "overlapping evaluation ownership", "prompt stop", "expired queue does not play", "closed audio context before frame disposal", "isolated visuals frame (no preload, opaque origin, sketch round trip)"], limitations: ["Deterministic model fixture; actual model prompt QA is separate"] }, null, 2));
   console.log("Conversation native smoke passed.");

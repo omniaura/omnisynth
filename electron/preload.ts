@@ -77,6 +77,7 @@ const bridge: OmniSynthBridge = {
   },
   bridge: {
     info: () => ipcRenderer.invoke(IPC.bridgeInfo),
+    readGenerateAttachments: (grantId) => ipcRenderer.invoke(IPC.bridgeReadAttachments, grantId),
     onCall: (handler) => {
       const listener = (_e: unknown, call: BridgeCall) => {
         handler(call)

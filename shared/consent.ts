@@ -1,0 +1,29 @@
+/** Build the user-facing confirmation message for externally triggered generations, explicitly listing all attachments. */
+export function formatGenerateConsent(
+  args: {
+    prompt: string;
+    source?: string;
+    mode?: "new" | "iterate";
+    attachmentPaths?: string[];
+    inlineAttachments?: Array<{ name: string; kind: string }>;
+  },
+  via: "bridge" | "deep link",
+  hasTracks: boolean,
+): string {
+  const source =
+    typeof args.source === "string" && args.source.trim()
+      ? `${args.source.trim().slice(0, 60)} (${via})`
+      : via === "bridge"
+        ? "Another app on this Mac (bridge)"
+        : "A link (omnisynth://)";
+  const prompt = args.prompt.trim().slice(0, 300) || "(attachments only)";
+  const files: string[] = [
+    ...(args.attachmentPaths ?? []).map((p) => `  • ${p}`),
+    ...(args.inlineAttachments ?? []).map((a) => `  • ${a.name?.trim() || "attachment"} (${a.kind?.trim() || "file"}, inline)`),
+  ];
+  const filesBlock = files.length
+    ? `\n\nFiles that will be read and sent to your AI provider (${files.length}):\n${files.slice(0, 10).join("\n")}${files.length > 10 ? `\n  … and ${files.length - 10} more` : ""}`
+    : "";
+  const replaces = args.mode === "new" && hasTracks ? "\n\nThis starts a new song and discards the current one." : "";
+  return `${source} asks OmniSynth to generate music with your AI provider. This may use credits.\n\nPrompt: "${prompt}"${filesBlock}${replaces}\n\nAllow?`;
+}

@@ -146,6 +146,9 @@ export interface BridgeInfo {
   protocol: 1;
 }
 
+/** Public subset of BridgeInfo exposed to the renderer (never includes the bearer token). */
+export type RendererBridgeInfo = Omit<BridgeInfo, "token">;
+
 /** A request from the bridge (another local app) that the renderer executes. */
 export interface BridgeCall {
   id: string;
@@ -164,6 +167,10 @@ export interface BridgeReply {
 export interface BridgeGenerateArgs {
   prompt: string;
   attachments?: Attachment[];
+  /** Absolute file paths pending user consent; read by main only after Allow via bridge:readAttachments. */
+  attachmentPaths?: string[];
+  /** One-time grant id for reading attachmentPaths after the user approves consent. */
+  attachmentGrantId?: string;
   mode?: "new" | "iterate";
   source?: string;
 }
@@ -214,7 +221,9 @@ export interface OmniSynthBridge {
     openExternal(url: string): Promise<void>;
   };
   bridge: {
-    info(): Promise<BridgeInfo | null>;
+    info(): Promise<RendererBridgeInfo | null>;
+    /** Read file attachments for an approved external generate request (one-time grant). */
+    readGenerateAttachments(grantId: string): Promise<Attachment[]>;
     /** Subscribe to calls from other local apps; the handler's result is sent back. */
     onCall(handler: (call: BridgeCall) => Promise<unknown>): () => void;
     /** omnisynth://generate deep links and other external generate requests. */
@@ -245,6 +254,7 @@ export const IPC = {
   shellOpenExternal: "shell:openExternal",
   dittoCredits: "ditto:credits",
   bridgeInfo: "bridge:info",
+  bridgeReadAttachments: "bridge:readAttachments",
   bridgeCall: "bridge:call",
   bridgeReply: "bridge:reply",
   bridgeGenerateRequest: "bridge:generateRequest",

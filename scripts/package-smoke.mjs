@@ -43,14 +43,18 @@ try {
   await page.getByTestId("play").click();
   const info = await page.evaluate(() => window.omnisynth.bridge.info());
   assert.ok(info?.port);
+  assert.equal("token" in info, false, "Renderer bridge.info() must not expose the bearer token");
   assert.equal(info.appPath, resolve(executablePath));
+  const discovery = JSON.parse(readFileSync(join(profile, "bridge.json"), "utf8"));
+  assert.equal(discovery.port, info.port);
+  assert.ok(typeof discovery.token === "string" && discovery.token.length > 16);
   const base = `http://127.0.0.1:${info.port}`;
   assert.equal((await fetch(`${base}/tools`)).status, 401);
-  assert.equal((await fetch(`${base}/tools`, { headers: { Authorization: `Bearer ${info.token}`, Origin: "https://example.invalid" } })).status, 403);
-  const state = await (await fetch(`${base}/state`, { headers: { Authorization: `Bearer ${info.token}` } })).json();
+  assert.equal((await fetch(`${base}/tools`, { headers: { Authorization: `Bearer ${discovery.token}`, Origin: "https://example.invalid" } })).status, 403);
+  const state = await (await fetch(`${base}/state`, { headers: { Authorization: `Bearer ${discovery.token}` } })).json();
   assert.ok(state.tracks.some((track) => track.id === "track-1"));
   const tool = async (name, args = {}) => {
-    const response = await fetch(`${base}/tools/${name}`, { method: "POST", headers: { Authorization: `Bearer ${info.token}`, "Content-Type": "application/json" }, body: JSON.stringify(args) });
+    const response = await fetch(`${base}/tools/${name}`, { method: "POST", headers: { Authorization: `Bearer ${discovery.token}`, "Content-Type": "application/json" }, body: JSON.stringify(args) });
     return response.json();
   };
   await page.getByTestId("music-engine").selectOption("strudel");
@@ -61,7 +65,7 @@ try {
   const audioFrame = page.frames().find((frame) => frame.url().includes("/strudel/index.html"));
   assert.ok(audioFrame, "Packaged Strudel frame did not load");
   assert.equal(await audioFrame.evaluate(() => typeof window.omnisynth), "undefined");
-  const strudelState = await (await fetch(`${base}/state`, { headers: { Authorization: `Bearer ${info.token}` } })).json();
+  const strudelState = await (await fetch(`${base}/state`, { headers: { Authorization: `Bearer ${discovery.token}` } })).json();
   assert.equal(strudelState.musicEngine, "strudel");
   assert.ok(strudelState.tracks.some((track) => track.id === "track-1"));
     assert.equal((await tool("stop")).ok, true);

@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { execFile } from "node:child_process";
 import type { ProviderId, ProviderInfo } from "../shared/ipc";
+import { isValidProviderId } from "./ipc-guard";
 import { getSecret } from "./secrets";
 import { dittoRouterBaseUrl, readDittoSession, routerKey } from "./ditto";
 
@@ -291,6 +292,7 @@ export async function detectProviders(): Promise<ProviderInfo[]> {
 }
 
 export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider> {
+  if (!isValidProviderId(id)) throw new Error(`unknown provider "${String(id)}"`);
   const providers: Record<ProviderId, () => Promise<ProviderInfo>> = {
     ditto: async () => dittoProvider(),
     openrouter: async () => openrouterProvider(),

@@ -9,9 +9,9 @@ import type { ServerResponse } from "node:http";
 // the app's preload.
 const ANCESTORS = "frame-ancestors file: http://localhost:1420 http://127.0.0.1:1420";
 const FRAMES = {
-  strudel: `default-src 'none'; script-src 'self' 'unsafe-eval'; worker-src 'self' blob:; connect-src 'self' https: data: blob:; media-src 'self' https: data: blob:; style-src 'self' 'unsafe-inline'; ${ANCESTORS}`,
+  strudel: `default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'self' 'unsafe-eval'; worker-src 'self' blob:; connect-src 'self' https: data: blob:; media-src 'self' https: data: blob:; style-src 'self' 'unsafe-inline'; ${ANCESTORS}`,
   // Visuals only draw: no network, no workers, no media beyond what WebGL needs.
-  hydra: `default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; ${ANCESTORS}`,
+  hydra: `default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; ${ANCESTORS}`,
 } as const;
 const MIME: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm" };
 

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, shell, type MenuItemConstructorOptions } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, session, shell, type MenuItemConstructorOptions } from "electron";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
@@ -12,11 +12,22 @@ import { cancelChat, chat, listModels } from "./inference";
 import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints, logout, readDittoSession, routerKey, useEndpoint } from "./ditto";
 import { deleteSecret, setSecret } from "./secrets";
 import { Bridge } from "./bridge";
+import {
+  isAllowedSecretProvider,
+  isBlockedDesktopSessionRequest,
+  isSafeExternalUrl,
+  isTrustedAppUrl,
+  isValidProviderId,
+  sanitizeSuggestedFilename,
+  validateCustomBaseUrl,
+} from "./ipc-guard";
 import { loginEnv, warmLoginEnv } from "./providers";
 import type { BridgeReply } from "../shared/ipc";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const DEV_URL = process.env.VITE_DEV_SERVER_URL;
+const APP_INDEX_PATH = join(__dirname, "../dist/index.html");
+const APP_URL_OPTS = { appIndexUrl: pathToFileURL(APP_INDEX_PATH).href, devUrl: DEV_URL };
 
 // Keep the keychain service, Chromium profile and instance lock independent of
 // Ditto and of the Electron executable used during development.
@@ -137,19 +148,23 @@ function createWindow(): void {
       ],
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
 
+  win.webContents.on("will-attach-webview", (e) => e.preventDefault());
+  win.webContents.on("will-navigate", (e, url) => {
+    if (!isTrustedAppUrl(url, APP_URL_OPTS)) e.preventDefault();
+  });
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//.test(url)) void shell.openExternal(url);
+    if (isSafeExternalUrl(url)) void shell.openExternal(url);
     return { action: "deny" };
   });
 
   if (DEV_URL) {
     void win.loadURL(DEV_URL);
   } else {
-    void win.loadFile(join(__dirname, "../dist/index.html"));
+    void win.loadFile(APP_INDEX_PATH);
   }
   win.webContents.on("did-finish-load", () => {
     while (win && pendingGenerate.length) win.webContents.send(IPC.bridgeGenerateRequest, pendingGenerate.shift());
@@ -238,25 +253,62 @@ function readAttachment(path: string): Attachment | null {
   };
 }
 
+function isMainFrameSender(e: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean {
+  if (!win || win.isDestroyed() || e.sender !== win.webContents) return false;
+  if (!e.senderFrame || e.senderFrame !== win.webContents.mainFrame) return false;
+  return isTrustedAppUrl(e.senderFrame.url, APP_URL_OPTS);
+}
+
+function assertMainFrame(e: Electron.IpcMainInvokeEvent): void {
+  if (!isMainFrameSender(e)) throw new Error("unauthorized IPC sender");
+}
+
 function registerIpc(): void {
-  ipcMain.handle(IPC.providersDetect, () => detectProviders());
-  ipcMain.handle(IPC.providersSetKey, (_e, provider: ProviderId, key: string) => {
+  ipcMain.handle(IPC.providersDetect, (e) => {
+    assertMainFrame(e);
+    return detectProviders();
+  });
+  ipcMain.handle(IPC.providersSetKey, (e, provider: ProviderId, key: string) => {
+    assertMainFrame(e);
+    if (!isAllowedSecretProvider(provider)) throw new Error(`provider "${String(provider)}" cannot store a key via IPC`);
+    if (typeof key !== "string") throw new Error("API key must be a string");
     setSecret(provider === "custom" ? "custom.key" : provider, key.trim());
   });
-  ipcMain.handle(IPC.providersClearKey, (_e, provider: ProviderId) => {
+  ipcMain.handle(IPC.providersClearKey, (e, provider: ProviderId) => {
+    assertMainFrame(e);
+    if (!isAllowedSecretProvider(provider)) throw new Error(`provider "${String(provider)}" cannot clear a key via IPC`);
     deleteSecret(provider === "custom" ? "custom.key" : provider);
   });
-  ipcMain.handle(IPC.providersSetCustom, (_e, baseUrl: string, model: string) => {
-    setSecret("custom.baseUrl", baseUrl.replace(/\/+$/, ""));
-    setSecret("custom.model", model);
+  ipcMain.handle(IPC.providersSetCustom, (e, baseUrl: string, model: string) => {
+    assertMainFrame(e);
+    const validatedUrl = validateCustomBaseUrl(baseUrl);
+    if (typeof model !== "string") throw new Error("custom model must be a string");
+    setSecret("custom.baseUrl", validatedUrl);
+    setSecret("custom.model", model.trim());
   });
 
-  ipcMain.handle(IPC.inferenceChat, (_e, req: ChatRequest) => chat(req));
-  ipcMain.handle(IPC.inferenceCancel, (_e, id: string) => cancelChat(id));
-  ipcMain.handle(IPC.inferenceModels, (_e, provider: ProviderId) => listModels(provider));
+  ipcMain.handle(IPC.inferenceChat, (e, req: ChatRequest) => {
+    assertMainFrame(e);
+    if (!req || typeof req !== "object" || !isValidProviderId(req.provider)) throw new Error("invalid inference provider");
+    return chat(req);
+  });
+  ipcMain.handle(IPC.inferenceCancel, (e, id: string) => {
+    assertMainFrame(e);
+    if (typeof id !== "string") return;
+    cancelChat(id);
+  });
+  ipcMain.handle(IPC.inferenceModels, (e, provider: ProviderId) => {
+    assertMainFrame(e);
+    if (!isValidProviderId(provider)) throw new Error("invalid inference provider");
+    return listModels(provider);
+  });
 
-  ipcMain.handle(IPC.dittoStatus, () => dittoStatus());
-  ipcMain.handle(IPC.dittoCredits, async () => {
+  ipcMain.handle(IPC.dittoStatus, (e) => {
+    assertMainFrame(e);
+    return dittoStatus();
+  });
+  ipcMain.handle(IPC.dittoCredits, async (e) => {
+    assertMainFrame(e);
     // Router keys only: an account key (above all a Ditto Desktop one) never goes to the router.
     const key = routerKey(readDittoSession(), loginEnv());
     if (!key) return null;
@@ -266,9 +318,21 @@ function registerIpc(): void {
       return null;
     }
   });
-  ipcMain.handle(IPC.bridgeInfo, () => bridge.current);
-  ipcMain.on(IPC.bridgeReply, (_e, reply: BridgeReply) => bridge.onReply(reply));
+  ipcMain.handle(IPC.bridgeInfo, (e) => {
+    assertMainFrame(e);
+    return bridge.publicInfo;
+  });
+  ipcMain.handle(IPC.bridgeReadAttachments, (e, grantId: unknown) => {
+    assertMainFrame(e);
+    if (typeof grantId !== "string" || !grantId) return [];
+    return bridge.consumeAttachmentGrant(grantId);
+  });
+  ipcMain.on(IPC.bridgeReply, (e, reply: BridgeReply) => {
+    if (!isMainFrameSender(e)) return;
+    bridge.onReply(reply);
+  });
   ipcMain.handle(IPC.dittoLogin, async (e) => {
+    assertMainFrame(e);
     try {
       await deviceLogin((code) => {
         e.sender.send(IPC.dittoLoginCode, code);
@@ -284,16 +348,32 @@ function registerIpc(): void {
       return { ok: false, error: errorMessage(err) };
     }
   });
-  ipcMain.handle(IPC.dittoLogout, () => logout());
-  ipcMain.handle(IPC.dittoListEndpoints, () => listEndpoints());
-  ipcMain.handle(IPC.dittoCreateEndpoint, (_e, model?: string) => createEndpoint(model));
-  ipcMain.handle(IPC.dittoUseEndpoint, (_e, id: string) => useEndpoint(id));
+  ipcMain.handle(IPC.dittoLogout, (e) => {
+    assertMainFrame(e);
+    return logout();
+  });
+  ipcMain.handle(IPC.dittoListEndpoints, (e) => {
+    assertMainFrame(e);
+    return listEndpoints();
+  });
+  ipcMain.handle(IPC.dittoCreateEndpoint, (e, model?: string) => {
+    assertMainFrame(e);
+    if (model !== undefined && typeof model !== "string") throw new Error("model must be a string");
+    return createEndpoint(model);
+  });
+  ipcMain.handle(IPC.dittoUseEndpoint, (e, id: string) => {
+    assertMainFrame(e);
+    if (typeof id !== "string" || !id.trim()) throw new Error("endpoint id is required");
+    return useEndpoint(id);
+  });
 
-  ipcMain.handle(IPC.filesPick, async (_e, kinds: Array<"image" | "audio" | "text">) => {
+  ipcMain.handle(IPC.filesPick, async (e, kinds: Array<"image" | "audio" | "text">) => {
+    assertMainFrame(e);
+    const list = Array.isArray(kinds) ? kinds : [];
     const filters = [];
-    if (kinds.includes("image")) filters.push({ name: "Images", extensions: [...IMAGE_EXT].map((x) => x.slice(1)) });
-    if (kinds.includes("audio")) filters.push({ name: "Audio", extensions: [...AUDIO_EXT].map((x) => x.slice(1)) });
-    if (kinds.includes("text")) filters.push({ name: "Text", extensions: [...TEXT_EXT].map((x) => x.slice(1)) });
+    if (list.includes("image")) filters.push({ name: "Images", extensions: [...IMAGE_EXT].map((x) => x.slice(1)) });
+    if (list.includes("audio")) filters.push({ name: "Audio", extensions: [...AUDIO_EXT].map((x) => x.slice(1)) });
+    if (list.includes("text")) filters.push({ name: "Text", extensions: [...TEXT_EXT].map((x) => x.slice(1)) });
     const result = await dialog.showOpenDialog(win!, { properties: ["openFile", "multiSelections"], filters });
     if (result.canceled) return [];
     return readAttachmentsReportingSkips(result.filePaths).filter((a): a is Attachment => a !== null);
@@ -302,16 +382,15 @@ function registerIpc(): void {
   // drop listener. Each grant is good for one read within a minute; anything else
   // (a path the page made up) is refused.
   const dropped = new Map<string, number>();
-  const fromMainWindow = (e: Electron.IpcMainInvokeEvent) => Boolean(win && !win.isDestroyed() && e.sender === win.webContents);
   ipcMain.handle(IPC.filesGrantDropped, (e, paths: unknown) => {
-    if (!fromMainWindow(e) || !Array.isArray(paths)) return;
+    if (!isMainFrameSender(e) || !Array.isArray(paths)) return;
     const now = Date.now();
     const expires = now + 60_000;
     for (const [path, until] of dropped) if (until < now) dropped.delete(path);
     for (const p of paths.slice(0, 64)) if (typeof p === "string" && p) dropped.set(p, expires);
   });
   ipcMain.handle(IPC.filesReadPaths, (e, paths: unknown) => {
-    if (!fromMainWindow(e) || !Array.isArray(paths)) return [];
+    if (!isMainFrameSender(e) || !Array.isArray(paths)) return [];
     const now = Date.now();
     // One entry per requested path, in order (null = not granted, skipped or unreadable), so the
     // renderer can match results to the dropped File objects by position, not by name.
@@ -321,20 +400,25 @@ function registerIpc(): void {
     let next = 0;
     return allowed.map((p) => (p ? read[next++] : null));
   });
-  ipcMain.handle(IPC.filesSaveJson, async (_e, suggestedName: string, json: string) => {
-    const result = await dialog.showSaveDialog(win!, { defaultPath: suggestedName, filters: [{ name: "OmniSynth song", extensions: ["omnisynth.json", "json"] }] });
+  ipcMain.handle(IPC.filesSaveJson, async (e, suggestedName: string, json: string) => {
+    assertMainFrame(e);
+    if (typeof json !== "string") throw new Error("song JSON must be a string");
+    const safeName = sanitizeSuggestedFilename(suggestedName);
+    const result = await dialog.showSaveDialog(win!, { defaultPath: safeName, filters: [{ name: "OmniSynth song", extensions: ["omnisynth.json", "json"] }] });
     if (result.canceled || !result.filePath) return null;
     writeFileSync(result.filePath, json);
     return result.filePath;
   });
-  ipcMain.handle(IPC.filesOpenJson, async () => {
+  ipcMain.handle(IPC.filesOpenJson, async (e) => {
+    assertMainFrame(e);
     const result = await dialog.showOpenDialog(win!, { properties: ["openFile"], filters: [{ name: "OmniSynth song", extensions: ["json"] }] });
     if (result.canceled || !result.filePaths[0]) return null;
     return readFileSync(result.filePaths[0], "utf-8");
   });
 
-  ipcMain.handle(IPC.shellOpenExternal, (_e, url: string) => {
-    if (/^https?:\/\//.test(url)) return shell.openExternal(url);
+  ipcMain.handle(IPC.shellOpenExternal, (e, url: string) => {
+    assertMainFrame(e);
+    if (isSafeExternalUrl(url)) return shell.openExternal(url);
     return Promise.resolve();
   });
 }
@@ -404,12 +488,51 @@ function installMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+app.on("web-contents-created", (_event, contents) => {
+  contents.on("will-attach-webview", (e) => e.preventDefault());
+});
+
+if (!cliMode) registerIpc();
+
 app.whenReady().then(async () => {
   if (cliMode) return;
+  // Deny browser permission prompts (microphone, USB, HID, clipboard, notifications, etc.) by default.
+  session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  session.defaultSession.setPermissionCheckHandler(() => false);
+  // Prevent untrusted code in the /strudel/ or /hydra/ iframes (and any spawned workers)
+  // from reaching internal/loopback hosts, non-GET methods, WebSockets, or the bridge API.
+  session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+    let frameUrl = "";
+    let parentFrameUrl = "";
+    try {
+      frameUrl = details.frame?.url ?? "";
+      parentFrameUrl = details.frame?.parent?.url ?? "";
+    } catch {
+      /* frame already disposed */
+    }
+    if (!frameUrl) frameUrl = details.referrer ?? "";
+    const bridgePort = bridge.current?.port;
+    const bridgeOrigin = bridgePort ? `http://127.0.0.1:${bridgePort}` : undefined;
+    if (
+      isBlockedDesktopSessionRequest({
+        url: details.url,
+        method: details.method,
+        resourceType: details.resourceType,
+        frameUrl,
+        parentFrameUrl,
+        bridgeOrigin,
+        appIndexUrl: APP_URL_OPTS.appIndexUrl,
+        devUrl: APP_URL_OPTS.devUrl,
+      })
+    ) {
+      callback({ cancel: true });
+      return;
+    }
+    callback({});
+  });
   // Read the login-shell environment off the main thread before the first IPC needs it.
   void warmLoginEnv();
   installMenu();
-  registerIpc();
   createWindow();
   try {
     const info = await bridge.start();

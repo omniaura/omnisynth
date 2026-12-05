@@ -1,10 +1,12 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { bridgeDir, discoveryPath } from "../shared/bridge-discovery";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { app, BrowserWindow } from "electron";
-import type { Attachment } from "../shared/ipc";
+import type { Attachment, RendererBridgeInfo } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
+import { isAllowedBridgeHost, resolveAllowedBridgeAttachmentPath } from "./ipc-guard";
 import { serveFrame } from "./strudel-assets";
 import { errorMessage } from "../shared/errors";
 
@@ -64,10 +66,20 @@ interface RendererReply {
 const MAX_BODY_BYTES = 72 * 1024 * 1024;
 
 
+class BridgeAttachmentBlockedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BridgeAttachmentBlockedError";
+  }
+}
+
+const ATTACHMENT_GRANT_TTL_MS = 20 * 60_000;
+
 export class Bridge {
   private server: Server | null = null;
   private info: BridgeInfo | null = null;
   private pending = new Map<string, { resolve: (r: RendererReply) => void; timer: ReturnType<typeof setTimeout> }>();
+  private attachmentGrants = new Map<string, { paths: string[]; expiresAt: number }>();
   private windowProvider: () => BrowserWindow | null;
   private readAttachments: (paths: string[]) => Attachment[];
 
@@ -78,6 +90,42 @@ export class Bridge {
 
   get current(): BridgeInfo | null {
     return this.info;
+  }
+
+  /** Public subset safe to return over IPC to the renderer (never exposes the bearer token). */
+  get publicInfo(): RendererBridgeInfo | null {
+    if (!this.info) return null;
+    const { token: _token, ...rest } = this.info;
+    return rest;
+  }
+
+  private attachmentPolicyOpts() {
+    return {
+      home: homedir(),
+      userDataDir: app.getPath("userData"),
+      bridgeDataDir: bridgeDir(),
+      xdgConfigHome: process.env.XDG_CONFIG_HOME,
+    };
+  }
+
+  /** Consume a one-time generate attachment grant and read its paths after user consent. */
+  consumeAttachmentGrant(grantId: string): Attachment[] {
+    const now = Date.now();
+    for (const [id, entry] of this.attachmentGrants) {
+      if (entry.expiresAt < now) this.attachmentGrants.delete(id);
+    }
+    const grant = this.attachmentGrants.get(grantId);
+    if (!grant) return [];
+    this.attachmentGrants.delete(grantId);
+    // Re-verify each canonical path right before reading to defeat TOCTOU symlink swaps during consent.
+    const policyOpts = this.attachmentPolicyOpts();
+    const verifiedPaths: string[] = [];
+    for (const expectedRealPath of grant.paths) {
+      const check = resolveAllowedBridgeAttachmentPath(expectedRealPath, policyOpts);
+      if (!check.ok || check.realPath !== expectedRealPath) throw new Error("An attachment changed or became unavailable after consent; please retry.");
+      verifiedPaths.push(check.realPath);
+    }
+    return verifiedPaths.length ? this.readAttachments(verifiedPaths) : [];
   }
 
   async start(): Promise<BridgeInfo> {
@@ -99,8 +147,10 @@ export class Bridge {
     this.server = server;
     this.info = { port, token, pid: process.pid, version: app.getVersion(), appPath: app.getPath("exe"), startedAt: new Date().toISOString(), protocol: 1 };
     try {
-      mkdirSync(bridgeDir(), { recursive: true });
-      writeFileSync(discoveryPath(), JSON.stringify(this.info, null, 2), { mode: 0o600 });
+      mkdirSync(bridgeDir(), { recursive: true, mode: 0o700 });
+      const path = discoveryPath();
+      writeFileSync(path, JSON.stringify(this.info, null, 2), { mode: 0o600 });
+      chmodSync(path, 0o600);
     } catch (err) {
       this.stop();
       throw err;
@@ -117,6 +167,7 @@ export class Bridge {
     this.server?.close();
     this.server = null;
     this.info = null;
+    this.attachmentGrants.clear();
     for (const [id, p] of this.pending) {
       clearTimeout(p.timer);
       p.resolve({ id, ok: false, error: "bridge is shutting down" });
@@ -156,10 +207,11 @@ export class Bridge {
       return json(res, 400, { error: "invalid_request_target" });
     }
     const frame = url.pathname.startsWith("/strudel/") ? "strudel" : url.pathname.startsWith("/hydra/") ? "hydra" : null;
+    const port = this.info?.port ?? 0;
+    if (!isAllowedBridgeHost(req.headers.host, port, { strictLoopbackIp: Boolean(frame) })) {
+      return json(res, 403, { error: "forbidden_origin" });
+    }
     if (req.method === "GET" && frame) {
-      if (req.headers.host !== `127.0.0.1:${this.info?.port}`) {
-        return json(res, 403, { error: "forbidden_origin" });
-      }
       return serveFrame(frame, url.pathname, res);
     }
     res.setHeader("Cache-Control", "no-store");
@@ -196,14 +248,40 @@ export class Bridge {
       }
       if (url.pathname === "/generate" && req.method === "POST") {
         const body = (await readJson(req)) as GenerateRequest;
-        const attachments = this.resolveAttachments(body.attachments);
-        const wait = body.wait !== false;
         const win = this.windowProvider();
         if (!win || win.isDestroyed() || win.webContents.isLoading()) return json(res, 503, { ok: false, error: "OmniSynth window is not ready" });
-        const call = this.callRenderer({ kind: "generate", args: { ...body, attachments } }, wait ? 15 * 60_000 : 5000);
-        if (!wait) return json(res, 202, { ok: true, accepted: true });
-        const r = await call;
-        return json(res, r.ok ? 200 : /not open|timed out|shutting down/.test(r.error ?? "") ? 503 : 500, { ok: r.ok, ...(typeof r.result === "object" && r.result ? (r.result as object) : {}), error: r.error });
+        const prepared = this.prepareAttachments(body.attachments);
+        const wait = body.wait !== false;
+        const call = this.callRenderer(
+          {
+            kind: "generate",
+            args: {
+              prompt: body.prompt,
+              mode: body.mode,
+              source: body.source,
+              attachments: prepared.inline,
+              attachmentPaths: prepared.paths,
+              attachmentGrantId: prepared.grantId,
+            },
+          },
+          wait ? 15 * 60_000 : 5000,
+        );
+        if (!wait) {
+          // Do not delete the grant on the 5-second wait:false ACK timeout — the renderer job
+          // is still awaiting user consent and will consume the one-time grant (or let TTL expire).
+          void call.then((r) => {
+            if (prepared.grantId && !r.error?.startsWith("timed out after")) {
+              this.attachmentGrants.delete(prepared.grantId);
+            }
+          });
+          return json(res, 202, { ok: true, accepted: true });
+        }
+        try {
+          const r = await call;
+          return json(res, r.ok ? 200 : /not open|timed out|shutting down/.test(r.error ?? "") ? 503 : 500, { ok: r.ok, ...(typeof r.result === "object" && r.result ? (r.result as object) : {}), error: r.error });
+        } finally {
+          if (prepared.grantId) this.attachmentGrants.delete(prepared.grantId);
+        }
       }
       if (url.pathname === "/mcp" && req.method === "POST") {
         let rpc: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
@@ -230,16 +308,48 @@ export class Bridge {
       }
       return json(res, 404, { error: "not_found" });
     } catch (err) {
+      if (err instanceof BridgeAttachmentBlockedError) return json(res, 403, { ok: false, error: err.message });
       if (errorMessage(err) === "body too large") return json(res, 413, { error: "body_too_large" });
       return json(res, 500, { error: errorMessage(err) });
     }
   }
 
-  private resolveAttachments(list: GenerateRequest["attachments"]): Attachment[] {
-    if (!list?.length) return [];
-    const paths = list.filter((a): a is { path: string } => "path" in a && !("data" in a)).map((a) => a.path);
-    const inline = list.filter((a): a is Attachment => "data" in a);
-    return [...this.readAttachments(paths), ...inline];
+  /**
+   * Validate file-path attachments against sensitive/credential locations and
+   * defer disk reads behind a one-time grant until the user approves consent.
+   */
+  private prepareAttachments(list: GenerateRequest["attachments"]): { inline: Attachment[]; paths: string[]; grantId?: string } {
+    if (!list?.length) return { inline: [], paths: [] };
+    const rawPaths = list.filter((a): a is { path: string } => typeof a === "object" && a !== null && "path" in a && !("data" in a)).map((a) => a.path);
+    const inline: Attachment[] = [];
+    for (const item of list) {
+      if (typeof item !== "object" || item === null || !("data" in item) || typeof item.data !== "string") continue;
+      const kind = item.kind === "image" || item.kind === "audio" || item.kind === "text" ? item.kind : "text";
+      inline.push({
+        id: typeof item.id === "string" && item.id ? item.id : randomBytes(6).toString("hex"),
+        kind,
+        name: typeof item.name === "string" && item.name.trim() ? item.name.trim().slice(0, 120) : "attachment",
+        mime: typeof item.mime === "string" && item.mime ? item.mime : "application/octet-stream",
+        data: item.data,
+        size: typeof item.size === "number" && Number.isFinite(item.size) && item.size >= 0 ? item.size : Buffer.byteLength(item.data),
+      });
+    }
+    const paths: string[] = [];
+    const policyOpts = this.attachmentPolicyOpts();
+    if (rawPaths.length > 64) throw new BridgeAttachmentBlockedError("too many file-path attachments (maximum 64)");
+    for (const p of rawPaths) {
+      const check = resolveAllowedBridgeAttachmentPath(p, policyOpts);
+      if (!check.ok) throw new BridgeAttachmentBlockedError(check.reason);
+      paths.push(check.realPath);
+    }
+    if (!paths.length) return { inline, paths: [] };
+    const now = Date.now();
+    for (const [id, entry] of this.attachmentGrants) {
+      if (entry.expiresAt < now) this.attachmentGrants.delete(id);
+    }
+    const grantId = randomBytes(16).toString("hex");
+    this.attachmentGrants.set(grantId, { paths, expiresAt: now + ATTACHMENT_GRANT_TTL_MS });
+    return { inline, paths, grantId };
   }
 
   /** Minimal MCP server: initialize, ping, tools/list, tools/call. */
@@ -282,10 +392,33 @@ export class Bridge {
         const name = String(rpc.params?.name ?? "");
         const args = (rpc.params?.arguments as Record<string, unknown>) ?? {};
         if (name === "omnisynth_generate") {
-          const attachments = this.resolveAttachments(((args.attachments as string[]) ?? []).map((p) => ({ path: p })));
-          const r = await this.callRenderer({ kind: "generate", args: { prompt: String(args.prompt ?? ""), attachments, mode: args.mode, source: "mcp" } }, 15 * 60_000);
-          const text = r.ok ? JSON.stringify(r.result) : `Error: ${r.error}`;
-          return reply({ content: [{ type: "text", text }], isError: !r.ok });
+          let prepared: ReturnType<Bridge["prepareAttachments"]>;
+          try {
+            const raw = Array.isArray(args.attachments) ? (args.attachments as string[]) : [];
+            prepared = this.prepareAttachments(raw.map((p) => ({ path: p })));
+          } catch (err) {
+            return reply({ content: [{ type: "text", text: `Error: ${errorMessage(err)}` }], isError: true });
+          }
+          try {
+            const r = await this.callRenderer(
+              {
+                kind: "generate",
+                args: {
+                  prompt: String(args.prompt ?? ""),
+                  attachments: prepared.inline,
+                  attachmentPaths: prepared.paths,
+                  attachmentGrantId: prepared.grantId,
+                  mode: args.mode,
+                  source: "mcp",
+                },
+              },
+              15 * 60_000,
+            );
+            const text = r.ok ? JSON.stringify(r.result) : `Error: ${r.error}`;
+            return reply({ content: [{ type: "text", text }], isError: !r.ok });
+          } finally {
+            if (prepared.grantId) this.attachmentGrants.delete(prepared.grantId);
+          }
         }
         const r = await this.callRenderer({ kind: "tool", name, args }, 60_000);
         const text = r.ok ? (typeof r.result === "string" ? r.result : JSON.stringify(r.result) ?? String(r.result)) : `Error: ${r.error}`;

@@ -1,5 +1,5 @@
 import { app, safeStorage } from "electron";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /**
@@ -22,8 +22,10 @@ function readRaw(): Record<string, string> | null {
 }
 
 function writeRaw(raw: Record<string, string>): void {
-  mkdirSync(app.getPath("userData"), { recursive: true });
-  writeFileSync(filePath(), JSON.stringify(raw, null, 2), { mode: 0o600 });
+  mkdirSync(app.getPath("userData"), { recursive: true, mode: 0o700 });
+  const path = filePath();
+  writeFileSync(path, JSON.stringify(raw, null, 2), { mode: 0o600 });
+  chmodSync(path, 0o600);
 }
 
 function load(): SecretMap {

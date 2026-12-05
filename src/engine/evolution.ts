@@ -309,7 +309,7 @@ export function parseRules(input: unknown): EvolveRule[] {
         const hi = parsedHi ?? (parsedLo !== undefined ? 1 : 0.9);
         return { min_density: rule.min_density === undefined && rule.max_density === undefined ? undefined : Math.min(lo, hi), max_density: rule.min_density === undefined && rule.max_density === undefined ? undefined : Math.max(lo, hi) };
       })(),
-      max_generations: typeof rule.max_generations === "number" && Number.isFinite(rule.max_generations) && rule.max_generations >= 1 ? Math.floor(rule.max_generations) : undefined,
+        max_generations: typeof rule.max_generations === "number" && Number.isFinite(rule.max_generations) && rule.max_generations >= 0 ? Math.floor(rule.max_generations) : undefined,
       fired: 0,
     };
   });

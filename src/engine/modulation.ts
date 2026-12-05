@@ -207,6 +207,7 @@ export class ModMatrix {
     if (!this.resolve(a.target)) throw new Error(`unknown parameter "${a.target}"`);
     if (!Number.isFinite(a.from) || !Number.isFinite(a.to)) throw new Error("automation from/to must be finite numbers");
     const bars = Number.isFinite(a.bars) ? Math.max(1, Math.min(256, Math.floor(a.bars))) : 4;
+    if (this.automations.size >= 128 && !this.automations.has(a.id)) throw new Error(`automation limit reached (maximum 128)`);
     this.automations.set(a.id, { ...a, bars, startedAtBar: currentBar });
   }
 

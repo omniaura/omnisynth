@@ -331,8 +331,7 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
       );
     }
     throw error;
-  }
-  }
+    }
   if (previousKeyId && previousEndpointRaw) {
     try {
       const previousEndpoint = JSON.parse(previousEndpointRaw) as DittoEndpoint;

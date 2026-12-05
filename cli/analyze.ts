@@ -168,7 +168,7 @@ export function readWavHeader(file: string): WavHeader | null {
       } else if (id === "data") {
         if (!fmt || !fmt.channels || !fmt.bitDepth) return null;
         const available = statSync(file).size - body;
-        const dataBytes = Math.min(size === 0xffffffff ? (rf64Data ?? available) : size, available);
+        const dataBytes = Math.min(size === 0 || size === 0xffffffff ? (rf64Data ?? available) : size, available);
         return { ...fmt, frames: Math.floor(dataBytes / ((fmt.bitDepth / 8) * fmt.channels)) };
       }
       offset = body + size + (size % 2);

@@ -193,6 +193,7 @@ export function estimateTempo(channels: Float32Array[], sampleRate: number): Tem
     }
     return bpm;
   };
+  if (best.score <= 0) return { bpm: null, confidence: 0, alternative: null };
   return { bpm: Math.round(refine(best.bpm) * 10) / 10, confidence: Math.round(confidence * 100) / 100, alternative: Math.round(alt.bpm) };
 }
 

@@ -61,17 +61,21 @@ async function management<T>(accountKey: string, path: string, body?: unknown): 
  * caches it (0600) under ~/.config/omnisynth/cli-endpoint.json.
  */
 async function ensureEndpointKey(accountKey: string, model: string, log: (m: string) => void): Promise<CachedEndpointKey> {
+  type Rec = { id: string; slug: string; name: string; model: string; modelMode?: string; recordEnabled?: boolean };
   const fp = fingerprint(accountKey);
+  const list = await management<{ endpoints?: Rec[] }>(accountKey, "/api/v5/inference/endpoints");
+  const endpoints = list.endpoints ?? [];
   try {
     const cached = JSON.parse(readFileSync(endpointCachePath(), "utf8")) as CachedEndpointKey;
-    if (cached.key && cached.accountFingerprint === fp && cached.model === model) return cached;
+    const cachedEndpoint = endpoints.find(
+      (e) => e.id === cached.endpointId && e.slug === cached.slug && e.slug.startsWith("omnisynth") && e.model === model && e.modelMode === "passthrough" && e.recordEnabled === false,
+    );
+    if (cached.key && cached.accountFingerprint === fp && cached.model === model && cachedEndpoint) return cached;
   } catch {
     /* none cached */
   }
-  type Rec = { id: string; slug: string; name: string; model: string };
-  const list = await management<{ endpoints?: Rec[] }>(accountKey, "/api/v5/inference/endpoints");
-  // Only an OmniSynth endpoint configured for this model: requests must not run through another model's endpoint.
-  let endpoint = (list.endpoints ?? []).find((e) => e.slug.startsWith("omnisynth") && e.model === model);
+  // Only an OmniSynth endpoint configured for this model with memory recording off: requests must not run through another model's endpoint or one that records prompts.
+  let endpoint = endpoints.find((e) => e.slug.startsWith("omnisynth") && e.model === model && e.modelMode === "passthrough" && e.recordEnabled === false);
   if (!endpoint) {
     const created = await management<Rec | { endpoint: Rec }>(accountKey, "/api/v5/inference/endpoints", {
       name: "OmniSynth",
@@ -211,7 +215,7 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
       dropCachedEndpointKey();
       if (!credentialRetried && attempt < 2) {
         credentialRetried = true;
-        cred = await resolveRouterCredential(log, body.model);
+        Object.assign(cred, await resolveRouterCredential(log, body.model));
         continue;
       }
     }

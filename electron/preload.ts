@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import { IPC, type BridgeCall, type BridgeGenerateArgs, type DittoDeviceCode, type OmniSynthBridge } from "../shared/ipc";
+import { IPC, type Attachment, type BridgeCall, type BridgeGenerateArgs, type DittoDeviceCode, type OmniSynthBridge } from "../shared/ipc";
 
 // Generate requests (deep links) can arrive after did-finish-load but before the
 // renderer subscribes; buffer them here, from preload time, until a handler exists.
@@ -62,8 +62,12 @@ const bridge: OmniSynthBridge = {
     pick: (kinds) => ipcRenderer.invoke(IPC.filesPick, kinds),
     readDropped: async (files) => {
       await pendingGrant.catch(() => {});
-      const paths = files.map((file) => webUtils.getPathForFile(file)).filter(Boolean);
-      return paths.length ? ipcRenderer.invoke(IPC.filesReadPaths, paths) : [];
+      // Results line up with `files` (null where main did not read the file).
+      const paths = files.map((file) => webUtils.getPathForFile(file));
+      const wanted = paths.filter(Boolean);
+      const read: Array<Attachment | null> = wanted.length ? await ipcRenderer.invoke(IPC.filesReadPaths, wanted) : [];
+      let next = 0;
+      return paths.map((p) => (p ? (read[next++] ?? null) : null));
     },
     saveJson: (name, json) => ipcRenderer.invoke(IPC.filesSaveJson, name, json),
     openJson: () => ipcRenderer.invoke(IPC.filesOpenJson),

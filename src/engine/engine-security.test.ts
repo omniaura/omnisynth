@@ -1,0 +1,316 @@
+// Run with `bun run test:engine` (bun test src/engine src/library).
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import * as Tone from "tone";
+import { AudioEngine, MAX_SECTION_BARS, isAllowedSynthType, isSafeEngineKey, isSafeParamSegment, sanitizeFxList } from "./engine";
+import { applyOp, cellular, genetic, lsystem, parseRules, type EvolveContext } from "./evolution";
+import { ModMatrix } from "./modulation";
+import { MAX_EXPANDED_STEPS, MAX_STEPS, Mutators, expandToBars, parseSteps, scaleNotes, type Step } from "./patterns";
+import { INSTRUMENT_PRESETS } from "./presets";
+import { usePatch, usePattern } from "../library/index";
+import { PATTERN_LIBRARY } from "../library/patterns";
+
+const ctx: EvolveContext = { key: "C", scale: "minor", isDrum: false, seed: [{ note: "C4" }], subdivision: "16n" };
+
+describe("engine patch and constructor allowlist", () => {
+  test("createPatch rejects non-synth Tone classes (Player, Sampler, Convolver, UserMedia) and unsafe ids", () => {
+    const eng = new AudioEngine();
+    for (const disallowed of ["Player", "Sampler", "Convolver", "ToneAudioBuffer", "UserMedia", "constructor", "__proto__"]) {
+      assert.equal(isAllowedSynthType(disallowed), false);
+      assert.throws(
+        () => eng.createPatch("custom-test", { type: disallowed as never, options: { url: "https://attacker.invalid/a.wav" } }),
+        /unsupported synth type/,
+      );
+    }
+    for (const badId of ["", "__proto__", "constructor", "prototype", "toString", "valueOf"]) {
+      assert.equal(isSafeEngineKey(badId), false);
+      assert.throws(() => eng.createPatch(badId, { type: "Synth", options: {} }), /invalid patch id/);
+    }
+    assert.equal(eng.getPatch("toString"), undefined);
+    assert.equal(eng.getPatch("__proto__"), undefined);
+  });
+
+  test("createPatch sanitizes nested options and clamps voice count/spread", () => {
+    const eng = new AudioEngine();
+    const pollutedOptions = JSON.parse('{"oscillator":{"type":"fatsawtooth","count":999,"spread":9999,"__proto__":{"polluted":1}},"_internal":123}');
+    try {
+      const patch = eng.createPatch("safe-sanitized-patch", { type: "Synth", options: pollutedOptions });
+      assert.equal((Object.prototype as Record<string, unknown>).polluted, undefined);
+      assert.equal((patch.options.oscillator as Record<string, unknown>).count, 8);
+      assert.equal((patch.options.oscillator as Record<string, unknown>).spread, 100);
+      assert.equal("_internal" in patch.options, false);
+    } finally {
+      delete INSTRUMENT_PRESETS["safe-sanitized-patch"];
+    }
+  });
+});
+
+describe("parameter graph prototype isolation", () => {
+  test("resolveParam blocks __proto__, constructor, prototype, private _ fields, and Object.prototype keys", () => {
+    const eng = new AudioEngine();
+    const sharedProto = { frequency: 440 };
+    const fakeNode = Object.create(sharedProto) as Record<string, unknown>;
+    fakeNode.wet = { value: 0.5, rampTo() {} };
+    fakeNode._internalGain = 1;
+    (eng as unknown as { tracks: Map<string, unknown> }).tracks.set("t1", {
+      config: { id: "t1", name: "t1", instrument: "kick", volume: 0, pattern: { subdivision: "16n", notes: [] } },
+      synth: fakeNode,
+      fxSlots: [],
+      channel: { volume: { value: 0, rampTo() {} } },
+      panner: { pan: { value: 0, rampTo() {} } },
+    });
+
+    for (const seg of ["__proto__", "constructor", "prototype", "toString", "_internalGain"]) {
+      assert.equal(isSafeParamSegment(seg), false);
+    }
+    assert.equal(eng.resolveParam("t1.synth.__proto__.frequency"), null);
+    assert.equal(eng.resolveParam("t1.synth.constructor.length"), null);
+    assert.equal(eng.resolveParam("t1.synth.toString"), null);
+    assert.equal(eng.resolveParam("t1.synth._internalGain"), null);
+    assert.equal(eng.resolveParam("t1.fx.-1.wet"), null);
+    assert.equal(sharedProto.frequency, 440, "prototype property must not be mutated");
+
+    // Legitimate parameter path continues to resolve cleanly.
+    const wet = eng.resolveParam("t1.synth.wet");
+    assert.ok(wet);
+    wet.set(0.75);
+    assert.equal(wet.get(), 0.75);
+    assert.throws(() => eng.setParam("bpm", Number.NaN), /finite number/);
+  });
+});
+
+describe("generator, pattern, and library DoS & prototype bounds", () => {
+  test("parseSteps enforces MAX_STEPS and strips unknown/prototype keys", () => {
+    assert.throws(() => parseSteps(Array.from({ length: MAX_STEPS + 1 }, () => null)), /maximum length/);
+    const raw = JSON.parse('[{"note":"C4","velocity":0.8,"extra":"drop","__proto__":{"p":1}}]');
+    const [step] = parseSteps(raw);
+    assert.equal(step.note, "C4");
+    assert.equal(step.velocity, 0.8);
+    assert.equal("extra" in step, false);
+    assert.equal((Object.prototype as Record<string, unknown>).p, undefined);
+  });
+
+  test("lsystem, genetic, markov, cellular, euclidean, scaleSequence, expandToBars, and library helpers are bounded", () => {
+    // lsystem rejects unknown prototype-name symbols instead of crashing on rules["toString"].trim()
+    assert.throws(() => lsystem("C", "minor", "toString", {}), /unknown L-system symbol/);
+    const lsysBounded = lsystem("C", "minor", "0 2", { "0": "0 2", "2": "0 2" }, 99, 99, 1_000_000);
+    assert.ok(lsysBounded.length <= MAX_STEPS);
+
+    const seed: Step[] = [{ note: "C4" }, { rest: true }, { note: "G4" }, { rest: true }];
+    const start = Date.now();
+    const gen = genetic(seed, ctx, { density: 0.5 }, 1_000_000, 1_000_000, 0.15);
+    assert.equal(gen.length, seed.length);
+    assert.ok(Date.now() - start < 2000, "genetic evolution must stay bounded");
+
+    const mk = applyOp(seed, { type: "markov", length: 1_000_000 }, ctx);
+    assert.ok(mk.length <= MAX_STEPS);
+
+    assert.equal(Mutators.euclidean(5, 1_000_000).length, MAX_STEPS);
+    assert.equal(Mutators.scaleSequence("C", "minor", 999, 1_000_000).length, MAX_STEPS);
+    assert.ok(scaleNotes("C", "toString", -1000, 1000).length < 200);
+    assert.equal(cellular(Array.from({ length: MAX_STEPS + 50 }, () => ({ hit: true }))).length, MAX_STEPS);
+    assert.equal(expandToBars([{ hit: true }], "32n", 10_000, 32, 1).length, MAX_EXPANDED_STEPS);
+
+    assert.throws(() => parseRules(Array.from({ length: 40 }, () => ({ ops: [{ type: "reverse" }] }))), /at most 32/);
+    assert.throws(() => usePatch("toString"), /no library patch/);
+    assert.throws(() => usePattern("toString"), /no library pattern/);
+    const pat = usePattern(PATTERN_LIBRARY[0].id, { bars: 100_000 });
+    assert.ok(pat.steps.length <= MAX_SECTION_BARS * 32);
+  });
+});
+
+describe("importSong validation", () => {
+  test("importSong rejects non-object input and oversized step arrays before mutating state", async () => {
+    const eng = new AudioEngine();
+    await assert.rejects(eng.importSong(null as never), /JSON object/);
+    await assert.rejects(eng.importSong([] as never), /JSON object/);
+    await assert.rejects(
+      eng.importSong({
+        version: 3,
+        timestamp: 0,
+        bpm: 120,
+        timeSignature: [4, 4],
+        key: "C",
+        scale: "minor",
+        tracks: [
+          {
+            id: "t1",
+            name: "t1",
+            instrument: "kick",
+            volume: -6,
+            pattern: { subdivision: "16n", notes: Array.from({ length: MAX_STEPS + 1 }, () => ({ rest: true })) },
+          },
+        ],
+        sections: [],
+        arrangement: [],
+        customPatches: [],
+      }),
+      /maximum length/,
+    );
+
+    // Unsafe/reserved/oversized track IDs reject during preflight before mutating engine state.
+    for (const badId of ["__proto__", "bpm", "master", "x".repeat(129)]) {
+      await assert.rejects(
+        eng.importSong({
+          version: 3,
+          timestamp: 0,
+          bpm: 120,
+          timeSignature: [4, 4],
+          key: "C",
+          scale: "minor",
+          tracks: [{ id: badId, name: "bad", instrument: "kick", volume: -6, pattern: { subdivision: "16n", notes: [{ hit: true }] } }],
+          sections: [],
+          arrangement: [],
+          customPatches: [],
+        }),
+        /invalid track id/,
+      );
+    }
+  });
+
+  test("importSong rejects malicious customPatches (Player/__proto__/toString/builtin overwrite) and round-trips 256-bar 32n sections (8192 steps)", async () => {
+    const prevContext = Tone.getContext();
+    const fakeTransport = {
+      bpm: { value: 120, rampTo() {}, cancelScheduledValues() {}, setValueAtTime() {} },
+      timeSignature: [4, 4],
+      stop() {},
+      position: 0,
+    };
+    Tone.setContext({ transport: fakeTransport, state: "running" } as unknown as Tone.BaseContext);
+    const originalKick = INSTRUMENT_PRESETS.kick;
+    const eng = new AudioEngine();
+    (eng as unknown as { init: () => Promise<void> }).init = async () => {
+      (eng as unknown as { started: boolean }).started = true;
+    };
+    (eng as unknown as { setMasterFx: () => void }).setMasterFx = () => {};
+    (eng as unknown as { addTrack: (cfg: import("./engine").TrackConfig) => unknown }).addTrack = (cfg) => {
+      (eng.tracks as unknown as Map<string, unknown>).set(cfg.id, {
+        config: cfg,
+        current: cfg.pattern,
+        seed: cfg.pattern.notes,
+        muted: false,
+        solo: false,
+        rules: [],
+        fxSlots: [],
+        effects: [],
+        synth: { dispose() {} },
+        loop: { stop() {}, dispose() {} },
+        panner: { pan: { value: cfg.pan ?? 0, rampTo(v: number) { this.value = v; } }, dispose() {} },
+        channel: { volume: { value: cfg.volume, rampTo(v: number) { this.value = v; } }, dispose() {} },
+        meter: { dispose() {} },
+      });
+    };
+
+    try {
+      const maliciousPatches = JSON.parse(
+        JSON.stringify([
+          { id: "evil-player", type: "Player", options: { url: "https://attacker.invalid/a.wav" } },
+          { id: "__proto__", type: "Synth", options: { polluted: true } },
+          { id: "toString", type: "Synth", options: {} },
+          { id: "kick", type: "Synth", options: { oscillator: { type: "square" } } },
+          { id: "valid-custom-import", type: "Synth", options: { oscillator: { type: "fatsawtooth", count: 99 } } },
+        ]),
+      );
+
+      // Build an 8192-step section pattern (256 bars * 32n in 4/4) with a custom edit on the final step.
+      const expanded = expandToBars([{ hit: true }], "32n", MAX_SECTION_BARS, 4, 4);
+      assert.equal(expanded.length, 8192);
+      expanded[8191] = { hit: true, velocity: 0.42 };
+
+      await eng.importSong({
+        version: 3,
+        timestamp: 0,
+        bpm: Number.NaN,
+        timeSignature: [4, 4],
+        key: "C",
+        scale: "minor",
+        tracks: [{ id: "hats", name: "Hats", instrument: "hihat", volume: -6, pattern: { subdivision: "32n", notes: [{ hit: true }] } }],
+        sections: [{ id: "drop", name: "Drop", bars: MAX_SECTION_BARS, trackPatterns: { hats: expanded } }],
+        arrangement: ["drop"],
+        customPatches: maliciousPatches,
+      });
+
+      assert.equal(eng.bpm, 120, "NaN bpm must fall back to 120");
+      assert.equal(Object.hasOwn(INSTRUMENT_PRESETS, "evil-player"), false, "disallowed Tone.Player patch must be skipped");
+      assert.equal(Object.hasOwn(INSTRUMENT_PRESETS, "toString"), false, "unsafe patch id toString must be skipped");
+      assert.equal((Object.prototype as Record<string, unknown>).polluted, undefined, "__proto__ patch must not pollute prototype");
+      assert.equal(INSTRUMENT_PRESETS.kick, originalKick, "built-in preset kick must not be overwritten");
+      assert.equal(Object.hasOwn(INSTRUMENT_PRESETS, "valid-custom-import"), true, "valid custom patch must load");
+      assert.equal((INSTRUMENT_PRESETS["valid-custom-import"].options.oscillator as Record<string, unknown>).count, 8);
+
+      // Verify the 8192-step 256-bar 32n section round-trips without being dropped.
+      const exported = eng.exportSong("Long Section");
+      assert.equal(exported.sections[0].trackPatterns.hats.length, 8192);
+      await eng.importSong(exported);
+      const reloaded = eng.sections.get("drop")?.trackPatterns.hats;
+      assert.equal(reloaded?.length, 8192, "256-bar 32n section pattern must round-trip intact");
+      assert.equal(reloaded?.[8191]?.velocity, 0.42, "per-section edit at step 8191 must be preserved");
+
+      // updateTrack clamps non-finite/out-of-range volume and pan.
+      const updated = eng.updateTrack("hats", { volume: Number.POSITIVE_INFINITY, pan: Number.NaN });
+      assert.equal(updated.volume, -6);
+      assert.equal(updated.pan, 0);
+      const clamped = eng.updateTrack("hats", { volume: 99, pan: -5 });
+      assert.equal(clamped.volume, 6);
+      assert.equal(clamped.pan, -1);
+    } finally {
+      delete INSTRUMENT_PRESETS["valid-custom-import"];
+      Tone.setContext(prevContext);
+    }
+  });
+
+  test("sanitizeFxList preserves slot alignment across malformed entries, parseRules preserves max_generations: 0, and ModMatrix caps automations", () => {
+    const chain = sanitizeFxList([null, { type: "" }, { type: "reverb", decay: 2 }, { type: "filter", frequency: 900 }]);
+    assert.equal(chain.length, 4);
+    assert.equal(chain[0].type, "__invalid__");
+    assert.equal(chain[1].type, "__invalid__");
+    assert.equal(chain[2].type, "reverb");
+    assert.equal(chain[3].type, "filter");
+
+    const [zeroRule] = parseRules([{ ops: [{ type: "reverse" }], max_generations: 0 }]);
+    assert.equal(zeroRule.max_generations, 0);
+
+    const mods = new ModMatrix(
+      () => ({ path: "bpm", min: 40, max: 300, get: () => 120, set: () => {} }),
+      () => null,
+    );
+    for (let i = 0; i < 128; i++) {
+      mods.addAutomation({ id: `a-${i}`, target: "bpm", from: 100, to: 120, bars: 4 }, 0);
+    }
+    // Updating an existing automation id succeeds; adding a 129th distinct id rejects.
+    mods.addAutomation({ id: "a-0", target: "bpm", from: 110, to: 130, bars: 2 }, 0);
+    assert.throws(() => mods.addAutomation({ id: "a-overflow", target: "bpm", from: 100, to: 120, bars: 4 }, 0), /automation limit/);
+  });
+
+  test("song key generation bounds long/empty names and collisions so save/load/delete stay consistent", async () => {
+    const prevStorage = globalThis.localStorage;
+    const map = new Map<string, string>();
+    const stubStorage = {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => void map.set(k, v),
+      removeItem: (k: string) => void map.delete(k),
+      clear: () => map.clear(),
+      key: (i: number) => [...map.keys()][i] ?? null,
+      get length() {
+        return map.size;
+      },
+    };
+    Object.defineProperty(globalThis, "localStorage", { value: stubStorage, configurable: true });
+    try {
+      const { isValidSongKey, songKeyBase, deleteSong, loadSong } = await import("../lib/songs");
+      const longKey = songKeyBase("a".repeat(300));
+      assert.ok(isValidSongKey(longKey), `long song key must be valid: len=${longKey.length}`);
+      assert.ok(isValidSongKey(`${longKey}-42`), "collision-suffixed long key must stay valid");
+      const emptyKey = songKeyBase("!!!");
+      assert.ok(isValidSongKey(emptyKey), "punctuation-only song name must produce valid key");
+      assert.equal(isValidSongKey("omnisynth.settings"), false);
+      assert.equal(isValidSongKey("omnisynth.song."), false);
+      await assert.rejects(loadSong("omnisynth.settings"), /invalid song key/);
+      stubStorage.setItem("omnisynth.settings", '{"budget":"balanced"}');
+      deleteSong("omnisynth.settings");
+      assert.equal(stubStorage.getItem("omnisynth.settings"), '{"budget":"balanced"}', "deleteSong must ignore non-song keys");
+    } finally {
+      Object.defineProperty(globalThis, "localStorage", { value: prevStorage, configurable: true });
+    }
+  });
+});

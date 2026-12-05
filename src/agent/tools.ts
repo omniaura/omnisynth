@@ -1,7 +1,7 @@
 import type { ChatToolDefinition } from "../../shared/ipc";
 import { AudioEngine, engine, type SongState } from "../engine/engine";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS, OSCILLATOR_TYPES, SCALE_NAMES, SYNTH_TYPES, type EffectConfig, type Patch, type SynthType } from "../engine/presets";
-import { Mutators, STEPS_PER_BAR, describeSteps, normalizeNote, parseSteps, type Subdivision } from "../engine/patterns";
+import { MAX_STEPS, Mutators, STEPS_PER_BAR, describeSteps, normalizeNote, parseSteps, type Subdivision } from "../engine/patterns";
 import { EVOLVE_OP_DOC, cellular as caStep, lsystem as lsys, parseRules } from "../engine/evolution";
 import { MOD_SOURCE_DOC, parseModSource, type Modulation } from "../engine/modulation";
 import { applyTemplate, listLibrary, usePatch, usePattern, useProgression } from "../library";
@@ -312,8 +312,11 @@ export function toolDefinitions(): ChatToolDefinition[] {
 
 function argNum(args: Record<string, unknown>, k: string): number | undefined {
   const v = args[k];
-  if (typeof v === "number") return v;
-  if (typeof v === "string" && v.trim() !== "" && !Number.isNaN(Number(v))) return Number(v);
+  if (typeof v === "number") return Number.isFinite(v) ? v : undefined;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : undefined;
+  }
   return undefined;
 }
 
@@ -321,8 +324,9 @@ function parseFx(input: unknown): EffectConfig[] {
   if (input === undefined || input === null || input === "") return [];
   const raw = typeof input === "string" ? (JSON.parse(input) as unknown) : input;
   if (!Array.isArray(raw)) throw new Error("fx must be a JSON array of effect objects");
-  const bad = raw.filter((e) => !e || typeof e !== "object" || !("type" in e));
-  if (bad.length) throw new Error(`fx entries missing "type": ${JSON.stringify(bad).slice(0, 120)}`);
+  if (raw.length > 32) throw new Error("fx chain exceeds maximum of 32 effects");
+  const bad = raw.filter((e) => !e || typeof e !== "object" || Array.isArray(e) || typeof (e as Record<string, unknown>).type !== "string");
+  if (bad.length) throw new Error(`fx entries missing string "type": ${JSON.stringify(bad).slice(0, 120)}`);
   return raw as EffectConfig[];
 }
 
@@ -418,7 +422,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       if (args.subdivision !== undefined && !isSubdivision(args.subdivision)) return `Error: subdivision must be one of ${Object.keys(STEPS_PER_BAR).join(", ")}`;
       const notes = parseSteps(args.notes);
       const instrument = String(args.instrument);
-      if (!INSTRUMENT_PRESETS[instrument]) return `Error: unknown instrument "${instrument}". Available: ${instrumentEnum().join(", ")}`;
+      if (!Object.hasOwn(INSTRUMENT_PRESETS, instrument)) return `Error: unknown instrument "${instrument}". Available: ${instrumentEnum().join(", ")}`;
       const id = typeof args.id === "string" ? args.id.trim() : typeof args.id === "number" ? String(args.id) : "";
       if (!id) return "Error: track id required";
       const state = engine.addTrack({
@@ -436,7 +440,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       const id = String(args.id);
       const updates: Parameters<typeof engine.updateTrack>[1] = {};
       if (args.instrument) {
-        if (!INSTRUMENT_PRESETS[String(args.instrument)]) return `Error: unknown instrument "${args.instrument}"`;
+        if (!Object.hasOwn(INSTRUMENT_PRESETS, String(args.instrument))) return `Error: unknown instrument "${args.instrument}"`;
         updates.instrument = String(args.instrument);
       }
       if (argNum(args, "volume") !== undefined) updates.volume = argNum(args, "volume");
@@ -667,7 +671,8 @@ function generatePattern(args: Record<string, unknown>): unknown {
       );
     }
     case "cellular": {
-      const steps = Array.from({ length: num("steps", 16) }, () => ({ rest: true }));
+      const count = Math.max(1, Math.min(MAX_STEPS, Math.floor(num("steps", 16))));
+      const steps = Array.from({ length: count }, () => ({ rest: true }));
       return caStep(steps, num("rule", 90), "random", true, { hit: true, duration: (args.duration as string) ?? "16n", velocity: num("velocity", 0.8) });
     }
     default:

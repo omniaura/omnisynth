@@ -29,8 +29,12 @@ export default function App() {
     setDraftDirty(code !== store.visuals());
   };
   const runDraft = () => {
-    store.setVisuals(draft());
-    setDraftDirty(false);
+    try {
+      store.setVisuals(draft());
+      setDraftDirty(false);
+    } catch (err) {
+      store.showToast(errorMessage(err));
+    }
   };
   // Song loads and the visuals tool replace the store value. An unchanged draft follows it;
   // un-run edits are kept (Run applies them, reopening the editor after Run picks up the new code).

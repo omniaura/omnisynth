@@ -101,6 +101,7 @@ export const store = createRoot(() => {
   });
 
   function setVisuals(code: string): void {
+    if (code.length > 32_000) throw new Error("Visuals code exceeds 32,000 characters.");
     setVisualsSignal(code);
     localStorage.setItem("omnisynth.visuals", code);
   }

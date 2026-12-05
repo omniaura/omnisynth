@@ -1,6 +1,6 @@
 import * as Tone from "tone";
 import { DRUM_INSTRUMENTS, INSTRUMENT_PRESETS, MEMBRANE_INSTRUMENTS, MONO_TYPES, type EffectConfig, type Patch, type SynthType } from "./presets";
-import { STEPS_PER_BAR, expandToBars, isValidMeter, meterOrThrow, parseSteps, stepFires, stepsPerBar, type Pattern, type Step, type Subdivision } from "./patterns";
+import { MAX_EXPANDED_STEPS, STEPS_PER_BAR, expandToBars, isValidMeter, meterOrThrow, parseSteps, stepFires, stepsPerBar, type Pattern, type Step, type Subdivision } from "./patterns";
 import { ModMatrix, type Automation, type Modulation, type ParamHandle } from "./modulation";
 import { applyOp, constrain, parseRules, type EvolveContext, type EvolveRule } from "./evolution";
 
@@ -174,11 +174,126 @@ const PARAM_RANGES: Record<string, [number, number]> = {
 };
 
 function rangeFor(name: string): [number, number] {
-  return PARAM_RANGES[name] ?? [0, 1];
+  return Object.hasOwn(PARAM_RANGES, name) ? PARAM_RANGES[name] : [0, 1];
 }
 
 /** Upper bound on section length, so a resize can't expand patterns without limit. */
 export const MAX_SECTION_BARS = 256;
+const MAX_TRACKS = 64;
+const MAX_SECTIONS = 128;
+const MAX_ARRANGEMENT = 512;
+const MAX_CUSTOM_PATCHES = 128;
+const MAX_FX_PER_CHAIN = 32;
+const MAX_MODULATIONS = 128;
+const MAX_AUTOMATIONS = 128;
+const MAX_MACROS = 128;
+
+const UNSAFE_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+]);
+
+const FILTER_TYPES = new Set<BiquadFilterType>(["lowpass", "highpass", "bandpass", "lowshelf", "highshelf", "notch", "allpass", "peaking"]);
+const FILTER_ROLLOFFS = new Set([-12, -24, -48, -96]);
+
+/** Explicit Tone synth constructor allowlist: never look up arbitrary classes (e.g. Player/Sampler/UserMedia) on Tone. */
+const SYNTH_CONSTRUCTORS: Record<SynthType, new (opts?: never) => Tone.ToneAudioNode> = {
+  Synth: Tone.Synth as unknown as new (opts?: never) => Tone.ToneAudioNode,
+  FMSynth: Tone.FMSynth as unknown as new (opts?: never) => Tone.ToneAudioNode,
+  AMSynth: Tone.AMSynth as unknown as new (opts?: never) => Tone.ToneAudioNode,
+  MonoSynth: Tone.MonoSynth as unknown as new (opts?: never) => Tone.ToneAudioNode,
+  DuoSynth: Tone.DuoSynth as unknown as new (opts?: never) => Tone.ToneAudioNode,
+  MetalSynth: Tone.MetalSynth as unknown as new (opts?: never) => Tone.ToneAudioNode,
+  MembraneSynth: Tone.MembraneSynth as unknown as new (opts?: never) => Tone.ToneAudioNode,
+  PluckSynth: Tone.PluckSynth as unknown as new (opts?: never) => Tone.ToneAudioNode,
+  NoiseSynth: Tone.NoiseSynth as unknown as new (opts?: never) => Tone.ToneAudioNode,
+};
+
+export function isAllowedSynthType(type: unknown): type is SynthType {
+  return typeof type === "string" && Object.hasOwn(SYNTH_CONSTRUCTORS, type);
+}
+
+export function isSafeEngineKey(key: unknown): key is string {
+  return typeof key === "string" && key.length > 0 && key.length <= 128 && !UNSAFE_KEYS.has(key);
+}
+
+export function isSafeParamSegment(seg: string): boolean {
+  return seg.length > 0 && seg.length <= 64 && !UNSAFE_KEYS.has(seg) && !seg.startsWith("_");
+}
+
+function clampFinite(v: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof v === "number" && Number.isFinite(v) ? v : fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function sanitizePlainValue(value: unknown, depth: number): unknown {
+  if (depth > 4) return undefined;
+  if (typeof value === "string") return value.slice(0, 256);
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const item of value.slice(0, 64)) {
+      const clean = sanitizePlainValue(item, depth + 1);
+      if (clean !== undefined) out.push(clean);
+    }
+    return out;
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (count >= 64) break;
+      if (!isSafeParamSegment(k)) continue;
+      const clean = sanitizePlainValue(v, depth + 1);
+      if (clean === undefined) continue;
+      // Deliberately clamp voice/oscillator allocation keys at any nesting depth (e.g. PolySynth voice/oscillator options).
+      if (k === "count" && typeof clean === "number") out[k] = Math.max(1, Math.min(8, Math.round(clean)));
+      else if (k === "spread" && typeof clean === "number") out[k] = Math.max(0, Math.min(100, clean));
+      else if (k === "maxPolyphony" && typeof clean === "number") out[k] = Math.max(1, Math.min(32, Math.round(clean)));
+      else out[k] = clean;
+      count++;
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function sanitizePlainOptions(value: unknown): Record<string, unknown> {
+  const clean = sanitizePlainValue(value, 0);
+  return clean && typeof clean === "object" && !Array.isArray(clean) ? (clean as Record<string, unknown>) : {};
+}
+
+export function sanitizeFxList(input: unknown): EffectConfig[] {
+  if (!Array.isArray(input)) return [];
+  const out: EffectConfig[] = [];
+  for (const item of input.slice(0, MAX_FX_PER_CHAIN)) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      out.push({ type: "__invalid__" } as EffectConfig);
+      continue;
+    }
+    const raw = item as Record<string, unknown>;
+    if (typeof raw.type !== "string" || !raw.type.trim()) {
+      out.push({ type: "__invalid__" } as EffectConfig);
+      continue;
+    }
+    const clean = sanitizePlainOptions(raw);
+    clean.type = raw.type.trim().slice(0, 64);
+    out.push(clean as EffectConfig);
+  }
+  return out;
+}
 
 export class AudioEngine {
   /** Pre-shrink section patterns by `${sectionId}\u0000${trackId}`, restored on regrow. */
@@ -278,8 +393,9 @@ export class AudioEngine {
 
   // --- Transport ---
   setBPM(bpm: number, ramp = 0.1): void {
+    if (!Number.isFinite(bpm)) return;
     this.bpm = Math.max(40, Math.min(300, bpm));
-    if (this.started) Tone.getTransport().bpm.rampTo(this.bpm, ramp);
+    if (this.started) Tone.getTransport().bpm.rampTo(this.bpm, Number.isFinite(ramp) && ramp >= 0 ? Math.min(ramp, 30) : 0.1);
     this.emitChange();
   }
 
@@ -339,124 +455,160 @@ export class AudioEngine {
 
   // --- Patches & effects ---
   private createSynth(instrument: string): SynthNode {
-    const preset = INSTRUMENT_PRESETS[instrument];
-    const ToneAny = Tone as unknown as Record<string, new (opts?: unknown) => Tone.ToneAudioNode>;
-    if (!preset) {
-      console.warn(`Unknown instrument "${instrument}", using default synth`);
+    const preset = Object.hasOwn(INSTRUMENT_PRESETS, instrument) ? INSTRUMENT_PRESETS[instrument] : undefined;
+    if (!preset || !isAllowedSynthType(preset.type)) {
+      console.warn(`Unknown or unsupported instrument "${instrument}", using default synth`);
       return new Tone.PolySynth(Tone.Synth) as unknown as SynthNode;
     }
-    const Cls = ToneAny[preset.type];
-    if (!Cls) return new Tone.PolySynth(Tone.Synth) as unknown as SynthNode;
-    if (MONO_TYPES.has(preset.type)) return new Cls(preset.options) as unknown as SynthNode;
-    const poly = new Tone.PolySynth(Cls as unknown as typeof Tone.Synth, preset.options as never);
+    const Cls = SYNTH_CONSTRUCTORS[preset.type];
+    const safeOpts = sanitizePlainOptions(preset.options);
+    if (MONO_TYPES.has(preset.type)) return new Cls(safeOpts as never) as unknown as SynthNode;
+    const poly = new Tone.PolySynth(Cls as unknown as typeof Tone.Synth, safeOpts as never);
     poly.maxPolyphony = 16;
     return poly as unknown as SynthNode;
   }
 
   private createEffect(fx: EffectConfig): Tone.ToneAudioNode | null {
-    const num = (v: unknown, d: number) => (typeof v === "number" ? v : d);
     const wet = (node: { wet?: Tone.Signal<"normalRange"> }) => {
-      if (fx.wet !== undefined && node.wet) node.wet.value = Math.max(0, Math.min(1, fx.wet));
+      if (typeof fx.wet === "number" && Number.isFinite(fx.wet) && node.wet) node.wet.value = Math.max(0, Math.min(1, fx.wet));
+    };
+    const rateOrTime = (v: unknown, fallback: string, minNum: number, maxNum: number): string | number => {
+      if (typeof v === "number" && Number.isFinite(v)) return Math.max(minNum, Math.min(maxNum, v));
+      if (typeof v === "string" && v.trim().length > 0 && v.trim().length <= 16) return v.trim();
+      return fallback;
     };
     switch (String(fx.type).toLowerCase()) {
       case "reverb":
-        return new Tone.Reverb({ decay: num(fx.decay, 2.5), preDelay: num(fx.preDelay, 0.01), wet: num(fx.wet, 0.3) });
+        return new Tone.Reverb({
+          decay: clampFinite(fx.decay, 2.5, 0.01, 30),
+          preDelay: clampFinite(fx.preDelay, 0.01, 0, 2),
+          wet: clampFinite(fx.wet, 0.3, 0, 1),
+        });
       case "delay":
       case "feedbackdelay": {
-        const n = new Tone.FeedbackDelay((fx.delayTime as string) ?? "8n", num(fx.feedback, 0.3));
+        const n = new Tone.FeedbackDelay(rateOrTime(fx.delayTime, "8n", 0, 2), clampFinite(fx.feedback, 0.3, 0, 0.95));
         wet(n);
         return n;
       }
       case "pingpong": {
-        const n = new Tone.PingPongDelay((fx.delayTime as string) ?? "8n", num(fx.feedback, 0.3));
+        const n = new Tone.PingPongDelay(rateOrTime(fx.delayTime, "8n", 0, 2), clampFinite(fx.feedback, 0.3, 0, 0.95));
         wet(n);
         return n;
       }
       case "chorus": {
-        const n = new Tone.Chorus(num(fx.frequency, 1.5), num(fx.delayTime, 3.5), num(fx.depth, 0.7)).start();
+        const n = new Tone.Chorus(clampFinite(fx.frequency, 1.5, 0.01, 40), clampFinite(fx.delayTime, 3.5, 0, 20), clampFinite(fx.depth, 0.7, 0, 1)).start();
         wet(n);
         return n;
       }
       case "distortion": {
-        const n = new Tone.Distortion(num(fx.distortion, 0.4));
+        const n = new Tone.Distortion(clampFinite(fx.distortion, 0.4, 0, 1));
         wet(n);
         return n;
       }
       case "chebyshev":
       case "saturation": {
-        const n = new Tone.Chebyshev(Math.max(1, Math.round(num(fx.order, 3))));
+        const n = new Tone.Chebyshev(Math.round(clampFinite(fx.order, 3, 1, 100)));
         wet({ wet: n.wet });
         if (fx.wet === undefined) n.wet.value = 0.3;
         return n;
       }
       case "phaser": {
-        const n = new Tone.Phaser({ frequency: num(fx.frequency, 0.5), octaves: num(fx.octaves, 3), baseFrequency: num(fx.baseFrequency, 350) });
+        const n = new Tone.Phaser({
+          frequency: clampFinite(fx.frequency, 0.5, 0.01, 40),
+          octaves: clampFinite(fx.octaves, 3, 0, 8),
+          baseFrequency: clampFinite(fx.baseFrequency, 350, 20, 20000),
+        });
         wet(n);
         return n;
       }
       case "tremolo": {
-        const n = new Tone.Tremolo(num(fx.frequency, 9), num(fx.depth, 0.75)).start();
+        const n = new Tone.Tremolo(clampFinite(fx.frequency, 9, 0.01, 40), clampFinite(fx.depth, 0.75, 0, 1)).start();
         wet(n);
         return n;
       }
       case "vibrato": {
-        const n = new Tone.Vibrato(num(fx.frequency, 5), num(fx.depth, 0.1));
+        const n = new Tone.Vibrato(clampFinite(fx.frequency, 5, 0.01, 40), clampFinite(fx.depth, 0.1, 0, 1));
         wet(n);
         return n;
       }
       case "bitcrusher": {
-        const n = new Tone.BitCrusher(num(fx.bits, 4));
+        const n = new Tone.BitCrusher(Math.round(clampFinite(fx.bits, 4, 1, 16)));
         wet(n);
         return n;
       }
       case "autofilter": {
-        const n = new Tone.AutoFilter({ frequency: (fx.frequency as string | number) ?? "4n", baseFrequency: num(fx.baseFrequency, 200), octaves: num(fx.octaves, 4), depth: num(fx.depth, 1) }).start();
+        const n = new Tone.AutoFilter({
+          frequency: rateOrTime(fx.frequency, "4n", 0.01, 40),
+          baseFrequency: clampFinite(fx.baseFrequency, 200, 20, 20000),
+          octaves: clampFinite(fx.octaves, 4, 0, 8),
+          depth: clampFinite(fx.depth, 1, 0, 1),
+        }).start();
         wet(n);
         return n;
       }
       case "autopanner": {
-        const n = new Tone.AutoPanner({ frequency: (fx.frequency as string | number) ?? "4n", depth: num(fx.depth, 1) }).start();
+        const n = new Tone.AutoPanner({ frequency: rateOrTime(fx.frequency, "4n", 0.01, 40), depth: clampFinite(fx.depth, 1, 0, 1) }).start();
         wet(n);
         return n;
       }
       case "autowah": {
-        const n = new Tone.AutoWah(num(fx.baseFrequency, 100), num(fx.octaves, 6), num(fx.sensitivity, 0));
+        const n = new Tone.AutoWah(clampFinite(fx.baseFrequency, 100, 20, 20000), clampFinite(fx.octaves, 6, 0, 8), clampFinite(fx.sensitivity, 0, -40, 0));
         wet(n);
         return n;
       }
       case "freeverb": {
-        const n = new Tone.Freeverb(num(fx.roomSize, 0.7), num(fx.dampening, 3000));
+        const n = new Tone.Freeverb(clampFinite(fx.roomSize, 0.7, 0, 1), clampFinite(fx.dampening, 3000, 20, 20000));
         wet(n);
         return n;
       }
       case "stereowidener": {
-        const n = new Tone.StereoWidener(num(fx.width, 0.75));
+        const n = new Tone.StereoWidener(clampFinite(fx.width, 0.75, 0, 1));
         wet(n);
         return n;
       }
       case "pitchshift": {
-        const n = new Tone.PitchShift({ pitch: num(fx.pitch, 0), windowSize: num(fx.windowSize, 0.1), feedback: num(fx.feedback, 0) });
+        const n = new Tone.PitchShift({
+          pitch: clampFinite(fx.pitch, 0, -48, 48),
+          windowSize: clampFinite(fx.windowSize, 0.1, 0.03, 0.1),
+          feedback: clampFinite(fx.feedback, 0, 0, 0.95),
+        });
         wet(n);
         return n;
       }
       case "eq":
       case "eq3":
-        return new Tone.EQ3({ low: num(fx.low, 0), mid: num(fx.mid, 0), high: num(fx.high, 0), lowFrequency: num(fx.lowFrequency, 250), highFrequency: num(fx.highFrequency, 2500) });
-      case "compressor":
-        return new Tone.Compressor({ threshold: num(fx.threshold, -24), ratio: num(fx.ratio, 4), attack: num(fx.attack, 0.003), release: num(fx.release, 0.25), knee: num(fx.knee, 30) });
-      case "limiter":
-        return new Tone.Limiter(num(fx.threshold, -1));
-      case "gate":
-        return new Tone.Gate(num(fx.threshold, -40), num(fx.smoothing, 0.1));
-      case "filter":
-        return new Tone.Filter({
-          frequency: num(fx.frequency, 800),
-          type: (fx.filterType as BiquadFilterType) ?? (fx.mode as BiquadFilterType) ?? "lowpass",
-          Q: num(fx.Q, 1),
-          rolloff: num(fx.rolloff, -12) as -12 | -24 | -48 | -96,
+        return new Tone.EQ3({
+          low: clampFinite(fx.low, 0, -24, 24),
+          mid: clampFinite(fx.mid, 0, -24, 24),
+          high: clampFinite(fx.high, 0, -24, 24),
+          lowFrequency: clampFinite(fx.lowFrequency, 250, 20, 5000),
+          highFrequency: clampFinite(fx.highFrequency, 2500, 500, 20000),
         });
+      case "compressor":
+        return new Tone.Compressor({
+          threshold: clampFinite(fx.threshold, -24, -60, 0),
+          ratio: clampFinite(fx.ratio, 4, 1, 20),
+          attack: clampFinite(fx.attack, 0.003, 0, 1),
+          release: clampFinite(fx.release, 0.25, 0.01, 5),
+          knee: clampFinite(fx.knee, 30, 0, 40),
+        });
+      case "limiter":
+        return new Tone.Limiter(clampFinite(fx.threshold, -1, -60, 0));
+      case "gate":
+        return new Tone.Gate(clampFinite(fx.threshold, -40, -100, 0), clampFinite(fx.smoothing, 0.1, 0.001, 1));
+      case "filter": {
+        const rawType = typeof fx.filterType === "string" ? fx.filterType : typeof fx.mode === "string" ? fx.mode : "lowpass";
+        const type = FILTER_TYPES.has(rawType as BiquadFilterType) ? (rawType as BiquadFilterType) : "lowpass";
+        const rawRolloff = typeof fx.rolloff === "number" && FILTER_ROLLOFFS.has(fx.rolloff) ? fx.rolloff : -12;
+        return new Tone.Filter({
+          frequency: clampFinite(fx.frequency, 800, 20, 20000),
+          type,
+          Q: clampFinite(fx.Q, 1, 0.1, 24),
+          rolloff: rawRolloff as -12 | -24 | -48 | -96,
+        });
+      }
       case "gain":
-        return new Tone.Gain(num(fx.gain, 1));
+        return new Tone.Gain(clampFinite(fx.gain, 1, 0, 2));
       default:
         console.warn(`Unknown effect "${fx.type}" ignored`);
         return null;
@@ -490,11 +642,21 @@ export class AudioEngine {
 
   /** Registers a runtime patch so it can be used as an instrument. */
   createPatch(id: string, patch: Patch): Patch {
+    if (!isSafeEngineKey(id)) throw new Error(`invalid patch id "${String(id)}"`);
+    if (!patch || typeof patch !== "object" || !isAllowedSynthType(patch.type)) {
+      throw new Error(`unsupported synth type "${String(patch?.type)}"`);
+    }
     // Builtin and library presets are not session patches: replacing one would mark it
     // custom, and the next song import (which drops custom patches) would delete it.
-    const existing = INSTRUMENT_PRESETS[id];
+    const existing = Object.hasOwn(INSTRUMENT_PRESETS, id) ? INSTRUMENT_PRESETS[id] : undefined;
     if (existing && existing.custom !== true) throw new Error(`instrument "${id}" is a built-in or library preset; choose a new id`);
-    INSTRUMENT_PRESETS[id] = { ...patch, custom: true, name: patch.name ?? id };
+    INSTRUMENT_PRESETS[id] = {
+      type: patch.type,
+      options: sanitizePlainOptions(patch.options),
+      effects: sanitizeFxList(patch.effects),
+      custom: true,
+      name: typeof patch.name === "string" && patch.name.trim() ? patch.name.trim().slice(0, 128) : id,
+    };
     for (const track of [...this.tracks.values()]) {
       if (track.config.instrument === id) this.rebuildTrack(track.config);
     }
@@ -503,7 +665,7 @@ export class AudioEngine {
   }
 
   getPatch(id: string): Patch | undefined {
-    return INSTRUMENT_PRESETS[id];
+    return Object.hasOwn(INSTRUMENT_PRESETS, id) ? INSTRUMENT_PRESETS[id] : undefined;
   }
 
   listInstruments(): string[] {
@@ -512,10 +674,11 @@ export class AudioEngine {
 
   setMasterFx(chain: EffectConfig[]): void {
     if (!this.started) throw new Error("engine not started");
+    const safeChain = sanitizeFxList(chain);
     const nodes: Tone.ToneAudioNode[] = [];
     const slots: (Tone.ToneAudioNode | null)[] = [];
     try {
-      for (const fx of chain) {
+      for (const fx of safeChain) {
         const node = this.createEffect(fx);
         slots.push(node);
         if (node) nodes.push(node);
@@ -532,7 +695,7 @@ export class AudioEngine {
     if (this.analyserNode) Tone.connect(this.master, this.analyserNode);
     this.masterFx = nodes;
     this.masterFxSlots = slots;
-    this.masterFxConfig = chain;
+    this.masterFxConfig = safeChain;
     this.mods.invalidate();
     this.emitChange();
   }
@@ -547,6 +710,7 @@ export class AudioEngine {
   // --- Parameter graph ---
   /** Resolve "track.synth.filter.frequency", "track.fx.0.wet", "master.fx.1.threshold", "track.volume", "bpm". */
   resolveParam(path: string): ParamHandle | null {
+    if (typeof path !== "string" || path.length === 0 || path.length > 200) return null;
     const parts = path.split(".");
     if (parts[0] === "bpm") {
       return { path, get: () => this.bpm, set: (v, r) => this.setBPM(v, r ?? 0.05), min: 40, max: 300, unit: "bpm" };
@@ -557,7 +721,9 @@ export class AudioEngine {
         return this.signalHandle(path, this.master.gain as unknown as Tone.Signal<"number">, 0, 1.5);
       }
       if (parts[1] === "fx") {
-        const node = this.masterFxSlots[Number(parts[2])];
+        const idx = Number(parts[2]);
+        if (!Number.isInteger(idx) || idx < 0) return null;
+        const node = this.masterFxSlots[idx];
         if (!node) return null;
         return this.nodeHandle(path, node, parts.slice(3));
       }
@@ -573,7 +739,9 @@ export class AudioEngine {
       case "synth":
         return this.nodeHandle(path, track.synth, parts.slice(2));
       case "fx": {
-        const node = track.fxSlots[Number(parts[2])];
+        const idx = Number(parts[2]);
+        if (!Number.isInteger(idx) || idx < 0) return null;
+        const node = track.fxSlots[idx];
         if (!node) return null;
         return this.nodeHandle(path, node, parts.slice(3));
       }
@@ -591,8 +759,9 @@ export class AudioEngine {
       unit,
       get: () => sig.value as number,
       set: (v, ramp) => {
+        if (!Number.isFinite(v)) return;
         const c = Math.max(min, Math.min(max, v));
-        if (ramp && ramp > 0) sig.rampTo(c, ramp);
+        if (ramp && Number.isFinite(ramp) && ramp > 0 && typeof sig.rampTo === "function") sig.rampTo(c, Math.min(ramp, 30));
         else sig.value = c;
         mirror?.(c);
       },
@@ -601,14 +770,15 @@ export class AudioEngine {
 
   /** Walks a Tone node by path; Signals/Params get audio-rate handles, option leaves go through node.set(). */
   private nodeHandle(path: string, node: Tone.ToneAudioNode, rest: string[]): ParamHandle | null {
-    if (rest.length === 0) return null;
+    if (rest.length === 0 || rest.length > 6 || !rest.every(isSafeParamSegment)) return null;
     const leaf = rest[rest.length - 1];
     const [min, max] = rangeFor(leaf);
     // 1. Direct object walk for Signals/Params (e.g. filter.frequency, wet, feedback, detune).
     let obj: unknown = node;
     for (const seg of rest) {
-      if (obj && typeof obj === "object" && seg in (obj as Record<string, unknown>)) obj = (obj as Record<string, unknown>)[seg];
-      else {
+      if (obj && typeof obj === "object" && seg in (obj as Record<string, unknown>) && !(seg in Object.prototype)) {
+        obj = (obj as Record<string, unknown>)[seg];
+      } else {
         obj = undefined;
         break;
       }
@@ -625,6 +795,7 @@ export class AudioEngine {
         max,
         get: () => Number(readPath(holder.get ? holder.get() : (node as unknown as Record<string, unknown>), rest) ?? 0),
         set: (v) => {
+          if (!Number.isFinite(v)) return;
           const c = Math.max(min, Math.min(max, v));
           if (holder.set) holder.set(nest(rest, c));
           else writePath(node as unknown as Record<string, unknown>, rest, c);
@@ -642,7 +813,10 @@ export class AudioEngine {
           min,
           max,
           get: () => Number(readPath(holder.get!(), rest) ?? 0),
-          set: (v) => holder.set!(nest(rest, Math.max(min, Math.min(max, v)))),
+          set: (v) => {
+            if (!Number.isFinite(v)) return;
+            holder.set!(nest(rest, Math.max(min, Math.min(max, v))));
+          },
         };
       }
     }
@@ -690,6 +864,7 @@ export class AudioEngine {
   }
 
   setParam(path: string, value: number, ramp = 0.02): number {
+    if (!Number.isFinite(value)) throw new Error("parameter value must be a finite number");
     const h = this.resolveParam(path);
     if (!h) throw new Error(`unknown parameter "${path}"`);
     const c = Math.max(h.min, Math.min(h.max, value));
@@ -735,15 +910,24 @@ export class AudioEngine {
   addTrack(config: TrackConfig): TrackState {
     if (!this.started) throw new Error("engine not started");
     // Modulation targets are paths like bpm, master.volume, <track>.volume: those roots are reserved.
-    if (config.id === "bpm" || config.id === "master") throw new Error(`track id "${config.id}" is reserved by the parameter graph`);
+    if (!isSafeEngineKey(config.id) || config.id === "bpm" || config.id === "master") {
+      throw new Error(`track id "${String(config.id)}" is invalid or reserved by the parameter graph`);
+    }
+    if (!this.tracks.has(config.id) && this.tracks.size >= MAX_TRACKS) {
+      throw new Error(`track limit reached (maximum ${MAX_TRACKS})`);
+    }
     const sub = config.pattern.subdivision;
     if (sub !== undefined && !Object.hasOwn(STEPS_PER_BAR, sub)) throw new Error(`track "${config.id}": subdivision must be one of ${Object.keys(STEPS_PER_BAR).join(", ")}`);
+    const safeVolume = clampFinite(config.volume, -8, -60, 6);
+    const safePan = clampFinite(config.pan, 0, -1, 1);
+    const safeFx = sanitizeFxList(config.fx);
+    const normalizedConfig: TrackConfig = { ...config, volume: safeVolume, pan: safePan, fx: safeFx };
     const existing = this.tracks.get(config.id);
     const seed = existing?.seed ?? config.pattern.notes.map((s) => ({ ...s }));
     const rules = existing?.rules ?? [];
     const existingIndex = existing ? [...this.tracks.keys()].indexOf(config.id) : -1;
     const synth = this.createSynth(config.instrument);
-    const preset = INSTRUMENT_PRESETS[config.instrument];
+    const preset = Object.hasOwn(INSTRUMENT_PRESETS, config.instrument) ? INSTRUMENT_PRESETS[config.instrument] : undefined;
     const effects: Tone.ToneAudioNode[] = [];
     const fxSlots: (Tone.ToneAudioNode | null)[] = [];
     let patchFxCount = 0;
@@ -754,7 +938,7 @@ export class AudioEngine {
         if (node) effects.push(node);
       }
       patchFxCount = effects.length;
-      for (const fx of config.fx ?? []) {
+      for (const fx of safeFx) {
         const node = this.createEffect(fx);
         fxSlots.push(node);
         if (node) effects.push(node);
@@ -765,8 +949,8 @@ export class AudioEngine {
       throw err;
     }
     if (existing) this.removeTrack(config.id, false, true);
-    const panner = new Tone.Panner(config.pan ?? 0);
-    const channel = new Tone.Volume(config.volume ?? -8);
+    const panner = new Tone.Panner(safePan);
+    const channel = new Tone.Volume(safeVolume);
     const meter = new Tone.Meter({ normalRange: true, smoothing: 0.3 });
     channel.connect(meter);
     const chain: Tone.ToneAudioNode[] = [synth, ...effects, panner, channel];
@@ -781,7 +965,7 @@ export class AudioEngine {
     const basePortamento = typeof synth.portamento === "number" ? synth.portamento : 0;
 
     const track: Track = {
-      config,
+      config: normalizedConfig,
       synth,
       effects,
       fxSlots,
@@ -950,7 +1134,16 @@ export class AudioEngine {
   updateTrack(id: string, updates: Partial<Omit<TrackConfig, "id">> & { notes?: Step[] }): TrackState {
     const track = this.tracks.get(id);
     if (!track) throw new Error(`no track "${id}"`);
-    const config: TrackConfig = { ...track.config, ...updates, id, pattern: { ...track.config.pattern, ...(updates.pattern ?? {}) } };
+    const safeVolume = updates.volume !== undefined ? clampFinite(updates.volume, track.config.volume, -60, 6) : track.config.volume;
+    const safePan = updates.pan !== undefined ? clampFinite(updates.pan, track.config.pan ?? 0, -1, 1) : track.config.pan;
+    const config: TrackConfig = {
+      ...track.config,
+      ...updates,
+      id,
+      volume: safeVolume,
+      pan: safePan,
+      pattern: { ...track.config.pattern, ...(updates.pattern ?? {}) },
+    };
     if (updates.notes) config.pattern = { ...config.pattern, notes: updates.notes };
 
     const needsRebuild =
@@ -975,8 +1168,8 @@ export class AudioEngine {
       if (section) section.trackPatterns[id] = updates.notes;
     }
     this.applySectionPatterns();
-    if (updates.volume !== undefined) track.channel.volume.rampTo(updates.volume, 0.05);
-    if (updates.pan !== undefined) track.panner.pan.rampTo(updates.pan, 0.05);
+    if (updates.volume !== undefined) track.channel.volume.rampTo(safeVolume, 0.05);
+    if (updates.pan !== undefined) track.panner.pan.rampTo(safePan ?? 0, 0.05);
     this.emitChange();
     return this.trackState(track);
   }
@@ -1344,12 +1537,34 @@ export class AudioEngine {
   }
 
   async importSong(song: SongFile): Promise<void> {
+    if (!song || typeof song !== "object" || Array.isArray(song)) {
+      throw new Error("song file must be a JSON object");
+    }
     // Parse every track before tearing anything down so a malformed file leaves the current song intact.
-    const tracks = (song.tracks ?? []).map((t) => {
+    const rawTracks = Array.isArray(song.tracks) ? song.tracks.slice(0, MAX_TRACKS) : [];
+    const tracks = rawTracks.map((t) => {
+      if (!t || typeof t !== "object" || Array.isArray(t)) throw new Error("song track entry must be an object");
       const { muted, solo, rules, seed, ...config } = t;
+      if (!isSafeEngineKey(config.id) || config.id === "bpm" || config.id === "master") {
+        throw new Error(`invalid track id "${String(config.id)}"`);
+      }
       // A song file can carry anything: unknown subdivisions fall back to 16n instead of producing an empty loop.
       const subdivision = config.pattern?.subdivision && Object.hasOwn(STEPS_PER_BAR, config.pattern.subdivision) ? config.pattern.subdivision : "16n";
-      return { muted, solo, rules, seed, config: { ...config, pattern: { subdivision, notes: parseSteps(config.pattern?.notes ?? []) } } };
+      const parsedNotes = parseSteps(config.pattern?.notes ?? []);
+      const parsedSeed = seed !== undefined ? parseSteps(seed) : undefined;
+      return {
+        muted: Boolean(muted),
+        solo: Boolean(solo),
+        rules,
+        seed: parsedSeed,
+        config: {
+          ...config,
+          volume: clampFinite(config.volume, -8, -60, 6),
+          pan: clampFinite(config.pan, 0, -1, 1),
+          fx: sanitizeFxList(config.fx),
+          pattern: { subdivision, notes: parsedNotes },
+        },
+      };
     });
     await this.init();
     this.stop();
@@ -1361,30 +1576,47 @@ export class AudioEngine {
     this.arrangement = [];
     this.currentSectionIndex = 0;
     this.totalBars = 0;
-    this.bpm = song.bpm ?? 120;
+    this.bpm = clampFinite(song.bpm, 120, 40, 300);
     Tone.getTransport().bpm.value = this.bpm;
     // A song file with a broken meter falls back to 4/4 rather than stalling the bar clock.
     this.timeSignature = isValidMeter(song.timeSignature) ? song.timeSignature : [4, 4];
     Tone.getTransport().timeSignature = this.timeSignature;
-    this.key = song.key ?? "C";
-    this.scale = song.scale ?? "minor";
+    this.key = typeof song.key === "string" && song.key.trim() ? song.key.trim().slice(0, 32) : "C";
+    this.scale = typeof song.scale === "string" && song.scale.trim() ? song.scale.trim().slice(0, 32) : "minor";
     for (const [id, preset] of Object.entries(INSTRUMENT_PRESETS)) {
       if (preset.custom) delete INSTRUMENT_PRESETS[id];
     }
-    for (const patch of song.customPatches ?? []) {
-      const { id, ...rest } = patch;
-      INSTRUMENT_PRESETS[id] = { ...rest, custom: true };
+    const rawPatches = Array.isArray(song.customPatches) ? song.customPatches.slice(0, MAX_CUSTOM_PATCHES) : [];
+    for (const patch of rawPatches) {
+      if (!patch || typeof patch !== "object" || Array.isArray(patch)) continue;
+      const { id, type, options, effects, name } = patch;
+      if (!isSafeEngineKey(id) || !isAllowedSynthType(type)) {
+        console.warn(`skip invalid custom patch ${String(id)}`);
+        continue;
+      }
+      // Never allow an imported song file to overwrite or hijack a built-in/library preset.
+      if (Object.hasOwn(INSTRUMENT_PRESETS, id) && INSTRUMENT_PRESETS[id].custom !== true) {
+        console.warn(`skip custom patch overriding built-in preset ${id}`);
+        continue;
+      }
+      INSTRUMENT_PRESETS[id] = {
+        type,
+        options: sanitizePlainOptions(options),
+        effects: sanitizeFxList(effects),
+        custom: true,
+        name: typeof name === "string" && name.trim() ? name.trim().slice(0, 128) : id,
+      };
     }
-      for (const { muted, solo, rules, seed, config } of tracks) {
-        try {
-          this.addTrack(config);
-        } catch (err) {
-          console.warn(`skip track ${config.id}:`, (err as Error).message);
-          continue;
-        }
-        const track = this.tracks.get(config.id)!;
-        if (muted) track.muted = true;
-        if (solo) track.solo = true;
+    for (const { muted, solo, rules, seed, config } of tracks) {
+      try {
+        this.addTrack(config);
+      } catch (err) {
+        console.warn(`skip track ${String(config.id)}:`, (err as Error).message);
+        continue;
+      }
+      const track = this.tracks.get(config.id)!;
+      if (muted) track.muted = true;
+      if (solo) track.solo = true;
       if (rules) {
         try {
           track.rules = parseRules(rules).map((r) => ({ ...r, fired: 0 }));
@@ -1394,28 +1626,59 @@ export class AudioEngine {
       }
       if (seed) track.seed = seed;
     }
-    for (const s of song.sections ?? []) {
-      // A section needs a whole number of bars or the bar clock never leaves it.
-      const bars = Number.isFinite(s.bars) && s.bars >= 1 ? Math.floor(s.bars) : 4;
-      this.sections.set(s.id, { ...s, bars, timeSignature: isValidMeter(s.timeSignature) ? s.timeSignature : undefined, trackPatterns: { ...s.trackPatterns } });
+    const rawSections = Array.isArray(song.sections) ? song.sections.slice(0, MAX_SECTIONS) : [];
+    for (const s of rawSections) {
+      if (!s || typeof s !== "object" || Array.isArray(s) || !isSafeEngineKey(s.id)) continue;
+      // A section needs a whole, bounded number of bars so the bar clock and pattern expansion stay bounded.
+      const bars = Number.isFinite(s.bars) && s.bars >= 1 ? Math.min(MAX_SECTION_BARS, Math.floor(s.bars)) : 4;
+      const bpm = typeof s.bpm === "number" && Number.isFinite(s.bpm) ? Math.max(40, Math.min(300, s.bpm)) : undefined;
+      const cleanPatterns: Record<string, Step[]> = {};
+      if (s.trackPatterns && typeof s.trackPatterns === "object" && !Array.isArray(s.trackPatterns)) {
+        for (const [trackId, patternSteps] of Object.entries(s.trackPatterns)) {
+          if (!isSafeEngineKey(trackId)) continue;
+          try {
+            // Section patterns legitimately expand up to MAX_EXPANDED_STEPS (e.g., 256 bars of 32n = 8192 steps).
+            cleanPatterns[trackId] = parseSteps(patternSteps, MAX_EXPANDED_STEPS);
+          } catch (err) {
+            console.warn(`skip section ${s.id} pattern for ${trackId}:`, (err as Error).message);
+          }
+        }
+      }
+      this.sections.set(s.id, {
+        id: s.id,
+        name: typeof s.name === "string" && s.name.trim() ? s.name.trim().slice(0, 128) : s.id,
+        bars,
+        timeSignature: isValidMeter(s.timeSignature) ? s.timeSignature : undefined,
+        bpm,
+        trackPatterns: cleanPatterns,
+      });
     }
-    this.arrangement = (song.arrangement ?? []).filter((id) => this.sections.has(id));
-    this.setMasterFx(song.masterFx ?? []);
-    for (const [k, v] of Object.entries(song.macros ?? {})) this.mods.setMacro(k, v);
-    for (const m of song.modulations ?? []) {
+    const rawArrangement = Array.isArray(song.arrangement) ? song.arrangement.slice(0, MAX_ARRANGEMENT) : [];
+    this.arrangement = rawArrangement.filter((id): id is string => typeof id === "string" && this.sections.has(id));
+    this.setMasterFx(sanitizeFxList(song.masterFx));
+    if (song.macros && typeof song.macros === "object" && !Array.isArray(song.macros)) {
+      for (const [k, v] of Object.entries(song.macros).slice(0, MAX_MACROS)) {
+        if (isSafeEngineKey(k) && typeof v === "number" && Number.isFinite(v)) this.mods.setMacro(k, v);
+      }
+    }
+    const rawMods = Array.isArray(song.modulations) ? song.modulations.slice(0, MAX_MODULATIONS) : [];
+    for (const m of rawMods) {
+      if (!m || typeof m !== "object" || Array.isArray(m) || !isSafeEngineKey(m.id)) continue;
       try {
         this.mods.add(m);
       } catch (err) {
         console.warn("skip modulation", m.id, (err as Error).message);
       }
     }
-      for (const automation of song.automations ?? []) {
-        try {
-          this.mods.addAutomation(automation, 0);
-        } catch (err) {
-          console.warn("skip automation", automation.id, (err as Error).message);
-        }
+    const rawAutos = Array.isArray(song.automations) ? song.automations.slice(0, MAX_AUTOMATIONS) : [];
+    for (const automation of rawAutos) {
+      if (!automation || typeof automation !== "object" || Array.isArray(automation) || !isSafeEngineKey(automation.id)) continue;
+      try {
+        this.mods.addAutomation(automation, 0);
+      } catch (err) {
+        console.warn("skip automation", automation.id, (err as Error).message);
       }
+    }
     this.applySectionPatterns();
     this.applySectionTransport();
     this.emitChange();
@@ -1452,24 +1715,34 @@ function round(v: number): number {
 function readPath(obj: unknown, path: string[]): unknown {
   let cur = obj;
   for (const p of path) {
-    if (!cur || typeof cur !== "object") return undefined;
+    if (!isSafeParamSegment(p) || !cur || typeof cur !== "object" || p in Object.prototype) return undefined;
     cur = (cur as Record<string, unknown>)[p];
   }
   return cur;
 }
 function writePath(obj: Record<string, unknown>, path: string[], value: unknown): void {
-  let cur = obj;
-  for (const p of path.slice(0, -1)) cur = cur[p] as Record<string, unknown>;
-  cur[path[path.length - 1]] = value;
+  if (path.length === 0 || !path.every(isSafeParamSegment)) return;
+  let cur: Record<string, unknown> = obj;
+  for (const p of path.slice(0, -1)) {
+    if (p in Object.prototype) return;
+    const next = cur[p];
+    if (!next || typeof next !== "object") return;
+    cur = next as Record<string, unknown>;
+  }
+  const leaf = path[path.length - 1];
+  if (leaf in Object.prototype) return;
+  cur[leaf] = value;
 }
 function nest(path: string[], value: unknown): Record<string, unknown> {
   const out: Record<string, unknown> = {};
+  if (path.length === 0 || !path.every(isSafeParamSegment)) return out;
   let cur = out;
   path.forEach((p, i) => {
     if (i === path.length - 1) cur[p] = value;
     else {
-      cur[p] = {};
-      cur = cur[p] as Record<string, unknown>;
+      const child: Record<string, unknown> = {};
+      cur[p] = child;
+      cur = child;
     }
   });
   return out;

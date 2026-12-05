@@ -35,6 +35,10 @@ export interface Pattern {
 }
 
 export const STEPS_PER_BAR: Record<Subdivision, number> = { "4n": 4, "8n": 8, "16n": 16, "32n": 32 };
+/** Upper bound on steps accepted or generated for a single pattern to prevent OOM/CPU stalls. */
+export const MAX_STEPS = 4096;
+/** Upper bound on expanded section-pattern steps (`expandToBars`). */
+export const MAX_EXPANDED_STEPS = 32768;
 
 /** Steps per bar for a subdivision under a time signature (beats/unit). */
 /** A playable meter: 1..32 whole beats of a 1, 2, 4, 8, 16 or 32 note (same bounds as the CLI's song check). */
@@ -181,16 +185,19 @@ export const Mutators = {
 
   /** Bjorklund-style distribution of `hits` across `totalSteps`, optionally rotated. */
   euclidean(hits: number, totalSteps: number, velocity = 0.8, note: string | null = null, duration = "16n", rotation = 0): Step[] {
+    const safeTotal = Number.isFinite(totalSteps) ? Math.max(1, Math.min(MAX_STEPS, Math.floor(totalSteps))) : 16;
+    const safeHits = Number.isFinite(hits) ? Math.max(0, Math.min(safeTotal, Math.floor(hits))) : 0;
+    const safeRotation = Number.isFinite(rotation) ? Math.trunc(rotation) : 0;
     const pattern: Step[] = [];
     // Bresenham form: step 0 is always a hit, so E(3,8) is the tresillo x..x..x. and E(4,16) is four on the floor.
-    for (let i = 0; i < totalSteps; i++) {
-      if ((i * hits) % totalSteps < hits) {
+    for (let i = 0; i < safeTotal; i++) {
+      if ((i * safeHits) % safeTotal < safeHits) {
         pattern.push(note ? { note, duration, velocity } : { hit: true, duration, velocity });
       } else {
         pattern.push({ rest: true });
       }
     }
-    return rotation ? Mutators.rotate(pattern, rotation) : pattern;
+    return safeRotation ? Mutators.rotate(pattern, safeRotation) : pattern;
   },
 
   densityMorph(steps: Step[], targetDensity: number, fill?: Step): Step[] {
@@ -255,12 +262,14 @@ export const Mutators = {
     length: number,
     options: { direction?: "up" | "down" | "random" | "pendulum"; stepSize?: number; restProbability?: number; velocityRange?: [number, number]; duration?: string } = {},
   ): Step[] {
-    const notes = scaleNotes(key, scale, octave - 1, octave + 1);
+    const safeOctave = Number.isFinite(octave) ? Math.max(0, Math.min(8, Math.floor(octave))) : 4;
+    const safeLength = Number.isFinite(length) ? Math.max(1, Math.min(MAX_STEPS, Math.floor(length))) : 16;
+    const notes = scaleNotes(key, scale, safeOctave - 1, safeOctave + 1);
     const { direction = "random", stepSize = 1, restProbability = 0.2, velocityRange = [0.5, 0.9], duration = "8n" } = options;
     const result: Step[] = [];
     let pos = Math.floor(notes.length / 2);
     let dir = 1;
-    for (let i = 0; i < length; i++) {
+    for (let i = 0; i < safeLength; i++) {
       if (Math.random() < restProbability) {
         result.push({ rest: true });
         continue;
@@ -291,9 +300,11 @@ export const Mutators = {
 /** All scale notes from octave `lo` to `hi` inclusive. */
 export function scaleNotes(key: string, scale: string, lo: number, hi: number): string[] {
   const root = Math.max(0, NOTE_NAMES.indexOf(normalizeNote(key)));
-  const intervals = SCALE_INTERVALS[scale] ?? SCALE_INTERVALS.minor;
+  const intervals = Object.hasOwn(SCALE_INTERVALS, scale) ? SCALE_INTERVALS[scale] : SCALE_INTERVALS.minor;
+  const safeLo = Number.isFinite(lo) ? Math.max(-2, Math.min(10, Math.floor(lo))) : 0;
+  const safeHi = Number.isFinite(hi) ? Math.max(safeLo, Math.min(10, Math.floor(hi))) : safeLo;
   const out: string[] = [];
-  for (let oct = lo; oct <= hi; oct++) {
+  for (let oct = safeLo; oct <= safeHi; oct++) {
     for (const interval of intervals) {
       const idx = root + interval;
       out.push(`${NOTE_NAMES[idx % 12]}${oct + Math.floor(idx / 12)}`);
@@ -313,36 +324,48 @@ export function normalizeNote(name: string): string {
   // Models write keys with mode suffixes, such as "F#M" or "Eb minor".
   const base = trimmed.replace(/\s*(?:major|minor|maj|min|m)\s*$/i, "").trim();
   const cased = base.charAt(0).toUpperCase() + base.slice(1).toLowerCase();
-  return map[cased] ?? cased;
+  return Object.hasOwn(map, cased) ? map[cased] : cased;
 }
 
 /** Parses a notes argument that may arrive as JSON text or as an array. */
-export function parseSteps(input: unknown): Step[] {
+export function parseSteps(input: unknown, max = MAX_STEPS): Step[] {
   const raw = typeof input === "string" ? (JSON.parse(input) as unknown) : input;
   if (!Array.isArray(raw)) throw new Error("notes must be a JSON array of step objects");
+  if (raw.length > max) throw new Error(`notes array exceeds maximum length of ${max} steps`);
   return raw.map((s) => {
     if (s === null || s === "-" || s === "." || s === "~") return { rest: true };
     if (typeof s === "string") return /^(x|X)$/.test(s) ? { hit: true } : { note: s };
     if (typeof s === "number" || typeof s === "boolean") return s ? { hit: true } : { rest: true };
     if (typeof s === "object" && !Array.isArray(s)) {
       const o = s as Record<string, unknown>;
-      const validNote = typeof o.note === "string" || (Array.isArray(o.note) && o.note.length > 0 && o.note.every((n) => typeof n === "string"));
-      if (o.note !== undefined && !validNote) throw new Error("step note must be a string or an array of strings");
+      const validNote = typeof o.note === "string" || (Array.isArray(o.note) && o.note.length > 0 && o.note.length <= 16 && o.note.every((n) => typeof n === "string"));
+      if (o.note !== undefined && !validNote) throw new Error("step note must be a string or an array of up to 16 strings");
       if (o.hit !== undefined && typeof o.hit !== "boolean") throw new Error("step hit must be a boolean");
       if (o.rest !== undefined && typeof o.rest !== "boolean") throw new Error("step rest must be a boolean");
       if (o.note === undefined && o.hit !== true && o.rest !== true) throw new Error('each step needs a "note", "hit": true or "rest": true');
+      // Build a clean Step object containing only recognized keys (never forwarding __proto__/extra keys).
+      const clean: Step = {};
+      if (o.note !== undefined) clean.note = Array.isArray(o.note) ? [...o.note] : (o.note as string);
+      if (o.hit !== undefined) clean.hit = o.hit as boolean;
+      if (o.rest !== undefined) clean.rest = o.rest as boolean;
       // Numeric fields must be finite numbers (a string ratchet became NaN and silenced the step);
       // in-type values outside the documented range are clamped rather than rejected.
       const ranges: Array<[keyof Step, number, number]> = [["velocity", 0, 1], ["prob", 0, 1], ["nudge", -50, 50], ["ratchet", 1, 4], ["slide", 0, 10]];
       for (const [name, min, max] of ranges) {
-        const value = (o as Record<string, unknown>)[name];
+        const value = Object.hasOwn(o, name) ? o[name] : undefined;
         if (value === undefined) continue;
         if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`step ${name} must be a number ${min}..${max}`);
         const clamped = Math.max(min, Math.min(max, name === "ratchet" ? Math.round(value) : value));
-        (o as Record<string, unknown>)[name] = clamped;
+        (clean as Record<string, unknown>)[name] = clamped;
       }
-      if (o.duration !== undefined && typeof o.duration !== "string") throw new Error('step duration must be a string such as "8n"');
-      if (o.lock !== undefined && typeof o.lock !== "boolean") throw new Error("step lock must be a boolean");
+      if (o.duration !== undefined) {
+        if (typeof o.duration !== "string") throw new Error('step duration must be a string such as "8n"');
+        clean.duration = o.duration;
+      }
+      if (o.lock !== undefined) {
+        if (typeof o.lock !== "boolean") throw new Error("step lock must be a boolean");
+        clean.lock = o.lock;
+      }
       if (o.cond !== undefined) {
         if (typeof o.cond !== "string") throw new Error('step cond must look like "n:of" or "!n:of", e.g. "1:4"');
         const match = /^\s*!?(\d+):(\d+)\s*$/.exec(o.cond);
@@ -352,8 +375,9 @@ export function parseSteps(input: unknown): Step[] {
         if (!Number.isSafeInteger(n) || !Number.isSafeInteger(of) || n < 1 || of < 1 || n > of) {
           throw new Error(`step cond "${o.cond}" is out of range: n must be 1..of with of > 0`);
         }
+        clean.cond = o.cond;
       }
-      return o as Step;
+      return clean;
     }
     if (typeof s === "object") throw new Error("a step must be an object, a note string, or a rest");
     return { rest: true };
@@ -363,7 +387,8 @@ export function parseSteps(input: unknown): Step[] {
 /** Repeats a short pattern to fill `bars` bars. */
 export function expandToBars(notes: Step[], subdivision: Subdivision, bars: number, beatsPerBar = 4, unit = 4): Step[] {
   if (notes.length === 0) return [];
-  const total = stepsPerBar(subdivision, beatsPerBar, unit) * bars;
+  const safeBars = Number.isFinite(bars) ? Math.max(1, Math.min(256, Math.floor(bars))) : 1;
+  const total = Math.min(MAX_EXPANDED_STEPS, stepsPerBar(subdivision, beatsPerBar, unit) * safeBars);
   const out: Step[] = [];
   for (let i = 0; i < total; i++) out.push({ ...notes[i % notes.length] });
   return out;

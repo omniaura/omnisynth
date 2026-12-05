@@ -131,6 +131,7 @@ export class ModMatrix {
     this.sectionPos = section;
   }
   setMacro(name: string, value: number): void {
+    if (!Number.isFinite(value)) return;
     this.macros.set(name, Math.max(0, Math.min(1, value)));
   }
   /** Receive live modulation values; returns an unsubscribe. */
@@ -204,7 +205,10 @@ export class ModMatrix {
 
   addAutomation(a: Automation, currentBar: number): void {
     if (!this.resolve(a.target)) throw new Error(`unknown parameter "${a.target}"`);
-    this.automations.set(a.id, { ...a, startedAtBar: currentBar });
+    if (!Number.isFinite(a.from) || !Number.isFinite(a.to)) throw new Error("automation from/to must be finite numbers");
+    const bars = Number.isFinite(a.bars) ? Math.max(1, Math.min(256, Math.floor(a.bars))) : 4;
+    if (this.automations.size >= 128 && !this.automations.has(a.id)) throw new Error(`automation limit reached (maximum 128)`);
+    this.automations.set(a.id, { ...a, bars, startedAtBar: currentBar });
   }
 
   removeAutomation(id: string): boolean {
@@ -448,7 +452,9 @@ export function parseModSource(input: unknown): ModSource {
         const seconds = Tone.Time(raw.rate).toSeconds();
         if (!Number.isFinite(seconds) || seconds <= 0) throw new Error(`source "${raw.type}" requires a valid positive rate`);
       }
-      if (raw.type === "steps" && (!Array.isArray(raw.values) || !raw.values.every((value) => typeof value === "number"))) throw new Error('source "steps" requires numeric values');
+      if (raw.type === "steps" && (!Array.isArray(raw.values) || raw.values.length > 4096 || !raw.values.every((value) => typeof value === "number" && Number.isFinite(value)))) {
+        throw new Error('source "steps" requires up to 4096 finite numeric values');
+      }
       if (raw.type === "lfo" && raw.shape !== undefined && (typeof raw.shape !== "string" || !["sine", "triangle", "sawtooth", "square", "random", "sh"].includes(raw.shape))) throw new Error('source "lfo" has an invalid shape');
       if (raw.type === "lfo" && raw.phase !== undefined && (typeof raw.phase !== "number" || !Number.isFinite(raw.phase))) throw new Error('source "lfo" requires a finite phase');
       break;

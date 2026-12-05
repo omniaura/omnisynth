@@ -1,12 +1,11 @@
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import type { ProviderId, ProviderInfo } from "../shared/ipc";
 import { getSecret } from "./secrets";
 import { dittoRouterBaseUrl, readDittoSession, routerKey } from "./ditto";
 
-export const DITTO_ROUTER_URL = "https://router.heyditto.ai/v1";
 export const OPENROUTER_URL = "https://openrouter.ai/api/v1";
 export const OLLAMA_URL = "http://127.0.0.1:11434/v1";
 
@@ -87,9 +86,13 @@ export function which(bin: string): boolean {
  * Read the login-shell environment without blocking (call once at startup);
  * later loginEnv() calls then hit the cache instead of spawning a shell.
  */
+let warming: Promise<void> | null = null;
 export function warmLoginEnv(): Promise<void> {
   if (cachedLoginEnv || (process.platform !== "darwin" && process.platform !== "linux")) return Promise.resolve();
-  return new Promise((resolve) => {
+  if (warming) return warming;
+  // A failing shell profile is retried at most once a minute.
+  if (loginEnvFailedAt && Date.now() - loginEnvFailedAt < 60_000) return Promise.resolve();
+  return (warming = new Promise<void>((resolve) => {
     const shell = process.env.SHELL || "/bin/zsh";
     execFile(shell, ["-ilc", "env"], { encoding: "utf-8", timeout: 4000 }, (error, out) => {
       if (!error && !cachedLoginEnv) {
@@ -99,10 +102,11 @@ export function warmLoginEnv(): Promise<void> {
           if (i > 0) env[line.slice(0, i)] = line.slice(i + 1);
         }
         cachedLoginEnv = env;
-      }
+      } else if (error) loginEnvFailedAt = Date.now();
+      warming = null;
       resolve();
     });
-  });
+  }));
 }
 
 let cachedLoginEnv: NodeJS.ProcessEnv | undefined;
@@ -114,21 +118,11 @@ let loginEnvFailedAt = 0;
  */
 export function loginEnv(): NodeJS.ProcessEnv {
   if (cachedLoginEnv) return cachedLoginEnv;
-  // A failing shell profile is retried at most once a minute: each attempt blocks the main process up to 4 s.
-  if (loginEnvFailedAt && Date.now() - loginEnvFailedAt < 60_000) return { ...process.env };
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (process.platform !== "darwin" && process.platform !== "linux") return (cachedLoginEnv = env);
-  try {
-    const shell = process.env.SHELL || "/bin/zsh";
-    const out = execFileSync(shell, ["-ilc", "env"], { encoding: "utf-8", timeout: 4000, stdio: ["ignore", "pipe", "ignore"] });
-    for (const line of out.split("\n")) {
-      const i = line.indexOf("=");
-      if (i > 0) env[line.slice(0, i)] = line.slice(i + 1);
-    }
-    cachedLoginEnv = env;
-  } catch {
-    loginEnvFailedAt = Date.now(); // fall back to the inherited env; retry after a minute
-  }
+  // Never spawn the login shell synchronously from provider/IPC paths: start the
+  // asynchronous read (cached once it succeeds) and answer with the inherited env.
+  void warmLoginEnv();
   return env;
 }
 
@@ -240,7 +234,8 @@ function dittoProvider(): ProviderInfo {
   return {
     id: "ditto",
     label: "Ditto Router",
-    baseUrl: DITTO_ROUTER_URL,
+    // Resolved at call time: providers.ts and ditto.ts import each other.
+    baseUrl: dittoRouterBaseUrl(),
     authenticated: false,
     note: session.loggedIn ? "Signed in — create an endpoint to start" : "Sign in with Ditto to use your account's inference",
   };

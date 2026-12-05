@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { bridgeDir, discoveryPath } from "../shared/bridge-discovery";
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { app, BrowserWindow } from "electron";
 import type { Attachment } from "../shared/ipc";
@@ -165,12 +165,12 @@ export class Bridge {
     // Loopback only; still refuse browser cross-origin use so a web page can't drive the DAW.
     if (req.headers.origin) return json(res, 403, { error: "forbidden_origin" });
     const auth = req.headers.authorization ?? "";
+    const authorized = sameSecret(auth, `Bearer ${token}`);
     if (url.pathname === "/health") {
-      const authorized = auth === `Bearer ${token}`;
       const state = authorized ? await this.callRenderer({ kind: "state" }, 3000) : null;
       return json(res, 200, { ok: true, version: this.info?.version, pid: process.pid, song: state?.ok ? state.result : null });
     }
-    if (auth !== `Bearer ${token}`) return json(res, 401, { error: "invalid_token", message: "Authorization: Bearer <token> from bridge.json is required." });
+    if (!authorized) return json(res, 401, { error: "invalid_token", message: "Authorization: Bearer <token> from bridge.json is required." });
 
     try {
       if (url.pathname === "/tools" && req.method === "GET") {
@@ -197,10 +197,8 @@ export class Bridge {
         const body = (await readJson(req)) as GenerateRequest;
         const attachments = this.resolveAttachments(body.attachments);
         const wait = body.wait !== false;
-        if (!wait) {
-          const win = this.windowProvider();
-          if (!win || win.isDestroyed() || win.webContents.isLoading()) return json(res, 503, { ok: false, error: "OmniSynth window is not ready" });
-        }
+        const win = this.windowProvider();
+        if (!win || win.isDestroyed() || win.webContents.isLoading()) return json(res, 503, { ok: false, error: "OmniSynth window is not ready" });
         const call = this.callRenderer({ kind: "generate", args: { ...body, attachments } }, wait ? 15 * 60_000 : 5000);
         if (!wait) return json(res, 202, { ok: true, accepted: true });
         const r = await call;
@@ -302,6 +300,13 @@ function json(res: ServerResponse, status: number, body: unknown): void {
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json");
   res.end(JSON.stringify(body));
+}
+
+/** Constant-time comparison so response timing can't reveal how much of the token matched. */
+function sameSecret(given: string, expected: string): boolean {
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 function readJson(req: IncomingMessage): Promise<unknown> {

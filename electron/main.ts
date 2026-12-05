@@ -51,13 +51,27 @@ if (cliMode) {
 // driver (Playwright over CDP) can control the packaged app end to end.
 if (process.env.OMNISYNTH_QA_PORT) {
   app.commandLine.appendSwitch("remote-debugging-port", process.env.OMNISYNTH_QA_PORT);
-  app.commandLine.appendSwitch("remote-allow-origins", "*");
+  // Only local DevTools pages may open the debugging socket (Playwright's client sends no Origin).
+  const qaPort = process.env.OMNISYNTH_QA_PORT;
+  app.commandLine.appendSwitch("remote-allow-origins", `http://127.0.0.1:${qaPort},http://localhost:${qaPort}`);
 }
 // Web Audio must be allowed to start without a user gesture inside the DAW.
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 
 let win: BrowserWindow | null = null;
-const bridge = new Bridge({ window: () => win, readAttachments: (paths) => paths.map(readAttachment).filter((a): a is Attachment => a !== null) });
+const bridge = new Bridge({
+  window: () => win,
+  readAttachments: (paths) =>
+    paths
+      .map((p) => {
+        try {
+          return readAttachment(p);
+        } catch {
+          return null;
+        }
+      })
+      .filter((a): a is Attachment => a !== null),
+});
 /** A deep-link job that arrived before the renderer finished loading. */
 const pendingGenerate: Array<{ prompt: string; mode?: "new" | "iterate"; source?: string }> = [];
 

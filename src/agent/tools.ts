@@ -10,6 +10,9 @@ import { strudel } from "../engine/strudel";
 import { conversation } from "../lib/conversation";
 import { errorMessage } from "../../shared/errors";
 
+/** Key roots in the spelling normalizeNote produces. */
+const KEY_ROOTS = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
+
 /**
  * The DAW tool surface the orchestrator agent calls. Definitions are
  * OpenAI-compatible; `executeTool` applies each call to the engine (and the
@@ -402,7 +405,9 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     case "set_key": {
         const scale = String(args.scale ?? "minor");
         if (!SCALE_NAMES.includes(scale)) return `Error: scale must be one of ${SCALE_NAMES.join(", ")}`;
-        engine.setKey(normalizeNote(String(args.key ?? "C")), scale);
+        const key = normalizeNote(String(args.key ?? "C"));
+        if (!KEY_ROOTS.includes(key)) return `Error: key must be one of ${KEY_ROOTS.join(", ")}`;
+        engine.setKey(key, scale);
       return `Key ${engine.key} ${engine.scale}.`;
     }
     case "set_time_signature":
@@ -457,7 +462,8 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     }
 
     case "create_patch": {
-      const id = String(args.id ?? args.name);
+      const id = String(args.id ?? args.name ?? "").trim();
+      if (!id) return "Error: patch id required";
       const patch = engine.createPatch(id, patchFromArgs(args));
       return `Patch "${id}" (${patch.type}${patch.effects?.length ? `, fx: ${patch.effects.map((e) => e.type).join(">")}` : ""}) ready. Use instrument "${id}".`;
     }

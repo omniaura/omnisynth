@@ -163,8 +163,8 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
     const text = await res.text().catch(() => "");
     let detail = text;
     try {
-      const parsed = JSON.parse(text) as { message?: string; error?: string };
-      detail = parsed.message || parsed.error || text;
+      const parsed = JSON.parse(text) as { message?: string; error?: { message?: string } | string };
+      detail = (typeof parsed.error === "object" ? parsed.error?.message : parsed.error) || parsed.message || text;
     } catch {
       /* raw */
     }
@@ -227,6 +227,11 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
         if (!result.accessToken) throw new Error("login succeeded but no key was returned");
         // Signed out (or a newer login started) while this one was polling: drop the result.
         if (generation !== loginGeneration) throw new Error("login was cancelled");
+        await revokeStoredKey();
+        if (generation !== loginGeneration) throw new Error("login was cancelled");
+        deleteSecret(SECRET_ENDPOINT_KEY);
+        deleteSecret(SECRET_ENDPOINT_KEY_ID);
+        deleteSecret(SECRET_ENDPOINT);
         setSecret(SECRET_ACCOUNT_KEY, result.accessToken);
         return;
       case "slow_down":

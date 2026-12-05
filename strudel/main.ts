@@ -31,7 +31,10 @@ function dispose(): Promise<void> {
     await getAudioContext().close();
   })();
 }
-window.addEventListener("pagehide", () => void dispose().catch(() => {}));
+// A pagehide that will be restored from the back-forward cache must keep the engine alive.
+window.addEventListener("pagehide", (event) => {
+  if (!event.persisted) void dispose().catch(() => {});
+});
 window.addEventListener("unload", () => void dispose().catch(() => {}));
 
 // Only the app may drive this frame: its file:// window in production or the

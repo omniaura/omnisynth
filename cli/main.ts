@@ -533,10 +533,18 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 export async function runAndExit(argv = process.argv.slice(2)): Promise<never> {
   const code = await main(argv);
   const drain = (stream: NodeJS.WriteStream) => new Promise<void>((resolve) => (stream.writableLength ? stream.write("", () => resolve()) : resolve()));
-  await Promise.race([Promise.all([drain(process.stdout), drain(process.stderr)]), new Promise((r) => setTimeout(r, 5000).unref())]);
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([Promise.all([drain(process.stdout), drain(process.stderr)]), new Promise((r) => (drainTimer = setTimeout(r, 5000)))]);
+  clearTimeout(drainTimer);
   // Inside the app's Electron, exit through Electron (it tears down renderers and
-  // the GPU process in order); process.exit there can race renderer shutdown.
+  // the GPU process in order). Nothing may be left to call into JS while it does:
+  // a keep-alive fetch socket's idle timer firing during teardown aborts V8
+  // ("Invoke in DisallowJavascriptExecutionScope", issue #24). Destroy the fetch
+  // connection pool first, and yield once so its close callbacks run.
   if (inElectronMain()) {
+    const pool = (globalThis as Record<symbol, { destroy?: () => Promise<void> } | undefined>)[Symbol.for("undici.globalDispatcher.1")];
+    await pool?.destroy?.().catch(() => {});
+    await new Promise((r) => setImmediate(r));
     const { app } = await import("electron");
     app.exit(code);
     return new Promise<never>(() => {});

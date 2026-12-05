@@ -4,23 +4,24 @@ This is an Apple silicon pipeline for the Electron product, which is on `main`.
 
 ## Release workflow
 
-Run the **Release** workflow on `main` for the reviewed
-`package.json` version. The `omnisynth-release` environment requires a reviewer
-other than the person dispatching the workflow. The signed job requires every
-signing secret and rejects an existing release or tag for that version.
+Bump `package.json` to a new stable version and merge it to `main`. The
+**Release** workflow starts automatically and checks for an existing tag
+before requesting approval. You can also run it from `main` in Actions. The
+`omnisynth-release` environment requires reviewer approval and allows
+the maintainer who triggered the release to approve it.
 
-The job signs and notarizes the Apple silicon app and DMG, verifies both
-distribution formats, and exercises the bundled CLI without Node on PATH.
-It installs and tests the standalone CLI through Homebrew. Only after these
-checks does it create a GitHub draft at the checked-out commit with the DMG,
-ZIP, CLI tarball, checksums and build provenance. Pull requests run unsigned
-package QA without access to signing credentials.
+After approval the workflow requires all Apple credentials, signs and notarizes
+the Apple silicon app and DMG, verifies both distribution formats, and
+exercises both the bundled and Homebrew-installed CLI. It publishes the GitHub
+Release with the DMG, ZIP, CLI tarball, checksums, and provenance at the
+commit it built. Pull requests run unsigned package QA.
 
-Inspect the draft's provenance and check the downloaded assets with
-`shasum -a 256 -c SHA256SUMS.txt` before publishing it. If a draft upload was
-interrupted, recover it using the verified assets from the same build or use
-a new version. Never replace published assets. Publish the verified draft
-before opening the corresponding [Homebrew tap PR](../packaging/homebrew/README.md).
+The Homebrew job updates both tap entries after publication when
+`HOMEBREW_TAP_GITHUB_TOKEN` is configured as a repository Actions secret.
+Use an approved credential with contents write access limited to
+`omniaura/homebrew-tap`. If the tap job fails after publication, rerun that job
+to reuse the published assets and their checksums. An interrupted asset upload
+can leave a draft. Inspect it before recovery and preserve published assets.
 
 ## Build and review
 
@@ -217,17 +218,11 @@ Both Mac workflows now pass the built OmniSynth executable to the conversation
 fixture. It verifies packaged identity and the launched executable path.
 Checkout-mode native QA remains available on Boat; it is not packaged proof.
 
-The owner selected protected GitHub signing on November 8. Live organization
-metadata reports `omniaura` on Free. Creating `omnisynth-release` with a required
-owner reviewer, self-review prevention and disabled administrator bypass returned
-HTTP 422 because the billing plan does not support required reviewers. GitHub
-left an empty unprotected environment despite the error; its secret list was
-empty, and that newly created environment was removed. No signing secret was
-uploaded. GitHub's [environment availability documentation](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
-requires Enterprise for required-reviewer protection in a private repository;
-Team alone does not provide that rule. Owner-managed Enterprise access and
-artifact retention remain blockers. Do not silently replace this with an
-unprotected environment or repository secrets.
+The November 8 attempt to configure required reviewers failed while the
+repository was private and its GitHub plan lacked that feature. The public
+repository now has a protected release environment. The owner approved
+self-review on December 5. The environment still requires a reviewer, allows
+deployments from `main`, and disables administrator bypass.
 
 References: [electron-builder v26 macOS options](https://www.electron.build/v26/docs/mac/),
 [Electron notarization](https://github.com/electron/notarize),

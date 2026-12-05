@@ -85,8 +85,8 @@ QA against a running app: `OMNISYNTH_QA_PORT=9333 bun run dev` then
 
 Signed releases, private candidate QA, owner credential setup and coexistence
 with Ditto are documented in [docs/MACOS_RELEASE.md](docs/MACOS_RELEASE.md).
-The release workflow creates private artifacts or a draft only; public
-publication and updater activation remain separate owner decisions.
+A new version on `main` starts the release workflow. After signing approval
+and package verification, it publishes the GitHub Release automatically.
 
 ## Tracking
 

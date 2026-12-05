@@ -1,8 +1,9 @@
 # Homebrew packaging
 
 Source of truth for OmniSynth's entries in
-[omniaura/homebrew-tap](https://github.com/omniaura/homebrew-tap). Generate the entries from the checked assets of the published GitHub Release
-and submit both files to the tap in a pull request.
+[omniaura/homebrew-tap](https://github.com/omniaura/homebrew-tap). The release workflow updates both entries after publishing a signed release
+when `HOMEBREW_TAP_GITHUB_TOKEN` is configured. The commands below also
+generate the entries for a manual tap update.
 
 | File | Tap path | Installs | Published |
 |---|---|---|---|

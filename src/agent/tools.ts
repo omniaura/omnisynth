@@ -400,7 +400,9 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       return `BPM ${engine.bpm}.`;
     }
     case "set_key": {
-      engine.setKey(normalizeNote(String(args.key ?? "C")), String(args.scale ?? "minor"));
+        const scale = String(args.scale ?? "minor");
+        if (!SCALE_NAMES.includes(scale)) return `Error: scale must be one of ${SCALE_NAMES.join(", ")}`;
+        engine.setKey(normalizeNote(String(args.key ?? "C")), scale);
       return `Key ${engine.key} ${engine.scale}.`;
     }
     case "set_time_signature":

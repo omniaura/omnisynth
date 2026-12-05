@@ -73,7 +73,7 @@ export function installBridgeHandlers(): () => void {
         // evaluate_strudel is newest-wins by design (a later evaluation supersedes an
         // earlier one still running), so it must not wait behind it in the queue.
         const result = await (call.name === "evaluate_strudel" ? run() : serialize(run));
-        if (result.startsWith("Error")) throw new Error(result.replace(/^Error:?\s*/, ""));
+        if (call.name !== "done" && result.startsWith("Error")) throw new Error(result.replace(/^Error:?\s*/, ""));
         store.pushLog({ type: "tool_call", text: `${call.name} (via bridge)`, tool: call.name });
         store.pushLog({ type: "tool_result", text: result.length > 300 ? `${result.slice(0, 300)}…` : result, tool: call.name, ok: true });
         return result;

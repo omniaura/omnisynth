@@ -283,17 +283,25 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
     body: { name: `OmniSynth on ${process.env.HOSTNAME || "this Mac"}` },
   });
   if (!key.key) throw new Error("key creation succeeded but no plaintext key was returned");
-  // The new key replaces the stored one: revoke the old key so it doesn't stay live.
-  await revokeStoredKey();
+  const previousKeyId = getSecret(SECRET_ENDPOINT_KEY_ID);
+  const previousEndpointRaw = getSecret(SECRET_ENDPOINT);
   setSecret(SECRET_ENDPOINT_KEY, key.key);
   setSecret(SECRET_ENDPOINT, JSON.stringify(endpoint));
   if (key.id) setSecret(SECRET_ENDPOINT_KEY_ID, key.id);
   else deleteSecret(SECRET_ENDPOINT_KEY_ID);
+  if (previousKeyId && previousEndpointRaw) {
+    try {
+      const previousEndpoint = JSON.parse(previousEndpointRaw) as DittoEndpoint;
+      await api(`/api/v5/inference/endpoints/${encodeURIComponent(previousEndpoint.id)}/keys/${encodeURIComponent(previousKeyId)}`, { method: "DELETE" });
+    } catch (error) {
+      console.warn("[omnisynth] could not revoke the previous endpoint key:", errorMessage(error));
+    }
+  }
 }
 
 /** Reuses an existing omnisynth-* endpoint when present, otherwise creates one; always mints a fresh key for this install. */
 export async function createEndpoint(model = DEFAULT_ENDPOINT_MODEL): Promise<DittoEndpoint> {
-  const existing = (await listEndpoints()).find((e) => e.slug.startsWith(ENDPOINT_SLUG_PREFIX));
+  const existing = (await listEndpoints()).find((e) => e.slug.startsWith(ENDPOINT_SLUG_PREFIX) && e.model === model);
   let endpoint = existing;
   if (!endpoint) {
     const created = await api<EndpointRecord | { endpoint: EndpointRecord }>("/api/v5/inference/endpoints", {

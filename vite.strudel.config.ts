@@ -1,6 +1,6 @@
 import { defineConfig } from "vite";
 export default defineConfig({
   root: "strudel",
-  base: "/strudel/",
+  base: "./",
   build: { outDir: "../dist/strudel", emptyOutDir: true, target: "es2022" },
 });

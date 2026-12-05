@@ -93,6 +93,7 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
 
   try {
     await engine.init();
+    await refreshProviders().catch(() => undefined);
     await conversation.begin(prompt, attachments);
     if (!input) {
       if (store.promptRevision() === revision) store.setPrompt("");

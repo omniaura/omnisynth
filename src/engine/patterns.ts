@@ -225,7 +225,9 @@ export const Mutators = {
     const move = (n: string): string => {
       // scaleNotes spells with NOTE_NAMES; map enharmonics (D#4 → Eb4) before looking up.
       const match = /^([A-Ga-g](?:#|b)?)(-?\d+)$/.exec(n);
-      const idx = notes.indexOf(match ? `${normalizeNote(match[1])}${match[2]}` : n);
+      const accidental = match?.[1].toLowerCase();
+      const octave = match ? Number(match[2]) + (accidental === "cb" ? -1 : accidental === "b#" ? 1 : 0) : 0;
+      const idx = notes.indexOf(match ? `${normalizeNote(match[1])}${octave}` : n);
       if (idx < 0) return n;
       return notes[Math.max(0, Math.min(notes.length - 1, idx + degrees))];
     };

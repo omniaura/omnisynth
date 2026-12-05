@@ -234,7 +234,12 @@ function registerIpc(): void {
     try {
       await deviceLogin((code) => {
         e.sender.send(IPC.dittoLoginCode, code);
-        void shell.openExternal(code.verification_url);
+        // Only open an https verification page; never another scheme from a network response.
+        try {
+          if (new URL(code.verification_url).protocol === "https:") void shell.openExternal(code.verification_url);
+        } catch {
+          /* malformed URL: the code is still shown in Settings */
+        }
       });
       return { ok: true };
     } catch (err) {
@@ -253,7 +258,15 @@ function registerIpc(): void {
     if (kinds.includes("text")) filters.push({ name: "Text", extensions: [...TEXT_EXT].map((x) => x.slice(1)) });
     const result = await dialog.showOpenDialog(win!, { properties: ["openFile", "multiSelections"], filters });
     if (result.canceled) return [];
-    return result.filePaths.map(readAttachment).filter((a): a is Attachment => a !== null);
+    return result.filePaths
+      .map((p) => {
+        try {
+          return readAttachment(p);
+        } catch {
+          return null;
+        }
+      })
+      .filter((a): a is Attachment => a !== null);
   });
   // Paths the user dropped onto the window, recorded by the preload's capture-phase
   // drop listener. Each grant is good for one read within a minute; anything else
@@ -262,7 +275,9 @@ function registerIpc(): void {
   const fromMainWindow = (e: Electron.IpcMainInvokeEvent) => Boolean(win && !win.isDestroyed() && e.sender === win.webContents);
   ipcMain.handle(IPC.filesGrantDropped, (e, paths: unknown) => {
     if (!fromMainWindow(e) || !Array.isArray(paths)) return;
-    const expires = Date.now() + 60_000;
+    const now = Date.now();
+    const expires = now + 60_000;
+    for (const [path, until] of dropped) if (until < now) dropped.delete(path);
     for (const p of paths.slice(0, 64)) if (typeof p === "string" && p) dropped.set(p, expires);
   });
   ipcMain.handle(IPC.filesReadPaths, (e, paths: unknown) => {

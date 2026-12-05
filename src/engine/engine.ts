@@ -720,20 +720,26 @@ export class AudioEngine {
     const seed = existing?.seed ?? config.pattern.notes.map((s) => ({ ...s }));
     const rules = existing?.rules ?? [];
     const existingIndex = existing ? [...this.tracks.keys()].indexOf(config.id) : -1;
-    if (existing) this.removeTrack(config.id, false, true);
-
     const synth = this.createSynth(config.instrument);
     const preset = INSTRUMENT_PRESETS[config.instrument];
     const effects: Tone.ToneAudioNode[] = [];
-    for (const fx of preset?.effects ?? []) {
-      const node = this.createEffect(fx);
-      if (node) effects.push(node);
+    let patchFxCount = 0;
+    try {
+      for (const fx of preset?.effects ?? []) {
+        const node = this.createEffect(fx);
+        if (node) effects.push(node);
+      }
+      patchFxCount = effects.length;
+      for (const fx of config.fx ?? []) {
+        const node = this.createEffect(fx);
+        if (node) effects.push(node);
+      }
+    } catch (err) {
+      effects.forEach((node) => node.dispose());
+      synth.dispose();
+      throw err;
     }
-    const patchFxCount = effects.length;
-    for (const fx of config.fx ?? []) {
-      const node = this.createEffect(fx);
-      if (node) effects.push(node);
-    }
+    if (existing) this.removeTrack(config.id, false, true);
     const panner = new Tone.Panner(config.pan ?? 0);
     const channel = new Tone.Volume(config.volume ?? -8);
     const meter = new Tone.Meter({ normalRange: true, smoothing: 0.3 });
@@ -1124,7 +1130,7 @@ export class AudioEngine {
     if (!t) throw new Error(`no track "${trackId}"`);
     // Rules that survive (same id) keep their generation count, so max_generations still holds.
     const previous = new Map(t.rules.map((r) => [r.id, r.fired ?? 0]));
-    t.rules = rules.map((r) => ({ ...r, fired: previous.get(r.id) ?? 0 }));
+      t.rules = parseRules(rules).map((r) => ({ ...r, fired: previous.get(r.id) ?? 0 }));
     this.emitChange();
   }
 
@@ -1297,9 +1303,14 @@ export class AudioEngine {
       const { id, ...rest } = patch;
       INSTRUMENT_PRESETS[id] = { ...rest, custom: true };
     }
-    for (const { muted, rules, seed, config } of tracks) {
-      this.addTrack(config);
-      const track = this.tracks.get(config.id)!;
+      for (const { muted, rules, seed, config } of tracks) {
+        try {
+          this.addTrack(config);
+        } catch (err) {
+          console.warn(`skip track ${config.id}:`, (err as Error).message);
+          continue;
+        }
+        const track = this.tracks.get(config.id)!;
       if (muted) track.muted = true;
       if (rules) {
         try {

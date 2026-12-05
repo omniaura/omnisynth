@@ -32,12 +32,13 @@ export default function App() {
   function onKeyDown(e: KeyboardEvent): void {
     const target = e.target as HTMLElement;
     const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable;
+    if (e.repeat && (e.key === " " || e.key === "f" || e.key === "F")) return;
     if ((typing && e.key !== "Escape") || (store.settingsOpen() && (e.key === " " || e.key === "f" || e.key === "F"))) return;
     if (e.key === " ") {
       // Space on a focused control activates it (keyboard access); elsewhere it toggles the transport.
       if (target.closest("button, a[href], summary, [role='button'], [role='checkbox'], [role='switch'], [role='tab'], [role='menuitem'], [role='option']")) return;
       e.preventDefault();
-      if (engine.isPlaying || strudel.status().playing) void strudel.stop();
+      if (engine.isPlaying || strudel.status().playing) void strudel.stop().catch((error) => store.showToast(error instanceof Error ? error.message : String(error)));
       else void strudel.play().catch((error) => store.showToast(error.message));
     }
     if ((e.key === "f" || e.key === "F") && !e.metaKey && !e.ctrlKey && !e.altKey) {
@@ -60,6 +61,14 @@ export default function App() {
     if (cursorTimer) clearTimeout(cursorTimer);
     cursorTimer = setTimeout(() => setCursorHidden(true), 2500);
   }
+
+  createEffect(() => {
+    if (store.view() !== "visualizer") {
+      if (cursorTimer) clearTimeout(cursorTimer);
+      cursorTimer = undefined;
+      setCursorHidden(false);
+    }
+  });
 
   onMount(() => {
     registerLibraryPatches();

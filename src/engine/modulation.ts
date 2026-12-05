@@ -370,7 +370,8 @@ export class ModMatrix {
     // Same node as before (e.g. invalidate on an unchanged master chain): it still reads 0, keep the saved base.
     live.lfoBase = live.lfoTarget === handle.signal && live.lfoBase !== undefined ? live.lfoBase : handle.get();
     live.lfoTarget = handle.signal;
-    const lfo = new Tone.LFO({ frequency: source.rate as Tone.Unit.Frequency, min: lo, max: hi, type: (source.shape ?? "sine") as Tone.ToneOscillatorType });
+const frequency = typeof source.rate === "number" ? source.rate : 1 / Tone.Time(source.rate).toSeconds();
+    const lfo = new Tone.LFO({ frequency, min: lo, max: hi, type: (source.shape ?? "sine") as Tone.ToneOscillatorType });
     if (source.phase) lfo.phase = source.phase;
     lfo.connect(handle.signal as unknown as Tone.InputNode);
     lfo.start();

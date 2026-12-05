@@ -33,7 +33,7 @@ export const DEFAULT_PERCEIVE_MODEL: Record<string, string> = {
 };
 
 /** Providers whose default models accept raw audio parts. Others get the local analysis text only. */
-const AUDIO_CAPABLE_PROVIDERS = new Set<string>(["openrouter"]);
+const AUDIO_CAPABLE_PROVIDERS = new Set<string>(["openrouter", "opencode"]);
 
 const BRIEF_SCHEMA = {
   type: "object",
@@ -80,7 +80,10 @@ async function attachmentParts(attachments: Attachment[], sendAudio: boolean): P
         const format = a.mime.includes("wav") ? "wav" : a.mime.includes("mpeg") || a.mime.includes("mp3") ? "mp3" : undefined;
         if (format) parts.push({ type: "input_audio", input_audio: { data: a.data, format } });
       }
-    } else textNotes.push(`--- ${a.name} ---\n${a.data.slice(0, 6000)}`);
+      } else {
+        const text = a.data.length > 6000 ? a.data.slice(0, 6000).replace(/[\uD800-\uDBFF]$/, "") : a.data;
+        textNotes.push(`--- ${a.name} ---\n${text}`);
+      }
   }
   return { parts, textNotes };
 }
@@ -172,10 +175,10 @@ const KEY_ROOT = /^[A-Ga-g][#b]?(?:m(?:in(?:or)?)?|maj(?:or)?)?\d*(?=$|[\s,(/-])
 function missingRequired(raw: string): string[] {
   const obj = extractJsonObject(raw);
   if (!obj) return [];
-  const out: string[] = [];
-  if (!(Number(obj.bpm) > 0)) out.push("bpm");
-  if (typeof obj.key !== "string" || !KEY_ROOT.test(obj.key.trim())) out.push("key");
-  if (typeof obj.scale !== "string" || !obj.scale.trim()) out.push("scale");
+  const out = BRIEF_SCHEMA.required.filter((field) => !Object.prototype.hasOwnProperty.call(obj, field));
+  if (!(Number(obj.bpm) > 0) && !out.includes("bpm")) out.push("bpm");
+  if ((typeof obj.key !== "string" || !KEY_ROOT.test(obj.key.trim())) && !out.includes("key")) out.push("key");
+  if ((typeof obj.scale !== "string" || !obj.scale.trim()) && !out.includes("scale")) out.push("scale");
   return out;
 }
 

@@ -89,8 +89,15 @@ export default function ModPanel() {
                 </button>
                 <button class="chip danger" onClick={() => {
                   const currentTrack = engine.getState().tracks.find((t) => t.id === track);
-                  // Remove this row only; rules may share an id.
-                  if (currentTrack) engine.setEvolution(track, currentTrack.rules.filter((_, i) => i !== index));
+                  if (!currentTrack) return;
+                  const currentRule = currentTrack.rules[index];
+                  const sameRule = (candidate: typeof rule) =>
+                    JSON.stringify(candidate, (key, value) => key === "fired" ? undefined : value) ===
+                    JSON.stringify(rule, (key, value) => key === "fired" ? undefined : value);
+                  // Remove only if this row still identifies the rule at its rendered index.
+                  if (currentRule && sameRule(currentRule)) {
+                    engine.setEvolution(track, currentTrack.rules.filter((_, i) => i !== index));
+                  }
                 }} title="Remove rule">
                   ×
                 </button>

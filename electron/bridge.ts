@@ -182,7 +182,12 @@ export class Bridge {
         return r.ok ? json(res, 200, r.result) : json(res, 500, { error: r.error });
       }
       if (url.pathname.startsWith("/tools/") && req.method === "POST") {
-        const name = decodeURIComponent(url.pathname.slice("/tools/".length));
+        let name: string;
+        try {
+          name = decodeURIComponent(url.pathname.slice("/tools/".length));
+        } catch {
+          return json(res, 400, { error: "invalid_tool_name" });
+        }
         const args = (await readJson(req)) as Record<string, unknown>;
         const r = await this.callRenderer({ kind: "tool", name, args }, 60_000);
         // A closed window or a renderer timeout is unavailability, not a bad request.
@@ -226,6 +231,7 @@ export class Bridge {
       }
       return json(res, 404, { error: "not_found" });
     } catch (err) {
+      if (errorMessage(err) === "body too large") return json(res, 413, { error: "body_too_large" });
       return json(res, 500, { error: errorMessage(err) });
     }
   }
@@ -305,13 +311,15 @@ function readJson(req: IncomingMessage): Promise<unknown> {
     req.on("data", (c: Buffer) => {
       size += c.length;
       if (size > MAX_BODY_BYTES) {
+        // Keep the socket so the caller still gets a 413: stop buffering and drain the rest.
+        if (chunks.length) chunks.length = 0;
         reject(new Error("body too large"));
-        req.destroy();
         return;
       }
       chunks.push(c);
     });
     req.on("end", () => {
+      if (size > MAX_BODY_BYTES) return;
       const text = Buffer.concat(chunks).toString("utf8");
       if (!text.trim()) return resolve({});
       try {

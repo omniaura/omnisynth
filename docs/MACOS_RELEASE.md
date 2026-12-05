@@ -57,7 +57,7 @@ update metadata generation are disabled.
 
 Artifacts in `release/`:
 
-* `OmniSynth-0.2.0-mac-arm64.dmg` and `.zip` (version follows package.json).
+* `OmniSynth-0.2.1-mac-arm64.dmg` and `.zip` (version follows package.json).
 * `SHA256SUMS.txt`, `provenance.json`, `package-qa.json`, `package-qa.png`.
 
 `bun run dist:dir` writes an unpacked development app under `release/dir/`.

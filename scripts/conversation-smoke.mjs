@@ -114,8 +114,13 @@ try {
       parent.postMessage({ channel: "qa-audio-closed", state: this.state }, "*");
     };
   });
-  const rawEvaluate = (code) => fetch(base + "/tools/evaluate_strudel", { method: "POST", headers, body: JSON.stringify({ code }) }).then((response) => response.json());
-  assert.equal((await rawEvaluate("stack(")).ok, false);
+  const rawEvaluate = async (code, expectedStatus = 200) => {
+    const response = await fetch(base + "/tools/evaluate_strudel", { method: "POST", headers, body: JSON.stringify({ code }) });
+    const result = await response.json();
+    assert.equal(response.status, expectedStatus, JSON.stringify(result));
+    return result;
+  };
+  assert.equal((await rawEvaluate("stack(", 400)).ok, false);
   const firstRepair = await rawEvaluate(priorCode);
   assert.equal(firstRepair.ok, true, "First valid replacement retained the previous error: " + firstRepair.error);
   const slowCode = 'await new Promise(resolve => setTimeout(resolve, 350)); note("c3").s("sine").gain(0.08)';
@@ -123,7 +128,7 @@ try {
   const slowResult = await rawEvaluate(slowCode);
   assert.equal(slowResult.ok, true, JSON.stringify(slowResult));
   assert.ok(Date.now() - slowStart >= 300, "Slow evaluation control did not delay");
-  const olderEvaluation = rawEvaluate('await new Promise(resolve => setTimeout(resolve, 2000)); note("c3").s("sine").gain(0.08)');
+  const olderEvaluation = rawEvaluate('await new Promise(resolve => setTimeout(resolve, 2000)); note("c3").s("sine").gain(0.08)', 400);
   await page.waitForTimeout(50);
   const newerEvaluation = rawEvaluate('note("f3").s("sine").gain(0.08)');
   const [olderResult, newerResult] = await Promise.all([olderEvaluation, newerEvaluation]);
@@ -131,7 +136,7 @@ try {
   assert.equal(newerResult.ok, true, newerResult.error);
   await page.waitForTimeout(150);
   assert.equal(JSON.parse(await tool("strudel_status")).playing, true, "A stale evaluation stopped the newer pattern");
-  const stoppedEvaluation = rawEvaluate('await new Promise(resolve => setTimeout(resolve, 3000)); note("c3").s("sine").gain(0.08)');
+  const stoppedEvaluation = rawEvaluate('await new Promise(resolve => setTimeout(resolve, 3000)); note("c3").s("sine").gain(0.08)', 400);
   await page.waitForTimeout(150);
   const stopStart = Date.now();
   await tool("stop");
@@ -141,9 +146,9 @@ try {
   assert.match(stoppedResult.error, /[Ss]uperseded/, "Stop reset the frame instead of interrupting playback");
   await page.waitForTimeout(150);
   assert.equal(JSON.parse(await tool("strudel_status")).playing, false, "An evaluation restarted playback after Stop");
-  const timedOutOlder = rawEvaluate('await new Promise(resolve => setTimeout(resolve, 17000)); note("c3").s("sine").gain(0.08)');
+  const timedOutOlder = rawEvaluate('await new Promise(resolve => setTimeout(resolve, 17000)); note("c3").s("sine").gain(0.08)', 503);
   await page.waitForTimeout(100);
-  const timedOutNewer = rawEvaluate('note("f3").s("sine").gain(0.08)');
+  const timedOutNewer = rawEvaluate('note("f3").s("sine").gain(0.08)', 503);
   const timedOutResults = await Promise.all([timedOutOlder, timedOutNewer]);
   assert.ok(timedOutResults.every((result) => !result.ok && /timed out/.test(result.error)), JSON.stringify(timedOutResults));
   await page.waitForTimeout(2500);

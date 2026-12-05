@@ -167,7 +167,7 @@ export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = 
   };
   collect(stage, name);
   entries.sort();
-  const owner = process.platform === "darwin" ? ["--uid", "0", "--gid", "0", "--uname", "root", "--gname", "wheel"] : ["--owner=0", "--group=0", "--numeric-owner", "--sort=name"];
+  const owner = process.platform === "darwin" ? ["--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root"] : ["--owner=0", "--group=0", "--numeric-owner", "--sort=name"];
   execFileSync("tar", ["-czf", file, ...owner, ...(process.platform === "darwin" ? ["-n"] : ["--no-recursion"]), "-C", dirname(stage), ...entries], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
   rmSync(dirname(stage), { recursive: true, force: true });
   const sha256 = createHash("sha256").update(readFileSync(file)).digest("hex");

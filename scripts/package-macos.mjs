@@ -8,6 +8,7 @@ import { buildCli } from "./build-cli.mjs";
 
 if (process.platform !== "darwin") throw new Error("macOS packaging must run on a Mac.");
 const unsigned = process.argv.includes("--unsigned");
+const directoryOnly = process.argv.includes("--dir");
 const config = releaseConfig(process.env, { unsigned });
 // Check the environment inherited by builder, after overriding ambient CLI
 // shadowing. Rejecting the caller's PATH would defeat this compatibility fix.
@@ -22,6 +23,8 @@ const snapshot = mkdtempSync(resolve(".tmp/omnisynth-package-"));
 await withCleanup(async () => {
   const resources = join(snapshot, "license-resources");
   prepareSource(resources);
+  const sourceSha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" });
+  writeFileSync(join(resources, "BUILD_SHA"), sourceSha);
   // The `omnisynth` CLI ships inside the app: precompiled JS plus the render
   // page, run by the app's own Electron through Resources/bin/omnisynth.
   const cli = join(snapshot, "omnisynth-cli");
@@ -30,7 +33,7 @@ await withCleanup(async () => {
   const pkg = JSON.parse(readFileSync("package.json", "utf8"));
   const metadata = Object.fromEntries(["name", "productName", "version", "description", "type", "main", "license"].map((key) => [key, pkg[key]]));
   writeFileSync(join(snapshot, "package.json"), JSON.stringify({ ...metadata, private: true, dependencies: {} }, null, 2));
-  config.directories = { app: snapshot, output: resolve("release"), buildResources: resolve("build") };
+  config.directories = { app: snapshot, output: resolve(directoryOnly ? "release/dir" : "release"), buildResources: resolve("build") };
   config.mac.icon = resolve(config.mac.icon);
   config.mac.entitlements = resolve(config.mac.entitlements);
   config.mac.entitlementsInherit = resolve(config.mac.entitlementsInherit);
@@ -40,7 +43,7 @@ await withCleanup(async () => {
     { from: resolve("build/bin/omnisynth"), to: "bin/omnisynth" },
   ];
   const { build, Platform, Arch } = await import("electron-builder");
-  const targets = process.argv.includes("--dir") ? ["dir"] : ["dmg", "zip"];
+  const targets = directoryOnly ? ["dir"] : ["dmg", "zip"];
   console.log(`OmniSynth release: signing=${!unsigned} notarization=${!unsigned}`);
   await build({ config, targets: Platform.MAC.createTarget(targets, Arch.arm64), publish: "never" });
   if (!unsigned && targets.includes("dmg")) {

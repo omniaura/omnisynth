@@ -12,6 +12,8 @@ test("source bundle includes transitive production source and notices, excludes 
     write("LICENSE", "Application AGPL fixture");
     write("package.json", JSON.stringify({ dependencies: { synth: "1" }, devDependencies: { builder: "1" } }));
     write("src/main.ts", "original application source");
+    write("hydra/main.ts", "original visualizer source");
+    write("vite.hydra.config.ts", "original visualizer build config");
     write("src/.env.production", "PRIVATE FIXTURE DO NOT PACKAGE");
     write(".env", "PRIVATE FIXTURE DO NOT PACKAGE");
     write("third-party/midi-gen-MIT.txt", "Original MIT fixture");
@@ -26,6 +28,8 @@ test("source bundle includes transitive production source and notices, excludes 
     const inventory = prepareSource(out, root);
     assert.deepEqual(inventory.map((p) => p.name), ["oscillator", "synth"]);
     assert.equal(readFileSync(join(out, "source/dependencies/oscillator@2/index.js"), "utf8"), "oscillator source");
+    assert.equal(readFileSync(join(out, "source/hydra/main.ts"), "utf8"), "original visualizer source");
+    assert.equal(readFileSync(join(out, "source/vite.hydra.config.ts"), "utf8"), "original visualizer build config");
     assert.equal(existsSync(join(out, "source/src/.env.production")), false);
     assert.equal(existsSync(join(out, "source/.env")), false);
     assert.equal(existsSync(join(out, "source/dependencies/synth@1/.npmrc")), false);

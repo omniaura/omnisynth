@@ -52,8 +52,8 @@ jobs:
           # Include drafts. An existing release or tag must never be overwritten
           # or associated with packages built from a different commit.
           releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
-          tags="$(git ls-remote --tags origin "refs/tags/v$version")"
-          if grep -Fxq "v$version" <<<"$releases" || [ -n "$tags" ]; then
+          tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name')"
+          if grep -Fxq "v$version" <<<"$releases" || grep -Fxq "v$version" <<<"$tags"; then
             echo "::error::Version v$version already has a release or tag. Resume its draft or bump the version."
             exit 1
           fi

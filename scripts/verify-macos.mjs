@@ -12,6 +12,7 @@ const digest = (path) => createHash("sha256").update(readFileSync(path)).digest(
 const selectedIconSha256 = "9d94363ab870b79a8f972fcab737a2d4fa846769df058666e96109fc97ff77fc";
 assert.equal(digest("build/icon.icns"), selectedIconSha256, "Source icon differs from the owner-selected Light loom icon");
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+const sourceSha = run("git", ["rev-parse", "HEAD"]).trim();
 const dmg = resolve(`release/OmniSynth-${pkg.version}-mac-arm64.dmg`);
 const zip = resolve(`release/OmniSynth-${pkg.version}-mac-arm64.zip`);
 assert.ok(existsSync(dmg) && existsSync(zip), "Both DMG and ZIP must exist");
@@ -47,6 +48,7 @@ await withCleanup(async () => {
       assert.equal(digest(join(app, file)), digest(join(unpacked, file)), "DMG/ZIP payload mismatch");
     }
     const licensing = join(app, "Contents/Resources/licensing");
+    assert.equal(readFileSync(join(licensing, "BUILD_SHA"), "utf8").trim(), sourceSha, "Packaged build does not match this checkout commit");
     assert.equal(digest(join(licensing, "LICENSE")), digest("LICENSE"), "Packaged application license mismatch");
     assert.equal(digest(join(licensing, "source/electron/bridge.ts")), digest("electron/bridge.ts"), "Corresponding source mismatch");
     assert.equal(digest(join(licensing, "source/cli/main.ts")), digest("cli/main.ts"), "Bundled CLI corresponding source mismatch");
@@ -84,5 +86,5 @@ await withCleanup(async () => {
 ]);
 const files = [dmg, zip];
 writeFileSync("release/SHA256SUMS.txt", files.map((path) => `${digest(path)}  ${path.slice(path.lastIndexOf("/") + 1)}\n`).join(""));
-writeFileSync("release/provenance.json", JSON.stringify({ repository: "omniaura/omnisynth", sourceSha: run("git", ["rev-parse", "HEAD"]).trim(), workflowSha: process.env.GITHUB_SHA || null, runId: process.env.GITHUB_RUN_ID || null, version: pkg.version, architecture: "arm64", iconSha256: digest("build/icon.icns"), signed, notarizationVerified: signed, published: false, updaterEnabled: false }, null, 2));
+writeFileSync("release/provenance.json", JSON.stringify({ repository: "omniaura/omnisynth", sourceSha, workflowSha: process.env.GITHUB_SHA || null, runId: process.env.GITHUB_RUN_ID || null, version: pkg.version, architecture: "arm64", iconSha256: digest("build/icon.icns"), signed, notarizationVerified: signed, published: false, updaterEnabled: false }, null, 2));
 console.log(`Verified DMG and ZIP; signing/notarization checked=${signed}. Publication and updater remain inactive.`);

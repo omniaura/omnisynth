@@ -60,6 +60,10 @@ Artifacts in `release/`:
 * `OmniSynth-0.2.0-mac-arm64.dmg` and `.zip` (version follows package.json).
 * `SHA256SUMS.txt`, `provenance.json`, `package-qa.json`, `package-qa.png`.
 
+`bun run dist:dir` writes an unpacked development app under `release/dir/`.
+Archive verification checks the build commit embedded in the app so an archive
+from an older checkout cannot be reported as the current release.
+
 Verification mounts the DMG read-only, extracts the ZIP with Apple's ditto,
 compares executable and ASAR payloads with the original `.app`, checks bundle
 and URL identities, and launches the mounted executable. Signed verification

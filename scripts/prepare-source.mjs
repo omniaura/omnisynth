@@ -11,7 +11,7 @@ export function prepareSource(destination, root = process.cwd()) {
   root = realpathSync(root);
   const source = join(destination, "source");
   mkdirSync(source, { recursive: true });
-  const entries = ["src", "electron", "shared", "strudel", "vite.strudel.config.ts", "cli", "vite.cli-render.config.ts", "packaging", "docs", "scripts", "build", "assets", "public", ".github", "index.html",
+  const entries = ["src", "electron", "shared", "strudel", "vite.strudel.config.ts", "hydra", "vite.hydra.config.ts", "cli", "vite.cli-render.config.ts", "packaging", "docs", "scripts", "build", "assets", "public", ".github", "index.html",
     "LICENSE", "README.md", "third-party", "package.json", "bun.lock", "tsconfig.json",
     "tsconfig.node.json", "vite.config.ts", "electron-builder.json"];
   const excluded = new Set([".git", "node_modules", ".tmp", ".env", ".npmrc", ".DS_Store"]);
@@ -28,7 +28,6 @@ export function prepareSource(destination, root = process.cwd()) {
         try {
           const real = realpathSync(path);
           const target = name(real);
-          const parent = realpathSync(dirname(path));
           return (real === limit || real.startsWith(prefix)) && !(real !== path && path.startsWith(real + sep)) && !excluded.has(base) && !excluded.has(target) && !base.startsWith(".env.") && !target.startsWith(".env.");
         } catch { return false; }
       } });

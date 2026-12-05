@@ -6,7 +6,7 @@ import type { ProviderId, ProviderInfo } from "../shared/ipc";
 import { getSecret } from "./secrets";
 import { dittoRouterBaseUrl, readDittoSession, routerKey } from "./ditto";
 
-export const DITTO_ROUTER_URL = "https://router.heyditto.ai/v1";
+export const DITTO_ROUTER_URL = dittoRouterBaseUrl();
 export const OPENROUTER_URL = "https://openrouter.ai/api/v1";
 export const OLLAMA_URL = "http://127.0.0.1:11434/v1";
 
@@ -118,17 +118,9 @@ export function loginEnv(): NodeJS.ProcessEnv {
   if (loginEnvFailedAt && Date.now() - loginEnvFailedAt < 60_000) return { ...process.env };
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (process.platform !== "darwin" && process.platform !== "linux") return (cachedLoginEnv = env);
-  try {
-    const shell = process.env.SHELL || "/bin/zsh";
-    const out = execFileSync(shell, ["-ilc", "env"], { encoding: "utf-8", timeout: 4000, stdio: ["ignore", "pipe", "ignore"] });
-    for (const line of out.split("\n")) {
-      const i = line.indexOf("=");
-      if (i > 0) env[line.slice(0, i)] = line.slice(i + 1);
-    }
-    cachedLoginEnv = env;
-  } catch {
-    loginEnvFailedAt = Date.now(); // fall back to the inherited env; retry after a minute
-  }
+    // Do not synchronously spawn a login shell from provider/IPC paths; warmLoginEnv()
+    // will populate the cache asynchronously if it succeeds.
+    return env;
   return env;
 }
 

@@ -400,9 +400,12 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       return `BPM ${engine.bpm}.`;
     }
     case "set_key": {
-        const scale = String(args.scale ?? "minor");
-        if (!SCALE_NAMES.includes(scale)) return `Error: scale must be one of ${SCALE_NAMES.join(", ")}`;
-        engine.setKey(normalizeNote(String(args.key ?? "C")), scale);
+          const scale = String(args.scale ?? "minor");
+          if (!SCALE_NAMES.includes(scale)) return `Error: scale must be one of ${SCALE_NAMES.join(", ")}`;
+          const key = normalizeNote(String(args.key ?? "C"));
+          const VALID_KEYS = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
+          if (!VALID_KEYS.includes(key)) return `Error: key must be one of ${VALID_KEYS.join(", ")}`;
+          engine.setKey(key, scale);
       return `Key ${engine.key} ${engine.scale}.`;
     }
     case "set_time_signature":
@@ -457,7 +460,8 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     }
 
     case "create_patch": {
-      const id = String(args.id ?? args.name);
+        const id = String(args.id ?? args.name ?? "").trim();
+        if (!id) return "Error: patch id required";
       const patch = engine.createPatch(id, patchFromArgs(args));
       return `Patch "${id}" (${patch.type}${patch.effects?.length ? `, fx: ${patch.effects.map((e) => e.type).join(">")}` : ""}) ready. Use instrument "${id}".`;
     }

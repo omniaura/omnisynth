@@ -57,7 +57,19 @@ if (process.env.OMNISYNTH_QA_PORT) {
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 
 let win: BrowserWindow | null = null;
-const bridge = new Bridge({ window: () => win, readAttachments: (paths) => paths.map(readAttachment).filter((a): a is Attachment => a !== null) });
+const bridge = new Bridge({
+  window: () => win,
+  readAttachments: (paths) =>
+    paths
+      .map((p) => {
+        try {
+          return readAttachment(p);
+        } catch {
+          return null;
+        }
+      })
+      .filter((a): a is Attachment => a !== null),
+});
 /** A deep-link job that arrived before the renderer finished loading. */
 const pendingGenerate: Array<{ prompt: string; mode?: "new" | "iterate"; source?: string }> = [];
 

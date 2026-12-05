@@ -167,7 +167,7 @@ export async function orchestrate(opts: {
         ok = false;
       }
       onEvent({ type: "tool_result", text: result.length > 400 ? `${result.slice(0, 400)}…` : result, tool: name, ok });
-      messages.push({ role: "tool", tool_call_id: call.id, name, content: result });
+      messages.push({ role: "tool", tool_call_id: call.id, name, content: result.length > 4000 ? `${result.slice(0, 4000)}\n[Truncated; full result retained in local history.]` : result });
       checkpoint();
       if (!ok) batchFailed = true;
       else if (!READ_ONLY_TOOL.test(name) && !TRANSPORT_TOOL.has(name)) changedSong = true;

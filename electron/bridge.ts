@@ -197,10 +197,8 @@ export class Bridge {
         const body = (await readJson(req)) as GenerateRequest;
         const attachments = this.resolveAttachments(body.attachments);
         const wait = body.wait !== false;
-        if (!wait) {
-          const win = this.windowProvider();
-          if (!win || win.isDestroyed() || win.webContents.isLoading()) return json(res, 503, { ok: false, error: "OmniSynth window is not ready" });
-        }
+        const win = this.windowProvider();
+        if (!win || win.isDestroyed() || win.webContents.isLoading()) return json(res, 503, { ok: false, error: "OmniSynth window is not ready" });
         const call = this.callRenderer({ kind: "generate", args: { ...body, attachments } }, wait ? 15 * 60_000 : 5000);
         if (!wait) return json(res, 202, { ok: true, accepted: true });
         const r = await call;

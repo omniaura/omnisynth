@@ -76,19 +76,28 @@ export const store = createRoot(() => {
   let promptRevision = 0;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
-  engine.onChange((state) => setSong(reconcile(state)));
   // Playhead updates arrive per step per track (hundreds/s); batch them into one store write per frame.
   const pendingSteps = new Map<string, number>();
   let stepFrame = 0;
+  engine.onChange((state) => {
+    setSong(reconcile(state));
+    const liveTrackIds = new Set(state.tracks.map((track) => track.id));
+    setCurrentStep(reconcile(Object.fromEntries(
+      Object.entries(currentStep).filter(([trackId]) => liveTrackIds.has(trackId)),
+    )));
+    pendingSteps.clear();
+  });
   engine.onStep(({ trackId, step }) => {
     pendingSteps.set(trackId, step);
     if (stepFrame) return;
     stepFrame = requestAnimationFrame(() => {
       stepFrame = 0;
-      const batch = Object.fromEntries(pendingSteps);
+      const liveTrackIds = new Set(engine.getState().tracks.map((track) => track.id));
+      const batch = Object.fromEntries([...pendingSteps].filter(([id]) => liveTrackIds.has(id)));
       pendingSteps.clear();
       setCurrentStep(batch);
     });
+  });
   });
 
   function setVisuals(code: string): void {

@@ -310,6 +310,14 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
     else deleteSecret(SECRET_ENDPOINT_KEY_ID);
   } catch (error) {
     // Not stored (or only partly stored) means never revocable later: revoke the new key now, on the same account.
+    if (previousKeyId && previousEndpointRaw) {
+      try {
+        const previousEndpoint = JSON.parse(previousEndpointRaw) as DittoEndpoint;
+        await api(`/api/v5/inference/endpoints/${encodeURIComponent(previousEndpoint.id)}/keys/${encodeURIComponent(previousKeyId)}`, { method: "DELETE", session });
+      } catch (revokeError: unknown) {
+        console.warn("[omnisynth] could not revoke the previous endpoint key:", errorMessage(revokeError));
+      }
+    }
     for (const secret of [SECRET_ENDPOINT_KEY, SECRET_ENDPOINT_KEY_ID, SECRET_ENDPOINT] as const) {
       try {
         deleteSecret(secret);

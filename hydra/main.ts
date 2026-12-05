@@ -1,0 +1,114 @@
+/**
+ * Isolated Hydra visuals frame. Served by the bridge asset server at
+ * http://127.0.0.1:<port>/hydra/ and embedded by the renderer in an iframe
+ * sandboxed to `allow-scripts` only (opaque origin, no preload, no
+ * window.omnisynth), so user- or agent-written sketches can only draw.
+ *
+ * Protocol (channel "omnisynth-hydra"):
+ *   parent → frame  { type: "code", id, code }      evaluate a sketch ("" clears)
+ *                   { type: "audio", fft: [4], level } live audio bands 0..1
+ *   frame  → parent { type: "ready" } | { type: "result", id, ok, error? }
+ */
+import Hydra from "hydra-synth";
+
+const CHANNEL = "omnisynth-hydra";
+// Only the app may drive this frame: its file:// window in production or the
+// Vite dev server. The asset server's CSP frame-ancestors allows the same set.
+const TRUSTED_PARENTS = new Set(["file://", "null", "http://localhost:1420", "http://127.0.0.1:1420"]);
+const post = (value: Record<string, unknown>) => parent.postMessage({ channel: CHANNEL, ...value }, "*");
+
+interface HydraSynth {
+  [fn: string]: unknown;
+  hush: () => void;
+}
+
+const canvas = document.getElementById("hydra") as HTMLCanvasElement;
+canvas.width = window.innerWidth;
+canvas.height = window.innerHeight;
+const hydra = new Hydra({
+  canvas,
+  detectAudio: false,
+  enableStreamCapture: false,
+  autoLoop: true,
+  makeGlobal: false,
+  numSources: 4,
+  numOutputs: 4,
+  precision: "mediump",
+});
+window.addEventListener("resize", () => {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  hydra.setResolution(canvas.width, canvas.height);
+});
+
+// Standard sketches call a.setBins()/a.setSmooth()/a.show(); our bands are fixed, so these are no-ops.
+const audio = {
+  fft: [0, 0, 0, 0],
+  level: 0,
+  setBins: (_n: number) => {},
+  setSmooth: (_s: number) => {},
+  setCutoff: (_c: number) => {},
+  setScale: (_s: number) => {},
+  show: () => {},
+  hide: () => {},
+};
+
+const synth = hydra.synth as unknown as HydraSynth;
+// Sketches run inside `with (scope)`: Hydra sources/outputs are bound to the
+// synth, while `time`, `bpm`, `a` and `level` resolve live on every frame so
+// `() => Math.sin(time)` keeps working after evaluation.
+const live: Record<string, () => unknown> = {
+  time: () => synth.time,
+  bpm: () => synth.bpm,
+  width: () => synth.width,
+  height: () => synth.height,
+  mouse: () => synth.mouse,
+  a: () => audio,
+  level: () => () => audio.level,
+};
+const scope = new Proxy(Object.create(null) as Record<string, unknown>, {
+  has: (_t, key) => typeof key === "string" && (key in live || key in synth) && !(key in globalThis),
+  get: (_t, key) => {
+    if (typeof key !== "string") return undefined;
+    if (key in live) return live[key]();
+    const v = synth[key];
+    return typeof v === "function" ? (v as (...args: unknown[]) => unknown).bind(synth) : v;
+  },
+});
+
+function evaluate(code: string): void {
+  // Clear outputs first so a stale chain never keeps rendering under (or instead of) the new sketch.
+  try {
+    synth.hush();
+  } catch {
+    /* nothing rendering yet */
+  }
+  if (!code.trim()) return;
+  new Function("scope", `with (scope) {\n${code}\n}`)(scope);
+}
+
+window.addEventListener("message", (event) => {
+  if (event.source !== parent || !TRUSTED_PARENTS.has(event.origin) || event.data?.channel !== CHANNEL) return;
+  const data = event.data as { type?: string; id?: unknown; code?: unknown; fft?: unknown; level?: unknown };
+  if (data.type === "audio") {
+    if (Array.isArray(data.fft) && data.fft.length === 4 && data.fft.every((v) => typeof v === "number" && Number.isFinite(v))) {
+      data.fft.forEach((v, i) => (audio.fft[i] = Math.max(0, Math.min(1, v as number))));
+    }
+    if (typeof data.level === "number" && Number.isFinite(data.level)) audio.level = Math.max(0, Math.min(1, data.level));
+    return;
+  }
+  if (data.type === "code" && Number.isSafeInteger(data.id)) {
+    if (typeof data.code !== "string" || data.code.length > 32000) {
+      post({ type: "result", id: data.id, ok: false, error: "Use up to 32,000 characters of Hydra code." });
+      return;
+    }
+    try {
+      evaluate(data.code);
+      post({ type: "result", id: data.id, ok: true });
+    } catch (error) {
+      post({ type: "result", id: data.id, ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+});
+
+post({ type: "ready" });

@@ -63,7 +63,7 @@ export function sanitizedBrowserEnv(base: NodeJS.ProcessEnv = process.env): Reco
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(base)) {
     if (v === undefined) continue;
-    if (/(?:^|_)(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|TOKEN|DITTO_KEY)$/i.test(k)) continue;
+    if (/(?:^|_)(?:API_?KEY|AUTH_?TOKEN|ACCESS_?TOKEN|SECRET|PASSWORD|CREDENTIAL|PRIVATE_?KEY|TOKEN|DITTO_?KEY|KEY)(?:_|$)/i.test(k)) continue;
     out[k] = v;
   }
   return out;

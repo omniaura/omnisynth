@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { round } from "./dsp.ts";
 import { redact, resolveRouterCredential } from "./ditto.ts";
+import { sanitizedChildEnv } from "./env.ts";
 import { simulatePhone } from "./phone.ts";
 import { applyFilters, butterworth } from "./spectrum.ts";
 import { encodeWav } from "./wav.ts";
@@ -58,7 +59,7 @@ export interface ListenReport {
 
 function hasFfmpeg(): boolean {
   try {
-    execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-version"], { stdio: "ignore" });
+    execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-version"], { stdio: "ignore", env: sanitizedChildEnv() });
     return true;
   } catch {
     return false;
@@ -89,7 +90,7 @@ export function encodeClip(channels: Float32Array[], sampleRate: number, maxSeco
     const mp3 = join(dir, "out.mp3");
     writeFileSync(wav, encodeWav(cut, sampleRate, 16));
     try {
-      execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-v", "error", "-nostdin", "-y", "-i", wav, "-vn", "-ac", "2", "-b:a", "128k", mp3], { stdio: ["ignore", "ignore", "pipe"] });
+      execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-i", wav, "-vn", "-ac", "2", "-b:a", "128k", mp3], { stdio: ["ignore", "ignore", "pipe"], env: sanitizedChildEnv() });
       return { data: new Uint8Array(readFileSync(mp3)), format: "mp3" };
     } catch {
       return { data: smallWav(cut, sampleRate), format: "wav" };
@@ -175,12 +176,18 @@ async function viaRouter(model: string, prompt: string, clips: Clip[], log: (m: 
   const cred = await resolveRouterCredential(log, model);
   const content: unknown[] = [{ type: "text", text: prompt }];
   for (const c of clips) content.push({ type: "text", text: `Clip ${c.label} (${c.description}):` }, { type: "input_audio", input_audio: { data: b64(c.data), format: c.format } });
-  const res = await fetch(`${cred.baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${cred.apiKey}`, "Content-Type": "application/json", Accept: "application/json", "User-Agent": "omnisynth-cli", "X-Title": "OmniSynth CLI" },
-    body: JSON.stringify({ model, messages: [{ role: "user", content }], temperature: 0.4, max_tokens: 32768 }),
-    signal: AbortSignal.timeout(600_000),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${cred.baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cred.apiKey}`, "Content-Type": "application/json", Accept: "application/json", "User-Agent": "omnisynth-cli", "X-Title": "OmniSynth CLI" },
+      body: JSON.stringify({ model, messages: [{ role: "user", content }], temperature: 0.4, max_tokens: 32768 }),
+      redirect: "error",
+      signal: AbortSignal.timeout(600_000),
+    });
+  } catch (error) {
+    throw new Error(`Ditto Router request failed: ${redact((error as Error).message, cred.apiKey)}`);
+  }
   const text = await res.text();
   if (!res.ok) {
     const msg = `Ditto Router HTTP ${res.status}: ${redact(text.slice(0, 400), cred.apiKey)}`;
@@ -220,12 +227,18 @@ async function viaGemini(key: string, model: string, prompt: string, clips: Clip
   // The Gemini API caps inline requests at 20 MB; fail clearly instead of with an opaque 400.
   if (Buffer.byteLength(bodyJson, "utf8") > 19_000_000) throw new Error(`the clips are ${(Buffer.byteLength(bodyJson, "utf8") / 1e6).toFixed(1)} MB inline, over the Gemini API's ~20 MB request limit; use --max-seconds, or drop --compare/--with-phone`);
   const base = process.env.OMNISYNTH_GEMINI_BASE || "https://generativelanguage.googleapis.com";
-  const res = await fetch(`${base}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-    method: "POST",
-    headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
-    body: bodyJson,
-    signal: AbortSignal.timeout(600_000),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${base}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: "POST",
+      headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
+      body: bodyJson,
+      redirect: "error",
+      signal: AbortSignal.timeout(600_000),
+    });
+  } catch (error) {
+    throw new Error(`Gemini request failed: ${redact((error as Error).message, key)}`);
+  }
   const text = await res.text();
   if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${redact(text.slice(0, 500), key)}`);
   let j: { candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> }; finishReason?: string }>; usageMetadata?: unknown; promptFeedback?: unknown };

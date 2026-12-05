@@ -6,8 +6,8 @@
  * All numbers are deterministic. Thresholds are heuristics tuned on rendered
  * Strudel mixes; they flag what to look at, they are not a verdict.
  */
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, join, resolve, sep } from "node:path";
 import { round } from "./dsp.ts";
 import { bandSurvival, phoneLinear, phoneProfile, type BandSurvival } from "./phone.ts";
 import {
@@ -1212,7 +1212,21 @@ export function stemPaths(values: string[], mixPath: string, labels: Record<stri
       const manifest = manifests.find((f) => join(abs, f.replace(/\.stems\.json$/, "")) === mixPath.replace(/\.[^.]+$/, "")) ?? (manifests.length === 1 ? manifests[0] : undefined);
       if (manifest) {
         const m = JSON.parse(readFileSync(join(abs, manifest), "utf8")) as { stems?: Array<{ file: string }>; intent?: string[] };
-        for (const st of m.stems ?? []) out.push({ name: nameOf(st.file), path: join(abs, st.file) });
+        const realDir = realpathSync(abs);
+        const inside = (child: string, parent: string) => {
+          const c = process.platform === "win32" ? child.toLowerCase() : child;
+          const p = process.platform === "win32" ? parent.toLowerCase() : parent;
+          return c.startsWith(p.endsWith(sep) ? p : `${p}${sep}`);
+        };
+        for (const st of Array.isArray(m.stems) ? m.stems : []) {
+          if (typeof st?.file !== "string" || !st.file.trim()) throw new Error(`${manifest}: stem entry is missing a file path`);
+          const candidate = resolve(abs, st.file);
+          const exists = existsSync(candidate);
+          const checkedPath = exists ? realpathSync(candidate) : candidate;
+          const checkedParent = exists ? realDir : abs;
+          if (!inside(checkedPath, checkedParent)) throw new Error(`${manifest}: stem path "${st.file}" escapes stems directory`);
+          out.push({ name: nameOf(st.file), path: candidate });
+        }
         intent.push(...(m.intent ?? []));
         continue;
       }

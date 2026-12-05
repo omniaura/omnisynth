@@ -1,4 +1,5 @@
 import type { ChatRequest, ChatResponse, ModelInfo, ProviderId } from "../shared/ipc";
+import { redactSecrets } from "../shared/redact";
 import { resolveProvider } from "./providers";
 
 /**
@@ -24,6 +25,7 @@ function post(provider: Awaited<ReturnType<typeof resolveProvider>>, body: Recor
       ...(provider.headers ?? {}),
     },
     body: JSON.stringify(body),
+    redirect: "error",
     signal: AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]),
   });
 }
@@ -71,7 +73,7 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
       } catch {
         /* raw */
       }
-      throw new Error(`${req.provider} ${req.model}: HTTP ${res.status} - ${detail.slice(0, 500)}`);
+      throw new Error(`${req.provider} ${req.model}: HTTP ${res.status} - ${redactSecrets(detail, provider.apiKey).slice(0, 500)}`);
     }
     const data = JSON.parse(text) as {
       id?: string;
@@ -91,6 +93,7 @@ export async function listModels(providerId: ProviderId): Promise<ModelInfo[]> {
   const provider = await resolveProvider(providerId);
   const res = await fetch(`${provider.baseUrl}/models`, {
     headers: { Accept: "application/json", ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}), ...(provider.headers ?? {}) },
+    redirect: "error",
     signal: AbortSignal.timeout(10000),
   });
   if (!res.ok) throw new Error(`${providerId} /models: HTTP ${res.status}`);

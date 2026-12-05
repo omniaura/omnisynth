@@ -313,7 +313,8 @@ export async function checkSongJson(json: string, host: RenderHost, seed: number
   const instruments = ((await host.page.evaluate(() => window.omnisynthRender.toneInstruments())) as { all: string[] }).all;
   const v = validateSong(song, instruments);
   if (!v.ok) return { ...v, ok: false };
-  const file = join(tmpdir(), `omnisynth-check-${process.pid}-${Date.now()}.wav`);
+  const checkDir = mkdtempSync(join(tmpdir(), "omnisynth-check-"));
+  const file = join(checkDir, "check.wav");
   try {
     const length = songLength(song);
     // validateSong already checked every section statically. The engine check renders at
@@ -325,6 +326,6 @@ export async function checkSongJson(json: string, host: RenderHost, seed: number
     const partial = checkedSeconds < length.seconds ? [`engine check rendered the first ${checkedSeconds} s of ${Math.round(length.seconds)} s; later sections were validated without rendering`] : [];
     return { ...v, ok: true, errors: [], engineWarnings: [...engineErrors.slice(0, 8), ...partial], checkedSeconds, timeline: length.sections };
   } finally {
-    rmSync(file, { force: true });
+    rmSync(checkDir, { recursive: true, force: true });
   }
 }

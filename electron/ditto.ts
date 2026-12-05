@@ -4,6 +4,7 @@ import { deleteSecret, getSecret, setSecret } from "./secrets";
 import { detectDittoDesktop } from "./ditto-desktop";
 import { readHeydittoCliConfig, type HeydittoCliConfig } from "../shared/ditto-cli-login";
 import { errorMessage } from "../shared/errors";
+import { redactSecrets } from "../shared/redact";
 
 /**
  * "Sign in with Ditto": the same browser device flow the heyditto CLI uses,
@@ -123,7 +124,7 @@ export function routerKey(session: Session, env: NodeJS.ProcessEnv): string | un
 export async function creditSnapshot(key: string): Promise<CreditSnapshot> {
   const session = readDittoSession();
   if (session.accountKey && key === session.accountKey && session.endpointKey !== key) throw new Error("refusing to send an account key to the router");
-  const res = await fetch(`${ROUTER_BASE}/v1/key`, { headers: { Authorization: `Bearer ${key}`, Accept: "application/json" }, signal: AbortSignal.timeout(8000) });
+  const res = await fetch(`${ROUTER_BASE}/v1/key`, { headers: { Authorization: `Bearer ${key}`, Accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(8000) });
   if (!res.ok) throw new Error(`router /v1/key: HTTP ${res.status}`);
   const body = (await res.json()) as { data?: Record<string, unknown> };
   const d = body.data ?? {};
@@ -145,10 +146,12 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
   const headers: Record<string, string> = { Accept: "application/json", "User-Agent": "omnisynth-desktop" };
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
   let base = API_BASE;
+  let activeKey: string | undefined;
   if (init.auth !== false) {
     // A captured session lets an in-flight action clean up after a sign-out cleared the stored one.
     const session = init.session ?? readDittoSession();
     if (!session.accountKey) throw new Error("Not signed in with Ditto");
+    activeKey = session.accountKey;
     headers.Authorization = `Bearer ${session.accountKey}`;
     base = session.apiBaseUrl ?? API_BASE;
   }
@@ -156,6 +159,7 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
     method: init.method ?? "GET",
     headers,
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    redirect: "error",
     // A stalled management call must fail promptly instead of hanging login or endpoint actions.
     signal: AbortSignal.timeout(20_000),
   });
@@ -168,7 +172,8 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
     } catch {
       /* raw */
     }
-    throw new Error(`${init.method ?? "GET"} ${path} failed: HTTP ${res.status}${detail ? ` - ${detail.slice(0, 300)}` : ""}`);
+    const safeDetail = detail ? redactSecrets(detail, activeKey).slice(0, 300) : "";
+    throw new Error(`${init.method ?? "GET"} ${path} failed: HTTP ${res.status}${safeDetail ? ` - ${safeDetail}` : ""}`);
   }
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;

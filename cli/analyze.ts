@@ -5,9 +5,10 @@
 import { execFileSync } from "node:child_process";
 import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { analyzeChannels } from "../src/lib/audio-analysis.ts";
 import { integratedLoudness, rmsDb, round, samplePeak, toDb } from "./dsp.ts";
+import { sanitizedChildEnv } from "./env.ts";
 import { estimateKey, estimateTempo } from "./music-features.ts";
 import { decodeWav, type DecodedWav } from "./wav.ts";
 
@@ -199,7 +200,11 @@ function tooLarge(file: string, bytes: number): Error {
 
 function runFfmpeg(file: string, args: string[], tmp: string): void {
   try {
-    execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-v", "error", "-nostdin", "-y", "-i", file, "-map", "0:a:0", ...args, "-c:a", "pcm_f32le", "-rf64", "auto", tmp], { stdio: ["ignore", "ignore", "pipe"], maxBuffer: 64 * 1024 * 1024 });
+    execFileSync(
+      process.env.OMNISYNTH_FFMPEG || "ffmpeg",
+      ["-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-i", resolve(file), "-map", "0:a:0", ...args, "-c:a", "pcm_f32le", "-rf64", "auto", tmp],
+      { stdio: ["ignore", "ignore", "pipe"], maxBuffer: 64 * 1024 * 1024, env: sanitizedChildEnv() },
+    );
   } catch (error) {
     const detail = (error as { code?: string }).code === "ENOENT" ? "ffmpeg is not installed" : String((error as { stderr?: Buffer }).stderr ?? (error as Error).message).trim().split("\n").slice(-1)[0];
     throw new Error(`cannot decode ${file}: ffmpeg failed: ${detail}`);

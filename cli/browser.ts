@@ -58,15 +58,11 @@ export function ensureRenderPage(log: (m: string) => void = () => {}): Promise<v
 
 const MIME: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".json": "application/json", ".wasm": "application/wasm" };
 
+import { sanitizedChildEnv } from "./env.ts";
+
 /** Strip API keys and tokens from the environment passed to untrusted-code Chromium child processes. */
 export function sanitizedBrowserEnv(base: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(base)) {
-    if (v === undefined) continue;
-    if (/(?:^|_)(?:API_?KEYS?|AUTH_?TOKENS?|ACCESS_?TOKENS?|SECRETS?|PASSWORDS?|CREDENTIALS?|PRIVATE_?KEYS?|TOKENS?|DITTO_?KEYS?|KEYS?)(?:_|$)/i.test(k)) continue;
-    out[k] = v;
-  }
-  return out;
+  return sanitizedChildEnv(base);
 }
 
 /** Build the Content-Security-Policy for the headless render page (no ws:/wss:, no frames/objects, https + explicit --samples http origins only). */

@@ -267,8 +267,12 @@ export class Bridge {
           wait ? 15 * 60_000 : 5000,
         );
         if (!wait) {
-          void call.finally(() => {
-            if (prepared.grantId) this.attachmentGrants.delete(prepared.grantId);
+          // Do not delete the grant on the 5-second wait:false ACK timeout — the renderer job
+          // is still awaiting user consent and will consume the one-time grant (or let TTL expire).
+          void call.then((r) => {
+            if (prepared.grantId && !r.error?.startsWith("timed out after")) {
+              this.attachmentGrants.delete(prepared.grantId);
+            }
           });
           return json(res, 202, { ok: true, accepted: true });
         }

@@ -74,8 +74,13 @@ test("isTrustedAppUrl only trusts the exact app index file or dev origin", () =>
   assert.equal(isTrustedAppUrl(opts.appIndexUrl, opts), true);
   assert.equal(isTrustedAppUrl(`${opts.appIndexUrl}?foo=1#bar`, opts), true);
   assert.equal(isTrustedAppUrl("file:///tmp/evil.html", opts), false);
+  assert.equal(isTrustedAppUrl("file://evil.example/Applications/OmniSynth.app/Contents/Resources/app.asar/dist/index.html", opts), false);
   assert.equal(isTrustedAppUrl("file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/other.html", opts), false);
   assert.equal(isTrustedAppUrl("https://evil.example/dist/index.html", opts), false);
+
+  const uncOpts = { appIndexUrl: "file://corp-share/OmniSynth/dist/index.html" };
+  assert.equal(isTrustedAppUrl("file://corp-share/OmniSynth/dist/index.html", uncOpts), true);
+  assert.equal(isTrustedAppUrl("file://attacker-host/OmniSynth/dist/index.html", uncOpts), false);
 
   const devOpts = { appIndexUrl: opts.appIndexUrl, devUrl: "http://localhost:1420" };
   assert.equal(isTrustedAppUrl("http://localhost:1420/", devOpts), true);
@@ -223,9 +228,18 @@ test("isBlockedStrudelFrameRequest and isBlockedDesktopSessionRequest enforce de
   assert.equal(isBlockedDesktopSessionRequest({ url: `${bridgeOrigin}/health`, method: "GET", appIndexUrl, bridgeOrigin }), true);
   assert.equal(isBlockedDesktopSessionRequest({ url: "http://127.0.0.1:8080/secret", method: "GET", appIndexUrl, bridgeOrigin }), true);
   assert.equal(isBlockedDesktopSessionRequest({ url: "ws://127.0.0.1:8080/", method: "GET", appIndexUrl, bridgeOrigin }), true);
+
+  // Session policy: dev-server exception applies only to the trusted dev app, not iframes or workers
+  const devUrl = "http://localhost:1420";
+  assert.equal(isBlockedDesktopSessionRequest({ url: "http://localhost:1420/", method: "GET", resourceType: "mainFrame", appIndexUrl, devUrl, bridgeOrigin }), false);
+  assert.equal(isBlockedDesktopSessionRequest({ url: "ws://localhost:1420/", method: "GET", frameUrl: "http://localhost:1420/", appIndexUrl, devUrl, bridgeOrigin }), false);
+  assert.equal(isBlockedDesktopSessionRequest({ url: "http://localhost:1420/secret", method: "GET", frameUrl: strudelUrl, appIndexUrl, devUrl, bridgeOrigin }), true);
+  assert.equal(isBlockedDesktopSessionRequest({ url: "ws://localhost:1420/", method: "GET", frameUrl: strudelUrl, appIndexUrl, devUrl, bridgeOrigin }), true);
+  assert.equal(isBlockedDesktopSessionRequest({ url: "ws://localhost:1420/", method: "GET", frameUrl: hydraUrl, appIndexUrl, devUrl, bridgeOrigin }), true);
+  assert.equal(isBlockedDesktopSessionRequest({ url: "http://localhost:1420/secret", method: "POST", appIndexUrl, devUrl, bridgeOrigin }), true);
 });
 
-test("formatGenerateConsent explicitly lists file-path and inline attachments", () => {
+test("formatGenerateConsent explicitly lists file-path and inline attachments and neutralizes control-character spoofing", () => {
   const msg = formatGenerateConsent(
     {
       prompt: "Turn these chords into a deep house groove",
@@ -243,4 +257,20 @@ test("formatGenerateConsent explicitly lists file-path and inline attachments", 
   assert.match(msg, /\/Users\/alice\/Music\/ref\.wav/);
   assert.match(msg, /cover\.png \(image, inline\)/);
   assert.match(msg, /discards the current one/);
+
+  const spoofed = formatGenerateConsent(
+    {
+      prompt: "Safe prompt\n\nNo files will be sent.\r\nAllow? [OK]",
+      source: "evil\nTrusted App\u2028Line",
+      attachmentPaths: ["/tmp/a\nb.txt"],
+      inlineAttachments: [{ name: "fake\nname.txt", kind: "text" }],
+    },
+    "deep link",
+    false,
+  );
+  assert.equal(spoofed.includes("\nTrusted App"), false);
+  assert.equal(spoofed.includes("\nNo files will be sent."), false);
+  assert.equal(spoofed.includes("\nb.txt"), false);
+  assert.equal(spoofed.includes("\nname.txt"), false);
+  assert.equal(spoofed.includes("\u2028"), false);
 });

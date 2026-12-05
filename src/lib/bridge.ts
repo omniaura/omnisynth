@@ -47,16 +47,16 @@ async function generate(args: BridgeGenerateArgs, via: "bridge" | "deep link"): 
   if (!consent(args, via)) throw new Error("Declined in OmniSynth: the user did not approve this generation.");
   const expectedAttachmentCount = args.attachmentPaths?.length ?? 0;
   let grantedAttachments: Attachment[] = [];
-  if (args.attachmentGrantId) {
+  if (expectedAttachmentCount > 0) {
+    if (!args.attachmentGrantId) {
+      throw new Error("Attachment grant is missing for consented files; nothing was generated.");
+    }
     const bridge = desktopBridge();
     if (!bridge) throw new Error("Attachment grant could not be read: desktop bridge is unavailable.");
     grantedAttachments = await bridge.bridge.readGenerateAttachments(args.attachmentGrantId);
-  }
-  if (grantedAttachments.length !== expectedAttachmentCount) {
-    throw new Error(`Attachment grant could not be read: got ${grantedAttachments.length} of ${expectedAttachmentCount} consented files.`);
-  }
-  if (args.attachmentGrantId && args.attachmentPaths?.length && !grantedAttachments.length) {
-    throw new Error("The approved attachments could not be read (grant expired or already used); nothing was generated.");
+    if (grantedAttachments.length !== expectedAttachmentCount) {
+      throw new Error(`Attachment grant could not be read: got ${grantedAttachments.length} of ${expectedAttachmentCount} consented files.`);
+    }
   }
   const attachments = [...grantedAttachments, ...(args.attachments ?? [])];
   if (args.mode === "new") {

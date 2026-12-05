@@ -10,7 +10,7 @@ export function formatGenerateConsent(
   via: "bridge" | "deep link",
   hasTracks: boolean,
 ): string {
-  const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f]/g, " ");
+  const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, " ");
   const source =
     typeof args.source === "string" && args.source.trim()
       ? `${clean(args.source.trim().slice(0, 60))} (${via})`
@@ -19,8 +19,8 @@ export function formatGenerateConsent(
         : "A link (omnisynth://)";
   const prompt = clean(args.prompt.trim()).slice(0, 300) || "(attachments only)";
   const files: string[] = [
-    ...(args.attachmentPaths ?? []).map((p) => `  • ${p}`),
-    ...(args.inlineAttachments ?? []).map((a) => `  • ${a.name?.trim() || "attachment"} (${a.kind?.trim() || "file"}, inline)`),
+    ...(args.attachmentPaths ?? []).map((p) => `  • ${clean(p)}`),
+    ...(args.inlineAttachments ?? []).map((a) => `  • ${clean(a.name?.trim() || "attachment")} (${clean(a.kind?.trim() || "file")}, inline)`),
   ];
   const filesBlock = files.length
     ? `\n\nFiles that will be read and sent to your AI provider (${files.length}):\n${files.slice(0, 10).join("\n")}${files.length > 10 ? `\n  … and ${files.length - 10} more` : ""}`

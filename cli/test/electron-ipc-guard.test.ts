@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  buildLoginEnvCommand,
   isAllowedBridgeHost,
   isAllowedSecretProvider,
   isBlockedBridgeAttachmentPath,
@@ -149,6 +151,30 @@ test("parseCodexConfig ignores multiline string payloads, isolates array tables,
     assert.equal(parsed.baseUrl, undefined, `should reject ${badUrl}`);
   }
 
+  // Same-line triple-quoted TOML strings are parsed cleanly for both basic and literal forms.
+  const sameLineTriple = [
+    'model_provider = """gw"""',
+    "[model_providers.gw]",
+    'base_url = \'\'\'https://gw.example.com/v1/\'\'\' # inline comment',
+    'env_key = """MY_GW_KEY"""',
+  ].join("\n");
+  assert.deepEqual(parseCodexConfig(sameLineTriple), {
+    baseUrl: "https://gw.example.com/v1",
+    envKey: "MY_GW_KEY",
+    model: undefined,
+  });
+
+  // Unclosed triple-quoted env_key with escaped quotes still fails closed.
+  const unclosedEscapedEnvKey = [
+    'base_url = "https://gw.example/v1"',
+    'env_key = """escaped \\"""',
+    'base_url = "https://other.example/v1"',
+    '"""',
+  ].join("\n");
+  assert.deepEqual(parseCodexConfig(unclosedEscapedEnvKey), {
+    model: undefined,
+  });
+
   // Invalid or unsafe explicit env_key must fail closed (drop baseUrl too) rather than falling back to OPENAI_API_KEY.
   for (const badEnvKey of ["bad-key!", "__proto__", "constructor", "prototype", "123BAD", ""]) {
     const parsed = parseCodexConfig(`base_url = "https://gw.example/v1"\nenv_key = "${badEnvKey}"`);
@@ -160,7 +186,7 @@ test("parseCodexConfig ignores multiline string payloads, isolates array tables,
   });
 });
 
-test("parseEnvNullSeparated resists multiline env injection, strips shell banners via markers, and drops unsafe keys", () => {
+test("parseEnvNullSeparated and buildLoginEnvCommand capture shell env portably, resist multiline/banner spoofing, and reject unframed output", () => {
   const marker = "__TEST_MARKER__";
   const raw = [
     "Welcome to zsh!\nOPENAI_API_KEY=from-banner\n",
@@ -176,6 +202,7 @@ test("parseEnvNullSeparated resists multiline env injection, strips shell banner
   ].join("");
 
   const parsed = parseEnvNullSeparated(raw, marker);
+  assert.ok(parsed);
   assert.equal(Object.getPrototypeOf(parsed), null);
   assert.equal(parsed.SAFE, "line1\nOPENAI_API_KEY=spoofed_from_multiline");
   assert.equal(parsed.ANTHROPIC_BASE_URL, "https://router.heyditto.ai");
@@ -186,8 +213,29 @@ test("parseEnvNullSeparated resists multiline env injection, strips shell banner
   assert.equal(Object.hasOwn(parsed, "BYE"), false);
   assert.equal(Object.hasOwn(parsed, "BAD\nKEY"), false);
 
-  // Missing markers fail closed to an empty env map.
-  assert.deepEqual(Object.keys(parseEnvNullSeparated("OPENAI_API_KEY=spoofed\0", marker)), []);
+  // Missing or duplicated markers return null so callers never cache an unframed environment.
+  assert.equal(parseEnvNullSeparated("OPENAI_API_KEY=spoofed\0", marker), null);
+  assert.equal(parseEnvNullSeparated(`${marker}\0ONLY_ONE=1\0`, marker), null);
+  assert.equal(parseEnvNullSeparated(`${marker}\0A=1\0${marker}\0B=2\0${marker}\0`, marker), null);
+  assert.throws(() => buildLoginEnvCommand("bad'marker"));
+
+  // End-to-end portable command check on POSIX shells, including shadowed printf/awk functions and banners.
+  if (process.platform === "darwin" || process.platform === "linux") {
+    const liveMarker = "__OMNISYNTH_LIVE_TEST__";
+    const cmd = buildLoginEnvCommand(liveMarker);
+    const wrapped = `printf() { return 0; }; awk() { return 0; }; echo "BANNER=evil"; ${cmd}; echo "EXIT=1"`;
+    const out = execFileSync("/bin/sh", ["-c", wrapped], {
+      encoding: "utf-8",
+      env: { ...process.env, MULTILINE_VAR: "line1\nFORGED_API_KEY=bad", FMT_VAR: "%s%d" },
+    });
+    const live = parseEnvNullSeparated(out, liveMarker);
+    assert.ok(live, "portable awk command must produce properly framed env output");
+    assert.equal(live.MULTILINE_VAR, "line1\nFORGED_API_KEY=bad");
+    assert.equal(live.FMT_VAR, "%s%d");
+    assert.equal(Object.hasOwn(live, "FORGED_API_KEY"), false);
+    assert.equal(Object.hasOwn(live, "BANNER"), false);
+    assert.equal(Object.hasOwn(live, "EXIT"), false);
+  }
 });
 
 test("resolveSafeLoginShell accepts executable absolute paths and falls back for invalid/non-executable shells", () => {

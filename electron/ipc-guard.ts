@@ -146,7 +146,7 @@ export function parseCodexConfig(text: string): { baseUrl?: string; envKey?: str
     // Record non-string/multiline assignments as invalid (null) so explicit invalid values fail closed.
     const anyAssign = /^\s*([A-Za-z0-9_-]+)\s*=/.exec(line);
     if (anyAssign && !current.has(anyAssign[1])) {
-      const closedMultiline = /^\s*[A-Za-z0-9_-]+\s*=\s*(?:"""(.*?)"""|'''(.*?)''')\s*(?:#.*)?$/.exec(line);
+      const closedMultiline = /^\s*[A-Za-z0-9_-]+\s*=\s*(?:"""([^"\\\r\n]*)"""|'''([^'\r\n]*)''')\s*(?:#.*)?$/.exec(line);
       if (closedMultiline) {
         current.set(anyAssign[1], closedMultiline[1] ?? closedMultiline[2] ?? "");
       } else {
@@ -187,22 +187,30 @@ export function parseCodexConfig(text: string): { baseUrl?: string; envKey?: str
 }
 
 /**
- * Parse NUL-separated `env -0` output so multiline variable values cannot forge new env keys.
- * When `marker` is provided, extracts only the slice between `<marker>\0` and `<marker>\0`
- * so shell profile startup/exit banners cannot corrupt parsed environment entries.
+ * Build a portable POSIX shell command that emits marker-framed, NUL-separated `KEY=VALUE`
+ * entries via `command awk` (works on macOS BSD awk and Linux gawk/mawk without `env -0`,
+ * and bypasses interactive shell functions that might shadow `awk` or `printf`).
  */
-export function parseEnvNullSeparated(raw: string, marker?: string): Record<string, string> {
-  const out = Object.create(null) as Record<string, string>;
+export function buildLoginEnvCommand(marker: string): string {
+  if (!/^[A-Za-z0-9_]+$/.test(marker)) throw new Error("invalid login-env framing marker");
+  return `command awk -v m='${marker}' 'BEGIN{printf "%s%c",m,0; for(k in ENVIRON) printf "%s=%s%c",k,ENVIRON[k],0; printf "%s%c",m,0}'`;
+}
+
+/**
+ * Parse NUL-separated `KEY=VALUE` output so multiline variable values cannot forge new env keys.
+ * When `marker` is provided, extracts only the slice framed by exact `<marker>\0` start and end
+ * sentinels and returns `null` if framing is missing or ambiguous so callers do not cache partial reads.
+ */
+export function parseEnvNullSeparated(raw: string): Record<string, string>;
+export function parseEnvNullSeparated(raw: string, marker: string): Record<string, string> | null;
+export function parseEnvNullSeparated(raw: string, marker?: string): Record<string, string> | null {
   let content = raw;
   if (marker !== undefined) {
-    const token = `${marker}\0`;
-    const start = raw.indexOf(token);
-    if (start === -1) return out;
-    const bodyStart = start + token.length;
-    const end = raw.indexOf(token, bodyStart);
-    if (end === -1) return out;
-    content = raw.slice(bodyStart, end);
+    const parts = raw.split(`${marker}\0`);
+    if (parts.length !== 3) return null;
+    content = parts[1];
   }
+  const out = Object.create(null) as Record<string, string>;
   for (const entry of content.split("\0")) {
     if (!entry) continue;
     const eq = entry.indexOf("=");

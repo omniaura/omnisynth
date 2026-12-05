@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { execFile } from "node:child_process";
 import type { ProviderId, ProviderInfo } from "../shared/ipc";
-import { isValidProviderId, parseCodexConfig, parseEnvNullSeparated, resolveSafeLoginShell, validateCustomBaseUrl } from "./ipc-guard";
+import { buildLoginEnvCommand, isValidProviderId, parseCodexConfig, parseEnvNullSeparated, resolveSafeLoginShell, validateCustomBaseUrl } from "./ipc-guard";
 import { getSecret } from "./secrets";
 import { dittoRouterBaseUrl, readDittoSession, routerKey } from "./ditto";
 
@@ -85,12 +85,16 @@ export function warmLoginEnv(): Promise<void> {
   return (warming = new Promise<void>((resolve) => {
     const shell = resolveSafeLoginShell(process.env.SHELL);
     const marker = `__OMNISYNTH_ENV_${randomBytes(8).toString("hex")}__`;
-    const cmd = `printf '%s\\000' '${marker}' && awk 'BEGIN{for (k in ENVIRON) printf "%s\\000%s\\000", k, ENVIRON[k]}' && printf '%s\\000' '${marker}'`;
+    const cmd = buildLoginEnvCommand(marker);
     execFile(shell, ["-ilc", cmd], { encoding: "utf-8", timeout: 4000, maxBuffer: 2 * 1024 * 1024 }, (error, out) => {
       if (!error && !cachedLoginEnv) {
         const parsed = parseEnvNullSeparated(out, marker);
-        const env = Object.assign(Object.create(null), process.env, parsed) as NodeJS.ProcessEnv;
-        cachedLoginEnv = env;
+        if (!parsed) {
+          loginEnvFailedAt = Date.now();
+        } else {
+          const env = Object.assign(Object.create(null), process.env, parsed) as NodeJS.ProcessEnv;
+          cachedLoginEnv = env;
+        }
       } else if (error) loginEnvFailedAt = Date.now();
       warming = null;
       resolve();

@@ -303,14 +303,25 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
   }
   const previousKeyId = getSecret(SECRET_ENDPOINT_KEY_ID);
   const previousEndpointRaw = getSecret(SECRET_ENDPOINT);
-  setSecret(SECRET_ENDPOINT_KEY, key.key);
-  setSecret(SECRET_ENDPOINT, JSON.stringify(endpoint));
-  if (key.id) setSecret(SECRET_ENDPOINT_KEY_ID, key.id);
-  else deleteSecret(SECRET_ENDPOINT_KEY_ID);
+  try {
+    setSecret(SECRET_ENDPOINT_KEY, key.key);
+    setSecret(SECRET_ENDPOINT, JSON.stringify(endpoint));
+    if (key.id) setSecret(SECRET_ENDPOINT_KEY_ID, key.id);
+    else deleteSecret(SECRET_ENDPOINT_KEY_ID);
+  } catch (error) {
+    // Not stored means never revocable later: revoke the new key now, on the same account.
+    if (key.id) {
+      await api(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys/${encodeURIComponent(key.id)}`, { method: "DELETE", session }).catch((revokeError: unknown) =>
+        console.warn("[omnisynth] could not revoke an endpoint key that failed to store:", errorMessage(revokeError)),
+      );
+    }
+    throw error;
+  }
   if (previousKeyId && previousEndpointRaw) {
     try {
       const previousEndpoint = JSON.parse(previousEndpointRaw) as DittoEndpoint;
-      await api(`/api/v5/inference/endpoints/${encodeURIComponent(previousEndpoint.id)}/keys/${encodeURIComponent(previousKeyId)}`, { method: "DELETE" });
+      // The session captured for the mint: the previous key belongs to that account and host.
+      await api(`/api/v5/inference/endpoints/${encodeURIComponent(previousEndpoint.id)}/keys/${encodeURIComponent(previousKeyId)}`, { method: "DELETE", session });
     } catch (error) {
       console.warn("[omnisynth] could not revoke the previous endpoint key:", errorMessage(error));
     }

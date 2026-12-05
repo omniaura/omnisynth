@@ -275,6 +275,9 @@ function safely(id: ProviderId, label: string, detect: () => ProviderInfo): Prov
 }
 
 export async function detectProviders(): Promise<ProviderInfo[]> {
+  // Shell-only configuration (ANTHROPIC_*, keys exported in a profile) is only visible
+  // once the login-shell read finishes; wait for it, bounded by its own 4 s timeout.
+  await warmLoginEnv();
   const ollama = await ollamaProvider().catch((error: unknown): ProviderInfo => ({ id: "ollama", label: "Ollama", baseUrl: "", authenticated: false, note: (error as Error).message }));
   return [
     safely("ditto", "Ditto Router", dittoProvider),

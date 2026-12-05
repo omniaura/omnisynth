@@ -1,0 +1,6 @@
+// Rhodes voicings with voicing(): chord symbols in, voice-led notes out.
+setcpm(84/4)
+stack(
+  chord("<Dm9 G13 C^9 A7b13>").voicing().s("gm_epiano1").struct("x ~ ~ x ~ x ~ ~").gain(0.5).room(0.35),
+  n("<0 3 1 2>").chord("<Dm9 G13 C^9 A7b13>").mode("root:d2").voicing().s("gm_acoustic_bass").gain(0.8)
+)

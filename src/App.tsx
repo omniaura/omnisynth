@@ -1,4 +1,4 @@
-import { createEffect, Show, createSignal, onCleanup, onMount } from "solid-js";
+import { createEffect, Show, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import "./App.css";
 import HydraCanvas from "./components/HydraCanvas";
 import Transport from "./components/Transport";
@@ -18,12 +18,27 @@ import { bridge } from "./agent/client";
 import { registerLibraryPatches } from "./library";
 import { executeTool } from "./agent/tools";
 import { toolContext } from "./lib/songs";
+import { errorMessage } from "../shared/errors";
 
 export default function App() {
   const [visualError, setVisualError] = createSignal<string | null>(null);
   const [draft, setDraft] = createSignal(store.visuals());
-  // Song loads and the visuals tool replace the store value; Run must not write an older draft back.
-  createEffect(() => setDraft(store.visuals()));
+  const [draftDirty, setDraftDirty] = createSignal(false);
+  const editDraft = (code: string) => {
+    setDraft(code);
+    setDraftDirty(code !== store.visuals());
+  };
+  const runDraft = () => {
+    store.setVisuals(draft());
+    setDraftDirty(false);
+  };
+  // Song loads and the visuals tool replace the store value. An unchanged draft follows it;
+  // un-run edits are kept (Run applies them, reopening the editor after Run picks up the new code).
+  createEffect(() => {
+    const v = store.visuals();
+    if (!untrack(draftDirty)) setDraft(v);
+    else if (untrack(draft) !== v) store.showToast("Visuals were updated; your un-run edits are kept in the editor. Run them to replace the update.");
+  });
   const [cursorHidden, setCursorHidden] = createSignal(false);
   let cursorTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -38,8 +53,8 @@ export default function App() {
       // Space on a focused control activates it (keyboard access); elsewhere it toggles the transport.
       if (target.closest("button, a[href], summary, [role='button'], [role='checkbox'], [role='switch'], [role='tab'], [role='menuitem'], [role='option']")) return;
       e.preventDefault();
-      if (engine.isPlaying || strudel.status().playing) void strudel.stop().catch((error) => store.showToast(error instanceof Error ? error.message : String(error)));
-      else void strudel.play().catch((error) => store.showToast(error.message));
+      if (engine.isPlaying || strudel.status().playing) void strudel.stop().catch((error) => store.showToast(errorMessage(error)));
+      else void strudel.play().catch((error) => store.showToast(errorMessage(error)));
     }
     if ((e.key === "f" || e.key === "F") && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
@@ -76,9 +91,9 @@ export default function App() {
     onCleanup(uninstallBridge);
     document.addEventListener("keydown", onKeyDown);
     document.addEventListener("pointermove", onPointerMove);
-    void refreshProviders().catch((error) => store.showToast(error instanceof Error ? error.message : String(error)));
+    void refreshProviders().catch((error) => store.showToast(errorMessage(error)));
     // Resume the audio context on first interaction so Play is instant.
-    const resume = () => void engine.init().catch((error) => store.showToast(error instanceof Error ? error.message : String(error)));
+    const resume = () => void engine.init().catch((error) => store.showToast(errorMessage(error)));
     window.addEventListener("pointerdown", resume, { once: true });
     onCleanup(() => window.removeEventListener("pointerdown", resume));
     // Debug/QA handle; keep it out of production builds.
@@ -112,12 +127,12 @@ export default function App() {
                       <span class="error tiny">{visualError()}</span>
                     </Show>
                     <div class="spacer" />
-                    <button class="btn-primary small" onClick={() => store.setVisuals(draft())}>
+                    <button class="btn-primary small" onClick={runDraft}>
                       Run ⌘↵
                     </button>
                   </div>
                   <div class="visuals-editor">
-                    <CodeEditor label="hydra" code={draft} onCodeChange={setDraft} onEvaluate={() => store.setVisuals(draft())} />
+                    <CodeEditor label="hydra" code={draft} onCodeChange={editDraft} onEvaluate={runDraft} />
                   </div>
                 </section>
               </Show>

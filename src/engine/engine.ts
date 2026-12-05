@@ -177,7 +177,12 @@ function rangeFor(name: string): [number, number] {
   return PARAM_RANGES[name] ?? [0, 1];
 }
 
+/** Upper bound on section length, so a resize can't expand patterns without limit. */
+export const MAX_SECTION_BARS = 256;
+
 export class AudioEngine {
+  /** Pre-shrink section patterns by `${sectionId}\u0000${trackId}`, restored on regrow. */
+  private sectionSources = new Map<string, Step[]>();
   readonly tracks = new Map<string, Track>();
   readonly sections = new Map<string, Section>();
   arrangement: string[] = [];
@@ -1022,6 +1027,8 @@ export class AudioEngine {
 
   // --- Sections / arrangement ---
   createSection(id: string, name: string, bars: number, opts: { timeSignature?: [number, number]; bpm?: number } = {}): Section {
+    if (!Number.isFinite(bars) || bars < 1 || bars > MAX_SECTION_BARS) throw new Error(`section bars must be 1..${MAX_SECTION_BARS}`);
+    bars = Math.floor(bars);
     const section: Section = { id, name, bars, timeSignature: opts.timeSignature === undefined ? undefined : meterOrThrow(opts.timeSignature), bpm: opts.bpm, trackPatterns: {} };
     const [b, u] = section.timeSignature ?? this.timeSignature;
     this.tracks.forEach((t, trackId) => {
@@ -1038,19 +1045,32 @@ export class AudioEngine {
     if (!s) throw new Error(`no section "${id}"`);
     if (updates.name !== undefined) s.name = updates.name;
     if (updates.bars !== undefined) {
-      if (!Number.isFinite(updates.bars) || updates.bars < 1) throw new Error("section bars must be >= 1");
+      if (!Number.isFinite(updates.bars) || updates.bars < 1 || updates.bars > MAX_SECTION_BARS) throw new Error(`section bars must be 1..${MAX_SECTION_BARS}`);
       s.bars = Math.floor(updates.bars);
     }
     if (updates.timeSignature !== undefined) s.timeSignature = updates.timeSignature === null ? undefined : meterOrThrow(updates.timeSignature);
-    if (updates.bars !== undefined || updates.timeSignature !== undefined) {
+    const resized = updates.bars !== undefined || updates.timeSignature !== undefined;
+    if (resized) {
       const [b, u] = s.timeSignature ?? this.timeSignature;
       this.tracks.forEach((t, trackId) => {
+        const key = `${id}\u0000${trackId}`;
         const notes = s.trackPatterns[trackId] ?? t.config.pattern.notes;
-        s.trackPatterns[trackId] = expandToBars(notes, t.config.pattern.subdivision, s.bars, b, u);
+        // Shrinking keeps the longer original; regrowing restores it while the
+        // shorter pattern is still its unedited prefix (any edit invalidates it).
+        const kept = this.sectionSources.get(key);
+        const source = kept && kept.length > notes.length && notes.every((step, i) => JSON.stringify(step) === JSON.stringify(kept[i])) ? kept : notes;
+        const next = expandToBars(source, t.config.pattern.subdivision, s.bars, b, u);
+        if (next.length < source.length) this.sectionSources.set(key, source);
+        else this.sectionSources.delete(key);
+        s.trackPatterns[trackId] = next;
       });
     }
     if (updates.bpm !== undefined) s.bpm = updates.bpm ?? undefined;
-    if (this.getCurrentSection()?.id === id) this.applySectionTransport();
+    if (this.getCurrentSection()?.id === id) {
+      // Playback reads each track's current pattern: refresh it for the resized section.
+      if (resized) this.applySectionPatterns();
+      this.applySectionTransport();
+    }
     this.emitChange();
     return s;
   }
@@ -1059,6 +1079,7 @@ export class AudioEngine {
     const currentId = this.getCurrentSection()?.id;
     const removedIndex = this.arrangement.indexOf(id);
     this.sections.delete(id);
+    for (const key of [...this.sectionSources.keys()]) if (key.startsWith(`${id}\u0000`)) this.sectionSources.delete(key);
     this.arrangement = this.arrangement.filter((s) => s !== id);
     if (currentId === id) {
       this.currentSectionIndex = this.arrangement.length
@@ -1317,6 +1338,7 @@ export class AudioEngine {
     this.mods.macros.clear();
     [...this.tracks.keys()].forEach((id) => this.removeTrack(id, false));
     this.sections.clear();
+    this.sectionSources.clear();
     this.arrangement = [];
     this.currentSectionIndex = 0;
     this.totalBars = 0;
@@ -1385,6 +1407,7 @@ export class AudioEngine {
     this.mods.clear();
     [...this.tracks.keys()].forEach((id) => this.removeTrack(id, false));
     this.sections.clear();
+    this.sectionSources.clear();
     this.arrangement = [];
     this.currentSectionIndex = 0;
     this.totalBars = 0;

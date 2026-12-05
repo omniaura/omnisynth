@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { redactSecrets } from "../../shared/redact.ts";
 import { decodeAudioFile } from "../analyze.ts";
 import { bridgeCall, bridgeGenerate, bridgeState, bridgeStatus, bridgeTools, readDiscovery } from "../bridge-client.ts";
-import { chat, dropCachedEndpointKey, redact, resolveRouterCredential, saveMemory, searchTaste } from "../ditto.ts";
+import { chat, dropCachedEndpointKey, redact, resolveRouterCredential, saveMemory, searchTaste, withEndpointCacheLock } from "../ditto.ts";
 import { sanitizedChildEnv } from "../env.ts";
 import { encodeClip, listen } from "../listen.ts";
 import { stemPaths } from "../mixcheck.ts";
@@ -498,6 +498,83 @@ test("cli/ditto serializes concurrent multi-process cache writes, recovers stale
   } finally {
     process.env = savedEnv;
     api.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("withEndpointCacheLock prevents a paused stale-lock waiter from stealing a newly acquired lock", () => {
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-lock-race-sec-"));
+  try {
+    const cacheFile = join(dir, "cli-endpoint.json");
+    const lockDir = `${cacheFile}.lock`;
+    const ownerFile = join(lockDir, "owner");
+
+    // Plant an aged stale lock (60s old, no live owner).
+    mkdirSync(lockDir, { mode: 0o700 });
+    const oldTime = new Date(Date.now() - 60_000);
+    utimesSync(lockDir, oldTime, oldTime);
+
+    let waiterBEntered = false;
+    let waiterAEntered = false;
+    const waiterBOwner = `${process.pid}:waiter-b-fresh`;
+
+    // Waiter A observes the stale lock, pauses in onBeforeReclaim while Waiter B reclaims it
+    // and holds a fresh lock; Waiter A must NOT remove Waiter B's fresh lock.
+    assert.throws(
+      () =>
+        withEndpointCacheLock(
+          cacheFile,
+          () => {
+            waiterAEntered = true;
+          },
+          {
+            staleMs: 500,
+            timeoutMs: 120,
+            onBeforeReclaim: () => {
+              if (waiterBEntered) return;
+              waiterBEntered = true;
+              // Waiter B reclaims the stale lock first, then holds a fresh lock.
+              withEndpointCacheLock(cacheFile, () => {}, { staleMs: 500, timeoutMs: 200 });
+              mkdirSync(lockDir, { mode: 0o700 });
+              writeFileSync(ownerFile, waiterBOwner, { mode: 0o600 });
+            },
+          },
+        ),
+      /timed out waiting for OmniSynth CLI endpoint cache lock/,
+    );
+    assert.equal(waiterBEntered, true);
+    assert.equal(waiterAEntered, false, "paused waiter must not enter critical section while fresh lock is held");
+    assert.equal(readFileSync(ownerFile, "utf8"), waiterBOwner, "fresh lock held by Waiter B must remain untouched");
+
+    // Even if Waiter B's lock ages past staleMs, a live owner PID must not be evicted.
+    utimesSync(lockDir, oldTime, oldTime);
+    assert.throws(
+      () =>
+        withEndpointCacheLock(
+          cacheFile,
+          () => {
+            waiterAEntered = true;
+          },
+          { staleMs: 500, timeoutMs: 80 },
+        ),
+      /timed out waiting for OmniSynth CLI endpoint cache lock/,
+    );
+    assert.equal(waiterAEntered, false);
+    assert.equal(readFileSync(ownerFile, "utf8"), waiterBOwner, "aged lock owned by a live PID must remain untouched");
+
+    // Once the lock's owner is missing/dead and aged, recovery succeeds and cleans up cleanly.
+    rmSync(ownerFile, { force: true });
+    utimesSync(lockDir, oldTime, oldTime);
+    let recovered = false;
+    withEndpointCacheLock(
+      cacheFile,
+      () => {
+        recovered = true;
+      },
+      { staleMs: 500, timeoutMs: 300 },
+    );
+    assert.equal(recovered, true);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

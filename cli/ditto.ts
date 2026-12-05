@@ -90,49 +90,131 @@ function sleepSync(ms: number): void {
   }
 }
 
-function withEndpointCacheLock<T>(path: string, fn: () => T): T {
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function isStaleLockDir(lockDir: string, staleMs: number): boolean {
+  const st = statSync(lockDir);
+  const age = Date.now() - st.mtimeMs;
+  if (age <= staleMs) return false;
+  // Guard against PID reuse only after a long grace period (10x staleMs, min 5m).
+  if (age > Math.max(staleMs * 10, 300_000)) return true;
+  try {
+    const owner = readFileSync(join(lockDir, "owner"), "utf8").trim();
+    const pid = Number(owner.split(":")[0]);
+    if (isProcessAlive(pid)) return false;
+  } catch {
+    /* missing/unreadable owner file on an aged lock: treat as stale */
+  }
+  return true;
+}
+
+function tryCreateLockDir(dir: string, ownerToken: string): boolean {
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw err;
+  }
+  try {
+    writeFileSync(join(dir, "owner"), ownerToken, { mode: 0o600, flag: "wx" });
+    return true;
+  } catch (err) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+}
+
+function releaseLockDir(dir: string, ownerToken: string): void {
+  try {
+    if (readFileSync(join(dir, "owner"), "utf8").trim() === ownerToken) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  } catch {
+    /* ignore cleanup errors */
+  }
+}
+
+/** @internal Exported for concurrency regression tests. */
+export function withEndpointCacheLock<T>(
+  path: string,
+  fn: () => T,
+  opts: { staleMs?: number; timeoutMs?: number; onBeforeReclaim?: () => void } = {},
+): T {
+  const staleMs = Math.max(opts.staleMs ?? CACHE_LOCK_STALE_MS, 100);
+  const timeoutMs = opts.timeoutMs ?? CACHE_LOCK_TIMEOUT_MS;
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const lockDir = `${path}.lock`;
-  const deadline = Date.now() + CACHE_LOCK_TIMEOUT_MS;
+  const reclaimDir = `${path}.lock.reclaim`;
+  const ownerToken = `${process.pid}:${randomBytes(8).toString("hex")}`;
+  const deadline = Date.now() + timeoutMs;
   let acquired = false;
   while (!acquired) {
-    try {
-      mkdirSync(lockDir, { mode: 0o700 });
+    if (tryCreateLockDir(lockDir, ownerToken)) {
       acquired = true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      // Reclaim a lock left behind by a crashed process via atomic rename so two waiters
-      // cannot both remove a newly acquired lock.
-      try {
-        const st = statSync(lockDir);
-        if (Date.now() - st.mtimeMs > CACHE_LOCK_STALE_MS) {
-          const stale = `${lockDir}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
-          try {
-            renameSync(lockDir, stale);
-            rmSync(stale, { recursive: true, force: true });
-          } catch {
-            /* another waiter already reclaimed or released it */
-          }
-          continue;
-        }
-      } catch {
-        /* lock vanished between EEXIST and stat */
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error("timed out waiting for OmniSynth CLI endpoint cache lock");
-      }
-      sleepSync(10);
+      break;
     }
+    let looksStale = false;
+    try {
+      looksStale = isStaleLockDir(lockDir, staleMs);
+    } catch {
+      /* lock vanished between EEXIST and stat */
+      continue;
+    }
+    if (looksStale) {
+      opts.onBeforeReclaim?.();
+      // Serialize stale-lock recovery behind reclaimDir and re-verify staleness inside it so a
+      // waiter paused after the initial stale check can never remove a freshly acquired lock.
+      const reclaimToken = `${process.pid}:${randomBytes(8).toString("hex")}`;
+      if (tryCreateLockDir(reclaimDir, reclaimToken)) {
+        try {
+          let stillStale = false;
+          try {
+            stillStale = isStaleLockDir(lockDir, staleMs);
+          } catch {
+            stillStale = false;
+          }
+          if (stillStale) {
+            rmSync(lockDir, { recursive: true, force: true });
+            if (tryCreateLockDir(lockDir, ownerToken)) {
+              acquired = true;
+            }
+          }
+        } finally {
+          releaseLockDir(reclaimDir, reclaimToken);
+        }
+        if (acquired) break;
+        // Re-check timeout before retrying if another process already holds a fresh lock.
+      } else {
+        try {
+          if (isStaleLockDir(reclaimDir, staleMs)) {
+            rmSync(reclaimDir, { recursive: true, force: true });
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    if (Date.now() >= deadline) {
+      throw new Error("timed out waiting for OmniSynth CLI endpoint cache lock");
+    }
+    sleepSync(10);
   }
   try {
     return fn();
   } finally {
-    try {
-      rmSync(lockDir, { recursive: true, force: true });
-    } catch {
-      /* ignore cleanup errors */
-    }
+    releaseLockDir(lockDir, ownerToken);
   }
 }
 

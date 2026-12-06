@@ -335,9 +335,7 @@ function onsetHapsBounded(pattern: StrudelPattern, begin: number, end: number, c
     const next = _MathMin(end, c + 1);
     if (next - c > PROBE_SLICE_CYCLES) {
       const probe = pattern.queryArc(c, c + PROBE_SLICE_CYCLES, { _cps: cpsValue });
-      if (!_ArrayIsArray(probe) || probe.length > perSliceProbeCap) {
-        throw new EventCapError(maxHaps);
-      }
+      if (!_ArrayIsArray(probe)) throw new EventCapError(maxHaps);
       let probeOnsets = 0;
       for (let i = 0; i < probe.length; i++) {
         const hap = probe[i];
@@ -346,7 +344,7 @@ function onsetHapsBounded(pattern: StrudelPattern, begin: number, end: number, c
           if (out.length + probeOnsets > maxHaps) throw new EventCapError(maxHaps);
         }
       }
-    }
+      if (probeOnsets > perSliceProbeCap) throw new EventCapError(maxHaps);
     const raw = pattern.queryArc(c, next, { _cps: cpsValue });
     if (!_ArrayIsArray(raw)) throw new Error("pattern.queryArc did not return an array");
     for (let i = 0; i < raw.length; i++) {

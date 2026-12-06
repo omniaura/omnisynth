@@ -833,7 +833,15 @@ test("Pass 11: Hydra/Strudel subframe navigation escape blocked, top_up_url allo
   const root = mkdtempSync(join(tmpdir(), "omnisynth-cred-symlink-"));
   const prevCli = process.env.DITTO_CONFIG_DIR;
   const prevDesktop = process.env.DITTO_DESKTOP_HOME;
+  const prevDittoHome = process.env.DITTO_HOME;
+  const prevT3Home = process.env.T3CODE_HOME;
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
   try {
+    delete process.env.DITTO_HOME;
+    delete process.env.T3CODE_HOME;
+    process.env.HOME = root;
+    process.env.USERPROFILE = root;
     const outsideCli = join(root, "outside-cli.json");
     writeFileSync(outsideCli, JSON.stringify({ apiKey: "dk_test_" + "a".repeat(20) }));
     const cliDir = join(root, "cli-cfg");
@@ -854,6 +862,13 @@ test("Pass 11: Hydra/Strudel subframe navigation escape blocked, top_up_url allo
     else process.env.DITTO_CONFIG_DIR = prevCli;
     if (prevDesktop === undefined) delete process.env.DITTO_DESKTOP_HOME;
     else process.env.DITTO_DESKTOP_HOME = prevDesktop;
-    rmSync(root, { recursive: true, force: true });
+    if (prevDittoHome === undefined) delete process.env.DITTO_HOME;
+    else process.env.DITTO_HOME = prevDittoHome;
+    if (prevT3Home === undefined) delete process.env.T3CODE_HOME;
+    else process.env.T3CODE_HOME = prevT3Home;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
   }
 });

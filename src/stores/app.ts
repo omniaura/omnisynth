@@ -173,7 +173,7 @@ export const store = createRoot(() => {
   function savePrompt(p: string): void {
     promptRevision++;
     setPrompt(p);
-    storageSet("omnisynth.prompt", p.slice(0, MAX_STORED_PROMPT_CHARS));
+    storageSet("omnisynth.prompt", p);
   }
 
   return {

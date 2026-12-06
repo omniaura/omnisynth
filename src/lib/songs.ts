@@ -53,7 +53,7 @@ export function sanitizeSongIndex(raw: unknown): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of raw) {
-    if (out.length >= MAX_SAVED_SONGS) break;
+    // Keep all valid persisted keys readable; saveSong enforces the limit for new entries.
     if (isValidSongKey(item) && !seen.has(item)) {
       seen.add(item);
       out.push(item);
@@ -165,7 +165,14 @@ export function deleteSong(key: string): void {
 export async function exportSongFile(): Promise<void> {
   const file = exportProject(store.songName());
   const json = JSON.stringify(file, null, 2);
-  const fileName = sanitizeSongFileName(store.songName());
+  try {
+    const raw = JSON.parse(localStorage.getItem(INDEX_KEY) ?? "[]");
+    if (Array.isArray(raw)) {
+      localStorage.setItem(INDEX_KEY, JSON.stringify(raw.filter((k) => k !== key)));
+    }
+  } catch {
+    // Leave a malformed index untouched.
+  }
   const b = bridge();
   if (b) {
     const path = await b.files.saveJson(fileName, json);

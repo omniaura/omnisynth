@@ -1,4 +1,5 @@
 import type { Attachment, ChatMessage, ChatMessageContent, ProviderId } from "../../shared/ipc";
+import { sanitizeImageMime } from "../../shared/sanitize";
 import { chat, newRequestId } from "./client";
 import { analyzeAudio, describeFeatures } from "../lib/audio-analysis";
 
@@ -67,8 +68,11 @@ async function attachmentParts(attachments: Attachment[], sendAudio: boolean): P
   const parts: ChatMessageContent[] = [];
   const textNotes: string[] = [];
   for (const a of attachments) {
-    if (a.kind === "image") parts.push({ type: "image_url", image_url: { url: `data:${a.mime};base64,${a.data}`, detail: "low" } });
-    else if (a.kind === "audio") {
+    if (a.kind === "image") {
+      const safeMime = sanitizeImageMime(a.mime);
+      if (safeMime) parts.push({ type: "image_url", image_url: { url: `data:${safeMime};base64,${a.data}`, detail: "low" } });
+      else textNotes.push(`Image "${a.name}" skipped (unsupported image MIME type).`);
+    } else if (a.kind === "audio") {
       try {
         const features = await analyzeAudio(a.data, a.mime);
         textNotes.push(describeFeatures(a.name, features));
@@ -135,17 +139,31 @@ export async function perceive(opts: { provider: ProviderId; model: string; prom
   return brief;
 }
 
+const MAX_EXTRACT_INPUT_CHARS = 512_000;
+const MAX_EXTRACT_SCAN_STEPS = 2_000_000;
+
 /**
  * The first balanced {...} in the reply that parses as JSON. Prose with braces
- * around the brief would break a greedy first-{ to last-} match.
+ * around the brief would break a greedy first-{ to last-} match; suffix close-brace
+ * pruning and a step cap prevent O(n^2) stalls on malformed streams of '{'.
  */
 export function extractJsonObject(raw: string): Record<string, unknown> | null {
-  for (let start = raw.indexOf("{"); start >= 0; start = raw.indexOf("{", start + 1)) {
+  const text = raw.length > MAX_EXTRACT_INPUT_CHARS ? raw.slice(0, MAX_EXTRACT_INPUT_CHARS) : raw;
+  const lastClose = text.lastIndexOf("}");
+  if (lastClose < 0) return null;
+  const n = lastClose + 1;
+  const closesRemaining = new Int32Array(n + 1);
+  for (let i = n - 1; i >= 0; i--) {
+    closesRemaining[i] = closesRemaining[i + 1] + (text.charCodeAt(i) === 125 ? 1 : 0);
+  }
+  let steps = 0;
+  for (let start = text.indexOf("{"); start >= 0 && start < lastClose; start = text.indexOf("{", start + 1)) {
     let depth = 0;
     let inString = false;
     let escaped = false;
-    for (let i = start; i < raw.length; i++) {
-      const c = raw[i];
+    for (let i = start; i < n; i++) {
+      if (++steps > MAX_EXTRACT_SCAN_STEPS) return null;
+      const c = text[i];
       if (inString) {
         if (escaped) escaped = false;
         else if (c === "\\") escaped = true;
@@ -153,10 +171,12 @@ export function extractJsonObject(raw: string): Record<string, unknown> | null {
         continue;
       }
       if (c === '"') inString = true;
-      else if (c === "{") depth++;
-      else if (c === "}" && --depth === 0) {
+      else if (c === "{") {
+        depth++;
+        if (depth > closesRemaining[i + 1]) break;
+      } else if (c === "}" && --depth === 0) {
         try {
-          const value = JSON.parse(raw.slice(start, i + 1)) as unknown;
+          const value = JSON.parse(text.slice(start, i + 1)) as unknown;
           if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
         } catch {
           /* not JSON; try the next opening brace */
@@ -197,22 +217,27 @@ export function parseBrief(raw: string): Brief {
   const found = extractJsonObject(raw);
   if (!found) throw new Error("perceive: model returned no JSON");
   const obj = found as Partial<Brief>;
-  const arr = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : typeof v === "string" && v ? [v] : []);
+  const str = (v: unknown, max: number, fallback = ""): string =>
+    (typeof v === "string" ? v : v == null ? fallback : String(v)).slice(0, max);
+  const arr = (v: unknown): string[] =>
+    (Array.isArray(v) ? v.slice(0, 24).map((x) => String(x).slice(0, 200)) : typeof v === "string" && v ? [v.slice(0, 200)] : []);
+  const rawBpm = Number(obj.bpm);
+  const bpm = Number.isFinite(rawBpm) && rawBpm > 0 ? Math.max(40, Math.min(300, Math.round(rawBpm * 100) / 100)) : 128;
   return {
-    title: String(obj.title ?? "Untitled"),
+    title: str(obj.title, 200, "Untitled"),
     mood: arr(obj.mood),
     genre: arr(obj.genre),
     references: arr(obj.references),
-    bpm: Number(obj.bpm) || 128,
+    bpm,
     // Models sometimes narrate the key ("F minor (Phrygian flavor)"); keep the root only.
     key: (String(obj.key ?? "C").match(/^[A-Ga-g][#b]?/)?.[0] ?? "C").replace(/^([a-g])/, (m) => m.toUpperCase()),
-    scale: String(obj.scale ?? "minor").toLowerCase().split(/[\s(]/)[0] || "minor",
-    energy_curve: String(obj.energy_curve ?? ""),
+    scale: String(obj.scale ?? "minor").toLowerCase().split(/[\s(]/)[0].slice(0, 40) || "minor",
+    energy_curve: str(obj.energy_curve, 500),
     sound_palette: arr(obj.sound_palette),
-    rhythm: String(obj.rhythm ?? ""),
+    rhythm: str(obj.rhythm, 500),
     visual_palette: arr(obj.visual_palette),
-    visual_motion: String(obj.visual_motion ?? ""),
-    notes: String(obj.notes ?? ""),
+    visual_motion: str(obj.visual_motion, 500),
+    notes: str(obj.notes, 2000),
   };
 }
 

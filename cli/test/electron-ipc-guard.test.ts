@@ -31,6 +31,9 @@ import {
 import { formatGenerateConsent } from "../../shared/consent.ts";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../../shared/ditto-cli-login.ts";
 import { readBoundedResponseJson, readBoundedResponseText, validateServiceBaseUrl } from "../../shared/http.ts";
+import { isSafeCssColor, sanitizeAttachmentMime, sanitizeImageMime } from "../../shared/sanitize.ts";
+import { Canvas, writeMixcheckPng } from "../png.ts";
+import type { MixcheckReport } from "../mixcheck.ts";
 
 test("parseQaPort accepts only valid numeric TCP ports and rejects remote-allow-origins injection", () => {
   assert.equal(parseQaPort("9222"), "9222");
@@ -633,4 +636,55 @@ test("parseGenerateDeepLink validates protocol/action and bounds URL, prompt, an
   assert.equal(bounded.mode, undefined);
   assert.equal(bounded.source.length, MAX_DEEP_LINK_SOURCE_CHARS);
   assert.equal(bounded.source.includes("\n"), false);
+});
+
+test("isSafeExternalUrl rejects credentialed URLs and unsafe schemes", () => {
+  assert.equal(isSafeExternalUrl("https://heyditto.ai/docs"), true);
+  assert.equal(isSafeExternalUrl("http://127.0.0.1:8080/status"), true);
+  for (const bad of [
+    "https://user:pass@heyditto.ai/docs",
+    "https://token@heyditto.ai/docs",
+    "http://user:@127.0.0.1:8080/",
+    "file:///etc/passwd",
+    "javascript:alert(1)",
+    "",
+  ]) {
+    assert.equal(isSafeExternalUrl(bad), false, `should reject ${bad}`);
+  }
+});
+
+test("shared/sanitize blocks SVG image MIMEs and CSS injection in Node/Electron main", () => {
+  assert.equal(sanitizeImageMime("image/png"), "image/png");
+  assert.equal(sanitizeImageMime("image/svg+xml"), null);
+  assert.equal(sanitizeAttachmentMime("image", "image/svg+xml"), null);
+  assert.equal(sanitizeAttachmentMime("image", "image/webp; charset=binary"), "image/webp");
+  assert.equal(isSafeCssColor("#00ff88"), true);
+  assert.equal(isSafeCssColor("#000 url(https://evil.example/track)"), false);
+});
+
+test("cli/png handles zero duration and prototype keys without NaN or crashes", () => {
+  const cv = new Canvas(64, 32);
+  cv.text(0, 0, "constructor __proto__ toString");
+  const png = cv.png();
+  assert.ok(png.byteLength > 8);
+  assert.deepEqual([...png.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+
+  const root = mkdtempSync(join(tmpdir(), "omnisynth-png-"));
+  try {
+    const outPath = join(root, "zero.png");
+    const report = {
+      file: "zero.wav",
+      durationSec: 0,
+      target: "headphones",
+      profile: "iphone",
+      grid: { kind: "seconds", seconds: 1, offset: 0, count: 0 },
+      loudness: { integratedLufs: -20, truePeakDb: -1 },
+      scores: { overall: 80 },
+      findings: [{ kind: "constructor", start: 0, end: 0 }],
+    } as unknown as MixcheckReport;
+    writeMixcheckPng(outPath, [new Float32Array(256)], 44100, report);
+    assert.equal(existsSync(outPath), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

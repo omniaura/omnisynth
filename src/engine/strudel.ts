@@ -9,8 +9,24 @@ stack(
   note("<c2 eb2 f2 bb1>").s("sawtooth").lpf(700).decay(0.2).sustain(0).gain(0.2),
   note("c4 [eb4 g4] bb4 g4").s("sine").slow(2).room(0.3).gain(0.2)
 )`;
-const [code, setCodeSignal] = createSignal(localStorage.getItem("omnisynth.strudel.code") ?? DEFAULT_STRUDEL);
-const [selected, setSelected] = createSignal<"tone" | "strudel">(localStorage.getItem("omnisynth.music-engine") === "strudel" ? "strudel" : "tone");
+function storageGet(key: string): string | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function storageSet(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
+  } catch {
+    /* ignore storage unavailable / quota errors */
+  }
+}
+
+const [code, setCodeSignal] = createSignal(storageGet("omnisynth.strudel.code") ?? DEFAULT_STRUDEL);
+const [selected, setSelected] = createSignal<"tone" | "strudel">(storageGet("omnisynth.music-engine") === "strudel" ? "strudel" : "tone");
 const [status, setStatus] = createSignal({ playing: false, error: null as string | null, events: 0, rms: 0, bands: [0, 0, 0, 0], audioContext: "uninitialized" });
 let frame: HTMLIFrameElement | null = null;
 let ready: Promise<void> | null = null;
@@ -20,13 +36,15 @@ let revision = 0;
 let removeListener = () => {};
 const pending = new Map<number, { operation: number; resolve: (state: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
 
+const ALLOWED_AUDIO_CONTEXT_STATES = new Set(["uninitialized", "suspended", "running", "closed"]);
+
 function update(value: Record<string, unknown>): void {
   setStatus((previous) => ({
     ...previous,
     playing: typeof value.playing === "boolean" ? value.playing : previous.playing,
     error: value.error === null ? null : typeof value.error === "string" ? value.error.slice(0, 2000) : previous.error,
-    events: typeof value.events === "number" ? value.events : previous.events,
-    audioContext: typeof value.audioContext === "string" ? value.audioContext : previous.audioContext,
+    events: typeof value.events === "number" && Number.isInteger(value.events) && value.events >= 0 ? value.events : previous.events,
+    audioContext: typeof value.audioContext === "string" && ALLOWED_AUDIO_CONTEXT_STATES.has(value.audioContext) ? value.audioContext : previous.audioContext,
     rms: typeof value.rms === "number" && Number.isFinite(value.rms) ? Math.max(0, Math.min(1, value.rms)) : previous.rms,
     bands: Array.isArray(value.bands) && value.bands.length === 4 && value.bands.every((v) => typeof v === "number" && Number.isFinite(v))
       ? value.bands.map((v: number) => Math.max(0, Math.min(1, v))) : previous.bands,
@@ -53,16 +71,16 @@ async function initialize(): Promise<void> {
         if (event.source !== iframe.contentWindow || event.origin !== origin || event.data?.channel !== "omnisynth-strudel") return;
         const data = event.data;
         if (data.type === "ready") { clearTimeout(timer); resolve(); return; }
-        if (data.type === "init-error") { clearTimeout(timer); window.removeEventListener("message", receive); reject(new Error(`Strudel engine failed to initialize: ${typeof data.error === "string" ? data.error : "unknown error"}`)); return; }
+        if (data.type === "init-error") { clearTimeout(timer); window.removeEventListener("message", receive); reject(new Error(`Strudel engine failed to initialize: ${typeof data.error === "string" ? data.error.slice(0, 2000) : "unknown error"}`)); return; }
         if (data.type === "meter") { if (data.operation === revision) update(data); return; }
         if (data.type !== "reply") return;
         const call = pending.get(data.id);
         if (!call) return;
         clearTimeout(call.timer);
         pending.delete(data.id);
-        if (data.state && call.operation === revision) update(data.state);
+        if (data.state && typeof data.state === "object" && !Array.isArray(data.state) && call.operation === revision) update(data.state as Record<string, unknown>);
         if (data.ok === true) call.resolve(data.state);
-        else call.reject(new Error(typeof data.error === "string" ? data.error : "Strudel evaluation failed."));
+        else call.reject(new Error(typeof data.error === "string" ? data.error.slice(0, 2000) : "Strudel evaluation failed."));
       };
       window.addEventListener("message", receive);
       removeListener = () => window.removeEventListener("message", receive);
@@ -126,7 +144,7 @@ async function request(action: "evaluate" | "stop", source?: string, operation =
 export function setStrudelCode(value: string): void {
   if (value.length > 32000) throw new Error("Strudel code exceeds 32,000 characters.");
   setCodeSignal(value);
-  localStorage.setItem("omnisynth.strudel.code", value);
+  storageSet("omnisynth.strudel.code", value);
 }
 export async function stopStrudel(): Promise<void> {
   const ticket = ++revision;
@@ -144,7 +162,7 @@ export async function evaluateStrudel(value = code()): Promise<string> {
   const ticket = ++revision;
   engine.stop();
   setSelected("strudel");
-  localStorage.setItem("omnisynth.music-engine", "strudel");
+  storageSet("omnisynth.music-engine", "strudel");
   try {
     await initialize();
     if (ticket !== revision) throw new Error("Strudel evaluation was cancelled.");
@@ -162,7 +180,7 @@ export async function selectEngine(value: "tone" | "strudel"): Promise<void> {
   engine.stop();
   const ticket = revision + 1;
   await stopStrudel();
-  if (revision === ticket) { setSelected(value); localStorage.setItem("omnisynth.music-engine", value); }
+  if (revision === ticket) { setSelected(value); storageSet("omnisynth.music-engine", value); }
 }
 export async function playSelected(): Promise<void> {
   if (selected() === "strudel") { await evaluateStrudel(); return; }

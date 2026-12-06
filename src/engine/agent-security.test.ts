@@ -1,0 +1,221 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import { extractJsonObject, parseBrief } from "../agent/perceive";
+import { MAX_ORCHESTRATE_TURNS, MAX_TOOL_CALLS_PER_TURN, parseArgs, sanitizeToolCalls } from "../agent/orchestrate";
+import { analyzeAudio, analyzeChannels } from "../lib/audio-analysis";
+import { completeMessages } from "../lib/conversation";
+import { isSafeCssColor, sanitizeAttachmentMime, sanitizeImageMime } from "../../shared/sanitize";
+import type { ChatToolCall } from "../../shared/ipc";
+
+describe("perceive JSON extraction and brief bounds", () => {
+  test("extractJsonObject handles pathological opening-brace streams in linear/bounded time", () => {
+    const start1 = performance.now();
+    const res1 = extractJsonObject("{".repeat(40_000));
+    const ms1 = performance.now() - start1;
+    assert.equal(res1, null);
+    assert.ok(ms1 < 200, `expected <200ms, got ${ms1.toFixed(1)}ms`);
+
+    const start2 = performance.now();
+    const res2 = extractJsonObject(`${"{".repeat(100_000)}{"title":"ok"}`);
+    const ms2 = performance.now() - start2;
+    assert.deepEqual(res2, { title: "ok" });
+    assert.ok(ms2 < 200, `expected <200ms, got ${ms2.toFixed(1)}ms`);
+
+    const start3 = performance.now();
+    const res3 = extractJsonObject(`${"{".repeat(60_000)}${"}".repeat(60_000)}`);
+    const ms3 = performance.now() - start3;
+    assert.equal(res3, null);
+    assert.ok(ms3 < 500, `expected <500ms, got ${ms3.toFixed(1)}ms`);
+  });
+
+  test("extractJsonObject preserves prose with unmatched quotes before JSON", () => {
+    const res = extractJsonObject('Here is a 12" dub plate brief: {"title":"Midnight Dub","bpm":136}');
+    assert.deepEqual(res, { title: "Midnight Dub", bpm: 136 });
+  });
+
+  test("parseBrief clamps bpm and caps string and array lengths", () => {
+    const huge = JSON.stringify({
+      title: "A".repeat(500),
+      mood: Array.from({ length: 100 }, (_, i) => `mood-${i}-${"x".repeat(300)}`),
+      genre: ["techno"],
+      references: [],
+      bpm: 9_999_999,
+      key: "f# minor",
+      scale: "harmonic_minor (dark)",
+      energy_curve: "e".repeat(2000),
+      sound_palette: ["303"],
+      rhythm: "r".repeat(2000),
+      visual_palette: ["#ff00aa"],
+      visual_motion: "m".repeat(2000),
+      notes: "n".repeat(5000),
+    });
+    const brief = parseBrief(huge);
+    assert.equal(brief.bpm, 300);
+    assert.equal(brief.title.length, 200);
+    assert.equal(brief.mood.length, 24);
+    assert.equal(brief.mood[0].length, 200);
+    assert.equal(brief.key, "F#");
+    assert.equal(brief.scale, "harmonic_minor");
+    assert.equal(brief.energy_curve.length, 500);
+    assert.equal(brief.rhythm.length, 500);
+    assert.equal(brief.visual_motion.length, 500);
+    assert.equal(brief.notes.length, 2000);
+
+    assert.equal(parseBrief(JSON.stringify({ bpm: 10 })).bpm, 40);
+    assert.equal(parseBrief(JSON.stringify({ bpm: -5 })).bpm, 128);
+    assert.equal(parseBrief(JSON.stringify({ bpm: "not-a-number" })).bpm, 128);
+  });
+});
+
+describe("orchestrate argument parsing and bounds", () => {
+  test("parseArgs rejects non-object JSON without throwing on `'__parse_error' in args`", () => {
+    const mk = (args: string): ChatToolCall => ({ id: "1", type: "function", function: { name: "set_bpm", arguments: args } });
+    for (const raw of ["null", "123", '"hello"', "[1, 2]", "true", "{bad json"]) {
+      const parsed = parseArgs(mk(raw));
+      assert.equal(typeof parsed, "object");
+      assert.notEqual(parsed, null);
+      assert.equal("__parse_error" in parsed, true);
+    }
+    assert.deepEqual(parseArgs(mk("")), {});
+    assert.deepEqual(parseArgs(mk('{"bpm":128}')), { bpm: 128 });
+    assert.deepEqual(parseArgs({} as unknown as ChatToolCall), {});
+  });
+
+  test("orchestrate exports bounded turn and per-turn tool-call limits", () => {
+    assert.ok(MAX_ORCHESTRATE_TURNS >= 1 && MAX_ORCHESTRATE_TURNS <= 100);
+    assert.ok(MAX_TOOL_CALLS_PER_TURN >= 1 && MAX_TOOL_CALLS_PER_TURN <= 64);
+  });
+
+  test("sanitizeToolCalls omits calls missing id or function name before history insertion and caps fan-out", () => {
+    const mixed = [
+      { id: "", type: "function", function: { name: "set_bpm", arguments: "{}" } },
+      { type: "function", function: {} },
+      { id: "ok-1", type: "function", function: { name: "set_bpm", arguments: '{"bpm":128}' } },
+      { id: "no-name", type: "function", function: { name: "   ", arguments: "{}" } },
+    ];
+    const res = sanitizeToolCalls(mixed);
+    assert.equal(res.calls.length, 1);
+    assert.equal(res.calls[0].id, "ok-1");
+    assert.equal(res.calls[0].function.name, "set_bpm");
+    assert.equal(res.droppedMalformed, 3);
+    assert.equal(res.truncated, false);
+
+    const many = Array.from({ length: MAX_TOOL_CALLS_PER_TURN + 5 }, (_, i) => ({
+      id: `c-${i}`,
+      type: "function" as const,
+      function: { name: "get_state", arguments: "{}" },
+    }));
+    const capped = sanitizeToolCalls(many);
+    assert.equal(capped.calls.length, MAX_TOOL_CALLS_PER_TURN);
+    assert.equal(capped.truncated, true);
+    assert.equal(capped.totalCount, MAX_TOOL_CALLS_PER_TURN + 5);
+  });
+
+  test("completeMessages tolerates malformed tool_calls missing function metadata", () => {
+    const out = completeMessages([
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "bad-1", type: "function", function: undefined as unknown as { name: string; arguments: string } }],
+      },
+    ]);
+    assert.equal(out.length, 2);
+    assert.equal(out[1].role, "tool");
+    assert.equal(out[1].name, "unknown");
+  });
+});
+
+describe("audio analysis safety bounds", () => {
+  test("analyzeChannels handles invalid/extreme sample rates and empty channels safely", () => {
+    const ch = [new Float32Array(1024)];
+    for (const sr of [0, -48000, Number.NaN, Number.POSITIVE_INFINITY, 4, 999, 1_000_000]) {
+      const res = analyzeChannels(ch, sr);
+      assert.equal(Number.isFinite(res.durationSec), true);
+      assert.equal(res.durationSec, 0);
+      assert.equal(res.bpm, 120);
+      assert.equal(res.energyCurve.length, 8);
+    }
+    assert.equal(analyzeChannels([], 44100).durationSec, 0);
+    assert.equal(analyzeChannels([new Float32Array(0)], 44100).durationSec, 0);
+  });
+
+  test("analyzeChannels handles mismatched channel lengths and extreme skipFraction without NaN", () => {
+    const ch1 = new Float32Array(44100);
+    const ch2 = new Float32Array(1000);
+    for (let i = 0; i < ch1.length; i++) ch1[i] = Math.sin((2 * Math.PI * 440 * i) / 44100) * 0.5;
+    const res = analyzeChannels([ch1, ch2], 44100, { skipFraction: 5, maxSeconds: 10_000 });
+    assert.equal(Number.isFinite(res.durationSec), true);
+    assert.equal(Number.isFinite(res.bpm), true);
+    assert.ok(res.bpm >= 70 && res.bpm <= 180);
+    assert.equal(Number.isFinite(res.loudnessDb), true);
+    assert.equal(Number.isFinite(res.brightnessHz), true);
+    assert.equal(Number.isFinite(res.bassRatio), true);
+  });
+
+  test("analyzeAudio rejects oversized base64 payloads before decoding", async () => {
+    const oversized = { length: 70_000_001 } as unknown as string;
+    await assert.rejects(() => analyzeAudio(oversized, "audio/wav"), /exceeds maximum size/);
+  });
+});
+
+describe("MIME and CSS color sanitization", () => {
+  test("sanitizeImageMime allows safe raster types and blocks SVG/HTML/injection", () => {
+    assert.equal(sanitizeImageMime("image/png"), "image/png");
+    assert.equal(sanitizeImageMime("IMAGE/JPEG; charset=utf-8"), "image/jpeg");
+    assert.equal(sanitizeImageMime("image/webp"), "image/webp");
+    assert.equal(sanitizeImageMime("image/gif"), "image/gif");
+
+    for (const bad of [
+      "image/svg+xml",
+      "image/svg+xml;charset=utf-8",
+      "text/html",
+      "application/javascript",
+      "image/png,data:text/html",
+      "",
+      null,
+      undefined,
+    ]) {
+      assert.equal(sanitizeImageMime(bad), null, `should reject ${String(bad)}`);
+    }
+  });
+
+  test("sanitizeAttachmentMime enforces raster-only images and rejects unrecognized audio MIMEs", () => {
+    assert.equal(sanitizeAttachmentMime("image", "image/svg+xml"), null);
+    assert.equal(sanitizeAttachmentMime("image", "image/png"), "image/png");
+    assert.equal(sanitizeAttachmentMime("audio", "audio/mpeg"), "audio/mpeg");
+    assert.equal(sanitizeAttachmentMime("audio", "text/html"), null);
+    assert.equal(sanitizeAttachmentMime("audio", "application/octet-stream"), null);
+    assert.equal(sanitizeAttachmentMime("text", "text/markdown"), "text/markdown");
+    assert.equal(sanitizeAttachmentMime("text", "text/html"), "text/plain");
+  });
+
+  test("isSafeCssColor allows literal colors and rejects url()/var()/declaration injection", () => {
+    for (const good of [
+      "#fff",
+      "#ff00aa",
+      "#ff00aa80",
+      " #1A2B3C ",
+      "rgb(10, 20, 30)",
+      "rgba(10, 20, 30, 0.5)",
+      "rgb(10 20 30 / 50%)",
+      "hsl(120deg 50% 50% / 80%)",
+      "hsla(240, 100%, 50%, 0.75)",
+    ]) {
+      assert.equal(isSafeCssColor(good), true, `should allow ${good}`);
+    }
+
+    for (const bad of [
+      "#000 url(https://evil.example/track)",
+      "rgb(0,0,0) url(https://evil.example/x)",
+      "rgb(0,0,0); background-image: url(https://evil.example/x)",
+      "hsl(var(--secret), 50%, 50%)",
+      "url(https://evil.example/a.png)",
+      "expression(alert(1))",
+      `rgb(${" ".repeat(100)}0,0,0)`,
+      "",
+      null,
+    ]) {
+      assert.equal(isSafeCssColor(bad), false, `should reject ${String(bad)}`);
+    }
+  });
+});

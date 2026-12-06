@@ -24,7 +24,15 @@ const NOTE_NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", 
 const MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
 const MINOR = [6.33, 2.68, 3.52, 5.38, 2.6, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
 
+const MAX_BASE64_AUDIO_CHARS = 70_000_000;
+const MIN_ANALYSIS_SAMPLE_RATE = 1000;
+const MAX_ANALYSIS_SAMPLE_RATE = 768000;
+const MAX_DEFAULT_ANALYSIS_SECONDS = 600;
+
 export async function analyzeAudio(base64: string, mime: string): Promise<AudioFeatures> {
+  if (base64.length > MAX_BASE64_AUDIO_CHARS) {
+    throw new Error("audio attachment exceeds maximum size for local analysis");
+  }
   const bin = atob(base64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -39,15 +47,33 @@ export async function analyzeAudio(base64: string, mime: string): Promise<AudioF
 /**
  * Pure analysis of decoded PCM channels (no Web Audio needed), shared by the
  * renderer and the `omnisynth analyze` CLI. `skipFraction`/`maxSeconds` pick
- * the analyzed window; the defaults analyze the whole signal.
+ * the analyzed window; the defaults analyze up to 10 minutes of the signal.
  */
 export function analyzeChannels(channels: Float32Array[], sr: number, opts: { skipFraction?: number; maxSeconds?: number } = {}): AudioFeatures {
   const total = channels[0]?.length ?? 0;
-  const start = Math.floor(total * (opts.skipFraction ?? 0));
-  const len = Math.max(0, Math.min(total - start, opts.maxSeconds ? Math.floor(sr * opts.maxSeconds) : Infinity));
+  if (!channels.length || !total || !Number.isFinite(sr) || sr < MIN_ANALYSIS_SAMPLE_RATE || sr > MAX_ANALYSIS_SAMPLE_RATE) {
+    return {
+      durationSec: 0,
+      bpm: 120,
+      bpmConfidence: 0,
+      key: "C",
+      scale: "minor",
+      loudnessDb: -120,
+      energyCurve: Array(8).fill(0) as number[],
+      brightnessHz: 0,
+      bassRatio: 0,
+    };
+  }
+  const skipFrac = Number.isFinite(opts.skipFraction) ? Math.max(0, Math.min(0.99, opts.skipFraction!)) : 0;
+  const start = Math.floor(total * skipFrac);
+  const maxSec = opts.maxSeconds !== undefined && Number.isFinite(opts.maxSeconds) && opts.maxSeconds > 0
+    ? Math.min(opts.maxSeconds, MAX_DEFAULT_ANALYSIS_SECONDS)
+    : MAX_DEFAULT_ANALYSIS_SECONDS;
+  const len = Math.max(0, Math.min(total - start, Math.floor(sr * maxSec)));
   const mono = new Float32Array(len);
   for (const data of channels) {
-    for (let i = 0; i < len; i++) mono[i] += data[start + i] / channels.length;
+    const usable = Math.min(len, Math.max(0, data.length - start));
+    for (let i = 0; i < usable; i++) mono[i] += data[start + i] / channels.length;
   }
 
   // Onset envelope via frame RMS differences.
@@ -70,8 +96,8 @@ export function analyzeChannels(channels: Float32Array[], sr: number, opts: { sk
   let bestLag = 0;
   let bestVal = -1;
   let second = 0;
-  const minLag = Math.round((60 / 190) * fps);
-  const maxLag = Math.round((60 / 60) * fps);
+  const minLag = Math.max(1, Math.round((60 / 190) * fps));
+  const maxLag = Math.max(minLag, Math.round((60 / 60) * fps));
   for (let lag = minLag; lag <= maxLag; lag++) {
     let acc = 0;
     for (let f = 0; f + lag < frames; f++) acc += onset[f] * onset[f + lag];
@@ -82,9 +108,10 @@ export function analyzeChannels(channels: Float32Array[], sr: number, opts: { sk
     } else if (acc > second) second = acc;
   }
   let bpm = bestLag ? Math.round((60 * fps) / bestLag) : 120;
-  // Fold into the electronic-music range.
-  while (bpm < 70) bpm *= 2;
-  while (bpm > 180) bpm /= 2;
+  if (!Number.isFinite(bpm) || bpm <= 0) bpm = 120;
+  // Fold into the electronic-music range (iteration-bounded so degenerate inputs can never spin).
+  for (let iter = 0; iter < 16 && bpm < 70; iter++) bpm *= 2;
+  for (let iter = 0; iter < 16 && bpm > 180; iter++) bpm /= 2;
   const bpmConfidence = bestVal > 0 ? Math.max(0, Math.min(1, 1 - second / bestVal)) : 0;
 
   // Chroma via a modest DFT on a few evenly spaced windows.

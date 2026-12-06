@@ -492,9 +492,18 @@ export function parseModSource(input: unknown): ModSource {
     case "lfo":
     case "random":
     case "steps": {
-      if (!isRate || (typeof raw.rate === "number" && (!Number.isFinite(raw.rate) || raw.rate <= 0 || raw.rate > MAX_LFO_HZ))) {
-        throw new Error(`source "${raw.type}" requires a positive rate (<= ${MAX_LFO_HZ} Hz)`);
-      }
+        if (!isRate) {
+          throw new Error(`source "${raw.type}" requires a positive rate (<= ${MAX_LFO_HZ} Hz)`);
+        }
+        if (typeof raw.rate === "number" && (!Number.isFinite(raw.rate) || raw.rate <= 0 || raw.rate > MAX_LFO_HZ)) {
+          throw new Error(`source "${raw.type}" requires a positive rate (<= ${MAX_LFO_HZ} Hz)`);
+        }
+        if (typeof raw.rate === "string") {
+          const seconds = Tone.Time(raw.rate).toSeconds();
+          if (!Number.isFinite(seconds) || seconds <= 0 || 1 / seconds > MAX_LFO_HZ) {
+            throw new Error(`source "${raw.type}" requires a positive rate (<= ${MAX_LFO_HZ} Hz)`);
+          }
+        }
       if (typeof raw.rate === "string") {
         const seconds = Tone.Time(raw.rate).toSeconds();
         if (!Number.isFinite(seconds) || seconds <= 0) throw new Error(`source "${raw.type}" requires a valid positive rate`);

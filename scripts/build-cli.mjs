@@ -9,7 +9,7 @@
 // Layout (same in the app's Resources/omnisynth-cli and in the tarball):
 //   cli/omnisynth.mjs  dist-cli/render-page/  docs/CLI.md  package.json
 //   LICENSE  NOTICE.txt  THIRD_PARTY_NOTICES.txt  [node_modules/playwright-core]
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(version ?? "")) throw new Error(`invalid version: ${version}`);
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";

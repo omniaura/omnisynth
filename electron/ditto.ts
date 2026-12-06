@@ -1,11 +1,11 @@
 import type { CreditSnapshot, DittoDeviceCode, DittoEndpoint, DittoStatus } from "../shared/ipc";
-import { validateCustomBaseUrl } from "./ipc-guard";
+import { clampDeviceLoginTiming, selectPrivateOmnisynthEndpoint, validateCustomBaseUrl, validateDeviceVerificationUrl } from "./ipc-guard";
 import { which } from "./providers";
 import { deleteSecret, getSecret, setSecret } from "./secrets";
 import { detectDittoDesktop } from "./ditto-desktop";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig, type HeydittoCliConfig } from "../shared/ditto-cli-login";
 import { errorMessage } from "../shared/errors";
-import { readBoundedResponseJson, readBoundedResponseText } from "../shared/http";
+import { readBoundedResponseText } from "../shared/http";
 import { redactSecrets } from "../shared/redact";
 
 /**
@@ -130,7 +130,13 @@ export async function creditSnapshot(key: string): Promise<CreditSnapshot> {
     throw new Error(`router /v1/key failed: ${redactSecrets(errorMessage(err), key)}`);
   }
   if (!res.ok) throw new Error(`router /v1/key: HTTP ${res.status}`);
-  const body = await readBoundedResponseJson<{ data?: Record<string, unknown> }>(res, MAX_CREDIT_RESPONSE_BYTES);
+  const text = await readBoundedResponseText(res, MAX_CREDIT_RESPONSE_BYTES);
+  let body: { data?: Record<string, unknown> };
+  try {
+    body = JSON.parse(text) as { data?: Record<string, unknown> };
+  } catch {
+    throw new Error(`router /v1/key returned invalid JSON: ${redactSecrets(text, key).slice(0, 200)}`);
+  }
   const d = body.data ?? {};
   const num = (v: unknown) => (typeof v === "number" ? v : null);
   return {
@@ -190,7 +196,12 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
     throw new Error(`${init.method ?? "GET"} ${path} failed: HTTP ${res.status}${safeDetail ? ` - ${safeDetail}` : ""}`);
   }
   if (res.status === 204) return undefined as T;
-  return readBoundedResponseJson<T>(res, MAX_DITTO_API_RESPONSE_BYTES);
+  const text = await readBoundedResponseText(res, MAX_DITTO_API_RESPONSE_BYTES);
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error(`${init.method ?? "GET"} ${path} returned invalid JSON (HTTP ${res.status}): ${redactSecrets(text, activeKey).slice(0, 200)}`);
+  }
 }
 
 interface DeviceCodeResponse {
@@ -220,14 +231,18 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
     throw new Error("device login is not available on this API");
   }
   const sep = code.verification_url.includes("?") ? "&" : "?";
-  const url = code.verification_uri_complete ?? `${code.verification_url}${sep}code=${encodeURIComponent(code.user_code)}`;
+  const candidateUrl = code.verification_uri_complete || `${code.verification_url}${sep}code=${encodeURIComponent(code.user_code)}`;
+  const url = validateDeviceVerificationUrl(candidateUrl, dittoApiBase());
   onCode({ user_code: code.user_code, verification_url: url });
 
-  const deadline = Date.now() + Math.max(30, code.expires_in || 600) * 1000;
-  let interval = Math.max(2, code.interval || 5) * 1000;
+  const timing = clampDeviceLoginTiming(code.expires_in, code.interval);
+  const deadline = Date.now() + timing.expiresInSec * 1000;
+  let interval = timing.intervalMs;
   let wait = 1000;
   while (Date.now() < deadline) {
+    if (generation !== loginGeneration) throw new Error("login was cancelled");
     await sleep(wait);
+    if (generation !== loginGeneration) throw new Error("login was cancelled");
     wait = interval;
     let result: DeviceTokenResponse;
     try {
@@ -254,7 +269,7 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
         setSecret(SECRET_ACCOUNT_KEY, result.accessToken);
         return;
       case "slow_down":
-        interval += 5000;
+        interval = Math.min(60_000, interval + 5000);
         wait = interval;
         break;
       case "denied":
@@ -295,11 +310,17 @@ interface EndpointRecord {
   slug: string;
   name: string;
   model: string;
+  modelMode?: string;
+  recordEnabled?: boolean;
+}
+
+async function fetchEndpointRecords(): Promise<EndpointRecord[]> {
+  const res = await api<{ endpoints?: EndpointRecord[] }>("/api/v5/inference/endpoints");
+  return res.endpoints ?? [];
 }
 
 export async function listEndpoints(): Promise<DittoEndpoint[]> {
-  const res = await api<{ endpoints?: EndpointRecord[] }>("/api/v5/inference/endpoints");
-  return (res.endpoints ?? []).map(({ id, slug, name, model }) => ({ id, slug, name, model }));
+  return (await fetchEndpointRecords()).map(({ id, slug, name, model }) => ({ id, slug, name, model }));
 }
 
 async function mintKey(endpoint: DittoEndpoint): Promise<void> {
@@ -366,10 +387,11 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
   }
 }
 
-/** Reuses an existing omnisynth-* endpoint when present, otherwise creates one; always mints a fresh key for this install. */
+/** Reuses an existing private omnisynth-* endpoint (passthrough, recording off) when present, otherwise creates one; always mints a fresh key for this install. */
 export async function createEndpoint(model = DEFAULT_ENDPOINT_MODEL): Promise<DittoEndpoint> {
-  const existing = (await listEndpoints()).find((e) => e.slug.startsWith(ENDPOINT_SLUG_PREFIX) && e.model === model);
-  let endpoint = existing;
+  const owned = readDittoSession().endpoint;
+  const matched = selectPrivateOmnisynthEndpoint(await fetchEndpointRecords(), model, owned);
+  let endpoint: DittoEndpoint | undefined = matched ? { id: matched.id, slug: matched.slug, name: matched.name, model: matched.model } : undefined;
   if (!endpoint) {
     const created = await api<EndpointRecord | { endpoint: EndpointRecord }>("/api/v5/inference/endpoints", {
       method: "POST",

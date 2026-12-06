@@ -65,6 +65,7 @@ interface RendererReply {
 
 // One 50 MiB attachment inline is ~67 MiB of base64 plus JSON.
 const MAX_BODY_BYTES = 72 * 1024 * 1024;
+const MAX_BODY_READ_MS = 60_000;
 
 
 class BridgeAttachmentBlockedError extends Error {
@@ -142,6 +143,7 @@ export class Bridge {
         else res.end();
       });
     });
+    server.headersTimeout = 15_000;
     const rawBridgePort = process.env.OMNISYNTH_BRIDGE_PORT;
     const bridgePort = rawBridgePort?.trim();
     const isEphemeralPort = bridgePort !== undefined && /^0+$/.test(bridgePort);
@@ -283,6 +285,9 @@ export class Bridge {
           return json(res, 400, { ok: false, error: "generate body must be a JSON object" });
         }
         const body = rawBody as GenerateRequest;
+        if (typeof body.prompt !== "string") {
+          return json(res, 400, { ok: false, error: "prompt must be a string" });
+        }
         if (body.mode !== undefined && body.mode !== "new" && body.mode !== "iterate") {
           return json(res, 400, { ok: false, error: 'mode must be "new" or "iterate"' });
         }
@@ -355,6 +360,11 @@ export class Bridge {
     } catch (err) {
       if (err instanceof BridgeAttachmentBlockedError) return json(res, 403, { ok: false, error: err.message });
       if (errorMessage(err) === "body too large") return json(res, 413, { error: "body_too_large" });
+      if (errorMessage(err) === "body timeout") {
+        res.setHeader("Connection", "close");
+        res.once("finish", () => req.socket?.destroy());
+        return json(res, 408, { error: "request_timeout" });
+      }
       return json(res, 500, { error: errorMessage(err) });
     }
   }
@@ -364,8 +374,10 @@ export class Bridge {
    * defer disk reads behind a one-time grant until the user approves consent.
    */
   private prepareAttachments(list: GenerateRequest["attachments"]): { inline: Attachment[]; paths: string[]; grantId?: string } {
-    if (!list?.length) return { inline: [], paths: [] };
-    const rawPaths = list.filter((a): a is { path: string } => typeof a === "object" && a !== null && "path" in a && !("data" in a)).map((a) => a.path);
+    if (!Array.isArray(list) || !list.length) return { inline: [], paths: [] };
+    const rawPaths = list
+      .filter((a): a is { path: string } => typeof a === "object" && a !== null && typeof (a as { path?: unknown }).path === "string" && !("data" in a))
+      .map((a) => a.path);
     const inline: Attachment[] = [];
     for (const item of list) {
       if (typeof item !== "object" || item === null || !("data" in item) || typeof item.data !== "string") continue;
@@ -453,6 +465,9 @@ export class Bridge {
         }
         const args = (rawArgs as Record<string, unknown> | undefined) ?? {};
         if (name === "omnisynth_generate") {
+          if (typeof args.prompt !== "string") {
+            return reply({ content: [{ type: "text", text: "Error: prompt must be a string" }], isError: true });
+          }
           if (args.mode !== undefined && args.mode !== "new" && args.mode !== "iterate") {
             return reply({ content: [{ type: "text", text: 'Error: mode must be "new" or "iterate"' }], isError: true });
           }
@@ -511,26 +526,40 @@ function readJson(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+    const timer = setTimeout(() => {
+      chunks.length = 0;
+      finish(() => reject(new Error("body timeout")));
+    }, MAX_BODY_READ_MS);
     req.on("data", (c: Buffer) => {
+      if (settled) return;
       size += c.length;
       if (size > MAX_BODY_BYTES) {
         // Keep the socket so the caller still gets a 413: stop buffering and drain the rest.
         if (chunks.length) chunks.length = 0;
-        reject(new Error("body too large"));
+        finish(() => reject(new Error("body too large")));
         return;
       }
       chunks.push(c);
     });
     req.on("end", () => {
-      if (size > MAX_BODY_BYTES) return;
+      if (settled || size > MAX_BODY_BYTES) return;
       const text = Buffer.concat(chunks).toString("utf8");
-      if (!text.trim()) return resolve({});
+      if (!text.trim()) return finish(() => resolve({}));
       try {
-        resolve(JSON.parse(text));
+        const parsed: unknown = JSON.parse(text);
+        finish(() => resolve(parsed));
       } catch (e) {
-        reject(new Error(`invalid JSON body: ${(e as Error).message}`));
+        finish(() => reject(new Error(`invalid JSON body: ${(e as Error).message}`)));
       }
     });
-    req.on("error", reject);
+    req.on("error", (err) => finish(() => reject(err)));
+    req.on("aborted", () => finish(() => reject(new Error("request aborted"))));
   });
 }

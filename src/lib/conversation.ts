@@ -56,10 +56,15 @@ async function recent(before = Infinity, limit = 40): Promise<ConversationTurn[]
 export function completeMessages(messages: ChatMessage[]): ChatMessage[] {
   const result = messages.map((message) => ({ ...message }));
   for (let i = result.length - 1; i >= 0; i--) {
-    const calls = result[i].tool_calls ?? [];
+    const rawCalls = Array.isArray(result[i].tool_calls) ? result[i].tool_calls! : [];
+    const calls = rawCalls.filter((call) => Boolean(call) && typeof call === "object" && typeof call.id === "string" && call.id.length > 0);
+    if (result[i].tool_calls !== undefined) {
+      if (calls.length) result[i].tool_calls = calls;
+      else delete result[i].tool_calls;
+    }
     const answered = new Set<string | undefined>();
     for (let j = i + 1; j < result.length && result[j].role === "tool"; j++) answered.add(result[j].tool_call_id);
-    const missing: ChatMessage[] = calls.filter((call) => !answered.has(call?.id)).map((call) => ({ role: "tool", tool_call_id: call?.id, name: typeof call?.function?.name === "string" && call.function.name ? call.function.name : "unknown", content: "Not executed: the previous turn stopped before this call ran." }));
+    const missing: ChatMessage[] = calls.filter((call) => !answered.has(call.id)).map((call) => ({ role: "tool", tool_call_id: call.id, name: typeof call.function?.name === "string" && call.function.name ? call.function.name : "unknown", content: "Not executed: the previous turn stopped before this call ran." }));
     if (missing.length) result.splice(i + 1, 0, ...missing);
   }
   return result;
@@ -177,6 +182,7 @@ export const conversation = createRoot(() => {
   }
 
   async function search(query: string, before = Infinity): Promise<string> {
+    if (typeof query !== "string") return "Provide a few words from the earlier conversation.";
     const words = query.trim().slice(0, 500).toLowerCase().split(/\s+/).filter(Boolean).slice(0, 16);
     if (!words.length) return "Provide a few words from the earlier conversation.";
     const database = await db();
@@ -201,6 +207,7 @@ export const conversation = createRoot(() => {
   }
 
   async function read(id: string, offset = 0): Promise<string> {
+    if (typeof id !== "string" || !id || id.length > 128) return "No conversation turn with that id.";
     const database = await db();
     const turn = await new Promise<ConversationTurn | undefined>((resolve, reject) => {
       const request = database.transaction("turns").objectStore("turns").get(id);

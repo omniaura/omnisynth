@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { chmodSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -381,6 +381,21 @@ test("bridge-client validates discovery port/token, blocks 3xx redirects, and re
     const genRes = await bridgeGenerate("hi", { wait: true });
     assert.equal(genRes.ok, false);
     assert.equal((genRes.error ?? "").includes(fakeToken), false, `bridgeGenerate leaked token: ${genRes.error}`);
+
+    // readDiscovery refuses symlinks, oversized files (>64 KiB), and FIFOs without blocking.
+    const outsideBridge = join(dir, "outside-bridge.json");
+    writeFileSync(outsideBridge, JSON.stringify({ port: roguePort, token: fakeToken, pid: 1, version: "0.2.1" }));
+    rmSync(bridgeJson, { force: true });
+    symlinkSync(outsideBridge, bridgeJson);
+    assert.equal(readDiscovery(), null, "readDiscovery must refuse symlinked bridge.json");
+    rmSync(bridgeJson, { force: true });
+    writeFileSync(bridgeJson, JSON.stringify({ port: roguePort, token: "x".repeat(70_000), pid: 1, version: "0.2.1" }));
+    assert.equal(readDiscovery(), null, "readDiscovery must refuse oversized bridge.json");
+    if (process.platform === "darwin" || process.platform === "linux") {
+      rmSync(bridgeJson, { force: true });
+      execFileSync("mkfifo", [bridgeJson]);
+      assert.equal(readDiscovery(), null, "readDiscovery must refuse FIFO bridge.json without blocking");
+    }
   } finally {
     process.env = savedEnv;
     rogue.close();

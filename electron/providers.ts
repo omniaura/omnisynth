@@ -1,15 +1,18 @@
-import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { execFile } from "node:child_process";
 import type { ProviderId, ProviderInfo } from "../shared/ipc";
-import { buildLoginEnvCommand, isValidProviderId, parseCodexConfig, parseEnvNullSeparated, resolveSafeLoginShell, validateCustomBaseUrl } from "./ipc-guard";
+import { readBoundedResponseJson } from "../shared/http";
+import { buildLoginEnvCommand, isValidProviderId, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveSafeLoginShell, validateCustomBaseUrl } from "./ipc-guard";
 import { getSecret } from "./secrets";
 import { dittoRouterBaseUrl, readDittoSession, routerKey } from "./ditto";
 
 export const OPENROUTER_URL = "https://openrouter.ai/api/v1";
 export const OLLAMA_URL = "http://127.0.0.1:11434/v1";
+const MAX_PROVIDER_CONFIG_BYTES = 1024 * 1024;
+const MAX_OLLAMA_TAGS_BYTES = 2 * 1024 * 1024;
 
 /** Resolved credentials for a provider: where to send requests and how to sign them. */
 export interface ResolvedProvider {
@@ -20,7 +23,7 @@ export interface ResolvedProvider {
 
 function readJson(path: string): Record<string, unknown> | undefined {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf-8"));
+    const parsed: unknown = JSON.parse(readRegularFileBounded(path, MAX_PROVIDER_CONFIG_BYTES).toString("utf-8"));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
   } catch {
     return undefined;
@@ -44,7 +47,7 @@ function asRecord(val: unknown): Record<string, unknown> | undefined {
  */
 function codexConfig(path: string): { baseUrl?: string; envKey?: string; model?: string } {
   try {
-    return parseCodexConfig(readFileSync(path, "utf-8"));
+    return parseCodexConfig(readRegularFileBounded(path, MAX_PROVIDER_CONFIG_BYTES).toString("utf-8"));
   } catch {
     return {};
   }
@@ -201,7 +204,7 @@ async function ollamaProvider(): Promise<ProviderInfo> {
   try {
     const res = await fetch("http://127.0.0.1:11434/api/tags", { redirect: "error", signal: AbortSignal.timeout(800) });
     if (res.ok) {
-      const body = (await res.json()) as { models?: Array<{ name: string }> };
+      const body = await readBoundedResponseJson<{ models?: Array<{ name: string }> }>(res, MAX_OLLAMA_TAGS_BYTES);
       // Skip embedding-only models; prefer something that can follow tool-calling prompts.
       const names = (body.models ?? []).map((m) => m.name).filter((n) => !/embed|bge|minilm|nomic/i.test(n));
       const first = names.find((n) => /qwen|llama3|mistral|gemma3|gpt-oss|command/i.test(n)) ?? names[0];

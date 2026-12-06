@@ -78,3 +78,11 @@ test("hydra scope uses own-property checks rather than prototype-chain 'in' look
   assert.match(src, /Object\.hasOwn\(synth,\s*key\)/);
   assert.doesNotMatch(src, /key\s+in\s+(live|synth)\b/);
 });
+
+test("strudel iframe caps pattern event density, binds primordials, and avoids wildcard postMessage on dev origins", () => {
+  const src = read("strudel/main.ts");
+  assert.match(src, /MAX_STRUDEL_CYCLE_EVENTS/);
+  assert.match(src, /queryArc\(0,\s*1\s*\/\s*32\)/);
+  assert.match(src, /initialReplyOrigin/);
+  assert.match(src, /const _isSafeInteger = Number\.isSafeInteger/);
+});

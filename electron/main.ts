@@ -152,6 +152,9 @@ function createWindow(): void {
   win.webContents.on("will-navigate", (e, url) => {
     if (!isTrustedAppUrl(url, APP_URL_OPTS)) e.preventDefault();
   });
+  win.webContents.on("will-redirect", (e, url) => {
+    if (!isTrustedAppUrl(url, APP_URL_OPTS)) e.preventDefault();
+  });
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (isSafeExternalUrl(url)) void shell.openExternal(url);
     return { action: "deny" };
@@ -505,6 +508,7 @@ function installMenu(): void {
 
 app.on("web-contents-created", (_event, contents) => {
   contents.on("will-attach-webview", (e) => e.preventDefault());
+  contents.setWindowOpenHandler(() => ({ action: "deny" }));
 });
 
 if (!cliMode) registerIpc();

@@ -1,7 +1,8 @@
 import { app, safeStorage } from "electron";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { readRegularFileBounded } from "./ipc-guard";
 
 /**
  * Small encrypted key/value store for API keys and the Ditto session.
@@ -11,6 +12,7 @@ import { join } from "node:path";
 type SecretMap = Record<string, string>;
 
 const UNSAFE_SECRET_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_SECRETS_FILE_BYTES = 1024 * 1024;
 
 function filePath(): string {
   return join(app.getPath("userData"), "secrets.json");
@@ -18,7 +20,7 @@ function filePath(): string {
 
 function readRaw(): Record<string, string> | null {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(filePath(), "utf-8"));
+    const parsed: unknown = JSON.parse(readRegularFileBounded(filePath(), MAX_SECRETS_FILE_BYTES, { noFollow: true }).toString("utf-8"));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     const out = Object.create(null) as Record<string, string>;
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {

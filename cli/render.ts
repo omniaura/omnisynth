@@ -26,6 +26,9 @@ const MAX_SECTION_BARS = 256;
 const MAX_SECTIONS = 64;
 const MAX_TRACKS = 64;
 const MAX_CUSTOM_PATCHES = 64;
+const MIN_TONE_BPM = 40;
+const MAX_TONE_BPM = 300;
+const isValidToneBpm = (bpm: unknown): bpm is number => typeof bpm === "number" && Number.isFinite(bpm) && bpm >= MIN_TONE_BPM && bpm <= MAX_TONE_BPM;
 const ALLOWED_SYNTH_TYPES = new Set<string>(SYNTH_TYPES);
 const BUILTIN_INSTRUMENT_SET = new Set<string>(BUILTIN_INSTRUMENTS);
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -78,8 +81,8 @@ export function secondsPerBar(bpm: number, meter: [number, number]): number {
 /** Length of one pass through the arrangement (or `fallbackBars` of the song meter when there is none). */
 export function songLength(song: SongFile, fallbackBars = 8): { seconds: number; bars: number; sections: Array<{ id: string; bars: number; meter: [number, number]; bpm: number; start: number; seconds: number }> } {
   const bpm = song.bpm ?? 120;
-  if (typeof bpm !== "number" || !Number.isFinite(bpm) || bpm < 20 || bpm > 600) {
-    throw new Error(`song.bpm must be between 20 and 600 (got ${String(bpm)})`);
+  if (!isValidToneBpm(bpm)) {
+    throw new Error(`song.bpm must be between ${MIN_TONE_BPM} and ${MAX_TONE_BPM} (got ${String(bpm)})`);
   }
   const meter = song.timeSignature ?? [4, 4];
   const songMeterErr = meterError(meter, "song");
@@ -113,8 +116,8 @@ export function songLength(song: SongFile, fallbackBars = 8): { seconds: number;
     const secMeterErr = meterError(m, `section "${id}"`);
     if (secMeterErr) throw new Error(secMeterErr);
     const b = s.bpm ?? bpm;
-    if (typeof b !== "number" || !Number.isFinite(b) || b < 20 || b > 600) {
-      throw new Error(`section "${id}" bpm must be between 20 and 600 (got ${String(b)})`);
+    if (!isValidToneBpm(b)) {
+      throw new Error(`section "${id}" bpm must be between ${MIN_TONE_BPM} and ${MAX_TONE_BPM} (got ${String(b)})`);
     }
     const seconds = s.bars * secondsPerBar(b, m);
     t += seconds;
@@ -127,8 +130,8 @@ export function songLength(song: SongFile, fallbackBars = 8): { seconds: number;
 
 /** Override a song's tempo; section tempos scale by the same ratio so tempo changes are kept. */
 export function withSongTempo(song: SongFile, bpm: number): SongFile {
-  if (typeof bpm !== "number" || !Number.isFinite(bpm) || bpm < 20 || bpm > 600) {
-    throw new Error(`bpm must be between 20 and 600 (got ${String(bpm)})`);
+  if (!isValidToneBpm(bpm)) {
+    throw new Error(`bpm must be between ${MIN_TONE_BPM} and ${MAX_TONE_BPM} (got ${String(bpm)})`);
   }
   const baseBpm = typeof song.bpm === "number" && Number.isFinite(song.bpm) && song.bpm > 0 ? song.bpm : 120;
   const ratio = bpm / baseBpm;
@@ -649,8 +652,13 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
   if (opts.cps !== undefined && (!Number.isFinite(opts.cps) || opts.cps <= 0 || opts.cps > 1000)) {
     throw new Error(`--cps must be between 0 and 1000 (got ${String(opts.cps)})`);
   }
-  if (opts.bpm !== undefined && (!Number.isFinite(opts.bpm) || opts.bpm < 20 || opts.bpm > 600)) {
-    throw new Error(`--bpm must be between 20 and 600 (got ${String(opts.bpm)})`);
+  if (opts.bpm !== undefined) {
+    if (input.kind === "tone" && !isValidToneBpm(opts.bpm)) {
+      throw new Error(`--bpm must be between ${MIN_TONE_BPM} and ${MAX_TONE_BPM} for Tone songs (got ${String(opts.bpm)})`);
+    }
+    if (!Number.isFinite(opts.bpm) || opts.bpm < 20 || opts.bpm > 600) {
+      throw new Error(`--bpm must be between 20 and 600 (got ${String(opts.bpm)})`);
+    }
   }
   if (opts.monoBelow !== undefined && (!Number.isFinite(opts.monoBelow) || opts.monoBelow <= 0 || opts.monoBelow >= sampleRate / 2)) {
     throw new Error(`--mono-below must be between 0 and ${sampleRate / 2} Hz (got ${String(opts.monoBelow)})`);
@@ -670,6 +678,9 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       const start = startSeconds(opts, cps);
       if (start !== undefined && (!Number.isFinite(start) || start < 0 || start > MAX_RENDER_SECONDS)) {
         throw new Error(`--from-cycle resolves to invalid start ${start} s (expected 0..${MAX_RENDER_SECONDS})`);
+      }
+      if (opts.seconds !== undefined && Math.ceil((Math.min(start ?? 0, 4) + opts.seconds + (opts.tail ?? 0)) * sampleRate) > maxRenderFrames(sampleRate)) {
+        throw new Error(`render exceeds maximum of ${maxRenderFrames(sampleRate)} stereo frames`);
       }
       const request = { code: input.code, cps, seconds: opts.seconds, cycles: opts.cycles, start, tail: opts.tail ?? 0, sampleRate, seed, banks, maxPolyphony: opts.maxPolyphony };
       const rawMain = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "main", ...request }), opts, "render", host);
@@ -781,6 +792,9 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
     if (!Number.isFinite(total) || total <= 0 || total > MAX_RENDER_SECONDS + MAX_RENDER_TAIL_SECONDS) {
       throw new Error(`Tone render duration must be between 0 and ${MAX_RENDER_SECONDS + MAX_RENDER_TAIL_SECONDS} s (got ${total})`);
     }
+    if (Math.ceil(total * sampleRate) > maxRenderFrames(sampleRate)) {
+      throw new Error(`Tone render exceeds maximum of ${maxRenderFrames(sampleRate)} stereo frames`);
+    }
     const rawTone = await withWatchdog(
       host.page.evaluate((o) => window.omnisynthRender.renderTone(o), { id: "tone", song, seconds: total, sampleRate, seed }),
       { ...opts, seconds: total },
@@ -849,7 +863,7 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
     }
     known.add(id);
   });
-  if (typeof song.bpm !== "number" || !Number.isFinite(song.bpm) || song.bpm < 40 || song.bpm > 300) errors.push(`bpm must be 40..300, got ${song.bpm}`);
+  if (!isValidToneBpm(song.bpm)) errors.push(`bpm must be ${MIN_TONE_BPM}..${MAX_TONE_BPM}, got ${song.bpm}`);
   const m = meterError(song.timeSignature, "song");
   if (m) errors.push(m);
   if (!Array.isArray(song.tracks) || !song.tracks.length) errors.push("tracks must be a non-empty array");
@@ -877,7 +891,7 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
     if (!Number.isInteger(s?.bars) || s.bars < 1 || s.bars > MAX_SECTION_BARS) errors.push(`${where}: bars must be an integer between 1 and ${MAX_SECTION_BARS}`);
     const sm = meterError(s?.timeSignature, where);
     if (sm) errors.push(sm);
-    if (s?.bpm !== undefined && s.bpm !== null && (typeof s.bpm !== "number" || !Number.isFinite(s.bpm) || s.bpm < 40 || s.bpm > 300)) errors.push(`${where}: bpm must be 40..300`);
+    if (s?.bpm !== undefined && s.bpm !== null && !isValidToneBpm(s.bpm)) errors.push(`${where}: bpm must be ${MIN_TONE_BPM}..${MAX_TONE_BPM}`);
     for (const key of Object.keys(s?.trackPatterns ?? {})) if (!ids.has(key)) warnings.push(`${where}: trackPatterns has unknown track "${key}"`);
   }
   const arrangementIds = Array.isArray(song.arrangement) ? song.arrangement : [];

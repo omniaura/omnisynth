@@ -604,6 +604,7 @@ const MAX_PAGE_HAPS = 200_000;
 const MAX_PAGE_ORBIT = 255;
 const MAX_PAGE_CPS = 1000;
 const MAX_PAGE_QUERY_CYCLES = 10_000;
+const MAX_PAGE_STEREO_FRAMES = Math.floor((1.5 * 1024 ** 3) / (2 * 4));
 
 const orbitOf = (hap: Hap) => {
   const n = _Number((hap.value as Record<string, unknown> | null)?.orbit ?? 1);
@@ -784,19 +785,18 @@ async function renderStrudel(opts: {
   if (!_isFinite(seconds) || seconds <= 0 || seconds > MAX_PAGE_RENDER_SECONDS) {
     return { ok: false, error: `render duration must be between 0 and ${MAX_PAGE_RENDER_SECONDS} s (got ${seconds})`, logs: [...logs] };
   }
-  if (!_isInteger(opts.sampleRate) || opts.sampleRate < 8000 || opts.sampleRate > 192000) {
-    return { ok: false, error: `invalid sampleRate ${opts.sampleRate}`, logs: [...logs] };
-  }
-  const maxPageRenderFrames = Math.floor((1.5 * 1024 ** 3) / (2 * 4));
-  const renderFrames = Math.ceil((Math.min(start, 4) + seconds + tail) * opts.sampleRate);
-  if (renderFrames > maxPageRenderFrames) {
-    return { ok: false, error: `render exceeds ${maxPageRenderFrames} stereo frames`, logs: [...logs] };
-  }
   if (!_isFinite(tail) || tail > MAX_PAGE_TAIL_SECONDS) {
     return { ok: false, error: `render tail exceeds ${MAX_PAGE_TAIL_SECONDS} s (got ${tail})`, logs: [...logs] };
   }
   if (!_isFinite(start) || start > MAX_PAGE_RENDER_SECONDS) {
     return { ok: false, error: `render start exceeds ${MAX_PAGE_RENDER_SECONDS} s (got ${start})`, logs: [...logs] };
+  }
+  if (!_isInteger(opts.sampleRate) || opts.sampleRate < 8000 || opts.sampleRate > 192000) {
+    return { ok: false, error: `invalid sampleRate ${opts.sampleRate}`, logs: [...logs] };
+  }
+  const renderFrames = Math.ceil((Math.min(start, 4) + seconds + tail) * opts.sampleRate);
+  if (renderFrames > MAX_PAGE_STEREO_FRAMES) {
+    return { ok: false, error: `render exceeds ${MAX_PAGE_STEREO_FRAMES} stereo frames`, logs: [...logs] };
   }
   const endCycle = (start + seconds) * tempo;
   if (!_isFinite(endCycle) || endCycle > MAX_PAGE_QUERY_CYCLES) {
@@ -848,10 +848,8 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
   if (!_isInteger(opts.sampleRate) || opts.sampleRate < 8000 || opts.sampleRate > 192000) {
     return { ok: false, error: `invalid sampleRate ${opts.sampleRate}`, logs: [] };
   }
-  const maxPageRenderFrames = Math.floor((1.5 * 1024 ** 3) / (2 * 4));
-  const renderFrames = Math.ceil(opts.seconds * opts.sampleRate);
-  if (renderFrames > maxPageRenderFrames) {
-    return { ok: false, error: `render exceeds ${maxPageRenderFrames} stereo frames`, logs: [] };
+  if (Math.ceil(opts.seconds * opts.sampleRate) > MAX_PAGE_STEREO_FRAMES) {
+    return { ok: false, error: `render exceeds ${MAX_PAGE_STEREO_FRAMES} stereo frames`, logs: [] };
   }
   window.__omnisynthReseed?.(opts.seed);
   // A native OfflineAudioContext (rather than Tone's wrapped one) so the render can be suspended deterministically.

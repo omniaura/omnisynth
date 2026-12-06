@@ -250,7 +250,7 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
     if (decodedBytes <= maxDecodedBytes()) {
       const raw = readFileSync(file);
       // Patch a streamed (unknown-size) header the same way the ffmpeg path does.
-      const wav = decodeWav(fixStreamedWav(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)));
+      const wav = decodeWav(fixStreamedWav(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)), maxDecodedBytes());
       const frames = wav.channels[0]?.length ?? 0;
       if (mode === "analyze" && frames > capFrames) {
         return { ...wav, channels: wav.channels.map((c) => c.subarray(0, capFrames)), via: "wav", analyzedSeconds: round(capFrames / wav.sampleRate, 3), truncated: true };
@@ -273,7 +273,7 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
       const bytes = produced.frames * produced.channels * 4;
       if (bytes > maxDecodedBytes() || statSync(tmp).size >= limitBytes) throw tooLarge(file, Math.max(bytes, statSync(tmp).size));
       const out = readFileSync(tmp);
-      const wav = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)));
+      const wav = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)), maxDecodedBytes());
       return { ...wav, via: "ffmpeg", analyzedSeconds: round(wav.channels[0].length / wav.sampleRate, 3), truncated: false };
     }
     const maxFrames = Math.floor(maxDecodedBytes() / (2 * 4));
@@ -282,7 +282,7 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
     // One frame more than we keep: receiving it is the evidence that the input is longer.
     runFfmpeg(file, ["-ac", "2", "-ar", String(ANALYSIS_RATE), "-t", ((capFrames + 1) / ANALYSIS_RATE).toFixed(6)], tmp);
     const out = readFileSync(tmp);
-    const wav = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)));
+    const wav = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)), maxDecodedBytes());
     const frames = wav.channels[0]?.length ?? 0;
     const truncated = frames > capFrames;
     const channels = truncated ? wav.channels.map((c) => c.subarray(0, capFrames)) : wav.channels;

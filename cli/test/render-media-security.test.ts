@@ -210,6 +210,7 @@ test("renderInput rejects out-of-bounds CLI options and safely ignores tampered 
       }),
     });
     await assert.rejects(() => renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, seconds: 99999, host }), /--seconds/);
+    await assert.rejects(() => renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, seconds: 3600, sampleRate: 192000, host }), /stereo frames/);
     await assert.rejects(() => renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, tail: 999, host }), /--tail/);
     await assert.rejects(() => renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, bpm: 0, host }), /--bpm/);
     await assert.rejects(() => renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, monoBelow: 30000, sampleRate: 48000, host }), /--mono-below/);
@@ -235,7 +236,14 @@ test("decodeWav, encodeWav, readWavHeader, and decodeAudioFile reject crafted sa
   assert.throws(() => decodeWav(hugeChannels), /unsupported channel count 65535/);
 
   assert.throws(() => encodeWav(Array.from({ length: 65 }, () => new Float32Array(4)), 48000, 16), /too many channels/);
+  assert.throws(() => encodeWav([new Float32Array(4)], 500, 16), /bad sample rate/);
   assert.throws(() => encodeWav([new Float32Array(4)], 1_000_000, 16), /bad sample rate/);
+
+  // decodeWav honors caller-configured byte limits while keeping the 1.5 GiB default
+  const validWav = encodeWav([new Float32Array(100)], 48000, 16);
+  assert.equal(decodeWav(validWav).channels[0].length, 100);
+  assert.throws(() => decodeWav(validWav, 200), /exceeding maximum 200/);
+  assert.equal(decodeWav(validWav, 400).channels[0].length, 100);
 
   const dir = makeTempDir("omnisynth-sec-wav-");
   try {
@@ -264,9 +272,11 @@ test("DSP functions stay bounded and do not hang or throw RangeError on degenera
   assert.equal(mb.bandGains.stepSamples, 1);
   const lim = limit([Float32Array.from(x)], 4, -1);
   assert.equal(typeof lim, "number");
-  const grid = windowGrid(6000, { windowSec: 0.001 });
+  const grid = windowGrid(60, { windowSec: 0.001 });
   assert.ok(grid.seconds >= 0.05);
-  assert.ok(grid.windows.length <= 50_000);
+  assert.equal(grid.windows.length, 1200);
+  assert.throws(() => windowGrid(6000, { windowSec: 0.05 }), /exceeds maximum of 50000 windows/);
+  assert.throws(() => windowGrid(60000, { bpm: 600, meter: [1, 4] }), /exceeds maximum of 50000 windows/);
   assert.throws(() => butterworthQs(1_000_000_000), /order must be/);
   assert.throws(() => butterworthQs(0), /order must be/);
 });
@@ -278,6 +288,14 @@ test("mix-chain parsing and master DSP reject unbounded EQ order, band counts, e
   assert.throws(
     () => parseMixConfig({ master: { eq: Array.from({ length: 33 }, () => ({ type: "peak", hz: 1000, db: 1 })) } }),
     /exceeds maximum of 32/,
+  );
+  assert.throws(
+    () => parseMixConfig({ master: { hpf: 80, eq: Array.from({ length: 32 }, () => ({ type: "peak", hz: 1000, db: 1 })) } }),
+    /exceeds maximum of 32/,
+  );
+  assert.equal(
+    parseMixConfig({ master: { hpf: 80, eq: Array.from({ length: 31 }, () => ({ type: "peak", hz: 1000, db: 1 })) } }).master?.eq?.length,
+    31,
   );
   assert.throws(() => parseMixConfig({ master: { eq: [{ type: "peak", hz: 1000, db: 100 }] } }), /db must be between -48 and 48/);
   assert.throws(() => parseMixConfig({ master: { eq: [{ type: "peak", hz: 1000, q: 0.001 }] } }), /q must be between 0\.05 and 100/);
@@ -308,19 +326,24 @@ test("songLength, withSongTempo, validateSong, and loadInput reject malformed/un
     arrangement: [],
     customPatches: [],
   };
-  assert.throws(() => songLength({ ...baseSong, bpm: 0 }), /bpm must be between 20 and 600/);
-  assert.throws(() => songLength({ ...baseSong, bpm: -120 }), /bpm must be between 20 and 600/);
-  assert.throws(() => songLength({ ...baseSong, bpm: 9999 }), /bpm must be between 20 and 600/);
+  assert.throws(() => songLength({ ...baseSong, bpm: 0 }), /bpm must be between 40 and 300/);
+  assert.throws(() => songLength({ ...baseSong, bpm: 30 }), /bpm must be between 40 and 300/);
+  assert.throws(() => songLength({ ...baseSong, bpm: 500 }), /bpm must be between 40 and 300/);
   assert.throws(
-    () => songLength({ ...baseSong, sections: [{ id: "a", name: "A", bars: 10000, trackPatterns: {} }], arrangement: ["a"] }),
-    /bars must be an integer between 1 and 1024/,
+    () => songLength({ ...baseSong, sections: [{ id: "a", name: "A", bars: 300, trackPatterns: {} }], arrangement: ["a"] }),
+    /bars must be an integer between 1 and 256/,
   );
   assert.throws(
     () => songLength({ ...baseSong, sections: [{ id: "a", name: "A", bars: 1, trackPatterns: {} }], arrangement: Array.from({ length: 300 }, () => "a") }),
     /arrangement exceeds maximum/,
   );
-  assert.throws(() => withSongTempo(baseSong, 0), /bpm must be between 20 and 600/);
-  assert.throws(() => withSongTempo(baseSong, 1000), /bpm must be between 20 and 600/);
+  assert.throws(() => withSongTempo(baseSong, 0), /bpm must be between 40 and 300/);
+  assert.throws(() => withSongTempo(baseSong, 35), /bpm must be between 40 and 300/);
+  assert.throws(() => withSongTempo(baseSong, 500), /bpm must be between 40 and 300/);
+  assert.equal(validateSong(withSongTempo(baseSong, 40), ["kick"]).ok, true);
+  assert.equal(validateSong(withSongTempo(baseSong, 300), ["kick"]).ok, true);
+  assert.equal(validateSong({ ...baseSong, bpm: 30 }, ["kick"]).ok, false);
+  assert.equal(validateSong({ ...baseSong, bpm: 301 }, ["kick"]).ok, false);
 
   const evilPatch = validateSong(
     { ...baseSong, customPatches: [{ id: "evil", type: "Player" as never, options: {} }] },

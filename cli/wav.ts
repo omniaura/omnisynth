@@ -67,7 +67,7 @@ export function encodeWav(channels: Float32Array[], sampleRate: number, bitDepth
   return out;
 }
 
-export function decodeWav(bytes: Uint8Array): DecodedWav {
+export function decodeWav(bytes: Uint8Array, maxDecodedBytes = MAX_WAV_DECODED_BYTES): DecodedWav {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const tag = (offset: number) => String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
   // RF64 (ffmpeg -rf64 auto for > 4 GiB) has the same layout with 0xFFFFFFFF chunk sizes.
@@ -112,8 +112,9 @@ export function decodeWav(bytes: Uint8Array): DecodedWav {
   const frameSize = bytesPerSample * channelCount;
   if (data.length % frameSize !== 0) throw new Error("WAV data chunk ends mid-frame");
   const frames = data.length / frameSize;
-  if (frames * channelCount * 4 > MAX_WAV_DECODED_BYTES) {
-    throw new Error(`WAV decodes to ${frames * channelCount * 4} bytes of float audio, exceeding maximum ${MAX_WAV_DECODED_BYTES}`);
+  const decodedLimit = Number.isFinite(maxDecodedBytes) && maxDecodedBytes > 0 ? maxDecodedBytes : MAX_WAV_DECODED_BYTES;
+  if (frames * channelCount * 4 > decodedLimit) {
+    throw new Error(`WAV decodes to ${frames * channelCount * 4} bytes of float audio, exceeding maximum ${decodedLimit}`);
   }
   const channels = Array.from({ length: channelCount }, () => new Float32Array(frames));
   let p = data.start;

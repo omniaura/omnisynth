@@ -678,6 +678,17 @@ export interface WindowGrid {
 
 const MAX_GRID_WINDOWS = 50_000;
 
+function buildGridWindows(durationSec: number, offset: number, seconds: number, withBar: boolean): TimeWindow[] {
+  const windows: TimeWindow[] = [];
+  for (let i = 0, t = offset; t < durationSec - 0.05; i++, t += seconds) {
+    if (windows.length >= MAX_GRID_WINDOWS) {
+      throw new Error(`timeline exceeds maximum of ${MAX_GRID_WINDOWS} windows; use a larger window size`);
+    }
+    windows.push({ index: i, start: round(t, 3), end: round(Math.min(durationSec, t + seconds), 3), ...(withBar ? { bar: i + 1 } : {}) });
+  }
+  return windows;
+}
+
 /** Bars from quarter-note BPM and a meter (Strudel: one cycle = one bar), else fixed windows. */
 export function windowGrid(durationSec: number, opts: { bpm?: number; meter?: [number, number]; windowSec?: number; offset?: number }): WindowGrid {
   const offset = Number.isFinite(opts.offset) ? (opts.offset ?? 0) : 0;
@@ -685,18 +696,12 @@ export function windowGrid(durationSec: number, opts: { bpm?: number; meter?: [n
     const meter = opts.meter ?? [4, 4];
     const seconds = ((meter[0] * 4) / meter[1]) * (60 / opts.bpm);
     if (!Number.isFinite(seconds) || seconds <= 0) throw new Error("invalid bar duration");
-    const windows: TimeWindow[] = [];
-    for (let i = 0, t = offset; t < durationSec - 0.05 && windows.length < MAX_GRID_WINDOWS; i++, t += seconds) {
-      windows.push({ index: i, start: round(t, 3), end: round(Math.min(durationSec, t + seconds), 3), bar: i + 1 });
-    }
+    const windows = buildGridWindows(durationSec, offset, seconds, true);
     return { kind: "bars", seconds, windows, bpm: opts.bpm, meter, offset };
   }
   const rawSeconds = opts.windowSec ?? 2;
   const seconds = Number.isFinite(rawSeconds) && rawSeconds > 0 ? Math.max(0.05, rawSeconds) : 2;
-  const windows: TimeWindow[] = [];
-  for (let i = 0, t = offset; t < durationSec - 0.05 && windows.length < MAX_GRID_WINDOWS; i++, t += seconds) {
-    windows.push({ index: i, start: round(t, 3), end: round(Math.min(durationSec, t + seconds), 3) });
-  }
+  const windows = buildGridWindows(durationSec, offset, seconds, false);
   return { kind: "seconds", seconds, windows, offset };
 }
 

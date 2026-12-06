@@ -55,7 +55,7 @@ function validateFx(where: string, fx: unknown): FxSettings {
   if (f.saturate !== undefined && (f.saturate < 0 || f.saturate > 1)) throw new Error(`${where}.saturate must be 0..1`);
   if (f.eq !== undefined) {
     if (!Array.isArray(f.eq)) throw new Error(`${where}.eq: expected an array of bands`);
-    if (f.eq.length > MAX_EQ_BANDS) throw new Error(`${where}.eq exceeds maximum of ${MAX_EQ_BANDS} bands`);
+if (f.eq.length + (f.hpf !== undefined ? 1 : 0) + (f.lpf !== undefined ? 1 : 0) > MAX_EQ_BANDS) throw new Error(`${where}.eq exceeds maximum of ${MAX_EQ_BANDS} bands`);
     f.eq.forEach((b, i) => {
       if (!b || typeof b !== "object" || !["peak", "lowshelf", "highshelf", "hpf", "lpf", "notch"].includes(b.type)) throw new Error(`${where}.eq[${i}].type must be peak, lowshelf, highshelf, hpf, lpf or notch`);
       if (!isNum(b.hz) || b.hz <= 0) throw new Error(`${where}.eq[${i}].hz must be a positive number`);

@@ -23,7 +23,7 @@ export function encodeWav(channels: Float32Array[], sampleRate: number, bitDepth
   if (channels.length > MAX_WAV_CHANNELS) throw new Error(`encodeWav: too many channels (${channels.length} > ${MAX_WAV_CHANNELS})`);
   const frames = channels[0].length;
   for (const c of channels) if (c.length !== frames) throw new Error("encodeWav: channels differ in length");
-  if (!Number.isInteger(sampleRate) || sampleRate < 1 || sampleRate > MAX_WAV_SAMPLE_RATE) throw new Error(`encodeWav: bad sample rate ${sampleRate}`);
+  if (!Number.isInteger(sampleRate) || sampleRate < MIN_WAV_SAMPLE_RATE || sampleRate > MAX_WAV_SAMPLE_RATE) throw new Error(`encodeWav: bad sample rate ${sampleRate}`);
   const float = bitDepth === 32;
   const bytesPerSample = bitDepth / 8;
   const blockAlign = bytesPerSample * channels.length;

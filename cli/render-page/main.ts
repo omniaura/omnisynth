@@ -784,6 +784,14 @@ async function renderStrudel(opts: {
   if (!_isFinite(seconds) || seconds <= 0 || seconds > MAX_PAGE_RENDER_SECONDS) {
     return { ok: false, error: `render duration must be between 0 and ${MAX_PAGE_RENDER_SECONDS} s (got ${seconds})`, logs: [...logs] };
   }
+  if (!_isInteger(opts.sampleRate) || opts.sampleRate < 8000 || opts.sampleRate > 192000) {
+    return { ok: false, error: `invalid sampleRate ${opts.sampleRate}`, logs: [...logs] };
+  }
+  const maxPageRenderFrames = Math.floor((1.5 * 1024 ** 3) / (2 * 4));
+  const renderFrames = Math.ceil((Math.min(start, 4) + seconds + tail) * opts.sampleRate);
+  if (renderFrames > maxPageRenderFrames) {
+    return { ok: false, error: `render exceeds ${maxPageRenderFrames} stereo frames`, logs: [...logs] };
+  }
   if (!_isFinite(tail) || tail > MAX_PAGE_TAIL_SECONDS) {
     return { ok: false, error: `render tail exceeds ${MAX_PAGE_TAIL_SECONDS} s (got ${tail})`, logs: [...logs] };
   }

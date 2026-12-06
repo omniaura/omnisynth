@@ -22,7 +22,7 @@ export const MAX_ORBIT_INDEX = 255;
 export const MAX_RENDER_ORBITS = 64;
 const MAX_RENDER_STEREO_BYTES = 1.5 * 1024 ** 3;
 const MAX_ARRANGEMENT_SECTIONS = 256;
-const MAX_SECTION_BARS = 1024;
+const MAX_SECTION_BARS = 256;
 const MAX_SECTIONS = 64;
 const MAX_TRACKS = 64;
 const MAX_CUSTOM_PATCHES = 64;
@@ -322,7 +322,7 @@ export async function withWatchdog<T>(work: Promise<T>, opts: RenderOptions, wha
   const rawSeconds = (opts.seconds ?? 60) + (opts.tail ?? 0);
   const audioSeconds = Number.isFinite(rawSeconds) ? Math.max(0, Math.min(rawSeconds, MAX_RENDER_SECONDS)) : 60;
   const requested = opts.timeoutMs ?? 300_000 + audioSeconds * 6000;
-  const limit = Number.isFinite(requested) ? Math.max(1000, Math.min(requested, 3_600_000)) : 300_000;
+  const limit = Number.isFinite(requested) ? Math.max(1000, Math.min(requested, 300_000 + MAX_RENDER_SECONDS * 6000)) : 300_000;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(`${what} did not finish within ${Math.round(limit / 1000)} s (watchdog); the render page may have crashed`)), limit);

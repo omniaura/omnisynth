@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { extractJsonObject, parseBrief } from "../agent/perceive";
-import { MAX_ORCHESTRATE_TURNS, MAX_TOOL_CALLS_PER_TURN, parseArgs } from "../agent/orchestrate";
+import { MAX_ORCHESTRATE_TURNS, MAX_TOOL_CALLS_PER_TURN, parseArgs, sanitizeToolCalls } from "../agent/orchestrate";
 import { analyzeAudio, analyzeChannels } from "../lib/audio-analysis";
 import { completeMessages } from "../lib/conversation";
 import { isSafeCssColor, sanitizeAttachmentMime, sanitizeImageMime } from "../../shared/sanitize";
@@ -86,6 +86,31 @@ describe("orchestrate argument parsing and bounds", () => {
     assert.ok(MAX_TOOL_CALLS_PER_TURN >= 1 && MAX_TOOL_CALLS_PER_TURN <= 64);
   });
 
+  test("sanitizeToolCalls omits calls missing id or function name before history insertion and caps fan-out", () => {
+    const mixed = [
+      { id: "", type: "function", function: { name: "set_bpm", arguments: "{}" } },
+      { type: "function", function: {} },
+      { id: "ok-1", type: "function", function: { name: "set_bpm", arguments: '{"bpm":128}' } },
+      { id: "no-name", type: "function", function: { name: "   ", arguments: "{}" } },
+    ];
+    const res = sanitizeToolCalls(mixed);
+    assert.equal(res.calls.length, 1);
+    assert.equal(res.calls[0].id, "ok-1");
+    assert.equal(res.calls[0].function.name, "set_bpm");
+    assert.equal(res.droppedMalformed, 3);
+    assert.equal(res.truncated, false);
+
+    const many = Array.from({ length: MAX_TOOL_CALLS_PER_TURN + 5 }, (_, i) => ({
+      id: `c-${i}`,
+      type: "function" as const,
+      function: { name: "get_state", arguments: "{}" },
+    }));
+    const capped = sanitizeToolCalls(many);
+    assert.equal(capped.calls.length, MAX_TOOL_CALLS_PER_TURN);
+    assert.equal(capped.truncated, true);
+    assert.equal(capped.totalCount, MAX_TOOL_CALLS_PER_TURN + 5);
+  });
+
   test("completeMessages tolerates malformed tool_calls missing function metadata", () => {
     const out = completeMessages([
       {
@@ -154,11 +179,12 @@ describe("MIME and CSS color sanitization", () => {
     }
   });
 
-  test("sanitizeAttachmentMime enforces raster-only images and safe defaults for audio/text", () => {
+  test("sanitizeAttachmentMime enforces raster-only images and rejects unrecognized audio MIMEs", () => {
     assert.equal(sanitizeAttachmentMime("image", "image/svg+xml"), null);
     assert.equal(sanitizeAttachmentMime("image", "image/png"), "image/png");
     assert.equal(sanitizeAttachmentMime("audio", "audio/mpeg"), "audio/mpeg");
-    assert.equal(sanitizeAttachmentMime("audio", "text/html"), "audio/wav");
+    assert.equal(sanitizeAttachmentMime("audio", "text/html"), null);
+    assert.equal(sanitizeAttachmentMime("audio", "application/octet-stream"), null);
     assert.equal(sanitizeAttachmentMime("text", "text/markdown"), "text/markdown");
     assert.equal(sanitizeAttachmentMime("text", "text/html"), "text/plain");
   });

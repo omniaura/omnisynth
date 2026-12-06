@@ -19,12 +19,12 @@ export function sanitizeImageMime(raw: unknown): string | null {
   return SAFE_IMAGE_MIMES.has(base) ? base : null;
 }
 
-/** Validate and normalize an attachment MIME type by kind; returns null when an image MIME is unsafe/unsupported. */
+/** Validate and normalize an attachment MIME type by kind; returns null when an image or audio MIME is unsafe/unsupported. */
 export function sanitizeAttachmentMime(kind: "image" | "audio" | "text", raw: unknown): string | null {
   if (kind === "image") return sanitizeImageMime(raw);
   const base = typeof raw === "string" ? (raw.trim().toLowerCase().split(";")[0]?.trim() ?? "") : "";
   if (kind === "audio") {
-      return SAFE_AUDIO_MIME_RE.test(base) ? base : null;
+    return SAFE_AUDIO_MIME_RE.test(base) ? base : null;
   }
   return SAFE_TEXT_MIMES.has(base) ? base : "text/plain";
 }

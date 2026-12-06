@@ -371,7 +371,8 @@ export class Bridge {
       const kind = item.kind === "image" || item.kind === "audio" || item.kind === "text" ? item.kind : "text";
       const safeMime = sanitizeAttachmentMime(kind, item.mime);
       if (!safeMime) {
-        throw new BridgeAttachmentBlockedError(`unsupported ${kind} MIME type (allowed images: png, jpeg, webp, gif)`);
+        const detail = kind === "image" ? "unsupported image MIME type (allowed: png, jpeg, webp, gif)" : "unsupported audio MIME type";
+        throw new BridgeAttachmentBlockedError(detail);
       }
       inline.push({
         id: typeof item.id === "string" && item.id ? item.id : randomBytes(6).toString("hex"),

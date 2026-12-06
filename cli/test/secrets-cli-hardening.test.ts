@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -574,6 +574,28 @@ test("withEndpointCacheLock prevents a paused stale-lock waiter from stealing a 
       { staleMs: 500, timeoutMs: 300 },
     );
     assert.equal(recovered, true);
+
+    // Aged stray regular file or symlink at lockDir is reclaimed without touching symlink targets.
+    writeFileSync(lockDir, "stray");
+    utimesSync(lockDir, oldTime, oldTime);
+    let recoveredFile = false;
+    withEndpointCacheLock(cacheFile, () => {
+      recoveredFile = true;
+    }, { staleMs: 500, timeoutMs: 300 });
+    assert.equal(recoveredFile, true);
+
+    const targetDir = join(dir, "victim-dir");
+    mkdirSync(targetDir);
+    const victimFile = join(targetDir, "keep.txt");
+    writeFileSync(victimFile, "KEEP");
+    symlinkSync(targetDir, lockDir);
+    lutimesSync(lockDir, oldTime, oldTime);
+    let recoveredLink = false;
+    withEndpointCacheLock(cacheFile, () => {
+      recoveredLink = true;
+    }, { staleMs: 500, timeoutMs: 300 });
+    assert.equal(recoveredLink, true);
+    assert.equal(readFileSync(victimFile, "utf8"), "KEEP", "reclaiming a symlinked lock path must not delete its target");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

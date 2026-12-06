@@ -170,9 +170,9 @@ function isProcessAlive(pid: number): boolean {
 
 function isStaleLockDir(lockDir: string, staleMs: number): boolean {
   const st = lstatSync(lockDir);
-  if (!st.isDirectory()) return false;
   const age = Date.now() - st.mtimeMs;
   if (age <= staleMs) return false;
+  if (!st.isDirectory()) return true;
   // Always check the owner PID; a live process may be suspended while holding the lock.
   try {
     const owner = readBoundedNoFollowUtf8(join(lockDir, "owner"), 1024)?.trim() ?? "";

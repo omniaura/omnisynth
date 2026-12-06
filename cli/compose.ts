@@ -12,7 +12,7 @@ import { STRUDEL_SYSTEM, SYSTEM as TONE_SYSTEM } from "../src/agent/instructions
 import { analyzeFile } from "./analyze.ts";
 import { bpmToCps } from "./args.ts";
 import { ROOT, openRenderHost, type RenderHost } from "./browser.ts";
-import { DEFAULT_COMPOSE_MODEL, TASTE_QUERIES, chat, credits, resolveRouterCredential, saveMemory, searchTaste, tasteToText, type ChatMessage, type ToolDefinition } from "./ditto.ts";
+import { DEFAULT_COMPOSE_MODEL, TASTE_QUERIES, chat, credits, resolveRouterCredential, saveMemory, searchTaste, tasteToText, type ChatMessage, type ToolCall, type ToolDefinition } from "./ditto.ts";
 import { checkStrudel, renderInput, songLength, validateSong, type CheckReport } from "./render.ts";
 import { BANK_PRESETS, directiveBanks, resolveBanks, urlPolicy } from "./samples.ts";
 
@@ -128,6 +128,15 @@ A bar of 16n steps has 16*beats/unit steps (7/8 → 14, 5/4 → 20, 11/8 → 22)
 Effect types: reverb, freeverb, delay, pingpong, chorus, vibrato, distortion, saturation, phaser, tremolo, bitcrusher, autofilter, autopanner, autowah, stereowidener, pitchshift, eq, compressor, limiter, gate, filter, gain.
 Tools: check_song(song_json) (must pass), render_preview(song_json, seconds), submit(song_json, title, notes). Never ask questions.`;
 
+/** @internal Filter provider tool calls to object entries with a non-empty string id so assistant messages and tool replies always pair. */
+export function filterToolCalls(calls: unknown): ToolCall[] {
+  if (!Array.isArray(calls)) return [];
+  return calls.filter(
+    (c): c is ToolCall =>
+      Boolean(c) && typeof c === "object" && !Array.isArray(c) && typeof (c as { id?: unknown }).id === "string" && (c as { id: string }).id.length > 0,
+  );
+}
+
 export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
   const model = opts.model ?? DEFAULT_COMPOSE_MODEL;
   const cred = await resolveRouterCredential(opts.log, model);
@@ -179,15 +188,15 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
       report.usage.completionTokens += res.usage?.completion_tokens ?? 0;
       report.usage.costUsd += res.usage?.cost ?? 0;
       const msg = res.message;
-      messages.push({ role: "assistant", content: msg.content ?? null, ...(msg.tool_calls?.length ? { tool_calls: msg.tool_calls } : {}) });
-      if (!msg.tool_calls?.length) {
+      const toolCalls = filterToolCalls(msg.tool_calls);
+      messages.push({ role: "assistant", content: msg.content ?? null, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) });
+      if (!toolCalls.length) {
         if (msg.content) opts.log(`producer: ${msg.content.slice(0, 200)}`);
         messages.push({ role: "user", content: "Continue with tool calls only: check your code, then call submit." });
         continue;
       }
-      for (const [callIndex, call] of msg.tool_calls.entries()) {
-        if (!call || typeof call !== "object") continue;
-          const callId = call.id;
+      for (const [callIndex, call] of toolCalls.entries()) {
+        const callId = call.id;
         if (callIndex >= 16) {
           messages.push({ role: "tool", tool_call_id: callId, content: "Error: too many tool calls in one turn (maximum 16)." });
           continue;

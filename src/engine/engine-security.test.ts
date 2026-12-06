@@ -328,6 +328,16 @@ describe("importSong validation", () => {
     assert.throws(() => mods.add({ id: "m1", source: { type: "bar" }, target: "bpm", depth: Number.NaN, offset: 120 }), /finite numbers/);
     assert.throws(() => mods.add({ id: "m1", source: { type: "bar" }, target: "bpm", depth: 10, offset: 120, curve: -1 }), /curve must be/);
     assert.throws(() => mods.add({ id: "m1", source: { type: "lfo", rate: 1e9 }, target: "bpm", depth: 10, offset: 120 }), /positive rate/);
+    const prevContext = Tone.getContext();
+    Tone.setContext({ transport: { bpm: { value: 120 }, timeSignature: [4, 4] } } as unknown as Tone.BaseContext);
+    try {
+      assert.throws(() => mods.add({ id: "m1", source: { type: "lfo", rate: "0.0001" }, target: "bpm", depth: 10, offset: 120 }), /positive rate/);
+      assert.throws(() => mods.add({ id: "m1", source: { type: "lfo", rate: "10000hz" }, target: "bpm", depth: 10, offset: 120 }), /positive rate/);
+      mods.add({ id: "m-valid-str", source: { type: "lfo", rate: "4n" }, target: "bpm", depth: 10, offset: 120 });
+      mods.remove("m-valid-str");
+    } finally {
+      Tone.setContext(prevContext);
+    }
 
     for (let i = 0; i < 128; i++) {
       mods.add({ id: `m-${i}`, source: { type: "bar" }, target: "bpm", depth: 10, offset: 120 });

@@ -690,7 +690,7 @@ test("Tone song helpers, loadInput, checkStrudel isolation, and stale stem clean
   }
 });
 
-test("analyzePcm, direct-WAV decode, compose CLI validation, and listen helpers block Pass 9 DoS/FIFO/shape bypasses", () => {
+test("analyzePcm, direct-WAV decode, compose CLI validation, and listen helpers block Pass 9 DoS/FIFO/shape bypasses", async () => {
   const dir = makeTempDir("omnisynth-sec-p9-");
   const prevMaxDecoded = process.env.OMNISYNTH_MAX_DECODED_BYTES;
   try {
@@ -734,7 +734,21 @@ test("analyzePcm, direct-WAV decode, compose CLI validation, and listen helpers 
     assert.equal(Object.hasOwn(protoScores.scores!, "__proto__"), false);
     assert.equal(Object.hasOwn(protoScores.scores!, "bad"), false);
 
-    // 5. CLI compose validates --seconds, --bpm, --max-turns, and --samples before invoking Ditto Router.
+    // 5. filterToolCalls excludes non-object and id-less tool calls so assistant transcripts stay paired.
+    const { filterToolCalls } = await import("../compose.ts");
+    const filtered = filterToolCalls([
+      null,
+      "bad",
+      123,
+      [],
+      { type: "function", function: { name: "submit", arguments: "{}" } },
+      { id: "", type: "function", function: { name: "submit", arguments: "{}" } },
+      { id: "call_1", type: "function", function: { name: "check_strudel", arguments: "{}" } },
+    ]);
+    assert.equal(filtered.length, 1);
+    assert.equal(filtered[0].id, "call_1");
+
+    // 6. CLI compose validates --seconds, --bpm, --max-turns, and --samples before invoking Ditto Router.
     for (const [args, expected] of [
       [["compose", "test", "--out", "a.strudel", "--seconds", "0"], /--seconds must be between 0 and 3600/],
       [["compose", "test", "--out", "a.strudel", "--seconds", "99999"], /--seconds must be between 0 and 3600/],

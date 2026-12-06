@@ -177,7 +177,7 @@ export class ModMatrix {
       throw new Error("modulation depth and offset must be finite numbers");
     }
     if (mod.curve !== undefined && (!Number.isFinite(mod.curve) || mod.curve <= 0 || mod.curve > 16)) {
-      throw new Error("modulation curve must be between 0 and 16");
+      throw new Error("modulation curve must be > 0 and <= 16");
     }
     if (!this.mods.has(mod.id) && this.mods.size >= MAX_MODULATIONS) {
       throw new Error(`modulation limit reached (maximum ${MAX_MODULATIONS})`);
@@ -492,21 +492,17 @@ export function parseModSource(input: unknown): ModSource {
     case "lfo":
     case "random":
     case "steps": {
-        if (!isRate) {
-          throw new Error(`source "${raw.type}" requires a positive rate (<= ${MAX_LFO_HZ} Hz)`);
-        }
-        if (typeof raw.rate === "number" && (!Number.isFinite(raw.rate) || raw.rate <= 0 || raw.rate > MAX_LFO_HZ)) {
-          throw new Error(`source "${raw.type}" requires a positive rate (<= ${MAX_LFO_HZ} Hz)`);
-        }
-        if (typeof raw.rate === "string") {
-          const seconds = Tone.Time(raw.rate).toSeconds();
-          if (!Number.isFinite(seconds) || seconds <= 0 || 1 / seconds > MAX_LFO_HZ) {
-            throw new Error(`source "${raw.type}" requires a positive rate (<= ${MAX_LFO_HZ} Hz)`);
-          }
-        }
+      if (!isRate) {
+        throw new Error(`source "${raw.type}" requires a positive rate (<= ${MAX_LFO_HZ} Hz)`);
+      }
+      if (typeof raw.rate === "number" && (!Number.isFinite(raw.rate) || raw.rate <= 0 || raw.rate > MAX_LFO_HZ)) {
+        throw new Error(`source "${raw.type}" requires a positive rate (<= ${MAX_LFO_HZ} Hz)`);
+      }
       if (typeof raw.rate === "string") {
         const seconds = Tone.Time(raw.rate).toSeconds();
-        if (!Number.isFinite(seconds) || seconds <= 0) throw new Error(`source "${raw.type}" requires a valid positive rate`);
+        if (!Number.isFinite(seconds) || seconds <= 0 || 1 / seconds > MAX_LFO_HZ) {
+          throw new Error(`source "${raw.type}" requires a positive rate (<= ${MAX_LFO_HZ} Hz)`);
+        }
       }
       if (raw.type === "steps" && (!Array.isArray(raw.values) || raw.values.length > 4096 || !raw.values.every((value) => typeof value === "number" && Number.isFinite(value)))) {
         throw new Error('source "steps" requires up to 4096 finite numeric values');

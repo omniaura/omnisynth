@@ -66,7 +66,7 @@ export class Canvas {
   text(x: number, y: number, s: string, c: [number, number, number] = [235, 235, 235], scale = 2): number {
     let cx = x;
     for (const ch of s.toUpperCase()) {
-      const g = FONT[ch] ?? FONT["?"];
+      const g = Object.hasOwn(FONT, ch) ? FONT[ch] : FONT["?"];
       for (let row = 0; row < 7; row++) for (let col = 0; col < 5; col++) if (g[row] & (1 << (4 - col))) this.rect(cx + col * scale, y + row * scale, scale, scale, c);
       cx += 6 * scale;
     }
@@ -194,7 +194,7 @@ export function writeMixcheckPng(path: string, channels: Float32Array[], sampleR
   const stripH = Math.max(1, timed.length) * 22 + 30;
   const H = 50 + (specH + 70) * (withPhone ? 2 : 1) + stripH + 20;
   const cv = new Canvas(W, H);
-  const dur = report.durationSec;
+  const dur = Math.max(1e-6, Number.isFinite(report.durationSec) ? report.durationSec : 0);
   const xOf = (t: number) => left + Math.round((t / dur) * (plotW - 1));
   const lufs = report.loudness.integratedLufs;
   cv.text(10, 10, `MIXCHECK ${basename(report.file)}  ${lufs} LUFS  TP ${report.loudness.truePeakDb} DBTP  ${Object.entries(report.scores).map(([k, v]) => `${k} ${v}/100`).join("  ")}`);
@@ -229,7 +229,7 @@ export function writeMixcheckPng(path: string, channels: Float32Array[], sampleR
   cv.text(10, top - 2, "FLAGGED:");
   timed.forEach((f, i) => {
     const y = top + 16 + i * 22;
-    const c = KIND_COLORS[f.kind] ?? [220, 220, 220];
+    const c = Object.hasOwn(KIND_COLORS, f.kind) ? KIND_COLORS[f.kind] : ([220, 220, 220] as [number, number, number]);
     const x0 = xOf(f.start!);
     const x1 = Math.max(x0 + 3, xOf(f.end!));
     cv.rect(x0, y, x1 - x0, 14, c);

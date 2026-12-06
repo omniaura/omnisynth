@@ -59,7 +59,7 @@ export function completeMessages(messages: ChatMessage[]): ChatMessage[] {
     const calls = result[i].tool_calls ?? [];
     const answered = new Set<string | undefined>();
     for (let j = i + 1; j < result.length && result[j].role === "tool"; j++) answered.add(result[j].tool_call_id);
-    const missing: ChatMessage[] = calls.filter((call) => !answered.has(call.id)).map((call) => ({ role: "tool", tool_call_id: call.id, name: call.function.name, content: "Not executed: the previous turn stopped before this call ran." }));
+    const missing: ChatMessage[] = calls.filter((call) => !answered.has(call?.id)).map((call) => ({ role: "tool", tool_call_id: call?.id, name: typeof call?.function?.name === "string" && call.function.name ? call.function.name : "unknown", content: "Not executed: the previous turn stopped before this call ran." }));
     if (missing.length) result.splice(i + 1, 0, ...missing);
   }
   return result;
@@ -177,7 +177,7 @@ export const conversation = createRoot(() => {
   }
 
   async function search(query: string, before = Infinity): Promise<string> {
-    const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const words = query.trim().slice(0, 500).toLowerCase().split(/\s+/).filter(Boolean).slice(0, 16);
     if (!words.length) return "Provide a few words from the earlier conversation.";
     const database = await db();
     const found = await new Promise<{ matches: ConversationTurn[]; nextBefore: number | null }>((resolve, reject) => {

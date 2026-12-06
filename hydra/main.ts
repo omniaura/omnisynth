@@ -15,7 +15,8 @@ const CHANNEL = "omnisynth-hydra";
 // Only the app may drive this frame: its file:// window in production or the
 // Vite dev server. The asset server's CSP frame-ancestors allows the same set.
 const TRUSTED_PARENTS = new Set(["file://", "null", "http://localhost:1420", "http://127.0.0.1:1420"]);
-const post = (value: Record<string, unknown>) => parent.postMessage({ channel: CHANNEL, ...value }, "*");
+let replyOrigin = "*";
+const post = (value: Record<string, unknown>) => parent.postMessage({ channel: CHANNEL, ...value }, replyOrigin);
 
 interface HydraSynth {
   [fn: string]: unknown;
@@ -67,10 +68,11 @@ const live: Record<string, () => unknown> = {
   level: () => () => audio.level,
 };
 const scope = new Proxy(Object.create(null) as Record<string, unknown>, {
-  has: (_t, key) => typeof key === "string" && (key in live || key in synth) && !(key in globalThis),
+  has: (_t, key) => typeof key === "string" && (Object.hasOwn(live, key) || Object.hasOwn(synth, key)) && !(key in globalThis),
   get: (_t, key) => {
     if (typeof key !== "string") return undefined;
-    if (key in live) return live[key]();
+    if (Object.hasOwn(live, key)) return live[key]();
+    if (!Object.hasOwn(synth, key)) return undefined;
     const v = synth[key];
     return typeof v === "function" ? (v as (...args: unknown[]) => unknown).bind(synth) : v;
   },
@@ -89,6 +91,7 @@ function evaluate(code: string): void {
 
 window.addEventListener("message", (event) => {
   if (event.source !== parent || !TRUSTED_PARENTS.has(event.origin) || event.data?.channel !== CHANNEL) return;
+  if (event.origin === "http://localhost:1420" || event.origin === "http://127.0.0.1:1420") replyOrigin = event.origin;
   const data = event.data as { type?: string; id?: unknown; code?: unknown; fft?: unknown; level?: unknown };
   if (data.type === "audio") {
     if (Array.isArray(data.fft) && data.fft.length === 4 && data.fft.every((v) => typeof v === "number" && Number.isFinite(v))) {

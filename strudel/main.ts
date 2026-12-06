@@ -7,7 +7,8 @@ let generation = 0;
 let events = 0;
 let ready = false;
 let commands: Promise<void> = Promise.resolve();
-const message = (value: Record<string, unknown>) => parent.postMessage({ channel: "omnisynth-strudel", operation: generation, ...value }, "*");
+let replyOrigin = "*";
+const message = (value: Record<string, unknown>) => parent.postMessage({ channel: "omnisynth-strudel", operation: generation, ...value }, replyOrigin);
 const state = () => ({ playing, error, events, audioContext: getAudioContext().state });
 const initialization = initStrudel({
   editPattern: (pattern: Pattern) => pattern.analyze(1),
@@ -44,6 +45,7 @@ const TRUSTED_PARENTS = new Set(["file://", "null", "http://localhost:1420", "ht
 
 window.addEventListener("message", (event) => {
   if (event.source !== parent || !TRUSTED_PARENTS.has(event.origin) || event.data?.channel !== "omnisynth-strudel") return;
+  if (event.origin === "http://localhost:1420" || event.origin === "http://127.0.0.1:1420") replyOrigin = event.origin;
   const { id, action, code, operation } = event.data;
   if (!Number.isSafeInteger(id) || !Number.isSafeInteger(operation)) return;
   if (action === "dispose") {

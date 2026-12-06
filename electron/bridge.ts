@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { app, BrowserWindow } from "electron";
 import type { Attachment, RendererBridgeInfo } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
+import { sanitizeAttachmentMime } from "../shared/sanitize";
 import { isAllowedBridgeHost, parseQaPort, resolveAllowedBridgeAttachmentPath } from "./ipc-guard";
 import { serveFrame } from "./strudel-assets";
 import { errorMessage } from "../shared/errors";
@@ -368,11 +369,15 @@ export class Bridge {
         throw new BridgeAttachmentBlockedError(`too many inline attachments (maximum ${MAX_INLINE_ATTACHMENTS})`);
       }
       const kind = item.kind === "image" || item.kind === "audio" || item.kind === "text" ? item.kind : "text";
+      const safeMime = sanitizeAttachmentMime(kind, item.mime);
+      if (!safeMime) {
+        throw new BridgeAttachmentBlockedError(`unsupported ${kind} MIME type (allowed images: png, jpeg, webp, gif)`);
+      }
       inline.push({
         id: typeof item.id === "string" && item.id ? item.id : randomBytes(6).toString("hex"),
         kind,
         name: typeof item.name === "string" && item.name.trim() ? item.name.trim().slice(0, 120) : "attachment",
-        mime: typeof item.mime === "string" && item.mime ? item.mime : "application/octet-stream",
+        mime: safeMime,
         data: item.data,
         size: typeof item.size === "number" && Number.isFinite(item.size) && item.size >= 0 ? item.size : Buffer.byteLength(item.data),
       });

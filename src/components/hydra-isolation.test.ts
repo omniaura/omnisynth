@@ -62,3 +62,19 @@ test("the asset server's hydra CSP allows no network access", () => {
   const connect = /connect-src ([^;]*)/.exec(csp!)?.[1]?.trim();
   assert.ok(connect === undefined || connect === "'none'" || connect === "'self'", `connect-src must be none/self, got ${connect}`);
 });
+
+test("main renderer CSP disables objects, base-uri, and form-action", () => {
+  const html = read("index.html");
+  const csp = /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/.exec(html)?.[1];
+  assert.ok(csp, "index.html CSP defined");
+  assert.match(csp!, /object-src 'none'/);
+  assert.match(csp!, /base-uri 'none'/);
+  assert.match(csp!, /form-action 'none'/);
+});
+
+test("hydra scope uses own-property checks rather than prototype-chain 'in' lookups", () => {
+  const src = read("hydra/main.ts");
+  assert.match(src, /Object\.hasOwn\(live,\s*key\)/);
+  assert.match(src, /Object\.hasOwn\(synth,\s*key\)/);
+  assert.doesNotMatch(src, /key\s+in\s+(live|synth)\b/);
+});

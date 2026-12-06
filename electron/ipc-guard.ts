@@ -301,11 +301,11 @@ export function resolveSafeLoginShell(rawShell: unknown, platform: NodeJS.Platfo
   }
 }
 
-/** Only http(s) URLs may be opened via shell.openExternal or window.open. */
+/** Only credential-free http(s) URLs may be opened via shell.openExternal or window.open. */
 export function isSafeExternalUrl(raw: unknown): raw is string {
   if (typeof raw !== "string") return false;
   const u = URL.parse(raw);
-  return Boolean(u && (u.protocol === "https:" || u.protocol === "http:"));
+  return Boolean(u && (u.protocol === "https:" || u.protocol === "http:") && !u.username && !u.password);
 }
 
 /** Strip directory separators, traversal and control characters from a suggested Save As filename. */

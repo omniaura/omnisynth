@@ -47,11 +47,20 @@ function buildMessages(brief: Brief | null, prompt: string, history: ChatMessage
   ];
 }
 
-function parseArgs(call: ChatToolCall): Record<string, unknown> {
+export const MAX_ORCHESTRATE_TURNS = 60;
+export const MAX_TOOL_CALLS_PER_TURN = 32;
+
+export function parseArgs(call: ChatToolCall): Record<string, unknown> {
+  const raw = call?.function?.arguments;
+  if (!raw) return {};
   try {
-    return call.function.arguments ? (JSON.parse(call.function.arguments) as Record<string, unknown>) : {};
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { __parse_error: "arguments must be a JSON object" };
+    }
+    return parsed as Record<string, unknown>;
   } catch {
-    return { __parse_error: call.function.arguments };
+    return { __parse_error: String(raw).slice(0, 200) };
   }
 }
 
@@ -91,7 +100,8 @@ export async function orchestrate(opts: {
   const checkpoint = () => opts.onMessages?.(messages.slice(start));
   checkpoint();
   const availableTools = () => toolDefinitions().filter((tool) => opts.allowHistory !== false || !["search_conversation_history", "read_conversation_turn"].includes(tool.function.name));
-  const maxTurns = opts.maxTurns ?? 40;
+  const rawMaxTurns = opts.maxTurns ?? 40;
+  const maxTurns = Number.isFinite(rawMaxTurns) ? Math.max(1, Math.min(MAX_ORCHESTRATE_TURNS, Math.floor(rawMaxTurns))) : 40;
   let noToolTurns = 0;
   /** A tool that edits the song succeeded this run; prose alone no longer ends it without `done`. */
   let changedSong = false;
@@ -107,11 +117,13 @@ export async function orchestrate(opts: {
       throw err;
     });
     const msg = res.message;
+    const rawCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+    const calls = rawCalls.slice(0, MAX_TOOL_CALLS_PER_TURN);
+    const truncatedCalls = rawCalls.length > MAX_TOOL_CALLS_PER_TURN;
     // An assistant turn with neither text nor tool calls must still carry content ("") for OpenAI-compatible APIs.
-    messages.push({ role: "assistant", content: msg.content ?? (msg.tool_calls?.length ? null : ""), tool_calls: msg.tool_calls });
+    messages.push({ role: "assistant", content: msg.content ?? (calls.length ? null : ""), tool_calls: calls.length ? calls : undefined });
     checkpoint();
 
-    const calls = msg.tool_calls ?? [];
     if (calls.length === 0) {
       const text = typeof msg.content === "string" ? msg.content : (msg.content ?? []).map((c) => (c.type === "text" ? c.text : "")).join("");
       noToolTurns++;
@@ -141,10 +153,18 @@ export async function orchestrate(opts: {
 
     // A `done` only ends the run when it and every earlier call in the batch succeeded;
     // otherwise the model sees the errors on its next turn and can repair them.
-    let batchFailed = false;
+    let batchFailed = truncatedCalls;
     for (const call of calls) {
       if (handle.cancelled) throw new Error("cancelled");
-      const name = call.function.name;
+      const name = typeof call?.function?.name === "string" ? call.function.name : "";
+      if (!name) {
+        const result = "Error: malformed tool call missing function name.";
+        onEvent({ type: "tool_result", text: result, tool: "unknown", ok: false });
+        messages.push({ role: "tool", tool_call_id: call?.id, name: "unknown", content: result });
+        checkpoint();
+        batchFailed = true;
+        continue;
+      }
       if (toolDefinitions().some((tool) => tool.function.name === name) && !availableTools().some((tool) => tool.function.name === name)) {
         const args = parseArgs(call);
         const result = "Error: This tool is unavailable in an external song job.";
@@ -175,6 +195,12 @@ export async function orchestrate(opts: {
         onEvent({ type: "done", text: result });
         return result;
       }
+    }
+    if (truncatedCalls) {
+      const notice = `Your previous response included ${rawCalls.length} tool calls; only the first ${MAX_TOOL_CALLS_PER_TURN} were processed. Continue with at most ${MAX_TOOL_CALLS_PER_TURN} tool calls per turn.`;
+      onEvent({ type: "tool_result", text: `Error: ${notice}`, tool: "orchestrate", ok: false });
+      messages.push({ role: "user", content: notice });
+      checkpoint();
     }
   }
   return "Reached the turn limit; the song may be incomplete.";

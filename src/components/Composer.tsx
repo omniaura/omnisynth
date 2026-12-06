@@ -1,5 +1,6 @@
 import { For, Show, createSignal } from "solid-js";
 import type { Attachment } from "../../shared/ipc";
+import { isSafeCssColor, sanitizeAttachmentMime, sanitizeImageMime } from "../../shared/sanitize";
 import { store } from "../stores/app";
 import { bridge } from "../agent/client";
 import { cancelRun, runGenerate, resolveModel } from "../lib/run";
@@ -12,21 +13,24 @@ import Conversation from "./Conversation";
  */
 
 async function fileToAttachment(file: File): Promise<Attachment | null> {
-  const kind: Attachment["kind"] | null = file.type.startsWith("image/") ? "image" : file.type.startsWith("audio/") ? "audio" : file.type.startsWith("text/") || /\.(md|txt|json|lrc)$/i.test(file.name) ? "text" : null;
+  const kind: Attachment["kind"] | null = sanitizeImageMime(file.type) ? "image" : file.type.startsWith("audio/") ? "audio" : file.type.startsWith("text/") || /\.(md|txt|json|lrc)$/i.test(file.name) ? "text" : null;
   if (!kind || file.size > 50 * 1024 * 1024) return null;
+  const mime = sanitizeAttachmentMime(kind, file.type);
+  if (!mime) return null;
   const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-  if (kind === "text") return { id, kind, name: file.name, mime: file.type || "text/plain", data: await file.text(), size: file.size };
+  if (kind === "text") return { id, kind, name: file.name, mime, data: await file.text(), size: file.size };
   const buf = new Uint8Array(await file.arrayBuffer());
   let bin = "";
   for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
-  return { id, kind, name: file.name, mime: file.type || (kind === "image" ? "image/png" : "audio/wav"), data: btoa(bin), size: file.size };
+  return { id, kind, name: file.name, mime, data: btoa(bin), size: file.size };
 }
 
 function AttachmentChip(props: { a: Attachment; onRemove: () => void }) {
+  const safeImageMime = () => (props.a.kind === "image" ? sanitizeImageMime(props.a.mime) : null);
   return (
     <div class={`attachment ${props.a.kind}`} title={`${props.a.name} · ${(props.a.size / 1024).toFixed(0)} KB`}>
-      <Show when={props.a.kind === "image"} fallback={<span class="attachment-icon">{props.a.kind === "audio" ? "♫" : "¶"}</span>}>
-        <img src={`data:${props.a.mime};base64,${props.a.data}`} alt="" />
+      <Show when={safeImageMime()} fallback={<span class="attachment-icon">{props.a.kind === "audio" ? "♫" : "¶"}</span>}>
+        {(mime) => <img src={`data:${mime()};base64,${props.a.data}`} alt="" />}
       </Show>
       <span class="attachment-name">{props.a.name}</span>
       <button onClick={props.onRemove} title="Remove">
@@ -67,7 +71,7 @@ function BriefCard(props: { brief: Brief }) {
             <input value={b().sound_palette.join("; ")} onChange={(e) => update({ sound_palette: e.currentTarget.value.split(";").map((s) => s.trim()).filter(Boolean) })} />
           </label>
           <div class="swatches">
-            <For each={b().visual_palette}>{(c) => <span class="swatch" style={{ background: /^#|^rgb|^hsl/.test(c) ? c : undefined }} title={c}>{/^#|^rgb|^hsl/.test(c) ? "" : c}</span>}</For>
+            <For each={b().visual_palette}>{(c) => <span class="swatch" style={{ background: isSafeCssColor(c) ? c.trim() : undefined }} title={c}>{isSafeCssColor(c) ? "" : c}</span>}</For>
           </div>
           <button class="btn-ghost small" onClick={() => store.setBrief(null)}>
             Discard brief
@@ -162,7 +166,7 @@ export default function Composer() {
         <button class="attach-btn" onClick={() => void pick()} title="Attach images, audio or text" data-testid="attach">
           + Attach
         </button>
-        <input ref={fileInput} type="file" multiple accept="image/*,audio/*,.txt,.md,.json,.lrc" style={{ display: "none" }} onChange={(e) => e.currentTarget.files && void onFiles(e.currentTarget.files)} />
+        <input ref={fileInput} type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif,audio/*,.txt,.md,.json,.lrc" style={{ display: "none" }} onChange={(e) => e.currentTarget.files && void onFiles(e.currentTarget.files)} />
       </div>
 
       <div class="run-row">

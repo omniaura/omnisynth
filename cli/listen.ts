@@ -11,7 +11,7 @@
  * in the x-goog-api-key header, and redacted from every error.
  */
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { round } from "./dsp.ts";
@@ -167,6 +167,51 @@ export function parseCritique(text: string): { critique: string; scores?: Record
 
 export class MediaUnavailable extends Error {}
 
+const MAX_API_RESPONSE_BYTES = 16 * 1024 * 1024;
+const MAX_KEY_FILE_BYTES = 4096;
+
+async function readBoundedText(res: Response, maxBytes = MAX_API_RESPONSE_BYTES): Promise<string> {
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`API response exceeds maximum size of ${maxBytes} bytes`);
+  }
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`API response exceeds maximum size of ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
+/** Validate OMNISYNTH_GEMINI_BASE: https anywhere, or http only on loopback, with no credentials, query, or fragment. */
+export function validateGeminiBase(raw: string | undefined): string {
+  const value = (raw || "https://generativelanguage.googleapis.com").trim();
+  const u = URL.parse(value);
+  if (!u) throw new Error("OMNISYNTH_GEMINI_BASE is not a valid URL");
+  if (u.username || u.password) throw new Error("OMNISYNTH_GEMINI_BASE must not contain embedded credentials");
+  if (u.search || u.hash) throw new Error("OMNISYNTH_GEMINI_BASE must not contain query parameters or fragments");
+  const host = u.hostname.toLowerCase();
+  const loopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) {
+    throw new Error("OMNISYNTH_GEMINI_BASE must use https:// (or http:// on localhost/127.0.0.1/[::1])");
+  }
+  return u.href.replace(/\/+$/, "");
+}
+
 function b64(data: Uint8Array): string {
   return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64");
 }
@@ -188,7 +233,7 @@ async function viaRouter(model: string, prompt: string, clips: Clip[], log: (m: 
   } catch (error) {
     throw new Error(`Ditto Router request failed: ${redact((error as Error).message, cred.apiKey)}`);
   }
-  const text = await res.text();
+  const text = await readBoundedText(res);
   if (!res.ok) {
     const msg = `Ditto Router HTTP ${res.status}: ${redact(text.slice(0, 400), cred.apiKey)}`;
     // Audio is not available on this endpoint (e.g. Ditto-funded media) or the model rejects audio parts.
@@ -211,6 +256,9 @@ async function viaRouter(model: string, prompt: string, clips: Clip[], log: (m: 
 
 export function readGeminiKey(keyFile?: string): string | undefined {
   if (keyFile) {
+    const st = statSync(keyFile);
+    if (!st.isFile()) throw new Error(`--key-file ${keyFile} is not a regular file`);
+    if (st.size > MAX_KEY_FILE_BYTES) throw new Error(`--key-file ${keyFile} exceeds maximum key file size (${MAX_KEY_FILE_BYTES} bytes)`);
     const k = readFileSync(keyFile, "utf8").trim();
     if (!k) throw new Error(`--key-file ${keyFile} is empty`);
     return k;
@@ -226,7 +274,7 @@ async function viaGemini(key: string, model: string, prompt: string, clips: Clip
   const bodyJson = JSON.stringify(body);
   // The Gemini API caps inline requests at 20 MB; fail clearly instead of with an opaque 400.
   if (Buffer.byteLength(bodyJson, "utf8") > 19_000_000) throw new Error(`the clips are ${(Buffer.byteLength(bodyJson, "utf8") / 1e6).toFixed(1)} MB inline, over the Gemini API's ~20 MB request limit; use --max-seconds, or drop --compare/--with-phone`);
-  const base = process.env.OMNISYNTH_GEMINI_BASE || "https://generativelanguage.googleapis.com";
+  const base = validateGeminiBase(process.env.OMNISYNTH_GEMINI_BASE);
   let res: Response;
   try {
     res = await fetch(`${base}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
@@ -239,7 +287,7 @@ async function viaGemini(key: string, model: string, prompt: string, clips: Clip
   } catch (error) {
     throw new Error(`Gemini request failed: ${redact((error as Error).message, key)}`);
   }
-  const text = await res.text();
+  const text = await readBoundedText(res);
   if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${redact(text.slice(0, 500), key)}`);
   let j: { candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> }; finishReason?: string }>; usageMetadata?: unknown; promptFeedback?: unknown };
   try {

@@ -128,8 +128,11 @@ export function biquad(kind: FilterKind, freq: number, sampleRate: number, q = M
   return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
 }
 
-/** Q values of the second-order sections of an order-N Butterworth (N even). */
+/** Q values of the second-order sections of an order-N Butterworth (N even, 2..32). */
 export function butterworthQs(order: number): number[] {
+  if (!Number.isFinite(order) || order < 2 || order > 32) {
+    throw new Error(`Butterworth order must be between 2 and 32 (got ${order})`);
+  }
   const qs: number[] = [];
   for (let k = 0; k < order / 2; k++) qs.push(1 / (2 * Math.sin(((2 * k + 1) * Math.PI) / (2 * order))));
   return qs;
@@ -562,10 +565,11 @@ export function truePeakDb(channels: Float32Array[]): number {
 
 /** K-weighted mean-square per 100 ms step (BS.1770 K-weighting via dsp.ts), summed over channels. */
 function kWeightedSteps(channels: Float32Array[], sampleRate: number): { steps: Float64Array; step: number } {
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) return { steps: new Float64Array(0), step: 1 };
   // K-weighting: +4 dB high shelf at ~1.68 kHz and a 38 Hz high-pass (BS.1770).
   const shelf = biquad("highshelf", 1681.97, sampleRate, 0.7072, 3.9998);
   const hp = biquad("highpass", 38.135, sampleRate, 0.5003);
-  const step = Math.round(0.1 * sampleRate);
+  const step = Math.max(1, Math.round(0.1 * sampleRate));
   const n = channels[0]?.length ?? 0;
   const count = Math.floor(n / step);
   const steps = new Float64Array(count);
@@ -672,19 +676,32 @@ export interface WindowGrid {
   offset: number;
 }
 
+const MAX_GRID_WINDOWS = 50_000;
+
+function buildGridWindows(durationSec: number, offset: number, seconds: number, withBar: boolean): TimeWindow[] {
+  const windows: TimeWindow[] = [];
+  for (let i = 0, t = offset; t < durationSec - 0.05; i++, t += seconds) {
+    if (windows.length >= MAX_GRID_WINDOWS) {
+      throw new Error(`timeline exceeds maximum of ${MAX_GRID_WINDOWS} windows; use a larger window size`);
+    }
+    windows.push({ index: i, start: round(t, 3), end: round(Math.min(durationSec, t + seconds), 3), ...(withBar ? { bar: i + 1 } : {}) });
+  }
+  return windows;
+}
+
 /** Bars from quarter-note BPM and a meter (Strudel: one cycle = one bar), else fixed windows. */
 export function windowGrid(durationSec: number, opts: { bpm?: number; meter?: [number, number]; windowSec?: number; offset?: number }): WindowGrid {
-  const offset = opts.offset ?? 0;
+  const offset = Number.isFinite(opts.offset) ? (opts.offset ?? 0) : 0;
   if (opts.bpm && opts.bpm > 0) {
     const meter = opts.meter ?? [4, 4];
     const seconds = ((meter[0] * 4) / meter[1]) * (60 / opts.bpm);
-    const windows: TimeWindow[] = [];
-    for (let i = 0, t = offset; t < durationSec - 0.05; i++, t += seconds) windows.push({ index: i, start: round(t, 3), end: round(Math.min(durationSec, t + seconds), 3), bar: i + 1 });
+    if (!Number.isFinite(seconds) || seconds <= 0) throw new Error("invalid bar duration");
+    const windows = buildGridWindows(durationSec, offset, seconds, true);
     return { kind: "bars", seconds, windows, bpm: opts.bpm, meter, offset };
   }
-  const seconds = opts.windowSec ?? 2;
-  const windows: TimeWindow[] = [];
-  for (let i = 0, t = offset; t < durationSec - 0.05; i++, t += seconds) windows.push({ index: i, start: round(t, 3), end: round(Math.min(durationSec, t + seconds), 3) });
+  const rawSeconds = opts.windowSec ?? 2;
+  const seconds = Number.isFinite(rawSeconds) && rawSeconds > 0 ? Math.max(0.05, rawSeconds) : 2;
+  const windows = buildGridWindows(durationSec, offset, seconds, false);
   return { kind: "seconds", seconds, windows, offset };
 }
 

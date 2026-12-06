@@ -69,9 +69,8 @@ export const PHONE_PROFILES: Record<string, PhoneProfile> = {
 };
 
 export function phoneProfile(id = "iphone"): PhoneProfile {
-  const p = PHONE_PROFILES[id];
-  if (!p) throw new Error(`unknown phone profile "${id}" (${Object.keys(PHONE_PROFILES).join(", ")})`);
-  return p;
+  if (!Object.hasOwn(PHONE_PROFILES, id)) throw new Error(`unknown phone profile "${id}" (${Object.keys(PHONE_PROFILES).join(", ")})`);
+  return PHONE_PROFILES[id];
 }
 
 export function phoneFilters(p: PhoneProfile, sampleRate: number): Biquad[] {

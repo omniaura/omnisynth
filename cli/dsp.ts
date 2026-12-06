@@ -70,9 +70,10 @@ export function loudnessWeights(count: number): number[] {
 
 /** Integrated loudness in LUFS (BS.1770-4, 400 ms blocks, 75% overlap, -70 LUFS absolute and -10 LU relative gates). */
 export function integratedLoudness(channels: Float32Array[], sampleRate: number): number {
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) return -Infinity;
   const frames = channels[0]?.length ?? 0;
-  const block = Math.round(0.4 * sampleRate);
-  const hop = Math.round(0.1 * sampleRate);
+  const block = Math.max(1, Math.round(0.4 * sampleRate));
+  const hop = Math.max(1, Math.round(0.1 * sampleRate));
   if (frames < block) return -Infinity;
   const [shelf, hp] = kWeightingFilters(sampleRate);
   const gains = loudnessWeights(channels.length);
@@ -145,10 +146,11 @@ export function applyGain(channels: Float32Array[], gain: number): void {
  * recovers with a 60 ms exponential release. Keeps sample peaks ≤ ceiling.
  */
 export function limit(channels: Float32Array[], sampleRate: number, ceilingDb = -1, envelope?: Float32Array): number {
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) return 0;
   const ceiling = Math.pow(10, ceilingDb / 20);
   const frames = channels[0]?.length ?? 0;
   if (samplePeak(channels) <= ceiling) return 0;
-  const look = Math.max(1, Math.round(0.005 * sampleRate));
+  const look = Math.max(1, Math.min(4096, Math.round(0.005 * sampleRate)));
   const release = Math.exp(-1 / (0.06 * sampleRate));
   const need = new Float32Array(frames);
   for (let i = 0; i < frames; i++) {

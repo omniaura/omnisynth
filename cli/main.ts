@@ -4,7 +4,7 @@
  * composition on Ditto Router credits, and control of the running app
  * through its local bridge. See docs/CLI.md.
  */
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { analyzeFile, decodeAudioFile, formatAnalyze } from "./analyze.ts";
 import { applyFades, integratedLoudness, normalizeLoudness, round, samplePeak, toDb } from "./dsp.ts";
@@ -269,6 +269,15 @@ function needFile(path: string | undefined, what: string): string {
   if (!path) throw new ArgError(`missing ${what}`);
   const abs = resolve(path);
   if (!existsSync(abs)) throw new Fail(`no such file: ${path}`);
+  if (!statSync(abs).isFile()) throw new Fail(`not a regular file: ${path}`);
+  return abs;
+}
+
+function needDir(path: string | undefined, what: string): string {
+  if (!path) throw new ArgError(`missing ${what}`);
+  const abs = resolve(path);
+  if (!existsSync(abs)) throw new Fail(`no such directory: ${path}`);
+  if (!statSync(abs).isDirectory()) throw new Fail(`not a directory: ${path}`);
   return abs;
 }
 
@@ -288,7 +297,7 @@ async function run(argv: string[]): Promise<number> {
     process.stdout.write(VERSION + "\n");
     return 0;
   }
-  const spec = SPECS[command];
+  const spec = Object.hasOwn(SPECS, command) ? SPECS[command] : undefined;
   if (!spec) throw new ArgError(`unknown command "${command}". Commands: ${ORDER.join(", ")}`);
   const { positionals, flags } = parseArgs(rest, spec.flags);
   if (flags.help) {
@@ -319,6 +328,7 @@ async function run(argv: string[]): Promise<number> {
       let mixConfig: MixConfig | undefined;
       if (str(flags, "mix")) {
         const mixFile = needFile(str(flags, "mix"), "--mix file");
+        if (statSync(mixFile).size > 1024 * 1024) throw new ArgError(`--mix ${str(flags, "mix")}: file exceeds 1 MiB limit`);
         let raw: unknown;
         try {
           raw = JSON.parse(readFileSync(mixFile, "utf8"));
@@ -453,7 +463,7 @@ async function run(argv: string[]): Promise<number> {
       const target = (str(flags, "target") ?? "both") as Target;
       if (!["phone", "headphones", "both"].includes(target)) throw new ArgError("--target must be phone, headphones or both");
       const profile = str(flags, "profile") ?? "iphone";
-      if (!PHONE_PROFILES[profile]) throw new ArgError(`--profile must be one of ${Object.keys(PHONE_PROFILES).join(", ")}`);
+      if (!Object.hasOwn(PHONE_PROFILES, profile)) throw new ArgError(`--profile must be one of ${Object.keys(PHONE_PROFILES).join(", ")}`);
       if (num(flags, "bpm") !== undefined && num(flags, "cps") !== undefined) throw new ArgError("use --bpm or --cps, not both");
       for (const k of ["bpm", "cps", "window"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
       const m4 = meter ?? [4, 4];
@@ -516,7 +526,7 @@ async function run(argv: string[]): Promise<number> {
       const outPath = str(flags, "out");
       if (!outPath) throw new ArgError("--out is required");
       const profile = str(flags, "profile") ?? "iphone";
-      if (!PHONE_PROFILES[profile]) throw new ArgError(`--profile must be one of ${Object.keys(PHONE_PROFILES).join(", ")}`);
+      if (!Object.hasOwn(PHONE_PROFILES, profile)) throw new ArgError(`--profile must be one of ${Object.keys(PHONE_PROFILES).join(", ")}`);
       const bitDepth = num(flags, "bit-depth") ?? 24;
       if (![16, 24, 32].includes(bitDepth)) throw new ArgError("--bit-depth must be 16, 24 or 32");
       const audio = decodeAudioFile(file, { mode: "normalize" });
@@ -549,7 +559,7 @@ async function run(argv: string[]): Promise<number> {
       writeFileSync(resolve(outPath), encodeWav(audio.channels, audio.sampleRate, bitDepth as BitDepth));
       let masteredStems: { dir: string; files: string[]; harmonicsTo?: string } | undefined;
       if (str(flags, "stems-in")) {
-        const inDir = needFile(str(flags, "stems-in"), "--stems-in directory");
+        const inDir = needDir(str(flags, "stems-in"), "--stems-in directory");
         const outDir = resolve(str(flags, "stems-out")!);
         mkdirSync(outDir, { recursive: true });
         const stemList = stemPaths([inDir], file).map((p) => ({ ...p, audio: decodeAudioFile(p.path, { mode: "normalize" }) }));
@@ -587,7 +597,7 @@ async function run(argv: string[]): Promise<number> {
       const via = (str(flags, "via") ?? "auto") as "auto" | "router" | "gemini";
       if (!["auto", "router", "gemini"].includes(via)) throw new ArgError("--via must be auto, router or gemini");
       const profile = str(flags, "profile") ?? "iphone";
-      if (!PHONE_PROFILES[profile]) throw new ArgError(`--profile must be one of ${Object.keys(PHONE_PROFILES).join(", ")}`);
+      if (!Object.hasOwn(PHONE_PROFILES, profile)) throw new ArgError(`--profile must be one of ${Object.keys(PHONE_PROFILES).join(", ")}`);
       const keyFile = str(flags, "key-file") ? needFile(str(flags, "key-file"), "--key-file") : undefined;
       const maxSeconds = num(flags, "max-seconds") ?? 600;
       if (!(maxSeconds > 0)) throw new ArgError("--max-seconds must be positive");
@@ -639,8 +649,8 @@ async function run(argv: string[]): Promise<number> {
           tone: r.tone.all.filter(match),
           effects: r.effects.filter(match),
         };
-        const pick = type ? { [type]: groups[type] } : groups;
-        if (type && !groups[type]) throw new ArgError("--type must be synth, soundfont, sample, tone, effects or banks");
+        const pick = type ? (Object.hasOwn(groups, type) ? { [type]: groups[type] } : null) : groups;
+        if (!pick) throw new ArgError("--type must be synth, soundfont, sample, tone, effects or banks");
         const payload = { banks: list(flags, "bank"), ...pick, cache: host.stats };
         out(json, payload, () =>
           [

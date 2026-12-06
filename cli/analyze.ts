@@ -3,14 +3,14 @@
  * Tempo/key/brightness come from the app's own analysis (src/lib/audio-analysis.ts).
  */
 import { execFileSync } from "node:child_process";
-import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
+import { closeSync, fstatSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { analyzeChannels } from "../src/lib/audio-analysis.ts";
 import { integratedLoudness, rmsDb, round, samplePeak, toDb } from "./dsp.ts";
 import { sanitizedChildEnv } from "./env.ts";
 import { estimateKey, estimateTempo } from "./music-features.ts";
-import { decodeWav, type DecodedWav } from "./wav.ts";
+import { decodeWav, MAX_WAV_CHANNELS, MAX_WAV_SAMPLE_RATE, MIN_WAV_SAMPLE_RATE, type DecodedWav } from "./wav.ts";
 
 export interface EnergyWindow {
   start: number;
@@ -145,8 +145,11 @@ export interface WavHeader {
 
 /** WAV header facts without decoding samples. Null when the file is not RIFF/RF64 WAVE. */
 export function readWavHeader(file: string): WavHeader | null {
+  if (!statSync(file).isFile()) return null;
   const fd = openSync(file, "r");
   try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return null;
     const head = new Uint8Array(1 << 20);
     const n = readSync(fd, head, 0, head.length, 0);
     const bytes = head.subarray(0, n);
@@ -168,10 +171,10 @@ export function readWavHeader(file: string): WavHeader | null {
         rf64Data = view.getUint32(body + 8, true) + view.getUint32(body + 12, true) * 2 ** 32;
       } else if (id === "data") {
         if (!fmt || !fmt.channels || !fmt.bitDepth) return null;
-        const available = statSync(file).size - body;
+        const available = st.size - body;
         // A zero size is a streamed (unpatched) header only when audio follows; a genuinely
         // empty data chunk is followed by further RIFF chunks (LIST, cue …) or nothing.
-        const nextIsChunk = size === 0 && body + 8 <= n && /^[A-Za-z0-9 _-]{4}$/.test(tag(body)) && body + 8 + view.getUint32(body + 4, true) <= statSync(file).size;
+        const nextIsChunk = size === 0 && body + 8 <= n && /^[A-Za-z0-9 _-]{4}$/.test(tag(body)) && body + 8 + view.getUint32(body + 4, true) <= st.size;
         const streamed = size === 0xffffffff || (size === 0 && available > 0 && !nextIsChunk);
         const dataBytes = Math.min(streamed ? (rf64Data ?? available) : size, available);
         return { ...fmt, frames: Math.floor(dataBytes / ((fmt.bitDepth / 8) * fmt.channels)) };
@@ -226,9 +229,18 @@ function runFfmpeg(file: string, args: string[], tmp: string): void {
  * normalize: decode everything at the source rate, or refuse when it is too large.
  */
 export function decodeAudioFile(file: string, opts: DecodeOptions = {}): DecodedAudio {
+  if (!statSync(file).isFile()) throw new Error(`${file}: not a regular file`);
   const mode = opts.mode ?? "analyze";
   const limitSeconds = maxAnalyzeSeconds();
   const header = readWavHeader(file);
+  if (header) {
+    if (header.channels > MAX_WAV_CHANNELS) {
+      throw new Error(`${file}: unsupported WAV channel count ${header.channels} (maximum ${MAX_WAV_CHANNELS})`);
+    }
+    if (header.sampleRate < MIN_WAV_SAMPLE_RATE || header.sampleRate > MAX_WAV_SAMPLE_RATE) {
+      throw new Error(`${file}: unsupported WAV sample rate ${header.sampleRate} Hz (supported ${MIN_WAV_SAMPLE_RATE}..${MAX_WAV_SAMPLE_RATE} Hz)`);
+    }
+  }
   // Only depths decodeWav handles go direct; anything else (e.g. 12- or 20-bit PCM) falls back to ffmpeg.
   const directDepth = header && ((header.format === 1 && [8, 16, 24, 32].includes(header.bitDepth)) || (header.format === 3 && [32, 64].includes(header.bitDepth)));
   if (header && directDepth) {
@@ -238,7 +250,7 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
     if (decodedBytes <= maxDecodedBytes()) {
       const raw = readFileSync(file);
       // Patch a streamed (unknown-size) header the same way the ffmpeg path does.
-      const wav = decodeWav(fixStreamedWav(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)));
+      const wav = decodeWav(fixStreamedWav(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)), maxDecodedBytes());
       const frames = wav.channels[0]?.length ?? 0;
       if (mode === "analyze" && frames > capFrames) {
         return { ...wav, channels: wav.channels.map((c) => c.subarray(0, capFrames)), via: "wav", analyzedSeconds: round(capFrames / wav.sampleRate, 3), truncated: true };
@@ -261,7 +273,7 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
       const bytes = produced.frames * produced.channels * 4;
       if (bytes > maxDecodedBytes() || statSync(tmp).size >= limitBytes) throw tooLarge(file, Math.max(bytes, statSync(tmp).size));
       const out = readFileSync(tmp);
-      const wav = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)));
+      const wav = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)), maxDecodedBytes());
       return { ...wav, via: "ffmpeg", analyzedSeconds: round(wav.channels[0].length / wav.sampleRate, 3), truncated: false };
     }
     const maxFrames = Math.floor(maxDecodedBytes() / (2 * 4));
@@ -270,7 +282,7 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
     // One frame more than we keep: receiving it is the evidence that the input is longer.
     runFfmpeg(file, ["-ac", "2", "-ar", String(ANALYSIS_RATE), "-t", ((capFrames + 1) / ANALYSIS_RATE).toFixed(6)], tmp);
     const out = readFileSync(tmp);
-    const wav = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)));
+    const wav = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)), maxDecodedBytes());
     const frames = wav.channels[0]?.length ?? 0;
     const truncated = frames > capFrames;
     const channels = truncated ? wav.channels.map((c) => c.subarray(0, capFrames)) : wav.channels;

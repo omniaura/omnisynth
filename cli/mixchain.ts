@@ -18,7 +18,7 @@
  */
 import { round } from "./dsp.ts";
 import { compress } from "./phone.ts";
-import { applyEq, type EqBand, exciter, type ExciterOptions, monoBelow, saturate } from "./master.ts";
+import { applyEq, type EqBand, exciter, type ExciterOptions, MAX_BUTTERWORTH_ORDER, MAX_EQ_BANDS, monoBelow, saturate } from "./master.ts";
 
 export interface FxSettings {
   /** dB. */
@@ -55,12 +55,14 @@ function validateFx(where: string, fx: unknown): FxSettings {
   if (f.saturate !== undefined && (f.saturate < 0 || f.saturate > 1)) throw new Error(`${where}.saturate must be 0..1`);
   if (f.eq !== undefined) {
     if (!Array.isArray(f.eq)) throw new Error(`${where}.eq: expected an array of bands`);
+    const shorthandCount = (f.hpf !== undefined ? 1 : 0) + (f.lpf !== undefined ? 1 : 0);
+    if (f.eq.length + shorthandCount > MAX_EQ_BANDS) throw new Error(`${where}.eq exceeds maximum of ${MAX_EQ_BANDS} bands`);
     f.eq.forEach((b, i) => {
       if (!b || typeof b !== "object" || !["peak", "lowshelf", "highshelf", "hpf", "lpf", "notch"].includes(b.type)) throw new Error(`${where}.eq[${i}].type must be peak, lowshelf, highshelf, hpf, lpf or notch`);
       if (!isNum(b.hz) || b.hz <= 0) throw new Error(`${where}.eq[${i}].hz must be a positive number`);
-      if (b.db !== undefined && !isNum(b.db)) throw new Error(`${where}.eq[${i}].db must be a number`);
-      if (b.q !== undefined && (!isNum(b.q) || b.q <= 0)) throw new Error(`${where}.eq[${i}].q must be a positive number`);
-      if (b.order !== undefined && (!isNum(b.order) || b.order <= 0)) throw new Error(`${where}.eq[${i}].order must be a positive number`);
+      if (b.db !== undefined && (!isNum(b.db) || b.db < -48 || b.db > 48)) throw new Error(`${where}.eq[${i}].db must be between -48 and 48`);
+      if (b.q !== undefined && (!isNum(b.q) || b.q < 0.05 || b.q > 100)) throw new Error(`${where}.eq[${i}].q must be between 0.05 and 100`);
+      if (b.order !== undefined && (!isNum(b.order) || b.order <= 0 || b.order > MAX_BUTTERWORTH_ORDER)) throw new Error(`${where}.eq[${i}].order must be between 1 and ${MAX_BUTTERWORTH_ORDER}`);
     });
   }
   if (f.exciter !== undefined) {
@@ -70,19 +72,30 @@ function validateFx(where: string, fx: unknown): FxSettings {
     for (const k of ["from", "to", "amount", "mix", "lo", "hi"] as const) if (f.exciter[k] !== undefined && !isNum(f.exciter[k])) throw new Error(`${where}.exciter.${k}: expected a number`);
     if (f.exciter.from !== undefined && f.exciter.from <= 0) throw new Error(`${where}.exciter.from must be > 0`);
     if ((f.exciter.to ?? 150) <= (f.exciter.from ?? 40)) throw new Error(`${where}.exciter.to must be above from`);
+    if (f.exciter.lo !== undefined && f.exciter.lo <= 0) throw new Error(`${where}.exciter.lo must be > 0`);
+    if ((f.exciter.hi ?? 1200) <= (f.exciter.lo ?? 280)) throw new Error(`${where}.exciter.hi must be above lo`);
+    if (f.exciter.amount !== undefined && (f.exciter.amount < 0 || f.exciter.amount > 1)) throw new Error(`${where}.exciter.amount must be 0..1`);
+    if (f.exciter.mix !== undefined && (f.exciter.mix < 0 || f.exciter.mix > 2)) throw new Error(`${where}.exciter.mix must be 0..2`);
   }
   if (f.compress !== undefined) {
     if (!f.compress || typeof f.compress !== "object" || Array.isArray(f.compress)) throw new Error(`${where}.compress: expected an object`);
     const compressKeys = ["thresholdDb", "ratio", "attackMs", "releaseMs", "makeupDb"];
     for (const k of Object.keys(f.compress)) if (!compressKeys.includes(k)) throw new Error(`${where}.compress: unknown setting "${k}" (${compressKeys.join(", ")})`);
-    if (!isNum(f.compress.thresholdDb) || !isNum(f.compress.ratio) || f.compress.ratio < 1) throw new Error(`${where}.compress needs thresholdDb and ratio >= 1`);
+    if (!isNum(f.compress.thresholdDb) || f.compress.thresholdDb < -120 || f.compress.thresholdDb > 0 || !isNum(f.compress.ratio) || f.compress.ratio < 1 || f.compress.ratio > 100) {
+      throw new Error(`${where}.compress needs thresholdDb in -120..0 and ratio in 1..100`);
+    }
     for (const k of ["attackMs", "releaseMs", "makeupDb"] as const) if (f.compress[k] !== undefined && !isNum(f.compress[k])) throw new Error(`${where}.compress.${k}: expected a number`);
-    if ((f.compress.attackMs ?? 10) <= 0) throw new Error(`${where}.compress.attackMs must be > 0`);
-    if ((f.compress.releaseMs ?? 120) <= 0) throw new Error(`${where}.compress.releaseMs must be > 0`);
+    if ((f.compress.attackMs ?? 10) <= 0 || (f.compress.attackMs ?? 10) > 5000) throw new Error(`${where}.compress.attackMs must be in (0, 5000]`);
+    if ((f.compress.releaseMs ?? 120) <= 0 || (f.compress.releaseMs ?? 120) > 10000) throw new Error(`${where}.compress.releaseMs must be in (0, 10000]`);
+    if (f.compress.makeupDb !== undefined && (f.compress.makeupDb < -24 || f.compress.makeupDb > 48)) throw new Error(`${where}.compress.makeupDb must be between -24 and 48`);
   }
+  if (f.monoBelow !== undefined && f.monoBelow < 0) throw new Error(`${where}.monoBelow must be >= 0`);
   if (f.width !== undefined && (f.width < 0 || f.width > 2)) throw new Error(`${where}.width must be 0..2`);
   return f;
 }
+
+const MAX_MIX_ORBITS = 64;
+const MAX_MIX_ORBIT_INDEX = 255;
 
 export function parseMixConfig(raw: unknown, source = "mix config"): MixConfig {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error(`${source}: expected a JSON object with "orbits" and/or "master"`);
@@ -91,10 +104,14 @@ export function parseMixConfig(raw: unknown, source = "mix config"): MixConfig {
   const orbits: Record<string, FxSettings> = {};
   if (r.orbits !== undefined) {
     if (typeof r.orbits !== "object" || r.orbits === null || Array.isArray(r.orbits)) throw new Error(`${source}.orbits: expected an object keyed by orbit number`);
-    for (const [k, v] of Object.entries(r.orbits)) {
+    const entries = Object.entries(r.orbits);
+    if (entries.length > MAX_MIX_ORBITS) throw new Error(`${source}.orbits exceeds maximum of ${MAX_MIX_ORBITS} orbits`);
+    for (const [k, v] of entries) {
       if (!/^\d+$/.test(k)) throw new Error(`${source}.orbits: keys are orbit numbers, got "${k}"`);
       const orbit = Number(k);
-      if (!Number.isSafeInteger(orbit)) throw new Error(`${source}.orbits: key "${k}" is not a safe orbit number`);
+      if (!Number.isSafeInteger(orbit) || orbit < 0 || orbit > MAX_MIX_ORBIT_INDEX) {
+        throw new Error(`${source}.orbits: key "${k}" must be an integer between 0 and ${MAX_MIX_ORBIT_INDEX}`);
+      }
       const normalizedKey = String(orbit);
       if (Object.prototype.hasOwnProperty.call(orbits, normalizedKey)) throw new Error(`${source}.orbits: duplicate orbit number "${normalizedKey}"`);
       orbits[normalizedKey] = validateFx(`${source}.orbits.${k}`, v);

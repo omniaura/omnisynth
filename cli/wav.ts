@@ -6,6 +6,11 @@
 
 export type BitDepth = 16 | 24 | 32;
 
+export const MIN_WAV_SAMPLE_RATE = 1000;
+export const MAX_WAV_SAMPLE_RATE = 768000;
+export const MAX_WAV_CHANNELS = 64;
+export const MAX_WAV_DECODED_BYTES = 1.5 * 1024 ** 3;
+
 export interface DecodedWav {
   sampleRate: number;
   bitDepth: number;
@@ -15,9 +20,10 @@ export interface DecodedWav {
 
 export function encodeWav(channels: Float32Array[], sampleRate: number, bitDepth: BitDepth = 16): Uint8Array {
   if (!channels.length) throw new Error("encodeWav: no channels");
+  if (channels.length > MAX_WAV_CHANNELS) throw new Error(`encodeWav: too many channels (${channels.length} > ${MAX_WAV_CHANNELS})`);
   const frames = channels[0].length;
   for (const c of channels) if (c.length !== frames) throw new Error("encodeWav: channels differ in length");
-  if (!Number.isInteger(sampleRate) || sampleRate < 1) throw new Error(`encodeWav: bad sample rate ${sampleRate}`);
+  if (!Number.isInteger(sampleRate) || sampleRate < MIN_WAV_SAMPLE_RATE || sampleRate > MAX_WAV_SAMPLE_RATE) throw new Error(`encodeWav: bad sample rate ${sampleRate}`);
   const float = bitDepth === 32;
   const bytesPerSample = bitDepth / 8;
   const blockAlign = bytesPerSample * channels.length;
@@ -61,7 +67,7 @@ export function encodeWav(channels: Float32Array[], sampleRate: number, bitDepth
   return out;
 }
 
-export function decodeWav(bytes: Uint8Array): DecodedWav {
+export function decodeWav(bytes: Uint8Array, maxDecodedBytes = MAX_WAV_DECODED_BYTES): DecodedWav {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const tag = (offset: number) => String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
   // RF64 (ffmpeg -rf64 auto for > 4 GiB) has the same layout with 0xFFFFFFFF chunk sizes.
@@ -95,6 +101,10 @@ export function decodeWav(bytes: Uint8Array): DecodedWav {
     offset = body + size + (size % 2);
   }
   if (!data || !channelCount || !sampleRate) throw new Error("WAV is missing fmt or data chunk");
+  if (channelCount > MAX_WAV_CHANNELS) throw new Error(`WAV has unsupported channel count ${channelCount} (maximum ${MAX_WAV_CHANNELS})`);
+  if (sampleRate < MIN_WAV_SAMPLE_RATE || sampleRate > MAX_WAV_SAMPLE_RATE) {
+    throw new Error(`WAV has unsupported sample rate ${sampleRate} Hz (supported ${MIN_WAV_SAMPLE_RATE}..${MAX_WAV_SAMPLE_RATE} Hz)`);
+  }
   const float = format === 3;
   if (format !== 1 && format !== 3) throw new Error(`unsupported WAV format ${format}; use PCM or IEEE float`);
   const bytesPerSample = bitDepth / 8;
@@ -102,6 +112,10 @@ export function decodeWav(bytes: Uint8Array): DecodedWav {
   const frameSize = bytesPerSample * channelCount;
   if (data.length % frameSize !== 0) throw new Error("WAV data chunk ends mid-frame");
   const frames = data.length / frameSize;
+  const decodedLimit = Number.isFinite(maxDecodedBytes) && maxDecodedBytes > 0 ? maxDecodedBytes : MAX_WAV_DECODED_BYTES;
+  if (frames * channelCount * 4 > decodedLimit) {
+    throw new Error(`WAV decodes to ${frames * channelCount * 4} bytes of float audio, exceeding maximum ${decodedLimit}`);
+  }
   const channels = Array.from({ length: channelCount }, () => new Float32Array(frames));
   let p = data.start;
   for (let i = 0; i < frames; i++) {

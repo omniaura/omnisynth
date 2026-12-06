@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { validateServiceBaseUrl } from "./http.ts";
@@ -20,30 +20,38 @@ export function heydittoConfigDir(): string {
 
 export function readHeydittoCliConfig(): HeydittoCliConfig | undefined {
   const file = join(heydittoConfigDir(), "config.json");
+  let fd: number | undefined;
   try {
-    const pre = statSync(file);
-    if (!pre.isFile() || pre.size > MAX_CLI_CONFIG_BYTES) return undefined;
-    const flags = constants.O_RDONLY | (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
-    const fd = openSync(file, flags);
-    try {
-      const st = fstatSync(fd);
-      if (!st.isFile() || st.size > MAX_CLI_CONFIG_BYTES) return undefined;
-      const buf = Buffer.alloc(MAX_CLI_CONFIG_BYTES + 1);
-      let total = 0;
-      while (total < buf.length) {
-        const n = readSync(fd, buf, total, buf.length - total, null);
-        if (n <= 0) break;
-        total += n;
-      }
-      if (total > MAX_CLI_CONFIG_BYTES) return undefined;
-      const parsed: unknown = JSON.parse(buf.subarray(0, total).toString("utf-8"));
-      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-      return parsed as HeydittoCliConfig;
-    } finally {
-      closeSync(fd);
+    const pre = lstatSync(file);
+    if (pre.isSymbolicLink() || !pre.isFile() || pre.size > MAX_CLI_CONFIG_BYTES) return undefined;
+    const flags =
+      constants.O_RDONLY |
+      (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0) |
+      (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
+    fd = openSync(file, flags);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_CLI_CONFIG_BYTES) return undefined;
+    const buf = Buffer.alloc(MAX_CLI_CONFIG_BYTES + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const n = readSync(fd, buf, total, buf.length - total, null);
+      if (n <= 0) break;
+      total += n;
     }
+    if (total > MAX_CLI_CONFIG_BYTES) return undefined;
+    const parsed: unknown = JSON.parse(buf.subarray(0, total).toString("utf-8"));
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    return parsed as HeydittoCliConfig;
   } catch {
     return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore cleanup errors */
+      }
+    }
   }
 }
 

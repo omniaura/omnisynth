@@ -142,6 +142,16 @@ export function validateDeviceVerificationUrl(raw: unknown, apiBase: string): st
   throw new Error("device login verification URL must use https://");
 }
 
+/** Validate an optional Ditto external link (e.g. router `top_up_url`) against the same host allowlist; returns undefined if absent or untrusted. */
+export function validateDittoExternalUrl(raw: unknown, apiBase: string): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  try {
+    return validateDeviceVerificationUrl(raw, apiBase);
+  } catch {
+    return undefined;
+  }
+}
+
 /** Clamp device-login polling timeout (30..1800 s) and interval (2..30 s) from API responses. */
 export function clampDeviceLoginTiming(expiresIn: unknown, interval: unknown): { expiresInSec: number; intervalMs: number } {
   const rawExp = typeof expiresIn === "number" && Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 600;
@@ -619,23 +629,28 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
       return false;
     }
   }
-  if (u.protocol === "data:" || u.protocol === "blob:") return false;
-
   const appOpts = { appIndexUrl: ctx.appIndexUrl, devUrl: ctx.devUrl };
   const upperMethod = ctx.method.toUpperCase();
 
+  // Enforce mainFrame and subFrame navigation policies BEFORE data:/blob: subresource rules
+  // so no frame (especially the zero-network /hydra/ sandbox) can navigate to data:text/html
+  // or cross into /strudel/ to escape its HTTP CSP.
   if (ctx.resourceType === "mainFrame") {
     return !isTrustedAppUrl(ctx.url, appOpts);
   }
 
   const isFromMain = Boolean(ctx.frameUrl && isTrustedAppUrl(ctx.frameUrl, appOpts));
   const isFromHydra = Boolean(ctx.bridgeOrigin && ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/hydra/`));
+  const isFromStrudel = Boolean(ctx.bridgeOrigin && ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/strudel/`));
 
   if (ctx.resourceType === "subFrame") {
+    if (isFromHydra || isFromStrudel) return true;
     const parentIsMain = isFromMain || Boolean(ctx.parentFrameUrl && isTrustedAppUrl(ctx.parentFrameUrl, appOpts));
     if (!parentIsMain || upperMethod !== "GET" || !ctx.bridgeOrigin || u.origin !== ctx.bridgeOrigin) return true;
     return !(u.pathname.startsWith("/strudel/") || u.pathname.startsWith("/hydra/"));
   }
+
+  if (u.protocol === "data:" || u.protocol === "blob:") return false;
 
   if (isFromMain) {
     if (u.protocol === "file:") return false;
@@ -651,6 +666,38 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
     return !(ctx.bridgeOrigin && u.origin === ctx.bridgeOrigin && u.pathname.startsWith("/hydra/"));
   }
 
-  // Strudel iframe, AudioWorklets, and any unattributed Web Worker (frame === null).
+  // Strudel iframe, AudioWorklets, and unattributed Web Workers (frame === null / blob: worker).
+  // Fail closed on unexpected non-empty frame URLs (e.g., data:, about:blank, or third-party origins).
+  if (!isFromStrudel && ctx.frameUrl && !ctx.frameUrl.startsWith("blob:")) return true;
   return isBlockedStrudelFrameRequest(ctx.url, ctx.method, ctx.bridgeOrigin ?? "");
+}
+
+export interface DesktopFrameNavigationContext {
+  url: string;
+  isMainFrame: boolean;
+  frameUrl?: string;
+  parentFrameUrl?: string;
+  bridgeOrigin?: string;
+  appIndexUrl: string;
+  devUrl?: string;
+}
+
+/**
+ * Policy for Electron's `will-frame-navigate` event on the desktop window.
+ * Allows main-frame navigation only to trusted app URLs, and subframe navigation
+ * only for initial loads of /strudel/* or /hydra/* directly owned by the main frame.
+ */
+export function isAllowedDesktopFrameNavigation(ctx: DesktopFrameNavigationContext): boolean {
+  const appOpts = { appIndexUrl: ctx.appIndexUrl, devUrl: ctx.devUrl };
+  if (ctx.isMainFrame) return isTrustedAppUrl(ctx.url, appOpts);
+  const u = URL.parse(ctx.url);
+  if (!u || u.username || u.password) return false;
+  // Never let an already-loaded /hydra/ or /strudel/ iframe navigate itself to another URL.
+  if (ctx.bridgeOrigin && (ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/hydra/`) || ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/strudel/`))) {
+    return false;
+  }
+  const isFromMain = Boolean(ctx.frameUrl && isTrustedAppUrl(ctx.frameUrl, appOpts));
+  const parentIsMain = isFromMain || Boolean(ctx.parentFrameUrl && isTrustedAppUrl(ctx.parentFrameUrl, appOpts));
+  if (!parentIsMain || !ctx.bridgeOrigin || u.origin !== ctx.bridgeOrigin) return false;
+  return u.pathname.startsWith("/strudel/") || u.pathname.startsWith("/hydra/");
 }

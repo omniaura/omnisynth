@@ -54,10 +54,20 @@ interface Rendered {
 const _Number = Number;
 const _isInteger = Number.isInteger;
 const _isFinite = Number.isFinite;
+const _ArrayIsArray = Array.isArray;
 const _arraySort = Array.prototype.sort;
 const _ObjectHasOwn = Object.hasOwn;
 const _ObjectFreeze = Object.freeze;
 const _ObjectDefineProperty = Object.defineProperty;
+const _WeakRef = globalThis.WeakRef;
+const _MathImul = Math.imul;
+const _MathMax = Math.max;
+const _MathMin = Math.min;
+const _MathCeil = Math.ceil;
+const _MathFloor = Math.floor;
+const _MathTrunc = Math.trunc;
+const _btoa = globalThis.btoa.bind(globalThis);
+const _fromCharCode = String.fromCharCode;
 const _reseed = window.__omnisynthReseed;
 
 const MAX_PAGE_RENDER_SECONDS = 3600;
@@ -187,8 +197,8 @@ function init(): Promise<void> {
         return core.arrange(...sections);
       },
       setMaxPolyphony: (n: unknown) => {
-        const v = Math.floor(unpure(n));
-        userPolyphony = _isFinite(v) && v > 0 ? v : undefined;
+        const v = _MathFloor(unpure(n));
+        userPolyphony = _isFinite(v) && v > 0 ? _MathMin(1024, v) : undefined;
         return core.silence;
       },
       samples: (...args: unknown[]) => {
@@ -298,11 +308,61 @@ function soundName(value: Record<string, unknown>): string | null {
   return name.toLowerCase();
 }
 
-function onsetHaps(pattern: StrudelPattern, begin: number, end: number, cpsValue: number): Hap[] {
-  return pattern
-    .queryArc(begin, end, { _cps: cpsValue })
-    .filter((hap) => hap.hasOnset())
-    .sort((a, b) => a.whole!.begin.valueOf() - b.whole!.begin.valueOf());
+const PROBE_SLICE_CYCLES = 1 / 32;
+
+class EventCapError extends Error {
+  constructor(maxHaps: number) {
+    super(`pattern produced more than ${maxHaps} events`);
+    this.name = "EventCapError";
+  }
+}
+
+function positiveIndex(n: number, length: number): number {
+  if (length <= 0) return 0;
+  const i = _isFinite(n) ? _MathTrunc(n) : 0;
+  return ((i % length) + length) % length;
+}
+
+/**
+ * Query onset haps across [begin, end) one cycle at a time with a 1/32-cycle
+ * density pre-probe per cycle so runaway fast() patterns fail fast before
+ * materializing millions of Haps in Chromium.
+ */
+function onsetHapsBounded(pattern: StrudelPattern, begin: number, end: number, cpsValue: number, maxHaps: number): Hap[] {
+  const out: Hap[] = [];
+  const perSliceProbeCap = _MathMax(4096, _MathCeil(maxHaps / 16));
+  for (let c = begin; c < end; ) {
+    const next = _MathMin(end, c + 1);
+    if (next - c > PROBE_SLICE_CYCLES) {
+      const probe = pattern.queryArc(c, c + PROBE_SLICE_CYCLES, { _cps: cpsValue });
+      if (!_ArrayIsArray(probe) || probe.length > perSliceProbeCap) {
+        throw new EventCapError(maxHaps);
+      }
+      let probeOnsets = 0;
+      for (let i = 0; i < probe.length; i++) {
+        const hap = probe[i];
+        if (hap && typeof hap.hasOnset === "function" && hap.hasOnset()) {
+          probeOnsets++;
+          if (out.length + probeOnsets > maxHaps) throw new EventCapError(maxHaps);
+        }
+      }
+    }
+    const raw = pattern.queryArc(c, next, { _cps: cpsValue });
+    if (!_ArrayIsArray(raw)) throw new Error("pattern.queryArc did not return an array");
+    for (let i = 0; i < raw.length; i++) {
+      const hap = raw[i];
+      if (hap && typeof hap.hasOnset === "function" && hap.hasOnset()) {
+        out.push(hap);
+        if (out.length > maxHaps) throw new EventCapError(maxHaps);
+      }
+    }
+    c = next;
+  }
+  return _arraySort.call(out, (a, b) => a.whole!.begin.valueOf() - b.whole!.begin.valueOf());
+}
+
+function onsetHaps(pattern: StrudelPattern, begin: number, end: number, cpsValue: number, maxHaps = MAX_PAGE_CHECK_HAPS): Hap[] {
+  return onsetHapsBounded(pattern, begin, end, cpsValue, maxHaps);
 }
 
 async function check(opts: { code: string; cps?: number; cycles?: number; banks?: string[]; seed?: number; chords?: string[] }) {
@@ -325,7 +385,7 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
   let truncatedByEventCap = false;
   try {
     for (let c = 0; c < cycles; c++) {
-      const haps = onsetHaps(pattern, c, c + 1, tempo);
+      const haps = onsetHaps(pattern, c, c + 1, tempo, MAX_PAGE_CHECK_HAPS - totalHaps);
       if (totalHaps + haps.length > MAX_PAGE_CHECK_HAPS) {
         queryError = `pattern produced more than ${MAX_PAGE_CHECK_HAPS} events across ${cycles} cycles`;
         truncatedByEventCap = true;
@@ -374,7 +434,12 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
       }
     }
   } catch (err) {
-    queryError = err instanceof Error ? err.message : String(err);
+    if (err instanceof EventCapError) {
+      queryError = `pattern produced more than ${MAX_PAGE_CHECK_HAPS} events across ${cycles} cycles`;
+      truncatedByEventCap = true;
+    } else {
+      queryError = err instanceof Error ? err.message : String(err);
+    }
   }
   const errors = [...(queryError ? [queryError] : []), ...[...unknown].map((n) => `sound "${n}" is not loaded (check spelling, bank, or add samples(...) / --samples)`), ...valueErrors];
   const silentCycles = eventsPerCycle.filter((n) => n === 0).length;
@@ -410,7 +475,7 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
     const ac = new OfflineAudioContext(1, 128, 44100);
     for (const { name, note, n } of fontChecks.values()) {
       const fonts = lookupKnown(known, name)?.data?.fonts ?? [];
-      const font = fonts[n % Math.max(1, fonts.length)];
+      const font = fonts[positiveIndex(n, fonts.length)];
       if (!font || note === undefined) continue;
       try {
         await soundfonts.getFontBufferSource(font, { note }, ac);
@@ -631,8 +696,8 @@ async function playVoice(value: Record<string, unknown>, onset: number, duration
     const fonts = lookupKnown(webaudio.soundMap.get() as Record<string, { data?: { fonts?: string[] } }>, name)?.data?.fonts;
     if (!/no soundfont buffer/.test(message) || !fonts?.length) throw error;
     const first = _Number(value.n ?? 0) || 0;
-    for (let k = 1; k < Math.min(fonts.length, 6); k++) {
-      const n = (first + k) % fonts.length;
+    for (let k = 1; k < _MathMin(fonts.length, 6); k++) {
+      const n = positiveIndex(first + k, fonts.length);
       try {
         await webaudio.superdough({ ...value, n }, onset, duration, tempo, cycle);
         const key = `${name}:${String(value.note ?? value.freq)}`;
@@ -717,7 +782,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   let next = 0;
   let stolen = 0;
   let skipped = 0;
-  const NativeWeakRef = globalThis.WeakRef;
+  const NativeWeakRef = _WeakRef;
   const schedule = async (until: number) => {
     while (next < voices.length && voices[next].onset < until) {
       const { index, hap, onset } = voices[next++];
@@ -731,7 +796,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
       }
       // Each voice draws from its own random stream (seed, voice index), so voices that use
       // randomness (noise, crackle) do not depend on how async work interleaves.
-      _reseed?.(Math.imul(o.seed + 1, 0x9e3779b1) ^ Math.imul(index, 0x85ebca6b));
+      _reseed?.(_MathImul(o.seed + 1, 0x9e3779b1) ^ _MathImul(index, 0x85ebca6b));
       if (o.maxPolyphony) {
         for (let i = active.length - 1; i >= 0; i--) if (active[i].end <= onset) active.splice(i, 1);
         while (active.length >= o.maxPolyphony) {
@@ -871,7 +936,12 @@ async function renderStrudel(opts: {
   // Pre-roll so notes and effect tails that began before the range are heard in it.
   const preroll = Math.min(start, 4);
   const from = start - preroll;
-  const haps = onsetHaps(pattern, 0, endCycle, tempo);
+  let haps: Hap[];
+  try {
+    haps = onsetHapsBounded(pattern, 0, endCycle, tempo, MAX_PAGE_HAPS);
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err), logs: [...logs] };
+  }
   if (haps.length > MAX_PAGE_HAPS) {
     return { ok: false, error: `pattern produced ${haps.length} events, exceeding limit of ${MAX_PAGE_HAPS}`, logs: [...logs] };
   }
@@ -983,8 +1053,8 @@ function chunk(id: string, channel: number, start: number, length: number): stri
   const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   let binary = "";
   const step = 0x8000;
-  for (let i = 0; i < bytes.length; i += step) binary += String.fromCharCode(...bytes.subarray(i, i + step));
-  return btoa(binary);
+  for (let i = 0; i < bytes.length; i += step) binary += _fromCharCode(...bytes.subarray(i, i + step));
+  return _btoa(binary);
 }
 
 function release(id: string): void {

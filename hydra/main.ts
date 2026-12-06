@@ -12,10 +12,28 @@
 import Hydra from "hydra-synth";
 
 const CHANNEL = "omnisynth-hydra";
+// Capture primordials before untrusted Hydra sketches execute in this frame.
+const _ObjectHasOwn = Object.hasOwn;
+const _isSafeInteger = Number.isSafeInteger;
+const _isFinite = Number.isFinite;
+const _isArray = Array.isArray;
+const _MathMax = Math.max;
+const _MathMin = Math.min;
+const _Function = Function;
 // Only the app may drive this frame: its file:// window in production or the
 // Vite dev server. The asset server's CSP frame-ancestors allows the same set.
-const TRUSTED_PARENTS = new Set(["file://", "null", "http://localhost:1420", "http://127.0.0.1:1420"]);
-let replyOrigin = "*";
+const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420"]);
+const TRUSTED_PARENTS = new Set(["file://", "null", ...DEV_PARENTS]);
+function initialReplyOrigin(): string {
+  try {
+    const refOrigin = document.referrer ? new URL(document.referrer).origin : "";
+    if (DEV_PARENTS.has(refOrigin)) return refOrigin;
+  } catch {
+    /* ignore malformed referrer */
+  }
+  return "*";
+}
+let replyOrigin = initialReplyOrigin();
 const post = (value: Record<string, unknown>) => parent.postMessage({ channel: CHANNEL, ...value }, replyOrigin);
 
 interface HydraSynth {
@@ -68,11 +86,11 @@ const live: Record<string, () => unknown> = {
   level: () => () => audio.level,
 };
 const scope = new Proxy(Object.create(null) as Record<string, unknown>, {
-  has: (_t, key) => typeof key === "string" && (Object.hasOwn(live, key) || Object.hasOwn(synth, key)) && !(key in globalThis),
+  has: (_t, key) => typeof key === "string" && (_ObjectHasOwn(live, key) || _ObjectHasOwn(synth, key)) && !(key in globalThis),
   get: (_t, key) => {
     if (typeof key !== "string") return undefined;
-    if (Object.hasOwn(live, key)) return live[key]();
-    if (!Object.hasOwn(synth, key)) return undefined;
+    if (_ObjectHasOwn(live, key)) return live[key]();
+    if (!_ObjectHasOwn(synth, key)) return undefined;
     const v = synth[key];
     return typeof v === "function" ? (v as (...args: unknown[]) => unknown).bind(synth) : v;
   },
@@ -86,21 +104,30 @@ function evaluate(code: string): void {
     /* nothing rendering yet */
   }
   if (!code.trim()) return;
-  new Function("scope", `with (scope) {\n${code}\n}`)(scope);
+  new _Function("scope", `with (scope) {\n${code}\n}`)(scope);
 }
 
 window.addEventListener("message", (event) => {
   if (event.source !== parent || !TRUSTED_PARENTS.has(event.origin) || event.data?.channel !== CHANNEL) return;
-  if (event.origin === "http://localhost:1420" || event.origin === "http://127.0.0.1:1420") replyOrigin = event.origin;
+  if (DEV_PARENTS.has(event.origin)) replyOrigin = event.origin;
   const data = event.data as { type?: string; id?: unknown; code?: unknown; fft?: unknown; level?: unknown };
   if (data.type === "audio") {
-    if (Array.isArray(data.fft) && data.fft.length === 4 && data.fft.every((v) => typeof v === "number" && Number.isFinite(v))) {
-      data.fft.forEach((v, i) => (audio.fft[i] = Math.max(0, Math.min(1, v as number))));
+    if (_isArray(data.fft) && data.fft.length === 4) {
+      let valid = true;
+      for (let i = 0; i < 4; i++) {
+        if (typeof data.fft[i] !== "number" || !_isFinite(data.fft[i])) {
+          valid = false;
+          break;
+        }
+      }
+      if (valid) {
+        for (let i = 0; i < 4; i++) audio.fft[i] = _MathMax(0, _MathMin(1, data.fft[i] as number));
+      }
     }
-    if (typeof data.level === "number" && Number.isFinite(data.level)) audio.level = Math.max(0, Math.min(1, data.level));
+    if (typeof data.level === "number" && _isFinite(data.level)) audio.level = _MathMax(0, _MathMin(1, data.level));
     return;
   }
-  if (data.type === "code" && Number.isSafeInteger(data.id)) {
+  if (data.type === "code" && _isSafeInteger(data.id)) {
     if (typeof data.code !== "string" || data.code.length > 32000) {
       post({ type: "result", id: data.id, ok: false, error: "Use up to 32,000 characters of Hydra code." });
       return;

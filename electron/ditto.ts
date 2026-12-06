@@ -1,5 +1,5 @@
 import type { CreditSnapshot, DittoDeviceCode, DittoEndpoint, DittoStatus } from "../shared/ipc";
-import { clampDeviceLoginTiming, selectPrivateOmnisynthEndpoint, validateCustomBaseUrl, validateDeviceVerificationUrl } from "./ipc-guard";
+import { clampDeviceLoginTiming, selectPrivateOmnisynthEndpoint, validateCustomBaseUrl, validateDeviceVerificationUrl, validateDittoExternalUrl } from "./ipc-guard";
 import { which } from "./providers";
 import { deleteSecret, getSecret, setSecret } from "./secrets";
 import { detectDittoDesktop } from "./ditto-desktop";
@@ -147,7 +147,7 @@ export async function creditSnapshot(key: string): Promise<CreditSnapshot> {
     usage: num(d.usage) ?? undefined,
     reserved: num(d.reserved) ?? undefined,
     limitRemaining: num(d.limit_remaining),
-    topUpUrl: d.top_up_url as string | undefined,
+    topUpUrl: validateDittoExternalUrl(d.top_up_url, dittoRouterBase()),
     asOf: d.as_of as string | undefined,
   };
 }

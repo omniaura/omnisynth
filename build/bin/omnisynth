@@ -5,7 +5,13 @@
 # download needed. Symlink it anywhere on PATH (the app menu does this).
 set -e
 self="$0"
+depth=0
 while [ -L "$self" ]; do
+  depth=$((depth + 1))
+  if [ "$depth" -gt 40 ]; then
+    echo "omnisynth: too many levels of symbolic links while resolving $0" >&2
+    exit 1
+  fi
   link="$(readlink "$self")"
   case "$link" in
     /*) self="$link" ;;
@@ -19,6 +25,6 @@ if [ ! -x "$app_binary" ]; then
   exit 1
 fi
 export OMNISYNTH_INSTALL="${OMNISYNTH_INSTALL:-app}"
-# Never let an inherited ELECTRON_RUN_AS_NODE turn the app into plain Node here.
-unset ELECTRON_RUN_AS_NODE
+# Never let inherited Node/Electron env flags divert or inject code into the bundled app binary.
+unset ELECTRON_RUN_AS_NODE NODE_OPTIONS
 exec "$app_binary" --omnisynth-cli "$@"

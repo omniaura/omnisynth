@@ -1,5 +1,5 @@
 import { errorMessage } from "../shared/errors";
-import { readBoundedResponseJson, readBoundedResponseText } from "../shared/http";
+import { readBoundedResponseText } from "../shared/http";
 import type { ChatRequest, ChatResponse, ModelInfo, ProviderId } from "../shared/ipc";
 import { redactSecrets } from "../shared/redact";
 import { resolveProvider } from "./providers";
@@ -11,6 +11,9 @@ import { resolveProvider } from "./providers";
  */
 
 const MAX_INFLIGHT_CHATS = 64;
+const MAX_CHAT_MESSAGES = 512;
+const MAX_CHAT_TOOLS = 256;
+const MAX_MODELS_LIST = 4096;
 const MAX_CHAT_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_MODELS_RESPONSE_BYTES = 8 * 1024 * 1024;
 
@@ -43,8 +46,22 @@ async function post(provider: Awaited<ReturnType<typeof resolveProvider>>, body:
 }
 
 export async function chat(req: ChatRequest): Promise<ChatResponse> {
-  if (typeof req.model !== "string" || !req.model.trim()) throw new Error("inference model is required");
-  if (!Array.isArray(req.messages)) throw new Error("inference messages must be an array");
+  if (typeof req.model !== "string" || !req.model.trim() || req.model.length > 256) throw new Error("inference model is required");
+  if (!Array.isArray(req.messages) || req.messages.length > MAX_CHAT_MESSAGES) {
+    throw new Error(`inference messages must be an array of at most ${MAX_CHAT_MESSAGES} messages`);
+  }
+  if (req.requestId !== undefined && (typeof req.requestId !== "string" || req.requestId.length > 256)) {
+    throw new Error("inference requestId must be a string up to 256 characters");
+  }
+  if (req.tools !== undefined && (!Array.isArray(req.tools) || req.tools.length > MAX_CHAT_TOOLS)) {
+    throw new Error(`inference tools must be an array of at most ${MAX_CHAT_TOOLS} entries`);
+  }
+  if (req.temperature !== undefined && (typeof req.temperature !== "number" || !Number.isFinite(req.temperature) || req.temperature < 0 || req.temperature > 2)) {
+    throw new Error("inference temperature must be a finite number between 0 and 2");
+  }
+  if (req.max_tokens !== undefined && (typeof req.max_tokens !== "number" || !Number.isInteger(req.max_tokens) || req.max_tokens < 1 || req.max_tokens > 1_000_000)) {
+    throw new Error("inference max_tokens must be a positive integer");
+  }
   const controller = new AbortController();
   if (req.requestId) {
     const existing = inflight.get(req.requestId);
@@ -126,6 +143,29 @@ export async function listModels(providerId: ProviderId): Promise<ModelInfo[]> {
     throw new Error(`${providerId} /models failed: ${redactSecrets(errorMessage(err), provider.apiKey)}`);
   }
   if (!res.ok) throw new Error(`${providerId} /models: HTTP ${res.status}`);
-  const data = await readBoundedResponseJson<{ data?: Array<{ id: string; name?: string; architecture?: { input_modalities?: string[] } }> }>(res, MAX_MODELS_RESPONSE_BYTES);
-  return (data.data ?? []).map((m) => ({ id: m.id, name: m.name, inputModalities: m.architecture?.input_modalities }));
+  const text = await readBoundedResponseText(res, MAX_MODELS_RESPONSE_BYTES);
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(`${providerId} /models returned invalid JSON (HTTP ${res.status}): ${redactSecrets(text, provider.apiKey).slice(0, 200)}`);
+  }
+  const rawList = data && typeof data === "object" && !Array.isArray(data) ? (data as { data?: unknown }).data : undefined;
+  if (!Array.isArray(rawList)) return [];
+  const models: ModelInfo[] = [];
+  for (const item of rawList) {
+    if (models.length >= MAX_MODELS_LIST) break;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as { id?: unknown; name?: unknown; architecture?: { input_modalities?: unknown } };
+    if (typeof rec.id !== "string" || !rec.id.trim()) continue;
+    const mods = Array.isArray(rec.architecture?.input_modalities)
+      ? rec.architecture!.input_modalities.filter((x): x is string => typeof x === "string")
+      : undefined;
+    models.push({
+      id: rec.id,
+      name: typeof rec.name === "string" ? rec.name : undefined,
+      inputModalities: mods,
+    });
+  }
+  return models;
 }

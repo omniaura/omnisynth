@@ -163,6 +163,8 @@ export async function orchestrate(opts: {
 
     if (calls.length === 0) {
       if (droppedMalformed > 0) {
+        const text = typeof msg.content === "string" ? msg.content : (msg.content ?? []).map((c) => (c.type === "text" ? c.text : "")).join("");
+        if (text.trim()) onEvent({ type: "assistant", text });
         const notice = `Your previous response contained ${droppedMalformed} malformed tool call(s) missing an id or function name. Retry with valid tool calls.`;
         onEvent({ type: "tool_result", text: `Error: ${notice}`, tool: "orchestrate", ok: false });
         noToolTurns++;

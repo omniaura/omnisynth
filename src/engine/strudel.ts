@@ -43,7 +43,7 @@ function update(value: Record<string, unknown>): void {
     ...previous,
     playing: typeof value.playing === "boolean" ? value.playing : previous.playing,
     error: value.error === null ? null : typeof value.error === "string" ? value.error.slice(0, 2000) : previous.error,
-    events: typeof value.events === "number" && Number.isInteger(value.events) && value.events >= 0 && value.events <= 1_000_000 ? value.events : previous.events,
+    events: typeof value.events === "number" && Number.isInteger(value.events) && value.events >= 0 ? value.events : previous.events,
     audioContext: typeof value.audioContext === "string" && ALLOWED_AUDIO_CONTEXT_STATES.has(value.audioContext) ? value.audioContext : previous.audioContext,
     rms: typeof value.rms === "number" && Number.isFinite(value.rms) ? Math.max(0, Math.min(1, value.rms)) : previous.rms,
     bands: Array.isArray(value.bands) && value.bands.length === 4 && value.bands.every((v) => typeof v === "number" && Number.isFinite(v))

@@ -137,7 +137,7 @@ export function serve(headScript?: string, opts: { allowHttpOrigins?: string[] }
  * every AudioWorklet module (each OfflineAudioContext gets a fresh worklet
  * scope, so worklet randomness restarts from the seed per render).
  */
-const PRNG = (seed: number) => `(()=>{let s=${seed >>> 0}||0x9e3779b9;const r=()=>{s=(s+0x6D2B79F5)|0;let t=Math.imul(s^(s>>>15),1|s);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296;};Math.random=r;globalThis.__omnisynthReseed=(n)=>{s=(n>>>0)||0x9e3779b9;};})();`;
+const PRNG = (seed: number) => `(()=>{let s=${seed >>> 0}||0x9e3779b9;const r=()=>{s=(s+0x6D2B79F5)|0;let t=Math.imul(s^(s>>>15),1|s);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296;};Math.random=r;if(!Object.prototype.hasOwnProperty.call(globalThis,"__omnisynthReseed")){Object.defineProperty(globalThis,"__omnisynthReseed",{value:(n)=>{s=(n>>>0)||0x9e3779b9;},writable:false,configurable:false,enumerable:false});}})();`;
 
 export function initScript(seed: number): string {
   return `${PRNG(seed)}
@@ -146,17 +146,22 @@ export function initScript(seed: number): string {
   if (!proto || proto.__omnisynthPatched) return;
   const add = proto.addModule;
   proto.addModule = async function (url, options) {
+    let patched = null;
     try {
-      const source = await (await fetch(url)).text();
+      const res = await fetch(url);
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const source = await res.text();
       const prelude = ${JSON.stringify(PRNG(seed))};
       const blob = new Blob([prelude + "\\n" + source], { type: "text/javascript" });
-      const patched = URL.createObjectURL(blob);
+      patched = URL.createObjectURL(blob);
       return await add.call(this, patched, options);
     } catch (error) {
       return add.call(this, url, options);
+    } finally {
+      if (patched) URL.revokeObjectURL(patched);
     }
   };
-  proto.__omnisynthPatched = true;
+  Object.defineProperty(proto, "__omnisynthPatched", { value: true, writable: false, configurable: false, enumerable: false });
 })();`;
 }
 

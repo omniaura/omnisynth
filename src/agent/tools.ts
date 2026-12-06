@@ -311,6 +311,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
 }
 
 function argNum(args: Record<string, unknown>, k: string): number | undefined {
+  if (!Object.hasOwn(args, k)) return undefined;
   const v = args[k];
   if (typeof v === "number") return Number.isFinite(v) ? v : undefined;
   if (typeof v === "string" && v.trim() !== "") {
@@ -501,15 +502,17 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     }
     case "automate_param": {
       const id = String(args.id ?? `auto-${String(args.path).replace(/\W+/g, "-")}`);
+      const bars = Math.max(1, Math.min(256, Math.floor(argNum(args, "bars") ?? 4)));
+      const curve = args.curve === "exponential" ? "exponential" : "linear";
       engine.addAutomation({
         id,
         target: String(args.path),
         from: argNum(args, "from") ?? 0,
         to: argNum(args, "to") ?? 0,
-        bars: Math.max(1, argNum(args, "bars") ?? 4),
-        curve: (args.curve as "linear" | "exponential") ?? "linear",
+        bars,
+        curve,
       });
-      return `Automation "${id}": ${args.path} ${args.from} → ${args.to} over ${args.bars} bars starting next bar.`;
+      return `Automation "${id}": ${args.path} ${args.from} → ${args.to} over ${bars} bars starting next bar.`;
     }
 
     case "add_modulation": {
@@ -552,6 +555,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     case "set_arrangement": {
       const raw = typeof args.sections === "string" ? (JSON.parse(args.sections) as unknown) : args.sections;
       if (!Array.isArray(raw)) return "Error: sections must be a JSON array";
+      if (raw.length > 512) return "Error: arrangement exceeds maximum of 512 entries";
       engine.setArrangement(raw.map(String));
       return `Arrangement: ${engine.arrangement.join(" → ")}.`;
     }
@@ -592,7 +596,8 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       return args.track_id ? `Evolution cleared on ${args.track_id}.` : "Evolution cleared on all tracks.";
 
     case "set_visuals":
-      ctx.setVisuals(String(args.code));
+      if (typeof args.code !== "string") return "Error: visuals code must be a string";
+      ctx.setVisuals(args.code);
       return `Visuals updated${args.note ? `: ${args.note}` : ""}.`;
     case "set_view":
       const view = args.view === "visualizer" ? "visualizer" : "studio";
@@ -606,13 +611,15 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       await strudel.stop();
       return "Stopped.";
     case "save_song":
-      return `Saved as ${ctx.saveSong(String(args.name))}.`;
+      if (typeof args.name !== "string" || !args.name.trim()) return "Error: song name required";
+      return `Saved as ${ctx.saveSong(args.name)}.`;
     case "list_songs": {
       const songs = ctx.listSongs();
       return songs.length ? songs.map((s) => `${s.name} [key: ${s.key}] ${s.bpm} BPM, ${s.tracks} tracks`).join("\n") : "No saved songs.";
     }
     case "load_song":
-      return ctx.loadSong(String(args.key));
+      if (typeof args.key !== "string" || !args.key.trim()) return "Error: song key required";
+      return ctx.loadSong(args.key);
     case "get_knowledge":
       return KNOWLEDGE;
     case "list_library":
@@ -658,11 +665,25 @@ function generatePattern(args: Record<string, unknown>): unknown {
         duration: (args.duration as string) ?? "8n",
       });
     case "lsystem": {
-      const rules = args.rules ? (typeof args.rules === "string" ? (JSON.parse(args.rules) as Record<string, string>) : (args.rules as Record<string, string>)) : undefined;
+      let rules: Record<string, string> | undefined;
+      if (args.rules !== undefined && args.rules !== null && args.rules !== "") {
+        const parsed = typeof args.rules === "string" ? (JSON.parse(args.rules) as unknown) : args.rules;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("lsystem rules must be a JSON object");
+        }
+        rules = Object.create(null) as Record<string, string>;
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof v !== "string") throw new Error(`lsystem rule for "${k}" must be a string`);
+          rules[k] = v;
+        }
+      }
+      if (args.axiom !== undefined && typeof args.axiom !== "string") {
+        throw new Error("lsystem axiom must be a string");
+      }
       return lsys(
         (args.key as string) ?? engine.key,
         (args.scale as string) ?? engine.scale,
-        args.axiom as string | undefined,
+        args.axiom,
         rules,
         num("depth", 2),
         num("octave", 4),

@@ -18,7 +18,8 @@ function evaluator(win: ElectronWindow): RenderPage {
   const evaluate = async (fn: unknown, arg?: unknown) => {
     if (win.isDestroyed()) throw new Error("render page was closed");
     const call = `(${String(fn)})(${arg === undefined ? "" : JSON.stringify(arg)})`;
-    const script = `Promise.resolve().then(() => ${call}).then((value) => ({ ok: true, value }), (error) => ({ ok: false, error: String((error && error.message) || error) }))`;
+    // Use an async IIFE rather than Promise.resolve() so untrusted page code cannot hijack global Promise.resolve.
+    const script = `(async () => { try { return { ok: true, value: await (${call}) }; } catch (error) { return { ok: false, error: String((error && error.message) || error) }; } })()`;
     const r = (await win.webContents.executeJavaScript(script, true)) as { ok: boolean; value?: unknown; error?: string };
     if (!r.ok) throw new Error(r.error ?? "page evaluation failed");
     return r.value;

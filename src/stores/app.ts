@@ -34,15 +34,60 @@ export interface Settings {
   budget: "frugal" | "balanced" | "lavish";
 }
 
+const VALID_PROVIDERS = new Set<ProviderId>(["ditto", "openrouter", "claude-code", "codex", "opencode", "ollama", "custom"]);
+const VALID_BUDGETS = new Set<Settings["budget"]>(["frugal", "balanced", "lavish"]);
+const MAX_MODEL_CHARS = 256;
+const MAX_STORED_PROMPT_CHARS = 64_000;
+
+function storageGet(key: string): string | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function storageSet(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
+  } catch {
+    /* storage unavailable or quota exceeded */
+  }
+}
+
+export function sanitizeSettings(raw: unknown): Settings {
+  const defaults = defaultSettings();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return defaults;
+  const r = raw as Record<string, unknown>;
+  const providerOf = (k: string, fallback: ProviderId): ProviderId => {
+    const v = Object.hasOwn(r, k) ? r[k] : undefined;
+    return typeof v === "string" && VALID_PROVIDERS.has(v as ProviderId) ? (v as ProviderId) : fallback;
+  };
+  const modelOf = (k: string): string => {
+    const v = Object.hasOwn(r, k) ? r[k] : undefined;
+    return typeof v === "string" ? v.trim().slice(0, MAX_MODEL_CHARS) : "";
+  };
+  const boolOf = (k: string, fallback: boolean): boolean => {
+    const v = Object.hasOwn(r, k) ? r[k] : undefined;
+    return typeof v === "boolean" ? v : fallback;
+  };
+  const budgetVal = Object.hasOwn(r, "budget") ? r.budget : undefined;
+  const budget = typeof budgetVal === "string" && VALID_BUDGETS.has(budgetVal as Settings["budget"]) ? (budgetVal as Settings["budget"]) : defaults.budget;
+  return {
+    perceiveProvider: providerOf("perceiveProvider", defaults.perceiveProvider),
+    perceiveModel: modelOf("perceiveModel"),
+    orchestrateProvider: providerOf("orchestrateProvider", defaults.orchestrateProvider),
+    orchestrateModel: modelOf("orchestrateModel"),
+    skipPerceive: boolOf("skipPerceive", defaults.skipPerceive),
+    autoProvider: boolOf("autoProvider", defaults.autoProvider),
+    budget,
+  };
+}
+
 function loadSettings(): Settings {
   try {
-    const raw = localStorage.getItem("omnisynth.settings");
-      if (raw) {
-        const parsed = JSON.parse(raw) as Partial<Settings>;
-        const settings = { ...defaultSettings(), ...parsed };
-        if (!["frugal", "balanced", "lavish"].includes(settings.budget)) settings.budget = "balanced";
-        return settings;
-      }
+    const raw = storageGet("omnisynth.settings");
+    if (raw) return sanitizeSettings(JSON.parse(raw));
   } catch {
     /* ignore */
   }
@@ -56,9 +101,10 @@ function defaultSettings(): Settings {
 export const store = createRoot(() => {
   const [song, setSong] = createStore<SongState>(engine.getState());
   const [currentStep, setCurrentStep] = createStore<Record<string, number>>({});
-  const [visuals, setVisualsSignal] = createSignal(localStorage.getItem("omnisynth.visuals") ?? DEFAULT_VISUALS);
+  const savedVisuals = storageGet("omnisynth.visuals");
+  const [visuals, setVisualsSignal] = createSignal(savedVisuals !== null && savedVisuals.length <= 32_000 ? savedVisuals : DEFAULT_VISUALS);
   const [attachments, setAttachments] = createSignal<Attachment[]>([]);
-  const [prompt, setPrompt] = createSignal(localStorage.getItem("omnisynth.prompt") ?? "");
+  const [prompt, setPrompt] = createSignal((storageGet("omnisynth.prompt") ?? "").slice(0, MAX_STORED_PROMPT_CHARS));
   const [brief, setBrief] = createSignal<Brief | null>(null);
   const [log, setLog] = createSignal<LogEntry[]>([]);
   const [running, setRunning] = createSignal<"idle" | "perceiving" | "orchestrating">("idle");
@@ -103,12 +149,13 @@ export const store = createRoot(() => {
   function setVisuals(code: string): void {
     if (code.length > 32_000) throw new Error("Visuals code exceeds 32,000 characters.");
     setVisualsSignal(code);
-    localStorage.setItem("omnisynth.visuals", code);
+    storageSet("omnisynth.visuals", code);
   }
 
   function updateSettings(patch: Partial<Settings>): void {
-    setSettingsStore(patch);
-    localStorage.setItem("omnisynth.settings", JSON.stringify({ ...settings, ...patch }));
+    const next = sanitizeSettings({ ...settings, ...patch });
+    setSettingsStore(next);
+    storageSet("omnisynth.settings", JSON.stringify(next));
   }
 
   function pushLog(e: RunEvent): void {
@@ -126,7 +173,7 @@ export const store = createRoot(() => {
   function savePrompt(p: string): void {
     promptRevision++;
     setPrompt(p);
-    localStorage.setItem("omnisynth.prompt", p);
+    storageSet("omnisynth.prompt", p.slice(0, MAX_STORED_PROMPT_CHARS));
   }
 
   return {

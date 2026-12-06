@@ -73,7 +73,7 @@ const browserInflight = new Map<string, AbortController>();
 export async function chat(req: ChatRequest): Promise<ChatResponse> {
   const b = bridge();
   if (b) return b.inference.chat(req);
-  const base = BROWSER_BASES[req.provider];
+  const base = Object.hasOwn(BROWSER_BASES, req.provider) ? BROWSER_BASES[req.provider] : undefined;
   if (!base) throw new Error(`provider ${req.provider} unavailable in browser mode`);
   const controller = new AbortController();
   if (req.requestId) browserInflight.set(req.requestId, controller);
@@ -119,7 +119,7 @@ export async function cancelChat(requestId: string): Promise<void> {
 export async function listModels(provider: ProviderId): Promise<ModelInfo[]> {
   const b = bridge();
   if (b) return b.inference.models(provider);
-  const base = BROWSER_BASES[provider];
+  const base = Object.hasOwn(BROWSER_BASES, provider) ? BROWSER_BASES[provider] : undefined;
   if (!base) return [];
   const key = browserKey(provider);
   let res: Response;

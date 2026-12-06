@@ -2,7 +2,11 @@
 // Library smoke: every patch constructs and triggers; every pattern resolves; every progression voices;
 // every template applies. Runs inside the live app over CDP.
 import { chromium } from "playwright-core";
-const port = process.argv.includes("--port") ? process.argv[process.argv.indexOf("--port") + 1] : "9333";
+const rawPort = process.argv.includes("--port") ? process.argv[process.argv.indexOf("--port") + 1] : "9333";
+if (typeof rawPort !== "string" || !/^\d{1,5}$/.test(rawPort) || Number(rawPort) < 1 || Number(rawPort) > 65535) {
+  throw new Error(`invalid --port "${String(rawPort)}" (expected integer 1..65535)`);
+}
+const port = String(Number(rawPort));
 const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
 const page = browser.contexts()[0].pages().find((p) => p.url().includes("index.html")) ?? browser.contexts()[0].pages()[0];
 const errors = [];

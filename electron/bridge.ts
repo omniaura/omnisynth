@@ -268,7 +268,11 @@ export class Bridge {
         } catch {
           return json(res, 400, { error: "invalid_tool_name" });
         }
-        const args = (await readJson(req)) as Record<string, unknown>;
+        const rawArgs = await readJson(req);
+        if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
+          return json(res, 400, { ok: false, error: "tool arguments must be a JSON object" });
+        }
+        const args = rawArgs as Record<string, unknown>;
         const r = await this.callRenderer({ kind: "tool", name, args }, 60_000);
         // A closed window or a renderer timeout is unavailability, not a bad request.
         return json(res, r.ok ? 200 : /not open|timed out|shutting down/.test(r.error ?? "") ? 503 : 400, { ok: r.ok, result: r.result, error: r.error });

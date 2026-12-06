@@ -63,13 +63,16 @@ export function resolveModel(stage: "perceive" | "orchestrate", tier: Tier = sto
   const s = store.settings;
   const providerId = stage === "perceive" ? s.perceiveProvider : s.orchestrateProvider;
   const explicit = stage === "perceive" ? s.perceiveModel : s.orchestrateModel;
+  const safeTier: Tier = Object.hasOwn(TIERS, tier) ? tier : "balanced";
   const info = store.providers().find((p) => p.id === providerId);
   const table = stage === "perceive" ? DEFAULT_PERCEIVE_MODEL : DEFAULT_ORCHESTRATE_MODEL;
-  const tiered = (TIERS[tier] as Record<string, { perceive: string; orchestrate: string } | number>)[providerId];
+  const tierRecord = TIERS[safeTier] as Record<string, { perceive: string; orchestrate: string } | number>;
+  const tiered = Object.hasOwn(tierRecord, providerId) ? tierRecord[providerId] : undefined;
   const tierModel = tiered && typeof tiered === "object" ? tiered[stage] : "";
+  const tableModel = Object.hasOwn(table, providerId) ? table[providerId] : "";
   // Ditto Router endpoints are pinned to a model server-side; the model name can be anything.
-  const fallback = tierModel || table[providerId] || info?.defaultModel || (providerId === "ditto" ? "default" : "");
-  return { provider: providerId, model: explicit || fallback, maxTurns: TIERS[tier].maxTurns };
+  const fallback = tierModel || tableModel || info?.defaultModel || (providerId === "ditto" ? "default" : "");
+  return { provider: providerId, model: explicit || fallback, maxTurns: TIERS[safeTier].maxTurns };
 }
 
 export function cancelRun(): void {

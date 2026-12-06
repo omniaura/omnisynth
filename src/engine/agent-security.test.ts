@@ -219,3 +219,115 @@ describe("MIME and CSS color sanitization", () => {
     }
   });
 });
+
+describe("renderer settings, model resolution, song persistence, and tool guards", () => {
+  test("sanitizeSettings rejects non-objects, invalid providers, prototype keys, and oversized values", async () => {
+    const { sanitizeSettings } = await import("../stores/app");
+    const defaults = sanitizeSettings(null);
+    assert.equal(defaults.perceiveProvider, "ditto");
+    assert.equal(defaults.orchestrateProvider, "ditto");
+    assert.equal(defaults.budget, "balanced");
+
+    const fromArray = sanitizeSettings(["evil", "array"]);
+    assert.equal("0" in (fromArray as unknown as Record<string, unknown>), false);
+    assert.equal(fromArray.orchestrateProvider, "ditto");
+
+    const poisoned = sanitizeSettings({
+      perceiveProvider: "constructor",
+      orchestrateProvider: "toString",
+      perceiveModel: "  " + "x".repeat(500) + "  ",
+      orchestrateModel: 12345,
+      skipPerceive: "true",
+      autoProvider: 0,
+      budget: "__proto__",
+    });
+    assert.equal(poisoned.perceiveProvider, "ditto");
+    assert.equal(poisoned.orchestrateProvider, "ditto");
+    assert.equal(poisoned.perceiveModel.length, 256);
+    assert.equal(poisoned.orchestrateModel, "");
+    assert.equal(poisoned.skipPerceive, false);
+    assert.equal(poisoned.autoProvider, true);
+    assert.equal(poisoned.budget, "balanced");
+  });
+
+  test("resolveModel and browser client reject prototype-chain provider names", async () => {
+    const { resolveModel } = await import("../lib/run");
+    const { store } = await import("../stores/app");
+    const { chat, listModels } = await import("../agent/client");
+
+    // Force an invalid tier and verify resolveModel safely falls back without returning Function values.
+    const r = resolveModel("orchestrate", "constructor" as never);
+    assert.equal(typeof r.model, "string");
+    assert.equal(r.maxTurns, 40);
+
+    // Updating settings with prototype provider names is sanitized back to defaults.
+    store.updateSettings({ orchestrateProvider: "toString" as never, perceiveProvider: "__proto__" as never });
+    assert.equal(store.settings.orchestrateProvider, "ditto");
+    assert.equal(store.settings.perceiveProvider, "ditto");
+
+    // Browser client rejects prototype property names cleanly.
+    const g = globalThis as unknown as { window?: unknown };
+    const origWindow = g.window;
+    g.window = {};
+    try {
+      await assert.rejects(
+        () => chat({ provider: "toString" as never, model: "m", messages: [] }),
+        /unavailable in browser mode/,
+      );
+      assert.deepEqual(await listModels("constructor" as never), []);
+    } finally {
+      if (origWindow === undefined) delete g.window;
+      else g.window = origWindow;
+    }
+  });
+
+  test("sanitizeSongIndex and sanitizeSongFileName reject non-song keys and unsafe filename characters", async () => {
+    const { sanitizeSongFileName, sanitizeSongIndex } = await import("../lib/songs");
+    assert.deepEqual(sanitizeSongIndex(null), []);
+    assert.deepEqual(sanitizeSongIndex({ a: 1 }), []);
+    assert.deepEqual(
+      sanitizeSongIndex(["omnisynth.settings", "omnisynth.song.ok", "omnisynth.song.ok", "omnisynth.song.", 123]),
+      ["omnisynth.song.ok"],
+    );
+    const huge = Array.from({ length: 600 }, (_, i) => `omnisynth.song.s-${i}`);
+    assert.equal(sanitizeSongIndex(huge).length, 500);
+
+    assert.equal(sanitizeSongFileName("../../evil\x00name:?.json"), "evil-name-.json.omnisynth.json");
+    assert.equal(sanitizeSongFileName("..."), "song.omnisynth.json");
+  });
+
+  test("executeTool validates set_visuals, save_song, load_song, set_arrangement, and lsystem inputs", async () => {
+    const { executeTool } = await import("../agent/tools");
+    const { engine } = await import("./engine");
+    const origInit = engine.init.bind(engine);
+    engine.init = async () => {};
+    const ctx = {
+      setVisuals: () => {},
+      getVisuals: () => "",
+      setView: () => {},
+      saveSong: () => "omnisynth.song.ok",
+      listSongs: () => [],
+      loadSong: async () => "ok",
+    };
+    try {
+      assert.match(await executeTool("set_visuals", {}, ctx), /^Error:/);
+      assert.match(await executeTool("save_song", {}, ctx), /^Error:/);
+      assert.match(await executeTool("save_song", { name: "   " }, ctx), /^Error:/);
+      assert.match(await executeTool("load_song", {}, ctx), /^Error:/);
+      assert.match(
+        await executeTool("set_arrangement", { sections: Array.from({ length: 600 }, () => "intro") }, ctx),
+        /exceeds maximum of 512/,
+      );
+      await assert.rejects(
+        () => executeTool("generate_pattern", { type: "lsystem", rules: "[1,2,3]" }, ctx),
+        /lsystem rules must be a JSON object/,
+      );
+      await assert.rejects(
+        () => executeTool("generate_pattern", { type: "lsystem", axiom: 123 as never }, ctx),
+        /lsystem axiom must be a string/,
+      );
+    } finally {
+      engine.init = origInit;
+    }
+  });
+});

@@ -64,12 +64,15 @@ export type FilterKind = "lowpass" | "highpass" | "bandpass" | "notch" | "peak" 
 
 /** RBJ cookbook biquad. `gainDb` applies to peak and shelves; `q` is Q (shelves use slope 1 when q is omitted). */
 export function biquad(kind: FilterKind, freq: number, sampleRate: number, q = Math.SQRT1_2, gainDb = 0): Biquad {
-  const f = Math.min(freq, sampleRate * 0.49);
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) throw new Error(`biquad: invalid sample rate ${sampleRate}`);
+  const f = Math.max(1e-3, Math.min(Number.isFinite(freq) ? freq : 1, sampleRate * 0.49));
+  const safeQ = Number.isFinite(q) && q > 0 ? Math.max(1e-3, q) : Math.SQRT1_2;
+  const safeGain = Number.isFinite(gainDb) ? Math.max(-96, Math.min(96, gainDb)) : 0;
   const w0 = (2 * Math.PI * f) / sampleRate;
   const cos = Math.cos(w0);
   const sin = Math.sin(w0);
-  const A = Math.pow(10, gainDb / 40);
-  const alpha = sin / (2 * q);
+  const A = Math.pow(10, safeGain / 40);
+  const alpha = sin / (2 * safeQ);
   let b0: number, b1: number, b2: number, a0: number, a1: number, a2: number;
   switch (kind) {
     case "lowpass":
@@ -195,6 +198,10 @@ export function mono(channels: Float32Array[]): Float32Array {
 
 /** Pad a 1-channel input to stereo (same array twice) so L/R math always works. */
 export function stereo(channels: Float32Array[]): [Float32Array, Float32Array] {
+  if (!channels.length) {
+    const empty = new Float32Array(0);
+    return [empty, empty];
+  }
   return [channels[0], channels[1] ?? channels[0]];
 }
 
@@ -267,7 +274,11 @@ export interface SpectralFrames {
  * bins, enough for the sub band) with 50% overlap: ~23 frames per second.
  */
 export function spectralFrames(channels: Float32Array[], sampleRate: number, opts: { stereo?: boolean; size?: number; columns?: boolean } = {}): SpectralFrames {
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) throw new Error(`spectralFrames: invalid sample rate ${sampleRate}`);
   const size = opts.size ?? (sampleRate > 60000 ? 8192 : 4096);
+  if (!Number.isInteger(size) || size < 64 || size > 65536 || (size & (size - 1)) !== 0) {
+    throw new Error(`spectralFrames: FFT size must be a power of two between 64 and 65536 (got ${size})`);
+  }
   const hop = size / 2;
   const [L, R] = stereo(channels);
   const n = L.length;
@@ -439,6 +450,7 @@ export function tilt(levels: number[]): Tilt {
 
 /** RMS envelope in `stepMs` steps over a `winMs` window. Returns values per step. */
 export function rmsEnvelope(x: Float32Array, sampleRate: number, stepMs = 1, winMs = 2): Float32Array {
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0 || x.length === 0) return new Float32Array(0);
   const step = Math.max(1, Math.round((stepMs / 1000) * sampleRate));
   const win = Math.max(1, Math.round((winMs / 1000) * sampleRate));
   const prefix = new Float64Array(x.length + 1);
@@ -448,7 +460,7 @@ export function rmsEnvelope(x: Float32Array, sampleRate: number, stepMs = 1, win
   for (let k = 0; k < count; k++) {
     const a = k * step;
     const b = Math.min(x.length, a + win);
-    out[k] = Math.sqrt((prefix[b] - prefix[a]) / Math.max(1, b - a));
+    out[k] = Math.sqrt(Math.max(0, prefix[b] - prefix[a]) / Math.max(1, b - a));
   }
   return out;
 }
@@ -717,12 +729,15 @@ export function spanLabel(grid: WindowGrid, from: number, to: number): string {
 /** Sum of per-frame values over the frames inside each window. */
 export function perWindow(frames: Float64Array[], hopSec: number, frameSec: number, grid: WindowGrid): Float64Array[] {
   const width = frames[0]?.length ?? 0;
+  if (!frames.length || !(hopSec > 0)) return grid.windows.map(() => new Float64Array(width));
   return grid.windows.map((w) => {
     const acc = new Float64Array(width);
     let n = 0;
-    for (let f = 0; f < frames.length; f++) {
+    const fStart = Math.max(0, Math.floor((w.start - frameSec / 2) / hopSec) - 1);
+    for (let f = fStart; f < frames.length; f++) {
       const center = f * hopSec + frameSec / 2;
-      if (center < w.start || center >= w.end) continue;
+      if (center < w.start) continue;
+      if (center >= w.end) break;
       for (let k = 0; k < width; k++) acc[k] += frames[f][k];
       n++;
     }

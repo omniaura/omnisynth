@@ -41,7 +41,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   ses.setPermissionCheckHandler(() => false);
   // Defense in depth beside the render page's CSP: block WebSockets and non-http(s) network schemes.
-  ses.webRequest.onBeforeRequest({ urls: ["ws://*/*", "wss://*/*", "ftp://*/*"] }, (details, callback) => {
+  ses.webRequest.onBeforeRequest({ urls: ["ws://*/*", "wss://*/*", "ftp://*/*", "file://*/*"] }, (details, callback) => {
     stats.failures.push(`${details.url} (blocked: protocol is not allowed in the render host)`);
     log(`request blocked: ${details.url}`);
     callback({ cancel: true });

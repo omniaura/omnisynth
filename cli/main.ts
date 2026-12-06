@@ -324,6 +324,8 @@ async function run(argv: string[]): Promise<number> {
       for (const k of ["start", "from-cycle", "fade-in", "fade-out", "tail"]) if (num(flags, k) !== undefined && !(num(flags, k)! >= 0)) throw new ArgError(`--${k} must be >= 0`);
       if (num(flags, "max-polyphony") !== undefined && !(Number.isInteger(num(flags, "max-polyphony")) && num(flags, "max-polyphony")! > 0)) throw new ArgError("--max-polyphony must be a positive integer");
       for (const k of ["seconds", "cycles", "bpm", "cps", "timeout"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
+      if (num(flags, "normalize") !== undefined && !(num(flags, "normalize")! >= -70 && num(flags, "normalize")! <= 0)) throw new ArgError("--normalize must be between -70 and 0 LUFS");
+      if (num(flags, "ceiling") !== undefined && !(num(flags, "ceiling")! >= -60 && num(flags, "ceiling")! <= 0)) throw new ArgError("--ceiling must be between -60 and 0 dBFS");
       if (num(flags, "mono-below") !== undefined && num(flags, "mono-below")! < 0) throw new ArgError("--mono-below must be >= 0 (0 disables)");
       let mixConfig: MixConfig | undefined;
       if (str(flags, "mix")) {
@@ -436,7 +438,9 @@ async function run(argv: string[]): Promise<number> {
     }
     case "analyze": {
       const file = needFile(positionals[0], "audio file");
-      const report = analyzeFile(file, num(flags, "window") ?? 2);
+      const win = num(flags, "window");
+      if (win !== undefined && !(win > 0)) throw new ArgError("--window must be positive");
+      const report = analyzeFile(file, win ?? 2);
       out(json, report, () => formatAnalyze(report));
       return report.silent ? 1 : 0;
     }
@@ -447,11 +451,14 @@ async function run(argv: string[]): Promise<number> {
       const bitDepth = num(flags, "bit-depth") ?? 24;
       if (![16, 24, 32].includes(bitDepth)) throw new ArgError("--bit-depth must be 16, 24 or 32");
       const target = num(flags, "lufs") ?? -14;
+      if (!(target >= -70 && target <= 0)) throw new ArgError("--lufs must be between -70 and 0 LUFS");
+      const ceiling = num(flags, "ceiling") ?? -1;
+      if (!(ceiling >= -60 && ceiling <= 0)) throw new ArgError("--ceiling must be between -60 and 0 dBFS");
       // Never write a prefix: refuse input longer than fits in memory instead of truncating it.
       for (const k of ["fade-in", "fade-out"]) if (num(flags, k) !== undefined && !(num(flags, k)! >= 0)) throw new ArgError(`--${k} must be >= 0`);
       const audio = decodeAudioFile(file, { mode: "normalize" });
       applyFades(audio.channels, audio.sampleRate, num(flags, "fade-in") ?? 0, num(flags, "fade-out") ?? 0);
-      const report = normalizeLoudness(audio.channels, audio.sampleRate, target, num(flags, "ceiling") ?? -1);
+      const report = normalizeLoudness(audio.channels, audio.sampleRate, target, ceiling);
       if (report.silent) throw new Fail(`${basename(file)} is silent; nothing to normalize`, report);
       writeFileSync(resolve(outPath), encodeWav(audio.channels, audio.sampleRate, bitDepth as BitDepth));
       const payload = { ok: true, input: file, out: resolve(outPath), decodedVia: audio.via, sampleRate: audio.sampleRate, ...report, lufs: round(integratedLoudness(audio.channels, audio.sampleRate)), peakDb: round(toDb(samplePeak(audio.channels))) };
@@ -555,7 +562,11 @@ async function run(argv: string[]): Promise<number> {
       if (!!str(flags, "stems-in") !== !!str(flags, "stems-out")) throw new ArgError("--stems-in and --stems-out go together");
       const ex = num(flags, "exciter");
       if (ex !== undefined && !(ex >= 0 && ex <= 2)) throw new ArgError("--exciter must be 0..2");
-      const { plan, ...report } = master(audio.channels, audio.sampleRate, { target, lufs: num(flags, "lufs"), ceilingDb: num(flags, "ceiling"), monoBelow: num(flags, "mono-below"), exciterMix: ex, preserveDynamics: bool(flags, "preserve-dynamics"), loudnessFirst: bool(flags, "loudness-first") });
+      const lufs = num(flags, "lufs");
+      if (lufs !== undefined && !(lufs >= -70 && lufs <= 0)) throw new ArgError("--lufs must be between -70 and 0 LUFS");
+      const ceiling = num(flags, "ceiling");
+      if (ceiling !== undefined && !(ceiling >= -60 && ceiling <= 0)) throw new ArgError("--ceiling must be between -60 and 0 dBTP");
+      const { plan, ...report } = master(audio.channels, audio.sampleRate, { target, lufs, ceilingDb: ceiling, monoBelow: num(flags, "mono-below"), exciterMix: ex, preserveDynamics: bool(flags, "preserve-dynamics"), loudnessFirst: bool(flags, "loudness-first") });
       writeFileSync(resolve(outPath), encodeWav(audio.channels, audio.sampleRate, bitDepth as BitDepth));
       let masteredStems: { dir: string; files: string[]; harmonicsTo?: string } | undefined;
       if (str(flags, "stems-in")) {
@@ -668,6 +679,8 @@ async function run(argv: string[]): Promise<number> {
       if (!brief) throw new ArgError('missing brief, e.g. omnisynth compose "dusty boom bap, 86 bpm" --out beat.strudel');
       const outPath = str(flags, "out");
       if (!outPath) throw new ArgError("--out is required");
+      const normalize = num(flags, "normalize");
+      if (normalize !== undefined && !(normalize >= -70 && normalize <= 0)) throw new ArgError("--normalize must be between -70 and 0 LUFS");
       const engine = engineFlag(str(flags, "engine")) ?? "strudel";
       log(`composing with the Producer on Ditto Router (${engine})…`);
       const report = await compose({
@@ -681,7 +694,7 @@ async function run(argv: string[]): Promise<number> {
         taste: bool(flags, "taste"),
         remember: bool(flags, "remember"),
         render: str(flags, "render") ? resolve(str(flags, "render")!) : undefined,
-        normalize: num(flags, "normalize"),
+        normalize,
         model: str(flags, "model"),
         maxTurns: num(flags, "max-turns"),
         seed,

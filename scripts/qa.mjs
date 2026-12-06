@@ -26,8 +26,16 @@ for (let i = 0; i < args.length; i++) {
     positionalScenario = arg;
   }
 }
+const VALID_SCENARIOS = new Set(["smoke", "generate", "edit", "attach", "engine", "all"]);
 const scenario = positionalScenario ?? "smoke";
-const port = optionValues.get("--port") ?? process.env.OMNISYNTH_QA_PORT ?? "9333";
+if (!VALID_SCENARIOS.has(scenario)) {
+  throw new Error(`Unknown QA scenario "${scenario}". Expected one of: ${[...VALID_SCENARIOS].join(", ")}`);
+}
+const rawPort = (optionValues.get("--port") ?? process.env.OMNISYNTH_QA_PORT ?? "9333").trim();
+if (!/^[1-9]\d{0,4}$/.test(rawPort) || Number(rawPort) > 65535) {
+  throw new Error(`Invalid QA port: ${rawPort}`);
+}
+const port = rawPort;
 const outDir = "/tmp/omnisynth-qa";
 mkdirSync(outDir, { recursive: true });
 
@@ -338,6 +346,7 @@ const scenarios = {
   },
 };
 try {
+  if (!Object.hasOwn(scenarios, scenario)) throw new Error(`Unknown QA scenario "${scenario}"`);
   await scenarios[scenario]();
 } finally {
   if (errors.length) {

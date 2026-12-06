@@ -22,8 +22,12 @@ test("cask gets the version and checksum and links the bundled launcher", () => 
 
 test("accepts prerelease versions and refuses URLs that could escape the Ruby string", () => {
   assert.match(renderHomebrew("formula", { version: "1.2.3-rc.1", sha256: sha }), /omnisynth-cli-1\.2\.3-rc\.1\.tar\.gz"$/m);
+  assert.match(renderHomebrew("formula", { version: "1.2.3+build.5", sha256: sha }), /omnisynth-cli-1\.2\.3\+build\.5\.tar\.gz"$/m);
   assert.throws(() => renderHomebrew("formula", { version: "1.2.3", sha256: sha, url: "https://x/#{system(1)}" }), /unsafe formula url/);
   assert.throws(() => renderHomebrew("formula", { version: "1.2.3", sha256: sha, url: 'https://x/a".tar.gz' }), /unsafe formula url/);
+  assert.throws(() => renderHomebrew("formula", { version: "1.2.3", sha256: sha, url: "https://user:pass@example.com/a.tar.gz" }), /unsafe formula url/);
+  assert.throws(() => renderHomebrew("formula", { version: "1.2.3", sha256: sha, url: "https://example.com/a.tar.gz\x1b" }), /unsafe formula url/);
+  assert.throws(() => renderHomebrew("formula", { version: "1.2.3", sha256: sha, url: "https://example.com/a.tar.gz\x00" }), /unsafe formula url/);
 });
 
 test("rejects malformed input", () => {

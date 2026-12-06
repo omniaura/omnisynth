@@ -6,7 +6,7 @@
  * All numbers are deterministic. Thresholds are heuristics tuned on rendered
  * Strudel mixes; they flag what to look at, they are not a verdict.
  */
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
 import { round } from "./dsp.ts";
 import { bandSurvival, phoneLinear, phoneProfile, type BandSurvival } from "./phone.ts";
@@ -156,6 +156,66 @@ export interface MixcheckReport {
 
 // ---------------------------------------------------------------- helpers
 
+export const MAX_STEMS = 64;
+export const MAX_STEMS_MANIFEST_BYTES = 1024 * 1024;
+
+function arrayMin(v: number[], fallback = Infinity): number {
+  let m = fallback;
+  for (let i = 0; i < v.length; i++) if (v[i] < m) m = v[i];
+  return m;
+}
+
+function arrayMax(v: number[], fallback = -Infinity): number {
+  let m = fallback;
+  for (let i = 0; i < v.length; i++) if (v[i] > m) m = v[i];
+  return m;
+}
+
+function insertSorted(arr: number[], value: number): void {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid] < value) lo = mid + 1;
+    else hi = mid;
+  }
+  arr.splice(lo, 0, value);
+}
+
+function removeSorted(arr: number[], value: number): void {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid] < value) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo < arr.length && arr[lo] === value) arr.splice(lo, 1);
+}
+
+function readRegularManifestBounded(path: string, maxBytes: number): string {
+  const flags = constants.O_RDONLY | (process.platform === "win32" ? 0 : (constants.O_NONBLOCK ?? 0));
+  const fd = openSync(path, flags);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error(`${basename(path)}: stems manifest is not a regular file`);
+    if (st.size > maxBytes) throw new Error(`${basename(path)}: stems manifest exceeds ${maxBytes} byte limit`);
+    const chunks: Buffer[] = [];
+    const buf = Buffer.allocUnsafe(Math.min(65536, maxBytes + 1));
+    let total = 0;
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) throw new Error(`${basename(path)}: stems manifest exceeds ${maxBytes} byte limit`);
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
 const bandIndex = (id: string) => BANDS.findIndex((b) => b.id === id);
 
 function median(v: number[]): number {
@@ -225,8 +285,9 @@ function medianDecayMs(x: Float32Array, sampleRate: number): number {
 
 /** Energy-weighted spectral flatness over 100 Hz–8 kHz: drums and noise ≳ 0.02, pitched parts ≲ 0.005. */
 function flatness(sp: SpectralFrames): number {
-  const lo = Math.round(100 / sp.binHz);
+  const lo = Math.max(1, Math.round(100 / sp.binHz));
   const hi = Math.min(sp.size / 2, Math.round(8000 / sp.binHz));
+  if (hi <= lo) return 0;
   let num = 0;
   let den = 0;
   for (const col of sp.columns ?? []) {
@@ -258,10 +319,14 @@ export function samePitchShare(x: Float32Array, sampleRate: number): number {
 
 /** Low-band hits (< 200 Hz) with the pitch of each (semitones above A1 = 55 Hz). */
 export function lowHitPitches(x: Float32Array, sampleRate: number): Array<{ t: number; semitone: number }> {
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0 || x.length === 0) return [];
   const low = filtered(x, butterworth("lowpass", 200, sampleRate, 4));
   const on = detectOnsets(low, sampleRate, { minRiseDb: 9, floorMs: 30, refractoryMs: 80, relMinDb: -24, winMs: 10 });
   const size = 16384;
   const binHz = sampleRate / size;
+  const kLo = Math.max(1, Math.ceil(35 / binHz));
+  const kHi = Math.min(size / 2 - 1, Math.floor(200 / binHz));
+  if (kHi < kLo) return [];
   const re = new Float64Array(size);
   const im = new Float64Array(size);
   const pitches: Array<{ t: number; semitone: number }> = [];
@@ -273,8 +338,8 @@ export function lowHitPitches(x: Float32Array, sampleRate: number): Array<{ t: n
     im.fill(0);
     for (let i = 0; i < len; i++) re[i] = low[start + i] * (0.5 - 0.5 * Math.cos((2 * Math.PI * i) / len));
     fft(re, im);
-    let kb = Math.ceil(35 / binHz);
-    for (let k = kb; k <= Math.floor(200 / binHz); k++) if (re[k] ** 2 + im[k] ** 2 > re[kb] ** 2 + im[kb] ** 2) kb = k;
+    let kb = kLo;
+    for (let k = kLo; k <= kHi; k++) if (re[k] ** 2 + im[k] ** 2 > re[kb] ** 2 + im[kb] ** 2) kb = k;
     pitches.push({ t: o.t, semitone: 12 * Math.log2((kb * binHz) / 55) });
   }
   return pitches;
@@ -339,6 +404,7 @@ function windowIndex(grid: WindowGrid, t: number): number {
 
 /** Group events (time, value) into runs of windows with at least `minPerWindow` events. */
 function eventRuns(grid: WindowGrid, events: Array<{ t: number; ms: number }>, minPerWindow: number): Array<{ from: number; to: number; events: Array<{ t: number; ms: number }> }> {
+  if (!grid.windows.length) return [];
   const per: Array<Array<{ t: number; ms: number }>> = grid.windows.map(() => []);
   for (const e of events) per[windowIndex(grid, e.t)].push(e);
   const flags = per.map((p) => p.length >= minPerWindow);
@@ -356,10 +422,23 @@ function doubledTransients(x: Float32Array, sampleRate: number): Array<{ t: numb
   const all = detectOnsets(hp, sampleRate, { jump: true, minRiseDb: 4, refractoryMs: 3, relMinDb: -30 });
   // Keep attacks within 18 dB of the loud hits around them (90th percentile within ±2 s), so
   // crackle, hiss and ghost texture under the drums cannot pass for flams.
-  const on = all.filter((o) => {
-    const near = all.filter((q) => Math.abs(q.t - o.t) <= 2).map((q) => q.peakDb).sort((a, b) => a - b);
-    return o.peakDb >= near[Math.floor(near.length * 0.9)] - 18;
-  });
+  // `all` is sorted by `t`, so maintain the ±2 s sliding window incrementally instead of O(N^2).
+  const on: Onset[] = [];
+  const winDb: number[] = [];
+  let winLo = 0;
+  let winHi = 0;
+  for (let idx = 0; idx < all.length; idx++) {
+    const o = all[idx];
+    while (winHi < all.length && all[winHi].t - o.t <= 2) {
+      insertSorted(winDb, all[winHi].peakDb);
+      winHi++;
+    }
+    while (winLo < winHi && o.t - all[winLo].t > 2) {
+      removeSorted(winDb, all[winLo].peakDb);
+      winLo++;
+    }
+    if (winDb.length > 0 && o.peakDb >= winDb[Math.floor(winDb.length * 0.9)] - 18) on.push(o);
+  }
   const out: Array<{ t: number; ms: number }> = [];
   // A ratchet or roll (ply) is a chain of three or more evenly spaced hits; a flam is two.
   const gap = (i: number) => (i >= 1 && i < on.length ? (on[i].t - on[i - 1].t) * 1000 : Infinity);
@@ -387,6 +466,7 @@ interface FlamCluster {
  * one finding. Without bars, fall back to windows with ≥ 2 events.
  */
 function flamClusters(grid: WindowGrid, events: Array<{ t: number; ms: number }>): FlamCluster[] {
+  if (!grid.windows.length || !events.length) return [];
   if (grid.kind !== "bars") return eventRuns(grid, events, 2).map((r) => ({ ...r }));
   const step = (t: number) => {
     const rel = (t - grid.offset) / grid.seconds;
@@ -397,7 +477,12 @@ function flamClusters(grid: WindowGrid, events: Array<{ t: number; ms: number }>
   for (const e of events) {
     // Signed: a cross-stem flam where A leads and one where B leads need opposite fixes.
     const key = `${step(e.t)}:${Math.round(e.ms / 10)}`;
-    groups.set(key, [...(groups.get(key) ?? []), e]);
+    let bucket = groups.get(key);
+    if (!bucket) {
+      bucket = [];
+      groups.set(key, bucket);
+    }
+    bucket.push(e);
   }
   // A flam repeats: at least 3 times, in at least half the bars it spans, with a steady gap.
   const strong = [...groups.values()].filter((g) => {
@@ -411,16 +496,19 @@ function flamClusters(grid: WindowGrid, events: Array<{ t: number; ms: number }>
   const merged: Array<Array<{ t: number; ms: number }>> = [];
   for (const g of strong.sort((a, b) => a[0].t - b[0].t)) {
     const gap = Math.round(median(g.map((e) => e.ms)) / 10);
-    const lo = Math.min(...g.map((e) => e.t));
-    const hi = Math.max(...g.map((e) => e.t));
-    const into = merged.find((m) => Math.round(median(m.map((e) => e.ms)) / 10) === gap && Math.min(...m.map((e) => e.t)) <= hi + grid.seconds && Math.max(...m.map((e) => e.t)) >= lo - grid.seconds);
+    const lo = arrayMin(g.map((e) => e.t));
+    const hi = arrayMax(g.map((e) => e.t));
+    const into = merged.find((m) => {
+      const mt = m.map((e) => e.t);
+      return Math.round(median(m.map((e) => e.ms)) / 10) === gap && arrayMin(mt) <= hi + grid.seconds && arrayMax(mt) >= lo - grid.seconds;
+    });
     if (into) into.push(...g);
     else merged.push([...g]);
   }
   // Many positions at once is texture (crackle, rolls), not two layers flamming.
   return merged.filter((g) => new Set(g.map((e) => step(e.t))).size <= 4).map((g) => {
     const ts = g.map((e) => e.t);
-    return { from: windowIndex(grid, Math.min(...ts)), to: windowIndex(grid, Math.max(...ts)), events: g.sort((a, b) => a.t - b.t), positions: [...new Set(g.map((e) => step(e.t)))].sort((a, b) => a - b) };
+    return { from: windowIndex(grid, arrayMin(ts)), to: windowIndex(grid, arrayMax(ts)), events: g.sort((a, b) => a.t - b.t), positions: [...new Set(g.map((e) => step(e.t)))].sort((a, b) => a - b) };
   });
 }
 
@@ -454,6 +542,7 @@ interface StemSpec {
 const OVERLAP_FLAG = 0.33;
 
 function maskingRuns(stems: StemSpec[], grid: WindowGrid): MaskingRun[] {
+  if (!stems.length || !grid.windows.length) return [];
   const frameSec = stems[0].spec.size / stems[0].spec.sampleRate;
   const hop = stems[0].spec.hopSec;
   const nT = THIRD_OCTAVES.length;
@@ -582,10 +671,12 @@ function maskingRuns(stems: StemSpec[], grid: WindowGrid): MaskingRun[] {
  * On a full mix, chords that share the bass's notes inflate this; a bass stem is exact.
  */
 export function bassHarmonicSupport(x: Float32Array, sampleRate: number): number | null {
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0 || x.length === 0) return null;
   const sp = spectralFrames([x], sampleRate, { columns: true });
   const cols = sp.columns ?? [];
-  const lo = Math.ceil(40 / sp.binHz);
-  const hi = Math.floor(150 / sp.binHz);
+  const lo = Math.max(1, Math.ceil(40 / sp.binHz));
+  const hi = Math.min(sp.size / 2 - 1, Math.floor(150 / sp.binHz));
+  if (hi < lo) return null;
   const energy = cols.map((c) => {
     let e = 0;
     for (let k = lo; k <= hi; k++) e += c[k];
@@ -611,7 +702,8 @@ export function bassHarmonicSupport(x: Float32Array, sampleRate: number): number
       const hz = n * f0;
       if (hz < 280 || hz > 1200) continue;
       const k = Math.round(hz / sp.binHz);
-      harm += Math.max(c[k - 1] ?? 0, c[k], c[k + 1] ?? 0);
+      if (k < 0 || k >= c.length) continue;
+      harm += Math.max(c[k - 1] ?? 0, c[k] ?? 0, c[k + 1] ?? 0);
     }
     // Floor at -60 dB: no harmonics at all is "none", not a log of zero.
     if (fund > 0) vals.push(Math.max(-60, 10 * Math.log10(Math.max(harm, 1e-20) / fund)));
@@ -623,6 +715,7 @@ export function bassHarmonicSupport(x: Float32Array, sampleRate: number): number
 
 export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckReport {
   const sr = mix.sampleRate;
+  if (!Number.isFinite(sr) || sr <= 0) throw new Error(`mixcheck: invalid sample rate ${sr}`);
   const channels = mix.channels;
   const frames = channels[0]?.length ?? 0;
   const duration = frames / sr;
@@ -695,9 +788,12 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
   const kickPunch = punches.length >= 4 ? round(median(punches.map((p) => p.db)), 1) : null;
   // Per window: punch and sustained share.
   const buried: number[] = [];
+  let punchIdx = 0;
   const lowWindowStats = grid.windows.map((w) => {
-    const ps = punches.filter((p) => p.t >= w.start && p.t < w.end).map((p) => p.db);
-    const a = Math.floor((w.start * 1000) / 5);
+    while (punchIdx < punches.length && punches[punchIdx].t < w.start) punchIdx++;
+    const ps: number[] = [];
+    for (let k = punchIdx; k < punches.length && punches[k].t < w.end; k++) ps.push(punches[k].db);
+    const a = Math.max(0, Math.floor((w.start * 1000) / 5));
     const b = Math.min(lowEnv.length, Math.floor((w.end * 1000) / 5));
     let e = 0;
     let f = 0;
@@ -707,7 +803,7 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
     }
     return { punch: ps.length ? median(ps) : null, sustained: e > 0 ? f / e : 0, energy: e };
   });
-  const maxLowE = Math.max(1e-20, ...lowWindowStats.map((s) => s.energy));
+  const maxLowE = arrayMax(lowWindowStats.map((s) => s.energy), 1e-20);
   lowWindowStats.forEach((s, i) => {
     if (s.punch !== null && s.punch < 6 && s.sustained > 0.45 && s.energy > maxLowE * 0.05) buried.push(i);
   });
@@ -719,7 +815,9 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
   const stemSpecs: StemSpec[] = [];
   const flams: FlamRun[] = [];
   let stemsMatch: { correlation: number; levelDb: number } | undefined;
-  const stems = (opts.stems ?? []).map((s) => {
+  const rawStems = opts.stems ?? [];
+  if (rawStems.length > MAX_STEMS) throw new Error(`mixcheck: too many stems (${rawStems.length}; maximum ${MAX_STEMS})`);
+  const stems = rawStems.map((s) => {
     if (s.sampleRate !== sr) throw new Error(`stem ${s.name} is ${s.sampleRate} Hz but the mix is ${sr} Hz; render stems and mix at the same rate`);
     const n = Math.min(frames, s.channels[0]?.length ?? 0);
     return { ...s, channels: s.channels.map((c) => c.subarray(0, n)) };
@@ -729,7 +827,7 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
     for (const s of stems) {
       const sp = spectralFrames([mono(s.channels)], sr);
       stemSpecs.push({ name: s.name, spec: sp });
-      const given = opts.roles?.[s.name];
+      const given = opts.roles && Object.hasOwn(opts.roles, s.name) ? opts.roles[s.name] : undefined;
       const r = classify(s.name, s.channels, sr, sp);
       roles.push(given ? { ...r, role: given, roleFrom: "given" } : r);
     }
@@ -877,7 +975,7 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
 
   // Flams and doubled transients.
   // Flams only matter on percussive parts loud enough to hear; crackle and noise are impulsive by design.
-  const loudest = Math.max(...(roles ?? []).map((r) => (Number.isFinite(r.lufs) ? r.lufs : -200)));
+  const loudest = arrayMax((roles ?? []).map((r) => (Number.isFinite(r.lufs) ? r.lufs : -200)));
   const drumIdx = stems.map((_, i) => i).filter((i) => roles?.[i].role === "drums" && roles[i].lufs > loudest - 18);
   // The mix is always checked (scored); drum stems add a per-part diagnosis.
   const flamSources: Array<{ name: string; x: Float32Array }> = opts.allowRatchets ? [] : [{ name: "the mix", x: m }, ...drumIdx.map((i) => ({ name: stems[i].name, x: mono(stems[i].channels) }))];
@@ -1169,7 +1267,7 @@ export function formatMixcheck(r: MixcheckReport, opts: { verbose?: boolean } = 
   L.push(`BAND ENERGY PER ${r.grid.kind === "bars" ? "BAR" : `${r.grid.seconds} s`} (dB; sparkline per band)`);
   for (const b of BANDS) {
     const v = r.bandTimeline.map((w) => w.db[b.id]);
-    const hi = Math.max(...v);
+    const hi = v.length ? arrayMax(v) : -200;
     L.push(`  ${b.id.padEnd(9)}${sparkline(v, hi - 40, hi)}  max ${round(hi, 1)} dB`);
   }
   L.push(`  ${"".padEnd(9)}${r.bandTimeline.map((_, i) => (i % 10 === 0 ? "|" : " ")).join("")}  (| every 10 ${r.grid.kind === "bars" ? "bars, from bar 1" : "windows"})`);
@@ -1199,47 +1297,65 @@ export function stemPaths(values: string[], mixPath: string, labels: Record<stri
     const orbit = /\.(orbit\d+)$/.exec(base);
     return orbit ? orbit[1] : base;
   };
+  const inside = (child: string, parent: string) => {
+    const c = process.platform === "win32" ? child.toLowerCase() : child;
+    const p = process.platform === "win32" ? parent.toLowerCase() : parent;
+    return c.startsWith(p.endsWith(sep) ? p : `${p}${sep}`);
+  };
+  const pushStem = (name: string, path: string) => {
+    if (out.length >= MAX_STEMS) throw new Error(`too many stems (maximum ${MAX_STEMS})`);
+    out.push({ name, path });
+  };
   for (const v of values) {
     const eq = v.indexOf("=");
     const [label, path] = eq > 0 && !existsSync(v) ? [v.slice(0, eq), v.slice(eq + 1)] : [undefined, v];
     const abs = resolve(path);
     if (!existsSync(abs)) throw new Error(`no such stem: ${path}`);
     if (statSync(abs).isDirectory()) {
+      const realDir = realpathSync(abs);
       const files = readdirSync(abs).sort();
       // render --stems writes <mix>.stems.json listing the stems it produced; prefer it over
       // globbing, so stems left from an earlier render are not picked up.
       const manifests = files.filter((f) => f.endsWith(".stems.json"));
       const manifest = manifests.find((f) => join(abs, f.replace(/\.stems\.json$/, "")) === mixPath.replace(/\.[^.]+$/, "")) ?? (manifests.length === 1 ? manifests[0] : undefined);
       if (manifest) {
-        const m = JSON.parse(readFileSync(join(abs, manifest), "utf8")) as { stems?: Array<{ file: string }>; intent?: string[] };
-        const realDir = realpathSync(abs);
-        const inside = (child: string, parent: string) => {
-          const c = process.platform === "win32" ? child.toLowerCase() : child;
-          const p = process.platform === "win32" ? parent.toLowerCase() : parent;
-          return c.startsWith(p.endsWith(sep) ? p : `${p}${sep}`);
-        };
-        for (const st of Array.isArray(m.stems) ? m.stems : []) {
+        const manifestPath = join(abs, manifest);
+        const realManifest = realpathSync(manifestPath);
+        if (!inside(realManifest, realDir)) throw new Error(`${manifest}: manifest escapes stems directory`);
+        const m = JSON.parse(readRegularManifestBounded(realManifest, MAX_STEMS_MANIFEST_BYTES)) as { stems?: Array<{ file: string }>; intent?: string[] };
+        const entries = Array.isArray(m.stems) ? m.stems : [];
+        if (entries.length > MAX_STEMS) throw new Error(`${manifest}: lists ${entries.length} stems (maximum ${MAX_STEMS})`);
+        for (const st of entries) {
           if (typeof st?.file !== "string" || !st.file.trim()) throw new Error(`${manifest}: stem entry is missing a file path`);
           const candidate = resolve(abs, st.file);
           const exists = existsSync(candidate);
           const checkedPath = exists ? realpathSync(candidate) : candidate;
           const checkedParent = exists ? realDir : abs;
           if (!inside(checkedPath, checkedParent)) throw new Error(`${manifest}: stem path "${st.file}" escapes stems directory`);
-          out.push({ name: nameOf(st.file), path: candidate });
+          if (exists && !statSync(checkedPath).isFile()) throw new Error(`${manifest}: stem path "${st.file}" is not a regular file`);
+          pushStem(nameOf(st.file), candidate);
         }
-        intent.push(...(m.intent ?? []));
+        if (Array.isArray(m.intent)) intent.push(...m.intent.filter((x): x is string => typeof x === "string").slice(0, 64));
         continue;
       }
       // render --stems writes track.wav beside track.orbitN.wav: that file is the mix, not a stem.
       const mixes = new Set(files.map((f) => /^(.*)\.orbit\d+\.[^.]+$/.exec(f)?.[1]).filter((b): b is string => !!b));
       for (const f of files) {
         const p = join(abs, f);
-        if (!audio.test(f) || p === mixPath || !statSync(p).isFile() || mixes.has(f.replace(audio, ""))) continue;
-        out.push({ name: nameOf(p), path: p });
+        if (!audio.test(f) || p === mixPath || mixes.has(f.replace(audio, ""))) continue;
+        let realP: string;
+        try {
+          if (!statSync(p).isFile()) continue;
+          realP = realpathSync(p);
+        } catch {
+          continue;
+        }
+        if (!inside(realP, realDir)) throw new Error(`stem "${f}" escapes stems directory`);
+        pushStem(nameOf(p), p);
       }
-    } else out.push({ name: label ?? nameOf(abs), path: abs });
+    } else pushStem(label ?? nameOf(abs), abs);
   }
-  for (const s of out) if (labels[s.name]) s.name = labels[s.name];
+  for (const s of out) if (Object.hasOwn(labels, s.name)) s.name = labels[s.name];
   const seen = new Set<string>();
   for (const s of out) {
     let n = s.name;
@@ -1254,7 +1370,7 @@ const ROLES = ["drums", "bass", "keys/pad", "lead/high", "texture"] as const;
 
 /** --role orbit1=drums,orbit3=bass */
 export function parseRoles(values: string[]): Record<string, StemRole["role"]> {
-  const out: Record<string, StemRole["role"]> = {};
+  const out = Object.create(null) as Record<string, StemRole["role"]>;
   for (const [k, v] of Object.entries(parseLabels(values))) {
     if (!(ROLES as readonly string[]).includes(v)) throw new Error(`--role ${k}=${v}: role must be one of ${ROLES.join(", ")}`);
     out[k] = v as StemRole["role"];
@@ -1263,7 +1379,7 @@ export function parseRoles(values: string[]): Record<string, StemRole["role"]> {
 }
 
 export function parseLabels(values: string[]): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out = Object.create(null) as Record<string, string>;
   for (const v of values.flatMap((x) => x.split(","))) {
     // Split at the first "=" only, so a name may itself contain "=".
     const eq = v.indexOf("=");

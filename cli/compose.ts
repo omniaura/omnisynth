@@ -187,14 +187,6 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
       }
       for (const [callIndex, call] of msg.tool_calls.entries()) {
         if (!call || typeof call !== "object") continue;
-        const toolCalls = msg.tool_calls?.filter((call) => call && typeof call === "object" && typeof call.id === "string" && call.id) ?? [];
-        messages.push({ role: "assistant", content: msg.content ?? null, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) });
-        if (!toolCalls.length) {
-          if (msg.content) opts.log(`producer: ${msg.content.slice(0, 200)}`);
-          messages.push({ role: "user", content: "Continue with tool calls only: check your code, then call submit." });
-          continue;
-        }
-        for (const [callIndex, call] of toolCalls.entries()) {
           const callId = call.id;
         if (callIndex >= 16) {
           messages.push({ role: "tool", tool_call_id: callId, content: "Error: too many tool calls in one turn (maximum 16)." });

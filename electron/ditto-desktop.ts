@@ -1,6 +1,9 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { readRegularFileBounded } from "./ipc-guard";
+
+const MAX_DITTO_ACCOUNT_BYTES = 64 * 1024;
 
 /**
  * Ditto Desktop (ditto-assistant/ditto-desktop) stores the Ditto account it
@@ -57,7 +60,7 @@ export function detectDittoDesktop(): DittoDesktopInstall | null {
     const secret = join(userdata, "secrets", "ditto-account.bin");
     if (existsSync(secret)) {
       try {
-        const parsed: unknown = JSON.parse(readFileSync(secret, "utf8"));
+        const parsed: unknown = JSON.parse(readRegularFileBounded(secret, MAX_DITTO_ACCOUNT_BYTES).toString("utf8"));
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
           const rec = parsed as Record<string, unknown>;
           const apiKey = typeof rec.apiKey === "string" && rec.apiKey.trim() ? rec.apiKey : undefined;

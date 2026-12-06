@@ -1,3 +1,5 @@
+import { errorMessage } from "../../shared/errors";
+import { readBoundedResponseJson, readBoundedResponseText } from "../../shared/http";
 import type { ChatRequest, ChatResponse, ModelInfo, OmniSynthBridge, ProviderId, ProviderInfo } from "../../shared/ipc";
 import { redactSecrets } from "../../shared/redact";
 
@@ -86,8 +88,9 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
       // Same 10-minute bound as the desktop path, still cancellable.
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10 * 60 * 1000)]),
     });
-    if (!res.ok) throw new Error(`${req.provider}: HTTP ${res.status} ${redactSecrets(await res.text(), key).slice(0, 500)}`);
-    const data = (await res.json()) as { choices?: Array<{ message: ChatResponse["message"]; finish_reason?: string }> };
+    const text = await readBoundedResponseText(res);
+    if (!res.ok) throw new Error(`${req.provider}: HTTP ${res.status} ${redactSecrets(text, key).slice(0, 500)}`);
+    const data = JSON.parse(text) as { choices?: Array<{ message: ChatResponse["message"]; finish_reason?: string }> };
     const choice = data.choices?.[0];
     if (!choice?.message) throw new Error(`${req.provider} returned no choices`);
     return { message: choice.message, finish_reason: choice.finish_reason };
@@ -98,7 +101,7 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
     if (typeof err === "object" && err !== null && "name" in err && err.name === "AbortError") {
       throw new Error("cancelled");
     }
-    throw err;
+    throw new Error(redactSecrets(errorMessage(err), browserKey(req.provider)));
   } finally {
     if (req.requestId && browserInflight.get(req.requestId) === controller) browserInflight.delete(req.requestId);
   }
@@ -119,9 +122,14 @@ export async function listModels(provider: ProviderId): Promise<ModelInfo[]> {
   const base = BROWSER_BASES[provider];
   if (!base) return [];
   const key = browserKey(provider);
-  const res = await fetch(`${base}/models`, { headers: { Accept: "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) }, redirect: "error", signal: AbortSignal.timeout(10000) });
+  let res: Response;
+  try {
+    res = await fetch(`${base}/models`, { headers: { Accept: "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) }, redirect: "error", signal: AbortSignal.timeout(10000) });
+  } catch (err) {
+    throw new Error(`${provider} /models failed: ${redactSecrets(errorMessage(err), key)}`);
+  }
   if (!res.ok) throw new Error(`${provider} /models: HTTP ${res.status}`);
-  const data = (await res.json()) as { data?: Array<{ id: string; name?: string }> };
+  const data = await readBoundedResponseJson<{ data?: Array<{ id: string; name?: string }> }>(res, 8 * 1024 * 1024);
   return (data.data ?? []).map((m) => ({ id: m.id, name: m.name }));
 }
 

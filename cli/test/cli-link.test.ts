@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyCliLink, planCliLink } from "../../electron/cli-link.ts";
@@ -79,11 +79,27 @@ test("a replace plan refuses a target that changed since it was planned", () => 
     symlinkSync("../Cellar/omnisynth/0.2.0/bin/omnisynth", target);
     assert.throws(() => applyCliLink(plan, s.launcher), /changed since the link was planned/);
     assert.equal(readlinkSync(target), "../Cellar/omnisynth/0.2.0/bin/omnisynth", "the Homebrew link is left alone");
-    // Still an OmniSynth launcher: replaced.
+    // Still an OmniSynth launcher: replaced atomically without leaving temp symlinks behind.
     rmSync(target);
     symlinkSync("/Applications/Other/OmniSynth.app/Contents/Resources/bin/omnisynth", target);
     applyCliLink(plan, s.launcher);
     assert.equal(readlinkSync(target), s.launcher);
+    assert.deepEqual(readdirSync(s.sys), ["omnisynth"], "no stale temporary link files remain after atomic replace");
+  } finally {
+    s.done();
+  }
+});
+
+test("skips a candidate bin path that is a regular file rather than a directory", () => {
+  const s = scratch();
+  try {
+    const filePath = join(s.root, "not-a-dir");
+    writeFileSync(filePath, "regular file");
+    const fallback = join(s.home, ".local", "bin");
+    const plan = planCliLink(s.launcher, { home: s.home, path: filePath, dirs: [filePath, fallback] })!;
+    assert.equal(plan.dir, fallback);
+    assert.match(plan.skipped[0], /not a directory/);
+    assert.equal(planCliLink(s.launcher, { home: s.home, path: filePath, dirs: [filePath] }), null);
   } finally {
     s.done();
   }

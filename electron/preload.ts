@@ -3,11 +3,15 @@ import { IPC, type Attachment, type BridgeCall, type BridgeGenerateArgs, type Di
 
 // Generate requests (deep links) can arrive after did-finish-load but before the
 // renderer subscribes; buffer them here, from preload time, until a handler exists.
+const MAX_PENDING_GENERATE = 16;
 const generateHandlers = new Set<(args: BridgeGenerateArgs) => void>();
 const pendingGenerate: BridgeGenerateArgs[] = [];
 ipcRenderer.on(IPC.bridgeGenerateRequest, (_e: unknown, args: BridgeGenerateArgs) => {
-  if (generateHandlers.size === 0) pendingGenerate.push(args);
-  else for (const handler of generateHandlers) handler(args);
+  if (generateHandlers.size === 0) {
+    if (pendingGenerate.length < MAX_PENDING_GENERATE) pendingGenerate.push(args);
+  } else {
+    for (const handler of generateHandlers) handler(args);
+  }
 });
 
 // Dropped files: the isolated preload world sees the real drop event before the

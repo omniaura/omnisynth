@@ -1,5 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, session, shell, type MenuItemConstructorOptions } from "electron";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -13,12 +13,16 @@ import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints
 import { deleteSecret, setSecret } from "./secrets";
 import { Bridge } from "./bridge";
 import {
+  FileTooLargeError,
   isAllowedSecretProvider,
   isBlockedDesktopSessionRequest,
   isSafeExternalUrl,
   isTrustedAppUrl,
   isValidProviderId,
+  MAX_PENDING_GENERATE,
+  parseGenerateDeepLink,
   parseQaPort,
+  readRegularFileBounded,
   sanitizeSuggestedFilename,
   validateCustomBaseUrl,
 } from "./ipc-guard";
@@ -95,24 +99,15 @@ if (!qaUserData && !cliMode) {
 }
 
 function handleDeepLink(raw: string): void {
-  try {
-    const url = new URL(raw);
-    if (url.protocol !== `${PROTOCOL}:`) return;
-    const action = url.hostname || url.pathname.replace(/^\/+/, "");
-    if (action === "generate") {
-      const args = {
-        prompt: url.searchParams.get("prompt") ?? "",
-        mode: url.searchParams.get("mode") === "iterate" ? ("iterate" as const) : url.searchParams.get("mode") === "new" ? ("new" as const) : undefined,
-        source: url.searchParams.get("source") ?? "deep-link",
-      };
-      if (win && !win.isDestroyed() && !win.webContents.isLoading()) win.webContents.send(IPC.bridgeGenerateRequest, args);
-      else pendingGenerate.push(args);
-      win?.show();
-      win?.focus();
-    }
-  } catch {
-    /* ignore malformed links */
+  const args = parseGenerateDeepLink(raw, PROTOCOL);
+  if (!args) return;
+  if (win && !win.isDestroyed() && !win.webContents.isLoading()) {
+    win.webContents.send(IPC.bridgeGenerateRequest, args);
+  } else if (pendingGenerate.length < MAX_PENDING_GENERATE) {
+    pendingGenerate.push(args);
   }
+  win?.show();
+  win?.focus();
 }
 
 if (!cliMode && !app.requestSingleInstanceLock()) app.quit();
@@ -230,18 +225,14 @@ function readAttachment(path: string): Attachment | null {
   const ext = extname(path).toLowerCase();
   const kind: Attachment["kind"] | null = IMAGE_EXT.has(ext) ? "image" : AUDIO_EXT.has(ext) ? "audio" : TEXT_EXT.has(ext) ? "text" : null;
   if (!kind) return null;
-  let size: number;
   let buf: Buffer;
   try {
-    size = statSync(path).size;
-  } catch {
-    return null; // vanished or unreadable: skip it, keep the others
-  }
-  if (size > MAX_ATTACHMENT_BYTES) throw new Error(`${basename(path)} is ${Math.round(size / 1024 / 1024)} MB; attachments are limited to ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB`);
-  try {
-    buf = readFileSync(path);
-  } catch {
-    return null;
+    buf = readRegularFileBounded(path, MAX_ATTACHMENT_BYTES);
+  } catch (err) {
+    if (err instanceof FileTooLargeError) {
+      throw new Error(`${basename(path)} is ${Math.round(err.actualBytes / 1024 / 1024)} MB; attachments are limited to ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB`);
+    }
+    return null; // vanished, unreadable, or non-regular file: skip it, keep the others
   }
   return {
     id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
@@ -291,6 +282,8 @@ function registerIpc(): void {
   ipcMain.handle(IPC.inferenceChat, (e, req: ChatRequest) => {
     assertMainFrame(e);
     if (!req || typeof req !== "object" || !isValidProviderId(req.provider)) throw new Error("invalid inference provider");
+    if (typeof req.model !== "string" || !req.model.trim()) throw new Error("invalid inference model");
+    if (!Array.isArray(req.messages)) throw new Error("invalid inference messages");
     return chat(req);
   });
   ipcMain.handle(IPC.inferenceCancel, (e, id: string) => {
@@ -337,9 +330,10 @@ function registerIpc(): void {
     try {
       await deviceLogin((code) => {
         e.sender.send(IPC.dittoLoginCode, code);
-        // Only open an https verification page; never another scheme from a network response.
+        // Only open a credential-free https verification page; never another scheme from a network response.
         try {
-          if (new URL(code.verification_url).protocol === "https:") void shell.openExternal(code.verification_url);
+          const v = new URL(code.verification_url);
+          if (v.protocol === "https:" && !v.username && !v.password) void shell.openExternal(code.verification_url);
         } catch {
           /* malformed URL: the code is still shown in Settings */
         }
@@ -383,19 +377,28 @@ function registerIpc(): void {
   // drop listener. Each grant is good for one read within a minute; anything else
   // (a path the page made up) is refused.
   const dropped = new Map<string, number>();
+  const MAX_DROPPED_GRANTS = 256;
+  const MAX_SONG_JSON_BYTES = 16 * 1024 * 1024;
   ipcMain.handle(IPC.filesGrantDropped, (e, paths: unknown) => {
     if (!isMainFrameSender(e) || !Array.isArray(paths)) return;
     const now = Date.now();
     const expires = now + 60_000;
     for (const [path, until] of dropped) if (until < now) dropped.delete(path);
-    for (const p of paths.slice(0, 64)) if (typeof p === "string" && p) dropped.set(p, expires);
+    for (const p of paths.slice(0, 64)) {
+      if (typeof p !== "string" || !p) continue;
+      if (dropped.size >= MAX_DROPPED_GRANTS && !dropped.has(p)) {
+        const oldest = dropped.keys().next().value;
+        if (oldest !== undefined) dropped.delete(oldest);
+      }
+      dropped.set(p, expires);
+    }
   });
   ipcMain.handle(IPC.filesReadPaths, (e, paths: unknown) => {
     if (!isMainFrameSender(e) || !Array.isArray(paths)) return [];
     const now = Date.now();
     // One entry per requested path, in order (null = not granted, skipped or unreadable), so the
     // renderer can match results to the dropped File objects by position, not by name.
-    const allowed = paths.map((p) => (typeof p === "string" && (dropped.get(p) ?? 0) >= now ? p : null));
+    const allowed = paths.slice(0, 64).map((p) => (typeof p === "string" && (dropped.get(p) ?? 0) >= now ? p : null));
     for (const p of allowed) if (p) dropped.delete(p);
     const read = readAttachmentsReportingSkips(allowed.filter((p): p is string => p !== null));
     let next = 0;
@@ -404,6 +407,9 @@ function registerIpc(): void {
   ipcMain.handle(IPC.filesSaveJson, async (e, suggestedName: string, json: string) => {
     assertMainFrame(e);
     if (typeof json !== "string") throw new Error("song JSON must be a string");
+    if (Buffer.byteLength(json, "utf-8") > MAX_SONG_JSON_BYTES) {
+      throw new Error(`song file exceeds maximum size of ${MAX_SONG_JSON_BYTES / 1024 / 1024} MB`);
+    }
     const safeName = sanitizeSuggestedFilename(suggestedName);
     const result = await dialog.showSaveDialog(win!, { defaultPath: safeName, filters: [{ name: "OmniSynth song", extensions: ["omnisynth.json", "json"] }] });
     if (result.canceled || !result.filePath) return null;
@@ -415,12 +421,14 @@ function registerIpc(): void {
     const result = await dialog.showOpenDialog(win!, { properties: ["openFile"], filters: [{ name: "OmniSynth song", extensions: ["json"] }] });
     if (result.canceled || !result.filePaths[0]) return null;
     const filePath = result.filePaths[0];
-    const MAX_SONG_JSON_BYTES = 16 * 1024 * 1024;
-    const size = statSync(filePath).size;
-    if (size > MAX_SONG_JSON_BYTES) {
-      throw new Error(`song file is ${Math.round(size / 1024 / 1024)} MB; song files are limited to ${MAX_SONG_JSON_BYTES / 1024 / 1024} MB`);
+    try {
+      return readRegularFileBounded(filePath, MAX_SONG_JSON_BYTES).toString("utf-8");
+    } catch (err) {
+      if (err instanceof FileTooLargeError) {
+        throw new Error(`song file is ${Math.round(err.actualBytes / 1024 / 1024)} MB; song files are limited to ${MAX_SONG_JSON_BYTES / 1024 / 1024} MB`);
+      }
+      throw err;
     }
-    return readFileSync(filePath, "utf-8");
   });
 
   ipcMain.handle(IPC.shellOpenExternal, (e, url: string) => {

@@ -242,6 +242,7 @@ test("decodeWav, encodeWav, readWavHeader, and decodeAudioFile reject crafted sa
   assert.throws(() => decodeWav(hugeChannels), /unsupported channel count 65535/);
 
   assert.throws(() => encodeWav(Array.from({ length: 65 }, () => new Float32Array(4)), 48000, 16), /too many channels/);
+  assert.throws(() => encodeWav([new Float32Array(4)], 48000, 12 as never), /unsupported bit depth/);
   assert.throws(() => encodeWav([new Float32Array(4)], 500, 16), /bad sample rate/);
   assert.throws(() => encodeWav([new Float32Array(4)], 1_000_000, 16), /bad sample rate/);
 

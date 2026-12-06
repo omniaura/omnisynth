@@ -49,7 +49,12 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   });
   const handler = async (request: Request): Promise<Response> => {
     const url = request.url;
-    if (new URL(url).origin === origin) return net.fetch(request, { bypassCustomProtocolHandlers: true });
+    const parsed = URL.parse(url);
+    if (!parsed || parsed.username || parsed.password) return Response.error();
+    if (parsed.origin === origin) {
+      if (request.method !== "GET" && request.method !== "HEAD") return Response.error();
+      return net.fetch(request, { bypassCustomProtocolHandlers: true });
+    }
     // Same as the Playwright host (route.abort): a network error, not an HTTP response.
     if (request.method !== "GET") return Response.error();
     const blocked = allowUrl(url);
@@ -59,7 +64,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
       return Response.error();
     }
     try {
-      const allowInternal = internalOrigins.has(URL.parse(url)?.origin.toLowerCase() ?? "");
+      const allowInternal = internalOrigins.has(parsed.origin.toLowerCase());
       const entry = await cachedFetch(url, Boolean(opts.offline), stats, { allowInternal });
       return new Response(new Uint8Array(entry.body), { status: entry.status, headers: { "Content-Type": entry.contentType, "Access-Control-Allow-Origin": origin } });
     } catch (error) {
@@ -84,6 +89,13 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     win.webContents.on("will-attach-webview", (event) => event.preventDefault());
     win.webContents.on("will-navigate", (event, navUrl) => {
       if (URL.parse(navUrl)?.origin !== origin) event.preventDefault();
+    });
+    win.webContents.on("will-redirect", (event, navUrl) => {
+      if (URL.parse(navUrl)?.origin !== origin) event.preventDefault();
+    });
+    // Electron's `will-frame-navigate` delivers a single Event<WebContentsWillFrameNavigateEventParams> object (`details.url` + `details.preventDefault()`).
+    win.webContents.on("will-frame-navigate", (details) => {
+      if (URL.parse(details.url)?.origin !== origin) details.preventDefault();
     });
     win.webContents.on("console-message", (event) => {
       const e = event as unknown as { level?: string; message?: string };

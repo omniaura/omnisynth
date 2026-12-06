@@ -159,26 +159,24 @@ async function edit() {
 }
 
 async function attach() {
-  // The native dialog can't be automated, and the main process reads only files the
-  // user actually dropped. So drop real files: CDP puts them on a file input (page
-  // code cannot), and dispatching a drop with them takes the same path as a user's.
+  // The native dialog can't be automated, and preload only grants trusted OS drops.
+  // Dispatch a trusted drag-and-drop through CDP so preload receives event.isTrusted === true
+  // and real file paths via Electron webUtils.getPathForFile().
   await page.waitForSelector('[data-testid="composer"]', { timeout: 15000 });
   const paths = args.includes("--files") ? args[args.indexOf("--files") + 1].split(",") : ["/tmp/omnisynth-qa/assets/mood.png", "/tmp/omnisynth-qa/assets/ref.wav", "/tmp/omnisynth-qa/assets/notes.md"];
-  const input = await page.evaluateHandle(() => {
-    const el = document.createElement("input");
-    el.type = "file";
-    el.multiple = true;
-    el.style.display = "none";
-    document.body.appendChild(el);
-    return el;
-  });
-  await input.setInputFiles(paths);
-  await page.evaluate((el) => {
-    const transfer = new DataTransfer();
-    for (const file of el.files) transfer.items.add(file);
-    document.querySelector('[data-testid="composer"]').dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }));
-    el.remove();
-  }, input);
+  const box = await page.getByTestId("composer").boundingBox();
+  if (!box) throw new Error("composer element has no bounding box");
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  const data = { items: [], files: paths, dragOperationsMask: 1 };
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send("Input.dispatchDragEvent", { type: "dragEnter", x, y, data });
+    await cdp.send("Input.dispatchDragEvent", { type: "dragOver", x, y, data });
+    await cdp.send("Input.dispatchDragEvent", { type: "drop", x, y, data });
+  } finally {
+    await cdp.detach();
+  }
   await page.waitForSelector(".attachment");
   console.log("attached:", await page.locator(".attachment").allTextContents());
   await shot("07-attachments");

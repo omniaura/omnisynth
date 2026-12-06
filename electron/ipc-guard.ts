@@ -3,7 +3,7 @@
  * policies, and desktop session network filtering. Kept free of Electron runtime
  * imports so it can be unit-tested directly under Node/Bun.
  */
-import { accessSync, closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { isIP } from "node:net";
 import { basename, isAbsolute, resolve, sep } from "node:path";
 import type { ProviderId } from "../shared/ipc";
@@ -83,15 +83,89 @@ export class FileTooLargeError extends Error {
   }
 }
 
+export interface DittoEndpointCandidate {
+  id: string;
+  slug: string;
+  name: string;
+  model: string;
+  modelMode?: string;
+  recordEnabled?: boolean;
+}
+
+/**
+ * Select a reusable OmniSynth Ditto endpoint only when privacy guarantees hold:
+ * `omnisynth*` slug, matching model, passthrough mode, and memory recording off.
+ * Endpoints omitting `modelMode`/`recordEnabled` are accepted only when they match
+ * the endpoint previously provisioned by this app.
+ */
+export function selectPrivateOmnisynthEndpoint<T extends DittoEndpointCandidate>(
+  endpoints: T[],
+  model: string,
+  ownedEndpoint?: { id?: string; slug?: string },
+): T | undefined {
+  return endpoints.find((e) => {
+    if (!e || typeof e.slug !== "string" || !e.slug.startsWith("omnisynth") || e.model !== model) return false;
+    const ours = Boolean(ownedEndpoint && ownedEndpoint.id && e.id === ownedEndpoint.id && e.slug === ownedEndpoint.slug);
+    const modeOk = e.modelMode === "passthrough" || (e.modelMode === undefined && ours);
+    const recordOk = e.recordEnabled === false || (e.recordEnabled === undefined && ours);
+    return modeOk && recordOk;
+  });
+}
+
+function isDittoVerificationHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "heyditto.ai" || h.endsWith(".heyditto.ai");
+}
+
+/** Validate a Ditto device-login verification URL before surfacing it to UI or shell.openExternal. */
+export function validateDeviceVerificationUrl(raw: unknown, apiBase: string): string {
+  if (typeof raw !== "string" || !raw.trim()) throw new Error("device login returned an empty verification URL");
+  const u = URL.parse(raw.trim());
+  if (!u) throw new Error("device login returned an invalid verification URL");
+  if (u.username || u.password) throw new Error("device login verification URL must not contain embedded credentials");
+  const api = URL.parse(apiBase);
+  if (!api) throw new Error("device login API base URL is invalid");
+  const host = u.hostname.toLowerCase();
+  const apiHost = api.hostname.toLowerCase();
+  const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  const apiIsLoopback = apiHost === "localhost" || apiHost === "127.0.0.1" || apiHost === "[::1]";
+  if (api.protocol === "https:") {
+    if (u.protocol !== "https:") throw new Error("device login verification URL must use https://");
+    if (isDittoVerificationHost(apiHost)) {
+      if (isDittoVerificationHost(host) && u.port === "") return u.href;
+      throw new Error("device login verification URL must be hosted on heyditto.ai");
+    }
+    if (u.origin === api.origin) return u.href;
+    throw new Error("device login verification URL must match the configured API origin");
+  }
+  if (api.protocol === "http:" && apiIsLoopback && u.protocol === "http:" && isLoopback) return u.href;
+  throw new Error("device login verification URL must use https://");
+}
+
+/** Clamp device-login polling timeout (30..1800 s) and interval (2..30 s) from API responses. */
+export function clampDeviceLoginTiming(expiresIn: unknown, interval: unknown): { expiresInSec: number; intervalMs: number } {
+  const rawExp = typeof expiresIn === "number" && Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 600;
+  const rawInt = typeof interval === "number" && Number.isFinite(interval) && interval > 0 ? interval : 5;
+  return {
+    expiresInSec: Math.max(30, Math.min(1800, rawExp)),
+    intervalMs: Math.max(2, Math.min(30, rawInt)) * 1000,
+  };
+}
+
 /**
  * Safely read a regular file up to `maxBytes` without blocking on FIFOs/devices
  * or falling prey to a stat->read TOCTOU swap/growth race.
+ * Pass `{ noFollow: true }` to refuse symlinks (`lstatSync` + `O_NOFOLLOW`).
  */
-export function readRegularFileBounded(filePath: string, maxBytes: number): Buffer {
-  const pre = statSync(filePath);
+export function readRegularFileBounded(filePath: string, maxBytes: number, opts: { noFollow?: boolean } = {}): Buffer {
+  const pre = opts.noFollow ? lstatSync(filePath) : statSync(filePath);
+  if (opts.noFollow && pre.isSymbolicLink()) throw new Error(`${basename(filePath)}: symlinks are not allowed`);
   if (!pre.isFile()) throw new Error(`${basename(filePath)}: not a regular file`);
   if (pre.size > maxBytes) throw new FileTooLargeError(filePath, pre.size, maxBytes);
-  const flags = constants.O_RDONLY | (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
+  const flags =
+    constants.O_RDONLY |
+    (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0) |
+    (opts.noFollow && typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
   const fd = openSync(filePath, flags);
   try {
     const st = fstatSync(fd);
@@ -357,21 +431,33 @@ const SENSITIVE_HOME_REL_DIRS = [
   ".config/gh",
   ".config/gcloud",
   ".config/opencode",
+  ".config/1Password",
+  ".config/google-chrome",
+  ".config/chromium",
+  ".config/BraveSoftware",
+  ".password-store",
+  ".mozilla",
   ".local/share/opencode",
   "Library/Keychains",
   "Library/Cookies",
   "Library/Safari",
   "Library/Messages",
   "Library/Mail",
+  "Library/Group Containers",
   "Library/Application Support/Ditto",
   "Library/Application Support/OmniSynth",
   "Library/Application Support/T3 Code",
   "Library/Application Support/Google/Chrome",
   "Library/Application Support/Firefox",
+  "Library/Application Support/1Password",
+  "Library/Application Support/Bitwarden",
+  "Library/Application Support/BraveSoftware",
+  "Library/Application Support/Arc",
+  "Library/Application Support/Microsoft Edge",
 ];
 
-const SENSITIVE_XDG_CONFIG_SUBDIRS = ["heyditto", "omnisynth", "gh", "gcloud", "opencode"];
-const SENSITIVE_SYSTEM_DIRS = ["/etc", "/private/etc", "/var/db", "/private/var/db", "/dev", "/private/var/run"];
+const SENSITIVE_XDG_CONFIG_SUBDIRS = ["heyditto", "omnisynth", "gh", "gcloud", "opencode", "1Password"];
+const SENSITIVE_SYSTEM_DIRS = ["/etc", "/private/etc", "/var/db", "/private/var/db", "/dev", "/private/var/run", "/var/run", "/run", "/proc", "/sys"];
 
 const SENSITIVE_BASENAMES = new Set([
   "secrets.json",
@@ -379,6 +465,10 @@ const SENSITIVE_BASENAMES = new Set([
   "auth.json",
   "credentials.json",
   "settings.json",
+  "cookies",
+  "login data",
+  "key4.db",
+  "logins.json",
   "id_rsa",
   "id_ed25519",
   "id_ecdsa",
@@ -486,7 +576,7 @@ function isPublicHttpsHost(hostname: string): boolean {
  */
 export function isBlockedStrudelFrameRequest(requestUrl: string, method: string, bridgeOrigin: string): boolean {
   const u = URL.parse(requestUrl);
-  if (!u) return true;
+  if (!u || u.username || u.password) return true;
   if (u.protocol === "data:" || u.protocol === "blob:") return false;
   const upperMethod = method.toUpperCase();
   if (upperMethod !== "GET" && upperMethod !== "HEAD") return true;
@@ -515,7 +605,7 @@ export interface DesktopRequestContext {
  */
 export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): boolean {
   const u = URL.parse(ctx.url);
-  if (!u) return true;
+  if (!u || u.username || u.password) return true;
   if (u.protocol === "devtools:" || u.protocol === "chrome-extension:") return false;
   if (ctx.devUrl) {
     const dev = URL.parse(ctx.devUrl);

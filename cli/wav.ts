@@ -21,6 +21,7 @@ export interface DecodedWav {
 export function encodeWav(channels: Float32Array[], sampleRate: number, bitDepth: BitDepth = 16): Uint8Array {
   if (!channels.length) throw new Error("encodeWav: no channels");
   if (channels.length > MAX_WAV_CHANNELS) throw new Error(`encodeWav: too many channels (${channels.length} > ${MAX_WAV_CHANNELS})`);
+  if (bitDepth !== 16 && bitDepth !== 24 && bitDepth !== 32) throw new Error(`encodeWav: unsupported bit depth ${String(bitDepth)}`);
   const frames = channels[0].length;
   for (const c of channels) if (c.length !== frames) throw new Error("encodeWav: channels differ in length");
   if (!Number.isInteger(sampleRate) || sampleRate < MIN_WAV_SAMPLE_RATE || sampleRate > MAX_WAV_SAMPLE_RATE) throw new Error(`encodeWav: bad sample rate ${sampleRate}`);

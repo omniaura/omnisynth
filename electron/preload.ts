@@ -22,6 +22,7 @@ let pendingGrant: Promise<unknown> = Promise.resolve();
 window.addEventListener(
   "drop",
   (event) => {
+    if (!event.isTrusted) return;
     const paths = Array.from(event.dataTransfer?.files ?? [])
       .map((file) => webUtils.getPathForFile(file))
       .filter(Boolean);

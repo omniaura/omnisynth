@@ -111,16 +111,23 @@ describe("orchestrate argument parsing and bounds", () => {
     assert.equal(capped.totalCount, MAX_TOOL_CALLS_PER_TURN + 5);
   });
 
-  test("completeMessages tolerates malformed tool_calls missing function metadata", () => {
+  test("completeMessages tolerates malformed tool_calls missing function metadata and drops null/id-less entries", () => {
     const out = completeMessages([
       {
         role: "assistant",
         content: null,
-        tool_calls: [{ id: "bad-1", type: "function", function: undefined as unknown as { name: string; arguments: string } }],
+        tool_calls: [
+          null as unknown as ChatToolCall,
+          { id: "", type: "function", function: { name: "x", arguments: "{}" } },
+          { id: "bad-1", type: "function", function: undefined as unknown as { name: string; arguments: string } },
+        ],
       },
     ]);
     assert.equal(out.length, 2);
+    assert.equal(out[0].tool_calls?.length, 1);
+    assert.equal(out[0].tool_calls?.[0].id, "bad-1");
     assert.equal(out[1].role, "tool");
+    assert.equal(out[1].tool_call_id, "bad-1");
     assert.equal(out[1].name, "unknown");
   });
 });

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildLoginEnvCommand,
+  clampDeviceLoginTiming,
   FileTooLargeError,
   isAllowedBridgeHost,
   isAllowedSecretProvider,
@@ -26,7 +27,9 @@ import {
   resolveAllowedBridgeAttachmentPath,
   resolveSafeLoginShell,
   sanitizeSuggestedFilename,
+  selectPrivateOmnisynthEndpoint,
   validateCustomBaseUrl,
+  validateDeviceVerificationUrl,
 } from "../../electron/ipc-guard.ts";
 import { formatGenerateConsent } from "../../shared/consent.ts";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../../shared/ditto-cli-login.ts";
@@ -687,4 +690,82 @@ test("cli/png handles zero duration and prototype keys without NaN or crashes", 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("Pass 10: Ditto endpoint privacy, device-login URL/timing bounds, noFollow reads, /proc & credential-URL blocks", () => {
+  // 1. selectPrivateOmnisynthEndpoint never reuses recording, non-passthrough, or unverified endpoints.
+  const endpoints = [
+    { id: "ep-rec", slug: "omnisynth-rec", name: "OmniSynth", model: "m1", modelMode: "passthrough", recordEnabled: true },
+    { id: "ep-agent", slug: "omnisynth-agent", name: "OmniSynth", model: "m1", modelMode: "agent", recordEnabled: false },
+    { id: "ep-unknown", slug: "omnisynth-unk", name: "OmniSynth", model: "m1" },
+    { id: "ep-priv", slug: "omnisynth-priv", name: "OmniSynth", model: "m1", modelMode: "passthrough", recordEnabled: false },
+  ];
+  assert.equal(selectPrivateOmnisynthEndpoint(endpoints, "m1")?.id, "ep-priv");
+  assert.equal(selectPrivateOmnisynthEndpoint(endpoints.slice(0, 3), "m1"), undefined);
+  assert.equal(selectPrivateOmnisynthEndpoint(endpoints.slice(0, 3), "m1", { id: "ep-unknown", slug: "omnisynth-unk" })?.id, "ep-unknown");
+  assert.equal(selectPrivateOmnisynthEndpoint([endpoints[0]], "m1", { id: "ep-rec", slug: "omnisynth-rec" }), undefined);
+
+  // 2. validateDeviceVerificationUrl & clampDeviceLoginTiming enforce trusted Ditto hosts, block credentials, and cap polling bounds.
+  assert.equal(validateDeviceVerificationUrl("https://app.heyditto.ai/device?code=ABCD", "https://api.heyditto.ai"), "https://app.heyditto.ai/device?code=ABCD");
+  assert.equal(validateDeviceVerificationUrl("https://heyditto.ai/device?code=ABCD", "https://api.heyditto.ai"), "https://heyditto.ai/device?code=ABCD");
+  assert.equal(validateDeviceVerificationUrl("https://ditto.internal.example/device?code=ABCD", "https://ditto.internal.example"), "https://ditto.internal.example/device?code=ABCD");
+  assert.equal(validateDeviceVerificationUrl("http://127.0.0.1:4000/device", "http://127.0.0.1:4000"), "http://127.0.0.1:4000/device");
+  for (const bad of [
+    "https://evil.example/device?code=ABCD",
+    "https://evilheyditto.ai/device?code=ABCD",
+    "https://heyditto.ai.evil.com/device?code=ABCD",
+    "https://app.heyditto.ai:8443/device?code=ABCD",
+    "http://app.heyditto.ai/device",
+    "http://127.0.0.1:4000/device",
+    "https://user:pass@app.heyditto.ai/device",
+    "file:///Applications/Calculator.app",
+    "javascript:alert(1)",
+    "",
+  ]) {
+    assert.throws(() => validateDeviceVerificationUrl(bad, "https://api.heyditto.ai"), `should reject ${bad}`);
+  }
+  assert.throws(() => validateDeviceVerificationUrl("https://evil.example/device", "https://ditto.internal.example"), "custom API base must reject other hosts");
+  assert.deepEqual(clampDeviceLoginTiming(1e9, 1e9), { expiresInSec: 1800, intervalMs: 30_000 });
+  assert.deepEqual(clampDeviceLoginTiming(5, 0.1), { expiresInSec: 30, intervalMs: 2000 });
+  assert.deepEqual(clampDeviceLoginTiming(undefined, Number.NaN), { expiresInSec: 600, intervalMs: 5000 });
+
+  // 3. readRegularFileBounded with { noFollow: true } refuses symlinks.
+  const root = mkdtempSync(join(tmpdir(), "omnisynth-nofollow-"));
+  try {
+    const target = join(root, "real.json");
+    const link = join(root, "link.json");
+    writeFileSync(target, '{"ok":true}');
+    symlinkSync(target, link);
+    assert.equal(readRegularFileBounded(target, 1024, { noFollow: true }).toString("utf8"), '{"ok":true}');
+    assert.throws(() => readRegularFileBounded(link, 1024, { noFollow: true }), /symlinks are not allowed/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  // 4. resolveAllowedBridgeAttachmentPath blocks /proc, /sys, password managers, browser profiles, and Group Containers.
+  const mockOpts = { home: "/Users/alice", resolveReal: (p: string) => p, isRegularFile: () => true };
+  for (const blocked of [
+    "/proc/self/environ",
+    "/sys/class/net/eth0/address",
+    "/Users/alice/Library/Group Containers/2BUA8C4S2C.com.1password/vault.txt",
+    "/Users/alice/.config/1Password/vault.txt",
+    "/Users/alice/.password-store/work.gpg",
+    "/Users/alice/Library/Application Support/1Password/data.txt",
+    "/Users/alice/Library/Application Support/Bitwarden/data.json",
+    "/Users/alice/Library/Application Support/Arc/User Data/Default/Cookies",
+    "/Users/alice/Documents/Login Data",
+    "/Users/alice/Documents/key4.db",
+  ]) {
+    assert.equal(resolveAllowedBridgeAttachmentPath(blocked, mockOpts).ok, false, `should block ${blocked}`);
+  }
+
+  // 5. Desktop session & Strudel frame policies block embedded credentials on all URLs.
+  const bridgeOrigin = "http://127.0.0.1:41234";
+  const appIndexUrl = "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/index.html";
+  assert.equal(isBlockedStrudelFrameRequest("https://user:pass@raw.githubusercontent.com/a.json", "GET", bridgeOrigin), true);
+  assert.equal(isBlockedStrudelFrameRequest(`http://user:pass@127.0.0.1:41234/strudel/index.html`, "GET", bridgeOrigin), true);
+  assert.equal(
+    isBlockedDesktopSessionRequest({ url: "https://user:pass@fonts.googleapis.com/css2", method: "GET", frameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }),
+    true,
+  );
 });

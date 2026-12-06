@@ -92,7 +92,7 @@ window.addEventListener("message", (event) => {
       if (error || !pattern || typeof pattern.queryArc !== "function") { hush(); playing = false; throw new Error(error || "Code did not produce a Strudel pattern."); }
       // Probe a 1/32-cycle slice first so runaway fast()/setcps() patterns are stopped before querying a full cycle.
       const probe = pattern.queryArc(0, 1 / 32);
-      if (!_isArray(probe) || probe.length > MAX_STRUDEL_CYCLE_EVENTS) {
+      if (!_isArray(probe) || probe.length > MAX_STRUDEL_CYCLE_EVENTS / 32) {
         hush();
         playing = false;
         throw new Error(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);

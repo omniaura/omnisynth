@@ -75,7 +75,13 @@ export function readDiscovery(): Discovery | null {
   } catch {
     return null;
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Best-effort close; do not let cleanup errors escape readDiscovery.
+      }
+    }
   }
 }
 

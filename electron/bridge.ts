@@ -538,7 +538,8 @@ function readJson(req: IncomingMessage): Promise<unknown> {
       finish(() => reject(new Error("body timeout")));
     }, MAX_BODY_READ_MS);
     req.on("data", (c: Buffer) => {
-      if (settled) return;
+      timer.refresh();
+      size += c.length;
       size += c.length;
       if (size > MAX_BODY_BYTES) {
         // Keep the socket so the caller still gets a 413: stop buffering and drain the rest.

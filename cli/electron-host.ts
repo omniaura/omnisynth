@@ -93,8 +93,8 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     win.webContents.on("will-redirect", (event, navUrl) => {
       if (URL.parse(navUrl)?.origin !== origin) event.preventDefault();
     });
-    win.webContents.on("will-frame-navigate", (details) => {
-      if (URL.parse(details.url)?.origin !== origin) details.preventDefault();
+    win.webContents.on("will-frame-navigate", (event, details) => {
+      if (URL.parse(details.url)?.origin !== origin) event.preventDefault();
     });
     win.webContents.on("console-message", (event) => {
       const e = event as unknown as { level?: string; message?: string };

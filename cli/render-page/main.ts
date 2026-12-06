@@ -848,6 +848,11 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
   if (!_isInteger(opts.sampleRate) || opts.sampleRate < 8000 || opts.sampleRate > 192000) {
     return { ok: false, error: `invalid sampleRate ${opts.sampleRate}`, logs: [] };
   }
+  const maxPageRenderFrames = Math.floor((1.5 * 1024 ** 3) / (2 * 4));
+  const renderFrames = Math.ceil(opts.seconds * opts.sampleRate);
+  if (renderFrames > maxPageRenderFrames) {
+    return { ok: false, error: `render exceeds ${maxPageRenderFrames} stereo frames`, logs: [] };
+  }
   window.__omnisynthReseed?.(opts.seed);
   // A native OfflineAudioContext (rather than Tone's wrapped one) so the render can be suspended deterministically.
   const raw = new OfflineAudioContext(2, Math.max(1, Math.ceil(opts.seconds * opts.sampleRate)), opts.sampleRate);

@@ -540,6 +540,7 @@ function readJson(req: IncomingMessage): Promise<unknown> {
     req.on("data", (c: Buffer) => {
       timer.refresh();
       size += c.length;
+      if (size > MAX_BODY_BYTES) {
       size += c.length;
       if (size > MAX_BODY_BYTES) {
         // Keep the socket so the caller still gets a 413: stop buffering and drain the rest.

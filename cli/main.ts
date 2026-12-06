@@ -662,7 +662,10 @@ async function run(argv: string[]): Promise<number> {
       const type = str(flags, "type");
       const filter = str(flags, "filter")?.toLowerCase();
       if (type === "banks") {
-        const payload = { cache: cacheDir().replace(process.env.HOME ?? "\u0000", "~"), banks: BANK_PRESETS };
+        const dir = cacheDir();
+        const home = (process.platform === "win32" ? process.env.USERPROFILE : process.env.HOME)?.replace(/[/\\]+$/, "");
+        const displayCache = home && (dir === home || dir.startsWith(`${home}/`) || dir.startsWith(`${home}\\`)) ? `~${dir.slice(home.length)}` : dir;
+        const payload = { cache: displayCache, banks: BANK_PRESETS };
         out(json, payload, () => Object.entries(BANK_PRESETS).map(([k, v]) => `${k.padEnd(20)} ${v.description}\n${"".padEnd(20)} license: ${v.license}`).join("\n"));
         return 0;
       }

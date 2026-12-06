@@ -11,7 +11,7 @@
  */
 import type { BrowserWindow as ElectronWindow, Session } from "electron";
 import { cachedFetch, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
-import { ensureRenderPage, initScript, serve, type HostOptions, type RenderHost, type RenderPage } from "./browser.ts";
+import { ensureRenderPage, initScript, isAllowedRenderNavUrl, serve, type HostOptions, type RenderHost, type RenderPage } from "./browser.ts";
 
 /** Run `fn(arg)` in the page and return its (awaited) result, preserving page-side error messages. */
 function evaluator(win: ElectronWindow): RenderPage {
@@ -56,7 +56,9 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
       return net.fetch(request, { bypassCustomProtocolHandlers: true });
     }
     // Same as the Playwright host (route.abort): a network error, not an HTTP response.
-    if (request.method !== "GET") return Response.error();
+    if (request.method !== "GET" || request.mode === "navigate" || request.destination === "document" || request.destination === "iframe") {
+      return Response.error();
+    }
     const blocked = allowUrl(url);
     if (blocked) {
       stats.failures.push(`${url} (blocked: ${blocked})`);
@@ -88,14 +90,14 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     win.webContents.on("will-attach-webview", (event) => event.preventDefault());
     win.webContents.on("will-navigate", (event, navUrl) => {
-      if (URL.parse(navUrl)?.origin !== origin) event.preventDefault();
+      if (!isAllowedRenderNavUrl(navUrl, origin)) event.preventDefault();
     });
     win.webContents.on("will-redirect", (event, navUrl) => {
-      if (URL.parse(navUrl)?.origin !== origin) event.preventDefault();
+      if (!isAllowedRenderNavUrl(navUrl, origin)) event.preventDefault();
     });
     // Electron's `will-frame-navigate` delivers a single Event<WebContentsWillFrameNavigateEventParams> object (`details.url` + `details.preventDefault()`).
     win.webContents.on("will-frame-navigate", (details) => {
-      if (URL.parse(details.url)?.origin !== origin) details.preventDefault();
+      if (!isAllowedRenderNavUrl(details.url, origin)) details.preventDefault();
     });
     win.webContents.on("console-message", (event) => {
       const e = event as unknown as { level?: string; message?: string };

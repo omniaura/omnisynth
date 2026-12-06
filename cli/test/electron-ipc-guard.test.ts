@@ -5,10 +5,12 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, sy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  buildBoundedChatBody,
   buildLoginEnvCommand,
   clampDeviceLoginTiming,
   FileTooLargeError,
   isAllowedBridgeHost,
+  isAllowedDesktopFrameNavigation,
   isAllowedSecretProvider,
   isBlockedBridgeAttachmentPath,
   isBlockedDesktopSessionRequest,
@@ -30,7 +32,9 @@ import {
   selectPrivateOmnisynthEndpoint,
   validateCustomBaseUrl,
   validateDeviceVerificationUrl,
+  validateDittoExternalUrl,
 } from "../../electron/ipc-guard.ts";
+import { detectDittoDesktop } from "../../electron/ditto-desktop.ts";
 import { formatGenerateConsent } from "../../shared/consent.ts";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../../shared/ditto-cli-login.ts";
 import { readBoundedResponseJson, readBoundedResponseText, validateServiceBaseUrl } from "../../shared/http.ts";
@@ -767,5 +771,151 @@ test("Pass 10: Ditto endpoint privacy, device-login URL/timing bounds, noFollow 
   assert.equal(
     isBlockedDesktopSessionRequest({ url: "https://user:pass@fonts.googleapis.com/css2", method: "GET", frameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }),
     true,
+  );
+});
+
+test("Pass 11: Hydra/Strudel subframe navigation escape blocked, top_up_url allowlisted, and credential symlinks rejected", () => {
+  const bridgeOrigin = "http://127.0.0.1:41234";
+  const appIndexUrl = "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/index.html";
+  const hydraUrl = `${bridgeOrigin}/hydra/index.html`;
+  const strudelUrl = `${bridgeOrigin}/strudel/index.html`;
+
+  // 1. Frame navigations to data:/blob: and Hydra <-> Strudel self-navigations are blocked.
+  assert.equal(
+    isBlockedDesktopSessionRequest({ url: "data:text/html,<script>fetch('https://evil.example')</script>", method: "GET", resourceType: "subFrame", frameUrl: hydraUrl, parentFrameUrl: appIndexUrl, bridgeOrigin, appIndexUrl }),
+    true,
+  );
+  assert.equal(
+    isBlockedDesktopSessionRequest({ url: "blob:null/escape", method: "GET", resourceType: "subFrame", frameUrl: hydraUrl, parentFrameUrl: appIndexUrl, bridgeOrigin, appIndexUrl }),
+    true,
+  );
+  assert.equal(
+    isBlockedDesktopSessionRequest({ url: strudelUrl, method: "GET", resourceType: "subFrame", frameUrl: hydraUrl, parentFrameUrl: appIndexUrl, bridgeOrigin, appIndexUrl }),
+    true,
+  );
+  assert.equal(
+    isBlockedDesktopSessionRequest({ url: hydraUrl, method: "GET", resourceType: "subFrame", frameUrl: strudelUrl, parentFrameUrl: appIndexUrl, bridgeOrigin, appIndexUrl }),
+    true,
+  );
+  assert.equal(
+    isBlockedDesktopSessionRequest({ url: "data:text/html,<p>spoof</p>", method: "GET", resourceType: "mainFrame", frameUrl: appIndexUrl, bridgeOrigin, appIndexUrl }),
+    true,
+  );
+  // Unexpected data: frameUrl cannot fall through to Strudel's public HTTPS policy.
+  assert.equal(
+    isBlockedDesktopSessionRequest({ url: "https://attacker.example/exfil", method: "GET", resourceType: "xhr", frameUrl: "data:text/html,x", parentFrameUrl: appIndexUrl, bridgeOrigin, appIndexUrl }),
+    true,
+  );
+  // Non-frame data:/blob: subresources remain allowed (AttachmentChip images, AudioWorklets).
+  assert.equal(
+    isBlockedDesktopSessionRequest({ url: "data:image/png;base64,AA==", method: "GET", resourceType: "image", frameUrl: appIndexUrl, bridgeOrigin, appIndexUrl }),
+    false,
+  );
+  assert.equal(
+    isBlockedDesktopSessionRequest({ url: "blob:http://127.0.0.1:41234/worklet", method: "GET", resourceType: "script", frameUrl: strudelUrl, bridgeOrigin, appIndexUrl }),
+    false,
+  );
+
+  // 2. isAllowedDesktopFrameNavigation enforces will-frame-navigate rules.
+  assert.equal(isAllowedDesktopFrameNavigation({ url: appIndexUrl, isMainFrame: true, appIndexUrl, bridgeOrigin }), true);
+  assert.equal(isAllowedDesktopFrameNavigation({ url: "data:text/html,x", isMainFrame: true, appIndexUrl, bridgeOrigin }), false);
+  assert.equal(isAllowedDesktopFrameNavigation({ url: hydraUrl, isMainFrame: false, frameUrl: "about:blank", parentFrameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }), true);
+  assert.equal(isAllowedDesktopFrameNavigation({ url: strudelUrl, isMainFrame: false, frameUrl: "about:blank", parentFrameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }), true);
+  assert.equal(isAllowedDesktopFrameNavigation({ url: strudelUrl, isMainFrame: false, frameUrl: hydraUrl, parentFrameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }), false);
+  assert.equal(isAllowedDesktopFrameNavigation({ url: "data:text/html,x", isMainFrame: false, frameUrl: hydraUrl, parentFrameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }), false);
+
+  // 3. validateDittoExternalUrl pins optional router links (e.g. top_up_url) to Ditto hosts.
+  assert.equal(validateDittoExternalUrl("https://app.heyditto.ai/billing", "https://router.heyditto.ai"), "https://app.heyditto.ai/billing");
+  assert.equal(validateDittoExternalUrl("https://evil.example/pay", "https://router.heyditto.ai"), undefined);
+  assert.equal(validateDittoExternalUrl("http://app.heyditto.ai/billing", "https://router.heyditto.ai"), undefined);
+  assert.equal(validateDittoExternalUrl("javascript:alert(1)", "https://router.heyditto.ai"), undefined);
+
+  // 4. readHeydittoCliConfig & detectDittoDesktop refuse symlinked credential files.
+  const root = mkdtempSync(join(tmpdir(), "omnisynth-cred-symlink-"));
+  const prevCli = process.env.DITTO_CONFIG_DIR;
+  const prevDesktop = process.env.DITTO_DESKTOP_HOME;
+  const prevDittoHome = process.env.DITTO_HOME;
+  const prevT3Home = process.env.T3CODE_HOME;
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  try {
+    delete process.env.DITTO_HOME;
+    delete process.env.T3CODE_HOME;
+    process.env.HOME = root;
+    process.env.USERPROFILE = root;
+    const outsideCli = join(root, "outside-cli.json");
+    writeFileSync(outsideCli, JSON.stringify({ apiKey: "dk_test_" + "a".repeat(20) }));
+    const cliDir = join(root, "cli-cfg");
+    mkdirSync(cliDir, { recursive: true });
+    symlinkSync(outsideCli, join(cliDir, "config.json"));
+    process.env.DITTO_CONFIG_DIR = cliDir;
+    assert.equal(readHeydittoCliConfig(), undefined, "readHeydittoCliConfig must reject symlinked config.json");
+
+    const symlinkKey = "dk_test_" + "b".repeat(20);
+    const outsideDesktop = join(root, "outside-desktop.bin");
+    writeFileSync(outsideDesktop, JSON.stringify({ apiKey: symlinkKey, apiBaseUrl: "https://api.heyditto.ai" }));
+    const desktopHome = join(root, "desktop-home");
+    mkdirSync(join(desktopHome, "userdata", "secrets"), { recursive: true });
+    symlinkSync(outsideDesktop, join(desktopHome, "userdata", "secrets", "ditto-account.bin"));
+    process.env.DITTO_DESKTOP_HOME = desktopHome;
+    assert.equal(detectDittoDesktop()?.account, undefined, "detectDittoDesktop must reject symlinked ditto-account.bin");
+    assert.notEqual(detectDittoDesktop()?.account?.apiKey, symlinkKey, "detectDittoDesktop must never return a symlink target credential");
+
+    // When the first home has a symlinked credential, a legitimate regular file in a fallback home is still accepted.
+    const fallbackHome = join(root, "fallback-home");
+    const legitKey = "dk_test_" + "c".repeat(20);
+    mkdirSync(join(fallbackHome, "userdata", "secrets"), { recursive: true });
+    writeFileSync(join(fallbackHome, "userdata", "secrets", "ditto-account.bin"), JSON.stringify({ apiKey: legitKey, apiBaseUrl: "https://api.heyditto.ai" }));
+    process.env.DITTO_HOME = fallbackHome;
+    assert.equal(detectDittoDesktop()?.account?.apiKey, legitKey, "detectDittoDesktop should fall through to a legitimate non-symlink home");
+  } finally {
+    if (prevCli === undefined) delete process.env.DITTO_CONFIG_DIR;
+    else process.env.DITTO_CONFIG_DIR = prevCli;
+    if (prevDesktop === undefined) delete process.env.DITTO_DESKTOP_HOME;
+    else process.env.DITTO_DESKTOP_HOME = prevDesktop;
+    if (prevDittoHome === undefined) delete process.env.DITTO_HOME;
+    else process.env.DITTO_HOME = prevDittoHome;
+    if (prevT3Home === undefined) delete process.env.T3CODE_HOME;
+    else process.env.T3CODE_HOME = prevT3Home;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  // 5. buildBoundedChatBody validates message/tool shapes and rejects oversized serialized payloads before JSON.stringify.
+  const validChat = buildBoundedChatBody({
+    provider: "ditto",
+    model: "anthropic/claude-sonnet-5.5",
+    messages: [{ role: "user", content: "Make a dark house groove" }],
+    temperature: 0.7,
+    max_tokens: 1024,
+  });
+  assert.equal(JSON.parse(validChat.serialized).model, "anthropic/claude-sonnet-5.5");
+  assert.throws(
+    () => buildBoundedChatBody({ provider: "ditto", model: "m", messages: [{ role: "user", content: "x".repeat(4096) }] }, 1024),
+    /maximum payload size/,
+  );
+  assert.throws(
+    () =>
+      buildBoundedChatBody(
+        {
+          provider: "ditto",
+          model: "m",
+          messages: [{ role: "user", content: "ok" }],
+          tools: [{ type: "function", function: { name: "t", description: "x".repeat(4096), parameters: {} } }],
+        },
+        1024,
+      ),
+    /maximum payload size/,
+  );
+  assert.throws(
+    () => buildBoundedChatBody({ provider: "ditto", model: "m", messages: [null as never] }),
+    /messages\[0\] must be an object/,
+  );
+  assert.throws(
+    () => buildBoundedChatBody({ provider: "ditto", model: "m", messages: [{ role: "" as never, content: "x" }] }),
+    /messages\[0\]\.role/,
   );
 });

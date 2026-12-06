@@ -72,11 +72,14 @@ test("main renderer CSP disables objects, base-uri, and form-action", () => {
   assert.match(csp!, /form-action 'none'/);
 });
 
-test("hydra scope uses own-property checks rather than prototype-chain 'in' lookups", () => {
+test("hydra scope uses own-property checks, binds primordials, and avoids wildcard postMessage on dev origins", () => {
   const src = read("hydra/main.ts");
-  assert.match(src, /Object\.hasOwn\(live,\s*key\)/);
-  assert.match(src, /Object\.hasOwn\(synth,\s*key\)/);
+  assert.match(src, /const _ObjectHasOwn = Object\.hasOwn/);
+  assert.match(src, /_ObjectHasOwn\(live,\s*key\)/);
+  assert.match(src, /_ObjectHasOwn\(synth,\s*key\)/);
   assert.doesNotMatch(src, /key\s+in\s+(live|synth)\b/);
+  assert.match(src, /initialReplyOrigin/);
+  assert.match(src, /const _isSafeInteger = Number\.isSafeInteger/);
 });
 
 test("strudel iframe caps pattern event density, binds primordials, and avoids wildcard postMessage on dev origins", () => {

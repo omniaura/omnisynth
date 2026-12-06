@@ -92,7 +92,14 @@ export function serve(headScript?: string, opts: { allowHttpOrigins?: string[] }
       res.end();
       return;
     }
-    const raw = new URL(req.url ?? "/", "http://x").pathname;
+    let raw: string;
+    try {
+      raw = new URL(req.url ?? "/", "http://x").pathname;
+    } catch {
+      res.statusCode = 400;
+      res.end();
+      return;
+    }
     let path: string;
     try {
       path = decodeURIComponent(raw);
@@ -132,6 +139,7 @@ export function serve(headScript?: string, opts: { allowHttpOrigins?: string[] }
     if (req.method === "HEAD") res.end();
     else res.end(body);
   });
+  server.headersTimeout = 15_000;
   return new Promise((ok, fail) => {
     server.once("error", fail);
     server.listen(0, "127.0.0.1", () => {
@@ -230,14 +238,49 @@ export function playwrightChromium(): { version: string | null; revision: string
   return { version, revision, dir, installed: Boolean(dir && existsSync(join(dir, "INSTALLATION_COMPLETE"))) };
 }
 
+/** True only for credential-free navigations targeting the local render page itself. */
+export function isAllowedRenderNavUrl(rawUrl: string, origin: string): boolean {
+  const u = URL.parse(rawUrl);
+  if (!u || u.username || u.password || u.origin !== origin) return false;
+  return u.pathname === "/index.html" || u.pathname === "/";
+}
+
+/**
+ * Decide how the Playwright render host routes a request:
+ * - `"continue"`: local render-page asset or non-navigation data:/blob: resource
+ * - `"fetch"`: external public/allowed HTTP(S) GET asset routed through the sample cache
+ * - `"abort"`: blocked navigation (data:/blob:/external), popup, credentialed URL, or non-GET request
+ */
+export function classifyRenderRoute(
+  url: string,
+  method: string,
+  origin: string,
+  isNavigation: boolean,
+): "continue" | "fetch" | "abort" {
+  const parsed = URL.parse(url);
+  if (!parsed || parsed.username || parsed.password) return "abort";
+  const upperMethod = method.toUpperCase();
+  if (isNavigation) {
+    return upperMethod === "GET" && isAllowedRenderNavUrl(url, origin) ? "continue" : "abort";
+  }
+  if (parsed.protocol === "data:" || parsed.protocol === "blob:") return "continue";
+  if (parsed.origin === origin) {
+    return upperMethod === "GET" || upperMethod === "HEAD" ? "continue" : "abort";
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || upperMethod !== "GET") return "abort";
+  return "fetch";
+}
+
 /** Download Playwright's headless Chromium into the user cache (`omnisynth setup`). */
 export function installPlaywrightChromium(log: (m: string) => void = (m) => process.stderr.write(m + "\n")): void {
   const pkg = playwrightPackageDir();
   if (!pkg) throw new Error("playwright-core is not installed next to the CLI; reinstall omnisynth");
   log(`downloading headless Chromium (~90 MB, one time) into the Playwright cache…`);
+  const env = sanitizedBrowserEnv();
+  if (inElectronMain()) env.ELECTRON_RUN_AS_NODE = "1";
   const r = spawnSync(process.execPath, [join(pkg, "cli.js"), "install", PLAYWRIGHT_BROWSER], {
     stdio: ["ignore", "inherit", "inherit"],
-    env: inElectronMain() ? { ...process.env, ELECTRON_RUN_AS_NODE: "1" } : process.env,
+    env,
   });
   if (r.status !== 0) throw new Error(`Chromium download failed (exit ${r.status ?? r.signal}); retry with: omnisynth setup`);
 }
@@ -295,10 +338,11 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
       void ws.close({ code: 1008, reason: "WebSockets are blocked in the render host" });
     });
     await context.route("**/*", async (route) => {
-      const url = route.request().url();
-      // Compare parsed origins: a prefix match would let http://127.0.0.1:PORT@other.host/ through.
-      if (url.startsWith("data:") || url.startsWith("blob:") || URL.parse(url)?.origin === origin) return route.continue();
-      if (!/^https?:/.test(url) || route.request().method() !== "GET") return route.abort();
+      const req = route.request();
+      const url = req.url();
+      const action = classifyRenderRoute(url, req.method(), origin, req.isNavigationRequest());
+      if (action === "continue") return route.continue();
+      if (action === "abort") return route.abort();
       const blocked = allowUrl(url);
       if (blocked) {
         stats.failures.push(`${url} (blocked: ${blocked})`);
@@ -316,6 +360,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     });
     const openPage = async () => {
       const page = await context.newPage();
+      page.on("popup", (popup) => void popup.close().catch(() => {}));
       page.on("pageerror", (error) => log(`page error: ${error.message}`));
       await page.goto(`${origin}/index.html`);
       await page.waitForFunction(() => document.title === "omnisynth-render-ready", undefined, { timeout: 30000 });

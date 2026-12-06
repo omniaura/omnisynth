@@ -23,7 +23,7 @@ import {
   userInternalOrigins,
   type CacheStats,
 } from "../samples.ts";
-import { PAGE_OUT, renderPageCsp, sanitizedBrowserEnv, serve } from "../browser.ts";
+import { PAGE_OUT, classifyRenderRoute, isAllowedRenderNavUrl, renderPageCsp, sanitizedBrowserEnv, serve } from "../browser.ts";
 
 test("every preset source fetches from a trusted host", () => {
   for (const preset of Object.values(BANK_PRESETS)) {
@@ -359,4 +359,25 @@ test("samples policies reject embedded credentials, symlinked cache entries, and
     else process.env.OMNISYNTH_CACHE_DIR = prevCache;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("render host route policy blocks data:/blob:/external navigations, credentialed origin URLs, and non-GET origin writes", () => {
+  const origin = "http://127.0.0.1:43210";
+  assert.equal(isAllowedRenderNavUrl(`${origin}/index.html`, origin), true);
+  assert.equal(isAllowedRenderNavUrl(`${origin}/`, origin), true);
+  assert.equal(isAllowedRenderNavUrl(`http://user:pass@127.0.0.1:43210/index.html`, origin), false);
+  assert.equal(isAllowedRenderNavUrl("data:text/html,<script>1</script>", origin), false);
+  assert.equal(isAllowedRenderNavUrl("https://raw.githubusercontent.com/a/b", origin), false);
+
+  assert.equal(classifyRenderRoute(`${origin}/index.html`, "GET", origin, true), "continue");
+  assert.equal(classifyRenderRoute("data:text/html,<script>1</script>", "GET", origin, true), "abort");
+  assert.equal(classifyRenderRoute("blob:http://127.0.0.1:43210/page", "GET", origin, true), "abort");
+  assert.equal(classifyRenderRoute("https://raw.githubusercontent.com/a/b", "GET", origin, true), "abort");
+  assert.equal(classifyRenderRoute(`http://user:pass@127.0.0.1:43210/assets/app.js`, "GET", origin, false), "abort");
+  assert.equal(classifyRenderRoute(`${origin}/index.html`, "POST", origin, false), "abort");
+  assert.equal(classifyRenderRoute(`${origin}/assets/app.js`, "GET", origin, false), "continue");
+  assert.equal(classifyRenderRoute("data:audio/wav;base64,AA==", "GET", origin, false), "continue");
+  assert.equal(classifyRenderRoute("blob:http://127.0.0.1:43210/worklet", "GET", origin, false), "continue");
+  assert.equal(classifyRenderRoute("https://raw.githubusercontent.com/a/b.wav", "GET", origin, false), "fetch");
+  assert.equal(classifyRenderRoute("https://raw.githubusercontent.com/a/b.wav", "POST", origin, false), "abort");
 });

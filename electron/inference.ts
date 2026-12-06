@@ -1,7 +1,8 @@
 import { errorMessage } from "../shared/errors";
-import { readBoundedResponseJson, readBoundedResponseText } from "../shared/http";
+import { readBoundedResponseText } from "../shared/http";
 import type { ChatRequest, ChatResponse, ModelInfo, ProviderId } from "../shared/ipc";
 import { redactSecrets } from "../shared/redact";
+import { buildBoundedChatBody } from "./ipc-guard";
 import { resolveProvider } from "./providers";
 
 /**
@@ -11,6 +12,7 @@ import { resolveProvider } from "./providers";
  */
 
 const MAX_INFLIGHT_CHATS = 64;
+const MAX_MODELS_LIST = 4096;
 const MAX_CHAT_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_MODELS_RESPONSE_BYTES = 8 * 1024 * 1024;
 
@@ -21,7 +23,7 @@ export function cancelChat(requestId: string): void {
   inflight.delete(requestId);
 }
 
-async function post(provider: Awaited<ReturnType<typeof resolveProvider>>, body: Record<string, unknown>, signal: AbortSignal): Promise<Response> {
+async function post(provider: Awaited<ReturnType<typeof resolveProvider>>, serializedBody: string, signal: AbortSignal): Promise<Response> {
   try {
     return await fetch(`${provider.baseUrl}/chat/completions`, {
       method: "POST",
@@ -31,7 +33,7 @@ async function post(provider: Awaited<ReturnType<typeof resolveProvider>>, body:
         ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
         ...(provider.headers ?? {}),
       },
-      body: JSON.stringify(body),
+      body: serializedBody,
       redirect: "error",
       signal: AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]),
     });
@@ -43,8 +45,7 @@ async function post(provider: Awaited<ReturnType<typeof resolveProvider>>, body:
 }
 
 export async function chat(req: ChatRequest): Promise<ChatResponse> {
-  if (typeof req.model !== "string" || !req.model.trim()) throw new Error("inference model is required");
-  if (!Array.isArray(req.messages)) throw new Error("inference messages must be an array");
+  const { body, serialized } = buildBoundedChatBody(req);
   const controller = new AbortController();
   if (req.requestId) {
     const existing = inflight.get(req.requestId);
@@ -60,28 +61,14 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
     throw error;
   }
 
-  const body: Record<string, unknown> = {
-    model: req.model,
-    messages: req.messages,
-  };
-  // Newer reasoning models reject sampling params; only send when asked for.
-  if (req.temperature !== undefined) body.temperature = req.temperature;
-  if (req.max_tokens) body.max_tokens = req.max_tokens;
-  if (req.tools?.length) {
-    body.tools = req.tools;
-    body.tool_choice = req.tool_choice ?? "auto";
-    body.parallel_tool_calls = true;
-  }
-  if (req.response_format) body.response_format = req.response_format;
-
   try {
-    let res = await post(provider, body, controller.signal);
+    let res = await post(provider, serialized, controller.signal);
     let text = await readBoundedResponseText(res, MAX_CHAT_RESPONSE_BYTES);
     // Retry once without sampling params when the model rejects them.
     if (res.status === 400 && /(?:temperature|top_p).{0,80}(?:unsupported|not supported|does not support|not allowed|unrecognized|unknown)|(?:unsupported|not supported|does not support|not allowed|unrecognized|unknown).{0,80}(?:temperature|top_p)/i.test(text) && "temperature" in body) {
       delete body.temperature;
       delete body.top_p;
-      res = await post(provider, body, controller.signal);
+      res = await post(provider, JSON.stringify(body), controller.signal);
       text = await readBoundedResponseText(res, MAX_CHAT_RESPONSE_BYTES);
     }
     if (!res.ok) {
@@ -126,6 +113,29 @@ export async function listModels(providerId: ProviderId): Promise<ModelInfo[]> {
     throw new Error(`${providerId} /models failed: ${redactSecrets(errorMessage(err), provider.apiKey)}`);
   }
   if (!res.ok) throw new Error(`${providerId} /models: HTTP ${res.status}`);
-  const data = await readBoundedResponseJson<{ data?: Array<{ id: string; name?: string; architecture?: { input_modalities?: string[] } }> }>(res, MAX_MODELS_RESPONSE_BYTES);
-  return (data.data ?? []).map((m) => ({ id: m.id, name: m.name, inputModalities: m.architecture?.input_modalities }));
+  const text = await readBoundedResponseText(res, MAX_MODELS_RESPONSE_BYTES);
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(`${providerId} /models returned invalid JSON (HTTP ${res.status}): ${redactSecrets(text, provider.apiKey).slice(0, 200)}`);
+  }
+  const rawList = data && typeof data === "object" && !Array.isArray(data) ? (data as { data?: unknown }).data : undefined;
+  if (!Array.isArray(rawList)) return [];
+  const models: ModelInfo[] = [];
+  for (const item of rawList) {
+    if (models.length >= MAX_MODELS_LIST) break;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as { id?: unknown; name?: unknown; architecture?: { input_modalities?: unknown } };
+    if (typeof rec.id !== "string" || !rec.id.trim()) continue;
+    const mods = Array.isArray(rec.architecture?.input_modalities)
+      ? rec.architecture!.input_modalities.filter((x): x is string => typeof x === "string")
+      : undefined;
+    models.push({
+      id: rec.id,
+      name: typeof rec.name === "string" ? rec.name : undefined,
+      inputModalities: mods,
+    });
+  }
+  return models;
 }

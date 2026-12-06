@@ -6,8 +6,112 @@
 import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { isIP } from "node:net";
 import { basename, isAbsolute, resolve, sep } from "node:path";
-import type { ProviderId } from "../shared/ipc";
+import type { ChatRequest, ProviderId } from "../shared/ipc";
 import { validateServiceBaseUrl } from "../shared/http.ts";
+
+export const MAX_CHAT_MESSAGES = 512;
+export const MAX_CHAT_TOOLS = 256;
+// 80 MiB accommodates a 50 MiB base64 audio/image attachment (~67 MiB) plus messages and tool schemas.
+export const MAX_CHAT_REQUEST_BYTES = 80 * 1024 * 1024;
+
+function estimateJsonSizeExceeded(value: unknown, budget: { remaining: number }, depth = 0): boolean {
+  if (depth > 32) return true;
+  if (value === null || value === undefined) return false;
+  const t = typeof value;
+  if (t === "string") {
+    budget.remaining -= (value as string).length + 2;
+    return budget.remaining < 0;
+  }
+  if (t === "number" || t === "boolean") {
+    budget.remaining -= 8;
+    return budget.remaining < 0;
+  }
+  if (Array.isArray(value)) {
+    budget.remaining -= 2;
+    if (budget.remaining < 0) return true;
+    for (let i = 0; i < value.length; i++) {
+      if (estimateJsonSizeExceeded(value[i], budget, depth + 1)) return true;
+    }
+    return false;
+  }
+  if (t === "object") {
+    budget.remaining -= 2;
+    if (budget.remaining < 0) return true;
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      budget.remaining -= k.length + 4;
+      if (budget.remaining < 0) return true;
+      if (estimateJsonSizeExceeded(v, budget, depth + 1)) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Validate an IPC inference chat request and serialize its JSON body within a hard byte cap.
+ * Rejects malformed message/tool entries and oversized payloads before JSON.stringify allocates.
+ */
+export function buildBoundedChatBody(
+  req: ChatRequest,
+  maxBytes = MAX_CHAT_REQUEST_BYTES,
+): { body: Record<string, unknown>; serialized: string } {
+  if (typeof req.model !== "string" || !req.model.trim() || req.model.length > 256) {
+    throw new Error("inference model is required");
+  }
+  if (!Array.isArray(req.messages) || req.messages.length > MAX_CHAT_MESSAGES) {
+    throw new Error(`inference messages must be an array of at most ${MAX_CHAT_MESSAGES} messages`);
+  }
+  for (let i = 0; i < req.messages.length; i++) {
+    const m = req.messages[i] as unknown;
+    if (!m || typeof m !== "object" || Array.isArray(m)) {
+      throw new Error(`inference messages[${i}] must be an object`);
+    }
+    const role = (m as { role?: unknown }).role;
+    if (typeof role !== "string" || !role.trim() || role.length > 64) {
+      throw new Error(`inference messages[${i}].role must be a non-empty string`);
+    }
+  }
+  if (req.requestId !== undefined && (typeof req.requestId !== "string" || req.requestId.length > 256)) {
+    throw new Error("inference requestId must be a string up to 256 characters");
+  }
+  if (req.tools !== undefined) {
+    if (!Array.isArray(req.tools) || req.tools.length > MAX_CHAT_TOOLS) {
+      throw new Error(`inference tools must be an array of at most ${MAX_CHAT_TOOLS} entries`);
+    }
+    for (let i = 0; i < req.tools.length; i++) {
+      const tool = req.tools[i] as unknown;
+      if (!tool || typeof tool !== "object" || Array.isArray(tool)) {
+        throw new Error(`inference tools[${i}] must be an object`);
+      }
+    }
+  }
+  if (req.temperature !== undefined && (typeof req.temperature !== "number" || !Number.isFinite(req.temperature) || req.temperature < 0 || req.temperature > 2)) {
+    throw new Error("inference temperature must be a finite number between 0 and 2");
+  }
+  if (req.max_tokens !== undefined && (typeof req.max_tokens !== "number" || !Number.isInteger(req.max_tokens) || req.max_tokens < 1 || req.max_tokens > 1_000_000)) {
+    throw new Error("inference max_tokens must be a positive integer");
+  }
+  const body: Record<string, unknown> = {
+    model: req.model,
+    messages: req.messages,
+  };
+  if (req.temperature !== undefined) body.temperature = req.temperature;
+  if (req.max_tokens) body.max_tokens = req.max_tokens;
+  if (req.tools?.length) {
+    body.tools = req.tools;
+    body.tool_choice = req.tool_choice ?? "auto";
+    body.parallel_tool_calls = true;
+  }
+  if (req.response_format) body.response_format = req.response_format;
+  if (estimateJsonSizeExceeded(body, { remaining: maxBytes })) {
+    throw new Error(`inference request exceeds maximum payload size of ${Math.round(maxBytes / (1024 * 1024))} MiB`);
+  }
+  const serialized = JSON.stringify(body);
+  if (Buffer.byteLength(serialized, "utf8") > maxBytes) {
+    throw new Error(`inference request exceeds maximum payload size of ${Math.round(maxBytes / (1024 * 1024))} MiB`);
+  }
+  return { body, serialized };
+}
 
 export const VALID_PROVIDER_IDS: ReadonlySet<string> = new Set<ProviderId>([
   "ditto",
@@ -140,6 +244,16 @@ export function validateDeviceVerificationUrl(raw: unknown, apiBase: string): st
   }
   if (api.protocol === "http:" && apiIsLoopback && u.protocol === "http:" && isLoopback) return u.href;
   throw new Error("device login verification URL must use https://");
+}
+
+/** Validate an optional Ditto external link (e.g. router `top_up_url`) against the same host allowlist; returns undefined if absent or untrusted. */
+export function validateDittoExternalUrl(raw: unknown, apiBase: string): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  try {
+    return validateDeviceVerificationUrl(raw, apiBase);
+  } catch {
+    return undefined;
+  }
 }
 
 /** Clamp device-login polling timeout (30..1800 s) and interval (2..30 s) from API responses. */
@@ -619,23 +733,28 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
       return false;
     }
   }
-  if (u.protocol === "data:" || u.protocol === "blob:") return false;
-
   const appOpts = { appIndexUrl: ctx.appIndexUrl, devUrl: ctx.devUrl };
   const upperMethod = ctx.method.toUpperCase();
 
+  // Enforce mainFrame and subFrame navigation policies BEFORE data:/blob: subresource rules
+  // so no frame (especially the zero-network /hydra/ sandbox) can navigate to data:text/html
+  // or cross into /strudel/ to escape its HTTP CSP.
   if (ctx.resourceType === "mainFrame") {
     return !isTrustedAppUrl(ctx.url, appOpts);
   }
 
   const isFromMain = Boolean(ctx.frameUrl && isTrustedAppUrl(ctx.frameUrl, appOpts));
   const isFromHydra = Boolean(ctx.bridgeOrigin && ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/hydra/`));
+  const isFromStrudel = Boolean(ctx.bridgeOrigin && ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/strudel/`));
 
   if (ctx.resourceType === "subFrame") {
+    if (isFromHydra || isFromStrudel) return true;
     const parentIsMain = isFromMain || Boolean(ctx.parentFrameUrl && isTrustedAppUrl(ctx.parentFrameUrl, appOpts));
     if (!parentIsMain || upperMethod !== "GET" || !ctx.bridgeOrigin || u.origin !== ctx.bridgeOrigin) return true;
     return !(u.pathname.startsWith("/strudel/") || u.pathname.startsWith("/hydra/"));
   }
+
+  if (u.protocol === "data:" || u.protocol === "blob:") return false;
 
   if (isFromMain) {
     if (u.protocol === "file:") return false;
@@ -651,6 +770,38 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
     return !(ctx.bridgeOrigin && u.origin === ctx.bridgeOrigin && u.pathname.startsWith("/hydra/"));
   }
 
-  // Strudel iframe, AudioWorklets, and any unattributed Web Worker (frame === null).
+  // Strudel iframe, AudioWorklets, and unattributed Web Workers (frame === null / blob: worker).
+  // Fail closed on unexpected non-empty frame URLs (e.g., data:, about:blank, or third-party origins).
+  if (!isFromStrudel && ctx.frameUrl && !ctx.frameUrl.startsWith("blob:")) return true;
   return isBlockedStrudelFrameRequest(ctx.url, ctx.method, ctx.bridgeOrigin ?? "");
+}
+
+export interface DesktopFrameNavigationContext {
+  url: string;
+  isMainFrame: boolean;
+  frameUrl?: string;
+  parentFrameUrl?: string;
+  bridgeOrigin?: string;
+  appIndexUrl: string;
+  devUrl?: string;
+}
+
+/**
+ * Policy for Electron's `will-frame-navigate` event on the desktop window.
+ * Allows main-frame navigation only to trusted app URLs, and subframe navigation
+ * only for initial loads of /strudel/* or /hydra/* directly owned by the main frame.
+ */
+export function isAllowedDesktopFrameNavigation(ctx: DesktopFrameNavigationContext): boolean {
+  const appOpts = { appIndexUrl: ctx.appIndexUrl, devUrl: ctx.devUrl };
+  if (ctx.isMainFrame) return isTrustedAppUrl(ctx.url, appOpts);
+  const u = URL.parse(ctx.url);
+  if (!u || u.username || u.password) return false;
+  // Never let an already-loaded /hydra/ or /strudel/ iframe navigate itself to another URL.
+  if (ctx.bridgeOrigin && (ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/hydra/`) || ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/strudel/`))) {
+    return false;
+  }
+  const isFromMain = Boolean(ctx.frameUrl && isTrustedAppUrl(ctx.frameUrl, appOpts));
+  const parentIsMain = isFromMain || Boolean(ctx.parentFrameUrl && isTrustedAppUrl(ctx.parentFrameUrl, appOpts));
+  if (!parentIsMain || !ctx.bridgeOrigin || u.origin !== ctx.bridgeOrigin) return false;
+  return u.pathname.startsWith("/strudel/") || u.pathname.startsWith("/hydra/");
 }

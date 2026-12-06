@@ -14,6 +14,7 @@ import { deleteSecret, setSecret } from "./secrets";
 import { Bridge } from "./bridge";
 import {
   FileTooLargeError,
+  isAllowedDesktopFrameNavigation,
   isAllowedSecretProvider,
   isBlockedDesktopSessionRequest,
   isSafeExternalUrl,
@@ -155,6 +156,32 @@ function createWindow(): void {
   win.webContents.on("will-redirect", (e, url) => {
     if (!isTrustedAppUrl(url, APP_URL_OPTS)) e.preventDefault();
   });
+  // Electron's `will-frame-navigate` delivers a single Event<WebContentsWillFrameNavigateEventParams> object (`details.url` + `details.preventDefault()`).
+  win.webContents.on("will-frame-navigate", (details) => {
+    let frameUrl = "";
+    let parentFrameUrl = "";
+    try {
+      frameUrl = details.frame?.url ?? "";
+      parentFrameUrl = details.frame?.parent?.url ?? "";
+    } catch {
+      /* frame already disposed */
+    }
+    const bridgePort = bridge.current?.port;
+    const bridgeOrigin = bridgePort ? `http://127.0.0.1:${bridgePort}` : undefined;
+    if (
+      !isAllowedDesktopFrameNavigation({
+        url: details.url,
+        isMainFrame: details.isMainFrame,
+        frameUrl,
+        parentFrameUrl,
+        bridgeOrigin,
+        appIndexUrl: APP_URL_OPTS.appIndexUrl,
+        devUrl: APP_URL_OPTS.devUrl,
+      })
+    ) {
+      details.preventDefault();
+    }
+  });
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (isSafeExternalUrl(url)) void shell.openExternal(url);
     return { action: "deny" };
@@ -241,7 +268,7 @@ function readAttachment(path: string): Attachment | null {
     id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
     kind,
     name: basename(path),
-    mime: MIME[ext] ?? "application/octet-stream",
+    mime: Object.hasOwn(MIME, ext) ? MIME[ext] : "application/octet-stream",
     data: kind === "text" ? buf.toString("utf-8") : buf.toString("base64"),
     size: buf.byteLength,
     path,

@@ -24,7 +24,7 @@ export function sanitizeAttachmentMime(kind: "image" | "audio" | "text", raw: un
   if (kind === "image") return sanitizeImageMime(raw);
   const base = typeof raw === "string" ? (raw.trim().toLowerCase().split(";")[0]?.trim() ?? "") : "";
   if (kind === "audio") {
-      return SAFE_AUDIO_MIME_RE.test(base) ? base : null;
+    return SAFE_AUDIO_MIME_RE.test(base) ? base : "audio/wav";
   }
   return SAFE_TEXT_MIMES.has(base) ? base : "text/plain";
 }

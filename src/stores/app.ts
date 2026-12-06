@@ -104,7 +104,7 @@ export const store = createRoot(() => {
   const savedVisuals = storageGet("omnisynth.visuals");
   const [visuals, setVisualsSignal] = createSignal(savedVisuals !== null && savedVisuals.length <= 32_000 ? savedVisuals : DEFAULT_VISUALS);
   const [attachments, setAttachments] = createSignal<Attachment[]>([]);
-  const [prompt, setPrompt] = createSignal((storageGet("omnisynth.prompt") ?? "").slice(0, MAX_STORED_PROMPT_CHARS));
+const [prompt, setPrompt] = createSignal(storageGet("omnisynth.prompt") ?? "");
   const [brief, setBrief] = createSignal<Brief | null>(null);
   const [log, setLog] = createSignal<LogEntry[]>([]);
   const [running, setRunning] = createSignal<"idle" | "perceiving" | "orchestrating">("idle");
@@ -173,7 +173,7 @@ export const store = createRoot(() => {
   function savePrompt(p: string): void {
     promptRevision++;
     setPrompt(p);
-    storageSet("omnisynth.prompt", p);
+    storageSet("omnisynth.prompt", p.slice(0, MAX_STORED_PROMPT_CHARS));
   }
 
   return {

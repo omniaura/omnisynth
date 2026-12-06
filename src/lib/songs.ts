@@ -165,14 +165,7 @@ export function deleteSong(key: string): void {
 export async function exportSongFile(): Promise<void> {
   const file = exportProject(store.songName());
   const json = JSON.stringify(file, null, 2);
-  try {
-    const raw = JSON.parse(localStorage.getItem(INDEX_KEY) ?? "[]");
-    if (Array.isArray(raw)) {
-      localStorage.setItem(INDEX_KEY, JSON.stringify(raw.filter((k) => k !== key)));
-    }
-  } catch {
-    // Leave a malformed index untouched.
-  }
+  const fileName = sanitizeSongFileName(store.songName());
   const b = bridge();
   if (b) {
     const path = await b.files.saveJson(fileName, json);

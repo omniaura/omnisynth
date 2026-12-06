@@ -211,6 +211,12 @@ test("renderInput rejects out-of-bounds CLI options and safely ignores tampered 
     });
     await assert.rejects(() => renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, seconds: 99999, host }), /--seconds/);
     await assert.rejects(() => renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, seconds: 3600, sampleRate: 192000, host }), /stereo frames/);
+    await assert.rejects(() => renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, start: 4, seconds: 1046, sampleRate: 192000, host }), /stereo frames/);
+    const maxLenCheck = await renderInput(
+      { kind: "strudel", code: 's("sbd")', source: "t.strudel" },
+      { out: outWav, start: 4, seconds: 3600, tail: 120, sampleRate: 48000, host: makeFakeHost({ renderStrudel: () => ({ ok: false, error: "reached-page", logs: [] }) }) },
+    );
+    assert.equal(maxLenCheck.error, "reached-page", "48 kHz 3600s + 120s tail + 4s pre-roll fits both page and output frame budgets");
     await assert.rejects(() => renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, tail: 999, host }), /--tail/);
     await assert.rejects(() => renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, bpm: 0, host }), /--bpm/);
     await assert.rejects(() => renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, monoBelow: 30000, sampleRate: 48000, host }), /--mono-below/);

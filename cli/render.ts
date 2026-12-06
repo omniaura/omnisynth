@@ -679,10 +679,14 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       if (start !== undefined && (!Number.isFinite(start) || start < 0 || start > MAX_RENDER_SECONDS)) {
         throw new Error(`--from-cycle resolves to invalid start ${start} s (expected 0..${MAX_RENDER_SECONDS})`);
       }
-        const maxStrudelFrames = maxRenderFrames(sampleRate);
-        if (opts.seconds !== undefined && Math.ceil((Math.min(start ?? 0, 4) + opts.seconds + (opts.tail ?? 0)) * sampleRate) > maxStrudelFrames) {
-          throw new Error(`render exceeds maximum of ${maxStrudelFrames} stereo frames`);
+      if (opts.seconds !== undefined) {
+        const outputFrames = Math.ceil((opts.seconds + (opts.tail ?? 0)) * sampleRate);
+        const pageFrames = Math.ceil((Math.min(start ?? 0, 4) + opts.seconds + (opts.tail ?? 0)) * sampleRate);
+        const maxPageFrames = Math.floor(MAX_RENDER_STEREO_BYTES / (2 * 4));
+        if (outputFrames > maxRenderFrames(sampleRate) || pageFrames > maxPageFrames) {
+          throw new Error(`render exceeds maximum of ${Math.min(maxRenderFrames(sampleRate), maxPageFrames)} stereo frames`);
         }
+      }
       const request = { code: input.code, cps, seconds: opts.seconds, cycles: opts.cycles, start, tail: opts.tail ?? 0, sampleRate, seed, banks, maxPolyphony: opts.maxPolyphony };
       const rawMain = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "main", ...request }), opts, "render", host);
       const r = validateStrudelResult(rawMain, sampleRate);

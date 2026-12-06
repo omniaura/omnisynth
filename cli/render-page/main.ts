@@ -401,7 +401,7 @@ function onsetHapsBounded(pattern: StrudelPattern, begin: number, end: number, c
   const prevOpBudget = activeOpBudget;
   const prevBudgetErr = activeBudgetError;
   activeCapMaxHaps = maxHaps;
-  activeSingleSpanCap = _MathMax(4096, _MathMin(MAX_DEFAULT_SPAN_CYCLES, maxHaps * 2));
+  activeSingleSpanCap = MAX_DEFAULT_SPAN_CYCLES;
   activeSpanBudget = _MathMax(65_536, maxHaps * 16);
   activeOpBudget = _MathMax(250_000, maxHaps * 32);
   activeBudgetError = null;

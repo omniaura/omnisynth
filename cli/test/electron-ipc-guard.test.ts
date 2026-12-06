@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, sy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  buildBoundedChatBody,
   buildLoginEnvCommand,
   clampDeviceLoginTiming,
   FileTooLargeError,
@@ -850,13 +851,23 @@ test("Pass 11: Hydra/Strudel subframe navigation escape blocked, top_up_url allo
     process.env.DITTO_CONFIG_DIR = cliDir;
     assert.equal(readHeydittoCliConfig(), undefined, "readHeydittoCliConfig must reject symlinked config.json");
 
+    const symlinkKey = "dk_test_" + "b".repeat(20);
     const outsideDesktop = join(root, "outside-desktop.bin");
-    writeFileSync(outsideDesktop, JSON.stringify({ apiKey: "dk_test_" + "b".repeat(20), apiBaseUrl: "https://api.heyditto.ai" }));
+    writeFileSync(outsideDesktop, JSON.stringify({ apiKey: symlinkKey, apiBaseUrl: "https://api.heyditto.ai" }));
     const desktopHome = join(root, "desktop-home");
     mkdirSync(join(desktopHome, "userdata", "secrets"), { recursive: true });
     symlinkSync(outsideDesktop, join(desktopHome, "userdata", "secrets", "ditto-account.bin"));
     process.env.DITTO_DESKTOP_HOME = desktopHome;
     assert.equal(detectDittoDesktop()?.account, undefined, "detectDittoDesktop must reject symlinked ditto-account.bin");
+    assert.notEqual(detectDittoDesktop()?.account?.apiKey, symlinkKey, "detectDittoDesktop must never return a symlink target credential");
+
+    // When the first home has a symlinked credential, a legitimate regular file in a fallback home is still accepted.
+    const fallbackHome = join(root, "fallback-home");
+    const legitKey = "dk_test_" + "c".repeat(20);
+    mkdirSync(join(fallbackHome, "userdata", "secrets"), { recursive: true });
+    writeFileSync(join(fallbackHome, "userdata", "secrets", "ditto-account.bin"), JSON.stringify({ apiKey: legitKey, apiBaseUrl: "https://api.heyditto.ai" }));
+    process.env.DITTO_HOME = fallbackHome;
+    assert.equal(detectDittoDesktop()?.account?.apiKey, legitKey, "detectDittoDesktop should fall through to a legitimate non-symlink home");
   } finally {
     if (prevCli === undefined) delete process.env.DITTO_CONFIG_DIR;
     else process.env.DITTO_CONFIG_DIR = prevCli;
@@ -870,5 +881,41 @@ test("Pass 11: Hydra/Strudel subframe navigation escape blocked, top_up_url allo
     else process.env.HOME = prevHome;
     if (prevUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = prevUserProfile;
+    rmSync(root, { recursive: true, force: true });
   }
+
+  // 5. buildBoundedChatBody validates message/tool shapes and rejects oversized serialized payloads before JSON.stringify.
+  const validChat = buildBoundedChatBody({
+    provider: "ditto",
+    model: "anthropic/claude-sonnet-5.5",
+    messages: [{ role: "user", content: "Make a dark house groove" }],
+    temperature: 0.7,
+    max_tokens: 1024,
+  });
+  assert.equal(JSON.parse(validChat.serialized).model, "anthropic/claude-sonnet-5.5");
+  assert.throws(
+    () => buildBoundedChatBody({ provider: "ditto", model: "m", messages: [{ role: "user", content: "x".repeat(4096) }] }, 1024),
+    /maximum payload size/,
+  );
+  assert.throws(
+    () =>
+      buildBoundedChatBody(
+        {
+          provider: "ditto",
+          model: "m",
+          messages: [{ role: "user", content: "ok" }],
+          tools: [{ type: "function", function: { name: "t", description: "x".repeat(4096), parameters: {} } }],
+        },
+        1024,
+      ),
+    /maximum payload size/,
+  );
+  assert.throws(
+    () => buildBoundedChatBody({ provider: "ditto", model: "m", messages: [null as never] }),
+    /messages\[0\] must be an object/,
+  );
+  assert.throws(
+    () => buildBoundedChatBody({ provider: "ditto", model: "m", messages: [{ role: "" as never, content: "x" }] }),
+    /messages\[0\]\.role/,
+  );
 });

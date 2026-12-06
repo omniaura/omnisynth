@@ -102,3 +102,26 @@ s("sbd*4")
   assert.ok(allowedHits >= 1, "explicit --samples local server should be reachable");
   assert.equal(httpHits, 0, "other local ports must remain blocked");
 });
+
+test("high-density patterns shifted out of the initial probe slice fail fast without OOM", async () => {
+  const host = await openRenderHost({ offline: true, allowUrl: urlPolicy() });
+  try {
+    for (const code of [
+      's("sbd").fast(2**30).late(0.5)',
+      's("sbd*1073741824").late(0.5)',
+      'arrange([0.5, silence], [0.5, s("sbd").fast(1000000)])',
+    ]) {
+      const start = performance.now();
+      const report = await checkStrudel(code, { host, cycles: 2 });
+      const elapsedMs = performance.now() - start;
+      assert.equal(report.ok, false, `expected event cap rejection for ${code}`);
+      assert.match(report.error ?? "", /more than \d+ events/i);
+      assert.ok(elapsedMs < 5000, `${code} took ${Math.round(elapsedMs)} ms`);
+    }
+    const ok = await checkStrudel('s("sbd*4")', { host, cycles: 2 });
+    assert.equal(ok.ok, true, ok.error ?? "");
+    assert.equal(ok.totalEvents, 8);
+  } finally {
+    await host.close();
+  }
+});

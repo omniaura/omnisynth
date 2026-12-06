@@ -212,6 +212,7 @@ function init(): Promise<void> {
     };
     Object.assign(extras, { setCps: extras.setcps, setCpm: extras.setcpm });
     await core.evalScope(core, mini, tonal, webaudio, soundfonts, extras);
+    installTimeSpanBudgetGuard();
     const proto = core.Pattern.prototype as Record<string, unknown>;
     proto.p = function (this: StrudelPattern, id: string | number) {
       let key = String(id);
@@ -309,11 +310,73 @@ function soundName(value: Record<string, unknown>): string | null {
 }
 
 const PROBE_SLICE_CYCLES = 1 / 32;
+const MAX_DEFAULT_SPAN_CYCLES = 250_000;
 
 class EventCapError extends Error {
   constructor(maxHaps: number) {
     super(`pattern produced more than ${maxHaps} events`);
     this.name = "EventCapError";
+  }
+}
+
+let activeCapMaxHaps = MAX_PAGE_HAPS;
+let activeSingleSpanCap = MAX_DEFAULT_SPAN_CYCLES;
+let activeSpanBudget: number | null = null;
+let activeOpBudget: number | null = null;
+let activeBudgetError: EventCapError | null = null;
+let spanGuardInstalled = false;
+
+/**
+ * Guard Strudel's TimeSpan.prototype.spanCycles and intersection BEFORE allocation
+ * so dense or time-shifted patterns (e.g. `s("bd*2**30").late(0.5)` or
+ * `arrange([0.5, silence], [0.5, s("bd*1000000")])`) abort in O(1) without
+ * eagerly allocating huge Hap/TimeSpan arrays inside `queryArc()`.
+ */
+function installTimeSpanBudgetGuard(): void {
+  if (spanGuardInstalled) return;
+  spanGuardInstalled = true;
+  const tsProto = core.TimeSpan?.prototype as Record<string, unknown> | undefined;
+  if (!tsProto) return;
+  const desc = Object.getOwnPropertyDescriptor(tsProto, "spanCycles");
+  if (desc?.get) {
+    const origGet = desc.get;
+    _ObjectDefineProperty(tsProto, "spanCycles", {
+      configurable: false,
+      enumerable: desc.enumerable ?? false,
+      get(this: { begin?: { valueOf(): number }; end?: { valueOf(): number } }) {
+        const beginVal = this.begin ? _Number(this.begin.valueOf()) : 0;
+        const endVal = this.end ? _Number(this.end.valueOf()) : 0;
+        const diff = endVal - beginVal;
+        const est = !_isFinite(diff) ? Infinity : diff <= 0 ? 1 : _MathCeil(diff) + 1;
+        const singleCap = activeSpanBudget !== null ? activeSingleSpanCap : MAX_DEFAULT_SPAN_CYCLES;
+        if (!_isFinite(est) || est > singleCap || (activeSpanBudget !== null && est > activeSpanBudget)) {
+          const err = new EventCapError(activeCapMaxHaps);
+          if (activeSpanBudget !== null) activeBudgetError = err;
+          throw err;
+        }
+        if (activeSpanBudget !== null) activeSpanBudget -= est;
+        return origGet.call(this);
+      },
+    });
+  }
+  const origIntersection = tsProto.intersection as ((other: unknown) => unknown) | undefined;
+  if (typeof origIntersection === "function") {
+    _ObjectDefineProperty(tsProto, "intersection", {
+      configurable: false,
+      writable: false,
+      enumerable: false,
+      value(this: unknown, other: unknown) {
+        if (activeOpBudget !== null) {
+          activeOpBudget--;
+          if (activeOpBudget < 0) {
+            const err = new EventCapError(activeCapMaxHaps);
+            activeBudgetError = err;
+            throw err;
+          }
+        }
+        return origIntersection.call(this, other);
+      },
+    });
   }
 }
 
@@ -324,39 +387,61 @@ function positiveIndex(n: number, length: number): number {
 }
 
 /**
- * Query onset haps across [begin, end) one cycle at a time with a 1/32-cycle
- * density pre-probe per cycle so runaway fast() patterns fail fast before
- * materializing millions of Haps in Chromium.
+ * Query onset haps across [begin, end) one cycle at a time with an O(1)
+ * pre-allocation TimeSpan budget and a 1/32-cycle onset density probe so
+ * runaway or time-shifted dense patterns fail fast before exhausting memory.
  */
 function onsetHapsBounded(pattern: StrudelPattern, begin: number, end: number, cpsValue: number, maxHaps: number): Hap[] {
+  installTimeSpanBudgetGuard();
   const out: Hap[] = [];
   const perSliceProbeCap = _MathMax(4096, _MathCeil(maxHaps / 16));
-  for (let c = begin; c < end; ) {
-    const next = _MathMin(end, c + 1);
-    if (next - c > PROBE_SLICE_CYCLES) {
-      const probe = pattern.queryArc(c, c + PROBE_SLICE_CYCLES, { _cps: cpsValue });
-      if (!_ArrayIsArray(probe)) throw new EventCapError(maxHaps);
-      if (probe.length > perSliceProbeCap) throw new EventCapError(maxHaps);
-      let probeOnsets = 0;
-      for (let i = 0; i < probe.length; i++) {
-        const hap = probe[i];
+  const prevCapMax = activeCapMaxHaps;
+  const prevSingleCap = activeSingleSpanCap;
+  const prevSpanBudget = activeSpanBudget;
+  const prevOpBudget = activeOpBudget;
+  const prevBudgetErr = activeBudgetError;
+  activeCapMaxHaps = maxHaps;
+  activeSingleSpanCap = _MathMax(4096, _MathMin(MAX_DEFAULT_SPAN_CYCLES, maxHaps * 2));
+  activeSpanBudget = _MathMax(65_536, maxHaps * 16);
+  activeOpBudget = _MathMax(250_000, maxHaps * 32);
+  activeBudgetError = null;
+  try {
+    for (let c = begin; c < end; ) {
+      const next = _MathMin(end, c + 1);
+      if (next - c > PROBE_SLICE_CYCLES) {
+        const probe = pattern.queryArc(c, c + PROBE_SLICE_CYCLES, { _cps: cpsValue });
+        if (activeBudgetError) throw activeBudgetError;
+        if (!_ArrayIsArray(probe)) throw new EventCapError(maxHaps);
+        // Bound raw overlapping haps generously (above onset cap) while keeping sustained chords safe.
+        if (probe.length > _MathMax(perSliceProbeCap * 2, 16384)) throw new EventCapError(maxHaps);
+        let probeOnsets = 0;
+        for (let i = 0; i < probe.length; i++) {
+          const hap = probe[i];
+          if (hap && typeof hap.hasOnset === "function" && hap.hasOnset()) {
+            probeOnsets++;
+            if (out.length + probeOnsets > maxHaps) throw new EventCapError(maxHaps);
+          }
+        }
+        if (probeOnsets > perSliceProbeCap) throw new EventCapError(maxHaps);
+      }
+      const raw = pattern.queryArc(c, next, { _cps: cpsValue });
+      if (activeBudgetError) throw activeBudgetError;
+      if (!_ArrayIsArray(raw)) throw new Error("pattern.queryArc did not return an array");
+      for (let i = 0; i < raw.length; i++) {
+        const hap = raw[i];
         if (hap && typeof hap.hasOnset === "function" && hap.hasOnset()) {
-          probeOnsets++;
-          if (out.length + probeOnsets > maxHaps) throw new EventCapError(maxHaps);
+          out.push(hap);
+          if (out.length > maxHaps) throw new EventCapError(maxHaps);
         }
       }
-      if (probeOnsets > perSliceProbeCap) throw new EventCapError(maxHaps);
+      c = next;
     }
-    const raw = pattern.queryArc(c, next, { _cps: cpsValue });
-    if (!_ArrayIsArray(raw)) throw new Error("pattern.queryArc did not return an array");
-    for (let i = 0; i < raw.length; i++) {
-      const hap = raw[i];
-      if (hap && typeof hap.hasOnset === "function" && hap.hasOnset()) {
-        out.push(hap);
-        if (out.length > maxHaps) throw new EventCapError(maxHaps);
-      }
-    }
-    c = next;
+  } finally {
+    activeCapMaxHaps = prevCapMax;
+    activeSingleSpanCap = prevSingleCap;
+    activeSpanBudget = prevSpanBudget;
+    activeOpBudget = prevOpBudget;
+    activeBudgetError = prevBudgetErr;
   }
   return _arraySort.call(out, (a, b) => a.whole!.begin.valueOf() - b.whole!.begin.valueOf());
 }

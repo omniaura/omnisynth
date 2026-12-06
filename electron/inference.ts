@@ -2,6 +2,7 @@ import { errorMessage } from "../shared/errors";
 import { readBoundedResponseText } from "../shared/http";
 import type { ChatRequest, ChatResponse, ModelInfo, ProviderId } from "../shared/ipc";
 import { redactSecrets } from "../shared/redact";
+import { buildBoundedChatBody } from "./ipc-guard";
 import { resolveProvider } from "./providers";
 
 /**
@@ -11,8 +12,6 @@ import { resolveProvider } from "./providers";
  */
 
 const MAX_INFLIGHT_CHATS = 64;
-const MAX_CHAT_MESSAGES = 512;
-const MAX_CHAT_TOOLS = 256;
 const MAX_MODELS_LIST = 4096;
 const MAX_CHAT_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_MODELS_RESPONSE_BYTES = 8 * 1024 * 1024;
@@ -24,7 +23,7 @@ export function cancelChat(requestId: string): void {
   inflight.delete(requestId);
 }
 
-async function post(provider: Awaited<ReturnType<typeof resolveProvider>>, body: Record<string, unknown>, signal: AbortSignal): Promise<Response> {
+async function post(provider: Awaited<ReturnType<typeof resolveProvider>>, serializedBody: string, signal: AbortSignal): Promise<Response> {
   try {
     return await fetch(`${provider.baseUrl}/chat/completions`, {
       method: "POST",
@@ -34,7 +33,7 @@ async function post(provider: Awaited<ReturnType<typeof resolveProvider>>, body:
         ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
         ...(provider.headers ?? {}),
       },
-      body: JSON.stringify(body),
+      body: serializedBody,
       redirect: "error",
       signal: AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]),
     });
@@ -46,22 +45,7 @@ async function post(provider: Awaited<ReturnType<typeof resolveProvider>>, body:
 }
 
 export async function chat(req: ChatRequest): Promise<ChatResponse> {
-  if (typeof req.model !== "string" || !req.model.trim() || req.model.length > 256) throw new Error("inference model is required");
-  if (!Array.isArray(req.messages) || req.messages.length > MAX_CHAT_MESSAGES) {
-    throw new Error(`inference messages must be an array of at most ${MAX_CHAT_MESSAGES} messages`);
-  }
-  if (req.requestId !== undefined && (typeof req.requestId !== "string" || req.requestId.length > 256)) {
-    throw new Error("inference requestId must be a string up to 256 characters");
-  }
-  if (req.tools !== undefined && (!Array.isArray(req.tools) || req.tools.length > MAX_CHAT_TOOLS)) {
-    throw new Error(`inference tools must be an array of at most ${MAX_CHAT_TOOLS} entries`);
-  }
-  if (req.temperature !== undefined && (typeof req.temperature !== "number" || !Number.isFinite(req.temperature) || req.temperature < 0 || req.temperature > 2)) {
-    throw new Error("inference temperature must be a finite number between 0 and 2");
-  }
-  if (req.max_tokens !== undefined && (typeof req.max_tokens !== "number" || !Number.isInteger(req.max_tokens) || req.max_tokens < 1 || req.max_tokens > 1_000_000)) {
-    throw new Error("inference max_tokens must be a positive integer");
-  }
+  const { body, serialized } = buildBoundedChatBody(req);
   const controller = new AbortController();
   if (req.requestId) {
     const existing = inflight.get(req.requestId);
@@ -77,28 +61,14 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
     throw error;
   }
 
-  const body: Record<string, unknown> = {
-    model: req.model,
-    messages: req.messages,
-  };
-  // Newer reasoning models reject sampling params; only send when asked for.
-  if (req.temperature !== undefined) body.temperature = req.temperature;
-  if (req.max_tokens) body.max_tokens = req.max_tokens;
-  if (req.tools?.length) {
-    body.tools = req.tools;
-    body.tool_choice = req.tool_choice ?? "auto";
-    body.parallel_tool_calls = true;
-  }
-  if (req.response_format) body.response_format = req.response_format;
-
   try {
-    let res = await post(provider, body, controller.signal);
+    let res = await post(provider, serialized, controller.signal);
     let text = await readBoundedResponseText(res, MAX_CHAT_RESPONSE_BYTES);
     // Retry once without sampling params when the model rejects them.
     if (res.status === 400 && /(?:temperature|top_p).{0,80}(?:unsupported|not supported|does not support|not allowed|unrecognized|unknown)|(?:unsupported|not supported|does not support|not allowed|unrecognized|unknown).{0,80}(?:temperature|top_p)/i.test(text) && "temperature" in body) {
       delete body.temperature;
       delete body.top_p;
-      res = await post(provider, body, controller.signal);
+      res = await post(provider, JSON.stringify(body), controller.signal);
       text = await readBoundedResponseText(res, MAX_CHAT_RESPONSE_BYTES);
     }
     if (!res.ok) {

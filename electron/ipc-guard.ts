@@ -6,8 +6,112 @@
 import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { isIP } from "node:net";
 import { basename, isAbsolute, resolve, sep } from "node:path";
-import type { ProviderId } from "../shared/ipc";
+import type { ChatRequest, ProviderId } from "../shared/ipc";
 import { validateServiceBaseUrl } from "../shared/http.ts";
+
+export const MAX_CHAT_MESSAGES = 512;
+export const MAX_CHAT_TOOLS = 256;
+// 80 MiB accommodates a 50 MiB base64 audio/image attachment (~67 MiB) plus messages and tool schemas.
+export const MAX_CHAT_REQUEST_BYTES = 80 * 1024 * 1024;
+
+function estimateJsonSizeExceeded(value: unknown, budget: { remaining: number }, depth = 0): boolean {
+  if (depth > 32) return true;
+  if (value === null || value === undefined) return false;
+  const t = typeof value;
+  if (t === "string") {
+    budget.remaining -= (value as string).length + 2;
+    return budget.remaining < 0;
+  }
+  if (t === "number" || t === "boolean") {
+    budget.remaining -= 8;
+    return budget.remaining < 0;
+  }
+  if (Array.isArray(value)) {
+    budget.remaining -= 2;
+    if (budget.remaining < 0) return true;
+    for (let i = 0; i < value.length; i++) {
+      if (estimateJsonSizeExceeded(value[i], budget, depth + 1)) return true;
+    }
+    return false;
+  }
+  if (t === "object") {
+    budget.remaining -= 2;
+    if (budget.remaining < 0) return true;
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      budget.remaining -= k.length + 4;
+      if (budget.remaining < 0) return true;
+      if (estimateJsonSizeExceeded(v, budget, depth + 1)) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Validate an IPC inference chat request and serialize its JSON body within a hard byte cap.
+ * Rejects malformed message/tool entries and oversized payloads before JSON.stringify allocates.
+ */
+export function buildBoundedChatBody(
+  req: ChatRequest,
+  maxBytes = MAX_CHAT_REQUEST_BYTES,
+): { body: Record<string, unknown>; serialized: string } {
+  if (typeof req.model !== "string" || !req.model.trim() || req.model.length > 256) {
+    throw new Error("inference model is required");
+  }
+  if (!Array.isArray(req.messages) || req.messages.length > MAX_CHAT_MESSAGES) {
+    throw new Error(`inference messages must be an array of at most ${MAX_CHAT_MESSAGES} messages`);
+  }
+  for (let i = 0; i < req.messages.length; i++) {
+    const m = req.messages[i] as unknown;
+    if (!m || typeof m !== "object" || Array.isArray(m)) {
+      throw new Error(`inference messages[${i}] must be an object`);
+    }
+    const role = (m as { role?: unknown }).role;
+    if (typeof role !== "string" || !role.trim() || role.length > 64) {
+      throw new Error(`inference messages[${i}].role must be a non-empty string`);
+    }
+  }
+  if (req.requestId !== undefined && (typeof req.requestId !== "string" || req.requestId.length > 256)) {
+    throw new Error("inference requestId must be a string up to 256 characters");
+  }
+  if (req.tools !== undefined) {
+    if (!Array.isArray(req.tools) || req.tools.length > MAX_CHAT_TOOLS) {
+      throw new Error(`inference tools must be an array of at most ${MAX_CHAT_TOOLS} entries`);
+    }
+    for (let i = 0; i < req.tools.length; i++) {
+      const tool = req.tools[i] as unknown;
+      if (!tool || typeof tool !== "object" || Array.isArray(tool)) {
+        throw new Error(`inference tools[${i}] must be an object`);
+      }
+    }
+  }
+  if (req.temperature !== undefined && (typeof req.temperature !== "number" || !Number.isFinite(req.temperature) || req.temperature < 0 || req.temperature > 2)) {
+    throw new Error("inference temperature must be a finite number between 0 and 2");
+  }
+  if (req.max_tokens !== undefined && (typeof req.max_tokens !== "number" || !Number.isInteger(req.max_tokens) || req.max_tokens < 1 || req.max_tokens > 1_000_000)) {
+    throw new Error("inference max_tokens must be a positive integer");
+  }
+  const body: Record<string, unknown> = {
+    model: req.model,
+    messages: req.messages,
+  };
+  if (req.temperature !== undefined) body.temperature = req.temperature;
+  if (req.max_tokens) body.max_tokens = req.max_tokens;
+  if (req.tools?.length) {
+    body.tools = req.tools;
+    body.tool_choice = req.tool_choice ?? "auto";
+    body.parallel_tool_calls = true;
+  }
+  if (req.response_format) body.response_format = req.response_format;
+  if (estimateJsonSizeExceeded(body, { remaining: maxBytes })) {
+    throw new Error(`inference request exceeds maximum payload size of ${Math.round(maxBytes / (1024 * 1024))} MiB`);
+  }
+  const serialized = JSON.stringify(body);
+  if (Buffer.byteLength(serialized, "utf8") > maxBytes) {
+    throw new Error(`inference request exceeds maximum payload size of ${Math.round(maxBytes / (1024 * 1024))} MiB`);
+  }
+  return { body, serialized };
+}
 
 export const VALID_PROVIDER_IDS: ReadonlySet<string> = new Set<ProviderId>([
   "ditto",

@@ -107,7 +107,7 @@ export function prepareSource(destination, root = process.cwd()) {
     const dirPrefix = directory.endsWith(sep) ? directory : directory + sep;
     for (const file of readdirSync(directory)) {
       if (/^(license|copying|notice|authors)([._-]|$)/i.test(file)) {
-        const entryPath = join(directory, file);
+      if (/^(license|copying|notice|authors)([._-]|$)/i.test(file) && !isExcludedName(file)) {
         let realEntry;
         try {
           realEntry = realpathSync(entryPath);

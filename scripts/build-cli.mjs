@@ -47,9 +47,11 @@ function notices(packages) {
         let realEntry;
         try {
           realEntry = realpathSync(entryPath);
-          if (!realEntry.startsWith(dirPrefix) || !statSync(realEntry).isFile()) continue;
-        } catch {
-          continue;
+          if (!realEntry.startsWith(dirPrefix) || !statSync(realEntry).isFile()) {
+            throw new Error(`Invalid notice entry: ${entryPath}`);
+          }
+        } catch (error) {
+          throw new Error(`Cannot include notice entry: ${entryPath}`, { cause: error });
         }
         text += `\n--- ${file} ---\n${readFileSync(realEntry, "utf8")}\n`;
       }
@@ -60,7 +62,7 @@ function notices(packages) {
 
 export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = false, log = console.log } = {}) {
   const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(pkg.version ?? "")) {
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(pkg.version ?? "")) {
     throw new Error(`Invalid package.json version: ${String(pkg.version)}`);
   }
   const bundled = new Map();

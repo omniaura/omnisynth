@@ -65,7 +65,8 @@ interface RendererReply {
 
 // One 50 MiB attachment inline is ~67 MiB of base64 plus JSON.
 const MAX_BODY_BYTES = 72 * 1024 * 1024;
-const MAX_BODY_READ_MS = 60_000;
+const MAX_BODY_IDLE_MS = 60_000;
+const MAX_BODY_TOTAL_MS = 10 * 60_000;
 
 
 class BridgeAttachmentBlockedError extends Error {
@@ -530,17 +531,19 @@ function readJson(req: IncomingMessage): Promise<unknown> {
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearTimeout(idleTimer);
+      clearTimeout(totalTimer);
       fn();
     };
-    const timer = setTimeout(() => {
+    const onTimeout = () => {
       chunks.length = 0;
       finish(() => reject(new Error("body timeout")));
-    }, MAX_BODY_READ_MS);
+    };
+    const idleTimer = setTimeout(onTimeout, MAX_BODY_IDLE_MS);
+    const totalTimer = setTimeout(onTimeout, MAX_BODY_TOTAL_MS);
     req.on("data", (c: Buffer) => {
-      timer.refresh();
-      size += c.length;
-      if (size > MAX_BODY_BYTES) {
+      if (settled) return;
+      idleTimer.refresh();
       size += c.length;
       if (size > MAX_BODY_BYTES) {
         // Keep the socket so the caller still gets a 413: stop buffering and drain the rest.

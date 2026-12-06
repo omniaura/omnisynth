@@ -705,10 +705,16 @@ test("Pass 10: Ditto endpoint privacy, device-login URL/timing bounds, noFollow 
   assert.equal(selectPrivateOmnisynthEndpoint(endpoints.slice(0, 3), "m1", { id: "ep-unknown", slug: "omnisynth-unk" })?.id, "ep-unknown");
   assert.equal(selectPrivateOmnisynthEndpoint([endpoints[0]], "m1", { id: "ep-rec", slug: "omnisynth-rec" }), undefined);
 
-  // 2. validateDeviceVerificationUrl & clampDeviceLoginTiming enforce HTTPS, block credentials, and cap polling bounds.
+  // 2. validateDeviceVerificationUrl & clampDeviceLoginTiming enforce trusted Ditto hosts, block credentials, and cap polling bounds.
   assert.equal(validateDeviceVerificationUrl("https://app.heyditto.ai/device?code=ABCD", "https://api.heyditto.ai"), "https://app.heyditto.ai/device?code=ABCD");
+  assert.equal(validateDeviceVerificationUrl("https://heyditto.ai/device?code=ABCD", "https://api.heyditto.ai"), "https://heyditto.ai/device?code=ABCD");
+  assert.equal(validateDeviceVerificationUrl("https://ditto.internal.example/device?code=ABCD", "https://ditto.internal.example"), "https://ditto.internal.example/device?code=ABCD");
   assert.equal(validateDeviceVerificationUrl("http://127.0.0.1:4000/device", "http://127.0.0.1:4000"), "http://127.0.0.1:4000/device");
   for (const bad of [
+    "https://evil.example/device?code=ABCD",
+    "https://evilheyditto.ai/device?code=ABCD",
+    "https://heyditto.ai.evil.com/device?code=ABCD",
+    "https://app.heyditto.ai:8443/device?code=ABCD",
     "http://app.heyditto.ai/device",
     "http://127.0.0.1:4000/device",
     "https://user:pass@app.heyditto.ai/device",
@@ -718,6 +724,7 @@ test("Pass 10: Ditto endpoint privacy, device-login URL/timing bounds, noFollow 
   ]) {
     assert.throws(() => validateDeviceVerificationUrl(bad, "https://api.heyditto.ai"), `should reject ${bad}`);
   }
+  assert.throws(() => validateDeviceVerificationUrl("https://evil.example/device", "https://ditto.internal.example"), "custom API base must reject other hosts");
   assert.deepEqual(clampDeviceLoginTiming(1e9, 1e9), { expiresInSec: 1800, intervalMs: 30_000 });
   assert.deepEqual(clampDeviceLoginTiming(5, 0.1), { expiresInSec: 30, intervalMs: 2000 });
   assert.deepEqual(clampDeviceLoginTiming(undefined, Number.NaN), { expiresInSec: 600, intervalMs: 5000 });

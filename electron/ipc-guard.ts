@@ -112,22 +112,33 @@ export function selectPrivateOmnisynthEndpoint<T extends DittoEndpointCandidate>
   });
 }
 
+function isDittoVerificationHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "heyditto.ai" || h.endsWith(".heyditto.ai");
+}
+
 /** Validate a Ditto device-login verification URL before surfacing it to UI or shell.openExternal. */
 export function validateDeviceVerificationUrl(raw: unknown, apiBase: string): string {
   if (typeof raw !== "string" || !raw.trim()) throw new Error("device login returned an empty verification URL");
   const u = URL.parse(raw.trim());
   if (!u) throw new Error("device login returned an invalid verification URL");
   if (u.username || u.password) throw new Error("device login verification URL must not contain embedded credentials");
-  if (u.protocol === "https:") return u.href;
   const api = URL.parse(apiBase);
+  if (!api) throw new Error("device login API base URL is invalid");
   const host = u.hostname.toLowerCase();
+  const apiHost = api.hostname.toLowerCase();
   const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
-  const apiIsLoopback = Boolean(
-    api &&
-      api.protocol === "http:" &&
-      (api.hostname.toLowerCase() === "localhost" || api.hostname.toLowerCase() === "127.0.0.1" || api.hostname.toLowerCase() === "[::1]"),
-  );
-  if (u.protocol === "http:" && isLoopback && apiIsLoopback) return u.href;
+  const apiIsLoopback = apiHost === "localhost" || apiHost === "127.0.0.1" || apiHost === "[::1]";
+  if (api.protocol === "https:") {
+    if (u.protocol !== "https:") throw new Error("device login verification URL must use https://");
+    if (isDittoVerificationHost(apiHost)) {
+      if (isDittoVerificationHost(host) && u.port === "") return u.href;
+      throw new Error("device login verification URL must be hosted on heyditto.ai");
+    }
+    if (u.origin === api.origin) return u.href;
+    throw new Error("device login verification URL must match the configured API origin");
+  }
+  if (api.protocol === "http:" && apiIsLoopback && u.protocol === "http:" && isLoopback) return u.href;
   throw new Error("device login verification URL must use https://");
 }
 

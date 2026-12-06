@@ -84,6 +84,31 @@ interface Live {
   smoothed: number;
 }
 
+export const MAX_MODULATIONS = 128;
+export const MAX_AUTOMATIONS = 128;
+export const MAX_MACROS = 128;
+const MAX_LFO_HZ = 2000;
+
+const UNSAFE_MOD_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+]);
+
+function isSafeModKey(key: unknown): key is string {
+  return typeof key === "string" && key.length > 0 && key.length <= 128 && !UNSAFE_MOD_KEYS.has(key);
+}
+
 export class ModMatrix {
   readonly mods = new Map<string, Live>();
   readonly automations = new Map<string, Automation>();
@@ -131,7 +156,11 @@ export class ModMatrix {
     this.sectionPos = section;
   }
   setMacro(name: string, value: number): void {
+    if (!isSafeModKey(name)) throw new Error(`invalid macro name "${String(name)}"`);
     if (!Number.isFinite(value)) return;
+    if (!this.macros.has(name) && this.macros.size >= MAX_MACROS) {
+      throw new Error(`macro limit reached (maximum ${MAX_MACROS})`);
+    }
     this.macros.set(name, Math.max(0, Math.min(1, value)));
   }
   /** Receive live modulation values; returns an unsubscribe. */
@@ -143,6 +172,16 @@ export class ModMatrix {
   }
 
   add(mod: Modulation): Modulation {
+    if (!isSafeModKey(mod.id)) throw new Error(`invalid modulation id "${String(mod.id)}"`);
+    if (!Number.isFinite(mod.depth) || !Number.isFinite(mod.offset)) {
+      throw new Error("modulation depth and offset must be finite numbers");
+    }
+    if (mod.curve !== undefined && (!Number.isFinite(mod.curve) || mod.curve <= 0 || mod.curve > 16)) {
+      throw new Error("modulation curve must be between 0 and 16");
+    }
+    if (!this.mods.has(mod.id) && this.mods.size >= MAX_MODULATIONS) {
+      throw new Error(`modulation limit reached (maximum ${MAX_MODULATIONS})`);
+    }
     parseModSource(mod.source);
     const handle = this.resolve(mod.target);
     if (!handle) throw new Error(`unknown parameter "${mod.target}"`);
@@ -204,10 +243,11 @@ export class ModMatrix {
   }
 
   addAutomation(a: Automation, currentBar: number): void {
+    if (!isSafeModKey(a.id)) throw new Error(`invalid automation id "${String(a.id)}"`);
     if (!this.resolve(a.target)) throw new Error(`unknown parameter "${a.target}"`);
     if (!Number.isFinite(a.from) || !Number.isFinite(a.to)) throw new Error("automation from/to must be finite numbers");
     const bars = Number.isFinite(a.bars) ? Math.max(1, Math.min(256, Math.floor(a.bars))) : 4;
-    if (this.automations.size >= 128 && !this.automations.has(a.id)) throw new Error(`automation limit reached (maximum 128)`);
+    if (this.automations.size >= MAX_AUTOMATIONS && !this.automations.has(a.id)) throw new Error(`automation limit reached (maximum ${MAX_AUTOMATIONS})`);
     this.automations.set(a.id, { ...a, bars, startedAtBar: currentBar });
   }
 
@@ -245,7 +285,9 @@ export class ModMatrix {
     switch (s.type) {
       case "lfo": {
         if (live.lfo) return null; // audio-rate, nothing to do per tick
-        const hz = typeof s.rate === "number" ? s.rate : 1 / Tone.Time(s.rate).toSeconds();
+        const rawHz = typeof s.rate === "number" ? s.rate : 1 / Tone.Time(s.rate).toSeconds();
+        if (!Number.isFinite(rawHz) || rawHz <= 0) return 0;
+        const hz = Math.min(MAX_LFO_HZ, rawHz);
         const period = 1 / Math.max(0.001, hz);
         const ph = ((((time % period) / period + (s.phase ?? 0) / 360) % 1) + 1) % 1;
         if (s.shape === "sh" || s.shape === "random") {
@@ -280,7 +322,9 @@ export class ModMatrix {
         return s.invert ? 1 - n : n;
       }
       case "random": {
-        const hz = typeof s.rate === "number" ? s.rate : 1 / Tone.Time(s.rate).toSeconds();
+        const rawHz = typeof s.rate === "number" ? s.rate : 1 / Tone.Time(s.rate).toSeconds();
+        if (!Number.isFinite(rawHz) || rawHz <= 0) return 0;
+        const hz = Math.min(MAX_LFO_HZ, rawHz);
         const step = Math.floor(time * hz);
         if (step !== live.lastStep) {
           live.lastStep = step;
@@ -293,7 +337,8 @@ export class ModMatrix {
       case "steps": {
         if (!s.values.length) return 0;
         const sec = typeof s.rate === "number" ? 1 / s.rate : Tone.Time(s.rate).toSeconds();
-        const idx = Math.floor(time / sec) % s.values.length;
+        if (!Number.isFinite(sec) || sec <= 0) return 0;
+        const idx = ((Math.floor(time / sec) % s.values.length) + s.values.length) % s.values.length;
         return Math.max(0, Math.min(1, s.values[idx]));
       }
       case "band":
@@ -311,7 +356,7 @@ export class ModMatrix {
     const now = Tone.getTransport().seconds;
     // Skip catch-up ticks after a stall; the next on-time tick resumes modulation.
     if (time < Tone.now() - 0.08) return;
-    const snapshot: Record<string, number> = {};
+    const snapshot = Object.create(null) as Record<string, number>;
     for (const live of this.mods.values()) {
       const raw = this.sourceValue(live, now);
       if (raw === null) continue;
@@ -372,7 +417,7 @@ export class ModMatrix {
     live.lfoBase = live.lfoTarget === handle.signal && live.lfoBase !== undefined ? live.lfoBase : handle.get();
     live.lfoTarget = handle.signal;
     // audioRateLfo() admits only numeric (Hz) rates; tempo-synced ones stay sampled.
-    const frequency = source.rate as number;
+    const frequency = Math.max(0.001, Math.min(MAX_LFO_HZ, source.rate as number));
     const lfo = new Tone.LFO({ frequency, min: lo, max: hi, type: (source.shape ?? "sine") as Tone.ToneOscillatorType });
     if (source.phase) lfo.phase = source.phase;
     lfo.connect(handle.signal as unknown as Tone.InputNode);
@@ -447,7 +492,9 @@ export function parseModSource(input: unknown): ModSource {
     case "lfo":
     case "random":
     case "steps": {
-      if (!isRate || (typeof raw.rate === "number" && (!Number.isFinite(raw.rate) || raw.rate <= 0))) throw new Error(`source "${raw.type}" requires a positive rate`);
+      if (!isRate || (typeof raw.rate === "number" && (!Number.isFinite(raw.rate) || raw.rate <= 0 || raw.rate > MAX_LFO_HZ))) {
+        throw new Error(`source "${raw.type}" requires a positive rate (<= ${MAX_LFO_HZ} Hz)`);
+      }
       if (typeof raw.rate === "string") {
         const seconds = Tone.Time(raw.rate).toSeconds();
         if (!Number.isFinite(seconds) || seconds <= 0) throw new Error(`source "${raw.type}" requires a valid positive rate`);

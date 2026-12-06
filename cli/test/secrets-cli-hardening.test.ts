@@ -578,3 +578,94 @@ test("withEndpointCacheLock prevents a paused stale-lock waiter from stealing a 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("cli/ditto guards prototype model keys, refuses symlinked cli-endpoint.json reads, and redacts non-JSON HTTP 200 errors", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-ditto-p9-"));
+  const savedEnv = { ...process.env };
+  const fakeAccountKey = ["dk_", "p9AccountKey123456", "abcdef"].join("");
+  const fakeEndpointKey = ["ek_", "p9EndpointKey123456", "abcdef"].join("");
+  let mode: "endpoints" | "badjson" = "endpoints";
+  const api = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (mode === "badjson") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end(`HTML error echoing ${fakeAccountKey}`);
+        return;
+      }
+      if (req.method === "GET" && req.url === "/api/v5/inference/endpoints") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            endpoints: [
+              { id: "ep-proto", slug: "omnisynth-proto", name: "OmniSynth", model: "toString", modelMode: "passthrough", recordEnabled: false },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url?.endsWith("/keys")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: "kid-proto", key: fakeEndpointKey }));
+        return;
+      }
+      res.writeHead(404);
+      res.end("{}");
+    });
+  });
+  const router = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(`<html>broken proxy ${fakeEndpointKey}</html>`);
+    });
+  });
+  try {
+    await new Promise<void>((r) => api.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => router.listen(0, "127.0.0.1", r));
+    const apiPort = (api.address() as { port: number }).port;
+    const routerPort = (router.address() as { port: number }).port;
+    delete process.env.OMNISYNTH_DITTO_KEY;
+    process.env.DITTO_API_KEY = fakeAccountKey;
+    process.env.DITTO_API_BASE = `http://127.0.0.1:${apiPort}`;
+    process.env.DITTO_ROUTER_BASE = `http://127.0.0.1:${routerPort}`;
+    process.env.XDG_CONFIG_HOME = dir;
+
+    // 1. Symlinked cli-endpoint.json is ignored on read (not followed) and replaced cleanly.
+    const cacheDir = join(dir, "omnisynth");
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const outside = join(dir, "outside.json");
+    writeFileSync(outside, JSON.stringify({ accountFingerprint: "x", byModel: {} }));
+    symlinkSync(outside, join(cacheDir, "cli-endpoint.json"));
+
+    // 2. Prototype model name ("toString") does not collide with Object.prototype.toString or pollute cache.
+    const cred = await resolveRouterCredential(() => {}, "toString");
+    assert.equal(cred.apiKey, fakeEndpointKey);
+    const cache = JSON.parse(readFileSync(join(cacheDir, "cli-endpoint.json"), "utf8")) as { byModel: Record<string, unknown> };
+    assert.equal(Object.hasOwn(cache.byModel, "toString"), false, "unsafe prototype key must not be persisted into byModel");
+
+    // 3. Non-JSON 200 replies from router and management redact credentials.
+    await assert.rejects(
+      chat(cred, { model: "toString", messages: [{ role: "user", content: "hi" }] }),
+      (err: Error) => {
+        assert.match(err.message, /invalid JSON/);
+        assert.equal(err.message.includes(fakeEndpointKey), false, "chat invalid JSON error must redact endpoint key");
+        return true;
+      },
+    );
+    mode = "badjson";
+    await assert.rejects(
+      resolveRouterCredential(() => {}, "model-badjson"),
+      (err: Error) => {
+        assert.match(err.message, /invalid JSON/);
+        assert.equal(err.message.includes(fakeAccountKey), false, "management invalid JSON error must redact account key");
+        return true;
+      },
+    );
+  } finally {
+    process.env = savedEnv;
+    api.close();
+    router.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -8,8 +8,12 @@ import { store } from "../stores/app";
  */
 export default function ModPanel() {
   const song = store.song;
-  const [values, setValues] = createSignal<Record<string, number>>({});
+  const [values, setValues] = createSignal<Record<string, number>>(Object.create(null) as Record<string, number>);
   const [events, setEvents] = createSignal<EvolveEvent[]>([]);
+  const modValue = (id: string): number | undefined => {
+    const map = values();
+    return Object.hasOwn(map, id) ? map[id] : undefined;
+  };
 
   onMount(() => {
     onCleanup(engine.mods.subscribe((v) => setValues(v)));
@@ -41,9 +45,9 @@ export default function ModPanel() {
                 <span class="mod-src">{m.source.type}{m.source.type === "follower" ? `(${m.source.track})` : m.source.type === "lfo" ? `(${m.source.rate})` : ""}</span>
                 <span class="mod-arrow">→</span>
                 <span class="mod-target">{m.target}</span>
-                <span class="mod-value">{values()[m.id] !== undefined ? values()[m.id].toFixed(2) : "—"}</span>
+                <span class="mod-value">{modValue(m.id) !== undefined ? modValue(m.id)!.toFixed(2) : "—"}</span>
                 <div class="mod-bar">
-                  <div class="mod-fill" style={{ width: `${Math.round(normalized(values()[m.id], m) * 100)}%` }} />
+                  <div class="mod-fill" style={{ width: `${Math.round(normalized(modValue(m.id), m) * 100)}%` }} />
                 </div>
                 <button class="chip danger" onClick={() => engine.removeModulation(m.id)} title="Remove">
                   ×

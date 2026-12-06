@@ -4,9 +4,9 @@
  * check_strudel / check_song on it; errors come back for repair. It may
  * render a short preview and read loudness/energy before submitting.
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
 import { STRUDEL_SYSTEM, SYSTEM as TONE_SYSTEM } from "../src/agent/instructions.ts";
 import { analyzeFile } from "./analyze.ts";
@@ -169,6 +169,7 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
     const banksFor = (code: string) => [...(opts.samples ?? []), ...directiveBanks(code).filter((name) => Object.hasOwn(BANK_PRESETS, name))];
     const maxTurns = Math.max(1, Math.min(40, Math.floor(opts.maxTurns ?? 16)));
     const maxPayloadLength = isStrudel ? 32_000 : 120_000;
+    const maxPreviews = 12;
     let final: { text: string; title: string; notes: string } | null = null;
     let lastErrors = 0;
     for (let turn = 0; turn < maxTurns && !final; turn++) {
@@ -185,15 +186,27 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
         continue;
       }
       for (const [callIndex, call] of msg.tool_calls.entries()) {
+        if (!call || typeof call !== "object") continue;
+        const callId = typeof call.id === "string" && call.id ? call.id : `malformed-${turn}-${callIndex}`;
         if (callIndex >= 16) {
-          messages.push({ role: "tool", tool_call_id: call.id, content: "Error: too many tool calls in one turn (maximum 16)." });
+          messages.push({ role: "tool", tool_call_id: callId, content: "Error: too many tool calls in one turn (maximum 16)." });
+          continue;
+        }
+        if (!call.function || typeof call.function !== "object" || typeof call.function.name !== "string") {
+          messages.push({ role: "tool", tool_call_id: callId, content: "Error: malformed tool call (missing function name)." });
           continue;
         }
         let args: Record<string, unknown> = {};
         try {
-          args = JSON.parse(call.function.arguments || "{}") as Record<string, unknown>;
+          const rawArgs = typeof call.function.arguments === "string" ? (call.function.arguments || "{}") : "{}";
+          const parsedArgs: unknown = JSON.parse(rawArgs);
+          if (!parsedArgs || typeof parsedArgs !== "object" || Array.isArray(parsedArgs)) {
+            messages.push({ role: "tool", tool_call_id: callId, content: "Error: tool arguments must be a JSON object." });
+            continue;
+          }
+          args = parsedArgs as Record<string, unknown>;
         } catch {
-          messages.push({ role: "tool", tool_call_id: call.id, content: "Error: arguments were not valid JSON (the response may have been cut off). Send a shorter program." });
+          messages.push({ role: "tool", tool_call_id: callId, content: "Error: arguments were not valid JSON (the response may have been cut off). Send a shorter program." });
           continue;
         }
         const reply = async (): Promise<string> => {
@@ -221,6 +234,9 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
             return JSON.stringify(summarizeCheck(checked));
           }
           if (name === "render_preview") {
+            if (report.previews >= maxPreviews) {
+              return `Error: preview limit reached (maximum ${maxPreviews} per compose run). Submit your best version.`;
+            }
             report.previews++;
             const rawSeconds = args.seconds ?? 12;
             if (typeof rawSeconds !== "number" || !Number.isFinite(rawSeconds)) return "Error: seconds must be a finite number.";
@@ -249,7 +265,7 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
         } catch (error) {
           content = `Error: ${(error as Error).message}`;
         }
-        messages.push({ role: "tool", tool_call_id: call.id, content });
+        messages.push({ role: "tool", tool_call_id: callId, content });
         // An accepted submit ends the batch: nothing later may replace or follow it.
         if (final) break;
       }
@@ -261,11 +277,12 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
     const { text, title, notes } = final as { text: string; title: string; notes: string };
     report.title = title;
     report.notes = notes;
+    mkdirSync(dirname(opts.out), { recursive: true });
     if (isStrudel) {
       const safeModel = model.replace(/[\r\n\u2028\u2029]+/g, " ");
       const header = [`// ${title.replace(/[\r\n\u2028\u2029]+/g, " ")}`, `// omnisynth compose · Ditto Router (${safeModel})`, `// brief: ${opts.brief.replace(/\s+/g, " ").slice(0, 200)}`].join("\n");
       // Bank directives first, so later renders of the saved file resolve the same banks.
-      const bankList = [...new Set(banksFor(text))];
+      const bankList = [...new Set(banksFor(text).map((b) => b.replace(/[\r\n\u2028\u2029\x00-\x1f]+/g, "").trim()).filter(Boolean))];
       const banks = bankList.length ? `// @samples ${bankList.join(",")}\n` : "";
       writeFileSync(opts.out, `${banks}${header}\n${text.trim()}\n`);
     } else {

@@ -7,10 +7,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import type { SongFile } from "../../src/engine/engine.ts";
-import { decodeAudioFile, readWavHeader } from "../analyze.ts";
+import { analyzePcm, decodeAudioFile, readWavHeader } from "../analyze.ts";
 import { fetchChannels, type RenderHost, type RenderPage } from "../browser.ts";
 import { integratedLoudness, limit } from "../dsp.ts";
-import { readGeminiKey, validateGeminiBase } from "../listen.ts";
+import { encodeClip, parseCritique, readGeminiKey, validateGeminiBase } from "../listen.ts";
 import { eqFilters, exciter, multiband } from "../master.ts";
 import { directiveMix, parseMixConfig } from "../mixchain.ts";
 import { phoneProfile } from "../phone.ts";
@@ -687,5 +687,74 @@ test("Tone song helpers, loadInput, checkStrudel isolation, and stale stem clean
     const e = err as { status?: number; stderr?: string };
     assert.notEqual(e.status, 0);
     assert.match(e.stderr ?? "", /invalid --port/);
+  }
+});
+
+test("analyzePcm, direct-WAV decode, compose CLI validation, and listen helpers block Pass 9 DoS/FIFO/shape bypasses", () => {
+  const dir = makeTempDir("omnisynth-sec-p9-");
+  const prevMaxDecoded = process.env.OMNISYNTH_MAX_DECODED_BYTES;
+  try {
+    // 1. Bloated WAV (tiny declared data chunk + 2 MiB trailing bytes) cannot bypass OMNISYNTH_MAX_DECODED_BYTES.
+    const smallWav = buildRawWav({ channels: 1, sampleRate: 8000, bitDepth: 16, frames: 2 });
+    const bloated = Buffer.concat([Buffer.from(smallWav), Buffer.alloc(2 * 1024 * 1024)]);
+    const bloatedPath = join(dir, "bloated.wav");
+    writeFileSync(bloatedPath, bloated);
+    process.env.OMNISYNTH_MAX_DECODED_BYTES = "1024";
+    assert.throws(() => decodeAudioFile(bloatedPath, { mode: "normalize" }), /holds in memory/);
+    assert.throws(() => decodeAudioFile(bloatedPath, { mode: "analyze" }), /holds in memory/);
+    if (prevMaxDecoded === undefined) delete process.env.OMNISYNTH_MAX_DECODED_BYTES;
+    else process.env.OMNISYNTH_MAX_DECODED_BYTES = prevMaxDecoded;
+
+    // 2. analyzePcm rejects invalid sample rates and excessive window counts.
+    assert.throws(() => analyzePcm([new Float32Array(128)], 0), /invalid sample rate/);
+    assert.throws(() => analyzePcm([new Float32Array(128)], -48000), /invalid sample rate/);
+    assert.throws(() => analyzePcm([new Float32Array(8000 * 600)], 8000, { windowSec: 0.01 }), /exceeds maximum of 50000 windows/);
+
+    // 3. FIFOs passed to decodeAudioFile or readGeminiKey reject immediately without blocking.
+    if (process.platform === "darwin" || process.platform === "linux") {
+      const wavFifo = join(dir, "pipe.wav");
+      execFileSync("mkfifo", [wavFifo]);
+      assert.throws(() => decodeAudioFile(wavFifo), /not a regular file/);
+      assert.equal(readWavHeader(wavFifo), null);
+
+      const keyFifo = join(dir, "key.fifo");
+      execFileSync("mkfifo", [keyFifo]);
+      assert.throws(() => readGeminiKey(keyFifo), /not a regular file/);
+    }
+
+    // 4. encodeClip rejects empty channels and invalid sample rates; parseCritique rejects non-object scores and __proto__ keys.
+    assert.throws(() => encodeClip([], 48000), /channels must not be empty/);
+    assert.throws(() => encodeClip([new Float32Array(16)], 0), /invalid sample rate/);
+    const badScores = parseCritique('text\n```json\n{"scores":"not-an-object","issues":[null,{"note":"ok","instruments":["kick",123]}]}\n```');
+    assert.equal(badScores.scores, undefined);
+    assert.deepEqual(badScores.issues, [{ note: "ok", instruments: ["kick"] }]);
+    const protoScores = parseCritique('text\n```json\n{"scores":{"__proto__":9,"mix_clarity":8,"bad":"str"}}\n```');
+    assert.equal(Object.getPrototypeOf(protoScores.scores), null);
+    assert.equal(protoScores.scores?.mix_clarity, 8);
+    assert.equal(Object.hasOwn(protoScores.scores!, "__proto__"), false);
+    assert.equal(Object.hasOwn(protoScores.scores!, "bad"), false);
+
+    // 5. CLI compose validates --seconds, --bpm, --max-turns, and --samples before invoking Ditto Router.
+    for (const [args, expected] of [
+      [["compose", "test", "--out", "a.strudel", "--seconds", "0"], /--seconds must be between 0 and 3600/],
+      [["compose", "test", "--out", "a.strudel", "--seconds", "99999"], /--seconds must be between 0 and 3600/],
+      [["compose", "test", "--out", "a.strudel", "--bpm", "9999"], /--bpm must be between/],
+      [["compose", "test", "--out", "a.strudel", "--max-turns", "99"], /--max-turns must be an integer between 1 and 40/],
+      [["compose", "test", "--out", "a.strudel", "--samples", "https://user:pass@example.com/a.json"], /embedded credentials/],
+      [["compose", "test", "--out", "a.strudel", "--samples", "nonexistent-bank"], /unknown sample bank/],
+    ] as Array<[string[], RegExp]>) {
+      try {
+        execFileSync(process.execPath, [resolve("cli/omnisynth.mjs"), ...args], { encoding: "utf8", stdio: "pipe" });
+        assert.fail(`expected exit 2 for ${args.join(" ")}`);
+      } catch (err) {
+        const e = err as { status?: number; stderr?: string };
+        assert.equal(e.status, 2);
+        assert.match(e.stderr ?? "", expected);
+      }
+    }
+  } finally {
+    if (prevMaxDecoded === undefined) delete process.env.OMNISYNTH_MAX_DECODED_BYTES;
+    else process.env.OMNISYNTH_MAX_DECODED_BYTES = prevMaxDecoded;
+    rmSync(dir, { recursive: true, force: true });
   }
 });

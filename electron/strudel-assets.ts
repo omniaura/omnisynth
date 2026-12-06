@@ -1,5 +1,5 @@
 import { app } from "electron";
-import { readFile } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
 import type { ServerResponse } from "node:http";
 
@@ -19,9 +19,13 @@ export async function serveFrame(frame: keyof typeof FRAMES, pathname: string, r
   const root = resolve(app.getAppPath(), "dist", frame);
   try {
     const file = resolve(root, decodeURIComponent(pathname.slice(`/${frame}/`.length)) || "index.html");
-    if (!file.startsWith(root + sep) || !MIME[extname(file)]) { res.writeHead(404).end(); return; }
-    const data = await readFile(file);
-    res.setHeader("Content-Type", MIME[extname(file)]);
+    if (!file.startsWith(root + sep)) { res.writeHead(404).end(); return; }
+    const [realRoot, realFile] = await Promise.all([realpath(root), realpath(file)]);
+    const ext = extname(realFile);
+    const mime = Object.hasOwn(MIME, ext) ? MIME[ext] : undefined;
+    if (!realFile.startsWith(realRoot + sep) || !mime || !(await stat(realFile)).isFile()) { res.writeHead(404).end(); return; }
+    const data = await readFile(realFile);
+    res.setHeader("Content-Type", mime);
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Content-Security-Policy", FRAMES[frame]);

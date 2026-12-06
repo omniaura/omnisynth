@@ -94,12 +94,17 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
       }
       throw new Error(`${req.provider} ${req.model}: HTTP ${res.status} - ${redactSecrets(detail, provider.apiKey).slice(0, 500)}`);
     }
-    const data = JSON.parse(text) as {
+    let data: {
       id?: string;
       model?: string;
       choices?: Array<{ message: ChatResponse["message"]; finish_reason?: string }>;
       usage?: ChatResponse["usage"];
     };
+    try {
+      data = JSON.parse(text) as typeof data;
+    } catch {
+      throw new Error(`${req.provider} ${req.model}: invalid JSON response (HTTP ${res.status}) - ${redactSecrets(text, provider.apiKey).slice(0, 300)}`);
+    }
     const choice = data.choices?.[0];
     if (!choice?.message) throw new Error(`${req.provider} returned no choices`);
     return { id: data.id, model: data.model, message: choice.message, finish_reason: choice.finish_reason, usage: data.usage };

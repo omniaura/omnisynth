@@ -918,6 +918,9 @@ export class AudioEngine {
     }
     const sub = config.pattern.subdivision;
     if (sub !== undefined && !Object.hasOwn(STEPS_PER_BAR, sub)) throw new Error(`track "${config.id}": subdivision must be one of ${Object.keys(STEPS_PER_BAR).join(", ")}`);
+    if (!Array.isArray(config.pattern?.notes) || config.pattern.notes.length > MAX_EXPANDED_STEPS) {
+      throw new Error(`track "${config.id}": pattern exceeds maximum length of ${MAX_EXPANDED_STEPS} steps`);
+    }
     const safeVolume = clampFinite(config.volume, -8, -60, 6);
     const safePan = clampFinite(config.pan, 0, -1, 1);
     const safeFx = sanitizeFxList(config.fx);
@@ -1134,6 +1137,12 @@ export class AudioEngine {
   updateTrack(id: string, updates: Partial<Omit<TrackConfig, "id">> & { notes?: Step[] }): TrackState {
     const track = this.tracks.get(id);
     if (!track) throw new Error(`no track "${id}"`);
+    if (updates.notes !== undefined && (!Array.isArray(updates.notes) || updates.notes.length > MAX_EXPANDED_STEPS)) {
+      throw new Error(`track "${id}": pattern exceeds maximum length of ${MAX_EXPANDED_STEPS} steps`);
+    }
+    if (updates.pattern?.notes !== undefined && (!Array.isArray(updates.pattern.notes) || updates.pattern.notes.length > MAX_EXPANDED_STEPS)) {
+      throw new Error(`track "${id}": pattern exceeds maximum length of ${MAX_EXPANDED_STEPS} steps`);
+    }
     const safeVolume = updates.volume !== undefined ? clampFinite(updates.volume, track.config.volume, -60, 6) : track.config.volume;
     const safePan = updates.pan !== undefined ? clampFinite(updates.pan, track.config.pan ?? 0, -1, 1) : track.config.pan;
     const config: TrackConfig = {
@@ -1222,7 +1231,14 @@ export class AudioEngine {
 
   // --- Sections / arrangement ---
   createSection(id: string, name: string, bars: number, opts: { timeSignature?: [number, number]; bpm?: number } = {}): Section {
+    if (!isSafeEngineKey(id)) throw new Error(`invalid section id "${String(id)}"`);
+    if (!this.sections.has(id) && this.sections.size >= MAX_SECTIONS) {
+      throw new Error(`section limit reached (maximum ${MAX_SECTIONS})`);
+    }
     if (!Number.isFinite(bars) || bars < 1 || bars > MAX_SECTION_BARS) throw new Error(`section bars must be 1..${MAX_SECTION_BARS}`);
+    if (opts.bpm !== undefined && (!Number.isFinite(opts.bpm) || opts.bpm < 40 || opts.bpm > 300)) {
+      throw new Error("section bpm must be between 40 and 300");
+    }
     bars = Math.floor(bars);
     const section: Section = { id, name, bars, timeSignature: opts.timeSignature === undefined ? undefined : meterOrThrow(opts.timeSignature), bpm: opts.bpm, trackPatterns: {} };
     const [b, u] = section.timeSignature ?? this.timeSignature;
@@ -1238,6 +1254,9 @@ export class AudioEngine {
   updateSection(id: string, updates: { name?: string; bars?: number; timeSignature?: [number, number] | null; bpm?: number | null }): Section {
     const s = this.sections.get(id);
     if (!s) throw new Error(`no section "${id}"`);
+    if (updates.bpm !== undefined && updates.bpm !== null && (!Number.isFinite(updates.bpm) || updates.bpm < 40 || updates.bpm > 300)) {
+      throw new Error("section bpm must be between 40 and 300");
+    }
     if (updates.name !== undefined) s.name = updates.name;
     if (updates.bars !== undefined) {
       if (!Number.isFinite(updates.bars) || updates.bars < 1 || updates.bars > MAX_SECTION_BARS) throw new Error(`section bars must be 1..${MAX_SECTION_BARS}`);
@@ -1295,12 +1314,17 @@ export class AudioEngine {
     const section = this.sections.get(sectionId);
     if (!section) throw new Error(`no section "${sectionId}"`);
     if (!this.tracks.has(trackId)) throw new Error(`no track "${trackId}"`);
+    if (!Array.isArray(notes) || notes.length > MAX_EXPANDED_STEPS) {
+      throw new Error(`section pattern exceeds maximum length of ${MAX_EXPANDED_STEPS} steps`);
+    }
     section.trackPatterns[trackId] = notes;
     if (this.getCurrentSection()?.id === sectionId) this.applySectionPatterns();
     this.emitChange();
   }
 
   setArrangement(sectionIds: string[]): void {
+    if (!Array.isArray(sectionIds)) throw new Error("arrangement must be an array of section ids");
+    if (sectionIds.length > MAX_ARRANGEMENT) throw new Error(`arrangement exceeds maximum length of ${MAX_ARRANGEMENT}`);
     const unknown = sectionIds.filter((id) => !this.sections.has(id));
     if (unknown.length) throw new Error(`unknown sections: ${unknown.join(", ")}`);
     // During playback keep the current section (and its bar) when it is still arranged; otherwise start over.

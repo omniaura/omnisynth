@@ -2,7 +2,7 @@ import { For, Show, createEffect, createSignal, onCleanup, onMount } from "solid
 import { engine, type TrackState } from "../engine/engine";
 import { store } from "../stores/app";
 import { INSTRUMENT_PRESETS } from "../engine/presets";
-import type { Step } from "../engine/patterns";
+import { MAX_EXPANDED_STEPS, parseSteps, type Step } from "../engine/patterns";
 
 /**
  * Track list with inline mixer controls and a step grid per track. Short
@@ -170,31 +170,32 @@ function TrackRow(props: { track: TrackState }) {
         return;
       }
       const parsed: unknown = JSON.parse(notesText());
-        if (
-          !Array.isArray(parsed) ||
-          parsed.some((step) => {
-            if (step === null || typeof step !== "object" || Array.isArray(step)) return true;
-            const s = step as Record<string, unknown>;
-            const isPitch = (note: unknown): note is string => typeof note === "string" && note.length > 0;
-            const validNote = isPitch(s.note) || (Array.isArray(s.note) && s.note.length > 0 && s.note.every(isPitch));
-            return !(
-              (s.rest === true || s.hit === true || validNote) &&
-              (s.rest === undefined || typeof s.rest === "boolean") &&
-              (s.hit === undefined || typeof s.hit === "boolean") &&
-              (s.note === undefined || validNote) &&
-              (s.velocity === undefined || typeof s.velocity === "number") &&
-              (s.ratchet === undefined || (typeof s.ratchet === "number" && Number.isInteger(s.ratchet) && s.ratchet >= 1 && s.ratchet <= 4)) &&
-              (s.prob === undefined || (typeof s.prob === "number" && s.prob >= 0 && s.prob <= 1)) &&
-                (s.cond === undefined || typeof s.cond === "string") &&
-                (s.nudge === undefined || typeof s.nudge === "number") &&
-                (s.slide === undefined || typeof s.slide === "number") &&
-                (s.duration === undefined || typeof s.duration === "string") &&
-                (s.lock === undefined || typeof s.lock === "boolean")
-            );
-          })
-        ) throw new Error("expected an array of valid step objects");
-        const notes = parsed as Step[];
-        engine.updateTrack(props.track.id, { notes });
+      if (!Array.isArray(parsed)) throw new Error("expected an array of valid step objects");
+      if (parsed.length > MAX_EXPANDED_STEPS) throw new Error(`pattern exceeds maximum length of ${MAX_EXPANDED_STEPS} steps`);
+      if (
+        parsed.some((step) => {
+          if (step === null || typeof step !== "object" || Array.isArray(step)) return true;
+          const s = step as Record<string, unknown>;
+          const isPitch = (note: unknown): note is string => typeof note === "string" && note.length > 0;
+          const validNote = isPitch(s.note) || (Array.isArray(s.note) && s.note.length > 0 && s.note.length <= 16 && s.note.every(isPitch));
+          return !(
+            (s.rest === true || s.hit === true || validNote) &&
+            (s.rest === undefined || typeof s.rest === "boolean") &&
+            (s.hit === undefined || typeof s.hit === "boolean") &&
+            (s.note === undefined || validNote) &&
+            (s.velocity === undefined || (typeof s.velocity === "number" && Number.isFinite(s.velocity))) &&
+            (s.ratchet === undefined || (typeof s.ratchet === "number" && Number.isInteger(s.ratchet) && s.ratchet >= 1 && s.ratchet <= 4)) &&
+            (s.prob === undefined || (typeof s.prob === "number" && Number.isFinite(s.prob) && s.prob >= 0 && s.prob <= 1)) &&
+            (s.cond === undefined || typeof s.cond === "string") &&
+            (s.nudge === undefined || (typeof s.nudge === "number" && Number.isFinite(s.nudge))) &&
+            (s.slide === undefined || (typeof s.slide === "number" && Number.isFinite(s.slide))) &&
+            (s.duration === undefined || typeof s.duration === "string") &&
+            (s.lock === undefined || typeof s.lock === "boolean")
+          );
+        })
+      ) throw new Error("expected an array of valid step objects");
+      const notes = parseSteps(parsed, MAX_EXPANDED_STEPS);
+      engine.updateTrack(props.track.id, { notes });
       setEditing(false);
     } catch (err) {
       store.showToast(`Pattern JSON invalid: ${(err as Error).message}`);

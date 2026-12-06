@@ -10,7 +10,7 @@
  * its headless Chromium, installed into the user cache on first use.
  */
 import { createServer, type Server } from "node:http";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -86,6 +86,12 @@ export function serve(headScript?: string, opts: { allowHttpOrigins?: string[] }
       res.end();
       return;
     }
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.setHeader("Allow", "GET, HEAD");
+      res.statusCode = 405;
+      res.end();
+      return;
+    }
     const raw = new URL(req.url ?? "/", "http://x").pathname;
     let path: string;
     try {
@@ -102,24 +108,29 @@ export function serve(headScript?: string, opts: { allowHttpOrigins?: string[] }
       return;
     }
     let body: Buffer | string;
+    let ext: string;
     try {
-      if (statSync(file).isDirectory()) {
+      const realRoot = realpathSync(PAGE_OUT);
+      const realFile = realpathSync(file);
+      if (!realFile.startsWith(realRoot + sep) || !statSync(realFile).isFile()) {
         res.statusCode = 404;
         res.end();
         return;
       }
-      body = readFileSync(file);
+      ext = extname(realFile);
+      body = readFileSync(realFile);
     } catch {
       res.statusCode = 404;
       res.end();
       return;
     }
-    res.setHeader("Content-Type", MIME[extname(file)] ?? "application/octet-stream");
+    res.setHeader("Content-Type", Object.hasOwn(MIME, ext) ? MIME[ext] : "application/octet-stream");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Content-Security-Policy", csp);
-    if (headScript && extname(file) === ".html") body = body.toString("utf8").replace(/<head>/i, () => `<head><script>${headScript}</script>`);
-    res.end(body);
+    if (headScript && ext === ".html") body = body.toString("utf8").replace(/<head>/i, () => `<head><script>${headScript}</script>`);
+    if (req.method === "HEAD") res.end();
+    else res.end(body);
   });
   return new Promise((ok, fail) => {
     server.once("error", fail);

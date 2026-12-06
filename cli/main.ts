@@ -4,12 +4,11 @@
  * composition on Ditto Router credits, and control of the running app
  * through its local bridge. See docs/CLI.md.
  */
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { analyzeFile, decodeAudioFile, formatAnalyze } from "./analyze.ts";
 import { applyFades, integratedLoudness, normalizeLoudness, round, samplePeak, toDb } from "./dsp.ts";
 import { encodeWav } from "./wav.ts";
-import { writeFileSync } from "node:fs";
 import { ArgError, bool, bpmToCps, formatHelp, list, num, parseArgs, parseMeter, str, type FlagSpecs } from "./args.ts";
 import { bridgeCall, bridgeGenerate, bridgeState, bridgeStatus, bridgeTools } from "./bridge-client.ts";
 import { inElectronMain, installPlaywrightChromium, openRenderHost, playwrightChromium } from "./browser.ts";
@@ -329,13 +328,38 @@ async function run(argv: string[]): Promise<number> {
       if (num(flags, "mono-below") !== undefined && num(flags, "mono-below")! < 0) throw new ArgError("--mono-below must be >= 0 (0 disables)");
       let mixConfig: MixConfig | undefined;
       if (str(flags, "mix")) {
-        const mixFile = needFile(str(flags, "mix"), "--mix file");
-        if (statSync(mixFile).size > 1024 * 1024) throw new ArgError(`--mix ${str(flags, "mix")}: file exceeds 1 MiB limit`);
+        const mixArg = str(flags, "mix")!;
+        const mixFile = needFile(mixArg, "--mix file");
+        let mixText: string;
+        let fd: number;
+        try {
+          fd = openSync(mixFile, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+        } catch (error) {
+          throw new ArgError(`--mix ${mixArg}: ${(error as Error).message}`);
+        }
+        try {
+          const st = fstatSync(fd);
+          if (!st.isFile()) throw new ArgError(`--mix ${mixArg}: not a regular file`);
+          if (st.size > 1024 * 1024) throw new ArgError(`--mix ${mixArg}: file exceeds 1 MiB limit`);
+          const chunks: Buffer[] = [];
+          let total = 0;
+          const buf = Buffer.allocUnsafe(65536);
+          for (;;) {
+            const n = readSync(fd, buf, 0, buf.length, null);
+            if (n === 0) break;
+            total += n;
+            if (total > 1024 * 1024) throw new ArgError(`--mix ${mixArg}: file exceeds 1 MiB limit`);
+            chunks.push(Buffer.from(buf.subarray(0, n)));
+          }
+          mixText = Buffer.concat(chunks, total).toString("utf8");
+        } finally {
+          closeSync(fd);
+        }
         let raw: unknown;
         try {
-          raw = JSON.parse(readFileSync(mixFile, "utf8"));
+          raw = JSON.parse(mixText);
         } catch (error) {
-          throw new ArgError(`--mix ${str(flags, "mix")}: invalid JSON (${(error as Error).message})`);
+          throw new ArgError(`--mix ${mixArg}: invalid JSON (${(error as Error).message})`);
         }
         mixConfig = parseMixConfig(raw, basename(mixFile));
       }
@@ -679,26 +703,45 @@ async function run(argv: string[]): Promise<number> {
       if (!brief) throw new ArgError('missing brief, e.g. omnisynth compose "dusty boom bap, 86 bpm" --out beat.strudel');
       const outPath = str(flags, "out");
       if (!outPath) throw new ArgError("--out is required");
+      const engine = engineFlag(str(flags, "engine")) ?? "strudel";
+      const seconds = num(flags, "seconds") ?? 60;
+      if (!(seconds > 0 && seconds <= 3600)) throw new ArgError("--seconds must be between 0 and 3600");
+      const bpm = num(flags, "bpm");
+      if (bpm !== undefined) {
+        const [minBpm, maxBpm] = engine === "tone" ? [40, 300] : [20, 600];
+        if (!(bpm >= minBpm && bpm <= maxBpm)) throw new ArgError(`--bpm must be between ${minBpm} and ${maxBpm}`);
+      }
+      const maxTurns = num(flags, "max-turns");
+      if (maxTurns !== undefined && !(Number.isInteger(maxTurns) && maxTurns >= 1 && maxTurns <= 40)) {
+        throw new ArgError("--max-turns must be an integer between 1 and 40");
+      }
       const normalize = num(flags, "normalize");
       if (normalize !== undefined && !(normalize >= -70 && normalize <= 0)) throw new ArgError("--normalize must be between -70 and 0 LUFS");
-      const engine = engineFlag(str(flags, "engine")) ?? "strudel";
+      const samples = list(flags, "samples");
+      if (samples.length) {
+        try {
+          resolveBanks(samples);
+        } catch (error) {
+          throw new ArgError((error as Error).message);
+        }
+      }
       log(`composing with the Producer on Ditto Router (${engine})…`);
       const report = await compose({
         brief,
         engine,
         out: resolve(outPath),
         meter,
-        bpm: num(flags, "bpm"),
+        bpm,
         key: str(flags, "key"),
-        seconds: num(flags, "seconds") ?? 60,
+        seconds,
         taste: bool(flags, "taste"),
         remember: bool(flags, "remember"),
         render: str(flags, "render") ? resolve(str(flags, "render")!) : undefined,
         normalize,
         model: str(flags, "model"),
-        maxTurns: num(flags, "max-turns"),
+        maxTurns,
         seed,
-        samples: list(flags, "samples"),
+        samples,
         offline: bool(flags, "offline"),
         log,
       });

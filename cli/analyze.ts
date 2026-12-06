@@ -3,7 +3,7 @@
  * Tempo/key/brightness come from the app's own analysis (src/lib/audio-analysis.ts).
  */
 import { execFileSync } from "node:child_process";
-import { closeSync, fstatSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdtempSync, openSync, readSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { analyzeChannels } from "../src/lib/audio-analysis.ts";
@@ -60,12 +60,20 @@ export interface AnalyzeReport {
 }
 
 const BARS = " ▁▂▃▄▅▆▇█";
+const MAX_ANALYZE_WINDOWS = 50_000;
 
 export function analyzePcm(channels: Float32Array[], sampleRate: number, opts: { file?: string; bitDepth?: number; windowSec?: number } = {}): AnalyzeReport {
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0 || sampleRate > MAX_WAV_SAMPLE_RATE) {
+    throw new Error(`invalid sample rate: ${sampleRate}`);
+  }
   const frames = channels[0]?.length ?? 0;
   const requestedWindowSec = opts.windowSec ?? 2;
   const windowSec = Number.isFinite(requestedWindowSec) ? Math.max(0.01, requestedWindowSec) : 2;
   const win = Math.max(1, Math.round(windowSec * sampleRate));
+  const windowCount = frames === 0 ? 0 : Math.ceil(frames / win);
+  if (windowCount > MAX_ANALYZE_WINDOWS) {
+    throw new Error(`analysis window count (${windowCount}) exceeds maximum of ${MAX_ANALYZE_WINDOWS} windows (increase windowSec)`);
+  }
   const energy: EnergyWindow[] = [];
   for (let start = 0; start < frames; start += win) {
     const end = Math.min(frames, start + win);
@@ -143,10 +151,53 @@ export interface WavHeader {
   frames: number;
 }
 
+function openRegularFile(file: string): { fd: number; size: number } {
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EISDIR") throw new Error(`${file}: not a regular file`);
+    throw err;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error(`${file}: not a regular file`);
+    return { fd, size: st.size };
+  } catch (err) {
+    closeSync(fd);
+    throw err;
+  }
+}
+
+function readBoundedFile(file: string, maxBytes: number, onTooLarge: (bytes: number) => Error): Buffer {
+  const { fd, size } = openRegularFile(file);
+  try {
+    if (size > maxBytes) throw onTooLarge(size);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(Math.min(65536, Math.max(1, maxBytes + 1)));
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) throw onTooLarge(total);
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** WAV header facts without decoding samples. Null when the file is not RIFF/RF64 WAVE. */
 export function readWavHeader(file: string): WavHeader | null {
-  if (!statSync(file).isFile()) return null;
-  const fd = openSync(file, "r");
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EISDIR") return null;
+    throw err;
+  }
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) return null;
@@ -229,7 +280,8 @@ function runFfmpeg(file: string, args: string[], tmp: string): void {
  * normalize: decode everything at the source rate, or refuse when it is too large.
  */
 export function decodeAudioFile(file: string, opts: DecodeOptions = {}): DecodedAudio {
-  if (!statSync(file).isFile()) throw new Error(`${file}: not a regular file`);
+  const { fd: probeFd } = openRegularFile(file);
+  closeSync(probeFd);
   const mode = opts.mode ?? "analyze";
   const limitSeconds = maxAnalyzeSeconds();
   const header = readWavHeader(file);
@@ -248,7 +300,12 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
     if (mode === "normalize" && decodedBytes > maxDecodedBytes()) throw tooLarge(file, decodedBytes);
     const capFrames = Math.floor(limitSeconds * header.sampleRate);
     if (decodedBytes <= maxDecodedBytes()) {
-      const raw = readFileSync(file);
+      // Bound raw file size tightly against declared PCM payload + metadata overhead so a crafted
+      // WAV with a tiny `data` chunk and gigabytes of trailing data cannot bypass maxDecodedBytes().
+      const expectedPcmBytes = header.frames * header.channels * (header.bitDepth / 8);
+      const maxMetadataOverhead = Math.min(maxDecodedBytes(), 16 * 1024 * 1024) + 65536;
+      const maxRawWavBytes = Math.min(expectedPcmBytes + maxMetadataOverhead, maxDecodedBytes() * 2 + maxMetadataOverhead, 3 * 1024 ** 3);
+      const raw = readBoundedFile(file, maxRawWavBytes, (bytes) => tooLarge(file, bytes));
       // Patch a streamed (unknown-size) header the same way the ffmpeg path does.
       const wav = decodeWav(fixStreamedWav(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)), maxDecodedBytes());
       const frames = wav.channels[0]?.length ?? 0;
@@ -272,7 +329,7 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
       // Exact decoded size from what ffmpeg produced (float32, real channel count).
       const bytes = produced.frames * produced.channels * 4;
       if (bytes > maxDecodedBytes() || statSync(tmp).size >= limitBytes) throw tooLarge(file, Math.max(bytes, statSync(tmp).size));
-      const out = readFileSync(tmp);
+      const out = readBoundedFile(tmp, maxDecodedBytes() + 65536, (sz) => tooLarge(file, sz));
       const wav = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)), maxDecodedBytes());
       return { ...wav, via: "ffmpeg", analyzedSeconds: round(wav.channels[0].length / wav.sampleRate, 3), truncated: false };
     }
@@ -281,7 +338,7 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
     const capFrames = Math.min(Math.floor(limitSeconds * ANALYSIS_RATE), maxFrames - 1);
     // One frame more than we keep: receiving it is the evidence that the input is longer.
     runFfmpeg(file, ["-ac", "2", "-ar", String(ANALYSIS_RATE), "-t", ((capFrames + 1) / ANALYSIS_RATE).toFixed(6)], tmp);
-    const out = readFileSync(tmp);
+    const out = readBoundedFile(tmp, maxDecodedBytes() + 65536, (sz) => tooLarge(file, sz));
     const wav = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)), maxDecodedBytes());
     const frames = wav.channels[0]?.length ?? 0;
     const truncated = frames > capFrames;

@@ -313,4 +313,44 @@ describe("importSong validation", () => {
       Object.defineProperty(globalThis, "localStorage", { value: prevStorage, configurable: true });
     }
   });
+
+  test("ModMatrix and AudioEngine enforce modulation, macro, section, and arrangement bounds & safe keys", () => {
+    const mods = new ModMatrix(
+      () => ({ path: "bpm", min: 40, max: 300, get: () => 120, set: () => {} }),
+      () => null,
+    );
+    // Unsafe mod/automation/macro IDs and invalid numeric parameters are rejected.
+    for (const badId of ["", "__proto__", "toString", "constructor"]) {
+      assert.throws(() => mods.add({ id: badId, source: { type: "bar" }, target: "bpm", depth: 10, offset: 120 }), /invalid modulation id/);
+      assert.throws(() => mods.addAutomation({ id: badId, target: "bpm", from: 100, to: 120, bars: 4 }, 0), /invalid automation id/);
+      assert.throws(() => mods.setMacro(badId, 0.5), /invalid macro name/);
+    }
+    assert.throws(() => mods.add({ id: "m1", source: { type: "bar" }, target: "bpm", depth: Number.NaN, offset: 120 }), /finite numbers/);
+    assert.throws(() => mods.add({ id: "m1", source: { type: "bar" }, target: "bpm", depth: 10, offset: 120, curve: -1 }), /curve must be/);
+    assert.throws(() => mods.add({ id: "m1", source: { type: "lfo", rate: 1e9 }, target: "bpm", depth: 10, offset: 120 }), /positive rate/);
+
+    for (let i = 0; i < 128; i++) {
+      mods.add({ id: `m-${i}`, source: { type: "bar" }, target: "bpm", depth: 10, offset: 120 });
+      mods.setMacro(`mac-${i}`, 0.5);
+    }
+    // Updating existing IDs succeeds; adding a 129th distinct ID rejects.
+    mods.add({ id: "m-0", source: { type: "bar" }, target: "bpm", depth: 20, offset: 120 });
+    mods.setMacro("mac-0", 0.75);
+    assert.throws(() => mods.add({ id: "m-overflow", source: { type: "bar" }, target: "bpm", depth: 10, offset: 120 }), /modulation limit/);
+    assert.throws(() => mods.setMacro("mac-overflow", 0.5), /macro limit/);
+
+    // AudioEngine section & arrangement bounds + safe IDs + bpm range.
+    const eng = new AudioEngine();
+    for (const badId of ["", "__proto__", "toString", "constructor"]) {
+      assert.throws(() => eng.createSection(badId, "Bad", 4), /invalid section id/);
+    }
+    assert.throws(() => eng.createSection("s-bad-bpm", "Bad BPM", 4, { bpm: 0 }), /section bpm must be between 40 and 300/);
+    assert.throws(() => eng.createSection("s-bad-bpm2", "Bad BPM", 4, { bpm: 999 }), /section bpm must be between 40 and 300/);
+    for (let i = 0; i < 128; i++) {
+      eng.createSection(`sec-${i}`, `Section ${i}`, 4);
+    }
+    assert.throws(() => eng.createSection("sec-overflow", "Overflow", 4), /section limit/);
+    assert.throws(() => eng.updateSection("sec-0", { bpm: 5 }), /section bpm must be between 40 and 300/);
+    assert.throws(() => eng.setArrangement(Array.from({ length: 513 }, () => "sec-0")), /arrangement exceeds maximum/);
+  });
 });

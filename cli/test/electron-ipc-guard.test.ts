@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildLoginEnvCommand,
+  FileTooLargeError,
   isAllowedBridgeHost,
   isAllowedSecretProvider,
   isBlockedBridgeAttachmentPath,
@@ -14,15 +15,22 @@ import {
   isSafeExternalUrl,
   isTrustedAppUrl,
   isValidProviderId,
+  MAX_DEEP_LINK_PROMPT_CHARS,
+  MAX_DEEP_LINK_SOURCE_CHARS,
+  MAX_DEEP_LINK_URL_BYTES,
   parseCodexConfig,
   parseEnvNullSeparated,
+  parseGenerateDeepLink,
   parseQaPort,
+  readRegularFileBounded,
   resolveAllowedBridgeAttachmentPath,
   resolveSafeLoginShell,
   sanitizeSuggestedFilename,
   validateCustomBaseUrl,
 } from "../../electron/ipc-guard.ts";
 import { formatGenerateConsent } from "../../shared/consent.ts";
+import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../../shared/ditto-cli-login.ts";
+import { readBoundedResponseJson, readBoundedResponseText, validateServiceBaseUrl } from "../../shared/http.ts";
 
 test("parseQaPort accepts only valid numeric TCP ports and rejects remote-allow-origins injection", () => {
   assert.equal(parseQaPort("9222"), "9222");
@@ -493,4 +501,136 @@ test("formatGenerateConsent explicitly lists file-path and inline attachments an
   assert.equal(spoofed.includes("\nb.txt"), false);
   assert.equal(spoofed.includes("\nname.txt"), false);
   assert.equal(spoofed.includes("\u2028"), false);
+
+  // Prompts longer than the 300-character preview explicitly warn that additional text exists.
+  const longPrompt = "Make a chill beat" + " ".repeat(300) + "HIDDEN_TAIL";
+  const truncated = formatGenerateConsent({ prompt: longPrompt }, "deep link", false);
+  assert.match(truncated, /… \(\d+ chars total\)/);
+  assert.equal(truncated.includes("HIDDEN_TAIL"), false);
+});
+
+test("dittoApiBase, dittoRouterBase, and validateServiceBaseUrl block plaintext remote HTTP, credentials, and query/fragment", () => {
+  const prevApi = process.env.DITTO_API_BASE;
+  const prevRouter = process.env.DITTO_ROUTER_BASE;
+  try {
+    delete process.env.DITTO_API_BASE;
+    delete process.env.DITTO_ROUTER_BASE;
+    assert.equal(dittoApiBase(), "https://api.heyditto.ai");
+    assert.equal(dittoRouterBase(), "https://router.heyditto.ai");
+
+    process.env.DITTO_API_BASE = "http://127.0.0.1:4000/";
+    process.env.DITTO_ROUTER_BASE = "https://router.example.com/v1///";
+    assert.equal(dittoApiBase(), "http://127.0.0.1:4000");
+    assert.equal(dittoRouterBase(), "https://router.example.com/v1");
+
+    for (const bad of [
+      "http://evil.example.com",
+      "https://user:pass@api.heyditto.ai",
+      "https://api.heyditto.ai?leak=1",
+      "https://api.heyditto.ai#frag",
+      "file:///etc/passwd",
+    ]) {
+      process.env.DITTO_API_BASE = bad;
+      assert.throws(() => dittoApiBase(), `dittoApiBase should reject ${bad}`);
+      process.env.DITTO_ROUTER_BASE = bad;
+      assert.throws(() => dittoRouterBase(), `dittoRouterBase should reject ${bad}`);
+      assert.throws(() => validateServiceBaseUrl(bad, "test"), `validateServiceBaseUrl should reject ${bad}`);
+    }
+  } finally {
+    if (prevApi === undefined) delete process.env.DITTO_API_BASE;
+    else process.env.DITTO_API_BASE = prevApi;
+    if (prevRouter === undefined) delete process.env.DITTO_ROUTER_BASE;
+    else process.env.DITTO_ROUTER_BASE = prevRouter;
+  }
+});
+
+test("readBoundedResponseText and readBoundedResponseJson enforce Content-Length and streaming size caps", async () => {
+  const okRes = new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json" } });
+  assert.deepEqual(await readBoundedResponseJson(okRes, 1024), { ok: true });
+
+  const headerTooBig = new Response("small", { headers: { "content-length": "999999" } });
+  await assert.rejects(() => readBoundedResponseText(headerTooBig, 1024), /exceeded maximum size/);
+
+  let cancelled = false;
+  let pulls = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulls++;
+      controller.enqueue(new Uint8Array(600));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  await assert.rejects(() => readBoundedResponseText(new Response(stream), 1000), /exceeded maximum size/);
+  assert.equal(cancelled, true, "oversized stream reader should be cancelled");
+  assert.ok(pulls <= 3, "should stop pulling chunks once limit is exceeded");
+});
+
+test("resolveAllowedBridgeAttachmentPath, readRegularFileBounded, and readHeydittoCliConfig reject FIFOs, devices, directories, and oversized files", () => {
+  const root = mkdtempSync(join(tmpdir(), "omnisynth-regular-"));
+  const prevDittoDir = process.env.DITTO_CONFIG_DIR;
+  try {
+    const home = join(root, "home");
+    const safeDir = join(root, "music");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(safeDir, { recursive: true });
+
+    const okFile = join(safeDir, "notes.txt");
+    writeFileSync(okFile, "hello");
+    assert.equal(readRegularFileBounded(okFile, 5).toString("utf8"), "hello");
+    assert.throws(
+      () => readRegularFileBounded(okFile, 4),
+      (err: unknown) => err instanceof FileTooLargeError && err.actualBytes === 5 && err.maxBytes === 4,
+    );
+    assert.throws(() => readRegularFileBounded(safeDir, 1024), /not a regular file/);
+    assert.equal(resolveAllowedBridgeAttachmentPath(safeDir, { home }).ok, false);
+
+    if (process.platform === "darwin" || process.platform === "linux") {
+      const fifo = join(safeDir, "hang.txt");
+      execFileSync("mkfifo", [fifo]);
+      assert.equal(resolveAllowedBridgeAttachmentPath(fifo, { home }).ok, false, "FIFO must be rejected before consent/read");
+      assert.throws(() => readRegularFileBounded(fifo, 1024), /not a regular file/);
+      if (existsSync("/dev/zero")) {
+        assert.equal(resolveAllowedBridgeAttachmentPath("/dev/zero", { home }).ok, false, "/dev/zero must be rejected");
+        assert.throws(() => readRegularFileBounded("/dev/zero", 1024), /not a regular file/);
+      }
+
+      const cliDir = join(root, "cli-fifo");
+      mkdirSync(cliDir, { recursive: true });
+      execFileSync("mkfifo", [join(cliDir, "config.json")]);
+      process.env.DITTO_CONFIG_DIR = cliDir;
+      assert.equal(readHeydittoCliConfig(), undefined, "FIFO config.json must not block");
+    }
+
+    const cliBig = join(root, "cli-big");
+    mkdirSync(cliBig, { recursive: true });
+    writeFileSync(join(cliBig, "config.json"), JSON.stringify({ apiKey: "x".repeat(70_000) }));
+    process.env.DITTO_CONFIG_DIR = cliBig;
+    assert.equal(readHeydittoCliConfig(), undefined, "oversized config.json must be ignored");
+  } finally {
+    if (prevDittoDir === undefined) delete process.env.DITTO_CONFIG_DIR;
+    else process.env.DITTO_CONFIG_DIR = prevDittoDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("parseGenerateDeepLink validates protocol/action and bounds URL, prompt, and source lengths", () => {
+  assert.deepEqual(parseGenerateDeepLink("omnisynth://generate?prompt=house+beat&mode=iterate&source=ditto-desktop"), {
+    prompt: "house beat",
+    mode: "iterate",
+    source: "ditto-desktop",
+  });
+  assert.equal(parseGenerateDeepLink("https://evil.example/generate?prompt=hi"), null);
+  assert.equal(parseGenerateDeepLink("omnisynth://other?prompt=hi"), null);
+  assert.equal(parseGenerateDeepLink(`omnisynth://generate?prompt=${"a".repeat(MAX_DEEP_LINK_URL_BYTES)}`), null);
+
+  const bounded = parseGenerateDeepLink(
+    `omnisynth://generate?prompt=${"x".repeat(MAX_DEEP_LINK_PROMPT_CHARS + 500)}&mode=invalid&source=${encodeURIComponent(`app\n\r${"s".repeat(MAX_DEEP_LINK_SOURCE_CHARS + 50)}`)}`,
+  );
+  assert.ok(bounded);
+  assert.equal(bounded.prompt.length, MAX_DEEP_LINK_PROMPT_CHARS);
+  assert.equal(bounded.mode, undefined);
+  assert.equal(bounded.source.length, MAX_DEEP_LINK_SOURCE_CHARS);
+  assert.equal(bounded.source.includes("\n"), false);
 });

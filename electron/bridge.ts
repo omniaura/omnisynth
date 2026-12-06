@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { app, BrowserWindow } from "electron";
 import type { Attachment, RendererBridgeInfo } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
-import { isAllowedBridgeHost, resolveAllowedBridgeAttachmentPath } from "./ipc-guard";
+import { isAllowedBridgeHost, parseQaPort, resolveAllowedBridgeAttachmentPath } from "./ipc-guard";
 import { serveFrame } from "./strudel-assets";
 import { errorMessage } from "../shared/errors";
 
@@ -74,6 +74,9 @@ class BridgeAttachmentBlockedError extends Error {
 }
 
 const ATTACHMENT_GRANT_TTL_MS = 20 * 60_000;
+const MAX_PENDING_BRIDGE_CALLS = 64;
+const MAX_ATTACHMENT_GRANTS = 64;
+const MAX_INLINE_ATTACHMENTS = 64;
 
 export class Bridge {
   private server: Server | null = null;
@@ -138,9 +141,14 @@ export class Bridge {
         else res.end();
       });
     });
+    const rawBridgePort = process.env.OMNISYNTH_BRIDGE_PORT;
+    const listenPort = rawBridgePort ? Number(parseQaPort(rawBridgePort) ?? NaN) : 0;
+    if (rawBridgePort && !Number.isInteger(listenPort)) {
+      throw new Error("OMNISYNTH_BRIDGE_PORT must be a valid TCP port (1..65535)");
+    }
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
-      server.listen(Number(process.env.OMNISYNTH_BRIDGE_PORT) || 0, "127.0.0.1", () => resolve());
+      server.listen(listenPort, "127.0.0.1", () => resolve());
     });
     const address = server.address();
     const port = typeof address === "object" && address ? address.port : 0;
@@ -200,6 +208,9 @@ export class Bridge {
   private callRenderer(call: Omit<RendererCall, "id">, timeoutMs: number): Promise<RendererReply> {
     const win = this.windowProvider();
     if (!win || win.isDestroyed()) return Promise.resolve({ id: "", ok: false, error: "OmniSynth window is not open" });
+    if (this.pending.size >= MAX_PENDING_BRIDGE_CALLS) {
+      return Promise.resolve({ id: "", ok: false, error: "too many concurrent bridge requests" });
+    }
     const id = randomBytes(8).toString("hex");
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
@@ -260,7 +271,17 @@ export class Bridge {
         return json(res, r.ok ? 200 : /not open|timed out|shutting down/.test(r.error ?? "") ? 503 : 400, { ok: r.ok, result: r.result, error: r.error });
       }
       if (url.pathname === "/generate" && req.method === "POST") {
-        const body = (await readJson(req)) as GenerateRequest;
+        const rawBody = await readJson(req);
+        if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+          return json(res, 400, { ok: false, error: "generate body must be a JSON object" });
+        }
+        const body = rawBody as GenerateRequest;
+        if (body.mode !== undefined && body.mode !== "new" && body.mode !== "iterate") {
+          return json(res, 400, { ok: false, error: 'mode must be "new" or "iterate"' });
+        }
+        if (body.attachments !== undefined && !Array.isArray(body.attachments)) {
+          return json(res, 400, { ok: false, error: "attachments must be an array" });
+        }
         const win = this.windowProvider();
         if (!win || win.isDestroyed() || win.webContents.isLoading()) return json(res, 503, { ok: false, error: "OmniSynth window is not ready" });
         const prepared = this.prepareAttachments(body.attachments);
@@ -299,7 +320,11 @@ export class Bridge {
       if (url.pathname === "/mcp" && req.method === "POST") {
         let rpc: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
         try {
-          rpc = (await readJson(req)) as { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
+          const parsed = await readJson(req);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return json(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } });
+          }
+          rpc = parsed as { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
         } catch (err) {
           if (err instanceof Error && err.message.startsWith("invalid JSON body:")) {
             return json(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } });
@@ -337,6 +362,9 @@ export class Bridge {
     const inline: Attachment[] = [];
     for (const item of list) {
       if (typeof item !== "object" || item === null || !("data" in item) || typeof item.data !== "string") continue;
+      if (inline.length >= MAX_INLINE_ATTACHMENTS) {
+        throw new BridgeAttachmentBlockedError(`too many inline attachments (maximum ${MAX_INLINE_ATTACHMENTS})`);
+      }
       const kind = item.kind === "image" || item.kind === "audio" || item.kind === "text" ? item.kind : "text";
       inline.push({
         id: typeof item.id === "string" && item.id ? item.id : randomBytes(6).toString("hex"),
@@ -359,6 +387,9 @@ export class Bridge {
     const now = Date.now();
     for (const [id, entry] of this.attachmentGrants) {
       if (entry.expiresAt < now) this.attachmentGrants.delete(id);
+    }
+    if (this.attachmentGrants.size >= MAX_ATTACHMENT_GRANTS) {
+      throw new BridgeAttachmentBlockedError("too many pending attachment grants; complete or cancel existing requests first");
     }
     const grantId = randomBytes(16).toString("hex");
     this.attachmentGrants.set(grantId, { paths, expiresAt: now + ATTACHMENT_GRANT_TTL_MS });
@@ -402,9 +433,17 @@ export class Bridge {
         return reply({ tools });
       }
       case "tools/call": {
-        const name = String(rpc.params?.name ?? "");
-        const args = (rpc.params?.arguments as Record<string, unknown>) ?? {};
+        const params = rpc.params && typeof rpc.params === "object" && !Array.isArray(rpc.params) ? rpc.params : {};
+        const name = String(params.name ?? "");
+        const rawArgs = params.arguments;
+        if (rawArgs !== undefined && (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs))) {
+          return error(-32602, "tool arguments must be an object");
+        }
+        const args = (rawArgs as Record<string, unknown> | undefined) ?? {};
         if (name === "omnisynth_generate") {
+          if (args.mode !== undefined && args.mode !== "new" && args.mode !== "iterate") {
+            return reply({ content: [{ type: "text", text: 'Error: mode must be "new" or "iterate"' }], isError: true });
+          }
           let prepared: ReturnType<Bridge["prepareAttachments"]>;
           try {
             const raw = Array.isArray(args.attachments) ? (args.attachments as string[]) : [];

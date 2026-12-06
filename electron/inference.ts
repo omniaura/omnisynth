@@ -1,3 +1,5 @@
+import { errorMessage } from "../shared/errors";
+import { readBoundedResponseJson, readBoundedResponseText } from "../shared/http";
 import type { ChatRequest, ChatResponse, ModelInfo, ProviderId } from "../shared/ipc";
 import { redactSecrets } from "../shared/redact";
 import { resolveProvider } from "./providers";
@@ -8,6 +10,10 @@ import { resolveProvider } from "./providers";
  * Router, OpenRouter, Ollama, coding-agent gateways) speaks /v1/chat/completions.
  */
 
+const MAX_INFLIGHT_CHATS = 64;
+const MAX_CHAT_RESPONSE_BYTES = 16 * 1024 * 1024;
+const MAX_MODELS_RESPONSE_BYTES = 8 * 1024 * 1024;
+
 const inflight = new Map<string, AbortController>();
 
 export function cancelChat(requestId: string): void {
@@ -15,24 +21,37 @@ export function cancelChat(requestId: string): void {
   inflight.delete(requestId);
 }
 
-function post(provider: Awaited<ReturnType<typeof resolveProvider>>, body: Record<string, unknown>, signal: AbortSignal): Promise<Response> {
-  return fetch(`${provider.baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
-      ...(provider.headers ?? {}),
-    },
-    body: JSON.stringify(body),
-    redirect: "error",
-    signal: AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]),
-  });
+async function post(provider: Awaited<ReturnType<typeof resolveProvider>>, body: Record<string, unknown>, signal: AbortSignal): Promise<Response> {
+  try {
+    return await fetch(`${provider.baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
+        ...(provider.headers ?? {}),
+      },
+      body: JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]),
+    });
+  } catch (err) {
+    const wrapped = new Error(redactSecrets(errorMessage(err), provider.apiKey));
+    if (err instanceof Error && err.name) wrapped.name = err.name;
+    throw wrapped;
+  }
 }
 
 export async function chat(req: ChatRequest): Promise<ChatResponse> {
+  if (typeof req.model !== "string" || !req.model.trim()) throw new Error("inference model is required");
+  if (!Array.isArray(req.messages)) throw new Error("inference messages must be an array");
   const controller = new AbortController();
-  if (req.requestId) inflight.set(req.requestId, controller);
+  if (req.requestId) {
+    const existing = inflight.get(req.requestId);
+    if (existing) existing.abort();
+    else if (inflight.size >= MAX_INFLIGHT_CHATS) throw new Error("too many concurrent inference requests");
+    inflight.set(req.requestId, controller);
+  }
   let provider: Awaited<ReturnType<typeof resolveProvider>>;
   try {
     provider = await resolveProvider(req.provider);
@@ -57,13 +76,13 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
 
   try {
     let res = await post(provider, body, controller.signal);
-    let text = await res.text();
+    let text = await readBoundedResponseText(res, MAX_CHAT_RESPONSE_BYTES);
     // Retry once without sampling params when the model rejects them.
     if (res.status === 400 && /(?:temperature|top_p).{0,80}(?:unsupported|not supported|does not support|not allowed|unrecognized|unknown)|(?:unsupported|not supported|does not support|not allowed|unrecognized|unknown).{0,80}(?:temperature|top_p)/i.test(text) && "temperature" in body) {
       delete body.temperature;
       delete body.top_p;
       res = await post(provider, body, controller.signal);
-      text = await res.text();
+      text = await readBoundedResponseText(res, MAX_CHAT_RESPONSE_BYTES);
     }
     if (!res.ok) {
       let detail = text;
@@ -91,12 +110,17 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
 
 export async function listModels(providerId: ProviderId): Promise<ModelInfo[]> {
   const provider = await resolveProvider(providerId);
-  const res = await fetch(`${provider.baseUrl}/models`, {
-    headers: { Accept: "application/json", ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}), ...(provider.headers ?? {}) },
-    redirect: "error",
-    signal: AbortSignal.timeout(10000),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${provider.baseUrl}/models`, {
+      headers: { Accept: "application/json", ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}), ...(provider.headers ?? {}) },
+      redirect: "error",
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch (err) {
+    throw new Error(`${providerId} /models failed: ${redactSecrets(errorMessage(err), provider.apiKey)}`);
+  }
   if (!res.ok) throw new Error(`${providerId} /models: HTTP ${res.status}`);
-  const data = (await res.json()) as { data?: Array<{ id: string; name?: string; architecture?: { input_modalities?: string[] } }> };
+  const data = await readBoundedResponseJson<{ data?: Array<{ id: string; name?: string; architecture?: { input_modalities?: string[] } }> }>(res, MAX_MODELS_RESPONSE_BYTES);
   return (data.data ?? []).map((m) => ({ id: m.id, name: m.name, inputModalities: m.architecture?.input_modalities }));
 }

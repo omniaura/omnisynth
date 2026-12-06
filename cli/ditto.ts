@@ -10,6 +10,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, sta
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../shared/ditto-cli-login.ts";
+import { readBoundedResponseJson, readBoundedResponseText } from "../shared/http.ts";
 import { redactSecrets } from "../shared/redact.ts";
 
 export const DEFAULT_COMPOSE_MODEL = "anthropic/claude-sonnet-5.5";
@@ -264,7 +265,7 @@ async function management<T>(accountKey: string, path: string, body?: unknown, m
   } catch (error) {
     throw new Error(`${verb} ${path}: ${redact((error as Error).message, accountKey)}`);
   }
-  const text = await res.text();
+  const text = await readBoundedResponseText(res, 4 * 1024 * 1024);
   if (!res.ok) throw new Error(`${path}: HTTP ${res.status} ${redact(text.slice(0, 200), accountKey)}`);
   if (res.status === 204 || !text.trim()) return undefined as T;
   return JSON.parse(text) as T;
@@ -406,7 +407,7 @@ export async function credits(cred: RouterCredential): Promise<Credits | null> {
   try {
     const res = await fetch(`${cred.baseUrl}/key`, { headers: { Authorization: `Bearer ${cred.apiKey}`, Accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(8000) });
     if (!res.ok) return null;
-    const d = ((await res.json()) as { data?: Record<string, unknown> }).data ?? {};
+    const d = (await readBoundedResponseJson<{ data?: Record<string, unknown> }>(res, 1 * 1024 * 1024)).data ?? {};
     return { balance: typeof d.balance === "number" ? d.balance : null, currency: String(d.currency ?? "USD"), topUpUrl: typeof d.top_up_url === "string" ? d.top_up_url : undefined };
   } catch {
     return null;
@@ -458,7 +459,7 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
       if (signal?.aborted || (error as Error).name === "AbortError" || (error as Error).name === "TimeoutError") throw error;
       throw new Error(`Ditto Router request failed: ${redact((error as Error).message, cred.apiKey)}`);
     }
-    const text = await res.text();
+    const text = await readBoundedResponseText(res, 16 * 1024 * 1024);
     if (res.status === 401 && cred.endpoint) {
       // Best-effort revoke the rejected key before discarding its keyId from cache.
       const accountKey = process.env.DITTO_API_KEY?.trim() || readHeydittoCliConfig()?.apiKey;

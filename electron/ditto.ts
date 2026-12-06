@@ -3,8 +3,9 @@ import { validateCustomBaseUrl } from "./ipc-guard";
 import { which } from "./providers";
 import { deleteSecret, getSecret, setSecret } from "./secrets";
 import { detectDittoDesktop } from "./ditto-desktop";
-import { readHeydittoCliConfig, type HeydittoCliConfig } from "../shared/ditto-cli-login";
+import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig, type HeydittoCliConfig } from "../shared/ditto-cli-login";
 import { errorMessage } from "../shared/errors";
+import { readBoundedResponseJson, readBoundedResponseText } from "../shared/http";
 import { redactSecrets } from "../shared/redact";
 
 /**
@@ -13,12 +14,12 @@ import { redactSecrets } from "../shared/redact";
  * can route inference through the user's own Ditto Router endpoint.
  */
 
-const API_BASE = (process.env.DITTO_API_BASE || "https://api.heyditto.ai").replace(/\/+$/, "");
-const ROUTER_BASE = (process.env.DITTO_ROUTER_BASE || "https://router.heyditto.ai").replace(/\/+$/, "");
 const DEVICE_CLIENT = "omnisynth";
 const ENDPOINT_SLUG_PREFIX = "omnisynth";
 /** Model the OmniSynth endpoint is pinned to by default; passthrough mode lets the app pick per stage. */
 export const DEFAULT_ENDPOINT_MODEL = "anthropic/claude-sonnet-5.5";
+const MAX_DITTO_API_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_CREDIT_RESPONSE_BYTES = 1 * 1024 * 1024;
 
 const SECRET_ACCOUNT_KEY = "ditto.accountKey";
 const SECRET_ENDPOINT_KEY = "ditto.endpointKey";
@@ -29,7 +30,7 @@ const SECRET_ENDPOINT_KEY_ID = "ditto.endpointKeyId";
 let loginGeneration = 0;
 
 export function dittoRouterBaseUrl(): string {
-  return `${ROUTER_BASE}/v1`;
+  return `${dittoRouterBase()}/v1`;
 }
 
 interface Session {
@@ -122,9 +123,14 @@ export function routerKey(session: Session, env: NodeJS.ProcessEnv): string | un
 export async function creditSnapshot(key: string): Promise<CreditSnapshot> {
   const session = readDittoSession();
   if (session.accountKey && key === session.accountKey && session.endpointKey !== key) throw new Error("refusing to send an account key to the router");
-  const res = await fetch(`${ROUTER_BASE}/v1/key`, { headers: { Authorization: `Bearer ${key}`, Accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(8000) });
+  let res: Response;
+  try {
+    res = await fetch(`${dittoRouterBase()}/v1/key`, { headers: { Authorization: `Bearer ${key}`, Accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(8000) });
+  } catch (err) {
+    throw new Error(`router /v1/key failed: ${redactSecrets(errorMessage(err), key)}`);
+  }
   if (!res.ok) throw new Error(`router /v1/key: HTTP ${res.status}`);
-  const body = (await res.json()) as { data?: Record<string, unknown> };
+  const body = await readBoundedResponseJson<{ data?: Record<string, unknown> }>(res, MAX_CREDIT_RESPONSE_BYTES);
   const d = body.data ?? {};
   const num = (v: unknown) => (typeof v === "number" ? v : null);
   return {
@@ -143,7 +149,7 @@ export async function creditSnapshot(key: string): Promise<CreditSnapshot> {
 async function api<T>(path: string, init: { method?: string; body?: unknown; auth?: boolean; session?: Session } = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json", "User-Agent": "omnisynth-desktop" };
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
-  let base = API_BASE;
+  let base: string;
   let activeKey: string | undefined;
   if (init.auth !== false) {
     // A captured session lets an in-flight action clean up after a sign-out cleared the stored one.
@@ -151,18 +157,28 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
     if (!session.accountKey) throw new Error("Not signed in with Ditto");
     activeKey = session.accountKey;
     headers.Authorization = `Bearer ${session.accountKey}`;
-    base = session.apiBaseUrl ?? API_BASE;
+    base = session.apiBaseUrl ?? dittoApiBase();
+  } else {
+    base = dittoApiBase();
   }
-  const res = await fetch(`${base}${path}`, {
-    method: init.method ?? "GET",
-    headers,
-    body: init.body === undefined ? undefined : JSON.stringify(init.body),
-    redirect: "error",
-    // A stalled management call must fail promptly instead of hanging login or endpoint actions.
-    signal: AbortSignal.timeout(20_000),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${base}${path}`, {
+      method: init.method ?? "GET",
+      headers,
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      redirect: "error",
+      // A stalled management call must fail promptly instead of hanging login or endpoint actions.
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (err) {
+    if (!activeKey) throw err;
+    const wrapped = new Error(`${init.method ?? "GET"} ${path} failed: ${redactSecrets(errorMessage(err), activeKey)}`);
+    if (err instanceof Error && err.name) wrapped.name = err.name;
+    throw wrapped;
+  }
   if (!res.ok) {
-    const text = await res.text().catch(() => "");
+    const text = await readBoundedResponseText(res, MAX_DITTO_API_RESPONSE_BYTES).catch(() => "");
     let detail = text;
     try {
       const parsed = JSON.parse(text) as { message?: string; error?: { message?: string } | string };
@@ -174,7 +190,7 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
     throw new Error(`${init.method ?? "GET"} ${path} failed: HTTP ${res.status}${safeDetail ? ` - ${safeDetail}` : ""}`);
   }
   if (res.status === 204) return undefined as T;
-  return (await res.json()) as T;
+  return readBoundedResponseJson<T>(res, MAX_DITTO_API_RESPONSE_BYTES);
 }
 
 interface DeviceCodeResponse {

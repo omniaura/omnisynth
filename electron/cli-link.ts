@@ -3,7 +3,8 @@
  * bundled launcher (Contents/Resources/bin/omnisynth). Pure filesystem logic,
  * no Electron, so it is unit-tested in cli/test/cli-link.test.ts.
  */
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readlinkSync, symlinkSync, unlinkSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 
 export interface CliLinkPlan {
@@ -39,9 +40,21 @@ export function planCliLink(launcher: string, opts: { home: string; path: string
       skipped.push(`${dir}: does not exist`);
       continue;
     }
-    if (existsSync(dir) && !writable(dir)) {
-      skipped.push(`${dir}: not writable`);
-      continue;
+    if (existsSync(dir)) {
+      let isDir = false;
+      try {
+        isDir = statSync(dir).isDirectory();
+      } catch {
+        isDir = false;
+      }
+      if (!isDir) {
+        skipped.push(`${dir}: not a directory`);
+        continue;
+      }
+      if (!writable(dir)) {
+        skipped.push(`${dir}: not writable`);
+        continue;
+      }
     }
     const target = join(dir, "omnisynth");
     let action: CliLinkPlan["action"] = "create";
@@ -76,18 +89,32 @@ export function applyCliLink(plan: CliLinkPlan, launcher: string): void {
   if (plan.action === "current") return;
   mkdirSync(plan.dir, { recursive: true });
   if (plan.action === "replace") {
-    // The target may have changed since planning (e.g. Homebrew linked its own omnisynth):
-    // only ever replace a link that still points at an OmniSynth app launcher.
-    let to = "";
+    // Stage the replacement symlink in the same directory and swap atomically via rename(2)
+    // so there is no window where the binary is absent and a failure never deletes the old link.
+    const tmp = join(plan.dir, `.omnisynth.link.${process.pid}.${randomBytes(6).toString("hex")}`);
+    symlinkSync(launcher, tmp);
     try {
-      if (lstatSync(plan.target).isSymbolicLink()) to = readlinkSync(plan.target);
-    } catch {
-      to = "";
+      // The target may have changed since planning (e.g. Homebrew linked its own omnisynth):
+      // only ever replace a link that still points at an OmniSynth app launcher.
+      let to = "";
+      try {
+        if (lstatSync(plan.target).isSymbolicLink()) to = readlinkSync(plan.target);
+      } catch {
+        to = "";
+      }
+      if (!to || /\/Cellar\/|\/homebrew\//i.test(to) || !/OmniSynth\.app\/Contents\/Resources\/bin\/omnisynth$/i.test(to)) {
+        throw new Error(`${plan.target} changed since the link was planned; not replacing it`);
+      }
+      renameSync(tmp, plan.target);
+    } catch (err) {
+      try {
+        rmSync(tmp, { force: true });
+      } catch {
+        /* ignore cleanup errors */
+      }
+      throw err;
     }
-    if (!to || /\/Cellar\/|\/homebrew\//i.test(to) || !/OmniSynth\.app\/Contents\/Resources\/bin\/omnisynth$/i.test(to)) {
-      throw new Error(`${plan.target} changed since the link was planned; not replacing it`);
-    }
-    unlinkSync(plan.target);
+    return;
   }
   symlinkSync(launcher, plan.target);
 }

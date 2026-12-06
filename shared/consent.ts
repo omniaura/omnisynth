@@ -17,7 +17,8 @@ export function formatGenerateConsent(
       : via === "bridge"
         ? "Another app on this Mac (bridge)"
         : "A link (omnisynth://)";
-  const prompt = clean(args.prompt.trim()).slice(0, 300) || "(attachments only)";
+  const fullPrompt = clean(args.prompt.trim());
+  const prompt = fullPrompt.length > 300 ? `${fullPrompt.slice(0, 300)}… (${fullPrompt.length} chars total)` : fullPrompt || "(attachments only)";
   const files: string[] = [
     ...(args.attachmentPaths ?? []).map((p) => `  • ${clean(p)}`),
     ...(args.inlineAttachments ?? []).map((a) => `  • ${clean(a.name?.trim() || "attachment")} (${clean(a.kind?.trim() || "file")}, inline)`),

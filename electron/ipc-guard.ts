@@ -3,10 +3,11 @@
  * policies, and desktop session network filtering. Kept free of Electron runtime
  * imports so it can be unit-tested directly under Node/Bun.
  */
-import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { isIP } from "node:net";
 import { basename, isAbsolute, resolve, sep } from "node:path";
 import type { ProviderId } from "../shared/ipc";
+import { validateServiceBaseUrl } from "../shared/http.ts";
 
 export const VALID_PROVIDER_IDS: ReadonlySet<string> = new Set<ProviderId>([
   "ditto",
@@ -40,17 +41,79 @@ export function parseQaPort(raw: unknown): string | null {
 
 /** Validate an OpenAI-compatible or Ditto API base URL: https anywhere, or http only to loopback, with no embedded credentials or query/fragment. */
 export function validateCustomBaseUrl(raw: unknown): string {
-  if (typeof raw !== "string" || !raw.trim()) throw new Error("custom base URL is required");
-  const u = URL.parse(raw.trim());
-  if (!u) throw new Error("custom base URL is not a valid URL");
-  if (u.username || u.password) throw new Error("custom base URL must not contain embedded credentials");
-  if (u.search || u.hash) throw new Error("custom base URL must not contain query parameters or fragments");
-  const host = u.hostname.toLowerCase();
-  const loopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
-  if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) {
-    throw new Error("custom base URL must use https:// (or http:// on localhost/127.0.0.1/[::1])");
+  return validateServiceBaseUrl(raw, "custom base URL");
+}
+
+export const MAX_DEEP_LINK_URL_BYTES = 16 * 1024;
+export const MAX_DEEP_LINK_PROMPT_CHARS = 4000;
+export const MAX_DEEP_LINK_SOURCE_CHARS = 120;
+export const MAX_PENDING_GENERATE = 16;
+
+export interface ParsedGenerateDeepLink {
+  prompt: string;
+  mode?: "new" | "iterate";
+  source: string;
+}
+
+/** Parse and bound an `omnisynth://generate` deep link, rejecting oversized or malformed URLs. */
+export function parseGenerateDeepLink(raw: unknown, protocol = "omnisynth"): ParsedGenerateDeepLink | null {
+  if (typeof raw !== "string" || !raw || Buffer.byteLength(raw, "utf8") > MAX_DEEP_LINK_URL_BYTES) return null;
+  const u = URL.parse(raw);
+  if (!u || u.protocol !== `${protocol}:`) return null;
+  const action = u.hostname || u.pathname.replace(/^\/+/, "");
+  if (action !== "generate") return null;
+  const prompt = (u.searchParams.get("prompt") ?? "").slice(0, MAX_DEEP_LINK_PROMPT_CHARS);
+  const rawMode = u.searchParams.get("mode");
+  const mode = rawMode === "iterate" ? ("iterate" as const) : rawMode === "new" ? ("new" as const) : undefined;
+  const rawSource = (u.searchParams.get("source") ?? "deep-link")
+    .replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, " ")
+    .trim()
+    .slice(0, MAX_DEEP_LINK_SOURCE_CHARS);
+  return { prompt, mode, source: rawSource || "deep-link" };
+}
+
+export class FileTooLargeError extends Error {
+  readonly actualBytes: number;
+  readonly maxBytes: number;
+  constructor(filePath: string, actualBytes: number, maxBytes: number) {
+    super(`${basename(filePath)} exceeds maximum size of ${maxBytes} bytes`);
+    this.name = "FileTooLargeError";
+    this.actualBytes = actualBytes;
+    this.maxBytes = maxBytes;
   }
-  return u.href.replace(/\/+$/, "");
+}
+
+/**
+ * Safely read a regular file up to `maxBytes` without blocking on FIFOs/devices
+ * or falling prey to a stat->read TOCTOU swap/growth race.
+ */
+export function readRegularFileBounded(filePath: string, maxBytes: number): Buffer {
+  const pre = statSync(filePath);
+  if (!pre.isFile()) throw new Error(`${basename(filePath)}: not a regular file`);
+  if (pre.size > maxBytes) throw new FileTooLargeError(filePath, pre.size, maxBytes);
+  const flags = constants.O_RDONLY | (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
+  const fd = openSync(filePath, flags);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error(`${basename(filePath)}: not a regular file`);
+    if (st.size > maxBytes) throw new FileTooLargeError(filePath, st.size, maxBytes);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, Math.max(1024, maxBytes + 1));
+    for (;;) {
+      const remaining = maxBytes + 1 - total;
+      const toRead = Math.min(chunkSize, remaining);
+      const buf = Buffer.allocUnsafe(toRead);
+      const n = readSync(fd, buf, 0, toRead, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxBytes) throw new FileTooLargeError(filePath, total, maxBytes);
+      chunks.push(n === toRead ? buf : buf.subarray(0, n));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function advanceTomlMultiline(line: string, state: '"""' | "'''" | null): '"""' | "'''" | null {
@@ -308,7 +371,7 @@ const SENSITIVE_HOME_REL_DIRS = [
 ];
 
 const SENSITIVE_XDG_CONFIG_SUBDIRS = ["heyditto", "omnisynth", "gh", "gcloud", "opencode"];
-const SENSITIVE_SYSTEM_DIRS = ["/etc", "/private/etc", "/var/db", "/private/var/db"];
+const SENSITIVE_SYSTEM_DIRS = ["/etc", "/private/etc", "/var/db", "/private/var/db", "/dev", "/private/var/run"];
 
 const SENSITIVE_BASENAMES = new Set([
   "secrets.json",
@@ -335,6 +398,7 @@ export interface BridgeAttachmentPolicyOptions {
   bridgeDataDir?: string;
   xdgConfigHome?: string;
   resolveReal?: (p: string) => string;
+  isRegularFile?: (p: string) => boolean;
 }
 
 /**
@@ -387,6 +451,14 @@ export function resolveAllowedBridgeAttachmentPath(
   const lower = base.toLowerCase();
   if (base.startsWith(".")) return { ok: false, reason: `access to hidden dotfiles (${base}) is blocked` };
   if (SENSITIVE_BASENAMES.has(lower)) return { ok: false, reason: `access to sensitive file (${base}) is blocked` };
+  const checkRegular = opts.isRegularFile ?? (opts.resolveReal ? () => true : (p: string) => statSync(p).isFile());
+  let regular = false;
+  try {
+    regular = checkRegular(real);
+  } catch {
+    regular = false;
+  }
+  if (!regular) return { ok: false, reason: `attachment must be a regular file (${base})` };
   return { ok: true, realPath: real };
 }
 

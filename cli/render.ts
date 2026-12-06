@@ -3,15 +3,32 @@
  * variant of upstream renderPatternAudio that returns PCM; .omnisynth.json
  * songs render with the real Tone engine on Tone's OfflineContext.
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, extname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
+import { BUILTIN_INSTRUMENTS, SYNTH_TYPES } from "../src/engine/presets.ts";
 import { fetchChannels, openRenderHost, type RenderHost } from "./browser.ts";
 import { applyFades, integratedLoudness, normalizeLoudness, round, samplePeak, toDb, type NormalizeReport } from "./dsp.ts";
 import { directiveBanks, renderUrlPolicy, resolveBanks } from "./samples.ts";
 import { encodeWav, type BitDepth } from "./wav.ts";
 import { applyFx, directiveMix, hasOrbitFx, type MixConfig } from "./mixchain.ts";
 import { monoBelow } from "./master.ts";
+
+export const MAX_SONG_FILE_BYTES = 16 * 1024 * 1024;
+export const MAX_STRUDEL_FILE_BYTES = 1 * 1024 * 1024;
+export const MAX_RENDER_SECONDS = 3600;
+export const MAX_RENDER_TAIL_SECONDS = 120;
+export const MAX_ORBIT_INDEX = 255;
+export const MAX_RENDER_ORBITS = 64;
+const MAX_RENDER_STEREO_BYTES = 1.5 * 1024 ** 3;
+const MAX_ARRANGEMENT_SECTIONS = 256;
+const MAX_SECTION_BARS = 1024;
+const MAX_SECTIONS = 64;
+const MAX_TRACKS = 64;
+const MAX_CUSTOM_PATCHES = 64;
+const ALLOWED_SYNTH_TYPES = new Set<string>(SYNTH_TYPES);
+const BUILTIN_INSTRUMENT_SET = new Set<string>(BUILTIN_INSTRUMENTS);
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export type LoadedInput =
   | { kind: "strudel"; code: string; source: string }
@@ -20,9 +37,16 @@ export type LoadedInput =
 type ProjectFile = SongFile & { strudel?: { code?: string; selected?: boolean } };
 
 export function loadInput(file: string, engine?: "tone" | "strudel"): LoadedInput {
-  const text = readFileSync(file, "utf8");
+  const st = statSync(file);
+  if (!st.isFile()) throw new Error(`${file}: not a regular file`);
   const ext = extname(file).toLowerCase();
-  if (ext === ".json" || file.endsWith(".omnisynth.json")) {
+  const isJson = ext === ".json" || file.endsWith(".omnisynth.json");
+  const maxBytes = isJson ? MAX_SONG_FILE_BYTES : MAX_STRUDEL_FILE_BYTES;
+  if (st.size > maxBytes) {
+    throw new Error(`${file} exceeds maximum size of ${Math.round(maxBytes / (1024 * 1024))} MiB`);
+  }
+  const text = readFileSync(file, "utf8");
+  if (isJson) {
     let song: ProjectFile;
     try {
       song = JSON.parse(text) as ProjectFile;
@@ -34,6 +58,9 @@ export function loadInput(file: string, engine?: "tone" | "strudel"): LoadedInpu
     const pick = engine ?? (hasStrudel && (song.strudel?.selected || !song.tracks?.length) ? "strudel" : "tone");
     if (pick === "strudel") {
       if (!hasStrudel) throw new Error(`${file} has no Strudel code (song.strudel.code); use --engine tone`);
+      if (Buffer.byteLength(song.strudel!.code!, "utf8") > MAX_STRUDEL_FILE_BYTES) {
+        throw new Error(`${file}: song.strudel.code exceeds maximum size of ${Math.round(MAX_STRUDEL_FILE_BYTES / (1024 * 1024))} MiB`);
+      }
       return { kind: "strudel", code: song.strudel!.code!, source: file };
     }
     if (!Array.isArray(song.tracks)) throw new Error(`${file} is not an OmniSynth song (no tracks array)`);
@@ -51,34 +78,60 @@ export function secondsPerBar(bpm: number, meter: [number, number]): number {
 /** Length of one pass through the arrangement (or `fallbackBars` of the song meter when there is none). */
 export function songLength(song: SongFile, fallbackBars = 8): { seconds: number; bars: number; sections: Array<{ id: string; bars: number; meter: [number, number]; bpm: number; start: number; seconds: number }> } {
   const bpm = song.bpm ?? 120;
+  if (typeof bpm !== "number" || !Number.isFinite(bpm) || bpm < 20 || bpm > 600) {
+    throw new Error(`song.bpm must be between 20 and 600 (got ${String(bpm)})`);
+  }
   const meter = song.timeSignature ?? [4, 4];
+  const songMeterErr = meterError(meter, "song");
+  if (songMeterErr) throw new Error(songMeterErr);
+  if (!Number.isFinite(fallbackBars) || fallbackBars <= 0 || fallbackBars > MAX_SECTION_BARS) {
+    throw new Error(`fallbackBars must be between 1 and ${MAX_SECTION_BARS}`);
+  }
   if (song.sections != null && !Array.isArray(song.sections)) throw new Error("song.sections must be an array");
   if (song.arrangement != null && !Array.isArray(song.arrangement)) throw new Error("song.arrangement must be an array");
-  const byId = new Map((song.sections ?? []).map((s) => [s.id, s]));
+  const sectionList = song.sections ?? [];
+  if (sectionList.length > MAX_SECTIONS) throw new Error(`song has too many sections (${sectionList.length} > ${MAX_SECTIONS})`);
+  const byId = new Map(sectionList.map((s) => [s.id, s]));
   const arrangement = song.arrangement ?? [];
+  if (arrangement.length > MAX_ARRANGEMENT_SECTIONS) throw new Error(`arrangement exceeds maximum of ${MAX_ARRANGEMENT_SECTIONS} entries`);
   const unknown = arrangement.filter((id) => !byId.has(id));
   if (unknown.length) throw new Error(`arrangement references unknown section(s): ${unknown.join(", ")}`);
   const order = arrangement;
-  if (!order.length) return { seconds: fallbackBars * secondsPerBar(bpm, meter), bars: fallbackBars, sections: [] };
+  if (!order.length) {
+    const seconds = fallbackBars * secondsPerBar(bpm, meter);
+    if (!Number.isFinite(seconds) || seconds > MAX_RENDER_SECONDS) throw new Error(`song length exceeds maximum of ${MAX_RENDER_SECONDS} s`);
+    return { seconds, bars: fallbackBars, sections: [] };
+  }
   let t = 0;
   let bars = 0;
   const sections = order.map((id) => {
     const s = byId.get(id)!;
-    if (!Number.isInteger(s.bars) || s.bars < 1) throw new Error(`section "${id}" must have a positive integer bars count (got ${JSON.stringify(s.bars)})`);
+    if (!Number.isInteger(s.bars) || s.bars < 1 || s.bars > MAX_SECTION_BARS) {
+      throw new Error(`section "${id}" bars must be an integer between 1 and ${MAX_SECTION_BARS} (got ${JSON.stringify(s.bars)})`);
+    }
     const m = s.timeSignature ?? meter;
+    const secMeterErr = meterError(m, `section "${id}"`);
+    if (secMeterErr) throw new Error(secMeterErr);
     const b = s.bpm ?? bpm;
+    if (typeof b !== "number" || !Number.isFinite(b) || b < 20 || b > 600) {
+      throw new Error(`section "${id}" bpm must be between 20 and 600 (got ${String(b)})`);
+    }
     const seconds = s.bars * secondsPerBar(b, m);
-    const entry = { id, bars: s.bars, meter: m, bpm: b, start: round(t, 3), seconds: round(seconds, 3) };
     t += seconds;
+    if (!Number.isFinite(t) || t > MAX_RENDER_SECONDS) throw new Error(`song length exceeds maximum of ${MAX_RENDER_SECONDS} s`);
     bars += s.bars;
-    return entry;
+    return { id, bars: s.bars, meter: m, bpm: b, start: round(t - seconds, 3), seconds: round(seconds, 3) };
   });
   return { seconds: t, bars, sections };
 }
 
 /** Override a song's tempo; section tempos scale by the same ratio so tempo changes are kept. */
 export function withSongTempo(song: SongFile, bpm: number): SongFile {
-  const ratio = bpm / (song.bpm || 120);
+  if (typeof bpm !== "number" || !Number.isFinite(bpm) || bpm < 20 || bpm > 600) {
+    throw new Error(`bpm must be between 20 and 600 (got ${String(bpm)})`);
+  }
+  const baseBpm = typeof song.bpm === "number" && Number.isFinite(song.bpm) && song.bpm > 0 ? song.bpm : 120;
+  const ratio = bpm / baseBpm;
   return { ...song, bpm, sections: (song.sections ?? []).map((s) => (s.bpm ? { ...s, bpm: Math.round(s.bpm * ratio * 1000) / 1000 } : s)) };
 }
 
@@ -168,6 +221,12 @@ export interface CheckReport {
 }
 
 export async function checkStrudel(code: string, opts: CheckOptions = {}): Promise<CheckReport> {
+  if (opts.cps !== undefined && (!Number.isFinite(opts.cps) || opts.cps <= 0 || opts.cps > 1000)) {
+    throw new Error(`--cps must be between 0 and 1000 (got ${String(opts.cps)})`);
+  }
+  if (opts.cycles !== undefined && (!Number.isFinite(opts.cycles) || opts.cycles <= 0 || opts.cycles > 10_000)) {
+    throw new Error(`--cycles must be between 1 and 10000 (got ${String(opts.cycles)})`);
+  }
   // Only CLI --samples origins (never untrusted // @samples directives in code) may opt into non-https or internal hosts.
   const userSources = resolveBanks(opts.samples ?? []);
   const host = opts.host ?? (await openRenderHost({ seed: opts.seed, offline: opts.offline, log: opts.log, allowUrl: renderUrlPolicy(userSources), userSources }));
@@ -176,7 +235,13 @@ export async function checkStrudel(code: string, opts: CheckOptions = {}): Promi
     // Model- or user-supplied code can loop forever; the watchdog bounds the check like a render.
     const failuresBefore = host.stats.failures.length;
     const cacheWarningsBefore = host.stats.cacheWarnings.length;
-    const report = (await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.check(o), { code, cps: opts.cps, cycles: opts.cycles ?? 8, banks, seed: opts.seed ?? 0, chords: chordSymbols(code) }) as Promise<CheckReport>, { out: "", timeoutMs: 120_000 }, "check", host)) as CheckReport;
+    const rawReport = await withWatchdog(
+      host.page.evaluate((o) => window.omnisynthRender.check(o), { code, cps: opts.cps, cycles: opts.cycles ?? 8, banks, seed: opts.seed ?? 0, chords: chordSymbols(code) }),
+      { out: "", timeoutMs: 120_000 },
+      "check",
+      host,
+    );
+    const report = validateCheckReport(rawReport);
     const meter = opts.meter ?? report.meter ?? directiveMeter(code);
     if (meter && report.cps) {
       report.meter = meter;
@@ -254,8 +319,10 @@ function startSeconds(opts: RenderOptions, cps?: number): number | undefined {
 
 /** Reject if a render takes longer than the watchdog allows (never hang). */
 export async function withWatchdog<T>(work: Promise<T>, opts: RenderOptions, what: string, host?: RenderHost): Promise<T> {
-  const audioSeconds = (opts.seconds ?? 60) + (opts.tail ?? 0);
-  const limit = opts.timeoutMs ?? 300_000 + audioSeconds * 6000;
+  const rawSeconds = (opts.seconds ?? 60) + (opts.tail ?? 0);
+  const audioSeconds = Number.isFinite(rawSeconds) ? Math.max(0, Math.min(rawSeconds, MAX_RENDER_SECONDS)) : 60;
+  const requested = opts.timeoutMs ?? 300_000 + audioSeconds * 6000;
+  const limit = Number.isFinite(requested) ? Math.max(1000, Math.min(requested, 3_600_000)) : 300_000;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(`${what} did not finish within ${Math.round(limit / 1000)} s (watchdog); the render page may have crashed`)), limit);
@@ -363,9 +430,166 @@ export function droppedSummary(logs: string[]): Array<{ sound: string; count: nu
   return [...by.entries()].map(([sound, e]) => ({ sound, ...e })).sort((a, b) => b.count - a.count);
 }
 
+function maxRenderFrames(sampleRate: number): number {
+  return Math.min(
+    Math.ceil((MAX_RENDER_SECONDS + MAX_RENDER_TAIL_SECONDS) * sampleRate),
+    Math.floor(MAX_RENDER_STEREO_BYTES / (2 * 4)),
+  );
+}
+
+function sanitizeStringList(value: unknown, maxItems = 500, maxChars = 2000): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (out.length >= maxItems) break;
+    if (typeof item === "string") out.push(item.slice(0, maxChars));
+  }
+  return out;
+}
+
+function validateOrbitsList(value: unknown, where: string): number[] {
+  if (!Array.isArray(value)) throw new Error(`${where}: render page returned invalid orbits list`);
+  if (value.length > MAX_RENDER_ORBITS) {
+    throw new Error(`${where}: render page returned ${value.length} orbits, exceeding maximum of ${MAX_RENDER_ORBITS}`);
+  }
+  const seen = new Set<number>();
+  for (const item of value) {
+    if (typeof item !== "number" || !Number.isInteger(item) || item < 0 || item > MAX_ORBIT_INDEX) {
+      throw new Error(`${where}: render page returned invalid orbit ${JSON.stringify(item)} (expected integer 0..${MAX_ORBIT_INDEX})`);
+    }
+    seen.add(item);
+  }
+  return [...seen].sort((a, b) => a - b);
+}
+
+export function validateCheckReport(raw: unknown): CheckReport {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("check: render page returned an invalid result object");
+  }
+  const r = raw as Record<string, unknown>;
+  if (typeof r.ok !== "boolean") throw new Error("check: render page returned non-boolean ok");
+  const error = typeof r.error === "string" ? r.error.slice(0, 4000) : r.error === null || r.error === undefined ? null : String(r.error).slice(0, 4000);
+  const out: CheckReport = {
+    ok: r.ok,
+    error,
+    logs: sanitizeStringList(r.logs),
+  };
+  if (r.errors !== undefined) out.errors = sanitizeStringList(r.errors);
+  if (r.warnings !== undefined) out.warnings = sanitizeStringList(r.warnings);
+  if (typeof r.cps === "number" && Number.isFinite(r.cps) && r.cps > 0 && r.cps <= 1000) out.cps = r.cps;
+  if (typeof r.bpm4 === "number" && Number.isFinite(r.bpm4)) out.bpm4 = r.bpm4;
+  if (typeof r.secondsPerCycle === "number" && Number.isFinite(r.secondsPerCycle)) out.secondsPerCycle = r.secondsPerCycle;
+  if (typeof r.cycles === "number" && Number.isInteger(r.cycles) && r.cycles >= 0 && r.cycles <= 10_000) out.cycles = r.cycles;
+  if (Array.isArray(r.eventsPerCycle)) {
+    out.eventsPerCycle = r.eventsPerCycle
+      .slice(0, 10_000)
+      .map((n) => (typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : 0));
+  }
+  if (typeof r.totalEvents === "number" && Number.isInteger(r.totalEvents) && r.totalEvents >= 0) out.totalEvents = r.totalEvents;
+  if (typeof r.silentCycles === "number" && Number.isInteger(r.silentCycles) && r.silentCycles >= 0) out.silentCycles = r.silentCycles;
+  if (r.orbits !== undefined) out.orbits = validateOrbitsList(r.orbits, "check");
+  if (r.meter !== undefined) {
+    out.meter = r.meter === null ? null : meterError(r.meter, "check") === null ? (r.meter as [number, number]) : null;
+  }
+  if (r.sounds && typeof r.sounds === "object" && !Array.isArray(r.sounds)) {
+    const sounds: Record<string, { events: number; type: string }> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(r.sounds as Record<string, unknown>)) {
+      if (count >= 1024) break;
+      if (UNSAFE_KEYS.has(k) || !v || typeof v !== "object" || Array.isArray(v)) continue;
+      const entry = v as Record<string, unknown>;
+      const events = typeof entry.events === "number" && Number.isInteger(entry.events) && entry.events >= 0 ? entry.events : 0;
+      const type = typeof entry.type === "string" ? entry.type.slice(0, 64) : "unknown";
+      sounds[k.slice(0, 128)] = { events, type };
+      count++;
+    }
+    out.sounds = sounds;
+  }
+  return out;
+}
+
+export function validateStrudelResult(raw: unknown, sampleRate: number): StrudelResult {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("render page returned an invalid Strudel result object");
+  }
+  const r = raw as Record<string, unknown>;
+  if (typeof r.ok !== "boolean") throw new Error("render page returned non-boolean ok");
+  const logs = sanitizeStringList(r.logs);
+  if (!r.ok) {
+    const error = typeof r.error === "string" ? r.error.slice(0, 4000) : r.error === null || r.error === undefined ? "render failed" : String(r.error).slice(0, 4000);
+    return { ok: false, error, cps: 0, seconds: 0, start: 0, cycles: 0, events: 0, orbits: [], maxPolyphony: null, stolenVoices: 0, skippedVoices: 0, frames: 0, logs };
+  }
+  const maxFrames = maxRenderFrames(sampleRate);
+  if (typeof r.frames !== "number" || !Number.isInteger(r.frames) || r.frames < 1 || r.frames > maxFrames) {
+    throw new Error(`render page returned invalid frame count ${JSON.stringify(r.frames)} (expected 1..${maxFrames})`);
+  }
+  if (typeof r.cps !== "number" || !Number.isFinite(r.cps) || r.cps <= 0 || r.cps > 1000) {
+    throw new Error(`render page returned invalid cps ${JSON.stringify(r.cps)}`);
+  }
+  if (typeof r.seconds !== "number" || !Number.isFinite(r.seconds) || r.seconds <= 0 || r.seconds > MAX_RENDER_SECONDS) {
+    throw new Error(`render page returned invalid duration ${JSON.stringify(r.seconds)}`);
+  }
+  const start = r.start === undefined ? 0 : r.start;
+  if (typeof start !== "number" || !Number.isFinite(start) || start < 0 || start > MAX_RENDER_SECONDS) {
+    throw new Error(`render page returned invalid start ${JSON.stringify(r.start)}`);
+  }
+  const cycles = typeof r.cycles === "number" && Number.isFinite(r.cycles) && r.cycles >= 0 ? r.cycles : r.seconds * r.cps;
+  const events = typeof r.events === "number" && Number.isInteger(r.events) && r.events >= 0 ? r.events : 0;
+  const stolenVoices = typeof r.stolenVoices === "number" && Number.isInteger(r.stolenVoices) && r.stolenVoices >= 0 ? r.stolenVoices : 0;
+  const skippedVoices = typeof r.skippedVoices === "number" && Number.isInteger(r.skippedVoices) && r.skippedVoices >= 0 ? r.skippedVoices : 0;
+  const maxPolyphony = r.maxPolyphony === null || r.maxPolyphony === undefined
+    ? null
+    : typeof r.maxPolyphony === "number" && Number.isFinite(r.maxPolyphony) && r.maxPolyphony > 0
+      ? r.maxPolyphony
+      : null;
+  const orbits = validateOrbitsList(r.orbits, "render");
+  return {
+    ok: true,
+    error: null,
+    cps: r.cps,
+    seconds: r.seconds,
+    start,
+    cycles,
+    events,
+    orbits,
+    maxPolyphony,
+    stolenVoices,
+    skippedVoices,
+    frames: r.frames,
+    logs,
+  };
+}
+
+export function validateToneResult(raw: unknown, sampleRate: number): { ok: boolean; error: string | null; frames: number; totalBars?: number; logs: string[] } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("render page returned an invalid Tone result object");
+  }
+  const r = raw as Record<string, unknown>;
+  if (typeof r.ok !== "boolean") throw new Error("render page returned non-boolean ok");
+  const logs = sanitizeStringList(r.logs);
+  if (!r.ok) {
+    const error = typeof r.error === "string" ? r.error.slice(0, 4000) : r.error === null || r.error === undefined ? "Tone render failed" : String(r.error).slice(0, 4000);
+    return { ok: false, error, frames: 0, logs };
+  }
+  const maxFrames = maxRenderFrames(sampleRate);
+  if (typeof r.frames !== "number" || !Number.isInteger(r.frames) || r.frames < 1 || r.frames > maxFrames) {
+    throw new Error(`render page returned invalid Tone frame count ${JSON.stringify(r.frames)} (expected 1..${maxFrames})`);
+  }
+  const totalBars = typeof r.totalBars === "number" && Number.isFinite(r.totalBars) && r.totalBars >= 0 ? r.totalBars : undefined;
+  return { ok: true, error: null, frames: r.frames, totalBars, logs };
+}
+
 export function stemPath(out: string, orbit: number): string {
+  if (typeof orbit !== "number" || !Number.isInteger(orbit) || orbit < 0 || orbit > MAX_ORBIT_INDEX) {
+    throw new Error(`invalid stem orbit ${JSON.stringify(orbit)} (expected integer 0..${MAX_ORBIT_INDEX})`);
+  }
   const ext = extname(out) || ".wav";
-  return join(dirname(out), `${basename(out, ext)}.orbit${orbit}${ext}`);
+  const dir = dirname(out);
+  const candidate = join(dir, `${basename(out, ext)}.orbit${orbit}${ext}`);
+  if (resolve(dirname(candidate)) !== resolve(dir)) {
+    throw new Error(`stem path escapes output directory for orbit ${orbit}`);
+  }
+  return candidate;
 }
 
 /** `track.stems.json` beside `track.wav`: which stems this render produced (mixcheck reads it). */
@@ -389,14 +613,15 @@ function removeStaleStems(out: string, produced: number[]): string[] {
   if (!existsSync(manifestPath)) return [];
   let recorded: Array<{ orbit?: unknown; file?: unknown }> = [];
   try {
-    recorded = (JSON.parse(readFileSync(manifestPath, "utf8")) as { stems?: typeof recorded }).stems ?? [];
+    const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as { stems?: unknown };
+    recorded = Array.isArray(parsed?.stems) ? (parsed.stems as Array<{ orbit?: unknown; file?: unknown }>) : [];
   } catch {
     return [];
   }
   const removed: string[] = [];
   for (const st of recorded) {
-    if (!st || !Number.isInteger(st.orbit) || produced.includes(st.orbit as number)) continue;
-    const path = stemPath(out, st.orbit as number);
+    if (!st || typeof st.orbit !== "number" || !Number.isInteger(st.orbit) || st.orbit < 0 || st.orbit > MAX_ORBIT_INDEX || produced.includes(st.orbit)) continue;
+    const path = stemPath(out, st.orbit);
     if (st.file !== basename(path) || !existsSync(path)) continue;
     rmSync(path, { force: true });
     removed.push(basename(path));
@@ -409,6 +634,27 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
   const seed = opts.seed ?? 0;
   const sampleRate = opts.sampleRate ?? 48000;
   if (sampleRate < 8000 || sampleRate > 192000 || !Number.isInteger(sampleRate)) throw new Error("--sample-rate must be an integer between 8000 and 192000");
+  if (opts.seconds !== undefined && (!Number.isFinite(opts.seconds) || opts.seconds <= 0 || opts.seconds > MAX_RENDER_SECONDS)) {
+    throw new Error(`--seconds must be between 0 and ${MAX_RENDER_SECONDS} (got ${String(opts.seconds)})`);
+  }
+  if (opts.tail !== undefined && (!Number.isFinite(opts.tail) || opts.tail < 0 || opts.tail > MAX_RENDER_TAIL_SECONDS)) {
+    throw new Error(`--tail must be between 0 and ${MAX_RENDER_TAIL_SECONDS} (got ${String(opts.tail)})`);
+  }
+  if (opts.start !== undefined && (!Number.isFinite(opts.start) || opts.start < 0 || opts.start > MAX_RENDER_SECONDS)) {
+    throw new Error(`--start must be between 0 and ${MAX_RENDER_SECONDS} (got ${String(opts.start)})`);
+  }
+  if (opts.cycles !== undefined && (!Number.isFinite(opts.cycles) || opts.cycles <= 0 || opts.cycles > 10_000)) {
+    throw new Error(`--cycles must be between 0 and 10000 (got ${String(opts.cycles)})`);
+  }
+  if (opts.cps !== undefined && (!Number.isFinite(opts.cps) || opts.cps <= 0 || opts.cps > 1000)) {
+    throw new Error(`--cps must be between 0 and 1000 (got ${String(opts.cps)})`);
+  }
+  if (opts.bpm !== undefined && (!Number.isFinite(opts.bpm) || opts.bpm < 20 || opts.bpm > 600)) {
+    throw new Error(`--bpm must be between 20 and 600 (got ${String(opts.bpm)})`);
+  }
+  if (opts.monoBelow !== undefined && (!Number.isFinite(opts.monoBelow) || opts.monoBelow <= 0 || opts.monoBelow >= sampleRate / 2)) {
+    throw new Error(`--mono-below must be between 0 and ${sampleRate / 2} Hz (got ${String(opts.monoBelow)})`);
+  }
   const userSources = resolveBanks(opts.samples ?? []);
   const host = opts.host ?? (await openRenderHost({ seed, offline: opts.offline, log: opts.log, allowUrl: renderUrlPolicy(userSources), userSources }));
   const cache = () => ({ hits: host.stats.hits, misses: host.stats.misses, failures: [...host.stats.failures], cacheWarnings: [...host.stats.cacheWarnings] });
@@ -421,8 +667,13 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
         const meter = opts.meter ?? [4, 4];
         cps = opts.bpm / 60 / ((meter[0] * 4) / meter[1]);
       }
-      const request = { code: input.code, cps, seconds: opts.seconds, cycles: opts.cycles, start: startSeconds(opts, cps), tail: opts.tail ?? 0, sampleRate, seed, banks, maxPolyphony: opts.maxPolyphony };
-      const r = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "main", ...request }) as Promise<StrudelResult>, opts, "render", host);
+      const start = startSeconds(opts, cps);
+      if (start !== undefined && (!Number.isFinite(start) || start < 0 || start > MAX_RENDER_SECONDS)) {
+        throw new Error(`--from-cycle resolves to invalid start ${start} s (expected 0..${MAX_RENDER_SECONDS})`);
+      }
+      const request = { code: input.code, cps, seconds: opts.seconds, cycles: opts.cycles, start, tail: opts.tail ?? 0, sampleRate, seed, banks, maxPolyphony: opts.maxPolyphony };
+      const rawMain = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "main", ...request }), opts, "render", host);
+      const r = validateStrudelResult(rawMain, sampleRate);
       if (!r.ok) return { ok: false, error: r.error ? explainError(r.error, input.code) : r.error, engine: "strudel", input: input.source, seed, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
       let mix = await fetchChannels(host.page, "main", r.frames);
       // Free the page-side PCM now: a shared host keeps the page for later checks.
@@ -442,7 +693,8 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       if (opts.stems || hasOrbitFx(mixConfig)) {
         for (const orbit of r.orbits) {
           await host.fresh();
-          const s = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "stem", ...request, orbit }) as Promise<StrudelResult>, opts, `stem ${orbit}`, host);
+          const rawStem = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "stem", ...request, orbit }), opts, `stem ${orbit}`, host);
+          const s = validateStrudelResult(rawStem, sampleRate);
           if (!s.ok) throw new Error(`stem for orbit ${orbit} failed: ${s.error}`);
           const channels = await fetchChannels(host.page, "stem", s.frames);
           await host.page.evaluate((i) => window.omnisynthRender.release(i), "stem");
@@ -526,12 +778,16 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
     if (opts.fromCycle !== undefined) throw new Error("--from-cycle applies to Strudel; use --start <seconds> for Tone songs");
     const start = Math.max(0, opts.start ?? 0);
     const total = start + seconds + (opts.tail ?? 0);
-    const r = await withWatchdog(
-      host.page.evaluate((o) => window.omnisynthRender.renderTone(o), { id: "tone", song, seconds: total, sampleRate, seed }) as Promise<{ ok: boolean; error: string | null; frames: number; totalBars: number; logs: string[] }>,
+    if (!Number.isFinite(total) || total <= 0 || total > MAX_RENDER_SECONDS + MAX_RENDER_TAIL_SECONDS) {
+      throw new Error(`Tone render duration must be between 0 and ${MAX_RENDER_SECONDS + MAX_RENDER_TAIL_SECONDS} s (got ${total})`);
+    }
+    const rawTone = await withWatchdog(
+      host.page.evaluate((o) => window.omnisynthRender.renderTone(o), { id: "tone", song, seconds: total, sampleRate, seed }),
       { ...opts, seconds: total },
       "Tone render",
       host,
     );
+    const r = validateToneResult(rawTone, sampleRate);
     if (!r.ok) return { ok: false, error: r.error, engine: "tone", input: input.source, seed, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
     let mix = await fetchChannels(host.page, "tone", r.frames);
     await host.page.evaluate(() => window.omnisynthRender.release("tone"));
@@ -566,21 +822,42 @@ function meterError(value: unknown, where: string): string | null {
 export function validateSong(song: SongFile, instruments: string[]): { ok: boolean; errors: string[]; warnings: string[]; lengthSec: number; bars: number; tracks: number; sections: number; meters: string[] } {
   const errors: string[] = [];
   const warnings: string[] = [];
-  if (typeof song !== "object" || !song) return { ok: false, errors: ["song is not an object"], warnings, lengthSec: 0, bars: 0, tracks: 0, sections: 0, meters: [] };
+  if (typeof song !== "object" || !song || Array.isArray(song)) return { ok: false, errors: ["song is not an object"], warnings, lengthSec: 0, bars: 0, tracks: 0, sections: 0, meters: [] };
   if (song.customPatches != null && !Array.isArray(song.customPatches)) errors.push("customPatches must be an array");
   const patches = (Array.isArray(song.customPatches) ? song.customPatches : []) as unknown[];
-  patches.forEach((p, i) => {
-    if (!p || typeof p !== "object") errors.push(`customPatches[${i}]: patch must be an object`);
+  if (patches.length > MAX_CUSTOM_PATCHES) errors.push(`customPatches exceeds maximum of ${MAX_CUSTOM_PATCHES}`);
+  const known = new Set<string>(instruments);
+  patches.slice(0, MAX_CUSTOM_PATCHES).forEach((p, i) => {
+    if (!p || typeof p !== "object" || Array.isArray(p)) {
+      errors.push(`customPatches[${i}]: patch must be an object`);
+      return;
+    }
+    const rec = p as Record<string, unknown>;
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    const type = typeof rec.type === "string" ? rec.type : "";
+    if (!id || UNSAFE_KEYS.has(id)) {
+      errors.push(`customPatches[${i}]: invalid patch id`);
+      return;
+    }
+    if (BUILTIN_INSTRUMENT_SET.has(id)) {
+      errors.push(`customPatches[${i}] (${id}): cannot override built-in instrument`);
+      return;
+    }
+    if (!ALLOWED_SYNTH_TYPES.has(type)) {
+      errors.push(`customPatches[${i}] (${id}): unsupported synth type "${type}"`);
+      return;
+    }
+    known.add(id);
   });
-  const known = new Set([...instruments, ...patches.flatMap((p) => (p && typeof p === "object" && typeof (p as { id?: unknown }).id === "string" ? [(p as { id: string }).id] : []))]);
-  if (typeof song.bpm !== "number" || song.bpm < 40 || song.bpm > 300) errors.push(`bpm must be 40..300, got ${song.bpm}`);
+  if (typeof song.bpm !== "number" || !Number.isFinite(song.bpm) || song.bpm < 40 || song.bpm > 300) errors.push(`bpm must be 40..300, got ${song.bpm}`);
   const m = meterError(song.timeSignature, "song");
   if (m) errors.push(m);
   if (!Array.isArray(song.tracks) || !song.tracks.length) errors.push("tracks must be a non-empty array");
+  else if (song.tracks.length > MAX_TRACKS) errors.push(`tracks exceeds maximum of ${MAX_TRACKS}`);
   const ids = new Set<string>();
-  for (const [i, t] of (Array.isArray(song.tracks) ? song.tracks : []).entries()) {
+  for (const [i, t] of (Array.isArray(song.tracks) ? song.tracks.slice(0, MAX_TRACKS) : []).entries()) {
     const where = `tracks[${i}]${t?.id ? ` (${t.id})` : ""}`;
-    if (!t?.id) errors.push(`${where}: id is required`);
+    if (!t?.id || typeof t.id !== "string" || UNSAFE_KEYS.has(t.id)) errors.push(`${where}: id is required`);
     else if (ids.has(t.id)) errors.push(`${where}: duplicate id`);
     else ids.add(t.id);
     if (!known.has(t?.instrument)) errors.push(`${where}: unknown instrument "${t?.instrument}"`);
@@ -590,23 +867,32 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
   }
   const sections = Array.isArray(song.sections) ? song.sections : [];
   if (song.sections != null && !Array.isArray(song.sections)) errors.push("sections must be an array");
+  if (sections.length > MAX_SECTIONS) errors.push(`sections exceeds maximum of ${MAX_SECTIONS}`);
   const sectionIds = new Set<string>();
-  for (const [i, s] of sections.entries()) {
+  for (const [i, s] of sections.slice(0, MAX_SECTIONS).entries()) {
     const where = `sections[${i}]${s?.id ? ` (${s.id})` : ""}`;
-    if (!s?.id) errors.push(`${where}: id is required`);
+    if (!s?.id || typeof s.id !== "string") errors.push(`${where}: id is required`);
     else if (sectionIds.has(s.id)) errors.push(`${where}: duplicate id`);
     else sectionIds.add(s.id);
-    if (!Number.isInteger(s?.bars) || s.bars < 1) errors.push(`${where}: bars must be a positive integer`);
+    if (!Number.isInteger(s?.bars) || s.bars < 1 || s.bars > MAX_SECTION_BARS) errors.push(`${where}: bars must be an integer between 1 and ${MAX_SECTION_BARS}`);
     const sm = meterError(s?.timeSignature, where);
     if (sm) errors.push(sm);
-    if (s?.bpm !== undefined && s.bpm !== null && (typeof s.bpm !== "number" || s.bpm < 40 || s.bpm > 300)) errors.push(`${where}: bpm must be 40..300`);
+    if (s?.bpm !== undefined && s.bpm !== null && (typeof s.bpm !== "number" || !Number.isFinite(s.bpm) || s.bpm < 40 || s.bpm > 300)) errors.push(`${where}: bpm must be 40..300`);
     for (const key of Object.keys(s?.trackPatterns ?? {})) if (!ids.has(key)) warnings.push(`${where}: trackPatterns has unknown track "${key}"`);
   }
   const arrangementIds = Array.isArray(song.arrangement) ? song.arrangement : [];
   if (song.arrangement != null && !Array.isArray(song.arrangement)) errors.push("arrangement must be an array");
-  for (const id of arrangementIds) if (!sectionIds.has(id)) errors.push(`arrangement references unknown section "${id}"`);
+  if (arrangementIds.length > MAX_ARRANGEMENT_SECTIONS) errors.push(`arrangement exceeds maximum of ${MAX_ARRANGEMENT_SECTIONS} entries`);
+  for (const id of arrangementIds.slice(0, MAX_ARRANGEMENT_SECTIONS)) if (!sectionIds.has(id)) errors.push(`arrangement references unknown section "${id}"`);
   if (sections.length && !(song.arrangement ?? []).length) warnings.push("sections exist but arrangement is empty; only the main patterns play");
-  const length = errors.length ? { seconds: 0, bars: 0, sections: [] } : songLength(song);
+  let length: ReturnType<typeof songLength> = { seconds: 0, bars: 0, sections: [] };
+  if (!errors.length) {
+    try {
+      length = songLength(song);
+    } catch (err) {
+      errors.push((err as Error).message);
+    }
+  }
   const meters = [...new Set([song.timeSignature, ...sections.map((s) => s.timeSignature)].filter(Boolean).map((t) => `${t![0]}/${t![1]}`))];
   return { ok: errors.length === 0, errors, warnings, lengthSec: round(length.seconds, 3), bars: length.bars, tracks: song.tracks?.length ?? 0, sections: sections.length, meters };
 }

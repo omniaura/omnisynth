@@ -1,0 +1,396 @@
+// Regression tests for CLI render-page trust boundary, WAV/DSP DoS bounds,
+// mix-chain/Tone song validation, Gemini endpoint validation, and prototype-key guards.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import type { SongFile } from "../../src/engine/engine.ts";
+import { decodeAudioFile, readWavHeader } from "../analyze.ts";
+import { fetchChannels, type RenderHost, type RenderPage } from "../browser.ts";
+import { integratedLoudness, limit } from "../dsp.ts";
+import { readGeminiKey, validateGeminiBase } from "../listen.ts";
+import { eqFilters, exciter, multiband } from "../master.ts";
+import { directiveMix, parseMixConfig } from "../mixchain.ts";
+import { phoneProfile } from "../phone.ts";
+import {
+  checkStrudel,
+  loadInput,
+  renderInput,
+  songLength,
+  stemPath,
+  validateCheckReport,
+  validateSong,
+  validateStrudelResult,
+  validateToneResult,
+  withSongTempo,
+} from "../render.ts";
+import { resolveBanks } from "../samples.ts";
+import { butterworthQs, loudnessStats, windowGrid } from "../spectrum.ts";
+import { decodeWav, encodeWav } from "../wav.ts";
+
+function makeTempDir(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function makeFakeHost(handlers: {
+  renderStrudel?: (arg: Record<string, unknown>) => unknown;
+  renderTone?: (arg: Record<string, unknown>) => unknown;
+  check?: (arg: Record<string, unknown>) => unknown;
+  chunk?: (id: string, channel: number, start: number, length: number) => unknown;
+}): RenderHost {
+  const page: RenderPage = {
+    evaluate: (async (fn: unknown, arg?: unknown) => {
+      const src = String(fn);
+      if (src.includes("renderStrudel")) return handlers.renderStrudel ? handlers.renderStrudel(arg as Record<string, unknown>) : { ok: false, error: "unhandled", logs: [] };
+      if (src.includes("renderTone")) return handlers.renderTone ? handlers.renderTone(arg as Record<string, unknown>) : { ok: false, error: "unhandled", logs: [] };
+      if (src.includes(".check(")) return handlers.check ? handlers.check(arg as Record<string, unknown>) : { ok: false, error: "unhandled", logs: [] };
+      if (src.includes(".chunk(")) {
+        const [id, ch, start, len] = arg as [string, number, number, number];
+        if (handlers.chunk) return handlers.chunk(id, ch, start, len);
+        return Buffer.from(new Float32Array(len).buffer).toString("base64");
+      }
+      if (src.includes(".release(")) return undefined;
+      throw new Error(`unexpected evaluate call: ${src}`);
+    }) as RenderPage["evaluate"],
+  };
+  return {
+    page,
+    stats: { hits: 0, misses: 0, failures: [], cacheWarnings: [] },
+    async fresh() {
+      return page;
+    },
+    async recover() {},
+    async close() {},
+  };
+}
+
+function buildRawWav(opts: { channels: number; sampleRate: number; bitDepth: number; frames: number; format?: number }): Uint8Array {
+  const bytesPerSample = opts.bitDepth / 8;
+  const blockAlign = opts.channels * bytesPerSample;
+  const dataBytes = opts.frames * blockAlign;
+  const buf = new Uint8Array(44 + dataBytes);
+  const view = new DataView(buf.buffer);
+  const ascii = (o: number, s: string) => {
+    for (let i = 0; i < s.length; i++) buf[o + i] = s.charCodeAt(i);
+  };
+  ascii(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  ascii(8, "WAVE");
+  ascii(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, opts.format ?? 1, true);
+  view.setUint16(22, opts.channels, true);
+  view.setUint32(24, opts.sampleRate, true);
+  view.setUint32(28, (opts.sampleRate * blockAlign) >>> 0, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, opts.bitDepth, true);
+  ascii(36, "data");
+  view.setUint32(40, dataBytes, true);
+  return buf;
+}
+
+// ---------------------------------------------------------------- render-page trust boundary
+
+test("stemPath rejects traversal strings, negative, non-integer, and out-of-range orbits", () => {
+  assert.equal(stemPath("/tmp/out/track.wav", 0), "/tmp/out/track.orbit0.wav");
+  assert.equal(stemPath("/tmp/out/track.wav", 255), "/tmp/out/track.orbit255.wav");
+  for (const bad of [-1, 1.5, NaN, Infinity, 256, "/../../../escaped", "../x", "1/../../evil"]) {
+    assert.throws(() => stemPath("/tmp/out/track.wav", bad as unknown as number), /invalid stem orbit/);
+  }
+});
+
+test("renderInput --stems rejects spoofed traversal orbits from render page without writing outside output dir", async () => {
+  const root = makeTempDir("omnisynth-sec-orbit-");
+  const outDir = join(root, "sub", "out");
+  mkdirSync(outDir, { recursive: true });
+  const outWav = join(outDir, "track.wav");
+  const escapedWav = join(root, "ESCAPED_OUTSIDE_OUTDIR.wav");
+  try {
+    const host = makeFakeHost({
+      renderStrudel: () => ({
+        ok: true,
+        error: null,
+        cps: 0.5,
+        seconds: 1,
+        start: 0,
+        cycles: 0.5,
+        events: 1,
+        orbits: ["/../../../ESCAPED_OUTSIDE_OUTDIR"],
+        maxPolyphony: null,
+        stolenVoices: 0,
+        skippedVoices: 0,
+        frames: 4800,
+        logs: [],
+      }),
+    });
+    await assert.rejects(
+      () => renderInput({ kind: "strudel", code: 's("sbd")', source: "evil.strudel" }, { out: outWav, stems: true, host }),
+      /invalid orbit/,
+    );
+    assert.equal(existsSync(escapedWav), false, "must not write escaped stem outside output dir");
+    assert.equal(existsSync(outWav), false, "must reject before writing output wav");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("validateStrudelResult, validateToneResult, and validateCheckReport reject spoofed render-page responses", () => {
+  assert.throws(() => validateStrudelResult(null, 48000), /invalid Strudel result/);
+  assert.throws(() => validateStrudelResult({ ok: true, frames: 0, cps: 0.5, seconds: 1, orbits: [1] }, 48000), /invalid frame count/);
+  assert.throws(() => validateStrudelResult({ ok: true, frames: 1e9, cps: 0.5, seconds: 1, orbits: [1] }, 48000), /invalid frame count/);
+  assert.throws(() => validateStrudelResult({ ok: true, frames: 4800, cps: 0, seconds: 1, orbits: [1] }, 48000), /invalid cps/);
+  assert.throws(() => validateStrudelResult({ ok: true, frames: 4800, cps: 1e6, seconds: 1, orbits: [1] }, 48000), /invalid cps/);
+  assert.throws(() => validateStrudelResult({ ok: true, frames: 4800, cps: 0.5, seconds: 10_000, orbits: [1] }, 48000), /invalid duration/);
+  assert.throws(
+    () => validateStrudelResult({ ok: true, frames: 4800, cps: 0.5, seconds: 1, orbits: Array.from({ length: 65 }, (_, i) => i) }, 48000),
+    /exceeding maximum of 64/,
+  );
+  assert.throws(() => validateToneResult({ ok: true, frames: -10 }, 48000), /invalid Tone frame count/);
+  assert.throws(() => validateToneResult({ ok: true, frames: 1e9 }, 48000), /invalid Tone frame count/);
+  assert.throws(() => validateCheckReport("bad"), /invalid result object/);
+  assert.throws(() => validateCheckReport({ ok: true, error: null, orbits: ["../evil"] }), /invalid orbit/);
+
+  const parsedCheck = validateCheckReport(
+    JSON.parse('{"ok":true,"error":null,"cps":0.5,"orbits":[2,1,2],"sounds":{"__proto__":{"events":1,"type":"synth"},"sbd":{"events":4,"type":"sample"}}}'),
+  );
+  assert.deepEqual(parsedCheck.orbits, [1, 2]);
+  assert.equal(Object.hasOwn(parsedCheck.sounds!, "__proto__"), false);
+  assert.deepEqual(parsedCheck.sounds!.sbd, { events: 4, type: "sample" });
+});
+
+test("checkStrudel rejects spoofed render-page report", async () => {
+  const host = makeFakeHost({
+    check: () => ({ ok: true, error: null, orbits: ["../escape"] }),
+  });
+  await assert.rejects(() => checkStrudel('s("sbd")', { host }), /invalid orbit/);
+});
+
+test("fetchChannels rejects bad frame counts, non-string chunks, and misaligned chunk lengths", async () => {
+  const host = makeFakeHost({
+    chunk: () => 12345,
+  });
+  await assert.rejects(() => fetchChannels(host.page, "main", -1), /invalid frame count/);
+  await assert.rejects(() => fetchChannels(host.page, "main", 250_000_000), /invalid frame count/);
+  await assert.rejects(() => fetchChannels(host.page, "main", 16), /non-string audio chunk/);
+
+  const wrongLenHost = makeFakeHost({
+    chunk: () => Buffer.alloc(4).toString("base64"), // 1 float instead of 16
+  });
+  await assert.rejects(() => fetchChannels(wrongLenHost.page, "main", 16), /byte length mismatch/);
+});
+
+test("renderInput rejects out-of-bounds CLI options and safely ignores tampered stale stem manifests", async () => {
+  const root = makeTempDir("omnisynth-sec-manifest-");
+  const outWav = join(root, "track.wav");
+  const outsideFile = join(root, "keep.wav");
+  writeFileSync(outsideFile, "precious");
+  // Tampered manifest attempting invalid orbit deletion
+  writeFileSync(
+    join(root, "track.stems.json"),
+    JSON.stringify({ stems: [{ orbit: -1, file: "keep.wav" }, { orbit: "../keep", file: "keep.wav" }] }),
+  );
+  try {
+    const host = makeFakeHost({
+      renderStrudel: () => ({
+        ok: true,
+        error: null,
+        cps: 0.5,
+        seconds: 0.1,
+        start: 0,
+        cycles: 0.05,
+        events: 1,
+        orbits: [1],
+        maxPolyphony: null,
+        stolenVoices: 0,
+        skippedVoices: 0,
+        frames: 4800,
+        logs: [],
+      }),
+    });
+    await assert.rejects(() => renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, seconds: 99999, host }), /--seconds/);
+    await assert.rejects(() => renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, tail: 999, host }), /--tail/);
+    await assert.rejects(() => renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, bpm: 0, host }), /--bpm/);
+    await assert.rejects(() => renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, monoBelow: 30000, sampleRate: 48000, host }), /--mono-below/);
+
+    const ok = await renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, seconds: 0.1, host });
+    assert.equal(ok.ok, true);
+    assert.equal(existsSync(outsideFile), true, "tampered stale manifest must not delete unrelated file");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------- crafted WAV & DSP DoS bounds
+
+test("decodeWav, encodeWav, readWavHeader, and decodeAudioFile reject crafted sample rates, channel counts, and directories", () => {
+  const tinyRate = buildRawWav({ channels: 1, sampleRate: 4, bitDepth: 16, frames: 4 });
+  assert.throws(() => decodeWav(tinyRate), /unsupported sample rate 4 Hz/);
+
+  const hugeRate = buildRawWav({ channels: 1, sampleRate: 4_000_000, bitDepth: 16, frames: 4 });
+  assert.throws(() => decodeWav(hugeRate), /unsupported sample rate 4000000 Hz/);
+
+  const hugeChannels = buildRawWav({ channels: 65535, sampleRate: 48000, bitDepth: 16, frames: 0 });
+  assert.throws(() => decodeWav(hugeChannels), /unsupported channel count 65535/);
+
+  assert.throws(() => encodeWav(Array.from({ length: 65 }, () => new Float32Array(4)), 48000, 16), /too many channels/);
+  assert.throws(() => encodeWav([new Float32Array(4)], 1_000_000, 16), /bad sample rate/);
+
+  const dir = makeTempDir("omnisynth-sec-wav-");
+  try {
+    assert.equal(readWavHeader(dir), null);
+    assert.throws(() => decodeAudioFile(dir), /not a regular file/);
+
+    const badRatePath = join(dir, "tiny-rate.wav");
+    writeFileSync(badRatePath, tinyRate);
+    assert.throws(() => decodeAudioFile(badRatePath), /unsupported WAV sample rate/);
+
+    const badChPath = join(dir, "huge-ch.wav");
+    writeFileSync(badChPath, hugeChannels);
+    assert.throws(() => decodeAudioFile(badChPath), /unsupported WAV channel count/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("DSP functions stay bounded and do not hang or throw RangeError on degenerate sample rates or windows", () => {
+  const x = new Float32Array([0.1, -0.2, 0.3, -0.1, 0.05, -0.05, 0.2, -0.2]);
+  assert.equal(Number.isNaN(integratedLoudness([x], 4)), false);
+  assert.equal(integratedLoudness([x], 0), -Infinity);
+  const stats = loudnessStats([x], 4);
+  assert.equal(typeof stats.integratedLufs, "number");
+  const mb = multiband([Float32Array.from(x)], 4, { ratio: 2 });
+  assert.equal(mb.bandGains.stepSamples, 1);
+  const lim = limit([Float32Array.from(x)], 4, -1);
+  assert.equal(typeof lim, "number");
+  const grid = windowGrid(6000, { windowSec: 0.001 });
+  assert.ok(grid.seconds >= 0.05);
+  assert.ok(grid.windows.length <= 50_000);
+  assert.throws(() => butterworthQs(1_000_000_000), /order must be/);
+  assert.throws(() => butterworthQs(0), /order must be/);
+});
+
+// ---------------------------------------------------------------- mixchain, Tone song, listen, prototype-key guards
+
+test("mix-chain parsing and master DSP reject unbounded EQ order, band counts, exciter/compressor bounds, and orbit indices", () => {
+  assert.throws(() => directiveMix('// @mix {"master":{"eq":[{"type":"hpf","hz":100,"order":1000000000}]}}'), /order must be between 1 and 16/);
+  assert.throws(
+    () => parseMixConfig({ master: { eq: Array.from({ length: 33 }, () => ({ type: "peak", hz: 1000, db: 1 })) } }),
+    /exceeds maximum of 32/,
+  );
+  assert.throws(() => parseMixConfig({ master: { eq: [{ type: "peak", hz: 1000, db: 100 }] } }), /db must be between -48 and 48/);
+  assert.throws(() => parseMixConfig({ master: { eq: [{ type: "peak", hz: 1000, q: 0.001 }] } }), /q must be between 0\.05 and 100/);
+  assert.throws(() => parseMixConfig({ master: { exciter: { from: 200, to: 100 } } }), /to must be above from/);
+  assert.throws(() => parseMixConfig({ master: { exciter: { lo: 1200, hi: 200 } } }), /hi must be above lo/);
+  assert.throws(() => parseMixConfig({ master: { compress: { thresholdDb: -12, ratio: 500 } } }), /ratio in 1\.\.100/);
+  assert.throws(() => parseMixConfig({ master: { monoBelow: -50 } }), /monoBelow must be >= 0/);
+  assert.throws(() => parseMixConfig({ orbits: { "256": { gain: -1 } } }), /between 0 and 255/);
+  assert.throws(() => parseMixConfig({ orbits: { "01": { gain: -1 }, "1": { gain: -2 } } }), /duplicate orbit number/);
+  assert.throws(
+    () => parseMixConfig({ orbits: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [String(i), { gain: -1 }])) }),
+    /exceeds maximum of 64/,
+  );
+  assert.throws(() => eqFilters([{ type: "hpf", hz: 100, order: 1e9 }], 48000), /order must be/);
+  assert.throws(() => exciter([new Float32Array(256)], 48000, { from: 200, to: 100 }), /0 < from < to/);
+});
+
+test("songLength, withSongTempo, validateSong, and loadInput reject malformed/unbounded songs and unsafe customPatches", () => {
+  const baseSong: SongFile = {
+    version: 3,
+    timestamp: 0,
+    bpm: 120,
+    timeSignature: [4, 4],
+    key: "C",
+    scale: "minor",
+    tracks: [{ id: "t1", name: "Kick", instrument: "kick", volume: 0, pattern: { notes: [{ note: "C2" }], subdivision: "16n" } }],
+    sections: [],
+    arrangement: [],
+    customPatches: [],
+  };
+  assert.throws(() => songLength({ ...baseSong, bpm: 0 }), /bpm must be between 20 and 600/);
+  assert.throws(() => songLength({ ...baseSong, bpm: -120 }), /bpm must be between 20 and 600/);
+  assert.throws(() => songLength({ ...baseSong, bpm: 9999 }), /bpm must be between 20 and 600/);
+  assert.throws(
+    () => songLength({ ...baseSong, sections: [{ id: "a", name: "A", bars: 10000, trackPatterns: {} }], arrangement: ["a"] }),
+    /bars must be an integer between 1 and 1024/,
+  );
+  assert.throws(
+    () => songLength({ ...baseSong, sections: [{ id: "a", name: "A", bars: 1, trackPatterns: {} }], arrangement: Array.from({ length: 300 }, () => "a") }),
+    /arrangement exceeds maximum/,
+  );
+  assert.throws(() => withSongTempo(baseSong, 0), /bpm must be between 20 and 600/);
+  assert.throws(() => withSongTempo(baseSong, 1000), /bpm must be between 20 and 600/);
+
+  const evilPatch = validateSong(
+    { ...baseSong, customPatches: [{ id: "evil", type: "Player" as never, options: {} }] },
+    ["kick"],
+  );
+  assert.equal(evilPatch.ok, false);
+  assert.ok(evilPatch.errors.some((e) => /unsupported synth type "Player"/.test(e)));
+
+  const protoPatch = validateSong(
+    { ...baseSong, customPatches: [{ id: "__proto__", type: "Synth", options: {} }] },
+    ["kick"],
+  );
+  assert.equal(protoPatch.ok, false);
+  assert.ok(protoPatch.errors.some((e) => /invalid patch id/.test(e)));
+
+  const overrideBuiltin = validateSong(
+    { ...baseSong, customPatches: [{ id: "kick", type: "Synth", options: {} }] },
+    ["kick"],
+  );
+  assert.equal(overrideBuiltin.ok, false);
+  assert.ok(overrideBuiltin.errors.some((e) => /cannot override built-in instrument/.test(e)));
+
+  const dir = makeTempDir("omnisynth-sec-load-");
+  try {
+    assert.throws(() => loadInput(dir), /not a regular file/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("validateGeminiBase and readGeminiKey enforce transport and key-file safety", () => {
+  assert.equal(validateGeminiBase(undefined), "https://generativelanguage.googleapis.com");
+  assert.equal(validateGeminiBase("https://api.example.com/v1/"), "https://api.example.com/v1");
+  assert.equal(validateGeminiBase("http://127.0.0.1:18080/test/"), "http://127.0.0.1:18080/test");
+  assert.equal(validateGeminiBase("http://localhost:8080"), "http://localhost:8080");
+  assert.equal(validateGeminiBase("http://[::1]:8080"), "http://[::1]:8080");
+
+  assert.throws(() => validateGeminiBase("http://evil.example.com"), /must use https:\/\//);
+  assert.throws(() => validateGeminiBase("https://user:pass@generativelanguage.googleapis.com"), /embedded credentials/);
+  assert.throws(() => validateGeminiBase("https://generativelanguage.googleapis.com?foo=bar"), /query parameters or fragments/);
+  assert.throws(() => validateGeminiBase("https://generativelanguage.googleapis.com#frag"), /query parameters or fragments/);
+  assert.throws(() => validateGeminiBase("file:///etc/passwd"), /must use https:\/\//);
+
+  const dir = makeTempDir("omnisynth-sec-key-");
+  try {
+    assert.throws(() => readGeminiKey(dir), /not a regular file/);
+    const bigKey = join(dir, "big.key");
+    writeFileSync(bigKey, "x".repeat(5000));
+    assert.throws(() => readGeminiKey(bigKey), /exceeds maximum key file size/);
+    const validKey = join(dir, "ok.key");
+    const token = ["AIza", "FakeTest", "Key12345"].join("");
+    writeFileSync(validKey, `${token}\n`);
+    assert.equal(readGeminiKey(validKey), token);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI lookups reject Object.prototype property names cleanly", () => {
+  assert.throws(() => phoneProfile("toString"), /unknown phone profile "toString"/);
+  assert.throws(() => phoneProfile("__proto__"), /unknown phone profile "__proto__"/);
+  assert.throws(() => resolveBanks(["toString"]), /unknown sample bank "toString"/);
+  assert.throws(() => resolveBanks(["constructor"]), /unknown sample bank "constructor"/);
+
+  try {
+    execFileSync(process.execPath, [resolve("cli/omnisynth.mjs"), "constructor"], { encoding: "utf8", stdio: "pipe" });
+    assert.fail("expected non-zero exit for unknown command constructor");
+  } catch (err) {
+    const e = err as { status?: number; stderr?: string };
+    assert.equal(e.status, 2);
+    assert.match(e.stderr ?? "", /unknown command "constructor"/);
+  }
+});

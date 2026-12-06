@@ -27,14 +27,31 @@ export interface EqBand {
   order?: number;
 }
 
+export const MAX_EQ_BANDS = 32;
+export const MAX_BUTTERWORTH_ORDER = 16;
+
 export function eqFilters(bands: EqBand[], sampleRate: number): Biquad[] {
+  if (bands.length > MAX_EQ_BANDS) throw new Error(`EQ chain exceeds maximum of ${MAX_EQ_BANDS} bands`);
   const out: Biquad[] = [];
   for (const b of bands) {
-    if (!(b.hz > 0)) throw new Error(`EQ band needs hz > 0: ${JSON.stringify(b)}`);
-    if (b.type === "hpf" || b.type === "lpf") out.push(...butterworth(b.type === "hpf" ? "highpass" : "lowpass", b.hz, sampleRate, Math.max(2, Math.round((b.order ?? 2) / 2) * 2)));
-    else if (b.type === "notch") out.push(biquad("notch", b.hz, sampleRate, b.q ?? 4));
-    else if (b.type === "peak" || b.type === "lowshelf" || b.type === "highshelf") out.push(biquad(b.type, b.hz, sampleRate, b.q ?? (b.type === "peak" ? 1 : Math.SQRT1_2), b.db ?? 0));
-    else throw new Error(`unknown EQ type "${(b as EqBand).type}" (peak, lowshelf, highshelf, hpf, lpf, notch)`);
+    if (!Number.isFinite(b.hz) || !(b.hz > 0)) throw new Error(`EQ band needs hz > 0: ${JSON.stringify(b)}`);
+    if (b.type === "hpf" || b.type === "lpf") {
+      const rawOrder = b.order ?? 2;
+      if (!Number.isFinite(rawOrder) || rawOrder <= 0 || rawOrder > MAX_BUTTERWORTH_ORDER) {
+        throw new Error(`EQ ${b.type} order must be between 1 and ${MAX_BUTTERWORTH_ORDER} (got ${rawOrder})`);
+      }
+      out.push(...butterworth(b.type === "hpf" ? "highpass" : "lowpass", b.hz, sampleRate, Math.max(2, Math.min(MAX_BUTTERWORTH_ORDER, Math.round(rawOrder / 2) * 2))));
+    } else if (b.type === "notch") {
+      const q = b.q ?? 4;
+      if (!Number.isFinite(q) || q < 0.05 || q > 100) throw new Error(`EQ notch q must be between 0.05 and 100 (got ${q})`);
+      out.push(biquad("notch", b.hz, sampleRate, q));
+    } else if (b.type === "peak" || b.type === "lowshelf" || b.type === "highshelf") {
+      const q = b.q ?? (b.type === "peak" ? 1 : Math.SQRT1_2);
+      const db = b.db ?? 0;
+      if (!Number.isFinite(q) || q < 0.05 || q > 100) throw new Error(`EQ ${b.type} q must be between 0.05 and 100 (got ${q})`);
+      if (!Number.isFinite(db) || db < -48 || db > 48) throw new Error(`EQ ${b.type} db must be between -48 and 48 (got ${db})`);
+      out.push(biquad(b.type, b.hz, sampleRate, q, db));
+    } else throw new Error(`unknown EQ type "${(b as EqBand).type}" (peak, lowshelf, highshelf, hpf, lpf, notch)`);
   }
   return out;
 }
@@ -83,13 +100,17 @@ export interface ExciterOptions {
 export function exciter(channels: Float32Array[], sampleRate: number, o: ExciterOptions = {}): { addedDb: number; sourceDb: number; harmonics?: Float32Array } {
   const from = o.from ?? 40;
   const to = o.to ?? 150;
+  const lo = o.lo ?? 280;
+  const hi = o.hi ?? 1200;
+  if (!Number.isFinite(from) || !Number.isFinite(to) || from <= 0 || to <= from) throw new Error("exciter requires 0 < from < to");
+  if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo <= 0 || hi <= lo) throw new Error("exciter requires 0 < lo < hi");
   const drive = Math.max(0, Math.min(1, o.amount ?? 0.5));
   const mixLevel = Math.max(0, Math.min(2, o.mix ?? 0.5));
   const m = mono(channels);
   const band = filtered(m, [...butterworth("highpass", from, sampleRate, 2), ...butterworth("lowpass", to, sampleRate, 4)]);
   // Envelope: instant-attack peak follower whose release spans the lowest period. It must not
   // lag the attack: a late envelope pins u at ±1 and the polynomials emit a square-wave burst.
-  const smooth = peakFollower(band, sampleRate, Math.max(25, 2000 / from));
+  const smooth = peakFollower(band, sampleRate, Math.max(25, Math.min(2000, 2000 / from)));
   const w = [0, 0, 1, 0.35 + 0.65 * drive, 0.6 * drive, 0.4 * drive];
   const h = new Float32Array(m.length);
   let peakEnv = 0;
@@ -106,7 +127,7 @@ export function exciter(channels: Float32Array[], sampleRate: number, o: Exciter
     const t5 = 16 * u ** 5 - 20 * u ** 3 + 5 * u;
     h[i] = e * (w[2] * t2 + w[3] * t3 + w[4] * t4 + w[5] * t5);
   }
-  applyFilters(h, [...butterworth("highpass", o.lo ?? 280, sampleRate, 4), ...butterworth("lowpass", o.hi ?? 1200, sampleRate, 4)]);
+  applyFilters(h, [...butterworth("highpass", lo, sampleRate, 4), ...butterworth("lowpass", hi, sampleRate, 4)]);
   // The band filters delay the harmonics behind the bass attack; heard together, the late
   // copy reads as a doubled transient. Offline we can undo it: find the lag (0–40 ms) that best
   // lines the harmonics' envelope up with the dry signal's and shift them earlier by it.
@@ -277,7 +298,7 @@ export interface MultibandReport {
 export function multiband(channels: Float32Array[], sampleRate: number, o: { ratio?: number; deharshDb?: number; deharshDepth?: number; maxGrDb?: number } = {}): MultibandReport & { bandGains: BandGains } {
   const { bands } = split4(channels, sampleRate);
   const ratio = o.ratio ?? 1.6;
-  const step = Math.round(0.005 * sampleRate);
+  const step = Math.max(1, Math.round(0.005 * sampleRate));
   const red: number[] = [];
   const gains: Float32Array[] = [];
   for (const k of [0, 1, 3]) {

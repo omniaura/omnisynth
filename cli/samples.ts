@@ -50,7 +50,7 @@ export function resolveBanks(names: string[]): string[] {
   const out: string[] = [];
   for (const raw of names) {
     for (const name of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
-      const preset = BANK_PRESETS[name];
+      const preset = Object.hasOwn(BANK_PRESETS, name) ? BANK_PRESETS[name] : undefined;
       if (preset) out.push(...preset.sources);
       else if (/^(?:alias:)?(?:https?:\/\/|github:)/.test(name)) out.push(name);
       else throw new Error(`unknown sample bank "${name}". Presets: ${Object.keys(BANK_PRESETS).join(", ")}; or pass an https:// or github: URL`);

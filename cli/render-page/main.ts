@@ -278,7 +278,7 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
           continue;
         }
         const value = hap.value as Record<string, unknown>;
-        orbits.add(Number(value.orbit ?? 1));
+        orbits.add(orbitOf(hap));
         if (value.note !== undefined && typeof value.note !== "number") {
           try {
             core.noteToMidi(value.note);
@@ -367,7 +367,7 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
     totalEvents: eventsPerCycle.reduce((a, b) => a + b, 0),
     silentCycles,
     sounds,
-    orbits: [...orbits].sort((a, b) => a - b),
+    orbits: _arraySort.call([...orbits], (a, b) => a - b),
     meter: userMeter ?? null,
     warnings,
     logs: [...logs],
@@ -594,7 +594,21 @@ interface VoiceOptions {
   orbit?: number;
 }
 
-const orbitOf = (hap: Hap) => Number((hap.value as Record<string, unknown> | null)?.orbit ?? 1);
+const _Number = Number;
+const _isInteger = Number.isInteger;
+const _isFinite = Number.isFinite;
+const _arraySort = Array.prototype.sort;
+const MAX_PAGE_RENDER_SECONDS = 3600;
+const MAX_PAGE_TAIL_SECONDS = 120;
+const MAX_PAGE_HAPS = 200_000;
+const MAX_PAGE_ORBIT = 255;
+const MAX_PAGE_CPS = 1000;
+const MAX_PAGE_QUERY_CYCLES = 10_000;
+
+const orbitOf = (hap: Hap) => {
+  const n = _Number((hap.value as Record<string, unknown> | null)?.orbit ?? 1);
+  return _isInteger(n) && n >= 0 && n <= MAX_PAGE_ORBIT ? n : 1;
+};
 
 /**
  * Offline Strudel rendering, streamed. Voices are handed to superdough in onset
@@ -634,10 +648,13 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   for (const v of voices) {
     const value = v.hap.value as Record<string, unknown> | null;
     orbitNums.add(orbitOf(v.hap));
-    for (const d of [value?.duckorbit].flat()) if (d !== undefined && d !== null && Number.isFinite(Number(d))) orbitNums.add(Number(d));
+    for (const d of [value?.duckorbit].flat()) {
+      const dn = _Number(d);
+      if (d !== undefined && d !== null && _isInteger(dn) && dn >= 0 && dn <= MAX_PAGE_ORBIT) orbitNums.add(dn);
+    }
   }
   const controller = (webaudio as unknown as { getSuperdoughAudioController?: () => { getOrbit: (n: number, channels: number[]) => unknown } }).getSuperdoughAudioController?.();
-  for (const n of [...orbitNums].sort((a, b) => a - b)) controller?.getOrbit(n, [0, 1]);
+  for (const n of _arraySort.call([...orbitNums], (a, b) => a - b)) controller?.getOrbit(n, [0, 1]);
   const active: Array<{ end: number; handle: { node?: { gain?: AudioParam }; stop?: (t: number) => void } }> = [];
   let next = 0;
   let stolen = 0;
@@ -760,19 +777,43 @@ async function renderStrudel(opts: {
   let pattern = evaluated.pattern;
   if (opts.patternSeed != null && typeof pattern.seed === "function") pattern = pattern.seed(opts.patternSeed);
   const tempo = evaluated.cps;
+  if (!_isFinite(tempo) || tempo <= 0 || tempo > MAX_PAGE_CPS) return { ok: false, error: `invalid tempo: cps=${tempo}`, logs: [...logs] };
   const seconds = opts.seconds ?? (opts.cycles ?? 8) / tempo;
   const start = Math.max(0, opts.start ?? 0);
+  const tail = Math.max(0, opts.tail ?? 0);
+  if (!_isFinite(seconds) || seconds <= 0 || seconds > MAX_PAGE_RENDER_SECONDS) {
+    return { ok: false, error: `render duration must be between 0 and ${MAX_PAGE_RENDER_SECONDS} s (got ${seconds})`, logs: [...logs] };
+  }
+  if (!_isFinite(tail) || tail > MAX_PAGE_TAIL_SECONDS) {
+    return { ok: false, error: `render tail exceeds ${MAX_PAGE_TAIL_SECONDS} s (got ${tail})`, logs: [...logs] };
+  }
+  if (!_isFinite(start) || start > MAX_PAGE_RENDER_SECONDS) {
+    return { ok: false, error: `render start exceeds ${MAX_PAGE_RENDER_SECONDS} s (got ${start})`, logs: [...logs] };
+  }
+  const endCycle = (start + seconds) * tempo;
+  if (!_isFinite(endCycle) || endCycle > MAX_PAGE_QUERY_CYCLES) {
+    return { ok: false, error: `render spans ${endCycle} cycles, exceeding limit of ${MAX_PAGE_QUERY_CYCLES}`, logs: [...logs] };
+  }
   // Pre-roll so notes and effect tails that began before the range are heard in it.
   const preroll = Math.min(start, 4);
   const from = start - preroll;
-  const haps = onsetHaps(pattern, 0, (start + seconds) * tempo, tempo);
+  const haps = onsetHaps(pattern, 0, endCycle, tempo);
+  if (haps.length > MAX_PAGE_HAPS) {
+    return { ok: false, error: `pattern produced ${haps.length} events, exceeding limit of ${MAX_PAGE_HAPS}`, logs: [...logs] };
+  }
   const polyphony = opts.maxPolyphony ?? userPolyphony;
-  const r = await renderVoices(haps, { tempo, from, seconds: preroll + seconds, tail: opts.tail ?? 0, sampleRate: opts.sampleRate, seed: opts.seed, maxPolyphony: polyphony, orbit: opts.orbit });
+  const r = await renderVoices(haps, { tempo, from, seconds: preroll + seconds, tail, sampleRate: opts.sampleRate, seed: opts.seed, maxPolyphony: polyphony, orbit: opts.orbit });
   const skip = Math.round(preroll * opts.sampleRate);
   const channels = skip ? r.channels.map((c) => c.slice(skip)) : r.channels;
   results.set(opts.id, { channels, sampleRate: r.sampleRate });
   const inRange = haps.filter((h) => h.whole!.begin.valueOf() / tempo >= start);
-  const orbits = [...new Set(inRange.map(orbitOf))].sort((a, b) => a - b);
+  const orbitsSeen: number[] = [];
+  for (const h of inRange) {
+    const o = orbitOf(h);
+    if (!orbitsSeen.includes(o)) orbitsSeen.push(o);
+  }
+  _arraySort.call(orbitsSeen, (a, b) => a - b);
+  const orbits = orbitsSeen;
   return {
     ok: true,
     error: null,
@@ -793,6 +834,12 @@ async function renderStrudel(opts: {
 // --- Tone (real OmniSynth engine on an offline context) ---
 async function renderTone(opts: { id: string; song: SongFile; seconds: number; sampleRate: number; seed: number }) {
   logs.length = 0;
+  if (!_isFinite(opts.seconds) || opts.seconds <= 0 || opts.seconds > MAX_PAGE_RENDER_SECONDS + MAX_PAGE_TAIL_SECONDS) {
+    return { ok: false, error: `render duration must be between 0 and ${MAX_PAGE_RENDER_SECONDS + MAX_PAGE_TAIL_SECONDS} s`, logs: [] };
+  }
+  if (!_isInteger(opts.sampleRate) || opts.sampleRate < 8000 || opts.sampleRate > 192000) {
+    return { ok: false, error: `invalid sampleRate ${opts.sampleRate}`, logs: [] };
+  }
   window.__omnisynthReseed?.(opts.seed);
   // A native OfflineAudioContext (rather than Tone's wrapped one) so the render can be suspended deterministically.
   const raw = new OfflineAudioContext(2, Math.max(1, Math.ceil(opts.seconds * opts.sampleRate)), opts.sampleRate);
@@ -811,9 +858,9 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
     await engine.importSong(opts.song);
     await Promise.all(reverbReady);
     await engine.play();
-      const buffer = await renderDeterministically(raw, () => context.render());
-      const errors = engine.getState().tracks.length ? [] : ["song has no tracks"];
-      const channels = [buffer.getChannelData(0), buffer.getChannelData(1)];
+    const buffer = await renderDeterministically(raw, () => context.render());
+    const errors = engine.getState().tracks.length ? [] : ["song has no tracks"];
+    const channels = [buffer.getChannelData(0), buffer.getChannelData(1)];
     results.set(opts.id, { channels, sampleRate: opts.sampleRate });
     return { ok: errors.length === 0, error: errors[0] ?? null, frames: channels[0].length, totalBars: engine.totalBars, logs: [...logs] };
   } catch (error) {

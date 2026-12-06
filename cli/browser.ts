@@ -351,8 +351,13 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
   }
 }
 
-/** Pull a rendered result out of the page as Float32 channels (chunked base64). */
+const MAX_FETCH_FRAMES = Math.floor((1.5 * 1024 ** 3) / (2 * 4));
+
+/** Pull a rendered result out of the page as Float32 channels (chunked base64), validating untrusted page output. */
 export async function fetchChannels(page: RenderPage, id: string, frames: number): Promise<Float32Array[]> {
+  if (typeof frames !== "number" || !Number.isInteger(frames) || frames < 0 || frames > MAX_FETCH_FRAMES) {
+    throw new Error(`render page returned invalid frame count: ${String(frames)}`);
+  }
   const channels: Float32Array[] = [];
   const chunkFrames = 1 << 20;
   for (let c = 0; c < 2; c++) {
@@ -360,8 +365,14 @@ export async function fetchChannels(page: RenderPage, id: string, frames: number
     for (let start = 0; start < frames; start += chunkFrames) {
       const length = Math.min(chunkFrames, frames - start);
       const b64 = await page.evaluate(([i, ch, s, l]) => window.omnisynthRender.chunk(i as string, ch as number, s as number, l as number), [id, c, start, length] as const);
+      if (typeof b64 !== "string") throw new Error("render page returned non-string audio chunk");
+      const maxB64Len = Math.ceil((length * 4) / 3) * 4 + 4;
+      if (b64.length > maxB64Len) throw new Error(`render page audio chunk exceeds expected size (${b64.length} > ${maxB64Len})`);
       const bytes = new Uint8Array(Buffer.from(b64, "base64"));
-      out.set(new Float32Array(bytes.buffer, 0, bytes.byteLength / 4), start);
+      if (bytes.byteLength !== length * 4) {
+        throw new Error(`render page audio chunk byte length mismatch (got ${bytes.byteLength}, expected ${length * 4})`);
+      }
+      out.set(new Float32Array(bytes.buffer, bytes.byteOffset, length), start);
     }
     channels.push(out);
   }

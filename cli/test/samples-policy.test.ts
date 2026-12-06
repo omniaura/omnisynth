@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,15 +12,18 @@ import {
   cachedFetch,
   isInternalHost,
   isInternalIp,
+  readCache,
+  readNegative,
   renderUrlPolicy,
   resolveBanks,
   sourceHost,
+  sourceOrigin,
   urlPolicy,
   userHttpOrigins,
   userInternalOrigins,
   type CacheStats,
 } from "../samples.ts";
-import { renderPageCsp, sanitizedBrowserEnv, serve } from "../browser.ts";
+import { PAGE_OUT, renderPageCsp, sanitizedBrowserEnv, serve } from "../browser.ts";
 
 test("every preset source fetches from a trusted host", () => {
   for (const preset of Object.values(BANK_PRESETS)) {
@@ -244,7 +248,115 @@ test("sanitizedBrowserEnv strips secret env vars and renderPageCsp + serve enfor
       req.end();
     });
     assert.equal(status, 403);
+
+    // Non-GET/HEAD methods are rejected with 405.
+    const postStatus = await new Promise<number>((ok, fail) => {
+      const req = request({ hostname: "127.0.0.1", port, method: "POST", path: "/index.html" }, (res) => {
+        res.resume();
+        ok(res.statusCode ?? 0);
+      });
+      req.on("error", fail);
+      req.end();
+    });
+    assert.equal(postStatus, 405);
+
+    // Symlink inside PAGE_OUT pointing outside PAGE_OUT is refused with 404.
+    const secretDir = mkdtempSync(join(tmpdir(), "omnisynth-serve-escape-"));
+    const secretFile = join(secretDir, "secret.json");
+    writeFileSync(secretFile, '{"leaked":true}');
+    mkdirSync(PAGE_OUT, { recursive: true });
+    const symName = `sec-test-escape-${process.pid}-${Date.now()}.json`;
+    const symPath = join(PAGE_OUT, symName);
+    symlinkSync(secretFile, symPath);
+    try {
+      const escapeStatus = await new Promise<number>((ok, fail) => {
+        const req = request({ hostname: "127.0.0.1", port, path: `/${symName}` }, (res) => {
+          res.resume();
+          ok(res.statusCode ?? 0);
+        });
+        req.on("error", fail);
+        req.end();
+      });
+      assert.equal(escapeStatus, 404, "serve() must not follow symlinks escaping PAGE_OUT");
+    } finally {
+      rmSync(symPath, { force: true });
+      rmSync(secretDir, { recursive: true, force: true });
+    }
   } finally {
     server.close();
+  }
+});
+
+test("samples policies reject embedded credentials, symlinked cache entries, and symlink-clobber negative writes", async () => {
+  // 1. Embedded credentials are blocked in urlPolicy, renderUrlPolicy, sourceOrigin, resolveBanks, and cachedFetch.
+  assert.ok(urlPolicy([])("https://user:pass@raw.githubusercontent.com/a.json"));
+  assert.ok(urlPolicy(["https://samples.example.com/a.json"])("https://user:pass@samples.example.com/a.json"));
+  assert.ok(renderUrlPolicy([])("https://user:pass@cdn.example.org/a.json"));
+  assert.equal(sourceOrigin("https://user:pass@samples.example.com/a.json"), null);
+  assert.throws(() => resolveBanks(["https://user:pass@samples.example.com/a.json"]), /embedded credentials/);
+  await assert.rejects(
+    cachedFetch("https://user:pass@raw.githubusercontent.com/a.json", false, { hits: 0, misses: 0, failures: [], cacheWarnings: [] }),
+    (err: Error) => err instanceof PolicyError && /embedded credentials/.test(err.message) && !err.message.includes("user:pass"),
+  );
+
+  // 2. readCache and readNegative refuse symlinks (both file symlinks and host-dir symlinks) and oversized meta.
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-cache-sym-"));
+  const prevCache = process.env.OMNISYNTH_CACHE_DIR;
+  process.env.OMNISYNTH_CACHE_DIR = join(dir, "cache");
+  const server = createServer((_req, res) => {
+    res.statusCode = 404;
+    res.end("not found");
+  });
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const secretFile = join(dir, "secret.txt");
+    writeFileSync(secretFile, "TOP_SECRET_DATA");
+    const url = "https://example.com/kit.json";
+    const hash = createHash("sha256").update(url).digest("hex").slice(0, 32);
+    const hostDir = join(dir, "cache", "example.com");
+    mkdirSync(hostDir, { recursive: true });
+
+    // Symlinked cache body must be rejected.
+    writeFileSync(join(hostDir, `${hash}.json`), JSON.stringify({ status: 200, contentType: "text/plain" }));
+    symlinkSync(secretFile, join(hostDir, hash));
+    assert.equal(readCache(url), null, "readCache must refuse symlinked body files");
+
+    // Symlinked cache metadata must be rejected.
+    rmSync(join(hostDir, hash));
+    writeFileSync(join(hostDir, hash), "safe-body");
+    rmSync(join(hostDir, `${hash}.json`));
+    const fakeMeta = join(dir, "meta.json");
+    writeFileSync(fakeMeta, JSON.stringify({ status: 200, contentType: "text/plain" }));
+    symlinkSync(fakeMeta, join(hostDir, `${hash}.json`));
+    assert.equal(readCache(url), null, "readCache must refuse symlinked metadata files");
+
+    // Oversized metadata (>64 KiB) must be rejected.
+    rmSync(join(hostDir, `${hash}.json`));
+    writeFileSync(join(hostDir, `${hash}.json`), JSON.stringify({ status: 200, contentType: "x".repeat(70_000) }));
+    assert.equal(readCache(url), null, "readCache must reject oversized metadata files");
+
+    // Symlinked negative cache entry must be rejected on read AND replaced atomically on 404 write without clobbering target.
+    const missUrl = `http://127.0.0.1:${port}/missing.wav`;
+    const missHash = createHash("sha256").update(missUrl).digest("hex").slice(0, 32);
+    const localHostDir = join(dir, "cache", "127.0.0.1");
+    mkdirSync(localHostDir, { recursive: true });
+    const negPath = join(localHostDir, `${missHash}.missing.json`);
+    const victim = join(dir, "victim.txt");
+    writeFileSync(victim, "UNTOUCHED");
+    symlinkSync(victim, negPath);
+    assert.equal(readNegative(missUrl), null, "readNegative must refuse symlinked negative cache files");
+
+    const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    const res = await cachedFetch(missUrl, false, stats, { allowInternal: true });
+    assert.equal(res.status, 404);
+    assert.equal(readFileSync(victim, "utf8"), "UNTOUCHED", "404 negative cache write must not clobber symlink target");
+    assert.equal(lstatSync(negPath).isSymbolicLink(), false, "atomic negative cache write must replace symlink");
+    assert.equal(readNegative(missUrl)?.status, 404);
+  } finally {
+    server.close();
+    if (prevCache === undefined) delete process.env.OMNISYNTH_CACHE_DIR;
+    else process.env.OMNISYNTH_CACHE_DIR = prevCache;
+    rmSync(dir, { recursive: true, force: true });
   }
 });

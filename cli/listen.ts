@@ -11,7 +11,7 @@
  * in the x-goog-api-key header, and redacted from every error.
  */
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { round } from "./dsp.ts";
@@ -19,7 +19,7 @@ import { redact, resolveRouterCredential } from "./ditto.ts";
 import { sanitizedChildEnv } from "./env.ts";
 import { simulatePhone } from "./phone.ts";
 import { applyFilters, butterworth } from "./spectrum.ts";
-import { encodeWav } from "./wav.ts";
+import { MAX_WAV_SAMPLE_RATE, MIN_WAV_SAMPLE_RATE, encodeWav } from "./wav.ts";
 
 export const DEFAULT_LISTEN_MODEL = "gemini-4-neon";
 
@@ -81,6 +81,13 @@ function smallWav(channels: Float32Array[], sampleRate: number): Uint8Array {
 
 /** Encode PCM as mp3 (128 kb/s via ffmpeg) or, without ffmpeg, a small WAV. */
 export function encodeClip(channels: Float32Array[], sampleRate: number, maxSeconds?: number): { data: Uint8Array; format: "mp3" | "wav" } {
+  if (!channels.length) throw new Error("encodeClip: channels must not be empty");
+  if (!Number.isFinite(sampleRate) || sampleRate < MIN_WAV_SAMPLE_RATE || sampleRate > MAX_WAV_SAMPLE_RATE) {
+    throw new Error(`encodeClip: invalid sample rate ${sampleRate}`);
+  }
+  if (maxSeconds !== undefined && (!Number.isFinite(maxSeconds) || maxSeconds <= 0)) {
+    throw new Error("encodeClip: maxSeconds must be a positive number");
+  }
   const frames = maxSeconds ? Math.min(channels[0].length, Math.round(maxSeconds * sampleRate)) : channels[0].length;
   const cut = channels.map((c) => c.subarray(0, frames));
   if (!hasFfmpeg()) return { data: smallWav(cut, sampleRate), format: "wav" };
@@ -149,13 +156,38 @@ Plain prose and lists, no preamble. End with exactly one fenced JSON block:
 \`\`\``;
 }
 
+const UNSAFE_SCORE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 /** Pull the trailing JSON block (scores and issues) out of the model's reply. */
 export function parseCritique(text: string): { critique: string; scores?: Record<string, number | null>; issues?: ListenIssue[] } {
   const blocks = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)];
   for (const b of blocks.reverse()) {
     try {
-      const j = JSON.parse(b[1]) as { scores?: Record<string, number | null>; issues?: ListenIssue[] };
-      if (j && (j.scores || j.issues)) return { critique: text.replace(b[0], "").trim(), scores: j.scores, issues: Array.isArray(j.issues) ? j.issues : undefined };
+      const j = JSON.parse(b[1]) as { scores?: unknown; issues?: unknown };
+      if (!j || typeof j !== "object" || Array.isArray(j)) continue;
+      let scores: Record<string, number | null> | undefined;
+      if (j.scores && typeof j.scores === "object" && !Array.isArray(j.scores)) {
+        const clean: Record<string, number | null> = Object.create(null);
+        for (const [k, v] of Object.entries(j.scores as Record<string, unknown>)) {
+          if (UNSAFE_SCORE_KEYS.has(k)) continue;
+          if (v === null || (typeof v === "number" && Number.isFinite(v))) clean[k] = v;
+        }
+        if (Object.keys(clean).length > 0) scores = clean;
+      }
+      let issues: ListenIssue[] | undefined;
+      if (Array.isArray(j.issues)) {
+        issues = j.issues
+          .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object" && !Array.isArray(item) && typeof (item as { note?: unknown }).note === "string")
+          .map((item) => ({
+            ...(typeof item.start === "string" ? { start: item.start } : {}),
+            ...(typeof item.end === "string" ? { end: item.end } : {}),
+            ...(typeof item.category === "string" ? { category: item.category } : {}),
+            ...(Array.isArray(item.instruments) ? { instruments: item.instruments.filter((x): x is string => typeof x === "string") } : {}),
+            note: item.note as string,
+            ...(typeof item.fix === "string" ? { fix: item.fix } : {}),
+          }));
+      }
+      if (scores || issues) return { critique: text.replace(b[0], "").trim(), scores, issues };
     } catch {
       /* not this block */
     }
@@ -256,10 +288,33 @@ async function viaRouter(model: string, prompt: string, clips: Clip[], log: (m: 
 
 export function readGeminiKey(keyFile?: string): string | undefined {
   if (keyFile) {
-    const st = statSync(keyFile);
-    if (!st.isFile()) throw new Error(`--key-file ${keyFile} is not a regular file`);
-    if (st.size > MAX_KEY_FILE_BYTES) throw new Error(`--key-file ${keyFile} exceeds maximum key file size (${MAX_KEY_FILE_BYTES} bytes)`);
-    const k = readFileSync(keyFile, "utf8").trim();
+    let fd: number;
+    try {
+      fd = openSync(keyFile, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EISDIR") throw new Error(`--key-file ${keyFile} is not a regular file`);
+      throw err;
+    }
+    let raw: string;
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) throw new Error(`--key-file ${keyFile} is not a regular file`);
+      if (st.size > MAX_KEY_FILE_BYTES) throw new Error(`--key-file ${keyFile} exceeds maximum key file size (${MAX_KEY_FILE_BYTES} bytes)`);
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const buf = Buffer.allocUnsafe(MAX_KEY_FILE_BYTES + 1);
+      for (;;) {
+        const n = readSync(fd, buf, 0, buf.length, null);
+        if (n === 0) break;
+        total += n;
+        if (total > MAX_KEY_FILE_BYTES) throw new Error(`--key-file ${keyFile} exceeds maximum key file size (${MAX_KEY_FILE_BYTES} bytes)`);
+        chunks.push(Buffer.from(buf.subarray(0, n)));
+      }
+      raw = Buffer.concat(chunks, total).toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
+    const k = raw.trim();
     if (!k) throw new Error(`--key-file ${keyFile} is empty`);
     return k;
   }

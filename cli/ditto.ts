@@ -6,7 +6,7 @@
  */
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../shared/ditto-cli-login.ts";
@@ -61,19 +61,86 @@ function sameAccountFingerprint(storedFp: string | undefined, accountKey: string
   return storedFp === fp || storedFp === legacyFingerprint(accountKey);
 }
 
-function readEndpointCache(accountKey: string, fp: string): EndpointCacheFile {
+const MAX_ENDPOINT_CACHE_BYTES = 1024 * 1024;
+const UNSAFE_MODEL_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+]);
+
+function isSafeModelKey(key: unknown): key is string {
+  return typeof key === "string" && key.length > 0 && key.length <= 256 && !UNSAFE_MODEL_KEYS.has(key);
+}
+
+function emptyByModel(): Record<string, CachedEndpointKey> {
+  return Object.create(null) as Record<string, CachedEndpointKey>;
+}
+
+function readBoundedNoFollowUtf8(path: string, maxBytes: number): string | null {
   try {
-    const raw = JSON.parse(readFileSync(endpointCachePath(), "utf8")) as Partial<EndpointCacheFile & CachedEndpointKey>;
-    if (raw && typeof raw.byModel === "object" && raw.byModel !== null && sameAccountFingerprint(raw.accountFingerprint, accountKey, fp)) {
-      return { accountFingerprint: fp, byModel: { ...raw.byModel } };
+    if (lstatSync(path).isSymbolicLink()) return null;
+  } catch {
+    return null;
+  }
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  } catch {
+    return null;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(Math.min(65536, maxBytes + 1));
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) return null;
+      chunks.push(Buffer.from(buf.subarray(0, n)));
     }
-    if (raw?.endpointId && raw.key && raw.model && sameAccountFingerprint(raw.accountFingerprint, accountKey, fp)) {
-      return { accountFingerprint: fp, byModel: { [raw.model]: raw as CachedEndpointKey } };
+    return Buffer.concat(chunks, total).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function readEndpointCache(accountKey: string, fp: string): EndpointCacheFile {
+  const byModel = emptyByModel();
+  try {
+    const text = readBoundedNoFollowUtf8(endpointCachePath(), MAX_ENDPOINT_CACHE_BYTES);
+    if (!text) return { accountFingerprint: fp, byModel };
+    const raw = JSON.parse(text) as Partial<EndpointCacheFile & CachedEndpointKey>;
+    if (raw && typeof raw.byModel === "object" && raw.byModel !== null && !Array.isArray(raw.byModel) && sameAccountFingerprint(raw.accountFingerprint, accountKey, fp)) {
+      for (const [k, v] of Object.entries(raw.byModel)) {
+        if (isSafeModelKey(k) && v && typeof v === "object" && typeof v.endpointId === "string" && typeof v.key === "string") {
+          byModel[k] = v;
+        }
+      }
+      return { accountFingerprint: fp, byModel };
+    }
+    if (raw?.endpointId && raw.key && isSafeModelKey(raw.model) && sameAccountFingerprint(raw.accountFingerprint, accountKey, fp)) {
+      byModel[raw.model] = raw as CachedEndpointKey;
+      return { accountFingerprint: fp, byModel };
     }
   } catch {
     /* none cached */
   }
-  return { accountFingerprint: fp, byModel: {} };
+  return { accountFingerprint: fp, byModel };
 }
 
 const CACHE_LOCK_TIMEOUT_MS = 3000;
@@ -102,12 +169,13 @@ function isProcessAlive(pid: number): boolean {
 }
 
 function isStaleLockDir(lockDir: string, staleMs: number): boolean {
-  const st = statSync(lockDir);
+  const st = lstatSync(lockDir);
   const age = Date.now() - st.mtimeMs;
   if (age <= staleMs) return false;
+  if (!st.isDirectory()) return true;
   // Always check the owner PID; a live process may be suspended while holding the lock.
   try {
-    const owner = readFileSync(join(lockDir, "owner"), "utf8").trim();
+    const owner = readBoundedNoFollowUtf8(join(lockDir, "owner"), 1024)?.trim() ?? "";
     const pid = Number(owner.split(":")[0]);
     if (isProcessAlive(pid)) return false;
   } catch {
@@ -138,7 +206,7 @@ function tryCreateLockDir(dir: string, ownerToken: string): boolean {
 
 function releaseLockDir(dir: string, ownerToken: string): void {
   try {
-    if (readFileSync(join(dir, "owner"), "utf8").trim() === ownerToken) {
+    if (lstatSync(dir).isDirectory() && readBoundedNoFollowUtf8(join(dir, "owner"), 1024)?.trim() === ownerToken) {
       rmSync(dir, { recursive: true, force: true });
     }
   } catch {
@@ -268,7 +336,11 @@ async function management<T>(accountKey: string, path: string, body?: unknown, m
   const text = await readBoundedResponseText(res, 4 * 1024 * 1024);
   if (!res.ok) throw new Error(`${path}: HTTP ${res.status} ${redact(text.slice(0, 200), accountKey)}`);
   if (res.status === 204 || !text.trim()) return undefined as T;
-  return JSON.parse(text) as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error(`${path}: invalid JSON response (HTTP ${res.status}) ${redact(text.slice(0, 200), accountKey)}`);
+  }
 }
 
 /**
@@ -284,7 +356,7 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
   const list = await management<{ endpoints?: Rec[] }>(accountKey, "/api/v5/inference/endpoints");
   const endpoints = list.endpoints ?? [];
   const cache = readEndpointCache(accountKey, fp);
-  const cached = cache.byModel[model];
+  const cached = isSafeModelKey(model) && Object.hasOwn(cache.byModel, model) ? cache.byModel[model] : undefined;
   const ours = (e: Rec) => cached !== undefined && e.id === cached.endpointId && e.slug === cached.slug;
   // Privacy must be known: explicit flags must say passthrough with recording off. A list
   // response that omits them is trusted only for the endpoint this CLI provisioned itself
@@ -327,7 +399,7 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
     withEndpointCacheLock(endpointCachePath(), () => {
       // Re-read under lock so concurrent CLI runs for other models keep their cached entries.
       const latest = readEndpointCache(accountKey, fp);
-      latest.byModel[model] = entry;
+      if (isSafeModelKey(model)) latest.byModel[model] = entry;
       writeEndpointCache(latest);
     });
     cachedNewKey = true;
@@ -378,10 +450,14 @@ export function dropCachedEndpointKey(model?: string): void {
       if (!existsSync(path)) return;
       if (model) {
         try {
-          const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<EndpointCacheFile & CachedEndpointKey>;
-          if (raw && typeof raw.byModel === "object" && raw.byModel !== null && raw.accountFingerprint) {
-            delete raw.byModel[model];
-            writeEndpointCache({ accountFingerprint: raw.accountFingerprint, byModel: raw.byModel });
+          const text = readBoundedNoFollowUtf8(path, MAX_ENDPOINT_CACHE_BYTES);
+          const raw = text ? (JSON.parse(text) as Partial<EndpointCacheFile & CachedEndpointKey>) : null;
+          if (raw && typeof raw.byModel === "object" && raw.byModel !== null && !Array.isArray(raw.byModel) && raw.accountFingerprint) {
+            const nextByModel = emptyByModel();
+            for (const [k, v] of Object.entries(raw.byModel)) {
+              if (k !== model && isSafeModelKey(k) && v && typeof v === "object") nextByModel[k] = v;
+            }
+            writeEndpointCache({ accountFingerprint: raw.accountFingerprint, byModel: nextByModel });
             return;
           }
           if (raw && raw.model && raw.model !== model) return;
@@ -465,7 +541,7 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
       const accountKey = process.env.DITTO_API_KEY?.trim() || readHeydittoCliConfig()?.apiKey;
       if (accountKey) {
         const cache = readEndpointCache(accountKey, fingerprint(accountKey));
-        const rejected = cache.byModel[body.model];
+        const rejected = isSafeModelKey(body.model) && Object.hasOwn(cache.byModel, body.model) ? cache.byModel[body.model] : undefined;
         if (rejected?.key === cred.apiKey && rejected.endpointId && rejected.keyId) {
           await revokeEndpointKey(accountKey, rejected.endpointId, rejected.keyId, log);
         }
@@ -478,7 +554,12 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
       }
     }
     if (!res.ok) throw new Error(`Ditto Router HTTP ${res.status}: ${redact(text.slice(0, 500), cred.apiKey)}`);
-    const json = JSON.parse(text) as { choices?: Array<{ message: ChatMessage; finish_reason: string }>; usage?: ChatResult["usage"]; model?: string };
+    let json: { choices?: Array<{ message: ChatMessage; finish_reason: string }>; usage?: ChatResult["usage"]; model?: string };
+    try {
+      json = JSON.parse(text) as typeof json;
+    } catch {
+      throw new Error(`Ditto Router returned invalid JSON (HTTP ${res.status}): ${redact(text.slice(0, 300), cred.apiKey)}`);
+    }
     const choice = json.choices?.[0];
     if (!choice) throw new Error(`Ditto Router returned no choices: ${redact(text.slice(0, 300), cred.apiKey)}`);
     return { message: choice.message, finishReason: choice.finish_reason, usage: json.usage, model: json.model };

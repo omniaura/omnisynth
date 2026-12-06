@@ -7,7 +7,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { LookupAddress } from "node:dns";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
@@ -52,8 +52,16 @@ export function resolveBanks(names: string[]): string[] {
     for (const name of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
       const preset = Object.hasOwn(BANK_PRESETS, name) ? BANK_PRESETS[name] : undefined;
       if (preset) out.push(...preset.sources);
-      else if (/^(?:alias:)?(?:https?:\/\/|github:)/.test(name)) out.push(name);
-      else throw new Error(`unknown sample bank "${name}". Presets: ${Object.keys(BANK_PRESETS).join(", ")}; or pass an https:// or github: URL`);
+      else if (/^(?:alias:)?(?:https?:\/\/|github:)/.test(name)) {
+        const rawUrl = name.replace(/^alias:/, "");
+        if (/^https?:\/\//.test(rawUrl)) {
+          const parsed = URL.parse(rawUrl);
+          if (!parsed || parsed.username || parsed.password) {
+            throw new Error(`invalid sample bank URL "${name.replace(/\/\/[^/@]+@/, "//[redacted]@")}": embedded credentials are not allowed`);
+          }
+        }
+        out.push(name);
+      } else throw new Error(`unknown sample bank "${name}". Presets: ${Object.keys(BANK_PRESETS).join(", ")}; or pass an https:// or github: URL`);
     }
   }
   return [...new Set(out)];
@@ -72,6 +80,7 @@ interface CacheEntry {
 function keyFor(url: string): { dir: string; file: string; meta: string } {
   const u = new URL(url);
   if (u.protocol !== "http:" && u.protocol !== "https:") throw new PolicyError(`unsupported asset protocol: ${u.protocol}`);
+  if (u.username || u.password) throw new PolicyError(`embedded credentials are not allowed in asset URL: ${u.origin}${u.pathname}`);
   const hash = createHash("sha256").update(url).digest("hex").slice(0, 32);
   const root = resolve(cacheDir());
   const hostSegment = u.hostname.toLowerCase().replace(/[^a-z0-9.-]/g, "_").replace(/\.{2,}/g, "_").replace(/^\.+|\.+$/g, "") || "_";
@@ -80,12 +89,66 @@ function keyFor(url: string): { dir: string; file: string; meta: string } {
   return { dir, file: join(dir, hash), meta: join(dir, `${hash}.json`) };
 }
 
-export function readCache(url: string): CacheEntry | null {
-  const { file, meta } = keyFor(url);
-  if (!existsSync(file) || !existsSync(meta)) return null;
+/** Maximum size of a cache metadata or negative-cache JSON sidecar (64 KiB). */
+const MAX_CACHE_META_BYTES = 64 * 1024;
+
+function isSafeCacheDir(dir: string): boolean {
   try {
-    const m = JSON.parse(readFileSync(meta, "utf8")) as { status: number; contentType: string };
-    return { status: m.status, contentType: m.contentType, body: readFileSync(file) };
+    if (!lstatSync(dir).isDirectory()) return false;
+    const realRoot = realpathSync(resolve(cacheDir()));
+    const realDir = realpathSync(dir);
+    return realDir.startsWith(realRoot + sep);
+  } catch {
+    return false;
+  }
+}
+
+function readRegularNoFollow(file: string, maxBytes: number): Buffer | null {
+  try {
+    if (lstatSync(file).isSymbolicLink()) return null;
+  } catch {
+    return null;
+  }
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  } catch {
+    return null;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(Math.min(65536, maxBytes + 1));
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) return null;
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total);
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function readCache(url: string): CacheEntry | null {
+  const { dir, file, meta } = keyFor(url);
+  if (!isSafeCacheDir(dir)) return null;
+  try {
+    const metaBuf = readRegularNoFollow(meta, MAX_CACHE_META_BYTES);
+    if (!metaBuf) return null;
+    const m = JSON.parse(metaBuf.toString("utf8")) as { status?: unknown; contentType?: unknown };
+    if (!m || typeof m !== "object" || typeof m.status !== "number" || !Number.isInteger(m.status) || m.status < 100 || m.status > 599 || typeof m.contentType !== "string") {
+      return null;
+    }
+    const body = readRegularNoFollow(file, MAX_ASSET_BYTES);
+    if (!body) return null;
+    return { status: m.status, contentType: m.contentType, body };
   } catch {
     return null;
   }
@@ -93,18 +156,34 @@ export function readCache(url: string): CacheEntry | null {
 
 function writeCache(url: string, entry: CacheEntry): void {
   const { dir, file, meta } = keyFor(url);
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!isSafeCacheDir(dir)) throw new PolicyError("refusing to write sample cache outside cache directory");
   const suffix = `${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   const tmp = `${file}.${suffix}`;
   const metaTmp = `${meta}.${suffix}`;
   try {
-    writeFileSync(tmp, entry.body);
+    writeFileSync(tmp, entry.body, { flag: "wx", mode: 0o600 });
     renameSync(tmp, file);
-    writeFileSync(metaTmp, JSON.stringify({ url, status: entry.status, contentType: entry.contentType, fetchedAt: new Date().toISOString(), bytes: entry.body.length }));
+    writeFileSync(metaTmp, JSON.stringify({ url, status: entry.status, contentType: entry.contentType, fetchedAt: new Date().toISOString(), bytes: entry.body.length }), { flag: "wx", mode: 0o600 });
     renameSync(metaTmp, meta);
   } catch (error) {
     rmSync(tmp, { force: true });
     rmSync(metaTmp, { force: true });
+    throw error;
+  }
+}
+
+function writeNegative(url: string, status: number): void {
+  const { dir } = keyFor(url);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!isSafeCacheDir(dir)) throw new PolicyError("refusing to write sample negative cache outside cache directory");
+  const target = negativePath(url);
+  const tmp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify({ url, status, at: new Date().toISOString() }), { flag: "wx", mode: 0o600 });
+    renameSync(tmp, target);
+  } catch (error) {
+    rmSync(tmp, { force: true });
     throw error;
   }
 }
@@ -151,8 +230,13 @@ function negativePath(url: string): string {
 
 export function readNegative(url: string): { status: number; at: string } | null {
   try {
-    const n = JSON.parse(readFileSync(negativePath(url), "utf8")) as { status: number; at: string };
-    return Date.now() - Date.parse(n.at) < NEGATIVE_TTL_MS ? n : null;
+    const { dir } = keyFor(url);
+    if (!isSafeCacheDir(dir)) return null;
+    const raw = readRegularNoFollow(negativePath(url), MAX_CACHE_META_BYTES);
+    if (!raw) return null;
+    const n = JSON.parse(raw.toString("utf8")) as { status?: unknown; at?: unknown };
+    if (!n || typeof n !== "object" || typeof n.status !== "number" || typeof n.at !== "string") return null;
+    return Date.now() - Date.parse(n.at) < NEGATIVE_TTL_MS ? { status: n.status, at: n.at } : null;
   } catch {
     return null;
   }
@@ -174,6 +258,9 @@ function fetchPinnedAsset(url: string, opts: CachedFetchOptions): Promise<HttpFe
   const u = URL.parse(url);
   if (!u || (u.protocol !== "http:" && u.protocol !== "https:")) {
     return Promise.reject(new PolicyError(`unsupported asset URL: ${url}`));
+  }
+  if (u.username || u.password) {
+    return Promise.reject(new PolicyError(`embedded credentials are not allowed in asset URL: ${u.origin}${u.pathname}`));
   }
   const allowInternal = Boolean(opts.allowInternal);
   const bareHost = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
@@ -333,9 +420,7 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
         stats.failures.push(`${url} (HTTP ${res.status})`);
         if (res.status === 404 || res.status === 410) {
           try {
-            const { dir } = keyFor(url);
-            mkdirSync(dir, { recursive: true });
-            writeFileSync(negativePath(url), JSON.stringify({ url, status: res.status, at: new Date().toISOString() }));
+            writeNegative(url, res.status);
           } catch {
             /* best effort */
           }
@@ -374,7 +459,7 @@ export function sourceOrigin(source: string): string | null {
   const raw = source.replace(/^alias:/, "");
   if (raw.startsWith("github:")) return "https://raw.githubusercontent.com";
   const u = URL.parse(raw);
-  if (!u || (u.protocol !== "http:" && u.protocol !== "https:")) return null;
+  if (!u || (u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password) return null;
   return u.origin.toLowerCase();
 }
 
@@ -499,6 +584,7 @@ export function urlPolicy(userSources: string[] = []): (url: string) => string |
   return (url) => {
     const u = URL.parse(url);
     if (!u || (u.protocol !== "http:" && u.protocol !== "https:")) return "not an http(s) URL";
+    if (u.username || u.password) return "asset URLs must not contain embedded credentials";
     if (userOrigins.has(u.origin.toLowerCase())) return null;
     if (u.protocol !== "https:") return "only https asset URLs are allowed for generated code";
     const host = u.hostname.toLowerCase().replace(/\.+$/, "");
@@ -518,6 +604,7 @@ export function renderUrlPolicy(userSources: string[] = []): (url: string) => st
   return (url) => {
     const u = URL.parse(url);
     if (!u || (u.protocol !== "http:" && u.protocol !== "https:")) return "not an http(s) URL";
+    if (u.username || u.password) return "asset URLs must not contain embedded credentials";
     if (userOrigins.has(u.origin.toLowerCase())) return null;
     if (u.protocol !== "https:") return "only https asset URLs are allowed (pass --samples to allow an http origin)";
     const host = u.hostname.toLowerCase().replace(/\.+$/, "");

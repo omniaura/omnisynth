@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 export function renderHomebrew(kind, { version, sha256, url }) {
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(version ?? "")) throw new Error(`invalid version: ${version}`);
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(version ?? "")) throw new Error(`invalid version: ${version}`);
   if (!/^[0-9a-f]{64}$/.test(sha256 ?? "")) throw new Error("sha256 must be 64 lowercase hex characters");
   const file = kind === "formula" ? "omnisynth.rb" : kind === "cask" ? "omnisynth-app.rb" : null;
   if (!file) throw new Error(`kind must be formula or cask, not ${kind}`);

@@ -39,6 +39,9 @@ function consent(args: BridgeGenerateArgs, via: "bridge" | "deep link"): boolean
 }
 
 async function generate(args: BridgeGenerateArgs, via: "bridge" | "deep link"): Promise<{ summary: string; state: Record<string, unknown> }> {
+  if (!args || typeof args !== "object" || typeof args.prompt !== "string") {
+    throw new Error("A string prompt is required.");
+  }
   await engine.init();
   if (store.running() !== "idle") throw new Error("OmniSynth is already generating; try again when the current run finishes.");
   if (!args.prompt.trim() && !(args.attachments?.length) && !(args.attachmentPaths?.length)) {
@@ -58,6 +61,8 @@ async function generate(args: BridgeGenerateArgs, via: "bridge" | "deep link"): 
       throw new Error(`Attachment grant could not be read: got ${grantedAttachments.length} of ${expectedAttachmentCount} consented files.`);
     }
   }
+  // Re-check after consent/attachment awaits so an in-progress UI run is never cleared.
+  if (store.running() !== "idle") throw new Error("OmniSynth is already generating; try again when the current run finishes.");
   const attachments = [...grantedAttachments, ...(args.attachments ?? [])];
   if (args.mode === "new") {
     engine.clear();
@@ -88,6 +93,9 @@ export function installBridgeHandlers(): () => void {
         return compactState(engine.getState());
       case "tool": {
         if (privateHistoryTool(call.name ?? "")) throw new Error("Conversation history is private to the local Producer chat.");
+        if (call.args !== undefined && call.args !== null && (typeof call.args !== "object" || Array.isArray(call.args))) {
+          throw new Error("tool arguments must be a JSON object");
+        }
         const run = async () => {
           // The Producer is editing the same engine; an external edit mid-run would race it.
           if (store.running() !== "idle") throw new Error("OmniSynth is generating; tool calls are accepted when the current run finishes.");
@@ -104,14 +112,14 @@ export function installBridgeHandlers(): () => void {
       }
       case "generate": {
         const args = call.args;
-        if (args === null || typeof args !== "object" || !("prompt" in args) || typeof args.prompt !== "string") {
+        if (args === null || typeof args !== "object" || Array.isArray(args) || !("prompt" in args) || typeof args.prompt !== "string") {
           throw new Error("generate requires a string prompt");
         }
         if ("attachments" in args && args.attachments !== undefined && !Array.isArray(args.attachments)) {
           throw new Error("generate attachments must be an array");
         }
-        // Wait for in-flight bridge edits so a job never starts mid-edit; edits arriving during the run are rejected above.
-        return bridgeQueue.then(() => generate(args as BridgeGenerateArgs, "bridge"));
+        // Serialize external generates on the bridge queue so concurrent bridge/deep-link jobs never race consent or engine.clear().
+        return serialize(() => generate(args as BridgeGenerateArgs, "bridge"));
       }
       default:
         throw new Error(`unknown bridge call ${(call as { kind: string }).kind}`);
@@ -119,8 +127,8 @@ export function installBridgeHandlers(): () => void {
   });
   const offGenerate = b.bridge.onGenerateRequest((args) => {
     store.setComposerOpen(true);
-    // Like a bridge generate: wait for in-flight bridge edits before starting.
-    void bridgeQueue.then(() => generate(args, "deep link")).catch((err) => store.showToast((err as Error).message));
+    // Serialize with bridge edits and other external generate requests.
+    void serialize(() => generate(args, "deep link")).catch((err) => store.showToast((err as Error).message));
   });
   return () => {
     offCall();

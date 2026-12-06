@@ -39,10 +39,37 @@ async function importProject(file: ProjectFile): Promise<void> {
 const INDEX_KEY = "omnisynth.songs";
 const SONG_KEY_PREFIX = "omnisynth.song.";
 const MAX_SONG_SLUG_CHARS = 200;
+const MAX_SONG_NAME_CHARS = 200;
+const MAX_SAVED_SONGS = 500;
+const MAX_COLLISION_SUFFIX = 1000;
 
 export function songKeyBase(name: string): string {
   const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, MAX_SONG_SLUG_CHARS) || "untitled";
   return `${SONG_KEY_PREFIX}${slug}`;
+}
+
+export function sanitizeSongIndex(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    // Keep all valid persisted keys readable; saveSong enforces the limit for new entries.
+    if (isValidSongKey(item) && !seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+export function sanitizeSongFileName(name: string): string {
+  const cleaned = String(name || "song")
+    .replace(/[\x00-\x1f\x7f\\/:*?"<>|]+/g, "-")
+    .replace(/\.\.+/g, ".")
+    .replace(/^[.\-\s]+/, "")
+    .trim()
+    .slice(0, 120);
+  return `${cleaned || "song"}.omnisynth.json`;
 }
 
 export interface SavedSong {
@@ -55,30 +82,44 @@ export interface SavedSong {
 
 function index(): string[] {
   try {
-    return JSON.parse(localStorage.getItem(INDEX_KEY) ?? "[]") as string[];
+    return sanitizeSongIndex(JSON.parse(localStorage.getItem(INDEX_KEY) ?? "[]"));
   } catch {
     return [];
   }
 }
 
 export function saveSong(name: string): string {
-  const baseKey = songKeyBase(name);
-  const file = exportProject(name);
+  const cleanName = typeof name === "string" ? name.trim().slice(0, MAX_SONG_NAME_CHARS) : "";
+  if (!cleanName) throw new Error("song name required");
+  const baseKey = songKeyBase(cleanName);
+  const file = exportProject(cleanName);
   let key = baseKey;
-  for (let suffix = 1; ; suffix++) {
+  let foundSlot = false;
+  for (let suffix = 1; suffix <= MAX_COLLISION_SUFFIX; suffix++) {
     const existing = localStorage.getItem(key);
-    if (existing === null) break;
+    if (existing === null) {
+      foundSlot = true;
+      break;
+    }
     try {
-      if ((JSON.parse(existing) as SongFile).name === name) break;
+      const parsed = JSON.parse(existing) as Partial<SongFile> | null;
+      if (parsed && typeof parsed === "object" && parsed.name === cleanName) {
+        foundSlot = true;
+        break;
+      }
     } catch {
       // Keep malformed entries rather than replacing them.
     }
     key = `${baseKey}-${suffix}`;
   }
-  localStorage.setItem(key, JSON.stringify(file));
+  if (!foundSlot) throw new Error("too many saved songs with the same slug");
   const keys = index();
+  if (!keys.includes(key) && keys.length >= MAX_SAVED_SONGS) {
+    throw new Error(`song library limit reached (${MAX_SAVED_SONGS} songs)`);
+  }
+  localStorage.setItem(key, JSON.stringify(file));
   if (!keys.includes(key)) localStorage.setItem(INDEX_KEY, JSON.stringify([...keys, key]));
-  store.setSongName(name);
+  store.setSongName(cleanName);
   return key;
 }
 
@@ -86,8 +127,15 @@ export function listSongs(): SavedSong[] {
   return index()
     .map((key) => {
       try {
-        const data = JSON.parse(localStorage.getItem(key) ?? "") as SongFile;
-        return { key, name: data.name ?? key, bpm: data.bpm, tracks: data.tracks?.length ?? 0, timestamp: data.timestamp };
+        const data = JSON.parse(localStorage.getItem(key) ?? "") as Partial<SongFile> | null;
+        if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+        return {
+          key,
+          name: typeof data.name === "string" && data.name.trim() ? data.name.slice(0, MAX_SONG_NAME_CHARS) : key,
+          bpm: typeof data.bpm === "number" && Number.isFinite(data.bpm) ? data.bpm : 120,
+          tracks: Array.isArray(data.tracks) ? data.tracks.length : 0,
+          timestamp: typeof data.timestamp === "number" && Number.isFinite(data.timestamp) ? data.timestamp : 0,
+        };
       } catch {
         return null;
       }
@@ -103,7 +151,7 @@ export async function loadSong(key: string): Promise<string> {
   const file = JSON.parse(raw) as ProjectFile;
   await importProject(file);
   if (typeof file.visuals === "string") store.setVisuals(file.visuals);
-  const name = typeof file.name === "string" && file.name.trim() ? file.name : "Untitled";
+  const name = typeof file.name === "string" && file.name.trim() ? file.name.trim().slice(0, MAX_SONG_NAME_CHARS) : "Untitled";
   store.setSongName(name);
   return `Loaded "${name}" (${Array.isArray(file.tracks) ? file.tracks.length : 0} tracks, ${file.bpm ?? "?"} BPM).`;
 }
@@ -111,13 +159,20 @@ export async function loadSong(key: string): Promise<string> {
 export function deleteSong(key: string): void {
   if (!isValidSongKey(key)) return;
   localStorage.removeItem(key);
-  localStorage.setItem(INDEX_KEY, JSON.stringify(index().filter((k) => k !== key)));
+  try {
+    const raw = JSON.parse(localStorage.getItem(INDEX_KEY) ?? "[]");
+    if (Array.isArray(raw)) {
+      localStorage.setItem(INDEX_KEY, JSON.stringify(sanitizeSongIndex(raw).filter((k) => k !== key)));
+    }
+  } catch {
+    // Leave a malformed index untouched.
+  }
 }
 
 export async function exportSongFile(): Promise<void> {
   const file = exportProject(store.songName());
   const json = JSON.stringify(file, null, 2);
-  const fileName = `${(store.songName() || "song").replace(/[\\/:]/g, "-")}.omnisynth.json`;
+  const fileName = sanitizeSongFileName(store.songName());
   const b = bridge();
   if (b) {
     const path = await b.files.saveJson(fileName, json);
@@ -145,7 +200,7 @@ export async function importSongFile(): Promise<void> {
     const file = JSON.parse(json) as ProjectFile;
     await importProject(file);
     if (typeof file.visuals === "string") store.setVisuals(file.visuals);
-    const name = typeof file.name === "string" && file.name.trim() ? file.name : "Imported";
+    const name = typeof file.name === "string" && file.name.trim() ? file.name.trim().slice(0, MAX_SONG_NAME_CHARS) : "Imported";
     store.setSongName(name);
     store.showToast(`Imported "${name}"`);
   } catch (err) {

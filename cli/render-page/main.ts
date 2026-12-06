@@ -51,6 +51,38 @@ interface Rendered {
   sampleRate: number;
 }
 
+const _Number = Number;
+const _isInteger = Number.isInteger;
+const _isFinite = Number.isFinite;
+const _arraySort = Array.prototype.sort;
+const _ObjectHasOwn = Object.hasOwn;
+const _ObjectFreeze = Object.freeze;
+const _ObjectDefineProperty = Object.defineProperty;
+const _reseed = window.__omnisynthReseed;
+
+const MAX_PAGE_RENDER_SECONDS = 3600;
+const MAX_PAGE_TAIL_SECONDS = 120;
+const MAX_PAGE_HAPS = 200_000;
+const MAX_PAGE_ORBIT = 255;
+const MAX_PAGE_CPS = 1000;
+const MAX_PAGE_QUERY_CYCLES = 10_000;
+const MAX_PAGE_STEREO_FRAMES = Math.floor((1.5 * 1024 ** 3) / (2 * 4));
+const MAX_PAGE_RECORDED_LAYERS = 256;
+const MAX_PAGE_PENDING_LOADS = 64;
+const MAX_PAGE_ALL_TRANSFORMS = 64;
+const MAX_PAGE_P_PATTERNS = 512;
+const MAX_PAGE_CHECK_HAPS = 200_000;
+const MAX_PAGE_CHECK_CHORDS = 256;
+const MAX_PAGE_SOUNDS = 1024;
+const MAX_PAGE_CHUNK_FRAMES = 1 << 20;
+const MAX_PAGE_STORED_RESULTS = 8;
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const METER_UNITS = new Set([1, 2, 4, 8, 16, 32]);
+
+function lookupKnown<T>(map: Record<string, T> | null | undefined, name: string): T | undefined {
+  return map && _ObjectHasOwn(map, name) ? map[name] : undefined;
+}
+
 const results = new Map<string, Rendered>();
 const logs: string[] = [];
 const pushLog = (message: string) => {
@@ -77,21 +109,21 @@ let userMeter: [number, number] | undefined;
 let recordedLayers: Array<{ group: number; index: number; of: number; kind: string; pattern: StrudelPattern }> = [];
 let recordedGroups = 0;
 let recording = false;
-let pPatterns: Record<string, StrudelPattern> = {};
+const pPatterns = new Map<string, StrudelPattern>();
 let anonymousIndex = 0;
 let allTransforms: Array<(p: StrudelPattern) => StrudelPattern> = [];
 let eachTransform: ((p: StrudelPattern) => StrudelPattern) | undefined;
 const pendingLoads: Array<Promise<unknown>> = [];
 const unpure = (value: unknown): number => {
   const v = value as { _Pattern?: boolean; __pure?: number } | number;
-  return typeof v === "object" && v?._Pattern ? Number(v.__pure) : Number(v);
+  return typeof v === "object" && v?._Pattern ? _Number(v.__pure) : _Number(v);
 };
 const track = <T>(promise: Promise<T>): Promise<T> => {
   pendingLoads.push(promise);
   return promise;
 };
 const resetScope = () => {
-  pPatterns = {};
+  pPatterns.clear();
   anonymousIndex = 0;
   allTransforms = [];
   eachTransform = undefined;
@@ -117,6 +149,7 @@ function init(): Promise<void> {
         return core.silence;
       },
       all: (transform: (p: StrudelPattern) => StrudelPattern) => {
+        if (allTransforms.length >= MAX_PAGE_ALL_TRANSFORMS) throw new Error(`too many all() transforms (limit ${MAX_PAGE_ALL_TRANSFORMS})`);
         allTransforms.push(transform);
         return core.silence;
       },
@@ -126,41 +159,58 @@ function init(): Promise<void> {
       },
       setMeter: (beats: unknown, unit?: unknown) => {
         const m = typeof beats === "string" ? /^\s*(\d+)\s*\/\s*(\d+)\s*$/.exec(beats) : null;
-        const b = m ? Number(m[1]) : Math.floor(unpure(beats));
-        const u = m ? Number(m[2]) : Math.floor(unpure(unit ?? 4));
-        if (b > 0 && u > 0) userMeter = [b, u];
+        const b = m ? _Number(m[1]) : Math.floor(unpure(beats));
+        const u = m ? _Number(m[2]) : Math.floor(unpure(unit ?? 4));
+        if (_isInteger(b) && b >= 1 && b <= 32 && METER_UNITS.has(u)) userMeter = [b, u];
         return core.silence;
       },
       stack: (...layers: StrudelPattern[]) => {
-        if (recording) {
+        if (recording && recordedLayers.length < MAX_PAGE_RECORDED_LAYERS) {
           const group = ++recordedGroups;
-          layers.forEach((pattern, i) => core.isPattern(pattern) && recordedLayers.push({ group, index: i + 1, of: layers.length, kind: "stack", pattern }));
+          layers.forEach((pattern, i) => {
+            if (recordedLayers.length < MAX_PAGE_RECORDED_LAYERS && core.isPattern(pattern)) {
+              recordedLayers.push({ group, index: i + 1, of: layers.length, kind: "stack", pattern });
+            }
+          });
         }
         return core.stack(...layers);
       },
       arrange: (...sections: Array<[number, StrudelPattern]>) => {
-        if (recording) {
+        if (recording && recordedLayers.length < MAX_PAGE_RECORDED_LAYERS) {
           const group = ++recordedGroups;
-          sections.forEach((section, i) => Array.isArray(section) && core.isPattern(section[1]) && recordedLayers.push({ group, index: i + 1, of: sections.length, kind: "arrange section", pattern: section[1] }));
+          sections.forEach((section, i) => {
+            if (recordedLayers.length < MAX_PAGE_RECORDED_LAYERS && Array.isArray(section) && core.isPattern(section[1])) {
+              recordedLayers.push({ group, index: i + 1, of: sections.length, kind: "arrange section", pattern: section[1] });
+            }
+          });
         }
         return core.arrange(...sections);
       },
       setMaxPolyphony: (n: unknown) => {
         const v = Math.floor(unpure(n));
-        userPolyphony = Number.isFinite(v) && v > 0 ? v : undefined;
+        userPolyphony = _isFinite(v) && v > 0 ? v : undefined;
         return core.silence;
       },
-      samples: (...args: unknown[]) => track(webaudio.samples(...args)),
-      aliasBank: (...args: unknown[]) => track(webaudio.aliasBank(...args)),
+      samples: (...args: unknown[]) => {
+        if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) throw new Error(`too many samples() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
+        return track(webaudio.samples(...args));
+      },
+      aliasBank: (...args: unknown[]) => {
+        if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) throw new Error(`too many aliasBank() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
+        return track(webaudio.aliasBank(...args));
+      },
     };
     Object.assign(extras, { setCps: extras.setcps, setCpm: extras.setcpm });
     await core.evalScope(core, mini, tonal, webaudio, soundfonts, extras);
     const proto = core.Pattern.prototype as Record<string, unknown>;
     proto.p = function (this: StrudelPattern, id: string | number) {
-      if (typeof id === "string" && (id.startsWith("_") || id.endsWith("_"))) return core.silence;
       let key = String(id);
+      if (key.startsWith("_") || key.endsWith("_")) return core.silence;
       if (key.includes("$")) key = `${key}${anonymousIndex++}`;
-      pPatterns[key] = this;
+      if (!pPatterns.has(key) && pPatterns.size >= MAX_PAGE_P_PATTERNS) {
+        throw new Error(`too many named patterns (limit ${MAX_PAGE_P_PATTERNS})`);
+      }
+      pPatterns.set(key, this);
       return this;
     };
     proto.q = () => core.silence;
@@ -209,10 +259,10 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
     }
     const loads = await Promise.allSettled(pendingLoads);
     for (const load of loads) if (load.status === "rejected") pushLog(`sample bank failed to load: ${(load.reason as Error)?.message ?? load.reason}`);
-    if (Object.keys(pPatterns).length) {
+    if (pPatterns.size) {
       let patterns: StrudelPattern[] = [];
       let soloActive = false;
-      for (const [key, value] of Object.entries(pPatterns)) {
+      for (const [key, value] of pPatterns.entries()) {
         const solo = key.length > 1 && key.startsWith("S");
         if (solo && !soloActive) {
           patterns = [];
@@ -225,7 +275,9 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
     } else if (eachTransform) pattern = eachTransform(pattern);
     for (const transform of allTransforms) pattern = transform(pattern);
     if (!core.isPattern(pattern)) return { pattern: null, error: "Code did not produce a Strudel pattern. End with a pattern expression (e.g. stack(...)) or use $: labels.", cps };
-    if (!Number.isFinite(cps) || cps <= 0) return { pattern: null, error: `Invalid tempo: cps=${cps}. Use setcpm(BPM/4) or setcps(n) with a positive number.`, cps };
+    if (!_isFinite(cps) || cps <= 0 || cps > MAX_PAGE_CPS) {
+      return { pattern: null, error: `Invalid tempo: cps=${cps}. Use setcpm(BPM/4) or setcps(n) with a positive number (<= ${MAX_PAGE_CPS} cps).`, cps };
+    }
     return { pattern, error: null, cps };
   } catch (error) {
     let message = error instanceof Error ? error.message : String(error);
@@ -257,24 +309,33 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
   logs.length = 0;
   const bankError = await tryLoadBanks(opts.banks ?? []);
   if (bankError) return { ok: false, error: bankError, errors: [bankError], logs: [...logs] };
-  window.__omnisynthReseed?.(opts.seed ?? 0);
+  _reseed?.(opts.seed ?? 0);
   const { pattern, error, cps: tempo } = await evaluateCode(opts.code, opts.cps);
   if (!pattern) return { ok: false, error, cps: tempo, logs: [...logs] };
   const cycles = Math.max(1, Math.min(256, Math.round(opts.cycles ?? 8)));
-  const known = webaudio.soundMap.get() as Record<string, { data?: { type?: string } }>;
+  const known = webaudio.soundMap.get() as Record<string, { data?: { type?: string; fonts?: string[] } }>;
   const eventsPerCycle: number[] = [];
-  const sounds: Record<string, { events: number; type: string }> = {};
+  const sounds = new Map<string, { events: number; type: string }>();
   const unknown = new Set<string>();
   const orbits = new Set<number>();
   const valueErrors = new Set<string>();
+  const fontChecks = new Map<string, { name: string; note: unknown; n: number }>();
   let queryError: string | null = null;
+  let totalHaps = 0;
+  let truncatedByEventCap = false;
   try {
     for (let c = 0; c < cycles; c++) {
       const haps = onsetHaps(pattern, c, c + 1, tempo);
+      if (totalHaps + haps.length > MAX_PAGE_CHECK_HAPS) {
+        queryError = `pattern produced more than ${MAX_PAGE_CHECK_HAPS} events across ${cycles} cycles`;
+        truncatedByEventCap = true;
+        break;
+      }
+      totalHaps += haps.length;
       eventsPerCycle.push(haps.length);
       for (const hap of haps) {
         if (typeof hap.value !== "object" || hap.value === null) {
-          valueErrors.add(`event value "${String(hap.value)}" is not an object: append .s() or .note()`);
+          if (valueErrors.size < 256) valueErrors.add(`event value "${String(hap.value)}" is not an object: append .s() or .note()`);
           continue;
         }
         const value = hap.value as Record<string, unknown>;
@@ -283,22 +344,33 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
           try {
             core.noteToMidi(value.note);
           } catch {
-            valueErrors.add(
-              typeof value.note === "object"
-                ? `not a note: "object": a pattern ended up inside a note value (often a pattern concatenated into a string, or note(note(...))); combine patterns with .add()/stack()/cat() instead`
-                : `not a note: "${String(value.note)}"`,
-            );
+            if (valueErrors.size < 256) {
+              valueErrors.add(
+                typeof value.note === "object"
+                  ? `not a note: "object": a pattern ended up inside a note value (often a pattern concatenated into a string, or note(note(...))); combine patterns with .add()/stack()/cat() instead`
+                  : `not a note: "${String(value.note)}"`,
+              );
+            }
           }
         }
         const name = soundName(value);
         if (!name) {
-          valueErrors.add(`event has no sound or note: ${JSON.stringify(value).slice(0, 120)}`);
+          if (valueErrors.size < 256) valueErrors.add(`event has no sound or note: ${JSON.stringify(value).slice(0, 120)}`);
           continue;
         }
-        const entry = known[name];
-        if (!entry) unknown.add(name);
-        sounds[name] ??= { events: 0, type: entry?.data?.type ?? "unknown" };
-        sounds[name].events++;
+        const entry = lookupKnown(known, name);
+        if (!entry && unknown.size < MAX_PAGE_SOUNDS) unknown.add(name);
+        let stat = sounds.get(name);
+        if (!stat && sounds.size < MAX_PAGE_SOUNDS) {
+          stat = { events: 0, type: entry?.data?.type ?? "unknown" };
+          sounds.set(name, stat);
+        }
+        if (stat) stat.events++;
+        if (c < 32 && fontChecks.size < 48 && entry?.data?.type === "soundfont") {
+          const note = value.note ?? value.freq ?? value.n;
+          const key = `${name}|${String(note)}|${String(value.n ?? 0)}`;
+          if (!fontChecks.has(key)) fontChecks.set(key, { name, note: value.note ?? (value.freq ? undefined : "c3"), n: _Number(value.n ?? 0) || 0 });
+        }
       }
     }
   } catch (err) {
@@ -308,19 +380,23 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
   const silentCycles = eventsPerCycle.filter((n) => n === 0).length;
   const warnings: string[] = [];
   // Layers that never sound: each stack()/arrange() argument queried on its own timeline.
-  const groups = new Set(recordedLayers.map((l) => l.group));
-  for (const layer of recordedLayers) {
-    try {
-      let count = 0;
-      for (let c = 0; c < cycles && count === 0; c++) count += onsetHaps(layer.pattern, c, c + 1, tempo).length;
-      if (count === 0) warnings.push(`${layer.kind} ${layer.index} of ${layer.of}${groups.size > 1 ? ` (call ${layer.group} of ${groups.size})` : ""} produced no events in ${cycles} cycles`);
-    } catch {
-      /* the layer's own error surfaces in the full query */
+  if (!truncatedByEventCap) {
+    const groups = new Set(recordedLayers.map((l) => l.group));
+    for (const layer of recordedLayers) {
+      try {
+        let count = 0;
+        for (let c = 0; c < cycles && count === 0; c++) count += onsetHaps(layer.pattern, c, c + 1, tempo).length;
+        if (count === 0) warnings.push(`${layer.kind} ${layer.index} of ${layer.of}${groups.size > 1 ? ` (call ${layer.group} of ${groups.size})` : ""} produced no events in ${cycles} cycles`);
+      } catch {
+        /* the layer's own error surfaces in the full query */
+      }
     }
   }
   // Chord symbols the voicing dictionary does not know voice to nothing.
   const unknownChords: string[] = [];
-  for (const symbol of opts.chords ?? []) {
+  const chordsToCheck = Array.isArray(opts.chords) ? opts.chords.slice(0, MAX_PAGE_CHECK_CHORDS) : [];
+  for (const symbol of chordsToCheck) {
+    if (typeof symbol !== "string") continue;
     try {
       const chordFn = (globalThis as unknown as { chord(s: string): { voicing(): StrudelPattern } }).chord;
       if (!chordFn(symbol).voicing().queryArc(0, 1).length) unknownChords.push(symbol);
@@ -330,22 +406,10 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
   }
   if (unknownChords.length) warnings.push(`chord symbols the voicing dictionary does not know (they voice to nothing): ${unknownChords.join(", ")}. Use iReal spellings such as C^7, Cm9, C7sus, C9sus, C13sus, C7#9, C7b13, C^7#11, C7alt, Cm7b5, Co7`);
   // Soundfont zones that do not decode are played from another font variant by render; say so here.
-  const fontChecks = new Map<string, { name: string; note: unknown; n: number }>();
-  for (let c = 0; c < Math.min(cycles, 32) && fontChecks.size < 48; c++) {
-    for (const hap of onsetHaps(pattern, c, c + 1, tempo)) {
-      const value = hap.value as Record<string, unknown> | null;
-      if (!value || typeof value !== "object") continue;
-      const name = soundName(value);
-      if (!name || known[name]?.data?.type !== "soundfont") continue;
-      const note = value.note ?? value.freq ?? value.n;
-      const key = `${name}|${String(note)}|${String(value.n ?? 0)}`;
-      if (!fontChecks.has(key)) fontChecks.set(key, { name, note: value.note ?? (value.freq ? undefined : "c3"), n: Number(value.n ?? 0) || 0 });
-    }
-  }
-  if (fontChecks.size) {
+  if (fontChecks.size && !truncatedByEventCap) {
     const ac = new OfflineAudioContext(1, 128, 44100);
     for (const { name, note, n } of fontChecks.values()) {
-      const fonts = (known[name]?.data as { fonts?: string[] } | undefined)?.fonts ?? [];
+      const fonts = lookupKnown(known, name)?.data?.fonts ?? [];
       const font = fonts[n % Math.max(1, fonts.length)];
       if (!font || note === undefined) continue;
       try {
@@ -354,6 +418,11 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
         warnings.push(`${name} note ${String(note)} does not decode in font variant n=${n} (${font}); render plays it from the next font variant (set .n() to choose one)`);
       }
     }
+  }
+  const soundsRecord: Record<string, { events: number; type: string }> = {};
+  for (const [name, stat] of sounds) {
+    if (UNSAFE_KEYS.has(name)) continue;
+    _ObjectDefineProperty(soundsRecord, name, { value: stat, enumerable: true, configurable: true, writable: true });
   }
   return {
     ok: errors.length === 0,
@@ -366,7 +435,7 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
     eventsPerCycle,
     totalEvents: eventsPerCycle.reduce((a, b) => a + b, 0),
     silentCycles,
-    sounds,
+    sounds: soundsRecord,
     orbits: _arraySort.call([...orbits], (a, b) => a - b),
     meter: userMeter ?? null,
     warnings,
@@ -559,9 +628,9 @@ async function playVoice(value: Record<string, unknown>, onset: number, duration
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const name = soundName(value) ?? String(value.s ?? "").toLowerCase();
-    const fonts = (webaudio.soundMap.get()[name] as { data?: { fonts?: string[] } } | undefined)?.data?.fonts;
+    const fonts = lookupKnown(webaudio.soundMap.get() as Record<string, { data?: { fonts?: string[] } }>, name)?.data?.fonts;
     if (!/no soundfont buffer/.test(message) || !fonts?.length) throw error;
-    const first = Number(value.n ?? 0) || 0;
+    const first = _Number(value.n ?? 0) || 0;
     for (let k = 1; k < Math.min(fonts.length, 6); k++) {
       const n = (first + k) % fonts.length;
       try {
@@ -594,18 +663,6 @@ interface VoiceOptions {
   orbit?: number;
 }
 
-const _Number = Number;
-const _isInteger = Number.isInteger;
-const _isFinite = Number.isFinite;
-const _arraySort = Array.prototype.sort;
-const MAX_PAGE_RENDER_SECONDS = 3600;
-const MAX_PAGE_TAIL_SECONDS = 120;
-const MAX_PAGE_HAPS = 200_000;
-const MAX_PAGE_ORBIT = 255;
-const MAX_PAGE_CPS = 1000;
-const MAX_PAGE_QUERY_CYCLES = 10_000;
-const MAX_PAGE_STEREO_FRAMES = Math.floor((1.5 * 1024 ** 3) / (2 * 4));
-
 const orbitOf = (hap: Hap) => {
   const n = _Number((hap.value as Record<string, unknown> | null)?.orbit ?? 1);
   return _isInteger(n) && n >= 0 && n <= MAX_PAGE_ORBIT ? n : 1;
@@ -622,7 +679,7 @@ const orbitOf = (hap: Hap) => {
  * voices actually sounding at each onset.
  */
 async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { scheduled: number; stolen: number; skipped: number }> {
-  window.__omnisynthReseed?.(o.seed);
+  _reseed?.(o.seed);
   const duration = o.seconds + o.tail;
   const frames = Math.max(1, Math.ceil(duration * o.sampleRate));
   const context = new OfflineAudioContext(2, frames, o.sampleRate);
@@ -674,7 +731,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
       }
       // Each voice draws from its own random stream (seed, voice index), so voices that use
       // randomness (noise, crackle) do not depend on how async work interleaves.
-      window.__omnisynthReseed?.(Math.imul(o.seed + 1, 0x9e3779b1) ^ Math.imul(index, 0x85ebca6b));
+      _reseed?.(Math.imul(o.seed + 1, 0x9e3779b1) ^ Math.imul(index, 0x85ebca6b));
       if (o.maxPolyphony) {
         for (let i = active.length - 1; i >= 0; i--) if (active[i].end <= onset) active.splice(i, 1);
         while (active.length >= o.maxPolyphony) {
@@ -716,8 +773,8 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
       }
       if (o.maxPolyphony && sounding) {
         const handle = captured.reverse().find((c) => c && typeof c === "object" && ("node" in c || "stop" in c)) as (typeof active)[number]["handle"] | undefined;
-        const release = Number(value.release ?? 0.1);
-        if (handle) active.push({ end: onset + hap.duration.valueOf() / o.tempo + (Number.isFinite(release) ? release : 0.1), handle });
+        const release = _Number(value.release ?? 0.1);
+        if (handle) active.push({ end: onset + hap.duration.valueOf() / o.tempo + (_isFinite(release) ? release : 0.1), handle });
       }
     }
   };
@@ -752,6 +809,15 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   return { channels: [buffer.getChannelData(0), buffer.getChannelData(1)], sampleRate: buffer.sampleRate, scheduled: next, stolen, skipped };
 }
 
+function storeResult(id: string, rendered: Rendered): void {
+  if (typeof id !== "string" || !id || id.length > 128) throw new Error("invalid render result id");
+  if (!results.has(id) && results.size >= MAX_PAGE_STORED_RESULTS) {
+    const oldest = results.keys().next().value;
+    if (oldest !== undefined) results.delete(oldest);
+  }
+  results.set(id, rendered);
+}
+
 async function renderStrudel(opts: {
   id: string;
   code: string;
@@ -772,7 +838,7 @@ async function renderStrudel(opts: {
   logs.length = 0;
   const bankError = await tryLoadBanks(opts.banks ?? []);
   if (bankError) return { ok: false, error: bankError, logs: [...logs] };
-  window.__omnisynthReseed?.(opts.seed);
+  _reseed?.(opts.seed);
   const evaluated = await evaluateCode(opts.code, opts.cps);
   if (!evaluated.pattern) return { ok: false, error: evaluated.error, logs: [...logs] };
   let pattern = evaluated.pattern;
@@ -813,7 +879,7 @@ async function renderStrudel(opts: {
   const r = await renderVoices(haps, { tempo, from, seconds: preroll + seconds, tail, sampleRate: opts.sampleRate, seed: opts.seed, maxPolyphony: polyphony, orbit: opts.orbit });
   const skip = Math.round(preroll * opts.sampleRate);
   const channels = skip ? r.channels.map((c) => c.slice(skip)) : r.channels;
-  results.set(opts.id, { channels, sampleRate: r.sampleRate });
+  storeResult(opts.id, { channels, sampleRate: r.sampleRate });
   const inRange = haps.filter((h) => h.whole!.begin.valueOf() / tempo >= start);
   const orbitsSeen: number[] = [];
   for (const h of inRange) {
@@ -851,7 +917,7 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
   if (Math.ceil(opts.seconds * opts.sampleRate) > MAX_PAGE_STEREO_FRAMES) {
     return { ok: false, error: `render exceeds ${MAX_PAGE_STEREO_FRAMES} stereo frames`, logs: [] };
   }
-  window.__omnisynthReseed?.(opts.seed);
+  _reseed?.(opts.seed);
   // A native OfflineAudioContext (rather than Tone's wrapped one) so the render can be suspended deterministically.
   const raw = new OfflineAudioContext(2, Math.max(1, Math.ceil(opts.seconds * opts.sampleRate)), opts.sampleRate);
   const context = new Tone.OfflineContext(raw);
@@ -872,7 +938,7 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
     const buffer = await renderDeterministically(raw, () => context.render());
     const errors = engine.getState().tracks.length ? [] : ["song has no tracks"];
     const channels = [buffer.getChannelData(0), buffer.getChannelData(1)];
-    results.set(opts.id, { channels, sampleRate: opts.sampleRate });
+    storeResult(opts.id, { channels, sampleRate: opts.sampleRate });
     return { ok: errors.length === 0, error: errors[0] ?? null, frames: channels[0].length, totalBars: engine.totalBars, logs: [...logs] };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error), logs: [...logs] };
@@ -906,7 +972,14 @@ async function listSounds(opts: { banks?: string[] }) {
 function chunk(id: string, channel: number, start: number, length: number): string {
   const result = results.get(id);
   if (!result) throw new Error(`no render result ${id}`);
-  const data = result.channels[channel].subarray(start, start + length);
+  if (!_isInteger(channel) || channel < 0 || channel >= result.channels.length) {
+    throw new Error(`invalid render channel ${String(channel)}`);
+  }
+  const ch = result.channels[channel];
+  if (!_isInteger(start) || start < 0 || !_isInteger(length) || length < 0 || length > MAX_PAGE_CHUNK_FRAMES || start + length > ch.length) {
+    throw new Error(`invalid render chunk range [${String(start)}, ${String(length)}) for ${ch.length} frames`);
+  }
+  const data = ch.subarray(start, start + length);
   const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   let binary = "";
   const step = 0x8000;
@@ -918,6 +991,6 @@ function release(id: string): void {
   for (const key of [...results.keys()]) if (key === id || key.startsWith(`${id}:`)) results.delete(key);
 }
 
-const api = { init, check, renderStrudel, renderTone, listSounds, chunk, release, toneInstruments };
-window.omnisynthRender = api;
+const api = _ObjectFreeze({ init, check, renderStrudel, renderTone, listSounds, chunk, release, toneInstruments });
+_ObjectDefineProperty(window, "omnisynthRender", { value: api, writable: false, configurable: false, enumerable: true });
 document.title = "omnisynth-render-ready";

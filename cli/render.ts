@@ -3,7 +3,7 @@
  * variant of upstream renderPatternAudio that returns PCM; .omnisynth.json
  * songs render with the real Tone engine on Tone's OfflineContext.
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
 import { BUILTIN_INSTRUMENTS, SYNTH_TYPES } from "../src/engine/presets.ts";
@@ -39,16 +39,52 @@ export type LoadedInput =
 
 type ProjectFile = SongFile & { strudel?: { code?: string; selected?: boolean } };
 
+const MAX_CHORD_SYMBOLS = 256;
+const MAX_STALE_MANIFEST_BYTES = 1024 * 1024;
+
+function readRegularFileBounded(file: string, maxBytes: number, opts: { noFollow?: boolean; label?: string } = {}): string {
+  const label = opts.label ?? file;
+  const flags =
+    constants.O_RDONLY |
+    (constants.O_NONBLOCK ?? 0) |
+    (opts.noFollow && typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+  let fd: number;
+  try {
+    fd = openSync(file, flags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (opts.noFollow && (code === "ELOOP" || code === "EMLINK")) {
+      throw new Error(`${label}: symbolic links are not allowed`);
+    }
+    if (code === "EISDIR") throw new Error(`${label}: not a regular file`);
+    throw err;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error(`${label}: not a regular file`);
+    const limitLabel = `${Math.max(1, Math.round(maxBytes / (1024 * 1024)))} MiB`;
+    if (st.size > maxBytes) throw new Error(`${label} exceeds maximum size of ${limitLabel}`);
+    const chunks: Buffer[] = [];
+    const buf = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes + 1));
+    let total = 0;
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) throw new Error(`${label} exceeds maximum size of ${limitLabel}`);
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function loadInput(file: string, engine?: "tone" | "strudel"): LoadedInput {
-  const st = statSync(file);
-  if (!st.isFile()) throw new Error(`${file}: not a regular file`);
   const ext = extname(file).toLowerCase();
   const isJson = ext === ".json" || file.endsWith(".omnisynth.json");
   const maxBytes = isJson ? MAX_SONG_FILE_BYTES : MAX_STRUDEL_FILE_BYTES;
-  if (st.size > maxBytes) {
-    throw new Error(`${file} exceeds maximum size of ${Math.round(maxBytes / (1024 * 1024))} MiB`);
-  }
-  const text = readFileSync(file, "utf8");
+  const text = readRegularFileBounded(file, maxBytes);
   if (isJson) {
     let song: ProjectFile;
     try {
@@ -94,7 +130,13 @@ export function songLength(song: SongFile, fallbackBars = 8): { seconds: number;
   if (song.arrangement != null && !Array.isArray(song.arrangement)) throw new Error("song.arrangement must be an array");
   const sectionList = song.sections ?? [];
   if (sectionList.length > MAX_SECTIONS) throw new Error(`song has too many sections (${sectionList.length} > ${MAX_SECTIONS})`);
-  const byId = new Map(sectionList.map((s) => [s.id, s]));
+  const byId = new Map<string, SongFile["sections"][number]>();
+  for (const s of sectionList) {
+    if (!s || typeof s !== "object" || Array.isArray(s) || typeof s.id !== "string" || !s.id) {
+      throw new Error("song.sections entries must be objects with string id");
+    }
+    byId.set(s.id, s);
+  }
   const arrangement = song.arrangement ?? [];
   if (arrangement.length > MAX_ARRANGEMENT_SECTIONS) throw new Error(`arrangement exceeds maximum of ${MAX_ARRANGEMENT_SECTIONS} entries`);
   const unknown = arrangement.filter((id) => !byId.has(id));
@@ -133,22 +175,53 @@ export function withSongTempo(song: SongFile, bpm: number): SongFile {
   if (!isValidToneBpm(bpm)) {
     throw new Error(`bpm must be between ${MIN_TONE_BPM} and ${MAX_TONE_BPM} (got ${String(bpm)})`);
   }
+  if (song.sections != null && !Array.isArray(song.sections)) {
+    throw new Error("song.sections must be an array");
+  }
   const baseBpm = typeof song.bpm === "number" && Number.isFinite(song.bpm) && song.bpm > 0 ? song.bpm : 120;
   const ratio = bpm / baseBpm;
-  return { ...song, bpm, sections: (song.sections ?? []).map((s) => (s.bpm ? { ...s, bpm: Math.round(s.bpm * ratio * 1000) / 1000 } : s)) };
+  const sections = (song.sections ?? []).map((s) => {
+    if (!s || typeof s !== "object" || Array.isArray(s)) throw new Error("song.sections entries must be objects");
+    return s.bpm ? { ...s, bpm: Math.round(s.bpm * ratio * 1000) / 1000 } : s;
+  });
+  return { ...song, bpm, sections };
 }
 
 export function withSongMeter(song: SongFile, meter: [number, number]): SongFile {
+  const err = meterError(meter, "song");
+  if (err) throw new Error(err);
   return { ...song, timeSignature: meter };
+}
+
+/** Linear-time ordered match within a delimiter-free segment (prevents quadratic regex backtracking). */
+function hasOrderedOnSegment(code: string, first: RegExp, second: RegExp, sep: RegExp): boolean {
+  if (!first.test(code) || !second.test(code)) return false;
+  const combined = new RegExp(`(${first.source})|(${second.source})|(${sep.source})`, "g");
+  let seenFirst = false;
+  for (const m of code.matchAll(combined)) {
+    if (m[1] !== undefined) seenFirst = true;
+    else if (m[2] !== undefined) {
+      if (seenFirst) return true;
+    } else {
+      seenFirst = false;
+    }
+  }
+  return false;
 }
 
 /** Static hints for mistakes that evaluate fine but play nothing. */
 export function lintStrudel(code: string): string[] {
   const hints: string[] = [];
   if (/\.(pianoroll|punchcard|scope|spiral)\(/.test(code)) hints.push("visual functions are ignored when rendering");
-  if (/note\(\s*["'`][^)]*\)[^\n;]*?\.add\(\s*-?\d/.test(code)) hints.push("note(…).add(12) does not transpose by semitones in Strudel; use .add(note(12)) or .transpose(12) (n(…).add(12) adds scale steps)");
-  if (/(voicing\(\)|\.legato\(\s*[1-9])[^\n;,]*\.mask\(/.test(code)) hints.push(".mask() only gates where events start: a whole-bar note that starts in an unmasked step plays for the whole bar. Cut long notes first with .struct(\"x*16\") or .segment(16), then .mask(…)");
-  if (/s\(\s*["'`]gm_[^)]*\)[^\n;]*\.(shape|distort)\(/.test(code)) hints.push("gm_* soundfont voices barely respond to .shape/.distort when rendered; for upper harmonics use the render mix chain on that orbit (// @mix {\"orbits\":{\"N\":{\"exciter\":{…}}}} or \"saturate\")");
+  if (hasOrderedOnSegment(code, /note\(\s*(?:"[^"\n]*"|'[^'\n]*'|`[^`\n]*`)[^()\n]*\)/, /\.add\(\s*-?\d/, /[\n;]/)) {
+    hints.push("note(…).add(12) does not transpose by semitones in Strudel; use .add(note(12)) or .transpose(12) (n(…).add(12) adds scale steps)");
+  }
+  if (hasOrderedOnSegment(code, /voicing\(\)|\.legato\(\s*[1-9]/, /\.mask\(/, /[\n;,]/)) {
+    hints.push(".mask() only gates where events start: a whole-bar note that starts in an unmasked step plays for the whole bar. Cut long notes first with .struct(\"x*16\") or .segment(16), then .mask(…)");
+  }
+  if (hasOrderedOnSegment(code, /s\(\s*(?:"gm_[^"\n]*"|'gm_[^'\n]*'|`gm_[^`\n]*`)[^()\n]*\)/, /\.(?:shape|distort)\(/, /[\n;]/)) {
+    hints.push("gm_* soundfont voices barely respond to .shape/.distort when rendered; for upper harmonics use the render mix chain on that orbit (// @mix {\"orbits\":{\"N\":{\"exciter\":{…}}}} or \"saturate\")");
+  }
   if (/\.nudge\(/.test(code)) hints.push(".nudge() shifts samples only (superdough's sampler), not synths or soundfonts; use .late()/.early() with a number or stepwise pattern for timing");
   if (/\.(late|early)\(\s*(rand|perlin|sine|cosine|saw|square|tri|irand)\b/.test(code)) hints.push(".late/.early with a continuous signal (rand, perlin…) is sampled per query, not per note, so offline renders shift whole spans by one value; use a stepwise pattern such as .late(\"<0 0.01 0.005>\") for humanized timing");
   const quoted = QUOTED_STRING_METHOD.exec(code);
@@ -172,15 +245,26 @@ export function explainError(error: string, code: string): string {
 export function chordSymbols(code: string): string[] {
   const sources: string[] = [];
   for (const m of code.matchAll(/chord\(\s*(["'`])([^"'`]*)\1/g)) sources.push(m[2]);
-  for (const m of code.matchAll(/chord\(\s*([A-Za-z_$][\w$]*)\s*\)/g)) {
-    const def = new RegExp(`(?:const|let|var)\\s+${m[1].replace(/\$/g, "\\$")}\\s*=\\s*(["'\`])([^"'\`]*)\\1`).exec(code);
-    if (def) sources.push(def[2]);
+  const referenced = new Set<string>();
+  for (const m of code.matchAll(/chord\(\s*([A-Za-z_$][\w$]*)\s*\)/g)) referenced.add(m[1]);
+  if (referenced.size) {
+    const defs = new Map<string, string>();
+    for (const m of code.matchAll(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(["'`])([^"'`]*)\2/g)) {
+      if (referenced.has(m[1]) && !defs.has(m[1])) defs.set(m[1], m[3]);
+    }
+    for (const name of referenced) {
+      const value = defs.get(name);
+      if (value !== undefined) sources.push(value);
+    }
   }
   const symbols = new Set<string>();
   for (const src of sources) {
     for (const token of src.split(/[\s<>[\]{}(),|!@*%?~]+/)) {
       const t = token.replace(/:\d+$/, "").trim();
-      if (/^[A-Ga-g][#b]?(?:$|(?:m(?:aj)?|maj|sus|dim|aug|alt|add|\^|\d|\(|[+#b°ø-])[A-Za-z0-9+#b°ø()^/-]*)$/.test(t) && !/^[a-g][#b]?-?\d+$/.test(t)) symbols.add(t);
+      if (/^[A-Ga-g][#b]?(?:$|(?:m(?:aj)?|maj|sus|dim|aug|alt|add|\^|\d|\(|[+#b°ø-])[A-Za-z0-9+#b°ø()^/-]*)$/.test(t) && !/^[a-g][#b]?-?\d+$/.test(t)) {
+        symbols.add(t);
+        if (symbols.size >= MAX_CHORD_SYMBOLS) return [...symbols];
+      }
     }
   }
   return [...symbols];
@@ -234,6 +318,8 @@ export async function checkStrudel(code: string, opts: CheckOptions = {}): Promi
   const userSources = resolveBanks(opts.samples ?? []);
   const host = opts.host ?? (await openRenderHost({ seed: opts.seed, offline: opts.offline, log: opts.log, allowUrl: renderUrlPolicy(userSources), userSources }));
   try {
+    // Isolate untrusted evaluations across calls on a shared render host.
+    await host.fresh();
     const banks = resolveBanks([...(opts.samples ?? []), ...directiveBanks(code)]);
     // Model- or user-supplied code can loop forever; the watchdog bounds the check like a render.
     const failuresBefore = host.stats.failures.length;
@@ -616,8 +702,9 @@ function removeStaleStems(out: string, produced: number[]): string[] {
   if (!existsSync(manifestPath)) return [];
   let recorded: Array<{ orbit?: unknown; file?: unknown }> = [];
   try {
-    const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as { stems?: unknown };
-    recorded = Array.isArray(parsed?.stems) ? (parsed.stems as Array<{ orbit?: unknown; file?: unknown }>) : [];
+    const raw = readRegularFileBounded(manifestPath, MAX_STALE_MANIFEST_BYTES, { noFollow: true, label: manifestPath });
+    const parsed = JSON.parse(raw) as { stems?: unknown };
+    recorded = Array.isArray(parsed?.stems) ? (parsed.stems.slice(0, MAX_RENDER_ORBITS * 4) as Array<{ orbit?: unknown; file?: unknown }>) : [];
   } catch {
     return [];
   }
@@ -625,7 +712,12 @@ function removeStaleStems(out: string, produced: number[]): string[] {
   for (const st of recorded) {
     if (!st || typeof st.orbit !== "number" || !Number.isInteger(st.orbit) || st.orbit < 0 || st.orbit > MAX_ORBIT_INDEX || produced.includes(st.orbit)) continue;
     const path = stemPath(out, st.orbit);
-    if (st.file !== basename(path) || !existsSync(path)) continue;
+    if (st.file !== basename(path)) continue;
+    try {
+      if (!lstatSync(path).isFile()) continue;
+    } catch {
+      continue;
+    }
     rmSync(path, { force: true });
     removed.push(basename(path));
   }
@@ -755,9 +847,14 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       } else if (existsSync(stemManifestPath(opts.out))) {
         // Only clean up stems an earlier render recorded in its manifest; never delete
         // look-alike files this renderer has no record of writing.
+        const manifestPath = stemManifestPath(opts.out);
         const removed = removeStaleStems(opts.out, []);
         if (removed.length) logs.push(`removed stems from an earlier render that this one did not produce: ${removed.join(", ")}`);
-        rmSync(stemManifestPath(opts.out), { force: true });
+        try {
+          if (lstatSync(manifestPath).isFile()) rmSync(manifestPath, { force: true });
+        } catch {
+          /* ignore non-regular or missing manifest */
+        }
       }
       return {
         ok: true,
@@ -889,15 +986,21 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
   if (sections.length > MAX_SECTIONS) errors.push(`sections exceeds maximum of ${MAX_SECTIONS}`);
   const sectionIds = new Set<string>();
   for (const [i, s] of sections.slice(0, MAX_SECTIONS).entries()) {
-    const where = `sections[${i}]${s?.id ? ` (${s.id})` : ""}`;
-    if (!s?.id || typeof s.id !== "string") errors.push(`${where}: id is required`);
+    if (!s || typeof s !== "object" || Array.isArray(s)) {
+      errors.push(`sections[${i}]: section must be an object`);
+      continue;
+    }
+    const where = `sections[${i}]${s.id ? ` (${s.id})` : ""}`;
+    if (!s.id || typeof s.id !== "string") errors.push(`${where}: id is required`);
     else if (sectionIds.has(s.id)) errors.push(`${where}: duplicate id`);
     else sectionIds.add(s.id);
-    if (!Number.isInteger(s?.bars) || s.bars < 1 || s.bars > MAX_SECTION_BARS) errors.push(`${where}: bars must be an integer between 1 and ${MAX_SECTION_BARS}`);
-    const sm = meterError(s?.timeSignature, where);
+    if (!Number.isInteger(s.bars) || s.bars < 1 || s.bars > MAX_SECTION_BARS) errors.push(`${where}: bars must be an integer between 1 and ${MAX_SECTION_BARS}`);
+    const sm = meterError(s.timeSignature, where);
     if (sm) errors.push(sm);
-    if (s?.bpm !== undefined && s.bpm !== null && !isValidToneBpm(s.bpm)) errors.push(`${where}: bpm must be ${MIN_TONE_BPM}..${MAX_TONE_BPM}`);
-    for (const key of Object.keys(s?.trackPatterns ?? {})) if (!ids.has(key)) warnings.push(`${where}: trackPatterns has unknown track "${key}"`);
+    if (s.bpm !== undefined && s.bpm !== null && !isValidToneBpm(s.bpm)) errors.push(`${where}: bpm must be ${MIN_TONE_BPM}..${MAX_TONE_BPM}`);
+    if (s.trackPatterns && typeof s.trackPatterns === "object" && !Array.isArray(s.trackPatterns)) {
+      for (const key of Object.keys(s.trackPatterns)) if (!ids.has(key)) warnings.push(`${where}: trackPatterns has unknown track "${key}"`);
+    }
   }
   const arrangementIds = Array.isArray(song.arrangement) ? song.arrangement : [];
   if (song.arrangement != null && !Array.isArray(song.arrangement)) errors.push("arrangement must be an array");
@@ -912,6 +1015,7 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
       errors.push((err as Error).message);
     }
   }
-  const meters = [...new Set([song.timeSignature, ...sections.map((s) => s.timeSignature)].filter(Boolean).map((t) => `${t![0]}/${t![1]}`))];
+  const validSections = sections.filter((s) => s && typeof s === "object" && !Array.isArray(s));
+  const meters = [...new Set([song.timeSignature, ...validSections.map((s) => s.timeSignature)].filter(Boolean).map((t) => `${t![0]}/${t![1]}`))];
   return { ok: errors.length === 0, errors, warnings, lengthSec: round(length.seconds, 3), bars: length.bars, tracks: song.tracks?.length ?? 0, sections: sections.length, meters };
 }

@@ -538,3 +538,154 @@ test("CLI DSP bounds prevent quadratic stalls, NaN at low sample rates, and extr
     assert.match(e.stderr ?? "", /--normalize must be between -70 and 0 LUFS/);
   }
 });
+
+test("chordSymbols and lintStrudel run in linear time on pathological Strudel inputs", async () => {
+  const { chordSymbols, lintStrudel } = await import("../render.ts");
+
+  // Legitimate chord resolution (literal and variable definition) and cap at 256.
+  assert.deepEqual(chordSymbols('const prog = "Cm7 Fm9 G7alt"; chord(prog); chord("Eb^7")'), ["Eb^7", "Cm7", "Fm9", "G7alt"]);
+  const manyChords = `chord("${Array.from({ length: 400 }, (_, i) => `C${i + 1}`).join(" ")}")`;
+  assert.equal(chordSymbols(manyChords).length, 256);
+
+  // Pathological 50k chord(a); repeats must not exhibit O(N^2) slowdown.
+  const chordStart = performance.now();
+  const chordRes = chordSymbols("chord(a);".repeat(50_000));
+  assert.deepEqual(chordRes, []);
+  assert.ok(performance.now() - chordStart < 500, "chordSymbols must run in linear time");
+
+  // Legitimate lint hints remain intact (including Euclidean parentheses inside quoted mini-notation).
+  assert.ok(lintStrudel('note("c3 e3").add(12)').some((h) => h.includes("does not transpose")));
+  assert.ok(lintStrudel('note("c3(3,8)").add(12)').some((h) => h.includes("does not transpose")));
+  assert.ok(lintStrudel('chord("Cm7").voicing().mask("1 0")').some((h) => h.includes(".mask()")));
+  assert.ok(lintStrudel('s("gm_piano(3,8)").shape(0.5)').some((h) => h.includes("gm_* soundfont")));
+  assert.equal(lintStrudel('note("c3"); n("0").add(12)').some((h) => h.includes("does not transpose")), false);
+
+  // Pathological ReDoS inputs (repeated anchors with no matching suffix, and unclosed parens).
+  const lintPayload = [
+    'note("a") '.repeat(20_000),
+    'note("a '.repeat(20_000),
+    "voicing() ".repeat(20_000),
+    's("gm_a") '.repeat(20_000),
+    's("gm_a '.repeat(20_000),
+  ].join("\n");
+  const lintStart = performance.now();
+  const lintRes = lintStrudel(lintPayload);
+  assert.deepEqual(lintRes, []);
+  assert.ok(performance.now() - lintStart < 500, "lintStrudel must run in linear time");
+});
+
+test("Tone song helpers, loadInput, checkStrudel isolation, and stale stem cleanup handle malformed inputs safely", async () => {
+  const { readFileSync, symlinkSync } = await import("node:fs");
+  const { withSongMeter } = await import("../render.ts");
+  const { initScript } = await import("../browser.ts");
+
+  const baseSong: SongFile = {
+    version: 3,
+    timestamp: 0,
+    bpm: 120,
+    timeSignature: [4, 4],
+    key: "C",
+    scale: "minor",
+    tracks: [{ id: "t1", name: "Kick", instrument: "kick", volume: 0, pattern: { notes: [{ hit: true }], subdivision: "16n" } }],
+    sections: [null as never],
+    arrangement: [],
+    customPatches: [],
+  };
+  assert.throws(() => withSongTempo(baseSong, 130), /sections entries must be objects/);
+  assert.throws(() => withSongTempo({ ...baseSong, sections: "bad" as never }, 130), /sections must be an array/);
+  assert.throws(() => withSongMeter(baseSong, [4, 3]), /unsupported timeSignature/);
+  assert.throws(() => songLength(baseSong), /sections entries must be objects/);
+  const badVal = validateSong(baseSong, ["kick"]);
+  assert.equal(badVal.ok, false);
+  assert.ok(badVal.errors.some((e) => /section must be an object/.test(e)));
+
+  // checkStrudel isolates evaluations by invoking host.fresh() on shared hosts.
+  let freshCalls = 0;
+  const sharedHost = makeFakeHost({
+    check: () => ({ ok: true, error: null, cps: 0.5, cycles: 1, eventsPerCycle: [1], totalEvents: 1, silentCycles: 0, orbits: [1], sounds: {}, logs: [] }),
+  });
+  const origFresh = sharedHost.fresh.bind(sharedHost);
+  sharedHost.fresh = async () => {
+    freshCalls++;
+    return origFresh();
+  };
+  await checkStrudel('s("sbd")', { host: sharedHost });
+  await checkStrudel('s("sbd")', { host: sharedHost });
+  assert.equal(freshCalls, 2, "checkStrudel must call host.fresh() before evaluating untrusted Strudel code");
+
+  // initScript locks globalThis.__omnisynthReseed non-writable and non-configurable.
+  const ctx: { globalThis: Record<string, unknown>; Math: { imul: typeof Math.imul; random?: () => number } } = {
+    globalThis: {},
+    Math: { imul: Math.imul },
+  };
+  new Function("globalThis", "Math", initScript(42))(ctx.globalThis, ctx.Math);
+  const reseedDesc = Object.getOwnPropertyDescriptor(ctx.globalThis, "__omnisynthReseed");
+  assert.equal(reseedDesc?.writable, false);
+  assert.equal(reseedDesc?.configurable, false);
+  assert.equal(typeof reseedDesc?.value, "function");
+
+  // Render page locks window.omnisynthRender, uses Map/hasOwn for sound & pattern tables, and enforces check/chunk bounds.
+  const renderPageSrc = readFileSync(resolve("cli/render-page/main.ts"), "utf8");
+  assert.match(renderPageSrc, /_ObjectDefineProperty\(window,\s*"omnisynthRender",\s*\{\s*value:\s*api,\s*writable:\s*false,\s*configurable:\s*false/);
+  assert.match(renderPageSrc, /const pPatterns = new Map<string, StrudelPattern>\(\)/);
+  assert.match(renderPageSrc, /function lookupKnown/);
+  assert.match(renderPageSrc, /MAX_PAGE_CHECK_HAPS/);
+  assert.match(renderPageSrc, /MAX_PAGE_RECORDED_LAYERS/);
+  assert.match(renderPageSrc, /MAX_PAGE_CHUNK_FRAMES/);
+
+  // Electron host uses an async IIFE rather than mutable global Promise.resolve.
+  const electronHostSrc = readFileSync(resolve("cli/electron-host.ts"), "utf8");
+  assert.doesNotMatch(electronHostSrc, /Promise\.resolve\(\)\.then/);
+  assert.match(electronHostSrc, /\(async \(\) => \{/);
+
+  // loadInput rejects FIFOs without hanging; stale stem cleanup refuses symlinked manifests and symlinked stems.
+  const dir = makeTempDir("omnisynth-sec-p8-");
+  try {
+    if (process.platform === "darwin" || process.platform === "linux") {
+      const fifo = join(dir, "input.strudel");
+      execFileSync("mkfifo", [fifo]);
+      assert.throws(() => loadInput(fifo), /not a regular file/);
+    }
+    const outsideTarget = join(dir, "victim.wav");
+    writeFileSync(outsideTarget, "keep");
+    const outDir = join(dir, "out");
+    mkdirSync(outDir, { recursive: true });
+    const outWav = join(outDir, "track.wav");
+    const symStem = join(outDir, "track.orbit2.wav");
+    symlinkSync(outsideTarget, symStem);
+    writeFileSync(join(outDir, "track.stems.json"), JSON.stringify({ stems: [{ orbit: 2, file: "track.orbit2.wav" }] }));
+    const host = makeFakeHost({
+      renderStrudel: () => ({
+        ok: true,
+        error: null,
+        cps: 0.5,
+        seconds: 0.1,
+        start: 0,
+        cycles: 0.05,
+        events: 1,
+        orbits: [1],
+        maxPolyphony: null,
+        stolenVoices: 0,
+        skippedVoices: 0,
+        frames: 4800,
+        logs: [],
+      }),
+    });
+    const res = await renderInput({ kind: "strudel", code: 's("sbd")', source: "t.strudel" }, { out: outWav, seconds: 0.1, host });
+    assert.equal(res.ok, true);
+    assert.equal(existsSync(outsideTarget), true);
+    assert.equal(existsSync(symStem), true, "stale stem cleanup must not delete symlinks");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // library-smoke.mjs rejects SSRF --port values.
+  try {
+    execFileSync(process.execPath, [resolve("scripts/library-smoke.mjs"), "--port", "9333@evil.example"], { encoding: "utf8", stdio: "pipe" });
+    assert.fail("expected library-smoke.mjs to reject invalid --port");
+  } catch (err) {
+    const e = err as { status?: number; stderr?: string };
+    assert.notEqual(e.status, 0);
+    assert.match(e.stderr ?? "", /invalid --port/);
+  }
+});

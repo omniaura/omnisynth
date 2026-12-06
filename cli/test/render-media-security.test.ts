@@ -527,4 +527,14 @@ test("CLI DSP bounds prevent quadratic stalls, NaN at low sample rates, and extr
   assert.throws(() => normalizeLoudness([Float32Array.from(tone)], sr, -14, -100), /ceilingDb/);
   assert.throws(() => master([Float32Array.from(tone)], sr, { lufs: 500 }), /lufs/);
   assert.throws(() => master([Float32Array.from(tone)], sr, { ceilingDb: -100 }), /ceilingDb/);
+
+  // 5. CLI compose validates --normalize before invoking paid Producer turns.
+  try {
+    execFileSync(process.execPath, [resolve("cli/omnisynth.mjs"), "compose", "test beat", "--out", "out.strudel", "--normalize", "100"], { encoding: "utf8", stdio: "pipe" });
+    assert.fail("expected non-zero exit for invalid compose --normalize");
+  } catch (err) {
+    const e = err as { status?: number; stderr?: string };
+    assert.equal(e.status, 2);
+    assert.match(e.stderr ?? "", /--normalize must be between -70 and 0 LUFS/);
+  }
 });

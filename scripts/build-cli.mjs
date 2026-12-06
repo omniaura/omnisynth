@@ -35,6 +35,8 @@ export function packageOf(file) {
   return { name, dir: parts.slice(0, i + 2 + (name.includes("/") ? 1 : 0)).join(sep) };
 }
 
+const SENSITIVE_NOTICE_EXT = /\.(p8|p12|pem|key|mobileprovision|cer|crt|jks|keystore)$/i;
+
 function notices(packages) {
   let text = "OmniSynth CLI third-party notices\nPackages compiled into cli/omnisynth.mjs and dist-cli/render-page.\n";
   for (const [name, dir] of [...packages].sort(([a], [b]) => a.localeCompare(b))) {
@@ -42,12 +44,12 @@ function notices(packages) {
     text += `\n=== ${name} ${pkg.version} (${JSON.stringify(pkg.license ?? "undeclared")}) ===\n`;
     const dirPrefix = dir.endsWith(sep) ? dir : `${dir}${sep}`;
     for (const file of readdirSync(dir)) {
-      if (/^(license|licence|copying|notice)([._-]|$)/i.test(file)) {
+      if (/^(license|licence|copying|notice)([._-]|$)/i.test(file) && !SENSITIVE_NOTICE_EXT.test(file)) {
         const entryPath = join(dir, file);
         let realEntry;
         try {
           realEntry = realpathSync(entryPath);
-          if (!realEntry.startsWith(dirPrefix) || !statSync(realEntry).isFile()) {
+          if (!realEntry.startsWith(dirPrefix) || !statSync(realEntry).isFile() || SENSITIVE_NOTICE_EXT.test(realEntry)) {
             throw new Error(`Invalid notice entry: ${entryPath}`);
           }
         } catch (error) {

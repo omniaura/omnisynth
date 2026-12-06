@@ -1,5 +1,5 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 
@@ -106,12 +106,12 @@ export function prepareSource(destination, root = process.cwd()) {
     notices += "\n=== " + pkg.name + " " + pkg.version + " (" + JSON.stringify(pkg.license ?? "undeclared") + ") ===\n";
     const dirPrefix = directory.endsWith(sep) ? directory : directory + sep;
     for (const file of readdirSync(directory)) {
-      if (/^(license|copying|notice|authors)([._-]|$)/i.test(file)) {
       if (/^(license|copying|notice|authors)([._-]|$)/i.test(file) && !isExcludedName(file)) {
+        const entryPath = join(directory, file);
         let realEntry;
         try {
           realEntry = realpathSync(entryPath);
-          if (!realEntry.startsWith(dirPrefix) || !statSync(realEntry).isFile()) continue;
+          if (!realEntry.startsWith(dirPrefix) || !statSync(realEntry).isFile() || isExcludedName(basename(realEntry))) continue;
         } catch {
           continue;
         }

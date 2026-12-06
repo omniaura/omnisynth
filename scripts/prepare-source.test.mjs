@@ -25,6 +25,7 @@ test("source bundle includes transitive production source and notices, excludes 
     write("node_modules/synth/package.json", JSON.stringify({ name: "synth", version: "1", license: "AGPL-3.0-only", dependencies: { oscillator: "2" } }));
     write("node_modules/synth/index.js", "synth source");
     write("node_modules/synth/LICENSE", "upstream AGPL fixture");
+    write("node_modules/synth/NOTICE.key", "PRIVATE NOTICE KEY FIXTURE");
     symlinkSync(join(root, "outside-secret.txt"), join(root, "node_modules/synth/NOTICE-escape"));
     mkdirSync(join(root, "node_modules/synth/LICENSE-dir"), { recursive: true });
     write("node_modules/synth/.npmrc", "PRIVATE FIXTURE DO NOT PACKAGE");
@@ -49,6 +50,7 @@ test("source bundle includes transitive production source and notices, excludes 
     assert.match(notices, /upstream AGPL fixture/);
     assert.match(notices, /Original MIT fixture/);
     assert.equal(notices.includes("SECRET OUTSIDE PACKAGE DIR"), false);
+    assert.equal(notices.includes("PRIVATE NOTICE KEY FIXTURE"), false);
     rmSync(join(root, "node_modules/oscillator"), { recursive: true });
     assert.throws(() => prepareSource(join(root, ".tmp", "incomplete"), root), /Missing production dependency: oscillator/);
   } finally { rmSync(root, { recursive: true, force: true }); }

@@ -679,6 +679,8 @@ async function run(argv: string[]): Promise<number> {
       if (!brief) throw new ArgError('missing brief, e.g. omnisynth compose "dusty boom bap, 86 bpm" --out beat.strudel');
       const outPath = str(flags, "out");
       if (!outPath) throw new ArgError("--out is required");
+      const normalize = num(flags, "normalize");
+      if (normalize !== undefined && !(normalize >= -70 && normalize <= 0)) throw new ArgError("--normalize must be between -70 and 0 LUFS");
       const engine = engineFlag(str(flags, "engine")) ?? "strudel";
       log(`composing with the Producer on Ditto Router (${engine})…`);
       const report = await compose({
@@ -692,7 +694,7 @@ async function run(argv: string[]): Promise<number> {
         taste: bool(flags, "taste"),
         remember: bool(flags, "remember"),
         render: str(flags, "render") ? resolve(str(flags, "render")!) : undefined,
-        normalize: num(flags, "normalize"),
+        normalize,
         model: str(flags, "model"),
         maxTurns: num(flags, "max-turns"),
         seed,

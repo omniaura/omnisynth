@@ -142,9 +142,11 @@ export class Bridge {
       });
     });
     const rawBridgePort = process.env.OMNISYNTH_BRIDGE_PORT;
-    const listenPort = rawBridgePort ? Number(parseQaPort(rawBridgePort) ?? NaN) : 0;
-    if (rawBridgePort && !Number.isInteger(listenPort)) {
-      throw new Error("OMNISYNTH_BRIDGE_PORT must be a valid TCP port (1..65535)");
+    const bridgePort = rawBridgePort?.trim();
+    const isEphemeralPort = bridgePort !== undefined && /^0+$/.test(bridgePort);
+    const listenPort = bridgePort && !isEphemeralPort ? Number(parseQaPort(bridgePort) ?? NaN) : 0;
+    if (bridgePort && !isEphemeralPort && !Number.isInteger(listenPort)) {
+      throw new Error("OMNISYNTH_BRIDGE_PORT must be a valid TCP port (1..65535, or 0 for an ephemeral port)");
     }
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);

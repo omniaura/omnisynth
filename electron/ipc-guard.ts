@@ -451,7 +451,7 @@ export function resolveAllowedBridgeAttachmentPath(
   const lower = base.toLowerCase();
   if (base.startsWith(".")) return { ok: false, reason: `access to hidden dotfiles (${base}) is blocked` };
   if (SENSITIVE_BASENAMES.has(lower)) return { ok: false, reason: `access to sensitive file (${base}) is blocked` };
-  const checkRegular = opts.isRegularFile ?? (opts.resolveReal ? () => true : (p: string) => statSync(p).isFile());
+  const checkRegular = opts.isRegularFile ?? ((p: string) => statSync(p).isFile());
   let regular = false;
   try {
     regular = checkRegular(real);

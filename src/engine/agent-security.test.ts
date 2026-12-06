@@ -281,8 +281,8 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     }
   });
 
-  test("sanitizeSongIndex and sanitizeSongFileName reject non-song keys and unsafe filename characters", async () => {
-    const { sanitizeSongFileName, sanitizeSongIndex } = await import("../lib/songs");
+  test("sanitizeSongIndex, deleteSong, and sanitizeSongFileName preserve overflow keys and reject unsafe keys/filenames", async () => {
+    const { deleteSong, sanitizeSongFileName, sanitizeSongIndex } = await import("../lib/songs");
     assert.deepEqual(sanitizeSongIndex(null), []);
     assert.deepEqual(sanitizeSongIndex({ a: 1 }), []);
     assert.deepEqual(
@@ -290,7 +290,31 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       ["omnisynth.song.ok"],
     );
     const huge = Array.from({ length: 600 }, (_, i) => `omnisynth.song.s-${i}`);
-    assert.equal(sanitizeSongIndex(huge).length, 500);
+    assert.equal(sanitizeSongIndex(huge).length, 600);
+
+    // Deleting a listed song from a >500-entry library must not truncate tail entries.
+    const g = globalThis as unknown as { localStorage?: Storage };
+    const origStorage = g.localStorage;
+    const mem = new Map<string, string>();
+    g.localStorage = {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => { mem.set(k, v); },
+      removeItem: (k: string) => { mem.delete(k); },
+      clear: () => { mem.clear(); },
+      key: (i: number) => [...mem.keys()][i] ?? null,
+      get length() { return mem.size; },
+    } as Storage;
+    try {
+      mem.set("omnisynth.songs", JSON.stringify(huge));
+      mem.set("omnisynth.song.s-0", "{}");
+      deleteSong("omnisynth.song.s-0");
+      const remaining = JSON.parse(mem.get("omnisynth.songs") ?? "[]") as string[];
+      assert.equal(remaining.length, 599);
+      assert.equal(remaining.includes("omnisynth.song.s-599"), true);
+    } finally {
+      if (origStorage === undefined) delete g.localStorage;
+      else g.localStorage = origStorage;
+    }
 
     assert.equal(sanitizeSongFileName("../../evil\x00name:?.json"), "evil-name-.json.omnisynth.json");
     assert.equal(sanitizeSongFileName("..."), "song.omnisynth.json");

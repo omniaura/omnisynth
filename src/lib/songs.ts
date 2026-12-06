@@ -159,7 +159,14 @@ export async function loadSong(key: string): Promise<string> {
 export function deleteSong(key: string): void {
   if (!isValidSongKey(key)) return;
   localStorage.removeItem(key);
-  localStorage.setItem(INDEX_KEY, JSON.stringify(index().filter((k) => k !== key)));
+  try {
+    const raw = JSON.parse(localStorage.getItem(INDEX_KEY) ?? "[]");
+    if (Array.isArray(raw)) {
+      localStorage.setItem(INDEX_KEY, JSON.stringify(sanitizeSongIndex(raw).filter((k) => k !== key)));
+    }
+  } catch {
+    // Leave a malformed index untouched.
+  }
 }
 
 export async function exportSongFile(): Promise<void> {

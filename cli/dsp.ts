@@ -226,6 +226,12 @@ export interface NormalizeReport {
  * gain applied, so stems can be processed identically to the mix.
  */
 export function normalizeLoudness(channels: Float32Array[], sampleRate: number, targetLufs: number, ceilingDb = -1, envelope?: Float32Array): NormalizeReport {
+  if (!Number.isFinite(targetLufs) || targetLufs < -70 || targetLufs > 0) {
+    throw new Error(`normalizeLoudness: targetLufs must be between -70 and 0 (got ${targetLufs})`);
+  }
+  if (!Number.isFinite(ceilingDb) || ceilingDb < -60 || ceilingDb > 0) {
+    throw new Error(`normalizeLoudness: ceilingDb must be between -60 and 0 (got ${ceilingDb})`);
+  }
   const inputLufs = integratedLoudness(channels, sampleRate);
   if (!Number.isFinite(inputLufs)) {
     // Silence: finite -180 dB floors so JSON reports keep numbers (not null), like the render report.

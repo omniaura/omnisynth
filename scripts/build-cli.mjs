@@ -9,7 +9,7 @@
 // Layout (same in the app's Resources/omnisynth-cli and in the tarball):
 //   cli/omnisynth.mjs  dist-cli/render-page/  docs/CLI.md  package.json
 //   LICENSE  NOTICE.txt  THIRD_PARTY_NOTICES.txt  [node_modules/playwright-core]
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -40,8 +40,19 @@ function notices(packages) {
   for (const [name, dir] of [...packages].sort(([a], [b]) => a.localeCompare(b))) {
     const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
     text += `\n=== ${name} ${pkg.version} (${JSON.stringify(pkg.license ?? "undeclared")}) ===\n`;
+    const dirPrefix = dir.endsWith(sep) ? dir : `${dir}${sep}`;
     for (const file of readdirSync(dir)) {
-      if (/^(license|licence|copying|notice)([._-]|$)/i.test(file)) text += `\n--- ${file} ---\n${readFileSync(join(dir, file), "utf8")}\n`;
+      if (/^(license|licence|copying|notice)([._-]|$)/i.test(file)) {
+        const entryPath = join(dir, file);
+        let realEntry;
+        try {
+          realEntry = realpathSync(entryPath);
+          if (!realEntry.startsWith(dirPrefix) || !statSync(realEntry).isFile()) continue;
+        } catch {
+          continue;
+        }
+        text += `\n--- ${file} ---\n${readFileSync(realEntry, "utf8")}\n`;
+      }
     }
   }
   return text;
@@ -49,6 +60,9 @@ function notices(packages) {
 
 export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = false, log = console.log } = {}) {
   const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(pkg.version ?? "")) {
+    throw new Error(`Invalid package.json version: ${String(pkg.version)}`);
+  }
   const bundled = new Map();
   const note = (id) => {
     const p = packageOf(id.replace(/^\0/, "").split("?")[0]);
@@ -149,34 +163,38 @@ export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = 
   // 4. Homebrew tarball: the same tree plus the production dependency, so
   // installing needs neither npm nor the network.
   const name = `omnisynth-cli-${pkg.version}`;
-  const stage = join(ROOT, ".tmp", "cli-tarball", name);
-  rmSync(dirname(stage), { recursive: true, force: true });
-  cpSync(out, stage, { recursive: true });
-  cpSync(realpathSync(join(ROOT, "node_modules", "playwright-core")), join(stage, "node_modules", "playwright-core"), { recursive: true, dereference: true });
-  writeFileSync(
-    join(stage, "THIRD_PARTY_NOTICES.txt"),
-    notices(new Map([...bundled, ["playwright-core", realpathSync(join(ROOT, "node_modules", "playwright-core"))]])),
-  );
+  mkdirSync(join(ROOT, ".tmp"), { recursive: true });
+  const stageRoot = mkdtempSync(join(ROOT, ".tmp", "cli-tarball-"));
+  const stage = join(stageRoot, name);
   mkdirSync(join(ROOT, "release"), { recursive: true });
   const file = join(ROOT, "release", `${name}.tar.gz`);
-  // Keep archive order, timestamps, and ownership independent of the checkout.
-  const entries = [];
-  const collect = (dir, relative) => {
-    entries.push(relative);
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const child = `${relative}/${entry.name}`;
-      if (entry.isDirectory()) collect(join(dir, entry.name), child);
-      else entries.push(child);
-    }
-  };
-  collect(stage, name);
-  entries.sort();
-  for (const entry of entries) utimesSync(join(dirname(stage), entry), 0, 0);
-  const archiveOptions = process.platform === "darwin"
-    ? ["--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root", "-n", "--options", "gzip:!timestamp"]
-    : ["--owner=0", "--group=0", "--numeric-owner", "--sort=name", "--no-recursion"];
-  execFileSync("tar", ["-czf", file, ...archiveOptions, "-C", dirname(stage), ...entries], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
-  rmSync(dirname(stage), { recursive: true, force: true });
+  try {
+    cpSync(out, stage, { recursive: true });
+    cpSync(realpathSync(join(ROOT, "node_modules", "playwright-core")), join(stage, "node_modules", "playwright-core"), { recursive: true, dereference: true });
+    writeFileSync(
+      join(stage, "THIRD_PARTY_NOTICES.txt"),
+      notices(new Map([...bundled, ["playwright-core", realpathSync(join(ROOT, "node_modules", "playwright-core"))]])),
+    );
+    // Keep archive order, timestamps, and ownership independent of the checkout.
+    const entries = [];
+    const collect = (dir, relative) => {
+      entries.push(relative);
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const child = `${relative}/${entry.name}`;
+        if (entry.isDirectory()) collect(join(dir, entry.name), child);
+        else entries.push(child);
+      }
+    };
+    collect(stage, name);
+    entries.sort();
+    for (const entry of entries) utimesSync(join(stageRoot, entry), 0, 0);
+    const archiveOptions = process.platform === "darwin"
+      ? ["--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root", "-n", "--options", "gzip:!timestamp"]
+      : ["--owner=0", "--group=0", "--numeric-owner", "--sort=name", "--no-recursion"];
+    execFileSync("tar", ["-czf", file, ...archiveOptions, "-C", stageRoot, ...entries], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+  } finally {
+    rmSync(stageRoot, { recursive: true, force: true });
+  }
   const sha256 = createHash("sha256").update(readFileSync(file)).digest("hex");
   log(`tarball ${file}\nsha256 ${sha256}`);
   return { out, version: pkg.version, tarball: file, sha256 };

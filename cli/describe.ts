@@ -61,8 +61,34 @@ function onsetTimes(x: Float32Array, sr: number, lo: number, hi: number, winMs: 
   return detectOnsets(f, sr, { minRiseDb: 9, floorMs: 30, refractoryMs: 60, relMinDb: -30, winMs }).map((o) => o.t);
 }
 
+function maxVal(values: number[], fallback = -Infinity): number {
+  let best = fallback;
+  for (let i = 0; i < values.length; i++) if (values[i] > best) best = values[i];
+  return best;
+}
+
+function countRateInRange(sorted: number[], a: number, b: number): number {
+  if (!(b > a) || !sorted.length) return 0;
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid] < a) lo = mid + 1;
+    else hi = mid;
+  }
+  const first = lo;
+  hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid] < b) lo = mid + 1;
+    else hi = mid;
+  }
+  return (lo - first) / (b - a);
+}
+
 export function describePcm(channels: Float32Array[], sampleRate: number, file = ""): DescribeReport {
   const sr = sampleRate;
+  if (!Number.isFinite(sr) || sr <= 0) throw new Error(`describePcm: invalid sample rate ${sr}`);
   const m = mono(channels);
   const dur = m.length / sr;
   const tempo = estimateTempo(channels, sr);
@@ -127,7 +153,7 @@ export function describePcm(channels: Float32Array[], sampleRate: number, file =
       tonalHigh += (1 - Math.min(1, top.flat * 10)) * top.e;
     }
     const bandDb = band.map((p) => powDb(p / Math.max(1, frames)));
-    const count = (ts: number[]) => b > a ? ts.filter((t) => t >= a && t < b).length / (b - a) : 0;
+    const count = (ts: number[]) => countRateInRange(ts, a, b);
     const rms = rmsEnvelope(m.subarray(Math.floor(a * sr), Math.floor(b * sr)), sr, 1000 * (b - a), 1000 * (b - a))[0] ?? 0;
     feats.push({
       t: a,
@@ -168,10 +194,10 @@ export function describePcm(channels: Float32Array[], sampleRate: number, file =
   }
   bounds.push(nWin);
   // Sections and their families.
-    const maxRms = Math.max(-90, ...feats.map((f) => f.rmsDb));
-    const maxLow = Math.max(1e-9, ...feats.map((f) => f.sustainedLow));
-    const maxMid = Math.max(...feats.map((f) => f.tonalMid));
-    const maxHigh = Math.max(...feats.map((f) => f.tonalHigh));
+    const maxRms = maxVal(feats.map((f) => f.rmsDb), -90);
+    const maxLow = maxVal(feats.map((f) => f.sustainedLow), 1e-9);
+    const maxMid = maxVal(feats.map((f) => f.tonalMid));
+    const maxHigh = maxVal(feats.map((f) => f.tonalHigh));
     const sections: Section[] = [];
     const signatures: number[][] = [];
     for (let s = 0; s < bounds.length - 1; s++) {
@@ -221,7 +247,7 @@ export function describePcm(channels: Float32Array[], sampleRate: number, file =
     keyConfidence: key.confidence,
     lufs: loud.integratedLufs,
     sections,
-    energySparkline: sparkline(sparkVals, Math.max(...sparkVals) - 30, Math.max(...sparkVals)),
+    energySparkline: sparkline(sparkVals, maxVal(sparkVals, -120) - 30, maxVal(sparkVals, -120)),
     summary: summaryParts.join(", "),
   };
 }

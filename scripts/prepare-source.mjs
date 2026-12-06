@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, readdirSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -14,7 +14,10 @@ export function prepareSource(destination, root = process.cwd()) {
   const entries = ["src", "electron", "shared", "strudel", "vite.strudel.config.ts", "hydra", "vite.hydra.config.ts", "cli", "vite.cli-render.config.ts", "packaging", "docs", "scripts", "build", "assets", "public", ".github", "index.html",
     "LICENSE", "README.md", "third-party", "package.json", "bun.lock", "tsconfig.json",
     "tsconfig.node.json", "vite.config.ts", "electron-builder.json"];
-  const excluded = new Set([".git", "node_modules", ".tmp", ".env", ".npmrc", ".DS_Store"]);
+  const excluded = new Set([".git", "node_modules", ".tmp", ".env", ".npmrc", ".yarnrc", ".pypirc", ".netrc", ".DS_Store"]);
+  const sensitiveExt = /\.(p8|p12|pem|key|mobileprovision|cer|crt|jks|keystore)$/i;
+  const isExcludedName = (entryName) =>
+    excluded.has(entryName) || entryName.startsWith(".env.") || sensitiveExt.test(entryName);
   // Symlinks are followed only while their target stays inside `boundary` (the
   // checkout, or the dependency's own directory); links that escape it, dangling
   // links and excluded names (also as link targets) are skipped.
@@ -28,7 +31,7 @@ export function prepareSource(destination, root = process.cwd()) {
         try {
           const real = realpathSync(path);
           const target = name(real);
-          return (real === limit || real.startsWith(prefix)) && !(real !== path && path.startsWith(real + sep)) && !excluded.has(base) && !excluded.has(target) && !base.startsWith(".env.") && !target.startsWith(".env.");
+          return (real === limit || real.startsWith(prefix)) && !(real !== path && path.startsWith(real + sep)) && !isExcludedName(base) && !isExcludedName(target);
         } catch { return false; }
       } });
   };
@@ -49,11 +52,32 @@ export function prepareSource(destination, root = process.cwd()) {
   if (rootPackage.dependencies?.["@strudel/web"]) {
     const upstream = JSON.parse(readFileSync(join(root, "third-party/strudel-source.json"), "utf8"));
     if (rootPackage.dependencies["@strudel/web"] !== upstream.version) throw new Error("Update the preferred-form Strudel source pin with the package version.");
+    if (!/^[0-9a-f]{40}$/.test(upstream.commit ?? "")) throw new Error("Invalid Strudel source commit pin.");
+    if (!/^[0-9a-f]{64}$/.test(upstream.sha256 ?? "")) throw new Error("Invalid Strudel source sha256 pin.");
+    const parsedUrl = URL.parse(upstream.url ?? "");
+    if (!parsedUrl || parsedUrl.protocol !== "https:" || parsedUrl.username || parsedUrl.password) {
+      throw new Error("Invalid Strudel source URL pin (must be credential-free https://).");
+    }
     const cache = join(root, ".tmp/upstream", "strudel-" + upstream.commit + ".tar.gz");
     mkdirSync(dirname(cache), { recursive: true });
     // A partial or corrupt earlier download must not count as a cache hit.
     const cached = existsSync(cache) ? createHash("sha256").update(readFileSync(cache)).digest("hex") : null;
-    if (cached !== upstream.sha256) execFileSync("curl", ["--fail", "--location", "--silent", "--show-error", "--max-time", "60", upstream.url, "-o", cache], { timeout: 65000, stdio: "inherit" });
+    if (cached !== upstream.sha256) {
+      const tmpCache = `${cache}.${process.pid}.${Date.now()}.tmp`;
+      try {
+        execFileSync(
+          "curl",
+          ["--fail", "--location", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "262144000", "--silent", "--show-error", "--max-time", "60", parsedUrl.href, "-o", tmpCache],
+          { timeout: 65000, stdio: "inherit" },
+        );
+        const digest = createHash("sha256").update(readFileSync(tmpCache)).digest("hex");
+        if (digest !== upstream.sha256) throw new Error("Preferred-form Strudel source checksum mismatch.");
+        renameSync(tmpCache, cache);
+      } catch (error) {
+        rmSync(tmpCache, { force: true });
+        throw error;
+      }
+    }
     const digest = createHash("sha256").update(readFileSync(cache)).digest("hex");
     if (digest !== upstream.sha256) throw new Error("Preferred-form Strudel source checksum mismatch.");
     mkdirSync(join(destination, "upstream"), { recursive: true });
@@ -80,9 +104,18 @@ export function prepareSource(destination, root = process.cwd()) {
     copy(directory, join(source, "dependencies", key));
     inventory.push({ name: pkg.name, version: pkg.version, license: pkg.license ?? null, repository: pkg.repository ?? null });
     notices += "\n=== " + pkg.name + " " + pkg.version + " (" + JSON.stringify(pkg.license ?? "undeclared") + ") ===\n";
+    const dirPrefix = directory.endsWith(sep) ? directory : directory + sep;
     for (const file of readdirSync(directory)) {
       if (/^(license|copying|notice|authors)([._-]|$)/i.test(file)) {
-        try { notices += "\n--- " + file + " ---\n" + readFileSync(join(directory, file), "utf8") + "\n"; } catch (error) { throw new Error("Unreadable notice entry " + join(directory, file) + ": " + error.message); }
+        const entryPath = join(directory, file);
+        let realEntry;
+        try {
+          realEntry = realpathSync(entryPath);
+          if (!realEntry.startsWith(dirPrefix) || !statSync(realEntry).isFile()) continue;
+        } catch {
+          continue;
+        }
+        try { notices += "\n--- " + file + " ---\n" + readFileSync(realEntry, "utf8") + "\n"; } catch (error) { throw new Error("Unreadable notice entry " + entryPath + ": " + error.message); }
       }
     }
     const requiredPeerDependencies = Object.fromEntries(Object.entries(pkg.peerDependencies ?? {}).filter(([name]) => !pkg.peerDependenciesMeta?.[name]?.optional));

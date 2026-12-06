@@ -423,3 +423,108 @@ test("CLI lookups reject Object.prototype property names cleanly", () => {
     assert.match(e.stderr ?? "", /unknown command "constructor"/);
   }
 });
+
+test("CLI args parser blocks prototype flag names and non-finite numbers", async () => {
+  const { ArgError, parseArgs } = await import("../args.ts");
+  const specs = { out: { type: "string" as const }, bpm: { type: "number" as const }, stems: { type: "boolean" as const } };
+  assert.throws(() => parseArgs(["--toString", "evil"], specs), ArgError);
+  assert.throws(() => parseArgs(["--constructor", "evil"], specs), ArgError);
+  assert.throws(() => parseArgs(["--__proto__", "evil"], specs), ArgError);
+  assert.throws(() => parseArgs(["--no-toString"], specs), ArgError);
+  assert.throws(() => parseArgs(["--bpm", "1e999"], specs), /finite number/);
+  assert.throws(() => parseArgs(["--bpm", "-1e999"], specs), /finite number/);
+});
+
+test("mixcheck stemPaths blocks escaping manifests/globs, caps stem count, and prevents prototype collisions", async () => {
+  const { MAX_STEMS, MAX_STEMS_MANIFEST_BYTES, mixcheck, parseLabels, parseRoles, stemPaths } = await import("../mixcheck.ts");
+  const { mkdirSync, symlinkSync } = await import("node:fs");
+  const dir = makeTempDir("omnisynth-stems-p7-");
+  try {
+    const stemsDir = join(dir, "stems");
+    const outsideDir = join(dir, "outside");
+    mkdirSync(stemsDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    // 1. Prototype-named stem (constructor.wav) must keep string name and auto-detected role.
+    writeFileSync(join(stemsDir, "constructor.wav"), "dummy");
+    const labels = parseLabels([]);
+    const roles = parseRoles([]);
+    const list1 = stemPaths([stemsDir], join(stemsDir, "mix.wav"), labels);
+    assert.equal(list1.length, 1);
+    assert.equal(list1[0].name, "constructor");
+    assert.equal(typeof list1[0].name, "string");
+
+    const sr = 8000;
+    const tone = Float32Array.from({ length: sr * 2 }, (_, i) => 0.2 * Math.sin((2 * Math.PI * 220 * i) / sr));
+    const rep = mixcheck(
+      { name: "mix.wav", path: "mix.wav", channels: [tone], sampleRate: sr },
+      { stems: [{ name: "constructor", path: "constructor.wav", channels: [tone], sampleRate: sr }], roles },
+    );
+    assert.equal(rep.stems?.[0].roleFrom, "auto");
+    assert.equal(typeof rep.stems?.[0].role, "string");
+
+    // 2. Directory glob mode rejects symlinks escaping stems directory.
+    const outsideWav = join(outsideDir, "secret.wav");
+    writeFileSync(outsideWav, "outside");
+    symlinkSync(outsideWav, join(stemsDir, "escape.wav"));
+    assert.throws(() => stemPaths([stemsDir], join(stemsDir, "mix.wav")), /escapes stems directory/);
+    rmSync(join(stemsDir, "escape.wav"));
+
+    // 3. Manifest mode rejects symlinked .stems.json escaping stems directory.
+    const outsideManifest = join(outsideDir, "evil.json");
+    writeFileSync(outsideManifest, JSON.stringify({ stems: [], intent: ["LEAKED"] }));
+    symlinkSync(outsideManifest, join(stemsDir, "mix.stems.json"));
+    assert.throws(() => stemPaths([stemsDir], join(stemsDir, "mix.wav")), /manifest escapes stems directory/);
+    rmSync(join(stemsDir, "mix.stems.json"));
+
+    // 4. Manifest mode rejects oversized manifest and excessive stem counts.
+    writeFileSync(join(stemsDir, "mix.stems.json"), JSON.stringify({ stems: Array.from({ length: MAX_STEMS + 1 }, () => ({ file: "constructor.wav" })) }));
+    assert.throws(() => stemPaths([stemsDir], join(stemsDir, "mix.wav")), /maximum/);
+    writeFileSync(join(stemsDir, "mix.stems.json"), " ".repeat(MAX_STEMS_MANIFEST_BYTES + 16));
+    assert.throws(() => stemPaths([stemsDir], join(stemsDir, "mix.wav")), /exceeds/);
+    rmSync(join(stemsDir, "mix.stems.json"));
+
+    if (process.platform === "darwin" || process.platform === "linux") {
+      execFileSync("mkfifo", [join(stemsDir, "mix.stems.json")]);
+      assert.throws(() => stemPaths([stemsDir], join(stemsDir, "mix.wav")), /not a regular file/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI DSP bounds prevent quadratic stalls, NaN at low sample rates, and extreme loudness targets", async () => {
+  const { bassHarmonicSupport, mixcheck } = await import("../mixcheck.ts");
+  const { describePcm } = await import("../describe.ts");
+  const { estimateKey, estimateTempo } = await import("../music-features.ts");
+  const { perWindow, windowGrid } = await import("../spectrum.ts");
+  const { normalizeLoudness } = await import("../dsp.ts");
+  const { master } = await import("../master.ts");
+
+  // 1. bassHarmonicSupport on valid 1000 Hz WAV never returns NaN.
+  const lowSr = 1000;
+  const bass = Float32Array.from({ length: lowSr * 30 }, (_, i) => Math.sin((2 * Math.PI * 80 * i) / lowSr) + 0.3 * Math.sin((2 * Math.PI * 320 * i) / lowSr));
+  const support = bassHarmonicSupport(bass, lowSr);
+  assert.ok(support === null || Number.isFinite(support), `expected finite or null, got ${String(support)}`);
+
+  // 2. perWindow scales linearly across 12,000 windows × 14,000 frames.
+  const grid = windowGrid(600, { windowSec: 0.05 });
+  const frames = Array.from({ length: 14_000 }, () => new Float64Array(6));
+  const t0 = performance.now();
+  perWindow(frames, 2048 / 48000, 4096 / 48000, grid);
+  assert.ok(performance.now() - t0 < 500, "perWindow should complete quickly");
+
+  // 3. Invalid sample rates rejected cleanly without infinite loops or NaN.
+  assert.throws(() => mixcheck({ name: "bad.wav", path: "bad.wav", channels: [new Float32Array(128)], sampleRate: 0 }), /invalid sample rate/);
+  assert.throws(() => describePcm([new Float32Array(128)], 0), /invalid sample rate/);
+  assert.equal(estimateTempo([new Float32Array(4096)], 0).bpm, null);
+  assert.equal(estimateKey([new Float32Array(4096)], 0).key, null);
+
+  // 4. normalizeLoudness and master reject out-of-range LUFS/ceiling targets.
+  const sr = 8000;
+  const tone = Float32Array.from({ length: sr * 2 }, (_, i) => 0.2 * Math.sin((2 * Math.PI * 440 * i) / sr));
+  assert.throws(() => normalizeLoudness([Float32Array.from(tone)], sr, 1000, -1), /targetLufs/);
+  assert.throws(() => normalizeLoudness([Float32Array.from(tone)], sr, -14, -100), /ceilingDb/);
+  assert.throws(() => master([Float32Array.from(tone)], sr, { lufs: 500 }), /lufs/);
+  assert.throws(() => master([Float32Array.from(tone)], sr, { ceilingDb: -100 }), /ceilingDb/);
+});

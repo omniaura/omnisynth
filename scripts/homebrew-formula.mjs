@@ -23,8 +23,18 @@ export function renderHomebrew(kind, { version, sha256, url }) {
   replace(/^  sha256 ".*"$/m, `  sha256 "${sha256}"`, "sha256");
   if (kind === "formula") {
     const tarball = url ?? `https://github.com/omniaura/omnisynth/releases/download/v${version}/omnisynth-cli-${version}.tar.gz`;
-    // The URL lands in a Ruby double-quoted string: refuse anything that could escape it or interpolate.
-    if (!/^(https|file):\/\/[^\s"\\#]+$/.test(tarball)) throw new Error(`unsafe formula url: ${tarball}`);
+    // The URL lands in a Ruby double-quoted string: refuse control chars, credentials,
+    // non-https/file schemes, or anything that could escape or interpolate in Ruby.
+    const parsedUrl = URL.parse(tarball);
+    if (
+      !/^(https|file):\/\/[^\s"\\#\x00-\x1f\x7f]+$/.test(tarball) ||
+      !parsedUrl ||
+      (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "file:") ||
+      parsedUrl.username ||
+      parsedUrl.password
+    ) {
+      throw new Error(`unsafe formula url: ${tarball}`);
+    }
     replace(/^  url ".*"$/m, `  url "${tarball}"`, "url");
   } else {
     replace(/^  version ".*"$/m, `  version "${version}"`, "version");

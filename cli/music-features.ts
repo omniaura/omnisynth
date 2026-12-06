@@ -77,6 +77,7 @@ function fft(re: Float64Array, im: Float64Array): void {
  * not fold into the onset band the tempo estimate listens to.
  */
 function monoDown(channels: Float32Array[], sampleRate: number, opts: { start?: number; end?: number; antialias?: boolean } = {}): { x: Float32Array; sr: number } {
+  if (!channels.length || !Number.isFinite(sampleRate) || sampleRate <= 0) return { x: new Float32Array(0), sr: 0 };
   const factor = Math.max(1, Math.round(sampleRate / 22050));
   const total = channels[0]?.length ?? 0;
   const start = Math.max(0, Math.min(total, opts.start ?? 0));
@@ -86,7 +87,7 @@ function monoDown(channels: Float32Array[], sampleRate: number, opts: { start?: 
   const mono = (j: number) => {
     if (j < 0 || j >= total) return 0;
     let acc = 0;
-    for (const c of channels) acc += c[j];
+    for (const c of channels) acc += j < c.length ? c[j] : 0;
     return acc / channels.length;
   };
   if (!opts.antialias || factor === 1) {
@@ -151,11 +152,12 @@ function stft(x: Float32Array, sr: number, size: number, hop: number, maxFrames 
 }
 
 export function estimateTempo(channels: Float32Array[], sampleRate: number): TempoEstimate {
+  if (!channels.length || !Number.isFinite(sampleRate) || sampleRate <= 0) return { bpm: null, confidence: 0, alternative: null };
   const total = channels[0]?.length ?? 0;
   const span = Math.min(total, Math.round(TEMPO_WINDOW_SECONDS * sampleRate));
   const start = Math.floor((total - span) / 2);
   const { x, sr } = monoDown(channels, sampleRate, { start, end: start + span, antialias: true });
-  if (x.length < sr * 4) return { bpm: null, confidence: 0, alternative: null };
+  if (sr <= 0 || x.length < sr * 4) return { bpm: null, confidence: 0, alternative: null };
   const size = 1024;
   const hop = 256;
   const fps = sr / hop;
@@ -254,9 +256,10 @@ function pearson(a: number[], b: number[]): number {
 }
 
 export function estimateKey(channels: Float32Array[], sampleRate: number): KeyEstimate {
+  if (!channels.length || !Number.isFinite(sampleRate) || sampleRate <= 0) return { key: null, confidence: 0, alternatives: [] };
   const { x, sr } = monoDown(channels, sampleRate);
   const size = 8192;
-  if (x.length < Math.max(sr, size)) return { key: null, confidence: 0, alternatives: [] };
+  if (sr <= 0 || x.length < Math.max(sr, size)) return { key: null, confidence: 0, alternatives: [] };
   const spec = stft(x, sr, size, 4096, 1500);
   const chroma = new Array(12).fill(0);
   const bass = new Array(12).fill(0);

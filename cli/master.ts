@@ -404,6 +404,12 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
   const target = o.target ?? "balanced";
   const lufsTarget = o.lufs ?? -14;
   const ceiling = o.ceilingDb ?? -1;
+  if (!Number.isFinite(lufsTarget) || lufsTarget < -70 || lufsTarget > 0) {
+    throw new Error(`master: lufs must be between -70 and 0 (got ${lufsTarget})`);
+  }
+  if (!Number.isFinite(ceiling) || ceiling < -60 || ceiling > 0) {
+    throw new Error(`master: ceilingDb must be between -60 and 0 (got ${ceiling})`);
+  }
   const changes: string[] = [];
   const warnings: string[] = [];
   const inputLufs = integratedLoudness(channels, sampleRate);

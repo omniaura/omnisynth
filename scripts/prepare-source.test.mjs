@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -16,10 +16,17 @@ test("source bundle includes transitive production source and notices, excludes 
     write("vite.hydra.config.ts", "original visualizer build config");
     write("src/.env.production", "PRIVATE FIXTURE DO NOT PACKAGE");
     write(".env", "PRIVATE FIXTURE DO NOT PACKAGE");
+    write("build/AuthKey_TEST1234.p8", "PRIVATE SIGNING KEY FIXTURE");
+    write("build/cert.p12", "PRIVATE CERT FIXTURE");
+    write("scripts/signing.pem", "PRIVATE PEM FIXTURE");
+    write("scripts/secret.key", "PRIVATE KEY FIXTURE");
     write("third-party/midi-gen-MIT.txt", "Original MIT fixture");
+    write("outside-secret.txt", "SECRET OUTSIDE PACKAGE DIR");
     write("node_modules/synth/package.json", JSON.stringify({ name: "synth", version: "1", license: "AGPL-3.0-only", dependencies: { oscillator: "2" } }));
     write("node_modules/synth/index.js", "synth source");
     write("node_modules/synth/LICENSE", "upstream AGPL fixture");
+    symlinkSync(join(root, "outside-secret.txt"), join(root, "node_modules/synth/NOTICE-escape"));
+    mkdirSync(join(root, "node_modules/synth/LICENSE-dir"), { recursive: true });
     write("node_modules/synth/.npmrc", "PRIVATE FIXTURE DO NOT PACKAGE");
     write("node_modules/oscillator/package.json", JSON.stringify({ name: "oscillator", version: "2", license: "MIT" }));
     write("node_modules/oscillator/index.js", "oscillator source");
@@ -32,10 +39,16 @@ test("source bundle includes transitive production source and notices, excludes 
     assert.equal(readFileSync(join(out, "source/vite.hydra.config.ts"), "utf8"), "original visualizer build config");
     assert.equal(existsSync(join(out, "source/src/.env.production")), false);
     assert.equal(existsSync(join(out, "source/.env")), false);
+    assert.equal(existsSync(join(out, "source/build/AuthKey_TEST1234.p8")), false);
+    assert.equal(existsSync(join(out, "source/build/cert.p12")), false);
+    assert.equal(existsSync(join(out, "source/scripts/signing.pem")), false);
+    assert.equal(existsSync(join(out, "source/scripts/secret.key")), false);
     assert.equal(existsSync(join(out, "source/dependencies/synth@1/.npmrc")), false);
     assert.equal(existsSync(join(out, "source/dependencies/builder@1")), false);
-    assert.match(readFileSync(join(out, "THIRD_PARTY_NOTICES.txt"), "utf8"), /upstream AGPL fixture/);
-    assert.match(readFileSync(join(out, "THIRD_PARTY_NOTICES.txt"), "utf8"), /Original MIT fixture/);
+    const notices = readFileSync(join(out, "THIRD_PARTY_NOTICES.txt"), "utf8");
+    assert.match(notices, /upstream AGPL fixture/);
+    assert.match(notices, /Original MIT fixture/);
+    assert.equal(notices.includes("SECRET OUTSIDE PACKAGE DIR"), false);
     rmSync(join(root, "node_modules/oscillator"), { recursive: true });
     assert.throws(() => prepareSource(join(root, ".tmp", "incomplete"), root), /Missing production dependency: oscillator/);
   } finally { rmSync(root, { recursive: true, force: true }); }

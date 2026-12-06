@@ -31,17 +31,19 @@ const NUMBER = /^[-+]?(\d+(\.\d*)?|\.\d+)(e[-+]?\d+)?$/i;
 function coerce(name: string, spec: FlagSpec, raw: string): string | number {
   if (spec.type === "number") {
     if (!NUMBER.test(raw.trim())) throw new ArgError(`--${name} expects a number, got "${raw}"`);
-    return Number(raw);
+    const n = Number(raw);
+    if (!Number.isFinite(n)) throw new ArgError(`--${name} must be a finite number, got "${raw}"`);
+    return n;
   }
   return raw;
 }
 
 export function parseArgs(argv: string[], specs: FlagSpecs): ParsedArgs {
   const positionals: string[] = [];
-  const flags: Record<string, FlagValue> = {};
+  const flags = Object.create(null) as Record<string, FlagValue>;
   const set = (name: string, spec: FlagSpec, value: string | number | boolean) => {
     if (spec.multiple) {
-      const list = (flags[name] as Array<string | number> | undefined) ?? [];
+      const list = (Object.hasOwn(flags, name) ? (flags[name] as Array<string | number>) : undefined) ?? [];
       list.push(value as string | number);
       flags[name] = list;
     } else flags[name] = value;
@@ -68,13 +70,16 @@ export function parseArgs(argv: string[], specs: FlagSpecs): ParsedArgs {
       flags.help = true;
       continue;
     }
-    let spec = specs[name];
-    if (!spec && name.startsWith("no-") && specs[name.slice(3)]?.type === "boolean") {
-      name = name.slice(3);
-      spec = specs[name];
-      if (inline !== undefined) throw new ArgError(`--no-${name} does not take a value`);
-      flags[name] = false;
-      continue;
+    let spec = Object.hasOwn(specs, name) ? specs[name] : undefined;
+    if (!spec && name.startsWith("no-")) {
+      const base = name.slice(3);
+      if (Object.hasOwn(specs, base) && specs[base].type === "boolean") {
+        name = base;
+        spec = specs[name];
+        if (inline !== undefined) throw new ArgError(`--no-${name} does not take a value`);
+        flags[name] = false;
+        continue;
+      }
     }
     if (!spec) throw new ArgError(`unknown flag --${name}`);
     if (spec.type === "boolean") {
@@ -98,18 +103,18 @@ export function parseArgs(argv: string[], specs: FlagSpecs): ParsedArgs {
 }
 
 export function str(flags: Record<string, FlagValue>, name: string): string | undefined {
-  const v = flags[name];
+  const v = Object.hasOwn(flags, name) ? flags[name] : undefined;
   return typeof v === "string" ? v : undefined;
 }
 export function num(flags: Record<string, FlagValue>, name: string): number | undefined {
-  const v = flags[name];
+  const v = Object.hasOwn(flags, name) ? flags[name] : undefined;
   return typeof v === "number" ? v : undefined;
 }
 export function bool(flags: Record<string, FlagValue>, name: string): boolean {
-  return flags[name] === true;
+  return Object.hasOwn(flags, name) && flags[name] === true;
 }
 export function list(flags: Record<string, FlagValue>, name: string): string[] {
-  const v = flags[name];
+  const v = Object.hasOwn(flags, name) ? flags[name] : undefined;
   return Array.isArray(v) ? v.map(String) : typeof v === "string" ? [v] : [];
 }
 

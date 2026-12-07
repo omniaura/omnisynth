@@ -16,6 +16,7 @@ const CHANNEL = "omnisynth-hydra";
 const _ObjectHasOwn = Object.hasOwn;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _isSafeInteger = Number.isSafeInteger;
 const _isFinite = Number.isFinite;
 const _isArray = Array.isArray;
@@ -62,9 +63,15 @@ interface HydraSynth {
   hush: () => void;
 }
 
+const MAX_HYDRA_DIM = 4096;
+const capDim = (v: unknown, fallback: number) => {
+  const n = typeof v === "number" && _isFinite(v) ? v : fallback;
+  return _MathMax(1, _MathMin(MAX_HYDRA_DIM, _MathFloor(n)));
+};
+
 const canvas = document.getElementById("hydra") as HTMLCanvasElement;
-canvas.width = window.innerWidth;
-canvas.height = window.innerHeight;
+canvas.width = capDim(window.innerWidth, 1);
+canvas.height = capDim(window.innerHeight, 1);
 const hydra = new Hydra({
   canvas,
   detectAudio: false,
@@ -76,8 +83,8 @@ const hydra = new Hydra({
   precision: "mediump",
 });
 window.addEventListener("resize", () => {
-  canvas.width = window.innerWidth;
-  canvas.height = window.innerHeight;
+  canvas.width = capDim(window.innerWidth, 1);
+  canvas.height = capDim(window.innerHeight, 1);
   hydra.setResolution(canvas.width, canvas.height);
 });
 
@@ -94,24 +101,55 @@ const audio = {
 };
 
 const synth = hydra.synth as unknown as HydraSynth;
-// Cap setResolution and exposed output/source resize methods so untrusted sketches cannot allocate giant WebGL framebuffers.
-const MAX_HYDRA_DIM = 4096;
-const capDim = (v: unknown, fallback: number) => {
-  const n = typeof v === "number" && _isFinite(v) ? v : fallback;
-  return _MathMax(1, _MathMin(MAX_HYDRA_DIM, _MathFloor(n)));
+// Cap setResolution and exposed output/source/framebuffer resize methods (including shared prototypes,
+// locked non-writable/non-configurable) so untrusted sketches cannot allocate giant WebGL framebuffers.
+const wrappedObjs = new WeakMap<object, Set<string>>();
+const wrapMethodCapped = (target: object, method: "resize" | "setResolution") => {
+  let seen = wrappedObjs.get(target);
+  if (seen?.has(method)) return;
+  const desc = _ObjectGetOwnPropertyDescriptor(target, method);
+  if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+  const orig = desc.value as (this: unknown, w: number, h: number) => unknown;
+  _ObjectDefineProperty(target, method, {
+    configurable: false,
+    writable: false,
+    enumerable: desc.enumerable ?? false,
+    value(this: unknown, w: unknown, h: unknown) {
+      return orig.call(this, capDim(w, canvas.width), capDim(h, canvas.height));
+    },
+  });
+  if (!seen) {
+    seen = new Set<string>();
+    wrappedObjs.set(target, seen);
+  }
+  seen.add(method);
 };
-const capResize = (obj: { resize?: unknown }) => {
-  if (obj && typeof obj.resize === "function") {
-    const orig = (obj.resize as (w: number, h: number) => unknown).bind(obj);
-    obj.resize = (w: unknown, h: unknown) => orig(capDim(w, canvas.width), capDim(h, canvas.height));
+const capResize = (obj: object | null | undefined) => {
+  if (!obj || typeof obj !== "object") return;
+  const proto = _ObjectGetPrototypeOf(obj) as object | null;
+  if (proto && proto !== Object.prototype) wrapMethodCapped(proto, "resize");
+  wrapMethodCapped(obj, "resize");
+  const fbos = (obj as { fbos?: unknown }).fbos;
+  if (_isArray(fbos)) {
+    for (let i = 0; i < fbos.length; i++) {
+      const fbo = fbos[i];
+      if (fbo && (typeof fbo === "object" || typeof fbo === "function")) {
+        wrapMethodCapped(fbo as object, "resize");
+      }
+    }
   }
 };
-if (typeof synth.setResolution === "function") {
-  const origSetResolution = synth.setResolution.bind(synth) as (w: number, h: number) => unknown;
-  synth.setResolution = (w: unknown, h: unknown) => origSetResolution(capDim(w, canvas.width), capDim(h, canvas.height));
+const hydraRec = hydra as unknown as Record<string, unknown>;
+const hydraProto = _ObjectGetPrototypeOf(hydra) as object | null;
+if (hydraProto && hydraProto !== Object.prototype) wrapMethodCapped(hydraProto, "setResolution");
+wrapMethodCapped(hydraRec, "setResolution");
+wrapMethodCapped(synth as unknown as object, "setResolution");
+for (const targets of [hydraRec.o, hydraRec.s, synth.o, synth.s]) {
+  if (_isArray(targets)) targets.forEach((t) => capResize(t as object));
 }
-for (const targets of [synth.o, synth.s]) {
-  if (_isArray(targets)) targets.forEach((t) => capResize(t as { resize?: unknown }));
+for (let i = 0; i < 4; i++) {
+  capResize(synth[`o${i}`] as object | undefined);
+  capResize(synth[`s${i}`] as object | undefined);
 }
 // Sketches run inside `with (scope)`: Hydra sources/outputs are bound to the
 // synth, while `time`, `bpm`, `a` and `level` resolve live on every frame so

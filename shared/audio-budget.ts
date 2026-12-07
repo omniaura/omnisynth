@@ -1938,9 +1938,8 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
                 }
                 list[list.length] = { startTime: start, samples };
               }
-            }
-            return ret;
-          } catch (err) {
+              return ret;
+            } catch (err) {
             update.rollback();
             throw err;
           }

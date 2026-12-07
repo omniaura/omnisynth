@@ -415,9 +415,9 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     const hydraFrame = page.frames().find((f) => f !== page.mainFrame());
     assert.ok(hydraFrame, "hydra iframe present");
     const bitmapCheck = await hydraFrame!.evaluate(async () => {
-      const src = document.createElement("canvas");
-      src.width = 16;
-      src.height = 16;
+      const src = new Image();
+      src.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='5000' height='16'/%3E";
+      await src.decode();
       const bm1 = await createImageBitmap(src, { resizeWidth: 65535, resizeHeight: 65535 });
       const r1 = { w: bm1.width, h: bm1.height };
       bm1.close();

@@ -231,11 +231,35 @@ for (const blockedKey of [
       },
     });
   };
+  const capContextGetImageData = (proto: object | undefined) => {
+    if (!proto) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, "getImageData");
+    if (!desc || typeof desc.value !== "function") return;
+    const orig = desc.value as (...args: unknown[]) => ImageData;
+    _ObjectDefineProperty(proto, "getImageData", {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable ?? true,
+      value(this: unknown, ...args: unknown[]) {
+        if (args.length >= 4) {
+          for (const index of [2, 3]) {
+            const dimension = _Number(args[index]);
+            args[index] = _isFinite(dimension) && _MathAbs(dimension) > MAX_HYDRA_DIM
+              ? (dimension < 0 ? -MAX_HYDRA_DIM : MAX_HYDRA_DIM)
+              : dimension;
+          }
+        }
+        return _ReflectApply(orig, this, args);
+      },
+    });
+  };
   if (typeof CanvasRenderingContext2D !== "undefined") {
     capContextCreateImageData(CanvasRenderingContext2D.prototype);
+    capContextGetImageData(CanvasRenderingContext2D.prototype);
   }
   if (typeof OffscreenCanvasRenderingContext2D !== "undefined") {
     capContextCreateImageData(OffscreenCanvasRenderingContext2D.prototype);
+    capContextGetImageData(OffscreenCanvasRenderingContext2D.prototype);
   }
   const origCreateImageBitmap = typeof createImageBitmap === "function" ? createImageBitmap : undefined;
   if (origCreateImageBitmap) {
@@ -301,6 +325,9 @@ for (const blockedKey of [
             resizeH = capDim((MAX_HYDRA_DIM * srcH) / srcW, 1);
           }
         }
+      } else if (hasW !== hasH) {
+        if (resizeW !== undefined) resizeH = MAX_HYDRA_DIM;
+        else resizeW = MAX_HYDRA_DIM;
       }
       if (resizeW !== undefined) clean.resizeWidth = resizeW;
       if (resizeH !== undefined) clean.resizeHeight = resizeH;
@@ -330,7 +357,22 @@ for (const blockedKey of [
       if (args.length === 2 && args[1] !== undefined) {
         const image = args[0];
         const srcDims = readBitmapSourceDims(image);
-        return _ReflectApply(origCreateImageBitmap, this, [image, sanitizeBitmapOptions(args[1], srcDims)]);
+        const bitmapOptions = sanitizeBitmapOptions(args[1], srcDims);
+        if (
+          srcDims &&
+          (srcDims[0] > MAX_HYDRA_DIM || srcDims[1] > MAX_HYDRA_DIM) &&
+          bitmapOptions?.resizeWidth === undefined &&
+          bitmapOptions?.resizeHeight === undefined
+        ) {
+          throw new _RangeError(`createImageBitmap source must not exceed ${MAX_HYDRA_DIM}.`);
+        }
+        return _ReflectApply(origCreateImageBitmap, this, [image, bitmapOptions]);
+      }
+      if (args.length === 1 || (args.length === 2 && args[1] === undefined)) {
+        const srcDims = readBitmapSourceDims(args[0]);
+        if (srcDims && (srcDims[0] > MAX_HYDRA_DIM || srcDims[1] > MAX_HYDRA_DIM)) {
+          throw new _RangeError(`createImageBitmap source must not exceed ${MAX_HYDRA_DIM}.`);
+        }
       }
       return _ReflectApply(origCreateImageBitmap, this, args);
     };

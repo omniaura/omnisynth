@@ -1675,6 +1675,21 @@ test("Pass 14: shared sandbox tag checks, cumulative graphics/WebGL budgets, ADT
   assert.equal(longFallback.ok, true);
   if (longFallback.ok) assert.equal(longFallback.samples, 170 * 2304);
 
+  // Confirmed ADTS stream (2+ chained frames) that loses framing into MP3 bytes must fail closed (no MP3 fallback).
+  const chainedAdtsThenMp3 = new Uint8Array(32 + 417 * 2);
+  chainedAdtsThenMp3.set(adtsFrameA, 0);
+  chainedAdtsThenMp3.set(adtsFrameB, 16);
+  chainedAdtsThenMp3.set([0xff, 0xfb, 0x90, 0x00], 32);
+  chainedAdtsThenMp3.set([0xff, 0xfb, 0x90, 0x00], 32 + 417);
+  assert.equal(estimateEncodedAudioSamples(chainedAdtsThenMp3, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, false);
+
+  // Polyglot with 1 leading ADTS frame + gap (>256 non-MP3 bytes) + MP3 frame + hidden ADTS frames must fail closed.
+  const polyglot = new Uint8Array(12 + 417 + 1024);
+  polyglot.set(falseAdts, 0);
+  polyglot.set([0xff, 0xfb, 0x90, 0x00], 12);
+  for (let off = 12 + 417; off + 16 <= polyglot.length; off += 16) polyglot.set(adtsFrameA, off);
+  assert.equal(estimateEncodedAudioSamples(polyglot, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, false);
+
   // 5. Main-renderer analyzeAudio rejects crafted oversized WAV, FLAC, and ADTS AAC attachments BEFORE calling Web Audio.
   const bigWav = new Uint8Array(44);
   const bdv = new DataView(bigWav.buffer);

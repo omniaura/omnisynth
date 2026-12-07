@@ -1245,14 +1245,38 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       `,
     );
     assert.equal(r1.ok, true, r1.error ?? "");
-    // Stop r1 playback before intentionally exhausting the 32M audio sample budget below so background
-    // Superdough scheduler ticks (e.g. lazy reverb ConvolverNode creation) cannot race on slow CI runners.
-    const r1Stop = await stopStrudel();
-    assert.equal(r1Stop.ok, true, r1Stop.error ?? "");
-
-    // 1b. Verify cumulative live sample budget, rollback on native failure, GC release, and pre-decode decodeAudioData bounds inside the Strudel frame.
     const strudelFrame = page.frames().find((f) => f !== page.mainFrame());
     assert.ok(strudelFrame, "strudel iframe present");
+    // Wait for r1's cycle-0 `.room(0.2)` reverb ConvolverNode IR OfflineAudioContext to finish
+    // assigning `convolver.buffer`, then stop playback before intentionally exhausting the 32M
+    // audio sample budget below (otherwise `reverbGen.oncomplete` can race and throw an uncaught
+    // pageerror on slower CI runners).
+    const reverbReady = await strudelFrame!.evaluate(async () => {
+      type OrbitLike = { reverbNode?: ConvolverNode | null };
+      type ControllerLike = { nodes?: Record<string, OrbitLike | undefined> };
+      const getCtrl = (globalThis as Record<string, unknown>).getSuperdoughAudioController as
+        | (() => ControllerLike | undefined)
+        | undefined;
+      if (typeof getCtrl !== "function") return false;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const orbits = Object.values(getCtrl()?.nodes ?? {});
+        if (orbits.some((o) => o?.reverbNode?.buffer != null) && !orbits.some((o) => o?.reverbNode != null && o.reverbNode.buffer == null)) {
+          return true;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      return false;
+    });
+    assert.equal(reverbReady, true, "Superdough r1 reverb ConvolverNode IR must settle before stopping");
+    const r1Stop = await stopStrudel();
+    assert.equal(r1Stop.ok, true, r1Stop.error ?? "");
+    // Drain any in-flight superdough microtask/callback triggered just before hush().
+    await strudelFrame!.evaluate(async () => {
+      await new Promise((r) => setTimeout(r, 25));
+    });
+
+    // 1b. Verify cumulative live sample budget, rollback on native failure, GC release, and pre-decode decodeAudioData bounds inside the Strudel frame.
     // Strudel runs cross-origin (OOPIF), so attach CDP to the iframe target itself to trigger V8 GC in its isolate.
     const cdp = await page.context().newCDPSession(strudelFrame!);
     const budgetCheck1 = await strudelFrame!.evaluate(async () => {

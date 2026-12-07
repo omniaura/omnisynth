@@ -952,7 +952,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     capContextGetImageData(OffscreenCanvasRenderingContext2D.prototype);
   }
 
-  // --- ImageBitmap source dim readers & createImageBitmap + ImageBitmap.prototype.close ---
+  // --- ImageBitmap source dim readers, Canvas2D image guards, & createImageBitmap + ImageBitmap.prototype.close ---
 
   const origImageBitmapWidthGet =
     typeof ImageBitmap !== "undefined" ? _ObjectGetOwnPropertyDescriptor(ImageBitmap.prototype, "width")?.get : undefined;
@@ -965,6 +965,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   const origImgNatHeightGet =
     typeof HTMLImageElement !== "undefined"
       ? _ObjectGetOwnPropertyDescriptor(HTMLImageElement.prototype, "naturalHeight")?.get
+      : undefined;
+  const origSvgImgHrefGet =
+    typeof SVGImageElement !== "undefined"
+      ? _ObjectGetOwnPropertyDescriptor(SVGImageElement.prototype, "href")?.get
       : undefined;
   const origVideoWidthGet =
     typeof HTMLVideoElement !== "undefined"
@@ -1029,6 +1033,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       return false;
     }
   };
+  const isNativeSvgImage = (source: unknown): boolean => hasNativeGetter(source, origSvgImgHrefGet);
   const isNativeTexImageSource = (source: unknown): boolean =>
     hasNativeGetter(source, origCanvasWidthGet) ||
     hasNativeGetter(source, origOffscreenWidthGet) ||
@@ -1037,6 +1042,52 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     hasNativeGetter(source, origImgNatWidthGet) ||
     hasNativeGetter(source, origVideoWidthGet) ||
     hasNativeGetter(source, origVfDisplayWidthGet);
+
+  const maxSourcePixels = maxDim * maxDim;
+  const assertSourceAreaWithinLimit = (
+    source: unknown,
+    label: string,
+    preReadDims?: [number, number] | null,
+  ): void => {
+    // SVGImageElement does not expose naturalWidth/naturalHeight and can rasterize arbitrary oversized SVGs even
+    // when its own width/height attributes are omitted (0x0), so reject SVGImageElement sources fail-closed.
+    if (isNativeSvgImage(source)) {
+      throw new _RangeError(`${label} does not allow SVGImageElement sources.`);
+    }
+    const srcDims = preReadDims !== undefined ? preReadDims : readBitmapSourceDims(source);
+    if (!srcDims) return;
+    if (srcDims[0] * srcDims[1] > maxSourcePixels || srcDims[0] > maxDim * 4 || srcDims[1] > maxDim * 4) {
+      throw new _RangeError(
+        `${label} source (${srcDims[0]}x${srcDims[1]}) exceeds maximum rasterization area.`,
+      );
+    }
+  };
+
+  const capContextImageSourceMethod = (proto: object | undefined, method: "drawImage" | "createPattern") => {
+    if (!proto) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, method);
+    if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+    const orig = desc.value as (...args: unknown[]) => unknown;
+    _ObjectDefineProperty(proto, method, {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable ?? true,
+      value(this: unknown, ...args: unknown[]) {
+        if (args.length >= 1) {
+          assertSourceAreaWithinLimit(args[0], method);
+        }
+        return _ReflectApply(orig, this, args);
+      },
+    });
+  };
+  if (typeof CanvasRenderingContext2D !== "undefined") {
+    capContextImageSourceMethod(CanvasRenderingContext2D.prototype, "drawImage");
+    capContextImageSourceMethod(CanvasRenderingContext2D.prototype, "createPattern");
+  }
+  if (typeof OffscreenCanvasRenderingContext2D !== "undefined") {
+    capContextImageSourceMethod(OffscreenCanvasRenderingContext2D.prototype, "drawImage");
+    capContextImageSourceMethod(OffscreenCanvasRenderingContext2D.prototype, "createPattern");
+  }
 
   if (NativeOffscreenCanvas && origOffscreenWidthGet && origOffscreenHeightGet) {
     const ttDesc = _ObjectGetOwnPropertyDescriptor(NativeOffscreenCanvas.prototype, "transferToImageBitmap");
@@ -1176,20 +1227,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       ]) as Promise<ImageBitmap>;
     };
 
-    const maxSourcePixels = maxDim * maxDim;
-    const assertSourceAreaWithinLimit = (srcDims: [number, number] | null): void => {
-      if (!srcDims) return;
-      if (srcDims[0] * srcDims[1] > maxSourcePixels || srcDims[0] > maxDim * 4 || srcDims[1] > maxDim * 4) {
-        throw new _RangeError(
-          `createImageBitmap source (${srcDims[0]}x${srcDims[1]}) exceeds maximum rasterization area.`,
-        );
-      }
-    };
-
     const cappedCreateImageBitmap = function (this: unknown, ...args: unknown[]) {
       if (args.length >= 5) {
         const image = args[0];
-        assertSourceAreaWithinLimit(readBitmapSourceDims(image));
+        assertSourceAreaWithinLimit(image, "createImageBitmap");
         const sx = _Number(args[1]);
         const sy = _Number(args[2]);
         const sw = clampSignedSpan(args[3]);
@@ -1205,7 +1246,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       if (args.length === 2 && args[1] !== undefined) {
         const image = args[0];
         const srcDims = readBitmapSourceDims(image);
-        assertSourceAreaWithinLimit(srcDims);
+        assertSourceAreaWithinLimit(image, "createImageBitmap", srcDims);
         const bitmapOptions = sanitizeBitmapOptions(args[1], srcDims);
         const hasResize = bitmapOptions?.resizeWidth !== undefined || bitmapOptions?.resizeHeight !== undefined;
         if (srcDims) {
@@ -1222,6 +1263,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       if (args.length === 1 || (args.length === 2 && args[1] === undefined)) {
         const image = args[0];
         const srcDims = readBitmapSourceDims(image);
+        assertSourceAreaWithinLimit(image, "createImageBitmap", srcDims);
         if (srcDims) {
           if (srcDims[0] > maxDim || srcDims[1] > maxDim) {
             throw new _RangeError(`createImageBitmap source must not exceed ${maxDim}.`);
@@ -1863,6 +1905,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           format = toGLenum(args[6]);
           type = toGLenum(args[7]);
           const src = args[8];
+          if (isNativeTexImageSource(src) || isNativeSvgImage(src)) {
+            assertSourceAreaWithinLimit(src, "WebGL texImage2D");
+          }
           const cleanSrc =
             src === null || src === undefined || isNativeBufferSource(src) || isNativeTexImageSource(src)
               ? src
@@ -1875,6 +1920,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           format = toGLenum(args[3]);
           type = toGLenum(args[4]);
           const dims = readBitmapSourceDims(args[5]);
+          assertSourceAreaWithinLimit(args[5], "WebGL texImage2D", dims);
           if (dims) {
             w = dims[0];
             h = dims[1];
@@ -1994,6 +2040,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           throw new _RangeError(`WebGL texImage3D allocation (${bytes} bytes) exceeds per-texture limit.`);
         }
         const src = args[9];
+        if (isNativeTexImageSource(src) || isNativeSvgImage(src)) {
+          assertSourceAreaWithinLimit(src, "WebGL texImage3D");
+        }
         const cleanSrc =
           src === null || src === undefined || isNativeBufferSource(src) || isNativeTexImageSource(src)
             ? src
@@ -2012,6 +2061,35 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           update.rollback();
           throw err;
         }
+      };
+    });
+
+    wrapMethod("texSubImage2D", (orig) => {
+      return function (this: unknown, ...args: unknown[]) {
+        if (args.length >= 9) {
+          const src = args[8];
+          if (isNativeTexImageSource(src) || isNativeSvgImage(src)) {
+            assertSourceAreaWithinLimit(src, "WebGL texSubImage2D");
+          }
+        } else if (args.length >= 7) {
+          const src = args[6];
+          if (isNativeTexImageSource(src) || isNativeSvgImage(src)) {
+            assertSourceAreaWithinLimit(src, "WebGL texSubImage2D");
+          }
+        }
+        return _ReflectApply(orig, this, args);
+      };
+    });
+
+    wrapMethod("texSubImage3D", (orig) => {
+      return function (this: unknown, ...args: unknown[]) {
+        if (args.length >= 11) {
+          const src = args[10];
+          if (isNativeTexImageSource(src) || isNativeSvgImage(src)) {
+            assertSourceAreaWithinLimit(src, "WebGL texSubImage3D");
+          }
+        }
+        return _ReflectApply(orig, this, args);
       };
     });
 

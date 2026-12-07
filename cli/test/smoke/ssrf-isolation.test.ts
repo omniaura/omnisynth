@@ -804,6 +804,99 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       } catch {
         hugeSvgResizeBlocked = true;
       }
+      // SVGImageElement (with or without explicit width/height) must be blocked in createImageBitmap,
+      // 2D drawImage/createPattern, and OffscreenCanvas2D, and oversized 8192x8192 HTMLImageElement must be
+      // blocked in 2D drawImage/createPattern and WebGL2 9-arg texImage2D / texSubImage2D.
+      const svgNs = "http://www.w3.org/2000/svg";
+      const svgRoot = document.createElementNS(svgNs, "svg");
+      const svgImg = document.createElementNS(svgNs, "image");
+      svgImg.setAttribute("href", "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/%3E");
+      svgImg.setAttribute("width", "16384");
+      svgImg.setAttribute("height", "16384");
+      const svgImgNoAttr = document.createElementNS(svgNs, "image");
+      svgImgNoAttr.setAttribute("href", "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/%3E");
+      svgRoot.appendChild(svgImg);
+      svgRoot.appendChild(svgImgNoAttr);
+      document.body.appendChild(svgRoot);
+      await new Promise((r) => setTimeout(r, 80));
+      let svgImgPlainBlocked = false;
+      try {
+        const bm = await createImageBitmap(svgImg);
+        bm.close();
+      } catch {
+        svgImgPlainBlocked = true;
+      }
+      let svgImgCropBlocked = false;
+      try {
+        const bm = await createImageBitmap(svgImgNoAttr, 0, 0, 16, 16);
+        bm.close();
+      } catch {
+        svgImgCropBlocked = true;
+      }
+      let svgImgResizeBlocked = false;
+      try {
+        const bm = await createImageBitmap(svgImgNoAttr, { resizeWidth: 16, resizeHeight: 16 });
+        bm.close();
+      } catch {
+        svgImgResizeBlocked = true;
+      }
+      const c2d = document.createElement("canvas");
+      c2d.width = 16;
+      c2d.height = 16;
+      const ctx2d = c2d.getContext("2d")!;
+      let drawHugeSvgBlocked = false;
+      try {
+        ctx2d.drawImage(hugeSvg, 0, 0, 16, 16);
+      } catch {
+        drawHugeSvgBlocked = true;
+      }
+      let patternHugeSvgBlocked = false;
+      try {
+        ctx2d.createPattern(hugeSvg, "repeat");
+      } catch {
+        patternHugeSvgBlocked = true;
+      }
+      const off2d = new OffscreenCanvas(16, 16);
+      const offCtx2d = off2d.getContext("2d")!;
+      let offDrawSvgImgBlocked = false;
+      try {
+        offCtx2d.drawImage(svgImgNoAttr, 0, 0, 16, 16);
+      } catch {
+        offDrawSvgImgBlocked = true;
+      }
+      const okImg = new Image();
+      okImg.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'/%3E";
+      await okImg.decode();
+      ctx2d.drawImage(okImg, 0, 0, 16, 16);
+      const smallDrawOk = true;
+      const svg8k = new Image();
+      svg8k.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8192' height='8192'/%3E";
+      await svg8k.decode();
+      const glCanvas = document.createElement("canvas");
+      glCanvas.width = 16;
+      glCanvas.height = 16;
+      const gl2 = glCanvas.getContext("webgl2");
+      let gl2Tex9SvgBlocked = true;
+      let gl2SubSvgBlocked = true;
+      if (gl2) {
+        const t = gl2.createTexture();
+        gl2.bindTexture(gl2.TEXTURE_2D, t);
+        gl2Tex9SvgBlocked = false;
+        try {
+          gl2.texImage2D(gl2.TEXTURE_2D, 0, gl2.RGBA, 16, 16, 0, gl2.RGBA, gl2.UNSIGNED_BYTE, svg8k);
+        } catch {
+          gl2Tex9SvgBlocked = true;
+        }
+        gl2.texImage2D(gl2.TEXTURE_2D, 0, gl2.RGBA, 16, 16, 0, gl2.RGBA, gl2.UNSIGNED_BYTE, null);
+        gl2SubSvgBlocked = false;
+        try {
+          gl2.texSubImage2D(gl2.TEXTURE_2D, 0, 0, 0, 16, 16, gl2.RGBA, gl2.UNSIGNED_BYTE, svg8k);
+        } catch {
+          gl2SubSvgBlocked = true;
+        }
+        gl2.deleteTexture(t);
+      }
+      svgRoot.remove();
       // Float16 ImageData copies via createImageData(imagedata) must account at 8 bytes/pixel (filling 768 MiB in <= 6 copies of 4096x4096).
       const f16Canvas = document.createElement("canvas");
       const f16Ctx = f16Canvas.getContext("2d");
@@ -828,7 +921,31 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
           f16CopiesCount = copies.length;
         }
       }
-      return { r1, r2, r3, r4, unresizedBlocked, emptyOptsBlocked, blobOneSidedBlocked, blobUnresizedBlocked, rBlob, hugeSvgCropBlocked, hugeSvgResizeBlocked, f16Checked, f16CumBlocked, f16CopiesCount };
+      return {
+        r1,
+        r2,
+        r3,
+        r4,
+        unresizedBlocked,
+        emptyOptsBlocked,
+        blobOneSidedBlocked,
+        blobUnresizedBlocked,
+        rBlob,
+        hugeSvgCropBlocked,
+        hugeSvgResizeBlocked,
+        svgImgPlainBlocked,
+        svgImgCropBlocked,
+        svgImgResizeBlocked,
+        drawHugeSvgBlocked,
+        patternHugeSvgBlocked,
+        offDrawSvgImgBlocked,
+        smallDrawOk,
+        gl2Tex9SvgBlocked,
+        gl2SubSvgBlocked,
+        f16Checked,
+        f16CumBlocked,
+        f16CopiesCount,
+      };
     });
     assert.ok(bitmapCheck.r1.w <= 4096 && bitmapCheck.r1.h <= 4096, `createImageBitmap resize uncapped: ${JSON.stringify(bitmapCheck.r1)}`);
     assert.ok(bitmapCheck.r2.w <= 4096 && bitmapCheck.r2.h <= 4096, `createImageBitmap crop uncapped: ${JSON.stringify(bitmapCheck.r2)}`);
@@ -841,6 +958,15 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.deepEqual(bitmapCheck.rBlob, { w: 16, h: 16 });
     assert.equal(bitmapCheck.hugeSvgCropBlocked, true, "16384x16384 SVG crop createImageBitmap must be rejected before rasterization");
     assert.equal(bitmapCheck.hugeSvgResizeBlocked, true, "16384x16384 SVG resize createImageBitmap must be rejected before rasterization");
+    assert.equal(bitmapCheck.svgImgPlainBlocked, true, "SVGImageElement plain createImageBitmap must be rejected");
+    assert.equal(bitmapCheck.svgImgCropBlocked, true, "SVGImageElement crop createImageBitmap must be rejected");
+    assert.equal(bitmapCheck.svgImgResizeBlocked, true, "SVGImageElement resize createImageBitmap must be rejected");
+    assert.equal(bitmapCheck.drawHugeSvgBlocked, true, "2D drawImage with 16384x16384 SVG must be rejected");
+    assert.equal(bitmapCheck.patternHugeSvgBlocked, true, "2D createPattern with 16384x16384 SVG must be rejected");
+    assert.equal(bitmapCheck.offDrawSvgImgBlocked, true, "OffscreenCanvas2D drawImage with SVGImageElement must be rejected");
+    assert.equal(bitmapCheck.smallDrawOk, true, "valid small SVG drawImage must succeed");
+    assert.equal(bitmapCheck.gl2Tex9SvgBlocked, true, "WebGL2 9-arg texImage2D with oversized 8192x8192 SVG must be rejected");
+    assert.equal(bitmapCheck.gl2SubSvgBlocked, true, "WebGL2 texSubImage2D with oversized 8192x8192 SVG must be rejected");
     if (bitmapCheck.f16Checked) {
       assert.equal(bitmapCheck.f16CumBlocked, true, "float16 createImageData copies must hit cumulative 768 MiB budget");
       assert.ok(bitmapCheck.f16CopiesCount <= 6, `float16 copies undercounted at 4 bpp: ${bitmapCheck.f16CopiesCount}`);
@@ -961,9 +1087,11 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     // Set an origin cookie BEFORE loading the sandbox so we can verify WorkletOptions.credentials: "omit".
     await page.goto(`http://127.0.0.1:${port}/set-cookie`);
     await page.goto(`file://${parentHtml}`);
-    const evalStrudel = (id: number, code: string) =>
-      page.evaluate(
-        async ([reqId, src]) => {
+    let nextStrudelOp = 0;
+    const sendStrudel = (action: "evaluate" | "stop", code?: string) => {
+      const id = ++nextStrudelOp;
+      return page.evaluate(
+        async ([reqId, act, src]) => {
           await Promise.race([
             (window as unknown as { __strudelReady: Promise<boolean> }).__strudelReady,
             new Promise((_r, rej) => setTimeout(() => rej(new Error("strudel ready timeout")), 15000)),
@@ -979,11 +1107,14 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
               }
             };
             window.addEventListener("message", onMsg);
-            frameWin.postMessage({ channel: "omnisynth-strudel", id: reqId, operation: reqId, action: "evaluate", code: src }, "*");
+            frameWin.postMessage({ channel: "omnisynth-strudel", id: reqId, operation: reqId, action: act, code: src }, "*");
           });
         },
-        [id, code] as const,
+        [id, action, code] as const,
       );
+    };
+    const evalStrudel = (_id: number, code: string) => sendStrudel("evaluate", code);
+    const stopStrudel = () => sendStrudel("stop");
 
     // 1. Child-iframe escape, HTML injection, DOMParser, WebRTC/Worker, oversized & cumulative
     // Web Audio allocations, GC budget release, and pre-decode decodeAudioData bounds.
@@ -1114,10 +1245,38 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       `,
     );
     assert.equal(r1.ok, true, r1.error ?? "");
-
-    // 1b. Verify cumulative live sample budget, rollback on native failure, GC release, and pre-decode decodeAudioData bounds inside the Strudel frame.
     const strudelFrame = page.frames().find((f) => f !== page.mainFrame());
     assert.ok(strudelFrame, "strudel iframe present");
+    // Wait for r1's cycle-0 `.room(0.2)` reverb ConvolverNode IR OfflineAudioContext to finish
+    // assigning `convolver.buffer`, then stop playback before intentionally exhausting the 32M
+    // audio sample budget below (otherwise `reverbGen.oncomplete` can race and throw an uncaught
+    // pageerror on slower CI runners).
+    const reverbReady = await strudelFrame!.evaluate(async () => {
+      type OrbitLike = { reverbNode?: ConvolverNode | null };
+      type ControllerLike = { nodes?: Record<string, OrbitLike | undefined> };
+      const getCtrl = (globalThis as Record<string, unknown>).getSuperdoughAudioController as
+        | (() => ControllerLike | undefined)
+        | undefined;
+      if (typeof getCtrl !== "function") return false;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const orbits = Object.values(getCtrl()?.nodes ?? {});
+        if (orbits.some((o) => o?.reverbNode?.buffer != null) && !orbits.some((o) => o?.reverbNode != null && o.reverbNode.buffer == null)) {
+          return true;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      return false;
+    });
+    assert.equal(reverbReady, true, "Superdough r1 reverb ConvolverNode IR must settle before stopping");
+    const r1Stop = await stopStrudel();
+    assert.equal(r1Stop.ok, true, r1Stop.error ?? "");
+    // Drain any in-flight superdough microtask/callback triggered just before hush().
+    await strudelFrame!.evaluate(async () => {
+      await new Promise((r) => setTimeout(r, 25));
+    });
+
+    // 1b. Verify cumulative live sample budget, rollback on native failure, GC release, and pre-decode decodeAudioData bounds inside the Strudel frame.
     // Strudel runs cross-origin (OOPIF), so attach CDP to the iframe target itself to trigger V8 GC in its isolate.
     const cdp = await page.context().newCDPSession(strudelFrame!);
     const budgetCheck1 = await strudelFrame!.evaluate(async () => {
@@ -1248,6 +1407,68 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       } catch {
         decodeForgedAlignBlocked = true;
       }
+      // MP3 with mid-stream "APETAGEX" followed by 4,500 frames (~5.18M samples) must exceed remaining ~4M budget.
+      const mp3Frame = new Uint8Array(104);
+      mp3Frame.set([0xff, 0xfb, 0x10, 0xc0], 0);
+      const apeMp3 = new Uint8Array(104 + 8 + 4500 * 104);
+      apeMp3.set(mp3Frame, 0);
+      apeMp3.set([0x41, 0x50, 0x45, 0x54, 0x41, 0x47, 0x45, 0x58], 104);
+      for (let i = 0; i < 4500; i++) apeMp3.set(mp3Frame, 112 + i * 104);
+      let decodeApeMp3Blocked = false;
+      try {
+        await ac.decodeAudioData(apeMp3.buffer);
+      } catch (err) {
+        decodeApeMp3Blocked = /budget|exceeds/i.test(String(err));
+      }
+      // Forged MP4 (1e9 timescale, stts delta=1, stsd ch=1, esds 5.1 ch=6, 1000 packets -> ~6.1M samples) must fail pre-decode budget.
+      const mkBox = (tag: string, ...parts: Uint8Array[]): Uint8Array => {
+        const len = 8 + parts.reduce((a, p) => a + p.length, 0);
+        const out = new Uint8Array(len);
+        new DataView(out.buffer).setUint32(0, len, false);
+        for (let i = 0; i < 4; i++) out[4 + i] = tag.charCodeAt(i);
+        let off = 8;
+        for (const p of parts) {
+          out.set(p, off);
+          off += p.length;
+        }
+        return out;
+      };
+      const ftyp = mkBox("ftyp", new Uint8Array([0x69, 0x73, 0x6f, 0x6d, 0, 0, 2, 0, 0x69, 0x73, 0x6f, 0x6d]));
+      const mvhdB = new Uint8Array(20);
+      new DataView(mvhdB.buffer).setUint32(12, 1_000_000_000, false);
+      new DataView(mvhdB.buffer).setUint32(16, 1, false);
+      const mdhdB = new Uint8Array(20);
+      new DataView(mdhdB.buffer).setUint32(12, 1_000_000_000, false);
+      new DataView(mdhdB.buffer).setUint32(16, 1, false);
+      const hdlrB = new Uint8Array(16);
+      hdlrB.set([0x73, 0x6f, 0x75, 0x6e], 8);
+      const decSpec = new Uint8Array([0x05, 0x02, 0x12, 0x30]); // AAC-LC, 44.1kHz, 6ch
+      const decCfg = new Uint8Array([0x04, 13 + decSpec.length, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ...decSpec]);
+      const esDescr = new Uint8Array([0x03, 3 + decCfg.length, 0, 1, 0, ...decCfg]);
+      const esdsBox = mkBox("esds", new Uint8Array(4), esDescr);
+      const entHdr = new Uint8Array(28);
+      new DataView(entHdr.buffer).setUint16(16, 1, false); // forged ch=1
+      new DataView(entHdr.buffer).setUint16(18, 16, false);
+      new DataView(entHdr.buffer).setUint16(24, 44100, false);
+      const stsdHdr = new Uint8Array(8);
+      new DataView(stsdHdr.buffer).setUint32(4, 1, false);
+      const stsdBox = mkBox("stsd", stsdHdr, mkBox("mp4a", entHdr, esdsBox));
+      const sttsB = new Uint8Array(16);
+      new DataView(sttsB.buffer).setUint32(4, 1, false);
+      new DataView(sttsB.buffer).setUint32(8, 1000, false);
+      new DataView(sttsB.buffer).setUint32(12, 1, false);
+      const stszB = new Uint8Array(12);
+      new DataView(stszB.buffer).setUint32(8, 1000, false);
+      const moov = mkBox("moov", mkBox("mvhd", mvhdB), mkBox("trak", mkBox("mdia", mkBox("mdhd", mdhdB), mkBox("hdlr", hdlrB), mkBox("minf", mkBox("stbl", stsdBox, mkBox("stts", sttsB), mkBox("stsz", stszB))))));
+      const forgedMp4 = new Uint8Array(ftyp.length + moov.length);
+      forgedMp4.set(ftyp, 0);
+      forgedMp4.set(moov, ftyp.length);
+      let decodeForgedMp4Blocked = false;
+      try {
+        await ac.decodeAudioData(forgedMp4.buffer);
+      } catch (err) {
+        decodeForgedMp4Blocked = /budget|exceeds/i.test(String(err));
+      }
       // createScriptProcessor must coerce bufferSize once and enforce cumulative 32M budget (reclaimed on GC below).
       let spToctouCalls = 0;
       const spToctouNode = ac.createScriptProcessor(
@@ -1274,6 +1495,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         smallDecodedLen,
         decodeJunkWavBlocked,
         decodeForgedAlignBlocked,
+        decodeApeMp3Blocked,
+        decodeForgedMp4Blocked,
         spToctouSafe,
         spCumBlocked,
         spCreatedCount,
@@ -1286,6 +1509,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     assert.equal(budgetCheck1.smallDecodedLen, 128, "valid small WAV must decode cleanly");
     assert.equal(budgetCheck1.decodeJunkWavBlocked, true, "WAV with >2048 chunks must be rejected before native decodeAudioData");
     assert.equal(budgetCheck1.decodeForgedAlignBlocked, true, "WAV with forged blockAlign must not bypass cumulative sample budget");
+    assert.equal(budgetCheck1.decodeApeMp3Blocked, true, "MP3 with mid-stream APETAGEX must not bypass cumulative sample budget");
+    assert.equal(budgetCheck1.decodeForgedMp4Blocked, true, "MP4 with forged timescale/stts/stsd must not bypass cumulative sample budget");
     assert.equal(budgetCheck1.spToctouSafe, true, "createScriptProcessor must coerce bufferSize once");
     assert.equal(budgetCheck1.spCumBlocked, true, "repeated createScriptProcessor allocations must hit cumulative 32M budget");
     assert.ok(budgetCheck1.spCreatedCount > 0 && budgetCheck1.spCreatedCount < 16, `unexpected ScriptProcessor count: ${budgetCheck1.spCreatedCount}`);
@@ -1304,7 +1529,6 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         }
       });
     }
-    await cdp.detach();
     assert.equal(gcReleased, true, "discarded audio buffers must release budget after GC so lifetime allocations > 32M are not permanently blocked");
 
     // 1c. Verify Worklet.prototype.addModule / AudioWorkletGlobalScope blocks WebAssembly/SharedArrayBuffer
@@ -1514,6 +1738,14 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         };
       });
 
+      // AudioWorkletNode bus cap must reject >32 outputs before native allocation.
+      let workletBusCapBlocked = false;
+      try {
+        new AudioWorkletNode(ac, "rel-probe", { numberOfOutputs: 64 });
+      } catch {
+        workletBusCapBlocked = true;
+      }
+
       postFailuresValidLoaded = true;
       return {
         mainUrl,
@@ -1531,9 +1763,11 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         toctouBlocked,
         bigModuleBlocked,
         postFailuresValidLoaded,
+        workletBusCapBlocked,
       };
     }, { evilPort: evilDepPort, samePort: port }).catch((error) => { evilDepSrv.close(); throw error; });
     evilDepSrv.close();
+    assert.equal(strudelWorkletCheck.workletBusCapBlocked, true, "AudioWorkletNode >32 outputs must be rejected");
     assert.deepEqual(strudelWorkletCheck.probeMsg, {
       hoistedWasm: "undefined",
       hoistedSab: "undefined",
@@ -1674,6 +1908,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       }
       tinyCurveGain.gain.cancelScheduledValues(0);
       // AnalyserNode constructor & fftSize setter must enforce cumulative 32M budget and release when shrunk.
+      const smallAnalyser = reopened.createAnalyser();
+      smallAnalyser.fftSize = 32;
       const analysers: AnalyserNode[] = [];
       let analyserCumBlocked = false;
       try {
@@ -1682,7 +1918,13 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         analyserCumBlocked = true;
       }
       const analysersCreated = analysers.length;
-      const smallAnalyser = reopened.createAnalyser();
+      // Top off any <131,072 residual headroom with 4096-FFT analysers (16,384 samples each) so
+      // escalating smallAnalyser from 32 -> 32768 (+130,944 samples) deterministically hits the 32M ceiling.
+      try {
+        for (let i = 0; i < 10; i++) analysers.push(new AnalyserNode(reopened, { fftSize: 4096 }));
+      } catch {
+        /* residual headroom exhausted */
+      }
       let analyserGrowBlocked = false;
       try {
         smallAnalyser.fftSize = 32768;
@@ -1890,6 +2132,47 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     const r3 = await evalStrudel(3, `s("sbd*1073741824").late(0.5).play()`);
     assert.equal(r3.ok, false, "runaway .play() pattern must be rejected");
     assert.equal(r3.state?.playing, false, "runaway .play() pattern must not start playback");
+
+    // 4. Repeated 32x32 multi-bus AudioWorkletNode allocations must hit the cumulative 32M sample budget.
+    for (let attempt = 0; attempt < 6; attempt++) {
+      await cdp.send("HeapProfiler.collectGarbage");
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    await cdp.detach();
+    const workletSpamCheck = await strudelFrame!.evaluate(async () => {
+      const ac = new OfflineAudioContext(1, 128, 44100);
+      const url = URL.createObjectURL(
+        new Blob([`registerProcessor("spam-probe", class extends AudioWorkletProcessor { process() { return false; } });`], {
+          type: "text/javascript",
+        }),
+      );
+      try {
+        await ac.audioWorklet.addModule(url);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+      const nodes: AudioWorkletNode[] = [];
+      let blocked = false;
+      try {
+        for (let i = 0; i < 12; i++) {
+          nodes.push(
+            new AudioWorkletNode(ac, "spam-probe", {
+              numberOfInputs: 0,
+              numberOfOutputs: 32,
+              outputChannelCount: new Array(32).fill(32),
+            }),
+          );
+        }
+      } catch {
+        blocked = true;
+      }
+      return { blocked, created: nodes.length };
+    });
+    assert.equal(workletSpamCheck.blocked, true, "repeated 32x32 AudioWorkletNode allocations must hit cumulative 32M budget");
+    assert.ok(
+      workletSpamCheck.created > 0 && workletSpamCheck.created < 12,
+      `unexpected AudioWorkletNode spam count: ${workletSpamCheck.created}`,
+    );
     assert.deepEqual(pageErrors, []);
   } finally {
     await browser.close();

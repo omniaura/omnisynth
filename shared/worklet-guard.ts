@@ -43,6 +43,7 @@ export interface WorkletSpecifierSpan {
   value: string;
   start: number;
   end: number;
+  hasAttributes: boolean;
 }
 
 export interface WorkletSourceSpan {
@@ -638,11 +639,22 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     const importMetas: WorkletSourceSpan[] = [];
     let metaCount = 0;
 
-    const pushSpec = (tok: Tok) => {
+    const pushSpec = (tokIdx: number) => {
+      const tok = tokens[tokIdx];
+      const next = tokIdx + 1 < tokCount ? tokens[tokIdx + 1] : null;
+      const next2 = tokIdx + 2 < tokCount ? tokens[tokIdx + 2] : null;
+      const hasAttributes =
+        next !== null &&
+        next.kind === "ident" &&
+        (next.value === "with" || next.value === "assert") &&
+        next2 !== null &&
+        next2.kind === "punct" &&
+        next2.value === "{";
       const s = _ObjectCreate(null) as WorkletSpecifierSpan;
       s.value = tok.value;
       s.start = tok.start;
       s.end = tok.end;
+      s.hasAttributes = hasAttributes;
       specifiers[specCount++] = s;
     };
 
@@ -693,7 +705,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         if (t + 1 >= tokCount) throw new _Error("Malformed import declaration in worklet module.");
         const next = tokens[t + 1];
         if (next.kind === "string") {
-          pushSpec(next);
+          pushSpec(t + 1);
           t += 1;
           continue;
         }
@@ -708,7 +720,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           }
           if (cur.kind === "punct" && cur.value === ";") break;
           if (cur.kind === "ident" && cur.value === "from" && k + 1 < tokCount && tokens[k + 1].kind === "string") {
-            pushSpec(tokens[k + 1]);
+            pushSpec(k + 1);
             t = k + 1;
             found = true;
             break;
@@ -729,7 +741,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             const cur = tokens[k];
             if (cur.kind === "punct" && cur.value === ";") break;
             if (cur.kind === "ident" && cur.value === "from" && k + 1 < tokCount && tokens[k + 1].kind === "string") {
-              pushSpec(tokens[k + 1]);
+              pushSpec(k + 1);
               t = k + 1;
               found = true;
               break;
@@ -745,7 +757,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             if (after + 1 >= tokCount || tokens[after + 1].kind !== "string") {
               throw new _Error("Malformed export-from declaration in worklet module.");
             }
-            pushSpec(tokens[after + 1]);
+            pushSpec(after + 1);
             t = after + 1;
           }
         }
@@ -800,6 +812,37 @@ export function installWorkletAddModuleGuard(
   const _MapSet = Map.prototype.set;
   const _StringStartsWith = String.prototype.startsWith;
   const _StringSlice = String.prototype.slice;
+  const _StringIndexOf = String.prototype.indexOf;
+  const _StringTrim = String.prototype.trim;
+  const _StringToLowerCase = String.prototype.toLowerCase;
+  const JS_MIME_TYPES = _ObjectCreate(null) as Record<string, true>;
+  for (const m of [
+    "application/ecmascript",
+    "application/javascript",
+    "application/x-ecmascript",
+    "application/x-javascript",
+    "text/ecmascript",
+    "text/javascript",
+    "text/javascript1.0",
+    "text/javascript1.1",
+    "text/javascript1.2",
+    "text/javascript1.3",
+    "text/javascript1.4",
+    "text/javascript1.5",
+    "text/jscript",
+    "text/livescript",
+    "text/x-ecmascript",
+    "text/x-javascript",
+  ]) {
+    JS_MIME_TYPES[m] = true;
+  }
+  const isJavaScriptMimeType = (contentType: string | null): boolean => {
+    if (typeof contentType !== "string") return false;
+    const semi = _ReflectApply(_StringIndexOf, contentType, [";"]);
+    const rawEssence = semi >= 0 ? _ReflectApply(_StringSlice, contentType, [0, semi]) : contentType;
+    const essence = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, rawEssence, []), []);
+    return Boolean(JS_MIME_TYPES[essence]);
+  };
   const _URL = typeof URL === "function" ? URL : null;
   const _URLHrefGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "href")?.get : undefined;
   const _URLProtocolGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "protocol")?.get : undefined;
@@ -1055,6 +1098,10 @@ export function installWorkletAddModuleGuard(
         if (!ok) throw new _Error(`Worklet fetch failed (HTTP ${status}) in ${label}.`);
 
         const hdrs = _ResponseHeadersGet ? (_ReflectApply(_ResponseHeadersGet, res, []) as Headers) : res.headers;
+        const ctRaw = hdrs && _HeadersGet ? (_ReflectApply(_HeadersGet, hdrs, ["content-type"]) as string | null) : null;
+        if (!isJavaScriptMimeType(ctRaw)) {
+          throw new _Error(`Worklet module has non-JavaScript MIME type (${_String(ctRaw ?? "missing")}) in ${label}.`);
+        }
         const clRaw = hdrs && _HeadersGet ? _ReflectApply(_HeadersGet, hdrs, ["content-length"]) : null;
         const declaredLen = clRaw != null ? _Number(clRaw) : NaN;
         if (_isFinite(declaredLen) && totalBytes + declaredLen > maxBytes) {
@@ -1108,6 +1155,9 @@ export function installWorkletAddModuleGuard(
         let depCount = 0;
         for (let d = 0; d < analysis.specifiers.length; d++) {
           const sp = analysis.specifiers[d];
+          if (sp.hasAttributes) {
+            throw new _Error(`Worklet import attributes are not supported in ${label}.`);
+          }
           const depInfo = resolveDependencyUrl(sp.value, cur);
           const gd = _ObjectCreate(null) as GraphDep;
           gd.depHref = depInfo.href;

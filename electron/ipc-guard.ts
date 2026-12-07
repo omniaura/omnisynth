@@ -910,7 +910,7 @@ function sanitizePinnedRequestHeaders(raw?: Record<string, string>, crossOriginR
   };
   if (!raw) return out;
   for (const key of FORWARDED_DESKTOP_REQ_HEADERS) {
-    if (crossOriginRedirect && (key === "if-none-match" || key === "if-modified-since")) continue;
+    if (crossOriginRedirect && (key === "if-none-match" || key === "if-modified-since" || key === "origin")) continue;
     const val = raw[key];
     if (typeof val === "string" && val.length > 0 && val.length <= 2048 && !/[\r\n\u0000]/.test(val)) {
       out[key] = val;

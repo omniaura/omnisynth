@@ -6,8 +6,8 @@
 
 // 32M float32 samples (~128 MiB) live budget: covers ~6 min stereo @ 44.1 kHz while blocking GiB audio OOMs.
 export const MAX_UNTRUSTED_AUDIO_SAMPLES = 32_000_000;
-// 25 MiB cap on encoded ArrayBuffer payloads passed to decodeAudioData.
-export const MAX_DECODE_INPUT_BYTES = 25 * 1024 * 1024;
+// Keep aligned with MAX_ASSET_BYTES in cli/samples.ts: fetched audio assets up to this limit must be decodable.
+export const MAX_DECODE_INPUT_BYTES = 50 * 1024 * 1024;
 
 // Capture primordials at module load before any untrusted Strudel code can tamper with globals or prototypes.
 const _Number = Number;
@@ -821,7 +821,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       if (sec === 0) sec = mvhdDuration / mvhdTimescale;
     }
     const trackSamples = _MathCeil(sec * outRate * curTrack.channels);
-    if (!_isFinite(trackSamples) || totalSamples + trackSamples > maxSamples) {
+    if (!_isFinite(trackSamples) || trackSamples <= 0 || totalSamples + trackSamples > maxSamples) {
       return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
     }
     totalSamples += trackSamples;

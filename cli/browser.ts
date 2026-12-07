@@ -161,6 +161,26 @@ const PRNG = (seed: number) => `(()=>{let s=${seed >>> 0}||0x9e3779b9;const r=()
 export function initScript(seed: number): string {
   return `${PRNG(seed)}
 (() => {
+  // Disable WebRTC and Worker constructors before untrusted page/Strudel scripts execute so code
+  // cannot bypass --offline, CSP, or route()/protocol handlers via UDP STUN, TCP TURN, or workers.
+  for (const key of [
+    "RTCPeerConnection",
+    "webkitRTCPeerConnection",
+    "RTCSessionDescription",
+    "RTCIceCandidate",
+    "RTCIceGatherer",
+    "Worker",
+    "SharedWorker",
+  ]) {
+    try {
+      Object.defineProperty(globalThis, key, { value: undefined, writable: false, configurable: false, enumerable: false });
+    } catch {
+      const desc = Object.getOwnPropertyDescriptor(globalThis, key);
+      if (!desc || desc.configurable || desc.get || desc.value !== undefined) {
+        throw new Error("Unable to disable " + key + " in render host");
+      }
+    }
+  }
   const proto = globalThis.AudioWorklet && AudioWorklet.prototype;
   if (!proto || proto.__omnisynthPatched) return;
   const add = proto.addModule;
@@ -319,7 +339,12 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
       headless: true,
       executablePath: chromiumPath(),
       env: sanitizedBrowserEnv(),
-      args: ["--autoplay-policy=no-user-gesture-required", "--disable-background-timer-throttling", "--disable-renderer-backgrounding"],
+      args: [
+        "--autoplay-policy=no-user-gesture-required",
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+      ],
     });
     browser = await chromium.connect(chromiumServer.wsEndpoint());
   } catch (error) {
@@ -352,7 +377,12 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
       try {
         const allowInternal = internalOrigins.has(URL.parse(url)?.origin.toLowerCase() ?? "");
         const entry = await cachedFetch(url, Boolean(opts.offline), stats, { allowInternal });
-        await route.fulfill({ status: entry.status, contentType: entry.contentType, body: entry.body, headers: { "Access-Control-Allow-Origin": origin } });
+        await route.fulfill({
+          status: entry.status,
+          contentType: entry.contentType,
+          body: entry.body,
+          headers: { "Access-Control-Allow-Origin": origin, "X-Content-Type-Options": "nosniff" },
+        });
       } catch (error) {
         log(`asset unavailable: ${(error as Error).message}`);
         await route.abort("internetdisconnected");

@@ -1,5 +1,10 @@
 declare module "@strudel/web" {
-  export function initStrudel(options?: Record<string, unknown>): Promise<unknown>;
+  export const TimeSpan: { prototype?: Record<string, unknown> };
+  export function initStrudel(options?: Record<string, unknown>): Promise<{
+    scheduler: { cps: number; setCps(cps: number): void; start(): Promise<void>; stop(): void };
+    start(): Promise<void>;
+    stop(): void;
+  }>;
   export function evaluate(code: string, play?: boolean): Promise<unknown>;
   export function hush(): void;
   export function getAudioContext(): AudioContext;

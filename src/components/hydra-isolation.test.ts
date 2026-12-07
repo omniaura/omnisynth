@@ -59,8 +59,14 @@ test("the asset server's hydra CSP allows no network access", () => {
   const csp = /hydra:\s*`([^`]*)`/.exec(src)?.[1];
   assert.ok(csp, "hydra CSP defined");
   assert.match(csp!, /default-src 'none'/);
+  assert.match(csp!, /frame-src 'none'/);
+  assert.match(csp!, /object-src 'none'/);
   const connect = /connect-src ([^;]*)/.exec(csp!)?.[1]?.trim();
   assert.ok(connect === undefined || connect === "'none'" || connect === "'self'", `connect-src must be none/self, got ${connect}`);
+  const strudelCsp = /strudel:\s*`([^`]*)`/.exec(src)?.[1];
+  assert.ok(strudelCsp, "strudel CSP defined");
+  assert.match(strudelCsp!, /frame-src 'none'/);
+  assert.match(strudelCsp!, /object-src 'none'/);
 });
 
 test("main renderer CSP disables objects, base-uri, and form-action", () => {
@@ -72,7 +78,7 @@ test("main renderer CSP disables objects, base-uri, and form-action", () => {
   assert.match(csp!, /form-action 'none'/);
 });
 
-test("hydra scope uses own-property checks, binds primordials, and avoids wildcard postMessage on dev origins", () => {
+test("hydra scope uses own-property checks, binds primordials, disables WebRTC, caps resolution, and avoids wildcard postMessage on dev origins", () => {
   const src = read("hydra/main.ts");
   assert.match(src, /const _ObjectHasOwn = Object\.hasOwn/);
   assert.match(src, /_ObjectHasOwn\(live,\s*key\)/);
@@ -80,12 +86,27 @@ test("hydra scope uses own-property checks, binds primordials, and avoids wildca
   assert.doesNotMatch(src, /key\s+in\s+(live|synth)\b/);
   assert.match(src, /initialReplyOrigin/);
   assert.match(src, /const _isSafeInteger = Number\.isSafeInteger/);
+  assert.match(src, /RTCPeerConnection/);
+  assert.match(src, /MAX_HYDRA_DIM/);
+  assert.match(src, /wrapMethodCapped\(proto,\s*"resize"\)/);
+  assert.match(src, /wrapMethodCapped\(hydraRec,\s*"setResolution"\)/);
+  assert.match(src, /capDimensionAccessor\(CanvasCtor\.prototype,\s*"width"\)/);
+  assert.match(src, /_ObjectDefineProperty\(elemProto,\s*"setAttribute"/);
+  assert.match(src, /CappedImageData/);
+  assert.match(src, /cappedCreateImageBitmap/);
+  assert.match(src, /clampCanvasAttrValue/);
+  assert.match(src, /origNodeTypeGet/);
 });
 
-test("strudel iframe caps pattern event density, binds primordials, and avoids wildcard postMessage on dev origins", () => {
+test("strudel iframe enforces pre-allocation TimeSpan/CPS/reverb bounds, defers autostart, disables WebRTC, binds primordials, and avoids wildcard postMessage on dev origins", () => {
   const src = read("strudel/main.ts");
   assert.match(src, /MAX_STRUDEL_CYCLE_EVENTS/);
+  assert.match(src, /MAX_STRUDEL_CPS/);
+  assert.match(src, /MAX_STRUDEL_SPAN_CYCLES/);
+  assert.match(src, /MAX_REVERB_SECONDS/);
   assert.match(src, /queryArc\(0,\s*1\s*\/\s*32\)/);
+  assert.match(src, /evaluate\(code,\s*false\)/);
+  assert.match(src, /RTCPeerConnection/);
   assert.match(src, /initialReplyOrigin/);
   assert.match(src, /const _isSafeInteger = Number\.isSafeInteger/);
 });

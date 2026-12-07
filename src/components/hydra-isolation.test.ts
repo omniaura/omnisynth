@@ -170,7 +170,7 @@ test("desktop Electron and CLI render hosts block drive-by Chromium downloads, n
   assert.match(sandboxSrc, /installWorkletAddModuleGuard/);
   assert.match(sandboxSrc, /WORKLET_LOCKDOWN_PRELUDE/);
   const workletGuardSrc = read("shared/worklet-guard.ts");
-  assert.match(workletGuardSrc, /createWorkletSpecifierExtractor/);
+  assert.match(workletGuardSrc, /createWorkletModuleAnalyzer/);
   assert.match(workletGuardSrc, /resolveDependencyUrl/);
   assert.match(workletGuardSrc, /redirect", \{ value: "error"/);
   assert.match(workletGuardSrc, /"credentials"/);

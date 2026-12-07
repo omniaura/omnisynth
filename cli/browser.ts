@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import type { Browser, BrowserServer, Page } from "playwright-core";
 import { createFetchMemoryBudget } from "../shared/net.ts";
 import {
-  createWorkletSpecifierExtractor,
+  createWorkletModuleAnalyzer,
   installWorkletAddModuleGuard,
   WORKLET_LOCKDOWN_PRELUDE,
 } from "../shared/worklet-guard.ts";
@@ -522,7 +522,7 @@ export function initScript(seed: number): string {
   if (typeof DocumentFragment !== "undefined") {
     for (const m of ["append", "prepend", "replaceChildren"]) guardInsert(DocumentFragment.prototype, m, true);
   }
-  (${installWorkletAddModuleGuard.toString()})(${createWorkletSpecifierExtractor.toString()}, {
+  (${installWorkletAddModuleGuard.toString()})(${createWorkletModuleAnalyzer.toString()}, {
     label: "the render host",
     prelude: ${JSON.stringify(`${PRNG(seed)}\n${WORKLET_LOCKDOWN_PRELUDE}`)},
   });

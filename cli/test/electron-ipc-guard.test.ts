@@ -1745,6 +1745,8 @@ test("Pass 15: worklet specifier lexer, CLI asset fetch budget (concurrency, que
       const s = \`tpl \${ { k: \`nested \${ 1 }\` } } end\`;
       if (0) {} /"/; import "./after-regex.js";
       label: {} /"/; import "./after-label-regex.js";
+      const n1 = a ?? b; label2: {} /"/; import "./after-nullish-label.js";
+      switch (x) { case 1: { break; } /import("not-dynamic-inside-regex")/; }
       const d2 = ({ a: 1 }) / 2; import "./after-div.js";
       const obj = { import: 1 };
       obj.import("not-dynamic-import");
@@ -1761,10 +1763,23 @@ test("Pass 15: worklet specifier lexer, CLI asset fetch budget (concurrency, que
       "./g.js",
       "./after-regex.js",
       "./after-label-regex.js",
+      "./after-nullish-label.js",
       "./after-div.js",
     ],
   );
   assert.throws(() => extractWorkletModuleSpecifiers(`function f() { return import("./dyn.js"); }`), /Dynamic import/);
+  assert.throws(
+    () => extractWorkletModuleSpecifiers(`flag ? 0 : {} / import("https://same-origin.example/huge.js") / 1`),
+    /Dynamic import/,
+  );
+  assert.throws(
+    () => extractWorkletModuleSpecifiers(`flag ? { a: 1 } : {} / import("https://same-origin.example/huge.js") / 1`),
+    /Dynamic import/,
+  );
+  assert.throws(
+    () => extractWorkletModuleSpecifiers('`${ {} / import("https://same-origin.example/huge.js") / 1 }`'),
+    /Dynamic import/,
+  );
   assert.throws(() => extractWorkletModuleSpecifiers(`import { a }`), /malformed import/i);
   assert.throws(() => extractWorkletModuleSpecifiers(`export *`), /malformed export-star/i);
   assert.throws(() => extractWorkletModuleSpecifiers(`const s = "unterminated`), /Unterminated string/i);

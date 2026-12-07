@@ -4,9 +4,19 @@
  * `shared/frame-sandbox.ts` (desktop Strudel/Hydra frames and CLI render page)
  * and `cli/browser.ts` (Playwright/Electron `initScript`).
  *
- * Both `createWorkletSpecifierExtractor` and `installWorkletAddModuleGuard` are
+ * Both `createWorkletModuleAnalyzer` and `installWorkletAddModuleGuard` are
  * intentionally closure-free so `cli/browser.ts` can serialize them directly
  * into the host `initScript` without duplicating any guard logic.
+ *
+ * Security invariants:
+ * - Single-fetch, zero-TOCTOU execution: every module in the transitive static
+ *   ES module graph is fetched ONCE with `redirect: "error"` and the caller's
+ *   validated `WorkletOptions.credentials`, bounded by aggregate byte and module
+ *   limits, rewritten to link validated dependency `blob:` URLs and preserve
+ *   exact `import.meta.url` values, and executed from those exact validated bytes.
+ * - Lockdown prelude (`WORKLET_LOCKDOWN_PRELUDE` + CLI seeded PRNG) is imported
+ *   as dependency #0 of a two-import shim so `WebAssembly` and `SharedArrayBuffer`
+ *   are disabled before any user module or hoisted static dependency evaluates.
  */
 
 export const MAX_WORKLET_MODULE_BYTES = 2 * 1024 * 1024;
@@ -29,18 +39,34 @@ export interface WorkletGuardOptions {
   maxConcurrent?: number;
 }
 
-export type WorkletSpecifierExtractor = (source: string) => string[];
+export interface WorkletSpecifierSpan {
+  value: string;
+  start: number;
+  end: number;
+}
+
+export interface WorkletSourceSpan {
+  start: number;
+  end: number;
+}
+
+export interface WorkletModuleAnalysis {
+  specifiers: WorkletSpecifierSpan[];
+  importMetas: WorkletSourceSpan[];
+}
+
+export type WorkletModuleAnalyzer = (source: string) => WorkletModuleAnalysis;
 
 /**
- * Build a primordial-safe lexical ES-module static import/re-export specifier
- * extractor. Handles comments, single/double-quoted strings with JS escapes,
- * nested template literals, regex literals vs division (tracking block vs
- * object-literal braces and control-flow parens), side-effect/binding/defer/
- * source imports, `export *` / `export { ... } from`, and `import.meta`.
- * Fails closed on dynamic `import(...)`, unterminated literals, or malformed
- * static import/re-export declarations.
+ * Build a primordial-safe lexical ES-module static import / re-export /
+ * `import.meta` analyzer. Handles comments, single/double-quoted strings with
+ * JS escapes, nested template literals, regex literals vs division (tracking
+ * block vs object-literal braces, per-depth ternary colons, template
+ * interpolations, and control-flow parens), side-effect/binding/defer/source
+ * imports, `export *` / `export { ... } from`, and `import.meta`. Fails closed
+ * on dynamic `import(...)`, unterminated literals, or malformed declarations.
  */
-export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
+export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
   const _Error = Error;
   const _ObjectCreate = Object.create;
   const _ReflectApply = Reflect.apply;
@@ -136,6 +162,7 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
     ";",
     ":",
     "?",
+    "??",
     "=",
     "!",
     "~",
@@ -159,8 +186,8 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
     "(",
     "[",
     ",",
-    ":",
     "?",
+    "??",
     "=",
     "!",
     "~",
@@ -178,12 +205,18 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
     OBJ_PUNCT[p] = true;
   }
 
-  return function extractWorkletModuleSpecifiers(source: string): string[] {
+  return function analyzeWorkletModule(source: string): WorkletModuleAnalysis {
     const len = source.length;
     const ch = (idx: number): number => _ReflectApply(_charCodeAt, source, [idx]);
     const sub = (a: number, b: number): string => _ReflectApply(_slice, source, [a, b]);
 
-    type Tok = { kind: "ident" | "string" | "punct" | "other"; value: string; depth: number };
+    type Tok = {
+      kind: "ident" | "string" | "punct" | "other";
+      value: string;
+      depth: number;
+      start: number;
+      end: number;
+    };
     const tokens: Tok[] = [];
     let tokCount = 0;
 
@@ -194,9 +227,16 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
     const parenStack: Record<number, string> = _ObjectCreate(null);
     let parenLen = 0;
     let bracketDepth = 0;
+    // Track pending `?` ternary count per nesting depth so ternary colons
+    // (`flag ? { a: 1 } : {}`) are distinguished accurately from labeled
+    // statements (`label: {}`) and switch cases (`case 1: {}`).
+    const ternaryStack: Record<number, number> = _ObjectCreate(null);
+    ternaryStack[0] = 0;
+
     let exprAllowed = true;
     let prevKind: "none" | "ident" | "string" | "punct" | "other" = "none";
     let prevValue = "";
+    let prevColonWasExpr = false;
 
     let i = 0;
     // Skip leading shebang (`#!...`) if present.
@@ -205,11 +245,13 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
       while (i < len && !isLineTerm(ch(i))) i++;
     }
 
-    const pushTok = (kind: Tok["kind"], value: string, depth: number) => {
+    const pushTok = (kind: Tok["kind"], value: string, depth: number, start: number, end: number) => {
       const t = _ObjectCreate(null) as Tok;
       t.kind = kind;
       t.value = value;
       t.depth = depth;
+      t.start = start;
+      t.end = end;
       tokens[tokCount++] = t;
     };
 
@@ -298,6 +340,7 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
         if (c === 36 && i + 1 < len && ch(i + 1) === 123) {
           i += 2;
           braceStack[braceLen++] = "template";
+          ternaryStack[braceLen + parenLen + bracketDepth] = 0;
           exprAllowed = true;
           prevKind = "punct";
           prevValue = "${";
@@ -340,6 +383,7 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
 
       // Regex literal vs division operator
       if (c === 47 && exprAllowed) {
+        const start = i;
         i++;
         let inClass = false;
         let closed = false;
@@ -361,7 +405,7 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
         }
         if (!closed) throw new _Error("Unterminated regular expression literal in worklet module.");
         while (i < len && isIdentPart(ch(i))) i++;
-        pushTok("other", "/re/", curDepth);
+        pushTok("other", "/re/", curDepth, start, i);
         exprAllowed = false;
         prevKind = "other";
         prevValue = "/re/";
@@ -370,8 +414,9 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
 
       // String literal
       if (c === 34 || c === 39) {
+        const start = i;
         const strVal = readString(c);
-        pushTok("string", strVal, curDepth);
+        pushTok("string", strVal, curDepth, start, i);
         exprAllowed = false;
         prevKind = "string";
         prevValue = strVal;
@@ -380,14 +425,16 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
 
       // Template literal
       if (c === 96) {
+        const start = i;
         i++;
-        pushTok("other", "`", curDepth);
+        pushTok("other", "`", curDepth, start, i);
         scanTemplateSegment();
         continue;
       }
 
       // Numeric literal
       if ((c >= 48 && c <= 57) || (c === 46 && i + 1 < len && ch(i + 1) >= 48 && ch(i + 1) <= 57)) {
+        const start = i;
         i++;
         while (i < len) {
           const nc = ch(i);
@@ -401,7 +448,7 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
           }
           break;
         }
-        pushTok("other", "0", curDepth);
+        pushTok("other", "0", curDepth, start, i);
         exprAllowed = false;
         prevKind = "other";
         prevValue = "0";
@@ -428,7 +475,7 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
           }
         }
         const word = sub(start, i);
-        pushTok("ident", word, curDepth);
+        pushTok("ident", word, curDepth, start, i);
         exprAllowed = prevValue !== "." && Boolean(EXPR_KEYWORDS[word]);
         prevKind = "ident";
         prevValue = word;
@@ -437,14 +484,14 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
 
       // Braces
       if (c === 123) {
-        pushTok("punct", "{", curDepth);
-        const inObj = braceLen > 0 && braceStack[braceLen - 1] === "expr";
-        const colonIsObj = prevValue === ":" && (inObj || parenLen > 0 || bracketDepth > 0);
+        const start = i;
+        pushTok("punct", "{", curDepth, start, start + 1);
         const isObjBrace =
           (prevKind === "punct" &&
-            (prevValue === "${" || (prevValue === ":" ? colonIsObj : Boolean(OBJ_PUNCT[prevValue])))) ||
+            (prevValue === ":" ? prevColonWasExpr : prevValue === "${" || Boolean(OBJ_PUNCT[prevValue]))) ||
           (prevKind === "ident" && Boolean(OBJ_KEYWORDS[prevValue]));
         braceStack[braceLen++] = isObjBrace ? "expr" : "block";
+        ternaryStack[braceLen + parenLen + bracketDepth] = 0;
         i++;
         exprAllowed = true;
         prevKind = "punct";
@@ -452,13 +499,14 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
         continue;
       }
       if (c === 125) {
+        const start = i;
         i++;
         const closedKind = braceLen > 0 ? braceStack[--braceLen] : "block";
         if (closedKind === "template") {
           scanTemplateSegment();
           continue;
         }
-        pushTok("punct", "}", braceLen + parenLen + bracketDepth);
+        pushTok("punct", "}", braceLen + parenLen + bracketDepth, start, i);
         exprAllowed = closedKind === "block";
         prevKind = "punct";
         prevValue = "}";
@@ -467,13 +515,15 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
 
       // Parens
       if (c === 40) {
-        pushTok("punct", "(", curDepth);
+        const start = i;
+        pushTok("punct", "(", curDepth, start, start + 1);
         let pKind = "expr";
         if (prevKind === "ident") {
           if (CONTROL_PAREN_KEYWORDS[prevValue]) pKind = "control";
           else if (BLOCK_AFTER_PAREN_KEYWORDS[prevValue]) pKind = "block-header";
         }
         parenStack[parenLen++] = pKind;
+        ternaryStack[braceLen + parenLen + bracketDepth] = 0;
         i++;
         exprAllowed = true;
         prevKind = "punct";
@@ -481,9 +531,10 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
         continue;
       }
       if (c === 41) {
+        const start = i;
         i++;
         const closedParen = parenLen > 0 ? parenStack[--parenLen] : "expr";
-        pushTok("punct", ")", braceLen + parenLen + bracketDepth);
+        pushTok("punct", ")", braceLen + parenLen + bracketDepth, start, i);
         exprAllowed = closedParen === "control";
         prevKind = "punct";
         prevValue = ")";
@@ -492,8 +543,10 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
 
       // Brackets
       if (c === 91) {
-        pushTok("punct", "[", curDepth);
+        const start = i;
+        pushTok("punct", "[", curDepth, start, start + 1);
         bracketDepth++;
+        ternaryStack[braceLen + parenLen + bracketDepth] = 0;
         i++;
         exprAllowed = true;
         prevKind = "punct";
@@ -501,61 +554,104 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
         continue;
       }
       if (c === 93) {
+        const start = i;
         if (bracketDepth > 0) bracketDepth--;
         i++;
-        pushTok("punct", "]", braceLen + parenLen + bracketDepth);
+        pushTok("punct", "]", braceLen + parenLen + bracketDepth, start, i);
         exprAllowed = false;
         prevKind = "punct";
         prevValue = "]";
         continue;
       }
 
-      // Multi-char operators relevant to exprAllowed / punctuation
+      // Multi-char operators relevant to exprAllowed / ternary / punctuation
       if (c === 61 && i + 1 < len && ch(i + 1) === 62) {
+        const start = i;
         i += 2;
-        pushTok("punct", "=>", curDepth);
+        pushTok("punct", "=>", curDepth, start, i);
         exprAllowed = true;
         prevKind = "punct";
         prevValue = "=>";
         continue;
       }
       if ((c === 43 && i + 1 < len && ch(i + 1) === 43) || (c === 45 && i + 1 < len && ch(i + 1) === 45)) {
+        const start = i;
         const op = c === 43 ? "++" : "--";
         i += 2;
-        pushTok("punct", op, curDepth);
-        // Preserve exprAllowed (prefix ++/-- leaves exprAllowed true; postfix leaves it false).
+        pushTok("punct", op, curDepth, start, i);
         prevKind = "punct";
         prevValue = op;
         continue;
       }
       if (c === 46 && i + 2 < len && ch(i + 1) === 46 && ch(i + 2) === 46) {
+        const start = i;
         i += 3;
-        pushTok("punct", "...", curDepth);
+        pushTok("punct", "...", curDepth, start, i);
         exprAllowed = true;
         prevKind = "punct";
         prevValue = "...";
         continue;
       }
-      if (c === 63 && i + 1 < len && ch(i + 1) === 46 && !(i + 2 < len && ch(i + 2) >= 48 && ch(i + 2) <= 57)) {
+      if (c === 63 && i + 1 < len && ch(i + 1) === 63) {
+        const start = i;
         i += 2;
-        pushTok("punct", "?.", curDepth);
+        pushTok("punct", "??", curDepth, start, i);
+        exprAllowed = true;
+        prevKind = "punct";
+        prevValue = "??";
+        continue;
+      }
+      if (c === 63 && i + 1 < len && ch(i + 1) === 46 && !(i + 2 < len && ch(i + 2) >= 48 && ch(i + 2) <= 57)) {
+        const start = i;
+        i += 2;
+        pushTok("punct", "?.", curDepth, start, i);
         exprAllowed = false;
         prevKind = "punct";
         prevValue = ".";
         continue;
       }
 
+      const start = i;
       const p = _fromCharCode(c);
       i++;
-      pushTok("punct", p, curDepth);
+      pushTok("punct", p, curDepth, start, i);
+      if (c === 63) {
+        ternaryStack[curDepth] = (ternaryStack[curDepth] || 0) + 1;
+      } else if (c === 58) {
+        const hasTernary = (ternaryStack[curDepth] || 0) > 0;
+        const inObj = braceLen > 0 && braceStack[braceLen - 1] === "expr";
+        if (hasTernary) {
+          ternaryStack[curDepth]--;
+          prevColonWasExpr = true;
+        } else {
+          prevColonWasExpr = inObj;
+        }
+      }
       exprAllowed = Boolean(EXPR_PUNCT[p]);
       prevKind = "punct";
       prevValue = p;
     }
 
-    // Walk token stream for static import / re-export declarations and dynamic import().
-    const specifiers: string[] = [];
+    // Walk token stream for static import / re-export declarations, `import.meta`, and dynamic `import()`.
+    const specifiers: WorkletSpecifierSpan[] = [];
     let specCount = 0;
+    const importMetas: WorkletSourceSpan[] = [];
+    let metaCount = 0;
+
+    const pushSpec = (tok: Tok) => {
+      const s = _ObjectCreate(null) as WorkletSpecifierSpan;
+      s.value = tok.value;
+      s.start = tok.start;
+      s.end = tok.end;
+      specifiers[specCount++] = s;
+    };
+
+    const pushMeta = (start: number, end: number) => {
+      const m = _ObjectCreate(null) as WorkletSourceSpan;
+      m.start = start;
+      m.end = end;
+      importMetas[metaCount++] = m;
+    };
 
     const skipBalancedBraces = (idx: number): number => {
       if (idx >= tokCount || tokens[idx].kind !== "punct" || tokens[idx].value !== "{") return idx;
@@ -577,16 +673,18 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
       const prev = t > 0 ? tokens[t - 1] : null;
       const isPropAccess = prev !== null && prev.kind === "punct" && (prev.value === "." || prev.value === "?.");
 
-      // Block dynamic `import(...)` at any depth (not property access).
-      if (
-        tok.kind === "ident" &&
-        tok.value === "import" &&
-        !isPropAccess &&
-        t + 1 < tokCount &&
-        tokens[t + 1].kind === "punct" &&
-        tokens[t + 1].value === "("
-      ) {
-        throw new _Error("Dynamic import() is disabled in worklet modules.");
+      if (tok.kind === "ident" && tok.value === "import" && !isPropAccess) {
+        if (t + 1 < tokCount && tokens[t + 1].kind === "punct" && tokens[t + 1].value === "(") {
+          throw new _Error("Dynamic import() is disabled in worklet modules.");
+        }
+        if (t + 1 < tokCount && tokens[t + 1].kind === "punct" && tokens[t + 1].value === ".") {
+          if (t + 2 < tokCount && tokens[t + 2].kind === "ident" && tokens[t + 2].value === "meta") {
+            pushMeta(tok.start, tokens[t + 2].end);
+            t += 2;
+            continue;
+          }
+          throw new _Error("Unsupported import meta property in worklet module.");
+        }
       }
 
       if (tok.depth !== 0 || isPropAccess || tok.kind !== "ident") continue;
@@ -594,12 +692,8 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
       if (tok.value === "import") {
         if (t + 1 >= tokCount) throw new _Error("Malformed import declaration in worklet module.");
         const next = tokens[t + 1];
-        if (next.kind === "punct" && next.value === ".") {
-          // import.meta
-          continue;
-        }
         if (next.kind === "string") {
-          specifiers[specCount++] = next.value;
+          pushSpec(next);
           t += 1;
           continue;
         }
@@ -614,7 +708,7 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
           }
           if (cur.kind === "punct" && cur.value === ";") break;
           if (cur.kind === "ident" && cur.value === "from" && k + 1 < tokCount && tokens[k + 1].kind === "string") {
-            specifiers[specCount++] = tokens[k + 1].value;
+            pushSpec(tokens[k + 1]);
             t = k + 1;
             found = true;
             break;
@@ -635,7 +729,7 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
             const cur = tokens[k];
             if (cur.kind === "punct" && cur.value === ";") break;
             if (cur.kind === "ident" && cur.value === "from" && k + 1 < tokCount && tokens[k + 1].kind === "string") {
-              specifiers[specCount++] = tokens[k + 1].value;
+              pushSpec(tokens[k + 1]);
               t = k + 1;
               found = true;
               break;
@@ -651,29 +745,37 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
             if (after + 1 >= tokCount || tokens[after + 1].kind !== "string") {
               throw new _Error("Malformed export-from declaration in worklet module.");
             }
-            specifiers[specCount++] = tokens[after + 1].value;
+            pushSpec(tokens[after + 1]);
             t = after + 1;
           }
         }
       }
     }
 
-    return specifiers;
+    const out = _ObjectCreate(null) as WorkletModuleAnalysis;
+    out.specifiers = specifiers;
+    out.importMetas = importMetas;
+    return out;
   };
 }
 
-export const extractWorkletModuleSpecifiers: WorkletSpecifierExtractor = createWorkletSpecifierExtractor();
+const defaultAnalyzer: WorkletModuleAnalyzer = createWorkletModuleAnalyzer();
+
+export function extractWorkletModuleSpecifiers(source: string): string[] {
+  return defaultAnalyzer(source).specifiers.map((s) => s.value);
+}
 
 /**
  * Install the hardened, non-configurable `Worklet.prototype.addModule` +
- * `AudioWorklet.prototype.addModule` wrapper. Validates every transitive static
- * ES module dependency against origin/scheme/credentials/redirect/size/count
- * caps before native execution, preserves native relative-URL resolution and
- * `import.meta.url` for URL-based modules via a two-import shim, and guarantees
- * `opts.prelude` evaluates before any worklet module or static dependency.
+ * `AudioWorklet.prototype.addModule` wrapper. Fetches and validates every
+ * transitive static ES module dependency ONCE (enforcing origin/scheme,
+ * `redirect: "error"`, `WorkletOptions.credentials`, aggregate byte/module
+ * bounds, and acyclic dependency rewriting), materializes the exact validated
+ * bytes into linked `blob:` modules preserving relative resolution and
+ * `import.meta.url`, and evaluates `opts.prelude` strictly first.
  */
 export function installWorkletAddModuleGuard(
-  createExtractor: () => WorkletSpecifierExtractor,
+  createAnalyzer: () => WorkletModuleAnalyzer,
   opts: WorkletGuardOptions = {},
 ): void {
   const _String = String;
@@ -691,7 +793,13 @@ export function installWorkletAddModuleGuard(
   const _Set = Set;
   const _SetHas = Set.prototype.has;
   const _SetAdd = Set.prototype.add;
+  const _SetDelete = Set.prototype.delete;
+  const _Map = Map;
+  const _MapHas = Map.prototype.has;
+  const _MapGet = Map.prototype.get;
+  const _MapSet = Map.prototype.set;
   const _StringStartsWith = String.prototype.startsWith;
+  const _StringSlice = String.prototype.slice;
   const _URL = typeof URL === "function" ? URL : null;
   const _URLHrefGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "href")?.get : undefined;
   const _URLProtocolGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "protocol")?.get : undefined;
@@ -761,7 +869,7 @@ export function installWorkletAddModuleGuard(
   const maxModules = opts.maxModules ?? 256;
   const maxConcurrent = opts.maxConcurrent ?? 16;
 
-  const extractSpecifiers = createExtractor();
+  const analyzeModule = createAnalyzer();
   const pageHref = typeof location !== "undefined" && typeof location.href === "string" ? location.href : "";
   const pageOrigin = typeof location !== "undefined" && typeof location.origin === "string" ? location.origin : "";
 
@@ -842,7 +950,6 @@ export function installWorkletAddModuleGuard(
         throw new _Error(`Invalid relative worklet import "${spec}" in ${label}.`);
       }
     } else {
-      // Bare specifiers (neither relative nor absolute URL) are rejected fail-closed.
       try {
         dep = new _URL(spec);
       } catch {
@@ -857,6 +964,15 @@ export function installWorkletAddModuleGuard(
       throw new _Error(`Worklet module dependency origin/scheme is blocked in ${label}.`);
     }
     return info;
+  };
+
+  type GraphDep = { depHref: string; start: number; end: number };
+  type GraphNode = {
+    href: string;
+    sourceText: string;
+    deps: Record<number, GraphDep>;
+    depCount: number;
+    importMetas: WorkletSourceSpan[];
   };
 
   let loadedWorklets = 0;
@@ -903,25 +1019,29 @@ export function installWorkletAddModuleGuard(
     activeWorkletLoads++;
     let reservedModules = 0;
     let committed = false;
-    let preludeUrl: string | null = null;
-    let patchedUrl: string | null = null;
+    const createdBlobUrls: Record<number, string> = _ObjectCreate(null);
+    let createdBlobCount = 0;
+    const makeJsBlobUrl = (src: string): string => {
+      const parts = _ObjectCreate(null) as Record<number, BlobPart>;
+      parts[0] = src;
+      const u = _createObjectURL(new _Blob(safeBlobSequence(parts, 1), _jsBlobOpts));
+      createdBlobUrls[createdBlobCount++] = u;
+      return u;
+    };
 
     try {
-      // Walk and validate the entire transitive static ES module dependency graph before native execution.
-      const visited = new _Set<string>();
+      // Single-fetch walk over the entire transitive static ES module graph.
+      const nodes = new _Map<string, GraphNode>();
       const queue: Record<number, ParsedWorkletUrl> = _ObjectCreate(null);
       let qHead = 0;
       let qTail = 0;
       queue[qTail++] = entry;
 
       let totalBytes = 0;
-      let entryChunks: Record<number, BlobPart> | null = null;
-      let entryChunkCount = 0;
 
       while (qHead < qTail) {
         const cur = queue[qHead++];
-        if (_ReflectApply(_SetHas, visited, [cur.href])) continue;
-        _ReflectApply(_SetAdd, visited, [cur.href]);
+        if (_ReflectApply(_MapHas, nodes, [cur.href])) continue;
 
         if (loadedWorklets >= maxModules) {
           throw new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`);
@@ -941,12 +1061,8 @@ export function installWorkletAddModuleGuard(
           throw new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`);
         }
 
-        const captureEntryBytes = cur.href === entry.href && entry.protocol === "data:";
-        const localChunks = captureEntryBytes ? (_ObjectCreate(null) as Record<number, BlobPart>) : null;
-        let localCount = 0;
         const decoder = new _TextDecoder("utf-8");
         let sourceText = "";
-
         const body = _ResponseBodyGet ? (_ReflectApply(_ResponseBodyGet, res, []) as ReadableStream<Uint8Array> | null) : res.body;
         if (body && _ReadableStreamGetReader && _ReaderRead) {
           const reader = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
@@ -967,7 +1083,6 @@ export function installWorkletAddModuleGuard(
               }
               if (val) {
                 sourceText += _String(_ReflectApply(_TextDecoderDecode, decoder, [val, _streamDecodeOpts]));
-                if (localChunks) localChunks[localCount++] = val as unknown as BlobPart;
               }
             }
             sourceText += _String(_ReflectApply(_TextDecoderDecode, decoder, []));
@@ -986,51 +1101,96 @@ export function installWorkletAddModuleGuard(
             throw new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`);
           }
           sourceText = _String(_ReflectApply(_TextDecoderDecode, decoder, [ab]));
-          if (localChunks) localChunks[localCount++] = ab;
         }
 
-        if (captureEntryBytes) {
-          entryChunks = localChunks;
-          entryChunkCount = localCount;
-        }
-
-        const deps = extractSpecifiers(sourceText);
-        for (let d = 0; d < deps.length; d++) {
-          const depInfo = resolveDependencyUrl(deps[d], cur);
-          if (!_ReflectApply(_SetHas, visited, [depInfo.href])) {
+        const analysis = analyzeModule(sourceText);
+        const deps: Record<number, GraphDep> = _ObjectCreate(null);
+        let depCount = 0;
+        for (let d = 0; d < analysis.specifiers.length; d++) {
+          const sp = analysis.specifiers[d];
+          const depInfo = resolveDependencyUrl(sp.value, cur);
+          const gd = _ObjectCreate(null) as GraphDep;
+          gd.depHref = depInfo.href;
+          gd.start = sp.start;
+          gd.end = sp.end;
+          deps[depCount++] = gd;
+          if (!_ReflectApply(_MapHas, nodes, [depInfo.href])) {
             queue[qTail++] = depInfo;
           }
         }
+
+        const node = _ObjectCreate(null) as GraphNode;
+        node.href = cur.href;
+        node.sourceText = sourceText;
+        node.deps = deps;
+        node.depCount = depCount;
+        node.importMetas = analysis.importMetas;
+        _ReflectApply(_MapSet, nodes, [cur.href, node]);
       }
 
-      const preludeParts = _ObjectCreate(null) as Record<number, BlobPart>;
-      preludeParts[0] = preludeSource;
-      preludeUrl = _createObjectURL(new _Blob(safeBlobSequence(preludeParts, 1), _jsBlobOpts));
+      // Materialize the validated DAG in post-order (dependencies before importers) so native
+      // execution runs the exact fetched & validated bytes with zero second network fetch (no TOCTOU),
+      // while preserving relative dependency links, diamond singletons, and exact `import.meta.url`.
+      const blobUrls = new _Map<string, string>();
+      const visiting = new _Set<string>();
 
-      const wrappedParts = _ObjectCreate(null) as Record<number, BlobPart>;
-      let wrappedCount = 0;
-      if (entry.protocol === "data:" && entryChunks) {
-        // `data:` URLs cannot have relative imports and are disallowed as native `import` targets under
-        // strict `script-src 'self' blob:` CSP; wrap their validated bytes behind the lockdown prelude.
-        wrappedParts[wrappedCount++] = `import ${_JSONStringify(preludeUrl)};\n`;
-        for (let i = 0; i < entryChunkCount; i++) wrappedParts[wrappedCount++] = entryChunks[i];
-      } else {
-        // Two-import shim evaluates `preludeUrl` strictly before `entry.href` (and all transitive imports)
-        // while preserving `entry.href` as the real module base for relative imports and `import.meta.url`.
-        wrappedParts[wrappedCount++] = `import ${_JSONStringify(preludeUrl)};\nimport ${_JSONStringify(entry.href)};\n`;
-      }
-      patchedUrl = _createObjectURL(new _Blob(safeBlobSequence(wrappedParts, wrappedCount), _jsBlobOpts));
+      const materialize = (href: string): string => {
+        const existing = _ReflectApply(_MapGet, blobUrls, [href]) as string | undefined;
+        if (existing !== undefined) return existing;
+        if (_ReflectApply(_SetHas, visiting, [href])) {
+          throw new _Error(`Cyclic worklet module imports are not supported in ${label}.`);
+        }
+        _ReflectApply(_SetAdd, visiting, [href]);
+        const node = _ReflectApply(_MapGet, nodes, [href]) as GraphNode;
+        for (let d = 0; d < node.depCount; d++) {
+          materialize(node.deps[d].depHref);
+        }
+
+        // Merge the two already-sorted, non-overlapping edit lists (`deps` and `importMetas`) in O(n).
+        const src = node.sourceText;
+        const metaReplacement = `({__proto__:null,url:${_JSONStringify(node.href)}})`;
+        let di = 0;
+        let mi = 0;
+        let pos = 0;
+        let rewritten = "";
+        while (di < node.depCount || mi < node.importMetas.length) {
+          const useDep =
+            di < node.depCount &&
+            (mi >= node.importMetas.length || node.deps[di].start < node.importMetas[mi].start);
+          if (useDep) {
+            const dep = node.deps[di++];
+            const depBlob = _ReflectApply(_MapGet, blobUrls, [dep.depHref]) as string;
+            rewritten += _ReflectApply(_StringSlice, src, [pos, dep.start]) + _JSONStringify(depBlob);
+            pos = dep.end;
+          } else {
+            const meta = node.importMetas[mi++];
+            rewritten += _ReflectApply(_StringSlice, src, [pos, meta.start]) + metaReplacement;
+            pos = meta.end;
+          }
+        }
+        rewritten += _ReflectApply(_StringSlice, src, [pos, src.length]);
+
+        const blobUrl = makeJsBlobUrl(rewritten);
+        _ReflectApply(_SetDelete, visiting, [href]);
+        _ReflectApply(_MapSet, blobUrls, [href, blobUrl]);
+        return blobUrl;
+      };
+
+      const entryBlobUrl = materialize(entry.href);
+      const preludeUrl = makeJsBlobUrl(preludeSource);
+      const shimUrl = makeJsBlobUrl(`import ${_JSONStringify(preludeUrl)};\nimport ${_JSONStringify(entryBlobUrl)};\n`);
 
       const result = await (forwardOptions === undefined
-        ? _ReflectApply(origAdd, this, [patchedUrl])
-        : _ReflectApply(origAdd, this, [patchedUrl, forwardOptions]));
+        ? _ReflectApply(origAdd, this, [shimUrl])
+        : _ReflectApply(origAdd, this, [shimUrl, forwardOptions]));
       committed = true;
       return result;
     } finally {
       activeWorkletLoads--;
       if (!committed) loadedWorklets -= reservedModules;
-      if (patchedUrl) _revokeObjectURL(patchedUrl);
-      if (preludeUrl) _revokeObjectURL(preludeUrl);
+      for (let i = 0; i < createdBlobCount; i++) {
+        _revokeObjectURL(createdBlobUrls[i]);
+      }
     }
   };
 

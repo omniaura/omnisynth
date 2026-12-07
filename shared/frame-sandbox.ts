@@ -14,7 +14,7 @@
  */
 
 import {
-  createWorkletSpecifierExtractor,
+  createWorkletModuleAnalyzer,
   installWorkletAddModuleGuard,
   WORKLET_LOCKDOWN_PRELUDE,
 } from "./worklet-guard.ts";
@@ -318,8 +318,8 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   }
 
   // Harden Worklet.prototype.addModule (inherited by AudioWorklet.prototype) using the shared
-  // transitive graph validator + two-import lockdown shim (`shared/worklet-guard.ts`).
-  installWorkletAddModuleGuard(createWorkletSpecifierExtractor, {
+  // single-fetch transitive graph guard (`shared/worklet-guard.ts`).
+  installWorkletAddModuleGuard(createWorkletModuleAnalyzer, {
     label,
     prelude: WORKLET_LOCKDOWN_PRELUDE,
   });

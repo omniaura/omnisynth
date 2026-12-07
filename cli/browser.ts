@@ -69,7 +69,7 @@ export function sanitizedBrowserEnv(base: NodeJS.ProcessEnv = process.env): Reco
 export function renderPageCsp(allowHttpOrigins: string[] = []): string {
   const extraHttp = allowHttpOrigins.filter((o) => /^http:\/\/[^\s;,'"<>]+$/i.test(o)).join(" ");
   const net = ["'self'", "https:", ...(extraHttp ? [extraHttp] : []), "data:", "blob:"].join(" ");
-  return `default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; worker-src 'none'; connect-src ${net}; media-src ${net}; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
+  return `default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; worker-src blob:; connect-src ${net}; media-src ${net}; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
 }
 
 /**

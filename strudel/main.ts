@@ -152,13 +152,17 @@ for (const blockedKey of [
 
 // Bound direct Web Audio buffer and OfflineAudioContext allocations so untrusted code cannot allocate GiB buffers.
 (() => {
+  let allocatedAudioSamples = 0;
   const assertAudioSamplesBounded = (channels: number, length: number, label: string) => {
     // WebIDL unsigned long uses ToUint32 (`>>> 0`), so negative values like `-1` wrap to 4,294,967,295.
     const ch = _isFinite(channels) ? channels >>> 0 : 0;
     const len = _isFinite(length) ? length >>> 0 : 0;
-    if (ch > 0 && len > 0 && ch * len > MAX_UNTRUSTED_AUDIO_SAMPLES) {
+    const samples = ch * len;
+    if (ch > 0 && len > 0 && allocatedAudioSamples + samples > MAX_UNTRUSTED_AUDIO_SAMPLES) {
       throw new _RangeError(`${label} exceeds maximum audio sample budget (${MAX_UNTRUSTED_AUDIO_SAMPLES} samples).`);
     }
+    if (ch > 0 && len > 0) allocatedAudioSamples += samples;
+  };
   };
   if (typeof BaseAudioContext !== "undefined") {
     const proto = BaseAudioContext.prototype;

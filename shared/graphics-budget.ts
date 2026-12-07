@@ -888,6 +888,38 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     readDimPair(source, origVideoWidthGet, origVideoHeightGet) ??
     readVideoFrameDims(source);
 
+  if (NativeOffscreenCanvas && origOffscreenWidthGet && origOffscreenHeightGet) {
+    const ttDesc = _ObjectGetOwnPropertyDescriptor(NativeOffscreenCanvas.prototype, "transferToImageBitmap");
+    if (ttDesc && typeof ttDesc.value === "function" && ttDesc.configurable !== false) {
+      const origTransfer = ttDesc.value as () => ImageBitmap;
+      _ObjectDefineProperty(NativeOffscreenCanvas.prototype, "transferToImageBitmap", {
+        configurable: false,
+        writable: false,
+        enumerable: ttDesc.enumerable ?? true,
+        value(this: OffscreenCanvas) {
+          const w = _Number(_ReflectApply(origOffscreenWidthGet, this, []));
+          const h = _Number(_ReflectApply(origOffscreenHeightGet, this, []));
+          const rollback = graphicsBudget.reserve(w * h * 4, "transferToImageBitmap");
+          let bm: ImageBitmap | undefined;
+          try {
+            bm = _ReflectApply(origTransfer, this, []) as ImageBitmap;
+            graphicsBudget.commit(bm, w * h * 4, rollback);
+            return bm;
+          } catch (err) {
+            rollback();
+            if (bm) {
+              try {
+                bm.close();
+              } catch {
+                /* ignore */
+              }
+            }
+            throw err;
+          }
+        },
+      });
+    }
+  }
   if (typeof ImageBitmap !== "undefined") {
     const closeDesc = _ObjectGetOwnPropertyDescriptor(ImageBitmap.prototype, "close");
     if (closeDesc && typeof closeDesc.value === "function" && closeDesc.configurable !== false) {

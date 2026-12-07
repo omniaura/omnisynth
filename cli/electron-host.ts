@@ -47,7 +47,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   const onWillDownload = (event: Electron.Event, item: Electron.DownloadItem) => {
     event.preventDefault();
     item.cancel();
-    stats.failures.push(`${item.getURL()} (blocked: downloads are not allowed in the render host)`);
+    if (stats.failures.length < 500) stats.failures.push(`${item.getURL()} (blocked: downloads are not allowed in the render host)`);
     log(`download blocked: ${item.getFilename()}`);
   };
   ses.on("will-download", onWillDownload);

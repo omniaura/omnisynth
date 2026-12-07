@@ -690,7 +690,8 @@ function parseAdtsFrameHeader(
   if (srIdx >= ADTS_SAMPLE_RATES.length) return null;
   const sampleRate = ADTS_SAMPLE_RATES[srIdx];
   const chCfg = ((b[pos + 2] & 0x01) << 2) | ((b[pos + 3] >> 6) & 0x03);
-  const channels = chCfg === 0 ? 8 : chCfg === 7 ? 8 : chCfg;
+  if (chCfg === 0) return null; // PCE-defined channel count is not available in the ADTS header.
+  const channels = chCfg === 7 ? 8 : chCfg;
   const frameSize = ((b[pos + 3] & 0x03) << 11) | (b[pos + 4] << 3) | ((b[pos + 5] >> 5) & 0x07);
   if (frameSize < headerSize || pos + frameSize > b.length) return null;
   const blocks = (b[pos + 6] & 0x03) + 1;
@@ -930,7 +931,8 @@ export function estimateEncodedAudioSamples(
   ) {
     const syncPos = skipLeadingId3v2(bytes);
     if (syncPos + 7 <= bytes.length && parseAdtsFrameHeader(bytes, syncPos)) {
-      return estimateAdtsAac(bytes, maxSamples, targetSampleRate);
+      const aac = estimateAdtsAac(bytes, maxSamples, targetSampleRate);
+      if (aac.ok || !aac.reason.includes("framing")) return aac;
     }
     return estimateMp3(bytes, maxSamples, targetSampleRate);
   }

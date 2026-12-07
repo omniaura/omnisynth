@@ -96,6 +96,18 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   for (let i = 0; i < extra.length; i++) {
     disableGlobal(extra[i]);
   }
+  if (typeof Navigator !== "undefined") {
+    const serviceWorkerDesc = _ObjectGetOwnPropertyDescriptor(Navigator.prototype, "serviceWorker");
+    if (serviceWorkerDesc?.get && serviceWorkerDesc.configurable !== false) {
+      _ObjectDefineProperty(Navigator.prototype, "serviceWorker", {
+        configurable: false,
+        enumerable: serviceWorkerDesc.enumerable ?? true,
+        get() {
+          return undefined;
+        },
+      });
+    }
+  }
 
   // Disable synchronous popup creation (e.g. window.open("about:blank") returning an unpatched child realm).
   const lockNullOpen = (target: object | undefined) => {
@@ -427,6 +439,17 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     guardInsertion(Element.prototype, "before", true);
     guardInsertion(Element.prototype, "replaceWith", true);
     guardInsertion(Element.prototype, "replaceChildren", true);
+    guardInsertion(Element.prototype, "insertAdjacentElement", true);
+  }
+  if (typeof CharacterData !== "undefined") {
+    guardInsertion(CharacterData.prototype, "after", true);
+    guardInsertion(CharacterData.prototype, "before", true);
+    guardInsertion(CharacterData.prototype, "replaceWith", true);
+  }
+  if (typeof DocumentType !== "undefined") {
+    guardInsertion(DocumentType.prototype, "after", true);
+    guardInsertion(DocumentType.prototype, "before", true);
+    guardInsertion(DocumentType.prototype, "replaceWith", true);
   }
   if (typeof Document !== "undefined") {
     guardInsertion(Document.prototype, "append", true);

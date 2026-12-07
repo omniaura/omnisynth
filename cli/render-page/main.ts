@@ -24,6 +24,7 @@ import * as soundfonts from "@strudel/soundfonts";
 import * as Tone from "tone";
 import { AudioEngine, type SongFile } from "../../src/engine/engine";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS } from "../../src/engine/presets";
+import { installAudioAllocationGuards } from "../../shared/audio-budget.ts";
 
 declare global {
   interface Window {
@@ -52,12 +53,10 @@ interface Rendered {
 }
 
 const _Number = Number;
-const _RangeError = RangeError;
 const _isInteger = Number.isInteger;
 const _isFinite = Number.isFinite;
 const _ArrayIsArray = Array.isArray;
 const _arraySort = Array.prototype.sort;
-const _ObjectCreate = Object.create;
 const _ObjectHasOwn = Object.hasOwn;
 const _ObjectFreeze = Object.freeze;
 const _ObjectDefineProperty = Object.defineProperty;
@@ -65,9 +64,7 @@ const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectKeys = Object.keys;
 const _ObjectEntries = Object.entries;
 const _ObjectValues = Object.values;
-const _Proxy = Proxy;
 const _ReflectApply = Reflect.apply;
-const _ReflectConstruct = Reflect.construct;
 const _WeakRef = globalThis.WeakRef;
 const _OfflineAudioContext = globalThis.OfflineAudioContext;
 const _MathImul = Math.imul;
@@ -81,116 +78,14 @@ const _btoa = globalThis.btoa.bind(globalThis);
 const _fromCharCode = String.fromCharCode;
 const _reseed = window.__omnisynthReseed;
 let _chordFn: ((s: string) => { voicing(): StrudelPattern }) | undefined;
-// Bound untrusted script AudioBuffer/OfflineAudioContext allocations (32M float32 samples ≈ 128 MiB);
-// renderVoices()/renderTone() use captured `_OfflineAudioContext` subject to MAX_PAGE_STEREO_FRAMES.
-const MAX_UNTRUSTED_AUDIO_SAMPLES = 32_000_000;
-
-(() => {
-  const assertAudioSamplesBounded = (channels: number, length: number, label: string) => {
-    // WebIDL unsigned long uses ToUint32 (`>>> 0`), so negative values like `-1` wrap to 4,294,967,295.
-    const ch = _isFinite(channels) ? channels >>> 0 : 0;
-    const len = _isFinite(length) ? length >>> 0 : 0;
-    if (ch > 0 && len > 0 && ch * len > MAX_UNTRUSTED_AUDIO_SAMPLES) {
-      throw new _RangeError(`${label} exceeds maximum audio sample budget (${MAX_UNTRUSTED_AUDIO_SAMPLES} samples).`);
-    }
-  };
-  if (typeof BaseAudioContext !== "undefined") {
-    const proto = BaseAudioContext.prototype;
-    const desc = _ObjectGetOwnPropertyDescriptor(proto, "createBuffer");
-    if (desc && typeof desc.value === "function") {
-      const origCreateBuffer = desc.value as (...args: unknown[]) => AudioBuffer;
-      _ObjectDefineProperty(proto, "createBuffer", {
-        configurable: false,
-        writable: false,
-        enumerable: desc.enumerable ?? true,
-        value(this: BaseAudioContext, numberOfChannels: unknown, length: unknown, sampleRate: unknown) {
-          if (arguments.length < 3) return _ReflectApply(origCreateBuffer, this, arguments);
-          const ch = _Number(numberOfChannels);
-          const len = _Number(length);
-          const sr = _Number(sampleRate);
-          assertAudioSamplesBounded(ch, len, "createBuffer");
-          return _ReflectApply(origCreateBuffer, this, [ch, len, sr]);
-        },
-      });
-    }
-  }
-  const NativeAudioBuffer = typeof AudioBuffer !== "undefined" ? AudioBuffer : undefined;
-  if (NativeAudioBuffer) {
-    const CappedAudioBuffer: typeof AudioBuffer = new _Proxy(NativeAudioBuffer, {
-      construct(target, argArray, newTarget): AudioBuffer {
-        const nt = newTarget === CappedAudioBuffer ? target : newTarget;
-        const raw = argArray[0];
-        if (argArray.length >= 1 && raw && typeof raw === "object") {
-          const rec = raw as Record<string, unknown>;
-          const clean = _ObjectCreate(null) as Record<string, unknown>;
-          const hasCh = rec.numberOfChannels !== undefined;
-          const ch = hasCh ? _Number(rec.numberOfChannels) : 1;
-          const len = _Number(rec.length);
-          const sr = _Number(rec.sampleRate);
-          assertAudioSamplesBounded(ch, len, "AudioBuffer");
-          if (hasCh) clean.numberOfChannels = ch;
-          clean.length = len;
-          clean.sampleRate = sr;
-          return _ReflectConstruct(target, [clean], nt) as AudioBuffer;
-        }
-        return _ReflectConstruct(target, argArray, nt) as AudioBuffer;
-      },
-    });
-    _ObjectDefineProperty(NativeAudioBuffer.prototype, "constructor", {
-      value: CappedAudioBuffer,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
-    _ObjectDefineProperty(globalThis, "AudioBuffer", {
-      value: CappedAudioBuffer,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
-  }
-  const NativeOfflineAudioContext = _OfflineAudioContext;
-  if (NativeOfflineAudioContext) {
-    const CappedOfflineAudioContext: typeof OfflineAudioContext = new _Proxy(NativeOfflineAudioContext, {
-      construct(target, argArray, newTarget): OfflineAudioContext {
-        const nt = newTarget === CappedOfflineAudioContext ? target : newTarget;
-        if (argArray.length === 1 && argArray[0] && typeof argArray[0] === "object") {
-          const rec = argArray[0] as Record<string, unknown>;
-          const clean = _ObjectCreate(null) as Record<string, unknown>;
-          const hasCh = rec.numberOfChannels !== undefined;
-          const ch = hasCh ? _Number(rec.numberOfChannels) : 1;
-          const len = _Number(rec.length);
-          const sr = _Number(rec.sampleRate);
-          assertAudioSamplesBounded(ch, len, "OfflineAudioContext");
-          if (hasCh) clean.numberOfChannels = ch;
-          clean.length = len;
-          clean.sampleRate = sr;
-          return _ReflectConstruct(target, [clean], nt) as OfflineAudioContext;
-        }
-        if (argArray.length >= 3) {
-          const ch = _Number(argArray[0]);
-          const len = _Number(argArray[1]);
-          const sr = _Number(argArray[2]);
-          assertAudioSamplesBounded(ch, len, "OfflineAudioContext");
-          return _ReflectConstruct(target, [ch, len, sr], nt) as OfflineAudioContext;
-        }
-        return _ReflectConstruct(target, argArray, nt) as OfflineAudioContext;
-      },
-    });
-    _ObjectDefineProperty(NativeOfflineAudioContext.prototype, "constructor", {
-      value: CappedOfflineAudioContext,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
-    _ObjectDefineProperty(globalThis, "OfflineAudioContext", {
-      value: CappedOfflineAudioContext,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
-  }
-})();
+// Bound untrusted script AudioBuffer/OfflineAudioContext/decodeAudioData allocations under a
+// cumulative live 32M-sample budget (released on GC, rolled back on native failure) while
+// preserving @strudel/soundfonts null-on-error callback behavior and captured `_OfflineAudioContext`
+// for renderVoices()/renderTone() (subject to MAX_PAGE_STEREO_FRAMES).
+installAudioAllocationGuards({
+  soundfontNullOnError: true,
+  OfflineAudioContextCtor: _OfflineAudioContext,
+});
 
 const MAX_PAGE_RENDER_SECONDS = 3600;
 const MAX_PAGE_TAIL_SECONDS = 120;
@@ -736,33 +631,6 @@ async function loadBanks(banks: string[]): Promise<void> {
     loadedBanks.add(spec);
   }
 }
-
-/**
- * @strudel/soundfonts decodes zone data with decodeAudioData(buffer, resolve)
- * and no error callback, so a zone Chromium cannot decode (gm_vibraphone at D6
- * and above) left the note's promise pending forever and the render hung.
- * Settle such calls: the success callback gets null, the loader throws "no
- * soundfont buffer", and the note is skipped with a log line.
- */
-(() => {
-  const proto = BaseAudioContext.prototype;
-  const decode = proto.decodeAudioData;
-  proto.decodeAudioData = function (this: BaseAudioContext, data: ArrayBuffer, success?: DecodeSuccessCallback | null, failure?: DecodeErrorCallback | null) {
-    const promise = decode.call(this, data);
-    if (!success && !failure) return promise;
-    return promise.then(
-      (buffer) => {
-        success?.(buffer);
-        return buffer;
-      },
-      (error: DOMException) => {
-        if (failure) failure(error);
-        else success?.(null as unknown as AudioBuffer);
-        return null as unknown as AudioBuffer;
-      },
-    );
-  } as typeof proto.decodeAudioData;
-})();
 
 /**
  * Deterministic offline rendering. Superdough and Tone release finished voices

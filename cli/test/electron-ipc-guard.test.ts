@@ -1,21 +1,25 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import type { ClientRequest, IncomingMessage } from "node:http";
+import type { RequestOptions as HttpsRequestOptions } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildBoundedChatBody,
   buildLoginEnvCommand,
   clampDeviceLoginTiming,
+  classifyDesktopHttpsRequest,
   computeInlineAttachmentBytes,
+  fetchPinnedPublicHttps,
   FileTooLargeError,
   isAllowedBridgeHost,
   isAllowedDesktopFrameNavigation,
   isAllowedDesktopWindowOpen,
   isAllowedSecretProvider,
   isBlockedBridgeAttachmentPath,
-  isBlockedDesktopRequestWithDns,
   isBlockedDesktopSessionRequest,
   isBlockedStrudelFrameRequest,
   isSafeExternalUrl,
@@ -33,11 +37,16 @@ import {
   resolveSafeLoginShell,
   sanitizeSuggestedFilename,
   selectPrivateOmnisynthEndpoint,
-  shouldVerifyDesktopRequestDns,
   validateCustomBaseUrl,
   validateDeviceVerificationUrl,
   validateDittoExternalUrl,
 } from "../../electron/ipc-guard.ts";
+import {
+  createAudioSampleBudget,
+  createLiveCycleOnsetTracker,
+  estimateEncodedAudioSamples,
+  MAX_UNTRUSTED_AUDIO_SAMPLES,
+} from "../../shared/audio-budget.ts";
 import { detectDittoDesktop } from "../../electron/ditto-desktop.ts";
 import { formatGenerateConsent } from "../../shared/consent.ts";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../../shared/ditto-cli-login.ts";
@@ -1004,8 +1013,9 @@ test("Pass 12: pre-stringify JSON byte estimator handles escapes/UTF-8 and windo
   assert.equal(isAllowedDesktopWindowOpen("https://user:pass@heyditto.ai/", appIndexUrl, opts), false);
 });
 
-test("Pass 13: desktop session DNS-rebinding SSRF guard, devtools subframe isolation, and inline attachment byte calculation", async () => {
+test("Pass 13: desktop connection-pinned HTTPS, devtools isolation, inline attachment bytes, audio budget, decodeAudioData, and live onset dedup", async () => {
   const appIndexUrl = "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/index.html";
+  const devUrl = "http://localhost:1420";
   const bridgeOrigin = "http://127.0.0.1:41234";
   const strudelUrl = `${bridgeOrigin}/strudel/index.html`;
   const hydraUrl = `${bridgeOrigin}/hydra/index.html`;
@@ -1016,49 +1026,307 @@ test("Pass 13: desktop session DNS-rebinding SSRF guard, devtools subframe isola
     assert.equal(isBlockedDesktopSessionRequest({ url: "chrome-extension://abcdefghijklmnop/page.html", method: "GET", frameUrl, appIndexUrl, bridgeOrigin }), true);
   }
 
-  // 2. shouldVerifyDesktopRequestDns targets external HTTPS requests only (not local bridge/file/dev).
-  assert.equal(shouldVerifyDesktopRequestDns({ url: "https://raw.githubusercontent.com/a/b.json", method: "GET", frameUrl: strudelUrl, appIndexUrl, bridgeOrigin }), true);
-  assert.equal(shouldVerifyDesktopRequestDns({ url: `${bridgeOrigin}/strudel/index.html`, method: "GET", frameUrl: strudelUrl, appIndexUrl, bridgeOrigin }), false);
-  assert.equal(shouldVerifyDesktopRequestDns({ url: "file:///Applications/OmniSynth.app/index.html", method: "GET", frameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }), false);
+  // 2. classifyDesktopHttpsRequest skips DNS pinning for trusted app frame requests (proxy/VPN friendly),
+  // routes untrusted /strudel/ and unattributed external HTTPS through connection pinning, and blocks /hydra/ & internal hosts.
+  assert.equal(classifyDesktopHttpsRequest({ url: "https://fonts.googleapis.com/css2?family=Space+Grotesk", method: "GET", referrer: "", origin: null, appIndexUrl, bridgeOrigin }), "passthrough");
+  assert.equal(classifyDesktopHttpsRequest({ url: "https://fonts.gstatic.com/s/spacegrotesk/v1.woff2", method: "GET", referrer: "https://fonts.googleapis.com/", origin: null, appIndexUrl, bridgeOrigin }), "passthrough");
+  assert.equal(classifyDesktopHttpsRequest({ url: "https://api.example.com/data.json", method: "GET", referrer: "http://localhost:1420/", origin: "http://localhost:1420", appIndexUrl, devUrl, bridgeOrigin }), "passthrough");
+  assert.equal(classifyDesktopHttpsRequest({ url: "https://raw.githubusercontent.com/a/b.json", method: "GET", referrer: strudelUrl, origin: bridgeOrigin, appIndexUrl, bridgeOrigin }), "pinned");
+  assert.equal(classifyDesktopHttpsRequest({ url: "https://rebind.example/sample.wav", method: "GET", referrer: "", origin: null, appIndexUrl, bridgeOrigin }), "pinned");
+  assert.equal(classifyDesktopHttpsRequest({ url: "https://fonts.googleapis.com/css2", method: "GET", referrer: strudelUrl, origin: bridgeOrigin, appIndexUrl, bridgeOrigin }), "pinned");
+  assert.equal(classifyDesktopHttpsRequest({ url: "https://raw.githubusercontent.com/a/b.json", method: "GET", referrer: hydraUrl, origin: null, appIndexUrl, bridgeOrigin }), "block");
+  assert.equal(classifyDesktopHttpsRequest({ url: "https://raw.githubusercontent.com/a/b.json", method: "POST", referrer: strudelUrl, origin: bridgeOrigin, appIndexUrl, bridgeOrigin }), "block");
+  assert.equal(classifyDesktopHttpsRequest({ url: "https://raw.githubusercontent.com/a/b.json", method: "GET", mode: "navigate", destination: "document", referrer: strudelUrl, appIndexUrl, bridgeOrigin }), "block");
+  assert.equal(classifyDesktopHttpsRequest({ url: "https://127.0.0.1/secret", method: "GET", referrer: strudelUrl, appIndexUrl, bridgeOrigin }), "block");
+  assert.equal(classifyDesktopHttpsRequest({ url: "https://user:pass@raw.githubusercontent.com/a", method: "GET", referrer: strudelUrl, appIndexUrl, bridgeOrigin }), "block");
 
-  // 3. isBlockedDesktopRequestWithDns blocks DNS-rebinding domains resolving to internal/loopback/metadata/IPv4-mapped IPv6 IPs.
-  const rebindingCases: Array<[string, string[]]> = [
-    ["https://127.0.0.1.nip.io/secret", ["127.0.0.1"]],
-    ["https://localtest.me:8443/admin", ["::1"]],
-    ["https://169.254.169.254.nip.io/latest/meta-data/", ["169.254.169.254"]],
-    ["https://rebind.example/sample.wav", ["93.184.216.34", "::ffff:127.0.0.1"]],
-    ["https://lan.example/sample.wav", ["10.0.0.5"]],
-    ["https://nat64.example/sample.wav", ["64:ff9b::169.254.169.254"]],
-    ["https://empty.example/sample.wav", []],
-  ];
-  for (const [url, ips] of rebindingCases) {
-    assert.equal(
-      await isBlockedDesktopRequestWithDns({ url, method: "GET", frameUrl: strudelUrl, appIndexUrl, bridgeOrigin }, async () => ips),
-      true,
-      `should block DNS rebinding for ${url} -> ${JSON.stringify(ips)}`,
-    );
-  }
-  // Fails closed on DNS lookup errors.
-  assert.equal(
-    await isBlockedDesktopRequestWithDns(
-      { url: "https://dns-fail.example/sample.wav", method: "GET", frameUrl: strudelUrl, appIndexUrl, bridgeOrigin },
-      async () => {
-        throw new Error("ENOTFOUND");
-      },
-    ),
-    true,
+  // 3. fetchPinnedPublicHttps enforces DNS validation inside the actual socket lookup (no second unpinned lookup),
+  // preserves TLS servername, blocks TTL=0 DNS rebinding to private/loopback/IPv4-mapped/NAT64 IPs, re-validates redirects, and caps size.
+  type MockHop = { status: number; headers: Record<string, string>; body: Buffer };
+  const makeMockRequestFn = (
+    responses: Map<string, MockHop>,
+    record: { connects: Array<{ host: string; ip: string; servername?: string; agent?: unknown }> },
+  ) => {
+    const fn = ((urlArg: string | URL, optsArg: HttpsRequestOptions, cb?: (res: IncomingMessage) => void) => {
+      const req = new EventEmitter() as EventEmitter & { destroy: (err?: Error) => unknown; end: () => unknown };
+      const u = typeof urlArg === "string" ? new URL(urlArg) : urlArg;
+      let destroyed = false;
+      req.destroy = (err?: Error) => {
+        if (destroyed) return req;
+        destroyed = true;
+        if (err) queueMicrotask(() => req.emit("error", err));
+        return req;
+      };
+      req.end = () => {
+        const lookupFn = optsArg.lookup as (
+          hostname: string,
+          options: { all?: boolean; family?: number },
+          callback: (err: NodeJS.ErrnoException | null, addr: string | Array<{ address: string; family: number }>, family?: number) => void,
+        ) => void;
+        lookupFn(u.hostname, { all: false }, (err, addr) => {
+          if (destroyed) return;
+          if (err) {
+            req.emit("error", err);
+            return;
+          }
+          const resolvedIp = typeof addr === "string" ? addr : addr[0]?.address ?? "";
+          record.connects.push({ host: u.hostname, ip: resolvedIp, servername: optsArg.servername, agent: optsArg.agent });
+          const mock = responses.get(u.href) ?? { status: 200, headers: { "content-type": "application/json", "access-control-allow-origin": "*" }, body: Buffer.from('{"ok":true}') };
+          const res = new EventEmitter() as EventEmitter & {
+            statusCode: number;
+            headers: Record<string, string>;
+            destroy: () => unknown;
+            resume: () => unknown;
+          };
+          res.statusCode = mock.status;
+          res.headers = mock.headers;
+          let resDestroyed = false;
+          res.destroy = () => {
+            resDestroyed = true;
+            return res;
+          };
+          res.resume = () => {
+            queueMicrotask(() => {
+              if (!resDestroyed) res.emit("end");
+            });
+            return res;
+          };
+          cb?.(res as unknown as IncomingMessage);
+          if (optsArg.method !== "HEAD" && !resDestroyed) {
+            queueMicrotask(() => {
+              if (!resDestroyed && mock.body.length) res.emit("data", mock.body);
+              if (!resDestroyed) res.emit("end");
+            });
+          }
+        });
+        return req;
+      };
+      return req as unknown as ClientRequest;
+    }) as unknown as typeof import("node:https").request;
+    return fn;
+  };
+
+  // DNS rebinding sequence: first lookup returns public IP (connects directly to 93.184.216.34 with servername preserved);
+  // second lookup for the same hostname returns 127.0.0.1 (blocked BEFORE any socket connects).
+  const rec = { connects: [] as Array<{ host: string; ip: string; servername?: string; agent?: unknown }> };
+  const mockReq = makeMockRequestFn(new Map(), rec);
+  let rebindStep = 0;
+  const rebindLookup = async () =>
+    ++rebindStep === 1
+      ? [{ address: "93.184.216.34", family: 4 }]
+      : [{ address: "127.0.0.1", family: 4 }];
+  const ok1 = await fetchPinnedPublicHttps("https://rebind.example/sample.json", { lookup: rebindLookup, requestFn: mockReq });
+  assert.equal(ok1.status, 200);
+  assert.equal(ok1.headers["x-content-type-options"], "nosniff");
+  assert.equal(ok1.headers["access-control-allow-origin"], "*");
+  assert.equal(rec.connects.length, 1);
+  assert.deepEqual(rec.connects[0], { host: "rebind.example", ip: "93.184.216.34", servername: "rebind.example", agent: false });
+  await assert.rejects(
+    () => fetchPinnedPublicHttps("https://rebind.example/sample.json", { lookup: rebindLookup, requestFn: mockReq }),
+    /blocked resolved internal IP/,
   );
-  // Allows legitimate public HTTPS hosts resolving solely to global IPs.
-  assert.equal(
-    await isBlockedDesktopRequestWithDns(
-      { url: "https://raw.githubusercontent.com/felixroos/dough-samples/main/piano.json", method: "GET", frameUrl: strudelUrl, appIndexUrl, bridgeOrigin },
-      async () => ["185.199.108.133", "2606:50c0:8000::154"],
-    ),
-    false,
+  assert.equal(rec.connects.length, 1, "rebound private IP must fail inside lookup before any socket connects");
+
+  // Dual-stack, loopback, metadata, LAN, NAT64, empty DNS, and DNS error all fail closed before socket connect.
+  const badIpsList: Array<Array<{ address: string; family: number }>> = [
+    [{ address: "127.0.0.1", family: 4 }],
+    [{ address: "::1", family: 6 }],
+    [{ address: "169.254.169.254", family: 4 }],
+    [{ address: "93.184.216.34", family: 4 }, { address: "::ffff:127.0.0.1", family: 6 }],
+    [{ address: "10.0.0.5", family: 4 }],
+    [{ address: "64:ff9b::169.254.169.254", family: 6 }],
+    [],
+  ];
+  for (const ips of badIpsList) {
+    const beforeConnects: number = rec.connects.length;
+    await assert.rejects(
+      () => fetchPinnedPublicHttps("https://evil.example/sample.wav", { lookup: async () => ips, requestFn: mockReq }),
+    );
+    assert.equal(rec.connects.length, beforeConnects, `should never connect for ${JSON.stringify(ips)}`);
+  }
+
+  // Redirect re-validation blocks redirects to HTTP, loopback IP, credentials, or a second-hop rebound hostname.
+  const redirMap = new Map<string, MockHop>([
+    ["https://start.example/to-loopback", { status: 302, headers: { location: "https://127.0.0.1/secret" }, body: Buffer.alloc(0) }],
+    ["https://start.example/to-http", { status: 302, headers: { location: "http://cdn.example/sample.wav" }, body: Buffer.alloc(0) }],
+    ["https://start.example/to-cred", { status: 302, headers: { location: "https://u:p@cdn.example/sample.wav" }, body: Buffer.alloc(0) }],
+    ["https://start.example/to-rebind", { status: 302, headers: { location: "https://rebind-hop.example/secret" }, body: Buffer.alloc(0) }],
+    ["https://start.example/to-good", { status: 302, headers: { location: "https://cdn.example/sample.wav" }, body: Buffer.alloc(0) }],
+    ["https://cdn.example/sample.wav", { status: 200, headers: { "content-type": "audio/wav" }, body: Buffer.from("RIFF") }],
+    ["https://cdn.example/huge.wav", { status: 200, headers: { "content-type": "audio/wav" }, body: Buffer.alloc(2048) }],
+  ]);
+  const redirRec = { connects: [] as Array<{ host: string; ip: string; servername?: string; agent?: unknown }> };
+  const redirReq = makeMockRequestFn(redirMap, redirRec);
+  const redirLookup = async (host: string) =>
+    host === "rebind-hop.example"
+      ? [{ address: "169.254.169.254", family: 4 }]
+      : [{ address: "185.199.108.133", family: 4 }];
+  for (const path of ["/to-loopback", "/to-http", "/to-cred", "/to-rebind"]) {
+    await assert.rejects(() => fetchPinnedPublicHttps(`https://start.example${path}`, { lookup: redirLookup, requestFn: redirReq }));
+  }
+  const okRedir = await fetchPinnedPublicHttps("https://start.example/to-good", { lookup: redirLookup, requestFn: redirReq });
+  assert.equal(okRedir.status, 200);
+  assert.equal(okRedir.body.toString("utf8"), "RIFF");
+  await assert.rejects(
+    () => fetchPinnedPublicHttps("https://cdn.example/huge.wav", { maxBytes: 1024, lookup: redirLookup, requestFn: redirReq }),
+    /exceeds maximum size/,
   );
 
   // 4. computeInlineAttachmentBytes computes true decoded sizes instead of trusting client-supplied `size`.
   assert.equal(computeInlineAttachmentBytes("text", "héllo"), Buffer.byteLength("héllo", "utf8"));
   assert.equal(computeInlineAttachmentBytes("image", Buffer.from("0123456789").toString("base64")), 10);
   assert.equal(computeInlineAttachmentBytes("audio", Buffer.from("abc").toString("base64")), 3);
+
+  // 5. Cumulative live audio budget: enforces retained limit, rolls back failed native calls, releases finalized objects, and transfers context->buffer lifetime.
+  const entries = new Map<object, { held: number; token?: object }>();
+  let triggerCleanup: ((held: number) => void) | undefined;
+  const budget = createAudioSampleBudget({
+    maxSamples: 1000,
+    createRegistry: (cleanup) => {
+      triggerCleanup = cleanup;
+      return {
+        register(target: object, heldValue: number, token?: object) {
+          entries.set(target, { held: heldValue, token });
+        },
+        unregister(token: object) {
+          for (const [k, v] of entries) {
+            if (v.token === token) {
+              entries.delete(k);
+              return true;
+            }
+          }
+          return false;
+        },
+      };
+    },
+  });
+  // Failed native allocation rolls back immediately.
+  const rbFail = budget.reserve(600, "createBuffer");
+  assert.equal(budget.liveSamples(), 600);
+  rbFail();
+  assert.equal(budget.liveSamples(), 0);
+  // Two retained allocations of 600 + 400 fill the budget; a third 1-sample allocation throws RangeError.
+  const objA = {};
+  const tokenA = {};
+  const rbA = budget.reserve(600, "OfflineAudioContext");
+  budget.commit(objA, 600, rbA, tokenA);
+  const objB = {};
+  const rbB = budget.reserve(400, "AudioBuffer");
+  budget.commit(objB, 400, rbB);
+  assert.throws(() => budget.reserve(1, "AudioBuffer"), /maximum audio sample budget/);
+  // Transferring OfflineAudioContext's reservation to its rendered AudioBuffer keeps 1000 live without double-counting.
+  const renderedBuf = {};
+  budget.transfer(tokenA, renderedBuf, 600);
+  assert.equal(entries.has(objA), false);
+  assert.equal(entries.has(renderedBuf), true);
+  assert.equal(budget.liveSamples(), 1000);
+  // Once earlier objects are finalized by GC, their samples are released so lifetime allocations > maxSamples succeed.
+  const heldA = entries.get(renderedBuf)!.held;
+  entries.delete(renderedBuf);
+  triggerCleanup!(heldA);
+  assert.equal(budget.liveSamples(), 400);
+  const objC = {};
+  const rbC = budget.reserve(600, "createBuffer");
+  budget.commit(objC, 600, rbC);
+  assert.equal(budget.liveSamples(), 1000);
+
+  // 6. estimateEncodedAudioSamples bounds WAV, resampling amplification, FLAC (STREAMINFO + zero-totalSamples CRC-8 frames),
+  // Ogg Vorbis/Opus (with zero-padding tolerance), MP3 (with zero-padding tolerance), MP4, and fails closed on WebM/unknown.
+  const makeWavHeader = (ch: number, sr: number, bits: number, dataBytes: number, payloadLen = 0): Uint8Array => {
+    const out = new Uint8Array(44 + payloadLen);
+    const dv = new DataView(out.buffer);
+    out.set([0x52, 0x49, 0x46, 0x46], 0);
+    dv.setUint32(4, 36 + dataBytes, true);
+    out.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8);
+    dv.setUint32(16, 16, true);
+    dv.setUint16(20, 1, true);
+    dv.setUint16(22, ch, true);
+    dv.setUint32(24, sr, true);
+    dv.setUint32(28, sr * ch * (bits / 8), true);
+    dv.setUint16(32, ch * (bits / 8), true);
+    dv.setUint16(34, bits, true);
+    out.set([0x64, 0x61, 0x74, 0x61], 36);
+    dv.setUint32(40, dataBytes, true);
+    return out;
+  };
+  assert.equal(estimateEncodedAudioSamples(makeWavHeader(1, 44100, 16, 256, 256), MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, true);
+  assert.equal(estimateEncodedAudioSamples(makeWavHeader(2, 44100, 16, 128_000_000), MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, false);
+  // Resampling amplification: 8 kHz mono 2M samples fits 32M raw, but resampled to 192 kHz = 48M samples (> 32M) -> rejected!
+  assert.equal(estimateEncodedAudioSamples(makeWavHeader(1, 8000, 16, 4_000_000), MAX_UNTRUSTED_AUDIO_SAMPLES, 192000).ok, false);
+
+  // FLAC with STREAMINFO claiming 40M samples is rejected.
+  const flacBig = new Uint8Array(42);
+  flacBig.set([0x66, 0x4c, 0x61, 0x43, 0x80, 0x00, 0x00, 0x22], 0);
+  flacBig[18] = 0x0a;
+  flacBig[19] = 0xc4;
+  flacBig[20] = 0x42; // 44100 Hz, 2ch
+  flacBig[21] = 0xf0;
+  new DataView(flacBig.buffer).setUint32(22, 20_000_001, false);
+  assert.equal(estimateEncodedAudioSamples(flacBig, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, false);
+
+  // FLAC with STREAMINFO totalSamples=0 + crafted CRC-8-valid 65536-sample frames exceeding budget is rejected.
+  const flacCrc8 = (buf: Uint8Array, s: number, e: number) => {
+    let crc = 0;
+    for (let i = s; i < e; i++) {
+      crc ^= buf[i];
+      for (let bit = 0; bit < 8; bit++) crc = crc & 0x80 ? ((crc << 1) ^ 0x07) & 0xff : (crc << 1) & 0xff;
+    }
+    return crc;
+  };
+  const flacZeroTotal = new Uint8Array(42 + 600 * 10);
+  flacZeroTotal.set([0x66, 0x4c, 0x61, 0x43, 0x80, 0x00, 0x00, 0x22], 0);
+  flacZeroTotal[18] = 0x0a;
+  flacZeroTotal[19] = 0xc4;
+  flacZeroTotal[20] = 0x42; // 44100 Hz, 2ch
+  flacZeroTotal[21] = 0xf0; // totalSamples = 0!
+  for (let f = 0; f < 600; f++) {
+    const o = 42 + f * 10;
+    // sync FF F8, bsCode=7 (16-bit blocksize), srCode=9 (44.1kHz), chCode=1 (2ch), ssCode=4 (16-bit), frame#=0, bs-1=65535
+    flacZeroTotal.set([0xff, 0xf8, 0x79, 0x18, 0x00, 0xff, 0xff], o);
+    flacZeroTotal[o + 7] = flacCrc8(flacZeroTotal, o, o + 7);
+  }
+  assert.equal(estimateEncodedAudioSamples(flacZeroTotal, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, false);
+
+  // Valid small MP3 with @strudel/soundfonts-style trailing zero padding passes; excessive MP3 frame flood is rejected.
+  // MPEG1 Layer 3, 128 kbps (brIdx=9), 44100 Hz (srIdx=0), pad=0, stereo (chMode=0) -> frameSize = 417, 1152*2 = 2304 samples/frame.
+  const smallMp3 = new Uint8Array(417 * 2 + 200); // trailing 200 zero bytes
+  smallMp3.set([0xff, 0xfb, 0x90, 0x00], 0);
+  smallMp3.set([0xff, 0xfb, 0x90, 0x00], 417);
+  const mp3Res = estimateEncodedAudioSamples(smallMp3, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100);
+  assert.equal(mp3Res.ok, true);
+  if (mp3Res.ok) assert.equal(mp3Res.samples, 4608);
+  assert.equal(estimateEncodedAudioSamples(smallMp3, 4000, 44100).ok, false);
+
+  // Unrecognized / WebM container fails closed before native decodeAudioData.
+  assert.equal(estimateEncodedAudioSamples(new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x00, 0x00, 0x00, 0x00])).ok, false);
+
+  // 7. createLiveCycleOnsetTracker deduplicates overlapping Cyclist look-ahead queries while preserving chords and enforcing 4096 cap.
+  const tracker = createLiveCycleOnsetTracker(4096);
+  const hapAt = (t: number) => ({ hasOnset: () => true, whole: { begin: { valueOf: () => t } } });
+  // Querying overlapping windows containing the same 3-note chord at t=0.25 500 times counts it once (3 total, not 1500!).
+  for (let i = 0; i < 500; i++) {
+    assert.equal(tracker.recordTick(0.2, [hapAt(0.25), hapAt(0.25), hapAt(0.25)], 256), true);
+  }
+  assert.equal(tracker.cycleTotal(0), 3, "overlapping look-ahead ticks must not double-count identical onsets while preserving simultaneous chord haps");
+  // Window crossing cycle 0 -> 1 boundary deduplicates t=1.05 when cycle 1 tick re-queries it.
+  assert.equal(tracker.recordTick(0.9, [hapAt(0.95), hapAt(1.05)], 256), true);
+  assert.equal(tracker.recordTick(1.0, [hapAt(1.05), hapAt(1.15)], 256), true);
+  assert.equal(tracker.cycleTotal(0), 4);
+  assert.equal(tracker.cycleTotal(1), 2);
+  // Advancing across 10 cycles prunes old cycle buckets so state stays O(1).
+  for (let c = 2; c <= 12; c++) {
+    assert.equal(tracker.recordTick(c, [hapAt(c + 0.1)], 256), true);
+  }
+  assert.ok(tracker.trackedCycles() <= 4, `old cycles must be pruned (got ${tracker.trackedCycles()})`);
+  // 4097 distinct onsets within a single cycle (spread across non-overlapping ticks) trips the 4096 cap.
+  const floodTracker = createLiveCycleOnsetTracker(4096);
+  let tripped = false;
+  for (let chunk = 0; chunk < 20; chunk++) {
+    const batch = Array.from({ length: 250 }, (_, j) => hapAt(20 + (chunk * 250 + j) / 5000));
+    if (!floodTracker.recordTick(20 + chunk * 0.05, batch, 300)) {
+      tripped = true;
+      break;
+    }
+  }
+  assert.equal(tripped, true, "4097 distinct onsets in one cycle must still trip the 4096-event cap");
 });

@@ -44,7 +44,7 @@ export function ensureRenderPage(log: (m: string) => void = () => {}): Promise<v
     // Installed builds (app bundle, Homebrew) ship the page prebuilt and no sources.
     if (existsSync(built) && !existsSync(PAGE_SRC)) return;
     if (!existsSync(PAGE_SRC)) throw new Error(`render page missing at ${PAGE_OUT}; reinstall omnisynth`);
-    const sources = [PAGE_SRC, join(ROOT, "src", "engine"), join(ROOT, "package.json"), join(ROOT, "bun.lock"), join(ROOT, "vite.cli-render.config.ts")];
+    const sources = [PAGE_SRC, join(ROOT, "src", "engine"), join(ROOT, "shared"), join(ROOT, "package.json"), join(ROOT, "bun.lock"), join(ROOT, "vite.cli-render.config.ts")];
     const stale = !existsSync(built) || Math.max(...sources.map(newestMtime)) > statSync(built).mtimeMs;
     if (!stale) return;
     log("building headless render page (one time)…");

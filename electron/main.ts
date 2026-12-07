@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, session, shell, type MenuItemConstructorOptions } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
 import { existsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
@@ -13,11 +13,12 @@ import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints
 import { deleteSecret, setSecret } from "./secrets";
 import { Bridge } from "./bridge";
 import {
+  classifyDesktopHttpsRequest,
+  fetchPinnedPublicHttps,
   FileTooLargeError,
   isAllowedDesktopFrameNavigation,
   isAllowedDesktopWindowOpen,
   isAllowedSecretProvider,
-  isBlockedDesktopRequestWithDns,
   isBlockedDesktopSessionRequest,
   isSafeExternalUrl,
   isTrustedAppUrl,
@@ -29,7 +30,6 @@ import {
   parseQaPort,
   readRegularFileBounded,
   sanitizeSuggestedFilename,
-  shouldVerifyDesktopRequestDns,
   validateCustomBaseUrl,
 } from "./ipc-guard";
 import { loginEnv, warmLoginEnv } from "./providers";
@@ -571,21 +571,7 @@ app.whenReady().then(async () => {
   session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => callback({}));
   session.defaultSession.setBluetoothPairingHandler?.((_details, callback) => callback({ confirmed: false }));
   // Prevent untrusted code in the /strudel/ or /hydra/ iframes (and any spawned workers)
-  // from reaching internal/loopback hosts (including via DNS rebinding), non-GET methods, WebSockets, or the bridge API.
-  const resolveSessionHost = (hostname: string): Promise<string[]> =>
-    new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("DNS lookup timed out")), 5000);
-      session.defaultSession
-        .resolveHost(hostname)
-        .then((res) => {
-          clearTimeout(timer);
-          resolve((res.endpoints ?? []).map((ep) => ep.address));
-        })
-        .catch((err) => {
-          clearTimeout(timer);
-          reject(err);
-        });
-    });
+  // from reaching internal/loopback hosts, non-GET methods, WebSockets, or the bridge API.
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
     let frameUrl = "";
     let parentFrameUrl = "";
@@ -608,17 +594,48 @@ app.whenReady().then(async () => {
       appIndexUrl: APP_URL_OPTS.appIndexUrl,
       devUrl: APP_URL_OPTS.devUrl,
     };
-    if (isBlockedDesktopSessionRequest(ctx)) {
-      callback({ cancel: true });
-      return;
+    callback(isBlockedDesktopSessionRequest(ctx) ? { cancel: true } : {});
+  });
+  // Route external HTTPS requests from untrusted frames through connection-pinned public-IP
+  // validation (closing TOCTOU DNS rebinding) while letting trusted app frame requests pass
+  // through Chromium's network stack so corporate proxies and VPNs keep working.
+  session.defaultSession.protocol.handle("https", async (request) => {
+    const bridgePort = bridge.current?.port;
+    const bridgeOrigin = bridgePort ? `http://127.0.0.1:${bridgePort}` : undefined;
+    const decision = classifyDesktopHttpsRequest({
+      url: request.url,
+      method: request.method,
+      mode: request.mode,
+      destination: request.destination,
+      origin: request.headers.get("origin"),
+      referrer: request.referrer,
+      bridgeOrigin,
+      appIndexUrl: APP_URL_OPTS.appIndexUrl,
+      devUrl: APP_URL_OPTS.devUrl,
+    });
+    if (decision === "block") return Response.error();
+    if (decision === "passthrough") {
+      return net.fetch(request, { bypassCustomProtocolHandlers: true });
     }
-    if (!shouldVerifyDesktopRequestDns(ctx) || isTrustedAppUrl(ctx.frameUrl, { appIndexUrl: ctx.appIndexUrl, devUrl: ctx.devUrl })) {
-      callback({});
-      return;
+    try {
+      const reqHeaders: Record<string, string> = {};
+      request.headers.forEach((value, key) => {
+        reqHeaders[key.toLowerCase()] = value;
+      });
+      const method = request.method.toUpperCase() === "HEAD" ? "HEAD" : "GET";
+      const res = await fetchPinnedPublicHttps(request.url, {
+        method,
+        headers: reqHeaders,
+        signal: request.signal,
+      });
+      const nullBody = method === "HEAD" || res.status === 204 || res.status === 205 || res.status === 304;
+      return new Response(nullBody ? null : new Uint8Array(res.body), {
+        status: res.status,
+        headers: res.headers,
+      });
+    } catch {
+      return Response.error();
     }
-    void isBlockedDesktopRequestWithDns(ctx, resolveSessionHost)
-      .then((blocked) => callback(blocked ? { cancel: true } : {}))
-      .catch(() => callback({ cancel: true }));
   });
   // Read the login-shell environment off the main thread before the first IPC needs it.
   void warmLoginEnv();

@@ -3,7 +3,12 @@
  * policies, and desktop session network filtering. Kept free of Electron runtime
  * imports so it can be unit-tested directly under Node/Bun.
  */
+import type { LookupAddress } from "node:dns";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import type { IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { isIP } from "node:net";
 import { basename, isAbsolute, resolve, sep } from "node:path";
 import type { ChatRequest, ProviderId } from "../shared/ipc";
 import { validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
@@ -807,40 +812,291 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
   return isBlockedStrudelFrameRequest(ctx.url, ctx.method, ctx.bridgeOrigin ?? "");
 }
 
-/** True when an allowed desktop session request targets an external HTTPS host whose resolved IPs must be verified against DNS rebinding. */
-export function shouldVerifyDesktopRequestDns(ctx: DesktopRequestContext): boolean {
-  const u = URL.parse(ctx.url);
-  if (!u || u.protocol !== "https:") return false;
-  if (ctx.bridgeOrigin && u.origin === ctx.bridgeOrigin) return false;
-  if (ctx.devUrl) {
-    const dev = URL.parse(ctx.devUrl);
-    if (dev && u.host === dev.host) return false;
-  }
-  return true;
+export const MAX_DESKTOP_HTTPS_BYTES = 50 * 1024 * 1024;
+export const TRUSTED_APP_HTTPS_HOSTS: ReadonlySet<string> = new Set([
+  "fonts.googleapis.com",
+  "fonts.gstatic.com",
+]);
+
+export interface DesktopHttpsRequestContext {
+  url: string;
+  method: string;
+  mode?: string;
+  destination?: string;
+  origin?: string | null;
+  referrer?: string;
+  bridgeOrigin?: string;
+  appIndexUrl: string;
+  devUrl?: string;
 }
 
 /**
- * Full desktop session request guard with DNS-rebinding SSRF protection:
- * rejects requests blocked synchronously AND external HTTPS hosts whose resolved
- * addresses are empty, fail lookup, or include any loopback/private/link-local IP.
+ * Decide how the desktop Electron `https` protocol handler handles an outbound request:
+ * - `"passthrough"`: trusted app frame requests (fixed Google Fonts CDN or trusted app referrer)
+ *   bypass custom DNS pinning so system proxies and VPNs keep working.
+ * - `"pinned"`: untrusted `/strudel/` or unattributed public HTTPS requests are fetched through
+ *   `fetchPinnedPublicHttps` so DNS validation is bound to the actual socket connection.
+ * - `"block"`: disallowed methods, navigations, `/hydra/` requests, embedded credentials, or internal hosts.
  */
-export async function isBlockedDesktopRequestWithDns(
-  ctx: DesktopRequestContext,
-  resolveHost: (hostname: string) => Promise<string[]>,
-): Promise<boolean> {
-  if (isBlockedDesktopSessionRequest(ctx)) return true;
-  if (!shouldVerifyDesktopRequestDns(ctx)) return false;
+export function classifyDesktopHttpsRequest(ctx: DesktopHttpsRequestContext): "passthrough" | "pinned" | "block" {
   const u = URL.parse(ctx.url);
-  if (!u) return true;
-  const hostname = u.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-  if (!hostname || isInternalHost(hostname)) return true;
-  try {
-    const addresses = await resolveHost(hostname);
-    if (!Array.isArray(addresses) || addresses.length === 0) return true;
-    return addresses.some((addr) => typeof addr !== "string" || !addr.trim() || isInternalIp(addr));
-  } catch {
-    return true;
+  if (!u || u.protocol !== "https:" || u.username || u.password) return "block";
+  const upperMethod = ctx.method.toUpperCase();
+  if (upperMethod !== "GET" && upperMethod !== "HEAD") return "block";
+  if (ctx.mode === "navigate" || ctx.destination === "document" || ctx.destination === "iframe") return "block";
+
+  const bridgeOrigin = ctx.bridgeOrigin ?? "";
+  const ref = ctx.referrer ?? "";
+  const originHeader = ctx.origin ?? "";
+  if (bridgeOrigin && ref.startsWith(`${bridgeOrigin}/hydra/`)) return "block";
+
+  const fromBridge = Boolean(
+    bridgeOrigin && (originHeader === bridgeOrigin || ref.startsWith(`${bridgeOrigin}/`)),
+  );
+  const appOpts = { appIndexUrl: ctx.appIndexUrl, devUrl: ctx.devUrl };
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+
+  if (!fromBridge) {
+    if (ctx.devUrl) {
+      const dev = URL.parse(ctx.devUrl);
+      if (dev && dev.protocol === "https:" && u.host === dev.host) return "passthrough";
+    }
+    if (ref && isTrustedAppUrl(ref, appOpts)) {
+      return isInternalHost(host) ? "block" : "passthrough";
+    }
+    if (TRUSTED_APP_HTTPS_HOSTS.has(host)) return "passthrough";
   }
+
+  if (isInternalHost(host)) return "block";
+  return "pinned";
+}
+
+export interface PinnedHttpsFetchOptions {
+  method?: "GET" | "HEAD";
+  headers?: Record<string, string>;
+  maxBytes?: number;
+  maxRedirects?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  /** Optional DNS lookup override for deterministic unit tests. */
+  lookup?: (hostname: string) => Promise<LookupAddress[]>;
+  /** Optional HTTPS request function override for deterministic unit tests. */
+  requestFn?: typeof httpsRequest;
+}
+
+export interface PinnedHttpsFetchResult {
+  status: number;
+  headers: Record<string, string>;
+  body: Buffer;
+}
+
+const FORWARDED_DESKTOP_REQ_HEADERS = ["accept", "range", "if-none-match", "if-modified-since", "origin"] as const;
+const FORWARDED_DESKTOP_RES_HEADERS = [
+  "content-type",
+  "content-encoding",
+  "access-control-allow-origin",
+  "access-control-expose-headers",
+  "cache-control",
+  "etag",
+  "last-modified",
+  "content-range",
+  "accept-ranges",
+] as const;
+
+function sanitizePinnedRequestHeaders(raw?: Record<string, string>, crossOriginRedirect = false): Record<string, string> {
+  const out: Record<string, string> = {
+    "User-Agent": "OmniSynth",
+    "Accept-Encoding": "identity",
+  };
+  if (!raw) return out;
+  for (const key of FORWARDED_DESKTOP_REQ_HEADERS) {
+    if (crossOriginRedirect && (key === "if-none-match" || key === "if-modified-since")) continue;
+    const val = raw[key];
+    if (typeof val === "string" && val.length > 0 && val.length <= 2048 && !/[\r\n\u0000]/.test(val)) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function fetchSinglePinnedHttpsHop(
+  targetUrl: URL,
+  method: "GET" | "HEAD",
+  headers: Record<string, string>,
+  opts: {
+    maxBytes: number;
+    timeoutMs: number;
+    signal?: AbortSignal;
+    lookup: (hostname: string) => Promise<LookupAddress[]>;
+    requestFn: typeof httpsRequest;
+  },
+): Promise<{ status: number; location: string | null; headers: Record<string, string>; body: Buffer }> {
+  if (targetUrl.protocol !== "https:" || targetUrl.username || targetUrl.password) {
+    return Promise.reject(new Error(`blocked non-HTTPS or credentialed URL: ${targetUrl.origin}${targetUrl.pathname}`));
+  }
+  const bareHost = targetUrl.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const sniHost = bareHost.replace(/\.+$/, "");
+  if (!sniHost || isInternalHost(sniHost)) {
+    return Promise.reject(new Error(`blocked internal or IP-literal host: ${bareHost}`));
+  }
+
+  return new Promise((resolveReq, rejectReq) => {
+    if (opts.signal?.aborted) {
+      rejectReq(new Error("request aborted"));
+      return;
+    }
+    let settled = false;
+    let activeRes: IncomingMessage | undefined;
+    const onAbort = () => {
+      const err = new Error("request aborted");
+      req.destroy(err);
+      activeRes?.destroy(err);
+      done(err);
+    };
+    const done = (err: Error | null, value?: { status: number; location: string | null; headers: Record<string, string>; body: Buffer }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      if (err) rejectReq(err);
+      else resolveReq(value!);
+    };
+
+    const req = opts.requestFn(
+      targetUrl,
+      {
+        method,
+        agent: false,
+        headers,
+        ...(sniHost && isIP(sniHost) === 0 ? { servername: sniHost } : {}),
+        lookup: (_hostname, lookupOpts, callback) => {
+          opts
+            .lookup(sniHost)
+            .then((addresses) => {
+              if (!Array.isArray(addresses) || addresses.length === 0) {
+                callback(Object.assign(new Error(`DNS lookup returned no addresses for ${sniHost}`), { code: "ENOTFOUND" }), "", 4);
+                return;
+              }
+              for (const addr of addresses) {
+                if (!addr || typeof addr.address !== "string" || !addr.address.trim() || isInternalIp(addr.address)) {
+                  callback(new Error(`blocked resolved internal IP ${String(addr?.address)} for ${sniHost}`), "", 4);
+                  return;
+                }
+              }
+              const family = typeof lookupOpts === "object" && lookupOpts ? lookupOpts.family : typeof lookupOpts === "number" ? lookupOpts : 0;
+              const filtered = family === 4 || family === 6 ? addresses.filter((a) => a.family === family) : addresses;
+              const chosen = filtered.length ? filtered : addresses;
+              if (typeof lookupOpts === "object" && lookupOpts?.all) {
+                (callback as (err: NodeJS.ErrnoException | null, addresses: LookupAddress[]) => void)(null, chosen);
+              } else {
+                callback(null, chosen[0].address, chosen[0].family);
+              }
+            })
+            .catch((err) => callback(err as NodeJS.ErrnoException, "", 4));
+        },
+      },
+      (res) => {
+        activeRes = res;
+        const status = res.statusCode ?? 0;
+        const rawLoc = res.headers.location;
+        const location = typeof rawLoc === "string" ? rawLoc : Array.isArray(rawLoc) ? (rawLoc[0] ?? null) : null;
+        if (status >= 300 && status < 400 && location) {
+          res.destroy();
+          done(null, { status, location, headers: {}, body: Buffer.alloc(0) });
+          return;
+        }
+        const declaredLen = Number(res.headers["content-length"]);
+        if (Number.isFinite(declaredLen) && declaredLen > opts.maxBytes) {
+          res.destroy();
+          done(new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`));
+          return;
+        }
+        const outHeaders: Record<string, string> = { "x-content-type-options": "nosniff" };
+        for (const h of FORWARDED_DESKTOP_RES_HEADERS) {
+          const val = res.headers[h];
+          const str = Array.isArray(val) ? val[0] : val;
+          if (typeof str === "string" && str.length > 0) outHeaders[h] = str;
+        }
+        if (!outHeaders["content-type"]) outHeaders["content-type"] = "application/octet-stream";
+
+        if (method === "HEAD") {
+          res.resume();
+          res.once("end", () => done(null, { status, location: null, headers: outHeaders, body: Buffer.alloc(0) }));
+          res.once("error", (err) => done(err));
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > opts.maxBytes) {
+            chunks.length = 0;
+            res.destroy();
+            done(new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          done(null, { status, location: null, headers: outHeaders, body: Buffer.concat(chunks, total) });
+        });
+        res.on("error", (err) => done(err));
+      },
+    );
+
+    const timer = setTimeout(() => {
+      const err = new Error(`request timed out after ${opts.timeoutMs} ms`);
+      err.name = "TimeoutError";
+      req.destroy(err);
+      activeRes?.destroy(err);
+      done(err);
+    }, opts.timeoutMs);
+
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    req.on("error", (err) => done(err));
+    req.end();
+  });
+}
+
+/**
+ * Perform a connection-pinned public HTTPS fetch for untrusted desktop frame requests:
+ * validates every resolved IP inside Node's socket `lookup` callback (eliminating TOCTOU DNS
+ * rebinding between check and connect), preserves TLS `servername` (SNI + cert verification),
+ * re-validates every redirect hop, and enforces a hard response byte cap.
+ */
+export async function fetchPinnedPublicHttps(url: string, opts: PinnedHttpsFetchOptions = {}): Promise<PinnedHttpsFetchResult> {
+  const initial = URL.parse(url);
+  if (!initial) throw new Error(`invalid URL: ${url}`);
+  const maxBytes = opts.maxBytes ?? MAX_DESKTOP_HTTPS_BYTES;
+  const maxRedirects = opts.maxRedirects ?? 5;
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+  const lookup = opts.lookup ?? ((hostname: string) => dnsLookup(hostname, { all: true, verbatim: true }));
+  const requestFn = opts.requestFn ?? httpsRequest;
+
+  let current = initial;
+  let method: "GET" | "HEAD" = opts.method === "HEAD" ? "HEAD" : "GET";
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const reqHeaders = sanitizePinnedRequestHeaders(opts.headers, hop > 0 && current.origin !== initial.origin);
+    const res = await fetchSinglePinnedHttpsHop(current, method, reqHeaders, {
+      maxBytes,
+      timeoutMs,
+      signal: opts.signal,
+      lookup,
+      requestFn,
+    });
+    if ([301, 302, 303, 307, 308].includes(res.status) && res.location) {
+      if (hop === maxRedirects) throw new Error("too many redirects");
+      const next = URL.parse(res.location, current.href);
+      if (!next) throw new Error("invalid redirect target");
+      if (res.status === 303 && method !== "HEAD") method = "GET";
+      current = next;
+      continue;
+    }
+    if (res.status < 200 || res.status > 599) throw new Error(`unexpected HTTP status ${res.status}`);
+    return { status: res.status, headers: res.headers, body: res.body };
+  }
+  throw new Error("too many redirects");
 }
 
 export interface DesktopFrameNavigationContext {

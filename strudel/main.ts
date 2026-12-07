@@ -1,37 +1,32 @@
 import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById } from "@strudel/web";
+import { createLiveCycleOnsetTracker, installAudioAllocationGuards } from "../shared/audio-budget.ts";
 
-type Hap = { value?: Record<string, unknown> | null; hasOnset?: () => boolean };
+type Hap = { value?: Record<string, unknown> | null; hasOnset?: () => boolean; whole?: { begin?: { valueOf(): number } } };
 type Pattern = { analyze(id: number): Pattern; queryArc(start: number, end: number, controls?: Record<string, unknown>): Hap[] };
 const MAX_STRUDEL_CYCLE_EVENTS = 4096;
 const MAX_STRUDEL_CPS = 32;
 const MAX_STRUDEL_SPAN_CYCLES = 16_384;
 const MAX_REVERB_SECONDS = 20;
 const MAX_REVERB_FADE_SECONDS = 10;
-// 32M float32 samples (~128 MiB) per buffer/context: covers ~6 min stereo @ 44.1 kHz while blocking GiB audio OOMs.
-const MAX_UNTRUSTED_AUDIO_SAMPLES = 32_000_000;
 const BAND_RANGES: ReadonlyArray<readonly [number, number]> = [[1, 6], [6, 24], [24, 80], [80, 200]];
 // Capture primordials and disable WebRTC/Worker/DOM escape surfaces before untrusted Strudel code runs.
 const _Number = Number;
 const _String = String;
-const _RangeError = RangeError;
 const _isFinite = Number.isFinite;
 const _isSafeInteger = Number.isSafeInteger;
 const _isArray = Array.isArray;
 const _MathMax = Math.max;
 const _MathMin = Math.min;
 const _MathCeil = Math.ceil;
-const _MathFloor = Math.floor;
 const _MathSqrt = Math.sqrt;
-const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
-const _Proxy = Proxy;
 const _ReflectApply = Reflect.apply;
-const _ReflectConstruct = Reflect.construct;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringLastIndexOf = String.prototype.lastIndexOf;
 const _StringSlice = String.prototype.slice;
 const _SetHas = Set.prototype.has;
+const _setTimeout = setTimeout;
 const _clearInterval = clearInterval;
 
 for (const blockedKey of [
@@ -150,117 +145,9 @@ for (const blockedKey of [
   }
 })();
 
-// Bound direct Web Audio buffer and OfflineAudioContext allocations so untrusted code cannot allocate GiB buffers.
-(() => {
-  let allocatedAudioSamples = 0;
-  const assertAudioSamplesBounded = (channels: number, length: number, label: string) => {
-    // WebIDL unsigned long uses ToUint32 (`>>> 0`), so negative values like `-1` wrap to 4,294,967,295.
-    const ch = _isFinite(channels) ? channels >>> 0 : 0;
-    const len = _isFinite(length) ? length >>> 0 : 0;
-    const samples = ch * len;
-    if (ch > 0 && len > 0 && allocatedAudioSamples + samples > MAX_UNTRUSTED_AUDIO_SAMPLES) {
-      throw new _RangeError(`${label} exceeds maximum audio sample budget (${MAX_UNTRUSTED_AUDIO_SAMPLES} samples).`);
-    }
-    if (ch > 0 && len > 0) allocatedAudioSamples += samples;
-  };
-  };
-  if (typeof BaseAudioContext !== "undefined") {
-    const proto = BaseAudioContext.prototype;
-    const desc = _ObjectGetOwnPropertyDescriptor(proto, "createBuffer");
-    if (desc && typeof desc.value === "function") {
-      const origCreateBuffer = desc.value as (...args: unknown[]) => AudioBuffer;
-      _ObjectDefineProperty(proto, "createBuffer", {
-        configurable: false,
-        writable: false,
-        enumerable: desc.enumerable ?? true,
-        value(this: BaseAudioContext, numberOfChannels: unknown, length: unknown, sampleRate: unknown) {
-          if (arguments.length < 3) return _ReflectApply(origCreateBuffer, this, arguments);
-          const ch = _Number(numberOfChannels);
-          const len = _Number(length);
-          const sr = _Number(sampleRate);
-          assertAudioSamplesBounded(ch, len, "createBuffer");
-          return _ReflectApply(origCreateBuffer, this, [ch, len, sr]);
-        },
-      });
-    }
-  }
-  const NativeAudioBuffer = typeof AudioBuffer !== "undefined" ? AudioBuffer : undefined;
-  if (NativeAudioBuffer) {
-    const CappedAudioBuffer: typeof AudioBuffer = new _Proxy(NativeAudioBuffer, {
-      construct(target, argArray, newTarget): AudioBuffer {
-        const nt = newTarget === CappedAudioBuffer ? target : newTarget;
-        const raw = argArray[0];
-        if (argArray.length >= 1 && raw && typeof raw === "object") {
-          const rec = raw as Record<string, unknown>;
-          const clean = _ObjectCreate(null) as Record<string, unknown>;
-          const hasCh = rec.numberOfChannels !== undefined;
-          const ch = hasCh ? _Number(rec.numberOfChannels) : 1;
-          const len = _Number(rec.length);
-          const sr = _Number(rec.sampleRate);
-          assertAudioSamplesBounded(ch, len, "AudioBuffer");
-          if (hasCh) clean.numberOfChannels = ch;
-          clean.length = len;
-          clean.sampleRate = sr;
-          return _ReflectConstruct(target, [clean], nt) as AudioBuffer;
-        }
-        return _ReflectConstruct(target, argArray, nt) as AudioBuffer;
-      },
-    });
-    _ObjectDefineProperty(NativeAudioBuffer.prototype, "constructor", {
-      value: CappedAudioBuffer,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
-    _ObjectDefineProperty(globalThis, "AudioBuffer", {
-      value: CappedAudioBuffer,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
-  }
-  const NativeOfflineAudioContext = typeof OfflineAudioContext !== "undefined" ? OfflineAudioContext : undefined;
-  if (NativeOfflineAudioContext) {
-    const CappedOfflineAudioContext: typeof OfflineAudioContext = new _Proxy(NativeOfflineAudioContext, {
-      construct(target, argArray, newTarget): OfflineAudioContext {
-        const nt = newTarget === CappedOfflineAudioContext ? target : newTarget;
-        if (argArray.length === 1 && argArray[0] && typeof argArray[0] === "object") {
-          const rec = argArray[0] as Record<string, unknown>;
-          const clean = _ObjectCreate(null) as Record<string, unknown>;
-          const hasCh = rec.numberOfChannels !== undefined;
-          const ch = hasCh ? _Number(rec.numberOfChannels) : 1;
-          const len = _Number(rec.length);
-          const sr = _Number(rec.sampleRate);
-          assertAudioSamplesBounded(ch, len, "OfflineAudioContext");
-          if (hasCh) clean.numberOfChannels = ch;
-          clean.length = len;
-          clean.sampleRate = sr;
-          return _ReflectConstruct(target, [clean], nt) as OfflineAudioContext;
-        }
-        if (argArray.length >= 3) {
-          const ch = _Number(argArray[0]);
-          const len = _Number(argArray[1]);
-          const sr = _Number(argArray[2]);
-          assertAudioSamplesBounded(ch, len, "OfflineAudioContext");
-          return _ReflectConstruct(target, [ch, len, sr], nt) as OfflineAudioContext;
-        }
-        return _ReflectConstruct(target, argArray, nt) as OfflineAudioContext;
-      },
-    });
-    _ObjectDefineProperty(NativeOfflineAudioContext.prototype, "constructor", {
-      value: CappedOfflineAudioContext,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
-    _ObjectDefineProperty(globalThis, "OfflineAudioContext", {
-      value: CappedOfflineAudioContext,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
-  }
-})();
+// Bound direct Web Audio buffer, OfflineAudioContext, and decodeAudioData allocations
+// under a cumulative live sample budget (released on GC, rolled back on native failure).
+installAudioAllocationGuards();
 
 class PatternSafetyError extends Error {
   constructor(message: string) {
@@ -405,17 +292,25 @@ function guardLivePattern(pattern: Pattern): Pattern {
   if (!pattern || typeof pattern !== "object") return pattern;
   const origQueryArc = pattern.queryArc;
   if (typeof origQueryArc !== "function") return pattern;
-  let lastCycleBucket = NaN;
-  let cycleOnsets = 0;
+  const onsetTracker = createLiveCycleOnsetTracker(MAX_STRUDEL_CYCLE_EVENTS);
+  const ownerGeneration = generation;
+  let tripped = false;
   const trip = (msg: string): Hap[] => {
-    try {
-      hush();
-    } catch {
-      /* ignore hush failure during safety trip */
-    }
+    if (tripped) return [];
+    tripped = true;
     playing = false;
     error = msg;
     message({ type: "meter", rms: 0, bands: [0, 0, 0, 0], ...state() });
+    // Defer hush() until after zyklus's synchronous `while (phase < lookahead)` tick exits;
+    // calling clock.stop() synchronously resets `phase = 0` mid-loop and hangs the frame.
+    _setTimeout(() => {
+      if (generation !== ownerGeneration) return;
+      try {
+        hush();
+      } catch {
+        /* ignore hush failure during safety trip */
+      }
+    }, 0);
     return [];
   };
   try {
@@ -428,6 +323,7 @@ function guardLivePattern(pattern: Pattern): Pattern {
         if (inBoundedQuery) {
           return _ReflectApply(origQueryArc, this, fwd) as Hap[];
         }
+        if (tripped) return [];
         const prevSpan = activeSpanBudget;
         const prevOp = activeOpBudget;
         const prevErr = activeBudgetError;
@@ -447,22 +343,11 @@ function guardLivePattern(pattern: Pattern): Pattern {
           // Bound per-tick onset density proportional to slice length so a dense cycle-1 explosion
           // trips BEFORE its first tick can hand thousands of voices to superdough.
           const maxTickOnsets = _MathMin(MAX_STRUDEL_CYCLE_EVENTS, _MathMax(256, _MathCeil(sliceSpan * MAX_STRUDEL_CYCLE_EVENTS * 1.5)));
-          const bucket = _isFinite(startNum) ? _MathFloor(startNum) : 0;
-          if (bucket !== lastCycleBucket) {
-            lastCycleBucket = bucket;
-            cycleOnsets = 0;
+          if (!onsetTracker.recordTick(startNum, haps, maxTickOnsets)) {
+            return trip(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
           }
-          let tickOnsets = 0;
           for (let i = 0; i < haps.length; i++) {
-            const hap = haps[i];
-            if (!hap || typeof hap.hasOnset !== "function" || hap.hasOnset()) {
-              tickOnsets++;
-              cycleOnsets++;
-              if (tickOnsets > maxTickOnsets || cycleOnsets > MAX_STRUDEL_CYCLE_EVENTS) {
-                return trip(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
-              }
-            }
-            const val = hap?.value;
+            const val = haps[i]?.value;
             if (val && typeof val === "object" && val.cps !== undefined) {
               const c = _Number(val.cps);
               if (!_isFinite(c) || c <= 0 || c > MAX_STRUDEL_CPS) {

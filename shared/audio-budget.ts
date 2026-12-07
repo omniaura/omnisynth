@@ -2084,8 +2084,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     type ParamScheduleState = {
       curves: ParamCurveEvent[];
       curveSamples: number;
-      scalarCount: number;
-      scalarMinTime: number;
+      scalarTimes: number[];
     };
     const paramSchedules = new _WeakMap<object, ParamScheduleState>();
     const scalarBudgetSamples = (count: number): number =>
@@ -2121,14 +2120,14 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               `AudioParam.setValueCurveAtTime exceeds maximum scheduled curve events (${maxParamCurveEvents}).`,
             );
           }
-          const nextTotal = (st ? st.curveSamples : 0) + samples + scalarBudgetSamples(st ? st.scalarCount : 0);
+          const nextTotal = (st ? st.curveSamples : 0) + samples + scalarBudgetSamples(st ? st.scalarTimes.length : 0);
           const update = budget.prepareObjectUpdate(this, nextTotal, "AudioParam.setValueCurveAtTime");
           try {
             const ret = _ReflectApply(origSetValueCurve, this, [cleanValues, start, dur]);
             update.commit();
             if (samples > 0) {
               if (!st) {
-                st = { curves: [], curveSamples: 0, scalarCount: 0, scalarMinTime: Infinity };
+                st = { curves: [], curveSamples: 0, scalarTimes: [] };
                 _ReflectApply(_WeakMapSet, paramSchedules, [this, st]);
               }
               st.curves[st.curves.length] = { startTime: start, samples };
@@ -2162,7 +2161,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           const t = _Number(a1);
           const fwd = arity === 3 ? [v, t, _Number(a2)] : [v, t];
           const st = _ReflectApply(_WeakMapGet, paramSchedules, [this]) as ParamScheduleState | undefined;
-          const prevScalar = st ? st.scalarCount : 0;
+          const prevScalar = st ? st.scalarTimes.length : 0;
           if (prevScalar >= maxParamTimelineEvents) {
             throw new _RangeError(
               `AudioParam.${method} exceeds maximum scheduled timeline events (${maxParamTimelineEvents}).`,
@@ -2179,16 +2178,14 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             const ret = _ReflectApply(orig, this, fwd);
             update?.commit();
             if (st) {
-              st.scalarCount = nextScalar;
-              if (_isFinite(t) && t < st.scalarMinTime) st.scalarMinTime = t;
+              st.scalarTimes[st.scalarTimes.length] = t;
             } else {
               _ReflectApply(_WeakMapSet, paramSchedules, [
                 this,
                 {
                   curves: [],
                   curveSamples: 0,
-                  scalarCount: 1,
-                  scalarMinTime: _isFinite(t) ? t : Infinity,
+                  scalarTimes: [t],
                 },
               ]);
             }
@@ -2239,14 +2236,23 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
                 changed = true;
               }
             }
-            if (st.scalarCount > 0 && (strictAfter ? t < st.scalarMinTime : t <= st.scalarMinTime)) {
-              st.scalarCount = 0;
-              st.scalarMinTime = Infinity;
-              changed = true;
+            if (st.scalarTimes.length > 0) {
+              const keptTimes: number[] = [];
+              for (let i = 0; i < st.scalarTimes.length; i++) {
+                const evTime = st.scalarTimes[i];
+                const cancelled = strictAfter ? evTime > t : evTime >= t;
+                if (!cancelled) {
+                  keptTimes[keptTimes.length] = evTime;
+                }
+              }
+              if (keptTimes.length !== st.scalarTimes.length) {
+                st.scalarTimes = keptTimes;
+                changed = true;
+              }
             }
             if (changed) {
-              const nextTotal = st.curveSamples + scalarBudgetSamples(st.scalarCount);
-              if (st.curves.length === 0 && st.scalarCount === 0) {
+              const nextTotal = st.curveSamples + scalarBudgetSamples(st.scalarTimes.length);
+              if (st.curves.length === 0 && st.scalarTimes.length === 0) {
                 _ReflectApply(_WeakMapDelete, paramSchedules, [this]);
               }
               budget.prepareObjectUpdate(this, nextTotal, "AudioParam").commit();

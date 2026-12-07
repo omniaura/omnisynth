@@ -1708,11 +1708,44 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       scalarGain.gain.cancelScheduledValues(0);
       scalarGain.gain.setValueAtTime(0.5, 0);
       scalarGain.gain.cancelScheduledValues(0);
-      // Shared cumulative check: fill ~30M samples with ConvolverNode reuse + curves, then verify scalar timeline hits 32M before 262,144 and releases cleanly.
+      // Partial cancellation (keeping an earlier event at t=0 while canceling events at t>=1) must release canceled
+      // scalar event counts and budget so repeated schedule/partial-cancel cycles never leak toward 262,144 or inflate curves.
+      const partialGain = scalarCtx.createGain();
+      partialGain.gain.setValueAtTime(0.5, 0);
+      for (let round = 0; round < 28; round++) {
+        for (let j = 0; j < 10_000; j++) {
+          partialGain.gain.setValueAtTime(1, 1 + j * 0.0001);
+        }
+        partialGain.gain.cancelScheduledValues(1);
+      }
+      const partialCancelLoopOk = true;
+      // Shared cumulative check: calibrate exactly ~2.62M samples of free headroom (10 curve chunks below 32M),
+      // verify cancelAndHoldAtTime(1) frees 150,000 canceled scalar events (~1.80M) so 7 curve chunks (~1.84M)
+      // fit on partialGain, and verify scalar timeline hits 32M before 262,144 (~3.15M) and releases cleanly.
       const holdConvs: ConvolverNode[] = [];
-      for (let i = 0; i < 3; i++) holdConvs.push(new ConvolverNode(reopened, { buffer: reuseIr })); // 3 * 2M * 4 = 24M samples
+      for (let i = 0; i < 2; i++) holdConvs.push(new ConvolverNode(reopened, { buffer: reuseIr })); // 2 * 2M * 4 = 16M samples
       const holdCurveGain = scalarCtx.createGain();
-      for (let i = 0; i < 12; i++) holdCurveGain.gain.setValueCurveAtTime(curveChunk, 1 + i * 2, 1); // 12 * 262,144 = ~3.15M -> ~30M live
+      let holdCurves = 0;
+      try {
+        for (let i = 0; i < 64; i++) {
+          holdCurveGain.gain.setValueCurveAtTime(curveChunk, 1 + i * 2, 1);
+          holdCurves++;
+        }
+      } catch {
+        /* reached 32M ceiling */
+      }
+      if (holdCurves < 12) throw new Error(`UNEXPECTED_HOLD_CURVES:${holdCurves}`);
+      holdCurveGain.gain.cancelScheduledValues(1 + (holdCurves - 10) * 2); // free exactly 10 * 262,144 = 2.62M headroom
+      partialGain.gain.setValueAtTime(0.75, 1);
+      for (let j = 0; j < 150_000; j++) {
+        partialGain.gain.setValueAtTime(1, 2 + j * 0.0001);
+      }
+      partialGain.gain.cancelAndHoldAtTime(1);
+      for (let k = 0; k < 7; k++) {
+        partialGain.gain.setValueCurveAtTime(curveChunk, 10 + k * 2, 1); // 7 * 262,144 = ~1.84M
+      }
+      const partialCancelCurveBudgetOk = true;
+      partialGain.gain.cancelScheduledValues(0);
       let scalarCumBlocked = false;
       let scalarCumCount = 0;
       try {
@@ -1787,6 +1820,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         analyserGrowBlocked,
         scalarCapBlocked,
         scalarScheduled,
+        partialCancelLoopOk,
+        partialCancelCurveBudgetOk,
         scalarCumBlocked,
         scalarCumCount,
         blockedPass17Globals,
@@ -1818,6 +1853,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     assert.equal(ctxCapCheck.analyserGrowBlocked, true, "AnalyserNode.fftSize escalation beyond cumulative budget must be blocked");
     assert.equal(ctxCapCheck.scalarCapBlocked, true, "AudioParam scalar timeline events must hit 262,144 per-param cap");
     assert.equal(ctxCapCheck.scalarScheduled, 262_144, `expected exact 262,144 scalar timeline cap, got ${ctxCapCheck.scalarScheduled}`);
+    assert.equal(ctxCapCheck.partialCancelLoopOk, true, "repeated AudioParam schedule + partial cancelScheduledValues must release canceled scalar events");
+    assert.equal(ctxCapCheck.partialCancelCurveBudgetOk, true, "partial cancelAndHoldAtTime must release canceled scalar budget before subsequent curve scheduling");
     assert.equal(ctxCapCheck.scalarCumBlocked, true, "AudioParam scalar timeline events must share cumulative 32M budget");
     assert.ok(ctxCapCheck.scalarCumCount > 0 && ctxCapCheck.scalarCumCount < 262_144, `unexpected scalar cumulative count: ${ctxCapCheck.scalarCumCount}`);
     assert.equal(ctxCapCheck.blockedPass17Globals, true, "CompressionStream/DecompressionStream/FontFace must be disabled in Strudel");

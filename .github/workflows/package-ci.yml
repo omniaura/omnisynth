@@ -47,6 +47,8 @@ jobs:
         run: |
           node scripts/build-cli.mjs --tarball
           node scripts/homebrew-local-test.mjs
+      - name: Packaged CLI renders the same PCM as the checkout (<= 1 LSB, no Bun or Node on PATH)
+        run: node scripts/cli-parity.mjs
       - name: Stage only conversation evidence for retention
         if: always()
         run: |

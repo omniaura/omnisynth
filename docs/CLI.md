@@ -391,7 +391,13 @@ assets therefore give the same audio. One residue remains: Chromium sums the
 inputs of a node in an internal order that changes between processes, so where
 three or more voices overlap at one node a few samples can differ in the last
 float bits (at most 1 LSB at 16-bit, i.e. below -90 dBFS). The smoke tests
-assert this bound.
+assert this bound, and `scripts/cli-parity.mjs` asserts it between the
+installed CLI and the checkout: it unpacks the Homebrew tarball outside the
+checkout, runs it with `PATH=/usr/bin:/bin` (no Bun or Node on PATH), checks,
+renders and analyzes `cli/test/fixtures/parity.strudel`, renders the same file
+from the checkout, and compares the 16-bit PCM sample by sample. Both runs use
+the same Chromium (the Playwright cache, `PLAYWRIGHT_BROWSERS_PATH` or
+`OMNISYNTH_CHROMIUM`).
 
 ### Loudness
 
@@ -980,6 +986,8 @@ bun run test:cli         # argument parsing, WAV encode/decode, BS.1770, limiter
                          # for every exciter level, mastered stems summing, score consistency, listen fallback)
 bun run test:cli:smoke   # renders, determinism, >128-voice level, stems sum, Tone meter/tempo, analyze, compose loop,
                          # recipes, and render → mixcheck → phone → master → describe on cli/examples
+bun run test:cli:parity  # builds the Homebrew tarball, then packaged vs checkout PCM (max |diff| <= 1 LSB);
+                         # `node scripts/cli-parity.mjs --bin "$(command -v omnisynth)"` checks an installed copy
 bun run typecheck
 ```
 

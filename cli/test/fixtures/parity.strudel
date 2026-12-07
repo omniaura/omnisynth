@@ -1,0 +1,7 @@
+setcpm(120/4)
+stack(
+  s("sbd*4").gain(0.6),
+  s("white*8").hpf(7000).decay(0.03).sustain(0).gain(0.1),
+  note("<c2 eb2 f2 bb1>").s("sawtooth").lpf(800).decay(0.2).sustain(0).gain(0.25).orbit(2),
+  note("c4 [eb4 g4] bb4 g4").s("triangle").room(0.3).gain(0.2).orbit(3)
+)

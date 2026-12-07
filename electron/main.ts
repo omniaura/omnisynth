@@ -648,15 +648,15 @@ app.whenReady().then(async () => {
   try {
     const info = await bridge.start();
     console.log(`[omnisynth] bridge listening on 127.0.0.1:${info.port}`);
-    // Clear any pre-existing Service Workers persisted on the dedicated sandbox/bridge origin
-    // before opening the window so a stale registration can never intercept /strudel/ or /hydra/.
+    // Clear any pre-existing Service Workers and persistent site storage on the dedicated sandbox/bridge
+    // origin before opening the window so stale state can never intercept or persist across /strudel/ or /hydra/.
     try {
       await session.defaultSession.clearStorageData({
         origin: `http://127.0.0.1:${info.port}`,
-        storages: ["serviceworkers"],
+        storages: ["serviceworkers", "cookies", "filesystem", "indexdb", "localstorage", "cachestorage", "websql"],
       });
     } catch (clearErr) {
-      console.error("[omnisynth] failed to clear stale Service Workers:", errorMessage(clearErr));
+      console.error("[omnisynth] failed to clear stale sandbox storage:", errorMessage(clearErr));
       bridge.stop();
       app.quit();
       return;

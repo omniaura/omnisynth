@@ -59,6 +59,8 @@ Running log of verified vulnerabilities, fixes, clean audits, and owner-only act
 | 2026-12-07 | Sandbox / Hydra, Strudel & CLI | Expanded shared frame realm/DOM isolation across untrusted desktop and CLI surfaces tracked in #48; exploit details are not recorded here. | High | #48 | Fixed |
 | 2026-12-07 | Desktop & CLI / Downloads | Added deny-all Chromium download cancellation across desktop Electron and CLI Playwright/Electron render hosts tracked in #48. | High | #48 | Fixed |
 | 2026-12-07 | Sandbox / Graphics, GPU & Audio Bounds | Added shared 2D surface, WebGL GPU, and Hydra Web Audio bounds across untrusted frames plus pre-decode container validation for main-renderer audio analysis tracked in #48; exploit details are not recorded here. | High | #48 | Fixed |
+| 2026-12-07 | Sandbox / Worklet, WebCodecs, WebGPU & Storage Isolation | Hardened `Worklet.prototype.addModule` loading with static-import prelude lockdown and strict bounds, disabled WebCodecs/WebGPU/persistent-storage/modal/cookie surfaces across untrusted frames, and expanded host storage clearing tracked in #49; exploit details are not recorded here. | High | #49 | Fixed |
+| 2026-12-07 | Network & Memory / CLI Render-Host Asset Budget | Shared bounded host-fetch concurrency, queue, and aggregate in-flight memory accounting across CLI Playwright/Electron sample fetches and bounded cache stats logs tracked in #49; exploit details are not recorded here. | High | #49 | Fixed |
 
 ## Open / Queued Areas (Next Passes)
 

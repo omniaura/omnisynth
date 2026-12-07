@@ -322,6 +322,22 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         if (typeof RTCPeerConnection !== "undefined" || typeof Worker !== "undefined") throw new Error("RTC_OR_WORKER_PRESENT");
         if (typeof XSLTProcessor !== "undefined" || typeof WebAssembly !== "undefined") throw new Error("XSLT_OR_WASM_PRESENT");
         if (typeof AudioContext !== "undefined" || typeof OfflineAudioContext !== "undefined" || typeof AudioBuffer !== "undefined") throw new Error("HYDRA_WEBAUDIO_PRESENT");
+        if (typeof Worklet !== "undefined" || typeof AudioWorklet !== "undefined" || typeof AudioWorkletNode !== "undefined") throw new Error("HYDRA_WORKLET_PRESENT");
+        for (const k of ["AudioData","VideoFrame","ImageDecoder","AudioDecoder","VideoDecoder","AudioEncoder","VideoEncoder","EncodedAudioChunk","EncodedVideoChunk","MediaRecorder","MediaSource","ManagedMediaSource","indexedDB","caches","localStorage","sessionStorage","BroadcastChannel","Notification","PaymentRequest"]) {
+          if (typeof globalThis[k] !== "undefined") throw new Error("HYDRA_BLOCKED_GLOBAL_PRESENT:" + k);
+        }
+        for (const p of ["gpu","storage","locks","clipboard","mediaDevices","bluetooth","usb","hid","serial","credentials"]) {
+          if (navigator[p] !== undefined) throw new Error("HYDRA_NAV_PROP_PRESENT:" + p);
+        }
+        if (navigator.sendBeacon("https://example.com", "x") !== false) throw new Error("HYDRA_SENDBEACON_NOT_FALSE");
+        let midiBlocked = false;
+        try { navigator.requestMIDIAccess(); } catch { midiBlocked = true; }
+        if (!midiBlocked) throw new Error("HYDRA_MIDI_NOT_BLOCKED");
+        if (alert("x") !== undefined || confirm("x") !== false || prompt("x") !== null || print() !== undefined) throw new Error("HYDRA_MODALS_NOT_NOOP");
+        if (document.cookie !== "") throw new Error("HYDRA_COOKIE_GET_NOT_EMPTY");
+        let cookieSetBlocked = false;
+        try { document.cookie = "a=1"; } catch { cookieSetBlocked = true; }
+        if (!cookieSetBlocked) throw new Error("HYDRA_COOKIE_SET_NOT_BLOCKED");
         if (typeof showOpenFilePicker !== "undefined" || typeof showSaveFilePicker !== "undefined" || typeof showDirectoryPicker !== "undefined") throw new Error("FS_PICKER_PRESENT");
         if (navigator.serviceWorker !== undefined) throw new Error("HYDRA_SW_PRESENT");
         if (window.open("about:blank") !== null) throw new Error("WINDOW_OPEN_NOT_NULL");
@@ -655,6 +671,21 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       1,
       `
       if (typeof RTCPeerConnection !== 'undefined' || typeof Worker !== 'undefined' || typeof DOMParser !== 'undefined' || typeof XSLTProcessor !== 'undefined' || typeof WebAssembly !== 'undefined' || typeof initStrudel !== 'undefined') throw new Error('GLOBALS_NOT_DISABLED');
+      for (const k of ['AudioData','VideoFrame','ImageDecoder','AudioDecoder','VideoDecoder','AudioEncoder','VideoEncoder','EncodedAudioChunk','EncodedVideoChunk','MediaRecorder','MediaSource','ManagedMediaSource','indexedDB','caches','localStorage','sessionStorage','BroadcastChannel','Notification','PaymentRequest']) {
+        if (typeof globalThis[k] !== 'undefined') throw new Error('STRUDEL_BLOCKED_GLOBAL_PRESENT:' + k);
+      }
+      for (const p of ['gpu','storage','locks','clipboard','mediaDevices','bluetooth','usb','hid','serial','credentials']) {
+        if (navigator[p] !== undefined) throw new Error('STRUDEL_NAV_PROP_PRESENT:' + p);
+      }
+      if (navigator.sendBeacon('https://example.com', 'x') !== false) throw new Error('STRUDEL_SENDBEACON_NOT_FALSE');
+      let midiBlocked = false;
+      try { navigator.requestMIDIAccess(); } catch { midiBlocked = true; }
+      if (!midiBlocked) throw new Error('STRUDEL_MIDI_NOT_BLOCKED');
+      if (alert('x') !== undefined || confirm('x') !== false || prompt('x') !== null || print() !== undefined) throw new Error('STRUDEL_MODALS_NOT_NOOP');
+      if (document.cookie !== '') throw new Error('STRUDEL_COOKIE_GET_NOT_EMPTY');
+      let cookieSetBlocked = false;
+      try { document.cookie = 'a=1'; } catch { cookieSetBlocked = true; }
+      if (!cookieSetBlocked) throw new Error('STRUDEL_COOKIE_SET_NOT_BLOCKED');
       if (navigator.serviceWorker !== undefined) throw new Error('STRUDEL_SW_PRESENT');
       if (typeof ServiceWorkerContainer !== 'undefined') {
         let swRegBlocked = false;
@@ -854,6 +885,106 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     await cdp.detach();
     assert.equal(gcReleased, true, "discarded audio buffers must release budget after GC so lifetime allocations > 32M are not permanently blocked");
 
+    // 1c. Verify Worklet.prototype.addModule / AudioWorkletGlobalScope blocks WebAssembly/SharedArrayBuffer
+    // even across hoisted static ES module imports, Worklet.prototype.addModule.call(), primordial tampering,
+    // stateful URL TOCTOU, cross-origin URLs, and >2 MiB worklet modules (fail-closed, zero fallback).
+    const strudelWorkletCheck = await strudelFrame!.evaluate(async () => {
+      const ac = new OfflineAudioContext(1, 128, 44100);
+      const subBlob = new Blob(
+        [`export const seen = { wasm: typeof globalThis.WebAssembly, sab: typeof globalThis.SharedArrayBuffer };`],
+        { type: "text/javascript" },
+      );
+      const subUrl = URL.createObjectURL(subBlob);
+      const mainBlob = new Blob(
+        [
+          `import { seen } from ${JSON.stringify(subUrl)};
+           class Probe extends AudioWorkletProcessor {
+             constructor() {
+               super();
+               this.port.postMessage({
+                 hoistedWasm: seen.wasm,
+                 hoistedSab: seen.sab,
+                 mainWasm: typeof globalThis.WebAssembly,
+                 mainSab: typeof globalThis.SharedArrayBuffer,
+               });
+             }
+             process() { return false; }
+           }
+           registerProcessor("sec-probe", Probe);`,
+        ],
+        { type: "text/javascript" },
+      );
+      const mainUrl = URL.createObjectURL(mainBlob);
+      const origArrIter = Array.prototype[Symbol.iterator];
+      const origProtoDesc = Object.getOwnPropertyDescriptor(URL.prototype, "protocol");
+      let probeMsg: Record<string, string> = {};
+      let crossOriginBlocked = false;
+      let toctouBlocked = false;
+      let bigModuleBlocked = false;
+      try {
+        // Tamper Array.prototype[Symbol.iterator] and URL.prototype.protocol before calling Worklet.prototype.addModule directly.
+        Array.prototype[Symbol.iterator] = (function* () {
+          yield "throw new Error('TAMPERED_ITER');";
+        }) as unknown as typeof Array.prototype[typeof Symbol.iterator];
+        Object.defineProperty(URL.prototype, "protocol", {
+          configurable: true,
+          get() {
+            return "blob:";
+          },
+        });
+        await (globalThis as unknown as { Worklet: { prototype: { addModule: (u: string) => Promise<void> } } }).Worklet.prototype.addModule.call(
+          ac.audioWorklet,
+          mainUrl,
+        );
+        const node = new AudioWorkletNode(ac, "sec-probe");
+        probeMsg = await new Promise<Record<string, string>>((ok, rej) => {
+          const t = setTimeout(() => rej(new Error("worklet probe timeout")), 5000);
+          node.port.onmessage = (e) => {
+            clearTimeout(t);
+            ok(e.data as Record<string, string>);
+          };
+        });
+        try {
+          await ac.audioWorklet.addModule("https://example.com/evil-worklet.js");
+        } catch {
+          crossOriginBlocked = true;
+        }
+        let calls = 0;
+        try {
+          await ac.audioWorklet.addModule({
+            toString() {
+              return ++calls === 1 ? "https://example.com/evil.js" : mainUrl;
+            },
+          } as unknown as string);
+        } catch {
+          toctouBlocked = true;
+        }
+        const bigUrl = URL.createObjectURL(new Blob(["// " + "a".repeat(2 * 1024 * 1024 + 64)], { type: "text/javascript" }));
+        try {
+          await ac.audioWorklet.addModule(bigUrl);
+        } catch {
+          bigModuleBlocked = true;
+        } finally {
+          URL.revokeObjectURL(bigUrl);
+        }
+      } finally {
+        Array.prototype[Symbol.iterator] = origArrIter;
+        if (origProtoDesc) Object.defineProperty(URL.prototype, "protocol", origProtoDesc);
+        URL.revokeObjectURL(mainUrl);
+        URL.revokeObjectURL(subUrl);
+      }
+      return { probeMsg, crossOriginBlocked, toctouBlocked, bigModuleBlocked };
+    });
+    assert.deepEqual(strudelWorkletCheck.probeMsg, {
+      hoistedWasm: "undefined",
+      hoistedSab: "undefined",
+      mainWasm: "undefined",
+      mainSab: "undefined",
+    });
+    assert.equal(strudelWorkletCheck.crossOriginBlocked, true, "cross-origin worklet URL must be blocked even with tampered URL.prototype.protocol");
+    assert.equal(strudelWorkletCheck.toctouBlocked, true, "stateful URL TOCTOU must fail closed on worklet addModule");
+    assert.equal(strudelWorkletCheck.bigModuleBlocked, true, ">2 MiB worklet module must be rejected");
+
     // 2. Post-cycle-1 explosion (silent on cycle 0, 12,000 events/cycle on cycle 1) must trip live guard and auto-hush.
     const r2 = await evalStrudel(
       2,
@@ -919,6 +1050,21 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
           try { document.body.innerHTML = '<iframe></iframe>'; } catch { htmlBlocked = true; }
           if (!htmlBlocked) throw new Error('CLI_INNERHTML_NOT_BLOCKED');
           if (typeof DOMParser !== 'undefined' || typeof XSLTProcessor !== 'undefined' || typeof WebAssembly !== 'undefined') throw new Error('CLI_GLOBALS_PRESENT');
+          for (const k of ['AudioData','VideoFrame','ImageDecoder','AudioDecoder','VideoDecoder','AudioEncoder','VideoEncoder','EncodedAudioChunk','EncodedVideoChunk','MediaRecorder','MediaSource','ManagedMediaSource','indexedDB','caches','localStorage','sessionStorage','BroadcastChannel','Notification','PaymentRequest']) {
+            if (typeof globalThis[k] !== 'undefined') throw new Error('CLI_BLOCKED_GLOBAL_PRESENT:' + k);
+          }
+          for (const p of ['gpu','storage','locks','clipboard','mediaDevices','bluetooth','usb','hid','serial','credentials']) {
+            if (navigator[p] !== undefined) throw new Error('CLI_NAV_PROP_PRESENT:' + p);
+          }
+          if (navigator.sendBeacon('https://example.com', 'x') !== false) throw new Error('CLI_SENDBEACON_NOT_FALSE');
+          let cliMidiBlocked = false;
+          try { navigator.requestMIDIAccess(); } catch { cliMidiBlocked = true; }
+          if (!cliMidiBlocked) throw new Error('CLI_MIDI_NOT_BLOCKED');
+          if (alert('x') !== undefined || confirm('x') !== false || prompt('x') !== null || print() !== undefined) throw new Error('CLI_MODALS_NOT_NOOP');
+          if (document.cookie !== '') throw new Error('CLI_COOKIE_GET_NOT_EMPTY');
+          let cliCookieBlocked = false;
+          try { document.cookie = 'a=1'; } catch { cliCookieBlocked = true; }
+          if (!cliCookieBlocked) throw new Error('CLI_COOKIE_SET_NOT_BLOCKED');
           // 2D graphics surface & WebGL GPU caps must apply in the CLI render host.
           const cid = new ImageData(8192, 8192);
           if (cid.width > 4096 || cid.height > 4096) throw new Error('CLI_IMAGEDATA_UNCAPPED');
@@ -1007,6 +1153,91 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
     assert.equal(decodeCheck.bigBlocked, true, "CLI render page must reject oversized WAV before native decodeAudioData");
     assert.equal(decodeCheck.sfNull, true, "soundfont callback without error handler must settle to null instead of hanging");
     assert.equal(decodeCheck.smallLen, 128, "valid small WAV must decode cleanly in CLI render page");
+
+    // Verify CLI initScript hardens Worklet.prototype.addModule against AudioWorkletGlobalScope WebAssembly escapes,
+    // hoisted static imports, primordial tampering, cross-origin URLs, and >2 MiB modules.
+    const cliWorkletCheck = await host.page.evaluate(async () => {
+      const ac = new OfflineAudioContext(1, 128, 44100);
+      const subUrl = URL.createObjectURL(
+        new Blob([`export const seen = { wasm: typeof globalThis.WebAssembly, sab: typeof globalThis.SharedArrayBuffer };`], { type: "text/javascript" }),
+      );
+      const mainUrl = URL.createObjectURL(
+        new Blob(
+          [
+            `import { seen } from ${JSON.stringify(subUrl)};
+             class CliProbe extends AudioWorkletProcessor {
+               constructor() {
+                 super();
+                 this.port.postMessage({
+                   hoistedWasm: seen.wasm,
+                   hoistedSab: seen.sab,
+                   mainWasm: typeof globalThis.WebAssembly,
+                   mainSab: typeof globalThis.SharedArrayBuffer,
+                 });
+               }
+               process() { return false; }
+             }
+             registerProcessor("cli-sec-probe", CliProbe);`,
+          ],
+          { type: "text/javascript" },
+        ),
+      );
+      const origArrIter = Array.prototype[Symbol.iterator];
+      const origProtoDesc = Object.getOwnPropertyDescriptor(URL.prototype, "protocol");
+      let probeMsg: Record<string, string> = {};
+      let crossOriginBlocked = false;
+      let bigBlocked = false;
+      try {
+        Array.prototype[Symbol.iterator] = (function* () {
+          yield "throw new Error('CLI_TAMPERED_ITER');";
+        }) as unknown as typeof Array.prototype[typeof Symbol.iterator];
+        Object.defineProperty(URL.prototype, "protocol", {
+          configurable: true,
+          get() {
+            return "blob:";
+          },
+        });
+        await (globalThis as unknown as { Worklet: { prototype: { addModule: (u: string) => Promise<void> } } }).Worklet.prototype.addModule.call(
+          ac.audioWorklet,
+          mainUrl,
+        );
+        const node = new AudioWorkletNode(ac, "cli-sec-probe");
+        probeMsg = await new Promise<Record<string, string>>((ok, rej) => {
+          const t = setTimeout(() => rej(new Error("cli worklet probe timeout")), 5000);
+          node.port.onmessage = (e) => {
+            clearTimeout(t);
+            ok(e.data as Record<string, string>);
+          };
+        });
+        try {
+          await ac.audioWorklet.addModule("https://example.com/evil.js");
+        } catch {
+          crossOriginBlocked = true;
+        }
+        const bigUrl = URL.createObjectURL(new Blob(["// " + "b".repeat(2 * 1024 * 1024 + 64)], { type: "text/javascript" }));
+        try {
+          await ac.audioWorklet.addModule(bigUrl);
+        } catch {
+          bigBlocked = true;
+        } finally {
+          URL.revokeObjectURL(bigUrl);
+        }
+      } finally {
+        Array.prototype[Symbol.iterator] = origArrIter;
+        if (origProtoDesc) Object.defineProperty(URL.prototype, "protocol", origProtoDesc);
+        URL.revokeObjectURL(mainUrl);
+        URL.revokeObjectURL(subUrl);
+      }
+      return { probeMsg, crossOriginBlocked, bigBlocked };
+    });
+    assert.deepEqual(cliWorkletCheck.probeMsg, {
+      hoistedWasm: "undefined",
+      hoistedSab: "undefined",
+      mainWasm: "undefined",
+      mainSab: "undefined",
+    });
+    assert.equal(cliWorkletCheck.crossOriginBlocked, true, "CLI render host must block cross-origin worklet URLs");
+    assert.equal(cliWorkletCheck.bigBlocked, true, "CLI render host must block >2 MiB worklet modules");
 
     // Drive-by <a download> triggers must be cancelled by the render host (acceptDownloads: false + download handler).
     const beforeFailures = host.stats.failures.length;

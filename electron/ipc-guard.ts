@@ -12,7 +12,16 @@ import { isIP } from "node:net";
 import { basename, isAbsolute, resolve, sep } from "node:path";
 import type { ChatRequest, ProviderId } from "../shared/ipc";
 import { validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
-import { isInternalHost, isInternalIp } from "../shared/net.ts";
+import {
+  buildBudgetedResponse,
+  createFetchMemoryBudget,
+  DEFAULT_FETCH_MAX_CONCURRENT,
+  DEFAULT_FETCH_MAX_INFLIGHT_BYTES,
+  DEFAULT_FETCH_MAX_QUEUED,
+  isInternalHost,
+  isInternalIp,
+  type FetchMemoryBudget,
+} from "../shared/net.ts";
 
 export { isInternalIp, validateDeviceVerificationUrl, validateDittoExternalUrl };
 
@@ -813,105 +822,22 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
 }
 
 export const MAX_DESKTOP_HTTPS_BYTES = 50 * 1024 * 1024;
-export const MAX_DESKTOP_HTTPS_CONCURRENT = 8;
-export const MAX_DESKTOP_HTTPS_QUEUED = 64;
-// 128 MiB aggregate in-flight budget across all concurrent pinned HTTPS responses
-// (accommodates one 50 MiB asset + concat copy while blocking multi-GiB fan-out OOMs).
-export const MAX_DESKTOP_HTTPS_INFLIGHT_BYTES = 128 * 1024 * 1024;
+export const MAX_DESKTOP_HTTPS_CONCURRENT = DEFAULT_FETCH_MAX_CONCURRENT;
+export const MAX_DESKTOP_HTTPS_QUEUED = DEFAULT_FETCH_MAX_QUEUED;
+export const MAX_DESKTOP_HTTPS_INFLIGHT_BYTES = DEFAULT_FETCH_MAX_INFLIGHT_BYTES;
 export const TRUSTED_APP_HTTPS_HOSTS: ReadonlySet<string> = new Set([
   "fonts.googleapis.com",
   "fonts.gstatic.com",
 ]);
 
-export interface PinnedHttpsBudget {
-  readonly maxConcurrent: number;
-  readonly maxQueued: number;
-  readonly maxInFlightBytes: number;
-  activeRequests(): number;
-  queuedRequests(): number;
-  inFlightBytes(): number;
-  acquireSlot(signal?: AbortSignal): Promise<() => void>;
-  reserveBytes(bytes: number): void;
-  releaseBytes(bytes: number): void;
-}
+export type PinnedHttpsBudget = FetchMemoryBudget;
 
 /**
  * Shared concurrency, queue, and aggregate in-flight byte budget for desktop
  * connection-pinned HTTPS requests so an untrusted frame cannot OOM the Electron
  * main process by issuing many concurrent large fetches.
  */
-export function createPinnedHttpsBudget(opts: {
-  maxConcurrent?: number;
-  maxQueued?: number;
-  maxInFlightBytes?: number;
-} = {}): PinnedHttpsBudget {
-  const maxConcurrent = Math.max(1, opts.maxConcurrent ?? MAX_DESKTOP_HTTPS_CONCURRENT);
-  const maxQueued = Math.max(0, opts.maxQueued ?? MAX_DESKTOP_HTTPS_QUEUED);
-  const maxInFlightBytes = Math.max(1, opts.maxInFlightBytes ?? MAX_DESKTOP_HTTPS_INFLIGHT_BYTES);
-  let active = 0;
-  let inFlight = 0;
-  type Waiter = { grant: () => void; cleanup: () => void };
-  const queue: Waiter[] = [];
-
-  const makeRelease = (): (() => void) => {
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      const next = queue.shift();
-      if (next) {
-        next.cleanup();
-        next.grant();
-      } else {
-        active = Math.max(0, active - 1);
-      }
-    };
-  };
-
-  return {
-    maxConcurrent,
-    maxQueued,
-    maxInFlightBytes,
-    activeRequests: () => active,
-    queuedRequests: () => queue.length,
-    inFlightBytes: () => inFlight,
-    acquireSlot(signal?: AbortSignal): Promise<() => void> {
-      if (signal?.aborted) return Promise.reject(new Error("request aborted"));
-      if (active < maxConcurrent) {
-        active++;
-        return Promise.resolve(makeRelease());
-      }
-      if (queue.length >= maxQueued) {
-        return Promise.reject(new Error("too many concurrent pinned HTTPS requests"));
-      }
-      return new Promise<() => void>((resolveSlot, rejectSlot) => {
-        const onAbort = () => {
-          const idx = queue.indexOf(waiter);
-          if (idx >= 0) queue.splice(idx, 1);
-          rejectSlot(new Error("request aborted"));
-        };
-        const waiter: Waiter = {
-          cleanup: () => signal?.removeEventListener("abort", onAbort),
-          grant: () => resolveSlot(makeRelease()),
-        };
-        queue.push(waiter);
-        signal?.addEventListener("abort", onAbort, { once: true });
-      });
-    },
-    reserveBytes(bytes: number): void {
-      if (!Number.isFinite(bytes) || bytes < 0) throw new Error("invalid byte reservation");
-      if (bytes === 0) return;
-      if (inFlight + bytes > maxInFlightBytes) {
-        throw new Error(`aggregate pinned HTTPS memory budget exceeded (${maxInFlightBytes} bytes)`);
-      }
-      inFlight += bytes;
-    },
-    releaseBytes(bytes: number): void {
-      if (!Number.isFinite(bytes) || bytes <= 0) return;
-      inFlight = Math.max(0, inFlight - bytes);
-    },
-  };
-}
+export const createPinnedHttpsBudget = createFetchMemoryBudget;
 
 export interface DesktopHttpsRequestContext {
   url: string;
@@ -1281,100 +1207,17 @@ export async function fetchPinnedPublicHttps(url: string, opts: PinnedHttpsFetch
   }
 }
 
-const PINNED_RESPONSE_STREAM_CHUNK_BYTES = 64 * 1024;
-const pinnedResponseFinalizer =
-  typeof FinalizationRegistry === "function"
-    ? new FinalizationRegistry<() => void>((cleanup) => {
-        cleanup();
-      })
-    : null;
-
 /**
  * Wrap a fetched pinned HTTPS result in a Fetch `Response` whose shared budget
  * reservation (`res.release()`) remains held until the response body is actually
- * drained, cancelled, aborted, or garbage-collected. Uses `{ highWaterMark: 0 }`
- * so unread responses do not pull or release their reservation prematurely.
+ * drained, cancelled, aborted, or garbage-collected.
  */
 export function buildBudgetedHttpsResponse(
   res: PinnedHttpsFetchResult,
   method: "GET" | "HEAD" = "GET",
   signal?: AbortSignal,
 ): Response {
-  const nullBody = method === "HEAD" || res.status === 204 || res.status === 205 || res.status === 304;
-  if (nullBody || res.body.byteLength === 0) {
-    res.release();
-    return new Response(null, { status: res.status, headers: res.headers });
-  }
-
-  let bodyRef: Buffer | null = res.body;
-  let offset = 0;
-  let cleaned = false;
-  let streamControllerRef: WeakRef<ReadableStreamDefaultController<Uint8Array>> | null = null;
-  const finalizerToken = {};
-
-  const cleanup = () => {
-    if (cleaned) return;
-    cleaned = true;
-    signal?.removeEventListener("abort", onAbort);
-    pinnedResponseFinalizer?.unregister(finalizerToken);
-    streamControllerRef = null;
-    bodyRef = null;
-    res.release();
-  };
-
-  const onAbort = () => {
-    const ctrl = streamControllerRef?.deref();
-    cleanup();
-    if (ctrl) {
-      try {
-        ctrl.error(new Error("request aborted"));
-      } catch {
-        /* stream already closed or errored */
-      }
-    }
-  };
-
-  if (signal?.aborted) {
-    cleanup();
-    throw new Error("request aborted");
-  }
-  signal?.addEventListener("abort", onAbort, { once: true });
-
-  const stream = new ReadableStream<Uint8Array>(
-    {
-      start(controller) {
-        streamControllerRef = typeof WeakRef === "function" ? new WeakRef(controller) : null;
-      },
-      pull(controller) {
-        if (!bodyRef || offset >= bodyRef.byteLength) {
-          streamControllerRef = null;
-          controller.close();
-          cleanup();
-          return;
-        }
-        const end = Math.min(bodyRef.byteLength, offset + PINNED_RESPONSE_STREAM_CHUNK_BYTES);
-        const chunk = new Uint8Array(bodyRef.buffer as ArrayBuffer, bodyRef.byteOffset + offset, end - offset);
-        offset = end;
-        controller.enqueue(chunk);
-      },
-      cancel() {
-        streamControllerRef = null;
-        cleanup();
-      },
-    },
-    { highWaterMark: 0 },
-  );
-
-  try {
-    const response = new Response(stream, { status: res.status, headers: res.headers });
-    // Watch `stream` (not `response`) so holding only a reader keeps the body alive, while
-    // WeakRef avoids retaining `stream` from the FinalizationRegistry heldValue.
-    pinnedResponseFinalizer?.register(stream, cleanup, finalizerToken);
-    return response;
-  } catch (err) {
-    cleanup();
-    throw err;
-  }
+  return buildBudgetedResponse(res, method, signal);
 }
 
 export interface DesktopFrameNavigationContext {

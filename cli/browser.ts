@@ -17,7 +17,9 @@ import { spawnSync } from "node:child_process";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Browser, BrowserServer, Page } from "playwright-core";
-import { cachedFetch, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
+import { createFetchMemoryBudget } from "../shared/net.ts";
+import { WORKLET_LOCKDOWN_PRELUDE } from "../shared/frame-sandbox.ts";
+import { cachedFetch, MAX_CACHE_STATS_ENTRIES, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PAGE_SRC = join(ROOT, "cli", "render-page");
@@ -166,20 +168,61 @@ const PRNG = (seed: number) => `(()=>{let s=${seed >>> 0}||0x9e3779b9;const r=()
 export function initScript(seed: number): string {
   return `${PRNG(seed)}
 (() => {
+  const _objectCreate = Object.create;
   const _defineProperty = Object.defineProperty;
   const _getOwnProp = Object.getOwnPropertyDescriptor;
+  const _getProtoOf = Object.getPrototypeOf;
   const _reflectApply = Reflect.apply;
+  const _symIter = Symbol.iterator;
   const _String = String;
+  const _Number = Number;
+  const _isFinite = Number.isFinite;
+  const _JSONStringify = JSON.stringify;
   const _toLower = String.prototype.toLowerCase;
   const _lastIndexOf = String.prototype.lastIndexOf;
   const _slice = String.prototype.slice;
   const _setHas = Set.prototype.has;
+  const _URL = typeof URL === "function" ? URL : null;
+  const _URLHrefGet = _URL ? _getOwnProp(_URL.prototype, "href")?.get : undefined;
+  const _URLProtocolGet = _URL ? _getOwnProp(_URL.prototype, "protocol")?.get : undefined;
+  const _URLOriginGet = _URL ? _getOwnProp(_URL.prototype, "origin")?.get : undefined;
+  const _URLUsernameGet = _URL ? _getOwnProp(_URL.prototype, "username")?.get : undefined;
+  const _URLPasswordGet = _URL ? _getOwnProp(_URL.prototype, "password")?.get : undefined;
   const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : null;
   const _Blob = typeof Blob === "function" ? Blob : null;
   const _createObjectURL = typeof URL !== "undefined" && typeof URL.createObjectURL === "function" ? URL.createObjectURL.bind(URL) : null;
   const _revokeObjectURL = typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function" ? URL.revokeObjectURL.bind(URL) : null;
-  // Disable WebRTC, Worker, DOM/XSLT parser, and File System picker constructors before untrusted scripts execute
-  // so code cannot bypass --offline, CSP, or route()/protocol handlers via UDP STUN, TCP TURN, workers, or child realms.
+  const _ResponseOkGet = typeof Response !== "undefined" ? _getOwnProp(Response.prototype, "ok")?.get : undefined;
+  const _ResponseStatusGet = typeof Response !== "undefined" ? _getOwnProp(Response.prototype, "status")?.get : undefined;
+  const _ResponseHeadersGet = typeof Response !== "undefined" ? _getOwnProp(Response.prototype, "headers")?.get : undefined;
+  const _ResponseBodyGet = typeof Response !== "undefined" ? _getOwnProp(Response.prototype, "body")?.get : undefined;
+  const _ResponseArrayBuffer = typeof Response !== "undefined" ? _getOwnProp(Response.prototype, "arrayBuffer")?.value : undefined;
+  const _HeadersGet = typeof Headers !== "undefined" ? _getOwnProp(Headers.prototype, "get")?.value : undefined;
+  const _ReadableStreamGetReader = typeof ReadableStream !== "undefined" ? _getOwnProp(ReadableStream.prototype, "getReader")?.value : undefined;
+  const _ReaderRead = typeof ReadableStreamDefaultReader !== "undefined" ? _getOwnProp(ReadableStreamDefaultReader.prototype, "read")?.value : undefined;
+  const _ReaderCancel = typeof ReadableStreamDefaultReader !== "undefined" ? _getOwnProp(ReadableStreamDefaultReader.prototype, "cancel")?.value : undefined;
+  const _ReaderReleaseLock = typeof ReadableStreamDefaultReader !== "undefined" ? _getOwnProp(ReadableStreamDefaultReader.prototype, "releaseLock")?.value : undefined;
+  const _abByteLengthGet = typeof ArrayBuffer !== "undefined" ? _getOwnProp(ArrayBuffer.prototype, "byteLength")?.get : undefined;
+  const _u8ByteLengthGet = typeof Uint8Array !== "undefined" ? _getOwnProp(_getProtoOf(Uint8Array.prototype), "byteLength")?.get : undefined;
+  const _jsBlobOpts = _defineProperty(_objectCreate(null), "type", { value: "text/javascript", enumerable: true, configurable: false, writable: false });
+  const _workletFetchOpts = _defineProperty(_objectCreate(null), "redirect", { value: "error", enumerable: true, configurable: false, writable: false });
+  const safeBlobSeq = (items, count) => {
+    const seq = _objectCreate(null);
+    seq[_symIter] = function () {
+      let idx = 0;
+      const iter = _objectCreate(null);
+      iter.next = () => {
+        const out = _objectCreate(null);
+        if (idx < count) { out.value = items[idx++]; out.done = false; }
+        else { out.value = undefined; out.done = true; }
+        return out;
+      };
+      return iter;
+    };
+    return seq;
+  };
+  // Disable WebRTC, Worker, WebAssembly, WebCodecs, persistent storage, and picker constructors before untrusted scripts execute
+  // so code cannot bypass --offline, CSP, OOM caps, or route()/protocol handlers via workers, codecs, storage, or child realms.
   for (const key of [
     "RTCPeerConnection",
     "webkitRTCPeerConnection",
@@ -194,6 +237,25 @@ export function initScript(seed: number): string {
     "showOpenFilePicker",
     "showSaveFilePicker",
     "showDirectoryPicker",
+    "AudioData",
+    "VideoFrame",
+    "ImageDecoder",
+    "AudioDecoder",
+    "VideoDecoder",
+    "AudioEncoder",
+    "VideoEncoder",
+    "EncodedAudioChunk",
+    "EncodedVideoChunk",
+    "MediaRecorder",
+    "MediaSource",
+    "ManagedMediaSource",
+    "indexedDB",
+    "caches",
+    "localStorage",
+    "sessionStorage",
+    "BroadcastChannel",
+    "Notification",
+    "PaymentRequest",
   ]) {
     try {
       _defineProperty(globalThis, key, { value: undefined, writable: false, configurable: false, enumerable: false });
@@ -205,12 +267,32 @@ export function initScript(seed: number): string {
     }
   }
   if (typeof Navigator !== "undefined") {
-    const swDesc = _getOwnProp(Navigator.prototype, "serviceWorker");
-    if (swDesc && swDesc.configurable !== false) {
-      _defineProperty(Navigator.prototype, "serviceWorker", {
+    for (const prop of ["serviceWorker", "gpu", "storage", "locks", "clipboard", "mediaDevices", "bluetooth", "usb", "hid", "serial", "credentials"]) {
+      const navDesc = _getOwnProp(Navigator.prototype, prop);
+      if (navDesc && navDesc.configurable !== false) {
+        _defineProperty(Navigator.prototype, prop, {
+          configurable: false,
+          enumerable: navDesc.enumerable !== undefined ? navDesc.enumerable : true,
+          get() { return undefined; },
+        });
+      }
+    }
+    const beaconDesc = _getOwnProp(Navigator.prototype, "sendBeacon");
+    if (beaconDesc && typeof beaconDesc.value === "function" && beaconDesc.configurable !== false) {
+      _defineProperty(Navigator.prototype, "sendBeacon", {
         configurable: false,
-        enumerable: swDesc.enumerable !== undefined ? swDesc.enumerable : true,
-        get() { return undefined; },
+        writable: false,
+        enumerable: beaconDesc.enumerable !== undefined ? beaconDesc.enumerable : true,
+        value() { return false; },
+      });
+    }
+    const midiDesc = _getOwnProp(Navigator.prototype, "requestMIDIAccess");
+    if (midiDesc && typeof midiDesc.value === "function" && midiDesc.configurable !== false) {
+      _defineProperty(Navigator.prototype, "requestMIDIAccess", {
+        configurable: false,
+        writable: false,
+        enumerable: midiDesc.enumerable !== undefined ? midiDesc.enumerable : true,
+        value() { throw new Error("Web MIDI is disabled in the render host."); },
       });
     }
   }
@@ -225,19 +307,35 @@ export function initScript(seed: number): string {
       });
     }
   }
-  const lockNullOpen = (target) => {
+  const lockWindowFn = (target, prop, ret) => {
     if (!target) return;
-    const desc = _getOwnProp(target, "open");
+    const desc = _getOwnProp(target, prop);
     if (!desc || desc.configurable === false) return;
-    _defineProperty(target, "open", {
+    _defineProperty(target, prop, {
       configurable: false,
       writable: false,
       enumerable: desc.enumerable !== undefined ? desc.enumerable : true,
-      value() { return null; },
+      value() { return ret; },
     });
   };
-  lockNullOpen(globalThis);
-  if (typeof Window !== "undefined") lockNullOpen(Window.prototype);
+  for (const t of [globalThis, typeof Window !== "undefined" ? Window.prototype : undefined]) {
+    lockWindowFn(t, "open", null);
+    lockWindowFn(t, "alert", undefined);
+    lockWindowFn(t, "confirm", false);
+    lockWindowFn(t, "prompt", null);
+    lockWindowFn(t, "print", undefined);
+  }
+  if (typeof Document !== "undefined") {
+    const cookieDesc = _getOwnProp(Document.prototype, "cookie");
+    if (cookieDesc && cookieDesc.configurable !== false) {
+      _defineProperty(Document.prototype, "cookie", {
+        configurable: false,
+        enumerable: cookieDesc.enumerable !== undefined ? cookieDesc.enumerable : true,
+        get() { return ""; },
+        set() { throw new Error("Cookies are disabled in the render host."); },
+      });
+    }
+  }
   const origNodeTypeGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "nodeType")?.get : undefined;
   const origElementLocalNameGet = typeof Element !== "undefined" ? _getOwnProp(Element.prototype, "localName")?.get : undefined;
   const origElementQuerySelector = typeof Element !== "undefined" ? _getOwnProp(Element.prototype, "querySelector")?.value : undefined;
@@ -465,34 +563,108 @@ export function initScript(seed: number): string {
   if (typeof DocumentFragment !== "undefined") {
     for (const m of ["append", "prepend", "replaceChildren"]) guardInsert(DocumentFragment.prototype, m, true);
   }
-  const proto = globalThis.AudioWorklet && AudioWorklet.prototype;
-  if (!proto || proto.__omnisynthPatched) return;
-  const addDesc = _getOwnProp(proto, "addModule");
-  const add = addDesc && typeof addDesc.value === "function" ? addDesc.value : proto.addModule;
-  if (typeof add !== "function") return;
-  _defineProperty(proto, "addModule", {
-    configurable: false,
-    writable: false,
-    enumerable: true,
-    value: async function (url, options) {
-      let patched = null;
-      try {
-        if (!_fetch || !_Blob || !_createObjectURL) throw new Error("missing fetch/Blob");
-        const res = await _fetch(url);
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        const source = await res.text();
-        const prelude = ${JSON.stringify(PRNG(seed))};
-        const blob = new _Blob([prelude + "\\n" + source], { type: "text/javascript" });
-        patched = _createObjectURL(blob);
-        return await _reflectApply(add, this, [patched, options]);
-      } catch {
-        return _reflectApply(add, this, [url, options]);
-      } finally {
-        if (patched && _revokeObjectURL) _revokeObjectURL(patched);
+  const workletProto = typeof Worklet !== "undefined" ? Worklet.prototype : undefined;
+  const audioWorkletProto = typeof AudioWorklet !== "undefined" ? AudioWorklet.prototype : undefined;
+  const primaryWorkletProto = workletProto || audioWorkletProto;
+  if (!primaryWorkletProto || primaryWorkletProto.__omnisynthPatched) return;
+  const addDesc = _getOwnProp(primaryWorkletProto, "addModule") || (audioWorkletProto ? _getOwnProp(audioWorkletProto, "addModule") : undefined);
+  const add = addDesc && typeof addDesc.value === "function" ? addDesc.value : undefined;
+  if (typeof add !== "function" || addDesc.configurable === false) return;
+  const pageHref = typeof location !== "undefined" && typeof location.href === "string" ? location.href : "";
+  const pageOrigin = typeof location !== "undefined" && typeof location.origin === "string" ? location.origin : "";
+  const MAX_WORKLET_BYTES = 2 * 1024 * 1024;
+  const MAX_WORKLET_MODULES = 256;
+  const MAX_CONCURRENT_WORKLET_LOADS = 16;
+  let loadedWorklets = 0;
+  let activeWorkletLoads = 0;
+  const guardedAddModule = async function (url, options) {
+    const urlStr = _String(url);
+    if (!_URL || !_fetch || !_Blob || !_createObjectURL || !_revokeObjectURL) {
+      throw new Error("Worklet loading is unavailable in the render host.");
+    }
+    let parsed;
+    try {
+      parsed = pageHref ? new _URL(urlStr, pageHref) : new _URL(urlStr);
+    } catch {
+      throw new Error("Invalid worklet module URL in the render host.");
+    }
+    const p = _URLProtocolGet ? _String(_reflectApply(_URLProtocolGet, parsed, [])) : parsed.protocol;
+    const uname = _URLUsernameGet ? _String(_reflectApply(_URLUsernameGet, parsed, [])) : parsed.username;
+    const upass = _URLPasswordGet ? _String(_reflectApply(_URLPasswordGet, parsed, [])) : parsed.password;
+    const uorig = _URLOriginGet ? _String(_reflectApply(_URLOriginGet, parsed, [])) : parsed.origin;
+    const uhref = _URLHrefGet ? _String(_reflectApply(_URLHrefGet, parsed, [])) : parsed.href;
+    const allowedScheme =
+      p === "blob:" ||
+      p === "data:" ||
+      ((p === "http:" || p === "https:") && !uname && !upass && pageOrigin && pageOrigin !== "null" && uorig === pageOrigin);
+    if (!allowedScheme) throw new Error("Worklet module origin/scheme is blocked in the render host.");
+    if (loadedWorklets >= MAX_WORKLET_MODULES) throw new Error("Worklet module limit exceeded in the render host.");
+    if (activeWorkletLoads >= MAX_CONCURRENT_WORKLET_LOADS) throw new Error("Too many concurrent worklet loads in the render host.");
+    loadedWorklets++;
+    activeWorkletLoads++;
+    let preludeUrl = null;
+    let patched = null;
+    try {
+      const res = await _fetch(uhref, _workletFetchOpts);
+      const ok = _ResponseOkGet ? Boolean(_reflectApply(_ResponseOkGet, res, [])) : res.ok;
+      const status = _ResponseStatusGet ? _Number(_reflectApply(_ResponseStatusGet, res, [])) : res.status;
+      if (!ok) throw new Error("HTTP " + status);
+      const hdrs = _ResponseHeadersGet ? _reflectApply(_ResponseHeadersGet, res, []) : res.headers;
+      const clRaw = hdrs && _HeadersGet ? _reflectApply(_HeadersGet, hdrs, ["content-length"]) : null;
+      const declaredLen = clRaw != null ? _Number(clRaw) : NaN;
+      if (_isFinite(declaredLen) && declaredLen > MAX_WORKLET_BYTES) throw new Error("Worklet module exceeds maximum size.");
+      const body = _ResponseBodyGet ? _reflectApply(_ResponseBodyGet, res, []) : res.body;
+      const chunks = _objectCreate(null);
+      let chunkCount = 0;
+      let totalBytes = 0;
+      if (body && _ReadableStreamGetReader && _ReaderRead) {
+        const reader = _reflectApply(_ReadableStreamGetReader, body, []);
+        try {
+          for (;;) {
+            const step = await _reflectApply(_ReaderRead, reader, []);
+            if (step.done) break;
+            const val = step.value;
+            const len = val && _u8ByteLengthGet ? _Number(_reflectApply(_u8ByteLengthGet, val, [])) : (val ? val.byteLength : 0);
+            totalBytes += len;
+            if (totalBytes > MAX_WORKLET_BYTES) {
+              try { if (_ReaderCancel) await _reflectApply(_ReaderCancel, reader, []); } catch {}
+              throw new Error("Worklet module exceeds maximum size.");
+            }
+            if (val) chunks[chunkCount++] = val;
+          }
+        } finally {
+          try { if (_ReaderReleaseLock) _reflectApply(_ReaderReleaseLock, reader, []); } catch {}
+        }
+      } else if (_ResponseArrayBuffer) {
+        const ab = await _reflectApply(_ResponseArrayBuffer, res, []);
+        const len = _abByteLengthGet ? _Number(_reflectApply(_abByteLengthGet, ab, [])) : ab.byteLength;
+        if (len > MAX_WORKLET_BYTES) throw new Error("Worklet module exceeds maximum size.");
+        chunks[chunkCount++] = ab;
       }
-    },
-  });
-  _defineProperty(proto, "__omnisynthPatched", { value: true, writable: false, configurable: false, enumerable: false });
+      const prelude = ${JSON.stringify(`${PRNG(seed)}\n${WORKLET_LOCKDOWN_PRELUDE}`)};
+      const preludeParts = _objectCreate(null);
+      preludeParts[0] = prelude;
+      preludeUrl = _createObjectURL(new _Blob(safeBlobSeq(preludeParts, 1), _jsBlobOpts));
+      const parts = _objectCreate(null);
+      parts[0] = "import " + _JSONStringify(preludeUrl) + ";\\n";
+      for (let i = 0; i < chunkCount; i++) parts[i + 1] = chunks[i];
+      patched = _createObjectURL(new _Blob(safeBlobSeq(parts, chunkCount + 1), _jsBlobOpts));
+      return await (options === undefined ? _reflectApply(add, this, [patched]) : _reflectApply(add, this, [patched, options]));
+    } finally {
+      activeWorkletLoads--;
+      if (patched) _revokeObjectURL(patched);
+      if (preludeUrl) _revokeObjectURL(preludeUrl);
+    }
+  };
+  const lockAdd = (target) => {
+    if (!target) return;
+    const d = _getOwnProp(target, "addModule");
+    if (d && d.configurable === false) return;
+    _defineProperty(target, "addModule", { configurable: false, writable: false, enumerable: d && d.enumerable !== undefined ? d.enumerable : true, value: guardedAddModule });
+  };
+  lockAdd(workletProto);
+  lockAdd(audioWorkletProto);
+  _defineProperty(primaryWorkletProto, "__omnisynthPatched", { value: true, writable: false, configurable: false, enumerable: false });
 })();`;
 }
 
@@ -644,11 +816,13 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     server.close();
     throw new Error(`could not launch headless Chromium (${(error as Error).message.split("\n")[0]}). Install it with: omnisynth setup, or set OMNISYNTH_CHROMIUM to a Chrome/Chromium binary.`);
   }
+  const hostAbort = new AbortController();
   try {
     const context = await browser.newContext({ acceptDownloads: false, serviceWorkers: "block" });
+    const fetchBudget = createFetchMemoryBudget();
     const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
     const recordFailure = (msg: string) => {
-      if (stats.failures.length < 500) stats.failures.push(msg);
+      if (stats.failures.length < MAX_CACHE_STATS_ENTRIES) stats.failures.push(msg);
     };
     await context.addInitScript({ content: initScript(opts.seed ?? 0) });
     // Defense in depth beside the render page's CSP: block WebSockets so untrusted code cannot bypass route() or --offline.
@@ -671,13 +845,21 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
       }
       try {
         const allowInternal = internalOrigins.has(URL.parse(url)?.origin.toLowerCase() ?? "");
-        const entry = await cachedFetch(url, Boolean(opts.offline), stats, { allowInternal });
-        await route.fulfill({
-          status: entry.status,
-          contentType: entry.contentType,
-          body: entry.body,
-          headers: { "Access-Control-Allow-Origin": origin, "X-Content-Type-Options": "nosniff" },
+        const entry = await cachedFetch(url, Boolean(opts.offline), stats, {
+          allowInternal,
+          budget: fetchBudget,
+          signal: hostAbort.signal,
         });
+        try {
+          await route.fulfill({
+            status: entry.status,
+            contentType: entry.contentType,
+            body: entry.body,
+            headers: { "Access-Control-Allow-Origin": origin, "X-Content-Type-Options": "nosniff" },
+          });
+        } finally {
+          entry.release?.();
+        }
       } catch (error) {
         log(`asset unavailable: ${(error as Error).message}`);
         await route.abort("internetdisconnected");
@@ -685,6 +867,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     });
     const openPage = async () => {
       const page = await context.newPage();
+      page.on("dialog", (dialog) => void dialog.dismiss().catch(() => {}));
       page.on("popup", (popup) => void popup.close().catch(() => {}));
       page.on("download", (download) => {
         recordFailure(`${download.url()} (blocked: downloads are not allowed in the render host)`);
@@ -699,6 +882,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     };
     let used = false;
     const shutdown = async () => {
+      hostAbort.abort();
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timedOut = await Promise.race([
         Promise.all([browser?.close().catch(() => {}), chromiumServer?.close().catch(() => {})]).then(() => false),
@@ -735,6 +919,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     };
     return host;
   } catch (error) {
+    hostAbort.abort();
     await browser?.close().catch(() => {});
     chromiumServer?.process().kill("SIGKILL");
     server.close();

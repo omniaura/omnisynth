@@ -15,16 +15,111 @@
 
 // Capture primordials at module load before any untrusted script executes.
 const _String = String;
+const _Number = Number;
+const _isFinite = Number.isFinite;
 const _Error = Error;
+const _JSONStringify = JSON.stringify;
+const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ReflectApply = Reflect.apply;
+const _SymbolIterator = Symbol.iterator;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringLastIndexOf = String.prototype.lastIndexOf;
 const _StringSlice = String.prototype.slice;
 const _StringStartsWith = String.prototype.startsWith;
 const _SetHas = Set.prototype.has;
 const _URL = typeof URL === "function" ? URL : undefined;
+const _URLHrefGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "href")?.get : undefined;
+const _URLProtocolGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "protocol")?.get : undefined;
+const _URLOriginGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "origin")?.get : undefined;
+const _URLUsernameGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "username")?.get : undefined;
+const _URLPasswordGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "password")?.get : undefined;
+const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : null;
+const _Blob = typeof Blob === "function" ? Blob : null;
+const _createObjectURL =
+  typeof URL !== "undefined" && typeof URL.createObjectURL === "function" ? URL.createObjectURL.bind(URL) : null;
+const _revokeObjectURL =
+  typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function" ? URL.revokeObjectURL.bind(URL) : null;
+const _ResponseOkGet =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "ok")?.get : undefined;
+const _ResponseStatusGet =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "status")?.get : undefined;
+const _ResponseHeadersGet =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "headers")?.get : undefined;
+const _ResponseBodyGet =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "body")?.get : undefined;
+const _ResponseArrayBuffer =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "arrayBuffer")?.value : undefined;
+const _HeadersGet =
+  typeof Headers !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Headers.prototype, "get")?.value : undefined;
+const _ReadableStreamGetReader =
+  typeof ReadableStream !== "undefined" ? _ObjectGetOwnPropertyDescriptor(ReadableStream.prototype, "getReader")?.value : undefined;
+const _ReaderRead =
+  typeof ReadableStreamDefaultReader !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(ReadableStreamDefaultReader.prototype, "read")?.value
+    : undefined;
+const _ReaderCancel =
+  typeof ReadableStreamDefaultReader !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(ReadableStreamDefaultReader.prototype, "cancel")?.value
+    : undefined;
+const _ReaderReleaseLock =
+  typeof ReadableStreamDefaultReader !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(ReadableStreamDefaultReader.prototype, "releaseLock")?.value
+    : undefined;
+const _abByteLengthGet =
+  typeof ArrayBuffer !== "undefined" ? _ObjectGetOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get : undefined;
+const _u8ByteLengthGet =
+  typeof Uint8Array !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(_ObjectGetPrototypeOf(Uint8Array.prototype), "byteLength")?.get
+    : undefined;
+const _jsBlobOpts = _ObjectDefineProperty(_ObjectCreate(null), "type", {
+  value: "text/javascript",
+  enumerable: true,
+  configurable: false,
+  writable: false,
+}) as BlobPropertyBag;
+const _workletFetchOpts = _ObjectDefineProperty(_ObjectCreate(null), "redirect", {
+  value: "error",
+  enumerable: true,
+  configurable: false,
+  writable: false,
+}) as RequestInit;
+
+function safeBlobSequence(items: Record<number, BlobPart>, count: number): BlobPart[] {
+  const seq = _ObjectCreate(null) as Record<PropertyKey, unknown>;
+  seq[_SymbolIterator] = function () {
+    let idx = 0;
+    const iter = _ObjectCreate(null) as { next: () => { value: BlobPart | undefined; done: boolean } };
+    iter.next = () => {
+      if (idx < count) {
+        const res = _ObjectCreate(null) as { value: BlobPart; done: boolean };
+        res.value = items[idx++];
+        res.done = false;
+        return res;
+      }
+      const end = _ObjectCreate(null) as { value: undefined; done: boolean };
+      end.value = undefined;
+      end.done = true;
+      return end;
+    };
+    return iter;
+  };
+  return seq as unknown as BlobPart[];
+}
+
+const MAX_WORKLET_MODULE_BYTES = 2 * 1024 * 1024;
+const MAX_WORKLET_MODULES = 256;
+const MAX_CONCURRENT_WORKLET_LOADS = 16;
+
+/**
+ * Prelude imported as the first static ES module dependency of every Worklet
+ * (AudioWorkletGlobalScope) so untrusted worklet code — including hoisted
+ * static `import` graphs — cannot regain WebAssembly or SharedArrayBuffer.
+ */
+export const WORKLET_LOCKDOWN_PRELUDE =
+  '(()=>{const d=Object.defineProperty;for(const k of ["WebAssembly","SharedArrayBuffer"]){try{d(globalThis,k,{value:undefined,writable:false,configurable:false,enumerable:false});}catch{}}})();';
 
 export const BLOCKED_SANDBOX_TAGS: ReadonlySet<string> = new Set([
   "iframe",
@@ -52,6 +147,40 @@ const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "showOpenFilePicker",
   "showSaveFilePicker",
   "showDirectoryPicker",
+  // WebCodecs & native media allocators that bypass Web Audio / 2D / WebGL budgets
+  "AudioData",
+  "VideoFrame",
+  "ImageDecoder",
+  "AudioDecoder",
+  "VideoDecoder",
+  "AudioEncoder",
+  "VideoEncoder",
+  "EncodedAudioChunk",
+  "EncodedVideoChunk",
+  "MediaRecorder",
+  "MediaSource",
+  "ManagedMediaSource",
+  // Persistent origin storage & cross-context/UI surfaces unnecessary in untrusted sandboxes
+  "indexedDB",
+  "caches",
+  "localStorage",
+  "sessionStorage",
+  "BroadcastChannel",
+  "Notification",
+  "PaymentRequest",
+];
+
+const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
+  "gpu",
+  "storage",
+  "locks",
+  "clipboard",
+  "mediaDevices",
+  "bluetooth",
+  "usb",
+  "hid",
+  "serial",
+  "credentials",
 ];
 
 export function isBlockedSandboxTag(name: string): boolean {
@@ -196,23 +325,226 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     }
   }
 
-  // Disable synchronous popup creation (e.g. window.open("about:blank") returning an unpatched child realm).
-  const lockNullOpen = (target: object | undefined) => {
+  if (typeof Navigator !== "undefined") {
+    for (let i = 0; i < BLOCKED_NAVIGATOR_GETTERS.length; i++) {
+      const prop = BLOCKED_NAVIGATOR_GETTERS[i];
+      const navDesc = _ObjectGetOwnPropertyDescriptor(Navigator.prototype, prop);
+      if (navDesc && navDesc.configurable !== false) {
+        _ObjectDefineProperty(Navigator.prototype, prop, {
+          configurable: false,
+          enumerable: navDesc.enumerable ?? true,
+          get() {
+            return undefined;
+          },
+        });
+      }
+    }
+    const beaconDesc = _ObjectGetOwnPropertyDescriptor(Navigator.prototype, "sendBeacon");
+    if (beaconDesc && typeof beaconDesc.value === "function" && beaconDesc.configurable !== false) {
+      _ObjectDefineProperty(Navigator.prototype, "sendBeacon", {
+        configurable: false,
+        writable: false,
+        enumerable: beaconDesc.enumerable ?? true,
+        value() {
+          return false;
+        },
+      });
+    }
+    const midiDesc = _ObjectGetOwnPropertyDescriptor(Navigator.prototype, "requestMIDIAccess");
+    if (midiDesc && typeof midiDesc.value === "function" && midiDesc.configurable !== false) {
+      _ObjectDefineProperty(Navigator.prototype, "requestMIDIAccess", {
+        configurable: false,
+        writable: false,
+        enumerable: midiDesc.enumerable ?? true,
+        value() {
+          throw new _Error(`Web MIDI is disabled in ${label}.`);
+        },
+      });
+    }
+  }
+
+  // Disable synchronous popups (`window.open`) and blocking OS modal/print dialogs (`alert`/`confirm`/`prompt`/`print`).
+  const lockWindowFn = (target: object | undefined, prop: string, returnValue: unknown) => {
     if (!target) return;
-    const desc = _ObjectGetOwnPropertyDescriptor(target, "open");
+    const desc = _ObjectGetOwnPropertyDescriptor(target, prop);
     if (!desc || desc.configurable === false) return;
-    _ObjectDefineProperty(target, "open", {
+    _ObjectDefineProperty(target, prop, {
       configurable: false,
       writable: false,
       enumerable: desc.enumerable ?? true,
       value() {
-        return null;
+        return returnValue;
       },
     });
   };
-  lockNullOpen(globalThis);
-  if (typeof Window !== "undefined") {
-    lockNullOpen(Window.prototype);
+  const winTargets: Array<object | undefined> = [globalThis, typeof Window !== "undefined" ? Window.prototype : undefined];
+  for (let i = 0; i < winTargets.length; i++) {
+    const t = winTargets[i];
+    lockWindowFn(t, "open", null);
+    lockWindowFn(t, "alert", undefined);
+    lockWindowFn(t, "confirm", false);
+    lockWindowFn(t, "prompt", null);
+    lockWindowFn(t, "print", undefined);
+  }
+
+  // Disable Document.prototype.cookie so untrusted scripts cannot persist cookies on loopback origins.
+  if (typeof Document !== "undefined") {
+    const cookieDesc = _ObjectGetOwnPropertyDescriptor(Document.prototype, "cookie");
+    if (cookieDesc && cookieDesc.configurable !== false) {
+      _ObjectDefineProperty(Document.prototype, "cookie", {
+        configurable: false,
+        enumerable: cookieDesc.enumerable ?? true,
+        get() {
+          return "";
+        },
+        set() {
+          throw new _Error(`Cookies are disabled in ${label}.`);
+        },
+      });
+    }
+  }
+
+  // Harden Worklet.prototype.addModule (inherited by AudioWorklet.prototype) so every worklet
+  // module imports our lockdown prelude FIRST (defeating static ES module import hoisting and
+  // blocking WebAssembly escapes inside AudioWorkletGlobalScope), enforces scheme/origin, size,
+  // concurrency, and module-count bounds, and fails closed without falling back to raw addModule.
+  const workletProto = typeof (globalThis as { Worklet?: { prototype?: object } }).Worklet === "function"
+    ? (globalThis as unknown as { Worklet: { prototype: object } }).Worklet.prototype
+    : undefined;
+  const audioWorkletProto = typeof AudioWorklet !== "undefined" ? AudioWorklet.prototype : undefined;
+  const primaryWorkletProto = workletProto ?? audioWorkletProto;
+  if (primaryWorkletProto) {
+    const addDesc =
+      _ObjectGetOwnPropertyDescriptor(primaryWorkletProto, "addModule") ??
+      (audioWorkletProto ? _ObjectGetOwnPropertyDescriptor(audioWorkletProto, "addModule") : undefined);
+    if (addDesc && typeof addDesc.value === "function" && addDesc.configurable !== false) {
+      const origAdd = addDesc.value as (url: string, options?: WorkletOptions) => Promise<void>;
+      const pageHref = typeof location !== "undefined" && typeof location.href === "string" ? location.href : "";
+      const pageOrigin = typeof location !== "undefined" && typeof location.origin === "string" ? location.origin : "";
+      let loadedWorklets = 0;
+      let activeWorkletLoads = 0;
+
+      const guardedAddModule = async function (this: unknown, url: unknown, options?: WorkletOptions): Promise<void> {
+        const urlStr = _String(url);
+        if (!_URL || !_fetch || !_Blob || !_createObjectURL || !_revokeObjectURL) {
+          throw new _Error(`Worklet loading is unavailable in ${label}.`);
+        }
+        let parsed: URL;
+        try {
+          parsed = pageHref ? new _URL(urlStr, pageHref) : new _URL(urlStr);
+        } catch {
+          throw new _Error(`Invalid worklet module URL in ${label}.`);
+        }
+        const proto = _URLProtocolGet ? _String(_ReflectApply(_URLProtocolGet, parsed, [])) : parsed.protocol;
+        const username = _URLUsernameGet ? _String(_ReflectApply(_URLUsernameGet, parsed, [])) : parsed.username;
+        const password = _URLPasswordGet ? _String(_ReflectApply(_URLPasswordGet, parsed, [])) : parsed.password;
+        const origin = _URLOriginGet ? _String(_ReflectApply(_URLOriginGet, parsed, [])) : parsed.origin;
+        const href = _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, parsed, [])) : parsed.href;
+        const allowedScheme =
+          proto === "blob:" ||
+          proto === "data:" ||
+          ((proto === "http:" || proto === "https:") &&
+            !username &&
+            !password &&
+            pageOrigin !== "" &&
+            pageOrigin !== "null" &&
+            origin === pageOrigin);
+        if (!allowedScheme) {
+          throw new _Error(`Worklet module origin/scheme is blocked in ${label}.`);
+        }
+        if (loadedWorklets >= MAX_WORKLET_MODULES) {
+          throw new _Error(`Worklet module limit (${MAX_WORKLET_MODULES}) exceeded in ${label}.`);
+        }
+        if (activeWorkletLoads >= MAX_CONCURRENT_WORKLET_LOADS) {
+          throw new _Error(`Too many concurrent worklet loads in ${label}.`);
+        }
+        loadedWorklets++;
+        activeWorkletLoads++;
+        let preludeUrl: string | null = null;
+        let patchedUrl: string | null = null;
+        try {
+          const res = await _fetch(href, _workletFetchOpts);
+          const ok = _ResponseOkGet ? Boolean(_ReflectApply(_ResponseOkGet, res, [])) : res.ok;
+          const status = _ResponseStatusGet ? _Number(_ReflectApply(_ResponseStatusGet, res, [])) : res.status;
+          if (!ok) throw new _Error(`Worklet fetch failed (HTTP ${status}) in ${label}.`);
+          const hdrs = _ResponseHeadersGet ? (_ReflectApply(_ResponseHeadersGet, res, []) as Headers) : res.headers;
+          const clRaw = hdrs && _HeadersGet ? _ReflectApply(_HeadersGet, hdrs, ["content-length"]) : null;
+          const declaredLen = clRaw != null ? _Number(clRaw) : NaN;
+          if (_isFinite(declaredLen) && declaredLen > MAX_WORKLET_MODULE_BYTES) {
+            throw new _Error(`Worklet module exceeds maximum size (${MAX_WORKLET_MODULE_BYTES} bytes) in ${label}.`);
+          }
+          const body = _ResponseBodyGet ? (_ReflectApply(_ResponseBodyGet, res, []) as ReadableStream<Uint8Array> | null) : res.body;
+          const chunks = _ObjectCreate(null) as Record<number, BlobPart>;
+          let chunkCount = 0;
+          let totalBytes = 0;
+          if (body && _ReadableStreamGetReader && _ReaderRead) {
+            const reader = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
+            try {
+              for (;;) {
+                const step = (await _ReflectApply(_ReaderRead, reader, [])) as { done: boolean; value?: Uint8Array };
+                if (step.done) break;
+                const val = step.value;
+                const len =
+                  val && _u8ByteLengthGet ? _Number(_ReflectApply(_u8ByteLengthGet, val, [])) : (val?.byteLength ?? 0);
+                totalBytes += len;
+                if (totalBytes > MAX_WORKLET_MODULE_BYTES) {
+                  try {
+                    if (_ReaderCancel) await _ReflectApply(_ReaderCancel, reader, []);
+                  } catch {
+                    /* ignore */
+                  }
+                  throw new _Error(`Worklet module exceeds maximum size (${MAX_WORKLET_MODULE_BYTES} bytes) in ${label}.`);
+                }
+                if (val) chunks[chunkCount++] = val as unknown as BlobPart;
+              }
+            } finally {
+              try {
+                if (_ReaderReleaseLock) _ReflectApply(_ReaderReleaseLock, reader, []);
+              } catch {
+                /* ignore */
+              }
+            }
+          } else if (_ResponseArrayBuffer) {
+            const ab = (await _ReflectApply(_ResponseArrayBuffer, res, [])) as ArrayBuffer;
+            const len = _abByteLengthGet ? _Number(_ReflectApply(_abByteLengthGet, ab, [])) : ab.byteLength;
+            if (len > MAX_WORKLET_MODULE_BYTES) {
+              throw new _Error(`Worklet module exceeds maximum size (${MAX_WORKLET_MODULE_BYTES} bytes) in ${label}.`);
+            }
+            chunks[chunkCount++] = ab;
+          }
+          const preludeParts = _ObjectCreate(null) as Record<number, BlobPart>;
+          preludeParts[0] = WORKLET_LOCKDOWN_PRELUDE;
+          const preludeBlob = new _Blob(safeBlobSequence(preludeParts, 1), _jsBlobOpts);
+          preludeUrl = _createObjectURL(preludeBlob);
+          const wrappedParts = _ObjectCreate(null) as Record<number, BlobPart>;
+          wrappedParts[0] = `import ${_JSONStringify(preludeUrl)};\n`;
+          for (let i = 0; i < chunkCount; i++) wrappedParts[i + 1] = chunks[i];
+          const wrappedBlob = new _Blob(safeBlobSequence(wrappedParts, chunkCount + 1), _jsBlobOpts);
+          patchedUrl = _createObjectURL(wrappedBlob);
+          return await (options === undefined
+            ? _ReflectApply(origAdd, this, [patchedUrl])
+            : _ReflectApply(origAdd, this, [patchedUrl, options]));
+        } finally {
+          activeWorkletLoads--;
+          if (patchedUrl) _revokeObjectURL(patchedUrl);
+          if (preludeUrl) _revokeObjectURL(preludeUrl);
+        }
+      };
+
+      const lockAdd = (target: object | undefined) => {
+        if (!target) return;
+        const d = _ObjectGetOwnPropertyDescriptor(target, "addModule");
+        if (d && d.configurable === false) return;
+        _ObjectDefineProperty(target, "addModule", {
+          configurable: false,
+          writable: false,
+          enumerable: d?.enumerable ?? true,
+          value: guardedAddModule,
+        });
+      };
+      lockAdd(workletProto);
+      lockAdd(audioWorkletProto);
+    }
   }
 
   const origNodeTypeGet =

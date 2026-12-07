@@ -8,12 +8,22 @@
 export const MAX_UNTRUSTED_AUDIO_SAMPLES = 32_000_000;
 // Keep aligned with MAX_ASSET_BYTES in cli/samples.ts: fetched audio assets up to this limit must be decodable.
 export const MAX_DECODE_INPUT_BYTES = 50 * 1024 * 1024;
+export const MAX_DELAY_SECONDS = 20;
+export const DELAY_MIN_ACCOUNTED_CHANNELS = 8;
+export const CONVOLVER_IR_SAMPLE_MULTIPLIER = 4;
+export const MAX_PERIODIC_WAVE_LENGTH = 65_536;
+export const MAX_WAVESHAPER_CURVE_LENGTH = 262_144;
+export const MAX_LIVE_AUDIO_CONTEXTS = 8;
 
 // Capture primordials at module load before any untrusted Strudel code can tamper with globals or prototypes.
 const _Number = Number;
+const _String = String;
+const _Boolean = Boolean;
 const _RangeError = RangeError;
 const _TypeError = TypeError;
 const _isFinite = Number.isFinite;
+const _ArrayIsArray = Array.isArray;
+const _ArrayBufferIsView = ArrayBuffer.isView;
 const _MathMax = Math.max;
 const _MathMin = Math.min;
 const _MathCeil = Math.ceil;
@@ -22,12 +32,17 @@ const _MathPow = Math.pow;
 const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _Proxy = Proxy;
 const _ReflectApply = Reflect.apply;
 const _ReflectConstruct = Reflect.construct;
 const _Uint8Array = Uint8Array;
+const _Float32Array = typeof Float32Array === "function" ? Float32Array : undefined;
+const _SymbolIterator = Symbol.iterator;
 const _ArrayBufferProto = ArrayBuffer.prototype;
 const _abByteLengthGet = _ObjectGetOwnPropertyDescriptor(_ArrayBufferProto, "byteLength")?.get;
+const _typedArrayProto = typeof Uint8Array !== "undefined" ? (_ObjectGetPrototypeOf(Uint8Array.prototype) as object | null) : null;
+const _typedArrayLenGet = _typedArrayProto ? _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "length")?.get : undefined;
 const _PromiseReject = Promise.reject.bind(Promise);
 const _PromiseResolve = Promise.resolve.bind(Promise);
 const _PromiseThen = Promise.prototype.then;
@@ -41,6 +56,7 @@ const _MapSizeGet = _ObjectGetOwnPropertyDescriptor(Map.prototype, "size")?.get;
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
 const _WeakMapSet = WeakMap.prototype.set;
+const _WeakMapDelete = WeakMap.prototype.delete;
 const _FinalizationRegistry = typeof FinalizationRegistry === "function" ? FinalizationRegistry : null;
 const _frRegister = _FinalizationRegistry ? _FinalizationRegistry.prototype.register : null;
 const _frUnregister = _FinalizationRegistry ? _FinalizationRegistry.prototype.unregister : null;
@@ -55,6 +71,10 @@ export interface AudioSampleBudget {
   liveSamples(): number;
   reserve(samples: number, label: string): () => void;
   commit(target: object, samples: number, rollback: () => void, unregisterToken?: object): void;
+  commitObject(target: object, samples: number, rollback: () => void): void;
+  prepareObjectUpdate(target: object, newSamples: number, label: string): { commit: () => void; rollback: () => void };
+  releaseObject(target: object): void;
+  objectSamples(target: object): number;
   unregister(token: object): void;
   transfer(fromToken: object, toTarget: object, samples: number): void;
 }
@@ -69,7 +89,7 @@ export function computeAudioSampleCount(channels: number, length: number): numbe
 /**
  * Create a cumulative live Web Audio sample budget backed by `FinalizationRegistry`.
  * Reservations happen BEFORE native allocation, roll back on native throw, and release
- * automatically when the owning AudioBuffer / OfflineAudioContext is garbage-collected.
+ * automatically when the owning AudioBuffer / OfflineAudioContext / AudioNode is garbage-collected.
  */
 export function createAudioSampleBudget(opts: {
   maxSamples?: number;
@@ -77,6 +97,9 @@ export function createAudioSampleBudget(opts: {
 } = {}): AudioSampleBudget {
   const maxSamples = opts.maxSamples ?? MAX_UNTRUSTED_AUDIO_SAMPLES;
   let live = 0;
+  type ObjRecord = { samples: number; token: object };
+  const mutableRecords = new _WeakMap<object, ObjRecord>();
+
   const onFinalize = (samples: number) => {
     live = _MathMax(0, live - samples);
   };
@@ -105,6 +128,28 @@ export function createAudioSampleBudget(opts: {
     if (nativeRegistry && _frUnregister) {
       _ReflectApply(_frUnregister, nativeRegistry, [token]);
     }
+  };
+
+  const setMutableRecord = (target: object, newSamples: number): boolean => {
+    const existing = _ReflectApply(_WeakMapGet, mutableRecords, [target]) as ObjRecord | undefined;
+    if (existing) {
+      unregisterToken(existing.token);
+    }
+    if (newSamples <= 0) {
+      if (existing) _ReflectApply(_WeakMapDelete, mutableRecords, [target]);
+      return true;
+    }
+    const token = _ObjectCreate(null) as object;
+    try {
+      if (registerObj(target, newSamples, token)) {
+        _ReflectApply(_WeakMapSet, mutableRecords, [target, { samples: newSamples, token }]);
+        return true;
+      }
+    } catch {
+      /* ignore registration error */
+    }
+    if (existing) _ReflectApply(_WeakMapDelete, mutableRecords, [target]);
+    return false;
   };
 
   return {
@@ -139,6 +184,62 @@ export function createAudioSampleBudget(opts: {
       } catch {
         rollback();
       }
+    },
+    commitObject(target: object, samples: number, rollback: () => void): void {
+      if (samples <= 0) {
+        rollback();
+        return;
+      }
+      if (!setMutableRecord(target, samples)) {
+        rollback();
+      }
+    },
+    prepareObjectUpdate(target: object, newSamples: number, label: string): { commit: () => void; rollback: () => void } {
+      if (!_isFinite(newSamples) || newSamples < 0) {
+        throw new _RangeError(`${label} exceeds maximum audio sample budget (${maxSamples} samples).`);
+      }
+      const existing = _ReflectApply(_WeakMapGet, mutableRecords, [target]) as ObjRecord | undefined;
+      const prevSamples = existing ? existing.samples : 0;
+      const delta = newSamples - prevSamples;
+      if (delta > 0 && (newSamples > maxSamples || live + delta > maxSamples)) {
+        throw new _RangeError(`${label} exceeds maximum audio sample budget (${maxSamples} samples).`);
+      }
+      let reservedDelta = 0;
+      if (delta > 0) {
+        live += delta;
+        reservedDelta = delta;
+      }
+      let settled = false;
+      return {
+        commit() {
+          if (settled) return;
+          settled = true;
+          if (delta < 0) {
+            live = _MathMax(0, live + delta);
+          }
+          if (!setMutableRecord(target, newSamples) && newSamples > 0) {
+            live = _MathMax(0, live - newSamples);
+          }
+        },
+        rollback() {
+          if (settled) return;
+          settled = true;
+          if (reservedDelta > 0) {
+            live = _MathMax(0, live - reservedDelta);
+          }
+        },
+      };
+    },
+    releaseObject(target: object): void {
+      const existing = _ReflectApply(_WeakMapGet, mutableRecords, [target]) as ObjRecord | undefined;
+      if (!existing) return;
+      unregisterToken(existing.token);
+      live = _MathMax(0, live - existing.samples);
+      _ReflectApply(_WeakMapDelete, mutableRecords, [target]);
+    },
+    objectSamples(target: object): number {
+      const existing = _ReflectApply(_WeakMapGet, mutableRecords, [target]) as ObjRecord | undefined;
+      return existing ? existing.samples : 0;
     },
     unregister(token: object): void {
       unregisterToken(token);
@@ -974,23 +1075,38 @@ function b0(bytes: Uint8Array): Uint8Array {
 export interface InstallAudioGuardOptions {
   maxSamples?: number;
   maxDecodeBytes?: number;
+  maxDelaySeconds?: number;
+  maxPeriodicWaveLength?: number;
+  maxWaveShaperCurveLength?: number;
+  maxLiveAudioContexts?: number;
   /** Resolve null via success callback when decodeAudioData fails with no error callback (matches @strudel/soundfonts). */
   soundfontNullOnError?: boolean;
   /** Pass pre-captured native OfflineAudioContext when caller needs to retain an internal bypass reference. */
   OfflineAudioContextCtor?: typeof OfflineAudioContext;
+  /** Optional host hook invoked after a validated ConvolverNode.buffer assignment succeeds. */
+  onConvolverBufferSet?: (node: ConvolverNode, value: AudioBuffer | null) => void;
 }
 
 /**
- * Install non-configurable cumulative live Web Audio sample guards across:
- * - `BaseAudioContext.prototype.createBuffer`
- * - `BaseAudioContext.prototype.decodeAudioData` (pre-decode container sample bound + live budget)
+ * Install non-configurable cumulative live Web Audio sample & resource guards across:
+ * - `BaseAudioContext.prototype.createBuffer`, `decodeAudioData`, `createDelay`, `createPeriodicWave`, `createFeedbackDelay`, `adjustLength`
  * - `globalThis.AudioBuffer` & `AudioBuffer.prototype.constructor`
  * - `globalThis.OfflineAudioContext`, `OfflineAudioContext.prototype.constructor`, & `startRendering`
+ * - `globalThis.AudioContext` / `webkitAudioContext` & `AudioContext.prototype.close`
+ * - `globalThis.DelayNode`, `AudioNode.prototype.channelCount` (tracked DelayNodes)
+ * - `globalThis.ConvolverNode` & `ConvolverNode.prototype.buffer`
+ * - `globalThis.WaveShaperNode` & `WaveShaperNode.prototype.curve`
+ * - `globalThis.PeriodicWave`
  */
 export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}): AudioSampleBudget {
   const maxSamples = opts.maxSamples ?? MAX_UNTRUSTED_AUDIO_SAMPLES;
   const maxDecodeBytes = opts.maxDecodeBytes ?? MAX_DECODE_INPUT_BYTES;
-  const soundfontNullOnError = Boolean(opts.soundfontNullOnError);
+  const maxDelaySeconds = opts.maxDelaySeconds ?? MAX_DELAY_SECONDS;
+  const maxPeriodicWaveLength = opts.maxPeriodicWaveLength ?? MAX_PERIODIC_WAVE_LENGTH;
+  const maxWaveShaperCurveLength = opts.maxWaveShaperCurveLength ?? MAX_WAVESHAPER_CURVE_LENGTH;
+  const maxLiveAudioContexts = opts.maxLiveAudioContexts ?? MAX_LIVE_AUDIO_CONTEXTS;
+  const onConvolverBufferSet = opts.onConvolverBufferSet;
+  const soundfontNullOnError = _Boolean(opts.soundfontNullOnError);
   const budget = createAudioSampleBudget({ maxSamples });
 
   const audioCtxSampleRateGet =
@@ -1278,6 +1394,624 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       configurable: false,
       enumerable: false,
     });
+  }
+
+  // --- Shared helpers for Web Audio node & context guards ---
+
+  const readContextSampleRate = (ctx: unknown): number => {
+    if (audioCtxSampleRateGet && ctx && typeof ctx === "object") {
+      try {
+        const sr = _Number(_ReflectApply(audioCtxSampleRateGet, ctx, []));
+        if (_isFinite(sr) && sr > 0) return sr;
+      } catch {
+        /* ignore invalid receiver */
+      }
+    }
+    return 48000;
+  };
+
+  const readAudioBufferSamples = (buf: unknown): number => {
+    if (!buf || typeof buf !== "object" || !audioBufChannelsGet || !audioBufLengthGet) return 0;
+    try {
+      const ch = _Number(_ReflectApply(audioBufChannelsGet, buf, []));
+      const len = _Number(_ReflectApply(audioBufLengthGet, buf, []));
+      return computeAudioSampleCount(ch, len);
+    } catch {
+      return 0;
+    }
+  };
+
+  const readTypedArrayLength = (value: unknown): number | null => {
+    if (!value || typeof value !== "object" || !_ArrayBufferIsView(value) || !_typedArrayLenGet) return null;
+    try {
+      const len = _Number(_ReflectApply(_typedArrayLenGet, value, []));
+      return _isFinite(len) && len >= 0 ? len : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const sanitizeAudioNodeOptions = (rec: Record<string, unknown>, clean: Record<string, unknown>): number | undefined => {
+    let chCount: number | undefined;
+    if (rec.channelCount !== undefined) {
+      chCount = _Number(rec.channelCount);
+      clean.channelCount = chCount;
+    }
+    if (rec.channelCountMode !== undefined) clean.channelCountMode = _String(rec.channelCountMode);
+    if (rec.channelInterpretation !== undefined) clean.channelInterpretation = _String(rec.channelInterpretation);
+    return chCount;
+  };
+
+  const computeDelaySamples = (maxDelayTime: number, sampleRate: number, channelCount?: number): number => {
+    if (!_isFinite(maxDelayTime) || maxDelayTime <= 0) return 0;
+    const ch =
+      channelCount !== undefined && _isFinite(channelCount) && channelCount > 0
+        ? _MathMin(32, _MathMax(DELAY_MIN_ACCOUNTED_CHANNELS, _MathFloor(channelCount)))
+        : DELAY_MIN_ACCOUNTED_CHANNELS;
+    return _MathCeil(maxDelayTime * sampleRate) * ch;
+  };
+
+  const sanitizePeriodicWaveSequence = (value: unknown, label: string): unknown => {
+    if (value === undefined || !_Float32Array) return value;
+    const taLen = readTypedArrayLength(value);
+    if (taLen !== null) {
+      if (taLen > maxPeriodicWaveLength) {
+        throw new _RangeError(`${label} length (${taLen}) exceeds maximum ${maxPeriodicWaveLength}.`);
+      }
+      const copy = new _Float32Array(taLen);
+      const src = value as ArrayLike<number>;
+      for (let i = 0; i < taLen; i++) copy[i] = _Number(src[i]);
+      return copy;
+    }
+    if (_ArrayIsArray(value)) {
+      if (value.length > maxPeriodicWaveLength) {
+        throw new _RangeError(`${label} length (${value.length}) exceeds maximum ${maxPeriodicWaveLength}.`);
+      }
+      const copy = new _Float32Array(value.length);
+      for (let i = 0; i < value.length; i++) copy[i] = _Number(value[i]);
+      return copy;
+    }
+    if (value && typeof value === "object") {
+      const iterFn = (value as Record<PropertyKey, unknown>)[_SymbolIterator];
+      if (typeof iterFn === "function") {
+        const iter = _ReflectApply(iterFn as () => Iterator<unknown>, value, []);
+        const buf = new _Float32Array(maxPeriodicWaveLength);
+        let count = 0;
+        while (true) {
+          const step = iter.next();
+          if (step.done) break;
+          if (count >= maxPeriodicWaveLength) {
+            try {
+              iter.return?.();
+            } catch {
+              /* ignore */
+            }
+            throw new _RangeError(`${label} length exceeds maximum ${maxPeriodicWaveLength}.`);
+          }
+          buf[count++] = _Number(step.value);
+        }
+        const out = new _Float32Array(count);
+        for (let i = 0; i < count; i++) out[i] = buf[i];
+        return out;
+      }
+    }
+    return value;
+  };
+
+  // --- DelayNode, createDelay, createFeedbackDelay, adjustLength, and AudioNode.channelCount ---
+
+  const delayMeta = new _WeakMap<object, { maxDelayTime: number; sampleRate: number }>();
+
+  if (typeof AudioNode !== "undefined") {
+    const ccDesc = _ObjectGetOwnPropertyDescriptor(AudioNode.prototype, "channelCount");
+    if (ccDesc?.get && ccDesc.set && ccDesc.configurable !== false) {
+      const origGet = ccDesc.get;
+      const origSet = ccDesc.set;
+      _ObjectDefineProperty(AudioNode.prototype, "channelCount", {
+        configurable: false,
+        enumerable: ccDesc.enumerable ?? true,
+        get(this: AudioNode) {
+          return _ReflectApply(origGet, this, []);
+        },
+        set(this: AudioNode, value: unknown) {
+          const meta = _ReflectApply(_WeakMapGet, delayMeta, [this]) as
+            | { maxDelayTime: number; sampleRate: number }
+            | undefined;
+          if (!meta) {
+            _ReflectApply(origSet, this, [value]);
+            return;
+          }
+          const cc = _Number(value);
+          const nextSamples = computeDelaySamples(meta.maxDelayTime, meta.sampleRate, cc);
+          const update = budget.prepareObjectUpdate(this, nextSamples, "DelayNode");
+          try {
+            _ReflectApply(origSet, this, [cc]);
+            update.commit();
+          } catch (err) {
+            update.rollback();
+            throw err;
+          }
+        },
+      });
+    }
+  }
+
+  if (typeof BaseAudioContext !== "undefined") {
+    const proto = BaseAudioContext.prototype as BaseAudioContext & {
+      createFeedbackDelay?: (...args: unknown[]) => DelayNode;
+      adjustLength?: (...args: unknown[]) => AudioBuffer;
+    };
+    const cdDesc = _ObjectGetOwnPropertyDescriptor(proto, "createDelay");
+    if (cdDesc && typeof cdDesc.value === "function" && cdDesc.configurable !== false) {
+      const origCreateDelay = cdDesc.value as (maxDelayTime?: number) => DelayNode;
+      _ObjectDefineProperty(proto, "createDelay", {
+        configurable: false,
+        writable: false,
+        enumerable: cdDesc.enumerable ?? true,
+        value(this: BaseAudioContext, maxDelayTime?: unknown) {
+          const hasArg = arguments.length >= 1 && maxDelayTime !== undefined;
+          const mdt = hasArg ? _Number(maxDelayTime) : 1;
+          if (!_isFinite(mdt) || mdt > maxDelaySeconds) {
+            throw new _RangeError(`DelayNode maxDelayTime (${mdt}s) exceeds maximum ${maxDelaySeconds}s.`);
+          }
+          const sr = readContextSampleRate(this);
+          const samples = computeDelaySamples(mdt, sr);
+          const rollback = budget.reserve(samples, "createDelay");
+          try {
+            const node = _ReflectApply(origCreateDelay, this, hasArg ? [mdt] : []) as DelayNode;
+            budget.commitObject(node, samples, rollback);
+            _ReflectApply(_WeakMapSet, delayMeta, [node, { maxDelayTime: mdt, sampleRate: sr }]);
+            return node;
+          } catch (err) {
+            rollback();
+            throw err;
+          }
+        },
+      });
+    }
+
+    const cfdDesc = _ObjectGetOwnPropertyDescriptor(proto, "createFeedbackDelay");
+    if (cfdDesc && typeof cfdDesc.value === "function" && cfdDesc.configurable !== false) {
+      const origCreateFeedbackDelay = cfdDesc.value as (...args: unknown[]) => DelayNode;
+      _ObjectDefineProperty(proto, "createFeedbackDelay", {
+        configurable: false,
+        writable: false,
+        enumerable: cfdDesc.enumerable ?? true,
+        value(this: BaseAudioContext) {
+          const sr = readContextSampleRate(this);
+          const samples = computeDelaySamples(1, sr);
+          const rollback = budget.reserve(samples, "createFeedbackDelay");
+          try {
+            const node = _ReflectApply(origCreateFeedbackDelay, this, arguments) as DelayNode;
+            if (node && typeof node === "object") {
+              budget.commitObject(node, samples, rollback);
+              _ReflectApply(_WeakMapSet, delayMeta, [node, { maxDelayTime: 1, sampleRate: sr }]);
+            } else {
+              rollback();
+            }
+            return node;
+          } catch (err) {
+            rollback();
+            throw err;
+          }
+        },
+      });
+    }
+
+    const adjDesc = _ObjectGetOwnPropertyDescriptor(proto, "adjustLength");
+    if (adjDesc && typeof adjDesc.value === "function" && adjDesc.configurable !== false) {
+      const origAdjustLength = adjDesc.value as (...args: unknown[]) => AudioBuffer;
+      _ObjectDefineProperty(proto, "adjustLength", {
+        configurable: false,
+        writable: false,
+        enumerable: adjDesc.enumerable ?? true,
+        value(this: BaseAudioContext, duration: unknown, buffer: unknown, speed?: unknown, offsetAmount?: unknown) {
+          const d = _Number(duration);
+          const clampedDuration = _isFinite(d) ? _MathMax(0, _MathMin(maxDelaySeconds, d)) : 0;
+          const fwd =
+            arguments.length >= 4
+              ? [clampedDuration, buffer, speed, offsetAmount]
+              : arguments.length === 3
+                ? [clampedDuration, buffer, speed]
+                : [clampedDuration, buffer];
+          return _ReflectApply(origAdjustLength, this, fwd);
+        },
+      });
+    }
+
+    const cpwDesc = _ObjectGetOwnPropertyDescriptor(proto, "createPeriodicWave");
+    if (cpwDesc && typeof cpwDesc.value === "function" && cpwDesc.configurable !== false) {
+      const origCreatePeriodicWave = cpwDesc.value as (...args: unknown[]) => PeriodicWave;
+      _ObjectDefineProperty(proto, "createPeriodicWave", {
+        configurable: false,
+        writable: false,
+        enumerable: cpwDesc.enumerable ?? true,
+        value(this: BaseAudioContext, real: unknown, imag: unknown, constraints?: unknown) {
+          if (arguments.length < 2) return _ReflectApply(origCreatePeriodicWave, this, arguments);
+          const cleanReal = sanitizePeriodicWaveSequence(real, "PeriodicWave real");
+          const cleanImag = sanitizePeriodicWaveSequence(imag, "PeriodicWave imag");
+          if (arguments.length >= 3 && constraints != null && typeof constraints === "object") {
+            const cleanConstraints = _ObjectCreate(null) as Record<string, unknown>;
+            const rec = constraints as Record<string, unknown>;
+            if (rec.disableNormalization !== undefined) cleanConstraints.disableNormalization = _Boolean(rec.disableNormalization);
+            return _ReflectApply(origCreatePeriodicWave, this, [cleanReal, cleanImag, cleanConstraints]);
+          }
+          return _ReflectApply(origCreatePeriodicWave, this, [cleanReal, cleanImag]);
+        },
+      });
+    }
+  }
+
+  const NativeDelayNode = typeof DelayNode !== "undefined" ? DelayNode : undefined;
+  if (NativeDelayNode) {
+    const CappedDelayNode: typeof DelayNode = new _Proxy(NativeDelayNode, {
+      construct(target, argArray, newTarget): DelayNode {
+        const nt = newTarget === CappedDelayNode ? target : newTarget;
+        if (argArray.length < 1) return _ReflectConstruct(target, argArray, nt) as DelayNode;
+        const ctx = argArray[0];
+        const sr = readContextSampleRate(ctx);
+        let mdt = 1;
+        let chCount: number | undefined;
+        let fwd: unknown[];
+        const rawOpts = argArray[1];
+        if (argArray.length >= 2 && rawOpts != null && typeof rawOpts === "object") {
+          const rec = rawOpts as Record<string, unknown>;
+          const clean = _ObjectCreate(null) as Record<string, unknown>;
+          if (rec.maxDelayTime !== undefined) {
+            mdt = _Number(rec.maxDelayTime);
+            if (!_isFinite(mdt) || mdt > maxDelaySeconds) {
+              throw new _RangeError(`DelayNode maxDelayTime (${mdt}s) exceeds maximum ${maxDelaySeconds}s.`);
+            }
+            clean.maxDelayTime = mdt;
+          }
+          if (rec.delayTime !== undefined) clean.delayTime = _Number(rec.delayTime);
+          chCount = sanitizeAudioNodeOptions(rec, clean);
+          fwd = [ctx, clean];
+        } else {
+          fwd = argArray.length >= 2 ? [ctx, rawOpts] : [ctx];
+        }
+        const samples = computeDelaySamples(mdt, sr, chCount);
+        const rollback = budget.reserve(samples, "DelayNode");
+        try {
+          const node = _ReflectConstruct(target, fwd, nt) as DelayNode;
+          budget.commitObject(node, samples, rollback);
+          _ReflectApply(_WeakMapSet, delayMeta, [node, { maxDelayTime: mdt, sampleRate: sr }]);
+          return node;
+        } catch (err) {
+          rollback();
+          throw err;
+        }
+      },
+    });
+    const ctorDesc = _ObjectGetOwnPropertyDescriptor(NativeDelayNode.prototype, "constructor");
+    if (!ctorDesc || ctorDesc.configurable !== false) {
+      _ObjectDefineProperty(NativeDelayNode.prototype, "constructor", {
+        value: CappedDelayNode,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+    const gDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "DelayNode");
+    if (!gDesc || gDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "DelayNode", {
+        value: CappedDelayNode,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+  }
+
+  // --- ConvolverNode & ConvolverNode.prototype.buffer (FFT partition multiplier accounting) ---
+
+  const NativeConvolverNode = typeof ConvolverNode !== "undefined" ? ConvolverNode : undefined;
+  if (NativeConvolverNode) {
+    const bufDesc = _ObjectGetOwnPropertyDescriptor(NativeConvolverNode.prototype, "buffer");
+    if (bufDesc?.get && bufDesc.set && bufDesc.configurable !== false) {
+      const origGet = bufDesc.get;
+      const origSet = bufDesc.set;
+      _ObjectDefineProperty(NativeConvolverNode.prototype, "buffer", {
+        configurable: false,
+        enumerable: bufDesc.enumerable ?? true,
+        get(this: ConvolverNode) {
+          return _ReflectApply(origGet, this, []);
+        },
+        set(this: ConvolverNode, value: AudioBuffer | null) {
+          const samples = value ? readAudioBufferSamples(value) * CONVOLVER_IR_SAMPLE_MULTIPLIER : 0;
+          const update = budget.prepareObjectUpdate(this, samples, "ConvolverNode");
+          try {
+            _ReflectApply(origSet, this, [value]);
+            update.commit();
+            onConvolverBufferSet?.(this, value);
+          } catch (err) {
+            update.rollback();
+            throw err;
+          }
+        },
+      });
+    }
+
+    const CappedConvolverNode: typeof ConvolverNode = new _Proxy(NativeConvolverNode, {
+      construct(target, argArray, newTarget): ConvolverNode {
+        const nt = newTarget === CappedConvolverNode ? target : newTarget;
+        if (argArray.length < 2 || argArray[1] == null || typeof argArray[1] !== "object") {
+          return _ReflectConstruct(target, argArray, nt) as ConvolverNode;
+        }
+        const ctx = argArray[0];
+        const rec = argArray[1] as Record<string, unknown>;
+        const clean = _ObjectCreate(null) as Record<string, unknown>;
+        let buf: unknown = undefined;
+        if (rec.buffer !== undefined) {
+          buf = rec.buffer;
+          clean.buffer = buf;
+        }
+        if (rec.disableNormalization !== undefined) clean.disableNormalization = _Boolean(rec.disableNormalization);
+        sanitizeAudioNodeOptions(rec, clean);
+        const samples = buf ? readAudioBufferSamples(buf) * CONVOLVER_IR_SAMPLE_MULTIPLIER : 0;
+        const rollback = budget.reserve(samples, "ConvolverNode");
+        try {
+          const node = _ReflectConstruct(target, [ctx, clean], nt) as ConvolverNode;
+          budget.commitObject(node, samples, rollback);
+          if (buf != null) onConvolverBufferSet?.(node, buf as AudioBuffer);
+          return node;
+        } catch (err) {
+          rollback();
+          throw err;
+        }
+      },
+    });
+    const ctorDesc = _ObjectGetOwnPropertyDescriptor(NativeConvolverNode.prototype, "constructor");
+    if (!ctorDesc || ctorDesc.configurable !== false) {
+      _ObjectDefineProperty(NativeConvolverNode.prototype, "constructor", {
+        value: CappedConvolverNode,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+    const gDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "ConvolverNode");
+    if (!gDesc || gDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "ConvolverNode", {
+        value: CappedConvolverNode,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+  }
+
+  // --- WaveShaperNode & WaveShaperNode.prototype.curve ---
+
+  const NativeWaveShaperNode = typeof WaveShaperNode !== "undefined" ? WaveShaperNode : undefined;
+  if (NativeWaveShaperNode) {
+    const checkCurveSamples = (value: unknown): number => {
+      if (value == null) return 0;
+      const len = readTypedArrayLength(value);
+      if (len === null) return 0;
+      if (len > maxWaveShaperCurveLength) {
+        throw new _RangeError(`WaveShaperNode curve length (${len}) exceeds maximum ${maxWaveShaperCurveLength}.`);
+      }
+      return len;
+    };
+
+    const curveDesc = _ObjectGetOwnPropertyDescriptor(NativeWaveShaperNode.prototype, "curve");
+    if (curveDesc?.get && curveDesc.set && curveDesc.configurable !== false) {
+      const origGet = curveDesc.get;
+      const origSet = curveDesc.set;
+      _ObjectDefineProperty(NativeWaveShaperNode.prototype, "curve", {
+        configurable: false,
+        enumerable: curveDesc.enumerable ?? true,
+        get(this: WaveShaperNode) {
+          return _ReflectApply(origGet, this, []);
+        },
+        set(this: WaveShaperNode, value: Float32Array | null) {
+          const samples = checkCurveSamples(value);
+          const update = budget.prepareObjectUpdate(this, samples, "WaveShaperNode");
+          try {
+            _ReflectApply(origSet, this, [value]);
+            update.commit();
+          } catch (err) {
+            update.rollback();
+            throw err;
+          }
+        },
+      });
+    }
+
+    const CappedWaveShaperNode: typeof WaveShaperNode = new _Proxy(NativeWaveShaperNode, {
+      construct(target, argArray, newTarget): WaveShaperNode {
+        const nt = newTarget === CappedWaveShaperNode ? target : newTarget;
+        if (argArray.length < 2 || argArray[1] == null || typeof argArray[1] !== "object") {
+          return _ReflectConstruct(target, argArray, nt) as WaveShaperNode;
+        }
+        const ctx = argArray[0];
+        const rec = argArray[1] as Record<string, unknown>;
+        const clean = _ObjectCreate(null) as Record<string, unknown>;
+        let curveVal: unknown = undefined;
+        if (rec.curve !== undefined) {
+          curveVal = rec.curve;
+          clean.curve = curveVal;
+        }
+        if (rec.oversample !== undefined) clean.oversample = _String(rec.oversample);
+        sanitizeAudioNodeOptions(rec, clean);
+        const samples = checkCurveSamples(curveVal);
+        const rollback = budget.reserve(samples, "WaveShaperNode");
+        try {
+          const node = _ReflectConstruct(target, [ctx, clean], nt) as WaveShaperNode;
+          budget.commitObject(node, samples, rollback);
+          return node;
+        } catch (err) {
+          rollback();
+          throw err;
+        }
+      },
+    });
+    const ctorDesc = _ObjectGetOwnPropertyDescriptor(NativeWaveShaperNode.prototype, "constructor");
+    if (!ctorDesc || ctorDesc.configurable !== false) {
+      _ObjectDefineProperty(NativeWaveShaperNode.prototype, "constructor", {
+        value: CappedWaveShaperNode,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+    const gDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "WaveShaperNode");
+    if (!gDesc || gDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "WaveShaperNode", {
+        value: CappedWaveShaperNode,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+  }
+
+  // --- PeriodicWave constructor ---
+
+  const NativePeriodicWave = typeof PeriodicWave !== "undefined" ? PeriodicWave : undefined;
+  if (NativePeriodicWave) {
+    const CappedPeriodicWave: typeof PeriodicWave = new _Proxy(NativePeriodicWave, {
+      construct(target, argArray, newTarget): PeriodicWave {
+        const nt = newTarget === CappedPeriodicWave ? target : newTarget;
+        if (argArray.length >= 2 && argArray[1] != null && typeof argArray[1] === "object") {
+          const rec = argArray[1] as Record<string, unknown>;
+          const clean = _ObjectCreate(null) as Record<string, unknown>;
+          if (rec.real !== undefined) clean.real = sanitizePeriodicWaveSequence(rec.real, "PeriodicWave real");
+          if (rec.imag !== undefined) clean.imag = sanitizePeriodicWaveSequence(rec.imag, "PeriodicWave imag");
+          if (rec.disableNormalization !== undefined) clean.disableNormalization = _Boolean(rec.disableNormalization);
+          return _ReflectConstruct(target, [argArray[0], clean], nt) as PeriodicWave;
+        }
+        return _ReflectConstruct(target, argArray, nt) as PeriodicWave;
+      },
+    });
+    const ctorDesc = _ObjectGetOwnPropertyDescriptor(NativePeriodicWave.prototype, "constructor");
+    if (!ctorDesc || ctorDesc.configurable !== false) {
+      _ObjectDefineProperty(NativePeriodicWave.prototype, "constructor", {
+        value: CappedPeriodicWave,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+    const gDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "PeriodicWave");
+    if (!gDesc || gDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "PeriodicWave", {
+        value: CappedPeriodicWave,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+  }
+
+  // --- Live AudioContext / webkitAudioContext count cap (prevent OS audio thread exhaustion) ---
+
+  const NativeAudioContext = typeof AudioContext !== "undefined" ? AudioContext : undefined;
+  if (NativeAudioContext) {
+    let liveContexts = 0;
+    const ctxRecords = new _WeakMap<object, { token: object; closed: boolean }>();
+    const ctxRegistry = _FinalizationRegistry
+      ? new _FinalizationRegistry<number>(() => {
+          liveContexts = _MathMax(0, liveContexts - 1);
+        })
+      : null;
+
+    const releaseContext = (ctx: object) => {
+      const rec = _ReflectApply(_WeakMapGet, ctxRecords, [ctx]) as { token: object; closed: boolean } | undefined;
+      if (!rec || rec.closed) return;
+      rec.closed = true;
+      if (ctxRegistry && _frUnregister) {
+        try {
+          _ReflectApply(_frUnregister, ctxRegistry, [rec.token]);
+        } catch {
+          /* ignore */
+        }
+      }
+      liveContexts = _MathMax(0, liveContexts - 1);
+    };
+
+    const closeDesc = _ObjectGetOwnPropertyDescriptor(NativeAudioContext.prototype, "close");
+    if (closeDesc && typeof closeDesc.value === "function" && closeDesc.configurable !== false) {
+      const origClose = closeDesc.value as (this: AudioContext) => Promise<void>;
+      _ObjectDefineProperty(NativeAudioContext.prototype, "close", {
+        configurable: false,
+        writable: false,
+        enumerable: closeDesc.enumerable ?? true,
+        value(this: AudioContext) {
+          const p = _ReflectApply(origClose, this, []) as Promise<void>;
+          const rec = _ReflectApply(_WeakMapGet, ctxRecords, [this]) as { token: object; closed: boolean } | undefined;
+          if (!rec) return p;
+          return _ReflectApply(_PromiseThen, p, [
+            () => {
+              releaseContext(this);
+            },
+          ]) as Promise<void>;
+        },
+      });
+    }
+
+    const CappedAudioContext: typeof AudioContext = new _Proxy(NativeAudioContext, {
+      construct(target, argArray, newTarget): AudioContext {
+        const nt = newTarget === CappedAudioContext ? target : newTarget;
+        if (liveContexts >= maxLiveAudioContexts) {
+          throw new _RangeError(`Active AudioContext limit exceeded (maximum ${maxLiveAudioContexts} open contexts).`);
+        }
+        let fwd: unknown[] = [];
+        if (argArray.length >= 1 && argArray[0] != null && typeof argArray[0] === "object") {
+          const rec = argArray[0] as Record<string, unknown>;
+          const clean = _ObjectCreate(null) as Record<string, unknown>;
+          if (rec.latencyHint !== undefined) {
+            clean.latencyHint = typeof rec.latencyHint === "string" ? rec.latencyHint : _Number(rec.latencyHint);
+          }
+          if (rec.sampleRate !== undefined) clean.sampleRate = _Number(rec.sampleRate);
+          fwd = [clean];
+        } else if (argArray.length >= 1) {
+          fwd = [argArray[0]];
+        }
+        liveContexts++;
+        try {
+          const ctx = _ReflectConstruct(target, fwd, nt) as AudioContext;
+          const token = _ObjectCreate(null) as object;
+          if (ctxRegistry && _frRegister) {
+            _ReflectApply(_frRegister, ctxRegistry, [ctx, 1, token]);
+          }
+          _ReflectApply(_WeakMapSet, ctxRecords, [ctx, { token, closed: false }]);
+          return ctx;
+        } catch (err) {
+          liveContexts = _MathMax(0, liveContexts - 1);
+          throw err;
+        }
+      },
+    });
+
+    const ctorDesc = _ObjectGetOwnPropertyDescriptor(NativeAudioContext.prototype, "constructor");
+    if (!ctorDesc || ctorDesc.configurable !== false) {
+      _ObjectDefineProperty(NativeAudioContext.prototype, "constructor", {
+        value: CappedAudioContext,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+    const gDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "AudioContext");
+    if (!gDesc || gDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "AudioContext", {
+        value: CappedAudioContext,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+    const webkitDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "webkitAudioContext");
+    if (webkitDesc && webkitDesc.configurable !== false && webkitDesc.value === NativeAudioContext) {
+      _ObjectDefineProperty(globalThis, "webkitAudioContext", {
+        value: CappedAudioContext,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
   }
 
   return budget;

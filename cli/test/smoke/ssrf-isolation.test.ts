@@ -513,8 +513,75 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
           let glBufBlocked = false;
           try { gl.bufferData(gl.ARRAY_BUFFER, 64 * 1024 * 1024, gl.STATIC_DRAW); } catch { glBufBlocked = true; }
           if (!glBufBlocked) throw new Error("WEBGL_BUF_NOT_BLOCKED");
+          let glBufStrBlocked = false;
+          try { gl.bufferData(gl.ARRAY_BUFFER, "67108864", gl.STATIC_DRAW); } catch { glBufStrBlocked = true; }
+          if (!glBufStrBlocked) throw new Error("WEBGL_BUF_STR_NOT_BLOCKED");
+          let glBufObjBlocked = false;
+          try { gl.bufferData(gl.ARRAY_BUFFER, { valueOf() { return 67108864; } }, gl.STATIC_DRAW); } catch { glBufObjBlocked = true; }
+          if (!glBufObjBlocked) throw new Error("WEBGL_BUF_OBJ_NOT_BLOCKED");
+          // Wrapped GLenum target (2^32 + ARRAY_BUFFER) must still be tracked under cumulative 768 MiB WebGL budget.
+          const wrappedBufs = [];
+          let wrappedCumBlocked = false;
+          try {
+            for (let i = 0; i < 28; i++) {
+              const wb = gl.createBuffer();
+              gl.bindBuffer(gl.ARRAY_BUFFER, wb);
+              gl.bufferData(0x100000000 + gl.ARRAY_BUFFER, 32 * 1024 * 1024, gl.STATIC_DRAW);
+              wrappedBufs.push(wb);
+            }
+          } catch { wrappedCumBlocked = true; }
+          for (const wb of wrappedBufs) gl.deleteBuffer(wb);
+          if (!wrappedCumBlocked) throw new Error("WEBGL_WRAPPED_ENUM_BUDGET_BYPASSED");
+          // Stateful valueOf TOCTOU & signed-32-bit GLsizei negative wraparound must be blocked across texImage2D & renderbufferStorage.
+          const tex2 = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, tex2);
+          const mkToctou = (a, b) => { let n = 0; return { valueOf() { return ++n === 1 ? a : b; } }; };
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, mkToctou(16, 8192), mkToctou(16, 8192), 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          let glTexWrapBlocked = false;
+          try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, -4294959104, -4294959104, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); } catch { glTexWrapBlocked = true; }
+          if (!glTexWrapBlocked) throw new Error("WEBGL_TEX_INT32_WRAP_NOT_BLOCKED");
+          gl.deleteTexture(tex2);
+          const rb2 = gl.createRenderbuffer();
+          gl.bindRenderbuffer(gl.RENDERBUFFER, rb2);
+          const rbWObj = mkToctou(16, 8192);
+          const rbHObj = mkToctou(16, 8192);
+          gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA4, rbWObj, rbHObj);
+          if (gl.getRenderbufferParameter(gl.RENDERBUFFER, gl.RENDERBUFFER_WIDTH) !== 16) throw new Error("WEBGL_RB_TOCTOU_BYPASSED");
+          let glRbWrapBlocked = false;
+          try { gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA4, -4294959104, -4294959104); } catch { glRbWrapBlocked = true; }
+          if (!glRbWrapBlocked) throw new Error("WEBGL_RB_INT32_WRAP_NOT_BLOCKED");
+          gl.deleteRenderbuffer(rb2);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
           gl.bufferData(gl.ARRAY_BUFFER, 1024, gl.STATIC_DRAW);
           gl.deleteBuffer(buf);
+        }
+        // ImageData 3-arg height must only coerce once (no valueOf TOCTOU).
+        let idToctouBlocked = false;
+        try {
+          let calls = 0;
+          const shObj = { valueOf() { return ++calls === 1 ? 1 : 8192; } };
+          const bad = new ImageData(new Uint8ClampedArray(4 * 8192), 1, shObj);
+          if (bad.height > 4096) throw new Error("IMAGEDATA_HEIGHT_TOCTOU");
+        } catch (e) {
+          if (String(e).includes("IMAGEDATA_HEIGHT_TOCTOU")) throw e;
+          idToctouBlocked = true;
+        }
+        if (!idToctouBlocked) throw new Error("IMAGEDATA_TOCTOU_NOT_REJECTED");
+        // HTMLCanvasElement.prototype.transferControlToOffscreen transfers budget accounting to the OffscreenCanvas.
+        const tcCanvas = document.createElement("canvas");
+        tcCanvas.width = 256;
+        tcCanvas.height = 256;
+        const tcOff = tcCanvas.transferControlToOffscreen();
+        if (tcOff.width !== 256 || tcOff.height !== 256) throw new Error("HYDRA_TCTO_DIMS_MISMATCH");
+        // HTMLCanvasElement.prototype.captureStream & newly blocked browser APIs must be disabled in Hydra.
+        let csBlocked = false;
+        try { probe.captureStream(); } catch { csBlocked = true; }
+        if (!csBlocked) throw new Error("HYDRA_CAPTURESTREAM_NOT_BLOCKED");
+        for (const k of ["WebSocketStream","WebTransport","EventSource","cookieStore","webkitRequestFileSystem","webkitResolveLocalFileSystemURL","FileSystemWritableFileStream","navigation","speechSynthesis","SpeechSynthesisUtterance","MediaStream","MediaStreamTrack","RTCDataChannel","EyeDropper","Serial","USB","HID","Bluetooth","BarcodeDetector"]) {
+          if (typeof globalThis[k] !== "undefined") throw new Error("HYDRA_PASS16_GLOBAL_PRESENT:" + k);
+        }
+        for (const p of ["wakeLock","geolocation","vibrate","share","canShare","getBattery","keyboard","presentation","managed","xr"]) {
+          if (navigator[p] !== undefined) throw new Error("HYDRA_PASS16_NAV_PRESENT:" + p);
         }
         osc(10).out();
       `,
@@ -740,10 +807,10 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       1,
       `
       if (typeof RTCPeerConnection !== 'undefined' || typeof Worker !== 'undefined' || typeof DOMParser !== 'undefined' || typeof XSLTProcessor !== 'undefined' || typeof WebAssembly !== 'undefined' || typeof initStrudel !== 'undefined') throw new Error('GLOBALS_NOT_DISABLED');
-      for (const k of ['AudioData','VideoFrame','ImageDecoder','AudioDecoder','VideoDecoder','AudioEncoder','VideoEncoder','EncodedAudioChunk','EncodedVideoChunk','MediaRecorder','MediaSource','ManagedMediaSource','indexedDB','caches','localStorage','sessionStorage','BroadcastChannel','Notification','PaymentRequest']) {
+      for (const k of ['AudioData','VideoFrame','ImageDecoder','AudioDecoder','VideoDecoder','AudioEncoder','VideoEncoder','EncodedAudioChunk','EncodedVideoChunk','MediaRecorder','MediaSource','ManagedMediaSource','indexedDB','caches','localStorage','sessionStorage','BroadcastChannel','Notification','PaymentRequest','WebSocketStream','WebTransport','EventSource','cookieStore','webkitRequestFileSystem','webkitResolveLocalFileSystemURL','FileSystemWritableFileStream','navigation','speechSynthesis','SpeechSynthesisUtterance','MediaStream','MediaStreamTrack','RTCDataChannel','EyeDropper','Serial','USB','HID','Bluetooth','BarcodeDetector']) {
         if (typeof globalThis[k] !== 'undefined') throw new Error('STRUDEL_BLOCKED_GLOBAL_PRESENT:' + k);
       }
-      for (const p of ['gpu','storage','locks','clipboard','mediaDevices','bluetooth','usb','hid','serial','credentials']) {
+      for (const p of ['gpu','storage','locks','clipboard','mediaDevices','bluetooth','usb','hid','serial','credentials','wakeLock','geolocation','vibrate','share','canShare','getBattery','keyboard','presentation','managed','xr']) {
         if (navigator[p] !== undefined) throw new Error('STRUDEL_NAV_PROP_PRESENT:' + p);
       }
       if (navigator.sendBeacon('https://example.com', 'x') !== false) throw new Error('STRUDEL_SENDBEACON_NOT_FALSE');
@@ -841,8 +908,24 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       let abBlocked = false;
       try { new AudioBuffer({ numberOfChannels: 16, length: 16 * 1024 * 1024, sampleRate: 44100 }); } catch { abBlocked = true; }
       if (!abBlocked) throw new Error('AUDIOBUFFER_NOT_BLOCKED');
+      const liveAc = getAudioContext();
+      let delayBigBlocked = false;
+      try { liveAc.createDelay(179.99); } catch { delayBigBlocked = true; }
+      if (!delayBigBlocked) throw new Error('CREATEDELAY_179_NOT_BLOCKED');
+      let delayNodeBigBlocked = false;
+      try { new DelayNode(liveAc, { maxDelayTime: 179.99, channelCount: 32, channelCountMode: 'explicit' }); } catch { delayNodeBigBlocked = true; }
+      if (!delayNodeBigBlocked) throw new Error('DELAYNODE_179_NOT_BLOCKED');
+      let pwBigBlocked = false;
+      try { liveAc.createPeriodicWave(new Float32Array(262144), new Float32Array(262144)); } catch { pwBigBlocked = true; }
+      if (!pwBigBlocked) throw new Error('PERIODICWAVE_GIANT_NOT_BLOCKED');
+      const ws = liveAc.createWaveShaper();
+      let wsBigBlocked = false;
+      try { ws.curve = new Float32Array(500000); } catch { wsBigBlocked = true; }
+      if (!wsBigBlocked) throw new Error('WAVESHAPER_GIANT_NOT_BLOCKED');
+      ws.curve = new Float32Array(4096);
+      ws.curve = null;
       // Overlapping look-ahead re-queries of the same cycle-0 onset must not falsely hush.
-      const base = stack(s("sbd*4").crush(4), s("white*4").room(0.2));
+      const base = stack(s("sbd*4").crush(4), s("white*4").room(0.2).delay(0.25));
       base
       `,
     );
@@ -862,10 +945,11 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       } catch {
         failedNativeThrew = true;
       }
-      // Retain two individually permitted 15M-sample buffers (30M live); a third 5M allocation must throw.
+      // Retain two individually permitted 14M-sample buffers (28M live on top of r1's active reverb/delay);
+      // a third 5M allocation must throw.
       const retained: AudioBuffer[] = [
-        ac.createBuffer(1, 15_000_000, 44100),
-        new AudioBuffer({ numberOfChannels: 1, length: 15_000_000, sampleRate: 44100 }),
+        ac.createBuffer(1, 14_000_000, 44100),
+        new AudioBuffer({ numberOfChannels: 1, length: 14_000_000, sampleRate: 44100 }),
       ];
       (globalThis as Record<string, unknown>).__testRetainedAudio = retained;
       let cumulativeBlocked = false;
@@ -1210,6 +1294,94 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       `WorkletOptions.credentials: "omit" must omit cookies on worklet fetches, saw: ${JSON.stringify(workletCookieHeaders)}`,
     );
 
+    // 1d. Live AudioContext spawning, DelayNode single-coercion/channelCount escalation, PeriodicWave iterable cap,
+    // adjustLength clamp, and ConvolverNode IR reuse multiplier must all be bounded and release cleanly.
+    const ctxCapCheck = await strudelFrame!.evaluate(async () => {
+      const opened: AudioContext[] = [];
+      let blocked = false;
+      try {
+        for (let i = 0; i < 12; i++) opened.push(new AudioContext());
+      } catch {
+        blocked = true;
+      }
+      const createdBeforeCap = opened.length;
+      for (const c of opened) await c.close();
+      const reopened = new AudioContext();
+      // Single-coercion TOCTOU on createDelay maxDelayTime must see 1s (not 179.99s).
+      let toctouCalls = 0;
+      const toctouDelay = reopened.createDelay({ valueOf() { return ++toctouCalls === 1 ? 1 : 179.99; } } as unknown as number);
+      const delayToctouSafe = toctouCalls === 1 && toctouDelay.delayTime.maxValue <= 2;
+      // Oversized iterable PeriodicWave must be rejected while small waves succeed.
+      let pwIterBlocked = false;
+      try {
+        const hugeIter = {
+          *[Symbol.iterator]() {
+            for (let i = 0; i < 70000; i++) yield 0;
+          },
+        };
+        new PeriodicWave(reopened, { real: hugeIter as unknown as number[], imag: hugeIter as unknown as number[] });
+      } catch {
+        pwIterBlocked = true;
+      }
+      const okPw = Boolean(reopened.createPeriodicWave(new Float32Array(64), new Float32Array(64)));
+      // Superdough BaseAudioContext.prototype.adjustLength must clamp extreme durations so it never hangs.
+      let adjustFast = true;
+      const adj = (reopened as unknown as { adjustLength?: (d: number, b: AudioBuffer) => AudioBuffer }).adjustLength;
+      if (typeof adj === "function") {
+        const tinyIr = reopened.createBuffer(1, 64, 48000);
+        const t0 = performance.now();
+        adj.call(reopened, 1e9, tinyIr);
+        adjustFast = performance.now() - t0 < 2000;
+      }
+      // ConvolverNode FFT partition reuse bomb must hit cumulative 32M budget instead of crashing Chromium, and release on buffer = null.
+      const reuseIr = reopened.createBuffer(2, 1_000_000, reopened.sampleRate);
+      const convs: ConvolverNode[] = [];
+      let convReuseBlocked = false;
+      try {
+        for (let i = 0; i < 10; i++) convs.push(new ConvolverNode(reopened, { buffer: reuseIr }));
+      } catch {
+        convReuseBlocked = true;
+      }
+      const convsCreated = convs.length;
+      for (const cv of convs) cv.buffer = null;
+      const afterClearConv = new ConvolverNode(reopened, { buffer: reuseIr });
+      afterClearConv.buffer = null;
+      // Escalating channelCount on a 20s DelayNode beyond remaining 32M budget must be rejected.
+      const bigDelay = reopened.createDelay(20);
+      const keepDelayBuf = reopened.createBuffer(1, 10_000_000, 48000);
+      let chEscBlocked = false;
+      try {
+        bigDelay.channelCount = 32;
+      } catch {
+        chEscBlocked = true;
+      }
+      await reopened.close();
+      return {
+        blocked,
+        createdBeforeCap,
+        reopenedOk: true,
+        delayToctouSafe,
+        pwIterBlocked,
+        okPw,
+        adjustFast,
+        convReuseBlocked,
+        convsCreated,
+        chEscBlocked,
+        keepLen: keepDelayBuf.length,
+      };
+    });
+    assert.equal(ctxCapCheck.blocked, true, "simultaneous open AudioContexts must be capped");
+    assert.ok(ctxCapCheck.createdBeforeCap > 0 && ctxCapCheck.createdBeforeCap <= 8, `unexpected open AudioContext cap: ${ctxCapCheck.createdBeforeCap}`);
+    assert.equal(ctxCapCheck.reopenedOk, true, "closing AudioContexts must release slots for reuse");
+    assert.equal(ctxCapCheck.delayToctouSafe, true, "createDelay must coerce maxDelayTime only once");
+    assert.equal(ctxCapCheck.pwIterBlocked, true, "oversized iterable PeriodicWave must be blocked");
+    assert.equal(ctxCapCheck.okPw, true, "valid PeriodicWave must succeed");
+    assert.equal(ctxCapCheck.adjustFast, true, "adjustLength must clamp extreme durations");
+    assert.equal(ctxCapCheck.convReuseBlocked, true, "ConvolverNode IR reuse bomb must hit cumulative 32M budget");
+    assert.ok(ctxCapCheck.convsCreated > 0 && ctxCapCheck.convsCreated < 10, `unexpected ConvolverNode count: ${ctxCapCheck.convsCreated}`);
+    assert.equal(ctxCapCheck.chEscBlocked, true, "DelayNode channelCount escalation beyond budget must be blocked");
+    assert.equal(ctxCapCheck.keepLen, 10_000_000);
+
     // 2. Post-cycle-1 explosion (silent on cycle 0, 12,000 events/cycle on cycle 1) must trip live guard and auto-hush.
     const r2 = await evalStrudel(
       2,
@@ -1275,12 +1447,14 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
           try { document.body.innerHTML = '<iframe></iframe>'; } catch { htmlBlocked = true; }
           if (!htmlBlocked) throw new Error('CLI_INNERHTML_NOT_BLOCKED');
           if (typeof DOMParser !== 'undefined' || typeof XSLTProcessor !== 'undefined' || typeof WebAssembly !== 'undefined') throw new Error('CLI_GLOBALS_PRESENT');
-          for (const k of ['AudioData','VideoFrame','ImageDecoder','AudioDecoder','VideoDecoder','AudioEncoder','VideoEncoder','EncodedAudioChunk','EncodedVideoChunk','MediaRecorder','MediaSource','ManagedMediaSource','indexedDB','caches','localStorage','sessionStorage','BroadcastChannel','Notification','PaymentRequest']) {
+          for (const k of ['AudioData','VideoFrame','ImageDecoder','AudioDecoder','VideoDecoder','AudioEncoder','VideoEncoder','EncodedAudioChunk','EncodedVideoChunk','MediaRecorder','MediaSource','ManagedMediaSource','indexedDB','caches','localStorage','sessionStorage','BroadcastChannel','Notification','PaymentRequest','WebSocketStream','WebTransport','EventSource','cookieStore','webkitRequestFileSystem','webkitResolveLocalFileSystemURL','FileSystemWritableFileStream','navigation','speechSynthesis','SpeechSynthesisUtterance','MediaStream','MediaStreamTrack','RTCDataChannel','EyeDropper','Serial','USB','HID','Bluetooth','BarcodeDetector']) {
             if (typeof globalThis[k] !== 'undefined') throw new Error('CLI_BLOCKED_GLOBAL_PRESENT:' + k);
           }
-          for (const p of ['gpu','storage','locks','clipboard','mediaDevices','bluetooth','usb','hid','serial','credentials']) {
+          for (const p of ['gpu','storage','locks','clipboard','mediaDevices','bluetooth','usb','hid','serial','credentials','wakeLock','geolocation','vibrate','share','canShare','getBattery','keyboard','presentation','managed','xr']) {
             if (navigator[p] !== undefined) throw new Error('CLI_NAV_PROP_PRESENT:' + p);
           }
+          if (Object.getOwnPropertyDescriptor(AudioScheduledSourceNode.prototype, 'onended')?.configurable !== false) throw new Error('CLI_ONENDED_CONFIGURABLE');
+          if (Object.getOwnPropertyDescriptor(AudioScheduledSourceNode.prototype, 'addEventListener')?.configurable !== false) throw new Error('CLI_AUDIO_ADDEL_CONFIGURABLE');
           if (navigator.sendBeacon('https://example.com', 'x') !== false) throw new Error('CLI_SENDBEACON_NOT_FALSE');
           let cliMidiBlocked = false;
           try { navigator.requestMIDIAccess(); } catch { cliMidiBlocked = true; }
@@ -1303,8 +1477,26 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
             let cbufBlocked = false;
             try { cgl.bufferData(cgl.ARRAY_BUFFER, 64 * 1024 * 1024, cgl.STATIC_DRAW); } catch { cbufBlocked = true; }
             if (!cbufBlocked) throw new Error('CLI_WEBGL_BUF_NOT_BLOCKED');
+            let cbufStrBlocked = false;
+            try { cgl.bufferData(cgl.ARRAY_BUFFER, '67108864', cgl.STATIC_DRAW); } catch { cbufStrBlocked = true; }
+            if (!cbufStrBlocked) throw new Error('CLI_WEBGL_BUF_STR_NOT_BLOCKED');
             cgl.deleteBuffer(cbuf);
           }
+          let cliCsBlocked = false;
+          try { cc.captureStream(); } catch { cliCsBlocked = true; }
+          if (!cliCsBlocked) throw new Error('CLI_CAPTURESTREAM_NOT_BLOCKED');
+          const ac = new OfflineAudioContext(1, 128, 44100);
+          let cliDelayBlocked = false;
+          try { ac.createDelay(179.99); } catch { cliDelayBlocked = true; }
+          if (!cliDelayBlocked) throw new Error('CLI_DELAY_179_NOT_BLOCKED');
+          let cliConvReuseBlocked = false;
+          const cliIr = ac.createBuffer(2, 500000, 44100);
+          const cliConvs = [];
+          try {
+            for (let i = 0; i < 10; i++) cliConvs.push(new ConvolverNode(ac, { buffer: cliIr }));
+          } catch { cliConvReuseBlocked = true; }
+          if (!cliConvReuseBlocked || cliConvs.length === 0) throw new Error('CLI_CONVOLVER_REUSE_NOT_BUDGETED');
+          for (const cv of cliConvs) cv.buffer = null;
           let oacBlocked = false;
           try { new OfflineAudioContext(16, 16 * 1024 * 1024, 44100); } catch { oacBlocked = true; }
           if (!oacBlocked) throw new Error('CLI_OAC_NOT_BLOCKED');
@@ -1315,14 +1507,13 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
           try { new AudioBuffer({ numberOfChannels: 16, length: 16 * 1024 * 1024, sampleRate: 44100 }); } catch { abBlocked = true; }
           if (!abBlocked) throw new Error('CLI_AB_NOT_BLOCKED');
           // Failed native allocation must roll back without charging budget.
-          const ac = new OfflineAudioContext(1, 128, 44100);
           try { ac.createBuffer(1, 20000000, 0); } catch {}
           // Retaining individually permitted buffers beyond cumulative 32M budget must be rejected.
           const keep = [ac.createBuffer(1, 15000000, 44100), new AudioBuffer({ numberOfChannels: 1, length: 15000000, sampleRate: 44100 })];
           let cumBlocked = false;
           try { ac.createBuffer(1, 5000000, 44100); } catch { cumBlocked = true; }
           if (!cumBlocked || keep.length !== 2) throw new Error('CLI_CUMULATIVE_NOT_BLOCKED');
-          s("sbd*2")
+          s("sbd*2").room(0.4).delay(0.25)
         `,
         cycles: 1,
         seed: 0,

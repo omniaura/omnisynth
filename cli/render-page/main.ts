@@ -59,6 +59,8 @@ const _isInteger = Number.isInteger;
 const _isFinite = Number.isFinite;
 const _ArrayIsArray = Array.isArray;
 const _arraySort = Array.prototype.sort;
+const _arrayPush = Array.prototype.push;
+const _arrayShift = Array.prototype.shift;
 const _ObjectHasOwn = Object.hasOwn;
 const _ObjectFreeze = Object.freeze;
 const _ObjectDefineProperty = Object.defineProperty;
@@ -67,6 +69,16 @@ const _ObjectKeys = Object.keys;
 const _ObjectEntries = Object.entries;
 const _ObjectValues = Object.values;
 const _ReflectApply = Reflect.apply;
+const _Set = Set;
+const _SetAdd = Set.prototype.add;
+const _SetDelete = Set.prototype.delete;
+const _SetClear = Set.prototype.clear;
+const _SetSizeGet = _ObjectGetOwnPropertyDescriptor(Set.prototype, "size")?.get;
+const _WeakMap = WeakMap;
+const _WeakMapGet = WeakMap.prototype.get;
+const _WeakMapSet = WeakMap.prototype.set;
+const _WeakMapHas = WeakMap.prototype.has;
+const _EventTargetAddEventListener = EventTarget.prototype.addEventListener;
 const _WeakRef = globalThis.WeakRef;
 const _OfflineAudioContext = globalThis.OfflineAudioContext;
 const _MathImul = Math.imul;
@@ -80,15 +92,19 @@ const _btoa = globalThis.btoa.bind(globalThis);
 const _fromCharCode = String.fromCharCode;
 const _reseed = window.__omnisynthReseed;
 let _chordFn: ((s: string) => { voicing(): StrudelPattern }) | undefined;
+const awaitingIR = new _Set<ConvolverNode>();
 // Lock realm/DOM escape surfaces, cap graphics/WebGL/WASM memory, and bound untrusted script
-// AudioBuffer/OfflineAudioContext/decodeAudioData allocations under a cumulative live 32M-sample budget
-// (preserving @strudel/soundfonts null-on-error callback behavior and captured `_OfflineAudioContext`
-// for renderVoices()/renderTone(), subject to MAX_PAGE_STEREO_FRAMES).
+// AudioBuffer/OfflineAudioContext/decodeAudioData/Delay/Convolver/WaveShaper/PeriodicWave/AudioContext
+// allocations under a cumulative live 32M-sample budget (preserving @strudel/soundfonts null-on-error
+// callback behavior, captured `_OfflineAudioContext` for renderVoices()/renderTone(), and `awaitingIR` tracking).
 installUntrustedFrameSandbox({ label: "the render host" });
 installGraphicsAllocationGuards();
 installAudioAllocationGuards({
   soundfontNullOnError: true,
   OfflineAudioContextCtor: _OfflineAudioContext,
+  onConvolverBufferSet(node, value) {
+    if (value) _ReflectApply(_SetDelete, awaitingIR, [node]);
+  },
 });
 
 const MAX_PAGE_RENDER_SECONDS = 3600;
@@ -650,33 +666,44 @@ const SUSPEND_EVERY_SECONDS = 0.1;
 const endedQueue: Array<() => void> = [];
 let deferEnded = false;
 (() => {
-  const proto = AudioScheduledSourceNode.prototype as AudioScheduledSourceNode & { __omnisynthEnded?: boolean };
-  const add = EventTarget.prototype.addEventListener;
+  const proto = AudioScheduledSourceNode.prototype;
   const defer = (run: () => void) => {
-    if (deferEnded) endedQueue.push(run);
+    if (deferEnded) _ReflectApply(_arrayPush, endedQueue, [run]);
     else run();
   };
-  proto.addEventListener = function (this: AudioScheduledSourceNode, type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions) {
-    if (type !== "ended" || !listener) return add.call(this, type, listener, options);
-    const wrapped = function (this: AudioScheduledSourceNode, event: Event) {
-      defer(() => (typeof listener === "function" ? listener.call(this, event) : listener.handleEvent(event)));
-    };
-    return add.call(this, type, wrapped, options);
-  } as typeof proto.addEventListener;
-  const handlers = new WeakMap<object, ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null>();
-  Object.defineProperty(proto, "onended", {
-    configurable: true,
+  _ObjectDefineProperty(proto, "addEventListener", {
+    configurable: false,
+    writable: false,
+    enumerable: true,
+    value(this: AudioScheduledSourceNode, type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions) {
+      if (type !== "ended" || !listener) return _ReflectApply(_EventTargetAddEventListener, this, [type, listener, options]);
+      const wrapped = function (this: AudioScheduledSourceNode, event: Event) {
+        defer(() => (typeof listener === "function" ? _ReflectApply(listener, this, [event]) : listener.handleEvent(event)));
+      };
+      return _ReflectApply(_EventTargetAddEventListener, this, [type, wrapped, options]);
+    },
+  });
+  const handlers = new _WeakMap<object, ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null>();
+  _ObjectDefineProperty(proto, "onended", {
+    configurable: false,
+    enumerable: true,
     get(this: AudioScheduledSourceNode) {
-      return handlers.get(this) ?? null;
+      return (_ReflectApply(_WeakMapGet, handlers, [this]) as ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null | undefined) ?? null;
     },
     set(this: AudioScheduledSourceNode, fn: ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null) {
-      if (!handlers.has(this)) {
-        add.call(this, "ended", (event: Event) => {
-          const handler = handlers.get(this);
-          if (handler) defer(() => handler.call(this, event));
-        });
+      if (!_ReflectApply(_WeakMapHas, handlers, [this])) {
+        _ReflectApply(_EventTargetAddEventListener, this, [
+          "ended",
+          (event: Event) => {
+            const handler = _ReflectApply(_WeakMapGet, handlers, [this]) as
+              | ((this: AudioScheduledSourceNode, ev: Event) => unknown)
+              | null
+              | undefined;
+            if (handler) defer(() => _ReflectApply(handler, this, [event]));
+          },
+        ]);
       }
-      handlers.set(this, fn);
+      _ReflectApply(_WeakMapSet, handlers, [this, fn]);
     },
   });
 })();
@@ -700,24 +727,12 @@ const clampReverbFade = (f: unknown): unknown => {
   return _isFinite(n) ? _MathMax(0, _MathMin(MAX_REVERB_FADE_SECONDS, n)) : 0.1;
 };
 
-const awaitingIR = new Set<ConvolverNode>();
 (() => {
   type ReverbNode = ConvolverNode & { duration?: unknown; fade?: unknown; generate(...g: unknown[]): void };
   type ReverbContext = BaseAudioContext & { createReverb?: (...args: unknown[]) => ReverbNode };
   const proto = BaseAudioContext.prototype as ReverbContext;
   const create = proto.createReverb;
-  const desc = _ObjectGetOwnPropertyDescriptor(ConvolverNode.prototype, "buffer");
-  if (!create || !desc?.set || !desc.get) return;
-  _ObjectDefineProperty(ConvolverNode.prototype, "buffer", {
-    configurable: false,
-    get(this: ConvolverNode) {
-      return _ReflectApply(desc.get!, this, []);
-    },
-    set(this: ConvolverNode, value: AudioBuffer | null) {
-      _ReflectApply(desc.set!, this, [value]);
-      if (value) awaitingIR.delete(this);
-    },
-  });
+  if (!create) return;
   _ObjectDefineProperty(proto, "createReverb", {
     configurable: false,
     writable: false,
@@ -730,7 +745,7 @@ const awaitingIR = new Set<ConvolverNode>();
       const convolver = _ReflectApply(create, this, args);
       if (rawDuration !== undefined) convolver.duration = args[0];
       if (rawFade !== undefined) convolver.fade = args[1];
-      if (!args[4] && !convolver.buffer) awaitingIR.add(convolver);
+      if (!args[4] && !convolver.buffer) _ReflectApply(_SetAdd, awaitingIR, [convolver]);
       const generate = convolver.generate;
       if (typeof generate === "function") {
         _ObjectDefineProperty(convolver, "generate", {
@@ -742,11 +757,11 @@ const awaitingIR = new Set<ConvolverNode>();
             const gFade = g[1];
             g[0] = clampReverbDuration(gDur);
             g[1] = clampReverbFade(gFade);
-            if (!g[4]) awaitingIR.add(convolver);
+            if (!g[4]) _ReflectApply(_SetAdd, awaitingIR, [convolver]);
             _ReflectApply(generate, convolver, g);
             if (gDur !== undefined) convolver.duration = g[0];
             if (gFade !== undefined) convolver.fade = g[1];
-            if (convolver.buffer && g[4]) awaitingIR.delete(convolver);
+            if (convolver.buffer && g[4]) _ReflectApply(_SetDelete, awaitingIR, [convolver]);
           },
         });
       }
@@ -756,16 +771,19 @@ const awaitingIR = new Set<ConvolverNode>();
 })();
 
 async function impulseResponsesReady(timeoutMs = 30000): Promise<void> {
+  const getSize = () => (_SetSizeGet ? (_ReflectApply(_SetSizeGet, awaitingIR, []) as number) : awaitingIR.size);
   const deadline = performance.now() + timeoutMs;
-  while (awaitingIR.size && performance.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 2));
-  if (awaitingIR.size) pushLog(`${awaitingIR.size} reverb impulse responses were not ready before rendering`);
-  awaitingIR.clear();
+  while (getSize() && performance.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 2));
+  const remaining = getSize();
+  if (remaining) pushLog(`${remaining} reverb impulse responses were not ready before rendering`);
+  _ReflectApply(_SetClear, awaitingIR, []);
 }
 
 function flushEnded(): void {
   while (endedQueue.length) {
     try {
-      endedQueue.shift()!();
+      const fn = _ReflectApply(_arrayShift, endedQueue, []) as (() => void) | undefined;
+      if (fn) fn();
     } catch (error) {
       pushLog(error instanceof Error ? error.message : String(error));
     }

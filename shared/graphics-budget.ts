@@ -31,6 +31,7 @@ const _MathMax = Math.max;
 const _MathMin = Math.min;
 const _MathFloor = Math.floor;
 const _MathCeil = Math.ceil;
+const _MathTrunc = Math.trunc;
 const _MathAbs = Math.abs;
 const _ArrayBufferIsView = ArrayBuffer.isView;
 const _ObjectCreate = Object.create;
@@ -353,6 +354,28 @@ export function estimateWebglMipChainBytes(
   return total;
 }
 
+function isNativeBufferSource(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  if (_ArrayBufferIsView(value)) return true;
+  if (_abByteLengthGet) {
+    try {
+      _ReflectApply(_abByteLengthGet, value, []);
+      return true;
+    } catch {
+      /* not an ArrayBuffer */
+    }
+  }
+  if (_sabByteLengthGet) {
+    try {
+      _ReflectApply(_sabByteLengthGet, value, []);
+      return true;
+    } catch {
+      /* not a SharedArrayBuffer */
+    }
+  }
+  return false;
+}
+
 function bufferSourceByteLength(value: unknown): number {
   if (!value || typeof value !== "object") return 0;
   if (_ArrayBufferIsView(value)) {
@@ -546,6 +569,43 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         },
       });
     }
+    const tctoDesc = _ObjectGetOwnPropertyDescriptor(CanvasCtor.prototype, "transferControlToOffscreen");
+    if (
+      tctoDesc &&
+      typeof tctoDesc.value === "function" &&
+      tctoDesc.configurable !== false &&
+      origCanvasWidthGet &&
+      origCanvasHeightGet
+    ) {
+      const origTransferControl = tctoDesc.value as () => OffscreenCanvas;
+      _ObjectDefineProperty(CanvasCtor.prototype, "transferControlToOffscreen", {
+        configurable: false,
+        writable: false,
+        enumerable: tctoDesc.enumerable ?? true,
+        value(this: HTMLCanvasElement) {
+          const curW = _Number(_ReflectApply(origCanvasWidthGet, this, []));
+          const curH = _Number(_ReflectApply(origCanvasHeightGet, this, []));
+          const bytes = _isFinite(curW) && _isFinite(curH) && curW > 0 && curH > 0 ? curW * curH * 4 : 0;
+          const prevBytes = graphicsBudget.objectBytes(this);
+          const extra = _MathMax(0, bytes - prevBytes);
+          const rollbackExtra = graphicsBudget.reserve(extra, "transferControlToOffscreen");
+          try {
+            const oc = _ReflectApply(origTransferControl, this, []) as OffscreenCanvas;
+            // Transfer the backing-store reservation cleanly from the canvas to the returned OffscreenCanvas.
+            graphicsBudget.releaseObject(this);
+            rollbackExtra();
+            if (oc && typeof oc === "object" && bytes > 0) {
+              const ocRollback = graphicsBudget.reserve(bytes, "transferControlToOffscreen");
+              graphicsBudget.commit(oc, bytes, ocRollback);
+            }
+            return oc;
+          } catch (err) {
+            rollbackExtra();
+            throw err;
+          }
+        },
+      });
+    }
   }
 
   const isNativeCanvas = (value: unknown): boolean => {
@@ -631,6 +691,25 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   const origImageDataHeightGet = NativeImageData
     ? _ObjectGetOwnPropertyDescriptor(NativeImageData.prototype, "height")?.get
     : undefined;
+  const sanitizeImageDataSettings = (raw: unknown): { settings: unknown; bpp: number } => {
+    if (raw == null || typeof raw !== "object") return { settings: raw, bpp: 4 };
+    const rec = raw as Record<string, unknown>;
+    const clean = _ObjectCreate(null) as Record<string, unknown>;
+    let bpp = 4;
+    if (rec.colorSpace !== undefined) clean.colorSpace = _String(rec.colorSpace);
+    if (rec.pixelFormat !== undefined) {
+      const pf = _String(rec.pixelFormat);
+      clean.pixelFormat = pf;
+      if (pf === "rgba-float16") bpp = 8;
+    }
+    if (rec.storageFormat !== undefined) {
+      const sf = _String(rec.storageFormat);
+      clean.storageFormat = sf;
+      if (sf === "float16") bpp = 8;
+    }
+    return { settings: clean, bpp };
+  };
+
   if (NativeImageData) {
     const CappedImageData: typeof ImageData = new _Proxy(NativeImageData, {
       construct(target, argArray, newTarget): ImageData {
@@ -646,14 +725,15 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             throw new _RangeError(`ImageData width must not exceed ${maxDim}.`);
           }
           const hasSh = argArray.length >= 3 && argArray[2] !== undefined;
+          let coercedSh: number | undefined;
           let estH = 0;
           if (hasSh) {
             const rawSh = _Number(argArray[2]);
-            const sh = _isFinite(rawSh) ? _MathFloor(rawSh) : rawSh;
-            if (sh > maxDim) {
+            coercedSh = _isFinite(rawSh) ? _MathFloor(rawSh) : rawSh;
+            if (coercedSh > maxDim) {
               throw new _RangeError(`ImageData height must not exceed ${maxDim}.`);
             }
-            estH = _isFinite(sh) && sh > 0 ? sh : 0;
+            estH = _isFinite(coercedSh) && coercedSh > 0 ? coercedSh : 0;
           } else if (_isFinite(sw) && sw >= 1 && _typedArrayLenGet) {
             let len = 0;
             try {
@@ -666,15 +746,19 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               throw new _RangeError(`ImageData height must not exceed ${maxDim}.`);
             }
           }
-          const bytes = _isFinite(sw) && sw > 0 && estH > 0 ? _MathFloor(sw * estH) * 4 : 0;
+          const hasSettings = argArray.length >= 4 && argArray[3] !== undefined;
+          const { settings: cleanSettings, bpp } = hasSettings
+            ? sanitizeImageDataSettings(argArray[3])
+            : { settings: undefined, bpp: 4 };
+          const bytes = _isFinite(sw) && sw > 0 && estH > 0 ? _MathFloor(sw * estH) * bpp : 0;
           const rollback = graphicsBudget.reserve(bytes, "ImageData");
           try {
             const fwd = hasSh
-              ? argArray.length >= 4
-                ? [data, sw, _isFinite(_Number(argArray[2])) ? _MathFloor(_Number(argArray[2])) : argArray[2], argArray[3]]
-                : [data, sw, _isFinite(_Number(argArray[2])) ? _MathFloor(_Number(argArray[2])) : argArray[2]]
-              : argArray.length >= 4
-                ? [data, sw, undefined, argArray[3]]
+              ? hasSettings
+                ? [data, sw, coercedSh, cleanSettings]
+                : [data, sw, coercedSh]
+              : hasSettings
+                ? [data, sw, undefined, cleanSettings]
                 : [data, sw];
             const id = _ReflectConstruct(target, fwd, nt) as ImageData;
             graphicsBudget.commit(id, bytes, rollback);
@@ -686,10 +770,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         const sw = capDimValue(argArray[0], 1);
         const sh = capDimValue(argArray[1], 1);
-        const bytes = sw * sh * 4;
+        const hasSettings = argArray.length >= 3 && argArray[2] !== undefined;
+        const { settings: cleanSettings, bpp } = hasSettings
+          ? sanitizeImageDataSettings(argArray[2])
+          : { settings: undefined, bpp: 4 };
+        const bytes = sw * sh * bpp;
         const rollback = graphicsBudget.reserve(bytes, "ImageData");
         try {
-          const fwd = argArray.length >= 3 ? [sw, sh, argArray[2]] : [sw, sh];
+          const fwd = hasSettings ? [sw, sh, cleanSettings] : [sw, sh];
           const id = _ReflectConstruct(target, fwd, nt) as ImageData;
           graphicsBudget.commit(id, bytes, rollback);
           return id;
@@ -732,16 +820,20 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (args.length >= 2) {
           const rawSw = _Number(args[0]);
           const rawSh = _Number(args[1]);
+          const hasSettings = args.length >= 3 && args[2] !== undefined;
+          const { settings: cleanSettings, bpp } = hasSettings
+            ? sanitizeImageDataSettings(args[2])
+            : { settings: undefined, bpp: 4 };
           if ((rawSw | 0) === 0 || (rawSh | 0) === 0) {
-            const fwd = args.length >= 3 ? [rawSw, rawSh, args[2]] : [rawSw, rawSh];
+            const fwd = hasSettings ? [rawSw, rawSh, cleanSettings] : [rawSw, rawSh];
             return _ReflectApply(orig, this, fwd);
           }
           const sw = capDim(_MathAbs(rawSw), 1);
           const sh = capDim(_MathAbs(rawSh), 1);
-          const bytes = sw * sh * 4;
+          const bytes = sw * sh * bpp;
           const rollback = graphicsBudget.reserve(bytes, "createImageData");
           try {
-            const fwd = args.length >= 3 ? [sw, sh, args[2]] : [sw, sh];
+            const fwd = hasSettings ? [sw, sh, cleanSettings] : [sw, sh];
             const id = _ReflectApply(orig, this, fwd);
             graphicsBudget.commit(id, bytes, rollback);
             return id;
@@ -764,7 +856,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const bytes = _isFinite(w) && _isFinite(h) && w > 0 && h > 0 ? _MathMin(w, maxDim) * _MathMin(h, maxDim) * 4 : 0;
           const rollback = graphicsBudget.reserve(bytes, "createImageData");
           try {
-            const id = _ReflectApply(orig, this, args);
+            const id = _ReflectApply(orig, this, [args[0]]);
             graphicsBudget.commit(id, bytes, rollback);
             return id;
           } catch (err) {
@@ -788,17 +880,22 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       enumerable: desc.enumerable ?? true,
       value(this: unknown, ...args: unknown[]) {
         if (args.length >= 4) {
+          const sx = _Number(args[0]);
+          const sy = _Number(args[1]);
           const sw = clampSignedSpan(args[2]);
           const sh = clampSignedSpan(args[3]);
-          args[2] = sw;
-          args[3] = sh;
+          const hasSettings = args.length >= 5 && args[4] !== undefined;
+          const { settings: cleanSettings, bpp } = hasSettings
+            ? sanitizeImageDataSettings(args[4])
+            : { settings: undefined, bpp: 4 };
+          const fwd = hasSettings ? [sx, sy, sw, sh, cleanSettings] : [sx, sy, sw, sh];
           const bytes =
             _isFinite(sw) && _isFinite(sh) && sw !== 0 && sh !== 0
-              ? _MathFloor(_MathAbs(sw)) * _MathFloor(_MathAbs(sh)) * 4
+              ? _MathFloor(_MathAbs(sw)) * _MathFloor(_MathAbs(sh)) * bpp
               : 0;
           const rollback = graphicsBudget.reserve(bytes, "getImageData");
           try {
-            const id = _ReflectApply(orig, this, args);
+            const id = _ReflectApply(orig, this, fwd);
             graphicsBudget.commit(id, bytes, rollback);
             return id;
           } catch (err) {
@@ -887,6 +984,24 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     readDimPair(source, origImgNatWidthGet, origImgNatHeightGet) ??
     readDimPair(source, origVideoWidthGet, origVideoHeightGet) ??
     readVideoFrameDims(source);
+
+  const hasNativeGetter = (source: unknown, getter: (() => unknown) | undefined): boolean => {
+    if (!getter || !source || typeof source !== "object") return false;
+    try {
+      _ReflectApply(getter, source, []);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const isNativeTexImageSource = (source: unknown): boolean =>
+    hasNativeGetter(source, origCanvasWidthGet) ||
+    hasNativeGetter(source, origOffscreenWidthGet) ||
+    hasNativeGetter(source, origImageDataWidthGet) ||
+    hasNativeGetter(source, origImageBitmapWidthGet) ||
+    hasNativeGetter(source, origImgNatWidthGet) ||
+    hasNativeGetter(source, origVideoWidthGet) ||
+    hasNativeGetter(source, origVfDisplayWidthGet);
 
   if (NativeOffscreenCanvas && origOffscreenWidthGet && origOffscreenHeightGet) {
     const ttDesc = _ObjectGetOwnPropertyDescriptor(NativeOffscreenCanvas.prototype, "transferToImageBitmap");
@@ -1393,6 +1508,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const getParamDesc = _ObjectGetOwnPropertyDescriptor(proto, "getParameter");
     const origGetParam = getParamDesc && typeof getParamDesc.value === "function" ? (getParamDesc.value as (p: number) => unknown) : null;
 
+    // WebIDL exact single-coercion helpers: prevent stateful valueOf() TOCTOU, signed-32-bit
+    // GLsizei negative wraparound, and unsigned-32-bit GLenum target wraparound.
+    const toGLenum = (v: unknown): number => {
+      const n = _Number(v);
+      return _isFinite(n) ? n >>> 0 : 0;
+    };
+    const toGLint = (v: unknown): number => {
+      const n = _Number(v);
+      return _isFinite(n) ? n | 0 : 0;
+    };
+
     const getBound = (ctx: unknown, bindingEnum: number | null): object | null => {
       if (!origGetParam || bindingEnum === null) return null;
       try {
@@ -1416,26 +1542,41 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
     wrapMethod("texImage2D", (orig) => {
       return function (this: unknown, ...args: unknown[]) {
-        const target = _Number(args[0]);
-        const level = _MathFloor(_Number(args[1]));
-        const internalformat = _Number(args[2]);
+        if (args.length < 6) {
+          return _ReflectApply(orig, this, args);
+        }
+        const target = toGLenum(args[0]);
+        const level = toGLint(args[1]);
+        const internalformat = toGLenum(args[2]);
         let w = 0;
         let h = 0;
         let format = internalformat;
         let type = 0x1401;
+        let fwd: unknown[];
         if (args.length >= 9) {
-          w = _MathFloor(_Number(args[3]));
-          h = _MathFloor(_Number(args[4]));
-          format = _Number(args[6]);
-          type = _Number(args[7]);
-        } else if (args.length >= 6) {
-          format = _Number(args[3]);
-          type = _Number(args[4]);
+          w = toGLint(args[3]);
+          h = toGLint(args[4]);
+          const border = toGLint(args[5]);
+          format = toGLenum(args[6]);
+          type = toGLenum(args[7]);
+          const src = args[8];
+          const cleanSrc =
+            src === null || src === undefined || isNativeBufferSource(src) || isNativeTexImageSource(src)
+              ? src
+              : toGLint(src);
+          fwd =
+            args.length >= 10
+              ? [target, level, internalformat, w, h, border, format, type, cleanSrc, toGLenum(args[9])]
+              : [target, level, internalformat, w, h, border, format, type, cleanSrc];
+        } else {
+          format = toGLenum(args[3]);
+          type = toGLenum(args[4]);
           const dims = readBitmapSourceDims(args[5]);
           if (dims) {
             w = dims[0];
             h = dims[1];
           }
+          fwd = [target, level, internalformat, format, type, args[5]];
         }
         if (w > maxDim || h > maxDim) {
           throw new _RangeError(`WebGL texImage2D dimensions (${w}x${h}) exceed maximum ${maxDim}.`);
@@ -1451,7 +1592,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const tex = getBound(this, textureBindingForTarget(target));
         const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL texImage2D");
         try {
-          const res = _ReflectApply(orig, this, args);
+          const res = _ReflectApply(orig, this, fwd);
           update.commit();
           return res;
         } catch (err) {
@@ -1463,11 +1604,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
     wrapMethod("copyTexImage2D", (orig) => {
       return function (this: unknown, ...args: unknown[]) {
-        const target = _Number(args[0]);
-        const level = _MathFloor(_Number(args[1]));
-        const internalformat = _Number(args[2]);
-        const w = _MathFloor(_Number(args[5]));
-        const h = _MathFloor(_Number(args[6]));
+        if (args.length < 8) {
+          return _ReflectApply(orig, this, args);
+        }
+        const target = toGLenum(args[0]);
+        const level = toGLint(args[1]);
+        const internalformat = toGLenum(args[2]);
+        const x = toGLint(args[3]);
+        const y = toGLint(args[4]);
+        const w = toGLint(args[5]);
+        const h = toGLint(args[6]);
+        const border = toGLint(args[7]);
         if (w > maxDim || h > maxDim) {
           throw new _RangeError(`WebGL copyTexImage2D dimensions (${w}x${h}) exceed maximum ${maxDim}.`);
         }
@@ -1481,7 +1628,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const tex = getBound(this, textureBindingForTarget(target));
         const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL copyTexImage2D");
         try {
-          const res = _ReflectApply(orig, this, args);
+          const res = _ReflectApply(orig, this, [target, level, internalformat, x, y, w, h, border]);
           update.commit();
           return res;
         } catch (err) {
@@ -1493,23 +1640,26 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
     wrapMethod("texStorage2D", (orig) => {
       return function (this: unknown, ...args: unknown[]) {
-        const target = _Number(args[0]);
-        const levels = _MathFloor(_Number(args[1]));
-        const internalformat = _Number(args[2]);
-        const w = _MathFloor(_Number(args[3]));
-        const h = _MathFloor(_Number(args[4]));
+        if (args.length < 5) {
+          return _ReflectApply(orig, this, args);
+        }
+        const target = toGLenum(args[0]);
+        const levels = toGLint(args[1]);
+        const internalformat = toGLenum(args[2]);
+        const w = toGLint(args[3]);
+        const h = toGLint(args[4]);
         if (w > maxDim || h > maxDim || levels < 1 || levels > MAX_WEBGL_MIP_LEVELS) {
           throw new _RangeError(`WebGL texStorage2D (${w}x${h}, levels=${levels}) exceeds safety limits.`);
         }
         const faces = target === 0x8513 ? 6 : 1;
-        const bytes = estimateWebglMipChainBytes(w, h, 1, levels, webglBytesPerPixel(internalformat)) * faces;
+        const bytes = w > 0 && h > 0 ? estimateWebglMipChainBytes(w, h, 1, levels, webglBytesPerPixel(internalformat)) * faces : 0;
         if (bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
           throw new _RangeError(`WebGL texStorage2D allocation (${bytes} bytes) exceeds per-texture limit.`);
         }
         const tex = getBound(this, textureBindingForTarget(target));
         const update = prepareTextureSlot(tex, "storage", bytes, "WebGL texStorage2D");
         try {
-          const res = _ReflectApply(orig, this, args);
+          const res = _ReflectApply(orig, this, [target, levels, internalformat, w, h]);
           update.commit();
           return res;
         } catch (err) {
@@ -1521,14 +1671,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
     wrapMethod("texImage3D", (orig) => {
       return function (this: unknown, ...args: unknown[]) {
-        const target = _Number(args[0]);
-        const level = _MathFloor(_Number(args[1]));
-        const internalformat = _Number(args[2]);
-        const w = _MathFloor(_Number(args[3]));
-        const h = _MathFloor(_Number(args[4]));
-        const d = _MathFloor(_Number(args[5]));
-        const format = _Number(args[7]);
-        const type = _Number(args[8]);
+        if (args.length < 10) {
+          return _ReflectApply(orig, this, args);
+        }
+        const target = toGLenum(args[0]);
+        const level = toGLint(args[1]);
+        const internalformat = toGLenum(args[2]);
+        const w = toGLint(args[3]);
+        const h = toGLint(args[4]);
+        const d = toGLint(args[5]);
+        const border = toGLint(args[6]);
+        const format = toGLenum(args[7]);
+        const type = toGLenum(args[8]);
         if (w > maxDim || h > maxDim || d > MAX_WEBGL_3D_DEPTH || level < 0 || level >= MAX_WEBGL_MIP_LEVELS) {
           throw new _RangeError(`WebGL texImage3D (${w}x${h}x${d}) exceeds safety limits.`);
         }
@@ -1536,10 +1690,19 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
           throw new _RangeError(`WebGL texImage3D allocation (${bytes} bytes) exceeds per-texture limit.`);
         }
+        const src = args[9];
+        const cleanSrc =
+          src === null || src === undefined || isNativeBufferSource(src) || isNativeTexImageSource(src)
+            ? src
+            : toGLint(src);
+        const fwd =
+          args.length >= 11
+            ? [target, level, internalformat, w, h, d, border, format, type, cleanSrc, toGLenum(args[10])]
+            : [target, level, internalformat, w, h, d, border, format, type, cleanSrc];
         const tex = getBound(this, textureBindingForTarget(target));
         const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL texImage3D");
         try {
-          const res = _ReflectApply(orig, this, args);
+          const res = _ReflectApply(orig, this, fwd);
           update.commit();
           return res;
         } catch (err) {
@@ -1551,23 +1714,26 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
     wrapMethod("texStorage3D", (orig) => {
       return function (this: unknown, ...args: unknown[]) {
-        const target = _Number(args[0]);
-        const levels = _MathFloor(_Number(args[1]));
-        const internalformat = _Number(args[2]);
-        const w = _MathFloor(_Number(args[3]));
-        const h = _MathFloor(_Number(args[4]));
-        const d = _MathFloor(_Number(args[5]));
+        if (args.length < 6) {
+          return _ReflectApply(orig, this, args);
+        }
+        const target = toGLenum(args[0]);
+        const levels = toGLint(args[1]);
+        const internalformat = toGLenum(args[2]);
+        const w = toGLint(args[3]);
+        const h = toGLint(args[4]);
+        const d = toGLint(args[5]);
         if (w > maxDim || h > maxDim || d > MAX_WEBGL_3D_DEPTH || levels < 1 || levels > MAX_WEBGL_MIP_LEVELS) {
           throw new _RangeError(`WebGL texStorage3D (${w}x${h}x${d}, levels=${levels}) exceeds safety limits.`);
         }
-        const bytes = estimateWebglMipChainBytes(w, h, d, levels, webglBytesPerPixel(internalformat));
+        const bytes = w > 0 && h > 0 && d > 0 ? estimateWebglMipChainBytes(w, h, d, levels, webglBytesPerPixel(internalformat)) : 0;
         if (bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
           throw new _RangeError(`WebGL texStorage3D allocation (${bytes} bytes) exceeds per-texture limit.`);
         }
         const tex = getBound(this, textureBindingForTarget(target));
         const update = prepareTextureSlot(tex, "storage", bytes, "WebGL texStorage3D");
         try {
-          const res = _ReflectApply(orig, this, args);
+          const res = _ReflectApply(orig, this, [target, levels, internalformat, w, h, d]);
           update.commit();
           return res;
         } catch (err) {
@@ -1579,21 +1745,46 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
     wrapMethod("compressedTexImage2D", (orig) => {
       return function (this: unknown, ...args: unknown[]) {
-        const target = _Number(args[0]);
-        const level = _MathFloor(_Number(args[1]));
-        const w = _MathFloor(_Number(args[3]));
-        const h = _MathFloor(_Number(args[4]));
+        if (args.length < 7) {
+          return _ReflectApply(orig, this, args);
+        }
+        const target = toGLenum(args[0]);
+        const level = toGLint(args[1]);
+        const internalformat = toGLenum(args[2]);
+        const w = toGLint(args[3]);
+        const h = toGLint(args[4]);
+        const border = toGLint(args[5]);
         if (w > maxDim || h > maxDim || level < 0 || level >= MAX_WEBGL_MIP_LEVELS) {
           throw new _RangeError(`WebGL compressedTexImage2D (${w}x${h}) exceeds safety limits.`);
         }
-        const bytes = typeof args[6] === "number" ? _MathFloor(_Number(args[6])) : bufferSourceByteLength(args[6]);
+        let bytes = 0;
+        let fwd: unknown[];
+        if (_ArrayBufferIsView(args[6])) {
+          bytes = bufferSourceByteLength(args[6]);
+          const hasSrcOffset = args.length >= 8 && args[7] !== undefined;
+          const hasSrcLen = args.length >= 9 && args[8] !== undefined;
+          const srcOffset = hasSrcOffset ? toGLenum(args[7]) : 0;
+          const srcLen = hasSrcLen ? toGLenum(args[8]) : 0;
+          fwd = hasSrcLen
+            ? [target, level, internalformat, w, h, border, args[6], srcOffset, srcLen]
+            : hasSrcOffset
+              ? [target, level, internalformat, w, h, border, args[6], srcOffset]
+              : [target, level, internalformat, w, h, border, args[6]];
+        } else {
+          const imageSize = toGLint(args[6]);
+          bytes = imageSize;
+          fwd =
+            args.length >= 8
+              ? [target, level, internalformat, w, h, border, imageSize, toGLint(args[7])]
+              : [target, level, internalformat, w, h, border, imageSize];
+        }
         if (!_isFinite(bytes) || bytes < 0 || bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
           throw new _RangeError(`WebGL compressedTexImage2D allocation exceeds per-texture limit.`);
         }
         const tex = getBound(this, textureBindingForTarget(target));
         const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL compressedTexImage2D");
         try {
-          const res = _ReflectApply(orig, this, args);
+          const res = _ReflectApply(orig, this, fwd);
           update.commit();
           return res;
         } catch (err) {
@@ -1605,22 +1796,47 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
     wrapMethod("compressedTexImage3D", (orig) => {
       return function (this: unknown, ...args: unknown[]) {
-        const target = _Number(args[0]);
-        const level = _MathFloor(_Number(args[1]));
-        const w = _MathFloor(_Number(args[3]));
-        const h = _MathFloor(_Number(args[4]));
-        const d = _MathFloor(_Number(args[5]));
+        if (args.length < 8) {
+          return _ReflectApply(orig, this, args);
+        }
+        const target = toGLenum(args[0]);
+        const level = toGLint(args[1]);
+        const internalformat = toGLenum(args[2]);
+        const w = toGLint(args[3]);
+        const h = toGLint(args[4]);
+        const d = toGLint(args[5]);
+        const border = toGLint(args[6]);
         if (w > maxDim || h > maxDim || d > MAX_WEBGL_3D_DEPTH || level < 0 || level >= MAX_WEBGL_MIP_LEVELS) {
           throw new _RangeError(`WebGL compressedTexImage3D (${w}x${h}x${d}) exceeds safety limits.`);
         }
-        const bytes = typeof args[7] === "number" ? _MathFloor(_Number(args[7])) : bufferSourceByteLength(args[7]);
+        let bytes = 0;
+        let fwd: unknown[];
+        if (_ArrayBufferIsView(args[7])) {
+          bytes = bufferSourceByteLength(args[7]);
+          const hasSrcOffset = args.length >= 9 && args[8] !== undefined;
+          const hasSrcLen = args.length >= 10 && args[9] !== undefined;
+          const srcOffset = hasSrcOffset ? toGLenum(args[8]) : 0;
+          const srcLen = hasSrcLen ? toGLenum(args[9]) : 0;
+          fwd = hasSrcLen
+            ? [target, level, internalformat, w, h, d, border, args[7], srcOffset, srcLen]
+            : hasSrcOffset
+              ? [target, level, internalformat, w, h, d, border, args[7], srcOffset]
+              : [target, level, internalformat, w, h, d, border, args[7]];
+        } else {
+          const imageSize = toGLint(args[7]);
+          bytes = imageSize;
+          fwd =
+            args.length >= 9
+              ? [target, level, internalformat, w, h, d, border, imageSize, toGLint(args[8])]
+              : [target, level, internalformat, w, h, d, border, imageSize];
+        }
         if (!_isFinite(bytes) || bytes < 0 || bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
           throw new _RangeError(`WebGL compressedTexImage3D allocation exceeds per-texture limit.`);
         }
         const tex = getBound(this, textureBindingForTarget(target));
         const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL compressedTexImage3D");
         try {
-          const res = _ReflectApply(orig, this, args);
+          const res = _ReflectApply(orig, this, fwd);
           update.commit();
           return res;
         } catch (err) {
@@ -1632,9 +1848,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
     wrapMethod("renderbufferStorage", (orig) => {
       return function (this: unknown, ...args: unknown[]) {
-        const internalformat = _Number(args[1]);
-        const w = _MathFloor(_Number(args[2]));
-        const h = _MathFloor(_Number(args[3]));
+        if (args.length < 4) {
+          return _ReflectApply(orig, this, args);
+        }
+        const target = toGLenum(args[0]);
+        const internalformat = toGLenum(args[1]);
+        const w = toGLint(args[2]);
+        const h = toGLint(args[3]);
         if (w > maxDim || h > maxDim) {
           throw new _RangeError(`WebGL renderbufferStorage (${w}x${h}) exceeds maximum ${maxDim}.`);
         }
@@ -1645,7 +1865,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const rb = getBound(this, 0x8ca7 /* RENDERBUFFER_BINDING */);
         const update = rb ? webglBudget.prepareObjectUpdate(rb, bytes, "WebGL renderbufferStorage") : { commit() {}, rollback() {} };
         try {
-          const res = _ReflectApply(orig, this, args);
+          const res = _ReflectApply(orig, this, [target, internalformat, w, h]);
           update.commit();
           return res;
         } catch (err) {
@@ -1657,14 +1877,19 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
     wrapMethod("renderbufferStorageMultisample", (orig) => {
       return function (this: unknown, ...args: unknown[]) {
-        const samples = _MathMax(1, _MathFloor(_Number(args[1])));
-        const internalformat = _Number(args[2]);
-        const w = _MathFloor(_Number(args[3]));
-        const h = _MathFloor(_Number(args[4]));
+        if (args.length < 5) {
+          return _ReflectApply(orig, this, args);
+        }
+        const target = toGLenum(args[0]);
+        const samples = toGLint(args[1]);
+        const internalformat = toGLenum(args[2]);
+        const w = toGLint(args[3]);
+        const h = toGLint(args[4]);
         if (samples > MAX_WEBGL_MSAA_SAMPLES || w > maxDim || h > maxDim) {
           throw new _RangeError(`WebGL renderbufferStorageMultisample (${samples}x, ${w}x${h}) exceeds safety limits.`);
         }
-        const bytes = w > 0 && h > 0 ? w * h * samples * webglBytesPerPixel(internalformat) : 0;
+        const effectiveSamples = _MathMax(1, samples);
+        const bytes = w > 0 && h > 0 ? w * h * effectiveSamples * webglBytesPerPixel(internalformat) : 0;
         if (bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
           throw new _RangeError(`WebGL renderbufferStorageMultisample allocation (${bytes} bytes) exceeds per-buffer limit.`);
         }
@@ -1673,7 +1898,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           ? webglBudget.prepareObjectUpdate(rb, bytes, "WebGL renderbufferStorageMultisample")
           : { commit() {}, rollback() {} };
         try {
-          const res = _ReflectApply(orig, this, args);
+          const res = _ReflectApply(orig, this, [target, samples, internalformat, w, h]);
           update.commit();
           return res;
         } catch (err) {
@@ -1685,7 +1910,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
     wrapMethod("generateMipmap", (orig) => {
       return function (this: unknown, ...args: unknown[]) {
-        const target = _Number(args[0]);
+        if (args.length < 1) {
+          return _ReflectApply(orig, this, args);
+        }
+        const target = toGLenum(args[0]);
         const tex = getBound(this, textureBindingForTarget(target));
         let update: { commit: () => void; rollback: () => void } = { commit() {}, rollback() {} };
         if (tex) {
@@ -1706,7 +1934,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           }
         }
         try {
-          const res = _ReflectApply(orig, this, args);
+          const res = _ReflectApply(orig, this, [target]);
           update.commit();
           return res;
         } catch (err) {
@@ -1718,15 +1946,24 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
     wrapMethod("bufferData", (orig) => {
       return function (this: unknown, ...args: unknown[]) {
-        const target = _Number(args[0]);
+        if (args.length < 3) {
+          return _ReflectApply(orig, this, args);
+        }
+        const target = toGLenum(args[0]);
         const sizeOrData = args[1];
+        const usage = toGLenum(args[2]);
         let bytes = 0;
-        if (typeof sizeOrData === "number") {
-          bytes = _isFinite(sizeOrData) ? _MathFloor(sizeOrData) : Infinity;
-        } else if (sizeOrData != null) {
+        let fwd: unknown[];
+        if (sizeOrData == null) {
+          bytes = 0;
+          fwd = [target, sizeOrData, usage];
+        } else if (isNativeBufferSource(sizeOrData)) {
           bytes = bufferSourceByteLength(sizeOrData);
-          if (args.length >= 5 && args[4] !== undefined) {
-            const len = _Number(args[4]);
+          const hasSrcOffset = args.length >= 4 && args[3] !== undefined;
+          const hasLen = args.length >= 5 && args[4] !== undefined;
+          const srcOffset = hasSrcOffset ? toGLenum(args[3]) : undefined;
+          const len = hasLen ? toGLenum(args[4]) : undefined;
+          if (len !== undefined && len > 0) {
             let bpe = 1;
             if (_ArrayBufferIsView(sizeOrData) && _typedArrayLenGet && bytes > 0) {
               try {
@@ -1736,8 +1973,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                 bpe = 1;
               }
             }
-            if (_isFinite(len) && len > 0) bytes = _MathMin(bytes, _MathFloor(len * bpe));
+            bytes = _MathMin(bytes, _MathFloor(len * bpe));
           }
+          fwd = hasLen
+            ? [target, sizeOrData, usage, srcOffset ?? 0, len]
+            : hasSrcOffset
+              ? [target, sizeOrData, usage, srcOffset]
+              : [target, sizeOrData, usage];
+        } else {
+          // Non-BufferSource values (numbers, numeric strings, valueOf objects) coerce to WebIDL GLsizeiptr.
+          const rawSize = _Number(sizeOrData);
+          bytes = _isFinite(rawSize) ? _MathTrunc(rawSize) : Infinity;
+          fwd = [target, bytes, usage];
         }
         if (!_isFinite(bytes) || bytes < 0 || bytes > MAX_WEBGL_BUFFER_BYTES) {
           throw new _RangeError(`WebGL bufferData allocation (${bytes} bytes) exceeds maximum ${MAX_WEBGL_BUFFER_BYTES} bytes.`);
@@ -1745,7 +1992,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const buf = getBound(this, bufferBindingForTarget(target));
         const update = buf ? webglBudget.prepareObjectUpdate(buf, bytes, "WebGL bufferData") : { commit() {}, rollback() {} };
         try {
-          const res = _ReflectApply(orig, this, args);
+          const res = _ReflectApply(orig, this, fwd);
           update.commit();
           return res;
         } catch (err) {

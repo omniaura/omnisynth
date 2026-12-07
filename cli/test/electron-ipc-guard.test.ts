@@ -67,7 +67,7 @@ import {
 } from "../../shared/frame-sandbox.ts";
 import { initScript } from "../browser.ts";
 import { extractWorkletModuleSpecifiers } from "../../shared/worklet-guard.ts";
-import { buildBudgetedResponse, parseResponseContentEncoding } from "../../shared/net.ts";
+import { buildBudgetedResponse, parseResponseContentEncoding, readBoundedIncomingBody } from "../../shared/net.ts";
 import { cachedFetch, createAssetFetchBudget, MAX_CACHE_STATS_ENTRIES, type CacheStats } from "../samples.ts";
 import {
   createByteBudget,
@@ -2433,7 +2433,146 @@ test("Pass 17: worklet lexer expression/division handling, bounded Content-Encod
     false,
   );
 
-  // 6. AudioParam curve cap & event-count cap and newly blocked sandbox decompression/font APIs are wired across shared guards & initScript.
+  // 6. readBoundedIncomingBody releases budget on premature identity close, destroys open compressed responses on
+  // final concat budget failure, and accounts replayChunks against remaining shared FetchMemoryBudget.
+  {
+    const idBudget = createAssetFetchBudget({ maxInFlightBytes: 4096 });
+    const fakeIdRes = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      destroy() {
+        this.destroyed = true;
+      },
+    }) as unknown as IncomingMessage & { destroyed: boolean };
+    let idCallbacks = 0;
+    let idErr: Error | null = null;
+    readBoundedIncomingBody(fakeIdRes, {
+      encoding: "identity",
+      maxBytes: 4096,
+      budget: idBudget,
+      makeSizeError: () => new Error("size"),
+      makeBudgetError: (e) => (e instanceof Error ? e : new Error(String(e))),
+      makePrematureCloseError: () => new Error("premature close"),
+      onDone(err) {
+        idCallbacks++;
+        idErr = err;
+      },
+    });
+    fakeIdRes.emit("data", Buffer.alloc(1024, 0x31));
+    assert.equal(idBudget.inFlightBytes(), 1024);
+    fakeIdRes.emit("close");
+    assert.equal(idCallbacks, 1);
+    assert.match(String(idErr), /premature close/);
+    assert.equal(idBudget.inFlightBytes(), 0, "truncated identity response must release reserved budget on close");
+
+    // Final concat reservation failure while compressed HTTP response has not yet ended must destroy `res`.
+    const concatBudget = createAssetFetchBudget({ maxInFlightBytes: 24 * 1024 });
+    const fakeBrRes = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      destroy() {
+        this.destroyed = true;
+      },
+    }) as unknown as IncomingMessage & { destroyed: boolean };
+    const brCompressed = Buffer.concat([brotliCompressSync(Buffer.alloc(20 * 1024, 0x42)), Buffer.from("TRAIL")]);
+    const brErr = await new Promise<Error | null>((resolveDone) => {
+      readBoundedIncomingBody(fakeBrRes, {
+        encoding: "br",
+        maxBytes: 24 * 1024,
+        budget: concatBudget,
+        makeSizeError: () => new Error("size"),
+        makeBudgetError: (e) => (e instanceof Error ? e : new Error(String(e))),
+        makePrematureCloseError: () => new Error("premature close"),
+        onDone(err) {
+          resolveDone(err);
+        },
+      });
+      fakeBrRes.emit("data", brCompressed);
+    });
+    assert.ok(brErr, "final concat reservation overflow must fail with budget error");
+    assert.equal(fakeBrRes.destroyed, true, "still-open compressed response must be destroyed on final budget failure");
+    assert.equal(concatBudget.inFlightBytes(), 0);
+
+    // Zlib-wrapped deflate replay cache must stay strictly within remaining shared FetchMemoryBudget.
+    const replayBudget = createAssetFetchBudget({ maxInFlightBytes: 4096 });
+    replayBudget.reserveBytes(3500); // Only 596 bytes of headroom remain!
+    let peakInFlight = replayBudget.inFlightBytes();
+    const trackedBudget = {
+      ...replayBudget,
+      reserveBytes(n: number) {
+        replayBudget.reserveBytes(n);
+        peakInFlight = Math.max(peakInFlight, replayBudget.inFlightBytes());
+      },
+      releaseBytes(n: number) {
+        replayBudget.releaseBytes(n);
+      },
+    };
+    const incompressible = Buffer.alloc(550);
+    for (let i = 0; i < incompressible.length; i++) incompressible[i] = (i * 73 + 19) & 0xff;
+    const zlibStored = deflateSync(incompressible, { level: 0 });
+    assert.ok(zlibStored.length > 550 && zlibStored.length <= 596, `unexpected wire size ${zlibStored.length}`);
+    const fakeDeflateRes = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      destroy() {
+        this.destroyed = true;
+      },
+    }) as unknown as IncomingMessage;
+    const replayRes = await new Promise<{ err: Error | null; body?: Buffer; reserved?: number }>((resolveDone) => {
+      readBoundedIncomingBody(fakeDeflateRes, {
+        encoding: "deflate",
+        maxBytes: 2048,
+        budget: trackedBudget,
+        makeSizeError: () => new Error("size"),
+        makeBudgetError: (e) => (e instanceof Error ? e : new Error(String(e))),
+        makePrematureCloseError: () => new Error("premature close"),
+        onDone(err, body, reserved) {
+          resolveDone({ err, body, reserved });
+        },
+      });
+      fakeDeflateRes.emit("data", zlibStored);
+      fakeDeflateRes.emit("end");
+    });
+    assert.equal(replayRes.err, null);
+    assert.deepEqual(replayRes.body, incompressible);
+    assert.ok(peakInFlight <= 4096, `replay retention exceeded aggregate budget: peak=${peakInFlight}`);
+    assert.equal(replayBudget.inFlightBytes(), 3500 + (replayRes.reserved ?? 0));
+    replayBudget.releaseBytes(replayRes.reserved ?? 0);
+    assert.equal(replayBudget.inFlightBytes(), 3500);
+
+    // Multi-chunk deflate near the budget ceiling releases replay cache before Buffer.concat so valid streams succeed
+    // without ever exceeding maxInFlightBytes (3446 reserved -> 650 left; 311 wire + 300 output + 300 concat = 911 > 650,
+    // but dropping replay before concat keeps peak <= 4096).
+    const bigZlib = deflateSync(Buffer.alloc(300, 0x55), { level: 0 });
+    const fakeDeflateRes2 = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      destroy() {
+        this.destroyed = true;
+      },
+    }) as unknown as IncomingMessage;
+    replayBudget.releaseBytes(54); // 3446/4096 used -> 650 bytes remaining.
+    const replayRes2 = await new Promise<{ err: Error | null; body?: Buffer; reserved?: number }>((resolveDone) => {
+      readBoundedIncomingBody(fakeDeflateRes2, {
+        encoding: "deflate",
+        maxBytes: 2048,
+        budget: trackedBudget,
+        makeSizeError: () => new Error("size"),
+        makeBudgetError: (e) => (e instanceof Error ? e : new Error(String(e))),
+        makePrematureCloseError: () => new Error("premature close"),
+        onDone(err, body, reserved) {
+          resolveDone({ err, body, reserved });
+        },
+      });
+      fakeDeflateRes2.emit("data", bigZlib.subarray(0, 160));
+      fakeDeflateRes2.emit("data", bigZlib.subarray(160));
+      fakeDeflateRes2.emit("end");
+    });
+    assert.equal(replayRes2.err, null);
+    assert.equal(replayRes2.body?.length, 300);
+    assert.ok(peakInFlight <= 4096, `multi-chunk replay exceeded aggregate budget: peak=${peakInFlight}`);
+    replayBudget.releaseBytes(replayRes2.reserved ?? 0);
+    replayBudget.releaseBytes(3446);
+    assert.equal(replayBudget.inFlightBytes(), 0);
+  }
+
+  // 7. AudioParam curve cap & event-count cap and newly blocked sandbox decompression/font APIs are wired across shared guards & initScript.
   assert.ok(MAX_AUDIOPARAM_CURVE_LENGTH > 0 && MAX_AUDIOPARAM_CURVE_LENGTH <= 262_144);
   assert.ok(MAX_AUDIOPARAM_CURVE_EVENTS > 0 && MAX_AUDIOPARAM_CURVE_EVENTS <= 65_536);
   for (const g of ["CompressionStream", "DecompressionStream", "FontFace"]) {

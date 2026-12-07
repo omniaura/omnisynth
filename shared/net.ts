@@ -334,7 +334,7 @@ export interface BoundedIncomingBodyOptions {
 export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncomingBodyOptions): void {
   const { encoding, maxBytes, budget } = opts;
   const maxWireBytes = maxWireBytesForEncoding(maxBytes, encoding);
-  const maxReplayBytes = Math.min(1024 * 1024, maxWireBytes, budget ? budget.maxInFlightBytes : Infinity);
+  const maxReplayBytes = Math.min(1024 * 1024, maxWireBytes);
 
   let settled = false;
   let reservedBytes = 0;
@@ -343,6 +343,7 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
   let activeDecompressor: Gunzip | Inflate | InflateRaw | BrotliDecompress | null = null;
   let replayChunks: Buffer[] = [];
   let replayBytes = 0;
+  let replayReservedBytes = 0;
   let replayAvailable = false;
   let attemptedRawFallback = false;
   let resEnded = false;
@@ -354,10 +355,39 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
     }
   };
 
+  const clearReplayCache = () => {
+    replayAvailable = false;
+    replayChunks.length = 0;
+    replayBytes = 0;
+    if (budget && replayReservedBytes > 0) {
+      budget.releaseBytes(replayReservedBytes);
+      replayReservedBytes = 0;
+    }
+  };
+
+  const tryRetainReplayChunk = (chunk: Buffer): boolean => {
+    if (replayBytes + chunk.length > maxReplayBytes) {
+      clearReplayCache();
+      return false;
+    }
+    if (budget && chunk.length > 0) {
+      try {
+        budget.reserveBytes(chunk.length);
+        replayReservedBytes += chunk.length;
+      } catch {
+        clearReplayCache();
+        return false;
+      }
+    }
+    replayChunks.push(chunk);
+    replayBytes += chunk.length;
+    return true;
+  };
+
   const finish = (err: Error | null, body?: Buffer) => {
     if (settled) return;
     settled = true;
-    replayChunks.length = 0;
+    clearReplayCache();
     if (err) {
       chunks.length = 0;
       releaseAllReserved();
@@ -370,7 +400,7 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
   opts.onCleanupHandle?.(() => {
     settled = true;
     chunks.length = 0;
-    replayChunks.length = 0;
+    clearReplayCache();
     activeDecompressor?.destroy();
     releaseAllReserved();
   });
@@ -389,11 +419,26 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
         budget.reserveBytes(chunk.length);
         reservedBytes += chunk.length;
       } catch (err) {
-        chunks.length = 0;
-        res.destroy();
-        activeDecompressor?.destroy();
-        finish(opts.makeBudgetError(err));
-        return;
+        if (replayReservedBytes > 0) {
+          // Drop optional raw-DEFLATE replay cache first so valid zlib streams near the budget ceiling succeed.
+          clearReplayCache();
+          try {
+            budget.reserveBytes(chunk.length);
+            reservedBytes += chunk.length;
+          } catch (retryErr) {
+            chunks.length = 0;
+            res.destroy();
+            activeDecompressor?.destroy();
+            finish(opts.makeBudgetError(retryErr));
+            return;
+          }
+        } else {
+          chunks.length = 0;
+          res.destroy();
+          activeDecompressor?.destroy();
+          finish(opts.makeBudgetError(err));
+          return;
+        }
       }
     }
     total += chunk.length;
@@ -402,6 +447,7 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
 
   const onOutputEnd = () => {
     if (settled) return;
+    clearReplayCache();
     let body: Buffer;
     if (chunks.length === 0) {
       body = Buffer.alloc(0);
@@ -476,9 +522,21 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
         const saved = replayChunks;
         replayChunks = [];
         replayAvailable = false;
-        for (const c of saved) {
-          if (settled) return;
-          raw.write(c);
+        replayBytes = 0;
+        try {
+          for (let i = 0; i < saved.length; i++) {
+            const c = saved[i];
+            saved[i] = Buffer.alloc(0);
+            if (budget && replayReservedBytes > 0 && c.length > 0) {
+              const rel = Math.min(c.length, replayReservedBytes);
+              budget.releaseBytes(rel);
+              replayReservedBytes -= rel;
+            }
+            if (settled) return;
+            raw.write(c);
+          }
+        } finally {
+          clearReplayCache();
         }
         if (settled) return;
         if (resEnded) {
@@ -523,11 +581,7 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
       if (deflateHead.length < 2) return;
       const useZlib = isLikelyZlibHeader(deflateHead[0], deflateHead[1]);
       if (useZlib) {
-        replayAvailable = deflateHead.length <= maxReplayBytes;
-        if (replayAvailable) {
-          replayChunks = [deflateHead];
-          replayBytes = deflateHead.length;
-        }
+        replayAvailable = tryRetainReplayChunk(deflateHead);
         const dec = createInflate({ maxOutputLength: maxBytes });
         attachDecompressor(dec, true);
         const first = deflateHead;
@@ -543,13 +597,7 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
       return;
     }
     if (replayAvailable) {
-      if (replayBytes + wireChunk.length <= maxReplayBytes) {
-        replayChunks.push(wireChunk);
-        replayBytes += wireChunk.length;
-      } else {
-        replayAvailable = false;
-        replayChunks.length = 0;
-      }
+      tryRetainReplayChunk(wireChunk);
     }
     if (activeDecompressor) writeWire(activeDecompressor, wireChunk);
   });

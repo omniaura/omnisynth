@@ -1491,7 +1491,7 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       const wsValidArrOk = wsValidArr.curve !== null && wsValidArr.curve.length === 3;
       wsValidArr.curve = null;
       // AudioParam.setValueCurveAtTime must cap per-curve length, enforce cumulative 32M budget, and release on cancelScheduledValues.
-      const baseT = Math.ceil(reopened.currentTime) + 10;
+      const baseT = Math.ceil(reopened.currentTime) + 10_000;
       const curveGain = reopened.createGain();
       let paramHugeBlocked = false;
       try {
@@ -1514,13 +1514,15 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       curveGain.gain.setValueCurveAtTime(new Float32Array([0, 1]), baseT, 1);
       curveGain.gain.cancelScheduledValues(0);
       // Repeated small 2-sample curves must hit MAX_AUDIOPARAM_CURVE_EVENTS (65,536) instead of growing tracking metadata unboundedly.
-      const tinyCurveGain = reopened.createGain();
+      // Use OfflineAudioContext (frozen currentTime = 0) so slow CI runners cannot race wall-clock currentTime clamping.
+      const tinyCurveCtx = new OfflineAudioContext(1, 44100, 44100);
+      const tinyCurveGain = tinyCurveCtx.createGain();
       const tinyCurve = new Float32Array([0, 1]);
       let paramEventCapBlocked = false;
       let tinyEvents = 0;
       try {
         for (let i = 0; i < 66_000; i++) {
-          tinyCurveGain.gain.setValueCurveAtTime(tinyCurve, baseT + i * 2, 1);
+          tinyCurveGain.gain.setValueCurveAtTime(tinyCurve, 1 + i * 2, 1);
           tinyEvents++;
         }
       } catch {

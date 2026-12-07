@@ -1746,20 +1746,20 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       }
     };
 
-      const maxVertexAttribsByContext = new _WeakMap<object, number>();
-      const syncVaoAttribBinding = (ctx: unknown, index: number): void => {
-        if (!origGetVertexAttrib || !origGetParam) return;
-        const vao = getBound(ctx, 0x85b5 /* VERTEX_ARRAY_BINDING */);
-        if (!vao || !ctx || typeof ctx !== "object") return;
-        try {
-          let maxAttribs = _ReflectApply(_WeakMapGet, maxVertexAttribsByContext, [ctx]) as number | undefined;
-          if (maxAttribs === undefined) {
-            maxAttribs = _Number(_ReflectApply(origGetParam, ctx, [0x8869 /* MAX_VERTEX_ATTRIBS */]));
-            if (_isFinite(maxAttribs)) {
-              _ReflectApply(_WeakMapSet, maxVertexAttribsByContext, [ctx, maxAttribs]);
-            }
+    const maxVertexAttribsByContext = new _WeakMap<object, number>();
+    const syncVaoAttribBinding = (ctx: unknown, index: number): void => {
+      if (!origGetVertexAttrib || !origGetParam) return;
+      const vao = getBound(ctx, 0x85b5 /* VERTEX_ARRAY_BINDING */);
+      if (!vao || !ctx || typeof ctx !== "object") return;
+      try {
+        let maxAttribs = _ReflectApply(_WeakMapGet, maxVertexAttribsByContext, [ctx]) as number | undefined;
+        if (maxAttribs === undefined) {
+          maxAttribs = _Number(_ReflectApply(origGetParam, ctx, [0x8869 /* MAX_VERTEX_ATTRIBS */]));
+          if (_isFinite(maxAttribs) && maxAttribs > 0) {
+            _ReflectApply(_WeakMapSet, maxVertexAttribsByContext, [ctx, maxAttribs]);
           }
-          if (!_isFinite(maxAttribs) || index < 0 || index >= maxAttribs) return;
+        }
+        if (!_isFinite(maxAttribs) || index < 0 || index >= maxAttribs) return;
         const bound = _ReflectApply(origGetVertexAttrib, ctx, [
           index,
           0x889f /* VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */,

@@ -141,7 +141,10 @@ test("strudel iframe enforces pre-allocation TimeSpan/CPS/reverb/audio/live-tick
 test("desktop Electron and CLI render hosts block drive-by Chromium downloads, neutralize service workers, and validate audio containers pre-decode", () => {
   const mainSrc = read("electron/main.ts");
   assert.match(mainSrc, /session\.defaultSession\.on\("will-download"/);
-  assert.match(mainSrc, /clearStorageData\(\{\s*origin:\s*`http:\/\/127\.0\.0\.1:\$\{info\.port\}`[\s\S]*?storages:\s*\["serviceworkers"\]/);
+  assert.match(
+    mainSrc,
+    /clearStorageData\(\{\s*origin:\s*`http:\/\/127\.0\.0\.1:\$\{info\.port\}`[\s\S]*?storages:\s*\["serviceworkers"\][\s\S]*?catch\s*\([^)]+\)\s*\{[\s\S]*?bridge\.stop\(\);[\s\S]*?app\.quit\(\);[\s\S]*?return;/,
+  );
   assert.match(read("electron/bridge.ts"), /req\.headers\["service-worker"\]/);
   const electronHostSrc = read("cli/electron-host.ts");
   assert.match(electronHostSrc, /ses\.on\("will-download",\s*onWillDownload\)/);

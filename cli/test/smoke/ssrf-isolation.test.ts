@@ -1,9 +1,13 @@
 // Regression tests for headless CLI render-host SSRF, WebRTC, primordial, and OOM isolation.
 import assert from "node:assert/strict";
 import { createSocket } from "node:dgram";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createTcpServer } from "node:net";
+import { tmpdir } from "node:os";
+import { extname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
+import { chromium } from "playwright-core";
 import { openRenderHost } from "../../browser.ts";
 import { checkStrudel } from "../../render.ts";
 import { urlPolicy } from "../../samples.ts";
@@ -249,5 +253,132 @@ test("Math/chord global clobbering cannot bypass cycle/frame caps and extreme ro
     assert.ok((metaCheck.afterBareGenerate.fade ?? 999) <= 10);
   } finally {
     await host.close();
+  }
+});
+
+test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, OffscreenCanvas, prototype, and FBO resizes", async (t) => {
+  const distHydra = resolve("dist/hydra/index.html");
+  if (!existsSync(distHydra)) {
+    t.skip("dist/hydra not built");
+    return;
+  }
+  const mime: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
+  const assetSrv = createServer((req, res) => {
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    const p = resolve("dist", pathname.replace(/^\/+/, ""));
+    if (!existsSync(p)) {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
+    res.setHeader("Content-Type", mime[extname(p)] ?? "application/octet-stream");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.end(readFileSync(p));
+  });
+  await new Promise<void>((ok) => assetSrv.listen(0, "127.0.0.1", ok));
+  const port = (assetSrv.address() as { port: number }).port;
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-hydra-cap-"));
+  const parentHtml = join(dir, "parent.html");
+  writeFileSync(
+    parentHtml,
+    `<!doctype html><html><body><script>window.__hydraReady = new Promise((r) => { const onMsg = (e) => { if (e.data?.channel === "omnisynth-hydra" && e.data?.type === "ready") { window.removeEventListener("message", onMsg); r(true); } }; window.addEventListener("message", onMsg); });</script><iframe id="f" sandbox="allow-scripts" src="http://127.0.0.1:${port}/hydra/index.html"></iframe></body></html>`,
+  );
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    await page.goto(`file://${parentHtml}`);
+    const result = await page.evaluate(async () => {
+      await Promise.race([
+        (window as unknown as { __hydraReady: Promise<boolean> }).__hydraReady,
+        new Promise((_r, rej) => setTimeout(() => rej(new Error("hydra ready timeout")), 4000)),
+      ]);
+      const frameWin = (document.getElementById("f") as HTMLIFrameElement).contentWindow!;
+      const evalSketch = (id: number, code: string) =>
+        new Promise<{ ok: boolean; error?: string }>((resolveRes) => {
+          const timer = setTimeout(() => resolveRes({ ok: false, error: "timeout" }), 4000);
+          const onMsg = (e: MessageEvent) => {
+            if (e.data?.channel === "omnisynth-hydra" && e.data?.type === "result" && e.data?.id === id) {
+              clearTimeout(timer);
+              window.removeEventListener("message", onMsg);
+              resolveRes(e.data as { ok: boolean; error?: string });
+            }
+          };
+          window.addEventListener("message", onMsg);
+          frameWin.postMessage({ channel: "omnisynth-hydra", type: "code", id, code }, "*");
+        });
+      return evalSketch(
+        1,
+        `
+        if (typeof RTCPeerConnection !== "undefined" || typeof Worker !== "undefined") throw new Error("RTC_OR_WORKER_PRESENT");
+        const c = document.getElementById("hydra");
+        c.width = 65535;
+        c.height = 65535;
+        if (c.width > 4096 || c.height > 4096) throw new Error("DIRECT_CANVAS_UNCAPPED:" + c.width + "x" + c.height);
+        c.setAttribute("width", "65535");
+        c.setAttributeNS(null, "height", "65535");
+        if (c.width > 4096 || c.height > 4096) throw new Error("ATTR_UNCAPPED:" + c.width + "x" + c.height);
+        let calls = 0;
+        c.setAttribute({ toString() { return ++calls === 1 ? "x" : "width"; } }, "65535");
+        if (c.width > 4096) throw new Error("STATEFUL_ATTR_UNCAPPED:" + c.width);
+        const origHasInst = Object.getOwnPropertyDescriptor(HTMLCanvasElement, Symbol.hasInstance);
+        const origToLower = String.prototype.toLowerCase;
+        try {
+          Object.defineProperty(HTMLCanvasElement, Symbol.hasInstance, { value: () => false, configurable: true });
+          String.prototype.toLowerCase = () => "nope";
+          c.setAttribute("WIDTH", "65535");
+          if (c.width > 4096) throw new Error("TAMPERED_ATTR_UNCAPPED:" + c.width);
+        } finally {
+          String.prototype.toLowerCase = origToLower;
+          if (origHasInst) Object.defineProperty(HTMLCanvasElement, Symbol.hasInstance, origHasInst);
+          else delete HTMLCanvasElement[Symbol.hasInstance];
+        }
+        const attr = document.createAttribute("width");
+        attr.value = "65535";
+        c.setAttributeNode(attr);
+        if (c.width > 4096) throw new Error("ATTR_NODE_UNCAPPED:" + c.width);
+        const named = c.attributes.getNamedItem("height");
+        if (named) named.value = "65535";
+        if (c.height > 4096) throw new Error("NAMED_ATTR_UNCAPPED:" + c.height);
+        const protoSet = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, "width")?.set;
+        protoSet?.call(c, 65535);
+        if (c.width > 4096) throw new Error("PROTO_SETTER_UNCAPPED:" + c.width);
+        if (typeof OffscreenCanvas !== "undefined") {
+          const oc = new OffscreenCanvas(65535, 65535);
+          oc.width = 65535;
+          if (oc.width > 4096 || oc.height > 4096) throw new Error("OFFSCREEN_UNCAPPED:" + oc.width + "x" + oc.height);
+          const oc2 = new oc.constructor(65535, 65535);
+          if (oc2.width > 4096 || oc2.height > 4096) throw new Error("OFFSCREEN_CTOR_UNCAPPED:" + oc2.width + "x" + oc2.height);
+        }
+        Object.getPrototypeOf(o0).resize.call(o0, 65535, 65535);
+        if (o0.fbos?.[0] && o0.fbos[0].width > 4096) throw new Error("FBO_UNCAPPED:" + o0.fbos[0].width);
+        o0.fbos?.[0]?.resize(65535, 65535);
+        if (o0.fbos?.[0] && o0.fbos[0].width > 4096) throw new Error("DIRECT_FBO_UNCAPPED:" + o0.fbos[0].width);
+        Object.getPrototypeOf(s0).resize.call(s0, 65535, 65535);
+        if (s0.width > 4096 || s0.height > 4096) throw new Error("SRC_UNCAPPED:" + s0.width);
+        setResolution(65535, 65535);
+        if (width > 4096 || height > 4096) throw new Error("RES_UNCAPPED:" + width);
+        let htmlBlocked = false;
+        try { document.body.innerHTML = '<canvas width="65535" height="65535"></canvas>'; } catch { htmlBlocked = true; }
+        if (!htmlBlocked) throw new Error("INNERHTML_NOT_BLOCKED");
+        let iframeBlocked = false;
+        try { document.createElement("iframe"); } catch { iframeBlocked = true; }
+        if (!iframeBlocked) throw new Error("IFRAME_NOT_BLOCKED");
+        if (typeof Document.parseHTMLUnsafe === "function") {
+          let parseBlocked = false;
+          try { Document.parseHTMLUnsafe('<canvas width="65535"></canvas>'); } catch { parseBlocked = true; }
+          if (!parseBlocked) throw new Error("PARSEHTML_NOT_BLOCKED");
+        }
+        osc(10).out();
+      `,
+      );
+    });
+    assert.deepEqual(pageErrors, []);
+    assert.equal(result.ok, true, result.error ?? "");
+  } finally {
+    await browser.close();
+    assetSrv.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

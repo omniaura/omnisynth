@@ -17,6 +17,8 @@ const _ObjectHasOwn = Object.hasOwn;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _Number = Number;
+const _String = String;
 const _isSafeInteger = Number.isSafeInteger;
 const _isFinite = Number.isFinite;
 const _isArray = Array.isArray;
@@ -24,6 +26,20 @@ const _MathMax = Math.max;
 const _MathMin = Math.min;
 const _MathFloor = Math.floor;
 const _Function = Function;
+const _Proxy = Proxy;
+const _ReflectApply = Reflect.apply;
+const _ReflectConstruct = Reflect.construct;
+const _StringToLowerCase = String.prototype.toLowerCase;
+const _StringLastIndexOf = String.prototype.lastIndexOf;
+const _StringSlice = String.prototype.slice;
+const _SetHas = Set.prototype.has;
+const MAX_HYDRA_DIM = 4096;
+const capDim = (v: unknown, fallback: number) => {
+  const n = typeof v === "number" && _isFinite(v) ? v : fallback;
+  return _MathMax(1, _MathMin(MAX_HYDRA_DIM, _MathFloor(n)));
+};
+const capDimValue = (v: unknown, fallback: number) => capDim(_Number(v), fallback);
+
 for (const blockedKey of [
   "RTCPeerConnection",
   "webkitRTCPeerConnection",
@@ -32,6 +48,7 @@ for (const blockedKey of [
   "RTCIceGatherer",
   "Worker",
   "SharedWorker",
+  "DOMParser",
 ]) {
   try {
     _ObjectDefineProperty(globalThis, blockedKey, { value: undefined, writable: false, configurable: false, enumerable: false });
@@ -42,6 +59,293 @@ for (const blockedKey of [
     }
   }
 }
+
+// Cap all native canvas bitmap sizing paths (direct setters, OffscreenCanvas, DOM attribute APIs,
+// raw HTML injection, and child-frame creation) at the prototype level before Hydra or any sketch runs.
+(() => {
+  const BLOCKED_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe"]);
+  const isCanvasDimAttr = (name: string): boolean => {
+    const lower = _ReflectApply(_StringToLowerCase, name, []);
+    return lower === "width" || lower === "height";
+  };
+  const isBlockedTag = (name: string): boolean => {
+    const lower = _ReflectApply(_StringToLowerCase, name, []);
+    const colon = _ReflectApply(_StringLastIndexOf, lower, [":"]);
+    const local = colon >= 0 ? _ReflectApply(_StringSlice, lower, [colon + 1]) : lower;
+    return _ReflectApply(_SetHas, BLOCKED_TAGS, [local]);
+  };
+  const capDimensionAccessor = (proto: object | undefined, prop: "width" | "height") => {
+    if (!proto) return undefined;
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, prop);
+    if (!desc?.get || !desc.set) return undefined;
+    const origGet = desc.get;
+    const origSet = desc.set;
+    _ObjectDefineProperty(proto, prop, {
+      configurable: false,
+      enumerable: desc.enumerable ?? true,
+      get(this: unknown) {
+        return _ReflectApply(origGet, this, []);
+      },
+      set(this: unknown, value: unknown) {
+        const current = _Number(_ReflectApply(origGet, this, []));
+        _ReflectApply(origSet, this, [capDimValue(value, _isFinite(current) && current > 0 ? current : 1)]);
+      },
+    });
+    return origGet;
+  };
+  const CanvasCtor = typeof HTMLCanvasElement !== "undefined" ? HTMLCanvasElement : undefined;
+  const AttrCtor = typeof Attr !== "undefined" ? Attr : undefined;
+  const origCanvasWidthGet = CanvasCtor ? capDimensionAccessor(CanvasCtor.prototype, "width") : undefined;
+  if (CanvasCtor) {
+    capDimensionAccessor(CanvasCtor.prototype, "height");
+  }
+  const isNativeCanvas = (value: unknown): boolean => {
+    if (!origCanvasWidthGet || !value || typeof value !== "object") return false;
+    try {
+      _ReflectApply(origCanvasWidthGet, value, []);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const NativeOffscreenCanvas = typeof OffscreenCanvas !== "undefined" ? OffscreenCanvas : undefined;
+  if (NativeOffscreenCanvas) {
+    capDimensionAccessor(NativeOffscreenCanvas.prototype, "width");
+    capDimensionAccessor(NativeOffscreenCanvas.prototype, "height");
+    const CappedOffscreenCanvas: typeof OffscreenCanvas = new _Proxy(NativeOffscreenCanvas, {
+      construct(target, argArray, newTarget): OffscreenCanvas {
+        const w = capDimValue(argArray[0], 1);
+        const h = capDimValue(argArray[1], 1);
+        return _ReflectConstruct(target, [w, h], newTarget === CappedOffscreenCanvas ? target : newTarget) as OffscreenCanvas;
+      },
+    });
+    _ObjectDefineProperty(NativeOffscreenCanvas.prototype, "constructor", {
+      value: CappedOffscreenCanvas,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+    _ObjectDefineProperty(globalThis, "OffscreenCanvas", {
+      value: CappedOffscreenCanvas,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+  }
+  const origAttrValueDesc = AttrCtor ? _ObjectGetOwnPropertyDescriptor(AttrCtor.prototype, "value") : undefined;
+  const origAttrOwnerGet = AttrCtor ? _ObjectGetOwnPropertyDescriptor(AttrCtor.prototype, "ownerElement")?.get : undefined;
+  const origAttrLocalNameGet = AttrCtor ? _ObjectGetOwnPropertyDescriptor(AttrCtor.prototype, "localName")?.get : undefined;
+  const origAttrNsGet = AttrCtor ? _ObjectGetOwnPropertyDescriptor(AttrCtor.prototype, "namespaceURI")?.get : undefined;
+  const readNativeAttrMeta = (value: unknown): { owner: unknown; localName: string; ns: string | null } | null => {
+    if (!origAttrLocalNameGet || !origAttrOwnerGet || !origAttrNsGet || !value || typeof value !== "object") return null;
+    try {
+      const localName = _String(_ReflectApply(origAttrLocalNameGet, value, []));
+      const owner = _ReflectApply(origAttrOwnerGet, value, []);
+      const nsVal = _ReflectApply(origAttrNsGet, value, []);
+      return { owner, localName, ns: nsVal == null ? null : _String(nsVal) };
+    } catch {
+      return null;
+    }
+  };
+  const clampAttrIfCanvasDim = (attr: unknown) => {
+    if (!origAttrValueDesc?.get || !origAttrValueDesc.set) return;
+    const meta = readNativeAttrMeta(attr);
+    if (meta && !meta.ns && isCanvasDimAttr(meta.localName)) {
+      const cur = _ReflectApply(origAttrValueDesc.get, attr, []);
+      _ReflectApply(origAttrValueDesc.set, attr, [_String(capDimValue(cur, 1))]);
+    }
+  };
+  const disableHtmlSetter = (proto: object | undefined, prop: string) => {
+    if (!proto) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, prop);
+    if (!desc?.get) return;
+    const origGet = desc.get;
+    _ObjectDefineProperty(proto, prop, {
+      configurable: false,
+      enumerable: desc.enumerable ?? true,
+      get(this: unknown) {
+        return _ReflectApply(origGet, this, []);
+      },
+      set() {
+        throw new Error(`Setting ${prop} is disabled in the Hydra frame.`);
+      },
+    });
+  };
+  const disableMethod = (target: object | undefined, method: string, label: string) => {
+    if (!target) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(target, method);
+    if (!desc || typeof desc.value !== "function") return;
+    _ObjectDefineProperty(target, method, {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable ?? true,
+      value() {
+        throw new Error(`${label} is disabled in the Hydra frame.`);
+      },
+    });
+  };
+  if (typeof Element !== "undefined" && origCanvasWidthGet) {
+    const elemProto = Element.prototype;
+    const origSetAttr = elemProto.setAttribute;
+    _ObjectDefineProperty(elemProto, "setAttribute", {
+      configurable: false,
+      writable: false,
+      enumerable: true,
+      value(this: Element, name: string, value: string) {
+        const nameStr = _String(name);
+        if (isNativeCanvas(this) && isCanvasDimAttr(nameStr)) {
+          return _ReflectApply(origSetAttr, this, [nameStr, _String(capDimValue(value, 1))]);
+        }
+        return _ReflectApply(origSetAttr, this, [nameStr, value]);
+      },
+    });
+    const origSetAttrNS = elemProto.setAttributeNS;
+    _ObjectDefineProperty(elemProto, "setAttributeNS", {
+      configurable: false,
+      writable: false,
+      enumerable: true,
+      value(this: Element, ns: string | null, name: string, value: string) {
+        const nsStr = ns == null ? null : _String(ns);
+        const nameStr = _String(name);
+        if (isNativeCanvas(this) && !nsStr && isCanvasDimAttr(nameStr)) {
+          return _ReflectApply(origSetAttrNS, this, [nsStr, nameStr, _String(capDimValue(value, 1))]);
+        }
+        return _ReflectApply(origSetAttrNS, this, [nsStr, nameStr, value]);
+      },
+    });
+    const origSetAttrNode = elemProto.setAttributeNode;
+    _ObjectDefineProperty(elemProto, "setAttributeNode", {
+      configurable: false,
+      writable: false,
+      enumerable: true,
+      value(this: Element, attr: Attr) {
+        if (isNativeCanvas(this)) clampAttrIfCanvasDim(attr);
+        return _ReflectApply(origSetAttrNode, this, [attr]);
+      },
+    });
+    const origSetAttrNodeNS = elemProto.setAttributeNodeNS;
+    _ObjectDefineProperty(elemProto, "setAttributeNodeNS", {
+      configurable: false,
+      writable: false,
+      enumerable: true,
+      value(this: Element, attr: Attr) {
+        if (isNativeCanvas(this)) clampAttrIfCanvasDim(attr);
+        return _ReflectApply(origSetAttrNodeNS, this, [attr]);
+      },
+    });
+    if (AttrCtor && origAttrValueDesc?.get && origAttrValueDesc.set) {
+      const origGet = origAttrValueDesc.get;
+      const origSet = origAttrValueDesc.set;
+      _ObjectDefineProperty(AttrCtor.prototype, "value", {
+        configurable: false,
+        enumerable: origAttrValueDesc.enumerable ?? true,
+        get(this: Attr) {
+          return _ReflectApply(origGet, this, []);
+        },
+        set(this: Attr, value: string) {
+          const meta = readNativeAttrMeta(this);
+          if (meta && isNativeCanvas(meta.owner) && !meta.ns && isCanvasDimAttr(meta.localName)) {
+            _ReflectApply(origSet, this, [_String(capDimValue(value, 1))]);
+            return;
+          }
+          _ReflectApply(origSet, this, [value]);
+        },
+      });
+    }
+    if (typeof Node !== "undefined" && AttrCtor) {
+      for (const prop of ["nodeValue", "textContent"] as const) {
+        const desc = _ObjectGetOwnPropertyDescriptor(Node.prototype, prop);
+        if (desc?.get && desc.set) {
+          const origGet = desc.get;
+          const origSet = desc.set;
+          _ObjectDefineProperty(Node.prototype, prop, {
+            configurable: false,
+            enumerable: desc.enumerable ?? true,
+            get(this: Node) {
+              return _ReflectApply(origGet, this, []);
+            },
+            set(this: Node, value: string | null) {
+              const meta = readNativeAttrMeta(this);
+              if (meta && isNativeCanvas(meta.owner) && !meta.ns && isCanvasDimAttr(meta.localName)) {
+                _ReflectApply(origSet, this, [_String(capDimValue(value, 1))]);
+                return;
+              }
+              _ReflectApply(origSet, this, [value]);
+            },
+          });
+        }
+      }
+    }
+    if (typeof NamedNodeMap !== "undefined" && AttrCtor) {
+      for (const method of ["setNamedItem", "setNamedItemNS"] as const) {
+        const orig = NamedNodeMap.prototype[method];
+        if (typeof orig === "function") {
+          _ObjectDefineProperty(NamedNodeMap.prototype, method, {
+            configurable: false,
+            writable: false,
+            enumerable: true,
+            value(this: NamedNodeMap, attr: Attr) {
+              clampAttrIfCanvasDim(attr);
+              return _ReflectApply(orig, this, [attr]);
+            },
+          });
+        }
+      }
+    }
+    // Disable raw HTML parsing paths that could inject an oversized <canvas width="65535"> or <iframe>.
+    disableHtmlSetter(elemProto, "innerHTML");
+    disableHtmlSetter(elemProto, "outerHTML");
+    disableMethod(elemProto, "insertAdjacentHTML", "insertAdjacentHTML");
+    disableMethod(elemProto, "setHTMLUnsafe", "setHTMLUnsafe");
+  }
+  if (typeof ShadowRoot !== "undefined") {
+    disableHtmlSetter(ShadowRoot.prototype, "innerHTML");
+    disableMethod(ShadowRoot.prototype, "setHTMLUnsafe", "ShadowRoot.setHTMLUnsafe");
+  }
+  if (typeof Document !== "undefined") {
+    disableMethod(Document, "parseHTMLUnsafe", "Document.parseHTMLUnsafe");
+    disableMethod(Document.prototype, "write", "document.write");
+    disableMethod(Document.prototype, "writeln", "document.writeln");
+    const origCreateElement = Document.prototype.createElement;
+    if (typeof origCreateElement === "function") {
+      _ObjectDefineProperty(Document.prototype, "createElement", {
+        configurable: false,
+        writable: false,
+        enumerable: true,
+        value(this: Document, tagName: string, options?: ElementCreationOptions) {
+          const tagStr = _String(tagName);
+          if (isBlockedTag(tagStr)) {
+            throw new Error(`Creating <${tagStr}> elements is disabled in the Hydra frame.`);
+          }
+          return options === undefined
+            ? _ReflectApply(origCreateElement, this, [tagStr])
+            : _ReflectApply(origCreateElement, this, [tagStr, options]);
+        },
+      });
+    }
+    const origCreateElementNS = Document.prototype.createElementNS;
+    if (typeof origCreateElementNS === "function") {
+      _ObjectDefineProperty(Document.prototype, "createElementNS", {
+        configurable: false,
+        writable: false,
+        enumerable: true,
+        value(this: Document, ns: string | null, qualifiedName: string, options?: ElementCreationOptions) {
+          const nsStr = ns == null ? null : _String(ns);
+          const nameStr = _String(qualifiedName);
+          if (isBlockedTag(nameStr)) {
+            throw new Error(`Creating <${nameStr}> elements is disabled in the Hydra frame.`);
+          }
+          return options === undefined
+            ? _ReflectApply(origCreateElementNS, this, [nsStr, nameStr])
+            : _ReflectApply(origCreateElementNS, this, [nsStr, nameStr, options]);
+        },
+      });
+    }
+  }
+  if (typeof Range !== "undefined") {
+    disableMethod(Range.prototype, "createContextualFragment", "Range.createContextualFragment");
+  }
+})();
 // Only the app may drive this frame: its file:// window in production or the
 // Vite dev server. The asset server's CSP frame-ancestors allows the same set.
 const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420"]);
@@ -62,12 +366,6 @@ interface HydraSynth {
   [fn: string]: unknown;
   hush: () => void;
 }
-
-const MAX_HYDRA_DIM = 4096;
-const capDim = (v: unknown, fallback: number) => {
-  const n = typeof v === "number" && _isFinite(v) ? v : fallback;
-  return _MathMax(1, _MathMin(MAX_HYDRA_DIM, _MathFloor(n)));
-};
 
 const canvas = document.getElementById("hydra") as HTMLCanvasElement;
 canvas.width = capDim(window.innerWidth, 1);
@@ -115,7 +413,7 @@ const wrapMethodCapped = (target: object, method: "resize" | "setResolution") =>
     writable: false,
     enumerable: desc.enumerable ?? false,
     value(this: unknown, w: unknown, h: unknown) {
-      return orig.call(this, capDim(w, canvas.width), capDim(h, canvas.height));
+      return _ReflectApply(orig, this, [capDim(w, canvas.width), capDim(h, canvas.height)]);
     },
   });
   if (!seen) {

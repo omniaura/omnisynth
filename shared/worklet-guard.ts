@@ -438,9 +438,11 @@ export function createWorkletSpecifierExtractor(): WorkletSpecifierExtractor {
       // Braces
       if (c === 123) {
         pushTok("punct", "{", curDepth);
+        const inObj = braceLen > 0 && braceStack[braceLen - 1] === "expr";
+        const colonIsObj = prevValue === ":" && (inObj || parenLen > 0 || bracketDepth > 0);
         const isObjBrace =
           (prevKind === "punct" &&
-            (prevValue === ":" || prevValue === "${" || Boolean(OBJ_PUNCT[prevValue]))) ||
+            (prevValue === "${" || (prevValue === ":" ? colonIsObj : Boolean(OBJ_PUNCT[prevValue])))) ||
           (prevKind === "ident" && Boolean(OBJ_KEYWORDS[prevValue]));
         braceStack[braceLen++] = isObjBrace ? "expr" : "block";
         i++;

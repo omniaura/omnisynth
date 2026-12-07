@@ -2045,6 +2045,20 @@ test("Pass 16: mutable audio sample budget accounting, Web Audio safety bounds, 
   assert.equal(audioBudget.objectSamples(nodeA), 0);
   assert.equal(registered.size, 0);
 
+  // Replacing an existing mutable record via commitObject must subtract the prior reservation without leaking.
+  const nodeDup = {};
+  const rbDup1 = audioBudget.reserve(300, "DelayNode");
+  audioBudget.commitObject(nodeDup, 300, rbDup1);
+  assert.equal(audioBudget.liveSamples(), 300);
+  const rbDup2 = audioBudget.reserve(450, "DelayNode");
+  audioBudget.commitObject(nodeDup, 450, rbDup2);
+  assert.equal(audioBudget.liveSamples(), 450);
+  assert.equal(audioBudget.objectSamples(nodeDup), 450);
+  assert.equal(registered.size, 1);
+  audioBudget.releaseObject(nodeDup);
+  assert.equal(audioBudget.liveSamples(), 0);
+  assert.equal(registered.size, 0);
+
   // FinalizationRegistry releases samples on GC.
   const nodeB = {};
   const rbB = audioBudget.reserve(500, "DelayNode");

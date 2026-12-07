@@ -567,12 +567,21 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
           idToctouBlocked = true;
         }
         if (!idToctouBlocked) throw new Error("IMAGEDATA_TOCTOU_NOT_REJECTED");
-        // HTMLCanvasElement.prototype.transferControlToOffscreen transfers budget accounting to the OffscreenCanvas.
+        // HTMLCanvasElement.prototype.transferControlToOffscreen transfers backing-store accounting exclusively to OffscreenCanvas:
+        // resizing the returned OffscreenCanvas replaces (never double-charges) the single backing store, shrinking releases it,
+        // and attempting to resize the transferred HTMLCanvasElement throws InvalidStateError without inflating the budget.
         const tcCanvas = document.createElement("canvas");
-        tcCanvas.width = 256;
-        tcCanvas.height = 256;
+        tcCanvas.width = 4096;
+        tcCanvas.height = 4096;
         const tcOff = tcCanvas.transferControlToOffscreen();
-        if (tcOff.width !== 256 || tcOff.height !== 256) throw new Error("HYDRA_TCTO_DIMS_MISMATCH");
+        if (tcOff.width !== 4096 || tcOff.height !== 4096) throw new Error("HYDRA_TCTO_DIMS_MISMATCH");
+        let tcCanvasResizeBlocked = false;
+        try { tcCanvas.width = 2048; } catch { tcCanvasResizeBlocked = true; }
+        if (!tcCanvasResizeBlocked) throw new Error("HYDRA_TCTO_CANVAS_RESIZE_NOT_REJECTED");
+        tcOff.width = 4096;
+        tcOff.height = 4096;
+        tcOff.width = 1;
+        tcOff.height = 1;
         // HTMLCanvasElement.prototype.captureStream & newly blocked browser APIs must be disabled in Hydra.
         let csBlocked = false;
         try { probe.captureStream(); } catch { csBlocked = true; }
@@ -650,7 +659,31 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       const bmBlobExplicit = await createImageBitmap(blob, { resizeWidth: 16, resizeHeight: 16 });
       const rBlob = { w: bmBlobExplicit.width, h: bmBlobExplicit.height };
       bmBlobExplicit.close();
-      return { r1, r2, r3, r4, unresizedBlocked, emptyOptsBlocked, blobOneSidedBlocked, blobUnresizedBlocked, rBlob };
+      // Float16 ImageData copies via createImageData(imagedata) must account at 8 bytes/pixel (filling 768 MiB in <= 6 copies of 4096x4096).
+      const f16Canvas = document.createElement("canvas");
+      const f16Ctx = f16Canvas.getContext("2d");
+      let f16Checked = false;
+      let f16CumBlocked = false;
+      let f16CopiesCount = 0;
+      if (f16Ctx) {
+        let f16Src: ImageData | null = null;
+        try {
+          f16Src = new ImageData(4096, 4096, { pixelFormat: "rgba-float16" } as ImageDataSettings);
+          f16Checked = (f16Src as unknown as { pixelFormat?: string }).pixelFormat === "rgba-float16";
+        } catch {
+          f16Checked = false;
+        }
+        if (f16Checked && f16Src) {
+          const copies: ImageData[] = [f16Src];
+          try {
+            for (let i = 0; i < 7; i++) copies.push(f16Ctx.createImageData(f16Src));
+          } catch {
+            f16CumBlocked = true;
+          }
+          f16CopiesCount = copies.length;
+        }
+      }
+      return { r1, r2, r3, r4, unresizedBlocked, emptyOptsBlocked, blobOneSidedBlocked, blobUnresizedBlocked, rBlob, f16Checked, f16CumBlocked, f16CopiesCount };
     });
     assert.ok(bitmapCheck.r1.w <= 4096 && bitmapCheck.r1.h <= 4096, `createImageBitmap resize uncapped: ${JSON.stringify(bitmapCheck.r1)}`);
     assert.ok(bitmapCheck.r2.w <= 4096 && bitmapCheck.r2.h <= 4096, `createImageBitmap crop uncapped: ${JSON.stringify(bitmapCheck.r2)}`);
@@ -661,6 +694,10 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.equal(bitmapCheck.blobOneSidedBlocked, true, "one-sided Blob resize must be rejected");
     assert.equal(bitmapCheck.blobUnresizedBlocked, true, "unresized Blob without dimensions must be rejected");
     assert.deepEqual(bitmapCheck.rBlob, { w: 16, h: 16 });
+    if (bitmapCheck.f16Checked) {
+      assert.equal(bitmapCheck.f16CumBlocked, true, "float16 createImageData copies must hit cumulative 768 MiB budget");
+      assert.ok(bitmapCheck.f16CopiesCount <= 6, `float16 copies undercounted at 4 bpp: ${bitmapCheck.f16CopiesCount}`);
+    }
     assert.deepEqual(pageErrors, []);
     assert.equal(result.ok, true, result.error ?? "");
   } finally {
@@ -1355,6 +1392,20 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       } catch {
         chEscBlocked = true;
       }
+      // Repeated retained PeriodicWave allocations (via both createPeriodicWave and constructor) must enforce the cumulative 32M budget.
+      const pwReal = new Float32Array(65536);
+      const pwImag = new Float32Array(65536);
+      const pwKept: PeriodicWave[] = [];
+      let pwCumBlocked = false;
+      try {
+        for (let i = 0; i < 300; i++) {
+          pwKept.push(i % 2 === 0 ? reopened.createPeriodicWave(pwReal, pwImag) : new PeriodicWave(reopened, { real: pwReal, imag: pwImag }));
+        }
+      } catch {
+        pwCumBlocked = true;
+      }
+      const pwKeptCount = pwKept.length;
+      pwKept.length = 0;
       await reopened.close();
       return {
         blocked,
@@ -1363,6 +1414,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         delayToctouSafe,
         pwIterBlocked,
         okPw,
+        pwCumBlocked,
+        pwKeptCount,
         adjustFast,
         convReuseBlocked,
         convsCreated,
@@ -1376,6 +1429,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     assert.equal(ctxCapCheck.delayToctouSafe, true, "createDelay must coerce maxDelayTime only once");
     assert.equal(ctxCapCheck.pwIterBlocked, true, "oversized iterable PeriodicWave must be blocked");
     assert.equal(ctxCapCheck.okPw, true, "valid PeriodicWave must succeed");
+    assert.equal(ctxCapCheck.pwCumBlocked, true, "repeated retained PeriodicWave allocations must hit cumulative 32M sample budget");
+    assert.ok(ctxCapCheck.pwKeptCount > 0 && ctxCapCheck.pwKeptCount < 300, `unexpected PeriodicWave cap count: ${ctxCapCheck.pwKeptCount}`);
     assert.equal(ctxCapCheck.adjustFast, true, "adjustLength must clamp extreme durations");
     assert.equal(ctxCapCheck.convReuseBlocked, true, "ConvolverNode IR reuse bomb must hit cumulative 32M budget");
     assert.ok(ctxCapCheck.convsCreated > 0 && ctxCapCheck.convsCreated < 10, `unexpected ConvolverNode count: ${ctxCapCheck.convsCreated}`);

@@ -52,6 +52,9 @@ const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
 const _WeakMapSet = WeakMap.prototype.set;
 const _WeakMapDelete = WeakMap.prototype.delete;
+const _WeakSet = WeakSet;
+const _WeakSetAdd = WeakSet.prototype.add;
+const _WeakSetHas = WeakSet.prototype.has;
 const _FinalizationRegistry = typeof FinalizationRegistry === "function" ? FinalizationRegistry : null;
 const _frRegister = _FinalizationRegistry ? _FinalizationRegistry.prototype.register : null;
 const _frUnregister = _FinalizationRegistry ? _FinalizationRegistry.prototype.unregister : null;
@@ -505,6 +508,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   const origCanvasHeightDesc = CanvasCtor ? _ObjectGetOwnPropertyDescriptor(CanvasCtor.prototype, "height") : undefined;
   const origCanvasWidthGet = origCanvasWidthDesc?.get;
   const origCanvasHeightGet = origCanvasHeightDesc?.get;
+  const transferredCanvases = new _WeakSet<object>();
 
   const capCanvasDimensionAccessor = (
     proto: object | undefined,
@@ -526,6 +530,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       set(this: object, value: unknown) {
         const current = _Number(_ReflectApply(origGet, this, []));
         const clamped = capDimValue(value, _isFinite(current) && current > 0 ? current : 1);
+        if (_ReflectApply(_WeakSetHas, transferredCanvases, [this])) {
+          // Backing store ownership transferred to OffscreenCanvas; native setter throws InvalidStateError.
+          _ReflectApply(origSet, this, [clamped]);
+          return;
+        }
         const otherRaw = otherGet ? _Number(_ReflectApply(otherGet, this, [])) : 1;
         const other = _isFinite(otherRaw) && otherRaw > 0 ? otherRaw : 1;
         const bytes = clamped * other * 4;
@@ -591,12 +600,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const rollbackExtra = graphicsBudget.reserve(extra, "transferControlToOffscreen");
           try {
             const oc = _ReflectApply(origTransferControl, this, []) as OffscreenCanvas;
-            // Transfer the backing-store reservation cleanly from the canvas to the returned OffscreenCanvas.
+            // Per HTML Canvas spec, transferControlToOffscreen moves backing-store ownership and
+            // resizing exclusively to the returned OffscreenCanvas (subsequent HTMLCanvasElement
+            // width/height resizes throw InvalidStateError). Move accounting onto `oc` so resizes
+            // on `oc` replace this single reservation and shrinking/GC of `oc` releases it cleanly.
+            _ReflectApply(_WeakSetAdd, transferredCanvases, [this]);
+            graphicsBudget.releaseObject(this);
             rollbackExtra();
-            if (bytes !== prevBytes) {
-              graphicsBudget.prepareObjectUpdate(this, bytes, "transferControlToOffscreen").commit();
+            if (oc && typeof oc === "object" && bytes > 0) {
+              const ocRollback = graphicsBudget.reserve(bytes, "transferControlToOffscreen");
+              graphicsBudget.commit(oc, bytes, ocRollback);
             }
-            return oc;
             return oc;
           } catch (err) {
             rollbackExtra();
@@ -619,7 +633,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   };
 
   const prepareCanvasAttrBudget = (canvas: object, attrName: string, clampedStr: string) => {
-    if (!origCanvasWidthGet || !origCanvasHeightGet) return { commit() {}, rollback() {} };
+    if (!origCanvasWidthGet || !origCanvasHeightGet || _ReflectApply(_WeakSetHas, transferredCanvases, [canvas])) {
+      return { commit() {}, rollback() {} };
+    }
     const lower = _ReflectApply(_StringToLowerCase, attrName, []);
     const nextDim = _Number(clampedStr);
     const curW = _Number(_ReflectApply(origCanvasWidthGet, canvas, []));
@@ -690,6 +706,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   const origImageDataHeightGet = NativeImageData
     ? _ObjectGetOwnPropertyDescriptor(NativeImageData.prototype, "height")?.get
     : undefined;
+  const origImageDataPixelFormatGet = NativeImageData
+    ? _ObjectGetOwnPropertyDescriptor(NativeImageData.prototype, "pixelFormat")?.get
+    : undefined;
   const sanitizeImageDataSettings = (raw: unknown): { settings: unknown; bpp: number } => {
     if (raw == null || typeof raw !== "object") return { settings: raw, bpp: 4 };
     const rec = raw as Record<string, unknown>;
@@ -749,7 +768,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const { settings: cleanSettings, bpp } = hasSettings
             ? sanitizeImageDataSettings(argArray[3])
             : { settings: undefined, bpp: 4 };
-          const bytes = _isFinite(sw) && sw > 0 && estH > 0 ? _MathFloor(sw * estH) * bpp : 0;
+          const calcBytes = _isFinite(sw) && sw > 0 && estH > 0 ? _MathFloor(sw * estH) * bpp : 0;
+          const bytes = _MathMax(calcBytes, bufferSourceByteLength(data));
           const rollback = graphicsBudget.reserve(bytes, "ImageData");
           try {
             const fwd = hasSh
@@ -852,21 +872,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             w = 0;
             h = 0;
           }
-          const bytes = _isFinite(w) && _isFinite(h) && w > 0 && h > 0 ? _MathMin(w, maxDim) * _MathMin(h, maxDim) * 4 : 0;
+          let bpp = 4;
+          if (origImageDataPixelFormatGet) {
+            try {
+              bpp = _ReflectApply(origImageDataPixelFormatGet, args[0], []) === "rgba-float16" ? 8 : 4;
+            } catch {
+              bpp = 8;
+            }
+          }
+          const bytes = _isFinite(w) && _isFinite(h) && w > 0 && h > 0 ? _MathMin(w, maxDim) * _MathMin(h, maxDim) * bpp : 0;
           const rollback = graphicsBudget.reserve(bytes, "createImageData");
           try {
-            let bpp = 4;
-            const pixelFormatGet = NativeImageData
-              ? _ObjectGetOwnPropertyDescriptor(NativeImageData.prototype, "pixelFormat")?.get
-              : undefined;
-            if (pixelFormatGet) {
-              try {
-                bpp = _ReflectApply(pixelFormatGet, args[0], []) === "rgba-float16" ? 8 : 4;
-              } catch {
-                bpp = 8;
-              }
-            }
-            const bytes = _isFinite(w) && _isFinite(h) && w > 0 && h > 0 ? _MathMin(w, maxDim) * _MathMin(h, maxDim) * bpp : 0;
+            const id = _ReflectApply(orig, this, [args[0]]);
             graphicsBudget.commit(id, bytes, rollback);
             return id;
           } catch (err) {

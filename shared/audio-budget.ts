@@ -1638,13 +1638,26 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           if (arguments.length < 2) return _ReflectApply(origCreatePeriodicWave, this, arguments);
           const cleanReal = sanitizePeriodicWaveSequence(real, "PeriodicWave real");
           const cleanImag = sanitizePeriodicWaveSequence(imag, "PeriodicWave imag");
+          const lenOf = (v: unknown) => readTypedArrayLength(v) ?? (_ArrayIsArray(v) ? (v as unknown[]).length : 0);
+          const samples = computeAudioSampleCount(2, _MathMax(lenOf(cleanReal), lenOf(cleanImag)));
+          let fwd: unknown[];
           if (arguments.length >= 3 && constraints != null && typeof constraints === "object") {
             const cleanConstraints = _ObjectCreate(null) as Record<string, unknown>;
             const rec = constraints as Record<string, unknown>;
             if (rec.disableNormalization !== undefined) cleanConstraints.disableNormalization = _Boolean(rec.disableNormalization);
-            return _ReflectApply(origCreatePeriodicWave, this, [cleanReal, cleanImag, cleanConstraints]);
+            fwd = [cleanReal, cleanImag, cleanConstraints];
+          } else {
+            fwd = [cleanReal, cleanImag];
           }
-          return _ReflectApply(origCreatePeriodicWave, this, [cleanReal, cleanImag]);
+          const rollback = budget.reserve(samples, "createPeriodicWave");
+          try {
+            const wave = _ReflectApply(origCreatePeriodicWave, this, fwd) as PeriodicWave;
+            budget.commit(wave, samples, rollback);
+            return wave;
+          } catch (err) {
+            rollback();
+            throw err;
+          }
         },
       });
     }
@@ -1885,20 +1898,20 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         if (argArray.length >= 2 && argArray[1] != null && typeof argArray[1] === "object") {
           const rec = argArray[1] as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
-            if (rec.real !== undefined) clean.real = sanitizePeriodicWaveSequence(rec.real, "PeriodicWave real");
-            if (rec.imag !== undefined) clean.imag = sanitizePeriodicWaveSequence(rec.imag, "PeriodicWave imag");
-            if (rec.disableNormalization !== undefined) clean.disableNormalization = _Boolean(rec.disableNormalization);
-            const lenOf = (v: unknown) => readTypedArrayLength(v) ?? (_ArrayIsArray(v) ? (v as unknown[]).length : 0);
-            const samples = computeAudioSampleCount(2, _MathMax(lenOf(clean.real), lenOf(clean.imag)));
-            const rollback = budget.reserve(samples, "PeriodicWave");
-            try {
-              const wave = _ReflectConstruct(target, [argArray[0], clean], nt) as PeriodicWave;
-              budget.commitObject(wave, samples, rollback);
-              return wave;
-            } catch (err) {
-              rollback();
-              throw err;
-            }
+          if (rec.real !== undefined) clean.real = sanitizePeriodicWaveSequence(rec.real, "PeriodicWave real");
+          if (rec.imag !== undefined) clean.imag = sanitizePeriodicWaveSequence(rec.imag, "PeriodicWave imag");
+          if (rec.disableNormalization !== undefined) clean.disableNormalization = _Boolean(rec.disableNormalization);
+          const lenOf = (v: unknown) => readTypedArrayLength(v) ?? (_ArrayIsArray(v) ? (v as unknown[]).length : 0);
+          const samples = computeAudioSampleCount(2, _MathMax(lenOf(clean.real), lenOf(clean.imag)));
+          const rollback = budget.reserve(samples, "PeriodicWave");
+          try {
+            const wave = _ReflectConstruct(target, [argArray[0], clean], nt) as PeriodicWave;
+            budget.commit(wave, samples, rollback);
+            return wave;
+          } catch (err) {
+            rollback();
+            throw err;
+          }
         }
         return _ReflectConstruct(target, argArray, nt) as PeriodicWave;
       },

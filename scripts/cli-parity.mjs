@@ -80,7 +80,8 @@ function run(cmd, args, opts) {
 
 /** Environment for the packaged run: nothing from the developer's shell but HOME, TMPDIR and the shared-Chromium knobs. */
 function cleanEnv() {
-  const env = { PATH: "/usr/bin:/bin", HOME: process.env.HOME ?? tmpdir(), TMPDIR: tmpdir() };
+  const env = { PATH: "/usr/bin:/bin", TMPDIR: tmpdir() };
+  if (process.env.HOME !== undefined) env.HOME = process.env.HOME;
   for (const key of ["PLAYWRIGHT_BROWSERS_PATH", "OMNISYNTH_CHROMIUM", "OMNISYNTH_NO_BROWSER_DOWNLOAD", "XDG_CACHE_HOME", "LANG"]) {
     if (process.env[key]) env[key] = process.env[key];
   }
@@ -136,7 +137,7 @@ async function main() {
 
     // 2. The checkout CLI, same flags.
     const checkoutWav = join(work, "checkout.wav");
-    run(process.execPath, [join(ROOT, "cli", "omnisynth.mjs"), ...renderArgs(checkoutWav)], { cwd: ROOT, env: process.env });
+    run(process.execPath, [join(ROOT, "cli", "omnisynth.mjs"), ...renderArgs(checkoutWav)], { cwd: ROOT, env: cleanEnv() });
 
     // 3. PCM comparison.
     const a = readFileSync(packagedWav);

@@ -80,44 +80,68 @@ test("main renderer CSP disables objects, base-uri, and form-action", () => {
   assert.match(csp!, /form-action 'none'/);
 });
 
-test("hydra scope uses own-property checks, binds primordials, disables WebRTC, caps resolution, and avoids wildcard postMessage on dev origins", () => {
+test("hydra scope uses own-property checks, binds primordials, installs shared sandbox/graphics caps, disables Web Audio, caps resolution, and avoids wildcard postMessage on dev origins", () => {
   const src = read("hydra/main.ts");
+  const sandbox = read("shared/frame-sandbox.ts");
+  const graphics = read("shared/graphics-budget.ts");
   assert.match(src, /const _ObjectHasOwn = Object\.hasOwn/);
   assert.match(src, /_ObjectHasOwn\(live,\s*key\)/);
   assert.match(src, /_ObjectHasOwn\(synth,\s*key\)/);
   assert.doesNotMatch(src, /key\s+in\s+(live|synth)\b/);
   assert.match(src, /initialReplyOrigin/);
   assert.match(src, /const _isSafeInteger = Number\.isSafeInteger/);
-  assert.match(src, /RTCPeerConnection/);
+  assert.match(src, /installUntrustedFrameSandbox/);
+  assert.match(src, /"AudioContext"/);
+  assert.match(src, /"OfflineAudioContext"/);
+  assert.match(src, /"AudioBuffer"/);
+  assert.match(src, /installGraphicsAllocationGuards/);
   assert.match(src, /MAX_HYDRA_DIM/);
   assert.match(src, /wrapMethodCapped\(proto,\s*"resize"\)/);
   assert.match(src, /wrapMethodCapped\(hydraRec,\s*"setResolution"\)/);
-  assert.match(src, /capDimensionAccessor\(CanvasCtor\.prototype,\s*"width"\)/);
-  assert.match(src, /_ObjectDefineProperty\(elemProto,\s*"setAttribute"/);
-  assert.match(src, /CappedImageData/);
-  assert.match(src, /cappedCreateImageBitmap/);
-  assert.match(src, /clampCanvasAttrValue/);
-  assert.match(src, /origNodeTypeGet/);
+  assert.match(sandbox, /RTCPeerConnection/);
+  assert.match(sandbox, /"WebAssembly"/);
+  assert.match(sandbox, /"XSLTProcessor"/);
+  assert.match(sandbox, /XMLHttpRequest/);
+  assert.match(sandbox, /DOMImplementation/);
+  assert.match(graphics, /capCanvasDimensionAccessor\(CanvasCtor\.prototype,\s*"width"/);
+  assert.match(graphics, /_ObjectDefineProperty\(elemProto,\s*"setAttribute"/);
+  assert.match(graphics, /CappedImageData/);
+  assert.match(graphics, /cappedCreateImageBitmap/);
+  assert.match(graphics, /clampCanvasAttrValue/);
+  assert.match(graphics, /origNodeTypeGet/);
+  assert.match(graphics, /guardWebglProto/);
 });
 
-test("strudel iframe enforces pre-allocation TimeSpan/CPS/reverb/audio/live-tick bounds, blocks child iframes, defers autostart, disables WebRTC, binds primordials, and avoids wildcard postMessage on dev origins", () => {
+test("strudel iframe enforces pre-allocation TimeSpan/CPS/reverb/audio/live-tick bounds, installs shared sandbox/graphics guards, defers autostart, binds primordials, and avoids wildcard postMessage on dev origins", () => {
   const src = read("strudel/main.ts");
+  const sandbox = read("shared/frame-sandbox.ts");
   const audioBudget = read("shared/audio-budget.ts");
   assert.match(src, /MAX_STRUDEL_CYCLE_EVENTS/);
   assert.match(src, /MAX_STRUDEL_CPS/);
   assert.match(src, /MAX_STRUDEL_SPAN_CYCLES/);
   assert.match(src, /MAX_REVERB_SECONDS/);
+  assert.match(src, /installUntrustedFrameSandbox/);
+  assert.match(src, /installGraphicsAllocationGuards/);
   assert.match(src, /installAudioAllocationGuards/);
   assert.match(src, /createLiveCycleOnsetTracker/);
   assert.match(src, /guardLivePattern/);
-  assert.match(src, /"createElement"/);
   assert.match(src, /queryArc\(0,\s*1\s*\/\s*32\)/);
   assert.match(src, /evaluate\(code,\s*false\)/);
-  assert.match(src, /RTCPeerConnection/);
   assert.match(src, /initialReplyOrigin/);
   assert.match(src, /const _isSafeInteger = Number\.isSafeInteger/);
+  assert.match(sandbox, /"createElement"/);
+  assert.match(sandbox, /RTCPeerConnection/);
   assert.match(audioBudget, /MAX_UNTRUSTED_AUDIO_SAMPLES/);
   assert.match(audioBudget, /"createBuffer"/);
   assert.match(audioBudget, /"decodeAudioData"/);
   assert.match(audioBudget, /estimateEncodedAudioSamples/);
+  assert.match(audioBudget, /estimateAdtsAac/);
+});
+
+test("desktop Electron and CLI render hosts block drive-by Chromium downloads and main-renderer audio analysis validates containers pre-decode", () => {
+  assert.match(read("electron/main.ts"), /session\.defaultSession\.on\("will-download"/);
+  assert.match(read("cli/electron-host.ts"), /ses\.on\("will-download",\s*onWillDownload\)/);
+  assert.match(read("cli/browser.ts"), /acceptDownloads:\s*false/);
+  assert.match(read("cli/browser.ts"), /page\.on\("download"/);
+  assert.match(read("src/lib/audio-analysis.ts"), /estimateEncodedAudioSamples\(/);
 });

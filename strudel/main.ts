@@ -1,5 +1,7 @@
 import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById } from "@strudel/web";
 import { createLiveCycleOnsetTracker, installAudioAllocationGuards } from "../shared/audio-budget.ts";
+import { installUntrustedFrameSandbox } from "../shared/frame-sandbox.ts";
+import { installGraphicsAllocationGuards } from "../shared/graphics-budget.ts";
 
 type Hap = { value?: Record<string, unknown> | null; hasOnset?: () => boolean; whole?: { begin?: { valueOf(): number } } };
 type Pattern = { analyze(id: number): Pattern; queryArc(start: number, end: number, controls?: Record<string, unknown>): Hap[] };
@@ -9,9 +11,8 @@ const MAX_STRUDEL_SPAN_CYCLES = 16_384;
 const MAX_REVERB_SECONDS = 20;
 const MAX_REVERB_FADE_SECONDS = 10;
 const BAND_RANGES: ReadonlyArray<readonly [number, number]> = [[1, 6], [6, 24], [24, 80], [80, 200]];
-// Capture primordials and disable WebRTC/Worker/DOM escape surfaces before untrusted Strudel code runs.
+// Capture primordials and lock down realm, graphics/WebGL/WASM, and Web Audio surfaces before untrusted Strudel code runs.
 const _Number = Number;
-const _String = String;
 const _isFinite = Number.isFinite;
 const _isSafeInteger = Number.isSafeInteger;
 const _isArray = Array.isArray;
@@ -22,131 +23,11 @@ const _MathSqrt = Math.sqrt;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ReflectApply = Reflect.apply;
-const _StringToLowerCase = String.prototype.toLowerCase;
-const _StringLastIndexOf = String.prototype.lastIndexOf;
-const _StringSlice = String.prototype.slice;
-const _SetHas = Set.prototype.has;
 const _setTimeout = setTimeout;
 const _clearInterval = clearInterval;
 
-for (const blockedKey of [
-  "RTCPeerConnection",
-  "webkitRTCPeerConnection",
-  "RTCSessionDescription",
-  "RTCIceCandidate",
-  "RTCIceGatherer",
-  "Worker",
-  "SharedWorker",
-  "DOMParser",
-  "initStrudel",
-]) {
-  try {
-    _ObjectDefineProperty(globalThis, blockedKey, { value: undefined, writable: false, configurable: false, enumerable: false });
-  } catch {
-    const desc = _ObjectGetOwnPropertyDescriptor(globalThis, blockedKey);
-    if (!desc || desc.configurable || desc.get || desc.value !== undefined) {
-      throw new Error(`Unable to disable ${blockedKey}; refusing to run untrusted Strudel code.`);
-    }
-  }
-}
-
-// Block child-frame creation (about:blank iframe escapes that expose fresh RTCPeerConnection/Worker/Audio realms)
-// and raw HTML injection APIs before any untrusted Strudel code runs.
-(() => {
-  const BLOCKED_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe"]);
-  const isBlockedTag = (name: string): boolean => {
-    const lower = _ReflectApply(_StringToLowerCase, name, []);
-    const colon = _ReflectApply(_StringLastIndexOf, lower, [":"]);
-    const local = colon >= 0 ? _ReflectApply(_StringSlice, lower, [colon + 1]) : lower;
-    return _ReflectApply(_SetHas, BLOCKED_TAGS, [local]);
-  };
-  const disableHtmlSetter = (proto: object | undefined, prop: string) => {
-    if (!proto) return;
-    const desc = _ObjectGetOwnPropertyDescriptor(proto, prop);
-    if (!desc?.get) return;
-    const origGet = desc.get;
-    _ObjectDefineProperty(proto, prop, {
-      configurable: false,
-      enumerable: desc.enumerable ?? true,
-      get(this: unknown) {
-        return _ReflectApply(origGet, this, []);
-      },
-      set() {
-        throw new Error(`Setting ${prop} is disabled in the Strudel frame.`);
-      },
-    });
-  };
-  const disableMethod = (target: object | undefined, method: string, label: string) => {
-    if (!target) return;
-    const desc = _ObjectGetOwnPropertyDescriptor(target, method);
-    if (!desc || typeof desc.value !== "function") return;
-    _ObjectDefineProperty(target, method, {
-      configurable: false,
-      writable: false,
-      enumerable: desc.enumerable ?? true,
-      value() {
-        throw new Error(`${label} is disabled in the Strudel frame.`);
-      },
-    });
-  };
-  if (typeof Element !== "undefined") {
-    const elemProto = Element.prototype;
-    disableHtmlSetter(elemProto, "innerHTML");
-    disableHtmlSetter(elemProto, "outerHTML");
-    disableMethod(elemProto, "insertAdjacentHTML", "insertAdjacentHTML");
-    disableMethod(elemProto, "setHTMLUnsafe", "setHTMLUnsafe");
-  }
-  if (typeof ShadowRoot !== "undefined") {
-    disableHtmlSetter(ShadowRoot.prototype, "innerHTML");
-    disableMethod(ShadowRoot.prototype, "setHTMLUnsafe", "ShadowRoot.setHTMLUnsafe");
-  }
-  if (typeof Document !== "undefined") {
-    disableMethod(Document, "parseHTMLUnsafe", "Document.parseHTMLUnsafe");
-    disableMethod(Document.prototype, "write", "document.write");
-    disableMethod(Document.prototype, "writeln", "document.writeln");
-    const origCreateElement = Document.prototype.createElement;
-    if (typeof origCreateElement === "function") {
-      _ObjectDefineProperty(Document.prototype, "createElement", {
-        configurable: false,
-        writable: false,
-        enumerable: true,
-        value(this: Document, tagName: string, options?: ElementCreationOptions) {
-          const tagStr = _String(tagName);
-          if (isBlockedTag(tagStr)) {
-            throw new Error(`Creating <${tagStr}> elements is disabled in the Strudel frame.`);
-          }
-          return options === undefined
-            ? _ReflectApply(origCreateElement, this, [tagStr])
-            : _ReflectApply(origCreateElement, this, [tagStr, options]);
-        },
-      });
-    }
-    const origCreateElementNS = Document.prototype.createElementNS;
-    if (typeof origCreateElementNS === "function") {
-      _ObjectDefineProperty(Document.prototype, "createElementNS", {
-        configurable: false,
-        writable: false,
-        enumerable: true,
-        value(this: Document, ns: string | null, qualifiedName: string, options?: ElementCreationOptions) {
-          const nsStr = ns == null ? null : _String(ns);
-          const nameStr = _String(qualifiedName);
-          if (isBlockedTag(nameStr)) {
-            throw new Error(`Creating <${nameStr}> elements is disabled in the Strudel frame.`);
-          }
-          return options === undefined
-            ? _ReflectApply(origCreateElementNS, this, [nsStr, nameStr])
-            : _ReflectApply(origCreateElementNS, this, [nsStr, nameStr, options]);
-        },
-      });
-    }
-  }
-  if (typeof Range !== "undefined") {
-    disableMethod(Range.prototype, "createContextualFragment", "Range.createContextualFragment");
-  }
-})();
-
-// Bound direct Web Audio buffer, OfflineAudioContext, and decodeAudioData allocations
-// under a cumulative live sample budget (released on GC, rolled back on native failure).
+installUntrustedFrameSandbox({ label: "the Strudel frame", extraBlockedGlobals: ["initStrudel"] });
+installGraphicsAllocationGuards();
 installAudioAllocationGuards();
 
 class PatternSafetyError extends Error {

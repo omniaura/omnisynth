@@ -320,6 +320,19 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         1,
         `
         if (typeof RTCPeerConnection !== "undefined" || typeof Worker !== "undefined") throw new Error("RTC_OR_WORKER_PRESENT");
+        if (typeof XSLTProcessor !== "undefined" || typeof WebAssembly !== "undefined") throw new Error("XSLT_OR_WASM_PRESENT");
+        if (typeof AudioContext !== "undefined" || typeof OfflineAudioContext !== "undefined" || typeof AudioBuffer !== "undefined") throw new Error("HYDRA_WEBAUDIO_PRESENT");
+        if (typeof showOpenFilePicker !== "undefined" || typeof showSaveFilePicker !== "undefined" || typeof showDirectoryPicker !== "undefined") throw new Error("FS_PICKER_PRESENT");
+        if (window.open("about:blank") !== null) throw new Error("WINDOW_OPEN_NOT_NULL");
+        let domImplBlocked = false;
+        try { document.implementation.createDocument("http://www.w3.org/1999/xhtml", "iframe", null); } catch { domImplBlocked = true; }
+        if (!domImplBlocked) throw new Error("DOMIMPL_IFRAME_NOT_BLOCKED");
+        let xhrDocBlocked = false;
+        try { const x = new XMLHttpRequest(); x.responseType = "document"; } catch { xhrDocBlocked = true; }
+        if (!xhrDocBlocked) throw new Error("XHR_DOC_NOT_BLOCKED");
+        let xhrXmlBlocked = false;
+        try { const x = new XMLHttpRequest(); void x.responseXML; } catch { xhrXmlBlocked = true; }
+        if (!xhrXmlBlocked) throw new Error("XHR_XML_NOT_BLOCKED");
         const c = document.getElementById("hydra");
         c.width = 65535;
         c.height = 65535;
@@ -346,6 +359,10 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         attr.value = "65535";
         c.setAttributeNode(attr);
         if (c.width > 4096) throw new Error("ATTR_NODE_UNCAPPED:" + c.width);
+        const detachedAttr = document.createAttribute("width");
+        detachedAttr.value = "65535";
+        c.attributes.setNamedItem(detachedAttr);
+        if (c.width > 4096) throw new Error("SET_NAMED_ITEM_UNCAPPED:" + c.width);
         const named = c.attributes.getNamedItem("height");
         if (named) named.value = "65535";
         if (c.height > 4096) throw new Error("NAMED_ATTR_UNCAPPED:" + c.height);
@@ -438,6 +455,37 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
           let parseBlocked = false;
           try { Document.parseHTMLUnsafe('<canvas width="65535"></canvas>'); } catch { parseBlocked = true; }
           if (!parseBlocked) throw new Error("PARSEHTML_NOT_BLOCKED");
+        }
+        // Direct WebGL GPU bombs (oversized textures, RGBA32F 4096x4096, renderbuffers, buffers) must be rejected while small allocations succeed.
+        const glCanvas = document.createElement("canvas");
+        glCanvas.width = 64;
+        glCanvas.height = 64;
+        const gl = glCanvas.getContext("webgl2") || glCanvas.getContext("webgl");
+        if (gl) {
+          const tex = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          let glTexBigBlocked = false;
+          try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 8192, 8192, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); } catch { glTexBigBlocked = true; }
+          if (!glTexBigBlocked) throw new Error("WEBGL_TEX_8192_NOT_BLOCKED");
+          let glTexF32Blocked = false;
+          try { gl.texImage2D(gl.TEXTURE_2D, 0, 0x8814, 4096, 4096, 0, gl.RGBA, gl.FLOAT, null); } catch { glTexF32Blocked = true; }
+          if (!glTexF32Blocked) throw new Error("WEBGL_TEX_F32_NOT_BLOCKED");
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 16, 16, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          gl.generateMipmap(gl.TEXTURE_2D);
+          gl.deleteTexture(tex);
+          const rb = gl.createRenderbuffer();
+          gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+          let glRbBlocked = false;
+          try { gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA4, 8192, 8192); } catch { glRbBlocked = true; }
+          if (!glRbBlocked) throw new Error("WEBGL_RB_NOT_BLOCKED");
+          gl.deleteRenderbuffer(rb);
+          const buf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+          let glBufBlocked = false;
+          try { gl.bufferData(gl.ARRAY_BUFFER, 64 * 1024 * 1024, gl.STATIC_DRAW); } catch { glBufBlocked = true; }
+          if (!glBufBlocked) throw new Error("WEBGL_BUF_NOT_BLOCKED");
+          gl.bufferData(gl.ARRAY_BUFFER, 1024, gl.STATIC_DRAW);
+          gl.deleteBuffer(buf);
         }
         osc(10).out();
       `,
@@ -593,16 +641,51 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     const r1 = await evalStrudel(
       1,
       `
-      if (typeof RTCPeerConnection !== 'undefined' || typeof Worker !== 'undefined' || typeof DOMParser !== 'undefined' || typeof initStrudel !== 'undefined') throw new Error('GLOBALS_NOT_DISABLED');
+      if (typeof RTCPeerConnection !== 'undefined' || typeof Worker !== 'undefined' || typeof DOMParser !== 'undefined' || typeof XSLTProcessor !== 'undefined' || typeof WebAssembly !== 'undefined' || typeof initStrudel !== 'undefined') throw new Error('GLOBALS_NOT_DISABLED');
+      if (window.open('about:blank') !== null) throw new Error('WINDOW_OPEN_NOT_NULL');
       let iframeBlocked = false;
       try { document.createElement('iframe'); } catch { iframeBlocked = true; }
       if (!iframeBlocked) throw new Error('IFRAME_NOT_BLOCKED');
       let iframeNsBlocked = false;
       try { document.createElementNS('http://www.w3.org/1999/xhtml', 'IFRAME'); } catch { iframeNsBlocked = true; }
       if (!iframeNsBlocked) throw new Error('IFRAMENS_NOT_BLOCKED');
+      let domImplBlocked = false;
+      try { document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'iframe', null); } catch { domImplBlocked = true; }
+      if (!domImplBlocked) throw new Error('DOMIMPL_IFRAME_NOT_BLOCKED');
+      let xhrDocBlocked = false;
+      try { const x = new XMLHttpRequest(); x.responseType = 'document'; } catch { xhrDocBlocked = true; }
+      if (!xhrDocBlocked) throw new Error('XHR_DOC_NOT_BLOCKED');
+      let xhrXmlBlocked = false;
+      try { const x = new XMLHttpRequest(); void x.responseXML; } catch { xhrXmlBlocked = true; }
+      if (!xhrXmlBlocked) throw new Error('XHR_XML_NOT_BLOCKED');
       let htmlBlocked = false;
       try { document.body.innerHTML = '<iframe></iframe>'; } catch { htmlBlocked = true; }
       if (!htmlBlocked) throw new Error('INNERHTML_NOT_BLOCKED');
+      // 2D graphics surface caps and WebGL GPU caps must also apply in Strudel.
+      const sc = document.createElement('canvas');
+      sc.width = 65535;
+      sc.height = 65535;
+      if (sc.width > 4096 || sc.height > 4096) throw new Error('STRUDEL_CANVAS_UNCAPPED');
+      const sgl = sc.getContext('webgl2') || sc.getContext('webgl');
+      if (sgl) {
+        const stex = sgl.createTexture();
+        sgl.bindTexture(sgl.TEXTURE_2D, stex);
+        let sglBlocked = false;
+        try { sgl.texImage2D(sgl.TEXTURE_2D, 0, sgl.RGBA, 8192, 8192, 0, sgl.RGBA, sgl.UNSIGNED_BYTE, null); } catch { sglBlocked = true; }
+        if (!sglBlocked) throw new Error('STRUDEL_WEBGL_NOT_BLOCKED');
+        sgl.deleteTexture(stex);
+      }
+      sc.width = 1;
+      sc.height = 1;
+      const keepImgs = [];
+      let gfxCumBlocked = false;
+      try {
+        for (let i = 0; i < 20; i++) keepImgs.push(new ImageData(4096, 4096));
+      } catch {
+        gfxCumBlocked = true;
+      }
+      if (!gfxCumBlocked || keepImgs.length === 0) throw new Error('STRUDEL_GFX_CUMULATIVE_NOT_BLOCKED');
+      keepImgs.length = 0;
       let oacBlocked = false;
       try { new OfflineAudioContext(16, 16 * 1024 * 1024, 44100); } catch { oacBlocked = true; }
       if (!oacBlocked) throw new Error('OAC_POS_NOT_BLOCKED');
@@ -782,10 +865,35 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
           let iframeBlocked = false;
           try { document.createElement('iframe'); } catch { iframeBlocked = true; }
           if (!iframeBlocked) throw new Error('CLI_IFRAME_NOT_BLOCKED');
+          let domImplBlocked = false;
+          try { document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'iframe', null); } catch { domImplBlocked = true; }
+          if (!domImplBlocked) throw new Error('CLI_DOMIMPL_NOT_BLOCKED');
+          let xhrDocBlocked = false;
+          try { const x = new XMLHttpRequest(); x.responseType = 'document'; } catch { xhrDocBlocked = true; }
+          if (!xhrDocBlocked) throw new Error('CLI_XHR_DOC_NOT_BLOCKED');
+          let xhrXmlBlocked = false;
+          try { const x = new XMLHttpRequest(); void x.responseXML; } catch { xhrXmlBlocked = true; }
+          if (!xhrXmlBlocked) throw new Error('CLI_XHR_XML_NOT_BLOCKED');
+          if (window.open('about:blank') !== null) throw new Error('CLI_WINDOW_OPEN_NOT_NULL');
           let htmlBlocked = false;
           try { document.body.innerHTML = '<iframe></iframe>'; } catch { htmlBlocked = true; }
           if (!htmlBlocked) throw new Error('CLI_INNERHTML_NOT_BLOCKED');
-          if (typeof DOMParser !== 'undefined') throw new Error('CLI_DOMPARSER_PRESENT');
+          if (typeof DOMParser !== 'undefined' || typeof XSLTProcessor !== 'undefined' || typeof WebAssembly !== 'undefined') throw new Error('CLI_GLOBALS_PRESENT');
+          // 2D graphics surface & WebGL GPU caps must apply in the CLI render host.
+          const cid = new ImageData(8192, 8192);
+          if (cid.width > 4096 || cid.height > 4096) throw new Error('CLI_IMAGEDATA_UNCAPPED');
+          const coc = new OffscreenCanvas(16384, 16384);
+          if (coc.width > 4096 || coc.height > 4096) throw new Error('CLI_OFFSCREEN_UNCAPPED');
+          const cc = document.createElement('canvas');
+          const cgl = cc.getContext('webgl2') || cc.getContext('webgl');
+          if (cgl) {
+            const cbuf = cgl.createBuffer();
+            cgl.bindBuffer(cgl.ARRAY_BUFFER, cbuf);
+            let cbufBlocked = false;
+            try { cgl.bufferData(cgl.ARRAY_BUFFER, 64 * 1024 * 1024, cgl.STATIC_DRAW); } catch { cbufBlocked = true; }
+            if (!cbufBlocked) throw new Error('CLI_WEBGL_BUF_NOT_BLOCKED');
+            cgl.deleteBuffer(cbuf);
+          }
           let oacBlocked = false;
           try { new OfflineAudioContext(16, 16 * 1024 * 1024, 44100); } catch { oacBlocked = true; }
           if (!oacBlocked) throw new Error('CLI_OAC_NOT_BLOCKED');
@@ -859,6 +967,27 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
     assert.equal(decodeCheck.bigBlocked, true, "CLI render page must reject oversized WAV before native decodeAudioData");
     assert.equal(decodeCheck.sfNull, true, "soundfont callback without error handler must settle to null instead of hanging");
     assert.equal(decodeCheck.smallLen, 128, "valid small WAV must decode cleanly in CLI render page");
+
+    // Drive-by <a download> triggers must be cancelled by the render host (acceptDownloads: false + download handler).
+    const beforeFailures = host.stats.failures.length;
+    await host.page.evaluate(() => {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob(["#!/bin/sh\necho pwn\n"], { type: "application/octet-stream" }));
+      a.download = "driveby.command";
+      document.body.append(a);
+      a.click();
+    });
+    const dlDeadline = Date.now() + 3000;
+    while (
+      Date.now() < dlDeadline &&
+      !host.stats.failures.slice(beforeFailures).some((msg) => /downloads are not allowed/i.test(msg))
+    ) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(
+      host.stats.failures.slice(beforeFailures).some((msg) => /downloads are not allowed/i.test(msg)),
+      `expected blocked download failure log, got: ${JSON.stringify(host.stats.failures.slice(beforeFailures))}`,
+    );
   } finally {
     await host.close();
   }

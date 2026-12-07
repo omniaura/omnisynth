@@ -572,6 +572,11 @@ app.whenReady().then(async () => {
   session.defaultSession.setDevicePermissionHandler(() => false);
   session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => callback({}));
   session.defaultSession.setBluetoothPairingHandler?.((_details, callback) => callback({ confirmed: false }));
+  // Block unsolicited Chromium downloads; legitimate desktop exports use native Save dialogs via IPC.
+  session.defaultSession.on("will-download", (event, item) => {
+    event.preventDefault();
+    item.cancel();
+  });
   // Prevent untrusted code in the /strudel/ or /hydra/ iframes (and any spawned workers)
   // from reaching internal/loopback hosts, non-GET methods, WebSockets, or the bridge API.
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {

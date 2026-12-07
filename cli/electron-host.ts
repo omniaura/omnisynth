@@ -44,6 +44,13 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   ses.setDevicePermissionHandler(() => false);
   ses.setDisplayMediaRequestHandler((_request, callback) => callback({}));
   ses.setBluetoothPairingHandler?.((_details, callback) => callback({ confirmed: false }));
+  const onWillDownload = (event: Electron.Event, item: Electron.DownloadItem) => {
+    event.preventDefault();
+    item.cancel();
+    stats.failures.push(`${item.getURL()} (blocked: downloads are not allowed in the render host)`);
+    log(`download blocked: ${item.getFilename()}`);
+  };
+  ses.on("will-download", onWillDownload);
   // Defense in depth beside the render page's CSP: block WebSockets and non-http(s) network schemes.
   ses.webRequest.onBeforeRequest({ urls: ["ws://*/*", "wss://*/*", "ftp://*/*", "file://*/*"] }, (details, callback) => {
     stats.failures.push(`${details.url} (blocked: protocol is not allowed in the render host)`);
@@ -160,6 +167,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
       },
       async close() {
         await Promise.all([...windows].map(closeWindow));
+        ses.removeListener("will-download", onWillDownload);
         ses.webRequest.onBeforeRequest(null);
         ses.protocol.unhandle("http");
         ses.protocol.unhandle("https");
@@ -170,6 +178,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     return host;
   } catch (error) {
     for (const win of windows) destroy(win);
+    ses.removeListener("will-download", onWillDownload);
     ses.webRequest.onBeforeRequest(null);
     ses.protocol.unhandle("http");
     ses.protocol.unhandle("https");

@@ -1,0 +1,441 @@
+/**
+ * Primordial-safe browser realm and DOM isolation guards shared across all
+ * untrusted script surfaces (`hydra/main.ts`, `strudel/main.ts`, and
+ * `cli/render-page/main.ts`).
+ *
+ * Prevents untrusted code from:
+ * - Accessing WebRTC, Workers, WebAssembly, File System Access pickers, or DOM/XSLT parsers.
+ * - Spawning synchronous popups (`window.open`) or child `<iframe>` realms via
+ *   `createElement`, `createElementNS`, `DOMImplementation.createDocument`,
+ *   `XMLHttpRequest` (`responseType="document"` / `responseXML`), `XSLTProcessor`,
+ *   or raw HTML injection APIs.
+ * - Inserting blocked embedded-context elements into the DOM or reading their
+ *   `contentWindow` / `contentDocument`.
+ */
+
+// Capture primordials at module load before any untrusted script executes.
+const _String = String;
+const _Error = Error;
+const _ObjectDefineProperty = Object.defineProperty;
+const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _ReflectApply = Reflect.apply;
+const _StringToLowerCase = String.prototype.toLowerCase;
+const _StringLastIndexOf = String.prototype.lastIndexOf;
+const _StringSlice = String.prototype.slice;
+const _SetHas = Set.prototype.has;
+
+export const BLOCKED_SANDBOX_TAGS: ReadonlySet<string> = new Set([
+  "iframe",
+  "frame",
+  "object",
+  "embed",
+  "portal",
+  "fencedframe",
+]);
+
+const BLOCKED_TAG_SELECTOR =
+  "iframe,frame,object,embed,portal,fencedframe,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME";
+
+const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
+  "RTCPeerConnection",
+  "webkitRTCPeerConnection",
+  "RTCSessionDescription",
+  "RTCIceCandidate",
+  "RTCIceGatherer",
+  "Worker",
+  "SharedWorker",
+  "WebAssembly",
+  "DOMParser",
+  "XSLTProcessor",
+  "showOpenFilePicker",
+  "showSaveFilePicker",
+  "showDirectoryPicker",
+];
+
+export function isBlockedSandboxTag(name: string): boolean {
+  const lower = _ReflectApply(_StringToLowerCase, name, []);
+  const colon = _ReflectApply(_StringLastIndexOf, lower, [":"]);
+  const local = colon >= 0 ? _ReflectApply(_StringSlice, lower, [colon + 1]) : lower;
+  return _ReflectApply(_SetHas, BLOCKED_SANDBOX_TAGS, [local]);
+}
+
+export interface UntrustedFrameSandboxOptions {
+  /** Human-readable context name for thrown errors (e.g. "the Strudel frame"). */
+  label?: string;
+  /** Additional global identifiers to lock to `undefined` (e.g. `initStrudel` or Web Audio APIs in Hydra). */
+  extraBlockedGlobals?: readonly string[];
+}
+
+/**
+ * Install idempotent, non-configurable realm and DOM sandbox guards.
+ * Safe to invoke even if a host `initScript` already locked a subset of globals/methods.
+ */
+export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions = {}): void {
+  const label = opts.label ?? "this sandboxed frame";
+  const extra = opts.extraBlockedGlobals ?? [];
+
+  const disableGlobal = (key: string) => {
+    try {
+      _ObjectDefineProperty(globalThis, key, {
+        value: undefined,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    } catch {
+      const desc = _ObjectGetOwnPropertyDescriptor(globalThis, key);
+      if (!desc || desc.configurable || desc.get || desc.value !== undefined) {
+        throw new _Error(`Unable to disable ${key} in ${label}.`);
+      }
+    }
+  };
+
+  for (let i = 0; i < DEFAULT_BLOCKED_GLOBALS.length; i++) {
+    disableGlobal(DEFAULT_BLOCKED_GLOBALS[i]);
+  }
+  for (let i = 0; i < extra.length; i++) {
+    disableGlobal(extra[i]);
+  }
+
+  // Disable synchronous popup creation (e.g. window.open("about:blank") returning an unpatched child realm).
+  const lockNullOpen = (target: object | undefined) => {
+    if (!target) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(target, "open");
+    if (!desc || desc.configurable === false) return;
+    _ObjectDefineProperty(target, "open", {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable ?? true,
+      value() {
+        return null;
+      },
+    });
+  };
+  lockNullOpen(globalThis);
+  if (typeof Window !== "undefined") {
+    lockNullOpen(Window.prototype);
+  }
+
+  const origNodeTypeGet =
+    typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "nodeType")?.get : undefined;
+  const origElementLocalNameGet =
+    typeof Element !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Element.prototype, "localName")?.get : undefined;
+  const origElementQuerySelector =
+    typeof Element !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Element.prototype, "querySelector")?.value : undefined;
+  const origFragQuerySelector =
+    typeof DocumentFragment !== "undefined"
+      ? _ObjectGetOwnPropertyDescriptor(DocumentFragment.prototype, "querySelector")?.value
+      : undefined;
+  const origDocQuerySelector =
+    typeof Document !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Document.prototype, "querySelector")?.value : undefined;
+
+  // Block XMLHttpRequest from parsing HTML/XML into DOM Documents (`responseType = "document"` / `responseXML`),
+  // which otherwise creates detached <iframe> or oversized <canvas> elements without touching createElement/DOMParser.
+  if (typeof XMLHttpRequest !== "undefined") {
+    const xhrProto = XMLHttpRequest.prototype;
+    const rtDesc = _ObjectGetOwnPropertyDescriptor(xhrProto, "responseType");
+    if (rtDesc?.get && rtDesc.set && rtDesc.configurable !== false) {
+      const origGet = rtDesc.get;
+      const origSet = rtDesc.set;
+      _ObjectDefineProperty(xhrProto, "responseType", {
+        configurable: false,
+        enumerable: rtDesc.enumerable ?? true,
+        get(this: XMLHttpRequest) {
+          return _ReflectApply(origGet, this, []);
+        },
+        set(this: XMLHttpRequest, value: unknown) {
+          const lower = _ReflectApply(_StringToLowerCase, _String(value), []);
+          if (lower === "document") {
+            throw new _Error(`XMLHttpRequest document responses are disabled in ${label}.`);
+          }
+          _ReflectApply(origSet, this, [value]);
+        },
+      });
+    }
+    const xmlDesc = _ObjectGetOwnPropertyDescriptor(xhrProto, "responseXML");
+    if (xmlDesc && xmlDesc.configurable !== false) {
+      _ObjectDefineProperty(xhrProto, "responseXML", {
+        configurable: false,
+        enumerable: xmlDesc.enumerable ?? true,
+        get() {
+          throw new _Error(`XMLHttpRequest.responseXML is disabled in ${label}.`);
+        },
+      });
+    }
+    const respDesc = _ObjectGetOwnPropertyDescriptor(xhrProto, "response");
+    if (respDesc?.get && respDesc.configurable !== false) {
+      const origGet = respDesc.get;
+      _ObjectDefineProperty(xhrProto, "response", {
+        configurable: false,
+        enumerable: respDesc.enumerable ?? true,
+        get(this: XMLHttpRequest) {
+          const val = _ReflectApply(origGet, this, []);
+          if (origNodeTypeGet && val && typeof val === "object") {
+            let nt: unknown = 0;
+            try {
+              nt = _ReflectApply(origNodeTypeGet, val, []);
+            } catch {
+              nt = 0;
+            }
+            if (nt === 9) {
+              throw new _Error(`XMLHttpRequest document responses are disabled in ${label}.`);
+            }
+          }
+          return val;
+        },
+      });
+    }
+  }
+
+  const disableHtmlSetter = (proto: object | undefined, prop: string) => {
+    if (!proto) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, prop);
+    if (!desc?.get || desc.configurable === false) return;
+    const origGet = desc.get;
+    _ObjectDefineProperty(proto, prop, {
+      configurable: false,
+      enumerable: desc.enumerable ?? true,
+      get(this: unknown) {
+        return _ReflectApply(origGet, this, []);
+      },
+      set() {
+        throw new _Error(`Setting ${prop} is disabled in ${label}.`);
+      },
+    });
+  };
+
+  const disableMethod = (target: object | undefined, method: string, methodLabel: string) => {
+    if (!target) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(target, method);
+    if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+    _ObjectDefineProperty(target, method, {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable ?? true,
+      value() {
+        throw new _Error(`${methodLabel} is disabled in ${label}.`);
+      },
+    });
+  };
+
+  if (typeof Element !== "undefined") {
+    const elemProto = Element.prototype;
+    disableHtmlSetter(elemProto, "innerHTML");
+    disableHtmlSetter(elemProto, "outerHTML");
+    disableMethod(elemProto, "insertAdjacentHTML", "insertAdjacentHTML");
+    disableMethod(elemProto, "setHTMLUnsafe", "setHTMLUnsafe");
+    disableMethod(elemProto, "setHTML", "setHTML");
+  }
+  if (typeof ShadowRoot !== "undefined") {
+    disableHtmlSetter(ShadowRoot.prototype, "innerHTML");
+    disableMethod(ShadowRoot.prototype, "setHTMLUnsafe", "ShadowRoot.setHTMLUnsafe");
+    disableMethod(ShadowRoot.prototype, "setHTML", "ShadowRoot.setHTML");
+  }
+  if (typeof Document !== "undefined") {
+    disableMethod(Document, "parseHTMLUnsafe", "Document.parseHTMLUnsafe");
+    disableMethod(Document.prototype, "write", "document.write");
+    disableMethod(Document.prototype, "writeln", "document.writeln");
+    disableMethod(Document.prototype, "open", "document.open");
+
+    const ceDesc = _ObjectGetOwnPropertyDescriptor(Document.prototype, "createElement");
+    if (ceDesc && typeof ceDesc.value === "function" && ceDesc.configurable !== false) {
+      const origCreateElement = ceDesc.value as (tagName: string, options?: ElementCreationOptions) => HTMLElement;
+      _ObjectDefineProperty(Document.prototype, "createElement", {
+        configurable: false,
+        writable: false,
+        enumerable: true,
+        value(this: Document, tagName: string, options?: ElementCreationOptions) {
+          const tagStr = _String(tagName);
+          if (isBlockedSandboxTag(tagStr)) {
+            throw new _Error(`Creating <${tagStr}> elements is disabled in ${label}.`);
+          }
+          return options === undefined
+            ? _ReflectApply(origCreateElement, this, [tagStr])
+            : _ReflectApply(origCreateElement, this, [tagStr, options]);
+        },
+      });
+    }
+
+    const ceNsDesc = _ObjectGetOwnPropertyDescriptor(Document.prototype, "createElementNS");
+    if (ceNsDesc && typeof ceNsDesc.value === "function" && ceNsDesc.configurable !== false) {
+      const origCreateElementNS = ceNsDesc.value as (
+        ns: string | null,
+        qualifiedName: string,
+        options?: ElementCreationOptions,
+      ) => Element;
+      _ObjectDefineProperty(Document.prototype, "createElementNS", {
+        configurable: false,
+        writable: false,
+        enumerable: true,
+        value(this: Document, ns: string | null, qualifiedName: string, options?: ElementCreationOptions) {
+          const nsStr = ns == null ? null : _String(ns);
+          const nameStr = _String(qualifiedName);
+          if (isBlockedSandboxTag(nameStr)) {
+            throw new _Error(`Creating <${nameStr}> elements is disabled in ${label}.`);
+          }
+          return options === undefined
+            ? _ReflectApply(origCreateElementNS, this, [nsStr, nameStr])
+            : _ReflectApply(origCreateElementNS, this, [nsStr, nameStr, options]);
+        },
+      });
+    }
+  }
+
+  // Block DOMImplementation.prototype.createDocument(XHTML_NS, "iframe", null), which directly
+  // mints a root element in native Blink without calling Document.prototype.createElement(NS).
+  if (typeof DOMImplementation !== "undefined") {
+    const cdDesc = _ObjectGetOwnPropertyDescriptor(DOMImplementation.prototype, "createDocument");
+    if (cdDesc && typeof cdDesc.value === "function" && cdDesc.configurable !== false) {
+      const origCreateDoc = cdDesc.value as (
+        ns: string | null,
+        qualifiedName: string | null,
+        doctype?: DocumentType | null,
+      ) => XMLDocument;
+      _ObjectDefineProperty(DOMImplementation.prototype, "createDocument", {
+        configurable: false,
+        writable: false,
+        enumerable: cdDesc.enumerable ?? true,
+        value(this: DOMImplementation, ns: string | null, qualifiedName: string | null, doctype?: DocumentType | null) {
+          const nsStr = ns == null ? null : _String(ns);
+          const nameStr = qualifiedName == null ? null : _String(qualifiedName);
+          if (nameStr && isBlockedSandboxTag(nameStr)) {
+            throw new _Error(`Creating <${nameStr}> elements is disabled in ${label}.`);
+          }
+          return arguments.length >= 3
+            ? _ReflectApply(origCreateDoc, this, [nsStr, nameStr, doctype])
+            : _ReflectApply(origCreateDoc, this, [nsStr, nameStr]);
+        },
+      });
+    }
+  }
+
+  if (typeof Range !== "undefined") {
+    disableMethod(Range.prototype, "createContextualFragment", "Range.createContextualFragment");
+  }
+
+  // Defense in depth: lock embedded-context realm accessors (`contentWindow`/`contentDocument`/`getSVGDocument`)
+  // to return `null` on all frame/object/embed prototypes.
+  const lockNullGetter = (proto: object | undefined, prop: string) => {
+    if (!proto) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, prop);
+    if (!desc || desc.configurable === false) return;
+    _ObjectDefineProperty(proto, prop, {
+      configurable: false,
+      enumerable: desc.enumerable ?? true,
+      get() {
+        return null;
+      },
+    });
+  };
+  const lockNullMethod = (proto: object | undefined, method: string) => {
+    if (!proto) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, method);
+    if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+    _ObjectDefineProperty(proto, method, {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable ?? true,
+      value() {
+        return null;
+      },
+    });
+  };
+  const embeddedProtos: Array<object | undefined> = [
+    typeof HTMLIFrameElement !== "undefined" ? HTMLIFrameElement.prototype : undefined,
+    typeof HTMLFrameElement !== "undefined" ? HTMLFrameElement.prototype : undefined,
+    typeof HTMLObjectElement !== "undefined" ? HTMLObjectElement.prototype : undefined,
+    typeof HTMLEmbedElement !== "undefined" ? HTMLEmbedElement.prototype : undefined,
+  ];
+  for (let i = 0; i < embeddedProtos.length; i++) {
+    const proto = embeddedProtos[i];
+    lockNullGetter(proto, "contentWindow");
+    lockNullGetter(proto, "contentDocument");
+    lockNullMethod(proto, "getSVGDocument");
+  }
+
+  // Defense in depth: block inserting any blocked element (or fragment/subtree containing one) into the DOM
+  // so no child browsing context (`window[0]`) can ever be created even if a detached element were obtained.
+  const assertNoBlockedNode = (candidate: unknown): void => {
+    if (!origNodeTypeGet || !candidate || typeof candidate !== "object") return;
+    let nodeType: unknown = 0;
+    try {
+      nodeType = _ReflectApply(origNodeTypeGet, candidate, []);
+    } catch {
+      return;
+    }
+    if (nodeType === 1) {
+      if (origElementLocalNameGet) {
+        const local = _String(_ReflectApply(origElementLocalNameGet, candidate, []));
+        if (isBlockedSandboxTag(local)) {
+          throw new _Error(`Inserting <${local}> elements is disabled in ${label}.`);
+        }
+      }
+      if (typeof origElementQuerySelector === "function") {
+        const bad = _ReflectApply(origElementQuerySelector, candidate, [BLOCKED_TAG_SELECTOR]);
+        if (bad) {
+          throw new _Error(`Inserting embedded frame/object elements is disabled in ${label}.`);
+        }
+      }
+    } else if (nodeType === 11) {
+      if (typeof origFragQuerySelector === "function") {
+        const bad = _ReflectApply(origFragQuerySelector, candidate, [BLOCKED_TAG_SELECTOR]);
+        if (bad) {
+          throw new _Error(`Inserting embedded frame/object elements is disabled in ${label}.`);
+        }
+      }
+    } else if (nodeType === 9) {
+      if (typeof origDocQuerySelector === "function") {
+        const bad = _ReflectApply(origDocQuerySelector, candidate, [BLOCKED_TAG_SELECTOR]);
+        if (bad) {
+          throw new _Error(`Inserting embedded frame/object elements is disabled in ${label}.`);
+        }
+      }
+    }
+  };
+
+  const guardInsertion = (proto: object | undefined, method: string, checkAllArgs: boolean) => {
+    if (!proto) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, method);
+    if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+    const orig = desc.value as (...args: unknown[]) => unknown;
+    _ObjectDefineProperty(proto, method, {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable ?? true,
+      value(this: unknown) {
+        if (checkAllArgs) {
+          for (let i = 0; i < arguments.length; i++) {
+            assertNoBlockedNode(arguments[i]);
+          }
+        } else if (arguments.length > 0) {
+          assertNoBlockedNode(arguments[0]);
+        }
+        return _ReflectApply(orig, this, arguments);
+      },
+    });
+  };
+
+  if (typeof Node !== "undefined") {
+    guardInsertion(Node.prototype, "appendChild", false);
+    guardInsertion(Node.prototype, "insertBefore", false);
+    guardInsertion(Node.prototype, "replaceChild", false);
+  }
+  if (typeof Element !== "undefined") {
+    guardInsertion(Element.prototype, "append", true);
+    guardInsertion(Element.prototype, "prepend", true);
+    guardInsertion(Element.prototype, "after", true);
+    guardInsertion(Element.prototype, "before", true);
+    guardInsertion(Element.prototype, "replaceWith", true);
+    guardInsertion(Element.prototype, "replaceChildren", true);
+  }
+  if (typeof Document !== "undefined") {
+    guardInsertion(Document.prototype, "append", true);
+    guardInsertion(Document.prototype, "prepend", true);
+    guardInsertion(Document.prototype, "replaceChildren", true);
+  }
+  if (typeof DocumentFragment !== "undefined") {
+    guardInsertion(DocumentFragment.prototype, "append", true);
+    guardInsertion(DocumentFragment.prototype, "prepend", true);
+    guardInsertion(DocumentFragment.prototype, "replaceChildren", true);
+  }
+}

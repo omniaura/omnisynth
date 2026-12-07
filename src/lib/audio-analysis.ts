@@ -19,12 +19,17 @@ export interface AudioFeatures {
   bassRatio: number;
 }
 
+import { estimateEncodedAudioSamples } from "../../shared/audio-budget.ts";
+
 const NOTE_NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
 // Krumhansl-Schmuckler key profiles.
 const MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
 const MINOR = [6.33, 2.68, 3.52, 5.38, 2.6, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
 
 const MAX_BASE64_AUDIO_CHARS = 70_000_000;
+const ANALYSIS_SAMPLE_RATE = 22050;
+// 64M float32 samples (~256 MiB) covers ~24 min stereo @ 22.05 kHz while blocking compressed audio bombs in the main renderer.
+export const MAX_ANALYSIS_AUDIO_SAMPLES = 64_000_000;
 const MIN_ANALYSIS_SAMPLE_RATE = 1000;
 const MAX_ANALYSIS_SAMPLE_RATE = 768000;
 const MAX_DEFAULT_ANALYSIS_SECONDS = 600;
@@ -36,8 +41,12 @@ export async function analyzeAudio(base64: string, mime: string): Promise<AudioF
   const bin = atob(base64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  const ctx = new OfflineAudioContext(1, 1, 22050);
-  const buffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+  const est = estimateEncodedAudioSamples(bytes, MAX_ANALYSIS_AUDIO_SAMPLES, ANALYSIS_SAMPLE_RATE);
+  if (!est.ok) {
+    throw new Error(`audio attachment rejected before decode: ${est.reason}`);
+  }
+  const ctx = new OfflineAudioContext(1, 1, ANALYSIS_SAMPLE_RATE);
+  const buffer = await ctx.decodeAudioData(bytes.buffer);
   void mime;
   const channels = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
   // Analyze at most 90 s from 10% in to skip silence/intros.

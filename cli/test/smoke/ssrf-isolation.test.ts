@@ -1087,9 +1087,11 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     // Set an origin cookie BEFORE loading the sandbox so we can verify WorkletOptions.credentials: "omit".
     await page.goto(`http://127.0.0.1:${port}/set-cookie`);
     await page.goto(`file://${parentHtml}`);
-    const evalStrudel = (id: number, code: string) =>
-      page.evaluate(
-        async ([reqId, src]) => {
+    let nextStrudelOp = 0;
+    const sendStrudel = (action: "evaluate" | "stop", code?: string) => {
+      const id = ++nextStrudelOp;
+      return page.evaluate(
+        async ([reqId, act, src]) => {
           await Promise.race([
             (window as unknown as { __strudelReady: Promise<boolean> }).__strudelReady,
             new Promise((_r, rej) => setTimeout(() => rej(new Error("strudel ready timeout")), 15000)),
@@ -1105,11 +1107,14 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
               }
             };
             window.addEventListener("message", onMsg);
-            frameWin.postMessage({ channel: "omnisynth-strudel", id: reqId, operation: reqId, action: "evaluate", code: src }, "*");
+            frameWin.postMessage({ channel: "omnisynth-strudel", id: reqId, operation: reqId, action: act, code: src }, "*");
           });
         },
-        [id, code] as const,
+        [id, action, code] as const,
       );
+    };
+    const evalStrudel = (_id: number, code: string) => sendStrudel("evaluate", code);
+    const stopStrudel = () => sendStrudel("stop");
 
     // 1. Child-iframe escape, HTML injection, DOMParser, WebRTC/Worker, oversized & cumulative
     // Web Audio allocations, GC budget release, and pre-decode decodeAudioData bounds.
@@ -1240,6 +1245,10 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       `,
     );
     assert.equal(r1.ok, true, r1.error ?? "");
+    // Stop r1 playback before intentionally exhausting the 32M audio sample budget below so background
+    // Superdough scheduler ticks (e.g. lazy reverb ConvolverNode creation) cannot race on slow CI runners.
+    const r1Stop = await stopStrudel();
+    assert.equal(r1Stop.ok, true, r1Stop.error ?? "");
 
     // 1b. Verify cumulative live sample budget, rollback on native failure, GC release, and pre-decode decodeAudioData bounds inside the Strudel frame.
     const strudelFrame = page.frames().find((f) => f !== page.mainFrame());

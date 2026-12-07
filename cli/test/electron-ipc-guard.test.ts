@@ -7,6 +7,7 @@ import type { ClientRequest, IncomingMessage } from "node:http";
 import type { RequestOptions as HttpsRequestOptions } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import {
   buildBoundedChatBody,
   buildBudgetedHttpsResponse,
@@ -49,6 +50,8 @@ import {
   createLiveCycleOnsetTracker,
   DELAY_MIN_ACCOUNTED_CHANNELS,
   estimateEncodedAudioSamples,
+  MAX_AUDIOPARAM_CURVE_EVENTS,
+  MAX_AUDIOPARAM_CURVE_LENGTH,
   MAX_DECODE_INPUT_BYTES,
   MAX_DELAY_SECONDS,
   MAX_LIVE_AUDIO_CONTEXTS,
@@ -64,7 +67,7 @@ import {
 } from "../../shared/frame-sandbox.ts";
 import { initScript } from "../browser.ts";
 import { extractWorkletModuleSpecifiers } from "../../shared/worklet-guard.ts";
-import { buildBudgetedResponse } from "../../shared/net.ts";
+import { buildBudgetedResponse, parseResponseContentEncoding, readBoundedIncomingBody } from "../../shared/net.ts";
 import { cachedFetch, createAssetFetchBudget, MAX_CACHE_STATS_ENTRIES, type CacheStats } from "../samples.ts";
 import {
   createByteBudget,
@@ -2103,4 +2106,482 @@ test("Pass 16: mutable audio sample budget accounting, Web Audio safety bounds, 
   assert.match(initSrc, /"webkitRequestFileSystem"/);
   assert.match(initSrc, /"wakeLock"/);
   assert.match(initSrc, /HTMLCanvasElement\.prototype,\s*"captureStream"/);
+});
+
+test("Pass 17: worklet lexer expression/division handling, bounded Content-Encoding decompression, empty-frameUrl devtools block, audio curve caps, and blocked sandbox APIs", async () => {
+  // 1. Worklet analyzer must not desynchronize regex-vs-division on FunctionExpression, ClassExpression,
+  // export default ObjectLiteral, identifier `of`, or private keyword fields `#return`.
+  const staticDesyncCases: Array<[string, string, string]> = [
+    ["FunctionExpression", 'const f = function() {} / 1; import "data:text\\u002fjavascript,1" //', "data:text/javascript,1"],
+    ["Named FunctionExpression", 'const f = function foo() {} / 1; import "https:\\u002f\\u002fevil.example\\u002fb.js" //', "https://evil.example/b.js"],
+    ["Async generator FunctionExpression", 'const f = async function*() {} / 1; import "data:text\\u002fjavascript,2" //', "data:text/javascript,2"],
+    ["Default-param nested FunctionExpression", 'const f = function(a = function() {} / 1) {} / 1; import "data:text\\u002fjavascript,3" //', "data:text/javascript,3"],
+    ["ClassExpression", 'const C = class {} / 1; import "data:text\\u002fjavascript,4" //', "data:text/javascript,4"],
+    ["ClassExpression extends Base", 'const C = class extends Object {} / 1; import "data:text\\u002fjavascript,5" //', "data:text/javascript,5"],
+    ["ClassExpression extends object literal", 'const C = class extends {} {} / 1; import "data:text\\u002fjavascript,6" //', "data:text/javascript,6"],
+    ["Nested ClassExpression in extends", 'const C = class extends class {} {} / 1; import "data:text\\u002fjavascript,7" //', "data:text/javascript,7"],
+    ["export default ObjectLiteral", 'export default { a: 1 } / 1; import "data:text\\u002fjavascript,8" //', "data:text/javascript,8"],
+    ["Identifier of", 'const of = 2; const x = of / 1; import "data:text\\u002fjavascript,9" //', "data:text/javascript,9"],
+    ["C-style for with of identifier", 'for (const of = 1, x = of / 1; ; ) {} import "data:text\\u002fjavascript,10" //', "data:text/javascript,10"],
+    ["ClassExpression export-from", 'const C = class {} / 1; export * from "data:text\\u002fjavascript,11" //', "data:text/javascript,11"],
+    ["Ternary FunctionExpression", 'const t = 1 ? 0 : function() {} / 1; import "data:text\\u002fjavascript,12" //', "data:text/javascript,12"],
+    ["Arrow returning FunctionExpression", 'const g = () => function() {} / 1; import "data:text\\u002fjavascript,13" //', "data:text/javascript,13"],
+    ["FunctionExpression body with label + regex then division", 'const f = function() { lbl: {} /re/g; } / 1; import "data:text\\u002fjavascript,14" //', "data:text/javascript,14"],
+  ];
+  for (const [name, src, expectedSpec] of staticDesyncCases) {
+    assert.deepEqual(extractWorkletModuleSpecifiers(src), [expectedSpec], `failed to extract specifier for ${name}`);
+  }
+
+  for (const dynSrc of [
+    'const f = function() {} / import("data:text\\u002fjavascript,1") / 1;',
+    'const C = class {} / import("data:text\\u002fjavascript,1") / 1;',
+    'export default { a: 1 } / import("data:text\\u002fjavascript,1") / 1;',
+    'const of = 2; const x = of / import("data:text\\u002fjavascript,1") / 1;',
+    'class C { #return = 1; m() { return this.#return / import("data:text\\u002fjavascript,1") / 1; } }',
+    'switch (1) { case function() {} / import("data:text\\u002fjavascript,1") / 1: break; }',
+  ]) {
+    assert.throws(() => extractWorkletModuleSpecifiers(dynSrc), /Dynamic import/, `must block hidden dynamic import: ${dynSrc}`);
+  }
+
+  // Valid ES module declarations followed by regexes (matching V8 grammar) still parse cleanly.
+  assert.deepEqual(
+    extractWorkletModuleSpecifiers(`
+      export default function() {} /re/g;
+      export default async function() {} /re/g;
+      export default class {} /re/g;
+      for (const x of { a: 1 }) /re/g;
+      for await (const y of arr) /re/g;
+      const a = async
+      function decl() {} /re/g;
+      class Priv { #import = 1; m() { return this.#import; } }
+      import "./valid-after.js";
+    `),
+    ["./valid-after.js"],
+  );
+
+  // 2. parseResponseContentEncoding allows single standard encodings and rejects stacked/unknown ones.
+  assert.equal(parseResponseContentEncoding(undefined), "identity");
+  assert.equal(parseResponseContentEncoding(""), "identity");
+  assert.equal(parseResponseContentEncoding("identity"), "identity");
+  assert.equal(parseResponseContentEncoding("GZIP"), "gzip");
+  assert.equal(parseResponseContentEncoding("x-gzip"), "gzip");
+  assert.equal(parseResponseContentEncoding("deflate"), "deflate");
+  assert.equal(parseResponseContentEncoding("br"), "br");
+  assert.equal(parseResponseContentEncoding("gzip, gzip"), "unsupported");
+  assert.equal(parseResponseContentEncoding(["gzip", "deflate"]), "unsupported");
+  assert.equal(parseResponseContentEncoding("zstd"), "unsupported");
+
+  // 3. fetchPinnedPublicHttps transparently decompresses bounded gzip/deflate/br, strips content-encoding,
+  // and rejects decompression bombs & stacked/unsupported encodings before exhausting memory or forwarding to Chromium.
+  const makeEncodedReq = (headers: Record<string, string>, body: Buffer, onCall?: () => void) =>
+    ((_url: string | URL, _opts: HttpsRequestOptions, cb?: (res: IncomingMessage) => void) => {
+      onCall?.();
+      const req = Object.assign(new EventEmitter(), {
+        end() {
+          const res = Object.assign(new EventEmitter(), {
+            statusCode: 200,
+            headers,
+            destroy() {
+              return res;
+            },
+            resume() {
+              return res;
+            },
+          });
+          queueMicrotask(() => {
+            cb?.(res as unknown as IncomingMessage);
+            if (body.length > 0) res.emit("data", body);
+            res.emit("end");
+          });
+          return req;
+        },
+        destroy() {
+          return req;
+        },
+      });
+      return req as unknown as ClientRequest;
+    }) as unknown as typeof import("node:https").request;
+
+  const pubLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+  const samplePayload = Buffer.from('{"bd":["bd0.wav"]}');
+
+  for (const [enc, encoded] of [
+    ["gzip", gzipSync(samplePayload)],
+    ["deflate", deflateSync(samplePayload)],
+    ["deflate", deflateRawSync(samplePayload)],
+    ["br", brotliCompressSync(samplePayload)],
+  ] as const) {
+    const budget = createPinnedHttpsBudget({ maxInFlightBytes: 4096 });
+    const res = await fetchPinnedPublicHttps("https://cdn.example.com/map.json", {
+      maxBytes: 4096,
+      budget,
+      lookup: pubLookup,
+      requestFn: makeEncodedReq({ "content-type": "application/json", "content-encoding": enc }, encoded),
+    });
+    assert.equal(res.headers["content-encoding"], undefined, `content-encoding (${enc}) must be stripped`);
+    assert.equal(res.body.toString("utf8"), samplePayload.toString("utf8"));
+    assert.equal(budget.inFlightBytes(), samplePayload.length);
+    res.release();
+    assert.equal(budget.inFlightBytes(), 0);
+    assert.equal(budget.activeRequests(), 0);
+  }
+
+  // Raw-DEFLATE bomb must still be rejected by maxBytes (and release budget cleanly).
+  const rawDeflateBomb = deflateRawSync(Buffer.alloc(2 * 1024 * 1024, 0x42));
+  assert.ok(rawDeflateBomb.length < 4096);
+  const rawBombBudget = createPinnedHttpsBudget({ maxInFlightBytes: 64 * 1024 });
+  await assert.rejects(
+    () =>
+      fetchPinnedPublicHttps("https://cdn.example.com/raw-bomb.wav", {
+        maxBytes: 10_000,
+        budget: rawBombBudget,
+        lookup: pubLookup,
+        requestFn: makeEncodedReq({ "content-type": "audio/wav", "content-encoding": "deflate" }, rawDeflateBomb),
+      }),
+    /exceeds maximum size/,
+  );
+  assert.equal(rawBombBudget.inFlightBytes(), 0);
+  assert.equal(rawBombBudget.activeRequests(), 0);
+
+  // Compressed response whose wire size slightly exceeds maxBytes while decoded body is <= maxBytes
+  // (e.g. small incompressible payload with gzip/Brotli framing) must succeed for both Content-Length and chunked responses.
+  const tinyBody = Buffer.from("ok");
+  const gzipTiny = gzipSync(tinyBody);
+  assert.ok(gzipTiny.length > tinyBody.length, "gzip framing exceeds 2-byte payload");
+  for (const withContentLength of [true, false]) {
+    const hdrs: Record<string, string> = { "content-type": "text/plain", "content-encoding": "gzip" };
+    if (withContentLength) hdrs["content-length"] = String(gzipTiny.length);
+    const smallBudget = createPinnedHttpsBudget({ maxInFlightBytes: tinyBody.length + 1 });
+    const res = await fetchPinnedPublicHttps("https://cdn.example.com/tiny.txt", {
+      maxBytes: tinyBody.length,
+      budget: smallBudget,
+      lookup: pubLookup,
+      requestFn: makeEncodedReq(hdrs, gzipTiny),
+    });
+    assert.equal(res.body.toString("utf8"), "ok");
+    res.release();
+    assert.equal(smallBudget.inFlightBytes(), 0);
+  }
+
+  // Raw DEFLATE arriving in 1-byte chunks (splitting the 2-byte header probe) must also decode cleanly.
+  const rawChunked = deflateRawSync(samplePayload);
+  const chunkedReq = ((_url: string | URL, _opts: HttpsRequestOptions, cb?: (res: IncomingMessage) => void) => {
+    const req = Object.assign(new EventEmitter(), {
+      end() {
+        const res = Object.assign(new EventEmitter(), {
+          statusCode: 200,
+          headers: { "content-type": "application/json", "content-encoding": "deflate" },
+          destroy() {
+            return res;
+          },
+          resume() {
+            return res;
+          },
+        });
+        queueMicrotask(() => {
+          cb?.(res as unknown as IncomingMessage);
+          for (let i = 0; i < rawChunked.length; i++) res.emit("data", rawChunked.subarray(i, i + 1));
+          res.emit("end");
+        });
+        return req;
+      },
+      destroy() {
+        return req;
+      },
+    });
+    return req as unknown as ClientRequest;
+  }) as unknown as typeof import("node:https").request;
+  const rawChunkedRes = await fetchPinnedPublicHttps("https://cdn.example.com/raw-chunked.json", {
+    maxBytes: 4096,
+    lookup: pubLookup,
+    requestFn: chunkedReq,
+  });
+  assert.equal(rawChunkedRes.body.toString("utf8"), samplePayload.toString("utf8"));
+  rawChunkedRes.release();
+
+  // Tiny gzip bomb (2 KiB compressed -> 2 MiB plain) must reject against both maxBytes and aggregate budget!
+  const gzipBomb = gzipSync(Buffer.alloc(2 * 1024 * 1024, 0x41));
+  assert.ok(gzipBomb.length < 4096);
+  const bombBudget = createPinnedHttpsBudget({ maxInFlightBytes: 64 * 1024 });
+  await assert.rejects(
+    () =>
+      fetchPinnedPublicHttps("https://cdn.example.com/bomb.wav", {
+        maxBytes: 10_000,
+        budget: bombBudget,
+        lookup: pubLookup,
+        requestFn: makeEncodedReq(
+          { "content-type": "audio/wav", "content-encoding": "gzip", "content-length": String(gzipBomb.length) },
+          gzipBomb,
+        ),
+      }),
+    /exceeds maximum size/,
+  );
+  assert.equal(bombBudget.inFlightBytes(), 0, "rejected gzip bomb must release all reserved bytes");
+  assert.equal(bombBudget.activeRequests(), 0, "rejected gzip bomb must release concurrency slot");
+
+  const aggBombBudget = createPinnedHttpsBudget({ maxInFlightBytes: 8192 });
+  await assert.rejects(
+    () =>
+      fetchPinnedPublicHttps("https://cdn.example.com/agg-bomb.wav", {
+        maxBytes: 4 * 1024 * 1024,
+        budget: aggBombBudget,
+        lookup: pubLookup,
+        requestFn: makeEncodedReq({ "content-type": "audio/wav", "content-encoding": "gzip" }, gzipBomb),
+      }),
+    /memory budget exceeded/,
+  );
+  assert.equal(aggBombBudget.inFlightBytes(), 0);
+  assert.equal(aggBombBudget.activeRequests(), 0);
+
+  for (const badEnc of ["gzip, gzip", "zstd", "gzip, deflate"]) {
+    await assert.rejects(
+      () =>
+        fetchPinnedPublicHttps("https://cdn.example.com/bad-enc.wav", {
+          lookup: pubLookup,
+          requestFn: makeEncodedReq({ "content-type": "audio/wav", "content-encoding": badEnc }, Buffer.from("x")),
+        }),
+      /unsupported or stacked Content-Encoding/i,
+    );
+  }
+
+  // 4. CLI cachedFetch enforces the same bounded decompression and fails immediately on bombs with zero retries.
+  const cliCacheRoot = mkdtempSync(join(tmpdir(), "omnisynth-pass17-cache-"));
+  const prevCache = process.env.OMNISYNTH_CACHE_DIR;
+  process.env.OMNISYNTH_CACHE_DIR = cliCacheRoot;
+  try {
+    const cliStats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    const cliBudget = createAssetFetchBudget({ maxInFlightBytes: 64 * 1024 });
+    const okGzip = await cachedFetch("https://cdn.example.com/sample-gz.json", false, cliStats, {
+      maxBytes: 4096,
+      budget: cliBudget,
+      lookup: pubLookup,
+      requestFn: makeEncodedReq({ "content-type": "application/json", "content-encoding": "gzip" }, gzipSync(samplePayload)),
+    });
+    assert.equal(okGzip.body.toString("utf8"), samplePayload.toString("utf8"));
+    okGzip.release?.();
+    assert.equal(cliBudget.inFlightBytes(), 0);
+
+    // Raw DEFLATE response & wire-larger-than-maxBytes valid gzip response (both declared Content-Length & chunked) succeed in CLI too.
+    const okRawDeflate = await cachedFetch("https://cdn.example.com/sample-rawdef.json", false, cliStats, {
+      maxBytes: 4096,
+      budget: cliBudget,
+      lookup: pubLookup,
+      requestFn: makeEncodedReq({ "content-type": "application/json", "content-encoding": "deflate" }, deflateRawSync(samplePayload)),
+    });
+    assert.equal(okRawDeflate.body.toString("utf8"), samplePayload.toString("utf8"));
+    okRawDeflate.release?.();
+    assert.equal(cliBudget.inFlightBytes(), 0);
+
+    for (const [idx, withCl] of [true, false].entries()) {
+      const hdrs: Record<string, string> = { "content-type": "text/plain", "content-encoding": "gzip" };
+      if (withCl) hdrs["content-length"] = String(gzipTiny.length);
+      const tinyCli = await cachedFetch(`https://cdn.example.com/tiny-cli-${idx}.txt`, false, cliStats, {
+        maxBytes: tinyBody.length,
+        budget: cliBudget,
+        lookup: pubLookup,
+        requestFn: makeEncodedReq(hdrs, gzipTiny),
+      });
+      assert.equal(tinyCli.body.toString("utf8"), "ok");
+      tinyCli.release?.();
+      assert.equal(cliBudget.inFlightBytes(), 0);
+    }
+
+    let bombAttempts = 0;
+    await assert.rejects(
+      () =>
+        cachedFetch("https://cdn.example.com/sample-bomb.wav", false, cliStats, {
+          maxBytes: 10_000,
+          budget: cliBudget,
+          lookup: pubLookup,
+          requestFn: makeEncodedReq({ "content-type": "audio/wav", "content-encoding": "gzip" }, gzipBomb, () => {
+            bombAttempts++;
+          }),
+        }),
+      /exceeds maximum size/,
+    );
+    assert.equal(bombAttempts, 1, "CLI decompression bomb must fail closed on attempt 1 without retrying");
+    assert.equal(cliBudget.inFlightBytes(), 0);
+    assert.equal(cliBudget.activeRequests(), 0);
+  } finally {
+    if (prevCache === undefined) delete process.env.OMNISYNTH_CACHE_DIR;
+    else process.env.OMNISYNTH_CACHE_DIR = prevCache;
+    rmSync(cliCacheRoot, { recursive: true, force: true });
+  }
+
+  // 5. isBlockedDesktopSessionRequest blocks devtools:// and chrome-extension:// for empty/unattributed frameUrls
+  // while keeping DevTools' own context and the trusted main app frame working.
+  const appIndexUrl = "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/index.html";
+  const bridgeOrigin = "http://127.0.0.1:41234";
+  assert.equal(
+    isBlockedDesktopSessionRequest({ url: "devtools://devtools/bundled/inspector.html", method: "GET", frameUrl: "", resourceType: "xhr", appIndexUrl, bridgeOrigin }),
+    true,
+  );
+  assert.equal(
+    isBlockedDesktopSessionRequest({ url: "chrome-extension://abcdefghijklmnop/page.html", method: "GET", frameUrl: "", appIndexUrl, bridgeOrigin }),
+    true,
+  );
+  assert.equal(
+    isBlockedDesktopSessionRequest({ url: "devtools://devtools/bundled/inspector.html", method: "GET", frameUrl: "", resourceType: "mainFrame", appIndexUrl, bridgeOrigin }),
+    false,
+  );
+  assert.equal(
+    isBlockedDesktopSessionRequest({ url: "devtools://devtools/bundled/root.js", method: "GET", frameUrl: "devtools://devtools/bundled/inspector.html", resourceType: "script", appIndexUrl, bridgeOrigin }),
+    false,
+  );
+  assert.equal(
+    isBlockedDesktopSessionRequest({ url: "chrome-extension://abcdefghijklmnop/page.html", method: "GET", frameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }),
+    false,
+  );
+
+  // 6. readBoundedIncomingBody releases budget on premature identity close, destroys open compressed responses on
+  // final concat budget failure, and accounts replayChunks against remaining shared FetchMemoryBudget.
+  {
+    const idBudget = createAssetFetchBudget({ maxInFlightBytes: 4096 });
+    const fakeIdRes = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      destroy() {
+        this.destroyed = true;
+      },
+    }) as unknown as IncomingMessage & { destroyed: boolean };
+    let idCallbacks = 0;
+    let idErr: Error | null = null;
+    readBoundedIncomingBody(fakeIdRes, {
+      encoding: "identity",
+      maxBytes: 4096,
+      budget: idBudget,
+      makeSizeError: () => new Error("size"),
+      makeBudgetError: (e) => (e instanceof Error ? e : new Error(String(e))),
+      makePrematureCloseError: () => new Error("premature close"),
+      onDone(err) {
+        idCallbacks++;
+        idErr = err;
+      },
+    });
+    fakeIdRes.emit("data", Buffer.alloc(1024, 0x31));
+    assert.equal(idBudget.inFlightBytes(), 1024);
+    fakeIdRes.emit("close");
+    assert.equal(idCallbacks, 1);
+    assert.match(String(idErr), /premature close/);
+    assert.equal(idBudget.inFlightBytes(), 0, "truncated identity response must release reserved budget on close");
+
+    // Final concat reservation failure for a completed compressed response must report a budget error.
+    const concatBudget = createAssetFetchBudget({ maxInFlightBytes: 24 * 1024 });
+    const fakeBrRes = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      destroy() {
+        this.destroyed = true;
+      },
+    }) as unknown as IncomingMessage & { destroyed: boolean };
+    const brCompressed = brotliCompressSync(Buffer.alloc(20 * 1024, 0x42));
+    const brErr = await new Promise<Error | null>((resolveDone) => {
+      readBoundedIncomingBody(fakeBrRes, {
+        encoding: "br",
+        maxBytes: 24 * 1024,
+        budget: concatBudget,
+        makeSizeError: () => new Error("size"),
+        makeBudgetError: (e) => (e instanceof Error ? e : new Error(String(e))),
+        makePrematureCloseError: () => new Error("premature close"),
+        onDone(err) {
+          resolveDone(err);
+        },
+      });
+      fakeBrRes.emit("data", brCompressed);
+      fakeBrRes.emit("end");
+    });
+    assert.match(String(brErr), /budget exceeded/, "failure must come from the concat budget reservation");
+    assert.equal(fakeBrRes.destroyed, false, "the response has ended before the concat failure");
+    assert.equal(concatBudget.inFlightBytes(), 0);
+
+    // Zlib-wrapped deflate replay cache must stay strictly within remaining shared FetchMemoryBudget.
+    const replayBudget = createAssetFetchBudget({ maxInFlightBytes: 4096 });
+    replayBudget.reserveBytes(3500); // Only 596 bytes of headroom remain!
+    let peakInFlight = replayBudget.inFlightBytes();
+    const trackedBudget = {
+      ...replayBudget,
+      reserveBytes(n: number) {
+        replayBudget.reserveBytes(n);
+        peakInFlight = Math.max(peakInFlight, replayBudget.inFlightBytes());
+      },
+      releaseBytes(n: number) {
+        replayBudget.releaseBytes(n);
+      },
+    };
+    const incompressible = Buffer.alloc(550);
+    for (let i = 0; i < incompressible.length; i++) incompressible[i] = (i * 73 + 19) & 0xff;
+    const zlibStored = deflateSync(incompressible, { level: 0 });
+    assert.ok(zlibStored.length > 550 && zlibStored.length <= 596, `unexpected wire size ${zlibStored.length}`);
+    const fakeDeflateRes = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      destroy() {
+        this.destroyed = true;
+      },
+    }) as unknown as IncomingMessage;
+    const replayRes = await new Promise<{ err: Error | null; body?: Buffer; reserved?: number }>((resolveDone) => {
+      readBoundedIncomingBody(fakeDeflateRes, {
+        encoding: "deflate",
+        maxBytes: 2048,
+        budget: trackedBudget,
+        makeSizeError: () => new Error("size"),
+        makeBudgetError: (e) => (e instanceof Error ? e : new Error(String(e))),
+        makePrematureCloseError: () => new Error("premature close"),
+        onDone(err, body, reserved) {
+          resolveDone({ err, body, reserved });
+        },
+      });
+      fakeDeflateRes.emit("data", zlibStored);
+      fakeDeflateRes.emit("end");
+    });
+    assert.equal(replayRes.err, null);
+    assert.deepEqual(replayRes.body, incompressible);
+    assert.ok(peakInFlight <= 4096, `replay retention exceeded aggregate budget: peak=${peakInFlight}`);
+    assert.equal(replayBudget.inFlightBytes(), 3500 + (replayRes.reserved ?? 0));
+    replayBudget.releaseBytes(replayRes.reserved ?? 0);
+    assert.equal(replayBudget.inFlightBytes(), 3500);
+
+    // Multi-chunk deflate near the budget ceiling releases replay cache before Buffer.concat so valid streams succeed
+    // without ever exceeding maxInFlightBytes (3446 reserved -> 650 left; 311 wire + 300 output + 300 concat = 911 > 650,
+    // but dropping replay before concat keeps peak <= 4096).
+    const bigZlib = deflateSync(Buffer.alloc(300, 0x55), { level: 0 });
+    const fakeDeflateRes2 = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      destroy() {
+        this.destroyed = true;
+      },
+    }) as unknown as IncomingMessage;
+    replayBudget.releaseBytes(54); // 3446/4096 used -> 650 bytes remaining.
+    const replayRes2 = await new Promise<{ err: Error | null; body?: Buffer; reserved?: number }>((resolveDone) => {
+      readBoundedIncomingBody(fakeDeflateRes2, {
+        encoding: "deflate",
+        maxBytes: 2048,
+        budget: trackedBudget,
+        makeSizeError: () => new Error("size"),
+        makeBudgetError: (e) => (e instanceof Error ? e : new Error(String(e))),
+        makePrematureCloseError: () => new Error("premature close"),
+        onDone(err, body, reserved) {
+          resolveDone({ err, body, reserved });
+        },
+      });
+      fakeDeflateRes2.emit("data", bigZlib.subarray(0, 160));
+      fakeDeflateRes2.emit("data", bigZlib.subarray(160));
+      fakeDeflateRes2.emit("end");
+    });
+    assert.equal(replayRes2.err, null);
+    assert.equal(replayRes2.body?.length, 300);
+    assert.ok(peakInFlight <= 4096, `multi-chunk replay exceeded aggregate budget: peak=${peakInFlight}`);
+    replayBudget.releaseBytes(replayRes2.reserved ?? 0);
+    replayBudget.releaseBytes(3446);
+    assert.equal(replayBudget.inFlightBytes(), 0);
+  }
+
+  // 7. AudioParam curve cap & event-count cap and newly blocked sandbox decompression/font APIs are wired across shared guards & initScript.
+  assert.ok(MAX_AUDIOPARAM_CURVE_LENGTH > 0 && MAX_AUDIOPARAM_CURVE_LENGTH <= 262_144);
+  assert.ok(MAX_AUDIOPARAM_CURVE_EVENTS > 0 && MAX_AUDIOPARAM_CURVE_EVENTS <= 65_536);
+  for (const g of ["CompressionStream", "DecompressionStream", "FontFace"]) {
+    assert.ok(DEFAULT_BLOCKED_GLOBALS.includes(g), `DEFAULT_BLOCKED_GLOBALS missing ${g}`);
+  }
+  const initSrc = initScript(42);
+  assert.match(initSrc, /"CompressionStream"/);
+  assert.match(initSrc, /"DecompressionStream"/);
+  assert.match(initSrc, /"FontFace"/);
+  assert.match(initSrc, /FontFaceSet\.prototype,\s*"add"/);
 });

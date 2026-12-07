@@ -3,7 +3,19 @@
  * the CLI sample fetcher (DNS pinning) and the Electron desktop session
  * request filter (DNS-rebinding SSRF protection).
  */
+import type { IncomingMessage } from "node:http";
 import { isIP } from "node:net";
+import { Transform } from "node:stream";
+import {
+  createBrotliDecompress,
+  createGunzip,
+  createInflate,
+  createInflateRaw,
+  type BrotliDecompress,
+  type Gunzip,
+  type Inflate,
+  type InflateRaw,
+} from "node:zlib";
 
 function parseIpv4(ip: string): [number, number, number, number] | null {
   const parts = ip.split(".");
@@ -190,6 +202,437 @@ export function createFetchMemoryBudget(opts: {
       inFlight = Math.max(0, inFlight - bytes);
     },
   };
+}
+
+export type SupportedContentEncoding = "identity" | "gzip" | "deflate" | "br";
+
+/**
+ * Parse a response `Content-Encoding` header fail-closed: allows `identity` or a
+ * single standard encoding (`gzip`/`x-gzip`, `deflate`, `br`), and rejects stacked
+ * or unrecognized encodings so servers cannot smuggle decompression bombs.
+ */
+export function parseResponseContentEncoding(
+  raw: string | string[] | undefined,
+): SupportedContentEncoding | "unsupported" {
+  if (raw === undefined) return "identity";
+  const list = Array.isArray(raw) ? raw : [raw];
+  const parts: string[] = [];
+  for (const item of list) {
+    for (const token of item.split(",")) {
+      const trimmed = token.trim().toLowerCase();
+      if (trimmed) parts.push(trimmed);
+    }
+  }
+  if (parts.length === 0) return "identity";
+  if (parts.length > 1) return "unsupported";
+  const enc = parts[0];
+  if (enc === "identity") return "identity";
+  if (enc === "gzip" || enc === "x-gzip") return "gzip";
+  if (enc === "deflate") return "deflate";
+  if (enc === "br") return "br";
+  return "unsupported";
+}
+
+/** Maximum wire bytes allowed for a response encoding (permits small framing overhead on incompressible compressed payloads). */
+export function maxWireBytesForEncoding(maxBytes: number, encoding: SupportedContentEncoding): number {
+  if (encoding === "identity") return maxBytes;
+  return maxBytes + Math.max(4096, Math.ceil(maxBytes * 0.05));
+}
+
+/** True when the first two bytes satisfy RFC 1950 zlib header fields (CM=8, CINFO<=7, FCHECK mod 31 === 0). */
+function isLikelyZlibHeader(b0: number, b1: number): boolean {
+  return (b0 & 0x0f) === 8 && (b0 >> 4) <= 7 && (((b0 << 8) | b1) % 31) === 0;
+}
+
+/**
+ * Create a Node zlib streaming decompressor capped at `maxBytes` decompressed output.
+ * For `deflate`, inspects the first two bytes to handle both standard RFC 1950 zlib-wrapped
+ * streams and legacy RFC 1951 raw DEFLATE streams.
+ */
+export function createBoundedDecompressor(
+  encoding: Exclude<SupportedContentEncoding, "identity">,
+  maxBytes: number,
+): Gunzip | Inflate | InflateRaw | BrotliDecompress | Transform {
+  const opts = { maxOutputLength: maxBytes };
+  if (encoding === "gzip") return createGunzip(opts);
+  if (encoding === "br") return createBrotliDecompress(opts);
+  // Auto-detect zlib-wrapped vs raw DEFLATE on the first 2 bytes.
+  let inner: Inflate | InflateRaw | null = null;
+  let head: Buffer = Buffer.alloc(0);
+  const attachInner = (stream: Transform, dec: Inflate | InflateRaw) => {
+    inner = dec;
+    dec.on("data", (chunk: Buffer) => stream.push(chunk));
+    dec.on("error", (err) => stream.destroy(err));
+  };
+  const wrapper = new Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      if (inner) {
+        if (!inner.write(chunk)) inner.once("drain", cb);
+        else cb();
+        return;
+      }
+      head = head.length ? Buffer.concat([head, chunk]) : chunk;
+      if (head.length < 2) {
+        cb();
+        return;
+      }
+      const useZlib = isLikelyZlibHeader(head[0], head[1]);
+      const dec = useZlib ? createInflate(opts) : createInflateRaw(opts);
+      attachInner(wrapper, dec);
+      const initial = head;
+      head = Buffer.alloc(0);
+      if (!dec.write(initial)) dec.once("drain", cb);
+      else cb();
+    },
+    flush(cb) {
+      if (!inner) {
+        if (head.length === 0) {
+          cb();
+          return;
+        }
+        const dec = createInflateRaw(opts);
+        attachInner(wrapper, dec);
+        dec.once("end", cb);
+        dec.end(head);
+        head = Buffer.alloc(0);
+        return;
+      }
+      inner.once("end", cb);
+      inner.end();
+    },
+    destroy(err, cb) {
+      inner?.destroy();
+      cb(err);
+    },
+  });
+  return wrapper;
+}
+
+export interface BoundedIncomingBodyOptions {
+  encoding: SupportedContentEncoding;
+  maxBytes: number;
+  budget?: FetchMemoryBudget;
+  /** Construct a size-limit error (e.g. PolicyError in CLI or Error in Electron). */
+  makeSizeError: () => Error;
+  /** Construct an aggregate-budget error. */
+  makeBudgetError: (err: unknown) => Error;
+  /** Construct a premature-close error. */
+  makePrematureCloseError: () => Error;
+  /** Register an active teardown callback (invoked on abort/timeout by caller). */
+  onCleanupHandle?: (cleanup: () => void) => void;
+  /** Called exactly once when reading finishes or fails. On error, all reserved bytes have already been released. */
+  onDone: (err: Error | null, body?: Buffer, reservedBytes?: number) => void;
+}
+
+/**
+ * Read and (when compressed) boundedly decompress an HTTP `IncomingMessage`
+ * while enforcing per-response wire/decompressed caps, aggregate `FetchMemoryBudget`
+ * accounting (including transient concat copy), backpressure, and lossless
+ * rollback-and-replay raw-DEFLATE fallback for legacy `Content-Encoding: deflate`
+ * servers whose raw stream accidentally starts with zlib-like header bytes.
+ */
+export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncomingBodyOptions): void {
+  const { encoding, maxBytes, budget } = opts;
+  const maxWireBytes = maxWireBytesForEncoding(maxBytes, encoding);
+  const maxReplayBytes = Math.min(1024 * 1024, maxWireBytes);
+
+  let settled = false;
+  let reservedBytes = 0;
+  let chunks: Buffer[] = [];
+  let total = 0;
+  let activeDecompressor: Gunzip | Inflate | InflateRaw | BrotliDecompress | null = null;
+  let replayChunks: Buffer[] = [];
+  let replayBytes = 0;
+  let replayReservedBytes = 0;
+  let replayAvailable = false;
+  let attemptedRawFallback = false;
+  let resEnded = false;
+
+  const releaseAllReserved = () => {
+    if (budget && reservedBytes > 0) {
+      budget.releaseBytes(reservedBytes);
+      reservedBytes = 0;
+    }
+  };
+
+  const clearReplayCache = () => {
+    replayAvailable = false;
+    replayChunks.length = 0;
+    replayBytes = 0;
+    if (budget && replayReservedBytes > 0) {
+      budget.releaseBytes(replayReservedBytes);
+      replayReservedBytes = 0;
+    }
+  };
+
+  const tryRetainReplayChunk = (chunk: Buffer): boolean => {
+    if (replayBytes + chunk.length > maxReplayBytes) {
+      clearReplayCache();
+      return false;
+    }
+    if (budget && chunk.length > 0) {
+      try {
+        budget.reserveBytes(chunk.length);
+        replayReservedBytes += chunk.length;
+      } catch {
+        clearReplayCache();
+        return false;
+      }
+    }
+    replayChunks.push(chunk);
+    replayBytes += chunk.length;
+    return true;
+  };
+
+  const finish = (err: Error | null, body?: Buffer) => {
+    if (settled) return;
+    settled = true;
+    clearReplayCache();
+    if (err) {
+      chunks.length = 0;
+      releaseAllReserved();
+      opts.onDone(err);
+    } else {
+      opts.onDone(null, body!, reservedBytes);
+    }
+  };
+
+  opts.onCleanupHandle?.(() => {
+    settled = true;
+    chunks.length = 0;
+    clearReplayCache();
+    activeDecompressor?.destroy();
+    releaseAllReserved();
+  });
+
+  const onOutputChunk = (chunk: Buffer) => {
+    if (settled) return;
+    if (total + chunk.length > maxBytes) {
+      chunks.length = 0;
+      res.destroy();
+      activeDecompressor?.destroy();
+      finish(opts.makeSizeError());
+      return;
+    }
+    if (budget && chunk.length > 0) {
+      try {
+        budget.reserveBytes(chunk.length);
+        reservedBytes += chunk.length;
+      } catch (err) {
+        if (replayReservedBytes > 0) {
+          // Drop optional raw-DEFLATE replay cache first so valid zlib streams near the budget ceiling succeed.
+          clearReplayCache();
+          try {
+            budget.reserveBytes(chunk.length);
+            reservedBytes += chunk.length;
+          } catch (retryErr) {
+            chunks.length = 0;
+            res.destroy();
+            activeDecompressor?.destroy();
+            finish(opts.makeBudgetError(retryErr));
+            return;
+          }
+        } else {
+          chunks.length = 0;
+          res.destroy();
+          activeDecompressor?.destroy();
+          finish(opts.makeBudgetError(err));
+          return;
+        }
+      }
+    }
+    total += chunk.length;
+    chunks.push(chunk);
+  };
+
+  const onOutputEnd = () => {
+    if (settled) return;
+    clearReplayCache();
+    let body: Buffer;
+    if (chunks.length === 0) {
+      body = Buffer.alloc(0);
+    } else if (chunks.length === 1) {
+      body = chunks[0];
+      chunks.length = 0;
+    } else {
+      if (budget && total > 0) {
+        try {
+          budget.reserveBytes(total);
+          reservedBytes += total;
+        } catch (err) {
+          chunks.length = 0;
+          if (!resEnded) res.destroy();
+          activeDecompressor?.destroy();
+          finish(opts.makeBudgetError(err));
+          return;
+        }
+      }
+      body = Buffer.concat(chunks, total);
+      chunks.length = 0;
+      if (budget && total > 0) {
+        budget.releaseBytes(total);
+        reservedBytes -= total;
+      }
+    }
+    finish(null, body);
+  };
+
+  if (encoding === "identity") {
+    res.on("data", onOutputChunk);
+    res.on("end", () => {
+      resEnded = true;
+      onOutputEnd();
+    });
+    res.on("close", () => {
+      if (!resEnded && !settled) finish(opts.makePrematureCloseError());
+    });
+    res.on("error", (err) => finish(err));
+    return;
+  }
+
+  let wireTotal = 0;
+  let deflateHead: Buffer = Buffer.alloc(0);
+
+  const attachDecompressor = (dec: Gunzip | Inflate | InflateRaw | BrotliDecompress, canFallbackRaw: boolean) => {
+    activeDecompressor = dec;
+    dec.on("data", (chunk: Buffer) => {
+      if (activeDecompressor !== dec) return;
+      onOutputChunk(chunk);
+    });
+    dec.on("end", () => {
+      if (activeDecompressor !== dec) return;
+      onOutputEnd();
+    });
+    dec.on("error", (err: NodeJS.ErrnoException) => {
+      if (settled || activeDecompressor !== dec) return;
+      if (err?.code === "ERR_BUFFER_TOO_LARGE") {
+        res.destroy();
+        finish(opts.makeSizeError());
+        return;
+      }
+      if (canFallbackRaw && !attemptedRawFallback && replayAvailable) {
+        attemptedRawFallback = true;
+        // Roll back any output chunks/budget from the failed zlib-wrapped attempt before replaying raw DEFLATE.
+        chunks.length = 0;
+        total = 0;
+        releaseAllReserved();
+        const raw = createInflateRaw({ maxOutputLength: maxBytes });
+        attachDecompressor(raw, false);
+        dec.destroy();
+        const saved = replayChunks;
+        replayChunks = [];
+        replayAvailable = false;
+        replayBytes = 0;
+        try {
+          for (let i = 0; i < saved.length; i++) {
+            const c = saved[i];
+            saved[i] = Buffer.alloc(0);
+            if (budget && replayReservedBytes > 0 && c.length > 0) {
+              const rel = Math.min(c.length, replayReservedBytes);
+              budget.releaseBytes(rel);
+              replayReservedBytes -= rel;
+            }
+            if (settled) return;
+            raw.write(c);
+          }
+        } finally {
+          clearReplayCache();
+        }
+        if (settled) return;
+        if (resEnded) {
+          raw.end();
+        } else if (typeof res.resume === "function") {
+          res.resume();
+        }
+        return;
+      }
+      res.destroy();
+      finish(err);
+    });
+  };
+
+  if (encoding === "gzip") {
+    attachDecompressor(createGunzip({ maxOutputLength: maxBytes }), false);
+  } else if (encoding === "br") {
+    attachDecompressor(createBrotliDecompress({ maxOutputLength: maxBytes }), false);
+  }
+
+  const writeWire = (dec: Gunzip | Inflate | InflateRaw | BrotliDecompress, wireChunk: Buffer) => {
+    if (!dec.write(wireChunk) && typeof res.pause === "function") {
+      res.pause();
+      dec.once("drain", () => {
+        if (!settled && activeDecompressor === dec && typeof res.resume === "function") res.resume();
+      });
+    }
+  };
+
+  res.on("data", (wireChunk: Buffer) => {
+    if (settled) return;
+    wireTotal += wireChunk.length;
+    if (wireTotal > maxWireBytes) {
+      chunks.length = 0;
+      res.destroy();
+      activeDecompressor?.destroy();
+      finish(opts.makeSizeError());
+      return;
+    }
+    if (!activeDecompressor && encoding === "deflate") {
+      deflateHead = deflateHead.length ? Buffer.concat([deflateHead, wireChunk]) : wireChunk;
+      if (deflateHead.length < 2) return;
+      const useZlib = isLikelyZlibHeader(deflateHead[0], deflateHead[1]);
+      if (useZlib) {
+        replayAvailable = tryRetainReplayChunk(deflateHead);
+        const dec = createInflate({ maxOutputLength: maxBytes });
+        attachDecompressor(dec, true);
+        const first = deflateHead;
+        deflateHead = Buffer.alloc(0);
+        writeWire(dec, first);
+      } else {
+        const dec = createInflateRaw({ maxOutputLength: maxBytes });
+        attachDecompressor(dec, false);
+        const first = deflateHead;
+        deflateHead = Buffer.alloc(0);
+        writeWire(dec, first);
+      }
+      return;
+    }
+    if (replayAvailable) {
+      tryRetainReplayChunk(wireChunk);
+    }
+    if (activeDecompressor) writeWire(activeDecompressor, wireChunk);
+  });
+
+  res.on("end", () => {
+    resEnded = true;
+    if (settled) return;
+    if (!activeDecompressor && encoding === "deflate") {
+      if (deflateHead.length === 0) {
+        finish(null, Buffer.alloc(0));
+        return;
+      }
+      const dec = createInflateRaw({ maxOutputLength: maxBytes });
+      attachDecompressor(dec, false);
+      const last = deflateHead;
+      deflateHead = Buffer.alloc(0);
+      dec.end(last);
+      return;
+    }
+    activeDecompressor?.end();
+  });
+
+  res.on("close", () => {
+    if (!resEnded && !settled) {
+      chunks.length = 0;
+      activeDecompressor?.destroy();
+      finish(opts.makePrematureCloseError());
+    }
+  });
+
+  res.on("error", (err) => {
+    chunks.length = 0;
+    activeDecompressor?.destroy();
+    finish(err);
+  });
 }
 
 export interface BudgetedResponseInput {

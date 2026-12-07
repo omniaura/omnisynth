@@ -13,6 +13,8 @@ export const DELAY_MIN_ACCOUNTED_CHANNELS = 8;
 export const CONVOLVER_IR_SAMPLE_MULTIPLIER = 4;
 export const MAX_PERIODIC_WAVE_LENGTH = 65_536;
 export const MAX_WAVESHAPER_CURVE_LENGTH = 262_144;
+export const MAX_AUDIOPARAM_CURVE_LENGTH = 262_144;
+export const MAX_AUDIOPARAM_CURVE_EVENTS = 65_536;
 export const MAX_LIVE_AUDIO_CONTEXTS = 8;
 
 // Capture primordials at module load before any untrusted Strudel code can tamper with globals or prototypes.
@@ -1082,6 +1084,8 @@ export interface InstallAudioGuardOptions {
   maxDelaySeconds?: number;
   maxPeriodicWaveLength?: number;
   maxWaveShaperCurveLength?: number;
+  maxParamCurveLength?: number;
+  maxParamCurveEvents?: number;
   maxLiveAudioContexts?: number;
   /** Resolve null via success callback when decodeAudioData fails with no error callback (matches @strudel/soundfonts). */
   soundfontNullOnError?: boolean;
@@ -1108,6 +1112,8 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const maxDelaySeconds = opts.maxDelaySeconds ?? MAX_DELAY_SECONDS;
   const maxPeriodicWaveLength = opts.maxPeriodicWaveLength ?? MAX_PERIODIC_WAVE_LENGTH;
   const maxWaveShaperCurveLength = opts.maxWaveShaperCurveLength ?? MAX_WAVESHAPER_CURVE_LENGTH;
+  const maxParamCurveLength = opts.maxParamCurveLength ?? MAX_AUDIOPARAM_CURVE_LENGTH;
+  const maxParamCurveEvents = opts.maxParamCurveEvents ?? MAX_AUDIOPARAM_CURVE_EVENTS;
   const maxLiveAudioContexts = opts.maxLiveAudioContexts ?? MAX_LIVE_AUDIO_CONTEXTS;
   const onConvolverBufferSet = opts.onConvolverBufferSet;
   const soundfontNullOnError = _Boolean(opts.soundfontNullOnError);
@@ -1455,12 +1461,12 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     return _MathCeil(maxDelayTime * sampleRate) * ch;
   };
 
-  const sanitizePeriodicWaveSequence = (value: unknown, label: string): unknown => {
+  const sanitizeFloat32Sequence = (value: unknown, maxLen: number, label: string): unknown => {
     if (value === undefined || !_Float32Array) return value;
     const taLen = readTypedArrayLength(value);
     if (taLen !== null) {
-      if (taLen > maxPeriodicWaveLength) {
-        throw new _RangeError(`${label} length (${taLen}) exceeds maximum ${maxPeriodicWaveLength}.`);
+      if (taLen > maxLen) {
+        throw new _RangeError(`${label} length (${taLen}) exceeds maximum ${maxLen}.`);
       }
       const copy = new _Float32Array(taLen);
       const src = value as ArrayLike<number>;
@@ -1468,8 +1474,8 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       return copy;
     }
     if (_ArrayIsArray(value)) {
-      if (value.length > maxPeriodicWaveLength) {
-        throw new _RangeError(`${label} length (${value.length}) exceeds maximum ${maxPeriodicWaveLength}.`);
+      if (value.length > maxLen) {
+        throw new _RangeError(`${label} length (${value.length}) exceeds maximum ${maxLen}.`);
       }
       const copy = new _Float32Array(value.length);
       for (let i = 0; i < value.length; i++) copy[i] = _Number(value[i]);
@@ -1479,18 +1485,18 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       const iterFn = (value as Record<PropertyKey, unknown>)[_SymbolIterator];
       if (typeof iterFn === "function") {
         const iter = _ReflectApply(iterFn as () => Iterator<unknown>, value, []);
-        const buf = new _Float32Array(maxPeriodicWaveLength);
+        const buf = new _Float32Array(maxLen);
         let count = 0;
         while (true) {
           const step = iter.next();
           if (step.done) break;
-          if (count >= maxPeriodicWaveLength) {
+          if (count >= maxLen) {
             try {
               iter.return?.();
             } catch {
               /* ignore */
             }
-            throw new _RangeError(`${label} length exceeds maximum ${maxPeriodicWaveLength}.`);
+            throw new _RangeError(`${label} length exceeds maximum ${maxLen}.`);
           }
           buf[count++] = _Number(step.value);
         }
@@ -1501,6 +1507,8 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     }
     return value;
   };
+  const sanitizePeriodicWaveSequence = (value: unknown, label: string): unknown =>
+    sanitizeFloat32Sequence(value, maxPeriodicWaveLength, label);
 
   // --- DelayNode, createDelay, createFeedbackDelay, adjustLength, and AudioNode.channelCount ---
 
@@ -1851,7 +1859,12 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         const clean = _ObjectCreate(null) as Record<string, unknown>;
         let curveVal: unknown = undefined;
         if (rec.curve !== undefined) {
-          curveVal = rec.curve;
+          // WaveShaperOptions.curve accepts WebIDL `sequence<float>` (TypedArray, Array, or iterable);
+          // single-pass copy enforces maxWaveShaperCurveLength and blocks array/iterable bypasses & TOCTOU.
+          curveVal =
+            rec.curve === null
+              ? null
+              : sanitizeFloat32Sequence(rec.curve, maxWaveShaperCurveLength, "WaveShaperNode curve");
           clean.curve = curveVal;
         }
         if (rec.oversample !== undefined) clean.oversample = _String(rec.oversample);
@@ -1886,6 +1899,98 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         enumerable: false,
       });
     }
+  }
+
+  // --- AudioParam.prototype.setValueCurveAtTime / cancelScheduledValues / cancelAndHoldAtTime ---
+
+  if (typeof AudioParam !== "undefined") {
+    type ParamCurveEvent = { startTime: number; samples: number };
+    const paramCurveEvents = new _WeakMap<object, ParamCurveEvent[]>();
+
+    const svcDesc = _ObjectGetOwnPropertyDescriptor(AudioParam.prototype, "setValueCurveAtTime");
+    if (svcDesc && typeof svcDesc.value === "function" && svcDesc.configurable !== false) {
+      const origSetValueCurve = svcDesc.value as (
+        this: AudioParam,
+        values: Float32Array | number[],
+        startTime: number,
+        duration: number,
+      ) => AudioParam;
+      _ObjectDefineProperty(AudioParam.prototype, "setValueCurveAtTime", {
+        configurable: false,
+        writable: false,
+        enumerable: svcDesc.enumerable ?? true,
+        value(this: AudioParam, values: unknown, startTime: unknown, duration: unknown) {
+          if (arguments.length < 3) return _ReflectApply(origSetValueCurve, this, arguments);
+          const cleanValues = sanitizeFloat32Sequence(values, maxParamCurveLength, "AudioParam.setValueCurveAtTime");
+          const start = _Number(startTime);
+          const dur = _Number(duration);
+          const samples = readTypedArrayLength(cleanValues) ?? 0;
+          const prevTotal = budget.objectSamples(this);
+          let list =
+            samples > 0
+              ? (_ReflectApply(_WeakMapGet, paramCurveEvents, [this]) as ParamCurveEvent[] | undefined)
+              : undefined;
+          if (list && list.length >= maxParamCurveEvents) {
+            throw new _RangeError(
+              `AudioParam.setValueCurveAtTime exceeds maximum scheduled curve events (${maxParamCurveEvents}).`,
+            );
+          }
+          const update = budget.prepareObjectUpdate(this, prevTotal + samples, "AudioParam.setValueCurveAtTime");
+          try {
+            const ret = _ReflectApply(origSetValueCurve, this, [cleanValues, start, dur]);
+            update.commit();
+            if (samples > 0) {
+              if (!list) {
+                list = [];
+                _ReflectApply(_WeakMapSet, paramCurveEvents, [this, list]);
+              }
+              list[list.length] = { startTime: start, samples };
+            }
+            return ret;
+          } catch (err) {
+            update.rollback();
+            throw err;
+          }
+        },
+      });
+    }
+
+    const wrapParamCancel = (method: "cancelScheduledValues" | "cancelAndHoldAtTime", strictAfter: boolean) => {
+      const desc = _ObjectGetOwnPropertyDescriptor(AudioParam.prototype, method);
+      if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+      const origCancel = desc.value as (this: AudioParam, cancelTime: number) => AudioParam;
+      _ObjectDefineProperty(AudioParam.prototype, method, {
+        configurable: false,
+        writable: false,
+        enumerable: desc.enumerable ?? true,
+        value(this: AudioParam, cancelTime: unknown) {
+          if (arguments.length < 1) return _ReflectApply(origCancel, this, arguments);
+          const t = _Number(cancelTime);
+          const ret = _ReflectApply(origCancel, this, [t]);
+          const list = _ReflectApply(_WeakMapGet, paramCurveEvents, [this]) as ParamCurveEvent[] | undefined;
+          if (list && list.length > 0 && _isFinite(t)) {
+            const kept: ParamCurveEvent[] = [];
+            let remaining = 0;
+            for (let i = 0; i < list.length; i++) {
+              const ev = list[i];
+              const cancelled = strictAfter ? ev.startTime > t : ev.startTime >= t;
+              if (!cancelled) {
+                kept[kept.length] = ev;
+                remaining += ev.samples;
+              }
+            }
+            if (kept.length !== list.length) {
+              if (kept.length > 0) _ReflectApply(_WeakMapSet, paramCurveEvents, [this, kept]);
+              else _ReflectApply(_WeakMapDelete, paramCurveEvents, [this]);
+              budget.prepareObjectUpdate(this, remaining, "AudioParam").commit();
+            }
+          }
+          return ret;
+        },
+      });
+    };
+    wrapParamCancel("cancelScheduledValues", false);
+    wrapParamCancel("cancelAndHoldAtTime", true);
   }
 
   // --- PeriodicWave constructor ---

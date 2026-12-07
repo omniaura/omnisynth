@@ -417,6 +417,9 @@ export function initScript(seed: number): string {
   if (typeof HTMLMediaElement !== "undefined") {
     lockDisabledMethod(HTMLMediaElement.prototype, "captureStream", "HTMLMediaElement.captureStream");
   }
+  if (typeof FontFaceSet !== "undefined") {
+    lockDisabledMethod(FontFaceSet.prototype, "add", "FontFaceSet.add");
+  }
   const lockNullGetter = (proto, prop) => {
     if (!proto) return;
     const desc = _getOwnProp(proto, prop);

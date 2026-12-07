@@ -47,7 +47,13 @@ const _PromiseThen = Promise.prototype.then;
 const _Map = Map;
 const _MapGet = Map.prototype.get;
 const _MapSet = Map.prototype.set;
+const _MapDelete = Map.prototype.delete;
+const _MapEntries = Map.prototype.entries;
 const _MapValues = Map.prototype.values;
+const _Set = Set;
+const _SetAdd = Set.prototype.add;
+const _SetDelete = Set.prototype.delete;
+const _SetValues = Set.prototype.values;
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
 const _WeakMapSet = WeakMap.prototype.set;
@@ -55,6 +61,8 @@ const _WeakMapDelete = WeakMap.prototype.delete;
 const _WeakSet = WeakSet;
 const _WeakSetAdd = WeakSet.prototype.add;
 const _WeakSetHas = WeakSet.prototype.has;
+const _WeakRef = typeof WeakRef === "function" ? WeakRef : null;
+const _WeakRefDeref = _WeakRef ? _ObjectGetOwnPropertyDescriptor(_WeakRef.prototype, "deref")?.value : undefined;
 const _FinalizationRegistry = typeof FinalizationRegistry === "function" ? FinalizationRegistry : null;
 const _frRegister = _FinalizationRegistry ? _FinalizationRegistry.prototype.register : null;
 const _frUnregister = _FinalizationRegistry ? _FinalizationRegistry.prototype.unregister : null;
@@ -1502,8 +1510,138 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   }
 
   // --- WebGL1 & WebGL2 GPU texture, renderbuffer, and buffer allocation caps ---
+  // Also track GPU container object retainers (Framebuffers, VertexArrayObjects,
+  // TransformFeedbacks) because OpenGL ES / ANGLE keeps a deleted texture,
+  // renderbuffer, or buffer allocated in VRAM while any unbound container still
+  // references it.
 
   const texLevelBytes = new _WeakMap<object, Map<string, number>>();
+  const deletedResources = new _WeakSet<object>();
+  const containerSlots = new _WeakMap<object, Map<string, object>>();
+  const containerWeakRef = new _WeakMap<object, WeakRef<object>>();
+  const resourceRetainers = new _WeakMap<object, Set<WeakRef<object>>>();
+  const hasOesVaoExt = new _WeakSet<object>();
+  const hasDrawBuffersExt = new _WeakSet<object>();
+  const wrappedVaoExts = new _WeakSet<object>();
+
+  const getContainerRef = (container: object): WeakRef<object> | null => {
+    if (!_WeakRef) return null;
+    let ref = _ReflectApply(_WeakMapGet, containerWeakRef, [container]) as WeakRef<object> | undefined;
+    if (!ref) {
+      ref = new _WeakRef(container);
+      _ReflectApply(_WeakMapSet, containerWeakRef, [container, ref]);
+    }
+    return ref;
+  };
+
+  const isResourceRetained = (res: object): boolean => {
+    const refs = _ReflectApply(_WeakMapGet, resourceRetainers, [res]) as Set<WeakRef<object>> | undefined;
+    if (!refs || !_WeakRefDeref) return false;
+    const it = _ReflectApply(_SetValues, refs, []) as IterableIterator<WeakRef<object>>;
+    let alive = false;
+    for (const ref of it) {
+      const target = _ReflectApply(_WeakRefDeref, ref, []) as object | undefined;
+      if (!target) {
+        _ReflectApply(_SetDelete, refs, [ref]);
+      } else {
+        alive = true;
+      }
+    }
+    return alive;
+  };
+
+  const releaseIfDeletedAndUnretained = (res: object): void => {
+    if (!_ReflectApply(_WeakSetHas, deletedResources, [res])) return;
+    if (isResourceRetained(res)) return;
+    _ReflectApply(_WeakMapDelete, texLevelBytes, [res]);
+    webglBudget.releaseObject(res);
+  };
+
+  const detachResourceFromContainer = (container: object, res: object): void => {
+    const refs = _ReflectApply(_WeakMapGet, resourceRetainers, [res]) as Set<WeakRef<object>> | undefined;
+    if (refs) {
+      const cRef = _ReflectApply(_WeakMapGet, containerWeakRef, [container]) as WeakRef<object> | undefined;
+      if (cRef) _ReflectApply(_SetDelete, refs, [cRef]);
+    }
+    releaseIfDeletedAndUnretained(res);
+  };
+
+  const setContainerSlot = (container: object | null, slotKey: string, nextRes: object | null): void => {
+    if (!container) return;
+    let slots = _ReflectApply(_WeakMapGet, containerSlots, [container]) as Map<string, object> | undefined;
+    if (slots) {
+      const prevRes = _ReflectApply(_MapGet, slots, [slotKey]) as object | undefined;
+      if (prevRes === nextRes) return;
+      if (prevRes) {
+        _ReflectApply(_MapDelete, slots, [slotKey]);
+        let stillInContainer = false;
+        const vals = _ReflectApply(_MapValues, slots, []) as IterableIterator<object>;
+        for (const v of vals) {
+          if (v === prevRes) {
+            stillInContainer = true;
+            break;
+          }
+        }
+        if (!stillInContainer) detachResourceFromContainer(container, prevRes);
+      }
+    }
+    if (nextRes && !_ReflectApply(_WeakSetHas, deletedResources, [nextRes])) {
+      if (!slots) {
+        slots = new _Map<string, object>();
+        _ReflectApply(_WeakMapSet, containerSlots, [container, slots]);
+      }
+      _ReflectApply(_MapSet, slots, [slotKey, nextRes]);
+      const cRef = getContainerRef(container);
+      if (cRef) {
+        let refs = _ReflectApply(_WeakMapGet, resourceRetainers, [nextRes]) as Set<WeakRef<object>> | undefined;
+        if (!refs) {
+          refs = new _Set<WeakRef<object>>();
+          _ReflectApply(_WeakMapSet, resourceRetainers, [nextRes, refs]);
+        }
+        _ReflectApply(_SetAdd, refs, [cRef]);
+      }
+    }
+  };
+
+  const detachAllSlotsForResource = (container: object | null, res: object): void => {
+    if (!container) return;
+    const slots = _ReflectApply(_WeakMapGet, containerSlots, [container]) as Map<string, object> | undefined;
+    if (!slots) return;
+    const keysToDelete: string[] = [];
+    const entries = _ReflectApply(_MapEntries, slots, []) as IterableIterator<[string, object]>;
+    for (const [k, v] of entries) {
+      if (v === res) keysToDelete[keysToDelete.length] = k;
+    }
+    if (keysToDelete.length === 0) return;
+    for (let i = 0; i < keysToDelete.length; i++) {
+      _ReflectApply(_MapDelete, slots, [keysToDelete[i]]);
+    }
+    detachResourceFromContainer(container, res);
+  };
+
+  const releaseContainer = (container: unknown): void => {
+    if (!container || typeof container !== "object") return;
+    const slots = _ReflectApply(_WeakMapGet, containerSlots, [container]) as Map<string, object> | undefined;
+    if (!slots) return;
+    const attached: object[] = [];
+    const vals = _ReflectApply(_MapValues, slots, []) as IterableIterator<object>;
+    for (const v of vals) attached[attached.length] = v;
+    _ReflectApply(_WeakMapDelete, containerSlots, [container]);
+    for (let i = 0; i < attached.length; i++) {
+      detachResourceFromContainer(container, attached[i]);
+    }
+  };
+
+  const fboBindingForTarget = (target: number, isWebGL2: boolean): number | null => {
+    if (target === 0x8d40 /* FRAMEBUFFER */ || (isWebGL2 && target === 0x8ca9 /* DRAW_FRAMEBUFFER */)) {
+      return 0x8ca6; /* FRAMEBUFFER_BINDING / DRAW_FRAMEBUFFER_BINDING */
+    }
+    if (isWebGL2 && target === 0x8ca8 /* READ_FRAMEBUFFER */) {
+      return 0x8caa; /* READ_FRAMEBUFFER_BINDING */
+    }
+    return null;
+  };
+
   const prepareTextureSlot = (tex: object | null, slotKey: string, slotBytes: number, label: string) => {
     if (!tex) {
       return { commit() {}, rollback() {} };
@@ -1530,10 +1668,107 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     };
   };
 
-  const guardWebglProto = (proto: object | undefined) => {
+  const guardWebglProto = (proto: object | undefined, isWebGL2: boolean) => {
     if (!proto) return;
     const getParamDesc = _ObjectGetOwnPropertyDescriptor(proto, "getParameter");
     const origGetParam = getParamDesc && typeof getParamDesc.value === "function" ? (getParamDesc.value as (p: number) => unknown) : null;
+    const getFbAttachDesc = _ObjectGetOwnPropertyDescriptor(proto, "getFramebufferAttachmentParameter");
+    const origGetFbAttachParam =
+      getFbAttachDesc && typeof getFbAttachDesc.value === "function"
+        ? (getFbAttachDesc.value as (target: number, attachment: number, pname: number) => unknown)
+        : null;
+    const getVertexAttribDesc = _ObjectGetOwnPropertyDescriptor(proto, "getVertexAttrib");
+    const origGetVertexAttrib =
+      getVertexAttribDesc && typeof getVertexAttribDesc.value === "function"
+        ? (getVertexAttribDesc.value as (index: number, pname: number) => unknown)
+        : null;
+
+    const isQueryValidFbAttachment = (ctx: unknown, attachment: number): boolean => {
+      if (
+        attachment === 0x8ce0 /* COLOR_ATTACHMENT0 */ ||
+        attachment === 0x8d00 /* DEPTH_ATTACHMENT */ ||
+        attachment === 0x8d20 /* STENCIL_ATTACHMENT */ ||
+        attachment === 0x821a /* DEPTH_STENCIL_ATTACHMENT */
+      ) {
+        return true;
+      }
+      if (attachment >= 0x8ce1 && attachment <= 0x8cef /* COLOR_ATTACHMENT1..15 */) {
+        if (
+          !isWebGL2 &&
+          !(Boolean(ctx && typeof ctx === "object") && _ReflectApply(_WeakSetHas, hasDrawBuffersExt, [ctx as object]))
+        ) {
+          return false;
+        }
+        if (!origGetParam) return false;
+        try {
+          const maxColor = _Number(_ReflectApply(origGetParam, ctx, [0x8cdf /* MAX_COLOR_ATTACHMENTS */]));
+          return _isFinite(maxColor) && attachment < 0x8ce0 + maxColor;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    };
+
+    const readActualFbAttachment = (ctx: unknown, target: number, singleAttachment: number): object | null => {
+      if (!origGetFbAttachParam) return null;
+      try {
+        const objType = _ReflectApply(origGetFbAttachParam, ctx, [
+          target,
+          singleAttachment,
+          0x8cd0 /* FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE */,
+        ]);
+        if (objType !== 0x1702 /* TEXTURE */ && objType !== 0x8d41 /* RENDERBUFFER */) {
+          return null;
+        }
+        const obj = _ReflectApply(origGetFbAttachParam, ctx, [
+          target,
+          singleAttachment,
+          0x8cd1 /* FRAMEBUFFER_ATTACHMENT_OBJECT_NAME */,
+        ]);
+        return obj && typeof obj === "object" ? (obj as object) : null;
+      } catch {
+        return null;
+      }
+    };
+
+    // Sync container slot state against the actual WebGL framebuffer attachment without
+    // calling getError() (so any pre-existing WebGL error remains observable to the caller,
+    // and failed attachment calls never leave phantom retainers).
+    const syncFramebufferAttachment = (ctx: unknown, target: number, attachment: number): void => {
+      const fb = getBound(ctx, fboBindingForTarget(target, isWebGL2));
+      if (!fb || !origGetFbAttachParam || !isQueryValidFbAttachment(ctx, attachment)) return;
+      if (attachment === 0x821a /* DEPTH_STENCIL_ATTACHMENT */) {
+        setContainerSlot(fb, `fbo:${0x8d00}`, readActualFbAttachment(ctx, target, 0x8d00));
+        setContainerSlot(fb, `fbo:${0x8d20}`, readActualFbAttachment(ctx, target, 0x8d20));
+      } else {
+        setContainerSlot(fb, `fbo:${attachment}`, readActualFbAttachment(ctx, target, attachment));
+      }
+    };
+
+    const maxVertexAttribsByContext = new _WeakMap<object, number>();
+    const syncVaoAttribBinding = (ctx: unknown, index: number): void => {
+      if (!origGetVertexAttrib || !origGetParam) return;
+      const vao = getBound(ctx, 0x85b5 /* VERTEX_ARRAY_BINDING */);
+      if (!vao || !ctx || typeof ctx !== "object") return;
+      try {
+        let maxAttribs = _ReflectApply(_WeakMapGet, maxVertexAttribsByContext, [ctx]) as number | undefined;
+        if (maxAttribs === undefined) {
+          maxAttribs = _Number(_ReflectApply(origGetParam, ctx, [0x8869 /* MAX_VERTEX_ATTRIBS */]));
+          if (_isFinite(maxAttribs) && maxAttribs > 0) {
+            _ReflectApply(_WeakMapSet, maxVertexAttribsByContext, [ctx, maxAttribs]);
+          }
+        }
+        if (!_isFinite(maxAttribs) || index < 0 || index >= maxAttribs) return;
+        const bound = _ReflectApply(origGetVertexAttrib, ctx, [
+          index,
+          0x889f /* VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */,
+        ]);
+        setContainerSlot(vao, `attr:${index}`, bound && typeof bound === "object" ? (bound as object) : null);
+      } catch {
+        /* ignore invalid receiver */
+      }
+    };
 
     // WebIDL exact single-coercion helpers: prevent stateful valueOf() TOCTOU, signed-32-bit
     // GLsizei negative wraparound, and unsigned-32-bit GLenum target wraparound.
@@ -2029,24 +2264,202 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       };
     });
 
+    wrapMethod("framebufferTexture2D", (orig) => {
+      return function (this: unknown, ...args: unknown[]) {
+        if (args.length < 5) return _ReflectApply(orig, this, args);
+        const target = toGLenum(args[0]);
+        const attachment = toGLenum(args[1]);
+        const textarget = toGLenum(args[2]);
+        const tex = args[3];
+        const level = toGLint(args[4]);
+        const res = _ReflectApply(orig, this, [target, attachment, textarget, tex, level]);
+        syncFramebufferAttachment(this, target, attachment);
+        return res;
+      };
+    });
+
+    wrapMethod("framebufferTextureLayer", (orig) => {
+      return function (this: unknown, ...args: unknown[]) {
+        if (args.length < 5) return _ReflectApply(orig, this, args);
+        const target = toGLenum(args[0]);
+        const attachment = toGLenum(args[1]);
+        const tex = args[2];
+        const level = toGLint(args[3]);
+        const layer = toGLint(args[4]);
+        const res = _ReflectApply(orig, this, [target, attachment, tex, level, layer]);
+        syncFramebufferAttachment(this, target, attachment);
+        return res;
+      };
+    });
+
+    wrapMethod("framebufferRenderbuffer", (orig) => {
+      return function (this: unknown, ...args: unknown[]) {
+        if (args.length < 4) return _ReflectApply(orig, this, args);
+        const target = toGLenum(args[0]);
+        const attachment = toGLenum(args[1]);
+        const rbTarget = toGLenum(args[2]);
+        const rb = args[3];
+        const res = _ReflectApply(orig, this, [target, attachment, rbTarget, rb]);
+        syncFramebufferAttachment(this, target, attachment);
+        return res;
+      };
+    });
+
+    wrapMethod("bindBuffer", (orig) => {
+      return function (this: unknown, ...args: unknown[]) {
+        if (args.length < 2) return _ReflectApply(orig, this, args);
+        const target = toGLenum(args[0]);
+        const buf = args[1];
+        const res = _ReflectApply(orig, this, [target, buf]);
+        if (target === 0x8893 /* ELEMENT_ARRAY_BUFFER */ && (isWebGL2 || (this && typeof this === "object" && _ReflectApply(_WeakSetHas, hasOesVaoExt, [this as object])))) {
+          const vao = getBound(this, 0x85b5 /* VERTEX_ARRAY_BINDING */);
+          if (vao) setContainerSlot(vao, "ebo", getBound(this, 0x8895 /* ELEMENT_ARRAY_BUFFER_BINDING */));
+        }
+        return res;
+      };
+    });
+
+    wrapMethod("vertexAttribPointer", (orig) => {
+      return function (this: unknown, ...args: unknown[]) {
+        if (args.length < 6) return _ReflectApply(orig, this, args);
+        const index = toGLenum(args[0]);
+        const res = _ReflectApply(orig, this, [index, args[1], args[2], args[3], args[4], args[5]]);
+        if (isWebGL2 || (this && typeof this === "object" && _ReflectApply(_WeakSetHas, hasOesVaoExt, [this as object]))) {
+          syncVaoAttribBinding(this, index);
+        }
+        return res;
+      };
+    });
+
+    wrapMethod("vertexAttribIPointer", (orig) => {
+      return function (this: unknown, ...args: unknown[]) {
+        if (args.length < 5) return _ReflectApply(orig, this, args);
+        const index = toGLenum(args[0]);
+        const res = _ReflectApply(orig, this, [index, args[1], args[2], args[3], args[4]]);
+        syncVaoAttribBinding(this, index);
+        return res;
+      };
+    });
+
+    wrapMethod("bindBufferBase", (orig) => {
+      return function (this: unknown, ...args: unknown[]) {
+        if (args.length < 3) return _ReflectApply(orig, this, args);
+        const target = toGLenum(args[0]);
+        const index = toGLenum(args[1]);
+        const buf = args[2];
+        const res = _ReflectApply(orig, this, [target, index, buf]);
+        if (target === 0x8c8e /* TRANSFORM_FEEDBACK_BUFFER */) {
+          const tf = getBound(this, 0x8e25 /* TRANSFORM_FEEDBACK_BINDING */);
+          if (tf) setContainerSlot(tf, `tf:${index}`, buf && typeof buf === "object" ? (buf as object) : null);
+        }
+        return res;
+      };
+    });
+
+    wrapMethod("bindBufferRange", (orig) => {
+      return function (this: unknown, ...args: unknown[]) {
+        if (args.length < 5) return _ReflectApply(orig, this, args);
+        const target = toGLenum(args[0]);
+        const index = toGLenum(args[1]);
+        const buf = args[2];
+        const res = _ReflectApply(orig, this, [target, index, buf, args[3], args[4]]);
+        if (target === 0x8c8e /* TRANSFORM_FEEDBACK_BUFFER */) {
+          const tf = getBound(this, 0x8e25 /* TRANSFORM_FEEDBACK_BINDING */);
+          if (tf) setContainerSlot(tf, `tf:${index}`, buf && typeof buf === "object" ? (buf as object) : null);
+        }
+        return res;
+      };
+    });
+
+    if (!isWebGL2) {
+      wrapMethod("getExtension", (orig) => {
+        return function (this: unknown, name: unknown) {
+          const nameStr = _String(name);
+          const ext = _ReflectApply(orig, this, [nameStr]);
+          const lowerName = _ReflectApply(_StringToLowerCase, nameStr, []);
+          if (ext && typeof ext === "object" && lowerName === "webgl_draw_buffers") {
+            if (this && typeof this === "object") _ReflectApply(_WeakSetAdd, hasDrawBuffersExt, [this as object]);
+          }
+          if (ext && typeof ext === "object" && lowerName === "oes_vertex_array_object") {
+            if (this && typeof this === "object") _ReflectApply(_WeakSetAdd, hasOesVaoExt, [this as object]);
+            const extProto = _ObjectGetPrototypeOf(ext) as object | null;
+            const target = extProto && extProto !== Object.prototype ? extProto : (ext as object);
+            if (!_ReflectApply(_WeakSetHas, wrappedVaoExts, [target])) {
+              _ReflectApply(_WeakSetAdd, wrappedVaoExts, [target]);
+              const delDesc = _ObjectGetOwnPropertyDescriptor(target, "deleteVertexArrayOES");
+              if (delDesc && typeof delDesc.value === "function" && delDesc.configurable !== false) {
+                const origDel = delDesc.value as (vao: unknown) => void;
+                _ObjectDefineProperty(target, "deleteVertexArrayOES", {
+                  configurable: false,
+                  writable: false,
+                  enumerable: delDesc.enumerable ?? true,
+                  value(this: unknown, vao: unknown) {
+                    const r = _ReflectApply(origDel, this, arguments);
+                    releaseContainer(vao);
+                    return r;
+                  },
+                });
+              }
+            }
+          }
+          return ext;
+        };
+      });
+    }
+
+    for (const delContainer of ["deleteFramebuffer", "deleteVertexArray", "deleteTransformFeedback"] as const) {
+      wrapMethod(delContainer, (orig) => {
+        return function (this: unknown, obj: unknown) {
+          const res = _ReflectApply(orig, this, arguments);
+          releaseContainer(obj);
+          return res;
+        };
+      });
+    }
+
     for (const delMethod of ["deleteTexture", "deleteRenderbuffer", "deleteBuffer"] as const) {
       wrapMethod(delMethod, (orig) => {
         return function (this: unknown, obj: unknown) {
+          const res = _ReflectApply(orig, this, arguments);
           if (obj && typeof obj === "object") {
-            if (delMethod === "deleteTexture") _ReflectApply(_WeakMapDelete, texLevelBytes, [obj]);
-            webglBudget.releaseObject(obj);
+            _ReflectApply(_WeakSetAdd, deletedResources, [obj]);
+            // Per OpenGL ES spec, deleting an object detaches it from currently bound containers
+            // on this context, but unbound FBOs/VAOs/TransformFeedbacks continue retaining its VRAM.
+            if (delMethod === "deleteTexture" || delMethod === "deleteRenderbuffer") {
+              detachAllSlotsForResource(getBound(this, 0x8ca6 /* FRAMEBUFFER / DRAW_FRAMEBUFFER */), obj);
+              if (isWebGL2) {
+                detachAllSlotsForResource(getBound(this, 0x8caa /* READ_FRAMEBUFFER */), obj);
+              }
+            } else {
+              // Per OpenGL ES 3.0 spec section 5.1.2, glDeleteBuffers detaches ELEMENT_ARRAY_BUFFER
+              // from the currently bound VAO and inactive TransformFeedback slots, whereas generic
+              // vertexAttribPointer bindings (`attr:*`) stay pinned until VAO deletion or rebind.
+              if (isWebGL2 || (this && typeof this === "object" && _ReflectApply(_WeakSetHas, hasOesVaoExt, [this as object]))) {
+                const boundVao = getBound(this, 0x85b5 /* VERTEX_ARRAY_BINDING */);
+                if (boundVao) {
+                  const vaoSlots = _ReflectApply(_WeakMapGet, containerSlots, [boundVao]) as Map<string, object> | undefined;
+                  if (vaoSlots && _ReflectApply(_MapGet, vaoSlots, ["ebo"]) === obj) {
+                    setContainerSlot(boundVao, "ebo", null);
+                  }
+                }
+              }
+              if (isWebGL2) {
+                detachAllSlotsForResource(getBound(this, 0x8e25 /* TRANSFORM_FEEDBACK_BINDING */), obj);
+              }
+            }
+            releaseIfDeletedAndUnretained(obj);
           }
-          return _ReflectApply(orig, this, arguments);
+          return res;
         };
       });
     }
   };
 
   if (typeof WebGLRenderingContext !== "undefined") {
-    guardWebglProto(WebGLRenderingContext.prototype);
+    guardWebglProto(WebGLRenderingContext.prototype, false);
   }
   if (typeof WebGL2RenderingContext !== "undefined") {
-    guardWebglProto(WebGL2RenderingContext.prototype);
+    guardWebglProto(WebGL2RenderingContext.prototype, true);
   }
 
   return { graphics: graphicsBudget, webgl: webglBudget };

@@ -101,6 +101,10 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "HID",
   "Bluetooth",
   "BarcodeDetector",
+  // Native decompression & font-parsing surfaces unused by Strudel/Hydra/Tone
+  "CompressionStream",
+  "DecompressionStream",
+  "FontFace",
 ];
 
 export const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
@@ -555,6 +559,9 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   }
   if (typeof HTMLMediaElement !== "undefined") {
     disableMethod(HTMLMediaElement.prototype, "captureStream", "HTMLMediaElement.captureStream");
+  }
+  if (typeof FontFaceSet !== "undefined") {
+    disableMethod(FontFaceSet.prototype, "add", "FontFaceSet.add");
   }
 
   // Defense in depth: lock embedded-context realm accessors (`contentWindow`/`contentDocument`/`getSVGDocument`)

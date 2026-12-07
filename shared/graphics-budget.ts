@@ -592,12 +592,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           try {
             const oc = _ReflectApply(origTransferControl, this, []) as OffscreenCanvas;
             // Transfer the backing-store reservation cleanly from the canvas to the returned OffscreenCanvas.
-            graphicsBudget.releaseObject(this);
             rollbackExtra();
-            if (oc && typeof oc === "object" && bytes > 0) {
-              const ocRollback = graphicsBudget.reserve(bytes, "transferControlToOffscreen");
-              graphicsBudget.commit(oc, bytes, ocRollback);
+            if (bytes !== prevBytes) {
+              graphicsBudget.prepareObjectUpdate(this, bytes, "transferControlToOffscreen").commit();
             }
+            return oc;
             return oc;
           } catch (err) {
             rollbackExtra();
@@ -856,7 +855,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const bytes = _isFinite(w) && _isFinite(h) && w > 0 && h > 0 ? _MathMin(w, maxDim) * _MathMin(h, maxDim) * 4 : 0;
           const rollback = graphicsBudget.reserve(bytes, "createImageData");
           try {
-            const id = _ReflectApply(orig, this, [args[0]]);
+            let bpp = 4;
+            const pixelFormatGet = NativeImageData
+              ? _ObjectGetOwnPropertyDescriptor(NativeImageData.prototype, "pixelFormat")?.get
+              : undefined;
+            if (pixelFormatGet) {
+              try {
+                bpp = _ReflectApply(pixelFormatGet, args[0], []) === "rgba-float16" ? 8 : 4;
+              } catch {
+                bpp = 8;
+              }
+            }
+            const bytes = _isFinite(w) && _isFinite(h) && w > 0 && h > 0 ? _MathMin(w, maxDim) * _MathMin(h, maxDim) * bpp : 0;
             graphicsBudget.commit(id, bytes, rollback);
             return id;
           } catch (err) {

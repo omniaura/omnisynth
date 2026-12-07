@@ -1922,18 +1922,22 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           const start = _Number(startTime);
           const dur = _Number(duration);
           const samples = readTypedArrayLength(cleanValues) ?? 0;
-          const prevTotal = budget.objectSamples(this);
-          const update = budget.prepareObjectUpdate(this, prevTotal + samples, "AudioParam.setValueCurveAtTime");
-          try {
-            const ret = _ReflectApply(origSetValueCurve, this, [cleanValues, start, dur]);
-            update.commit();
-            if (samples > 0) {
-              let list = _ReflectApply(_WeakMapGet, paramCurveEvents, [this]) as ParamCurveEvent[] | undefined;
-              if (!list) {
-                list = [];
-                _ReflectApply(_WeakMapSet, paramCurveEvents, [this, list]);
+            const prevTotal = budget.objectSamples(this);
+            let list = samples > 0 ? _ReflectApply(_WeakMapGet, paramCurveEvents, [this]) as ParamCurveEvent[] | undefined : undefined;
+            if (list && list.length >= 65_536) {
+              throw new _RangeError("AudioParam.setValueCurveAtTime exceeds maximum scheduled curve events.");
+            }
+            const update = budget.prepareObjectUpdate(this, prevTotal + samples, "AudioParam.setValueCurveAtTime");
+            try {
+              const ret = _ReflectApply(origSetValueCurve, this, [cleanValues, start, dur]);
+              update.commit();
+              if (samples > 0) {
+                if (!list) {
+                  list = [];
+                  _ReflectApply(_WeakMapSet, paramCurveEvents, [this, list]);
+                }
+                list[list.length] = { startTime: start, samples };
               }
-              list[list.length] = { startTime: start, samples };
             }
             return ret;
           } catch (err) {

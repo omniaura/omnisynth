@@ -22,7 +22,9 @@ const _ReflectApply = Reflect.apply;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringLastIndexOf = String.prototype.lastIndexOf;
 const _StringSlice = String.prototype.slice;
+const _StringStartsWith = String.prototype.startsWith;
 const _SetHas = Set.prototype.has;
+const _URL = typeof URL === "function" ? URL : undefined;
 
 export const BLOCKED_SANDBOX_TAGS: ReadonlySet<string> = new Set([
   "iframe",
@@ -97,10 +99,79 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     disableGlobal(extra[i]);
   }
 
-  // Disable service worker registration (Navigator.prototype.serviceWorker is a prototype accessor,
-  // not a global on globalThis; a registered SW could persist across same-origin sandbox loads).
+  // Capture any pre-existing ServiceWorker controller/registrations BEFORE locking Navigator.prototype.serviceWorker.
+  // Primary mitigation lives at the trusted host boundary (`serviceWorkers: "block"`, ephemeral partition, or
+  // origin-scoped `clearStorageData({ storages: ["serviceworkers"] })` before loading the frame); this provides
+  // fail-closed defense in depth if a frame ever loads under an active worker.
+  let activeServiceWorkerController = false;
   if (typeof Navigator !== "undefined") {
     const swDesc = _ObjectGetOwnPropertyDescriptor(Navigator.prototype, "serviceWorker");
+    let swContainer: ServiceWorkerContainer | undefined;
+    if (swDesc?.get && typeof navigator !== "undefined") {
+      try {
+        swContainer = _ReflectApply(swDesc.get, navigator, []) as ServiceWorkerContainer | undefined;
+      } catch {
+        swContainer = undefined;
+      }
+    }
+    if (swContainer && typeof ServiceWorkerContainer !== "undefined") {
+      const ctrlGet = _ObjectGetOwnPropertyDescriptor(ServiceWorkerContainer.prototype, "controller")?.get;
+      if (ctrlGet) {
+        try {
+          activeServiceWorkerController = _ReflectApply(ctrlGet, swContainer, []) != null;
+        } catch {
+          activeServiceWorkerController = false;
+        }
+      }
+      // Selectively unregister ONLY registrations scoped strictly under this sandbox route's directory
+      // (never root "/" on a shared origin, avoiding removal of unrelated application workers).
+      const getRegs = _ObjectGetOwnPropertyDescriptor(ServiceWorkerContainer.prototype, "getRegistrations")?.value;
+      const scopeGet =
+        typeof ServiceWorkerRegistration !== "undefined"
+          ? _ObjectGetOwnPropertyDescriptor(ServiceWorkerRegistration.prototype, "scope")?.get
+          : undefined;
+      const unregFn =
+        typeof ServiceWorkerRegistration !== "undefined"
+          ? _ObjectGetOwnPropertyDescriptor(ServiceWorkerRegistration.prototype, "unregister")?.value
+          : undefined;
+      if (
+        typeof getRegs === "function" &&
+        scopeGet &&
+        typeof unregFn === "function" &&
+        _URL &&
+        typeof location !== "undefined" &&
+        typeof location.href === "string"
+      ) {
+        try {
+          const curUrl = new _URL(location.href);
+          const curPath = curUrl.pathname;
+          const lastSlash = _ReflectApply(_StringLastIndexOf, curPath, ["/"]);
+          const sandboxDir = lastSlash > 0 ? _ReflectApply(_StringSlice, curPath, [0, lastSlash + 1]) : "/";
+          if (sandboxDir !== "/") {
+            const p = _ReflectApply(getRegs, swContainer, []) as Promise<readonly ServiceWorkerRegistration[]>;
+            if (p && typeof p.then === "function") {
+              p.then((regs) => {
+                for (let i = 0; i < regs.length; i++) {
+                  try {
+                    const scopeUrl = new _URL(_String(_ReflectApply(scopeGet, regs[i], [])));
+                    if (
+                      scopeUrl.origin === curUrl.origin &&
+                      _ReflectApply(_StringStartsWith, scopeUrl.pathname, [sandboxDir])
+                    ) {
+                      void _ReflectApply(unregFn, regs[i], []);
+                    }
+                  } catch {
+                    /* ignore */
+                  }
+                }
+              }).catch(() => {});
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    }
     if (swDesc && swDesc.configurable !== false) {
       _ObjectDefineProperty(Navigator.prototype, "serviceWorker", {
         configurable: false,
@@ -479,5 +550,8 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     guardInsertion(DocumentFragment.prototype, "append", true);
     guardInsertion(DocumentFragment.prototype, "prepend", true);
     guardInsertion(DocumentFragment.prototype, "replaceChildren", true);
+  }
+  if (activeServiceWorkerController) {
+    throw new _Error(`Active ServiceWorker controls ${label}; refusing to run untrusted code.`);
   }
 }

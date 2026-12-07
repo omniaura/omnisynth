@@ -645,13 +645,19 @@ app.whenReady().then(async () => {
   // Read the login-shell environment off the main thread before the first IPC needs it.
   void warmLoginEnv();
   installMenu();
-  createWindow();
   try {
     const info = await bridge.start();
     console.log(`[omnisynth] bridge listening on 127.0.0.1:${info.port}`);
+    // Clear any pre-existing Service Workers persisted on the dedicated sandbox/bridge origin
+    // before opening the window so a stale registration can never intercept /strudel/ or /hydra/.
+    await session.defaultSession.clearStorageData({
+      origin: `http://127.0.0.1:${info.port}`,
+      storages: ["serviceworkers"],
+    });
   } catch (err) {
     console.warn("[omnisynth] bridge failed to start:", (err as Error).message);
   }
+  createWindow();
   const link = process.argv.find((a) => a.startsWith(`${PROTOCOL}://`));
   if (link) handleDeepLink(link);
   app.on("activate", () => {

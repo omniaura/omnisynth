@@ -86,6 +86,11 @@ export function serve(headScript?: string, opts: { allowHttpOrigins?: string[] }
       res.end();
       return;
     }
+    if (req.headers["service-worker"]) {
+      res.statusCode = 403;
+      res.end();
+      return;
+    }
     if (req.method !== "GET" && req.method !== "HEAD") {
       res.setHeader("Allow", "GET, HEAD");
       res.statusCode = 405;
@@ -640,7 +645,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     throw new Error(`could not launch headless Chromium (${(error as Error).message.split("\n")[0]}). Install it with: omnisynth setup, or set OMNISYNTH_CHROMIUM to a Chrome/Chromium binary.`);
   }
   try {
-    const context = await browser.newContext({ acceptDownloads: false });
+    const context = await browser.newContext({ acceptDownloads: false, serviceWorkers: "block" });
     const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
     const recordFailure = (msg: string) => {
       if (stats.failures.length < 500) stats.failures.push(msg);

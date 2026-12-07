@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { chromium } from "playwright-core";
-import { openRenderHost } from "../../browser.ts";
+import { openRenderHost, serve } from "../../browser.ts";
 import { checkStrudel } from "../../render.ts";
 import { urlPolicy } from "../../samples.ts";
 
@@ -1030,5 +1030,126 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
     );
   } finally {
     await host.close();
+  }
+});
+
+test("Pre-existing active ServiceWorker cannot control sandbox loads (host boundary + selective fail-closed defense)", async (t) => {
+  const distStrudel = resolve("dist/strudel/index.html");
+  if (!existsSync(distStrudel)) {
+    t.skip("dist/strudel not built");
+    return;
+  }
+
+  // 1. CLI render-page server refuses Service-Worker script fetches with 403.
+  const served = await serve();
+  try {
+    const swResp = await fetch(`${served.origin}/index.html`, { headers: { "Service-Worker": "script" } });
+    assert.equal(swResp.status, 403, "render host server must reject Service-Worker script fetches");
+  } finally {
+    served.server.close();
+  }
+
+  // 2. Spin up a local server hosting a pre-existing SW on /strudel/ AND an unrelated app SW on /app-sw/.
+  const mime: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
+  const assetSrv = createServer((req, res) => {
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    if (pathname === "/setup.html") {
+      res.setHeader("Content-Type", "text/html");
+      res.end("<!doctype html><html><body>setup</body></html>");
+      return;
+    }
+    if (pathname === "/strudel/sw.js" || pathname === "/app-sw/sw.js") {
+      res.setHeader("Content-Type", "text/javascript");
+      res.end(`
+        self.addEventListener("install", () => self.skipWaiting());
+        self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
+        self.addEventListener("fetch", (e) => {
+          if (new URL(e.request.url).pathname === "/strudel/probe") {
+            e.respondWith(new Response("SW_INTERCEPTED"));
+          }
+        });
+      `);
+      return;
+    }
+    const p = resolve("dist", pathname.replace(/^\/+/, ""));
+    if (!existsSync(p)) {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
+    res.setHeader("Content-Type", mime[extname(p)] ?? "application/octet-stream");
+    res.end(readFileSync(p));
+  });
+  await new Promise<void>((ok) => assetSrv.listen(0, "127.0.0.1", ok));
+  const port = (assetSrv.address() as { port: number }).port;
+  const baseOrigin = `http://127.0.0.1:${port}`;
+  const browser = await chromium.launch({ headless: true });
+  try {
+    // 2a. Pre-register TWO active ServiceWorkers in a context: one scoped to /strudel/ and one unrelated /app-sw/.
+    const sharedCtx = await browser.newContext();
+    const setupPage = await sharedCtx.newPage();
+    await setupPage.goto(`${baseOrigin}/setup.html`);
+    const preState = await setupPage.evaluate(async () => {
+      const regStrudel = await navigator.serviceWorker.register("/strudel/sw.js", { scope: "/strudel/" });
+      const regApp = await navigator.serviceWorker.register("/app-sw/sw.js", { scope: "/app-sw/" });
+      const waitActive = (reg: ServiceWorkerRegistration) =>
+        new Promise<void>((ok) => {
+          const sw = reg.installing ?? reg.waiting ?? reg.active;
+          if (!sw || sw.state === "activated") return ok();
+          sw.addEventListener("statechange", () => {
+            if (sw.state === "activated") ok();
+          });
+        });
+      await Promise.all([waitActive(regStrudel), waitActive(regApp)]);
+      const regs = await navigator.serviceWorker.getRegistrations();
+      return regs.map((r) => new URL(r.scope).pathname).sort();
+    });
+    assert.deepEqual(preState, ["/app-sw/", "/strudel/"]);
+
+    // 2b. Loading /strudel/index.html inside the SAME context while actively controlled by /strudel/sw.js:
+    // shared/frame-sandbox.ts must fail closed (refuse to post ready / throw pageerror) AND selectively
+    // unregister /strudel/ without removing the unrelated /app-sw/ registration!
+    const controlledPage = await sharedCtx.newPage();
+    const errors: string[] = [];
+    controlledPage.on("pageerror", (err) => errors.push(err.message));
+    await controlledPage.goto(`${baseOrigin}/strudel/index.html`, { waitUntil: "load" });
+    await new Promise((r) => setTimeout(r, 250));
+    assert.ok(
+      errors.some((m) => /Active ServiceWorker controls/i.test(m)),
+      `expected fail-closed ServiceWorker error, got: ${JSON.stringify(errors)}`,
+    );
+    const remainingScopes = await setupPage.evaluate(async () => {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      return regs.map((r) => new URL(r.scope).pathname).sort();
+    });
+    assert.deepEqual(
+      remainingScopes,
+      ["/app-sw/"],
+      "sandbox must selectively unregister its own /strudel/ scope while preserving unrelated /app-sw/ registrations",
+    );
+    await sharedCtx.close();
+
+    // 2c. Trusted host context with `serviceWorkers: "block"` (as configured in cli/browser.ts)
+    // bypasses all ServiceWorker control and fetch interception on the sandbox route at the host boundary.
+    const blockedCtx = await browser.newContext({ acceptDownloads: false, serviceWorkers: "block" });
+    const blockedPage = await blockedCtx.newPage();
+    await blockedPage.goto(`${baseOrigin}/setup.html`);
+    await blockedPage.evaluate(async () => {
+      try {
+        await navigator.serviceWorker.register("/strudel/sw.js", { scope: "/strudel/" });
+      } catch {
+        /* ignore */
+      }
+    });
+    const blockedErrors: string[] = [];
+    blockedPage.on("pageerror", (err) => blockedErrors.push(err.message));
+    await blockedPage.goto(`${baseOrigin}/strudel/index.html`, { waitUntil: "load" });
+    const probeBody = await blockedPage.evaluate(async () => (await fetch("/strudel/probe")).text());
+    assert.deepEqual(blockedErrors, [], "strudel sandbox must load cleanly without SW control under serviceWorkers: 'block'");
+    assert.notEqual(probeBody, "SW_INTERCEPTED", "serviceWorkers: 'block' context must never allow SW fetch interception on /strudel/");
+    await blockedCtx.close();
+  } finally {
+    await browser.close();
+    assetSrv.close();
   }
 });

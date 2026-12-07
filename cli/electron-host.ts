@@ -42,6 +42,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   };
   // In-memory partition: nothing is written to the app's profile.
   const ses: Session = session.fromPartition(`omnisynth-cli-render-${process.pid}-${new URL(origin).port}`);
+  await ses.clearStorageData({ storages: ["serviceworkers"] });
   ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   ses.setPermissionCheckHandler(() => false);
   ses.setDevicePermissionHandler(() => false);

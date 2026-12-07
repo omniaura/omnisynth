@@ -52,10 +52,12 @@ interface Rendered {
 }
 
 const _Number = Number;
+const _RangeError = RangeError;
 const _isInteger = Number.isInteger;
 const _isFinite = Number.isFinite;
 const _ArrayIsArray = Array.isArray;
 const _arraySort = Array.prototype.sort;
+const _ObjectCreate = Object.create;
 const _ObjectHasOwn = Object.hasOwn;
 const _ObjectFreeze = Object.freeze;
 const _ObjectDefineProperty = Object.defineProperty;
@@ -63,6 +65,9 @@ const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectKeys = Object.keys;
 const _ObjectEntries = Object.entries;
 const _ObjectValues = Object.values;
+const _Proxy = Proxy;
+const _ReflectApply = Reflect.apply;
+const _ReflectConstruct = Reflect.construct;
 const _WeakRef = globalThis.WeakRef;
 const _OfflineAudioContext = globalThis.OfflineAudioContext;
 const _MathImul = Math.imul;
@@ -76,6 +81,116 @@ const _btoa = globalThis.btoa.bind(globalThis);
 const _fromCharCode = String.fromCharCode;
 const _reseed = window.__omnisynthReseed;
 let _chordFn: ((s: string) => { voicing(): StrudelPattern }) | undefined;
+// Bound untrusted script AudioBuffer/OfflineAudioContext allocations (32M float32 samples ≈ 128 MiB);
+// renderVoices()/renderTone() use captured `_OfflineAudioContext` subject to MAX_PAGE_STEREO_FRAMES.
+const MAX_UNTRUSTED_AUDIO_SAMPLES = 32_000_000;
+
+(() => {
+  const assertAudioSamplesBounded = (channels: number, length: number, label: string) => {
+    // WebIDL unsigned long uses ToUint32 (`>>> 0`), so negative values like `-1` wrap to 4,294,967,295.
+    const ch = _isFinite(channels) ? channels >>> 0 : 0;
+    const len = _isFinite(length) ? length >>> 0 : 0;
+    if (ch > 0 && len > 0 && ch * len > MAX_UNTRUSTED_AUDIO_SAMPLES) {
+      throw new _RangeError(`${label} exceeds maximum audio sample budget (${MAX_UNTRUSTED_AUDIO_SAMPLES} samples).`);
+    }
+  };
+  if (typeof BaseAudioContext !== "undefined") {
+    const proto = BaseAudioContext.prototype;
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, "createBuffer");
+    if (desc && typeof desc.value === "function") {
+      const origCreateBuffer = desc.value as (...args: unknown[]) => AudioBuffer;
+      _ObjectDefineProperty(proto, "createBuffer", {
+        configurable: false,
+        writable: false,
+        enumerable: desc.enumerable ?? true,
+        value(this: BaseAudioContext, numberOfChannels: unknown, length: unknown, sampleRate: unknown) {
+          if (arguments.length < 3) return _ReflectApply(origCreateBuffer, this, arguments);
+          const ch = _Number(numberOfChannels);
+          const len = _Number(length);
+          const sr = _Number(sampleRate);
+          assertAudioSamplesBounded(ch, len, "createBuffer");
+          return _ReflectApply(origCreateBuffer, this, [ch, len, sr]);
+        },
+      });
+    }
+  }
+  const NativeAudioBuffer = typeof AudioBuffer !== "undefined" ? AudioBuffer : undefined;
+  if (NativeAudioBuffer) {
+    const CappedAudioBuffer: typeof AudioBuffer = new _Proxy(NativeAudioBuffer, {
+      construct(target, argArray, newTarget): AudioBuffer {
+        const nt = newTarget === CappedAudioBuffer ? target : newTarget;
+        const raw = argArray[0];
+        if (argArray.length >= 1 && raw && typeof raw === "object") {
+          const rec = raw as Record<string, unknown>;
+          const clean = _ObjectCreate(null) as Record<string, unknown>;
+          const hasCh = rec.numberOfChannels !== undefined;
+          const ch = hasCh ? _Number(rec.numberOfChannels) : 1;
+          const len = _Number(rec.length);
+          const sr = _Number(rec.sampleRate);
+          assertAudioSamplesBounded(ch, len, "AudioBuffer");
+          if (hasCh) clean.numberOfChannels = ch;
+          clean.length = len;
+          clean.sampleRate = sr;
+          return _ReflectConstruct(target, [clean], nt) as AudioBuffer;
+        }
+        return _ReflectConstruct(target, argArray, nt) as AudioBuffer;
+      },
+    });
+    _ObjectDefineProperty(NativeAudioBuffer.prototype, "constructor", {
+      value: CappedAudioBuffer,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+    _ObjectDefineProperty(globalThis, "AudioBuffer", {
+      value: CappedAudioBuffer,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+  }
+  const NativeOfflineAudioContext = _OfflineAudioContext;
+  if (NativeOfflineAudioContext) {
+    const CappedOfflineAudioContext: typeof OfflineAudioContext = new _Proxy(NativeOfflineAudioContext, {
+      construct(target, argArray, newTarget): OfflineAudioContext {
+        const nt = newTarget === CappedOfflineAudioContext ? target : newTarget;
+        if (argArray.length === 1 && argArray[0] && typeof argArray[0] === "object") {
+          const rec = argArray[0] as Record<string, unknown>;
+          const clean = _ObjectCreate(null) as Record<string, unknown>;
+          const hasCh = rec.numberOfChannels !== undefined;
+          const ch = hasCh ? _Number(rec.numberOfChannels) : 1;
+          const len = _Number(rec.length);
+          const sr = _Number(rec.sampleRate);
+          assertAudioSamplesBounded(ch, len, "OfflineAudioContext");
+          if (hasCh) clean.numberOfChannels = ch;
+          clean.length = len;
+          clean.sampleRate = sr;
+          return _ReflectConstruct(target, [clean], nt) as OfflineAudioContext;
+        }
+        if (argArray.length >= 3) {
+          const ch = _Number(argArray[0]);
+          const len = _Number(argArray[1]);
+          const sr = _Number(argArray[2]);
+          assertAudioSamplesBounded(ch, len, "OfflineAudioContext");
+          return _ReflectConstruct(target, [ch, len, sr], nt) as OfflineAudioContext;
+        }
+        return _ReflectConstruct(target, argArray, nt) as OfflineAudioContext;
+      },
+    });
+    _ObjectDefineProperty(NativeOfflineAudioContext.prototype, "constructor", {
+      value: CappedOfflineAudioContext,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+    _ObjectDefineProperty(globalThis, "OfflineAudioContext", {
+      value: CappedOfflineAudioContext,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+  }
+})();
 
 const MAX_PAGE_RENDER_SECONDS = 3600;
 const MAX_PAGE_TAIL_SECONDS = 120;
@@ -363,7 +478,7 @@ function installTimeSpanBudgetGuard(): void {
           throw err;
         }
         if (activeSpanBudget !== null) activeSpanBudget -= est;
-        return origGet.call(this);
+        return _ReflectApply(origGet, this, []);
       },
     });
   }
@@ -382,7 +497,7 @@ function installTimeSpanBudgetGuard(): void {
             throw err;
           }
         }
-        return origIntersection.call(this, other);
+        return _ReflectApply(origIntersection, this, [other]);
       },
     });
   }
@@ -722,38 +837,50 @@ const awaitingIR = new Set<ConvolverNode>();
   const desc = _ObjectGetOwnPropertyDescriptor(ConvolverNode.prototype, "buffer");
   if (!create || !desc?.set || !desc.get) return;
   _ObjectDefineProperty(ConvolverNode.prototype, "buffer", {
-    configurable: true,
+    configurable: false,
     get(this: ConvolverNode) {
-      return desc.get!.call(this);
+      return _ReflectApply(desc.get!, this, []);
     },
     set(this: ConvolverNode, value: AudioBuffer | null) {
-      desc.set!.call(this, value);
+      _ReflectApply(desc.set!, this, [value]);
       if (value) awaitingIR.delete(this);
     },
   });
-  proto.createReverb = function (this: BaseAudioContext, ...args: unknown[]) {
-    const rawDuration = args[0];
-    const rawFade = args[1];
-    args[0] = clampReverbDuration(rawDuration);
-    args[1] = clampReverbFade(rawFade);
-    const convolver = create.apply(this, args);
-    if (rawDuration !== undefined) convolver.duration = args[0];
-    if (rawFade !== undefined) convolver.fade = args[1];
-    if (!args[4] && !convolver.buffer) awaitingIR.add(convolver);
-    const generate = convolver.generate;
-    convolver.generate = (...g: unknown[]) => {
-      const gDur = g[0];
-      const gFade = g[1];
-      g[0] = clampReverbDuration(gDur);
-      g[1] = clampReverbFade(gFade);
-      if (!g[4]) awaitingIR.add(convolver);
-      generate.apply(convolver, g);
-      if (gDur !== undefined) convolver.duration = g[0];
-      if (gFade !== undefined) convolver.fade = g[1];
-      if (convolver.buffer && g[4]) awaitingIR.delete(convolver);
-    };
-    return convolver;
-  };
+  _ObjectDefineProperty(proto, "createReverb", {
+    configurable: false,
+    writable: false,
+    enumerable: true,
+    value(this: BaseAudioContext, ...args: unknown[]) {
+      const rawDuration = args[0];
+      const rawFade = args[1];
+      args[0] = clampReverbDuration(rawDuration);
+      args[1] = clampReverbFade(rawFade);
+      const convolver = _ReflectApply(create, this, args);
+      if (rawDuration !== undefined) convolver.duration = args[0];
+      if (rawFade !== undefined) convolver.fade = args[1];
+      if (!args[4] && !convolver.buffer) awaitingIR.add(convolver);
+      const generate = convolver.generate;
+      if (typeof generate === "function") {
+        _ObjectDefineProperty(convolver, "generate", {
+          configurable: false,
+          writable: false,
+          enumerable: true,
+          value(...g: unknown[]) {
+            const gDur = g[0];
+            const gFade = g[1];
+            g[0] = clampReverbDuration(gDur);
+            g[1] = clampReverbFade(gFade);
+            if (!g[4]) awaitingIR.add(convolver);
+            _ReflectApply(generate, convolver, g);
+            if (gDur !== undefined) convolver.duration = g[0];
+            if (gFade !== undefined) convolver.fade = g[1];
+            if (convolver.buffer && g[4]) awaitingIR.delete(convolver);
+          },
+        });
+      }
+      return convolver;
+    },
+  });
 })();
 
 async function impulseResponsesReady(timeoutMs = 30000): Promise<void> {

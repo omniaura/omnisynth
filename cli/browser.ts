@@ -69,7 +69,7 @@ export function sanitizedBrowserEnv(base: NodeJS.ProcessEnv = process.env): Reco
 export function renderPageCsp(allowHttpOrigins: string[] = []): string {
   const extraHttp = allowHttpOrigins.filter((o) => /^http:\/\/[^\s;,'"<>]+$/i.test(o)).join(" ");
   const net = ["'self'", "https:", ...(extraHttp ? [extraHttp] : []), "data:", "blob:"].join(" ");
-  return `default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; worker-src 'self' blob:; connect-src ${net}; media-src ${net}; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
+  return `default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; worker-src 'none'; connect-src ${net}; media-src ${net}; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
 }
 
 /**
@@ -161,8 +161,20 @@ const PRNG = (seed: number) => `(()=>{let s=${seed >>> 0}||0x9e3779b9;const r=()
 export function initScript(seed: number): string {
   return `${PRNG(seed)}
 (() => {
-  // Disable WebRTC and Worker constructors before untrusted page/Strudel scripts execute so code
-  // cannot bypass --offline, CSP, or route()/protocol handlers via UDP STUN, TCP TURN, or workers.
+  const _defineProperty = Object.defineProperty;
+  const _getOwnProp = Object.getOwnPropertyDescriptor;
+  const _reflectApply = Reflect.apply;
+  const _String = String;
+  const _toLower = String.prototype.toLowerCase;
+  const _lastIndexOf = String.prototype.lastIndexOf;
+  const _slice = String.prototype.slice;
+  const _setHas = Set.prototype.has;
+  const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : null;
+  const _Blob = typeof Blob === "function" ? Blob : null;
+  const _createObjectURL = typeof URL !== "undefined" && typeof URL.createObjectURL === "function" ? URL.createObjectURL.bind(URL) : null;
+  const _revokeObjectURL = typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function" ? URL.revokeObjectURL.bind(URL) : null;
+  // Disable WebRTC, Worker, and DOMParser constructors before untrusted page/Strudel scripts execute so code
+  // cannot bypass --offline, CSP, or route()/protocol handlers via UDP STUN, TCP TURN, workers, or child realms.
   for (const key of [
     "RTCPeerConnection",
     "webkitRTCPeerConnection",
@@ -171,36 +183,124 @@ export function initScript(seed: number): string {
     "RTCIceGatherer",
     "Worker",
     "SharedWorker",
+    "DOMParser",
   ]) {
     try {
-      Object.defineProperty(globalThis, key, { value: undefined, writable: false, configurable: false, enumerable: false });
+      _defineProperty(globalThis, key, { value: undefined, writable: false, configurable: false, enumerable: false });
     } catch {
-      const desc = Object.getOwnPropertyDescriptor(globalThis, key);
+      const desc = _getOwnProp(globalThis, key);
       if (!desc || desc.configurable || desc.get || desc.value !== undefined) {
         throw new Error("Unable to disable " + key + " in render host");
       }
     }
   }
+  // Block child-frame creation (about:blank iframes regain unpatched RTCPeerConnection/Worker in Electron)
+  // and raw HTML injection APIs before any untrusted code runs.
+  const BLOCKED_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe"]);
+  const isBlockedTag = (name) => {
+    const lower = _reflectApply(_toLower, name, []);
+    const colon = _reflectApply(_lastIndexOf, lower, [":"]);
+    const local = colon >= 0 ? _reflectApply(_slice, lower, [colon + 1]) : lower;
+    return _reflectApply(_setHas, BLOCKED_TAGS, [local]);
+  };
+  const lockHtmlSetter = (proto, prop) => {
+    if (!proto) return;
+    const desc = _getOwnProp(proto, prop);
+    if (!desc || !desc.get || desc.configurable === false) return;
+    const origGet = desc.get;
+    _defineProperty(proto, prop, {
+      configurable: false,
+      enumerable: desc.enumerable !== undefined ? desc.enumerable : true,
+      get() { return _reflectApply(origGet, this, []); },
+      set() { throw new Error("Setting " + prop + " is disabled in the render host."); },
+    });
+  };
+  const lockDisabledMethod = (target, method, label) => {
+    if (!target) return;
+    const desc = _getOwnProp(target, method);
+    if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+    _defineProperty(target, method, {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable !== undefined ? desc.enumerable : true,
+      value() { throw new Error(label + " is disabled in the render host."); },
+    });
+  };
+  if (typeof Element !== "undefined") {
+    lockHtmlSetter(Element.prototype, "innerHTML");
+    lockHtmlSetter(Element.prototype, "outerHTML");
+    lockDisabledMethod(Element.prototype, "insertAdjacentHTML", "insertAdjacentHTML");
+    lockDisabledMethod(Element.prototype, "setHTMLUnsafe", "setHTMLUnsafe");
+  }
+  if (typeof ShadowRoot !== "undefined") {
+    lockHtmlSetter(ShadowRoot.prototype, "innerHTML");
+    lockDisabledMethod(ShadowRoot.prototype, "setHTMLUnsafe", "ShadowRoot.setHTMLUnsafe");
+  }
+  if (typeof Document !== "undefined") {
+    lockDisabledMethod(Document, "parseHTMLUnsafe", "Document.parseHTMLUnsafe");
+    lockDisabledMethod(Document.prototype, "write", "document.write");
+    lockDisabledMethod(Document.prototype, "writeln", "document.writeln");
+    const ceDesc = _getOwnProp(Document.prototype, "createElement");
+    if (ceDesc && typeof ceDesc.value === "function" && ceDesc.configurable !== false) {
+      const origCreateElement = ceDesc.value;
+      _defineProperty(Document.prototype, "createElement", {
+        configurable: false,
+        writable: false,
+        enumerable: true,
+        value(tagName, options) {
+          const tagStr = _String(tagName);
+          if (isBlockedTag(tagStr)) throw new Error("Creating <" + tagStr + "> elements is disabled in the render host.");
+          return options === undefined ? _reflectApply(origCreateElement, this, [tagStr]) : _reflectApply(origCreateElement, this, [tagStr, options]);
+        },
+      });
+    }
+    const ceNsDesc = _getOwnProp(Document.prototype, "createElementNS");
+    if (ceNsDesc && typeof ceNsDesc.value === "function" && ceNsDesc.configurable !== false) {
+      const origCreateElementNS = ceNsDesc.value;
+      _defineProperty(Document.prototype, "createElementNS", {
+        configurable: false,
+        writable: false,
+        enumerable: true,
+        value(ns, qualifiedName, options) {
+          const nsStr = ns == null ? null : _String(ns);
+          const nameStr = _String(qualifiedName);
+          if (isBlockedTag(nameStr)) throw new Error("Creating <" + nameStr + "> elements is disabled in the render host.");
+          return options === undefined ? _reflectApply(origCreateElementNS, this, [nsStr, nameStr]) : _reflectApply(origCreateElementNS, this, [nsStr, nameStr, options]);
+        },
+      });
+    }
+  }
+  if (typeof Range !== "undefined") {
+    lockDisabledMethod(Range.prototype, "createContextualFragment", "Range.createContextualFragment");
+  }
   const proto = globalThis.AudioWorklet && AudioWorklet.prototype;
   if (!proto || proto.__omnisynthPatched) return;
-  const add = proto.addModule;
-  proto.addModule = async function (url, options) {
-    let patched = null;
-    try {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      const source = await res.text();
-      const prelude = ${JSON.stringify(PRNG(seed))};
-      const blob = new Blob([prelude + "\\n" + source], { type: "text/javascript" });
-      patched = URL.createObjectURL(blob);
-      return await add.call(this, patched, options);
-    } catch (error) {
-      return add.call(this, url, options);
-    } finally {
-      if (patched) URL.revokeObjectURL(patched);
-    }
-  };
-  Object.defineProperty(proto, "__omnisynthPatched", { value: true, writable: false, configurable: false, enumerable: false });
+  const addDesc = _getOwnProp(proto, "addModule");
+  const add = addDesc && typeof addDesc.value === "function" ? addDesc.value : proto.addModule;
+  if (typeof add !== "function") return;
+  _defineProperty(proto, "addModule", {
+    configurable: false,
+    writable: false,
+    enumerable: true,
+    value: async function (url, options) {
+      let patched = null;
+      try {
+        if (!_fetch || !_Blob || !_createObjectURL) throw new Error("missing fetch/Blob");
+        const res = await _fetch(url);
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const source = await res.text();
+        const prelude = ${JSON.stringify(PRNG(seed))};
+        const blob = new _Blob([prelude + "\\n" + source], { type: "text/javascript" });
+        patched = _createObjectURL(blob);
+        return await _reflectApply(add, this, [patched, options]);
+      } catch {
+        return _reflectApply(add, this, [url, options]);
+      } finally {
+        if (patched && _revokeObjectURL) _revokeObjectURL(patched);
+      }
+    },
+  });
+  _defineProperty(proto, "__omnisynthPatched", { value: true, writable: false, configurable: false, enumerable: false });
 })();`;
 }
 

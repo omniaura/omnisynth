@@ -17,6 +17,7 @@ import {
   isAllowedDesktopFrameNavigation,
   isAllowedDesktopWindowOpen,
   isAllowedSecretProvider,
+  isBlockedDesktopRequestWithDns,
   isBlockedDesktopSessionRequest,
   isSafeExternalUrl,
   isTrustedAppUrl,
@@ -28,6 +29,7 @@ import {
   parseQaPort,
   readRegularFileBounded,
   sanitizeSuggestedFilename,
+  shouldVerifyDesktopRequestDns,
   validateCustomBaseUrl,
 } from "./ipc-guard";
 import { loginEnv, warmLoginEnv } from "./providers";
@@ -569,7 +571,21 @@ app.whenReady().then(async () => {
   session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => callback({}));
   session.defaultSession.setBluetoothPairingHandler?.((_details, callback) => callback({ confirmed: false }));
   // Prevent untrusted code in the /strudel/ or /hydra/ iframes (and any spawned workers)
-  // from reaching internal/loopback hosts, non-GET methods, WebSockets, or the bridge API.
+  // from reaching internal/loopback hosts (including via DNS rebinding), non-GET methods, WebSockets, or the bridge API.
+  const resolveSessionHost = (hostname: string): Promise<string[]> =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("DNS lookup timed out")), 5000);
+      session.defaultSession
+        .resolveHost(hostname)
+        .then((res) => {
+          clearTimeout(timer);
+          resolve((res.endpoints ?? []).map((ep) => ep.address));
+        })
+        .catch((err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+    });
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
     let frameUrl = "";
     let parentFrameUrl = "";
@@ -582,22 +598,27 @@ app.whenReady().then(async () => {
     if (!frameUrl) frameUrl = details.referrer ?? "";
     const bridgePort = bridge.current?.port;
     const bridgeOrigin = bridgePort ? `http://127.0.0.1:${bridgePort}` : undefined;
-    if (
-      isBlockedDesktopSessionRequest({
-        url: details.url,
-        method: details.method,
-        resourceType: details.resourceType,
-        frameUrl,
-        parentFrameUrl,
-        bridgeOrigin,
-        appIndexUrl: APP_URL_OPTS.appIndexUrl,
-        devUrl: APP_URL_OPTS.devUrl,
-      })
-    ) {
+    const ctx = {
+      url: details.url,
+      method: details.method,
+      resourceType: details.resourceType,
+      frameUrl,
+      parentFrameUrl,
+      bridgeOrigin,
+      appIndexUrl: APP_URL_OPTS.appIndexUrl,
+      devUrl: APP_URL_OPTS.devUrl,
+    };
+    if (isBlockedDesktopSessionRequest(ctx)) {
       callback({ cancel: true });
       return;
     }
-    callback({});
+    if (!shouldVerifyDesktopRequestDns(ctx)) {
+      callback({});
+      return;
+    }
+    void isBlockedDesktopRequestWithDns(ctx, resolveSessionHost)
+      .then((blocked) => callback(blocked ? { cancel: true } : {}))
+      .catch(() => callback({ cancel: true }));
   });
   // Read the login-shell environment off the main thread before the first IPC needs it.
   void warmLoginEnv();

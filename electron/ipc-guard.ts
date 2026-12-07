@@ -4,19 +4,31 @@
  * imports so it can be unit-tested directly under Node/Bun.
  */
 import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
-import { isIP } from "node:net";
 import { basename, isAbsolute, resolve, sep } from "node:path";
 import type { ChatRequest, ProviderId } from "../shared/ipc";
 import { validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
+import { isInternalHost, isInternalIp } from "../shared/net.ts";
 
-export { validateDeviceVerificationUrl, validateDittoExternalUrl };
+export { isInternalIp, validateDeviceVerificationUrl, validateDittoExternalUrl };
 
 export const MAX_CHAT_MESSAGES = 512;
 export const MAX_CHAT_TOOLS = 256;
 export const MAX_SECRET_VALUE_CHARS = 8192;
 export const MAX_IPC_IDENTIFIER_CHARS = 256;
+export const MAX_BRIDGE_PROMPT_CHARS = 64_000;
+export const MAX_BRIDGE_ATTACHMENT_ID_CHARS = 64;
+export const MAX_BRIDGE_INLINE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+export const MAX_BRIDGE_TOTAL_INLINE_BYTES = 60 * 1024 * 1024;
 // 80 MiB accommodates a 50 MiB base64 audio/image attachment (~67 MiB) plus messages and tool schemas.
 export const MAX_CHAT_REQUEST_BYTES = 80 * 1024 * 1024;
+
+/** Compute the real decoded byte length of an inline bridge attachment (never trusting client-supplied `size`). */
+export function computeInlineAttachmentBytes(kind: "image" | "audio" | "text", data: string): number {
+  if (kind === "text") return Buffer.byteLength(data, "utf8");
+  const stripped = data.replace(/\s+/g, "");
+  const padding = stripped.endsWith("==") ? 2 : stripped.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((stripped.length * 3) / 4) - padding);
+}
 
 /**
  * Charge the exact JSON-escaped UTF-8 byte length of a JS string (including enclosing quotes)
@@ -697,13 +709,7 @@ export function isBlockedBridgeAttachmentPath(rawPath: unknown, opts: BridgeAtta
 }
 
 function isPublicHttpsHost(hostname: string): boolean {
-  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-  if (!h || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal") || h.endsWith(".home.arpa") || !h.includes(".")) {
-    return false;
-  }
-  if (isIP(h.includes("%") ? h.slice(0, h.indexOf("%")) : h) !== 0) return false;
-  if (/^(?:0x[\da-f]+|\d+)(?:\.(?:0x[\da-f]+|\d+))*$/i.test(h) || h.includes(":")) return false;
-  return true;
+  return !isInternalHost(hostname);
 }
 
 /**
@@ -744,7 +750,11 @@ export interface DesktopRequestContext {
 export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): boolean {
   const u = URL.parse(ctx.url);
   if (!u || u.username || u.password) return true;
-  if (u.protocol === "devtools:" || u.protocol === "chrome-extension:") return false;
+  const appOpts = { appIndexUrl: ctx.appIndexUrl, devUrl: ctx.devUrl };
+  const isFromHydra = Boolean(ctx.bridgeOrigin && ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/hydra/`));
+  const isFromStrudel = Boolean(ctx.bridgeOrigin && ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/strudel/`));
+  // Never exempt untrusted /hydra/, /strudel/, or blob: worker contexts for devtools:// or chrome-extension:// URLs.
+  if (!isFromHydra && !isFromStrudel && !ctx.frameUrl?.startsWith("blob:") && (u.protocol === "devtools:" || u.protocol === "chrome-extension:")) return false;
   if (ctx.devUrl) {
     const dev = URL.parse(ctx.devUrl);
     const sourceUrl = ctx.resourceType === "mainFrame" ? ctx.url : ctx.frameUrl;
@@ -757,7 +767,6 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
       return false;
     }
   }
-  const appOpts = { appIndexUrl: ctx.appIndexUrl, devUrl: ctx.devUrl };
   const upperMethod = ctx.method.toUpperCase();
 
   // Enforce mainFrame and subFrame navigation policies BEFORE data:/blob: subresource rules
@@ -768,8 +777,6 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
   }
 
   const isFromMain = Boolean(ctx.frameUrl && isTrustedAppUrl(ctx.frameUrl, appOpts));
-  const isFromHydra = Boolean(ctx.bridgeOrigin && ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/hydra/`));
-  const isFromStrudel = Boolean(ctx.bridgeOrigin && ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/strudel/`));
 
   if (ctx.resourceType === "subFrame") {
     if (isFromHydra || isFromStrudel) return true;
@@ -798,6 +805,42 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
   // Fail closed on unexpected non-empty frame URLs (e.g., data:, about:blank, or third-party origins).
   if (!isFromStrudel && ctx.frameUrl && !ctx.frameUrl.startsWith("blob:")) return true;
   return isBlockedStrudelFrameRequest(ctx.url, ctx.method, ctx.bridgeOrigin ?? "");
+}
+
+/** True when an allowed desktop session request targets an external HTTPS host whose resolved IPs must be verified against DNS rebinding. */
+export function shouldVerifyDesktopRequestDns(ctx: DesktopRequestContext): boolean {
+  const u = URL.parse(ctx.url);
+  if (!u || u.protocol !== "https:") return false;
+  if (ctx.bridgeOrigin && u.origin === ctx.bridgeOrigin) return false;
+  if (ctx.devUrl) {
+    const dev = URL.parse(ctx.devUrl);
+    if (dev && u.host === dev.host) return false;
+  }
+  return true;
+}
+
+/**
+ * Full desktop session request guard with DNS-rebinding SSRF protection:
+ * rejects requests blocked synchronously AND external HTTPS hosts whose resolved
+ * addresses are empty, fail lookup, or include any loopback/private/link-local IP.
+ */
+export async function isBlockedDesktopRequestWithDns(
+  ctx: DesktopRequestContext,
+  resolveHost: (hostname: string) => Promise<string[]>,
+): Promise<boolean> {
+  if (isBlockedDesktopSessionRequest(ctx)) return true;
+  if (!shouldVerifyDesktopRequestDns(ctx)) return false;
+  const u = URL.parse(ctx.url);
+  if (!u) return true;
+  const hostname = u.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!hostname || isInternalHost(hostname)) return true;
+  try {
+    const addresses = await resolveHost(hostname);
+    if (!Array.isArray(addresses) || addresses.length === 0) return true;
+    return addresses.some((addr) => typeof addr !== "string" || !addr.trim() || isInternalIp(addr));
+  } catch {
+    return true;
+  }
 }
 
 export interface DesktopFrameNavigationContext {

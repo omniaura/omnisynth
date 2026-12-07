@@ -8,12 +8,14 @@ import {
   buildBoundedChatBody,
   buildLoginEnvCommand,
   clampDeviceLoginTiming,
+  computeInlineAttachmentBytes,
   FileTooLargeError,
   isAllowedBridgeHost,
   isAllowedDesktopFrameNavigation,
   isAllowedDesktopWindowOpen,
   isAllowedSecretProvider,
   isBlockedBridgeAttachmentPath,
+  isBlockedDesktopRequestWithDns,
   isBlockedDesktopSessionRequest,
   isBlockedStrudelFrameRequest,
   isSafeExternalUrl,
@@ -31,6 +33,7 @@ import {
   resolveSafeLoginShell,
   sanitizeSuggestedFilename,
   selectPrivateOmnisynthEndpoint,
+  shouldVerifyDesktopRequestDns,
   validateCustomBaseUrl,
   validateDeviceVerificationUrl,
   validateDittoExternalUrl,
@@ -999,4 +1002,63 @@ test("Pass 12: pre-stringify JSON byte estimator handles escapes/UTF-8 and windo
   assert.equal(isAllowedDesktopWindowOpen("https://evil.example/phish", "https://attacker.example/page", opts), false);
   assert.equal(isAllowedDesktopWindowOpen("javascript:alert(1)", appIndexUrl, opts), false);
   assert.equal(isAllowedDesktopWindowOpen("https://user:pass@heyditto.ai/", appIndexUrl, opts), false);
+});
+
+test("Pass 13: desktop session DNS-rebinding SSRF guard, devtools subframe isolation, and inline attachment byte calculation", async () => {
+  const appIndexUrl = "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/index.html";
+  const bridgeOrigin = "http://127.0.0.1:41234";
+  const strudelUrl = `${bridgeOrigin}/strudel/index.html`;
+  const hydraUrl = `${bridgeOrigin}/hydra/index.html`;
+
+  // 1. devtools:// and chrome-extension:// are blocked for /strudel/, /hydra/, and blob: worker origins.
+  for (const frameUrl of [strudelUrl, hydraUrl, "blob:http://127.0.0.1:41234/worker-1"]) {
+    assert.equal(isBlockedDesktopSessionRequest({ url: "devtools://devtools/bundled/inspector.html", method: "GET", frameUrl, appIndexUrl, bridgeOrigin }), true);
+    assert.equal(isBlockedDesktopSessionRequest({ url: "chrome-extension://abcdefghijklmnop/page.html", method: "GET", frameUrl, appIndexUrl, bridgeOrigin }), true);
+  }
+
+  // 2. shouldVerifyDesktopRequestDns targets external HTTPS requests only (not local bridge/file/dev).
+  assert.equal(shouldVerifyDesktopRequestDns({ url: "https://raw.githubusercontent.com/a/b.json", method: "GET", frameUrl: strudelUrl, appIndexUrl, bridgeOrigin }), true);
+  assert.equal(shouldVerifyDesktopRequestDns({ url: `${bridgeOrigin}/strudel/index.html`, method: "GET", frameUrl: strudelUrl, appIndexUrl, bridgeOrigin }), false);
+  assert.equal(shouldVerifyDesktopRequestDns({ url: "file:///Applications/OmniSynth.app/index.html", method: "GET", frameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }), false);
+
+  // 3. isBlockedDesktopRequestWithDns blocks DNS-rebinding domains resolving to internal/loopback/metadata/IPv4-mapped IPv6 IPs.
+  const rebindingCases: Array<[string, string[]]> = [
+    ["https://127.0.0.1.nip.io/secret", ["127.0.0.1"]],
+    ["https://localtest.me:8443/admin", ["::1"]],
+    ["https://169.254.169.254.nip.io/latest/meta-data/", ["169.254.169.254"]],
+    ["https://rebind.example/sample.wav", ["93.184.216.34", "::ffff:127.0.0.1"]],
+    ["https://lan.example/sample.wav", ["10.0.0.5"]],
+    ["https://nat64.example/sample.wav", ["64:ff9b::169.254.169.254"]],
+    ["https://empty.example/sample.wav", []],
+  ];
+  for (const [url, ips] of rebindingCases) {
+    assert.equal(
+      await isBlockedDesktopRequestWithDns({ url, method: "GET", frameUrl: strudelUrl, appIndexUrl, bridgeOrigin }, async () => ips),
+      true,
+      `should block DNS rebinding for ${url} -> ${JSON.stringify(ips)}`,
+    );
+  }
+  // Fails closed on DNS lookup errors.
+  assert.equal(
+    await isBlockedDesktopRequestWithDns(
+      { url: "https://dns-fail.example/sample.wav", method: "GET", frameUrl: strudelUrl, appIndexUrl, bridgeOrigin },
+      async () => {
+        throw new Error("ENOTFOUND");
+      },
+    ),
+    true,
+  );
+  // Allows legitimate public HTTPS hosts resolving solely to global IPs.
+  assert.equal(
+    await isBlockedDesktopRequestWithDns(
+      { url: "https://raw.githubusercontent.com/felixroos/dough-samples/main/piano.json", method: "GET", frameUrl: strudelUrl, appIndexUrl, bridgeOrigin },
+      async () => ["185.199.108.133", "2606:50c0:8000::154"],
+    ),
+    false,
+  );
+
+  // 4. computeInlineAttachmentBytes computes true decoded sizes instead of trusting client-supplied `size`.
+  assert.equal(computeInlineAttachmentBytes("text", "héllo"), Buffer.byteLength("héllo", "utf8"));
+  assert.equal(computeInlineAttachmentBytes("image", Buffer.from("0123456789").toString("base64")), 10);
+  assert.equal(computeInlineAttachmentBytes("audio", Buffer.from("abc").toString("base64")), 3);
 });

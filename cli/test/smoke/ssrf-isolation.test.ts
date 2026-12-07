@@ -153,14 +153,21 @@ test("WebRTC UDP STUN and TCP TURN (including child iframe recovery) are blocked
   try {
     const res = await host.page.evaluate(
       async ({ uPort, tPort }) => {
-        const iframe = document.createElement("iframe");
-        document.body.append(iframe);
+        let iframeBlocked = false;
+        let iframeRTC = "undefined";
+        let iframeRtcCtor: typeof RTCPeerConnection | undefined;
+        try {
+          const iframe = document.createElement("iframe");
+          document.body.append(iframe);
+          iframeRtcCtor = (iframe.contentWindow as (Window & { RTCPeerConnection?: typeof RTCPeerConnection }) | null)?.RTCPeerConnection;
+          iframeRTC = typeof iframeRtcCtor;
+        } catch {
+          iframeBlocked = true;
+        }
         const mainRTC = typeof globalThis.RTCPeerConnection;
-        const iframeRTC = typeof (iframe.contentWindow as (Window & { RTCPeerConnection?: unknown }) | null)?.RTCPeerConnection;
         const mainWorker = typeof globalThis.Worker;
         const mainSharedWorker = typeof globalThis.SharedWorker;
-        const RTC = (globalThis as { RTCPeerConnection?: typeof RTCPeerConnection }).RTCPeerConnection
-          ?? (iframe.contentWindow as (Window & { RTCPeerConnection?: typeof RTCPeerConnection }) | null)?.RTCPeerConnection;
+        const RTC = (globalThis as { RTCPeerConnection?: typeof RTCPeerConnection }).RTCPeerConnection ?? iframeRtcCtor;
         if (RTC) {
           const pc = new RTC({
             iceServers: [
@@ -173,11 +180,12 @@ test("WebRTC UDP STUN and TCP TURN (including child iframe recovery) are blocked
           await new Promise((r) => setTimeout(r, 400));
           pc.close();
         }
-        return { mainRTC, iframeRTC, mainWorker, mainSharedWorker };
+        return { mainRTC, iframeBlocked, iframeRTC, mainWorker, mainSharedWorker };
       },
       { uPort: udpPort, tPort: tcpPort },
     );
     assert.equal(res.mainRTC, "undefined", "RTCPeerConnection must be disabled in the render page");
+    assert.equal(res.iframeBlocked, true, "creating child <iframe> elements must be blocked in the render page");
     assert.equal(res.iframeRTC, "undefined", "RTCPeerConnection must remain disabled in child about:blank iframes");
     assert.equal(res.mainWorker, "undefined", "Worker must be disabled in the render page to prevent worker WebRTC bypasses");
     assert.equal(res.mainSharedWorker, "undefined", "SharedWorker must be disabled in the render page");
@@ -515,5 +523,177 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     await browser.close();
     assetSrv.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist floods, and oversized Web Audio allocations", async (t) => {
+  const distStrudel = resolve("dist/strudel/index.html");
+  if (!existsSync(distStrudel)) {
+    t.skip("dist/strudel not built");
+    return;
+  }
+  const mime: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
+  const csp =
+    "default-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; script-src 'self' 'unsafe-eval' blob:; worker-src 'none'; connect-src 'self' https: data: blob:; media-src 'self' https: data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors file: http://localhost:1420 http://127.0.0.1:1420";
+  const assetSrv = createServer((req, res) => {
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    const p = resolve("dist", pathname.replace(/^\/+/, ""));
+    if (!existsSync(p)) {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
+    res.setHeader("Content-Type", mime[extname(p)] ?? "application/octet-stream");
+    res.setHeader("Content-Security-Policy", csp);
+    res.end(readFileSync(p));
+  });
+  await new Promise<void>((ok) => assetSrv.listen(0, "127.0.0.1", ok));
+  const port = (assetSrv.address() as { port: number }).port;
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-strudel-sec-"));
+  const parentHtml = join(dir, "parent.html");
+  writeFileSync(
+    parentHtml,
+    `<!doctype html><html><body><script>window.__strudelReady = new Promise((r) => { const onMsg = (e) => { if (e.data?.channel === "omnisynth-strudel" && e.data?.type === "ready") { window.removeEventListener("message", onMsg); r(true); } }; window.addEventListener("message", onMsg); });</script><iframe id="f" sandbox="allow-scripts allow-same-origin" allow="autoplay" src="http://127.0.0.1:${port}/strudel/index.html"></iframe></body></html>`,
+  );
+  const browser = await chromium.launch({
+    headless: true,
+    args: ["--autoplay-policy=no-user-gesture-required", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
+  });
+  try {
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    await page.goto(`file://${parentHtml}`);
+    const evalStrudel = (id: number, code: string) =>
+      page.evaluate(
+        async ([reqId, src]) => {
+          await Promise.race([
+            (window as unknown as { __strudelReady: Promise<boolean> }).__strudelReady,
+            new Promise((_r, rej) => setTimeout(() => rej(new Error("strudel ready timeout")), 15000)),
+          ]);
+          const frameWin = (document.getElementById("f") as HTMLIFrameElement).contentWindow!;
+          return new Promise<{ ok: boolean; error?: string; state?: { playing: boolean; error: string | null; events: number } }>((resolveRes) => {
+            const timer = setTimeout(() => resolveRes({ ok: false, error: "timeout" }), 15000);
+            const onMsg = (e: MessageEvent) => {
+              if (e.data?.channel === "omnisynth-strudel" && e.data?.type === "reply" && e.data?.id === reqId) {
+                clearTimeout(timer);
+                window.removeEventListener("message", onMsg);
+                resolveRes(e.data as { ok: boolean; error?: string; state?: { playing: boolean; error: string | null; events: number } });
+              }
+            };
+            window.addEventListener("message", onMsg);
+            frameWin.postMessage({ channel: "omnisynth-strudel", id: reqId, operation: reqId, action: "evaluate", code: src }, "*");
+          });
+        },
+        [id, code] as const,
+      );
+
+    // 1. Child-iframe escape, HTML injection, DOMParser, WebRTC/Worker, and oversized Web Audio buffers (including WebIDL negative -1 wrap) are all blocked.
+    const r1 = await evalStrudel(
+      1,
+      `
+      if (typeof RTCPeerConnection !== 'undefined' || typeof Worker !== 'undefined' || typeof DOMParser !== 'undefined' || typeof initStrudel !== 'undefined') throw new Error('GLOBALS_NOT_DISABLED');
+      let iframeBlocked = false;
+      try { document.createElement('iframe'); } catch { iframeBlocked = true; }
+      if (!iframeBlocked) throw new Error('IFRAME_NOT_BLOCKED');
+      let iframeNsBlocked = false;
+      try { document.createElementNS('http://www.w3.org/1999/xhtml', 'IFRAME'); } catch { iframeNsBlocked = true; }
+      if (!iframeNsBlocked) throw new Error('IFRAMENS_NOT_BLOCKED');
+      let htmlBlocked = false;
+      try { document.body.innerHTML = '<iframe></iframe>'; } catch { htmlBlocked = true; }
+      if (!htmlBlocked) throw new Error('INNERHTML_NOT_BLOCKED');
+      let oacBlocked = false;
+      try { new OfflineAudioContext(16, 16 * 1024 * 1024, 44100); } catch { oacBlocked = true; }
+      if (!oacBlocked) throw new Error('OAC_POS_NOT_BLOCKED');
+      let oacNegBlocked = false;
+      try { new OfflineAudioContext(1, -1, 44100); } catch { oacNegBlocked = true; }
+      if (!oacNegBlocked) throw new Error('OAC_NEG_NOT_BLOCKED');
+      let oacOptsBlocked = false;
+      try { new OfflineAudioContext({ numberOfChannels: 16, length: 16 * 1024 * 1024, sampleRate: 44100 }); } catch { oacOptsBlocked = true; }
+      if (!oacOptsBlocked) throw new Error('OAC_OPTS_NOT_BLOCKED');
+      let bufBlocked = false;
+      try { getAudioContext().createBuffer(16, 16 * 1024 * 1024, 44100); } catch { bufBlocked = true; }
+      if (!bufBlocked) throw new Error('CREATEBUFFER_NOT_BLOCKED');
+      let bufNegBlocked = false;
+      try { getAudioContext().createBuffer(1, -1, 44100); } catch { bufNegBlocked = true; }
+      if (!bufNegBlocked) throw new Error('CREATEBUFFER_NEG_NOT_BLOCKED');
+      let abBlocked = false;
+      try { new AudioBuffer({ numberOfChannels: 16, length: 16 * 1024 * 1024, sampleRate: 44100 }); } catch { abBlocked = true; }
+      if (!abBlocked) throw new Error('AUDIOBUFFER_NOT_BLOCKED');
+      stack(s("sbd*4").crush(4), s("white*4").room(0.2))
+      `,
+    );
+    assert.equal(r1.ok, true, r1.error ?? "");
+
+    // 2. Post-cycle-1 explosion (silent on cycle 0, 12,000 events/cycle on cycle 1) must trip live guard and auto-hush.
+    const r2 = await evalStrudel(
+      2,
+      `
+      setcps(4)
+      cat(silence, stack(...Array(60).fill(s("sbd").fast(200))))
+      `,
+    );
+    assert.equal(r2.ok, true, r2.error ?? "");
+    const tripped = await page.evaluate(
+      () =>
+        new Promise<{ playing: boolean; error: string | null }>((resolveRes) => {
+          const timer = setTimeout(() => resolveRes({ playing: true, error: null }), 4000);
+          const onMsg = (e: MessageEvent) => {
+            if (e.data?.channel === "omnisynth-strudel" && e.data?.type === "meter" && e.data?.playing === false && typeof e.data?.error === "string") {
+              clearTimeout(timer);
+              window.removeEventListener("message", onMsg);
+              resolveRes({ playing: e.data.playing, error: e.data.error });
+            }
+          };
+          window.addEventListener("message", onMsg);
+        }),
+    );
+    assert.equal(tripped.playing, false, "post-cycle-1 runaway pattern must auto-hush");
+    assert.match(tripped.error ?? "", /safety limit/i);
+
+    // 3. Calling `.play()` directly on a runaway pattern during evaluate(code, false) must NOT bypass queryBounded.
+    const r3 = await evalStrudel(3, `s("sbd*1073741824").late(0.5).play()`);
+    assert.equal(r3.ok, false, "runaway .play() pattern must be rejected");
+    assert.equal(r3.state?.playing, false, "runaway .play() pattern must not start playback");
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    assetSrv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI render host initScript blocks child-iframe WebRTC escapes and oversized Web Audio allocations", async () => {
+  const host = await openRenderHost({ offline: true, allowUrl: urlPolicy([]) });
+  try {
+    await host.fresh();
+    const check = await host.page.evaluate(() =>
+      window.omnisynthRender.check({
+        code: `
+          let iframeBlocked = false;
+          try { document.createElement('iframe'); } catch { iframeBlocked = true; }
+          if (!iframeBlocked) throw new Error('CLI_IFRAME_NOT_BLOCKED');
+          let htmlBlocked = false;
+          try { document.body.innerHTML = '<iframe></iframe>'; } catch { htmlBlocked = true; }
+          if (!htmlBlocked) throw new Error('CLI_INNERHTML_NOT_BLOCKED');
+          if (typeof DOMParser !== 'undefined') throw new Error('CLI_DOMPARSER_PRESENT');
+          let oacBlocked = false;
+          try { new OfflineAudioContext(16, 16 * 1024 * 1024, 44100); } catch { oacBlocked = true; }
+          if (!oacBlocked) throw new Error('CLI_OAC_NOT_BLOCKED');
+          let oacNegBlocked = false;
+          try { new OfflineAudioContext(1, -1, 44100); } catch { oacNegBlocked = true; }
+          if (!oacNegBlocked) throw new Error('CLI_OAC_NEG_NOT_BLOCKED');
+          let abBlocked = false;
+          try { new AudioBuffer({ numberOfChannels: 16, length: 16 * 1024 * 1024, sampleRate: 44100 }); } catch { abBlocked = true; }
+          if (!abBlocked) throw new Error('CLI_AB_NOT_BLOCKED');
+          s("sbd*2")
+        `,
+        cycles: 1,
+        seed: 0,
+      }),
+    );
+    assert.equal(check.ok, true, check.error ?? "");
+  } finally {
+    await host.close();
   }
 });

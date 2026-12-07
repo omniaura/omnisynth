@@ -16,12 +16,20 @@ exercises both the bundled and Homebrew-installed CLI. It publishes the GitHub
 Release with the DMG, ZIP, CLI tarball, checksums, and provenance at the
 commit it built. Pull requests run unsigned package QA.
 
-The Homebrew job updates both tap entries after publication when
-`HOMEBREW_TAP_GITHUB_TOKEN` is configured as a repository Actions secret.
-Use an approved credential with contents write access limited to
-`omniaura/homebrew-tap`. If the tap job fails after publication, rerun that job
-to reuse the published assets and their checksums. An interrupted asset upload
-can leave a draft. Inspect it before recovery and preserve published assets.
+After publication, the **Notify the tap of the published release** step
+triggers the [tap's sync workflow](https://github.com/omniaura/homebrew-tap/actions/workflows/omnisynth-release.yml).
+The tap verifies the release, opens a PR for both entries, and merges after
+Ditto approves the current commit and the checks pass. Its scheduled sync
+retries missed notifications and picks up approvals.
+
+The `homebrew-tap-dispatch` environment is restricted to `main`. Set its
+`HOMEBREW_TAP_APP_CLIENT_ID` variable and `HOMEBREW_TAP_APP_PRIVATE_KEY` secret
+for the private GitHub App installed only on `omniaura/homebrew-tap`. The
+installation token needs Contents write to send `repository_dispatch`.
+Without this configuration the tap still discovers releases on its schedule.
+To retry immediately, rerun `notify-homebrew` or run **Sync OmniSynth release**
+in the tap with dry run cleared. An interrupted asset upload can leave a draft.
+Inspect it before recovery and preserve published assets.
 
 ## Build and review
 

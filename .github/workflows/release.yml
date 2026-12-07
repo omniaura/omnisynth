@@ -59,9 +59,6 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.plan.outputs.version }}
-    outputs:
-      cli_sha256: ${{ steps.publish.outputs.cli_sha256 }}
-      zip_sha256: ${{ steps.publish.outputs.zip_sha256 }}
     steps:
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
@@ -134,7 +131,6 @@ jobs:
           node scripts/build-cli.mjs --tarball
           node scripts/homebrew-local-test.mjs
       - name: Publish the verified artifacts
-        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -167,69 +163,36 @@ jobs:
           commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/v$VERSION" --jq .sha)"
           test "$commit" = "$GITHUB_SHA"
           gh release edit "v$VERSION" --draft=false --verify-tag
-          echo "cli_sha256=$(shasum -a 256 "$tarball" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          echo "zip_sha256=$(shasum -a 256 "$archive" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
-  update-tap:
-    needs: [plan, package]
+  notify-homebrew:
+    needs: package
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      VERSION: ${{ needs.plan.outputs.version }}
-      CLI_SHA256: ${{ needs.package.outputs.cli_sha256 }}
-      ZIP_SHA256: ${{ needs.package.outputs.zip_sha256 }}
+    timeout-minutes: 5
+    permissions: {}
+    environment: homebrew-tap-dispatch
     steps:
-      - name: Check that the tap can follow the current release
-        id: tap
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "$TAP_TOKEN" ]; then
-            echo "::warning::Published OmniSynth. Set HOMEBREW_TAP_GITHUB_TOKEN to automate the tap update."
-            exit 0
-          fi
-          unset TAP_TOKEN
-          release="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest")"
-          if [ "$(jq -er .tag_name <<<"$release")" != "v$VERSION" ]; then
-            echo "::notice::A different version is now latest. Skipping the tap update for v$VERSION."
-            exit 0
-          fi
-          jq -e --arg cli "omnisynth-cli-$VERSION.tar.gz" --arg zip "OmniSynth-$VERSION-mac-arm64.zip" \
-            --arg cli_digest "sha256:$CLI_SHA256" --arg zip_digest "sha256:$ZIP_SHA256" '
-              any(.assets[]; .name == $cli and .digest == $cli_digest) and
-              any(.assets[]; .name == $zip and .digest == $zip_digest)
-            ' <<<"$release" >/dev/null
-          echo "configured=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
-        if: steps.tap.outputs.configured == 'true'
+      - name: Check for immediate Homebrew sync
+        if: vars.HOMEBREW_TAP_APP_CLIENT_ID == ''
+        run: echo "::notice::Homebrew will find the release on its next scheduled sync."
+      - name: Get a tap-scoped installation token
+        if: vars.HOMEBREW_TAP_APP_CLIENT_ID != ''
+        id: tap-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          persist-credentials: false
-      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
-        if: steps.tap.outputs.configured == 'true'
-        with:
-          repository: omniaura/homebrew-tap
-          token: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
-          ref: main
-          path: homebrew-tap
-          persist-credentials: false
-      - name: Generate the formula and cask for the published release
-        if: steps.tap.outputs.configured == 'true'
-        run: |
-          set -euo pipefail
-          mkdir -p homebrew-tap/Formula homebrew-tap/Casks
-          node scripts/homebrew-formula.mjs formula --version "$VERSION" --sha256 "$CLI_SHA256" > homebrew-tap/Formula/omnisynth.rb
-          node scripts/homebrew-formula.mjs cask --version "$VERSION" --sha256 "$ZIP_SHA256" > homebrew-tap/Casks/omnisynth-app.rb
-      - name: Commit both tap entries together
-        if: steps.tap.outputs.configured == 'true'
-        working-directory: homebrew-tap
+          client-id: ${{ vars.HOMEBREW_TAP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          owner: omniaura
+          repositories: homebrew-tap
+          permission-contents: write
+      - name: Notify the tap of the published release
+        if: steps.tap-token.outcome == 'success'
+        id: dispatch
+        continue-on-error: true
         env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          git add Formula/omnisynth.rb Casks/omnisynth-app.rb
-          if git diff --cached --quiet; then exit 0; fi
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -m "chore: update OmniSynth to $VERSION"
-          git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:main
+          GH_TOKEN: ${{ steps.tap-token.outputs.token }}
+        # The tap always reconciles the latest verified release, even on a retry.
+        run: gh api --method POST repos/omniaura/homebrew-tap/dispatches -f event_type=omnisynth-release
+      - name: Report delayed Homebrew sync
+        if: steps.tap-token.outcome == 'failure' || steps.dispatch.outcome == 'failure'
+        run: echo "::warning::The release is published. Immediate Homebrew sync failed and the tap will retry on schedule."

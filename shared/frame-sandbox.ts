@@ -463,7 +463,11 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         let preludeUrl: string | null = null;
         let patchedUrl: string | null = null;
         try {
-          const res = await _fetch(href, _workletFetchOpts);
+          const fetchOpts = _ObjectCreate(_workletFetchOpts) as RequestInit;
+          if (options?.credentials !== undefined) {
+            _ObjectDefineProperty(fetchOpts, "credentials", { value: options.credentials, enumerable: true });
+          }
+          const res = await _fetch(href, fetchOpts);
           const ok = _ResponseOkGet ? Boolean(_ReflectApply(_ResponseOkGet, res, [])) : res.ok;
           const status = _ResponseStatusGet ? _Number(_ReflectApply(_ResponseStatusGet, res, [])) : res.status;
           if (!ok) throw new _Error(`Worklet fetch failed (HTTP ${status}) in ${label}.`);

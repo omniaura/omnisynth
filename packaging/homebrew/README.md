@@ -32,4 +32,7 @@ Validate a formula change locally without publishing anything:
 ```sh
 node scripts/build-cli.mjs --tarball            # release/omnisynth-cli-<version>.tar.gz
 node scripts/homebrew-local-test.mjs            # scratch tap, install, brew test, brew audit, uninstall
+node scripts/cli-parity.mjs                     # tarball vs checkout render: same PCM within 1 LSB
 ```
+
+Package QA and CI run both on every pull request.

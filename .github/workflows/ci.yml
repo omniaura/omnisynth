@@ -47,6 +47,13 @@ jobs:
             node node_modules/playwright-core/cli.js install --with-deps chromium-headless-shell
             node --test 'cli/test/smoke/*.test.ts'
           fi
+      - name: Packaged CLI renders the same PCM as the checkout (<= 1 LSB)
+        run: |
+          set -euo pipefail
+          if [ -f scripts/cli-parity.mjs ]; then
+            node scripts/build-cli.mjs --tarball
+            node scripts/cli-parity.mjs
+          fi
       - name: Release tests defined by this tree
         run: |
           set -euo pipefail

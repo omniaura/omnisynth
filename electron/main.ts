@@ -612,7 +612,7 @@ app.whenReady().then(async () => {
       callback({ cancel: true });
       return;
     }
-    if (!shouldVerifyDesktopRequestDns(ctx) || isTrustedAppUrl(ctx.frameUrl, ctx.appIndexUrl, ctx.devUrl)) {
+    if (!shouldVerifyDesktopRequestDns(ctx) || isTrustedAppUrl(ctx.frameUrl, { appIndexUrl: ctx.appIndexUrl, devUrl: ctx.devUrl })) {
       callback({});
       return;
     }

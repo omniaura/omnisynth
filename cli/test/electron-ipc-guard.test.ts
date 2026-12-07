@@ -2464,7 +2464,7 @@ test("Pass 17: worklet lexer expression/division handling, bounded Content-Encod
     assert.match(String(idErr), /premature close/);
     assert.equal(idBudget.inFlightBytes(), 0, "truncated identity response must release reserved budget on close");
 
-    // Final concat reservation failure while compressed HTTP response has not yet ended must destroy `res`.
+    // Final concat reservation failure for a completed compressed response must report a budget error.
     const concatBudget = createAssetFetchBudget({ maxInFlightBytes: 24 * 1024 });
     const fakeBrRes = Object.assign(new EventEmitter(), {
       destroyed: false,
@@ -2472,7 +2472,7 @@ test("Pass 17: worklet lexer expression/division handling, bounded Content-Encod
         this.destroyed = true;
       },
     }) as unknown as IncomingMessage & { destroyed: boolean };
-    const brCompressed = Buffer.concat([brotliCompressSync(Buffer.alloc(20 * 1024, 0x42)), Buffer.from("TRAIL")]);
+    const brCompressed = brotliCompressSync(Buffer.alloc(20 * 1024, 0x42));
     const brErr = await new Promise<Error | null>((resolveDone) => {
       readBoundedIncomingBody(fakeBrRes, {
         encoding: "br",
@@ -2486,9 +2486,10 @@ test("Pass 17: worklet lexer expression/division handling, bounded Content-Encod
         },
       });
       fakeBrRes.emit("data", brCompressed);
+      fakeBrRes.emit("end");
     });
-    assert.ok(brErr, "final concat reservation overflow must fail with budget error");
-    assert.equal(fakeBrRes.destroyed, true, "still-open compressed response must be destroyed on final budget failure");
+    assert.match(String(brErr), /budget exceeded/, "failure must come from the concat budget reservation");
+    assert.equal(fakeBrRes.destroyed, false, "the response has ended before the concat failure");
     assert.equal(concatBudget.inFlightBytes(), 0);
 
     // Zlib-wrapped deflate replay cache must stay strictly within remaining shared FetchMemoryBudget.

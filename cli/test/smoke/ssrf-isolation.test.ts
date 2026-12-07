@@ -612,8 +612,44 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
   const mime: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
   const csp =
     "default-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; script-src 'self' 'unsafe-eval' blob:; worker-src blob:; connect-src 'self' https: data: blob:; media-src 'self' https: data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors file: http://localhost:1420 http://127.0.0.1:1420";
+  const workletCookieHeaders: string[] = [];
   const assetSrv = createServer((req, res) => {
     const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    if (pathname === "/set-cookie") {
+      res.setHeader("Set-Cookie", "sec_probe=1; Path=/");
+      res.setHeader("Content-Type", "text/html");
+      res.end("ok");
+      return;
+    }
+    if (pathname === "/worklet-test/main.js") {
+      workletCookieHeaders.push(req.headers.cookie ?? "");
+      res.setHeader("Content-Type", "text/javascript");
+      res.end(
+        `import { depInfo } from "./helper.js";
+         class RelProbe extends AudioWorkletProcessor {
+           constructor() {
+             super();
+             this.port.postMessage({
+               mainUrl: import.meta.url,
+               depInfo,
+               mainWasm: typeof globalThis.WebAssembly,
+               mainSab: typeof globalThis.SharedArrayBuffer,
+             });
+           }
+           process() { return false; }
+         }
+         registerProcessor("rel-probe", RelProbe);`,
+      );
+      return;
+    }
+    if (pathname === "/worklet-test/helper.js") {
+      workletCookieHeaders.push(req.headers.cookie ?? "");
+      res.setHeader("Content-Type", "text/javascript");
+      res.end(
+        `export const depInfo = { helperUrl: import.meta.url, wasm: typeof globalThis.WebAssembly, sab: typeof globalThis.SharedArrayBuffer };`,
+      );
+      return;
+    }
     const p = resolve("dist", pathname.replace(/^\/+/, ""));
     if (!existsSync(p)) {
       res.statusCode = 404;
@@ -640,6 +676,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     const page = await browser.newPage();
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
+    // Set an origin cookie BEFORE loading the sandbox so we can verify WorkletOptions.credentials: "omit".
+    await page.goto(`http://127.0.0.1:${port}/set-cookie`);
     await page.goto(`file://${parentHtml}`);
     const evalStrudel = (id: number, code: string) =>
       page.evaluate(
@@ -886,9 +924,18 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     assert.equal(gcReleased, true, "discarded audio buffers must release budget after GC so lifetime allocations > 32M are not permanently blocked");
 
     // 1c. Verify Worklet.prototype.addModule / AudioWorkletGlobalScope blocks WebAssembly/SharedArrayBuffer
-    // even across hoisted static ES module imports, Worklet.prototype.addModule.call(), primordial tampering,
-    // stateful URL TOCTOU, cross-origin URLs, and >2 MiB worklet modules (fail-closed, zero fallback).
-    const strudelWorkletCheck = await strudelFrame!.evaluate(async () => {
+    // across hoisted static imports, preserves relative imports & import.meta.url, respects WorkletOptions.credentials,
+    // blocks cross-origin & transitive-oversized static dependencies, and releases failed-load slots.
+    let crossOriginDepHits = 0;
+    const evilDepSrv = createServer((_req, res) => {
+      crossOriginDepHits++;
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Content-Type", "text/javascript");
+      res.end("export const evil = 1;");
+    });
+    await new Promise<void>((ok) => evilDepSrv.listen(0, "127.0.0.1", ok));
+    const evilDepPort = (evilDepSrv.address() as { port: number }).port;
+    const strudelWorkletCheck = await strudelFrame!.evaluate(async ({ evilPort, samePort }) => {
       const ac = new OfflineAudioContext(1, 128, 44100);
       const subBlob = new Blob(
         [`export const seen = { wasm: typeof globalThis.WebAssembly, sab: typeof globalThis.SharedArrayBuffer };`],
@@ -906,6 +953,7 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
                  hoistedSab: seen.sab,
                  mainWasm: typeof globalThis.WebAssembly,
                  mainSab: typeof globalThis.SharedArrayBuffer,
+                 blobMetaUrl: import.meta.url,
                });
              }
              process() { return false; }
@@ -918,9 +966,13 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       const origArrIter = Array.prototype[Symbol.iterator];
       const origProtoDesc = Object.getOwnPropertyDescriptor(URL.prototype, "protocol");
       let probeMsg: Record<string, string> = {};
+      let relMsg: Record<string, unknown> = {};
       let crossOriginBlocked = false;
+      let crossOriginStaticDepBlocked = false;
+      let transitiveSizeBlocked = false;
       let toctouBlocked = false;
       let bigModuleBlocked = false;
+      let postFailuresValidLoaded = false;
       try {
         // Tamper Array.prototype[Symbol.iterator] and URL.prototype.protocol before calling Worklet.prototype.addModule directly.
         Array.prototype[Symbol.iterator] = (function* () {
@@ -949,6 +1001,32 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         } catch {
           crossOriginBlocked = true;
         }
+        // Static cross-origin dependency inside a blob entry must be rejected before native execution.
+        const crossDepEntry = URL.createObjectURL(
+          new Blob([`import "http://127.0.0.1:${evilPort}/evil.js";`], { type: "text/javascript" }),
+        );
+        try {
+          await ac.audioWorklet.addModule(crossDepEntry);
+        } catch {
+          crossOriginStaticDepBlocked = true;
+        } finally {
+          URL.revokeObjectURL(crossDepEntry);
+        }
+        // Transitive byte size limit: two 1.1 MiB blob dependencies imported by a tiny entry exceed 2 MiB aggregate.
+        const chunkA = URL.createObjectURL(new Blob(["// " + "a".repeat(1_150_000)], { type: "text/javascript" }));
+        const chunkB = URL.createObjectURL(new Blob(["// " + "b".repeat(1_150_000)], { type: "text/javascript" }));
+        const bigGraphEntry = URL.createObjectURL(
+          new Blob([`import ${JSON.stringify(chunkA)};\nimport ${JSON.stringify(chunkB)};\n`], { type: "text/javascript" }),
+        );
+        try {
+          await ac.audioWorklet.addModule(bigGraphEntry);
+        } catch {
+          transitiveSizeBlocked = true;
+        } finally {
+          URL.revokeObjectURL(bigGraphEntry);
+          URL.revokeObjectURL(chunkA);
+          URL.revokeObjectURL(chunkB);
+        }
         let calls = 0;
         try {
           await ac.audioWorklet.addModule({
@@ -973,17 +1051,71 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         URL.revokeObjectURL(mainUrl);
         URL.revokeObjectURL(subUrl);
       }
-      return { probeMsg, crossOriginBlocked, toctouBlocked, bigModuleBlocked };
-    });
+
+      // Repeated failed loads (260 > 256) must NOT permanently consume the 256-module budget.
+      for (let i = 0; i < 260; i++) {
+        try {
+          await ac.audioWorklet.addModule("/nonexistent-worklet-404.js");
+        } catch {
+          /* expected */
+        }
+      }
+
+      // Same-origin HTTP worklet with relative import (`./helper.js`), `import.meta.url`, and `credentials: "omit"` succeeds cleanly.
+      const relHref = `http://127.0.0.1:${samePort}/worklet-test/main.js`;
+      await ac.audioWorklet.addModule(relHref, { credentials: "omit" });
+      const relNode = new AudioWorkletNode(ac, "rel-probe");
+      relMsg = await new Promise<Record<string, unknown>>((ok, rej) => {
+        const t = setTimeout(() => rej(new Error("rel worklet probe timeout")), 5000);
+        relNode.port.onmessage = (e) => {
+          clearTimeout(t);
+          ok(e.data as Record<string, unknown>);
+        };
+      });
+      postFailuresValidLoaded = true;
+      return {
+        mainUrl,
+        relHref,
+        probeMsg,
+        relMsg,
+        crossOriginBlocked,
+        crossOriginStaticDepBlocked,
+        transitiveSizeBlocked,
+        toctouBlocked,
+        bigModuleBlocked,
+        postFailuresValidLoaded,
+      };
+    }, { evilPort: evilDepPort, samePort: port });
+    evilDepSrv.close();
     assert.deepEqual(strudelWorkletCheck.probeMsg, {
       hoistedWasm: "undefined",
       hoistedSab: "undefined",
       mainWasm: "undefined",
       mainSab: "undefined",
+      blobMetaUrl: strudelWorkletCheck.mainUrl,
     });
     assert.equal(strudelWorkletCheck.crossOriginBlocked, true, "cross-origin worklet URL must be blocked even with tampered URL.prototype.protocol");
+    assert.equal(strudelWorkletCheck.crossOriginStaticDepBlocked, true, "cross-origin static import dependency inside worklet must be blocked");
+    assert.equal(crossOriginDepHits, 0, "cross-origin static dependency server must never be fetched");
+    assert.equal(strudelWorkletCheck.transitiveSizeBlocked, true, "transitive worklet module graph > 2 MiB must be rejected");
     assert.equal(strudelWorkletCheck.toctouBlocked, true, "stateful URL TOCTOU must fail closed on worklet addModule");
     assert.equal(strudelWorkletCheck.bigModuleBlocked, true, ">2 MiB worklet module must be rejected");
+    assert.equal(strudelWorkletCheck.postFailuresValidLoaded, true, "failed worklet loads must not permanently exhaust the 256-module limit");
+    assert.deepEqual(strudelWorkletCheck.relMsg, {
+      mainUrl: strudelWorkletCheck.relHref,
+      depInfo: {
+        helperUrl: `http://127.0.0.1:${port}/worklet-test/helper.js`,
+        wasm: "undefined",
+        sab: "undefined",
+      },
+      mainWasm: "undefined",
+      mainSab: "undefined",
+    });
+    assert.ok(workletCookieHeaders.length >= 2, "expected worklet fetches for main.js and helper.js");
+    assert.ok(
+      workletCookieHeaders.every((c) => c === ""),
+      `WorkletOptions.credentials: "omit" must omit cookies on worklet fetches, saw: ${JSON.stringify(workletCookieHeaders)}`,
+    );
 
     // 2. Post-cycle-1 explosion (silent on cycle 0, 12,000 events/cycle on cycle 1) must trip live guard and auto-hush.
     const r2 = await evalStrudel(
@@ -1154,8 +1286,9 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
     assert.equal(decodeCheck.sfNull, true, "soundfont callback without error handler must settle to null instead of hanging");
     assert.equal(decodeCheck.smallLen, 128, "valid small WAV must decode cleanly in CLI render page");
 
-    // Verify CLI initScript hardens Worklet.prototype.addModule against AudioWorkletGlobalScope WebAssembly escapes,
-    // hoisted static imports, primordial tampering, cross-origin URLs, and >2 MiB modules.
+    // Verify CLI initScript hardens Worklet.prototype.addModule (shared worklet-guard) against
+    // AudioWorkletGlobalScope WebAssembly escapes, hoisted static imports, cross-origin/transitive-oversized
+    // dependencies, primordial tampering, and preserves import.meta.url.
     const cliWorkletCheck = await host.page.evaluate(async () => {
       const ac = new OfflineAudioContext(1, 128, 44100);
       const subUrl = URL.createObjectURL(
@@ -1173,6 +1306,7 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
                    hoistedSab: seen.sab,
                    mainWasm: typeof globalThis.WebAssembly,
                    mainSab: typeof globalThis.SharedArrayBuffer,
+                   metaUrl: import.meta.url,
                  });
                }
                process() { return false; }
@@ -1186,6 +1320,7 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
       const origProtoDesc = Object.getOwnPropertyDescriptor(URL.prototype, "protocol");
       let probeMsg: Record<string, string> = {};
       let crossOriginBlocked = false;
+      let crossDepBlocked = false;
       let bigBlocked = false;
       try {
         Array.prototype[Symbol.iterator] = (function* () {
@@ -1214,6 +1349,14 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
         } catch {
           crossOriginBlocked = true;
         }
+        const crossDepEntry = URL.createObjectURL(new Blob([`export * from "https://example.com/evil-dep.js";`], { type: "text/javascript" }));
+        try {
+          await ac.audioWorklet.addModule(crossDepEntry);
+        } catch {
+          crossDepBlocked = true;
+        } finally {
+          URL.revokeObjectURL(crossDepEntry);
+        }
         const bigUrl = URL.createObjectURL(new Blob(["// " + "b".repeat(2 * 1024 * 1024 + 64)], { type: "text/javascript" }));
         try {
           await ac.audioWorklet.addModule(bigUrl);
@@ -1228,15 +1371,17 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
         URL.revokeObjectURL(mainUrl);
         URL.revokeObjectURL(subUrl);
       }
-      return { probeMsg, crossOriginBlocked, bigBlocked };
+      return { mainUrl, probeMsg, crossOriginBlocked, crossDepBlocked, bigBlocked };
     });
     assert.deepEqual(cliWorkletCheck.probeMsg, {
       hoistedWasm: "undefined",
       hoistedSab: "undefined",
       mainWasm: "undefined",
       mainSab: "undefined",
+      metaUrl: cliWorkletCheck.mainUrl,
     });
     assert.equal(cliWorkletCheck.crossOriginBlocked, true, "CLI render host must block cross-origin worklet URLs");
+    assert.equal(cliWorkletCheck.crossDepBlocked, true, "CLI render host must block cross-origin static re-export dependencies");
     assert.equal(cliWorkletCheck.bigBlocked, true, "CLI render host must block >2 MiB worklet modules");
 
     // Drive-by <a download> triggers must be cancelled by the render host (acceptDownloads: false + download handler).

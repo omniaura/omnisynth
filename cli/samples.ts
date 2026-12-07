@@ -498,7 +498,7 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 /** Fetch through the cache. With `offline`, misses fail instead of touching the network. */
 export async function cachedFetch(url: string, offline: boolean, stats: CacheStats, opts: CachedFetchOptions = {}): Promise<CacheEntry> {
   const budget = opts.budget;
-  const releaseSlot = budget ? await budget.acquireSlot(opts.signal) : () => {};
+  let releaseSlot = () => {};
   let transferred = false;
   const makeRelease = (bytes: number): (() => void) => {
     let released = false;
@@ -543,6 +543,9 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
       recordStat(stats.failures, url);
       throw new Error(`offline and not cached: ${url}`);
     }
+    // Acquire a network concurrency slot only after cache, negative-cache, and offline checks so
+    // cached responses are never blocked by an active or saturated network fetch queue.
+    if (budget) releaseSlot = await budget.acquireSlot(opts.signal);
     stats.misses++;
     let lastError: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {

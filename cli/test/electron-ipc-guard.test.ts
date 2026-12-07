@@ -51,6 +51,7 @@ import {
   MAX_UNTRUSTED_AUDIO_SAMPLES,
 } from "../../shared/audio-budget.ts";
 import { isBlockedSandboxTag, WORKLET_LOCKDOWN_PRELUDE } from "../../shared/frame-sandbox.ts";
+import { extractWorkletModuleSpecifiers } from "../../shared/worklet-guard.ts";
 import { buildBudgetedResponse } from "../../shared/net.ts";
 import { cachedFetch, createAssetFetchBudget, MAX_CACHE_STATS_ENTRIES, type CacheStats } from "../samples.ts";
 import {
@@ -1721,9 +1722,53 @@ test("Pass 14: shared sandbox tag checks, cumulative graphics/WebGL budgets, ADT
   );
 });
 
-test("Pass 15: CLI asset fetch budget (concurrency, queue, abort, aggregate streaming & disk-cache bytes, agent:false), budgeted response release, and bounded cache stats", async () => {
+test("Pass 15: worklet specifier lexer, CLI asset fetch budget (concurrency, queue, cache-hit bypass, abort, aggregate bytes, agent:false), budgeted response release, and bounded cache stats", async () => {
   assert.match(WORKLET_LOCKDOWN_PRELUDE, /WebAssembly/);
   assert.match(WORKLET_LOCKDOWN_PRELUDE, /SharedArrayBuffer/);
+
+  // 0. Worklet static import/re-export lexical extractor handles tricky valid JS syntax & fails closed on dynamic/malformed imports.
+  assert.deepEqual(
+    extractWorkletModuleSpecifiers(`
+      // import "ignored-line-comment"
+      /* import "ignored-block-comment" */
+      import "./a.js";
+      import x from './b.js';
+      import from from "./c.js";
+      import { from as f, "from" as g } /* comment */ from "./d.js" with { type: "javascript" };
+      import * as ns from "\\x68ttps://evil.example/hex.js";
+      import defer * as d from "\\u0068ttps://evil.example/uni.js";
+      export * from "./e.js";
+      export * as re from "./f.js";
+      export { x, f } from "./g.js";
+      export { x };
+      const meta = import.meta.url;
+      const s = \`tpl \${ { k: \`nested \${ 1 }\` } } end\`;
+      if (0) {} /"/; import "./after-regex.js";
+      label: {} /"/; import "./after-label-regex.js";
+      const d2 = ({ a: 1 }) / 2; import "./after-div.js";
+      const obj = { import: 1 };
+      obj.import("not-dynamic-import");
+    `),
+    [
+      "./a.js",
+      "./b.js",
+      "./c.js",
+      "./d.js",
+      "https://evil.example/hex.js",
+      "https://evil.example/uni.js",
+      "./e.js",
+      "./f.js",
+      "./g.js",
+      "./after-regex.js",
+      "./after-label-regex.js",
+      "./after-div.js",
+    ],
+  );
+  assert.throws(() => extractWorkletModuleSpecifiers(`function f() { return import("./dyn.js"); }`), /Dynamic import/);
+  assert.throws(() => extractWorkletModuleSpecifiers(`import { a }`), /malformed import/i);
+  assert.throws(() => extractWorkletModuleSpecifiers(`export *`), /malformed export-star/i);
+  assert.throws(() => extractWorkletModuleSpecifiers(`const s = "unterminated`), /Unterminated string/i);
+  assert.throws(() => extractWorkletModuleSpecifiers(`/* unterminated`), /Unterminated block comment/i);
 
   const cacheRoot = mkdtempSync(join(tmpdir(), "omnisynth-pass15-cache-"));
   const prevCacheDir = process.env.OMNISYNTH_CACHE_DIR;
@@ -1833,19 +1878,41 @@ test("Pass 15: CLI asset fetch budget (concurrency, queue, abort, aggregate stre
     assert.equal(budget.activeRequests(), 0);
     assert.equal(budget.inFlightBytes(), 0);
 
+    // 3b. Saturating the network concurrency + queue slots MUST NOT block disk-cache hits!
+    const satStub = makeStubRequest();
+    const satBudget = createAssetFetchBudget({ maxConcurrent: 1, maxQueued: 1, maxInFlightBytes: 2000 });
+    const sat1 = cachedFetch("https://cdn.example.com/sat1.wav", false, stats, { budget: satBudget, lookup: pubLookup, requestFn: satStub.requestFn });
+    const sat2 = cachedFetch("https://cdn.example.com/sat2.wav", false, stats, { budget: satBudget, lookup: pubLookup, requestFn: satStub.requestFn });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(satBudget.activeRequests(), 1);
+    assert.equal(satBudget.queuedRequests(), 1);
+    // Network queue is completely full, yet cached `a.wav` (600 bytes) succeeds immediately without consuming a network slot!
+    const cachedUnderSaturation = await cachedFetch("https://cdn.example.com/a.wav", false, stats, { budget: satBudget });
+    assert.equal(cachedUnderSaturation.body.byteLength, 600);
+    assert.equal(satBudget.activeRequests(), 1, "disk cache hit must not consume a network concurrency slot");
+    assert.equal(satBudget.inFlightBytes(), 600, "disk cache hit still accounts for aggregate in-flight bytes");
+    cachedUnderSaturation.release?.();
+    assert.equal(satBudget.inFlightBytes(), 0);
+    satStub.pending[0].sendResponse(200, [Buffer.alloc(10)]);
+    (await sat1).release?.();
+    await new Promise((r) => setImmediate(r));
+    satStub.pending[1].sendResponse(200, [Buffer.alloc(10)]);
+    (await sat2).release?.();
+    assert.equal(satBudget.activeRequests(), 0);
+    assert.equal(satBudget.inFlightBytes(), 0);
+
     const cachedA = await cachedFetch("https://cdn.example.com/a.wav", true, stats, { budget });
-    assert.equal(budget.activeRequests(), 1);
+    assert.equal(budget.activeRequests(), 0, "disk cache hit does not consume a network concurrency slot");
     assert.equal(budget.inFlightBytes(), 600);
     const respA = buildBudgetedResponse(
       { status: cachedA.status, headers: { "Content-Type": cachedA.contentType }, body: cachedA.body, release: cachedA.release! },
       "GET",
     );
-    // Unread response must keep reservation held (highWaterMark: 0).
-    assert.equal(budget.activeRequests(), 1);
+    // Unread response must keep byte reservation held (highWaterMark: 0).
     assert.equal(budget.inFlightBytes(), 600);
     const drained = Buffer.from(await respA.arrayBuffer());
     assert.equal(drained.byteLength, 600);
-    assert.equal(budget.activeRequests(), 0, "draining budgeted response releases concurrency slot");
+    assert.equal(budget.activeRequests(), 0);
     assert.equal(budget.inFlightBytes(), 0, "draining budgeted response releases byte budget");
 
     // Aborting a budgeted response while unread also releases immediately.

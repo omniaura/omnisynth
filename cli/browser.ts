@@ -18,7 +18,11 @@ import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Browser, BrowserServer, Page } from "playwright-core";
 import { createFetchMemoryBudget } from "../shared/net.ts";
-import { WORKLET_LOCKDOWN_PRELUDE } from "../shared/frame-sandbox.ts";
+import {
+  createWorkletSpecifierExtractor,
+  installWorkletAddModuleGuard,
+  WORKLET_LOCKDOWN_PRELUDE,
+} from "../shared/worklet-guard.ts";
 import { cachedFetch, MAX_CACHE_STATS_ENTRIES, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -168,59 +172,14 @@ const PRNG = (seed: number) => `(()=>{let s=${seed >>> 0}||0x9e3779b9;const r=()
 export function initScript(seed: number): string {
   return `${PRNG(seed)}
 (() => {
-  const _objectCreate = Object.create;
   const _defineProperty = Object.defineProperty;
   const _getOwnProp = Object.getOwnPropertyDescriptor;
-  const _getProtoOf = Object.getPrototypeOf;
   const _reflectApply = Reflect.apply;
-  const _symIter = Symbol.iterator;
   const _String = String;
-  const _Number = Number;
-  const _isFinite = Number.isFinite;
-  const _JSONStringify = JSON.stringify;
   const _toLower = String.prototype.toLowerCase;
   const _lastIndexOf = String.prototype.lastIndexOf;
   const _slice = String.prototype.slice;
   const _setHas = Set.prototype.has;
-  const _URL = typeof URL === "function" ? URL : null;
-  const _URLHrefGet = _URL ? _getOwnProp(_URL.prototype, "href")?.get : undefined;
-  const _URLProtocolGet = _URL ? _getOwnProp(_URL.prototype, "protocol")?.get : undefined;
-  const _URLOriginGet = _URL ? _getOwnProp(_URL.prototype, "origin")?.get : undefined;
-  const _URLUsernameGet = _URL ? _getOwnProp(_URL.prototype, "username")?.get : undefined;
-  const _URLPasswordGet = _URL ? _getOwnProp(_URL.prototype, "password")?.get : undefined;
-  const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : null;
-  const _Blob = typeof Blob === "function" ? Blob : null;
-  const _createObjectURL = typeof URL !== "undefined" && typeof URL.createObjectURL === "function" ? URL.createObjectURL.bind(URL) : null;
-  const _revokeObjectURL = typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function" ? URL.revokeObjectURL.bind(URL) : null;
-  const _ResponseOkGet = typeof Response !== "undefined" ? _getOwnProp(Response.prototype, "ok")?.get : undefined;
-  const _ResponseStatusGet = typeof Response !== "undefined" ? _getOwnProp(Response.prototype, "status")?.get : undefined;
-  const _ResponseHeadersGet = typeof Response !== "undefined" ? _getOwnProp(Response.prototype, "headers")?.get : undefined;
-  const _ResponseBodyGet = typeof Response !== "undefined" ? _getOwnProp(Response.prototype, "body")?.get : undefined;
-  const _ResponseArrayBuffer = typeof Response !== "undefined" ? _getOwnProp(Response.prototype, "arrayBuffer")?.value : undefined;
-  const _HeadersGet = typeof Headers !== "undefined" ? _getOwnProp(Headers.prototype, "get")?.value : undefined;
-  const _ReadableStreamGetReader = typeof ReadableStream !== "undefined" ? _getOwnProp(ReadableStream.prototype, "getReader")?.value : undefined;
-  const _ReaderRead = typeof ReadableStreamDefaultReader !== "undefined" ? _getOwnProp(ReadableStreamDefaultReader.prototype, "read")?.value : undefined;
-  const _ReaderCancel = typeof ReadableStreamDefaultReader !== "undefined" ? _getOwnProp(ReadableStreamDefaultReader.prototype, "cancel")?.value : undefined;
-  const _ReaderReleaseLock = typeof ReadableStreamDefaultReader !== "undefined" ? _getOwnProp(ReadableStreamDefaultReader.prototype, "releaseLock")?.value : undefined;
-  const _abByteLengthGet = typeof ArrayBuffer !== "undefined" ? _getOwnProp(ArrayBuffer.prototype, "byteLength")?.get : undefined;
-  const _u8ByteLengthGet = typeof Uint8Array !== "undefined" ? _getOwnProp(_getProtoOf(Uint8Array.prototype), "byteLength")?.get : undefined;
-  const _jsBlobOpts = _defineProperty(_objectCreate(null), "type", { value: "text/javascript", enumerable: true, configurable: false, writable: false });
-  const _workletFetchOpts = _defineProperty(_objectCreate(null), "redirect", { value: "error", enumerable: true, configurable: false, writable: false });
-  const safeBlobSeq = (items, count) => {
-    const seq = _objectCreate(null);
-    seq[_symIter] = function () {
-      let idx = 0;
-      const iter = _objectCreate(null);
-      iter.next = () => {
-        const out = _objectCreate(null);
-        if (idx < count) { out.value = items[idx++]; out.done = false; }
-        else { out.value = undefined; out.done = true; }
-        return out;
-      };
-      return iter;
-    };
-    return seq;
-  };
   // Disable WebRTC, Worker, WebAssembly, WebCodecs, persistent storage, and picker constructors before untrusted scripts execute
   // so code cannot bypass --offline, CSP, OOM caps, or route()/protocol handlers via workers, codecs, storage, or child realms.
   for (const key of [
@@ -563,108 +522,10 @@ export function initScript(seed: number): string {
   if (typeof DocumentFragment !== "undefined") {
     for (const m of ["append", "prepend", "replaceChildren"]) guardInsert(DocumentFragment.prototype, m, true);
   }
-  const workletProto = typeof Worklet !== "undefined" ? Worklet.prototype : undefined;
-  const audioWorkletProto = typeof AudioWorklet !== "undefined" ? AudioWorklet.prototype : undefined;
-  const primaryWorkletProto = workletProto || audioWorkletProto;
-  if (!primaryWorkletProto || primaryWorkletProto.__omnisynthPatched) return;
-  const addDesc = _getOwnProp(primaryWorkletProto, "addModule") || (audioWorkletProto ? _getOwnProp(audioWorkletProto, "addModule") : undefined);
-  const add = addDesc && typeof addDesc.value === "function" ? addDesc.value : undefined;
-  if (typeof add !== "function" || addDesc.configurable === false) return;
-  const pageHref = typeof location !== "undefined" && typeof location.href === "string" ? location.href : "";
-  const pageOrigin = typeof location !== "undefined" && typeof location.origin === "string" ? location.origin : "";
-  const MAX_WORKLET_BYTES = 2 * 1024 * 1024;
-  const MAX_WORKLET_MODULES = 256;
-  const MAX_CONCURRENT_WORKLET_LOADS = 16;
-  let loadedWorklets = 0;
-  let activeWorkletLoads = 0;
-  const guardedAddModule = async function (url, options) {
-    const urlStr = _String(url);
-    if (!_URL || !_fetch || !_Blob || !_createObjectURL || !_revokeObjectURL) {
-      throw new Error("Worklet loading is unavailable in the render host.");
-    }
-    let parsed;
-    try {
-      parsed = pageHref ? new _URL(urlStr, pageHref) : new _URL(urlStr);
-    } catch {
-      throw new Error("Invalid worklet module URL in the render host.");
-    }
-    const p = _URLProtocolGet ? _String(_reflectApply(_URLProtocolGet, parsed, [])) : parsed.protocol;
-    const uname = _URLUsernameGet ? _String(_reflectApply(_URLUsernameGet, parsed, [])) : parsed.username;
-    const upass = _URLPasswordGet ? _String(_reflectApply(_URLPasswordGet, parsed, [])) : parsed.password;
-    const uorig = _URLOriginGet ? _String(_reflectApply(_URLOriginGet, parsed, [])) : parsed.origin;
-    const uhref = _URLHrefGet ? _String(_reflectApply(_URLHrefGet, parsed, [])) : parsed.href;
-    const allowedScheme =
-      p === "blob:" ||
-      p === "data:" ||
-      ((p === "http:" || p === "https:") && !uname && !upass && pageOrigin && pageOrigin !== "null" && uorig === pageOrigin);
-    if (!allowedScheme) throw new Error("Worklet module origin/scheme is blocked in the render host.");
-    if (loadedWorklets >= MAX_WORKLET_MODULES) throw new Error("Worklet module limit exceeded in the render host.");
-    if (activeWorkletLoads >= MAX_CONCURRENT_WORKLET_LOADS) throw new Error("Too many concurrent worklet loads in the render host.");
-    loadedWorklets++;
-    activeWorkletLoads++;
-    let preludeUrl = null;
-    let patched = null;
-    try {
-      const res = await _fetch(uhref, _workletFetchOpts);
-      const ok = _ResponseOkGet ? Boolean(_reflectApply(_ResponseOkGet, res, [])) : res.ok;
-      const status = _ResponseStatusGet ? _Number(_reflectApply(_ResponseStatusGet, res, [])) : res.status;
-      if (!ok) throw new Error("HTTP " + status);
-      const hdrs = _ResponseHeadersGet ? _reflectApply(_ResponseHeadersGet, res, []) : res.headers;
-      const clRaw = hdrs && _HeadersGet ? _reflectApply(_HeadersGet, hdrs, ["content-length"]) : null;
-      const declaredLen = clRaw != null ? _Number(clRaw) : NaN;
-      if (_isFinite(declaredLen) && declaredLen > MAX_WORKLET_BYTES) throw new Error("Worklet module exceeds maximum size.");
-      const body = _ResponseBodyGet ? _reflectApply(_ResponseBodyGet, res, []) : res.body;
-      const chunks = _objectCreate(null);
-      let chunkCount = 0;
-      let totalBytes = 0;
-      if (body && _ReadableStreamGetReader && _ReaderRead) {
-        const reader = _reflectApply(_ReadableStreamGetReader, body, []);
-        try {
-          for (;;) {
-            const step = await _reflectApply(_ReaderRead, reader, []);
-            if (step.done) break;
-            const val = step.value;
-            const len = val && _u8ByteLengthGet ? _Number(_reflectApply(_u8ByteLengthGet, val, [])) : (val ? val.byteLength : 0);
-            totalBytes += len;
-            if (totalBytes > MAX_WORKLET_BYTES) {
-              try { if (_ReaderCancel) await _reflectApply(_ReaderCancel, reader, []); } catch {}
-              throw new Error("Worklet module exceeds maximum size.");
-            }
-            if (val) chunks[chunkCount++] = val;
-          }
-        } finally {
-          try { if (_ReaderReleaseLock) _reflectApply(_ReaderReleaseLock, reader, []); } catch {}
-        }
-      } else if (_ResponseArrayBuffer) {
-        const ab = await _reflectApply(_ResponseArrayBuffer, res, []);
-        const len = _abByteLengthGet ? _Number(_reflectApply(_abByteLengthGet, ab, [])) : ab.byteLength;
-        if (len > MAX_WORKLET_BYTES) throw new Error("Worklet module exceeds maximum size.");
-        chunks[chunkCount++] = ab;
-      }
-      const prelude = ${JSON.stringify(`${PRNG(seed)}\n${WORKLET_LOCKDOWN_PRELUDE}`)};
-      const preludeParts = _objectCreate(null);
-      preludeParts[0] = prelude;
-      preludeUrl = _createObjectURL(new _Blob(safeBlobSeq(preludeParts, 1), _jsBlobOpts));
-      const parts = _objectCreate(null);
-      parts[0] = "import " + _JSONStringify(preludeUrl) + ";\\n";
-      for (let i = 0; i < chunkCount; i++) parts[i + 1] = chunks[i];
-      patched = _createObjectURL(new _Blob(safeBlobSeq(parts, chunkCount + 1), _jsBlobOpts));
-      return await (options === undefined ? _reflectApply(add, this, [patched]) : _reflectApply(add, this, [patched, options]));
-    } finally {
-      activeWorkletLoads--;
-      if (patched) _revokeObjectURL(patched);
-      if (preludeUrl) _revokeObjectURL(preludeUrl);
-    }
-  };
-  const lockAdd = (target) => {
-    if (!target) return;
-    const d = _getOwnProp(target, "addModule");
-    if (d && d.configurable === false) return;
-    _defineProperty(target, "addModule", { configurable: false, writable: false, enumerable: d && d.enumerable !== undefined ? d.enumerable : true, value: guardedAddModule });
-  };
-  lockAdd(workletProto);
-  lockAdd(audioWorkletProto);
-  _defineProperty(primaryWorkletProto, "__omnisynthPatched", { value: true, writable: false, configurable: false, enumerable: false });
+  (${installWorkletAddModuleGuard.toString()})(${createWorkletSpecifierExtractor.toString()}, {
+    label: "the render host",
+    prelude: ${JSON.stringify(`${PRNG(seed)}\n${WORKLET_LOCKDOWN_PRELUDE}`)},
+  });
 })();`;
 }
 

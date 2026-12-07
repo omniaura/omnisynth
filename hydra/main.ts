@@ -14,17 +14,21 @@ import Hydra from "hydra-synth";
 const CHANNEL = "omnisynth-hydra";
 // Capture primordials and disable WebRTC before untrusted Hydra sketches execute in this frame.
 const _ObjectHasOwn = Object.hasOwn;
+const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _Number = Number;
 const _String = String;
+const _RangeError = RangeError;
 const _isSafeInteger = Number.isSafeInteger;
 const _isFinite = Number.isFinite;
 const _isArray = Array.isArray;
+const _ArrayBufferIsView = ArrayBuffer.isView;
 const _MathMax = Math.max;
 const _MathMin = Math.min;
 const _MathFloor = Math.floor;
+const _MathAbs = Math.abs;
 const _Function = Function;
 const _Proxy = Proxy;
 const _ReflectApply = Reflect.apply;
@@ -32,6 +36,7 @@ const _ReflectConstruct = Reflect.construct;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringLastIndexOf = String.prototype.lastIndexOf;
 const _StringSlice = String.prototype.slice;
+const _RegExpExec = RegExp.prototype.exec;
 const _SetHas = Set.prototype.has;
 const MAX_HYDRA_DIM = 4096;
 const capDim = (v: unknown, fallback: number) => {
@@ -60,13 +65,24 @@ for (const blockedKey of [
   }
 }
 
-// Cap all native canvas bitmap sizing paths (direct setters, OffscreenCanvas, DOM attribute APIs,
-// raw HTML injection, and child-frame creation) at the prototype level before Hydra or any sketch runs.
+// Cap all native canvas/bitmap sizing paths (direct setters, OffscreenCanvas, ImageData, createImageBitmap,
+// DOM attribute APIs, raw HTML injection, and child-frame creation) before Hydra or any sketch runs.
 (() => {
   const BLOCKED_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe"]);
+  const NON_NEG_INT_RE = /^[ \t\n\f\r]*\+?([0-9]+)/;
   const isCanvasDimAttr = (name: string): boolean => {
     const lower = _ReflectApply(_StringToLowerCase, name, []);
     return lower === "width" || lower === "height";
+  };
+  const clampCanvasAttrValue = (name: string, value: unknown): string => {
+    const raw = value == null ? "" : _String(value);
+    const match = _ReflectApply(_RegExpExec, NON_NEG_INT_RE, [raw]);
+    if (!match) {
+      const lower = _ReflectApply(_StringToLowerCase, name, []);
+      return lower === "height" ? "150" : "300";
+    }
+    const parsed = _Number(match[1]);
+    return _String(_isFinite(parsed) ? _MathMin(MAX_HYDRA_DIM, parsed) : MAX_HYDRA_DIM);
   };
   const isBlockedTag = (name: string): boolean => {
     const lower = _ReflectApply(_StringToLowerCase, name, []);
@@ -95,13 +111,14 @@ for (const blockedKey of [
   };
   const CanvasCtor = typeof HTMLCanvasElement !== "undefined" ? HTMLCanvasElement : undefined;
   const AttrCtor = typeof Attr !== "undefined" ? Attr : undefined;
+  const origNodeTypeGet = typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "nodeType")?.get : undefined;
+  const origElementLocalNameGet = typeof Element !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Element.prototype, "localName")?.get : undefined;
   const origCanvasWidthGet = CanvasCtor ? capDimensionAccessor(CanvasCtor.prototype, "width") : undefined;
-  if (CanvasCtor) {
-    capDimensionAccessor(CanvasCtor.prototype, "height");
-  }
+  const origCanvasHeightGet = CanvasCtor ? capDimensionAccessor(CanvasCtor.prototype, "height") : undefined;
   const isNativeCanvas = (value: unknown): boolean => {
     if (!origCanvasWidthGet || !value || typeof value !== "object") return false;
     try {
+      if (origElementLocalNameGet && _ReflectApply(origElementLocalNameGet, value, []) !== "canvas") return false;
       _ReflectApply(origCanvasWidthGet, value, []);
       return true;
     } catch {
@@ -109,9 +126,9 @@ for (const blockedKey of [
     }
   };
   const NativeOffscreenCanvas = typeof OffscreenCanvas !== "undefined" ? OffscreenCanvas : undefined;
+  const origOffscreenWidthGet = NativeOffscreenCanvas ? capDimensionAccessor(NativeOffscreenCanvas.prototype, "width") : undefined;
+  const origOffscreenHeightGet = NativeOffscreenCanvas ? capDimensionAccessor(NativeOffscreenCanvas.prototype, "height") : undefined;
   if (NativeOffscreenCanvas) {
-    capDimensionAccessor(NativeOffscreenCanvas.prototype, "width");
-    capDimensionAccessor(NativeOffscreenCanvas.prototype, "height");
     const CappedOffscreenCanvas: typeof OffscreenCanvas = new _Proxy(NativeOffscreenCanvas, {
       construct(target, argArray, newTarget): OffscreenCanvas {
         const w = capDimValue(argArray[0], 1);
@@ -131,6 +148,206 @@ for (const blockedKey of [
       configurable: false,
       enumerable: false,
     });
+  }
+  const typedArrayProto = _ObjectGetPrototypeOf(Uint8ClampedArray.prototype) as object | null;
+  const origTypedArrayLenGet = typedArrayProto ? _ObjectGetOwnPropertyDescriptor(typedArrayProto, "length")?.get : undefined;
+  const NativeImageData = typeof ImageData !== "undefined" ? ImageData : undefined;
+  const origImageDataWidthGet = NativeImageData ? _ObjectGetOwnPropertyDescriptor(NativeImageData.prototype, "width")?.get : undefined;
+  const origImageDataHeightGet = NativeImageData ? _ObjectGetOwnPropertyDescriptor(NativeImageData.prototype, "height")?.get : undefined;
+  if (NativeImageData) {
+    const CappedImageData: typeof ImageData = new _Proxy(NativeImageData, {
+      construct(target, argArray, newTarget): ImageData {
+        const nt = newTarget === CappedImageData ? target : newTarget;
+        if (argArray.length < 2) {
+          return _ReflectConstruct(target, argArray, nt) as ImageData;
+        }
+        if (_ArrayBufferIsView(argArray[0])) {
+          const data = argArray[0];
+          const rawSw = _Number(argArray[1]);
+          const sw = _isFinite(rawSw) ? _MathFloor(rawSw) : rawSw;
+          if (sw > MAX_HYDRA_DIM) {
+            throw new _RangeError(`ImageData width must not exceed ${MAX_HYDRA_DIM}.`);
+          }
+          const hasSh = argArray.length >= 3 && argArray[2] !== undefined;
+          if (hasSh) {
+            const rawSh = _Number(argArray[2]);
+            const sh = _isFinite(rawSh) ? _MathFloor(rawSh) : rawSh;
+            if (sh > MAX_HYDRA_DIM) {
+              throw new _RangeError(`ImageData height must not exceed ${MAX_HYDRA_DIM}.`);
+            }
+            const fwd = argArray.length >= 4 ? [data, sw, sh, argArray[3]] : [data, sw, sh];
+            return _ReflectConstruct(target, fwd, nt) as ImageData;
+          }
+          if (_isFinite(sw) && sw >= 1 && origTypedArrayLenGet) {
+            let len = 0;
+            try {
+              len = _Number(_ReflectApply(origTypedArrayLenGet, data, []));
+            } catch {
+              len = 0;
+            }
+            if (len / (4 * sw) > MAX_HYDRA_DIM) {
+              throw new _RangeError(`ImageData height must not exceed ${MAX_HYDRA_DIM}.`);
+            }
+          }
+          const fwd = argArray.length >= 4 ? [data, sw, undefined, argArray[3]] : [data, sw];
+          return _ReflectConstruct(target, fwd, nt) as ImageData;
+        }
+        const sw = capDimValue(argArray[0], 1);
+        const sh = capDimValue(argArray[1], 1);
+        const fwd = argArray.length >= 3 ? [sw, sh, argArray[2]] : [sw, sh];
+        return _ReflectConstruct(target, fwd, nt) as ImageData;
+      },
+    });
+    _ObjectDefineProperty(NativeImageData.prototype, "constructor", {
+      value: CappedImageData,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+    _ObjectDefineProperty(globalThis, "ImageData", {
+      value: CappedImageData,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+  }
+  const capContextCreateImageData = (proto: object | undefined) => {
+    if (!proto) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, "createImageData");
+    if (!desc || typeof desc.value !== "function") return;
+    const orig = desc.value as (...args: unknown[]) => ImageData;
+    _ObjectDefineProperty(proto, "createImageData", {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable ?? true,
+      value(this: unknown, ...args: unknown[]) {
+        if (args.length >= 2) {
+          const sw = capDim(_MathAbs(_Number(args[0])), 1);
+          const sh = capDim(_MathAbs(_Number(args[1])), 1);
+          const fwd = args.length >= 3 ? [sw, sh, args[2]] : [sw, sh];
+          return _ReflectApply(orig, this, fwd);
+        }
+        return _ReflectApply(orig, this, args);
+      },
+    });
+  };
+  if (typeof CanvasRenderingContext2D !== "undefined") {
+    capContextCreateImageData(CanvasRenderingContext2D.prototype);
+  }
+  if (typeof OffscreenCanvasRenderingContext2D !== "undefined") {
+    capContextCreateImageData(OffscreenCanvasRenderingContext2D.prototype);
+  }
+  const origCreateImageBitmap = typeof createImageBitmap === "function" ? createImageBitmap : undefined;
+  if (origCreateImageBitmap) {
+    const origImageBitmapWidthGet =
+      typeof ImageBitmap !== "undefined" ? _ObjectGetOwnPropertyDescriptor(ImageBitmap.prototype, "width")?.get : undefined;
+    const origImageBitmapHeightGet =
+      typeof ImageBitmap !== "undefined" ? _ObjectGetOwnPropertyDescriptor(ImageBitmap.prototype, "height")?.get : undefined;
+    const origImgNatWidthGet =
+      typeof HTMLImageElement !== "undefined" ? _ObjectGetOwnPropertyDescriptor(HTMLImageElement.prototype, "naturalWidth")?.get : undefined;
+    const origImgNatHeightGet =
+      typeof HTMLImageElement !== "undefined" ? _ObjectGetOwnPropertyDescriptor(HTMLImageElement.prototype, "naturalHeight")?.get : undefined;
+    const origVideoWidthGet =
+      typeof HTMLVideoElement !== "undefined" ? _ObjectGetOwnPropertyDescriptor(HTMLVideoElement.prototype, "videoWidth")?.get : undefined;
+    const origVideoHeightGet =
+      typeof HTMLVideoElement !== "undefined" ? _ObjectGetOwnPropertyDescriptor(HTMLVideoElement.prototype, "videoHeight")?.get : undefined;
+    const readDimPair = (
+      source: unknown,
+      getW: (() => unknown) | undefined,
+      getH: (() => unknown) | undefined,
+    ): [number, number] | null => {
+      if (!getW || !getH || !source || typeof source !== "object") return null;
+      try {
+        const w = _Number(_ReflectApply(getW, source, []));
+        const h = _Number(_ReflectApply(getH, source, []));
+        return _isFinite(w) && _isFinite(h) && w > 0 && h > 0 ? [w, h] : null;
+      } catch {
+        return null;
+      }
+    };
+    const readBitmapSourceDims = (source: unknown): [number, number] | null =>
+      readDimPair(source, origCanvasWidthGet, origCanvasHeightGet) ??
+      readDimPair(source, origOffscreenWidthGet, origOffscreenHeightGet) ??
+      readDimPair(source, origImageDataWidthGet, origImageDataHeightGet) ??
+      readDimPair(source, origImageBitmapWidthGet, origImageBitmapHeightGet) ??
+      readDimPair(source, origImgNatWidthGet, origImgNatHeightGet) ??
+      readDimPair(source, origVideoWidthGet, origVideoHeightGet);
+    const sanitizeBitmapOptions = (rawOpts: unknown, srcDims: [number, number] | null): ImageBitmapOptions | undefined => {
+      if (rawOpts == null || typeof rawOpts !== "object") return rawOpts as undefined;
+      const opts = rawOpts as Record<string, unknown>;
+      const clean = _ObjectCreate(null) as Record<string, unknown>;
+      for (const key of ["imageOrientation", "premultiplyAlpha", "colorSpaceConversion", "resizeQuality"] as const) {
+        const val = opts[key];
+        if (val !== undefined) clean[key] = val;
+      }
+      const rawW = opts.resizeWidth;
+      const rawH = opts.resizeHeight;
+      const hasW = rawW !== undefined;
+      const hasH = rawH !== undefined;
+      let resizeW = hasW ? capDimValue(rawW, 1) : undefined;
+      let resizeH = hasH ? capDimValue(rawH, 1) : undefined;
+      if (srcDims && hasW !== hasH) {
+        const [srcW, srcH] = srcDims;
+        if (resizeW !== undefined) {
+          const estH = (resizeW * srcH) / srcW;
+          if (estH > MAX_HYDRA_DIM) {
+            resizeH = MAX_HYDRA_DIM;
+            resizeW = capDim((MAX_HYDRA_DIM * srcW) / srcH, 1);
+          }
+        } else if (resizeH !== undefined) {
+          const estW = (resizeH * srcW) / srcH;
+          if (estW > MAX_HYDRA_DIM) {
+            resizeW = MAX_HYDRA_DIM;
+            resizeH = capDim((MAX_HYDRA_DIM * srcH) / srcW, 1);
+          }
+        }
+      }
+      if (resizeW !== undefined) clean.resizeWidth = resizeW;
+      if (resizeH !== undefined) clean.resizeHeight = resizeH;
+      return clean as ImageBitmapOptions;
+    };
+    const clampSignedSpan = (raw: unknown): number => {
+      const n = _Number(raw);
+      if (_isFinite(n) && _MathAbs(n) > MAX_HYDRA_DIM) {
+        return n < 0 ? -MAX_HYDRA_DIM : MAX_HYDRA_DIM;
+      }
+      return n;
+    };
+    const cappedCreateImageBitmap = function (this: unknown, ...args: unknown[]) {
+      if (args.length >= 5) {
+        const image = args[0];
+        const sx = _Number(args[1]);
+        const sy = _Number(args[2]);
+        const sw = clampSignedSpan(args[3]);
+        const sh = clampSignedSpan(args[4]);
+        const cropDims: [number, number] | null =
+          _isFinite(sw) && _isFinite(sh) && sw !== 0 && sh !== 0 ? [_MathAbs(sw), _MathAbs(sh)] : null;
+        if (args.length >= 6 && args[5] !== undefined) {
+          return _ReflectApply(origCreateImageBitmap, this, [image, sx, sy, sw, sh, sanitizeBitmapOptions(args[5], cropDims)]);
+        }
+        return _ReflectApply(origCreateImageBitmap, this, [image, sx, sy, sw, sh]);
+      }
+      if (args.length === 2 && args[1] !== undefined) {
+        const image = args[0];
+        const srcDims = readBitmapSourceDims(image);
+        return _ReflectApply(origCreateImageBitmap, this, [image, sanitizeBitmapOptions(args[1], srcDims)]);
+      }
+      return _ReflectApply(origCreateImageBitmap, this, args);
+    };
+    _ObjectDefineProperty(globalThis, "createImageBitmap", {
+      value: cappedCreateImageBitmap,
+      writable: false,
+      configurable: false,
+      enumerable: true,
+    });
+    if (typeof Window !== "undefined" && _ObjectGetOwnPropertyDescriptor(Window.prototype, "createImageBitmap")) {
+      _ObjectDefineProperty(Window.prototype, "createImageBitmap", {
+        value: cappedCreateImageBitmap,
+        writable: false,
+        configurable: false,
+        enumerable: true,
+      });
+    }
   }
   const origAttrValueDesc = AttrCtor ? _ObjectGetOwnPropertyDescriptor(AttrCtor.prototype, "value") : undefined;
   const origAttrOwnerGet = AttrCtor ? _ObjectGetOwnPropertyDescriptor(AttrCtor.prototype, "ownerElement")?.get : undefined;
@@ -152,7 +369,7 @@ for (const blockedKey of [
     const meta = readNativeAttrMeta(attr);
     if (meta && !meta.ns && isCanvasDimAttr(meta.localName)) {
       const cur = _ReflectApply(origAttrValueDesc.get, attr, []);
-      _ReflectApply(origAttrValueDesc.set, attr, [_String(capDimValue(cur, 1))]);
+      _ReflectApply(origAttrValueDesc.set, attr, [clampCanvasAttrValue(meta.localName, cur)]);
     }
   };
   const disableHtmlSetter = (proto: object | undefined, prop: string) => {
@@ -194,7 +411,7 @@ for (const blockedKey of [
       value(this: Element, name: string, value: string) {
         const nameStr = _String(name);
         if (isNativeCanvas(this) && isCanvasDimAttr(nameStr)) {
-          return _ReflectApply(origSetAttr, this, [nameStr, _String(capDimValue(value, 1))]);
+          return _ReflectApply(origSetAttr, this, [nameStr, clampCanvasAttrValue(nameStr, value)]);
         }
         return _ReflectApply(origSetAttr, this, [nameStr, value]);
       },
@@ -208,7 +425,7 @@ for (const blockedKey of [
         const nsStr = ns == null ? null : _String(ns);
         const nameStr = _String(name);
         if (isNativeCanvas(this) && !nsStr && isCanvasDimAttr(nameStr)) {
-          return _ReflectApply(origSetAttrNS, this, [nsStr, nameStr, _String(capDimValue(value, 1))]);
+          return _ReflectApply(origSetAttrNS, this, [nsStr, nameStr, clampCanvasAttrValue(nameStr, value)]);
         }
         return _ReflectApply(origSetAttrNS, this, [nsStr, nameStr, value]);
       },
@@ -245,14 +462,14 @@ for (const blockedKey of [
         set(this: Attr, value: string) {
           const meta = readNativeAttrMeta(this);
           if (meta && isNativeCanvas(meta.owner) && !meta.ns && isCanvasDimAttr(meta.localName)) {
-            _ReflectApply(origSet, this, [_String(capDimValue(value, 1))]);
+            _ReflectApply(origSet, this, [clampCanvasAttrValue(meta.localName, value)]);
             return;
           }
           _ReflectApply(origSet, this, [value]);
         },
       });
     }
-    if (typeof Node !== "undefined" && AttrCtor) {
+    if (typeof Node !== "undefined" && AttrCtor && origNodeTypeGet) {
       for (const prop of ["nodeValue", "textContent"] as const) {
         const desc = _ObjectGetOwnPropertyDescriptor(Node.prototype, prop);
         if (desc?.get && desc.set) {
@@ -265,10 +482,18 @@ for (const blockedKey of [
               return _ReflectApply(origGet, this, []);
             },
             set(this: Node, value: string | null) {
-              const meta = readNativeAttrMeta(this);
-              if (meta && isNativeCanvas(meta.owner) && !meta.ns && isCanvasDimAttr(meta.localName)) {
-                _ReflectApply(origSet, this, [_String(capDimValue(value, 1))]);
-                return;
+              let nodeType: unknown;
+              try {
+                nodeType = _ReflectApply(origNodeTypeGet, this, []);
+              } catch {
+                nodeType = -1;
+              }
+              if (nodeType === 2) {
+                const meta = readNativeAttrMeta(this);
+                if (meta && isNativeCanvas(meta.owner) && !meta.ns && isCanvasDimAttr(meta.localName)) {
+                  _ReflectApply(origSet, this, [clampCanvasAttrValue(meta.localName, value)]);
+                  return;
+                }
               }
               _ReflectApply(origSet, this, [value]);
             },

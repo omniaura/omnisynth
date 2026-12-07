@@ -92,6 +92,10 @@ test("hydra scope uses own-property checks, binds primordials, disables WebRTC, 
   assert.match(src, /wrapMethodCapped\(hydraRec,\s*"setResolution"\)/);
   assert.match(src, /capDimensionAccessor\(CanvasCtor\.prototype,\s*"width"\)/);
   assert.match(src, /_ObjectDefineProperty\(elemProto,\s*"setAttribute"/);
+  assert.match(src, /CappedImageData/);
+  assert.match(src, /cappedCreateImageBitmap/);
+  assert.match(src, /clampCanvasAttrValue/);
+  assert.match(src, /origNodeTypeGet/);
 });
 
 test("strudel iframe enforces pre-allocation TimeSpan/CPS/reverb bounds, defers autostart, disables WebRTC, binds primordials, and avoids wildcard postMessage on dev origins", () => {

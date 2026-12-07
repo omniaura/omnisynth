@@ -341,6 +341,27 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         const named = c.attributes.getNamedItem("height");
         if (named) named.value = "65535";
         if (c.height > 4096) throw new Error("NAMED_ATTR_UNCAPPED:" + c.height);
+        // Invalid canvas dimension attributes must preserve HTML defaults (300 x 150) across all attribute routes.
+        const probe = document.createElement("canvas");
+        probe.setAttribute("width", "abc");
+        probe.setAttribute("height", "abc");
+        if (probe.width !== 300 || probe.height !== 150) throw new Error("INVALID_ATTR_DEFAULT:" + probe.width + "x" + probe.height);
+        probe.setAttributeNS(null, "width", "-5");
+        probe.setAttributeNS(null, "height", "");
+        if (probe.width !== 300 || probe.height !== 150) throw new Error("INVALID_ATTR_NS_DEFAULT:" + probe.width + "x" + probe.height);
+        const wAttr = probe.attributes.getNamedItem("width");
+        const hAttr = probe.attributes.getNamedItem("height");
+        if (wAttr) wAttr.value = "invalid";
+        if (hAttr) hAttr.nodeValue = "invalid";
+        if (probe.width !== 300 || probe.height !== 150) throw new Error("INVALID_NODEVALUE_DEFAULT:" + probe.width + "x" + probe.height);
+        if (hAttr) hAttr.textContent = "65535px";
+        if (probe.height !== 4096) throw new Error("TEXTCONTENT_CAP:" + probe.height);
+        // Non-Attr Node setters must continue to work cleanly without throwing.
+        const textNode = document.createTextNode("a");
+        textNode.nodeValue = "b";
+        const div = document.createElement("div");
+        div.textContent = "hello";
+        if (textNode.nodeValue !== "b" || div.textContent !== "hello") throw new Error("NON_ATTR_NODE_BROKEN");
         const protoSet = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, "width")?.set;
         protoSet?.call(c, 65535);
         if (c.width > 4096) throw new Error("PROTO_SETTER_UNCAPPED:" + c.width);
@@ -350,6 +371,23 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
           if (oc.width > 4096 || oc.height > 4096) throw new Error("OFFSCREEN_UNCAPPED:" + oc.width + "x" + oc.height);
           const oc2 = new oc.constructor(65535, 65535);
           if (oc2.width > 4096 || oc2.height > 4096) throw new Error("OFFSCREEN_CTOR_UNCAPPED:" + oc2.width + "x" + oc2.height);
+        }
+        if (typeof ImageData !== "undefined") {
+          const id1 = new ImageData(65535, 4096);
+          if (id1.width > 4096 || id1.height > 4096) throw new Error("IMAGEDATA_UNCAPPED:" + id1.width + "x" + id1.height);
+          const id2 = new id1.constructor(65535, 4096);
+          if (id2.width > 4096 || id2.height > 4096) throw new Error("IMAGEDATA_CTOR_UNCAPPED:" + id2.width + "x" + id2.height);
+          let overWidthBlocked = false;
+          try { new ImageData(new Uint8ClampedArray(4 * 4097), 4097, 1); } catch { overWidthBlocked = true; }
+          if (!overWidthBlocked) throw new Error("IMAGEDATA_ARRAY_W_NOT_BLOCKED");
+          let overHeightBlocked = false;
+          try { new ImageData(new Uint8ClampedArray(4 * 4097), 1); } catch { overHeightBlocked = true; }
+          if (!overHeightBlocked) throw new Error("IMAGEDATA_ARRAY_H_NOT_BLOCKED");
+          const ctx2d = probe.getContext("2d");
+          if (ctx2d) {
+            const id3 = ctx2d.createImageData(65535, 4096);
+            if (id3.width > 4096 || id3.height > 4096) throw new Error("CTX_IMAGEDATA_UNCAPPED:" + id3.width + "x" + id3.height);
+          }
         }
         Object.getPrototypeOf(o0).resize.call(o0, 65535, 65535);
         if (o0.fbos?.[0] && o0.fbos[0].width > 4096) throw new Error("FBO_UNCAPPED:" + o0.fbos[0].width);
@@ -374,6 +412,40 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       `,
       );
     });
+    const hydraFrame = page.frames().find((f) => f !== page.mainFrame());
+    assert.ok(hydraFrame, "hydra iframe present");
+    const bitmapCheck = await hydraFrame!.evaluate(async () => {
+      const src = document.createElement("canvas");
+      src.width = 16;
+      src.height = 16;
+      const bm1 = await createImageBitmap(src, { resizeWidth: 65535, resizeHeight: 65535 });
+      const r1 = { w: bm1.width, h: bm1.height };
+      bm1.close();
+      const bm2 = await createImageBitmap(src, 0, 0, 65535, 65535);
+      const r2 = { w: bm2.width, h: bm2.height };
+      bm2.close();
+      const tall = document.createElement("canvas");
+      tall.width = 1;
+      tall.height = 4096;
+      const bm3 = await createImageBitmap(tall, { resizeWidth: 4096 });
+      const r3 = { w: bm3.width, h: bm3.height };
+      bm3.close();
+      const protoObj = Object.prototype as Record<string, unknown>;
+      protoObj.resizeWidth = 65535;
+      let r4 = { w: 0, h: 0 };
+      try {
+        const bm4 = await createImageBitmap(src, {});
+        r4 = { w: bm4.width, h: bm4.height };
+        bm4.close();
+      } finally {
+        delete protoObj.resizeWidth;
+      }
+      return { r1, r2, r3, r4 };
+    });
+    assert.ok(bitmapCheck.r1.w <= 4096 && bitmapCheck.r1.h <= 4096, `createImageBitmap resize uncapped: ${JSON.stringify(bitmapCheck.r1)}`);
+    assert.ok(bitmapCheck.r2.w <= 4096 && bitmapCheck.r2.h <= 4096, `createImageBitmap crop uncapped: ${JSON.stringify(bitmapCheck.r2)}`);
+    assert.ok(bitmapCheck.r3.w <= 4096 && bitmapCheck.r3.h <= 4096, `createImageBitmap aspect uncapped: ${JSON.stringify(bitmapCheck.r3)}`);
+    assert.ok(bitmapCheck.r4.w <= 4096 && bitmapCheck.r4.h <= 4096, `createImageBitmap proto-polluted uncapped: ${JSON.stringify(bitmapCheck.r4)}`);
     assert.deepEqual(pageErrors, []);
     assert.equal(result.ok, true, result.error ?? "");
   } finally {

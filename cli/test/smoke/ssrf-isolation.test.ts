@@ -1085,7 +1085,7 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         bigModuleBlocked,
         postFailuresValidLoaded,
       };
-    }, { evilPort: evilDepPort, samePort: port });
+    }, { evilPort: evilDepPort, samePort: port }).catch((error) => { evilDepSrv.close(); throw error; });
     evilDepSrv.close();
     assert.deepEqual(strudelWorkletCheck.probeMsg, {
       hoistedWasm: "undefined",

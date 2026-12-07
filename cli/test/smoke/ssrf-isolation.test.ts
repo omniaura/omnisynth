@@ -153,6 +153,8 @@ test("WebRTC UDP STUN and TCP TURN (including child iframe recovery) are blocked
         document.body.append(iframe);
         const mainRTC = typeof globalThis.RTCPeerConnection;
         const iframeRTC = typeof (iframe.contentWindow as (Window & { RTCPeerConnection?: unknown }) | null)?.RTCPeerConnection;
+        const mainWorker = typeof globalThis.Worker;
+        const mainSharedWorker = typeof globalThis.SharedWorker;
         const RTC = (globalThis as { RTCPeerConnection?: typeof RTCPeerConnection }).RTCPeerConnection
           ?? (iframe.contentWindow as (Window & { RTCPeerConnection?: typeof RTCPeerConnection }) | null)?.RTCPeerConnection;
         if (RTC) {
@@ -167,12 +169,14 @@ test("WebRTC UDP STUN and TCP TURN (including child iframe recovery) are blocked
           await new Promise((r) => setTimeout(r, 400));
           pc.close();
         }
-        return { mainRTC, iframeRTC };
+        return { mainRTC, iframeRTC, mainWorker, mainSharedWorker };
       },
       { uPort: udpPort, tPort: tcpPort },
     );
     assert.equal(res.mainRTC, "undefined", "RTCPeerConnection must be disabled in the render page");
     assert.equal(res.iframeRTC, "undefined", "RTCPeerConnection must remain disabled in child about:blank iframes");
+    assert.equal(res.mainWorker, "undefined", "Worker must be disabled in the render page to prevent worker WebRTC bypasses");
+    assert.equal(res.mainSharedWorker, "undefined", "SharedWorker must be disabled in the render page");
     assert.equal(udpPackets, 0, "no WebRTC UDP STUN packets may escape the render host");
     assert.equal(tcpHits, 0, "no WebRTC TCP TURN connections may escape the render host");
   } finally {
@@ -227,6 +231,22 @@ test("Math/chord global clobbering cannot bypass cycle/frame caps and extreme ro
     const elapsedMs = performance.now() - t0;
     assert.equal(reverbRes.ok, true, reverbRes.error ?? "");
     assert.ok(elapsedMs < 3500, `clamped roomsize(500) took too long (${Math.round(elapsedMs)} ms)`);
+
+    // Stored reverb metadata must remain clamped so a later bare generate() cannot allocate an oversized IR.
+    const metaCheck = await host.page.evaluate(() => {
+      const ac = new OfflineAudioContext(2, 128, 44100) as OfflineAudioContext & {
+        createReverb?: (d?: number, f?: number) => ConvolverNode & { duration?: number; fade?: number; generate?: (...g: unknown[]) => void };
+      };
+      const node = ac.createReverb?.(1e6, 1e6);
+      const afterCreate = { duration: node?.duration, fade: node?.fade };
+      node?.generate?.();
+      const afterBareGenerate = { duration: node?.duration, fade: node?.fade };
+      return { afterCreate, afterBareGenerate };
+    });
+    assert.equal(metaCheck.afterCreate.duration, 20);
+    assert.equal(metaCheck.afterCreate.fade, 10);
+    assert.ok((metaCheck.afterBareGenerate.duration ?? 999) <= 20);
+    assert.ok((metaCheck.afterBareGenerate.fade ?? 999) <= 10);
   } finally {
     await host.close();
   }

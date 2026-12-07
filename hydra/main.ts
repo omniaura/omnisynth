@@ -15,6 +15,7 @@ const CHANNEL = "omnisynth-hydra";
 // Capture primordials and disable WebRTC before untrusted Hydra sketches execute in this frame.
 const _ObjectHasOwn = Object.hasOwn;
 const _ObjectDefineProperty = Object.defineProperty;
+const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _isSafeInteger = Number.isSafeInteger;
 const _isFinite = Number.isFinite;
 const _isArray = Array.isArray;
@@ -22,11 +23,22 @@ const _MathMax = Math.max;
 const _MathMin = Math.min;
 const _MathFloor = Math.floor;
 const _Function = Function;
-for (const rtcKey of ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCSessionDescription", "RTCIceCandidate", "RTCIceGatherer"]) {
+for (const blockedKey of [
+  "RTCPeerConnection",
+  "webkitRTCPeerConnection",
+  "RTCSessionDescription",
+  "RTCIceCandidate",
+  "RTCIceGatherer",
+  "Worker",
+  "SharedWorker",
+]) {
   try {
-    _ObjectDefineProperty(globalThis, rtcKey, { value: undefined, writable: false, configurable: false, enumerable: false });
+    _ObjectDefineProperty(globalThis, blockedKey, { value: undefined, writable: false, configurable: false, enumerable: false });
   } catch {
-    /* already non-configurable */
+    const desc = _ObjectGetOwnPropertyDescriptor(globalThis, blockedKey);
+    if (!desc || desc.configurable || desc.get || desc.value !== undefined) {
+      throw new Error(`Unable to disable ${blockedKey}; refusing to run untrusted Hydra code.`);
+    }
   }
 }
 // Only the app may drive this frame: its file:// window in production or the
@@ -82,25 +94,25 @@ const audio = {
 };
 
 const synth = hydra.synth as unknown as HydraSynth;
-// Cap setResolution so untrusted sketches cannot allocate giant WebGL framebuffers.
+// Cap setResolution and exposed output/source resize methods so untrusted sketches cannot allocate giant WebGL framebuffers.
 const MAX_HYDRA_DIM = 4096;
-  const capDim = (v: unknown, fallback: number) => {
-    const n = typeof v === "number" && _isFinite(v) ? v : fallback;
-    return _MathMax(1, _MathMin(MAX_HYDRA_DIM, _MathFloor(n)));
-  };
-  const capResize = (obj: { resize?: unknown }) => {
-    if (obj && typeof obj.resize === "function") {
-      const orig = (obj.resize as (w: number, h: number) => unknown).bind(obj);
-      obj.resize = (w: unknown, h: unknown) => orig(capDim(w, canvas.width), capDim(h, canvas.height));
-    }
-  };
-  if (typeof synth.setResolution === "function") {
-    const origSetResolution = synth.setResolution.bind(synth) as (w: number, h: number) => unknown;
-    synth.setResolution = (w: unknown, h: unknown) => origSetResolution(capDim(w, canvas.width), capDim(h, canvas.height));
+const capDim = (v: unknown, fallback: number) => {
+  const n = typeof v === "number" && _isFinite(v) ? v : fallback;
+  return _MathMax(1, _MathMin(MAX_HYDRA_DIM, _MathFloor(n)));
+};
+const capResize = (obj: { resize?: unknown }) => {
+  if (obj && typeof obj.resize === "function") {
+    const orig = (obj.resize as (w: number, h: number) => unknown).bind(obj);
+    obj.resize = (w: unknown, h: unknown) => orig(capDim(w, canvas.width), capDim(h, canvas.height));
   }
-  for (const targets of [synth.o, synth.s]) {
-    if (_isArray(targets)) targets.forEach((t) => capResize(t as { resize?: unknown }));
-  }
+};
+if (typeof synth.setResolution === "function") {
+  const origSetResolution = synth.setResolution.bind(synth) as (w: number, h: number) => unknown;
+  synth.setResolution = (w: unknown, h: unknown) => origSetResolution(capDim(w, canvas.width), capDim(h, canvas.height));
+}
+for (const targets of [synth.o, synth.s]) {
+  if (_isArray(targets)) targets.forEach((t) => capResize(t as { resize?: unknown }));
+}
 // Sketches run inside `with (scope)`: Hydra sources/outputs are bound to the
 // synth, while `time`, `bpm`, `a` and `level` resolve live on every frame so
 // `() => Math.sin(time)` keeps working after evaluation.

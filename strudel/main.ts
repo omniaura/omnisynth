@@ -21,11 +21,22 @@ const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _clearInterval = clearInterval;
 
-for (const rtcKey of ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCSessionDescription", "RTCIceCandidate", "RTCIceGatherer"]) {
+for (const blockedKey of [
+  "RTCPeerConnection",
+  "webkitRTCPeerConnection",
+  "RTCSessionDescription",
+  "RTCIceCandidate",
+  "RTCIceGatherer",
+  "Worker",
+  "SharedWorker",
+]) {
   try {
-    _ObjectDefineProperty(globalThis, rtcKey, { value: undefined, writable: false, configurable: false, enumerable: false });
+    _ObjectDefineProperty(globalThis, blockedKey, { value: undefined, writable: false, configurable: false, enumerable: false });
   } catch {
-    throw new Error(`Unable to disable ${rtcKey}; refusing to run untrusted Strudel code.`);
+    const desc = _ObjectGetOwnPropertyDescriptor(globalThis, blockedKey);
+    if (!desc || desc.configurable || desc.get || desc.value !== undefined) {
+      throw new Error(`Unable to disable ${blockedKey}; refusing to run untrusted Strudel code.`);
+    }
   }
 }
 
@@ -123,8 +134,6 @@ let activeBudgetError: PatternSafetyError | null = null;
         origGenerate.apply(convolver, g);
         if (gDur !== undefined) convolver.duration = g[0];
         if (gFade !== undefined) convolver.fade = g[1];
-      };
-    }
       };
     }
     return convolver;

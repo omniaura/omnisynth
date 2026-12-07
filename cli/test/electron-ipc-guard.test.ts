@@ -987,12 +987,13 @@ test("Pass 12: pre-stringify JSON byte estimator handles escapes/UTF-8 and windo
     JSON.stringify = origStringify;
   }
 
-  // 2. isAllowedDesktopWindowOpen denies window.open/shell.openExternal from untrusted subframes.
+  // 2. isAllowedDesktopWindowOpen denies window.open/shell.openExternal from untrusted subframes or missing referrers.
   const appIndexUrl = "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/index.html";
   const bridgeOrigin = "http://127.0.0.1:41234";
   const opts = { bridgeOrigin, appIndexUrl };
   assert.equal(isAllowedDesktopWindowOpen("https://heyditto.ai/docs", appIndexUrl, opts), true);
-  assert.equal(isAllowedDesktopWindowOpen("https://heyditto.ai/docs", "", opts), true);
+  assert.equal(isAllowedDesktopWindowOpen("https://heyditto.ai/docs", "", opts), false);
+  assert.equal(isAllowedDesktopWindowOpen("https://heyditto.ai/docs", undefined, opts), false);
   assert.equal(isAllowedDesktopWindowOpen("https://evil.example/phish", `${bridgeOrigin}/strudel/index.html`, opts), false);
   assert.equal(isAllowedDesktopWindowOpen("https://evil.example/phish", `${bridgeOrigin}/hydra/index.html`, opts), false);
   assert.equal(isAllowedDesktopWindowOpen("https://evil.example/phish", "https://attacker.example/page", opts), false);

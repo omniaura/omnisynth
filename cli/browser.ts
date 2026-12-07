@@ -18,6 +18,7 @@ import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Browser, BrowserServer, Page } from "playwright-core";
 import { createFetchMemoryBudget } from "../shared/net.ts";
+import { BLOCKED_NAVIGATOR_GETTERS, DEFAULT_BLOCKED_GLOBALS } from "../shared/frame-sandbox.ts";
 import {
   createWorkletModuleAnalyzer,
   installWorkletAddModuleGuard,
@@ -180,42 +181,9 @@ export function initScript(seed: number): string {
   const _lastIndexOf = String.prototype.lastIndexOf;
   const _slice = String.prototype.slice;
   const _setHas = Set.prototype.has;
-  // Disable WebRTC, Worker, WebAssembly, WebCodecs, persistent storage, and picker constructors before untrusted scripts execute
-  // so code cannot bypass --offline, CSP, OOM caps, or route()/protocol handlers via workers, codecs, storage, or child realms.
-  for (const key of [
-    "RTCPeerConnection",
-    "webkitRTCPeerConnection",
-    "RTCSessionDescription",
-    "RTCIceCandidate",
-    "RTCIceGatherer",
-    "Worker",
-    "SharedWorker",
-    "WebAssembly",
-    "DOMParser",
-    "XSLTProcessor",
-    "showOpenFilePicker",
-    "showSaveFilePicker",
-    "showDirectoryPicker",
-    "AudioData",
-    "VideoFrame",
-    "ImageDecoder",
-    "AudioDecoder",
-    "VideoDecoder",
-    "AudioEncoder",
-    "VideoEncoder",
-    "EncodedAudioChunk",
-    "EncodedVideoChunk",
-    "MediaRecorder",
-    "MediaSource",
-    "ManagedMediaSource",
-    "indexedDB",
-    "caches",
-    "localStorage",
-    "sessionStorage",
-    "BroadcastChannel",
-    "Notification",
-    "PaymentRequest",
-  ]) {
+  // Disable WebRTC, Worker, WebAssembly, WebCodecs, network transports, persistent storage, and picker constructors
+  // before untrusted scripts execute so code cannot bypass --offline, CSP, OOM caps, or route()/protocol handlers.
+  for (const key of ${JSON.stringify(DEFAULT_BLOCKED_GLOBALS)}) {
     try {
       _defineProperty(globalThis, key, { value: undefined, writable: false, configurable: false, enumerable: false });
     } catch {
@@ -226,7 +194,7 @@ export function initScript(seed: number): string {
     }
   }
   if (typeof Navigator !== "undefined") {
-    for (const prop of ["serviceWorker", "gpu", "storage", "locks", "clipboard", "mediaDevices", "bluetooth", "usb", "hid", "serial", "credentials"]) {
+    for (const prop of ${JSON.stringify(["serviceWorker", ...BLOCKED_NAVIGATOR_GETTERS])}) {
       const navDesc = _getOwnProp(Navigator.prototype, prop);
       if (navDesc && navDesc.configurable !== false) {
         _defineProperty(Navigator.prototype, prop, {
@@ -442,6 +410,12 @@ export function initScript(seed: number): string {
   }
   if (typeof Range !== "undefined") {
     lockDisabledMethod(Range.prototype, "createContextualFragment", "Range.createContextualFragment");
+  }
+  if (typeof HTMLCanvasElement !== "undefined") {
+    lockDisabledMethod(HTMLCanvasElement.prototype, "captureStream", "HTMLCanvasElement.captureStream");
+  }
+  if (typeof HTMLMediaElement !== "undefined") {
+    lockDisabledMethod(HTMLMediaElement.prototype, "captureStream", "HTMLMediaElement.captureStream");
   }
   const lockNullGetter = (proto, prop) => {
     if (!proto) return;

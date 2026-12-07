@@ -44,13 +44,25 @@ import {
   validateDittoExternalUrl,
 } from "../../electron/ipc-guard.ts";
 import {
+  CONVOLVER_IR_SAMPLE_MULTIPLIER,
   createAudioSampleBudget,
   createLiveCycleOnsetTracker,
+  DELAY_MIN_ACCOUNTED_CHANNELS,
   estimateEncodedAudioSamples,
   MAX_DECODE_INPUT_BYTES,
+  MAX_DELAY_SECONDS,
+  MAX_LIVE_AUDIO_CONTEXTS,
+  MAX_PERIODIC_WAVE_LENGTH,
   MAX_UNTRUSTED_AUDIO_SAMPLES,
+  MAX_WAVESHAPER_CURVE_LENGTH,
 } from "../../shared/audio-budget.ts";
-import { isBlockedSandboxTag, WORKLET_LOCKDOWN_PRELUDE } from "../../shared/frame-sandbox.ts";
+import {
+  BLOCKED_NAVIGATOR_GETTERS,
+  DEFAULT_BLOCKED_GLOBALS,
+  isBlockedSandboxTag,
+  WORKLET_LOCKDOWN_PRELUDE,
+} from "../../shared/frame-sandbox.ts";
+import { initScript } from "../browser.ts";
 import { extractWorkletModuleSpecifiers } from "../../shared/worklet-guard.ts";
 import { buildBudgetedResponse } from "../../shared/net.ts";
 import { cachedFetch, createAssetFetchBudget, MAX_CACHE_STATS_ENTRIES, type CacheStats } from "../samples.ts";
@@ -1975,4 +1987,120 @@ test("Pass 15: worklet specifier lexer, CLI asset fetch budget (concurrency, que
     else process.env.OMNISYNTH_CACHE_DIR = prevCacheDir;
     rmSync(cacheRoot, { recursive: true, force: true });
   }
+});
+
+test("Pass 16: mutable audio sample budget accounting, Web Audio safety bounds, and shared blocked browser API lists", () => {
+  assert.ok(MAX_DELAY_SECONDS > 0 && MAX_DELAY_SECONDS <= 20);
+  assert.ok(DELAY_MIN_ACCOUNTED_CHANNELS >= 4);
+  assert.ok(CONVOLVER_IR_SAMPLE_MULTIPLIER >= 4);
+  assert.ok(MAX_PERIODIC_WAVE_LENGTH <= 65_536);
+  assert.ok(MAX_WAVESHAPER_CURVE_LENGTH <= 262_144);
+  assert.ok(MAX_LIVE_AUDIO_CONTEXTS <= 8);
+
+  // 1. Mutable object tracking in AudioSampleBudget (ConvolverNode / DelayNode / WaveShaperNode).
+  const registered = new Map<object, number>();
+  let finalizeCb: ((held: number) => void) | null = null;
+  const audioBudget = createAudioSampleBudget({
+    maxSamples: 1000,
+    createRegistry(cb) {
+      finalizeCb = cb;
+      return {
+        register(_target, held, token) {
+          if (token) registered.set(token, held);
+        },
+        unregister(token) {
+          return registered.delete(token);
+        },
+      };
+    },
+  });
+
+  const nodeA = {};
+  const rbA = audioBudget.reserve(400, "ConvolverNode");
+  audioBudget.commitObject(nodeA, 400, rbA);
+  assert.equal(audioBudget.liveSamples(), 400);
+  assert.equal(audioBudget.objectSamples(nodeA), 400);
+
+  // Growing within budget replaces previous reservation cleanly without double-counting.
+  const uGrow = audioBudget.prepareObjectUpdate(nodeA, 700, "ConvolverNode");
+  assert.equal(audioBudget.liveSamples(), 700);
+  uGrow.commit();
+  assert.equal(audioBudget.liveSamples(), 700);
+  assert.equal(audioBudget.objectSamples(nodeA), 700);
+
+  // Over-budget update rejects upfront without modifying live samples.
+  assert.throws(() => audioBudget.prepareObjectUpdate(nodeA, 1200, "ConvolverNode"), /exceeds maximum audio sample budget/);
+  assert.equal(audioBudget.liveSamples(), 700);
+
+  // Failed native setter rolls back positive delta cleanly.
+  const uFail = audioBudget.prepareObjectUpdate(nodeA, 900, "ConvolverNode");
+  assert.equal(audioBudget.liveSamples(), 900);
+  uFail.rollback();
+  assert.equal(audioBudget.liveSamples(), 700);
+
+  // Clearing buffer/curve (`newSamples = 0`) releases live samples immediately.
+  const uClear = audioBudget.prepareObjectUpdate(nodeA, 0, "ConvolverNode");
+  uClear.commit();
+  assert.equal(audioBudget.liveSamples(), 0);
+  assert.equal(audioBudget.objectSamples(nodeA), 0);
+  assert.equal(registered.size, 0);
+
+  // Replacing an existing mutable record via commitObject must subtract the prior reservation without leaking.
+  const nodeDup = {};
+  const rbDup1 = audioBudget.reserve(300, "DelayNode");
+  audioBudget.commitObject(nodeDup, 300, rbDup1);
+  assert.equal(audioBudget.liveSamples(), 300);
+  const rbDup2 = audioBudget.reserve(450, "DelayNode");
+  audioBudget.commitObject(nodeDup, 450, rbDup2);
+  assert.equal(audioBudget.liveSamples(), 450);
+  assert.equal(audioBudget.objectSamples(nodeDup), 450);
+  assert.equal(registered.size, 1);
+  audioBudget.releaseObject(nodeDup);
+  assert.equal(audioBudget.liveSamples(), 0);
+  assert.equal(registered.size, 0);
+
+  // FinalizationRegistry releases samples on GC.
+  const nodeB = {};
+  const rbB = audioBudget.reserve(500, "DelayNode");
+  audioBudget.commitObject(nodeB, 500, rbB);
+  assert.equal(audioBudget.liveSamples(), 500);
+  assert.equal(registered.size, 1);
+  const [tokB, heldB] = [...registered.entries()][0];
+  registered.delete(tokB);
+  finalizeCb!(heldB);
+  assert.equal(audioBudget.liveSamples(), 0);
+
+  // 2. Shared blocked browser API lists include uncovered transport/storage/device/speech surfaces and sync into cli/browser initScript.
+  for (const g of [
+    "WebSocketStream",
+    "WebTransport",
+    "EventSource",
+    "cookieStore",
+    "webkitRequestFileSystem",
+    "webkitResolveLocalFileSystemURL",
+    "FileSystemWritableFileStream",
+    "navigation",
+    "speechSynthesis",
+    "SpeechSynthesisUtterance",
+    "MediaStream",
+    "MediaStreamTrack",
+    "RTCDataChannel",
+    "EyeDropper",
+    "Serial",
+    "USB",
+    "HID",
+    "Bluetooth",
+    "BarcodeDetector",
+  ]) {
+    assert.ok(DEFAULT_BLOCKED_GLOBALS.includes(g), `DEFAULT_BLOCKED_GLOBALS missing ${g}`);
+  }
+  for (const p of ["wakeLock", "geolocation", "vibrate", "share", "canShare", "getBattery", "keyboard", "presentation", "managed", "xr"]) {
+    assert.ok(BLOCKED_NAVIGATOR_GETTERS.includes(p), `BLOCKED_NAVIGATOR_GETTERS missing ${p}`);
+  }
+  const initSrc = initScript(42);
+  assert.match(initSrc, /"WebSocketStream"/);
+  assert.match(initSrc, /"cookieStore"/);
+  assert.match(initSrc, /"webkitRequestFileSystem"/);
+  assert.match(initSrc, /"wakeLock"/);
+  assert.match(initSrc, /HTMLCanvasElement\.prototype,\s*"captureStream"/);
 });

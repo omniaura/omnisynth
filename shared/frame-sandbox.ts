@@ -46,12 +46,13 @@ export const BLOCKED_SANDBOX_TAGS: ReadonlySet<string> = new Set([
 const BLOCKED_TAG_SELECTOR =
   "iframe,frame,object,embed,portal,fencedframe,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME";
 
-const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
+export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "RTCPeerConnection",
   "webkitRTCPeerConnection",
   "RTCSessionDescription",
   "RTCIceCandidate",
   "RTCIceGatherer",
+  "RTCDataChannel",
   "Worker",
   "SharedWorker",
   "WebAssembly",
@@ -60,7 +61,11 @@ const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "showOpenFilePicker",
   "showSaveFilePicker",
   "showDirectoryPicker",
-  // WebCodecs & native media allocators that bypass Web Audio / 2D / WebGL budgets
+  // Network transports outside fetch/XHR
+  "WebSocketStream",
+  "WebTransport",
+  "EventSource",
+  // WebCodecs & native media allocators/capture surfaces that bypass Web Audio / 2D / WebGL budgets
   "AudioData",
   "VideoFrame",
   "ImageDecoder",
@@ -73,17 +78,32 @@ const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "MediaRecorder",
   "MediaSource",
   "ManagedMediaSource",
-  // Persistent origin storage & cross-context/UI surfaces unnecessary in untrusted sandboxes
+  "MediaStream",
+  "MediaStreamTrack",
+  // Persistent origin storage, cookies, legacy sandboxed FS, navigation, speech, and hardware pickers
   "indexedDB",
   "caches",
   "localStorage",
   "sessionStorage",
+  "cookieStore",
+  "webkitRequestFileSystem",
+  "webkitResolveLocalFileSystemURL",
+  "FileSystemWritableFileStream",
   "BroadcastChannel",
   "Notification",
   "PaymentRequest",
+  "navigation",
+  "speechSynthesis",
+  "SpeechSynthesisUtterance",
+  "EyeDropper",
+  "Serial",
+  "USB",
+  "HID",
+  "Bluetooth",
+  "BarcodeDetector",
 ];
 
-const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
+export const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
   "gpu",
   "storage",
   "locks",
@@ -94,6 +114,16 @@ const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
   "hid",
   "serial",
   "credentials",
+  "wakeLock",
+  "geolocation",
+  "vibrate",
+  "share",
+  "canShare",
+  "getBattery",
+  "keyboard",
+  "presentation",
+  "managed",
+  "xr",
 ];
 
 export function isBlockedSandboxTag(name: string): boolean {
@@ -519,6 +549,12 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
 
   if (typeof Range !== "undefined") {
     disableMethod(Range.prototype, "createContextualFragment", "Range.createContextualFragment");
+  }
+  if (typeof HTMLCanvasElement !== "undefined") {
+    disableMethod(HTMLCanvasElement.prototype, "captureStream", "HTMLCanvasElement.captureStream");
+  }
+  if (typeof HTMLMediaElement !== "undefined") {
+    disableMethod(HTMLMediaElement.prototype, "captureStream", "HTMLMediaElement.captureStream");
   }
 
   // Defense in depth: lock embedded-context realm accessors (`contentWindow`/`contentDocument`/`getSVGDocument`)

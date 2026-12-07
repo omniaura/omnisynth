@@ -128,7 +128,9 @@ try {
   await page.evaluate(() => {
     globalThis.qaClosedAudio = [];
     window.addEventListener("message", (event) => {
-      if (event.data?.channel === "qa-audio-closed") globalThis.qaClosedAudio.push(event.data.state);
+      if (event.data?.channel === "omnisynth-strudel" && event.data.type === "disposed" && event.data.ok) {
+        globalThis.qaClosedAudio.push(event.data.audioContext);
+      }
     });
   });
   // Visuals isolation: Hydra sketches (user- or agent-written) run in a sandboxed,
@@ -184,13 +186,11 @@ try {
     return { healthBlocked, wsBlocked };
   }, base);
   assert.deepEqual(strudelBlocked, { healthBlocked: true, wsBlocked: true }, "Strudel iframe must not reach bridge API or loopback WebSockets");
-  await observedAudioFrame.evaluate(() => {
-    const close = AudioContext.prototype.close;
-    AudioContext.prototype.close = async function () {
-      await close.call(this);
-      parent.postMessage({ channel: "qa-audio-closed", state: this.state }, "*");
-    };
+  const closeLocked = await observedAudioFrame.evaluate(() => {
+    const desc = Object.getOwnPropertyDescriptor(AudioContext.prototype, "close");
+    return Boolean(desc && desc.writable === false && desc.configurable === false);
   });
+  assert.equal(closeLocked, true, "AudioContext.prototype.close must be locked non-writable/non-configurable");
   const rawEvaluate = async (code, expectedStatus = 200) => {
     const response = await fetch(base + "/tools/evaluate_strudel", { method: "POST", headers, body: JSON.stringify({ code }) });
     const result = await response.json();

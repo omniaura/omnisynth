@@ -378,7 +378,10 @@ window.addEventListener("message", (event) => {
   const { id, action, code, operation } = event.data;
   if (!_isSafeInteger(id) || !_isSafeInteger(operation)) return;
   if (action === "dispose") {
-    void dispose().then(() => message({ type: "disposed", id, ok: true }), () => message({ type: "disposed", id, ok: false }));
+    void dispose().then(
+      () => message({ type: "disposed", id, ok: true, audioContext: getAudioContext().state }),
+      () => message({ type: "disposed", id, ok: false }),
+    );
     return;
   }
   if (operation < generation) { message({ type: "reply", id, ok: false, error: "Superseded command." }); return; }

@@ -813,10 +813,105 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
 }
 
 export const MAX_DESKTOP_HTTPS_BYTES = 50 * 1024 * 1024;
+export const MAX_DESKTOP_HTTPS_CONCURRENT = 8;
+export const MAX_DESKTOP_HTTPS_QUEUED = 64;
+// 128 MiB aggregate in-flight budget across all concurrent pinned HTTPS responses
+// (accommodates one 50 MiB asset + concat copy while blocking multi-GiB fan-out OOMs).
+export const MAX_DESKTOP_HTTPS_INFLIGHT_BYTES = 128 * 1024 * 1024;
 export const TRUSTED_APP_HTTPS_HOSTS: ReadonlySet<string> = new Set([
   "fonts.googleapis.com",
   "fonts.gstatic.com",
 ]);
+
+export interface PinnedHttpsBudget {
+  readonly maxConcurrent: number;
+  readonly maxQueued: number;
+  readonly maxInFlightBytes: number;
+  activeRequests(): number;
+  queuedRequests(): number;
+  inFlightBytes(): number;
+  acquireSlot(signal?: AbortSignal): Promise<() => void>;
+  reserveBytes(bytes: number): void;
+  releaseBytes(bytes: number): void;
+}
+
+/**
+ * Shared concurrency, queue, and aggregate in-flight byte budget for desktop
+ * connection-pinned HTTPS requests so an untrusted frame cannot OOM the Electron
+ * main process by issuing many concurrent large fetches.
+ */
+export function createPinnedHttpsBudget(opts: {
+  maxConcurrent?: number;
+  maxQueued?: number;
+  maxInFlightBytes?: number;
+} = {}): PinnedHttpsBudget {
+  const maxConcurrent = Math.max(1, opts.maxConcurrent ?? MAX_DESKTOP_HTTPS_CONCURRENT);
+  const maxQueued = Math.max(0, opts.maxQueued ?? MAX_DESKTOP_HTTPS_QUEUED);
+  const maxInFlightBytes = Math.max(1, opts.maxInFlightBytes ?? MAX_DESKTOP_HTTPS_INFLIGHT_BYTES);
+  let active = 0;
+  let inFlight = 0;
+  type Waiter = { grant: () => void; cleanup: () => void };
+  const queue: Waiter[] = [];
+
+  const makeRelease = (): (() => void) => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = queue.shift();
+      if (next) {
+        next.cleanup();
+        next.grant();
+      } else {
+        active = Math.max(0, active - 1);
+      }
+    };
+  };
+
+  return {
+    maxConcurrent,
+    maxQueued,
+    maxInFlightBytes,
+    activeRequests: () => active,
+    queuedRequests: () => queue.length,
+    inFlightBytes: () => inFlight,
+    acquireSlot(signal?: AbortSignal): Promise<() => void> {
+      if (signal?.aborted) return Promise.reject(new Error("request aborted"));
+      if (active < maxConcurrent) {
+        active++;
+        return Promise.resolve(makeRelease());
+      }
+      if (queue.length >= maxQueued) {
+        return Promise.reject(new Error("too many concurrent pinned HTTPS requests"));
+      }
+      return new Promise<() => void>((resolveSlot, rejectSlot) => {
+        const onAbort = () => {
+          const idx = queue.indexOf(waiter);
+          if (idx >= 0) queue.splice(idx, 1);
+          rejectSlot(new Error("request aborted"));
+        };
+        const waiter: Waiter = {
+          cleanup: () => signal?.removeEventListener("abort", onAbort),
+          grant: () => resolveSlot(makeRelease()),
+        };
+        queue.push(waiter);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    },
+    reserveBytes(bytes: number): void {
+      if (!Number.isFinite(bytes) || bytes < 0) throw new Error("invalid byte reservation");
+      if (bytes === 0) return;
+      if (inFlight + bytes > maxInFlightBytes) {
+        throw new Error(`aggregate pinned HTTPS memory budget exceeded (${maxInFlightBytes} bytes)`);
+      }
+      inFlight += bytes;
+    },
+    releaseBytes(bytes: number): void {
+      if (!Number.isFinite(bytes) || bytes <= 0) return;
+      inFlight = Math.max(0, inFlight - bytes);
+    },
+  };
+}
 
 export interface DesktopHttpsRequestContext {
   url: string;
@@ -878,6 +973,8 @@ export interface PinnedHttpsFetchOptions {
   maxRedirects?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Shared concurrency and aggregate in-flight byte budget across concurrent requests. */
+  budget?: PinnedHttpsBudget;
   /** Optional DNS lookup override for deterministic unit tests. */
   lookup?: (hostname: string) => Promise<LookupAddress[]>;
   /** Optional HTTPS request function override for deterministic unit tests. */
@@ -888,6 +985,8 @@ export interface PinnedHttpsFetchResult {
   status: number;
   headers: Record<string, string>;
   body: Buffer;
+  /** Release the shared budget slot and response byte reservation (idempotent; call in `finally`). */
+  release: () => void;
 }
 
 const FORWARDED_DESKTOP_REQ_HEADERS = ["accept", "range", "if-none-match", "if-modified-since", "origin"] as const;
@@ -927,10 +1026,11 @@ function fetchSinglePinnedHttpsHop(
     maxBytes: number;
     timeoutMs: number;
     signal?: AbortSignal;
+    budget?: PinnedHttpsBudget;
     lookup: (hostname: string) => Promise<LookupAddress[]>;
     requestFn: typeof httpsRequest;
   },
-): Promise<{ status: number; location: string | null; headers: Record<string, string>; body: Buffer }> {
+): Promise<{ status: number; location: string | null; headers: Record<string, string>; body: Buffer; reservedBytes: number }> {
   if (targetUrl.protocol !== "https:" || targetUrl.username || targetUrl.password) {
     return Promise.reject(new Error(`blocked non-HTTPS or credentialed URL: ${targetUrl.origin}${targetUrl.pathname}`));
   }
@@ -947,19 +1047,33 @@ function fetchSinglePinnedHttpsHop(
     }
     let settled = false;
     let activeRes: IncomingMessage | undefined;
+    let reservedBytes = 0;
+    const releaseHopBytes = () => {
+      if (opts.budget && reservedBytes > 0) {
+        opts.budget.releaseBytes(reservedBytes);
+        reservedBytes = 0;
+      }
+    };
     const onAbort = () => {
       const err = new Error("request aborted");
       req.destroy(err);
       activeRes?.destroy(err);
       done(err);
     };
-    const done = (err: Error | null, value?: { status: number; location: string | null; headers: Record<string, string>; body: Buffer }) => {
+    const done = (
+      err: Error | null,
+      value?: { status: number; location: string | null; headers: Record<string, string>; body: Buffer; reservedBytes: number },
+    ) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
-      if (err) rejectReq(err);
-      else resolveReq(value!);
+      if (err) {
+        releaseHopBytes();
+        rejectReq(err);
+      } else {
+        resolveReq(value!);
+      }
     };
 
     const req = opts.requestFn(
@@ -1002,13 +1116,24 @@ function fetchSinglePinnedHttpsHop(
         const location = typeof rawLoc === "string" ? rawLoc : Array.isArray(rawLoc) ? (rawLoc[0] ?? null) : null;
         if (status >= 300 && status < 400 && location) {
           res.destroy();
-          done(null, { status, location, headers: {}, body: Buffer.alloc(0) });
+          releaseHopBytes();
+          done(null, { status, location, headers: {}, body: Buffer.alloc(0), reservedBytes: 0 });
           return;
         }
         const declaredLen = Number(res.headers["content-length"]);
         if (Number.isFinite(declaredLen) && declaredLen > opts.maxBytes) {
           res.destroy();
           done(new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`));
+          return;
+        }
+        if (
+          opts.budget &&
+          Number.isFinite(declaredLen) &&
+          declaredLen > 0 &&
+          opts.budget.inFlightBytes() + declaredLen > opts.budget.maxInFlightBytes
+        ) {
+          res.destroy();
+          done(new Error(`aggregate pinned HTTPS memory budget exceeded (${opts.budget.maxInFlightBytes} bytes)`));
           return;
         }
         const outHeaders: Record<string, string> = { "x-content-type-options": "nosniff" };
@@ -1021,7 +1146,7 @@ function fetchSinglePinnedHttpsHop(
 
         if (method === "HEAD") {
           res.resume();
-          res.once("end", () => done(null, { status, location: null, headers: outHeaders, body: Buffer.alloc(0) }));
+          res.once("end", () => done(null, { status, location: null, headers: outHeaders, body: Buffer.alloc(0), reservedBytes: 0 }));
           res.once("error", (err) => done(err));
           return;
         }
@@ -1029,17 +1154,55 @@ function fetchSinglePinnedHttpsHop(
         const chunks: Buffer[] = [];
         let total = 0;
         res.on("data", (chunk: Buffer) => {
-          total += chunk.length;
-          if (total > opts.maxBytes) {
+          if (settled) return;
+          if (total + chunk.length > opts.maxBytes) {
             chunks.length = 0;
             res.destroy();
             done(new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`));
             return;
           }
+          if (opts.budget && chunk.length > 0) {
+            try {
+              opts.budget.reserveBytes(chunk.length);
+              reservedBytes += chunk.length;
+            } catch (err) {
+              chunks.length = 0;
+              res.destroy();
+              done(err instanceof Error ? err : new Error("aggregate pinned HTTPS memory budget exceeded"));
+              return;
+            }
+          }
+          total += chunk.length;
           chunks.push(chunk);
         });
         res.on("end", () => {
-          done(null, { status, location: null, headers: outHeaders, body: Buffer.concat(chunks, total) });
+          if (settled) return;
+          let body: Buffer;
+          if (chunks.length === 0) {
+            body = Buffer.alloc(0);
+          } else if (chunks.length === 1) {
+            body = chunks[0];
+            chunks.length = 0;
+          } else {
+            // Account for the transient Buffer.concat allocation copy in the shared aggregate budget.
+            if (opts.budget && total > 0) {
+              try {
+                opts.budget.reserveBytes(total);
+                reservedBytes += total;
+              } catch (err) {
+                chunks.length = 0;
+                done(err instanceof Error ? err : new Error("aggregate pinned HTTPS memory budget exceeded"));
+                return;
+              }
+            }
+            body = Buffer.concat(chunks, total);
+            chunks.length = 0;
+            if (opts.budget && total > 0) {
+              opts.budget.releaseBytes(total);
+              reservedBytes -= total;
+            }
+          }
+          done(null, { status, location: null, headers: outHeaders, body, reservedBytes });
         });
         res.on("error", (err) => done(err));
       },
@@ -1063,7 +1226,7 @@ function fetchSinglePinnedHttpsHop(
  * Perform a connection-pinned public HTTPS fetch for untrusted desktop frame requests:
  * validates every resolved IP inside Node's socket `lookup` callback (eliminating TOCTOU DNS
  * rebinding between check and connect), preserves TLS `servername` (SNI + cert verification),
- * re-validates every redirect hop, and enforces a hard response byte cap.
+ * re-validates every redirect hop, and enforces per-response and optional aggregate memory caps.
  */
 export async function fetchPinnedPublicHttps(url: string, opts: PinnedHttpsFetchOptions = {}): Promise<PinnedHttpsFetchResult> {
   const initial = URL.parse(url);
@@ -1071,32 +1234,51 @@ export async function fetchPinnedPublicHttps(url: string, opts: PinnedHttpsFetch
   const maxBytes = opts.maxBytes ?? MAX_DESKTOP_HTTPS_BYTES;
   const maxRedirects = opts.maxRedirects ?? 5;
   const timeoutMs = opts.timeoutMs ?? 30_000;
+  const budget = opts.budget;
   const lookup = opts.lookup ?? ((hostname: string) => dnsLookup(hostname, { all: true, verbatim: true }));
   const requestFn = opts.requestFn ?? httpsRequest;
 
-  let current = initial;
-  let method: "GET" | "HEAD" = opts.method === "HEAD" ? "HEAD" : "GET";
-  for (let hop = 0; hop <= maxRedirects; hop++) {
-    const reqHeaders = sanitizePinnedRequestHeaders(opts.headers, hop > 0 && current.origin !== initial.origin);
-    const res = await fetchSinglePinnedHttpsHop(current, method, reqHeaders, {
-      maxBytes,
-      timeoutMs,
-      signal: opts.signal,
-      lookup,
-      requestFn,
-    });
-    if ([301, 302, 303, 307, 308].includes(res.status) && res.location) {
-      if (hop === maxRedirects) throw new Error("too many redirects");
-      const next = URL.parse(res.location, current.href);
-      if (!next) throw new Error("invalid redirect target");
-      if (res.status === 303 && method !== "HEAD") method = "GET";
-      current = next;
-      continue;
+  const releaseSlot = budget ? await budget.acquireSlot(opts.signal) : () => {};
+  try {
+    let current = initial;
+    let method: "GET" | "HEAD" = opts.method === "HEAD" ? "HEAD" : "GET";
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      const reqHeaders = sanitizePinnedRequestHeaders(opts.headers, hop > 0 && current.origin !== initial.origin);
+      const res = await fetchSinglePinnedHttpsHop(current, method, reqHeaders, {
+        maxBytes,
+        timeoutMs,
+        signal: opts.signal,
+        budget,
+        lookup,
+        requestFn,
+      });
+      if ([301, 302, 303, 307, 308].includes(res.status) && res.location) {
+        if (budget && res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
+        if (hop === maxRedirects) throw new Error("too many redirects");
+        const next = URL.parse(res.location, current.href);
+        if (!next) throw new Error("invalid redirect target");
+        if (res.status === 303 && method !== "HEAD") method = "GET";
+        current = next;
+        continue;
+      }
+      if (res.status < 200 || res.status > 599) {
+        if (budget && res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
+        throw new Error(`unexpected HTTP status ${res.status}`);
+      }
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        if (budget && res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
+        releaseSlot();
+      };
+      return { status: res.status, headers: res.headers, body: res.body, release };
     }
-    if (res.status < 200 || res.status > 599) throw new Error(`unexpected HTTP status ${res.status}`);
-    return { status: res.status, headers: res.headers, body: res.body };
+    throw new Error("too many redirects");
+  } catch (err) {
+    releaseSlot();
+    throw err;
   }
-  throw new Error("too many redirects");
 }
 
 export interface DesktopFrameNavigationContext {

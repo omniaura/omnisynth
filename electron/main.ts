@@ -14,6 +14,7 @@ import { deleteSecret, setSecret } from "./secrets";
 import { Bridge } from "./bridge";
 import {
   classifyDesktopHttpsRequest,
+  createPinnedHttpsBudget,
   fetchPinnedPublicHttps,
   FileTooLargeError,
   isAllowedDesktopFrameNavigation,
@@ -597,8 +598,9 @@ app.whenReady().then(async () => {
     callback(isBlockedDesktopSessionRequest(ctx) ? { cancel: true } : {});
   });
   // Route external HTTPS requests from untrusted frames through connection-pinned public-IP
-  // validation (closing TOCTOU DNS rebinding) while letting trusted app frame requests pass
-  // through Chromium's network stack so corporate proxies and VPNs keep working.
+  // validation (closing TOCTOU DNS rebinding) under a shared concurrency + aggregate memory
+  // budget, while letting trusted app frame requests pass through Chromium's network stack.
+  const pinnedHttpsBudget = createPinnedHttpsBudget();
   session.defaultSession.protocol.handle("https", async (request) => {
     const bridgePort = bridge.current?.port;
     const bridgeOrigin = bridgePort ? `http://127.0.0.1:${bridgePort}` : undefined;
@@ -627,12 +629,25 @@ app.whenReady().then(async () => {
         method,
         headers: reqHeaders,
         signal: request.signal,
+        budget: pinnedHttpsBudget,
       });
       const nullBody = method === "HEAD" || res.status === 204 || res.status === 205 || res.status === 304;
-      return new Response(nullBody ? null : new Uint8Array(res.body), {
-        status: res.status,
-        headers: res.headers,
-      });
+      const copyBytes = nullBody ? 0 : res.body.byteLength;
+      let copyReserved = false;
+      try {
+        if (copyBytes > 0) {
+          pinnedHttpsBudget.reserveBytes(copyBytes);
+          copyReserved = true;
+        }
+        const bodyView = nullBody ? null : new Uint8Array(res.body.buffer as ArrayBuffer, res.body.byteOffset, res.body.byteLength);
+        return new Response(bodyView, {
+          status: res.status,
+          headers: res.headers,
+        });
+      } finally {
+        if (copyReserved) pinnedHttpsBudget.releaseBytes(copyBytes);
+        res.release();
+      }
     } catch {
       return Response.error();
     }

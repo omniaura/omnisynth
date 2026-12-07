@@ -736,6 +736,10 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       const bodyStart = pos + hdrLen;
       const bodyEnd = pos + size;
 
+      // Reject fragmented MP4s (moof/mvex) fail-closed since fragment durations are not covered by moov metadata.
+      if (match4(b, pos + 4, 0x6d, 0x6f, 0x6f, 0x66) || match4(b, pos + 4, 0x6d, 0x76, 0x65, 0x78)) {
+        return false;
+      }
       if (match4(b, pos + 4, 0x6d, 0x6f, 0x6f, 0x76) || match4(b, pos + 4, 0x6d, 0x64, 0x69, 0x61) || match4(b, pos + 4, 0x6d, 0x69, 0x6e, 0x66) || match4(b, pos + 4, 0x73, 0x74, 0x62, 0x6c) || match4(b, pos + 4, 0x65, 0x64, 0x74, 0x73)) {
         if (!walkBoxes(bodyStart, bodyEnd, depth + 1, track)) return false;
       } else if (match4(b, pos + 4, 0x74, 0x72, 0x61, 0x6b)) {

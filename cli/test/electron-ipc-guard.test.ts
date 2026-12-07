@@ -13,6 +13,7 @@ import {
   clampDeviceLoginTiming,
   classifyDesktopHttpsRequest,
   computeInlineAttachmentBytes,
+  createPinnedHttpsBudget,
   fetchPinnedPublicHttps,
   FileTooLargeError,
   isAllowedBridgeHost,
@@ -45,6 +46,7 @@ import {
   createAudioSampleBudget,
   createLiveCycleOnsetTracker,
   estimateEncodedAudioSamples,
+  MAX_DECODE_INPUT_BYTES,
   MAX_UNTRUSTED_AUDIO_SAMPLES,
 } from "../../shared/audio-budget.ts";
 import { detectDittoDesktop } from "../../electron/ditto-desktop.ts";
@@ -1164,13 +1166,112 @@ test("Pass 13: desktop connection-pinned HTTPS, devtools isolation, inline attac
   for (const path of ["/to-loopback", "/to-http", "/to-cred", "/to-rebind"]) {
     await assert.rejects(() => fetchPinnedPublicHttps(`https://start.example${path}`, { lookup: redirLookup, requestFn: redirReq }));
   }
-  const okRedir = await fetchPinnedPublicHttps("https://start.example/to-good", { lookup: redirLookup, requestFn: redirReq });
+  // Cross-origin redirect strips Origin header (preventing local bridge port disclosure), while initial hop retains Origin.
+  const capturedHeaders: Array<{ href: string; origin?: unknown }> = [];
+  const headerCaptureReq = ((urlArg: string | URL, optsArg: HttpsRequestOptions, cb?: (res: IncomingMessage) => void) => {
+    const u = typeof urlArg === "string" ? new URL(urlArg) : urlArg;
+    capturedHeaders.push({ href: u.href, origin: (optsArg.headers as Record<string, unknown> | undefined)?.origin });
+    return redirReq(urlArg, optsArg, cb);
+  }) as unknown as typeof import("node:https").request;
+  const okRedir = await fetchPinnedPublicHttps("https://start.example/to-good", {
+    headers: { origin: bridgeOrigin },
+    lookup: redirLookup,
+    requestFn: headerCaptureReq,
+  });
+  okRedir.release();
   assert.equal(okRedir.status, 200);
   assert.equal(okRedir.body.toString("utf8"), "RIFF");
+  assert.deepEqual(capturedHeaders, [
+    { href: "https://start.example/to-good", origin: bridgeOrigin },
+    { href: "https://cdn.example/sample.wav", origin: undefined },
+  ]);
   await assert.rejects(
     () => fetchPinnedPublicHttps("https://cdn.example/huge.wav", { maxBytes: 1024, lookup: redirLookup, requestFn: redirReq }),
     /exceeds maximum size/,
   );
+
+  // Aggregate concurrency, queue, AbortSignal cancellation, and in-flight byte budget bound concurrent large pinned responses.
+  const aggBudget = createPinnedHttpsBudget({ maxConcurrent: 2, maxQueued: 1, maxInFlightBytes: 2500 });
+  const pendingStreams: Array<{ emit: (chunk: Buffer) => void; end: () => void }> = [];
+  const streamingReq = ((urlArg: string | URL, optsArg: HttpsRequestOptions, cb?: (res: IncomingMessage) => void) => {
+    const req = new EventEmitter() as EventEmitter & { destroy: (err?: Error) => unknown; end: () => unknown };
+    const u = typeof urlArg === "string" ? new URL(urlArg) : urlArg;
+    let destroyed = false;
+    req.destroy = (err?: Error) => {
+      if (destroyed) return req;
+      destroyed = true;
+      if (err) queueMicrotask(() => req.emit("error", err));
+      return req;
+    };
+    req.end = () => {
+      const lookupFn = optsArg.lookup as (
+        hostname: string,
+        options: { all?: boolean; family?: number },
+        callback: (err: NodeJS.ErrnoException | null, addr: string, family?: number) => void,
+      ) => void;
+      lookupFn(u.hostname, { all: false }, (err) => {
+        if (destroyed) return;
+        if (err) {
+          req.emit("error", err);
+          return;
+        }
+        const res = new EventEmitter() as EventEmitter & { statusCode: number; headers: Record<string, string>; destroy: () => unknown };
+        res.statusCode = 200;
+        res.headers = { "content-type": "application/octet-stream" };
+        res.destroy = () => {
+          destroyed = true;
+          return res;
+        };
+        cb?.(res as unknown as IncomingMessage);
+        pendingStreams.push({
+          emit: (chunk) => {
+            if (!destroyed) res.emit("data", chunk);
+          },
+          end: () => {
+            if (!destroyed) res.emit("end");
+          },
+        });
+      });
+      return req;
+    };
+    return req as unknown as ClientRequest;
+  }) as unknown as typeof import("node:https").request;
+
+  // Start 2 active requests, 1 queued request (which will abort via signal), and 1 overflow request (rejected immediately).
+  const p1 = fetchPinnedPublicHttps("https://cdn.example/a", { budget: aggBudget, lookup: redirLookup, requestFn: streamingReq });
+  const p2 = fetchPinnedPublicHttps("https://cdn.example/b", { budget: aggBudget, lookup: redirLookup, requestFn: streamingReq });
+  const abortQueued = new AbortController();
+  const pQueued = fetchPinnedPublicHttps("https://cdn.example/c", {
+    budget: aggBudget,
+    signal: abortQueued.signal,
+    lookup: redirLookup,
+    requestFn: streamingReq,
+  });
+  await assert.rejects(
+    () => fetchPinnedPublicHttps("https://cdn.example/overflow", { budget: aggBudget, lookup: redirLookup, requestFn: streamingReq }),
+    /too many concurrent/,
+  );
+  assert.equal(aggBudget.activeRequests(), 2);
+  assert.equal(aggBudget.queuedRequests(), 1);
+  abortQueued.abort();
+  await assert.rejects(() => pQueued, /aborted/);
+  assert.equal(aggBudget.queuedRequests(), 0, "aborted queued request must be removed immediately");
+
+  // Wait for both active streams to open, then stream 1500 bytes into stream 1 (fits 2500) and 1500 bytes into stream 2 (exceeds 2500 -> rejected!).
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(pendingStreams.length, 2);
+  pendingStreams[0].emit(Buffer.alloc(1500));
+  assert.equal(aggBudget.inFlightBytes(), 1500);
+  pendingStreams[1].emit(Buffer.alloc(1500));
+  await assert.rejects(() => p2, /aggregate pinned HTTPS memory budget exceeded/);
+  assert.equal(aggBudget.inFlightBytes(), 1500, "failed concurrent request must release its byte reservation");
+  pendingStreams[0].end();
+  const res1 = await p1;
+  assert.equal(res1.body.byteLength, 1500);
+  assert.equal(aggBudget.inFlightBytes(), 1500, "bytes remain reserved until caller calls res.release()");
+  res1.release();
+  assert.equal(aggBudget.inFlightBytes(), 0);
+  assert.equal(aggBudget.activeRequests(), 0);
 
   // 4. computeInlineAttachmentBytes computes true decoded sizes instead of trusting client-supplied `size`.
   assert.equal(computeInlineAttachmentBytes("text", "héllo"), Buffer.byteLength("héllo", "utf8"));
@@ -1296,6 +1397,46 @@ test("Pass 13: desktop connection-pinned HTTPS, devtools isolation, inline attac
   assert.equal(mp3Res.ok, true);
   if (mp3Res.ok) assert.equal(mp3Res.samples, 4608);
   assert.equal(estimateEncodedAudioSamples(smallMp3, 4000, 44100).ok, false);
+
+  // MAX_DECODE_INPUT_BYTES stays aligned with cli/samples.ts MAX_ASSET_BYTES (50 MiB).
+  assert.equal(MAX_DECODE_INPUT_BYTES, 50 * 1024 * 1024);
+
+  // MP4 pre-decode estimator: accepts positive-duration audio tracks, rejects zero-duration & fragmented (moof/mvex) MP4s.
+  const box = (type: string, body: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(8 + body.length);
+    new DataView(out.buffer).setUint32(0, out.length, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(body, 8);
+    return out;
+  };
+  const concatU8 = (...parts: Uint8Array[]): Uint8Array => {
+    const total = parts.reduce((n, p) => n + p.length, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  };
+  const makeMp4 = (mdhdDuration: number, withMoof = false): Uint8Array => {
+    const ftyp = box("ftyp", new Uint8Array([0x4d, 0x34, 0x41, 0x20, 0, 0, 0, 0]));
+    const mvhdBody = new Uint8Array(20);
+    new DataView(mvhdBody.buffer).setUint32(12, 44100, false);
+    new DataView(mvhdBody.buffer).setUint32(16, mdhdDuration, false);
+    const mdhdBody = new Uint8Array(20);
+    new DataView(mdhdBody.buffer).setUint32(12, 44100, false);
+    new DataView(mdhdBody.buffer).setUint32(16, mdhdDuration, false);
+    const hdlrBody = new Uint8Array(12);
+    hdlrBody.set([0x73, 0x6f, 0x75, 0x6e], 8); // "soun"
+    const moov = box("moov", concatU8(box("mvhd", mvhdBody), box("trak", box("mdia", concatU8(box("mdhd", mdhdBody), box("hdlr", hdlrBody))))));
+    return withMoof ? concatU8(ftyp, moov, box("moof", new Uint8Array(8))) : concatU8(ftyp, moov);
+  };
+  const okMp4 = estimateEncodedAudioSamples(makeMp4(44100, false), MAX_UNTRUSTED_AUDIO_SAMPLES, 44100);
+  assert.equal(okMp4.ok, true);
+  if (okMp4.ok) assert.equal(okMp4.samples, 88200);
+  assert.equal(estimateEncodedAudioSamples(makeMp4(0, false), MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, false, "zero-duration MP4 audio track must be rejected");
+  assert.equal(estimateEncodedAudioSamples(makeMp4(44100, true), MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, false, "fragmented MP4 with moof box must be rejected");
 
   // Unrecognized / WebM container fails closed before native decodeAudioData.
   assert.equal(estimateEncodedAudioSamples(new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x00, 0x00, 0x00, 0x00])).ok, false);

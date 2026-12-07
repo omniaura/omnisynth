@@ -96,14 +96,30 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   for (let i = 0; i < extra.length; i++) {
     disableGlobal(extra[i]);
   }
+
+  // Disable service worker registration (Navigator.prototype.serviceWorker is a prototype accessor,
+  // not a global on globalThis; a registered SW could persist across same-origin sandbox loads).
   if (typeof Navigator !== "undefined") {
-    const serviceWorkerDesc = _ObjectGetOwnPropertyDescriptor(Navigator.prototype, "serviceWorker");
-    if (serviceWorkerDesc?.get && serviceWorkerDesc.configurable !== false) {
+    const swDesc = _ObjectGetOwnPropertyDescriptor(Navigator.prototype, "serviceWorker");
+    if (swDesc && swDesc.configurable !== false) {
       _ObjectDefineProperty(Navigator.prototype, "serviceWorker", {
         configurable: false,
-        enumerable: serviceWorkerDesc.enumerable ?? true,
+        enumerable: swDesc.enumerable ?? true,
         get() {
           return undefined;
+        },
+      });
+    }
+  }
+  if (typeof ServiceWorkerContainer !== "undefined") {
+    const regDesc = _ObjectGetOwnPropertyDescriptor(ServiceWorkerContainer.prototype, "register");
+    if (regDesc && typeof regDesc.value === "function" && regDesc.configurable !== false) {
+      _ObjectDefineProperty(ServiceWorkerContainer.prototype, "register", {
+        configurable: false,
+        writable: false,
+        enumerable: regDesc.enumerable ?? true,
+        value() {
+          throw new _Error(`ServiceWorker registration is disabled in ${label}.`);
         },
       });
     }
@@ -450,6 +466,9 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     guardInsertion(DocumentType.prototype, "after", true);
     guardInsertion(DocumentType.prototype, "before", true);
     guardInsertion(DocumentType.prototype, "replaceWith", true);
+  }
+  if (typeof Range !== "undefined") {
+    guardInsertion(Range.prototype, "insertNode", false);
   }
   if (typeof Document !== "undefined") {
     guardInsertion(Document.prototype, "append", true);

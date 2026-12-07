@@ -37,6 +37,9 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   const internalOrigins = userInternalOrigins(userSources);
   const { server, origin } = await serve(initScript(opts.seed ?? 0), { allowHttpOrigins: userHttpOrigins(userSources) });
   const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+  const recordFailure = (msg: string) => {
+    if (stats.failures.length < 500) stats.failures.push(msg);
+  };
   // In-memory partition: nothing is written to the app's profile.
   const ses: Session = session.fromPartition(`omnisynth-cli-render-${process.pid}-${new URL(origin).port}`);
   ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
@@ -47,13 +50,13 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   const onWillDownload = (event: Electron.Event, item: Electron.DownloadItem) => {
     event.preventDefault();
     item.cancel();
-    if (stats.failures.length < 500) stats.failures.push(`${item.getURL()} (blocked: downloads are not allowed in the render host)`);
+    recordFailure(`${item.getURL()} (blocked: downloads are not allowed in the render host)`);
     log(`download blocked: ${item.getFilename()}`);
   };
   ses.on("will-download", onWillDownload);
   // Defense in depth beside the render page's CSP: block WebSockets and non-http(s) network schemes.
   ses.webRequest.onBeforeRequest({ urls: ["ws://*/*", "wss://*/*", "ftp://*/*", "file://*/*"] }, (details, callback) => {
-    stats.failures.push(`${details.url} (blocked: protocol is not allowed in the render host)`);
+    recordFailure(`${details.url} (blocked: protocol is not allowed in the render host)`);
     log(`request blocked: ${details.url}`);
     callback({ cancel: true });
   });
@@ -71,7 +74,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     }
     const blocked = allowUrl(url);
     if (blocked) {
-      stats.failures.push(`${url} (blocked: ${blocked})`);
+      recordFailure(`${url} (blocked: ${blocked})`);
       log(`asset blocked: ${url} (${blocked})`);
       return Response.error();
     }

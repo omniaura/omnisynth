@@ -323,7 +323,20 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         if (typeof XSLTProcessor !== "undefined" || typeof WebAssembly !== "undefined") throw new Error("XSLT_OR_WASM_PRESENT");
         if (typeof AudioContext !== "undefined" || typeof OfflineAudioContext !== "undefined" || typeof AudioBuffer !== "undefined") throw new Error("HYDRA_WEBAUDIO_PRESENT");
         if (typeof showOpenFilePicker !== "undefined" || typeof showSaveFilePicker !== "undefined" || typeof showDirectoryPicker !== "undefined") throw new Error("FS_PICKER_PRESENT");
+        if (navigator.serviceWorker !== undefined) throw new Error("HYDRA_SW_PRESENT");
         if (window.open("about:blank") !== null) throw new Error("WINDOW_OPEN_NOT_NULL");
+        // Verify remaining DOM insertion prototypes are locked non-configurable and benign insertions still work.
+        if (Object.getOwnPropertyDescriptor(Element.prototype, "insertAdjacentElement")?.configurable !== false) throw new Error("INSERT_ADJ_EL_CONFIGURABLE");
+        if (Object.getOwnPropertyDescriptor(CharacterData.prototype, "after")?.configurable !== false) throw new Error("CHARDATA_AFTER_CONFIGURABLE");
+        if (Object.getOwnPropertyDescriptor(DocumentType.prototype, "before")?.configurable !== false) throw new Error("DOCTYPE_BEFORE_CONFIGURABLE");
+        if (Object.getOwnPropertyDescriptor(Range.prototype, "insertNode")?.configurable !== false) throw new Error("RANGE_INSERTNODE_CONFIGURABLE");
+        const okHost = document.createElement("div");
+        const okChild = document.createElement("span");
+        okHost.insertAdjacentElement("beforeend", okChild);
+        const okText = document.createTextNode("t");
+        okHost.append(okText);
+        okText.after(document.createElement("span"));
+        if (okHost.children.length !== 2) throw new Error("BENIGN_INSERTION_BROKEN");
         let domImplBlocked = false;
         try { document.implementation.createDocument("http://www.w3.org/1999/xhtml", "iframe", null); } catch { domImplBlocked = true; }
         if (!domImplBlocked) throw new Error("DOMIMPL_IFRAME_NOT_BLOCKED");
@@ -642,6 +655,12 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       1,
       `
       if (typeof RTCPeerConnection !== 'undefined' || typeof Worker !== 'undefined' || typeof DOMParser !== 'undefined' || typeof XSLTProcessor !== 'undefined' || typeof WebAssembly !== 'undefined' || typeof initStrudel !== 'undefined') throw new Error('GLOBALS_NOT_DISABLED');
+      if (navigator.serviceWorker !== undefined) throw new Error('STRUDEL_SW_PRESENT');
+      if (typeof ServiceWorkerContainer !== 'undefined') {
+        let swRegBlocked = false;
+        try { ServiceWorkerContainer.prototype.register.call({}, '/sw.js'); } catch { swRegBlocked = true; }
+        if (!swRegBlocked) throw new Error('STRUDEL_SW_REG_NOT_BLOCKED');
+      }
       if (window.open('about:blank') !== null) throw new Error('WINDOW_OPEN_NOT_NULL');
       let iframeBlocked = false;
       try { document.createElement('iframe'); } catch { iframeBlocked = true; }
@@ -677,6 +696,24 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       }
       sc.width = 1;
       sc.height = 1;
+      // OffscreenCanvas.transferToImageBitmap must be budgeted and release accounting on ImageBitmap.close().
+      const toc = new OffscreenCanvas(4096, 4096);
+      toc.getContext('2d');
+      const keepBms = [];
+      let transferCumBlocked = false;
+      try {
+        for (let i = 0; i < 15; i++) keepBms.push(toc.transferToImageBitmap());
+      } catch {
+        transferCumBlocked = true;
+      }
+      if (!transferCumBlocked || keepBms.length === 0) throw new Error('STRUDEL_TRANSFER_BITMAP_NOT_BUDGETED');
+      for (const bm of keepBms) bm.close();
+      keepBms.length = 0;
+      const afterCloseBm = toc.transferToImageBitmap();
+      if (afterCloseBm.width !== 4096 || afterCloseBm.height !== 4096) throw new Error('STRUDEL_TRANSFER_AFTER_CLOSE_BROKEN');
+      afterCloseBm.close();
+      toc.width = 1;
+      toc.height = 1;
       const keepImgs = [];
       let gfxCumBlocked = false;
       try {
@@ -875,6 +912,9 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
           try { const x = new XMLHttpRequest(); void x.responseXML; } catch { xhrXmlBlocked = true; }
           if (!xhrXmlBlocked) throw new Error('CLI_XHR_XML_NOT_BLOCKED');
           if (window.open('about:blank') !== null) throw new Error('CLI_WINDOW_OPEN_NOT_NULL');
+          if (navigator.serviceWorker !== undefined) throw new Error('CLI_SW_PRESENT');
+          if (Object.getOwnPropertyDescriptor(Element.prototype, 'insertAdjacentElement')?.configurable !== false) throw new Error('CLI_INSERT_ADJ_EL_CONFIGURABLE');
+          if (Object.getOwnPropertyDescriptor(CharacterData.prototype, 'replaceWith')?.configurable !== false) throw new Error('CLI_CHARDATA_CONFIGURABLE');
           let htmlBlocked = false;
           try { document.body.innerHTML = '<iframe></iframe>'; } catch { htmlBlocked = true; }
           if (!htmlBlocked) throw new Error('CLI_INNERHTML_NOT_BLOCKED');

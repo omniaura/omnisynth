@@ -1644,6 +1644,37 @@ test("Pass 14: shared sandbox tag checks, cumulative graphics/WebGL budgets, ADT
   for (let i = 0; i < 4000; i++) adtsBomb.set(bombFrame, i * bombFrame.length);
   assert.equal(estimateEncodedAudioSamples(adtsBomb, MAX_ANALYSIS_AUDIO_SAMPLES, 22050).ok, false);
 
+  // ADTS channel_configuration 0 (PCE-defined channel count) must fail closed even when followed by MP3 bytes.
+  const pceSingle = makeAdtsFrame({ srIdx: 4, chCfg: 0, frameLen: 16 });
+  assert.equal(estimateEncodedAudioSamples(pceSingle, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, false);
+  const pceChainedWithMp3 = new Uint8Array(32 + 417);
+  pceChainedWithMp3.set(pceSingle, 0);
+  pceChainedWithMp3.set(pceSingle, 16);
+  pceChainedWithMp3.set([0xff, 0xfb, 0x90, 0x00], 32);
+  assert.equal(estimateEncodedAudioSamples(pceChainedWithMp3, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, false);
+
+  // ID3v2-prefixed MP3 with an accidental ADTS-looking header before real MP3 frames must fall back to MP3 estimation.
+  const falseAdts = makeAdtsFrame({ srIdx: 4, chCfg: 2, frameLen: 12 });
+  const mp3WithFalseAdts = new Uint8Array(id3Hdr.length + falseAdts.length + 417 * 2);
+  mp3WithFalseAdts.set(id3Hdr, 0);
+  mp3WithFalseAdts.set(falseAdts, id3Hdr.length);
+  mp3WithFalseAdts.set([0xff, 0xfb, 0x90, 0x00], id3Hdr.length + falseAdts.length);
+  mp3WithFalseAdts.set([0xff, 0xfb, 0x90, 0x00], id3Hdr.length + falseAdts.length + 417);
+  const fallbackMp3 = estimateEncodedAudioSamples(mp3WithFalseAdts, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100);
+  assert.equal(fallbackMp3.ok, true);
+  if (fallbackMp3.ok) assert.equal(fallbackMp3.samples, 4608);
+
+  // Long ID3v2-prefixed MP3 (>64 KiB) with a leading false ADTS header also falls back instead of failing ADTS framing.
+  const longMp3WithFalseAdts = new Uint8Array(id3Hdr.length + falseAdts.length + 417 * 170);
+  longMp3WithFalseAdts.set(id3Hdr, 0);
+  longMp3WithFalseAdts.set(falseAdts, id3Hdr.length);
+  for (let i = 0; i < 170; i++) {
+    longMp3WithFalseAdts.set([0xff, 0xfb, 0x90, 0x00], id3Hdr.length + falseAdts.length + i * 417);
+  }
+  const longFallback = estimateEncodedAudioSamples(longMp3WithFalseAdts, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100);
+  assert.equal(longFallback.ok, true);
+  if (longFallback.ok) assert.equal(longFallback.samples, 170 * 2304);
+
   // 5. Main-renderer analyzeAudio rejects crafted oversized WAV, FLAC, and ADTS AAC attachments BEFORE calling Web Audio.
   const bigWav = new Uint8Array(44);
   const bdv = new DataView(bigWav.buffer);

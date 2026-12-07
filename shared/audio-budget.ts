@@ -680,7 +680,7 @@ function skipLeadingId3v2(b: Uint8Array): number {
 function parseAdtsFrameHeader(
   b: Uint8Array,
   pos: number,
-): { frameSize: number; samplesPerFrame: number; channels: number; sampleRate: number } | null {
+): { frameSize: number; samplesPerFrame: number; channels: number; sampleRate: number; pce: boolean } | null {
   if (pos + 7 > b.length) return null;
   // ADTS syncword 0xFFF with MPEG layer == 00 (bits 1..2 of byte 1 are 0).
   if (b[pos] !== 0xff || (b[pos + 1] & 0xf6) !== 0xf0) return null;
@@ -690,14 +690,13 @@ function parseAdtsFrameHeader(
   if (srIdx >= ADTS_SAMPLE_RATES.length) return null;
   const sampleRate = ADTS_SAMPLE_RATES[srIdx];
   const chCfg = ((b[pos + 2] & 0x01) << 2) | ((b[pos + 3] >> 6) & 0x03);
-  if (chCfg === 0) return null; // PCE-defined channel count is not available in the ADTS header.
-  const channels = chCfg === 7 ? 8 : chCfg;
+  const channels = chCfg === 0 ? 0 : chCfg === 7 ? 8 : chCfg;
   const frameSize = ((b[pos + 3] & 0x03) << 11) | (b[pos + 4] << 3) | ((b[pos + 5] >> 5) & 0x07);
   if (frameSize < headerSize || pos + frameSize > b.length) return null;
   const blocks = (b[pos + 6] & 0x03) + 1;
   // Low sample rates (<= 24 kHz) may carry HE-AAC SBR (2048 output samples/block); upper-bound conservatively.
   const blockSamples = sampleRate <= 24000 ? 2048 : 1024;
-  return { frameSize, samplesPerFrame: blocks * blockSamples, channels, sampleRate };
+  return { frameSize, samplesPerFrame: blocks * blockSamples, channels, sampleRate, pce: chCfg === 0 };
 }
 
 function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: number): { ok: true; samples: number } | { ok: false; reason: string } {
@@ -708,15 +707,25 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
   while (pos + 7 <= b.length) {
     const hdr = parseAdtsFrameHeader(b, pos);
     if (hdr) {
-      frames++;
-      skippedNonFrame = 0;
-      const scale = resampleScale(hdr.sampleRate, targetSampleRate);
-      totalSamples += _MathCeil(hdr.samplesPerFrame * hdr.channels * scale);
-      if (!_isFinite(totalSamples) || totalSamples > maxSamples) {
-        return { ok: false, reason: `decoded AAC audio exceeds maximum audio sample budget (${maxSamples} samples)` };
+      if (hdr.pce) {
+        // PCE-defined channel_configuration 0 hides the true channel count inside the payload;
+        // reject fail-closed whenever it terminates the stream or chains to another ADTS header.
+        const nextPos = pos + hdr.frameSize;
+        if (frames > 0 || nextPos === b.length || (nextPos + 7 <= b.length && parseAdtsFrameHeader(b, nextPos) !== null)) {
+          return { ok: false, reason: "ADTS PCE channel_configuration 0 is unsupported" };
+        }
+        // Otherwise treat isolated bytes as non-ADTS so an ID3-prefixed MP3 can fall back cleanly.
+      } else {
+        frames++;
+        skippedNonFrame = 0;
+        const scale = resampleScale(hdr.sampleRate, targetSampleRate);
+        totalSamples += _MathCeil(hdr.samplesPerFrame * hdr.channels * scale);
+        if (!_isFinite(totalSamples) || totalSamples > maxSamples) {
+          return { ok: false, reason: `decoded AAC audio exceeds maximum audio sample budget (${maxSamples} samples)` };
+        }
+        pos += hdr.frameSize;
+        continue;
       }
-      pos += hdr.frameSize;
-      continue;
     }
     if (frames > 0) {
       if (isAllZeroFrom(b, pos)) break;
@@ -727,6 +736,7 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
     pos++;
   }
   if (frames === 0) return { ok: false, reason: "no valid ADTS AAC frames found" };
+  if (skippedNonFrame > 256) return { ok: false, reason: "invalid ADTS AAC framing" };
   return { ok: true, samples: totalSamples };
 }
 
@@ -932,7 +942,7 @@ export function estimateEncodedAudioSamples(
     const syncPos = skipLeadingId3v2(bytes);
     if (syncPos + 7 <= bytes.length && parseAdtsFrameHeader(bytes, syncPos)) {
       const aac = estimateAdtsAac(bytes, maxSamples, targetSampleRate);
-      if (aac.ok || !aac.reason.includes("framing")) return aac;
+      if (aac.ok || (!aac.reason.includes("framing") && !aac.reason.includes("no valid ADTS"))) return aac;
     }
     return estimateMp3(bytes, maxSamples, targetSampleRate);
   }

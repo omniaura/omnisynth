@@ -899,11 +899,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         value(this: OffscreenCanvas) {
           const w = _Number(_ReflectApply(origOffscreenWidthGet, this, []));
           const h = _Number(_ReflectApply(origOffscreenHeightGet, this, []));
-          const rollback = graphicsBudget.reserve(w * h * 4, "transferToImageBitmap");
+          const bytes = _isFinite(w) && _isFinite(h) && w > 0 && h > 0 ? w * h * 4 : 0;
+          const rollback = graphicsBudget.reserve(bytes, "transferToImageBitmap");
           let bm: ImageBitmap | undefined;
           try {
             bm = _ReflectApply(origTransfer, this, []) as ImageBitmap;
-            graphicsBudget.commit(bm, w * h * 4, rollback);
+            graphicsBudget.commit(bm, bytes, rollback);
             return bm;
           } catch (err) {
             rollback();
@@ -920,6 +921,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       });
     }
   }
+
   if (typeof ImageBitmap !== "undefined") {
     const closeDesc = _ObjectGetOwnPropertyDescriptor(ImageBitmap.prototype, "close");
     if (closeDesc && typeof closeDesc.value === "function" && closeDesc.configurable !== false) {

@@ -199,6 +199,27 @@ export function initScript(seed: number): string {
       }
     }
   }
+  if (typeof Navigator !== "undefined") {
+    const swDesc = _getOwnProp(Navigator.prototype, "serviceWorker");
+    if (swDesc && swDesc.configurable !== false) {
+      _defineProperty(Navigator.prototype, "serviceWorker", {
+        configurable: false,
+        enumerable: swDesc.enumerable !== undefined ? swDesc.enumerable : true,
+        get() { return undefined; },
+      });
+    }
+  }
+  if (typeof ServiceWorkerContainer !== "undefined") {
+    const regDesc = _getOwnProp(ServiceWorkerContainer.prototype, "register");
+    if (regDesc && typeof regDesc.value === "function" && regDesc.configurable !== false) {
+      _defineProperty(ServiceWorkerContainer.prototype, "register", {
+        configurable: false,
+        writable: false,
+        enumerable: regDesc.enumerable !== undefined ? regDesc.enumerable : true,
+        value() { throw new Error("ServiceWorker registration is disabled in the render host."); },
+      });
+    }
+  }
   const lockNullOpen = (target) => {
     if (!target) return;
     const desc = _getOwnProp(target, "open");
@@ -422,7 +443,16 @@ export function initScript(seed: number): string {
     guardInsert(Node.prototype, "replaceChild", false);
   }
   if (typeof Element !== "undefined") {
-    for (const m of ["append", "prepend", "after", "before", "replaceWith", "replaceChildren"]) guardInsert(Element.prototype, m, true);
+    for (const m of ["append", "prepend", "after", "before", "replaceWith", "replaceChildren", "insertAdjacentElement"]) guardInsert(Element.prototype, m, true);
+  }
+  if (typeof CharacterData !== "undefined") {
+    for (const m of ["after", "before", "replaceWith"]) guardInsert(CharacterData.prototype, m, true);
+  }
+  if (typeof DocumentType !== "undefined") {
+    for (const m of ["after", "before", "replaceWith"]) guardInsert(DocumentType.prototype, m, true);
+  }
+  if (typeof Range !== "undefined") {
+    guardInsert(Range.prototype, "insertNode", false);
   }
   if (typeof Document !== "undefined") {
     for (const m of ["append", "prepend", "replaceChildren"]) guardInsert(Document.prototype, m, true);
@@ -612,10 +642,13 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
   try {
     const context = await browser.newContext({ acceptDownloads: false });
     const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    const recordFailure = (msg: string) => {
+      if (stats.failures.length < 500) stats.failures.push(msg);
+    };
     await context.addInitScript({ content: initScript(opts.seed ?? 0) });
     // Defense in depth beside the render page's CSP: block WebSockets so untrusted code cannot bypass route() or --offline.
     await context.routeWebSocket("**/*", (ws) => {
-      stats.failures.push(`${ws.url()} (blocked: WebSockets are not allowed in the render host)`);
+      recordFailure(`${ws.url()} (blocked: WebSockets are not allowed in the render host)`);
       log(`websocket blocked: ${ws.url()}`);
       void ws.close({ code: 1008, reason: "WebSockets are blocked in the render host" });
     });
@@ -627,7 +660,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
       if (action === "abort") return route.abort();
       const blocked = allowUrl(url);
       if (blocked) {
-        stats.failures.push(`${url} (blocked: ${blocked})`);
+        recordFailure(`${url} (blocked: ${blocked})`);
         log(`asset blocked: ${url} (${blocked})`);
         return route.abort("blockedbyclient");
       }
@@ -649,7 +682,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
       const page = await context.newPage();
       page.on("popup", (popup) => void popup.close().catch(() => {}));
       page.on("download", (download) => {
-        stats.failures.push(`${download.url()} (blocked: downloads are not allowed in the render host)`);
+        recordFailure(`${download.url()} (blocked: downloads are not allowed in the render host)`);
         log(`download blocked: ${download.suggestedFilename()}`);
         void download.cancel().catch(() => {});
       });

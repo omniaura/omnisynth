@@ -14,12 +14,14 @@ import type { ChatRequest, ProviderId } from "../shared/ipc";
 import { validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
 import {
   buildBudgetedResponse,
+  createBoundedDecompressor,
   createFetchMemoryBudget,
   DEFAULT_FETCH_MAX_CONCURRENT,
   DEFAULT_FETCH_MAX_INFLIGHT_BYTES,
   DEFAULT_FETCH_MAX_QUEUED,
   isInternalHost,
   isInternalIp,
+  parseResponseContentEncoding,
   type FetchMemoryBudget,
 } from "../shared/net.ts";
 
@@ -767,8 +769,18 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
   const appOpts = { appIndexUrl: ctx.appIndexUrl, devUrl: ctx.devUrl };
   const isFromHydra = Boolean(ctx.bridgeOrigin && ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/hydra/`));
   const isFromStrudel = Boolean(ctx.bridgeOrigin && ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/strudel/`));
-  // Never exempt untrusted /hydra/, /strudel/, or blob: worker contexts for devtools:// or chrome-extension:// URLs.
-  if (!isFromHydra && !isFromStrudel && !ctx.frameUrl?.startsWith("blob:") && (u.protocol === "devtools:" || u.protocol === "chrome-extension:")) return false;
+  const isFromMain = Boolean(ctx.frameUrl && isTrustedAppUrl(ctx.frameUrl, appOpts));
+  const isFromDevtools = Boolean(
+    ctx.frameUrl && (ctx.frameUrl.startsWith("devtools:") || ctx.frameUrl.startsWith("chrome-extension:")),
+  );
+  // Only allow devtools:// or chrome-extension:// for DevTools itself, top-level DevTools mainFrame loads,
+  // or the trusted main app frame — never for /hydra/, /strudel/, blob: workers, or unattributed empty frameUrls.
+  if (
+    (u.protocol === "devtools:" || u.protocol === "chrome-extension:") &&
+    (isFromMain || isFromDevtools || (ctx.resourceType === "mainFrame" && !ctx.frameUrl))
+  ) {
+    return false;
+  }
   if (ctx.devUrl) {
     const dev = URL.parse(ctx.devUrl);
     const sourceUrl = ctx.resourceType === "mainFrame" ? ctx.url : ctx.frameUrl;
@@ -789,8 +801,6 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
   if (ctx.resourceType === "mainFrame") {
     return !isTrustedAppUrl(ctx.url, appOpts);
   }
-
-  const isFromMain = Boolean(ctx.frameUrl && isTrustedAppUrl(ctx.frameUrl, appOpts));
 
   if (ctx.resourceType === "subFrame") {
     if (isFromHydra || isFromStrudel) return true;
@@ -916,9 +926,11 @@ export interface PinnedHttpsFetchResult {
 }
 
 const FORWARDED_DESKTOP_REQ_HEADERS = ["accept", "range", "if-none-match", "if-modified-since", "origin"] as const;
+// Never forward raw `content-encoding` to Chromium; any compressed response is boundedly
+// decompressed here before handing bytes to Electron's protocol handler so servers cannot
+// smuggle decompression bombs past MAX_DESKTOP_HTTPS_BYTES / MAX_DESKTOP_HTTPS_INFLIGHT_BYTES.
 const FORWARDED_DESKTOP_RES_HEADERS = [
   "content-type",
-  "content-encoding",
   "access-control-allow-origin",
   "access-control-expose-headers",
   "cache-control",
@@ -973,6 +985,7 @@ function fetchSinglePinnedHttpsHop(
     }
     let settled = false;
     let activeRes: IncomingMessage | undefined;
+    let activeDecompressor: ReturnType<typeof createBoundedDecompressor> | undefined;
     let reservedBytes = 0;
     const releaseHopBytes = () => {
       if (opts.budget && reservedBytes > 0) {
@@ -984,6 +997,7 @@ function fetchSinglePinnedHttpsHop(
       const err = new Error("request aborted");
       req.destroy(err);
       activeRes?.destroy(err);
+      activeDecompressor?.destroy(err);
       done(err);
     };
     const done = (
@@ -1062,6 +1076,12 @@ function fetchSinglePinnedHttpsHop(
           done(new Error(`aggregate pinned HTTPS memory budget exceeded (${opts.budget.maxInFlightBytes} bytes)`));
           return;
         }
+        const encoding = parseResponseContentEncoding(res.headers["content-encoding"]);
+        if (encoding === "unsupported") {
+          res.destroy();
+          done(new Error("unsupported or stacked Content-Encoding"));
+          return;
+        }
         const outHeaders: Record<string, string> = { "x-content-type-options": "nosniff" };
         for (const h of FORWARDED_DESKTOP_RES_HEADERS) {
           const val = res.headers[h];
@@ -1079,11 +1099,12 @@ function fetchSinglePinnedHttpsHop(
 
         const chunks: Buffer[] = [];
         let total = 0;
-        res.on("data", (chunk: Buffer) => {
+        const onOutputChunk = (chunk: Buffer) => {
           if (settled) return;
           if (total + chunk.length > opts.maxBytes) {
             chunks.length = 0;
             res.destroy();
+            activeDecompressor?.destroy();
             done(new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`));
             return;
           }
@@ -1094,14 +1115,15 @@ function fetchSinglePinnedHttpsHop(
             } catch (err) {
               chunks.length = 0;
               res.destroy();
+              activeDecompressor?.destroy();
               done(err instanceof Error ? err : new Error("aggregate pinned HTTPS memory budget exceeded"));
               return;
             }
           }
           total += chunk.length;
           chunks.push(chunk);
-        });
-        res.on("end", () => {
+        };
+        const onOutputEnd = () => {
           if (settled) return;
           let body: Buffer;
           if (chunks.length === 0) {
@@ -1129,8 +1151,62 @@ function fetchSinglePinnedHttpsHop(
             }
           }
           done(null, { status, location: null, headers: outHeaders, body, reservedBytes });
-        });
-        res.on("error", (err) => done(err));
+        };
+
+        if (encoding === "identity") {
+          res.on("data", onOutputChunk);
+          res.on("end", onOutputEnd);
+          res.on("error", (err) => done(err));
+        } else {
+          const decompressor = createBoundedDecompressor(encoding, opts.maxBytes);
+          activeDecompressor = decompressor;
+          let wireTotal = 0;
+          let resEnded = false;
+          decompressor.on("data", onOutputChunk);
+          decompressor.on("end", onOutputEnd);
+          decompressor.on("error", (err: NodeJS.ErrnoException) => {
+            chunks.length = 0;
+            res.destroy();
+            const normalized =
+              err?.code === "ERR_BUFFER_TOO_LARGE"
+                ? new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`)
+                : err;
+            done(normalized);
+          });
+          res.on("data", (wireChunk: Buffer) => {
+            if (settled) return;
+            wireTotal += wireChunk.length;
+            if (wireTotal > opts.maxBytes) {
+              chunks.length = 0;
+              res.destroy();
+              decompressor.destroy();
+              done(new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`));
+              return;
+            }
+            if (!decompressor.write(wireChunk) && typeof res.pause === "function") {
+              res.pause();
+              decompressor.once("drain", () => {
+                if (!settled && typeof res.resume === "function") res.resume();
+              });
+            }
+          });
+          res.on("end", () => {
+            resEnded = true;
+            if (!settled) decompressor.end();
+          });
+          res.on("close", () => {
+            if (!resEnded && !settled) {
+              chunks.length = 0;
+              decompressor.destroy();
+              done(new Error("response stream closed prematurely"));
+            }
+          });
+          res.on("error", (err) => {
+            chunks.length = 0;
+            decompressor.destroy();
+            done(err);
+          });
+        }
       },
     );
 
@@ -1139,6 +1215,7 @@ function fetchSinglePinnedHttpsHop(
       err.name = "TimeoutError";
       req.destroy(err);
       activeRes?.destroy(err);
+      activeDecompressor?.destroy(err);
       done(err);
     }, opts.timeoutMs);
 

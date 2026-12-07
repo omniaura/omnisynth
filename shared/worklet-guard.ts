@@ -117,7 +117,6 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     "in",
     "instanceof",
     "new",
-    "of",
     "await",
     "yield",
     "do",
@@ -137,15 +136,15 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     "in",
     "instanceof",
     "new",
-    "of",
     "await",
     "yield",
+    "extends",
   ]) {
     OBJ_KEYWORDS[kw] = true;
   }
 
   const CONTROL_PAREN_KEYWORDS = _ObjectCreate(null) as Record<string, true>;
-  for (const kw of ["if", "while", "for", "with"]) {
+  for (const kw of ["if", "while", "with"]) {
     CONTROL_PAREN_KEYWORDS[kw] = true;
   }
 
@@ -221,12 +220,17 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     const tokens: Tok[] = [];
     let tokCount = 0;
 
-    // Brace stack entries: "block" | "expr" | "template"
+    // Brace stack entries: "block" | "expr" | "expr-block" | "template"
     const braceStack: Record<number, string> = _ObjectCreate(null);
     let braceLen = 0;
-    // Paren stack entries: "control" | "block-header" | "expr"
+    // Paren stack entries: "control" | "for" | "block-header" | "fn-expr-params" | "expr"
     const parenStack: Record<number, string> = _ObjectCreate(null);
     let parenLen = 0;
+    const forHasSemi: Record<number, boolean> = _ObjectCreate(null);
+    const forBaseDepth: Record<number, number> = _ObjectCreate(null);
+    // Depths of pending `ClassExpression` headers whose opening `{` begins an expression class body.
+    const classExprStack: Record<number, number> = _ObjectCreate(null);
+    let classExprLen = 0;
     let bracketDepth = 0;
     // Track pending `?` ternary count per nesting depth so ternary colons
     // (`flag ? { a: 1 } : {}`) are distinguished accurately from labeled
@@ -238,6 +242,47 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let prevKind: "none" | "ident" | "string" | "punct" | "other" = "none";
     let prevValue = "";
     let prevColonWasExpr = false;
+    let prevWasObjKw = false;
+    let prevWasExport = false;
+    let prevWasExportDefault = false;
+    let prevWasFor = false;
+    let prevWasForAwait = false;
+    let prevAsyncWasExpr = false;
+    let prevParenWasFnExpr = false;
+    // State machine for `FunctionExpression` headers between `function` and `(`:
+    // 0 = none, 1 = saw `function`, 2 = saw `*`, 3 = saw optional name.
+    let fnExprHeader = 0;
+    let sawLineTerm = false;
+
+    const resetTransientState = () => {
+      prevWasObjKw = false;
+      prevWasExport = false;
+      prevWasExportDefault = false;
+      prevWasFor = false;
+      prevWasForAwait = false;
+      prevAsyncWasExpr = false;
+      prevParenWasFnExpr = false;
+      fnExprHeader = 0;
+      sawLineTerm = false;
+    };
+
+    const isExprPosForFnClass = (): boolean => {
+      if (prevWasExport || prevWasExportDefault) return false;
+      if (braceLen > 0 && braceStack[braceLen - 1] === "expr" && prevKind === "punct" && (prevValue === "{" || prevValue === ",")) {
+        return false;
+      }
+      if (prevKind === "punct") {
+        if (prevValue === ":") return prevColonWasExpr;
+        return prevValue === "${" || prevValue === "=>" || Boolean(OBJ_PUNCT[prevValue]);
+      }
+      return prevKind === "ident" && prevWasObjKw;
+    };
+
+    const pruneClassExprDepth = (depth: number) => {
+      while (classExprLen > 0 && classExprStack[classExprLen - 1] > depth) {
+        classExprLen--;
+      }
+    };
 
     let i = 0;
     // Skip leading shebang (`#!...`) if present.
@@ -329,6 +374,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const c = ch(i);
         if (c === 96) {
           i++;
+          resetTransientState();
           exprAllowed = false;
           prevKind = "other";
           prevValue = "`";
@@ -342,6 +388,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           i += 2;
           braceStack[braceLen++] = "template";
           ternaryStack[braceLen + parenLen + bracketDepth] = 0;
+          resetTransientState();
           exprAllowed = true;
           prevKind = "punct";
           prevValue = "${";
@@ -355,6 +402,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     while (i < len) {
       const c = ch(i);
       if (isWs(c)) {
+        if (isLineTerm(c)) sawLineTerm = true;
         i++;
         continue;
       }
@@ -374,6 +422,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             closed = true;
             break;
           }
+          if (isLineTerm(ch(i))) sawLineTerm = true;
           i++;
         }
         if (!closed) throw new _Error("Unterminated block comment in worklet module.");
@@ -407,6 +456,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         if (!closed) throw new _Error("Unterminated regular expression literal in worklet module.");
         while (i < len && isIdentPart(ch(i))) i++;
         pushTok("other", "/re/", curDepth, start, i);
+        resetTransientState();
         exprAllowed = false;
         prevKind = "other";
         prevValue = "/re/";
@@ -418,6 +468,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         const strVal = readString(c);
         pushTok("string", strVal, curDepth, start, i);
+        resetTransientState();
         exprAllowed = false;
         prevKind = "string";
         prevValue = strVal;
@@ -450,6 +501,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           break;
         }
         pushTok("other", "0", curDepth, start, i);
+        resetTransientState();
         exprAllowed = false;
         prevKind = "other";
         prevValue = "0";
@@ -477,7 +529,47 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         }
         const word = sub(start, i);
         pushTok("ident", word, curDepth, start, i);
-        exprAllowed = prevValue !== "." && Boolean(EXPR_KEYWORDS[word]);
+        const prevWasMember = prevKind === "punct" && (prevValue === "." || prevValue === "#");
+        const isForOf =
+          !prevWasMember &&
+          word === "of" &&
+          parenLen > 0 &&
+          parenStack[parenLen - 1] === "for" &&
+          !forHasSemi[parenLen - 1] &&
+          braceLen + bracketDepth === forBaseDepth[parenLen - 1] &&
+          ((prevKind === "ident" &&
+            prevValue !== "var" &&
+            prevValue !== "let" &&
+            prevValue !== "const" &&
+            prevValue !== "await") ||
+            (prevKind === "punct" && (prevValue === "]" || prevValue === "}" || prevValue === ")")));
+        const isExportDefault = !prevWasMember && word === "default" && prevWasExport;
+        const isFnExpr =
+          !prevWasMember &&
+          word === "function" &&
+          (prevKind === "ident" && prevValue === "async" && !sawLineTerm
+            ? prevAsyncWasExpr
+            : isExprPosForFnClass());
+        const isClassExpr = !prevWasMember && word === "class" && isExprPosForFnClass();
+        const nextAsyncWasExpr = !prevWasMember && word === "async" && isExprPosForFnClass();
+        const nextForAwait = !prevWasMember && word === "await" && prevWasFor;
+        const nextFnHeader = isFnExpr
+          ? 1
+          : fnExprHeader === 1 || fnExprHeader === 2
+            ? 3
+            : 0;
+        if (isClassExpr) {
+          classExprStack[classExprLen++] = curDepth;
+        }
+        resetTransientState();
+        exprAllowed = (!prevWasMember && Boolean(EXPR_KEYWORDS[word])) || isForOf || isExportDefault;
+        prevWasObjKw = (!prevWasMember && Boolean(OBJ_KEYWORDS[word])) || isForOf || isExportDefault;
+        prevWasExport = !prevWasMember && word === "export";
+        prevWasExportDefault = isExportDefault;
+        prevWasFor = !prevWasMember && word === "for";
+        prevWasForAwait = nextForAwait;
+        prevAsyncWasExpr = nextAsyncWasExpr;
+        fnExprHeader = nextFnHeader;
         prevKind = "ident";
         prevValue = word;
         continue;
@@ -490,10 +582,20 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const isObjBrace =
           (prevKind === "punct" &&
             (prevValue === ":" ? prevColonWasExpr : prevValue === "${" || Boolean(OBJ_PUNCT[prevValue]))) ||
-          (prevKind === "ident" && Boolean(OBJ_KEYWORDS[prevValue]));
-        braceStack[braceLen++] = isObjBrace ? "expr" : "block";
+          (prevKind === "ident" && prevWasObjKw);
+        let braceKind = "block";
+        if (isObjBrace) {
+          braceKind = "expr";
+        } else if (prevParenWasFnExpr) {
+          braceKind = "expr-block";
+        } else if (classExprLen > 0 && classExprStack[classExprLen - 1] === curDepth) {
+          classExprLen--;
+          braceKind = "expr-block";
+        }
+        braceStack[braceLen++] = braceKind;
         ternaryStack[braceLen + parenLen + bracketDepth] = 0;
         i++;
+        resetTransientState();
         exprAllowed = true;
         prevKind = "punct";
         prevValue = "{";
@@ -503,11 +605,14 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         i++;
         const closedKind = braceLen > 0 ? braceStack[--braceLen] : "block";
+        const nextDepth = braceLen + parenLen + bracketDepth;
+        pruneClassExprDepth(nextDepth);
         if (closedKind === "template") {
           scanTemplateSegment();
           continue;
         }
-        pushTok("punct", "}", braceLen + parenLen + bracketDepth, start, i);
+        pushTok("punct", "}", nextDepth, start, i);
+        resetTransientState();
         exprAllowed = closedKind === "block";
         prevKind = "punct";
         prevValue = "}";
@@ -519,13 +624,23 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         pushTok("punct", "(", curDepth, start, start + 1);
         let pKind = "expr";
-        if (prevKind === "ident") {
-          if (CONTROL_PAREN_KEYWORDS[prevValue]) pKind = "control";
-          else if (BLOCK_AFTER_PAREN_KEYWORDS[prevValue]) pKind = "block-header";
+        if (fnExprHeader > 0) {
+          pKind = "fn-expr-params";
+        } else if (prevKind === "ident") {
+          if (prevWasFor || prevWasForAwait) {
+            pKind = "for";
+            forHasSemi[parenLen] = false;
+            forBaseDepth[parenLen] = braceLen + bracketDepth;
+          } else if (CONTROL_PAREN_KEYWORDS[prevValue]) {
+            pKind = "control";
+          } else if (BLOCK_AFTER_PAREN_KEYWORDS[prevValue]) {
+            pKind = "block-header";
+          }
         }
         parenStack[parenLen++] = pKind;
         ternaryStack[braceLen + parenLen + bracketDepth] = 0;
         i++;
+        resetTransientState();
         exprAllowed = true;
         prevKind = "punct";
         prevValue = "(";
@@ -535,8 +650,12 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         i++;
         const closedParen = parenLen > 0 ? parenStack[--parenLen] : "expr";
-        pushTok("punct", ")", braceLen + parenLen + bracketDepth, start, i);
-        exprAllowed = closedParen === "control";
+        const nextDepth = braceLen + parenLen + bracketDepth;
+        pruneClassExprDepth(nextDepth);
+        pushTok("punct", ")", nextDepth, start, i);
+        resetTransientState();
+        exprAllowed = closedParen === "control" || closedParen === "for";
+        prevParenWasFnExpr = closedParen === "fn-expr-params";
         prevKind = "punct";
         prevValue = ")";
         continue;
@@ -549,6 +668,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         bracketDepth++;
         ternaryStack[braceLen + parenLen + bracketDepth] = 0;
         i++;
+        resetTransientState();
         exprAllowed = true;
         prevKind = "punct";
         prevValue = "[";
@@ -558,7 +678,10 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         if (bracketDepth > 0) bracketDepth--;
         i++;
-        pushTok("punct", "]", braceLen + parenLen + bracketDepth, start, i);
+        const nextDepth = braceLen + parenLen + bracketDepth;
+        pruneClassExprDepth(nextDepth);
+        pushTok("punct", "]", nextDepth, start, i);
+        resetTransientState();
         exprAllowed = false;
         prevKind = "punct";
         prevValue = "]";
@@ -570,6 +693,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         i += 2;
         pushTok("punct", "=>", curDepth, start, i);
+        resetTransientState();
         exprAllowed = true;
         prevKind = "punct";
         prevValue = "=>";
@@ -580,6 +704,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const op = c === 43 ? "++" : "--";
         i += 2;
         pushTok("punct", op, curDepth, start, i);
+        resetTransientState();
         prevKind = "punct";
         prevValue = op;
         continue;
@@ -588,6 +713,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         i += 3;
         pushTok("punct", "...", curDepth, start, i);
+        resetTransientState();
         exprAllowed = true;
         prevKind = "punct";
         prevValue = "...";
@@ -597,6 +723,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         i += 2;
         pushTok("punct", "??", curDepth, start, i);
+        resetTransientState();
         exprAllowed = true;
         prevKind = "punct";
         prevValue = "??";
@@ -606,6 +733,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         i += 2;
         pushTok("punct", "?.", curDepth, start, i);
+        resetTransientState();
         exprAllowed = false;
         prevKind = "punct";
         prevValue = ".";
@@ -616,7 +744,13 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       const p = _fromCharCode(c);
       i++;
       pushTok("punct", p, curDepth, start, i);
-      if (c === 63) {
+      const nextFnHeader = c === 42 && fnExprHeader === 1 ? 2 : 0;
+      if (c === 59) {
+        if (parenLen > 0 && parenStack[parenLen - 1] === "for" && braceLen + bracketDepth === forBaseDepth[parenLen - 1]) {
+          forHasSemi[parenLen - 1] = true;
+        }
+        pruneClassExprDepth(curDepth);
+      } else if (c === 63) {
         ternaryStack[curDepth] = (ternaryStack[curDepth] || 0) + 1;
       } else if (c === 58) {
         const hasTernary = (ternaryStack[curDepth] || 0) > 0;
@@ -628,6 +762,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           prevColonWasExpr = inObj;
         }
       }
+      resetTransientState();
+      fnExprHeader = nextFnHeader;
       exprAllowed = Boolean(EXPR_PUNCT[p]);
       prevKind = "punct";
       prevValue = p;
@@ -683,7 +819,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     for (let t = 0; t < tokCount; t++) {
       const tok = tokens[t];
       const prev = t > 0 ? tokens[t - 1] : null;
-      const isPropAccess = prev !== null && prev.kind === "punct" && (prev.value === "." || prev.value === "?.");
+      const isPropAccess =
+        prev !== null && prev.kind === "punct" && (prev.value === "." || prev.value === "?." || prev.value === "#");
 
       if (tok.kind === "ident" && tok.value === "import" && !isPropAccess) {
         if (t + 1 < tokCount && tokens[t + 1].kind === "punct" && tokens[t + 1].value === "(") {

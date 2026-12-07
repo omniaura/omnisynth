@@ -4,6 +4,14 @@
  * request filter (DNS-rebinding SSRF protection).
  */
 import { isIP } from "node:net";
+import {
+  createBrotliDecompress,
+  createGunzip,
+  createInflate,
+  type BrotliDecompress,
+  type Gunzip,
+  type Inflate,
+} from "node:zlib";
 
 function parseIpv4(ip: string): [number, number, number, number] | null {
   const parts = ip.split(".");
@@ -190,6 +198,46 @@ export function createFetchMemoryBudget(opts: {
       inFlight = Math.max(0, inFlight - bytes);
     },
   };
+}
+
+export type SupportedContentEncoding = "identity" | "gzip" | "deflate" | "br";
+
+/**
+ * Parse a response `Content-Encoding` header fail-closed: allows `identity` or a
+ * single standard encoding (`gzip`/`x-gzip`, `deflate`, `br`), and rejects stacked
+ * or unrecognized encodings so servers cannot smuggle decompression bombs.
+ */
+export function parseResponseContentEncoding(
+  raw: string | string[] | undefined,
+): SupportedContentEncoding | "unsupported" {
+  if (raw === undefined) return "identity";
+  const list = Array.isArray(raw) ? raw : [raw];
+  const parts: string[] = [];
+  for (const item of list) {
+    for (const token of item.split(",")) {
+      const trimmed = token.trim().toLowerCase();
+      if (trimmed) parts.push(trimmed);
+    }
+  }
+  if (parts.length === 0) return "identity";
+  if (parts.length > 1) return "unsupported";
+  const enc = parts[0];
+  if (enc === "identity") return "identity";
+  if (enc === "gzip" || enc === "x-gzip") return "gzip";
+  if (enc === "deflate") return "deflate";
+  if (enc === "br") return "br";
+  return "unsupported";
+}
+
+/** Create a Node zlib streaming decompressor capped at `maxBytes` decompressed output. */
+export function createBoundedDecompressor(
+  encoding: Exclude<SupportedContentEncoding, "identity">,
+  maxBytes: number,
+): Gunzip | Inflate | BrotliDecompress {
+  const opts = { maxOutputLength: maxBytes };
+  if (encoding === "gzip") return createGunzip(opts);
+  if (encoding === "deflate") return createInflate(opts);
+  return createBrotliDecompress(opts);
 }
 
 export interface BudgetedResponseInput {

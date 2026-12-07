@@ -25,6 +25,8 @@ import * as Tone from "tone";
 import { AudioEngine, type SongFile } from "../../src/engine/engine";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS } from "../../src/engine/presets";
 import { installAudioAllocationGuards } from "../../shared/audio-budget.ts";
+import { installUntrustedFrameSandbox } from "../../shared/frame-sandbox.ts";
+import { installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts";
 
 declare global {
   interface Window {
@@ -78,10 +80,12 @@ const _btoa = globalThis.btoa.bind(globalThis);
 const _fromCharCode = String.fromCharCode;
 const _reseed = window.__omnisynthReseed;
 let _chordFn: ((s: string) => { voicing(): StrudelPattern }) | undefined;
-// Bound untrusted script AudioBuffer/OfflineAudioContext/decodeAudioData allocations under a
-// cumulative live 32M-sample budget (released on GC, rolled back on native failure) while
-// preserving @strudel/soundfonts null-on-error callback behavior and captured `_OfflineAudioContext`
-// for renderVoices()/renderTone() (subject to MAX_PAGE_STEREO_FRAMES).
+// Lock realm/DOM escape surfaces, cap graphics/WebGL/WASM memory, and bound untrusted script
+// AudioBuffer/OfflineAudioContext/decodeAudioData allocations under a cumulative live 32M-sample budget
+// (preserving @strudel/soundfonts null-on-error callback behavior and captured `_OfflineAudioContext`
+// for renderVoices()/renderTone(), subject to MAX_PAGE_STEREO_FRAMES).
+installUntrustedFrameSandbox({ label: "the render host" });
+installGraphicsAllocationGuards();
 installAudioAllocationGuards({
   soundfontNullOnError: true,
   OfflineAudioContextCtor: _OfflineAudioContext,

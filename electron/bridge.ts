@@ -250,6 +250,9 @@ export class Bridge {
     if (!isAllowedBridgeHost(req.headers.host, port, { strictLoopbackIp: Boolean(frame) })) {
       return json(res, 403, { error: "forbidden_origin" });
     }
+    if (req.headers["service-worker"]) {
+      return json(res, 403, { error: "forbidden_service_worker" });
+    }
     if (req.method === "GET" && frame) {
       return serveFrame(frame, url.pathname, res);
     }

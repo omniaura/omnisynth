@@ -86,6 +86,11 @@ export function serve(headScript?: string, opts: { allowHttpOrigins?: string[] }
       res.end();
       return;
     }
+    if (req.headers["service-worker"]) {
+      res.statusCode = 403;
+      res.end();
+      return;
+    }
     if (req.method !== "GET" && req.method !== "HEAD") {
       res.setHeader("Allow", "GET, HEAD");
       res.statusCode = 405;
@@ -173,8 +178,8 @@ export function initScript(seed: number): string {
   const _Blob = typeof Blob === "function" ? Blob : null;
   const _createObjectURL = typeof URL !== "undefined" && typeof URL.createObjectURL === "function" ? URL.createObjectURL.bind(URL) : null;
   const _revokeObjectURL = typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function" ? URL.revokeObjectURL.bind(URL) : null;
-  // Disable WebRTC, Worker, and DOMParser constructors before untrusted page/Strudel scripts execute so code
-  // cannot bypass --offline, CSP, or route()/protocol handlers via UDP STUN, TCP TURN, workers, or child realms.
+  // Disable WebRTC, Worker, DOM/XSLT parser, and File System picker constructors before untrusted scripts execute
+  // so code cannot bypass --offline, CSP, or route()/protocol handlers via UDP STUN, TCP TURN, workers, or child realms.
   for (const key of [
     "RTCPeerConnection",
     "webkitRTCPeerConnection",
@@ -183,7 +188,12 @@ export function initScript(seed: number): string {
     "RTCIceGatherer",
     "Worker",
     "SharedWorker",
+    "WebAssembly",
     "DOMParser",
+    "XSLTProcessor",
+    "showOpenFilePicker",
+    "showSaveFilePicker",
+    "showDirectoryPicker",
   ]) {
     try {
       _defineProperty(globalThis, key, { value: undefined, writable: false, configurable: false, enumerable: false });
@@ -194,9 +204,92 @@ export function initScript(seed: number): string {
       }
     }
   }
-  // Block child-frame creation (about:blank iframes regain unpatched RTCPeerConnection/Worker in Electron)
-  // and raw HTML injection APIs before any untrusted code runs.
+  if (typeof Navigator !== "undefined") {
+    const swDesc = _getOwnProp(Navigator.prototype, "serviceWorker");
+    if (swDesc && swDesc.configurable !== false) {
+      _defineProperty(Navigator.prototype, "serviceWorker", {
+        configurable: false,
+        enumerable: swDesc.enumerable !== undefined ? swDesc.enumerable : true,
+        get() { return undefined; },
+      });
+    }
+  }
+  if (typeof ServiceWorkerContainer !== "undefined") {
+    const regDesc = _getOwnProp(ServiceWorkerContainer.prototype, "register");
+    if (regDesc && typeof regDesc.value === "function" && regDesc.configurable !== false) {
+      _defineProperty(ServiceWorkerContainer.prototype, "register", {
+        configurable: false,
+        writable: false,
+        enumerable: regDesc.enumerable !== undefined ? regDesc.enumerable : true,
+        value() { throw new Error("ServiceWorker registration is disabled in the render host."); },
+      });
+    }
+  }
+  const lockNullOpen = (target) => {
+    if (!target) return;
+    const desc = _getOwnProp(target, "open");
+    if (!desc || desc.configurable === false) return;
+    _defineProperty(target, "open", {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable !== undefined ? desc.enumerable : true,
+      value() { return null; },
+    });
+  };
+  lockNullOpen(globalThis);
+  if (typeof Window !== "undefined") lockNullOpen(Window.prototype);
+  const origNodeTypeGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "nodeType")?.get : undefined;
+  const origElementLocalNameGet = typeof Element !== "undefined" ? _getOwnProp(Element.prototype, "localName")?.get : undefined;
+  const origElementQuerySelector = typeof Element !== "undefined" ? _getOwnProp(Element.prototype, "querySelector")?.value : undefined;
+  const origFragQuerySelector = typeof DocumentFragment !== "undefined" ? _getOwnProp(DocumentFragment.prototype, "querySelector")?.value : undefined;
+  const origDocQuerySelector = typeof Document !== "undefined" ? _getOwnProp(Document.prototype, "querySelector")?.value : undefined;
+  if (typeof XMLHttpRequest !== "undefined") {
+    const xp = XMLHttpRequest.prototype;
+    const rtDesc = _getOwnProp(xp, "responseType");
+    if (rtDesc && rtDesc.get && rtDesc.set && rtDesc.configurable !== false) {
+      const origGet = rtDesc.get;
+      const origSet = rtDesc.set;
+      _defineProperty(xp, "responseType", {
+        configurable: false,
+        enumerable: rtDesc.enumerable !== undefined ? rtDesc.enumerable : true,
+        get() { return _reflectApply(origGet, this, []); },
+        set(v) {
+          if (_reflectApply(_toLower, _String(v), []) === "document") {
+            throw new Error("XMLHttpRequest document responses are disabled in the render host.");
+          }
+          _reflectApply(origSet, this, [v]);
+        },
+      });
+    }
+    const xmlDesc = _getOwnProp(xp, "responseXML");
+    if (xmlDesc && xmlDesc.configurable !== false) {
+      _defineProperty(xp, "responseXML", {
+        configurable: false,
+        enumerable: xmlDesc.enumerable !== undefined ? xmlDesc.enumerable : true,
+        get() { throw new Error("XMLHttpRequest.responseXML is disabled in the render host."); },
+      });
+    }
+    const respDesc = _getOwnProp(xp, "response");
+    if (respDesc && respDesc.get && respDesc.configurable !== false) {
+      const origGet = respDesc.get;
+      _defineProperty(xp, "response", {
+        configurable: false,
+        enumerable: respDesc.enumerable !== undefined ? respDesc.enumerable : true,
+        get() {
+          const val = _reflectApply(origGet, this, []);
+          if (origNodeTypeGet && val && typeof val === "object") {
+            let nt = 0;
+            try { nt = _reflectApply(origNodeTypeGet, val, []); } catch { nt = 0; }
+            if (nt === 9) throw new Error("XMLHttpRequest document responses are disabled in the render host.");
+          }
+          return val;
+        },
+      });
+    }
+  }
+  // Block child-frame creation (about:blank iframes regain unpatched realms) and raw HTML injection APIs.
   const BLOCKED_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe"]);
+  const BLOCKED_SEL = "iframe,frame,object,embed,portal,fencedframe,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME";
   const isBlockedTag = (name) => {
     const lower = _reflectApply(_toLower, name, []);
     const colon = _reflectApply(_lastIndexOf, lower, [":"]);
@@ -231,15 +324,18 @@ export function initScript(seed: number): string {
     lockHtmlSetter(Element.prototype, "outerHTML");
     lockDisabledMethod(Element.prototype, "insertAdjacentHTML", "insertAdjacentHTML");
     lockDisabledMethod(Element.prototype, "setHTMLUnsafe", "setHTMLUnsafe");
+    lockDisabledMethod(Element.prototype, "setHTML", "setHTML");
   }
   if (typeof ShadowRoot !== "undefined") {
     lockHtmlSetter(ShadowRoot.prototype, "innerHTML");
     lockDisabledMethod(ShadowRoot.prototype, "setHTMLUnsafe", "ShadowRoot.setHTMLUnsafe");
+    lockDisabledMethod(ShadowRoot.prototype, "setHTML", "ShadowRoot.setHTML");
   }
   if (typeof Document !== "undefined") {
     lockDisabledMethod(Document, "parseHTMLUnsafe", "Document.parseHTMLUnsafe");
     lockDisabledMethod(Document.prototype, "write", "document.write");
     lockDisabledMethod(Document.prototype, "writeln", "document.writeln");
+    lockDisabledMethod(Document.prototype, "open", "document.open");
     const ceDesc = _getOwnProp(Document.prototype, "createElement");
     if (ceDesc && typeof ceDesc.value === "function" && ceDesc.configurable !== false) {
       const origCreateElement = ceDesc.value;
@@ -270,8 +366,104 @@ export function initScript(seed: number): string {
       });
     }
   }
+  if (typeof DOMImplementation !== "undefined") {
+    const cdDesc = _getOwnProp(DOMImplementation.prototype, "createDocument");
+    if (cdDesc && typeof cdDesc.value === "function" && cdDesc.configurable !== false) {
+      const origCreateDoc = cdDesc.value;
+      _defineProperty(DOMImplementation.prototype, "createDocument", {
+        configurable: false,
+        writable: false,
+        enumerable: cdDesc.enumerable !== undefined ? cdDesc.enumerable : true,
+        value(ns, qualifiedName, doctype) {
+          const nsStr = ns == null ? null : _String(ns);
+          const nameStr = qualifiedName == null ? null : _String(qualifiedName);
+          if (nameStr && isBlockedTag(nameStr)) throw new Error("Creating <" + nameStr + "> elements is disabled in the render host.");
+          return arguments.length >= 3 ? _reflectApply(origCreateDoc, this, [nsStr, nameStr, doctype]) : _reflectApply(origCreateDoc, this, [nsStr, nameStr]);
+        },
+      });
+    }
+  }
   if (typeof Range !== "undefined") {
     lockDisabledMethod(Range.prototype, "createContextualFragment", "Range.createContextualFragment");
+  }
+  const lockNullGetter = (proto, prop) => {
+    if (!proto) return;
+    const desc = _getOwnProp(proto, prop);
+    if (!desc || desc.configurable === false) return;
+    _defineProperty(proto, prop, { configurable: false, enumerable: desc.enumerable !== undefined ? desc.enumerable : true, get() { return null; } });
+  };
+  const lockNullMethod = (proto, method) => {
+    if (!proto) return;
+    const desc = _getOwnProp(proto, method);
+    if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+    _defineProperty(proto, method, { configurable: false, writable: false, enumerable: desc.enumerable !== undefined ? desc.enumerable : true, value() { return null; } });
+  };
+  for (const proto of [
+    typeof HTMLIFrameElement !== "undefined" ? HTMLIFrameElement.prototype : undefined,
+    typeof HTMLFrameElement !== "undefined" ? HTMLFrameElement.prototype : undefined,
+    typeof HTMLObjectElement !== "undefined" ? HTMLObjectElement.prototype : undefined,
+    typeof HTMLEmbedElement !== "undefined" ? HTMLEmbedElement.prototype : undefined,
+  ]) {
+    lockNullGetter(proto, "contentWindow");
+    lockNullGetter(proto, "contentDocument");
+    lockNullMethod(proto, "getSVGDocument");
+  }
+  const assertNoBlockedNode = (candidate) => {
+    if (!origNodeTypeGet || !candidate || typeof candidate !== "object") return;
+    let nt = 0;
+    try { nt = _reflectApply(origNodeTypeGet, candidate, []); } catch { return; }
+    if (nt === 1) {
+      if (origElementLocalNameGet) {
+        const local = _String(_reflectApply(origElementLocalNameGet, candidate, []));
+        if (isBlockedTag(local)) throw new Error("Inserting <" + local + "> elements is disabled in the render host.");
+      }
+      if (typeof origElementQuerySelector === "function" && _reflectApply(origElementQuerySelector, candidate, [BLOCKED_SEL])) {
+        throw new Error("Inserting embedded frame/object elements is disabled in the render host.");
+      }
+    } else if (nt === 11 && typeof origFragQuerySelector === "function" && _reflectApply(origFragQuerySelector, candidate, [BLOCKED_SEL])) {
+      throw new Error("Inserting embedded frame/object elements is disabled in the render host.");
+    } else if (nt === 9 && typeof origDocQuerySelector === "function" && _reflectApply(origDocQuerySelector, candidate, [BLOCKED_SEL])) {
+      throw new Error("Inserting embedded frame/object elements is disabled in the render host.");
+    }
+  };
+  const guardInsert = (proto, method, allArgs) => {
+    if (!proto) return;
+    const desc = _getOwnProp(proto, method);
+    if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+    const orig = desc.value;
+    _defineProperty(proto, method, {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable !== undefined ? desc.enumerable : true,
+      value() {
+        if (allArgs) { for (let i = 0; i < arguments.length; i++) assertNoBlockedNode(arguments[i]); }
+        else if (arguments.length > 0) assertNoBlockedNode(arguments[0]);
+        return _reflectApply(orig, this, arguments);
+      },
+    });
+  };
+  if (typeof Node !== "undefined") {
+    guardInsert(Node.prototype, "appendChild", false);
+    guardInsert(Node.prototype, "insertBefore", false);
+    guardInsert(Node.prototype, "replaceChild", false);
+  }
+  if (typeof Element !== "undefined") {
+    for (const m of ["append", "prepend", "after", "before", "replaceWith", "replaceChildren", "insertAdjacentElement"]) guardInsert(Element.prototype, m, true);
+  }
+  if (typeof CharacterData !== "undefined") {
+    for (const m of ["after", "before", "replaceWith"]) guardInsert(CharacterData.prototype, m, true);
+  }
+  if (typeof DocumentType !== "undefined") {
+    for (const m of ["after", "before", "replaceWith"]) guardInsert(DocumentType.prototype, m, true);
+  }
+  if (typeof Range !== "undefined") {
+    guardInsert(Range.prototype, "insertNode", false);
+  }
+  if (typeof Document !== "undefined") {
+    for (const m of ["append", "prepend", "replaceChildren"]) guardInsert(Document.prototype, m, true);
+  }
+  if (typeof DocumentFragment !== "undefined") {
+    for (const m of ["append", "prepend", "replaceChildren"]) guardInsert(DocumentFragment.prototype, m, true);
   }
   const proto = globalThis.AudioWorklet && AudioWorklet.prototype;
   if (!proto || proto.__omnisynthPatched) return;
@@ -453,12 +645,15 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     throw new Error(`could not launch headless Chromium (${(error as Error).message.split("\n")[0]}). Install it with: omnisynth setup, or set OMNISYNTH_CHROMIUM to a Chrome/Chromium binary.`);
   }
   try {
-    const context = await browser.newContext();
+    const context = await browser.newContext({ acceptDownloads: false, serviceWorkers: "block" });
     const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    const recordFailure = (msg: string) => {
+      if (stats.failures.length < 500) stats.failures.push(msg);
+    };
     await context.addInitScript({ content: initScript(opts.seed ?? 0) });
     // Defense in depth beside the render page's CSP: block WebSockets so untrusted code cannot bypass route() or --offline.
     await context.routeWebSocket("**/*", (ws) => {
-      stats.failures.push(`${ws.url()} (blocked: WebSockets are not allowed in the render host)`);
+      recordFailure(`${ws.url()} (blocked: WebSockets are not allowed in the render host)`);
       log(`websocket blocked: ${ws.url()}`);
       void ws.close({ code: 1008, reason: "WebSockets are blocked in the render host" });
     });
@@ -470,7 +665,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
       if (action === "abort") return route.abort();
       const blocked = allowUrl(url);
       if (blocked) {
-        stats.failures.push(`${url} (blocked: ${blocked})`);
+        recordFailure(`${url} (blocked: ${blocked})`);
         log(`asset blocked: ${url} (${blocked})`);
         return route.abort("blockedbyclient");
       }
@@ -491,6 +686,11 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     const openPage = async () => {
       const page = await context.newPage();
       page.on("popup", (popup) => void popup.close().catch(() => {}));
+      page.on("download", (download) => {
+        recordFailure(`${download.url()} (blocked: downloads are not allowed in the render host)`);
+        log(`download blocked: ${download.suggestedFilename()}`);
+        void download.cancel().catch(() => {});
+      });
       page.on("pageerror", (error) => log(`page error: ${error.message}`));
       await page.goto(`${origin}/index.html`);
       await page.waitForFunction(() => document.title === "omnisynth-render-ready", undefined, { timeout: 30000 });

@@ -658,7 +658,9 @@ function parseMpegFrameHeader(b: Uint8Array, pos: number): { frameSize: number; 
   return { frameSize, samplesPerFrame, channels: chMode === 3 ? 1 : 2, sampleRate: sr };
 }
 
-function estimateMp3(b: Uint8Array, maxSamples: number, targetSampleRate: number): { ok: true; samples: number } | { ok: false; reason: string } {
+const ADTS_SAMPLE_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+
+function skipLeadingId3v2(b: Uint8Array): number {
   let pos = 0;
   let id3Skips = 0;
   while (pos + 10 <= b.length && b[pos] === 0x49 && b[pos + 1] === 0x44 && b[pos + 2] === 0x33 && id3Skips < 8) {
@@ -672,10 +674,82 @@ function estimateMp3(b: Uint8Array, maxSamples: number, targetSampleRate: number
     pos += 10 + size + ((flags & 0x10) !== 0 ? 10 : 0);
   }
   while (pos < b.length && b[pos] === 0) pos++;
+  return pos;
+}
+
+function parseAdtsFrameHeader(
+  b: Uint8Array,
+  pos: number,
+): { frameSize: number; samplesPerFrame: number; channels: number; sampleRate: number; pce: boolean } | null {
+  if (pos + 7 > b.length) return null;
+  // ADTS syncword 0xFFF with MPEG layer == 00 (bits 1..2 of byte 1 are 0).
+  if (b[pos] !== 0xff || (b[pos + 1] & 0xf6) !== 0xf0) return null;
+  const protectionAbsent = b[pos + 1] & 0x01;
+  const headerSize = protectionAbsent ? 7 : 9;
+  const srIdx = (b[pos + 2] >> 2) & 0x0f;
+  if (srIdx >= ADTS_SAMPLE_RATES.length) return null;
+  const sampleRate = ADTS_SAMPLE_RATES[srIdx];
+  const chCfg = ((b[pos + 2] & 0x01) << 2) | ((b[pos + 3] >> 6) & 0x03);
+  const channels = chCfg === 0 ? 0 : chCfg === 7 ? 8 : chCfg;
+  const frameSize = ((b[pos + 3] & 0x03) << 11) | (b[pos + 4] << 3) | ((b[pos + 5] >> 5) & 0x07);
+  if (frameSize < headerSize || pos + frameSize > b.length) return null;
+  const blocks = (b[pos + 6] & 0x03) + 1;
+  // Low sample rates (<= 24 kHz) may carry HE-AAC SBR (2048 output samples/block); upper-bound conservatively.
+  const blockSamples = sampleRate <= 24000 ? 2048 : 1024;
+  return { frameSize, samplesPerFrame: blocks * blockSamples, channels, sampleRate, pce: chCfg === 0 };
+}
+
+function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: number): { ok: true; samples: number } | { ok: false; reason: string } {
+  let pos = skipLeadingId3v2(b);
+  let totalSamples = 0;
+  let frames = 0;
+  let totalSkipped = 0;
+  while (pos + 7 <= b.length) {
+    const hdr = parseAdtsFrameHeader(b, pos);
+    if (hdr) {
+      if (hdr.pce) {
+        // PCE-defined channel_configuration 0 hides the true channel count inside the payload;
+        // reject fail-closed whenever it terminates the stream or chains to another ADTS header.
+        const nextPos = pos + hdr.frameSize;
+        if (frames > 0 || nextPos === b.length || (nextPos + 7 <= b.length && parseAdtsFrameHeader(b, nextPos) !== null)) {
+          return { ok: false, reason: "ADTS PCE channel_configuration 0 is unsupported" };
+        }
+        // Otherwise treat isolated bytes as non-ADTS so an ID3-prefixed MP3 can fall back cleanly.
+      } else {
+        frames++;
+        const scale = resampleScale(hdr.sampleRate, targetSampleRate);
+        totalSamples += _MathCeil(hdr.samplesPerFrame * hdr.channels * scale);
+        if (!_isFinite(totalSamples) || totalSamples > maxSamples) {
+          return { ok: false, reason: `decoded AAC audio exceeds maximum audio sample budget (${maxSamples} samples)` };
+        }
+        pos += hdr.frameSize;
+        continue;
+      }
+    }
+    if (frames > 0) {
+      if (isAllZeroFrom(b, pos)) break;
+      if (b[pos] === 0x54 && b[pos + 1] === 0x41 && b[pos + 2] === 0x47 && b.length - pos <= 256) break;
+      if (match4(b, pos, 0x41, 0x50, 0x45, 0x54) && match4(b, pos + 4, 0x41, 0x47, 0x45, 0x58)) break;
+    }
+    if (++totalSkipped > 256) return { ok: false, reason: "invalid ADTS AAC framing" };
+    pos++;
+  }
+  if (frames === 0) return { ok: false, reason: "no valid ADTS AAC frames found" };
+  return { ok: true, samples: totalSamples };
+}
+
+function estimateMp3(
+  b: Uint8Array,
+  maxSamples: number,
+  targetSampleRate: number,
+  maxTotalSkipped?: number,
+): { ok: true; samples: number } | { ok: false; reason: string } {
+  let pos = skipLeadingId3v2(b);
 
   let totalSamples = 0;
   let frames = 0;
   let skippedNonFrame = 0;
+  let totalSkipped = 0;
   while (pos + 4 <= b.length) {
     const hdr = parseMpegFrameHeader(b, pos);
     if (hdr) {
@@ -695,7 +769,9 @@ function estimateMp3(b: Uint8Array, maxSamples: number, targetSampleRate: number
       if (b[pos] === 0x54 && b[pos + 1] === 0x41 && b[pos + 2] === 0x47 && b.length - pos <= 256) break;
       if (match4(b, pos, 0x41, 0x50, 0x45, 0x54) && match4(b, pos + 4, 0x41, 0x47, 0x45, 0x58)) break;
     }
-    if (++skippedNonFrame > 65536) return { ok: false, reason: "invalid MPEG audio framing" };
+    if (++skippedNonFrame > 65536 || (maxTotalSkipped !== undefined && ++totalSkipped > maxTotalSkipped)) {
+      return { ok: false, reason: "invalid MPEG audio framing" };
+    }
     pos++;
   }
   if (frames === 0) return { ok: false, reason: "no valid MPEG audio frames found" };
@@ -869,6 +945,23 @@ export function estimateEncodedAudioSamples(
     (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||
     (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0)
   ) {
+    const syncPos = skipLeadingId3v2(bytes);
+    const firstAdts = syncPos + 7 <= bytes.length ? parseAdtsFrameHeader(bytes, syncPos) : null;
+    if (firstAdts) {
+      const nextPos = syncPos + firstAdts.frameSize;
+      const confirmedAdts =
+        nextPos === bytes.length ||
+        (nextPos + 7 <= bytes.length && parseAdtsFrameHeader(bytes, nextPos) !== null);
+      const aac = estimateAdtsAac(bytes, maxSamples, targetSampleRate);
+      // Once consecutive ADTS frames (or an exact single-frame ADTS file) confirm ADTS, fail closed
+      // on any framing/PCE/budget error instead of falling back to MP3 heuristics.
+      if (confirmedAdts || aac.ok || (!aac.reason.includes("framing") && !aac.reason.includes("no valid ADTS"))) {
+        return aac;
+      }
+      // Single unchained ADTS-looking prefix before MP3 frames: allow fallback ONLY if the rest
+      // parses as strictly contiguous MP3 (<= 256 total non-MP3 bytes), blocking polyglot smuggling.
+      return estimateMp3(bytes, maxSamples, targetSampleRate, 256);
+    }
     return estimateMp3(bytes, maxSamples, targetSampleRate);
   }
   return { ok: false, reason: "unsupported or unrecognized audio container format" };

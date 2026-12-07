@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { chromium } from "playwright-core";
-import { openRenderHost } from "../../browser.ts";
+import { openRenderHost, serve } from "../../browser.ts";
 import { checkStrudel } from "../../render.ts";
 import { urlPolicy } from "../../samples.ts";
 
@@ -320,6 +320,32 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         1,
         `
         if (typeof RTCPeerConnection !== "undefined" || typeof Worker !== "undefined") throw new Error("RTC_OR_WORKER_PRESENT");
+        if (typeof XSLTProcessor !== "undefined" || typeof WebAssembly !== "undefined") throw new Error("XSLT_OR_WASM_PRESENT");
+        if (typeof AudioContext !== "undefined" || typeof OfflineAudioContext !== "undefined" || typeof AudioBuffer !== "undefined") throw new Error("HYDRA_WEBAUDIO_PRESENT");
+        if (typeof showOpenFilePicker !== "undefined" || typeof showSaveFilePicker !== "undefined" || typeof showDirectoryPicker !== "undefined") throw new Error("FS_PICKER_PRESENT");
+        if (navigator.serviceWorker !== undefined) throw new Error("HYDRA_SW_PRESENT");
+        if (window.open("about:blank") !== null) throw new Error("WINDOW_OPEN_NOT_NULL");
+        // Verify remaining DOM insertion prototypes are locked non-configurable and benign insertions still work.
+        if (Object.getOwnPropertyDescriptor(Element.prototype, "insertAdjacentElement")?.configurable !== false) throw new Error("INSERT_ADJ_EL_CONFIGURABLE");
+        if (Object.getOwnPropertyDescriptor(CharacterData.prototype, "after")?.configurable !== false) throw new Error("CHARDATA_AFTER_CONFIGURABLE");
+        if (Object.getOwnPropertyDescriptor(DocumentType.prototype, "before")?.configurable !== false) throw new Error("DOCTYPE_BEFORE_CONFIGURABLE");
+        if (Object.getOwnPropertyDescriptor(Range.prototype, "insertNode")?.configurable !== false) throw new Error("RANGE_INSERTNODE_CONFIGURABLE");
+        const okHost = document.createElement("div");
+        const okChild = document.createElement("span");
+        okHost.insertAdjacentElement("beforeend", okChild);
+        const okText = document.createTextNode("t");
+        okHost.append(okText);
+        okText.after(document.createElement("span"));
+        if (okHost.children.length !== 2) throw new Error("BENIGN_INSERTION_BROKEN");
+        let domImplBlocked = false;
+        try { document.implementation.createDocument("http://www.w3.org/1999/xhtml", "iframe", null); } catch { domImplBlocked = true; }
+        if (!domImplBlocked) throw new Error("DOMIMPL_IFRAME_NOT_BLOCKED");
+        let xhrDocBlocked = false;
+        try { const x = new XMLHttpRequest(); x.responseType = "document"; } catch { xhrDocBlocked = true; }
+        if (!xhrDocBlocked) throw new Error("XHR_DOC_NOT_BLOCKED");
+        let xhrXmlBlocked = false;
+        try { const x = new XMLHttpRequest(); void x.responseXML; } catch { xhrXmlBlocked = true; }
+        if (!xhrXmlBlocked) throw new Error("XHR_XML_NOT_BLOCKED");
         const c = document.getElementById("hydra");
         c.width = 65535;
         c.height = 65535;
@@ -346,6 +372,10 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         attr.value = "65535";
         c.setAttributeNode(attr);
         if (c.width > 4096) throw new Error("ATTR_NODE_UNCAPPED:" + c.width);
+        const detachedAttr = document.createAttribute("width");
+        detachedAttr.value = "65535";
+        c.attributes.setNamedItem(detachedAttr);
+        if (c.width > 4096) throw new Error("SET_NAMED_ITEM_UNCAPPED:" + c.width);
         const named = c.attributes.getNamedItem("height");
         if (named) named.value = "65535";
         if (c.height > 4096) throw new Error("NAMED_ATTR_UNCAPPED:" + c.height);
@@ -438,6 +468,37 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
           let parseBlocked = false;
           try { Document.parseHTMLUnsafe('<canvas width="65535"></canvas>'); } catch { parseBlocked = true; }
           if (!parseBlocked) throw new Error("PARSEHTML_NOT_BLOCKED");
+        }
+        // Direct WebGL GPU bombs (oversized textures, RGBA32F 4096x4096, renderbuffers, buffers) must be rejected while small allocations succeed.
+        const glCanvas = document.createElement("canvas");
+        glCanvas.width = 64;
+        glCanvas.height = 64;
+        const gl = glCanvas.getContext("webgl2") || glCanvas.getContext("webgl");
+        if (gl) {
+          const tex = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          let glTexBigBlocked = false;
+          try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 8192, 8192, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); } catch { glTexBigBlocked = true; }
+          if (!glTexBigBlocked) throw new Error("WEBGL_TEX_8192_NOT_BLOCKED");
+          let glTexF32Blocked = false;
+          try { gl.texImage2D(gl.TEXTURE_2D, 0, 0x8814, 4096, 4096, 0, gl.RGBA, gl.FLOAT, null); } catch { glTexF32Blocked = true; }
+          if (!glTexF32Blocked) throw new Error("WEBGL_TEX_F32_NOT_BLOCKED");
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 16, 16, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          gl.generateMipmap(gl.TEXTURE_2D);
+          gl.deleteTexture(tex);
+          const rb = gl.createRenderbuffer();
+          gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+          let glRbBlocked = false;
+          try { gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA4, 8192, 8192); } catch { glRbBlocked = true; }
+          if (!glRbBlocked) throw new Error("WEBGL_RB_NOT_BLOCKED");
+          gl.deleteRenderbuffer(rb);
+          const buf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+          let glBufBlocked = false;
+          try { gl.bufferData(gl.ARRAY_BUFFER, 64 * 1024 * 1024, gl.STATIC_DRAW); } catch { glBufBlocked = true; }
+          if (!glBufBlocked) throw new Error("WEBGL_BUF_NOT_BLOCKED");
+          gl.bufferData(gl.ARRAY_BUFFER, 1024, gl.STATIC_DRAW);
+          gl.deleteBuffer(buf);
         }
         osc(10).out();
       `,
@@ -593,16 +654,75 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     const r1 = await evalStrudel(
       1,
       `
-      if (typeof RTCPeerConnection !== 'undefined' || typeof Worker !== 'undefined' || typeof DOMParser !== 'undefined' || typeof initStrudel !== 'undefined') throw new Error('GLOBALS_NOT_DISABLED');
+      if (typeof RTCPeerConnection !== 'undefined' || typeof Worker !== 'undefined' || typeof DOMParser !== 'undefined' || typeof XSLTProcessor !== 'undefined' || typeof WebAssembly !== 'undefined' || typeof initStrudel !== 'undefined') throw new Error('GLOBALS_NOT_DISABLED');
+      if (navigator.serviceWorker !== undefined) throw new Error('STRUDEL_SW_PRESENT');
+      if (typeof ServiceWorkerContainer !== 'undefined') {
+        let swRegBlocked = false;
+        try { ServiceWorkerContainer.prototype.register.call({}, '/sw.js'); } catch { swRegBlocked = true; }
+        if (!swRegBlocked) throw new Error('STRUDEL_SW_REG_NOT_BLOCKED');
+      }
+      if (window.open('about:blank') !== null) throw new Error('WINDOW_OPEN_NOT_NULL');
       let iframeBlocked = false;
       try { document.createElement('iframe'); } catch { iframeBlocked = true; }
       if (!iframeBlocked) throw new Error('IFRAME_NOT_BLOCKED');
       let iframeNsBlocked = false;
       try { document.createElementNS('http://www.w3.org/1999/xhtml', 'IFRAME'); } catch { iframeNsBlocked = true; }
       if (!iframeNsBlocked) throw new Error('IFRAMENS_NOT_BLOCKED');
+      let domImplBlocked = false;
+      try { document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'iframe', null); } catch { domImplBlocked = true; }
+      if (!domImplBlocked) throw new Error('DOMIMPL_IFRAME_NOT_BLOCKED');
+      let xhrDocBlocked = false;
+      try { const x = new XMLHttpRequest(); x.responseType = 'document'; } catch { xhrDocBlocked = true; }
+      if (!xhrDocBlocked) throw new Error('XHR_DOC_NOT_BLOCKED');
+      let xhrXmlBlocked = false;
+      try { const x = new XMLHttpRequest(); void x.responseXML; } catch { xhrXmlBlocked = true; }
+      if (!xhrXmlBlocked) throw new Error('XHR_XML_NOT_BLOCKED');
       let htmlBlocked = false;
       try { document.body.innerHTML = '<iframe></iframe>'; } catch { htmlBlocked = true; }
       if (!htmlBlocked) throw new Error('INNERHTML_NOT_BLOCKED');
+      // 2D graphics surface caps and WebGL GPU caps must also apply in Strudel.
+      const sc = document.createElement('canvas');
+      sc.width = 65535;
+      sc.height = 65535;
+      if (sc.width > 4096 || sc.height > 4096) throw new Error('STRUDEL_CANVAS_UNCAPPED');
+      const sgl = sc.getContext('webgl2') || sc.getContext('webgl');
+      if (sgl) {
+        const stex = sgl.createTexture();
+        sgl.bindTexture(sgl.TEXTURE_2D, stex);
+        let sglBlocked = false;
+        try { sgl.texImage2D(sgl.TEXTURE_2D, 0, sgl.RGBA, 8192, 8192, 0, sgl.RGBA, sgl.UNSIGNED_BYTE, null); } catch { sglBlocked = true; }
+        if (!sglBlocked) throw new Error('STRUDEL_WEBGL_NOT_BLOCKED');
+        sgl.deleteTexture(stex);
+      }
+      sc.width = 1;
+      sc.height = 1;
+      // OffscreenCanvas.transferToImageBitmap must be budgeted and release accounting on ImageBitmap.close().
+      const toc = new OffscreenCanvas(4096, 4096);
+      toc.getContext('2d');
+      const keepBms = [];
+      let transferCumBlocked = false;
+      try {
+        for (let i = 0; i < 15; i++) keepBms.push(toc.transferToImageBitmap());
+      } catch {
+        transferCumBlocked = true;
+      }
+      if (!transferCumBlocked || keepBms.length === 0) throw new Error('STRUDEL_TRANSFER_BITMAP_NOT_BUDGETED');
+      for (const bm of keepBms) bm.close();
+      keepBms.length = 0;
+      const afterCloseBm = toc.transferToImageBitmap();
+      if (afterCloseBm.width !== 4096 || afterCloseBm.height !== 4096) throw new Error('STRUDEL_TRANSFER_AFTER_CLOSE_BROKEN');
+      afterCloseBm.close();
+      toc.width = 1;
+      toc.height = 1;
+      const keepImgs = [];
+      let gfxCumBlocked = false;
+      try {
+        for (let i = 0; i < 20; i++) keepImgs.push(new ImageData(4096, 4096));
+      } catch {
+        gfxCumBlocked = true;
+      }
+      if (!gfxCumBlocked || keepImgs.length === 0) throw new Error('STRUDEL_GFX_CUMULATIVE_NOT_BLOCKED');
+      keepImgs.length = 0;
       let oacBlocked = false;
       try { new OfflineAudioContext(16, 16 * 1024 * 1024, 44100); } catch { oacBlocked = true; }
       if (!oacBlocked) throw new Error('OAC_POS_NOT_BLOCKED');
@@ -782,10 +902,38 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
           let iframeBlocked = false;
           try { document.createElement('iframe'); } catch { iframeBlocked = true; }
           if (!iframeBlocked) throw new Error('CLI_IFRAME_NOT_BLOCKED');
+          let domImplBlocked = false;
+          try { document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'iframe', null); } catch { domImplBlocked = true; }
+          if (!domImplBlocked) throw new Error('CLI_DOMIMPL_NOT_BLOCKED');
+          let xhrDocBlocked = false;
+          try { const x = new XMLHttpRequest(); x.responseType = 'document'; } catch { xhrDocBlocked = true; }
+          if (!xhrDocBlocked) throw new Error('CLI_XHR_DOC_NOT_BLOCKED');
+          let xhrXmlBlocked = false;
+          try { const x = new XMLHttpRequest(); void x.responseXML; } catch { xhrXmlBlocked = true; }
+          if (!xhrXmlBlocked) throw new Error('CLI_XHR_XML_NOT_BLOCKED');
+          if (window.open('about:blank') !== null) throw new Error('CLI_WINDOW_OPEN_NOT_NULL');
+          if (navigator.serviceWorker !== undefined) throw new Error('CLI_SW_PRESENT');
+          if (Object.getOwnPropertyDescriptor(Element.prototype, 'insertAdjacentElement')?.configurable !== false) throw new Error('CLI_INSERT_ADJ_EL_CONFIGURABLE');
+          if (Object.getOwnPropertyDescriptor(CharacterData.prototype, 'replaceWith')?.configurable !== false) throw new Error('CLI_CHARDATA_CONFIGURABLE');
           let htmlBlocked = false;
           try { document.body.innerHTML = '<iframe></iframe>'; } catch { htmlBlocked = true; }
           if (!htmlBlocked) throw new Error('CLI_INNERHTML_NOT_BLOCKED');
-          if (typeof DOMParser !== 'undefined') throw new Error('CLI_DOMPARSER_PRESENT');
+          if (typeof DOMParser !== 'undefined' || typeof XSLTProcessor !== 'undefined' || typeof WebAssembly !== 'undefined') throw new Error('CLI_GLOBALS_PRESENT');
+          // 2D graphics surface & WebGL GPU caps must apply in the CLI render host.
+          const cid = new ImageData(8192, 8192);
+          if (cid.width > 4096 || cid.height > 4096) throw new Error('CLI_IMAGEDATA_UNCAPPED');
+          const coc = new OffscreenCanvas(16384, 16384);
+          if (coc.width > 4096 || coc.height > 4096) throw new Error('CLI_OFFSCREEN_UNCAPPED');
+          const cc = document.createElement('canvas');
+          const cgl = cc.getContext('webgl2') || cc.getContext('webgl');
+          if (cgl) {
+            const cbuf = cgl.createBuffer();
+            cgl.bindBuffer(cgl.ARRAY_BUFFER, cbuf);
+            let cbufBlocked = false;
+            try { cgl.bufferData(cgl.ARRAY_BUFFER, 64 * 1024 * 1024, cgl.STATIC_DRAW); } catch { cbufBlocked = true; }
+            if (!cbufBlocked) throw new Error('CLI_WEBGL_BUF_NOT_BLOCKED');
+            cgl.deleteBuffer(cbuf);
+          }
           let oacBlocked = false;
           try { new OfflineAudioContext(16, 16 * 1024 * 1024, 44100); } catch { oacBlocked = true; }
           if (!oacBlocked) throw new Error('CLI_OAC_NOT_BLOCKED');
@@ -859,7 +1007,149 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
     assert.equal(decodeCheck.bigBlocked, true, "CLI render page must reject oversized WAV before native decodeAudioData");
     assert.equal(decodeCheck.sfNull, true, "soundfont callback without error handler must settle to null instead of hanging");
     assert.equal(decodeCheck.smallLen, 128, "valid small WAV must decode cleanly in CLI render page");
+
+    // Drive-by <a download> triggers must be cancelled by the render host (acceptDownloads: false + download handler).
+    const beforeFailures = host.stats.failures.length;
+    await host.page.evaluate(() => {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob(["#!/bin/sh\necho pwn\n"], { type: "application/octet-stream" }));
+      a.download = "driveby.command";
+      document.body.append(a);
+      a.click();
+    });
+    const dlDeadline = Date.now() + 3000;
+    while (
+      Date.now() < dlDeadline &&
+      !host.stats.failures.slice(beforeFailures).some((msg) => /downloads are not allowed/i.test(msg))
+    ) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(
+      host.stats.failures.slice(beforeFailures).some((msg) => /downloads are not allowed/i.test(msg)),
+      `expected blocked download failure log, got: ${JSON.stringify(host.stats.failures.slice(beforeFailures))}`,
+    );
   } finally {
     await host.close();
+  }
+});
+
+test("Pre-existing active ServiceWorker cannot control sandbox loads (host boundary + selective fail-closed defense)", async (t) => {
+  const distStrudel = resolve("dist/strudel/index.html");
+  if (!existsSync(distStrudel)) {
+    t.skip("dist/strudel not built");
+    return;
+  }
+
+  // 1. CLI render-page server refuses Service-Worker script fetches with 403.
+  const served = await serve();
+  try {
+    const swResp = await fetch(`${served.origin}/index.html`, { headers: { "Service-Worker": "script" } });
+    assert.equal(swResp.status, 403, "render host server must reject Service-Worker script fetches");
+  } finally {
+    served.server.close();
+  }
+
+  // 2. Spin up a local server hosting a pre-existing SW on /strudel/ AND an unrelated app SW on /app-sw/.
+  const mime: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
+  const assetSrv = createServer((req, res) => {
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    if (pathname === "/setup.html") {
+      res.setHeader("Content-Type", "text/html");
+      res.end("<!doctype html><html><body>setup</body></html>");
+      return;
+    }
+    if (pathname === "/strudel/sw.js" || pathname === "/app-sw/sw.js") {
+      res.setHeader("Content-Type", "text/javascript");
+      res.end(`
+        self.addEventListener("install", () => self.skipWaiting());
+        self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
+        self.addEventListener("fetch", (e) => {
+          if (new URL(e.request.url).pathname === "/strudel/probe") {
+            e.respondWith(new Response("SW_INTERCEPTED"));
+          }
+        });
+      `);
+      return;
+    }
+    const p = resolve("dist", pathname.replace(/^\/+/, ""));
+    if (!existsSync(p)) {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
+    res.setHeader("Content-Type", mime[extname(p)] ?? "application/octet-stream");
+    res.end(readFileSync(p));
+  });
+  await new Promise<void>((ok) => assetSrv.listen(0, "127.0.0.1", ok));
+  const port = (assetSrv.address() as { port: number }).port;
+  const baseOrigin = `http://127.0.0.1:${port}`;
+  const browser = await chromium.launch({ headless: true });
+  try {
+    // 2a. Pre-register TWO active ServiceWorkers in a context: one scoped to /strudel/ and one unrelated /app-sw/.
+    const sharedCtx = await browser.newContext();
+    const setupPage = await sharedCtx.newPage();
+    await setupPage.goto(`${baseOrigin}/setup.html`);
+    const preState = await setupPage.evaluate(async () => {
+      const regStrudel = await navigator.serviceWorker.register("/strudel/sw.js", { scope: "/strudel/" });
+      const regApp = await navigator.serviceWorker.register("/app-sw/sw.js", { scope: "/app-sw/" });
+      const waitActive = (reg: ServiceWorkerRegistration) =>
+        new Promise<void>((ok) => {
+          const sw = reg.installing ?? reg.waiting ?? reg.active;
+          if (!sw || sw.state === "activated") return ok();
+          sw.addEventListener("statechange", () => {
+            if (sw.state === "activated") ok();
+          });
+        });
+      await Promise.all([waitActive(regStrudel), waitActive(regApp)]);
+      const regs = await navigator.serviceWorker.getRegistrations();
+      return regs.map((r) => new URL(r.scope).pathname).sort();
+    });
+    assert.deepEqual(preState, ["/app-sw/", "/strudel/"]);
+
+    // 2b. Loading /strudel/index.html inside the SAME context while actively controlled by /strudel/sw.js:
+    // shared/frame-sandbox.ts must fail closed (refuse to post ready / throw pageerror) AND selectively
+    // unregister /strudel/ without removing the unrelated /app-sw/ registration!
+    const controlledPage = await sharedCtx.newPage();
+    const errors: string[] = [];
+    controlledPage.on("pageerror", (err) => errors.push(err.message));
+    await controlledPage.goto(`${baseOrigin}/strudel/index.html`, { waitUntil: "load" });
+    await new Promise((r) => setTimeout(r, 250));
+    assert.ok(
+      errors.some((m) => /Active ServiceWorker controls/i.test(m)),
+      `expected fail-closed ServiceWorker error, got: ${JSON.stringify(errors)}`,
+    );
+    const remainingScopes = await setupPage.evaluate(async () => {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      return regs.map((r) => new URL(r.scope).pathname).sort();
+    });
+    assert.deepEqual(
+      remainingScopes,
+      ["/app-sw/"],
+      "sandbox must selectively unregister its own /strudel/ scope while preserving unrelated /app-sw/ registrations",
+    );
+    await sharedCtx.close();
+
+    // 2c. Trusted host context with `serviceWorkers: "block"` (as configured in cli/browser.ts)
+    // bypasses all ServiceWorker control and fetch interception on the sandbox route at the host boundary.
+    const blockedCtx = await browser.newContext({ acceptDownloads: false, serviceWorkers: "block" });
+    const blockedPage = await blockedCtx.newPage();
+    await blockedPage.goto(`${baseOrigin}/setup.html`);
+    await blockedPage.evaluate(async () => {
+      try {
+        await navigator.serviceWorker.register("/strudel/sw.js", { scope: "/strudel/" });
+      } catch {
+        /* ignore */
+      }
+    });
+    const blockedErrors: string[] = [];
+    blockedPage.on("pageerror", (err) => blockedErrors.push(err.message));
+    await blockedPage.goto(`${baseOrigin}/strudel/index.html`, { waitUntil: "load" });
+    const probeBody = await blockedPage.evaluate(async () => (await fetch("/strudel/probe")).text());
+    assert.deepEqual(blockedErrors, [], "strudel sandbox must load cleanly without SW control under serviceWorkers: 'block'");
+    assert.notEqual(probeBody, "SW_INTERCEPTED", "serviceWorkers: 'block' context must never allow SW fetch interception on /strudel/");
+    await blockedCtx.close();
+  } finally {
+    await browser.close();
+    assetSrv.close();
   }
 });

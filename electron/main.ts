@@ -572,6 +572,11 @@ app.whenReady().then(async () => {
   session.defaultSession.setDevicePermissionHandler(() => false);
   session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => callback({}));
   session.defaultSession.setBluetoothPairingHandler?.((_details, callback) => callback({ confirmed: false }));
+  // Block unsolicited Chromium downloads; legitimate desktop exports use native Save dialogs via IPC.
+  session.defaultSession.on("will-download", (event, item) => {
+    event.preventDefault();
+    item.cancel();
+  });
   // Prevent untrusted code in the /strudel/ or /hydra/ iframes (and any spawned workers)
   // from reaching internal/loopback hosts, non-GET methods, WebSockets, or the bridge API.
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
@@ -640,13 +645,26 @@ app.whenReady().then(async () => {
   // Read the login-shell environment off the main thread before the first IPC needs it.
   void warmLoginEnv();
   installMenu();
-  createWindow();
   try {
     const info = await bridge.start();
     console.log(`[omnisynth] bridge listening on 127.0.0.1:${info.port}`);
+    // Clear any pre-existing Service Workers persisted on the dedicated sandbox/bridge origin
+    // before opening the window so a stale registration can never intercept /strudel/ or /hydra/.
+    try {
+      await session.defaultSession.clearStorageData({
+        origin: `http://127.0.0.1:${info.port}`,
+        storages: ["serviceworkers"],
+      });
+    } catch (clearErr) {
+      console.error("[omnisynth] failed to clear stale Service Workers:", errorMessage(clearErr));
+      bridge.stop();
+      app.quit();
+      return;
+    }
   } catch (err) {
-    console.warn("[omnisynth] bridge failed to start:", (err as Error).message);
+    console.warn("[omnisynth] bridge failed to start:", errorMessage(err));
   }
+  createWindow();
   const link = process.argv.find((a) => a.startsWith(`${PROTOCOL}://`));
   if (link) handleDeepLink(link);
   app.on("activate", () => {

@@ -50,6 +50,13 @@ import {
   MAX_DECODE_INPUT_BYTES,
   MAX_UNTRUSTED_AUDIO_SAMPLES,
 } from "../../shared/audio-budget.ts";
+import { isBlockedSandboxTag } from "../../shared/frame-sandbox.ts";
+import {
+  createByteBudget,
+  estimateWebglMipChainBytes,
+  webglBytesPerPixel,
+} from "../../shared/graphics-budget.ts";
+import { analyzeAudio, MAX_ANALYSIS_AUDIO_SAMPLES } from "../../src/lib/audio-analysis.ts";
 import { detectDittoDesktop } from "../../electron/ditto-desktop.ts";
 import { formatGenerateConsent } from "../../shared/consent.ts";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../../shared/ditto-cli-login.ts";
@@ -1520,4 +1527,194 @@ test("Pass 13: desktop connection-pinned HTTPS, devtools isolation, inline attac
     }
   }
   assert.equal(tripped, true, "4097 distinct onsets in one cycle must still trip the 4096-event cap");
+});
+
+test("Pass 14: shared sandbox tag checks, cumulative graphics/WebGL budgets, ADTS AAC pre-decode estimation, and main-renderer analyzeAudio bounds", async () => {
+  // 1. isBlockedSandboxTag handles case-insensitivity and XML namespace prefixes while allowing safe tags.
+  for (const blocked of ["iframe", "IFRAME", "xhtml:iframe", "frame", "OBJECT", "svg:embed", "portal", "fencedframe"]) {
+    assert.equal(isBlockedSandboxTag(blocked), true, `expected ${blocked} to be blocked`);
+  }
+  for (const allowed of ["canvas", "div", "span", "svg:path", "video"]) {
+    assert.equal(isBlockedSandboxTag(allowed), false, `expected ${allowed} to be allowed`);
+  }
+
+  // 2. createByteBudget tracks immutable & mutable allocations, rollback, explicit release, and GC cleanup.
+  const entries = new Map<object, { held: number; token?: object }>();
+  let triggerCleanup: ((held: number) => void) | undefined;
+  const budget = createByteBudget({
+    maxBytes: 1000,
+    createRegistry: (cleanup) => {
+      triggerCleanup = cleanup;
+      return {
+        register(target: object, heldValue: number, token?: object) {
+          entries.set(target, { held: heldValue, token });
+        },
+        unregister(token: object) {
+          for (const [k, v] of entries) {
+            if (v.token === token) {
+              entries.delete(k);
+              return true;
+            }
+          }
+          return false;
+        },
+      };
+    },
+  });
+  const texA = {};
+  const upd1 = budget.prepareObjectUpdate(texA, 600, "texA");
+  assert.equal(budget.liveBytes(), 600);
+  upd1.rollback();
+  assert.equal(budget.liveBytes(), 0, "rolled-back object update must not retain bytes");
+
+  const upd2 = budget.prepareObjectUpdate(texA, 600, "texA");
+  upd2.commit();
+  assert.equal(budget.liveBytes(), 600);
+  assert.equal(budget.objectBytes(texA), 600);
+
+  // Growing in place only charges the delta (+300 -> 900); shrinking releases immediately (900 -> 200).
+  const updGrow = budget.prepareObjectUpdate(texA, 900, "texA");
+  assert.equal(budget.liveBytes(), 900);
+  updGrow.commit();
+  assert.throws(() => budget.prepareObjectUpdate({}, 200, "texOverflow"), /exceeds maximum budget/);
+  const updShrink = budget.prepareObjectUpdate(texA, 200, "texA");
+  updShrink.commit();
+  assert.equal(budget.liveBytes(), 200);
+
+  // Explicit delete releases once without double-subtracting.
+  budget.releaseObject(texA);
+  budget.releaseObject(texA);
+  assert.equal(budget.liveBytes(), 0);
+  assert.equal(entries.size, 0);
+
+  // Immutable reserve + commit + GC release.
+  const imgA = {};
+  const rbA = budget.reserve(700, "ImageData");
+  budget.commit(imgA, 700, rbA);
+  assert.equal(budget.liveBytes(), 700);
+  assert.throws(() => budget.reserve(400, "ImageData"), /exceeds maximum budget/);
+  const held = entries.get(imgA)!.held;
+  entries.delete(imgA);
+  triggerCleanup!(held);
+  assert.equal(budget.liveBytes(), 0);
+
+  // 3. webglBytesPerPixel & estimateWebglMipChainBytes conservatively bound formats & mipmaps.
+  assert.equal(webglBytesPerPixel(0x8058 /* RGBA8 */), 4);
+  assert.equal(webglBytesPerPixel(0x8814 /* RGBA32F */), 16);
+  assert.equal(webglBytesPerPixel(0x822f /* RG16F */), 4);
+  assert.equal(webglBytesPerPixel(0x1908 /* RGBA */, 0x1908, 0x1406 /* FLOAT */), 16);
+  assert.equal(webglBytesPerPixel(0xdeadbeef), 16, "unknown WebGL format must fail safe to 16 bpp");
+  assert.equal(estimateWebglMipChainBytes(4, 4, 1, 3, 4), (16 + 4 + 1) * 4);
+
+  // 4. ADTS AAC pre-decode estimation handles 7-byte, 9-byte CRC, ID3v2-prefixed, and HE-AAC frames, and rejects bombs.
+  const makeAdtsFrame = (opts: { srIdx: number; chCfg: number; frameLen: number; blocks?: number; crc?: boolean }): Uint8Array => {
+    const out = new Uint8Array(opts.frameLen);
+    out[0] = 0xff;
+    out[1] = opts.crc ? 0xf0 : 0xf1;
+    out[2] = (1 << 6) | ((opts.srIdx & 0x0f) << 2) | ((opts.chCfg >> 2) & 0x01);
+    out[3] = ((opts.chCfg & 0x03) << 6) | ((opts.frameLen >> 11) & 0x03);
+    out[4] = (opts.frameLen >> 3) & 0xff;
+    out[5] = ((opts.frameLen & 0x07) << 5) | 0x1f;
+    out[6] = 0xfc | (((opts.blocks ?? 1) - 1) & 0x03);
+    return out;
+  };
+  // 2 stereo 44.1 kHz ADTS frames (srIdx=4, chCfg=2, 1024 samples/block) => 2 * 1024 * 2 = 4096 samples.
+  const adtsFrameA = makeAdtsFrame({ srIdx: 4, chCfg: 2, frameLen: 16 });
+  const adtsFrameB = makeAdtsFrame({ srIdx: 4, chCfg: 2, frameLen: 16, crc: true });
+  const smallAdts = new Uint8Array(32);
+  smallAdts.set(adtsFrameA, 0);
+  smallAdts.set(adtsFrameB, 16);
+  const adtsOk = estimateEncodedAudioSamples(smallAdts, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100);
+  assert.equal(adtsOk.ok, true);
+  if (adtsOk.ok) assert.equal(adtsOk.samples, 4096);
+
+  // ID3v2-prefixed low-sample-rate (22050 Hz, srIdx=7) ADTS frame uses conservative 2048-sample HE-AAC block bound.
+  const id3Hdr = new Uint8Array([0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0]);
+  const heFrame = makeAdtsFrame({ srIdx: 7, chCfg: 2, frameLen: 12 });
+  const id3Adts = new Uint8Array(id3Hdr.length + heFrame.length);
+  id3Adts.set(id3Hdr, 0);
+  id3Adts.set(heFrame, id3Hdr.length);
+  const heRes = estimateEncodedAudioSamples(id3Adts, MAX_UNTRUSTED_AUDIO_SAMPLES, 22050);
+  assert.equal(heRes.ok, true);
+  if (heRes.ok) assert.equal(heRes.samples, 4096);
+
+  // Tiny 35 KiB ADTS bomb (4000 frames * 4 blocks * 2048 samples * 2ch = 65.5M samples) is rejected before decode.
+  const bombFrame = makeAdtsFrame({ srIdx: 7, chCfg: 2, frameLen: 9, blocks: 4 });
+  const adtsBomb = new Uint8Array(bombFrame.length * 4000);
+  for (let i = 0; i < 4000; i++) adtsBomb.set(bombFrame, i * bombFrame.length);
+  assert.equal(estimateEncodedAudioSamples(adtsBomb, MAX_ANALYSIS_AUDIO_SAMPLES, 22050).ok, false);
+
+  // ADTS channel_configuration 0 (PCE-defined channel count) must fail closed even when followed by MP3 bytes.
+  const pceSingle = makeAdtsFrame({ srIdx: 4, chCfg: 0, frameLen: 16 });
+  assert.equal(estimateEncodedAudioSamples(pceSingle, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, false);
+  const pceChainedWithMp3 = new Uint8Array(32 + 417);
+  pceChainedWithMp3.set(pceSingle, 0);
+  pceChainedWithMp3.set(pceSingle, 16);
+  pceChainedWithMp3.set([0xff, 0xfb, 0x90, 0x00], 32);
+  assert.equal(estimateEncodedAudioSamples(pceChainedWithMp3, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, false);
+
+  // ID3v2-prefixed MP3 with an accidental ADTS-looking header before real MP3 frames must fall back to MP3 estimation.
+  const falseAdts = makeAdtsFrame({ srIdx: 4, chCfg: 2, frameLen: 12 });
+  const mp3WithFalseAdts = new Uint8Array(id3Hdr.length + falseAdts.length + 417 * 2);
+  mp3WithFalseAdts.set(id3Hdr, 0);
+  mp3WithFalseAdts.set(falseAdts, id3Hdr.length);
+  mp3WithFalseAdts.set([0xff, 0xfb, 0x90, 0x00], id3Hdr.length + falseAdts.length);
+  mp3WithFalseAdts.set([0xff, 0xfb, 0x90, 0x00], id3Hdr.length + falseAdts.length + 417);
+  const fallbackMp3 = estimateEncodedAudioSamples(mp3WithFalseAdts, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100);
+  assert.equal(fallbackMp3.ok, true);
+  if (fallbackMp3.ok) assert.equal(fallbackMp3.samples, 4608);
+
+  // Long ID3v2-prefixed MP3 (>64 KiB) with a leading false ADTS header also falls back instead of failing ADTS framing.
+  const longMp3WithFalseAdts = new Uint8Array(id3Hdr.length + falseAdts.length + 417 * 170);
+  longMp3WithFalseAdts.set(id3Hdr, 0);
+  longMp3WithFalseAdts.set(falseAdts, id3Hdr.length);
+  for (let i = 0; i < 170; i++) {
+    longMp3WithFalseAdts.set([0xff, 0xfb, 0x90, 0x00], id3Hdr.length + falseAdts.length + i * 417);
+  }
+  const longFallback = estimateEncodedAudioSamples(longMp3WithFalseAdts, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100);
+  assert.equal(longFallback.ok, true);
+  if (longFallback.ok) assert.equal(longFallback.samples, 170 * 2304);
+
+  // Confirmed ADTS stream (2+ chained frames) that loses framing into MP3 bytes must fail closed (no MP3 fallback).
+  const chainedAdtsThenMp3 = new Uint8Array(32 + 417 * 2);
+  chainedAdtsThenMp3.set(adtsFrameA, 0);
+  chainedAdtsThenMp3.set(adtsFrameB, 16);
+  chainedAdtsThenMp3.set([0xff, 0xfb, 0x90, 0x00], 32);
+  chainedAdtsThenMp3.set([0xff, 0xfb, 0x90, 0x00], 32 + 417);
+  assert.equal(estimateEncodedAudioSamples(chainedAdtsThenMp3, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, false);
+
+  // Polyglot with 1 leading ADTS frame + gap (>256 non-MP3 bytes) + MP3 frame + hidden ADTS frames must fail closed.
+  const polyglot = new Uint8Array(12 + 417 + 1024);
+  polyglot.set(falseAdts, 0);
+  polyglot.set([0xff, 0xfb, 0x90, 0x00], 12);
+  for (let off = 12 + 417; off + 16 <= polyglot.length; off += 16) polyglot.set(adtsFrameA, off);
+  assert.equal(estimateEncodedAudioSamples(polyglot, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, false);
+
+  // 5. Main-renderer analyzeAudio rejects crafted oversized WAV, FLAC, and ADTS AAC attachments BEFORE calling Web Audio.
+  const bigWav = new Uint8Array(44);
+  const bdv = new DataView(bigWav.buffer);
+  bigWav.set([0x52, 0x49, 0x46, 0x46], 0);
+  bdv.setUint32(4, 36 + 260_000_000, true);
+  bigWav.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8);
+  bdv.setUint32(16, 16, true);
+  bdv.setUint16(20, 1, true);
+  bdv.setUint16(22, 2, true);
+  bdv.setUint32(24, 44100, true);
+  bdv.setUint32(28, 176400, true);
+  bdv.setUint16(32, 4, true);
+  bdv.setUint16(34, 16, true);
+  bigWav.set([0x64, 0x61, 0x74, 0x61], 36);
+  bdv.setUint32(40, 260_000_000, true); // > 64M samples even at 22050 Hz
+  await assert.rejects(
+    () => analyzeAudio(Buffer.from(bigWav).toString("base64"), "audio/wav"),
+    /audio attachment rejected before decode/,
+  );
+  await assert.rejects(
+    () => analyzeAudio(Buffer.from(adtsBomb).toString("base64"), "audio/aac"),
+    /audio attachment rejected before decode/,
+  );
+  await assert.rejects(
+    () => analyzeAudio(Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0]).toString("base64"), "audio/webm"),
+    /audio attachment rejected before decode/,
+  );
 });

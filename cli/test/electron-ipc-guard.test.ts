@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildBoundedChatBody,
+  buildBudgetedHttpsResponse,
   buildLoginEnvCommand,
   clampDeviceLoginTiming,
   classifyDesktopHttpsRequest,
@@ -1268,10 +1269,59 @@ test("Pass 13: desktop connection-pinned HTTPS, devtools isolation, inline attac
   pendingStreams[0].end();
   const res1 = await p1;
   assert.equal(res1.body.byteLength, 1500);
-  assert.equal(aggBudget.inFlightBytes(), 1500, "bytes remain reserved until caller calls res.release()");
-  res1.release();
-  assert.equal(aggBudget.inFlightBytes(), 0);
-  assert.equal(aggBudget.activeRequests(), 0);
+  assert.equal(aggBudget.inFlightBytes(), 1500, "bytes remain reserved until caller drains or cancels Response");
+
+  // Wrapping in buildBudgetedHttpsResponse keeps BOTH bytes and concurrency slot reserved while unread!
+  const response1 = buildBudgetedHttpsResponse(res1, "GET");
+  assert.equal(aggBudget.inFlightBytes(), 1500, "unread Response must retain its byte reservation");
+  assert.equal(aggBudget.activeRequests(), 1, "unread Response must retain its concurrency slot");
+
+  // A second large request while response1 remains unread cannot bypass the 2500-byte aggregate budget.
+  const p3 = fetchPinnedPublicHttps("https://cdn.example/d", { budget: aggBudget, lookup: redirLookup, requestFn: streamingReq });
+  await new Promise((r) => setTimeout(r, 10));
+  pendingStreams[2].emit(Buffer.alloc(1500));
+  await assert.rejects(() => p3, /aggregate pinned HTTPS memory budget exceeded/);
+  assert.equal(aggBudget.inFlightBytes(), 1500);
+  assert.equal(aggBudget.activeRequests(), 1);
+
+  // Draining response1's body releases its byte reservation and concurrency slot.
+  const drained = new Uint8Array(await response1.arrayBuffer());
+  assert.equal(drained.byteLength, 1500);
+  assert.equal(aggBudget.inFlightBytes(), 0, "draining Response body must release byte reservation");
+  assert.equal(aggBudget.activeRequests(), 0, "draining Response body must release concurrency slot");
+
+  // Cancelling an unread Response body also releases its byte reservation and concurrency slot immediately.
+  const p4 = fetchPinnedPublicHttps("https://cdn.example/e", { budget: aggBudget, lookup: redirLookup, requestFn: streamingReq });
+  await new Promise((r) => setTimeout(r, 10));
+  pendingStreams[3].emit(Buffer.alloc(1200));
+  pendingStreams[3].end();
+  const res4 = await p4;
+  const response4 = buildBudgetedHttpsResponse(res4, "GET");
+  assert.equal(aggBudget.inFlightBytes(), 1200);
+  assert.equal(aggBudget.activeRequests(), 1);
+  await response4.body!.cancel();
+  assert.equal(aggBudget.inFlightBytes(), 0, "cancelling unread Response must release byte reservation");
+  assert.equal(aggBudget.activeRequests(), 0, "cancelling unread Response must release concurrency slot");
+
+  // Aborting via AbortSignal releases an unread Response's reservation immediately too.
+  const abortUnread = new AbortController();
+  const p5 = fetchPinnedPublicHttps("https://cdn.example/f", {
+    budget: aggBudget,
+    signal: abortUnread.signal,
+    lookup: redirLookup,
+    requestFn: streamingReq,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  pendingStreams[4].emit(Buffer.alloc(1000));
+  pendingStreams[4].end();
+  const res5 = await p5;
+  const response5 = buildBudgetedHttpsResponse(res5, "GET", abortUnread.signal);
+  assert.equal(aggBudget.inFlightBytes(), 1000);
+  assert.equal(aggBudget.activeRequests(), 1);
+  abortUnread.abort();
+  assert.equal(aggBudget.inFlightBytes(), 0, "aborting unread Response must release byte reservation");
+  assert.equal(aggBudget.activeRequests(), 0, "aborting unread Response must release concurrency slot");
+  await assert.rejects(() => response5.arrayBuffer());
 
   // 4. computeInlineAttachmentBytes computes true decoded sizes instead of trusting client-supplied `size`.
   assert.equal(computeInlineAttachmentBytes("text", "héllo"), Buffer.byteLength("héllo", "utf8"));

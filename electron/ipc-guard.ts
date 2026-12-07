@@ -1281,6 +1281,102 @@ export async function fetchPinnedPublicHttps(url: string, opts: PinnedHttpsFetch
   }
 }
 
+const PINNED_RESPONSE_STREAM_CHUNK_BYTES = 64 * 1024;
+const pinnedResponseFinalizer =
+  typeof FinalizationRegistry === "function"
+    ? new FinalizationRegistry<() => void>((cleanup) => {
+        cleanup();
+      })
+    : null;
+
+/**
+ * Wrap a fetched pinned HTTPS result in a Fetch `Response` whose shared budget
+ * reservation (`res.release()`) remains held until the response body is actually
+ * drained, cancelled, aborted, or garbage-collected. Uses `{ highWaterMark: 0 }`
+ * so unread responses do not pull or release their reservation prematurely.
+ */
+export function buildBudgetedHttpsResponse(
+  res: PinnedHttpsFetchResult,
+  method: "GET" | "HEAD" = "GET",
+  signal?: AbortSignal,
+): Response {
+  const nullBody = method === "HEAD" || res.status === 204 || res.status === 205 || res.status === 304;
+  if (nullBody || res.body.byteLength === 0) {
+    res.release();
+    return new Response(null, { status: res.status, headers: res.headers });
+  }
+
+  let bodyRef: Buffer | null = res.body;
+  let offset = 0;
+  let cleaned = false;
+  let streamControllerRef: WeakRef<ReadableStreamDefaultController<Uint8Array>> | null = null;
+  const finalizerToken = {};
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    signal?.removeEventListener("abort", onAbort);
+    pinnedResponseFinalizer?.unregister(finalizerToken);
+    streamControllerRef = null;
+    bodyRef = null;
+    res.release();
+  };
+
+  const onAbort = () => {
+    const ctrl = streamControllerRef?.deref();
+    cleanup();
+    if (ctrl) {
+      try {
+        ctrl.error(new Error("request aborted"));
+      } catch {
+        /* stream already closed or errored */
+      }
+    }
+  };
+
+  if (signal?.aborted) {
+    cleanup();
+    throw new Error("request aborted");
+  }
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        streamControllerRef = typeof WeakRef === "function" ? new WeakRef(controller) : null;
+      },
+      pull(controller) {
+        if (!bodyRef || offset >= bodyRef.byteLength) {
+          streamControllerRef = null;
+          controller.close();
+          cleanup();
+          return;
+        }
+        const end = Math.min(bodyRef.byteLength, offset + PINNED_RESPONSE_STREAM_CHUNK_BYTES);
+        const chunk = new Uint8Array(bodyRef.buffer as ArrayBuffer, bodyRef.byteOffset + offset, end - offset);
+        offset = end;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        streamControllerRef = null;
+        cleanup();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+
+  try {
+    const response = new Response(stream, { status: res.status, headers: res.headers });
+    // Watch `stream` (not `response`) so holding only a reader keeps the body alive, while
+    // WeakRef avoids retaining `stream` from the FinalizationRegistry heldValue.
+    pinnedResponseFinalizer?.register(stream, cleanup, finalizerToken);
+    return response;
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
 export interface DesktopFrameNavigationContext {
   url: string;
   isMainFrame: boolean;

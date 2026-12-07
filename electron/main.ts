@@ -13,6 +13,7 @@ import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints
 import { deleteSecret, setSecret } from "./secrets";
 import { Bridge } from "./bridge";
 import {
+  buildBudgetedHttpsResponse,
   classifyDesktopHttpsRequest,
   createPinnedHttpsBudget,
   fetchPinnedPublicHttps,
@@ -631,23 +632,7 @@ app.whenReady().then(async () => {
         signal: request.signal,
         budget: pinnedHttpsBudget,
       });
-      const nullBody = method === "HEAD" || res.status === 204 || res.status === 205 || res.status === 304;
-      const copyBytes = nullBody ? 0 : res.body.byteLength;
-      let copyReserved = false;
-      try {
-        if (copyBytes > 0) {
-          pinnedHttpsBudget.reserveBytes(copyBytes);
-          copyReserved = true;
-        }
-        const bodyView = nullBody ? null : new Uint8Array(res.body.buffer as ArrayBuffer, res.body.byteOffset, res.body.byteLength);
-        return new Response(bodyView, {
-          status: res.status,
-          headers: res.headers,
-        });
-      } finally {
-        if (copyReserved) pinnedHttpsBudget.releaseBytes(copyBytes);
-        res.release();
-      }
+      return buildBudgetedHttpsResponse(res, method, request.signal);
     } catch {
       return Response.error();
     }

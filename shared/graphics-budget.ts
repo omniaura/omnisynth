@@ -589,18 +589,29 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const prevBytes = graphicsBudget.objectBytes(this);
           const extra = _MathMax(0, bytes - prevBytes);
           const rollbackExtra = graphicsBudget.reserve(extra, "transferControlToOffscreen");
+          let extraRolledBack = false;
+          const releaseExtra = () => {
+            if (!extraRolledBack) {
+              extraRolledBack = true;
+              rollbackExtra();
+            }
+          };
           try {
             const oc = _ReflectApply(origTransferControl, this, []) as OffscreenCanvas;
-            // Transfer the backing-store reservation cleanly from the canvas to the returned OffscreenCanvas.
-            rollbackExtra();
-            if (bytes !== prevBytes) {
-              graphicsBudget.prepareObjectUpdate(this, bytes, "transferControlToOffscreen").commit();
+            releaseExtra();
+            graphicsBudget.releaseObject(this);
+            const ocRollback = graphicsBudget.reserve(bytes, "transferControlToOffscreen");
+            try {
+              graphicsBudget.commit(oc, bytes, ocRollback);
+            } catch (err) {
+              ocRollback();
+              throw err;
             }
             return oc;
-            return oc;
           } catch (err) {
-            rollbackExtra();
+            releaseExtra();
             throw err;
+          }
           }
         },
       });
@@ -855,7 +866,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const bytes = _isFinite(w) && _isFinite(h) && w > 0 && h > 0 ? _MathMin(w, maxDim) * _MathMin(h, maxDim) * 4 : 0;
           const rollback = graphicsBudget.reserve(bytes, "createImageData");
           try {
-            let bpp = 4;
+              const id = _ReflectApply(orig, this, args);
             const pixelFormatGet = NativeImageData
               ? _ObjectGetOwnPropertyDescriptor(NativeImageData.prototype, "pixelFormat")?.get
               : undefined;
@@ -866,7 +877,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                 bpp = 8;
               }
             }
-            const bytes = _isFinite(w) && _isFinite(h) && w > 0 && h > 0 ? _MathMin(w, maxDim) * _MathMin(h, maxDim) * bpp : 0;
+const id = _ReflectApply(orig, this, args);
+            graphicsBudget.commit(id, bytes, rollback);
+            return id;
             graphicsBudget.commit(id, bytes, rollback);
             return id;
           } catch (err) {

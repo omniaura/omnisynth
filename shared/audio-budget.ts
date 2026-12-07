@@ -1638,13 +1638,25 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           if (arguments.length < 2) return _ReflectApply(origCreatePeriodicWave, this, arguments);
           const cleanReal = sanitizePeriodicWaveSequence(real, "PeriodicWave real");
           const cleanImag = sanitizePeriodicWaveSequence(imag, "PeriodicWave imag");
-          if (arguments.length >= 3 && constraints != null && typeof constraints === "object") {
-            const cleanConstraints = _ObjectCreate(null) as Record<string, unknown>;
-            const rec = constraints as Record<string, unknown>;
-            if (rec.disableNormalization !== undefined) cleanConstraints.disableNormalization = _Boolean(rec.disableNormalization);
-            return _ReflectApply(origCreatePeriodicWave, this, [cleanReal, cleanImag, cleanConstraints]);
+          const lenOf = (v: unknown) => readTypedArrayLength(v) ?? (_ArrayIsArray(v) ? (v as unknown[]).length : 0);
+          const samples = computeAudioSampleCount(2, _MathMax(lenOf(cleanReal), lenOf(cleanImag)));
+          const rollback = budget.reserve(samples, "createPeriodicWave");
+          try {
+            let wave: PeriodicWave;
+            if (arguments.length >= 3 && constraints != null && typeof constraints === "object") {
+              const cleanConstraints = _ObjectCreate(null) as Record<string, unknown>;
+              const rec = constraints as Record<string, unknown>;
+              if (rec.disableNormalization !== undefined) cleanConstraints.disableNormalization = _Boolean(rec.disableNormalization);
+              wave = _ReflectApply(origCreatePeriodicWave, this, [cleanReal, cleanImag, cleanConstraints]) as PeriodicWave;
+            } else {
+              wave = _ReflectApply(origCreatePeriodicWave, this, [cleanReal, cleanImag]) as PeriodicWave;
+            }
+            budget.commitObject(wave, samples, rollback);
+            return wave;
+          } catch (err) {
+            rollback();
+            throw err;
           }
-          return _ReflectApply(origCreatePeriodicWave, this, [cleanReal, cleanImag]);
         },
       });
     }

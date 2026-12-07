@@ -682,6 +682,35 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
           gl.deleteRenderbuffer(failRb);
           if (otherGl && foreignTex) otherGl.deleteTexture(foreignTex);
           if (measureMax64MTextures() !== baselineMax) throw new Error("HYDRA_WEBGL_PHANTOM_RETAINER_LEAK");
+          // 4) WebGL2 failed bindBufferBase / bindBufferRange on invalid TF index must preserve pre-existing
+          // INVALID_ENUM and never create a phantom retainer on the active TransformFeedback.
+          if (typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext) {
+            const tfFail = gl.createTransformFeedback();
+            const tfOther = gl.createTransformFeedback();
+            gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tfFail);
+            const failTfBuf1 = gl.createBuffer();
+            const failTfBuf2 = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, failTfBuf1);
+            gl.bufferData(gl.ARRAY_BUFFER, 32 * 1024 * 1024, gl.STATIC_DRAW);
+            gl.bindBuffer(gl.ARRAY_BUFFER, failTfBuf2);
+            gl.bufferData(gl.ARRAY_BUFFER, 32 * 1024 * 1024, gl.STATIC_DRAW);
+            gl.bindBuffer(gl.ARRAY_BUFFER, null);
+            gl.enable(0x9999);
+            gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 99999, failTfBuf1);
+            if (gl.getError() !== gl.INVALID_ENUM) throw new Error("HYDRA_WEBGL_TF_PREEXISTING_ERROR_CONSUMED");
+            while (gl.getError() !== gl.NO_ERROR) {}
+            gl.enable(0x9999);
+            gl.bindBufferRange(gl.TRANSFORM_FEEDBACK_BUFFER, 99998, failTfBuf2, 0, 1024);
+            if (gl.getError() !== gl.INVALID_ENUM) throw new Error("HYDRA_WEBGL_TF_RANGE_ERROR_CONSUMED");
+            while (gl.getError() !== gl.NO_ERROR) {}
+            gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tfOther);
+            gl.deleteBuffer(failTfBuf1);
+            gl.deleteBuffer(failTfBuf2);
+            if (measureMax64MTextures() !== baselineMax) throw new Error("HYDRA_WEBGL_TF_PHANTOM_RETAINER_LEAK");
+            gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
+            gl.deleteTransformFeedback(tfFail);
+            gl.deleteTransformFeedback(tfOther);
+          }
           gl.bindFramebuffer(gl.FRAMEBUFFER, null);
           gl.deleteFramebuffer(fbFail);
           gl.deleteFramebuffer(fbOther);
@@ -756,6 +785,25 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       const bmBlobExplicit = await createImageBitmap(blob, { resizeWidth: 16, resizeHeight: 16 });
       const rBlob = { w: bmBlobExplicit.width, h: bmBlobExplicit.height };
       bmBlobExplicit.close();
+      // Oversized 16384x16384 SVG must be rejected even with small crop rect or small resize options
+      // so Skia never rasterizes a 1 GiB backing surface before cropping/resizing.
+      const hugeSvg = new Image();
+      hugeSvg.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/%3E";
+      await hugeSvg.decode();
+      let hugeSvgCropBlocked = false;
+      try {
+        const bm = await createImageBitmap(hugeSvg, 0, 0, 16, 16);
+        bm.close();
+      } catch {
+        hugeSvgCropBlocked = true;
+      }
+      let hugeSvgResizeBlocked = false;
+      try {
+        const bm = await createImageBitmap(hugeSvg, { resizeWidth: 16, resizeHeight: 16 });
+        bm.close();
+      } catch {
+        hugeSvgResizeBlocked = true;
+      }
       // Float16 ImageData copies via createImageData(imagedata) must account at 8 bytes/pixel (filling 768 MiB in <= 6 copies of 4096x4096).
       const f16Canvas = document.createElement("canvas");
       const f16Ctx = f16Canvas.getContext("2d");
@@ -780,7 +828,7 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
           f16CopiesCount = copies.length;
         }
       }
-      return { r1, r2, r3, r4, unresizedBlocked, emptyOptsBlocked, blobOneSidedBlocked, blobUnresizedBlocked, rBlob, f16Checked, f16CumBlocked, f16CopiesCount };
+      return { r1, r2, r3, r4, unresizedBlocked, emptyOptsBlocked, blobOneSidedBlocked, blobUnresizedBlocked, rBlob, hugeSvgCropBlocked, hugeSvgResizeBlocked, f16Checked, f16CumBlocked, f16CopiesCount };
     });
     assert.ok(bitmapCheck.r1.w <= 4096 && bitmapCheck.r1.h <= 4096, `createImageBitmap resize uncapped: ${JSON.stringify(bitmapCheck.r1)}`);
     assert.ok(bitmapCheck.r2.w <= 4096 && bitmapCheck.r2.h <= 4096, `createImageBitmap crop uncapped: ${JSON.stringify(bitmapCheck.r2)}`);
@@ -791,6 +839,8 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.equal(bitmapCheck.blobOneSidedBlocked, true, "one-sided Blob resize must be rejected");
     assert.equal(bitmapCheck.blobUnresizedBlocked, true, "unresized Blob without dimensions must be rejected");
     assert.deepEqual(bitmapCheck.rBlob, { w: 16, h: 16 });
+    assert.equal(bitmapCheck.hugeSvgCropBlocked, true, "16384x16384 SVG crop createImageBitmap must be rejected before rasterization");
+    assert.equal(bitmapCheck.hugeSvgResizeBlocked, true, "16384x16384 SVG resize createImageBitmap must be rejected before rasterization");
     if (bitmapCheck.f16Checked) {
       assert.equal(bitmapCheck.f16CumBlocked, true, "float16 createImageData copies must hit cumulative 768 MiB budget");
       assert.ok(bitmapCheck.f16CopiesCount <= 6, `float16 copies undercounted at 4 bpp: ${bitmapCheck.f16CopiesCount}`);
@@ -1145,15 +1195,100 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       sdv.setUint32(40, 256, true);
       const decodedSmall = await ac.decodeAudioData(smallWav);
       const smallDecodedLen = decodedSmall.length;
-      // Release retained buffers so GC can reclaim their 30M-sample reservation.
+      // WAV with 2,047 leading JUNK chunks before data must be rejected pre-decode.
+      const junkCount = 2047;
+      const junkDataLen = 100_000;
+      const junkWav = new Uint8Array(12 + 24 + junkCount * 8 + 8 + junkDataLen);
+      const jdv = new DataView(junkWav.buffer);
+      junkWav.set([0x52, 0x49, 0x46, 0x46], 0);
+      jdv.setUint32(4, junkWav.length - 8, true);
+      junkWav.set([0x57, 0x41, 0x56, 0x45], 8);
+      let jp = 12;
+      junkWav.set([0x66, 0x6d, 0x74, 0x20], jp);
+      jdv.setUint32(jp + 4, 16, true);
+      jdv.setUint16(jp + 8, 1, true);
+      jdv.setUint16(jp + 10, 1, true);
+      jdv.setUint32(jp + 12, 8000, true);
+      jdv.setUint32(jp + 16, 8000, true);
+      jdv.setUint16(jp + 20, 1, true);
+      jdv.setUint16(jp + 22, 8, true);
+      jp += 24;
+      for (let i = 0; i < junkCount; i++) {
+        junkWav.set([0x4a, 0x55, 0x4e, 0x4b], jp);
+        jdv.setUint32(jp + 4, 0, true);
+        jp += 8;
+      }
+      junkWav.set([0x64, 0x61, 0x74, 0x61], jp);
+      jdv.setUint32(jp + 4, junkDataLen, true);
+      let decodeJunkWavBlocked = false;
+      try {
+        await ac.decodeAudioData(junkWav.buffer);
+      } catch {
+        decodeJunkWavBlocked = true;
+      }
+      // WAV with forged blockAlign=65535 (1 MiB 8-bit 8kHz mono -> ~5.5M samples @ 44.1kHz) must exceed remaining ~4M budget.
+      const forgedAlignData = 1_000_000;
+      const forgedAlignWav = new Uint8Array(44 + forgedAlignData);
+      const fdv = new DataView(forgedAlignWav.buffer);
+      forgedAlignWav.set([0x52, 0x49, 0x46, 0x46], 0);
+      fdv.setUint32(4, 36 + forgedAlignData, true);
+      forgedAlignWav.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8);
+      fdv.setUint32(16, 16, true);
+      fdv.setUint16(20, 1, true);
+      fdv.setUint16(22, 1, true);
+      fdv.setUint32(24, 8000, true);
+      fdv.setUint32(28, 8000, true);
+      fdv.setUint16(32, 65535, true);
+      fdv.setUint16(34, 8, true);
+      forgedAlignWav.set([0x64, 0x61, 0x74, 0x61], 36);
+      fdv.setUint32(40, forgedAlignData, true);
+      let decodeForgedAlignBlocked = false;
+      try {
+        await ac.decodeAudioData(forgedAlignWav.buffer);
+      } catch {
+        decodeForgedAlignBlocked = true;
+      }
+      // createScriptProcessor must coerce bufferSize once and enforce cumulative 32M budget (reclaimed on GC below).
+      let spToctouCalls = 0;
+      const spToctouNode = ac.createScriptProcessor(
+        { valueOf() { return ++spToctouCalls === 1 ? 256 : 16384; } } as unknown as number,
+        1,
+        1,
+      );
+      const spToctouSafe = spToctouCalls === 1 && spToctouNode.bufferSize === 256;
+      const spNodes: ScriptProcessorNode[] = [];
+      let spCumBlocked = false;
+      try {
+        for (let i = 0; i < 16; i++) spNodes.push(ac.createScriptProcessor(4096, 32, 32));
+      } catch {
+        spCumBlocked = true;
+      }
+      const spCreatedCount = spNodes.length;
+      // Release retained buffers so GC can reclaim their reservation.
       delete (globalThis as Record<string, unknown>).__testRetainedAudio;
-      return { failedNativeThrew, cumulativeBlocked, decodeWavBlocked, decodeFlacBlocked, smallDecodedLen };
+      return {
+        failedNativeThrew,
+        cumulativeBlocked,
+        decodeWavBlocked,
+        decodeFlacBlocked,
+        smallDecodedLen,
+        decodeJunkWavBlocked,
+        decodeForgedAlignBlocked,
+        spToctouSafe,
+        spCumBlocked,
+        spCreatedCount,
+      };
     });
     assert.equal(budgetCheck1.failedNativeThrew, true);
     assert.equal(budgetCheck1.cumulativeBlocked, true, "retained buffers hitting 32M cumulative budget must block further allocations");
     assert.equal(budgetCheck1.decodeWavBlocked, true, "oversized WAV must be rejected before native decodeAudioData");
     assert.equal(budgetCheck1.decodeFlacBlocked, true, "oversized FLAC must be rejected before native decodeAudioData");
     assert.equal(budgetCheck1.smallDecodedLen, 128, "valid small WAV must decode cleanly");
+    assert.equal(budgetCheck1.decodeJunkWavBlocked, true, "WAV with >2048 chunks must be rejected before native decodeAudioData");
+    assert.equal(budgetCheck1.decodeForgedAlignBlocked, true, "WAV with forged blockAlign must not bypass cumulative sample budget");
+    assert.equal(budgetCheck1.spToctouSafe, true, "createScriptProcessor must coerce bufferSize once");
+    assert.equal(budgetCheck1.spCumBlocked, true, "repeated createScriptProcessor allocations must hit cumulative 32M budget");
+    assert.ok(budgetCheck1.spCreatedCount > 0 && budgetCheck1.spCreatedCount < 16, `unexpected ScriptProcessor count: ${budgetCheck1.spCreatedCount}`);
 
     // Force V8 GC and verify discarded 30M-sample buffers release budget so another 20M allocation succeeds (50M lifetime total > 32M).
     let gcReleased = false;
@@ -1266,16 +1401,25 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         } finally {
           URL.revokeObjectURL(crossDepEntry);
         }
-        // Static `data:` dependency must be rejected during validation.
-        const dataDepEntry = URL.createObjectURL(
-          new Blob([`import "data:text/javascript,export const x=1;";`], { type: "text/javascript" }),
-        );
-        try {
-          await ac.audioWorklet.addModule(dataDepEntry);
-        } catch {
-          dataDepBlocked = true;
-        } finally {
-          URL.revokeObjectURL(dataDepEntry);
+        // Static `data:` dependency must be rejected during validation (including lexer division/ASI edge cases).
+        const dataDepPayloads = [
+          `import "data:text/javascript,export const x=1;";`,
+          `const o = { if: () => 2 }; o.if(1) / 2; import "data:text\\x2fjavascript,export const x=1;"; // 1`,
+          `const a = { ...{ x: 1 } / 2 }; import "data:text\\x2fjavascript,export const x=1;"; // 1`,
+          `function f() { return\n{} /"/; }; import "data:text/javascript,export const x=1;"; // "`,
+        ];
+        dataDepBlocked = true;
+        for (let pi = 0; pi < dataDepPayloads.length; pi++) {
+          const dataDepEntry = URL.createObjectURL(new Blob([dataDepPayloads[pi]], { type: "text/javascript" }));
+          let blockedOne = false;
+          try {
+            await ac.audioWorklet.addModule(dataDepEntry);
+          } catch {
+            blockedOne = true;
+          } finally {
+            URL.revokeObjectURL(dataDepEntry);
+          }
+          if (!blockedOne) dataDepBlocked = false;
         }
         // Static import with resource-type attribute (`with { type: "json" }`) must be rejected before materialization.
         const attrDepTarget = URL.createObjectURL(new Blob([`{"ok":true}`], { type: "application/json" }));
@@ -1529,6 +1673,92 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         paramEventCapBlocked = true;
       }
       tinyCurveGain.gain.cancelScheduledValues(0);
+      // AnalyserNode constructor & fftSize setter must enforce cumulative 32M budget and release when shrunk.
+      const analysers: AnalyserNode[] = [];
+      let analyserCumBlocked = false;
+      try {
+        for (let i = 0; i < 280; i++) analysers.push(new AnalyserNode(reopened, { fftSize: 32768 }));
+      } catch {
+        analyserCumBlocked = true;
+      }
+      const analysersCreated = analysers.length;
+      const smallAnalyser = reopened.createAnalyser();
+      let analyserGrowBlocked = false;
+      try {
+        smallAnalyser.fftSize = 32768;
+      } catch {
+        analyserGrowBlocked = true;
+      }
+      for (const a of analysers) a.fftSize = 32;
+      smallAnalyser.fftSize = 32768;
+      smallAnalyser.fftSize = 32;
+      // AudioParam scalar timeline events must enforce per-param cap (262,144), share cumulative 32M budget, and release on cancelScheduledValues(0).
+      const scalarCtx = new OfflineAudioContext(1, 44100, 44100);
+      const scalarGain = scalarCtx.createGain();
+      let scalarCapBlocked = false;
+      let scalarScheduled = 0;
+      try {
+        for (let i = 0; i < 262_200; i++) {
+          scalarGain.gain.setValueAtTime(1, i * 0.001);
+          scalarScheduled++;
+        }
+      } catch {
+        scalarCapBlocked = true;
+      }
+      scalarGain.gain.cancelScheduledValues(0);
+      scalarGain.gain.setValueAtTime(0.5, 0);
+      scalarGain.gain.cancelScheduledValues(0);
+      // Partial cancellation (keeping an earlier event at t=0 while canceling events at t>=1) must release canceled
+      // scalar event counts and budget so repeated schedule/partial-cancel cycles never leak toward 262,144 or inflate curves.
+      const partialGain = scalarCtx.createGain();
+      partialGain.gain.setValueAtTime(0.5, 0);
+      for (let round = 0; round < 28; round++) {
+        for (let j = 0; j < 10_000; j++) {
+          partialGain.gain.setValueAtTime(1, 1 + j * 0.0001);
+        }
+        partialGain.gain.cancelScheduledValues(1);
+      }
+      const partialCancelLoopOk = true;
+      // Shared cumulative check: calibrate exactly ~2.62M samples of free headroom (10 curve chunks below 32M),
+      // verify cancelAndHoldAtTime(1) frees 150,000 canceled scalar events (~1.80M) so 7 curve chunks (~1.84M)
+      // fit on partialGain, and verify scalar timeline hits 32M before 262,144 (~3.15M) and releases cleanly.
+      const holdConvs: ConvolverNode[] = [];
+      for (let i = 0; i < 2; i++) holdConvs.push(new ConvolverNode(reopened, { buffer: reuseIr })); // 2 * 2M * 4 = 16M samples
+      const holdCurveGain = scalarCtx.createGain();
+      let holdCurves = 0;
+      try {
+        for (let i = 0; i < 64; i++) {
+          holdCurveGain.gain.setValueCurveAtTime(curveChunk, 1 + i * 2, 1);
+          holdCurves++;
+        }
+      } catch {
+        /* reached 32M ceiling */
+      }
+      if (holdCurves < 12) throw new Error(`UNEXPECTED_HOLD_CURVES:${holdCurves}`);
+      holdCurveGain.gain.cancelScheduledValues(1 + (holdCurves - 10) * 2); // free exactly 10 * 262,144 = 2.62M headroom
+      partialGain.gain.setValueAtTime(0.75, 1);
+      for (let j = 0; j < 150_000; j++) {
+        partialGain.gain.setValueAtTime(1, 2 + j * 0.0001);
+      }
+      partialGain.gain.cancelAndHoldAtTime(1);
+      for (let k = 0; k < 7; k++) {
+        partialGain.gain.setValueCurveAtTime(curveChunk, 10 + k * 2, 1); // 7 * 262,144 = ~1.84M
+      }
+      const partialCancelCurveBudgetOk = true;
+      partialGain.gain.cancelScheduledValues(0);
+      let scalarCumBlocked = false;
+      let scalarCumCount = 0;
+      try {
+        for (let i = 0; i < 262_144; i++) {
+          scalarGain.gain.linearRampToValueAtTime(1, 0.001 + i * 0.001);
+          scalarCumCount++;
+        }
+      } catch {
+        scalarCumBlocked = true;
+      }
+      scalarGain.gain.cancelScheduledValues(0);
+      holdCurveGain.gain.cancelScheduledValues(0);
+      for (const cv of holdConvs) cv.buffer = null;
       // Escalating channelCount on a 20s DelayNode beyond remaining 32M budget must be rejected.
       const bigDelay = reopened.createDelay(20);
       const keepDelayBuf = reopened.createBuffer(1, 10_000_000, 48000);
@@ -1585,6 +1815,15 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         paramCalls,
         paramEventCapBlocked,
         tinyEvents,
+        analyserCumBlocked,
+        analysersCreated,
+        analyserGrowBlocked,
+        scalarCapBlocked,
+        scalarScheduled,
+        partialCancelLoopOk,
+        partialCancelCurveBudgetOk,
+        scalarCumBlocked,
+        scalarCumCount,
         blockedPass17Globals,
         strudelFontAddBlocked,
       };
@@ -1609,6 +1848,15 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     assert.ok(ctxCapCheck.paramCalls > 0 && ctxCapCheck.paramCalls < 150, `unexpected setValueCurveAtTime call count: ${ctxCapCheck.paramCalls}`);
     assert.equal(ctxCapCheck.paramEventCapBlocked, true, "repeated small AudioParam.setValueCurveAtTime calls must hit event cap");
     assert.equal(ctxCapCheck.tinyEvents, 65_536, `expected exact 65,536 curve event cap, got ${ctxCapCheck.tinyEvents}`);
+    assert.equal(ctxCapCheck.analyserCumBlocked, true, "repeated AnalyserNode allocations must hit cumulative 32M budget");
+    assert.ok(ctxCapCheck.analysersCreated > 0 && ctxCapCheck.analysersCreated < 280, `unexpected AnalyserNode count: ${ctxCapCheck.analysersCreated}`);
+    assert.equal(ctxCapCheck.analyserGrowBlocked, true, "AnalyserNode.fftSize escalation beyond cumulative budget must be blocked");
+    assert.equal(ctxCapCheck.scalarCapBlocked, true, "AudioParam scalar timeline events must hit 262,144 per-param cap");
+    assert.equal(ctxCapCheck.scalarScheduled, 262_144, `expected exact 262,144 scalar timeline cap, got ${ctxCapCheck.scalarScheduled}`);
+    assert.equal(ctxCapCheck.partialCancelLoopOk, true, "repeated AudioParam schedule + partial cancelScheduledValues must release canceled scalar events");
+    assert.equal(ctxCapCheck.partialCancelCurveBudgetOk, true, "partial cancelAndHoldAtTime must release canceled scalar budget before subsequent curve scheduling");
+    assert.equal(ctxCapCheck.scalarCumBlocked, true, "AudioParam scalar timeline events must share cumulative 32M budget");
+    assert.ok(ctxCapCheck.scalarCumCount > 0 && ctxCapCheck.scalarCumCount < 262_144, `unexpected scalar cumulative count: ${ctxCapCheck.scalarCumCount}`);
     assert.equal(ctxCapCheck.blockedPass17Globals, true, "CompressionStream/DecompressionStream/FontFace must be disabled in Strudel");
     assert.equal(ctxCapCheck.strudelFontAddBlocked, true, "FontFaceSet.add must be disabled in Strudel");
 

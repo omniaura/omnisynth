@@ -1,0 +1,1260 @@
+/**
+ * Primordial-safe, self-contained Worklet (`Worklet.prototype.addModule` /
+ * `AudioWorklet.prototype.addModule`) isolation guard shared by
+ * `shared/frame-sandbox.ts` (desktop Strudel/Hydra frames and CLI render page)
+ * and `cli/browser.ts` (Playwright/Electron `initScript`).
+ *
+ * Both `createWorkletModuleAnalyzer` and `installWorkletAddModuleGuard` are
+ * intentionally closure-free so `cli/browser.ts` can serialize them directly
+ * into the host `initScript` without duplicating any guard logic.
+ *
+ * Security invariants:
+ * - Single-fetch, zero-TOCTOU execution: every module in the transitive static
+ *   ES module graph is fetched ONCE with `redirect: "error"` and the caller's
+ *   validated `WorkletOptions.credentials`, bounded by aggregate byte and module
+ *   limits, rewritten to link validated dependency `blob:` URLs and preserve
+ *   exact `import.meta.url` values, and executed from those exact validated bytes.
+ * - Lockdown prelude (`WORKLET_LOCKDOWN_PRELUDE` + CLI seeded PRNG) is imported
+ *   as dependency #0 of a two-import shim so `WebAssembly` and `SharedArrayBuffer`
+ *   are disabled before any user module or hoisted static dependency evaluates.
+ */
+
+export const MAX_WORKLET_MODULE_BYTES = 2 * 1024 * 1024;
+export const MAX_WORKLET_MODULES = 256;
+export const MAX_CONCURRENT_WORKLET_LOADS = 16;
+
+/**
+ * Prelude imported as the first static ES module dependency of every Worklet
+ * (`AudioWorkletGlobalScope`) so untrusted worklet code — including hoisted
+ * static `import` graphs — cannot regain `WebAssembly` or `SharedArrayBuffer`.
+ */
+export const WORKLET_LOCKDOWN_PRELUDE =
+  '(()=>{const d=Object.defineProperty;for(const k of ["WebAssembly","SharedArrayBuffer"]){try{d(globalThis,k,{value:undefined,writable:false,configurable:false,enumerable:false});}catch{}}})();';
+
+export interface WorkletGuardOptions {
+  label?: string;
+  prelude?: string;
+  maxBytes?: number;
+  maxModules?: number;
+  maxConcurrent?: number;
+}
+
+export interface WorkletSpecifierSpan {
+  value: string;
+  start: number;
+  end: number;
+  hasAttributes: boolean;
+}
+
+export interface WorkletSourceSpan {
+  start: number;
+  end: number;
+}
+
+export interface WorkletModuleAnalysis {
+  specifiers: WorkletSpecifierSpan[];
+  importMetas: WorkletSourceSpan[];
+}
+
+export type WorkletModuleAnalyzer = (source: string) => WorkletModuleAnalysis;
+
+/**
+ * Build a primordial-safe lexical ES-module static import / re-export /
+ * `import.meta` analyzer. Handles comments, single/double-quoted strings with
+ * JS escapes, nested template literals, regex literals vs division (tracking
+ * block vs object-literal braces, per-depth ternary colons, template
+ * interpolations, and control-flow parens), side-effect/binding/defer/source
+ * imports, `export *` / `export { ... } from`, and `import.meta`. Fails closed
+ * on dynamic `import(...)`, unterminated literals, or malformed declarations.
+ */
+export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
+  const _Error = Error;
+  const _ObjectCreate = Object.create;
+  const _ReflectApply = Reflect.apply;
+  const _parseInt = Number.parseInt;
+  const _isNaN = Number.isNaN;
+  const _fromCharCode = String.fromCharCode;
+  const _fromCodePoint = String.fromCodePoint;
+  const _charCodeAt = String.prototype.charCodeAt;
+  const _slice = String.prototype.slice;
+
+  const isIdentStart = (c: number): boolean =>
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    c === 95 ||
+    c === 36 ||
+    c >= 128;
+
+  const isIdentPart = (c: number): boolean =>
+    isIdentStart(c) || (c >= 48 && c <= 57);
+
+  const isHex = (c: number): boolean =>
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+
+  const isWs = (c: number): boolean =>
+    c === 32 ||
+    c === 9 ||
+    c === 10 ||
+    c === 13 ||
+    c === 11 ||
+    c === 12 ||
+    c === 160 ||
+    c === 0xfeff ||
+    c === 0x2028 ||
+    c === 0x2029;
+
+  const isLineTerm = (c: number): boolean =>
+    c === 10 || c === 13 || c === 0x2028 || c === 0x2029;
+
+  const EXPR_KEYWORDS = _ObjectCreate(null) as Record<string, true>;
+  for (const kw of [
+    "return",
+    "throw",
+    "case",
+    "delete",
+    "void",
+    "typeof",
+    "in",
+    "instanceof",
+    "new",
+    "of",
+    "await",
+    "yield",
+    "do",
+    "else",
+  ]) {
+    EXPR_KEYWORDS[kw] = true;
+  }
+
+  const OBJ_KEYWORDS = _ObjectCreate(null) as Record<string, true>;
+  for (const kw of [
+    "return",
+    "throw",
+    "case",
+    "delete",
+    "void",
+    "typeof",
+    "in",
+    "instanceof",
+    "new",
+    "of",
+    "await",
+    "yield",
+  ]) {
+    OBJ_KEYWORDS[kw] = true;
+  }
+
+  const CONTROL_PAREN_KEYWORDS = _ObjectCreate(null) as Record<string, true>;
+  for (const kw of ["if", "while", "for", "with"]) {
+    CONTROL_PAREN_KEYWORDS[kw] = true;
+  }
+
+  const BLOCK_AFTER_PAREN_KEYWORDS = _ObjectCreate(null) as Record<string, true>;
+  for (const kw of ["if", "while", "for", "with", "catch", "switch"]) {
+    BLOCK_AFTER_PAREN_KEYWORDS[kw] = true;
+  }
+
+  const EXPR_PUNCT = _ObjectCreate(null) as Record<string, true>;
+  for (const p of [
+    "(",
+    "[",
+    "{",
+    ",",
+    ";",
+    ":",
+    "?",
+    "??",
+    "=",
+    "!",
+    "~",
+    "&",
+    "|",
+    "^",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "<",
+    ">",
+    "=>",
+  ]) {
+    EXPR_PUNCT[p] = true;
+  }
+
+  const OBJ_PUNCT = _ObjectCreate(null) as Record<string, true>;
+  for (const p of [
+    "(",
+    "[",
+    ",",
+    "?",
+    "??",
+    "=",
+    "!",
+    "~",
+    "&",
+    "|",
+    "^",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "<",
+    ">",
+  ]) {
+    OBJ_PUNCT[p] = true;
+  }
+
+  return function analyzeWorkletModule(source: string): WorkletModuleAnalysis {
+    const len = source.length;
+    const ch = (idx: number): number => _ReflectApply(_charCodeAt, source, [idx]);
+    const sub = (a: number, b: number): string => _ReflectApply(_slice, source, [a, b]);
+
+    type Tok = {
+      kind: "ident" | "string" | "punct" | "other";
+      value: string;
+      depth: number;
+      start: number;
+      end: number;
+    };
+    const tokens: Tok[] = [];
+    let tokCount = 0;
+
+    // Brace stack entries: "block" | "expr" | "template"
+    const braceStack: Record<number, string> = _ObjectCreate(null);
+    let braceLen = 0;
+    // Paren stack entries: "control" | "block-header" | "expr"
+    const parenStack: Record<number, string> = _ObjectCreate(null);
+    let parenLen = 0;
+    let bracketDepth = 0;
+    // Track pending `?` ternary count per nesting depth so ternary colons
+    // (`flag ? { a: 1 } : {}`) are distinguished accurately from labeled
+    // statements (`label: {}`) and switch cases (`case 1: {}`).
+    const ternaryStack: Record<number, number> = _ObjectCreate(null);
+    ternaryStack[0] = 0;
+
+    let exprAllowed = true;
+    let prevKind: "none" | "ident" | "string" | "punct" | "other" = "none";
+    let prevValue = "";
+    let prevColonWasExpr = false;
+
+    let i = 0;
+    // Skip leading shebang (`#!...`) if present.
+    if (len >= 2 && ch(0) === 35 && ch(1) === 33) {
+      i = 2;
+      while (i < len && !isLineTerm(ch(i))) i++;
+    }
+
+    const pushTok = (kind: Tok["kind"], value: string, depth: number, start: number, end: number) => {
+      const t = _ObjectCreate(null) as Tok;
+      t.kind = kind;
+      t.value = value;
+      t.depth = depth;
+      t.start = start;
+      t.end = end;
+      tokens[tokCount++] = t;
+    };
+
+    const readString = (quote: number): string => {
+      i++; // consume opening quote
+      let out = "";
+      while (i < len) {
+        const c = ch(i);
+        if (c === quote) {
+          i++;
+          return out;
+        }
+        if (c === 10 || c === 13) {
+          throw new _Error("Unterminated string literal in worklet module.");
+        }
+        if (c === 92) {
+          i++;
+          if (i >= len) throw new _Error("Unterminated escape sequence in worklet module.");
+          const e = ch(i++);
+          if (e === 13) {
+            if (i < len && ch(i) === 10) i++;
+          } else if (e === 10 || e === 0x2028 || e === 0x2029) {
+            // line continuation
+          } else if (e === 110) out += "\n";
+          else if (e === 114) out += "\r";
+          else if (e === 116) out += "\t";
+          else if (e === 98) out += "\b";
+          else if (e === 102) out += "\f";
+          else if (e === 118) out += "\v";
+          else if (e === 48) {
+            if (i < len && ch(i) >= 48 && ch(i) <= 55) {
+              throw new _Error("Legacy octal escape is not allowed in worklet module.");
+            }
+            out += "\0";
+          } else if (e === 120) {
+            if (i + 2 > len || !isHex(ch(i)) || !isHex(ch(i + 1))) {
+              throw new _Error("Invalid hex escape in worklet module.");
+            }
+            out += _fromCharCode(_parseInt(sub(i, i + 2), 16));
+            i += 2;
+          } else if (e === 117) {
+            if (i < len && ch(i) === 123) {
+              i++;
+              const start = i;
+              while (i < len && ch(i) !== 125) {
+                if (!isHex(ch(i))) throw new _Error("Invalid unicode escape in worklet module.");
+                i++;
+              }
+              if (i >= len || i === start) throw new _Error("Invalid unicode escape in worklet module.");
+              const cp = _parseInt(sub(start, i), 16);
+              i++;
+              if (_isNaN(cp) || cp > 0x10ffff) throw new _Error("Invalid unicode code point in worklet module.");
+              out += _fromCodePoint(cp);
+            } else {
+              if (i + 4 > len || !isHex(ch(i)) || !isHex(ch(i + 1)) || !isHex(ch(i + 2)) || !isHex(ch(i + 3))) {
+                throw new _Error("Invalid unicode escape in worklet module.");
+              }
+              out += _fromCharCode(_parseInt(sub(i, i + 4), 16));
+              i += 4;
+            }
+          } else {
+            out += _fromCharCode(e);
+          }
+        } else {
+          out += _fromCharCode(c);
+          i++;
+        }
+      }
+      throw new _Error("Unterminated string literal in worklet module.");
+    };
+
+    const scanTemplateSegment = (): void => {
+      while (i < len) {
+        const c = ch(i);
+        if (c === 96) {
+          i++;
+          exprAllowed = false;
+          prevKind = "other";
+          prevValue = "`";
+          return;
+        }
+        if (c === 92) {
+          i += 2;
+          continue;
+        }
+        if (c === 36 && i + 1 < len && ch(i + 1) === 123) {
+          i += 2;
+          braceStack[braceLen++] = "template";
+          ternaryStack[braceLen + parenLen + bracketDepth] = 0;
+          exprAllowed = true;
+          prevKind = "punct";
+          prevValue = "${";
+          return;
+        }
+        i++;
+      }
+      throw new _Error("Unterminated template literal in worklet module.");
+    };
+
+    while (i < len) {
+      const c = ch(i);
+      if (isWs(c)) {
+        i++;
+        continue;
+      }
+      // Single-line comment
+      if (c === 47 && i + 1 < len && ch(i + 1) === 47) {
+        i += 2;
+        while (i < len && !isLineTerm(ch(i))) i++;
+        continue;
+      }
+      // Multi-line comment
+      if (c === 47 && i + 1 < len && ch(i + 1) === 42) {
+        i += 2;
+        let closed = false;
+        while (i + 1 < len) {
+          if (ch(i) === 42 && ch(i + 1) === 47) {
+            i += 2;
+            closed = true;
+            break;
+          }
+          i++;
+        }
+        if (!closed) throw new _Error("Unterminated block comment in worklet module.");
+        continue;
+      }
+
+      const curDepth = braceLen + parenLen + bracketDepth;
+
+      // Regex literal vs division operator
+      if (c === 47 && exprAllowed) {
+        const start = i;
+        i++;
+        let inClass = false;
+        let closed = false;
+        while (i < len) {
+          const rc = ch(i);
+          if (isLineTerm(rc)) break;
+          if (rc === 92) {
+            i += 2;
+            continue;
+          }
+          if (rc === 91) inClass = true;
+          else if (rc === 93) inClass = false;
+          else if (rc === 47 && !inClass) {
+            i++;
+            closed = true;
+            break;
+          }
+          i++;
+        }
+        if (!closed) throw new _Error("Unterminated regular expression literal in worklet module.");
+        while (i < len && isIdentPart(ch(i))) i++;
+        pushTok("other", "/re/", curDepth, start, i);
+        exprAllowed = false;
+        prevKind = "other";
+        prevValue = "/re/";
+        continue;
+      }
+
+      // String literal
+      if (c === 34 || c === 39) {
+        const start = i;
+        const strVal = readString(c);
+        pushTok("string", strVal, curDepth, start, i);
+        exprAllowed = false;
+        prevKind = "string";
+        prevValue = strVal;
+        continue;
+      }
+
+      // Template literal
+      if (c === 96) {
+        const start = i;
+        i++;
+        pushTok("other", "`", curDepth, start, i);
+        scanTemplateSegment();
+        continue;
+      }
+
+      // Numeric literal
+      if ((c >= 48 && c <= 57) || (c === 46 && i + 1 < len && ch(i + 1) >= 48 && ch(i + 1) <= 57)) {
+        const start = i;
+        i++;
+        while (i < len) {
+          const nc = ch(i);
+          if ((nc === 101 || nc === 69) && i + 1 < len && (ch(i + 1) === 43 || ch(i + 1) === 45)) {
+            i += 2;
+            continue;
+          }
+          if (isIdentPart(nc) || nc === 46) {
+            i++;
+            continue;
+          }
+          break;
+        }
+        pushTok("other", "0", curDepth, start, i);
+        exprAllowed = false;
+        prevKind = "other";
+        prevValue = "0";
+        continue;
+      }
+
+      // Identifier or keyword
+      if (isIdentStart(c) || (c === 92 && i + 1 < len && ch(i + 1) === 117)) {
+        const start = i;
+        while (i < len) {
+          const ic = ch(i);
+          if (isIdentPart(ic)) {
+            i++;
+          } else if (ic === 92 && i + 1 < len && ch(i + 1) === 117) {
+            i += 2;
+            if (i < len && ch(i) === 123) {
+              while (i < len && ch(i) !== 125) i++;
+              if (i < len) i++;
+            } else {
+              i += 4;
+            }
+          } else {
+            break;
+          }
+        }
+        const word = sub(start, i);
+        pushTok("ident", word, curDepth, start, i);
+        exprAllowed = prevValue !== "." && Boolean(EXPR_KEYWORDS[word]);
+        prevKind = "ident";
+        prevValue = word;
+        continue;
+      }
+
+      // Braces
+      if (c === 123) {
+        const start = i;
+        pushTok("punct", "{", curDepth, start, start + 1);
+        const isObjBrace =
+          (prevKind === "punct" &&
+            (prevValue === ":" ? prevColonWasExpr : prevValue === "${" || Boolean(OBJ_PUNCT[prevValue]))) ||
+          (prevKind === "ident" && Boolean(OBJ_KEYWORDS[prevValue]));
+        braceStack[braceLen++] = isObjBrace ? "expr" : "block";
+        ternaryStack[braceLen + parenLen + bracketDepth] = 0;
+        i++;
+        exprAllowed = true;
+        prevKind = "punct";
+        prevValue = "{";
+        continue;
+      }
+      if (c === 125) {
+        const start = i;
+        i++;
+        const closedKind = braceLen > 0 ? braceStack[--braceLen] : "block";
+        if (closedKind === "template") {
+          scanTemplateSegment();
+          continue;
+        }
+        pushTok("punct", "}", braceLen + parenLen + bracketDepth, start, i);
+        exprAllowed = closedKind === "block";
+        prevKind = "punct";
+        prevValue = "}";
+        continue;
+      }
+
+      // Parens
+      if (c === 40) {
+        const start = i;
+        pushTok("punct", "(", curDepth, start, start + 1);
+        let pKind = "expr";
+        if (prevKind === "ident") {
+          if (CONTROL_PAREN_KEYWORDS[prevValue]) pKind = "control";
+          else if (BLOCK_AFTER_PAREN_KEYWORDS[prevValue]) pKind = "block-header";
+        }
+        parenStack[parenLen++] = pKind;
+        ternaryStack[braceLen + parenLen + bracketDepth] = 0;
+        i++;
+        exprAllowed = true;
+        prevKind = "punct";
+        prevValue = "(";
+        continue;
+      }
+      if (c === 41) {
+        const start = i;
+        i++;
+        const closedParen = parenLen > 0 ? parenStack[--parenLen] : "expr";
+        pushTok("punct", ")", braceLen + parenLen + bracketDepth, start, i);
+        exprAllowed = closedParen === "control";
+        prevKind = "punct";
+        prevValue = ")";
+        continue;
+      }
+
+      // Brackets
+      if (c === 91) {
+        const start = i;
+        pushTok("punct", "[", curDepth, start, start + 1);
+        bracketDepth++;
+        ternaryStack[braceLen + parenLen + bracketDepth] = 0;
+        i++;
+        exprAllowed = true;
+        prevKind = "punct";
+        prevValue = "[";
+        continue;
+      }
+      if (c === 93) {
+        const start = i;
+        if (bracketDepth > 0) bracketDepth--;
+        i++;
+        pushTok("punct", "]", braceLen + parenLen + bracketDepth, start, i);
+        exprAllowed = false;
+        prevKind = "punct";
+        prevValue = "]";
+        continue;
+      }
+
+      // Multi-char operators relevant to exprAllowed / ternary / punctuation
+      if (c === 61 && i + 1 < len && ch(i + 1) === 62) {
+        const start = i;
+        i += 2;
+        pushTok("punct", "=>", curDepth, start, i);
+        exprAllowed = true;
+        prevKind = "punct";
+        prevValue = "=>";
+        continue;
+      }
+      if ((c === 43 && i + 1 < len && ch(i + 1) === 43) || (c === 45 && i + 1 < len && ch(i + 1) === 45)) {
+        const start = i;
+        const op = c === 43 ? "++" : "--";
+        i += 2;
+        pushTok("punct", op, curDepth, start, i);
+        prevKind = "punct";
+        prevValue = op;
+        continue;
+      }
+      if (c === 46 && i + 2 < len && ch(i + 1) === 46 && ch(i + 2) === 46) {
+        const start = i;
+        i += 3;
+        pushTok("punct", "...", curDepth, start, i);
+        exprAllowed = true;
+        prevKind = "punct";
+        prevValue = "...";
+        continue;
+      }
+      if (c === 63 && i + 1 < len && ch(i + 1) === 63) {
+        const start = i;
+        i += 2;
+        pushTok("punct", "??", curDepth, start, i);
+        exprAllowed = true;
+        prevKind = "punct";
+        prevValue = "??";
+        continue;
+      }
+      if (c === 63 && i + 1 < len && ch(i + 1) === 46 && !(i + 2 < len && ch(i + 2) >= 48 && ch(i + 2) <= 57)) {
+        const start = i;
+        i += 2;
+        pushTok("punct", "?.", curDepth, start, i);
+        exprAllowed = false;
+        prevKind = "punct";
+        prevValue = ".";
+        continue;
+      }
+
+      const start = i;
+      const p = _fromCharCode(c);
+      i++;
+      pushTok("punct", p, curDepth, start, i);
+      if (c === 63) {
+        ternaryStack[curDepth] = (ternaryStack[curDepth] || 0) + 1;
+      } else if (c === 58) {
+        const hasTernary = (ternaryStack[curDepth] || 0) > 0;
+        const inObj = braceLen > 0 && braceStack[braceLen - 1] === "expr";
+        if (hasTernary) {
+          ternaryStack[curDepth]--;
+          prevColonWasExpr = true;
+        } else {
+          prevColonWasExpr = inObj;
+        }
+      }
+      exprAllowed = Boolean(EXPR_PUNCT[p]);
+      prevKind = "punct";
+      prevValue = p;
+    }
+
+    // Walk token stream for static import / re-export declarations, `import.meta`, and dynamic `import()`.
+    const specifiers: WorkletSpecifierSpan[] = [];
+    let specCount = 0;
+    const importMetas: WorkletSourceSpan[] = [];
+    let metaCount = 0;
+
+    const pushSpec = (tokIdx: number) => {
+      const tok = tokens[tokIdx];
+      const next = tokIdx + 1 < tokCount ? tokens[tokIdx + 1] : null;
+      const next2 = tokIdx + 2 < tokCount ? tokens[tokIdx + 2] : null;
+      const hasAttributes =
+        next !== null &&
+        next.kind === "ident" &&
+        (next.value === "with" || next.value === "assert") &&
+        next2 !== null &&
+        next2.kind === "punct" &&
+        next2.value === "{";
+      const s = _ObjectCreate(null) as WorkletSpecifierSpan;
+      s.value = tok.value;
+      s.start = tok.start;
+      s.end = tok.end;
+      s.hasAttributes = hasAttributes;
+      specifiers[specCount++] = s;
+    };
+
+    const pushMeta = (start: number, end: number) => {
+      const m = _ObjectCreate(null) as WorkletSourceSpan;
+      m.start = start;
+      m.end = end;
+      importMetas[metaCount++] = m;
+    };
+
+    const skipBalancedBraces = (idx: number): number => {
+      if (idx >= tokCount || tokens[idx].kind !== "punct" || tokens[idx].value !== "{") return idx;
+      let d = 1;
+      let k = idx + 1;
+      while (k < tokCount && d > 0) {
+        if (tokens[k].kind === "punct") {
+          if (tokens[k].value === "{") d++;
+          else if (tokens[k].value === "}") d--;
+        }
+        k++;
+      }
+      if (d !== 0) throw new _Error("Malformed brace block in worklet module declaration.");
+      return k;
+    };
+
+    for (let t = 0; t < tokCount; t++) {
+      const tok = tokens[t];
+      const prev = t > 0 ? tokens[t - 1] : null;
+      const isPropAccess = prev !== null && prev.kind === "punct" && (prev.value === "." || prev.value === "?.");
+
+      if (tok.kind === "ident" && tok.value === "import" && !isPropAccess) {
+        if (t + 1 < tokCount && tokens[t + 1].kind === "punct" && tokens[t + 1].value === "(") {
+          throw new _Error("Dynamic import() is disabled in worklet modules.");
+        }
+        if (t + 1 < tokCount && tokens[t + 1].kind === "punct" && tokens[t + 1].value === ".") {
+          if (t + 2 < tokCount && tokens[t + 2].kind === "ident" && tokens[t + 2].value === "meta") {
+            pushMeta(tok.start, tokens[t + 2].end);
+            t += 2;
+            continue;
+          }
+          throw new _Error("Unsupported import meta property in worklet module.");
+        }
+      }
+
+      if (tok.depth !== 0 || isPropAccess || tok.kind !== "ident") continue;
+
+      if (tok.value === "import") {
+        if (t + 1 >= tokCount) throw new _Error("Malformed import declaration in worklet module.");
+        const next = tokens[t + 1];
+        if (next.kind === "string") {
+          pushSpec(t + 1);
+          t += 1;
+          continue;
+        }
+        // Static import clause (`import x from "s"`, `import from from "s"`, `import { ... } from "s"`, `import * as ns from "s"`, `import defer/source ...`).
+        let k = t + 1;
+        let found = false;
+        while (k < tokCount) {
+          const cur = tokens[k];
+          if (cur.kind === "punct" && cur.value === "{") {
+            k = skipBalancedBraces(k);
+            continue;
+          }
+          if (cur.kind === "punct" && cur.value === ";") break;
+          if (cur.kind === "ident" && cur.value === "from" && k + 1 < tokCount && tokens[k + 1].kind === "string") {
+            pushSpec(k + 1);
+            t = k + 1;
+            found = true;
+            break;
+          }
+          k++;
+        }
+        if (!found) {
+          throw new _Error("Unsupported or malformed import declaration in worklet module.");
+        }
+      } else if (tok.value === "export") {
+        if (t + 1 >= tokCount) continue;
+        const next = tokens[t + 1];
+        if (next.kind === "punct" && next.value === "*") {
+          // `export * from "s"` or `export * as ns from "s"` or `export * as "ns" from "s"`
+          let k = t + 2;
+          let found = false;
+          while (k < tokCount) {
+            const cur = tokens[k];
+            if (cur.kind === "punct" && cur.value === ";") break;
+            if (cur.kind === "ident" && cur.value === "from" && k + 1 < tokCount && tokens[k + 1].kind === "string") {
+              pushSpec(k + 1);
+              t = k + 1;
+              found = true;
+              break;
+            }
+            k++;
+          }
+          if (!found) {
+            throw new _Error("Unsupported or malformed export-star declaration in worklet module.");
+          }
+        } else if (next.kind === "punct" && next.value === "{") {
+          const after = skipBalancedBraces(t + 1);
+          if (after < tokCount && tokens[after].kind === "ident" && tokens[after].value === "from") {
+            if (after + 1 >= tokCount || tokens[after + 1].kind !== "string") {
+              throw new _Error("Malformed export-from declaration in worklet module.");
+            }
+            pushSpec(after + 1);
+            t = after + 1;
+          }
+        }
+      }
+    }
+
+    const out = _ObjectCreate(null) as WorkletModuleAnalysis;
+    out.specifiers = specifiers;
+    out.importMetas = importMetas;
+    return out;
+  };
+}
+
+const defaultAnalyzer: WorkletModuleAnalyzer = createWorkletModuleAnalyzer();
+
+export function extractWorkletModuleSpecifiers(source: string): string[] {
+  return defaultAnalyzer(source).specifiers.map((s) => s.value);
+}
+
+/**
+ * Install the hardened, non-configurable `Worklet.prototype.addModule` +
+ * `AudioWorklet.prototype.addModule` wrapper. Fetches and validates every
+ * transitive static ES module dependency ONCE (enforcing origin/scheme,
+ * `redirect: "error"`, `WorkletOptions.credentials`, aggregate byte/module
+ * bounds, and acyclic dependency rewriting), materializes the exact validated
+ * bytes into linked `blob:` modules preserving relative resolution and
+ * `import.meta.url`, and evaluates `opts.prelude` strictly first.
+ */
+export function installWorkletAddModuleGuard(
+  createAnalyzer: () => WorkletModuleAnalyzer,
+  opts: WorkletGuardOptions = {},
+): void {
+  const _String = String;
+  const _Number = Number;
+  const _isFinite = Number.isFinite;
+  const _Error = Error;
+  const _TypeError = TypeError;
+  const _JSONStringify = JSON.stringify;
+  const _ObjectCreate = Object.create;
+  const _ObjectDefineProperty = Object.defineProperty;
+  const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+  const _ReflectApply = Reflect.apply;
+  const _SymbolIterator = Symbol.iterator;
+  const _Set = Set;
+  const _SetHas = Set.prototype.has;
+  const _SetAdd = Set.prototype.add;
+  const _SetDelete = Set.prototype.delete;
+  const _Map = Map;
+  const _MapHas = Map.prototype.has;
+  const _MapGet = Map.prototype.get;
+  const _MapSet = Map.prototype.set;
+  const _StringStartsWith = String.prototype.startsWith;
+  const _StringSlice = String.prototype.slice;
+  const _StringIndexOf = String.prototype.indexOf;
+  const _StringTrim = String.prototype.trim;
+  const _StringToLowerCase = String.prototype.toLowerCase;
+  const JS_MIME_TYPES = _ObjectCreate(null) as Record<string, true>;
+  for (const m of [
+    "application/ecmascript",
+    "application/javascript",
+    "application/x-ecmascript",
+    "application/x-javascript",
+    "text/ecmascript",
+    "text/javascript",
+    "text/javascript1.0",
+    "text/javascript1.1",
+    "text/javascript1.2",
+    "text/javascript1.3",
+    "text/javascript1.4",
+    "text/javascript1.5",
+    "text/jscript",
+    "text/livescript",
+    "text/x-ecmascript",
+    "text/x-javascript",
+  ]) {
+    JS_MIME_TYPES[m] = true;
+  }
+  const isJavaScriptMimeType = (contentType: string | null): boolean => {
+    if (typeof contentType !== "string") return false;
+    const semi = _ReflectApply(_StringIndexOf, contentType, [";"]);
+    const rawEssence = semi >= 0 ? _ReflectApply(_StringSlice, contentType, [0, semi]) : contentType;
+    const essence = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, rawEssence, []), []);
+    return Boolean(JS_MIME_TYPES[essence]);
+  };
+  const _URL = typeof URL === "function" ? URL : null;
+  const _URLHrefGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "href")?.get : undefined;
+  const _URLProtocolGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "protocol")?.get : undefined;
+  const _URLOriginGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "origin")?.get : undefined;
+  const _URLUsernameGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "username")?.get : undefined;
+  const _URLPasswordGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "password")?.get : undefined;
+  const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : null;
+  const _Blob = typeof Blob === "function" ? Blob : null;
+  const _TextDecoder = typeof TextDecoder === "function" ? TextDecoder : null;
+  const _TextDecoderDecode = _TextDecoder ? _ObjectGetOwnPropertyDescriptor(_TextDecoder.prototype, "decode")?.value : undefined;
+  const _createObjectURL =
+    typeof URL !== "undefined" && typeof URL.createObjectURL === "function" ? URL.createObjectURL.bind(URL) : null;
+  const _revokeObjectURL =
+    typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function" ? URL.revokeObjectURL.bind(URL) : null;
+  const _ResponseOkGet =
+    typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "ok")?.get : undefined;
+  const _ResponseStatusGet =
+    typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "status")?.get : undefined;
+  const _ResponseHeadersGet =
+    typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "headers")?.get : undefined;
+  const _ResponseBodyGet =
+    typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "body")?.get : undefined;
+  const _ResponseArrayBuffer =
+    typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "arrayBuffer")?.value : undefined;
+  const _HeadersGet =
+    typeof Headers !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Headers.prototype, "get")?.value : undefined;
+  const _ReadableStreamGetReader =
+    typeof ReadableStream !== "undefined" ? _ObjectGetOwnPropertyDescriptor(ReadableStream.prototype, "getReader")?.value : undefined;
+  const _ReaderRead =
+    typeof ReadableStreamDefaultReader !== "undefined"
+      ? _ObjectGetOwnPropertyDescriptor(ReadableStreamDefaultReader.prototype, "read")?.value
+      : undefined;
+  const _ReaderCancel =
+    typeof ReadableStreamDefaultReader !== "undefined"
+      ? _ObjectGetOwnPropertyDescriptor(ReadableStreamDefaultReader.prototype, "cancel")?.value
+      : undefined;
+  const _ReaderReleaseLock =
+    typeof ReadableStreamDefaultReader !== "undefined"
+      ? _ObjectGetOwnPropertyDescriptor(ReadableStreamDefaultReader.prototype, "releaseLock")?.value
+      : undefined;
+  const _abByteLengthGet =
+    typeof ArrayBuffer !== "undefined" ? _ObjectGetOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get : undefined;
+  const _u8ByteLengthGet =
+    typeof Uint8Array !== "undefined"
+      ? _ObjectGetOwnPropertyDescriptor(_ObjectGetPrototypeOf(Uint8Array.prototype), "byteLength")?.get
+      : undefined;
+
+  const workletProto =
+    typeof (globalThis as { Worklet?: { prototype?: object } }).Worklet === "function"
+      ? (globalThis as unknown as { Worklet: { prototype: object } }).Worklet.prototype
+      : undefined;
+  const audioWorkletProto = typeof AudioWorklet !== "undefined" ? AudioWorklet.prototype : undefined;
+  const primaryWorkletProto = workletProto ?? audioWorkletProto;
+  if (!primaryWorkletProto) return;
+
+  const addDesc =
+    _ObjectGetOwnPropertyDescriptor(primaryWorkletProto, "addModule") ??
+    (audioWorkletProto ? _ObjectGetOwnPropertyDescriptor(audioWorkletProto, "addModule") : undefined);
+  if (!addDesc || typeof addDesc.value !== "function" || addDesc.configurable === false) return;
+
+  const origAdd = addDesc.value as (url: string, options?: WorkletOptions) => Promise<void>;
+  const label = opts.label ?? "this sandboxed frame";
+  const preludeSource =
+    opts.prelude ??
+    '(()=>{const d=Object.defineProperty;for(const k of ["WebAssembly","SharedArrayBuffer"]){try{d(globalThis,k,{value:undefined,writable:false,configurable:false,enumerable:false});}catch{}}})();';
+  const maxBytes = opts.maxBytes ?? 2 * 1024 * 1024;
+  const maxModules = opts.maxModules ?? 256;
+  const maxConcurrent = opts.maxConcurrent ?? 16;
+
+  const analyzeModule = createAnalyzer();
+  const pageHref = typeof location !== "undefined" && typeof location.href === "string" ? location.href : "";
+  const pageOrigin = typeof location !== "undefined" && typeof location.origin === "string" ? location.origin : "";
+
+  const _jsBlobOpts = _ObjectDefineProperty(_ObjectCreate(null), "type", {
+    value: "text/javascript",
+    enumerable: true,
+    configurable: false,
+    writable: false,
+  }) as BlobPropertyBag;
+  const _streamDecodeOpts = _ObjectDefineProperty(_ObjectCreate(null), "stream", {
+    value: true,
+    enumerable: true,
+    configurable: false,
+    writable: false,
+  }) as TextDecodeOptions;
+
+  const safeBlobSequence = (items: Record<number, BlobPart>, count: number): BlobPart[] => {
+    const seq = _ObjectCreate(null) as Record<PropertyKey, unknown>;
+    seq[_SymbolIterator] = function () {
+      let idx = 0;
+      const iter = _ObjectCreate(null) as { next: () => { value: BlobPart | undefined; done: boolean } };
+      iter.next = () => {
+        const res = _ObjectCreate(null) as { value: BlobPart | undefined; done: boolean };
+        if (idx < count) {
+          res.value = items[idx++];
+          res.done = false;
+        } else {
+          res.value = undefined;
+          res.done = true;
+        }
+        return res;
+      };
+      return iter;
+    };
+    return seq as unknown as BlobPart[];
+  };
+
+  type ParsedWorkletUrl = { href: string; protocol: string; origin: string; username: string; password: string };
+  const inspectUrl = (u: URL): ParsedWorkletUrl => {
+    const out = _ObjectCreate(null) as ParsedWorkletUrl;
+    out.href = _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, u, [])) : u.href;
+    out.protocol = _URLProtocolGet ? _String(_ReflectApply(_URLProtocolGet, u, [])) : u.protocol;
+    out.origin = _URLOriginGet ? _String(_ReflectApply(_URLOriginGet, u, [])) : u.origin;
+    out.username = _URLUsernameGet ? _String(_ReflectApply(_URLUsernameGet, u, [])) : u.username;
+    out.password = _URLPasswordGet ? _String(_ReflectApply(_URLPasswordGet, u, [])) : u.password;
+    return out;
+  };
+
+  const isAllowedUrl = (info: ParsedWorkletUrl): boolean => {
+    if (info.protocol === "data:") return true;
+    if (info.protocol === "blob:") {
+      return pageOrigin === "" || info.origin === pageOrigin;
+    }
+    return (
+      (info.protocol === "http:" || info.protocol === "https:") &&
+      !info.username &&
+      !info.password &&
+      pageOrigin !== "" &&
+      pageOrigin !== "null" &&
+      info.origin === pageOrigin
+    );
+  };
+
+  const resolveDependencyUrl = (spec: string, base: ParsedWorkletUrl): ParsedWorkletUrl => {
+    if (!_URL) throw new _Error(`Worklet loading is unavailable in ${label}.`);
+    const isRelative =
+      _ReflectApply(_StringStartsWith, spec, ["./"]) ||
+      _ReflectApply(_StringStartsWith, spec, ["../"]) ||
+      _ReflectApply(_StringStartsWith, spec, ["/"]);
+    let dep: URL;
+    if (isRelative) {
+      if (base.protocol !== "http:" && base.protocol !== "https:") {
+        throw new _Error(`Relative worklet import "${spec}" is not valid for ${base.protocol} modules in ${label}.`);
+      }
+      try {
+        dep = new _URL(spec, base.href);
+      } catch {
+        throw new _Error(`Invalid relative worklet import "${spec}" in ${label}.`);
+      }
+    } else {
+      try {
+        dep = new _URL(spec);
+      } catch {
+        throw new _Error(`Unsupported bare worklet import specifier "${spec}" in ${label}.`);
+      }
+    }
+    const info = inspectUrl(dep);
+    if (info.protocol === "data:") {
+      throw new _Error(`data: worklet module dependencies are blocked in ${label}.`);
+    }
+    if (!isAllowedUrl(info)) {
+      throw new _Error(`Worklet module dependency origin/scheme is blocked in ${label}.`);
+    }
+    return info;
+  };
+
+  type GraphDep = { depHref: string; start: number; end: number };
+  type GraphNode = {
+    href: string;
+    sourceText: string;
+    deps: Record<number, GraphDep>;
+    depCount: number;
+    importMetas: WorkletSourceSpan[];
+  };
+
+  let loadedWorklets = 0;
+  let activeWorkletLoads = 0;
+
+  const guardedAddModule = async function (this: unknown, url: unknown, options?: WorkletOptions): Promise<void> {
+    const urlStr = _String(url);
+    if (!_URL || !_fetch || !_Blob || !_TextDecoder || !_TextDecoderDecode || !_createObjectURL || !_revokeObjectURL) {
+      throw new _Error(`Worklet loading is unavailable in ${label}.`);
+    }
+    let parsedEntry: URL;
+    try {
+      parsedEntry = pageHref ? new _URL(urlStr, pageHref) : new _URL(urlStr);
+    } catch {
+      throw new _Error(`Invalid worklet module URL in ${label}.`);
+    }
+    const entry = inspectUrl(parsedEntry);
+    if (!isAllowedUrl(entry)) {
+      throw new _Error(`Worklet module origin/scheme is blocked in ${label}.`);
+    }
+    // Validate & capture WorkletOptions.credentials once so source fetches match native behavior.
+    const fetchOpts = _ObjectCreate(null) as RequestInit;
+    _ObjectDefineProperty(fetchOpts, "redirect", { value: "error", enumerable: true });
+    let forwardOptions: WorkletOptions | undefined = undefined;
+    if (options !== undefined && options !== null) {
+      const rawCreds = (options as WorkletOptions).credentials;
+      if (rawCreds !== undefined) {
+        const credsStr = _String(rawCreds);
+        if (credsStr !== "omit" && credsStr !== "same-origin" && credsStr !== "include") {
+          throw new _TypeError(`Invalid WorkletOptions.credentials "${credsStr}" in ${label}.`);
+        }
+        _ObjectDefineProperty(fetchOpts, "credentials", { value: credsStr, enumerable: true });
+        forwardOptions = _ObjectCreate(null) as WorkletOptions;
+        _ObjectDefineProperty(forwardOptions, "credentials", { value: credsStr, enumerable: true });
+      }
+    }
+    if (activeWorkletLoads >= maxConcurrent) {
+      throw new _Error(`Too many concurrent worklet loads in ${label}.`);
+    }
+    if (loadedWorklets >= maxModules) {
+      throw new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`);
+    }
+
+    activeWorkletLoads++;
+    let reservedModules = 0;
+    let committed = false;
+    const createdBlobUrls: Record<number, string> = _ObjectCreate(null);
+    let createdBlobCount = 0;
+    const makeJsBlobUrl = (src: string): string => {
+      const parts = _ObjectCreate(null) as Record<number, BlobPart>;
+      parts[0] = src;
+      const u = _createObjectURL(new _Blob(safeBlobSequence(parts, 1), _jsBlobOpts));
+      createdBlobUrls[createdBlobCount++] = u;
+      return u;
+    };
+
+    try {
+      // Single-fetch walk over the entire transitive static ES module graph.
+      const nodes = new _Map<string, GraphNode>();
+      const queue: Record<number, ParsedWorkletUrl> = _ObjectCreate(null);
+      let qHead = 0;
+      let qTail = 0;
+      queue[qTail++] = entry;
+
+      let totalBytes = 0;
+
+      while (qHead < qTail) {
+        const cur = queue[qHead++];
+        if (_ReflectApply(_MapHas, nodes, [cur.href])) continue;
+
+        if (loadedWorklets >= maxModules) {
+          throw new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`);
+        }
+        loadedWorklets++;
+        reservedModules++;
+
+        const res = await _fetch(cur.href, fetchOpts);
+        const ok = _ResponseOkGet ? Boolean(_ReflectApply(_ResponseOkGet, res, [])) : res.ok;
+        const status = _ResponseStatusGet ? _Number(_ReflectApply(_ResponseStatusGet, res, [])) : res.status;
+        if (!ok) throw new _Error(`Worklet fetch failed (HTTP ${status}) in ${label}.`);
+
+        const hdrs = _ResponseHeadersGet ? (_ReflectApply(_ResponseHeadersGet, res, []) as Headers) : res.headers;
+        const ctRaw = hdrs && _HeadersGet ? (_ReflectApply(_HeadersGet, hdrs, ["content-type"]) as string | null) : null;
+        if (!isJavaScriptMimeType(ctRaw)) {
+          throw new _Error(`Worklet module has non-JavaScript MIME type (${_String(ctRaw ?? "missing")}) in ${label}.`);
+        }
+        const clRaw = hdrs && _HeadersGet ? _ReflectApply(_HeadersGet, hdrs, ["content-length"]) : null;
+        const declaredLen = clRaw != null ? _Number(clRaw) : NaN;
+        if (_isFinite(declaredLen) && totalBytes + declaredLen > maxBytes) {
+          throw new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`);
+        }
+
+        const decoder = new _TextDecoder("utf-8");
+        let sourceText = "";
+        const body = _ResponseBodyGet ? (_ReflectApply(_ResponseBodyGet, res, []) as ReadableStream<Uint8Array> | null) : res.body;
+        if (body && _ReadableStreamGetReader && _ReaderRead) {
+          const reader = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
+          try {
+            for (;;) {
+              const step = (await _ReflectApply(_ReaderRead, reader, [])) as { done: boolean; value?: Uint8Array };
+              if (step.done) break;
+              const val = step.value;
+              const len = val && _u8ByteLengthGet ? _Number(_ReflectApply(_u8ByteLengthGet, val, [])) : (val?.byteLength ?? 0);
+              totalBytes += len;
+              if (totalBytes > maxBytes) {
+                try {
+                  if (_ReaderCancel) await _ReflectApply(_ReaderCancel, reader, []);
+                } catch {
+                  /* ignore */
+                }
+                throw new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`);
+              }
+              if (val) {
+                sourceText += _String(_ReflectApply(_TextDecoderDecode, decoder, [val, _streamDecodeOpts]));
+              }
+            }
+            sourceText += _String(_ReflectApply(_TextDecoderDecode, decoder, []));
+          } finally {
+            try {
+              if (_ReaderReleaseLock) _ReflectApply(_ReaderReleaseLock, reader, []);
+            } catch {
+              /* ignore */
+            }
+          }
+        } else if (_ResponseArrayBuffer) {
+          const ab = (await _ReflectApply(_ResponseArrayBuffer, res, [])) as ArrayBuffer;
+          const len = _abByteLengthGet ? _Number(_ReflectApply(_abByteLengthGet, ab, [])) : ab.byteLength;
+          totalBytes += len;
+          if (totalBytes > maxBytes) {
+            throw new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`);
+          }
+          sourceText = _String(_ReflectApply(_TextDecoderDecode, decoder, [ab]));
+        }
+
+        const analysis = analyzeModule(sourceText);
+        const deps: Record<number, GraphDep> = _ObjectCreate(null);
+        let depCount = 0;
+        for (let d = 0; d < analysis.specifiers.length; d++) {
+          const sp = analysis.specifiers[d];
+          if (sp.hasAttributes) {
+            throw new _Error(`Worklet import attributes are not supported in ${label}.`);
+          }
+          const depInfo = resolveDependencyUrl(sp.value, cur);
+          const gd = _ObjectCreate(null) as GraphDep;
+          gd.depHref = depInfo.href;
+          gd.start = sp.start;
+          gd.end = sp.end;
+          deps[depCount++] = gd;
+          if (!_ReflectApply(_MapHas, nodes, [depInfo.href])) {
+            queue[qTail++] = depInfo;
+          }
+        }
+
+        const node = _ObjectCreate(null) as GraphNode;
+        node.href = cur.href;
+        node.sourceText = sourceText;
+        node.deps = deps;
+        node.depCount = depCount;
+        node.importMetas = analysis.importMetas;
+        _ReflectApply(_MapSet, nodes, [cur.href, node]);
+      }
+
+      // Materialize the validated DAG in post-order (dependencies before importers) so native
+      // execution runs the exact fetched & validated bytes with zero second network fetch (no TOCTOU),
+      // while preserving relative dependency links, diamond singletons, and exact `import.meta.url`.
+      const blobUrls = new _Map<string, string>();
+      const visiting = new _Set<string>();
+
+      const materialize = (href: string): string => {
+        const existing = _ReflectApply(_MapGet, blobUrls, [href]) as string | undefined;
+        if (existing !== undefined) return existing;
+        if (_ReflectApply(_SetHas, visiting, [href])) {
+          throw new _Error(`Cyclic worklet module imports are not supported in ${label}.`);
+        }
+        _ReflectApply(_SetAdd, visiting, [href]);
+        const node = _ReflectApply(_MapGet, nodes, [href]) as GraphNode;
+        for (let d = 0; d < node.depCount; d++) {
+          materialize(node.deps[d].depHref);
+        }
+
+        // Merge the two already-sorted, non-overlapping edit lists (`deps` and `importMetas`) in O(n).
+        const src = node.sourceText;
+        const metaReplacement = `({__proto__:null,url:${_JSONStringify(node.href)}})`;
+        let di = 0;
+        let mi = 0;
+        let pos = 0;
+        let rewritten = "";
+        while (di < node.depCount || mi < node.importMetas.length) {
+          const useDep =
+            di < node.depCount &&
+            (mi >= node.importMetas.length || node.deps[di].start < node.importMetas[mi].start);
+          if (useDep) {
+            const dep = node.deps[di++];
+            const depBlob = _ReflectApply(_MapGet, blobUrls, [dep.depHref]) as string;
+            rewritten += _ReflectApply(_StringSlice, src, [pos, dep.start]) + _JSONStringify(depBlob);
+            pos = dep.end;
+          } else {
+            const meta = node.importMetas[mi++];
+            rewritten += _ReflectApply(_StringSlice, src, [pos, meta.start]) + metaReplacement;
+            pos = meta.end;
+          }
+        }
+        rewritten += _ReflectApply(_StringSlice, src, [pos, src.length]);
+
+        const blobUrl = makeJsBlobUrl(rewritten);
+        _ReflectApply(_SetDelete, visiting, [href]);
+        _ReflectApply(_MapSet, blobUrls, [href, blobUrl]);
+        return blobUrl;
+      };
+
+      const entryBlobUrl = materialize(entry.href);
+      const preludeUrl = makeJsBlobUrl(preludeSource);
+      const shimUrl = makeJsBlobUrl(`import ${_JSONStringify(preludeUrl)};\nimport ${_JSONStringify(entryBlobUrl)};\n`);
+
+      const result = await (forwardOptions === undefined
+        ? _ReflectApply(origAdd, this, [shimUrl])
+        : _ReflectApply(origAdd, this, [shimUrl, forwardOptions]));
+      committed = true;
+      return result;
+    } finally {
+      activeWorkletLoads--;
+      if (!committed) loadedWorklets -= reservedModules;
+      for (let i = 0; i < createdBlobCount; i++) {
+        _revokeObjectURL(createdBlobUrls[i]);
+      }
+    }
+  };
+
+  const lockAdd = (target: object | undefined) => {
+    if (!target) return;
+    const d = _ObjectGetOwnPropertyDescriptor(target, "addModule");
+    if (d && d.configurable === false) return;
+    _ObjectDefineProperty(target, "addModule", {
+      configurable: false,
+      writable: false,
+      enumerable: d?.enumerable ?? true,
+      value: guardedAddModule,
+    });
+  };
+  lockAdd(workletProto);
+  lockAdd(audioWorkletProto);
+}

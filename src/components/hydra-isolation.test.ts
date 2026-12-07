@@ -138,20 +138,49 @@ test("strudel iframe enforces pre-allocation TimeSpan/CPS/reverb/audio/live-tick
   assert.match(audioBudget, /estimateAdtsAac/);
 });
 
-test("desktop Electron and CLI render hosts block drive-by Chromium downloads, neutralize service workers, and validate audio containers pre-decode", () => {
+test("desktop Electron and CLI render hosts block drive-by Chromium downloads, neutralize service workers and persistent storage, harden Worklets/WebCodecs/WebGPU/modals, bound host fetches, and validate audio containers pre-decode", () => {
   const mainSrc = read("electron/main.ts");
   assert.match(mainSrc, /session\.defaultSession\.on\("will-download"/);
   assert.match(
     mainSrc,
-    /clearStorageData\(\{\s*origin:\s*`http:\/\/127\.0\.0\.1:\$\{info\.port\}`[\s\S]*?storages:\s*\["serviceworkers"\][\s\S]*?catch\s*\([^)]+\)\s*\{[\s\S]*?bridge\.stop\(\);[\s\S]*?app\.quit\(\);[\s\S]*?return;/,
+    /clearStorageData\(\{\s*origin:\s*`http:\/\/127\.0\.0\.1:\$\{info\.port\}`[\s\S]*?storages:\s*\["serviceworkers",\s*"cookies",\s*"filesystem",\s*"indexdb",\s*"localstorage",\s*"cachestorage",\s*"websql"\][\s\S]*?catch\s*\([^)]+\)\s*\{[\s\S]*?bridge\.stop\(\);[\s\S]*?app\.quit\(\);[\s\S]*?return;/,
   );
   assert.match(read("electron/bridge.ts"), /req\.headers\["service-worker"\]/);
   const electronHostSrc = read("cli/electron-host.ts");
   assert.match(electronHostSrc, /ses\.on\("will-download",\s*onWillDownload\)/);
-  assert.match(electronHostSrc, /clearStorageData\(\{\s*storages:\s*\["serviceworkers"\]\s*\}\)/);
+  assert.match(
+    electronHostSrc,
+    /clearStorageData\(\{\s*storages:\s*\["serviceworkers",\s*"cookies",\s*"filesystem",\s*"indexdb",\s*"localstorage",\s*"cachestorage",\s*"websql"\],?\s*\}\)/,
+  );
+  assert.match(electronHostSrc, /createFetchMemoryBudget\(/);
+  assert.match(electronHostSrc, /buildBudgetedResponse\(/);
   const browserSrc = read("cli/browser.ts");
   assert.match(browserSrc, /acceptDownloads:\s*false,\s*serviceWorkers:\s*"block"/);
   assert.match(browserSrc, /req\.headers\["service-worker"\]/);
   assert.match(browserSrc, /page\.on\("download"/);
+  assert.match(browserSrc, /page\.on\("dialog"/);
+  assert.match(browserSrc, /createFetchMemoryBudget\(/);
+  assert.match(browserSrc, /installWorkletAddModuleGuard/);
+  assert.match(browserSrc, /WORKLET_LOCKDOWN_PRELUDE/);
+  assert.match(browserSrc, /"AudioData"/);
+  assert.match(browserSrc, /"ImageDecoder"/);
+  assert.match(browserSrc, /"indexedDB"/);
+  assert.match(browserSrc, /"gpu"/);
+  const sandboxSrc = read("shared/frame-sandbox.ts");
+  assert.match(sandboxSrc, /installWorkletAddModuleGuard/);
+  assert.match(sandboxSrc, /WORKLET_LOCKDOWN_PRELUDE/);
+  const workletGuardSrc = read("shared/worklet-guard.ts");
+  assert.match(workletGuardSrc, /createWorkletModuleAnalyzer/);
+  assert.match(workletGuardSrc, /resolveDependencyUrl/);
+  assert.match(workletGuardSrc, /redirect", \{ value: "error"/);
+  assert.match(workletGuardSrc, /"credentials"/);
+  assert.match(sandboxSrc, /"AudioData"/);
+  assert.match(sandboxSrc, /"ImageDecoder"/);
+  assert.match(sandboxSrc, /"indexedDB"/);
+  assert.match(sandboxSrc, /"gpu"/);
+  assert.match(sandboxSrc, /"storage"/);
+  assert.match(sandboxSrc, /lockWindowFn\(t,\s*"alert",\s*undefined\)/);
+  assert.match(sandboxSrc, /Document\.prototype,\s*"cookie"/);
+  assert.match(read("hydra/main.ts"), /"Worklet"/);
   assert.match(read("src/lib/audio-analysis.ts"), /estimateEncodedAudioSamples\(/);
 });

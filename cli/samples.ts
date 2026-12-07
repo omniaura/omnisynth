@@ -13,9 +13,12 @@ import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
-import { isInternalHost, isInternalIp } from "../shared/net.ts";
+import { createFetchMemoryBudget, isInternalHost, isInternalIp, type FetchMemoryBudget } from "../shared/net.ts";
 
 export { isInternalHost, isInternalIp };
+export type AssetFetchBudget = FetchMemoryBudget;
+export const createAssetFetchBudget = createFetchMemoryBudget;
+export const MAX_CACHE_STATS_ENTRIES = 500;
 
 const DOUGH = "https://raw.githubusercontent.com/felixroos/dough-samples/main";
 
@@ -74,10 +77,12 @@ export function cacheDir(): string {
   return process.env.OMNISYNTH_CACHE_DIR || join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "omnisynth", "samples");
 }
 
-interface CacheEntry {
+export interface CacheEntry {
   status: number;
   contentType: string;
   body: Buffer;
+  /** Release any shared FetchMemoryBudget slot and byte reservation held for this entry (idempotent). */
+  release?: () => void;
 }
 
 function keyFor(url: string): { dir: string; file: string; meta: string } {
@@ -139,7 +144,7 @@ function readRegularNoFollow(file: string, maxBytes: number): Buffer | null {
   }
 }
 
-export function readCache(url: string): CacheEntry | null {
+export function readCache(url: string, budget?: AssetFetchBudget): CacheEntry | null {
   const { dir, file, meta } = keyFor(url);
   if (!isSafeCacheDir(dir)) return null;
   try {
@@ -149,10 +154,25 @@ export function readCache(url: string): CacheEntry | null {
     if (!m || typeof m !== "object" || typeof m.status !== "number" || !Number.isInteger(m.status) || m.status < 100 || m.status > 599 || typeof m.contentType !== "string") {
       return null;
     }
+    if (budget) {
+      let fileSize = 0;
+      try {
+        const st = lstatSync(file);
+        if (st.isSymbolicLink() || !st.isFile()) return null;
+        fileSize = st.size;
+      } catch {
+        return null;
+      }
+      if (fileSize > MAX_ASSET_BYTES) return null;
+      if (fileSize > 0 && budget.inFlightBytes() + fileSize > budget.maxInFlightBytes) {
+        throw new PolicyError(`aggregate asset memory budget exceeded (${budget.maxInFlightBytes} bytes): ${url}`);
+      }
+    }
     const body = readRegularNoFollow(file, MAX_ASSET_BYTES);
     if (!body) return null;
     return { status: m.status, contentType: m.contentType, body };
-  } catch {
+  } catch (err) {
+    if (err instanceof PolicyError) throw err;
     return null;
   }
 }
@@ -222,8 +242,14 @@ export interface CachedFetchOptions {
   maxBytes?: number;
   /** Override per-attempt timeout in milliseconds (default 30_000). */
   timeoutMs?: number;
+  /** Optional shared concurrency and aggregate in-flight memory budget across concurrent fetches. */
+  budget?: AssetFetchBudget;
+  /** Optional AbortSignal to cancel queued or in-flight fetches. */
+  signal?: AbortSignal;
   /** Optional DNS lookup override (for deterministic unit tests). */
   lookup?: (hostname: string) => Promise<LookupAddress[]>;
+  /** Optional HTTP/HTTPS request function override (for deterministic unit tests). */
+  requestFn?: typeof httpsRequest;
 }
 
 function negativePath(url: string): string {
@@ -250,12 +276,18 @@ interface HttpFetchResult {
   contentType: string;
   retryAfter: string | null;
   body: Buffer;
+  reservedBytes: number;
+}
+
+function recordStat(list: string[], msg: string): void {
+  if (list.length < MAX_CACHE_STATS_ENTRIES) list.push(msg);
 }
 
 /**
  * Fetch one HTTP(S) asset with DNS IP validation pinned into the socket lookup
  * (blocking DNS rebinding to loopback/private/link-local/IPv6-mapped IPv4),
- * zero redirect following, and a strict byte cap on the response body.
+ * zero redirect following, fresh non-pooled connections (`agent: false`), and
+ * strict per-response and optional aggregate in-flight byte caps.
  */
 function fetchPinnedAsset(url: string, opts: CachedFetchOptions): Promise<HttpFetchResult> {
   const u = URL.parse(url);
@@ -273,25 +305,49 @@ function fetchPinnedAsset(url: string, opts: CachedFetchOptions): Promise<HttpFe
   }
   const maxBytes = opts.maxBytes ?? MAX_ASSET_BYTES;
   const timeoutMs = opts.timeoutMs ?? 30_000;
+  const budget = opts.budget;
   const resolveAddresses = opts.lookup ?? ((hostname: string) => dnsLookup(hostname, { all: true, verbatim: true }));
   const isHttps = u.protocol === "https:";
-  const requestFn = isHttps ? httpsRequest : httpRequest;
+  const requestFn = opts.requestFn ?? (isHttps ? httpsRequest : httpRequest);
 
   return new Promise<HttpFetchResult>((resolveReq, rejectReq) => {
+    if (opts.signal?.aborted) {
+      rejectReq(new PolicyError("request aborted"));
+      return;
+    }
     let settled = false;
     let activeRes: IncomingMessage | undefined;
+    let reservedBytes = 0;
+    const releaseHopBytes = () => {
+      if (budget && reservedBytes > 0) {
+        budget.releaseBytes(reservedBytes);
+        reservedBytes = 0;
+      }
+    };
+    const onAbort = () => {
+      const err = new PolicyError("request aborted");
+      req.destroy(err);
+      activeRes?.destroy(err);
+      done(err);
+    };
     const done = (err: Error | null, value?: HttpFetchResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (err) rejectReq(err);
-      else resolveReq(value!);
+      opts.signal?.removeEventListener("abort", onAbort);
+      if (err) {
+        releaseHopBytes();
+        rejectReq(err);
+      } else {
+        resolveReq(value!);
+      }
     };
 
     const req = requestFn(
       u,
       {
         method: "GET",
+        agent: false,
         headers: { "User-Agent": "omnisynth-cli", "Accept-Encoding": "identity" },
         ...(isHttps && sniHost && isIP(sniHost) === 0 ? { servername: sniHost } : {}),
         lookup: (hostname, options, callback) => {
@@ -335,26 +391,75 @@ function fetchPinnedAsset(url: string, opts: CachedFetchOptions): Promise<HttpFe
           done(new PolicyError(`asset exceeds maximum size of ${maxBytes} bytes: ${url}`));
           return;
         }
+        if (
+          budget &&
+          Number.isFinite(declaredLength) &&
+          declaredLength > 0 &&
+          budget.inFlightBytes() + declaredLength > budget.maxInFlightBytes
+        ) {
+          res.destroy();
+          done(new PolicyError(`aggregate asset memory budget exceeded (${budget.maxInFlightBytes} bytes): ${url}`));
+          return;
+        }
         const chunks: Buffer[] = [];
         let total = 0;
         res.on("data", (chunk: Buffer) => {
-          total += chunk.length;
-          if (total > maxBytes) {
+          if (settled) return;
+          if (total + chunk.length > maxBytes) {
             chunks.length = 0;
             res.destroy();
             done(new PolicyError(`asset exceeds maximum size of ${maxBytes} bytes: ${url}`));
             return;
           }
+          if (budget && chunk.length > 0) {
+            try {
+              budget.reserveBytes(chunk.length);
+              reservedBytes += chunk.length;
+            } catch (err) {
+              chunks.length = 0;
+              res.destroy();
+              done(new PolicyError(err instanceof Error ? err.message : "aggregate asset memory budget exceeded"));
+              return;
+            }
+          }
+          total += chunk.length;
           chunks.push(chunk);
         });
         res.on("end", () => {
+          if (settled) return;
+          let body: Buffer;
+          if (chunks.length === 0) {
+            body = Buffer.alloc(0);
+          } else if (chunks.length === 1) {
+            body = chunks[0];
+            chunks.length = 0;
+          } else {
+            // Account for the transient Buffer.concat allocation copy in the shared aggregate budget.
+            if (budget && total > 0) {
+              try {
+                budget.reserveBytes(total);
+                reservedBytes += total;
+              } catch (err) {
+                chunks.length = 0;
+                done(new PolicyError(err instanceof Error ? err.message : "aggregate asset memory budget exceeded"));
+                return;
+              }
+            }
+            body = Buffer.concat(chunks, total);
+            chunks.length = 0;
+            if (budget && total > 0) {
+              budget.releaseBytes(total);
+              reservedBytes -= total;
+            }
+          }
           const ct = res.headers["content-type"];
           const ra = res.headers["retry-after"];
           done(null, {
             status,
             contentType: Array.isArray(ct) ? (ct[0] ?? "application/octet-stream") : (ct ?? "application/octet-stream"),
             retryAfter: Array.isArray(ra) ? (ra[0] ?? null) : (ra ?? null),
-            body: Buffer.concat(chunks, total),
+            body,
+            reservedBytes,
           });
         });
         res.on("error", (err) => done(err));
@@ -369,58 +474,118 @@ function fetchPinnedAsset(url: string, opts: CachedFetchOptions): Promise<HttpFe
       done(err);
     }, timeoutMs);
 
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
     req.on("error", (err) => done(err));
     req.end();
   });
 }
 
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new PolicyError("request aborted"));
+  return new Promise<void>((resolveSleep, rejectSleep) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      rejectSleep(new PolicyError("request aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolveSleep();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /** Fetch through the cache. With `offline`, misses fail instead of touching the network. */
 export async function cachedFetch(url: string, offline: boolean, stats: CacheStats, opts: CachedFetchOptions = {}): Promise<CacheEntry> {
-  const cached = readCache(url);
-  if (cached) {
-    stats.hits++;
-    return cached;
-  }
-  const missing = readNegative(url);
-  if (missing) {
-    stats.failures.push(`${url} (HTTP ${missing.status}, cached as missing since ${missing.at})`);
-    return { status: missing.status, contentType: "text/plain", body: Buffer.alloc(0) };
-  }
-  if (offline) {
-    stats.failures.push(url);
-    throw new Error(`offline and not cached: ${url}`);
-  }
-  stats.misses++;
-  let lastError: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const budget = opts.budget;
+  let releaseSlot = () => {};
+  let transferred = false;
+  const makeRelease = (bytes: number): (() => void) => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (budget && bytes > 0) budget.releaseBytes(bytes);
+      releaseSlot();
+    };
+  };
+  try {
+    let cached: CacheEntry | null = null;
     try {
-      const res = await fetchPinnedAsset(url, opts);
-      const entry = { status: res.status, contentType: res.contentType, body: res.body };
-      if (res.status >= 200 && res.status < 300) {
+      cached = readCache(url, budget);
+    } catch (err) {
+      if (err instanceof PolicyError) {
+        recordStat(stats.failures, `${url} (${err.message})`);
+        throw err;
+      }
+    }
+    if (cached) {
+      stats.hits++;
+      const bytes = cached.body.byteLength;
+      if (budget && bytes > 0) {
         try {
-          writeCache(url, entry);
-        } catch (error) {
-          stats.cacheWarnings.push(`${url}: ${error instanceof Error ? error.message : String(error)}`);
+          budget.reserveBytes(bytes);
+        } catch (err) {
+          recordStat(stats.failures, `${url} (${err instanceof Error ? err.message : String(err)})`);
+          throw new PolicyError(err instanceof Error ? err.message : "aggregate asset memory budget exceeded");
         }
-      } else if (res.status === 429 || res.status >= 500) {
-        lastError = new Error(`HTTP ${res.status} for ${url}`);
-        if (attempt < 2) {
-          const retryAfter = res.retryAfter;
-          const retryAfterSeconds = retryAfter === null ? NaN : Number(retryAfter);
-          const retryAfterDate = retryAfter === null || Number.isFinite(retryAfterSeconds) ? NaN : Date.parse(retryAfter);
-          const delayMs = Math.min(
-            Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0
-              ? retryAfterSeconds * 1000
-              : Number.isFinite(retryAfterDate) && retryAfterDate > Date.now()
-                ? retryAfterDate - Date.now()
-                : 500 * (attempt + 1),
-            5000,
-          );
-          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+      }
+      transferred = true;
+      return { ...cached, release: makeRelease(bytes) };
+    }
+    const missing = readNegative(url);
+    if (missing) {
+      recordStat(stats.failures, `${url} (HTTP ${missing.status}, cached as missing since ${missing.at})`);
+      transferred = true;
+      return { status: missing.status, contentType: "text/plain", body: Buffer.alloc(0), release: makeRelease(0) };
+    }
+    if (offline) {
+      recordStat(stats.failures, url);
+      throw new Error(`offline and not cached: ${url}`);
+    }
+    // Acquire a network concurrency slot only after cache, negative-cache, and offline checks so
+    // cached responses are never blocked by an active or saturated network fetch queue.
+    if (budget) releaseSlot = await budget.acquireSlot(opts.signal);
+    stats.misses++;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetchPinnedAsset(url, opts);
+        if (res.status >= 200 && res.status < 300) {
+          const entry: CacheEntry = {
+            status: res.status,
+            contentType: res.contentType,
+            body: res.body,
+            release: makeRelease(res.reservedBytes),
+          };
+          try {
+            writeCache(url, entry);
+          } catch (error) {
+            recordStat(stats.cacheWarnings, `${url}: ${error instanceof Error ? error.message : String(error)}`);
+          }
+          transferred = true;
+          return entry;
         }
-        continue;
-      } else {
-        stats.failures.push(`${url} (HTTP ${res.status})`);
+        if (res.status === 429 || res.status >= 500) {
+          if (budget && res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
+          lastError = new Error(`HTTP ${res.status} for ${url}`);
+          if (attempt < 2) {
+            const retryAfter = res.retryAfter;
+            const retryAfterSeconds = retryAfter === null ? NaN : Number(retryAfter);
+            const retryAfterDate = retryAfter === null || Number.isFinite(retryAfterSeconds) ? NaN : Date.parse(retryAfter);
+            const delayMs = Math.min(
+              Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0
+                ? retryAfterSeconds * 1000
+                : Number.isFinite(retryAfterDate) && retryAfterDate > Date.now()
+                  ? retryAfterDate - Date.now()
+                  : 500 * (attempt + 1),
+              5000,
+            );
+            await sleepAbortable(delayMs, opts.signal);
+          }
+          continue;
+        }
+        recordStat(stats.failures, `${url} (HTTP ${res.status})`);
         if (res.status === 404 || res.status === 410) {
           try {
             writeNegative(url, res.status);
@@ -428,19 +593,27 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
             /* best effort */
           }
         }
+        transferred = true;
+        return {
+          status: res.status,
+          contentType: res.contentType,
+          body: res.body,
+          release: makeRelease(res.reservedBytes),
+        };
+      } catch (error) {
+        if (error instanceof PolicyError) {
+          recordStat(stats.failures, `${url} (${error.message})`);
+          throw error;
+        }
+        lastError = error;
+        if (attempt < 2) await sleepAbortable(500 * (attempt + 1), opts.signal);
       }
-      return entry;
-    } catch (error) {
-      if (error instanceof PolicyError) {
-        stats.failures.push(`${url} (${error.message})`);
-        throw error;
-      }
-      lastError = error;
-      if (attempt < 2) await new Promise<void>((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
     }
+    recordStat(stats.failures, url);
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  } finally {
+    if (!transferred) releaseSlot();
   }
-  stats.failures.push(url);
-  throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
 /**

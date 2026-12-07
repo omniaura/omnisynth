@@ -50,7 +50,10 @@ import {
   MAX_DECODE_INPUT_BYTES,
   MAX_UNTRUSTED_AUDIO_SAMPLES,
 } from "../../shared/audio-budget.ts";
-import { isBlockedSandboxTag } from "../../shared/frame-sandbox.ts";
+import { isBlockedSandboxTag, WORKLET_LOCKDOWN_PRELUDE } from "../../shared/frame-sandbox.ts";
+import { extractWorkletModuleSpecifiers } from "../../shared/worklet-guard.ts";
+import { buildBudgetedResponse } from "../../shared/net.ts";
+import { cachedFetch, createAssetFetchBudget, MAX_CACHE_STATS_ENTRIES, type CacheStats } from "../samples.ts";
 import {
   createByteBudget,
   estimateWebglMipChainBytes,
@@ -1717,4 +1720,259 @@ test("Pass 14: shared sandbox tag checks, cumulative graphics/WebGL budgets, ADT
     () => analyzeAudio(Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0]).toString("base64"), "audio/webm"),
     /audio attachment rejected before decode/,
   );
+});
+
+test("Pass 15: worklet specifier lexer, CLI asset fetch budget (concurrency, queue, cache-hit bypass, abort, aggregate bytes, agent:false), budgeted response release, and bounded cache stats", async () => {
+  assert.match(WORKLET_LOCKDOWN_PRELUDE, /WebAssembly/);
+  assert.match(WORKLET_LOCKDOWN_PRELUDE, /SharedArrayBuffer/);
+
+  // 0. Worklet static import/re-export lexical extractor handles tricky valid JS syntax & fails closed on dynamic/malformed imports.
+  assert.deepEqual(
+    extractWorkletModuleSpecifiers(`
+      // import "ignored-line-comment"
+      /* import "ignored-block-comment" */
+      import "./a.js";
+      import x from './b.js';
+      import from from "./c.js";
+      import { from as f, "from" as g } /* comment */ from "./d.js" with { type: "javascript" };
+      import * as ns from "\\x68ttps://evil.example/hex.js";
+      import defer * as d from "\\u0068ttps://evil.example/uni.js";
+      export * from "./e.js";
+      export * as re from "./f.js";
+      export { x, f } from "./g.js";
+      export { x };
+      const meta = import.meta.url;
+      const s = \`tpl \${ { k: \`nested \${ 1 }\` } } end\`;
+      if (0) {} /"/; import "./after-regex.js";
+      label: {} /"/; import "./after-label-regex.js";
+      const n1 = a ?? b; label2: {} /"/; import "./after-nullish-label.js";
+      switch (x) { case 1: { break; } /import("not-dynamic-inside-regex")/; }
+      const d2 = ({ a: 1 }) / 2; import "./after-div.js";
+      const obj = { import: 1 };
+      obj.import("not-dynamic-import");
+    `),
+    [
+      "./a.js",
+      "./b.js",
+      "./c.js",
+      "./d.js",
+      "https://evil.example/hex.js",
+      "https://evil.example/uni.js",
+      "./e.js",
+      "./f.js",
+      "./g.js",
+      "./after-regex.js",
+      "./after-label-regex.js",
+      "./after-nullish-label.js",
+      "./after-div.js",
+    ],
+  );
+  assert.throws(() => extractWorkletModuleSpecifiers(`function f() { return import("./dyn.js"); }`), /Dynamic import/);
+  assert.throws(
+    () => extractWorkletModuleSpecifiers(`flag ? 0 : {} / import("https://same-origin.example/huge.js") / 1`),
+    /Dynamic import/,
+  );
+  assert.throws(
+    () => extractWorkletModuleSpecifiers(`flag ? { a: 1 } : {} / import("https://same-origin.example/huge.js") / 1`),
+    /Dynamic import/,
+  );
+  assert.throws(
+    () => extractWorkletModuleSpecifiers('`${ {} / import("https://same-origin.example/huge.js") / 1 }`'),
+    /Dynamic import/,
+  );
+  assert.throws(() => extractWorkletModuleSpecifiers(`import { a }`), /malformed import/i);
+  assert.throws(() => extractWorkletModuleSpecifiers(`export *`), /malformed export-star/i);
+  assert.throws(() => extractWorkletModuleSpecifiers(`const s = "unterminated`), /Unterminated string/i);
+  assert.throws(() => extractWorkletModuleSpecifiers(`/* unterminated`), /Unterminated block comment/i);
+
+  const cacheRoot = mkdtempSync(join(tmpdir(), "omnisynth-pass15-cache-"));
+  const prevCacheDir = process.env.OMNISYNTH_CACHE_DIR;
+  process.env.OMNISYNTH_CACHE_DIR = cacheRoot;
+
+  type DeferredReq = {
+    url: string;
+    opts: HttpsRequestOptions;
+    sendResponse: (status: number, chunks: Buffer[], headers?: Record<string, string>) => void;
+    fail: (err: Error) => void;
+  };
+  const makeStubRequest = () => {
+    const pending: DeferredReq[] = [];
+    const seenAgents: Array<unknown> = [];
+    const requestFn = ((
+      url: string | URL,
+      opts: HttpsRequestOptions,
+      cb?: (res: IncomingMessage) => void,
+    ) => {
+      seenAgents.push(opts.agent);
+      const req = new EventEmitter() as ClientRequest & { destroyed?: boolean };
+      req.end = (() => req) as unknown as ClientRequest["end"];
+      req.destroy = ((err?: Error) => {
+        req.destroyed = true;
+        if (err) queueMicrotask(() => req.emit("error", err));
+        return req;
+      }) as unknown as ClientRequest["destroy"];
+      pending.push({
+        url: String(url),
+        opts,
+        sendResponse(status, chunks, headers = {}) {
+          const res = new EventEmitter() as IncomingMessage & { destroyed?: boolean };
+          res.statusCode = status;
+          res.headers = { "content-type": "application/octet-stream", ...headers };
+          res.destroy = (() => {
+            res.destroyed = true;
+            return res;
+          }) as unknown as IncomingMessage["destroy"];
+          cb?.(res);
+          for (const chunk of chunks) {
+            if (res.destroyed) break;
+            res.emit("data", chunk);
+          }
+          if (!res.destroyed) res.emit("end");
+        },
+        fail(err) {
+          req.emit("error", err);
+        },
+      });
+      return req;
+    }) as unknown as typeof import("node:https").request;
+    return { pending, seenAgents, requestFn };
+  };
+
+  try {
+    // 1. Concurrency cap (2), queue cap (1), abortable queue waiter, and `agent: false`.
+    const budget = createAssetFetchBudget({ maxConcurrent: 2, maxQueued: 1, maxInFlightBytes: 1000 });
+    const stub = makeStubRequest();
+    const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    const pubLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+
+    const p1 = cachedFetch("https://cdn.example.com/a.wav", false, stats, { budget, lookup: pubLookup, requestFn: stub.requestFn });
+    const p2 = cachedFetch("https://cdn.example.com/b.wav", false, stats, { budget, lookup: pubLookup, requestFn: stub.requestFn });
+    const acWaiter = new AbortController();
+    const p3 = cachedFetch("https://cdn.example.com/c.wav", false, stats, {
+      budget,
+      signal: acWaiter.signal,
+      lookup: pubLookup,
+      requestFn: stub.requestFn,
+    });
+    // Queue is full (2 active + 1 queued), so a 4th request must fail immediately.
+    await assert.rejects(
+      () => cachedFetch("https://cdn.example.com/d.wav", false, stats, { budget, lookup: pubLookup, requestFn: stub.requestFn }),
+      /too many concurrent/i,
+    );
+    assert.equal(budget.activeRequests(), 2);
+    assert.equal(budget.queuedRequests(), 1);
+    assert.deepEqual(stub.seenAgents, [false, false], "pinned asset fetches must disable pooled agents (agent: false)");
+
+    // Aborting the queued waiter removes it cleanly without leaking slots.
+    acWaiter.abort();
+    await assert.rejects(() => p3, /request aborted/i);
+    assert.equal(budget.queuedRequests(), 0);
+
+    // 2. Aggregate in-flight byte budget across concurrent streaming responses + release accounting.
+    stub.pending[0].sendResponse(200, [Buffer.alloc(600, 1)]);
+    const entryA = await p1;
+    assert.equal(budget.inFlightBytes(), 600, "completed entry retains byte reservation until caller calls release()");
+
+    // Second response of 500 bytes exceeds remaining 400 bytes of the 1000-byte aggregate budget.
+    stub.pending[1].sendResponse(200, [Buffer.alloc(300, 2), Buffer.alloc(200, 3)]);
+    await assert.rejects(() => p2, /memory budget exceeded/i);
+    assert.equal(budget.inFlightBytes(), 600, "rejected response must release all partial bytes");
+    assert.equal(budget.activeRequests(), 1, "rejected response must release its concurrency slot");
+
+    // 3. Disk cache hit (`a.wav`, 600 bytes) must ALSO enforce aggregate byte budget pre-read!
+    await assert.rejects(
+      () => cachedFetch("https://cdn.example.com/a.wav", true, stats, { budget }),
+      /memory budget exceeded/i,
+    );
+    assert.equal(budget.activeRequests(), 1);
+    assert.equal(budget.inFlightBytes(), 600);
+
+    // Releasing entryA frees its slot + bytes, allowing a budgeted cache hit wrapped in buildBudgetedResponse.
+    entryA.release?.();
+    entryA.release?.(); // idempotent
+    assert.equal(budget.activeRequests(), 0);
+    assert.equal(budget.inFlightBytes(), 0);
+
+    // 3b. Saturating the network concurrency + queue slots MUST NOT block disk-cache hits!
+    const satStub = makeStubRequest();
+    const satBudget = createAssetFetchBudget({ maxConcurrent: 1, maxQueued: 1, maxInFlightBytes: 2000 });
+    const sat1 = cachedFetch("https://cdn.example.com/sat1.wav", false, stats, { budget: satBudget, lookup: pubLookup, requestFn: satStub.requestFn });
+    const sat2 = cachedFetch("https://cdn.example.com/sat2.wav", false, stats, { budget: satBudget, lookup: pubLookup, requestFn: satStub.requestFn });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(satBudget.activeRequests(), 1);
+    assert.equal(satBudget.queuedRequests(), 1);
+    // Network queue is completely full, yet cached `a.wav` (600 bytes) succeeds immediately without consuming a network slot!
+    const cachedUnderSaturation = await cachedFetch("https://cdn.example.com/a.wav", false, stats, { budget: satBudget });
+    assert.equal(cachedUnderSaturation.body.byteLength, 600);
+    assert.equal(satBudget.activeRequests(), 1, "disk cache hit must not consume a network concurrency slot");
+    assert.equal(satBudget.inFlightBytes(), 600, "disk cache hit still accounts for aggregate in-flight bytes");
+    cachedUnderSaturation.release?.();
+    assert.equal(satBudget.inFlightBytes(), 0);
+    satStub.pending[0].sendResponse(200, [Buffer.alloc(10)]);
+    (await sat1).release?.();
+    await new Promise((r) => setImmediate(r));
+    satStub.pending[1].sendResponse(200, [Buffer.alloc(10)]);
+    (await sat2).release?.();
+    assert.equal(satBudget.activeRequests(), 0);
+    assert.equal(satBudget.inFlightBytes(), 0);
+
+    const cachedA = await cachedFetch("https://cdn.example.com/a.wav", true, stats, { budget });
+    assert.equal(budget.activeRequests(), 0, "disk cache hit does not consume a network concurrency slot");
+    assert.equal(budget.inFlightBytes(), 600);
+    const respA = buildBudgetedResponse(
+      { status: cachedA.status, headers: { "Content-Type": cachedA.contentType }, body: cachedA.body, release: cachedA.release! },
+      "GET",
+    );
+    // Unread response must keep byte reservation held (highWaterMark: 0).
+    assert.equal(budget.inFlightBytes(), 600);
+    const drained = Buffer.from(await respA.arrayBuffer());
+    assert.equal(drained.byteLength, 600);
+    assert.equal(budget.activeRequests(), 0);
+    assert.equal(budget.inFlightBytes(), 0, "draining budgeted response releases byte budget");
+
+    // Aborting a budgeted response while unread also releases immediately.
+    const cachedA2 = await cachedFetch("https://cdn.example.com/a.wav", true, stats, { budget });
+    const respAbort = new AbortController();
+    const respA2 = buildBudgetedResponse(
+      { status: cachedA2.status, headers: { "Content-Type": cachedA2.contentType }, body: cachedA2.body, release: cachedA2.release! },
+      "GET",
+      respAbort.signal,
+    );
+    assert.equal(budget.inFlightBytes(), 600);
+    respAbort.abort();
+    assert.equal(budget.activeRequests(), 0);
+    assert.equal(budget.inFlightBytes(), 0);
+    await assert.rejects(() => respA2.arrayBuffer(), /aborted/i);
+
+    // 4. Retry backoff on HTTP 503 respects AbortSignal immediately and releases budget.
+    const retryStub = makeStubRequest();
+    const retryAbort = new AbortController();
+    const t0 = Date.now();
+    const retryPromise = cachedFetch("https://cdn.example.com/retry.wav", false, stats, {
+      budget,
+      signal: retryAbort.signal,
+      lookup: pubLookup,
+      requestFn: retryStub.requestFn,
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(retryStub.pending.length, 1);
+    retryStub.pending[0].sendResponse(503, [Buffer.from("busy")], { "retry-after": "5" });
+    await new Promise((r) => setTimeout(r, 20));
+    retryAbort.abort();
+    await assert.rejects(() => retryPromise, /request aborted/i);
+    assert.ok(Date.now() - t0 < 1500, "aborting during retry backoff must settle promptly");
+    assert.equal(budget.activeRequests(), 0);
+    assert.equal(budget.inFlightBytes(), 0);
+
+    // 5. CacheStats.failures is bounded at MAX_CACHE_STATS_ENTRIES even under a miss flood.
+    const floodStats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    for (let i = 0; i < MAX_CACHE_STATS_ENTRIES + 50; i++) {
+      await assert.rejects(() => cachedFetch(`https://cdn.example.com/miss-${i}.wav`, true, floodStats));
+    }
+    assert.equal(floodStats.failures.length, MAX_CACHE_STATS_ENTRIES);
+  } finally {
+    if (prevCacheDir === undefined) delete process.env.OMNISYNTH_CACHE_DIR;
+    else process.env.OMNISYNTH_CACHE_DIR = prevCacheDir;
+    rmSync(cacheRoot, { recursive: true, force: true });
+  }
 });

@@ -17,7 +17,13 @@ import { spawnSync } from "node:child_process";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Browser, BrowserServer, Page } from "playwright-core";
-import { cachedFetch, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
+import { createFetchMemoryBudget } from "../shared/net.ts";
+import {
+  createWorkletModuleAnalyzer,
+  installWorkletAddModuleGuard,
+  WORKLET_LOCKDOWN_PRELUDE,
+} from "../shared/worklet-guard.ts";
+import { cachedFetch, MAX_CACHE_STATS_ENTRIES, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PAGE_SRC = join(ROOT, "cli", "render-page");
@@ -174,12 +180,8 @@ export function initScript(seed: number): string {
   const _lastIndexOf = String.prototype.lastIndexOf;
   const _slice = String.prototype.slice;
   const _setHas = Set.prototype.has;
-  const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : null;
-  const _Blob = typeof Blob === "function" ? Blob : null;
-  const _createObjectURL = typeof URL !== "undefined" && typeof URL.createObjectURL === "function" ? URL.createObjectURL.bind(URL) : null;
-  const _revokeObjectURL = typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function" ? URL.revokeObjectURL.bind(URL) : null;
-  // Disable WebRTC, Worker, DOM/XSLT parser, and File System picker constructors before untrusted scripts execute
-  // so code cannot bypass --offline, CSP, or route()/protocol handlers via UDP STUN, TCP TURN, workers, or child realms.
+  // Disable WebRTC, Worker, WebAssembly, WebCodecs, persistent storage, and picker constructors before untrusted scripts execute
+  // so code cannot bypass --offline, CSP, OOM caps, or route()/protocol handlers via workers, codecs, storage, or child realms.
   for (const key of [
     "RTCPeerConnection",
     "webkitRTCPeerConnection",
@@ -194,6 +196,25 @@ export function initScript(seed: number): string {
     "showOpenFilePicker",
     "showSaveFilePicker",
     "showDirectoryPicker",
+    "AudioData",
+    "VideoFrame",
+    "ImageDecoder",
+    "AudioDecoder",
+    "VideoDecoder",
+    "AudioEncoder",
+    "VideoEncoder",
+    "EncodedAudioChunk",
+    "EncodedVideoChunk",
+    "MediaRecorder",
+    "MediaSource",
+    "ManagedMediaSource",
+    "indexedDB",
+    "caches",
+    "localStorage",
+    "sessionStorage",
+    "BroadcastChannel",
+    "Notification",
+    "PaymentRequest",
   ]) {
     try {
       _defineProperty(globalThis, key, { value: undefined, writable: false, configurable: false, enumerable: false });
@@ -205,12 +226,32 @@ export function initScript(seed: number): string {
     }
   }
   if (typeof Navigator !== "undefined") {
-    const swDesc = _getOwnProp(Navigator.prototype, "serviceWorker");
-    if (swDesc && swDesc.configurable !== false) {
-      _defineProperty(Navigator.prototype, "serviceWorker", {
+    for (const prop of ["serviceWorker", "gpu", "storage", "locks", "clipboard", "mediaDevices", "bluetooth", "usb", "hid", "serial", "credentials"]) {
+      const navDesc = _getOwnProp(Navigator.prototype, prop);
+      if (navDesc && navDesc.configurable !== false) {
+        _defineProperty(Navigator.prototype, prop, {
+          configurable: false,
+          enumerable: navDesc.enumerable !== undefined ? navDesc.enumerable : true,
+          get() { return undefined; },
+        });
+      }
+    }
+    const beaconDesc = _getOwnProp(Navigator.prototype, "sendBeacon");
+    if (beaconDesc && typeof beaconDesc.value === "function" && beaconDesc.configurable !== false) {
+      _defineProperty(Navigator.prototype, "sendBeacon", {
         configurable: false,
-        enumerable: swDesc.enumerable !== undefined ? swDesc.enumerable : true,
-        get() { return undefined; },
+        writable: false,
+        enumerable: beaconDesc.enumerable !== undefined ? beaconDesc.enumerable : true,
+        value() { return false; },
+      });
+    }
+    const midiDesc = _getOwnProp(Navigator.prototype, "requestMIDIAccess");
+    if (midiDesc && typeof midiDesc.value === "function" && midiDesc.configurable !== false) {
+      _defineProperty(Navigator.prototype, "requestMIDIAccess", {
+        configurable: false,
+        writable: false,
+        enumerable: midiDesc.enumerable !== undefined ? midiDesc.enumerable : true,
+        value() { throw new Error("Web MIDI is disabled in the render host."); },
       });
     }
   }
@@ -225,19 +266,35 @@ export function initScript(seed: number): string {
       });
     }
   }
-  const lockNullOpen = (target) => {
+  const lockWindowFn = (target, prop, ret) => {
     if (!target) return;
-    const desc = _getOwnProp(target, "open");
+    const desc = _getOwnProp(target, prop);
     if (!desc || desc.configurable === false) return;
-    _defineProperty(target, "open", {
+    _defineProperty(target, prop, {
       configurable: false,
       writable: false,
       enumerable: desc.enumerable !== undefined ? desc.enumerable : true,
-      value() { return null; },
+      value() { return ret; },
     });
   };
-  lockNullOpen(globalThis);
-  if (typeof Window !== "undefined") lockNullOpen(Window.prototype);
+  for (const t of [globalThis, typeof Window !== "undefined" ? Window.prototype : undefined]) {
+    lockWindowFn(t, "open", null);
+    lockWindowFn(t, "alert", undefined);
+    lockWindowFn(t, "confirm", false);
+    lockWindowFn(t, "prompt", null);
+    lockWindowFn(t, "print", undefined);
+  }
+  if (typeof Document !== "undefined") {
+    const cookieDesc = _getOwnProp(Document.prototype, "cookie");
+    if (cookieDesc && cookieDesc.configurable !== false) {
+      _defineProperty(Document.prototype, "cookie", {
+        configurable: false,
+        enumerable: cookieDesc.enumerable !== undefined ? cookieDesc.enumerable : true,
+        get() { return ""; },
+        set() { throw new Error("Cookies are disabled in the render host."); },
+      });
+    }
+  }
   const origNodeTypeGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "nodeType")?.get : undefined;
   const origElementLocalNameGet = typeof Element !== "undefined" ? _getOwnProp(Element.prototype, "localName")?.get : undefined;
   const origElementQuerySelector = typeof Element !== "undefined" ? _getOwnProp(Element.prototype, "querySelector")?.value : undefined;
@@ -465,34 +522,10 @@ export function initScript(seed: number): string {
   if (typeof DocumentFragment !== "undefined") {
     for (const m of ["append", "prepend", "replaceChildren"]) guardInsert(DocumentFragment.prototype, m, true);
   }
-  const proto = globalThis.AudioWorklet && AudioWorklet.prototype;
-  if (!proto || proto.__omnisynthPatched) return;
-  const addDesc = _getOwnProp(proto, "addModule");
-  const add = addDesc && typeof addDesc.value === "function" ? addDesc.value : proto.addModule;
-  if (typeof add !== "function") return;
-  _defineProperty(proto, "addModule", {
-    configurable: false,
-    writable: false,
-    enumerable: true,
-    value: async function (url, options) {
-      let patched = null;
-      try {
-        if (!_fetch || !_Blob || !_createObjectURL) throw new Error("missing fetch/Blob");
-        const res = await _fetch(url);
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        const source = await res.text();
-        const prelude = ${JSON.stringify(PRNG(seed))};
-        const blob = new _Blob([prelude + "\\n" + source], { type: "text/javascript" });
-        patched = _createObjectURL(blob);
-        return await _reflectApply(add, this, [patched, options]);
-      } catch {
-        return _reflectApply(add, this, [url, options]);
-      } finally {
-        if (patched && _revokeObjectURL) _revokeObjectURL(patched);
-      }
-    },
+  (${installWorkletAddModuleGuard.toString()})(${createWorkletModuleAnalyzer.toString()}, {
+    label: "the render host",
+    prelude: ${JSON.stringify(`${PRNG(seed)}\n${WORKLET_LOCKDOWN_PRELUDE}`)},
   });
-  _defineProperty(proto, "__omnisynthPatched", { value: true, writable: false, configurable: false, enumerable: false });
 })();`;
 }
 
@@ -644,11 +677,13 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     server.close();
     throw new Error(`could not launch headless Chromium (${(error as Error).message.split("\n")[0]}). Install it with: omnisynth setup, or set OMNISYNTH_CHROMIUM to a Chrome/Chromium binary.`);
   }
+  const hostAbort = new AbortController();
   try {
     const context = await browser.newContext({ acceptDownloads: false, serviceWorkers: "block" });
+    const fetchBudget = createFetchMemoryBudget();
     const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
     const recordFailure = (msg: string) => {
-      if (stats.failures.length < 500) stats.failures.push(msg);
+      if (stats.failures.length < MAX_CACHE_STATS_ENTRIES) stats.failures.push(msg);
     };
     await context.addInitScript({ content: initScript(opts.seed ?? 0) });
     // Defense in depth beside the render page's CSP: block WebSockets so untrusted code cannot bypass route() or --offline.
@@ -671,13 +706,21 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
       }
       try {
         const allowInternal = internalOrigins.has(URL.parse(url)?.origin.toLowerCase() ?? "");
-        const entry = await cachedFetch(url, Boolean(opts.offline), stats, { allowInternal });
-        await route.fulfill({
-          status: entry.status,
-          contentType: entry.contentType,
-          body: entry.body,
-          headers: { "Access-Control-Allow-Origin": origin, "X-Content-Type-Options": "nosniff" },
+        const entry = await cachedFetch(url, Boolean(opts.offline), stats, {
+          allowInternal,
+          budget: fetchBudget,
+          signal: hostAbort.signal,
         });
+        try {
+          await route.fulfill({
+            status: entry.status,
+            contentType: entry.contentType,
+            body: entry.body,
+            headers: { "Access-Control-Allow-Origin": origin, "X-Content-Type-Options": "nosniff" },
+          });
+        } finally {
+          entry.release?.();
+        }
       } catch (error) {
         log(`asset unavailable: ${(error as Error).message}`);
         await route.abort("internetdisconnected");
@@ -685,6 +728,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     });
     const openPage = async () => {
       const page = await context.newPage();
+      page.on("dialog", (dialog) => void dialog.dismiss().catch(() => {}));
       page.on("popup", (popup) => void popup.close().catch(() => {}));
       page.on("download", (download) => {
         recordFailure(`${download.url()} (blocked: downloads are not allowed in the render host)`);
@@ -699,6 +743,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     };
     let used = false;
     const shutdown = async () => {
+      hostAbort.abort();
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timedOut = await Promise.race([
         Promise.all([browser?.close().catch(() => {}), chromiumServer?.close().catch(() => {})]).then(() => false),
@@ -735,6 +780,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     };
     return host;
   } catch (error) {
+    hostAbort.abort();
     await browser?.close().catch(() => {});
     chromiumServer?.process().kill("SIGKILL");
     server.close();

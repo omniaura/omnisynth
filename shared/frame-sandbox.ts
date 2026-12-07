@@ -13,6 +13,14 @@
  *   `contentWindow` / `contentDocument`.
  */
 
+import {
+  createWorkletModuleAnalyzer,
+  installWorkletAddModuleGuard,
+  WORKLET_LOCKDOWN_PRELUDE,
+} from "./worklet-guard.ts";
+
+export { WORKLET_LOCKDOWN_PRELUDE };
+
 // Capture primordials at module load before any untrusted script executes.
 const _String = String;
 const _Error = Error;
@@ -52,6 +60,40 @@ const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "showOpenFilePicker",
   "showSaveFilePicker",
   "showDirectoryPicker",
+  // WebCodecs & native media allocators that bypass Web Audio / 2D / WebGL budgets
+  "AudioData",
+  "VideoFrame",
+  "ImageDecoder",
+  "AudioDecoder",
+  "VideoDecoder",
+  "AudioEncoder",
+  "VideoEncoder",
+  "EncodedAudioChunk",
+  "EncodedVideoChunk",
+  "MediaRecorder",
+  "MediaSource",
+  "ManagedMediaSource",
+  // Persistent origin storage & cross-context/UI surfaces unnecessary in untrusted sandboxes
+  "indexedDB",
+  "caches",
+  "localStorage",
+  "sessionStorage",
+  "BroadcastChannel",
+  "Notification",
+  "PaymentRequest",
+];
+
+const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
+  "gpu",
+  "storage",
+  "locks",
+  "clipboard",
+  "mediaDevices",
+  "bluetooth",
+  "usb",
+  "hid",
+  "serial",
+  "credentials",
 ];
 
 export function isBlockedSandboxTag(name: string): boolean {
@@ -196,24 +238,91 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     }
   }
 
-  // Disable synchronous popup creation (e.g. window.open("about:blank") returning an unpatched child realm).
-  const lockNullOpen = (target: object | undefined) => {
+  if (typeof Navigator !== "undefined") {
+    for (let i = 0; i < BLOCKED_NAVIGATOR_GETTERS.length; i++) {
+      const prop = BLOCKED_NAVIGATOR_GETTERS[i];
+      const navDesc = _ObjectGetOwnPropertyDescriptor(Navigator.prototype, prop);
+      if (navDesc && navDesc.configurable !== false) {
+        _ObjectDefineProperty(Navigator.prototype, prop, {
+          configurable: false,
+          enumerable: navDesc.enumerable ?? true,
+          get() {
+            return undefined;
+          },
+        });
+      }
+    }
+    const beaconDesc = _ObjectGetOwnPropertyDescriptor(Navigator.prototype, "sendBeacon");
+    if (beaconDesc && typeof beaconDesc.value === "function" && beaconDesc.configurable !== false) {
+      _ObjectDefineProperty(Navigator.prototype, "sendBeacon", {
+        configurable: false,
+        writable: false,
+        enumerable: beaconDesc.enumerable ?? true,
+        value() {
+          return false;
+        },
+      });
+    }
+    const midiDesc = _ObjectGetOwnPropertyDescriptor(Navigator.prototype, "requestMIDIAccess");
+    if (midiDesc && typeof midiDesc.value === "function" && midiDesc.configurable !== false) {
+      _ObjectDefineProperty(Navigator.prototype, "requestMIDIAccess", {
+        configurable: false,
+        writable: false,
+        enumerable: midiDesc.enumerable ?? true,
+        value() {
+          throw new _Error(`Web MIDI is disabled in ${label}.`);
+        },
+      });
+    }
+  }
+
+  // Disable synchronous popups (`window.open`) and blocking OS modal/print dialogs (`alert`/`confirm`/`prompt`/`print`).
+  const lockWindowFn = (target: object | undefined, prop: string, returnValue: unknown) => {
     if (!target) return;
-    const desc = _ObjectGetOwnPropertyDescriptor(target, "open");
+    const desc = _ObjectGetOwnPropertyDescriptor(target, prop);
     if (!desc || desc.configurable === false) return;
-    _ObjectDefineProperty(target, "open", {
+    _ObjectDefineProperty(target, prop, {
       configurable: false,
       writable: false,
       enumerable: desc.enumerable ?? true,
       value() {
-        return null;
+        return returnValue;
       },
     });
   };
-  lockNullOpen(globalThis);
-  if (typeof Window !== "undefined") {
-    lockNullOpen(Window.prototype);
+  const winTargets: Array<object | undefined> = [globalThis, typeof Window !== "undefined" ? Window.prototype : undefined];
+  for (let i = 0; i < winTargets.length; i++) {
+    const t = winTargets[i];
+    lockWindowFn(t, "open", null);
+    lockWindowFn(t, "alert", undefined);
+    lockWindowFn(t, "confirm", false);
+    lockWindowFn(t, "prompt", null);
+    lockWindowFn(t, "print", undefined);
   }
+
+  // Disable Document.prototype.cookie so untrusted scripts cannot persist cookies on loopback origins.
+  if (typeof Document !== "undefined") {
+    const cookieDesc = _ObjectGetOwnPropertyDescriptor(Document.prototype, "cookie");
+    if (cookieDesc && cookieDesc.configurable !== false) {
+      _ObjectDefineProperty(Document.prototype, "cookie", {
+        configurable: false,
+        enumerable: cookieDesc.enumerable ?? true,
+        get() {
+          return "";
+        },
+        set() {
+          throw new _Error(`Cookies are disabled in ${label}.`);
+        },
+      });
+    }
+  }
+
+  // Harden Worklet.prototype.addModule (inherited by AudioWorklet.prototype) using the shared
+  // single-fetch transitive graph guard (`shared/worklet-guard.ts`).
+  installWorkletAddModuleGuard(createWorkletModuleAnalyzer, {
+    label,
+    prelude: WORKLET_LOCKDOWN_PRELUDE,
+  });
 
   const origNodeTypeGet =
     typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "nodeType")?.get : undefined;

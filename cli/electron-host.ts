@@ -10,7 +10,8 @@
  * fresh page per render.
  */
 import type { BrowserWindow as ElectronWindow, Session } from "electron";
-import { cachedFetch, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
+import { buildBudgetedResponse, createFetchMemoryBudget } from "../shared/net.ts";
+import { cachedFetch, MAX_CACHE_STATS_ENTRIES, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
 import { ensureRenderPage, initScript, isAllowedRenderNavUrl, serve, type HostOptions, type RenderHost, type RenderPage } from "./browser.ts";
 
 /** Run `fn(arg)` in the page and return its (awaited) result, preserving page-side error messages. */
@@ -38,11 +39,14 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   const { server, origin } = await serve(initScript(opts.seed ?? 0), { allowHttpOrigins: userHttpOrigins(userSources) });
   const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
   const recordFailure = (msg: string) => {
-    if (stats.failures.length < 500) stats.failures.push(msg);
+    if (stats.failures.length < MAX_CACHE_STATS_ENTRIES) stats.failures.push(msg);
   };
   // In-memory partition: nothing is written to the app's profile.
   const ses: Session = session.fromPartition(`omnisynth-cli-render-${process.pid}-${new URL(origin).port}`);
-  await ses.clearStorageData({ storages: ["serviceworkers"] });
+  await ses.clearStorageData({
+    storages: ["serviceworkers", "cookies", "filesystem", "indexdb", "localstorage", "cachestorage", "websql"],
+  });
+  const fetchBudget = createFetchMemoryBudget();
   ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   ses.setPermissionCheckHandler(() => false);
   ses.setDevicePermissionHandler(() => false);
@@ -81,11 +85,25 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     }
     try {
       const allowInternal = internalOrigins.has(parsed.origin.toLowerCase());
-      const entry = await cachedFetch(url, Boolean(opts.offline), stats, { allowInternal });
-      return new Response(new Uint8Array(entry.body), {
-        status: entry.status,
-        headers: { "Content-Type": entry.contentType, "Access-Control-Allow-Origin": origin, "X-Content-Type-Options": "nosniff" },
+      const entry = await cachedFetch(url, Boolean(opts.offline), stats, {
+        allowInternal,
+        budget: fetchBudget,
+        signal: request.signal,
       });
+      return buildBudgetedResponse(
+        {
+          status: entry.status,
+          headers: {
+            "Content-Type": entry.contentType,
+            "Access-Control-Allow-Origin": origin,
+            "X-Content-Type-Options": "nosniff",
+          },
+          body: entry.body,
+          release: entry.release ?? (() => {}),
+        },
+        "GET",
+        request.signal,
+      );
     } catch (error) {
       log(`asset unavailable: ${(error as Error).message}`);
       return Response.error();

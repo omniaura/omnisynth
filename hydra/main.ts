@@ -36,7 +36,16 @@ const capDim = (v: unknown, fallback: number) => {
 // Hydra runs with detectAudio:false and receives FFT bands over postMessage, so Web Audio APIs are unnecessary here.
 installUntrustedFrameSandbox({
   label: "the Hydra frame",
-  extraBlockedGlobals: ["AudioContext", "webkitAudioContext", "OfflineAudioContext", "AudioBuffer", "BaseAudioContext"],
+  extraBlockedGlobals: [
+    "AudioContext",
+    "webkitAudioContext",
+    "OfflineAudioContext",
+    "AudioBuffer",
+    "BaseAudioContext",
+    "Worklet",
+    "AudioWorklet",
+    "AudioWorkletNode",
+  ],
 });
 installGraphicsAllocationGuards({ maxDim: MAX_HYDRA_DIM });
 // Only the app may drive this frame: its file:// window in production or the

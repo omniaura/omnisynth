@@ -1176,9 +1176,20 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       ]) as Promise<ImageBitmap>;
     };
 
+    const maxSourcePixels = maxDim * maxDim;
+    const assertSourceAreaWithinLimit = (srcDims: [number, number] | null): void => {
+      if (!srcDims) return;
+      if (srcDims[0] * srcDims[1] > maxSourcePixels || srcDims[0] > maxDim * 4 || srcDims[1] > maxDim * 4) {
+        throw new _RangeError(
+          `createImageBitmap source (${srcDims[0]}x${srcDims[1]}) exceeds maximum rasterization area.`,
+        );
+      }
+    };
+
     const cappedCreateImageBitmap = function (this: unknown, ...args: unknown[]) {
       if (args.length >= 5) {
         const image = args[0];
+        assertSourceAreaWithinLimit(readBitmapSourceDims(image));
         const sx = _Number(args[1]);
         const sy = _Number(args[2]);
         const sw = clampSignedSpan(args[3]);
@@ -1194,6 +1205,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       if (args.length === 2 && args[1] !== undefined) {
         const image = args[0];
         const srcDims = readBitmapSourceDims(image);
+        assertSourceAreaWithinLimit(srcDims);
         const bitmapOptions = sanitizeBitmapOptions(args[1], srcDims);
         const hasResize = bitmapOptions?.resizeWidth !== undefined || bitmapOptions?.resizeHeight !== undefined;
         if (srcDims) {
@@ -1682,6 +1694,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       getVertexAttribDesc && typeof getVertexAttribDesc.value === "function"
         ? (getVertexAttribDesc.value as (index: number, pname: number) => unknown)
         : null;
+    const getIndexedParamDesc = _ObjectGetOwnPropertyDescriptor(proto, "getIndexedParameter");
+    const origGetIndexedParam =
+      getIndexedParamDesc && typeof getIndexedParamDesc.value === "function"
+        ? (getIndexedParamDesc.value as (target: number, index: number) => unknown)
+        : null;
 
     const isQueryValidFbAttachment = (ctx: unknown, attachment: number): boolean => {
       if (
@@ -1765,6 +1782,30 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           0x889f /* VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */,
         ]);
         setContainerSlot(vao, `attr:${index}`, bound && typeof bound === "object" ? (bound as object) : null);
+      } catch {
+        /* ignore invalid receiver */
+      }
+    };
+
+    const maxTfBindingsByContext = new _WeakMap<object, number>();
+    const syncTransformFeedbackBinding = (ctx: unknown, index: number): void => {
+      if (!origGetIndexedParam || !origGetParam) return;
+      const tf = getBound(ctx, 0x8e25 /* TRANSFORM_FEEDBACK_BINDING */);
+      if (!tf || !ctx || typeof ctx !== "object") return;
+      try {
+        let maxBindings = _ReflectApply(_WeakMapGet, maxTfBindingsByContext, [ctx]) as number | undefined;
+        if (maxBindings === undefined) {
+          maxBindings = _Number(_ReflectApply(origGetParam, ctx, [0x8c8b /* MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS */]));
+          if (_isFinite(maxBindings) && maxBindings > 0) {
+            _ReflectApply(_WeakMapSet, maxTfBindingsByContext, [ctx, maxBindings]);
+          }
+        }
+        if (!_isFinite(maxBindings) || index < 0 || index >= maxBindings) return;
+        const bound = _ReflectApply(origGetIndexedParam, ctx, [
+          0x8c8f /* TRANSFORM_FEEDBACK_BUFFER_BINDING */,
+          index,
+        ]);
+        setContainerSlot(tf, `tf:${index}`, bound && typeof bound === "object" ? (bound as object) : null);
       } catch {
         /* ignore invalid receiver */
       }
@@ -2349,8 +2390,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const buf = args[2];
         const res = _ReflectApply(orig, this, [target, index, buf]);
         if (target === 0x8c8e /* TRANSFORM_FEEDBACK_BUFFER */) {
-          const tf = getBound(this, 0x8e25 /* TRANSFORM_FEEDBACK_BINDING */);
-          if (tf) setContainerSlot(tf, `tf:${index}`, buf && typeof buf === "object" ? (buf as object) : null);
+          syncTransformFeedbackBinding(this, index);
         }
         return res;
       };
@@ -2364,8 +2404,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const buf = args[2];
         const res = _ReflectApply(orig, this, [target, index, buf, args[3], args[4]]);
         if (target === 0x8c8e /* TRANSFORM_FEEDBACK_BUFFER */) {
-          const tf = getBound(this, 0x8e25 /* TRANSFORM_FEEDBACK_BINDING */);
-          if (tf) setContainerSlot(tf, `tf:${index}`, buf && typeof buf === "object" ? (buf as object) : null);
+          syncTransformFeedbackBinding(this, index);
         }
         return res;
       };

@@ -188,6 +188,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     ",",
     "?",
     "??",
+    "...",
     "=",
     "!",
     "~",
@@ -243,6 +244,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let prevValue = "";
     let prevColonWasExpr = false;
     let prevWasObjKw = false;
+    let prevWasAsiExprKw = false;
+    let prevWasMemberIdent = false;
     let prevWasExport = false;
     let prevWasExportDefault = false;
     let prevWasFor = false;
@@ -256,6 +259,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
 
     const resetTransientState = () => {
       prevWasObjKw = false;
+      prevWasAsiExprKw = false;
+      prevWasMemberIdent = false;
       prevWasExport = false;
       prevWasExportDefault = false;
       prevWasFor = false;
@@ -275,7 +280,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         if (prevValue === ":") return prevColonWasExpr;
         return prevValue === "${" || prevValue === "=>" || Boolean(OBJ_PUNCT[prevValue]);
       }
-      return prevKind === "ident" && prevWasObjKw;
+      return prevKind === "ident" && prevWasObjKw && !(prevWasAsiExprKw && sawLineTerm);
     };
 
     const pruneClassExprDepth = (depth: number) => {
@@ -564,6 +569,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         resetTransientState();
         exprAllowed = (!prevWasMember && Boolean(EXPR_KEYWORDS[word])) || isForOf || isExportDefault;
         prevWasObjKw = (!prevWasMember && Boolean(OBJ_KEYWORDS[word])) || isForOf || isExportDefault;
+        prevWasAsiExprKw = !prevWasMember && (word === "return" || word === "yield");
+        prevWasMemberIdent = prevWasMember;
         prevWasExport = !prevWasMember && word === "export";
         prevWasExportDefault = isExportDefault;
         prevWasFor = !prevWasMember && word === "for";
@@ -582,7 +589,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const isObjBrace =
           (prevKind === "punct" &&
             (prevValue === ":" ? prevColonWasExpr : prevValue === "${" || Boolean(OBJ_PUNCT[prevValue]))) ||
-          (prevKind === "ident" && prevWasObjKw);
+          (prevKind === "ident" && prevWasObjKw && !(prevWasAsiExprKw && sawLineTerm));
         let braceKind = "block";
         if (isObjBrace) {
           braceKind = "expr";
@@ -626,7 +633,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         let pKind = "expr";
         if (fnExprHeader > 0) {
           pKind = "fn-expr-params";
-        } else if (prevKind === "ident") {
+        } else if (prevKind === "ident" && !prevWasMemberIdent) {
           if (prevWasFor || prevWasForAwait) {
             pKind = "for";
             forHasSemi[parenLen] = false;

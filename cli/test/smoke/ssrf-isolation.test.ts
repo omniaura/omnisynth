@@ -1884,6 +1884,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       }
       tinyCurveGain.gain.cancelScheduledValues(0);
       // AnalyserNode constructor & fftSize setter must enforce cumulative 32M budget and release when shrunk.
+      const smallAnalyser = reopened.createAnalyser();
+      smallAnalyser.fftSize = 32;
       const analysers: AnalyserNode[] = [];
       let analyserCumBlocked = false;
       try {
@@ -1892,7 +1894,13 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         analyserCumBlocked = true;
       }
       const analysersCreated = analysers.length;
-      const smallAnalyser = reopened.createAnalyser();
+      // Top off any <131,072 residual headroom with 4096-FFT analysers (16,384 samples each) so
+      // escalating smallAnalyser from 32 -> 32768 (+130,944 samples) deterministically hits the 32M ceiling.
+      try {
+        for (let i = 0; i < 10; i++) analysers.push(new AnalyserNode(reopened, { fftSize: 4096 }));
+      } catch {
+        /* residual headroom exhausted */
+      }
       let analyserGrowBlocked = false;
       try {
         smallAnalyser.fftSize = 32768;

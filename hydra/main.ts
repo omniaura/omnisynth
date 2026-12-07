@@ -211,6 +211,13 @@ for (const blockedKey of [
       enumerable: false,
     });
   }
+  const clampSignedSpan = (raw: unknown): number => {
+    const n = _Number(raw);
+    if (_isFinite(n) && _MathAbs(n) > MAX_HYDRA_DIM) {
+      return n < 0 ? -MAX_HYDRA_DIM : MAX_HYDRA_DIM;
+    }
+    return n;
+  };
   const capContextCreateImageData = (proto: object | undefined) => {
     if (!proto) return;
     const desc = _ObjectGetOwnPropertyDescriptor(proto, "createImageData");
@@ -222,8 +229,14 @@ for (const blockedKey of [
       enumerable: desc.enumerable ?? true,
       value(this: unknown, ...args: unknown[]) {
         if (args.length >= 2) {
-          const sw = capDim(_MathAbs(_Number(args[0])), 1);
-          const sh = capDim(_MathAbs(_Number(args[1])), 1);
+          const rawSw = _Number(args[0]);
+          const rawSh = _Number(args[1]);
+          if ((rawSw | 0) === 0 || (rawSh | 0) === 0) {
+            const fwd = args.length >= 3 ? [rawSw, rawSh, args[2]] : [rawSw, rawSh];
+            return _ReflectApply(orig, this, fwd);
+          }
+          const sw = capDim(_MathAbs(rawSw), 1);
+          const sh = capDim(_MathAbs(rawSh), 1);
           const fwd = args.length >= 3 ? [sw, sh, args[2]] : [sw, sh];
           return _ReflectApply(orig, this, fwd);
         }
@@ -242,12 +255,8 @@ for (const blockedKey of [
       enumerable: desc.enumerable ?? true,
       value(this: unknown, ...args: unknown[]) {
         if (args.length >= 4) {
-          for (const index of [2, 3]) {
-            const dimension = _Number(args[index]);
-            args[index] = _isFinite(dimension) && _MathAbs(dimension) > MAX_HYDRA_DIM
-              ? (dimension < 0 ? -MAX_HYDRA_DIM : MAX_HYDRA_DIM)
-              : dimension;
-          }
+          args[2] = clampSignedSpan(args[2]);
+          args[3] = clampSignedSpan(args[3]);
         }
         return _ReflectApply(orig, this, args);
       },
@@ -300,10 +309,10 @@ for (const blockedKey of [
       if (rawOpts == null || typeof rawOpts !== "object") return rawOpts as undefined;
       const opts = rawOpts as Record<string, unknown>;
       const clean = _ObjectCreate(null) as Record<string, unknown>;
-      for (const key of ["imageOrientation", "premultiplyAlpha", "colorSpaceConversion", "resizeQuality"] as const) {
-        const val = opts[key];
-        if (val !== undefined) clean[key] = val;
-      }
+      if (opts.imageOrientation !== undefined) clean.imageOrientation = opts.imageOrientation;
+      if (opts.premultiplyAlpha !== undefined) clean.premultiplyAlpha = opts.premultiplyAlpha;
+      if (opts.colorSpaceConversion !== undefined) clean.colorSpaceConversion = opts.colorSpaceConversion;
+      if (opts.resizeQuality !== undefined) clean.resizeQuality = opts.resizeQuality;
       const rawW = opts.resizeWidth;
       const rawH = opts.resizeHeight;
       const hasW = rawW !== undefined;
@@ -325,20 +334,12 @@ for (const blockedKey of [
             resizeH = capDim((MAX_HYDRA_DIM * srcH) / srcW, 1);
           }
         }
-      } else if (hasW !== hasH) {
-        if (resizeW !== undefined) resizeH = MAX_HYDRA_DIM;
-        else resizeW = MAX_HYDRA_DIM;
+      } else if (!srcDims && hasW !== hasH) {
+        throw new _RangeError("createImageBitmap resize requires both resizeWidth and resizeHeight when source dimensions are unavailable.");
       }
       if (resizeW !== undefined) clean.resizeWidth = resizeW;
       if (resizeH !== undefined) clean.resizeHeight = resizeH;
       return clean as ImageBitmapOptions;
-    };
-    const clampSignedSpan = (raw: unknown): number => {
-      const n = _Number(raw);
-      if (_isFinite(n) && _MathAbs(n) > MAX_HYDRA_DIM) {
-        return n < 0 ? -MAX_HYDRA_DIM : MAX_HYDRA_DIM;
-      }
-      return n;
     };
     const cappedCreateImageBitmap = function (this: unknown, ...args: unknown[]) {
       if (args.length >= 5) {
@@ -358,20 +359,25 @@ for (const blockedKey of [
         const image = args[0];
         const srcDims = readBitmapSourceDims(image);
         const bitmapOptions = sanitizeBitmapOptions(args[1], srcDims);
-        if (
-          srcDims &&
-          (srcDims[0] > MAX_HYDRA_DIM || srcDims[1] > MAX_HYDRA_DIM) &&
-          bitmapOptions?.resizeWidth === undefined &&
-          bitmapOptions?.resizeHeight === undefined
-        ) {
-          throw new _RangeError(`createImageBitmap source must not exceed ${MAX_HYDRA_DIM}.`);
+        const hasResize = bitmapOptions?.resizeWidth !== undefined || bitmapOptions?.resizeHeight !== undefined;
+        if (srcDims) {
+          if ((srcDims[0] > MAX_HYDRA_DIM || srcDims[1] > MAX_HYDRA_DIM) && !hasResize) {
+            throw new _RangeError(`createImageBitmap source must not exceed ${MAX_HYDRA_DIM}.`);
+          }
+        } else if (image && typeof image === "object" && !hasResize) {
+          throw new _RangeError("createImageBitmap requires explicit resizeWidth and resizeHeight when source dimensions are unavailable.");
         }
         return _ReflectApply(origCreateImageBitmap, this, [image, bitmapOptions]);
       }
       if (args.length === 1 || (args.length === 2 && args[1] === undefined)) {
-        const srcDims = readBitmapSourceDims(args[0]);
-        if (srcDims && (srcDims[0] > MAX_HYDRA_DIM || srcDims[1] > MAX_HYDRA_DIM)) {
-          throw new _RangeError(`createImageBitmap source must not exceed ${MAX_HYDRA_DIM}.`);
+        const image = args[0];
+        const srcDims = readBitmapSourceDims(image);
+        if (srcDims) {
+          if (srcDims[0] > MAX_HYDRA_DIM || srcDims[1] > MAX_HYDRA_DIM) {
+            throw new _RangeError(`createImageBitmap source must not exceed ${MAX_HYDRA_DIM}.`);
+          }
+        } else if (image && typeof image === "object") {
+          throw new _RangeError("createImageBitmap requires explicit resizeWidth and resizeHeight when source dimensions are unavailable.");
         }
       }
       return _ReflectApply(origCreateImageBitmap, this, args);

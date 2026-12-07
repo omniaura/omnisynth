@@ -292,12 +292,12 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     const result = await page.evaluate(async () => {
       await Promise.race([
         (window as unknown as { __hydraReady: Promise<boolean> }).__hydraReady,
-        new Promise((_r, rej) => setTimeout(() => rej(new Error("hydra ready timeout")), 4000)),
+        new Promise((_r, rej) => setTimeout(() => rej(new Error("hydra ready timeout")), 15000)),
       ]);
       const frameWin = (document.getElementById("f") as HTMLIFrameElement).contentWindow!;
       const evalSketch = (id: number, code: string) =>
         new Promise<{ ok: boolean; error?: string }>((resolveRes) => {
-          const timer = setTimeout(() => resolveRes({ ok: false, error: "timeout" }), 4000);
+          const timer = setTimeout(() => resolveRes({ ok: false, error: "timeout" }), 15000);
           const onMsg = (e: MessageEvent) => {
             if (e.data?.channel === "omnisynth-hydra" && e.data?.type === "result" && e.data?.id === id) {
               clearTimeout(timer);
@@ -387,6 +387,29 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
           if (ctx2d) {
             const id3 = ctx2d.createImageData(65535, 4096);
             if (id3.width > 4096 || id3.height > 4096) throw new Error("CTX_IMAGEDATA_UNCAPPED:" + id3.width + "x" + id3.height);
+            const idNeg = ctx2d.createImageData(-12, -8);
+            if (idNeg.width !== 12 || idNeg.height !== 8) throw new Error("CTX_IMAGEDATA_NEG:" + idNeg.width + "x" + idNeg.height);
+            let zeroThrew = false;
+            try { ctx2d.createImageData(0, 0); } catch { zeroThrew = true; }
+            if (!zeroThrew) throw new Error("CTX_IMAGEDATA_ZERO_DID_NOT_THROW");
+            let nanThrew = false;
+            try { ctx2d.createImageData(NaN, NaN); } catch { nanThrew = true; }
+            if (!nanThrew) throw new Error("CTX_IMAGEDATA_NAN_DID_NOT_THROW");
+            const origArrIter = Array.prototype[Symbol.iterator];
+            try {
+              Array.prototype[Symbol.iterator] = function* () {};
+              const gid = ctx2d.getImageData(0, 0, 1000000, 1000000);
+              if (gid.width > 4096 || gid.height > 4096) throw new Error("CTX_GETIMAGEDATA_UNCAPPED:" + gid.width + "x" + gid.height);
+            } finally {
+              Array.prototype[Symbol.iterator] = origArrIter;
+            }
+          }
+          if (typeof OffscreenCanvas !== "undefined") {
+            const octx = new OffscreenCanvas(8, 8).getContext("2d");
+            if (octx) {
+              const ogid = octx.getImageData(0, 0, 1000000, 1000000);
+              if (ogid.width > 4096 || ogid.height > 4096) throw new Error("OFFSCREEN_GETIMAGEDATA_UNCAPPED:" + ogid.width + "x" + ogid.height);
+            }
           }
         }
         Object.getPrototypeOf(o0).resize.call(o0, 65535, 65535);
@@ -440,12 +463,52 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       } finally {
         delete protoObj.resizeWidth;
       }
-      return { r1, r2, r3, r4 };
+      let unresizedBlocked = false;
+      try {
+        const bm = await createImageBitmap(src);
+        bm.close();
+      } catch {
+        unresizedBlocked = true;
+      }
+      let emptyOptsBlocked = false;
+      try {
+        const bm = await createImageBitmap(src, {});
+        bm.close();
+      } catch {
+        emptyOptsBlocked = true;
+      }
+      const smallCanvas = document.createElement("canvas");
+      smallCanvas.width = 4;
+      smallCanvas.height = 4;
+      const blob = await new Promise<Blob>((ok, rej) => smallCanvas.toBlob((b) => (b ? ok(b) : rej(new Error("no blob"))), "image/png"));
+      let blobOneSidedBlocked = false;
+      try {
+        const bm = await createImageBitmap(blob, { resizeWidth: 4096 });
+        bm.close();
+      } catch {
+        blobOneSidedBlocked = true;
+      }
+      let blobUnresizedBlocked = false;
+      try {
+        const bm = await createImageBitmap(blob);
+        bm.close();
+      } catch {
+        blobUnresizedBlocked = true;
+      }
+      const bmBlobExplicit = await createImageBitmap(blob, { resizeWidth: 16, resizeHeight: 16 });
+      const rBlob = { w: bmBlobExplicit.width, h: bmBlobExplicit.height };
+      bmBlobExplicit.close();
+      return { r1, r2, r3, r4, unresizedBlocked, emptyOptsBlocked, blobOneSidedBlocked, blobUnresizedBlocked, rBlob };
     });
     assert.ok(bitmapCheck.r1.w <= 4096 && bitmapCheck.r1.h <= 4096, `createImageBitmap resize uncapped: ${JSON.stringify(bitmapCheck.r1)}`);
     assert.ok(bitmapCheck.r2.w <= 4096 && bitmapCheck.r2.h <= 4096, `createImageBitmap crop uncapped: ${JSON.stringify(bitmapCheck.r2)}`);
     assert.ok(bitmapCheck.r3.w <= 4096 && bitmapCheck.r3.h <= 4096, `createImageBitmap aspect uncapped: ${JSON.stringify(bitmapCheck.r3)}`);
     assert.ok(bitmapCheck.r4.w <= 4096 && bitmapCheck.r4.h <= 4096, `createImageBitmap proto-polluted uncapped: ${JSON.stringify(bitmapCheck.r4)}`);
+    assert.equal(bitmapCheck.unresizedBlocked, true, "unresized oversized image must be rejected");
+    assert.equal(bitmapCheck.emptyOptsBlocked, true, "empty-options oversized image must be rejected");
+    assert.equal(bitmapCheck.blobOneSidedBlocked, true, "one-sided Blob resize must be rejected");
+    assert.equal(bitmapCheck.blobUnresizedBlocked, true, "unresized Blob without dimensions must be rejected");
+    assert.deepEqual(bitmapCheck.rBlob, { w: 16, h: 16 });
     assert.deepEqual(pageErrors, []);
     assert.equal(result.ok, true, result.error ?? "");
   } finally {

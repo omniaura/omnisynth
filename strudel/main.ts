@@ -380,7 +380,7 @@ window.addEventListener("message", (event) => {
   if (action === "dispose") {
     void dispose().then(
       () => message({ type: "disposed", id, ok: true, audioContext: getAudioContext().state }),
-      () => message({ type: "disposed", id, ok: false, audioContext: getAudioContext().state }),
+      () => message({ type: "disposed", id, ok: false }),
     );
     return;
   }

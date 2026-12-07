@@ -7,7 +7,7 @@ import type { ClientRequest, IncomingMessage } from "node:http";
 import type { RequestOptions as HttpsRequestOptions } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
+import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import {
   buildBoundedChatBody,
   buildBudgetedHttpsResponse,
@@ -50,6 +50,7 @@ import {
   createLiveCycleOnsetTracker,
   DELAY_MIN_ACCOUNTED_CHANNELS,
   estimateEncodedAudioSamples,
+  MAX_AUDIOPARAM_CURVE_EVENTS,
   MAX_AUDIOPARAM_CURVE_LENGTH,
   MAX_DECODE_INPUT_BYTES,
   MAX_DELAY_SECONDS,
@@ -2207,6 +2208,7 @@ test("Pass 17: worklet lexer expression/division handling, bounded Content-Encod
   for (const [enc, encoded] of [
     ["gzip", gzipSync(samplePayload)],
     ["deflate", deflateSync(samplePayload)],
+    ["deflate", deflateRawSync(samplePayload)],
     ["br", brotliCompressSync(samplePayload)],
   ] as const) {
     const budget = createPinnedHttpsBudget({ maxInFlightBytes: 4096 });
@@ -2223,6 +2225,79 @@ test("Pass 17: worklet lexer expression/division handling, bounded Content-Encod
     assert.equal(budget.inFlightBytes(), 0);
     assert.equal(budget.activeRequests(), 0);
   }
+
+  // Raw-DEFLATE bomb must still be rejected by maxBytes (and release budget cleanly).
+  const rawDeflateBomb = deflateRawSync(Buffer.alloc(2 * 1024 * 1024, 0x42));
+  assert.ok(rawDeflateBomb.length < 4096);
+  const rawBombBudget = createPinnedHttpsBudget({ maxInFlightBytes: 64 * 1024 });
+  await assert.rejects(
+    () =>
+      fetchPinnedPublicHttps("https://cdn.example.com/raw-bomb.wav", {
+        maxBytes: 10_000,
+        budget: rawBombBudget,
+        lookup: pubLookup,
+        requestFn: makeEncodedReq({ "content-type": "audio/wav", "content-encoding": "deflate" }, rawDeflateBomb),
+      }),
+    /exceeds maximum size/,
+  );
+  assert.equal(rawBombBudget.inFlightBytes(), 0);
+  assert.equal(rawBombBudget.activeRequests(), 0);
+
+  // Compressed response whose wire size slightly exceeds maxBytes while decoded body is <= maxBytes
+  // (e.g. small incompressible payload with gzip/Brotli framing) must succeed for both Content-Length and chunked responses.
+  const tinyBody = Buffer.from("ok");
+  const gzipTiny = gzipSync(tinyBody);
+  assert.ok(gzipTiny.length > tinyBody.length, "gzip framing exceeds 2-byte payload");
+  for (const withContentLength of [true, false]) {
+    const hdrs: Record<string, string> = { "content-type": "text/plain", "content-encoding": "gzip" };
+    if (withContentLength) hdrs["content-length"] = String(gzipTiny.length);
+    const smallBudget = createPinnedHttpsBudget({ maxInFlightBytes: tinyBody.length + 1 });
+    const res = await fetchPinnedPublicHttps("https://cdn.example.com/tiny.txt", {
+      maxBytes: tinyBody.length,
+      budget: smallBudget,
+      lookup: pubLookup,
+      requestFn: makeEncodedReq(hdrs, gzipTiny),
+    });
+    assert.equal(res.body.toString("utf8"), "ok");
+    res.release();
+    assert.equal(smallBudget.inFlightBytes(), 0);
+  }
+
+  // Raw DEFLATE arriving in 1-byte chunks (splitting the 2-byte header probe) must also decode cleanly.
+  const rawChunked = deflateRawSync(samplePayload);
+  const chunkedReq = ((_url: string | URL, _opts: HttpsRequestOptions, cb?: (res: IncomingMessage) => void) => {
+    const req = Object.assign(new EventEmitter(), {
+      end() {
+        const res = Object.assign(new EventEmitter(), {
+          statusCode: 200,
+          headers: { "content-type": "application/json", "content-encoding": "deflate" },
+          destroy() {
+            return res;
+          },
+          resume() {
+            return res;
+          },
+        });
+        queueMicrotask(() => {
+          cb?.(res as unknown as IncomingMessage);
+          for (let i = 0; i < rawChunked.length; i++) res.emit("data", rawChunked.subarray(i, i + 1));
+          res.emit("end");
+        });
+        return req;
+      },
+      destroy() {
+        return req;
+      },
+    });
+    return req as unknown as ClientRequest;
+  }) as unknown as typeof import("node:https").request;
+  const rawChunkedRes = await fetchPinnedPublicHttps("https://cdn.example.com/raw-chunked.json", {
+    maxBytes: 4096,
+    lookup: pubLookup,
+    requestFn: chunkedReq,
+  });
+  assert.equal(rawChunkedRes.body.toString("utf8"), samplePayload.toString("utf8"));
+  rawChunkedRes.release();
 
   // Tiny gzip bomb (2 KiB compressed -> 2 MiB plain) must reject against both maxBytes and aggregate budget!
   const gzipBomb = gzipSync(Buffer.alloc(2 * 1024 * 1024, 0x41));
@@ -2286,6 +2361,31 @@ test("Pass 17: worklet lexer expression/division handling, bounded Content-Encod
     okGzip.release?.();
     assert.equal(cliBudget.inFlightBytes(), 0);
 
+    // Raw DEFLATE response & wire-larger-than-maxBytes valid gzip response (both declared Content-Length & chunked) succeed in CLI too.
+    const okRawDeflate = await cachedFetch("https://cdn.example.com/sample-rawdef.json", false, cliStats, {
+      maxBytes: 4096,
+      budget: cliBudget,
+      lookup: pubLookup,
+      requestFn: makeEncodedReq({ "content-type": "application/json", "content-encoding": "deflate" }, deflateRawSync(samplePayload)),
+    });
+    assert.equal(okRawDeflate.body.toString("utf8"), samplePayload.toString("utf8"));
+    okRawDeflate.release?.();
+    assert.equal(cliBudget.inFlightBytes(), 0);
+
+    for (const [idx, withCl] of [true, false].entries()) {
+      const hdrs: Record<string, string> = { "content-type": "text/plain", "content-encoding": "gzip" };
+      if (withCl) hdrs["content-length"] = String(gzipTiny.length);
+      const tinyCli = await cachedFetch(`https://cdn.example.com/tiny-cli-${idx}.txt`, false, cliStats, {
+        maxBytes: tinyBody.length,
+        budget: cliBudget,
+        lookup: pubLookup,
+        requestFn: makeEncodedReq(hdrs, gzipTiny),
+      });
+      assert.equal(tinyCli.body.toString("utf8"), "ok");
+      tinyCli.release?.();
+      assert.equal(cliBudget.inFlightBytes(), 0);
+    }
+
     let bombAttempts = 0;
     await assert.rejects(
       () =>
@@ -2333,8 +2433,9 @@ test("Pass 17: worklet lexer expression/division handling, bounded Content-Encod
     false,
   );
 
-  // 6. AudioParam curve cap and newly blocked sandbox decompression/font APIs are wired across shared guards & initScript.
+  // 6. AudioParam curve cap & event-count cap and newly blocked sandbox decompression/font APIs are wired across shared guards & initScript.
   assert.ok(MAX_AUDIOPARAM_CURVE_LENGTH > 0 && MAX_AUDIOPARAM_CURVE_LENGTH <= 262_144);
+  assert.ok(MAX_AUDIOPARAM_CURVE_EVENTS > 0 && MAX_AUDIOPARAM_CURVE_EVENTS <= 65_536);
   for (const g of ["CompressionStream", "DecompressionStream", "FontFace"]) {
     assert.ok(DEFAULT_BLOCKED_GLOBALS.includes(g), `DEFAULT_BLOCKED_GLOBALS missing ${g}`);
   }

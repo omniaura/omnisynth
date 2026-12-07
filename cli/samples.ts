@@ -14,11 +14,12 @@ import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import {
-  createBoundedDecompressor,
   createFetchMemoryBudget,
   isInternalHost,
   isInternalIp,
+  maxWireBytesForEncoding,
   parseResponseContentEncoding,
+  readBoundedIncomingBody,
   type FetchMemoryBudget,
 } from "../shared/net.ts";
 
@@ -324,7 +325,7 @@ function fetchPinnedAsset(url: string, opts: CachedFetchOptions): Promise<HttpFe
     }
     let settled = false;
     let activeRes: IncomingMessage | undefined;
-    let activeDecompressor: ReturnType<typeof createBoundedDecompressor> | undefined;
+    let cleanupBody: (() => void) | undefined;
     let reservedBytes = 0;
     const releaseHopBytes = () => {
       if (budget && reservedBytes > 0) {
@@ -336,7 +337,7 @@ function fetchPinnedAsset(url: string, opts: CachedFetchOptions): Promise<HttpFe
       const err = new PolicyError("request aborted");
       req.destroy(err);
       activeRes?.destroy(err);
-      activeDecompressor?.destroy(err);
+      cleanupBody?.();
       done(err);
     };
     const done = (err: Error | null, value?: HttpFetchResult) => {
@@ -394,13 +395,21 @@ function fetchPinnedAsset(url: string, opts: CachedFetchOptions): Promise<HttpFe
           done(new PolicyError(`redirects are not allowed for ${url} (HTTP ${status})`));
           return;
         }
+        const encoding = parseResponseContentEncoding(res.headers["content-encoding"]);
+        if (encoding === "unsupported") {
+          res.destroy();
+          done(new PolicyError(`unsupported or stacked Content-Encoding for ${url}`));
+          return;
+        }
         const declaredLength = Number(res.headers["content-length"]);
-        if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+        const maxWireBytes = maxWireBytesForEncoding(maxBytes, encoding);
+        if (Number.isFinite(declaredLength) && declaredLength > maxWireBytes) {
           res.destroy();
           done(new PolicyError(`asset exceeds maximum size of ${maxBytes} bytes: ${url}`));
           return;
         }
         if (
+          encoding === "identity" &&
           budget &&
           Number.isFinite(declaredLength) &&
           declaredLength > 0 &&
@@ -410,130 +419,34 @@ function fetchPinnedAsset(url: string, opts: CachedFetchOptions): Promise<HttpFe
           done(new PolicyError(`aggregate asset memory budget exceeded (${budget.maxInFlightBytes} bytes): ${url}`));
           return;
         }
-        const encoding = parseResponseContentEncoding(res.headers["content-encoding"]);
-        if (encoding === "unsupported") {
-          res.destroy();
-          done(new PolicyError(`unsupported or stacked Content-Encoding for ${url}`));
-          return;
-        }
-        const chunks: Buffer[] = [];
-        let total = 0;
-        const onOutputChunk = (chunk: Buffer) => {
-          if (settled) return;
-          if (total + chunk.length > maxBytes) {
-            chunks.length = 0;
-            res.destroy();
-            activeDecompressor?.destroy();
-            done(new PolicyError(`asset exceeds maximum size of ${maxBytes} bytes: ${url}`));
-            return;
-          }
-          if (budget && chunk.length > 0) {
-            try {
-              budget.reserveBytes(chunk.length);
-              reservedBytes += chunk.length;
-            } catch (err) {
-              chunks.length = 0;
-              res.destroy();
-              activeDecompressor?.destroy();
-              done(new PolicyError(err instanceof Error ? err.message : "aggregate asset memory budget exceeded"));
-              return;
-            }
-          }
-          total += chunk.length;
-          chunks.push(chunk);
-        };
-        const onOutputEnd = () => {
-          if (settled) return;
-          let body: Buffer;
-          if (chunks.length === 0) {
-            body = Buffer.alloc(0);
-          } else if (chunks.length === 1) {
-            body = chunks[0];
-            chunks.length = 0;
-          } else {
-            // Account for the transient Buffer.concat allocation copy in the shared aggregate budget.
-            if (budget && total > 0) {
-              try {
-                budget.reserveBytes(total);
-                reservedBytes += total;
-              } catch (err) {
-                chunks.length = 0;
-                done(new PolicyError(err instanceof Error ? err.message : "aggregate asset memory budget exceeded"));
-                return;
-              }
-            }
-            body = Buffer.concat(chunks, total);
-            chunks.length = 0;
-            if (budget && total > 0) {
-              budget.releaseBytes(total);
-              reservedBytes -= total;
-            }
-          }
-          const ct = res.headers["content-type"];
-          const ra = res.headers["retry-after"];
-          done(null, {
-            status,
-            contentType: Array.isArray(ct) ? (ct[0] ?? "application/octet-stream") : (ct ?? "application/octet-stream"),
-            retryAfter: Array.isArray(ra) ? (ra[0] ?? null) : (ra ?? null),
-            body,
-            reservedBytes,
-          });
-        };
-
-        if (encoding === "identity") {
-          res.on("data", onOutputChunk);
-          res.on("end", onOutputEnd);
-          res.on("error", (err) => done(err));
-        } else {
-          const decompressor = createBoundedDecompressor(encoding, maxBytes);
-          activeDecompressor = decompressor;
-          let wireTotal = 0;
-          let resEnded = false;
-          decompressor.on("data", onOutputChunk);
-          decompressor.on("end", onOutputEnd);
-          decompressor.on("error", (err: NodeJS.ErrnoException) => {
-            chunks.length = 0;
-            res.destroy();
-            if (err?.code === "ERR_BUFFER_TOO_LARGE") {
-              done(new PolicyError(`asset exceeds maximum size of ${maxBytes} bytes: ${url}`));
-            } else {
+        readBoundedIncomingBody(res, {
+          encoding,
+          maxBytes,
+          budget,
+          makeSizeError: () => new PolicyError(`asset exceeds maximum size of ${maxBytes} bytes: ${url}`),
+          makeBudgetError: (err) =>
+            new PolicyError(err instanceof Error ? err.message : "aggregate asset memory budget exceeded"),
+          makePrematureCloseError: () => new Error(`response stream closed prematurely for ${url}`),
+          onCleanupHandle: (fn) => {
+            cleanupBody = fn;
+          },
+          onDone: (err, body, bodyReserved) => {
+            if (err) {
               done(err);
-            }
-          });
-          res.on("data", (wireChunk: Buffer) => {
-            if (settled) return;
-            wireTotal += wireChunk.length;
-            if (wireTotal > maxBytes) {
-              chunks.length = 0;
-              res.destroy();
-              decompressor.destroy();
-              done(new PolicyError(`asset exceeds maximum size of ${maxBytes} bytes: ${url}`));
               return;
             }
-            if (!decompressor.write(wireChunk) && typeof res.pause === "function") {
-              res.pause();
-              decompressor.once("drain", () => {
-                if (!settled && typeof res.resume === "function") res.resume();
-              });
-            }
-          });
-          res.on("end", () => {
-            resEnded = true;
-            if (!settled) decompressor.end();
-          });
-          res.on("close", () => {
-            if (!resEnded && !settled) {
-              chunks.length = 0;
-              decompressor.destroy();
-              done(new Error(`response stream closed prematurely for ${url}`));
-            }
-          });
-          res.on("error", (err) => {
-            chunks.length = 0;
-            decompressor.destroy();
-            done(err);
-          });
-        }
+            reservedBytes = bodyReserved ?? 0;
+            const ct = res.headers["content-type"];
+            const ra = res.headers["retry-after"];
+            done(null, {
+              status,
+              contentType: Array.isArray(ct) ? (ct[0] ?? "application/octet-stream") : (ct ?? "application/octet-stream"),
+              retryAfter: Array.isArray(ra) ? (ra[0] ?? null) : (ra ?? null),
+              body: body!,
+              reservedBytes,
+            });
+          },
+        });
       },
     );
 
@@ -542,7 +455,7 @@ function fetchPinnedAsset(url: string, opts: CachedFetchOptions): Promise<HttpFe
       err.name = "TimeoutError";
       req.destroy(err);
       activeRes?.destroy(err);
-      activeDecompressor?.destroy(err);
+      cleanupBody?.();
       done(err);
     }, timeoutMs);
 

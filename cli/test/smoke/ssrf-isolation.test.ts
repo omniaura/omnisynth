@@ -618,6 +618,68 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1024, 1024, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
           gl.deleteTexture(postTex);
           if (gl.getError() !== gl.NO_ERROR) throw new Error("HYDRA_WEBGL_SPURIOUS_GL_ERROR");
+          // Failed framebufferTexture2D / framebufferRenderbuffer (invalid attachment enum, invalid rbTarget,
+          // or cross-context texture) must NOT create phantom retainers, AND must preserve any pre-existing
+          // pending gl.getError() flag untouched!
+          const measureMax64MTextures = () => {
+            const tmp = [];
+            try {
+              for (let i = 0; i < 16; i++) {
+                const ct = gl.createTexture();
+                gl.bindTexture(gl.TEXTURE_2D, ct);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 4096, 4096, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+                tmp.push(ct);
+              }
+            } catch {}
+            const n = tmp.length;
+            for (const ct of tmp) gl.deleteTexture(ct);
+            return n;
+          };
+          const baselineMax = measureMax64MTextures();
+          if (baselineMax < 1) throw new Error("HYDRA_WEBGL_BASELINE_EMPTY");
+          const fbFail = gl.createFramebuffer();
+          const fbOther = gl.createFramebuffer();
+          gl.bindFramebuffer(gl.FRAMEBUFFER, fbFail);
+          // 1) Invalid attachment enum on framebufferTexture2D must preserve pre-existing INVALID_ENUM & not retain failTex.
+          gl.enable(0x9999);
+          const failTex = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, failTex);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 4096, 4096, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, 0x9999, gl.TEXTURE_2D, failTex, 0);
+          if (gl.getError() !== gl.INVALID_ENUM) throw new Error("HYDRA_WEBGL_PREEXISTING_ERROR_CONSUMED");
+          while (gl.getError() !== gl.NO_ERROR) {}
+          // 2) Invalid renderbuffertarget on framebufferRenderbuffer must preserve pre-existing INVALID_ENUM & not retain failRb.
+          gl.enable(0x9999);
+          const failRb = gl.createRenderbuffer();
+          gl.bindRenderbuffer(gl.RENDERBUFFER, failRb);
+          gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA4, 4096, 4096);
+          gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, 0x9999, failRb);
+          if (gl.getError() !== gl.INVALID_ENUM) throw new Error("HYDRA_WEBGL_RB_PREEXISTING_ERROR_CONSUMED");
+          while (gl.getError() !== gl.NO_ERROR) {}
+          // 3) Cross-context texture on framebufferTexture2D must fail without attaching or creating a phantom retainer.
+          const otherCanvas = document.createElement("canvas");
+          const otherGl = otherCanvas.getContext("webgl2") || otherCanvas.getContext("webgl");
+          let foreignTex = null;
+          if (otherGl) {
+            foreignTex = otherGl.createTexture();
+            otherGl.bindTexture(otherGl.TEXTURE_2D, foreignTex);
+            otherGl.texImage2D(otherGl.TEXTURE_2D, 0, otherGl.RGBA, 4096, 4096, 0, otherGl.RGBA, otherGl.UNSIGNED_BYTE, null);
+            gl.enable(0x9999);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, foreignTex, 0);
+            if (gl.getError() !== gl.INVALID_ENUM) throw new Error("HYDRA_WEBGL_FOREIGN_ERROR_CONSUMED");
+            while (gl.getError() !== gl.NO_ERROR) {}
+          }
+          // Switch to another FBO and delete all 3 resources: every byte must free immediately while fbFail lives!
+          gl.bindFramebuffer(gl.FRAMEBUFFER, fbOther);
+          gl.bindTexture(gl.TEXTURE_2D, null);
+          gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+          gl.deleteTexture(failTex);
+          gl.deleteRenderbuffer(failRb);
+          if (otherGl && foreignTex) otherGl.deleteTexture(foreignTex);
+          if (measureMax64MTextures() !== baselineMax) throw new Error("HYDRA_WEBGL_PHANTOM_RETAINER_LEAK");
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.deleteFramebuffer(fbFail);
+          gl.deleteFramebuffer(fbOther);
         }
         for (const p of ["wakeLock","geolocation","vibrate","share","canShare","getBattery","keyboard","presentation","managed","xr"]) {
           if (navigator[p] !== undefined) throw new Error("HYDRA_PASS16_NAV_PRESENT:" + p);
@@ -1424,10 +1486,11 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       const wsValidArrOk = wsValidArr.curve !== null && wsValidArr.curve.length === 3;
       wsValidArr.curve = null;
       // AudioParam.setValueCurveAtTime must cap per-curve length, enforce cumulative 32M budget, and release on cancelScheduledValues.
+      const baseT = Math.ceil(reopened.currentTime) + 10;
       const curveGain = reopened.createGain();
       let paramHugeBlocked = false;
       try {
-        curveGain.gain.setValueCurveAtTime(new Float32Array(300_000), 1, 1);
+        curveGain.gain.setValueCurveAtTime(new Float32Array(300_000), baseT, 1);
       } catch {
         paramHugeBlocked = true;
       }
@@ -1436,15 +1499,29 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       let paramCalls = 0;
       try {
         for (let i = 0; i < 150; i++) {
-          curveGain.gain.setValueCurveAtTime(curveChunk, i * 2 + 1, 1);
+          curveGain.gain.setValueCurveAtTime(curveChunk, baseT + i * 2, 1);
           paramCalls++;
         }
       } catch {
         paramCumBlocked = true;
       }
       curveGain.gain.cancelScheduledValues(0);
-      curveGain.gain.setValueCurveAtTime(new Float32Array([0, 1]), 1, 1);
+      curveGain.gain.setValueCurveAtTime(new Float32Array([0, 1]), baseT, 1);
       curveGain.gain.cancelScheduledValues(0);
+      // Repeated small 2-sample curves must hit MAX_AUDIOPARAM_CURVE_EVENTS (65,536) instead of growing tracking metadata unboundedly.
+      const tinyCurveGain = reopened.createGain();
+      const tinyCurve = new Float32Array([0, 1]);
+      let paramEventCapBlocked = false;
+      let tinyEvents = 0;
+      try {
+        for (let i = 0; i < 66_000; i++) {
+          tinyCurveGain.gain.setValueCurveAtTime(tinyCurve, baseT + i * 2, 1);
+          tinyEvents++;
+        }
+      } catch {
+        paramEventCapBlocked = true;
+      }
+      tinyCurveGain.gain.cancelScheduledValues(0);
       // Escalating channelCount on a 20s DelayNode beyond remaining 32M budget must be rejected.
       const bigDelay = reopened.createDelay(20);
       const keepDelayBuf = reopened.createBuffer(1, 10_000_000, 48000);
@@ -1499,6 +1576,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         paramHugeBlocked,
         paramCumBlocked,
         paramCalls,
+        paramEventCapBlocked,
+        tinyEvents,
         blockedPass17Globals,
         strudelFontAddBlocked,
       };
@@ -1521,6 +1600,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     assert.equal(ctxCapCheck.paramHugeBlocked, true, "AudioParam.setValueCurveAtTime > 262,144 must be rejected");
     assert.equal(ctxCapCheck.paramCumBlocked, true, "repeated AudioParam.setValueCurveAtTime calls must hit cumulative 32M budget");
     assert.ok(ctxCapCheck.paramCalls > 0 && ctxCapCheck.paramCalls < 150, `unexpected setValueCurveAtTime call count: ${ctxCapCheck.paramCalls}`);
+    assert.equal(ctxCapCheck.paramEventCapBlocked, true, "repeated small AudioParam.setValueCurveAtTime calls must hit event cap");
+    assert.equal(ctxCapCheck.tinyEvents, 65_536, `expected exact 65,536 curve event cap, got ${ctxCapCheck.tinyEvents}`);
     assert.equal(ctxCapCheck.blockedPass17Globals, true, "CompressionStream/DecompressionStream/FontFace must be disabled in Strudel");
     assert.equal(ctxCapCheck.strudelFontAddBlocked, true, "FontFaceSet.add must be disabled in Strudel");
 

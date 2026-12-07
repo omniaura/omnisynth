@@ -14,6 +14,7 @@ export const CONVOLVER_IR_SAMPLE_MULTIPLIER = 4;
 export const MAX_PERIODIC_WAVE_LENGTH = 65_536;
 export const MAX_WAVESHAPER_CURVE_LENGTH = 262_144;
 export const MAX_AUDIOPARAM_CURVE_LENGTH = 262_144;
+export const MAX_AUDIOPARAM_CURVE_EVENTS = 65_536;
 export const MAX_LIVE_AUDIO_CONTEXTS = 8;
 
 // Capture primordials at module load before any untrusted Strudel code can tamper with globals or prototypes.
@@ -1084,6 +1085,7 @@ export interface InstallAudioGuardOptions {
   maxPeriodicWaveLength?: number;
   maxWaveShaperCurveLength?: number;
   maxParamCurveLength?: number;
+  maxParamCurveEvents?: number;
   maxLiveAudioContexts?: number;
   /** Resolve null via success callback when decodeAudioData fails with no error callback (matches @strudel/soundfonts). */
   soundfontNullOnError?: boolean;
@@ -1111,6 +1113,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const maxPeriodicWaveLength = opts.maxPeriodicWaveLength ?? MAX_PERIODIC_WAVE_LENGTH;
   const maxWaveShaperCurveLength = opts.maxWaveShaperCurveLength ?? MAX_WAVESHAPER_CURVE_LENGTH;
   const maxParamCurveLength = opts.maxParamCurveLength ?? MAX_AUDIOPARAM_CURVE_LENGTH;
+  const maxParamCurveEvents = opts.maxParamCurveEvents ?? MAX_AUDIOPARAM_CURVE_EVENTS;
   const maxLiveAudioContexts = opts.maxLiveAudioContexts ?? MAX_LIVE_AUDIO_CONTEXTS;
   const onConvolverBufferSet = opts.onConvolverBufferSet;
   const soundfontNullOnError = _Boolean(opts.soundfontNullOnError);
@@ -1922,24 +1925,29 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           const start = _Number(startTime);
           const dur = _Number(duration);
           const samples = readTypedArrayLength(cleanValues) ?? 0;
-            const prevTotal = budget.objectSamples(this);
-            let list = samples > 0 ? _ReflectApply(_WeakMapGet, paramCurveEvents, [this]) as ParamCurveEvent[] | undefined : undefined;
-            if (list && list.length >= 65_536) {
-              throw new _RangeError("AudioParam.setValueCurveAtTime exceeds maximum scheduled curve events.");
-            }
-            const update = budget.prepareObjectUpdate(this, prevTotal + samples, "AudioParam.setValueCurveAtTime");
-            try {
-              const ret = _ReflectApply(origSetValueCurve, this, [cleanValues, start, dur]);
-              update.commit();
-              if (samples > 0) {
-                if (!list) {
-                  list = [];
-                  _ReflectApply(_WeakMapSet, paramCurveEvents, [this, list]);
-                }
-                list[list.length] = { startTime: start, samples };
+          const prevTotal = budget.objectSamples(this);
+          let list =
+            samples > 0
+              ? (_ReflectApply(_WeakMapGet, paramCurveEvents, [this]) as ParamCurveEvent[] | undefined)
+              : undefined;
+          if (list && list.length >= maxParamCurveEvents) {
+            throw new _RangeError(
+              `AudioParam.setValueCurveAtTime exceeds maximum scheduled curve events (${maxParamCurveEvents}).`,
+            );
+          }
+          const update = budget.prepareObjectUpdate(this, prevTotal + samples, "AudioParam.setValueCurveAtTime");
+          try {
+            const ret = _ReflectApply(origSetValueCurve, this, [cleanValues, start, dur]);
+            update.commit();
+            if (samples > 0) {
+              if (!list) {
+                list = [];
+                _ReflectApply(_WeakMapSet, paramCurveEvents, [this, list]);
               }
-              return ret;
-            } catch (err) {
+              list[list.length] = { startTime: start, samples };
+            }
+            return ret;
+          } catch (err) {
             update.rollback();
             throw err;
           }

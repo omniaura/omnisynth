@@ -1521,6 +1521,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   const containerWeakRef = new _WeakMap<object, WeakRef<object>>();
   const resourceRetainers = new _WeakMap<object, Set<WeakRef<object>>>();
   const hasOesVaoExt = new _WeakSet<object>();
+  const hasDrawBuffersExt = new _WeakSet<object>();
   const wrappedVaoExts = new _WeakSet<object>();
 
   const getContainerRef = (container: object): WeakRef<object> | null => {
@@ -1641,16 +1642,6 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return null;
   };
 
-  const setFramebufferAttachment = (fb: object | null, attachment: number, obj: object | null): void => {
-    if (!fb) return;
-    if (attachment === 0x821a /* DEPTH_STENCIL_ATTACHMENT */) {
-      setContainerSlot(fb, `fbo:${0x8d00}`, obj);
-      setContainerSlot(fb, `fbo:${0x8d20}`, obj);
-    } else {
-      setContainerSlot(fb, `fbo:${attachment}`, obj);
-    }
-  };
-
   const prepareTextureSlot = (tex: object | null, slotKey: string, slotBytes: number, label: string) => {
     if (!tex) {
       return { commit() {}, rollback() {} };
@@ -1681,6 +1672,96 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     if (!proto) return;
     const getParamDesc = _ObjectGetOwnPropertyDescriptor(proto, "getParameter");
     const origGetParam = getParamDesc && typeof getParamDesc.value === "function" ? (getParamDesc.value as (p: number) => unknown) : null;
+    const getFbAttachDesc = _ObjectGetOwnPropertyDescriptor(proto, "getFramebufferAttachmentParameter");
+    const origGetFbAttachParam =
+      getFbAttachDesc && typeof getFbAttachDesc.value === "function"
+        ? (getFbAttachDesc.value as (target: number, attachment: number, pname: number) => unknown)
+        : null;
+    const getVertexAttribDesc = _ObjectGetOwnPropertyDescriptor(proto, "getVertexAttrib");
+    const origGetVertexAttrib =
+      getVertexAttribDesc && typeof getVertexAttribDesc.value === "function"
+        ? (getVertexAttribDesc.value as (index: number, pname: number) => unknown)
+        : null;
+
+    const isQueryValidFbAttachment = (ctx: unknown, attachment: number): boolean => {
+      if (
+        attachment === 0x8ce0 /* COLOR_ATTACHMENT0 */ ||
+        attachment === 0x8d00 /* DEPTH_ATTACHMENT */ ||
+        attachment === 0x8d20 /* STENCIL_ATTACHMENT */ ||
+        attachment === 0x821a /* DEPTH_STENCIL_ATTACHMENT */
+      ) {
+        return true;
+      }
+      if (attachment >= 0x8ce1 && attachment <= 0x8cef /* COLOR_ATTACHMENT1..15 */) {
+        if (
+          !isWebGL2 &&
+          !(Boolean(ctx && typeof ctx === "object") && _ReflectApply(_WeakSetHas, hasDrawBuffersExt, [ctx as object]))
+        ) {
+          return false;
+        }
+        if (!origGetParam) return false;
+        try {
+          const maxColor = _Number(_ReflectApply(origGetParam, ctx, [0x8cdf /* MAX_COLOR_ATTACHMENTS */]));
+          return _isFinite(maxColor) && attachment < 0x8ce0 + maxColor;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    };
+
+    const readActualFbAttachment = (ctx: unknown, target: number, singleAttachment: number): object | null => {
+      if (!origGetFbAttachParam) return null;
+      try {
+        const objType = _ReflectApply(origGetFbAttachParam, ctx, [
+          target,
+          singleAttachment,
+          0x8cd0 /* FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE */,
+        ]);
+        if (objType !== 0x1702 /* TEXTURE */ && objType !== 0x8d41 /* RENDERBUFFER */) {
+          return null;
+        }
+        const obj = _ReflectApply(origGetFbAttachParam, ctx, [
+          target,
+          singleAttachment,
+          0x8cd1 /* FRAMEBUFFER_ATTACHMENT_OBJECT_NAME */,
+        ]);
+        return obj && typeof obj === "object" ? (obj as object) : null;
+      } catch {
+        return null;
+      }
+    };
+
+    // Sync container slot state against the actual WebGL framebuffer attachment without
+    // calling getError() (so any pre-existing WebGL error remains observable to the caller,
+    // and failed attachment calls never leave phantom retainers).
+    const syncFramebufferAttachment = (ctx: unknown, target: number, attachment: number): void => {
+      const fb = getBound(ctx, fboBindingForTarget(target, isWebGL2));
+      if (!fb || !origGetFbAttachParam || !isQueryValidFbAttachment(ctx, attachment)) return;
+      if (attachment === 0x821a /* DEPTH_STENCIL_ATTACHMENT */) {
+        setContainerSlot(fb, `fbo:${0x8d00}`, readActualFbAttachment(ctx, target, 0x8d00));
+        setContainerSlot(fb, `fbo:${0x8d20}`, readActualFbAttachment(ctx, target, 0x8d20));
+      } else {
+        setContainerSlot(fb, `fbo:${attachment}`, readActualFbAttachment(ctx, target, attachment));
+      }
+    };
+
+    const syncVaoAttribBinding = (ctx: unknown, index: number): void => {
+      if (!origGetVertexAttrib || !origGetParam) return;
+      const vao = getBound(ctx, 0x85b5 /* VERTEX_ARRAY_BINDING */);
+      if (!vao) return;
+      try {
+        const maxAttribs = _Number(_ReflectApply(origGetParam, ctx, [0x8869 /* MAX_VERTEX_ATTRIBS */]));
+        if (!_isFinite(maxAttribs) || index < 0 || index >= maxAttribs) return;
+        const bound = _ReflectApply(origGetVertexAttrib, ctx, [
+          index,
+          0x889f /* VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */,
+        ]);
+        setContainerSlot(vao, `attr:${index}`, bound && typeof bound === "object" ? (bound as object) : null);
+      } catch {
+        /* ignore invalid receiver */
+      }
+    };
 
     // WebIDL exact single-coercion helpers: prevent stateful valueOf() TOCTOU, signed-32-bit
     // GLsizei negative wraparound, and unsigned-32-bit GLenum target wraparound.
@@ -2185,8 +2266,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const tex = args[3];
         const level = toGLint(args[4]);
         const res = _ReflectApply(orig, this, [target, attachment, textarget, tex, level]);
-        const fb = getBound(this, fboBindingForTarget(target, isWebGL2));
-        setFramebufferAttachment(fb, attachment, tex && typeof tex === "object" ? (tex as object) : null);
+        syncFramebufferAttachment(this, target, attachment);
         return res;
       };
     });
@@ -2200,8 +2280,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const level = toGLint(args[3]);
         const layer = toGLint(args[4]);
         const res = _ReflectApply(orig, this, [target, attachment, tex, level, layer]);
-        const fb = getBound(this, fboBindingForTarget(target, isWebGL2));
-        setFramebufferAttachment(fb, attachment, tex && typeof tex === "object" ? (tex as object) : null);
+        syncFramebufferAttachment(this, target, attachment);
         return res;
       };
     });
@@ -2214,8 +2293,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const rbTarget = toGLenum(args[2]);
         const rb = args[3];
         const res = _ReflectApply(orig, this, [target, attachment, rbTarget, rb]);
-        const fb = getBound(this, fboBindingForTarget(target, isWebGL2));
-        setFramebufferAttachment(fb, attachment, rb && typeof rb === "object" ? (rb as object) : null);
+        syncFramebufferAttachment(this, target, attachment);
         return res;
       };
     });
@@ -2228,7 +2306,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const res = _ReflectApply(orig, this, [target, buf]);
         if (target === 0x8893 /* ELEMENT_ARRAY_BUFFER */ && (isWebGL2 || (this && typeof this === "object" && _ReflectApply(_WeakSetHas, hasOesVaoExt, [this as object])))) {
           const vao = getBound(this, 0x85b5 /* VERTEX_ARRAY_BINDING */);
-          if (vao) setContainerSlot(vao, "ebo", buf && typeof buf === "object" ? (buf as object) : null);
+          if (vao) setContainerSlot(vao, "ebo", getBound(this, 0x8895 /* ELEMENT_ARRAY_BUFFER_BINDING */));
         }
         return res;
       };
@@ -2240,11 +2318,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const index = toGLenum(args[0]);
         const res = _ReflectApply(orig, this, [index, args[1], args[2], args[3], args[4], args[5]]);
         if (isWebGL2 || (this && typeof this === "object" && _ReflectApply(_WeakSetHas, hasOesVaoExt, [this as object]))) {
-          const vao = getBound(this, 0x85b5 /* VERTEX_ARRAY_BINDING */);
-          if (vao) {
-            const buf = getBound(this, 0x8894 /* ARRAY_BUFFER_BINDING */);
-            setContainerSlot(vao, `attr:${index}`, buf);
-          }
+          syncVaoAttribBinding(this, index);
         }
         return res;
       };
@@ -2255,11 +2329,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (args.length < 5) return _ReflectApply(orig, this, args);
         const index = toGLenum(args[0]);
         const res = _ReflectApply(orig, this, [index, args[1], args[2], args[3], args[4]]);
-        const vao = getBound(this, 0x85b5 /* VERTEX_ARRAY_BINDING */);
-        if (vao) {
-          const buf = getBound(this, 0x8894 /* ARRAY_BUFFER_BINDING */);
-          setContainerSlot(vao, `attr:${index}`, buf);
-        }
+        syncVaoAttribBinding(this, index);
         return res;
       };
     });
@@ -2299,11 +2369,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         return function (this: unknown, name: unknown) {
           const nameStr = _String(name);
           const ext = _ReflectApply(orig, this, [nameStr]);
-          if (
-            ext &&
-            typeof ext === "object" &&
-            _ReflectApply(_StringToLowerCase, nameStr, []) === "oes_vertex_array_object"
-          ) {
+          const lowerName = _ReflectApply(_StringToLowerCase, nameStr, []);
+          if (ext && typeof ext === "object" && lowerName === "webgl_draw_buffers") {
+            if (this && typeof this === "object") _ReflectApply(_WeakSetAdd, hasDrawBuffersExt, [this as object]);
+          }
+          if (ext && typeof ext === "object" && lowerName === "oes_vertex_array_object") {
             if (this && typeof this === "object") _ReflectApply(_WeakSetAdd, hasOesVaoExt, [this as object]);
             const extProto = _ObjectGetPrototypeOf(ext) as object | null;
             const target = extProto && extProto !== Object.prototype ? extProto : (ext as object);

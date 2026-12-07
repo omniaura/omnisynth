@@ -14,14 +14,15 @@ import type { ChatRequest, ProviderId } from "../shared/ipc";
 import { validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
 import {
   buildBudgetedResponse,
-  createBoundedDecompressor,
   createFetchMemoryBudget,
   DEFAULT_FETCH_MAX_CONCURRENT,
   DEFAULT_FETCH_MAX_INFLIGHT_BYTES,
   DEFAULT_FETCH_MAX_QUEUED,
   isInternalHost,
   isInternalIp,
+  maxWireBytesForEncoding,
   parseResponseContentEncoding,
+  readBoundedIncomingBody,
   type FetchMemoryBudget,
 } from "../shared/net.ts";
 
@@ -985,7 +986,7 @@ function fetchSinglePinnedHttpsHop(
     }
     let settled = false;
     let activeRes: IncomingMessage | undefined;
-    let activeDecompressor: ReturnType<typeof createBoundedDecompressor> | undefined;
+    let cleanupBody: (() => void) | undefined;
     let reservedBytes = 0;
     const releaseHopBytes = () => {
       if (opts.budget && reservedBytes > 0) {
@@ -997,7 +998,7 @@ function fetchSinglePinnedHttpsHop(
       const err = new Error("request aborted");
       req.destroy(err);
       activeRes?.destroy(err);
-      activeDecompressor?.destroy(err);
+      cleanupBody?.();
       done(err);
     };
     const done = (
@@ -1060,13 +1061,21 @@ function fetchSinglePinnedHttpsHop(
           done(null, { status, location, headers: {}, body: Buffer.alloc(0), reservedBytes: 0 });
           return;
         }
+        const encoding = parseResponseContentEncoding(res.headers["content-encoding"]);
+        if (encoding === "unsupported") {
+          res.destroy();
+          done(new Error("unsupported or stacked Content-Encoding"));
+          return;
+        }
         const declaredLen = Number(res.headers["content-length"]);
-        if (Number.isFinite(declaredLen) && declaredLen > opts.maxBytes) {
+        const maxWireBytes = maxWireBytesForEncoding(opts.maxBytes, encoding);
+        if (Number.isFinite(declaredLen) && declaredLen > maxWireBytes) {
           res.destroy();
           done(new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`));
           return;
         }
         if (
+          encoding === "identity" &&
           opts.budget &&
           Number.isFinite(declaredLen) &&
           declaredLen > 0 &&
@@ -1074,12 +1083,6 @@ function fetchSinglePinnedHttpsHop(
         ) {
           res.destroy();
           done(new Error(`aggregate pinned HTTPS memory budget exceeded (${opts.budget.maxInFlightBytes} bytes)`));
-          return;
-        }
-        const encoding = parseResponseContentEncoding(res.headers["content-encoding"]);
-        if (encoding === "unsupported") {
-          res.destroy();
-          done(new Error("unsupported or stacked Content-Encoding"));
           return;
         }
         const outHeaders: Record<string, string> = { "x-content-type-options": "nosniff" };
@@ -1097,116 +1100,26 @@ function fetchSinglePinnedHttpsHop(
           return;
         }
 
-        const chunks: Buffer[] = [];
-        let total = 0;
-        const onOutputChunk = (chunk: Buffer) => {
-          if (settled) return;
-          if (total + chunk.length > opts.maxBytes) {
-            chunks.length = 0;
-            res.destroy();
-            activeDecompressor?.destroy();
-            done(new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`));
-            return;
-          }
-          if (opts.budget && chunk.length > 0) {
-            try {
-              opts.budget.reserveBytes(chunk.length);
-              reservedBytes += chunk.length;
-            } catch (err) {
-              chunks.length = 0;
-              res.destroy();
-              activeDecompressor?.destroy();
-              done(err instanceof Error ? err : new Error("aggregate pinned HTTPS memory budget exceeded"));
-              return;
+        readBoundedIncomingBody(res, {
+          encoding,
+          maxBytes: opts.maxBytes,
+          budget: opts.budget,
+          makeSizeError: () => new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`),
+          makeBudgetError: (err) =>
+            err instanceof Error ? err : new Error("aggregate pinned HTTPS memory budget exceeded"),
+          makePrematureCloseError: () => new Error("response stream closed prematurely"),
+          onCleanupHandle: (fn) => {
+            cleanupBody = fn;
+          },
+          onDone: (err, body, bodyReserved) => {
+            if (err) {
+              done(err);
+            } else {
+              reservedBytes = bodyReserved ?? 0;
+              done(null, { status, location: null, headers: outHeaders, body: body!, reservedBytes });
             }
-          }
-          total += chunk.length;
-          chunks.push(chunk);
-        };
-        const onOutputEnd = () => {
-          if (settled) return;
-          let body: Buffer;
-          if (chunks.length === 0) {
-            body = Buffer.alloc(0);
-          } else if (chunks.length === 1) {
-            body = chunks[0];
-            chunks.length = 0;
-          } else {
-            // Account for the transient Buffer.concat allocation copy in the shared aggregate budget.
-            if (opts.budget && total > 0) {
-              try {
-                opts.budget.reserveBytes(total);
-                reservedBytes += total;
-              } catch (err) {
-                chunks.length = 0;
-                done(err instanceof Error ? err : new Error("aggregate pinned HTTPS memory budget exceeded"));
-                return;
-              }
-            }
-            body = Buffer.concat(chunks, total);
-            chunks.length = 0;
-            if (opts.budget && total > 0) {
-              opts.budget.releaseBytes(total);
-              reservedBytes -= total;
-            }
-          }
-          done(null, { status, location: null, headers: outHeaders, body, reservedBytes });
-        };
-
-        if (encoding === "identity") {
-          res.on("data", onOutputChunk);
-          res.on("end", onOutputEnd);
-          res.on("error", (err) => done(err));
-        } else {
-          const decompressor = createBoundedDecompressor(encoding, opts.maxBytes);
-          activeDecompressor = decompressor;
-          let wireTotal = 0;
-          let resEnded = false;
-          decompressor.on("data", onOutputChunk);
-          decompressor.on("end", onOutputEnd);
-          decompressor.on("error", (err: NodeJS.ErrnoException) => {
-            chunks.length = 0;
-            res.destroy();
-            const normalized =
-              err?.code === "ERR_BUFFER_TOO_LARGE"
-                ? new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`)
-                : err;
-            done(normalized);
-          });
-          res.on("data", (wireChunk: Buffer) => {
-            if (settled) return;
-            wireTotal += wireChunk.length;
-            if (wireTotal > opts.maxBytes) {
-              chunks.length = 0;
-              res.destroy();
-              decompressor.destroy();
-              done(new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`));
-              return;
-            }
-            if (!decompressor.write(wireChunk) && typeof res.pause === "function") {
-              res.pause();
-              decompressor.once("drain", () => {
-                if (!settled && typeof res.resume === "function") res.resume();
-              });
-            }
-          });
-          res.on("end", () => {
-            resEnded = true;
-            if (!settled) decompressor.end();
-          });
-          res.on("close", () => {
-            if (!resEnded && !settled) {
-              chunks.length = 0;
-              decompressor.destroy();
-              done(new Error("response stream closed prematurely"));
-            }
-          });
-          res.on("error", (err) => {
-            chunks.length = 0;
-            decompressor.destroy();
-            done(err);
-          });
-        }
+          },
+        });
       },
     );
 
@@ -1215,7 +1128,7 @@ function fetchSinglePinnedHttpsHop(
       err.name = "TimeoutError";
       req.destroy(err);
       activeRes?.destroy(err);
-      activeDecompressor?.destroy(err);
+      cleanupBody?.();
       done(err);
     }, opts.timeoutMs);
 

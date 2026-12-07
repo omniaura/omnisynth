@@ -170,6 +170,13 @@ export function initScript(seed: number): string {
       /* already non-configurable */
     }
   }
+  for (const key of ["Worker", "SharedWorker"]) {
+    try {
+      Object.defineProperty(globalThis, key, { value: undefined, writable: false, configurable: false, enumerable: false });
+    } catch {
+      /* already non-configurable */
+    }
+  }
   const proto = globalThis.AudioWorklet && AudioWorklet.prototype;
   if (!proto || proto.__omnisynthPatched) return;
   const add = proto.addModule;

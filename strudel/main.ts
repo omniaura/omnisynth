@@ -25,7 +25,7 @@ for (const rtcKey of ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCSessio
   try {
     _ObjectDefineProperty(globalThis, rtcKey, { value: undefined, writable: false, configurable: false, enumerable: false });
   } catch {
-    /* already non-configurable */
+    throw new Error(`Unable to disable ${rtcKey}; refusing to run untrusted Strudel code.`);
   }
 }
 
@@ -111,8 +111,8 @@ let activeBudgetError: PatternSafetyError | null = null;
     args[0] = clampDuration(rawDuration);
     args[1] = clampFade(rawFade);
     const convolver = origCreate.apply(this, args);
-    if (rawDuration !== undefined) convolver.duration = rawDuration;
-    if (rawFade !== undefined) convolver.fade = rawFade;
+    if (rawDuration !== undefined) convolver.duration = args[0];
+    if (rawFade !== undefined) convolver.fade = args[1];
     const origGenerate = convolver.generate;
     if (typeof origGenerate === "function") {
       convolver.generate = (...g: unknown[]) => {
@@ -121,8 +121,10 @@ let activeBudgetError: PatternSafetyError | null = null;
         g[0] = clampDuration(gDur);
         g[1] = clampFade(gFade);
         origGenerate.apply(convolver, g);
-        if (gDur !== undefined) convolver.duration = gDur;
-        if (gFade !== undefined) convolver.fade = gFade;
+        if (gDur !== undefined) convolver.duration = g[0];
+        if (gFade !== undefined) convolver.fade = g[1];
+      };
+    }
       };
     }
     return convolver;

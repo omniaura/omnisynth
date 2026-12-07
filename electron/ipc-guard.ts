@@ -842,13 +842,12 @@ export function isAllowedDesktopWindowOpen(
   opts: { bridgeOrigin?: string; appIndexUrl: string; devUrl?: string },
 ): boolean {
   if (!isSafeExternalUrl(url)) return false;
-  if (referrerUrl) {
-    if (opts.bridgeOrigin && (referrerUrl.startsWith(`${opts.bridgeOrigin}/strudel/`) || referrerUrl.startsWith(`${opts.bridgeOrigin}/hydra/`))) {
-      return false;
-    }
-    if (!isTrustedAppUrl(referrerUrl, { appIndexUrl: opts.appIndexUrl, devUrl: opts.devUrl })) {
-      return false;
-    }
+  if (!referrerUrl) return false;
+  if (opts.bridgeOrigin && (referrerUrl.startsWith(`${opts.bridgeOrigin}/strudel/`) || referrerUrl.startsWith(`${opts.bridgeOrigin}/hydra/`))) {
+    return false;
+  }
+  if (!isTrustedAppUrl(referrerUrl, { appIndexUrl: opts.appIndexUrl, devUrl: opts.devUrl })) {
+    return false;
   }
   return true;
 }

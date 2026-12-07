@@ -84,14 +84,23 @@ const audio = {
 const synth = hydra.synth as unknown as HydraSynth;
 // Cap setResolution so untrusted sketches cannot allocate giant WebGL framebuffers.
 const MAX_HYDRA_DIM = 4096;
-if (typeof synth.setResolution === "function") {
-  const origSetResolution = synth.setResolution.bind(synth) as (w: number, h: number) => unknown;
-  synth.setResolution = (w: unknown, h: unknown) => {
-    const nw = typeof w === "number" && _isFinite(w) ? _MathMax(1, _MathMin(MAX_HYDRA_DIM, _MathFloor(w))) : canvas.width;
-    const nh = typeof h === "number" && _isFinite(h) ? _MathMax(1, _MathMin(MAX_HYDRA_DIM, _MathFloor(h))) : canvas.height;
-    return origSetResolution(nw, nh);
+  const capDim = (v: unknown, fallback: number) => {
+    const n = typeof v === "number" && _isFinite(v) ? v : fallback;
+    return _MathMax(1, _MathMin(MAX_HYDRA_DIM, _MathFloor(n)));
   };
-}
+  const capResize = (obj: { resize?: unknown }) => {
+    if (obj && typeof obj.resize === "function") {
+      const orig = (obj.resize as (w: number, h: number) => unknown).bind(obj);
+      obj.resize = (w: unknown, h: unknown) => orig(capDim(w, canvas.width), capDim(h, canvas.height));
+    }
+  };
+  if (typeof synth.setResolution === "function") {
+    const origSetResolution = synth.setResolution.bind(synth) as (w: number, h: number) => unknown;
+    synth.setResolution = (w: unknown, h: unknown) => origSetResolution(capDim(w, canvas.width), capDim(h, canvas.height));
+  }
+  for (const targets of [synth.o, synth.s]) {
+    if (_isArray(targets)) targets.forEach((t) => capResize(t as { resize?: unknown }));
+  }
 // Sketches run inside `with (scope)`: Hydra sources/outputs are bound to the
 // synth, while `time`, `bpm`, `a` and `level` resolve live on every frame so
 // `() => Math.sin(time)` keeps working after evaluation.

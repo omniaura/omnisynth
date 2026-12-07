@@ -41,6 +41,9 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   const ses: Session = session.fromPartition(`omnisynth-cli-render-${process.pid}-${new URL(origin).port}`);
   ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   ses.setPermissionCheckHandler(() => false);
+  ses.setDevicePermissionHandler(() => false);
+  ses.setDisplayMediaRequestHandler((_request, callback) => callback({}));
+  ses.setBluetoothPairingHandler?.((_details, callback) => callback({ confirmed: false }));
   // Defense in depth beside the render page's CSP: block WebSockets and non-http(s) network schemes.
   ses.webRequest.onBeforeRequest({ urls: ["ws://*/*", "wss://*/*", "ftp://*/*", "file://*/*"] }, (details, callback) => {
     stats.failures.push(`${details.url} (blocked: protocol is not allowed in the render host)`);
@@ -68,7 +71,10 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     try {
       const allowInternal = internalOrigins.has(parsed.origin.toLowerCase());
       const entry = await cachedFetch(url, Boolean(opts.offline), stats, { allowInternal });
-      return new Response(new Uint8Array(entry.body), { status: entry.status, headers: { "Content-Type": entry.contentType, "Access-Control-Allow-Origin": origin } });
+      return new Response(new Uint8Array(entry.body), {
+        status: entry.status,
+        headers: { "Content-Type": entry.contentType, "Access-Control-Allow-Origin": origin, "X-Content-Type-Options": "nosniff" },
+      });
     } catch (error) {
       log(`asset unavailable: ${(error as Error).message}`);
       return Response.error();
@@ -87,6 +93,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     });
     windows.add(win);
     win.on("closed", () => windows.delete(win));
+    win.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
     win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     win.webContents.on("will-attach-webview", (event) => event.preventDefault());
     win.webContents.on("will-navigate", (event, navUrl) => {

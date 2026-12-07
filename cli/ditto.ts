@@ -10,7 +10,7 @@ import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdi
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../shared/ditto-cli-login.ts";
-import { readBoundedResponseJson, readBoundedResponseText } from "../shared/http.ts";
+import { readBoundedResponseJson, readBoundedResponseText, validateDittoExternalUrl } from "../shared/http.ts";
 import { redactSecrets } from "../shared/redact.ts";
 
 export const DEFAULT_COMPOSE_MODEL = "anthropic/claude-sonnet-5.5";
@@ -484,7 +484,7 @@ export async function credits(cred: RouterCredential): Promise<Credits | null> {
     const res = await fetch(`${cred.baseUrl}/key`, { headers: { Authorization: `Bearer ${cred.apiKey}`, Accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(8000) });
     if (!res.ok) return null;
     const d = (await readBoundedResponseJson<{ data?: Record<string, unknown> }>(res, 1 * 1024 * 1024)).data ?? {};
-    return { balance: typeof d.balance === "number" ? d.balance : null, currency: String(d.currency ?? "USD"), topUpUrl: typeof d.top_up_url === "string" ? d.top_up_url : undefined };
+    return { balance: typeof d.balance === "number" ? d.balance : null, currency: String(d.currency ?? "USD"), topUpUrl: validateDittoExternalUrl(d.top_up_url, cred.baseUrl) };
   } catch {
     return null;
   }

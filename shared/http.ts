@@ -23,6 +23,46 @@ export function validateServiceBaseUrl(raw: unknown, label = "base URL"): string
   return u.href.replace(/\/+$/, "");
 }
 
+function isDittoHostedDomain(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "heyditto.ai" || h.endsWith(".heyditto.ai");
+}
+
+/** Validate a Ditto device-login verification URL before surfacing it to UI or shell.openExternal. */
+export function validateDeviceVerificationUrl(raw: unknown, apiBase: string): string {
+  if (typeof raw !== "string" || !raw.trim()) throw new Error("device login returned an empty verification URL");
+  const u = URL.parse(raw.trim());
+  if (!u) throw new Error("device login returned an invalid verification URL");
+  if (u.username || u.password) throw new Error("device login verification URL must not contain embedded credentials");
+  const api = URL.parse(apiBase);
+  if (!api) throw new Error("device login API base URL is invalid");
+  const host = u.hostname.toLowerCase();
+  const apiHost = api.hostname.toLowerCase();
+  const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  const apiIsLoopback = apiHost === "localhost" || apiHost === "127.0.0.1" || apiHost === "[::1]";
+  if (api.protocol === "https:") {
+    if (u.protocol !== "https:") throw new Error("device login verification URL must use https://");
+    if (isDittoHostedDomain(apiHost)) {
+      if (isDittoHostedDomain(host) && u.port === "") return u.href;
+      throw new Error("device login verification URL must be hosted on heyditto.ai");
+    }
+    if (u.origin === api.origin) return u.href;
+    throw new Error("device login verification URL must match the configured API origin");
+  }
+  if (api.protocol === "http:" && apiIsLoopback && u.protocol === "http:" && isLoopback) return u.href;
+  throw new Error("device login verification URL must use https://");
+}
+
+/** Validate an optional Ditto external link (e.g. router `top_up_url`) against the same host allowlist; returns undefined if absent or untrusted. */
+export function validateDittoExternalUrl(raw: unknown, apiBase: string): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  try {
+    return validateDeviceVerificationUrl(raw, apiBase);
+  } catch {
+    return undefined;
+  }
+}
+
 /** Read an HTTP response body as UTF-8 text while enforcing a hard byte limit. */
 export async function readBoundedResponseText(res: Response, maxBytes = DEFAULT_MAX_HTTP_RESPONSE_BYTES): Promise<string> {
   const limit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : DEFAULT_MAX_HTTP_RESPONSE_BYTES;

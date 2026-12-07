@@ -12,14 +12,23 @@
 import Hydra from "hydra-synth";
 
 const CHANNEL = "omnisynth-hydra";
-// Capture primordials before untrusted Hydra sketches execute in this frame.
+// Capture primordials and disable WebRTC before untrusted Hydra sketches execute in this frame.
 const _ObjectHasOwn = Object.hasOwn;
+const _ObjectDefineProperty = Object.defineProperty;
 const _isSafeInteger = Number.isSafeInteger;
 const _isFinite = Number.isFinite;
 const _isArray = Array.isArray;
 const _MathMax = Math.max;
 const _MathMin = Math.min;
+const _MathFloor = Math.floor;
 const _Function = Function;
+for (const rtcKey of ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCSessionDescription", "RTCIceCandidate", "RTCIceGatherer"]) {
+  try {
+    _ObjectDefineProperty(globalThis, rtcKey, { value: undefined, writable: false, configurable: false, enumerable: false });
+  } catch {
+    /* already non-configurable */
+  }
+}
 // Only the app may drive this frame: its file:// window in production or the
 // Vite dev server. The asset server's CSP frame-ancestors allows the same set.
 const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420"]);
@@ -73,6 +82,16 @@ const audio = {
 };
 
 const synth = hydra.synth as unknown as HydraSynth;
+// Cap setResolution so untrusted sketches cannot allocate giant WebGL framebuffers.
+const MAX_HYDRA_DIM = 4096;
+if (typeof synth.setResolution === "function") {
+  const origSetResolution = synth.setResolution.bind(synth) as (w: number, h: number) => unknown;
+  synth.setResolution = (w: unknown, h: unknown) => {
+    const nw = typeof w === "number" && _isFinite(w) ? _MathMax(1, _MathMin(MAX_HYDRA_DIM, _MathFloor(w))) : canvas.width;
+    const nh = typeof h === "number" && _isFinite(h) ? _MathMax(1, _MathMin(MAX_HYDRA_DIM, _MathFloor(h))) : canvas.height;
+    return origSetResolution(nw, nh);
+  };
+}
 // Sketches run inside `with (scope)`: Hydra sources/outputs are bound to the
 // synth, while `time`, `bpm`, `a` and `level` resolve live on every frame so
 // `() => Math.sin(time)` keeps working after evaluation.

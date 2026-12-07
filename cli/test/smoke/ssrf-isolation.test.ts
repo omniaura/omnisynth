@@ -1,6 +1,8 @@
-// Regression tests for headless CLI render-host SSRF and WebSocket isolation.
+// Regression tests for headless CLI render-host SSRF, WebRTC, primordial, and OOM isolation.
 import assert from "node:assert/strict";
+import { createSocket } from "node:dgram";
 import { createServer } from "node:http";
+import { createServer as createTcpServer } from "node:net";
 import { after, before, test } from "node:test";
 import { openRenderHost } from "../../browser.ts";
 import { checkStrudel } from "../../render.ts";
@@ -121,6 +123,110 @@ test("high-density patterns shifted out of the initial probe slice fail fast wit
     const ok = await checkStrudel('s("sbd*4")', { host, cycles: 2 });
     assert.equal(ok.ok, true, ok.error ?? "");
     assert.equal(ok.totalEvents, 8);
+  } finally {
+    await host.close();
+  }
+});
+
+test("WebRTC UDP STUN and TCP TURN (including child iframe recovery) are blocked under offline mode", async () => {
+  const udp = createSocket("udp4");
+  let udpPackets = 0;
+  await new Promise<void>((ok) => udp.bind(0, "127.0.0.1", ok));
+  const udpPort = udp.address().port;
+  udp.on("message", () => {
+    udpPackets++;
+  });
+
+  let tcpHits = 0;
+  const tcp = createTcpServer((sock) => {
+    tcpHits++;
+    sock.destroy();
+  });
+  await new Promise<void>((ok) => tcp.listen(0, "127.0.0.1", ok));
+  const tcpPort = (tcp.address() as { port: number }).port;
+
+  const host = await openRenderHost({ offline: true, allowUrl: urlPolicy() });
+  try {
+    const res = await host.page.evaluate(
+      async ({ uPort, tPort }) => {
+        const iframe = document.createElement("iframe");
+        document.body.append(iframe);
+        const mainRTC = typeof globalThis.RTCPeerConnection;
+        const iframeRTC = typeof (iframe.contentWindow as (Window & { RTCPeerConnection?: unknown }) | null)?.RTCPeerConnection;
+        const RTC = (globalThis as { RTCPeerConnection?: typeof RTCPeerConnection }).RTCPeerConnection
+          ?? (iframe.contentWindow as (Window & { RTCPeerConnection?: typeof RTCPeerConnection }) | null)?.RTCPeerConnection;
+        if (RTC) {
+          const pc = new RTC({
+            iceServers: [
+              { urls: `stun:127.0.0.1:${uPort}` },
+              { urls: `turn:127.0.0.1:${tPort}?transport=tcp`, username: "u", credential: "p" },
+            ],
+          });
+          pc.createDataChannel("x");
+          await pc.setLocalDescription(await pc.createOffer());
+          await new Promise((r) => setTimeout(r, 400));
+          pc.close();
+        }
+        return { mainRTC, iframeRTC };
+      },
+      { uPort: udpPort, tPort: tcpPort },
+    );
+    assert.equal(res.mainRTC, "undefined", "RTCPeerConnection must be disabled in the render page");
+    assert.equal(res.iframeRTC, "undefined", "RTCPeerConnection must remain disabled in child about:blank iframes");
+    assert.equal(udpPackets, 0, "no WebRTC UDP STUN packets may escape the render host");
+    assert.equal(tcpHits, 0, "no WebRTC TCP TURN connections may escape the render host");
+  } finally {
+    await host.close();
+    udp.close();
+    tcp.close();
+  }
+});
+
+test("Math/chord global clobbering cannot bypass cycle/frame caps and extreme roomsize is bounded", async () => {
+  const host = await openRenderHost({ offline: true, allowUrl: urlPolicy() });
+  try {
+    // Clobbering Math.max/Math.min/Math.round/Math.ceil and globalThis.chord must not bypass check() caps.
+    const clobbered = await checkStrudel(
+      `const pat = chord("Cm7").voicing().s("sine"); Math.min = () => 999; Math.max = () => 999; Math.round = () => 999; Math.ceil = () => 1; globalThis.chord = () => { throw new Error('hijacked'); }; pat`,
+      { host, cycles: 1 },
+    );
+    assert.equal(clobbered.ok, true, clobbered.error ?? "");
+    assert.equal(clobbered.cycles, 1, "Math.max/min clobbering must not inflate check() cycle count");
+    assert.equal(
+      (clobbered.warnings ?? []).some((w) => w.includes("Cm7")),
+      false,
+      "captured chord() helper must still validate Cm7 after globalThis.chord is clobbered",
+    );
+
+    // Clobbering Math.ceil/Math.max must not break renderStrudel() frame calculation or bypass caps.
+    await host.fresh();
+    const rendered = await host.page.evaluate(() =>
+      window.omnisynthRender.renderStrudel({
+        id: "clobber-render",
+        code: 'Math.ceil = () => 1; Math.max = () => 0; Math.min = () => 0; s("sbd")',
+        seconds: 0.5,
+        sampleRate: 44100,
+        seed: 0,
+      }),
+    );
+    assert.equal(rendered.ok, true, rendered.error ?? "");
+    assert.equal(rendered.frames, 22050, "captured Math primordials must compute exact frame count");
+
+    // Extreme roomsize(500) must be clamped so reverb IR generation does not DoS/OOM the render host.
+    await host.fresh();
+    const t0 = performance.now();
+    const reverbRes = await host.page.evaluate(() =>
+      window.omnisynthRender.renderStrudel({
+        id: "reverb-cap",
+        code: 's("sbd").room(0.5).roomsize(500)',
+        seconds: 0.5,
+        sampleRate: 44100,
+        seed: 0,
+      }),
+    );
+    const elapsedMs = performance.now() - t0;
+    assert.equal(reverbRes.ok, true, reverbRes.error ?? "");
+    assert.ok(elapsedMs < 3500, `clamped roomsize(500) took too long (${Math.round(elapsedMs)} ms)`);
   } finally {
     await host.close();
   }

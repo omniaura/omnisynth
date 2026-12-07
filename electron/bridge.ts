@@ -292,6 +292,9 @@ export class Bridge {
         if (body.mode !== undefined && body.mode !== "new" && body.mode !== "iterate") {
           return json(res, 400, { ok: false, error: 'mode must be "new" or "iterate"' });
         }
+        if (body.source !== undefined && (typeof body.source !== "string" || body.source.length > 512)) {
+          return json(res, 400, { ok: false, error: "source must be a string up to 512 characters" });
+        }
         if (body.attachments !== undefined && !Array.isArray(body.attachments)) {
           return json(res, 400, { ok: false, error: "attachments must be an array" });
         }
@@ -474,6 +477,11 @@ export class Bridge {
           }
           let prepared: ReturnType<Bridge["prepareAttachments"]>;
           try {
+            if (args.attachments !== undefined) {
+              if (!Array.isArray(args.attachments) || args.attachments.length > 64 || !args.attachments.every((p) => typeof p === "string")) {
+                return reply({ content: [{ type: "text", text: "Error: attachments must be an array of at most 64 file paths" }], isError: true });
+              }
+            }
             const raw = Array.isArray(args.attachments) ? (args.attachments as string[]) : [];
             prepared = this.prepareAttachments(raw.map((p) => ({ path: p })));
           } catch (err) {
@@ -513,6 +521,7 @@ export class Bridge {
 function json(res: ServerResponse, status: number, body: unknown): void {
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json");
+  res.setHeader("X-Content-Type-Options", "nosniff");
   res.end(JSON.stringify(body));
 }
 

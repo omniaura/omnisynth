@@ -1,13 +1,133 @@
-import { initStrudel, evaluate, hush, getAudioContext, getAnalyserById } from "@strudel/web";
+import { TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById } from "@strudel/web";
 
-type Pattern = { analyze(id: number): Pattern; queryArc(start: number, end: number): unknown[] };
+type Hap = { value?: Record<string, unknown> | null; hasOnset?: () => boolean };
+type Pattern = { analyze(id: number): Pattern; queryArc(start: number, end: number): Hap[] };
 const MAX_STRUDEL_CYCLE_EVENTS = 4096;
+const MAX_STRUDEL_CPS = 32;
+const MAX_STRUDEL_SPAN_CYCLES = 16_384;
+const MAX_REVERB_SECONDS = 20;
+const MAX_REVERB_FADE_SECONDS = 10;
 const BAND_RANGES: ReadonlyArray<readonly [number, number]> = [[1, 6], [6, 24], [24, 80], [80, 200]];
-// Capture primordials before untrusted Strudel code runs in this frame.
+// Capture primordials and disable WebRTC before untrusted Strudel code runs in this frame.
+const _Number = Number;
+const _isFinite = Number.isFinite;
 const _isSafeInteger = Number.isSafeInteger;
 const _isArray = Array.isArray;
+const _MathMax = Math.max;
+const _MathMin = Math.min;
+const _MathCeil = Math.ceil;
 const _MathSqrt = Math.sqrt;
+const _ObjectDefineProperty = Object.defineProperty;
+const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _clearInterval = clearInterval;
+
+for (const rtcKey of ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCSessionDescription", "RTCIceCandidate", "RTCIceGatherer"]) {
+  try {
+    _ObjectDefineProperty(globalThis, rtcKey, { value: undefined, writable: false, configurable: false, enumerable: false });
+  } catch {
+    /* already non-configurable */
+  }
+}
+
+class PatternSafetyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PatternSafetyError";
+  }
+}
+
+// Guard Strudel's TimeSpan.prototype.spanCycles and intersection BEFORE allocation
+// so shifted high-density patterns (e.g. `s("bd*2**30").late(0.5)`) or runaway
+// scheduler queries abort in O(1) instead of OOM-crashing the iframe.
+let activeSpanBudget: number | null = null;
+let activeOpBudget: number | null = null;
+let activeBudgetError: PatternSafetyError | null = null;
+(() => {
+  const tsProto = TimeSpan?.prototype;
+  if (!tsProto) return;
+  const desc = _ObjectGetOwnPropertyDescriptor(tsProto, "spanCycles");
+  if (desc?.get) {
+    const origGet = desc.get;
+    _ObjectDefineProperty(tsProto, "spanCycles", {
+      configurable: false,
+      enumerable: desc.enumerable ?? false,
+      get(this: { begin?: { valueOf(): number }; end?: { valueOf(): number } }) {
+        const beginVal = this.begin ? _Number(this.begin.valueOf()) : 0;
+        const endVal = this.end ? _Number(this.end.valueOf()) : 0;
+        const diff = endVal - beginVal;
+        const est = !_isFinite(diff) ? Infinity : diff <= 0 ? 1 : _MathCeil(diff) + 1;
+        if (!_isFinite(est) || est > MAX_STRUDEL_SPAN_CYCLES || (activeSpanBudget !== null && est > activeSpanBudget)) {
+          const err = new PatternSafetyError(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
+          if (activeSpanBudget !== null) activeBudgetError = err;
+          throw err;
+        }
+        if (activeSpanBudget !== null) activeSpanBudget -= est;
+        return origGet.call(this);
+      },
+    });
+  }
+  const origIntersection = tsProto.intersection as ((other: unknown) => unknown) | undefined;
+  if (typeof origIntersection === "function") {
+    _ObjectDefineProperty(tsProto, "intersection", {
+      configurable: false,
+      writable: false,
+      enumerable: false,
+      value(this: unknown, other: unknown) {
+        if (activeOpBudget !== null) {
+          activeOpBudget--;
+          if (activeOpBudget < 0) {
+            const err = new PatternSafetyError(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
+            activeBudgetError = err;
+            throw err;
+          }
+        }
+        return origIntersection.call(this, other);
+      },
+    });
+  }
+})();
+
+// Clamp Superdough reverb IR duration/fade so `roomsize(1e6)` cannot OOM the iframe.
+(() => {
+  type ReverbNode = ConvolverNode & { duration?: unknown; fade?: unknown; generate?: (...g: unknown[]) => void };
+  type ReverbContext = BaseAudioContext & { createReverb?: (...args: unknown[]) => ReverbNode };
+  if (typeof BaseAudioContext === "undefined") return;
+  const proto = BaseAudioContext.prototype as ReverbContext;
+  const origCreate = proto.createReverb;
+  if (typeof origCreate !== "function") return;
+  const clampDuration = (d: unknown): unknown => {
+    if (d === undefined) return undefined;
+    const n = _Number(d);
+    return _isFinite(n) ? _MathMax(0.01, _MathMin(MAX_REVERB_SECONDS, n)) : 2;
+  };
+  const clampFade = (f: unknown): unknown => {
+    if (f === undefined) return undefined;
+    const n = _Number(f);
+    return _isFinite(n) ? _MathMax(0, _MathMin(MAX_REVERB_FADE_SECONDS, n)) : 0.1;
+  };
+  proto.createReverb = function (this: BaseAudioContext, ...args: unknown[]) {
+    const rawDuration = args[0];
+    const rawFade = args[1];
+    args[0] = clampDuration(rawDuration);
+    args[1] = clampFade(rawFade);
+    const convolver = origCreate.apply(this, args);
+    if (rawDuration !== undefined) convolver.duration = rawDuration;
+    if (rawFade !== undefined) convolver.fade = rawFade;
+    const origGenerate = convolver.generate;
+    if (typeof origGenerate === "function") {
+      convolver.generate = (...g: unknown[]) => {
+        const gDur = g[0];
+        const gFade = g[1];
+        g[0] = clampDuration(gDur);
+        g[1] = clampFade(gFade);
+        origGenerate.apply(convolver, g);
+        if (gDur !== undefined) convolver.duration = gDur;
+        if (gFade !== undefined) convolver.fade = gFade;
+      };
+    }
+    return convolver;
+  };
+})();
 
 const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420"]);
 function initialReplyOrigin(): string {
@@ -27,6 +147,8 @@ let events = 0;
 let ready = false;
 let commands: Promise<void> = Promise.resolve();
 let replyOrigin = initialReplyOrigin();
+let lastRejectedCps: number | null = null;
+let replHandle: Awaited<ReturnType<typeof initStrudel>> | null = null;
 const message = (value: Record<string, unknown>) => parent.postMessage({ channel: "omnisynth-strudel", operation: generation, ...value }, replyOrigin);
 const state = () => ({ playing, error, events, audioContext: getAudioContext().state });
 const initialization = initStrudel({
@@ -35,12 +157,79 @@ const initialization = initStrudel({
   onToggle: (value: boolean) => { playing = value; },
   onUpdateState: (value: { error?: Error }) => { error = value.error?.message ?? null; },
   onEvalError: (value: Error) => { error = value.message; },
-}).then(() => { ready = true; message({ type: "ready" }); });
+}).then((repl) => {
+  replHandle = repl;
+  // Guard scheduler.cps against runaway tempo from both setcps() and per-hap .cps() values.
+  if (repl?.scheduler) {
+    let safeCps = _isFinite(repl.scheduler.cps) && repl.scheduler.cps > 0 && repl.scheduler.cps <= MAX_STRUDEL_CPS ? repl.scheduler.cps : 0.5;
+    _ObjectDefineProperty(repl.scheduler, "cps", {
+      configurable: false,
+      enumerable: true,
+      get: () => safeCps,
+      set: (value: unknown) => {
+        const n = _Number(value);
+        if (!_isFinite(n) || n <= 0 || n > MAX_STRUDEL_CPS) {
+          lastRejectedCps = n;
+          return;
+        }
+        safeCps = n;
+      },
+    });
+  }
+  ready = true;
+  message({ type: "ready" });
+});
 void initialization.catch((value) => {
   error = value instanceof Error ? value.message : String(value);
   // Tell the parent now instead of letting it wait out its 15 s timeout.
   message({ type: "init-error", error });
 });
+
+function queryBounded(pattern: Pattern): Hap[] {
+  const prevSpan = activeSpanBudget;
+  const prevOp = activeOpBudget;
+  const prevErr = activeBudgetError;
+  activeSpanBudget = MAX_STRUDEL_CYCLE_EVENTS * 16;
+  activeOpBudget = MAX_STRUDEL_CYCLE_EVENTS * 32;
+  activeBudgetError = null;
+  try {
+    // Probe a 1/32-cycle slice first so runaway fast()/setcps() patterns are stopped before querying a full cycle.
+    const probe = pattern.queryArc(0, 1 / 32);
+    if (activeBudgetError) throw activeBudgetError;
+    if (!_isArray(probe) || probe.length > MAX_STRUDEL_CYCLE_EVENTS) {
+      throw new PatternSafetyError(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
+    }
+    let probeOnsets = 0;
+    for (let i = 0; i < probe.length; i++) {
+      const hap = probe[i];
+      if (!hap || typeof hap.hasOnset !== "function" || hap.hasOnset()) {
+        probeOnsets++;
+        if (probeOnsets > MAX_STRUDEL_CYCLE_EVENTS / 32) {
+          throw new PatternSafetyError(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
+        }
+      }
+    }
+    const haps = pattern.queryArc(0, 1);
+    if (activeBudgetError) throw activeBudgetError;
+    if (!_isArray(haps) || haps.length > MAX_STRUDEL_CYCLE_EVENTS) {
+      throw new PatternSafetyError(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
+    }
+    for (let i = 0; i < haps.length; i++) {
+      const val = haps[i]?.value;
+      if (val && typeof val === "object" && val.cps !== undefined) {
+        const c = _Number(val.cps);
+        if (!_isFinite(c) || c <= 0 || c > MAX_STRUDEL_CPS) {
+          throw new PatternSafetyError(`Pattern tempo exceeds safety limit (maximum ${MAX_STRUDEL_CPS} cps).`);
+        }
+      }
+    }
+    return haps;
+  } finally {
+    activeSpanBudget = prevSpan;
+    activeOpBudget = prevOp;
+    activeBudgetError = prevErr;
+  }
+}
 
 let disposal: Promise<void> | undefined;
 function dispose(): Promise<void> {
@@ -85,24 +274,36 @@ window.addEventListener("message", (event) => {
       if (typeof code !== "string" || !code.trim() || code.length > 32000) throw new Error("Use 1–32,000 characters of Strudel code.");
       if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
       error = null;
+      // Stop any running scheduler and reset tempo before untrusted code evaluates so
+      // runaway patterns or tempo changes never execute before safety bounds are verified.
+      hush();
+      playing = false;
+      lastRejectedCps = null;
+      replHandle?.scheduler.setCps(0.5);
       await getAudioContext().resume();
       if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
-      const pattern = await evaluate(code, true) as Pattern | undefined;
+      const pattern = await evaluate(code, false) as Pattern | undefined;
       if (ticket !== generation) { hush(); playing = false; message({ type: "reply", id, ok: false, error: "Superseded by a newer transport command." }); return; }
+      if (lastRejectedCps !== null) {
+        const badCps = lastRejectedCps;
+        lastRejectedCps = null;
+        replHandle?.scheduler.setCps(0.5);
+        hush();
+        playing = false;
+        throw new Error(`Pattern tempo exceeds safety limit (cps=${badCps}; maximum ${MAX_STRUDEL_CPS} cps).`);
+      }
       if (error || !pattern || typeof pattern.queryArc !== "function") { hush(); playing = false; throw new Error(error || "Code did not produce a Strudel pattern."); }
-      // Probe a 1/32-cycle slice first so runaway fast()/setcps() patterns are stopped before querying a full cycle.
-      const probe = pattern.queryArc(0, 1 / 32);
-      if (!_isArray(probe) || probe.length > MAX_STRUDEL_CYCLE_EVENTS / 32) {
+      let haps: Hap[];
+      try {
+        haps = queryBounded(pattern);
+      } catch (err) {
         hush();
         playing = false;
-        throw new Error(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
+        throw err;
       }
-      const haps = pattern.queryArc(0, 1);
-      if (!_isArray(haps) || haps.length > MAX_STRUDEL_CYCLE_EVENTS) {
-        hush();
-        playing = false;
-        throw new Error(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
-      }
+      if (ticket !== generation) { hush(); playing = false; message({ type: "reply", id, ok: false, error: "Superseded by a newer transport command." }); return; }
+      if (replHandle) await replHandle.start();
+      if (ticket !== generation) { hush(); playing = false; message({ type: "reply", id, ok: false, error: "Superseded by a newer transport command." }); return; }
       events = haps.length;
     } else throw new Error("Unknown Strudel action.");
     message({ type: "reply", id, ok: true, state: state() });

@@ -15,12 +15,15 @@ import { Bridge } from "./bridge";
 import {
   FileTooLargeError,
   isAllowedDesktopFrameNavigation,
+  isAllowedDesktopWindowOpen,
   isAllowedSecretProvider,
   isBlockedDesktopSessionRequest,
   isSafeExternalUrl,
   isTrustedAppUrl,
   isValidProviderId,
+  MAX_IPC_IDENTIFIER_CHARS,
   MAX_PENDING_GENERATE,
+  MAX_SECRET_VALUE_CHARS,
   parseGenerateDeepLink,
   parseQaPort,
   readRegularFileBounded,
@@ -82,7 +85,9 @@ const bridge = new Bridge({
     paths
       .map((p) => {
         try {
-          return readAttachment(p);
+          // Bridge grants always hold canonical realPath values re-verified right before read;
+          // refuse symlinks here to close any TOCTOU swap window between consent and openSync.
+          return readAttachment(p, { noFollow: true });
         } catch {
           return null;
         }
@@ -182,8 +187,19 @@ function createWindow(): void {
       details.preventDefault();
     }
   });
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    if (isSafeExternalUrl(url)) void shell.openExternal(url);
+  win.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
+  win.webContents.setWindowOpenHandler(({ url, referrer }) => {
+    const bridgePort = bridge.current?.port;
+    const bridgeOrigin = bridgePort ? `http://127.0.0.1:${bridgePort}` : undefined;
+    if (
+      isAllowedDesktopWindowOpen(url, referrer?.url, {
+        bridgeOrigin,
+        appIndexUrl: APP_URL_OPTS.appIndexUrl,
+        devUrl: APP_URL_OPTS.devUrl,
+      })
+    ) {
+      void shell.openExternal(url);
+    }
     return { action: "deny" };
   });
 
@@ -251,13 +267,13 @@ function readAttachmentsReportingSkips(paths: string[]): Array<Attachment | null
   return out;
 }
 
-function readAttachment(path: string): Attachment | null {
+function readAttachment(path: string, opts: { noFollow?: boolean } = {}): Attachment | null {
   const ext = extname(path).toLowerCase();
   const kind: Attachment["kind"] | null = IMAGE_EXT.has(ext) ? "image" : AUDIO_EXT.has(ext) ? "audio" : TEXT_EXT.has(ext) ? "text" : null;
   if (!kind) return null;
   let buf: Buffer;
   try {
-    buf = readRegularFileBounded(path, MAX_ATTACHMENT_BYTES);
+    buf = readRegularFileBounded(path, MAX_ATTACHMENT_BYTES, opts);
   } catch (err) {
     if (err instanceof FileTooLargeError) {
       throw new Error(`${basename(path)} is ${Math.round(err.actualBytes / 1024 / 1024)} MB; attachments are limited to ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB`);
@@ -293,7 +309,7 @@ function registerIpc(): void {
   ipcMain.handle(IPC.providersSetKey, (e, provider: ProviderId, key: string) => {
     assertMainFrame(e);
     if (!isAllowedSecretProvider(provider)) throw new Error(`provider "${String(provider)}" cannot store a key via IPC`);
-    if (typeof key !== "string") throw new Error("API key must be a string");
+    if (typeof key !== "string" || key.length > MAX_SECRET_VALUE_CHARS) throw new Error(`API key must be a string up to ${MAX_SECRET_VALUE_CHARS} characters`);
     setSecret(provider === "custom" ? "custom.key" : provider, key.trim());
   });
   ipcMain.handle(IPC.providersClearKey, (e, provider: ProviderId) => {
@@ -304,7 +320,7 @@ function registerIpc(): void {
   ipcMain.handle(IPC.providersSetCustom, (e, baseUrl: string, model: string) => {
     assertMainFrame(e);
     const validatedUrl = validateCustomBaseUrl(baseUrl);
-    if (typeof model !== "string") throw new Error("custom model must be a string");
+    if (typeof model !== "string" || model.length > MAX_IPC_IDENTIFIER_CHARS) throw new Error(`custom model must be a string up to ${MAX_IPC_IDENTIFIER_CHARS} characters`);
     setSecret("custom.baseUrl", validatedUrl);
     setSecret("custom.model", model.trim());
   });
@@ -318,7 +334,7 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.inferenceCancel, (e, id: string) => {
     assertMainFrame(e);
-    if (typeof id !== "string") return;
+    if (typeof id !== "string" || id.length > MAX_IPC_IDENTIFIER_CHARS) return;
     cancelChat(id);
   });
   ipcMain.handle(IPC.inferenceModels, (e, provider: ProviderId) => {
@@ -383,12 +399,16 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.dittoCreateEndpoint, (e, model?: string) => {
     assertMainFrame(e);
-    if (model !== undefined && typeof model !== "string") throw new Error("model must be a string");
+    if (model !== undefined && (typeof model !== "string" || model.length > MAX_IPC_IDENTIFIER_CHARS)) {
+      throw new Error(`model must be a string up to ${MAX_IPC_IDENTIFIER_CHARS} characters`);
+    }
     return createEndpoint(model);
   });
   ipcMain.handle(IPC.dittoUseEndpoint, (e, id: string) => {
     assertMainFrame(e);
-    if (typeof id !== "string" || !id.trim()) throw new Error("endpoint id is required");
+    if (typeof id !== "string" || !id.trim() || id.length > MAX_IPC_IDENTIFIER_CHARS) {
+      throw new Error(`endpoint id must be a non-empty string up to ${MAX_IPC_IDENTIFIER_CHARS} characters`);
+    }
     return useEndpoint(id);
   });
 
@@ -542,9 +562,12 @@ if (!cliMode) registerIpc();
 
 app.whenReady().then(async () => {
   if (cliMode) return;
-  // Deny browser permission prompts (microphone, USB, HID, clipboard, notifications, etc.) by default.
+  // Deny browser permission, hardware device, display-capture, and Bluetooth prompts by default.
   session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   session.defaultSession.setPermissionCheckHandler(() => false);
+  session.defaultSession.setDevicePermissionHandler(() => false);
+  session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => callback({}));
+  session.defaultSession.setBluetoothPairingHandler?.((_details, callback) => callback({ confirmed: false }));
   // Prevent untrusted code in the /strudel/ or /hydra/ iframes (and any spawned workers)
   // from reaching internal/loopback hosts, non-GET methods, WebSockets, or the bridge API.
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {

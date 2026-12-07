@@ -7,29 +7,85 @@ import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readS
 import { isIP } from "node:net";
 import { basename, isAbsolute, resolve, sep } from "node:path";
 import type { ChatRequest, ProviderId } from "../shared/ipc";
-import { validateServiceBaseUrl } from "../shared/http.ts";
+import { validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
+
+export { validateDeviceVerificationUrl, validateDittoExternalUrl };
 
 export const MAX_CHAT_MESSAGES = 512;
 export const MAX_CHAT_TOOLS = 256;
+export const MAX_SECRET_VALUE_CHARS = 8192;
+export const MAX_IPC_IDENTIFIER_CHARS = 256;
 // 80 MiB accommodates a 50 MiB base64 audio/image attachment (~67 MiB) plus messages and tool schemas.
 export const MAX_CHAT_REQUEST_BYTES = 80 * 1024 * 1024;
 
+/**
+ * Charge the exact JSON-escaped UTF-8 byte length of a JS string (including enclosing quotes)
+ * against `budget`, stopping early as soon as `budget.remaining < 0` so control-character or
+ * multibyte payloads cannot amplify pre-stringify allocations.
+ */
+function consumeJsonStringBytes(str: string, budget: { remaining: number }): boolean {
+  budget.remaining -= 2; // opening and closing quotes
+  if (budget.remaining < 0) return true;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    let cost: number;
+    if (code === 0x22 || code === 0x5c || code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) {
+      cost = 2; // \", \\, \b, \t, \n, \f, \r
+    } else if (code < 0x20) {
+      cost = 6; // \u00xx
+    } else if (code < 0x80) {
+      cost = 1;
+    } else if (code < 0x800) {
+      cost = 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          cost = 4; // valid UTF-16 surrogate pair -> 4-byte UTF-8 sequence
+          i++;
+        } else {
+          cost = 6; // lone high surrogate -> \udxxx
+        }
+      } else {
+        cost = 6; // trailing lone high surrogate -> \udxxx
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      cost = 6; // lone low surrogate -> \udxxx
+    } else {
+      cost = 3; // 3-byte UTF-8 BMP character
+    }
+    budget.remaining -= cost;
+    if (budget.remaining < 0) return true;
+  }
+  return false;
+}
+
 function estimateJsonSizeExceeded(value: unknown, budget: { remaining: number }, depth = 0): boolean {
   if (depth > 32) return true;
-  if (value === null || value === undefined) return false;
-  const t = typeof value;
-  if (t === "string") {
-    budget.remaining -= (value as string).length + 2;
+  if (value === null || value === undefined) {
+    budget.remaining -= 4;
     return budget.remaining < 0;
   }
-  if (t === "number" || t === "boolean") {
-    budget.remaining -= 8;
+  const t = typeof value;
+  if (t === "string") {
+    return consumeJsonStringBytes(value as string, budget);
+  }
+  if (t === "number") {
+    budget.remaining -= String(value).length;
+    return budget.remaining < 0;
+  }
+  if (t === "boolean") {
+    budget.remaining -= value ? 4 : 5;
     return budget.remaining < 0;
   }
   if (Array.isArray(value)) {
     budget.remaining -= 2;
     if (budget.remaining < 0) return true;
     for (let i = 0; i < value.length; i++) {
+      if (i > 0) {
+        budget.remaining -= 1; // comma
+        if (budget.remaining < 0) return true;
+      }
       if (estimateJsonSizeExceeded(value[i], budget, depth + 1)) return true;
     }
     return false;
@@ -37,8 +93,16 @@ function estimateJsonSizeExceeded(value: unknown, budget: { remaining: number },
   if (t === "object") {
     budget.remaining -= 2;
     if (budget.remaining < 0) return true;
+    let first = true;
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      budget.remaining -= k.length + 4;
+      if (v === undefined) continue;
+      if (!first) {
+        budget.remaining -= 1; // comma
+        if (budget.remaining < 0) return true;
+      }
+      first = false;
+      if (consumeJsonStringBytes(k, budget)) return true;
+      budget.remaining -= 1; // colon
       if (budget.remaining < 0) return true;
       if (estimateJsonSizeExceeded(v, budget, depth + 1)) return true;
     }
@@ -214,46 +278,6 @@ export function selectPrivateOmnisynthEndpoint<T extends DittoEndpointCandidate>
     const recordOk = e.recordEnabled === false || (e.recordEnabled === undefined && ours);
     return modeOk && recordOk;
   });
-}
-
-function isDittoVerificationHost(hostname: string): boolean {
-  const h = hostname.toLowerCase();
-  return h === "heyditto.ai" || h.endsWith(".heyditto.ai");
-}
-
-/** Validate a Ditto device-login verification URL before surfacing it to UI or shell.openExternal. */
-export function validateDeviceVerificationUrl(raw: unknown, apiBase: string): string {
-  if (typeof raw !== "string" || !raw.trim()) throw new Error("device login returned an empty verification URL");
-  const u = URL.parse(raw.trim());
-  if (!u) throw new Error("device login returned an invalid verification URL");
-  if (u.username || u.password) throw new Error("device login verification URL must not contain embedded credentials");
-  const api = URL.parse(apiBase);
-  if (!api) throw new Error("device login API base URL is invalid");
-  const host = u.hostname.toLowerCase();
-  const apiHost = api.hostname.toLowerCase();
-  const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
-  const apiIsLoopback = apiHost === "localhost" || apiHost === "127.0.0.1" || apiHost === "[::1]";
-  if (api.protocol === "https:") {
-    if (u.protocol !== "https:") throw new Error("device login verification URL must use https://");
-    if (isDittoVerificationHost(apiHost)) {
-      if (isDittoVerificationHost(host) && u.port === "") return u.href;
-      throw new Error("device login verification URL must be hosted on heyditto.ai");
-    }
-    if (u.origin === api.origin) return u.href;
-    throw new Error("device login verification URL must match the configured API origin");
-  }
-  if (api.protocol === "http:" && apiIsLoopback && u.protocol === "http:" && isLoopback) return u.href;
-  throw new Error("device login verification URL must use https://");
-}
-
-/** Validate an optional Ditto external link (e.g. router `top_up_url`) against the same host allowlist; returns undefined if absent or untrusted. */
-export function validateDittoExternalUrl(raw: unknown, apiBase: string): string | undefined {
-  if (typeof raw !== "string" || !raw.trim()) return undefined;
-  try {
-    return validateDeviceVerificationUrl(raw, apiBase);
-  } catch {
-    return undefined;
-  }
 }
 
 /** Clamp device-login polling timeout (30..1800 s) and interval (2..30 s) from API responses. */
@@ -804,4 +828,27 @@ export function isAllowedDesktopFrameNavigation(ctx: DesktopFrameNavigationConte
   const parentIsMain = isFromMain || Boolean(ctx.parentFrameUrl && isTrustedAppUrl(ctx.parentFrameUrl, appOpts));
   if (!parentIsMain || !ctx.bridgeOrigin || u.origin !== ctx.bridgeOrigin) return false;
   return u.pathname.startsWith("/strudel/") || u.pathname.startsWith("/hydra/");
+}
+
+/**
+ * Policy for Electron's `setWindowOpenHandler` on the desktop window:
+ * only allow opening credential-free http(s) URLs externally when the popup
+ * did not originate from an untrusted subframe (/strudel/ or /hydra/) or other
+ * non-app referrer.
+ */
+export function isAllowedDesktopWindowOpen(
+  url: unknown,
+  referrerUrl: string | undefined,
+  opts: { bridgeOrigin?: string; appIndexUrl: string; devUrl?: string },
+): boolean {
+  if (!isSafeExternalUrl(url)) return false;
+  if (referrerUrl) {
+    if (opts.bridgeOrigin && (referrerUrl.startsWith(`${opts.bridgeOrigin}/strudel/`) || referrerUrl.startsWith(`${opts.bridgeOrigin}/hydra/`))) {
+      return false;
+    }
+    if (!isTrustedAppUrl(referrerUrl, { appIndexUrl: opts.appIndexUrl, devUrl: opts.devUrl })) {
+      return false;
+    }
+  }
+  return true;
 }

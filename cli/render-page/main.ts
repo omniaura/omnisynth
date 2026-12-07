@@ -59,16 +59,23 @@ const _arraySort = Array.prototype.sort;
 const _ObjectHasOwn = Object.hasOwn;
 const _ObjectFreeze = Object.freeze;
 const _ObjectDefineProperty = Object.defineProperty;
+const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _ObjectKeys = Object.keys;
+const _ObjectEntries = Object.entries;
+const _ObjectValues = Object.values;
 const _WeakRef = globalThis.WeakRef;
+const _OfflineAudioContext = globalThis.OfflineAudioContext;
 const _MathImul = Math.imul;
 const _MathMax = Math.max;
 const _MathMin = Math.min;
 const _MathCeil = Math.ceil;
 const _MathFloor = Math.floor;
+const _MathRound = Math.round;
 const _MathTrunc = Math.trunc;
 const _btoa = globalThis.btoa.bind(globalThis);
 const _fromCharCode = String.fromCharCode;
 const _reseed = window.__omnisynthReseed;
+let _chordFn: ((s: string) => { voicing(): StrudelPattern }) | undefined;
 
 const MAX_PAGE_RENDER_SECONDS = 3600;
 const MAX_PAGE_TAIL_SECONDS = 120;
@@ -169,8 +176,8 @@ function init(): Promise<void> {
       },
       setMeter: (beats: unknown, unit?: unknown) => {
         const m = typeof beats === "string" ? /^\s*(\d+)\s*\/\s*(\d+)\s*$/.exec(beats) : null;
-        const b = m ? _Number(m[1]) : Math.floor(unpure(beats));
-        const u = m ? _Number(m[2]) : Math.floor(unpure(unit ?? 4));
+        const b = m ? _Number(m[1]) : _MathFloor(unpure(beats));
+        const u = m ? _Number(m[2]) : _MathFloor(unpure(unit ?? 4));
         if (_isInteger(b) && b >= 1 && b <= 32 && METER_UNITS.has(u)) userMeter = [b, u];
         return core.silence;
       },
@@ -189,7 +196,7 @@ function init(): Promise<void> {
         if (recording && recordedLayers.length < MAX_PAGE_RECORDED_LAYERS) {
           const group = ++recordedGroups;
           sections.forEach((section, i) => {
-            if (recordedLayers.length < MAX_PAGE_RECORDED_LAYERS && Array.isArray(section) && core.isPattern(section[1])) {
+            if (recordedLayers.length < MAX_PAGE_RECORDED_LAYERS && _ArrayIsArray(section) && core.isPattern(section[1])) {
               recordedLayers.push({ group, index: i + 1, of: sections.length, kind: "arrange section", pattern: section[1] });
             }
           });
@@ -212,6 +219,7 @@ function init(): Promise<void> {
     };
     Object.assign(extras, { setCps: extras.setcps, setCpm: extras.setcpm });
     await core.evalScope(core, mini, tonal, webaudio, soundfonts, extras);
+    _chordFn = (globalThis as unknown as { chord?: (s: string) => { voicing(): StrudelPattern } }).chord;
     installTimeSpanBudgetGuard();
     const proto = core.Pattern.prototype as Record<string, unknown>;
     proto.p = function (this: StrudelPattern, id: string | number) {
@@ -337,7 +345,7 @@ function installTimeSpanBudgetGuard(): void {
   spanGuardInstalled = true;
   const tsProto = core.TimeSpan?.prototype as Record<string, unknown> | undefined;
   if (!tsProto) return;
-  const desc = Object.getOwnPropertyDescriptor(tsProto, "spanCycles");
+  const desc = _ObjectGetOwnPropertyDescriptor(tsProto, "spanCycles");
   if (desc?.get) {
     const origGet = desc.get;
     _ObjectDefineProperty(tsProto, "spanCycles", {
@@ -457,7 +465,7 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
   _reseed?.(opts.seed ?? 0);
   const { pattern, error, cps: tempo } = await evaluateCode(opts.code, opts.cps);
   if (!pattern) return { ok: false, error, cps: tempo, logs: [...logs] };
-  const cycles = Math.max(1, Math.min(256, Math.round(opts.cycles ?? 8)));
+  const cycles = _MathMax(1, _MathMin(256, _MathRound(opts.cycles ?? 8)));
   const known = webaudio.soundMap.get() as Record<string, { data?: { type?: string; fonts?: string[] } }>;
   const eventsPerCycle: number[] = [];
   const sounds = new Map<string, { events: number; type: string }>();
@@ -544,12 +552,11 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
   }
   // Chord symbols the voicing dictionary does not know voice to nothing.
   const unknownChords: string[] = [];
-  const chordsToCheck = Array.isArray(opts.chords) ? opts.chords.slice(0, MAX_PAGE_CHECK_CHORDS) : [];
+  const chordsToCheck = _ArrayIsArray(opts.chords) ? opts.chords.slice(0, MAX_PAGE_CHECK_CHORDS) : [];
   for (const symbol of chordsToCheck) {
     if (typeof symbol !== "string") continue;
     try {
-      const chordFn = (globalThis as unknown as { chord(s: string): { voicing(): StrudelPattern } }).chord;
-      if (!chordFn(symbol).voicing().queryArc(0, 1).length) unknownChords.push(symbol);
+      if (!_chordFn || !_chordFn(symbol).voicing().queryArc(0, 1).length) unknownChords.push(symbol);
     } catch {
       unknownChords.push(symbol);
     }
@@ -557,7 +564,7 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
   if (unknownChords.length) warnings.push(`chord symbols the voicing dictionary does not know (they voice to nothing): ${unknownChords.join(", ")}. Use iReal spellings such as C^7, Cm9, C7sus, C9sus, C13sus, C7#9, C7b13, C^7#11, C7alt, Cm7b5, Co7`);
   // Soundfont zones that do not decode are played from another font variant by render; say so here.
   if (fontChecks.size && !truncatedByEventCap) {
-    const ac = new OfflineAudioContext(1, 128, 44100);
+    const ac = new _OfflineAudioContext(1, 128, 44100);
     for (const { name, note, n } of fontChecks.values()) {
       const fonts = lookupKnown(known, name)?.data?.fonts ?? [];
       const font = fonts[positiveIndex(n, fonts.length)];
@@ -579,7 +586,7 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
     error: errors[0] ?? null,
     errors,
     cps: tempo,
-    bpm4: Math.round(tempo * 240 * 1000) / 1000,
+    bpm4: _MathRound(tempo * 240 * 1000) / 1000,
     secondsPerCycle: 1 / tempo,
     cycles,
     eventsPerCycle,
@@ -693,14 +700,28 @@ let deferEnded = false;
  * their IR so a render starts only once every IR is in place (otherwise the
  * reverb switches on at an arbitrary frame).
  */
+const MAX_REVERB_SECONDS = 20;
+const MAX_REVERB_FADE_SECONDS = 10;
+const clampReverbDuration = (d: unknown): unknown => {
+  if (d === undefined) return undefined;
+  const n = _Number(d);
+  return _isFinite(n) ? _MathMax(0.01, _MathMin(MAX_REVERB_SECONDS, n)) : 2;
+};
+const clampReverbFade = (f: unknown): unknown => {
+  if (f === undefined) return undefined;
+  const n = _Number(f);
+  return _isFinite(n) ? _MathMax(0, _MathMin(MAX_REVERB_FADE_SECONDS, n)) : 0.1;
+};
+
 const awaitingIR = new Set<ConvolverNode>();
 (() => {
-  type ReverbContext = BaseAudioContext & { createReverb?: (...args: unknown[]) => ConvolverNode & { generate(...g: unknown[]): void } };
+  type ReverbNode = ConvolverNode & { duration?: unknown; fade?: unknown; generate(...g: unknown[]): void };
+  type ReverbContext = BaseAudioContext & { createReverb?: (...args: unknown[]) => ReverbNode };
   const proto = BaseAudioContext.prototype as ReverbContext;
   const create = proto.createReverb;
-  const desc = Object.getOwnPropertyDescriptor(ConvolverNode.prototype, "buffer");
+  const desc = _ObjectGetOwnPropertyDescriptor(ConvolverNode.prototype, "buffer");
   if (!create || !desc?.set || !desc.get) return;
-  Object.defineProperty(ConvolverNode.prototype, "buffer", {
+  _ObjectDefineProperty(ConvolverNode.prototype, "buffer", {
     configurable: true,
     get(this: ConvolverNode) {
       return desc.get!.call(this);
@@ -711,12 +732,24 @@ const awaitingIR = new Set<ConvolverNode>();
     },
   });
   proto.createReverb = function (this: BaseAudioContext, ...args: unknown[]) {
+    const rawDuration = args[0];
+    const rawFade = args[1];
+    args[0] = clampReverbDuration(rawDuration);
+    args[1] = clampReverbFade(rawFade);
     const convolver = create.apply(this, args);
+    if (rawDuration !== undefined) convolver.duration = rawDuration;
+    if (rawFade !== undefined) convolver.fade = rawFade;
     if (!args[4] && !convolver.buffer) awaitingIR.add(convolver);
     const generate = convolver.generate;
     convolver.generate = (...g: unknown[]) => {
+      const gDur = g[0];
+      const gFade = g[1];
+      g[0] = clampReverbDuration(gDur);
+      g[1] = clampReverbFade(gFade);
       if (!g[4]) awaitingIR.add(convolver);
-      generate(...g);
+      generate.apply(convolver, g);
+      if (gDur !== undefined) convolver.duration = gDur;
+      if (gFade !== undefined) convolver.fade = gFade;
       if (convolver.buffer && g[4]) awaitingIR.delete(convolver);
     };
     return convolver;
@@ -742,7 +775,7 @@ function flushEnded(): void {
 
 async function renderDeterministically<T>(context: OfflineAudioContext, start: () => Promise<T>): Promise<T> {
   const quantum = 128 / context.sampleRate;
-  const step = Math.max(quantum, Math.round(SUSPEND_EVERY_SECONDS / quantum) * quantum);
+  const step = _MathMax(quantum, _MathRound(SUSPEND_EVERY_SECONDS / quantum) * quantum);
   const settle = async () => {
     for (let i = 0; i < 2; i++) await new Promise((resolve) => setTimeout(resolve, 0));
   };
@@ -831,15 +864,15 @@ const orbitOf = (hap: Hap) => {
 async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { scheduled: number; stolen: number; skipped: number }> {
   _reseed?.(o.seed);
   const duration = o.seconds + o.tail;
-  const frames = Math.max(1, Math.ceil(duration * o.sampleRate));
-  const context = new OfflineAudioContext(2, frames, o.sampleRate);
+  const frames = _MathMax(1, _MathCeil(duration * o.sampleRate));
+  const context = new _OfflineAudioContext(2, frames, o.sampleRate);
   webaudio.setAudioContext(context);
   webaudio.setSuperdoughAudioController(null);
   webaudio.resetGlobalEffects();
   await webaudio.initAudio({ maxPolyphony: 1e9 });
   webaudio.setMaxPolyphony(1e9);
   const quantum = 128 / o.sampleRate;
-  const step = Math.max(quantum, Math.round(SUSPEND_EVERY_SECONDS / quantum) * quantum);
+  const step = _MathMax(quantum, _MathRound(SUSPEND_EVERY_SECONDS / quantum) * quantum);
   // Each voice is scheduled at least one step before its onset (latency compensation
   // such as `stretch` moves onsets up to 40 ms earlier).
   const ahead = 2 * step;
@@ -996,8 +1029,8 @@ async function renderStrudel(opts: {
   const tempo = evaluated.cps;
   if (!_isFinite(tempo) || tempo <= 0 || tempo > MAX_PAGE_CPS) return { ok: false, error: `invalid tempo: cps=${tempo}`, logs: [...logs] };
   const seconds = opts.seconds ?? (opts.cycles ?? 8) / tempo;
-  const start = Math.max(0, opts.start ?? 0);
-  const tail = Math.max(0, opts.tail ?? 0);
+  const start = _MathMax(0, opts.start ?? 0);
+  const tail = _MathMax(0, opts.tail ?? 0);
   if (!_isFinite(seconds) || seconds <= 0 || seconds > MAX_PAGE_RENDER_SECONDS) {
     return { ok: false, error: `render duration must be between 0 and ${MAX_PAGE_RENDER_SECONDS} s (got ${seconds})`, logs: [...logs] };
   }
@@ -1010,7 +1043,7 @@ async function renderStrudel(opts: {
   if (!_isInteger(opts.sampleRate) || opts.sampleRate < 8000 || opts.sampleRate > 192000) {
     return { ok: false, error: `invalid sampleRate ${opts.sampleRate}`, logs: [...logs] };
   }
-  const renderFrames = Math.ceil((Math.min(start, 4) + seconds + tail) * opts.sampleRate);
+  const renderFrames = _MathCeil((_MathMin(start, 4) + seconds + tail) * opts.sampleRate);
   if (renderFrames > MAX_PAGE_STEREO_FRAMES) {
     return { ok: false, error: `render exceeds ${MAX_PAGE_STEREO_FRAMES} stereo frames`, logs: [...logs] };
   }
@@ -1019,7 +1052,7 @@ async function renderStrudel(opts: {
     return { ok: false, error: `render spans ${endCycle} cycles, exceeding limit of ${MAX_PAGE_QUERY_CYCLES}`, logs: [...logs] };
   }
   // Pre-roll so notes and effect tails that began before the range are heard in it.
-  const preroll = Math.min(start, 4);
+  const preroll = _MathMin(start, 4);
   const from = start - preroll;
   let haps: Hap[];
   try {
@@ -1032,7 +1065,7 @@ async function renderStrudel(opts: {
   }
   const polyphony = opts.maxPolyphony ?? userPolyphony;
   const r = await renderVoices(haps, { tempo, from, seconds: preroll + seconds, tail, sampleRate: opts.sampleRate, seed: opts.seed, maxPolyphony: polyphony, orbit: opts.orbit });
-  const skip = Math.round(preroll * opts.sampleRate);
+  const skip = _MathRound(preroll * opts.sampleRate);
   const channels = skip ? r.channels.map((c) => c.slice(skip)) : r.channels;
   storeResult(opts.id, { channels, sampleRate: r.sampleRate });
   const inRange = haps.filter((h) => h.whole!.begin.valueOf() / tempo >= start);
@@ -1069,12 +1102,12 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
   if (!_isInteger(opts.sampleRate) || opts.sampleRate < 8000 || opts.sampleRate > 192000) {
     return { ok: false, error: `invalid sampleRate ${opts.sampleRate}`, logs: [] };
   }
-  if (Math.ceil(opts.seconds * opts.sampleRate) > MAX_PAGE_STEREO_FRAMES) {
+  if (_MathCeil(opts.seconds * opts.sampleRate) > MAX_PAGE_STEREO_FRAMES) {
     return { ok: false, error: `render exceeds ${MAX_PAGE_STEREO_FRAMES} stereo frames`, logs: [] };
   }
   _reseed?.(opts.seed);
   // A native OfflineAudioContext (rather than Tone's wrapped one) so the render can be suspended deterministically.
-  const raw = new OfflineAudioContext(2, Math.max(1, Math.ceil(opts.seconds * opts.sampleRate)), opts.sampleRate);
+  const raw = new _OfflineAudioContext(2, _MathMax(1, _MathCeil(opts.seconds * opts.sampleRate)), opts.sampleRate);
   const context = new Tone.OfflineContext(raw);
   Tone.setContext(context);
   // Reverb impulse responses render asynchronously; wait for them before the clock runs.
@@ -1103,25 +1136,25 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
 }
 
 function toneInstruments(): { builtin: string[]; all: string[] } {
-  return { builtin: [...BUILTIN_INSTRUMENTS], all: Object.keys(INSTRUMENT_PRESETS) };
+  return { builtin: [...BUILTIN_INSTRUMENTS], all: _ObjectKeys(INSTRUMENT_PRESETS) };
 }
 
 async function listSounds(opts: { banks?: string[] }) {
   await init();
-  const before = new Set(Object.keys(webaudio.soundMap.get()));
+  const before = new Set(_ObjectKeys(webaudio.soundMap.get()));
   await loadBanks(opts.banks ?? []);
   const map = webaudio.soundMap.get() as Record<string, { data?: { type?: string; samples?: unknown; fonts?: string[] } }>;
   const out: Record<string, Array<{ name: string; variants?: number; fonts?: string[] }>> = { synth: [], soundfont: [], sample: [], other: [] };
-  for (const [name, entry] of Object.entries(map)) {
+  for (const [name, entry] of _ObjectEntries(map)) {
     const type = entry.data?.type ?? "other";
     const group = type === "synth" ? "synth" : type === "soundfont" ? "soundfont" : type === "sample" ? "sample" : "other";
     const samples = entry.data?.samples;
-    const variants = Array.isArray(samples) ? samples.length : samples && typeof samples === "object" ? Object.keys(samples).length : undefined;
+    const variants = _ArrayIsArray(samples) ? samples.length : samples && typeof samples === "object" ? _ObjectKeys(samples).length : undefined;
     const fonts = (entry.data as { fonts?: string[] } | undefined)?.fonts;
     out[group].push({ name, ...(variants ? { variants } : {}), ...(fonts ? { fonts } : {}) });
   }
-  for (const list of Object.values(out)) list.sort((a, b) => a.name.localeCompare(b.name));
-  return { groups: out, fromBanks: Object.keys(map).filter((name) => !before.has(name)).sort(), tone: toneInstruments(), effects: AudioEngine.EFFECT_TYPES };
+  for (const list of _ObjectValues(out)) _arraySort.call(list, (a, b) => a.name.localeCompare(b.name));
+  return { groups: out, fromBanks: _arraySort.call(_ObjectKeys(map).filter((name) => !before.has(name))), tone: toneInstruments(), effects: AudioEngine.EFFECT_TYPES };
 }
 
 function chunk(id: string, channel: number, start: number, length: number): string {

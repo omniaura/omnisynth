@@ -11,6 +11,7 @@ import {
   FileTooLargeError,
   isAllowedBridgeHost,
   isAllowedDesktopFrameNavigation,
+  isAllowedDesktopWindowOpen,
   isAllowedSecretProvider,
   isBlockedBridgeAttachmentPath,
   isBlockedDesktopSessionRequest,
@@ -918,4 +919,83 @@ test("Pass 11: Hydra/Strudel subframe navigation escape blocked, top_up_url allo
     () => buildBoundedChatBody({ provider: "ditto", model: "m", messages: [{ role: "" as never, content: "x" }] }),
     /messages\[0\]\.role/,
   );
+});
+
+test("Pass 12: pre-stringify JSON byte estimator handles escapes/UTF-8 and window.open blocks subframe referrers", () => {
+  // 1. Pre-stringify estimator charges escaped JSON UTF-8 byte lengths (not UTF-16 .length)
+  // for control characters (6 bytes each), lone surrogates (6 bytes), quotes/backslashes (2 bytes),
+  // multibyte UTF-8 (2..4 bytes), and object keys — rejecting BEFORE JSON.stringify allocates.
+  const origStringify = JSON.stringify;
+  let stringifyCalls = 0;
+  JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+    stringifyCalls++;
+    return origStringify(...args);
+  }) as typeof JSON.stringify;
+  try {
+    // 300 NUL bytes => 300 UTF-16 code units (< 1024) but 1800 escaped JSON bytes (> 1024).
+    assert.throws(
+      () => buildBoundedChatBody({ provider: "ditto", model: "m", messages: [{ role: "user", content: "\x00".repeat(300) }] }, 1024),
+      /maximum payload size/,
+    );
+    assert.equal(stringifyCalls, 0, "control-character payload must be rejected before JSON.stringify allocates");
+
+    // Control characters in object keys (e.g., tool schema property names) must also be charged escaped cost.
+    assert.throws(
+      () =>
+        buildBoundedChatBody(
+          {
+            provider: "ditto",
+            model: "m",
+            messages: [{ role: "user", content: "ok" }],
+            tools: [{ type: "function", function: { name: "t", description: "d", parameters: { ["\x01".repeat(250)]: true } } }],
+          },
+          1024,
+        ),
+      /maximum payload size/,
+    );
+    assert.equal(stringifyCalls, 0, "control-character object keys must be rejected before JSON.stringify allocates");
+
+    // 300 lone surrogates => 300 UTF-16 chars (< 1024) but 1800 escaped JSON bytes (> 1024).
+    assert.throws(
+      () => buildBoundedChatBody({ provider: "ditto", model: "m", messages: [{ role: "user", content: "\ud800".repeat(300) }] }, 1024),
+      /maximum payload size/,
+    );
+    assert.equal(stringifyCalls, 0, "lone-surrogate payload must be rejected before JSON.stringify allocates");
+
+    // 400 3-byte BMP UTF-8 chars ("中") => 400 UTF-16 chars (< 1024) but 1200 UTF-8 bytes (> 1024).
+    assert.throws(
+      () => buildBoundedChatBody({ provider: "ditto", model: "m", messages: [{ role: "user", content: "中".repeat(400) }] }, 1024),
+      /maximum payload size/,
+    );
+    assert.equal(stringifyCalls, 0, "multibyte UTF-8 payload must be rejected before JSON.stringify allocates");
+
+    // 600 escaped quotes => 600 UTF-16 chars (< 1024) but 1200 escaped bytes (> 1024).
+    assert.throws(
+      () => buildBoundedChatBody({ provider: "ditto", model: "m", messages: [{ role: "user", content: '"'.repeat(600) }] }, 1024),
+      /maximum payload size/,
+    );
+    assert.equal(stringifyCalls, 0, "quote-heavy payload must be rejected before JSON.stringify allocates");
+
+    // Appropriately sized non-ASCII / surrogate-pair / escaped text still succeeds.
+    const ok = buildBoundedChatBody(
+      { provider: "ditto", model: "m", messages: [{ role: "user", content: 'Hello "world" 🎵 café 中文 \n\t' }] },
+      1024,
+    );
+    assert.equal(stringifyCalls, 1);
+    assert.ok(Buffer.byteLength(ok.serialized, "utf8") <= 1024);
+  } finally {
+    JSON.stringify = origStringify;
+  }
+
+  // 2. isAllowedDesktopWindowOpen denies window.open/shell.openExternal from untrusted subframes.
+  const appIndexUrl = "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/index.html";
+  const bridgeOrigin = "http://127.0.0.1:41234";
+  const opts = { bridgeOrigin, appIndexUrl };
+  assert.equal(isAllowedDesktopWindowOpen("https://heyditto.ai/docs", appIndexUrl, opts), true);
+  assert.equal(isAllowedDesktopWindowOpen("https://heyditto.ai/docs", "", opts), true);
+  assert.equal(isAllowedDesktopWindowOpen("https://evil.example/phish", `${bridgeOrigin}/strudel/index.html`, opts), false);
+  assert.equal(isAllowedDesktopWindowOpen("https://evil.example/phish", `${bridgeOrigin}/hydra/index.html`, opts), false);
+  assert.equal(isAllowedDesktopWindowOpen("https://evil.example/phish", "https://attacker.example/page", opts), false);
+  assert.equal(isAllowedDesktopWindowOpen("javascript:alert(1)", appIndexUrl, opts), false);
+  assert.equal(isAllowedDesktopWindowOpen("https://user:pass@heyditto.ai/", appIndexUrl, opts), false);
 });

@@ -67,6 +67,8 @@ test("the asset server's hydra CSP allows no network access", () => {
   assert.ok(strudelCsp, "strudel CSP defined");
   assert.match(strudelCsp!, /frame-src 'none'/);
   assert.match(strudelCsp!, /object-src 'none'/);
+  assert.match(strudelCsp!, /worker-src blob:/);
+  assert.match(csp!, /worker-src 'none'/);
 });
 
 test("main renderer CSP disables objects, base-uri, and form-action", () => {
@@ -98,15 +100,24 @@ test("hydra scope uses own-property checks, binds primordials, disables WebRTC, 
   assert.match(src, /origNodeTypeGet/);
 });
 
-test("strudel iframe enforces pre-allocation TimeSpan/CPS/reverb bounds, defers autostart, disables WebRTC, binds primordials, and avoids wildcard postMessage on dev origins", () => {
+test("strudel iframe enforces pre-allocation TimeSpan/CPS/reverb/audio/live-tick bounds, blocks child iframes, defers autostart, disables WebRTC, binds primordials, and avoids wildcard postMessage on dev origins", () => {
   const src = read("strudel/main.ts");
+  const audioBudget = read("shared/audio-budget.ts");
   assert.match(src, /MAX_STRUDEL_CYCLE_EVENTS/);
   assert.match(src, /MAX_STRUDEL_CPS/);
   assert.match(src, /MAX_STRUDEL_SPAN_CYCLES/);
   assert.match(src, /MAX_REVERB_SECONDS/);
+  assert.match(src, /installAudioAllocationGuards/);
+  assert.match(src, /createLiveCycleOnsetTracker/);
+  assert.match(src, /guardLivePattern/);
+  assert.match(src, /"createElement"/);
   assert.match(src, /queryArc\(0,\s*1\s*\/\s*32\)/);
   assert.match(src, /evaluate\(code,\s*false\)/);
   assert.match(src, /RTCPeerConnection/);
   assert.match(src, /initialReplyOrigin/);
   assert.match(src, /const _isSafeInteger = Number\.isSafeInteger/);
+  assert.match(audioBudget, /MAX_UNTRUSTED_AUDIO_SAMPLES/);
+  assert.match(audioBudget, /"createBuffer"/);
+  assert.match(audioBudget, /"decodeAudioData"/);
+  assert.match(audioBudget, /estimateEncodedAudioSamples/);
 });

@@ -3,20 +3,37 @@
  * policies, and desktop session network filtering. Kept free of Electron runtime
  * imports so it can be unit-tested directly under Node/Bun.
  */
+import type { LookupAddress } from "node:dns";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import type { IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { basename, isAbsolute, resolve, sep } from "node:path";
 import type { ChatRequest, ProviderId } from "../shared/ipc";
 import { validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
+import { isInternalHost, isInternalIp } from "../shared/net.ts";
 
-export { validateDeviceVerificationUrl, validateDittoExternalUrl };
+export { isInternalIp, validateDeviceVerificationUrl, validateDittoExternalUrl };
 
 export const MAX_CHAT_MESSAGES = 512;
 export const MAX_CHAT_TOOLS = 256;
 export const MAX_SECRET_VALUE_CHARS = 8192;
 export const MAX_IPC_IDENTIFIER_CHARS = 256;
+export const MAX_BRIDGE_PROMPT_CHARS = 64_000;
+export const MAX_BRIDGE_ATTACHMENT_ID_CHARS = 64;
+export const MAX_BRIDGE_INLINE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+export const MAX_BRIDGE_TOTAL_INLINE_BYTES = 60 * 1024 * 1024;
 // 80 MiB accommodates a 50 MiB base64 audio/image attachment (~67 MiB) plus messages and tool schemas.
 export const MAX_CHAT_REQUEST_BYTES = 80 * 1024 * 1024;
+
+/** Compute the real decoded byte length of an inline bridge attachment (never trusting client-supplied `size`). */
+export function computeInlineAttachmentBytes(kind: "image" | "audio" | "text", data: string): number {
+  if (kind === "text") return Buffer.byteLength(data, "utf8");
+  const stripped = data.replace(/\s+/g, "");
+  const padding = stripped.endsWith("==") ? 2 : stripped.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((stripped.length * 3) / 4) - padding);
+}
 
 /**
  * Charge the exact JSON-escaped UTF-8 byte length of a JS string (including enclosing quotes)
@@ -697,13 +714,7 @@ export function isBlockedBridgeAttachmentPath(rawPath: unknown, opts: BridgeAtta
 }
 
 function isPublicHttpsHost(hostname: string): boolean {
-  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-  if (!h || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal") || h.endsWith(".home.arpa") || !h.includes(".")) {
-    return false;
-  }
-  if (isIP(h.includes("%") ? h.slice(0, h.indexOf("%")) : h) !== 0) return false;
-  if (/^(?:0x[\da-f]+|\d+)(?:\.(?:0x[\da-f]+|\d+))*$/i.test(h) || h.includes(":")) return false;
-  return true;
+  return !isInternalHost(hostname);
 }
 
 /**
@@ -744,7 +755,11 @@ export interface DesktopRequestContext {
 export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): boolean {
   const u = URL.parse(ctx.url);
   if (!u || u.username || u.password) return true;
-  if (u.protocol === "devtools:" || u.protocol === "chrome-extension:") return false;
+  const appOpts = { appIndexUrl: ctx.appIndexUrl, devUrl: ctx.devUrl };
+  const isFromHydra = Boolean(ctx.bridgeOrigin && ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/hydra/`));
+  const isFromStrudel = Boolean(ctx.bridgeOrigin && ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/strudel/`));
+  // Never exempt untrusted /hydra/, /strudel/, or blob: worker contexts for devtools:// or chrome-extension:// URLs.
+  if (!isFromHydra && !isFromStrudel && !ctx.frameUrl?.startsWith("blob:") && (u.protocol === "devtools:" || u.protocol === "chrome-extension:")) return false;
   if (ctx.devUrl) {
     const dev = URL.parse(ctx.devUrl);
     const sourceUrl = ctx.resourceType === "mainFrame" ? ctx.url : ctx.frameUrl;
@@ -757,7 +772,6 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
       return false;
     }
   }
-  const appOpts = { appIndexUrl: ctx.appIndexUrl, devUrl: ctx.devUrl };
   const upperMethod = ctx.method.toUpperCase();
 
   // Enforce mainFrame and subFrame navigation policies BEFORE data:/blob: subresource rules
@@ -768,8 +782,6 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
   }
 
   const isFromMain = Boolean(ctx.frameUrl && isTrustedAppUrl(ctx.frameUrl, appOpts));
-  const isFromHydra = Boolean(ctx.bridgeOrigin && ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/hydra/`));
-  const isFromStrudel = Boolean(ctx.bridgeOrigin && ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/strudel/`));
 
   if (ctx.resourceType === "subFrame") {
     if (isFromHydra || isFromStrudel) return true;
@@ -798,6 +810,571 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
   // Fail closed on unexpected non-empty frame URLs (e.g., data:, about:blank, or third-party origins).
   if (!isFromStrudel && ctx.frameUrl && !ctx.frameUrl.startsWith("blob:")) return true;
   return isBlockedStrudelFrameRequest(ctx.url, ctx.method, ctx.bridgeOrigin ?? "");
+}
+
+export const MAX_DESKTOP_HTTPS_BYTES = 50 * 1024 * 1024;
+export const MAX_DESKTOP_HTTPS_CONCURRENT = 8;
+export const MAX_DESKTOP_HTTPS_QUEUED = 64;
+// 128 MiB aggregate in-flight budget across all concurrent pinned HTTPS responses
+// (accommodates one 50 MiB asset + concat copy while blocking multi-GiB fan-out OOMs).
+export const MAX_DESKTOP_HTTPS_INFLIGHT_BYTES = 128 * 1024 * 1024;
+export const TRUSTED_APP_HTTPS_HOSTS: ReadonlySet<string> = new Set([
+  "fonts.googleapis.com",
+  "fonts.gstatic.com",
+]);
+
+export interface PinnedHttpsBudget {
+  readonly maxConcurrent: number;
+  readonly maxQueued: number;
+  readonly maxInFlightBytes: number;
+  activeRequests(): number;
+  queuedRequests(): number;
+  inFlightBytes(): number;
+  acquireSlot(signal?: AbortSignal): Promise<() => void>;
+  reserveBytes(bytes: number): void;
+  releaseBytes(bytes: number): void;
+}
+
+/**
+ * Shared concurrency, queue, and aggregate in-flight byte budget for desktop
+ * connection-pinned HTTPS requests so an untrusted frame cannot OOM the Electron
+ * main process by issuing many concurrent large fetches.
+ */
+export function createPinnedHttpsBudget(opts: {
+  maxConcurrent?: number;
+  maxQueued?: number;
+  maxInFlightBytes?: number;
+} = {}): PinnedHttpsBudget {
+  const maxConcurrent = Math.max(1, opts.maxConcurrent ?? MAX_DESKTOP_HTTPS_CONCURRENT);
+  const maxQueued = Math.max(0, opts.maxQueued ?? MAX_DESKTOP_HTTPS_QUEUED);
+  const maxInFlightBytes = Math.max(1, opts.maxInFlightBytes ?? MAX_DESKTOP_HTTPS_INFLIGHT_BYTES);
+  let active = 0;
+  let inFlight = 0;
+  type Waiter = { grant: () => void; cleanup: () => void };
+  const queue: Waiter[] = [];
+
+  const makeRelease = (): (() => void) => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = queue.shift();
+      if (next) {
+        next.cleanup();
+        next.grant();
+      } else {
+        active = Math.max(0, active - 1);
+      }
+    };
+  };
+
+  return {
+    maxConcurrent,
+    maxQueued,
+    maxInFlightBytes,
+    activeRequests: () => active,
+    queuedRequests: () => queue.length,
+    inFlightBytes: () => inFlight,
+    acquireSlot(signal?: AbortSignal): Promise<() => void> {
+      if (signal?.aborted) return Promise.reject(new Error("request aborted"));
+      if (active < maxConcurrent) {
+        active++;
+        return Promise.resolve(makeRelease());
+      }
+      if (queue.length >= maxQueued) {
+        return Promise.reject(new Error("too many concurrent pinned HTTPS requests"));
+      }
+      return new Promise<() => void>((resolveSlot, rejectSlot) => {
+        const onAbort = () => {
+          const idx = queue.indexOf(waiter);
+          if (idx >= 0) queue.splice(idx, 1);
+          rejectSlot(new Error("request aborted"));
+        };
+        const waiter: Waiter = {
+          cleanup: () => signal?.removeEventListener("abort", onAbort),
+          grant: () => resolveSlot(makeRelease()),
+        };
+        queue.push(waiter);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    },
+    reserveBytes(bytes: number): void {
+      if (!Number.isFinite(bytes) || bytes < 0) throw new Error("invalid byte reservation");
+      if (bytes === 0) return;
+      if (inFlight + bytes > maxInFlightBytes) {
+        throw new Error(`aggregate pinned HTTPS memory budget exceeded (${maxInFlightBytes} bytes)`);
+      }
+      inFlight += bytes;
+    },
+    releaseBytes(bytes: number): void {
+      if (!Number.isFinite(bytes) || bytes <= 0) return;
+      inFlight = Math.max(0, inFlight - bytes);
+    },
+  };
+}
+
+export interface DesktopHttpsRequestContext {
+  url: string;
+  method: string;
+  mode?: string;
+  destination?: string;
+  origin?: string | null;
+  referrer?: string;
+  bridgeOrigin?: string;
+  appIndexUrl: string;
+  devUrl?: string;
+}
+
+/**
+ * Decide how the desktop Electron `https` protocol handler handles an outbound request:
+ * - `"passthrough"`: trusted app frame requests (fixed Google Fonts CDN or trusted app referrer)
+ *   bypass custom DNS pinning so system proxies and VPNs keep working.
+ * - `"pinned"`: untrusted `/strudel/` or unattributed public HTTPS requests are fetched through
+ *   `fetchPinnedPublicHttps` so DNS validation is bound to the actual socket connection.
+ * - `"block"`: disallowed methods, navigations, `/hydra/` requests, embedded credentials, or internal hosts.
+ */
+export function classifyDesktopHttpsRequest(ctx: DesktopHttpsRequestContext): "passthrough" | "pinned" | "block" {
+  const u = URL.parse(ctx.url);
+  if (!u || u.protocol !== "https:" || u.username || u.password) return "block";
+  const upperMethod = ctx.method.toUpperCase();
+  if (upperMethod !== "GET" && upperMethod !== "HEAD") return "block";
+  if (ctx.mode === "navigate" || ctx.destination === "document" || ctx.destination === "iframe") return "block";
+
+  const bridgeOrigin = ctx.bridgeOrigin ?? "";
+  const ref = ctx.referrer ?? "";
+  const originHeader = ctx.origin ?? "";
+  if (bridgeOrigin && ref.startsWith(`${bridgeOrigin}/hydra/`)) return "block";
+
+  const fromBridge = Boolean(
+    bridgeOrigin && (originHeader === bridgeOrigin || ref.startsWith(`${bridgeOrigin}/`)),
+  );
+  const appOpts = { appIndexUrl: ctx.appIndexUrl, devUrl: ctx.devUrl };
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+
+  if (!fromBridge) {
+    if (ctx.devUrl) {
+      const dev = URL.parse(ctx.devUrl);
+      if (dev && dev.protocol === "https:" && u.host === dev.host) return "passthrough";
+    }
+    if (ref && isTrustedAppUrl(ref, appOpts)) {
+      return isInternalHost(host) ? "block" : "passthrough";
+    }
+    if (TRUSTED_APP_HTTPS_HOSTS.has(host)) return "passthrough";
+  }
+
+  if (isInternalHost(host)) return "block";
+  return "pinned";
+}
+
+export interface PinnedHttpsFetchOptions {
+  method?: "GET" | "HEAD";
+  headers?: Record<string, string>;
+  maxBytes?: number;
+  maxRedirects?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  /** Shared concurrency and aggregate in-flight byte budget across concurrent requests. */
+  budget?: PinnedHttpsBudget;
+  /** Optional DNS lookup override for deterministic unit tests. */
+  lookup?: (hostname: string) => Promise<LookupAddress[]>;
+  /** Optional HTTPS request function override for deterministic unit tests. */
+  requestFn?: typeof httpsRequest;
+}
+
+export interface PinnedHttpsFetchResult {
+  status: number;
+  headers: Record<string, string>;
+  body: Buffer;
+  /** Release the shared budget slot and response byte reservation (idempotent; call in `finally`). */
+  release: () => void;
+}
+
+const FORWARDED_DESKTOP_REQ_HEADERS = ["accept", "range", "if-none-match", "if-modified-since", "origin"] as const;
+const FORWARDED_DESKTOP_RES_HEADERS = [
+  "content-type",
+  "content-encoding",
+  "access-control-allow-origin",
+  "access-control-expose-headers",
+  "cache-control",
+  "etag",
+  "last-modified",
+  "content-range",
+  "accept-ranges",
+] as const;
+
+function sanitizePinnedRequestHeaders(raw?: Record<string, string>, crossOriginRedirect = false): Record<string, string> {
+  const out: Record<string, string> = {
+    "User-Agent": "OmniSynth",
+    "Accept-Encoding": "identity",
+  };
+  if (!raw) return out;
+  for (const key of FORWARDED_DESKTOP_REQ_HEADERS) {
+    if (crossOriginRedirect && (key === "if-none-match" || key === "if-modified-since" || key === "origin")) continue;
+    const val = raw[key];
+    if (typeof val === "string" && val.length > 0 && val.length <= 2048 && !/[\r\n\u0000]/.test(val)) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function fetchSinglePinnedHttpsHop(
+  targetUrl: URL,
+  method: "GET" | "HEAD",
+  headers: Record<string, string>,
+  opts: {
+    maxBytes: number;
+    timeoutMs: number;
+    signal?: AbortSignal;
+    budget?: PinnedHttpsBudget;
+    lookup: (hostname: string) => Promise<LookupAddress[]>;
+    requestFn: typeof httpsRequest;
+  },
+): Promise<{ status: number; location: string | null; headers: Record<string, string>; body: Buffer; reservedBytes: number }> {
+  if (targetUrl.protocol !== "https:" || targetUrl.username || targetUrl.password) {
+    return Promise.reject(new Error(`blocked non-HTTPS or credentialed URL: ${targetUrl.origin}${targetUrl.pathname}`));
+  }
+  const bareHost = targetUrl.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const sniHost = bareHost.replace(/\.+$/, "");
+  if (!sniHost || isInternalHost(sniHost)) {
+    return Promise.reject(new Error(`blocked internal or IP-literal host: ${bareHost}`));
+  }
+
+  return new Promise((resolveReq, rejectReq) => {
+    if (opts.signal?.aborted) {
+      rejectReq(new Error("request aborted"));
+      return;
+    }
+    let settled = false;
+    let activeRes: IncomingMessage | undefined;
+    let reservedBytes = 0;
+    const releaseHopBytes = () => {
+      if (opts.budget && reservedBytes > 0) {
+        opts.budget.releaseBytes(reservedBytes);
+        reservedBytes = 0;
+      }
+    };
+    const onAbort = () => {
+      const err = new Error("request aborted");
+      req.destroy(err);
+      activeRes?.destroy(err);
+      done(err);
+    };
+    const done = (
+      err: Error | null,
+      value?: { status: number; location: string | null; headers: Record<string, string>; body: Buffer; reservedBytes: number },
+    ) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      if (err) {
+        releaseHopBytes();
+        rejectReq(err);
+      } else {
+        resolveReq(value!);
+      }
+    };
+
+    const req = opts.requestFn(
+      targetUrl,
+      {
+        method,
+        agent: false,
+        headers,
+        ...(sniHost && isIP(sniHost) === 0 ? { servername: sniHost } : {}),
+        lookup: (_hostname, lookupOpts, callback) => {
+          opts
+            .lookup(sniHost)
+            .then((addresses) => {
+              if (!Array.isArray(addresses) || addresses.length === 0) {
+                callback(Object.assign(new Error(`DNS lookup returned no addresses for ${sniHost}`), { code: "ENOTFOUND" }), "", 4);
+                return;
+              }
+              for (const addr of addresses) {
+                if (!addr || typeof addr.address !== "string" || !addr.address.trim() || isInternalIp(addr.address)) {
+                  callback(new Error(`blocked resolved internal IP ${String(addr?.address)} for ${sniHost}`), "", 4);
+                  return;
+                }
+              }
+              const family = typeof lookupOpts === "object" && lookupOpts ? lookupOpts.family : typeof lookupOpts === "number" ? lookupOpts : 0;
+              const filtered = family === 4 || family === 6 ? addresses.filter((a) => a.family === family) : addresses;
+              const chosen = filtered.length ? filtered : addresses;
+              if (typeof lookupOpts === "object" && lookupOpts?.all) {
+                (callback as (err: NodeJS.ErrnoException | null, addresses: LookupAddress[]) => void)(null, chosen);
+              } else {
+                callback(null, chosen[0].address, chosen[0].family);
+              }
+            })
+            .catch((err) => callback(err as NodeJS.ErrnoException, "", 4));
+        },
+      },
+      (res) => {
+        activeRes = res;
+        const status = res.statusCode ?? 0;
+        const rawLoc = res.headers.location;
+        const location = typeof rawLoc === "string" ? rawLoc : Array.isArray(rawLoc) ? (rawLoc[0] ?? null) : null;
+        if (status >= 300 && status < 400 && location) {
+          res.destroy();
+          releaseHopBytes();
+          done(null, { status, location, headers: {}, body: Buffer.alloc(0), reservedBytes: 0 });
+          return;
+        }
+        const declaredLen = Number(res.headers["content-length"]);
+        if (Number.isFinite(declaredLen) && declaredLen > opts.maxBytes) {
+          res.destroy();
+          done(new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`));
+          return;
+        }
+        if (
+          opts.budget &&
+          Number.isFinite(declaredLen) &&
+          declaredLen > 0 &&
+          opts.budget.inFlightBytes() + declaredLen > opts.budget.maxInFlightBytes
+        ) {
+          res.destroy();
+          done(new Error(`aggregate pinned HTTPS memory budget exceeded (${opts.budget.maxInFlightBytes} bytes)`));
+          return;
+        }
+        const outHeaders: Record<string, string> = { "x-content-type-options": "nosniff" };
+        for (const h of FORWARDED_DESKTOP_RES_HEADERS) {
+          const val = res.headers[h];
+          const str = Array.isArray(val) ? val[0] : val;
+          if (typeof str === "string" && str.length > 0) outHeaders[h] = str;
+        }
+        if (!outHeaders["content-type"]) outHeaders["content-type"] = "application/octet-stream";
+
+        if (method === "HEAD") {
+          res.resume();
+          res.once("end", () => done(null, { status, location: null, headers: outHeaders, body: Buffer.alloc(0), reservedBytes: 0 }));
+          res.once("error", (err) => done(err));
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (chunk: Buffer) => {
+          if (settled) return;
+          if (total + chunk.length > opts.maxBytes) {
+            chunks.length = 0;
+            res.destroy();
+            done(new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`));
+            return;
+          }
+          if (opts.budget && chunk.length > 0) {
+            try {
+              opts.budget.reserveBytes(chunk.length);
+              reservedBytes += chunk.length;
+            } catch (err) {
+              chunks.length = 0;
+              res.destroy();
+              done(err instanceof Error ? err : new Error("aggregate pinned HTTPS memory budget exceeded"));
+              return;
+            }
+          }
+          total += chunk.length;
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          if (settled) return;
+          let body: Buffer;
+          if (chunks.length === 0) {
+            body = Buffer.alloc(0);
+          } else if (chunks.length === 1) {
+            body = chunks[0];
+            chunks.length = 0;
+          } else {
+            // Account for the transient Buffer.concat allocation copy in the shared aggregate budget.
+            if (opts.budget && total > 0) {
+              try {
+                opts.budget.reserveBytes(total);
+                reservedBytes += total;
+              } catch (err) {
+                chunks.length = 0;
+                done(err instanceof Error ? err : new Error("aggregate pinned HTTPS memory budget exceeded"));
+                return;
+              }
+            }
+            body = Buffer.concat(chunks, total);
+            chunks.length = 0;
+            if (opts.budget && total > 0) {
+              opts.budget.releaseBytes(total);
+              reservedBytes -= total;
+            }
+          }
+          done(null, { status, location: null, headers: outHeaders, body, reservedBytes });
+        });
+        res.on("error", (err) => done(err));
+      },
+    );
+
+    const timer = setTimeout(() => {
+      const err = new Error(`request timed out after ${opts.timeoutMs} ms`);
+      err.name = "TimeoutError";
+      req.destroy(err);
+      activeRes?.destroy(err);
+      done(err);
+    }, opts.timeoutMs);
+
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    req.on("error", (err) => done(err));
+    req.end();
+  });
+}
+
+/**
+ * Perform a connection-pinned public HTTPS fetch for untrusted desktop frame requests:
+ * validates every resolved IP inside Node's socket `lookup` callback (eliminating TOCTOU DNS
+ * rebinding between check and connect), preserves TLS `servername` (SNI + cert verification),
+ * re-validates every redirect hop, and enforces per-response and optional aggregate memory caps.
+ */
+export async function fetchPinnedPublicHttps(url: string, opts: PinnedHttpsFetchOptions = {}): Promise<PinnedHttpsFetchResult> {
+  const initial = URL.parse(url);
+  if (!initial) throw new Error(`invalid URL: ${url}`);
+  const maxBytes = opts.maxBytes ?? MAX_DESKTOP_HTTPS_BYTES;
+  const maxRedirects = opts.maxRedirects ?? 5;
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+  const budget = opts.budget;
+  const lookup = opts.lookup ?? ((hostname: string) => dnsLookup(hostname, { all: true, verbatim: true }));
+  const requestFn = opts.requestFn ?? httpsRequest;
+
+  const releaseSlot = budget ? await budget.acquireSlot(opts.signal) : () => {};
+  try {
+    let current = initial;
+    let method: "GET" | "HEAD" = opts.method === "HEAD" ? "HEAD" : "GET";
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      const reqHeaders = sanitizePinnedRequestHeaders(opts.headers, hop > 0 && current.origin !== initial.origin);
+      const res = await fetchSinglePinnedHttpsHop(current, method, reqHeaders, {
+        maxBytes,
+        timeoutMs,
+        signal: opts.signal,
+        budget,
+        lookup,
+        requestFn,
+      });
+      if ([301, 302, 303, 307, 308].includes(res.status) && res.location) {
+        if (budget && res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
+        if (hop === maxRedirects) throw new Error("too many redirects");
+        const next = URL.parse(res.location, current.href);
+        if (!next) throw new Error("invalid redirect target");
+        if (res.status === 303 && method !== "HEAD") method = "GET";
+        current = next;
+        continue;
+      }
+      if (res.status < 200 || res.status > 599) {
+        if (budget && res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
+        throw new Error(`unexpected HTTP status ${res.status}`);
+      }
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        if (budget && res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
+        releaseSlot();
+      };
+      return { status: res.status, headers: res.headers, body: res.body, release };
+    }
+    throw new Error("too many redirects");
+  } catch (err) {
+    releaseSlot();
+    throw err;
+  }
+}
+
+const PINNED_RESPONSE_STREAM_CHUNK_BYTES = 64 * 1024;
+const pinnedResponseFinalizer =
+  typeof FinalizationRegistry === "function"
+    ? new FinalizationRegistry<() => void>((cleanup) => {
+        cleanup();
+      })
+    : null;
+
+/**
+ * Wrap a fetched pinned HTTPS result in a Fetch `Response` whose shared budget
+ * reservation (`res.release()`) remains held until the response body is actually
+ * drained, cancelled, aborted, or garbage-collected. Uses `{ highWaterMark: 0 }`
+ * so unread responses do not pull or release their reservation prematurely.
+ */
+export function buildBudgetedHttpsResponse(
+  res: PinnedHttpsFetchResult,
+  method: "GET" | "HEAD" = "GET",
+  signal?: AbortSignal,
+): Response {
+  const nullBody = method === "HEAD" || res.status === 204 || res.status === 205 || res.status === 304;
+  if (nullBody || res.body.byteLength === 0) {
+    res.release();
+    return new Response(null, { status: res.status, headers: res.headers });
+  }
+
+  let bodyRef: Buffer | null = res.body;
+  let offset = 0;
+  let cleaned = false;
+  let streamControllerRef: WeakRef<ReadableStreamDefaultController<Uint8Array>> | null = null;
+  const finalizerToken = {};
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    signal?.removeEventListener("abort", onAbort);
+    pinnedResponseFinalizer?.unregister(finalizerToken);
+    streamControllerRef = null;
+    bodyRef = null;
+    res.release();
+  };
+
+  const onAbort = () => {
+    const ctrl = streamControllerRef?.deref();
+    cleanup();
+    if (ctrl) {
+      try {
+        ctrl.error(new Error("request aborted"));
+      } catch {
+        /* stream already closed or errored */
+      }
+    }
+  };
+
+  if (signal?.aborted) {
+    cleanup();
+    throw new Error("request aborted");
+  }
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        streamControllerRef = typeof WeakRef === "function" ? new WeakRef(controller) : null;
+      },
+      pull(controller) {
+        if (!bodyRef || offset >= bodyRef.byteLength) {
+          streamControllerRef = null;
+          controller.close();
+          cleanup();
+          return;
+        }
+        const end = Math.min(bodyRef.byteLength, offset + PINNED_RESPONSE_STREAM_CHUNK_BYTES);
+        const chunk = new Uint8Array(bodyRef.buffer as ArrayBuffer, bodyRef.byteOffset + offset, end - offset);
+        offset = end;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        streamControllerRef = null;
+        cleanup();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+
+  try {
+    const response = new Response(stream, { status: res.status, headers: res.headers });
+    // Watch `stream` (not `response`) so holding only a reader keeps the body alive, while
+    // WeakRef avoids retaining `stream` from the FinalizationRegistry heldValue.
+    pinnedResponseFinalizer?.register(stream, cleanup, finalizerToken);
+    return response;
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
 }
 
 export interface DesktopFrameNavigationContext {

@@ -7,7 +7,16 @@ import { app, BrowserWindow } from "electron";
 import type { Attachment, RendererBridgeInfo } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
 import { sanitizeAttachmentMime } from "../shared/sanitize";
-import { isAllowedBridgeHost, parseQaPort, resolveAllowedBridgeAttachmentPath } from "./ipc-guard";
+import {
+  computeInlineAttachmentBytes,
+  isAllowedBridgeHost,
+  MAX_BRIDGE_ATTACHMENT_ID_CHARS,
+  MAX_BRIDGE_INLINE_ATTACHMENT_BYTES,
+  MAX_BRIDGE_PROMPT_CHARS,
+  MAX_BRIDGE_TOTAL_INLINE_BYTES,
+  parseQaPort,
+  resolveAllowedBridgeAttachmentPath,
+} from "./ipc-guard";
 import { serveFrame } from "./strudel-assets";
 import { errorMessage } from "../shared/errors";
 
@@ -250,6 +259,17 @@ export class Bridge {
     const auth = req.headers.authorization ?? "";
     const authorized = sameSecret(auth, `Bearer ${token}`);
     if (url.pathname === "/health") {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        res.setHeader("Allow", "GET, HEAD");
+        return json(res, 405, { error: "method_not_allowed" });
+      }
+      if (req.method === "HEAD") {
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "application/json");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.end();
+        return;
+      }
       const state = authorized ? await this.callRenderer({ kind: "state" }, 3000) : null;
       return json(res, 200, { ok: true, version: this.info?.version, pid: process.pid, song: state?.ok ? state.result : null });
     }
@@ -286,8 +306,8 @@ export class Bridge {
           return json(res, 400, { ok: false, error: "generate body must be a JSON object" });
         }
         const body = rawBody as GenerateRequest;
-        if (typeof body.prompt !== "string") {
-          return json(res, 400, { ok: false, error: "prompt must be a string" });
+        if (typeof body.prompt !== "string" || body.prompt.length > MAX_BRIDGE_PROMPT_CHARS) {
+          return json(res, 400, { ok: false, error: `prompt must be a string up to ${MAX_BRIDGE_PROMPT_CHARS} characters` });
         }
         if (body.mode !== undefined && body.mode !== "new" && body.mode !== "iterate") {
           return json(res, 400, { ok: false, error: 'mode must be "new" or "iterate"' });
@@ -383,6 +403,7 @@ export class Bridge {
       .filter((a): a is { path: string } => typeof a === "object" && a !== null && typeof (a as { path?: unknown }).path === "string" && !("data" in a))
       .map((a) => a.path);
     const inline: Attachment[] = [];
+    let totalInlineBytes = 0;
     for (const item of list) {
       if (typeof item !== "object" || item === null || !("data" in item) || typeof item.data !== "string") continue;
       if (inline.length >= MAX_INLINE_ATTACHMENTS) {
@@ -394,13 +415,28 @@ export class Bridge {
         const detail = kind === "image" ? "unsupported image MIME type (allowed: png, jpeg, webp, gif)" : "unsupported audio MIME type";
         throw new BridgeAttachmentBlockedError(detail);
       }
+      const decodedBytes = computeInlineAttachmentBytes(kind, item.data);
+      const rawBytes = Buffer.byteLength(item.data, "utf8");
+      const maxEncodedBytes = kind === "text" ? MAX_BRIDGE_INLINE_ATTACHMENT_BYTES : Math.ceil((MAX_BRIDGE_INLINE_ATTACHMENT_BYTES * 4) / 3) + 1024;
+      if (decodedBytes > MAX_BRIDGE_INLINE_ATTACHMENT_BYTES || rawBytes > maxEncodedBytes) {
+        throw new BridgeAttachmentBlockedError(
+          `inline attachment exceeds maximum size of ${Math.round(MAX_BRIDGE_INLINE_ATTACHMENT_BYTES / (1024 * 1024))} MiB`,
+        );
+      }
+      totalInlineBytes += Math.max(decodedBytes, kind === "text" ? rawBytes : Math.ceil((rawBytes * 3) / 4));
+      if (totalInlineBytes > MAX_BRIDGE_TOTAL_INLINE_BYTES) {
+        throw new BridgeAttachmentBlockedError(
+          `inline attachments exceed total limit of ${Math.round(MAX_BRIDGE_TOTAL_INLINE_BYTES / (1024 * 1024))} MiB`,
+        );
+      }
+      const rawId = typeof item.id === "string" && item.id.trim() ? item.id.trim().slice(0, MAX_BRIDGE_ATTACHMENT_ID_CHARS) : randomBytes(6).toString("hex");
       inline.push({
-        id: typeof item.id === "string" && item.id ? item.id : randomBytes(6).toString("hex"),
+        id: rawId,
         kind,
         name: typeof item.name === "string" && item.name.trim() ? item.name.trim().slice(0, 120) : "attachment",
         mime: safeMime,
         data: item.data,
-        size: typeof item.size === "number" && Number.isFinite(item.size) && item.size >= 0 ? item.size : Buffer.byteLength(item.data),
+        size: decodedBytes,
       });
     }
     const paths: string[] = [];
@@ -469,8 +505,8 @@ export class Bridge {
         }
         const args = (rawArgs as Record<string, unknown> | undefined) ?? {};
         if (name === "omnisynth_generate") {
-          if (typeof args.prompt !== "string") {
-            return reply({ content: [{ type: "text", text: "Error: prompt must be a string" }], isError: true });
+          if (typeof args.prompt !== "string" || args.prompt.length > MAX_BRIDGE_PROMPT_CHARS) {
+            return reply({ content: [{ type: "text", text: `Error: prompt must be a string up to ${MAX_BRIDGE_PROMPT_CHARS} characters` }], isError: true });
           }
           if (args.mode !== undefined && args.mode !== "new" && args.mode !== "iterate") {
             return reply({ content: [{ type: "text", text: 'Error: mode must be "new" or "iterate"' }], isError: true });

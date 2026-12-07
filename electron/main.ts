@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, session, shell, type MenuItemConstructorOptions } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
 import { existsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
@@ -13,6 +13,10 @@ import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints
 import { deleteSecret, setSecret } from "./secrets";
 import { Bridge } from "./bridge";
 import {
+  buildBudgetedHttpsResponse,
+  classifyDesktopHttpsRequest,
+  createPinnedHttpsBudget,
+  fetchPinnedPublicHttps,
   FileTooLargeError,
   isAllowedDesktopFrameNavigation,
   isAllowedDesktopWindowOpen,
@@ -582,22 +586,56 @@ app.whenReady().then(async () => {
     if (!frameUrl) frameUrl = details.referrer ?? "";
     const bridgePort = bridge.current?.port;
     const bridgeOrigin = bridgePort ? `http://127.0.0.1:${bridgePort}` : undefined;
-    if (
-      isBlockedDesktopSessionRequest({
-        url: details.url,
-        method: details.method,
-        resourceType: details.resourceType,
-        frameUrl,
-        parentFrameUrl,
-        bridgeOrigin,
-        appIndexUrl: APP_URL_OPTS.appIndexUrl,
-        devUrl: APP_URL_OPTS.devUrl,
-      })
-    ) {
-      callback({ cancel: true });
-      return;
+    const ctx = {
+      url: details.url,
+      method: details.method,
+      resourceType: details.resourceType,
+      frameUrl,
+      parentFrameUrl,
+      bridgeOrigin,
+      appIndexUrl: APP_URL_OPTS.appIndexUrl,
+      devUrl: APP_URL_OPTS.devUrl,
+    };
+    callback(isBlockedDesktopSessionRequest(ctx) ? { cancel: true } : {});
+  });
+  // Route external HTTPS requests from untrusted frames through connection-pinned public-IP
+  // validation (closing TOCTOU DNS rebinding) under a shared concurrency + aggregate memory
+  // budget, while letting trusted app frame requests pass through Chromium's network stack.
+  const pinnedHttpsBudget = createPinnedHttpsBudget();
+  session.defaultSession.protocol.handle("https", async (request) => {
+    const bridgePort = bridge.current?.port;
+    const bridgeOrigin = bridgePort ? `http://127.0.0.1:${bridgePort}` : undefined;
+    const decision = classifyDesktopHttpsRequest({
+      url: request.url,
+      method: request.method,
+      mode: request.mode,
+      destination: request.destination,
+      origin: request.headers.get("origin"),
+      referrer: request.referrer,
+      bridgeOrigin,
+      appIndexUrl: APP_URL_OPTS.appIndexUrl,
+      devUrl: APP_URL_OPTS.devUrl,
+    });
+    if (decision === "block") return Response.error();
+    if (decision === "passthrough") {
+      return net.fetch(request, { bypassCustomProtocolHandlers: true });
     }
-    callback({});
+    try {
+      const reqHeaders: Record<string, string> = {};
+      request.headers.forEach((value, key) => {
+        reqHeaders[key.toLowerCase()] = value;
+      });
+      const method = request.method.toUpperCase() === "HEAD" ? "HEAD" : "GET";
+      const res = await fetchPinnedPublicHttps(request.url, {
+        method,
+        headers: reqHeaders,
+        signal: request.signal,
+        budget: pinnedHttpsBudget,
+      });
+      return buildBudgetedHttpsResponse(res, method, request.signal);
+    } catch {
+      return Response.error();
+    }
   });
   // Read the login-shell environment off the main thread before the first IPC needs it.
   void warmLoginEnv();

@@ -24,6 +24,7 @@ import * as soundfonts from "@strudel/soundfonts";
 import * as Tone from "tone";
 import { AudioEngine, type SongFile } from "../../src/engine/engine";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS } from "../../src/engine/presets";
+import { installAudioAllocationGuards } from "../../shared/audio-budget.ts";
 
 declare global {
   interface Window {
@@ -63,6 +64,7 @@ const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectKeys = Object.keys;
 const _ObjectEntries = Object.entries;
 const _ObjectValues = Object.values;
+const _ReflectApply = Reflect.apply;
 const _WeakRef = globalThis.WeakRef;
 const _OfflineAudioContext = globalThis.OfflineAudioContext;
 const _MathImul = Math.imul;
@@ -76,6 +78,14 @@ const _btoa = globalThis.btoa.bind(globalThis);
 const _fromCharCode = String.fromCharCode;
 const _reseed = window.__omnisynthReseed;
 let _chordFn: ((s: string) => { voicing(): StrudelPattern }) | undefined;
+// Bound untrusted script AudioBuffer/OfflineAudioContext/decodeAudioData allocations under a
+// cumulative live 32M-sample budget (released on GC, rolled back on native failure) while
+// preserving @strudel/soundfonts null-on-error callback behavior and captured `_OfflineAudioContext`
+// for renderVoices()/renderTone() (subject to MAX_PAGE_STEREO_FRAMES).
+installAudioAllocationGuards({
+  soundfontNullOnError: true,
+  OfflineAudioContextCtor: _OfflineAudioContext,
+});
 
 const MAX_PAGE_RENDER_SECONDS = 3600;
 const MAX_PAGE_TAIL_SECONDS = 120;
@@ -363,7 +373,7 @@ function installTimeSpanBudgetGuard(): void {
           throw err;
         }
         if (activeSpanBudget !== null) activeSpanBudget -= est;
-        return origGet.call(this);
+        return _ReflectApply(origGet, this, []);
       },
     });
   }
@@ -382,7 +392,7 @@ function installTimeSpanBudgetGuard(): void {
             throw err;
           }
         }
-        return origIntersection.call(this, other);
+        return _ReflectApply(origIntersection, this, [other]);
       },
     });
   }
@@ -623,33 +633,6 @@ async function loadBanks(banks: string[]): Promise<void> {
 }
 
 /**
- * @strudel/soundfonts decodes zone data with decodeAudioData(buffer, resolve)
- * and no error callback, so a zone Chromium cannot decode (gm_vibraphone at D6
- * and above) left the note's promise pending forever and the render hung.
- * Settle such calls: the success callback gets null, the loader throws "no
- * soundfont buffer", and the note is skipped with a log line.
- */
-(() => {
-  const proto = BaseAudioContext.prototype;
-  const decode = proto.decodeAudioData;
-  proto.decodeAudioData = function (this: BaseAudioContext, data: ArrayBuffer, success?: DecodeSuccessCallback | null, failure?: DecodeErrorCallback | null) {
-    const promise = decode.call(this, data);
-    if (!success && !failure) return promise;
-    return promise.then(
-      (buffer) => {
-        success?.(buffer);
-        return buffer;
-      },
-      (error: DOMException) => {
-        if (failure) failure(error);
-        else success?.(null as unknown as AudioBuffer);
-        return null as unknown as AudioBuffer;
-      },
-    );
-  } as typeof proto.decodeAudioData;
-})();
-
-/**
  * Deterministic offline rendering. Superdough and Tone release finished voices
  * from `ended` handlers on the main thread (disconnect, cancelScheduledValues
  * at context.currentTime). A BiquadFilter or WaveShaper still rings after its
@@ -722,38 +705,50 @@ const awaitingIR = new Set<ConvolverNode>();
   const desc = _ObjectGetOwnPropertyDescriptor(ConvolverNode.prototype, "buffer");
   if (!create || !desc?.set || !desc.get) return;
   _ObjectDefineProperty(ConvolverNode.prototype, "buffer", {
-    configurable: true,
+    configurable: false,
     get(this: ConvolverNode) {
-      return desc.get!.call(this);
+      return _ReflectApply(desc.get!, this, []);
     },
     set(this: ConvolverNode, value: AudioBuffer | null) {
-      desc.set!.call(this, value);
+      _ReflectApply(desc.set!, this, [value]);
       if (value) awaitingIR.delete(this);
     },
   });
-  proto.createReverb = function (this: BaseAudioContext, ...args: unknown[]) {
-    const rawDuration = args[0];
-    const rawFade = args[1];
-    args[0] = clampReverbDuration(rawDuration);
-    args[1] = clampReverbFade(rawFade);
-    const convolver = create.apply(this, args);
-    if (rawDuration !== undefined) convolver.duration = args[0];
-    if (rawFade !== undefined) convolver.fade = args[1];
-    if (!args[4] && !convolver.buffer) awaitingIR.add(convolver);
-    const generate = convolver.generate;
-    convolver.generate = (...g: unknown[]) => {
-      const gDur = g[0];
-      const gFade = g[1];
-      g[0] = clampReverbDuration(gDur);
-      g[1] = clampReverbFade(gFade);
-      if (!g[4]) awaitingIR.add(convolver);
-      generate.apply(convolver, g);
-      if (gDur !== undefined) convolver.duration = g[0];
-      if (gFade !== undefined) convolver.fade = g[1];
-      if (convolver.buffer && g[4]) awaitingIR.delete(convolver);
-    };
-    return convolver;
-  };
+  _ObjectDefineProperty(proto, "createReverb", {
+    configurable: false,
+    writable: false,
+    enumerable: true,
+    value(this: BaseAudioContext, ...args: unknown[]) {
+      const rawDuration = args[0];
+      const rawFade = args[1];
+      args[0] = clampReverbDuration(rawDuration);
+      args[1] = clampReverbFade(rawFade);
+      const convolver = _ReflectApply(create, this, args);
+      if (rawDuration !== undefined) convolver.duration = args[0];
+      if (rawFade !== undefined) convolver.fade = args[1];
+      if (!args[4] && !convolver.buffer) awaitingIR.add(convolver);
+      const generate = convolver.generate;
+      if (typeof generate === "function") {
+        _ObjectDefineProperty(convolver, "generate", {
+          configurable: false,
+          writable: false,
+          enumerable: true,
+          value(...g: unknown[]) {
+            const gDur = g[0];
+            const gFade = g[1];
+            g[0] = clampReverbDuration(gDur);
+            g[1] = clampReverbFade(gFade);
+            if (!g[4]) awaitingIR.add(convolver);
+            _ReflectApply(generate, convolver, g);
+            if (gDur !== undefined) convolver.duration = g[0];
+            if (gFade !== undefined) convolver.fade = g[1];
+            if (convolver.buffer && g[4]) awaitingIR.delete(convolver);
+          },
+        });
+      }
+      return convolver;
+    },
+  });
 })();
 
 async function impulseResponsesReady(timeoutMs = 30000): Promise<void> {

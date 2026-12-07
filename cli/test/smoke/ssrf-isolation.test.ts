@@ -153,14 +153,21 @@ test("WebRTC UDP STUN and TCP TURN (including child iframe recovery) are blocked
   try {
     const res = await host.page.evaluate(
       async ({ uPort, tPort }) => {
-        const iframe = document.createElement("iframe");
-        document.body.append(iframe);
+        let iframeBlocked = false;
+        let iframeRTC = "undefined";
+        let iframeRtcCtor: typeof RTCPeerConnection | undefined;
+        try {
+          const iframe = document.createElement("iframe");
+          document.body.append(iframe);
+          iframeRtcCtor = (iframe.contentWindow as (Window & { RTCPeerConnection?: typeof RTCPeerConnection }) | null)?.RTCPeerConnection;
+          iframeRTC = typeof iframeRtcCtor;
+        } catch {
+          iframeBlocked = true;
+        }
         const mainRTC = typeof globalThis.RTCPeerConnection;
-        const iframeRTC = typeof (iframe.contentWindow as (Window & { RTCPeerConnection?: unknown }) | null)?.RTCPeerConnection;
         const mainWorker = typeof globalThis.Worker;
         const mainSharedWorker = typeof globalThis.SharedWorker;
-        const RTC = (globalThis as { RTCPeerConnection?: typeof RTCPeerConnection }).RTCPeerConnection
-          ?? (iframe.contentWindow as (Window & { RTCPeerConnection?: typeof RTCPeerConnection }) | null)?.RTCPeerConnection;
+        const RTC = (globalThis as { RTCPeerConnection?: typeof RTCPeerConnection }).RTCPeerConnection ?? iframeRtcCtor;
         if (RTC) {
           const pc = new RTC({
             iceServers: [
@@ -173,11 +180,12 @@ test("WebRTC UDP STUN and TCP TURN (including child iframe recovery) are blocked
           await new Promise((r) => setTimeout(r, 400));
           pc.close();
         }
-        return { mainRTC, iframeRTC, mainWorker, mainSharedWorker };
+        return { mainRTC, iframeBlocked, iframeRTC, mainWorker, mainSharedWorker };
       },
       { uPort: udpPort, tPort: tcpPort },
     );
     assert.equal(res.mainRTC, "undefined", "RTCPeerConnection must be disabled in the render page");
+    assert.equal(res.iframeBlocked, true, "creating child <iframe> elements must be blocked in the render page");
     assert.equal(res.iframeRTC, "undefined", "RTCPeerConnection must remain disabled in child about:blank iframes");
     assert.equal(res.mainWorker, "undefined", "Worker must be disabled in the render page to prevent worker WebRTC bypasses");
     assert.equal(res.mainSharedWorker, "undefined", "SharedWorker must be disabled in the render page");
@@ -515,5 +523,343 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     await browser.close();
     assetSrv.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist floods, and oversized Web Audio allocations", async (t) => {
+  const distStrudel = resolve("dist/strudel/index.html");
+  if (!existsSync(distStrudel)) {
+    t.skip("dist/strudel not built");
+    return;
+  }
+  const mime: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
+  const csp =
+    "default-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; script-src 'self' 'unsafe-eval' blob:; worker-src blob:; connect-src 'self' https: data: blob:; media-src 'self' https: data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors file: http://localhost:1420 http://127.0.0.1:1420";
+  const assetSrv = createServer((req, res) => {
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    const p = resolve("dist", pathname.replace(/^\/+/, ""));
+    if (!existsSync(p)) {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
+    res.setHeader("Content-Type", mime[extname(p)] ?? "application/octet-stream");
+    res.setHeader("Content-Security-Policy", csp);
+    res.end(readFileSync(p));
+  });
+  await new Promise<void>((ok) => assetSrv.listen(0, "127.0.0.1", ok));
+  const port = (assetSrv.address() as { port: number }).port;
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-strudel-sec-"));
+  const parentHtml = join(dir, "parent.html");
+  writeFileSync(
+    parentHtml,
+    `<!doctype html><html><body><script>window.__strudelReady = new Promise((r) => { const onMsg = (e) => { if (e.data?.channel === "omnisynth-strudel" && e.data?.type === "ready") { window.removeEventListener("message", onMsg); r(true); } }; window.addEventListener("message", onMsg); });</script><iframe id="f" sandbox="allow-scripts allow-same-origin" allow="autoplay" src="http://127.0.0.1:${port}/strudel/index.html"></iframe></body></html>`,
+  );
+  const browser = await chromium.launch({
+    headless: true,
+    args: ["--autoplay-policy=no-user-gesture-required", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
+  });
+  try {
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    await page.goto(`file://${parentHtml}`);
+    const evalStrudel = (id: number, code: string) =>
+      page.evaluate(
+        async ([reqId, src]) => {
+          await Promise.race([
+            (window as unknown as { __strudelReady: Promise<boolean> }).__strudelReady,
+            new Promise((_r, rej) => setTimeout(() => rej(new Error("strudel ready timeout")), 15000)),
+          ]);
+          const frameWin = (document.getElementById("f") as HTMLIFrameElement).contentWindow!;
+          return new Promise<{ ok: boolean; error?: string; state?: { playing: boolean; error: string | null; events: number } }>((resolveRes) => {
+            const timer = setTimeout(() => resolveRes({ ok: false, error: "timeout" }), 15000);
+            const onMsg = (e: MessageEvent) => {
+              if (e.data?.channel === "omnisynth-strudel" && e.data?.type === "reply" && e.data?.id === reqId) {
+                clearTimeout(timer);
+                window.removeEventListener("message", onMsg);
+                resolveRes(e.data as { ok: boolean; error?: string; state?: { playing: boolean; error: string | null; events: number } });
+              }
+            };
+            window.addEventListener("message", onMsg);
+            frameWin.postMessage({ channel: "omnisynth-strudel", id: reqId, operation: reqId, action: "evaluate", code: src }, "*");
+          });
+        },
+        [id, code] as const,
+      );
+
+    // 1. Child-iframe escape, HTML injection, DOMParser, WebRTC/Worker, oversized & cumulative
+    // Web Audio allocations, GC budget release, and pre-decode decodeAudioData bounds.
+    const r1 = await evalStrudel(
+      1,
+      `
+      if (typeof RTCPeerConnection !== 'undefined' || typeof Worker !== 'undefined' || typeof DOMParser !== 'undefined' || typeof initStrudel !== 'undefined') throw new Error('GLOBALS_NOT_DISABLED');
+      let iframeBlocked = false;
+      try { document.createElement('iframe'); } catch { iframeBlocked = true; }
+      if (!iframeBlocked) throw new Error('IFRAME_NOT_BLOCKED');
+      let iframeNsBlocked = false;
+      try { document.createElementNS('http://www.w3.org/1999/xhtml', 'IFRAME'); } catch { iframeNsBlocked = true; }
+      if (!iframeNsBlocked) throw new Error('IFRAMENS_NOT_BLOCKED');
+      let htmlBlocked = false;
+      try { document.body.innerHTML = '<iframe></iframe>'; } catch { htmlBlocked = true; }
+      if (!htmlBlocked) throw new Error('INNERHTML_NOT_BLOCKED');
+      let oacBlocked = false;
+      try { new OfflineAudioContext(16, 16 * 1024 * 1024, 44100); } catch { oacBlocked = true; }
+      if (!oacBlocked) throw new Error('OAC_POS_NOT_BLOCKED');
+      let oacNegBlocked = false;
+      try { new OfflineAudioContext(1, -1, 44100); } catch { oacNegBlocked = true; }
+      if (!oacNegBlocked) throw new Error('OAC_NEG_NOT_BLOCKED');
+      let oacOptsBlocked = false;
+      try { new OfflineAudioContext({ numberOfChannels: 16, length: 16 * 1024 * 1024, sampleRate: 44100 }); } catch { oacOptsBlocked = true; }
+      if (!oacOptsBlocked) throw new Error('OAC_OPTS_NOT_BLOCKED');
+      let bufBlocked = false;
+      try { getAudioContext().createBuffer(16, 16 * 1024 * 1024, 44100); } catch { bufBlocked = true; }
+      if (!bufBlocked) throw new Error('CREATEBUFFER_NOT_BLOCKED');
+      let bufNegBlocked = false;
+      try { getAudioContext().createBuffer(1, -1, 44100); } catch { bufNegBlocked = true; }
+      if (!bufNegBlocked) throw new Error('CREATEBUFFER_NEG_NOT_BLOCKED');
+      let abBlocked = false;
+      try { new AudioBuffer({ numberOfChannels: 16, length: 16 * 1024 * 1024, sampleRate: 44100 }); } catch { abBlocked = true; }
+      if (!abBlocked) throw new Error('AUDIOBUFFER_NOT_BLOCKED');
+      // Overlapping look-ahead re-queries of the same cycle-0 onset must not falsely hush.
+      const base = stack(s("sbd*4").crush(4), s("white*4").room(0.2));
+      base
+      `,
+    );
+    assert.equal(r1.ok, true, r1.error ?? "");
+
+    // 1b. Verify cumulative live sample budget, rollback on native failure, GC release, and pre-decode decodeAudioData bounds inside the Strudel frame.
+    const strudelFrame = page.frames().find((f) => f !== page.mainFrame());
+    assert.ok(strudelFrame, "strudel iframe present");
+    // Strudel runs cross-origin (OOPIF), so attach CDP to the iframe target itself to trigger V8 GC in its isolate.
+    const cdp = await page.context().newCDPSession(strudelFrame!);
+    const budgetCheck1 = await strudelFrame!.evaluate(async () => {
+      const ac = new OfflineAudioContext(1, 128, 44100);
+      // Failed native allocation (invalid sampleRate 0) must roll back without consuming budget.
+      let failedNativeThrew = false;
+      try {
+        ac.createBuffer(1, 20_000_000, 0);
+      } catch {
+        failedNativeThrew = true;
+      }
+      // Retain two individually permitted 15M-sample buffers (30M live); a third 5M allocation must throw.
+      const retained: AudioBuffer[] = [
+        ac.createBuffer(1, 15_000_000, 44100),
+        new AudioBuffer({ numberOfChannels: 1, length: 15_000_000, sampleRate: 44100 }),
+      ];
+      (globalThis as Record<string, unknown>).__testRetainedAudio = retained;
+      let cumulativeBlocked = false;
+      try {
+        ac.createBuffer(1, 5_000_000, 44100);
+      } catch {
+        cumulativeBlocked = true;
+      }
+      // Crafted 44-byte WAV claiming 64M samples must be rejected pre-decode.
+      const bigWav = new ArrayBuffer(44);
+      const dv = new DataView(bigWav);
+      [0x52, 0x49, 0x46, 0x46].forEach((b, i) => dv.setUint8(i, b));
+      dv.setUint32(4, 36 + 128_000_000, true);
+      [0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20].forEach((b, i) => dv.setUint8(8 + i, b));
+      dv.setUint32(16, 16, true);
+      dv.setUint16(20, 1, true);
+      dv.setUint16(22, 1, true);
+      dv.setUint32(24, 44100, true);
+      dv.setUint32(28, 88200, true);
+      dv.setUint16(32, 2, true);
+      dv.setUint16(34, 16, true);
+      [0x64, 0x61, 0x74, 0x61].forEach((b, i) => dv.setUint8(36 + i, b));
+      dv.setUint32(40, 128_000_000, true);
+      let decodeWavBlocked = false;
+      try {
+        await ac.decodeAudioData(bigWav);
+      } catch {
+        decodeWavBlocked = true;
+      }
+      // Crafted FLAC header claiming 64M samples must be rejected pre-decode.
+      const bigFlac = new Uint8Array(42);
+      bigFlac.set([0x66, 0x4c, 0x61, 0x43, 0x80, 0x00, 0x00, 0x22], 0);
+      // STREAMINFO: sr=44100 (0x0ac44), ch=2 (1), bps=16 (15), totalSamples=32_000_001 -> 64_000_002 samples
+      bigFlac[18] = 0x0a;
+      bigFlac[19] = 0xc4;
+      bigFlac[20] = 0x42; // low nibble sr=4, ch-1=1 -> 0b0100_001_0
+      bigFlac[21] = 0xf0; // bps=15, top 4 bits totalSamples=0
+      new DataView(bigFlac.buffer).setUint32(22, 32_000_001, false);
+      let decodeFlacBlocked = false;
+      try {
+        await ac.decodeAudioData(bigFlac.buffer);
+      } catch {
+        decodeFlacBlocked = true;
+      }
+      // Valid small 128-sample PCM WAV must still decode cleanly (128 samples fits remaining 2M budget).
+      const smallWav = new ArrayBuffer(44 + 256);
+      const sdv = new DataView(smallWav);
+      [0x52, 0x49, 0x46, 0x46].forEach((b, i) => sdv.setUint8(i, b));
+      sdv.setUint32(4, 36 + 256, true);
+      [0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20].forEach((b, i) => sdv.setUint8(8 + i, b));
+      sdv.setUint32(16, 16, true);
+      sdv.setUint16(20, 1, true);
+      sdv.setUint16(22, 1, true);
+      sdv.setUint32(24, 44100, true);
+      sdv.setUint32(28, 88200, true);
+      sdv.setUint16(32, 2, true);
+      sdv.setUint16(34, 16, true);
+      [0x64, 0x61, 0x74, 0x61].forEach((b, i) => sdv.setUint8(36 + i, b));
+      sdv.setUint32(40, 256, true);
+      const decodedSmall = await ac.decodeAudioData(smallWav);
+      const smallDecodedLen = decodedSmall.length;
+      // Release retained buffers so GC can reclaim their 30M-sample reservation.
+      delete (globalThis as Record<string, unknown>).__testRetainedAudio;
+      return { failedNativeThrew, cumulativeBlocked, decodeWavBlocked, decodeFlacBlocked, smallDecodedLen };
+    });
+    assert.equal(budgetCheck1.failedNativeThrew, true);
+    assert.equal(budgetCheck1.cumulativeBlocked, true, "retained buffers hitting 32M cumulative budget must block further allocations");
+    assert.equal(budgetCheck1.decodeWavBlocked, true, "oversized WAV must be rejected before native decodeAudioData");
+    assert.equal(budgetCheck1.decodeFlacBlocked, true, "oversized FLAC must be rejected before native decodeAudioData");
+    assert.equal(budgetCheck1.smallDecodedLen, 128, "valid small WAV must decode cleanly");
+
+    // Force V8 GC and verify discarded 30M-sample buffers release budget so another 20M allocation succeeds (50M lifetime total > 32M).
+    let gcReleased = false;
+    for (let attempt = 0; attempt < 6 && !gcReleased; attempt++) {
+      await cdp.send("HeapProfiler.collectGarbage");
+      await new Promise((r) => setTimeout(r, 50));
+      gcReleased = await strudelFrame!.evaluate(() => {
+        try {
+          const b = new AudioBuffer({ numberOfChannels: 1, length: 20_000_000, sampleRate: 44100 });
+          return b.length === 20_000_000;
+        } catch {
+          return false;
+        }
+      });
+    }
+    await cdp.detach();
+    assert.equal(gcReleased, true, "discarded audio buffers must release budget after GC so lifetime allocations > 32M are not permanently blocked");
+
+    // 2. Post-cycle-1 explosion (silent on cycle 0, 12,000 events/cycle on cycle 1) must trip live guard and auto-hush.
+    const r2 = await evalStrudel(
+      2,
+      `
+      setcps(4)
+      cat(silence, stack(...Array(60).fill(s("sbd").fast(200))))
+      `,
+    );
+    assert.equal(r2.ok, true, r2.error ?? "");
+    const tripped = await page.evaluate(
+      () =>
+        new Promise<{ playing: boolean; error: string | null }>((resolveRes) => {
+          const timer = setTimeout(() => resolveRes({ playing: true, error: null }), 4000);
+          const onMsg = (e: MessageEvent) => {
+            if (e.data?.channel === "omnisynth-strudel" && e.data?.type === "meter" && e.data?.playing === false && typeof e.data?.error === "string") {
+              clearTimeout(timer);
+              window.removeEventListener("message", onMsg);
+              resolveRes({ playing: e.data.playing, error: e.data.error });
+            }
+          };
+          window.addEventListener("message", onMsg);
+        }),
+    );
+    assert.equal(tripped.playing, false, "post-cycle-1 runaway pattern must auto-hush");
+    assert.match(tripped.error ?? "", /safety limit/i);
+
+    // 3. Calling `.play()` directly on a runaway pattern during evaluate(code, false) must NOT bypass queryBounded.
+    const r3 = await evalStrudel(3, `s("sbd*1073741824").late(0.5).play()`);
+    assert.equal(r3.ok, false, "runaway .play() pattern must be rejected");
+    assert.equal(r3.state?.playing, false, "runaway .play() pattern must not start playback");
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    assetSrv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative audio OOMs, and oversized decodeAudioData", async () => {
+  const host = await openRenderHost({ offline: true, allowUrl: urlPolicy([]) });
+  try {
+    await host.fresh();
+    const check = await host.page.evaluate(() =>
+      window.omnisynthRender.check({
+        code: `
+          let iframeBlocked = false;
+          try { document.createElement('iframe'); } catch { iframeBlocked = true; }
+          if (!iframeBlocked) throw new Error('CLI_IFRAME_NOT_BLOCKED');
+          let htmlBlocked = false;
+          try { document.body.innerHTML = '<iframe></iframe>'; } catch { htmlBlocked = true; }
+          if (!htmlBlocked) throw new Error('CLI_INNERHTML_NOT_BLOCKED');
+          if (typeof DOMParser !== 'undefined') throw new Error('CLI_DOMPARSER_PRESENT');
+          let oacBlocked = false;
+          try { new OfflineAudioContext(16, 16 * 1024 * 1024, 44100); } catch { oacBlocked = true; }
+          if (!oacBlocked) throw new Error('CLI_OAC_NOT_BLOCKED');
+          let oacNegBlocked = false;
+          try { new OfflineAudioContext(1, -1, 44100); } catch { oacNegBlocked = true; }
+          if (!oacNegBlocked) throw new Error('CLI_OAC_NEG_NOT_BLOCKED');
+          let abBlocked = false;
+          try { new AudioBuffer({ numberOfChannels: 16, length: 16 * 1024 * 1024, sampleRate: 44100 }); } catch { abBlocked = true; }
+          if (!abBlocked) throw new Error('CLI_AB_NOT_BLOCKED');
+          // Failed native allocation must roll back without charging budget.
+          const ac = new OfflineAudioContext(1, 128, 44100);
+          try { ac.createBuffer(1, 20000000, 0); } catch {}
+          // Retaining individually permitted buffers beyond cumulative 32M budget must be rejected.
+          const keep = [ac.createBuffer(1, 15000000, 44100), new AudioBuffer({ numberOfChannels: 1, length: 15000000, sampleRate: 44100 })];
+          let cumBlocked = false;
+          try { ac.createBuffer(1, 5000000, 44100); } catch { cumBlocked = true; }
+          if (!cumBlocked || keep.length !== 2) throw new Error('CLI_CUMULATIVE_NOT_BLOCKED');
+          s("sbd*2")
+        `,
+        cycles: 1,
+        seed: 0,
+      }),
+    );
+    assert.equal(check.ok, true, check.error ?? "");
+
+    // Verify decodeAudioData rejects crafted oversized WAV before native decoding while decoding a valid tiny WAV cleanly.
+    await host.fresh();
+    const decodeCheck = await host.page.evaluate(async () => {
+      const ac = new OfflineAudioContext(1, 128, 44100);
+      const bigWav = new ArrayBuffer(44);
+      const dv = new DataView(bigWav);
+      [0x52, 0x49, 0x46, 0x46].forEach((b, i) => dv.setUint8(i, b));
+      dv.setUint32(4, 36 + 128_000_000, true);
+      [0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20].forEach((b, i) => dv.setUint8(8 + i, b));
+      dv.setUint32(16, 16, true);
+      dv.setUint16(20, 1, true);
+      dv.setUint16(22, 1, true);
+      dv.setUint32(24, 44100, true);
+      dv.setUint32(28, 88200, true);
+      dv.setUint16(32, 2, true);
+      dv.setUint16(34, 16, true);
+      [0x64, 0x61, 0x74, 0x61].forEach((b, i) => dv.setUint8(36 + i, b));
+      dv.setUint32(40, 128_000_000, true);
+      let bigBlocked = false;
+      try {
+        await ac.decodeAudioData(bigWav);
+      } catch {
+        bigBlocked = true;
+      }
+      // Soundfont-style callback without error handler settles cleanly to null on rejected decode (never hangs).
+      const sfNull = await new Promise<AudioBuffer | null>((resolveCb) => {
+        void ac.decodeAudioData(bigWav.slice(0), (buf) => resolveCb(buf));
+      });
+      const smallWav = new ArrayBuffer(44 + 256);
+      const sdv = new DataView(smallWav);
+      [0x52, 0x49, 0x46, 0x46].forEach((b, i) => sdv.setUint8(i, b));
+      sdv.setUint32(4, 36 + 256, true);
+      [0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20].forEach((b, i) => sdv.setUint8(8 + i, b));
+      sdv.setUint32(16, 16, true);
+      sdv.setUint16(20, 1, true);
+      sdv.setUint16(22, 1, true);
+      sdv.setUint32(24, 44100, true);
+      sdv.setUint32(28, 88200, true);
+      sdv.setUint16(32, 2, true);
+      sdv.setUint16(34, 16, true);
+      [0x64, 0x61, 0x74, 0x61].forEach((b, i) => sdv.setUint8(36 + i, b));
+      sdv.setUint32(40, 256, true);
+      const small = await ac.decodeAudioData(smallWav);
+      return { bigBlocked, sfNull: sfNull === null, smallLen: small.length };
+    });
+    assert.equal(decodeCheck.bigBlocked, true, "CLI render page must reject oversized WAV before native decodeAudioData");
+    assert.equal(decodeCheck.sfNull, true, "soundfont callback without error handler must settle to null instead of hanging");
+    assert.equal(decodeCheck.smallLen, 128, "valid small WAV must decode cleanly in CLI render page");
+  } finally {
+    await host.close();
   }
 });

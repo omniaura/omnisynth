@@ -46,6 +46,7 @@ import {
 } from "../../electron/ipc-guard.ts";
 import {
   ANALYSER_FFT_SAMPLE_MULTIPLIER,
+  AUDIO_WORKLET_NODE_SAMPLES_PER_CHANNEL,
   AUDIOPARAM_SCALAR_EVENT_BLOCK,
   AUDIOPARAM_SCALAR_EVENT_SAMPLES,
   CONVOLVER_IR_SAMPLE_MULTIPLIER,
@@ -53,6 +54,7 @@ import {
   createLiveCycleOnsetTracker,
   DELAY_MIN_ACCOUNTED_CHANNELS,
   estimateEncodedAudioSamples,
+  MAX_AUDIO_WORKLET_NODE_BUSES,
   MAX_AUDIOPARAM_CURVE_EVENTS,
   MAX_AUDIOPARAM_CURVE_LENGTH,
   MAX_AUDIOPARAM_TIMELINE_EVENTS,
@@ -2765,4 +2767,248 @@ test("Pass 18 hardening: worklet lexer member/spread/ASI division tracking, pre-
   assert.ok(SCRIPT_PROCESSOR_BUFFER_MULTIPLIER >= 2);
   assert.ok(AUDIOPARAM_SCALAR_EVENT_SAMPLES >= 8);
   assert.ok(AUDIOPARAM_SCALAR_EVENT_BLOCK >= 16);
+});
+
+test("Pass 19 hardening: MP3/ADTS APETAGEX smuggling, MP4 forged timescale/stts/stsd/cmov/PCE bounds, and AudioWorkletNode constants", () => {
+  // 1. Mid-stream "APETAGEX" in MP3 must not terminate frame counting early.
+  {
+    // MPEG-1 Layer 3, 32 kbps, 44.1 kHz, mono -> frameSize = floor(144 * 32000 / 44100) = 104 bytes, 1152 samples/frame.
+    const mp3Frame = Buffer.alloc(104);
+    mp3Frame[0] = 0xff;
+    mp3Frame[1] = 0xfb;
+    mp3Frame[2] = 0x10;
+    mp3Frame[3] = 0xc0;
+    const ape = Buffer.from("APETAGEX");
+    const manyFrames = Buffer.concat(Array.from({ length: 1000 }, () => mp3Frame));
+    const smuggled = Buffer.concat([mp3Frame, ape, manyFrames]);
+    const est = estimateEncodedAudioSamples(smuggled, 32_000_000, 48_000);
+    assert.equal(est.ok, true);
+    assert.ok(est.samples >= 1001 * 1152, `MP3 APETAGEX undercounted: ${est.samples}`);
+    assert.equal(estimateEncodedAudioSamples(smuggled, 500_000, 48_000).ok, false);
+
+    // Legitimate small trailing APEv2 tag (<= 1024 bytes) still passes cleanly.
+    const smallTail = Buffer.concat([mp3Frame, mp3Frame, ape, Buffer.alloc(64)]);
+    const estSmall = estimateEncodedAudioSamples(smallTail, 32_000_000, 48_000);
+    assert.equal(estSmall.ok, true);
+    assert.ok(estSmall.samples >= 2 * 1152);
+  }
+
+  // 2. Mid-stream "APETAGEX" in ADTS AAC must not terminate frame counting early.
+  {
+    // ADTS 44.1 kHz (srIdx=4), mono (chCfg=1), frameSize=14, 1 block -> 1024 samples/frame.
+    const aacFrame = Buffer.alloc(14);
+    aacFrame[0] = 0xff;
+    aacFrame[1] = 0xf1;
+    aacFrame[2] = 0x50;
+    aacFrame[3] = 0x40;
+    aacFrame[4] = 0x01;
+    aacFrame[5] = 0xdf;
+    aacFrame[6] = 0xfc;
+    const ape = Buffer.from("APETAGEX");
+    const smuggled = Buffer.concat([aacFrame, ape, ...Array.from({ length: 1000 }, () => aacFrame)]);
+    const est = estimateEncodedAudioSamples(smuggled, 32_000_000, 48_000);
+    assert.equal(est.ok, true);
+    assert.ok(est.samples >= 1001 * 1024, `ADTS APETAGEX undercounted: ${est.samples}`);
+    assert.equal(estimateEncodedAudioSamples(smuggled, 500_000, 48_000).ok, false);
+
+    const smallTail = Buffer.concat([aacFrame, aacFrame, ape, Buffer.alloc(64)]);
+    const estSmall = estimateEncodedAudioSamples(smallTail, 32_000_000, 48_000);
+    assert.equal(estSmall.ok, true);
+  }
+
+  // 3. Synthetic MP4 helper covering forged timescale/stts/stsd/esds/dOps/dfLa/cmov/PCM.
+  const box = (type: string, ...parts: Buffer[]): Buffer => {
+    const body = Buffer.concat(parts);
+    const out = Buffer.alloc(8 + body.length);
+    out.writeUInt32BE(out.length, 0);
+    out.write(type, 4, 4, "ascii");
+    body.copy(out, 8);
+    return out;
+  };
+  const makeMp4 = (opts: {
+    mvhdTs: number;
+    mvhdDur: number;
+    mdhdTs: number;
+    mdhdDur: number;
+    fourcc: string;
+    stsdCh: number;
+    stsdSr: number;
+    codecChild?: Buffer;
+    sttsCount: number;
+    sttsDelta: number;
+    stszFixed?: number;
+    stszCount: number;
+    extraMoovChild?: Buffer;
+  }): Buffer => {
+    const ftyp = box("ftyp", Buffer.from("isom\x00\x00\x02\x00isommp41", "latin1"));
+    const mvhd = Buffer.alloc(20);
+    mvhd.writeUInt32BE(opts.mvhdTs, 12);
+    mvhd.writeUInt32BE(opts.mvhdDur, 16);
+    const mdhd = Buffer.alloc(20);
+    mdhd.writeUInt32BE(opts.mdhdTs, 12);
+    mdhd.writeUInt32BE(opts.mdhdDur, 16);
+    const hdlr = Buffer.alloc(16);
+    hdlr.write("soun", 8, 4, "ascii");
+    const entryHdr = Buffer.alloc(28);
+    entryHdr.writeUInt16BE(opts.stsdCh, 16);
+    entryHdr.writeUInt16BE(16, 18);
+    entryHdr.writeUInt16BE(opts.stsdSr, 24);
+    const sampleEntry = box(opts.fourcc, entryHdr, ...(opts.codecChild ? [opts.codecChild] : []));
+    const stsdHdr = Buffer.alloc(8);
+    stsdHdr.writeUInt32BE(1, 4);
+    const stsd = box("stsd", stsdHdr, sampleEntry);
+    const sttsBody = Buffer.alloc(16);
+    sttsBody.writeUInt32BE(1, 4);
+    sttsBody.writeUInt32BE(opts.sttsCount, 8);
+    sttsBody.writeUInt32BE(opts.sttsDelta, 12);
+    const stts = box("stts", sttsBody);
+    const stszBody = Buffer.alloc(12);
+    stszBody.writeUInt32BE(opts.stszFixed ?? 0, 4);
+    stszBody.writeUInt32BE(opts.stszCount, 8);
+    const stsz = box("stsz", stszBody);
+    const stbl = box("stbl", stsd, stts, stsz);
+    const minf = box("minf", stbl);
+    const mdia = box("mdia", box("mdhd", mdhd), box("hdlr", hdlr), minf);
+    const trak = box("trak", mdia);
+    const moov = box("moov", box("mvhd", mvhd), trak, ...(opts.extraMoovChild ? [opts.extraMoovChild] : []));
+    return Buffer.concat([ftyp, moov]);
+  };
+  const makeEsds = (aot: number, srIdx: number, chCfg: number): Buffer => {
+    const b0 = ((aot & 0x1f) << 3) | ((srIdx >> 1) & 0x07);
+    const b1 = ((srIdx & 1) << 7) | ((chCfg & 0x0f) << 3);
+    const decSpec = Buffer.from([0x05, 0x02, b0, b1]);
+    const decCfg = Buffer.concat([Buffer.from([0x04, 13 + decSpec.length, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), decSpec]);
+    const esDescr = Buffer.concat([Buffer.from([0x03, 3 + decCfg.length, 0, 1, 0]), decCfg]);
+    return box("esds", Buffer.alloc(4), esDescr);
+  };
+
+  // 3a. Forged 1e9 timescale + stts delta=1 + forged stsd.channels=1 on 5.1 AAC (esds chCfg=6, sr=44100, 500 packets).
+  {
+    const forgedAac = makeMp4({
+      mvhdTs: 1_000_000_000,
+      mvhdDur: 1,
+      mdhdTs: 1_000_000_000,
+      mdhdDur: 1,
+      fourcc: "mp4a",
+      stsdCh: 1,
+      stsdSr: 44100,
+      codecChild: makeEsds(2, 4, 6),
+      sttsCount: 500,
+      sttsDelta: 1,
+      stszCount: 500,
+    });
+    const est = estimateEncodedAudioSamples(forgedAac, 32_000_000, 48_000);
+    assert.equal(est.ok, true);
+    assert.ok(est.samples >= 500 * 1024 * 6, `forged MP4 AAC undercounted: ${est.samples}`);
+    assert.equal(estimateEncodedAudioSamples(forgedAac, 2_000_000, 48_000).ok, false);
+  }
+
+  // 3b. Opus MP4 with forged stsd.channels=1 + dOps ch=6 + forged timescale/stts.
+  {
+    const dOps = box("dOps", Buffer.from([0, 6, 0, 0, 0, 0, 0xbb, 0x80, 0, 0, 0]));
+    const forgedOpus = makeMp4({
+      mvhdTs: 1_000_000_000,
+      mvhdDur: 1,
+      mdhdTs: 1_000_000_000,
+      mdhdDur: 1,
+      fourcc: "Opus",
+      stsdCh: 1,
+      stsdSr: 48000,
+      codecChild: dOps,
+      sttsCount: 200,
+      sttsDelta: 1,
+      stszCount: 200,
+    });
+    const est = estimateEncodedAudioSamples(forgedOpus, 32_000_000, 48_000);
+    assert.equal(est.ok, true);
+    assert.ok(est.samples >= 200 * 5760 * 6, `forged MP4 Opus undercounted: ${est.samples}`);
+    assert.equal(estimateEncodedAudioSamples(forgedOpus, 2_000_000, 48_000).ok, false);
+  }
+
+  // 3c. FLAC MP4 with forged stsd.channels=1 + dfLa STREAMINFO ch=6, sr=48000, totalSamples=480000.
+  {
+    const si = Buffer.alloc(34);
+    si.writeUInt16BE(4096, 2); // maxBlockSize
+    // sr=48000 (0x0bb80), ch=6 (ch-1=5), bps=16 (15), totalSamples=480000
+    si[10] = 0x0b;
+    si[11] = 0xb8;
+    si[12] = 0x0a; // low nibble sr=0, ch-1=5 (101) -> 0b0000_101_0
+    si[13] = 0xf0;
+    si.writeUInt32BE(480_000, 14);
+    const dfLa = box("dfLa", Buffer.alloc(4), Buffer.from([0x80, 0x00, 0x00, 0x22]), si);
+    const forgedFlac = makeMp4({
+      mvhdTs: 1_000_000_000,
+      mvhdDur: 1,
+      mdhdTs: 1_000_000_000,
+      mdhdDur: 1,
+      fourcc: "fLaC",
+      stsdCh: 1,
+      stsdSr: 48000,
+      codecChild: dfLa,
+      sttsCount: 100,
+      sttsDelta: 1,
+      stszCount: 100,
+    });
+    const est = estimateEncodedAudioSamples(forgedFlac, 32_000_000, 48_000);
+    assert.equal(est.ok, true);
+    assert.ok(est.samples >= 480_000 * 6, `forged MP4 FLAC undercounted: ${est.samples}`);
+  }
+
+  // 3d. AAC MP4 with esds PCE (channelConfiguration=0) and compressed cmov must fail closed.
+  {
+    const pceMp4 = makeMp4({
+      mvhdTs: 48000,
+      mvhdDur: 48000,
+      mdhdTs: 48000,
+      mdhdDur: 48000,
+      fourcc: "mp4a",
+      stsdCh: 2,
+      stsdSr: 48000,
+      codecChild: makeEsds(2, 3, 0),
+      sttsCount: 10,
+      sttsDelta: 1024,
+      stszCount: 10,
+    });
+    assert.equal(estimateEncodedAudioSamples(pceMp4, 32_000_000, 48_000).ok, false, "MP4 esds PCE must fail closed");
+
+    const cmovMp4 = makeMp4({
+      mvhdTs: 48000,
+      mvhdDur: 48000,
+      mdhdTs: 48000,
+      mdhdDur: 48000,
+      fourcc: "mp4a",
+      stsdCh: 2,
+      stsdSr: 48000,
+      codecChild: makeEsds(2, 3, 2),
+      sttsCount: 10,
+      sttsDelta: 1024,
+      stszCount: 10,
+      extraMoovChild: box("cmov", Buffer.alloc(16)),
+    });
+    assert.equal(estimateEncodedAudioSamples(cmovMp4, 32_000_000, 48_000).ok, false, "MP4 cmov must fail closed");
+  }
+
+  // 3e. Valid 16-bit stereo PCM (sowt) MP4 must estimate accurately without inflating bytes-per-sample.
+  {
+    const pcmMp4 = makeMp4({
+      mvhdTs: 48000,
+      mvhdDur: 1000,
+      mdhdTs: 48000,
+      mdhdDur: 1000,
+      fourcc: "sowt",
+      stsdCh: 2,
+      stsdSr: 48000,
+      sttsCount: 1000,
+      sttsDelta: 1,
+      stszFixed: 4,
+      stszCount: 1000,
+    });
+    const est = estimateEncodedAudioSamples(pcmMp4, 32_000_000, 48_000);
+    assert.equal(est.ok, true);
+    assert.equal(est.samples, 2000);
+  }
+
+  // 4. AudioWorkletNode constants are positive and bounded.
+  assert.ok(AUDIO_WORKLET_NODE_SAMPLES_PER_CHANNEL >= 1024);
+  assert.equal(MAX_AUDIO_WORKLET_NODE_BUSES, 32);
 });

@@ -415,6 +415,8 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
           reservedBytes += total;
         } catch (err) {
           chunks.length = 0;
+          if (!resEnded) res.destroy();
+          activeDecompressor?.destroy();
           finish(opts.makeBudgetError(err));
           return;
         }
@@ -431,7 +433,13 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
 
   if (encoding === "identity") {
     res.on("data", onOutputChunk);
-    res.on("end", onOutputEnd);
+    res.on("end", () => {
+      resEnded = true;
+      onOutputEnd();
+    });
+    res.on("close", () => {
+      if (!resEnded && !settled) finish(opts.makePrematureCloseError());
+    });
     res.on("error", (err) => finish(err));
     return;
   }

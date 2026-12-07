@@ -626,12 +626,17 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
             try {
               for (let i = 0; i < 16; i++) {
                 const ct = gl.createTexture();
+                if (!ct) break;
                 gl.bindTexture(gl.TEXTURE_2D, ct);
                 gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 4096, 4096, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+                if (gl.getError() !== gl.NO_ERROR || gl.isContextLost()) {
+                  gl.deleteTexture(ct);
+                  break;
+                }
                 tmp.push(ct);
               }
             } catch {}
-            const n = tmp.length;
+            if (gl.isContextLost()) throw new Error("HYDRA_WEBGL_CONTEXT_LOST_DURING_PROBE");
             for (const ct of tmp) gl.deleteTexture(ct);
             return n;
           };

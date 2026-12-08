@@ -734,10 +734,10 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
             // 4b) Calling deleteTransformFeedback on an active+paused unbound TransformFeedback fails with
             // INVALID_OPERATION and keeps its buffers alive in VRAM; budget must stay held until end+delete.
             const vs = gl.createShader(gl.VERTEX_SHADER);
-            gl.shaderSource(vs, "#version 300 es\\nout float v0;\\nout float v1;\\nvoid main(){v0=1.0;v1=2.0;gl_Position=vec4(0.0);}");
+            gl.shaderSource(vs, "#version 300 es\nout float v0;\nout float v1;\nvoid main(){v0=1.0;v1=2.0;gl_Position=vec4(0.0);}");
             gl.compileShader(vs);
             const fs = gl.createShader(gl.FRAGMENT_SHADER);
-            gl.shaderSource(fs, "#version 300 es\\nprecision mediump float;\\nout vec4 o;\\nvoid main(){o=vec4(1.0);}");
+            gl.shaderSource(fs, "#version 300 es\nprecision mediump float;\nout vec4 o;\nvoid main(){o=vec4(1.0);}");
             gl.compileShader(fs);
             const prog = gl.createProgram();
             gl.attachShader(prog, vs);

@@ -894,20 +894,36 @@ function decodeDataUrlBytes(
   if (payload.length > maxBytes * 3) {
     return { ok: false, reason: `data: image exceeds maximum input size (${maxBytes} bytes)` };
   }
-  let decodedStr: string;
-  try {
-    decodedStr = _decodeURIComponent(payload);
-  } catch {
-    decodedStr = payload;
+  const hexValue = (index: number): number => {
+    const c = _ReflectApply(_StringCharCodeAt, payload, [index]) as number;
+    if (c >= 0x30 && c <= 0x39) return c - 0x30;
+    if (c >= 0x41 && c <= 0x46) return c - 0x41 + 10;
+    if (c >= 0x61 && c <= 0x66) return c - 0x61 + 10;
+    return -1;
+  };
+  const out = new _Uint8Array(_MathMin(payload.length, maxBytes));
+  let length = 0;
+  for (let i = 0; i < payload.length; i++) {
+    const c = _ReflectApply(_StringCharCodeAt, payload, [i]) as number;
+    let value = c;
+    if (c === 0x25) {
+      if (i + 2 >= payload.length) return { ok: false, reason: "invalid percent-encoding in data: image URL" };
+      const high = hexValue(i + 1);
+      const low = hexValue(i + 2);
+      if (high < 0 || low < 0) return { ok: false, reason: "invalid percent-encoding in data: image URL" };
+      value = (high << 4) | low;
+      i += 2;
+    } else if (c > 0xff) {
+      return { ok: false, reason: "unsupported non-Latin-1 character in data: image URL" };
+    }
+    if (length >= maxBytes) {
+      return { ok: false, reason: `data: image exceeds maximum input size (${maxBytes} bytes)` };
+    }
+    out[length++] = value;
   }
-  if (decodedStr.length > maxBytes) {
-    return { ok: false, reason: `data: image exceeds maximum input size (${maxBytes} bytes)` };
-  }
-  const out = new _Uint8Array(decodedStr.length);
-  for (let i = 0; i < decodedStr.length; i++) {
-    out[i] = (_ReflectApply(_StringCharCodeAt, decodedStr, [i]) as number) & 0xff;
-  }
-  return { ok: true, bytes: out, isSvgMime };
+  const bytes = new _Uint8Array(length);
+  for (let i = 0; i < length; i++) bytes[i] = out[i];
+  return { ok: true, bytes, isSvgMime };
 }
 
 export interface InstallGraphicsGuardOptions {
@@ -3385,7 +3401,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       wrapMethod(delContainer, (orig) => {
         return function (this: unknown, obj: unknown) {
           const res = _ReflectApply(orig, this, arguments);
-          if (!isOwnedByContext(this, obj)) return res;
+            const owner = _ReflectApply(_WeakMapGet, resourceOwner, [obj as object]);
+            if (owner !== undefined && owner !== this) return res;
           // Per OpenGL ES 3.0 / WebGL2 spec, deleteTransformFeedback fails with INVALID_OPERATION
           // while the TransformFeedback is active (including paused), leaving it alive and retaining
           // its bound buffers in VRAM. Verify via isTransformFeedback() without consuming getError().

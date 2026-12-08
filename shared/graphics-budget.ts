@@ -3523,6 +3523,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   };
   const buildStyleTextWithReplacement = (styleRoot: unknown, targetNode: unknown, replacementText: string): string => {
     if (styleRoot === targetNode) return replacementText;
+    if (!origNodeFirstChildGet || !origNodeNextSiblingGet || !origNodeTextContentGet) {
       throw new _RangeError("HTMLStyleElement CSS rejected: style text inspection is unavailable.");
     }
     const anc: unknown[] = [];
@@ -3538,21 +3539,31 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       }
       return false;
     };
-    const walk = (node: unknown): string => {
-      if (node === targetNode) return replacementText;
+    let out = "";
+    const stack: unknown[] = [styleRoot];
+    let sp = 1;
+    while (sp > 0) {
+      const node = stack[--sp];
+      if (node === targetNode) {
+        out += replacementText;
+        continue;
+      }
       if (!inAnc(node)) {
         const t = _ReflectApply(origNodeTextContentGet, node, []);
-        return t == null ? "" : _String(t);
+        if (t != null) out += _String(t);
+        continue;
       }
-      let out = "";
+      const kids: unknown[] = [];
       let cur = _ReflectApply(origNodeFirstChildGet, node, []) as Node | null;
       while (cur) {
-        out += walk(cur);
+        kids[kids.length] = cur;
         cur = _ReflectApply(origNodeNextSiblingGet, cur, []) as Node | null;
       }
-      return out;
-    };
-    return walk(styleRoot);
+      for (let i = kids.length - 1; i >= 0; i--) {
+        stack[sp++] = kids[i];
+      }
+    }
+    return out;
   };
   const validateStyleAncestorsOnReplace = (targetNode: unknown, includeSelf: boolean, replacementText: string): boolean => {
     const styles = collectContainingStyleNodes(targetNode, includeSelf);

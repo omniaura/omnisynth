@@ -828,7 +828,9 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     let ins = "";
     for (let i = 0; i < inserted.length; i++) ins += readNodeText(inserted[i]);
     if (styleRoot === targetContainer && mode === "replaceChildren") return ins;
-    if (!origNodeFirstChildGet || !origNodeNextSiblingGet) return readNodeText(styleRoot) + ins;
+    if (!origNodeFirstChildGet || !origNodeNextSiblingGet) {
+      throw new _Error(`HTMLStyleElement CSS inspection is unavailable in ${label}.`);
+    }
     const expandSet: unknown[] = [];
     const addAncestors = (start: unknown) => {
       let cur = start;
@@ -843,64 +845,75 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
       const item = inserted[i];
       if (item && typeof item === "object") addAncestors(getParentElementSafe(item));
     }
-    const serialize = (node: unknown): string => {
+    let out = "";
+    const stack: unknown[] = [styleRoot];
+    let sp = 1;
+    while (sp > 0) {
+      const node = stack[--sp];
+      if (typeof node === "string") {
+        out += node;
+        continue;
+      }
       if (node === targetContainer) {
-        if (mode === "replaceChildren") return ins;
+        if (mode === "replaceChildren") {
+          out += ins;
+          continue;
+        }
+        const items: unknown[] = [];
         if (mode === "prepend") {
-          let rest = "";
+          items[items.length] = ins;
           let cur = _ReflectApply(origNodeFirstChildGet, node, []);
           while (cur) {
-            if (!hasInList(inserted, cur)) rest += serialize(cur);
+            if (!hasInList(inserted, cur)) items[items.length] = cur;
             cur = _ReflectApply(origNodeNextSiblingGet, cur, []);
           }
-          return ins + rest;
-        }
-        if (mode === "append" || mode === "appendChild") {
-          let head = "";
+        } else if (mode === "append" || mode === "appendChild") {
           let cur = _ReflectApply(origNodeFirstChildGet, node, []);
           while (cur) {
-            if (!hasInList(inserted, cur)) head += serialize(cur);
+            if (!hasInList(inserted, cur)) items[items.length] = cur;
             cur = _ReflectApply(origNodeNextSiblingGet, cur, []);
           }
-          return head + ins;
-        }
-        let out = "";
-        let placed = false;
-        let cur = _ReflectApply(origNodeFirstChildGet, node, []);
-        while (cur) {
-          if (cur === refNode) {
-            if (mode === "insertBefore" || mode === "before") {
-              out += ins;
-              placed = true;
-              if (!hasInList(inserted, cur)) out += serialize(cur);
-            } else if (mode === "after") {
-              if (!hasInList(inserted, cur)) out += serialize(cur);
-              out += ins;
-              placed = true;
-            } else if (mode === "replaceChild" || mode === "replaceWith" || mode === "removeChild") {
-              out += ins;
-              placed = true;
+          items[items.length] = ins;
+        } else {
+          let placed = false;
+          let cur = _ReflectApply(origNodeFirstChildGet, node, []);
+          while (cur) {
+            if (cur === refNode) {
+              if (mode === "insertBefore" || mode === "before") {
+                items[items.length] = ins;
+                placed = true;
+                if (!hasInList(inserted, cur)) items[items.length] = cur;
+              } else if (mode === "after") {
+                if (!hasInList(inserted, cur)) items[items.length] = cur;
+                items[items.length] = ins;
+                placed = true;
+              } else if (mode === "replaceChild" || mode === "replaceWith" || mode === "removeChild") {
+                items[items.length] = ins;
+                placed = true;
+              }
+            } else if (!hasInList(inserted, cur)) {
+              items[items.length] = cur;
             }
-          } else if (!hasInList(inserted, cur)) {
-            out += serialize(cur);
+            cur = _ReflectApply(origNodeNextSiblingGet, cur, []);
           }
-          cur = _ReflectApply(origNodeNextSiblingGet, cur, []);
+          if (!placed && mode === "insertBefore") items[items.length] = ins;
         }
-        if (!placed && mode === "insertBefore") out += ins;
-        return out;
+        for (let i = items.length - 1; i >= 0; i--) stack[sp++] = items[i];
+        continue;
       }
       if (!hasInList(expandSet, node)) {
-        return readNodeText(node);
+        out += readNodeText(node);
+        continue;
       }
-      let out = "";
+      const kids: unknown[] = [];
       let cur = _ReflectApply(origNodeFirstChildGet, node, []);
       while (cur) {
-        if (!hasInList(inserted, cur)) out += serialize(cur);
+        if (!hasInList(inserted, cur)) kids[kids.length] = cur;
         cur = _ReflectApply(origNodeNextSiblingGet, cur, []);
       }
-      return out;
-    };
-    return serialize(styleRoot);
+      for (let i = kids.length - 1; i >= 0; i--) stack[sp++] = kids[i];
+    }
+    return out;
   };
   const validateContainingStyles = (
     container: unknown,

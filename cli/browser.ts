@@ -558,7 +558,9 @@ export function initScript(seed: number): string {
     let ins = "";
     for (let i = 0; i < args.length; i++) ins += readStyleText(args[i]);
     if (styleRoot === targetContainer && (mode === "replaceChildren" || mode === "replaceNode")) return ins;
-    if (!origNodeFirstChildGet || !origNodeNextSiblingGet) return readStyleText(styleRoot) + ins;
+    if (!origNodeFirstChildGet || !origNodeNextSiblingGet) {
+      throw new Error("HTMLStyleElement CSS inspection is unavailable in the render host.");
+    }
     const expandSet = [];
     const addAnc = (start) => {
       let cur = start;
@@ -573,62 +575,75 @@ export function initScript(seed: number): string {
       const it = args[i];
       if (it && typeof it === "object") addAnc(getParentElementSafe(it));
     }
-    const serialize = (node) => {
-      if (node === targetContainer) {
-        if (mode === "replaceNode" || mode === "replaceChildren") return ins;
-        if (mode === "prepend") {
-          let rest = "";
-          let cur = _reflectApply(origNodeFirstChildGet, node, []);
-          while (cur) {
-            if (!hasInCliList(args, cur)) rest += serialize(cur);
-            cur = _reflectApply(origNodeNextSiblingGet, cur, []);
-          }
-          return ins + rest;
-        }
-        if (mode === "append" || mode === "appendChild") {
-          let head = "";
-          let cur = _reflectApply(origNodeFirstChildGet, node, []);
-          while (cur) {
-            if (!hasInCliList(args, cur)) head += serialize(cur);
-            cur = _reflectApply(origNodeNextSiblingGet, cur, []);
-          }
-          return head + ins;
-        }
-        let out = "";
-        let placed = false;
-        let cur = _reflectApply(origNodeFirstChildGet, node, []);
-        while (cur) {
-          if (cur === refNode) {
-            if (mode === "insertBefore" || mode === "before") {
-              out += ins;
-              placed = true;
-              if (!hasInCliList(args, cur)) out += serialize(cur);
-            } else if (mode === "after") {
-              if (!hasInCliList(args, cur)) out += serialize(cur);
-              out += ins;
-              placed = true;
-            } else if (mode === "replaceChild" || mode === "replaceWith" || mode === "removeChild") {
-              out += ins;
-              placed = true;
-            }
-          } else if (!hasInCliList(args, cur)) {
-            out += serialize(cur);
-          }
-          cur = _reflectApply(origNodeNextSiblingGet, cur, []);
-        }
-        if (!placed && mode === "insertBefore") out += ins;
-        return out;
+    let out = "";
+    const stack = [styleRoot];
+    let sp = 1;
+    while (sp > 0) {
+      const node = stack[--sp];
+      if (typeof node === "string") {
+        out += node;
+        continue;
       }
-      if (!hasInCliList(expandSet, node)) return readStyleText(node);
-      let out = "";
+      if (node === targetContainer) {
+        if (mode === "replaceNode" || mode === "replaceChildren") {
+          out += ins;
+          continue;
+        }
+        const items = [];
+        if (mode === "prepend") {
+          items[items.length] = ins;
+          let cur = _reflectApply(origNodeFirstChildGet, node, []);
+          while (cur) {
+            if (!hasInCliList(args, cur)) items[items.length] = cur;
+            cur = _reflectApply(origNodeNextSiblingGet, cur, []);
+          }
+        } else if (mode === "append" || mode === "appendChild") {
+          let cur = _reflectApply(origNodeFirstChildGet, node, []);
+          while (cur) {
+            if (!hasInCliList(args, cur)) items[items.length] = cur;
+            cur = _reflectApply(origNodeNextSiblingGet, cur, []);
+          }
+          items[items.length] = ins;
+        } else {
+          let placed = false;
+          let cur = _reflectApply(origNodeFirstChildGet, node, []);
+          while (cur) {
+            if (cur === refNode) {
+              if (mode === "insertBefore" || mode === "before") {
+                items[items.length] = ins;
+                placed = true;
+                if (!hasInCliList(args, cur)) items[items.length] = cur;
+              } else if (mode === "after") {
+                if (!hasInCliList(args, cur)) items[items.length] = cur;
+                items[items.length] = ins;
+                placed = true;
+              } else if (mode === "replaceChild" || mode === "replaceWith" || mode === "removeChild") {
+                items[items.length] = ins;
+                placed = true;
+              }
+            } else if (!hasInCliList(args, cur)) {
+              items[items.length] = cur;
+            }
+            cur = _reflectApply(origNodeNextSiblingGet, cur, []);
+          }
+          if (!placed && mode === "insertBefore") items[items.length] = ins;
+        }
+        for (let i = items.length - 1; i >= 0; i--) stack[sp++] = items[i];
+        continue;
+      }
+      if (!hasInCliList(expandSet, node)) {
+        out += readStyleText(node);
+        continue;
+      }
+      const kids = [];
       let cur = _reflectApply(origNodeFirstChildGet, node, []);
       while (cur) {
-        if (!hasInCliList(args, cur)) out += serialize(cur);
+        if (!hasInCliList(args, cur)) kids[kids.length] = cur;
         cur = _reflectApply(origNodeNextSiblingGet, cur, []);
       }
-      return out;
-    };
-    return serialize(styleRoot);
+      for (let i = kids.length - 1; i >= 0; i--) stack[sp++] = kids[i];
+    }
+    return out;
   };
   const validateCliContainingStyles = (container, includeSelf, mode, refNode, args) => {
     const styles = collectCliContainingStyles(container, includeSelf);

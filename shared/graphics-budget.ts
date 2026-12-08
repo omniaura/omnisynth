@@ -2204,7 +2204,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                 const u = new _URL(rawUrl, baseUrl);
                 resolved = _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, u, [])) : _String(u);
               } catch {
-                return null;
+                continue;
+              }
               }
             }
             urls[urls.length] = resolved;

@@ -279,8 +279,19 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
   hugePendingPng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52], 0);
   hugePendingPng.writeUInt32BE(16384, 16);
   hugePendingPng.writeUInt32BE(16384, 20);
+  const pad6mPng = Buffer.alloc(6 * 1024 * 1024);
+  valid1x1Png.copy(pad6mPng, 0);
+  let pad6mFetches = 0;
   const assetSrv = createServer((req, res) => {
     const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    if (pathname === "/img-test/pad-6m.png") {
+      pad6mFetches++;
+      res.setHeader("Content-Type", "image/png");
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Cache-Control", "no-store");
+      res.end(pad6mPng);
+      return;
+    }
     if (pathname === "/img-test/huge-pending.png") {
       res.setHeader("Content-Type", "image/png");
       res.setHeader("Access-Control-Allow-Origin", "*");
@@ -1043,6 +1054,32 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       } finally {
         window.removeEventListener("unhandledrejection", onUnhandled);
       }
+      // Malformed unresolvable srcset candidate is skipped while the usable candidate is still validated and decoded.
+      let malformedSrcsetOk = false;
+      const malformedSrcsetImg = new Image();
+      malformedSrcsetImg.srcset = `http://[::1 2x, ${new URL("/img-test/small-pending.png?malformed=1", location.href).href} 1x`;
+      try {
+        await malformedSrcsetImg.decode();
+        malformedSrcsetOk = malformedSrcsetImg.naturalWidth === 1 && malformedSrcsetImg.naturalHeight === 1;
+      } catch {
+        malformedSrcsetOk = false;
+      }
+      // Aggregate srcset inspection byte cap (50 MiB) + concurrent decode() coalescing on 12 distinct 6 MiB candidates (72 MiB > 50 MiB).
+      let srcsetAggBlocked = false;
+      let srcsetAggCoalesced = false;
+      const aggImg = new Image();
+      aggImg.srcset = Array.from(
+        { length: 12 },
+        (_, i) => `${new URL(`/img-test/pad-6m.png?k=${i}`, location.href).href} ${i + 1}x`,
+      ).join(", ");
+      const aggP1 = aggImg.decode();
+      const aggP2 = aggImg.decode();
+      srcsetAggCoalesced = aggP1 === aggP2;
+      const [aggR1, aggR2] = await Promise.allSettled([aggP1, aggP2]);
+      srcsetAggBlocked =
+        aggR1.status === "rejected" &&
+        aggR2.status === "rejected" &&
+        /exceeds maximum input size|aggregate/i.test(String(aggR1.reason));
       // SVG Blob must be rejected in createImageBitmap even with explicit small crop or resize options.
       const svgBlob = new Blob(["<svg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/>"], { type: "image/svg+xml" });
       let svgBlobCropBlocked = false;
@@ -1220,6 +1257,9 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         srcsetHugeBlocked,
         dualRejectBlocked,
         dualRejectUnhandled,
+        malformedSrcsetOk,
+        srcsetAggBlocked,
+        srcsetAggCoalesced,
         svgBlobCropBlocked,
         svgBlobResizeBlocked,
         hugeSvgCropBlocked,
@@ -1262,6 +1302,10 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.equal(bitmapCheck.srcsetHugeBlocked, true, "pending srcset-only oversized 16384x16384 PNG decode() must be rejected before decoding");
     assert.equal(bitmapCheck.dualRejectBlocked, true, "src !== currentSrc dual-failing decode() must reject");
     assert.equal(bitmapCheck.dualRejectUnhandled, false, "src !== currentSrc dual-failing decode() must not emit unhandledrejection");
+    assert.equal(bitmapCheck.malformedSrcsetOk, true, "srcset with malformed + valid candidate must skip malformed URL and decode valid candidate");
+    assert.equal(bitmapCheck.srcsetAggCoalesced, true, "concurrent decode() calls on the same pending image must coalesce");
+    assert.equal(bitmapCheck.srcsetAggBlocked, true, "12x6MiB srcset candidates must reject at the 50 MiB aggregate inspection budget");
+    assert.ok(pad6mFetches <= 11, `sequential aggregate cap + coalescing must avoid fetching all 12 candidates twice (got ${pad6mFetches})`);
     assert.equal(bitmapCheck.svgBlobCropBlocked, true, "SVG Blob crop createImageBitmap must be rejected");
     assert.equal(bitmapCheck.svgBlobResizeBlocked, true, "SVG Blob resize createImageBitmap must be rejected");
     assert.equal(bitmapCheck.hugeSvgCropBlocked, true, "16384x16384 SVG crop createImageBitmap must be rejected before rasterization");

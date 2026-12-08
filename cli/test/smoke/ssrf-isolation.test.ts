@@ -682,6 +682,30 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
           gl.deleteRenderbuffer(failRb);
           if (otherGl && foreignTex) otherGl.deleteTexture(foreignTex);
           if (measureMax64MTextures() !== baselineMax) throw new Error("HYDRA_WEBGL_PHANTOM_RETAINER_LEAK");
+          // 3b) Cross-context deleteTexture / deleteBuffer must NOT release VRAM accounting owned by gl.
+          if (otherGl) {
+            const ownTex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, ownTex);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 4096, 4096, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            const ownBuf1 = gl.createBuffer();
+            const ownBuf2 = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, ownBuf1);
+            gl.bufferData(gl.ARRAY_BUFFER, 32 * 1024 * 1024, gl.STATIC_DRAW);
+            gl.bindBuffer(gl.ARRAY_BUFFER, ownBuf2);
+            gl.bufferData(gl.ARRAY_BUFFER, 32 * 1024 * 1024, gl.STATIC_DRAW);
+            gl.bindTexture(gl.TEXTURE_2D, null);
+            gl.bindBuffer(gl.ARRAY_BUFFER, null);
+            // Deleting gl's resources on otherGl is a GL INVALID_OPERATION no-op and must keep all 128 MiB accounted.
+            otherGl.deleteTexture(ownTex);
+            otherGl.deleteBuffer(ownBuf1);
+            otherGl.deleteBuffer(ownBuf2);
+            while (otherGl.getError() !== otherGl.NO_ERROR) {}
+            if (measureMax64MTextures() !== baselineMax - 2) throw new Error("HYDRA_WEBGL_CROSS_CONTEXT_DELETE_BYPASS");
+            gl.deleteTexture(ownTex);
+            gl.deleteBuffer(ownBuf1);
+            gl.deleteBuffer(ownBuf2);
+            if (measureMax64MTextures() !== baselineMax) throw new Error("HYDRA_WEBGL_OWN_DELETE_RECOVERY_FAILED");
+          }
           // 4) WebGL2 failed bindBufferBase / bindBufferRange on invalid TF index must preserve pre-existing
           // INVALID_ENUM and never create a phantom retainer on the active TransformFeedback.
           if (typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext) {
@@ -707,6 +731,55 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
             gl.deleteBuffer(failTfBuf1);
             gl.deleteBuffer(failTfBuf2);
             if (measureMax64MTextures() !== baselineMax) throw new Error("HYDRA_WEBGL_TF_PHANTOM_RETAINER_LEAK");
+            // 4b) Calling deleteTransformFeedback on an active+paused unbound TransformFeedback fails with
+            // INVALID_OPERATION and keeps its buffers alive in VRAM; budget must stay held until end+delete.
+            const vs = gl.createShader(gl.VERTEX_SHADER);
+            gl.shaderSource(vs, "#version 300 es\\nout float v0;\\nout float v1;\\nvoid main(){v0=1.0;v1=2.0;gl_Position=vec4(0.0);}");
+            gl.compileShader(vs);
+            const fs = gl.createShader(gl.FRAGMENT_SHADER);
+            gl.shaderSource(fs, "#version 300 es\\nprecision mediump float;\\nout vec4 o;\\nvoid main(){o=vec4(1.0);}");
+            gl.compileShader(fs);
+            const prog = gl.createProgram();
+            gl.attachShader(prog, vs);
+            gl.attachShader(prog, fs);
+            gl.transformFeedbackVaryings(prog, ["v0", "v1"], gl.SEPARATE_ATTRIBS);
+            gl.linkProgram(prog);
+            if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+              const prevProg = gl.getParameter(gl.CURRENT_PROGRAM);
+              gl.useProgram(prog);
+              const tfActive = gl.createTransformFeedback();
+              const tfB0 = gl.createBuffer();
+              const tfB1 = gl.createBuffer();
+              gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, tfB0);
+              gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER, 32 * 1024 * 1024, gl.STATIC_DRAW);
+              gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, tfB1);
+              gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER, 32 * 1024 * 1024, gl.STATIC_DRAW);
+              gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, null);
+              gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tfActive);
+              gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, tfB0);
+              gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 1, tfB1);
+              gl.enable(gl.RASTERIZER_DISCARD);
+              gl.beginTransformFeedback(gl.POINTS);
+              gl.pauseTransformFeedback();
+              gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tfOther);
+              gl.deleteBuffer(tfB0);
+              gl.deleteBuffer(tfB1);
+              gl.deleteTransformFeedback(tfActive);
+              while (gl.getError() !== gl.NO_ERROR) {}
+              if (!gl.isTransformFeedback(tfActive)) throw new Error("HYDRA_WEBGL_ACTIVE_TF_UNEXPECTEDLY_DELETED");
+              if (measureMax64MTextures() !== baselineMax - 1) throw new Error("HYDRA_WEBGL_ACTIVE_TF_DELETE_BYPASS");
+              gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tfActive);
+              gl.resumeTransformFeedback();
+              gl.endTransformFeedback();
+              gl.disable(gl.RASTERIZER_DISCARD);
+              gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
+              gl.deleteTransformFeedback(tfActive);
+              gl.useProgram(prevProg);
+              if (measureMax64MTextures() !== baselineMax) throw new Error("HYDRA_WEBGL_ACTIVE_TF_CLEANUP_FAILED");
+            }
+            gl.deleteProgram(prog);
+            gl.deleteShader(vs);
+            gl.deleteShader(fs);
             gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
             gl.deleteTransformFeedback(tfFail);
             gl.deleteTransformFeedback(tfOther);
@@ -768,23 +841,114 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       smallCanvas.width = 4;
       smallCanvas.height = 4;
       const blob = await new Promise<Blob>((ok, rej) => smallCanvas.toBlob((b) => (b ? ok(b) : rej(new Error("no blob"))), "image/png"));
-      let blobOneSidedBlocked = false;
-      try {
-        const bm = await createImageBitmap(blob, { resizeWidth: 4096 });
-        bm.close();
-      } catch {
-        blobOneSidedBlocked = true;
-      }
-      let blobUnresizedBlocked = false;
-      try {
-        const bm = await createImageBitmap(blob);
-        bm.close();
-      } catch {
-        blobUnresizedBlocked = true;
-      }
+      // Valid small raster PNG Blob now resolves real IHDR dimensions so plain, one-sided resize, and explicit resize all work cleanly & stay capped.
+      const bmBlobPlain = await createImageBitmap(blob);
+      const rBlobPlain = { w: bmBlobPlain.width, h: bmBlobPlain.height };
+      bmBlobPlain.close();
+      const bmBlobOneSided = await createImageBitmap(blob, { resizeWidth: 4096 });
+      const rBlobOneSided = { w: bmBlobOneSided.width, h: bmBlobOneSided.height };
+      bmBlobOneSided.close();
       const bmBlobExplicit = await createImageBitmap(blob, { resizeWidth: 16, resizeHeight: 16 });
       const rBlob = { w: bmBlobExplicit.width, h: bmBlobExplicit.height };
       bmBlobExplicit.close();
+      // Oversized 16384x16384 PNG Blob (1 GiB RGBA uncompressed) must be rejected pre-decode across ALL createImageBitmap overloads AND HTMLImageElement.decode().
+      const hugePngHdr = new Uint8Array(33);
+      hugePngHdr.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52], 0);
+      new DataView(hugePngHdr.buffer).setUint32(16, 16384, false);
+      new DataView(hugePngHdr.buffer).setUint32(20, 16384, false);
+      const hugePngBlob = new Blob([hugePngHdr], { type: "image/png" });
+      let hugePngPlainBlocked = false;
+      try {
+        const bm = await createImageBitmap(hugePngBlob);
+        bm.close();
+      } catch {
+        hugePngPlainBlocked = true;
+      }
+      let hugePngCropBlocked = false;
+      try {
+        const bm = await createImageBitmap(hugePngBlob, 0, 0, 16, 16);
+        bm.close();
+      } catch {
+        hugePngCropBlocked = true;
+      }
+      let hugePngResizeBlocked = false;
+      try {
+        const bm = await createImageBitmap(hugePngBlob, { resizeWidth: 16, resizeHeight: 16 });
+        bm.close();
+      } catch {
+        hugePngResizeBlocked = true;
+      }
+      // HTMLImageElement.decode() must block oversized PNG via blob: URL (even after revokeObjectURL under connect-src 'none') and via data: URL.
+      let hugePngDecodeBlobBlocked = false;
+      const hugePngUrl = URL.createObjectURL(hugePngBlob);
+      const hugePngImg = new Image();
+      hugePngImg.src = hugePngUrl;
+      URL.revokeObjectURL(hugePngUrl);
+      try {
+        await hugePngImg.decode();
+      } catch (err) {
+        hugePngDecodeBlobBlocked = /rasterization area|exceeds/i.test(String(err));
+      }
+      let hugePngDecodeDataBlocked = false;
+      const hugePngDataImg = new Image();
+      let pngBin = "";
+      for (let i = 0; i < hugePngHdr.length; i++) pngBin += String.fromCharCode(hugePngHdr[i]);
+      hugePngDataImg.src = `data:image/png;base64,${btoa(pngBin)}`;
+      try {
+        await hugePngDataImg.decode();
+      } catch (err) {
+        hugePngDecodeDataBlocked = /rasterization area|exceeds/i.test(String(err));
+      }
+      // Mid-flight src swap TOCTOU during async blob decode() and two-faced setAttribute("src") coercion must be rejected.
+      let decodeSwapToctouBlocked = false;
+      const smallUrl = URL.createObjectURL(blob);
+      const swapImg = new Image();
+      swapImg.src = smallUrl;
+      const swapPromise = swapImg.decode();
+      const hugeSwapUrl = URL.createObjectURL(hugePngBlob);
+      swapImg.src = hugeSwapUrl;
+      try {
+        await swapPromise;
+      } catch (err) {
+        decodeSwapToctouBlocked = /changed during validation|rasterization area|exceeds/i.test(String(err));
+      }
+      URL.revokeObjectURL(smallUrl);
+      URL.revokeObjectURL(hugeSwapUrl);
+      let setAttrCoerceBlocked = false;
+      const coerceImg = new Image();
+      const cSmallUrl = URL.createObjectURL(blob);
+      const cHugeUrl = URL.createObjectURL(hugePngBlob);
+      let coerceCalls = 0;
+      coerceImg.setAttribute("src", {
+        toString() {
+          return coerceCalls++ === 0 ? cSmallUrl : cHugeUrl;
+        },
+      } as unknown as string);
+      try {
+        // Single coercion ensures the img actually received cSmallUrl (the first coercion) rather than cHugeUrl!
+        await coerceImg.decode();
+        setAttrCoerceBlocked = coerceCalls === 1 && coerceImg.src === cSmallUrl;
+      } catch {
+        setAttrCoerceBlocked = false;
+      }
+      URL.revokeObjectURL(cSmallUrl);
+      URL.revokeObjectURL(cHugeUrl);
+      // SVG Blob must be rejected in createImageBitmap even with explicit small crop or resize options.
+      const svgBlob = new Blob(["<svg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/>"], { type: "image/svg+xml" });
+      let svgBlobCropBlocked = false;
+      try {
+        const bm = await createImageBitmap(svgBlob, 0, 0, 16, 16);
+        bm.close();
+      } catch {
+        svgBlobCropBlocked = true;
+      }
+      let svgBlobResizeBlocked = false;
+      try {
+        const bm = await createImageBitmap(svgBlob, { resizeWidth: 16, resizeHeight: 16 });
+        bm.close();
+      } catch {
+        svgBlobResizeBlocked = true;
+      }
       // Oversized 16384x16384 SVG must be rejected even with small crop rect or small resize options
       // so Skia never rasterizes a 1 GiB backing surface before cropping/resizing.
       const hugeSvg = new Image();
@@ -928,9 +1092,18 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         r4,
         unresizedBlocked,
         emptyOptsBlocked,
-        blobOneSidedBlocked,
-        blobUnresizedBlocked,
+        rBlobPlain,
+        rBlobOneSided,
         rBlob,
+        hugePngPlainBlocked,
+        hugePngCropBlocked,
+        hugePngResizeBlocked,
+        hugePngDecodeBlobBlocked,
+        hugePngDecodeDataBlocked,
+        decodeSwapToctouBlocked,
+        setAttrCoerceBlocked,
+        svgBlobCropBlocked,
+        svgBlobResizeBlocked,
         hugeSvgCropBlocked,
         hugeSvgResizeBlocked,
         svgImgPlainBlocked,
@@ -953,9 +1126,18 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.ok(bitmapCheck.r4.w <= 4096 && bitmapCheck.r4.h <= 4096, `createImageBitmap proto-polluted uncapped: ${JSON.stringify(bitmapCheck.r4)}`);
     assert.equal(bitmapCheck.unresizedBlocked, true, "unresized oversized image must be rejected");
     assert.equal(bitmapCheck.emptyOptsBlocked, true, "empty-options oversized image must be rejected");
-    assert.equal(bitmapCheck.blobOneSidedBlocked, true, "one-sided Blob resize must be rejected");
-    assert.equal(bitmapCheck.blobUnresizedBlocked, true, "unresized Blob without dimensions must be rejected");
+    assert.deepEqual(bitmapCheck.rBlobPlain, { w: 4, h: 4 });
+    assert.ok(bitmapCheck.rBlobOneSided.w <= 4096 && bitmapCheck.rBlobOneSided.h <= 4096);
     assert.deepEqual(bitmapCheck.rBlob, { w: 16, h: 16 });
+    assert.equal(bitmapCheck.hugePngPlainBlocked, true, "16384x16384 PNG Blob plain createImageBitmap must be rejected");
+    assert.equal(bitmapCheck.hugePngCropBlocked, true, "16384x16384 PNG Blob crop createImageBitmap must be rejected");
+    assert.equal(bitmapCheck.hugePngResizeBlocked, true, "16384x16384 PNG Blob resize createImageBitmap must be rejected");
+    assert.equal(bitmapCheck.hugePngDecodeBlobBlocked, true, "16384x16384 PNG blob: URL HTMLImageElement.decode must be rejected");
+    assert.equal(bitmapCheck.hugePngDecodeDataBlocked, true, "16384x16384 PNG data: URL HTMLImageElement.decode must be rejected");
+    assert.equal(bitmapCheck.decodeSwapToctouBlocked, true, "mid-flight src swap TOCTOU during HTMLImageElement.decode must be rejected");
+    assert.equal(bitmapCheck.setAttrCoerceBlocked, true, "setAttribute('src') must coerce value only once");
+    assert.equal(bitmapCheck.svgBlobCropBlocked, true, "SVG Blob crop createImageBitmap must be rejected");
+    assert.equal(bitmapCheck.svgBlobResizeBlocked, true, "SVG Blob resize createImageBitmap must be rejected");
     assert.equal(bitmapCheck.hugeSvgCropBlocked, true, "16384x16384 SVG crop createImageBitmap must be rejected before rasterization");
     assert.equal(bitmapCheck.hugeSvgResizeBlocked, true, "16384x16384 SVG resize createImageBitmap must be rejected before rasterization");
     assert.equal(bitmapCheck.svgImgPlainBlocked, true, "SVGImageElement plain createImageBitmap must be rejected");
@@ -1469,6 +1651,57 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       } catch (err) {
         decodeForgedMp4Blocked = /budget|exceeds/i.test(String(err));
       }
+      // Streaming WAV (`data.size = 0` with 1 MiB 8-bit 8kHz mono payload -> ~5.5M samples @ 44.1kHz) must exceed remaining ~4M budget.
+      const streamWav = new Uint8Array(44 + 1_000_000);
+      const swdv = new DataView(streamWav.buffer);
+      streamWav.set([0x52, 0x49, 0x46, 0x46], 0);
+      swdv.setUint32(4, 36, true);
+      streamWav.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8);
+      swdv.setUint32(16, 16, true);
+      swdv.setUint16(20, 1, true);
+      swdv.setUint16(22, 1, true);
+      swdv.setUint32(24, 8000, true);
+      swdv.setUint32(28, 8000, true);
+      swdv.setUint16(32, 1, true);
+      swdv.setUint16(34, 8, true);
+      streamWav.set([0x64, 0x61, 0x74, 0x61], 36);
+      swdv.setUint32(40, 0, true);
+      let decodeStreamingWavBlocked = false;
+      try {
+        await ac.decodeAudioData(streamWav.buffer);
+      } catch (err) {
+        decodeStreamingWavBlocked = /budget|exceeds/i.test(String(err));
+      }
+      // WAVE_FORMAT_EXTENSIBLE (0xfffe) SubFormat MP3 (0x0055) with forged fmt.sr=48000, bps=64 hiding 1000 8kHz stereo MP3 frames (~6.35M samples @ 44.1kHz).
+      const extMp3Frames = 1000;
+      const extMp3Wav = new Uint8Array(68 + extMp3Frames * 72);
+      const edv = new DataView(extMp3Wav.buffer);
+      extMp3Wav.set([0x52, 0x49, 0x46, 0x46], 0);
+      edv.setUint32(4, extMp3Wav.length - 8, true);
+      extMp3Wav.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8);
+      edv.setUint32(16, 40, true);
+      edv.setUint16(20, 0xfffe, true);
+      edv.setUint16(22, 1, true);
+      edv.setUint32(24, 48000, true);
+      edv.setUint32(28, 2000, true);
+      edv.setUint16(32, 8, true);
+      edv.setUint16(34, 64, true);
+      edv.setUint16(36, 22, true);
+      edv.setUint16(38, 64, true);
+      edv.setUint32(40, 4, true);
+      edv.setUint32(44, 0x00000055, true);
+      edv.setUint16(48, 0x0000, true);
+      edv.setUint16(50, 0x0010, true);
+      extMp3Wav.set([0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71], 52);
+      extMp3Wav.set([0x64, 0x61, 0x74, 0x61], 60);
+      edv.setUint32(64, extMp3Frames * 72, true);
+      for (let i = 0; i < extMp3Frames; i++) extMp3Wav.set([0xff, 0xe3, 0x18, 0x00], 68 + i * 72);
+      let decodeExtMp3WavBlocked = false;
+      try {
+        await ac.decodeAudioData(extMp3Wav.buffer);
+      } catch (err) {
+        decodeExtMp3WavBlocked = /budget|exceeds/i.test(String(err));
+      }
       // createScriptProcessor must coerce bufferSize once and enforce cumulative 32M budget (reclaimed on GC below).
       let spToctouCalls = 0;
       const spToctouNode = ac.createScriptProcessor(
@@ -1497,6 +1730,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         decodeForgedAlignBlocked,
         decodeApeMp3Blocked,
         decodeForgedMp4Blocked,
+        decodeStreamingWavBlocked,
+        decodeExtMp3WavBlocked,
         spToctouSafe,
         spCumBlocked,
         spCreatedCount,
@@ -1511,6 +1746,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     assert.equal(budgetCheck1.decodeForgedAlignBlocked, true, "WAV with forged blockAlign must not bypass cumulative sample budget");
     assert.equal(budgetCheck1.decodeApeMp3Blocked, true, "MP3 with mid-stream APETAGEX must not bypass cumulative sample budget");
     assert.equal(budgetCheck1.decodeForgedMp4Blocked, true, "MP4 with forged timescale/stts/stsd must not bypass cumulative sample budget");
+    assert.equal(budgetCheck1.decodeStreamingWavBlocked, true, "streaming WAV data.size=0 must not bypass cumulative sample budget");
+    assert.equal(budgetCheck1.decodeExtMp3WavBlocked, true, "WAVE_FORMAT_EXTENSIBLE MP3-in-WAV must not bypass cumulative sample budget");
     assert.equal(budgetCheck1.spToctouSafe, true, "createScriptProcessor must coerce bufferSize once");
     assert.equal(budgetCheck1.spCumBlocked, true, "repeated createScriptProcessor allocations must hit cumulative 32M budget");
     assert.ok(budgetCheck1.spCreatedCount > 0 && budgetCheck1.spCreatedCount < 16, `unexpected ScriptProcessor count: ${budgetCheck1.spCreatedCount}`);

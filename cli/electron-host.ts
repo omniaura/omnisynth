@@ -77,10 +77,11 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   };
   ses.on("will-download", onWillDownload);
   // Defense in depth beside the render page's CSP: allow only explicit http(s)/data/blob/about schemes.
-  // Defense in depth beside the render page's CSP: allow only explicit http(s)/data/blob/about schemes.
   ses.webRequest.onBeforeRequest((details, callback) => {
     const protocol = URL.parse(details.url)?.protocol;
-    if (protocol && ["chrome:", "chrome-error:", "devtools:", "chrome-extension:"].includes(protocol)) {
+    // Allow Chromium's synthetic error-page scheme without attributing it to sample failures,
+    // while strictly blocking chrome:, devtools:, chrome-extension:, ws:, file:, ftp:, etc.
+    if (protocol === "chrome-error:") {
       callback({});
       return;
     }
@@ -91,7 +92,6 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
       return;
     }
     callback({});
-  });
   });
   const handler = async (request: Request): Promise<Response> => {
     const url = request.url;

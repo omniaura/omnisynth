@@ -24,6 +24,7 @@ const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ReflectApply = Reflect.apply;
 const _setTimeout = setTimeout;
+const _clearTimeout = clearTimeout;
 const _clearInterval = clearInterval;
 
 installUntrustedFrameSandbox({ label: "the Strudel frame", extraBlockedGlobals: ["initStrudel"] });
@@ -182,6 +183,9 @@ const state = () => ({ playing, error, events, audioContext: getAudioContext().s
 function guardLivePattern(pattern: Pattern): Pattern {
   if (!pattern || typeof pattern !== "object") {
     throw new PatternSafetyError("Code did not produce a guardable Strudel pattern.");
+  }
+  if (_ObjectGetOwnPropertyDescriptor(pattern, "then") !== undefined) {
+    throw new PatternSafetyError("Pattern must not define a custom then property.");
   }
   const origQueryArc = pattern.queryArc;
   if (typeof origQueryArc !== "function") {
@@ -495,11 +499,19 @@ window.addEventListener("message", (event) => {
       replHandle?.scheduler.setCps(0.5);
       await getAudioContext().resume();
       if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
-        const pattern = await Promise.race([
+      lastEditedPattern = null;
+      let evalTimer: ReturnType<typeof setTimeout> | undefined;
+      let pattern: Pattern | undefined;
+      try {
+        pattern = (await Promise.race([
           evaluate(code, false),
-          new Promise<never>((_, reject) => _setTimeout(() => reject(new PatternSafetyError("Pattern evaluation exceeded the time budget.")), 15_000)),
-        ]) as Pattern | undefined;
-      const pattern = await evaluate(code, false) as Pattern | undefined;
+          new Promise<never>((_, reject) => {
+            evalTimer = _setTimeout(() => reject(new PatternSafetyError("Pattern evaluation exceeded the time budget.")), 15_000);
+          }),
+        ])) as Pattern | undefined;
+      } finally {
+        if (evalTimer !== undefined) _clearTimeout(evalTimer);
+      }
       const guardedPattern = lastEditedPattern as Pattern | null;
       lastEditedPattern = null;
       if (ticket !== generation) { hush(); playing = false; message({ type: "reply", id, ok: false, error: "Superseded by a newer transport command." }); return; }

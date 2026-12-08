@@ -3573,3 +3573,61 @@ test("Pre-existing active ServiceWorker cannot control sandbox loads (host bound
     assetSrv.close();
   }
 });
+
+test("render host locks superdough/worklet/UI bypass globals and resists WeakRef hijacking under maxPolyphony", async () => {
+  const host = await openRenderHost({ offline: true, seed: 1 });
+  try {
+    // 1. All audio-graph / worklet / DOM-injection superdough globals must be undefined and non-configurable.
+    const audit = (await host.page.evaluate(() => {
+      const g = globalThis as Record<string, unknown>;
+      const names = [
+        "dspWorklet",
+        "dough",
+        "doughTrigger",
+        "doughsamples",
+        "fetchSampleMap",
+        "getAudioContext",
+        "getSuperdoughAudioController",
+        "superdough",
+        "webaudioOutput",
+        "connectToDestination",
+        "backgroundImage",
+        "cleanupUi",
+        "webAudioTimeout",
+      ];
+      const leaked = names.filter((k) => {
+        const d = Object.getOwnPropertyDescriptor(globalThis, k);
+        return g[k] !== undefined || !d || d.configurable !== false || d.writable !== false;
+      });
+      const wrDesc = Object.getOwnPropertyDescriptor(globalThis, "WeakRef");
+      return {
+        leaked,
+        weakRefLocked: Boolean(wrDesc && wrDesc.configurable === false && wrDesc.writable === false),
+      };
+    })) as { leaked: string[]; weakRefLocked: boolean };
+    assert.deepEqual(audit.leaked, [], `leaked or configurable render-host globals: ${audit.leaked.join(", ")}`);
+    assert.equal(audit.weakRefLocked, true, "globalThis.WeakRef must be non-configurable and non-writable");
+
+    // 2. Untrusted Strudel code attempting to tamper with WeakRef or call .supradough()/.dough()
+    //    cannot break polyphony-stealing voice rendering.
+    const res = (await host.page.evaluate(
+      () =>
+        window.omnisynthRender.renderStrudel({
+          id: "weakref-guard",
+          code: `
+            try { Object.defineProperty(globalThis, 'WeakRef', { value: function() { throw new Error('hijacked'); }, configurable: false, writable: false }); } catch {}
+            setMaxPolyphony(2);
+            note("c3 e3 g3 b3").s("sine").supradough().dough()
+          `,
+          seconds: 1,
+          sampleRate: 24000,
+          seed: 1,
+          maxPolyphony: 2,
+        }),
+    )) as { ok: boolean; error: string | null; frames?: number };
+    assert.equal(res.ok, true, `renderStrudel failed: ${res.error ?? "unknown"}`);
+    assert.ok((res.frames ?? 0) > 0);
+  } finally {
+    await host.close();
+  }
+});

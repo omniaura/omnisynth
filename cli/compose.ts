@@ -4,15 +4,16 @@
  * check_strudel / check_song on it; errors come back for repair. It may
  * render a short preview and read loudness/energy before submitting.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, join } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
 import { STRUDEL_SYSTEM, SYSTEM as TONE_SYSTEM } from "../src/agent/instructions.ts";
 import { analyzeFile } from "./analyze.ts";
 import { bpmToCps } from "./args.ts";
 import { ROOT, openRenderHost, type RenderHost } from "./browser.ts";
 import { DEFAULT_COMPOSE_MODEL, TASTE_QUERIES, chat, credits, resolveRouterCredential, saveMemory, searchTaste, tasteToText, type ChatMessage, type ToolCall, type ToolDefinition } from "./ditto.ts";
+import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { checkStrudel, renderInput, songLength, validateSong, type CheckReport } from "./render.ts";
 import { BANK_PRESETS, directiveBanks, resolveBanks, urlPolicy } from "./samples.ts";
 
@@ -286,17 +287,16 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
     const { text, title, notes } = final as { text: string; title: string; notes: string };
     report.title = title;
     report.notes = notes;
-    mkdirSync(dirname(opts.out), { recursive: true });
     if (isStrudel) {
       const safeModel = model.replace(/[\r\n\u2028\u2029]+/g, " ");
       const header = [`// ${title.replace(/[\r\n\u2028\u2029]+/g, " ")}`, `// omnisynth compose · Ditto Router (${safeModel})`, `// brief: ${opts.brief.replace(/\s+/g, " ").slice(0, 200)}`].join("\n");
       // Bank directives first, so later renders of the saved file resolve the same banks.
       const bankList = [...new Set(banksFor(text).map((b) => b.replace(/[\r\n\u2028\u2029\x00-\x1f]+/g, "").trim()).filter(Boolean))];
       const banks = bankList.length ? `// @samples ${bankList.join(",")}\n` : "";
-      writeFileSync(opts.out, `${banks}${header}\n${text.trim()}\n`);
+      writeOutputFileAtomic(opts.out, `${banks}${header}\n${text.trim()}\n`);
     } else {
       const song = JSON.parse(text) as SongFile;
-      writeFileSync(opts.out, JSON.stringify({ ...song, name: song.name || title }, null, 2) + "\n");
+      writeOutputFileAtomic(opts.out, JSON.stringify({ ...song, name: song.name || title }, null, 2) + "\n");
     }
     report.out = opts.out;
     report.ok = true;

@@ -3,12 +3,13 @@
  * variant of upstream renderPatternAudio that returns PCM; .omnisynth.json
  * songs render with the real Tone engine on Tone's OfflineContext.
  */
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, rmSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
 import { BUILTIN_INSTRUMENTS, SYNTH_TYPES } from "../src/engine/presets.ts";
 import { fetchChannels, openRenderHost, type RenderHost } from "./browser.ts";
 import { applyFades, integratedLoudness, normalizeLoudness, round, samplePeak, toDb, type NormalizeReport } from "./dsp.ts";
+import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { directiveBanks, renderUrlPolicy, resolveBanks } from "./samples.ts";
 import { encodeWav, type BitDepth } from "./wav.ts";
 import { applyFx, directiveMix, hasOrbitFx, type MixConfig } from "./mixchain.ts";
@@ -482,13 +483,12 @@ function finish(channels: Float32Array[], sampleRate: number, path: string, opts
     envelope = new Float32Array(channels[0].length).fill(1);
     normalize = normalizeLoudness(channels, sampleRate, opts.normalize, opts.ceiling ?? -1, envelope);
   }
-  mkdirSync(dirname(path), { recursive: true });
   // Anything still above full scale here (an unnormalized render, a mix chain that boosted it,
   // or a stem whose peaks other stems cancel in the mix) would clip in integer WAV, so it is
   // written as 32-bit float instead; the report says so.
   let bitDepth: BitDepth = opts.bitDepth ?? 16;
   if (bitDepth !== 32 && samplePeak(channels) > 1) bitDepth = 32;
-  writeFileSync(path, encodeWav(channels, sampleRate, bitDepth));
+  writeOutputFileAtomic(path, encodeWav(channels, sampleRate, bitDepth));
   return {
     report: {
       path,
@@ -840,7 +840,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
         for (const st of stemAudio) stems.push({ ...finish(st.channels, sampleRate, stemPath(opts.out, st.orbit), opts, master).report, orbit: st.orbit, events: st.events });
         const removed = removeStaleStems(opts.out, stemAudio.map((st) => st.orbit));
         if (removed.length) logs.push(`removed stems from an earlier render that this one did not produce: ${removed.join(", ")}`);
-        writeFileSync(
+        writeOutputFileAtomic(
           stemManifestPath(opts.out),
           JSON.stringify({ mix: basename(opts.out), source: basename(input.source), seed, sampleRate, intent: directiveIntent(input.code), masterProcessing: mixDone.master.length > 0, stems: stems.map((st) => ({ orbit: st.orbit, file: basename(st.path), events: st.events, lufs: st.lufs, bitDepth: st.bitDepth })) }, null, 2) + "\n",
         );

@@ -2,7 +2,17 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import * as Tone from "tone";
-import { AudioEngine, MAX_SECTION_BARS, isAllowedSynthType, isSafeEngineKey, isSafeParamSegment, sanitizeFxList } from "./engine";
+import {
+  AudioEngine,
+  MAX_OSCILLATOR_PARTIALS,
+  MAX_SECTION_BARS,
+  isAllowedSynthType,
+  isSafeEngineKey,
+  isSafeParamSegment,
+  resolveClampedEffectTimeOrRate,
+  sanitizeFxList,
+  sanitizeOscillatorType,
+} from "./engine";
 import { applyOp, cellular, genetic, lsystem, parseRules, type EvolveContext } from "./evolution";
 import { ModMatrix } from "./modulation";
 import { MAX_EXPANDED_STEPS, MAX_STEPS, Mutators, expandToBars, parseSteps, scaleNotes, type Step } from "./patterns";
@@ -32,26 +42,75 @@ describe("engine patch and constructor allowlist", () => {
 
   test("createPatch sanitizes nested options and clamps voice count/spread", () => {
     const eng = new AudioEngine();
-    const pollutedOptions = JSON.parse('{"oscillator":{"type":"fatsawtooth","count":999,"spread":9999,"__proto__":{"polluted":1}},"_internal":123}');
+    const pollutedOptions = JSON.parse(
+      '{"oscillator":{"type":"fatsawtooth99999999","count":999,"spread":9999,"partialCount":500000000,"__proto__":{"polluted":1}},"modulation":{"type":"sawtooth123456","partialCount":999999},"context":{"evil":1},"onsilence":"bad","voice":"Player","attackNoise":999999,"_internal":123}',
+    );
     try {
       const patch = eng.createPatch("safe-sanitized-patch", { type: "Synth", options: pollutedOptions });
       assert.equal((Object.prototype as Record<string, unknown>).polluted, undefined);
-      assert.equal((patch.options.oscillator as Record<string, unknown>).count, 8);
-      assert.equal((patch.options.oscillator as Record<string, unknown>).spread, 100);
+      const osc = patch.options.oscillator as Record<string, unknown>;
+      const mod = patch.options.modulation as Record<string, unknown>;
+      assert.equal(osc.count, 8);
+      assert.equal(osc.spread, 100);
+      assert.equal(osc.partialCount, MAX_OSCILLATOR_PARTIALS);
+      assert.equal(osc.type, `fatsawtooth${MAX_OSCILLATOR_PARTIALS}`);
+      assert.equal(mod.partialCount, MAX_OSCILLATOR_PARTIALS);
+      assert.equal(mod.type, `sawtooth${MAX_OSCILLATOR_PARTIALS}`);
+      assert.equal(patch.options.attackNoise, 20);
+      assert.equal("context" in patch.options, false);
+      assert.equal("onsilence" in patch.options, false);
+      assert.equal("voice" in patch.options, false);
       assert.equal("_internal" in patch.options, false);
+      assert.equal(sanitizeOscillatorType("sawtooth999999"), `sawtooth${MAX_OSCILLATOR_PARTIALS}`);
+      assert.equal(sanitizeOscillatorType("triangle0"), "triangle");
+      assert.equal(sanitizeOscillatorType("fatsawtooth"), "fatsawtooth");
+      assert.equal(sanitizeOscillatorType("sawtooth16"), "sawtooth16");
     } finally {
       delete INSTRUMENT_PRESETS["safe-sanitized-patch"];
+    }
+  });
+
+  test("resolveClampedEffectTimeOrRate clamps out-of-range numeric and musical strings", () => {
+    const prevContext = Tone.getContext();
+    Tone.setContext({ transport: { bpm: { value: 120 }, timeSignature: 4 } } as unknown as Tone.BaseContext);
+    try {
+      // Valid in-range musical strings are preserved for tempo sync.
+      assert.equal(resolveClampedEffectTimeOrRate("8n", "8n", 0, 2, "time"), "8n");
+      assert.equal(resolveClampedEffectTimeOrRate("4n", "4n", 0.01, 40, "rate"), "4n");
+      assert.equal(resolveClampedEffectTimeOrRate("2hz", "4n", 0.01, 40, "rate"), "2hz");
+      // Out-of-range delay strings (e.g. 99999m or 1000s) are clamped to maxNum (2s).
+      assert.equal(resolveClampedEffectTimeOrRate("99999m", "8n", 0, 2, "time"), 2);
+      assert.equal(resolveClampedEffectTimeOrRate("1000s", "8n", 0, 2, "time"), 2);
+      assert.equal(resolveClampedEffectTimeOrRate("100000", "8n", 0, 2, "time"), 2);
+      // Out-of-range LFO rate strings are clamped to [0.01, 40] Hz.
+      assert.equal(resolveClampedEffectTimeOrRate("99999hz", "4n", 0.01, 40, "rate"), 40);
+      assert.equal(resolveClampedEffectTimeOrRate("0.0001hz", "4n", 0.01, 40, "rate"), 0.01);
+      // Malformed / oversized strings fall back safely.
+      assert.equal(resolveClampedEffectTimeOrRate("not-a-time", "8n", 0, 2, "time"), "8n");
+      assert.equal(resolveClampedEffectTimeOrRate("1e9", "8n", 0, 2, "time"), "8n");
+      assert.equal(resolveClampedEffectTimeOrRate("99999999999999999m", "8n", 0, 2, "time"), "8n");
+    } finally {
+      Tone.setContext(prevContext);
     }
   });
 });
 
 describe("parameter graph prototype isolation", () => {
-  test("resolveParam blocks __proto__, constructor, prototype, private _ fields, and Object.prototype keys", () => {
+  test("resolveParam blocks __proto__, constructor, prototype, private _ fields, Object.prototype keys, and internal Tone context/graph fields", () => {
     const eng = new AudioEngine();
     const sharedProto = { frequency: 440 };
+    const fakeCtx = {
+      lookAhead: 0.1,
+      destination: { volume: { value: 0, rampTo() {} } },
+      transport: { bpm: { value: 120, rampTo() {} } },
+      rawContext: { destination: { channelCount: 2 } },
+    };
     const fakeNode = Object.create(sharedProto) as Record<string, unknown>;
     fakeNode.wet = { value: 0.5, rampTo() {} };
     fakeNode._internalGain = 1;
+    fakeNode.context = fakeCtx;
+    fakeNode.output = { gain: { value: 1, rampTo() {} } };
+    fakeNode.partialCount = 4;
     (eng as unknown as { tracks: Map<string, unknown> }).tracks.set("t1", {
       config: { id: "t1", name: "t1", instrument: "kick", volume: 0, pattern: { subdivision: "16n", notes: [] } },
       synth: fakeNode,
@@ -60,15 +119,22 @@ describe("parameter graph prototype isolation", () => {
       panner: { pan: { value: 0, rampTo() {} } },
     });
 
-    for (const seg of ["__proto__", "constructor", "prototype", "toString", "_internalGain"]) {
+    for (const seg of ["__proto__", "constructor", "prototype", "toString", "_internalGain", "context", "rawContext", "destination", "transport", "output", "input", "partialCount", "maxDelay", "lookAhead"]) {
       assert.equal(isSafeParamSegment(seg), false);
     }
     assert.equal(eng.resolveParam("t1.synth.__proto__.frequency"), null);
     assert.equal(eng.resolveParam("t1.synth.constructor.length"), null);
     assert.equal(eng.resolveParam("t1.synth.toString"), null);
     assert.equal(eng.resolveParam("t1.synth._internalGain"), null);
+    assert.equal(eng.resolveParam("t1.synth.context.lookAhead"), null);
+    assert.equal(eng.resolveParam("t1.synth.context.destination.volume"), null);
+    assert.equal(eng.resolveParam("t1.synth.context.transport.bpm"), null);
+    assert.equal(eng.resolveParam("t1.synth.context.rawContext.destination.channelCount"), null);
+    assert.equal(eng.resolveParam("t1.synth.output.gain"), null);
+    assert.equal(eng.resolveParam("t1.synth.partialCount"), null);
     assert.equal(eng.resolveParam("t1.fx.-1.wet"), null);
     assert.equal(sharedProto.frequency, 440, "prototype property must not be mutated");
+    assert.equal(fakeCtx.lookAhead, 0.1, "context property must not be mutated");
 
     // Legitimate parameter path continues to resolve cleanly.
     const wet = eng.resolveParam("t1.synth.wet");

@@ -2,7 +2,7 @@
 // mix-chain/Tone song validation, Gemini endpoint validation, and prototype-key guards.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -11,8 +11,11 @@ import { analyzePcm, decodeAudioFile, FFMPEG_ALLOWED_INPUT_FORMATS, readWavHeade
 import { fetchChannels, type RenderHost, type RenderPage } from "../browser.ts";
 import { integratedLoudness, limit } from "../dsp.ts";
 import { buildEvaluatorScript, isAllowedRenderRequestUrl } from "../electron-host.ts";
+import { writeOutputFileAtomic } from "../fs-safe.ts";
 import { encodeClip, parseCritique, readGeminiKey, validateGeminiBase } from "../listen.ts";
+import { main as cliMain } from "../main.ts";
 import { eqFilters, exciter, multiband } from "../master.ts";
+import { stemPaths } from "../mixcheck.ts";
 import { directiveMix, parseMixConfig } from "../mixchain.ts";
 import { phoneProfile } from "../phone.ts";
 import {
@@ -903,4 +906,133 @@ test("electron-host evaluator resists Object.prototype.then/String hijacks and e
     delete proto.then;
     globalThis.String = origString;
   }
+});
+
+test("writeOutputFileAtomic refuses symlinks and directories and preserves external targets", () => {
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-fs-safe-"));
+  const outsideDir = mkdtempSync(join(tmpdir(), "omnisynth-fs-outside-"));
+  try {
+    const outsideTarget = join(outsideDir, "sentinel.txt");
+    writeFileSync(outsideTarget, "DO_NOT_OVERWRITE");
+
+    // 1. Existing symlink target must be rejected without modifying the linked file.
+    const linkTarget = join(dir, "mix.stems.json");
+    symlinkSync(outsideTarget, linkTarget);
+    assert.throws(() => writeOutputFileAtomic(linkTarget, '{"stems":[]}'), /symbolic link/);
+    assert.equal(readFileSync(outsideTarget, "utf8"), "DO_NOT_OVERWRITE");
+
+    // 2. Dangling symlink target must also be rejected without creating the external target.
+    const danglingExternal = join(outsideDir, "created-via-symlink.wav");
+    const danglingLink = join(dir, "dangling.wav");
+    symlinkSync(danglingExternal, danglingLink);
+    assert.throws(() => writeOutputFileAtomic(danglingLink, Buffer.from("RIFF")), /symbolic link/);
+    assert.equal(existsSync(danglingExternal), false);
+
+    // 3. Directory target must be rejected.
+    const subDir = join(dir, "subdir");
+    mkdirSync(subDir);
+    assert.throws(() => writeOutputFileAtomic(subDir, "nope"), /non-regular file/);
+
+    // 4. Regular new and existing files write atomically.
+    const normalFile = join(dir, "nested", "output.wav");
+    writeOutputFileAtomic(normalFile, Buffer.from("v1"));
+    assert.equal(readFileSync(normalFile, "utf8"), "v1");
+    writeOutputFileAtomic(normalFile, Buffer.from("v2"));
+    assert.equal(readFileSync(normalFile, "utf8"), "v2");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test("stemPaths rejects non-existent paths through symlinked subdirs and returns canonical paths", () => {
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-stems-dir-"));
+  const outsideDir = mkdtempSync(join(tmpdir(), "omnisynth-stems-out-"));
+  try {
+    // 1. Symlinked subdirectory pointing outside stems dir with a non-existent child must be rejected.
+    symlinkSync(outsideDir, join(dir, "sublink"));
+    writeFileSync(join(dir, "mix.stems.json"), JSON.stringify({ stems: [{ file: "sublink/missing.wav" }] }));
+    assert.throws(() => stemPaths([dir], join(dir, "mix.wav")), /escapes stems directory/);
+
+    // 2. Valid stem inside stems dir returns its canonical realpath.
+    const innerSub = join(dir, "inner");
+    mkdirSync(innerSub);
+    const realStem = join(innerSub, "kick.wav");
+    writeFileSync(realStem, encodeWav([new Float32Array(128).fill(0.1)], 24000, 16));
+    writeFileSync(join(dir, "mix.stems.json"), JSON.stringify({ stems: [{ file: "inner/kick.wav" }] }));
+    const resolvedStems = stemPaths([dir], join(dir, "mix.wav"));
+    assert.equal(resolvedStems.length, 1);
+    assert.equal(resolvedStems[0].path, realpathSync(realStem));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test("master --stems-out deduplicates colliding stem basenames and refuses symlinked output targets", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-master-stems-"));
+  const outsideDir = mkdtempSync(join(tmpdir(), "omnisynth-master-out-"));
+  try {
+    const sampleRate = 24000;
+    const tone = Float32Array.from({ length: sampleRate }, (_, i) => 0.2 * Math.sin((2 * Math.PI * 220 * i) / sampleRate));
+    const mixWav = join(dir, "mix.wav");
+    writeFileSync(mixWav, encodeWav([tone, tone], sampleRate, 16));
+
+    const stemsIn = join(dir, "stems-in");
+    mkdirSync(join(stemsIn, "a"), { recursive: true });
+    mkdirSync(join(stemsIn, "b"), { recursive: true });
+    writeFileSync(join(stemsIn, "a", "kick.wav"), encodeWav([tone, tone], sampleRate, 16));
+    writeFileSync(join(stemsIn, "b", "kick.wav"), encodeWav([tone, tone], sampleRate, 16));
+    writeFileSync(
+      join(stemsIn, "mix.stems.json"),
+      JSON.stringify({ stems: [{ file: "a/kick.wav" }, { file: "b/kick.wav" }] }),
+    );
+
+    // 1. Colliding basenames produce distinct files (kick.wav and kick-2.wav) instead of silently clobbering.
+    const stemsOut = join(dir, "stems-out");
+    const masterOut = join(dir, "master.wav");
+    const code1 = await cliMain(["master", mixWav, "--out", masterOut, "--stems-in", stemsIn, "--stems-out", stemsOut, "--no-check", "--quiet"]);
+    assert.equal(code1, 0);
+    assert.equal(existsSync(join(stemsOut, "kick.wav")), true);
+    assert.equal(existsSync(join(stemsOut, "kick-2.wav")), true);
+
+    // 2. Pre-existing symlink at a stem output target is refused and external target is untouched.
+    const outsideSentinel = join(outsideDir, "sentinel.wav");
+    writeFileSync(outsideSentinel, "PROTECTED");
+    const stemsOutSymlink = join(dir, "stems-out-symlink");
+    mkdirSync(stemsOutSymlink, { recursive: true });
+    symlinkSync(outsideSentinel, join(stemsOutSymlink, "kick.wav"));
+    const code2 = await cliMain(["master", mixWav, "--out", join(dir, "master2.wav"), "--stems-in", stemsIn, "--stems-out", stemsOutSymlink, "--no-check", "--quiet"]);
+    assert.equal(code2, 1);
+    assert.equal(readFileSync(outsideSentinel, "utf8"), "PROTECTED");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test("strudel/main.ts and cli/render-page/main.ts lock down superdough/worklet/UI bypass globals", () => {
+  const strudelSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  for (const name of [
+    "dspWorklet",
+    "dough",
+    "doughTrigger",
+    "doughsamples",
+    "fetchSampleMap",
+    "getAudioContext",
+    "getSuperdoughAudioController",
+    "superdough",
+    "webaudioOutput",
+    "connectToDestination",
+    "backgroundImage",
+    "cleanupUi",
+    "webAudioTimeout",
+  ]) {
+    assert.ok(strudelSrc.includes(`"${name}"`), `strudel/main.ts must block ${name}`);
+    assert.ok(renderPageSrc.includes(`"${name}"`), `cli/render-page/main.ts must block ${name}`);
+  }
+  assert.ok(strudelSrc.includes('"supradough"') && strudelSrc.includes('"dough"'), "strudel/main.ts must lock Pattern.prototype.supradough/dough");
+  assert.ok(renderPageSrc.includes('"supradough"') && renderPageSrc.includes('"dough"'), "cli/render-page/main.ts must lock Pattern.prototype.supradough/dough");
+  assert.equal(renderPageSrc.includes("globalThis.WeakRef = class"), false, "cli/render-page/main.ts must not reassign writable globalThis.WeakRef during renderVoices");
 });

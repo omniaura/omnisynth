@@ -22,6 +22,7 @@ const _MathCeil = Math.ceil;
 const _MathSqrt = Math.sqrt;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ReflectApply = Reflect.apply;
 const _setTimeout = setTimeout;
 const _clearTimeout = clearTimeout;
@@ -175,6 +176,23 @@ let replHandle: Awaited<ReturnType<typeof initStrudel>> | null = null;
 const message = (value: Record<string, unknown>) => parent.postMessage({ channel: "omnisynth-strudel", operation: generation, ...value }, replyOrigin);
 const state = () => ({ playing, error, events, audioContext: getAudioContext().state });
 
+const MAX_PROTO_CHAIN_DEPTH = 64;
+function assertNoCustomThen(target: object): void {
+  let cur: object | null = target;
+  let depth = 0;
+  while (cur !== null && depth < MAX_PROTO_CHAIN_DEPTH) {
+    if (cur === Object.prototype || cur === StrudelPatternCtor?.prototype) return;
+    if (_ObjectGetOwnPropertyDescriptor(cur, "then") !== undefined) {
+      throw new PatternSafetyError("Pattern must not define or inherit a custom then property.");
+    }
+    cur = _ObjectGetPrototypeOf(cur) as object | null;
+    depth++;
+  }
+  if (cur !== null && cur !== Object.prototype && cur !== StrudelPatternCtor?.prototype) {
+    throw new PatternSafetyError("Pattern prototype chain exceeds safety depth.");
+  }
+}
+
 /**
  * Wrap the active Strudel pattern's `queryArc` so EVERY background Cyclist tick
  * (including cycles >= 1 such as `cat(silence, stack(...))`) enforces TimeSpan/op
@@ -184,9 +202,7 @@ function guardLivePattern(pattern: Pattern): Pattern {
   if (!pattern || typeof pattern !== "object") {
     throw new PatternSafetyError("Code did not produce a guardable Strudel pattern.");
   }
-  if (_ObjectGetOwnPropertyDescriptor(pattern, "then") !== undefined) {
-    throw new PatternSafetyError("Pattern must not define a custom then property.");
-  }
+  assertNoCustomThen(pattern);
   const origQueryArc = pattern.queryArc;
   if (typeof origQueryArc !== "function") {
     throw new PatternSafetyError("Pattern queryArc is missing and cannot be guarded.");
@@ -329,12 +345,18 @@ const BLOCKED_STRUDEL_REPL_GLOBALS: readonly string[] = [
 ];
 
 let lastEditedPattern: Pattern | null = null;
+let activeEvalTicket: number | null = null;
+let evalInFlight = 0;
 
 const initialization = initStrudel({
   editPattern: (pattern: Pattern) => {
+    if (activeEvalTicket === null || activeEvalTicket !== generation) {
+      throw new PatternSafetyError("Evaluation timed out or was superseded.");
+    }
     if (!pattern || typeof pattern !== "object") {
       throw new PatternSafetyError("Code did not produce a Strudel pattern.");
     }
+    assertNoCustomThen(pattern);
     const analyzed = typeof origPatternAnalyze === "function"
       ? (_ReflectApply(origPatternAnalyze, pattern, [1]) as Pattern)
       : pattern;
@@ -344,8 +366,16 @@ const initialization = initStrudel({
   },
   beforeStart: () => getAudioContext().resume(),
   onToggle: (value: boolean) => { playing = value; },
-  onUpdateState: (value: { error?: Error }) => { error = value.error?.message ?? null; },
-  onEvalError: (value: Error) => { error = value.message; },
+  onUpdateState: (value: { error?: Error }) => {
+    if (activeEvalTicket !== null && activeEvalTicket === generation) {
+      error = value.error?.message ?? null;
+    }
+  },
+  onEvalError: (value: Error) => {
+    if (activeEvalTicket !== null && activeEvalTicket === generation) {
+      error = value.message;
+    }
+  },
 }).then((repl) => {
   replHandle = repl;
   // Lock down REPL/scheduler/context globals exposed by initStrudel() before any untrusted code runs.
@@ -380,7 +410,9 @@ const initialization = initStrudel({
       set: (value: unknown) => {
         const n = _Number(value);
         if (!_isFinite(n) || n <= 0 || n > MAX_STRUDEL_CPS) {
-          lastRejectedCps = n;
+          if (activeEvalTicket !== null && activeEvalTicket === generation) {
+            lastRejectedCps = n;
+          }
           return;
         }
         safeCps = n;
@@ -499,18 +531,33 @@ window.addEventListener("message", (event) => {
       replHandle?.scheduler.setCps(0.5);
       await getAudioContext().resume();
       if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
+      if (evalInFlight > 0) {
+        throw new PatternSafetyError("Previous pattern evaluation timed out and is still settling.");
+      }
       lastEditedPattern = null;
+      activeEvalTicket = ticket;
+      evalInFlight++;
+      const evalPromise = evaluate(code, false);
+      void evalPromise.then(
+        () => { evalInFlight = _MathMax(0, evalInFlight - 1); },
+        () => { evalInFlight = _MathMax(0, evalInFlight - 1); },
+      );
       let evalTimer: ReturnType<typeof setTimeout> | undefined;
       let pattern: Pattern | undefined;
       try {
         pattern = (await Promise.race([
-          evaluate(code, false),
+          evalPromise,
           new Promise<never>((_, reject) => {
             evalTimer = _setTimeout(() => reject(new PatternSafetyError("Pattern evaluation exceeded the time budget.")), 15_000);
           }),
         ])) as Pattern | undefined;
+      } catch (err) {
+        hush();
+        playing = false;
+        throw err;
       } finally {
         if (evalTimer !== undefined) _clearTimeout(evalTimer);
+        if (activeEvalTicket === ticket) activeEvalTicket = null;
       }
       const guardedPattern = lastEditedPattern as Pattern | null;
       lastEditedPattern = null;

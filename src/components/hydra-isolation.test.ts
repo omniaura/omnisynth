@@ -132,6 +132,8 @@ test("strudel iframe enforces pre-allocation TimeSpan/CPS/reverb/audio/live-tick
   assert.match(src, /_ObjectDefineProperty\(patProto,\s*"then"/);
   assert.match(src, /BLOCKED_STRUDEL_REPL_GLOBALS/);
   assert.match(src, /lastEditedPattern/);
+  assert.match(src, /assertNoCustomThen/);
+  assert.match(src, /activeEvalTicket/);
   assert.match(src, /MAX_STRUDEL_POLYPHONY/);
   assert.match(src, /initialReplyOrigin/);
   assert.match(src, /const _isSafeInteger = Number\.isSafeInteger/);

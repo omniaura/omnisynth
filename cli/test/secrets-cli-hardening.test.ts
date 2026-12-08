@@ -192,16 +192,20 @@ test("ffmpeg invocations in analyze and listen strip secret env vars and restric
     const analyzeEnv = readFileSync(envOut, "utf8");
     const wlIdx = analyzeArgs.indexOf("-protocol_whitelist");
     assert.ok(wlIdx >= 0 && analyzeArgs[wlIdx + 1] === "file", `analyze ffmpeg must pass -protocol_whitelist file: ${JSON.stringify(analyzeArgs)}`);
+    const fwlIdx = analyzeArgs.indexOf("-format_whitelist");
+    assert.ok(fwlIdx >= 0 && analyzeArgs[fwlIdx + 1].includes("mp3") && !analyzeArgs[fwlIdx + 1].includes("hls") && !analyzeArgs[fwlIdx + 1].includes("concat"), `analyze ffmpeg must pass safe -format_whitelist: ${JSON.stringify(analyzeArgs)}`);
     for (const key of ["DITTO_API_KEY=", "GEMINI_API_KEY=", "AWS_SECRET_ACCESS_KEY=", "GOOGLE_APPLICATION_CREDENTIALS="]) {
       assert.equal(analyzeEnv.includes(key), false, `analyze ffmpeg must not inherit ${key}`);
     }
 
-    // Also verify listen's encodeClip strips secrets and passes -protocol_whitelist file.
+    // Also verify listen's encodeClip strips secrets and passes -protocol_whitelist file + -format_whitelist wav.
     encodeClip([new Float32Array(100)], 8000);
     const listenArgs = readFileSync(argsOut, "utf8").trim().split("\n");
     const listenEnv = readFileSync(envOut, "utf8");
     const lwlIdx = listenArgs.indexOf("-protocol_whitelist");
     assert.ok(lwlIdx >= 0 && listenArgs[lwlIdx + 1] === "file", `listen ffmpeg must pass -protocol_whitelist file: ${JSON.stringify(listenArgs)}`);
+    const lfwlIdx = listenArgs.indexOf("-format_whitelist");
+    assert.ok(lfwlIdx >= 0 && listenArgs[lfwlIdx + 1] === "wav", `listen ffmpeg must pass -format_whitelist wav: ${JSON.stringify(listenArgs)}`);
     assert.equal(listenEnv.includes("GEMINI_API_KEY="), false);
     assert.equal(listenEnv.includes("DITTO_API_KEY="), false);
 

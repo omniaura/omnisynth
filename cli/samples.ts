@@ -308,8 +308,13 @@ function fetchPinnedAsset(url: string, opts: CachedFetchOptions): Promise<HttpFe
   const allowInternal = Boolean(opts.allowInternal);
   const bareHost = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   const sniHost = bareHost.replace(/\.+$/, "");
-  if (!allowInternal && isInternalIp(bareHost)) {
-    return Promise.reject(new PolicyError(`blocked internal IP ${bareHost} for ${url}`));
+  if (!allowInternal) {
+    if (isIP(bareHost) !== 0 && isInternalIp(bareHost)) {
+      return Promise.reject(new PolicyError(`blocked internal IP ${bareHost} for ${url}`));
+    }
+    if (isInternalHost(sniHost)) {
+      return Promise.reject(new PolicyError(`blocked internal host ${sniHost || bareHost} for ${url}`));
+    }
   }
   const maxBytes = opts.maxBytes ?? MAX_ASSET_BYTES;
   const timeoutMs = opts.timeoutMs ?? 30_000;
@@ -369,8 +374,8 @@ function fetchPinnedAsset(url: string, opts: CachedFetchOptions): Promise<HttpFe
               }
               if (!allowInternal) {
                 for (const addr of addresses) {
-                  if (isInternalIp(addr.address)) {
-                    callback(new PolicyError(`blocked resolved internal IP ${addr.address} for ${hostname}`), "", 4);
+                  if (!addr || typeof addr.address !== "string" || !addr.address.trim() || isInternalIp(addr.address)) {
+                    callback(new PolicyError(`blocked resolved internal IP ${String(addr?.address ?? "")} for ${hostname}`), "", 4);
                     return;
                   }
                 }

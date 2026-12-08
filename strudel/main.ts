@@ -22,13 +22,25 @@ const _MathCeil = Math.ceil;
 const _MathSqrt = Math.sqrt;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ReflectApply = Reflect.apply;
 const _setTimeout = setTimeout;
+const _clearTimeout = clearTimeout;
 const _clearInterval = clearInterval;
 
 installUntrustedFrameSandbox({ label: "the Strudel frame", extraBlockedGlobals: ["initStrudel"] });
 installGraphicsAllocationGuards();
 installAudioAllocationGuards();
+// Prevent untrusted code from poisoning Object.prototype.then / Array.prototype.then to hijack
+// or hang Promise assimilation inside @strudel/web or frame command handling.
+for (const proto of [Object.prototype, Array.prototype]) {
+  _ObjectDefineProperty(proto, "then", {
+    value: undefined,
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
+}
 
 class PatternSafetyError extends Error {
   constructor(message: string) {
@@ -164,15 +176,37 @@ let replHandle: Awaited<ReturnType<typeof initStrudel>> | null = null;
 const message = (value: Record<string, unknown>) => parent.postMessage({ channel: "omnisynth-strudel", operation: generation, ...value }, replyOrigin);
 const state = () => ({ playing, error, events, audioContext: getAudioContext().state });
 
+const MAX_PROTO_CHAIN_DEPTH = 64;
+function assertNoCustomThen(target: object): void {
+  let cur: object | null = target;
+  let depth = 0;
+  while (cur !== null && depth < MAX_PROTO_CHAIN_DEPTH) {
+    if (cur === Object.prototype || cur === StrudelPatternCtor?.prototype) return;
+    if (_ObjectGetOwnPropertyDescriptor(cur, "then") !== undefined) {
+      throw new PatternSafetyError("Pattern must not define or inherit a custom then property.");
+    }
+    cur = _ObjectGetPrototypeOf(cur) as object | null;
+    depth++;
+  }
+  if (cur !== null && cur !== Object.prototype && cur !== StrudelPatternCtor?.prototype) {
+    throw new PatternSafetyError("Pattern prototype chain exceeds safety depth.");
+  }
+}
+
 /**
  * Wrap the active Strudel pattern's `queryArc` so EVERY background Cyclist tick
  * (including cycles >= 1 such as `cat(silence, stack(...))`) enforces TimeSpan/op
  * budgets, per-cycle onset caps, and per-hap CPS bounds, auto-hushing on violation.
  */
 function guardLivePattern(pattern: Pattern): Pattern {
-  if (!pattern || typeof pattern !== "object") return pattern;
+  if (!pattern || typeof pattern !== "object") {
+    throw new PatternSafetyError("Code did not produce a guardable Strudel pattern.");
+  }
+  assertNoCustomThen(pattern);
   const origQueryArc = pattern.queryArc;
-  if (typeof origQueryArc !== "function") return pattern;
+  if (typeof origQueryArc !== "function") {
+    throw new PatternSafetyError("Pattern queryArc is missing and cannot be guarded.");
+  }
   const onsetTracker = createLiveCycleOnsetTracker(MAX_STRUDEL_CYCLE_EVENTS);
   const ownerGeneration = generation;
   let tripped = false;
@@ -253,9 +287,11 @@ function guardLivePattern(pattern: Pattern): Pattern {
   return pattern;
 }
 
-// Prevent untrusted Strudel code from calling `.play()` inside evaluate(code, false) to bypass
-// deferred safety checks (`queryBounded`) by auto-starting the scheduler early. Returning `this`
-// preserves legitimate `s("bd").play()` sketches while routing startup strictly through our check.
+// Capture Pattern.prototype.analyze before untrusted code runs, lock `.play()` / `.analyze()` / `.then`
+// non-configurable so untrusted Strudel code cannot auto-start playback, bypass guardLivePattern via
+// `Pattern.prototype.analyze = () => null` (which would fall back to `|| he` in @strudel/web), or
+// spoof Promise assimilation via own/prototype `.then` to hide an unchecked pattern from queryBounded().
+const origPatternAnalyze = (StrudelPatternCtor?.prototype as { analyze?: (id: number) => Pattern } | undefined)?.analyze;
 (() => {
   const patProto = StrudelPatternCtor?.prototype as Record<string, unknown> | undefined;
   if (!patProto) return;
@@ -267,16 +303,103 @@ function guardLivePattern(pattern: Pattern): Pattern {
       return this;
     },
   });
+  if (typeof origPatternAnalyze === "function") {
+    _ObjectDefineProperty(patProto, "analyze", {
+      configurable: false,
+      writable: false,
+      enumerable: false,
+      value: origPatternAnalyze,
+    });
+  }
+  _ObjectDefineProperty(patProto, "then", {
+    configurable: false,
+    writable: false,
+    enumerable: false,
+    value: undefined,
+  });
 })();
 
+const MAX_STRUDEL_POLYPHONY = 256;
+// Globals injected onto globalThis by initStrudel() that would allow untrusted music code to start
+// the REPL scheduler directly (bypassing queryBounded/stop), spawn unguarded Cyclist/repl instances,
+// mutate audio contexts/controllers, or enumerate devices.
+const BLOCKED_STRUDEL_REPL_GLOBALS: readonly string[] = [
+  "evaluate",
+  "evalScope",
+  "repl",
+  "webaudioRepl",
+  "Cyclist",
+  "ClockCollator",
+  "createClock",
+  "renderPatternAudio",
+  "getAudioDevices",
+  "setAudioContext",
+  "setDefaultAudioContext",
+  "setSuperdoughAudioController",
+  "setPattern",
+  "setCpsFunc",
+  "setTriggerFunc",
+  "setIsStarted",
+  "initAudio",
+  "initAudioOnFirstClick",
+];
+
+let lastEditedPattern: Pattern | null = null;
+let activeEvalTicket: number | null = null;
+let evalInFlight = 0;
+
 const initialization = initStrudel({
-  editPattern: (pattern: Pattern) => guardLivePattern(pattern.analyze(1)),
+  editPattern: (pattern: Pattern) => {
+    if (activeEvalTicket === null || activeEvalTicket !== generation) {
+      throw new PatternSafetyError("Evaluation timed out or was superseded.");
+    }
+    if (!pattern || typeof pattern !== "object") {
+      throw new PatternSafetyError("Code did not produce a Strudel pattern.");
+    }
+    assertNoCustomThen(pattern);
+    const analyzed = typeof origPatternAnalyze === "function"
+      ? (_ReflectApply(origPatternAnalyze, pattern, [1]) as Pattern)
+      : pattern;
+    const guarded = guardLivePattern(analyzed);
+    lastEditedPattern = guarded;
+    return guarded;
+  },
   beforeStart: () => getAudioContext().resume(),
   onToggle: (value: boolean) => { playing = value; },
-  onUpdateState: (value: { error?: Error }) => { error = value.error?.message ?? null; },
-  onEvalError: (value: Error) => { error = value.message; },
+  onUpdateState: (value: { error?: Error }) => {
+    if ((activeEvalTicket !== null && activeEvalTicket === generation) || (evalInFlight === 0 && playing)) {
+      error = value.error?.message ?? null;
+    }
+  },
+  onEvalError: (value: Error) => {
+    if (activeEvalTicket !== null && activeEvalTicket === generation) {
+      error = value.message;
+    }
+  },
 }).then((repl) => {
   replHandle = repl;
+  // Lock down REPL/scheduler/context globals exposed by initStrudel() before any untrusted code runs.
+  for (let i = 0; i < BLOCKED_STRUDEL_REPL_GLOBALS.length; i++) {
+    _ObjectDefineProperty(globalThis, BLOCKED_STRUDEL_REPL_GLOBALS[i], {
+      value: undefined,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+  }
+  const origSetMaxPolyphony = (globalThis as Record<string, unknown>).setMaxPolyphony;
+  if (typeof origSetMaxPolyphony === "function") {
+    _ObjectDefineProperty(globalThis, "setMaxPolyphony", {
+      configurable: false,
+      writable: false,
+      enumerable: true,
+      value(n: unknown) {
+        const v = _Number(n);
+        const clamped = _isFinite(v) && v > 0 ? _MathMax(1, _MathMin(MAX_STRUDEL_POLYPHONY, _MathCeil(v))) : MAX_STRUDEL_POLYPHONY;
+        return _ReflectApply(origSetMaxPolyphony as (x: number) => unknown, undefined, [clamped]);
+      },
+    });
+  }
   // Guard scheduler.cps against runaway tempo from both setcps() and per-hap .cps() values.
   if (repl?.scheduler) {
     let safeCps = _isFinite(repl.scheduler.cps) && repl.scheduler.cps > 0 && repl.scheduler.cps <= MAX_STRUDEL_CPS ? repl.scheduler.cps : 0.5;
@@ -287,7 +410,9 @@ const initialization = initStrudel({
       set: (value: unknown) => {
         const n = _Number(value);
         if (!_isFinite(n) || n <= 0 || n > MAX_STRUDEL_CPS) {
-          lastRejectedCps = n;
+          if (activeEvalTicket !== null && activeEvalTicket === generation) {
+            lastRejectedCps = n;
+          }
           return;
         }
         safeCps = n;
@@ -406,7 +531,39 @@ window.addEventListener("message", (event) => {
       replHandle?.scheduler.setCps(0.5);
       await getAudioContext().resume();
       if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
-      const pattern = await evaluate(code, false) as Pattern | undefined;
+      if (evalInFlight > 0) {
+        throw new PatternSafetyError("Previous pattern evaluation timed out and is still settling.");
+      }
+      lastEditedPattern = null;
+      activeEvalTicket = ticket;
+      evalInFlight++;
+      const evalPromise = evaluate(code, false);
+      void evalPromise.then(
+        () => { evalInFlight = _MathMax(0, evalInFlight - 1); },
+        () => { evalInFlight = _MathMax(0, evalInFlight - 1); },
+      );
+      // Exceeds the parent's 15 s request timeout so normal desktop timeouts dispose and replace
+      // the frame cleanly, while still preventing a standalone caller's queue from wedging forever.
+      const EVAL_TIMEOUT_MS = 20_000;
+      let evalTimer: ReturnType<typeof setTimeout> | undefined;
+      let pattern: Pattern | undefined;
+      try {
+        pattern = (await Promise.race([
+          evalPromise,
+          new Promise<never>((_, reject) => {
+            evalTimer = _setTimeout(() => reject(new PatternSafetyError("Pattern evaluation exceeded the time budget.")), EVAL_TIMEOUT_MS);
+          }),
+        ])) as Pattern | undefined;
+      } catch (err) {
+        hush();
+        playing = false;
+        throw err;
+      } finally {
+        if (evalTimer !== undefined) _clearTimeout(evalTimer);
+        if (activeEvalTicket === ticket) activeEvalTicket = null;
+      }
+      const guardedPattern = lastEditedPattern as Pattern | null;
+      lastEditedPattern = null;
       if (ticket !== generation) { hush(); playing = false; message({ type: "reply", id, ok: false, error: "Superseded by a newer transport command." }); return; }
       if (lastRejectedCps !== null) {
         const badCps = lastRejectedCps;
@@ -416,10 +573,10 @@ window.addEventListener("message", (event) => {
         playing = false;
         throw new Error(`Pattern tempo exceeds safety limit (cps=${badCps}; maximum ${MAX_STRUDEL_CPS} cps).`);
       }
-      if (error || !pattern || typeof pattern.queryArc !== "function") { hush(); playing = false; throw new Error(error || "Code did not produce a Strudel pattern."); }
+      if (error || !guardedPattern || guardedPattern !== pattern || typeof guardedPattern.queryArc !== "function") { hush(); playing = false; throw new Error(error || "Code did not produce a Strudel pattern."); }
       let haps: Hap[];
       try {
-        haps = queryBounded(pattern);
+        haps = queryBounded(guardedPattern);
       } catch (err) {
         hush();
         playing = false;

@@ -2,14 +2,15 @@
 // mix-chain/Tone song validation, Gemini endpoint validation, and prototype-key guards.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import type { SongFile } from "../../src/engine/engine.ts";
-import { analyzePcm, decodeAudioFile, readWavHeader } from "../analyze.ts";
+import { analyzePcm, decodeAudioFile, FFMPEG_ALLOWED_INPUT_FORMATS, readWavHeader } from "../analyze.ts";
 import { fetchChannels, type RenderHost, type RenderPage } from "../browser.ts";
 import { integratedLoudness, limit } from "../dsp.ts";
+import { buildEvaluatorScript, isAllowedRenderRequestUrl } from "../electron-host.ts";
 import { encodeClip, parseCritique, readGeminiKey, validateGeminiBase } from "../listen.ts";
 import { eqFilters, exciter, multiband } from "../master.ts";
 import { directiveMix, parseMixConfig } from "../mixchain.ts";
@@ -771,5 +772,135 @@ test("analyzePcm, direct-WAV decode, compose CLI validation, and listen helpers 
     if (prevMaxDecoded === undefined) delete process.env.OMNISYNTH_MAX_DECODED_BYTES;
     else process.env.OMNISYNTH_MAX_DECODED_BYTES = prevMaxDecoded;
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("decodeAudioFile blocks ffmpeg playlist/virtual demuxer local-file reads (hls/ffconcat) and enforces ffmpeg timeouts", () => {
+  const formats = FFMPEG_ALLOWED_INPUT_FORMATS.split(",");
+  for (const dangerous of ["hls", "concat", "dash", "webm_dash_manifest", "sdp", "sbg", "image2", "image2pipe", "tty", "bin", "applehttp"]) {
+    assert.equal(formats.includes(dangerous), false, `FFMPEG_ALLOWED_INPUT_FORMATS must exclude ${dangerous}`);
+  }
+  const dir = makeTempDir("omnisynth-ffmpeg-demux-");
+  const secretDir = makeTempDir("omnisynth-ffmpeg-secret-");
+  const prevFfmpeg = process.env.OMNISYNTH_FFMPEG;
+  const prevTimeout = process.env.OMNISYNTH_FFMPEG_TIMEOUT_MS;
+  try {
+    // 1. Timeout enforcement via stub ffmpeg binary that sleeps past the configured bound.
+    if (process.platform === "darwin" || process.platform === "linux") {
+      const slowBin = join(dir, "slow-ffmpeg.sh");
+      writeFileSync(slowBin, "#!/bin/sh\nsleep 5\n");
+      chmodSync(slowBin, 0o755);
+      const dummy = join(dir, "hang.mp3");
+      writeFileSync(dummy, "not-a-wav");
+      process.env.OMNISYNTH_FFMPEG = slowBin;
+      process.env.OMNISYNTH_FFMPEG_TIMEOUT_MS = "1000";
+      assert.throws(() => decodeAudioFile(dummy), /ffmpeg timed out/);
+      if (prevFfmpeg === undefined) delete process.env.OMNISYNTH_FFMPEG;
+      else process.env.OMNISYNTH_FFMPEG = prevFfmpeg;
+      if (prevTimeout === undefined) delete process.env.OMNISYNTH_FFMPEG_TIMEOUT_MS;
+      else process.env.OMNISYNTH_FFMPEG_TIMEOUT_MS = prevTimeout;
+    }
+
+    // 2. Real ffmpeg checks (when installed): reject HLS .m3u8 pointing to arbitrary local audio
+    //    and reject ffconcat masquerading as .mp3 pointing to sibling/subdir audio, while allowing legitimate mp3/m4a.
+    let hasFfmpeg = false;
+    try {
+      execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-version"], { stdio: "ignore", timeout: 5000 });
+      hasFfmpeg = true;
+    } catch {
+      hasFfmpeg = false;
+    }
+    if (hasFfmpeg) {
+      const secretWav = join(secretDir, "secret.wav");
+      writeFileSync(secretWav, encodeWav([Float32Array.from({ length: 4800 }, (_, i) => 0.25 * Math.sin(i / 8))], 24000, 16));
+      const secretM4a = join(secretDir, "private-voice.m4a");
+      const secretMp3 = join(secretDir, "private-track.mp3");
+      execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-v", "error", "-y", "-i", secretWav, "-c:a", "aac", secretM4a]);
+      execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-v", "error", "-y", "-i", secretWav, secretMp3]);
+
+      // HLS playlist referencing an absolute path in another directory must fail.
+      const hlsM4a = join(dir, "playlist.m3u8");
+      writeFileSync(hlsM4a, `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\n${secretM4a}\n#EXT-X-ENDLIST\n`);
+      assert.throws(() => decodeAudioFile(hlsM4a), /ffmpeg failed/);
+
+      // ffconcat script masquerading as .mp3 referencing a subdirectory WAV must fail.
+      const subDir = join(dir, "sub");
+      mkdirSync(subDir, { recursive: true });
+      writeFileSync(join(subDir, "other.wav"), encodeWav([new Float32Array(4800).fill(0.1)], 24000, 16));
+      const fakeMp3 = join(dir, "evil.mp3");
+      writeFileSync(fakeMp3, "ffconcat version 1.0\nfile sub/other.wav\n");
+      assert.throws(() => decodeAudioFile(fakeMp3), /ffmpeg failed/);
+
+      // Legitimate self-contained mp3 and m4a files still decode cleanly.
+      const decMp3 = decodeAudioFile(secretMp3);
+      assert.equal(decMp3.via, "ffmpeg");
+      assert.ok(decMp3.channels[0].length > 0);
+      const decM4a = decodeAudioFile(secretM4a);
+      assert.equal(decM4a.via, "ffmpeg");
+      assert.ok(decM4a.channels[0].length > 0);
+    }
+  } finally {
+    if (prevFfmpeg === undefined) delete process.env.OMNISYNTH_FFMPEG;
+    else process.env.OMNISYNTH_FFMPEG = prevFfmpeg;
+    if (prevTimeout === undefined) delete process.env.OMNISYNTH_FFMPEG_TIMEOUT_MS;
+    else process.env.OMNISYNTH_FFMPEG_TIMEOUT_MS = prevTimeout;
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(secretDir, { recursive: true, force: true });
+  }
+});
+
+test("electron-host evaluator resists Object.prototype.then/String hijacks and enforces scheme allowlist", async () => {
+  // 1. Scheme allowlist blocks ws/wss/ftp/file/devtools/chrome/chrome-extension/filesystem and allows only http/https/data/blob/about.
+  for (const allowed of [
+    "http://127.0.0.1:43210/index.html",
+    "https://raw.githubusercontent.com/a/b.wav",
+    "data:audio/wav;base64,AA==",
+    "blob:http://127.0.0.1:43210/worklet",
+    "about:blank",
+  ]) {
+    assert.equal(isAllowedRenderRequestUrl(allowed), true, allowed);
+  }
+  for (const blocked of [
+    "ws://127.0.0.1:9222/json",
+    "wss://evil.example/ws",
+    "ftp://evil.example/a",
+    "file:///etc/passwd",
+    "devtools://devtools/bundled/inspector.html",
+    "chrome://settings",
+    "chrome-extension://abcdef/page.html",
+    "filesystem:http://127.0.0.1:43210/temporary/a.wav",
+    "javascript:alert(1)",
+    "not-a-url",
+  ]) {
+    assert.equal(isAllowedRenderRequestUrl(blocked), false, blocked);
+  }
+
+  // 2. buildEvaluatorScript resists Object.prototype.then forgery/hang and globalThis.String clobbering.
+  const origString = globalThis.String;
+  const proto = Object.prototype as Record<string, unknown>;
+  try {
+    proto.then = function (resolve: (v: unknown) => void) {
+      resolve({ ok: true, value: "FORGED" });
+    };
+    const okScript = buildEvaluatorScript((x: number) => x * 2, 21);
+    const okRes = (await (0, eval)(okScript)) as { ok: boolean; value: number };
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.value, 42);
+    assert.equal(Object.getPrototypeOf(okRes), null);
+
+    // Clobbering globalThis.String inside the page realm must not break error reporting or trigger Object.prototype.then.
+    const errScript = buildEvaluatorScript(() => {
+      throw new Error("boom");
+    });
+    (globalThis as unknown as { String: unknown }).String = () => {
+      throw new Error("clobbered String");
+    };
+    const errRes = (await (0, eval)(errScript)) as { ok: boolean; error: string };
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.error, "boom");
+    assert.equal(Object.getPrototypeOf(errRes), null);
+  } finally {
+    delete proto.then;
+    globalThis.String = origString;
   }
 });

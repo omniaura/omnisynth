@@ -59,7 +59,7 @@ export interface ListenReport {
 
 function hasFfmpeg(): boolean {
   try {
-    execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-version"], { stdio: "ignore", env: sanitizedChildEnv() });
+    execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-version"], { stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", env: sanitizedChildEnv() });
     return true;
   } catch {
     return false;
@@ -97,7 +97,7 @@ export function encodeClip(channels: Float32Array[], sampleRate: number, maxSeco
     const mp3 = join(dir, "out.mp3");
     writeFileSync(wav, encodeWav(cut, sampleRate, 16));
     try {
-      execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-i", wav, "-vn", "-ac", "2", "-b:a", "128k", mp3], { stdio: ["ignore", "ignore", "pipe"], env: sanitizedChildEnv() });
+      execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-format_whitelist", "wav", "-f", "wav", "-i", wav, "-vn", "-ac", "2", "-b:a", "128k", mp3], { stdio: ["ignore", "ignore", "pipe"], timeout: 120_000, killSignal: "SIGKILL", env: sanitizedChildEnv() });
       return { data: new Uint8Array(readFileSync(mp3)), format: "mp3" };
     } catch {
       return { data: smallWav(cut, sampleRate), format: "wav" };

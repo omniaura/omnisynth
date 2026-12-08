@@ -65,9 +65,11 @@ const _ObjectHasOwn = Object.hasOwn;
 const _ObjectFreeze = Object.freeze;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _ObjectSetPrototypeOf = Object.setPrototypeOf;
 const _ObjectKeys = Object.keys;
 const _ObjectEntries = Object.entries;
 const _ObjectValues = Object.values;
+const nullProto = <T extends Record<string, unknown>>(obj: T): T => _ObjectSetPrototypeOf(obj, null) as T;
 const _ReflectApply = Reflect.apply;
 const _Set = Set;
 const _SetAdd = Set.prototype.add;
@@ -106,6 +108,16 @@ installAudioAllocationGuards({
     if (value) _ReflectApply(_SetDelete, awaitingIR, [node]);
   },
 });
+// Prevent untrusted code from poisoning Object.prototype.then / Array.prototype.then to hijack
+// or hang Promise assimilation inside @strudel/core, renderStrudel/check, or host evaluators.
+for (const proto of [Object.prototype, Array.prototype]) {
+  _ObjectDefineProperty(proto, "then", {
+    value: undefined,
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
+}
 
 const MAX_PAGE_RENDER_SECONDS = 3600;
 const MAX_PAGE_TAIL_SECONDS = 120;
@@ -178,6 +190,27 @@ const resetScope = () => {
 
 const VISUAL_METHODS = ["pianoroll", "_pianoroll", "punchcard", "_punchcard", "spiral", "_spiral", "scope", "_scope", "tscope", "fscope", "spectrum", "_spectrum", "wordfall", "pitchwheel", "_pitchwheel", "markcss", "draw", "onPaint"];
 
+const BLOCKED_STRUDEL_EVAL_GLOBALS: readonly string[] = [
+  "evaluate",
+  "evalScope",
+  "repl",
+  "webaudioRepl",
+  "Cyclist",
+  "ClockCollator",
+  "createClock",
+  "renderPatternAudio",
+  "getAudioDevices",
+  "setAudioContext",
+  "setDefaultAudioContext",
+  "setSuperdoughAudioController",
+  "setPattern",
+  "setCpsFunc",
+  "setTriggerFunc",
+  "setIsStarted",
+  "initAudio",
+  "initAudioOnFirstClick",
+];
+
 let initialized: Promise<void> | null = null;
 function init(): Promise<void> {
   return (initialized ??= (async () => {
@@ -249,9 +282,23 @@ function init(): Promise<void> {
     };
     Object.assign(extras, { setCps: extras.setcps, setCpm: extras.setcpm });
     await core.evalScope(core, mini, tonal, webaudio, soundfonts, extras);
+    for (let i = 0; i < BLOCKED_STRUDEL_EVAL_GLOBALS.length; i++) {
+      _ObjectDefineProperty(globalThis, BLOCKED_STRUDEL_EVAL_GLOBALS[i], {
+        value: undefined,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
     _chordFn = (globalThis as unknown as { chord?: (s: string) => { voicing(): StrudelPattern } }).chord;
     installTimeSpanBudgetGuard();
     const proto = core.Pattern.prototype as Record<string, unknown>;
+    _ObjectDefineProperty(proto, "then", {
+      value: undefined,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
     proto.p = function (this: StrudelPattern, id: string | number) {
       let key = String(id);
       if (key.startsWith("_") || key.endsWith("_")) return core.silence;
@@ -323,15 +370,15 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
       pattern = core.stack(...patterns);
     } else if (eachTransform) pattern = eachTransform(pattern);
     for (const transform of allTransforms) pattern = transform(pattern);
-    if (!core.isPattern(pattern)) return { pattern: null, error: "Code did not produce a Strudel pattern. End with a pattern expression (e.g. stack(...)) or use $: labels.", cps };
+    if (!core.isPattern(pattern)) return nullProto({ pattern: null, error: "Code did not produce a Strudel pattern. End with a pattern expression (e.g. stack(...)) or use $: labels.", cps });
     if (!_isFinite(cps) || cps <= 0 || cps > MAX_PAGE_CPS) {
-      return { pattern: null, error: `Invalid tempo: cps=${cps}. Use setcpm(BPM/4) or setcps(n) with a positive number (<= ${MAX_PAGE_CPS} cps).`, cps };
+      return nullProto({ pattern: null, error: `Invalid tempo: cps=${cps}. Use setcpm(BPM/4) or setcps(n) with a positive number (<= ${MAX_PAGE_CPS} cps).`, cps });
     }
-    return { pattern, error: null, cps };
+    return nullProto({ pattern, error: null, cps });
   } catch (error) {
     let message = error instanceof Error ? error.message : String(error);
     if (/\[mini\] parse error/.test(message)) message += ' Hint: double quotes and backticks are mini-notation in Strudel; use single quotes for plain JS strings (labels, string concatenation).';
-    return { pattern: null, error: message, cps };
+    return nullProto({ pattern: null, error: message, cps });
   }
 }
 
@@ -488,13 +535,29 @@ function onsetHaps(pattern: StrudelPattern, begin: number, end: number, cpsValue
   return onsetHapsBounded(pattern, begin, end, cpsValue, maxHaps);
 }
 
-async function check(opts: { code: string; cps?: number; cycles?: number; banks?: string[]; seed?: number; chords?: string[] }) {
+async function check(opts: { code: string; cps?: number; cycles?: number; banks?: string[]; seed?: number; chords?: string[] }): Promise<{
+  ok: boolean;
+  error: string | null;
+  errors?: string[];
+  cps?: number;
+  bpm4?: number;
+  secondsPerCycle?: number;
+  cycles?: number;
+  eventsPerCycle?: number[];
+  totalEvents?: number;
+  silentCycles?: number;
+  sounds?: Record<string, { events: number; type: string }>;
+  orbits?: number[];
+  meter?: [number, number] | null;
+  warnings?: string[];
+  logs: string[];
+}> {
   logs.length = 0;
   const bankError = await tryLoadBanks(opts.banks ?? []);
-  if (bankError) return { ok: false, error: bankError, errors: [bankError], logs: [...logs] };
+  if (bankError) return nullProto({ ok: false, error: bankError, errors: [bankError], logs: [...logs] });
   _reseed?.(opts.seed ?? 0);
   const { pattern, error, cps: tempo } = await evaluateCode(opts.code, opts.cps);
-  if (!pattern) return { ok: false, error, cps: tempo, logs: [...logs] };
+  if (!pattern) return nullProto({ ok: false, error, cps: tempo, logs: [...logs] });
   const cycles = _MathMax(1, _MathMin(256, _MathRound(opts.cycles ?? 8)));
   const known = webaudio.soundMap.get() as Record<string, { data?: { type?: string; fonts?: string[] } }>;
   const eventsPerCycle: number[] = [];
@@ -611,7 +674,7 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
     if (UNSAFE_KEYS.has(name)) continue;
     _ObjectDefineProperty(soundsRecord, name, { value: stat, enumerable: true, configurable: true, writable: true });
   }
-  return {
+  return nullProto({
     ok: errors.length === 0,
     error: errors[0] ?? null,
     errors,
@@ -627,7 +690,7 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
     meter: userMeter ?? null,
     warnings,
     logs: [...logs],
-  };
+  });
 }
 
 /** Load banks; a failure becomes an error message for the result report instead of a throw. */
@@ -1006,7 +1069,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
     flushEnded();
   }
   webaudio.resetGlobalEffects();
-  return { channels: [buffer.getChannelData(0), buffer.getChannelData(1)], sampleRate: buffer.sampleRate, scheduled: next, stolen, skipped };
+  return nullProto({ channels: [buffer.getChannelData(0), buffer.getChannelData(1)], sampleRate: buffer.sampleRate, scheduled: next, stolen, skipped });
 }
 
 function storeResult(id: string, rendered: Rendered): void {
@@ -1034,39 +1097,53 @@ async function renderStrudel(opts: {
   banks?: string[];
   /** Stem pass: render only this orbit. */
   orbit?: number;
-}) {
+}): Promise<{
+  ok: boolean;
+  error: string | null;
+  logs: string[];
+  cps?: number;
+  seconds?: number;
+  start?: number;
+  cycles?: number;
+  events?: number;
+  orbits?: number[];
+  maxPolyphony?: number | null;
+  stolenVoices?: number;
+  skippedVoices?: number;
+  frames?: number;
+}> {
   logs.length = 0;
   const bankError = await tryLoadBanks(opts.banks ?? []);
-  if (bankError) return { ok: false, error: bankError, logs: [...logs] };
+  if (bankError) return nullProto({ ok: false, error: bankError, logs: [...logs] });
   _reseed?.(opts.seed);
   const evaluated = await evaluateCode(opts.code, opts.cps);
-  if (!evaluated.pattern) return { ok: false, error: evaluated.error, logs: [...logs] };
+  if (!evaluated.pattern) return nullProto({ ok: false, error: evaluated.error, logs: [...logs] });
   let pattern = evaluated.pattern;
   if (opts.patternSeed != null && typeof pattern.seed === "function") pattern = pattern.seed(opts.patternSeed);
   const tempo = evaluated.cps;
-  if (!_isFinite(tempo) || tempo <= 0 || tempo > MAX_PAGE_CPS) return { ok: false, error: `invalid tempo: cps=${tempo}`, logs: [...logs] };
+  if (!_isFinite(tempo) || tempo <= 0 || tempo > MAX_PAGE_CPS) return nullProto({ ok: false, error: `invalid tempo: cps=${tempo}`, logs: [...logs] });
   const seconds = opts.seconds ?? (opts.cycles ?? 8) / tempo;
   const start = _MathMax(0, opts.start ?? 0);
   const tail = _MathMax(0, opts.tail ?? 0);
   if (!_isFinite(seconds) || seconds <= 0 || seconds > MAX_PAGE_RENDER_SECONDS) {
-    return { ok: false, error: `render duration must be between 0 and ${MAX_PAGE_RENDER_SECONDS} s (got ${seconds})`, logs: [...logs] };
+    return nullProto({ ok: false, error: `render duration must be between 0 and ${MAX_PAGE_RENDER_SECONDS} s (got ${seconds})`, logs: [...logs] });
   }
   if (!_isFinite(tail) || tail > MAX_PAGE_TAIL_SECONDS) {
-    return { ok: false, error: `render tail exceeds ${MAX_PAGE_TAIL_SECONDS} s (got ${tail})`, logs: [...logs] };
+    return nullProto({ ok: false, error: `render tail exceeds ${MAX_PAGE_TAIL_SECONDS} s (got ${tail})`, logs: [...logs] });
   }
   if (!_isFinite(start) || start > MAX_PAGE_RENDER_SECONDS) {
-    return { ok: false, error: `render start exceeds ${MAX_PAGE_RENDER_SECONDS} s (got ${start})`, logs: [...logs] };
+    return nullProto({ ok: false, error: `render start exceeds ${MAX_PAGE_RENDER_SECONDS} s (got ${start})`, logs: [...logs] });
   }
   if (!_isInteger(opts.sampleRate) || opts.sampleRate < 8000 || opts.sampleRate > 192000) {
-    return { ok: false, error: `invalid sampleRate ${opts.sampleRate}`, logs: [...logs] };
+    return nullProto({ ok: false, error: `invalid sampleRate ${opts.sampleRate}`, logs: [...logs] });
   }
   const renderFrames = _MathCeil((_MathMin(start, 4) + seconds + tail) * opts.sampleRate);
   if (renderFrames > MAX_PAGE_STEREO_FRAMES) {
-    return { ok: false, error: `render exceeds ${MAX_PAGE_STEREO_FRAMES} stereo frames`, logs: [...logs] };
+    return nullProto({ ok: false, error: `render exceeds ${MAX_PAGE_STEREO_FRAMES} stereo frames`, logs: [...logs] });
   }
   const endCycle = (start + seconds) * tempo;
   if (!_isFinite(endCycle) || endCycle > MAX_PAGE_QUERY_CYCLES) {
-    return { ok: false, error: `render spans ${endCycle} cycles, exceeding limit of ${MAX_PAGE_QUERY_CYCLES}`, logs: [...logs] };
+    return nullProto({ ok: false, error: `render spans ${endCycle} cycles, exceeding limit of ${MAX_PAGE_QUERY_CYCLES}`, logs: [...logs] });
   }
   // Pre-roll so notes and effect tails that began before the range are heard in it.
   const preroll = _MathMin(start, 4);
@@ -1075,10 +1152,10 @@ async function renderStrudel(opts: {
   try {
     haps = onsetHapsBounded(pattern, 0, endCycle, tempo, MAX_PAGE_HAPS);
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err), logs: [...logs] };
+    return nullProto({ ok: false, error: err instanceof Error ? err.message : String(err), logs: [...logs] });
   }
   if (haps.length > MAX_PAGE_HAPS) {
-    return { ok: false, error: `pattern produced ${haps.length} events, exceeding limit of ${MAX_PAGE_HAPS}`, logs: [...logs] };
+    return nullProto({ ok: false, error: `pattern produced ${haps.length} events, exceeding limit of ${MAX_PAGE_HAPS}`, logs: [...logs] });
   }
   const polyphony = opts.maxPolyphony ?? userPolyphony;
   const r = await renderVoices(haps, { tempo, from, seconds: preroll + seconds, tail, sampleRate: opts.sampleRate, seed: opts.seed, maxPolyphony: polyphony, orbit: opts.orbit });
@@ -1093,7 +1170,7 @@ async function renderStrudel(opts: {
   }
   _arraySort.call(orbitsSeen, (a, b) => a - b);
   const orbits = orbitsSeen;
-  return {
+  return nullProto({
     ok: true,
     error: null,
     cps: tempo,
@@ -1107,20 +1184,26 @@ async function renderStrudel(opts: {
     skippedVoices: r.skipped,
     frames: channels[0].length,
     logs: [...logs],
-  };
+  });
 }
 
 // --- Tone (real OmniSynth engine on an offline context) ---
-async function renderTone(opts: { id: string; song: SongFile; seconds: number; sampleRate: number; seed: number }) {
+async function renderTone(opts: { id: string; song: SongFile; seconds: number; sampleRate: number; seed: number }): Promise<{
+  ok: boolean;
+  error: string | null;
+  frames?: number;
+  totalBars?: number;
+  logs: string[];
+}> {
   logs.length = 0;
   if (!_isFinite(opts.seconds) || opts.seconds <= 0 || opts.seconds > MAX_PAGE_RENDER_SECONDS + MAX_PAGE_TAIL_SECONDS) {
-    return { ok: false, error: `render duration must be between 0 and ${MAX_PAGE_RENDER_SECONDS + MAX_PAGE_TAIL_SECONDS} s`, logs: [] };
+    return nullProto({ ok: false, error: `render duration must be between 0 and ${MAX_PAGE_RENDER_SECONDS + MAX_PAGE_TAIL_SECONDS} s`, logs: [] });
   }
   if (!_isInteger(opts.sampleRate) || opts.sampleRate < 8000 || opts.sampleRate > 192000) {
-    return { ok: false, error: `invalid sampleRate ${opts.sampleRate}`, logs: [] };
+    return nullProto({ ok: false, error: `invalid sampleRate ${opts.sampleRate}`, logs: [] });
   }
   if (_MathCeil(opts.seconds * opts.sampleRate) > MAX_PAGE_STEREO_FRAMES) {
-    return { ok: false, error: `render exceeds ${MAX_PAGE_STEREO_FRAMES} stereo frames`, logs: [] };
+    return nullProto({ ok: false, error: `render exceeds ${MAX_PAGE_STEREO_FRAMES} stereo frames`, logs: [] });
   }
   _reseed?.(opts.seed);
   // A native OfflineAudioContext (rather than Tone's wrapped one) so the render can be suspended deterministically.
@@ -1144,16 +1227,16 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
     const errors = engine.getState().tracks.length ? [] : ["song has no tracks"];
     const channels = [buffer.getChannelData(0), buffer.getChannelData(1)];
     storeResult(opts.id, { channels, sampleRate: opts.sampleRate });
-    return { ok: errors.length === 0, error: errors[0] ?? null, frames: channels[0].length, totalBars: engine.totalBars, logs: [...logs] };
+    return nullProto({ ok: errors.length === 0, error: errors[0] ?? null, frames: channels[0].length, totalBars: engine.totalBars, logs: [...logs] });
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error), logs: [...logs] };
+    return nullProto({ ok: false, error: error instanceof Error ? error.message : String(error), logs: [...logs] });
   } finally {
     Tone.Reverb.prototype.generate = generate;
   }
 }
 
 function toneInstruments(): { builtin: string[]; all: string[] } {
-  return { builtin: [...BUILTIN_INSTRUMENTS], all: _ObjectKeys(INSTRUMENT_PRESETS) };
+  return nullProto({ builtin: [...BUILTIN_INSTRUMENTS], all: _ObjectKeys(INSTRUMENT_PRESETS) });
 }
 
 async function listSounds(opts: { banks?: string[] }) {
@@ -1171,7 +1254,7 @@ async function listSounds(opts: { banks?: string[] }) {
     out[group].push({ name, ...(variants ? { variants } : {}), ...(fonts ? { fonts } : {}) });
   }
   for (const list of _ObjectValues(out)) _arraySort.call(list, (a, b) => a.name.localeCompare(b.name));
-  return { groups: out, fromBanks: _arraySort.call(_ObjectKeys(map).filter((name) => !before.has(name))), tone: toneInstruments(), effects: AudioEngine.EFFECT_TYPES };
+  return nullProto({ groups: out, fromBanks: _arraySort.call(_ObjectKeys(map).filter((name) => !before.has(name))), tone: toneInstruments(), effects: AudioEngine.EFFECT_TYPES });
 }
 
 function chunk(id: string, channel: number, start: number, length: number): string {
@@ -1196,6 +1279,6 @@ function release(id: string): void {
   for (const key of [...results.keys()]) if (key === id || key.startsWith(`${id}:`)) results.delete(key);
 }
 
-const api = _ObjectFreeze({ init, check, renderStrudel, renderTone, listSounds, chunk, release, toneInstruments });
+const api = _ObjectFreeze(nullProto({ init, check, renderStrudel, renderTone, listSounds, chunk, release, toneInstruments }));
 _ObjectDefineProperty(window, "omnisynthRender", { value: api, writable: false, configurable: false, enumerable: true });
 document.title = "omnisynth-render-ready";

@@ -252,15 +252,43 @@ function tooLarge(file: string, bytes: number): Error {
   return new Error(`${file} decodes to ${(bytes / 1024 ** 3).toFixed(2)} GiB of float audio, more than this command holds in memory (${(maxDecodedBytes() / 1024 ** 3).toFixed(2)} GiB); split it first, e.g. ffmpeg -i in -f segment -segment_time 1800 part%02d.wav`);
 }
 
+/**
+ * Self-contained media demuxers allowed when decoding untrusted audio via ffmpeg.
+ * Explicitly excludes playlist, virtual, network, and image-sequence demuxers
+ * (e.g. `hls`, `concat`, `dash`, `webm_dash_manifest`, `sdp`, `sbg`, `image2`)
+ * so a crafted input file cannot instruct ffmpeg to read other local files.
+ */
+export const FFMPEG_ALLOWED_INPUT_FORMATS =
+  "wav,w64,mp3,flac,ogg,mov,matroska,aiff,caf,asf,asf_o,aac,ac3,eac3,dts,dtshd,wv,ape,mpc,mpc8,tta,tak,alaw,mulaw,au,ircam,paf,pvf,voc,sox,amr,gsm,g722,g723_1,g726,g729,mlp,truehd,opus,adts,latm,loas,mpeg,mpegts,flv,avi,shn,dsf,dff,oma";
+
+const DEFAULT_FFMPEG_TIMEOUT_MS = 300_000;
+const MIN_FFMPEG_TIMEOUT_MS = 1_000;
+const MAX_FFMPEG_TIMEOUT_MS = 600_000;
+
+function ffmpegTimeoutMs(): number {
+  const raw = process.env.OMNISYNTH_FFMPEG_TIMEOUT_MS;
+  if (!raw) return DEFAULT_FFMPEG_TIMEOUT_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_FFMPEG_TIMEOUT_MS;
+  return Math.max(MIN_FFMPEG_TIMEOUT_MS, Math.min(MAX_FFMPEG_TIMEOUT_MS, Math.floor(n)));
+}
+
 function runFfmpeg(file: string, args: string[], tmp: string): void {
+  const timeout = ffmpegTimeoutMs();
   try {
     execFileSync(
       process.env.OMNISYNTH_FFMPEG || "ffmpeg",
-      ["-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-i", resolve(file), "-map", "0:a:0", ...args, "-c:a", "pcm_f32le", "-rf64", "auto", tmp],
-      { stdio: ["ignore", "ignore", "pipe"], maxBuffer: 64 * 1024 * 1024, env: sanitizedChildEnv() },
+      ["-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-format_whitelist", FFMPEG_ALLOWED_INPUT_FORMATS, "-i", resolve(file), "-map", "0:a:0", ...args, "-c:a", "pcm_f32le", "-rf64", "auto", tmp],
+      { stdio: ["ignore", "ignore", "pipe"], maxBuffer: 64 * 1024 * 1024, timeout, killSignal: "SIGKILL", env: sanitizedChildEnv() },
     );
   } catch (error) {
-    const detail = (error as { code?: string }).code === "ENOENT" ? "ffmpeg is not installed" : String((error as { stderr?: Buffer }).stderr ?? (error as Error).message).trim().split("\n").slice(-1)[0];
+    const err = error as { code?: string; killed?: boolean; signal?: string; stderr?: Buffer; message?: string };
+    const detail =
+      err.code === "ENOENT"
+        ? "ffmpeg is not installed"
+        : err.code === "ETIMEDOUT"
+          ? `ffmpeg timed out after ${timeout} ms`
+          : String(err.stderr ?? err.message ?? error).trim().split("\n").slice(-1)[0];
     throw new Error(`cannot decode ${file}: ffmpeg failed: ${detail}`);
   }
 }

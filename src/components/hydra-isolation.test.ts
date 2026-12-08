@@ -127,6 +127,12 @@ test("strudel iframe enforces pre-allocation TimeSpan/CPS/reverb/audio/live-tick
   assert.match(src, /guardLivePattern/);
   assert.match(src, /queryArc\(0,\s*1\s*\/\s*32\)/);
   assert.match(src, /evaluate\(code,\s*false\)/);
+  assert.match(src, /origPatternAnalyze/);
+  assert.match(src, /_ObjectDefineProperty\(patProto,\s*"analyze"/);
+  assert.match(src, /_ObjectDefineProperty\(patProto,\s*"then"/);
+  assert.match(src, /BLOCKED_STRUDEL_REPL_GLOBALS/);
+  assert.match(src, /lastEditedPattern/);
+  assert.match(src, /MAX_STRUDEL_POLYPHONY/);
   assert.match(src, /initialReplyOrigin/);
   assert.match(src, /const _isSafeInteger = Number\.isSafeInteger/);
   assert.match(sandbox, /"createElement"/);
@@ -154,6 +160,14 @@ test("desktop Electron and CLI render hosts block drive-by Chromium downloads, n
   );
   assert.match(electronHostSrc, /createFetchMemoryBudget\(/);
   assert.match(electronHostSrc, /buildBudgetedResponse\(/);
+  assert.match(electronHostSrc, /isAllowedRenderRequestUrl\(/);
+  assert.match(electronHostSrc, /!details\.isMainFrame\s*\|\|\s*!isAllowedRenderNavUrl/);
+  assert.match(electronHostSrc, /__proto__:\s*null/);
+  const renderPageSrc = read("cli/render-page/main.ts");
+  assert.match(renderPageSrc, /BLOCKED_STRUDEL_EVAL_GLOBALS/);
+  assert.match(renderPageSrc, /_ObjectDefineProperty\(proto,\s*"then"/);
+  assert.match(renderPageSrc, /Object\.prototype,\s*Array\.prototype/);
+  assert.match(renderPageSrc, /const nullProto =/);
   const browserSrc = read("cli/browser.ts");
   assert.match(browserSrc, /acceptDownloads:\s*false,\s*serviceWorkers:\s*"block"/);
   assert.match(browserSrc, /req\.headers\["service-worker"\]/);

@@ -1149,15 +1149,16 @@ function unescapeCssText(raw: string): string {
 export function extractCssDataUrls(cssText: string): string[] {
   if (cssText.length < 5) return [];
   const out: string[] = [];
+  const seen: Record<string, true> = _ObjectCreate(null);
   const pushUnique = (rawCandidate: string): void => {
     const norm = stripWhatwgUrlControls(rawCandidate);
     if (norm.length < 5) return;
     const pfx = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringSlice, norm, [0, 5]), []) as string;
     if (pfx !== "data:") return;
-    for (let k = 0; k < out.length; k++) {
-      if (out[k] === norm) return;
-    }
+    if (_ReflectApply(_ObjectHasOwn, seen, [norm])) return;
+    seen[norm] = true;
     out[out.length] = norm;
+  };
   };
 
   // Pass 1: extract quoted CSS strings (skipping /* ... */ comments and preserving backslash escapes)

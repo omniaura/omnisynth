@@ -542,13 +542,16 @@ window.addEventListener("message", (event) => {
         () => { evalInFlight = _MathMax(0, evalInFlight - 1); },
         () => { evalInFlight = _MathMax(0, evalInFlight - 1); },
       );
+      // Exceeds the parent's 15 s request timeout so normal desktop timeouts dispose and replace
+      // the frame cleanly, while still preventing a standalone caller's queue from wedging forever.
+      const EVAL_TIMEOUT_MS = 20_000;
       let evalTimer: ReturnType<typeof setTimeout> | undefined;
       let pattern: Pattern | undefined;
       try {
         pattern = (await Promise.race([
           evalPromise,
           new Promise<never>((_, reject) => {
-            evalTimer = _setTimeout(() => reject(new PatternSafetyError("Pattern evaluation exceeded the time budget.")), 15_000);
+            evalTimer = _setTimeout(() => reject(new PatternSafetyError("Pattern evaluation exceeded the time budget.")), EVAL_TIMEOUT_MS);
           }),
         ])) as Pattern | undefined;
       } catch (err) {

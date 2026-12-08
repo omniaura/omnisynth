@@ -3765,6 +3765,16 @@ test("Pass 22: worklet ASI lexer, image data: MIME/WHATWG-control/CSS guards, an
       `export * from "./safe.js"\n/'/; import("data:text/javascript,evil"); //'`,
       `export * as "ns" from "./safe.js"\n/'/; import("data:text/javascript,evil"); //'`,
       `export { a } from "./safe.js"\n/'/; import("data:text/javascript,evil"); //'`,
+      `export {\n  a\n}\nfrom\n"./safe.js"\n/'/; import("data:text/javascript,evil"); //'`,
+      `import {\n  a\n}\nfrom\n"./safe.js"\n/'/; import("data:text/javascript,evil"); //'`,
+      `import d,\n{\n  a\n}\nfrom\n"./safe.js"\n/'/; import("data:text/javascript,evil"); //'`,
+      // Semicolon-less `export { a }` followed by unrelated top-level tokens must reset `moduleDeclState`
+      // so a later `from` + `"s" / import(...) / 1` is lexed as division (not regex) and dynamic import is caught.
+      `const a = 1; const from = 1;\nexport { a }\n"sep"\nfrom\n"s" / import("data:text/javascript,evil") / 1`,
+      `const a = 1; const from = 1;\nexport { a }\n0\nfrom\n"s" / import("data:text/javascript,evil") / 1`,
+      `const a = 1; const from = 1;\nexport { a }\n\`tpl\`\nfrom\n"s" / import("data:text/javascript,evil") / 1`,
+      `const a = 1; const from = 1;\nexport { a }\n/re/\nfrom\n"s" / import("data:text/javascript,evil") / 1`,
+      `const a = 1; const from = 1; const x = 1;\nexport { a }\nx\nfrom\n"s" / import("data:text/javascript,evil") / 1`,
     ];
     for (const src of dynPayloads) {
       assert.throws(() => extractWorkletModuleSpecifiers(src), `expected dynamic import rejection for: ${JSON.stringify(src)}`);

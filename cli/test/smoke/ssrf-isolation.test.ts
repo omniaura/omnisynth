@@ -3138,6 +3138,38 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         rSur.surroundContents(document.createElement("style"));
       });
 
+      // Cross-boundary Range.surroundContents(fragment) starting at end of <style> text `url("da`
+      // and ending outside <style> with fragment completing `ta:image/png;base64,...` must be blocked by our CSS guard.
+      const surWrap = document.createElement("div");
+      const surSt = document.createElement("style");
+      const surStTxt = document.createTextNode(`body{background:url("da`);
+      surSt.appendChild(surStTxt);
+      const surTail = document.createTextNode("harmless");
+      surWrap.appendChild(surSt);
+      surWrap.appendChild(surTail);
+      const rSurFrag = document.createRange();
+      rSurFrag.setStart(surStTxt, surStTxt.data.length);
+      rSurFrag.setEnd(surTail, 4);
+      const frag = document.createDocumentFragment();
+      frag.appendChild(document.createTextNode(`ta:image/png;base64,${hugeB64}")}`));
+      let rangeSurroundFragCssBlocked = false;
+      try {
+        rSurFrag.surroundContents(frag);
+      } catch (err) {
+        rangeSurroundFragCssBlocked = /HTMLStyleElement CSS rejected/i.test(String(err));
+      }
+
+      // Benign Range operations on harmless text must continue to work cleanly (proving AbstractRange getters resolve).
+      const safeDiv = document.createElement("div");
+      const safeTxt = document.createTextNode("hello world");
+      safeDiv.appendChild(safeTxt);
+      const safeRange = document.createRange();
+      safeRange.setStart(safeTxt, 5);
+      safeRange.setEnd(safeTxt, 11);
+      safeRange.deleteContents();
+      safeRange.insertNode(document.createTextNode("!"));
+      const safeRangeOk = safeDiv.textContent === "hello!";
+
       return {
         mimeSmuggleBlocked,
         svgSpoofBlocked,
@@ -3159,6 +3191,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         rangeDeleteBlocked,
         rangeExtractBlocked,
         rangeSurroundBlocked,
+        rangeSurroundFragCssBlocked,
+        safeRangeOk,
       };
     });
     assert.deepEqual(pass22FrameCheck, {
@@ -3182,6 +3216,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       rangeDeleteBlocked: true,
       rangeExtractBlocked: true,
       rangeSurroundBlocked: true,
+      rangeSurroundFragCssBlocked: true,
+      safeRangeOk: true,
     });
     assert.deepEqual(pageErrors, []);
   } finally {
@@ -3286,7 +3322,21 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
             const r3 = document.createRange();
             r3.selectNodeContents(rDiv);
             try { r3.surroundContents(document.createElement('style')); } catch { mutBlocked++; }
-            if (mutBlocked !== 12) throw new Error('CLI_STYLE_DIRECT_MUTATION_NOT_BLOCKED:' + mutBlocked);
+            // Cross-boundary surroundContents(fragment) splicing into <style> ending in url(da must be rejected by CSS guard.
+            const sWrap = document.createElement('div');
+            const sSt = document.createElement('style');
+            const sStTxt = document.createTextNode('body{background:url(da');
+            sSt.appendChild(sStTxt);
+            const sTail = document.createTextNode('harmless');
+            sWrap.appendChild(sSt);
+            sWrap.appendChild(sTail);
+            const r4 = document.createRange();
+            r4.setStart(sStTxt, sStTxt.data.length);
+            r4.setEnd(sTail, 4);
+            const sFrag = document.createDocumentFragment();
+            sFrag.appendChild(document.createTextNode('ta:image/png;base64,AAAA)}'));
+            try { r4.surroundContents(sFrag); } catch (e) { if (/Embedding data: URLs/.test(String(e))) mutBlocked++; }
+            if (mutBlocked !== 13) throw new Error('CLI_STYLE_DIRECT_MUTATION_NOT_BLOCKED:' + mutBlocked);
           } finally {
             liveSt.remove();
           }

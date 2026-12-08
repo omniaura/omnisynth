@@ -256,9 +256,19 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let prevWasForAwait = false;
     let prevAsyncWasExpr = false;
     let prevParenWasFnExpr = false;
-    // Top-level `import` / `export ... from` module-specifier state (curDepth === 0):
-    // 0 = none, 1 = after `import`, 2 = in import/export clause waiting for `from`,
-    // 3 = after `from` expecting module specifier string, 4 = after `export`, 5 = inside `export { ... }`.
+    // Exact top-level `import` / `export ... from` module-specifier state machine (`curDepth === 0`):
+    // 0  = idle
+    // 1  = saw `import` (next: string spec | `*` | `{` | default ident)
+    // 4  = saw `export` (next: `*` | `{`)
+    // 10 = saw `import *` or `import x, *` (next: `as`)
+    // 11 = inside top-level `import { ... }` / `export { ... }` (closing `}` at depth 0 -> 20)
+    // 12 = saw `import defaultIdent` (next: `,` | `from`)
+    // 13 = saw `import * as` (next: binding ident -> 20)
+    // 14 = saw `import defaultIdent,` (next: `*` | `{`)
+    // 15 = saw `export *` (next: `as` | `from`)
+    // 16 = saw `export * as` (next: ident or string export name -> 20)
+    // 20 = clause complete; ONLY immediate `from` advances to 30, any other top-level token resets to 0
+    // 30 = saw `from`; ONLY immediate string is a module specifier, any other top-level token resets to 0
     let moduleDeclState = 0;
     // State machine for `FunctionExpression` headers between `function` and `(`:
     // 0 = none, 1 = saw `function`, 2 = saw `*`, 3 = saw optional name.
@@ -470,6 +480,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         if (!closed) throw new _Error("Unterminated regular expression literal in worklet module.");
         while (i < len && isIdentPart(ch(i))) i++;
         pushTok("other", "/re/", curDepth, start, i);
+        if (curDepth === 0) moduleDeclState = 0;
         resetTransientState();
         exprAllowed = false;
         prevKind = "other";
@@ -482,11 +493,9 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         const strVal = readString(c);
         pushTok("string", strVal, curDepth, start, i);
-        const isModuleSpec = curDepth === 0 && (moduleDeclState === 1 || moduleDeclState === 3);
-        if (isModuleSpec) {
-          moduleDeclState = 0;
-        } else if (curDepth === 0 && moduleDeclState !== 2) {
-          moduleDeclState = 0;
+        const isModuleSpec = curDepth === 0 && (moduleDeclState === 1 || moduleDeclState === 30);
+        if (curDepth === 0) {
+          moduleDeclState = moduleDeclState === 16 ? 20 : 0;
         }
         resetTransientState();
         // A top-level `import "mod"` or `import/export ... from "mod"` module specifier can end via ASI
@@ -501,6 +510,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (c === 96) {
         const start = i;
         i++;
+        if (curDepth === 0) moduleDeclState = 0;
         pushTok("other", "`", curDepth, start, i);
         scanTemplateSegment();
         continue;
@@ -523,6 +533,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           break;
         }
         pushTok("other", "0", curDepth, start, i);
+        if (curDepth === 0) moduleDeclState = 0;
         resetTransientState();
         exprAllowed = false;
         prevKind = "other";
@@ -587,11 +598,23 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             moduleDeclState = 1;
           } else if (!prevWasMember && word === "export") {
             moduleDeclState = 4;
-          } else if (moduleDeclState === 1) {
-            moduleDeclState = 2;
-          } else if (moduleDeclState === 2) {
-            if (!prevWasMember && word === "from") moduleDeclState = 3;
-          } else if (moduleDeclState === 3 || moduleDeclState === 4) {
+          } else if (moduleDeclState === 1 && !prevWasMember) {
+            moduleDeclState = 12;
+          } else if (moduleDeclState === 10 && !prevWasMember && word === "as") {
+            moduleDeclState = 13;
+          } else if (moduleDeclState === 13 && !prevWasMember) {
+            moduleDeclState = 20;
+          } else if (moduleDeclState === 12 && !prevWasMember && word === "from") {
+            moduleDeclState = 30;
+          } else if (moduleDeclState === 15 && !prevWasMember && word === "as") {
+            moduleDeclState = 16;
+          } else if (moduleDeclState === 15 && !prevWasMember && word === "from") {
+            moduleDeclState = 30;
+          } else if (moduleDeclState === 16 && !prevWasMember) {
+            moduleDeclState = 20;
+          } else if (moduleDeclState === 20 && !prevWasMember && word === "from") {
+            moduleDeclState = 30;
+          } else {
             moduleDeclState = 0;
           }
         }
@@ -634,9 +657,11 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           braceKind = "expr-block";
         }
         if (curDepth === 0) {
-          if (moduleDeclState === 1) moduleDeclState = 2;
-          else if (moduleDeclState === 4) moduleDeclState = 5;
-          else if (moduleDeclState !== 2) moduleDeclState = 0;
+          if (moduleDeclState === 1 || moduleDeclState === 4 || moduleDeclState === 14) {
+            moduleDeclState = 11;
+          } else {
+            moduleDeclState = 0;
+          }
         }
         braceStack[braceLen++] = braceKind;
         ternaryStack[braceLen + parenLen + bracketDepth] = 0;
@@ -658,8 +683,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           continue;
         }
         if (nextDepth === 0) {
-          if (moduleDeclState === 5) moduleDeclState = 2;
-          else if (moduleDeclState !== 2) moduleDeclState = 0;
+          moduleDeclState = moduleDeclState === 11 ? 20 : 0;
         }
         pushTok("punct", "}", nextDepth, start, i);
         resetTransientState();
@@ -715,6 +739,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       // Brackets
       if (c === 91) {
         const start = i;
+        if (curDepth === 0) moduleDeclState = 0;
         pushTok("punct", "[", curDepth, start, start + 1);
         bracketDepth++;
         ternaryStack[braceLen + parenLen + bracketDepth] = 0;
@@ -731,6 +756,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         i++;
         const nextDepth = braceLen + parenLen + bracketDepth;
         pruneClassExprDepth(nextDepth);
+        if (nextDepth === 0) moduleDeclState = 0;
         pushTok("punct", "]", nextDepth, start, i);
         resetTransientState();
         exprAllowed = false;
@@ -743,6 +769,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (c === 61 && i + 1 < len && ch(i + 1) === 62) {
         const start = i;
         i += 2;
+        if (curDepth === 0) moduleDeclState = 0;
         pushTok("punct", "=>", curDepth, start, i);
         resetTransientState();
         exprAllowed = true;
@@ -754,6 +781,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         const op = c === 43 ? "++" : "--";
         i += 2;
+        if (curDepth === 0) moduleDeclState = 0;
         pushTok("punct", op, curDepth, start, i);
         resetTransientState();
         prevKind = "punct";
@@ -763,6 +791,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (c === 46 && i + 2 < len && ch(i + 1) === 46 && ch(i + 2) === 46) {
         const start = i;
         i += 3;
+        if (curDepth === 0) moduleDeclState = 0;
         pushTok("punct", "...", curDepth, start, i);
         resetTransientState();
         exprAllowed = true;
@@ -773,6 +802,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (c === 63 && i + 1 < len && ch(i + 1) === 63) {
         const start = i;
         i += 2;
+        if (curDepth === 0) moduleDeclState = 0;
         pushTok("punct", "??", curDepth, start, i);
         resetTransientState();
         exprAllowed = true;
@@ -783,6 +813,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (c === 63 && i + 1 < len && ch(i + 1) === 46 && !(i + 2 < len && ch(i + 2) >= 48 && ch(i + 2) <= 57)) {
         const start = i;
         i += 2;
+        if (curDepth === 0) moduleDeclState = 0;
         pushTok("punct", "?.", curDepth, start, i);
         resetTransientState();
         exprAllowed = false;
@@ -796,9 +827,13 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       i++;
       pushTok("punct", p, curDepth, start, i);
       if (curDepth === 0) {
-        if (c === 42 /* * */ && (moduleDeclState === 1 || moduleDeclState === 4)) {
-          moduleDeclState = 2;
-        } else if (c === 59 /* ; */ || c === 46 /* . */ || (c !== 44 /* , */ && moduleDeclState !== 2)) {
+        if (c === 42 /* * */ && (moduleDeclState === 1 || moduleDeclState === 14)) {
+          moduleDeclState = 10;
+        } else if (c === 42 /* * */ && moduleDeclState === 4) {
+          moduleDeclState = 15;
+        } else if (c === 44 /* , */ && moduleDeclState === 12) {
+          moduleDeclState = 14;
+        } else {
           moduleDeclState = 0;
         }
       }

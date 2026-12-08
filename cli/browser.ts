@@ -176,6 +176,7 @@ export function initScript(seed: number): string {
   const _defineProperty = Object.defineProperty;
   const _getOwnProp = Object.getOwnPropertyDescriptor;
   const _getOwnPropNames = Object.getOwnPropertyNames;
+  const _getProtoOf = Object.getPrototypeOf;
   const _reflectApply = Reflect.apply;
   const _Number = Number;
   const _String = String;
@@ -282,11 +283,20 @@ export function initScript(seed: number): string {
   const origFragQuerySelectorAll = typeof DocumentFragment !== "undefined" ? _getOwnProp(DocumentFragment.prototype, "querySelectorAll")?.value : undefined;
   const origDocQuerySelector = typeof Document !== "undefined" ? _getOwnProp(Document.prototype, "querySelector")?.value : undefined;
   const origDocQuerySelectorAll = typeof Document !== "undefined" ? _getOwnProp(Document.prototype, "querySelectorAll")?.value : undefined;
-  const origRangeStartContainerGet = typeof Range !== "undefined" ? _getOwnProp(Range.prototype, "startContainer")?.get : undefined;
-  const origRangeStartOffsetGet = typeof Range !== "undefined" ? _getOwnProp(Range.prototype, "startOffset")?.get : undefined;
-  const origRangeEndContainerGet = typeof Range !== "undefined" ? _getOwnProp(Range.prototype, "endContainer")?.get : undefined;
-  const origRangeEndOffsetGet = typeof Range !== "undefined" ? _getOwnProp(Range.prototype, "endOffset")?.get : undefined;
-  const origRangeCommonAncestorGet = typeof Range !== "undefined" ? _getOwnProp(Range.prototype, "commonAncestorContainer")?.get : undefined;
+  const getProtoGetter = (proto, prop) => {
+    let cur = proto;
+    while (cur) {
+      const desc = _getOwnProp(cur, prop);
+      if (desc && desc.get) return desc.get;
+      cur = _getProtoOf(cur);
+    }
+    return undefined;
+  };
+  const origRangeStartContainerGet = typeof Range !== "undefined" ? getProtoGetter(Range.prototype, "startContainer") : undefined;
+  const origRangeStartOffsetGet = typeof Range !== "undefined" ? getProtoGetter(Range.prototype, "startOffset") : undefined;
+  const origRangeEndContainerGet = typeof Range !== "undefined" ? getProtoGetter(Range.prototype, "endContainer") : undefined;
+  const origRangeEndOffsetGet = typeof Range !== "undefined" ? getProtoGetter(Range.prototype, "endOffset") : undefined;
+  const origRangeCommonAncestorGet = typeof Range !== "undefined" ? getProtoGetter(Range.prototype, "commonAncestorContainer") : undefined;
   const origRangeToString = typeof Range !== "undefined" ? _getOwnProp(Range.prototype, "toString")?.value : undefined;
   if (typeof XMLHttpRequest !== "undefined") {
     const xp = XMLHttpRequest.prototype;
@@ -919,7 +929,7 @@ export function initScript(seed: number): string {
     }
     return out;
   };
-  const computeCliRangeDeleteStyleText = (styleRoot, sc, so, ec, eo) => {
+  const computeCliRangeReplaceStyleText = (styleRoot, sc, so, ec, eo, replacementText, omitNode) => {
     if (!origNodeFirstChildGet || !origNodeNextSiblingGet) {
       throw new Error("HTMLStyleElement CSS inspection is unavailable in the render host.");
     }
@@ -929,19 +939,32 @@ export function initScript(seed: number): string {
     let sp = 1;
     while (sp > 0) {
       const item = stack[--sp];
+      if (typeof item === "string") { out += item; continue; }
       if (item === 1) { phase = 1; continue; }
       if (item === 2) { phase = 2; continue; }
+      if (omitNode && item === omitNode) {
+        if (item === sc && item === ec) {
+          if (replacementText) out += replacementText;
+          phase = 2;
+        } else if (item === sc) {
+          if (replacementText) out += replacementText;
+          phase = 1;
+        } else if (item === ec) {
+          phase = 2;
+        }
+        continue;
+      }
       const nt = getNodeTypeSafe(item);
       if (nt === 3 || nt === 4) {
         const curText = readStyleText(item);
         if (item === sc && item === ec) {
           const a = so < 0 ? 0 : so > curText.length ? curText.length : so;
           const b = eo < a ? a : eo > curText.length ? curText.length : eo;
-          out += _reflectApply(_slice, curText, [0, a]) + _reflectApply(_slice, curText, [b]);
+          out += _reflectApply(_slice, curText, [0, a]) + replacementText + _reflectApply(_slice, curText, [b]);
           phase = 2;
         } else if (item === sc) {
           const a = so < 0 ? 0 : so > curText.length ? curText.length : so;
-          out += _reflectApply(_slice, curText, [0, a]);
+          out += _reflectApply(_slice, curText, [0, a]) + replacementText;
           phase = 1;
         } else if (item === ec) {
           const b = eo < 0 ? 0 : eo > curText.length ? curText.length : eo;
@@ -953,9 +976,15 @@ export function initScript(seed: number): string {
         continue;
       }
       if (nt === 7 || nt === 8) {
-        if (item === sc && item === ec) phase = 2;
-        else if (item === sc) phase = 1;
-        else if (item === ec) phase = 2;
+        if (item === sc && item === ec) {
+          if (replacementText) out += replacementText;
+          phase = 2;
+        } else if (item === sc) {
+          if (replacementText) out += replacementText;
+          phase = 1;
+        } else if (item === ec) {
+          phase = 2;
+        }
         continue;
       }
       const kids = [];
@@ -966,7 +995,10 @@ export function initScript(seed: number): string {
       }
       const seq = [];
       for (let i = 0; i <= kids.length; i++) {
-        if (item === sc && i === so) seq[seq.length] = 1;
+        if (item === sc && i === so) {
+          if (replacementText) seq[seq.length] = replacementText;
+          seq[seq.length] = 1;
+        }
         if (item === ec && i === eo) seq[seq.length] = 2;
         if (i < kids.length) seq[seq.length] = kids[i];
       }
@@ -1080,24 +1112,55 @@ export function initScript(seed: number): string {
           if (validRange && sc && ec) {
             const styles = collectCliRangeAffectedStyles(sc, ec, ca);
             for (let i = 0; i < styles.length; i++) {
-              assertSafeCliStyleCss(computeCliRangeDeleteStyleText(styles[i], sc, so, ec, eo));
+              assertSafeCliStyleCss(computeCliRangeReplaceStyleText(styles[i], sc, so, ec, eo, "", null));
             }
           }
         } else if (method === "surroundContents") {
-          if (typeof origRangeToString !== "function") {
+          if (!origRangeStartContainerGet || !origRangeStartOffsetGet || !origRangeEndContainerGet || !origRangeEndOffsetGet || typeof origRangeToString !== "function") {
             throw new Error("Range.surroundContents CSS inspection is unavailable in the render host.");
           }
           if (arguments.length > 0) {
+            let sc = null;
+            let so = 0;
+            let ec = null;
+            let eo = 0;
+            let ca = null;
             let rangeText = "";
             let validRange = false;
             try {
+              sc = _reflectApply(origRangeStartContainerGet, this, []);
+              so = _Number(_reflectApply(origRangeStartOffsetGet, this, []));
+              ec = _reflectApply(origRangeEndContainerGet, this, []);
+              eo = _Number(_reflectApply(origRangeEndOffsetGet, this, []));
+              ca = origRangeCommonAncestorGet ? _reflectApply(origRangeCommonAncestorGet, this, []) : null;
               rangeText = _String(_reflectApply(origRangeToString, this, []));
               validRange = true;
             } catch { validRange = false; }
-            if (validRange) {
-              if (isStyleNode(arguments[0])) assertSafeCliStyleCss(rangeText);
-              const movedParent = getParentElementSafe(arguments[0]);
-              if (movedParent) validateCliContainingStyles(movedParent, true, "replaceWith", arguments[0], []);
+            if (validRange && sc && ec) {
+              const newParent = arguments[0];
+              const newParentText = readStyleText(newParent);
+              if (isStyleNode(newParent)) {
+                assertSafeCliStyleCss(rangeText);
+                if (newParentText) assertSafeCliStyleCss(newParentText + rangeText);
+              }
+              const styles = collectCliRangeAffectedStyles(sc, ec, ca);
+              for (let i = 0; i < styles.length; i++) {
+                assertSafeCliStyleCss(computeCliRangeReplaceStyleText(styles[i], sc, so, ec, eo, "", newParent));
+                if (rangeText) assertSafeCliStyleCss(computeCliRangeReplaceStyleText(styles[i], sc, so, ec, eo, rangeText, newParent));
+                if (newParentText) {
+                  assertSafeCliStyleCss(computeCliRangeReplaceStyleText(styles[i], sc, so, ec, eo, newParentText, newParent));
+                  if (rangeText) assertSafeCliStyleCss(computeCliRangeReplaceStyleText(styles[i], sc, so, ec, eo, newParentText + rangeText, newParent));
+                }
+              }
+              const movedParent = getParentElementSafe(newParent);
+              if (movedParent) {
+                const srcStyles = collectCliContainingStyles(movedParent, true);
+                for (let i = 0; i < srcStyles.length; i++) {
+                  if (!hasInCliList(styles, srcStyles[i])) {
+                    assertSafeCliStyleCss(computeCliStyleText(srcStyles[i], movedParent, "replaceWith", newParent, []));
+                  }
+                }
+              }
             }
           }
         } else if (method === "insertAdjacentElement" && arguments.length >= 2) {

@@ -29,6 +29,7 @@ const _Error = Error;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
+const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ReflectApply = Reflect.apply;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringLastIndexOf = String.prototype.lastIndexOf;
@@ -403,18 +404,25 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     typeof Document !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Document.prototype, "querySelector")?.value : undefined;
   const origDocQuerySelectorAll =
     typeof Document !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Document.prototype, "querySelectorAll")?.value : undefined;
+  const getProtoGetter = (proto: object | undefined, prop: string): (() => unknown) | undefined => {
+    let cur: object | null | undefined = proto;
+    while (cur) {
+      const desc = _ObjectGetOwnPropertyDescriptor(cur, prop);
+      if (desc?.get) return desc.get;
+      cur = _ObjectGetPrototypeOf(cur);
+    }
+    return undefined;
+  };
   const origRangeStartContainerGet =
-    typeof Range !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Range.prototype, "startContainer")?.get : undefined;
+    typeof Range !== "undefined" ? getProtoGetter(Range.prototype, "startContainer") : undefined;
   const origRangeStartOffsetGet =
-    typeof Range !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Range.prototype, "startOffset")?.get : undefined;
+    typeof Range !== "undefined" ? getProtoGetter(Range.prototype, "startOffset") : undefined;
   const origRangeEndContainerGet =
-    typeof Range !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Range.prototype, "endContainer")?.get : undefined;
+    typeof Range !== "undefined" ? getProtoGetter(Range.prototype, "endContainer") : undefined;
   const origRangeEndOffsetGet =
-    typeof Range !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Range.prototype, "endOffset")?.get : undefined;
+    typeof Range !== "undefined" ? getProtoGetter(Range.prototype, "endOffset") : undefined;
   const origRangeCommonAncestorGet =
-    typeof Range !== "undefined"
-      ? _ObjectGetOwnPropertyDescriptor(Range.prototype, "commonAncestorContainer")?.get
-      : undefined;
+    typeof Range !== "undefined" ? getProtoGetter(Range.prototype, "commonAncestorContainer") : undefined;
   const origRangeToString =
     typeof Range !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Range.prototype, "toString")?.value : undefined;
 
@@ -1043,12 +1051,14 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     }
     return out;
   };
-  const computeRangeDeleteStyleText = (
+  const computeRangeReplaceStyleText = (
     styleRoot: unknown,
     sc: unknown,
     so: number,
     ec: unknown,
     eo: number,
+    replacementText: string,
+    omitNode: unknown,
   ): string => {
     if (!origNodeFirstChildGet || !origNodeNextSiblingGet) {
       throw new _Error(`HTMLStyleElement CSS inspection is unavailable in ${label}.`);
@@ -1059,12 +1069,28 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     let sp = 1;
     while (sp > 0) {
       const item = stack[--sp];
+      if (typeof item === "string") {
+        out += item;
+        continue;
+      }
       if (item === 1) {
         phase = 1;
         continue;
       }
       if (item === 2) {
         phase = 2;
+        continue;
+      }
+      if (omitNode && item === omitNode) {
+        if (item === sc && item === ec) {
+          if (replacementText) out += replacementText;
+          phase = 2;
+        } else if (item === sc) {
+          if (replacementText) out += replacementText;
+          phase = 1;
+        } else if (item === ec) {
+          phase = 2;
+        }
         continue;
       }
       const nt = getNodeTypeSafe(item);
@@ -1075,11 +1101,12 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
           const b = eo < a ? a : eo > curText.length ? curText.length : eo;
           out +=
             (_ReflectApply(_StringSlice, curText, [0, a]) as string) +
+            replacementText +
             (_ReflectApply(_StringSlice, curText, [b]) as string);
           phase = 2;
         } else if (item === sc) {
           const a = so < 0 ? 0 : so > curText.length ? curText.length : so;
-          out += _ReflectApply(_StringSlice, curText, [0, a]) as string;
+          out += (_ReflectApply(_StringSlice, curText, [0, a]) as string) + replacementText;
           phase = 1;
         } else if (item === ec) {
           const b = eo < 0 ? 0 : eo > curText.length ? curText.length : eo;
@@ -1091,9 +1118,15 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         continue;
       }
       if (nt === 7 || nt === 8) {
-        if (item === sc && item === ec) phase = 2;
-        else if (item === sc) phase = 1;
-        else if (item === ec) phase = 2;
+        if (item === sc && item === ec) {
+          if (replacementText) out += replacementText;
+          phase = 2;
+        } else if (item === sc) {
+          if (replacementText) out += replacementText;
+          phase = 1;
+        } else if (item === ec) {
+          phase = 2;
+        }
         continue;
       }
       const kids: unknown[] = [];
@@ -1104,7 +1137,10 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
       }
       const seq: unknown[] = [];
       for (let i = 0; i <= kids.length; i++) {
-        if (item === sc && i === so) seq[seq.length] = 1;
+        if (item === sc && i === so) {
+          if (replacementText) seq[seq.length] = replacementText;
+          seq[seq.length] = 1;
+        }
         if (item === ec && i === eo) seq[seq.length] = 2;
         if (i < kids.length) seq[seq.length] = kids[i];
       }
@@ -1252,31 +1288,85 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
             const styles = collectRangeAffectedStyles(sc, ec, ca);
             for (let i = 0; i < styles.length; i++) {
               assertSafeCssDataImages(
-                computeRangeDeleteStyleText(styles[i], sc, so, ec, eo),
+                computeRangeReplaceStyleText(styles[i], sc, so, ec, eo, "", null),
                 "HTMLStyleElement CSS",
               );
             }
           }
         } else if (method === "surroundContents") {
-          if (typeof origRangeToString !== "function") {
+          if (
+            !origRangeStartContainerGet ||
+            !origRangeStartOffsetGet ||
+            !origRangeEndContainerGet ||
+            !origRangeEndOffsetGet ||
+            typeof origRangeToString !== "function"
+          ) {
             throw new _Error(`Range.surroundContents CSS inspection is unavailable in ${label}.`);
           }
           if (arguments.length > 0) {
+            let sc: unknown = null;
+            let so = 0;
+            let ec: unknown = null;
+            let eo = 0;
+            let ca: unknown = null;
             let rangeText = "";
             let validRange = false;
             try {
+              sc = _ReflectApply(origRangeStartContainerGet, this, []);
+              so = _Number(_ReflectApply(origRangeStartOffsetGet, this, []));
+              ec = _ReflectApply(origRangeEndContainerGet, this, []);
+              eo = _Number(_ReflectApply(origRangeEndOffsetGet, this, []));
+              ca = origRangeCommonAncestorGet ? _ReflectApply(origRangeCommonAncestorGet, this, []) : null;
               rangeText = _String(_ReflectApply(origRangeToString, this, []));
               validRange = true;
             } catch {
               validRange = false;
             }
-            if (validRange) {
-              if (isStyleElement(arguments[0])) {
+            if (validRange && sc && ec) {
+              const newParent = arguments[0];
+              const newParentText = readNodeText(newParent);
+              if (isStyleElement(newParent)) {
                 assertSafeCssDataImages(rangeText, "HTMLStyleElement CSS");
+                if (newParentText) {
+                  assertSafeCssDataImages(newParentText + rangeText, "HTMLStyleElement CSS");
+                }
               }
-              const movedParent = getParentElementSafe(arguments[0]);
+              const styles = collectRangeAffectedStyles(sc, ec, ca);
+              for (let i = 0; i < styles.length; i++) {
+                assertSafeCssDataImages(
+                  computeRangeReplaceStyleText(styles[i], sc, so, ec, eo, "", newParent),
+                  "HTMLStyleElement CSS",
+                );
+                if (rangeText) {
+                  assertSafeCssDataImages(
+                    computeRangeReplaceStyleText(styles[i], sc, so, ec, eo, rangeText, newParent),
+                    "HTMLStyleElement CSS",
+                  );
+                }
+                if (newParentText) {
+                  assertSafeCssDataImages(
+                    computeRangeReplaceStyleText(styles[i], sc, so, ec, eo, newParentText, newParent),
+                    "HTMLStyleElement CSS",
+                  );
+                  if (rangeText) {
+                    assertSafeCssDataImages(
+                      computeRangeReplaceStyleText(styles[i], sc, so, ec, eo, newParentText + rangeText, newParent),
+                      "HTMLStyleElement CSS",
+                    );
+                  }
+                }
+              }
+              const movedParent = getParentElementSafe(newParent);
               if (movedParent) {
-                validateContainingStyles(movedParent, true, "replaceWith", arguments[0], []);
+                const srcStyles = collectContainingStyles(movedParent, true);
+                for (let i = 0; i < srcStyles.length; i++) {
+                  if (!hasInList(styles, srcStyles[i])) {
+                    assertSafeCssDataImages(
+                      computeResultingStyleText(srcStyles[i], movedParent, "replaceWith", newParent, []),
+                      "HTMLStyleElement CSS",
+                    );
+                  }
+                }
               }
             }
           }

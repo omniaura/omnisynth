@@ -27,9 +27,12 @@ The `homebrew-tap-dispatch` environment is restricted to `main`. Set its
 for the private GitHub App installed only on `omniaura/homebrew-tap`. The
 installation token needs Contents write to send `repository_dispatch`.
 Without this configuration the tap still discovers releases on its schedule.
-To retry immediately, rerun `notify-homebrew` or run **Sync OmniSynth release**
-in the tap with dry run cleared. An interrupted asset upload can leave a draft.
-Inspect it before recovery and preserve published assets.
+To test or retry immediate delivery, run **Release** from `main` with
+`homebrew_only` enabled. This uses the same notification job without building,
+signing, or publishing a release. A failed notification fails that manual run.
+You can also run **Sync OmniSynth release** directly in the tap with dry run
+cleared. An interrupted asset upload can leave a draft. Inspect it before
+recovery and preserve published assets.
 
 ## Build and review
 

@@ -7,17 +7,22 @@ on:
       - package.json
       - .github/workflows/release.yml
   workflow_dispatch:
+    inputs:
+      homebrew_only:
+        description: Notify the Homebrew tap about the latest published release without building
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: release
+  group: ${{ inputs.homebrew_only && 'homebrew-notification' || 'release' }}
   cancel-in-progress: false
 
 jobs:
   plan:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && !inputs.homebrew_only
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -166,6 +171,7 @@ jobs:
 
   notify-homebrew:
     needs: package
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.package.result == 'success' || inputs.homebrew_only) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -196,3 +202,8 @@ jobs:
       - name: Report delayed Homebrew sync
         if: steps.tap-token.outcome == 'failure' || steps.dispatch.outcome == 'failure'
         run: echo "::warning::The release is published. Immediate Homebrew sync failed and the tap will retry on schedule."
+      - name: Require a successful notification for a notification-only run
+        if: inputs.homebrew_only && steps.dispatch.outcome != 'success'
+        run: |
+          echo "::error::The Homebrew notification was not delivered. Check the dispatch app configuration and retry."
+          exit 1

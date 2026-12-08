@@ -22,7 +22,7 @@ export const MAX_WEBGL_BUFFER_BYTES = 32 * 1024 * 1024;
 export const MAX_LIVE_GRAPHICS_BYTES = 768 * 1024 * 1024;
 export const MAX_LIVE_WEBGL_BYTES = 768 * 1024 * 1024;
 export const MAX_IMAGE_BLOB_BYTES = 50 * 1024 * 1024;
-export const MAX_IMAGE_INSPECT_TIMEOUT_MS = 5_000;
+export const MAX_IMAGE_INSPECT_TIMEOUT_MS = 60_000;
 
 // Capture primordials at module load before any untrusted script executes.
 const _Number = Number;
@@ -2161,16 +2161,22 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         init.credentials = "same-origin";
         if (!isBlobUrl) init.mode = "cors";
         const controller = _AbortController ? new _AbortController() : null;
-        if (controller && _abortControllerSignalGet) {
+        let signalAttached = false;
+        if (controller && _abortControllerSignalGet && _abortControllerAbort) {
           try {
             init.signal = _ReflectApply(_abortControllerSignalGet, controller, []) as AbortSignal;
+            signalAttached = true;
           } catch {
             /* ignore */
           }
         }
+        if (_setTimeout && imageInspectTimeoutMs > 0 && !signalAttached) {
+          release();
+          return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
+        }
         return new _Promise<number>((resolve, reject) => {
           rejectOnTimeout = reject;
-          if (_setTimeout && imageInspectTimeoutMs > 0) {
+          if (_setTimeout && _isFinite(imageInspectTimeoutMs) && imageInspectTimeoutMs > 0) {
             timerId = _setTimeout(() => {
               timedOut = true;
               if (controller && _abortControllerAbort) {
@@ -2204,12 +2210,6 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           }
           const readP = _ReflectApply(_PromiseThen, resP, [
             (res: Response) => {
-              if (timedOut) {
-                throw new _RangeError("HTMLImageElement.decode inspection timed out.");
-              }
-              if (!_ReflectApply(_ResponseOkGet, res, [])) {
-                throw new _RangeError("HTMLImageElement.decode could not inspect image source.");
-              }
               const cancelBody = (body: unknown): void => {
                 if (!body || typeof body !== "object" || !_ReadableStreamGetReader || !_ReaderCancel) return;
                 try {
@@ -2220,6 +2220,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                   /* ignore */
                 }
               };
+              if (timedOut) {
+                if (_ResponseBodyGet) cancelBody(_ReflectApply(_ResponseBodyGet, res, []));
+                throw new _RangeError("HTMLImageElement.decode inspection timed out.");
+              }
+              if (!_ReflectApply(_ResponseOkGet, res, [])) {
+                throw new _RangeError("HTMLImageElement.decode could not inspect image source.");
+              }
               if (_ResponseHeadersGet && _HeadersGet) {
                 const hdrs = _ReflectApply(_ResponseHeadersGet, res, []) as Headers | null;
                 if (hdrs) {

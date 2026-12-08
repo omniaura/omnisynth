@@ -3504,22 +3504,65 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       return false;
     }
   };
-  const buildStyleTextWithReplacement = (parentEl: unknown, targetChild: unknown, replacementText: string): string => {
+  const getParentElementSafeGfx = (node: unknown): unknown => {
+    if (!origNodeParentElementGet || !node || typeof node !== "object") return null;
+    try {
+      return _ReflectApply(origNodeParentElementGet, node, []);
+    } catch {
+      return null;
+    }
+  };
+  const collectContainingStyleNodes = (node: unknown, includeSelf: boolean): unknown[] => {
+    const out: unknown[] = [];
+    let cur: unknown = includeSelf ? node : getParentElementSafeGfx(node);
+    while (cur) {
+      if (isStyleElementNode(cur)) out[out.length] = cur;
+      cur = getParentElementSafeGfx(cur);
+    }
+    return out;
+  };
+  const buildStyleTextWithReplacement = (styleRoot: unknown, targetNode: unknown, replacementText: string): string => {
+    if (styleRoot === targetNode) return replacementText;
     if (!origNodeFirstChildGet || !origNodeNextSiblingGet || !origNodeTextContentGet) {
       return replacementText;
     }
-    let out = "";
-    let cur = _ReflectApply(origNodeFirstChildGet, parentEl, []) as Node | null;
-    while (cur) {
-      if (cur === targetChild) {
-        out += replacementText;
-      } else {
-        const t = _ReflectApply(origNodeTextContentGet, cur, []);
-        if (t != null) out += _String(t);
-      }
-      cur = _ReflectApply(origNodeNextSiblingGet, cur, []) as Node | null;
+    const anc: unknown[] = [];
+    let p: unknown = getParentElementSafeGfx(targetNode);
+    while (p) {
+      anc[anc.length] = p;
+      if (p === styleRoot) break;
+      p = getParentElementSafeGfx(p);
     }
-    return out;
+    const inAnc = (n: unknown): boolean => {
+      for (let i = 0; i < anc.length; i++) {
+        if (anc[i] === n) return true;
+      }
+      return false;
+    };
+    const walk = (node: unknown): string => {
+      if (node === targetNode) return replacementText;
+      if (!inAnc(node)) {
+        const t = _ReflectApply(origNodeTextContentGet, node, []);
+        return t == null ? "" : _String(t);
+      }
+      let out = "";
+      let cur = _ReflectApply(origNodeFirstChildGet, node, []) as Node | null;
+      while (cur) {
+        out += walk(cur);
+        cur = _ReflectApply(origNodeNextSiblingGet, cur, []) as Node | null;
+      }
+      return out;
+    };
+    return walk(styleRoot);
+  };
+  const validateStyleAncestorsOnReplace = (targetNode: unknown, includeSelf: boolean, replacementText: string): boolean => {
+    const styles = collectContainingStyleNodes(targetNode, includeSelf);
+    if (styles.length === 0) return false;
+    for (let i = 0; i < styles.length; i++) {
+      const combined = buildStyleTextWithReplacement(styles[i], targetNode, replacementText);
+      assertSafeCssDataImages(combined, "HTMLStyleElement CSS", maxDim);
+    }
+    return true;
   };
   const validateElementAttrValue = (el: unknown, attrName: string, rawVal: unknown): string | null => {
     const lower = _ReflectApply(_StringToLowerCase, attrName, []) as string;
@@ -3735,22 +3778,23 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                     return;
                   }
                 }
-              } else if (prop === "textContent" && nodeType === 1 && isStyleElementNode(this)) {
-                const valStr = value == null ? "" : _String(value);
-                assertSafeCssDataImages(valStr, "HTMLStyleElement CSS", maxDim);
-                _ReflectApply(origSet, this, [valStr]);
-                return;
-              } else if (nodeType === 3 && origNodeParentElementGet) {
-                let parentEl: unknown = null;
-                try {
-                  parentEl = _ReflectApply(origNodeParentElementGet, this, []);
-                } catch {
-                  parentEl = null;
-                }
-                if (isStyleElementNode(parentEl)) {
+              } else if (prop === "textContent" && (nodeType === 1 || nodeType === 3)) {
+                const styles = collectContainingStyleNodes(this, nodeType === 1);
+                if (styles.length > 0) {
                   const valStr = value == null ? "" : _String(value);
-                  const combined = buildStyleTextWithReplacement(parentEl, this, valStr);
-                  assertSafeCssDataImages(combined, "HTMLStyleElement CSS", maxDim);
+                  for (let i = 0; i < styles.length; i++) {
+                    assertSafeCssDataImages(buildStyleTextWithReplacement(styles[i], this, valStr), "HTMLStyleElement CSS", maxDim);
+                  }
+                  _ReflectApply(origSet, this, [valStr]);
+                  return;
+                }
+              } else if (prop === "nodeValue" && nodeType === 3) {
+                const styles = collectContainingStyleNodes(this, false);
+                if (styles.length > 0) {
+                  const valStr = value == null ? "" : _String(value);
+                  for (let i = 0; i < styles.length; i++) {
+                    assertSafeCssDataImages(buildStyleTextWithReplacement(styles[i], this, valStr), "HTMLStyleElement CSS", maxDim);
+                  }
                   _ReflectApply(origSet, this, [valStr]);
                   return;
                 }
@@ -3775,7 +3819,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           },
           set(this: HTMLStyleElement, value: string) {
             const valStr = value == null ? "" : _String(value);
-            assertSafeCssDataImages(valStr, "HTMLStyleElement CSS", maxDim);
+            if (!validateStyleAncestorsOnReplace(this, true, valStr)) {
+              assertSafeCssDataImages(valStr, "HTMLStyleElement CSS", maxDim);
+            }
             _ReflectApply(origSet, this, [valStr]);
           },
         });
@@ -3795,26 +3841,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               return _ReflectApply(origGet, this, []);
             },
             set(this: HTMLElement, value: string) {
-              if (prop === "innerText" && isStyleElementNode(this)) {
+              const styles = collectContainingStyleNodes(this, prop === "innerText");
+              if (styles.length > 0) {
                 const valStr = value == null ? "" : _String(value);
-                assertSafeCssDataImages(valStr, "HTMLStyleElement CSS", maxDim);
+                for (let i = 0; i < styles.length; i++) {
+                  assertSafeCssDataImages(buildStyleTextWithReplacement(styles[i], this, valStr), "HTMLStyleElement CSS", maxDim);
+                }
                 _ReflectApply(origSet, this, [valStr]);
                 return;
-              }
-              if (origNodeParentElementGet) {
-                let parentEl: unknown = null;
-                try {
-                  parentEl = _ReflectApply(origNodeParentElementGet, this, []);
-                } catch {
-                  parentEl = null;
-                }
-                if (isStyleElementNode(parentEl)) {
-                  const valStr = value == null ? "" : _String(value);
-                  const combined = buildStyleTextWithReplacement(parentEl, this, valStr);
-                  assertSafeCssDataImages(combined, "HTMLStyleElement CSS", maxDim);
-                  _ReflectApply(origSet, this, [valStr]);
-                  return;
-                }
               }
               _ReflectApply(origSet, this, [value]);
             },
@@ -3828,16 +3862,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       const dataDesc = _ObjectGetOwnPropertyDescriptor(cdProto, "data");
       const origDataGet = dataDesc?.get;
       const checkParentStyle = (cd: CharacterData, nextText: string): void => {
-        let parentEl: unknown = null;
-        try {
-          parentEl = _ReflectApply(origNodeParentElementGet, cd, []);
-        } catch {
-          parentEl = null;
-        }
-        if (isStyleElementNode(parentEl)) {
-          const combined = buildStyleTextWithReplacement(parentEl, cd, nextText);
-          assertSafeCssDataImages(combined, "HTMLStyleElement CSS", maxDim);
-        }
+        validateStyleAncestorsOnReplace(cd, false, nextText);
       };
       if (origDataGet && dataDesc?.set && dataDesc.configurable !== false) {
         const origDataSet = dataDesc.set;
@@ -3854,7 +3879,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           },
         });
       }
-      for (const m of ["appendData", "insertData", "replaceData"] as const) {
+      for (const m of ["appendData", "insertData", "replaceData", "deleteData"] as const) {
         const mDesc = _ObjectGetOwnPropertyDescriptor(cdProto, m);
         if (mDesc && typeof mDesc.value === "function" && mDesc.configurable !== false) {
           const origFn = mDesc.value as (...args: unknown[]) => void;
@@ -3863,6 +3888,20 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             writable: false,
             enumerable: mDesc.enumerable ?? true,
             value(this: CharacterData, ...args: unknown[]) {
+              if (m === "deleteData") {
+                if (args.length >= 2) {
+                  const off = _Number(args[0]) >>> 0;
+                  const cnt = _Number(args[1]) >>> 0;
+                  args[0] = off;
+                  args[1] = cnt;
+                  const cur = origDataGet ? _String(_ReflectApply(origDataGet, this, [])) : "";
+                  const nextText =
+                    (_ReflectApply(_StringSlice, cur, [0, off]) as string) +
+                    (_ReflectApply(_StringSlice, cur, [off + cnt]) as string);
+                  checkParentStyle(this, nextText);
+                }
+                return _ReflectApply(origFn, this, args);
+              }
               const strIdx = m === "appendData" ? 0 : m === "insertData" ? 1 : 2;
               if (args.length > strIdx) {
                 const str = _String(args[strIdx]);

@@ -1066,6 +1066,9 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       let styleSiblingAllowed = false;
       let styleChildAfterBlocked = false;
       let styleReplaceSafeAllowed = false;
+      let styleNestedSpanBlocked = false;
+      let styleInsertAdjTextBlocked = false;
+      let styleDeleteDataBlocked = false;
       {
         const hostDiv = document.createElement("div");
         const partialSt = document.createElement("style");
@@ -1091,6 +1094,31 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
           styleReplaceSafeAllowed = true;
         } catch {
           styleReplaceSafeAllowed = false;
+        }
+        // Nested descendant inside <style> (`style -> span -> text`) must validate containing <style> CSS.
+        const nestedSt = document.createElement("style");
+        const nestedSpan = document.createElement("span");
+        nestedSt.appendChild(nestedSpan);
+        try {
+          nestedSpan.appendChild(document.createTextNode(`body { background: url(${hugePngDataUrl}); }`));
+        } catch {
+          styleNestedSpanBlocked = true;
+        }
+        // Element.prototype.insertAdjacentText into <style> (or nested child) must reject oversized data: URLs.
+        const adjSt = document.createElement("style");
+        try {
+          adjSt.insertAdjacentText("beforeend", `body { background: url(${hugePngDataUrl}); }`);
+        } catch {
+          styleInsertAdjTextBlocked = true;
+        }
+        // CharacterData.prototype.deleteData merging split "dat"+"XXX"+"a:..." inside <style> must reject.
+        const delSt = document.createElement("style");
+        const delTxt = document.createTextNode(`body { background: url(datXXXa:image/png;base64,${btoa(pngBin)}); }`);
+        delSt.appendChild(delTxt);
+        try {
+          delTxt.deleteData(26, 3);
+        } catch {
+          styleDeleteDataBlocked = true;
         }
       }
       const ssImg = new Image();
@@ -1547,6 +1575,9 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         styleSiblingAllowed,
         styleChildAfterBlocked,
         styleReplaceSafeAllowed,
+        styleNestedSpanBlocked,
+        styleInsertAdjTextBlocked,
+        styleDeleteDataBlocked,
         srcsetDataBlocked,
         sourceSrcsetBlocked,
         svgBaseValBlocked,
@@ -1622,6 +1653,9 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.equal(bitmapCheck.styleSiblingAllowed, true, "benign sibling <style>.after() must not falsely concatenate with partial <style> content");
     assert.equal(bitmapCheck.styleChildAfterBlocked, true, "child Text.after() completing an oversized data: URL inside <style> must reject");
     assert.equal(bitmapCheck.styleReplaceSafeAllowed, true, "<style>.replaceChild() replacing partial text with safe CSS must succeed");
+    assert.equal(bitmapCheck.styleNestedSpanBlocked, true, "nested <span> descendant inside <style> must reject oversized CSS data: URL");
+    assert.equal(bitmapCheck.styleInsertAdjTextBlocked, true, "<style>.insertAdjacentText() must reject oversized CSS data: URL");
+    assert.equal(bitmapCheck.styleDeleteDataBlocked, true, "CharacterData.deleteData() merging a split data: URL inside <style> must reject");
     assert.equal(bitmapCheck.srcsetDataBlocked, true, "img.srcset oversized PNG data: URL must reject synchronously");
     assert.equal(bitmapCheck.sourceSrcsetBlocked, true, "source.srcset oversized PNG data: URL must reject synchronously");
     assert.equal(bitmapCheck.svgBaseValBlocked, true, "SVGImageElement.href.baseVal oversized PNG data: URL must reject synchronously");
@@ -3015,6 +3049,33 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
             document.head.appendChild(st2);
           } catch { cliStyleInnerTextBlocked = true; }
           if (!cliStyleInnerTextBlocked) throw new Error('CLI_STYLE_INNERTEXT_NOT_BLOCKED');
+          // Already-inserted safe <style> must block direct mutations via textContent, nodeValue, CharacterData.*,
+          // insertAdjacentText, and nested descendants while preserving canvas Attr.textContent clamping.
+          const liveSt = document.createElement('style');
+          const liveTxt = document.createTextNode('body{color:black}');
+          liveSt.appendChild(liveTxt);
+          document.head.appendChild(liveSt);
+          try {
+            let mutBlocked = 0;
+            try { liveSt.textContent = 'body{background:url(data:image/png;base64,AAAA)}'; } catch { mutBlocked++; }
+            try { liveTxt.nodeValue = 'body{background:url(data:image/png;base64,AAAA)}'; } catch { mutBlocked++; }
+            try { liveTxt.data = 'body{background:url(data:image/png;base64,AAAA)}'; } catch { mutBlocked++; }
+            try { liveTxt.appendData('url(data:image/png;base64,AAAA)'); } catch { mutBlocked++; }
+            try { liveSt.insertAdjacentText('beforeend', 'url(data:image/png;base64,AAAA)'); } catch { mutBlocked++; }
+            const nSpan = document.createElement('span');
+            liveSt.appendChild(nSpan);
+            try { nSpan.appendChild(document.createTextNode('url(data:image/png;base64,AAAA)')); } catch { mutBlocked++; }
+            if (mutBlocked !== 6) throw new Error('CLI_STYLE_DIRECT_MUTATION_NOT_BLOCKED:' + mutBlocked);
+          } finally {
+            liveSt.remove();
+          }
+          const attrCanvas = document.createElement('canvas');
+          attrCanvas.setAttribute('width', '8');
+          const wAttr = attrCanvas.getAttributeNode('width');
+          if (wAttr) {
+            wAttr.textContent = '65535';
+            if (attrCanvas.width > 4096) throw new Error('CLI_CANVAS_ATTR_TEXTCONTENT_UNCAPPED:' + attrCanvas.width);
+          }
           if (window.length !== 0 || document.querySelectorAll('iframe').length !== 0) throw new Error('CLI_CHILD_FRAME_LEAKED');
           if (typeof DOMParser !== 'undefined' || typeof XSLTProcessor !== 'undefined' || typeof WebAssembly !== 'undefined') throw new Error('CLI_GLOBALS_PRESENT');
           for (const k of ['AudioData','VideoFrame','ImageDecoder','AudioDecoder','VideoDecoder','AudioEncoder','VideoEncoder','EncodedAudioChunk','EncodedVideoChunk','MediaRecorder','MediaSource','ManagedMediaSource','indexedDB','caches','localStorage','sessionStorage','BroadcastChannel','Notification','PaymentRequest','WebSocketStream','WebTransport','EventSource','cookieStore','webkitRequestFileSystem','webkitResolveLocalFileSystemURL','FileSystemWritableFileStream','navigation','speechSynthesis','SpeechSynthesisUtterance','MediaStream','MediaStreamTrack','RTCDataChannel','EyeDropper','Serial','USB','HID','Bluetooth','BarcodeDetector','CompressionStream','DecompressionStream','FontFace']) {

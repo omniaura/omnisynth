@@ -259,7 +259,7 @@ function tooLarge(file: string, bytes: number): Error {
  * so a crafted input file cannot instruct ffmpeg to read other local files.
  */
 export const FFMPEG_ALLOWED_INPUT_FORMATS =
-  "wav,w64,mp3,flac,ogg,mov,matroska,aiff,caf,asf,asf_o,aac,ac3,eac3,dts,dtshd,wv,ape,mpc,mpc8,tta,tak,alaw,mulaw,au,ircam,paf,pvf,voc,sox,amr,gsm,g722,g723_1,g726,g729,mlp,truehd,opus,adts,latm,loas,mpeg,mpegts,flv,avi,shn,dsf,dff,oma";
+  "wav,w64,mp3,flac,ogg,mov,matroska,aiff,caf,asf,asf_o,aac,ac3,eac3,dts,dtshd,wv,ape,mpc,mpc8,tta,tak,alaw,mulaw,au,ircam,paf,pvf,voc,sox,amr,gsm,g722,g723_1,g726,g729,mlp,truehd,opus,adts,latm,loas,mpeg,mpegts,flv,avi,shn,dsf,dsdiff,oma";
 
 const DEFAULT_FFMPEG_TIMEOUT_MS = 300_000;
 const MIN_FFMPEG_TIMEOUT_MS = 1_000;

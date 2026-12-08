@@ -495,7 +495,10 @@ window.addEventListener("message", (event) => {
       replHandle?.scheduler.setCps(0.5);
       await getAudioContext().resume();
       if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
-      lastEditedPattern = null;
+        const pattern = await Promise.race([
+          evaluate(code, false),
+          new Promise<never>((_, reject) => _setTimeout(() => reject(new PatternSafetyError("Pattern evaluation exceeded the time budget.")), 15_000)),
+        ]) as Pattern | undefined;
       const pattern = await evaluate(code, false) as Pattern | undefined;
       const guardedPattern = lastEditedPattern as Pattern | null;
       lastEditedPattern = null;

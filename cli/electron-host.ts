@@ -77,7 +77,13 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   };
   ses.on("will-download", onWillDownload);
   // Defense in depth beside the render page's CSP: allow only explicit http(s)/data/blob/about schemes.
+  // Defense in depth beside the render page's CSP: allow only explicit http(s)/data/blob/about schemes.
   ses.webRequest.onBeforeRequest((details, callback) => {
+    const protocol = URL.parse(details.url)?.protocol;
+    if (protocol && ["chrome:", "chrome-error:", "devtools:", "chrome-extension:"].includes(protocol)) {
+      callback({});
+      return;
+    }
     if (!isAllowedRenderRequestUrl(details.url)) {
       recordFailure(`${details.url} (blocked: protocol is not allowed in the render host)`);
       log(`request blocked: ${details.url}`);
@@ -85,6 +91,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
       return;
     }
     callback({});
+  });
   });
   const handler = async (request: Request): Promise<Response> => {
     const url = request.url;

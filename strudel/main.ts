@@ -285,11 +285,12 @@ function guardLivePattern(pattern: Pattern): Pattern {
                   return trip(`Pattern tempo exceeds safety limit (maximum ${MAX_STRUDEL_CPS} cps).`);
                 }
               }
-              const sanitized = sanitizeStrudelHapValue(val);
               try {
+                const sanitized = sanitizeStrudelHapValue(val);
                 hap.value = sanitized;
               } catch {
                 return trip("Pattern event value cannot be sanitized.");
+              }
               }
             }
           }

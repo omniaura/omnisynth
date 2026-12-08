@@ -372,13 +372,12 @@ function resolveEffectiveSoundName(value: Record<string, unknown>, explicitSound
   if (explicitSoundName) {
     return normalizeSoundKey(explicitSoundName);
   }
-  if (value.bank) return null;
   const raw = value.s ?? value.sound;
-  if (raw == null) {
-    if (value.note != null || value.freq != null || value.n != null) return "triangle";
-    return null;
-  }
-  return normalizeSoundKey(raw);
+  const key = raw == null
+    ? (value.note != null || value.freq != null || value.n != null ? "triangle" : null)
+    : normalizeSoundKey(raw);
+  if (value.bank && !(key && _ReflectApply(_SetHas, SYNTH_PARTIAL_SOUNDS, [key]))) return null;
+  return key;
 }
 
 function clampPartialsValue(raw: unknown): unknown {

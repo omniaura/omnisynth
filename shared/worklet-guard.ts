@@ -612,7 +612,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             moduleDeclState = 30;
           } else if (moduleDeclState === 16 && !prevWasMember) {
             moduleDeclState = 20;
-          } else if (moduleDeclState === 20 && !prevWasMember && word === "from") {
+          } else if (moduleDeclState === 20 && !prevWasMember && !sawLineTerm && word === "from") {
             moduleDeclState = 30;
           } else {
             moduleDeclState = 0;
@@ -827,7 +827,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       i++;
       pushTok("punct", p, curDepth, start, i);
       if (curDepth === 0) {
-        if (c === 42 /* * */ && (moduleDeclState === 1 || moduleDeclState === 14)) {
+        if (c === 42 /* * */ && (moduleDeclState === 1 || moduleDeclState === 12 || moduleDeclState === 14)) {
           moduleDeclState = 10;
         } else if (c === 42 /* * */ && moduleDeclState === 4) {
           moduleDeclState = 15;

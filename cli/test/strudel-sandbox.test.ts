@@ -5,12 +5,27 @@ import {
   BLOCKED_STRUDEL_GLOBALS,
   BLOCKED_STRUDEL_HAP_KEYS,
   BLOCKED_STRUDEL_PATTERN_METHODS,
+  BLOCKED_STRUDEL_WORKLET_PROCESSORS,
+  MAX_STRUDEL_ALIASES_PER_BANK,
+  MAX_STRUDEL_BUS,
+  MAX_STRUDEL_CHANNELS,
+  MAX_STRUDEL_DUCK_TARGETS,
+  MAX_STRUDEL_FFT,
+  MAX_STRUDEL_FX_CHAIN,
+  MAX_STRUDEL_MODULATORS_PER_FX,
+  MAX_STRUDEL_ORBIT,
+  MAX_STRUDEL_SAMPLE_KEYS,
+  MAX_STRUDEL_SAMPLE_VARIANTS,
+  MAX_STRUDEL_SOUNDMAP_ENTRIES,
   MAX_STRUDEL_SYNTH_PARTIALS,
+  MAX_STRUDEL_UNISON,
   MAX_STRUDEL_ZZFX_SECONDS,
   hardenSuperdoughSoundMap,
   lockdownStrudelPatternPrototype,
   lockdownStrudelScope,
   sanitizeStrudelHapValue,
+  wrapStrudelAliasBank,
+  wrapStrudelSamples,
 } from "../../shared/strudel-sandbox.ts";
 
 test("BLOCKED_STRUDEL_GLOBALS covers strudelScope, worklet spellings, rawdsp, AudioContext leaks, soundfont redirects, and registries", () => {
@@ -64,11 +79,17 @@ test("BLOCKED_STRUDEL_GLOBALS covers strudelScope, worklet spellings, rawdsp, Au
     "distortionAlgorithms",
     "multiChannelOrbits",
     "voicingRegistry",
+    "voicingAlias",
     "addVoicings",
     "registerVoicings",
+    "source",
+    "src",
+    "speak",
   ]) {
     assert.equal(blocked.has(name), true, `BLOCKED_STRUDEL_GLOBALS must include ${name}`);
   }
+  assert.deepEqual([...BLOCKED_STRUDEL_WORKLET_PROCESSORS], ["byte-beat-processor", "generic-processor"]);
+  assert.equal(BLOCKED_STRUDEL_HAP_KEYS.includes("source"), true);
   // Legitimate user-facing musical/sample APIs must remain unblocked.
   for (const allowed of ["samples", "aliasBank", "setMaxPolyphony", "hush", "setcps", "setcpm", "stack", "arrange"]) {
     assert.equal(blocked.has(allowed), false, `BLOCKED_STRUDEL_GLOBALS must not block ${allowed}`);
@@ -290,4 +311,174 @@ test("hardenSuperdoughSoundMap removes bytebeat and wraps ZZFX/synth triggers id
   assert.ok(captured.saw);
   assert.equal(captured.saw.n, MAX_STRUDEL_SYNTH_PARTIALS);
   assert.equal(captured.saw.workletSrc, undefined);
+});
+
+test("sanitizeStrudelHapValue blocks source context leak, recursively sanitizes FX/modulators, and bounds duckorbit/channels/orbit/bus/unison/analyze/fft", () => {
+  // Strips own `source` callback and shadows Object.prototype.source.
+  const strippedSource = sanitizeStrudelHapValue({ s: "sine", source: () => ({ connect() {} }) });
+  assert.equal(strippedSource.source, undefined);
+  assert.equal(Object.hasOwn(strippedSource, "source"), false);
+
+  (Object.prototype as Record<string, unknown>).source = () => "poisoned";
+  (Object.prototype as Record<string, unknown>).FX = [{ workletSrc: "evil" }];
+  (Object.prototype as Record<string, unknown>).duckorbit = [1, 2, 3];
+  (Object.prototype as Record<string, unknown>).unison = 999999;
+  try {
+    const shadowed = sanitizeStrudelHapValue({ s: "sine" });
+    assert.equal(shadowed.source, undefined);
+    assert.equal(shadowed.FX, undefined);
+    assert.equal(shadowed.duckorbit, undefined);
+    assert.equal(shadowed.unison, undefined);
+  } finally {
+    delete (Object.prototype as Record<string, unknown>).source;
+    delete (Object.prototype as Record<string, unknown>).FX;
+    delete (Object.prototype as Record<string, unknown>).duckorbit;
+    delete (Object.prototype as Record<string, unknown>).unison;
+  }
+
+  // Recursively sanitizes and caps FX chain, strips nested workletSrc/source, and rejects custom iterable FX.
+  const hugeFx = Array.from({ length: 100 }, (_, i) => ({
+    cutoff: 500 + i,
+    workletSrc: "o[0]=1;",
+    source: () => {},
+    roomsize: 9999,
+    roomfade: 9999,
+    lfo: {
+      __ids: Array.from({ length: 50 }, (_, j) => `id${j}`),
+      ...Object.fromEntries(Array.from({ length: 50 }, (_, j) => [`id${j}`, { control: "cutoff", rate: 2 }])),
+    },
+  }));
+  const cleanFxHap = sanitizeStrudelHapValue({ s: "sine", FX: hugeFx });
+  const fxList = cleanFxHap.FX as Record<string, unknown>[];
+  assert.equal(fxList.length, MAX_STRUDEL_FX_CHAIN);
+  assert.equal(fxList[0].workletSrc, undefined);
+  assert.equal(fxList[0].source, undefined);
+  assert.equal(fxList[0].roomsize, 20);
+  assert.equal(fxList[0].roomfade, 10);
+  assert.equal(((fxList[0].lfo as { __ids: unknown[] }).__ids).length, MAX_STRUDEL_MODULATORS_PER_FX);
+
+  const iterableFxHap = sanitizeStrudelHapValue({
+    s: "sine",
+    FX: {
+      *[Symbol.iterator]() {
+        throw new Error("iterable FX must never execute");
+      },
+    },
+  });
+  assert.deepEqual(iterableFxHap.FX, []);
+
+  // Caps duckorbit, channels, orbit, bus, unison, analyze, fft.
+  const bounded = sanitizeStrudelHapValue({
+    s: "wt_pad",
+    duckorbit: Array.from({ length: 500 }, (_, i) => i % 4),
+    duckattack: Array.from({ length: 500 }, () => 999),
+    duckdepth: Array.from({ length: 500 }, () => 5),
+    channels: Array.from({ length: 500 }, () => 2),
+    orbit: 99999,
+    bus: 99999,
+    unison: 10_000_000,
+    analyze: "custom-leak",
+    fft: 99,
+  });
+  assert.equal((bounded.duckorbit as number[]).length, MAX_STRUDEL_DUCK_TARGETS);
+  assert.equal((bounded.duckattack as number[]).length, MAX_STRUDEL_DUCK_TARGETS);
+  assert.equal((bounded.duckattack as number[])[0], 10);
+  assert.equal((bounded.duckdepth as number[])[0], 1);
+  assert.equal((bounded.channels as number[]).length, MAX_STRUDEL_CHANNELS);
+  assert.equal(bounded.orbit, 1);
+  assert.equal(bounded.bus, undefined);
+  assert.equal(bounded.unison, MAX_STRUDEL_UNISON);
+  assert.equal(bounded.analyze, undefined);
+  assert.equal(bounded.fft, MAX_STRUDEL_FFT);
+
+  // Preserves valid values including colon-separated duckorbit and meter analyze: 1 when opted in.
+  const valid = sanitizeStrudelHapValue(
+    { s: "sine", duckorbit: "2:3", orbit: MAX_STRUDEL_ORBIT, bus: MAX_STRUDEL_BUS, analyze: 1, unison: 8 },
+    undefined,
+    { allowMeterAnalyze: true },
+  );
+  assert.deepEqual(valid.duckorbit, [2, 3]);
+  assert.equal(valid.orbit, MAX_STRUDEL_ORBIT);
+  assert.equal(valid.bus, MAX_STRUDEL_BUS);
+  assert.equal(valid.analyze, 1);
+  assert.equal(valid.unison, 8);
+  assert.equal(sanitizeStrudelHapValue({ s: "sine", analyze: 1 }).analyze, undefined, "analyze: 1 stripped when allowMeterAnalyze is false");
+  assert.equal(
+    sanitizeStrudelHapValue({ s: "sine", analyze: 2 }, undefined, { allowMeterAnalyze: true }).analyze,
+    undefined,
+    "non-meter analyze IDs must be stripped even when allowMeterAnalyze is true",
+  );
+});
+
+test("hardenSuperdoughSoundMap wraps wavetable triggers and wrapStrudelSamples/wrapStrudelAliasBank bound soundMap growth", async () => {
+  let capturedWt: Record<string, unknown> | undefined;
+  let store: Record<string, unknown> = {
+    wt_lead: {
+      onTrigger: (_t: unknown, val: Record<string, unknown>) => {
+        capturedWt = val;
+      },
+      data: { type: "wavetable" },
+    },
+    ...Object.fromEntries(Array.from({ length: 120 }, (_, i) => [`gm_inst${i}`, { onTrigger: () => {}, data: { type: "soundfont" } }])),
+  };
+  const soundMap = {
+    get: () => store,
+    set: (next: Record<string, unknown>) => {
+      store = next;
+    },
+  };
+
+  hardenSuperdoughSoundMap(soundMap);
+  (store.wt_lead as { onTrigger: (t: number, v: Record<string, unknown>) => void }).onTrigger(0, { unison: 1_000_000 });
+  assert.equal(capturedWt?.unison, MAX_STRUDEL_UNISON);
+
+  // wrapStrudelSamples rejects oversized maps/variants and re-hardens new wavetables.
+  const wrappedSamples = wrapStrudelSamples(
+    async (map: unknown) => {
+      const rec = map as Record<string, unknown>;
+      for (const k of Object.keys(rec)) {
+        if (k === "_base") continue;
+        store[k] = {
+          onTrigger: (_t: unknown, v: Record<string, unknown>) => {
+            capturedWt = v;
+          },
+          data: { type: k.startsWith("wt_") ? "wavetable" : "sample" },
+        };
+      }
+    },
+    { getSoundMap: () => soundMap },
+  );
+  const tooManyKeys = Object.fromEntries(Array.from({ length: MAX_STRUDEL_SAMPLE_KEYS + 1 }, (_, i) => [`k${i}`, "a.wav"]));
+  assert.throws(() => wrappedSamples(tooManyKeys), /exceeds maximum/i);
+  assert.throws(
+    () => wrappedSamples({ bd: Array.from({ length: MAX_STRUDEL_SAMPLE_VARIANTS + 1 }, () => "a.wav") }),
+    /exceeds maximum/i,
+  );
+  await wrappedSamples({ wt_new: ["w.wav"], bytebeat: "evil.wav" });
+  assert.equal(Object.hasOwn(store, "bytebeat"), false);
+  (store.wt_new as { onTrigger: (t: number, v: Record<string, unknown>) => void }).onTrigger(0, { unison: 500_000 });
+  assert.equal(capturedWt?.unison, MAX_STRUDEL_UNISON);
+
+  // wrapStrudelAliasBank rejects oversized alias arrays and projected soundMap explosions.
+  let forwardedAliases: unknown;
+  const wrappedAlias = wrapStrudelAliasBank(
+    async (arg: unknown) => {
+      forwardedAliases = arg;
+    },
+    { getSoundMap: () => soundMap },
+  );
+  assert.throws(
+    () => wrappedAlias("gm", Array.from({ length: MAX_STRUDEL_ALIASES_PER_BANK + 1 }, (_, i) => `a${i}`)),
+    /exceeds maximum/i,
+  );
+  // Pre-fill soundMap near MAX_STRUDEL_SOUNDMAP_ENTRIES so even 16 aliases on 120 gm_* sounds exceeds cap.
+  for (let i = 0; i < MAX_STRUDEL_SOUNDMAP_ENTRIES - 500; i++) {
+    store[`fill_${i}`] = { onTrigger: () => {}, data: { type: "sample" } };
+  }
+  assert.throws(
+    () => wrappedAlias("gm", ["a1", "a2", "a3", "a4", "a5"]),
+    /would exceed maximum/i,
+  );
+  await wrappedAlias("gm", "g");
+  assert.deepEqual(forwardedAliases, { gm: "g" });
 });

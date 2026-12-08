@@ -3,10 +3,13 @@ import { createLiveCycleOnsetTracker, installAudioAllocationGuards } from "../sh
 import { installUntrustedFrameSandbox } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../shared/graphics-budget.ts";
 import {
+  BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   type SuperdoughSoundMapLike,
   hardenSuperdoughSoundMap,
   lockdownStrudelScope,
   sanitizeStrudelHapValue,
+  wrapStrudelAliasBank,
+  wrapStrudelSamples,
 } from "../shared/strudel-sandbox.ts";
 
 type Hap = { value?: Record<string, unknown> | null; hasOnset?: () => boolean; whole?: { begin?: { valueOf(): number } } };
@@ -44,7 +47,7 @@ const _clearInterval = clearInterval.bind(globalThis);
 
 installUntrustedFrameSandbox({ label: "the Strudel frame", extraBlockedGlobals: ["initStrudel"] });
 installGraphicsAllocationGuards();
-installAudioAllocationGuards();
+installAudioAllocationGuards({ blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS });
 // Prevent untrusted code from poisoning Object.prototype.then / Array.prototype.then to hijack
 // or hang Promise assimilation inside @strudel/web or frame command handling.
 for (const proto of [Object.prototype, Array.prototype]) {
@@ -286,7 +289,7 @@ function guardLivePattern(pattern: Pattern): Pattern {
                 }
               }
               try {
-                const sanitized = sanitizeStrudelHapValue(val);
+                const sanitized = sanitizeStrudelHapValue(val, undefined, { allowMeterAnalyze: true });
                 hap.value = sanitized;
               } catch {
                 return trip("Pattern event value cannot be sanitized.");
@@ -331,8 +334,10 @@ const origPatternAnalyze = (StrudelPatternCtor?.prototype as { analyze?: (id: nu
 })();
 
 const MAX_STRUDEL_POLYPHONY = 256;
+const MAX_STRUDEL_LOADER_CALLS_PER_EVAL = 64;
 
 let capturedSoundMap: SuperdoughSoundMapLike | null = null;
+let loaderCallsInEval = 0;
 let lastEditedPattern: Pattern | null = null;
 let activeEvalTicket: number | null = null;
 let evalInFlight = 0;
@@ -374,10 +379,10 @@ const initialization = initStrudel({
   if (rawSoundMap && typeof rawSoundMap === "object") {
     capturedSoundMap = rawSoundMap as SuperdoughSoundMapLike;
   }
+  const scopeOverrides: Record<string, unknown> = {};
   const origSetMaxPolyphony = (globalThis as Record<string, unknown>).setMaxPolyphony;
-  let wrappedSetMaxPolyphony: ((n: unknown) => unknown) | undefined;
   if (typeof origSetMaxPolyphony === "function") {
-    wrappedSetMaxPolyphony = function setMaxPolyphony(n: unknown) {
+    const wrappedSetMaxPolyphony = function setMaxPolyphony(n: unknown) {
       const v = _Number(n);
       const clamped = _isFinite(v) && v > 0 ? _MathMax(1, _MathMin(MAX_STRUDEL_POLYPHONY, _MathCeil(v))) : MAX_STRUDEL_POLYPHONY;
       return _ReflectApply(origSetMaxPolyphony as (x: number) => unknown, undefined, [clamped]);
@@ -388,12 +393,51 @@ const initialization = initStrudel({
       enumerable: true,
       value: wrappedSetMaxPolyphony,
     });
+    scopeOverrides.setMaxPolyphony = wrappedSetMaxPolyphony;
+  }
+  const origSamples = (globalThis as Record<string, unknown>).samples;
+  if (typeof origSamples === "function") {
+    const wrappedSamples = wrapStrudelSamples(origSamples as (...args: unknown[]) => unknown, {
+      getSoundMap: () => capturedSoundMap,
+      beforeCall: () => {
+        if (loaderCallsInEval >= MAX_STRUDEL_LOADER_CALLS_PER_EVAL) {
+          throw new _Error(`too many samples() calls (limit ${MAX_STRUDEL_LOADER_CALLS_PER_EVAL})`);
+        }
+        loaderCallsInEval++;
+      },
+    });
+    _ObjectDefineProperty(globalThis, "samples", {
+      configurable: false,
+      writable: false,
+      enumerable: true,
+      value: wrappedSamples,
+    });
+    scopeOverrides.samples = wrappedSamples;
+  }
+  const origAliasBank = (globalThis as Record<string, unknown>).aliasBank;
+  if (typeof origAliasBank === "function") {
+    const wrappedAliasBank = wrapStrudelAliasBank(origAliasBank as (...args: unknown[]) => unknown, {
+      getSoundMap: () => capturedSoundMap,
+      beforeCall: () => {
+        if (loaderCallsInEval >= MAX_STRUDEL_LOADER_CALLS_PER_EVAL) {
+          throw new _Error(`too many aliasBank() calls (limit ${MAX_STRUDEL_LOADER_CALLS_PER_EVAL})`);
+        }
+        loaderCallsInEval++;
+      },
+    });
+    _ObjectDefineProperty(globalThis, "aliasBank", {
+      configurable: false,
+      writable: false,
+      enumerable: true,
+      value: wrappedAliasBank,
+    });
+    scopeOverrides.aliasBank = wrappedAliasBank;
   }
   // Lock down REPL/scheduler/context/worklet/superdough/soundfont globals on BOTH globalThis and
   // @strudel/core's strudelScope mirror before any untrusted code runs.
   lockdownStrudelScope({
     patternProto: StrudelPatternCtor?.prototype as Record<string, unknown> | undefined,
-    sanitizedScopeOverrides: wrappedSetMaxPolyphony ? { setMaxPolyphony: wrappedSetMaxPolyphony } : undefined,
+    sanitizedScopeOverrides: scopeOverrides,
   });
   hardenSuperdoughSoundMap(capturedSoundMap);
   // Guard scheduler.cps against runaway tempo from both setcps() and per-hap .cps() values.
@@ -531,6 +575,7 @@ window.addEventListener("message", (event) => {
         throw new PatternSafetyError("Previous pattern evaluation timed out and is still settling.");
       }
       lastEditedPattern = null;
+      loaderCallsInEval = 0;
       activeEvalTicket = ticket;
       evalInFlight++;
       const evalPromise = evaluate(code, false);

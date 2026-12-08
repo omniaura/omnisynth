@@ -257,6 +257,10 @@ const BLOCKED_STRUDEL_EVAL_GLOBALS: readonly string[] = [
   "initAudioOnFirstClick",
 ];
 
+const blockedPatternMethod = function (this: unknown) {
+  return this;
+};
+
 let initialized: Promise<void> | null = null;
 function init(): Promise<void> {
   return (initialized ??= (async () => {
@@ -329,7 +333,10 @@ function init(): Promise<void> {
     Object.assign(extras, { setCps: extras.setcps, setCpm: extras.setcpm });
     await core.evalScope(core, mini, tonal, webaudio, soundfonts, extras);
     for (let i = 0; i < BLOCKED_STRUDEL_EVAL_GLOBALS.length; i++) {
-      _ObjectDefineProperty(globalThis, BLOCKED_STRUDEL_EVAL_GLOBALS[i], {
+      const name = BLOCKED_STRUDEL_EVAL_GLOBALS[i];
+      const existing = _ObjectGetOwnPropertyDescriptor(globalThis, name);
+      if (existing?.configurable === false && existing.writable === false && existing.value === undefined) continue;
+      _ObjectDefineProperty(globalThis, name, {
         value: undefined,
         writable: false,
         configurable: false,
@@ -339,20 +346,23 @@ function init(): Promise<void> {
     _chordFn = (globalThis as unknown as { chord?: (s: string) => { voicing(): StrudelPattern } }).chord;
     installTimeSpanBudgetGuard();
     const proto = core.Pattern.prototype as Record<string, unknown>;
-    _ObjectDefineProperty(proto, "then", {
-      value: undefined,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
+    const existingThen = _ObjectGetOwnPropertyDescriptor(proto, "then");
+    if (!(existingThen?.configurable === false && existingThen.writable === false && existingThen.value === undefined)) {
+      _ObjectDefineProperty(proto, "then", {
+        value: undefined,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
     for (const blockedMethod of ["play", "supradough", "dough"]) {
+      const existing = _ObjectGetOwnPropertyDescriptor(proto, blockedMethod);
+      if (existing?.configurable === false && existing.writable === false && existing.value === blockedPatternMethod) continue;
       _ObjectDefineProperty(proto, blockedMethod, {
         configurable: false,
         writable: false,
         enumerable: false,
-        value(this: unknown) {
-          return this;
-        },
+        value: blockedPatternMethod,
       });
     }
     proto.p = function (this: StrudelPattern, id: string | number) {

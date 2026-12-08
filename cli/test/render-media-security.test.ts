@@ -2,7 +2,7 @@
 // mix-chain/Tone song validation, Gemini endpoint validation, and prototype-key guards.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -933,19 +933,40 @@ test("writeOutputFileAtomic refuses symlinks and directories and preserves exter
     mkdirSync(subDir);
     assert.throws(() => writeOutputFileAtomic(subDir, "nope"), /non-regular file/);
 
-    // 4. Regular new and existing files write atomically.
+    // 4. Regular new and existing files write atomically and preserve existing restrictive permissions.
     const normalFile = join(dir, "nested", "output.wav");
     writeOutputFileAtomic(normalFile, Buffer.from("v1"));
     assert.equal(readFileSync(normalFile, "utf8"), "v1");
-    writeOutputFileAtomic(normalFile, Buffer.from("v2"));
-    assert.equal(readFileSync(normalFile, "utf8"), "v2");
+    if (process.platform !== "win32") {
+      chmodSync(normalFile, 0o600);
+      writeOutputFileAtomic(normalFile, Buffer.from("v2"));
+      assert.equal(readFileSync(normalFile, "utf8"), "v2");
+      assert.equal(statSync(normalFile).mode & 0o777, 0o600, "overwriting a 0600 file must preserve mode 0600");
+    } else {
+      writeOutputFileAtomic(normalFile, Buffer.from("v2"));
+      assert.equal(readFileSync(normalFile, "utf8"), "v2");
+    }
+
+    // 5. Symlinked subdirectory inside baseDir is rejected without writing outside, while ancestor symlinks above baseDir (e.g. /var -> /private/var) remain permitted.
+    const managedRoot = join(dir, "managed");
+    mkdirSync(managedRoot);
+    symlinkSync(outsideDir, join(managedRoot, "sublink"));
+    assert.throws(
+      () => writeOutputFileAtomic(join(managedRoot, "sublink", "escaped.wav"), Buffer.from("bad"), { baseDir: managedRoot }),
+      /symbolic link/,
+    );
+    assert.equal(existsSync(join(outsideDir, "escaped.wav")), false);
+    const aliasBase = join(dir, "alias-root");
+    symlinkSync(managedRoot, aliasBase);
+    writeOutputFileAtomic(join(aliasBase, "ok.wav"), Buffer.from("good"), { baseDir: aliasBase });
+    assert.equal(readFileSync(join(managedRoot, "ok.wav"), "utf8"), "good");
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(outsideDir, { recursive: true, force: true });
   }
 });
 
-test("stemPaths rejects non-existent paths through symlinked subdirs and returns canonical paths", () => {
+test("stemPaths rejects non-existent paths through symlinked subdirs, keeps declared paths, and exposes canonical readPath", () => {
   const dir = mkdtempSync(join(tmpdir(), "omnisynth-stems-dir-"));
   const outsideDir = mkdtempSync(join(tmpdir(), "omnisynth-stems-out-"));
   try {
@@ -954,22 +975,25 @@ test("stemPaths rejects non-existent paths through symlinked subdirs and returns
     writeFileSync(join(dir, "mix.stems.json"), JSON.stringify({ stems: [{ file: "sublink/missing.wav" }] }));
     assert.throws(() => stemPaths([dir], join(dir, "mix.wav")), /escapes stems directory/);
 
-    // 2. Valid stem inside stems dir returns its canonical realpath.
+    // 2. Valid in-directory symlink preserves declared path for naming/exclusions and exposes canonical readPath.
     const innerSub = join(dir, "inner");
     mkdirSync(innerSub);
-    const realStem = join(innerSub, "kick.wav");
-    writeFileSync(realStem, encodeWav([new Float32Array(128).fill(0.1)], 24000, 16));
-    writeFileSync(join(dir, "mix.stems.json"), JSON.stringify({ stems: [{ file: "inner/kick.wav" }] }));
+    const targetStem = join(innerSub, "lead-take3.wav");
+    writeFileSync(targetStem, encodeWav([new Float32Array(128).fill(0.1)], 24000, 16));
+    const aliasStem = join(dir, "lead.wav");
+    symlinkSync(targetStem, aliasStem);
+    writeFileSync(join(dir, "mix.stems.json"), JSON.stringify({ stems: [{ file: "lead.wav" }] }));
     const resolvedStems = stemPaths([dir], join(dir, "mix.wav"));
     assert.equal(resolvedStems.length, 1);
-    assert.equal(resolvedStems[0].path, realpathSync(realStem));
+    assert.equal(resolvedStems[0].path, resolve(dir, "lead.wav"));
+    assert.equal(resolvedStems[0].readPath, realpathSync(targetStem));
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(outsideDir, { recursive: true, force: true });
   }
 });
 
-test("master --stems-out deduplicates colliding stem basenames and refuses symlinked output targets", async () => {
+test("master --stems-out deduplicates colliding stem basenames, preserves declared symlink names, and refuses symlinked output targets", async () => {
   const dir = mkdtempSync(join(tmpdir(), "omnisynth-master-stems-"));
   const outsideDir = mkdtempSync(join(tmpdir(), "omnisynth-master-out-"));
   try {
@@ -983,18 +1007,26 @@ test("master --stems-out deduplicates colliding stem basenames and refuses symli
     mkdirSync(join(stemsIn, "b"), { recursive: true });
     writeFileSync(join(stemsIn, "a", "kick.wav"), encodeWav([tone, tone], sampleRate, 16));
     writeFileSync(join(stemsIn, "b", "kick.wav"), encodeWav([tone, tone], sampleRate, 16));
+    writeFileSync(join(stemsIn, "a", "lead-take3.wav"), encodeWav([tone, tone], sampleRate, 16));
+    symlinkSync(join(stemsIn, "a", "lead-take3.wav"), join(stemsIn, "lead.wav"));
     writeFileSync(
       join(stemsIn, "mix.stems.json"),
-      JSON.stringify({ stems: [{ file: "a/kick.wav" }, { file: "b/kick.wav" }] }),
+      JSON.stringify({ stems: [{ file: "a/kick.wav" }, { file: "b/kick.wav" }, { file: "lead.wav" }] }),
     );
 
-    // 1. Colliding basenames produce distinct files (kick.wav and kick-2.wav) instead of silently clobbering.
+    // 1. Colliding basenames produce distinct files (kick.wav and kick-2.wav) and symlinked stem keeps declared lead.wav name.
     const stemsOut = join(dir, "stems-out");
     const masterOut = join(dir, "master.wav");
     const code1 = await cliMain(["master", mixWav, "--out", masterOut, "--stems-in", stemsIn, "--stems-out", stemsOut, "--no-check", "--quiet"]);
     assert.equal(code1, 0);
     assert.equal(existsSync(join(stemsOut, "kick.wav")), true);
     assert.equal(existsSync(join(stemsOut, "kick-2.wav")), true);
+    assert.equal(existsSync(join(stemsOut, "lead.wav")), true);
+    assert.equal(existsSync(join(stemsOut, "lead-take3.wav")), false);
+
+    // 1b. mixcheck --exclude matches the declared manifest symlink path without double-reading.
+    const codeExclude = await cliMain(["mixcheck", mixWav, "--stems", stemsIn, "--exclude", join(stemsIn, "lead.wav"), "--json", "--quiet"]);
+    assert.equal(codeExclude, 0);
 
     // 2. Pre-existing symlink at a stem output target is refused and external target is untouched.
     const outsideSentinel = join(outsideDir, "sentinel.wav");
@@ -1033,6 +1065,13 @@ test("strudel/main.ts and cli/render-page/main.ts lock down superdough/worklet/U
     assert.ok(renderPageSrc.includes(`"${name}"`), `cli/render-page/main.ts must block ${name}`);
   }
   assert.ok(strudelSrc.includes('"supradough"') && strudelSrc.includes('"dough"'), "strudel/main.ts must lock Pattern.prototype.supradough/dough");
-  assert.ok(renderPageSrc.includes('"supradough"') && renderPageSrc.includes('"dough"'), "cli/render-page/main.ts must lock Pattern.prototype.supradough/dough");
+  assert.ok(
+    renderPageSrc.includes('"play"') && renderPageSrc.includes('"supradough"') && renderPageSrc.includes('"dough"'),
+    "cli/render-page/main.ts must lock Pattern.prototype.play/supradough/dough",
+  );
+  assert.ok(
+    renderPageSrc.includes("existing?.configurable === false") && renderPageSrc.includes("blockedPatternMethod"),
+    "cli/render-page/main.ts must make non-configurable stub installation retry-safe",
+  );
   assert.equal(renderPageSrc.includes("globalThis.WeakRef = class"), false, "cli/render-page/main.ts must not reassign writable globalThis.WeakRef during renderVoices");
 });

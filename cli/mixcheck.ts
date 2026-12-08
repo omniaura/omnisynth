@@ -1289,8 +1289,8 @@ function signed(v: number): string {
  * file, or `label=path`. Render stems are named by orbit (track.orbit2.wav →
  * orbit2); `--label orbit2=rhodes` renames them.
  */
-export function stemPaths(values: string[], mixPath: string, labels: Record<string, string> = {}, intent: string[] = []): Array<{ name: string; path: string }> {
-  const out: Array<{ name: string; path: string }> = [];
+export function stemPaths(values: string[], mixPath: string, labels: Record<string, string> = {}, intent: string[] = []): Array<{ name: string; path: string; readPath: string }> {
+  const out: Array<{ name: string; path: string; readPath: string }> = [];
   const audio = /\.(wav|flac|mp3|m4a|aif|aiff|ogg)$/i;
   const nameOf = (p: string) => {
     const base = basename(p).replace(audio, "");
@@ -1315,9 +1315,9 @@ export function stemPaths(values: string[], mixPath: string, labels: Record<stri
     }
     return join(realpathSync(cur), ...trailing.reverse());
   };
-  const pushStem = (name: string, path: string) => {
+  const pushStem = (name: string, path: string, readPath: string) => {
     if (out.length >= MAX_STEMS) throw new Error(`too many stems (maximum ${MAX_STEMS})`);
-    out.push({ name, path });
+    out.push({ name, path, readPath });
   };
   for (const v of values) {
     const eq = v.indexOf("=");
@@ -1340,12 +1340,13 @@ export function stemPaths(values: string[], mixPath: string, labels: Record<stri
         if (entries.length > MAX_STEMS) throw new Error(`${manifest}: lists ${entries.length} stems (maximum ${MAX_STEMS})`);
         for (const st of entries) {
           if (typeof st?.file !== "string" || !st.file.trim()) throw new Error(`${manifest}: stem entry is missing a file path`);
+          const declaredPath = resolve(abs, st.file);
           const candidate = resolve(realDir, st.file);
           const exists = existsSync(candidate);
           const checkedPath = canonicalPathOrAncestor(candidate);
           if (!inside(checkedPath, realDir)) throw new Error(`${manifest}: stem path "${st.file}" escapes stems directory`);
           if (exists && !statSync(checkedPath).isFile()) throw new Error(`${manifest}: stem path "${st.file}" is not a regular file`);
-          pushStem(nameOf(st.file), checkedPath);
+          pushStem(nameOf(st.file), declaredPath, checkedPath);
         }
         if (Array.isArray(m.intent)) intent.push(...m.intent.filter((x): x is string => typeof x === "string").slice(0, 64));
         continue;
@@ -1363,9 +1364,9 @@ export function stemPaths(values: string[], mixPath: string, labels: Record<stri
           continue;
         }
         if (!inside(realP, realDir)) throw new Error(`stem "${f}" escapes stems directory`);
-        pushStem(nameOf(p), realP);
+        pushStem(nameOf(p), p, realP);
       }
-    } else pushStem(label ?? nameOf(abs), abs);
+    } else pushStem(label ?? nameOf(abs), abs, realpathSync(abs));
   }
   for (const s of out) if (Object.hasOwn(labels, s.name)) s.name = labels[s.name];
   const seen = new Set<string>();

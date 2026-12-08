@@ -4,7 +4,7 @@
  * composition on Ditto Router credits, and control of the running app
  * through its local bridge. See docs/CLI.md.
  */
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, resolve, sep } from "node:path";
 import { analyzeFile, decodeAudioFile, formatAnalyze } from "./analyze.ts";
 import { applyFades, integratedLoudness, normalizeLoudness, round, samplePeak, toDb } from "./dsp.ts";
@@ -512,21 +512,29 @@ async function run(argv: string[]): Promise<number> {
       const intent: string[] = [];
       const excludeArgs = [...list(flags, "exclude"), ...list(flags, "voice"), ...list(flags, "sfx")];
       const allStems = stemPaths(list(flags, "stems"), file, labels, intent).map((s) => {
-        const a = decodeAudioFile(s.path, { mode: "normalize" });
-        return { name: s.name, path: s.path, channels: a.channels, sampleRate: a.sampleRate };
+        const a = decodeAudioFile(s.readPath, { mode: "normalize" });
+        return { name: s.name, path: s.path, readPath: s.readPath, channels: a.channels, sampleRate: a.sampleRate };
       });
       const excludedByPath = new Map<string, (typeof allStems)[number]>();
       for (const x of excludeArgs) {
-        const named = allStems.find((st) => st.name === x || st.path === resolve(x));
+        const resolvedX = resolve(x);
+        let canonicalX: string | undefined;
+        try {
+          if (existsSync(resolvedX)) canonicalX = realpathSync(resolvedX);
+        } catch {
+          /* ignore */
+        }
+        const named = allStems.find((st) => st.name === x || st.path === resolvedX || st.readPath === resolvedX || (canonicalX !== undefined && st.readPath === canonicalX));
         let ex: (typeof allStems)[number];
         if (named) {
           ex = named;
         } else {
           const p = needFile(x, "excluded stem");
-          const a = decodeAudioFile(p, { mode: "normalize" });
-          ex = { name: basename(p), path: p, channels: a.channels, sampleRate: a.sampleRate };
+          const rp = realpathSync(p);
+          const a = decodeAudioFile(rp, { mode: "normalize" });
+          ex = { name: basename(p), path: p, readPath: rp, channels: a.channels, sampleRate: a.sampleRate };
         }
-        excludedByPath.set(resolve(ex.path), ex);
+        excludedByPath.set(ex.readPath, ex);
       }
       const excluded = [...excludedByPath.values()];
       const stems = allStems.filter((st) => !excluded.includes(st));
@@ -598,22 +606,23 @@ async function run(argv: string[]): Promise<number> {
         const inDir = needDir(str(flags, "stems-in"), "--stems-in directory");
         const outDir = resolve(str(flags, "stems-out")!);
         mkdirSync(outDir, { recursive: true });
-        const stemList = stemPaths([inDir], file).map((p) => ({ ...p, audio: decodeAudioFile(p.path, { mode: "normalize" }) }));
+        const stemList = stemPaths([inDir], file).map((p) => ({ ...p, audio: decodeAudioFile(p.readPath, { mode: "normalize" }) }));
         for (const st of stemList) if (st.audio.sampleRate !== audio.sampleRate) throw new Fail(`stem ${st.name} is ${st.audio.sampleRate} Hz but the mix is ${audio.sampleRate} Hz`);
         const r = applyPlanToStems(stemList.map((st) => ({ name: st.name, channels: st.audio.channels })), audio.sampleRate, plan);
         // Mastered stems can exceed full scale on their own; float keeps them summing to the mix.
         const outFiles: string[] = [];
         const usedNames = new Set<string>();
         const outPrefix = outDir.endsWith(sep) ? outDir : `${outDir}${sep}`;
+        const foldCase = process.platform === "win32" || process.platform === "darwin";
+        const nameKey = (name: string) => (foldCase ? name.toLowerCase() : name);
         for (const st of stemList) {
           const rawBase = basename(st.path).replace(/\.[^.]+$/, "").replace(/^\.+/, "") || "stem";
           let candidateName = `${rawBase}.wav`;
-          const nameKey = (name: string) => process.platform === "win32" ? name.toLowerCase() : name;
           for (let n = 2; usedNames.has(nameKey(candidateName)); n++) candidateName = `${rawBase}-${n}.wav`;
           usedNames.add(nameKey(candidateName));
           const target = resolve(outDir, candidateName);
           if (!target.startsWith(outPrefix)) throw new Fail(`mastered stem path "${candidateName}" escapes --stems-out directory`);
-          writeOutputFileAtomic(target, encodeWav(st.audio.channels, audio.sampleRate, 32));
+          writeOutputFileAtomic(target, encodeWav(st.audio.channels, audio.sampleRate, 32), { baseDir: outDir });
           outFiles.push(candidateName);
         }
         masteredStems = { dir: outDir, files: outFiles, ...(r.harmonicsTo ? { harmonicsTo: r.harmonicsTo } : {}) };

@@ -43,7 +43,7 @@ describe("engine patch and constructor allowlist", () => {
   test("createPatch sanitizes nested options and clamps voice count/spread", () => {
     const eng = new AudioEngine();
     const pollutedOptions = JSON.parse(
-      '{"oscillator":{"type":"fatsawtooth99999999","count":999,"spread":9999,"partialCount":500000000,"__proto__":{"polluted":1}},"modulation":{"type":"sawtooth123456","partialCount":999999},"context":{"evil":1},"onsilence":"bad","voice":"Player","attackNoise":999999,"_internal":123}',
+      '{"oscillator":{"type":"fatsawtooth99999999","count":999,"spread":9999,"partialCount":500000000,"__proto__":{"polluted":1}},"modulation":{"type":"sawtooth123456","partialCount":999999},"context":{"evil":1},"onsilence":"bad","voice":"Player","attackNoise":999999,"delayTime":8,"dampening":15000,"_internal":123}',
     );
     try {
       const patch = eng.createPatch("safe-sanitized-patch", { type: "Synth", options: pollutedOptions });
@@ -57,6 +57,8 @@ describe("engine patch and constructor allowlist", () => {
       assert.equal(mod.partialCount, MAX_OSCILLATOR_PARTIALS);
       assert.equal(mod.type, `sawtooth${MAX_OSCILLATOR_PARTIALS}`);
       assert.equal(patch.options.attackNoise, 20);
+      assert.equal(patch.options.delayTime, 8, "chorus delayTime in ms must not be truncated by global sanitizer");
+      assert.equal(patch.options.dampening, 15000, "freeverb dampening up to 20000 Hz must be preserved");
       assert.equal("context" in patch.options, false);
       assert.equal("onsilence" in patch.options, false);
       assert.equal("voice" in patch.options, false);
@@ -76,6 +78,8 @@ describe("engine patch and constructor allowlist", () => {
     try {
       // Valid in-range musical strings are preserved for tempo sync.
       assert.equal(resolveClampedEffectTimeOrRate("8n", "8n", 0, 2, "time"), "8n");
+      assert.equal(resolveClampedEffectTimeOrRate("4n.", "8n", 0, 2, "time"), "4n.");
+      assert.equal(resolveClampedEffectTimeOrRate("0:1:0", "8n", 0, 2, "time"), "0:1:0");
       assert.equal(resolveClampedEffectTimeOrRate("4n", "4n", 0.01, 40, "rate"), "4n");
       assert.equal(resolveClampedEffectTimeOrRate("2hz", "4n", 0.01, 40, "rate"), "2hz");
       // Out-of-range delay strings (e.g. 99999m or 1000s) are clamped to maxNum (2s).
@@ -85,7 +89,8 @@ describe("engine patch and constructor allowlist", () => {
       // Out-of-range LFO rate strings are clamped to [0.01, 40] Hz.
       assert.equal(resolveClampedEffectTimeOrRate("99999hz", "4n", 0.01, 40, "rate"), 40);
       assert.equal(resolveClampedEffectTimeOrRate("0.0001hz", "4n", 0.01, 40, "rate"), 0.01);
-      // Malformed / oversized strings fall back safely.
+      // Unsupported/malformed strings (Tone.js v15 parses "4n+8n" via parseFloat as 4s) fall back safely.
+      assert.equal(resolveClampedEffectTimeOrRate("4n+8n", "8n", 0, 2, "time"), "8n");
       assert.equal(resolveClampedEffectTimeOrRate("not-a-time", "8n", 0, 2, "time"), "8n");
       assert.equal(resolveClampedEffectTimeOrRate("1e9", "8n", 0, 2, "time"), "8n");
       assert.equal(resolveClampedEffectTimeOrRate("99999999999999999m", "8n", 0, 2, "time"), "8n");

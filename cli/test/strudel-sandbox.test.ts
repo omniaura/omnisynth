@@ -323,17 +323,27 @@ test("sanitizeStrudelHapValue blocks source context leak, recursively sanitizes 
   (Object.prototype as Record<string, unknown>).FX = [{ workletSrc: "evil" }];
   (Object.prototype as Record<string, unknown>).duckorbit = [1, 2, 3];
   (Object.prototype as Record<string, unknown>).unison = 999999;
+  (Object.prototype as Record<string, unknown>).roomsize = 999999;
+  (Object.prototype as Record<string, unknown>).roomfade = 999999;
   try {
-    const shadowed = sanitizeStrudelHapValue({ s: "sine" });
+    const shadowed = sanitizeStrudelHapValue({ s: "sine", FX: [{ cutoff: 500 }] });
     assert.equal(shadowed.source, undefined);
-    assert.equal(shadowed.FX, undefined);
     assert.equal(shadowed.duckorbit, undefined);
     assert.equal(shadowed.unison, undefined);
+    assert.equal(shadowed.roomsize, undefined);
+    assert.equal(shadowed.roomfade, undefined);
+    const fx0 = (shadowed.FX as Record<string, unknown>[])[0];
+    assert.equal(fx0.roomsize, undefined);
+    assert.equal(fx0.roomfade, undefined);
+    const shadowedNoFx = sanitizeStrudelHapValue({ s: "sine" });
+    assert.equal(shadowedNoFx.FX, undefined);
   } finally {
     delete (Object.prototype as Record<string, unknown>).source;
     delete (Object.prototype as Record<string, unknown>).FX;
     delete (Object.prototype as Record<string, unknown>).duckorbit;
     delete (Object.prototype as Record<string, unknown>).unison;
+    delete (Object.prototype as Record<string, unknown>).roomsize;
+    delete (Object.prototype as Record<string, unknown>).roomfade;
   }
 
   // Recursively sanitizes and caps FX chain, strips nested workletSrc/source, and rejects custom iterable FX.
@@ -481,4 +491,54 @@ test("hardenSuperdoughSoundMap wraps wavetable triggers and wrapStrudelSamples/w
   );
   await wrappedAlias("gm", "g");
   assert.deepEqual(forwardedAliases, { gm: "g" });
+
+  // Live-frame allowMeterAnalyze opt-in preserves analyze: 1 through wrapped sound triggers, while default strips it.
+  let liveCaptured: Record<string, unknown> | undefined;
+  let defaultCaptured: Record<string, unknown> | undefined;
+  let liveStore: Record<string, unknown> = {
+    sawtooth: { onTrigger: (_t: unknown, v: Record<string, unknown>) => { liveCaptured = v; }, data: { type: "synth" } },
+  };
+  let defaultStore: Record<string, unknown> = {
+    sawtooth: { onTrigger: (_t: unknown, v: Record<string, unknown>) => { defaultCaptured = v; }, data: { type: "synth" } },
+  };
+  hardenSuperdoughSoundMap({ get: () => liveStore, set: (n) => { liveStore = n; } }, { allowMeterAnalyze: true });
+  hardenSuperdoughSoundMap({ get: () => defaultStore, set: (n) => { defaultStore = n; } });
+  (liveStore.sawtooth as { onTrigger: (t: number, v: Record<string, unknown>) => void }).onTrigger(0, { analyze: 1 });
+  (defaultStore.sawtooth as { onTrigger: (t: number, v: Record<string, unknown>) => void }).onTrigger(0, { analyze: 1 });
+  assert.equal(liveCaptured?.analyze, 1);
+  assert.equal(defaultCaptured?.analyze, undefined);
+
+  // Forwarding options with omitted baseUrl preserves undefined as second positional arg.
+  let capturedSampleArgs: unknown[] | undefined;
+  const wrappedOptsSamples = wrapStrudelSamples(async (...args: unknown[]) => { capturedSampleArgs = args; });
+  await wrappedOptsSamples({ bd: "bd.wav" }, undefined, { prebake: false });
+  assert.deepEqual(capturedSampleArgs, [{ bd: "bd.wav" }, undefined, { prebake: false }]);
+
+  // URL-loaded sample banks and alias banks that expand soundMap beyond MAX_STRUDEL_SOUNDMAP_ENTRIES are rolled back and rejected.
+  let urlStore: Record<string, unknown> = {
+    sine: { onTrigger: () => {}, data: { type: "synth" } },
+  };
+  const urlSoundMap = { get: () => urlStore, set: (n: Record<string, unknown>) => { urlStore = n; } };
+  const oversizedUrlSamples = wrapStrudelSamples(
+    async () => {
+      for (let i = 0; i < MAX_STRUDEL_SOUNDMAP_ENTRIES + 25; i++) {
+        urlStore[`remote_${i}`] = { onTrigger: () => {}, data: { type: "sample" } };
+      }
+    },
+    { getSoundMap: () => urlSoundMap },
+  );
+  await assert.rejects(() => oversizedUrlSamples("https://example.test/bank.json"), /exceeds maximum/i);
+  assert.equal(Object.keys(urlStore).length, 1, "oversized URL samples() must trim excess entries");
+  assert.equal(Object.hasOwn(urlStore, "sine"), true);
+
+  const oversizedUrlAlias = wrapStrudelAliasBank(
+    async () => {
+      for (let i = 0; i < MAX_STRUDEL_SOUNDMAP_ENTRIES + 25; i++) {
+        urlStore[`alias_${i}`] = { onTrigger: () => {}, data: { type: "sample" } };
+      }
+    },
+    { getSoundMap: () => urlSoundMap },
+  );
+  await assert.rejects(() => oversizedUrlAlias("https://example.test/alias.json"), /exceeds maximum/i);
+  assert.equal(Object.keys(urlStore).length, 1, "oversized URL aliasBank() must trim excess entries");
 });

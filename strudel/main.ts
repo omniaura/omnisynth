@@ -359,7 +359,7 @@ const initialization = initStrudel({
     return guarded;
   },
   beforeStart: () => {
-    hardenSuperdoughSoundMap(capturedSoundMap);
+    hardenSuperdoughSoundMap(capturedSoundMap, { allowMeterAnalyze: true });
     return getAudioContext().resume();
   },
   onToggle: (value: boolean) => { playing = value; },
@@ -399,6 +399,7 @@ const initialization = initStrudel({
   if (typeof origSamples === "function") {
     const wrappedSamples = wrapStrudelSamples(origSamples as (...args: unknown[]) => unknown, {
       getSoundMap: () => capturedSoundMap,
+      hapOptions: { allowMeterAnalyze: true },
       beforeCall: () => {
         if (loaderCallsInEval >= MAX_STRUDEL_LOADER_CALLS_PER_EVAL) {
           throw new _Error(`too many samples() calls (limit ${MAX_STRUDEL_LOADER_CALLS_PER_EVAL})`);
@@ -418,6 +419,7 @@ const initialization = initStrudel({
   if (typeof origAliasBank === "function") {
     const wrappedAliasBank = wrapStrudelAliasBank(origAliasBank as (...args: unknown[]) => unknown, {
       getSoundMap: () => capturedSoundMap,
+      hapOptions: { allowMeterAnalyze: true },
       beforeCall: () => {
         if (loaderCallsInEval >= MAX_STRUDEL_LOADER_CALLS_PER_EVAL) {
           throw new _Error(`too many aliasBank() calls (limit ${MAX_STRUDEL_LOADER_CALLS_PER_EVAL})`);
@@ -439,7 +441,7 @@ const initialization = initStrudel({
     patternProto: StrudelPatternCtor?.prototype as Record<string, unknown> | undefined,
     sanitizedScopeOverrides: scopeOverrides,
   });
-  hardenSuperdoughSoundMap(capturedSoundMap);
+  hardenSuperdoughSoundMap(capturedSoundMap, { allowMeterAnalyze: true });
   // Guard scheduler.cps against runaway tempo from both setcps() and per-hap .cps() values.
   if (repl?.scheduler) {
     let safeCps = _isFinite(repl.scheduler.cps) && repl.scheduler.cps > 0 && repl.scheduler.cps <= MAX_STRUDEL_CPS ? repl.scheduler.cps : 0.5;

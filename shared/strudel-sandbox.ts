@@ -1060,8 +1060,8 @@ export function wrapStrudelSamples(
       throw new _TypeError("samples() expects a URL string or sample map object.");
     }
 
-    const fwd: unknown[] = cleanOpts !== undefined
-      ? [fwdArg0, cleanBase ?? "", cleanOpts]
+      const fwd: unknown[] = cleanOpts !== undefined
+        ? [fwdArg0, cleanBase, cleanOpts]
       : cleanBase !== undefined
         ? [fwdArg0, cleanBase]
         : [fwdArg0];

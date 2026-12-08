@@ -50,6 +50,7 @@ const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectKeys = Object.keys;
 const _ObjectHasOwn = Object.prototype.hasOwnProperty;
 const _Proxy = Proxy;
 const _ReflectApply = Reflect.apply;
@@ -919,16 +920,70 @@ export function inspectEncodedImageDimensions(
   return { ok: false, reason: "unsupported or unrecognized image format" };
 }
 
+function stripWhatwgUrlControls(raw: string): string {
+  const len = raw.length;
+  if (len === 0) return raw;
+  let start = 0;
+  while (start < len && (_ReflectApply(_StringCharCodeAt, raw, [start]) as number) <= 0x20) {
+    start++;
+  }
+  let end = len;
+  while (end > start && (_ReflectApply(_StringCharCodeAt, raw, [end - 1]) as number) <= 0x20) {
+    end--;
+  }
+  let hasTabOrNl = false;
+  for (let i = start; i < end; i++) {
+    const c = _ReflectApply(_StringCharCodeAt, raw, [i]) as number;
+    if (c === 0x09 || c === 0x0a || c === 0x0d) {
+      hasTabOrNl = true;
+      break;
+    }
+  }
+  if (!hasTabOrNl) {
+    return start === 0 && end === len ? raw : (_ReflectApply(_StringSlice, raw, [start, end]) as string);
+  }
+  let out = "";
+  let segStart = start;
+  for (let i = start; i < end; i++) {
+    const c = _ReflectApply(_StringCharCodeAt, raw, [i]) as number;
+    if (c === 0x09 || c === 0x0a || c === 0x0d) {
+      if (i > segStart) out += _ReflectApply(_StringSlice, raw, [segStart, i]) as string;
+      segStart = i + 1;
+    }
+  }
+  if (end > segStart) out += _ReflectApply(_StringSlice, raw, [segStart, end]) as string;
+  return out;
+}
+
 export function decodeDataUrlBytes(
   url: string,
   maxBytes: number,
-): { ok: true; bytes: Uint8Array; isSvgMime: boolean } | { ok: false; reason: string } {
-  const comma = _ReflectApply(_StringIndexOf, url, [","]) as number;
+): { ok: true; bytes: Uint8Array; isSvgMime: boolean; isImageMime: boolean; isCssMime: boolean } | { ok: false; reason: string } {
+  const normalized = stripWhatwgUrlControls(url);
+  if (normalized.length < 6) return { ok: false, reason: "malformed data: image URL" };
+  const prefixLower = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringSlice, normalized, [0, 5]), []) as string;
+  if (prefixLower !== "data:") return { ok: false, reason: "malformed data: image URL" };
+  const comma = _ReflectApply(_StringIndexOf, normalized, [","]) as number;
   if (comma < 5) return { ok: false, reason: "malformed data: image URL" };
-  const meta = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringSlice, url, [5, comma]), []) as string;
-  const payload = _ReflectApply(_StringSlice, url, [comma + 1]) as string;
-  const isSvgMime = (_ReflectApply(_StringIndexOf, meta, ["image/svg+xml"]) as number) >= 0;
-  const isBase64 = (_ReflectApply(_StringIndexOf, meta, [";base64"]) as number) >= 0;
+  const meta = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringSlice, normalized, [5, comma]), []) as string;
+  const payload = _ReflectApply(_StringSlice, normalized, [comma + 1]) as string;
+  const firstSemi = _ReflectApply(_StringIndexOf, meta, [";"]) as number;
+  const rawEssence = firstSemi >= 0 ? (_ReflectApply(_StringSlice, meta, [0, firstSemi]) as string) : meta;
+  const essence = _ReflectApply(_StringTrim, rawEssence, []) as string;
+  const isSvgMime = essence === "image/svg+xml";
+  const isImageMime = _ReflectApply(_StringStartsWith, essence, ["image/"]) as boolean;
+  const isCssMime = essence === "text/css";
+  let isBase64 = false;
+  if (firstSemi >= 0) {
+    let lastSemi = firstSemi;
+    let nextSemi = _ReflectApply(_StringIndexOf, meta, [";", lastSemi + 1]) as number;
+    while (nextSemi >= 0) {
+      lastSemi = nextSemi;
+      nextSemi = _ReflectApply(_StringIndexOf, meta, [";", lastSemi + 1]) as number;
+    }
+    const tailToken = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, meta, [lastSemi + 1]), []) as string;
+    isBase64 = tailToken === "base64";
+  }
   if (isBase64) {
     if (!_atob) return { ok: false, reason: "base64 decoding unavailable" };
     // Quick pre-check before atob() allocates.
@@ -944,7 +999,7 @@ export function decodeDataUrlBytes(
       for (let i = 0; i < bin.length; i++) {
         out[i] = (_ReflectApply(_StringCharCodeAt, bin, [i]) as number) & 0xff;
       }
-      return { ok: true, bytes: out, isSvgMime };
+      return { ok: true, bytes: out, isSvgMime, isImageMime, isCssMime };
     } catch {
       return { ok: false, reason: "invalid base64 data: image URL" };
     }
@@ -981,7 +1036,7 @@ export function decodeDataUrlBytes(
   }
   const bytes = new _Uint8Array(length);
   for (let i = 0; i < length; i++) bytes[i] = out[i];
-  return { ok: true, bytes, isSvgMime };
+  return { ok: true, bytes, isSvgMime, isImageMime, isCssMime };
 }
 
 /** True when `bytes` begins with a supported raster image container signature (PNG/GIF/JPEG/WebP/BMP/ICO/AVIF/HEIF). */
@@ -1088,74 +1143,156 @@ function unescapeCssText(raw: string): string {
 
 /**
  * Extract all `data:` URLs embedded in CSS text (handling CSS backslash escapes,
- * quoted/unquoted `url(...)`, `image-set(...)`, and custom properties) in linear time.
+ * WHATWG URL C0/tab/newline stripping, quoted/unquoted `url(...)`, `image-set(...)`,
+ * and custom properties) in linear time.
  */
 export function extractCssDataUrls(cssText: string): string[] {
   if (cssText.length < 5) return [];
+  const out: string[] = [];
+  const pushUnique = (rawCandidate: string): void => {
+    const norm = stripWhatwgUrlControls(rawCandidate);
+    if (norm.length < 5) return;
+    const pfx = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringSlice, norm, [0, 5]), []) as string;
+    if (pfx !== "data:") return;
+    for (let k = 0; k < out.length; k++) {
+      if (out[k] === norm) return;
+    }
+    out[out.length] = norm;
+  };
+
+  // Pass 1: extract quoted CSS strings (skipping /* ... */ comments and preserving backslash escapes)
+  // so WHATWG tab/newline/C0 obfuscation like `"d\tata:..."` or `"d\9 ata:..."` is normalized before matching `data:`.
+  const rawLen = cssText.length;
+  for (let i = 0; i < rawLen; ) {
+    const c = _ReflectApply(_StringCharCodeAt, cssText, [i]) as number;
+    if (c === 0x2f && i + 1 < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number) === 0x2a) {
+      i += 2;
+      while (i + 1 < rawLen) {
+        if (
+          (_ReflectApply(_StringCharCodeAt, cssText, [i]) as number) === 0x2a &&
+          (_ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number) === 0x2f
+        ) {
+          i += 2;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (c === 0x22 || c === 0x27) {
+      const quote = c;
+      const start = i + 1;
+      i = start;
+      while (i < rawLen) {
+        const ch = _ReflectApply(_StringCharCodeAt, cssText, [i]) as number;
+        if (ch === 0x5c) {
+          i += 2;
+          if (i - 1 < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [i - 1]) as number) === 0x0d && i < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [i]) as number) === 0x0a) {
+            i++;
+          }
+          continue;
+        }
+        if (ch === quote || ch === 0x0a || ch === 0x0c || ch === 0x0d) break;
+        i++;
+      }
+      const rawInner = _ReflectApply(_StringSlice, cssText, [start, i]) as string;
+      const unescapedInner = (_ReflectApply(_StringIndexOf, rawInner, ["\\"]) as number) >= 0 ? unescapeCssText(rawInner) : rawInner;
+      pushUnique(unescapedInner);
+      if (i < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [i]) as number) === quote) i++;
+      continue;
+    }
+    i++;
+  }
+
   const hasBackslash = (_ReflectApply(_StringIndexOf, cssText, ["\\"]) as number) >= 0;
   const text = hasBackslash ? unescapeCssText(cssText) : cssText;
   const lower = _ReflectApply(_StringToLowerCase, text, []) as string;
-  if ((_ReflectApply(_StringIndexOf, lower, ["data:"]) as number) < 0) return [];
-  const out: string[] = [];
   const len = text.length;
-  const isWs = (c: number): boolean => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
-  const isDelim = (c: number): boolean =>
-    isWs(c) || c === 0x22 || c === 0x27 || c === 0x28 || c === 0x2c || c === 0x3a || c === 0x3b || c === 0x3d;
-  let pos = 0;
-  while (pos + 5 <= len) {
-    const idx = _ReflectApply(_StringIndexOf, lower, ["data:", pos]) as number;
-    if (idx < 0) break;
-    const prev = idx > 0 ? (_ReflectApply(_StringCharCodeAt, text, [idx - 1]) as number) : 0x20;
-    if (idx > 0 && !isDelim(prev)) {
-      pos = idx + 5;
-      continue;
+
+  // Pass 2: extract unquoted `url(...)` arguments on unescaped text so `url(d\9 ata:...)` and `\75 rl(\x01data:...)` are caught.
+  let uPos = 0;
+  while (uPos + 4 <= len) {
+    const uIdx = _ReflectApply(_StringIndexOf, lower, ["url(", uPos]) as number;
+    if (uIdx < 0) break;
+    let end = uIdx + 4;
+    while (end < len) {
+      const ch = _ReflectApply(_StringCharCodeAt, text, [end]) as number;
+      if (ch === 0x29 || ch === 0x7b || ch === 0x7d) break;
+      end++;
     }
-    let back = idx - 1;
-    while (back >= 0 && isWs(_ReflectApply(_StringCharCodeAt, text, [back]) as number)) back--;
-    const nonWsPrev = back >= 0 ? (_ReflectApply(_StringCharCodeAt, text, [back]) as number) : -1;
-    if (nonWsPrev === 0x22 || nonWsPrev === 0x27) {
-      let end = idx + 5;
-      while (end < len) {
-        const ch = _ReflectApply(_StringCharCodeAt, text, [end]) as number;
-        if (ch === nonWsPrev) break;
-        end++;
+    let inner = stripWhatwgUrlControls(_ReflectApply(_StringSlice, text, [uIdx + 4, end]) as string);
+    if (inner.length >= 2) {
+      const first = _ReflectApply(_StringCharCodeAt, inner, [0]) as number;
+      const last = _ReflectApply(_StringCharCodeAt, inner, [inner.length - 1]) as number;
+      if ((first === 0x22 || first === 0x27) && last === first) {
+        inner = _ReflectApply(_StringSlice, inner, [1, inner.length - 1]) as string;
       }
-      out[out.length] = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, text, [idx, end]), []) as string;
-      pos = end + 1;
-    } else if (nonWsPrev === 0x28) {
-      let end = idx + 5;
-      while (end < len) {
-        const ch = _ReflectApply(_StringCharCodeAt, text, [end]) as number;
-        if (ch === 0x29 || ch === 0x28 || ch === 0x22 || ch === 0x27 || ch === 0x7b || ch === 0x7d || isWs(ch)) break;
-        end++;
+    }
+    pushUnique(inner);
+    uPos = end + 1;
+  }
+
+  // Pass 3: direct `data:` scan on unescaped text (handles unquoted custom properties / non-url() contexts).
+  if ((_ReflectApply(_StringIndexOf, lower, ["data:"]) as number) >= 0) {
+    const isWs = (c: number): boolean => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
+    const isDelim = (c: number): boolean =>
+      c <= 0x20 || c === 0x22 || c === 0x27 || c === 0x28 || c === 0x2c || c === 0x3a || c === 0x3b || c === 0x3d;
+    let pos = 0;
+    while (pos + 5 <= len) {
+      const idx = _ReflectApply(_StringIndexOf, lower, ["data:", pos]) as number;
+      if (idx < 0) break;
+      const prev = idx > 0 ? (_ReflectApply(_StringCharCodeAt, text, [idx - 1]) as number) : 0x20;
+      if (idx > 0 && !isDelim(prev)) {
+        pos = idx + 5;
+        continue;
       }
-      out[out.length] = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, text, [idx, end]), []) as string;
-      pos = end;
-    } else {
-      let end = idx + 5;
-      let seenComma = false;
-      while (end < len) {
-        const ch = _ReflectApply(_StringCharCodeAt, text, [end]) as number;
-        if (ch === 0x2c) {
-          seenComma = true;
+      let back = idx - 1;
+      while (back >= 0 && (_ReflectApply(_StringCharCodeAt, text, [back]) as number) <= 0x20) back--;
+      const nonWsPrev = back >= 0 ? (_ReflectApply(_StringCharCodeAt, text, [back]) as number) : -1;
+      if (nonWsPrev === 0x22 || nonWsPrev === 0x27) {
+        let end = idx + 5;
+        while (end < len) {
+          const ch = _ReflectApply(_StringCharCodeAt, text, [end]) as number;
+          if (ch === nonWsPrev) break;
           end++;
-          continue;
         }
-        if (
-          ch === 0x29 ||
-          ch === 0x22 ||
-          ch === 0x27 ||
-          (seenComma && ch === 0x3b) ||
-          ch === 0x7b ||
-          ch === 0x7d ||
-          isWs(ch)
-        ) {
-          break;
+        pushUnique(_ReflectApply(_StringSlice, text, [idx, end]) as string);
+        pos = end + 1;
+      } else if (nonWsPrev === 0x28) {
+        let end = idx + 5;
+        while (end < len) {
+          const ch = _ReflectApply(_StringCharCodeAt, text, [end]) as number;
+          if (ch === 0x29 || ch === 0x28 || ch === 0x22 || ch === 0x27 || ch === 0x7b || ch === 0x7d || isWs(ch)) break;
+          end++;
         }
-        end++;
+        pushUnique(_ReflectApply(_StringSlice, text, [idx, end]) as string);
+        pos = end;
+      } else {
+        let end = idx + 5;
+        let seenComma = false;
+        while (end < len) {
+          const ch = _ReflectApply(_StringCharCodeAt, text, [end]) as number;
+          if (ch === 0x2c) {
+            seenComma = true;
+            end++;
+            continue;
+          }
+          if (
+            ch === 0x29 ||
+            ch === 0x22 ||
+            ch === 0x27 ||
+            (seenComma && ch === 0x3b) ||
+            ch === 0x7b ||
+            ch === 0x7d ||
+            isWs(ch)
+          ) {
+            break;
+          }
+          end++;
+        }
+        pushUnique(_ReflectApply(_StringSlice, text, [idx, end]) as string);
+        pos = end;
       }
-      out[out.length] = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, text, [idx, end]), []) as string;
-      pos = end;
     }
   }
   return out;
@@ -1175,11 +1312,12 @@ export function assertSafeCssDataImages(cssText: string, label = "CSS image", ma
     if (!decoded.ok) {
       throw new _RangeError(`${label} rejected: ${decoded.reason}.`);
     }
-    if (decoded.isSvgMime || looksLikeSvgOrXml(decoded.bytes)) continue;
-    const comma = _ReflectApply(_StringIndexOf, u, [","]) as number;
-    const meta = comma > 5 ? (_ReflectApply(_StringToLowerCase, _ReflectApply(_StringSlice, u, [5, comma]), []) as string) : "";
-    const isImageMime = _ReflectApply(_StringStartsWith, meta, ["image/"]) as boolean;
-    if (!isRasterImageSignature(decoded.bytes) && !isImageMime) continue;
+    if (decoded.isCssMime) {
+      throw new _RangeError(`${label} rejected: nested data:text/css URLs are not permitted.`);
+    }
+    const isRaster = isRasterImageSignature(decoded.bytes);
+    if (!isRaster && (decoded.isSvgMime || looksLikeSvgOrXml(decoded.bytes))) continue;
+    if (!isRaster && !decoded.isImageMime) continue;
     const inspected = inspectEncodedImageDimensions(decoded.bytes, MAX_IMAGE_BLOB_BYTES);
     if (
       !inspected.ok ||
@@ -1889,14 +2027,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   };
 
   const assertSafeDataImageUrl = (rawUrl: string, label: string): void => {
-    const trimmed = _ReflectApply(_StringTrim, rawUrl, []) as string;
-    const lower = _ReflectApply(_StringToLowerCase, trimmed, []) as string;
+    const normalized = stripWhatwgUrlControls(rawUrl);
+    const lower = _ReflectApply(_StringToLowerCase, normalized, []) as string;
     if (!(_ReflectApply(_StringStartsWith, lower, ["data:"]) as boolean)) return;
-    const decoded = decodeDataUrlBytes(trimmed, MAX_IMAGE_BLOB_BYTES);
+    const decoded = decodeDataUrlBytes(normalized, MAX_IMAGE_BLOB_BYTES);
     if (!decoded.ok) {
       throw new _RangeError(`${label} rejected: ${decoded.reason}.`);
     }
-    if (decoded.isSvgMime || looksLikeSvgOrXml(decoded.bytes)) return;
+    if (!isRasterImageSignature(decoded.bytes) && (decoded.isSvgMime || looksLikeSvgOrXml(decoded.bytes))) return;
     const check = isRasterBytesWithinLimit(decoded.bytes, true);
     if (!check.ok) {
       throw new _RangeError(`${label} rejected: ${check.reason}.`);
@@ -1904,8 +2042,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   };
 
   const assertSafeSrcsetValue = (rawSrcset: string, label: string): void => {
-    const lower = _ReflectApply(_StringToLowerCase, rawSrcset, []) as string;
-    if ((_ReflectApply(_StringIndexOf, lower, ["data:"]) as number) < 0) return;
+    if ((_ReflectApply(_StringIndexOf, rawSrcset, [":"]) as number) < 0) return;
     const len = rawSrcset.length;
     let pos = 0;
     const isWs = (c: number): boolean => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
@@ -2837,7 +2974,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   }
 
   const recordImgBlobSrc = (img: object, rawUrl: string): void => {
-    const trimmed = _ReflectApply(_StringTrim, rawUrl, []) as string;
+    const trimmed = stripWhatwgUrlControls(rawUrl);
     const tracked = _ReflectApply(_MapGet, blobUrlMap, [trimmed]) as WeakRef<Blob> | undefined;
     if (tracked) {
       _ReflectApply(_WeakMapSet, imgBackingBlob, [img, { url: trimmed, ref: tracked }]);
@@ -2846,24 +2983,44 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
   };
 
+  const guardUrlStringAccessor = (
+    proto: object | undefined,
+    prop: string,
+    label: string,
+    validator: (str: string, lbl: string) => void,
+  ): void => {
+    if (!proto) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, prop);
+    if (!desc?.get || !desc.set || desc.configurable === false) return;
+    const origGet = desc.get;
+    const origSet = desc.set;
+    _ObjectDefineProperty(proto, prop, {
+      configurable: false,
+      enumerable: desc.enumerable ?? true,
+      get(this: unknown) {
+        return _ReflectApply(origGet, this, []);
+      },
+      set(this: unknown, value: string) {
+        const str = _String(value);
+        validator(str, label);
+        _ReflectApply(origSet, this, [str]);
+      },
+    });
+  };
+
   if (typeof HTMLSourceElement !== "undefined") {
-    const ssDesc = _ObjectGetOwnPropertyDescriptor(HTMLSourceElement.prototype, "srcset");
-    if (ssDesc?.get && ssDesc.set && ssDesc.configurable !== false) {
-      const origGet = ssDesc.get;
-      const origSet = ssDesc.set;
-      _ObjectDefineProperty(HTMLSourceElement.prototype, "srcset", {
-        configurable: false,
-        enumerable: ssDesc.enumerable ?? true,
-        get(this: HTMLSourceElement) {
-          return _ReflectApply(origGet, this, []);
-        },
-        set(this: HTMLSourceElement, value: string) {
-          const str = _String(value);
-          assertSafeSrcsetValue(str, "HTMLSourceElement.srcset");
-          _ReflectApply(origSet, this, [str]);
-        },
-      });
-    }
+    guardUrlStringAccessor(HTMLSourceElement.prototype, "srcset", "HTMLSourceElement.srcset", assertSafeSrcsetValue);
+    guardUrlStringAccessor(HTMLSourceElement.prototype, "src", "HTMLSourceElement.src", assertSafeDataImageUrl);
+  }
+  if (typeof HTMLInputElement !== "undefined") {
+    guardUrlStringAccessor(HTMLInputElement.prototype, "src", "HTMLInputElement.src", assertSafeDataImageUrl);
+  }
+  if (typeof HTMLVideoElement !== "undefined") {
+    guardUrlStringAccessor(HTMLVideoElement.prototype, "poster", "HTMLVideoElement.poster", assertSafeDataImageUrl);
+  }
+  if (typeof HTMLLinkElement !== "undefined") {
+    guardUrlStringAccessor(HTMLLinkElement.prototype, "href", "HTMLLinkElement.href", assertSafeDataImageUrl);
+    guardUrlStringAccessor(HTMLLinkElement.prototype, "imageSrcset", "HTMLLinkElement.imageSrcset", assertSafeSrcsetValue);
   }
 
   if (typeof SVGAnimatedString !== "undefined") {
@@ -3312,7 +3469,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           // For already-loaded non-data/non-blob images with known intrinsic dimensions and matching src/currentSrc,
           // validate intrinsic dimensions synchronously; pending images (0x0 / !complete) MUST fetch & inspect headers first.
           if (primaryUrl && initial.complete && (!initial.src || initial.src === primaryUrl || initial.currentSrc === primaryUrl)) {
-            const lowerPrimary = _ReflectApply(_StringToLowerCase, primaryUrl, []) as string;
+            const lowerPrimary = _ReflectApply(_StringToLowerCase, stripWhatwgUrlControls(primaryUrl), []) as string;
             const isDataOrBlob =
               (_ReflectApply(_StringStartsWith, lowerPrimary, ["data:"]) as boolean) ||
               (_ReflectApply(_StringStartsWith, lowerPrimary, ["blob:"]) as boolean);
@@ -3362,9 +3519,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           // so multi-candidate srcset lists cannot amplify inspection reads beyond the per-decode limit.
           let remainingDecodeBytes = MAX_IMAGE_BLOB_BYTES;
           const inspectOneUrl = (url: string): Promise<void> | null => {
-            const lower = _ReflectApply(_StringToLowerCase, url, []) as string;
+            const normUrl = stripWhatwgUrlControls(url);
+            const lower = _ReflectApply(_StringToLowerCase, normUrl, []) as string;
             if (_ReflectApply(_StringStartsWith, lower, ["data:"])) {
-              const decoded = decodeDataUrlBytes(url, remainingDecodeBytes);
+              const decoded = decodeDataUrlBytes(normUrl, remainingDecodeBytes);
               if (!decoded.ok) {
                 return _PromiseReject(new _RangeError(`HTMLImageElement.decode rejected: ${decoded.reason}.`));
               }
@@ -3383,14 +3541,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                   | { url: string; ref: WeakRef<Blob> }
                   | undefined;
                 const ref =
-                  (entry && entry.url === url ? entry.ref : undefined) ??
-                  (_ReflectApply(_MapGet, blobUrlMap, [url]) as WeakRef<Blob> | undefined);
+                  (entry && entry.url === normUrl ? entry.ref : undefined) ??
+                  (_ReflectApply(_MapGet, blobUrlMap, [normUrl]) as WeakRef<Blob> | undefined);
                 if (ref) backing = _ReflectApply(_WeakRefDeref, ref, []) as Blob | undefined;
               }
               const lenP =
                 backing && _blobSizeGet && _blobArrayBuffer
                   ? inspectBoundedBackingBlob(backing, remainingDecodeBytes)
-                  : inspectBoundedFetchBytes(url, remainingDecodeBytes, true);
+                  : inspectBoundedFetchBytes(normUrl, remainingDecodeBytes, true);
               return _ReflectApply(_PromiseThen, lenP, [
                 (byteLen: number) => {
                   remainingDecodeBytes -= byteLen;
@@ -3581,9 +3739,16 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       assertSafeCssDataImages(valStr, "Element style attribute", maxDim);
       return valStr;
     }
-    if (lower === "src" || lower === "srcset" || lower === "href" || lower === "xlink:href") {
+    if (
+      lower === "src" ||
+      lower === "srcset" ||
+      lower === "href" ||
+      lower === "xlink:href" ||
+      lower === "poster" ||
+      lower === "imagesrcset"
+    ) {
       const valStr = _String(rawVal);
-      if (lower === "srcset") {
+      if (lower === "srcset" || lower === "imagesrcset") {
         assertSafeSrcsetValue(valStr, `Element ${lower} attribute`);
       } else {
         assertSafeDataImageUrl(valStr, `Element ${lower} attribute`);
@@ -3600,7 +3765,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const meta = readNativeAttrMeta(attr);
     if (!meta) return;
     const lower = _ReflectApply(_StringToLowerCase, meta.localName, []) as string;
-    if (lower === "style" || lower === "src" || lower === "srcset" || lower === "href") {
+    if (
+      lower === "style" ||
+      lower === "src" ||
+      lower === "srcset" ||
+      lower === "href" ||
+      lower === "poster" ||
+      lower === "imagesrcset"
+    ) {
       const cur = _ReflectApply(origAttrValueDesc.get, attr, []);
       validateElementAttrValue(targetEl ?? meta.owner, lower, cur);
     }
@@ -4067,6 +4239,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         ["webkitMaskImage", "-webkit-mask-image"],
         ["webkitMaskBoxImage", "-webkit-mask-box-image"],
         ["webkitMaskBoxImageSource", "-webkit-mask-box-image-source"],
+        ["webkitBoxReflect", "-webkit-box-reflect"],
+        ["webkitBorderImage", "-webkit-border-image"],
         ["shapeOutside", "shape-outside"],
         ["filter", "filter"],
         ["backdropFilter", "backdrop-filter"],
@@ -4118,6 +4292,254 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           }
           return _ReflectApply(orig, this, [cssStr, ...rest]);
         },
+      });
+    }
+    const addRuleDesc = _ObjectGetOwnPropertyDescriptor(sheetProto, "addRule");
+    if (addRuleDesc && typeof addRuleDesc.value === "function" && addRuleDesc.configurable !== false) {
+      const origAddRule = addRuleDesc.value as (...args: unknown[]) => unknown;
+      _ObjectDefineProperty(sheetProto, "addRule", {
+        configurable: false,
+        writable: false,
+        enumerable: addRuleDesc.enumerable ?? true,
+        value(this: CSSStyleSheet, selector?: unknown, style?: unknown) {
+          const selStr = arguments.length >= 1 ? _String(selector) : undefined;
+          const styleStr = arguments.length >= 2 ? _String(style) : undefined;
+          if (selStr !== undefined) assertSafeCssDataImages(selStr, "CSSStyleSheet.addRule", maxDim);
+          if (styleStr !== undefined) assertSafeCssDataImages(styleStr, "CSSStyleSheet.addRule", maxDim);
+          const fwd: unknown[] = [];
+          if (arguments.length >= 1) fwd[0] = selStr;
+          if (arguments.length >= 2) fwd[1] = styleStr;
+          for (let i = 2; i < arguments.length; i++) fwd[i] = arguments[i];
+          return _ReflectApply(origAddRule, this, fwd);
+        },
+      });
+    }
+  }
+
+  if (typeof CSSGroupingRule !== "undefined") {
+    const irDesc = _ObjectGetOwnPropertyDescriptor(CSSGroupingRule.prototype, "insertRule");
+    if (irDesc && typeof irDesc.value === "function" && irDesc.configurable !== false) {
+      const origInsertRule = irDesc.value as (...args: unknown[]) => unknown;
+      _ObjectDefineProperty(CSSGroupingRule.prototype, "insertRule", {
+        configurable: false,
+        writable: false,
+        enumerable: irDesc.enumerable ?? true,
+        value(this: CSSGroupingRule, rule: unknown) {
+          const ruleStr = _String(rule);
+          assertSafeCssDataImages(ruleStr, "CSSGroupingRule.insertRule", maxDim);
+          const fwd: unknown[] = [ruleStr];
+          for (let i = 1; i < arguments.length; i++) fwd[i] = arguments[i];
+          return _ReflectApply(origInsertRule, this, fwd);
+        },
+      });
+    }
+  }
+
+  if (typeof CSSKeyframesRule !== "undefined") {
+    const arDesc = _ObjectGetOwnPropertyDescriptor(CSSKeyframesRule.prototype, "appendRule");
+    if (arDesc && typeof arDesc.value === "function" && arDesc.configurable !== false) {
+      const origAppendRule = arDesc.value as (rule: string) => void;
+      _ObjectDefineProperty(CSSKeyframesRule.prototype, "appendRule", {
+        configurable: false,
+        writable: false,
+        enumerable: arDesc.enumerable ?? true,
+        value(this: CSSKeyframesRule, rule: unknown) {
+          const ruleStr = _String(rule);
+          assertSafeCssDataImages(ruleStr, "CSSKeyframesRule.appendRule", maxDim);
+          return _ReflectApply(origAppendRule, this, [ruleStr]);
+        },
+      });
+    }
+  }
+
+  const CssNamespace = (globalThis as { CSS?: Record<string, unknown> }).CSS;
+  if (CssNamespace && typeof CssNamespace === "object") {
+    const rpDesc = _ObjectGetOwnPropertyDescriptor(CssNamespace, "registerProperty");
+    if (rpDesc && typeof rpDesc.value === "function" && rpDesc.configurable !== false) {
+      const origRegisterProperty = rpDesc.value as (def: unknown) => void;
+      _ObjectDefineProperty(CssNamespace, "registerProperty", {
+        configurable: false,
+        writable: false,
+        enumerable: rpDesc.enumerable ?? true,
+        value(this: unknown, def: unknown) {
+          if (def == null || typeof def !== "object") {
+            return _ReflectApply(origRegisterProperty, this, [def]);
+          }
+          const rec = def as Record<string, unknown>;
+          const clean = _ObjectCreate(null) as Record<string, unknown>;
+          if (rec.name !== undefined) clean.name = _String(rec.name);
+          if (rec.syntax !== undefined) clean.syntax = _String(rec.syntax);
+          if (rec.inherits !== undefined) clean.inherits = Boolean(rec.inherits);
+          if (rec.initialValue !== undefined) {
+            const initStr = _String(rec.initialValue);
+            assertSafeCssDataImages(initStr, "CSS.registerProperty", maxDim);
+            clean.initialValue = initStr;
+          }
+          return _ReflectApply(origRegisterProperty, this, [clean]);
+        },
+      });
+    }
+  }
+
+  // Guard Web Animations (`Element.prototype.animate`, `new KeyframeEffect(...)`, `KeyframeEffect.prototype.setKeyframes`)
+  // so keyframe CSS values cannot inject oversized `data:` raster image URLs.
+  const sealSafeArray = <T>(items: T[]): T[] => {
+    const count = items.length;
+    _ObjectDefineProperty(items, _SymbolIterator, {
+      configurable: false,
+      writable: false,
+      enumerable: false,
+      value() {
+        let idx = 0;
+        const iter = _ObjectCreate(null) as { next: () => { value: T | undefined; done: boolean } };
+        iter.next = () => {
+          const res = _ObjectCreate(null) as { value: T | undefined; done: boolean };
+          if (idx < count) {
+            res.value = items[idx++];
+            res.done = false;
+          } else {
+            res.value = undefined;
+            res.done = true;
+          }
+          return res;
+        };
+        return iter;
+      },
+    });
+    return items;
+  };
+  const sanitizeAnimationKeyframes = (raw: unknown, label: string): unknown => {
+    if (raw == null || typeof raw !== "object") return raw;
+    const sanitizeVal = (key: string, val: unknown): unknown => {
+      if (key === "offset") return val == null ? null : _Number(val);
+      if (val === undefined || val === null) return val;
+      const s = _String(val);
+      assertSafeCssDataImages(s, label, maxDim);
+      return s;
+    };
+    const sanitizeFrameObj = (frame: unknown): unknown => {
+      if (frame == null || typeof frame !== "object") return frame;
+      const rec = frame as Record<string, unknown>;
+      const clean = _ObjectCreate(null) as Record<string, unknown>;
+      const keys = _ObjectKeys(rec);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        clean[k] = sanitizeVal(k, rec[k]);
+      }
+      return clean;
+    };
+    const iterMethod = (raw as Record<PropertyKey, unknown>)[_SymbolIterator];
+    if (typeof iterMethod === "function") {
+      const frames: unknown[] = [];
+      if (_ArrayIsArray(raw) && !(_ReflectApply(_ObjectHasOwn, raw, [_SymbolIterator]) as boolean)) {
+        const arr = raw as unknown[];
+        for (let i = 0; i < arr.length; i++) {
+          frames[frames.length] = sanitizeFrameObj(arr[i]);
+        }
+      } else {
+        const iter = _ReflectApply(iterMethod as () => Iterator<unknown>, raw, []);
+        while (true) {
+          const step = iter.next();
+          if (step.done) break;
+          frames[frames.length] = sanitizeFrameObj(step.value);
+        }
+      }
+      return sealSafeArray(frames);
+    }
+    const rec = raw as Record<string, unknown>;
+    const clean = _ObjectCreate(null) as Record<string, unknown>;
+    const keys = _ObjectKeys(rec);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = rec[k];
+      if (v != null && typeof v === "object") {
+        const vIter = (v as Record<PropertyKey, unknown>)[_SymbolIterator];
+        if (typeof vIter === "function") {
+          const arr: unknown[] = [];
+          if (_ArrayIsArray(v) && !(_ReflectApply(_ObjectHasOwn, v, [_SymbolIterator]) as boolean)) {
+            const rawArr = v as unknown[];
+            for (let j = 0; j < rawArr.length; j++) {
+              arr[arr.length] = sanitizeVal(k, rawArr[j]);
+            }
+          } else {
+            const iter = _ReflectApply(vIter as () => Iterator<unknown>, v, []);
+            while (true) {
+              const step = iter.next();
+              if (step.done) break;
+              arr[arr.length] = sanitizeVal(k, step.value);
+            }
+          }
+          clean[k] = sealSafeArray(arr);
+          continue;
+        }
+      }
+      clean[k] = sanitizeVal(k, v);
+    }
+    return clean;
+  };
+
+  if (typeof Element !== "undefined") {
+    const animDesc = _ObjectGetOwnPropertyDescriptor(Element.prototype, "animate");
+    if (animDesc && typeof animDesc.value === "function" && animDesc.configurable !== false) {
+      const origAnimate = animDesc.value as (...args: unknown[]) => unknown;
+      _ObjectDefineProperty(Element.prototype, "animate", {
+        configurable: false,
+        writable: false,
+        enumerable: animDesc.enumerable ?? true,
+        value(this: Element, keyframes: unknown) {
+          const cleanKf = sanitizeAnimationKeyframes(keyframes, "Element.animate");
+          const fwd: unknown[] = [cleanKf];
+          for (let i = 1; i < arguments.length; i++) fwd[i] = arguments[i];
+          return _ReflectApply(origAnimate, this, fwd);
+        },
+      });
+    }
+  }
+
+  const NativeKeyframeEffect =
+    typeof KeyframeEffect === "function" ? KeyframeEffect : undefined;
+  if (NativeKeyframeEffect) {
+    const skDesc = _ObjectGetOwnPropertyDescriptor(NativeKeyframeEffect.prototype, "setKeyframes");
+    if (skDesc && typeof skDesc.value === "function" && skDesc.configurable !== false) {
+      const origSetKeyframes = skDesc.value as (keyframes: unknown) => void;
+      _ObjectDefineProperty(NativeKeyframeEffect.prototype, "setKeyframes", {
+        configurable: false,
+        writable: false,
+        enumerable: skDesc.enumerable ?? true,
+        value(this: KeyframeEffect, keyframes: unknown) {
+          const cleanKf = sanitizeAnimationKeyframes(keyframes, "KeyframeEffect.setKeyframes");
+          return _ReflectApply(origSetKeyframes, this, [cleanKf]);
+        },
+      });
+    }
+    const GuardedKeyframeEffect: typeof KeyframeEffect = new _Proxy(NativeKeyframeEffect, {
+      construct(target, argArray, newTarget): KeyframeEffect {
+        const nt = newTarget === GuardedKeyframeEffect ? target : newTarget;
+        if (argArray.length >= 2) {
+          const cleanKf = sanitizeAnimationKeyframes(argArray[1], "KeyframeEffect");
+          const fwd: unknown[] = [argArray[0], cleanKf];
+          for (let i = 2; i < argArray.length; i++) fwd[i] = argArray[i];
+          return _ReflectConstruct(target, fwd, nt) as KeyframeEffect;
+        }
+        return _ReflectConstruct(target, argArray, nt) as KeyframeEffect;
+      },
+    });
+    const keCtorDesc = _ObjectGetOwnPropertyDescriptor(NativeKeyframeEffect.prototype, "constructor");
+    if (!keCtorDesc || keCtorDesc.configurable !== false) {
+      _ObjectDefineProperty(NativeKeyframeEffect.prototype, "constructor", {
+        value: GuardedKeyframeEffect,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+    const keGlobalDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "KeyframeEffect");
+    if (!keGlobalDesc || keGlobalDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "KeyframeEffect", {
+        value: GuardedKeyframeEffect,
+        writable: false,
+        configurable: false,
+        enumerable: false,
       });
     }
   }

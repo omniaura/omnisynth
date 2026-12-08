@@ -121,6 +121,9 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     "yield",
     "do",
     "else",
+    "break",
+    "continue",
+    "debugger",
   ]) {
     EXPR_KEYWORDS[kw] = true;
   }
@@ -245,6 +248,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let prevColonWasExpr = false;
     let prevWasObjKw = false;
     let prevWasAsiExprKw = false;
+    let prevWasBreakContinue = false;
     let prevWasMemberIdent = false;
     let prevWasExport = false;
     let prevWasExportDefault = false;
@@ -252,6 +256,10 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let prevWasForAwait = false;
     let prevAsyncWasExpr = false;
     let prevParenWasFnExpr = false;
+    // Top-level `import` / `export ... from` module-specifier state (curDepth === 0):
+    // 0 = none, 1 = after `import`, 2 = in import/export clause waiting for `from`,
+    // 3 = after `from` expecting module specifier string, 4 = after `export`, 5 = inside `export { ... }`.
+    let moduleDeclState = 0;
     // State machine for `FunctionExpression` headers between `function` and `(`:
     // 0 = none, 1 = saw `function`, 2 = saw `*`, 3 = saw optional name.
     let fnExprHeader = 0;
@@ -260,6 +268,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     const resetTransientState = () => {
       prevWasObjKw = false;
       prevWasAsiExprKw = false;
+      prevWasBreakContinue = false;
       prevWasMemberIdent = false;
       prevWasExport = false;
       prevWasExportDefault = false;
@@ -473,8 +482,16 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         const strVal = readString(c);
         pushTok("string", strVal, curDepth, start, i);
+        const isModuleSpec = curDepth === 0 && (moduleDeclState === 1 || moduleDeclState === 3);
+        if (isModuleSpec) {
+          moduleDeclState = 0;
+        } else if (curDepth === 0 && moduleDeclState !== 2) {
+          moduleDeclState = 0;
+        }
         resetTransientState();
-        exprAllowed = false;
+        // A top-level `import "mod"` or `import/export ... from "mod"` module specifier can end via ASI
+        // before a RegExp literal on the next line and can never be the left operand of `/`.
+        exprAllowed = isModuleSpec;
         prevKind = "string";
         prevValue = strVal;
         continue;
@@ -558,18 +575,35 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const isClassExpr = !prevWasMember && word === "class" && isExprPosForFnClass();
         const nextAsyncWasExpr = !prevWasMember && word === "async" && isExprPosForFnClass();
         const nextForAwait = !prevWasMember && word === "await" && prevWasFor;
+        const isBreakContinueLabel = !prevWasMember && prevWasBreakContinue && !sawLineTerm;
+        const nextBreakContinue = !prevWasMember && (word === "break" || word === "continue");
         const nextFnHeader = isFnExpr
           ? 1
           : fnExprHeader === 1 || fnExprHeader === 2
             ? 3
             : 0;
+        if (curDepth === 0) {
+          if (!prevWasMember && word === "import") {
+            moduleDeclState = 1;
+          } else if (!prevWasMember && word === "export") {
+            moduleDeclState = 4;
+          } else if (moduleDeclState === 1) {
+            moduleDeclState = 2;
+          } else if (moduleDeclState === 2) {
+            if (!prevWasMember && word === "from") moduleDeclState = 3;
+          } else if (moduleDeclState === 3 || moduleDeclState === 4) {
+            moduleDeclState = 0;
+          }
+        }
         if (isClassExpr) {
           classExprStack[classExprLen++] = curDepth;
         }
         resetTransientState();
-        exprAllowed = (!prevWasMember && Boolean(EXPR_KEYWORDS[word])) || isForOf || isExportDefault;
+        exprAllowed =
+          (!prevWasMember && Boolean(EXPR_KEYWORDS[word])) || isForOf || isExportDefault || isBreakContinueLabel;
         prevWasObjKw = (!prevWasMember && Boolean(OBJ_KEYWORDS[word])) || isForOf || isExportDefault;
         prevWasAsiExprKw = !prevWasMember && (word === "return" || word === "yield");
+        prevWasBreakContinue = nextBreakContinue;
         prevWasMemberIdent = prevWasMember;
         prevWasExport = !prevWasMember && word === "export";
         prevWasExportDefault = isExportDefault;
@@ -599,6 +633,11 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           classExprLen--;
           braceKind = "expr-block";
         }
+        if (curDepth === 0) {
+          if (moduleDeclState === 1) moduleDeclState = 2;
+          else if (moduleDeclState === 4) moduleDeclState = 5;
+          else if (moduleDeclState !== 2) moduleDeclState = 0;
+        }
         braceStack[braceLen++] = braceKind;
         ternaryStack[braceLen + parenLen + bracketDepth] = 0;
         i++;
@@ -618,6 +657,10 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           scanTemplateSegment();
           continue;
         }
+        if (nextDepth === 0) {
+          if (moduleDeclState === 5) moduleDeclState = 2;
+          else if (moduleDeclState !== 2) moduleDeclState = 0;
+        }
         pushTok("punct", "}", nextDepth, start, i);
         resetTransientState();
         exprAllowed = closedKind === "block";
@@ -629,6 +672,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       // Parens
       if (c === 40) {
         const start = i;
+        if (curDepth === 0 && moduleDeclState !== 0) moduleDeclState = 0;
         pushTok("punct", "(", curDepth, start, start + 1);
         let pKind = "expr";
         if (fnExprHeader > 0) {
@@ -751,6 +795,13 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       const p = _fromCharCode(c);
       i++;
       pushTok("punct", p, curDepth, start, i);
+      if (curDepth === 0) {
+        if (c === 42 /* * */ && (moduleDeclState === 1 || moduleDeclState === 4)) {
+          moduleDeclState = 2;
+        } else if (c === 59 /* ; */ || c === 46 /* . */ || (c !== 44 /* , */ && moduleDeclState !== 2)) {
+          moduleDeclState = 0;
+        }
+      }
       const nextFnHeader = c === 42 && fnExprHeader === 1 ? 2 : 0;
       if (c === 59) {
         if (parenLen > 0 && parenStack[parenLen - 1] === "for" && braceLen + bracketDepth === forBaseDepth[parenLen - 1]) {

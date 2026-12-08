@@ -654,7 +654,6 @@ function estimateFlac(b: Uint8Array, maxSamples: number, targetSampleRate: numbe
     if (!_isFinite(frameSamples) || frameSamples > maxSamples) {
       return { ok: false, reason: `decoded FLAC frames exceed maximum audio sample budget (${maxSamples} samples)` };
     }
-    p = hdrEnd;
   }
 
   return { ok: true, samples: _MathMax(declaredSamples, frameSamples) };
@@ -808,7 +807,8 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
           st.audioPacketSamples += st.blocksize1 / 2;
         } else if (st.codec === "opus" && pktIdx >= 2) {
           st.audioPacketSamples += curIsCont ? 5760 : opusPacketSamples(b, curPktStart, curPktLen);
-        } else if (st.codec === "flac" && pktIdx >= 2) {
+        } else if (st.codec === "flac" && pktIdx >= 1) {
+          // Xiph Ogg FLAC v1.0 allows 0 extra metadata packets after BOS, so audio frames may begin at packet 1.
           st.audioPacketSamples += st.blocksize1;
         }
         curPktStart = pktOffset;
@@ -1174,6 +1174,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     isPcm: boolean;
     pcmBytesPerSample: number;
     stsdOverflow: boolean;
+    stsdInvalid: boolean;
   };
   const tracks: TrackInfo[] = [];
 
@@ -1243,6 +1244,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           isPcm: false,
           pcmBytesPerSample: 0,
           stsdOverflow: false,
+          stsdInvalid: false,
         };
         if (!walkBoxes(bodyStart, bodyEnd, depth + 1, curTrack)) return false;
         if (curTrack.isAudio) tracks[tracks.length] = curTrack;
@@ -1266,129 +1268,163 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         }
       } else if (track && match4(b, pos + 4, 0x68, 0x64, 0x6c, 0x72) && bodyStart + 12 <= bodyEnd) {
         if (match4(b, bodyStart + 8, 0x73, 0x6f, 0x75, 0x6e)) track.isAudio = true; // "soun"
-      } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x73, 0x64) && bodyStart + 8 <= bodyEnd) {
-        const MAX_STSD_ENTRIES = 256;
-        const rawCount = u32be(b, bodyStart + 4);
-        if (rawCount > MAX_STSD_ENTRIES) {
-          track.stsdOverflow = true;
-        }
-        const count = _MathMin(rawCount, MAX_STSD_ENTRIES);
-        let entryPos = bodyStart + 8;
-        for (let i = 0; i < count && entryPos + 36 <= bodyEnd; i++) {
-          const entrySize = u32be(b, entryPos);
-          if (entrySize < 36 || entryPos + entrySize > bodyEnd) break;
-          const entryEnd = entryPos + entrySize;
-          const qtVer = u16be(b, entryPos + 16);
-          let ch = u16be(b, entryPos + 24);
-          let sr = u16be(b, entryPos + 32);
-          let childStart = entryPos + 36;
-          if (qtVer === 1 && entryPos + 52 <= entryEnd) {
-            childStart = entryPos + 52;
-          } else if (qtVer === 2 && entryPos + 72 <= entryEnd) {
-            const fSr = readF64Be(entryPos + 36);
-            if (_isFinite(fSr) && fSr >= 1000 && fSr <= 384000) sr = fSr;
-            ch = u32be(b, entryPos + 44);
-            childStart = entryPos + 72;
+      } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x73, 0x64)) {
+        if (bodyStart + 8 > bodyEnd) {
+          track.stsdInvalid = true;
+        } else {
+          const MAX_STSD_ENTRIES = 256;
+          const rawCount = u32be(b, bodyStart + 4);
+          if (rawCount === 0) {
+            track.stsdInvalid = true;
+          } else if (rawCount > MAX_STSD_ENTRIES) {
+            track.stsdOverflow = true;
           }
-          if (ch >= 1 && ch <= 32) track.channels = _MathMax(track.channels, ch);
-          if (sr >= 1000 && sr <= 384000) {
-            track.sampleRate = track.sampleRate > 0 ? _MathMin(track.sampleRate, sr) : sr;
-          }
+          const count = _MathMin(rawCount, MAX_STSD_ENTRIES);
+          let entryPos = bodyStart + 8;
+          for (let i = 0; i < count; i++) {
+            if (entryPos + 36 > bodyEnd) {
+              track.stsdInvalid = true;
+              break;
+            }
+            const entrySize = u32be(b, entryPos);
+            if (entrySize < 36 || entryPos + entrySize > bodyEnd) {
+              track.stsdInvalid = true;
+              break;
+            }
+            const entryEnd = entryPos + entrySize;
+            const qtVer = u16be(b, entryPos + 16);
+            let ch = u16be(b, entryPos + 24);
+            let sr = u16be(b, entryPos + 32);
+            let childStart = entryPos + 36;
+            if (qtVer === 1 && entryPos + 52 <= entryEnd) {
+              childStart = entryPos + 52;
+            } else if (qtVer === 2 && entryPos + 72 <= entryEnd) {
+              const fSr = readF64Be(entryPos + 36);
+              if (_isFinite(fSr) && fSr >= 1000 && fSr <= 384000) sr = fSr;
+              ch = u32be(b, entryPos + 44);
+              childStart = entryPos + 72;
+            }
+            if (ch >= 1 && ch <= 32) track.channels = _MathMax(track.channels, ch);
+            if (sr >= 1000 && sr <= 384000) {
+              track.sampleRate = track.sampleRate > 0 ? _MathMin(track.sampleRate, sr) : sr;
+            }
 
-          const pcmBps = isPcmFourcc(entryPos + 4);
-          const isMp4a = match4(b, entryPos + 4, 0x6d, 0x70, 0x34, 0x61); // mp4a
-          const isOpus = match4(b, entryPos + 4, 0x4f, 0x70, 0x75, 0x73); // Opus
-          const isFlac = match4(b, entryPos + 4, 0x66, 0x4c, 0x61, 0x43); // fLaC
-          const isAlac = match4(b, entryPos + 4, 0x61, 0x6c, 0x61, 0x63); // alac
-          const isAc3 = match4(b, entryPos + 4, 0x61, 0x63, 0x2d, 0x33) || match4(b, entryPos + 4, 0x65, 0x63, 0x2d, 0x33);
-          const isMp3 = match4(b, entryPos + 4, 0x2e, 0x6d, 0x70, 0x33); // .mp3
+            const pcmBps = isPcmFourcc(entryPos + 4);
+            const isMp4a = match4(b, entryPos + 4, 0x6d, 0x70, 0x34, 0x61); // mp4a
+            const isOpus = match4(b, entryPos + 4, 0x4f, 0x70, 0x75, 0x73); // Opus
+            const isFlac = match4(b, entryPos + 4, 0x66, 0x4c, 0x61, 0x43); // fLaC
+            const isAlac = match4(b, entryPos + 4, 0x61, 0x6c, 0x61, 0x63); // alac
+            const isAc3 = match4(b, entryPos + 4, 0x61, 0x63, 0x2d, 0x33) || match4(b, entryPos + 4, 0x65, 0x63, 0x2d, 0x33);
+            const isMp3 = match4(b, entryPos + 4, 0x2e, 0x6d, 0x70, 0x33); // .mp3
 
-          let codecHasExplicitCh = false;
-          const scanStsdChildren = (from: number, lim: number, cDepth: number): boolean => {
-            if (cDepth > 4) return false;
-            let cPos = from;
-            while (cPos + 8 <= lim) {
-              if (++boxCount > 4096) return false;
-              const cSize = u32be(b, cPos);
-              if (cSize < 8 || cPos + cSize > lim) break;
-              const cBodyStart = cPos + 8;
-              const cBodyEnd = cPos + cSize;
-              if (match4(b, cPos + 4, 0x65, 0x73, 0x64, 0x73)) {
-                const esds = parseEsdsAudioConfig(b, cBodyStart, cBodyEnd);
-                if (!esds.ok) return false;
-                if (esds.channels !== undefined) {
-                  track.channels = _MathMax(track.channels, esds.channels);
+            let codecHasExplicitCh = false;
+            const scanStsdChildren = (from: number, lim: number, cDepth: number): boolean => {
+              if (cDepth > 4) return false;
+              let cPos = from;
+              while (cPos + 8 <= lim) {
+                if (++boxCount > 4096) return false;
+                let cSize = u32be(b, cPos);
+                let cHdrLen = 8;
+                if (cSize === 1) {
+                  if (cPos + 16 > lim) return false;
+                  cSize = u64be(b, cPos + 8);
+                  cHdrLen = 16;
+                } else if (cSize === 0) {
+                  let allZero = true;
+                  for (let z = cPos; z < lim; z++) {
+                    if (b[z] !== 0) {
+                      allZero = false;
+                      break;
+                    }
+                  }
+                  if (allZero) break;
+                  return false;
+                }
+                if (cSize < cHdrLen || cPos + cSize > lim) return false;
+                const cBodyStart = cPos + cHdrLen;
+                const cBodyEnd = cPos + cSize;
+                if (match4(b, cPos + 4, 0x65, 0x73, 0x64, 0x73)) {
+                  const esds = parseEsdsAudioConfig(b, cBodyStart, cBodyEnd);
+                  if (!esds.ok) return false;
+                  if (esds.channels !== undefined) {
+                    track.channels = _MathMax(track.channels, esds.channels);
+                    codecHasExplicitCh = true;
+                  }
+                  if (esds.sampleRate !== undefined) {
+                    track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, esds.sampleRate) : esds.sampleRate;
+                  }
+                  if (esds.maxSamplesPerPacket !== undefined) {
+                    track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, esds.maxSamplesPerPacket);
+                  }
+                } else if (match4(b, cPos + 4, 0x64, 0x4f, 0x70, 0x73)) {
+                  // OpusSpecificBox (dOps): version (1B), OutputChannelCount (1B), PreSkip (2B), InputSampleRate (4B), ...
+                  if (cBodyStart + 11 > cBodyEnd) return false;
+                  const opCh = b[cBodyStart + 1];
+                  if (opCh < 1 || opCh > 32) return false;
+                  track.channels = _MathMax(track.channels, opCh);
                   codecHasExplicitCh = true;
+                  track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 48000) : 48000;
+                  track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 5760);
+                } else if (match4(b, cPos + 4, 0x64, 0x66, 0x4c, 0x61)) {
+                  // FLACSpecificBox (dfLa): 4B FullBox header + 4B metadata header + 34B STREAMINFO.
+                  if (cBodyStart + 42 > cBodyEnd) return false;
+                  const si = cBodyStart + 8;
+                  const maxBlock = u16be(b, si + 2);
+                  const flSr = (b[si + 10] << 12) | (b[si + 11] << 4) | (b[si + 12] >> 4);
+                  const flCh = ((b[si + 12] >> 1) & 0x07) + 1;
+                  const flTotal = (b[si + 13] & 0x0f) * 4294967296 + u32be(b, si + 14);
+                  if (flCh < 1 || flCh > 8 || flSr < 1000 || flSr > 384000) return false;
+                  track.channels = _MathMax(track.channels, flCh);
+                  codecHasExplicitCh = true;
+                  track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, flSr) : flSr;
+                  track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, maxBlock >= 16 ? maxBlock : 65535);
+                  track.flacDeclaredSamples = _MathMax(track.flacDeclaredSamples, flTotal);
+                } else if (match4(b, cPos + 4, 0x77, 0x61, 0x76, 0x65)) {
+                  // QuickTime `wave` (siDecompressionParam) container wraps `esds` inside MOV v1/v2 audio entries.
+                  if (!scanStsdChildren(cBodyStart, cBodyEnd, cDepth + 1)) return false;
                 }
-                if (esds.sampleRate !== undefined) {
-                  track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, esds.sampleRate) : esds.sampleRate;
-                }
-                if (esds.maxSamplesPerPacket !== undefined) {
-                  track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, esds.maxSamplesPerPacket);
-                }
-              } else if (match4(b, cPos + 4, 0x64, 0x4f, 0x70, 0x73) && cBodyStart + 11 <= cBodyEnd) {
-                // OpusSpecificBox (dOps): version (1B), OutputChannelCount (1B), PreSkip (2B), InputSampleRate (4B), ...
-                const opCh = b[cBodyStart + 1];
-                if (opCh < 1 || opCh > 32) return false;
-                track.channels = _MathMax(track.channels, opCh);
-                codecHasExplicitCh = true;
-                track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 48000) : 48000;
-                track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 5760);
-              } else if (match4(b, cPos + 4, 0x64, 0x66, 0x4c, 0x61) && cBodyStart + 42 <= cBodyEnd) {
-                // FLACSpecificBox (dfLa): 4B FullBox header + 4B metadata header + 34B STREAMINFO.
-                const si = cBodyStart + 8;
-                const maxBlock = u16be(b, si + 2);
-                const flSr = (b[si + 10] << 12) | (b[si + 11] << 4) | (b[si + 12] >> 4);
-                const flCh = ((b[si + 12] >> 1) & 0x07) + 1;
-                const flTotal = (b[si + 13] & 0x0f) * 4294967296 + u32be(b, si + 14);
-                if (flCh < 1 || flCh > 8 || flSr < 1000 || flSr > 384000) return false;
-                track.channels = _MathMax(track.channels, flCh);
-                codecHasExplicitCh = true;
-                track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, flSr) : flSr;
-                track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, maxBlock >= 16 ? maxBlock : 65535);
-                track.flacDeclaredSamples = _MathMax(track.flacDeclaredSamples, flTotal);
-              } else if (match4(b, cPos + 4, 0x77, 0x61, 0x76, 0x65)) {
-                // QuickTime `wave` (siDecompressionParam) container wraps `esds` inside MOV v1/v2 audio entries.
-                if (!scanStsdChildren(cBodyStart, cBodyEnd, cDepth + 1)) return false;
+                cPos = cBodyEnd;
               }
-              cPos = cBodyEnd;
+              return true;
+            };
+            if (!scanStsdChildren(childStart, entryEnd, 0)) {
+              track.stsdInvalid = true;
+              break;
             }
-            return true;
-          };
-          if (!scanStsdChildren(childStart, entryEnd, 0)) return false;
 
-          if (pcmBps > 0) {
-            track.isPcm = true;
-            track.pcmBytesPerSample =
-              track.pcmBytesPerSample > 0 ? _MathMin(track.pcmBytesPerSample, pcmBps) : pcmBps;
-            track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1);
-          } else if (isMp4a) {
-            track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1024);
-            if (!codecHasExplicitCh) {
-              track.channels = _MathMax(track.channels, 8);
-              track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 2048);
+            if (pcmBps > 0) {
+              track.isPcm = true;
+              track.pcmBytesPerSample =
+                track.pcmBytesPerSample > 0 ? _MathMin(track.pcmBytesPerSample, pcmBps) : pcmBps;
+              track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1);
+            } else if (isMp4a) {
+              track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1024);
+              if (!codecHasExplicitCh) {
+                track.channels = _MathMax(track.channels, 8);
+                track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 2048);
+              }
+            } else if (isOpus) {
+              track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 5760);
+              if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
+            } else if (isFlac) {
+              if (!codecHasExplicitCh) {
+                track.channels = _MathMax(track.channels, 8);
+                track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 65535);
+              }
+            } else if (isAlac) {
+              track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 4096);
+              if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
+            } else if (isAc3) {
+              track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1536);
+              if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
+            } else if (isMp3) {
+              track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1152);
+            } else {
+              track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 4096);
+              if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
             }
-          } else if (isOpus) {
-            track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 5760);
-            if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
-          } else if (isFlac) {
-            if (!codecHasExplicitCh) {
-              track.channels = _MathMax(track.channels, 8);
-              track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 65535);
-            }
-          } else if (isAlac) {
-            track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 4096);
-            if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
-          } else if (isAc3) {
-            track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1536);
-            if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
-          } else if (isMp3) {
-            track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1152);
-          } else {
-            track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 4096);
-            if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
+            entryPos = entryEnd;
           }
-          entryPos = entryEnd;
         }
       } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x74, 0x73) && bodyStart + 8 <= bodyEnd) {
         const count = u32be(b, bodyStart + 4);
@@ -1461,6 +1497,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     const curTrack = tracks[i];
     if (curTrack.stsdOverflow) {
       return { ok: false, reason: "MP4 audio track exceeds maximum sample description entries" };
+    }
+    if (curTrack.stsdInvalid) {
+      return { ok: false, reason: "MP4 audio track has invalid sample description box" };
     }
     if (curTrack.elstTicks > 0 && mvhdTimescale <= 0) {
       return { ok: false, reason: "MP4 edit list missing movie timescale" };

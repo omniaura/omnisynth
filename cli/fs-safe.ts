@@ -28,7 +28,7 @@ function assertNotSymlinkOrSpecial(targetPath: string, displayPath: string): num
 function assertInsideBaseDir(absTarget: string, baseDir: string, displayPath: string): void {
   const absBase = resolve(baseDir);
   const rel = relative(absBase, absTarget);
-  if (!rel || rel === "." || rel.startsWith("..") || rel.includes(`..${sep}`) || resolve(absBase, rel) !== absTarget) {
+  if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || resolve(absBase, rel) !== absTarget) {
     throw new Error(`refusing to write outside base directory: ${displayPath}`);
   }
   // Check every path component strictly below baseDir (without walking into OS-level

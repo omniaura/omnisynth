@@ -271,8 +271,36 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     return;
   }
   const mime: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
+  const valid1x1Png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const hugePendingPng = Buffer.alloc(33);
+  hugePendingPng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52], 0);
+  hugePendingPng.writeUInt32BE(16384, 16);
+  hugePendingPng.writeUInt32BE(16384, 20);
   const assetSrv = createServer((req, res) => {
     const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    if (pathname === "/img-test/huge-pending.png") {
+      res.setHeader("Content-Type", "image/png");
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Cache-Control", "no-store");
+      setTimeout(() => res.end(hugePendingPng), 60);
+      return;
+    }
+    if (pathname === "/img-test/small-pending.png") {
+      res.setHeader("Content-Type", "image/png");
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Cache-Control", "no-store");
+      setTimeout(() => res.end(valid1x1Png), 30);
+      return;
+    }
+    if (pathname === "/img-test/huge-no-cors.png") {
+      res.setHeader("Content-Type", "image/png");
+      res.setHeader("Cache-Control", "no-store");
+      setTimeout(() => res.end(hugePendingPng), 30);
+      return;
+    }
     const p = resolve("dist", pathname.replace(/^\/+/, ""));
     if (!existsSync(p)) {
       res.statusCode = 404;
@@ -733,18 +761,22 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
             if (measureMax64MTextures() !== baselineMax) throw new Error("HYDRA_WEBGL_TF_PHANTOM_RETAINER_LEAK");
             // 4b) Calling deleteTransformFeedback on an active+paused unbound TransformFeedback fails with
             // INVALID_OPERATION and keeps its buffers alive in VRAM; budget must stay held until end+delete.
+            const nl = String.fromCharCode(10);
             const vs = gl.createShader(gl.VERTEX_SHADER);
-            gl.shaderSource(vs, "#version 300 es\nout float v0;\nout float v1;\nvoid main(){v0=1.0;v1=2.0;gl_Position=vec4(0.0);}");
+            gl.shaderSource(vs, ["#version 300 es", "out float v0;", "out float v1;", "void main(){v0=1.0;v1=2.0;gl_Position=vec4(0.0);}"].join(nl));
             gl.compileShader(vs);
             const fs = gl.createShader(gl.FRAGMENT_SHADER);
-            gl.shaderSource(fs, "#version 300 es\nprecision mediump float;\nout vec4 o;\nvoid main(){o=vec4(1.0);}");
+            gl.shaderSource(fs, ["#version 300 es", "precision mediump float;", "out vec4 o;", "void main(){o=vec4(1.0);}"].join(nl));
             gl.compileShader(fs);
             const prog = gl.createProgram();
             gl.attachShader(prog, vs);
             gl.attachShader(prog, fs);
             gl.transformFeedbackVaryings(prog, ["v0", "v1"], gl.SEPARATE_ATTRIBS);
             gl.linkProgram(prog);
-            if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+            if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+              throw new Error("HYDRA_WEBGL_TF_SHADER_LINK_FAILED:" + gl.getShaderInfoLog(vs) + "|" + gl.getShaderInfoLog(fs) + "|" + gl.getProgramInfoLog(prog));
+            }
+            {
               const prevProg = gl.getParameter(gl.CURRENT_PROGRAM);
               gl.useProgram(prog);
               const tfActive = gl.createTransformFeedback();
@@ -933,6 +965,44 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       }
       URL.revokeObjectURL(cSmallUrl);
       URL.revokeObjectURL(cHugeUrl);
+      // Pending HTTP(S) network images must be inspected pre-decode even while naturalWidth === 0 / complete === false:
+      // oversized 16384x16384 pending PNG rejects, mid-flight src swap rejects, non-CORS opaque source fails closed,
+      // and small valid 1x1 pending PNG resolves cleanly.
+      let hugePendingNetBlocked = false;
+      const hugeNetImg = new Image();
+      hugeNetImg.src = new URL("/img-test/huge-pending.png", location.href).href;
+      try {
+        await hugeNetImg.decode();
+      } catch (err) {
+        hugePendingNetBlocked = /rasterization area|exceeds/i.test(String(err));
+      }
+      let smallPendingNetOk = false;
+      const smallNetImg = new Image();
+      smallNetImg.src = new URL("/img-test/small-pending.png", location.href).href;
+      try {
+        await smallNetImg.decode();
+        smallPendingNetOk = smallNetImg.naturalWidth === 1 && smallNetImg.naturalHeight === 1;
+      } catch {
+        smallPendingNetOk = false;
+      }
+      let netSwapToctouBlocked = false;
+      const swapNetImg = new Image();
+      swapNetImg.src = new URL("/img-test/small-pending.png?swap=1", location.href).href;
+      const swapNetPromise = swapNetImg.decode();
+      swapNetImg.src = new URL("/img-test/huge-pending.png?swap=1", location.href).href;
+      try {
+        await swapNetPromise;
+      } catch (err) {
+        netSwapToctouBlocked = /changed during validation|rasterization area|exceeds/i.test(String(err));
+      }
+      let hugeNoCorsNetBlocked = false;
+      const noCorsNetImg = new Image();
+      noCorsNetImg.src = new URL("/img-test/huge-no-cors.png", location.href).href;
+      try {
+        await noCorsNetImg.decode();
+      } catch (err) {
+        hugeNoCorsNetBlocked = /could not inspect|rasterization area|exceeds/i.test(String(err));
+      }
       // SVG Blob must be rejected in createImageBitmap even with explicit small crop or resize options.
       const svgBlob = new Blob(["<svg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/>"], { type: "image/svg+xml" });
       let svgBlobCropBlocked = false;
@@ -1102,6 +1172,10 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         hugePngDecodeDataBlocked,
         decodeSwapToctouBlocked,
         setAttrCoerceBlocked,
+        hugePendingNetBlocked,
+        smallPendingNetOk,
+        netSwapToctouBlocked,
+        hugeNoCorsNetBlocked,
         svgBlobCropBlocked,
         svgBlobResizeBlocked,
         hugeSvgCropBlocked,
@@ -1136,6 +1210,10 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.equal(bitmapCheck.hugePngDecodeDataBlocked, true, "16384x16384 PNG data: URL HTMLImageElement.decode must be rejected");
     assert.equal(bitmapCheck.decodeSwapToctouBlocked, true, "mid-flight src swap TOCTOU during HTMLImageElement.decode must be rejected");
     assert.equal(bitmapCheck.setAttrCoerceBlocked, true, "setAttribute('src') must coerce value only once");
+    assert.equal(bitmapCheck.hugePendingNetBlocked, true, "pending oversized 16384x16384 network PNG decode() must be rejected before decoding");
+    assert.equal(bitmapCheck.smallPendingNetOk, true, "valid small 1x1 pending network PNG decode() must succeed");
+    assert.equal(bitmapCheck.netSwapToctouBlocked, true, "mid-flight src swap during pending network image decode() must be rejected");
+    assert.equal(bitmapCheck.hugeNoCorsNetBlocked, true, "uninspectable non-CORS pending network image decode() must fail closed");
     assert.equal(bitmapCheck.svgBlobCropBlocked, true, "SVG Blob crop createImageBitmap must be rejected");
     assert.equal(bitmapCheck.svgBlobResizeBlocked, true, "SVG Blob resize createImageBitmap must be rejected");
     assert.equal(bitmapCheck.hugeSvgCropBlocked, true, "16384x16384 SVG crop createImageBitmap must be rejected before rasterization");

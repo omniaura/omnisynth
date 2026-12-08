@@ -35,6 +35,7 @@ const _MathCeil = Math.ceil;
 const _MathTrunc = Math.trunc;
 const _MathAbs = Math.abs;
 const _Uint8Array = Uint8Array;
+const _u8Set = Uint8Array.prototype.set;
 const _ArrayBufferIsView = ArrayBuffer.isView;
 const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
@@ -54,12 +55,27 @@ const _RegExpExec = RegExp.prototype.exec;
 const _PromiseThen = Promise.prototype.then;
 const _PromiseReject = Promise.reject.bind(Promise);
 const _atob = typeof atob === "function" ? atob.bind(globalThis) : undefined;
-const _decodeURIComponent = decodeURIComponent;
 const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : undefined;
 const _ResponseOkGet =
   typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "ok")?.get : undefined;
+const _ResponseBodyGet =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "body")?.get : undefined;
+const _ResponseHeadersGet =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "headers")?.get : undefined;
 const _ResponseArrayBuffer =
   typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "arrayBuffer")?.value : undefined;
+const _HeadersGet =
+  typeof Headers !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Headers.prototype, "get")?.value : undefined;
+const _ReadableStreamGetReader =
+  typeof ReadableStream !== "undefined" ? _ObjectGetOwnPropertyDescriptor(ReadableStream.prototype, "getReader")?.value : undefined;
+const _ReaderRead =
+  typeof ReadableStreamDefaultReader !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(ReadableStreamDefaultReader.prototype, "read")?.value
+    : undefined;
+const _ReaderCancel =
+  typeof ReadableStreamDefaultReader !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(ReadableStreamDefaultReader.prototype, "cancel")?.value
+    : undefined;
 const _Blob = typeof Blob === "function" ? Blob : undefined;
 const _blobSizeGet = _Blob ? _ObjectGetOwnPropertyDescriptor(_Blob.prototype, "size")?.get : undefined;
 const _blobTypeGet = _Blob ? _ObjectGetOwnPropertyDescriptor(_Blob.prototype, "type")?.get : undefined;
@@ -100,6 +116,12 @@ const _typedArrayByteLengthGet = _typedArrayProto
   ? _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "byteLength")?.get
   : undefined;
 const _typedArrayLenGet = _typedArrayProto ? _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "length")?.get : undefined;
+const _typedArrayByteOffsetGet = _typedArrayProto
+  ? _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "byteOffset")?.get
+  : undefined;
+const _typedArrayBufferGet = _typedArrayProto
+  ? _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "buffer")?.get
+  : undefined;
 const _dataViewByteLengthGet =
   typeof DataView !== "undefined" ? _ObjectGetOwnPropertyDescriptor(DataView.prototype, "byteLength")?.get : undefined;
 
@@ -861,7 +883,7 @@ export function inspectEncodedImageDimensions(
   return { ok: false, reason: "unsupported or unrecognized image format" };
 }
 
-function decodeDataUrlBytes(
+export function decodeDataUrlBytes(
   url: string,
   maxBytes: number,
 ): { ok: true; bytes: Uint8Array; isSvgMime: boolean } | { ok: false; reason: string } {
@@ -1966,6 +1988,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const origImgSrcGet = srcDesc?.get;
     const origImgSrcSet = srcDesc?.set;
     const origImgCurrentSrcGet = _ObjectGetOwnPropertyDescriptor(imgProto, "currentSrc")?.get;
+    const origImgCompleteGet = _ObjectGetOwnPropertyDescriptor(imgProto, "complete")?.get;
+    const origImgSrcsetGet = _ObjectGetOwnPropertyDescriptor(imgProto, "srcset")?.get;
     if (origImgSrcGet && origImgSrcSet && srcDesc?.configurable !== false) {
       _ObjectDefineProperty(imgProto, "src", {
         configurable: false,
@@ -1984,11 +2008,133 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const decodeDesc = _ObjectGetOwnPropertyDescriptor(imgProto, "decode");
     if (decodeDesc && typeof decodeDesc.value === "function" && decodeDesc.configurable !== false) {
       const origDecode = decodeDesc.value as (this: HTMLImageElement) => Promise<void>;
-      const readCurrentImgSrc = (img: HTMLImageElement): string => {
-        let u = "";
-        if (origImgCurrentSrcGet) u = _String(_ReflectApply(origImgCurrentSrcGet, img, []));
-        if (!u && origImgSrcGet) u = _String(_ReflectApply(origImgSrcGet, img, []));
-        return u;
+      const readImgSourceState = (
+        img: HTMLImageElement,
+      ): { src: string; currentSrc: string; srcset: string; complete: boolean; targetUrl: string } => {
+        const src = origImgSrcGet ? _String(_ReflectApply(origImgSrcGet, img, [])) : "";
+        const currentSrc = origImgCurrentSrcGet ? _String(_ReflectApply(origImgCurrentSrcGet, img, [])) : "";
+        const srcset = origImgSrcsetGet ? _String(_ReflectApply(origImgSrcsetGet, img, [])) : "";
+        const complete = origImgCompleteGet ? Boolean(_ReflectApply(origImgCompleteGet, img, [])) : false;
+        const targetUrl = currentSrc || src;
+        return { src, currentSrc, srcset, complete, targetUrl };
+      };
+      const readBoundedFetchBytes = (url: string, maxBytes: number, isBlobUrl: boolean): Promise<Uint8Array> => {
+        if (!_fetch || !_ResponseOkGet) {
+          return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
+        }
+        const init = _ObjectCreate(null) as RequestInit;
+        init.credentials = "omit";
+        if (!isBlobUrl) init.mode = "cors";
+        let resP: Promise<Response>;
+        try {
+          resP = _fetch(url, init);
+        } catch {
+          return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
+        }
+        return _ReflectApply(_PromiseThen, resP, [
+          (res: Response) => {
+            if (!_ReflectApply(_ResponseOkGet, res, [])) {
+              throw new _RangeError("HTMLImageElement.decode could not inspect image source.");
+            }
+            const cancelBody = (body: unknown): void => {
+              if (!body || typeof body !== "object" || !_ReadableStreamGetReader || !_ReaderCancel) return;
+              try {
+                const rdr = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
+                const cp = _ReflectApply(_ReaderCancel, rdr, []) as Promise<void>;
+                if (cp && typeof cp === "object") _ReflectApply(_PromiseThen, cp, [undefined, () => {}]);
+              } catch {
+                /* ignore */
+              }
+            };
+            if (_ResponseHeadersGet && _HeadersGet) {
+              const hdrs = _ReflectApply(_ResponseHeadersGet, res, []) as Headers | null;
+              if (hdrs) {
+                const clRaw = _ReflectApply(_HeadersGet, hdrs, ["content-length"]) as string | null;
+                if (clRaw !== null) {
+                  const clTrimmed = _ReflectApply(_StringTrim, clRaw, []) as string;
+                  if (clTrimmed.length > 0) {
+                    const cl = _Number(clTrimmed);
+                    if (_isFinite(cl) && cl > maxBytes) {
+                      if (_ResponseBodyGet) cancelBody(_ReflectApply(_ResponseBodyGet, res, []));
+                      throw new _RangeError(`HTMLImageElement.decode source exceeds maximum input size (${maxBytes} bytes).`);
+                    }
+                  }
+                }
+              }
+            }
+            const body = _ResponseBodyGet ? _ReflectApply(_ResponseBodyGet, res, []) : null;
+            if (body && typeof body === "object" && _ReadableStreamGetReader && _ReaderRead) {
+              const reader = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
+              const chunks: Uint8Array[] = [];
+              const chunkLens: number[] = [];
+              let total = 0;
+              const pump = (): Promise<Uint8Array> => {
+                const readP = _ReflectApply(_ReaderRead, reader, []) as Promise<ReadableStreamReadResult<Uint8Array>>;
+                return _ReflectApply(_PromiseThen, readP, [
+                  (step: ReadableStreamReadResult<Uint8Array>) => {
+                    if (step.done) {
+                      const out = new _Uint8Array(total);
+                      let off = 0;
+                      for (let i = 0; i < chunks.length; i++) {
+                        _ReflectApply(_u8Set, out, [chunks[i], off]);
+                        off += chunkLens[i];
+                      }
+                      return out;
+                    }
+                    const chunk = step.value as ArrayBufferView | undefined;
+                    if (chunk && _ArrayBufferIsView(chunk)) {
+                      const len = _typedArrayByteLengthGet
+                        ? (_ReflectApply(_typedArrayByteLengthGet, chunk, []) as number)
+                        : chunk.byteLength;
+                      if (len > 0) {
+                        const u8 =
+                          chunk instanceof _Uint8Array
+                            ? chunk
+                            : new _Uint8Array(
+                                _typedArrayBufferGet ? (_ReflectApply(_typedArrayBufferGet, chunk, []) as ArrayBuffer) : chunk.buffer,
+                                _typedArrayByteOffsetGet ? (_ReflectApply(_typedArrayByteOffsetGet, chunk, []) as number) : chunk.byteOffset,
+                                len,
+                              );
+                        total += len;
+                        if (total > maxBytes) {
+                          if (_ReaderCancel) {
+                            try {
+                              const cp = _ReflectApply(_ReaderCancel, reader, []) as Promise<void>;
+                              if (cp && typeof cp === "object") _ReflectApply(_PromiseThen, cp, [undefined, () => {}]);
+                            } catch {
+                              /* ignore */
+                            }
+                          }
+                          throw new _RangeError(`HTMLImageElement.decode source exceeds maximum input size (${maxBytes} bytes).`);
+                        }
+                        chunks[chunks.length] = u8;
+                        chunkLens[chunkLens.length] = len;
+                      }
+                    }
+                    return pump();
+                  },
+                ]) as Promise<Uint8Array>;
+              };
+              return pump();
+            }
+            if (_ResponseArrayBuffer) {
+              const abP = _ReflectApply(_ResponseArrayBuffer, res, []) as Promise<ArrayBuffer>;
+              return _ReflectApply(_PromiseThen, abP, [
+                (ab: ArrayBuffer) => {
+                  const abLen = _abByteLengthGet ? (_ReflectApply(_abByteLengthGet, ab, []) as number) : ab.byteLength;
+                  if (abLen > maxBytes) {
+                    throw new _RangeError(`HTMLImageElement.decode source exceeds maximum input size (${maxBytes} bytes).`);
+                  }
+                  return new _Uint8Array(ab);
+                },
+              ]) as Promise<Uint8Array>;
+            }
+            throw new _RangeError("HTMLImageElement.decode could not inspect image source.");
+          },
+          () => {
+            throw new _RangeError("HTMLImageElement.decode could not inspect image source.");
+          },
+        ]) as Promise<Uint8Array>;
       };
       const validateDecodedRasterBytes = (bytes: Uint8Array): void => {
         const inspected = inspectEncodedImageDimensions(bytes, MAX_IMAGE_BLOB_BYTES);
@@ -2010,6 +2156,19 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (inspected.isSvg) return;
         throw new _RangeError(`HTMLImageElement.decode rejected: ${inspected.reason}.`);
       };
+      const assertImgSourceUnchanged = (
+        img: HTMLImageElement,
+        initial: { src: string; currentSrc: string; srcset: string; targetUrl: string },
+      ): void => {
+        const after = readImgSourceState(img);
+        if (
+          after.src !== initial.src ||
+          after.srcset !== initial.srcset ||
+          (after.currentSrc !== "" && after.currentSrc !== initial.targetUrl && after.currentSrc !== initial.src)
+        ) {
+          throw new _RangeError("HTMLImageElement.decode source changed during validation.");
+        }
+      };
 
       _ObjectDefineProperty(imgProto, "decode", {
         configurable: false,
@@ -2019,77 +2178,106 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           if (!this || typeof this !== "object") {
             return _ReflectApply(origDecode, this, []) as Promise<void>;
           }
-          let srcUrl = "";
+          let initial: { src: string; currentSrc: string; srcset: string; complete: boolean; targetUrl: string };
           try {
-            srcUrl = readCurrentImgSrc(this);
+            initial = readImgSourceState(this);
           } catch {
             return _ReflectApply(origDecode, this, []) as Promise<void>;
           }
-          const lowerSrc = _ReflectApply(_StringToLowerCase, srcUrl, []) as string;
-          if (_ReflectApply(_StringStartsWith, lowerSrc, ["data:"])) {
-            const decoded = decodeDataUrlBytes(srcUrl, MAX_IMAGE_BLOB_BYTES);
-            if (!decoded.ok) {
-              return _PromiseReject(new _RangeError(`HTMLImageElement.decode rejected: ${decoded.reason}.`));
+          const inspectUrl = (url: string): Promise<void> | null => {
+            const lower = _ReflectApply(_StringToLowerCase, url, []) as string;
+            if (_ReflectApply(_StringStartsWith, lower, ["data:"])) {
+              const decoded = decodeDataUrlBytes(url, MAX_IMAGE_BLOB_BYTES);
+              if (!decoded.ok) {
+                return _PromiseReject(new _RangeError(`HTMLImageElement.decode rejected: ${decoded.reason}.`));
+              }
+              try {
+                validateDecodedRasterBytes(decoded.bytes);
+              } catch (err) {
+                return _PromiseReject(err);
+              }
+              return null;
             }
-            try {
-              validateDecodedRasterBytes(decoded.bytes);
-            } catch (err) {
-              return _PromiseReject(err);
+            if (_ReflectApply(_StringStartsWith, lower, ["blob:"])) {
+              let backing: Blob | undefined;
+              if (_WeakRefDeref) {
+                const entry = _ReflectApply(_WeakMapGet, imgBackingBlob, [this]) as
+                  | { url: string; ref: WeakRef<Blob> }
+                  | undefined;
+                const ref =
+                  (entry && entry.url === url ? entry.ref : undefined) ??
+                  (_ReflectApply(_MapGet, blobUrlMap, [url]) as WeakRef<Blob> | undefined);
+                if (ref) backing = _ReflectApply(_WeakRefDeref, ref, []) as Blob | undefined;
+              }
+              const bytesP =
+                backing && _blobSizeGet && _blobArrayBuffer
+                  ? (() => {
+                      const sz = _Number(_ReflectApply(_blobSizeGet, backing, []));
+                      if (!_isFinite(sz) || sz < 4 || sz > MAX_IMAGE_BLOB_BYTES) {
+                        return _PromiseReject(
+                          new _RangeError(`HTMLImageElement.decode Blob exceeds maximum input size (${MAX_IMAGE_BLOB_BYTES} bytes).`),
+                        );
+                      }
+                      const abP = _ReflectApply(_blobArrayBuffer, backing, []) as Promise<ArrayBuffer>;
+                      return _ReflectApply(_PromiseThen, abP, [(ab: ArrayBuffer) => new _Uint8Array(ab)]) as Promise<Uint8Array>;
+                    })()
+                  : readBoundedFetchBytes(url, MAX_IMAGE_BLOB_BYTES, true);
+              return _ReflectApply(_PromiseThen, bytesP, [
+                (bytes: Uint8Array) => {
+                  validateDecodedRasterBytes(bytes);
+                },
+              ]) as Promise<void>;
+            }
+            return _ReflectApply(_PromiseThen, readBoundedFetchBytes(url, MAX_IMAGE_BLOB_BYTES, false), [
+              (bytes: Uint8Array) => {
+                validateDecodedRasterBytes(bytes);
+              },
+            ]) as Promise<void>;
+          };
+
+          const srcUrl = initial.targetUrl;
+          if (!srcUrl) {
+            if (initial.srcset) {
+              return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect pending srcset image source."));
             }
             return _ReflectApply(origDecode, this, []) as Promise<void>;
           }
-          if (_ReflectApply(_StringStartsWith, lowerSrc, ["blob:"])) {
-            let backing: Blob | undefined;
-            if (_WeakRefDeref) {
-              const entry = _ReflectApply(_WeakMapGet, imgBackingBlob, [this]) as
-                | { url: string; ref: WeakRef<Blob> }
-                | undefined;
-              const ref =
-                (entry && entry.url === srcUrl ? entry.ref : undefined) ??
-                (_ReflectApply(_MapGet, blobUrlMap, [srcUrl]) as WeakRef<Blob> | undefined);
-              if (ref) backing = _ReflectApply(_WeakRefDeref, ref, []) as Blob | undefined;
+          const lowerPrimary = _ReflectApply(_StringToLowerCase, srcUrl, []) as string;
+          const isDataOrBlob =
+            (_ReflectApply(_StringStartsWith, lowerPrimary, ["data:"]) as boolean) ||
+            (_ReflectApply(_StringStartsWith, lowerPrimary, ["blob:"]) as boolean);
+          // For already-loaded non-data/non-blob images with known intrinsic dimensions and matching src,
+          // validate intrinsic dimensions synchronously; pending images (0x0 / !complete) MUST fetch & inspect headers first.
+          if (!isDataOrBlob && initial.complete && (!initial.src || initial.src === srcUrl)) {
+            const loadedDims = readDimPair(this, origImgNatWidthGet, origImgNatHeightGet);
+            if (loadedDims) {
+              try {
+                assertSourceAreaWithinLimit(this, "HTMLImageElement.decode", loadedDims);
+              } catch (err) {
+                return _PromiseReject(err);
+              }
+              return _ReflectApply(origDecode, this, []) as Promise<void>;
             }
-            const readBytes = (): Promise<Uint8Array> => {
-              if (backing && _blobSizeGet && _blobArrayBuffer) {
-                const sz = _Number(_ReflectApply(_blobSizeGet, backing, []));
-                if (!_isFinite(sz) || sz < 4 || sz > MAX_IMAGE_BLOB_BYTES) {
-                  return _PromiseReject(
-                    new _RangeError(`HTMLImageElement.decode Blob exceeds maximum input size (${MAX_IMAGE_BLOB_BYTES} bytes).`),
-                  );
-                }
-                const abP = _ReflectApply(_blobArrayBuffer, backing, []) as Promise<ArrayBuffer>;
-                return _ReflectApply(_PromiseThen, abP, [(ab: ArrayBuffer) => new _Uint8Array(ab)]) as Promise<Uint8Array>;
-              }
-              if (_fetch && _ResponseOkGet && _ResponseArrayBuffer) {
-                const resP = _fetch(srcUrl);
-                return _ReflectApply(_PromiseThen, resP, [
-                  (res: Response) => {
-                    if (!_ReflectApply(_ResponseOkGet, res, [])) {
-                      throw new _RangeError("HTMLImageElement.decode could not inspect blob: image source.");
-                    }
-                    const abP = _ReflectApply(_ResponseArrayBuffer, res, []) as Promise<ArrayBuffer>;
-                    return _ReflectApply(_PromiseThen, abP, [(ab: ArrayBuffer) => new _Uint8Array(ab)]);
-                  },
-                ]) as Promise<Uint8Array>;
-              }
-              return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect blob: image source."));
-            };
-            return _ReflectApply(_PromiseThen, readBytes(), [
-              (bytes: Uint8Array) => {
-                validateDecodedRasterBytes(bytes);
-                if (readCurrentImgSrc(this) !== srcUrl) {
-                  throw new _RangeError("HTMLImageElement.decode source changed during validation.");
-                }
-                return _ReflectApply(origDecode, this, []);
-              },
-            ]) as Promise<void>;
           }
-          try {
-            assertSourceAreaWithinLimit(this, "HTMLImageElement.decode");
-          } catch (err) {
-            return _PromiseReject(err);
+          // When src and currentSrc differ (e.g., reused <img> whose src changed before loading, or <picture>),
+          // validate both URLs before delegating to native decode().
+          const secondaryUrl = initial.src && initial.src !== srcUrl ? initial.src : "";
+          const p1 = inspectUrl(srcUrl);
+          const p2 = secondaryUrl ? inspectUrl(secondaryUrl) : null;
+          if (!p1 && !p2) {
+            return _ReflectApply(origDecode, this, []) as Promise<void>;
           }
-          return _ReflectApply(origDecode, this, []) as Promise<void>;
+          const combined =
+            p1 && p2
+              ? (_ReflectApply(_PromiseThen, p1, [() => p2]) as Promise<void>)
+              : (p1 ?? p2)!;
+          return _ReflectApply(_PromiseThen, combined, [
+            () => {
+              assertImgSourceUnchanged(this, initial);
+              assertSourceAreaWithinLimit(this, "HTMLImageElement.decode");
+              return _ReflectApply(origDecode, this, []);
+            },
+          ]) as Promise<void>;
         },
       });
     }
@@ -2397,9 +2585,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       _ReflectApply(_WeakMapSet, resourceOwner, [obj as object, ctx as object]);
     }
   };
-  const isOwnedByContext = (ctx: unknown, obj: unknown): boolean => {
+  const canDeleteOnContext = (ctx: unknown, obj: unknown): boolean => {
     if (!ctx || typeof ctx !== "object" || !obj || typeof obj !== "object") return false;
-    return _ReflectApply(_WeakMapGet, resourceOwner, [obj as object]) === ctx;
+    const owner = _ReflectApply(_WeakMapGet, resourceOwner, [obj as object]);
+    return owner === undefined || owner === ctx;
   };
 
   const getContainerRef = (container: object): WeakRef<object> | null => {
@@ -3383,7 +3572,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                     const r = _ReflectApply(origDel, this, arguments);
                     const ownerCtx =
                       this && typeof this === "object" ? _ReflectApply(_WeakMapGet, vaoExtOwner, [this as object]) : undefined;
-                    if (isOwnedByContext(ownerCtx, vao)) {
+                    if (canDeleteOnContext(ownerCtx, vao)) {
                       releaseContainer(vao);
                     }
                     return r;
@@ -3401,8 +3590,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       wrapMethod(delContainer, (orig) => {
         return function (this: unknown, obj: unknown) {
           const res = _ReflectApply(orig, this, arguments);
-            const owner = _ReflectApply(_WeakMapGet, resourceOwner, [obj as object]);
-            if (owner !== undefined && owner !== this) return res;
+          if (!canDeleteOnContext(this, obj)) return res;
           // Per OpenGL ES 3.0 / WebGL2 spec, deleteTransformFeedback fails with INVALID_OPERATION
           // while the TransformFeedback is active (including paused), leaving it alive and retaining
           // its bound buffers in VRAM. Verify via isTransformFeedback() without consuming getError().
@@ -3423,7 +3611,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       wrapMethod(delMethod, (orig) => {
         return function (this: unknown, obj: unknown) {
           const res = _ReflectApply(orig, this, arguments);
-          if (obj && typeof obj === "object" && isOwnedByContext(this, obj)) {
+          if (obj && typeof obj === "object" && canDeleteOnContext(this, obj)) {
             _ReflectApply(_WeakSetAdd, deletedResources, [obj]);
             // Per OpenGL ES spec, deleting an object detaches it from currently bound containers
             // on this context, but unbound FBOs/VAOs/TransformFeedbacks continue retaining its VRAM.

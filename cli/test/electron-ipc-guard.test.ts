@@ -78,8 +78,10 @@ import { buildBudgetedResponse, parseResponseContentEncoding, readBoundedIncomin
 import { cachedFetch, createAssetFetchBudget, MAX_CACHE_STATS_ENTRIES, type CacheStats } from "../samples.ts";
 import {
   createByteBudget,
+  decodeDataUrlBytes,
   estimateWebglMipChainBytes,
   inspectEncodedImageDimensions,
+  installGraphicsAllocationGuards,
   MAX_IMAGE_BLOB_BYTES,
   webglBytesPerPixel,
 } from "../../shared/graphics-budget.ts";
@@ -3297,5 +3299,87 @@ test("Pass 20: streaming WAV, WAVE_FORMAT_EXTENSIBLE/MP3-in-WAV, QuickTime wave>
     assert.equal(svgRes.ok, false);
     if (!svgRes.ok) assert.equal(svgRes.isSvg, true);
     assert.equal(inspectEncodedImageDimensions(new Uint8Array([0x01, 0x02, 0x03, 0x04, 0x05])).ok, false);
+
+    // 4. decodeDataUrlBytes preserves raw percent-encoded octets (valid & invalid UTF-8) and rejects malformed/oversized inputs.
+    const utf8Pct = decodeDataUrlBytes("data:application/octet-stream,%C3%A9", 1024);
+    assert.equal(utf8Pct.ok, true);
+    if (utf8Pct.ok) assert.deepEqual(Array.from(utf8Pct.bytes), [0xc3, 0xa9]);
+    const pngMagicPct = decodeDataUrlBytes("data:image/png,%89%50%4E%47", 1024);
+    assert.equal(pngMagicPct.ok, true);
+    if (pngMagicPct.ok) assert.deepEqual(Array.from(pngMagicPct.bytes), [0x89, 0x50, 0x4e, 0x47]);
+    assert.equal(decodeDataUrlBytes("data:image/png,%ZZ", 1024).ok, false);
+    assert.equal(decodeDataUrlBytes("data:image/png,%8", 1024).ok, false);
+    assert.equal(decodeDataUrlBytes("data:image/png,\u2603", 1024).ok, false);
+    assert.equal(decodeDataUrlBytes("data:image/png,12345", 4).ok, false);
+
+    // 5. Unowned WebGL containers/resources (when create* descriptor is non-configurable) release cleanly on delete,
+    // while known foreign-context objects remain protected from cross-context deletion.
+    const origWebGL = (globalThis as Record<string, unknown>).WebGLRenderingContext;
+    try {
+      class MockWebGL {
+        boundTex: object | null = null;
+        boundFb: object | null = null;
+        attachedTex: object | null = null;
+        getParameter(p: number) {
+          if (p === 0x8069 /* TEXTURE_BINDING_2D */) return this.boundTex;
+          if (p === 0x8ca6 /* FRAMEBUFFER_BINDING */) return this.boundFb;
+          return null;
+        }
+        getFramebufferAttachmentParameter(_t: number, _a: number, pname: number) {
+          if (pname === 0x8cd0) return this.attachedTex ? 0x1702 : 0;
+          if (pname === 0x8cd1) return this.attachedTex;
+          return 0;
+        }
+        texImage2D() {}
+        framebufferTexture2D(_t: number, _a: number, _tt: number, tex: object | null, _level: number) {
+          this.attachedTex = tex;
+        }
+        deleteTexture() {}
+        deleteFramebuffer() {}
+      }
+      // Make createFramebuffer non-configurable so its creator wrapper cannot be installed.
+      Object.defineProperty(MockWebGL.prototype, "createFramebuffer", {
+        configurable: false,
+        writable: false,
+        value() {
+          return { kind: "unowned-fb" };
+        },
+      });
+      Object.defineProperty(MockWebGL.prototype, "createTexture", {
+        configurable: true,
+        writable: true,
+        value() {
+          return { kind: "owned-tex" };
+        },
+      });
+      (globalThis as Record<string, unknown>).WebGLRenderingContext = MockWebGL;
+      const { webgl } = installGraphicsAllocationGuards({ maxLiveWebglBytes: 128 * 1024 * 1024 });
+      const ctx1 = new MockWebGL() as MockWebGL & { createFramebuffer(): object; createTexture(): object };
+      const ctx2 = new MockWebGL() as MockWebGL & { createFramebuffer(): object; createTexture(): object };
+      const tex1 = ctx1.createTexture();
+      const fbUnowned = ctx1.createFramebuffer();
+      ctx1.boundTex = tex1;
+      (ctx1.texImage2D as (...a: unknown[]) => void)(0x0de1, 0, 0x1908, 1024, 1024, 0, 0x1908, 0x1401, null);
+      assert.equal(webgl.liveBytes(), 1024 * 1024 * 4);
+      ctx1.boundFb = fbUnowned;
+      ctx1.framebufferTexture2D(0x8d40, 0x8ce0, 0x0de1, tex1, 0);
+      ctx1.boundFb = null;
+      (ctx2.deleteTexture as (t: object) => void)(tex1);
+      assert.equal(webgl.liveBytes(), 1024 * 1024 * 4, "foreign context deleteTexture must not release VRAM");
+      (ctx1.deleteTexture as (t: object) => void)(tex1);
+      assert.equal(webgl.liveBytes(), 1024 * 1024 * 4, "unbound FBO must still retain deleted texture VRAM");
+      // Also test a truly unowned FBO (never seen by createFramebuffer or getBound) that was recorded only in containerSlots?
+      // Here fbUnowned was observed via getBound on ctx1 -> owned by ctx1, so ctx2.deleteFramebuffer(fbUnowned) is blocked
+      // while ctx1.deleteFramebuffer(fbUnowned) releases!
+      (ctx2.deleteFramebuffer as (f: object) => void)(fbUnowned);
+      assert.equal(webgl.liveBytes(), 1024 * 1024 * 4, "foreign context deleteFramebuffer must not release retained VRAM");
+      (ctx1.deleteFramebuffer as (f: object) => void)(fbUnowned);
+      assert.equal(webgl.liveBytes(), 0, "owning context deleteFramebuffer must release retained VRAM");
+      // Also verify deleteFramebuffer(null) is a safe no-op.
+      (ctx1.deleteFramebuffer as (f: unknown) => void)(null);
+    } finally {
+      if (origWebGL === undefined) delete (globalThis as Record<string, unknown>).WebGLRenderingContext;
+      else (globalThis as Record<string, unknown>).WebGLRenderingContext = origWebGL;
+    }
   }
 });

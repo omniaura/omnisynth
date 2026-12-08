@@ -612,7 +612,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             moduleDeclState = 30;
           } else if (moduleDeclState === 16 && !prevWasMember) {
             moduleDeclState = 20;
-          } else if (moduleDeclState === 20 && !prevWasMember && !sawLineTerm && word === "from") {
+          } else if (moduleDeclState === 20 && !prevWasMember && word === "from") {
             moduleDeclState = 30;
           } else {
             moduleDeclState = 0;

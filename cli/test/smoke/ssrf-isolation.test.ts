@@ -1003,6 +1003,46 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       } catch (err) {
         hugeNoCorsNetBlocked = /could not inspect|rasterization area|exceeds/i.test(String(err));
       }
+      // Pending srcset-only images wait for source selection before pre-decode validation:
+      // a valid small srcset candidate resolves cleanly while an oversized 16384x16384 srcset candidate rejects.
+      let srcsetSmallOk = false;
+      const srcsetSmallImg = new Image();
+      srcsetSmallImg.srcset = `${new URL("/img-test/small-pending.png?srcset=1", location.href).href} 1x`;
+      try {
+        await srcsetSmallImg.decode();
+        srcsetSmallOk = srcsetSmallImg.naturalWidth === 1 && srcsetSmallImg.naturalHeight === 1;
+      } catch {
+        srcsetSmallOk = false;
+      }
+      let srcsetHugeBlocked = false;
+      const srcsetHugeImg = new Image();
+      srcsetHugeImg.srcset = `${new URL("/img-test/huge-pending.png?srcset=1", location.href).href} 1x`;
+      try {
+        await srcsetHugeImg.decode();
+      } catch (err) {
+        srcsetHugeBlocked = /rasterization area|exceeds/i.test(String(err));
+      }
+      // When src !== currentSrc and both validations reject, decode() rejects without emitting unhandledrejection.
+      let dualRejectUnhandled = false;
+      const onUnhandled = () => {
+        dualRejectUnhandled = true;
+      };
+      window.addEventListener("unhandledrejection", onUnhandled);
+      let dualRejectBlocked = false;
+      try {
+        const dualImg = new Image();
+        dualImg.srcset = `${new URL("/img-test/huge-no-cors.png?dual=1", location.href).href} 1x`;
+        dualImg.src = new URL("/img-test/huge-pending.png?dual=2", location.href).href;
+        await Promise.resolve();
+        try {
+          await dualImg.decode();
+        } catch {
+          dualRejectBlocked = true;
+        }
+        await new Promise((r) => setTimeout(r, 120));
+      } finally {
+        window.removeEventListener("unhandledrejection", onUnhandled);
+      }
       // SVG Blob must be rejected in createImageBitmap even with explicit small crop or resize options.
       const svgBlob = new Blob(["<svg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/>"], { type: "image/svg+xml" });
       let svgBlobCropBlocked = false;
@@ -1176,6 +1216,10 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         smallPendingNetOk,
         netSwapToctouBlocked,
         hugeNoCorsNetBlocked,
+        srcsetSmallOk,
+        srcsetHugeBlocked,
+        dualRejectBlocked,
+        dualRejectUnhandled,
         svgBlobCropBlocked,
         svgBlobResizeBlocked,
         hugeSvgCropBlocked,
@@ -1214,6 +1258,10 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.equal(bitmapCheck.smallPendingNetOk, true, "valid small 1x1 pending network PNG decode() must succeed");
     assert.equal(bitmapCheck.netSwapToctouBlocked, true, "mid-flight src swap during pending network image decode() must be rejected");
     assert.equal(bitmapCheck.hugeNoCorsNetBlocked, true, "uninspectable non-CORS pending network image decode() must fail closed");
+    assert.equal(bitmapCheck.srcsetSmallOk, true, "pending srcset-only valid small PNG decode() must succeed after candidate selection");
+    assert.equal(bitmapCheck.srcsetHugeBlocked, true, "pending srcset-only oversized 16384x16384 PNG decode() must be rejected before decoding");
+    assert.equal(bitmapCheck.dualRejectBlocked, true, "src !== currentSrc dual-failing decode() must reject");
+    assert.equal(bitmapCheck.dualRejectUnhandled, false, "src !== currentSrc dual-failing decode() must not emit unhandledrejection");
     assert.equal(bitmapCheck.svgBlobCropBlocked, true, "SVG Blob crop createImageBitmap must be rejected");
     assert.equal(bitmapCheck.svgBlobResizeBlocked, true, "SVG Blob resize createImageBitmap must be rejected");
     assert.equal(bitmapCheck.hugeSvgCropBlocked, true, "16384x16384 SVG crop createImageBitmap must be rejected before rasterization");

@@ -54,6 +54,10 @@ const _StringTrim = String.prototype.trim;
 const _RegExpExec = RegExp.prototype.exec;
 const _PromiseThen = Promise.prototype.then;
 const _PromiseReject = Promise.reject.bind(Promise);
+const _URL = typeof URL === "function" ? URL : undefined;
+const _URLHrefGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "href")?.get : undefined;
+const _NodeBaseUriGet =
+  typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "baseURI")?.get : undefined;
 const _atob = typeof atob === "function" ? atob.bind(globalThis) : undefined;
 const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : undefined;
 const _ResponseOkGet =
@@ -2156,17 +2160,78 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (inspected.isSvg) return;
         throw new _RangeError(`HTMLImageElement.decode rejected: ${inspected.reason}.`);
       };
+      const parseSrcsetCandidates = (srcset: string, baseUrl: string): string[] | null => {
+        const urls: string[] = [];
+        const len = srcset.length;
+        let pos = 0;
+        const isWs = (c: number): boolean => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
+        while (pos < len) {
+          while (pos < len) {
+            const c = _ReflectApply(_StringCharCodeAt, srcset, [pos]) as number;
+            if (!isWs(c) && c !== 0x2c) break;
+            pos++;
+          }
+          if (pos >= len) break;
+          const urlStart = pos;
+          while (pos < len && !isWs(_ReflectApply(_StringCharCodeAt, srcset, [pos]) as number)) {
+            pos++;
+          }
+          let rawUrl = _ReflectApply(_StringSlice, srcset, [urlStart, pos]) as string;
+          let hadTrailingComma = false;
+          while (rawUrl.length > 0 && _ReflectApply(_StringCharCodeAt, rawUrl, [rawUrl.length - 1]) === 0x2c) {
+            hadTrailingComma = true;
+            rawUrl = _ReflectApply(_StringSlice, rawUrl, [0, rawUrl.length - 1]) as string;
+          }
+          if (!hadTrailingComma) {
+            let inParen = false;
+            while (pos < len) {
+              const ch = _ReflectApply(_StringCharCodeAt, srcset, [pos]) as number;
+              pos++;
+              if (ch === 0x28) {
+                inParen = true;
+              } else if (ch === 0x29) {
+                inParen = false;
+              } else if (ch === 0x2c && !inParen) {
+                break;
+              }
+            }
+          }
+          if (rawUrl.length > 0) {
+            if (urls.length >= 16) return null;
+            let resolved = rawUrl;
+            if (_URL && baseUrl) {
+              try {
+                const u = new _URL(rawUrl, baseUrl);
+                resolved = _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, u, [])) : _String(u);
+              } catch {
+                return null;
+              }
+            }
+            urls[urls.length] = resolved;
+          }
+        }
+        return urls.length > 0 ? urls : null;
+      };
       const assertImgSourceUnchanged = (
         img: HTMLImageElement,
         initial: { src: string; currentSrc: string; srcset: string; targetUrl: string },
+        validatedUrls: string[],
       ): void => {
         const after = readImgSourceState(img);
-        if (
-          after.src !== initial.src ||
-          after.srcset !== initial.srcset ||
-          (after.currentSrc !== "" && after.currentSrc !== initial.targetUrl && after.currentSrc !== initial.src)
-        ) {
+        if (after.src !== initial.src || after.srcset !== initial.srcset) {
           throw new _RangeError("HTMLImageElement.decode source changed during validation.");
+        }
+        if (after.currentSrc !== "") {
+          let matched = false;
+          for (let i = 0; i < validatedUrls.length; i++) {
+            if (validatedUrls[i] === after.currentSrc) {
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            throw new _RangeError("HTMLImageElement.decode source changed during validation.");
+          }
         }
       };
 
@@ -2235,49 +2300,78 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             ]) as Promise<void>;
           };
 
-          const srcUrl = initial.targetUrl;
-          if (!srcUrl) {
-            if (initial.srcset) {
+          const primaryUrl = initial.targetUrl;
+          if (!primaryUrl && !initial.srcset) {
+            return _ReflectApply(origDecode, this, []) as Promise<void>;
+          }
+          // For already-loaded non-data/non-blob images with known intrinsic dimensions and matching src/currentSrc,
+          // validate intrinsic dimensions synchronously; pending images (0x0 / !complete) MUST fetch & inspect headers first.
+          if (primaryUrl && initial.complete && (!initial.src || initial.src === primaryUrl || initial.currentSrc === primaryUrl)) {
+            const lowerPrimary = _ReflectApply(_StringToLowerCase, primaryUrl, []) as string;
+            const isDataOrBlob =
+              (_ReflectApply(_StringStartsWith, lowerPrimary, ["data:"]) as boolean) ||
+              (_ReflectApply(_StringStartsWith, lowerPrimary, ["blob:"]) as boolean);
+            if (!isDataOrBlob) {
+              const loadedDims = readDimPair(this, origImgNatWidthGet, origImgNatHeightGet);
+              if (loadedDims) {
+                try {
+                  assertSourceAreaWithinLimit(this, "HTMLImageElement.decode", loadedDims);
+                } catch (err) {
+                  return _PromiseReject(err);
+                }
+                return _ReflectApply(origDecode, this, []) as Promise<void>;
+              }
+            }
+          }
+
+          const urlsToInspect: string[] = [];
+          const addUniqueUrl = (u: string): void => {
+            if (!u) return;
+            for (let i = 0; i < urlsToInspect.length; i++) {
+              if (urlsToInspect[i] === u) return;
+            }
+            urlsToInspect[urlsToInspect.length] = u;
+          };
+          addUniqueUrl(primaryUrl);
+          addUniqueUrl(initial.src);
+          if (initial.srcset) {
+            let baseUri = "";
+            if (_NodeBaseUriGet) {
+              try {
+                baseUri = _String(_ReflectApply(_NodeBaseUriGet, this, []));
+              } catch {
+                baseUri = "";
+              }
+            }
+            const candidates = parseSrcsetCandidates(initial.srcset, baseUri);
+            if (!candidates) {
               return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect pending srcset image source."));
             }
+            for (let i = 0; i < candidates.length; i++) addUniqueUrl(candidates[i]);
+          }
+          if (urlsToInspect.length === 0) {
             return _ReflectApply(origDecode, this, []) as Promise<void>;
           }
-          const lowerPrimary = _ReflectApply(_StringToLowerCase, srcUrl, []) as string;
-          const isDataOrBlob =
-            (_ReflectApply(_StringStartsWith, lowerPrimary, ["data:"]) as boolean) ||
-            (_ReflectApply(_StringStartsWith, lowerPrimary, ["blob:"]) as boolean);
-          // For already-loaded non-data/non-blob images with known intrinsic dimensions and matching src,
-          // validate intrinsic dimensions synchronously; pending images (0x0 / !complete) MUST fetch & inspect headers first.
-          if (!isDataOrBlob && initial.complete && (!initial.src || initial.src === srcUrl)) {
-            const loadedDims = readDimPair(this, origImgNatWidthGet, origImgNatHeightGet);
-            if (loadedDims) {
-              try {
-                assertSourceAreaWithinLimit(this, "HTMLImageElement.decode", loadedDims);
-              } catch (err) {
-                return _PromiseReject(err);
-              }
-              return _ReflectApply(origDecode, this, []) as Promise<void>;
+
+          const pending: Promise<void>[] = [];
+          for (let i = 0; i < urlsToInspect.length; i++) {
+            const p = inspectUrl(urlsToInspect[i]);
+            if (p) {
+              _ReflectApply(_PromiseThen, p, [undefined, () => {}]);
+              pending[pending.length] = p;
             }
           }
-          // When src and currentSrc differ (e.g., reused <img> whose src changed before loading, or <picture>),
-          // validate both URLs before delegating to native decode().
-          const secondaryUrl = initial.src && initial.src !== srcUrl ? initial.src : "";
-          const p1 = inspectUrl(srcUrl);
-            const p2 = secondaryUrl ? inspectUrl(secondaryUrl) : null;
-            if (p2) _ReflectApply(_PromiseThen, p2, [undefined, () => {}]);
-          if (!p1 && !p2) {
+          if (pending.length === 0) {
             return _ReflectApply(origDecode, this, []) as Promise<void>;
           }
-            let combined: Promise<void>;
-            if (p1 && p2) {
-              _ReflectApply(_PromiseThen, p2, [undefined, () => {}]);
-              combined = _ReflectApply(_PromiseThen, p1, [() => p2]) as Promise<void>;
-            } else {
-              combined = (p1 ?? p2)!;
-            }
+          let combined = pending[0];
+          for (let i = 1; i < pending.length; i++) {
+            const nextP = pending[i];
+            combined = _ReflectApply(_PromiseThen, combined, [() => nextP]) as Promise<void>;
+          }
           return _ReflectApply(_PromiseThen, combined, [
             () => {
-              assertImgSourceUnchanged(this, initial);
+              assertImgSourceUnchanged(this, initial, urlsToInspect);
               assertSourceAreaWithinLimit(this, "HTMLImageElement.decode");
               return _ReflectApply(origDecode, this, []);
             },

@@ -3523,6 +3523,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   };
   const buildStyleTextWithReplacement = (styleRoot: unknown, targetNode: unknown, replacementText: string): string => {
     if (styleRoot === targetNode) return replacementText;
+    if (!origNodeFirstChildGet || !origNodeNextSiblingGet || !origNodeTextContentGet) {
       throw new _RangeError("HTMLStyleElement CSS rejected: style text inspection is unavailable.");
     }
     const anc: unknown[] = [];

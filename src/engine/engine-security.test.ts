@@ -69,6 +69,9 @@ describe("engine patch and constructor allowlist", () => {
       assert.equal(sanitizeOscillatorType("sawtooth16"), "sawtooth16");
 
       // modulationType / baseType / carrierType harmonic suffixes, fadeIn/fadeOut, and string envelope times must also clamp.
+      const prevContext = Tone.getContext();
+      const fakeTransport = { bpm: { value: 120 }, timeSignature: 4 };
+      Tone.setContext({ transport: fakeTransport } as unknown as Tone.BaseContext);
       const fmPatch = eng.createPatch("safe-fm-modtype", {
         type: "Synth",
         options: {
@@ -78,8 +81,9 @@ describe("engine patch and constructor allowlist", () => {
             baseType: "square99999999",
             carrierType: "triangle99999999",
           },
+          portamento: "2n",
           noise: { type: "white", fadeIn: 9999, fadeOut: "1000s" },
-          envelope: { attack: "1000s", decay: "99999", release: "10000s", sustain: 0.5 },
+          envelope: { attack: "4m", decay: "99999", release: "10000s", sustain: 0.5 },
         },
       });
       try {
@@ -91,10 +95,16 @@ describe("engine patch and constructor allowlist", () => {
         assert.equal(fmOsc.carrierType, `triangle${MAX_OSCILLATOR_PARTIALS}`);
         assert.equal(fmNoise.fadeIn, 10);
         assert.equal(fmNoise.fadeOut, 10);
+        // Notation strings must resolve to bounded numeric seconds so lowering BPM (e.g. 120 -> 40) cannot exceed caps.
+        fakeTransport.bpm.value = 40;
+        assert.equal(typeof fmPatch.options.portamento, "number");
+        assert.ok((fmPatch.options.portamento as number) <= 1);
+        assert.equal(typeof fmEnv.attack, "number");
         assert.equal(fmEnv.attack, 8);
         assert.equal(fmEnv.decay, 30);
         assert.equal(fmEnv.release, 12);
       } finally {
+        Tone.setContext(prevContext);
         delete INSTRUMENT_PRESETS["safe-fm-modtype"];
       }
     } finally {

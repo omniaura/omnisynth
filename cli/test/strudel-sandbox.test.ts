@@ -217,11 +217,13 @@ test("sanitizeStrudelHapValue strips dynamic worklet/ByteBeat keys, shadows prot
     delete (Object.prototype as Record<string, unknown>).byteBeatExpression;
   }
 
-  // Clamps numeric partials, array-like partials ({ length: 1e9 }), and synth waveform .n().
+  // Clamps numeric partials, array-like partials ({ length: 1e9 }), and synth waveform .n() (including banked synths).
   assert.equal(sanitizeStrudelHapValue({ s: "sawtooth", partials: 50_000_000 }).partials, MAX_STRUDEL_SYNTH_PARTIALS);
   assert.equal(sanitizeStrudelHapValue({ s: "sawtooth", n: 50_000_000 }).n, MAX_STRUDEL_SYNTH_PARTIALS);
+  assert.equal(sanitizeStrudelHapValue({ s: "sawtooth", bank: 1, n: 50_000_000 }).n, MAX_STRUDEL_SYNTH_PARTIALS, "banked synth waveform must still clamp n");
   assert.equal(sanitizeStrudelHapValue({ note: "c3", n: 50_000_000 }).n, MAX_STRUDEL_SYNTH_PARTIALS, "implicit triangle synth must clamp n");
   assert.equal(sanitizeStrudelHapValue({ s: "bd", n: 12_000 }).n, 12_000, "non-synth sample index n must remain untouched");
+  assert.equal(sanitizeStrudelHapValue({ s: "bd", bank: "RolandTR808", n: 12_000 }).n, 12_000, "banked sample index n must remain untouched");
   const fakePartials = sanitizeStrudelHapValue({ s: "user", partials: { length: 1e9, 0: 1, 1: 0.5 } }).partials as number[];
   assert.ok(Array.isArray(fakePartials));
   assert.equal(fakePartials.length, MAX_STRUDEL_SYNTH_PARTIALS);

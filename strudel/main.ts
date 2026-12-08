@@ -291,7 +291,6 @@ function guardLivePattern(pattern: Pattern): Pattern {
               } catch {
                 return trip("Pattern event value cannot be sanitized.");
               }
-              }
             }
           }
           return haps;

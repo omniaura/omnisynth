@@ -367,7 +367,7 @@ const initialization = initStrudel({
   beforeStart: () => getAudioContext().resume(),
   onToggle: (value: boolean) => { playing = value; },
   onUpdateState: (value: { error?: Error }) => {
-    if (activeEvalTicket !== null && activeEvalTicket === generation) {
+    if (evalInFlight === 0 || (activeEvalTicket !== null && activeEvalTicket === generation)) {
       error = value.error?.message ?? null;
     }
   },

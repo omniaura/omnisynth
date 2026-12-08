@@ -4242,6 +4242,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           if (arg0 && typeof arg0 === "object" && _ReflectApply(_WeakSetHas, trackedPath2Ds, [arg0])) {
             initSegs = (_ReflectApply(_WeakMapGet, pathSegmentCounts, [arg0]) as number | undefined) ?? 0;
             fwd = [arg0];
+          } else if (arg0 && typeof arg0 === "object") {
+            initSegs = MAX_PATH2D_SEGMENTS;
+            fwd = [arg0];
           } else {
             const dStr = _String(arg0);
             initSegs = estimateSvgPathSegments(dStr);

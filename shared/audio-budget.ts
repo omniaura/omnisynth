@@ -1265,7 +1265,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         if (match4(b, bodyStart + 8, 0x73, 0x6f, 0x75, 0x6e)) track.isAudio = true; // "soun"
       } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x73, 0x64) && bodyStart + 8 <= bodyEnd) {
         const count = u32be(b, bodyStart + 4);
-        if (count > 16) return false;
+        const count = _MathMin(u32be(b, bodyStart + 4), 16);
         let entryPos = bodyStart + 8;
         for (let i = 0; i < count && entryPos + 36 <= bodyEnd; i++) {
           const entrySize = u32be(b, entryPos);

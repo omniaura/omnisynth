@@ -1159,7 +1159,6 @@ export function extractCssDataUrls(cssText: string): string[] {
     seen[norm] = true;
     out[out.length] = norm;
   };
-  };
 
   // Pass 1: extract quoted CSS strings (skipping /* ... */ comments and preserving backslash escapes)
   // so WHATWG tab/newline/C0 obfuscation like `"d\tata:..."` or `"d\9 ata:..."` is normalized before matching `data:`.

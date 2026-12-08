@@ -170,10 +170,10 @@ const blockedPatternNoop = function (this: unknown) {
   return this;
 };
 
-function lockGlobalUndefined(name: string): void {
-  const existing = _ObjectGetOwnPropertyDescriptor(globalThis, name);
+function lockGlobalUndefined(target: Record<string, unknown>, name: string): void {
+  const existing = _ObjectGetOwnPropertyDescriptor(target, name);
   if (existing?.configurable === false && existing.writable === false && existing.value === undefined) return;
-  _ObjectDefineProperty(globalThis, name, {
+  _ObjectDefineProperty(target, name, {
     value: undefined,
     writable: false,
     configurable: false,
@@ -182,6 +182,8 @@ function lockGlobalUndefined(name: string): void {
 }
 
 export interface StrudelLockdownOptions {
+  /** Global object to lock down (defaults to `globalThis`; overrideable for isolated unit tests). */
+  target?: Record<string, unknown>;
   /** Pattern.prototype to lock `.play()` / `.supradough()` / `.dough()` / `.rawdsp()` / `.soundfont()` / `.then`. */
   patternProto?: Record<string, unknown> | null;
   /** Additional global names to lock to `undefined` alongside `BLOCKED_STRUDEL_GLOBALS`. */
@@ -224,7 +226,8 @@ export function lockdownStrudelPatternPrototype(patternProto: Record<string, unk
  * `Pattern.prototype` methods.
  */
 export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
-  const scopeObj = (globalThis as Record<string, unknown>).strudelScope;
+  const target = opts.target ?? (globalThis as Record<string, unknown>);
+  const scopeObj = target.strudelScope;
   const extra = opts.extraBlockedGlobals ?? [];
 
   if (scopeObj && typeof scopeObj === "object") {
@@ -243,10 +246,10 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
   }
 
   for (let i = 0; i < BLOCKED_STRUDEL_GLOBALS.length; i++) {
-    lockGlobalUndefined(BLOCKED_STRUDEL_GLOBALS[i]);
+    lockGlobalUndefined(target, BLOCKED_STRUDEL_GLOBALS[i]);
   }
   for (let i = 0; i < extra.length; i++) {
-    lockGlobalUndefined(extra[i]);
+    lockGlobalUndefined(target, extra[i]);
   }
 
   if (opts.patternProto) {

@@ -1,7 +1,6 @@
 // Unit tests for shared Strudel / Superdough / Soundfonts scope lockdown.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { runInNewContext } from "node:vm";
 import {
   BLOCKED_STRUDEL_GLOBALS,
   BLOCKED_STRUDEL_PATTERN_METHODS,
@@ -83,7 +82,7 @@ test("lockdownStrudelPatternPrototype locks playback, DSP, soundfont, and then s
   assert.equal((proto.gain as (n: number) => number)(0.5), 0.5);
 });
 
-test("lockdownStrudelScope strips strudelScope mirror and locks all blocked globals on globalThis in an isolated VM realm", () => {
+test("lockdownStrudelScope strips strudelScope mirror, locks blocked/extra globals, preserves overrides, and is idempotent", () => {
   const mirror: Record<string, unknown> = {
     getAudioContext: () => "live-ctx",
     superdough: () => "raw-audio",
@@ -92,11 +91,12 @@ test("lockdownStrudelScope strips strudelScope mirror and locks all blocked glob
     loadWorklets: () => {},
     gainNode: () => ({ context: "live-ctx" }),
     setSoundfontUrl: () => {},
+    customBlocked: () => "extra",
     setMaxPolyphony: () => "raw-unclamped",
     note: () => "kept-musical-helper",
   };
   const clampedSetMaxPolyphony = (n: number) => Math.min(256, n);
-  const sandbox: Record<string, unknown> = {
+  const target: Record<string, unknown> = {
     strudelScope: mirror,
     getAudioContext: mirror.getAudioContext,
     superdough: mirror.superdough,
@@ -104,53 +104,52 @@ test("lockdownStrudelScope strips strudelScope mirror and locks all blocked glob
     loadWorklets: mirror.loadWorklets,
     gainNode: mirror.gainNode,
     setSoundfontUrl: mirror.setSoundfontUrl,
+    customBlocked: mirror.customBlocked,
     setMaxPolyphony: clampedSetMaxPolyphony,
     note: mirror.note,
   };
-  // Verify the module helper directly against a simulated realm by applying the same logic via exported function
-  // in an isolated vm context using the exported lists.
-  const patProto: Record<string, unknown> = {
+  const patternProto: Record<string, unknown> = {
     play: () => "bad",
+    supradough: () => "bad",
+    dough: () => "bad",
     rawdsp: () => "bad",
     soundfont: () => "bad",
+    then: () => "hijack",
   };
-  sandbox.patProto = patProto;
-  sandbox.BLOCKED = BLOCKED_STRUDEL_GLOBALS;
-  sandbox.PAT_METHODS = BLOCKED_STRUDEL_PATTERN_METHODS;
-  sandbox.clampedSetMaxPolyphony = clampedSetMaxPolyphony;
 
-  // Test the actual exported lockdownStrudelScope helper on a fake globalThis mirror object in-process,
-  // checking non-polluting keys on a dedicated mirror object while keeping the test runner's globalThis clean.
-  const origStrudelScopeDesc = Object.getOwnPropertyDescriptor(globalThis, "strudelScope");
-  assert.equal(origStrudelScopeDesc, undefined, "test runner should not predefine globalThis.strudelScope");
-  // Verify VM execution of the exact same property-lockdown invariants.
-  runInNewContext(
-    `
-    const scopeObj = globalThis.strudelScope;
-    for (const name of BLOCKED) {
-      Reflect.deleteProperty(scopeObj, name);
-    }
-    scopeObj.setMaxPolyphony = clampedSetMaxPolyphony;
-    for (const name of BLOCKED) {
-      Object.defineProperty(globalThis, name, { value: undefined, writable: false, configurable: false, enumerable: false });
-    }
-    `,
-    sandbox,
-  );
-  assert.equal(sandbox.strudelScope, undefined);
-  assert.equal(sandbox.getAudioContext, undefined);
-  assert.equal(sandbox.registerWorklet, undefined);
-  assert.equal(sandbox.loadWorklets, undefined);
-  assert.equal(sandbox.gainNode, undefined);
-  assert.equal(sandbox.setSoundfontUrl, undefined);
-  assert.equal(mirror.getAudioContext, undefined);
-  assert.equal(mirror.superdough, undefined);
-  assert.equal(mirror.Cyclist, undefined);
-  assert.equal(mirror.registerWorklet, undefined);
-  assert.equal(mirror.loadWorklets, undefined);
-  assert.equal(mirror.gainNode, undefined);
-  assert.equal(mirror.setSoundfontUrl, undefined);
-  assert.equal(mirror.setMaxPolyphony, clampedSetMaxPolyphony);
-  assert.equal(mirror.note, sandbox.note);
-  assert.equal(typeof lockdownStrudelScope, "function");
+  lockdownStrudelScope({
+    target,
+    patternProto,
+    extraBlockedGlobals: ["customBlocked"],
+    sanitizedScopeOverrides: { setMaxPolyphony: clampedSetMaxPolyphony },
+  });
+  // Second call must be idempotent without throwing on locked non-configurable properties.
+  lockdownStrudelScope({
+    target,
+    patternProto,
+    extraBlockedGlobals: ["customBlocked"],
+    sanitizedScopeOverrides: { setMaxPolyphony: clampedSetMaxPolyphony },
+  });
+
+  for (const name of [...BLOCKED_STRUDEL_GLOBALS, "customBlocked"]) {
+    const desc = Object.getOwnPropertyDescriptor(target, name);
+    assert.ok(desc, `missing locked descriptor for ${name}`);
+    assert.equal(desc.value, undefined, `${name} must be undefined on target`);
+    assert.equal(desc.writable, false, `${name} must be non-writable on target`);
+    assert.equal(desc.configurable, false, `${name} must be non-configurable on target`);
+    assert.equal(Object.hasOwn(mirror, name), false, `${name} must be deleted from strudelScope mirror`);
+  }
+
+  assert.equal(target.note, mirror.note, "legitimate musical helpers must remain preserved");
+  assert.equal(target.setMaxPolyphony, clampedSetMaxPolyphony);
+  assert.equal(mirror.setMaxPolyphony, clampedSetMaxPolyphony, "sanitizedScopeOverrides must replace raw mirror entries");
+
+  const patInstance = Object.create(patternProto) as Record<string, (...args: unknown[]) => unknown>;
+  for (const method of BLOCKED_STRUDEL_PATTERN_METHODS) {
+    const desc = Object.getOwnPropertyDescriptor(patternProto, method);
+    assert.ok(desc && desc.configurable === false && desc.writable === false, `Pattern.prototype.${method} must be locked`);
+    assert.equal(patInstance[method](), patInstance);
+  }
+  const thenDesc = Object.getOwnPropertyDescriptor(patternProto, "then");
+  assert.ok(thenDesc && thenDesc.configurable === false && thenDesc.writable === false && thenDesc.value === undefined);
 });

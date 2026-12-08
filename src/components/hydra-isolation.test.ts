@@ -130,8 +130,8 @@ test("strudel iframe enforces pre-allocation TimeSpan/CPS/reverb/audio/live-tick
   assert.match(src, /evaluate\(code,\s*false\)/);
   assert.match(src, /origPatternAnalyze/);
   assert.match(src, /_ObjectDefineProperty\(patProto,\s*"analyze"/);
-  assert.match(src, /lockdownStrudelPatternPrototype\(patProto\)/);
   assert.match(src, /lockdownStrudelScope\(/);
+  assert.match(src, /patternProto:\s*StrudelPatternCtor\?\.prototype/);
   assert.match(src, /_PromiseRace/);
   assert.match(src, /lastEditedPattern/);
   assert.match(src, /assertNoCustomThen/);

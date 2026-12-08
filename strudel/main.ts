@@ -2,7 +2,7 @@ import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, g
 import { createLiveCycleOnsetTracker, installAudioAllocationGuards } from "../shared/audio-budget.ts";
 import { installUntrustedFrameSandbox } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../shared/graphics-budget.ts";
-import { lockdownStrudelPatternPrototype, lockdownStrudelScope } from "../shared/strudel-sandbox.ts";
+import { lockdownStrudelScope } from "../shared/strudel-sandbox.ts";
 
 type Hap = { value?: Record<string, unknown> | null; hasOnset?: () => boolean; whole?: { begin?: { valueOf(): number } } };
 type Pattern = { analyze(id: number): Pattern; queryArc(start: number, end: number, controls?: Record<string, unknown>): Hap[] };
@@ -296,17 +296,16 @@ function guardLivePattern(pattern: Pattern): Pattern {
   return pattern;
 }
 
-// Capture Pattern.prototype.analyze before untrusted code runs, lock `.play()` / `.analyze()` /
-// `.supradough()` / `.dough()` / `.rawdsp()` / `.soundfont()` / `.then` non-configurable so
-// untrusted Strudel code cannot auto-start playback, wire raw worklets to destination, bypass
-// guardLivePattern via `Pattern.prototype.analyze = () => null` (which would fall back to `|| he`
-// in @strudel/web), or spoof Promise assimilation via own/prototype `.then` to hide an unchecked
-// pattern from queryBounded().
+// Capture and lock Pattern.prototype.analyze before initStrudel() runs so untrusted code
+// cannot bypass guardLivePattern via `Pattern.prototype.analyze = () => null` (which would
+// fall back to `|| he` in @strudel/web). Full Pattern.prototype lockdown (`.play()`,
+// `.supradough()`, `.dough()`, `.rawdsp()`, `.soundfont()`, `.then`) runs right after
+// initStrudel() completes — still before any untrusted code can evaluate — so initialization
+// and soundfont/worklet registration cannot fail on pre-locked properties.
 const origPatternAnalyze = (StrudelPatternCtor?.prototype as { analyze?: (id: number) => Pattern } | undefined)?.analyze;
 (() => {
   const patProto = StrudelPatternCtor?.prototype as Record<string, unknown> | undefined;
   if (!patProto) return;
-  lockdownStrudelPatternPrototype(patProto);
   if (typeof origPatternAnalyze === "function") {
     _ObjectDefineProperty(patProto, "analyze", {
       configurable: false,

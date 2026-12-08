@@ -1048,7 +1048,7 @@ test("strudel/main.ts and cli/render-page/main.ts lock down superdough/worklet/U
   const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
   const sandboxSrc = readFileSync(resolve(process.cwd(), "shared", "strudel-sandbox.ts"), "utf8");
   assert.ok(strudelSrc.includes("lockdownStrudelScope("), "strudel/main.ts must call lockdownStrudelScope");
-  assert.ok(strudelSrc.includes("lockdownStrudelPatternPrototype("), "strudel/main.ts must call lockdownStrudelPatternPrototype");
+  assert.ok(strudelSrc.includes("patternProto: StrudelPatternCtor?.prototype"), "strudel/main.ts must pass Pattern.prototype to post-init lockdownStrudelScope");
   assert.ok(renderPageSrc.includes("lockdownStrudelScope("), "cli/render-page/main.ts must call lockdownStrudelScope");
   assert.ok(renderPageSrc.includes("lockdownStrudelPatternPrototype("), "cli/render-page/main.ts must call lockdownStrudelPatternPrototype");
   for (const name of [

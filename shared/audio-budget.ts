@@ -30,6 +30,9 @@ const _String = String;
 const _Boolean = Boolean;
 const _RangeError = RangeError;
 const _TypeError = TypeError;
+const _Error = Error;
+const _Set = Set;
+const _SetHas = Set.prototype.has;
 const _isFinite = Number.isFinite;
 const _ArrayIsArray = Array.isArray;
 const _ArrayBufferIsView = ArrayBuffer.isView;
@@ -1599,6 +1602,8 @@ export interface InstallAudioGuardOptions {
   OfflineAudioContextCtor?: typeof OfflineAudioContext;
   /** Optional host hook invoked after a validated ConvolverNode.buffer assignment succeeds. */
   onConvolverBufferSet?: (node: ConvolverNode, value: AudioBuffer | null) => void;
+  /** AudioWorklet processor names blocked from instantiation via `new AudioWorkletNode(ctx, name, ...)`. */
+  blockedWorkletProcessors?: readonly string[];
 }
 
 /**
@@ -1625,6 +1630,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const maxParamTimelineEvents = opts.maxParamTimelineEvents ?? MAX_AUDIOPARAM_TIMELINE_EVENTS;
   const maxLiveAudioContexts = opts.maxLiveAudioContexts ?? MAX_LIVE_AUDIO_CONTEXTS;
   const onConvolverBufferSet = opts.onConvolverBufferSet;
+  const blockedWorkletSet = opts.blockedWorkletProcessors?.length ? new _Set<string>(opts.blockedWorkletProcessors) : null;
   const soundfontNullOnError = _Boolean(opts.soundfontNullOnError);
   const budget = createAudioSampleBudget({ maxSamples });
 
@@ -2876,6 +2882,9 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         if (argArray.length < 2) return _ReflectConstruct(target, argArray, nt) as AudioWorkletNode;
         const ctx = argArray[0];
         const name = _String(argArray[1]);
+        if (blockedWorkletSet && _ReflectApply(_SetHas, blockedWorkletSet, [name])) {
+          throw new _Error(`AudioWorkletNode processor "${name}" is blocked in untrusted audio sandboxes.`);
+        }
         let numIn = 1;
         let numOut = 1;
         let outChTotal: number | null = null;

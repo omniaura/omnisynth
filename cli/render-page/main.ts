@@ -27,7 +27,17 @@ import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS } from "../../src/engine/preset
 import { installAudioAllocationGuards } from "../../shared/audio-budget.ts";
 import { installUntrustedFrameSandbox } from "../../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts";
-import { hardenSuperdoughSoundMap, lockdownStrudelPatternPrototype, lockdownStrudelScope, sanitizeStrudelHapValue } from "../../shared/strudel-sandbox.ts";
+import {
+  BLOCKED_STRUDEL_WORKLET_PROCESSORS,
+  MAX_STRUDEL_DUCK_TARGETS,
+  type SuperdoughSoundMapLike,
+  hardenSuperdoughSoundMap,
+  lockdownStrudelPatternPrototype,
+  lockdownStrudelScope,
+  sanitizeStrudelHapValue,
+  wrapStrudelAliasBank,
+  wrapStrudelSamples,
+} from "../../shared/strudel-sandbox.ts";
 
 declare global {
   interface Window {
@@ -157,6 +167,7 @@ installGraphicsAllocationGuards();
 installAudioAllocationGuards({
   soundfontNullOnError: true,
   OfflineAudioContextCtor: _OfflineAudioContext,
+  blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   onConvolverBufferSet(node, value) {
     if (value) _ReflectApply(_SetDelete, awaitingIR, [node]);
   },
@@ -305,20 +316,38 @@ function init(): Promise<void> {
         userPolyphony = _isFinite(v) && v > 0 ? _MathMin(1024, v) : undefined;
         return core.silence;
       },
-      samples: (...args: unknown[]) => {
-        if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) throw new Error(`too many samples() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
-        return track(webaudio.samples(...args));
-      },
-      aliasBank: (...args: unknown[]) => {
-        if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) throw new Error(`too many aliasBank() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
-        return track(webaudio.aliasBank(...args));
-      },
+      samples: wrapStrudelSamples(webaudio.samples as (...args: unknown[]) => unknown, {
+        getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+        beforeCall: () => {
+          if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) {
+            throw new _Error(`too many samples() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
+          }
+        },
+        trackPromise: track,
+      }),
+      aliasBank: wrapStrudelAliasBank(webaudio.aliasBank as (...args: unknown[]) => unknown, {
+        getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+        beforeCall: () => {
+          if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) {
+            throw new _Error(`too many aliasBank() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
+          }
+        },
+        trackPromise: track,
+      }),
     };
     Object.assign(extras, { setCps: extras.setcps, setCpm: extras.setcpm });
     await core.evalScope(core, mini, tonal, webaudio, soundfonts, extras);
     _chordFn = (globalThis as unknown as { chord?: (s: string) => { voicing(): StrudelPattern } }).chord;
     installTimeSpanBudgetGuard();
     const proto = core.Pattern.prototype as Record<string, unknown>;
+    for (const lockedHelper of ["setMaxPolyphony", "samples", "aliasBank"] as const) {
+      _ObjectDefineProperty(globalThis, lockedHelper, {
+        value: extras[lockedHelper],
+        writable: false,
+        configurable: false,
+        enumerable: true,
+      });
+    }
     lockdownStrudelScope({
       patternProto: proto,
       sanitizedScopeOverrides: {
@@ -1012,7 +1041,8 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
     _ReflectApply(_SetAdd, orbitNums, [orbitOf(v.hap)]);
     const rawDuck = value?.duckorbit;
     const ducks = _ArrayIsArray(rawDuck) ? rawDuck : [rawDuck];
-    for (let di = 0; di < ducks.length; di++) {
+    const duckLimit = _MathMin(ducks.length, MAX_STRUDEL_DUCK_TARGETS);
+    for (let di = 0; di < duckLimit; di++) {
       const d = ducks[di];
       const dn = _Number(d);
       if (d !== undefined && d !== null && _isInteger(dn) && dn >= 0 && dn <= MAX_PAGE_ORBIT) _ReflectApply(_SetAdd, orbitNums, [dn]);

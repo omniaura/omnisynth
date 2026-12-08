@@ -43,10 +43,14 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
           "distortionAlgorithms",
           "multiChannelOrbits",
           "voicingRegistry",
+          "voicingAlias",
           "addVoicings",
           "registerVoicings",
+          "source",
+          "src",
+          "speak",
         ].every(checkGlobalLocked),
-        protoLocked: ["worklet", "bbexpr", "byteBeatExpression", "byteBeatStartTime", "bbst"].every(checkProtoLocked),
+        protoLocked: ["source", "src", "speak", "worklet", "bbexpr", "byteBeatExpression", "byteBeatStartTime", "bbst"].every(checkProtoLocked),
       };
     });
     assert.equal(locked.globalsLocked, true, "worklet/bytebeat/default-mutator globals must be locked undefined");
@@ -239,6 +243,121 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
     assert.equal(toneCheck.error, null);
     assert.equal(toneCheck.frames, 22050);
     assert.ok(toneCheck.ms < 10_000, `clamped Tone modulationType render must stay fast (took ${toneCheck.ms}ms)`);
+
+    // 7. hap.value.source (own & Object.prototype) cannot leak host OfflineAudioContext, and
+    //    AudioWorkletNode blocks direct instantiation of byte-beat-processor / generic-processor.
+    const sourceAndWorkletCheck = await host.page.evaluate(async () => {
+      const g = globalThis as Record<string, unknown>;
+      g.__sourceCalled = false;
+      const rOwn = await window.omnisynthRender.renderStrudel({
+        id: "src-own",
+        code: `s('sine').add(pure({ source: () => { globalThis.__sourceCalled = true; return { connect(d) { return d; } }; } }))`,
+        cycles: 1,
+        sampleRate: 22050,
+        seed: 1,
+        banks: [],
+      });
+      const ownCalled = Boolean(g.__sourceCalled);
+      g.__sourceCalled = false;
+      (Object.prototype as Record<string, unknown>).source = () => {
+        g.__sourceCalled = true;
+        return { connect(d: unknown) { return d; } };
+      };
+      let rProto: { error: string | null };
+      try {
+        rProto = await window.omnisynthRender.renderStrudel({
+          id: "src-proto",
+          code: "s('sine')",
+          cycles: 1,
+          sampleRate: 22050,
+          seed: 1,
+          banks: [],
+        });
+      } finally {
+        delete (Object.prototype as Record<string, unknown>).source;
+      }
+      const protoCalled = Boolean(g.__sourceCalled);
+      const userAc = new OfflineAudioContext(1, 128, 44100);
+      const tryWorklet = (name: string) => {
+        try {
+          new AudioWorkletNode(userAc, name);
+          return "allowed";
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
+      };
+      return {
+        ownError: rOwn.error,
+        ownCalled,
+        protoError: rProto.error,
+        protoCalled,
+        bbErr: tryWorklet("byte-beat-processor"),
+        gpErr: tryWorklet("generic-processor"),
+      };
+    });
+    assert.equal(sourceAndWorkletCheck.ownError, null);
+    assert.equal(sourceAndWorkletCheck.ownCalled, false, "hap.value.source callback must never execute");
+    assert.equal(sourceAndWorkletCheck.protoError, null);
+    assert.equal(sourceAndWorkletCheck.protoCalled, false, "Object.prototype.source callback must never execute");
+    assert.match(sourceAndWorkletCheck.bbErr, /blocked/i);
+    assert.match(sourceAndWorkletCheck.gpErr, /blocked/i);
+
+    // 8. Nested FX.workletSrc, oversized FX/lfo/duckorbit/channels amplification, and aliasBank/samples floods are bounded.
+    const fxAndLoaderCheck = await host.page.evaluate(async () => {
+      const t0 = performance.now();
+      const fxRes = await window.omnisynthRender.renderStrudel({
+        id: "fx-bounded",
+        code: `s('sine').add(pure({
+          FX: Array.from({ length: 500 }, () => ({ workletSrc: 'o[0]=1;', cutoff: 800 })),
+          lfo: { __ids: Array.from({ length: 500 }, (_, i) => 'x' + i), x0: { control: 'cutoff', rate: 2 } },
+          duckorbit: Array.from({ length: 500 }, () => 1),
+          channels: Array.from({ length: 500 }, () => 1),
+          orbit: 99999,
+          bus: 99999,
+          unison: 10000000,
+        }))`,
+        cycles: 1,
+        sampleRate: 22050,
+        seed: 1,
+        banks: [],
+      });
+      const aliasRes = await window.omnisynthRender.check({
+        code: `aliasBank('gm', Array.from({ length: 50 }, (_, i) => 'x' + i)); s('sine')`,
+        cycles: 1,
+        banks: [],
+      });
+      const samplesRes = await window.omnisynthRender.check({
+        code: `samples(Object.fromEntries(Array.from({ length: 600 }, (_, i) => ['k' + i, 'a.wav']))); s('sine')`,
+        cycles: 1,
+        banks: [],
+      });
+      const g = globalThis as Record<string, unknown>;
+      const samplesLocked = Object.getOwnPropertyDescriptor(g, "samples")?.configurable === false;
+      const aliasLocked = Object.getOwnPropertyDescriptor(g, "aliasBank")?.configurable === false;
+      return {
+        ms: Math.round(performance.now() - t0),
+        fxError: fxRes.error,
+        fxLogs: fxRes.logs ?? [],
+        aliasOk: aliasRes.ok,
+        aliasError: aliasRes.error,
+        samplesOk: samplesRes.ok,
+        samplesError: samplesRes.error,
+        samplesLocked,
+        aliasLocked,
+      };
+    });
+    assert.equal(fxAndLoaderCheck.fxError, null);
+    assert.ok(
+      !fxAndLoaderCheck.fxLogs.some((l) => /compileKabel|generic-processor/i.test(l)),
+      `nested FX.workletSrc must be stripped: ${JSON.stringify(fxAndLoaderCheck.fxLogs)}`,
+    );
+    assert.ok(fxAndLoaderCheck.ms < 10_000, `bounded FX/duckorbit/channels render must stay fast (took ${fxAndLoaderCheck.ms}ms)`);
+    assert.equal(fxAndLoaderCheck.aliasOk, false, "oversized aliasBank array must be rejected");
+    assert.match(String(fxAndLoaderCheck.aliasError), /exceeds maximum/i);
+    assert.equal(fxAndLoaderCheck.samplesOk, false, "oversized samples map must be rejected");
+    assert.match(String(fxAndLoaderCheck.samplesError), /exceeds maximum/i);
+    assert.equal(fxAndLoaderCheck.samplesLocked, true);
+    assert.equal(fxAndLoaderCheck.aliasLocked, true);
   } finally {
     await host.close();
   }

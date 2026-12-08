@@ -608,8 +608,9 @@ async function run(argv: string[]): Promise<number> {
         for (const st of stemList) {
           const rawBase = basename(st.path).replace(/\.[^.]+$/, "").replace(/^\.+/, "") || "stem";
           let candidateName = `${rawBase}.wav`;
-          for (let n = 2; usedNames.has(candidateName.toLowerCase()); n++) candidateName = `${rawBase}-${n}.wav`;
-          usedNames.add(candidateName.toLowerCase());
+          const nameKey = (name: string) => process.platform === "win32" ? name.toLowerCase() : name;
+          for (let n = 2; usedNames.has(nameKey(candidateName)); n++) candidateName = `${rawBase}-${n}.wav`;
+          usedNames.add(nameKey(candidateName));
           const target = resolve(outDir, candidateName);
           if (!target.startsWith(outPrefix)) throw new Fail(`mastered stem path "${candidateName}" escapes --stems-out directory`);
           writeOutputFileAtomic(target, encodeWav(st.audio.channels, audio.sampleRate, 32));

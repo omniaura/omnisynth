@@ -345,7 +345,7 @@ function init(): Promise<void> {
       configurable: false,
       enumerable: false,
     });
-    for (const blockedMethod of ["supradough", "dough"]) {
+    for (const blockedMethod of ["play", "supradough", "dough"]) {
       _ObjectDefineProperty(proto, blockedMethod, {
         configurable: false,
         writable: false,

@@ -249,7 +249,7 @@ const BLOCKED_OPTION_KEYS = new Set([
 
 export const MAX_OSCILLATOR_PARTIALS = 64;
 const OSCILLATOR_PARTIAL_TYPE_RE = /^((?:fat|am|fm)?(?:sine|square|sawtooth|triangle))(\d+)$/i;
-const SAFE_TONE_TIME_OR_RATE_RE = /^(?:\d+(?:\.\d+)?(?:n\.?|t|m|s|hz|i)?|\d+:\d+(?::\d+(?:\.\d+)?)?)$/i;
+const SAFE_TONE_TIME_OR_RATE_RE = /^(?:\d+(?:\.\d+)?(?:n\.?|t|m|s|hz|i)?(?:\s*\+\s*\d+(?:\.\d+)?(?:n\.?|t|m|s|hz|i)?)*|\d+:\d+(?::\d+(?:\.\d+)?)?)$/i;
 
 /** Clamp Tone.js harmonic-count suffixes on oscillator type strings (e.g. `sawtooth99999999` -> `sawtooth64`). */
 export function sanitizeOscillatorType(raw: string): string {
@@ -363,9 +363,9 @@ function sanitizePlainValue(value: unknown, depth: number): unknown {
       else if (k === "maxPolyphony" && typeof clean === "number") out[k] = Math.max(1, Math.min(32, Math.round(clean)));
       else if (k === "partialCount" && typeof clean === "number") out[k] = Math.max(0, Math.min(MAX_OSCILLATOR_PARTIALS, Math.round(clean)));
       else if (k === "type" && typeof clean === "string") out[k] = sanitizeOscillatorType(clean);
-      else if ((k === "delayTime" || k === "maxDelay") && typeof clean === "number") out[k] = Math.max(0, Math.min(2, clean));
-      else if (k === "attackNoise" && typeof clean === "number") out[k] = Math.max(0.1, Math.min(20, clean));
-      else if (k === "dampening" && typeof clean === "number") out[k] = Math.max(100, Math.min(10000, clean));
+        else if (k === "maxDelay" && typeof clean === "number") out[k] = Math.max(0, Math.min(2, clean));
+        else if (k === "attackNoise" && typeof clean === "number") out[k] = Math.max(0.1, Math.min(20, clean));
+        else if (k === "dampening" && typeof clean === "number") out[k] = Math.max(20, Math.min(20000, clean));
       else if (k === "resonance" && typeof clean === "number") out[k] = Math.max(0, Math.min(8000, clean));
       else if (k === "harmonicity" && typeof clean === "number") out[k] = Math.max(0.1, Math.min(16, clean));
       else if (k === "modulationIndex" && typeof clean === "number") out[k] = Math.max(0, Math.min(100, clean));

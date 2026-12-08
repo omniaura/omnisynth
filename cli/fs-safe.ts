@@ -30,7 +30,21 @@ export function writeOutputFileAtomic(
   opts: { mode?: number } = {},
 ): void {
   const abs = resolve(targetPath);
-  mkdirSync(dirname(abs), { recursive: true });
+  const parent = dirname(abs);
+  let current = parent;
+  while (true) {
+    try {
+      if (lstatSync(current).isSymbolicLink()) {
+        throw new Error(`refusing to write through symbolic link: ${targetPath}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    }
+    const next = dirname(current);
+    if (next === current) break;
+    current = next;
+  }
+  mkdirSync(parent, { recursive: true });
   assertNotSymlinkOrSpecial(abs, targetPath);
   const tmp = `${abs}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {

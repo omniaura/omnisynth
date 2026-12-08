@@ -256,17 +256,20 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let prevWasForAwait = false;
     let prevAsyncWasExpr = false;
     let prevParenWasFnExpr = false;
+    let prevWasModuleSpec = false;
     // Exact top-level `import` / `export ... from` module-specifier state machine (`curDepth === 0`):
     // 0  = idle
-    // 1  = saw `import` (next: string spec | `*` | `{` | default ident)
+    // 1  = saw `import` (next: string spec | `*` | `{` | `defer` | `source` | default ident)
     // 4  = saw `export` (next: `*` | `{`)
-    // 10 = saw `import *` or `import x, *` (next: `as`)
+    // 10 = saw `import *` or `import x, *` or `import defer *` (next: `as`)
     // 11 = inside top-level `import { ... }` / `export { ... }` (closing `}` at depth 0 -> 20)
     // 12 = saw `import defaultIdent` (next: `,` | `from`)
     // 13 = saw `import * as` (next: binding ident -> 20)
     // 14 = saw `import defaultIdent,` (next: `*` | `{`)
     // 15 = saw `export *` (next: `as` | `from`)
     // 16 = saw `export * as` (next: ident or string export name -> 20)
+    // 17 = saw `import defer` (next: `*` -> 10 | `,` -> 14 | `from` -> 30)
+    // 18 = saw `import source` (next: `from` -> 30 | `,` -> 14 | binding ident -> 20)
     // 20 = clause complete; ONLY immediate `from` advances to 30, any other top-level token resets to 0
     // 30 = saw `from`; ONLY immediate string is a module specifier, any other top-level token resets to 0
     let moduleDeclState = 0;
@@ -286,6 +289,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       prevWasForAwait = false;
       prevAsyncWasExpr = false;
       prevParenWasFnExpr = false;
+      prevWasModuleSpec = false;
       fnExprHeader = 0;
       sawLineTerm = false;
     };
@@ -456,7 +460,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       const curDepth = braceLen + parenLen + bracketDepth;
 
       // Regex literal vs division operator
-      if (c === 47 && exprAllowed) {
+      if (c === 47 && (exprAllowed || (prevWasModuleSpec && sawLineTerm))) {
         const start = i;
         i++;
         let inClass = false;
@@ -499,8 +503,9 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         }
         resetTransientState();
         // A top-level `import "mod"` or `import/export ... from "mod"` module specifier can end via ASI
-        // before a RegExp literal on the next line and can never be the left operand of `/`.
-        exprAllowed = isModuleSpec;
+        // before a RegExp literal ONLY after a LineTerminator (`prevWasModuleSpec && sawLineTerm`).
+        exprAllowed = false;
+        prevWasModuleSpec = isModuleSpec;
         prevKind = "string";
         prevValue = strVal;
         continue;
@@ -599,13 +604,17 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           } else if (!prevWasMember && word === "export") {
             moduleDeclState = 4;
           } else if (moduleDeclState === 1 && !prevWasMember) {
-            moduleDeclState = 12;
+            moduleDeclState = word === "defer" ? 17 : word === "source" ? 18 : 12;
           } else if (moduleDeclState === 10 && !prevWasMember && word === "as") {
             moduleDeclState = 13;
           } else if (moduleDeclState === 13 && !prevWasMember) {
             moduleDeclState = 20;
           } else if (moduleDeclState === 12 && !prevWasMember && word === "from") {
             moduleDeclState = 30;
+          } else if (moduleDeclState === 17 && !prevWasMember && word === "from") {
+            moduleDeclState = 30;
+          } else if (moduleDeclState === 18 && !prevWasMember) {
+            moduleDeclState = word === "from" ? 30 : 20;
           } else if (moduleDeclState === 15 && !prevWasMember && word === "as") {
             moduleDeclState = 16;
           } else if (moduleDeclState === 15 && !prevWasMember && word === "from") {
@@ -613,6 +622,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           } else if (moduleDeclState === 16 && !prevWasMember) {
             moduleDeclState = 20;
           } else if (moduleDeclState === 20 && !prevWasMember && word === "from") {
+            // Per ECMAScript §16.2.3, `ExportDeclaration : export NamedExports FromClause` and
+            // `ImportDeclaration` permit LineTerminators before `from`; ASI before `/` is gated by `sawLineTerm`.
             moduleDeclState = 30;
           } else {
             moduleDeclState = 0;
@@ -827,11 +838,11 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       i++;
       pushTok("punct", p, curDepth, start, i);
       if (curDepth === 0) {
-        if (c === 42 /* * */ && (moduleDeclState === 1 || moduleDeclState === 12 || moduleDeclState === 14)) {
+        if (c === 42 /* * */ && (moduleDeclState === 1 || moduleDeclState === 14 || moduleDeclState === 17)) {
           moduleDeclState = 10;
         } else if (c === 42 /* * */ && moduleDeclState === 4) {
           moduleDeclState = 15;
-        } else if (c === 44 /* , */ && moduleDeclState === 12) {
+        } else if (c === 44 /* , */ && (moduleDeclState === 12 || moduleDeclState === 17 || moduleDeclState === 18)) {
           moduleDeclState = 14;
         } else {
           moduleDeclState = 0;

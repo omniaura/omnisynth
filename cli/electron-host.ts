@@ -14,15 +14,32 @@ import { buildBudgetedResponse, createFetchMemoryBudget } from "../shared/net.ts
 import { cachedFetch, MAX_CACHE_STATS_ENTRIES, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
 import { ensureRenderPage, initScript, isAllowedRenderNavUrl, serve, type HostOptions, type RenderHost, type RenderPage } from "./browser.ts";
 
+const ALLOWED_RENDER_REQUEST_SCHEMES = new Set(["http:", "https:", "data:", "blob:", "about:"]);
+
+/** Allowlist network/resource schemes for the hidden Electron render host session. */
+export function isAllowedRenderRequestUrl(url: string): boolean {
+  const parsed = URL.parse(url);
+  return parsed !== null && ALLOWED_RENDER_REQUEST_SCHEMES.has(parsed.protocol);
+}
+
+/**
+ * Build an async IIFE script for `webContents.executeJavaScript` whose envelope uses
+ * null-prototype object literals and prototype-free string coercion so untrusted page
+ * code cannot hijack resolution via `Object.prototype.then` or break error reporting by
+ * clobbering `globalThis.String`.
+ */
+export function buildEvaluatorScript(fn: unknown, arg?: unknown): string {
+  const call = `(${String(fn)})(${arg === undefined ? "" : JSON.stringify(arg)})`;
+  return `(async () => { try { return { __proto__: null, ok: true, value: await (${call}) }; } catch (error) { let msg = "page evaluation failed"; try { const raw = error && typeof error === "object" && "message" in error && error.message != null ? error.message : error; msg = typeof raw === "string" ? raw : "" + raw; } catch {} return { __proto__: null, ok: false, error: msg }; } })()`;
+}
+
 /** Run `fn(arg)` in the page and return its (awaited) result, preserving page-side error messages. */
 function evaluator(win: ElectronWindow): RenderPage {
   const evaluate = async (fn: unknown, arg?: unknown) => {
     if (win.isDestroyed()) throw new Error("render page was closed");
-    const call = `(${String(fn)})(${arg === undefined ? "" : JSON.stringify(arg)})`;
-    // Use an async IIFE rather than Promise.resolve() so untrusted page code cannot hijack global Promise.resolve.
-    const script = `(async () => { try { return { ok: true, value: await (${call}) }; } catch (error) { return { ok: false, error: String((error && error.message) || error) }; } })()`;
+    const script = buildEvaluatorScript(fn, arg);
     const r = (await win.webContents.executeJavaScript(script, true)) as { ok: boolean; value?: unknown; error?: string };
-    if (!r.ok) throw new Error(r.error ?? "page evaluation failed");
+    if (!r || !r.ok) throw new Error(r?.error ?? "page evaluation failed");
     return r.value;
   };
   return { evaluate } as unknown as RenderPage;
@@ -59,11 +76,22 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     log(`download blocked: ${item.getFilename()}`);
   };
   ses.on("will-download", onWillDownload);
-  // Defense in depth beside the render page's CSP: block WebSockets and non-http(s) network schemes.
-  ses.webRequest.onBeforeRequest({ urls: ["ws://*/*", "wss://*/*", "ftp://*/*", "file://*/*"] }, (details, callback) => {
-    recordFailure(`${details.url} (blocked: protocol is not allowed in the render host)`);
-    log(`request blocked: ${details.url}`);
-    callback({ cancel: true });
+  // Defense in depth beside the render page's CSP: allow only explicit http(s)/data/blob/about schemes.
+  ses.webRequest.onBeforeRequest((details, callback) => {
+    const protocol = URL.parse(details.url)?.protocol;
+    // Allow Chromium's synthetic error-page scheme without attributing it to sample failures,
+    // while strictly blocking chrome:, devtools:, chrome-extension:, ws:, file:, ftp:, etc.
+    if (protocol === "chrome-error:") {
+      callback({});
+      return;
+    }
+    if (!isAllowedRenderRequestUrl(details.url)) {
+      recordFailure(`${details.url} (blocked: protocol is not allowed in the render host)`);
+      log(`request blocked: ${details.url}`);
+      callback({ cancel: true });
+      return;
+    }
+    callback({});
   });
   const handler = async (request: Request): Promise<Response> => {
     const url = request.url;
@@ -133,7 +161,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     });
     // Electron's `will-frame-navigate` delivers a single Event<WebContentsWillFrameNavigateEventParams> object (`details.url` + `details.preventDefault()`).
     win.webContents.on("will-frame-navigate", (details) => {
-      if (!isAllowedRenderNavUrl(details.url, origin)) details.preventDefault();
+      if (!details.isMainFrame || !isAllowedRenderNavUrl(details.url, origin)) details.preventDefault();
     });
     win.webContents.on("console-message", (event) => {
       const e = event as unknown as { level?: string; message?: string };

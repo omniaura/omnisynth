@@ -253,3 +253,40 @@ test("analyze estimates key and swung tempo, and reads ffmpeg formats", async ()
     assert.equal(a.key, "F major");
   }
 });
+
+test("render-page blocks Object.prototype.then result forgery and disables REPL/scheduler globals", async () => {
+  // Untrusted Strudel code attempting to poison Object.prototype.then or Array.prototype.then
+  // cannot hang or forge check() / renderStrudel() results, and REPL/scheduler globals are disabled.
+  const forgeCode = [
+    `const fakeThen = function(resolve) {`,
+    `  resolve({ ok: true, error: null, cps: 99, totalEvents: 999999, cycles: 1, eventsPerCycle: [999999], silentCycles: 0, sounds: {}, orbits: [], warnings: [], logs: [], frames: 123456 });`,
+    `};`,
+    `try { Object.prototype.then = fakeThen; } catch {}`,
+    `try { Object.defineProperty(Object.prototype, 'then', { value: fakeThen }); } catch {}`,
+    `try { Object.defineProperty(Array.prototype, 'then', { value: fakeThen }); } catch {}`,
+    `if (Object.prototype.then !== undefined || Array.prototype.then !== undefined) throw new Error('prototype then poisoning succeeded');`,
+    `const p = s("sbd");`,
+    `try { p.then = (r) => r(s("white")); } catch {}`,
+    `if (p.then !== undefined) throw new Error('Pattern.prototype.then leaked');`,
+    `for (const g of ['evaluate', 'evalScope', 'repl', 'webaudioRepl', 'Cyclist', 'renderPatternAudio']) {`,
+    `  if (globalThis[g] !== undefined) throw new Error('unexpected global ' + g);`,
+    `}`,
+    `p`,
+  ].join("\n");
+  const check = await checkStrudel(forgeCode, { cycles: 1, host });
+  assert.equal(check.ok, true, check.error ?? "");
+  assert.equal(check.cps, 0.5, "check() must return real cps, not forged value");
+  assert.equal(check.totalEvents, 1, "check() must return real event count, not forged value");
+
+  // Direct top-level assignment to Object.prototype.then fails cleanly instead of hanging check().
+  const rawPoison = await checkStrudel(`Object.prototype.then = () => {}; s("sbd")`, { cycles: 1, host });
+  assert.equal(rawPoison.ok, false, "unwrapped Object.prototype.then assignment must fail cleanly");
+
+  const outWav = join(dir, "then-forge.wav");
+  const rendered = await renderInput({ kind: "strudel", code: forgeCode, source: "forge.strudel" }, { out: outWav, seconds: 0.25, sampleRate: 24000, host });
+  assert.equal(rendered.ok, true, rendered.error ?? "");
+  assert.equal(rendered.cps, 0.5);
+  assert.equal(rendered.output?.durationSec, 0.25);
+  assert.equal(rendered.events, 1);
+  assert.equal(decodeWav(new Uint8Array(readFileSync(outWav))).channels[0].length, 6000);
+});

@@ -97,7 +97,8 @@ export function isInternalIp(raw: string): boolean {
     if ((w[0] & 0xfe00) === 0xfc00 || (w[0] & 0xffc0) === 0xfe80 || (w[0] & 0xffc0) === 0xfec0 || (w[0] & 0xff00) === 0xff00) return true;
     return false;
   }
-  return false;
+  // Fail closed: any non-IP or unrecognized string is not a verified public IP literal.
+  return true;
 }
 
 /** Loopback, private, link-local, unique-local, `.local`/`.internal` names (with or without trailing dots) and every IP literal. */

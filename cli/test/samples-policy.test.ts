@@ -123,6 +123,10 @@ test("isInternalIp covers IPv4 private/reserved and IPv6 loopback/ULA/link-local
   for (const ip of ["1.1.1.1", "8.8.8.8", "185.199.108.133", "172.32.0.1", "2606:4700:4700::1111", "::ffff:1.1.1.1"]) {
     assert.equal(isInternalIp(ip), false, ip);
   }
+  // Fail closed on non-IP, empty, or non-canonical numeric strings.
+  for (const invalid of ["", " ", "not-an-ip", "localhost", "127.1", "0177.0.0.1", "2130706433", "example.com"]) {
+    assert.equal(isInternalIp(invalid), true, `non-IP ${JSON.stringify(invalid)} must fail closed`);
+  }
 });
 
 test("cachedFetch blocks DNS resolution to internal IPs, blocks redirects, caps response size, and prevents cache dir escape", async () => {
@@ -170,10 +174,35 @@ test("cachedFetch blocks DNS resolution to internal IPs, blocks redirects, caps 
     }
     assert.equal(hits, 0, "server must not be contacted when DNS resolves to an internal IP");
 
-    // 2. Direct internal IP literal is blocked when allowInternal is false.
+    // 2. Direct internal IP literal and internal hostnames are blocked before DNS when allowInternal is false.
     await assert.rejects(
       cachedFetch(`http://127.0.0.1:${port}/ok`, false, freshStats()),
       (err: Error) => err instanceof PolicyError && /blocked internal IP/.test(err.message),
+    );
+    let lookupCalled = false;
+    for (const internalHostUrl of [
+      `http://localhost.:${port}/ok`,
+      `http://printer.local:${port}/ok`,
+      `http://metadata.google.internal:${port}/ok`,
+      `http://intranet:${port}/ok`,
+    ]) {
+      await assert.rejects(
+        cachedFetch(internalHostUrl, false, freshStats(), {
+          lookup: async () => {
+            lookupCalled = true;
+            return [{ address: "1.1.1.1", family: 4 }];
+          },
+        }),
+        (err: Error) => err instanceof PolicyError && /blocked internal host/.test(err.message),
+      );
+    }
+    assert.equal(lookupCalled, false, "internal hostnames must be rejected before DNS lookup");
+    // Malformed / non-IP DNS resolver output fails closed.
+    await assert.rejects(
+      cachedFetch(`http://malformed-dns.example:${port}/ok`, false, freshStats(), {
+        lookup: async () => [{ address: "not-a-valid-ip", family: 4 }],
+      }),
+      (err: Error) => err instanceof PolicyError && /blocked resolved internal IP/.test(err.message),
     );
     assert.equal(hits, 0);
 

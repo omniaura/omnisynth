@@ -613,7 +613,35 @@ export function initScript(seed: number): string {
       });
     }
   }
-  if (typeof HTMLElement !== "undefined") {
+    if (typeof Node !== "undefined") {
+      const tcDesc = _getOwnProp(Node.prototype, "textContent");
+      if (tcDesc && tcDesc.get && tcDesc.set && tcDesc.configurable !== false) {
+        const origGet = tcDesc.get;
+        const origSet = tcDesc.set;
+        _defineProperty(Node.prototype, "textContent", {
+          configurable: false,
+          enumerable: tcDesc.enumerable !== undefined ? tcDesc.enumerable : true,
+          get() { return _reflectApply(origGet, this, []); },
+          set(v) {
+            const valStr = v == null ? "" : _String(v);
+            if (isStyleNode(this)) {
+              assertSafeCliStyleCss(valStr);
+              _reflectApply(origSet, this, [valStr]);
+              return;
+            }
+            const parent = getParentElementSafe(this);
+            if (isStyleNode(parent)) {
+              const nextCss = computeCliStyleText(parent, "replaceWith", this, [valStr]);
+              assertSafeCliStyleCss(nextCss);
+              _reflectApply(origSet, this, [valStr]);
+              return;
+            }
+            _reflectApply(origSet, this, [v]);
+          },
+        });
+      }
+    }
+    if (typeof HTMLElement !== "undefined") {
     for (const prop of ["innerText", "outerText"]) {
       const tDesc = _getOwnProp(HTMLElement.prototype, prop);
       if (tDesc && tDesc.get && tDesc.set && tDesc.configurable !== false) {

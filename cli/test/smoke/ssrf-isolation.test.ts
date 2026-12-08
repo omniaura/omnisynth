@@ -282,6 +282,17 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
   const pad6mPng = Buffer.alloc(6 * 1024 * 1024);
   valid1x1Png.copy(pad6mPng, 0);
   let pad6mFetches = 0;
+  const stalledResponses: Array<{ destroy: () => void }> = [];
+  const stalledSrv = createServer((_req, res) => {
+    res.setHeader("Content-Type", "image/png");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Cache-Control", "no-store");
+    res.flushHeaders();
+    stalledResponses.push(res);
+  });
+  await new Promise<void>((ok) => stalledSrv.listen(0, "127.0.0.1", ok));
+  const stalledPort = (stalledSrv.address() as { port: number }).port;
+  const stalledOrigin = `http://127.0.0.1:${stalledPort}`;
   const assetSrv = createServer((req, res) => {
     const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
     if (pathname === "/img-test/pad-6m.png") {
@@ -840,7 +851,7 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     });
     const hydraFrame = page.frames().find((f) => f !== page.mainFrame());
     assert.ok(hydraFrame, "hydra iframe present");
-    const bitmapCheck = await hydraFrame!.evaluate(async () => {
+    const bitmapCheck = await hydraFrame!.evaluate(async (stalledBase: string) => {
       const src = new Image();
       src.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='5000' height='16'/%3E";
       await src.decode();
@@ -1080,6 +1091,69 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         aggR1.status === "rejected" &&
         aggR2.status === "rejected" &&
         /exceeds maximum input size|aggregate/i.test(String(aggR1.reason));
+      // Concurrent distinct backing-Blob decodes must share the live 50 MiB byte cap and 8-slot concurrency cap
+      // and release accounting cleanly after settlement.
+      const bigBlobBytes = new Uint8Array(12 * 1024 * 1024);
+      bigBlobBytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52], 0);
+      new DataView(bigBlobBytes.buffer).setUint32(16, 4, false);
+      new DataView(bigBlobBytes.buffer).setUint32(20, 4, false);
+      const blobUrlsToRevoke: string[] = [];
+      const blobDecodePromises: Promise<void>[] = [];
+      for (let i = 0; i < 6; i++) {
+        const b = new Blob([bigBlobBytes], { type: "image/png" });
+        const u = URL.createObjectURL(b);
+        blobUrlsToRevoke.push(u);
+        const im = new Image();
+        im.src = u;
+        blobDecodePromises.push(im.decode());
+      }
+      const blobSettled = await Promise.allSettled(blobDecodePromises);
+      for (const u of blobUrlsToRevoke) URL.revokeObjectURL(u);
+      const concurrentBlobBudgetRejected = blobSettled.some(
+        (r) => r.status === "rejected" && /exceeds maximum input size|concurrent|aggregate/i.test(String(r.reason)),
+      );
+      // Verify live blob budget was released cleanly after settlement (a fresh valid small blob decodes cleanly).
+      const afterBlobUrl = URL.createObjectURL(blob);
+      const afterBlobImg = new Image();
+      afterBlobImg.src = afterBlobUrl;
+      let afterBlobRecoveryOk = false;
+      try {
+        await afterBlobImg.decode();
+        afterBlobRecoveryOk = afterBlobImg.naturalWidth === 4 && afterBlobImg.naturalHeight === 4;
+      } catch {
+        afterBlobRecoveryOk = false;
+      }
+      URL.revokeObjectURL(afterBlobUrl);
+      // Holding 8 stalled network image inspections open must reject a 9th concurrent inspection immediately,
+      // then abort after the inspection deadline and release all slots so subsequent decode() succeeds.
+      const stalledImgs: HTMLImageElement[] = [];
+      const stalledPromises: Promise<void>[] = [];
+      for (let i = 0; i < 8; i++) {
+        const stImg = new Image();
+        stImg.src = `${stalledBase}/img-test/stalled.png?s=${i}`;
+        stalledImgs.push(stImg);
+        stalledPromises.push(stImg.decode());
+      }
+      let ninthDuringStallBlocked = false;
+      const ninthImg = new Image();
+      ninthImg.src = new URL("/img-test/small-pending.png?during-stall=1", location.href).href;
+      try {
+        await ninthImg.decode();
+      } catch (err) {
+        ninthDuringStallBlocked = /maximum concurrent inspections/i.test(String(err));
+      }
+      const stalledSettled = await Promise.allSettled(stalledPromises);
+      for (const stImg of stalledImgs) stImg.src = "";
+      const allStalledAborted = stalledSettled.every((r) => r.status === "rejected");
+      let afterStallRecoveryOk = false;
+      const afterStallImg = new Image();
+      afterStallImg.src = new URL("/img-test/small-pending.png?after-stall=1", location.href).href;
+      try {
+        await afterStallImg.decode();
+        afterStallRecoveryOk = afterStallImg.naturalWidth === 1 && afterStallImg.naturalHeight === 1;
+      } catch {
+        afterStallRecoveryOk = false;
+      }
       // SVG Blob must be rejected in createImageBitmap even with explicit small crop or resize options.
       const svgBlob = new Blob(["<svg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/>"], { type: "image/svg+xml" });
       let svgBlobCropBlocked = false;
@@ -1260,6 +1334,11 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         malformedSrcsetOk,
         srcsetAggBlocked,
         srcsetAggCoalesced,
+        concurrentBlobBudgetRejected,
+        afterBlobRecoveryOk,
+        ninthDuringStallBlocked,
+        allStalledAborted,
+        afterStallRecoveryOk,
         svgBlobCropBlocked,
         svgBlobResizeBlocked,
         hugeSvgCropBlocked,
@@ -1277,7 +1356,7 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         f16CumBlocked,
         f16CopiesCount,
       };
-    });
+    }, stalledOrigin);
     assert.ok(bitmapCheck.r1.w <= 4096 && bitmapCheck.r1.h <= 4096, `createImageBitmap resize uncapped: ${JSON.stringify(bitmapCheck.r1)}`);
     assert.ok(bitmapCheck.r2.w <= 4096 && bitmapCheck.r2.h <= 4096, `createImageBitmap crop uncapped: ${JSON.stringify(bitmapCheck.r2)}`);
     assert.ok(bitmapCheck.r3.w <= 4096 && bitmapCheck.r3.h <= 4096, `createImageBitmap aspect uncapped: ${JSON.stringify(bitmapCheck.r3)}`);
@@ -1306,6 +1385,11 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.equal(bitmapCheck.srcsetAggCoalesced, true, "concurrent decode() calls on the same pending image must coalesce");
     assert.equal(bitmapCheck.srcsetAggBlocked, true, "12x6MiB srcset candidates must reject at the 50 MiB aggregate inspection budget");
     assert.ok(pad6mFetches <= 11, `sequential aggregate cap + coalescing must avoid fetching all 12 candidates twice (got ${pad6mFetches})`);
+    assert.equal(bitmapCheck.concurrentBlobBudgetRejected, true, "concurrent distinct 12 MiB backing-Blob decodes must enforce shared 50 MiB live budget");
+    assert.equal(bitmapCheck.afterBlobRecoveryOk, true, "backing-Blob decode budget must release cleanly after settlement");
+    assert.equal(bitmapCheck.ninthDuringStallBlocked, true, "9th concurrent decode() while 8 fetches are stalled must reject immediately");
+    assert.equal(bitmapCheck.allStalledAborted, true, "all 8 stalled image inspection fetches must abort on timeout");
+    assert.equal(bitmapCheck.afterStallRecoveryOk, true, "inspection slots must recover after stalled fetches time out");
     assert.equal(bitmapCheck.svgBlobCropBlocked, true, "SVG Blob crop createImageBitmap must be rejected");
     assert.equal(bitmapCheck.svgBlobResizeBlocked, true, "SVG Blob resize createImageBitmap must be rejected");
     assert.equal(bitmapCheck.hugeSvgCropBlocked, true, "16384x16384 SVG crop createImageBitmap must be rejected before rasterization");
@@ -1326,7 +1410,9 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.deepEqual(pageErrors, []);
     assert.equal(result.ok, true, result.error ?? "");
   } finally {
+    for (const r of stalledResponses) r.destroy();
     await browser.close();
+    stalledSrv.close();
     assetSrv.close();
     rmSync(dir, { recursive: true, force: true });
   }

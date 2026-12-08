@@ -22,6 +22,7 @@ export const MAX_WEBGL_BUFFER_BYTES = 32 * 1024 * 1024;
 export const MAX_LIVE_GRAPHICS_BYTES = 768 * 1024 * 1024;
 export const MAX_LIVE_WEBGL_BYTES = 768 * 1024 * 1024;
 export const MAX_IMAGE_BLOB_BYTES = 50 * 1024 * 1024;
+export const MAX_IMAGE_INSPECT_TIMEOUT_MS = 5_000;
 
 // Capture primordials at module load before any untrusted script executes.
 const _Number = Number;
@@ -52,6 +53,7 @@ const _StringStartsWith = String.prototype.startsWith;
 const _StringCharCodeAt = String.prototype.charCodeAt;
 const _StringTrim = String.prototype.trim;
 const _RegExpExec = RegExp.prototype.exec;
+const _Promise = Promise;
 const _PromiseThen = Promise.prototype.then;
 const _PromiseReject = Promise.reject.bind(Promise);
 const _URL = typeof URL === "function" ? URL : undefined;
@@ -60,6 +62,15 @@ const _NodeBaseUriGet =
   typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "baseURI")?.get : undefined;
 const _atob = typeof atob === "function" ? atob.bind(globalThis) : undefined;
 const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : undefined;
+const _AbortController = typeof AbortController === "function" ? AbortController : undefined;
+const _abortControllerAbort = _AbortController
+  ? _ObjectGetOwnPropertyDescriptor(_AbortController.prototype, "abort")?.value
+  : undefined;
+const _abortControllerSignalGet = _AbortController
+  ? _ObjectGetOwnPropertyDescriptor(_AbortController.prototype, "signal")?.get
+  : undefined;
+const _setTimeout = typeof setTimeout === "function" ? setTimeout.bind(globalThis) : undefined;
+const _clearTimeout = typeof clearTimeout === "function" ? clearTimeout.bind(globalThis) : undefined;
 const _ResponseOkGet =
   typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "ok")?.get : undefined;
 const _ResponseBodyGet =
@@ -956,6 +967,7 @@ export interface InstallGraphicsGuardOptions {
   maxDim?: number;
   maxLiveGraphicsBytes?: number;
   maxLiveWebglBytes?: number;
+  imageInspectTimeoutMs?: number;
 }
 
 export interface GraphicsGuardBudgets {
@@ -969,6 +981,7 @@ export interface GraphicsGuardBudgets {
  */
 export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOptions = {}): GraphicsGuardBudgets {
   const maxDim = opts.maxDim ?? MAX_SURFACE_DIM;
+  const imageInspectTimeoutMs = opts.imageInspectTimeoutMs ?? MAX_IMAGE_INSPECT_TIMEOUT_MS;
   const graphicsBudget = createByteBudget({ maxBytes: opts.maxLiveGraphicsBytes ?? MAX_LIVE_GRAPHICS_BYTES });
   const webglBudget = createByteBudget({ maxBytes: opts.maxLiveWebglBytes ?? MAX_LIVE_WEBGL_BYTES });
 
@@ -2022,174 +2035,6 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const targetUrl = currentSrc || src;
         return { src, currentSrc, srcset, complete, targetUrl };
       };
-      const MAX_CONCURRENT_IMAGE_INSPECTIONS = 8;
-      let activeImageInspections = 0;
-      let liveImageInspectBytes = 0;
-      const inFlightImgDecodes = new _WeakMap<
-        object,
-        { src: string; currentSrc: string; srcset: string; promise: Promise<void> }
-      >();
-      const readBoundedFetchBytes = (url: string, maxBytes: number, isBlobUrl: boolean): Promise<Uint8Array> => {
-        if (!_fetch || !_ResponseOkGet) {
-          return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
-        }
-        if (!_isFinite(maxBytes) || maxBytes < 4 || liveImageInspectBytes + 4 > MAX_IMAGE_BLOB_BYTES) {
-          return _PromiseReject(
-            new _RangeError(`HTMLImageElement.decode exceeds aggregate inspection byte budget (${MAX_IMAGE_BLOB_BYTES} bytes).`),
-          );
-        }
-        if (activeImageInspections >= MAX_CONCURRENT_IMAGE_INSPECTIONS) {
-          return _PromiseReject(
-            new _RangeError(
-              `HTMLImageElement.decode exceeds maximum concurrent inspections (${MAX_CONCURRENT_IMAGE_INSPECTIONS}).`,
-            ),
-          );
-        }
-        activeImageInspections++;
-        let chargedBytes = 0;
-        let released = false;
-        const release = (): void => {
-          if (released) return;
-          released = true;
-          activeImageInspections = _MathMax(0, activeImageInspections - 1);
-          liveImageInspectBytes = _MathMax(0, liveImageInspectBytes - chargedBytes);
-          chargedBytes = 0;
-        };
-        const init = _ObjectCreate(null) as RequestInit;
-        init.credentials = "same-origin";
-        if (!isBlobUrl) init.mode = "cors";
-        let resP: Promise<Response>;
-        try {
-          resP = _fetch(url, init);
-        } catch {
-          release();
-          return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
-        }
-        const readP = _ReflectApply(_PromiseThen, resP, [
-          (res: Response) => {
-            if (!_ReflectApply(_ResponseOkGet, res, [])) {
-              throw new _RangeError("HTMLImageElement.decode could not inspect image source.");
-            }
-            const cancelBody = (body: unknown): void => {
-              if (!body || typeof body !== "object" || !_ReadableStreamGetReader || !_ReaderCancel) return;
-              try {
-                const rdr = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
-                const cp = _ReflectApply(_ReaderCancel, rdr, []) as Promise<void>;
-                if (cp && typeof cp === "object") _ReflectApply(_PromiseThen, cp, [undefined, () => {}]);
-              } catch {
-                /* ignore */
-              }
-            };
-            if (_ResponseHeadersGet && _HeadersGet) {
-              const hdrs = _ReflectApply(_ResponseHeadersGet, res, []) as Headers | null;
-              if (hdrs) {
-                const clRaw = _ReflectApply(_HeadersGet, hdrs, ["content-length"]) as string | null;
-                if (clRaw !== null) {
-                  const clTrimmed = _ReflectApply(_StringTrim, clRaw, []) as string;
-                  if (clTrimmed.length > 0) {
-                    const cl = _Number(clTrimmed);
-                    if (_isFinite(cl) && (cl > maxBytes || liveImageInspectBytes + cl > MAX_IMAGE_BLOB_BYTES)) {
-                      if (_ResponseBodyGet) cancelBody(_ReflectApply(_ResponseBodyGet, res, []));
-                      throw new _RangeError(
-                        `HTMLImageElement.decode source exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
-                      );
-                    }
-                  }
-                }
-              }
-            }
-            const body = _ResponseBodyGet ? _ReflectApply(_ResponseBodyGet, res, []) : null;
-            if (body && typeof body === "object" && _ReadableStreamGetReader && _ReaderRead) {
-              const reader = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
-              const chunks: Uint8Array[] = [];
-              const chunkLens: number[] = [];
-              let total = 0;
-              const pump = (): Promise<Uint8Array> => {
-                const stepP = _ReflectApply(_ReaderRead, reader, []) as Promise<ReadableStreamReadResult<Uint8Array>>;
-                return _ReflectApply(_PromiseThen, stepP, [
-                  (step: ReadableStreamReadResult<Uint8Array>) => {
-                    if (step.done) {
-                      const out = new _Uint8Array(total);
-                      let off = 0;
-                      for (let i = 0; i < chunks.length; i++) {
-                        _ReflectApply(_u8Set, out, [chunks[i], off]);
-                        off += chunkLens[i];
-                      }
-                      return out;
-                    }
-                    const chunk = step.value as ArrayBufferView | undefined;
-                    if (chunk && _ArrayBufferIsView(chunk)) {
-                      const len = _typedArrayByteLengthGet
-                        ? (_ReflectApply(_typedArrayByteLengthGet, chunk, []) as number)
-                        : chunk.byteLength;
-                      if (len > 0) {
-                        const u8 =
-                          chunk instanceof _Uint8Array
-                            ? chunk
-                            : new _Uint8Array(
-                                _typedArrayBufferGet ? (_ReflectApply(_typedArrayBufferGet, chunk, []) as ArrayBuffer) : chunk.buffer,
-                                _typedArrayByteOffsetGet ? (_ReflectApply(_typedArrayByteOffsetGet, chunk, []) as number) : chunk.byteOffset,
-                                len,
-                              );
-                        if (total + len > maxBytes || liveImageInspectBytes + len > MAX_IMAGE_BLOB_BYTES) {
-                          if (_ReaderCancel) {
-                            try {
-                              const cp = _ReflectApply(_ReaderCancel, reader, []) as Promise<void>;
-                              if (cp && typeof cp === "object") _ReflectApply(_PromiseThen, cp, [undefined, () => {}]);
-                            } catch {
-                              /* ignore */
-                            }
-                          }
-                          throw new _RangeError(
-                            `HTMLImageElement.decode source exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
-                          );
-                        }
-                        total += len;
-                        chargedBytes += len;
-                        liveImageInspectBytes += len;
-                        chunks[chunks.length] = u8;
-                        chunkLens[chunkLens.length] = len;
-                      }
-                    }
-                    return pump();
-                  },
-                ]) as Promise<Uint8Array>;
-              };
-              return pump();
-            }
-            if (_ResponseArrayBuffer) {
-              const abP = _ReflectApply(_ResponseArrayBuffer, res, []) as Promise<ArrayBuffer>;
-              return _ReflectApply(_PromiseThen, abP, [
-                (ab: ArrayBuffer) => {
-                  const abLen = _abByteLengthGet ? (_ReflectApply(_abByteLengthGet, ab, []) as number) : ab.byteLength;
-                    if (abLen > maxBytes || liveImageInspectBytes + abLen > MAX_IMAGE_BLOB_BYTES) {
-                      throw new _RangeError(
-                        `HTMLImageElement.decode source exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
-                      );
-                    }
-                    chargedBytes += abLen;
-                    liveImageInspectBytes += abLen;
-                    return new _Uint8Array(ab);
-                },
-              ]) as Promise<Uint8Array>;
-            }
-            throw new _RangeError("HTMLImageElement.decode could not inspect image source.");
-          },
-          () => {
-            throw new _RangeError("HTMLImageElement.decode could not inspect image source.");
-          },
-        ]) as Promise<Uint8Array>;
-        return _ReflectApply(_PromiseThen, readP, [
-          (bytes: Uint8Array) => {
-            release();
-            return bytes;
-          },
-          (err: unknown) => {
-            release();
-            throw err;
-          },
-        ]) as Promise<Uint8Array>;
-      };
       const validateDecodedRasterBytes = (bytes: Uint8Array): void => {
         const inspected = inspectEncodedImageDimensions(bytes, MAX_IMAGE_BLOB_BYTES);
         if (inspected.ok) {
@@ -2209,6 +2054,302 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         // Rely strictly on content inspection (never spoofable MIME types).
         if (inspected.isSvg) return;
         throw new _RangeError(`HTMLImageElement.decode rejected: ${inspected.reason}.`);
+      };
+      const MAX_CONCURRENT_IMAGE_INSPECTIONS = 8;
+      let activeImageInspections = 0;
+      let liveImageInspectBytes = 0;
+      const inFlightImgDecodes = new _WeakMap<
+        object,
+        { src: string; currentSrc: string; srcset: string; promise: Promise<void> }
+      >();
+      const inspectBoundedBackingBlob = (backing: Blob, maxBytes: number): Promise<number> => {
+        if (!_blobSizeGet || !_blobArrayBuffer) {
+          return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
+        }
+        const sz = _Number(_ReflectApply(_blobSizeGet, backing, []));
+        if (!_isFinite(sz) || sz < 4 || sz > maxBytes || liveImageInspectBytes + sz > MAX_IMAGE_BLOB_BYTES) {
+          return _PromiseReject(
+            new _RangeError(
+              `HTMLImageElement.decode Blob exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
+            ),
+          );
+        }
+        if (activeImageInspections >= MAX_CONCURRENT_IMAGE_INSPECTIONS) {
+          return _PromiseReject(
+            new _RangeError(
+              `HTMLImageElement.decode exceeds maximum concurrent inspections (${MAX_CONCURRENT_IMAGE_INSPECTIONS}).`,
+            ),
+          );
+        }
+        activeImageInspections++;
+        liveImageInspectBytes += sz;
+        let released = false;
+        const release = (): void => {
+          if (released) return;
+          released = true;
+          activeImageInspections = _MathMax(0, activeImageInspections - 1);
+          liveImageInspectBytes = _MathMax(0, liveImageInspectBytes - sz);
+        };
+        let abP: Promise<ArrayBuffer>;
+        try {
+          abP = _ReflectApply(_blobArrayBuffer, backing, []) as Promise<ArrayBuffer>;
+        } catch (err) {
+          release();
+          return _PromiseReject(err);
+        }
+        return _ReflectApply(_PromiseThen, abP, [
+          (ab: ArrayBuffer) => {
+            try {
+              const abLen = _abByteLengthGet ? (_ReflectApply(_abByteLengthGet, ab, []) as number) : ab.byteLength;
+              if (abLen > maxBytes) {
+                throw new _RangeError(
+                  `HTMLImageElement.decode Blob exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
+                );
+              }
+              const bytes = new _Uint8Array(ab);
+              validateDecodedRasterBytes(bytes);
+              return abLen;
+            } finally {
+              release();
+            }
+          },
+          (err: unknown) => {
+            release();
+            throw err;
+          },
+        ]) as Promise<number>;
+      };
+      const inspectBoundedFetchBytes = (url: string, maxBytes: number, isBlobUrl: boolean): Promise<number> => {
+        if (!_fetch || !_ResponseOkGet) {
+          return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
+        }
+        if (!_isFinite(maxBytes) || maxBytes < 4 || liveImageInspectBytes + 4 > MAX_IMAGE_BLOB_BYTES) {
+          return _PromiseReject(
+            new _RangeError(`HTMLImageElement.decode exceeds aggregate inspection byte budget (${MAX_IMAGE_BLOB_BYTES} bytes).`),
+          );
+        }
+        if (activeImageInspections >= MAX_CONCURRENT_IMAGE_INSPECTIONS) {
+          return _PromiseReject(
+            new _RangeError(
+              `HTMLImageElement.decode exceeds maximum concurrent inspections (${MAX_CONCURRENT_IMAGE_INSPECTIONS}).`,
+            ),
+          );
+        }
+        activeImageInspections++;
+        let chargedBytes = 0;
+        let released = false;
+        let timedOut = false;
+        let timerId: ReturnType<typeof setTimeout> | undefined;
+        let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+        let rejectOnTimeout: ((err: Error) => void) | null = null;
+        const release = (): void => {
+          if (released) return;
+          released = true;
+          if (timerId !== undefined && _clearTimeout) {
+            try {
+              _clearTimeout(timerId);
+            } catch {
+              /* ignore */
+            }
+            timerId = undefined;
+          }
+          activeImageInspections = _MathMax(0, activeImageInspections - 1);
+          liveImageInspectBytes = _MathMax(0, liveImageInspectBytes - chargedBytes);
+          chargedBytes = 0;
+        };
+        const init = _ObjectCreate(null) as RequestInit;
+        init.credentials = "same-origin";
+        if (!isBlobUrl) init.mode = "cors";
+        const controller = _AbortController ? new _AbortController() : null;
+        if (controller && _abortControllerSignalGet) {
+          try {
+            init.signal = _ReflectApply(_abortControllerSignalGet, controller, []) as AbortSignal;
+          } catch {
+            /* ignore */
+          }
+        }
+        return new _Promise<number>((resolve, reject) => {
+          rejectOnTimeout = reject;
+          if (_setTimeout && imageInspectTimeoutMs > 0) {
+            timerId = _setTimeout(() => {
+              timedOut = true;
+              if (controller && _abortControllerAbort) {
+                try {
+                  _ReflectApply(_abortControllerAbort, controller, []);
+                } catch {
+                  /* ignore */
+                }
+              }
+              if (activeReader && _ReaderCancel) {
+                try {
+                  const cp = _ReflectApply(_ReaderCancel, activeReader, []) as Promise<void>;
+                  if (cp && typeof cp === "object") _ReflectApply(_PromiseThen, cp, [undefined, () => {}]);
+                } catch {
+                  /* ignore */
+                }
+              }
+              release();
+              if (rejectOnTimeout) {
+                rejectOnTimeout(new _RangeError("HTMLImageElement.decode inspection timed out."));
+              }
+            }, imageInspectTimeoutMs);
+          }
+          let resP: Promise<Response>;
+          try {
+            resP = _fetch(url, init);
+          } catch {
+            release();
+            reject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
+            return;
+          }
+          const readP = _ReflectApply(_PromiseThen, resP, [
+            (res: Response) => {
+              if (timedOut) {
+                throw new _RangeError("HTMLImageElement.decode inspection timed out.");
+              }
+              if (!_ReflectApply(_ResponseOkGet, res, [])) {
+                throw new _RangeError("HTMLImageElement.decode could not inspect image source.");
+              }
+              const cancelBody = (body: unknown): void => {
+                if (!body || typeof body !== "object" || !_ReadableStreamGetReader || !_ReaderCancel) return;
+                try {
+                  const rdr = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
+                  const cp = _ReflectApply(_ReaderCancel, rdr, []) as Promise<void>;
+                  if (cp && typeof cp === "object") _ReflectApply(_PromiseThen, cp, [undefined, () => {}]);
+                } catch {
+                  /* ignore */
+                }
+              };
+              if (_ResponseHeadersGet && _HeadersGet) {
+                const hdrs = _ReflectApply(_ResponseHeadersGet, res, []) as Headers | null;
+                if (hdrs) {
+                  const clRaw = _ReflectApply(_HeadersGet, hdrs, ["content-length"]) as string | null;
+                  if (clRaw !== null) {
+                    const clTrimmed = _ReflectApply(_StringTrim, clRaw, []) as string;
+                    if (clTrimmed.length > 0) {
+                      const cl = _Number(clTrimmed);
+                      if (_isFinite(cl) && (cl > maxBytes || liveImageInspectBytes + cl > MAX_IMAGE_BLOB_BYTES)) {
+                        if (_ResponseBodyGet) cancelBody(_ReflectApply(_ResponseBodyGet, res, []));
+                        throw new _RangeError(
+                          `HTMLImageElement.decode source exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
+                        );
+                      }
+                    }
+                  }
+                }
+              }
+              const body = _ResponseBodyGet ? _ReflectApply(_ResponseBodyGet, res, []) : null;
+              if (body && typeof body === "object" && _ReadableStreamGetReader && _ReaderRead) {
+                const reader = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
+                activeReader = reader;
+                const chunks: Uint8Array[] = [];
+                const chunkLens: number[] = [];
+                let total = 0;
+                const pump = (): Promise<Uint8Array> => {
+                  const stepP = _ReflectApply(_ReaderRead, reader, []) as Promise<ReadableStreamReadResult<Uint8Array>>;
+                  return _ReflectApply(_PromiseThen, stepP, [
+                    (step: ReadableStreamReadResult<Uint8Array>) => {
+                      if (timedOut) {
+                        throw new _RangeError("HTMLImageElement.decode inspection timed out.");
+                      }
+                      if (step.done) {
+                        const out = new _Uint8Array(total);
+                        let off = 0;
+                        for (let i = 0; i < chunks.length; i++) {
+                          _ReflectApply(_u8Set, out, [chunks[i], off]);
+                          off += chunkLens[i];
+                        }
+                        return out;
+                      }
+                      const chunk = step.value as ArrayBufferView | undefined;
+                      if (chunk && _ArrayBufferIsView(chunk)) {
+                        const len = _typedArrayByteLengthGet
+                          ? (_ReflectApply(_typedArrayByteLengthGet, chunk, []) as number)
+                          : chunk.byteLength;
+                        if (len > 0) {
+                          const u8 =
+                            chunk instanceof _Uint8Array
+                              ? chunk
+                              : new _Uint8Array(
+                                  _typedArrayBufferGet ? (_ReflectApply(_typedArrayBufferGet, chunk, []) as ArrayBuffer) : chunk.buffer,
+                                  _typedArrayByteOffsetGet ? (_ReflectApply(_typedArrayByteOffsetGet, chunk, []) as number) : chunk.byteOffset,
+                                  len,
+                                );
+                          if (total + len > maxBytes || liveImageInspectBytes + len > MAX_IMAGE_BLOB_BYTES) {
+                            if (_ReaderCancel) {
+                              try {
+                                const cp = _ReflectApply(_ReaderCancel, reader, []) as Promise<void>;
+                                if (cp && typeof cp === "object") _ReflectApply(_PromiseThen, cp, [undefined, () => {}]);
+                              } catch {
+                                /* ignore */
+                              }
+                            }
+                            throw new _RangeError(
+                              `HTMLImageElement.decode source exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
+                            );
+                          }
+                          total += len;
+                          chargedBytes += len;
+                          liveImageInspectBytes += len;
+                          chunks[chunks.length] = u8;
+                          chunkLens[chunkLens.length] = len;
+                        }
+                      }
+                      return pump();
+                    },
+                  ]) as Promise<Uint8Array>;
+                };
+                return pump();
+              }
+              if (_ResponseArrayBuffer) {
+                const abP = _ReflectApply(_ResponseArrayBuffer, res, []) as Promise<ArrayBuffer>;
+                return _ReflectApply(_PromiseThen, abP, [
+                  (ab: ArrayBuffer) => {
+                    if (timedOut) {
+                      throw new _RangeError("HTMLImageElement.decode inspection timed out.");
+                    }
+                    const abLen = _abByteLengthGet ? (_ReflectApply(_abByteLengthGet, ab, []) as number) : ab.byteLength;
+                    if (abLen > maxBytes || liveImageInspectBytes + abLen > MAX_IMAGE_BLOB_BYTES) {
+                      throw new _RangeError(
+                        `HTMLImageElement.decode source exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
+                      );
+                    }
+                    chargedBytes += abLen;
+                    liveImageInspectBytes += abLen;
+                    return new _Uint8Array(ab);
+                  },
+                ]) as Promise<Uint8Array>;
+              }
+              throw new _RangeError("HTMLImageElement.decode could not inspect image source.");
+            },
+            () => {
+              throw new _RangeError(
+                timedOut
+                  ? "HTMLImageElement.decode inspection timed out."
+                  : "HTMLImageElement.decode could not inspect image source.",
+              );
+            },
+          ]) as Promise<Uint8Array>;
+          _ReflectApply(_PromiseThen, readP, [
+            (bytes: Uint8Array) => {
+              try {
+                if (timedOut) {
+                  throw new _RangeError("HTMLImageElement.decode inspection timed out.");
+                }
+                validateDecodedRasterBytes(bytes);
+                resolve(bytes.length);
+              } catch (err) {
+                reject(err);
+              } finally {
+                release();
+              }
+            },
+            (err: unknown) => {
+              release();
+              reject(err);
+            },
+          ]);
+        });
       };
       const parseSrcsetCandidates = (srcset: string, baseUrl: string): string[] | null => {
         const urls: string[] = [];
@@ -2396,30 +2537,19 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                   (_ReflectApply(_MapGet, blobUrlMap, [url]) as WeakRef<Blob> | undefined);
                 if (ref) backing = _ReflectApply(_WeakRefDeref, ref, []) as Blob | undefined;
               }
-              const bytesP =
+              const lenP =
                 backing && _blobSizeGet && _blobArrayBuffer
-                  ? (() => {
-                      const sz = _Number(_ReflectApply(_blobSizeGet, backing, []));
-                      if (!_isFinite(sz) || sz < 4 || sz > remainingDecodeBytes || liveImageInspectBytes + sz > MAX_IMAGE_BLOB_BYTES) {
-                        return _PromiseReject(
-                          new _RangeError(`HTMLImageElement.decode Blob exceeds maximum input size (${MAX_IMAGE_BLOB_BYTES} bytes).`),
-                        );
-                      }
-                      const abP = _ReflectApply(_blobArrayBuffer, backing, []) as Promise<ArrayBuffer>;
-                      return _ReflectApply(_PromiseThen, abP, [(ab: ArrayBuffer) => new _Uint8Array(ab)]) as Promise<Uint8Array>;
-                    })()
-                  : readBoundedFetchBytes(url, remainingDecodeBytes, true);
-              return _ReflectApply(_PromiseThen, bytesP, [
-                (bytes: Uint8Array) => {
-                  remainingDecodeBytes -= bytes.length;
-                  validateDecodedRasterBytes(bytes);
+                  ? inspectBoundedBackingBlob(backing, remainingDecodeBytes)
+                  : inspectBoundedFetchBytes(url, remainingDecodeBytes, true);
+              return _ReflectApply(_PromiseThen, lenP, [
+                (byteLen: number) => {
+                  remainingDecodeBytes -= byteLen;
                 },
               ]) as Promise<void>;
             }
-            return _ReflectApply(_PromiseThen, readBoundedFetchBytes(url, remainingDecodeBytes, false), [
-              (bytes: Uint8Array) => {
-                remainingDecodeBytes -= bytes.length;
-                validateDecodedRasterBytes(bytes);
+            return _ReflectApply(_PromiseThen, inspectBoundedFetchBytes(url, remainingDecodeBytes, false), [
+              (byteLen: number) => {
+                remainingDecodeBytes -= byteLen;
               },
             ]) as Promise<void>;
           };

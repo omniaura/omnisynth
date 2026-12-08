@@ -18,6 +18,7 @@ import {
   installWorkletAddModuleGuard,
   WORKLET_LOCKDOWN_PRELUDE,
 } from "./worklet-guard.ts";
+import { assertSafeCssDataImages } from "./graphics-budget.ts";
 
 export { WORKLET_LOCKDOWN_PRELUDE };
 
@@ -26,13 +27,18 @@ const _String = String;
 const _Error = Error;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ReflectApply = Reflect.apply;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringLastIndexOf = String.prototype.lastIndexOf;
 const _StringSlice = String.prototype.slice;
 const _StringStartsWith = String.prototype.startsWith;
+const _RegExpTest = RegExp.prototype.test;
 const _SetHas = Set.prototype.has;
 const _URL = typeof URL === "function" ? URL : undefined;
+
+const HTML_INJECTION_METHOD_RE =
+  /^(?:parse|set|append|prepend|before|after|replaceWith|insertAdjacent|stream).*HTML(?:Unsafe)?$/;
 
 export const BLOCKED_SANDBOX_TAGS: ReadonlySet<string> = new Set([
   "iframe",
@@ -79,7 +85,15 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "MediaSource",
   "ManagedMediaSource",
   "MediaStream",
+  "webkitMediaStream",
   "MediaStreamTrack",
+  "MediaStreamTrackProcessor",
+  "MediaStreamTrackGenerator",
+  // Fenced frames & Sanitizer API
+  "FencedFrameConfig",
+  "Fence",
+  "fence",
+  "Sanitizer",
   // Persistent origin storage, cookies, legacy sandboxed FS, navigation, speech, and hardware pickers
   "indexedDB",
   "caches",
@@ -360,16 +374,34 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
 
   const origNodeTypeGet =
     typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "nodeType")?.get : undefined;
+  const origNodeTextContentGet =
+    typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "textContent")?.get : undefined;
+  const origNodeParentElementGet =
+    typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "parentElement")?.get : undefined;
+  const origNodeFirstChildGet =
+    typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "firstChild")?.get : undefined;
+  const origNodeNextSiblingGet =
+    typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "nextSibling")?.get : undefined;
   const origElementLocalNameGet =
     typeof Element !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Element.prototype, "localName")?.get : undefined;
   const origElementQuerySelector =
     typeof Element !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Element.prototype, "querySelector")?.value : undefined;
+  const origElementQuerySelectorAll =
+    typeof Element !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Element.prototype, "querySelectorAll")?.value : undefined;
   const origFragQuerySelector =
     typeof DocumentFragment !== "undefined"
       ? _ObjectGetOwnPropertyDescriptor(DocumentFragment.prototype, "querySelector")?.value
       : undefined;
+  const origFragQuerySelectorAll =
+    typeof DocumentFragment !== "undefined"
+      ? _ObjectGetOwnPropertyDescriptor(DocumentFragment.prototype, "querySelectorAll")?.value
+      : undefined;
   const origDocQuerySelector =
     typeof Document !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Document.prototype, "querySelector")?.value : undefined;
+  const origDocQuerySelectorAll =
+    typeof Document !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Document.prototype, "querySelectorAll")?.value : undefined;
+  const origRangeStartContainerGet =
+    typeof Range !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Range.prototype, "startContainer")?.get : undefined;
 
   // Block XMLHttpRequest from parsing HTML/XML into DOM Documents (`responseType = "document"` / `responseXML`),
   // which otherwise creates detached <iframe> or oversized <canvas> elements without touching createElement/DOMParser.
@@ -386,11 +418,12 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
           return _ReflectApply(origGet, this, []);
         },
         set(this: XMLHttpRequest, value: unknown) {
-          const lower = _ReflectApply(_StringToLowerCase, _String(value), []);
+          const valStr = _String(value);
+          const lower = _ReflectApply(_StringToLowerCase, valStr, []);
           if (lower === "document") {
             throw new _Error(`XMLHttpRequest document responses are disabled in ${label}.`);
           }
-          _ReflectApply(origSet, this, [value]);
+          _ReflectApply(origSet, this, [valStr]);
         },
       });
     }
@@ -460,6 +493,17 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     });
   };
 
+  const disableHtmlMethodsMatching = (target: object | undefined, prefix: string) => {
+    if (!target) return;
+    const names = _ObjectGetOwnPropertyNames(target);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (_ReflectApply(_RegExpTest, HTML_INJECTION_METHOD_RE, [name])) {
+        disableMethod(target, name, prefix ? `${prefix}.${name}` : name);
+      }
+    }
+  };
+
   if (typeof Element !== "undefined") {
     const elemProto = Element.prototype;
     disableHtmlSetter(elemProto, "innerHTML");
@@ -467,17 +511,67 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     disableMethod(elemProto, "insertAdjacentHTML", "insertAdjacentHTML");
     disableMethod(elemProto, "setHTMLUnsafe", "setHTMLUnsafe");
     disableMethod(elemProto, "setHTML", "setHTML");
+    for (const m of [
+      "appendHTML",
+      "appendHTMLUnsafe",
+      "prependHTML",
+      "prependHTMLUnsafe",
+      "beforeHTML",
+      "beforeHTMLUnsafe",
+      "afterHTML",
+      "afterHTMLUnsafe",
+      "replaceWithHTML",
+      "replaceWithHTMLUnsafe",
+      "streamHTML",
+      "streamHTMLUnsafe",
+      "streamAppendHTML",
+      "streamAppendHTMLUnsafe",
+      "streamPrependHTML",
+      "streamPrependHTMLUnsafe",
+      "streamBeforeHTML",
+      "streamBeforeHTMLUnsafe",
+      "streamAfterHTML",
+      "streamAfterHTMLUnsafe",
+      "streamReplaceWithHTML",
+      "streamReplaceWithHTMLUnsafe",
+    ]) {
+      disableMethod(elemProto, m, m);
+    }
+    disableHtmlMethodsMatching(elemProto, "");
+  }
+  if (typeof HTMLElement !== "undefined") {
+    disableHtmlMethodsMatching(HTMLElement.prototype, "HTMLElement");
   }
   if (typeof ShadowRoot !== "undefined") {
-    disableHtmlSetter(ShadowRoot.prototype, "innerHTML");
-    disableMethod(ShadowRoot.prototype, "setHTMLUnsafe", "ShadowRoot.setHTMLUnsafe");
-    disableMethod(ShadowRoot.prototype, "setHTML", "ShadowRoot.setHTML");
+    const srProto = ShadowRoot.prototype;
+    disableHtmlSetter(srProto, "innerHTML");
+    disableMethod(srProto, "setHTMLUnsafe", "ShadowRoot.setHTMLUnsafe");
+    disableMethod(srProto, "setHTML", "ShadowRoot.setHTML");
+    for (const m of [
+      "appendHTML",
+      "appendHTMLUnsafe",
+      "prependHTML",
+      "prependHTMLUnsafe",
+      "streamHTML",
+      "streamHTMLUnsafe",
+      "streamAppendHTML",
+      "streamAppendHTMLUnsafe",
+      "streamPrependHTML",
+      "streamPrependHTMLUnsafe",
+    ]) {
+      disableMethod(srProto, m, `ShadowRoot.${m}`);
+    }
+    disableHtmlMethodsMatching(srProto, "ShadowRoot");
   }
   if (typeof Document !== "undefined") {
     disableMethod(Document, "parseHTMLUnsafe", "Document.parseHTMLUnsafe");
+    disableMethod(Document, "parseHTML", "Document.parseHTML");
+    disableHtmlMethodsMatching(Document, "Document");
+    disableMethod(Document.prototype, "execCommand", "document.execCommand");
     disableMethod(Document.prototype, "write", "document.write");
     disableMethod(Document.prototype, "writeln", "document.writeln");
     disableMethod(Document.prototype, "open", "document.open");
+    disableHtmlMethodsMatching(Document.prototype, "document");
 
     const ceDesc = _ObjectGetOwnPropertyDescriptor(Document.prototype, "createElement");
     if (ceDesc && typeof ceDesc.value === "function" && ceDesc.configurable !== false) {
@@ -553,6 +647,14 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
 
   if (typeof Range !== "undefined") {
     disableMethod(Range.prototype, "createContextualFragment", "Range.createContextualFragment");
+    disableHtmlMethodsMatching(Range.prototype, "Range");
+  }
+  if (typeof HTMLIFrameElement !== "undefined") {
+    disableHtmlSetter(HTMLIFrameElement.prototype, "srcdoc");
+  }
+  const FencedFrameCtor = (globalThis as { HTMLFencedFrameElement?: { prototype?: object } }).HTMLFencedFrameElement;
+  if (FencedFrameCtor?.prototype) {
+    disableHtmlSetter(FencedFrameCtor.prototype, "config");
   }
   if (typeof HTMLCanvasElement !== "undefined") {
     disableMethod(HTMLCanvasElement.prototype, "captureStream", "HTMLCanvasElement.captureStream");
@@ -644,22 +746,286 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     }
   };
 
+  const isStyleElement = (node: unknown): boolean => {
+    if (!origNodeTypeGet || !origElementLocalNameGet || !node || typeof node !== "object") return false;
+    try {
+      if (_ReflectApply(origNodeTypeGet, node, []) !== 1) return false;
+      return _ReflectApply(_StringToLowerCase, _String(_ReflectApply(origElementLocalNameGet, node, [])), []) === "style";
+    } catch {
+      return false;
+    }
+  };
+  const readNodeText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!origNodeTextContentGet || !node || typeof node !== "object") return "";
+    try {
+      const t = _ReflectApply(origNodeTextContentGet, node, []);
+      return t == null ? "" : _String(t);
+    } catch {
+      return "";
+    }
+  };
+  const getParentElementSafe = (node: unknown): unknown => {
+    if (!origNodeParentElementGet || !node || typeof node !== "object") return null;
+    try {
+      return _ReflectApply(origNodeParentElementGet, node, []);
+    } catch {
+      return null;
+    }
+  };
+  const collectContainingStyles = (node: unknown, includeSelf: boolean): unknown[] => {
+    const out: unknown[] = [];
+    let cur: unknown = includeSelf ? node : getParentElementSafe(node);
+    while (cur) {
+      if (isStyleElement(cur)) out[out.length] = cur;
+      cur = getParentElementSafe(cur);
+    }
+    return out;
+  };
+  const hasInList = (list: readonly unknown[], item: unknown): boolean => {
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] === item) return true;
+    }
+    return false;
+  };
+  const assertSafeInsertedStyleSubtree = (candidate: unknown): void => {
+    if (!origNodeTypeGet || !candidate || typeof candidate !== "object") return;
+    if (isStyleElement(candidate)) {
+      assertSafeCssDataImages(readNodeText(candidate), "HTMLStyleElement CSS");
+      return;
+    }
+    let nt: unknown = 0;
+    try {
+      nt = _ReflectApply(origNodeTypeGet, candidate, []);
+    } catch {
+      return;
+    }
+    let list: ArrayLike<unknown> | null = null;
+    try {
+      if (nt === 1 && typeof origElementQuerySelectorAll === "function") {
+        list = _ReflectApply(origElementQuerySelectorAll, candidate, ["style,STYLE"]) as ArrayLike<unknown>;
+      } else if (nt === 11 && typeof origFragQuerySelectorAll === "function") {
+        list = _ReflectApply(origFragQuerySelectorAll, candidate, ["style,STYLE"]) as ArrayLike<unknown>;
+      } else if (nt === 9 && typeof origDocQuerySelectorAll === "function") {
+        list = _ReflectApply(origDocQuerySelectorAll, candidate, ["style,STYLE"]) as ArrayLike<unknown>;
+      }
+    } catch {
+      list = null;
+    }
+    if (list && list.length > 0) {
+      for (let i = 0; i < list.length; i++) {
+        assertSafeCssDataImages(readNodeText(list[i]), "HTMLStyleElement CSS");
+      }
+    }
+  };
+  const computeResultingStyleText = (
+    styleRoot: unknown,
+    targetContainer: unknown,
+    mode: string,
+    refNode: unknown,
+    inserted: readonly unknown[],
+  ): string => {
+    let ins = "";
+    for (let i = 0; i < inserted.length; i++) ins += readNodeText(inserted[i]);
+    if (styleRoot === targetContainer && mode === "replaceChildren") return ins;
+    if (!origNodeFirstChildGet || !origNodeNextSiblingGet) {
+      throw new _Error(`HTMLStyleElement CSS inspection is unavailable in ${label}.`);
+    }
+    const expandSet: unknown[] = [];
+    const addAncestors = (start: unknown) => {
+      let cur = start;
+      while (cur) {
+        if (!hasInList(expandSet, cur)) expandSet[expandSet.length] = cur;
+        if (cur === styleRoot) break;
+        cur = getParentElementSafe(cur);
+      }
+    };
+    addAncestors(targetContainer);
+    for (let i = 0; i < inserted.length; i++) {
+      const item = inserted[i];
+      if (item && typeof item === "object") addAncestors(getParentElementSafe(item));
+    }
+    let out = "";
+    const stack: unknown[] = [styleRoot];
+    let sp = 1;
+    while (sp > 0) {
+      const node = stack[--sp];
+      if (typeof node === "string") {
+        out += node;
+        continue;
+      }
+      if (node === targetContainer) {
+        if (mode === "replaceChildren") {
+          out += ins;
+          continue;
+        }
+        const items: unknown[] = [];
+        if (mode === "prepend") {
+          items[items.length] = ins;
+          let cur = _ReflectApply(origNodeFirstChildGet, node, []);
+          while (cur) {
+            if (!hasInList(inserted, cur)) items[items.length] = cur;
+            cur = _ReflectApply(origNodeNextSiblingGet, cur, []);
+          }
+        } else if (mode === "append" || mode === "appendChild") {
+          let cur = _ReflectApply(origNodeFirstChildGet, node, []);
+          while (cur) {
+            if (!hasInList(inserted, cur)) items[items.length] = cur;
+            cur = _ReflectApply(origNodeNextSiblingGet, cur, []);
+          }
+          items[items.length] = ins;
+        } else {
+          let placed = false;
+          let cur = _ReflectApply(origNodeFirstChildGet, node, []);
+          while (cur) {
+            if (cur === refNode) {
+              if (mode === "insertBefore" || mode === "before") {
+                items[items.length] = ins;
+                placed = true;
+                if (!hasInList(inserted, cur)) items[items.length] = cur;
+              } else if (mode === "after") {
+                if (!hasInList(inserted, cur)) items[items.length] = cur;
+                items[items.length] = ins;
+                placed = true;
+              } else if (mode === "replaceChild" || mode === "replaceWith" || mode === "removeChild") {
+                items[items.length] = ins;
+                placed = true;
+              }
+            } else if (!hasInList(inserted, cur)) {
+              items[items.length] = cur;
+            }
+            cur = _ReflectApply(origNodeNextSiblingGet, cur, []);
+          }
+          if (!placed && mode === "insertBefore") items[items.length] = ins;
+        }
+        for (let i = items.length - 1; i >= 0; i--) stack[sp++] = items[i];
+        continue;
+      }
+      if (!hasInList(expandSet, node)) {
+        out += readNodeText(node);
+        continue;
+      }
+      const kids: unknown[] = [];
+      let cur = _ReflectApply(origNodeFirstChildGet, node, []);
+      while (cur) {
+        if (!hasInList(inserted, cur)) kids[kids.length] = cur;
+        cur = _ReflectApply(origNodeNextSiblingGet, cur, []);
+      }
+      for (let i = kids.length - 1; i >= 0; i--) stack[sp++] = kids[i];
+    }
+    return out;
+  };
+  const validateContainingStyles = (
+    container: unknown,
+    includeSelf: boolean,
+    mode: string,
+    refNode: unknown,
+    inserted: readonly unknown[],
+  ): void => {
+    const styles = collectContainingStyles(container, includeSelf);
+    for (let i = 0; i < styles.length; i++) {
+      assertSafeCssDataImages(
+        computeResultingStyleText(styles[i], container, mode, refNode, inserted),
+        "HTMLStyleElement CSS",
+      );
+    }
+  };
+
   const guardInsertion = (proto: object | undefined, method: string, checkAllArgs: boolean) => {
     if (!proto) return;
     const desc = _ObjectGetOwnPropertyDescriptor(proto, method);
     if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
     const orig = desc.value as (...args: unknown[]) => unknown;
+    const isSiblingOp = method === "before" || method === "after" || method === "replaceWith";
+    const isChildOp =
+      method === "appendChild" ||
+      method === "insertBefore" ||
+      method === "replaceChild" ||
+      method === "removeChild" ||
+      method === "append" ||
+      method === "prepend" ||
+      method === "replaceChildren";
     _ObjectDefineProperty(proto, method, {
       configurable: false,
       writable: false,
       enumerable: desc.enumerable ?? true,
       value(this: unknown) {
-        if (checkAllArgs) {
-          for (let i = 0; i < arguments.length; i++) {
+        if (method !== "removeChild" && method !== "remove" && method !== "insertAdjacentText") {
+          const checkCount = checkAllArgs ? arguments.length : arguments.length > 0 ? 1 : 0;
+          for (let i = 0; i < checkCount; i++) {
             assertNoBlockedNode(arguments[i]);
+            assertSafeInsertedStyleSubtree(arguments[i]);
           }
-        } else if (arguments.length > 0) {
-          assertNoBlockedNode(arguments[0]);
+        }
+        if (isChildOp) {
+          if (method === "removeChild") {
+            if (arguments.length > 0) {
+              validateContainingStyles(this, true, "removeChild", arguments[0], []);
+            }
+          } else {
+            const inserted: unknown[] = [];
+            if (method === "appendChild" || method === "insertBefore" || method === "replaceChild") {
+              if (arguments.length > 0) inserted[0] = arguments[0];
+            } else {
+              for (let i = 0; i < arguments.length; i++) inserted[i] = arguments[i];
+            }
+            const ref = method === "insertBefore" || method === "replaceChild" ? arguments[1] : null;
+            validateContainingStyles(this, true, method, ref, inserted);
+          }
+        } else if (isSiblingOp) {
+          const parent = getParentElementSafe(this);
+          if (parent) {
+            const inserted: unknown[] = [];
+            for (let i = 0; i < arguments.length; i++) inserted[i] = arguments[i];
+            validateContainingStyles(parent, true, method, this, inserted);
+          }
+        } else if (method === "remove") {
+          const parent = getParentElementSafe(this);
+          if (parent) {
+            validateContainingStyles(parent, true, "replaceWith", this, []);
+          }
+        } else if (method === "insertNode" && origRangeStartContainerGet) {
+          let sc: unknown = null;
+          try {
+            sc = _ReflectApply(origRangeStartContainerGet, this, []);
+          } catch {
+            sc = null;
+          }
+          if (sc && arguments.length > 0) {
+            const styles = collectContainingStyles(sc, true);
+            for (let i = 0; i < styles.length; i++) {
+              assertSafeCssDataImages(readNodeText(styles[i]) + readNodeText(arguments[0]), "HTMLStyleElement CSS");
+            }
+          }
+        } else if (method === "insertAdjacentElement" && arguments.length >= 2) {
+          const posStr = _String(arguments[0]);
+          const posLower = _ReflectApply(_StringToLowerCase, posStr, []) as string;
+          if (posLower === "afterbegin") {
+            validateContainingStyles(this, true, "prepend", null, [arguments[1]]);
+          } else if (posLower === "beforeend") {
+            validateContainingStyles(this, true, "append", null, [arguments[1]]);
+          } else if (posLower === "beforebegin" || posLower === "afterend") {
+            const parent = getParentElementSafe(this);
+            if (parent) {
+              validateContainingStyles(parent, true, posLower === "beforebegin" ? "before" : "after", this, [arguments[1]]);
+            }
+          }
+          return _ReflectApply(orig, this, [posStr, arguments[1]]);
+        } else if (method === "insertAdjacentText" && arguments.length >= 2) {
+          const posStr = _String(arguments[0]);
+          const dataStr = _String(arguments[1]);
+          const posLower = _ReflectApply(_StringToLowerCase, posStr, []) as string;
+          if (posLower === "afterbegin") {
+            validateContainingStyles(this, true, "prepend", null, [dataStr]);
+          } else if (posLower === "beforeend") {
+            validateContainingStyles(this, true, "append", null, [dataStr]);
+          } else if (posLower === "beforebegin" || posLower === "afterend") {
+            const parent = getParentElementSafe(this);
+            if (parent) {
+              validateContainingStyles(parent, true, posLower === "beforebegin" ? "before" : "after", this, [dataStr]);
+            }
+          }
+          return _ReflectApply(orig, this, [posStr, dataStr]);
         }
         return _ReflectApply(orig, this, arguments);
       },
@@ -670,6 +1036,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     guardInsertion(Node.prototype, "appendChild", false);
     guardInsertion(Node.prototype, "insertBefore", false);
     guardInsertion(Node.prototype, "replaceChild", false);
+    guardInsertion(Node.prototype, "removeChild", false);
   }
   if (typeof Element !== "undefined") {
     guardInsertion(Element.prototype, "append", true);
@@ -677,13 +1044,16 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     guardInsertion(Element.prototype, "after", true);
     guardInsertion(Element.prototype, "before", true);
     guardInsertion(Element.prototype, "replaceWith", true);
+    guardInsertion(Element.prototype, "remove", false);
     guardInsertion(Element.prototype, "replaceChildren", true);
     guardInsertion(Element.prototype, "insertAdjacentElement", true);
+    guardInsertion(Element.prototype, "insertAdjacentText", false);
   }
   if (typeof CharacterData !== "undefined") {
     guardInsertion(CharacterData.prototype, "after", true);
     guardInsertion(CharacterData.prototype, "before", true);
     guardInsertion(CharacterData.prototype, "replaceWith", true);
+    guardInsertion(CharacterData.prototype, "remove", false);
   }
   if (typeof DocumentType !== "undefined") {
     guardInsertion(DocumentType.prototype, "after", true);

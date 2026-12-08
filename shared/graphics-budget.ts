@@ -21,6 +21,8 @@ export const MAX_WEBGL_SINGLE_ALLOC_BYTES = 64 * 1024 * 1024;
 export const MAX_WEBGL_BUFFER_BYTES = 32 * 1024 * 1024;
 export const MAX_LIVE_GRAPHICS_BYTES = 768 * 1024 * 1024;
 export const MAX_LIVE_WEBGL_BYTES = 768 * 1024 * 1024;
+export const MAX_IMAGE_BLOB_BYTES = 50 * 1024 * 1024;
+export const MAX_IMAGE_INSPECT_TIMEOUT_MS = 60_000;
 
 // Capture primordials at module load before any untrusted script executes.
 const _Number = Number;
@@ -33,6 +35,8 @@ const _MathFloor = Math.floor;
 const _MathCeil = Math.ceil;
 const _MathTrunc = Math.trunc;
 const _MathAbs = Math.abs;
+const _Uint8Array = Uint8Array;
+const _u8Set = Uint8Array.prototype.set;
 const _ArrayBufferIsView = ArrayBuffer.isView;
 const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
@@ -41,15 +45,65 @@ const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _Proxy = Proxy;
 const _ReflectApply = Reflect.apply;
 const _ReflectConstruct = Reflect.construct;
+const _SymbolIterator = Symbol.iterator;
 const _StringToLowerCase = String.prototype.toLowerCase;
+const _StringSlice = String.prototype.slice;
+const _StringIndexOf = String.prototype.indexOf;
+const _StringStartsWith = String.prototype.startsWith;
+const _StringCharCodeAt = String.prototype.charCodeAt;
+const _StringTrim = String.prototype.trim;
 const _RegExpExec = RegExp.prototype.exec;
+const _Promise = Promise;
 const _PromiseThen = Promise.prototype.then;
+const _PromiseReject = Promise.reject.bind(Promise);
+const _URL = typeof URL === "function" ? URL : undefined;
+const _URLHrefGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "href")?.get : undefined;
+const _NodeBaseUriGet =
+  typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "baseURI")?.get : undefined;
+const _atob = typeof atob === "function" ? atob.bind(globalThis) : undefined;
+const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : undefined;
+const _AbortController = typeof AbortController === "function" ? AbortController : undefined;
+const _abortControllerAbort = _AbortController
+  ? _ObjectGetOwnPropertyDescriptor(_AbortController.prototype, "abort")?.value
+  : undefined;
+const _abortControllerSignalGet = _AbortController
+  ? _ObjectGetOwnPropertyDescriptor(_AbortController.prototype, "signal")?.get
+  : undefined;
+const _setTimeout = typeof setTimeout === "function" ? setTimeout.bind(globalThis) : undefined;
+const _clearTimeout = typeof clearTimeout === "function" ? clearTimeout.bind(globalThis) : undefined;
+const _ResponseOkGet =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "ok")?.get : undefined;
+const _ResponseBodyGet =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "body")?.get : undefined;
+const _ResponseHeadersGet =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "headers")?.get : undefined;
+const _ResponseArrayBuffer =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "arrayBuffer")?.value : undefined;
+const _HeadersGet =
+  typeof Headers !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Headers.prototype, "get")?.value : undefined;
+const _ReadableStreamGetReader =
+  typeof ReadableStream !== "undefined" ? _ObjectGetOwnPropertyDescriptor(ReadableStream.prototype, "getReader")?.value : undefined;
+const _ReaderRead =
+  typeof ReadableStreamDefaultReader !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(ReadableStreamDefaultReader.prototype, "read")?.value
+    : undefined;
+const _ReaderCancel =
+  typeof ReadableStreamDefaultReader !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(ReadableStreamDefaultReader.prototype, "cancel")?.value
+    : undefined;
+const _Blob = typeof Blob === "function" ? Blob : undefined;
+const _blobSizeGet = _Blob ? _ObjectGetOwnPropertyDescriptor(_Blob.prototype, "size")?.get : undefined;
+const _blobTypeGet = _Blob ? _ObjectGetOwnPropertyDescriptor(_Blob.prototype, "type")?.get : undefined;
+const _blobArrayBuffer = _Blob ? _ObjectGetOwnPropertyDescriptor(_Blob.prototype, "arrayBuffer")?.value : undefined;
 const _Map = Map;
 const _MapGet = Map.prototype.get;
 const _MapSet = Map.prototype.set;
 const _MapDelete = Map.prototype.delete;
+const _MapKeys = Map.prototype.keys;
 const _MapEntries = Map.prototype.entries;
 const _MapValues = Map.prototype.values;
+const _MapIterNext = (_ObjectGetPrototypeOf(new _Map().keys()) as { next: () => IteratorResult<unknown> }).next;
+const _MapSizeGet = _ObjectGetOwnPropertyDescriptor(Map.prototype, "size")?.get;
 const _Set = Set;
 const _SetAdd = Set.prototype.add;
 const _SetDelete = Set.prototype.delete;
@@ -77,6 +131,12 @@ const _typedArrayByteLengthGet = _typedArrayProto
   ? _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "byteLength")?.get
   : undefined;
 const _typedArrayLenGet = _typedArrayProto ? _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "length")?.get : undefined;
+const _typedArrayByteOffsetGet = _typedArrayProto
+  ? _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "byteOffset")?.get
+  : undefined;
+const _typedArrayBufferGet = _typedArrayProto
+  ? _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "buffer")?.get
+  : undefined;
 const _dataViewByteLengthGet =
   typeof DataView !== "undefined" ? _ObjectGetOwnPropertyDescriptor(DataView.prototype, "byteLength")?.get : undefined;
 
@@ -454,10 +514,460 @@ function textureBindingForTarget(target: number): number | null {
   return null;
 }
 
+// --- Pre-decode encoded image dimension inspection (primordial-safe, zero prototype calls) ---
+
+function imgU16le(b: Uint8Array, o: number): number {
+  return b[o] | (b[o + 1] << 8);
+}
+
+function imgU16be(b: Uint8Array, o: number): number {
+  return (b[o] << 8) | b[o + 1];
+}
+
+function imgU24le(b: Uint8Array, o: number): number {
+  return b[o] | (b[o + 1] << 8) | (b[o + 2] << 16);
+}
+
+function imgU32le(b: Uint8Array, o: number): number {
+  return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+}
+
+function imgI32le(b: Uint8Array, o: number): number {
+  return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) | 0;
+}
+
+function imgU32be(b: Uint8Array, o: number): number {
+  return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+}
+
+function imgU64be(b: Uint8Array, o: number): number {
+  return imgU32be(b, o) * 4294967296 + imgU32be(b, o + 4);
+}
+
+function imgMatch4(b: Uint8Array, o: number, c0: number, c1: number, c2: number, c3: number): boolean {
+  return o + 4 <= b.length && b[o] === c0 && b[o + 1] === c1 && b[o + 2] === c2 && b[o + 3] === c3;
+}
+
+function isPngSignatureAt(b: Uint8Array, o: number): boolean {
+  return (
+    o + 24 <= b.length &&
+    b[o] === 0x89 &&
+    b[o + 1] === 0x50 &&
+    b[o + 2] === 0x4e &&
+    b[o + 3] === 0x47 &&
+    b[o + 4] === 0x0d &&
+    b[o + 5] === 0x0a &&
+    b[o + 6] === 0x1a &&
+    b[o + 7] === 0x0a &&
+    imgMatch4(b, o + 12, 0x49, 0x48, 0x44, 0x52) && // IHDR
+    imgU32be(b, o + 8) >= 13
+  );
+}
+
+function looksLikeSvgOrXml(b: Uint8Array): boolean {
+  let i = 0;
+  if (b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) i = 3; // UTF-8 BOM
+  while (i < b.length && i < 64) {
+    const c = b[i];
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0c) {
+      i++;
+      continue;
+    }
+    return c === 0x3c; // '<'
+  }
+  return false;
+}
+
+export type EncodedImageInspectionResult =
+  | { ok: true; width: number; height: number; format: "png" | "gif" | "jpeg" | "webp" | "bmp" | "ico" | "avif" }
+  | { ok: false; isSvg?: boolean; reason: string };
+
+/**
+ * Inspect an encoded image byte buffer BEFORE invoking Chromium's native image decoder
+ * (`createImageBitmap(Blob, ...)` or `HTMLImageElement.prototype.decode()`) and extract
+ * its full uncompressed raster dimensions. Fails closed on SVG, truncated, or unrecognized formats.
+ */
+export function inspectEncodedImageDimensions(
+  bytes: Uint8Array,
+  maxBytes = MAX_IMAGE_BLOB_BYTES,
+): EncodedImageInspectionResult {
+  if (bytes.length < 4) return { ok: false, reason: "empty or truncated image buffer" };
+  if (bytes.length > maxBytes) {
+    return { ok: false, reason: `encoded image exceeds maximum input size (${maxBytes} bytes)` };
+  }
+  if (looksLikeSvgOrXml(bytes)) {
+    return { ok: false, isSvg: true, reason: "SVG/XML image payloads are not allowed" };
+  }
+
+  // PNG
+  if (isPngSignatureAt(bytes, 0)) {
+    const width = imgU32be(bytes, 16);
+    const height = imgU32be(bytes, 20);
+    if (width < 1 || height < 1) return { ok: false, reason: "invalid PNG dimensions" };
+    return { ok: true, width, height, format: "png" };
+  }
+
+  // GIF87a / GIF89a
+  if (
+    bytes.length >= 10 &&
+    imgMatch4(bytes, 0, 0x47, 0x49, 0x46, 0x38) &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    let maxW = imgU16le(bytes, 6);
+    let maxH = imgU16le(bytes, 8);
+    // Bounded walk over GIF blocks so sub-frames larger than the declared logical screen are still bounded.
+    if (bytes.length >= 13) {
+      const packed = bytes[10];
+      const gctSize = (packed & 0x80) !== 0 ? 3 * (1 << ((packed & 0x07) + 1)) : 0;
+      let pos = 13 + gctSize;
+      let blocks = 0;
+      while (pos < bytes.length && blocks < 4096) {
+        blocks++;
+        const intro = bytes[pos++];
+        if (intro === 0x3b) break; // trailer
+        if (intro === 0x2c) {
+          if (pos + 9 > bytes.length) break;
+          const left = imgU16le(bytes, pos);
+          const top = imgU16le(bytes, pos + 2);
+          const fw = imgU16le(bytes, pos + 4);
+          const fh = imgU16le(bytes, pos + 6);
+          const lctPacked = bytes[pos + 8];
+          maxW = _MathMax(maxW, left + fw);
+          maxH = _MathMax(maxH, top + fh);
+          pos += 9;
+          if ((lctPacked & 0x80) !== 0) pos += 3 * (1 << ((lctPacked & 0x07) + 1));
+          if (pos >= bytes.length) break;
+          pos++; // LZW min code size
+          while (pos < bytes.length) {
+            const subLen = bytes[pos++];
+            if (subLen === 0) break;
+            pos += subLen;
+          }
+        } else if (intro === 0x21) {
+          if (pos >= bytes.length) break;
+          pos++; // extension label
+          while (pos < bytes.length) {
+            const subLen = bytes[pos++];
+            if (subLen === 0) break;
+            pos += subLen;
+          }
+        } else {
+          break;
+        }
+      }
+      if (blocks >= 4096 && pos < bytes.length) {
+        return { ok: false, reason: "GIF exceeds maximum block count" };
+      }
+    }
+    if (maxW < 1 || maxH < 1) return { ok: false, reason: "invalid GIF dimensions" };
+    return { ok: true, width: maxW, height: maxH, format: "gif" };
+  }
+
+  // JPEG (SOI = FF D8)
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let pos = 2;
+    let markers = 0;
+    let maxW = 0;
+    let maxH = 0;
+    while (pos + 1 < bytes.length && markers < 4096) {
+      while (pos < bytes.length && bytes[pos] !== 0xff) pos++;
+      while (pos < bytes.length && bytes[pos] === 0xff) pos++;
+      if (pos >= bytes.length) break;
+      markers++;
+      const marker = bytes[pos++];
+      if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
+      if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+      if (pos + 2 > bytes.length) return { ok: false, reason: "truncated JPEG marker" };
+      const segLen = imgU16be(bytes, pos);
+      if (segLen < 2 || pos + segLen > bytes.length) return { ok: false, reason: "invalid JPEG segment length" };
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof) {
+        if (segLen < 7) return { ok: false, reason: "truncated JPEG SOF marker" };
+        const h = imgU16be(bytes, pos + 3);
+        const w = imgU16be(bytes, pos + 5);
+        if (w < 1 || h < 1) return { ok: false, reason: "invalid JPEG SOF dimensions" };
+        maxW = _MathMax(maxW, w);
+        maxH = _MathMax(maxH, h);
+      }
+      pos += segLen;
+    }
+    if (markers >= 4096 && pos + 1 < bytes.length) {
+      return { ok: false, reason: "JPEG exceeds maximum marker count" };
+    }
+    if (maxW < 1 || maxH < 1) return { ok: false, reason: "missing JPEG SOF dimensions" };
+    return { ok: true, width: maxW, height: maxH, format: "jpeg" };
+  }
+
+  // WebP (RIFF .... WEBP)
+  if (bytes.length >= 16 && imgMatch4(bytes, 0, 0x52, 0x49, 0x46, 0x46) && imgMatch4(bytes, 8, 0x57, 0x45, 0x42, 0x50)) {
+    let pos = 12;
+    let chunks = 0;
+    let maxW = 0;
+    let maxH = 0;
+    while (pos + 8 <= bytes.length && chunks < 512) {
+      chunks++;
+      const size = imgU32le(bytes, pos + 4);
+      const body = pos + 8;
+      if (body + size > bytes.length) break;
+      if (imgMatch4(bytes, pos, 0x56, 0x50, 0x38, 0x20) && size >= 10) {
+        // VP8 lossy keyframe
+        if (bytes[body + 3] === 0x9d && bytes[body + 4] === 0x01 && bytes[body + 5] === 0x2a) {
+          maxW = _MathMax(maxW, imgU16le(bytes, body + 6) & 0x3fff);
+          maxH = _MathMax(maxH, imgU16le(bytes, body + 8) & 0x3fff);
+        }
+      } else if (imgMatch4(bytes, pos, 0x56, 0x50, 0x38, 0x4c) && size >= 5) {
+        // VP8L lossless
+        if (bytes[body] === 0x2f) {
+          const bits = imgU32le(bytes, body + 1);
+          maxW = _MathMax(maxW, (bits & 0x3fff) + 1);
+          maxH = _MathMax(maxH, ((bits >>> 14) & 0x3fff) + 1);
+        }
+      } else if (imgMatch4(bytes, pos, 0x56, 0x50, 0x38, 0x58) && size >= 10) {
+        // VP8X extended header
+        maxW = _MathMax(maxW, imgU24le(bytes, body + 4) + 1);
+        maxH = _MathMax(maxH, imgU24le(bytes, body + 7) + 1);
+      } else if (imgMatch4(bytes, pos, 0x41, 0x4e, 0x4d, 0x46) && size >= 16) {
+        // Animated WebP frame offset + dimensions
+        const fx = imgU24le(bytes, body) * 2;
+        const fy = imgU24le(bytes, body + 3) * 2;
+        const fw = imgU24le(bytes, body + 6) + 1;
+        const fh = imgU24le(bytes, body + 9) + 1;
+        maxW = _MathMax(maxW, fx + fw);
+        maxH = _MathMax(maxH, fy + fh);
+      }
+      const next = body + size + (size & 1);
+      if (next <= pos) break;
+      pos = next;
+    }
+    if (chunks >= 512 && pos + 8 <= bytes.length) {
+      return { ok: false, reason: "WebP exceeds maximum chunk count" };
+    }
+    if (maxW < 1 || maxH < 1) return { ok: false, reason: "invalid WebP dimensions" };
+    return { ok: true, width: maxW, height: maxH, format: "webp" };
+  }
+
+  // BMP ("BM")
+  if (bytes.length >= 26 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    const dibSize = imgU32le(bytes, 14);
+    let width = 0;
+    let height = 0;
+    if (dibSize === 12) {
+      width = imgU16le(bytes, 18);
+      height = imgU16le(bytes, 20);
+    } else if (dibSize >= 40) {
+      width = imgI32le(bytes, 18);
+      height = _MathAbs(imgI32le(bytes, 22));
+    } else {
+      return { ok: false, reason: "unsupported BMP header" };
+    }
+    if (width < 1 || height < 1) return { ok: false, reason: "invalid BMP dimensions" };
+    return { ok: true, width, height, format: "bmp" };
+  }
+
+  // ICO / CUR (00 00 01 00 or 00 00 02 00)
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x00 &&
+    bytes[1] === 0x00 &&
+    (bytes[2] === 0x01 || bytes[2] === 0x02) &&
+    bytes[3] === 0x00
+  ) {
+    const count = imgU16le(bytes, 4);
+    if (count < 1 || count > 256 || 6 + count * 16 > bytes.length) {
+      return { ok: false, reason: "invalid ICO/CUR directory" };
+    }
+    let maxW = 0;
+    let maxH = 0;
+    for (let i = 0; i < count; i++) {
+      const off = 6 + i * 16;
+      const ew = bytes[off] === 0 ? 256 : bytes[off];
+      const eh = bytes[off + 1] === 0 ? 256 : bytes[off + 1];
+      maxW = _MathMax(maxW, ew);
+      maxH = _MathMax(maxH, eh);
+      const imgOff = imgU32le(bytes, off + 12);
+      if (imgOff + 12 <= bytes.length) {
+        if (isPngSignatureAt(bytes, imgOff)) {
+          maxW = _MathMax(maxW, imgU32be(bytes, imgOff + 16));
+          maxH = _MathMax(maxH, imgU32be(bytes, imgOff + 20));
+        } else if (imgU32le(bytes, imgOff) >= 40) {
+          const bw = imgI32le(bytes, imgOff + 4);
+          const bh = _MathFloor(_MathAbs(imgI32le(bytes, imgOff + 8)) / 2);
+          if (bw > 0) maxW = _MathMax(maxW, bw);
+          if (bh > 0) maxH = _MathMax(maxH, bh);
+        } else if (imgU32le(bytes, imgOff) === 12) {
+          const bw = imgU16le(bytes, imgOff + 4);
+          const bh = _MathFloor(imgU16le(bytes, imgOff + 6) / 2);
+          if (bw > 0) maxW = _MathMax(maxW, bw);
+          if (bh > 0) maxH = _MathMax(maxH, bh);
+        }
+      }
+    }
+    if (maxW < 1 || maxH < 1) return { ok: false, reason: "invalid ICO/CUR dimensions" };
+    return { ok: true, width: maxW, height: maxH, format: "ico" };
+  }
+
+  // AVIF / HEIF (ISOBMFF `ftyp` with avif/avis/mif1/msf1/heic/heix/mif2 brand)
+  if (bytes.length >= 16 && imgMatch4(bytes, 4, 0x66, 0x74, 0x79, 0x70)) {
+    const ftypSize = imgU32be(bytes, 0);
+    if (ftypSize >= 16 && ftypSize <= bytes.length) {
+      const isImageBrand = (o: number): boolean =>
+        imgMatch4(bytes, o, 0x61, 0x76, 0x69, 0x66) || // avif
+        imgMatch4(bytes, o, 0x61, 0x76, 0x69, 0x73) || // avis
+        imgMatch4(bytes, o, 0x6d, 0x69, 0x66, 0x31) || // mif1
+        imgMatch4(bytes, o, 0x6d, 0x73, 0x66, 0x31) || // msf1
+        imgMatch4(bytes, o, 0x68, 0x65, 0x69, 0x63) || // heic
+        imgMatch4(bytes, o, 0x68, 0x65, 0x69, 0x78) || // heix
+        imgMatch4(bytes, o, 0x6d, 0x69, 0x66, 0x32); // mif2
+      let matchedBrand = isImageBrand(8);
+      for (let bp = 16; !matchedBrand && bp + 4 <= ftypSize; bp += 4) {
+        if (isImageBrand(bp)) matchedBrand = true;
+      }
+      if (matchedBrand) {
+        let maxW = 0;
+        let maxH = 0;
+        let boxes = 0;
+        const walkAvif = (start: number, end: number, depth: number): boolean => {
+          if (depth > 8) return false;
+          let p = start;
+          while (p + 8 <= end) {
+            if (++boxes > 1024) return false;
+            let sz = imgU32be(bytes, p);
+            let hLen = 8;
+            if (sz === 1) {
+              if (p + 16 > end) return false;
+              sz = imgU64be(bytes, p + 8);
+              hLen = 16;
+            } else if (sz === 0) {
+              sz = end - p;
+            }
+            if (sz < hLen || p + sz > end) return false;
+            const bodyStart = p + hLen;
+            const bodyEnd = p + sz;
+            if (imgMatch4(bytes, p + 4, 0x6d, 0x65, 0x74, 0x61)) {
+              // FullBox `meta` starts with 4-byte version/flags before child boxes.
+              if (bodyStart + 4 <= bodyEnd && !walkAvif(bodyStart + 4, bodyEnd, depth + 1)) return false;
+            } else if (
+              imgMatch4(bytes, p + 4, 0x69, 0x70, 0x72, 0x70) || // iprp
+              imgMatch4(bytes, p + 4, 0x69, 0x70, 0x63, 0x6f) || // ipco
+              imgMatch4(bytes, p + 4, 0x6d, 0x6f, 0x6f, 0x76) || // moov
+              imgMatch4(bytes, p + 4, 0x74, 0x72, 0x61, 0x6b) || // trak
+              imgMatch4(bytes, p + 4, 0x6d, 0x64, 0x69, 0x61) || // mdia
+              imgMatch4(bytes, p + 4, 0x6d, 0x69, 0x6e, 0x66) || // minf
+              imgMatch4(bytes, p + 4, 0x73, 0x74, 0x62, 0x6c) // stbl
+            ) {
+              if (!walkAvif(bodyStart, bodyEnd, depth + 1)) return false;
+            } else if (imgMatch4(bytes, p + 4, 0x69, 0x73, 0x70, 0x65) && bodyStart + 12 <= bodyEnd) {
+              // ImageSpatialExtentsProperty (`ispe`): 4B version/flags + 4B width + 4B height.
+              maxW = _MathMax(maxW, imgU32be(bytes, bodyStart + 4));
+              maxH = _MathMax(maxH, imgU32be(bytes, bodyStart + 8));
+            } else if (imgMatch4(bytes, p + 4, 0x73, 0x74, 0x73, 0x64) && bodyStart + 8 <= bodyEnd) {
+              const cnt = _MathMin(imgU32be(bytes, bodyStart + 4), 16);
+              let ep = bodyStart + 8;
+              for (let i = 0; i < cnt && ep + 36 <= bodyEnd; i++) {
+                const esz = imgU32be(bytes, ep);
+                if (esz < 36 || ep + esz > bodyEnd) break;
+                // VisualSampleEntry stores width/height as u16be at offset +32/+34.
+                if (
+                  imgMatch4(bytes, ep + 4, 0x61, 0x76, 0x30, 0x31) || // av01
+                  imgMatch4(bytes, ep + 4, 0x68, 0x76, 0x63, 0x31) || // hvc1
+                  imgMatch4(bytes, ep + 4, 0x68, 0x65, 0x76, 0x31) // hev1
+                ) {
+                  maxW = _MathMax(maxW, imgU16be(bytes, ep + 32));
+                  maxH = _MathMax(maxH, imgU16be(bytes, ep + 34));
+                }
+                ep += esz;
+              }
+            }
+            p = bodyEnd;
+          }
+          return true;
+        };
+        if (!walkAvif(0, bytes.length, 0) || maxW < 1 || maxH < 1) {
+          return { ok: false, reason: "invalid or missing AVIF/HEIF dimensions" };
+        }
+        return { ok: true, width: maxW, height: maxH, format: "avif" };
+      }
+    }
+  }
+
+  return { ok: false, reason: "unsupported or unrecognized image format" };
+}
+
+export function decodeDataUrlBytes(
+  url: string,
+  maxBytes: number,
+): { ok: true; bytes: Uint8Array; isSvgMime: boolean } | { ok: false; reason: string } {
+  const comma = _ReflectApply(_StringIndexOf, url, [","]) as number;
+  if (comma < 5) return { ok: false, reason: "malformed data: image URL" };
+  const meta = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringSlice, url, [5, comma]), []) as string;
+  const payload = _ReflectApply(_StringSlice, url, [comma + 1]) as string;
+  const isSvgMime = (_ReflectApply(_StringIndexOf, meta, ["image/svg+xml"]) as number) >= 0;
+  const isBase64 = (_ReflectApply(_StringIndexOf, meta, [";base64"]) as number) >= 0;
+  if (isBase64) {
+    if (!_atob) return { ok: false, reason: "base64 decoding unavailable" };
+    // Quick pre-check before atob() allocates.
+    if (payload.length > _MathCeil((maxBytes * 4) / 3) + 1024) {
+      return { ok: false, reason: `data: image exceeds maximum input size (${maxBytes} bytes)` };
+    }
+    try {
+      const bin = _atob(_ReflectApply(_StringTrim, payload, []) as string);
+      if (bin.length > maxBytes) {
+        return { ok: false, reason: `data: image exceeds maximum input size (${maxBytes} bytes)` };
+      }
+      const out = new _Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        out[i] = (_ReflectApply(_StringCharCodeAt, bin, [i]) as number) & 0xff;
+      }
+      return { ok: true, bytes: out, isSvgMime };
+    } catch {
+      return { ok: false, reason: "invalid base64 data: image URL" };
+    }
+  }
+  if (payload.length > maxBytes * 3) {
+    return { ok: false, reason: `data: image exceeds maximum input size (${maxBytes} bytes)` };
+  }
+  const hexValue = (index: number): number => {
+    const c = _ReflectApply(_StringCharCodeAt, payload, [index]) as number;
+    if (c >= 0x30 && c <= 0x39) return c - 0x30;
+    if (c >= 0x41 && c <= 0x46) return c - 0x41 + 10;
+    if (c >= 0x61 && c <= 0x66) return c - 0x61 + 10;
+    return -1;
+  };
+  const out = new _Uint8Array(_MathMin(payload.length, maxBytes));
+  let length = 0;
+  for (let i = 0; i < payload.length; i++) {
+    const c = _ReflectApply(_StringCharCodeAt, payload, [i]) as number;
+    let value = c;
+    if (c === 0x25) {
+      if (i + 2 >= payload.length) return { ok: false, reason: "invalid percent-encoding in data: image URL" };
+      const high = hexValue(i + 1);
+      const low = hexValue(i + 2);
+      if (high < 0 || low < 0) return { ok: false, reason: "invalid percent-encoding in data: image URL" };
+      value = (high << 4) | low;
+      i += 2;
+    } else if (c > 0xff) {
+      return { ok: false, reason: "unsupported non-Latin-1 character in data: image URL" };
+    }
+    if (length >= maxBytes) {
+      return { ok: false, reason: `data: image exceeds maximum input size (${maxBytes} bytes)` };
+    }
+    out[length++] = value;
+  }
+  const bytes = new _Uint8Array(length);
+  for (let i = 0; i < length; i++) bytes[i] = out[i];
+  return { ok: true, bytes, isSvgMime };
+}
+
 export interface InstallGraphicsGuardOptions {
   maxDim?: number;
   maxLiveGraphicsBytes?: number;
   maxLiveWebglBytes?: number;
+  imageInspectTimeoutMs?: number;
 }
 
 export interface GraphicsGuardBudgets {
@@ -471,6 +981,7 @@ export interface GraphicsGuardBudgets {
  */
 export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOptions = {}): GraphicsGuardBudgets {
   const maxDim = opts.maxDim ?? MAX_SURFACE_DIM;
+  const imageInspectTimeoutMs = opts.imageInspectTimeoutMs ?? MAX_IMAGE_INSPECT_TIMEOUT_MS;
   const graphicsBudget = createByteBudget({ maxBytes: opts.maxLiveGraphicsBytes ?? MAX_LIVE_GRAPHICS_BYTES });
   const webglBudget = createByteBudget({ maxBytes: opts.maxLiveWebglBytes ?? MAX_LIVE_WEBGL_BYTES });
 
@@ -1227,7 +1738,130 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       ]) as Promise<ImageBitmap>;
     };
 
+    const isNativeBlob = (value: unknown): value is Blob => {
+      if (!_blobSizeGet || !_blobArrayBuffer || !value || typeof value !== "object") return false;
+      try {
+        _ReflectApply(_blobSizeGet, value, []);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const makeSafeBlob = (bytes: Uint8Array, mimeType: string): Blob => {
+      const seq = _ObjectCreate(null) as Record<PropertyKey, unknown>;
+      seq[_SymbolIterator] = function () {
+        let done = false;
+        const iter = _ObjectCreate(null) as { next: () => { value: Uint8Array | undefined; done: boolean } };
+        iter.next = () => {
+          const res = _ObjectCreate(null) as { value: Uint8Array | undefined; done: boolean };
+          if (!done) {
+            done = true;
+            res.value = bytes;
+            res.done = false;
+          } else {
+            res.value = undefined;
+            res.done = true;
+          }
+          return res;
+        };
+        return iter;
+      };
+      const bag = _ObjectCreate(null) as BlobPropertyBag;
+      if (mimeType) bag.type = mimeType;
+      return new _Blob!(seq as unknown as BlobPart[], bag);
+    };
+
+    // Snapshot raw ImageBitmapOptions properties synchronously in WebIDL order so user getters
+    // cannot mutate or observe re-evaluation after awaiting Blob.prototype.arrayBuffer().
+    const snapshotRawBitmapOptions = (rawOpts: unknown): unknown => {
+      if (rawOpts == null || typeof rawOpts !== "object") return rawOpts;
+      const optsObj = rawOpts as Record<string, unknown>;
+      const snap = _ObjectCreate(null) as Record<string, unknown>;
+      if (optsObj.imageOrientation !== undefined) snap.imageOrientation = _String(optsObj.imageOrientation);
+      if (optsObj.premultiplyAlpha !== undefined) snap.premultiplyAlpha = _String(optsObj.premultiplyAlpha);
+      if (optsObj.colorSpaceConversion !== undefined) snap.colorSpaceConversion = _String(optsObj.colorSpaceConversion);
+      if (optsObj.resizeQuality !== undefined) snap.resizeQuality = _String(optsObj.resizeQuality);
+      if (optsObj.resizeWidth !== undefined) snap.resizeWidth = _Number(optsObj.resizeWidth);
+      if (optsObj.resizeHeight !== undefined) snap.resizeHeight = _Number(optsObj.resizeHeight);
+      return snap;
+    };
+
+    const createImageBitmapFromBlob = (blob: Blob, args: unknown[]): Promise<ImageBitmap> => {
+      if (!_Blob || !_blobSizeGet || !_blobArrayBuffer) {
+        return _PromiseReject(new _RangeError("createImageBitmap Blob inspection is unavailable."));
+      }
+      const blobSize = _Number(_ReflectApply(_blobSizeGet, blob, []));
+      if (!_isFinite(blobSize) || blobSize < 4 || blobSize > MAX_IMAGE_BLOB_BYTES) {
+        return _PromiseReject(
+          new _RangeError(`createImageBitmap Blob exceeds maximum input size (${MAX_IMAGE_BLOB_BYTES} bytes).`),
+        );
+      }
+      const mimeType = _blobTypeGet ? _String(_ReflectApply(_blobTypeGet, blob, [])) : "";
+      const isCrop = args.length >= 5;
+      let sx = 0;
+      let sy = 0;
+      let sw = 0;
+      let sh = 0;
+      let cropDims: [number, number] | null = null;
+      let hasOpts = false;
+      let rawOptsSnap: unknown = undefined;
+      let cropCleanOpts: ImageBitmapOptions | undefined;
+      try {
+        if (isCrop) {
+          sx = _Number(args[1]);
+          sy = _Number(args[2]);
+          sw = clampSignedSpan(args[3]);
+          sh = clampSignedSpan(args[4]);
+          cropDims = _isFinite(sw) && _isFinite(sh) && sw !== 0 && sh !== 0 ? [_MathAbs(sw), _MathAbs(sh)] : null;
+          if (args.length >= 6 && args[5] !== undefined) {
+            hasOpts = true;
+            cropCleanOpts = sanitizeBitmapOptions(args[5], cropDims);
+          }
+        } else if (args.length === 2 && args[1] !== undefined) {
+          hasOpts = true;
+          rawOptsSnap = snapshotRawBitmapOptions(args[1]);
+        }
+      } catch (err) {
+        return _PromiseReject(err);
+      }
+      let abPromise: Promise<ArrayBuffer>;
+      try {
+        abPromise = _ReflectApply(_blobArrayBuffer, blob, []) as Promise<ArrayBuffer>;
+      } catch (err) {
+        return _PromiseReject(err);
+      }
+      return _ReflectApply(_PromiseThen, abPromise, [
+        (ab: ArrayBuffer) => {
+          const bytes = new _Uint8Array(ab);
+          const inspected = inspectEncodedImageDimensions(bytes, MAX_IMAGE_BLOB_BYTES);
+          if (!inspected.ok) {
+            throw new _RangeError(`createImageBitmap Blob rejected: ${inspected.reason}.`);
+          }
+          const srcDims: [number, number] = [inspected.width, inspected.height];
+          assertSourceAreaWithinLimit(blob, "createImageBitmap", srcDims);
+          const immutableBlob = makeSafeBlob(bytes, mimeType);
+          if (isCrop) {
+            const callArgs = hasOpts
+              ? [immutableBlob, sx, sy, sw, sh, cropCleanOpts]
+              : [immutableBlob, sx, sy, sw, sh];
+            return runBudgetedBitmap(callArgs, estimateOutputBytes(cropDims, cropCleanOpts));
+          }
+          const cleanOpts = hasOpts ? sanitizeBitmapOptions(rawOptsSnap, srcDims) : undefined;
+          const hasResize = cleanOpts?.resizeWidth !== undefined || cleanOpts?.resizeHeight !== undefined;
+          if ((srcDims[0] > maxDim || srcDims[1] > maxDim) && !hasResize) {
+            throw new _RangeError(`createImageBitmap source must not exceed ${maxDim}.`);
+          }
+          const callArgs = hasOpts ? [immutableBlob, cleanOpts] : [immutableBlob];
+          return runBudgetedBitmap(callArgs, estimateOutputBytes(srcDims, cleanOpts));
+        },
+      ]) as Promise<ImageBitmap>;
+    };
+
     const cappedCreateImageBitmap = function (this: unknown, ...args: unknown[]) {
+      if (args.length >= 1 && isNativeBlob(args[0])) {
+        return createImageBitmapFromBlob(args[0], args);
+      }
       if (args.length >= 5) {
         const image = args[0];
         assertSourceAreaWithinLimit(image, "createImageBitmap");
@@ -1300,6 +1934,679 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
   }
 
+  // --- Blob URL tracking & HTMLImageElement.prototype.decode pre-decode raster guards ---
+
+  const MAX_TRACKED_BLOB_URLS = 4096;
+  const blobUrlMap = new _Map<string, WeakRef<Blob>>();
+  const imgBackingBlob = new _WeakMap<object, { url: string; ref: WeakRef<Blob> }>();
+
+  const isNativeBlobObj = (value: unknown): value is Blob => {
+    if (!_blobSizeGet || !_blobArrayBuffer || !value || typeof value !== "object") return false;
+    try {
+      _ReflectApply(_blobSizeGet, value, []);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  if (typeof URL !== "undefined" && _WeakRef) {
+    const createUrlDesc = _ObjectGetOwnPropertyDescriptor(URL, "createObjectURL");
+    if (createUrlDesc && typeof createUrlDesc.value === "function" && createUrlDesc.configurable !== false) {
+      const origCreateObjectUrl = createUrlDesc.value as (obj: Blob | MediaSource) => string;
+      _ObjectDefineProperty(URL, "createObjectURL", {
+        configurable: false,
+        writable: false,
+        enumerable: createUrlDesc.enumerable ?? true,
+        value(this: unknown, obj: Blob | MediaSource) {
+          const url = _String(_ReflectApply(origCreateObjectUrl, this, [obj]));
+          if (isNativeBlobObj(obj)) {
+            const sz = _MapSizeGet ? (_ReflectApply(_MapSizeGet, blobUrlMap, []) as number) : 0;
+            if (sz >= MAX_TRACKED_BLOB_URLS) {
+              const keys = _ReflectApply(_MapKeys, blobUrlMap, []) as IterableIterator<string>;
+              const oldest = _ReflectApply(_MapIterNext, keys, []) as IteratorResult<string>;
+              if (!oldest.done) _ReflectApply(_MapDelete, blobUrlMap, [oldest.value]);
+            }
+            _ReflectApply(_MapSet, blobUrlMap, [url, new _WeakRef(obj)]);
+          }
+          return url;
+        },
+      });
+    }
+    const revokeUrlDesc = _ObjectGetOwnPropertyDescriptor(URL, "revokeObjectURL");
+    if (revokeUrlDesc && typeof revokeUrlDesc.value === "function" && revokeUrlDesc.configurable !== false) {
+      const origRevokeObjectUrl = revokeUrlDesc.value as (url: string) => void;
+      _ObjectDefineProperty(URL, "revokeObjectURL", {
+        configurable: false,
+        writable: false,
+        enumerable: revokeUrlDesc.enumerable ?? true,
+        value(this: unknown, url: string) {
+          const urlStr = _String(url);
+          _ReflectApply(_MapDelete, blobUrlMap, [urlStr]);
+          return _ReflectApply(origRevokeObjectUrl, this, [urlStr]);
+        },
+      });
+    }
+  }
+
+  const recordImgBlobSrc = (img: object, rawUrl: string): void => {
+    const trimmed = _ReflectApply(_StringTrim, rawUrl, []) as string;
+    const tracked = _ReflectApply(_MapGet, blobUrlMap, [trimmed]) as WeakRef<Blob> | undefined;
+    if (tracked) {
+      _ReflectApply(_WeakMapSet, imgBackingBlob, [img, { url: trimmed, ref: tracked }]);
+    } else {
+      _ReflectApply(_WeakMapDelete, imgBackingBlob, [img]);
+    }
+  };
+
+  if (typeof HTMLImageElement !== "undefined") {
+    const imgProto = HTMLImageElement.prototype;
+    const srcDesc = _ObjectGetOwnPropertyDescriptor(imgProto, "src");
+    const origImgSrcGet = srcDesc?.get;
+    const origImgSrcSet = srcDesc?.set;
+    const origImgCurrentSrcGet = _ObjectGetOwnPropertyDescriptor(imgProto, "currentSrc")?.get;
+    const origImgCompleteGet = _ObjectGetOwnPropertyDescriptor(imgProto, "complete")?.get;
+    const origImgSrcsetGet = _ObjectGetOwnPropertyDescriptor(imgProto, "srcset")?.get;
+    if (origImgSrcGet && origImgSrcSet && srcDesc?.configurable !== false) {
+      _ObjectDefineProperty(imgProto, "src", {
+        configurable: false,
+        enumerable: srcDesc?.enumerable ?? true,
+        get(this: HTMLImageElement) {
+          return _ReflectApply(origImgSrcGet, this, []);
+        },
+        set(this: HTMLImageElement, value: string) {
+          const str = _String(value);
+          recordImgBlobSrc(this, str);
+          _ReflectApply(origImgSrcSet, this, [str]);
+        },
+      });
+    }
+
+    const decodeDesc = _ObjectGetOwnPropertyDescriptor(imgProto, "decode");
+    if (decodeDesc && typeof decodeDesc.value === "function" && decodeDesc.configurable !== false) {
+      const origDecode = decodeDesc.value as (this: HTMLImageElement) => Promise<void>;
+      const readImgSourceState = (
+        img: HTMLImageElement,
+      ): { src: string; currentSrc: string; srcset: string; complete: boolean; targetUrl: string } => {
+        const src = origImgSrcGet ? _String(_ReflectApply(origImgSrcGet, img, [])) : "";
+        const currentSrc = origImgCurrentSrcGet ? _String(_ReflectApply(origImgCurrentSrcGet, img, [])) : "";
+        const srcset = origImgSrcsetGet ? _String(_ReflectApply(origImgSrcsetGet, img, [])) : "";
+        const complete = origImgCompleteGet ? Boolean(_ReflectApply(origImgCompleteGet, img, [])) : false;
+        const targetUrl = currentSrc || src;
+        return { src, currentSrc, srcset, complete, targetUrl };
+      };
+      const validateDecodedRasterBytes = (bytes: Uint8Array): void => {
+        const inspected = inspectEncodedImageDimensions(bytes, MAX_IMAGE_BLOB_BYTES);
+        if (inspected.ok) {
+          if (
+            inspected.width * inspected.height > maxSourcePixels ||
+            inspected.width > maxDim * 4 ||
+            inspected.height > maxDim * 4
+          ) {
+            throw new _RangeError(
+              `HTMLImageElement.decode source (${inspected.width}x${inspected.height}) exceeds maximum rasterization area.`,
+            );
+          }
+          return;
+        }
+        // SVG <img>.decode() only parses XML without allocating a raster bitmap; oversized SVG
+        // rasterization is blocked on drawImage / createPattern / createImageBitmap / texImage*.
+        // Rely strictly on content inspection (never spoofable MIME types).
+        if (inspected.isSvg) return;
+        throw new _RangeError(`HTMLImageElement.decode rejected: ${inspected.reason}.`);
+      };
+      const MAX_CONCURRENT_IMAGE_INSPECTIONS = 8;
+      let activeImageInspections = 0;
+      let liveImageInspectBytes = 0;
+      const inFlightImgDecodes = new _WeakMap<
+        object,
+        { src: string; currentSrc: string; srcset: string; promise: Promise<void> }
+      >();
+      const inspectBoundedBackingBlob = (backing: Blob, maxBytes: number): Promise<number> => {
+        if (!_blobSizeGet || !_blobArrayBuffer) {
+          return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
+        }
+        const sz = _Number(_ReflectApply(_blobSizeGet, backing, []));
+        if (!_isFinite(sz) || sz < 4 || sz > maxBytes || liveImageInspectBytes + sz > MAX_IMAGE_BLOB_BYTES) {
+          return _PromiseReject(
+            new _RangeError(
+              `HTMLImageElement.decode Blob exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
+            ),
+          );
+        }
+        if (activeImageInspections >= MAX_CONCURRENT_IMAGE_INSPECTIONS) {
+          return _PromiseReject(
+            new _RangeError(
+              `HTMLImageElement.decode exceeds maximum concurrent inspections (${MAX_CONCURRENT_IMAGE_INSPECTIONS}).`,
+            ),
+          );
+        }
+        activeImageInspections++;
+        liveImageInspectBytes += sz;
+        let released = false;
+        const release = (): void => {
+          if (released) return;
+          released = true;
+          activeImageInspections = _MathMax(0, activeImageInspections - 1);
+          liveImageInspectBytes = _MathMax(0, liveImageInspectBytes - sz);
+        };
+        let abP: Promise<ArrayBuffer>;
+        try {
+          abP = _ReflectApply(_blobArrayBuffer, backing, []) as Promise<ArrayBuffer>;
+        } catch (err) {
+          release();
+          return _PromiseReject(err);
+        }
+        return _ReflectApply(_PromiseThen, abP, [
+          (ab: ArrayBuffer) => {
+            try {
+              const abLen = _abByteLengthGet ? (_ReflectApply(_abByteLengthGet, ab, []) as number) : ab.byteLength;
+              if (abLen > maxBytes) {
+                throw new _RangeError(
+                  `HTMLImageElement.decode Blob exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
+                );
+              }
+              const bytes = new _Uint8Array(ab);
+              validateDecodedRasterBytes(bytes);
+              return abLen;
+            } finally {
+              release();
+            }
+          },
+          (err: unknown) => {
+            release();
+            throw err;
+          },
+        ]) as Promise<number>;
+      };
+      const inspectBoundedFetchBytes = (url: string, maxBytes: number, isBlobUrl: boolean): Promise<number> => {
+        if (!_fetch || !_ResponseOkGet) {
+          return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
+        }
+        if (!_isFinite(maxBytes) || maxBytes < 4 || liveImageInspectBytes + 4 > MAX_IMAGE_BLOB_BYTES) {
+          return _PromiseReject(
+            new _RangeError(`HTMLImageElement.decode exceeds aggregate inspection byte budget (${MAX_IMAGE_BLOB_BYTES} bytes).`),
+          );
+        }
+        if (activeImageInspections >= MAX_CONCURRENT_IMAGE_INSPECTIONS) {
+          return _PromiseReject(
+            new _RangeError(
+              `HTMLImageElement.decode exceeds maximum concurrent inspections (${MAX_CONCURRENT_IMAGE_INSPECTIONS}).`,
+            ),
+          );
+        }
+        activeImageInspections++;
+        let chargedBytes = 0;
+        let released = false;
+        let timedOut = false;
+        let timerId: ReturnType<typeof setTimeout> | undefined;
+        let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+        let rejectOnTimeout: ((err: Error) => void) | null = null;
+        const release = (): void => {
+          if (released) return;
+          released = true;
+          if (timerId !== undefined && _clearTimeout) {
+            try {
+              _clearTimeout(timerId);
+            } catch {
+              /* ignore */
+            }
+            timerId = undefined;
+          }
+          activeImageInspections = _MathMax(0, activeImageInspections - 1);
+          liveImageInspectBytes = _MathMax(0, liveImageInspectBytes - chargedBytes);
+          chargedBytes = 0;
+        };
+        const init = _ObjectCreate(null) as RequestInit;
+        init.credentials = "same-origin";
+        if (!isBlobUrl) init.mode = "cors";
+        const controller = _AbortController ? new _AbortController() : null;
+        let signalAttached = false;
+        if (controller && _abortControllerSignalGet && _abortControllerAbort) {
+          try {
+            init.signal = _ReflectApply(_abortControllerSignalGet, controller, []) as AbortSignal;
+            signalAttached = true;
+          } catch {
+            /* ignore */
+          }
+        }
+        if (_setTimeout && imageInspectTimeoutMs > 0 && !signalAttached) {
+          release();
+          return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
+        }
+        return new _Promise<number>((resolve, reject) => {
+          rejectOnTimeout = reject;
+          if (_setTimeout && _isFinite(imageInspectTimeoutMs) && imageInspectTimeoutMs > 0) {
+            timerId = _setTimeout(() => {
+              timedOut = true;
+              if (controller && _abortControllerAbort) {
+                try {
+                  _ReflectApply(_abortControllerAbort, controller, []);
+                } catch {
+                  /* ignore */
+                }
+              }
+              if (activeReader && _ReaderCancel) {
+                try {
+                  const cp = _ReflectApply(_ReaderCancel, activeReader, []) as Promise<void>;
+                  if (cp && typeof cp === "object") _ReflectApply(_PromiseThen, cp, [undefined, () => {}]);
+                } catch {
+                  /* ignore */
+                }
+              }
+              release();
+              if (rejectOnTimeout) {
+                rejectOnTimeout(new _RangeError("HTMLImageElement.decode inspection timed out."));
+              }
+            }, imageInspectTimeoutMs);
+          }
+          let resP: Promise<Response>;
+          try {
+            resP = _fetch(url, init);
+          } catch {
+            release();
+            reject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
+            return;
+          }
+          const readP = _ReflectApply(_PromiseThen, resP, [
+            (res: Response) => {
+              const cancelBody = (body: unknown): void => {
+                if (!body || typeof body !== "object" || !_ReadableStreamGetReader || !_ReaderCancel) return;
+                try {
+                  const rdr = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
+                  const cp = _ReflectApply(_ReaderCancel, rdr, []) as Promise<void>;
+                  if (cp && typeof cp === "object") _ReflectApply(_PromiseThen, cp, [undefined, () => {}]);
+                } catch {
+                  /* ignore */
+                }
+              };
+              if (timedOut) {
+                if (_ResponseBodyGet) cancelBody(_ReflectApply(_ResponseBodyGet, res, []));
+                throw new _RangeError("HTMLImageElement.decode inspection timed out.");
+              }
+              if (!_ReflectApply(_ResponseOkGet, res, [])) {
+                throw new _RangeError("HTMLImageElement.decode could not inspect image source.");
+              }
+              if (_ResponseHeadersGet && _HeadersGet) {
+                const hdrs = _ReflectApply(_ResponseHeadersGet, res, []) as Headers | null;
+                if (hdrs) {
+                  const clRaw = _ReflectApply(_HeadersGet, hdrs, ["content-length"]) as string | null;
+                  if (clRaw !== null) {
+                    const clTrimmed = _ReflectApply(_StringTrim, clRaw, []) as string;
+                    if (clTrimmed.length > 0) {
+                      const cl = _Number(clTrimmed);
+                      if (_isFinite(cl) && (cl > maxBytes || liveImageInspectBytes + cl > MAX_IMAGE_BLOB_BYTES)) {
+                        if (_ResponseBodyGet) cancelBody(_ReflectApply(_ResponseBodyGet, res, []));
+                        throw new _RangeError(
+                          `HTMLImageElement.decode source exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
+                        );
+                      }
+                    }
+                  }
+                }
+              }
+              const body = _ResponseBodyGet ? _ReflectApply(_ResponseBodyGet, res, []) : null;
+              if (body && typeof body === "object" && _ReadableStreamGetReader && _ReaderRead) {
+                const reader = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
+                activeReader = reader;
+                const chunks: Uint8Array[] = [];
+                const chunkLens: number[] = [];
+                let total = 0;
+                const pump = (): Promise<Uint8Array> => {
+                  const stepP = _ReflectApply(_ReaderRead, reader, []) as Promise<ReadableStreamReadResult<Uint8Array>>;
+                  return _ReflectApply(_PromiseThen, stepP, [
+                    (step: ReadableStreamReadResult<Uint8Array>) => {
+                      if (timedOut) {
+                        throw new _RangeError("HTMLImageElement.decode inspection timed out.");
+                      }
+                      if (step.done) {
+                        const out = new _Uint8Array(total);
+                        let off = 0;
+                        for (let i = 0; i < chunks.length; i++) {
+                          _ReflectApply(_u8Set, out, [chunks[i], off]);
+                          off += chunkLens[i];
+                        }
+                        return out;
+                      }
+                      const chunk = step.value as ArrayBufferView | undefined;
+                      if (chunk && _ArrayBufferIsView(chunk)) {
+                        const len = _typedArrayByteLengthGet
+                          ? (_ReflectApply(_typedArrayByteLengthGet, chunk, []) as number)
+                          : chunk.byteLength;
+                        if (len > 0) {
+                          const u8 =
+                            chunk instanceof _Uint8Array
+                              ? chunk
+                              : new _Uint8Array(
+                                  _typedArrayBufferGet ? (_ReflectApply(_typedArrayBufferGet, chunk, []) as ArrayBuffer) : chunk.buffer,
+                                  _typedArrayByteOffsetGet ? (_ReflectApply(_typedArrayByteOffsetGet, chunk, []) as number) : chunk.byteOffset,
+                                  len,
+                                );
+                          if (total + len > maxBytes || liveImageInspectBytes + len > MAX_IMAGE_BLOB_BYTES) {
+                            if (_ReaderCancel) {
+                              try {
+                                const cp = _ReflectApply(_ReaderCancel, reader, []) as Promise<void>;
+                                if (cp && typeof cp === "object") _ReflectApply(_PromiseThen, cp, [undefined, () => {}]);
+                              } catch {
+                                /* ignore */
+                              }
+                            }
+                            throw new _RangeError(
+                              `HTMLImageElement.decode source exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
+                            );
+                          }
+                          total += len;
+                          chargedBytes += len;
+                          liveImageInspectBytes += len;
+                          chunks[chunks.length] = u8;
+                          chunkLens[chunkLens.length] = len;
+                        }
+                      }
+                      return pump();
+                    },
+                  ]) as Promise<Uint8Array>;
+                };
+                return pump();
+              }
+              if (_ResponseArrayBuffer) {
+                const abP = _ReflectApply(_ResponseArrayBuffer, res, []) as Promise<ArrayBuffer>;
+                return _ReflectApply(_PromiseThen, abP, [
+                  (ab: ArrayBuffer) => {
+                    if (timedOut) {
+                      throw new _RangeError("HTMLImageElement.decode inspection timed out.");
+                    }
+                    const abLen = _abByteLengthGet ? (_ReflectApply(_abByteLengthGet, ab, []) as number) : ab.byteLength;
+                    if (abLen > maxBytes || liveImageInspectBytes + abLen > MAX_IMAGE_BLOB_BYTES) {
+                      throw new _RangeError(
+                        `HTMLImageElement.decode source exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
+                      );
+                    }
+                    chargedBytes += abLen;
+                    liveImageInspectBytes += abLen;
+                    return new _Uint8Array(ab);
+                  },
+                ]) as Promise<Uint8Array>;
+              }
+              throw new _RangeError("HTMLImageElement.decode could not inspect image source.");
+            },
+            () => {
+              throw new _RangeError(
+                timedOut
+                  ? "HTMLImageElement.decode inspection timed out."
+                  : "HTMLImageElement.decode could not inspect image source.",
+              );
+            },
+          ]) as Promise<Uint8Array>;
+          _ReflectApply(_PromiseThen, readP, [
+            (bytes: Uint8Array) => {
+              try {
+                if (timedOut) {
+                  throw new _RangeError("HTMLImageElement.decode inspection timed out.");
+                }
+                validateDecodedRasterBytes(bytes);
+                resolve(bytes.length);
+              } catch (err) {
+                reject(err);
+              } finally {
+                release();
+              }
+            },
+            (err: unknown) => {
+              release();
+              reject(err);
+            },
+          ]);
+        });
+      };
+      const parseSrcsetCandidates = (srcset: string, baseUrl: string): string[] | null => {
+        const urls: string[] = [];
+        const len = srcset.length;
+        let pos = 0;
+        let parsedTokens = 0;
+        const isWs = (c: number): boolean => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
+        while (pos < len) {
+          while (pos < len) {
+            const c = _ReflectApply(_StringCharCodeAt, srcset, [pos]) as number;
+            if (!isWs(c) && c !== 0x2c) break;
+            pos++;
+          }
+          if (pos >= len) break;
+          const urlStart = pos;
+          while (pos < len && !isWs(_ReflectApply(_StringCharCodeAt, srcset, [pos]) as number)) {
+            pos++;
+          }
+          let rawUrl = _ReflectApply(_StringSlice, srcset, [urlStart, pos]) as string;
+          let hadTrailingComma = false;
+          while (rawUrl.length > 0 && _ReflectApply(_StringCharCodeAt, rawUrl, [rawUrl.length - 1]) === 0x2c) {
+            hadTrailingComma = true;
+            rawUrl = _ReflectApply(_StringSlice, rawUrl, [0, rawUrl.length - 1]) as string;
+          }
+          if (!hadTrailingComma) {
+            let inParen = false;
+            while (pos < len) {
+              const ch = _ReflectApply(_StringCharCodeAt, srcset, [pos]) as number;
+              pos++;
+              if (ch === 0x28) {
+                inParen = true;
+              } else if (ch === 0x29) {
+                inParen = false;
+              } else if (ch === 0x2c && !inParen) {
+                break;
+              }
+            }
+          }
+          if (rawUrl.length > 0) {
+            if (++parsedTokens > 32 || urls.length >= 16) return null;
+            let resolved = rawUrl;
+            if (_URL && baseUrl) {
+              try {
+                const u = new _URL(rawUrl, baseUrl);
+                resolved = _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, u, [])) : _String(u);
+              } catch {
+                continue;
+              }
+            }
+            urls[urls.length] = resolved;
+          }
+        }
+        return urls.length > 0 ? urls : null;
+      };
+      const assertImgSourceUnchanged = (
+        img: HTMLImageElement,
+        initial: { src: string; currentSrc: string; srcset: string; targetUrl: string },
+        validatedUrls: string[],
+      ): void => {
+        const after = readImgSourceState(img);
+        if (after.src !== initial.src || after.srcset !== initial.srcset) {
+          throw new _RangeError("HTMLImageElement.decode source changed during validation.");
+        }
+        if (after.currentSrc !== "") {
+          let matched = false;
+          for (let i = 0; i < validatedUrls.length; i++) {
+            if (validatedUrls[i] === after.currentSrc) {
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            throw new _RangeError("HTMLImageElement.decode source changed during validation.");
+          }
+        }
+      };
+
+      _ObjectDefineProperty(imgProto, "decode", {
+        configurable: false,
+        writable: false,
+        enumerable: decodeDesc.enumerable ?? true,
+        value(this: HTMLImageElement): Promise<void> {
+          if (!this || typeof this !== "object") {
+            return _ReflectApply(origDecode, this, []) as Promise<void>;
+          }
+          let initial: { src: string; currentSrc: string; srcset: string; complete: boolean; targetUrl: string };
+          try {
+            initial = readImgSourceState(this);
+          } catch {
+            return _ReflectApply(origDecode, this, []) as Promise<void>;
+          }
+          // Coalesce concurrent decode() calls on the same image while its source state is unchanged
+          // (entry is cleared immediately on settle so later calls always re-validate fresh bytes).
+          const existingDecode = _ReflectApply(_WeakMapGet, inFlightImgDecodes, [this]) as
+            | { src: string; currentSrc: string; srcset: string; promise: Promise<void> }
+            | undefined;
+          if (
+            existingDecode &&
+            existingDecode.src === initial.src &&
+            existingDecode.currentSrc === initial.currentSrc &&
+            existingDecode.srcset === initial.srcset
+          ) {
+            return existingDecode.promise;
+          }
+
+          const primaryUrl = initial.targetUrl;
+          if (!primaryUrl && !initial.srcset) {
+            return _ReflectApply(origDecode, this, []) as Promise<void>;
+          }
+          // For already-loaded non-data/non-blob images with known intrinsic dimensions and matching src/currentSrc,
+          // validate intrinsic dimensions synchronously; pending images (0x0 / !complete) MUST fetch & inspect headers first.
+          if (primaryUrl && initial.complete && (!initial.src || initial.src === primaryUrl || initial.currentSrc === primaryUrl)) {
+            const lowerPrimary = _ReflectApply(_StringToLowerCase, primaryUrl, []) as string;
+            const isDataOrBlob =
+              (_ReflectApply(_StringStartsWith, lowerPrimary, ["data:"]) as boolean) ||
+              (_ReflectApply(_StringStartsWith, lowerPrimary, ["blob:"]) as boolean);
+            if (!isDataOrBlob) {
+              const loadedDims = readDimPair(this, origImgNatWidthGet, origImgNatHeightGet);
+              if (loadedDims) {
+                try {
+                  assertSourceAreaWithinLimit(this, "HTMLImageElement.decode", loadedDims);
+                } catch (err) {
+                  return _PromiseReject(err);
+                }
+                return _ReflectApply(origDecode, this, []) as Promise<void>;
+              }
+            }
+          }
+
+          const urlsToInspect: string[] = [];
+          const addUniqueUrl = (u: string): void => {
+            if (!u) return;
+            for (let i = 0; i < urlsToInspect.length; i++) {
+              if (urlsToInspect[i] === u) return;
+            }
+            urlsToInspect[urlsToInspect.length] = u;
+          };
+          addUniqueUrl(primaryUrl);
+          addUniqueUrl(initial.src);
+          if (initial.srcset) {
+            let baseUri = "";
+            if (_NodeBaseUriGet) {
+              try {
+                baseUri = _String(_ReflectApply(_NodeBaseUriGet, this, []));
+              } catch {
+                baseUri = "";
+              }
+            }
+            const candidates = parseSrcsetCandidates(initial.srcset, baseUri);
+            if (!candidates) {
+              return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect pending srcset image source."));
+            }
+            for (let i = 0; i < candidates.length; i++) addUniqueUrl(candidates[i]);
+          }
+          if (urlsToInspect.length === 0) {
+            return _ReflectApply(origDecode, this, []) as Promise<void>;
+          }
+
+          // Inspect candidate URLs sequentially under a single shared aggregate byte budget (MAX_IMAGE_BLOB_BYTES)
+          // so multi-candidate srcset lists cannot amplify inspection reads beyond the per-decode limit.
+          let remainingDecodeBytes = MAX_IMAGE_BLOB_BYTES;
+          const inspectOneUrl = (url: string): Promise<void> | null => {
+            const lower = _ReflectApply(_StringToLowerCase, url, []) as string;
+            if (_ReflectApply(_StringStartsWith, lower, ["data:"])) {
+              const decoded = decodeDataUrlBytes(url, remainingDecodeBytes);
+              if (!decoded.ok) {
+                return _PromiseReject(new _RangeError(`HTMLImageElement.decode rejected: ${decoded.reason}.`));
+              }
+              remainingDecodeBytes -= decoded.bytes.length;
+              try {
+                validateDecodedRasterBytes(decoded.bytes);
+              } catch (err) {
+                return _PromiseReject(err);
+              }
+              return null;
+            }
+            if (_ReflectApply(_StringStartsWith, lower, ["blob:"])) {
+              let backing: Blob | undefined;
+              if (_WeakRefDeref) {
+                const entry = _ReflectApply(_WeakMapGet, imgBackingBlob, [this]) as
+                  | { url: string; ref: WeakRef<Blob> }
+                  | undefined;
+                const ref =
+                  (entry && entry.url === url ? entry.ref : undefined) ??
+                  (_ReflectApply(_MapGet, blobUrlMap, [url]) as WeakRef<Blob> | undefined);
+                if (ref) backing = _ReflectApply(_WeakRefDeref, ref, []) as Blob | undefined;
+              }
+              const lenP =
+                backing && _blobSizeGet && _blobArrayBuffer
+                  ? inspectBoundedBackingBlob(backing, remainingDecodeBytes)
+                  : inspectBoundedFetchBytes(url, remainingDecodeBytes, true);
+              return _ReflectApply(_PromiseThen, lenP, [
+                (byteLen: number) => {
+                  remainingDecodeBytes -= byteLen;
+                },
+              ]) as Promise<void>;
+            }
+            return _ReflectApply(_PromiseThen, inspectBoundedFetchBytes(url, remainingDecodeBytes, false), [
+              (byteLen: number) => {
+                remainingDecodeBytes -= byteLen;
+              },
+            ]) as Promise<void>;
+          };
+
+          const runFrom = (idx: number): Promise<void> | null => {
+            for (let i = idx; i < urlsToInspect.length; i++) {
+              const stepP = inspectOneUrl(urlsToInspect[i]);
+              if (stepP) {
+                const nextIdx = i + 1;
+                return _ReflectApply(_PromiseThen, stepP, [
+                  () => {
+                    assertImgSourceUnchanged(this, initial, urlsToInspect);
+                    return runFrom(nextIdx);
+                  },
+                ]) as Promise<void>;
+              }
+            }
+            return null;
+          };
+
+          const inspectChain = runFrom(0);
+          if (!inspectChain) {
+            return _ReflectApply(origDecode, this, []) as Promise<void>;
+          }
+          const finalPromise = _ReflectApply(_PromiseThen, inspectChain, [
+            () => {
+              assertImgSourceUnchanged(this, initial, urlsToInspect);
+              assertSourceAreaWithinLimit(this, "HTMLImageElement.decode");
+              return _ReflectApply(origDecode, this, []);
+            },
+          ]) as Promise<void>;
+          const inFlightEntry = {
+            src: initial.src,
+            currentSrc: initial.currentSrc,
+            srcset: initial.srcset,
+            promise: finalPromise,
+          };
+          _ReflectApply(_WeakMapSet, inFlightImgDecodes, [this, inFlightEntry]);
+          const clearInFlight = (): void => {
+            if (_ReflectApply(_WeakMapGet, inFlightImgDecodes, [this]) === inFlightEntry) {
+              _ReflectApply(_WeakMapDelete, inFlightImgDecodes, [this]);
+            }
+          };
+          _ReflectApply(_PromiseThen, finalPromise, [clearInFlight, clearInFlight]);
+          return finalPromise;
+        },
+      });
+    }
+  }
+
   // --- DOM canvas width/height attribute clamping ---
 
   const origAttrValueDesc = AttrCtor ? _ObjectGetOwnPropertyDescriptor(AttrCtor.prototype, "value") : undefined;
@@ -1360,6 +2667,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               throw err;
             }
           }
+          if (
+            hasNativeGetter(this, origImgNatWidthGet) &&
+            _ReflectApply(_StringToLowerCase, nameStr, []) === "src"
+          ) {
+            const valStr = _String(value);
+            recordImgBlobSrc(this, valStr);
+            return _ReflectApply(origSetAttr, this, [nameStr, valStr]);
+          }
           return _ReflectApply(origSetAttr, this, [nameStr, value]);
         },
       });
@@ -1386,6 +2701,15 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               update.rollback();
               throw err;
             }
+          }
+          if (
+            !nsStr &&
+            hasNativeGetter(this, origImgNatWidthGet) &&
+            _ReflectApply(_StringToLowerCase, nameStr, []) === "src"
+          ) {
+            const valStr = _String(value);
+            recordImgBlobSrc(this, valStr);
+            return _ReflectApply(origSetAttrNS, this, [nsStr, nameStr, valStr]);
           }
           return _ReflectApply(origSetAttrNS, this, [nsStr, nameStr, value]);
         },
@@ -1571,12 +2895,25 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
   const texLevelBytes = new _WeakMap<object, Map<string, number>>();
   const deletedResources = new _WeakSet<object>();
+  const resourceOwner = new _WeakMap<object, object>();
+  const vaoExtOwner = new _WeakMap<object, object>();
   const containerSlots = new _WeakMap<object, Map<string, object>>();
   const containerWeakRef = new _WeakMap<object, WeakRef<object>>();
   const resourceRetainers = new _WeakMap<object, Set<WeakRef<object>>>();
   const hasOesVaoExt = new _WeakSet<object>();
   const hasDrawBuffersExt = new _WeakSet<object>();
   const wrappedVaoExts = new _WeakSet<object>();
+
+  const trackResourceOwner = (ctx: unknown, obj: unknown): void => {
+    if (ctx && typeof ctx === "object" && obj && typeof obj === "object") {
+      _ReflectApply(_WeakMapSet, resourceOwner, [obj as object, ctx as object]);
+    }
+  };
+  const canDeleteOnContext = (ctx: unknown, obj: unknown): boolean => {
+    if (!ctx || typeof ctx !== "object" || !obj || typeof obj !== "object") return false;
+    const owner = _ReflectApply(_WeakMapGet, resourceOwner, [obj as object]);
+    return owner === undefined || owner === ctx;
+  };
 
   const getContainerRef = (container: object): WeakRef<object> | null => {
     if (!_WeakRef) return null;
@@ -1741,6 +3078,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       getIndexedParamDesc && typeof getIndexedParamDesc.value === "function"
         ? (getIndexedParamDesc.value as (target: number, index: number) => unknown)
         : null;
+    const isTfDesc = isWebGL2 ? _ObjectGetOwnPropertyDescriptor(proto, "isTransformFeedback") : undefined;
+    const origIsTransformFeedback =
+      isTfDesc && typeof isTfDesc.value === "function" ? (isTfDesc.value as (tf: unknown) => boolean) : null;
 
     const isQueryValidFbAttachment = (ctx: unknown, attachment: number): boolean => {
       if (
@@ -1868,7 +3208,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       if (!origGetParam || bindingEnum === null) return null;
       try {
         const obj = _ReflectApply(origGetParam, ctx, [bindingEnum]);
-        return obj && typeof obj === "object" ? (obj as object) : null;
+        if (obj && typeof obj === "object") {
+          trackResourceOwner(ctx, obj);
+          return obj as object;
+        }
+        return null;
       } catch {
         return null;
       }
@@ -1884,6 +3228,25 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         value: wrapper(desc.value as (...args: unknown[]) => unknown),
       });
     };
+
+    // Track exact owning context for every created GPU resource and container object so
+    // cross-context `gl2.delete*(resFromGl1)` no-ops can never drop VRAM accounting.
+    for (const createMethod of [
+      "createTexture",
+      "createRenderbuffer",
+      "createBuffer",
+      "createFramebuffer",
+      "createVertexArray",
+      "createTransformFeedback",
+    ] as const) {
+      wrapMethod(createMethod, (orig) => {
+        return function (this: unknown) {
+          const obj = _ReflectApply(orig, this, arguments);
+          trackResourceOwner(this, obj);
+          return obj;
+        };
+      });
+    }
 
     wrapMethod("texImage2D", (orig) => {
       return function (this: unknown, ...args: unknown[]) {
@@ -2498,11 +3861,30 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             if (this && typeof this === "object") _ReflectApply(_WeakSetAdd, hasDrawBuffersExt, [this as object]);
           }
           if (ext && typeof ext === "object" && lowerName === "oes_vertex_array_object") {
-            if (this && typeof this === "object") _ReflectApply(_WeakSetAdd, hasOesVaoExt, [this as object]);
+            if (this && typeof this === "object") {
+              _ReflectApply(_WeakSetAdd, hasOesVaoExt, [this as object]);
+              _ReflectApply(_WeakMapSet, vaoExtOwner, [ext as object, this as object]);
+            }
             const extProto = _ObjectGetPrototypeOf(ext) as object | null;
             const target = extProto && extProto !== Object.prototype ? extProto : (ext as object);
             if (!_ReflectApply(_WeakSetHas, wrappedVaoExts, [target])) {
               _ReflectApply(_WeakSetAdd, wrappedVaoExts, [target]);
+              const createDesc = _ObjectGetOwnPropertyDescriptor(target, "createVertexArrayOES");
+              if (createDesc && typeof createDesc.value === "function" && createDesc.configurable !== false) {
+                const origCreate = createDesc.value as () => unknown;
+                _ObjectDefineProperty(target, "createVertexArrayOES", {
+                  configurable: false,
+                  writable: false,
+                  enumerable: createDesc.enumerable ?? true,
+                  value(this: unknown) {
+                    const vao = _ReflectApply(origCreate, this, arguments);
+                    const ownerCtx =
+                      this && typeof this === "object" ? _ReflectApply(_WeakMapGet, vaoExtOwner, [this as object]) : undefined;
+                    trackResourceOwner(ownerCtx, vao);
+                    return vao;
+                  },
+                });
+              }
               const delDesc = _ObjectGetOwnPropertyDescriptor(target, "deleteVertexArrayOES");
               if (delDesc && typeof delDesc.value === "function" && delDesc.configurable !== false) {
                 const origDel = delDesc.value as (vao: unknown) => void;
@@ -2512,7 +3894,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                   enumerable: delDesc.enumerable ?? true,
                   value(this: unknown, vao: unknown) {
                     const r = _ReflectApply(origDel, this, arguments);
-                    releaseContainer(vao);
+                    const ownerCtx =
+                      this && typeof this === "object" ? _ReflectApply(_WeakMapGet, vaoExtOwner, [this as object]) : undefined;
+                    if (canDeleteOnContext(ownerCtx, vao)) {
+                      releaseContainer(vao);
+                    }
                     return r;
                   },
                 });
@@ -2528,6 +3914,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       wrapMethod(delContainer, (orig) => {
         return function (this: unknown, obj: unknown) {
           const res = _ReflectApply(orig, this, arguments);
+          if (!canDeleteOnContext(this, obj)) return res;
+          // Per OpenGL ES 3.0 / WebGL2 spec, deleteTransformFeedback fails with INVALID_OPERATION
+          // while the TransformFeedback is active (including paused), leaving it alive and retaining
+          // its bound buffers in VRAM. Verify via isTransformFeedback() without consuming getError().
+          if (delContainer === "deleteTransformFeedback" && origIsTransformFeedback) {
+            try {
+              if (_ReflectApply(origIsTransformFeedback, this, [obj])) return res;
+            } catch {
+              return res;
+            }
+          }
           releaseContainer(obj);
           return res;
         };
@@ -2538,7 +3935,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       wrapMethod(delMethod, (orig) => {
         return function (this: unknown, obj: unknown) {
           const res = _ReflectApply(orig, this, arguments);
-          if (obj && typeof obj === "object") {
+          if (obj && typeof obj === "object" && canDeleteOnContext(this, obj)) {
             _ReflectApply(_WeakSetAdd, deletedResources, [obj]);
             // Per OpenGL ES spec, deleting an object detaches it from currently bound containers
             // on this context, but unbound FBOs/VAOs/TransformFeedbacks continue retaining its VRAM.

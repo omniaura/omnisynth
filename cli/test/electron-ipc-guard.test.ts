@@ -78,7 +78,11 @@ import { buildBudgetedResponse, parseResponseContentEncoding, readBoundedIncomin
 import { cachedFetch, createAssetFetchBudget, MAX_CACHE_STATS_ENTRIES, type CacheStats } from "../samples.ts";
 import {
   createByteBudget,
+  decodeDataUrlBytes,
   estimateWebglMipChainBytes,
+  inspectEncodedImageDimensions,
+  installGraphicsAllocationGuards,
+  MAX_IMAGE_BLOB_BYTES,
   webglBytesPerPixel,
 } from "../../shared/graphics-budget.ts";
 import { analyzeAudio, MAX_ANALYSIS_AUDIO_SAMPLES } from "../../src/lib/audio-analysis.ts";
@@ -2862,9 +2866,13 @@ test("Pass 19 hardening: MP3/ADTS APETAGEX smuggling, MP4 forged timescale/stts/
     sttsBody.writeUInt32BE(opts.sttsCount, 8);
     sttsBody.writeUInt32BE(opts.sttsDelta, 12);
     const stts = box("stts", sttsBody);
-    const stszBody = Buffer.alloc(12);
-    stszBody.writeUInt32BE(opts.stszFixed ?? 0, 4);
+    const stszFixed = opts.stszFixed ?? 0;
+    const stszBody = Buffer.alloc(stszFixed > 0 ? 12 : 12 + opts.stszCount * 4);
+    stszBody.writeUInt32BE(stszFixed, 4);
     stszBody.writeUInt32BE(opts.stszCount, 8);
+    if (stszFixed === 0) {
+      for (let i = 0; i < opts.stszCount; i++) stszBody.writeUInt32BE(64, 12 + i * 4);
+    }
     const stsz = box("stsz", stszBody);
     const stbl = box("stbl", stsd, stts, stsz);
     const minf = box("minf", stbl);
@@ -3011,4 +3019,367 @@ test("Pass 19 hardening: MP3/ADTS APETAGEX smuggling, MP4 forged timescale/stts/
   // 4. AudioWorkletNode constants are positive and bounded.
   assert.ok(AUDIO_WORKLET_NODE_SAMPLES_PER_CHANNEL >= 1024);
   assert.equal(MAX_AUDIO_WORKLET_NODE_BUSES, 32);
+});
+
+test("Pass 20: streaming WAV, WAVE_FORMAT_EXTENSIBLE/MP3-in-WAV, QuickTime wave>esds MP4, and pre-decode image header inspection", () => {
+  const box = (type: string, body: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(8 + body.length);
+    new DataView(out.buffer).setUint32(0, out.length, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(body, 8);
+    return out;
+  };
+  const concatU8 = (...parts: Uint8Array[]): Uint8Array => {
+    const total = parts.reduce((n, p) => n + p.length, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  };
+
+  // 1a. Streaming WAV (`data.size === 0` or non-RF64 `data.size === 0xffffffff`) must estimate remaining payload to EOF.
+  {
+    const makeStreamingWav = (dataSize: number, payloadLen: number): Uint8Array => {
+      const wav = new Uint8Array(44 + payloadLen);
+      const dv = new DataView(wav.buffer);
+      wav.set([0x52, 0x49, 0x46, 0x46], 0);
+      dv.setUint32(4, dataSize === 0 ? 36 : 0xffffffff, true);
+      wav.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8);
+      dv.setUint32(16, 16, true);
+      dv.setUint16(20, 1, true); // PCM
+      dv.setUint16(22, 1, true); // mono
+      dv.setUint32(24, 8000, true); // 8 kHz -> 6x resample to 48 kHz
+      dv.setUint32(28, 8000, true);
+      dv.setUint16(32, 1, true);
+      dv.setUint16(34, 8, true);
+      wav.set([0x64, 0x61, 0x74, 0x61], 36);
+      dv.setUint32(40, dataSize, true);
+      wav.fill(0x80, 44);
+      return wav;
+    };
+    const stream0 = makeStreamingWav(0, 400_000);
+    const est0 = estimateEncodedAudioSamples(stream0, 32_000_000, 48_000);
+    assert.equal(est0.ok, true);
+    assert.equal(est0.samples, 2_400_000, "streaming WAV data.size=0 must count remaining bytes to EOF");
+    assert.equal(estimateEncodedAudioSamples(stream0, 1_000_000, 48_000).ok, false);
+
+    const streamFF = makeStreamingWav(0xffffffff, 400_000);
+    const estFF = estimateEncodedAudioSamples(streamFF, 32_000_000, 48_000);
+    assert.equal(estFF.ok, true);
+    assert.equal(estFF.samples, 2_400_000, "non-RF64 WAV data.size=0xffffffff must count remaining bytes to EOF");
+  }
+
+  // 1b. WAVE_FORMAT_EXTENSIBLE (0xfffe) must resolve SubFormat GUID: valid PCM passes, MP3 (0x0055) parses
+  // actual MPEG frames regardless of forged fmt.sr/bps, and unknown SubFormat / truncated fmt fail closed.
+  {
+    // MPEG-2.5 Layer 3, 8 kbps (brIdx=1), 8000 Hz (srIdx=2), stereo (chMode=0), pad=0 -> frameSize = 72 bytes, 576*2*6 = 6912 samples/frame @ 48kHz.
+    const mp3Frame = new Uint8Array(72);
+    mp3Frame.set([0xff, 0xe3, 0x18, 0x00], 0);
+    const mp3Payload = concatU8(...Array.from({ length: 100 }, () => mp3Frame)); // 100 frames = 691,200 resampled samples!
+
+    const makeExtWav = (subFormatTag: number, sr: number, bps: number, payload: Uint8Array, badGuid = false): Uint8Array => {
+      const fmtSize = 40;
+      const wav = new Uint8Array(12 + 8 + fmtSize + 8 + payload.length);
+      const dv = new DataView(wav.buffer);
+      wav.set([0x52, 0x49, 0x46, 0x46], 0);
+      dv.setUint32(4, wav.length - 8, true);
+      wav.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8);
+      dv.setUint32(16, fmtSize, true);
+      dv.setUint16(20, 0xfffe, true); // WAVE_FORMAT_EXTENSIBLE
+      dv.setUint16(22, 1, true);
+      dv.setUint32(24, sr, true);
+      dv.setUint32(28, 2000, true);
+      dv.setUint16(32, Math.max(1, bps / 8), true);
+      dv.setUint16(34, bps, true);
+      dv.setUint16(36, 22, true);
+      dv.setUint16(38, bps, true);
+      dv.setUint32(40, 4, true);
+      dv.setUint32(44, subFormatTag, true);
+      dv.setUint16(48, 0x0000, true);
+      dv.setUint16(50, badGuid ? 0x0099 : 0x0010, true);
+      wav.set([0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71], 52);
+      wav.set([0x64, 0x61, 0x74, 0x61], 60);
+      dv.setUint32(64, payload.length, true);
+      wav.set(payload, 68);
+      return wav;
+    };
+
+    const validExtPcm = makeExtWav(0x0001, 48000, 16, new Uint8Array(2000));
+    const pcmEst = estimateEncodedAudioSamples(validExtPcm, 32_000_000, 48_000);
+    assert.equal(pcmEst.ok, true);
+    assert.equal(pcmEst.samples, 1000, "valid WAVE_FORMAT_EXTENSIBLE PCM must estimate accurately");
+
+    // Forged fmt.sr=48000, bps=64 hiding 8kHz stereo MP3 (SubFormat=0x0055): must compute real 691,200 MP3 samples, not 900!
+    const forgedExtMp3 = makeExtWav(0x0055, 48000, 64, mp3Payload);
+    const extMp3Est = estimateEncodedAudioSamples(forgedExtMp3, 32_000_000, 48_000);
+    assert.equal(extMp3Est.ok, true);
+    assert.equal(extMp3Est.samples, 691_200, "WAVE_FORMAT_EXTENSIBLE MP3 must parse actual MPEG frames");
+    assert.equal(estimateEncodedAudioSamples(forgedExtMp3, 500_000, 48_000).ok, false);
+
+    // Plain 0x0055 MP3-in-WAV with forged fmt.sr=48000 must also parse actual MPEG frames.
+    const plainMp3Wav = new Uint8Array(44 + mp3Payload.length);
+    const pdv = new DataView(plainMp3Wav.buffer);
+    plainMp3Wav.set([0x52, 0x49, 0x46, 0x46], 0);
+    pdv.setUint32(4, plainMp3Wav.length - 8, true);
+    plainMp3Wav.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8);
+    pdv.setUint32(16, 16, true);
+    pdv.setUint16(20, 0x0055, true);
+    pdv.setUint16(22, 1, true);
+    pdv.setUint32(24, 48000, true);
+    pdv.setUint32(28, 2000, true);
+    pdv.setUint16(32, 1, true);
+    pdv.setUint16(34, 0, true);
+    plainMp3Wav.set([0x64, 0x61, 0x74, 0x61], 36);
+    pdv.setUint32(40, mp3Payload.length, true);
+    plainMp3Wav.set(mp3Payload, 44);
+    const plainMp3Est = estimateEncodedAudioSamples(plainMp3Wav, 32_000_000, 48_000);
+    assert.equal(plainMp3Est.ok, true);
+    assert.equal(plainMp3Est.samples, 691_200);
+
+    // Unknown SubFormat GUID / unsupported compressed WAV codec must fail closed.
+    assert.equal(estimateEncodedAudioSamples(makeExtWav(0x0001, 48000, 16, new Uint8Array(100), true), 32_000_000, 48_000).ok, false);
+    assert.equal(estimateEncodedAudioSamples(makeExtWav(0xf1ac, 48000, 16, new Uint8Array(100)), 32_000_000, 48_000).ok, false);
+  }
+
+  // 2. QuickTime MOV `wave > esds` inside stsd must be traversed so low codec sample rate (8 kHz) and PCE fail-closed apply.
+  {
+    const makeEsds = (aot: number, srIdx: number, chCfg: number): Uint8Array => {
+      const b0 = ((aot & 0x1f) << 3) | ((srIdx >> 1) & 0x07);
+      const b1 = ((srIdx & 0x01) << 7) | ((chCfg & 0x0f) << 3);
+      const decSpec = new Uint8Array([0x05, 0x02, b0, b1]);
+      const decCfg = concatU8(new Uint8Array([0x04, 13 + decSpec.length, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), decSpec);
+      const esDescr = concatU8(new Uint8Array([0x03, 3 + decCfg.length, 0, 1, 0]), decCfg);
+      return box("esds", concatU8(new Uint8Array(4), esDescr));
+    };
+    const makeWaveMov = (esdsBox: Uint8Array, stszCount = 200): Uint8Array => {
+      const ftyp = box("ftyp", new Uint8Array([0x71, 0x74, 0x20, 0x20, 0, 0, 0, 0]));
+      const mvhdBody = new Uint8Array(20);
+      new DataView(mvhdBody.buffer).setUint32(12, 48000, false);
+      new DataView(mvhdBody.buffer).setUint32(16, 48000, false);
+      const mdhdBody = new Uint8Array(20);
+      new DataView(mdhdBody.buffer).setUint32(12, 48000, false);
+      new DataView(mdhdBody.buffer).setUint32(16, 48000, false);
+      const hdlrBody = new Uint8Array(12);
+      hdlrBody.set([0x73, 0x6f, 0x75, 0x6e], 8);
+      const waveBox = box("wave", concatU8(box("frma", new Uint8Array([0x6d, 0x70, 0x34, 0x61])), esdsBox));
+      const entryHdr = new Uint8Array(36);
+      const edv = new DataView(entryHdr.buffer);
+      edv.setUint32(0, 36 + waveBox.length, false);
+      entryHdr.set([0x6d, 0x70, 0x34, 0x61], 4); // mp4a
+      edv.setUint16(24, 1, false); // forged channels = 1
+      edv.setUint16(32, 48000, false); // forged sr = 48000 (while wave>esds is 8000 Hz!)
+      const stsd = box("stsd", concatU8(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), entryHdr, waveBox));
+      const sttsBody = new Uint8Array(16);
+      new DataView(sttsBody.buffer).setUint32(4, 1, false);
+      new DataView(sttsBody.buffer).setUint32(8, stszCount, false);
+      new DataView(sttsBody.buffer).setUint32(12, 1024, false);
+      const stszBody = new Uint8Array(12);
+      new DataView(stszBody.buffer).setUint32(4, 32, false);
+      new DataView(stszBody.buffer).setUint32(8, stszCount, false);
+      const stbl = box("stbl", concatU8(stsd, box("stts", sttsBody), box("stsz", stszBody)));
+      return concatU8(ftyp, box("moov", concatU8(box("mvhd", mvhdBody), box("trak", box("mdia", concatU8(box("mdhd", mdhdBody), box("hdlr", hdlrBody), box("minf", stbl)))))));
+    };
+    // AAC-LC 8 kHz (srIdx=11) 5.1 (chCfg=6) inside wave>esds: 200 * 2048 (SBR guard for <=24kHz) * 6ch * 6x resample = 14,745,600 samples!
+    const mov8k = makeWaveMov(makeEsds(2, 11, 6), 200);
+    const est8k = estimateEncodedAudioSamples(mov8k, 32_000_000, 48_000);
+    assert.equal(est8k.ok, true);
+    assert.ok(est8k.samples >= 14_000_000, `wave>esds 8kHz 5.1 must include 6x resample, got ${est8k.samples}`);
+    assert.equal(estimateEncodedAudioSamples(mov8k, 5_000_000, 48_000).ok, false);
+
+    // PCE (chCfg=0) hidden inside QuickTime wave>esds must fail closed.
+    const movPce = makeWaveMov(makeEsds(2, 3, 0), 10);
+    assert.equal(estimateEncodedAudioSamples(movPce, 32_000_000, 48_000).ok, false, "wave>esds PCE must fail closed");
+  }
+
+  // 3. inspectEncodedImageDimensions parses PNG, GIF, JPEG, WebP (VP8/VP8L/VP8X), BMP, ICO (incl. embedded PNG),
+  // and AVIF (`ispe`), and fails closed on SVG and unrecognized/truncated binaries.
+  {
+    assert.equal(MAX_IMAGE_BLOB_BYTES, 50 * 1024 * 1024);
+
+    // PNG 16384x16384
+    const png = new Uint8Array(33);
+    png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52], 0);
+    new DataView(png.buffer).setUint32(16, 16384, false);
+    new DataView(png.buffer).setUint32(20, 16384, false);
+    assert.deepEqual(inspectEncodedImageDimensions(png), { ok: true, width: 16384, height: 16384, format: "png" });
+
+    // GIF89a with small 16x16 logical screen but oversized 8192x8192 sub-frame descriptor
+    const gif = new Uint8Array(24);
+    gif.set([0x47, 0x49, 0x46, 0x38, 0x39, 0x61], 0);
+    const gdv = new DataView(gif.buffer);
+    gdv.setUint16(6, 16, true);
+    gdv.setUint16(8, 16, true);
+    gif[13] = 0x2c;
+    gdv.setUint16(18, 8192, true);
+    gdv.setUint16(20, 8192, true);
+    assert.deepEqual(inspectEncodedImageDimensions(gif), { ok: true, width: 8192, height: 8192, format: "gif" });
+
+    // JPEG SOF0 12000x9000
+    const jpg = new Uint8Array([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x23, 0x28, 0x2e, 0xe0, 0x01, 0x00, 0x00, 0x00, 0xff, 0xd9]);
+    assert.deepEqual(inspectEncodedImageDimensions(jpg), { ok: true, width: 12000, height: 9000, format: "jpeg" });
+
+    // WebP VP8X 10000x8000
+    const webp = new Uint8Array(30);
+    webp.set([0x52, 0x49, 0x46, 0x46], 0);
+    new DataView(webp.buffer).setUint32(4, 22, true);
+    webp.set([0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58], 8);
+    new DataView(webp.buffer).setUint32(16, 10, true);
+    const w1 = 10000 - 1;
+    const h1 = 8000 - 1;
+    webp[24] = w1 & 0xff;
+    webp[25] = (w1 >> 8) & 0xff;
+    webp[26] = (w1 >> 16) & 0xff;
+    webp[27] = h1 & 0xff;
+    webp[28] = (h1 >> 8) & 0xff;
+    webp[29] = (h1 >> 16) & 0xff;
+    assert.deepEqual(inspectEncodedImageDimensions(webp), { ok: true, width: 10000, height: 8000, format: "webp" });
+
+    // BMP BITMAPINFOHEADER 6000x-7000 (top-down negative height)
+    const bmp = new Uint8Array(54);
+    bmp.set([0x42, 0x4d], 0);
+    const bdv = new DataView(bmp.buffer);
+    bdv.setUint32(14, 40, true);
+    bdv.setInt32(18, 6000, true);
+    bdv.setInt32(22, -7000, true);
+    assert.deepEqual(inspectEncodedImageDimensions(bmp), { ok: true, width: 6000, height: 7000, format: "bmp" });
+
+    // ICO claiming 16x16 in directory but embedding a 16384x16384 PNG payload (including forged imgSize = 0)
+    const ico = new Uint8Array(6 + 16 + png.length);
+    const idv = new DataView(ico.buffer);
+    idv.setUint16(2, 1, true);
+    idv.setUint16(4, 1, true);
+    ico[6] = 16;
+    ico[7] = 16;
+    idv.setUint32(6 + 8, png.length, true);
+    idv.setUint32(6 + 12, 22, true);
+    ico.set(png, 22);
+    assert.deepEqual(inspectEncodedImageDimensions(ico), { ok: true, width: 16384, height: 16384, format: "ico" });
+    idv.setUint32(6 + 8, 0, true);
+    assert.deepEqual(inspectEncodedImageDimensions(ico), { ok: true, width: 16384, height: 16384, format: "ico" });
+
+    // Duplicate WAV fmt chunk must fail closed so a trailing fake PCM fmt cannot shadow an earlier MP3/8kHz fmt.
+    const dupFmtWav = new Uint8Array(44 + 24);
+    const ddv = new DataView(dupFmtWav.buffer);
+    dupFmtWav.set([0x52, 0x49, 0x46, 0x46], 0);
+    ddv.setUint32(4, dupFmtWav.length - 8, true);
+    dupFmtWav.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8);
+    ddv.setUint32(16, 16, true);
+    ddv.setUint16(20, 1, true);
+    ddv.setUint16(22, 1, true);
+    ddv.setUint32(24, 8000, true);
+    ddv.setUint32(28, 8000, true);
+    ddv.setUint16(32, 1, true);
+    ddv.setUint16(34, 8, true);
+    dupFmtWav.set([0x64, 0x61, 0x74, 0x61], 36);
+    ddv.setUint32(40, 0, true);
+    // Re-run with finite data=0 + second fmt chunk (make data=2 bytes so parser reaches second fmt).
+    const dupFmtWav2 = new Uint8Array(46 + 24);
+    dupFmtWav2.set(dupFmtWav.subarray(0, 44), 0);
+    const ddv2 = new DataView(dupFmtWav2.buffer);
+    ddv2.setUint32(4, dupFmtWav2.length - 8, true);
+    ddv2.setUint32(40, 2, true);
+    dupFmtWav2.set(dupFmtWav.subarray(12, 36), 46);
+    assert.equal(estimateEncodedAudioSamples(dupFmtWav2, 32_000_000, 48_000).ok, false, "duplicate WAV fmt chunk must fail closed");
+
+    // AVIF with meta > iprp > ipco > ispe (16384x16384)
+    const ispeBody = new Uint8Array(12);
+    new DataView(ispeBody.buffer).setUint32(4, 16384, false);
+    new DataView(ispeBody.buffer).setUint32(8, 16384, false);
+    const avif = concatU8(
+      box("ftyp", new Uint8Array([0x61, 0x76, 0x69, 0x66, 0, 0, 0, 0])),
+      box("meta", concatU8(new Uint8Array(4), box("iprp", box("ipco", box("ispe", ispeBody))))),
+    );
+    assert.deepEqual(inspectEncodedImageDimensions(avif), { ok: true, width: 16384, height: 16384, format: "avif" });
+
+    // SVG and unknown binary fail closed
+    const svgRes = inspectEncodedImageDimensions(new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>'));
+    assert.equal(svgRes.ok, false);
+    if (!svgRes.ok) assert.equal(svgRes.isSvg, true);
+    assert.equal(inspectEncodedImageDimensions(new Uint8Array([0x01, 0x02, 0x03, 0x04, 0x05])).ok, false);
+
+    // 4. decodeDataUrlBytes preserves raw percent-encoded octets (valid & invalid UTF-8) and rejects malformed/oversized inputs.
+    const utf8Pct = decodeDataUrlBytes("data:application/octet-stream,%C3%A9", 1024);
+    assert.equal(utf8Pct.ok, true);
+    if (utf8Pct.ok) assert.deepEqual(Array.from(utf8Pct.bytes), [0xc3, 0xa9]);
+    const pngMagicPct = decodeDataUrlBytes("data:image/png,%89%50%4E%47", 1024);
+    assert.equal(pngMagicPct.ok, true);
+    if (pngMagicPct.ok) assert.deepEqual(Array.from(pngMagicPct.bytes), [0x89, 0x50, 0x4e, 0x47]);
+    assert.equal(decodeDataUrlBytes("data:image/png,%ZZ", 1024).ok, false);
+    assert.equal(decodeDataUrlBytes("data:image/png,%8", 1024).ok, false);
+    assert.equal(decodeDataUrlBytes("data:image/png,\u2603", 1024).ok, false);
+    assert.equal(decodeDataUrlBytes("data:image/png,12345", 4).ok, false);
+
+    // 5. Unowned WebGL containers/resources (when create* descriptor is non-configurable) release cleanly on delete,
+    // while known foreign-context objects remain protected from cross-context deletion.
+    const origWebGL = (globalThis as Record<string, unknown>).WebGLRenderingContext;
+    try {
+      class MockWebGL {
+        boundTex: object | null = null;
+        boundFb: object | null = null;
+        attachedTex: object | null = null;
+        getParameter(p: number) {
+          if (p === 0x8069 /* TEXTURE_BINDING_2D */) return this.boundTex;
+          if (p === 0x8ca6 /* FRAMEBUFFER_BINDING */) return this.boundFb;
+          return null;
+        }
+        getFramebufferAttachmentParameter(_t: number, _a: number, pname: number) {
+          if (pname === 0x8cd0) return this.attachedTex ? 0x1702 : 0;
+          if (pname === 0x8cd1) return this.attachedTex;
+          return 0;
+        }
+        texImage2D() {}
+        framebufferTexture2D(_t: number, _a: number, _tt: number, tex: object | null, _level: number) {
+          this.attachedTex = tex;
+        }
+        deleteTexture() {}
+        deleteFramebuffer() {}
+      }
+      // Make createFramebuffer non-configurable so its creator wrapper cannot be installed.
+      Object.defineProperty(MockWebGL.prototype, "createFramebuffer", {
+        configurable: false,
+        writable: false,
+        value() {
+          return { kind: "unowned-fb" };
+        },
+      });
+      Object.defineProperty(MockWebGL.prototype, "createTexture", {
+        configurable: true,
+        writable: true,
+        value() {
+          return { kind: "owned-tex" };
+        },
+      });
+      (globalThis as Record<string, unknown>).WebGLRenderingContext = MockWebGL;
+      const { webgl } = installGraphicsAllocationGuards({ maxLiveWebglBytes: 128 * 1024 * 1024 });
+      const ctx1 = new MockWebGL() as MockWebGL & { createFramebuffer(): object; createTexture(): object };
+      const ctx2 = new MockWebGL() as MockWebGL & { createFramebuffer(): object; createTexture(): object };
+      const tex1 = ctx1.createTexture();
+      const fbUnowned = ctx1.createFramebuffer();
+      ctx1.boundTex = tex1;
+      (ctx1.texImage2D as (...a: unknown[]) => void)(0x0de1, 0, 0x1908, 1024, 1024, 0, 0x1908, 0x1401, null);
+      assert.equal(webgl.liveBytes(), 1024 * 1024 * 4);
+      ctx1.boundFb = fbUnowned;
+      ctx1.framebufferTexture2D(0x8d40, 0x8ce0, 0x0de1, tex1, 0);
+      ctx1.boundFb = null;
+      (ctx2.deleteTexture as (t: object) => void)(tex1);
+      assert.equal(webgl.liveBytes(), 1024 * 1024 * 4, "foreign context deleteTexture must not release VRAM");
+      (ctx1.deleteTexture as (t: object) => void)(tex1);
+      assert.equal(webgl.liveBytes(), 1024 * 1024 * 4, "unbound FBO must still retain deleted texture VRAM");
+      // Also test a truly unowned FBO (never seen by createFramebuffer or getBound) that was recorded only in containerSlots?
+      // Here fbUnowned was observed via getBound on ctx1 -> owned by ctx1, so ctx2.deleteFramebuffer(fbUnowned) is blocked
+      // while ctx1.deleteFramebuffer(fbUnowned) releases!
+      (ctx2.deleteFramebuffer as (f: object) => void)(fbUnowned);
+      assert.equal(webgl.liveBytes(), 1024 * 1024 * 4, "foreign context deleteFramebuffer must not release retained VRAM");
+      (ctx1.deleteFramebuffer as (f: object) => void)(fbUnowned);
+      assert.equal(webgl.liveBytes(), 0, "owning context deleteFramebuffer must release retained VRAM");
+      // Also verify deleteFramebuffer(null) is a safe no-op.
+      (ctx1.deleteFramebuffer as (f: unknown) => void)(null);
+    } finally {
+      if (origWebGL === undefined) delete (globalThis as Record<string, unknown>).WebGLRenderingContext;
+      else (globalThis as Record<string, unknown>).WebGLRenderingContext = origWebGL;
+    }
+  }
 });

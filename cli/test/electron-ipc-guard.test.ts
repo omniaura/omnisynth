@@ -3525,6 +3525,26 @@ test("Pass 21: ID3v2 container re-dispatch, MP3 framing limits, AIFC/MP4 bounds,
     assert.equal(estimateEncodedAudioSamples(gappedMp3, 32_000_000, 48_000).ok, false, "MP3 >256B gap must fail closed");
     const embeddedFlacMp3 = concatU8(makeMp3Frame(), makeFlacHeader(48000, 2, 1000), makeMp3Frame());
     assert.equal(estimateEncodedAudioSamples(embeddedFlacMp3, 32_000_000, 48_000).ok, false, "MP3 with embedded fLaC must fail closed");
+
+    // Split-frame MPEG-in-WAV (WAV fmt tag 0x55 whose data begins 400 bytes partway through an MP3 frame) must still pass!
+    const splitMp3Data = concatU8(new Uint8Array(400).fill(0x55), makeMp3Frame(), makeMp3Frame());
+    const mp3WavHdr = new Uint8Array(44);
+    const mdv = new DataView(mp3WavHdr.buffer);
+    mp3WavHdr.set([0x52, 0x49, 0x46, 0x46], 0);
+    mdv.setUint32(4, 36 + splitMp3Data.length, true);
+    mp3WavHdr.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8);
+    mdv.setUint32(16, 16, true);
+    mdv.setUint16(20, 0x55, true); // MPEG Layer 3 in WAV
+    mdv.setUint16(22, 2, true);
+    mdv.setUint32(24, 44100, true);
+    mdv.setUint32(28, 16000, true);
+    mdv.setUint16(32, 1, true);
+    mdv.setUint16(34, 0, true);
+    mp3WavHdr.set([0x64, 0x61, 0x74, 0x61], 36);
+    mdv.setUint32(40, splitMp3Data.length, true);
+    const estSplitWav = estimateEncodedAudioSamples(concatU8(mp3WavHdr, splitMp3Data), 32_000_000, 48_000);
+    assert.equal(estSplitWav.ok, true, "split-frame MPEG-in-WAV (>256B before first sync) must remain allowed");
+    assert.ok(estSplitWav.samples >= 4608, `split-frame MPEG-in-WAV must count frames, got ${estSplitWav.samples}`);
   }
 
   // 2. AIFC compressed codecs fail closed; uncompressed AIFC passes; streaming AIFF SSND size=0 accounts to EOF.
@@ -3600,13 +3620,36 @@ test("Pass 21: ID3v2 container re-dispatch, MP3 framing limits, AIFC/MP4 bounds,
       box("moov", concatU8(box("mvhd", mvhdBody), box("trak", box("mdia", concatU8(box("mdhd", mdhdBody), box("hdlr", hdlrBody), box("minf", box("stbl", concatU8(stsd, box("stts", sttsBody), box("stz2", stz2Body))))))))),
     );
     assert.equal(estimateEncodedAudioSamples(stz2Mp4, 32_000_000, 48_000).ok, false, "MP4 stz2 oversized PCM must exceed 32M budget");
-    // stsd claiming 17 entries must fail closed
-    const stsd17 = box("stsd", concatU8(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 17]), ...Array.from({ length: 17 }, () => rawEntry)));
-    const stsd17Mp4 = concatU8(
+    // Valid MP4 audio track with 20 stsd entries (within 256 cap) must succeed, while >256 audio stsd entries fail closed;
+    // a video track with >256 stsd entries must not cause a valid audio track to fail.
+    const stsd20 = box("stsd", concatU8(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 20]), ...Array.from({ length: 20 }, () => rawEntry)));
+    const stsd20Mp4 = concatU8(
       ftyp,
-      box("moov", concatU8(box("mvhd", mvhdBody), box("trak", box("mdia", concatU8(box("mdhd", mdhdBody), box("hdlr", hdlrBody), box("minf", box("stbl", concatU8(stsd17, box("stts", sttsBody))))))))),
+      box("moov", concatU8(box("mvhd", mvhdBody), box("trak", box("mdia", concatU8(box("mdhd", mdhdBody), box("hdlr", hdlrBody), box("minf", box("stbl", concatU8(stsd20, box("stts", sttsBody))))))))),
     );
-    assert.equal(estimateEncodedAudioSamples(stsd17Mp4, 32_000_000, 48_000).ok, false, "MP4 stsd >16 entries must fail closed");
+    assert.equal(estimateEncodedAudioSamples(stsd20Mp4, 32_000_000, 48_000).ok, true, "MP4 audio track with 20 stsd entries must pass");
+    const stsd257Hdr = new Uint8Array(8);
+    new DataView(stsd257Hdr.buffer).setUint32(4, 257, false);
+    const stsd257 = box("stsd", concatU8(stsd257Hdr, rawEntry));
+    const stsd257AudioMp4 = concatU8(
+      ftyp,
+      box("moov", concatU8(box("mvhd", mvhdBody), box("trak", box("mdia", concatU8(box("mdhd", mdhdBody), box("hdlr", hdlrBody), box("minf", box("stbl", concatU8(stsd257, box("stts", sttsBody))))))))),
+    );
+    assert.equal(estimateEncodedAudioSamples(stsd257AudioMp4, 32_000_000, 48_000).ok, false, "MP4 audio track with >256 stsd entries must fail closed");
+    const videHdlr = new Uint8Array(12);
+    videHdlr.set([0x76, 0x69, 0x64, 0x65], 8); // vide
+    const videoPlusAudioMp4 = concatU8(
+      ftyp,
+      box(
+        "moov",
+        concatU8(
+          box("mvhd", mvhdBody),
+          box("trak", box("mdia", concatU8(box("mdhd", mdhdBody), box("hdlr", videHdlr), box("minf", box("stbl", stsd257))))),
+          box("trak", box("mdia", concatU8(box("mdhd", mdhdBody), box("hdlr", hdlrBody), box("minf", box("stbl", concatU8(stsd, box("stts", sttsBody))))))),
+        ),
+      ),
+    );
+    assert.equal(estimateEncodedAudioSamples(videoPlusAudioMp4, 32_000_000, 48_000).ok, true, "video track with >256 stsd entries must not reject valid audio track");
   }
 
   // 4. Graphics helpers: isRasterImageSignature, extractCssDataUrls, assertSafeCssDataImages, Path2D constants,

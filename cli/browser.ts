@@ -269,10 +269,17 @@ export function initScript(seed: number): string {
   }
   const origNodeTypeGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "nodeType")?.get : undefined;
   const origNodeTextContentGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "textContent")?.get : undefined;
+  const origNodeParentElementGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "parentElement")?.get : undefined;
+  const origNodeFirstChildGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "firstChild")?.get : undefined;
+  const origNodeNextSiblingGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "nextSibling")?.get : undefined;
   const origElementLocalNameGet = typeof Element !== "undefined" ? _getOwnProp(Element.prototype, "localName")?.get : undefined;
   const origElementQuerySelector = typeof Element !== "undefined" ? _getOwnProp(Element.prototype, "querySelector")?.value : undefined;
+  const origElementQuerySelectorAll = typeof Element !== "undefined" ? _getOwnProp(Element.prototype, "querySelectorAll")?.value : undefined;
   const origFragQuerySelector = typeof DocumentFragment !== "undefined" ? _getOwnProp(DocumentFragment.prototype, "querySelector")?.value : undefined;
+  const origFragQuerySelectorAll = typeof DocumentFragment !== "undefined" ? _getOwnProp(DocumentFragment.prototype, "querySelectorAll")?.value : undefined;
   const origDocQuerySelector = typeof Document !== "undefined" ? _getOwnProp(Document.prototype, "querySelector")?.value : undefined;
+  const origDocQuerySelectorAll = typeof Document !== "undefined" ? _getOwnProp(Document.prototype, "querySelectorAll")?.value : undefined;
+  const origRangeStartContainerGet = typeof Range !== "undefined" ? _getOwnProp(Range.prototype, "startContainer")?.get : undefined;
   if (typeof XMLHttpRequest !== "undefined") {
     const xp = XMLHttpRequest.prototype;
     const rtDesc = _getOwnProp(xp, "responseType");
@@ -504,26 +511,194 @@ export function initScript(seed: number): string {
     if (!origNodeTextContentGet || !node || typeof node !== "object") return "";
     try { const t = _reflectApply(origNodeTextContentGet, node, []); return t == null ? "" : _String(t); } catch { return ""; }
   };
+  const assertSafeCliStyleCss = (cssText) => {
+    if (!cssText) return;
+    const lowerCss = _reflectApply(_toLower, cssText, []);
+    if (_reflectApply(_indexOf, lowerCss, ["data:"]) >= 0 || _reflectApply(_indexOf, cssText, ["\\\\"]) >= 0) {
+      throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
+    }
+  };
+  const assertSafeInsertedStyles = (candidate) => {
+    if (!origNodeTypeGet || !candidate || typeof candidate !== "object") return;
+    if (isStyleNode(candidate)) {
+      assertSafeCliStyleCss(readStyleText(candidate));
+      return;
+    }
+    let nt = 0;
+    try { nt = _reflectApply(origNodeTypeGet, candidate, []); } catch { return; }
+    let list = null;
+    try {
+      if (nt === 1 && typeof origElementQuerySelectorAll === "function") list = _reflectApply(origElementQuerySelectorAll, candidate, ["style,STYLE"]);
+      else if (nt === 11 && typeof origFragQuerySelectorAll === "function") list = _reflectApply(origFragQuerySelectorAll, candidate, ["style,STYLE"]);
+      else if (nt === 9 && typeof origDocQuerySelectorAll === "function") list = _reflectApply(origDocQuerySelectorAll, candidate, ["style,STYLE"]);
+    } catch { list = null; }
+    if (list && list.length > 0) {
+      for (let i = 0; i < list.length; i++) assertSafeCliStyleCss(readStyleText(list[i]));
+    }
+  };
+  const getParentElementSafe = (node) => {
+    if (!origNodeParentElementGet || !node || typeof node !== "object") return null;
+    try { return _reflectApply(origNodeParentElementGet, node, []); } catch { return null; }
+  };
+  const computeCliStyleText = (styleEl, mode, refNode, args) => {
+    const insertedText = (items) => {
+      let s = "";
+      for (let i = 0; i < items.length; i++) s += readStyleText(items[i]);
+      return s;
+    };
+    const isInArgs = (child, items) => {
+      for (let i = 0; i < items.length; i++) { if (items[i] === child) return true; }
+      return false;
+    };
+    if (mode === "replaceChildren") return insertedText(args);
+    if (!origNodeFirstChildGet || !origNodeNextSiblingGet) return readStyleText(styleEl) + insertedText(args);
+    const ins = insertedText(args);
+    if (mode === "prepend") {
+      let rest = "";
+      let cur = _reflectApply(origNodeFirstChildGet, styleEl, []);
+      while (cur) {
+        if (!isInArgs(cur, args)) rest += readStyleText(cur);
+        cur = _reflectApply(origNodeNextSiblingGet, cur, []);
+      }
+      return ins + rest;
+    }
+    if (mode === "append" || mode === "appendChild") {
+      let head = "";
+      let cur = _reflectApply(origNodeFirstChildGet, styleEl, []);
+      while (cur) {
+        if (!isInArgs(cur, args)) head += readStyleText(cur);
+        cur = _reflectApply(origNodeNextSiblingGet, cur, []);
+      }
+      return head + ins;
+    }
+    let out = "";
+    let placed = false;
+    let cur = _reflectApply(origNodeFirstChildGet, styleEl, []);
+    while (cur) {
+      if (cur === refNode) {
+        if (mode === "insertBefore" || mode === "before") {
+          out += ins;
+          placed = true;
+          if (!isInArgs(cur, args)) out += readStyleText(cur);
+        } else if (mode === "after") {
+          if (!isInArgs(cur, args)) out += readStyleText(cur);
+          out += ins;
+          placed = true;
+        } else if (mode === "replaceChild" || mode === "replaceWith") {
+          out += ins;
+          placed = true;
+        }
+      } else if (!isInArgs(cur, args)) {
+        out += readStyleText(cur);
+      }
+      cur = _reflectApply(origNodeNextSiblingGet, cur, []);
+    }
+    if (!placed && mode === "insertBefore") out += ins;
+    return out;
+  };
+  if (typeof HTMLStyleElement !== "undefined") {
+    const stTextDesc = _getOwnProp(HTMLStyleElement.prototype, "text");
+    if (stTextDesc && stTextDesc.get && stTextDesc.set && stTextDesc.configurable !== false) {
+      const origGet = stTextDesc.get;
+      const origSet = stTextDesc.set;
+      _defineProperty(HTMLStyleElement.prototype, "text", {
+        configurable: false,
+        enumerable: stTextDesc.enumerable !== undefined ? stTextDesc.enumerable : true,
+        get() { return _reflectApply(origGet, this, []); },
+        set(v) {
+          const valStr = v == null ? "" : _String(v);
+          assertSafeCliStyleCss(valStr);
+          _reflectApply(origSet, this, [valStr]);
+        },
+      });
+    }
+  }
+  if (typeof HTMLElement !== "undefined") {
+    for (const prop of ["innerText", "outerText"]) {
+      const tDesc = _getOwnProp(HTMLElement.prototype, prop);
+      if (tDesc && tDesc.get && tDesc.set && tDesc.configurable !== false) {
+        const origGet = tDesc.get;
+        const origSet = tDesc.set;
+        _defineProperty(HTMLElement.prototype, prop, {
+          configurable: false,
+          enumerable: tDesc.enumerable !== undefined ? tDesc.enumerable : true,
+          get() { return _reflectApply(origGet, this, []); },
+          set(v) {
+            if (prop === "innerText" && isStyleNode(this)) {
+              const valStr = v == null ? "" : _String(v);
+              assertSafeCliStyleCss(valStr);
+              _reflectApply(origSet, this, [valStr]);
+              return;
+            }
+            const parent = getParentElementSafe(this);
+            if (isStyleNode(parent)) {
+              const valStr = v == null ? "" : _String(v);
+              const nextCss = computeCliStyleText(parent, "replaceWith", this, [valStr]);
+              assertSafeCliStyleCss(nextCss);
+              _reflectApply(origSet, this, [valStr]);
+              return;
+            }
+            _reflectApply(origSet, this, [v]);
+          },
+        });
+      }
+    }
+  }
   const guardInsert = (proto, method, allArgs) => {
     if (!proto) return;
     const desc = _getOwnProp(proto, method);
     if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
     const orig = desc.value;
+    const isSiblingOp = method === "before" || method === "after" || method === "replaceWith";
+    const isChildOp = method === "appendChild" || method === "insertBefore" || method === "replaceChild" || method === "append" || method === "prepend" || method === "replaceChildren";
     _defineProperty(proto, method, {
       configurable: false,
       writable: false,
       enumerable: desc.enumerable !== undefined ? desc.enumerable : true,
       value() {
-        if (allArgs) { for (let i = 0; i < arguments.length; i++) assertNoBlockedNode(arguments[i]); }
-        else if (arguments.length > 0) assertNoBlockedNode(arguments[0]);
-        if (isStyleNode(this)) {
-          let combined = readStyleText(this);
-          const cnt = allArgs ? arguments.length : arguments.length > 0 ? 1 : 0;
-          for (let i = 0; i < cnt; i++) combined += readStyleText(arguments[i]);
-          const lowerCss = _reflectApply(_toLower, combined, []);
-          if (_reflectApply(_indexOf, lowerCss, ["data:"]) >= 0 || _reflectApply(_indexOf, combined, ["\\\\"]) >= 0) {
-            throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
+        const checkCount = allArgs ? arguments.length : arguments.length > 0 ? 1 : 0;
+        for (let i = 0; i < checkCount; i++) {
+          assertNoBlockedNode(arguments[i]);
+          assertSafeInsertedStyles(arguments[i]);
+        }
+        if (isChildOp && isStyleNode(this)) {
+          const inserted = [];
+          if (method === "appendChild" || method === "insertBefore" || method === "replaceChild") {
+            if (arguments.length > 0) inserted[0] = arguments[0];
+          } else {
+            for (let i = 0; i < arguments.length; i++) inserted[i] = arguments[i];
           }
+          const ref = method === "insertBefore" || method === "replaceChild" ? arguments[1] : null;
+          assertSafeCliStyleCss(computeCliStyleText(this, method, ref, inserted));
+        } else if (isSiblingOp) {
+          const parent = getParentElementSafe(this);
+          if (isStyleNode(parent)) {
+            const inserted = [];
+            for (let i = 0; i < arguments.length; i++) inserted[i] = arguments[i];
+            assertSafeCliStyleCss(computeCliStyleText(parent, method, this, inserted));
+          }
+        } else if (method === "insertNode" && origRangeStartContainerGet) {
+          let sc = null;
+          try { sc = _reflectApply(origRangeStartContainerGet, this, []); } catch { sc = null; }
+          let anc = sc;
+          let stTarget = null;
+          for (let d = 0; anc && d < 8; d++) {
+            if (isStyleNode(anc)) { stTarget = anc; break; }
+            anc = getParentElementSafe(anc);
+          }
+          if (stTarget && arguments.length > 0) {
+            assertSafeCliStyleCss(readStyleText(stTarget) + readStyleText(arguments[0]));
+          }
+        } else if (method === "insertAdjacentElement" && arguments.length >= 2) {
+          const posStr = _String(arguments[0]);
+          const posLower = _reflectApply(_toLower, posStr, []);
+          if (posLower === "afterbegin" || posLower === "beforeend") {
+            if (isStyleNode(this)) assertSafeCliStyleCss(readStyleText(this) + readStyleText(arguments[1]));
+          } else if (posLower === "beforebegin" || posLower === "afterend") {
+            const parent = getParentElementSafe(this);
+            if (isStyleNode(parent)) assertSafeCliStyleCss(readStyleText(parent) + readStyleText(arguments[1]));
+          }
+          return _reflectApply(orig, this, [posStr, arguments[1]]);
         }
         return _reflectApply(orig, this, arguments);
       },

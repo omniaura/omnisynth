@@ -1001,7 +1001,8 @@ function estimateMp3(
   b: Uint8Array,
   maxSamples: number,
   targetSampleRate: number,
-  maxTotalSkipped = 1024,
+  maxTotalSkipped?: number,
+  maxConsecutiveSkipped = maxTotalSkipped === undefined ? 65536 : 256,
 ): { ok: true; samples: number } | { ok: false; reason: string } {
   const id3 = skipLeadingId3v2Checked(b);
   if (!id3.ok) return id3;
@@ -1034,7 +1035,7 @@ function estimateMp3(
     if (hasEmbeddedContainerSignature(b, pos)) {
       return { ok: false, reason: "embedded non-MPEG audio container detected" };
     }
-    if (++skippedNonFrame > 256 || ++totalSkipped > maxTotalSkipped) {
+    if (++skippedNonFrame > maxConsecutiveSkipped || (maxTotalSkipped !== undefined && ++totalSkipped > maxTotalSkipped)) {
       return { ok: false, reason: "invalid MPEG audio framing" };
     }
     pos++;
@@ -1172,6 +1173,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     flacDeclaredSamples: number;
     isPcm: boolean;
     pcmBytesPerSample: number;
+    stsdOverflow: boolean;
   };
   const tracks: TrackInfo[] = [];
 
@@ -1240,6 +1242,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           flacDeclaredSamples: 0,
           isPcm: false,
           pcmBytesPerSample: 0,
+          stsdOverflow: false,
         };
         if (!walkBoxes(bodyStart, bodyEnd, depth + 1, curTrack)) return false;
         if (curTrack.isAudio) tracks[tracks.length] = curTrack;
@@ -1264,8 +1267,12 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       } else if (track && match4(b, pos + 4, 0x68, 0x64, 0x6c, 0x72) && bodyStart + 12 <= bodyEnd) {
         if (match4(b, bodyStart + 8, 0x73, 0x6f, 0x75, 0x6e)) track.isAudio = true; // "soun"
       } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x73, 0x64) && bodyStart + 8 <= bodyEnd) {
-        const count = u32be(b, bodyStart + 4);
-        const count = _MathMin(u32be(b, bodyStart + 4), 16);
+        const MAX_STSD_ENTRIES = 256;
+        const rawCount = u32be(b, bodyStart + 4);
+        if (rawCount > MAX_STSD_ENTRIES) {
+          track.stsdOverflow = true;
+        }
+        const count = _MathMin(rawCount, MAX_STSD_ENTRIES);
         let entryPos = bodyStart + 8;
         for (let i = 0; i < count && entryPos + 36 <= bodyEnd; i++) {
           const entrySize = u32be(b, entryPos);
@@ -1452,6 +1459,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
   let totalSamples = 0;
   for (let i = 0; i < tracks.length; i++) {
     const curTrack = tracks[i];
+    if (curTrack.stsdOverflow) {
+      return { ok: false, reason: "MP4 audio track exceeds maximum sample description entries" };
+    }
     if (curTrack.elstTicks > 0 && mvhdTimescale <= 0) {
       return { ok: false, reason: "MP4 edit list missing movie timescale" };
     }
@@ -1546,9 +1556,9 @@ export function estimateEncodedAudioSamples(
         }
         // Single unchained ADTS-looking prefix before MP3 frames: allow fallback ONLY if the rest
         // parses as strictly contiguous MP3 (<= 256 total non-MP3 bytes), blocking polyglot smuggling.
-        return estimateMp3(payload, maxSamples, targetSampleRate, 256);
+        return estimateMp3(payload, maxSamples, targetSampleRate, 256, 256);
       }
-      return estimateMp3(payload, maxSamples, targetSampleRate);
+      return estimateMp3(payload, maxSamples, targetSampleRate, 1024, 256);
     }
     return {
       ok: false,

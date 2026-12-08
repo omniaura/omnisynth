@@ -1059,6 +1059,40 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       const stEl = document.createElement("style");
       try { stEl.textContent = `body { background: url(${hugePngDataUrl}); }`; } catch { styleElBlocked = true; }
       try { stEl.appendChild(document.createTextNode(`body { background: url(${hugePngDataUrl}); }`)); } catch { styleAppendBlocked = true; }
+      let styleInnerTextBlocked = false;
+      try { stEl.innerText = `body { background: url(${hugePngDataUrl}); }`; } catch { styleInnerTextBlocked = true; }
+      // Sibling insertion (`style.after(...)` / `style.before(...)`) must NOT combine with partial `<style>` content,
+      // while replacing/modifying children inside `<style>` validates the resulting CSS text accurately.
+      let styleSiblingAllowed = false;
+      let styleChildAfterBlocked = false;
+      let styleReplaceSafeAllowed = false;
+      {
+        const hostDiv = document.createElement("div");
+        const partialSt = document.createElement("style");
+        const partNode = document.createTextNode("body { background: url(dat");
+        partialSt.appendChild(partNode);
+        hostDiv.appendChild(partialSt);
+        const hugeSuffix = `a:image/png;base64,${btoa(pngBin)}); }`;
+        try {
+          partialSt.after(hugeSuffix);
+          styleSiblingAllowed = true;
+        } catch {
+          styleSiblingAllowed = false;
+        }
+        try {
+          partNode.after(hugeSuffix);
+        } catch {
+          styleChildAfterBlocked = true;
+        }
+        try {
+          // Replacing `partNode` ("...url(dat") with `hugeSuffix` ("a:image/png;...") removes "dat"
+          // so the resulting style text has no `data:` URL and must succeed without false concatenation!
+          partialSt.replaceChild(document.createTextNode(hugeSuffix), partNode);
+          styleReplaceSafeAllowed = true;
+        } catch {
+          styleReplaceSafeAllowed = false;
+        }
+      }
       const ssImg = new Image();
       try { ssImg.srcset = `${hugePngDataUrl} 1x`; } catch { srcsetDataBlocked = true; }
       const srcEl = document.createElement("source");
@@ -1109,6 +1143,7 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       // Path2D self-doubling OOM and oversized SVG path strings must be blocked while small Path2D works cleanly.
       let path2dDoublingBlocked = false;
       let path2dSvgStrBlocked = false;
+      let path2dSpoofObjBlocked = false;
       let path2dSmallOk = false;
       if (typeof Path2D !== "undefined") {
         const p2d = new Path2D("M0 0 L1 1");
@@ -1122,12 +1157,25 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         } catch {
           path2dSvgStrBlocked = true;
         }
+        // Spoofed object with huge toString() must NOT bypass MAX_PATH2D_SVG_STRING_CHARS as an untracked Path2D object.
+        try {
+          new Path2D({
+            toString() {
+              return "M0 0" + " L1 1".repeat(70_000);
+            },
+          } as unknown as string);
+        } catch {
+          path2dSpoofObjBlocked = true;
+        }
         const okP = new Path2D("M0 0 L10 10 Z");
         okP.lineTo(20, 20);
+        const copiedP = new Path2D(okP);
+        copiedP.closePath();
         path2dSmallOk = true;
       } else {
         path2dDoublingBlocked = true;
         path2dSvgStrBlocked = true;
+        path2dSpoofObjBlocked = true;
         path2dSmallOk = true;
       }
       // Pending HTTP(S) network images must be inspected pre-decode even while naturalWidth === 0 / complete === false:
@@ -1495,12 +1543,17 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         cssSheetBlocked,
         styleElBlocked,
         styleAppendBlocked,
+        styleInnerTextBlocked,
+        styleSiblingAllowed,
+        styleChildAfterBlocked,
+        styleReplaceSafeAllowed,
         srcsetDataBlocked,
         sourceSrcsetBlocked,
         svgBaseValBlocked,
         smallCssOk,
         path2dDoublingBlocked,
         path2dSvgStrBlocked,
+        path2dSpoofObjBlocked,
         path2dSmallOk,
         decodeSwapToctouBlocked,
         setAttrCoerceBlocked,
@@ -1565,12 +1618,17 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.equal(bitmapCheck.cssSheetBlocked, true, "CSSStyleSheet.replaceSync oversized PNG data: URL must reject synchronously");
     assert.equal(bitmapCheck.styleElBlocked, true, "<style>.textContent oversized PNG data: URL must reject synchronously");
     assert.equal(bitmapCheck.styleAppendBlocked, true, "<style>.appendChild oversized PNG data: URL must reject synchronously");
+    assert.equal(bitmapCheck.styleInnerTextBlocked, true, "<style>.innerText oversized PNG data: URL must reject synchronously");
+    assert.equal(bitmapCheck.styleSiblingAllowed, true, "benign sibling <style>.after() must not falsely concatenate with partial <style> content");
+    assert.equal(bitmapCheck.styleChildAfterBlocked, true, "child Text.after() completing an oversized data: URL inside <style> must reject");
+    assert.equal(bitmapCheck.styleReplaceSafeAllowed, true, "<style>.replaceChild() replacing partial text with safe CSS must succeed");
     assert.equal(bitmapCheck.srcsetDataBlocked, true, "img.srcset oversized PNG data: URL must reject synchronously");
     assert.equal(bitmapCheck.sourceSrcsetBlocked, true, "source.srcset oversized PNG data: URL must reject synchronously");
     assert.equal(bitmapCheck.svgBaseValBlocked, true, "SVGImageElement.href.baseVal oversized PNG data: URL must reject synchronously");
     assert.equal(bitmapCheck.smallCssOk, true, "valid small 4x4 PNG data: URL in CSS background-image must remain allowed");
     assert.equal(bitmapCheck.path2dDoublingBlocked, true, "Path2D self-doubling addPath loop must be blocked by segment budget");
     assert.equal(bitmapCheck.path2dSvgStrBlocked, true, "oversized Path2D SVG string must be rejected");
+    assert.equal(bitmapCheck.path2dSpoofObjBlocked, true, "non-Path2D object with oversized toString() must not bypass Path2D SVG string cap");
     assert.equal(bitmapCheck.path2dSmallOk, true, "valid small Path2D operations must remain allowed");
     assert.equal(bitmapCheck.decodeSwapToctouBlocked, true, "mid-flight src swap TOCTOU during HTMLImageElement.decode must be rejected");
     assert.equal(bitmapCheck.setAttrCoerceBlocked, true, "setAttribute('src') must coerce value only once");
@@ -2950,6 +3008,13 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
             st.appendChild(document.createTextNode('body{background:url(data:image/png;base64,AAAA)}'));
           } catch { cliStyleDataBlocked = true; }
           if (!cliStyleDataBlocked) throw new Error('CLI_STYLE_DATA_NOT_BLOCKED');
+          let cliStyleInnerTextBlocked = false;
+          try {
+            const st2 = document.createElement('style');
+            st2.innerText = 'body{background:url(data:image/png;base64,AAAA)}';
+            document.head.appendChild(st2);
+          } catch { cliStyleInnerTextBlocked = true; }
+          if (!cliStyleInnerTextBlocked) throw new Error('CLI_STYLE_INNERTEXT_NOT_BLOCKED');
           if (window.length !== 0 || document.querySelectorAll('iframe').length !== 0) throw new Error('CLI_CHILD_FRAME_LEAKED');
           if (typeof DOMParser !== 'undefined' || typeof XSLTProcessor !== 'undefined' || typeof WebAssembly !== 'undefined') throw new Error('CLI_GLOBALS_PRESENT');
           for (const k of ['AudioData','VideoFrame','ImageDecoder','AudioDecoder','VideoDecoder','AudioEncoder','VideoEncoder','EncodedAudioChunk','EncodedVideoChunk','MediaRecorder','MediaSource','ManagedMediaSource','indexedDB','caches','localStorage','sessionStorage','BroadcastChannel','Notification','PaymentRequest','WebSocketStream','WebTransport','EventSource','cookieStore','webkitRequestFileSystem','webkitResolveLocalFileSystemURL','FileSystemWritableFileStream','navigation','speechSynthesis','SpeechSynthesisUtterance','MediaStream','MediaStreamTrack','RTCDataChannel','EyeDropper','Serial','USB','HID','Bluetooth','BarcodeDetector','CompressionStream','DecompressionStream','FontFace']) {

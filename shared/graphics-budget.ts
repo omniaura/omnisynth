@@ -3762,6 +3762,67 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       }
     }
 
+    if (typeof HTMLStyleElement !== "undefined") {
+      const stTextDesc = _ObjectGetOwnPropertyDescriptor(HTMLStyleElement.prototype, "text");
+      if (stTextDesc?.get && stTextDesc.set && stTextDesc.configurable !== false) {
+        const origGet = stTextDesc.get;
+        const origSet = stTextDesc.set;
+        _ObjectDefineProperty(HTMLStyleElement.prototype, "text", {
+          configurable: false,
+          enumerable: stTextDesc.enumerable ?? true,
+          get(this: HTMLStyleElement) {
+            return _ReflectApply(origGet, this, []);
+          },
+          set(this: HTMLStyleElement, value: string) {
+            const valStr = value == null ? "" : _String(value);
+            assertSafeCssDataImages(valStr, "HTMLStyleElement CSS", maxDim);
+            _ReflectApply(origSet, this, [valStr]);
+          },
+        });
+      }
+    }
+
+    if (typeof HTMLElement !== "undefined") {
+      for (const prop of ["innerText", "outerText"] as const) {
+        const tDesc = _ObjectGetOwnPropertyDescriptor(HTMLElement.prototype, prop);
+        if (tDesc?.get && tDesc.set && tDesc.configurable !== false) {
+          const origGet = tDesc.get;
+          const origSet = tDesc.set;
+          _ObjectDefineProperty(HTMLElement.prototype, prop, {
+            configurable: false,
+            enumerable: tDesc.enumerable ?? true,
+            get(this: HTMLElement) {
+              return _ReflectApply(origGet, this, []);
+            },
+            set(this: HTMLElement, value: string) {
+              if (prop === "innerText" && isStyleElementNode(this)) {
+                const valStr = value == null ? "" : _String(value);
+                assertSafeCssDataImages(valStr, "HTMLStyleElement CSS", maxDim);
+                _ReflectApply(origSet, this, [valStr]);
+                return;
+              }
+              if (origNodeParentElementGet) {
+                let parentEl: unknown = null;
+                try {
+                  parentEl = _ReflectApply(origNodeParentElementGet, this, []);
+                } catch {
+                  parentEl = null;
+                }
+                if (isStyleElementNode(parentEl)) {
+                  const valStr = value == null ? "" : _String(value);
+                  const combined = buildStyleTextWithReplacement(parentEl, this, valStr);
+                  assertSafeCssDataImages(combined, "HTMLStyleElement CSS", maxDim);
+                  _ReflectApply(origSet, this, [valStr]);
+                  return;
+                }
+              }
+              _ReflectApply(origSet, this, [value]);
+            },
+          });
+        }
+      }
+    }
+
     if (typeof CharacterData !== "undefined" && origNodeParentElementGet) {
       const cdProto = CharacterData.prototype;
       const dataDesc = _ObjectGetOwnPropertyDescriptor(cdProto, "data");
@@ -4201,8 +4262,26 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   if (NativePath2D) {
     const trackedPath2Ds = new _WeakSet<object>();
     const apDesc = _ObjectGetOwnPropertyDescriptor(NativePath2D.prototype, "addPath");
-    if (apDesc && typeof apDesc.value === "function" && apDesc.configurable !== false) {
-      const origAddPath = apDesc.value as (path: Path2D, transform?: DOMMatrix2DInit) => void;
+    const origAddPathFn =
+      apDesc && typeof apDesc.value === "function"
+        ? (apDesc.value as (path: Path2D, transform?: DOMMatrix2DInit) => void)
+        : undefined;
+    const emptyNativePath2D = new NativePath2D();
+    const isNativePath2DObject = (v: unknown): v is Path2D => {
+      if (!v || typeof v !== "object") return false;
+      if (v instanceof NativePath2D) return true;
+      if (origAddPathFn) {
+        try {
+          _ReflectApply(origAddPathFn, v, [emptyNativePath2D]);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    };
+    if (origAddPathFn && apDesc && apDesc.configurable !== false) {
+      const origAddPath = origAddPathFn;
       _ObjectDefineProperty(NativePath2D.prototype, "addPath", {
         configurable: false,
         writable: false,
@@ -4242,7 +4321,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           if (arg0 && typeof arg0 === "object" && _ReflectApply(_WeakSetHas, trackedPath2Ds, [arg0])) {
             initSegs = (_ReflectApply(_WeakMapGet, pathSegmentCounts, [arg0]) as number | undefined) ?? 0;
             fwd = [arg0];
-          } else if (arg0 && typeof arg0 === "object") {
+          } else if (isNativePath2DObject(arg0)) {
             initSegs = MAX_PATH2D_SEGMENTS;
             fwd = [arg0];
           } else {

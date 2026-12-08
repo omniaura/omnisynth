@@ -1968,31 +1968,37 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       let oacOptsBlocked = false;
       try { new OfflineAudioContext({ numberOfChannels: 16, length: 16 * 1024 * 1024, sampleRate: 44100 }); } catch { oacOptsBlocked = true; }
       if (!oacOptsBlocked) throw new Error('OAC_OPTS_NOT_BLOCKED');
-      let bufBlocked = false;
-      try { getAudioContext().createBuffer(16, 16 * 1024 * 1024, 44100); } catch { bufBlocked = true; }
-      if (!bufBlocked) throw new Error('CREATEBUFFER_NOT_BLOCKED');
-      let bufNegBlocked = false;
-      try { getAudioContext().createBuffer(1, -1, 44100); } catch { bufNegBlocked = true; }
-      if (!bufNegBlocked) throw new Error('CREATEBUFFER_NEG_NOT_BLOCKED');
-      let abBlocked = false;
-      try { new AudioBuffer({ numberOfChannels: 16, length: 16 * 1024 * 1024, sampleRate: 44100 }); } catch { abBlocked = true; }
-      if (!abBlocked) throw new Error('AUDIOBUFFER_NOT_BLOCKED');
-      const liveAc = getAudioContext();
-      let delayBigBlocked = false;
-      try { liveAc.createDelay(179.99); } catch { delayBigBlocked = true; }
-      if (!delayBigBlocked) throw new Error('CREATEDELAY_179_NOT_BLOCKED');
-      let delayNodeBigBlocked = false;
-      try { new DelayNode(liveAc, { maxDelayTime: 179.99, channelCount: 32, channelCountMode: 'explicit' }); } catch { delayNodeBigBlocked = true; }
-      if (!delayNodeBigBlocked) throw new Error('DELAYNODE_179_NOT_BLOCKED');
-      let pwBigBlocked = false;
-      try { liveAc.createPeriodicWave(new Float32Array(262144), new Float32Array(262144)); } catch { pwBigBlocked = true; }
-      if (!pwBigBlocked) throw new Error('PERIODICWAVE_GIANT_NOT_BLOCKED');
-      const ws = liveAc.createWaveShaper();
-      let wsBigBlocked = false;
-      try { ws.curve = new Float32Array(500000); } catch { wsBigBlocked = true; }
-      if (!wsBigBlocked) throw new Error('WAVESHAPER_GIANT_NOT_BLOCKED');
-      ws.curve = new Float32Array(4096);
-      ws.curve = null;
+      if (typeof globalThis.getAudioContext !== 'undefined') throw new Error('GET_AUDIO_CONTEXT_EXPOSED');
+      if (typeof globalThis.getSuperdoughAudioController !== 'undefined') throw new Error('GET_SUPERDOUGH_CTRL_EXPOSED');
+      const liveAc = new AudioContext();
+      try {
+        let bufBlocked = false;
+        try { liveAc.createBuffer(16, 16 * 1024 * 1024, 44100); } catch { bufBlocked = true; }
+        if (!bufBlocked) throw new Error('CREATEBUFFER_NOT_BLOCKED');
+        let bufNegBlocked = false;
+        try { liveAc.createBuffer(1, -1, 44100); } catch { bufNegBlocked = true; }
+        if (!bufNegBlocked) throw new Error('CREATEBUFFER_NEG_NOT_BLOCKED');
+        let abBlocked = false;
+        try { new AudioBuffer({ numberOfChannels: 16, length: 16 * 1024 * 1024, sampleRate: 44100 }); } catch { abBlocked = true; }
+        if (!abBlocked) throw new Error('AUDIOBUFFER_NOT_BLOCKED');
+        let delayBigBlocked = false;
+        try { liveAc.createDelay(179.99); } catch { delayBigBlocked = true; }
+        if (!delayBigBlocked) throw new Error('CREATEDELAY_179_NOT_BLOCKED');
+        let delayNodeBigBlocked = false;
+        try { new DelayNode(liveAc, { maxDelayTime: 179.99, channelCount: 32, channelCountMode: 'explicit' }); } catch { delayNodeBigBlocked = true; }
+        if (!delayNodeBigBlocked) throw new Error('DELAYNODE_179_NOT_BLOCKED');
+        let pwBigBlocked = false;
+        try { liveAc.createPeriodicWave(new Float32Array(262144), new Float32Array(262144)); } catch { pwBigBlocked = true; }
+        if (!pwBigBlocked) throw new Error('PERIODICWAVE_GIANT_NOT_BLOCKED');
+        const ws = liveAc.createWaveShaper();
+        let wsBigBlocked = false;
+        try { ws.curve = new Float32Array(500000); } catch { wsBigBlocked = true; }
+        if (!wsBigBlocked) throw new Error('WAVESHAPER_GIANT_NOT_BLOCKED');
+        ws.curve = new Float32Array(4096);
+        ws.curve = null;
+      } finally {
+        void liveAc.close().catch(() => {});
+      }
       // Overlapping look-ahead re-queries of the same cycle-0 onset must not falsely hush.
       const base = stack(s("sbd*4").crush(4), s("white*4").room(0.2).delay(0.25));
       base
@@ -2004,30 +2010,17 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     // Wait for r1's cycle-0 `.room(0.2)` reverb ConvolverNode IR OfflineAudioContext to finish
     // assigning `convolver.buffer`, then stop playback before intentionally exhausting the 32M
     // audio sample budget below (otherwise `reverbGen.oncomplete` can race and throw an uncaught
-    // pageerror on slower CI runners).
-    const reverbReady = await strudelFrame!.evaluate(async () => {
-      type OrbitLike = { reverbNode?: ConvolverNode | null };
-      type ControllerLike = { nodes?: Record<string, OrbitLike | undefined> };
-      const getCtrl = (globalThis as Record<string, unknown>).getSuperdoughAudioController as
-        | (() => ControllerLike | undefined)
-        | undefined;
-      if (typeof getCtrl !== "function") return false;
-      const deadline = Date.now() + 5000;
-      while (Date.now() < deadline) {
-        const orbits = Object.values(getCtrl()?.nodes ?? {});
-        if (orbits.some((o) => o?.reverbNode?.buffer != null) && !orbits.some((o) => o?.reverbNode != null && o.reverbNode.buffer == null)) {
-          return true;
-        }
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      return false;
+    // pageerror on slower CI runners). Because `getSuperdoughAudioController` is intentionally
+    // locked down as undefined inside the Strudel frame, give the short cycle-0 reverb IR time
+    // to settle before calling hush().
+    await strudelFrame!.evaluate(async () => {
+      await new Promise((r) => setTimeout(r, 400));
     });
-    assert.equal(reverbReady, true, "Superdough r1 reverb ConvolverNode IR must settle before stopping");
     const r1Stop = await stopStrudel();
     assert.equal(r1Stop.ok, true, r1Stop.error ?? "");
     // Drain any in-flight superdough microtask/callback triggered just before hush().
     await strudelFrame!.evaluate(async () => {
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 50));
     });
 
     // 1b. Verify cumulative live sample budget, rollback on native failure, GC release, and pre-decode decodeAudioData bounds inside the Strudel frame.
@@ -3571,5 +3564,69 @@ test("Pre-existing active ServiceWorker cannot control sandbox loads (host bound
   } finally {
     await browser.close();
     assetSrv.close();
+  }
+});
+
+test("render host locks superdough/worklet/UI bypass globals and resists WeakRef hijacking under maxPolyphony", async () => {
+  const host = await openRenderHost({ offline: true, seed: 1 });
+  try {
+    // 1. All audio-graph / worklet / DOM-injection superdough globals must be undefined and non-configurable.
+    const audit = (await host.page.evaluate(() => {
+      const g = globalThis as Record<string, unknown>;
+      const names = [
+        "dspWorklet",
+        "dough",
+        "doughTrigger",
+        "doughsamples",
+        "fetchSampleMap",
+        "getAudioContext",
+        "getSuperdoughAudioController",
+        "superdough",
+        "webaudioOutput",
+        "connectToDestination",
+        "backgroundImage",
+        "cleanupUi",
+        "webAudioTimeout",
+      ];
+      const leaked = names.filter((k) => {
+        const d = Object.getOwnPropertyDescriptor(globalThis, k);
+        return g[k] !== undefined || !d || d.configurable !== false || d.writable !== false;
+      });
+      const wrDesc = Object.getOwnPropertyDescriptor(globalThis, "WeakRef");
+      return {
+        leaked,
+        weakRefLocked: Boolean(wrDesc && wrDesc.configurable === false && wrDesc.writable === false),
+      };
+    })) as { leaked: string[]; weakRefLocked: boolean };
+    assert.deepEqual(audit.leaked, [], `leaked or configurable render-host globals: ${audit.leaked.join(", ")}`);
+    assert.equal(audit.weakRefLocked, true, "globalThis.WeakRef must be non-configurable and non-writable");
+
+    // 2. Untrusted Strudel code attempting to tamper with WeakRef or call .play()/.supradough()/.dough()
+    //    cannot break polyphony-stealing voice rendering or auto-start live playback.
+    const res = (await host.page.evaluate(
+      () =>
+        window.omnisynthRender.renderStrudel({
+          id: "weakref-guard",
+          code: `
+            try { Object.defineProperty(globalThis, 'WeakRef', { value: function() { throw new Error('hijacked'); }, configurable: false, writable: false }); } catch {}
+            const p = note("c3 e3 g3 b3").s("sine");
+            const proto = Object.getPrototypeOf(p);
+            for (const m of ['play', 'supradough', 'dough']) {
+              const d = Object.getOwnPropertyDescriptor(proto, m);
+              if (!d || d.configurable !== false || d.writable !== false) throw new Error('METHOD_NOT_LOCKED:' + m);
+            }
+            setMaxPolyphony(2);
+            p.play().supradough().dough()
+          `,
+          seconds: 1,
+          sampleRate: 24000,
+          seed: 1,
+          maxPolyphony: 2,
+        }),
+    )) as { ok: boolean; error: string | null; frames?: number };
+    assert.equal(res.ok, true, `renderStrudel failed: ${res.error ?? "unknown"}`);
+    assert.ok((res.frames ?? 0) > 0);
+  } finally {
+    await host.close();
   }
 });

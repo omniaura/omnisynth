@@ -82,6 +82,29 @@ const _WeakMapSet = WeakMap.prototype.set;
 const _WeakMapHas = WeakMap.prototype.has;
 const _EventTargetAddEventListener = EventTarget.prototype.addEventListener;
 const _WeakRef = globalThis.WeakRef;
+// Install a permanent, non-configurable WeakRef wrapper before any untrusted Strudel code runs
+// so renderVoices() can capture voice handles for polyphony stealing without reassigning a
+// writable globalThis.WeakRef that untrusted code could freeze, redefine, or hook.
+let activeWeakRefCapture: unknown[] | null = null;
+if (typeof _WeakRef === "function") {
+  class GuardedWeakRef<T extends WeakKey> extends _WeakRef<T> {
+    constructor(target: T) {
+      super(target);
+      if (activeWeakRefCapture !== null) {
+        _ReflectApply(_arrayPush, activeWeakRefCapture, [target]);
+      }
+    }
+  }
+  const wrDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "WeakRef");
+  if (!wrDesc || wrDesc.configurable !== false) {
+    _ObjectDefineProperty(globalThis, "WeakRef", {
+      value: GuardedWeakRef,
+      writable: false,
+      configurable: false,
+      enumerable: wrDesc?.enumerable ?? false,
+    });
+  }
+}
 const _OfflineAudioContext = globalThis.OfflineAudioContext;
 const _MathImul = Math.imul;
 const _MathMax = Math.max;
@@ -200,9 +223,32 @@ const BLOCKED_STRUDEL_EVAL_GLOBALS: readonly string[] = [
   "createClock",
   "renderPatternAudio",
   "getAudioDevices",
+  "getAudioContext",
+  "getAudioContextCurrentTime",
   "setAudioContext",
   "setDefaultAudioContext",
+  "getSuperdoughAudioController",
   "setSuperdoughAudioController",
+  "superdough",
+  "webaudioOutput",
+  "connectToDestination",
+  "webAudioTimeout",
+  "dspWorklet",
+  "dough",
+  "doughTrigger",
+  "doughsamples",
+  "fetchSampleMap",
+  "getWorklet",
+  "registerWorklets",
+  "loadWorklet",
+  "backgroundImage",
+  "cleanupUi",
+  "drawTimeScope",
+  "drawFrequencyScope",
+  "analysers",
+  "analysersData",
+  "getAnalyserById",
+  "getAnalyzerData",
   "setPattern",
   "setCpsFunc",
   "setTriggerFunc",
@@ -210,6 +256,10 @@ const BLOCKED_STRUDEL_EVAL_GLOBALS: readonly string[] = [
   "initAudio",
   "initAudioOnFirstClick",
 ];
+
+const blockedPatternMethod = function (this: unknown) {
+  return this;
+};
 
 let initialized: Promise<void> | null = null;
 function init(): Promise<void> {
@@ -283,7 +333,10 @@ function init(): Promise<void> {
     Object.assign(extras, { setCps: extras.setcps, setCpm: extras.setcpm });
     await core.evalScope(core, mini, tonal, webaudio, soundfonts, extras);
     for (let i = 0; i < BLOCKED_STRUDEL_EVAL_GLOBALS.length; i++) {
-      _ObjectDefineProperty(globalThis, BLOCKED_STRUDEL_EVAL_GLOBALS[i], {
+      const name = BLOCKED_STRUDEL_EVAL_GLOBALS[i];
+      const existing = _ObjectGetOwnPropertyDescriptor(globalThis, name);
+      if (existing?.configurable === false && existing.writable === false && existing.value === undefined) continue;
+      _ObjectDefineProperty(globalThis, name, {
         value: undefined,
         writable: false,
         configurable: false,
@@ -293,12 +346,25 @@ function init(): Promise<void> {
     _chordFn = (globalThis as unknown as { chord?: (s: string) => { voicing(): StrudelPattern } }).chord;
     installTimeSpanBudgetGuard();
     const proto = core.Pattern.prototype as Record<string, unknown>;
-    _ObjectDefineProperty(proto, "then", {
-      value: undefined,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
+    const existingThen = _ObjectGetOwnPropertyDescriptor(proto, "then");
+    if (!(existingThen?.configurable === false && existingThen.writable === false && existingThen.value === undefined)) {
+      _ObjectDefineProperty(proto, "then", {
+        value: undefined,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+    for (const blockedMethod of ["play", "supradough", "dough"]) {
+      const existing = _ObjectGetOwnPropertyDescriptor(proto, blockedMethod);
+      if (existing?.configurable === false && existing.writable === false && existing.value === blockedPatternMethod) continue;
+      _ObjectDefineProperty(proto, blockedMethod, {
+        configurable: false,
+        writable: false,
+        enumerable: false,
+        value: blockedPatternMethod,
+      });
+    }
     proto.p = function (this: StrudelPattern, id: string | number) {
       let key = String(id);
       if (key.startsWith("_") || key.endsWith("_")) return core.silence;
@@ -980,7 +1046,6 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   let next = 0;
   let stolen = 0;
   let skipped = 0;
-  const NativeWeakRef = _WeakRef;
   const schedule = async (until: number) => {
     while (next < voices.length && voices[next].onset < until) {
       const { index, hap, onset } = voices[next++];
@@ -1012,12 +1077,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
       }
       const captured: unknown[] = [];
       if (o.maxPolyphony) {
-        globalThis.WeakRef = class extends NativeWeakRef<object> {
-          constructor(target: object) {
-            super(target);
-            captured.push(target);
-          }
-        } as typeof WeakRef;
+        activeWeakRefCapture = captured;
       }
       try {
         // superdough schedules a duck callback at t - 10 ms, which throws for a hit in the first
@@ -1032,7 +1092,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
         skipped++;
         pushLog(`skipped a ${String(value.s ?? value.note ?? "voice")} event at ${onset.toFixed(2)}s: ${error instanceof Error ? error.message : String(error)}`);
       } finally {
-        globalThis.WeakRef = NativeWeakRef;
+        activeWeakRefCapture = null;
       }
       if (o.maxPolyphony && sounding) {
         const handle = captured.reverse().find((c) => c && typeof c === "object" && ("node" in c || "stop" in c)) as (typeof active)[number]["handle"] | undefined;

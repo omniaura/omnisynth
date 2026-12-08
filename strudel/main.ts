@@ -287,22 +287,25 @@ function guardLivePattern(pattern: Pattern): Pattern {
   return pattern;
 }
 
-// Capture Pattern.prototype.analyze before untrusted code runs, lock `.play()` / `.analyze()` / `.then`
-// non-configurable so untrusted Strudel code cannot auto-start playback, bypass guardLivePattern via
+// Capture Pattern.prototype.analyze before untrusted code runs, lock `.play()` / `.analyze()` /
+// `.supradough()` / `.dough()` / `.then` non-configurable so untrusted Strudel code cannot
+// auto-start playback, wire raw worklets to destination, bypass guardLivePattern via
 // `Pattern.prototype.analyze = () => null` (which would fall back to `|| he` in @strudel/web), or
 // spoof Promise assimilation via own/prototype `.then` to hide an unchecked pattern from queryBounded().
 const origPatternAnalyze = (StrudelPatternCtor?.prototype as { analyze?: (id: number) => Pattern } | undefined)?.analyze;
 (() => {
   const patProto = StrudelPatternCtor?.prototype as Record<string, unknown> | undefined;
   if (!patProto) return;
-  _ObjectDefineProperty(patProto, "play", {
-    configurable: false,
-    writable: false,
-    enumerable: false,
-    value(this: unknown) {
-      return this;
-    },
-  });
+  for (const blockedMethod of ["play", "supradough", "dough"]) {
+    _ObjectDefineProperty(patProto, blockedMethod, {
+      configurable: false,
+      writable: false,
+      enumerable: false,
+      value(this: unknown) {
+        return this;
+      },
+    });
+  }
   if (typeof origPatternAnalyze === "function") {
     _ObjectDefineProperty(patProto, "analyze", {
       configurable: false,
@@ -321,8 +324,9 @@ const origPatternAnalyze = (StrudelPatternCtor?.prototype as { analyze?: (id: nu
 
 const MAX_STRUDEL_POLYPHONY = 256;
 // Globals injected onto globalThis by initStrudel() that would allow untrusted music code to start
-// the REPL scheduler directly (bypassing queryBounded/stop), spawn unguarded Cyclist/repl instances,
-// mutate audio contexts/controllers, or enumerate devices.
+// the REPL scheduler directly (bypassing queryBounded/stop), spawn unguarded Cyclist/repl/AudioWorklet
+// instances, invoke superdough/destination outputs directly, mutate audio contexts/controllers,
+// inject raw CSS/DOM via UI helpers, or enumerate devices.
 const BLOCKED_STRUDEL_REPL_GLOBALS: readonly string[] = [
   "evaluate",
   "evalScope",
@@ -333,9 +337,32 @@ const BLOCKED_STRUDEL_REPL_GLOBALS: readonly string[] = [
   "createClock",
   "renderPatternAudio",
   "getAudioDevices",
+  "getAudioContext",
+  "getAudioContextCurrentTime",
   "setAudioContext",
   "setDefaultAudioContext",
+  "getSuperdoughAudioController",
   "setSuperdoughAudioController",
+  "superdough",
+  "webaudioOutput",
+  "connectToDestination",
+  "webAudioTimeout",
+  "dspWorklet",
+  "dough",
+  "doughTrigger",
+  "doughsamples",
+  "fetchSampleMap",
+  "getWorklet",
+  "registerWorklets",
+  "loadWorklet",
+  "backgroundImage",
+  "cleanupUi",
+  "drawTimeScope",
+  "drawFrequencyScope",
+  "analysers",
+  "analysersData",
+  "getAnalyserById",
+  "getAnalyzerData",
   "setPattern",
   "setCpsFunc",
   "setTriggerFunc",

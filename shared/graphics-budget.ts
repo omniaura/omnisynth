@@ -2162,12 +2162,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               return _ReflectApply(_PromiseThen, abP, [
                 (ab: ArrayBuffer) => {
                   const abLen = _abByteLengthGet ? (_ReflectApply(_abByteLengthGet, ab, []) as number) : ab.byteLength;
-                  if (abLen > maxBytes || liveImageInspectBytes + abLen > MAX_IMAGE_BLOB_BYTES) {
-                    throw new _RangeError(
-                      `HTMLImageElement.decode source exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
-                    );
-                  }
-                  return new _Uint8Array(ab);
+                    if (abLen > maxBytes || liveImageInspectBytes + abLen > MAX_IMAGE_BLOB_BYTES) {
+                      throw new _RangeError(
+                        `HTMLImageElement.decode source exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
+                      );
+                    }
+                    chargedBytes += abLen;
+                    liveImageInspectBytes += abLen;
+                    return new _Uint8Array(ab);
                 },
               ]) as Promise<Uint8Array>;
             }

@@ -2023,7 +2023,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
         }
         const init = _ObjectCreate(null) as RequestInit;
-        init.credentials = "omit";
+        init.credentials = "same-origin";
         if (!isBlobUrl) init.mode = "cors";
         let resP: Promise<Response>;
         try {
@@ -2263,14 +2263,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           // validate both URLs before delegating to native decode().
           const secondaryUrl = initial.src && initial.src !== srcUrl ? initial.src : "";
           const p1 = inspectUrl(srcUrl);
-          const p2 = secondaryUrl ? inspectUrl(secondaryUrl) : null;
+            const p2 = secondaryUrl ? inspectUrl(secondaryUrl) : null;
+            if (p2) _ReflectApply(_PromiseThen, p2, [undefined, () => {}]);
           if (!p1 && !p2) {
             return _ReflectApply(origDecode, this, []) as Promise<void>;
           }
-          const combined =
-            p1 && p2
-              ? (_ReflectApply(_PromiseThen, p1, [() => p2]) as Promise<void>)
-              : (p1 ?? p2)!;
+            let combined: Promise<void>;
+            if (p1 && p2) {
+              _ReflectApply(_PromiseThen, p2, [undefined, () => {}]);
+              combined = _ReflectApply(_PromiseThen, p1, [() => p2]) as Promise<void>;
+            } else {
+              combined = (p1 ?? p2)!;
+            }
           return _ReflectApply(_PromiseThen, combined, [
             () => {
               assertImgSourceUnchanged(this, initial);

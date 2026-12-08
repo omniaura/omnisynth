@@ -462,7 +462,28 @@ function decodeExtended80(b: Uint8Array, o: number): number {
   return hiMant * _MathPow(2, exp - 16383 - 31);
 }
 
+function isUncompressedAifcCodec(b: Uint8Array, o: number): boolean {
+  return (
+    match4(b, o, 0x4e, 0x4f, 0x4e, 0x45) || // NONE
+    match4(b, o, 0x73, 0x6f, 0x77, 0x74) || // sowt
+    match4(b, o, 0x74, 0x77, 0x6f, 0x73) || // twos
+    match4(b, o, 0x72, 0x61, 0x77, 0x20) || // raw 
+    match4(b, o, 0x66, 0x6c, 0x33, 0x32) || // fl32
+    match4(b, o, 0x46, 0x4c, 0x33, 0x32) || // FL32
+    match4(b, o, 0x66, 0x6c, 0x36, 0x34) || // fl64
+    match4(b, o, 0x46, 0x4c, 0x36, 0x34) || // FL64
+    match4(b, o, 0x69, 0x6e, 0x32, 0x34) || // in24
+    match4(b, o, 0x69, 0x6e, 0x33, 0x32) || // in32
+    match4(b, o, 0x75, 0x6c, 0x61, 0x77) || // ulaw
+    match4(b, o, 0x55, 0x4c, 0x41, 0x57) || // ULAW
+    match4(b, o, 0x61, 0x6c, 0x61, 0x77) || // alaw
+    match4(b, o, 0x41, 0x4c, 0x41, 0x57) || // ALAW
+    match4(b, o, 0x6c, 0x70, 0x63, 0x6d) // lpcm
+  );
+}
+
 function estimateAiff(b: Uint8Array, maxSamples: number, targetSampleRate: number): { ok: true; samples: number } | { ok: false; reason: string } {
+  const isAifc = match4(b, 8, 0x41, 0x49, 0x46, 0x43);
   let foundComm = false;
   let channels = 0;
   let numFrames = 0;
@@ -476,12 +497,21 @@ function estimateAiff(b: Uint8Array, maxSamples: number, targetSampleRate: numbe
     const dataPos = pos + 8;
     if (match4(b, pos, 0x43, 0x4f, 0x4d, 0x4d)) {
       if (foundComm) return { ok: false, reason: "duplicate AIFF COMM chunk" };
-      if (size < 18 || dataPos + 18 > b.length) return { ok: false, reason: "truncated AIFF COMM chunk" };
+      const minComm = isAifc ? 22 : 18;
+      if (size < minComm || dataPos + minComm > b.length) return { ok: false, reason: "truncated AIFF COMM chunk" };
+      if (isAifc && !isUncompressedAifcCodec(b, dataPos + 18)) {
+        return { ok: false, reason: "unsupported compressed AIFC audio format" };
+      }
       foundComm = true;
       channels = u16be(b, dataPos);
       numFrames = u32be(b, dataPos + 2);
       sampleRate = decodeExtended80(b, dataPos + 8);
     } else if (match4(b, pos, 0x53, 0x53, 0x4e, 0x44)) {
+      if (size === 0) {
+        // Streaming AIFF/AIFC with zero-length SSND reads through EOF.
+        ssndBytes += _MathMax(0, b.length - dataPos);
+        break;
+      }
       ssndBytes += size;
     }
     const step = size + (size & 1);
@@ -854,10 +884,24 @@ function parseMpegFrameHeader(b: Uint8Array, pos: number): { frameSize: number; 
 
 const ADTS_SAMPLE_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 
-function skipLeadingId3v2(b: Uint8Array): number {
+function skipLeadingId3v2Checked(b: Uint8Array): { ok: true; pos: number } | { ok: false; reason: string } {
   let pos = 0;
   let id3Skips = 0;
-  while (pos + 10 <= b.length && b[pos] === 0x49 && b[pos + 1] === 0x44 && b[pos + 2] === 0x33 && id3Skips < 8) {
+  while (pos + 3 <= b.length && b[pos] === 0x49 && b[pos + 1] === 0x44 && b[pos + 2] === 0x33) {
+    if (id3Skips >= 64) {
+      return { ok: false, reason: "excessive stacked ID3v2 headers" };
+    }
+    if (pos + 10 > b.length) {
+      return { ok: false, reason: "truncated ID3v2 header" };
+    }
+    if (
+      (b[pos + 6] & 0x80) !== 0 ||
+      (b[pos + 7] & 0x80) !== 0 ||
+      (b[pos + 8] & 0x80) !== 0 ||
+      (b[pos + 9] & 0x80) !== 0
+    ) {
+      return { ok: false, reason: "malformed ID3v2 syncsafe size" };
+    }
     id3Skips++;
     const flags = b[pos + 5];
     const size =
@@ -865,10 +909,26 @@ function skipLeadingId3v2(b: Uint8Array): number {
       ((b[pos + 7] & 0x7f) << 14) |
       ((b[pos + 8] & 0x7f) << 7) |
       (b[pos + 9] & 0x7f);
-    pos += 10 + size + ((flags & 0x10) !== 0 ? 10 : 0);
+    const next = pos + 10 + size + ((flags & 0x10) !== 0 ? 10 : 0);
+    if (next <= pos || next > b.length) {
+      return { ok: false, reason: "truncated ID3v2 header" };
+    }
+    pos = next;
   }
   while (pos < b.length && b[pos] === 0) pos++;
-  return pos;
+  return { ok: true, pos };
+}
+
+function hasEmbeddedContainerSignature(b: Uint8Array, pos: number): boolean {
+  return (
+    match4(b, pos, 0x66, 0x4c, 0x61, 0x43) || // fLaC
+    match4(b, pos, 0x4f, 0x67, 0x67, 0x53) || // OggS
+    match4(b, pos, 0x52, 0x49, 0x46, 0x46) || // RIFF
+    match4(b, pos, 0x52, 0x46, 0x36, 0x34) || // RF64
+    match4(b, pos, 0x46, 0x4f, 0x52, 0x4d) || // FORM
+    match4(b, pos, 0x1a, 0x45, 0xdf, 0xa3) || // EBML/WebM/Matroska
+    match4(b, pos, 0x63, 0x61, 0x66, 0x66) // caff
+  );
 }
 
 function parseAdtsFrameHeader(
@@ -894,7 +954,9 @@ function parseAdtsFrameHeader(
 }
 
 function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: number): { ok: true; samples: number } | { ok: false; reason: string } {
-  let pos = skipLeadingId3v2(b);
+  const id3 = skipLeadingId3v2Checked(b);
+  if (!id3.ok) return id3;
+  let pos = id3.pos;
   let totalSamples = 0;
   let frames = 0;
   let totalSkipped = 0;
@@ -925,6 +987,9 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
       if (b[pos] === 0x54 && b[pos + 1] === 0x41 && b[pos + 2] === 0x47 && b.length - pos <= 256) break;
       if (match4(b, pos, 0x41, 0x50, 0x45, 0x54) && match4(b, pos + 4, 0x41, 0x47, 0x45, 0x58) && b.length - pos <= 1024) break;
     }
+    if (hasEmbeddedContainerSignature(b, pos)) {
+      return { ok: false, reason: "embedded non-AAC audio container detected" };
+    }
     if (++totalSkipped > 256) return { ok: false, reason: "invalid ADTS AAC framing" };
     pos++;
   }
@@ -936,9 +1001,11 @@ function estimateMp3(
   b: Uint8Array,
   maxSamples: number,
   targetSampleRate: number,
-  maxTotalSkipped?: number,
+  maxTotalSkipped = 1024,
 ): { ok: true; samples: number } | { ok: false; reason: string } {
-  let pos = skipLeadingId3v2(b);
+  const id3 = skipLeadingId3v2Checked(b);
+  if (!id3.ok) return id3;
+  let pos = id3.pos;
 
   let totalSamples = 0;
   let frames = 0;
@@ -963,7 +1030,11 @@ function estimateMp3(
       if (b[pos] === 0x54 && b[pos + 1] === 0x41 && b[pos + 2] === 0x47 && b.length - pos <= 256) break;
       if (match4(b, pos, 0x41, 0x50, 0x45, 0x54) && match4(b, pos + 4, 0x41, 0x47, 0x45, 0x58) && b.length - pos <= 1024) break;
     }
-    if (++skippedNonFrame > 65536 || (maxTotalSkipped !== undefined && ++totalSkipped > maxTotalSkipped)) {
+    // Reject embedded non-MPEG container headers (e.g. FLAC/Ogg/WAV/WebM smuggled after ID3v2 or between frames).
+    if (hasEmbeddedContainerSignature(b, pos)) {
+      return { ok: false, reason: "embedded non-MPEG audio container detected" };
+    }
+    if (++skippedNonFrame > 256 || ++totalSkipped > maxTotalSkipped) {
       return { ok: false, reason: "invalid MPEG audio framing" };
     }
     pos++;
@@ -1193,7 +1264,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       } else if (track && match4(b, pos + 4, 0x68, 0x64, 0x6c, 0x72) && bodyStart + 12 <= bodyEnd) {
         if (match4(b, bodyStart + 8, 0x73, 0x6f, 0x75, 0x6e)) track.isAudio = true; // "soun"
       } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x73, 0x64) && bodyStart + 8 <= bodyEnd) {
-        const count = _MathMin(u32be(b, bodyStart + 4), 16);
+        const count = u32be(b, bodyStart + 4);
+        if (count > 16) return false;
         let entryPos = bodyStart + 8;
         for (let i = 0; i < count && entryPos + 36 <= bodyEnd; i++) {
           const entrySize = u32be(b, entryPos);
@@ -1338,8 +1410,24 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           track.stszBytes = _MathMax(track.stszBytes, sum);
         }
       } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x7a, 0x32) && bodyStart + 12 <= bodyEnd) {
+        const fieldSize = b[bodyStart + 7];
         const count = u32be(b, bodyStart + 8);
+        if ((fieldSize !== 4 && fieldSize !== 8 && fieldSize !== 16) || count > 250_000) return false;
+        const payloadBytes = fieldSize === 4 ? _MathCeil(count / 2) : fieldSize === 8 ? count : count * 2;
+        if (bodyStart + 12 + payloadBytes > bodyEnd) return false;
+        let sum = 0;
+        if (fieldSize === 4) {
+          for (let i = 0; i < count; i++) {
+            const byte = b[bodyStart + 12 + (i >> 1)];
+            sum += (i & 1) === 0 ? (byte >> 4) & 0x0f : byte & 0x0f;
+          }
+        } else if (fieldSize === 8) {
+          for (let i = 0; i < count; i++) sum += b[bodyStart + 12 + i];
+        } else {
+          for (let i = 0; i < count; i++) sum += u16be(b, bodyStart + 12 + i * 2);
+        }
         track.stszPackets = _MathMax(track.stszPackets, count);
+        track.stszBytes = _MathMax(track.stszBytes, sum);
       } else if (track && match4(b, pos + 4, 0x65, 0x6c, 0x73, 0x74) && bodyStart + 8 <= bodyEnd) {
         const ver = b[bodyStart];
         const count = u32be(b, bodyStart + 4);
@@ -1417,48 +1505,68 @@ export function estimateEncodedAudioSamples(
   if (bytes.length > MAX_DECODE_INPUT_BYTES) {
     return { ok: false, reason: `encoded audio exceeds maximum input size (${MAX_DECODE_INPUT_BYTES} bytes)` };
   }
-  if ((match4(b0(bytes), 0, 0x52, 0x49, 0x46, 0x46) || match4(bytes, 0, 0x52, 0x46, 0x36, 0x34)) && match4(bytes, 8, 0x57, 0x41, 0x56, 0x45)) {
-    return estimateWav(bytes, maxSamples, targetSampleRate);
-  }
-  if (
-    match4(bytes, 0, 0x46, 0x4f, 0x52, 0x4d) &&
-    (match4(bytes, 8, 0x41, 0x49, 0x46, 0x46) || match4(bytes, 8, 0x41, 0x49, 0x46, 0x43))
-  ) {
-    return estimateAiff(bytes, maxSamples, targetSampleRate);
-  }
-  if (match4(bytes, 0, 0x66, 0x4c, 0x61, 0x43)) {
-    return estimateFlac(bytes, maxSamples, targetSampleRate);
-  }
-  if (match4(bytes, 0, 0x4f, 0x67, 0x67, 0x53)) {
-    return estimateOgg(bytes, maxSamples, targetSampleRate);
-  }
-  if (bytes.length >= 12 && match4(bytes, 4, 0x66, 0x74, 0x79, 0x70)) {
-    return estimateMp4(bytes, maxSamples, targetSampleRate);
-  }
-  if (
-    (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||
-    (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0)
-  ) {
-    const syncPos = skipLeadingId3v2(bytes);
-    const firstAdts = syncPos + 7 <= bytes.length ? parseAdtsFrameHeader(bytes, syncPos) : null;
-    if (firstAdts) {
-      const nextPos = syncPos + firstAdts.frameSize;
-      const confirmedAdts =
-        nextPos === bytes.length ||
-        (nextPos + 7 <= bytes.length && parseAdtsFrameHeader(bytes, nextPos) !== null);
-      const aac = estimateAdtsAac(bytes, maxSamples, targetSampleRate);
-      // Once consecutive ADTS frames (or an exact single-frame ADTS file) confirm ADTS, fail closed
-      // on any framing/PCE/budget error instead of falling back to MP3 heuristics.
-      if (confirmedAdts || aac.ok || (!aac.reason.includes("framing") && !aac.reason.includes("no valid ADTS"))) {
-        return aac;
-      }
-      // Single unchained ADTS-looking prefix before MP3 frames: allow fallback ONLY if the rest
-      // parses as strictly contiguous MP3 (<= 256 total non-MP3 bytes), blocking polyglot smuggling.
-      return estimateMp3(bytes, maxSamples, targetSampleRate, 256);
+  const estimateContainerPayload = (
+    payload: Uint8Array,
+    afterId3: boolean,
+  ): { ok: true; samples: number } | { ok: false; reason: string } => {
+    if (payload.length < 4) return { ok: false, reason: "empty or truncated audio buffer" };
+    if (
+      (match4(b0(payload), 0, 0x52, 0x49, 0x46, 0x46) || match4(payload, 0, 0x52, 0x46, 0x36, 0x34)) &&
+      match4(payload, 8, 0x57, 0x41, 0x56, 0x45)
+    ) {
+      return estimateWav(payload, maxSamples, targetSampleRate);
     }
-    return estimateMp3(bytes, maxSamples, targetSampleRate);
+    if (
+      match4(payload, 0, 0x46, 0x4f, 0x52, 0x4d) &&
+      (match4(payload, 8, 0x41, 0x49, 0x46, 0x46) || match4(payload, 8, 0x41, 0x49, 0x46, 0x43))
+    ) {
+      return estimateAiff(payload, maxSamples, targetSampleRate);
+    }
+    if (match4(payload, 0, 0x66, 0x4c, 0x61, 0x43)) {
+      return estimateFlac(payload, maxSamples, targetSampleRate);
+    }
+    if (match4(payload, 0, 0x4f, 0x67, 0x67, 0x53)) {
+      return estimateOgg(payload, maxSamples, targetSampleRate);
+    }
+    if (payload.length >= 12 && match4(payload, 4, 0x66, 0x74, 0x79, 0x70)) {
+      return estimateMp4(payload, maxSamples, targetSampleRate);
+    }
+    if (payload[0] === 0xff && (payload[1] & 0xe0) === 0xe0) {
+      const firstAdts = payload.length >= 7 ? parseAdtsFrameHeader(payload, 0) : null;
+      if (firstAdts) {
+        const nextPos = firstAdts.frameSize;
+        const confirmedAdts =
+          nextPos === payload.length ||
+          (nextPos + 7 <= payload.length && parseAdtsFrameHeader(payload, nextPos) !== null);
+        const aac = estimateAdtsAac(payload, maxSamples, targetSampleRate);
+        // Once consecutive ADTS frames (or an exact single-frame ADTS file) confirm ADTS, fail closed
+        // on any framing/PCE/budget error instead of falling back to MP3 heuristics.
+        if (confirmedAdts || aac.ok || (!aac.reason.includes("framing") && !aac.reason.includes("no valid ADTS"))) {
+          return aac;
+        }
+        // Single unchained ADTS-looking prefix before MP3 frames: allow fallback ONLY if the rest
+        // parses as strictly contiguous MP3 (<= 256 total non-MP3 bytes), blocking polyglot smuggling.
+        return estimateMp3(payload, maxSamples, targetSampleRate, 256);
+      }
+      return estimateMp3(payload, maxSamples, targetSampleRate);
+    }
+    return {
+      ok: false,
+      reason: afterId3
+        ? "unsupported or unrecognized audio container after ID3v2 header"
+        : "unsupported or unrecognized audio container format",
+    };
+  };
+
+  if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    // FFmpeg strips leading ID3v2 tags before probing ALL container formats (FLAC, Ogg, WAV, etc.),
+    // so re-dispatch on the exact post-ID3v2 payload instead of falling straight into MP3 heuristics.
+    const id3 = skipLeadingId3v2Checked(bytes);
+    if (!id3.ok) return id3;
+    const payload = _ReflectApply(_u8Subarray, bytes, [id3.pos]) as Uint8Array;
+    return estimateContainerPayload(payload, true);
   }
-  return { ok: false, reason: "unsupported or unrecognized audio container format" };
+  return estimateContainerPayload(bytes, false);
 }
 
 function b0(bytes: Uint8Array): Uint8Array {

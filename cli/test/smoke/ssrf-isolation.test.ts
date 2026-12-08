@@ -851,6 +851,44 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     });
     const hydraFrame = page.frames().find((f) => f !== page.mainFrame());
     assert.ok(hydraFrame, "hydra iframe present");
+    const hydraPass21Sandbox = await hydraFrame!.evaluate(() => {
+      const g = globalThis as Record<string, unknown>;
+      for (const name of ["webkitMediaStream", "MediaStreamTrackProcessor", "MediaStreamTrackGenerator", "FencedFrameConfig", "Fence", "fence", "Sanitizer"]) {
+        if (typeof g[name] !== "undefined") return `HYDRA_P21_GLOBAL_PRESENT:${name}`;
+      }
+      let execCmdBlocked = false;
+      try { document.execCommand("insertHTML", false, "<iframe></iframe>"); } catch { execCmdBlocked = true; }
+      if (!execCmdBlocked || window.length !== 0 || document.querySelectorAll("iframe").length !== 0) return "HYDRA_EXECCOMMAND_NOT_BLOCKED";
+      const p21Div = document.createElement("div") as unknown as Record<string, unknown>;
+      for (const m of ["setHTML", "setHTMLUnsafe", "appendHTML", "appendHTMLUnsafe", "prependHTML", "prependHTMLUnsafe", "streamAppendHTML", "streamAppendHTMLUnsafe"]) {
+        if (typeof p21Div[m] === "function") {
+          let blocked = false;
+          try { (p21Div[m] as (s: string) => unknown)("<iframe></iframe>"); } catch { blocked = true; }
+          if (!blocked) return `HYDRA_HTML_METHOD_NOT_BLOCKED:${m}`;
+        }
+      }
+      const docCtor = Document as unknown as Record<string, unknown>;
+      if (typeof docCtor.parseHTML === "function") {
+        let pHtmlBlocked = false;
+        try { (docCtor.parseHTML as (s: string) => unknown)("<iframe></iframe>"); } catch { pHtmlBlocked = true; }
+        if (!pHtmlBlocked) return "HYDRA_PARSEHTML_SANITIZED_NOT_BLOCKED";
+      }
+      if (typeof HTMLIFrameElement !== "undefined") {
+        const sdDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "srcdoc");
+        if (sdDesc && sdDesc.set) {
+          let sdBlocked = false;
+          try { sdDesc.set.call({}, "<iframe></iframe>"); } catch { sdBlocked = true; }
+          if (!sdBlocked) return "HYDRA_SRCDOC_SET_NOT_BLOCKED";
+        }
+      }
+      const x = new XMLHttpRequest();
+      let calls = 0;
+      x.responseType = { toString() { return calls++ === 0 ? "text" : "document"; } } as unknown as XMLHttpRequestResponseType;
+      if (calls !== 1 || x.responseType !== "text") return "HYDRA_XHR_RESPONSETYPE_DOUBLE_COERCE";
+      if (window.length !== 0 || document.querySelectorAll("iframe").length !== 0) return "HYDRA_CHILD_FRAME_LEAKED";
+      return "ok";
+    });
+    assert.equal(hydraPass21Sandbox, "ok", `Hydra Pass 21 sandbox check failed: ${hydraPass21Sandbox}`);
     const bitmapCheck = await hydraFrame!.evaluate(async (stalledBase: string) => {
       const src = new Image();
       src.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='5000' height='16'/%3E";
@@ -932,61 +970,166 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       } catch {
         hugePngResizeBlocked = true;
       }
-      // HTMLImageElement.decode() must block oversized PNG via blob: URL (even after revokeObjectURL under connect-src 'none') and via data: URL.
+      // Pass 21: URL.createObjectURL(hugePngBlob) and img.src = oversized data: URL must reject SYNCHRONOUSLY
+      // BEFORE Blink can decode them via DOM <img> or CSS background-image (without calling .decode()).
       let hugePngDecodeBlobBlocked = false;
-      const hugePngUrl = URL.createObjectURL(hugePngBlob);
-      const hugePngImg = new Image();
-      hugePngImg.src = hugePngUrl;
-      URL.revokeObjectURL(hugePngUrl);
       try {
-        await hugePngImg.decode();
+        const u = URL.createObjectURL(hugePngBlob);
+        URL.revokeObjectURL(u);
       } catch (err) {
-        hugePngDecodeBlobBlocked = /rasterization area|exceeds/i.test(String(err));
+        hugePngDecodeBlobBlocked = /rasterization area|exceeds|blocked|rejected|unverified/i.test(String(err));
+      }
+      // Split-Blob smuggling, Blob.prototype.slice(), DataView-backed Blob, and part-mutation TOCTOU must all fail closed.
+      let splitBlobBlocked = false;
+      try {
+        const splitBlob = new Blob([new Blob([hugePngHdr.slice(0, 16)]), new Blob([hugePngHdr.slice(16)])], { type: "image/png" });
+        const u = URL.createObjectURL(splitBlob);
+        URL.revokeObjectURL(u);
+      } catch {
+        splitBlobBlocked = true;
+      }
+      let slicedBlobBlocked = false;
+      try {
+        const padded = new Uint8Array(4 + hugePngHdr.length);
+        padded.set(hugePngHdr, 4);
+        const sliced = new Blob([padded]).slice(4);
+        const u = URL.createObjectURL(sliced);
+        URL.revokeObjectURL(u);
+      } catch {
+        slicedBlobBlocked = true;
+      }
+      let dvBlobBlocked = false;
+      try {
+        const dvBlob = new Blob([new DataView(hugePngHdr.buffer)], { type: "image/png" });
+        const u = URL.createObjectURL(dvBlob);
+        URL.revokeObjectURL(u);
+      } catch {
+        dvBlobBlocked = true;
+      }
+      let partMutateToctouBlocked = false;
+      try {
+        const mutBuf = new Uint8Array(hugePngHdr.length);
+        const mutBlob = new Blob([
+          mutBuf,
+          {
+            toString() {
+              mutBuf.set(hugePngHdr);
+              return "";
+            },
+          } as unknown as string,
+        ]);
+        const u = URL.createObjectURL(mutBlob);
+        URL.revokeObjectURL(u);
+      } catch {
+        partMutateToctouBlocked = true;
       }
       let hugePngDecodeDataBlocked = false;
       const hugePngDataImg = new Image();
       let pngBin = "";
       for (let i = 0; i < hugePngHdr.length; i++) pngBin += String.fromCharCode(hugePngHdr[i]);
-      hugePngDataImg.src = `data:image/png;base64,${btoa(pngBin)}`;
+      const hugePngDataUrl = `data:image/png;base64,${btoa(pngBin)}`;
       try {
-        await hugePngDataImg.decode();
+        hugePngDataImg.src = hugePngDataUrl;
       } catch (err) {
         hugePngDecodeDataBlocked = /rasterization area|exceeds/i.test(String(err));
       }
+      // CSS image sinks (style.backgroundImage, setProperty, cssText, CSSStyleSheet.replaceSync, <style> textContent & appendChild,
+      // CharacterData.data, img.srcset, source.srcset, SVGImageElement.href.baseVal, and CSS backslash escape \64 ata:) must all reject oversized PNG data: URLs.
+      let cssBgBlocked = false;
+      let cssSetPropBlocked = false;
+      let cssTextBlocked = false;
+      let cssEscapeBlocked = false;
+      let cssSheetBlocked = false;
+      let styleElBlocked = false;
+      let styleAppendBlocked = false;
+      let srcsetDataBlocked = false;
+      let sourceSrcsetBlocked = false;
+      let svgBaseValBlocked = false;
+      const cssDiv = document.createElement("div");
+      try { cssDiv.style.backgroundImage = `url(${hugePngDataUrl})`; } catch { cssBgBlocked = true; }
+      try { cssDiv.style.setProperty("background-image", `url(${hugePngDataUrl})`); } catch { cssSetPropBlocked = true; }
+      try { cssDiv.style.cssText = `background-image: url(${hugePngDataUrl})`; } catch { cssTextBlocked = true; }
+      try { cssDiv.style.backgroundImage = `url("\\64 ata:image/png;base64,${btoa(pngBin)}")`; } catch { cssEscapeBlocked = true; }
+      try {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(`body { background-image: url(${hugePngDataUrl}); }`);
+      } catch {
+        cssSheetBlocked = true;
+      }
+      const stEl = document.createElement("style");
+      try { stEl.textContent = `body { background: url(${hugePngDataUrl}); }`; } catch { styleElBlocked = true; }
+      try { stEl.appendChild(document.createTextNode(`body { background: url(${hugePngDataUrl}); }`)); } catch { styleAppendBlocked = true; }
+      const ssImg = new Image();
+      try { ssImg.srcset = `${hugePngDataUrl} 1x`; } catch { srcsetDataBlocked = true; }
+      const srcEl = document.createElement("source");
+      try { srcEl.srcset = `${hugePngDataUrl} 1x`; } catch { sourceSrcsetBlocked = true; }
+      const svgImgCheck = document.createElementNS("http://www.w3.org/2000/svg", "image");
+      try { svgImgCheck.href.baseVal = hugePngDataUrl; } catch { svgBaseValBlocked = true; }
+      // Valid small 4x4 PNG data: URL and blob: URL must remain allowed across DOM & CSS sinks.
+      const smallPngDataUrl = smallCanvas.toDataURL("image/png");
+      cssDiv.style.backgroundImage = `url(${smallPngDataUrl})`;
+      const smallCssOk = cssDiv.style.backgroundImage.includes("data:image/png");
       // Mid-flight src swap TOCTOU during async blob decode() and two-faced setAttribute("src") coercion must be rejected.
+      const blob2 = await new Promise<Blob>((ok, rej) =>
+        smallCanvas.toBlob((b) => (b ? ok(b) : rej(new Error("no blob2"))), "image/png"),
+      );
       let decodeSwapToctouBlocked = false;
       const smallUrl = URL.createObjectURL(blob);
+      const smallUrl2 = URL.createObjectURL(blob2);
       const swapImg = new Image();
       swapImg.src = smallUrl;
       const swapPromise = swapImg.decode();
-      const hugeSwapUrl = URL.createObjectURL(hugePngBlob);
-      swapImg.src = hugeSwapUrl;
+      swapImg.src = smallUrl2;
       try {
         await swapPromise;
       } catch (err) {
         decodeSwapToctouBlocked = /changed during validation|rasterization area|exceeds/i.test(String(err));
       }
       URL.revokeObjectURL(smallUrl);
-      URL.revokeObjectURL(hugeSwapUrl);
+      URL.revokeObjectURL(smallUrl2);
       let setAttrCoerceBlocked = false;
       const coerceImg = new Image();
       const cSmallUrl = URL.createObjectURL(blob);
-      const cHugeUrl = URL.createObjectURL(hugePngBlob);
+      const cAltUrl = URL.createObjectURL(blob2);
       let coerceCalls = 0;
       coerceImg.setAttribute("src", {
         toString() {
-          return coerceCalls++ === 0 ? cSmallUrl : cHugeUrl;
+          return coerceCalls++ === 0 ? cSmallUrl : cAltUrl;
         },
       } as unknown as string);
       try {
-        // Single coercion ensures the img actually received cSmallUrl (the first coercion) rather than cHugeUrl!
+        // Single coercion ensures the img actually received cSmallUrl (the first coercion) rather than cAltUrl!
         await coerceImg.decode();
         setAttrCoerceBlocked = coerceCalls === 1 && coerceImg.src === cSmallUrl;
       } catch {
         setAttrCoerceBlocked = false;
       }
       URL.revokeObjectURL(cSmallUrl);
-      URL.revokeObjectURL(cHugeUrl);
+      URL.revokeObjectURL(cAltUrl);
+      // Path2D self-doubling OOM and oversized SVG path strings must be blocked while small Path2D works cleanly.
+      let path2dDoublingBlocked = false;
+      let path2dSvgStrBlocked = false;
+      let path2dSmallOk = false;
+      if (typeof Path2D !== "undefined") {
+        const p2d = new Path2D("M0 0 L1 1");
+        try {
+          for (let i = 0; i < 25; i++) p2d.addPath(p2d);
+        } catch (err) {
+          path2dDoublingBlocked = /path|segment|budget|exceeds/i.test(String(err));
+        }
+        try {
+          new Path2D("M0 0" + " L1 1".repeat(70_000));
+        } catch {
+          path2dSvgStrBlocked = true;
+        }
+        const okP = new Path2D("M0 0 L10 10 Z");
+        okP.lineTo(20, 20);
+        path2dSmallOk = true;
+      } else {
+        path2dDoublingBlocked = true;
+        path2dSvgStrBlocked = true;
+        path2dSmallOk = true;
+      }
       // Pending HTTP(S) network images must be inspected pre-decode even while naturalWidth === 0 / complete === false:
       // oversized 16384x16384 pending PNG rejects, mid-flight src swap rejects, non-CORS opaque source fails closed,
       // and small valid 1x1 pending PNG resolves cleanly.
@@ -1112,6 +1255,26 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       const concurrentBlobBudgetRejected = blobSettled.some(
         (r) => r.status === "rejected" && /exceeds maximum input size|concurrent|aggregate/i.test(String(r.reason)),
       );
+      // createImageBitmap(Blob) must share the same 50 MiB live inspection limiter (6x12 MiB rejects at least one, then recovers).
+      const cibPromises: Promise<ImageBitmap>[] = [];
+      for (let i = 0; i < 6; i++) {
+        cibPromises.push(createImageBitmap(new Blob([bigBlobBytes], { type: "image/png" })));
+      }
+      const cibSettled = await Promise.allSettled(cibPromises);
+      for (const r of cibSettled) {
+        if (r.status === "fulfilled") r.value.close();
+      }
+      const concurrentCibBudgetRejected = cibSettled.some(
+        (r) => r.status === "rejected" && /exceeds maximum input size|concurrent|aggregate/i.test(String(r.reason)),
+      );
+      let afterCibRecoveryOk = false;
+      try {
+        const okBm = await createImageBitmap(blob);
+        afterCibRecoveryOk = okBm.width === 4 && okBm.height === 4;
+        okBm.close();
+      } catch {
+        afterCibRecoveryOk = false;
+      }
       // Verify live blob budget was released cleanly after settlement (a fresh valid small blob decodes cleanly).
       const afterBlobUrl = URL.createObjectURL(blob);
       const afterBlobImg = new Image();
@@ -1320,7 +1483,25 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         hugePngCropBlocked,
         hugePngResizeBlocked,
         hugePngDecodeBlobBlocked,
+        splitBlobBlocked,
+        slicedBlobBlocked,
+        dvBlobBlocked,
+        partMutateToctouBlocked,
         hugePngDecodeDataBlocked,
+        cssBgBlocked,
+        cssSetPropBlocked,
+        cssTextBlocked,
+        cssEscapeBlocked,
+        cssSheetBlocked,
+        styleElBlocked,
+        styleAppendBlocked,
+        srcsetDataBlocked,
+        sourceSrcsetBlocked,
+        svgBaseValBlocked,
+        smallCssOk,
+        path2dDoublingBlocked,
+        path2dSvgStrBlocked,
+        path2dSmallOk,
         decodeSwapToctouBlocked,
         setAttrCoerceBlocked,
         hugePendingNetBlocked,
@@ -1335,6 +1516,8 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         srcsetAggBlocked,
         srcsetAggCoalesced,
         concurrentBlobBudgetRejected,
+        concurrentCibBudgetRejected,
+        afterCibRecoveryOk,
         afterBlobRecoveryOk,
         ninthDuringStallBlocked,
         allStalledAborted,
@@ -1369,8 +1552,26 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.equal(bitmapCheck.hugePngPlainBlocked, true, "16384x16384 PNG Blob plain createImageBitmap must be rejected");
     assert.equal(bitmapCheck.hugePngCropBlocked, true, "16384x16384 PNG Blob crop createImageBitmap must be rejected");
     assert.equal(bitmapCheck.hugePngResizeBlocked, true, "16384x16384 PNG Blob resize createImageBitmap must be rejected");
-    assert.equal(bitmapCheck.hugePngDecodeBlobBlocked, true, "16384x16384 PNG blob: URL HTMLImageElement.decode must be rejected");
-    assert.equal(bitmapCheck.hugePngDecodeDataBlocked, true, "16384x16384 PNG data: URL HTMLImageElement.decode must be rejected");
+    assert.equal(bitmapCheck.hugePngDecodeBlobBlocked, true, "16384x16384 PNG Blob URL.createObjectURL must reject synchronously");
+    assert.equal(bitmapCheck.splitBlobBlocked, true, "split-Blob oversized PNG smuggling must reject at URL.createObjectURL");
+    assert.equal(bitmapCheck.slicedBlobBlocked, true, "Blob.prototype.slice() offset oversized PNG must reject at URL.createObjectURL");
+    assert.equal(bitmapCheck.dvBlobBlocked, true, "DataView-backed oversized PNG Blob must reject at URL.createObjectURL");
+    assert.equal(bitmapCheck.partMutateToctouBlocked, true, "part-mutation TOCTOU oversized PNG Blob must reject at URL.createObjectURL");
+    assert.equal(bitmapCheck.hugePngDecodeDataBlocked, true, "16384x16384 PNG data: URL img.src assignment must reject synchronously");
+    assert.equal(bitmapCheck.cssBgBlocked, true, "CSS style.backgroundImage oversized PNG data: URL must reject synchronously");
+    assert.equal(bitmapCheck.cssSetPropBlocked, true, "CSS style.setProperty oversized PNG data: URL must reject synchronously");
+    assert.equal(bitmapCheck.cssTextBlocked, true, "CSS style.cssText oversized PNG data: URL must reject synchronously");
+    assert.equal(bitmapCheck.cssEscapeBlocked, true, "CSS backslash-escaped oversized PNG data: URL must reject synchronously");
+    assert.equal(bitmapCheck.cssSheetBlocked, true, "CSSStyleSheet.replaceSync oversized PNG data: URL must reject synchronously");
+    assert.equal(bitmapCheck.styleElBlocked, true, "<style>.textContent oversized PNG data: URL must reject synchronously");
+    assert.equal(bitmapCheck.styleAppendBlocked, true, "<style>.appendChild oversized PNG data: URL must reject synchronously");
+    assert.equal(bitmapCheck.srcsetDataBlocked, true, "img.srcset oversized PNG data: URL must reject synchronously");
+    assert.equal(bitmapCheck.sourceSrcsetBlocked, true, "source.srcset oversized PNG data: URL must reject synchronously");
+    assert.equal(bitmapCheck.svgBaseValBlocked, true, "SVGImageElement.href.baseVal oversized PNG data: URL must reject synchronously");
+    assert.equal(bitmapCheck.smallCssOk, true, "valid small 4x4 PNG data: URL in CSS background-image must remain allowed");
+    assert.equal(bitmapCheck.path2dDoublingBlocked, true, "Path2D self-doubling addPath loop must be blocked by segment budget");
+    assert.equal(bitmapCheck.path2dSvgStrBlocked, true, "oversized Path2D SVG string must be rejected");
+    assert.equal(bitmapCheck.path2dSmallOk, true, "valid small Path2D operations must remain allowed");
     assert.equal(bitmapCheck.decodeSwapToctouBlocked, true, "mid-flight src swap TOCTOU during HTMLImageElement.decode must be rejected");
     assert.equal(bitmapCheck.setAttrCoerceBlocked, true, "setAttribute('src') must coerce value only once");
     assert.equal(bitmapCheck.hugePendingNetBlocked, true, "pending oversized 16384x16384 network PNG decode() must be rejected before decoding");
@@ -1386,6 +1587,8 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.equal(bitmapCheck.srcsetAggBlocked, true, "12x6MiB srcset candidates must reject at the 50 MiB aggregate inspection budget");
     assert.ok(pad6mFetches <= 11, `sequential aggregate cap + coalescing must avoid fetching all 12 candidates twice (got ${pad6mFetches})`);
     assert.equal(bitmapCheck.concurrentBlobBudgetRejected, true, "concurrent distinct 12 MiB backing-Blob decodes must enforce shared 50 MiB live budget");
+    assert.equal(bitmapCheck.concurrentCibBudgetRejected, true, "concurrent 12 MiB createImageBitmap(Blob) calls must share the 50 MiB live inspection limiter");
+    assert.equal(bitmapCheck.afterCibRecoveryOk, true, "createImageBitmap(Blob) live inspection budget must recover after settlement");
     assert.equal(bitmapCheck.afterBlobRecoveryOk, true, "backing-Blob decode budget must release cleanly after settlement");
     assert.equal(bitmapCheck.ninthDuringStallBlocked, true, "9th concurrent decode() while 8 fetches are stalled must reject immediately");
     assert.equal(bitmapCheck.allStalledAborted, true, "all 8 stalled image inspection fetches must abort on timeout");
@@ -1600,6 +1803,27 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       let htmlBlocked = false;
       try { document.body.innerHTML = '<iframe></iframe>'; } catch { htmlBlocked = true; }
       if (!htmlBlocked) throw new Error('INNERHTML_NOT_BLOCKED');
+      for (const g of ['webkitMediaStream','MediaStreamTrackProcessor','MediaStreamTrackGenerator','FencedFrameConfig','Fence','fence','Sanitizer']) {
+        if (typeof globalThis[g] !== 'undefined') throw new Error('STRUDEL_P21_GLOBAL_PRESENT:' + g);
+      }
+      let strudelExecCmdBlocked = false;
+      try { document.execCommand('insertHTML', false, '<iframe></iframe>'); } catch { strudelExecCmdBlocked = true; }
+      if (!strudelExecCmdBlocked || window.length !== 0 || document.querySelectorAll('iframe').length !== 0) throw new Error('STRUDEL_EXECCOMMAND_NOT_BLOCKED');
+      const sp21Div = document.createElement('div');
+      for (const m of ['setHTML','setHTMLUnsafe','appendHTML','appendHTMLUnsafe','streamAppendHTML','streamAppendHTMLUnsafe']) {
+        if (typeof sp21Div[m] === 'function') {
+          let mb = false;
+          try { sp21Div[m]('<iframe></iframe>'); } catch { mb = true; }
+          if (!mb) throw new Error('STRUDEL_HTML_METHOD_NOT_BLOCKED:' + m);
+        }
+      }
+      {
+        const sx = new XMLHttpRequest();
+        let scalls = 0;
+        sx.responseType = { toString() { return scalls++ === 0 ? 'text' : 'document'; } };
+        if (scalls !== 1 || sx.responseType !== 'text') throw new Error('STRUDEL_XHR_DOUBLE_COERCE');
+      }
+      if (window.length !== 0 || document.querySelectorAll('iframe').length !== 0) throw new Error('STRUDEL_CHILD_FRAME_LEAKED');
       // 2D graphics surface caps and WebGL GPU caps must also apply in Strudel.
       const sc = document.createElement('canvas');
       sc.width = 65535;
@@ -2700,6 +2924,33 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
           let htmlBlocked = false;
           try { document.body.innerHTML = '<iframe></iframe>'; } catch { htmlBlocked = true; }
           if (!htmlBlocked) throw new Error('CLI_INNERHTML_NOT_BLOCKED');
+          for (const g of ['webkitMediaStream','MediaStreamTrackProcessor','MediaStreamTrackGenerator','FencedFrameConfig','Fence','fence','Sanitizer']) {
+            if (typeof globalThis[g] !== 'undefined') throw new Error('CLI_P21_GLOBAL_PRESENT:' + g);
+          }
+          let cliExecCmdBlocked = false;
+          try { document.execCommand('insertHTML', false, '<iframe></iframe>'); } catch { cliExecCmdBlocked = true; }
+          if (!cliExecCmdBlocked || window.length !== 0 || document.querySelectorAll('iframe').length !== 0) throw new Error('CLI_EXECCOMMAND_NOT_BLOCKED');
+          const cp21Div = document.createElement('div');
+          for (const m of ['setHTML','setHTMLUnsafe','appendHTML','appendHTMLUnsafe','streamAppendHTML','streamAppendHTMLUnsafe']) {
+            if (typeof cp21Div[m] === 'function') {
+              let mb = false;
+              try { cp21Div[m]('<iframe></iframe>'); } catch { mb = true; }
+              if (!mb) throw new Error('CLI_HTML_METHOD_NOT_BLOCKED:' + m);
+            }
+          }
+          {
+            const cx = new XMLHttpRequest();
+            let ccalls = 0;
+            cx.responseType = { toString() { return ccalls++ === 0 ? 'text' : 'document'; } };
+            if (ccalls !== 1 || cx.responseType !== 'text') throw new Error('CLI_XHR_DOUBLE_COERCE');
+          }
+          let cliStyleDataBlocked = false;
+          try {
+            const st = document.createElement('style');
+            st.appendChild(document.createTextNode('body{background:url(data:image/png;base64,AAAA)}'));
+          } catch { cliStyleDataBlocked = true; }
+          if (!cliStyleDataBlocked) throw new Error('CLI_STYLE_DATA_NOT_BLOCKED');
+          if (window.length !== 0 || document.querySelectorAll('iframe').length !== 0) throw new Error('CLI_CHILD_FRAME_LEAKED');
           if (typeof DOMParser !== 'undefined' || typeof XSLTProcessor !== 'undefined' || typeof WebAssembly !== 'undefined') throw new Error('CLI_GLOBALS_PRESENT');
           for (const k of ['AudioData','VideoFrame','ImageDecoder','AudioDecoder','VideoDecoder','AudioEncoder','VideoEncoder','EncodedAudioChunk','EncodedVideoChunk','MediaRecorder','MediaSource','ManagedMediaSource','indexedDB','caches','localStorage','sessionStorage','BroadcastChannel','Notification','PaymentRequest','WebSocketStream','WebTransport','EventSource','cookieStore','webkitRequestFileSystem','webkitResolveLocalFileSystemURL','FileSystemWritableFileStream','navigation','speechSynthesis','SpeechSynthesisUtterance','MediaStream','MediaStreamTrack','RTCDataChannel','EyeDropper','Serial','USB','HID','Bluetooth','BarcodeDetector','CompressionStream','DecompressionStream','FontFace']) {
             if (typeof globalThis[k] !== 'undefined') throw new Error('CLI_BLOCKED_GLOBAL_PRESENT:' + k);
@@ -2859,10 +3110,22 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
       sdv.setUint16(34, 16, true);
       [0x64, 0x61, 0x74, 0x61].forEach((b, i) => sdv.setUint8(36 + i, b));
       sdv.setUint32(40, 256, true);
+      // Pass 21: ID3v2-prefixed oversized WAV + trailing MP3 frame must be rejected pre-decode (never fooled into estimating 1 MP3 frame).
+      const id3BigWav = new Uint8Array(10 + 44 + 417);
+      id3BigWav.set([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0, 0, 0, 0], 0);
+      id3BigWav.set(new Uint8Array(bigWav), 10);
+      id3BigWav.set([0xff, 0xfb, 0x90, 0x00], 54);
+      let id3BigWavBlocked = false;
+      try {
+        await ac.decodeAudioData(id3BigWav.buffer);
+      } catch {
+        id3BigWavBlocked = true;
+      }
       const small = await ac.decodeAudioData(smallWav);
-      return { bigBlocked, sfNull: sfNull === null, smallLen: small.length };
+      return { bigBlocked, id3BigWavBlocked, sfNull: sfNull === null, smallLen: small.length };
     });
     assert.equal(decodeCheck.bigBlocked, true, "CLI render page must reject oversized WAV before native decodeAudioData");
+    assert.equal(decodeCheck.id3BigWavBlocked, true, "CLI render page must reject ID3v2-prefixed oversized WAV + trailing MP3 frame pre-decode");
     assert.equal(decodeCheck.sfNull, true, "soundfont callback without error handler must settle to null instead of hanging");
     assert.equal(decodeCheck.smallLen, 128, "valid small WAV must decode cleanly in CLI render page");
 

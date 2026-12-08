@@ -77,12 +77,18 @@ import { extractWorkletModuleSpecifiers } from "../../shared/worklet-guard.ts";
 import { buildBudgetedResponse, parseResponseContentEncoding, readBoundedIncomingBody } from "../../shared/net.ts";
 import { cachedFetch, createAssetFetchBudget, MAX_CACHE_STATS_ENTRIES, type CacheStats } from "../samples.ts";
 import {
+  assertSafeCssDataImages,
   createByteBudget,
   decodeDataUrlBytes,
   estimateWebglMipChainBytes,
+  extractCssDataUrls,
   inspectEncodedImageDimensions,
   installGraphicsAllocationGuards,
+  isRasterImageSignature,
   MAX_IMAGE_BLOB_BYTES,
+  MAX_PATH2D_SEGMENTS,
+  MAX_PATH2D_SVG_STRING_CHARS,
+  PATH2D_BYTES_PER_SEGMENT,
   webglBytesPerPixel,
 } from "../../shared/graphics-budget.ts";
 import { analyzeAudio, MAX_ANALYSIS_AUDIO_SAMPLES } from "../../src/lib/audio-analysis.ts";
@@ -3381,5 +3387,310 @@ test("Pass 20: streaming WAV, WAVE_FORMAT_EXTENSIBLE/MP3-in-WAV, QuickTime wave>
       if (origWebGL === undefined) delete (globalThis as Record<string, unknown>).WebGLRenderingContext;
       else (globalThis as Record<string, unknown>).WebGLRenderingContext = origWebGL;
     }
+  }
+});
+
+test("Pass 21: ID3v2 container re-dispatch, MP3 framing limits, AIFC/MP4 bounds, CSS/raster image guards, Path2D & WebGL array mip accounting, and sandbox HTML-injection lockdown", () => {
+  const concatU8 = (...parts: Uint8Array[]): Uint8Array => {
+    let total = 0;
+    for (const p of parts) total += p.length;
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  };
+  const makeId3v2 = (payloadBytes = 0): Uint8Array => {
+    const out = new Uint8Array(10 + payloadBytes);
+    out.set([0x49, 0x44, 0x33, 0x03, 0x00, 0x00], 0);
+    out[6] = (payloadBytes >> 21) & 0x7f;
+    out[7] = (payloadBytes >> 14) & 0x7f;
+    out[8] = (payloadBytes >> 7) & 0x7f;
+    out[9] = payloadBytes & 0x7f;
+    return out;
+  };
+  // Valid MPEG-1 Layer III 44.1 kHz stereo 128 kbps frame (417 bytes, 1152 samples/ch = 2304 samples)
+  const makeMp3Frame = (): Uint8Array => {
+    const f = new Uint8Array(417);
+    f[0] = 0xff;
+    f[1] = 0xfb;
+    f[2] = 0x90;
+    f[3] = 0x00;
+    return f;
+  };
+  const makeFlacHeader = (sampleRate: number, channels: number, totalSamples: number): Uint8Array => {
+    const out = new Uint8Array(4 + 4 + 34);
+    out.set([0x66, 0x4c, 0x61, 0x43], 0); // fLaC
+    out[4] = 0x80; // last metadata block, STREAMINFO (0)
+    out[5] = 0;
+    out[6] = 0;
+    out[7] = 34;
+    // STREAMINFO bytes 10..17: 20b sampleRate, 3b (ch-1), 5b (bps-1), 36b totalSamples
+    const b10 = (sampleRate >> 12) & 0xff;
+    const b11 = (sampleRate >> 4) & 0xff;
+    const b12 = ((sampleRate & 0x0f) << 4) | (((channels - 1) & 0x07) << 1) | ((15 >> 4) & 0x01);
+    const b13 = ((15 & 0x0f) << 4) | Math.floor(totalSamples / 0x100000000);
+    out[8 + 10] = b10;
+    out[8 + 11] = b11;
+    out[8 + 12] = b12;
+    out[8 + 13] = b13;
+    new DataView(out.buffer).setUint32(8 + 14, totalSamples >>> 0, false);
+    return out;
+  };
+  const makePcmWav = (sampleRate: number, channels: number, dataBytes: number): Uint8Array => {
+    const out = new Uint8Array(44);
+    const dv = new DataView(out.buffer);
+    out.set([0x52, 0x49, 0x46, 0x46], 0);
+    dv.setUint32(4, 36 + dataBytes, true);
+    out.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8);
+    dv.setUint32(16, 16, true);
+    dv.setUint16(20, 1, true);
+    dv.setUint16(22, channels, true);
+    dv.setUint32(24, sampleRate, true);
+    dv.setUint32(28, sampleRate * channels * 2, true);
+    dv.setUint16(32, channels * 2, true);
+    dv.setUint16(34, 16, true);
+    out.set([0x64, 0x61, 0x74, 0x61], 36);
+    dv.setUint32(40, dataBytes, true);
+    return out;
+  };
+  const makeOggPage = (granule: number, payload: Uint8Array, flags = 0x02): Uint8Array => {
+    const page = new Uint8Array(27 + 1 + payload.length);
+    const dv = new DataView(page.buffer);
+    page.set([0x4f, 0x67, 0x67, 0x53, 0x00, flags], 0);
+    dv.setUint32(6, granule >>> 0, true);
+    dv.setUint32(10, Math.floor(granule / 0x100000000) >>> 0, true);
+    page[26] = 1;
+    page[27] = payload.length;
+    page.set(payload, 28);
+    return page;
+  };
+
+  // 1. ID3v2-prefixed non-MPEG containers (FLAC, Ogg Opus, WAV) followed by a trailing MP3 frame
+  // must re-dispatch to the inner container parser instead of undercounting via MP3 sync search.
+  {
+    const id3FlacBig = concatU8(makeId3v2(0), makeFlacHeader(48000, 8, 960_000), makeMp3Frame());
+    const estFlacBig = estimateEncodedAudioSamples(id3FlacBig, 32_000_000, 48_000);
+    assert.equal(estFlacBig.ok, true);
+    assert.ok(estFlacBig.samples >= 7_680_000, `ID3v2+FLAC must estimate >=7.68M samples, got ${estFlacBig.samples}`);
+    assert.equal(estimateEncodedAudioSamples(id3FlacBig, 5_000_000, 48_000).ok, false);
+
+    const opusHead = new Uint8Array(19);
+    opusHead.set([0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64], 0); // OpusHead
+    opusHead[8] = 1;
+    opusHead[9] = 2; // 2 channels
+    const id3OpusClean = concatU8(
+      makeId3v2(0),
+      makeOggPage(0, opusHead, 0x02),
+      makeOggPage(960_000, new Uint8Array([0x01]), 0x04),
+    );
+    const estOpus = estimateEncodedAudioSamples(id3OpusClean, 32_000_000, 48_000);
+    assert.equal(estOpus.ok, true);
+    assert.ok(estOpus.samples >= 1_920_000, `ID3v2+OggOpus must estimate >=1.92M samples, got ${estOpus.samples}`);
+    assert.equal(estimateEncodedAudioSamples(id3OpusClean, 1_000_000, 48_000).ok, false);
+    // Appending a trailing MP3 frame after ID3v2+OggOpus must fail closed (never undercount as 1 MP3 frame).
+    const id3OpusSmuggled = concatU8(id3OpusClean, makeMp3Frame());
+    assert.equal(estimateEncodedAudioSamples(id3OpusSmuggled, 32_000_000, 48_000).ok, false);
+
+    const id3Wav = concatU8(makeId3v2(0), makePcmWav(48000, 2, 4_800_000), makeMp3Frame());
+    const estWav = estimateEncodedAudioSamples(id3Wav, 32_000_000, 48_000);
+    assert.equal(estWav.ok, true);
+    assert.ok(estWav.samples >= 2_400_000, `ID3v2+WAV must estimate >=2.4M samples, got ${estWav.samples}`);
+    assert.equal(estimateEncodedAudioSamples(id3Wav, 1_000_000, 48_000).ok, false);
+
+    // ID3v2 followed by unrecognized container (EBML/WebM) + trailing MP3 frame must fail closed.
+    const ebmlPrefix = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0xf7, 0x81, 0x01]);
+    const id3Ebml = concatU8(makeId3v2(0), ebmlPrefix, makeMp3Frame());
+    assert.equal(estimateEncodedAudioSamples(id3Ebml, 32_000_000, 48_000).ok, false, "ID3v2+EBML must fail closed");
+
+    // Malformed syncsafe MSB bit in ID3v2 header or > 64 stacked ID3v2 headers must fail closed.
+    const badSyncsafe = makeId3v2(0);
+    badSyncsafe[6] = 0x80;
+    assert.equal(estimateEncodedAudioSamples(concatU8(badSyncsafe, makeMp3Frame()), 32_000_000, 48_000).ok, false);
+    const stacked65 = concatU8(...Array.from({ length: 65 }, () => makeId3v2(0)), makeMp3Frame());
+    assert.equal(estimateEncodedAudioSamples(stacked65, 32_000_000, 48_000).ok, false);
+
+    // Valid ID3v2 + MP3 frames + trailing ID3v1 tag still estimates cleanly.
+    const id3v1 = new Uint8Array(128);
+    id3v1.set([0x54, 0x41, 0x47], 0); // TAG
+    const validMp3 = concatU8(makeId3v2(16), makeMp3Frame(), makeMp3Frame(), id3v1);
+    const estMp3 = estimateEncodedAudioSamples(validMp3, 32_000_000, 48_000);
+    assert.equal(estMp3.ok, true);
+    assert.ok(estMp3.samples >= 4608, `valid ID3v2+MP3 must pass, got ${estMp3.samples}`);
+
+    // MP3 with >256-byte non-MPEG gap or embedded FLAC/Ogg container must fail closed.
+    const gappedMp3 = concatU8(makeMp3Frame(), new Uint8Array(512), makeMp3Frame());
+    assert.equal(estimateEncodedAudioSamples(gappedMp3, 32_000_000, 48_000).ok, false, "MP3 >256B gap must fail closed");
+    const embeddedFlacMp3 = concatU8(makeMp3Frame(), makeFlacHeader(48000, 2, 1000), makeMp3Frame());
+    assert.equal(estimateEncodedAudioSamples(embeddedFlacMp3, 32_000_000, 48_000).ok, false, "MP3 with embedded fLaC must fail closed");
+  }
+
+  // 2. AIFC compressed codecs fail closed; uncompressed AIFC passes; streaming AIFF SSND size=0 accounts to EOF.
+  {
+    const makeAifc = (compFourcc: string, frames: number, ssndSize: number, extraTail = 0): Uint8Array => {
+      const commBody = new Uint8Array(22);
+      const cdv = new DataView(commBody.buffer);
+      cdv.setUint16(0, 2, false); // channels
+      cdv.setUint32(2, frames, false); // numSampleFrames
+      cdv.setUint16(6, 16, false); // sampleSize
+      // 80-bit IEEE 754 extended for 44100 Hz: exp=0x400e, mant=0xac44000000000000
+      cdv.setUint16(8, 0x400e, false);
+      cdv.setUint32(10, 0xac440000, false);
+      for (let i = 0; i < 4; i++) commBody[18 + i] = compFourcc.charCodeAt(i);
+      const comm = concatU8(new Uint8Array([0x43, 0x4f, 0x4d, 0x4d, 0, 0, 0, 22]), commBody);
+      const ssndHdr = new Uint8Array(16 + extraTail);
+      ssndHdr.set([0x53, 0x53, 0x4e, 0x44], 0);
+      new DataView(ssndHdr.buffer).setUint32(4, ssndSize, false);
+      const body = concatU8(new Uint8Array([0x41, 0x49, 0x46, 0x43]), comm, ssndHdr);
+      const form = new Uint8Array(8);
+      form.set([0x46, 0x4f, 0x52, 0x4d], 0);
+      new DataView(form.buffer).setUint32(4, body.length, false);
+      return concatU8(form, body);
+    };
+    assert.equal(estimateEncodedAudioSamples(makeAifc("ima4", 1000, 100), 32_000_000, 48_000).ok, false, "AIFC ima4 must fail closed");
+    assert.equal(estimateEncodedAudioSamples(makeAifc("MAC6", 1000, 100), 32_000_000, 48_000).ok, false, "AIFC MAC6 must fail closed");
+    const okSowt = estimateEncodedAudioSamples(makeAifc("sowt", 1000, 4008), 32_000_000, 48_000);
+    assert.equal(okSowt.ok, true, "AIFC sowt uncompressed PCM must pass");
+    // Streaming SSND size === 0 with 40000 bytes trailing PCM (0 frames declared in COMM) must account trailing PCM bytes.
+    const streamAifc = estimateEncodedAudioSamples(makeAifc("NONE", 0, 0, 40000), 32_000_000, 48_000);
+    assert.equal(streamAifc.ok, true);
+    assert.ok(streamAifc.samples >= 20000, `streaming AIFC SSND size=0 must account trailing bytes, got ${streamAifc.samples}`);
+  }
+
+  // 3. MP4 stz2 compact sample size table and stsd >16 entries fail-closed.
+  {
+    const box = (type: string, body: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(8 + body.length);
+      new DataView(out.buffer).setUint32(0, out.length, false);
+      for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+      out.set(body, 8);
+      return out;
+    };
+    const ftyp = box("ftyp", new Uint8Array([0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0]));
+    const mvhdBody = new Uint8Array(20);
+    new DataView(mvhdBody.buffer).setUint32(12, 48000, false);
+    new DataView(mvhdBody.buffer).setUint32(16, 48000, false);
+    const mdhdBody = new Uint8Array(20);
+    new DataView(mdhdBody.buffer).setUint32(12, 48000, false);
+    new DataView(mdhdBody.buffer).setUint32(16, 48000, false);
+    const hdlrBody = new Uint8Array(12);
+    hdlrBody.set([0x73, 0x6f, 0x75, 0x6e], 8);
+    // stz2 with field_size=16, 500 entries of 65535 bytes each = 32,767,500 bytes (raw 8-bit PCM => >=32.7M samples)
+    const stz2Body = new Uint8Array(12 + 500 * 2);
+    const z2dv = new DataView(stz2Body.buffer);
+    stz2Body[7] = 16; // field_size
+    z2dv.setUint32(8, 500, false);
+    for (let i = 0; i < 500; i++) z2dv.setUint16(12 + i * 2, 65535, false);
+    const rawEntry = new Uint8Array(36);
+    const redv = new DataView(rawEntry.buffer);
+    redv.setUint32(0, 36, false);
+    rawEntry.set([0x72, 0x61, 0x77, 0x20], 4); // 'raw '
+    redv.setUint16(24, 1, false);
+    redv.setUint16(26, 8, false);
+    redv.setUint16(32, 48000, false);
+    const stsd = box("stsd", concatU8(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), rawEntry));
+    const sttsBody = new Uint8Array(16);
+    new DataView(sttsBody.buffer).setUint32(4, 1, false);
+    new DataView(sttsBody.buffer).setUint32(8, 1, false);
+    new DataView(sttsBody.buffer).setUint32(12, 1, false);
+    const stz2Mp4 = concatU8(
+      ftyp,
+      box("moov", concatU8(box("mvhd", mvhdBody), box("trak", box("mdia", concatU8(box("mdhd", mdhdBody), box("hdlr", hdlrBody), box("minf", box("stbl", concatU8(stsd, box("stts", sttsBody), box("stz2", stz2Body))))))))),
+    );
+    assert.equal(estimateEncodedAudioSamples(stz2Mp4, 32_000_000, 48_000).ok, false, "MP4 stz2 oversized PCM must exceed 32M budget");
+    // stsd claiming 17 entries must fail closed
+    const stsd17 = box("stsd", concatU8(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 17]), ...Array.from({ length: 17 }, () => rawEntry)));
+    const stsd17Mp4 = concatU8(
+      ftyp,
+      box("moov", concatU8(box("mvhd", mvhdBody), box("trak", box("mdia", concatU8(box("mdhd", mdhdBody), box("hdlr", hdlrBody), box("minf", box("stbl", concatU8(stsd17, box("stts", sttsBody))))))))),
+    );
+    assert.equal(estimateEncodedAudioSamples(stsd17Mp4, 32_000_000, 48_000).ok, false, "MP4 stsd >16 entries must fail closed");
+  }
+
+  // 4. Graphics helpers: isRasterImageSignature, extractCssDataUrls, assertSafeCssDataImages, Path2D constants,
+  // and estimateWebglMipChainBytes TEXTURE_2D_ARRAY constant depth accounting.
+  {
+    assert.equal(isRasterImageSignature(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), true);
+    assert.equal(isRasterImageSignature(new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61])), true);
+    assert.equal(isRasterImageSignature(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])), true);
+    const bmpSig = new Uint8Array(18);
+    bmpSig.set([0x42, 0x4d], 0);
+    assert.equal(isRasterImageSignature(bmpSig), true);
+    assert.equal(isRasterImageSignature(new Uint8Array([0x00, 0x00, 0x01, 0x00])), true);
+    assert.equal(
+      isRasterImageSignature(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x10, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])),
+      true,
+    );
+    assert.equal(
+      isRasterImageSignature(new Uint8Array([0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66])),
+      true,
+    );
+    assert.equal(isRasterImageSignature(new TextEncoder().encode("export const x = 1;")), false);
+    assert.equal(isRasterImageSignature(new TextEncoder().encode("<svg xmlns='http://www.w3.org/2000/svg'/>")), false);
+    assert.equal(isRasterImageSignature(new Uint8Array([0x66, 0x4c, 0x61, 0x43, 0x00, 0x00, 0x00, 0x22])), false);
+
+    // Valid small 4x4 PNG data URL vs oversized 16384x16384 PNG data URL (including CSS backslash escapes \64 ata:).
+    const smallPng = new Uint8Array(33);
+    smallPng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52], 0);
+    new DataView(smallPng.buffer).setUint32(16, 4, false);
+    new DataView(smallPng.buffer).setUint32(20, 4, false);
+    const hugePng = new Uint8Array(smallPng);
+    new DataView(hugePng.buffer).setUint32(16, 16384, false);
+    new DataView(hugePng.buffer).setUint32(20, 16384, false);
+    const smallDataUrl = `data:image/png;base64,${Buffer.from(smallPng).toString("base64")}`;
+    const hugeDataUrl = `data:image/png;base64,${Buffer.from(hugePng).toString("base64")}`;
+
+    assert.deepEqual(extractCssDataUrls(`background: url("${smallDataUrl}")`), [smallDataUrl]);
+    assert.deepEqual(extractCssDataUrls(`background: url("  ${smallDataUrl} ")`), [smallDataUrl]);
+    assert.deepEqual(extractCssDataUrls(`background: url(${smallDataUrl});`), [smallDataUrl]);
+    assert.deepEqual(extractCssDataUrls(`background: image-set(url(\\64 ata:image/png;base64,AAAA) 1x)`), [
+      "data:image/png;base64,AAAA",
+    ]);
+    assert.doesNotThrow(() => assertSafeCssDataImages(`background-image: url(${smallDataUrl});`));
+    assert.doesNotThrow(() =>
+      assertSafeCssDataImages(`background-image: url("data:image/svg+xml,%3Csvg width='16' height='16'/%3E");`),
+    );
+    assert.throws(() => assertSafeCssDataImages(`background-image: url(${hugeDataUrl});`), RangeError);
+    assert.throws(
+      () => assertSafeCssDataImages(`body { background: url("\\64 ata:image/png;base64,${Buffer.from(hugePng).toString("base64")}"); }`),
+      RangeError,
+    );
+
+    // TEXTURE_2D_ARRAY keeps layer count `d` constant across mip levels (unlike TEXTURE_3D where depth halves).
+    const tex3dBytes = estimateWebglMipChainBytes(1024, 1024, 32, 4, 11, false);
+    const tex2dArrayBytes = estimateWebglMipChainBytes(1024, 1024, 32, 4, 11, true);
+    const singleLayerChain = estimateWebglMipChainBytes(1024, 1024, 1, 4, 11, false);
+    assert.equal(tex2dArrayBytes, singleLayerChain * 32, "TEXTURE_2D_ARRAY mip chain must keep layer count constant");
+    assert.ok(tex2dArrayBytes > tex3dBytes, "TEXTURE_2D_ARRAY mip chain must exceed TEXTURE_3D halving chain");
+
+    // Path2D safety constants are strict and bounded.
+    assert.ok(MAX_PATH2D_SEGMENTS > 0 && MAX_PATH2D_SEGMENTS <= 1_000_000);
+    assert.ok(MAX_PATH2D_SVG_STRING_CHARS > 0 && MAX_PATH2D_SVG_STRING_CHARS <= 262_144);
+    assert.ok(PATH2D_BYTES_PER_SEGMENT >= 16);
+  }
+
+  // 5. Sandbox blocked globals and CLI initScript include Pass 21 HTML-injection, editing, and XHR coercion hardening.
+  {
+    for (const g of [
+      "webkitMediaStream",
+      "MediaStreamTrackProcessor",
+      "MediaStreamTrackGenerator",
+      "FencedFrameConfig",
+      "Fence",
+      "fence",
+      "Sanitizer",
+    ]) {
+      assert.ok(DEFAULT_BLOCKED_GLOBALS.includes(g), `DEFAULT_BLOCKED_GLOBALS missing ${g}`);
+    }
+    const initSrc = initScript(42);
+    assert.match(initSrc, /execCommand/);
+    assert.match(initSrc, /parseHTML/);
+    assert.match(initSrc, /HTML_INJECTION_RE/);
+    assert.match(initSrc, /HTMLIFrameElement/);
+    assert.match(initSrc, /srcdoc/);
+    assert.match(initSrc, /"Sanitizer"/);
+    assert.match(initSrc, /"FencedFrameConfig"/);
   }
 });

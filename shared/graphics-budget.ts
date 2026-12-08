@@ -23,12 +23,18 @@ export const MAX_LIVE_GRAPHICS_BYTES = 768 * 1024 * 1024;
 export const MAX_LIVE_WEBGL_BYTES = 768 * 1024 * 1024;
 export const MAX_IMAGE_BLOB_BYTES = 50 * 1024 * 1024;
 export const MAX_IMAGE_INSPECT_TIMEOUT_MS = 60_000;
+export const MAX_PATH2D_SEGMENTS = 1_000_000;
+export const PATH2D_BYTES_PER_SEGMENT = 24;
+export const MAX_PATH2D_SVG_STRING_CHARS = 262_144;
+export const PATH2D_BUDGET_BLOCK = 4096;
 
 // Capture primordials at module load before any untrusted script executes.
 const _Number = Number;
 const _String = String;
 const _RangeError = RangeError;
 const _isFinite = Number.isFinite;
+const _isNaN = Number.isNaN;
+const _parseInt = Number.parseInt;
 const _MathMax = Math.max;
 const _MathMin = Math.min;
 const _MathFloor = Math.floor;
@@ -37,15 +43,20 @@ const _MathTrunc = Math.trunc;
 const _MathAbs = Math.abs;
 const _Uint8Array = Uint8Array;
 const _u8Set = Uint8Array.prototype.set;
+const _u8Subarray = Uint8Array.prototype.subarray;
+const _ArrayIsArray = Array.isArray;
 const _ArrayBufferIsView = ArrayBuffer.isView;
 const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectHasOwn = Object.prototype.hasOwnProperty;
 const _Proxy = Proxy;
 const _ReflectApply = Reflect.apply;
 const _ReflectConstruct = Reflect.construct;
 const _SymbolIterator = Symbol.iterator;
+const _StringFromCharCode = String.fromCharCode;
+const _StringFromCodePoint = String.fromCodePoint;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringSlice = String.prototype.slice;
 const _StringIndexOf = String.prototype.indexOf;
@@ -61,6 +72,9 @@ const _URLHrefGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "href
 const _NodeBaseUriGet =
   typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "baseURI")?.get : undefined;
 const _atob = typeof atob === "function" ? atob.bind(globalThis) : undefined;
+const _TextEncoder = typeof TextEncoder === "function" ? TextEncoder : undefined;
+const _teEncode = _TextEncoder ? _ObjectGetOwnPropertyDescriptor(_TextEncoder.prototype, "encode")?.value : undefined;
+const _sharedTextEncoder = _TextEncoder ? new _TextEncoder() : undefined;
 const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : undefined;
 const _AbortController = typeof AbortController === "function" ? AbortController : undefined;
 const _abortControllerAbort = _AbortController
@@ -92,9 +106,11 @@ const _ReaderCancel =
     ? _ObjectGetOwnPropertyDescriptor(ReadableStreamDefaultReader.prototype, "cancel")?.value
     : undefined;
 const _Blob = typeof Blob === "function" ? Blob : undefined;
+const _File = typeof File === "function" ? File : undefined;
 const _blobSizeGet = _Blob ? _ObjectGetOwnPropertyDescriptor(_Blob.prototype, "size")?.get : undefined;
 const _blobTypeGet = _Blob ? _ObjectGetOwnPropertyDescriptor(_Blob.prototype, "type")?.get : undefined;
 const _blobArrayBuffer = _Blob ? _ObjectGetOwnPropertyDescriptor(_Blob.prototype, "arrayBuffer")?.value : undefined;
+const _blobSlice = _Blob ? _ObjectGetOwnPropertyDescriptor(_Blob.prototype, "slice")?.value : undefined;
 const _Map = Map;
 const _MapGet = Map.prototype.get;
 const _MapSet = Map.prototype.set;
@@ -139,6 +155,10 @@ const _typedArrayBufferGet = _typedArrayProto
   : undefined;
 const _dataViewByteLengthGet =
   typeof DataView !== "undefined" ? _ObjectGetOwnPropertyDescriptor(DataView.prototype, "byteLength")?.get : undefined;
+const _dataViewByteOffsetGet =
+  typeof DataView !== "undefined" ? _ObjectGetOwnPropertyDescriptor(DataView.prototype, "byteOffset")?.get : undefined;
+const _dataViewBufferGet =
+  typeof DataView !== "undefined" ? _ObjectGetOwnPropertyDescriptor(DataView.prototype, "buffer")?.get : undefined;
 
 export interface GraphicsFinalizationRegistryLike {
   register(target: object, heldValue: number, unregisterToken?: object): void;
@@ -402,13 +422,14 @@ export function webglBytesPerPixel(internalformat: number, format?: number, type
   }
 }
 
-/** Estimate total VRAM bytes across `levels` mip levels of a 2D or 3D texture. */
+/** Estimate total VRAM bytes across `levels` mip levels of a 2D, 3D, or 2D-array texture. */
 export function estimateWebglMipChainBytes(
   width: number,
   height: number,
   depth: number,
   levels: number,
   bpp: number,
+  isArray = false,
 ): number {
   const safeLevels = _MathMax(1, _MathMin(MAX_WEBGL_MIP_LEVELS, _MathFloor(levels)));
   let total = 0;
@@ -417,10 +438,10 @@ export function estimateWebglMipChainBytes(
   let d = _MathMax(1, _MathFloor(depth));
   for (let i = 0; i < safeLevels; i++) {
     total += w * h * d * bpp;
-    if (w === 1 && h === 1 && d === 1) break;
+    if (w === 1 && h === 1 && (isArray || d === 1)) break;
     w = _MathMax(1, w >> 1);
     h = _MathMax(1, h >> 1);
-    d = _MathMax(1, d >> 1);
+    if (!isArray) d = _MathMax(1, d >> 1);
   }
   return total;
 }
@@ -963,6 +984,217 @@ export function decodeDataUrlBytes(
   return { ok: true, bytes, isSvgMime };
 }
 
+/** True when `bytes` begins with a supported raster image container signature (PNG/GIF/JPEG/WebP/BMP/ICO/AVIF/HEIF). */
+export function isRasterImageSignature(bytes: Uint8Array): boolean {
+  if (bytes.length < 2) return false;
+  // JPEG SOI (FF D8)
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return true;
+  // BMP ("BM")
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d && bytes.length >= 18) return true;
+  if (bytes.length < 4) return false;
+  // PNG signature
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return true;
+  // GIF87a / GIF89a
+  if (
+    bytes.length >= 6 &&
+    imgMatch4(bytes, 0, 0x47, 0x49, 0x46, 0x38) &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return true;
+  }
+  // WebP (RIFF .... WEBP)
+  if (bytes.length >= 12 && imgMatch4(bytes, 0, 0x52, 0x49, 0x46, 0x46) && imgMatch4(bytes, 8, 0x57, 0x45, 0x42, 0x50)) {
+    return true;
+  }
+  // ICO / CUR
+  if (bytes[0] === 0x00 && bytes[1] === 0x00 && (bytes[2] === 0x01 || bytes[2] === 0x02) && bytes[3] === 0x00) {
+    return true;
+  }
+  // AVIF / HEIF (ISOBMFF ftyp with image brand)
+  if (bytes.length >= 12 && imgMatch4(bytes, 4, 0x66, 0x74, 0x79, 0x70)) {
+    const ftypSize = imgU32be(bytes, 0);
+    const lim = ftypSize >= 12 ? _MathMin(bytes.length, ftypSize) : bytes.length;
+    const isBrand = (o: number): boolean =>
+      imgMatch4(bytes, o, 0x61, 0x76, 0x69, 0x66) || // avif
+      imgMatch4(bytes, o, 0x61, 0x76, 0x69, 0x73) || // avis
+      imgMatch4(bytes, o, 0x6d, 0x69, 0x66, 0x31) || // mif1
+      imgMatch4(bytes, o, 0x6d, 0x73, 0x66, 0x31) || // msf1
+      imgMatch4(bytes, o, 0x68, 0x65, 0x69, 0x63) || // heic
+      imgMatch4(bytes, o, 0x68, 0x65, 0x69, 0x78) || // heix
+      imgMatch4(bytes, o, 0x6d, 0x69, 0x66, 0x32); // mif2
+    if (isBrand(8)) return true;
+    for (let bp = 16; bp + 4 <= lim; bp += 4) {
+      if (isBrand(bp)) return true;
+    }
+  }
+  return false;
+}
+
+function unescapeCssText(raw: string): string {
+  if ((_ReflectApply(_StringIndexOf, raw, ["\\"]) as number) < 0) return raw;
+  const len = raw.length;
+  let out = "";
+  const isHex = (c: number): boolean =>
+    (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66);
+  const isCssWs = (c: number): boolean => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
+  for (let i = 0; i < len; ) {
+    const c = _ReflectApply(_StringCharCodeAt, raw, [i]) as number;
+    if (c !== 0x5c) {
+      out += _StringFromCharCode(c);
+      i++;
+      continue;
+    }
+    i++;
+    if (i >= len) break;
+    const next = _ReflectApply(_StringCharCodeAt, raw, [i]) as number;
+    if (next === 0x0a || next === 0x0c) {
+      i++;
+      continue;
+    }
+    if (next === 0x0d) {
+      i++;
+      if (i < len && (_ReflectApply(_StringCharCodeAt, raw, [i]) as number) === 0x0a) i++;
+      continue;
+    }
+    if (isHex(next)) {
+      const hexStart = i;
+      let hexCount = 0;
+      while (i < len && hexCount < 6 && isHex(_ReflectApply(_StringCharCodeAt, raw, [i]) as number)) {
+        i++;
+        hexCount++;
+      }
+      const hexStr = _ReflectApply(_StringSlice, raw, [hexStart, i]) as string;
+      const cp = _parseInt(hexStr, 16);
+      if (i < len) {
+        const ws = _ReflectApply(_StringCharCodeAt, raw, [i]) as number;
+        if (ws === 0x0d) {
+          i++;
+          if (i < len && (_ReflectApply(_StringCharCodeAt, raw, [i]) as number) === 0x0a) i++;
+        } else if (isCssWs(ws)) {
+          i++;
+        }
+      }
+      if (!_isNaN(cp) && cp > 0 && cp <= 0x10ffff) {
+        out += _StringFromCodePoint(cp);
+      }
+      continue;
+    }
+    out += _StringFromCharCode(next);
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Extract all `data:` URLs embedded in CSS text (handling CSS backslash escapes,
+ * quoted/unquoted `url(...)`, `image-set(...)`, and custom properties) in linear time.
+ */
+export function extractCssDataUrls(cssText: string): string[] {
+  if (cssText.length < 5) return [];
+  const hasBackslash = (_ReflectApply(_StringIndexOf, cssText, ["\\"]) as number) >= 0;
+  const text = hasBackslash ? unescapeCssText(cssText) : cssText;
+  const lower = _ReflectApply(_StringToLowerCase, text, []) as string;
+  if ((_ReflectApply(_StringIndexOf, lower, ["data:"]) as number) < 0) return [];
+  const out: string[] = [];
+  const len = text.length;
+  const isWs = (c: number): boolean => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
+  const isDelim = (c: number): boolean =>
+    isWs(c) || c === 0x22 || c === 0x27 || c === 0x28 || c === 0x2c || c === 0x3a || c === 0x3b || c === 0x3d;
+  let pos = 0;
+  while (pos + 5 <= len) {
+    const idx = _ReflectApply(_StringIndexOf, lower, ["data:", pos]) as number;
+    if (idx < 0) break;
+    const prev = idx > 0 ? (_ReflectApply(_StringCharCodeAt, text, [idx - 1]) as number) : 0x20;
+    if (idx > 0 && !isDelim(prev)) {
+      pos = idx + 5;
+      continue;
+    }
+    let back = idx - 1;
+    while (back >= 0 && isWs(_ReflectApply(_StringCharCodeAt, text, [back]) as number)) back--;
+    const nonWsPrev = back >= 0 ? (_ReflectApply(_StringCharCodeAt, text, [back]) as number) : -1;
+    if (nonWsPrev === 0x22 || nonWsPrev === 0x27) {
+      let end = idx + 5;
+      while (end < len) {
+        const ch = _ReflectApply(_StringCharCodeAt, text, [end]) as number;
+        if (ch === nonWsPrev) break;
+        end++;
+      }
+      out[out.length] = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, text, [idx, end]), []) as string;
+      pos = end + 1;
+    } else if (nonWsPrev === 0x28) {
+      let end = idx + 5;
+      while (end < len) {
+        const ch = _ReflectApply(_StringCharCodeAt, text, [end]) as number;
+        if (ch === 0x29 || ch === 0x28 || ch === 0x22 || ch === 0x27 || ch === 0x7b || ch === 0x7d || isWs(ch)) break;
+        end++;
+      }
+      out[out.length] = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, text, [idx, end]), []) as string;
+      pos = end;
+    } else {
+      let end = idx + 5;
+      let seenComma = false;
+      while (end < len) {
+        const ch = _ReflectApply(_StringCharCodeAt, text, [end]) as number;
+        if (ch === 0x2c) {
+          seenComma = true;
+          end++;
+          continue;
+        }
+        if (
+          ch === 0x29 ||
+          ch === 0x22 ||
+          ch === 0x27 ||
+          (seenComma && ch === 0x3b) ||
+          ch === 0x7b ||
+          ch === 0x7d ||
+          isWs(ch)
+        ) {
+          break;
+        }
+        end++;
+      }
+      out[out.length] = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, text, [idx, end]), []) as string;
+      pos = end;
+    }
+  }
+  return out;
+}
+
+/**
+ * Synchronously validate that a CSS string contains no oversized or unsupported raster
+ * `data:` image URLs (blocking DOM/CSS rasterization bombs before Blink decodes them).
+ */
+export function assertSafeCssDataImages(cssText: string, label = "CSS image", maxDim = MAX_SURFACE_DIM): void {
+  const urls = extractCssDataUrls(cssText);
+  if (urls.length === 0) return;
+  const maxPixels = maxDim * maxDim;
+  for (let i = 0; i < urls.length; i++) {
+    const u = urls[i];
+    const decoded = decodeDataUrlBytes(u, MAX_IMAGE_BLOB_BYTES);
+    if (!decoded.ok) {
+      throw new _RangeError(`${label} rejected: ${decoded.reason}.`);
+    }
+    if (decoded.isSvgMime || looksLikeSvgOrXml(decoded.bytes)) continue;
+    const comma = _ReflectApply(_StringIndexOf, u, [","]) as number;
+    const meta = comma > 5 ? (_ReflectApply(_StringToLowerCase, _ReflectApply(_StringSlice, u, [5, comma]), []) as string) : "";
+    const isImageMime = _ReflectApply(_StringStartsWith, meta, ["image/"]) as boolean;
+    if (!isRasterImageSignature(decoded.bytes) && !isImageMime) continue;
+    const inspected = inspectEncodedImageDimensions(decoded.bytes, MAX_IMAGE_BLOB_BYTES);
+    if (
+      !inspected.ok ||
+      inspected.width * inspected.height > maxPixels ||
+      inspected.width > maxDim * 4 ||
+      inspected.height > maxDim * 4
+    ) {
+      const detail = inspected.ok
+        ? `source (${inspected.width}x${inspected.height}) exceeds maximum rasterization area`
+        : inspected.reason;
+      throw new _RangeError(`${label} rejected: ${detail}.`);
+    }
+  }
+}
+
 export interface InstallGraphicsGuardOptions {
   maxDim?: number;
   maxLiveGraphicsBytes?: number;
@@ -981,7 +1213,13 @@ export interface GraphicsGuardBudgets {
  */
 export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOptions = {}): GraphicsGuardBudgets {
   const maxDim = opts.maxDim ?? MAX_SURFACE_DIM;
-  const imageInspectTimeoutMs = opts.imageInspectTimeoutMs ?? MAX_IMAGE_INSPECT_TIMEOUT_MS;
+  const rawTimeout = opts.imageInspectTimeoutMs;
+  const imageInspectTimeoutMs =
+    rawTimeout === undefined
+      ? MAX_IMAGE_INSPECT_TIMEOUT_MS
+      : _isFinite(rawTimeout) && rawTimeout >= 0
+        ? rawTimeout
+        : MAX_IMAGE_INSPECT_TIMEOUT_MS;
   const graphicsBudget = createByteBudget({ maxBytes: opts.maxLiveGraphicsBytes ?? MAX_LIVE_GRAPHICS_BYTES });
   const webglBudget = createByteBudget({ maxBytes: opts.maxLiveWebglBytes ?? MAX_LIVE_WEBGL_BYTES });
 
@@ -1555,6 +1793,196 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     hasNativeGetter(source, origVfDisplayWidthGet);
 
   const maxSourcePixels = maxDim * maxDim;
+  const MAX_CONCURRENT_IMAGE_INSPECTIONS = 8;
+  let activeImageInspections = 0;
+  let liveImageInspectBytes = 0;
+  const blobRasterSafe = new _WeakSet<object>();
+  const blobRasterBlocked = new _WeakSet<object>();
+
+  const isNativeBlobObj = (value: unknown): value is Blob => {
+    if (!_blobSizeGet || !_blobArrayBuffer || !value || typeof value !== "object") return false;
+    try {
+      _ReflectApply(_blobSizeGet, value, []);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const isRasterBytesWithinLimit = (bytes: Uint8Array, allowSvg: boolean): { ok: true } | { ok: false; reason: string } => {
+    const inspected = inspectEncodedImageDimensions(bytes, MAX_IMAGE_BLOB_BYTES);
+    if (inspected.ok) {
+      if (
+        inspected.width * inspected.height > maxSourcePixels ||
+        inspected.width > maxDim * 4 ||
+        inspected.height > maxDim * 4
+      ) {
+        return {
+          ok: false,
+          reason: `source (${inspected.width}x${inspected.height}) exceeds maximum rasterization area`,
+        };
+      }
+      return { ok: true };
+    }
+    if (allowSvg && inspected.isSvg) return { ok: true };
+    return { ok: false, reason: inspected.reason };
+  };
+
+  const readBoundedBlobForInspect = (
+    backing: Blob,
+    maxBytes: number,
+    label: string,
+  ): Promise<Uint8Array> => {
+    if (!_blobSizeGet || !_blobArrayBuffer) {
+      return _PromiseReject(new _RangeError(`${label} could not inspect image source.`));
+    }
+    const sz = _Number(_ReflectApply(_blobSizeGet, backing, []));
+    if (!_isFinite(sz) || sz < 4 || sz > maxBytes || liveImageInspectBytes + sz > MAX_IMAGE_BLOB_BYTES) {
+      return _PromiseReject(
+        new _RangeError(
+          `${label} Blob exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
+        ),
+      );
+    }
+    if (activeImageInspections >= MAX_CONCURRENT_IMAGE_INSPECTIONS) {
+      return _PromiseReject(
+        new _RangeError(
+          `${label} exceeds maximum concurrent inspections (${MAX_CONCURRENT_IMAGE_INSPECTIONS}).`,
+        ),
+      );
+    }
+    activeImageInspections++;
+    liveImageInspectBytes += sz;
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      activeImageInspections = _MathMax(0, activeImageInspections - 1);
+      liveImageInspectBytes = _MathMax(0, liveImageInspectBytes - sz);
+    };
+    let abP: Promise<ArrayBuffer>;
+    try {
+      abP = _ReflectApply(_blobArrayBuffer, backing, []) as Promise<ArrayBuffer>;
+    } catch (err) {
+      release();
+      return _PromiseReject(err);
+    }
+    return _ReflectApply(_PromiseThen, abP, [
+      (ab: ArrayBuffer) => {
+        try {
+          const abLen = _abByteLengthGet ? (_ReflectApply(_abByteLengthGet, ab, []) as number) : ab.byteLength;
+          if (abLen > maxBytes) {
+            throw new _RangeError(
+              `${label} Blob exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
+            );
+          }
+          return new _Uint8Array(ab);
+        } finally {
+          release();
+        }
+      },
+      (err: unknown) => {
+        release();
+        throw err;
+      },
+    ]) as Promise<Uint8Array>;
+  };
+
+  const assertSafeDataImageUrl = (rawUrl: string, label: string): void => {
+    const trimmed = _ReflectApply(_StringTrim, rawUrl, []) as string;
+    const lower = _ReflectApply(_StringToLowerCase, trimmed, []) as string;
+    if (!(_ReflectApply(_StringStartsWith, lower, ["data:"]) as boolean)) return;
+    const decoded = decodeDataUrlBytes(trimmed, MAX_IMAGE_BLOB_BYTES);
+    if (!decoded.ok) {
+      throw new _RangeError(`${label} rejected: ${decoded.reason}.`);
+    }
+    if (decoded.isSvgMime || looksLikeSvgOrXml(decoded.bytes)) return;
+    const check = isRasterBytesWithinLimit(decoded.bytes, true);
+    if (!check.ok) {
+      throw new _RangeError(`${label} rejected: ${check.reason}.`);
+    }
+  };
+
+  const assertSafeSrcsetValue = (rawSrcset: string, label: string): void => {
+    const lower = _ReflectApply(_StringToLowerCase, rawSrcset, []) as string;
+    if ((_ReflectApply(_StringIndexOf, lower, ["data:"]) as number) < 0) return;
+    const len = rawSrcset.length;
+    let pos = 0;
+    const isWs = (c: number): boolean => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
+    while (pos < len) {
+      while (pos < len) {
+        const c = _ReflectApply(_StringCharCodeAt, rawSrcset, [pos]) as number;
+        if (!isWs(c) && c !== 0x2c) break;
+        pos++;
+      }
+      if (pos >= len) break;
+      const urlStart = pos;
+      while (pos < len && !isWs(_ReflectApply(_StringCharCodeAt, rawSrcset, [pos]) as number)) {
+        pos++;
+      }
+      let rawUrl = _ReflectApply(_StringSlice, rawSrcset, [urlStart, pos]) as string;
+      let hadTrailingComma = false;
+      while (rawUrl.length > 0 && _ReflectApply(_StringCharCodeAt, rawUrl, [rawUrl.length - 1]) === 0x2c) {
+        hadTrailingComma = true;
+        rawUrl = _ReflectApply(_StringSlice, rawUrl, [0, rawUrl.length - 1]) as string;
+      }
+      if (!hadTrailingComma) {
+        let inParen = false;
+        while (pos < len) {
+          const ch = _ReflectApply(_StringCharCodeAt, rawSrcset, [pos]) as number;
+          pos++;
+          if (ch === 0x28) inParen = true;
+          else if (ch === 0x29) inParen = false;
+          else if (ch === 0x2c && !inParen) break;
+        }
+      }
+      if (rawUrl.length > 0) {
+        assertSafeDataImageUrl(rawUrl, label);
+      }
+    }
+  };
+
+  if (CanvasCtor) {
+    const tbDesc = _ObjectGetOwnPropertyDescriptor(CanvasCtor.prototype, "toBlob");
+    if (tbDesc && typeof tbDesc.value === "function" && tbDesc.configurable !== false) {
+      const origToBlob = tbDesc.value as (cb: BlobCallback, type?: string, quality?: unknown) => void;
+      _ObjectDefineProperty(CanvasCtor.prototype, "toBlob", {
+        configurable: false,
+        writable: false,
+        enumerable: tbDesc.enumerable ?? true,
+        value(this: HTMLCanvasElement, callback: BlobCallback, ...rest: unknown[]) {
+          if (typeof callback !== "function") {
+            return _ReflectApply(origToBlob, this, [callback, ...rest]);
+          }
+          const wrappedCb: BlobCallback = (b: Blob | null) => {
+            if (b && typeof b === "object") _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
+            return _ReflectApply(callback, undefined, [b]);
+          };
+          return _ReflectApply(origToBlob, this, [wrappedCb, ...rest]);
+        },
+      });
+    }
+  }
+  if (NativeOffscreenCanvas) {
+    const ctbDesc = _ObjectGetOwnPropertyDescriptor(NativeOffscreenCanvas.prototype, "convertToBlob");
+    if (ctbDesc && typeof ctbDesc.value === "function" && ctbDesc.configurable !== false) {
+      const origConvertToBlob = ctbDesc.value as (options?: ImageEncodeOptions) => Promise<Blob>;
+      _ObjectDefineProperty(NativeOffscreenCanvas.prototype, "convertToBlob", {
+        configurable: false,
+        writable: false,
+        enumerable: ctbDesc.enumerable ?? true,
+        value(this: OffscreenCanvas, ...args: unknown[]) {
+          const p = _ReflectApply(origConvertToBlob, this, args) as Promise<Blob>;
+          return _ReflectApply(_PromiseThen, p, [
+            (b: Blob) => {
+              if (b && typeof b === "object") _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
+              return b;
+            },
+          ]) as Promise<Blob>;
+        },
+      });
+    }
+  }
   const assertSourceAreaWithinLimit = (
     source: unknown,
     label: string,
@@ -1825,15 +2253,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       } catch (err) {
         return _PromiseReject(err);
       }
-      let abPromise: Promise<ArrayBuffer>;
-      try {
-        abPromise = _ReflectApply(_blobArrayBuffer, blob, []) as Promise<ArrayBuffer>;
-      } catch (err) {
-        return _PromiseReject(err);
-      }
-      return _ReflectApply(_PromiseThen, abPromise, [
-        (ab: ArrayBuffer) => {
-          const bytes = new _Uint8Array(ab);
+      const bytesP = readBoundedBlobForInspect(blob, MAX_IMAGE_BLOB_BYTES, "createImageBitmap");
+      return _ReflectApply(_PromiseThen, bytesP, [
+        (bytes: Uint8Array) => {
           const inspected = inspectEncodedImageDimensions(bytes, MAX_IMAGE_BLOB_BYTES);
           if (!inspected.ok) {
             throw new _RangeError(`createImageBitmap Blob rejected: ${inspected.reason}.`);
@@ -1934,21 +2356,438 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
   }
 
-  // --- Blob URL tracking & HTMLImageElement.prototype.decode pre-decode raster guards ---
+  // --- Blob / File pre-decode raster inspection, Blob URL tracking & HTMLImageElement.prototype.decode ---
 
   const MAX_TRACKED_BLOB_URLS = 4096;
   const blobUrlMap = new _Map<string, WeakRef<Blob>>();
   const imgBackingBlob = new _WeakMap<object, { url: string; ref: WeakRef<Blob> }>();
 
-  const isNativeBlobObj = (value: unknown): value is Blob => {
-    if (!_blobSizeGet || !_blobArrayBuffer || !value || typeof value !== "object") return false;
-    try {
-      _ReflectApply(_blobSizeGet, value, []);
-      return true;
-    } catch {
-      return false;
+  const toUint8View = (part: unknown): { view: Uint8Array | null; isBufferSource: boolean; shared: boolean } => {
+    if (!part || typeof part !== "object") return { view: null, isBufferSource: false, shared: false };
+    if (_ArrayBufferIsView(part)) {
+      if (_typedArrayByteLengthGet && _typedArrayBufferGet && _typedArrayByteOffsetGet) {
+        try {
+          const len = _Number(_ReflectApply(_typedArrayByteLengthGet, part, []));
+          const buf = _ReflectApply(_typedArrayBufferGet, part, []) as ArrayBuffer;
+          const off = _Number(_ReflectApply(_typedArrayByteOffsetGet, part, []));
+          if (_abByteLengthGet) {
+            try {
+              _ReflectApply(_abByteLengthGet, buf, []);
+            } catch {
+              return { view: null, isBufferSource: true, shared: true };
+            }
+          }
+          return { view: new _Uint8Array(buf, off, len), isBufferSource: true, shared: false };
+        } catch {
+          /* fall through to DataView getters */
+        }
+      }
+      if (_dataViewByteLengthGet && _dataViewBufferGet && _dataViewByteOffsetGet) {
+        try {
+          const len = _Number(_ReflectApply(_dataViewByteLengthGet, part, []));
+          const buf = _ReflectApply(_dataViewBufferGet, part, []) as ArrayBuffer;
+          const off = _Number(_ReflectApply(_dataViewByteOffsetGet, part, []));
+          if (_abByteLengthGet) {
+            try {
+              _ReflectApply(_abByteLengthGet, buf, []);
+            } catch {
+              return { view: null, isBufferSource: true, shared: true };
+            }
+          }
+          return { view: new _Uint8Array(buf, off, len), isBufferSource: true, shared: false };
+        } catch {
+          return { view: null, isBufferSource: true, shared: false };
+        }
+      }
+      return { view: null, isBufferSource: true, shared: false };
     }
+    if (_abByteLengthGet) {
+      try {
+        _ReflectApply(_abByteLengthGet, part, []);
+        return { view: new _Uint8Array(part as ArrayBuffer), isBufferSource: true, shared: false };
+      } catch {
+        /* not an ArrayBuffer */
+      }
+    }
+    return { view: null, isBufferSource: false, shared: false };
   };
+
+  const encodeUtf8Bytes = (s: string): Uint8Array => {
+    if (_sharedTextEncoder && _teEncode) {
+      return _ReflectApply(_teEncode, _sharedTextEncoder, [s]) as Uint8Array;
+    }
+    const out = new _Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) out[i] = (_ReflectApply(_StringCharCodeAt, s, [i]) as number) & 0xff;
+    return out;
+  };
+
+  const makeSafeBlobPartSeq = (parts: BlobPart[]): BlobPart[] => {
+    const seq = _ObjectCreate(null) as Record<PropertyKey, unknown>;
+    const count = parts.length;
+    seq[_SymbolIterator] = function () {
+      let idx = 0;
+      const iter = _ObjectCreate(null) as { next: () => { value: BlobPart | undefined; done: boolean } };
+      iter.next = () => {
+        const res = _ObjectCreate(null) as { value: BlobPart | undefined; done: boolean };
+        if (idx < count) {
+          res.value = parts[idx++];
+          res.done = false;
+        } else {
+          res.value = undefined;
+          res.done = true;
+        }
+        return res;
+      };
+      return iter;
+    };
+    return seq as unknown as BlobPart[];
+  };
+
+  const classifyConstructedBlobParts = (
+    rawParts: unknown,
+    mimeType: string,
+  ): {
+    cleanParts: BlobPart[] | null;
+    verdict: "safe" | "blocked" | "unverified";
+  } => {
+    if (rawParts === undefined) {
+      return { cleanParts: [], verdict: "safe" };
+    }
+    if (!rawParts || typeof rawParts !== "object") {
+      return { cleanParts: null, verdict: "unverified" };
+    }
+    const cleanParts: BlobPart[] = [];
+    const encodedStrings: Array<Uint8Array | null> = [];
+    let hasNestedBlob = false;
+    let hasSharedBuffer = false;
+
+    const pushPart = (item: unknown) => {
+      if (isNativeBlobObj(item)) {
+        hasNestedBlob = true;
+        cleanParts[cleanParts.length] = item;
+        encodedStrings[encodedStrings.length] = null;
+        return;
+      }
+      const probe = toUint8View(item);
+      if (probe.isBufferSource) {
+        if (probe.shared) hasSharedBuffer = true;
+        cleanParts[cleanParts.length] = item as BlobPart;
+        encodedStrings[encodedStrings.length] = null;
+      } else {
+        const str = _String(item);
+        cleanParts[cleanParts.length] = str;
+        encodedStrings[encodedStrings.length] = encodeUtf8Bytes(str);
+      }
+    };
+
+    // Pass 1: exhaust user sequence and stringify non-BufferSource / non-Blob parts first so no
+    // subsequent user JS can mutate an earlier ArrayBuffer/TypedArray before inspection.
+    // Match Blink's native Array fast path so tampering Array.prototype[Symbol.iterator] cannot
+    // hijack plain-Array Blob construction while still supporting custom iterables.
+    if (_ArrayIsArray(rawParts) && !(_ReflectApply(_ObjectHasOwn, rawParts, [_SymbolIterator]) as boolean)) {
+      const arrLen = (rawParts as unknown[]).length;
+      for (let i = 0; i < arrLen; i++) {
+        pushPart((rawParts as unknown[])[i]);
+      }
+    } else {
+      const iterFn = (rawParts as Record<PropertyKey, unknown>)[_SymbolIterator];
+      if (typeof iterFn !== "function") {
+        return { cleanParts: null, verdict: "unverified" };
+      }
+      const iter = _ReflectApply(iterFn as () => Iterator<unknown>, rawParts, []);
+      while (true) {
+        const step = iter.next();
+        if (step.done) break;
+        pushPart(step.value);
+      }
+    }
+
+    if (hasNestedBlob) {
+      if (cleanParts.length === 1 && _ReflectApply(_WeakSetHas, blobRasterSafe, [cleanParts[0] as object])) {
+        return { cleanParts, verdict: "safe" };
+      }
+      if (cleanParts.length === 1 && _ReflectApply(_WeakSetHas, blobRasterBlocked, [cleanParts[0] as object])) {
+        return { cleanParts, verdict: "blocked" };
+      }
+      return { cleanParts, verdict: "unverified" };
+    }
+    if (hasSharedBuffer) {
+      return { cleanParts, verdict: "unverified" };
+    }
+
+    // Pass 2: after all user coercions have finished, capture final bytes from all parts.
+    const byteViews: Uint8Array[] = [];
+    let totalBytes = 0;
+    const head32 = new _Uint8Array(32);
+    let headLen = 0;
+    for (let i = 0; i < cleanParts.length; i++) {
+      let view = encodedStrings[i];
+      if (!view) {
+        const fresh = toUint8View(cleanParts[i]);
+        if (fresh.shared || !fresh.view) {
+          return { cleanParts, verdict: "unverified" };
+        }
+        view = fresh.view;
+      }
+      byteViews[byteViews.length] = view;
+      totalBytes += view.byteLength;
+      if (headLen < 32 && view.byteLength > 0) {
+        const take = _MathMin(32 - headLen, view.byteLength);
+        for (let k = 0; k < take; k++) head32[headLen++] = view[k];
+      }
+    }
+
+    if (totalBytes === 0) {
+      return { cleanParts, verdict: "safe" };
+    }
+    const lowerMime = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, mimeType, []), []) as string;
+    const isNonSvgImageMime =
+      (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) &&
+      !(_ReflectApply(_StringStartsWith, lowerMime, ["image/svg"]) as boolean);
+    const headSlice =
+      headLen < 32 ? (_ReflectApply(_u8Subarray, head32, [0, headLen]) as Uint8Array) : head32;
+    if (!isRasterImageSignature(headSlice) && !isNonSvgImageMime) {
+      return { cleanParts, verdict: "safe" };
+    }
+    if (totalBytes > MAX_IMAGE_BLOB_BYTES) {
+      return { cleanParts, verdict: "blocked" };
+    }
+
+    let inspectBuf: Uint8Array;
+    if (byteViews.length === 1) {
+      inspectBuf = byteViews[0];
+    } else if (
+      (headLen >= 4 && head32[0] === 0x89 && head32[1] === 0x50 && head32[2] === 0x4e && head32[3] === 0x47) ||
+      (headLen >= 2 && head32[0] === 0x42 && head32[1] === 0x4d)
+    ) {
+      // PNG IHDR (24 B) and BMP DIB header (26 B) live strictly in the first 64 bytes.
+      const cap = _MathMin(totalBytes, 64);
+      inspectBuf = new _Uint8Array(cap);
+      let off = 0;
+      for (let i = 0; i < byteViews.length && off < cap; i++) {
+        const v = byteViews[i];
+        const take = _MathMin(cap - off, v.byteLength);
+        for (let k = 0; k < take; k++) inspectBuf[off++] = v[k];
+      }
+    } else {
+      inspectBuf = new _Uint8Array(totalBytes);
+      let off = 0;
+      for (let i = 0; i < byteViews.length; i++) {
+        const v = byteViews[i];
+        _ReflectApply(_u8Set, inspectBuf, [v, off]);
+        off += v.byteLength;
+      }
+    }
+
+    const check = isRasterBytesWithinLimit(inspectBuf, false);
+    return { cleanParts, verdict: check.ok ? "safe" : "blocked" };
+  };
+
+  const applyBlobVerdict = (blob: object, verdict: "safe" | "blocked" | "unverified"): void => {
+    if (verdict === "safe") _ReflectApply(_WeakSetAdd, blobRasterSafe, [blob]);
+    else if (verdict === "blocked") _ReflectApply(_WeakSetAdd, blobRasterBlocked, [blob]);
+  };
+
+  if (_Blob) {
+    const sanitizeBlobBag = (raw: unknown): { bag: BlobPropertyBag | undefined; mime: string } => {
+      if (raw == null || typeof raw !== "object") return { bag: raw as BlobPropertyBag | undefined, mime: "" };
+      const rec = raw as Record<string, unknown>;
+      const clean = _ObjectCreate(null) as Record<string, unknown>;
+      let mime = "";
+      if (rec.type !== undefined) {
+        mime = _String(rec.type);
+        clean.type = mime;
+      }
+      if (rec.endings !== undefined) clean.endings = _String(rec.endings);
+      return { bag: clean as BlobPropertyBag, mime };
+    };
+    const CappedBlob: typeof Blob = new _Proxy(_Blob, {
+      construct(target, argArray, newTarget): Blob {
+        const nt = newTarget === CappedBlob ? target : newTarget;
+        if (argArray.length === 0) {
+          const b = _ReflectConstruct(target, [], nt) as Blob;
+          _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
+          return b;
+        }
+        const { bag, mime } = argArray.length >= 2 ? sanitizeBlobBag(argArray[1]) : { bag: undefined, mime: "" };
+        const classified = classifyConstructedBlobParts(argArray[0], mime);
+        if (classified.cleanParts === null) {
+          return _ReflectConstruct(target, bag !== undefined ? [argArray[0], bag] : [argArray[0]], nt) as Blob;
+        }
+        const seq = makeSafeBlobPartSeq(classified.cleanParts);
+        const fwd = bag !== undefined ? [seq, bag] : [seq];
+        const b = _ReflectConstruct(target, fwd, nt) as Blob;
+        applyBlobVerdict(b, classified.verdict);
+        return b;
+      },
+    });
+    const bCtorDesc = _ObjectGetOwnPropertyDescriptor(_Blob.prototype, "constructor");
+    if (!bCtorDesc || bCtorDesc.configurable !== false) {
+      _ObjectDefineProperty(_Blob.prototype, "constructor", {
+        value: CappedBlob,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+    const bGlobalDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "Blob");
+    if (!bGlobalDesc || bGlobalDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "Blob", {
+        value: CappedBlob,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+
+    if (_blobSlice) {
+      const slDesc = _ObjectGetOwnPropertyDescriptor(_Blob.prototype, "slice");
+      if (slDesc && typeof slDesc.value === "function" && slDesc.configurable !== false) {
+        _ObjectDefineProperty(_Blob.prototype, "slice", {
+          configurable: false,
+          writable: false,
+          enumerable: slDesc.enumerable ?? true,
+          value(this: Blob, start?: unknown, end?: unknown, contentType?: unknown) {
+            const s = start === undefined ? undefined : _Number(start);
+            const e = end === undefined ? undefined : _Number(end);
+            const ct = contentType === undefined ? undefined : _String(contentType);
+            const origSize = _blobSizeGet ? _Number(_ReflectApply(_blobSizeGet, this, [])) : -1;
+            const fwd =
+              arguments.length >= 3
+                ? [s, e, ct]
+                : arguments.length === 2
+                  ? [s, e]
+                  : arguments.length === 1
+                    ? [s]
+                    : [];
+            const sliced = _ReflectApply(_blobSlice, this, fwd) as Blob;
+            if (
+              sliced &&
+              typeof sliced === "object" &&
+              _ReflectApply(_WeakSetHas, blobRasterSafe, [this]) &&
+              (s === undefined || s === 0) &&
+              (e === undefined || (origSize >= 0 && e >= origSize))
+            ) {
+              _ReflectApply(_WeakSetAdd, blobRasterSafe, [sliced]);
+            }
+            return sliced;
+          },
+        });
+      }
+    }
+  }
+
+  if (_File) {
+    const CappedFile: typeof File = new _Proxy(_File, {
+      construct(target, argArray, newTarget): File {
+        const nt = newTarget === CappedFile ? target : newTarget;
+        if (argArray.length < 2) {
+          return _ReflectConstruct(target, argArray, nt) as File;
+        }
+        const fileName = _String(argArray[1]);
+        let bag: FilePropertyBag | undefined;
+        let mime = "";
+        if (argArray.length >= 3 && argArray[2] != null && typeof argArray[2] === "object") {
+          const rec = argArray[2] as Record<string, unknown>;
+          const clean = _ObjectCreate(null) as Record<string, unknown>;
+          if (rec.type !== undefined) {
+            mime = _String(rec.type);
+            clean.type = mime;
+          }
+          if (rec.endings !== undefined) clean.endings = _String(rec.endings);
+          if (rec.lastModified !== undefined) clean.lastModified = _Number(rec.lastModified);
+          bag = clean as FilePropertyBag;
+        }
+        const classified = classifyConstructedBlobParts(argArray[0], mime);
+        if (classified.cleanParts === null) {
+          return _ReflectConstruct(target, bag !== undefined ? [argArray[0], fileName, bag] : [argArray[0], fileName], nt) as File;
+        }
+        const seq = makeSafeBlobPartSeq(classified.cleanParts);
+        const fwd = bag !== undefined ? [seq, fileName, bag] : [seq, fileName];
+        const f = _ReflectConstruct(target, fwd, nt) as File;
+        applyBlobVerdict(f, classified.verdict);
+        return f;
+      },
+    });
+    const fCtorDesc = _ObjectGetOwnPropertyDescriptor(_File.prototype, "constructor");
+    if (!fCtorDesc || fCtorDesc.configurable !== false) {
+      _ObjectDefineProperty(_File.prototype, "constructor", {
+        value: CappedFile,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+    const fGlobalDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "File");
+    if (!fGlobalDesc || fGlobalDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "File", {
+        value: CappedFile,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+  }
+
+  const wrapBodyBlobMethod = (proto: object | undefined, label: string) => {
+    if (!proto || !_blobSizeGet || !_blobArrayBuffer || !_blobSlice) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, "blob");
+    if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+    const origBlob = desc.value as () => Promise<Blob>;
+    _ObjectDefineProperty(proto, "blob", {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable ?? true,
+      value(this: unknown) {
+        const p = _ReflectApply(origBlob, this, []) as Promise<Blob>;
+        return _ReflectApply(_PromiseThen, p, [
+          (b: Blob) => {
+            if (!isNativeBlobObj(b)) return b;
+            const sz = _Number(_ReflectApply(_blobSizeGet, b, []));
+            if (!_isFinite(sz) || sz === 0) {
+              _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
+              return b;
+            }
+            const mime = _blobTypeGet ? _String(_ReflectApply(_blobTypeGet, b, [])) : "";
+            const lowerMime = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, mime, []), []) as string;
+            const isNonSvgImageMime =
+              (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) &&
+              !(_ReflectApply(_StringStartsWith, lowerMime, ["image/svg"]) as boolean);
+            const headBlob = _ReflectApply(_blobSlice, b, [0, _MathMin(32, sz)]) as Blob;
+            const headP = _ReflectApply(_blobArrayBuffer, headBlob, []) as Promise<ArrayBuffer>;
+            return _ReflectApply(_PromiseThen, headP, [
+              (headAb: ArrayBuffer) => {
+                const headBytes = new _Uint8Array(headAb);
+                if (!isRasterImageSignature(headBytes) && !isNonSvgImageMime) {
+                  _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
+                  return b;
+                }
+                if (sz > MAX_IMAGE_BLOB_BYTES) {
+                  _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
+                  return b;
+                }
+                const fullP = readBoundedBlobForInspect(b, MAX_IMAGE_BLOB_BYTES, label);
+                return _ReflectApply(_PromiseThen, fullP, [
+                  (fullBytes: Uint8Array) => {
+                    const check = isRasterBytesWithinLimit(fullBytes, false);
+                    applyBlobVerdict(b, check.ok ? "safe" : "blocked");
+                    return b;
+                  },
+                  () => {
+                    _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
+                    return b;
+                  },
+                ]);
+              },
+              () => b,
+            ]);
+          },
+        ]) as Promise<Blob>;
+      },
+    });
+  };
+  if (typeof Response !== "undefined") wrapBodyBlobMethod(Response.prototype, "Response.blob");
+  if (typeof Request !== "undefined") wrapBodyBlobMethod(Request.prototype, "Request.blob");
 
   if (typeof URL !== "undefined" && _WeakRef) {
     const createUrlDesc = _ObjectGetOwnPropertyDescriptor(URL, "createObjectURL");
@@ -1959,6 +2798,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         writable: false,
         enumerable: createUrlDesc.enumerable ?? true,
         value(this: unknown, obj: Blob | MediaSource) {
+          if (isNativeBlobObj(obj)) {
+            if (_ReflectApply(_WeakSetHas, blobRasterBlocked, [obj])) {
+              throw new _RangeError("URL.createObjectURL rejected oversized or invalid raster image Blob.");
+            }
+            if (!_ReflectApply(_WeakSetHas, blobRasterSafe, [obj])) {
+              throw new _RangeError("URL.createObjectURL rejected unverified Blob.");
+            }
+          }
           const url = _String(_ReflectApply(origCreateObjectUrl, this, [obj]));
           if (isNativeBlobObj(obj)) {
             const sz = _MapSizeGet ? (_ReflectApply(_MapSizeGet, blobUrlMap, []) as number) : 0;
@@ -1999,6 +2846,46 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
   };
 
+  if (typeof HTMLSourceElement !== "undefined") {
+    const ssDesc = _ObjectGetOwnPropertyDescriptor(HTMLSourceElement.prototype, "srcset");
+    if (ssDesc?.get && ssDesc.set && ssDesc.configurable !== false) {
+      const origGet = ssDesc.get;
+      const origSet = ssDesc.set;
+      _ObjectDefineProperty(HTMLSourceElement.prototype, "srcset", {
+        configurable: false,
+        enumerable: ssDesc.enumerable ?? true,
+        get(this: HTMLSourceElement) {
+          return _ReflectApply(origGet, this, []);
+        },
+        set(this: HTMLSourceElement, value: string) {
+          const str = _String(value);
+          assertSafeSrcsetValue(str, "HTMLSourceElement.srcset");
+          _ReflectApply(origSet, this, [str]);
+        },
+      });
+    }
+  }
+
+  if (typeof SVGAnimatedString !== "undefined") {
+    const bvDesc = _ObjectGetOwnPropertyDescriptor(SVGAnimatedString.prototype, "baseVal");
+    if (bvDesc?.get && bvDesc.set && bvDesc.configurable !== false) {
+      const origGet = bvDesc.get;
+      const origSet = bvDesc.set;
+      _ObjectDefineProperty(SVGAnimatedString.prototype, "baseVal", {
+        configurable: false,
+        enumerable: bvDesc.enumerable ?? true,
+        get(this: SVGAnimatedString) {
+          return _ReflectApply(origGet, this, []);
+        },
+        set(this: SVGAnimatedString, value: string) {
+          const str = _String(value);
+          assertSafeDataImageUrl(str, "SVGAnimatedString.baseVal");
+          _ReflectApply(origSet, this, [str]);
+        },
+      });
+    }
+  }
+
   if (typeof HTMLImageElement !== "undefined") {
     const imgProto = HTMLImageElement.prototype;
     const srcDesc = _ObjectGetOwnPropertyDescriptor(imgProto, "src");
@@ -2006,7 +2893,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const origImgSrcSet = srcDesc?.set;
     const origImgCurrentSrcGet = _ObjectGetOwnPropertyDescriptor(imgProto, "currentSrc")?.get;
     const origImgCompleteGet = _ObjectGetOwnPropertyDescriptor(imgProto, "complete")?.get;
-    const origImgSrcsetGet = _ObjectGetOwnPropertyDescriptor(imgProto, "srcset")?.get;
+    const srcsetDesc = _ObjectGetOwnPropertyDescriptor(imgProto, "srcset");
+    const origImgSrcsetGet = srcsetDesc?.get;
+    const origImgSrcsetSet = srcsetDesc?.set;
     if (origImgSrcGet && origImgSrcSet && srcDesc?.configurable !== false) {
       _ObjectDefineProperty(imgProto, "src", {
         configurable: false,
@@ -2016,8 +2905,23 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         },
         set(this: HTMLImageElement, value: string) {
           const str = _String(value);
+          assertSafeDataImageUrl(str, "HTMLImageElement.src");
           recordImgBlobSrc(this, str);
           _ReflectApply(origImgSrcSet, this, [str]);
+        },
+      });
+    }
+    if (origImgSrcsetGet && origImgSrcsetSet && srcsetDesc?.configurable !== false) {
+      _ObjectDefineProperty(imgProto, "srcset", {
+        configurable: false,
+        enumerable: srcsetDesc?.enumerable ?? true,
+        get(this: HTMLImageElement) {
+          return _ReflectApply(origImgSrcsetGet, this, []);
+        },
+        set(this: HTMLImageElement, value: string) {
+          const str = _String(value);
+          assertSafeSrcsetValue(str, "HTMLImageElement.srcset");
+          _ReflectApply(origImgSrcsetSet, this, [str]);
         },
       });
     }
@@ -2036,86 +2940,24 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         return { src, currentSrc, srcset, complete, targetUrl };
       };
       const validateDecodedRasterBytes = (bytes: Uint8Array): void => {
-        const inspected = inspectEncodedImageDimensions(bytes, MAX_IMAGE_BLOB_BYTES);
-        if (inspected.ok) {
-          if (
-            inspected.width * inspected.height > maxSourcePixels ||
-            inspected.width > maxDim * 4 ||
-            inspected.height > maxDim * 4
-          ) {
-            throw new _RangeError(
-              `HTMLImageElement.decode source (${inspected.width}x${inspected.height}) exceeds maximum rasterization area.`,
-            );
-          }
-          return;
-        }
         // SVG <img>.decode() only parses XML without allocating a raster bitmap; oversized SVG
         // rasterization is blocked on drawImage / createPattern / createImageBitmap / texImage*.
         // Rely strictly on content inspection (never spoofable MIME types).
-        if (inspected.isSvg) return;
-        throw new _RangeError(`HTMLImageElement.decode rejected: ${inspected.reason}.`);
+        const check = isRasterBytesWithinLimit(bytes, true);
+        if (!check.ok) {
+          throw new _RangeError(`HTMLImageElement.decode rejected: ${check.reason}.`);
+        }
       };
-      const MAX_CONCURRENT_IMAGE_INSPECTIONS = 8;
-      let activeImageInspections = 0;
-      let liveImageInspectBytes = 0;
       const inFlightImgDecodes = new _WeakMap<
         object,
         { src: string; currentSrc: string; srcset: string; promise: Promise<void> }
       >();
       const inspectBoundedBackingBlob = (backing: Blob, maxBytes: number): Promise<number> => {
-        if (!_blobSizeGet || !_blobArrayBuffer) {
-          return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
-        }
-        const sz = _Number(_ReflectApply(_blobSizeGet, backing, []));
-        if (!_isFinite(sz) || sz < 4 || sz > maxBytes || liveImageInspectBytes + sz > MAX_IMAGE_BLOB_BYTES) {
-          return _PromiseReject(
-            new _RangeError(
-              `HTMLImageElement.decode Blob exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
-            ),
-          );
-        }
-        if (activeImageInspections >= MAX_CONCURRENT_IMAGE_INSPECTIONS) {
-          return _PromiseReject(
-            new _RangeError(
-              `HTMLImageElement.decode exceeds maximum concurrent inspections (${MAX_CONCURRENT_IMAGE_INSPECTIONS}).`,
-            ),
-          );
-        }
-        activeImageInspections++;
-        liveImageInspectBytes += sz;
-        let released = false;
-        const release = (): void => {
-          if (released) return;
-          released = true;
-          activeImageInspections = _MathMax(0, activeImageInspections - 1);
-          liveImageInspectBytes = _MathMax(0, liveImageInspectBytes - sz);
-        };
-        let abP: Promise<ArrayBuffer>;
-        try {
-          abP = _ReflectApply(_blobArrayBuffer, backing, []) as Promise<ArrayBuffer>;
-        } catch (err) {
-          release();
-          return _PromiseReject(err);
-        }
-        return _ReflectApply(_PromiseThen, abP, [
-          (ab: ArrayBuffer) => {
-            try {
-              const abLen = _abByteLengthGet ? (_ReflectApply(_abByteLengthGet, ab, []) as number) : ab.byteLength;
-              if (abLen > maxBytes) {
-                throw new _RangeError(
-                  `HTMLImageElement.decode Blob exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
-                );
-              }
-              const bytes = new _Uint8Array(ab);
-              validateDecodedRasterBytes(bytes);
-              return abLen;
-            } finally {
-              release();
-            }
-          },
-          (err: unknown) => {
-            release();
-            throw err;
+        const bytesP = readBoundedBlobForInspect(backing, maxBytes, "HTMLImageElement.decode");
+        return _ReflectApply(_PromiseThen, bytesP, [
+          (bytes: Uint8Array) => {
+            validateDecodedRasterBytes(bytes);
+            return bytes.length;
           },
         ]) as Promise<number>;
       };
@@ -2170,7 +3012,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             /* ignore */
           }
         }
-        if (_setTimeout && imageInspectTimeoutMs > 0 && !signalAttached) {
+        if (imageInspectTimeoutMs > 0 && (!_setTimeout || !signalAttached)) {
           release();
           return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
         }
@@ -2225,6 +3067,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                 throw new _RangeError("HTMLImageElement.decode inspection timed out.");
               }
               if (!_ReflectApply(_ResponseOkGet, res, [])) {
+                if (_ResponseBodyGet) cancelBody(_ReflectApply(_ResponseBodyGet, res, []));
                 throw new _RangeError("HTMLImageElement.decode could not inspect image source.");
               }
               if (_ResponseHeadersGet && _HeadersGet) {
@@ -2644,6 +3487,72 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return { commit() {}, rollback() {} };
   };
 
+  const origNodeFirstChildGet =
+    typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "firstChild")?.get : undefined;
+  const origNodeNextSiblingGet =
+    typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "nextSibling")?.get : undefined;
+  const origNodeParentElementGet =
+    typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "parentElement")?.get : undefined;
+  const origNodeTextContentGet =
+    typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "textContent")?.get : undefined;
+  const isStyleElementNode = (node: unknown): boolean => {
+    if (!origNodeTypeGet || !origElementLocalNameGet || !node || typeof node !== "object") return false;
+    try {
+      if (_ReflectApply(origNodeTypeGet, node, []) !== 1) return false;
+      return _ReflectApply(_StringToLowerCase, _String(_ReflectApply(origElementLocalNameGet, node, [])), []) === "style";
+    } catch {
+      return false;
+    }
+  };
+  const buildStyleTextWithReplacement = (parentEl: unknown, targetChild: unknown, replacementText: string): string => {
+    if (!origNodeFirstChildGet || !origNodeNextSiblingGet || !origNodeTextContentGet) {
+      return replacementText;
+    }
+    let out = "";
+    let cur = _ReflectApply(origNodeFirstChildGet, parentEl, []) as Node | null;
+    while (cur) {
+      if (cur === targetChild) {
+        out += replacementText;
+      } else {
+        const t = _ReflectApply(origNodeTextContentGet, cur, []);
+        if (t != null) out += _String(t);
+      }
+      cur = _ReflectApply(origNodeNextSiblingGet, cur, []) as Node | null;
+    }
+    return out;
+  };
+  const validateElementAttrValue = (el: unknown, attrName: string, rawVal: unknown): string | null => {
+    const lower = _ReflectApply(_StringToLowerCase, attrName, []) as string;
+    if (lower === "style") {
+      const valStr = _String(rawVal);
+      assertSafeCssDataImages(valStr, "Element style attribute", maxDim);
+      return valStr;
+    }
+    if (lower === "src" || lower === "srcset" || lower === "href" || lower === "xlink:href") {
+      const valStr = _String(rawVal);
+      if (lower === "srcset") {
+        assertSafeSrcsetValue(valStr, `Element ${lower} attribute`);
+      } else {
+        assertSafeDataImageUrl(valStr, `Element ${lower} attribute`);
+      }
+      if (lower === "src" && hasNativeGetter(el, origImgNatWidthGet)) {
+        recordImgBlobSrc(el as object, valStr);
+      }
+      return valStr;
+    }
+    return null;
+  };
+  const validateAttrNodeValue = (attr: unknown, targetEl?: unknown): void => {
+    if (!origAttrValueDesc?.get) return;
+    const meta = readNativeAttrMeta(attr);
+    if (!meta) return;
+    const lower = _ReflectApply(_StringToLowerCase, meta.localName, []) as string;
+    if (lower === "style" || lower === "src" || lower === "srcset" || lower === "href") {
+      const cur = _ReflectApply(origAttrValueDesc.get, attr, []);
+      validateElementAttrValue(targetEl ?? meta.owner, lower, cur);
+    }
+  };
+
   if (typeof Element !== "undefined" && origCanvasWidthGet) {
     const elemProto = Element.prototype;
     const saDesc = _ObjectGetOwnPropertyDescriptor(elemProto, "setAttribute");
@@ -2667,13 +3576,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               throw err;
             }
           }
-          if (
-            hasNativeGetter(this, origImgNatWidthGet) &&
-            _ReflectApply(_StringToLowerCase, nameStr, []) === "src"
-          ) {
-            const valStr = _String(value);
-            recordImgBlobSrc(this, valStr);
-            return _ReflectApply(origSetAttr, this, [nameStr, valStr]);
+          const validated = validateElementAttrValue(this, nameStr, value);
+          if (validated !== null) {
+            return _ReflectApply(origSetAttr, this, [nameStr, validated]);
           }
           return _ReflectApply(origSetAttr, this, [nameStr, value]);
         },
@@ -2702,14 +3607,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               throw err;
             }
           }
-          if (
-            !nsStr &&
-            hasNativeGetter(this, origImgNatWidthGet) &&
-            _ReflectApply(_StringToLowerCase, nameStr, []) === "src"
-          ) {
-            const valStr = _String(value);
-            recordImgBlobSrc(this, valStr);
-            return _ReflectApply(origSetAttrNS, this, [nsStr, nameStr, valStr]);
+          const validated = validateElementAttrValue(this, nameStr, value);
+          if (validated !== null) {
+            return _ReflectApply(origSetAttrNS, this, [nsStr, nameStr, validated]);
           }
           return _ReflectApply(origSetAttrNS, this, [nsStr, nameStr, value]);
         },
@@ -2724,6 +3624,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         writable: false,
         enumerable: true,
         value(this: Element, attr: Attr) {
+          validateAttrNodeValue(attr, this);
           const update = isNativeCanvas(this) ? clampAttrIfCanvasDim(attr, this) : { commit() {}, rollback() {} };
           try {
             const res = _ReflectApply(origSetAttrNode, this, [attr]);
@@ -2745,6 +3646,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         writable: false,
         enumerable: true,
         value(this: Element, attr: Attr) {
+          validateAttrNodeValue(attr, this);
           const update = isNativeCanvas(this) ? clampAttrIfCanvasDim(attr, this) : { commit() {}, rollback() {} };
           try {
             const res = _ReflectApply(origSetAttrNodeNS, this, [attr]);
@@ -2780,6 +3682,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               throw err;
             }
             return;
+          }
+          if (meta) {
+            const validated = validateElementAttrValue(meta.owner, meta.localName, value);
+            if (validated !== null) {
+              _ReflectApply(origSet, this, [validated]);
+              return;
+            }
           }
           _ReflectApply(origSet, this, [value]);
         },
@@ -2819,8 +3728,110 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                   }
                   return;
                 }
+                if (meta) {
+                  const validated = validateElementAttrValue(meta.owner, meta.localName, value == null ? "" : value);
+                  if (validated !== null) {
+                    _ReflectApply(origSet, this, [validated]);
+                    return;
+                  }
+                }
+              } else if (prop === "textContent" && nodeType === 1 && isStyleElementNode(this)) {
+                const valStr = value == null ? "" : _String(value);
+                assertSafeCssDataImages(valStr, "HTMLStyleElement CSS", maxDim);
+                _ReflectApply(origSet, this, [valStr]);
+                return;
+              } else if (nodeType === 3 && origNodeParentElementGet) {
+                let parentEl: unknown = null;
+                try {
+                  parentEl = _ReflectApply(origNodeParentElementGet, this, []);
+                } catch {
+                  parentEl = null;
+                }
+                if (isStyleElementNode(parentEl)) {
+                  const valStr = value == null ? "" : _String(value);
+                  const combined = buildStyleTextWithReplacement(parentEl, this, valStr);
+                  assertSafeCssDataImages(combined, "HTMLStyleElement CSS", maxDim);
+                  _ReflectApply(origSet, this, [valStr]);
+                  return;
+                }
               }
               _ReflectApply(origSet, this, [value]);
+            },
+          });
+        }
+      }
+    }
+
+    if (typeof CharacterData !== "undefined" && origNodeParentElementGet) {
+      const cdProto = CharacterData.prototype;
+      const dataDesc = _ObjectGetOwnPropertyDescriptor(cdProto, "data");
+      const origDataGet = dataDesc?.get;
+      const checkParentStyle = (cd: CharacterData, nextText: string): void => {
+        let parentEl: unknown = null;
+        try {
+          parentEl = _ReflectApply(origNodeParentElementGet, cd, []);
+        } catch {
+          parentEl = null;
+        }
+        if (isStyleElementNode(parentEl)) {
+          const combined = buildStyleTextWithReplacement(parentEl, cd, nextText);
+          assertSafeCssDataImages(combined, "HTMLStyleElement CSS", maxDim);
+        }
+      };
+      if (origDataGet && dataDesc?.set && dataDesc.configurable !== false) {
+        const origDataSet = dataDesc.set;
+        _ObjectDefineProperty(cdProto, "data", {
+          configurable: false,
+          enumerable: dataDesc.enumerable ?? true,
+          get(this: CharacterData) {
+            return _ReflectApply(origDataGet, this, []);
+          },
+          set(this: CharacterData, value: string) {
+            const str = _String(value);
+            checkParentStyle(this, str);
+            _ReflectApply(origDataSet, this, [str]);
+          },
+        });
+      }
+      for (const m of ["appendData", "insertData", "replaceData"] as const) {
+        const mDesc = _ObjectGetOwnPropertyDescriptor(cdProto, m);
+        if (mDesc && typeof mDesc.value === "function" && mDesc.configurable !== false) {
+          const origFn = mDesc.value as (...args: unknown[]) => void;
+          _ObjectDefineProperty(cdProto, m, {
+            configurable: false,
+            writable: false,
+            enumerable: mDesc.enumerable ?? true,
+            value(this: CharacterData, ...args: unknown[]) {
+              const strIdx = m === "appendData" ? 0 : m === "insertData" ? 1 : 2;
+              if (args.length > strIdx) {
+                const str = _String(args[strIdx]);
+                const cur = origDataGet ? _String(_ReflectApply(origDataGet, this, [])) : "";
+                let nextText: string;
+                if (m === "appendData") {
+                  nextText = cur + str;
+                  args[0] = str;
+                } else if (m === "insertData") {
+                  const off = _Number(args[0]) >>> 0;
+                  args[0] = off;
+                  args[1] = str;
+                  nextText =
+                    (_ReflectApply(_StringSlice, cur, [0, off]) as string) +
+                    str +
+                    (_ReflectApply(_StringSlice, cur, [off]) as string);
+                } else {
+                  const off = _Number(args[0]) >>> 0;
+                  const cnt = _Number(args[1]) >>> 0;
+                  args[0] = off;
+                  args[1] = cnt;
+                  args[2] = str;
+                  nextText =
+                    (_ReflectApply(_StringSlice, cur, [0, off]) as string) +
+                    str +
+                    (_ReflectApply(_StringSlice, cur, [off + cnt]) as string);
+                }
+                checkParentStyle(this, nextText);
+              }
+              return _ReflectApply(origFn, this, args);
             },
           });
         }
@@ -2870,6 +3881,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             writable: false,
             enumerable: true,
             value(this: NamedNodeMap, attr: Attr) {
+              validateAttrNodeValue(attr);
               const canvasOwner = resolveNamedMapCanvas(this);
               const update = clampAttrIfCanvasDim(attr, canvasOwner);
               try {
@@ -2885,6 +3897,395 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
       }
     }
+  }
+
+  // --- CSS style & stylesheet data: raster image bomb guards ---
+
+  if (typeof CSSStyleDeclaration !== "undefined") {
+    const cssProto = CSSStyleDeclaration.prototype;
+    const spDesc = _ObjectGetOwnPropertyDescriptor(cssProto, "setProperty");
+    const gpDesc = _ObjectGetOwnPropertyDescriptor(cssProto, "getPropertyValue");
+    const origSetProperty = spDesc && typeof spDesc.value === "function" ? (spDesc.value as (p: string, v: string, prio?: string) => void) : undefined;
+    const origGetPropertyValue = gpDesc && typeof gpDesc.value === "function" ? (gpDesc.value as (p: string) => string) : undefined;
+    if (origSetProperty && spDesc?.configurable !== false) {
+      _ObjectDefineProperty(cssProto, "setProperty", {
+        configurable: false,
+        writable: false,
+        enumerable: spDesc?.enumerable ?? true,
+        value(this: CSSStyleDeclaration, prop: unknown, value: unknown, priority?: unknown) {
+          const propStr = _String(prop);
+          const valStr = value == null ? "" : _String(value);
+          assertSafeCssDataImages(valStr, `CSSStyleDeclaration.setProperty(${propStr})`, maxDim);
+          return arguments.length >= 3
+            ? _ReflectApply(origSetProperty, this, [propStr, valStr, priority == null ? "" : _String(priority)])
+            : _ReflectApply(origSetProperty, this, [propStr, valStr]);
+        },
+      });
+    }
+    const ctDesc = _ObjectGetOwnPropertyDescriptor(cssProto, "cssText");
+    if (ctDesc?.get && ctDesc.set && ctDesc.configurable !== false) {
+      const origGet = ctDesc.get;
+      const origSet = ctDesc.set;
+      _ObjectDefineProperty(cssProto, "cssText", {
+        configurable: false,
+        enumerable: ctDesc.enumerable ?? true,
+        get(this: CSSStyleDeclaration) {
+          return _ReflectApply(origGet, this, []);
+        },
+        set(this: CSSStyleDeclaration, value: unknown) {
+          const valStr = value == null ? "" : _String(value);
+          assertSafeCssDataImages(valStr, "CSSStyleDeclaration.cssText", maxDim);
+          _ReflectApply(origSet, this, [valStr]);
+        },
+      });
+    }
+    if (origSetProperty && origGetPropertyValue) {
+      const imageStyleProps: ReadonlyArray<readonly [string, string]> = [
+        ["background", "background"],
+        ["backgroundImage", "background-image"],
+        ["borderImage", "border-image"],
+        ["borderImageSource", "border-image-source"],
+        ["content", "content"],
+        ["cursor", "cursor"],
+        ["listStyle", "list-style"],
+        ["listStyleImage", "list-style-image"],
+        ["mask", "mask"],
+        ["maskImage", "mask-image"],
+        ["maskBorder", "mask-border"],
+        ["maskBorderSource", "mask-border-source"],
+        ["webkitMask", "-webkit-mask"],
+        ["webkitMaskImage", "-webkit-mask-image"],
+        ["webkitMaskBoxImage", "-webkit-mask-box-image"],
+        ["webkitMaskBoxImageSource", "-webkit-mask-box-image-source"],
+        ["shapeOutside", "shape-outside"],
+        ["filter", "filter"],
+        ["backdropFilter", "backdrop-filter"],
+        ["clipPath", "clip-path"],
+        ["offsetPath", "offset-path"],
+      ];
+      for (let i = 0; i < imageStyleProps.length; i++) {
+        const camel = imageStyleProps[i][0];
+        const kebab = imageStyleProps[i][1];
+        const names = camel === kebab ? [camel] : [camel, kebab];
+        for (let j = 0; j < names.length; j++) {
+          const propName = names[j];
+          const d = _ObjectGetOwnPropertyDescriptor(cssProto, propName);
+          if (d && d.configurable === false) continue;
+          _ObjectDefineProperty(cssProto, propName, {
+            configurable: false,
+            enumerable: true,
+            get(this: CSSStyleDeclaration) {
+              return _ReflectApply(origGetPropertyValue, this, [kebab]);
+            },
+            set(this: CSSStyleDeclaration, value: unknown) {
+              const valStr = value == null ? "" : _String(value);
+              assertSafeCssDataImages(valStr, `CSSStyleDeclaration.${propName}`, maxDim);
+              _ReflectApply(origSetProperty, this, [kebab, valStr]);
+            },
+          });
+        }
+      }
+    }
+  }
+
+  if (typeof CSSStyleSheet !== "undefined") {
+    const sheetProto = CSSStyleSheet.prototype;
+    for (const method of ["insertRule", "replace", "replaceSync"] as const) {
+      const desc = _ObjectGetOwnPropertyDescriptor(sheetProto, method);
+      if (!desc || typeof desc.value !== "function" || desc.configurable === false) continue;
+      const orig = desc.value as (...args: unknown[]) => unknown;
+      _ObjectDefineProperty(sheetProto, method, {
+        configurable: false,
+        writable: false,
+        enumerable: desc.enumerable ?? true,
+        value(this: CSSStyleSheet, ruleOrText: unknown, ...rest: unknown[]) {
+          const cssStr = _String(ruleOrText);
+          try {
+            assertSafeCssDataImages(cssStr, `CSSStyleSheet.${method}`, maxDim);
+          } catch (err) {
+            if (method === "replace") return _PromiseReject(err);
+            throw err;
+          }
+          return _ReflectApply(orig, this, [cssStr, ...rest]);
+        },
+      });
+    }
+  }
+
+  const CssStyleValCtor = (globalThis as { CSSStyleValue?: { prototype?: object } }).CSSStyleValue;
+  const origCssStyleValToString = CssStyleValCtor?.prototype
+    ? _ObjectGetOwnPropertyDescriptor(CssStyleValCtor.prototype, "toString")?.value
+    : undefined;
+  const isNativeCssStyleValue = (v: unknown): boolean => {
+    if (!origCssStyleValToString || !v || typeof v !== "object") return false;
+    try {
+      _ReflectApply(origCssStyleValToString, v, []);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const StylePropMapCtor = (globalThis as { StylePropertyMap?: { prototype?: object } }).StylePropertyMap;
+  if (StylePropMapCtor?.prototype) {
+    for (const method of ["set", "append"] as const) {
+      const desc = _ObjectGetOwnPropertyDescriptor(StylePropMapCtor.prototype, method);
+      if (!desc || typeof desc.value !== "function" || desc.configurable === false) continue;
+      const orig = desc.value as (...args: unknown[]) => unknown;
+      _ObjectDefineProperty(StylePropMapCtor.prototype, method, {
+        configurable: false,
+        writable: false,
+        enumerable: desc.enumerable ?? true,
+        value(this: unknown, prop: unknown, ...values: unknown[]) {
+          const propStr = _String(prop);
+          const cleanVals: unknown[] = [];
+          for (let i = 0; i < values.length; i++) {
+            const v = values[i];
+            if (isNativeCssStyleValue(v)) {
+              const s = _String(_ReflectApply(origCssStyleValToString!, v, []));
+              assertSafeCssDataImages(s, `StylePropertyMap.${method}(${propStr})`, maxDim);
+              cleanVals[i] = v;
+            } else {
+              const s = _String(v);
+              assertSafeCssDataImages(s, `StylePropertyMap.${method}(${propStr})`, maxDim);
+              cleanVals[i] = s;
+            }
+          }
+          return _ReflectApply(orig, this, [propStr, ...cleanVals]);
+        },
+      });
+    }
+  }
+
+  if (CssStyleValCtor) {
+    for (const method of ["parse", "parseAll"] as const) {
+      const desc = _ObjectGetOwnPropertyDescriptor(CssStyleValCtor, method);
+      if (!desc || typeof desc.value !== "function" || desc.configurable === false) continue;
+      const orig = desc.value as (prop: string, cssText: string) => unknown;
+      _ObjectDefineProperty(CssStyleValCtor, method, {
+        configurable: false,
+        writable: false,
+        enumerable: desc.enumerable ?? true,
+        value(this: unknown, prop: unknown, cssText: unknown) {
+          const propStr = _String(prop);
+          const cssStr = _String(cssText);
+          assertSafeCssDataImages(cssStr, `CSSStyleValue.${method}(${propStr})`, maxDim);
+          return _ReflectApply(orig, this, [propStr, cssStr]);
+        },
+      });
+    }
+  }
+
+  // --- Path2D & Canvas2D path exponential native Skia segment caps ---
+
+  const pathSegmentCounts = new _WeakMap<object, number>();
+  const pathBudgetBlocks = (segments: number): number =>
+    segments <= 0 ? 0 : _MathCeil(segments / PATH2D_BUDGET_BLOCK) * PATH2D_BUDGET_BLOCK * PATH2D_BYTES_PER_SEGMENT;
+
+  const estimateSvgPathSegments = (d: string): number => {
+    if (d.length > MAX_PATH2D_SVG_STRING_CHARS) {
+      throw new _RangeError(`Path2D SVG path data exceeds maximum length (${MAX_PATH2D_SVG_STRING_CHARS} chars).`);
+    }
+    let cmds = 0;
+    let nums = 0;
+    let inNum = false;
+    for (let i = 0; i < d.length; i++) {
+      const c = _ReflectApply(_StringCharCodeAt, d, [i]) as number;
+      if ((c >= 0x30 && c <= 0x39) || c === 0x2e) {
+        if (!inNum) {
+          inNum = true;
+          nums++;
+        }
+      } else {
+        inNum = false;
+        if (
+          c === 0x4d || c === 0x6d || c === 0x4c || c === 0x6c || c === 0x48 || c === 0x68 ||
+          c === 0x56 || c === 0x76 || c === 0x43 || c === 0x63 || c === 0x53 || c === 0x73 ||
+          c === 0x51 || c === 0x71 || c === 0x54 || c === 0x74 || c === 0x41 || c === 0x61 ||
+          c === 0x5a || c === 0x7a
+        ) {
+          cmds++;
+        }
+      }
+    }
+    const est = _MathMax(cmds, _MathCeil(nums / 2));
+    if (est > MAX_PATH2D_SEGMENTS) {
+      throw new _RangeError(`Path2D segment count (${est}) exceeds maximum ${MAX_PATH2D_SEGMENTS}.`);
+    }
+    return est;
+  };
+
+  const preparePathIncrement = (target: object, delta: number, label: string) => {
+    const prev = (_ReflectApply(_WeakMapGet, pathSegmentCounts, [target]) as number | undefined) ?? 0;
+    const next = prev + delta;
+    if (!_isFinite(next) || next > MAX_PATH2D_SEGMENTS) {
+      throw new _RangeError(`${label} exceeds maximum path segments (${MAX_PATH2D_SEGMENTS}).`);
+    }
+    const prevBytes = pathBudgetBlocks(prev);
+    const nextBytes = pathBudgetBlocks(next);
+    const budgetUpdate =
+      nextBytes !== prevBytes ? graphicsBudget.prepareObjectUpdate(target, nextBytes, label) : null;
+    return {
+      commit() {
+        budgetUpdate?.commit();
+        _ReflectApply(_WeakMapSet, pathSegmentCounts, [target, next]);
+      },
+      rollback() {
+        budgetUpdate?.rollback();
+      },
+    };
+  };
+
+  const PATH_CMD_COSTS: ReadonlyArray<readonly [string, number]> = [
+    ["moveTo", 1],
+    ["lineTo", 1],
+    ["closePath", 1],
+    ["quadraticCurveTo", 2],
+    ["bezierCurveTo", 3],
+    ["arcTo", 4],
+    ["arc", 4],
+    ["ellipse", 4],
+    ["rect", 5],
+    ["roundRect", 9],
+  ];
+
+  const wrapPathBuilderMethods = (proto: object | undefined, labelPrefix: string, isCanvas2D: boolean) => {
+    if (!proto) return;
+    if (isCanvas2D) {
+      const bpDesc = _ObjectGetOwnPropertyDescriptor(proto, "beginPath");
+      if (bpDesc && typeof bpDesc.value === "function" && bpDesc.configurable !== false) {
+        const origBegin = bpDesc.value as () => void;
+        _ObjectDefineProperty(proto, "beginPath", {
+          configurable: false,
+          writable: false,
+          enumerable: bpDesc.enumerable ?? true,
+          value(this: unknown) {
+            const r = _ReflectApply(origBegin, this, arguments);
+            if (this && typeof this === "object") {
+              _ReflectApply(_WeakMapSet, pathSegmentCounts, [this, 0]);
+              graphicsBudget.releaseObject(this);
+            }
+            return r;
+          },
+        });
+      }
+    }
+    for (let i = 0; i < PATH_CMD_COSTS.length; i++) {
+      const method = PATH_CMD_COSTS[i][0];
+      const cost = PATH_CMD_COSTS[i][1];
+      const desc = _ObjectGetOwnPropertyDescriptor(proto, method);
+      if (!desc || typeof desc.value !== "function" || desc.configurable === false) continue;
+      const orig = desc.value as (...args: unknown[]) => unknown;
+      _ObjectDefineProperty(proto, method, {
+        configurable: false,
+        writable: false,
+        enumerable: desc.enumerable ?? true,
+        value(this: unknown) {
+          if (!this || typeof this !== "object") {
+            return _ReflectApply(orig, this, arguments);
+          }
+          const update = preparePathIncrement(this, cost, `${labelPrefix}.${method}`);
+          try {
+            const res = _ReflectApply(orig, this, arguments);
+            update.commit();
+            return res;
+          } catch (err) {
+            update.rollback();
+            throw err;
+          }
+        },
+      });
+    }
+  };
+
+  const NativePath2D = typeof Path2D === "function" ? Path2D : undefined;
+  if (NativePath2D) {
+    const trackedPath2Ds = new _WeakSet<object>();
+    const apDesc = _ObjectGetOwnPropertyDescriptor(NativePath2D.prototype, "addPath");
+    if (apDesc && typeof apDesc.value === "function" && apDesc.configurable !== false) {
+      const origAddPath = apDesc.value as (path: Path2D, transform?: DOMMatrix2DInit) => void;
+      _ObjectDefineProperty(NativePath2D.prototype, "addPath", {
+        configurable: false,
+        writable: false,
+        enumerable: apDesc.enumerable ?? true,
+        value(this: Path2D, path: unknown, ...rest: unknown[]) {
+          if (!this || typeof this !== "object" || !path || typeof path !== "object") {
+            return _ReflectApply(origAddPath, this, arguments);
+          }
+          const selfSegs = (_ReflectApply(_WeakMapGet, pathSegmentCounts, [this]) as number | undefined) ?? 0;
+          const srcSegs =
+            path === this
+              ? _MathMax(1, selfSegs)
+              : _ReflectApply(_WeakSetHas, trackedPath2Ds, [path])
+                ? _MathMax(1, (_ReflectApply(_WeakMapGet, pathSegmentCounts, [path]) as number | undefined) ?? 1)
+                : 1024;
+          const update = preparePathIncrement(this, srcSegs, "Path2D.addPath");
+          try {
+            const res = _ReflectApply(origAddPath, this, [path as Path2D, ...rest]);
+            update.commit();
+            return res;
+          } catch (err) {
+            update.rollback();
+            throw err;
+          }
+        },
+      });
+    }
+    wrapPathBuilderMethods(NativePath2D.prototype, "Path2D", false);
+
+    const CappedPath2D: typeof Path2D = new _Proxy(NativePath2D, {
+      construct(target, argArray, newTarget): Path2D {
+        const nt = newTarget === CappedPath2D ? target : newTarget;
+        let initSegs = 0;
+        let fwd: unknown[] = [];
+        if (argArray.length >= 1 && argArray[0] !== undefined) {
+          const arg0 = argArray[0];
+          if (arg0 && typeof arg0 === "object" && _ReflectApply(_WeakSetHas, trackedPath2Ds, [arg0])) {
+            initSegs = (_ReflectApply(_WeakMapGet, pathSegmentCounts, [arg0]) as number | undefined) ?? 0;
+            fwd = [arg0];
+          } else {
+            const dStr = _String(arg0);
+            initSegs = estimateSvgPathSegments(dStr);
+            fwd = [dStr];
+          }
+        }
+        const initBytes = pathBudgetBlocks(initSegs);
+        const rollback = graphicsBudget.reserve(initBytes, "Path2D");
+        try {
+          const p = _ReflectConstruct(target, fwd, nt) as Path2D;
+          _ReflectApply(_WeakSetAdd, trackedPath2Ds, [p]);
+          _ReflectApply(_WeakMapSet, pathSegmentCounts, [p, initSegs]);
+          graphicsBudget.commit(p, initBytes, rollback);
+          return p;
+        } catch (err) {
+          rollback();
+          throw err;
+        }
+      },
+    });
+    const pCtorDesc = _ObjectGetOwnPropertyDescriptor(NativePath2D.prototype, "constructor");
+    if (!pCtorDesc || pCtorDesc.configurable !== false) {
+      _ObjectDefineProperty(NativePath2D.prototype, "constructor", {
+        value: CappedPath2D,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+    const pGlobalDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "Path2D");
+    if (!pGlobalDesc || pGlobalDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "Path2D", {
+        value: CappedPath2D,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+  }
+  if (typeof CanvasRenderingContext2D !== "undefined") {
+    wrapPathBuilderMethods(CanvasRenderingContext2D.prototype, "CanvasRenderingContext2D", true);
+  }
+  if (typeof OffscreenCanvasRenderingContext2D !== "undefined") {
+    wrapPathBuilderMethods(OffscreenCanvasRenderingContext2D.prototype, "OffscreenCanvasRenderingContext2D", true);
   }
 
   // --- WebGL1 & WebGL2 GPU texture, renderbuffer, and buffer allocation caps ---
@@ -3470,7 +4871,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (w > maxDim || h > maxDim || d > MAX_WEBGL_3D_DEPTH || levels < 1 || levels > MAX_WEBGL_MIP_LEVELS) {
           throw new _RangeError(`WebGL texStorage3D (${w}x${h}x${d}, levels=${levels}) exceeds safety limits.`);
         }
-        const bytes = w > 0 && h > 0 && d > 0 ? estimateWebglMipChainBytes(w, h, d, levels, webglBytesPerPixel(internalformat)) : 0;
+        const bytes =
+          w > 0 && h > 0 && d > 0
+            ? estimateWebglMipChainBytes(
+                w,
+                h,
+                d,
+                levels,
+                webglBytesPerPixel(internalformat),
+                target === 0x8c1a /* TEXTURE_2D_ARRAY */,
+              )
+            : 0;
         if (bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
           throw new _RangeError(`WebGL texStorage3D allocation (${bytes} bytes) exceeds per-texture limit.`);
         }

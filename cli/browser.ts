@@ -175,12 +175,16 @@ export function initScript(seed: number): string {
 (() => {
   const _defineProperty = Object.defineProperty;
   const _getOwnProp = Object.getOwnPropertyDescriptor;
+  const _getOwnPropNames = Object.getOwnPropertyNames;
   const _reflectApply = Reflect.apply;
   const _String = String;
   const _toLower = String.prototype.toLowerCase;
   const _lastIndexOf = String.prototype.lastIndexOf;
+  const _indexOf = String.prototype.indexOf;
   const _slice = String.prototype.slice;
+  const _reTest = RegExp.prototype.test;
   const _setHas = Set.prototype.has;
+  const HTML_INJECTION_RE = /^(?:parse|set|append|prepend|before|after|replaceWith|insertAdjacent|stream).*HTML(?:Unsafe)?$/;
   // Disable WebRTC, Worker, WebAssembly, WebCodecs, network transports, persistent storage, and picker constructors
   // before untrusted scripts execute so code cannot bypass --offline, CSP, OOM caps, or route()/protocol handlers.
   for (const key of ${JSON.stringify(DEFAULT_BLOCKED_GLOBALS)}) {
@@ -264,6 +268,7 @@ export function initScript(seed: number): string {
     }
   }
   const origNodeTypeGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "nodeType")?.get : undefined;
+  const origNodeTextContentGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "textContent")?.get : undefined;
   const origElementLocalNameGet = typeof Element !== "undefined" ? _getOwnProp(Element.prototype, "localName")?.get : undefined;
   const origElementQuerySelector = typeof Element !== "undefined" ? _getOwnProp(Element.prototype, "querySelector")?.value : undefined;
   const origFragQuerySelector = typeof DocumentFragment !== "undefined" ? _getOwnProp(DocumentFragment.prototype, "querySelector")?.value : undefined;
@@ -279,10 +284,11 @@ export function initScript(seed: number): string {
         enumerable: rtDesc.enumerable !== undefined ? rtDesc.enumerable : true,
         get() { return _reflectApply(origGet, this, []); },
         set(v) {
-          if (_reflectApply(_toLower, _String(v), []) === "document") {
+          const valStr = _String(v);
+          if (_reflectApply(_toLower, valStr, []) === "document") {
             throw new Error("XMLHttpRequest document responses are disabled in the render host.");
           }
-          _reflectApply(origSet, this, [v]);
+          _reflectApply(origSet, this, [valStr]);
         },
       });
     }
@@ -344,23 +350,42 @@ export function initScript(seed: number): string {
       value() { throw new Error(label + " is disabled in the render host."); },
     });
   };
+  const lockHtmlMethodsMatching = (target, prefix) => {
+    if (!target) return;
+    const names = _getOwnPropNames(target);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (_reflectApply(_reTest, HTML_INJECTION_RE, [name])) {
+        lockDisabledMethod(target, name, prefix ? prefix + "." + name : name);
+      }
+    }
+  };
   if (typeof Element !== "undefined") {
     lockHtmlSetter(Element.prototype, "innerHTML");
     lockHtmlSetter(Element.prototype, "outerHTML");
     lockDisabledMethod(Element.prototype, "insertAdjacentHTML", "insertAdjacentHTML");
     lockDisabledMethod(Element.prototype, "setHTMLUnsafe", "setHTMLUnsafe");
     lockDisabledMethod(Element.prototype, "setHTML", "setHTML");
+    lockHtmlMethodsMatching(Element.prototype, "");
+  }
+  if (typeof HTMLElement !== "undefined") {
+    lockHtmlMethodsMatching(HTMLElement.prototype, "HTMLElement");
   }
   if (typeof ShadowRoot !== "undefined") {
     lockHtmlSetter(ShadowRoot.prototype, "innerHTML");
     lockDisabledMethod(ShadowRoot.prototype, "setHTMLUnsafe", "ShadowRoot.setHTMLUnsafe");
     lockDisabledMethod(ShadowRoot.prototype, "setHTML", "ShadowRoot.setHTML");
+    lockHtmlMethodsMatching(ShadowRoot.prototype, "ShadowRoot");
   }
   if (typeof Document !== "undefined") {
     lockDisabledMethod(Document, "parseHTMLUnsafe", "Document.parseHTMLUnsafe");
+    lockDisabledMethod(Document, "parseHTML", "Document.parseHTML");
+    lockHtmlMethodsMatching(Document, "Document");
+    lockDisabledMethod(Document.prototype, "execCommand", "document.execCommand");
     lockDisabledMethod(Document.prototype, "write", "document.write");
     lockDisabledMethod(Document.prototype, "writeln", "document.writeln");
     lockDisabledMethod(Document.prototype, "open", "document.open");
+    lockHtmlMethodsMatching(Document.prototype, "document");
     const ceDesc = _getOwnProp(Document.prototype, "createElement");
     if (ceDesc && typeof ceDesc.value === "function" && ceDesc.configurable !== false) {
       const origCreateElement = ceDesc.value;
@@ -410,6 +435,13 @@ export function initScript(seed: number): string {
   }
   if (typeof Range !== "undefined") {
     lockDisabledMethod(Range.prototype, "createContextualFragment", "Range.createContextualFragment");
+    lockHtmlMethodsMatching(Range.prototype, "Range");
+  }
+  if (typeof HTMLIFrameElement !== "undefined") {
+    lockHtmlSetter(HTMLIFrameElement.prototype, "srcdoc");
+  }
+  if (typeof HTMLFencedFrameElement !== "undefined") {
+    lockHtmlSetter(HTMLFencedFrameElement.prototype, "config");
   }
   if (typeof HTMLCanvasElement !== "undefined") {
     lockDisabledMethod(HTMLCanvasElement.prototype, "captureStream", "HTMLCanvasElement.captureStream");
@@ -460,6 +492,18 @@ export function initScript(seed: number): string {
       throw new Error("Inserting embedded frame/object elements is disabled in the render host.");
     }
   };
+  const isStyleNode = (node) => {
+    if (!origNodeTypeGet || !origElementLocalNameGet || !node || typeof node !== "object") return false;
+    try {
+      if (_reflectApply(origNodeTypeGet, node, []) !== 1) return false;
+      return _reflectApply(_toLower, _String(_reflectApply(origElementLocalNameGet, node, [])), []) === "style";
+    } catch { return false; }
+  };
+  const readStyleText = (node) => {
+    if (typeof node === "string") return node;
+    if (!origNodeTextContentGet || !node || typeof node !== "object") return "";
+    try { const t = _reflectApply(origNodeTextContentGet, node, []); return t == null ? "" : _String(t); } catch { return ""; }
+  };
   const guardInsert = (proto, method, allArgs) => {
     if (!proto) return;
     const desc = _getOwnProp(proto, method);
@@ -472,6 +516,15 @@ export function initScript(seed: number): string {
       value() {
         if (allArgs) { for (let i = 0; i < arguments.length; i++) assertNoBlockedNode(arguments[i]); }
         else if (arguments.length > 0) assertNoBlockedNode(arguments[0]);
+        if (isStyleNode(this)) {
+          let combined = readStyleText(this);
+          const cnt = allArgs ? arguments.length : arguments.length > 0 ? 1 : 0;
+          for (let i = 0; i < cnt; i++) combined += readStyleText(arguments[i]);
+          const lowerCss = _reflectApply(_toLower, combined, []);
+          if (_reflectApply(_indexOf, lowerCss, ["data:"]) >= 0 || _reflectApply(_indexOf, combined, ["\\\\"]) >= 0) {
+            throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
+          }
+        }
         return _reflectApply(orig, this, arguments);
       },
     });

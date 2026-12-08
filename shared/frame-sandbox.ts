@@ -18,6 +18,7 @@ import {
   installWorkletAddModuleGuard,
   WORKLET_LOCKDOWN_PRELUDE,
 } from "./worklet-guard.ts";
+import { assertSafeCssDataImages } from "./graphics-budget.ts";
 
 export { WORKLET_LOCKDOWN_PRELUDE };
 
@@ -26,13 +27,18 @@ const _String = String;
 const _Error = Error;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ReflectApply = Reflect.apply;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringLastIndexOf = String.prototype.lastIndexOf;
 const _StringSlice = String.prototype.slice;
 const _StringStartsWith = String.prototype.startsWith;
+const _RegExpTest = RegExp.prototype.test;
 const _SetHas = Set.prototype.has;
 const _URL = typeof URL === "function" ? URL : undefined;
+
+const HTML_INJECTION_METHOD_RE =
+  /^(?:parse|set|append|prepend|before|after|replaceWith|insertAdjacent|stream).*HTML(?:Unsafe)?$/;
 
 export const BLOCKED_SANDBOX_TAGS: ReadonlySet<string> = new Set([
   "iframe",
@@ -79,7 +85,15 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "MediaSource",
   "ManagedMediaSource",
   "MediaStream",
+  "webkitMediaStream",
   "MediaStreamTrack",
+  "MediaStreamTrackProcessor",
+  "MediaStreamTrackGenerator",
+  // Fenced frames & Sanitizer API
+  "FencedFrameConfig",
+  "Fence",
+  "fence",
+  "Sanitizer",
   // Persistent origin storage, cookies, legacy sandboxed FS, navigation, speech, and hardware pickers
   "indexedDB",
   "caches",
@@ -360,6 +374,8 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
 
   const origNodeTypeGet =
     typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "nodeType")?.get : undefined;
+  const origNodeTextContentGet =
+    typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "textContent")?.get : undefined;
   const origElementLocalNameGet =
     typeof Element !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Element.prototype, "localName")?.get : undefined;
   const origElementQuerySelector =
@@ -386,11 +402,12 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
           return _ReflectApply(origGet, this, []);
         },
         set(this: XMLHttpRequest, value: unknown) {
-          const lower = _ReflectApply(_StringToLowerCase, _String(value), []);
+          const valStr = _String(value);
+          const lower = _ReflectApply(_StringToLowerCase, valStr, []);
           if (lower === "document") {
             throw new _Error(`XMLHttpRequest document responses are disabled in ${label}.`);
           }
-          _ReflectApply(origSet, this, [value]);
+          _ReflectApply(origSet, this, [valStr]);
         },
       });
     }
@@ -460,6 +477,17 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     });
   };
 
+  const disableHtmlMethodsMatching = (target: object | undefined, prefix: string) => {
+    if (!target) return;
+    const names = _ObjectGetOwnPropertyNames(target);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (_ReflectApply(_RegExpTest, HTML_INJECTION_METHOD_RE, [name])) {
+        disableMethod(target, name, prefix ? `${prefix}.${name}` : name);
+      }
+    }
+  };
+
   if (typeof Element !== "undefined") {
     const elemProto = Element.prototype;
     disableHtmlSetter(elemProto, "innerHTML");
@@ -467,17 +495,67 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     disableMethod(elemProto, "insertAdjacentHTML", "insertAdjacentHTML");
     disableMethod(elemProto, "setHTMLUnsafe", "setHTMLUnsafe");
     disableMethod(elemProto, "setHTML", "setHTML");
+    for (const m of [
+      "appendHTML",
+      "appendHTMLUnsafe",
+      "prependHTML",
+      "prependHTMLUnsafe",
+      "beforeHTML",
+      "beforeHTMLUnsafe",
+      "afterHTML",
+      "afterHTMLUnsafe",
+      "replaceWithHTML",
+      "replaceWithHTMLUnsafe",
+      "streamHTML",
+      "streamHTMLUnsafe",
+      "streamAppendHTML",
+      "streamAppendHTMLUnsafe",
+      "streamPrependHTML",
+      "streamPrependHTMLUnsafe",
+      "streamBeforeHTML",
+      "streamBeforeHTMLUnsafe",
+      "streamAfterHTML",
+      "streamAfterHTMLUnsafe",
+      "streamReplaceWithHTML",
+      "streamReplaceWithHTMLUnsafe",
+    ]) {
+      disableMethod(elemProto, m, m);
+    }
+    disableHtmlMethodsMatching(elemProto, "");
+  }
+  if (typeof HTMLElement !== "undefined") {
+    disableHtmlMethodsMatching(HTMLElement.prototype, "HTMLElement");
   }
   if (typeof ShadowRoot !== "undefined") {
-    disableHtmlSetter(ShadowRoot.prototype, "innerHTML");
-    disableMethod(ShadowRoot.prototype, "setHTMLUnsafe", "ShadowRoot.setHTMLUnsafe");
-    disableMethod(ShadowRoot.prototype, "setHTML", "ShadowRoot.setHTML");
+    const srProto = ShadowRoot.prototype;
+    disableHtmlSetter(srProto, "innerHTML");
+    disableMethod(srProto, "setHTMLUnsafe", "ShadowRoot.setHTMLUnsafe");
+    disableMethod(srProto, "setHTML", "ShadowRoot.setHTML");
+    for (const m of [
+      "appendHTML",
+      "appendHTMLUnsafe",
+      "prependHTML",
+      "prependHTMLUnsafe",
+      "streamHTML",
+      "streamHTMLUnsafe",
+      "streamAppendHTML",
+      "streamAppendHTMLUnsafe",
+      "streamPrependHTML",
+      "streamPrependHTMLUnsafe",
+    ]) {
+      disableMethod(srProto, m, `ShadowRoot.${m}`);
+    }
+    disableHtmlMethodsMatching(srProto, "ShadowRoot");
   }
   if (typeof Document !== "undefined") {
     disableMethod(Document, "parseHTMLUnsafe", "Document.parseHTMLUnsafe");
+    disableMethod(Document, "parseHTML", "Document.parseHTML");
+    disableHtmlMethodsMatching(Document, "Document");
+    disableMethod(Document.prototype, "execCommand", "document.execCommand");
     disableMethod(Document.prototype, "write", "document.write");
     disableMethod(Document.prototype, "writeln", "document.writeln");
     disableMethod(Document.prototype, "open", "document.open");
+    disableHtmlMethodsMatching(Document.prototype, "document");
 
     const ceDesc = _ObjectGetOwnPropertyDescriptor(Document.prototype, "createElement");
     if (ceDesc && typeof ceDesc.value === "function" && ceDesc.configurable !== false) {
@@ -553,6 +631,14 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
 
   if (typeof Range !== "undefined") {
     disableMethod(Range.prototype, "createContextualFragment", "Range.createContextualFragment");
+    disableHtmlMethodsMatching(Range.prototype, "Range");
+  }
+  if (typeof HTMLIFrameElement !== "undefined") {
+    disableHtmlSetter(HTMLIFrameElement.prototype, "srcdoc");
+  }
+  const FencedFrameCtor = (globalThis as { HTMLFencedFrameElement?: { prototype?: object } }).HTMLFencedFrameElement;
+  if (FencedFrameCtor?.prototype) {
+    disableHtmlSetter(FencedFrameCtor.prototype, "config");
   }
   if (typeof HTMLCanvasElement !== "undefined") {
     disableMethod(HTMLCanvasElement.prototype, "captureStream", "HTMLCanvasElement.captureStream");
@@ -644,6 +730,35 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     }
   };
 
+  const isStyleElement = (node: unknown): boolean => {
+    if (!origNodeTypeGet || !origElementLocalNameGet || !node || typeof node !== "object") return false;
+    try {
+      if (_ReflectApply(origNodeTypeGet, node, []) !== 1) return false;
+      return _ReflectApply(_StringToLowerCase, _String(_ReflectApply(origElementLocalNameGet, node, [])), []) === "style";
+    } catch {
+      return false;
+    }
+  };
+  const readNodeText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!origNodeTextContentGet || !node || typeof node !== "object") return "";
+    try {
+      const t = _ReflectApply(origNodeTextContentGet, node, []);
+      return t == null ? "" : _String(t);
+    } catch {
+      return "";
+    }
+  };
+  const assertNoUnsafeStyleChild = (target: unknown, inserted: ArrayLike<unknown>, checkAllArgs: boolean): void => {
+    if (!isStyleElement(target)) return;
+    let combined = readNodeText(target);
+    const count = checkAllArgs ? inserted.length : inserted.length > 0 ? 1 : 0;
+    for (let i = 0; i < count; i++) {
+      combined += readNodeText(inserted[i]);
+    }
+    assertSafeCssDataImages(combined, "HTMLStyleElement CSS");
+  };
+
   const guardInsertion = (proto: object | undefined, method: string, checkAllArgs: boolean) => {
     if (!proto) return;
     const desc = _ObjectGetOwnPropertyDescriptor(proto, method);
@@ -661,6 +776,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         } else if (arguments.length > 0) {
           assertNoBlockedNode(arguments[0]);
         }
+        assertNoUnsafeStyleChild(this, arguments, checkAllArgs);
         return _ReflectApply(orig, this, arguments);
       },
     });

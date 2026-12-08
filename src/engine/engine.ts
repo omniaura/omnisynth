@@ -1628,7 +1628,7 @@ export class AudioEngine {
       probability: () => ({ type: "probability", prob: params.prob as number | undefined, delta: params.delta as number | undefined }),
       reset: () => ({ type: "reset" }),
     };
-    const make = map[mutation];
+    const make = Object.hasOwn(map, mutation) ? map[mutation] : undefined;
     if (!make) throw new Error(`unknown mutation "${mutation}". Known: ${Object.keys(map).join(", ")}`);
     return this.applyRule(trackId, { id: `once-${mutation}`, every: 1, ops: [make()] });
   }

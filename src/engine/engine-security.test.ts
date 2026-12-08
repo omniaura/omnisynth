@@ -433,5 +433,17 @@ describe("importSong validation", () => {
     assert.throws(() => eng.createSection("sec-overflow", "Overflow", 4), /section limit/);
     assert.throws(() => eng.updateSection("sec-0", { bpm: 5 }), /section bpm must be between 40 and 300/);
     assert.throws(() => eng.setArrangement(Array.from({ length: 513 }, () => "sec-0")), /arrangement exceeds maximum/);
+
+    // AudioEngine.mutate must use own-property lookup and reject Object.prototype method names.
+    (eng.tracks as unknown as Map<string, unknown>).set("m-track", {
+      config: { id: "m-track", name: "m-track", instrument: "kick", volume: 0, pattern: { subdivision: "16n", notes: [{ note: "C4" }] } },
+      current: { subdivision: "16n", notes: [{ note: "C4" }] },
+      seed: [{ note: "C4" }],
+      rules: [],
+      isDrum: false,
+    });
+    for (const protoKey of ["toString", "valueOf", "constructor", "__proto__", "hasOwnProperty"]) {
+      assert.throws(() => eng.mutate("m-track", protoKey), /unknown mutation/);
+    }
   });
 });

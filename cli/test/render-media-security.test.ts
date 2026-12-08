@@ -632,7 +632,7 @@ test("Tone song helpers, loadInput, checkStrudel isolation, and stale stem clean
   // Render page locks window.omnisynthRender, uses Map/hasOwn for sound & pattern tables, and enforces check/chunk bounds.
   const renderPageSrc = readFileSync(resolve("cli/render-page/main.ts"), "utf8");
   assert.match(renderPageSrc, /_ObjectDefineProperty\(window,\s*"omnisynthRender",\s*\{\s*value:\s*api,\s*writable:\s*false,\s*configurable:\s*false/);
-  assert.match(renderPageSrc, /const pPatterns = new Map<string, StrudelPattern>\(\)/);
+  assert.match(renderPageSrc, /const pPatterns = new _Map<string, StrudelPattern>\(\)/);
   assert.match(renderPageSrc, /function lookupKnown/);
   assert.match(renderPageSrc, /MAX_PAGE_CHECK_HAPS/);
   assert.match(renderPageSrc, /MAX_PAGE_RECORDED_LAYERS/);
@@ -1043,10 +1043,16 @@ test("master --stems-out deduplicates colliding stem basenames, preserves declar
   }
 });
 
-test("strudel/main.ts and cli/render-page/main.ts lock down superdough/worklet/UI bypass globals", () => {
+test("strudel/main.ts and cli/render-page/main.ts lock down superdough/worklet/UI/scope-mirror bypass globals", () => {
   const strudelSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
   const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  const sandboxSrc = readFileSync(resolve(process.cwd(), "shared", "strudel-sandbox.ts"), "utf8");
+  assert.ok(strudelSrc.includes("lockdownStrudelScope("), "strudel/main.ts must call lockdownStrudelScope");
+  assert.ok(strudelSrc.includes("lockdownStrudelPatternPrototype("), "strudel/main.ts must call lockdownStrudelPatternPrototype");
+  assert.ok(renderPageSrc.includes("lockdownStrudelScope("), "cli/render-page/main.ts must call lockdownStrudelScope");
+  assert.ok(renderPageSrc.includes("lockdownStrudelPatternPrototype("), "cli/render-page/main.ts must call lockdownStrudelPatternPrototype");
   for (const name of [
+    "strudelScope",
     "dspWorklet",
     "dough",
     "doughTrigger",
@@ -1055,23 +1061,32 @@ test("strudel/main.ts and cli/render-page/main.ts lock down superdough/worklet/U
     "getAudioContext",
     "getSuperdoughAudioController",
     "superdough",
+    "superdoughTrigger",
     "webaudioOutput",
     "connectToDestination",
     "backgroundImage",
     "cleanupUi",
     "webAudioTimeout",
+    "registerWorklet",
+    "loadWorklets",
+    "rawdsp",
+    "rawdspOutput",
+    "gainNode",
+    "setSoundfontUrl",
+    "loadSoundfont",
+    "startPresetNote",
+    "soundMap",
+    "registerSamplesPrefix",
+    "registerSound",
   ]) {
-    assert.ok(strudelSrc.includes(`"${name}"`), `strudel/main.ts must block ${name}`);
-    assert.ok(renderPageSrc.includes(`"${name}"`), `cli/render-page/main.ts must block ${name}`);
+    assert.ok(sandboxSrc.includes(`"${name}"`), `shared/strudel-sandbox.ts must block ${name}`);
   }
-  assert.ok(strudelSrc.includes('"supradough"') && strudelSrc.includes('"dough"'), "strudel/main.ts must lock Pattern.prototype.supradough/dough");
+  for (const m of ["play", "supradough", "dough", "rawdsp", "soundfont"]) {
+    assert.ok(sandboxSrc.includes(`"${m}"`), `shared/strudel-sandbox.ts must lock Pattern.prototype.${m}`);
+  }
   assert.ok(
-    renderPageSrc.includes('"play"') && renderPageSrc.includes('"supradough"') && renderPageSrc.includes('"dough"'),
-    "cli/render-page/main.ts must lock Pattern.prototype.play/supradough/dough",
-  );
-  assert.ok(
-    renderPageSrc.includes("existing?.configurable === false") && renderPageSrc.includes("blockedPatternMethod"),
-    "cli/render-page/main.ts must make non-configurable stub installation retry-safe",
+    sandboxSrc.includes("existing?.configurable === false") && sandboxSrc.includes("blockedPatternNoop"),
+    "shared/strudel-sandbox.ts must make non-configurable stub installation retry-safe",
   );
   assert.equal(renderPageSrc.includes("globalThis.WeakRef = class"), false, "cli/render-page/main.ts must not reassign writable globalThis.WeakRef during renderVoices");
 });

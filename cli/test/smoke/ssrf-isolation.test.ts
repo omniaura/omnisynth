@@ -3570,10 +3570,11 @@ test("Pre-existing active ServiceWorker cannot control sandbox loads (host bound
 test("render host locks superdough/worklet/UI bypass globals and resists WeakRef hijacking under maxPolyphony", async () => {
   const host = await openRenderHost({ offline: true, seed: 1 });
   try {
-    // 1. All audio-graph / worklet / DOM-injection superdough globals must be undefined and non-configurable.
+    // 1. All audio-graph / worklet / DOM-injection / scope-mirror / soundfont superdough globals must be undefined and non-configurable.
     const audit = (await host.page.evaluate(() => {
       const g = globalThis as Record<string, unknown>;
       const names = [
+        "strudelScope",
         "dspWorklet",
         "dough",
         "doughTrigger",
@@ -3582,11 +3583,37 @@ test("render host locks superdough/worklet/UI bypass globals and resists WeakRef
         "getAudioContext",
         "getSuperdoughAudioController",
         "superdough",
+        "superdoughTrigger",
         "webaudioOutput",
         "connectToDestination",
         "backgroundImage",
         "cleanupUi",
         "webAudioTimeout",
+        "registerWorklet",
+        "loadWorklets",
+        "rawdsp",
+        "rawdspOutput",
+        "gainNode",
+        "createFilter",
+        "getClockBridge",
+        "ClockBridge",
+        "setSoundfontUrl",
+        "loadSoundfont",
+        "startPresetNote",
+        "getFontBufferSource",
+        "registerSoundfonts",
+        "soundMap",
+        "registerSamplesPrefix",
+        "registerSound",
+        "registerChainEffect",
+        "loadBuffer",
+        "processSampleMap",
+        "scheduleAtTime",
+        "ensureMinimalOutput",
+        "setTime",
+        "setStringParser",
+        "getPattern",
+        "getTriggerFunc",
       ];
       const leaked = names.filter((k) => {
         const d = Object.getOwnPropertyDescriptor(globalThis, k);
@@ -3601,32 +3628,171 @@ test("render host locks superdough/worklet/UI bypass globals and resists WeakRef
     assert.deepEqual(audit.leaked, [], `leaked or configurable render-host globals: ${audit.leaked.join(", ")}`);
     assert.equal(audit.weakRefLocked, true, "globalThis.WeakRef must be non-configurable and non-writable");
 
-    // 2. Untrusted Strudel code attempting to tamper with WeakRef or call .play()/.supradough()/.dough()
-    //    cannot break polyphony-stealing voice rendering or auto-start live playback.
+    // 2. Untrusted Strudel code attempting to tamper with WeakRef, setTimeout, Promise.allSettled,
+    //    performance.now, Array.prototype.{find,includes}, Map.prototype.get, or call
+    //    .play()/.supradough()/.dough()/.rawdsp()/.soundfont() cannot hang rendering, bypass
+    //    polyphony stealing, or auto-start live playback.
+    const t0 = performance.now();
     const res = (await host.page.evaluate(
       () =>
         window.omnisynthRender.renderStrudel({
           id: "weakref-guard",
           code: `
             try { Object.defineProperty(globalThis, 'WeakRef', { value: function() { throw new Error('hijacked'); }, configurable: false, writable: false }); } catch {}
+            globalThis.setTimeout = () => 0;
+            Promise.allSettled = () => new Promise(() => {});
+            performance.now = () => 0;
+            Array.prototype.find = () => undefined;
+            Array.prototype.includes = () => true;
+            Map.prototype.get = () => undefined;
             const p = note("c3 e3 g3 b3").s("sine");
             const proto = Object.getPrototypeOf(p);
-            for (const m of ['play', 'supradough', 'dough']) {
+            for (const m of ['play', 'supradough', 'dough', 'rawdsp', 'soundfont']) {
               const d = Object.getOwnPropertyDescriptor(proto, m);
               if (!d || d.configurable !== false || d.writable !== false) throw new Error('METHOD_NOT_LOCKED:' + m);
             }
             setMaxPolyphony(2);
-            p.play().supradough().dough()
+            p.play().supradough().dough().rawdsp().soundfont()
           `,
-          seconds: 1,
+          seconds: 0.6,
           sampleRate: 24000,
           seed: 1,
           maxPolyphony: 2,
         }),
     )) as { ok: boolean; error: string | null; frames?: number };
+    const elapsedMs = performance.now() - t0;
     assert.equal(res.ok, true, `renderStrudel failed: ${res.error ?? "unknown"}`);
     assert.ok((res.frames ?? 0) > 0);
+    assert.ok(elapsedMs < 10_000, `renderStrudel hung or took too long under primordial clobbering (${Math.round(elapsedMs)} ms)`);
   } finally {
     await host.close();
+  }
+});
+
+test("Desktop Strudel frame locks strudelScope/worklet/AudioContext-leak globals and resists Promise.race queue wedging", async (t) => {
+  const distStrudel = resolve("dist/strudel/index.html");
+  if (!existsSync(distStrudel)) {
+    t.skip("dist/strudel not built");
+    return;
+  }
+  const mime: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
+  const srv = createServer((req, res) => {
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    const p = resolve("dist", pathname.replace(/^\/+/, ""));
+    if (!existsSync(p)) {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
+    res.setHeader("Content-Type", mime[extname(p)] ?? "application/octet-stream");
+    res.end(readFileSync(p));
+  });
+  await new Promise<void>((ok) => srv.listen(0, "127.0.0.1", ok));
+  const port = (srv.address() as { port: number }).port;
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-strudel-scope-"));
+  const parentHtml = join(dir, "parent.html");
+  writeFileSync(
+    parentHtml,
+    `<!doctype html><html><body><script>
+      window.__strudelReady = new Promise((r) => {
+        const onMsg = (e) => {
+          if (e.data?.channel === "omnisynth-strudel" && e.data?.type === "ready") {
+            window.removeEventListener("message", onMsg);
+            r(true);
+          }
+        };
+        window.addEventListener("message", onMsg);
+      });
+    </script><iframe id="f" src="http://127.0.0.1:${port}/strudel/index.html"></iframe></body></html>`,
+  );
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.goto(`file://${parentHtml}`);
+    await page.evaluate(() =>
+      Promise.race([
+        (window as unknown as { __strudelReady: Promise<boolean> }).__strudelReady,
+        new Promise((_r, rej) => setTimeout(() => rej(new Error("strudel ready timeout")), 15000)),
+      ]),
+    );
+    const frame = page.frames().find((f) => f.url().includes("/strudel/"));
+    assert.ok(frame, "expected desktop Strudel iframe");
+
+    // 1. Verify strudelScope mirror and all newly blocked Superdough/worklet/AudioContext-leak globals are locked.
+    const leaked = await frame.evaluate(() => {
+      const g = globalThis as Record<string, unknown>;
+      const names = [
+        "strudelScope",
+        "registerWorklet",
+        "loadWorklets",
+        "rawdsp",
+        "rawdspOutput",
+        "superdoughTrigger",
+        "gainNode",
+        "createFilter",
+        "getClockBridge",
+        "ClockBridge",
+        "setSoundfontUrl",
+        "loadSoundfont",
+        "startPresetNote",
+        "getFontBufferSource",
+        "registerSoundfonts",
+        "soundMap",
+        "registerSamplesPrefix",
+        "registerSound",
+        "registerChainEffect",
+        "loadBuffer",
+        "scheduleAtTime",
+        "ensureMinimalOutput",
+        "setTime",
+        "setStringParser",
+        "getPattern",
+      ];
+      return names.filter((k) => {
+        const d = Object.getOwnPropertyDescriptor(globalThis, k);
+        return g[k] !== undefined || !d || d.configurable !== false || d.writable !== false;
+      });
+    });
+    assert.deepEqual(leaked, [], `leaked or configurable desktop Strudel globals: ${leaked.join(", ")}`);
+
+    // 2. Clobbering Promise.race, Promise.prototype.then, and setTimeout in eval #1 must NOT wedge eval #2.
+    const evalResults = await page.evaluate(async () => {
+      const fw = (document.getElementById("f") as HTMLIFrameElement).contentWindow!;
+      const runEval = (id: number, code: string) =>
+        new Promise<{ ok: boolean; error?: string }>((resolveRes) => {
+          const timer = setTimeout(() => resolveRes({ ok: false, error: "WEDGED_TIMEOUT" }), 5000);
+          const onMsg = (e: MessageEvent) => {
+            if (e.data?.channel === "omnisynth-strudel" && e.data?.type === "reply" && e.data?.id === id) {
+              clearTimeout(timer);
+              window.removeEventListener("message", onMsg);
+              resolveRes(e.data as { ok: boolean; error?: string });
+            }
+          };
+          window.addEventListener("message", onMsg);
+          fw.postMessage({ channel: "omnisynth-strudel", id, operation: id, action: "evaluate", code }, "*");
+        });
+      const first = await runEval(
+        1,
+        `
+        Promise.race = () => new Promise(() => {});
+        globalThis.setTimeout = () => 0;
+        const p = s("sbd");
+        const proto = Object.getPrototypeOf(p);
+        for (const m of ['play', 'supradough', 'dough', 'rawdsp', 'soundfont']) {
+          const d = Object.getOwnPropertyDescriptor(proto, m);
+          if (!d || d.configurable !== false || d.writable !== false) throw new Error('METHOD_NOT_LOCKED:' + m);
+        }
+        p.rawdsp().soundfont()
+        `,
+      );
+      const second = await runEval(2, 's("sbd*2")');
+      return { first, second };
+    });
+    assert.equal(evalResults.first.ok, true, `first eval failed: ${evalResults.first.error ?? "unknown"}`);
+    assert.equal(evalResults.second.ok, true, `second eval wedged or failed after Promise.race clobbering: ${evalResults.second.error ?? "unknown"}`);
+  } finally {
+    await browser.close();
+    srv.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

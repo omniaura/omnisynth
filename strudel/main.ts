@@ -2,7 +2,12 @@ import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, g
 import { createLiveCycleOnsetTracker, installAudioAllocationGuards } from "../shared/audio-budget.ts";
 import { installUntrustedFrameSandbox } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../shared/graphics-budget.ts";
-import { lockdownStrudelScope } from "../shared/strudel-sandbox.ts";
+import {
+  type SuperdoughSoundMapLike,
+  hardenSuperdoughSoundMap,
+  lockdownStrudelScope,
+  sanitizeStrudelHapValue,
+} from "../shared/strudel-sandbox.ts";
 
 type Hap = { value?: Record<string, unknown> | null; hasOnset?: () => boolean; whole?: { begin?: { valueOf(): number } } };
 type Pattern = { analyze(id: number): Pattern; queryArc(start: number, end: number, controls?: Record<string, unknown>): Hap[] };
@@ -271,11 +276,20 @@ function guardLivePattern(pattern: Pattern): Pattern {
             return trip(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
           }
           for (let i = 0; i < haps.length; i++) {
-            const val = haps[i]?.value;
-            if (val && typeof val === "object" && val.cps !== undefined) {
-              const c = _Number(val.cps);
-              if (!_isFinite(c) || c <= 0 || c > MAX_STRUDEL_CPS) {
-                return trip(`Pattern tempo exceeds safety limit (maximum ${MAX_STRUDEL_CPS} cps).`);
+            const hap = haps[i];
+            const val = hap?.value;
+            if (val && typeof val === "object") {
+              if (val.cps !== undefined) {
+                const c = _Number(val.cps);
+                if (!_isFinite(c) || c <= 0 || c > MAX_STRUDEL_CPS) {
+                  return trip(`Pattern tempo exceeds safety limit (maximum ${MAX_STRUDEL_CPS} cps).`);
+                }
+              }
+              try {
+                const sanitized = sanitizeStrudelHapValue(val);
+                hap.value = sanitized;
+              } catch {
+                return trip("Pattern event value cannot be sanitized.");
               }
             }
           }
@@ -318,6 +332,7 @@ const origPatternAnalyze = (StrudelPatternCtor?.prototype as { analyze?: (id: nu
 
 const MAX_STRUDEL_POLYPHONY = 256;
 
+let capturedSoundMap: SuperdoughSoundMapLike | null = null;
 let lastEditedPattern: Pattern | null = null;
 let activeEvalTicket: number | null = null;
 let evalInFlight = 0;
@@ -338,7 +353,10 @@ const initialization = initStrudel({
     lastEditedPattern = guarded;
     return guarded;
   },
-  beforeStart: () => getAudioContext().resume(),
+  beforeStart: () => {
+    hardenSuperdoughSoundMap(capturedSoundMap);
+    return getAudioContext().resume();
+  },
   onToggle: (value: boolean) => { playing = value; },
   onUpdateState: (value: { error?: Error }) => {
     if ((activeEvalTicket !== null && activeEvalTicket === generation) || (evalInFlight === 0 && playing)) {
@@ -352,6 +370,10 @@ const initialization = initStrudel({
   },
 }).then((repl) => {
   replHandle = repl;
+  const rawSoundMap = (globalThis as Record<string, unknown>).soundMap;
+  if (rawSoundMap && typeof rawSoundMap === "object") {
+    capturedSoundMap = rawSoundMap as SuperdoughSoundMapLike;
+  }
   const origSetMaxPolyphony = (globalThis as Record<string, unknown>).setMaxPolyphony;
   let wrappedSetMaxPolyphony: ((n: unknown) => unknown) | undefined;
   if (typeof origSetMaxPolyphony === "function") {
@@ -373,6 +395,7 @@ const initialization = initStrudel({
     patternProto: StrudelPatternCtor?.prototype as Record<string, unknown> | undefined,
     sanitizedScopeOverrides: wrappedSetMaxPolyphony ? { setMaxPolyphony: wrappedSetMaxPolyphony } : undefined,
   });
+  hardenSuperdoughSoundMap(capturedSoundMap);
   // Guard scheduler.cps against runaway tempo from both setcps() and per-hap .cps() values.
   if (repl?.scheduler) {
     let safeCps = _isFinite(repl.scheduler.cps) && repl.scheduler.cps > 0 && repl.scheduler.cps <= MAX_STRUDEL_CPS ? repl.scheduler.cps : 0.5;

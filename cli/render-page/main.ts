@@ -27,7 +27,7 @@ import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS } from "../../src/engine/preset
 import { installAudioAllocationGuards } from "../../shared/audio-budget.ts";
 import { installUntrustedFrameSandbox } from "../../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts";
-import { lockdownStrudelPatternPrototype, lockdownStrudelScope } from "../../shared/strudel-sandbox.ts";
+import { hardenSuperdoughSoundMap, lockdownStrudelPatternPrototype, lockdownStrudelScope, sanitizeStrudelHapValue } from "../../shared/strudel-sandbox.ts";
 
 declare global {
   interface Window {
@@ -261,8 +261,8 @@ function init(): Promise<void> {
         return core.silence;
       },
       all: (transform: (p: StrudelPattern) => StrudelPattern) => {
-        if (allTransforms.length >= MAX_PAGE_ALL_TRANSFORMS) throw new Error(`too many all() transforms (limit ${MAX_PAGE_ALL_TRANSFORMS})`);
-        allTransforms.push(transform);
+        if (allTransforms.length >= MAX_PAGE_ALL_TRANSFORMS) throw new _Error(`too many all() transforms (limit ${MAX_PAGE_ALL_TRANSFORMS})`);
+        _ReflectApply(_arrayPush, allTransforms, [transform]);
         return core.silence;
       },
       each: (transform: (p: StrudelPattern) => StrudelPattern) => {
@@ -279,22 +279,24 @@ function init(): Promise<void> {
       stack: (...layers: StrudelPattern[]) => {
         if (recording && recordedLayers.length < MAX_PAGE_RECORDED_LAYERS) {
           const group = ++recordedGroups;
-          layers.forEach((pattern, i) => {
+          for (let i = 0; i < layers.length; i++) {
+            const pattern = layers[i];
             if (recordedLayers.length < MAX_PAGE_RECORDED_LAYERS && core.isPattern(pattern)) {
-              recordedLayers.push({ group, index: i + 1, of: layers.length, kind: "stack", pattern });
+              _ReflectApply(_arrayPush, recordedLayers, [{ group, index: i + 1, of: layers.length, kind: "stack", pattern }]);
             }
-          });
+          }
         }
         return core.stack(...layers);
       },
       arrange: (...sections: Array<[number, StrudelPattern]>) => {
         if (recording && recordedLayers.length < MAX_PAGE_RECORDED_LAYERS) {
           const group = ++recordedGroups;
-          sections.forEach((section, i) => {
+          for (let i = 0; i < sections.length; i++) {
+            const section = sections[i];
             if (recordedLayers.length < MAX_PAGE_RECORDED_LAYERS && _ArrayIsArray(section) && core.isPattern(section[1])) {
-              recordedLayers.push({ group, index: i + 1, of: sections.length, kind: "arrange section", pattern: section[1] });
+              _ReflectApply(_arrayPush, recordedLayers, [{ group, index: i + 1, of: sections.length, kind: "arrange section", pattern: section[1] }]);
             }
-          });
+          }
         }
         return core.arrange(...sections);
       },
@@ -350,6 +352,7 @@ function init(): Promise<void> {
     webaudio.registerSynthSounds();
     webaudio.registerZZFXSounds?.();
     soundfonts.registerSoundfonts();
+    hardenSuperdoughSoundMap(webaudio.soundMap as { get(): Record<string, unknown>; set(next: Record<string, unknown>): void });
     // Re-assert Pattern.prototype lockdown after soundfont registration in case any method was redefined.
     lockdownStrudelPatternPrototype(proto);
   })().catch((error) => {
@@ -921,22 +924,23 @@ const fontFallbacks = new Map<string, number>();
  * played from the instrument's next font variant (`n`), which is logged once.
  */
 async function playVoice(value: Record<string, unknown>, onset: number, duration: number, tempo: number, cycle: number): Promise<void> {
+  const safeValue = sanitizeStrudelHapValue(value);
   try {
-    await webaudio.superdough({ ...value }, onset, duration, tempo, cycle);
+    await webaudio.superdough(safeValue, onset, duration, tempo, cycle);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const name = soundName(value) ?? String(value.s ?? "").toLowerCase();
+    const name = soundName(safeValue) ?? String(safeValue.s ?? "").toLowerCase();
     const fonts = lookupKnown(webaudio.soundMap.get() as Record<string, { data?: { fonts?: string[] } }>, name)?.data?.fonts;
     if (!/no soundfont buffer/.test(message) || !fonts?.length) throw error;
-    const first = _Number(value.n ?? 0) || 0;
+    const first = _Number(safeValue.n ?? 0) || 0;
     for (let k = 1; k < _MathMin(fonts.length, 6); k++) {
       const n = positiveIndex(first + k, fonts.length);
       try {
-        await webaudio.superdough({ ...value, n }, onset, duration, tempo, cycle);
-        const key = `${name}:${String(value.note ?? value.freq)}`;
+        await webaudio.superdough(sanitizeStrudelHapValue({ ...safeValue, n }), onset, duration, tempo, cycle);
+        const key = `${name}:${String(safeValue.note ?? safeValue.freq)}`;
         if (!fontFallbacks.has(key)) {
           fontFallbacks.set(key, n);
-          pushLog(`${name} note ${String(value.note ?? value.freq)} does not decode in font ${first}; played from font variant n=${n} (${fonts[n]})`);
+          pushLog(`${name} note ${String(safeValue.note ?? safeValue.freq)} does not decode in font ${first}; played from font variant n=${n} (${fonts[n]})`);
         }
         return;
       } catch {

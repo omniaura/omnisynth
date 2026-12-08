@@ -225,6 +225,9 @@ const BLOCKED_PARAM_SEGMENTS = new Set([
   "numberOfOutputs",
   "partialCount",
   "partials",
+  "modulationType",
+  "baseType",
+  "carrierType",
   "maxDelay",
   "lookAhead",
   "blockTime",
@@ -336,6 +339,27 @@ function clampFinite(v: unknown, fallback: number, min: number, max: number): nu
   return Math.max(min, Math.min(max, n));
 }
 
+/**
+ * Resolve a synth/envelope option time (number or Tone notation string) to a bounded
+ * numeric duration in seconds so subsequent transport BPM changes cannot cause it to
+ * exceed its cap.
+ */
+function clampOptionTimeSeconds(v: unknown, fallback: number, min: number, max: number): number {
+  if (typeof v === "number" && Number.isFinite(v)) return Math.max(min, Math.min(max, v));
+  if (typeof v === "string") {
+    const trimmed = v.trim();
+    if (trimmed.length > 0 && trimmed.length <= 16 && SAFE_TONE_TIME_OR_RATE_RE.test(trimmed)) {
+      try {
+        const seconds = Tone.Time(trimmed).toSeconds();
+        if (Number.isFinite(seconds)) return Math.max(min, Math.min(max, seconds));
+      } catch {
+        /* fall back to safe numeric default */
+      }
+    }
+  }
+  return fallback;
+}
+
 function sanitizePlainValue(value: unknown, depth: number): unknown {
   if (depth > 4) return undefined;
   if (typeof value === "string") return value.slice(0, 256);
@@ -362,20 +386,35 @@ function sanitizePlainValue(value: unknown, depth: number): unknown {
       else if (k === "spread" && typeof clean === "number") out[k] = Math.max(0, Math.min(100, clean));
       else if (k === "maxPolyphony" && typeof clean === "number") out[k] = Math.max(1, Math.min(32, Math.round(clean)));
       else if (k === "partialCount" && typeof clean === "number") out[k] = Math.max(0, Math.min(MAX_OSCILLATOR_PARTIALS, Math.round(clean)));
-      else if (k === "type" && typeof clean === "string") out[k] = sanitizeOscillatorType(clean);
+      else if ((k === "type" || k === "modulationType" || k === "baseType" || k === "carrierType") && typeof clean === "string") {
+        out[k] = sanitizeOscillatorType(clean);
+      }
       else if (k === "maxDelay" && typeof clean === "number") out[k] = Math.max(0, Math.min(2, clean));
       else if (k === "attackNoise" && typeof clean === "number") out[k] = Math.max(0.1, Math.min(20, clean));
       else if (k === "dampening" && typeof clean === "number") out[k] = Math.max(20, Math.min(20000, clean));
       else if (k === "resonance" && typeof clean === "number") out[k] = Math.max(0, Math.min(8000, clean));
       else if (k === "harmonicity" && typeof clean === "number") out[k] = Math.max(0.1, Math.min(16, clean));
       else if (k === "modulationIndex" && typeof clean === "number") out[k] = Math.max(0, Math.min(100, clean));
-      else if (k === "portamento" && typeof clean === "number") out[k] = Math.max(0, Math.min(1, clean));
+      else if (k === "portamento" && (typeof clean === "number" || typeof clean === "string")) {
+        out[k] = clampOptionTimeSeconds(clean, 0, 0, 1);
+      }
       else if (k === "octaves" && typeof clean === "number") out[k] = Math.max(0, Math.min(8, clean));
-      else if (k === "pitchDecay" && typeof clean === "number") out[k] = Math.max(0.001, Math.min(1, clean));
-      else if (k === "attack" && typeof clean === "number") out[k] = Math.max(0.001, Math.min(8, clean));
-      else if (k === "decay" && typeof clean === "number") out[k] = Math.max(0, Math.min(30, clean));
+      else if (k === "pitchDecay" && (typeof clean === "number" || typeof clean === "string")) {
+        out[k] = clampOptionTimeSeconds(clean, 0.05, 0.001, 1);
+      }
+      else if (k === "attack" && (typeof clean === "number" || typeof clean === "string")) {
+        out[k] = clampOptionTimeSeconds(clean, 0.01, 0.001, 8);
+      }
+      else if (k === "decay" && (typeof clean === "number" || typeof clean === "string")) {
+        out[k] = clampOptionTimeSeconds(clean, 0.2, 0, 30);
+      }
       else if (k === "sustain" && typeof clean === "number") out[k] = Math.max(0, Math.min(1, clean));
-      else if (k === "release" && typeof clean === "number") out[k] = Math.max(0.001, Math.min(12, clean));
+      else if (k === "release" && (typeof clean === "number" || typeof clean === "string")) {
+        out[k] = clampOptionTimeSeconds(clean, 0.3, 0.001, 12);
+      }
+      else if ((k === "fadeIn" || k === "fadeOut") && (typeof clean === "number" || typeof clean === "string")) {
+        out[k] = clampOptionTimeSeconds(clean, 0, 0, 10);
+      }
       else out[k] = clean;
       count++;
     }

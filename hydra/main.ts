@@ -246,7 +246,12 @@ const origSetFunction = synth.setFunction;
 if (typeof origSetFunction === "function") {
   const generatorRec = hydraRec.generator as { sourceClass?: { prototype?: object } } | undefined;
   const sourceClassProto = generatorRec?.sourceClass?.prototype ?? null;
-  const reservedSynthKeys = new _Set<string>(Object.keys(synth));
+  const synthProto = _ObjectGetPrototypeOf(synth) as object | null;
+  const reservedSynthKeys = new _Set<string>([
+    ...Object.keys(synth),
+    ...(synthProto && synthProto !== Object.prototype ? Object.getOwnPropertyNames(synthProto) : []),
+    ...(hydraProto && hydraProto !== Object.prototype ? Object.getOwnPropertyNames(hydraProto) : []),
+  ]);
   const reservedSourceProtoKeys = new _Set<string>(
     sourceClassProto && typeof sourceClassProto === "object" ? Object.getOwnPropertyNames(sourceClassProto) : [],
   );
@@ -279,6 +284,15 @@ if (typeof origSetFunction === "function") {
     if (rec.inputs !== undefined) {
       if (!_isArray(rec.inputs) || rec.inputs.length > MAX_HYDRA_FUNCTION_INPUTS) {
         throw new _RangeError(`Hydra setFunction() inputs exceeds maximum ${MAX_HYDRA_FUNCTION_INPUTS} entries.`);
+      }
+      for (const input of rec.inputs) {
+        if (!input || typeof input !== "object" || _isArray(input)) {
+          throw new _TypeError("Hydra setFunction() inputs entries must be objects.");
+        }
+        const inputName = (input as Record<string, unknown>).name;
+        if (typeof inputName !== "string" || !(_ReflectApply(_RegExpTest, SAFE_GLSL_IDENT_RE, [inputName]) as boolean)) {
+          throw new _Error("Hydra setFunction() input name is invalid.");
+        }
       }
     }
     const res = _ReflectApply(origSetFunction as (o: unknown) => unknown, synth, [rawObj]);

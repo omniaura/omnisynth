@@ -507,7 +507,9 @@ function queryBounded(pattern: Pattern): Hap[] {
       throw new PatternSafetyError(
         probeMat.reason === "cps"
           ? `Pattern tempo exceeds safety limit (maximum ${MAX_STRUDEL_CPS} cps).`
-          : `Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`,
+          : probeMat.reason === "value"
+            ? "Pattern event could not be safely materialized."
+            : `Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`,
       );
     }
     let probeOnsets = 0;

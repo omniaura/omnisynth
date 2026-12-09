@@ -1439,7 +1439,7 @@ export function materializeGuardedStrudelHaps(
         baseDuration = sanitized.duration;
       }
       if (_ObjectHasOwn(sanitized, "clip") && typeof sanitized.clip === "number" && _isFinite(sanitized.clip)) {
-        baseDuration *= sanitized.clip;
+        baseDuration = _MathMax(0, _MathMin(baseDuration * sanitized.clip, MAX_STRUDEL_HAP_DURATION_CYCLES));
       }
       finalValue = sanitized;
     } else {

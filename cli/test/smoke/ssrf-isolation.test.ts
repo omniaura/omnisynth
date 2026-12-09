@@ -885,6 +885,12 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       let calls = 0;
       x.responseType = { toString() { return calls++ === 0 ? "text" : "document"; } } as unknown as XMLHttpRequestResponseType;
       if (calls !== 1 || x.responseType !== "text") return "HYDRA_XHR_RESPONSETYPE_DOUBLE_COERCE";
+      if (Object.isExtensible(Object.prototype) || Object.isExtensible(Set.prototype) || Object.isExtensible(Array.prototype)) {
+        return "HYDRA_BUILTINS_NOT_SEALED";
+      }
+      let setMutated = false;
+      try { (Set.prototype as unknown as Record<string, unknown>).has = () => true; setMutated = new Set().has("x"); } catch {}
+      if (setMutated) return "HYDRA_SET_PROTO_MUTABLE";
       if (window.length !== 0 || document.querySelectorAll("iframe").length !== 0) return "HYDRA_CHILD_FRAME_LEAKED";
       return "ok";
     });
@@ -906,15 +912,19 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       const r3 = { w: bm3.width, h: bm3.height };
       bm3.close();
       const protoObj = Object.prototype as Record<string, unknown>;
-      protoObj.resizeWidth = 65535;
-      let r4 = { w: 0, h: 0 };
       try {
-        const bm4 = await createImageBitmap(src, {});
-        r4 = { w: bm4.width, h: bm4.height };
-        bm4.close();
-      } finally {
-        delete protoObj.resizeWidth;
+        protoObj.resizeWidth = 65535;
+      } catch {
+        /* expected: Object.prototype is sealed in Hydra */
       }
+      if (protoObj.resizeWidth !== undefined) {
+        try { delete protoObj.resizeWidth; } catch { /* ignore */ }
+        throw new Error("HYDRA_OBJECT_PROTO_POLLUTED");
+      }
+      const inheritedOpts = Object.create({ resizeWidth: 65535 }) as ImageBitmapOptions;
+      const bm4 = await createImageBitmap(src, inheritedOpts);
+      const r4 = { w: bm4.width, h: bm4.height };
+      bm4.close();
       let unresizedBlocked = false;
       try {
         const bm = await createImageBitmap(src);

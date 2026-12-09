@@ -112,12 +112,12 @@ export const MAX_STRUDEL_FFT = 7;
 export const MAX_STRUDEL_SAMPLE_KEYS = 512;
 /** Maximum sample variants allowed per key in a single `samples(map)` call. */
 export const MAX_STRUDEL_SAMPLE_VARIANTS = 256;
-/** Maximum bank entries allowed in a single `aliasBank()` call. */
-export const MAX_STRUDEL_ALIAS_BANKS = 32;
+/** Maximum bank entries allowed in a single `aliasBank()` call (accommodates upstream drum machine alias maps). */
+export const MAX_STRUDEL_ALIAS_BANKS = 256;
 /** Maximum aliases per bank allowed in a single `aliasBank()` call. */
 export const MAX_STRUDEL_ALIASES_PER_BANK = 16;
 /** Maximum total bank aliases allowed in a single `aliasBank()` call. */
-export const MAX_STRUDEL_TOTAL_ALIASES = 64;
+export const MAX_STRUDEL_TOTAL_ALIASES = 512;
 /** Maximum total registered entries allowed in Superdough's `soundMap`. */
 export const MAX_STRUDEL_SOUNDMAP_ENTRIES = 4096;
 const MAX_MODULATOR_CONTROL_LENGTH = 64;

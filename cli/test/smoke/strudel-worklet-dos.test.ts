@@ -545,15 +545,15 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
       const adjustMs = Math.round(performance.now() - t0);
       let fakeIrRejected = false;
       try {
-        ac.adjustLength(10, { sampleRate: 1e9, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) });
-      } catch {
-        fakeIrRejected = true;
+        ac.adjustLength(1, { sampleRate: 44100, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) });
+      } catch (e) {
+        fakeIrRejected = e instanceof TypeError;
       }
       let fakeReverbIrRejected = false;
       try {
-        ac.createReverb(20, 0.1, 15000, 1000, { sampleRate: 1e9, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) });
-      } catch {
-        fakeReverbIrRejected = true;
+        ac.createReverb(2, 0.1, 15000, 1000, { sampleRate: 44100, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) });
+      } catch (e) {
+        fakeReverbIrRejected = e instanceof TypeError;
       }
 
       // Legitimate Strudel pattern using FM + bus + orbit + LFO still renders cleanly.

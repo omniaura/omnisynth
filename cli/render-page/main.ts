@@ -31,7 +31,6 @@ import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   MAX_STRUDEL_DUCK_TARGETS,
   type SuperdoughSoundMapLike,
-  guardSuperdoughAdjustLength,
   hardenSuperdoughSoundMap,
   lockSandboxBuiltins,
   lockdownStrudelPatternPrototype,
@@ -919,10 +918,8 @@ const clampReverbFade = (f: unknown): unknown => {
     },
   });
 })();
-// Clamp BaseAudioContext.prototype.adjustLength (and brand-check AudioBuffer IRs) before sealing prototypes.
-guardSuperdoughAdjustLength({ maxSeconds: MAX_REVERB_SECONDS });
 // Seal Web Audio constructors, prototypes, and EventTarget listener hooks after all host
-// wrappers (`installAudioAllocationGuards`, `onended`/`addEventListener`, `createReverb`, `adjustLength`) are installed.
+// wrappers (`installAudioAllocationGuards`, `onended`/`addEventListener`, `createReverb`) are installed.
 lockWebAudioPrototypes();
 // Lock JS built-in constructors, prototypes (including Object.prototype, Array/Map/Set/WeakRef/
 // Promise/Function), and iterator prototypes so untrusted Strudel code cannot steal the host

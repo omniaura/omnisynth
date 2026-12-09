@@ -803,8 +803,12 @@ test("sanitizeStrudelHapValue allowlists modulator controls/subControls and boun
     },
     env: {
       __ids: ["missingCtrl", "validEnv"],
-      missingCtrl: { depth: 1 },
+      missingCtrl: { depth: 1, subControl: "attack" },
       validEnv: { control: "gain", fxi: 0 },
+    },
+    bmod: {
+      __ids: ["missingBmodCtrl"],
+      missingBmodCtrl: { bus: 2, depth: 0.5 },
     },
   });
   const lfo = noFx.lfo as Record<string, Record<string, unknown>> & { __ids: string[] };
@@ -818,8 +822,15 @@ test("sanitizeStrudelHapValue allowlists modulator controls/subControls and boun
   assert.equal(lfo.badSub.subControl, undefined, "invalid subControl must be stripped");
 
   const env = noFx.env as Record<string, Record<string, unknown>> & { __ids: string[] };
-  assert.deepEqual(env.__ids, ["validEnv"]);
+  assert.deepEqual(env.__ids, ["missingCtrl", "validEnv"], "omitted-control env entry must be preserved");
+  assert.equal(env.missingCtrl.control, undefined);
+  assert.equal(env.missingCtrl.subControl, undefined, "subControl without control must be stripped");
   assert.equal(env.validEnv.fxi, undefined);
+
+  const bmod = noFx.bmod as Record<string, Record<string, unknown>> & { __ids: string[] };
+  assert.deepEqual(bmod.__ids, ["missingBmodCtrl"], "omitted-control bmod entry must be preserved");
+  assert.equal(bmod.missingBmodCtrl.control, undefined);
+  assert.equal(bmod.missingBmodCtrl.bus, 2);
 
   // With 1 FX entry, fxi: 0 is preserved while fxi: 1 is stripped.
   const withFx = sanitizeStrudelHapValue({
@@ -891,16 +902,36 @@ test("guardSuperdoughAdjustLength brand-checks AudioBuffer and clamps duration, 
   assert.equal(calls[0].speed, 1);
   assert.equal(calls[0].offset, 1);
 
-  // Larger buffer still caps at MAX_STRUDEL_ADJUST_LENGTH_SECONDS.
+  // Larger buffer still caps at MAX_STRUDEL_ADJUST_LENGTH_SECONDS and clamps extreme/zero speed.
   const longBuf = new FakeAudioBuffer(2, 44100 * 60, 44100);
   ctx.adjustLength(9999, longBuf, -0.5, -2);
   assert.equal(calls[1].duration, MAX_STRUDEL_ADJUST_LENGTH_SECONDS);
   assert.equal(calls[1].speed, -0.5);
   assert.equal(calls[1].offset, 0);
 
+  ctx.adjustLength(1, longBuf, 0, 0.5);
+  assert.equal(calls[2].speed, 1, "zero speed must normalize to default 1");
+  ctx.adjustLength(1, longBuf, 1e308, 0.5);
+  assert.equal(calls[3].speed, 16, "extreme positive speed must clamp to 16");
+  ctx.adjustLength(1, longBuf, -1e308, 0.5);
+  assert.equal(calls[4].speed, -16, "extreme negative speed must clamp to -16");
+
   // Descriptor is non-writable and non-configurable.
   const desc = Object.getOwnPropertyDescriptor(FakeBaseAudioContext.prototype, "adjustLength");
   assert.ok(desc && desc.configurable === false && desc.writable === false);
+});
+
+test("lockSandboxBuiltins terminates when a mock prototype Proxy reports a cyclic prototype", () => {
+  const backing = {};
+  const cyclicProto: object = new Proxy(backing, {
+    getPrototypeOf() {
+      return cyclicProto;
+    },
+  });
+  const FakeCtor = Object.assign(() => {}, { prototype: cyclicProto });
+  const mockTarget: Record<string, unknown> = { WeakRef: FakeCtor };
+  lockSandboxBuiltins({ target: mockTarget, includeIterators: false });
+  assert.equal(Object.isExtensible(FakeCtor), false);
 });
 
 test("lockSandboxBuiltins seals Object/Array/Map/Set/WeakRef/Promise/Function/iterators while preserving override-safety", () => {

@@ -3782,15 +3782,22 @@ test("Desktop Strudel frame locks strudelScope/worklet/AudioContext-leak globals
         tryMut(() => { (Promise as unknown as Record<string, unknown>).race = () => new Promise(() => {}); });
       const ac = new OfflineAudioContext(1, 128, 44100) as OfflineAudioContext & {
         adjustLength: (d: number, b: unknown, s?: number, o?: number) => AudioBuffer;
+        createReverb: (...args: unknown[]) => ConvolverNode;
       };
       const t0 = performance.now();
       const buf = ac.adjustLength(1e9, ac.createBuffer(1, 1, 44100));
       const adjustMs = Math.round(performance.now() - t0);
       let fakeIrRejected = false;
       try {
-        ac.adjustLength(10, { sampleRate: 1e9, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) });
-      } catch {
-        fakeIrRejected = true;
+        ac.adjustLength(1, { sampleRate: 44100, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) });
+      } catch (e) {
+        fakeIrRejected = e instanceof TypeError;
+      }
+      let fakeReverbIrRejected = false;
+      try {
+        ac.createReverb(2, 0.1, 15000, 1000, { sampleRate: 44100, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) });
+      } catch (e) {
+        fakeReverbIrRejected = e instanceof TypeError;
       }
       return {
         weakRefLocked: Boolean(wrDesc && wrDesc.configurable === false && wrDesc.writable === false),
@@ -3798,6 +3805,7 @@ test("Desktop Strudel frame locks strudelScope/worklet/AudioContext-leak globals
         adjustLen: buf.length,
         adjustMs,
         fakeIrRejected,
+        fakeReverbIrRejected,
       };
     });
     assert.equal(desktopLockdown.weakRefLocked, true, "desktop Strudel globalThis.WeakRef must be non-configurable and non-writable");
@@ -3805,6 +3813,7 @@ test("Desktop Strudel frame locks strudelScope/worklet/AudioContext-leak globals
     assert.equal(desktopLockdown.adjustLen, 1);
     assert.ok(desktopLockdown.adjustMs < 500, `desktop Strudel adjustLength must return quickly (took ${desktopLockdown.adjustMs}ms)`);
     assert.equal(desktopLockdown.fakeIrRejected, true, "desktop Strudel adjustLength must reject forged non-AudioBuffer IR objects");
+    assert.equal(desktopLockdown.fakeReverbIrRejected, true, "desktop Strudel createReverb must reject forged non-AudioBuffer IR objects");
 
     // 2. Clobbering Promise.race, Promise.prototype.then, and setTimeout in eval #1 must NOT wedge eval #2.
     const evalResults = await page.evaluate(async () => {

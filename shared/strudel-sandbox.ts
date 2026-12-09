@@ -814,10 +814,8 @@ function sanitizeModulatorBlock(
       if (!parsed) continue;
       cleanParams.control = parsed.control;
       baseControl = parsed.base;
-    } else if (modKind === "lfo") {
-      shadowUndefined(cleanParams, "control");
     } else {
-      continue;
+      shadowUndefined(cleanParams, "control");
     }
     if (_ObjectHasOwn(cleanParams, "subControl") && cleanParams.subControl !== undefined) {
       if (!baseControl || !isAllowedModulatorSubControl(baseControl, cleanParams.subControl)) {

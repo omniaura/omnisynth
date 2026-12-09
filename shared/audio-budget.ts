@@ -2134,20 +2134,48 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     const adjDesc = _ObjectGetOwnPropertyDescriptor(proto, "adjustLength");
     if (adjDesc && typeof adjDesc.value === "function" && adjDesc.configurable !== false) {
       const origAdjustLength = adjDesc.value as (...args: unknown[]) => AudioBuffer;
+      const audioBufProto = typeof AudioBuffer !== "undefined" ? AudioBuffer.prototype : undefined;
+      const abSrGet = audioBufProto ? _ObjectGetOwnPropertyDescriptor(audioBufProto, "sampleRate")?.get : undefined;
+      const abLenGet = audioBufProto ? _ObjectGetOwnPropertyDescriptor(audioBufProto, "length")?.get : undefined;
+      const abChGet = audioBufProto ? _ObjectGetOwnPropertyDescriptor(audioBufProto, "numberOfChannels")?.get : undefined;
       _ObjectDefineProperty(proto, "adjustLength", {
         configurable: false,
         writable: false,
         enumerable: adjDesc.enumerable ?? true,
         value(this: BaseAudioContext, duration: unknown, buffer: unknown, speed?: unknown, offsetAmount?: unknown) {
-          const d = _Number(duration);
-          const clampedDuration = _isFinite(d) ? _MathMax(0, _MathMin(maxDelaySeconds, d)) : 0;
-          const fwd =
-            arguments.length >= 4
-              ? [clampedDuration, buffer, speed, offsetAmount]
-              : arguments.length === 3
-                ? [clampedDuration, buffer, speed]
-                : [clampedDuration, buffer];
-          return _ReflectApply(origAdjustLength, this, fwd);
+          if (!buffer || typeof buffer !== "object") {
+            throw new _TypeError("BaseAudioContext.adjustLength requires an AudioBuffer.");
+          }
+          const sr = abSrGet
+            ? _Number(_ReflectApply(abSrGet, buffer, []))
+            : _Number((buffer as { sampleRate?: unknown }).sampleRate);
+          const len = abLenGet
+            ? _Number(_ReflectApply(abLenGet, buffer, []))
+            : _Number((buffer as { length?: unknown }).length);
+          const ch = abChGet
+            ? _Number(_ReflectApply(abChGet, buffer, []))
+            : _Number((buffer as { numberOfChannels?: unknown }).numberOfChannels);
+          if (
+            !_isFinite(sr) ||
+            sr < 3000 ||
+            sr > 768_000 ||
+            !_isFinite(len) ||
+            len < 1 ||
+            len > budget.maxSamples ||
+            !_isFinite(ch) ||
+            ch < 1 ||
+            ch > 32
+          ) {
+            throw new _RangeError("BaseAudioContext.adjustLength buffer dimensions exceed safety limits.");
+          }
+          const maxDur = _MathMin(maxDelaySeconds, len / sr);
+          const d = duration === undefined ? _MathMin(2, maxDur) : _Number(duration);
+          const clampedDuration = _isFinite(d) ? _MathMax(0, _MathMin(maxDur, d)) : _MathMin(2, maxDur);
+          const rawSpeed = speed === undefined ? 1 : _Number(speed);
+          const safeSpeed = _isFinite(rawSpeed) && rawSpeed !== 0 ? _MathMax(-16, _MathMin(16, rawSpeed)) : 1;
+          const rawOffset = offsetAmount === undefined ? 0 : _Number(offsetAmount);
+          const safeOffset = _isFinite(rawOffset) ? _MathMax(0, _MathMin(1, rawOffset)) : 0;
+          return _ReflectApply(origAdjustLength, this, [clampedDuration, buffer, safeSpeed, safeOffset]);
         },
       });
     }

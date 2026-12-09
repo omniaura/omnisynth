@@ -5,7 +5,6 @@ import { installGraphicsAllocationGuards } from "../shared/graphics-budget.ts";
 import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   type SuperdoughSoundMapLike,
-  guardSuperdoughAdjustLength,
   hardenSuperdoughSoundMap,
   lockSandboxBuiltins,
   lockdownStrudelScope,
@@ -171,10 +170,8 @@ let inBoundedQuery = false;
     },
   });
 })();
-// Clamp BaseAudioContext.prototype.adjustLength (and brand-check AudioBuffer IRs) before sealing prototypes.
-guardSuperdoughAdjustLength({ maxSeconds: MAX_REVERB_SECONDS });
 // Seal Web Audio constructors, prototypes, and EventTarget listener hooks after all host
-// wrappers (`installAudioAllocationGuards`, `createReverb`, `adjustLength`) are installed.
+// wrappers (`installAudioAllocationGuards`, `createReverb`) are installed.
 lockWebAudioPrototypes();
 // Lock JS built-in constructors, prototypes (including Object.prototype, Array/Map/Set/WeakRef/
 // Promise/Function), and iterator prototypes so untrusted Strudel code cannot steal the host

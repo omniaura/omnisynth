@@ -1726,7 +1726,16 @@ export function wrapStrudelSamples(
         : [fwdArg0];
     const pending = serializeSoundMapLoad(opts.getSoundMap, () => {
       const liveKeys = snapshotSoundMapKeys(opts.getSoundMap);
-      if (liveKeys.length >= MAX_STRUDEL_SOUNDMAP_ENTRIES) {
+      const liveKeySet = new _Set<string>(liveKeys);
+      let projectedCount = liveKeys.length;
+      if (fwdArg0 && typeof fwdArg0 === "object") {
+        const requestedKeys = _ObjectKeys(fwdArg0 as Record<string, unknown>);
+        for (let i = 0; i < requestedKeys.length; i++) {
+          const key = requestedKeys[i];
+          if (key !== "_base" && !_ReflectApply(_SetHas, liveKeySet, [key])) projectedCount++;
+        }
+      }
+      if (liveKeys.length >= MAX_STRUDEL_SOUNDMAP_ENTRIES || projectedCount > MAX_STRUDEL_SOUNDMAP_ENTRIES) {
         throw new _RangeError(`soundMap exceeds maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`);
       }
       const prevKeys = new _Set<string>(liveKeys);

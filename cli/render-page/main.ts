@@ -24,7 +24,7 @@ import * as soundfonts from "@strudel/soundfonts";
 import * as Tone from "tone";
 import { AudioEngine, type SongFile } from "../../src/engine/engine";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS } from "../../src/engine/presets";
-import { installAudioAllocationGuards } from "../../shared/audio-budget.ts";
+import { installAudioAllocationGuards, lockWebAudioPrototypes } from "../../shared/audio-budget.ts";
 import { installUntrustedFrameSandbox } from "../../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts";
 import {
@@ -109,6 +109,7 @@ const _MapIterNext = (Object.getPrototypeOf(new _Map().keys()) as { next: () => 
 const _MapSizeGet = _ObjectGetOwnPropertyDescriptor(Map.prototype, "size")?.get;
 const _Set = Set;
 const _SetAdd = Set.prototype.add;
+const _SetHas = Set.prototype.has;
 const _SetDelete = Set.prototype.delete;
 const _SetClear = Set.prototype.clear;
 const _SetValues = Set.prototype.values;
@@ -318,6 +319,7 @@ function init(): Promise<void> {
       },
       samples: wrapStrudelSamples(webaudio.samples as (...args: unknown[]) => unknown, {
         getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+        hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
         beforeCall: () => {
           if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) {
             throw new _Error(`too many samples() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
@@ -327,6 +329,7 @@ function init(): Promise<void> {
       }),
       aliasBank: wrapStrudelAliasBank(webaudio.aliasBank as (...args: unknown[]) => unknown, {
         getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+        hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
         beforeCall: () => {
           if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) {
             throw new _Error(`too many aliasBank() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
@@ -381,7 +384,9 @@ function init(): Promise<void> {
     webaudio.registerSynthSounds();
     webaudio.registerZZFXSounds?.();
     soundfonts.registerSoundfonts();
-    hardenSuperdoughSoundMap(webaudio.soundMap as { get(): Record<string, unknown>; set(next: Record<string, unknown>): void });
+    hardenSuperdoughSoundMap(webaudio.soundMap as SuperdoughSoundMapLike, {
+      getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+    });
     // Re-assert Pattern.prototype lockdown after soundfont registration in case any method was redefined.
     lockdownStrudelPatternPrototype(proto);
   })().catch((error) => {
@@ -770,15 +775,28 @@ async function tryLoadBanks(banks: string[]): Promise<string | null> {
   }
 }
 
-const loadedBanks = new Set<string>();
+const loadBankSamples = wrapStrudelSamples(webaudio.samples as (...args: unknown[]) => unknown, {
+  getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+  hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+});
+const loadBankAlias = wrapStrudelAliasBank(webaudio.aliasBank as (...args: unknown[]) => unknown, {
+  getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+  hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+});
+const loadedBanks = new _Set<string>();
 async function loadBanks(banks: string[]): Promise<void> {
   await init();
-  for (const spec of banks) {
-    if (loadedBanks.has(spec)) continue;
-    const [kind, url] = spec.startsWith("alias:") ? ["alias", spec.slice(6)] : ["samples", spec];
-    if (kind === "alias") await webaudio.aliasBank(url);
-    else await webaudio.samples(url);
-    loadedBanks.add(spec);
+  if (banks.length > MAX_PAGE_PENDING_LOADS) {
+    throw new _Error(`too many sample banks (limit ${MAX_PAGE_PENDING_LOADS})`);
+  }
+  for (let i = 0; i < banks.length; i++) {
+    const spec = banks[i];
+    if (_ReflectApply(_SetHas, loadedBanks, [spec])) continue;
+    const isAlias = spec.startsWith("alias:");
+    const url = isAlias ? spec.slice(6) : spec;
+    if (isAlias) await loadBankAlias(url);
+    else await loadBankSamples(url);
+    _ReflectApply(_SetAdd, loadedBanks, [spec]);
   }
 }
 
@@ -899,6 +917,9 @@ const clampReverbFade = (f: unknown): unknown => {
     },
   });
 })();
+// Seal Web Audio constructors, prototypes, and EventTarget listener hooks after all host
+// wrappers (`installAudioAllocationGuards`, `onended`/`addEventListener`, `createReverb`) are installed.
+lockWebAudioPrototypes();
 
 async function impulseResponsesReady(timeoutMs = 30000): Promise<void> {
   const getSize = () => (_SetSizeGet ? (_ReflectApply(_SetSizeGet, awaitingIR, []) as number) : awaitingIR.size);
@@ -953,7 +974,8 @@ const fontFallbacks = new Map<string, number>();
  * played from the instrument's next font variant (`n`), which is logged once.
  */
 async function playVoice(value: Record<string, unknown>, onset: number, duration: number, tempo: number, cycle: number): Promise<void> {
-  const safeValue = sanitizeStrudelHapValue(value);
+  const hapOpts = { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike };
+  const safeValue = sanitizeStrudelHapValue(value, undefined, hapOpts);
   try {
     await webaudio.superdough(safeValue, onset, duration, tempo, cycle);
   } catch (error) {
@@ -965,7 +987,7 @@ async function playVoice(value: Record<string, unknown>, onset: number, duration
     for (let k = 1; k < _MathMin(fonts.length, 6); k++) {
       const n = positiveIndex(first + k, fonts.length);
       try {
-        await webaudio.superdough(sanitizeStrudelHapValue({ ...safeValue, n }), onset, duration, tempo, cycle);
+        await webaudio.superdough(sanitizeStrudelHapValue({ ...safeValue, n }, undefined, hapOpts), onset, duration, tempo, cycle);
         const key = `${name}:${String(safeValue.note ?? safeValue.freq)}`;
         if (!fontFallbacks.has(key)) {
           fontFallbacks.set(key, n);

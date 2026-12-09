@@ -9,11 +9,13 @@ import {
   MAX_STRUDEL_ALIASES_PER_BANK,
   MAX_STRUDEL_BUS,
   MAX_STRUDEL_CHANNELS,
+  MAX_STRUDEL_CUT,
   MAX_STRUDEL_DUCK_TARGETS,
   MAX_STRUDEL_FFT,
   MAX_STRUDEL_FX_CHAIN,
   MAX_STRUDEL_MODULATORS_PER_FX,
   MAX_STRUDEL_ORBIT,
+  MAX_STRUDEL_RELEASE_SECONDS,
   MAX_STRUDEL_SAMPLE_KEYS,
   MAX_STRUDEL_SAMPLE_VARIANTS,
   MAX_STRUDEL_SOUNDMAP_ENTRIES,
@@ -27,6 +29,7 @@ import {
   wrapStrudelAliasBank,
   wrapStrudelSamples,
 } from "../../shared/strudel-sandbox.ts";
+import { lockWebAudioPrototypes } from "../../shared/audio-budget.ts";
 
 test("BLOCKED_STRUDEL_GLOBALS covers strudelScope, worklet spellings, rawdsp, AudioContext leaks, soundfont redirects, and registries", () => {
   const blocked = new Set(BLOCKED_STRUDEL_GLOBALS);
@@ -85,6 +88,7 @@ test("BLOCKED_STRUDEL_GLOBALS covers strudelScope, worklet spellings, rawdsp, Au
     "source",
     "src",
     "speak",
+    "filterNode",
   ]) {
     assert.equal(blocked.has(name), true, `BLOCKED_STRUDEL_GLOBALS must include ${name}`);
   }
@@ -179,13 +183,13 @@ test("lockdownStrudelScope strips strudelScope mirror, locks blocked/extra globa
     const desc = Object.getOwnPropertyDescriptor(target, name);
     assert.ok(desc, `missing locked descriptor for ${name}`);
     assert.equal(desc.configurable, false, `${name} must be non-configurable on target`);
-    if (name === "compileKabel") {
+    if (name === "compileKabel" || name === "filterNode") {
       assert.equal(typeof desc.get, "function", `${name} must use silent getter`);
       assert.equal(typeof desc.set, "function", `${name} must use silent no-op setter`);
-      target.compileKabel = () => "evil";
-      assert.equal(target.compileKabel, undefined, `${name} must remain undefined after assignment`);
-      mirror.compileKabel = () => "evil";
-      assert.equal(mirror.compileKabel, undefined, `${name} must remain undefined on strudelScope mirror`);
+      target[name] = () => "evil";
+      assert.equal(target[name], undefined, `${name} must remain undefined after assignment`);
+      mirror[name] = () => "evil";
+      assert.equal(mirror[name], undefined, `${name} must remain undefined on strudelScope mirror`);
     } else {
       assert.equal(desc.value, undefined, `${name} must be undefined on target`);
       assert.equal(desc.writable, false, `${name} must be non-writable on target`);
@@ -541,4 +545,238 @@ test("hardenSuperdoughSoundMap wraps wavetable triggers and wrapStrudelSamples/w
   );
   await assert.rejects(() => oversizedUrlAlias("https://example.test/alias.json"), /exceeds maximum/i);
   assert.equal(Object.keys(urlStore).length, 1, "oversized URL aliasBank() must trim excess entries");
+});
+
+test("hardenSuperdoughSoundMap enforces null-prototype storage across set/setKey and blocks prototype-inherited sound/ir lookups", () => {
+  let capturedBus: Record<string, unknown> | undefined;
+  let capturedWt: Record<string, unknown> | undefined;
+  let store: Record<string, unknown> = {
+    sine: { onTrigger: () => {}, data: { type: "synth" } },
+    bus: {
+      onTrigger: (_t: unknown, v: Record<string, unknown>) => {
+        capturedBus = v;
+      },
+      data: { type: "input" },
+    },
+  };
+  const sm = {
+    get: () => store,
+    set(next: Record<string, unknown>) {
+      store = next;
+    },
+    setKey(k: string, v: unknown) {
+      store = { ...store, [k]: v };
+    },
+  };
+
+  hardenSuperdoughSoundMap(sm);
+  assert.equal(Object.getPrototypeOf(store), null, "hardened soundMap must have null prototype");
+
+  // Subsequent set() and setKey() mutations (such as samples() / registerSound()) must preserve null prototype,
+  // strip bytebeat, and wrap newly registered wt_* wavetables.
+  sm.set({ ...store, bytebeat: { onTrigger: () => "evil", data: { type: "synth" } } });
+  assert.equal(Object.getPrototypeOf(store), null, "set() must preserve null prototype");
+  assert.equal(Object.hasOwn(store, "bytebeat"), false, "set() must strip bytebeat");
+
+  sm.setKey("wt_custom", {
+    onTrigger: (_t: unknown, v: Record<string, unknown>) => {
+      capturedWt = v;
+    },
+    data: { type: "wavetable" },
+  });
+  sm.setKey("bytebeat", { onTrigger: () => "evil", data: { type: "synth" } });
+  assert.equal(Object.getPrototypeOf(store), null, "setKey() must preserve null prototype");
+  assert.equal(Object.hasOwn(store, "bytebeat"), false, "setKey() must reject bytebeat");
+
+  (Object.prototype as Record<string, unknown>).pwnsound = { onTrigger: () => "leaked" };
+  try {
+    assert.equal(store.pwnsound, undefined, "null-prototype soundMap must not inherit Object.prototype.pwnsound");
+    // Defense-in-depth inside sanitizeStrudelHapValue even against a plain-object soundMap.
+    const plainSm = { get: () => ({ sine: {} }), set() {} };
+    const clean = sanitizeStrudelHapValue(
+      { s: "pwnSound", ir: "pwnsound", FX: [{ ir: "pwnsound", cutoff: 400 }] },
+      undefined,
+      { getSoundMap: () => plainSm },
+    );
+    assert.equal(clean.s, undefined);
+    assert.equal(clean.ir, undefined);
+    assert.equal((clean.FX as Record<string, unknown>[])[0].ir, undefined);
+  } finally {
+    delete (Object.prototype as Record<string, unknown>).pwnsound;
+  }
+
+  // Trigger wrapping for `bus` and newly added `wt_custom`.
+  (store.bus as { onTrigger: (t: number, v: Record<string, unknown>) => void }).onTrigger(0, { n: 99999 });
+  assert.equal(capturedBus?.n, 0);
+  (store.wt_custom as { onTrigger: (t: number, v: Record<string, unknown>) => void }).onTrigger(0, { unison: 99999 });
+  assert.equal(capturedWt?.unison, MAX_STRUDEL_UNISON);
+});
+
+test("sanitizeStrudelHapValue bounds s('bus').n(), bmod.bus/fxi/control, cut, release, and FXrelease (own and prototype)", () => {
+  const busOut = sanitizeStrudelHapValue({ s: "bus", n: 99999 });
+  assert.equal(busOut.n, 0, "out-of-range s('bus').n() must clamp to 0");
+  assert.equal(sanitizeStrudelHapValue({ s: "bus", n: MAX_STRUDEL_BUS }).n, MAX_STRUDEL_BUS);
+
+  const modOut = sanitizeStrudelHapValue({
+    s: "sine",
+    cut: 99999,
+    release: 1e9,
+    FXrelease: 1e9,
+    bmod: {
+      __ids: ["b1", "b2"],
+      b1: { control: "cutoff", bus: 99999, fxi: "__proto__" },
+      b2: { control: "__proto__", bus: 1 },
+    },
+    FX: [
+      {
+        release: 1e9,
+        FXrelease: 1e9,
+        bmod: {
+          __ids: ["b3"],
+          b3: { control: "gain", bus: 5, fxi: 99 },
+        },
+      },
+    ],
+  });
+  assert.equal(modOut.cut, undefined, "out-of-range cut must be stripped");
+  assert.equal(modOut.release, MAX_STRUDEL_RELEASE_SECONDS);
+  assert.equal(modOut.FXrelease, MAX_STRUDEL_RELEASE_SECONDS);
+  const bmod = modOut.bmod as { __ids: string[]; b1: Record<string, unknown>; b2?: unknown };
+  assert.deepEqual(bmod.__ids, ["b1"], "unsafe control identifier must drop modulator entry");
+  assert.equal(bmod.b1.bus, 0, "out-of-range bmod.bus must clamp to 0");
+  assert.equal(bmod.b1.fxi, undefined, "unsafe fxi must be stripped");
+  const fx0 = (modOut.FX as Record<string, unknown>[])[0];
+  assert.equal(fx0.release, MAX_STRUDEL_RELEASE_SECONDS);
+  assert.equal(fx0.FXrelease, MAX_STRUDEL_RELEASE_SECONDS);
+  assert.equal(((fx0.bmod as { b3: Record<string, unknown> }).b3).bus, 5);
+  assert.equal(((fx0.bmod as { b3: Record<string, unknown> }).b3).fxi, undefined);
+
+  assert.equal(sanitizeStrudelHapValue({ s: "bd", cut: MAX_STRUDEL_CUT }).cut, MAX_STRUDEL_CUT);
+
+  // Prototype pollution of cut / release / FXrelease / s must be shadowed.
+  (Object.prototype as Record<string, unknown>).cut = 99999;
+  (Object.prototype as Record<string, unknown>).release = 1e9;
+  (Object.prototype as Record<string, unknown>).FXrelease = 1e9;
+  try {
+    const clean = sanitizeStrudelHapValue({ s: "sine", FX: [{ cutoff: 500 }] });
+    assert.equal(clean.cut, undefined);
+    assert.equal(clean.release, undefined);
+    assert.equal(clean.FXrelease, undefined);
+    assert.equal((clean.FX as Record<string, unknown>[])[0].release, undefined);
+    assert.equal((clean.FX as Record<string, unknown>[])[0].FXrelease, undefined);
+  } finally {
+    delete (Object.prototype as Record<string, unknown>).cut;
+    delete (Object.prototype as Record<string, unknown>).release;
+    delete (Object.prototype as Record<string, unknown>).FXrelease;
+  }
+});
+
+test("lockWebAudioPrototypes seals constructors/prototypes and brand-checks AudioNode.prototype.connect", () => {
+  const realNodes = new WeakSet<object>();
+  class FakeEventTarget {
+    addEventListener() {}
+    removeEventListener() {}
+    dispatchEvent() {
+      return true;
+    }
+  }
+  class FakeAudioNode extends FakeEventTarget {
+    constructor() {
+      super();
+      realNodes.add(this);
+    }
+    get context() {
+      if (!realNodes.has(this)) throw new TypeError("Illegal invocation");
+      return "host-ac";
+    }
+    connect(target: unknown) {
+      return target;
+    }
+    disconnect() {}
+  }
+  class FakeScheduledSourceNode extends FakeAudioNode {
+    start() {}
+    stop() {}
+  }
+  class FakeDelayNode extends FakeAudioNode {}
+  class FakeGainNode extends FakeAudioNode {}
+  class FakeBaseAudioContext extends FakeEventTarget {
+    createGain() {
+      return new FakeGainNode();
+    }
+    createFeedbackDelay() {
+      return new FakeDelayNode();
+    }
+  }
+  class FakeOfflineAudioContext extends FakeBaseAudioContext {}
+  class FakeMessagePort extends FakeEventTarget {
+    postMessage() {}
+  }
+
+  const fakeGlobal: Record<string, unknown> = {
+    EventTarget: FakeEventTarget,
+    AudioNode: FakeAudioNode,
+    AudioScheduledSourceNode: FakeScheduledSourceNode,
+    DelayNode: FakeDelayNode,
+    GainNode: FakeGainNode,
+    BaseAudioContext: FakeBaseAudioContext,
+    OfflineAudioContext: FakeOfflineAudioContext,
+    MessagePort: FakeMessagePort,
+  };
+
+  lockWebAudioPrototypes({ target: fakeGlobal });
+  // Idempotent second call must not throw.
+  lockWebAudioPrototypes({ target: fakeGlobal });
+
+  // Global constructors & EventTarget methods are locked.
+  assert.throws(() => {
+    fakeGlobal.GainNode = class {};
+  }, TypeError);
+  assert.throws(() => {
+    (FakeEventTarget.prototype as unknown as Record<string, unknown>).addEventListener = () => {};
+  }, TypeError);
+  assert.throws(() => {
+    (FakeBaseAudioContext.prototype as unknown as Record<string, unknown>).createGain = () => "hijacked";
+  }, TypeError);
+  assert.throws(() => {
+    (FakeBaseAudioContext.prototype as unknown as Record<string, unknown>).createFeedbackDelay = () => "hijacked";
+  }, TypeError);
+  assert.throws(() => {
+    (FakeMessagePort.prototype as unknown as Record<string, unknown>).postMessage = () => {};
+  }, TypeError);
+
+  // Subclass prototypes are non-extensible (blocking shadowing & Object.setPrototypeOf).
+  assert.equal(Object.isExtensible(FakeGainNode.prototype), false);
+  assert.equal(Object.isExtensible(FakeOfflineAudioContext.prototype), false);
+  assert.throws(() => {
+    (FakeOfflineAudioContext.prototype as unknown as Record<string, unknown>).createGain = () => "shadow";
+  }, TypeError);
+  assert.throws(() => {
+    (FakeGainNode.prototype as unknown as Record<string, unknown>).connect = () => "shadow";
+  }, TypeError);
+  assert.throws(() => {
+    Object.setPrototypeOf(FakeGainNode.prototype, {});
+  }, TypeError);
+
+  // AudioNode.prototype.{connect,disconnect} & AudioScheduledSourceNode.prototype.{start,stop}
+  // reject prototype writes but allow genuine AudioNode instances (FeedbackDelayNode, Tone/SAC).
+  assert.throws(() => {
+    (FakeAudioNode.prototype as unknown as Record<string, unknown>).connect = () => "hijacked";
+  }, TypeError);
+  assert.throws(() => {
+    (FakeScheduledSourceNode.prototype as unknown as Record<string, unknown>).stop = () => "hijacked";
+  }, TypeError);
+  assert.throws(() => {
+    const forged = Object.create(FakeAudioNode.prototype) as Record<string, unknown>;
+    forged.connect = () => "forged";
+  }, TypeError);
+  const realDelay = new FakeDelayNode();
+  const customConnect = () => "delay-out";
+  realDelay.connect = customConnect as unknown as FakeDelayNode["connect"];
+  assert.equal(realDelay.connect("dest"), "delay-out");
+  const realSrc = new FakeScheduledSourceNode();
+  realSrc.stop = () => {};
+  // Prototype connect remains intact for all other nodes.
+  const realGain = new FakeGainNode();
+  assert.equal(realGain.connect("dest"), "dest");
 });

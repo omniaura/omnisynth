@@ -1,5 +1,5 @@
 import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById } from "@strudel/web";
-import { createLiveCycleOnsetTracker, installAudioAllocationGuards } from "../shared/audio-budget.ts";
+import { createLiveCycleOnsetTracker, installAudioAllocationGuards, lockWebAudioPrototypes } from "../shared/audio-budget.ts";
 import { installUntrustedFrameSandbox } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../shared/graphics-budget.ts";
 import {
@@ -169,6 +169,9 @@ let inBoundedQuery = false;
     },
   });
 })();
+// Seal Web Audio constructors, prototypes, and EventTarget listener hooks after all host
+// wrappers (`installAudioAllocationGuards`, `createReverb`) are installed.
+lockWebAudioPrototypes();
 
 const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420"]);
 function initialReplyOrigin(): string {
@@ -289,7 +292,10 @@ function guardLivePattern(pattern: Pattern): Pattern {
                 }
               }
               try {
-                const sanitized = sanitizeStrudelHapValue(val, undefined, { allowMeterAnalyze: true });
+                const sanitized = sanitizeStrudelHapValue(val, undefined, {
+                  allowMeterAnalyze: true,
+                  getSoundMap: () => capturedSoundMap,
+                });
                 hap.value = sanitized;
               } catch {
                 return trip("Pattern event value cannot be sanitized.");
@@ -359,7 +365,10 @@ const initialization = initStrudel({
     return guarded;
   },
   beforeStart: () => {
-    hardenSuperdoughSoundMap(capturedSoundMap, { allowMeterAnalyze: true });
+    hardenSuperdoughSoundMap(capturedSoundMap, {
+      allowMeterAnalyze: true,
+      getSoundMap: () => capturedSoundMap,
+    });
     return getAudioContext().resume();
   },
   onToggle: (value: boolean) => { playing = value; },
@@ -399,7 +408,7 @@ const initialization = initStrudel({
   if (typeof origSamples === "function") {
     const wrappedSamples = wrapStrudelSamples(origSamples as (...args: unknown[]) => unknown, {
       getSoundMap: () => capturedSoundMap,
-      hapOptions: { allowMeterAnalyze: true },
+      hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
       beforeCall: () => {
         if (loaderCallsInEval >= MAX_STRUDEL_LOADER_CALLS_PER_EVAL) {
           throw new _Error(`too many samples() calls (limit ${MAX_STRUDEL_LOADER_CALLS_PER_EVAL})`);
@@ -419,7 +428,7 @@ const initialization = initStrudel({
   if (typeof origAliasBank === "function") {
     const wrappedAliasBank = wrapStrudelAliasBank(origAliasBank as (...args: unknown[]) => unknown, {
       getSoundMap: () => capturedSoundMap,
-      hapOptions: { allowMeterAnalyze: true },
+      hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
       beforeCall: () => {
         if (loaderCallsInEval >= MAX_STRUDEL_LOADER_CALLS_PER_EVAL) {
           throw new _Error(`too many aliasBank() calls (limit ${MAX_STRUDEL_LOADER_CALLS_PER_EVAL})`);
@@ -441,7 +450,7 @@ const initialization = initStrudel({
     patternProto: StrudelPatternCtor?.prototype as Record<string, unknown> | undefined,
     sanitizedScopeOverrides: scopeOverrides,
   });
-  hardenSuperdoughSoundMap(capturedSoundMap, { allowMeterAnalyze: true });
+  hardenSuperdoughSoundMap(capturedSoundMap, { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap });
   // Guard scheduler.cps against runaway tempo from both setcps() and per-hap .cps() values.
   if (repl?.scheduler) {
     let safeCps = _isFinite(repl.scheduler.cps) && repl.scheduler.cps > 0 && repl.scheduler.cps <= MAX_STRUDEL_CPS ? repl.scheduler.cps : 0.5;

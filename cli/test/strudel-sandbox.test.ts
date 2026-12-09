@@ -1320,6 +1320,7 @@ test("lockSandboxBuiltins seals String/Number/RegExp/Math/JSON/Error/TypedArray/
       errPrepareStackTrace: blocked(() => { Error.prepareStackTrace = () => "pwn"; }),
       errProtoName: blocked(() => { Error.prototype.name = "Pwn"; }),
       errProtoMsg: blocked(() => { Error.prototype.message = "pwn"; }),
+      errProtoStackDef: blocked(() => { Object.defineProperty(Error.prototype, "stack", { get() { return "pwn"; } }); }),
       typeErrProtoName: blocked(() => { TypeError.prototype.name = "Pwn"; }),
     };
 
@@ -1422,6 +1423,29 @@ test("hardenSuperdoughSoundMap caps wavetable data.tables, nested note-map array
       }),
     RangeError,
   );
+
+  // Nested objects inside note maps are rejected for both samples and tables; valid string/array note maps succeed.
+  assert.throws(
+    () =>
+      sm.setKey("nested_note_map", {
+        onTrigger: () => {},
+        data: { type: "sample", samples: { c3: { nested: ["a.wav"] } } },
+      }),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      sm.setKey("wt_nested_note_map", {
+        onTrigger: () => {},
+        data: { type: "wavetable", tables: { c3: { nested: ["w.wav"] } } },
+      }),
+    TypeError,
+  );
+  sm.setKey("valid_note_map", {
+    onTrigger: () => {},
+    data: { type: "sample", samples: { c3: "https://example.test/c3.wav", d3: ["https://example.test/d3.wav"] } },
+  });
+  assert.equal(Object.hasOwn(store, "valid_note_map"), true);
 
   // Non-string s/sound/bank objects with custom toString() are stripped so Superdough never invokes them.
   let invoked = 0;

@@ -717,8 +717,11 @@ test("sanitizedChildEnv strips un-underscored DB/cookie/injection vars and crede
     PWD: "/tmp/work",
     HOME: "/tmp/home",
     HTTP_PROXY: "http://proxy.internal:8080",
+    PUBLIC_PKG_URL: "https://registry.example.com/@scope/pkg",
     HTTPS_PROXY: "http://user:s3cret@proxy.internal:8080",
     CUSTOM_ENDPOINT: "https://svc:tok@api.internal/v1",
+    GIT_REMOTE: "https://ghp_abc123@github.com/omniaura/omnisynth.git",
+    MY_SERVICE_URL: "https://user:@api.internal/v1",
     PGPASSWORD: "pg-secret-value",
     PGPASSFILE: "/tmp/.pgpass",
     MYSQL_PWD: "mysql-secret",
@@ -742,9 +745,12 @@ test("sanitizedChildEnv strips un-underscored DB/cookie/injection vars and crede
   assert.equal(clean.PWD, "/tmp/work");
   assert.equal(clean.HOME, "/tmp/home");
   assert.equal(clean.HTTP_PROXY, "http://proxy.internal:8080");
+  assert.equal(clean.PUBLIC_PKG_URL, "https://registry.example.com/@scope/pkg");
   for (const k of [
     "HTTPS_PROXY",
     "CUSTOM_ENDPOINT",
+    "GIT_REMOTE",
+    "MY_SERVICE_URL",
     "PGPASSWORD",
     "PGPASSFILE",
     "MYSQL_PWD",

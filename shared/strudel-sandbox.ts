@@ -1320,7 +1320,7 @@ function validateSoundMapVariantCollection(
     }
     return true;
   }
-  return true;
+  return failType(`samples() ${field} entry "${key}" must be a URL string, array, or note map.`);
 }
 
 function sanitizeSoundMapEntry(
@@ -2186,7 +2186,7 @@ const ERROR_PROTO_OVERRIDE_SAFE_KEYS = new _Set<PropertyKey>([
   "constructor",
   "name",
   "message",
-  // stack uses strict accessor locking because override-safe locking skips accessors.
+  // stack is an accessor on V8; lock it directly via lockBuiltinDescriptor.
   "toString",
   "valueOf",
   "toLocaleString",
@@ -2221,7 +2221,11 @@ function lockBuiltinDescriptor(target: object, key: PropertyKey): void {
 
 function lockOverrideSafeDescriptor(proto: object, key: PropertyKey, lockedProtos: Set<object>): void {
   const desc = _ObjectGetOwnPropertyDescriptor(proto, key);
-  if (!desc || desc.configurable === false || !("value" in desc)) return;
+  if (!desc || desc.configurable === false) return;
+  if (!("value" in desc)) {
+    lockBuiltinDescriptor(proto, key);
+    return;
+  }
   const orig = desc.value;
   _ObjectDefineProperty(proto, key, {
     configurable: false,

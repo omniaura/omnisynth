@@ -781,20 +781,29 @@ export function extractBundledCliArgs(
   const hasEnvCount = Object.hasOwn(env, "OMNISYNTH_CLI_ARGC") && typeof env.OMNISYNTH_CLI_ARGC === "string";
   const rawCount = hasEnvCount ? env.OMNISYNTH_CLI_ARGC!.trim() : "";
   const out: string[] = [];
+  let tooManyArgs = false;
   if (hasEnvCount && /^\d+$/.test(rawCount)) {
-    const count = Number.parseInt(rawCount, 10);
-    for (let i = 0; i < count; i++) {
-      const key = `OMNISYNTH_CLI_ARG_${i}`;
-      if (!Object.hasOwn(env, key) || typeof env[key] !== "string") break;
-      out.push(env[key]!);
+    const parsedCount = Number.parseInt(rawCount, 10);
+    tooManyArgs = !Number.isFinite(parsedCount) || parsedCount > MAX_CLI_ARGS;
+    if (!tooManyArgs && parsedCount > 0) {
+      for (let i = 0; i < parsedCount; i++) {
+        const key = `OMNISYNTH_CLI_ARG_${i}`;
+        if (!Object.hasOwn(env, key) || typeof env[key] !== "string") break;
+        out.push(env[key]!);
+      }
     }
   }
   delete env.OMNISYNTH_CLI_ARGC;
   for (const key of Object.keys(env)) {
     if (key.startsWith("OMNISYNTH_CLI_ARG_")) delete env[key];
   }
-  if (hasEnvCount) return out;
+  if (hasEnvCount) {
+    if (tooManyArgs) throw new RangeError(`CLI argument count exceeds ${MAX_CLI_ARGS}`);
+    return out;
+  }
   const idx = argv.indexOf(cliFlag);
+  const argCount = idx >= 0 ? argv.length - idx - 1 : 0;
+  if (argCount > MAX_CLI_ARGS) throw new RangeError(`CLI argument count exceeds ${MAX_CLI_ARGS}`);
   return idx >= 0 ? argv.slice(idx + 1) : [];
 }
 

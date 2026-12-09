@@ -98,6 +98,14 @@ test("hydra scope uses own-property checks, binds primordials, installs shared s
   assert.match(src, /MAX_HYDRA_DIM/);
   assert.match(src, /wrapMethodCapped\(proto,\s*"resize"\)/);
   assert.match(src, /wrapMethodCapped\(hydraRec,\s*"setResolution"\)/);
+  assert.match(src, /lockSandboxBuiltins\(\)/);
+  assert.match(src, /const _SetHas = Set\.prototype\.has/);
+  assert.match(src, /const _StringTrim = String\.prototype\.trim/);
+  assert.match(src, /const _FunctionBind = Function\.prototype\.bind/);
+  assert.match(src, /"screencap"/);
+  assert.match(src, /"initCam"/);
+  assert.match(src, /"initScreen"/);
+  assert.match(src, /"initStream"/);
   assert.match(sandbox, /RTCPeerConnection/);
   assert.match(sandbox, /"WebAssembly"/);
   assert.match(sandbox, /"XSLTProcessor"/);

@@ -1730,7 +1730,7 @@ export function guardSuperdoughAdjustLength(opts: GuardSuperdoughAdjustLengthOpt
           ? _MathMin(2, maxDur)
           : clampFinite(duration, 0, maxDur, _MathMin(2, maxDur));
       const rawSpeed = speed === undefined ? 1 : _Number(speed);
-      const safeSpeed = _isFinite(rawSpeed) ? rawSpeed : 1;
+      const safeSpeed = _isFinite(rawSpeed) && rawSpeed !== 0 ? clampFinite(rawSpeed, -16, 16, 1) : 1;
       const safeOffset = offsetAmount === undefined ? 0 : clampFinite(offsetAmount, 0, 1, 0);
       return _ReflectApply(origAdjustLength, this, [safeDuration, buffer, safeSpeed, safeOffset]);
     },
@@ -1856,9 +1856,11 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
   const addProtoChain = (start: unknown) => {
     let cur = start;
     while (cur && (typeof cur === "object" || typeof cur === "function")) {
+      if (_ReflectApply(_SetHas, lockedProtos, [cur])) break;
       _ReflectApply(_SetAdd, lockedProtos, [cur as object]);
       if (cur === objectProto) break;
       cur = _ObjectGetPrototypeOf(cur);
+    }
     }
   };
 

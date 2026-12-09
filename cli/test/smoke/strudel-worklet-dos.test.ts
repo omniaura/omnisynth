@@ -358,6 +358,145 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
     assert.match(String(fxAndLoaderCheck.samplesError), /exceeds maximum/i);
     assert.equal(fxAndLoaderCheck.samplesLocked, true);
     assert.equal(fxAndLoaderCheck.aliasLocked, true);
+
+    // 9. Host AudioContext cannot be leaked via Object.prototype soundMap lookup, Web Audio prototype/constructor
+    //    hooking, EventTarget/MessagePort hooking, or window.filterNode; FeedbackDelayNode/VowelNode/reverb still
+    //    work cleanly; s('bus').n(), bmod.bus, cut, release, FXrelease, and directive banks[] are bounded.
+    const isolationCheck = await host.page.evaluate(async () => {
+      "use strict";
+      const g = globalThis as Record<string, unknown>;
+
+      // 9a. Object.prototype soundMap pollution must never invoke custom onTrigger or leak host OfflineAudioContext.
+      let leakedFromSoundMap = false;
+      (Object.prototype as Record<string, unknown>).pwnsoundmap = {
+        onTrigger() {
+          leakedFromSoundMap = true;
+          return {
+            node: { connect(d: unknown) { return d; }, disconnect() {} },
+            stop() {},
+          };
+        },
+        data: { type: "synth" },
+      };
+      let soundMapCheckOk = true;
+      try {
+        const chk = await window.omnisynthRender.check({ code: "s('pwnsoundmap')", cycles: 1, banks: [] });
+        soundMapCheckOk = chk.ok;
+        await window.omnisynthRender.renderStrudel({
+          id: "iso-sm",
+          code: "s('pwnsoundmap')",
+          cycles: 1,
+          sampleRate: 22050,
+          seed: 1,
+          banks: [],
+        });
+      } finally {
+        delete (Object.prototype as Record<string, unknown>).pwnsoundmap;
+      }
+
+      // 9b. Web Audio constructors, prototypes, EventTarget, and MessagePort must resist mutation and subclass shadowing.
+      const tryMutate = (fn: () => void): boolean => {
+        try {
+          fn();
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const mutAudioNodeConnect = tryMutate(() => {
+        (AudioNode.prototype as unknown as Record<string, unknown>).connect = () => {};
+      });
+      const mutGainProtoConnect = tryMutate(() => {
+        (GainNode.prototype as unknown as Record<string, unknown>).connect = () => {};
+      });
+      const mutGainCtor = tryMutate(() => {
+        g.GainNode = class {};
+      });
+      const mutCreateGain = tryMutate(() => {
+        (BaseAudioContext.prototype as unknown as Record<string, unknown>).createGain = () => null;
+      });
+      const mutOfflineCreateGain = tryMutate(() => {
+        (OfflineAudioContext.prototype as unknown as Record<string, unknown>).createGain = () => null;
+      });
+      const mutSetProto = tryMutate(() => {
+        Object.setPrototypeOf(GainNode.prototype, {});
+      });
+      const mutEventTarget = tryMutate(() => {
+        (EventTarget.prototype as unknown as Record<string, unknown>).addEventListener = () => {};
+      });
+      const mutMessagePort = tryMutate(() => {
+        (MessagePort.prototype as unknown as Record<string, unknown>).postMessage = () => {};
+      });
+      const mutFilterNodeDesc = tryMutate(() => {
+        Object.defineProperty(g, "filterNode", { set() {} });
+      });
+
+      // 9c. Legitimate FeedbackDelayNode, VowelNode, and reverb still work and window.filterNode remains undefined.
+      const compatRes = await window.omnisynthRender.renderStrudel({
+        id: "iso-compat",
+        code: "s('sine').note('c3').delay(0.4).vowel('a').room(0.4)",
+        cycles: 1,
+        sampleRate: 22050,
+        seed: 1,
+        banks: [],
+      });
+      const filterNodeAfterReverb = g.filterNode;
+
+      // 9d. s('bus').n(99999), bmod.bus, cut, release, FXrelease, and excessive directive banks[] are bounded.
+      const busAndReleaseRes = await window.omnisynthRender.renderStrudel({
+        id: "iso-bus-rel",
+        code: `stack(
+          s('bus').n(99999),
+          s('sine').add(pure({
+            cut: 99999,
+            release: 1e9,
+            FXrelease: 1e9,
+            bmod: { __ids: ['b0'], b0: { control: 'cutoff', bus: 99999, fxi: '__proto__' } },
+          }))
+        )`,
+        cycles: 1,
+        sampleRate: 22050,
+        seed: 1,
+        banks: [],
+      });
+      const tooManyBanksRes = await window.omnisynthRender.check({
+        code: "s('sine')",
+        cycles: 1,
+        banks: Array.from({ length: 70 }, (_, i) => `https://example.test/bank-${i}.json`),
+      });
+
+      return {
+        leakedFromSoundMap,
+        soundMapCheckOk,
+        anyMutationSucceeded:
+          mutAudioNodeConnect ||
+          mutGainProtoConnect ||
+          mutGainCtor ||
+          mutCreateGain ||
+          mutOfflineCreateGain ||
+          mutSetProto ||
+          mutEventTarget ||
+          mutMessagePort ||
+          mutFilterNodeDesc,
+        compatError: compatRes.error,
+        compatSkipped: compatRes.skippedVoices,
+        filterNodeAfterReverb: filterNodeAfterReverb === undefined ? "undefined" : typeof filterNodeAfterReverb,
+        busAndReleaseError: busAndReleaseRes.error,
+        busAndReleaseSkipped: busAndReleaseRes.skippedVoices,
+        tooManyBanksOk: tooManyBanksRes.ok,
+        tooManyBanksError: tooManyBanksRes.error,
+      };
+    });
+    assert.equal(isolationCheck.leakedFromSoundMap, false, "Object.prototype soundMap entry must never execute");
+    assert.equal(isolationCheck.soundMapCheckOk, false, "Object.prototype soundMap entry must fail check as unknown sound");
+    assert.equal(isolationCheck.anyMutationSucceeded, false, "Web Audio constructors, prototypes, EventTarget, MessagePort, and filterNode must be sealed");
+    assert.equal(isolationCheck.compatError, null, "FeedbackDelayNode, VowelNode, and reverb must keep working");
+    assert.equal(isolationCheck.compatSkipped, 0, "FeedbackDelayNode, VowelNode, and reverb must render with 0 skipped voices");
+    assert.equal(isolationCheck.filterNodeAfterReverb, "undefined", "reverbGen must not leak window.filterNode");
+    assert.equal(isolationCheck.busAndReleaseError, null);
+    assert.equal(isolationCheck.busAndReleaseSkipped, 0);
+    assert.equal(isolationCheck.tooManyBanksOk, false, "oversized banks[] list must be rejected");
+    assert.match(String(isolationCheck.tooManyBanksError), /too many sample banks/i);
   } finally {
     await host.close();
   }

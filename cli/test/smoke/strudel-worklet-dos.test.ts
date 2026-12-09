@@ -366,33 +366,34 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
       "use strict";
       const g = globalThis as Record<string, unknown>;
 
-      // 9a. Object.prototype soundMap pollution must never invoke custom onTrigger or leak host OfflineAudioContext.
+      // 9a. Object.prototype is sealed non-extensible so soundMap/bus/orbit/modulator prototype
+      //     accessors cannot be installed, and unknown sounds fail check cleanly.
       let leakedFromSoundMap = false;
-      (Object.prototype as Record<string, unknown>).pwnsoundmap = {
-        onTrigger() {
-          leakedFromSoundMap = true;
-          return {
-            node: { connect(d: unknown) { return d; }, disconnect() {} },
-            stop() {},
-          };
-        },
-        data: { type: "synth" },
-      };
-      let soundMapCheckOk = true;
+      let protoPollutionBlocked = false;
       try {
-        const chk = await window.omnisynthRender.check({ code: "s('pwnsoundmap')", cycles: 1, banks: [] });
-        soundMapCheckOk = chk.ok;
-        await window.omnisynthRender.renderStrudel({
-          id: "iso-sm",
-          code: "s('pwnsoundmap')",
-          cycles: 1,
-          sampleRate: 22050,
-          seed: 1,
-          banks: [],
-        });
-      } finally {
-        delete (Object.prototype as Record<string, unknown>).pwnsoundmap;
+        (Object.prototype as Record<string, unknown>).pwnsoundmap = {
+          onTrigger() {
+            leakedFromSoundMap = true;
+            return {
+              node: { connect(d: unknown) { return d; }, disconnect() {} },
+              stop() {},
+            };
+          },
+          data: { type: "synth" },
+        };
+      } catch {
+        protoPollutionBlocked = true;
       }
+      const chk = await window.omnisynthRender.check({ code: "s('pwnsoundmap')", cycles: 1, banks: [] });
+      const soundMapCheckOk = chk.ok;
+      await window.omnisynthRender.renderStrudel({
+        id: "iso-sm",
+        code: "s('pwnsoundmap')",
+        cycles: 1,
+        sampleRate: 22050,
+        seed: 1,
+        banks: [],
+      });
 
       // 9b. Web Audio constructors, prototypes, EventTarget, and MessagePort must resist mutation and subclass shadowing.
       const tryMutate = (fn: () => void): boolean => {
@@ -467,6 +468,7 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
 
       return {
         leakedFromSoundMap,
+        protoPollutionBlocked,
         soundMapCheckOk,
         anyMutationSucceeded:
           mutAudioNodeConnect ||
@@ -488,6 +490,7 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
       };
     });
     assert.equal(isolationCheck.leakedFromSoundMap, false, "Object.prototype soundMap entry must never execute");
+    assert.equal(isolationCheck.protoPollutionBlocked, true, "Object.prototype must be non-extensible in render host");
     assert.equal(isolationCheck.soundMapCheckOk, false, "Object.prototype soundMap entry must fail check as unknown sound");
     assert.equal(isolationCheck.anyMutationSucceeded, false, "Web Audio constructors, prototypes, EventTarget, MessagePort, and filterNode must be sealed");
     assert.equal(isolationCheck.compatError, null, "FeedbackDelayNode, VowelNode, and reverb must keep working");
@@ -497,6 +500,90 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
     assert.equal(isolationCheck.busAndReleaseSkipped, 0);
     assert.equal(isolationCheck.tooManyBanksOk, false, "oversized banks[] list must be rejected");
     assert.match(String(isolationCheck.tooManyBanksError), /too many sample banks/i);
+
+    // 10. Built-in prototypes/constructors/iterators are locked against Superdough AudioContext theft,
+    //     override-safety keeps normal object/function assignments working, and BaseAudioContext.adjustLength
+    //     is bounded against synchronous CPU hangs and forged IR buffers.
+    const builtinsAndAdjustCheck = await host.page.evaluate(async () => {
+      "use strict";
+      const tryMut = (fn: () => void): boolean => {
+        try {
+          fn();
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const anyBuiltinMutated =
+        tryMut(() => { Object.defineProperty(Object.prototype, "5", { get() { return {}; } }); }) ||
+        tryMut(() => { Object.defineProperty(Object.prototype, "0", { get() { return {}; } }); }) ||
+        tryMut(() => { (Array.prototype as unknown as Record<string, unknown>).forEach = () => {}; }) ||
+        tryMut(() => { (Array.prototype as unknown as Record<string, unknown>).push = () => 0; }) ||
+        tryMut(() => { (Map.prototype as unknown as Record<string, unknown>).set = () => new Map(); }) ||
+        tryMut(() => { (Set.prototype as unknown as Record<string, unknown>).add = () => new Set(); }) ||
+        tryMut(() => { (Object as unknown as Record<string, unknown>).values = () => []; }) ||
+        tryMut(() => { (globalThis as Record<string, unknown>).WeakRef = class {}; }) ||
+        tryMut(() => { (WeakRef.prototype as unknown as Record<string, unknown>).deref = () => undefined; }) ||
+        tryMut(() => { (Object.getPrototypeOf(new Map().entries()) as Record<string, unknown>).next = () => ({ done: true }); }) ||
+        tryMut(() => { (Promise.prototype as unknown as Record<string, unknown>).then = () => {}; }) ||
+        tryMut(() => { (Function.prototype as unknown as Record<string, unknown>).call = () => {}; }) ||
+        tryMut(() => { Object.defineProperty(Array, Symbol.species, { get() { return Array; } }); });
+
+      // Override-safety preserves own toString/valueOf assignments.
+      const obj: Record<string, unknown> = {};
+      obj.toString = () => "safe-obj";
+      const overrideOk = String(obj) === "safe-obj";
+
+      // BaseAudioContext.prototype.adjustLength clamps huge duration and rejects forged IR objects.
+      const ac = new OfflineAudioContext(1, 128, 44100) as OfflineAudioContext & {
+        adjustLength: (d: number, b: unknown, s?: number, o?: number) => AudioBuffer;
+        createReverb: (...args: unknown[]) => ConvolverNode;
+      };
+      const tiny = ac.createBuffer(1, 1, 44100);
+      const t0 = performance.now();
+      const adjusted = ac.adjustLength(1e9, tiny, 1, 0);
+      const adjustMs = Math.round(performance.now() - t0);
+      let fakeIrRejected = false;
+      try {
+        ac.adjustLength(1, { sampleRate: 44100, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) });
+      } catch (e) {
+        fakeIrRejected = e instanceof TypeError;
+      }
+      let fakeReverbIrRejected = false;
+      try {
+        ac.createReverb(2, 0.1, 15000, 1000, { sampleRate: 44100, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) });
+      } catch (e) {
+        fakeReverbIrRejected = e instanceof TypeError;
+      }
+
+      // Legitimate Strudel pattern using FM + bus + orbit + LFO still renders cleanly.
+      const modRes = await window.omnisynthRender.renderStrudel({
+        id: "iso-mod-ok",
+        code: `stack(s('sine').note('c3').fmi(2).orbit(2), s('bus').n(2))`,
+        cycles: 1,
+        sampleRate: 22050,
+        seed: 1,
+        banks: [],
+      });
+      return {
+        anyBuiltinMutated,
+        overrideOk,
+        adjustLen: adjusted.length,
+        adjustMs,
+        fakeIrRejected,
+        fakeReverbIrRejected,
+        modError: modRes.error,
+        modSkipped: modRes.skippedVoices,
+      };
+    });
+    assert.equal(builtinsAndAdjustCheck.anyBuiltinMutated, false, "JS built-ins, WeakRef, Object.prototype, and iterators must be sealed");
+    assert.equal(builtinsAndAdjustCheck.overrideOk, true, "override-safe own toString assignment must keep working");
+    assert.equal(builtinsAndAdjustCheck.adjustLen, 1);
+    assert.ok(builtinsAndAdjustCheck.adjustMs < 500, `clamped adjustLength must return immediately (took ${builtinsAndAdjustCheck.adjustMs}ms)`);
+    assert.equal(builtinsAndAdjustCheck.fakeIrRejected, true, "adjustLength must reject forged non-AudioBuffer IR objects");
+    assert.equal(builtinsAndAdjustCheck.fakeReverbIrRejected, true, "createReverb must reject forged non-AudioBuffer IR objects");
+    assert.equal(builtinsAndAdjustCheck.modError, null);
+    assert.equal(builtinsAndAdjustCheck.modSkipped, 0);
   } finally {
     await host.close();
   }

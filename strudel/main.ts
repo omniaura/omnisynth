@@ -6,6 +6,7 @@ import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   type SuperdoughSoundMapLike,
   hardenSuperdoughSoundMap,
+  lockSandboxBuiltins,
   lockdownStrudelScope,
   sanitizeStrudelHapValue,
   wrapStrudelAliasBank,
@@ -172,6 +173,10 @@ let inBoundedQuery = false;
 // Seal Web Audio constructors, prototypes, and EventTarget listener hooks after all host
 // wrappers (`installAudioAllocationGuards`, `createReverb`) are installed.
 lockWebAudioPrototypes();
+// Lock JS built-in constructors, prototypes (including Object.prototype, Array/Map/Set/WeakRef/
+// Promise/Function), and iterator prototypes so untrusted Strudel code cannot steal the host
+// AudioContext or live AudioNodes through WeakRef replacement, prototype pollution, or built-in hooks.
+lockSandboxBuiltins();
 
 const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420"]);
 function initialReplyOrigin(): string {

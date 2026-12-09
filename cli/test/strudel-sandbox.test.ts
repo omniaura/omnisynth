@@ -684,6 +684,9 @@ test("lockWebAudioPrototypes seals constructors/prototypes and brand-checks Audi
     dispatchEvent() {
       return true;
     }
+    when() {
+      return {};
+    }
   }
   class FakeAudioNode extends FakeEventTarget {
     constructor() {
@@ -784,6 +787,62 @@ test("lockWebAudioPrototypes seals constructors/prototypes and brand-checks Audi
   // Prototype connect remains intact for all other nodes.
   const realGain = new FakeGainNode();
   assert.equal(realGain.connect("dest"), "dest");
+
+  // EventTarget.prototype must be non-extensible so untrusted code cannot install setters
+  // (e.g. `feedbackGain` / `duration`) to intercept AudioNode / ConvolverNode / FeedbackDelayNode instances.
+  assert.equal(Object.isExtensible(FakeEventTarget.prototype), false);
+  assert.throws(() => {
+    Object.defineProperty(FakeEventTarget.prototype, "feedbackGain", {
+      set() {},
+    });
+  }, TypeError);
+  assert.throws(() => {
+    Object.defineProperty(FakeEventTarget.prototype, "duration", {
+      set() {},
+    });
+  }, TypeError);
+  // EventTarget.prototype.when (Chromium Observable API) must remain non-mutable on prototypes
+  // while still allowing concrete EventTarget instances (such as Window during Strudel evalScope)
+  // to assign an own `when` property.
+  assert.throws(() => {
+    (FakeEventTarget.prototype as unknown as Record<string, unknown>).when = () => {};
+  }, TypeError);
+  assert.throws(() => {
+    (FakeAudioNode.prototype as unknown as Record<string, unknown>).when = () => {};
+  }, TypeError);
+  const fakeWindow = new FakeEventTarget() as unknown as Record<string, unknown>;
+  const strudelWhen = () => "strudel-when";
+  fakeWindow.when = strudelWhen;
+  assert.equal(fakeWindow.when, strudelWhen);
+
+  // Every locked Web Audio and EventTarget constructor (including Proxy-wrapped constructors)
+  // must be non-extensible so `Object.defineProperty(Ctor, Symbol.hasInstance, ...)` and
+  // `Object.setPrototypeOf(Ctor, ...)` cannot intercept `instanceof` checks on live host objects.
+  for (const ctor of [FakeEventTarget, FakeAudioNode, FakeScheduledSourceNode, FakeDelayNode, FakeGainNode, FakeBaseAudioContext, FakeOfflineAudioContext, FakeMessagePort]) {
+    assert.equal(Object.isExtensible(ctor), false, `${ctor.name} constructor must be non-extensible`);
+    assert.throws(() => {
+      Object.defineProperty(ctor, Symbol.hasInstance, {
+        value: () => true,
+      });
+    }, TypeError);
+    assert.throws(() => {
+      Object.setPrototypeOf(ctor, {});
+    }, TypeError);
+  }
+
+  // Proxy-wrapped constructors (e.g. CappedOfflineAudioContext / CappedAudioWorkletNode) must also seal cleanly.
+  class RawOAC extends FakeBaseAudioContext {}
+  const ProxiedOAC: typeof RawOAC = new Proxy(RawOAC, {
+    construct(target, args, nt): RawOAC {
+      return Reflect.construct(target, args, nt === ProxiedOAC ? target : nt) as RawOAC;
+    },
+  });
+  const proxyTarget: Record<string, unknown> = { OfflineAudioContext: ProxiedOAC };
+  lockWebAudioPrototypes({ target: proxyTarget });
+  assert.equal(Object.isExtensible(ProxiedOAC), false);
+  assert.throws(() => {
+    Object.defineProperty(ProxiedOAC, Symbol.hasInstance, { value: () => true });
+  }, TypeError);
 });
 
 test("sanitizeStrudelHapValue allowlists modulator controls/subControls and bounds fxi to actual FX chain length", () => {

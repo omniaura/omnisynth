@@ -16,6 +16,7 @@ import {
   buildBudgetedHttpsResponse,
   classifyDesktopHttpsRequest,
   createPinnedHttpsBudget,
+  extractBundledCliArgs,
   fetchPinnedPublicHttps,
   FileTooLargeError,
   isAllowedDesktopFrameNavigation,
@@ -61,7 +62,7 @@ if (cliMode) {
   app.commandLine.appendSwitch("log-level", "3");
   // A separate profile so the CLI never contends with the running app's.
   if (!qaUserData) app.setPath("userData", join(app.getPath("appData"), "OmniSynth", "cli-profile"));
-  const args = process.argv.slice(process.argv.indexOf(CLI_FLAG) + 1);
+  const args = extractBundledCliArgs(process.argv, process.env, CLI_FLAG);
   const entry = join(cliRoot, "cli", "omnisynth.mjs");
   import(pathToFileURL(entry).href)
     .then((cli: { runAndExit: (argv: string[]) => Promise<never> }) => cli.runAndExit(args))
@@ -73,7 +74,8 @@ if (cliMode) {
 
 // QA automation: OMNISYNTH_QA_PORT exposes the Chrome DevTools protocol so a
 // driver (Playwright over CDP) can control the packaged app end to end.
-const qaPort = parseQaPort(process.env.OMNISYNTH_QA_PORT);
+// Never expose CDP when running as the bundled CLI.
+const qaPort = cliMode ? null : parseQaPort(process.env.OMNISYNTH_QA_PORT);
 if (qaPort) {
   app.commandLine.appendSwitch("remote-debugging-port", qaPort);
   // Only local DevTools pages may open the debugging socket (Playwright's client sends no Origin).

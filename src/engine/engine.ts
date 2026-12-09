@@ -382,40 +382,49 @@ function sanitizePlainValue(value: unknown, depth: number): unknown {
       const clean = sanitizePlainValue(v, depth + 1);
       if (clean === undefined) continue;
       // Deliberately clamp voice/oscillator/envelope allocation keys at any nesting depth.
-      if (k === "count" && typeof clean === "number") out[k] = Math.max(1, Math.min(8, Math.round(clean)));
-      else if (k === "spread" && typeof clean === "number") out[k] = Math.max(0, Math.min(100, clean));
-      else if (k === "maxPolyphony" && typeof clean === "number") out[k] = Math.max(1, Math.min(32, Math.round(clean)));
-      else if (k === "partialCount" && typeof clean === "number") out[k] = Math.max(0, Math.min(MAX_OSCILLATOR_PARTIALS, Math.round(clean)));
-      else if ((k === "type" || k === "modulationType" || k === "baseType" || k === "carrierType") && typeof clean === "string") {
-        out[k] = sanitizeOscillatorType(clean);
+      // Never fall through on type mismatch (e.g. numeric strings or 1-element arrays like
+      // `count: "500000"` or `partialCount: "50000000"`), because Tone.js coerces them.
+      if (k === "count") {
+        if (typeof clean === "number") out[k] = Math.max(1, Math.min(8, Math.round(clean)));
+      } else if (k === "spread") {
+        if (typeof clean === "number") out[k] = Math.max(0, Math.min(100, clean));
+      } else if (k === "maxPolyphony") {
+        if (typeof clean === "number") out[k] = Math.max(1, Math.min(32, Math.round(clean)));
+      } else if (k === "partialCount") {
+        if (typeof clean === "number") out[k] = Math.max(0, Math.min(MAX_OSCILLATOR_PARTIALS, Math.round(clean)));
+      } else if (k === "type" || k === "modulationType" || k === "baseType" || k === "carrierType") {
+        if (typeof clean === "string") out[k] = sanitizeOscillatorType(clean);
+      } else if (k === "maxDelay") {
+        if (typeof clean === "number") out[k] = Math.max(0, Math.min(2, clean));
+      } else if (k === "attackNoise") {
+        if (typeof clean === "number") out[k] = Math.max(0.1, Math.min(20, clean));
+      } else if (k === "dampening") {
+        if (typeof clean === "number") out[k] = Math.max(20, Math.min(20000, clean));
+      } else if (k === "resonance") {
+        if (typeof clean === "number") out[k] = Math.max(0, Math.min(8000, clean));
+      } else if (k === "harmonicity") {
+        if (typeof clean === "number") out[k] = Math.max(0.1, Math.min(16, clean));
+      } else if (k === "modulationIndex") {
+        if (typeof clean === "number") out[k] = Math.max(0, Math.min(100, clean));
+      } else if (k === "portamento") {
+        if (typeof clean === "number" || typeof clean === "string") out[k] = clampOptionTimeSeconds(clean, 0, 0, 1);
+      } else if (k === "octaves") {
+        if (typeof clean === "number") out[k] = Math.max(0, Math.min(8, clean));
+      } else if (k === "pitchDecay") {
+        if (typeof clean === "number" || typeof clean === "string") out[k] = clampOptionTimeSeconds(clean, 0.05, 0.001, 1);
+      } else if (k === "attack") {
+        if (typeof clean === "number" || typeof clean === "string") out[k] = clampOptionTimeSeconds(clean, 0.01, 0.001, 8);
+      } else if (k === "decay") {
+        if (typeof clean === "number" || typeof clean === "string") out[k] = clampOptionTimeSeconds(clean, 0.2, 0, 30);
+      } else if (k === "sustain") {
+        if (typeof clean === "number") out[k] = Math.max(0, Math.min(1, clean));
+      } else if (k === "release") {
+        if (typeof clean === "number" || typeof clean === "string") out[k] = clampOptionTimeSeconds(clean, 0.3, 0.001, 12);
+      } else if (k === "fadeIn" || k === "fadeOut") {
+        if (typeof clean === "number" || typeof clean === "string") out[k] = clampOptionTimeSeconds(clean, 0, 0, 10);
+      } else {
+        out[k] = clean;
       }
-      else if (k === "maxDelay" && typeof clean === "number") out[k] = Math.max(0, Math.min(2, clean));
-      else if (k === "attackNoise" && typeof clean === "number") out[k] = Math.max(0.1, Math.min(20, clean));
-      else if (k === "dampening" && typeof clean === "number") out[k] = Math.max(20, Math.min(20000, clean));
-      else if (k === "resonance" && typeof clean === "number") out[k] = Math.max(0, Math.min(8000, clean));
-      else if (k === "harmonicity" && typeof clean === "number") out[k] = Math.max(0.1, Math.min(16, clean));
-      else if (k === "modulationIndex" && typeof clean === "number") out[k] = Math.max(0, Math.min(100, clean));
-      else if (k === "portamento" && (typeof clean === "number" || typeof clean === "string")) {
-        out[k] = clampOptionTimeSeconds(clean, 0, 0, 1);
-      }
-      else if (k === "octaves" && typeof clean === "number") out[k] = Math.max(0, Math.min(8, clean));
-      else if (k === "pitchDecay" && (typeof clean === "number" || typeof clean === "string")) {
-        out[k] = clampOptionTimeSeconds(clean, 0.05, 0.001, 1);
-      }
-      else if (k === "attack" && (typeof clean === "number" || typeof clean === "string")) {
-        out[k] = clampOptionTimeSeconds(clean, 0.01, 0.001, 8);
-      }
-      else if (k === "decay" && (typeof clean === "number" || typeof clean === "string")) {
-        out[k] = clampOptionTimeSeconds(clean, 0.2, 0, 30);
-      }
-      else if (k === "sustain" && typeof clean === "number") out[k] = Math.max(0, Math.min(1, clean));
-      else if (k === "release" && (typeof clean === "number" || typeof clean === "string")) {
-        out[k] = clampOptionTimeSeconds(clean, 0.3, 0.001, 12);
-      }
-      else if ((k === "fadeIn" || k === "fadeOut") && (typeof clean === "number" || typeof clean === "string")) {
-        out[k] = clampOptionTimeSeconds(clean, 0, 0, 10);
-      }
-      else out[k] = clean;
       count++;
     }
     return out;

@@ -107,6 +107,61 @@ describe("engine patch and constructor allowlist", () => {
         Tone.setContext(prevContext);
         delete INSTRUMENT_PRESETS["safe-fm-modtype"];
       }
+
+      // Type-confused numeric strings / arrays must never fall through unclamped to Tone.js constructors.
+      const typeConfused = eng.createPatch("safe-type-confused", {
+        type: "Synth",
+        options: {
+          oscillator: {
+            type: ["fatsawtooth99999999"],
+            modulationType: ["sawtooth99999999"],
+            baseType: 12345,
+            carrierType: { bad: true },
+            count: "500000",
+            partialCount: "50000000",
+            spread: [99999],
+          },
+          maxPolyphony: "100000",
+          maxDelay: "999",
+          attackNoise: [9999],
+          dampening: "999999",
+          resonance: "999999",
+          harmonicity: "999",
+          modulationIndex: "99999",
+          octaves: "999",
+          portamento: ["9999"],
+          pitchDecay: ["9999"],
+          envelope: {
+            attack: ["999999"],
+            decay: ["999999"],
+            sustain: "999",
+            release: ["999999"],
+          },
+          noise: {
+            fadeIn: ["9999"],
+            fadeOut: ["9999"],
+          },
+        },
+      });
+      try {
+        const tcOsc = typeConfused.options.oscillator as Record<string, unknown>;
+        const tcEnv = typeConfused.options.envelope as Record<string, unknown>;
+        const tcNoise = typeConfused.options.noise as Record<string, unknown>;
+        for (const k of ["type", "modulationType", "baseType", "carrierType", "count", "partialCount", "spread"]) {
+          assert.equal(Object.hasOwn(tcOsc, k), false, `type-confused oscillator.${k} must be dropped`);
+        }
+        for (const k of ["maxPolyphony", "maxDelay", "attackNoise", "dampening", "resonance", "harmonicity", "modulationIndex", "octaves", "portamento", "pitchDecay"]) {
+          assert.equal(Object.hasOwn(typeConfused.options, k), false, `type-confused ${k} must be dropped`);
+        }
+        for (const k of ["attack", "decay", "sustain", "release"]) {
+          assert.equal(Object.hasOwn(tcEnv, k), false, `type-confused envelope.${k} must be dropped`);
+        }
+        for (const k of ["fadeIn", "fadeOut"]) {
+          assert.equal(Object.hasOwn(tcNoise, k), false, `type-confused noise.${k} must be dropped`);
+        }
+      } finally {
+        delete INSTRUMENT_PRESETS["safe-type-confused"];
+      }
     } finally {
       delete INSTRUMENT_PRESETS["safe-sanitized-patch"];
     }

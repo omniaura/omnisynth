@@ -16,6 +16,7 @@ import {
   classifyDesktopHttpsRequest,
   computeInlineAttachmentBytes,
   createPinnedHttpsBudget,
+  extractBundledCliArgs,
   fetchPinnedPublicHttps,
   FileTooLargeError,
   isAllowedBridgeHost,
@@ -69,6 +70,7 @@ import {
 import {
   BLOCKED_NAVIGATOR_GETTERS,
   DEFAULT_BLOCKED_GLOBALS,
+  installUntrustedFrameSandbox,
   isBlockedSandboxTag,
   WORKLET_LOCKDOWN_PRELUDE,
 } from "../../shared/frame-sandbox.ts";
@@ -3735,5 +3737,174 @@ test("Pass 21: ID3v2 container re-dispatch, MP3 framing limits, AIFC/MP4 bounds,
     assert.match(initSrc, /srcdoc/);
     assert.match(initSrc, /"Sanitizer"/);
     assert.match(initSrc, /"FencedFrameConfig"/);
+  }
+});
+
+test("subframe navigation policy blocks already-committed same-origin paths after replaceState and sandbox disables History APIs", () => {
+  const bridgeOrigin = "http://127.0.0.1:41234";
+  const appIndexUrl = "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/index.html";
+  const strudelUrl = `${bridgeOrigin}/strudel/index.html`;
+  const hydraUrl = `${bridgeOrigin}/hydra/index.html`;
+  const rewrittenUrl = `${bridgeOrigin}/x`;
+
+  // Initial uncommitted subframes ("" or "about:blank") and main-frame-initiated creation remain allowed.
+  for (const initialFrameUrl of ["", "about:blank", appIndexUrl]) {
+    assert.equal(
+      isAllowedDesktopFrameNavigation({ url: strudelUrl, isMainFrame: false, frameUrl: initialFrameUrl, parentFrameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }),
+      true,
+      `initial navigation from ${JSON.stringify(initialFrameUrl)} to /strudel/ must be allowed`,
+    );
+    assert.equal(
+      isAllowedDesktopFrameNavigation({ url: hydraUrl, isMainFrame: false, frameUrl: initialFrameUrl, parentFrameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }),
+      true,
+      `initial navigation from ${JSON.stringify(initialFrameUrl)} to /hydra/ must be allowed`,
+    );
+    assert.equal(
+      isBlockedDesktopSessionRequest({ url: strudelUrl, method: "GET", resourceType: "subFrame", frameUrl: initialFrameUrl, parentFrameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }),
+      false,
+      `initial subFrame request from ${JSON.stringify(initialFrameUrl)} to /strudel/ must be allowed`,
+    );
+  }
+
+  // Any already-committed subframe URL — including a same-origin path outside /strudel/ or /hydra/
+  // (e.g. after history.replaceState(null, "", "/x")) — must be rejected from navigating anywhere.
+  for (const committedFrameUrl of [strudelUrl, hydraUrl, rewrittenUrl, `${bridgeOrigin}/strudel`, "data:text/html,x", "https://evil.example/"]) {
+    assert.equal(
+      isAllowedDesktopFrameNavigation({ url: hydraUrl, isMainFrame: false, frameUrl: committedFrameUrl, parentFrameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }),
+      false,
+      `will-frame-navigate must block ${committedFrameUrl} -> /hydra/`,
+    );
+    assert.equal(
+      isAllowedDesktopFrameNavigation({ url: strudelUrl, isMainFrame: false, frameUrl: committedFrameUrl, parentFrameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }),
+      false,
+      `will-frame-navigate must block ${committedFrameUrl} -> /strudel/`,
+    );
+    assert.equal(
+      isBlockedDesktopSessionRequest({ url: hydraUrl, method: "GET", resourceType: "subFrame", frameUrl: committedFrameUrl, parentFrameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }),
+      true,
+      `onBeforeRequest must block subFrame ${committedFrameUrl} -> /hydra/`,
+    );
+    assert.equal(
+      isBlockedDesktopSessionRequest({ url: strudelUrl, method: "GET", resourceType: "subFrame", frameUrl: committedFrameUrl, parentFrameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }),
+      true,
+      `onBeforeRequest must block subFrame ${committedFrameUrl} -> /strudel/`,
+    );
+  }
+
+  // Defense in depth: installUntrustedFrameSandbox disables History.prototype.{pushState,replaceState,go,back,forward}.
+  class FakeHistory {
+    pushState() {}
+    replaceState() {}
+    go() {}
+    back() {}
+    forward() {}
+  }
+  const prevHistory = (globalThis as Record<string, unknown>).History;
+  try {
+    Object.defineProperty(globalThis, "History", { value: FakeHistory, configurable: true, writable: true });
+    installUntrustedFrameSandbox({ label: "test frame" });
+    const h = new FakeHistory();
+    for (const m of ["pushState", "replaceState", "go", "back", "forward"] as const) {
+      assert.throws(() => (h[m] as () => void)(), /disabled in test frame/);
+      const desc = Object.getOwnPropertyDescriptor(FakeHistory.prototype, m);
+      assert.ok(desc && desc.configurable === false && desc.writable === false, `History.prototype.${m} must be locked`);
+    }
+  } finally {
+    if (prevHistory === undefined) delete (globalThis as Record<string, unknown>).History;
+    else Object.defineProperty(globalThis, "History", { value: prevHistory, configurable: true, writable: true });
+  }
+
+  // CLI render-host initScript() also disables History.prototype.{pushState,replaceState,go,back,forward}.
+  const initSrc = initScript(1);
+  for (const m of ["pushState", "replaceState", "go", "back", "forward"]) {
+    assert.match(initSrc, new RegExp(`lockDisabledMethod\\(History\\.prototype,\\s*"${m}"`));
+  }
+});
+
+test("bundled CLI launcher passes user args via env transport (preventing Electron/V8 flag injection) and strips OMNISYNTH_QA_PORT", () => {
+  // 1. Unit tests for extractBundledCliArgs.
+  const envTransport: NodeJS.ProcessEnv = {
+    OMNISYNTH_CLI_ARGC: "3",
+    OMNISYNTH_CLI_ARG_0: "compose",
+    OMNISYNTH_CLI_ARG_1: "--brief",
+    OMNISYNTH_CLI_ARG_2: "--inspect=127.0.0.1:0",
+    OMNISYNTH_CLI_ARG_99: "stale-extra",
+    KEEP_ME: "yes",
+  };
+  assert.deepEqual(
+    extractBundledCliArgs(["OmniSynth", "--omnisynth-cli"], envTransport),
+    ["compose", "--brief", "--inspect=127.0.0.1:0"],
+  );
+  assert.equal(Object.hasOwn(envTransport, "OMNISYNTH_CLI_ARGC"), false);
+  assert.equal(Object.hasOwn(envTransport, "OMNISYNTH_CLI_ARG_0"), false);
+  assert.equal(Object.hasOwn(envTransport, "OMNISYNTH_CLI_ARG_99"), false);
+  assert.equal(envTransport.KEEP_ME, "yes");
+
+  // Zero-arg invocation via env transport returns [] and ignores any extra argv.
+  const emptyEnv: NodeJS.ProcessEnv = { OMNISYNTH_CLI_ARGC: "0" };
+  assert.deepEqual(extractBundledCliArgs(["OmniSynth", "--omnisynth-cli", "--ignored"], emptyEnv), []);
+
+  // Malformed OMNISYNTH_CLI_ARGC fails closed without executing injected argv.
+  const malformedEnv: NodeJS.ProcessEnv = { OMNISYNTH_CLI_ARGC: "abc", OMNISYNTH_CLI_ARG_0: "x" };
+  assert.deepEqual(extractBundledCliArgs(["OmniSynth", "--omnisynth-cli", "--version"], malformedEnv), []);
+  assert.equal(Object.hasOwn(malformedEnv, "OMNISYNTH_CLI_ARGC"), false);
+
+  // Direct appBinary invocation without env transport preserves trailing argv fallback (used by verify-macos.mjs).
+  const directEnv: NodeJS.ProcessEnv = { OMNISYNTH_CLI_ARG_0: "stale" };
+  assert.deepEqual(extractBundledCliArgs(["OmniSynth", "--omnisynth-cli", "--version"], directEnv), ["--version"]);
+  assert.equal(Object.hasOwn(directEnv, "OMNISYNTH_CLI_ARG_0"), false);
+
+  // 2. End-to-end execution of build/bin/omnisynth with a stub MacOS/OmniSynth binary.
+  if (process.platform === "darwin" || process.platform === "linux") {
+    const root = mkdtempSync(join(tmpdir(), "omnisynth-launcher-"));
+    try {
+      const binDir = join(root, "Contents", "Resources", "bin");
+      const macosDir = join(root, "Contents", "MacOS");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(macosDir, { recursive: true });
+      const launcherCopy = join(binDir, "omnisynth");
+      const stubBinary = join(macosDir, "OmniSynth");
+      const launcherSrc = readRegularFileBounded(join(process.cwd(), "build", "bin", "omnisynth"), 64 * 1024);
+      writeFileSync(launcherCopy, launcherSrc);
+      chmodSync(launcherCopy, 0o755);
+      writeFileSync(
+        stubBinary,
+        `#!/bin/sh
+printf 'ARGV=%s\\n' "$*"
+printf 'QA=%s\\n' "\${OMNISYNTH_QA_PORT:-}"
+printf 'RUN_AS_NODE=%s\\n' "\${ELECTRON_RUN_AS_NODE:-}"
+printf 'NODE_OPTS=%s\\n' "\${NODE_OPTIONS:-}"
+printf 'ARGC=%s\\n' "\${OMNISYNTH_CLI_ARGC:-}"
+printf 'ARG0=%s\\n' "\${OMNISYNTH_CLI_ARG_0:-}"
+printf 'ARG1=%s\\n' "\${OMNISYNTH_CLI_ARG_1:-}"
+printf 'ARG2=%s\\n' "\${OMNISYNTH_CLI_ARG_2:-}"
+`,
+      );
+      chmodSync(stubBinary, 0o755);
+      const out = execFileSync(
+        launcherCopy,
+        ["--brief", "--inspect=127.0.0.1:0", "line1\n--remote-debugging-port=0"],
+        {
+          encoding: "utf8",
+          env: {
+            PATH: "/usr/bin:/bin",
+            HOME: root,
+            OMNISYNTH_QA_PORT: "9222",
+            ELECTRON_RUN_AS_NODE: "1",
+            NODE_OPTIONS: "--require=/tmp/evil.cjs",
+          },
+        },
+      );
+      assert.match(out, /^ARGV=--omnisynth-cli$/m, "Electron argv must only contain --omnisynth-cli");
+      assert.match(out, /^QA=$/m, "launcher must unset OMNISYNTH_QA_PORT");
+      assert.match(out, /^RUN_AS_NODE=$/m, "launcher must unset ELECTRON_RUN_AS_NODE");
+      assert.match(out, /^NODE_OPTS=$/m, "launcher must unset NODE_OPTIONS");
+      assert.match(out, /^ARGC=3$/m);
+      assert.match(out, /^ARG0=--brief$/m);
+      assert.match(out, /^ARG1=--inspect=127\.0\.0\.1:0$/m);
+      assert.match(out, /^ARG2=line1\n--remote-debugging-port=0$/m);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });

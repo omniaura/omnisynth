@@ -30,11 +30,13 @@ import { installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts
 import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   MAX_STRUDEL_DUCK_TARGETS,
+  type GuardedStrudelHap,
   type SuperdoughSoundMapLike,
   hardenSuperdoughSoundMap,
   lockSandboxBuiltins,
   lockdownStrudelPatternPrototype,
   lockdownStrudelScope,
+  materializeGuardedStrudelHaps,
   sanitizeStrudelHapValue,
   wrapStrudelAliasBank,
   wrapStrudelSamples,
@@ -47,14 +49,7 @@ declare global {
   }
 }
 
-type Hap = {
-  value: unknown;
-  whole?: { begin: { valueOf(): number } };
-  duration: { valueOf(): number };
-  hasOnset(): boolean;
-  ensureObjectValue(): void;
-  context: Record<string, unknown>;
-};
+type Hap = GuardedStrudelHap;
 type StrudelPattern = {
   queryArc(begin: number, end: number, controls?: Record<string, unknown>): Hap[];
   seed?: (n: number) => StrudelPattern;
@@ -259,8 +254,6 @@ const resetScope = () => {
   eachTransform = undefined;
 };
 
-const VISUAL_METHODS = ["pianoroll", "_pianoroll", "punchcard", "_punchcard", "spiral", "_spiral", "scope", "_scope", "tscope", "fscope", "spectrum", "_spectrum", "wordfall", "pitchwheel", "_pitchwheel", "markcss", "draw", "onPaint"];
-
 let initialized: Promise<void> | null = null;
 function init(): Promise<void> {
   return (initialized ??= (async () => {
@@ -326,6 +319,7 @@ function init(): Promise<void> {
       samples: wrapStrudelSamples(webaudio.samples as (...args: unknown[]) => unknown, {
         getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
         hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+        fetchRemoteSampleMapJson: true,
         beforeCall: () => {
           if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) {
             throw new _Error(`too many samples() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
@@ -382,8 +376,7 @@ function init(): Promise<void> {
       _ObjectDefineProperty(proto, `p${i}`, { get() { return (this as { p(id: number): unknown }).p(i); }, configurable: true });
       proto[`q${i}`] = core.silence;
     }
-    // Visual-only methods are accepted and ignored when rendering audio.
-    for (const name of VISUAL_METHODS) proto[name] = function (this: unknown) { return this; };
+    // Visual-only methods are already locked as no-ops returning `this` by lockdownStrudelScope().
     core.register("cpm", function (value: number, pat: { _fast(n: number): unknown }) {
       return pat._fast(value / 60 / cps);
     });
@@ -595,12 +588,19 @@ function onsetHapsBounded(pattern: StrudelPattern, begin: number, end: number, c
       const raw = pattern.queryArc(c, next, { _cps: cpsValue });
       if (activeBudgetError) throw activeBudgetError;
       if (!_ArrayIsArray(raw)) throw new Error("pattern.queryArc did not return an array");
-      for (let i = 0; i < raw.length; i++) {
-        const hap = raw[i];
-        if (hap && typeof hap.hasOnset === "function" && hap.hasOnset()) {
-          out.push(hap);
-          if (out.length > maxHaps) throw new EventCapError(maxHaps);
-        }
+      const remaining = _MathMax(0, maxHaps - out.length);
+      const mat = materializeGuardedStrudelHaps(raw, {
+        maxHaps: remaining,
+        maxRawHaps: _MathMax(remaining * 4, 16384),
+        onlyOnsets: true,
+        hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+      });
+      if (!mat.ok) {
+        if (mat.reason === "limit") throw new EventCapError(maxHaps);
+        throw new _Error(mat.message);
+      }
+      for (let i = 0; i < mat.haps.length; i++) {
+        _ReflectApply(_arrayPush, out, [mat.haps[i]]);
       }
       c = next;
     }
@@ -789,6 +789,7 @@ async function tryLoadBanks(banks: string[]): Promise<string | null> {
 const loadBankSamples = wrapStrudelSamples(webaudio.samples as (...args: unknown[]) => unknown, {
   getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
   hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+  fetchRemoteSampleMapJson: true,
 });
 const loadBankAlias = wrapStrudelAliasBank(webaudio.aliasBank as (...args: unknown[]) => unknown, {
   getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,

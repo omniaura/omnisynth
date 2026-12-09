@@ -16,6 +16,7 @@ import {
   MAX_STRUDEL_DUCK_TARGETS,
   MAX_STRUDEL_FFT,
   MAX_STRUDEL_FX_CHAIN,
+  MAX_STRUDEL_HAP_DURATION_CYCLES,
   MAX_STRUDEL_MODULATORS_PER_FX,
   MAX_STRUDEL_ORBIT,
   MAX_STRUDEL_RELEASE_SECONDS,
@@ -30,6 +31,7 @@ import {
   lockSandboxBuiltins,
   lockdownStrudelPatternPrototype,
   lockdownStrudelScope,
+  materializeGuardedStrudelHaps,
   sanitizeStrudelHapValue,
   wrapStrudelAliasBank,
   wrapStrudelSamples,
@@ -1468,4 +1470,293 @@ test("hardenSuperdoughSoundMap caps wavetable data.tables, nested note-map array
   assert.equal(clean.bank, undefined);
   assert.equal(clean.ir, undefined);
   assert.equal((clean.FX as Array<Record<string, unknown>>)[0].ir, undefined);
+});
+
+test("materializeGuardedStrudelHaps defeats custom Hap accessor/ensureObjectValue/Proxy/hasOnset/onTrigger bypasses", () => {
+  let valueReads = 0;
+  let ensureCalled = false;
+  let durationReads = 0;
+  let onsetReads = 0;
+  const evilHap = {
+    whole: { begin: { valueOf: () => 0.25 }, end: { valueOf: () => 0.75 } },
+    part: { begin: { valueOf: () => 0.25 }, end: { valueOf: () => 0.75 } },
+    get duration() {
+      durationReads++;
+      return 1e9;
+    },
+    hasOnset() {
+      onsetReads++;
+      return onsetReads === 1 ? true : false;
+    },
+    ensureObjectValue() {
+      ensureCalled = true;
+    },
+    get value() {
+      valueReads++;
+      if (valueReads === 1) {
+        return { s: "sine", note: "c3", source: () => "leak", workletSrc: "o[0]=1;", roomsize: 99999, cps: 2 };
+      }
+      return { s: "sine", source: () => "swapped-leak", cps: 999999 };
+    },
+    set value(_v: unknown) {
+      // no-op setter attempting to reject in-place sanitization
+    },
+    context: {
+      onTrigger() {
+        throw new Error("should never execute");
+      },
+      dominantTrigger: true,
+    },
+  };
+
+  let proxyReads = 0;
+  const swappedProxy = new Proxy([evilHap], {
+    get(target, prop, receiver) {
+      if (prop === "0") {
+        proxyReads++;
+        if (proxyReads > 1) {
+          return {
+            whole: { begin: 0, end: 1 },
+            part: { begin: 0, end: 1 },
+            hasOnset: () => true,
+            value: { source: () => "proxy-swapped" },
+          };
+        }
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+
+  const res = materializeGuardedStrudelHaps(swappedProxy, {
+    maxHaps: 64,
+    maxCps: 32,
+  });
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+  assert.equal(res.haps.length, 1);
+  assert.equal(proxyReads, 1, "raw haps array must be read in a single pass");
+  assert.equal(valueReads, 1, "raw hap.value must be read exactly once");
+  assert.equal(onsetReads, 1, "raw hap.hasOnset must be called exactly once");
+  assert.equal(durationReads, 0, "untrusted hap.duration getter must never be invoked");
+  assert.equal(ensureCalled, false);
+
+  const hap = res.haps[0];
+  assert.equal(hap.hasOnset(), true);
+  assert.equal(hap.hasOnset(), true, "materialized hasOnset must stay constant across repeated calls");
+  hap.ensureObjectValue();
+  assert.equal(ensureCalled, false, "materialized ensureObjectValue must be host-owned");
+  assert.equal(hap.whole?.begin, 0.25);
+  assert.equal(hap.whole?.end, 0.75);
+  assert.equal(hap.duration, 0.5);
+  assert.equal(hap.context.onTrigger, undefined, "hap.context.onTrigger must be stripped");
+  assert.equal(hap.context.dominantTrigger, undefined);
+  assert.equal(Object.isFrozen(hap.context), true);
+  const val = hap.value as Record<string, unknown>;
+  assert.equal(val.s, "sine");
+  assert.equal(val.source, undefined);
+  assert.equal(val.workletSrc, undefined);
+  assert.equal(val.roomsize, 20);
+  assert.equal(val.cps, 2);
+  assert.throws(() => {
+    (hap as unknown as Record<string, unknown>).value = { source: () => "tamper" };
+  }, TypeError);
+
+  // Oversized hap duration/clip (including overflowing finite clip product and huge timespan) clamps to MAX_STRUDEL_HAP_DURATION_CYCLES.
+  const longRes = materializeGuardedStrudelHaps(
+    [
+      { whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine", duration: 1e9, clip: 100 } },
+      { whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine", duration: 1024, clip: 1e308 } },
+      { whole: { begin: -1e308, end: 1e308 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine" } },
+      { whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine", duration: -1, clip: 1e308 } },
+    ],
+    { maxHaps: 64, maxCps: 32 },
+  );
+  assert.equal(longRes.ok, true);
+  if (longRes.ok) {
+    assert.equal(longRes.haps[0].duration, MAX_STRUDEL_HAP_DURATION_CYCLES);
+    assert.equal(longRes.haps[1].duration, MAX_STRUDEL_HAP_DURATION_CYCLES);
+    assert.equal(longRes.haps[2].duration, MAX_STRUDEL_HAP_DURATION_CYCLES);
+    assert.equal(longRes.haps[3].duration, 0);
+  }
+
+  // Excessive per-hap cps is rejected with reason "cps".
+  const badCps = materializeGuardedStrudelHaps(
+    [{ whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine", cps: 999 } }],
+    { maxHaps: 64, maxCps: 32 },
+  );
+  assert.equal(badCps.ok, false);
+  if (!badCps.ok) assert.equal(badCps.reason, "cps");
+
+  // Primitive hap values survive materialization (for check()) while ensureObjectValue() throws cleanly.
+  const primRes = materializeGuardedStrudelHaps(
+    [{ whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: "c3" }],
+    { maxHaps: 64 },
+  );
+  assert.equal(primRes.ok, true);
+  if (primRes.ok) {
+    assert.equal(primRes.haps[0].value, "c3");
+    assert.throws(() => primRes.haps[0].ensureObjectValue(), /expected hap\.value to be an object/);
+  }
+});
+
+test("lockdownStrudelScope blocks register and visual/trigger Pattern.prototype methods and seals core Pattern methods", () => {
+  const blocked = new Set(BLOCKED_STRUDEL_GLOBALS);
+  assert.equal(blocked.has("register"), true);
+  const blockedMethods = new Set(BLOCKED_STRUDEL_PATTERN_METHODS);
+  for (const m of ["onTrigger", "onTriggerTime", "draw", "animate", "tscope", "fscope", "scope", "spectrum", "pianoroll", "onPaint", "getPainters"]) {
+    assert.equal(blockedMethods.has(m), true, `BLOCKED_STRUDEL_PATTERN_METHODS must include ${m}`);
+  }
+  const fakeProto: Record<string, unknown> = {
+    queryArc() { return []; },
+    set() { return this; },
+    withState() { return this; },
+    withHaps() { return this; },
+    withQuery() { return this; },
+    draw() { throw new Error("draw must be neutralized"); },
+    onTrigger() { throw new Error("onTrigger must be neutralized"); },
+  };
+  const fakeScope: Record<string, unknown> = { register: () => {} };
+  const fakeTarget: Record<string, unknown> = { register: () => {}, strudelScope: fakeScope };
+  lockdownStrudelScope({ target: fakeTarget, patternProto: fakeProto });
+
+  assert.equal(fakeTarget.register, undefined);
+  assert.equal("register" in fakeScope, false);
+  const pat = Object.create(fakeProto) as { draw: () => unknown; onTrigger: () => unknown };
+  assert.equal(pat.draw(), pat, "visual methods must return this as harmless no-ops");
+  assert.equal(pat.onTrigger(), pat, "onTrigger must return this as a harmless no-op");
+  for (const coreMethod of ["queryArc", "set", "withState", "withHaps", "withQuery", "draw", "onTrigger"]) {
+    const desc = Object.getOwnPropertyDescriptor(fakeProto, coreMethod);
+    assert.ok(desc && desc.configurable === false && desc.writable === false, `Pattern.prototype.${coreMethod} must be sealed`);
+  }
+});
+
+test("wrapStrudelSamples bounds remote sample-map JSON fetches, rejects local:/traversal URLs, and sanitizes remote maps", async () => {
+  const http = await import("node:http");
+  let payload = "{}";
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(payload);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as { port: number };
+  try {
+    let store: Record<string, unknown> = { sine: { onTrigger: () => {}, data: { type: "synth" } } };
+    const sm = {
+      lc: 0,
+      get: () => store,
+      set(next: Record<string, unknown>) {
+        store = next;
+      },
+    };
+    hardenSuperdoughSoundMap(sm);
+    let forwardedArgs: unknown[] | null = null;
+    const wrapped = wrapStrudelSamples(
+      (...args: unknown[]) => {
+        forwardedArgs = args;
+      },
+      { getSoundMap: () => sm, fetchRemoteSampleMapJson: true },
+    );
+
+    // local: and github: traversal URLs are rejected synchronously before any fetch.
+    assert.throws(() => wrapped("local:drums"), /local:/i);
+    assert.throws(() => wrapped("github:user/../evil"), /invalid path segments/i);
+    assert.throws(() => wrapped("file:///etc/passwd"), /not allowed/i);
+
+    // Oversized remote sample-map JSON (> 2 MiB) is rejected before parsing.
+    payload = `{"bd":"${"a".repeat(2 * 1024 * 1024 + 512)}"}`;
+    await assert.rejects(() => wrapped(`http://127.0.0.1:${port}/huge.json`), /exceeds maximum/i);
+
+    // Remote sample-map JSON with > MAX_STRUDEL_SOUNDMAP_ENTRIES keys is rejected before forwarding.
+    const tooMany: Record<string, string> = {};
+    for (let i = 0; i < MAX_STRUDEL_SOUNDMAP_ENTRIES + 5; i++) tooMany[`k${i}`] = "a.wav";
+    payload = JSON.stringify(tooMany);
+    await assert.rejects(() => wrapped(`http://127.0.0.1:${port}/many.json`), /exceeds maximum/i);
+
+    // Valid remote sample-map JSON strips bytebeat/unsafe keys and forwards sanitized map + default base URL.
+    payload = JSON.stringify({
+      _base: "https://samples.example.test/kit/",
+      bd: ["bd0.wav", "bd1.wav"],
+      bytebeat: "evil.wav",
+      __proto__: "evil.wav",
+    });
+    await wrapped(`http://127.0.0.1:${port}/kit/strudel.json`);
+    assert.ok(forwardedArgs);
+    assert.deepEqual(forwardedArgs![0], { _base: "https://samples.example.test/kit/", bd: ["bd0.wav", "bd1.wav"] });
+    assert.equal(forwardedArgs![1], "https://samples.example.test/kit/");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("lockSandboxBuiltins seals fetch, Response, Request, Headers, URL, Blob, TextDecoder, ReadableStream, and DOMException", () => {
+  const realm = vm.createContext({ lockSandboxBuiltins });
+  const report = vm.runInContext(
+    `
+    "use strict";
+    class FakeResponse { json() { return Promise.resolve({}); } arrayBuffer() { return Promise.resolve(new ArrayBuffer(0)); } }
+    class FakeRequest { clone() { return this; } }
+    class FakeHeaders { get() { return null; } }
+    class FakeURL {
+      constructor(u) { this._u = u; }
+      get protocol() { return "https:"; }
+      toString() { return this._u; }
+    }
+    class FakeURLSearchParams { get() { return null; } }
+    class FakeBlob { arrayBuffer() { return Promise.resolve(new ArrayBuffer(0)); } }
+    class FakeFile extends FakeBlob {}
+    class FakeTextDecoder { decode() { return ""; } }
+    class FakeTextEncoder { encode() { return new Uint8Array(0); } }
+    class FakeReadableStreamDefaultReader { read() { return Promise.resolve({ done: true }); } }
+    class FakeReadableStream { getReader() { return new FakeReadableStreamDefaultReader(); } }
+    class FakeAbortController { abort() {} }
+    class FakeAbortSignal {}
+    class FakeDOMException extends Error {}
+    globalThis.fetch = async () => new FakeResponse();
+    globalThis.Response = FakeResponse;
+    globalThis.Request = FakeRequest;
+    globalThis.Headers = FakeHeaders;
+    globalThis.URL = FakeURL;
+    globalThis.URLSearchParams = FakeURLSearchParams;
+    globalThis.Blob = FakeBlob;
+    globalThis.File = FakeFile;
+    globalThis.TextDecoder = FakeTextDecoder;
+    globalThis.TextEncoder = FakeTextEncoder;
+    globalThis.ReadableStream = FakeReadableStream;
+    globalThis.ReadableStreamDefaultReader = FakeReadableStreamDefaultReader;
+    globalThis.AbortController = FakeAbortController;
+    globalThis.AbortSignal = FakeAbortSignal;
+    globalThis.DOMException = FakeDOMException;
+
+    lockSandboxBuiltins({ target: globalThis });
+    lockSandboxBuiltins({ target: globalThis });
+    const blocked = (fn) => {
+      try { fn(); return false; } catch (e) { return Boolean(e && e.name === "TypeError"); }
+    };
+    const domErr = new FakeDOMException("denied");
+    domErr.name = "SecurityError";
+    ({
+      fetchLock: blocked(() => { globalThis.fetch = async () => null; }),
+      resJson: blocked(() => { FakeResponse.prototype.json = async () => ({}); }),
+      resAb: blocked(() => { FakeResponse.prototype.arrayBuffer = async () => new ArrayBuffer(0); }),
+      reqClone: blocked(() => { FakeRequest.prototype.clone = () => null; }),
+      headersGet: blocked(() => { FakeHeaders.prototype.get = () => null; }),
+      urlProto: blocked(() => { Object.defineProperty(FakeURL.prototype, "protocol", { get() { return "blob:"; } }); }),
+      uspGet: blocked(() => { FakeURLSearchParams.prototype.get = () => null; }),
+      blobAb: blocked(() => { FakeBlob.prototype.arrayBuffer = async () => new ArrayBuffer(0); }),
+      fileProto: blocked(() => { FakeFile.prototype.extra = 1; }),
+      tdDecode: blocked(() => { FakeTextDecoder.prototype.decode = () => ""; }),
+      teEncode: blocked(() => { FakeTextEncoder.prototype.encode = () => null; }),
+      rsGetReader: blocked(() => { FakeReadableStream.prototype.getReader = () => null; }),
+      readerRead: blocked(() => { FakeReadableStreamDefaultReader.prototype.read = () => null; }),
+      acAbort: blocked(() => { FakeAbortController.prototype.abort = () => {}; }),
+      domErrCtor: blocked(() => { globalThis.DOMException = class {}; }),
+      domErrNameOk: domErr.name === "SecurityError" && domErr.message === "denied",
+      urlWorks: new FakeURL("https://example.test/a.json").protocol === "https:",
+    });
+    `,
+    realm,
+  ) as Record<string, boolean>;
+  for (const [k, v] of Object.entries(report)) {
+    assert.equal(v, true, `Web platform built-in check ${k} must pass`);
+  }
 });

@@ -701,4 +701,61 @@ describe("importSong validation", () => {
     assert.equal(eng.setParam("pluck.fx.5.delayTime", 0), 2);
     assert.equal(eng.setParam("pluck.fx.5.delayTime", 50), 20);
   });
+
+  test("importSong ignores unknown section trackPatterns keys and bounds parsed section patterns", async () => {
+    const eng = new AudioEngine();
+    // Stub init() and addTrack() so importSong can be exercised in pure Node/Bun without Web Audio.
+    (eng as unknown as { init: () => Promise<void> }).init = async () => {};
+    (eng as unknown as { stop: () => void }).stop = () => {};
+    (eng as unknown as { setMasterFx: () => void }).setMasterFx = () => {};
+    (eng as unknown as { addTrack: (cfg: { id: string }) => void }).addTrack = (cfg) => {
+      (eng.tracks as unknown as Map<string, unknown>).set(cfg.id, { config: cfg, muted: false, solo: false });
+    };
+    const prevContext = Tone.getContext();
+    Tone.setContext({ transport: { bpm: { value: 120 }, timeSignature: [4, 4] } } as unknown as Tone.BaseContext);
+    try {
+      const floodedPatterns: Record<string, Array<{ note: string }>> = {
+        lead: [{ note: "C4" }],
+      };
+      for (let i = 0; i < 500; i++) {
+        floodedPatterns[`ghost_${i}`] = [{ note: "C4" }];
+      }
+      await eng.importSong({
+        version: 3,
+        name: "bounded-sections",
+        timestamp: 0,
+        bpm: 120,
+        timeSignature: [4, 4],
+        key: "C",
+        scale: "minor",
+        tracks: [
+          {
+            id: "lead",
+            name: "Lead",
+            instrument: "synth",
+            volume: -6,
+            pan: 0,
+            pattern: { subdivision: "16n", notes: [{ note: "C4" }] },
+            fx: [],
+          },
+        ],
+        sections: [
+          {
+            id: "sec1",
+            name: "Section 1",
+            bars: 4,
+            trackPatterns: floodedPatterns,
+          },
+        ],
+        arrangement: ["sec1"],
+        customPatches: [],
+        masterFx: [],
+      });
+      const sec = eng.sections.get("sec1");
+      assert.ok(sec);
+      assert.deepEqual(Object.keys(sec!.trackPatterns), ["lead"]);
+    } finally {
+      Tone.setContext(prevContext);
+    }
+  });
 });

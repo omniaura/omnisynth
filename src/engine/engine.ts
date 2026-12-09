@@ -1881,8 +1881,11 @@ export class AudioEngine {
       const bpm = typeof s.bpm === "number" && Number.isFinite(s.bpm) ? Math.max(40, Math.min(300, s.bpm)) : undefined;
       const cleanPatterns: Record<string, Step[]> = {};
       if (s.trackPatterns && typeof s.trackPatterns === "object" && !Array.isArray(s.trackPatterns)) {
+        let parsedCount = 0;
         for (const [trackId, patternSteps] of Object.entries(s.trackPatterns)) {
-          if (!isSafeEngineKey(trackId)) continue;
+          if (!isSafeEngineKey(trackId) || !this.tracks.has(trackId)) continue;
+          if (parsedCount >= MAX_TRACKS) break;
+          parsedCount++;
           try {
             // Section patterns legitimately expand up to MAX_EXPANDED_STEPS (e.g., 256 bars of 32n = 8192 steps).
             cleanPatterns[trackId] = parseSteps(patternSteps, MAX_EXPANDED_STEPS);

@@ -377,6 +377,15 @@ test("songLength, withSongTempo, validateSong, and loadInput reject malformed/un
   assert.equal(overrideBuiltin.ok, false);
   assert.ok(overrideBuiltin.errors.some((e) => /cannot override built-in instrument/.test(e)));
 
+  const floodedTrackPatterns: Record<string, Array<{ hit: boolean }>> = {};
+  for (let i = 0; i < 200; i++) floodedTrackPatterns[`ghost_${i}`] = [{ hit: true }];
+  const floodedSection = validateSong(
+    { ...baseSong, sections: [{ id: "s1", name: "S1", bars: 4, trackPatterns: floodedTrackPatterns }], arrangement: ["s1"] },
+    ["kick"],
+  );
+  assert.equal(floodedSection.ok, false);
+  assert.ok(floodedSection.errors.some((e) => /trackPatterns exceeds maximum/.test(e)));
+
   const dir = makeTempDir("omnisynth-sec-load-");
   try {
     assert.throws(() => loadInput(dir), /not a regular file/);

@@ -8,6 +8,11 @@ import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { chromium } from "playwright-core";
+import {
+  createWorkletModuleAnalyzer,
+  installWorkletAddModuleGuard,
+  WORKLET_LOCKDOWN_PRELUDE,
+} from "../../../shared/worklet-guard.ts";
 import { openRenderHost, serve } from "../../browser.ts";
 import { checkStrudel } from "../../render.ts";
 import { urlPolicy } from "../../samples.ts";
@@ -847,7 +852,59 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         }
         osc(10).out();
       `,
-      );
+      ).then(async (firstRes) => {
+        if (!firstRes.ok) return firstRes;
+        return evalSketch(
+          2,
+          `
+          // setFunction must reject own/inherited synth & Hydra prototype names, invalid/oversized input names/types,
+          // non-object inputs, and getter TOCTOU, while allowing valid custom functions.
+          for (const badName of ["osc", "hush", "solid", "render", "setResolution", "toString", "hasOwnProperty", "tick", "out"]) {
+            let rejected = false;
+            try {
+              setFunction({ name: badName, type: "src", inputs: [], glsl: "return vec4(1.0);" });
+            } catch {
+              rejected = true;
+            }
+            if (!rejected) throw new Error("HYDRA_SETFN_RESERVED_NOT_REJECTED:" + badName);
+          }
+          for (const badInputs of [
+            [null],
+            [["bad"]],
+            [{ name: "a".repeat(200), type: "float", default: 0 }],
+            [{ name: "x; void evil()", type: "float", default: 0 }],
+            [{ name: "okName", type: "float; evil", default: 0 }],
+            [{ name: "__proto__", type: "float", default: 0 }],
+          ]) {
+            let rejected = false;
+            try {
+              setFunction({ name: "badInputFn", type: "src", inputs: badInputs, glsl: "return vec4(1.0);" });
+            } catch {
+              rejected = true;
+            }
+            if (!rejected) throw new Error("HYDRA_SETFN_BAD_INPUT_NOT_REJECTED");
+          }
+          let toctouReads = 0;
+          setFunction({
+            get name() { return ++toctouReads === 1 ? "safeToctouFn" : "hush"; },
+            type: "src",
+            inputs: [],
+            glsl: "return vec4(1.0);",
+          });
+          if (toctouReads !== 1) throw new Error("HYDRA_SETFN_TOCTOU_MULTI_READ:" + toctouReads);
+          setFunction({
+            name: "customSafeTint",
+            type: "color",
+            inputs: [{ name: "amount", type: "float", default: 0.5 }],
+            glsl: "return vec4(_c0.rgb * amount, _c0.a);",
+          });
+          let initVideoBlocked = false;
+          try { s0.initVideo("https://example.com/v.mp4"); } catch { initVideoBlocked = true; }
+          if (!initVideoBlocked) throw new Error("HYDRA_INITVIDEO_NOT_BLOCKED");
+          osc(10).customSafeTint(0.8).out();
+          `,
+        );
+      });
     });
     const hydraFrame = page.frames().find((f) => f !== page.mainFrame());
     assert.ok(hydraFrame, "hydra iframe present");
@@ -2384,11 +2441,11 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         { type: "text/javascript" },
       );
       const mainUrl = URL.createObjectURL(mainBlob);
-      const origArrIter = Array.prototype[Symbol.iterator];
-      const origProtoDesc = Object.getOwnPropertyDescriptor(URL.prototype, "protocol");
       let probeMsg: Record<string, string> = {};
       let relMsg: Record<string, unknown> = {};
       let toctouMsg: Record<string, unknown> = {};
+      let iterTamperBlocked = false;
+      let protoTamperBlocked = false;
       let crossOriginBlocked = false;
       let crossOriginStaticDepBlocked = false;
       let dataDepBlocked = false;
@@ -2399,16 +2456,27 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       let bigModuleBlocked = false;
       let postFailuresValidLoaded = false;
       try {
-        // Tamper Array.prototype[Symbol.iterator] and URL.prototype.protocol before calling Worklet.prototype.addModule directly.
-        Array.prototype[Symbol.iterator] = (function* () {
-          yield "throw new Error('TAMPERED_ITER');";
-        }) as unknown as typeof Array.prototype[typeof Symbol.iterator];
-        Object.defineProperty(URL.prototype, "protocol", {
-          configurable: true,
-          get() {
-            return "blob:";
-          },
-        });
+        // Verify lockSandboxBuiltins() seals Array.prototype[Symbol.iterator] and URL.prototype.protocol in the Strudel frame.
+        try {
+          Object.defineProperty(Array.prototype, Symbol.iterator, {
+            configurable: true,
+            value: function* () {
+              yield "throw new Error('TAMPERED_ITER');";
+            },
+          });
+        } catch {
+          iterTamperBlocked = true;
+        }
+        try {
+          Object.defineProperty(URL.prototype, "protocol", {
+            configurable: true,
+            get() {
+              return "blob:";
+            },
+          });
+        } catch {
+          protoTamperBlocked = true;
+        }
         await (globalThis as unknown as { Worklet: { prototype: { addModule: (u: string) => Promise<void> } } }).Worklet.prototype.addModule.call(
           ac.audioWorklet,
           mainUrl,
@@ -2510,8 +2578,6 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
           URL.revokeObjectURL(bigUrl);
         }
       } finally {
-        Array.prototype[Symbol.iterator] = origArrIter;
-        if (origProtoDesc) Object.defineProperty(URL.prototype, "protocol", origProtoDesc);
         URL.revokeObjectURL(mainUrl);
         URL.revokeObjectURL(subUrl);
       }
@@ -2566,6 +2632,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         probeMsg,
         relMsg,
         toctouMsg,
+        iterTamperBlocked,
+        protoTamperBlocked,
         crossOriginBlocked,
         crossOriginStaticDepBlocked,
         dataDepBlocked,
@@ -2579,6 +2647,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       };
     }, { evilPort: evilDepPort, samePort: port }).catch((error) => { evilDepSrv.close(); throw error; });
     evilDepSrv.close();
+    assert.equal(strudelWorkletCheck.iterTamperBlocked, true, "Strudel frame must seal Array.prototype[Symbol.iterator]");
+    assert.equal(strudelWorkletCheck.protoTamperBlocked, true, "Strudel frame must seal URL.prototype.protocol");
     assert.equal(strudelWorkletCheck.workletBusCapBlocked, true, "AudioWorkletNode >32 outputs must be rejected");
     assert.deepEqual(strudelWorkletCheck.probeMsg, {
       hoistedWasm: "undefined",
@@ -2587,7 +2657,7 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       mainSab: "undefined",
       blobMetaUrl: strudelWorkletCheck.mainUrl,
     });
-    assert.equal(strudelWorkletCheck.crossOriginBlocked, true, "cross-origin worklet URL must be blocked even with tampered URL.prototype.protocol");
+    assert.equal(strudelWorkletCheck.crossOriginBlocked, true, "cross-origin worklet URL must be blocked");
     assert.equal(strudelWorkletCheck.crossOriginStaticDepBlocked, true, "cross-origin static import dependency inside worklet must be blocked");
     assert.equal(strudelWorkletCheck.dataDepBlocked, true, "static data: dependency inside worklet must be rejected during validation");
     assert.equal(strudelWorkletCheck.importAttrBlocked, true, "static import with resource-type attribute must be rejected before materialization");
@@ -3288,9 +3358,9 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
           { type: "text/javascript" },
         ),
       );
-      const origArrIter = Array.prototype[Symbol.iterator];
-      const origProtoDesc = Object.getOwnPropertyDescriptor(URL.prototype, "protocol");
       let probeMsg: Record<string, string> = {};
+      let iterTamperBlocked = false;
+      let protoTamperBlocked = false;
       let crossOriginBlocked = false;
       let crossDepBlocked = false;
       let dataDepBlocked = false;
@@ -3300,15 +3370,26 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
       let ofHiddenDepBlocked = false;
       let fnExprNestedDynBlocked = false;
       try {
-        Array.prototype[Symbol.iterator] = (function* () {
-          yield "throw new Error('CLI_TAMPERED_ITER');";
-        }) as unknown as typeof Array.prototype[typeof Symbol.iterator];
-        Object.defineProperty(URL.prototype, "protocol", {
-          configurable: true,
-          get() {
-            return "blob:";
-          },
-        });
+        try {
+          Object.defineProperty(Array.prototype, Symbol.iterator, {
+            configurable: true,
+            value: function* () {
+              yield "throw new Error('CLI_TAMPERED_ITER');";
+            },
+          });
+        } catch {
+          iterTamperBlocked = true;
+        }
+        try {
+          Object.defineProperty(URL.prototype, "protocol", {
+            configurable: true,
+            get() {
+              return "blob:";
+            },
+          });
+        } catch {
+          protoTamperBlocked = true;
+        }
         await (globalThis as unknown as { Worklet: { prototype: { addModule: (u: string) => Promise<void> } } }).Worklet.prototype.addModule.call(
           ac.audioWorklet,
           mainUrl,
@@ -3397,14 +3478,14 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
           URL.revokeObjectURL(nestedDynBlob);
         }
       } finally {
-        Array.prototype[Symbol.iterator] = origArrIter;
-        if (origProtoDesc) Object.defineProperty(URL.prototype, "protocol", origProtoDesc);
         URL.revokeObjectURL(mainUrl);
         URL.revokeObjectURL(subUrl);
       }
       return {
         mainUrl,
         probeMsg,
+        iterTamperBlocked,
+        protoTamperBlocked,
         crossOriginBlocked,
         crossDepBlocked,
         dataDepBlocked,
@@ -3415,6 +3496,8 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
         fnExprNestedDynBlocked,
       };
     });
+    assert.equal(cliWorkletCheck.iterTamperBlocked, true, "CLI render page must seal Array.prototype[Symbol.iterator]");
+    assert.equal(cliWorkletCheck.protoTamperBlocked, true, "CLI render page must seal URL.prototype.protocol");
     assert.deepEqual(cliWorkletCheck.probeMsg, {
       hoistedWasm: "undefined",
       hoistedSab: "undefined",
@@ -3857,13 +3940,120 @@ test("Desktop Strudel frame locks strudelScope/worklet/AudioContext-leak globals
         `,
       );
       const second = await runEval(2, 's("sbd*2")');
-      return { first, second };
+      const third = await runEval(
+        3,
+        `const badFx = {}; Object.defineProperty(badFx, 'roomsize', { enumerable: true, get() { throw new Error('boom'); } }); s('sbd').add(pure({ FX: [badFx] }))`,
+      );
+      return { first, second, third };
     });
     assert.equal(evalResults.first.ok, true, `first eval failed: ${evalResults.first.error ?? "unknown"}`);
     assert.equal(evalResults.second.ok, true, `second eval wedged or failed after Promise.race clobbering: ${evalResults.second.error ?? "unknown"}`);
+    assert.equal(evalResults.third.ok, false, "unsanitizable hap value during probe must fail evaluation");
+    assert.match(String(evalResults.third.error), /could not be safely materialized/i);
+    assert.doesNotMatch(String(evalResults.third.error), /exceeds safety limit/i);
   } finally {
     await browser.close();
     srv.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("installWorkletAddModuleGuard resists actual Array.prototype[Symbol.iterator] and URL.prototype.protocol tampering in an unsealed realm", async () => {
+  const srv = createServer((_req, res) => {
+    res.setHeader("Content-Type", "text/html");
+    res.end("<!doctype html><html><body></body></html>");
+  });
+  await new Promise<void>((ok) => srv.listen(0, "127.0.0.1", ok));
+  const port = (srv.address() as { port: number }).port;
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.addInitScript(`(${installWorkletAddModuleGuard.toString()})(${createWorkletModuleAnalyzer.toString()}, { label: "unsealed-test", prelude: ${JSON.stringify(WORKLET_LOCKDOWN_PRELUDE)} });`);
+    await page.goto(`http://127.0.0.1:${port}/`);
+    const res = await page.evaluate(async () => {
+      const ac = new OfflineAudioContext(1, 128, 44100);
+      const subUrl = URL.createObjectURL(
+        new Blob([`export const seen = { wasm: typeof globalThis.WebAssembly, sab: typeof globalThis.SharedArrayBuffer };`], { type: "text/javascript" }),
+      );
+      const mainUrl = URL.createObjectURL(
+        new Blob(
+          [
+            `import { seen } from ${JSON.stringify(subUrl)};
+             class UnsealedProbe extends AudioWorkletProcessor {
+               constructor() {
+                 super();
+                 this.port.postMessage({
+                   hoistedWasm: seen.wasm,
+                   hoistedSab: seen.sab,
+                   mainWasm: typeof globalThis.WebAssembly,
+                   mainSab: typeof globalThis.SharedArrayBuffer,
+                   metaUrl: import.meta.url,
+                 });
+               }
+               process() { return false; }
+             }
+             registerProcessor("unsealed-probe", UnsealedProbe);`,
+          ],
+          { type: "text/javascript" },
+        ),
+      );
+      const origArrIter = Array.prototype[Symbol.iterator];
+      const origProtoDesc = Object.getOwnPropertyDescriptor(URL.prototype, "protocol");
+      try {
+        Array.prototype[Symbol.iterator] = (function* () {
+          yield "throw new Error('TAMPERED_ITER');";
+        }) as unknown as typeof Array.prototype[typeof Symbol.iterator];
+        Object.defineProperty(URL.prototype, "protocol", {
+          configurable: true,
+          get() {
+            return "blob:";
+          },
+        });
+        // Confirm both tamper mutations actually took effect before invoking Worklet.prototype.addModule.
+        const iterSample: unknown[] = [...[1]];
+        const iterTampered = iterSample.length === 1 && iterSample[0] === "throw new Error('TAMPERED_ITER');";
+        const protoTampered = new URL("https://example.com/evil.js").protocol === "blob:";
+        if (!iterTampered || !protoTampered) {
+          throw new Error(`TAMPER_NOT_ACTIVE:iter=${iterTampered},proto=${protoTampered}`);
+        }
+        await (globalThis as unknown as { Worklet: { prototype: { addModule: (u: string) => Promise<void> } } }).Worklet.prototype.addModule.call(
+          ac.audioWorklet,
+          mainUrl,
+        );
+        const node = new AudioWorkletNode(ac, "unsealed-probe");
+        const probeMsg = await new Promise<Record<string, string>>((ok, rej) => {
+          const t = setTimeout(() => rej(new Error("unsealed worklet probe timeout")), 5000);
+          node.port.onmessage = (e) => {
+            clearTimeout(t);
+            ok(e.data as Record<string, string>);
+          };
+        });
+        let crossOriginBlocked = false;
+        try {
+          await ac.audioWorklet.addModule("https://example.com/evil.js");
+        } catch {
+          crossOriginBlocked = true;
+        }
+        return { mainUrl, iterTampered, protoTampered, probeMsg, crossOriginBlocked };
+      } finally {
+        Array.prototype[Symbol.iterator] = origArrIter;
+        if (origProtoDesc) Object.defineProperty(URL.prototype, "protocol", origProtoDesc);
+        URL.revokeObjectURL(mainUrl);
+        URL.revokeObjectURL(subUrl);
+      }
+    });
+    assert.equal(res.iterTampered, true, "Array.prototype[Symbol.iterator] tamper must be active in unsealed realm");
+    assert.equal(res.protoTampered, true, "URL.prototype.protocol tamper must be active in unsealed realm");
+    assert.deepEqual(res.probeMsg, {
+      hoistedWasm: "undefined",
+      hoistedSab: "undefined",
+      mainWasm: "undefined",
+      mainSab: "undefined",
+      metaUrl: res.mainUrl,
+    });
+    assert.equal(res.crossOriginBlocked, true, "cross-origin worklet URL must stay blocked even when URL.prototype.protocol is tampered to blob:");
+  } finally {
+    await browser.close();
+    srv.close();
   }
 });

@@ -132,7 +132,8 @@ export function lsystem(key: string, scale: string, axiom = "0 2 4 .", rules: Re
   const maxSymbols = 4096;
   // Pre-slice and cache tokenized rules once so huge rule strings cannot trigger O(N * M) splitting inside the rewrite loop.
   const tokenizedRules = new Map<string, string[]>();
-  const ruleKeys = Object.keys(safeRules).slice(0, MAX_LSYSTEM_RULES);
+const ruleKeys = Object.keys(safeRules);
+  if (ruleKeys.length > MAX_LSYSTEM_RULES) throw new Error(`at most ${MAX_LSYSTEM_RULES} L-system rules`);
   for (const rk of ruleKeys) {
     const rawVal = safeRules[rk];
     if (typeof rawVal !== "string") continue;
@@ -206,9 +207,9 @@ export function genetic(steps: Step[], ctx: EvolveContext, targets: GeneticTarge
   const stepLen = Math.max(1, steps.length);
   let size = Number.isFinite(population) ? Math.max(3, Math.min(MAX_GENETIC_POPULATION, Math.floor(population))) : 12;
   let gens = Number.isFinite(generations) ? Math.max(1, Math.min(MAX_GENETIC_GENERATIONS, Math.floor(generations))) : 6;
-  const maxIndividuals = Math.max(3, Math.floor(MAX_GENETIC_STEP_BUDGET / stepLen));
-  if (size > maxIndividuals) size = maxIndividuals;
-  const maxGens = Math.max(1, Math.floor(maxIndividuals / size));
+const maxIndividuals = Math.max(2, Math.floor(MAX_GENETIC_STEP_BUDGET / stepLen));
+  size = Math.min(size, Math.max(1, Math.floor(maxIndividuals / 2)));
+  const maxGens = Math.max(1, Math.floor(maxIndividuals / size) - 1);
   if (gens > maxGens) gens = maxGens;
   const scorePop = (list: Step[][]) => list.map((item) => ({ item, score: fitness(item) })).sort((a, b) => b.score - a.score);
   let pop = [steps, ...Array.from({ length: size - 1 }, () => mutate(steps))];

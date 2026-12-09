@@ -343,7 +343,10 @@ export function parseSteps(input: unknown, max = MAX_STEPS): Step[] {
   if (raw.length > max) throw new Error(`notes array exceeds maximum length of ${max} steps`);
   return raw.map((s) => {
     if (s === null || s === "-" || s === "." || s === "~") return { rest: true };
-    if (typeof s === "string") return /^(x|X)$/.test(s) ? { hit: true } : { note: s.slice(0, 32) };
+      if (typeof s === "string") {
+        if (s.length > 32) throw new Error("step note must be a string (<= 32 chars) or an array of up to 16 bounded strings");
+        return /^(x|X)$/.test(s) ? { hit: true } : { note: s };
+      }
     if (typeof s === "number" || typeof s === "boolean") return s ? { hit: true } : { rest: true };
     if (typeof s === "object" && !Array.isArray(s)) {
       const o = s as Record<string, unknown>;

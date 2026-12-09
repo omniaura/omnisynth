@@ -1861,7 +1861,6 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       if (cur === objectProto) break;
       cur = _ObjectGetPrototypeOf(cur);
     }
-    }
   };
 
   if (objectProto) _ReflectApply(_SetAdd, lockedProtos, [objectProto]);

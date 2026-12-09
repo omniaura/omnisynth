@@ -3303,6 +3303,20 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         selSt.remove();
       }
 
+      // Legitimate non-image data:audio/* on HTMLSourceElement.src must be allowed, while
+      // oversized raster PNG bytes disguised as data:audio/* must still be blocked.
+      const mediaSource = document.createElement("source");
+      let mediaSourceAudioOk = false;
+      try {
+        mediaSource.src = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
+        mediaSourceAudioOk = true;
+      } catch {
+        mediaSourceAudioOk = false;
+      }
+      const mediaSourceSpoofedRasterBlocked = mustThrow(() => {
+        mediaSource.src = `data:audio/wav;base64,${hugeB64}`;
+      });
+
       // Benign Range operations on harmless text must continue to work cleanly (proving AbstractRange getters resolve).
       const safeDiv = document.createElement("div");
       const safeTxt = document.createTextNode("hello world");
@@ -3341,6 +3355,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         rangeSurroundSplitDivBlocked,
         styleMoveOutSeparatorBlocked,
         selectionDeleteBlocked,
+        mediaSourceAudioOk,
+        mediaSourceSpoofedRasterBlocked,
         safeRangeOk,
       };
     });
@@ -3371,6 +3387,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       rangeSurroundSplitDivBlocked: true,
       styleMoveOutSeparatorBlocked: true,
       selectionDeleteBlocked: true,
+      mediaSourceAudioOk: true,
+      mediaSourceSpoofedRasterBlocked: true,
       safeRangeOk: true,
     });
     assert.deepEqual(pageErrors, []);

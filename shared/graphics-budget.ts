@@ -2034,9 +2034,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     if (!decoded.ok) {
       throw new _RangeError(`${label} rejected: ${decoded.reason}.`);
     }
-    if (!isRasterImageSignature(decoded.bytes) && (decoded.isSvgMime || looksLikeSvgOrXml(decoded.bytes))) return;
-    if (!isRasterImageSignature(decoded.bytes) && !decoded.isImageMime && !decoded.isCssMime) return;
-    const check = isRasterBytesWithinLimit(decoded.bytes, true);
+    if (decoded.isCssMime) {
+      throw new _RangeError(`${label} rejected: data:text/css URLs are not permitted.`);
+    }
+    const isRaster = isRasterImageSignature(decoded.bytes);
+    if (!isRaster && (decoded.isSvgMime || looksLikeSvgOrXml(decoded.bytes))) return;
+    if (!isRaster && !decoded.isImageMime) return;
     const check = isRasterBytesWithinLimit(decoded.bytes, true);
     if (!check.ok) {
       throw new _RangeError(`${label} rejected: ${check.reason}.`);

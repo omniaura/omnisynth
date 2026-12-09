@@ -1314,6 +1314,8 @@ function validateSoundMapVariantCollection(
         if (totalUrls > MAX_STRUDEL_NOTE_MAP_TOTAL_URLS) {
           return failRange(`samples() note map "${key}" exceeds maximum ${MAX_STRUDEL_NOTE_MAP_TOTAL_URLS} total URLs.`);
         }
+      } else {
+        return failType(`samples() note map "${key}" entries must be URL strings or arrays.`);
       }
     }
     return true;
@@ -2184,7 +2186,7 @@ const ERROR_PROTO_OVERRIDE_SAFE_KEYS = new _Set<PropertyKey>([
   "constructor",
   "name",
   "message",
-  "stack",
+  // stack uses strict accessor locking because override-safe locking skips accessors.
   "toString",
   "valueOf",
   "toLocaleString",

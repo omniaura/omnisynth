@@ -2,7 +2,7 @@
   "name": "omnisynth",
   "private": true,
   "productName": "OmniSynth",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "LLM-native DAW for electronic music: multimodal prompts in, synthesis out.",
   "type": "module",
   "main": "dist-electron/main.js",

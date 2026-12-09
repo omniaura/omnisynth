@@ -30,6 +30,9 @@ const _String = String;
 const _Boolean = Boolean;
 const _RangeError = RangeError;
 const _TypeError = TypeError;
+const _Error = Error;
+const _Set = Set;
+const _SetHas = Set.prototype.has;
 const _isFinite = Number.isFinite;
 const _ArrayIsArray = Array.isArray;
 const _ArrayBufferIsView = ArrayBuffer.isView;
@@ -43,15 +46,18 @@ const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ObjectKeys = Object.keys;
+const _ObjectPreventExtensions = Object.preventExtensions;
 const _Proxy = Proxy;
 const _ReflectApply = Reflect.apply;
 const _ReflectConstruct = Reflect.construct;
+const _ReflectOwnKeys = Reflect.ownKeys;
 const _Uint8Array = Uint8Array;
 const _u8Subarray = Uint8Array.prototype.subarray;
 const _DataView = DataView;
 const _dvGetFloat64 = DataView.prototype.getFloat64;
 const _Float32Array = typeof Float32Array === "function" ? Float32Array : undefined;
 const _SymbolIterator = Symbol.iterator;
+const _SymbolHasInstance = Symbol.hasInstance;
 const _ArrayBufferProto = ArrayBuffer.prototype;
 const _abByteLengthGet = _ObjectGetOwnPropertyDescriptor(_ArrayBufferProto, "byteLength")?.get;
 const _typedArrayProto = typeof Uint8Array !== "undefined" ? (_ObjectGetPrototypeOf(Uint8Array.prototype) as object | null) : null;
@@ -1638,6 +1644,8 @@ export interface InstallAudioGuardOptions {
   OfflineAudioContextCtor?: typeof OfflineAudioContext;
   /** Optional host hook invoked after a validated ConvolverNode.buffer assignment succeeds. */
   onConvolverBufferSet?: (node: ConvolverNode, value: AudioBuffer | null) => void;
+  /** AudioWorklet processor names blocked from instantiation via `new AudioWorkletNode(ctx, name, ...)`. */
+  blockedWorkletProcessors?: readonly string[];
 }
 
 /**
@@ -1664,6 +1672,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const maxParamTimelineEvents = opts.maxParamTimelineEvents ?? MAX_AUDIOPARAM_TIMELINE_EVENTS;
   const maxLiveAudioContexts = opts.maxLiveAudioContexts ?? MAX_LIVE_AUDIO_CONTEXTS;
   const onConvolverBufferSet = opts.onConvolverBufferSet;
+  const blockedWorkletSet = opts.blockedWorkletProcessors?.length ? new _Set<string>(opts.blockedWorkletProcessors) : null;
   const soundfontNullOnError = _Boolean(opts.soundfontNullOnError);
   const budget = createAudioSampleBudget({ maxSamples });
 
@@ -2165,20 +2174,48 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     const adjDesc = _ObjectGetOwnPropertyDescriptor(proto, "adjustLength");
     if (adjDesc && typeof adjDesc.value === "function" && adjDesc.configurable !== false) {
       const origAdjustLength = adjDesc.value as (...args: unknown[]) => AudioBuffer;
+      const audioBufProto = typeof AudioBuffer !== "undefined" ? AudioBuffer.prototype : undefined;
+      const abSrGet = audioBufProto ? _ObjectGetOwnPropertyDescriptor(audioBufProto, "sampleRate")?.get : undefined;
+      const abLenGet = audioBufProto ? _ObjectGetOwnPropertyDescriptor(audioBufProto, "length")?.get : undefined;
+      const abChGet = audioBufProto ? _ObjectGetOwnPropertyDescriptor(audioBufProto, "numberOfChannels")?.get : undefined;
       _ObjectDefineProperty(proto, "adjustLength", {
         configurable: false,
         writable: false,
         enumerable: adjDesc.enumerable ?? true,
         value(this: BaseAudioContext, duration: unknown, buffer: unknown, speed?: unknown, offsetAmount?: unknown) {
-          const d = _Number(duration);
-          const clampedDuration = _isFinite(d) ? _MathMax(0, _MathMin(maxDelaySeconds, d)) : 0;
-          const fwd =
-            arguments.length >= 4
-              ? [clampedDuration, buffer, speed, offsetAmount]
-              : arguments.length === 3
-                ? [clampedDuration, buffer, speed]
-                : [clampedDuration, buffer];
-          return _ReflectApply(origAdjustLength, this, fwd);
+          if (!buffer || typeof buffer !== "object") {
+            throw new _TypeError("BaseAudioContext.adjustLength requires an AudioBuffer.");
+          }
+          const sr = abSrGet
+            ? _Number(_ReflectApply(abSrGet, buffer, []))
+            : _Number((buffer as { sampleRate?: unknown }).sampleRate);
+          const len = abLenGet
+            ? _Number(_ReflectApply(abLenGet, buffer, []))
+            : _Number((buffer as { length?: unknown }).length);
+          const ch = abChGet
+            ? _Number(_ReflectApply(abChGet, buffer, []))
+            : _Number((buffer as { numberOfChannels?: unknown }).numberOfChannels);
+          if (
+            !_isFinite(sr) ||
+            sr < 3000 ||
+            sr > 768_000 ||
+            !_isFinite(len) ||
+            len < 1 ||
+            len > budget.maxSamples ||
+            !_isFinite(ch) ||
+            ch < 1 ||
+            ch > 32
+          ) {
+            throw new _RangeError("BaseAudioContext.adjustLength buffer dimensions exceed safety limits.");
+          }
+          const maxDur = _MathMin(maxDelaySeconds, len / sr);
+          const d = duration === undefined ? _MathMin(2, maxDur) : _Number(duration);
+          const clampedDuration = _isFinite(d) ? _MathMax(0, _MathMin(maxDur, d)) : _MathMin(2, maxDur);
+          const rawSpeed = speed === undefined ? 1 : _Number(speed);
+          const safeSpeed = _isFinite(rawSpeed) && rawSpeed !== 0 ? _MathMax(-16, _MathMin(16, rawSpeed)) : 1;
+          const rawOffset = offsetAmount === undefined ? 0 : _Number(offsetAmount);
+          const safeOffset = _isFinite(rawOffset) ? _MathMax(0, _MathMin(1, rawOffset)) : 0;
+          return _ReflectApply(origAdjustLength, this, [clampedDuration, buffer, safeSpeed, safeOffset]);
         },
       });
     }
@@ -2915,6 +2952,9 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         if (argArray.length < 2) return _ReflectConstruct(target, argArray, nt) as AudioWorkletNode;
         const ctx = argArray[0];
         const name = _String(argArray[1]);
+        if (blockedWorkletSet && _ReflectApply(_SetHas, blockedWorkletSet, [name])) {
+          throw new _Error(`AudioWorkletNode processor "${name}" is blocked in untrusted audio sandboxes.`);
+        }
         let numIn = 1;
         let numOut = 1;
         let outChTotal: number | null = null;
@@ -3111,6 +3151,222 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   }
 
   return budget;
+}
+
+const WEB_AUDIO_LOCKED_INTERFACES: readonly string[] = [
+  "BaseAudioContext",
+  "AudioContext",
+  "webkitAudioContext",
+  "OfflineAudioContext",
+  "webkitOfflineAudioContext",
+  "AudioNode",
+  "AudioScheduledSourceNode",
+  "AudioParam",
+  "AudioParamMap",
+  "AudioBuffer",
+  "AudioWorklet",
+  "AudioWorkletNode",
+  "AudioDestinationNode",
+  "AudioListener",
+  "GainNode",
+  "ConstantSourceNode",
+  "OscillatorNode",
+  "AudioBufferSourceNode",
+  "BiquadFilterNode",
+  "IIRFilterNode",
+  "StereoPannerNode",
+  "PannerNode",
+  "DynamicsCompressorNode",
+  "DelayNode",
+  "ConvolverNode",
+  "WaveShaperNode",
+  "AnalyserNode",
+  "ChannelMergerNode",
+  "ChannelSplitterNode",
+  "PeriodicWave",
+  "ScriptProcessorNode",
+  "MediaElementAudioSourceNode",
+  "MediaStreamAudioSourceNode",
+  "MediaStreamAudioDestinationNode",
+  "MediaStreamTrackAudioSourceNode",
+  "AudioProcessingEvent",
+  "OfflineAudioCompletionEvent",
+  "MessagePort",
+];
+
+function lockOwnDescriptor(target: object, key: PropertyKey): void {
+  const desc = _ObjectGetOwnPropertyDescriptor(target, key);
+  if (!desc || desc.configurable === false) return;
+  if ("value" in desc) {
+    _ObjectDefineProperty(target, key, {
+      value: desc.value,
+      writable: false,
+      configurable: false,
+      enumerable: desc.enumerable ?? false,
+    });
+  } else {
+    _ObjectDefineProperty(target, key, {
+      get: desc.get,
+      set: desc.set,
+      configurable: false,
+      enumerable: desc.enumerable ?? false,
+    });
+  }
+}
+
+export interface LockWebAudioPrototypesOptions {
+  /** Global object to lock down (defaults to `globalThis`; overrideable for isolated unit tests). */
+  target?: Record<string, unknown>;
+}
+
+/**
+ * Freeze/seal native Web Audio constructors, prototypes, and `EventTarget` listener methods
+ * AFTER host wrappers (`installAudioAllocationGuards`, `createReverb`, `onended`/`addEventListener`)
+ * have been installed, preventing untrusted Strudel/music code from hooking Web Audio factories
+ * or node methods to steal the host `AudioContext` / `OfflineAudioContext` or intercept
+ * `AudioWorklet` message ports.
+ *
+ * `AudioNode.prototype.connect` is locked via a brand-checked non-configurable accessor so
+ * legitimate `AudioNode` subclasses that assign `this.connect = ...` inside their constructor
+ * (such as Superdough's `FeedbackDelayNode`) continue to work on genuine `AudioNode` instances
+ * while writes to `AudioNode.prototype` or any subclass prototype fail with `TypeError`.
+ *
+ * Idempotent and safe to call multiple times.
+ */
+export function lockWebAudioPrototypes(opts: LockWebAudioPrototypesOptions = {}): void {
+  const target = opts.target ?? (globalThis as Record<string, unknown>);
+
+  const lockedProtos = new _Set<object>();
+  const ctorsToSeal: object[] = [];
+  for (let i = 0; i < WEB_AUDIO_LOCKED_INTERFACES.length; i++) {
+    const name = WEB_AUDIO_LOCKED_INTERFACES[i];
+    const ctor = target[name];
+    if (typeof ctor !== "function") continue;
+    lockOwnDescriptor(target, name);
+    ctorsToSeal[ctorsToSeal.length] = ctor;
+    const proto = (ctor as { prototype?: unknown }).prototype;
+    if (proto && typeof proto === "object") {
+      lockedProtos.add(proto);
+    }
+  }
+
+  // Lock Function.prototype[Symbol.hasInstance] so `instanceof` checks on sealed Web Audio
+  // constructors (e.g. `ac instanceof OfflineAudioContext`, `node instanceof AudioNode`) cannot
+  // be intercepted even if `lockWebAudioPrototypes()` runs standalone.
+  const fnCtor = target.Function as { prototype?: object } | undefined;
+  if (fnCtor?.prototype && (typeof fnCtor.prototype === "function" || typeof fnCtor.prototype === "object")) {
+    lockOwnDescriptor(fnCtor.prototype, _SymbolHasInstance);
+  }
+
+  const lockPrototypeMethodAllowingInstanceOverride = (
+    proto: object,
+    key: string,
+    isAllowedInstance: (receiver: object) => boolean,
+  ): void => {
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, key);
+    if (!desc || desc.configurable === false || typeof desc.value !== "function") return;
+    const orig = desc.value;
+    _ObjectDefineProperty(proto, key, {
+      configurable: false,
+      enumerable: desc.enumerable ?? true,
+      get() {
+        return orig;
+      },
+      set(this: unknown, value: unknown) {
+        if (!this || typeof this !== "object" || !isAllowedInstance(this)) {
+          throw new _TypeError(`Cannot assign to read-only property '${key}'.`);
+        }
+        _ObjectDefineProperty(this, key, {
+          value,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        });
+      },
+    });
+  };
+
+  // Lock EventTarget constructor, prototype (including preventExtensions so untrusted code cannot
+  // install setters like `feedbackGain`/`duration` on EventTarget.prototype to steal live AudioNodes
+  // or the host AudioContext), and listener methods (allowing instance-level overrides on concrete
+  // instances for Tone.js / standardized-audio-context compatibility).
+  const eventTargetCtor = target.EventTarget;
+  if (typeof eventTargetCtor === "function") {
+    lockOwnDescriptor(target, "EventTarget");
+    ctorsToSeal[ctorsToSeal.length] = eventTargetCtor;
+    const etProto = (eventTargetCtor as { prototype?: unknown }).prototype;
+    if (etProto && typeof etProto === "object") {
+      lockOwnDescriptor(etProto, "constructor");
+      lockOwnDescriptor(etProto, "dispatchEvent");
+      const isConcreteEventTargetInstance = (receiver: object): boolean => {
+        if (receiver === etProto || _ReflectApply(_SetHas, lockedProtos, [receiver])) return false;
+        const ownCtor = _ObjectGetOwnPropertyDescriptor(receiver, "constructor")?.value;
+        if (typeof ownCtor === "function" && (ownCtor as { prototype?: unknown }).prototype === receiver) return false;
+        return true;
+      };
+      lockPrototypeMethodAllowingInstanceOverride(etProto, "addEventListener", isConcreteEventTargetInstance);
+      lockPrototypeMethodAllowingInstanceOverride(etProto, "removeEventListener", isConcreteEventTargetInstance);
+      // Chromium exposes EventTarget.prototype.when (Observable API), which collides with
+      // Strudel's `evalScope()` assigning `globalThis.when = ...` on Window (an EventTarget).
+      lockPrototypeMethodAllowingInstanceOverride(etProto, "when", isConcreteEventTargetInstance);
+      const etKeys = _ReflectOwnKeys(etProto);
+      for (let i = 0; i < etKeys.length; i++) {
+        lockOwnDescriptor(etProto, etKeys[i]);
+      }
+      _ObjectPreventExtensions(etProto);
+    }
+  }
+
+  // Lock `AudioNode.prototype.{connect,disconnect}` and `AudioScheduledSourceNode.prototype.{start,stop}`
+  // via brand-checked non-configurable accessors so genuine AudioNode instances (e.g. Superdough's
+  // FeedbackDelayNode and Tone.js / standardized-audio-context instance wrappers) can set own methods
+  // while prototype mutations and subclass-prototype shadowing throw TypeError.
+  const audioNodeCtor = target.AudioNode;
+  const audioNodeProto =
+    typeof audioNodeCtor === "function" ? (audioNodeCtor as { prototype?: unknown }).prototype : undefined;
+  let isConcreteAudioNodeInstance = (receiver: object): boolean => !_ReflectApply(_SetHas, lockedProtos, [receiver]);
+  if (audioNodeProto && typeof audioNodeProto === "object") {
+    const contextDesc = _ObjectGetOwnPropertyDescriptor(audioNodeProto, "context");
+    const nativeContextGet = typeof contextDesc?.get === "function" ? contextDesc.get : null;
+    if (nativeContextGet) {
+      isConcreteAudioNodeInstance = (receiver: object): boolean => {
+        try {
+          _ReflectApply(nativeContextGet, receiver, []);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+    }
+    lockPrototypeMethodAllowingInstanceOverride(audioNodeProto, "connect", isConcreteAudioNodeInstance);
+    lockPrototypeMethodAllowingInstanceOverride(audioNodeProto, "disconnect", isConcreteAudioNodeInstance);
+  }
+  const scheduledCtor = target.AudioScheduledSourceNode;
+  const scheduledProto =
+    typeof scheduledCtor === "function" ? (scheduledCtor as { prototype?: unknown }).prototype : undefined;
+  if (scheduledProto && typeof scheduledProto === "object") {
+    lockPrototypeMethodAllowingInstanceOverride(scheduledProto, "start", isConcreteAudioNodeInstance);
+    lockPrototypeMethodAllowingInstanceOverride(scheduledProto, "stop", isConcreteAudioNodeInstance);
+  }
+
+  for (const proto of lockedProtos) {
+    const keys = _ReflectOwnKeys(proto);
+    for (let i = 0; i < keys.length; i++) {
+      lockOwnDescriptor(proto, keys[i]);
+    }
+    _ObjectPreventExtensions(proto);
+  }
+
+  // Seal every Web Audio and EventTarget constructor itself (blocking `Object.defineProperty(Ctor, Symbol.hasInstance, ...)`
+  // and `Object.setPrototypeOf(Ctor, ...)` from intercepting `instanceof` checks on live host contexts/nodes/params).
+  for (let i = 0; i < ctorsToSeal.length; i++) {
+    const ctor = ctorsToSeal[i];
+    const keys = _ReflectOwnKeys(ctor);
+    for (let j = 0; j < keys.length; j++) {
+      lockOwnDescriptor(ctor, keys[j]);
+    }
+    _ObjectPreventExtensions(ctor);
+  }
 }
 
 // --- Overlapping look-ahead onset deduplication for Strudel's live Cyclist guard ---

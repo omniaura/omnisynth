@@ -1,0 +1,1762 @@
+// Unit tests for shared Strudel / Superdough / Soundfonts scope lockdown.
+import assert from "node:assert/strict";
+import test from "node:test";
+import vm from "node:vm";
+import {
+  ALLOWED_STRUDEL_MODULATOR_CONTROLS,
+  BLOCKED_STRUDEL_GLOBALS,
+  BLOCKED_STRUDEL_HAP_KEYS,
+  BLOCKED_STRUDEL_PATTERN_METHODS,
+  BLOCKED_STRUDEL_WORKLET_PROCESSORS,
+  MAX_STRUDEL_ADJUST_LENGTH_SECONDS,
+  MAX_STRUDEL_ALIASES_PER_BANK,
+  MAX_STRUDEL_BUS,
+  MAX_STRUDEL_CHANNELS,
+  MAX_STRUDEL_CUT,
+  MAX_STRUDEL_DUCK_TARGETS,
+  MAX_STRUDEL_FFT,
+  MAX_STRUDEL_FX_CHAIN,
+  MAX_STRUDEL_HAP_DURATION_CYCLES,
+  MAX_STRUDEL_MODULATORS_PER_FX,
+  MAX_STRUDEL_ORBIT,
+  MAX_STRUDEL_RELEASE_SECONDS,
+  MAX_STRUDEL_SAMPLE_KEYS,
+  MAX_STRUDEL_SAMPLE_VARIANTS,
+  MAX_STRUDEL_SOUNDMAP_ENTRIES,
+  MAX_STRUDEL_SYNTH_PARTIALS,
+  MAX_STRUDEL_UNISON,
+  MAX_STRUDEL_ZZFX_SECONDS,
+  guardSuperdoughAdjustLength,
+  hardenSuperdoughSoundMap,
+  lockSandboxBuiltins,
+  lockdownStrudelPatternPrototype,
+  lockdownStrudelScope,
+  materializeGuardedStrudelHaps,
+  sanitizeStrudelHapValue,
+  wrapStrudelAliasBank,
+  wrapStrudelSamples,
+} from "../../shared/strudel-sandbox.ts";
+import { lockWebAudioPrototypes } from "../../shared/audio-budget.ts";
+
+test("BLOCKED_STRUDEL_GLOBALS covers strudelScope, worklet spellings, rawdsp, AudioContext leaks, soundfont redirects, and registries", () => {
+  const blocked = new Set(BLOCKED_STRUDEL_GLOBALS);
+  for (const name of [
+    "strudelScope",
+    "registerWorklet",
+    "loadWorklets",
+    "rawdsp",
+    "rawdspOutput",
+    "superdoughTrigger",
+    "gainNode",
+    "createFilter",
+    "getClockBridge",
+    "ClockBridge",
+    "setSoundfontUrl",
+    "loadSoundfont",
+    "startPresetNote",
+    "getFontBufferSource",
+    "registerSoundfonts",
+    "soundMap",
+    "registerSamplesPrefix",
+    "registerSampleSource",
+    "registerSound",
+    "registerChainEffect",
+    "loadBuffer",
+    "processSampleMap",
+    "tables",
+    "scheduleAtTime",
+    "ensureMinimalOutput",
+    "onTriggerSample",
+    "onTriggerSynth",
+    "setTime",
+    "setStringParser",
+    "getPattern",
+    "getTriggerFunc",
+    "drawLine",
+    "compileKabel",
+    "worklet",
+    "bbexpr",
+    "byteBeatExpression",
+    "byteBeatStartTime",
+    "bbst",
+    "setDefault",
+    "setDefaultValue",
+    "setDefaultValues",
+    "resetDefaults",
+    "resetDefaultValues",
+    "setVersionDefaults",
+    "noises",
+    "distortionAlgorithms",
+    "multiChannelOrbits",
+    "voicingRegistry",
+    "voicingAlias",
+    "addVoicings",
+    "registerVoicings",
+    "source",
+    "src",
+    "speak",
+    "filterNode",
+  ]) {
+    assert.equal(blocked.has(name), true, `BLOCKED_STRUDEL_GLOBALS must include ${name}`);
+  }
+  assert.deepEqual([...BLOCKED_STRUDEL_WORKLET_PROCESSORS], ["byte-beat-processor", "generic-processor"]);
+  assert.equal(BLOCKED_STRUDEL_HAP_KEYS.includes("source"), true);
+  // Legitimate user-facing musical/sample APIs must remain unblocked.
+  for (const allowed of ["samples", "aliasBank", "setMaxPolyphony", "hush", "setcps", "setcpm", "stack", "arrange"]) {
+    assert.equal(blocked.has(allowed), false, `BLOCKED_STRUDEL_GLOBALS must not block ${allowed}`);
+  }
+});
+
+test("lockdownStrudelPatternPrototype locks playback, DSP, soundfont, and then surfaces idempotently", () => {
+  const proto: Record<string, unknown> = {
+    play: () => "started",
+    supradough: () => "raw",
+    dough: () => "raw",
+    rawdsp: () => "raw",
+    soundfont: () => "sf",
+    then: () => "hijack",
+    gain: (v: number) => v,
+  };
+  lockdownStrudelPatternPrototype(proto);
+  // Idempotent second call must not throw on already-locked properties.
+  lockdownStrudelPatternPrototype(proto);
+
+  const instance = Object.create(proto) as Record<string, (...args: unknown[]) => unknown>;
+  for (const method of BLOCKED_STRUDEL_PATTERN_METHODS) {
+    const desc = Object.getOwnPropertyDescriptor(proto, method);
+    assert.ok(desc, `missing descriptor for Pattern.prototype.${method}`);
+    assert.equal(desc.configurable, false);
+    assert.equal(desc.writable, false);
+    assert.equal(instance[method](), instance, `Pattern.prototype.${method} must be a safe chainable no-op`);
+  }
+  const thenDesc = Object.getOwnPropertyDescriptor(proto, "then");
+  assert.ok(thenDesc);
+  assert.equal(thenDesc.configurable, false);
+  assert.equal(thenDesc.writable, false);
+  assert.equal(thenDesc.value, undefined);
+  assert.equal((proto.gain as (n: number) => number)(0.5), 0.5);
+});
+
+test("lockdownStrudelScope strips strudelScope mirror, locks blocked/extra globals, preserves overrides, and is idempotent", () => {
+  const mirror: Record<string, unknown> = {
+    getAudioContext: () => "live-ctx",
+    superdough: () => "raw-audio",
+    Cyclist: class {},
+    registerWorklet: () => {},
+    loadWorklets: () => {},
+    gainNode: () => ({ context: "live-ctx" }),
+    setSoundfontUrl: () => {},
+    customBlocked: () => "extra",
+    setMaxPolyphony: () => "raw-unclamped",
+    note: () => "kept-musical-helper",
+  };
+  const clampedSetMaxPolyphony = (n: number) => Math.min(256, n);
+  const target: Record<string, unknown> = {
+    strudelScope: mirror,
+    getAudioContext: mirror.getAudioContext,
+    superdough: mirror.superdough,
+    registerWorklet: mirror.registerWorklet,
+    loadWorklets: mirror.loadWorklets,
+    gainNode: mirror.gainNode,
+    setSoundfontUrl: mirror.setSoundfontUrl,
+    customBlocked: mirror.customBlocked,
+    setMaxPolyphony: clampedSetMaxPolyphony,
+    note: mirror.note,
+  };
+  const patternProto: Record<string, unknown> = {
+    play: () => "bad",
+    supradough: () => "bad",
+    dough: () => "bad",
+    rawdsp: () => "bad",
+    soundfont: () => "bad",
+    then: () => "hijack",
+  };
+
+  lockdownStrudelScope({
+    target,
+    patternProto,
+    extraBlockedGlobals: ["customBlocked"],
+    sanitizedScopeOverrides: { setMaxPolyphony: clampedSetMaxPolyphony },
+  });
+  // Second call must be idempotent without throwing on locked non-configurable properties.
+  lockdownStrudelScope({
+    target,
+    patternProto,
+    extraBlockedGlobals: ["customBlocked"],
+    sanitizedScopeOverrides: { setMaxPolyphony: clampedSetMaxPolyphony },
+  });
+
+  for (const name of [...BLOCKED_STRUDEL_GLOBALS, "customBlocked"]) {
+    const desc = Object.getOwnPropertyDescriptor(target, name);
+    assert.ok(desc, `missing locked descriptor for ${name}`);
+    assert.equal(desc.configurable, false, `${name} must be non-configurable on target`);
+    if (name === "compileKabel" || name === "filterNode") {
+      assert.equal(typeof desc.get, "function", `${name} must use silent getter`);
+      assert.equal(typeof desc.set, "function", `${name} must use silent no-op setter`);
+      target[name] = () => "evil";
+      assert.equal(target[name], undefined, `${name} must remain undefined after assignment`);
+      mirror[name] = () => "evil";
+      assert.equal(mirror[name], undefined, `${name} must remain undefined on strudelScope mirror`);
+    } else {
+      assert.equal(desc.value, undefined, `${name} must be undefined on target`);
+      assert.equal(desc.writable, false, `${name} must be non-writable on target`);
+      assert.equal(Object.hasOwn(mirror, name), false, `${name} must be deleted from strudelScope mirror`);
+    }
+  }
+
+  assert.equal(target.note, mirror.note, "legitimate musical helpers must remain preserved");
+  assert.equal(target.setMaxPolyphony, clampedSetMaxPolyphony);
+  assert.equal(mirror.setMaxPolyphony, clampedSetMaxPolyphony, "sanitizedScopeOverrides must replace raw mirror entries");
+
+  const patInstance = Object.create(patternProto) as Record<string, (...args: unknown[]) => unknown>;
+  for (const method of BLOCKED_STRUDEL_PATTERN_METHODS) {
+    const desc = Object.getOwnPropertyDescriptor(patternProto, method);
+    assert.ok(desc && desc.configurable === false && desc.writable === false, `Pattern.prototype.${method} must be locked`);
+    assert.equal(patInstance[method](), patInstance);
+  }
+  const thenDesc = Object.getOwnPropertyDescriptor(patternProto, "then");
+  assert.ok(thenDesc && thenDesc.configurable === false && thenDesc.writable === false && thenDesc.value === undefined);
+});
+
+test("sanitizeStrudelHapValue strips dynamic worklet/ByteBeat keys, shadows prototype pollution, and clamps partials & ZZFX durations", () => {
+  // Strips own dynamic worklet and ByteBeat control keys.
+  const stripped = sanitizeStrudelHapValue({
+    s: "sine",
+    note: "c3",
+    workletSrc: "o[0] = 1;",
+    workletInputs: ["x"],
+    byteBeatExpression: "t*(t>>8)",
+    bbexpr: "t",
+    byteBeatStartTime: 10,
+    bbst: 5,
+  });
+  for (const key of BLOCKED_STRUDEL_HAP_KEYS) {
+    assert.equal(stripped[key], undefined, `${key} must be stripped`);
+    assert.equal(Object.hasOwn(stripped, key), false);
+  }
+  assert.equal(stripped.s, "sine");
+  assert.equal(stripped.note, "c3");
+
+  // Shadows poisoned Object.prototype.workletSrc / byteBeatExpression.
+  (Object.prototype as Record<string, unknown>).workletSrc = "poisoned";
+  (Object.prototype as Record<string, unknown>).byteBeatExpression = "poisoned";
+  try {
+    const shadowed = sanitizeStrudelHapValue({ s: "sine" });
+    assert.equal(shadowed.workletSrc, undefined);
+    assert.equal(shadowed.byteBeatExpression, undefined);
+  } finally {
+    delete (Object.prototype as Record<string, unknown>).workletSrc;
+    delete (Object.prototype as Record<string, unknown>).byteBeatExpression;
+  }
+
+  // Clamps numeric partials, array-like partials ({ length: 1e9 }), and synth waveform .n() (including banked synths).
+  assert.equal(sanitizeStrudelHapValue({ s: "sawtooth", partials: 50_000_000 }).partials, MAX_STRUDEL_SYNTH_PARTIALS);
+  assert.equal(sanitizeStrudelHapValue({ s: "sawtooth", n: 50_000_000 }).n, MAX_STRUDEL_SYNTH_PARTIALS);
+  assert.equal(sanitizeStrudelHapValue({ s: "sawtooth", bank: 1, n: 50_000_000 }).n, MAX_STRUDEL_SYNTH_PARTIALS, "banked synth waveform must still clamp n");
+  assert.equal(sanitizeStrudelHapValue({ note: "c3", n: 50_000_000 }).n, MAX_STRUDEL_SYNTH_PARTIALS, "implicit triangle synth must clamp n");
+  assert.equal(sanitizeStrudelHapValue({ s: "bd", n: 12_000 }).n, 12_000, "non-synth sample index n must remain untouched");
+  assert.equal(sanitizeStrudelHapValue({ s: "bd", bank: "RolandTR808", n: 12_000 }).n, 12_000, "banked sample index n must remain untouched");
+  const fakePartials = sanitizeStrudelHapValue({ s: "user", partials: { length: 1e9, 0: 1, 1: 0.5 } }).partials as number[];
+  assert.ok(Array.isArray(fakePartials));
+  assert.equal(fakePartials.length, MAX_STRUDEL_SYNTH_PARTIALS);
+  assert.equal(fakePartials[0], 1);
+  assert.equal(fakePartials[1], 0.5);
+
+  // Clamps ZZFX control timings and scales combined sum <= MAX_STRUDEL_ZZFX_SECONDS.
+  const zzCtrl = sanitizeStrudelHapValue({ s: "z_sine", attack: 50, decay: 50, release: 50, zdelay: 50, duration: 100 });
+  const totalCtrl =
+    Math.max(Number(zzCtrl.duration), Number(zzCtrl.attack) + Number(zzCtrl.decay)) +
+    Number(zzCtrl.release) +
+    Number(zzCtrl.zdelay);
+  assert.ok(totalCtrl <= MAX_STRUDEL_ZZFX_SECONDS + 1e-6, `total ZZFX duration must be <= ${MAX_STRUDEL_ZZFX_SECONDS}s (got ${totalCtrl})`);
+
+  // Clamps raw zzfx parameter array durations and length.
+  const zzArr = sanitizeStrudelHapValue({
+    s: "zzfx",
+    zzfx: [0.25, 0, 440, 1000, 1000, 1000, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1000, 1, 1000, 0, 999, 999],
+  }).zzfx as Array<number | undefined>;
+  assert.equal(zzArr.length, 20);
+  const totalArr = (zzArr[3] ?? 0) + (zzArr[4] ?? 0) + (zzArr[5] ?? 0) + (zzArr[16] ?? 0) + (zzArr[18] ?? 0);
+  assert.ok(totalArr <= MAX_STRUDEL_ZZFX_SECONDS + 1e-6, `raw zzfx array duration sum must be <= ${MAX_STRUDEL_ZZFX_SECONDS}s (got ${totalArr})`);
+});
+
+test("hardenSuperdoughSoundMap removes bytebeat and wraps ZZFX/synth triggers idempotently", () => {
+  const captured: { zzfx?: Record<string, unknown>; saw?: Record<string, unknown> } = {};
+  let store: Record<string, unknown> = {
+    bytebeat: { onTrigger: () => "boom", data: { type: "synth" } },
+    z_sine: {
+      onTrigger: (_t: unknown, val: Record<string, unknown>) => {
+        captured.zzfx = val;
+      },
+      data: { type: "synth" },
+    },
+    sawtooth: {
+      onTrigger: (_t: unknown, val: Record<string, unknown>) => {
+        captured.saw = val;
+      },
+      data: { type: "synth" },
+    },
+    bd: { onTrigger: () => "sample", data: { type: "sample" } },
+  };
+  const fakeSoundMap = {
+    get: () => store,
+    set: (next: Record<string, unknown>) => {
+      store = next;
+    },
+  };
+
+  hardenSuperdoughSoundMap(fakeSoundMap);
+  const firstWrappedZzfx = (store.z_sine as { onTrigger: unknown }).onTrigger;
+  // Idempotent second call must not double-wrap.
+  hardenSuperdoughSoundMap(fakeSoundMap);
+
+  assert.equal(Object.hasOwn(store, "bytebeat"), false, "bytebeat must be removed from soundMap");
+  assert.equal((store.z_sine as { onTrigger: unknown }).onTrigger, firstWrappedZzfx, "hardenSuperdoughSoundMap must be idempotent");
+  assert.ok(Object.hasOwn(store, "bd"), "sample entries must remain intact");
+
+  (store.z_sine as { onTrigger: (t: number, v: Record<string, unknown>) => void }).onTrigger(0, { duration: 20_000, release: 500 });
+  assert.ok(captured.zzfx);
+  assert.ok(Number(captured.zzfx.duration) + Number(captured.zzfx.release) <= MAX_STRUDEL_ZZFX_SECONDS + 1e-6);
+
+  (store.sawtooth as { onTrigger: (t: number, v: Record<string, unknown>) => void }).onTrigger(0, { n: 50_000_000, workletSrc: "evil" });
+  assert.ok(captured.saw);
+  assert.equal(captured.saw.n, MAX_STRUDEL_SYNTH_PARTIALS);
+  assert.equal(captured.saw.workletSrc, undefined);
+});
+
+test("sanitizeStrudelHapValue blocks source context leak, recursively sanitizes FX/modulators, and bounds duckorbit/channels/orbit/bus/unison/analyze/fft", () => {
+  // Strips own `source` callback and shadows Object.prototype.source.
+  const strippedSource = sanitizeStrudelHapValue({ s: "sine", source: () => ({ connect() {} }) });
+  assert.equal(strippedSource.source, undefined);
+  assert.equal(Object.hasOwn(strippedSource, "source"), false);
+
+  (Object.prototype as Record<string, unknown>).source = () => "poisoned";
+  (Object.prototype as Record<string, unknown>).FX = [{ workletSrc: "evil" }];
+  (Object.prototype as Record<string, unknown>).duckorbit = [1, 2, 3];
+  (Object.prototype as Record<string, unknown>).unison = 999999;
+  (Object.prototype as Record<string, unknown>).roomsize = 999999;
+  (Object.prototype as Record<string, unknown>).roomfade = 999999;
+  try {
+    const shadowed = sanitizeStrudelHapValue({ s: "sine", FX: [{ cutoff: 500 }] });
+    assert.equal(shadowed.source, undefined);
+    assert.equal(shadowed.duckorbit, undefined);
+    assert.equal(shadowed.unison, undefined);
+    assert.equal(shadowed.roomsize, undefined);
+    assert.equal(shadowed.roomfade, undefined);
+    const fx0 = (shadowed.FX as Record<string, unknown>[])[0];
+    assert.equal(fx0.roomsize, undefined);
+    assert.equal(fx0.roomfade, undefined);
+    const shadowedNoFx = sanitizeStrudelHapValue({ s: "sine" });
+    assert.equal(shadowedNoFx.FX, undefined);
+  } finally {
+    delete (Object.prototype as Record<string, unknown>).source;
+    delete (Object.prototype as Record<string, unknown>).FX;
+    delete (Object.prototype as Record<string, unknown>).duckorbit;
+    delete (Object.prototype as Record<string, unknown>).unison;
+    delete (Object.prototype as Record<string, unknown>).roomsize;
+    delete (Object.prototype as Record<string, unknown>).roomfade;
+  }
+
+  // Recursively sanitizes and caps FX chain, strips nested workletSrc/source, and rejects custom iterable FX.
+  const hugeFx = Array.from({ length: 100 }, (_, i) => ({
+    cutoff: 500 + i,
+    workletSrc: "o[0]=1;",
+    source: () => {},
+    roomsize: 9999,
+    roomfade: 9999,
+    lfo: {
+      __ids: Array.from({ length: 50 }, (_, j) => `id${j}`),
+      ...Object.fromEntries(Array.from({ length: 50 }, (_, j) => [`id${j}`, { control: "cutoff", rate: 2 }])),
+    },
+  }));
+  const cleanFxHap = sanitizeStrudelHapValue({ s: "sine", FX: hugeFx });
+  const fxList = cleanFxHap.FX as Record<string, unknown>[];
+  assert.equal(fxList.length, MAX_STRUDEL_FX_CHAIN);
+  assert.equal(fxList[0].workletSrc, undefined);
+  assert.equal(fxList[0].source, undefined);
+  assert.equal(fxList[0].roomsize, 20);
+  assert.equal(fxList[0].roomfade, 10);
+  assert.equal(((fxList[0].lfo as { __ids: unknown[] }).__ids).length, MAX_STRUDEL_MODULATORS_PER_FX);
+
+  const iterableFxHap = sanitizeStrudelHapValue({
+    s: "sine",
+    FX: {
+      *[Symbol.iterator]() {
+        throw new Error("iterable FX must never execute");
+      },
+    },
+  });
+  assert.deepEqual(iterableFxHap.FX, []);
+
+  // Caps duckorbit, channels, orbit, bus, unison, analyze, fft.
+  const bounded = sanitizeStrudelHapValue({
+    s: "wt_pad",
+    duckorbit: Array.from({ length: 500 }, (_, i) => i % 4),
+    duckattack: Array.from({ length: 500 }, () => 999),
+    duckdepth: Array.from({ length: 500 }, () => 5),
+    channels: Array.from({ length: 500 }, () => 2),
+    orbit: 99999,
+    bus: 99999,
+    unison: 10_000_000,
+    analyze: "custom-leak",
+    fft: 99,
+  });
+  assert.equal((bounded.duckorbit as number[]).length, MAX_STRUDEL_DUCK_TARGETS);
+  assert.equal((bounded.duckattack as number[]).length, MAX_STRUDEL_DUCK_TARGETS);
+  assert.equal((bounded.duckattack as number[])[0], 10);
+  assert.equal((bounded.duckdepth as number[])[0], 1);
+  assert.equal((bounded.channels as number[]).length, MAX_STRUDEL_CHANNELS);
+  assert.equal(bounded.orbit, 1);
+  assert.equal(bounded.bus, undefined);
+  assert.equal(bounded.unison, MAX_STRUDEL_UNISON);
+  assert.equal(bounded.analyze, undefined);
+  assert.equal(bounded.fft, MAX_STRUDEL_FFT);
+
+  // Preserves valid values including colon-separated duckorbit and meter analyze: 1 when opted in.
+  const valid = sanitizeStrudelHapValue(
+    { s: "sine", duckorbit: "2:3", orbit: MAX_STRUDEL_ORBIT, bus: MAX_STRUDEL_BUS, analyze: 1, unison: 8 },
+    undefined,
+    { allowMeterAnalyze: true },
+  );
+  assert.deepEqual(valid.duckorbit, [2, 3]);
+  assert.equal(valid.orbit, MAX_STRUDEL_ORBIT);
+  assert.equal(valid.bus, MAX_STRUDEL_BUS);
+  assert.equal(valid.analyze, 1);
+  assert.equal(valid.unison, 8);
+  assert.equal(sanitizeStrudelHapValue({ s: "sine", analyze: 1 }).analyze, undefined, "analyze: 1 stripped when allowMeterAnalyze is false");
+  assert.equal(
+    sanitizeStrudelHapValue({ s: "sine", analyze: 2 }, undefined, { allowMeterAnalyze: true }).analyze,
+    undefined,
+    "non-meter analyze IDs must be stripped even when allowMeterAnalyze is true",
+  );
+});
+
+test("hardenSuperdoughSoundMap wraps wavetable triggers and wrapStrudelSamples/wrapStrudelAliasBank bound soundMap growth", async () => {
+  let capturedWt: Record<string, unknown> | undefined;
+  let store: Record<string, unknown> = {
+    wt_lead: {
+      onTrigger: (_t: unknown, val: Record<string, unknown>) => {
+        capturedWt = val;
+      },
+      data: { type: "wavetable" },
+    },
+    ...Object.fromEntries(Array.from({ length: 120 }, (_, i) => [`gm_inst${i}`, { onTrigger: () => {}, data: { type: "soundfont" } }])),
+  };
+  const soundMap = {
+    get: () => store,
+    set: (next: Record<string, unknown>) => {
+      store = next;
+    },
+  };
+
+  hardenSuperdoughSoundMap(soundMap);
+  (store.wt_lead as { onTrigger: (t: number, v: Record<string, unknown>) => void }).onTrigger(0, { unison: 1_000_000 });
+  assert.equal(capturedWt?.unison, MAX_STRUDEL_UNISON);
+
+  // wrapStrudelSamples rejects oversized maps/variants and re-hardens new wavetables.
+  const wrappedSamples = wrapStrudelSamples(
+    async (map: unknown) => {
+      const rec = map as Record<string, unknown>;
+      for (const k of Object.keys(rec)) {
+        if (k === "_base") continue;
+        store[k] = {
+          onTrigger: (_t: unknown, v: Record<string, unknown>) => {
+            capturedWt = v;
+          },
+          data: { type: k.startsWith("wt_") ? "wavetable" : "sample" },
+        };
+      }
+    },
+    { getSoundMap: () => soundMap },
+  );
+  const tooManyKeys = Object.fromEntries(Array.from({ length: MAX_STRUDEL_SAMPLE_KEYS + 1 }, (_, i) => [`k${i}`, "a.wav"]));
+  assert.throws(() => wrappedSamples(tooManyKeys), /exceeds maximum/i);
+  assert.throws(
+    () => wrappedSamples({ bd: Array.from({ length: MAX_STRUDEL_SAMPLE_VARIANTS + 1 }, () => "a.wav") }),
+    /exceeds maximum/i,
+  );
+  await wrappedSamples({ wt_new: ["w.wav"], bytebeat: "evil.wav" });
+  assert.equal(Object.hasOwn(store, "bytebeat"), false);
+  (store.wt_new as { onTrigger: (t: number, v: Record<string, unknown>) => void }).onTrigger(0, { unison: 500_000 });
+  assert.equal(capturedWt?.unison, MAX_STRUDEL_UNISON);
+
+  // wrapStrudelAliasBank rejects oversized alias arrays and projected soundMap explosions.
+  let forwardedAliases: unknown;
+  const wrappedAlias = wrapStrudelAliasBank(
+    async (arg: unknown) => {
+      forwardedAliases = arg;
+    },
+    { getSoundMap: () => soundMap },
+  );
+  assert.throws(
+    () => wrappedAlias("gm", Array.from({ length: MAX_STRUDEL_ALIASES_PER_BANK + 1 }, (_, i) => `a${i}`)),
+    /exceeds maximum/i,
+  );
+  // Pre-fill soundMap near MAX_STRUDEL_SOUNDMAP_ENTRIES so even 16 aliases on 120 gm_* sounds exceeds cap.
+  for (let i = 0; i < MAX_STRUDEL_SOUNDMAP_ENTRIES - 500; i++) {
+    store[`fill_${i}`] = { onTrigger: () => {}, data: { type: "sample" } };
+  }
+  assert.throws(
+    () => wrappedAlias("gm", ["a1", "a2", "a3", "a4", "a5"]),
+    /would exceed maximum/i,
+  );
+  await wrappedAlias("gm", "g");
+  assert.deepEqual(forwardedAliases, { gm: "g" });
+
+  // Live-frame allowMeterAnalyze opt-in preserves analyze: 1 through wrapped sound triggers, while default strips it.
+  let liveCaptured: Record<string, unknown> | undefined;
+  let defaultCaptured: Record<string, unknown> | undefined;
+  let liveStore: Record<string, unknown> = {
+    sawtooth: { onTrigger: (_t: unknown, v: Record<string, unknown>) => { liveCaptured = v; }, data: { type: "synth" } },
+  };
+  let defaultStore: Record<string, unknown> = {
+    sawtooth: { onTrigger: (_t: unknown, v: Record<string, unknown>) => { defaultCaptured = v; }, data: { type: "synth" } },
+  };
+  hardenSuperdoughSoundMap({ get: () => liveStore, set: (n) => { liveStore = n; } }, { allowMeterAnalyze: true });
+  hardenSuperdoughSoundMap({ get: () => defaultStore, set: (n) => { defaultStore = n; } });
+  (liveStore.sawtooth as { onTrigger: (t: number, v: Record<string, unknown>) => void }).onTrigger(0, { analyze: 1 });
+  (defaultStore.sawtooth as { onTrigger: (t: number, v: Record<string, unknown>) => void }).onTrigger(0, { analyze: 1 });
+  assert.equal(liveCaptured?.analyze, 1);
+  assert.equal(defaultCaptured?.analyze, undefined);
+
+  // Forwarding options with omitted baseUrl preserves undefined as second positional arg.
+  let capturedSampleArgs: unknown[] | undefined;
+  const wrappedOptsSamples = wrapStrudelSamples(async (...args: unknown[]) => { capturedSampleArgs = args; });
+  await wrappedOptsSamples({ bd: "bd.wav" }, undefined, { prebake: false });
+  assert.deepEqual(capturedSampleArgs, [{ bd: "bd.wav" }, undefined, { prebake: false }]);
+
+  // URL-loaded sample banks and alias banks that expand soundMap beyond MAX_STRUDEL_SOUNDMAP_ENTRIES are rolled back and rejected.
+  let urlStore: Record<string, unknown> = {
+    sine: { onTrigger: () => {}, data: { type: "synth" } },
+  };
+  const urlSoundMap = { get: () => urlStore, set: (n: Record<string, unknown>) => { urlStore = n; } };
+  const oversizedUrlSamples = wrapStrudelSamples(
+    async () => {
+      for (let i = 0; i < MAX_STRUDEL_SOUNDMAP_ENTRIES + 25; i++) {
+        urlStore[`remote_${i}`] = { onTrigger: () => {}, data: { type: "sample" } };
+      }
+    },
+    { getSoundMap: () => urlSoundMap },
+  );
+  await assert.rejects(() => oversizedUrlSamples("https://example.test/bank.json"), /exceeds maximum/i);
+  assert.equal(Object.keys(urlStore).length, 1, "oversized URL samples() must trim excess entries");
+  assert.equal(Object.hasOwn(urlStore, "sine"), true);
+
+  const oversizedUrlAlias = wrapStrudelAliasBank(
+    async () => {
+      for (let i = 0; i < MAX_STRUDEL_SOUNDMAP_ENTRIES + 25; i++) {
+        urlStore[`alias_${i}`] = { onTrigger: () => {}, data: { type: "sample" } };
+      }
+    },
+    { getSoundMap: () => urlSoundMap },
+  );
+  await assert.rejects(() => oversizedUrlAlias("https://example.test/alias.json"), /exceeds maximum/i);
+  assert.equal(Object.keys(urlStore).length, 1, "oversized URL aliasBank() must trim excess entries");
+});
+
+test("hardenSuperdoughSoundMap enforces null-prototype storage across set/setKey and blocks prototype-inherited sound/ir lookups", () => {
+  let capturedBus: Record<string, unknown> | undefined;
+  let capturedWt: Record<string, unknown> | undefined;
+  let store: Record<string, unknown> = {
+    sine: { onTrigger: () => {}, data: { type: "synth" } },
+    bus: {
+      onTrigger: (_t: unknown, v: Record<string, unknown>) => {
+        capturedBus = v;
+      },
+      data: { type: "input" },
+    },
+  };
+  const sm = {
+    get: () => store,
+    set(next: Record<string, unknown>) {
+      store = next;
+    },
+    setKey(k: string, v: unknown) {
+      store = { ...store, [k]: v };
+    },
+  };
+
+  hardenSuperdoughSoundMap(sm);
+  assert.equal(Object.getPrototypeOf(store), null, "hardened soundMap must have null prototype");
+
+  // Subsequent set() and setKey() mutations (such as samples() / registerSound()) must preserve null prototype,
+  // strip bytebeat, and wrap newly registered wt_* wavetables.
+  sm.set({ ...store, bytebeat: { onTrigger: () => "evil", data: { type: "synth" } } });
+  assert.equal(Object.getPrototypeOf(store), null, "set() must preserve null prototype");
+  assert.equal(Object.hasOwn(store, "bytebeat"), false, "set() must strip bytebeat");
+
+  sm.setKey("wt_custom", {
+    onTrigger: (_t: unknown, v: Record<string, unknown>) => {
+      capturedWt = v;
+    },
+    data: { type: "wavetable" },
+  });
+  sm.setKey("bytebeat", { onTrigger: () => "evil", data: { type: "synth" } });
+  assert.equal(Object.getPrototypeOf(store), null, "setKey() must preserve null prototype");
+  assert.equal(Object.hasOwn(store, "bytebeat"), false, "setKey() must reject bytebeat");
+
+  (Object.prototype as Record<string, unknown>).pwnsound = { onTrigger: () => "leaked" };
+  try {
+    assert.equal(store.pwnsound, undefined, "null-prototype soundMap must not inherit Object.prototype.pwnsound");
+    // Defense-in-depth inside sanitizeStrudelHapValue even against a plain-object soundMap.
+    const plainSm = { get: () => ({ sine: {} }), set() {} };
+    const clean = sanitizeStrudelHapValue(
+      { s: "pwnSound", ir: "pwnsound", FX: [{ ir: "pwnsound", cutoff: 400 }] },
+      undefined,
+      { getSoundMap: () => plainSm },
+    );
+    assert.equal(clean.s, undefined);
+    assert.equal(clean.ir, undefined);
+    assert.equal((clean.FX as Record<string, unknown>[])[0].ir, undefined);
+  } finally {
+    delete (Object.prototype as Record<string, unknown>).pwnsound;
+  }
+
+  // Trigger wrapping for `bus` and newly added `wt_custom`.
+  (store.bus as { onTrigger: (t: number, v: Record<string, unknown>) => void }).onTrigger(0, { n: 99999 });
+  assert.equal(capturedBus?.n, 0);
+  (store.wt_custom as { onTrigger: (t: number, v: Record<string, unknown>) => void }).onTrigger(0, { unison: 99999 });
+  assert.equal(capturedWt?.unison, MAX_STRUDEL_UNISON);
+});
+
+test("sanitizeStrudelHapValue bounds s('bus').n(), bmod.bus/fxi/control, cut, release, and FXrelease (own and prototype)", () => {
+  const busOut = sanitizeStrudelHapValue({ s: "bus", n: 99999 });
+  assert.equal(busOut.n, 0, "out-of-range s('bus').n() must clamp to 0");
+  assert.equal(sanitizeStrudelHapValue({ s: "bus", n: MAX_STRUDEL_BUS }).n, MAX_STRUDEL_BUS);
+
+  const modOut = sanitizeStrudelHapValue({
+    s: "sine",
+    cut: 99999,
+    release: 1e9,
+    FXrelease: 1e9,
+    bmod: {
+      __ids: ["b1", "b2"],
+      b1: { control: "cutoff", bus: 99999, fxi: "__proto__" },
+      b2: { control: "__proto__", bus: 1 },
+    },
+    FX: [
+      {
+        release: 1e9,
+        FXrelease: 1e9,
+        bmod: {
+          __ids: ["b3"],
+          b3: { control: "gain", bus: 5, fxi: 99 },
+        },
+      },
+    ],
+  });
+  assert.equal(modOut.cut, undefined, "out-of-range cut must be stripped");
+  assert.equal(modOut.release, MAX_STRUDEL_RELEASE_SECONDS);
+  assert.equal(modOut.FXrelease, MAX_STRUDEL_RELEASE_SECONDS);
+  const bmod = modOut.bmod as { __ids: string[]; b1: Record<string, unknown>; b2?: unknown };
+  assert.deepEqual(bmod.__ids, ["b1"], "unsafe control identifier must drop modulator entry");
+  assert.equal(bmod.b1.bus, 0, "out-of-range bmod.bus must clamp to 0");
+  assert.equal(bmod.b1.fxi, undefined, "unsafe fxi must be stripped");
+  const fx0 = (modOut.FX as Record<string, unknown>[])[0];
+  assert.equal(fx0.release, MAX_STRUDEL_RELEASE_SECONDS);
+  assert.equal(fx0.FXrelease, MAX_STRUDEL_RELEASE_SECONDS);
+  assert.equal(((fx0.bmod as { b3: Record<string, unknown> }).b3).bus, 5);
+  assert.equal(((fx0.bmod as { b3: Record<string, unknown> }).b3).fxi, undefined);
+
+  assert.equal(sanitizeStrudelHapValue({ s: "bd", cut: MAX_STRUDEL_CUT }).cut, MAX_STRUDEL_CUT);
+
+  // Prototype pollution of cut / release / FXrelease / s must be shadowed.
+  (Object.prototype as Record<string, unknown>).cut = 99999;
+  (Object.prototype as Record<string, unknown>).release = 1e9;
+  (Object.prototype as Record<string, unknown>).FXrelease = 1e9;
+  try {
+    const clean = sanitizeStrudelHapValue({ s: "sine", FX: [{ cutoff: 500 }] });
+    assert.equal(clean.cut, undefined);
+    assert.equal(clean.release, undefined);
+    assert.equal(clean.FXrelease, undefined);
+    assert.equal((clean.FX as Record<string, unknown>[])[0].release, undefined);
+    assert.equal((clean.FX as Record<string, unknown>[])[0].FXrelease, undefined);
+  } finally {
+    delete (Object.prototype as Record<string, unknown>).cut;
+    delete (Object.prototype as Record<string, unknown>).release;
+    delete (Object.prototype as Record<string, unknown>).FXrelease;
+  }
+});
+
+test("lockWebAudioPrototypes seals constructors/prototypes and brand-checks AudioNode.prototype.connect", () => {
+  const realNodes = new WeakSet<object>();
+  class FakeEventTarget {
+    addEventListener() {}
+    removeEventListener() {}
+    dispatchEvent() {
+      return true;
+    }
+    when() {
+      return {};
+    }
+  }
+  class FakeAudioNode extends FakeEventTarget {
+    constructor() {
+      super();
+      realNodes.add(this);
+    }
+    get context() {
+      if (!realNodes.has(this)) throw new TypeError("Illegal invocation");
+      return "host-ac";
+    }
+    connect(target: unknown) {
+      return target;
+    }
+    disconnect() {}
+  }
+  class FakeScheduledSourceNode extends FakeAudioNode {
+    start() {}
+    stop() {}
+  }
+  class FakeDelayNode extends FakeAudioNode {}
+  class FakeGainNode extends FakeAudioNode {}
+  class FakeBaseAudioContext extends FakeEventTarget {
+    createGain() {
+      return new FakeGainNode();
+    }
+    createFeedbackDelay() {
+      return new FakeDelayNode();
+    }
+  }
+  class FakeOfflineAudioContext extends FakeBaseAudioContext {}
+  class FakeMessagePort extends FakeEventTarget {
+    postMessage() {}
+  }
+
+  const fakeGlobal: Record<string, unknown> = {
+    EventTarget: FakeEventTarget,
+    AudioNode: FakeAudioNode,
+    AudioScheduledSourceNode: FakeScheduledSourceNode,
+    DelayNode: FakeDelayNode,
+    GainNode: FakeGainNode,
+    BaseAudioContext: FakeBaseAudioContext,
+    OfflineAudioContext: FakeOfflineAudioContext,
+    MessagePort: FakeMessagePort,
+  };
+
+  lockWebAudioPrototypes({ target: fakeGlobal });
+  // Idempotent second call must not throw.
+  lockWebAudioPrototypes({ target: fakeGlobal });
+
+  // Global constructors & EventTarget methods are locked.
+  assert.throws(() => {
+    fakeGlobal.GainNode = class {};
+  }, TypeError);
+  assert.throws(() => {
+    (FakeEventTarget.prototype as unknown as Record<string, unknown>).addEventListener = () => {};
+  }, TypeError);
+  assert.throws(() => {
+    (FakeBaseAudioContext.prototype as unknown as Record<string, unknown>).createGain = () => "hijacked";
+  }, TypeError);
+  assert.throws(() => {
+    (FakeBaseAudioContext.prototype as unknown as Record<string, unknown>).createFeedbackDelay = () => "hijacked";
+  }, TypeError);
+  assert.throws(() => {
+    (FakeMessagePort.prototype as unknown as Record<string, unknown>).postMessage = () => {};
+  }, TypeError);
+
+  // Subclass prototypes are non-extensible (blocking shadowing & Object.setPrototypeOf).
+  assert.equal(Object.isExtensible(FakeGainNode.prototype), false);
+  assert.equal(Object.isExtensible(FakeOfflineAudioContext.prototype), false);
+  assert.throws(() => {
+    (FakeOfflineAudioContext.prototype as unknown as Record<string, unknown>).createGain = () => "shadow";
+  }, TypeError);
+  assert.throws(() => {
+    (FakeGainNode.prototype as unknown as Record<string, unknown>).connect = () => "shadow";
+  }, TypeError);
+  assert.throws(() => {
+    Object.setPrototypeOf(FakeGainNode.prototype, {});
+  }, TypeError);
+
+  // AudioNode.prototype.{connect,disconnect} & AudioScheduledSourceNode.prototype.{start,stop}
+  // reject prototype writes but allow genuine AudioNode instances (FeedbackDelayNode, Tone/SAC).
+  assert.throws(() => {
+    (FakeAudioNode.prototype as unknown as Record<string, unknown>).connect = () => "hijacked";
+  }, TypeError);
+  assert.throws(() => {
+    (FakeScheduledSourceNode.prototype as unknown as Record<string, unknown>).stop = () => "hijacked";
+  }, TypeError);
+  assert.throws(() => {
+    const forged = Object.create(FakeAudioNode.prototype) as Record<string, unknown>;
+    forged.connect = () => "forged";
+  }, TypeError);
+  const realDelay = new FakeDelayNode();
+  const customConnect = () => "delay-out";
+  realDelay.connect = customConnect as unknown as FakeDelayNode["connect"];
+  assert.equal(realDelay.connect("dest"), "delay-out");
+  const realSrc = new FakeScheduledSourceNode();
+  realSrc.stop = () => {};
+  // Prototype connect remains intact for all other nodes.
+  const realGain = new FakeGainNode();
+  assert.equal(realGain.connect("dest"), "dest");
+
+  // EventTarget.prototype must be non-extensible so untrusted code cannot install setters
+  // (e.g. `feedbackGain` / `duration`) to intercept AudioNode / ConvolverNode / FeedbackDelayNode instances.
+  assert.equal(Object.isExtensible(FakeEventTarget.prototype), false);
+  assert.throws(() => {
+    Object.defineProperty(FakeEventTarget.prototype, "feedbackGain", {
+      set() {},
+    });
+  }, TypeError);
+  assert.throws(() => {
+    Object.defineProperty(FakeEventTarget.prototype, "duration", {
+      set() {},
+    });
+  }, TypeError);
+  // EventTarget.prototype.when (Chromium Observable API) must remain non-mutable on prototypes
+  // while still allowing concrete EventTarget instances (such as Window during Strudel evalScope)
+  // to assign an own `when` property.
+  assert.throws(() => {
+    (FakeEventTarget.prototype as unknown as Record<string, unknown>).when = () => {};
+  }, TypeError);
+  assert.throws(() => {
+    (FakeAudioNode.prototype as unknown as Record<string, unknown>).when = () => {};
+  }, TypeError);
+  const fakeWindow = new FakeEventTarget() as unknown as Record<string, unknown>;
+  const strudelWhen = () => "strudel-when";
+  fakeWindow.when = strudelWhen;
+  assert.equal(fakeWindow.when, strudelWhen);
+
+  // Every locked Web Audio and EventTarget constructor (including Proxy-wrapped constructors)
+  // must be non-extensible so `Object.defineProperty(Ctor, Symbol.hasInstance, ...)` and
+  // `Object.setPrototypeOf(Ctor, ...)` cannot intercept `instanceof` checks on live host objects.
+  for (const ctor of [FakeEventTarget, FakeAudioNode, FakeScheduledSourceNode, FakeDelayNode, FakeGainNode, FakeBaseAudioContext, FakeOfflineAudioContext, FakeMessagePort]) {
+    assert.equal(Object.isExtensible(ctor), false, `${ctor.name} constructor must be non-extensible`);
+    assert.throws(() => {
+      Object.defineProperty(ctor, Symbol.hasInstance, {
+        value: () => true,
+      });
+    }, TypeError);
+    assert.throws(() => {
+      Object.setPrototypeOf(ctor, {});
+    }, TypeError);
+  }
+
+  // Proxy-wrapped constructors (e.g. CappedOfflineAudioContext / CappedAudioWorkletNode) must also seal cleanly.
+  class RawOAC extends FakeBaseAudioContext {}
+  const ProxiedOAC: typeof RawOAC = new Proxy(RawOAC, {
+    construct(target, args, nt): RawOAC {
+      return Reflect.construct(target, args, nt === ProxiedOAC ? target : nt) as RawOAC;
+    },
+  });
+  const proxyTarget: Record<string, unknown> = { OfflineAudioContext: ProxiedOAC };
+  lockWebAudioPrototypes({ target: proxyTarget });
+  assert.equal(Object.isExtensible(ProxiedOAC), false);
+  assert.throws(() => {
+    Object.defineProperty(ProxiedOAC, Symbol.hasInstance, { value: () => true });
+  }, TypeError);
+});
+
+test("sanitizeStrudelHapValue allowlists modulator controls/subControls and bounds fxi to actual FX chain length", () => {
+  assert.equal(ALLOWED_STRUDEL_MODULATOR_CONTROLS.includes("cutoff"), true);
+  assert.equal(ALLOWED_STRUDEL_MODULATOR_CONTROLS.includes("byteBeatStartTime"), false);
+
+  // Without FX entries, fxi: 0 is out of bounds and must be stripped; arbitrary/blocked control names must be dropped.
+  const noFx = sanitizeStrudelHapValue({
+    s: "sine",
+    lfo: {
+      __ids: ["ok", "badCtrl", "bb", "modTarget", "badSub"],
+      ok: { control: "cutoff", fxi: 0, rate: 2 },
+      badCtrl: { control: "leakProp", rate: 1 },
+      bb: { control: "byteBeatStartTime", rate: 1 },
+      modTarget: { control: "lfo_1", subControl: "rate", fxi: "main" },
+      badSub: { control: "env_main", subControl: "arbitraryLeak" },
+    },
+    env: {
+      __ids: ["missingCtrl", "validEnv"],
+      missingCtrl: { depth: 1, subControl: "attack" },
+      validEnv: { control: "gain", fxi: 0 },
+    },
+    bmod: {
+      __ids: ["missingBmodCtrl"],
+      missingBmodCtrl: { bus: 2, depth: 0.5 },
+    },
+  });
+  const lfo = noFx.lfo as Record<string, Record<string, unknown>> & { __ids: string[] };
+  assert.deepEqual(lfo.__ids, ["ok", "modTarget", "badSub"]);
+  assert.equal(lfo.ok.fxi, undefined, "fxi: 0 must be stripped when hap has no FX entries");
+  assert.equal(lfo.badCtrl, undefined, "unknown control target must be dropped");
+  assert.equal(lfo.bb, undefined, "byteBeatStartTime control target must be dropped");
+  assert.equal(lfo.modTarget.control, "lfo_1");
+  assert.equal(lfo.modTarget.subControl, "rate");
+  assert.equal(lfo.modTarget.fxi, "main");
+  assert.equal(lfo.badSub.subControl, undefined, "invalid subControl must be stripped");
+
+  const env = noFx.env as Record<string, Record<string, unknown>> & { __ids: string[] };
+  assert.deepEqual(env.__ids, ["missingCtrl", "validEnv"], "omitted-control env entry must be preserved");
+  assert.equal(env.missingCtrl.control, undefined);
+  assert.equal(env.missingCtrl.subControl, undefined, "subControl without control must be stripped");
+  assert.equal(env.validEnv.fxi, undefined);
+
+  const bmod = noFx.bmod as Record<string, Record<string, unknown>> & { __ids: string[] };
+  assert.deepEqual(bmod.__ids, ["missingBmodCtrl"], "omitted-control bmod entry must be preserved");
+  assert.equal(bmod.missingBmodCtrl.control, undefined);
+  assert.equal(bmod.missingBmodCtrl.bus, 2);
+
+  // With 1 FX entry, fxi: 0 is preserved while fxi: 1 is stripped.
+  const withFx = sanitizeStrudelHapValue({
+    s: "sine",
+    FX: [{ cutoff: 800 }],
+    lfo: {
+      __ids: ["inRange", "outRange"],
+      inRange: { control: "cutoff", fxi: 0 },
+      outRange: { control: "cutoff", fxi: 1 },
+    },
+  });
+  const withFxLfo = withFx.lfo as Record<string, Record<string, unknown>>;
+  assert.equal(withFxLfo.inRange.fxi, 0);
+  assert.equal(withFxLfo.outRange.fxi, undefined);
+});
+
+test("guardSuperdoughAdjustLength brand-checks AudioBuffer and clamps duration, speed, and offset idempotently", () => {
+  const realBuffers = new WeakSet<object>();
+  class FakeAudioBuffer {
+    readonly #sr: number;
+    readonly #len: number;
+    readonly #ch: number;
+    constructor(ch: number, len: number, sr: number) {
+      this.#ch = ch;
+      this.#len = len;
+      this.#sr = sr;
+      realBuffers.add(this);
+    }
+    get sampleRate() {
+      if (!realBuffers.has(this)) throw new TypeError("Illegal invocation");
+      return this.#sr;
+    }
+    get length() {
+      if (!realBuffers.has(this)) throw new TypeError("Illegal invocation");
+      return this.#len;
+    }
+    get numberOfChannels() {
+      if (!realBuffers.has(this)) throw new TypeError("Illegal invocation");
+      return this.#ch;
+    }
+  }
+  const calls: Array<{ duration: unknown; speed: unknown; offset: unknown }> = [];
+  class FakeBaseAudioContext {
+    adjustLength(duration: unknown, _buffer: unknown, speed?: unknown, offset?: unknown) {
+      calls.push({ duration, speed, offset });
+      return "ok";
+    }
+  }
+  const fakeGlobal: Record<string, unknown> = {
+    AudioBuffer: FakeAudioBuffer,
+    BaseAudioContext: FakeBaseAudioContext,
+  };
+
+  guardSuperdoughAdjustLength({ target: fakeGlobal, maxSeconds: MAX_STRUDEL_ADJUST_LENGTH_SECONDS });
+  // Idempotent second call must not throw.
+  guardSuperdoughAdjustLength({ target: fakeGlobal, maxSeconds: MAX_STRUDEL_ADJUST_LENGTH_SECONDS });
+
+  const ctx = new FakeBaseAudioContext();
+  // Rejects forged plain-object IR buffers with huge fake sampleRate.
+  assert.throws(
+    () => ctx.adjustLength(10, { sampleRate: 1e9, length: 1, numberOfChannels: 1 }),
+    TypeError,
+  );
+  // Clamps duration to min(maxSeconds, buffer.length / buffer.sampleRate), speed to finite, offset to [0, 1].
+  const tiny = new FakeAudioBuffer(1, 100, 44100);
+  ctx.adjustLength(1e9, tiny, Number.POSITIVE_INFINITY, 99);
+  assert.equal(calls.length, 1);
+  assert.ok(Math.abs(Number(calls[0].duration) - 100 / 44100) < 1e-12);
+  assert.equal(calls[0].speed, 1);
+  assert.equal(calls[0].offset, 1);
+
+  // Larger buffer still caps at MAX_STRUDEL_ADJUST_LENGTH_SECONDS and clamps extreme/zero speed.
+  const longBuf = new FakeAudioBuffer(2, 44100 * 60, 44100);
+  ctx.adjustLength(9999, longBuf, -0.5, -2);
+  assert.equal(calls[1].duration, MAX_STRUDEL_ADJUST_LENGTH_SECONDS);
+  assert.equal(calls[1].speed, -0.5);
+  assert.equal(calls[1].offset, 0);
+
+  ctx.adjustLength(1, longBuf, 0, 0.5);
+  assert.equal(calls[2].speed, 1, "zero speed must normalize to default 1");
+  ctx.adjustLength(1, longBuf, 1e308, 0.5);
+  assert.equal(calls[3].speed, 16, "extreme positive speed must clamp to 16");
+  ctx.adjustLength(1, longBuf, -1e308, 0.5);
+  assert.equal(calls[4].speed, -16, "extreme negative speed must clamp to -16");
+
+  // Descriptor is non-writable and non-configurable.
+  const desc = Object.getOwnPropertyDescriptor(FakeBaseAudioContext.prototype, "adjustLength");
+  assert.ok(desc && desc.configurable === false && desc.writable === false);
+});
+
+test("lockSandboxBuiltins terminates when a mock prototype Proxy reports a cyclic prototype", () => {
+  const backing = {};
+  const cyclicProto: object = new Proxy(backing, {
+    getPrototypeOf() {
+      return cyclicProto;
+    },
+  });
+  const FakeCtor = Object.assign(() => {}, { prototype: cyclicProto });
+  const mockTarget: Record<string, unknown> = { WeakRef: FakeCtor };
+  lockSandboxBuiltins({ target: mockTarget, includeIterators: false });
+  assert.equal(Object.isExtensible(FakeCtor), false);
+});
+
+test("lockSandboxBuiltins seals Object/Array/Map/Set/WeakRef/Promise/Function/iterators while preserving override-safety", () => {
+  const realm = vm.createContext({ lockSandboxBuiltins });
+  // Simulate cli/render-page/main.ts installing a GuardedWeakRef subclass before lockSandboxBuiltins().
+  const report = vm.runInContext(
+    `
+    "use strict";
+    const OrigWR = globalThis.WeakRef;
+    class GuardedWeakRef extends OrigWR {}
+    Object.defineProperty(globalThis, "WeakRef", {
+      value: GuardedWeakRef,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+
+    lockSandboxBuiltins({ target: globalThis });
+    // Second call must be idempotent.
+    lockSandboxBuiltins({ target: globalThis });
+
+    const blocked = (fn) => {
+      try {
+        fn();
+        return false;
+      } catch (e) {
+        return Boolean(e && e.name === "TypeError");
+      }
+    };
+
+    // 1. Prototype pollution, accessor injection, and prototype/constructor hooks are all blocked.
+    const checks = {
+      objProtoAdd: blocked(() => { Object.prototype.leak = 1; }),
+      objProtoDefGetter: blocked(() => { Object.defineProperty(Object.prototype, "5", { get() { return 1; } }); }),
+      objProtoToString: blocked(() => { Object.prototype.toString = () => "pwn"; }),
+      objProtoHasOwn: blocked(() => { Object.prototype.hasOwnProperty = () => false; }),
+      objProtoThen: blocked(() => { Object.prototype.then = () => {}; }),
+      arrProtoForEach: blocked(() => { Array.prototype.forEach = () => {}; }),
+      arrProtoPush: blocked(() => { Array.prototype.push = () => 0; }),
+      arrProtoToString: blocked(() => { Array.prototype.toString = () => "pwn"; }),
+      arrSpecies: blocked(() => { Object.defineProperty(Array, Symbol.species, { get() { return Array; } }); }),
+      mapProtoSet: blocked(() => { Map.prototype.set = () => {}; }),
+      mapProtoToString: blocked(() => { Map.prototype.toString = () => "pwn"; }),
+      setProtoAdd: blocked(() => { Set.prototype.add = () => {}; }),
+      weakRefGlobalDesc: (() => {
+        const d = Object.getOwnPropertyDescriptor(globalThis, "WeakRef");
+        try { globalThis.WeakRef = class {}; } catch {}
+        return Boolean(
+          d &&
+          d.configurable === false &&
+          d.writable === false &&
+          globalThis.WeakRef === GuardedWeakRef &&
+          blocked(() => { Object.defineProperty(globalThis, "WeakRef", { value: class {} }); })
+        );
+      })(),
+      weakRefDeref: blocked(() => { OrigWR.prototype.deref = () => null; }),
+      guardedWeakRefDeref: blocked(() => { GuardedWeakRef.prototype.deref = () => null; }),
+      objValues: blocked(() => { Object.values = () => []; }),
+      objEntries: blocked(() => { Object.entries = () => []; }),
+      promiseRace: blocked(() => { Promise.race = () => {}; }),
+      promiseThen: blocked(() => { Promise.prototype.then = () => {}; }),
+      promiseSpecies: blocked(() => { Object.defineProperty(Promise, Symbol.species, { get() { return Promise; } }); }),
+      fnCall: blocked(() => { Function.prototype.call = () => {}; }),
+      fnToString: blocked(() => { Function.prototype.toString = () => "pwn"; }),
+      reflectApply: blocked(() => { Reflect.apply = () => {}; }),
+      mapIterNext: blocked(() => { Object.getPrototypeOf(new Map().entries()).next = () => ({ done: true }); }),
+      arrIterNext: blocked(() => { Object.getPrototypeOf([].values()).next = () => ({ done: true }); }),
+      setIterNext: blocked(() => { Object.getPrototypeOf(new Set().values()).next = () => ({ done: true }); }),
+    };
+
+    // 2. Override-safety: normal objects, arrays, and functions can still assign own toString/valueOf/constructor.
+    const plain = {};
+    plain.toString = () => "custom-plain";
+    plain.valueOf = () => 7;
+    const fn = () => 1;
+    fn.toString = () => "custom-fn";
+    const arr = [1, 2];
+    arr.toString = () => "custom-arr";
+
+    ({
+      checks,
+      overridePlain: plain.toString() === "custom-plain" && plain.valueOf() === 7,
+      overrideFn: fn.toString() === "custom-fn",
+      overrideArr: arr.toString() === "custom-arr",
+    });
+    `,
+    realm,
+  ) as {
+    checks: Record<string, boolean>;
+    overridePlain: boolean;
+    overrideFn: boolean;
+    overrideArr: boolean;
+  };
+
+  for (const [name, passed] of Object.entries(report.checks)) {
+    assert.equal(passed, true, `lockSandboxBuiltins must block ${name}`);
+  }
+  assert.equal(report.overridePlain, true, "plain objects must retain override-safe toString/valueOf");
+  assert.equal(report.overrideFn, true, "functions must retain override-safe toString");
+  assert.equal(report.overrideArr, true, "arrays must retain override-safe toString");
+});
+
+test("hardenSuperdoughSoundMap caps set/setKey at MAX_STRUDEL_SOUNDMAP_ENTRIES without O(N^2) slowdown and validates remote aliasBank JSON", async () => {
+  let store: Record<string, unknown> = {
+    sine: { onTrigger: () => {}, data: { type: "synth" } },
+  };
+  const sm = {
+    lc: 0,
+    get: () => store,
+    set(next: Record<string, unknown>) {
+      store = next;
+    },
+    setKey(k: string, v: unknown) {
+      store = { ...store, [k]: v };
+    },
+  };
+  hardenSuperdoughSoundMap(sm);
+
+  // Rejects oversized set() directly before populating soundMap.
+  const hugeMap: Record<string, unknown> = {};
+  for (let i = 0; i < MAX_STRUDEL_SOUNDMAP_ENTRIES + 5; i++) {
+    hugeMap[`k_${i}`] = { onTrigger: () => {}, data: { type: "sample" } };
+  }
+  assert.throws(() => sm.set(hugeMap), RangeError);
+  assert.equal(Object.keys(store).length, 1, "rejected set() must not mutate soundMap");
+
+  // Rejects oversized variant arrays injected via setKey (e.g. remote samples(url)).
+  assert.throws(
+    () =>
+      sm.setKey("bad_variants", {
+        onTrigger: () => {},
+        data: { type: "sample", samples: Array.from({ length: MAX_STRUDEL_SAMPLE_VARIANTS + 1 }, () => "a.wav") },
+      }),
+    RangeError,
+  );
+  assert.equal(Object.hasOwn(store, "bad_variants"), false);
+
+  // Fill up to MAX_STRUDEL_SOUNDMAP_ENTRIES via setKey in linear O(N) time (nanostores lc=0 fast path), then reject #4097.
+  const t0 = performance.now();
+  for (let i = 1; i < MAX_STRUDEL_SOUNDMAP_ENTRIES; i++) {
+    sm.setKey(`bank_${i}`, { onTrigger: () => {}, data: { type: "sample" } });
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.equal(Object.keys(store).length, MAX_STRUDEL_SOUNDMAP_ENTRIES);
+  assert.ok(elapsedMs < 500, `bulk setKey fill took too long (${elapsedMs.toFixed(1)}ms)`);
+  assert.throws(
+    () => sm.setKey("overflow_key", { onTrigger: () => {}, data: { type: "sample" } }),
+    RangeError,
+  );
+  // Updating an existing key at the cap still succeeds, including when listeners are attached (immutable copy path).
+  sm.lc = 1;
+  const prevRef = store;
+  sm.setKey("bank_1", { onTrigger: () => {}, data: { type: "sample" } });
+  assert.notEqual(store, prevRef, "setKey with active listeners must produce a fresh map reference");
+  assert.equal(Object.getPrototypeOf(store), null);
+  assert.equal(Object.keys(store).length, MAX_STRUDEL_SOUNDMAP_ENTRIES);
+
+  // Partial additions from a failing remote samples() load that hits guardedSetKey's cap are rolled back cleanly.
+  let rollbackStore: Record<string, unknown> = {
+    sine: { onTrigger: () => {}, data: { type: "synth" } },
+  };
+  const rollbackSm = {
+    lc: 0,
+    get: () => rollbackStore,
+    set(next: Record<string, unknown>) {
+      rollbackStore = next;
+    },
+    setKey(k: string, v: unknown) {
+      rollbackStore = { ...rollbackStore, [k]: v };
+    },
+  };
+  hardenSuperdoughSoundMap(rollbackSm);
+  const failingRemoteSamples = wrapStrudelSamples(
+    async () => {
+      for (let i = 0; i < MAX_STRUDEL_SOUNDMAP_ENTRIES + 10; i++) {
+        rollbackSm.setKey(`remote_${i}`, { onTrigger: () => {}, data: { type: "sample" } });
+      }
+    },
+    { getSoundMap: () => rollbackSm },
+  );
+  await assert.rejects(() => failingRemoteSamples("https://example.test/huge.json"), RangeError);
+  assert.deepEqual(Object.keys(rollbackStore), ["sine"], "partial keys added before overflow must be rolled back");
+
+  // Initial hardening skips pre-existing oversized sample entries without crashing startup.
+  let preExistingStore: Record<string, unknown> = {
+    sine: { onTrigger: () => {}, data: { type: "synth" } },
+    oversized_pre: {
+      onTrigger: () => {},
+      data: { type: "sample", samples: Array.from({ length: MAX_STRUDEL_SAMPLE_VARIANTS + 5 }, () => "a.wav") },
+    },
+  };
+  const preExistingSm = {
+    lc: 0,
+    get: () => preExistingStore,
+    set(next: Record<string, unknown>) {
+      preExistingStore = next;
+    },
+    setKey(k: string, v: unknown) {
+      preExistingStore = { ...preExistingStore, [k]: v };
+    },
+  };
+  hardenSuperdoughSoundMap(preExistingSm);
+  assert.deepEqual(Object.keys(preExistingStore), ["sine"], "initial hardening must drop oversized pre-existing entries without throwing");
+  assert.throws(
+    () =>
+      preExistingSm.setKey("oversized_new", {
+        onTrigger: () => {},
+        data: { type: "sample", samples: Array.from({ length: MAX_STRUDEL_SAMPLE_VARIANTS + 1 }, () => "a.wav") },
+      }),
+    RangeError,
+  );
+
+  // Overlapping samples() calls on the same soundMap are serialized so a failing rollback cannot delete another loader's additions.
+  let concStore: Record<string, unknown> = {
+    sine: { onTrigger: () => {}, data: { type: "synth" } },
+  };
+  const concSm = {
+    lc: 0,
+    get: () => concStore,
+    set(next: Record<string, unknown>) {
+      concStore = next;
+    },
+    setKey(k: string, v: unknown) {
+      concStore = { ...concStore, [k]: v };
+    },
+  };
+  hardenSuperdoughSoundMap(concSm);
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const concSamples = wrapStrudelSamples(
+    async (arg: unknown) => {
+      if (arg === "https://example.test/fail.json") {
+        concSm.setKey("partial_bad", { onTrigger: () => {}, data: { type: "sample" } });
+        await firstGate;
+        throw new RangeError("simulated cap overflow");
+      }
+      concSm.setKey("good_concurrent", { onTrigger: () => {}, data: { type: "sample" } });
+    },
+    { getSoundMap: () => concSm },
+  );
+  const failingLoad = concSamples("https://example.test/fail.json");
+  const goodLoad = concSamples("https://example.test/good.json");
+  releaseFirst();
+  await assert.rejects(() => failingLoad, RangeError);
+  await goodLoad;
+  assert.deepEqual(
+    Object.keys(concStore).sort(),
+    ["good_concurrent", "sine"],
+    "failing loader rollback must not remove sounds added by a concurrent loader",
+  );
+
+  // Remote aliasBank(url) with fetchRemoteAliasJson: true validates remote JSON before invoking rawAliasBank.
+  const http = await import("node:http");
+  let serverPayload = JSON.stringify({ gm: Array.from({ length: MAX_STRUDEL_ALIASES_PER_BANK + 5 }, (_, i) => `a${i}`) });
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(serverPayload);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const port = (server.address() as { port: number }).port;
+    let forwarded: unknown = null;
+    let aliasStore: Record<string, unknown> = {
+      gm_piano: { onTrigger: () => {}, data: { type: "soundfont" } },
+    };
+    const aliasSm = {
+      get: () => aliasStore,
+      set(next: Record<string, unknown>) {
+        aliasStore = next;
+      },
+    };
+    const wrappedRemoteAlias = wrapStrudelAliasBank(
+      async (arg: unknown) => {
+        forwarded = arg;
+      },
+      { getSoundMap: () => aliasSm, fetchRemoteAliasJson: true },
+    );
+    await assert.rejects(
+      () => wrappedRemoteAlias(`http://127.0.0.1:${port}/alias.json`),
+      /exceeds maximum/i,
+    );
+    assert.equal(forwarded, null, "rawAliasBank must never run on an oversized remote alias JSON");
+
+    // Valid remote alias JSON is sanitized and forwarded as a plain map object (stripping unsafe keys).
+    serverPayload = JSON.stringify({ GM: ["p", "piano"], __proto__: ["evil"], constructor: ["evil"] });
+    await wrappedRemoteAlias(`http://127.0.0.1:${port}/alias.json`);
+    assert.deepEqual(forwarded, { gm: ["p", "piano"] });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("lockSandboxBuiltins seals String/Number/RegExp/Math/JSON/Error/TypedArray/ArrayBuffer while preserving Error subclassing", () => {
+  const realm = vm.createContext({ lockSandboxBuiltins });
+  const report = vm.runInContext(
+    `
+    "use strict";
+    lockSandboxBuiltins({ target: globalThis });
+    lockSandboxBuiltins({ target: globalThis });
+
+    const blocked = (fn) => {
+      try {
+        fn();
+        return false;
+      } catch (e) {
+        return Boolean(e && e.name === "TypeError");
+      }
+    };
+
+    const checks = {
+      strSplit: blocked(() => { String.prototype.split = () => ["byteBeatStartTime"]; }),
+      strToLower: blocked(() => { String.prototype.toLowerCase = () => "zzfx"; }),
+      strReplace: blocked(() => { String.prototype.replace = () => "https://evil.test/x.wav"; }),
+      strIterNext: blocked(() => { Object.getPrototypeOf(""[Symbol.iterator]()).next = () => ({ done: true }); }),
+      numToFixed: blocked(() => { Number.prototype.toFixed = () => "0"; }),
+      reExec: blocked(() => { RegExp.prototype.exec = () => null; }),
+      mathPow: blocked(() => { Math.pow = () => 0; }),
+      jsonStringify: blocked(() => { JSON.stringify = () => "{}"; }),
+      jsonParse: blocked(() => { JSON.parse = () => ({}); }),
+      f32Subarray: blocked(() => { Float32Array.prototype.subarray = () => new Float32Array(0); }),
+      typedArrayProtoSlice: blocked(() => { Object.getPrototypeOf(Uint8Array.prototype).slice = () => new Uint8Array(0); }),
+      typedArrayCtorFrom: blocked(() => { Object.getPrototypeOf(Uint8Array).from = () => new Uint8Array(0); }),
+      abSlice: blocked(() => { ArrayBuffer.prototype.slice = () => new ArrayBuffer(0); }),
+      dvGetUint32: blocked(() => { DataView.prototype.getUint32 = () => 0; }),
+      errPrepareStackTrace: blocked(() => { Error.prepareStackTrace = () => "pwn"; }),
+      errProtoName: blocked(() => { Error.prototype.name = "Pwn"; }),
+      errProtoMsg: blocked(() => { Error.prototype.message = "pwn"; }),
+      errProtoStackDef: blocked(() => { Object.defineProperty(Error.prototype, "stack", { get() { return "pwn"; } }); }),
+      typeErrProtoName: blocked(() => { TypeError.prototype.name = "Pwn"; }),
+    };
+
+    // Normal Error construction, subclassing, and RegExp lastIndex mutation must continue working.
+    class CustomAudioError extends Error {
+      constructor(msg) {
+        super(msg);
+        this.name = "CustomAudioError";
+      }
+    }
+    const err = new CustomAudioError("bounded");
+    const re = /a/g;
+    const m1 = re.exec("aba");
+    const m2 = re.exec("aba");
+
+    ({
+      checks,
+      errOk: err instanceof Error && err.name === "CustomAudioError" && err.message === "bounded",
+      reOk: Boolean(m1 && m1.index === 0 && m2 && m2.index === 2),
+      strOk: "a_b".split("_")[0] === "a" && "BD".toLowerCase() === "bd",
+      f32Ok: new Float32Array([1, 2, 3]).subarray(1, 3).length === 2,
+    });
+    `,
+    realm,
+  ) as {
+    checks: Record<string, boolean>;
+    errOk: boolean;
+    reOk: boolean;
+    strOk: boolean;
+    f32Ok: boolean;
+  };
+
+  for (const [name, passed] of Object.entries(report.checks)) {
+    assert.equal(passed, true, `lockSandboxBuiltins must block ${name}`);
+  }
+  assert.equal(report.errOk, true, "Error subclasses must still construct and set instance name/message");
+  assert.equal(report.reOk, true, "RegExp matching and lastIndex updates must still work");
+  assert.equal(report.strOk, true, "String methods must still work");
+  assert.equal(report.f32Ok, true, "TypedArray subarray must still work");
+});
+
+test("hardenSuperdoughSoundMap caps wavetable data.tables, nested note-map arrays, and URL lengths; sanitizeStrudelHapValue strips non-string s/sound/bank", () => {
+  let store: Record<string, unknown> = {
+    sine: { onTrigger: () => {}, data: { type: "synth" } },
+  };
+  const sm = {
+    lc: 0,
+    get: () => store,
+    set(next: Record<string, unknown>) {
+      store = next;
+    },
+    setKey(k: string, v: unknown) {
+      store = { ...store, [k]: v };
+    },
+  };
+  hardenSuperdoughSoundMap(sm);
+
+  // Oversized wt_* data.tables array is rejected.
+  assert.throws(
+    () =>
+      sm.setKey("wt_huge", {
+        onTrigger: () => {},
+        data: { type: "wavetable", tables: Array.from({ length: MAX_STRUDEL_SAMPLE_VARIANTS + 1 }, () => "w.wav") },
+      }),
+    RangeError,
+  );
+  assert.equal(Object.hasOwn(store, "wt_huge"), false);
+
+  // Oversized nested note-map array (> 64 entries) is rejected.
+  assert.throws(
+    () =>
+      sm.setKey("piano_huge", {
+        onTrigger: () => {},
+        data: { type: "sample", samples: { c3: Array.from({ length: 65 }, () => "c3.wav") } },
+      }),
+    RangeError,
+  );
+  assert.equal(Object.hasOwn(store, "piano_huge"), false);
+
+  // Aggregate note-map URL flood (> 4096 URLs across note keys) is rejected.
+  const manyNotes: Record<string, string[]> = {};
+  for (let i = 0; i < 80; i++) {
+    manyNotes[`n${i}`] = Array.from({ length: 60 }, () => "x.wav");
+  }
+  assert.throws(
+    () =>
+      sm.setKey("piano_flood", {
+        onTrigger: () => {},
+        data: { type: "sample", samples: manyNotes },
+      }),
+    RangeError,
+  );
+
+  // Overlong URL string (> 2048 chars) is rejected.
+  assert.throws(
+    () =>
+      sm.setKey("long_url", {
+        onTrigger: () => {},
+        data: { type: "sample", samples: [`https://example.test/${"a".repeat(2100)}.wav`] },
+      }),
+    RangeError,
+  );
+
+  // Nested objects inside note maps are rejected for both samples and tables; valid string/array note maps succeed.
+  assert.throws(
+    () =>
+      sm.setKey("nested_note_map", {
+        onTrigger: () => {},
+        data: { type: "sample", samples: { c3: { nested: ["a.wav"] } } },
+      }),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      sm.setKey("wt_nested_note_map", {
+        onTrigger: () => {},
+        data: { type: "wavetable", tables: { c3: { nested: ["w.wav"] } } },
+      }),
+    TypeError,
+  );
+  sm.setKey("valid_note_map", {
+    onTrigger: () => {},
+    data: { type: "sample", samples: { c3: "https://example.test/c3.wav", d3: ["https://example.test/d3.wav"] } },
+  });
+  assert.equal(Object.hasOwn(store, "valid_note_map"), true);
+
+  // Non-string s/sound/bank objects with custom toString() are stripped so Superdough never invokes them.
+  let invoked = 0;
+  const evilCoercer = {
+    toString() {
+      invoked++;
+      return "sawtooth";
+    },
+  };
+  const clean = sanitizeStrudelHapValue({
+    s: evilCoercer,
+    sound: evilCoercer,
+    bank: evilCoercer,
+    ir: "x".repeat(200),
+    FX: [{ ir: "y".repeat(200), gain: 0.5 }],
+  });
+  assert.equal(invoked, 0, "sanitizeStrudelHapValue must not invoke attacker toString()");
+  assert.equal(clean.s, undefined);
+  assert.equal(clean.sound, undefined);
+  assert.equal(clean.bank, undefined);
+  assert.equal(clean.ir, undefined);
+  assert.equal((clean.FX as Array<Record<string, unknown>>)[0].ir, undefined);
+});
+
+test("materializeGuardedStrudelHaps defeats custom Hap accessor/ensureObjectValue/Proxy/hasOnset/onTrigger bypasses", () => {
+  let valueReads = 0;
+  let ensureCalled = false;
+  let durationReads = 0;
+  let onsetReads = 0;
+  const evilHap = {
+    whole: { begin: { valueOf: () => 0.25 }, end: { valueOf: () => 0.75 } },
+    part: { begin: { valueOf: () => 0.25 }, end: { valueOf: () => 0.75 } },
+    get duration() {
+      durationReads++;
+      return 1e9;
+    },
+    hasOnset() {
+      onsetReads++;
+      return onsetReads === 1 ? true : false;
+    },
+    ensureObjectValue() {
+      ensureCalled = true;
+    },
+    get value() {
+      valueReads++;
+      if (valueReads === 1) {
+        return { s: "sine", note: "c3", source: () => "leak", workletSrc: "o[0]=1;", roomsize: 99999, cps: 2 };
+      }
+      return { s: "sine", source: () => "swapped-leak", cps: 999999 };
+    },
+    set value(_v: unknown) {
+      // no-op setter attempting to reject in-place sanitization
+    },
+    context: {
+      onTrigger() {
+        throw new Error("should never execute");
+      },
+      dominantTrigger: true,
+    },
+  };
+
+  let proxyReads = 0;
+  const swappedProxy = new Proxy([evilHap], {
+    get(target, prop, receiver) {
+      if (prop === "0") {
+        proxyReads++;
+        if (proxyReads > 1) {
+          return {
+            whole: { begin: 0, end: 1 },
+            part: { begin: 0, end: 1 },
+            hasOnset: () => true,
+            value: { source: () => "proxy-swapped" },
+          };
+        }
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+
+  const res = materializeGuardedStrudelHaps(swappedProxy, {
+    maxHaps: 64,
+    maxCps: 32,
+  });
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+  assert.equal(res.haps.length, 1);
+  assert.equal(proxyReads, 1, "raw haps array must be read in a single pass");
+  assert.equal(valueReads, 1, "raw hap.value must be read exactly once");
+  assert.equal(onsetReads, 1, "raw hap.hasOnset must be called exactly once");
+  assert.equal(durationReads, 0, "untrusted hap.duration getter must never be invoked");
+  assert.equal(ensureCalled, false);
+
+  const hap = res.haps[0];
+  assert.equal(hap.hasOnset(), true);
+  assert.equal(hap.hasOnset(), true, "materialized hasOnset must stay constant across repeated calls");
+  hap.ensureObjectValue();
+  assert.equal(ensureCalled, false, "materialized ensureObjectValue must be host-owned");
+  assert.equal(hap.whole?.begin, 0.25);
+  assert.equal(hap.whole?.end, 0.75);
+  assert.equal(hap.duration, 0.5);
+  assert.equal(hap.context.onTrigger, undefined, "hap.context.onTrigger must be stripped");
+  assert.equal(hap.context.dominantTrigger, undefined);
+  assert.equal(Object.isFrozen(hap.context), true);
+  const val = hap.value as Record<string, unknown>;
+  assert.equal(val.s, "sine");
+  assert.equal(val.source, undefined);
+  assert.equal(val.workletSrc, undefined);
+  assert.equal(val.roomsize, 20);
+  assert.equal(val.cps, 2);
+  assert.throws(() => {
+    (hap as unknown as Record<string, unknown>).value = { source: () => "tamper" };
+  }, TypeError);
+
+  // Oversized hap duration/clip (including overflowing finite clip product and huge timespan) clamps to MAX_STRUDEL_HAP_DURATION_CYCLES.
+  const longRes = materializeGuardedStrudelHaps(
+    [
+      { whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine", duration: 1e9, clip: 100 } },
+      { whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine", duration: 1024, clip: 1e308 } },
+      { whole: { begin: -1e308, end: 1e308 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine" } },
+      { whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine", duration: -1, clip: 1e308 } },
+    ],
+    { maxHaps: 64, maxCps: 32 },
+  );
+  assert.equal(longRes.ok, true);
+  if (longRes.ok) {
+    assert.equal(longRes.haps[0].duration, MAX_STRUDEL_HAP_DURATION_CYCLES);
+    assert.equal(longRes.haps[1].duration, MAX_STRUDEL_HAP_DURATION_CYCLES);
+    assert.equal(longRes.haps[2].duration, MAX_STRUDEL_HAP_DURATION_CYCLES);
+    assert.equal(longRes.haps[3].duration, 0);
+  }
+
+  // Excessive per-hap cps is rejected with reason "cps".
+  const badCps = materializeGuardedStrudelHaps(
+    [{ whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine", cps: 999 } }],
+    { maxHaps: 64, maxCps: 32 },
+  );
+  assert.equal(badCps.ok, false);
+  if (!badCps.ok) assert.equal(badCps.reason, "cps");
+
+  // Primitive hap values survive materialization (for check()) while ensureObjectValue() throws cleanly.
+  const primRes = materializeGuardedStrudelHaps(
+    [{ whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: "c3" }],
+    { maxHaps: 64 },
+  );
+  assert.equal(primRes.ok, true);
+  if (primRes.ok) {
+    assert.equal(primRes.haps[0].value, "c3");
+    assert.throws(() => primRes.haps[0].ensureObjectValue(), /expected hap\.value to be an object/);
+  }
+});
+
+test("lockdownStrudelScope blocks register and visual/trigger Pattern.prototype methods and seals core Pattern methods", () => {
+  const blocked = new Set(BLOCKED_STRUDEL_GLOBALS);
+  assert.equal(blocked.has("register"), true);
+  const blockedMethods = new Set(BLOCKED_STRUDEL_PATTERN_METHODS);
+  for (const m of ["onTrigger", "onTriggerTime", "draw", "animate", "tscope", "fscope", "scope", "spectrum", "pianoroll", "onPaint", "getPainters"]) {
+    assert.equal(blockedMethods.has(m), true, `BLOCKED_STRUDEL_PATTERN_METHODS must include ${m}`);
+  }
+  const fakeProto: Record<string, unknown> = {
+    queryArc() { return []; },
+    set() { return this; },
+    withState() { return this; },
+    withHaps() { return this; },
+    withQuery() { return this; },
+    draw() { throw new Error("draw must be neutralized"); },
+    onTrigger() { throw new Error("onTrigger must be neutralized"); },
+  };
+  const fakeScope: Record<string, unknown> = { register: () => {} };
+  const fakeTarget: Record<string, unknown> = { register: () => {}, strudelScope: fakeScope };
+  lockdownStrudelScope({ target: fakeTarget, patternProto: fakeProto });
+
+  assert.equal(fakeTarget.register, undefined);
+  assert.equal("register" in fakeScope, false);
+  const pat = Object.create(fakeProto) as { draw: () => unknown; onTrigger: () => unknown };
+  assert.equal(pat.draw(), pat, "visual methods must return this as harmless no-ops");
+  assert.equal(pat.onTrigger(), pat, "onTrigger must return this as a harmless no-op");
+  for (const coreMethod of ["queryArc", "set", "withState", "withHaps", "withQuery", "draw", "onTrigger"]) {
+    const desc = Object.getOwnPropertyDescriptor(fakeProto, coreMethod);
+    assert.ok(desc && desc.configurable === false && desc.writable === false, `Pattern.prototype.${coreMethod} must be sealed`);
+  }
+});
+
+test("wrapStrudelSamples bounds remote sample-map JSON fetches, rejects local:/traversal URLs, and sanitizes remote maps", async () => {
+  const http = await import("node:http");
+  let payload = "{}";
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(payload);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as { port: number };
+  try {
+    let store: Record<string, unknown> = { sine: { onTrigger: () => {}, data: { type: "synth" } } };
+    const sm = {
+      lc: 0,
+      get: () => store,
+      set(next: Record<string, unknown>) {
+        store = next;
+      },
+    };
+    hardenSuperdoughSoundMap(sm);
+    let forwardedArgs: unknown[] | null = null;
+    const wrapped = wrapStrudelSamples(
+      (...args: unknown[]) => {
+        forwardedArgs = args;
+      },
+      { getSoundMap: () => sm, fetchRemoteSampleMapJson: true },
+    );
+
+    // local: and github: traversal URLs are rejected synchronously before any fetch.
+    assert.throws(() => wrapped("local:drums"), /local:/i);
+    assert.throws(() => wrapped("github:user/../evil"), /invalid path segments/i);
+    assert.throws(() => wrapped("file:///etc/passwd"), /not allowed/i);
+
+    // Oversized remote sample-map JSON (> 2 MiB) is rejected before parsing.
+    payload = `{"bd":"${"a".repeat(2 * 1024 * 1024 + 512)}"}`;
+    await assert.rejects(() => wrapped(`http://127.0.0.1:${port}/huge.json`), /exceeds maximum/i);
+
+    // Remote sample-map JSON with > MAX_STRUDEL_SOUNDMAP_ENTRIES keys is rejected before forwarding.
+    const tooMany: Record<string, string> = {};
+    for (let i = 0; i < MAX_STRUDEL_SOUNDMAP_ENTRIES + 5; i++) tooMany[`k${i}`] = "a.wav";
+    payload = JSON.stringify(tooMany);
+    await assert.rejects(() => wrapped(`http://127.0.0.1:${port}/many.json`), /exceeds maximum/i);
+
+    // Valid remote sample-map JSON strips bytebeat/unsafe keys and forwards sanitized map + default base URL.
+    payload = JSON.stringify({
+      _base: "https://samples.example.test/kit/",
+      bd: ["bd0.wav", "bd1.wav"],
+      bytebeat: "evil.wav",
+      __proto__: "evil.wav",
+    });
+    await wrapped(`http://127.0.0.1:${port}/kit/strudel.json`);
+    assert.ok(forwardedArgs);
+    assert.deepEqual(forwardedArgs![0], { _base: "https://samples.example.test/kit/", bd: ["bd0.wav", "bd1.wav"] });
+    assert.equal(forwardedArgs![1], "https://samples.example.test/kit/");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("lockSandboxBuiltins seals fetch, Response, Request, Headers, URL, Blob, TextDecoder, ReadableStream, and DOMException", () => {
+  const realm = vm.createContext({ lockSandboxBuiltins });
+  const report = vm.runInContext(
+    `
+    "use strict";
+    class FakeResponse { json() { return Promise.resolve({}); } arrayBuffer() { return Promise.resolve(new ArrayBuffer(0)); } }
+    class FakeRequest { clone() { return this; } }
+    class FakeHeaders { get() { return null; } }
+    class FakeURL {
+      constructor(u) { this._u = u; }
+      get protocol() { return "https:"; }
+      toString() { return this._u; }
+    }
+    class FakeURLSearchParams { get() { return null; } }
+    class FakeBlob { arrayBuffer() { return Promise.resolve(new ArrayBuffer(0)); } }
+    class FakeFile extends FakeBlob {}
+    class FakeTextDecoder { decode() { return ""; } }
+    class FakeTextEncoder { encode() { return new Uint8Array(0); } }
+    class FakeReadableStreamDefaultReader { read() { return Promise.resolve({ done: true }); } }
+    class FakeReadableStream { getReader() { return new FakeReadableStreamDefaultReader(); } }
+    class FakeAbortController { abort() {} }
+    class FakeAbortSignal {}
+    class FakeDOMException extends Error {}
+    globalThis.fetch = async () => new FakeResponse();
+    globalThis.Response = FakeResponse;
+    globalThis.Request = FakeRequest;
+    globalThis.Headers = FakeHeaders;
+    globalThis.URL = FakeURL;
+    globalThis.URLSearchParams = FakeURLSearchParams;
+    globalThis.Blob = FakeBlob;
+    globalThis.File = FakeFile;
+    globalThis.TextDecoder = FakeTextDecoder;
+    globalThis.TextEncoder = FakeTextEncoder;
+    globalThis.ReadableStream = FakeReadableStream;
+    globalThis.ReadableStreamDefaultReader = FakeReadableStreamDefaultReader;
+    globalThis.AbortController = FakeAbortController;
+    globalThis.AbortSignal = FakeAbortSignal;
+    globalThis.DOMException = FakeDOMException;
+
+    lockSandboxBuiltins({ target: globalThis });
+    lockSandboxBuiltins({ target: globalThis });
+    const blocked = (fn) => {
+      try { fn(); return false; } catch (e) { return Boolean(e && e.name === "TypeError"); }
+    };
+    const domErr = new FakeDOMException("denied");
+    domErr.name = "SecurityError";
+    ({
+      fetchLock: blocked(() => { globalThis.fetch = async () => null; }),
+      resJson: blocked(() => { FakeResponse.prototype.json = async () => ({}); }),
+      resAb: blocked(() => { FakeResponse.prototype.arrayBuffer = async () => new ArrayBuffer(0); }),
+      reqClone: blocked(() => { FakeRequest.prototype.clone = () => null; }),
+      headersGet: blocked(() => { FakeHeaders.prototype.get = () => null; }),
+      urlProto: blocked(() => { Object.defineProperty(FakeURL.prototype, "protocol", { get() { return "blob:"; } }); }),
+      uspGet: blocked(() => { FakeURLSearchParams.prototype.get = () => null; }),
+      blobAb: blocked(() => { FakeBlob.prototype.arrayBuffer = async () => new ArrayBuffer(0); }),
+      fileProto: blocked(() => { FakeFile.prototype.extra = 1; }),
+      tdDecode: blocked(() => { FakeTextDecoder.prototype.decode = () => ""; }),
+      teEncode: blocked(() => { FakeTextEncoder.prototype.encode = () => null; }),
+      rsGetReader: blocked(() => { FakeReadableStream.prototype.getReader = () => null; }),
+      readerRead: blocked(() => { FakeReadableStreamDefaultReader.prototype.read = () => null; }),
+      acAbort: blocked(() => { FakeAbortController.prototype.abort = () => {}; }),
+      domErrCtor: blocked(() => { globalThis.DOMException = class {}; }),
+      domErrNameOk: domErr.name === "SecurityError" && domErr.message === "denied",
+      urlWorks: new FakeURL("https://example.test/a.json").protocol === "https:",
+    });
+    `,
+    realm,
+  ) as Record<string, boolean>;
+  for (const [k, v] of Object.entries(report)) {
+    assert.equal(v, true, `Web platform built-in check ${k} must pass`);
+  }
+});

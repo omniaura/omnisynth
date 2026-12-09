@@ -171,9 +171,38 @@ const PARAM_RANGES: Record<string, [number, number]> = {
   bpm: [40, 300],
   gain: [0, 2],
   maxPolyphony: [1, 32],
+  order: [1, 100],
+  windowSize: [0.03, 0.1],
+  roomSize: [0, 0.99],
+  pitch: [-48, 48],
+  sensitivity: [-40, 0],
+  smoothing: [0.001, 1],
+  lowFrequency: [20, 5000],
+  highFrequency: [500, 20000],
+  width: [0, 1],
 };
 
-function rangeFor(name: string): [number, number] {
+const INTEGER_PARAMS = new Set(["order", "bits", "count", "maxPolyphony"]);
+
+function isReverbNode(node: unknown): boolean {
+  return Boolean(node && typeof node === "object" && (node instanceof Tone.Reverb || (node as { name?: unknown }).name === "Reverb"));
+}
+
+function rangeFor(name: string, node?: unknown): [number, number] {
+  const nodeName = node && typeof node === "object" && typeof (node as { name?: unknown }).name === "string" ? (node as { name: string }).name : "";
+  if (name === "resonance" && (nodeName === "PluckSynth" || nodeName === "LowpassCombFilter" || node instanceof Tone.PluckSynth)) {
+    return [0, 0.99];
+  }
+  if (nodeName === "Compressor" || node instanceof Tone.Compressor) {
+    if (name === "attack") return [0, 1];
+    if (name === "release") return [0.01, 5];
+  }
+  if (name === "delayTime" && (nodeName === "Chorus" || node instanceof Tone.Chorus)) {
+    return [2, 20];
+  }
+  if (name === "threshold" && (nodeName === "Gate" || node instanceof Tone.Gate)) {
+    return [-100, 0];
+  }
   return Object.hasOwn(PARAM_RANGES, name) ? PARAM_RANGES[name] : [0, 1];
 }
 
@@ -204,6 +233,108 @@ const UNSAFE_KEYS = new Set([
   "__lookupSetter__",
 ]);
 
+/** Internal Tone/WebAudio graph properties that must never be traversed or mutated via options or parameter paths. */
+const BLOCKED_PARAM_SEGMENTS = new Set([
+  "context",
+  "rawContext",
+  "destination",
+  "transport",
+  "draw",
+  "listener",
+  "input",
+  "output",
+  "onsilence",
+  "curve",
+  "worklet",
+  "disposed",
+  "channelCount",
+  "channelCountMode",
+  "channelInterpretation",
+  "numberOfInputs",
+  "numberOfOutputs",
+  "partialCount",
+  "partials",
+  "modulationType",
+  "baseType",
+  "carrierType",
+  "maxDelay",
+  "lookAhead",
+  "blockTime",
+  "sampleTime",
+  "state",
+  "loaded",
+  "name",
+  "voice",
+]);
+
+const BLOCKED_OPTION_KEYS = new Set([
+  "context",
+  "rawContext",
+  "destination",
+  "transport",
+  "draw",
+  "listener",
+  "onsilence",
+  "voice",
+  "worklet",
+]);
+
+export const MAX_OSCILLATOR_PARTIALS = 64;
+const OSCILLATOR_PARTIAL_TYPE_RE = /^((?:fat|am|fm)?(?:sine|square|sawtooth|triangle))(\d+)$/i;
+const SAFE_TONE_TIME_OR_RATE_RE = /^(?:\d+(?:\.\d+)?(?:n\.?|t|m|s|hz|i)?|\d+:\d+(?::\d+(?:\.\d+)?)?)$/i;
+
+/** Clamp Tone.js harmonic-count suffixes on oscillator type strings (e.g. `sawtooth99999999` -> `sawtooth64`). */
+export function sanitizeOscillatorType(raw: string): string {
+  const m = OSCILLATOR_PARTIAL_TYPE_RE.exec(raw.trim());
+  if (!m) return raw;
+  const count = Number(m[2]);
+  const base = m[1].toLowerCase();
+  if (!Number.isFinite(count) || count <= 0) return base;
+  return `${base}${Math.min(MAX_OSCILLATOR_PARTIALS, Math.trunc(count))}`;
+}
+
+/**
+ * Validate and clamp a Tone effect time (seconds) or LFO rate (Hz), handling both numbers
+ * and tempo-synced musical strings (e.g. `"8n"`, `"4n."`, `"2m"`, `"2hz"`). Out-of-range
+ * strings are clamped to `[minNum, maxNum]` rather than passed through unchecked.
+ */
+export function resolveClampedEffectTimeOrRate(
+  v: unknown,
+  fallback: string,
+  minNum: number,
+  maxNum: number,
+  kind: "time" | "rate",
+): string | number {
+  if (typeof v === "number" && Number.isFinite(v)) return Math.max(minNum, Math.min(maxNum, v));
+  if (typeof v === "string") {
+    const trimmed = v.trim();
+    if (trimmed.length > 0 && trimmed.length <= 16 && SAFE_TONE_TIME_OR_RATE_RE.test(trimmed)) {
+      try {
+        let numeric: number;
+        if (kind === "time") {
+          numeric = Tone.Time(trimmed).toSeconds();
+        } else if (/hz$/i.test(trimmed)) {
+          numeric = Number(trimmed.slice(0, -2));
+        } else if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+          numeric = Number(trimmed);
+        } else {
+          const sec = Tone.Time(trimmed).toSeconds();
+          numeric = sec > 0 ? 1 / sec : Number.NaN;
+        }
+        if (Number.isFinite(numeric)) {
+          if (numeric < minNum || numeric > maxNum) {
+            return Math.max(minNum, Math.min(maxNum, numeric));
+          }
+          return trimmed;
+        }
+      } catch {
+        /* fall back to safe default */
+      }
+    }
+  }
+  return fallback;
+}
+
 const FILTER_TYPES = new Set<BiquadFilterType>(["lowpass", "highpass", "bandpass", "lowshelf", "highshelf", "notch", "allpass", "peaking"]);
 const FILTER_ROLLOFFS = new Set([-12, -24, -48, -96]);
 
@@ -229,7 +360,7 @@ export function isSafeEngineKey(key: unknown): key is string {
 }
 
 export function isSafeParamSegment(seg: string): boolean {
-  return seg.length > 0 && seg.length <= 64 && !UNSAFE_KEYS.has(seg) && !seg.startsWith("_");
+  return seg.length > 0 && seg.length <= 64 && !UNSAFE_KEYS.has(seg) && !BLOCKED_PARAM_SEGMENTS.has(seg) && !seg.startsWith("_");
 }
 
 function clampFinite(v: unknown, fallback: number, min: number, max: number): number {
@@ -237,7 +368,28 @@ function clampFinite(v: unknown, fallback: number, min: number, max: number): nu
   return Math.max(min, Math.min(max, n));
 }
 
-function sanitizePlainValue(value: unknown, depth: number): unknown {
+/**
+ * Resolve a synth/envelope option time (number or Tone notation string) to a bounded
+ * numeric duration in seconds so subsequent transport BPM changes cannot cause it to
+ * exceed its cap.
+ */
+function clampOptionTimeSeconds(v: unknown, fallback: number, min: number, max: number): number {
+  if (typeof v === "number" && Number.isFinite(v)) return Math.max(min, Math.min(max, v));
+  if (typeof v === "string") {
+    const trimmed = v.trim();
+    if (trimmed.length > 0 && trimmed.length <= 16 && SAFE_TONE_TIME_OR_RATE_RE.test(trimmed)) {
+      try {
+        const seconds = Tone.Time(trimmed).toSeconds();
+        if (Number.isFinite(seconds)) return Math.max(min, Math.min(max, seconds));
+      } catch {
+        /* fall back to safe numeric default */
+      }
+    }
+  }
+  return fallback;
+}
+
+function sanitizePlainValue(value: unknown, depth: number, synthType?: SynthType): unknown {
   if (depth > 4) return undefined;
   if (typeof value === "string") return value.slice(0, 256);
   if (typeof value === "boolean") return value;
@@ -245,7 +397,7 @@ function sanitizePlainValue(value: unknown, depth: number): unknown {
   if (Array.isArray(value)) {
     const out: unknown[] = [];
     for (const item of value.slice(0, 64)) {
-      const clean = sanitizePlainValue(item, depth + 1);
+      const clean = sanitizePlainValue(item, depth + 1, synthType);
       if (clean !== undefined) out.push(clean);
     }
     return out;
@@ -255,14 +407,56 @@ function sanitizePlainValue(value: unknown, depth: number): unknown {
     let count = 0;
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (count >= 64) break;
-      if (!isSafeParamSegment(k)) continue;
-      const clean = sanitizePlainValue(v, depth + 1);
+      if (!k || k.length > 64 || UNSAFE_KEYS.has(k) || BLOCKED_OPTION_KEYS.has(k) || k.startsWith("_")) continue;
+      const clean = sanitizePlainValue(v, depth + 1, synthType);
       if (clean === undefined) continue;
-      // Deliberately clamp voice/oscillator allocation keys at any nesting depth (e.g. PolySynth voice/oscillator options).
-      if (k === "count" && typeof clean === "number") out[k] = Math.max(1, Math.min(8, Math.round(clean)));
-      else if (k === "spread" && typeof clean === "number") out[k] = Math.max(0, Math.min(100, clean));
-      else if (k === "maxPolyphony" && typeof clean === "number") out[k] = Math.max(1, Math.min(32, Math.round(clean)));
-      else out[k] = clean;
+      // Deliberately clamp voice/oscillator/envelope allocation keys at any nesting depth.
+      // Never fall through on type mismatch (e.g. numeric strings or 1-element arrays like
+      // `count: "500000"` or `partialCount: "50000000"`), because Tone.js coerces them.
+      if (k === "count") {
+        if (typeof clean === "number") out[k] = Math.max(1, Math.min(8, Math.round(clean)));
+      } else if (k === "spread") {
+        if (typeof clean === "number") out[k] = Math.max(0, Math.min(100, clean));
+      } else if (k === "maxPolyphony") {
+        if (typeof clean === "number") out[k] = Math.max(1, Math.min(32, Math.round(clean)));
+      } else if (k === "partialCount") {
+        if (typeof clean === "number") out[k] = Math.max(0, Math.min(MAX_OSCILLATOR_PARTIALS, Math.round(clean)));
+      } else if (k === "type" || k === "modulationType" || k === "baseType" || k === "carrierType") {
+        if (typeof clean === "string") out[k] = sanitizeOscillatorType(clean);
+      } else if (k === "rolloff") {
+        if (typeof clean === "number" && FILTER_ROLLOFFS.has(clean)) out[k] = clean;
+      } else if (k === "maxDelay") {
+        if (typeof clean === "number") out[k] = Math.max(0, Math.min(2, clean));
+      } else if (k === "attackNoise") {
+        if (typeof clean === "number") out[k] = Math.max(0.1, Math.min(20, clean));
+      } else if (k === "dampening") {
+        if (typeof clean === "number") out[k] = Math.max(20, Math.min(20000, clean));
+      } else if (k === "resonance") {
+        // PluckSynth uses LowpassCombFilter feedback gain (NormalRange 0..1); MetalSynth uses Hz (0..8000).
+        if (typeof clean === "number") out[k] = Math.max(0, Math.min(synthType === "PluckSynth" ? 0.99 : 8000, clean));
+      } else if (k === "harmonicity") {
+        if (typeof clean === "number") out[k] = Math.max(0.1, Math.min(16, clean));
+      } else if (k === "modulationIndex") {
+        if (typeof clean === "number") out[k] = Math.max(0, Math.min(100, clean));
+      } else if (k === "portamento") {
+        if (typeof clean === "number" || typeof clean === "string") out[k] = clampOptionTimeSeconds(clean, 0, 0, 1);
+      } else if (k === "octaves") {
+        if (typeof clean === "number") out[k] = Math.max(0, Math.min(8, clean));
+      } else if (k === "pitchDecay") {
+        if (typeof clean === "number" || typeof clean === "string") out[k] = clampOptionTimeSeconds(clean, 0.05, 0.001, 1);
+      } else if (k === "attack") {
+        if (typeof clean === "number" || typeof clean === "string") out[k] = clampOptionTimeSeconds(clean, 0.01, 0.001, 8);
+      } else if (k === "decay") {
+        if (typeof clean === "number" || typeof clean === "string") out[k] = clampOptionTimeSeconds(clean, 0.2, 0, 30);
+      } else if (k === "sustain") {
+        if (typeof clean === "number") out[k] = Math.max(0, Math.min(1, clean));
+      } else if (k === "release") {
+        if (typeof clean === "number" || typeof clean === "string") out[k] = clampOptionTimeSeconds(clean, 0.3, 0.001, 12);
+      } else if (k === "fadeIn" || k === "fadeOut") {
+        if (typeof clean === "number" || typeof clean === "string") out[k] = clampOptionTimeSeconds(clean, 0, 0, 10);
+      } else {
+        out[k] = clean;
+      }
       count++;
     }
     return out;
@@ -270,8 +464,8 @@ function sanitizePlainValue(value: unknown, depth: number): unknown {
   return undefined;
 }
 
-function sanitizePlainOptions(value: unknown): Record<string, unknown> {
-  const clean = sanitizePlainValue(value, 0);
+function sanitizePlainOptions(value: unknown, synthType?: SynthType): Record<string, unknown> {
+  const clean = sanitizePlainValue(value, 0, synthType);
   return clean && typeof clean === "object" && !Array.isArray(clean) ? (clean as Record<string, unknown>) : {};
 }
 
@@ -461,7 +655,7 @@ export class AudioEngine {
       return new Tone.PolySynth(Tone.Synth) as unknown as SynthNode;
     }
     const Cls = SYNTH_CONSTRUCTORS[preset.type];
-    const safeOpts = sanitizePlainOptions(preset.options);
+    const safeOpts = sanitizePlainOptions(preset.options, preset.type);
     if (MONO_TYPES.has(preset.type)) return new Cls(safeOpts as never) as unknown as SynthNode;
     const poly = new Tone.PolySynth(Cls as unknown as typeof Tone.Synth, safeOpts as never);
     poly.maxPolyphony = 16;
@@ -472,11 +666,8 @@ export class AudioEngine {
     const wet = (node: { wet?: Tone.Signal<"normalRange"> }) => {
       if (typeof fx.wet === "number" && Number.isFinite(fx.wet) && node.wet) node.wet.value = Math.max(0, Math.min(1, fx.wet));
     };
-    const rateOrTime = (v: unknown, fallback: string, minNum: number, maxNum: number): string | number => {
-      if (typeof v === "number" && Number.isFinite(v)) return Math.max(minNum, Math.min(maxNum, v));
-      if (typeof v === "string" && v.trim().length > 0 && v.trim().length <= 16) return v.trim();
-      return fallback;
-    };
+    const rateOrTime = (v: unknown, fallback: string, minNum: number, maxNum: number, kind: "time" | "rate"): string | number =>
+      resolveClampedEffectTimeOrRate(v, fallback, minNum, maxNum, kind);
     switch (String(fx.type).toLowerCase()) {
       case "reverb":
         return new Tone.Reverb({
@@ -486,12 +677,20 @@ export class AudioEngine {
         });
       case "delay":
       case "feedbackdelay": {
-        const n = new Tone.FeedbackDelay(rateOrTime(fx.delayTime, "8n", 0, 2), clampFinite(fx.feedback, 0.3, 0, 0.95));
+        const n = new Tone.FeedbackDelay({
+          delayTime: rateOrTime(fx.delayTime, "8n", 0, 2, "time"),
+          feedback: clampFinite(fx.feedback, 0.3, 0, 0.95),
+          maxDelay: 2,
+        });
         wet(n);
         return n;
       }
       case "pingpong": {
-        const n = new Tone.PingPongDelay(rateOrTime(fx.delayTime, "8n", 0, 2), clampFinite(fx.feedback, 0.3, 0, 0.95));
+        const n = new Tone.PingPongDelay({
+          delayTime: rateOrTime(fx.delayTime, "8n", 0, 2, "time"),
+          feedback: clampFinite(fx.feedback, 0.3, 0, 0.95),
+          maxDelay: 2,
+        });
         wet(n);
         return n;
       }
@@ -538,7 +737,7 @@ export class AudioEngine {
       }
       case "autofilter": {
         const n = new Tone.AutoFilter({
-          frequency: rateOrTime(fx.frequency, "4n", 0.01, 40),
+          frequency: rateOrTime(fx.frequency, "4n", 0.01, 40, "rate"),
           baseFrequency: clampFinite(fx.baseFrequency, 200, 20, 20000),
           octaves: clampFinite(fx.octaves, 4, 0, 8),
           depth: clampFinite(fx.depth, 1, 0, 1),
@@ -547,7 +746,7 @@ export class AudioEngine {
         return n;
       }
       case "autopanner": {
-        const n = new Tone.AutoPanner({ frequency: rateOrTime(fx.frequency, "4n", 0.01, 40), depth: clampFinite(fx.depth, 1, 0, 1) }).start();
+        const n = new Tone.AutoPanner({ frequency: rateOrTime(fx.frequency, "4n", 0.01, 40, "rate"), depth: clampFinite(fx.depth, 1, 0, 1) }).start();
         wet(n);
         return n;
       }
@@ -557,7 +756,7 @@ export class AudioEngine {
         return n;
       }
       case "freeverb": {
-        const n = new Tone.Freeverb(clampFinite(fx.roomSize, 0.7, 0, 1), clampFinite(fx.dampening, 3000, 20, 20000));
+        const n = new Tone.Freeverb(clampFinite(fx.roomSize, 0.7, 0, 0.99), clampFinite(fx.dampening, 3000, 20, 20000));
         wet(n);
         return n;
       }
@@ -650,9 +849,18 @@ export class AudioEngine {
     // custom, and the next song import (which drops custom patches) would delete it.
     const existing = Object.hasOwn(INSTRUMENT_PRESETS, id) ? INSTRUMENT_PRESETS[id] : undefined;
     if (existing && existing.custom !== true) throw new Error(`instrument "${id}" is a built-in or library preset; choose a new id`);
+    if (!existing) {
+      let customCount = 0;
+      for (const p of Object.values(INSTRUMENT_PRESETS)) {
+        if (p?.custom === true) customCount++;
+      }
+      if (customCount >= MAX_CUSTOM_PATCHES) {
+        throw new Error(`custom patch limit reached (maximum ${MAX_CUSTOM_PATCHES})`);
+      }
+    }
     INSTRUMENT_PRESETS[id] = {
       type: patch.type,
-      options: sanitizePlainOptions(patch.options),
+      options: sanitizePlainOptions(patch.options, patch.type),
       effects: sanitizeFxList(patch.effects),
       custom: true,
       name: typeof patch.name === "string" && patch.name.trim() ? patch.name.trim().slice(0, 128) : id,
@@ -750,7 +958,7 @@ export class AudioEngine {
     }
   }
 
-  private signalHandle(path: string, sig: Tone.Signal<"number">, min: number, max: number, unit?: string, mirror?: (v: number) => void): ParamHandle {
+  private signalHandle(path: string, sig: Tone.Signal<"number">, min: number, max: number, unit?: string, mirror?: (v: number) => void, integer = false): ParamHandle {
     return {
       path,
       signal: sig,
@@ -760,8 +968,9 @@ export class AudioEngine {
       get: () => sig.value as number,
       set: (v, ramp) => {
         if (!Number.isFinite(v)) return;
-        const c = Math.max(min, Math.min(max, v));
-        if (ramp && Number.isFinite(ramp) && ramp > 0 && typeof sig.rampTo === "function") sig.rampTo(c, Math.min(ramp, 30));
+        const clamped = Math.max(min, Math.min(max, v));
+        const c = integer ? Math.round(clamped) : clamped;
+        if (!integer && ramp && Number.isFinite(ramp) && ramp > 0 && typeof sig.rampTo === "function") sig.rampTo(c, Math.min(ramp, 30));
         else sig.value = c;
         mirror?.(c);
       },
@@ -772,22 +981,31 @@ export class AudioEngine {
   private nodeHandle(path: string, node: Tone.ToneAudioNode, rest: string[]): ParamHandle | null {
     if (rest.length === 0 || rest.length > 6 || !rest.every(isSafeParamSegment)) return null;
     const leaf = rest[rest.length - 1];
-    const [min, max] = rangeFor(leaf);
+    // Tone.Reverb's decay/preDelay setters synchronously spawn an OfflineAudioContext noise render on every write;
+    // block them from runtime modulation/automation/setParam to prevent IR-regeneration CPU/OOM floods (Reverb.wet stays modulatable).
+    if (isReverbNode(node) && rest.length === 1 && (leaf === "decay" || leaf === "preDelay")) return null;
+    const [min, max] = rangeFor(leaf, node);
+    const integer = INTEGER_PARAMS.has(leaf);
     // 1. Direct object walk for Signals/Params (e.g. filter.frequency, wet, feedback, detune).
     let obj: unknown = node;
     for (const seg of rest) {
       if (obj && typeof obj === "object" && seg in (obj as Record<string, unknown>) && !(seg in Object.prototype)) {
-        obj = (obj as Record<string, unknown>)[seg];
+        const next = (obj as Record<string, unknown>)[seg];
+        if (next && next === (node as unknown as { context?: unknown }).context) {
+          obj = undefined;
+          break;
+        }
+        obj = next;
       } else {
         obj = undefined;
         break;
       }
     }
     if (obj && typeof obj === "object" && "value" in (obj as Record<string, unknown>) && typeof (obj as { value: unknown }).value === "number") {
-      return this.signalHandle(path, obj as Tone.Signal<"number">, min, max);
+      return this.signalHandle(path, obj as Tone.Signal<"number">, min, max, undefined, undefined, integer);
     }
     if (typeof obj === "number") {
-      // Plain numeric property (e.g. Reverb.decay, PolySynth maxPolyphony); set via node.set when possible.
+      // Plain numeric property (e.g. PolySynth maxPolyphony, Chebyshev order); set via node.set when possible.
       const holder = node as unknown as { set?: (o: Record<string, unknown>) => void; get?: () => Record<string, unknown> };
       return {
         path,
@@ -796,7 +1014,8 @@ export class AudioEngine {
         get: () => Number(readPath(holder.get ? holder.get() : (node as unknown as Record<string, unknown>), rest) ?? 0),
         set: (v) => {
           if (!Number.isFinite(v)) return;
-          const c = Math.max(min, Math.min(max, v));
+          const clamped = Math.max(min, Math.min(max, v));
+          const c = integer ? Math.round(clamped) : clamped;
           if (holder.set) holder.set(nest(rest, c));
           else writePath(node as unknown as Record<string, unknown>, rest, c);
         },
@@ -815,7 +1034,9 @@ export class AudioEngine {
           get: () => Number(readPath(holder.get!(), rest) ?? 0),
           set: (v) => {
             if (!Number.isFinite(v)) return;
-            holder.set!(nest(rest, Math.max(min, Math.min(max, v))));
+            const clamped = Math.max(min, Math.min(max, v));
+            const c = integer ? Math.round(clamped) : clamped;
+            holder.set!(nest(rest, c));
           },
         };
       }
@@ -867,7 +1088,9 @@ export class AudioEngine {
     if (!Number.isFinite(value)) throw new Error("parameter value must be a finite number");
     const h = this.resolveParam(path);
     if (!h) throw new Error(`unknown parameter "${path}"`);
-    const c = Math.max(h.min, Math.min(h.max, value));
+    const leaf = path.slice(path.lastIndexOf(".") + 1);
+    const clamped = Math.max(h.min, Math.min(h.max, value));
+    const c = INTEGER_PARAMS.has(leaf) ? Math.round(clamped) : clamped;
     h.set(c, ramp);
     this.emitChange();
     return c;
@@ -1504,7 +1727,7 @@ export class AudioEngine {
       probability: () => ({ type: "probability", prob: params.prob as number | undefined, delta: params.delta as number | undefined }),
       reset: () => ({ type: "reset" }),
     };
-    const make = map[mutation];
+    const make = Object.hasOwn(map, mutation) ? map[mutation] : undefined;
     if (!make) throw new Error(`unknown mutation "${mutation}". Known: ${Object.keys(map).join(", ")}`);
     return this.applyRule(trackId, { id: `once-${mutation}`, every: 1, ops: [make()] });
   }
@@ -1625,7 +1848,7 @@ export class AudioEngine {
       }
       INSTRUMENT_PRESETS[id] = {
         type,
-        options: sanitizePlainOptions(options),
+        options: sanitizePlainOptions(options, type),
         effects: sanitizeFxList(effects),
         custom: true,
         name: typeof name === "string" && name.trim() ? name.trim().slice(0, 128) : id,
@@ -1658,8 +1881,11 @@ export class AudioEngine {
       const bpm = typeof s.bpm === "number" && Number.isFinite(s.bpm) ? Math.max(40, Math.min(300, s.bpm)) : undefined;
       const cleanPatterns: Record<string, Step[]> = {};
       if (s.trackPatterns && typeof s.trackPatterns === "object" && !Array.isArray(s.trackPatterns)) {
+        let parsedCount = 0;
         for (const [trackId, patternSteps] of Object.entries(s.trackPatterns)) {
-          if (!isSafeEngineKey(trackId)) continue;
+          if (!isSafeEngineKey(trackId) || !this.tracks.has(trackId)) continue;
+          if (parsedCount >= MAX_TRACKS) break;
+          parsedCount++;
           try {
             // Section patterns legitimately expand up to MAX_EXPANDED_STEPS (e.g., 256 bars of 32n = 8192 steps).
             cleanPatterns[trackId] = parseSteps(patternSteps, MAX_EXPANDED_STEPS);

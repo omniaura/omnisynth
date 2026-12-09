@@ -635,8 +635,10 @@ export function userHttpOrigins(userSources: string[] = []): string[] {
 }
 
 /**
- * Origins explicitly passed via --samples/--bank that may resolve to internal/LAN IPs.
- * Known public preset hosts (TRUSTED_ASSET_HOSTS) are never exempted from DNS IP checks.
+ * Origins explicitly passed via --samples/--bank that target an internal/LAN/loopback
+ * host or IP literal (e.g. `http://127.0.0.1:8080`, `http://192.168.1.20:8000`, `*.local`).
+ * Public domain names (even custom ones passed via --samples) are never exempted from
+ * DNS-pinned `isInternalIp()` SSRF checks, preventing DNS rebinding to loopback/metadata IPs.
  */
 export function userInternalOrigins(userSources: string[] = []): Set<string> {
   const out = new Set<string>();
@@ -644,7 +646,7 @@ export function userInternalOrigins(userSources: string[] = []): Set<string> {
     const origin = sourceOrigin(source);
     if (!origin) continue;
     const host = URL.parse(origin)?.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "") ?? "";
-    if (!TRUSTED_ASSET_HOSTS.includes(host)) out.add(origin);
+    if (!TRUSTED_ASSET_HOSTS.includes(host) && isInternalHost(host)) out.add(origin);
   }
   return out;
 }
@@ -688,9 +690,16 @@ export function renderUrlPolicy(userSources: string[] = []): (url: string) => st
   };
 }
 
+const DIRECTIVE_SAMPLES_RE = /^[ \t]*\/\/[ \t]*@samples[ \t]+(.+)$/gm;
+
 /** Banks named by `// @samples a,b` directive comments in Strudel code. */
 export function directiveBanks(code: string): string[] {
   const out: string[] = [];
-  for (const m of code.matchAll(/^\s*\/\/\s*@samples[ \t]+(.+)$/gm)) out.push(...m[1].split(/[,\s]+/).filter(Boolean));
+  for (const m of code.matchAll(DIRECTIVE_SAMPLES_RE)) out.push(...m[1].split(/[,\s]+/).filter(Boolean));
   return out;
+}
+
+/** Strip `// @samples ...` directive lines so model-written code cannot inject arbitrary sample URLs. */
+export function stripDirectiveBanks(code: string): string {
+  return code.replace(/^[ \t]*\/\/[ \t]*@samples[ \t]+[^\r\n]*(?:\r?\n|$)/gm, "");
 }

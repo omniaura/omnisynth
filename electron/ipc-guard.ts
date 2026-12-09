@@ -759,6 +759,54 @@ export interface DesktopRequestContext {
   devUrl?: string;
 }
 
+function isInitialSubframeUrl(frameUrl: string | undefined): boolean {
+  return !frameUrl || frameUrl === "about:blank";
+}
+
+/**
+ * Extract CLI arguments for the bundled `OmniSynth --omnisynth-cli` process.
+ * `build/bin/omnisynth` passes user arguments via `OMNISYNTH_CLI_ARGC` /
+ * `OMNISYNTH_CLI_ARG_<N>` environment variables instead of Electron's argv so
+ * Chromium/Node/V8 never parse untrusted positional args or flag values
+ * (e.g. `--inspect`, `--remote-debugging-port`, `--no-sandbox`) as runtime switches.
+ * Falls back to trailing `argv` after `cliFlag` for direct invocations when the
+ * env transport is not set, and deletes the transport env vars after reading.
+ */
+export function extractBundledCliArgs(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv,
+  cliFlag = "--omnisynth-cli",
+): string[] {
+  const MAX_CLI_ARGS = 4096;
+  const hasEnvCount = Object.hasOwn(env, "OMNISYNTH_CLI_ARGC") && typeof env.OMNISYNTH_CLI_ARGC === "string";
+  const rawCount = hasEnvCount ? env.OMNISYNTH_CLI_ARGC!.trim() : "";
+  const out: string[] = [];
+  let tooManyArgs = false;
+  if (hasEnvCount && /^\d+$/.test(rawCount)) {
+    const parsedCount = Number.parseInt(rawCount, 10);
+    tooManyArgs = !Number.isFinite(parsedCount) || parsedCount > MAX_CLI_ARGS;
+    if (!tooManyArgs && parsedCount > 0) {
+      for (let i = 0; i < parsedCount; i++) {
+        const key = `OMNISYNTH_CLI_ARG_${i}`;
+        if (!Object.hasOwn(env, key) || typeof env[key] !== "string") break;
+        out.push(env[key]!);
+      }
+    }
+  }
+  delete env.OMNISYNTH_CLI_ARGC;
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("OMNISYNTH_CLI_ARG_")) delete env[key];
+  }
+  if (hasEnvCount) {
+    if (tooManyArgs) throw new RangeError(`CLI argument count exceeds ${MAX_CLI_ARGS}`);
+    return out;
+  }
+  const idx = argv.indexOf(cliFlag);
+  const argCount = idx >= 0 ? argv.length - idx - 1 : 0;
+  if (argCount > MAX_CLI_ARGS) throw new RangeError(`CLI argument count exceeds ${MAX_CLI_ARGS}`);
+  return idx >= 0 ? argv.slice(idx + 1) : [];
+}
+
 /**
  * Session-level outbound request policy for the desktop Electron window.
  * Covers the main frame, subframes (/strudel/ and /hydra/), and any workers/worklets
@@ -804,7 +852,10 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
   }
 
   if (ctx.resourceType === "subFrame") {
-    if (isFromHydra || isFromStrudel) return true;
+    // Only permit initial loads of an uncommitted subframe (`""` / `"about:blank"`) or
+    // main-frame-initiated creation; block any already-committed subframe from navigating
+    // itself (even after `history.replaceState` to another same-origin path).
+    if (!isInitialSubframeUrl(ctx.frameUrl) && !isFromMain) return true;
     const parentIsMain = isFromMain || Boolean(ctx.parentFrameUrl && isTrustedAppUrl(ctx.parentFrameUrl, appOpts));
     if (!parentIsMain || upperMethod !== "GET" || !ctx.bridgeOrigin || u.origin !== ctx.bridgeOrigin) return true;
     return !(u.pathname.startsWith("/strudel/") || u.pathname.startsWith("/hydra/"));
@@ -1230,11 +1281,13 @@ export function isAllowedDesktopFrameNavigation(ctx: DesktopFrameNavigationConte
   if (ctx.isMainFrame) return isTrustedAppUrl(ctx.url, appOpts);
   const u = URL.parse(ctx.url);
   if (!u || u.username || u.password) return false;
-  // Never let an already-loaded /hydra/ or /strudel/ iframe navigate itself to another URL.
-  if (ctx.bridgeOrigin && (ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/hydra/`) || ctx.frameUrl?.startsWith(`${ctx.bridgeOrigin}/strudel/`))) {
+  const isFromMain = Boolean(ctx.frameUrl && isTrustedAppUrl(ctx.frameUrl, appOpts));
+  // Only permit initial navigation of an uncommitted subframe (`""` / `"about:blank"`) or
+  // main-frame-initiated creation; never let any already-committed subframe (even after
+  // `history.replaceState` to another same-origin path) navigate itself.
+  if (!isInitialSubframeUrl(ctx.frameUrl) && !isFromMain) {
     return false;
   }
-  const isFromMain = Boolean(ctx.frameUrl && isTrustedAppUrl(ctx.frameUrl, appOpts));
   const parentIsMain = isFromMain || Boolean(ctx.parentFrameUrl && isTrustedAppUrl(ctx.parentFrameUrl, appOpts));
   if (!parentIsMain || !ctx.bridgeOrigin || u.origin !== ctx.bridgeOrigin) return false;
   return u.pathname.startsWith("/strudel/") || u.pathname.startsWith("/hydra/");

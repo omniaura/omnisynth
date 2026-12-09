@@ -3679,55 +3679,49 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
     return out;
   };
-  const buildStyleTextWithReplacement = (styleRoot: unknown, targetNode: unknown, replacementText: string): string => {
+  const buildStyleTextWithReplacement = (
+    styleRoot: unknown,
+    targetNode: unknown,
+    replacementText: string,
+    replaceElementWithText = false,
+  ): string => {
     if (styleRoot === targetNode) return replacementText;
-    if (!origNodeFirstChildGet || !origNodeNextSiblingGet || !origNodeTextContentGet) {
+    if (!origNodeFirstChildGet || !origNodeNextSiblingGet || !origNodeTextContentGet || !origNodeTypeGet) {
       throw new _RangeError("HTMLStyleElement CSS rejected: style text inspection is unavailable.");
     }
-    const anc: unknown[] = [];
-    let p: unknown = getParentElementSafeGfx(targetNode);
-    while (p) {
-      anc[anc.length] = p;
-      if (p === styleRoot) break;
-      p = getParentElementSafeGfx(p);
-    }
-    const inAnc = (n: unknown): boolean => {
-      for (let i = 0; i < anc.length; i++) {
-        if (anc[i] === n) return true;
-      }
-      return false;
-    };
+    // Per HTML / Chromium Element::TextFromChildren, a <style>'s stylesheet is built ONLY from
+    // its direct Text / CDATASection children (element descendants are ignored by the CSS parser).
     let out = "";
-    const stack: unknown[] = [styleRoot];
-    let sp = 1;
-    while (sp > 0) {
-      const node = stack[--sp];
-      if (node === targetNode) {
-        out += replacementText;
-        continue;
+    let cur = _ReflectApply(origNodeFirstChildGet, styleRoot, []) as Node | null;
+    while (cur) {
+      let nt = 0;
+      try {
+        nt = _Number(_ReflectApply(origNodeTypeGet, cur, []));
+      } catch {
+        nt = 0;
       }
-      if (!inAnc(node)) {
-        const t = _ReflectApply(origNodeTextContentGet, node, []);
+      if (cur === targetNode) {
+        if (nt === 3 || nt === 4 || replaceElementWithText) {
+          out += replacementText;
+        }
+      } else if (nt === 3 || nt === 4) {
+        const t = _ReflectApply(origNodeTextContentGet, cur, []);
         if (t != null) out += _String(t);
-        continue;
       }
-      const kids: unknown[] = [];
-      let cur = _ReflectApply(origNodeFirstChildGet, node, []) as Node | null;
-      while (cur) {
-        kids[kids.length] = cur;
-        cur = _ReflectApply(origNodeNextSiblingGet, cur, []) as Node | null;
-      }
-      for (let i = kids.length - 1; i >= 0; i--) {
-        stack[sp++] = kids[i];
-      }
+      cur = _ReflectApply(origNodeNextSiblingGet, cur, []) as Node | null;
     }
     return out;
   };
-  const validateStyleAncestorsOnReplace = (targetNode: unknown, includeSelf: boolean, replacementText: string): boolean => {
+  const validateStyleAncestorsOnReplace = (
+    targetNode: unknown,
+    includeSelf: boolean,
+    replacementText: string,
+    replaceElementWithText = false,
+  ): boolean => {
     const styles = collectContainingStyleNodes(targetNode, includeSelf);
     if (styles.length === 0) return false;
     for (let i = 0; i < styles.length; i++) {
-      const combined = buildStyleTextWithReplacement(styles[i], targetNode, replacementText);
+      const combined = buildStyleTextWithReplacement(styles[i], targetNode, replacementText, replaceElementWithText);
       assertSafeCssDataImages(combined, "HTMLStyleElement CSS", maxDim);
     }
     return true;
@@ -4027,7 +4021,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               if (styles.length > 0) {
                 const valStr = value == null ? "" : _String(value);
                 for (let i = 0; i < styles.length; i++) {
-                  assertSafeCssDataImages(buildStyleTextWithReplacement(styles[i], this, valStr), "HTMLStyleElement CSS", maxDim);
+                  assertSafeCssDataImages(
+                    buildStyleTextWithReplacement(styles[i], this, valStr, prop === "outerText"),
+                    "HTMLStyleElement CSS",
+                    maxDim,
+                  );
                 }
                 _ReflectApply(origSet, this, [valStr]);
                 return;

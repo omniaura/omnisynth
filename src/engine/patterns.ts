@@ -96,17 +96,18 @@ export class MarkovChain {
   /** Generate n steps continuing from `seed` (uses the last `order` steps as context). temperature>1 flattens choices, <1 sharpens. */
   generate(seed: Step[], n: number, temperature = 1): Step[] {
     const out: Step[] = [];
+    const safeN = Number.isFinite(n) ? Math.max(0, Math.min(MAX_EXPANDED_STEPS, Math.floor(n))) : 0;
+    const keys = [...this.transitions.keys()];
+    if (keys.length === 0 || safeN === 0) return out;
     let context = seed.slice(-this.order);
-    for (let i = 0; i < n; i++) {
+    for (let i = 0; i < safeN; i++) {
       let options = this.transitions.get(this.contextKey(context));
       if (!options || options.length === 0) {
-        const keys = [...this.transitions.keys()];
-        if (keys.length === 0) break;
         options = this.transitions.get(pick(keys))!;
       }
       const next = { ...weightedPick(options, temperature) };
       out.push(next);
-        context = [...context, next].slice(-this.order);
+      context = [...context, next].slice(-this.order);
     }
     return out;
   }
@@ -210,15 +211,23 @@ export const Mutators = {
     if (targetDensity > current) {
       const toAdd = Math.round((targetDensity - current) * result.length);
       const restIdx = result.map((s, i) => (s.rest && !s.lock ? i : -1)).filter((i) => i >= 0);
-      for (let i = 0; i < Math.min(toAdd, restIdx.length); i++) {
-        const idx = restIdx.splice(Math.floor(Math.random() * restIdx.length), 1)[0];
+      const limit = Math.min(toAdd, restIdx.length);
+      for (let i = 0; i < limit; i++) {
+        const r = Math.floor(Math.random() * restIdx.length);
+        const idx = restIdx[r];
+        restIdx[r] = restIdx[restIdx.length - 1];
+        restIdx.pop();
         result[idx] = { ...defaultFill, velocity: 0.6 + Math.random() * 0.3 };
       }
     } else if (targetDensity < current) {
       const toRemove = Math.round((current - targetDensity) * result.length);
       const activeIdx = result.map((s, i) => (!s.rest && !s.lock ? i : -1)).filter((i) => i >= 0);
-      for (let i = 0; i < Math.min(toRemove, activeIdx.length); i++) {
-        const idx = activeIdx.splice(Math.floor(Math.random() * activeIdx.length), 1)[0];
+      const limit = Math.min(toRemove, activeIdx.length);
+      for (let i = 0; i < limit; i++) {
+        const r = Math.floor(Math.random() * activeIdx.length);
+        const idx = activeIdx[r];
+        activeIdx[r] = activeIdx[activeIdx.length - 1];
+        activeIdx.pop();
         result[idx] = { rest: true };
       }
     }
@@ -334,12 +343,17 @@ export function parseSteps(input: unknown, max = MAX_STEPS): Step[] {
   if (raw.length > max) throw new Error(`notes array exceeds maximum length of ${max} steps`);
   return raw.map((s) => {
     if (s === null || s === "-" || s === "." || s === "~") return { rest: true };
-    if (typeof s === "string") return /^(x|X)$/.test(s) ? { hit: true } : { note: s };
+    if (typeof s === "string") {
+      if (s.length > 32) throw new Error("step note must be a string (<= 32 chars) or an array of up to 16 bounded strings");
+      return /^(x|X)$/.test(s) ? { hit: true } : { note: s };
+    }
     if (typeof s === "number" || typeof s === "boolean") return s ? { hit: true } : { rest: true };
     if (typeof s === "object" && !Array.isArray(s)) {
       const o = s as Record<string, unknown>;
-      const validNote = typeof o.note === "string" || (Array.isArray(o.note) && o.note.length > 0 && o.note.length <= 16 && o.note.every((n) => typeof n === "string"));
-      if (o.note !== undefined && !validNote) throw new Error("step note must be a string or an array of up to 16 strings");
+      const validNote =
+        (typeof o.note === "string" && o.note.length <= 32) ||
+        (Array.isArray(o.note) && o.note.length > 0 && o.note.length <= 16 && o.note.every((n) => typeof n === "string" && n.length <= 32));
+      if (o.note !== undefined && !validNote) throw new Error("step note must be a string (<= 32 chars) or an array of up to 16 bounded strings");
       if (o.hit !== undefined && typeof o.hit !== "boolean") throw new Error("step hit must be a boolean");
       if (o.rest !== undefined && typeof o.rest !== "boolean") throw new Error("step rest must be a boolean");
       if (o.note === undefined && o.hit !== true && o.rest !== true) throw new Error('each step needs a "note", "hit": true or "rest": true');
@@ -359,7 +373,9 @@ export function parseSteps(input: unknown, max = MAX_STEPS): Step[] {
         (clean as Record<string, unknown>)[name] = clamped;
       }
       if (o.duration !== undefined) {
-        if (typeof o.duration !== "string") throw new Error('step duration must be a string such as "8n"');
+        if (typeof o.duration !== "string" || o.duration.length === 0 || o.duration.length > 16) {
+          throw new Error('step duration must be a string (1..16 chars) such as "8n"');
+        }
         clean.duration = o.duration;
       }
       if (o.lock !== undefined) {

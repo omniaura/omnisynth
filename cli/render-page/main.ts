@@ -24,9 +24,23 @@ import * as soundfonts from "@strudel/soundfonts";
 import * as Tone from "tone";
 import { AudioEngine, type SongFile } from "../../src/engine/engine";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS } from "../../src/engine/presets";
-import { installAudioAllocationGuards } from "../../shared/audio-budget.ts";
+import { installAudioAllocationGuards, lockWebAudioPrototypes } from "../../shared/audio-budget.ts";
 import { installUntrustedFrameSandbox } from "../../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts";
+import {
+  BLOCKED_STRUDEL_WORKLET_PROCESSORS,
+  MAX_STRUDEL_DUCK_TARGETS,
+  type GuardedStrudelHap,
+  type SuperdoughSoundMapLike,
+  hardenSuperdoughSoundMap,
+  lockSandboxBuiltins,
+  lockdownStrudelPatternPrototype,
+  lockdownStrudelScope,
+  materializeGuardedStrudelHaps,
+  sanitizeStrudelHapValue,
+  wrapStrudelAliasBank,
+  wrapStrudelSamples,
+} from "../../shared/strudel-sandbox.ts";
 
 declare global {
   interface Window {
@@ -35,14 +49,7 @@ declare global {
   }
 }
 
-type Hap = {
-  value: unknown;
-  whole?: { begin: { valueOf(): number } };
-  duration: { valueOf(): number };
-  hasOnset(): boolean;
-  ensureObjectValue(): void;
-  context: Record<string, unknown>;
-};
+type Hap = GuardedStrudelHap;
 type StrudelPattern = {
   queryArc(begin: number, end: number, controls?: Record<string, unknown>): Hap[];
   seed?: (n: number) => StrudelPattern;
@@ -55,12 +62,21 @@ interface Rendered {
 }
 
 const _Number = Number;
+const _String = String;
+const _Error = Error;
 const _isInteger = Number.isInteger;
 const _isFinite = Number.isFinite;
 const _ArrayIsArray = Array.isArray;
 const _arraySort = Array.prototype.sort;
 const _arrayPush = Array.prototype.push;
 const _arrayShift = Array.prototype.shift;
+const _arraySplice = Array.prototype.splice;
+const _arraySlice = Array.prototype.slice;
+const _arrayFilter = Array.prototype.filter;
+const _arrayMap = Array.prototype.map;
+const _arrayIncludes = Array.prototype.includes;
+const _arrayReverse = Array.prototype.reverse;
+const _arrayFind = Array.prototype.find;
 const _ObjectHasOwn = Object.hasOwn;
 const _ObjectFreeze = Object.freeze;
 const _ObjectDefineProperty = Object.defineProperty;
@@ -71,17 +87,61 @@ const _ObjectEntries = Object.entries;
 const _ObjectValues = Object.values;
 const nullProto = <T extends Record<string, unknown>>(obj: T): T => _ObjectSetPrototypeOf(obj, null) as T;
 const _ReflectApply = Reflect.apply;
+const _Promise = Promise;
+const _PromiseAll = Promise.all.bind(Promise);
+const _PromiseAllSettled = Promise.allSettled.bind(Promise);
+const _PromiseThen = Promise.prototype.then;
+const _setTimeout = setTimeout.bind(globalThis);
+const _perfNow = performance.now.bind(performance);
+const _Map = Map;
+const _MapGet = Map.prototype.get;
+const _MapSet = Map.prototype.set;
+const _MapHas = Map.prototype.has;
+const _MapDelete = Map.prototype.delete;
+const _MapClear = Map.prototype.clear;
+const _MapKeys = Map.prototype.keys;
+const _MapEntries = Map.prototype.entries;
+const _MapIterNext = (Object.getPrototypeOf(new _Map().keys()) as { next: () => IteratorResult<unknown> }).next;
+const _MapSizeGet = _ObjectGetOwnPropertyDescriptor(Map.prototype, "size")?.get;
 const _Set = Set;
 const _SetAdd = Set.prototype.add;
+const _SetHas = Set.prototype.has;
 const _SetDelete = Set.prototype.delete;
 const _SetClear = Set.prototype.clear;
+const _SetValues = Set.prototype.values;
+const _SetIterNext = (Object.getPrototypeOf(new _Set().values()) as { next: () => IteratorResult<unknown> }).next;
 const _SetSizeGet = _ObjectGetOwnPropertyDescriptor(Set.prototype, "size")?.get;
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
 const _WeakMapSet = WeakMap.prototype.set;
 const _WeakMapHas = WeakMap.prototype.has;
 const _EventTargetAddEventListener = EventTarget.prototype.addEventListener;
+const _mapSize = <K, V>(m: Map<K, V>): number => (_MapSizeGet ? (_ReflectApply(_MapSizeGet, m, []) as number) : m.size);
+const _sleep = (ms: number): Promise<void> => new _Promise<void>((resolve) => { _setTimeout(resolve, ms); });
 const _WeakRef = globalThis.WeakRef;
+// Install a permanent, non-configurable WeakRef wrapper before any untrusted Strudel code runs
+// so renderVoices() can capture voice handles for polyphony stealing without reassigning a
+// writable globalThis.WeakRef that untrusted code could freeze, redefine, or hook.
+let activeWeakRefCapture: unknown[] | null = null;
+if (typeof _WeakRef === "function") {
+  class GuardedWeakRef<T extends WeakKey> extends _WeakRef<T> {
+    constructor(target: T) {
+      super(target);
+      if (activeWeakRefCapture !== null) {
+        _ReflectApply(_arrayPush, activeWeakRefCapture, [target]);
+      }
+    }
+  }
+  const wrDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "WeakRef");
+  if (!wrDesc || wrDesc.configurable !== false) {
+    _ObjectDefineProperty(globalThis, "WeakRef", {
+      value: GuardedWeakRef,
+      writable: false,
+      configurable: false,
+      enumerable: wrDesc?.enumerable ?? false,
+    });
+  }
+}
 const _OfflineAudioContext = globalThis.OfflineAudioContext;
 const _MathImul = Math.imul;
 const _MathMax = Math.max;
@@ -92,6 +152,11 @@ const _MathRound = Math.round;
 const _MathTrunc = Math.trunc;
 const _btoa = globalThis.btoa.bind(globalThis);
 const _fromCharCode = String.fromCharCode;
+const _JSONStringify = JSON.stringify;
+const _Uint8Array = Uint8Array;
+const _f32Subarray = Float32Array.prototype.subarray;
+const _f32Slice = Float32Array.prototype.slice;
+const _u8Subarray = Uint8Array.prototype.subarray;
 const _reseed = window.__omnisynthReseed;
 let _chordFn: ((s: string) => { voicing(): StrudelPattern }) | undefined;
 const awaitingIR = new _Set<ConvolverNode>();
@@ -104,6 +169,7 @@ installGraphicsAllocationGuards();
 installAudioAllocationGuards({
   soundfontNullOnError: true,
   OfflineAudioContextCtor: _OfflineAudioContext,
+  blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   onConvolverBufferSet(node, value) {
     if (value) _ReflectApply(_SetDelete, awaitingIR, [node]);
   },
@@ -142,10 +208,10 @@ function lookupKnown<T>(map: Record<string, T> | null | undefined, name: string)
   return map && _ObjectHasOwn(map, name) ? map[name] : undefined;
 }
 
-const results = new Map<string, Rendered>();
+const results = new _Map<string, Rendered>();
 const logs: string[] = [];
 const pushLog = (message: string) => {
-  if (logs.length < 500) logs.push(message);
+  if (logs.length < 500) _ReflectApply(_arrayPush, logs, [message]);
 };
 document.addEventListener("strudel.log", (event) => {
   const detail = (event as CustomEvent<{ message?: string; type?: string }>).detail;
@@ -168,7 +234,7 @@ let userMeter: [number, number] | undefined;
 let recordedLayers: Array<{ group: number; index: number; of: number; kind: string; pattern: StrudelPattern }> = [];
 let recordedGroups = 0;
 let recording = false;
-const pPatterns = new Map<string, StrudelPattern>();
+const pPatterns = new _Map<string, StrudelPattern>();
 let anonymousIndex = 0;
 let allTransforms: Array<(p: StrudelPattern) => StrudelPattern> = [];
 let eachTransform: ((p: StrudelPattern) => StrudelPattern) | undefined;
@@ -178,38 +244,15 @@ const unpure = (value: unknown): number => {
   return typeof v === "object" && v?._Pattern ? _Number(v.__pure) : _Number(v);
 };
 const track = <T>(promise: Promise<T>): Promise<T> => {
-  pendingLoads.push(promise);
+  _ReflectApply(_arrayPush, pendingLoads, [promise]);
   return promise;
 };
 const resetScope = () => {
-  pPatterns.clear();
+  _ReflectApply(_MapClear, pPatterns, []);
   anonymousIndex = 0;
   allTransforms = [];
   eachTransform = undefined;
 };
-
-const VISUAL_METHODS = ["pianoroll", "_pianoroll", "punchcard", "_punchcard", "spiral", "_spiral", "scope", "_scope", "tscope", "fscope", "spectrum", "_spectrum", "wordfall", "pitchwheel", "_pitchwheel", "markcss", "draw", "onPaint"];
-
-const BLOCKED_STRUDEL_EVAL_GLOBALS: readonly string[] = [
-  "evaluate",
-  "evalScope",
-  "repl",
-  "webaudioRepl",
-  "Cyclist",
-  "ClockCollator",
-  "createClock",
-  "renderPatternAudio",
-  "getAudioDevices",
-  "setAudioContext",
-  "setDefaultAudioContext",
-  "setSuperdoughAudioController",
-  "setPattern",
-  "setCpsFunc",
-  "setTriggerFunc",
-  "setIsStarted",
-  "initAudio",
-  "initAudioOnFirstClick",
-];
 
 let initialized: Promise<void> | null = null;
 function init(): Promise<void> {
@@ -229,8 +272,8 @@ function init(): Promise<void> {
         return core.silence;
       },
       all: (transform: (p: StrudelPattern) => StrudelPattern) => {
-        if (allTransforms.length >= MAX_PAGE_ALL_TRANSFORMS) throw new Error(`too many all() transforms (limit ${MAX_PAGE_ALL_TRANSFORMS})`);
-        allTransforms.push(transform);
+        if (allTransforms.length >= MAX_PAGE_ALL_TRANSFORMS) throw new _Error(`too many all() transforms (limit ${MAX_PAGE_ALL_TRANSFORMS})`);
+        _ReflectApply(_arrayPush, allTransforms, [transform]);
         return core.silence;
       },
       each: (transform: (p: StrudelPattern) => StrudelPattern) => {
@@ -247,22 +290,24 @@ function init(): Promise<void> {
       stack: (...layers: StrudelPattern[]) => {
         if (recording && recordedLayers.length < MAX_PAGE_RECORDED_LAYERS) {
           const group = ++recordedGroups;
-          layers.forEach((pattern, i) => {
+          for (let i = 0; i < layers.length; i++) {
+            const pattern = layers[i];
             if (recordedLayers.length < MAX_PAGE_RECORDED_LAYERS && core.isPattern(pattern)) {
-              recordedLayers.push({ group, index: i + 1, of: layers.length, kind: "stack", pattern });
+              _ReflectApply(_arrayPush, recordedLayers, [{ group, index: i + 1, of: layers.length, kind: "stack", pattern }]);
             }
-          });
+          }
         }
         return core.stack(...layers);
       },
       arrange: (...sections: Array<[number, StrudelPattern]>) => {
         if (recording && recordedLayers.length < MAX_PAGE_RECORDED_LAYERS) {
           const group = ++recordedGroups;
-          sections.forEach((section, i) => {
+          for (let i = 0; i < sections.length; i++) {
+            const section = sections[i];
             if (recordedLayers.length < MAX_PAGE_RECORDED_LAYERS && _ArrayIsArray(section) && core.isPattern(section[1])) {
-              recordedLayers.push({ group, index: i + 1, of: sections.length, kind: "arrange section", pattern: section[1] });
+              _ReflectApply(_arrayPush, recordedLayers, [{ group, index: i + 1, of: sections.length, kind: "arrange section", pattern: section[1] }]);
             }
-          });
+          }
         }
         return core.arrange(...sections);
       },
@@ -271,52 +316,67 @@ function init(): Promise<void> {
         userPolyphony = _isFinite(v) && v > 0 ? _MathMin(1024, v) : undefined;
         return core.silence;
       },
-      samples: (...args: unknown[]) => {
-        if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) throw new Error(`too many samples() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
-        return track(webaudio.samples(...args));
-      },
-      aliasBank: (...args: unknown[]) => {
-        if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) throw new Error(`too many aliasBank() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
-        return track(webaudio.aliasBank(...args));
-      },
+      samples: wrapStrudelSamples(webaudio.samples as (...args: unknown[]) => unknown, {
+        getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+        hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+        fetchRemoteSampleMapJson: true,
+        beforeCall: () => {
+          if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) {
+            throw new _Error(`too many samples() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
+          }
+        },
+        trackPromise: track,
+      }),
+      aliasBank: wrapStrudelAliasBank(webaudio.aliasBank as (...args: unknown[]) => unknown, {
+        getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+        hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+        fetchRemoteAliasJson: true,
+        beforeCall: () => {
+          if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) {
+            throw new _Error(`too many aliasBank() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
+          }
+        },
+        trackPromise: track,
+      }),
     };
     Object.assign(extras, { setCps: extras.setcps, setCpm: extras.setcpm });
     await core.evalScope(core, mini, tonal, webaudio, soundfonts, extras);
-    for (let i = 0; i < BLOCKED_STRUDEL_EVAL_GLOBALS.length; i++) {
-      _ObjectDefineProperty(globalThis, BLOCKED_STRUDEL_EVAL_GLOBALS[i], {
-        value: undefined,
-        writable: false,
-        configurable: false,
-        enumerable: false,
-      });
-    }
     _chordFn = (globalThis as unknown as { chord?: (s: string) => { voicing(): StrudelPattern } }).chord;
     installTimeSpanBudgetGuard();
     const proto = core.Pattern.prototype as Record<string, unknown>;
-    _ObjectDefineProperty(proto, "then", {
-      value: undefined,
-      writable: false,
-      configurable: false,
-      enumerable: false,
+    for (const lockedHelper of ["setMaxPolyphony", "samples", "aliasBank"] as const) {
+      _ObjectDefineProperty(globalThis, lockedHelper, {
+        value: extras[lockedHelper],
+        writable: false,
+        configurable: false,
+        enumerable: true,
+      });
+    }
+    lockdownStrudelScope({
+      patternProto: proto,
+      sanitizedScopeOverrides: {
+        setMaxPolyphony: extras.setMaxPolyphony,
+        samples: extras.samples,
+        aliasBank: extras.aliasBank,
+      },
     });
     proto.p = function (this: StrudelPattern, id: string | number) {
-      let key = String(id);
+      let key = _String(id);
       if (key.startsWith("_") || key.endsWith("_")) return core.silence;
       if (key.includes("$")) key = `${key}${anonymousIndex++}`;
-      if (!pPatterns.has(key) && pPatterns.size >= MAX_PAGE_P_PATTERNS) {
-        throw new Error(`too many named patterns (limit ${MAX_PAGE_P_PATTERNS})`);
+      if (!_ReflectApply(_MapHas, pPatterns, [key]) && _mapSize(pPatterns) >= MAX_PAGE_P_PATTERNS) {
+        throw new _Error(`too many named patterns (limit ${MAX_PAGE_P_PATTERNS})`);
       }
-      pPatterns.set(key, this);
+      _ReflectApply(_MapSet, pPatterns, [key, this]);
       return this;
     };
     proto.q = () => core.silence;
     for (let i = 1; i < 10; i++) {
-      Object.defineProperty(proto, `d${i}`, { get() { return (this as { p(id: number): unknown }).p(i); }, configurable: true });
-      Object.defineProperty(proto, `p${i}`, { get() { return (this as { p(id: number): unknown }).p(i); }, configurable: true });
+      _ObjectDefineProperty(proto, `d${i}`, { get() { return (this as { p(id: number): unknown }).p(i); }, configurable: true });
+      _ObjectDefineProperty(proto, `p${i}`, { get() { return (this as { p(id: number): unknown }).p(i); }, configurable: true });
       proto[`q${i}`] = core.silence;
     }
-    // Visual-only methods are accepted and ignored when rendering audio.
-    for (const name of VISUAL_METHODS) proto[name] = function (this: unknown) { return this; };
+    // Visual-only methods are already locked as no-ops returning `this` by lockdownStrudelScope().
     core.register("cpm", function (value: number, pat: { _fast(n: number): unknown }) {
       return pat._fast(value / 60 / cps);
     });
@@ -324,6 +384,15 @@ function init(): Promise<void> {
     webaudio.registerSynthSounds();
     webaudio.registerZZFXSounds?.();
     soundfonts.registerSoundfonts();
+    hardenSuperdoughSoundMap(webaudio.soundMap as SuperdoughSoundMapLike, {
+      getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+    });
+    // Re-assert Pattern.prototype lockdown after soundfont registration in case any method was redefined.
+    lockdownStrudelPatternPrototype(proto);
+    // Seal JS built-in constructors, prototypes (including String.prototype after miniAllStrings(),
+    // Object/Array/Map/Set/WeakRef/Promise/Function/Number/RegExp/Math/JSON/Error/TypedArray),
+    // and iterator prototypes before any untrusted Strudel code executes.
+    lockSandboxBuiltins();
   })().catch((error) => {
     // A failed setup must not poison later calls: let the next init() retry.
     initialized = null;
@@ -353,30 +422,37 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
     } finally {
       recording = false;
     }
-    const loads = await Promise.allSettled(pendingLoads);
-    for (const load of loads) if (load.status === "rejected") pushLog(`sample bank failed to load: ${(load.reason as Error)?.message ?? load.reason}`);
-    if (pPatterns.size) {
+    const loads = await _PromiseAllSettled(pendingLoads);
+    for (let i = 0; i < loads.length; i++) {
+      const load = loads[i];
+      if (load.status === "rejected") pushLog(`sample bank failed to load: ${(load.reason as Error)?.message ?? load.reason}`);
+    }
+    if (_mapSize(pPatterns)) {
       let patterns: StrudelPattern[] = [];
       let soloActive = false;
-      for (const [key, value] of pPatterns.entries()) {
+      const entries = _ReflectApply(_MapEntries, pPatterns, []) as IterableIterator<[string, StrudelPattern]>;
+      for (;;) {
+        const step = _ReflectApply(_MapIterNext, entries, []) as IteratorResult<[string, StrudelPattern]>;
+        if (step.done) break;
+        const [key, value] = step.value;
         const solo = key.length > 1 && key.startsWith("S");
         if (solo && !soloActive) {
           patterns = [];
           soloActive = true;
         }
-        if (!soloActive || solo) patterns.push(value.withState((state) => state.setControls({ id: key })));
+        if (!soloActive || solo) _ReflectApply(_arrayPush, patterns, [value.withState((state) => state.setControls({ id: key }))]);
       }
-      if (eachTransform) patterns = patterns.map((p) => eachTransform!(p));
+      if (eachTransform) patterns = _ReflectApply(_arrayMap, patterns, [(p: StrudelPattern) => eachTransform!(p)]) as StrudelPattern[];
       pattern = core.stack(...patterns);
     } else if (eachTransform) pattern = eachTransform(pattern);
-    for (const transform of allTransforms) pattern = transform(pattern);
+    for (let i = 0; i < allTransforms.length; i++) pattern = allTransforms[i](pattern);
     if (!core.isPattern(pattern)) return nullProto({ pattern: null, error: "Code did not produce a Strudel pattern. End with a pattern expression (e.g. stack(...)) or use $: labels.", cps });
     if (!_isFinite(cps) || cps <= 0 || cps > MAX_PAGE_CPS) {
       return nullProto({ pattern: null, error: `Invalid tempo: cps=${cps}. Use setcpm(BPM/4) or setcps(n) with a positive number (<= ${MAX_PAGE_CPS} cps).`, cps });
     }
     return nullProto({ pattern, error: null, cps });
   } catch (error) {
-    let message = error instanceof Error ? error.message : String(error);
+    let message = error instanceof _Error ? error.message : _String(error);
     if (/\[mini\] parse error/.test(message)) message += ' Hint: double quotes and backticks are mini-notation in Strudel; use single quotes for plain JS strings (labels, string concatenation).';
     return nullProto({ pattern: null, error: message, cps });
   }
@@ -512,12 +588,19 @@ function onsetHapsBounded(pattern: StrudelPattern, begin: number, end: number, c
       const raw = pattern.queryArc(c, next, { _cps: cpsValue });
       if (activeBudgetError) throw activeBudgetError;
       if (!_ArrayIsArray(raw)) throw new Error("pattern.queryArc did not return an array");
-      for (let i = 0; i < raw.length; i++) {
-        const hap = raw[i];
-        if (hap && typeof hap.hasOnset === "function" && hap.hasOnset()) {
-          out.push(hap);
-          if (out.length > maxHaps) throw new EventCapError(maxHaps);
-        }
+      const remaining = _MathMax(0, maxHaps - out.length);
+      const mat = materializeGuardedStrudelHaps(raw, {
+        maxHaps: remaining,
+        maxRawHaps: _MathMax(remaining * 4, 16384),
+        onlyOnsets: true,
+        hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+      });
+      if (!mat.ok) {
+        if (mat.reason === "limit") throw new EventCapError(maxHaps);
+        throw new _Error(mat.message);
+      }
+      for (let i = 0; i < mat.haps.length; i++) {
+        _ReflectApply(_arrayPush, out, [mat.haps[i]]);
       }
       c = next;
     }
@@ -601,7 +684,7 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
         }
         const name = soundName(value);
         if (!name) {
-          if (valueErrors.size < 256) valueErrors.add(`event has no sound or note: ${JSON.stringify(value).slice(0, 120)}`);
+          if (valueErrors.size < 256) valueErrors.add(`event has no sound or note: ${_JSONStringify(value).slice(0, 120)}`);
           continue;
         }
         const entry = lookupKnown(known, name);
@@ -703,15 +786,30 @@ async function tryLoadBanks(banks: string[]): Promise<string | null> {
   }
 }
 
-const loadedBanks = new Set<string>();
+const loadBankSamples = wrapStrudelSamples(webaudio.samples as (...args: unknown[]) => unknown, {
+  getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+  hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+  fetchRemoteSampleMapJson: true,
+});
+const loadBankAlias = wrapStrudelAliasBank(webaudio.aliasBank as (...args: unknown[]) => unknown, {
+  getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+  hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+  fetchRemoteAliasJson: true,
+});
+const loadedBanks = new _Set<string>();
 async function loadBanks(banks: string[]): Promise<void> {
   await init();
-  for (const spec of banks) {
-    if (loadedBanks.has(spec)) continue;
-    const [kind, url] = spec.startsWith("alias:") ? ["alias", spec.slice(6)] : ["samples", spec];
-    if (kind === "alias") await webaudio.aliasBank(url);
-    else await webaudio.samples(url);
-    loadedBanks.add(spec);
+  if (banks.length > MAX_PAGE_PENDING_LOADS) {
+    throw new _Error(`too many sample banks (limit ${MAX_PAGE_PENDING_LOADS})`);
+  }
+  for (let i = 0; i < banks.length; i++) {
+    const spec = banks[i];
+    if (_ReflectApply(_SetHas, loadedBanks, [spec])) continue;
+    const isAlias = spec.startsWith("alias:");
+    const url = isAlias ? spec.slice(6) : spec;
+    if (isAlias) await loadBankAlias(url);
+    else await loadBankSamples(url);
+    _ReflectApply(_SetAdd, loadedBanks, [spec]);
   }
 }
 
@@ -832,11 +930,14 @@ const clampReverbFade = (f: unknown): unknown => {
     },
   });
 })();
+// Seal Web Audio constructors, prototypes, and EventTarget listener hooks after all host
+// wrappers (`installAudioAllocationGuards`, `onended`/`addEventListener`, `createReverb`) are installed.
+lockWebAudioPrototypes();
 
 async function impulseResponsesReady(timeoutMs = 30000): Promise<void> {
   const getSize = () => (_SetSizeGet ? (_ReflectApply(_SetSizeGet, awaitingIR, []) as number) : awaitingIR.size);
-  const deadline = performance.now() + timeoutMs;
-  while (getSize() && performance.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 2));
+  const deadline = _perfNow() + timeoutMs;
+  while (getSize() && _perfNow() < deadline) await _sleep(2);
   const remaining = getSize();
   if (remaining) pushLog(`${remaining} reverb impulse responses were not ready before rendering`);
   _ReflectApply(_SetClear, awaitingIR, []);
@@ -848,7 +949,7 @@ function flushEnded(): void {
       const fn = _ReflectApply(_arrayShift, endedQueue, []) as (() => void) | undefined;
       if (fn) fn();
     } catch (error) {
-      pushLog(error instanceof Error ? error.message : String(error));
+      pushLog(error instanceof _Error ? error.message : _String(error));
     }
   }
 }
@@ -857,10 +958,10 @@ async function renderDeterministically<T>(context: OfflineAudioContext, start: (
   const quantum = 128 / context.sampleRate;
   const step = _MathMax(quantum, _MathRound(SUSPEND_EVERY_SECONDS / quantum) * quantum);
   const settle = async () => {
-    for (let i = 0; i < 2; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < 2; i++) await _sleep(0);
   };
   for (let t = step; t < context.length / context.sampleRate; t += step) {
-    void context.suspend(t).then(async () => {
+    _ReflectApply(_PromiseThen, context.suspend(t), [async () => {
       try {
         // Let already-posted `ended` events reach the queue, then apply them here.
         await settle();
@@ -868,7 +969,7 @@ async function renderDeterministically<T>(context: OfflineAudioContext, start: (
       } finally {
         await context.resume();
       }
-    });
+    }]);
   }
   deferEnded = true;
   try {
@@ -886,22 +987,24 @@ const fontFallbacks = new Map<string, number>();
  * played from the instrument's next font variant (`n`), which is logged once.
  */
 async function playVoice(value: Record<string, unknown>, onset: number, duration: number, tempo: number, cycle: number): Promise<void> {
+  const hapOpts = { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike };
+  const safeValue = sanitizeStrudelHapValue(value, undefined, hapOpts);
   try {
-    await webaudio.superdough({ ...value }, onset, duration, tempo, cycle);
+    await webaudio.superdough(safeValue, onset, duration, tempo, cycle);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const name = soundName(value) ?? String(value.s ?? "").toLowerCase();
+    const name = soundName(safeValue) ?? String(safeValue.s ?? "").toLowerCase();
     const fonts = lookupKnown(webaudio.soundMap.get() as Record<string, { data?: { fonts?: string[] } }>, name)?.data?.fonts;
     if (!/no soundfont buffer/.test(message) || !fonts?.length) throw error;
-    const first = _Number(value.n ?? 0) || 0;
+    const first = _Number(safeValue.n ?? 0) || 0;
     for (let k = 1; k < _MathMin(fonts.length, 6); k++) {
       const n = positiveIndex(first + k, fonts.length);
       try {
-        await webaudio.superdough({ ...value, n }, onset, duration, tempo, cycle);
-        const key = `${name}:${String(value.note ?? value.freq)}`;
+        await webaudio.superdough(sanitizeStrudelHapValue({ ...safeValue, n }, undefined, hapOpts), onset, duration, tempo, cycle);
+        const key = `${name}:${String(safeValue.note ?? safeValue.freq)}`;
         if (!fontFallbacks.has(key)) {
           fontFallbacks.set(key, n);
-          pushLog(`${name} note ${String(value.note ?? value.freq)} does not decode in font ${first}; played from font variant n=${n} (${fonts[n]})`);
+          pushLog(`${name} note ${String(safeValue.note ?? safeValue.freq)} does not decode in font ${first}; played from font variant n=${n} (${fonts[n]})`);
         }
         return;
       } catch {
@@ -958,29 +1061,42 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   const ahead = 2 * step;
   type Voice = { index: number; hap: Hap; onset: number };
   const voices: Voice[] = [];
-  haps.forEach((hap, i) => {
+  for (let i = 0; i < haps.length; i++) {
+    const hap = haps[i];
     const onset = hap.whole!.begin.valueOf() / o.tempo - o.from;
-    if (onset >= 0 && onset < o.seconds) voices.push({ index: i + 1, hap, onset });
-  });
+    if (onset >= 0 && onset < o.seconds) _ReflectApply(_arrayPush, voices, [{ index: i + 1, hap, onset }]);
+  }
   // superdough creates an orbit's bus when that orbit first plays, and `duckorbit` fails
   // ("duck target orbit N does not exist") when its target has not played yet, which is
   // always the case in a stem pass for another orbit. Create every orbit and duck target up front.
-  const orbitNums = new Set<number>();
-  for (const v of voices) {
+  const orbitNums = new _Set<number>();
+  for (let vi = 0; vi < voices.length; vi++) {
+    const v = voices[vi];
     const value = v.hap.value as Record<string, unknown> | null;
-    orbitNums.add(orbitOf(v.hap));
-    for (const d of [value?.duckorbit].flat()) {
+    _ReflectApply(_SetAdd, orbitNums, [orbitOf(v.hap)]);
+    const rawDuck = value?.duckorbit;
+    const ducks = _ArrayIsArray(rawDuck) ? rawDuck : [rawDuck];
+    const duckLimit = _MathMin(ducks.length, MAX_STRUDEL_DUCK_TARGETS);
+    for (let di = 0; di < duckLimit; di++) {
+      const d = ducks[di];
       const dn = _Number(d);
-      if (d !== undefined && d !== null && _isInteger(dn) && dn >= 0 && dn <= MAX_PAGE_ORBIT) orbitNums.add(dn);
+      if (d !== undefined && d !== null && _isInteger(dn) && dn >= 0 && dn <= MAX_PAGE_ORBIT) _ReflectApply(_SetAdd, orbitNums, [dn]);
     }
   }
   const controller = (webaudio as unknown as { getSuperdoughAudioController?: () => { getOrbit: (n: number, channels: number[]) => unknown } }).getSuperdoughAudioController?.();
-  for (const n of _arraySort.call([...orbitNums], (a, b) => a - b)) controller?.getOrbit(n, [0, 1]);
+  const sortedOrbits: number[] = [];
+  const orbitIter = _ReflectApply(_SetValues, orbitNums, []) as IterableIterator<number>;
+  for (;;) {
+    const step = _ReflectApply(_SetIterNext, orbitIter, []) as IteratorResult<number>;
+    if (step.done) break;
+    _ReflectApply(_arrayPush, sortedOrbits, [step.value]);
+  }
+  _ReflectApply(_arraySort, sortedOrbits, [(a: number, b: number) => a - b]);
+  for (let oi = 0; oi < sortedOrbits.length; oi++) controller?.getOrbit(sortedOrbits[oi], [0, 1]);
   const active: Array<{ end: number; handle: { node?: { gain?: AudioParam }; stop?: (t: number) => void } }> = [];
   let next = 0;
   let stolen = 0;
   let skipped = 0;
-  const NativeWeakRef = _WeakRef;
   const schedule = async (until: number) => {
     while (next < voices.length && voices[next].onset < until) {
       const { index, hap, onset } = voices[next++];
@@ -996,9 +1112,9 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
       // randomness (noise, crackle) do not depend on how async work interleaves.
       _reseed?.(_MathImul(o.seed + 1, 0x9e3779b1) ^ _MathImul(index, 0x85ebca6b));
       if (o.maxPolyphony) {
-        for (let i = active.length - 1; i >= 0; i--) if (active[i].end <= onset) active.splice(i, 1);
+        for (let i = active.length - 1; i >= 0; i--) if (active[i].end <= onset) _ReflectApply(_arraySplice, active, [i, 1]);
         while (active.length >= o.maxPolyphony) {
-          const victim = active.shift()!;
+          const victim = _ReflectApply(_arrayShift, active, []) as (typeof active)[number];
           const gain = victim.handle.node?.gain;
           try {
             gain?.cancelAndHoldAtTime(onset);
@@ -1012,12 +1128,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
       }
       const captured: unknown[] = [];
       if (o.maxPolyphony) {
-        globalThis.WeakRef = class extends NativeWeakRef<object> {
-          constructor(target: object) {
-            super(target);
-            captured.push(target);
-          }
-        } as typeof WeakRef;
+        activeWeakRefCapture = captured;
       }
       try {
         // superdough schedules a duck callback at t - 10 ms, which throws for a hit in the first
@@ -1030,35 +1141,36 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
         await playVoice(value, onset, hap.duration.valueOf() / o.tempo, o.tempo, hap.whole!.begin.valueOf());
       } catch (error) {
         skipped++;
-        pushLog(`skipped a ${String(value.s ?? value.note ?? "voice")} event at ${onset.toFixed(2)}s: ${error instanceof Error ? error.message : String(error)}`);
+        pushLog(`skipped a ${_String(value.s ?? value.note ?? "voice")} event at ${onset.toFixed(2)}s: ${error instanceof _Error ? error.message : _String(error)}`);
       } finally {
-        globalThis.WeakRef = NativeWeakRef;
+        activeWeakRefCapture = null;
       }
       if (o.maxPolyphony && sounding) {
-        const handle = captured.reverse().find((c) => c && typeof c === "object" && ("node" in c || "stop" in c)) as (typeof active)[number]["handle"] | undefined;
+        _ReflectApply(_arrayReverse, captured, []);
+        const handle = _ReflectApply(_arrayFind, captured, [(c: unknown) => c && typeof c === "object" && ("node" in c || "stop" in c)]) as (typeof active)[number]["handle"] | undefined;
         const release = _Number(value.release ?? 0.1);
-        if (handle) active.push({ end: onset + hap.duration.valueOf() / o.tempo + (_isFinite(release) ? release : 0.1), handle });
+        if (handle) _ReflectApply(_arrayPush, active, [{ end: onset + hap.duration.valueOf() / o.tempo + (_isFinite(release) ? release : 0.1), handle }]);
       }
     }
   };
   const settle = async () => {
-    for (let i = 0; i < 2; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < 2; i++) await _sleep(0);
   };
   await schedule(ahead);
   await impulseResponsesReady();
   for (let t = step; t < duration; t += step) {
-    void context.suspend(t).then(async () => {
+    _ReflectApply(_PromiseThen, context.suspend(t), [async () => {
       try {
         await settle();
         flushEnded();
         await schedule(t + ahead);
         await impulseResponsesReady();
       } catch (error) {
-        pushLog(`render step at ${t.toFixed(2)}s: ${error instanceof Error ? error.message : String(error)}`);
+        pushLog(`render step at ${t.toFixed(2)}s: ${error instanceof _Error ? error.message : _String(error)}`);
       } finally {
         await context.resume();
       }
-    });
+    }]);
   }
   deferEnded = true;
   let buffer: AudioBuffer;
@@ -1073,12 +1185,13 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
 }
 
 function storeResult(id: string, rendered: Rendered): void {
-  if (typeof id !== "string" || !id || id.length > 128) throw new Error("invalid render result id");
-  if (!results.has(id) && results.size >= MAX_PAGE_STORED_RESULTS) {
-    const oldest = results.keys().next().value;
-    if (oldest !== undefined) results.delete(oldest);
+  if (typeof id !== "string" || !id || id.length > 128) throw new _Error("invalid render result id");
+  if (!_ReflectApply(_MapHas, results, [id]) && _mapSize(results) >= MAX_PAGE_STORED_RESULTS) {
+    const keysIter = _ReflectApply(_MapKeys, results, []) as IterableIterator<string>;
+    const first = _ReflectApply(_MapIterNext, keysIter, []) as IteratorResult<string>;
+    if (!first.done && first.value !== undefined) _ReflectApply(_MapDelete, results, [first.value]);
   }
-  results.set(id, rendered);
+  _ReflectApply(_MapSet, results, [id, rendered]);
 }
 
 async function renderStrudel(opts: {
@@ -1160,16 +1273,19 @@ async function renderStrudel(opts: {
   const polyphony = opts.maxPolyphony ?? userPolyphony;
   const r = await renderVoices(haps, { tempo, from, seconds: preroll + seconds, tail, sampleRate: opts.sampleRate, seed: opts.seed, maxPolyphony: polyphony, orbit: opts.orbit });
   const skip = _MathRound(preroll * opts.sampleRate);
-  const channels = skip ? r.channels.map((c) => c.slice(skip)) : r.channels;
+  const channels = skip ? (_ReflectApply(_arrayMap, r.channels, [(c: Float32Array) => _ReflectApply(_f32Slice, c, [skip])]) as Float32Array[]) : r.channels;
   storeResult(opts.id, { channels, sampleRate: r.sampleRate });
-  const inRange = haps.filter((h) => h.whole!.begin.valueOf() / tempo >= start);
+  const inRange = _ReflectApply(_arrayFilter, haps, [(h: Hap) => h.whole!.begin.valueOf() / tempo >= start]) as Hap[];
   const orbitsSeen: number[] = [];
-  for (const h of inRange) {
-    const o = orbitOf(h);
-    if (!orbitsSeen.includes(o)) orbitsSeen.push(o);
+  for (let i = 0; i < inRange.length; i++) {
+    const o = orbitOf(inRange[i]);
+    if (!_ReflectApply(_arrayIncludes, orbitsSeen, [o])) _ReflectApply(_arrayPush, orbitsSeen, [o]);
   }
-  _arraySort.call(orbitsSeen, (a, b) => a - b);
+  _ReflectApply(_arraySort, orbitsSeen, [(a: number, b: number) => a - b]);
   const orbits = orbitsSeen;
+  const eventCount = opts.orbit === undefined
+    ? inRange.length
+    : (_ReflectApply(_arrayFilter, inRange, [(h: Hap) => orbitOf(h) === opts.orbit]) as Hap[]).length;
   return nullProto({
     ok: true,
     error: null,
@@ -1177,13 +1293,13 @@ async function renderStrudel(opts: {
     seconds,
     start,
     cycles: seconds * tempo,
-    events: (opts.orbit === undefined ? inRange : inRange.filter((h) => orbitOf(h) === opts.orbit)).length,
+    events: eventCount,
     orbits,
     maxPolyphony: polyphony ?? null,
     stolenVoices: r.stolen,
     skippedVoices: r.skipped,
     frames: channels[0].length,
-    logs: [...logs],
+    logs: _ReflectApply(_arraySlice, logs, []) as string[],
   });
 }
 
@@ -1221,15 +1337,15 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
   try {
     const engine = new AudioEngine();
     await engine.importSong(opts.song);
-    await Promise.all(reverbReady);
+    await _PromiseAll(reverbReady);
     await engine.play();
     const buffer = await renderDeterministically(raw, () => context.render());
     const errors = engine.getState().tracks.length ? [] : ["song has no tracks"];
     const channels = [buffer.getChannelData(0), buffer.getChannelData(1)];
     storeResult(opts.id, { channels, sampleRate: opts.sampleRate });
-    return nullProto({ ok: errors.length === 0, error: errors[0] ?? null, frames: channels[0].length, totalBars: engine.totalBars, logs: [...logs] });
+    return nullProto({ ok: errors.length === 0, error: errors[0] ?? null, frames: channels[0].length, totalBars: engine.totalBars, logs: _ReflectApply(_arraySlice, logs, []) as string[] });
   } catch (error) {
-    return nullProto({ ok: false, error: error instanceof Error ? error.message : String(error), logs: [...logs] });
+    return nullProto({ ok: false, error: error instanceof _Error ? error.message : _String(error), logs: _ReflectApply(_arraySlice, logs, []) as string[] });
   } finally {
     Tone.Reverb.prototype.generate = generate;
   }
@@ -1258,25 +1374,37 @@ async function listSounds(opts: { banks?: string[] }) {
 }
 
 function chunk(id: string, channel: number, start: number, length: number): string {
-  const result = results.get(id);
-  if (!result) throw new Error(`no render result ${id}`);
+  const result = _ReflectApply(_MapGet, results, [id]) as Rendered | undefined;
+  if (!result) throw new _Error(`no render result ${id}`);
   if (!_isInteger(channel) || channel < 0 || channel >= result.channels.length) {
-    throw new Error(`invalid render channel ${String(channel)}`);
+    throw new _Error(`invalid render channel ${_String(channel)}`);
   }
   const ch = result.channels[channel];
   if (!_isInteger(start) || start < 0 || !_isInteger(length) || length < 0 || length > MAX_PAGE_CHUNK_FRAMES || start + length > ch.length) {
-    throw new Error(`invalid render chunk range [${String(start)}, ${String(length)}) for ${ch.length} frames`);
+    throw new _Error(`invalid render chunk range [${_String(start)}, ${_String(length)}) for ${ch.length} frames`);
   }
-  const data = ch.subarray(start, start + length);
-  const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  const data = _ReflectApply(_f32Subarray, ch, [start, start + length]) as Float32Array;
+  const bytes = new _Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   let binary = "";
   const step = 0x8000;
-  for (let i = 0; i < bytes.length; i += step) binary += _fromCharCode(...bytes.subarray(i, i + step));
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += _ReflectApply(_fromCharCode, null, _ReflectApply(_u8Subarray, bytes, [i, i + step]) as Uint8Array) as string;
+  }
   return _btoa(binary);
 }
 
 function release(id: string): void {
-  for (const key of [...results.keys()]) if (key === id || key.startsWith(`${id}:`)) results.delete(key);
+  const keys: string[] = [];
+  const iter = _ReflectApply(_MapKeys, results, []) as IterableIterator<string>;
+  for (;;) {
+    const step = _ReflectApply(_MapIterNext, iter, []) as IteratorResult<string>;
+    if (step.done) break;
+    _ReflectApply(_arrayPush, keys, [step.value]);
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (key === id || key.startsWith(`${id}:`)) _ReflectApply(_MapDelete, results, [key]);
+  }
 }
 
 const api = _ObjectFreeze(nullProto({ init, check, renderStrudel, renderTone, listSounds, chunk, release, toneInstruments }));

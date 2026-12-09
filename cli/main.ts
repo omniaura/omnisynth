@@ -4,10 +4,11 @@
  * composition on Ditto Router credits, and control of the running app
  * through its local bridge. See docs/CLI.md.
  */
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { basename, resolve, sep } from "node:path";
 import { analyzeFile, decodeAudioFile, formatAnalyze } from "./analyze.ts";
 import { applyFades, integratedLoudness, normalizeLoudness, round, samplePeak, toDb } from "./dsp.ts";
+import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { encodeWav } from "./wav.ts";
 import { ArgError, bool, bpmToCps, formatHelp, list, num, parseArgs, parseMeter, str, type FlagSpecs } from "./args.ts";
 import { bridgeCall, bridgeGenerate, bridgeState, bridgeStatus, bridgeTools } from "./bridge-client.ts";
@@ -484,7 +485,7 @@ async function run(argv: string[]): Promise<number> {
       applyFades(audio.channels, audio.sampleRate, num(flags, "fade-in") ?? 0, num(flags, "fade-out") ?? 0);
       const report = normalizeLoudness(audio.channels, audio.sampleRate, target, ceiling);
       if (report.silent) throw new Fail(`${basename(file)} is silent; nothing to normalize`, report);
-      writeFileSync(resolve(outPath), encodeWav(audio.channels, audio.sampleRate, bitDepth as BitDepth));
+      writeOutputFileAtomic(resolve(outPath), encodeWav(audio.channels, audio.sampleRate, bitDepth as BitDepth));
       const payload = { ok: true, input: file, out: resolve(outPath), decodedVia: audio.via, sampleRate: audio.sampleRate, ...report, lufs: round(integratedLoudness(audio.channels, audio.sampleRate)), peakDb: round(toDb(samplePeak(audio.channels))) };
       out(json, payload, () => `wrote ${payload.out}: ${report.inputLufs} → ${payload.lufs} LUFS (gain ${report.gainDb} dB, limiter ${report.limiterReductionDb} dB, peak ${payload.peakDb} dBFS)`);
       return 0;
@@ -511,21 +512,29 @@ async function run(argv: string[]): Promise<number> {
       const intent: string[] = [];
       const excludeArgs = [...list(flags, "exclude"), ...list(flags, "voice"), ...list(flags, "sfx")];
       const allStems = stemPaths(list(flags, "stems"), file, labels, intent).map((s) => {
-        const a = decodeAudioFile(s.path, { mode: "normalize" });
-        return { name: s.name, path: s.path, channels: a.channels, sampleRate: a.sampleRate };
+        const a = decodeAudioFile(s.readPath, { mode: "normalize" });
+        return { name: s.name, path: s.path, readPath: s.readPath, channels: a.channels, sampleRate: a.sampleRate };
       });
       const excludedByPath = new Map<string, (typeof allStems)[number]>();
       for (const x of excludeArgs) {
-        const named = allStems.find((st) => st.name === x || st.path === resolve(x));
+        const resolvedX = resolve(x);
+        let canonicalX: string | undefined;
+        try {
+          if (existsSync(resolvedX)) canonicalX = realpathSync(resolvedX);
+        } catch {
+          /* ignore */
+        }
+        const named = allStems.find((st) => st.name === x || st.path === resolvedX || st.readPath === resolvedX || (canonicalX !== undefined && st.readPath === canonicalX));
         let ex: (typeof allStems)[number];
         if (named) {
           ex = named;
         } else {
           const p = needFile(x, "excluded stem");
-          const a = decodeAudioFile(p, { mode: "normalize" });
-          ex = { name: basename(p), path: p, channels: a.channels, sampleRate: a.sampleRate };
+          const rp = realpathSync(p);
+          const a = decodeAudioFile(rp, { mode: "normalize" });
+          ex = { name: basename(p), path: p, readPath: rp, channels: a.channels, sampleRate: a.sampleRate };
         }
-        excludedByPath.set(resolve(ex.path), ex);
+        excludedByPath.set(ex.readPath, ex);
       }
       const excluded = [...excludedByPath.values()];
       const stems = allStems.filter((st) => !excluded.includes(st));
@@ -562,7 +571,7 @@ async function run(argv: string[]): Promise<number> {
       if (![16, 24, 32].includes(bitDepth)) throw new ArgError("--bit-depth must be 16, 24 or 32");
       const audio = decodeAudioFile(file, { mode: "normalize" });
       const { report, channels } = phoneCommand(file, audio.channels, audio.sampleRate, resolve(outPath), profile);
-      writeFileSync(resolve(outPath), encodeWav(channels, audio.sampleRate, bitDepth as BitDepth));
+      writeOutputFileAtomic(resolve(outPath), encodeWav(channels, audio.sampleRate, bitDepth as BitDepth));
       out(json, report, () => formatPhone(report));
       return 0;
     }
@@ -591,18 +600,32 @@ async function run(argv: string[]): Promise<number> {
       const ceiling = num(flags, "ceiling");
       if (ceiling !== undefined && !(ceiling >= -60 && ceiling <= 0)) throw new ArgError("--ceiling must be between -60 and 0 dBTP");
       const { plan, ...report } = master(audio.channels, audio.sampleRate, { target, lufs, ceilingDb: ceiling, monoBelow: num(flags, "mono-below"), exciterMix: ex, preserveDynamics: bool(flags, "preserve-dynamics"), loudnessFirst: bool(flags, "loudness-first") });
-      writeFileSync(resolve(outPath), encodeWav(audio.channels, audio.sampleRate, bitDepth as BitDepth));
+      writeOutputFileAtomic(resolve(outPath), encodeWav(audio.channels, audio.sampleRate, bitDepth as BitDepth));
       let masteredStems: { dir: string; files: string[]; harmonicsTo?: string } | undefined;
       if (str(flags, "stems-in")) {
         const inDir = needDir(str(flags, "stems-in"), "--stems-in directory");
         const outDir = resolve(str(flags, "stems-out")!);
         mkdirSync(outDir, { recursive: true });
-        const stemList = stemPaths([inDir], file).map((p) => ({ ...p, audio: decodeAudioFile(p.path, { mode: "normalize" }) }));
+        const stemList = stemPaths([inDir], file).map((p) => ({ ...p, audio: decodeAudioFile(p.readPath, { mode: "normalize" }) }));
         for (const st of stemList) if (st.audio.sampleRate !== audio.sampleRate) throw new Fail(`stem ${st.name} is ${st.audio.sampleRate} Hz but the mix is ${audio.sampleRate} Hz`);
         const r = applyPlanToStems(stemList.map((st) => ({ name: st.name, channels: st.audio.channels })), audio.sampleRate, plan);
         // Mastered stems can exceed full scale on their own; float keeps them summing to the mix.
-        for (const st of stemList) writeFileSync(join(outDir, basename(st.path).replace(/\.[^.]+$/, ".wav")), encodeWav(st.audio.channels, audio.sampleRate, 32));
-        masteredStems = { dir: outDir, files: stemList.map((st) => basename(st.path).replace(/\.[^.]+$/, ".wav")), ...(r.harmonicsTo ? { harmonicsTo: r.harmonicsTo } : {}) };
+        const outFiles: string[] = [];
+        const usedNames = new Set<string>();
+        const outPrefix = outDir.endsWith(sep) ? outDir : `${outDir}${sep}`;
+        const foldCase = process.platform === "win32" || process.platform === "darwin";
+        const nameKey = (name: string) => (foldCase ? name.toLowerCase() : name);
+        for (const st of stemList) {
+          const rawBase = basename(st.path).replace(/\.[^.]+$/, "").replace(/^\.+/, "") || "stem";
+          let candidateName = `${rawBase}.wav`;
+          for (let n = 2; usedNames.has(nameKey(candidateName)); n++) candidateName = `${rawBase}-${n}.wav`;
+          usedNames.add(nameKey(candidateName));
+          const target = resolve(outDir, candidateName);
+          if (!target.startsWith(outPrefix)) throw new Fail(`mastered stem path "${candidateName}" escapes --stems-out directory`);
+          writeOutputFileAtomic(target, encodeWav(st.audio.channels, audio.sampleRate, 32), { baseDir: outDir });
+          outFiles.push(candidateName);
+        }
+        masteredStems = { dir: outDir, files: outFiles, ...(r.harmonicsTo ? { harmonicsTo: r.harmonicsTo } : {}) };
       }
       const after = flags["no-check"] ? undefined : check(audio.channels);
       const summary = (r: ReturnType<typeof check>) => ({ scores: r.scores, lufs: r.loudness.integratedLufs, truePeakDb: r.loudness.truePeakDb, plr: r.loudness.plr, lra: r.loudness.lra, harshDb: r.tilt.harshDb, mudDb: r.tilt.mudDb, slope: r.tilt.slopeDbPerOct, phoneLowKept: r.phone ? round(r.phone.bands[0].kept * r.phone.bands[0].inputShare + r.phone.bands[1].kept * r.phone.bands[1].inputShare, 3) : undefined, phoneKick: r.phone?.kick?.reads, bassHarmonicsDb: r.phone?.bassHarmonics?.supportDb, findings: r.findings.map((f) => `[${f.severity}] ${f.kind}`) });
@@ -646,7 +669,7 @@ async function run(argv: string[]): Promise<number> {
       }
       if (bool(flags, "with-phone") || focus === "phone") clips.push({ label: String.fromCharCode(65 + clips.length), description: `Clip A played through a simulated ${profile} speaker (mono, nothing below ~300 Hz, 2–4 kHz resonance, small-driver compression)`, ...phoneClip(audio.channels, audio.sampleRate, profile, maxSeconds) });
       const report = await listen({ file, durationSec: Math.min(dur, maxSeconds), clips, brief: str(flags, "brief"), focus, model: str(flags, "model"), via, keyFile, log });
-      if (str(flags, "save")) writeFileSync(resolve(str(flags, "save")!), `# Listening notes: ${basename(file)} (${report.model} via ${report.via})\n\n${formatListen(report)}\n`);
+      if (str(flags, "save")) writeOutputFileAtomic(resolve(str(flags, "save")!), `# Listening notes: ${basename(file)} (${report.model} via ${report.via})\n\n${formatListen(report)}\n`);
       out(json, report, () => formatListen(report));
       return 0;
     }

@@ -72,7 +72,10 @@ test("user --samples allow exact origins only (no scheme downgrade or port pivot
   assert.equal(isInternalHost("raw.githubusercontent.com"), false);
   assert.deepEqual(userHttpOrigins(["http://192.168.1.20:8000/strudel.json", "https://samples.example.com/a.json"]), ["http://192.168.1.20:8000"]);
   assert.equal(userInternalOrigins(["github:tidalcycles/dirt-samples"]).size, 0, "known public preset hosts are never exempted from DNS IP checks");
+  assert.equal(userInternalOrigins(["https://samples.example.com:8443/pack.json"]).size, 0, "custom public domains passed via --samples must remain subject to DNS IP SSRF checks");
   assert.equal(userInternalOrigins(["http://192.168.1.20:8000/strudel.json"]).has("http://192.168.1.20:8000"), true);
+  assert.equal(userInternalOrigins(["http://127.0.0.1:8787/bank.json"]).has("http://127.0.0.1:8787"), true);
+  assert.equal(userInternalOrigins(["http://studio.local:8000/bank.json"]).has("http://studio.local:8000"), true);
 });
 
 test("renderUrlPolicy allows public https assets while blocking internal hosts and plain http unless passed via --samples", () => {

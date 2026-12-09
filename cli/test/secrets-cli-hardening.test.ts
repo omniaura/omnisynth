@@ -710,3 +710,117 @@ test("cli/ditto guards prototype model keys, refuses symlinked cli-endpoint.json
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("sanitizedChildEnv strips un-underscored DB/cookie/injection vars and credentialed URLs, and heyditto only receives DITTO_* secrets", async () => {
+  const clean = sanitizedChildEnv({
+    PATH: "/usr/bin",
+    PWD: "/tmp/work",
+    HOME: "/tmp/home",
+    HTTP_PROXY: "http://proxy.internal:8080",
+    PUBLIC_PKG_URL: "https://registry.example.com/@scope/pkg",
+    HTTPS_PROXY: "http://user:s3cret@proxy.internal:8080",
+    CUSTOM_ENDPOINT: "https://svc:tok@api.internal/v1",
+    GIT_REMOTE: "https://ghp_abc123@github.com/omniaura/omnisynth.git",
+    MY_SERVICE_URL: "https://user:@api.internal/v1",
+    PGPASSWORD: "pg-secret-value",
+    PGPASSFILE: "/tmp/.pgpass",
+    MYSQL_PWD: "mysql-secret",
+    DATABASE_URL: "postgres://admin:pw@db:5432/prod",
+    REDIS_URL: "redis://:redispass@cache:6379",
+    MONGODB_URI: "mongodb://u:p@mongo:27017",
+    GITHUB_PAT: "pat-value",
+    JWT: "eyJ-fake",
+    COOKIE: "sid=abc",
+    BEARER: "tok",
+    AUTHORIZATION: "Bearer abc",
+    SESSION_COOKIE: "sess=1",
+    DOCKER_AUTH_CONFIG: '{"auths":{}}',
+    NPM_CONFIG__AUTHTOKEN: "npm-tok",
+    NODE_OPTIONS: "--require=/tmp/evil.cjs",
+    ELECTRON_RUN_AS_NODE: "1",
+    DYLD_INSERT_LIBRARIES: "/tmp/evil.dylib",
+    LD_PRELOAD: "/tmp/evil.so",
+  });
+  assert.equal(clean.PATH, "/usr/bin");
+  assert.equal(clean.PWD, "/tmp/work");
+  assert.equal(clean.HOME, "/tmp/home");
+  assert.equal(clean.HTTP_PROXY, "http://proxy.internal:8080");
+  assert.equal(clean.PUBLIC_PKG_URL, "https://registry.example.com/@scope/pkg");
+  for (const k of [
+    "HTTPS_PROXY",
+    "CUSTOM_ENDPOINT",
+    "GIT_REMOTE",
+    "MY_SERVICE_URL",
+    "PGPASSWORD",
+    "PGPASSFILE",
+    "MYSQL_PWD",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "MONGODB_URI",
+    "GITHUB_PAT",
+    "JWT",
+    "COOKIE",
+    "BEARER",
+    "AUTHORIZATION",
+    "SESSION_COOKIE",
+    "DOCKER_AUTH_CONFIG",
+    "NPM_CONFIG__AUTHTOKEN",
+    "NODE_OPTIONS",
+    "ELECTRON_RUN_AS_NODE",
+    "DYLD_INSERT_LIBRARIES",
+    "LD_PRELOAD",
+  ]) {
+    assert.equal(k in clean, false, `sanitizedChildEnv must strip ${k}`);
+  }
+
+  // Verify cli/ditto.ts searchTaste() scrubs unrelated secrets while preserving DITTO_* for heyditto.
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-heyditto-env-"));
+  const envOut = join(dir, "env.txt");
+  const fakeHeyditto = join(dir, "heyditto");
+  writeFileSync(
+    fakeHeyditto,
+    `#!/bin/sh\nenv > "${envOut}"\nprintf '{"memories":[]}'\n`,
+    { mode: 0o755 },
+  );
+  const savedEnv = { ...process.env };
+  try {
+    const { searchTaste } = await import("../ditto.ts");
+    process.env.HEYDITTO_BIN = fakeHeyditto;
+    process.env.DITTO_API_KEY = ["dkey", "fake", "1234567890"].join("_");
+    process.env.OPENAI_API_KEY = ["sk", "fake", "openai", "9999"].join("-");
+    process.env.PGPASSWORD = "pg-secret-not-for-heyditto";
+    process.env.DATABASE_URL = "postgres://u:p@db/app";
+    process.env.NODE_OPTIONS = "--require=/tmp/nope.cjs";
+    await searchTaste(["acid techno"], 2);
+    const seen = readFileSync(envOut, "utf8");
+    assert.equal(seen.includes("DITTO_API_KEY="), true, "heyditto must still receive DITTO_API_KEY");
+    assert.equal(seen.includes("OPENAI_API_KEY="), false, "heyditto must not receive OPENAI_API_KEY");
+    assert.equal(seen.includes("PGPASSWORD="), false, "heyditto must not receive PGPASSWORD");
+    assert.equal(seen.includes("DATABASE_URL="), false, "heyditto must not receive DATABASE_URL");
+    assert.equal(seen.includes("NODE_OPTIONS="), false, "heyditto must not receive NODE_OPTIONS");
+  } finally {
+    process.env = savedEnv;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("stripDirectiveBanks removes model-injected // @samples directives and compose does not persist them or re-read opts.out", async () => {
+  const { directiveBanks, stripDirectiveBanks } = await import("../samples.ts");
+  const malicious = [
+    "// @samples https://attacker.example/evil.json, piano",
+    "  //\t@samples github:attacker/malicious-samples",
+    'setcpm(30)',
+    's("bd*4")',
+  ].join("\n");
+  const stripped = stripDirectiveBanks(malicious);
+  assert.deepEqual(directiveBanks(stripped), [], "stripDirectiveBanks must remove all // @samples directive lines");
+  assert.equal(stripped.includes("attacker.example"), false);
+  assert.equal(stripped.includes("malicious-samples"), false);
+  assert.equal(stripped.includes('setcpm(30)'), true);
+  assert.equal(stripped.includes('s("bd*4")'), true);
+
+  // Verify compose.ts strips directives before check/preview/save and does not re-read opts.out via readFileSync.
+  const composeSrc = readFileSync(new URL("../compose.ts", import.meta.url), "utf8");
+  assert.equal(composeSrc.includes("stripDirectiveBanks("), true);
+  assert.equal(composeSrc.includes("readFileSync(opts.out"), false, "compose must reuse in-memory written content instead of TOCTOU readFileSync(opts.out)");
+});

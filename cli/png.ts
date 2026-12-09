@@ -5,9 +5,9 @@
  * the target includes a phone, and a strip of the flagged findings on the
  * same time axis. No dependencies: a minimal PNG encoder and a 5×7 font.
  */
-import { writeFileSync } from "node:fs";
 import { deflateSync } from "node:zlib";
 import { basename } from "node:path";
+import { writeOutputFileAtomic } from "./fs-safe.ts";
 import type { MixcheckReport } from "./mixcheck.ts";
 import { phoneLinear, phoneProfile } from "./phone.ts";
 import { BANDS, mono, spectralFrames } from "./spectrum.ts";
@@ -237,5 +237,5 @@ export function writeMixcheckPng(path: string, channels: Float32Array[], sampleR
     const lx = x1 + 6 + label.length * 12 < W ? x1 + 6 : Math.max(0, x0 - 6 - label.length * 12);
     cv.text(lx, y, label, c);
   });
-  writeFileSync(path, cv.png());
+  writeOutputFileAtomic(path, cv.png());
 }

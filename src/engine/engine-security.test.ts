@@ -2,10 +2,20 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import * as Tone from "tone";
-import { AudioEngine, MAX_SECTION_BARS, isAllowedSynthType, isSafeEngineKey, isSafeParamSegment, sanitizeFxList } from "./engine";
+import {
+  AudioEngine,
+  MAX_OSCILLATOR_PARTIALS,
+  MAX_SECTION_BARS,
+  isAllowedSynthType,
+  isSafeEngineKey,
+  isSafeParamSegment,
+  resolveClampedEffectTimeOrRate,
+  sanitizeFxList,
+  sanitizeOscillatorType,
+} from "./engine";
 import { applyOp, cellular, genetic, lsystem, parseRules, type EvolveContext } from "./evolution";
 import { ModMatrix } from "./modulation";
-import { MAX_EXPANDED_STEPS, MAX_STEPS, Mutators, expandToBars, parseSteps, scaleNotes, type Step } from "./patterns";
+import { MAX_EXPANDED_STEPS, MAX_STEPS, MarkovChain, Mutators, expandToBars, parseSteps, scaleNotes, type Step } from "./patterns";
 import { INSTRUMENT_PRESETS } from "./presets";
 import { usePatch, usePattern } from "../library/index";
 import { PATTERN_LIBRARY } from "../library/patterns";
@@ -32,26 +42,175 @@ describe("engine patch and constructor allowlist", () => {
 
   test("createPatch sanitizes nested options and clamps voice count/spread", () => {
     const eng = new AudioEngine();
-    const pollutedOptions = JSON.parse('{"oscillator":{"type":"fatsawtooth","count":999,"spread":9999,"__proto__":{"polluted":1}},"_internal":123}');
+    const pollutedOptions = JSON.parse(
+      '{"oscillator":{"type":"fatsawtooth99999999","count":999,"spread":9999,"partialCount":500000000,"__proto__":{"polluted":1}},"modulation":{"type":"sawtooth123456","partialCount":999999},"context":{"evil":1},"onsilence":"bad","voice":"Player","attackNoise":999999,"delayTime":8,"dampening":15000,"_internal":123}',
+    );
     try {
       const patch = eng.createPatch("safe-sanitized-patch", { type: "Synth", options: pollutedOptions });
       assert.equal((Object.prototype as Record<string, unknown>).polluted, undefined);
-      assert.equal((patch.options.oscillator as Record<string, unknown>).count, 8);
-      assert.equal((patch.options.oscillator as Record<string, unknown>).spread, 100);
+      const osc = patch.options.oscillator as Record<string, unknown>;
+      const mod = patch.options.modulation as Record<string, unknown>;
+      assert.equal(osc.count, 8);
+      assert.equal(osc.spread, 100);
+      assert.equal(osc.partialCount, MAX_OSCILLATOR_PARTIALS);
+      assert.equal(osc.type, `fatsawtooth${MAX_OSCILLATOR_PARTIALS}`);
+      assert.equal(mod.partialCount, MAX_OSCILLATOR_PARTIALS);
+      assert.equal(mod.type, `sawtooth${MAX_OSCILLATOR_PARTIALS}`);
+      assert.equal(patch.options.attackNoise, 20);
+      assert.equal(patch.options.delayTime, 8, "chorus delayTime in ms must not be truncated by global sanitizer");
+      assert.equal(patch.options.dampening, 15000, "freeverb dampening up to 20000 Hz must be preserved");
+      assert.equal("context" in patch.options, false);
+      assert.equal("onsilence" in patch.options, false);
+      assert.equal("voice" in patch.options, false);
       assert.equal("_internal" in patch.options, false);
+      assert.equal(sanitizeOscillatorType("sawtooth999999"), `sawtooth${MAX_OSCILLATOR_PARTIALS}`);
+      assert.equal(sanitizeOscillatorType("triangle0"), "triangle");
+      assert.equal(sanitizeOscillatorType("fatsawtooth"), "fatsawtooth");
+      assert.equal(sanitizeOscillatorType("sawtooth16"), "sawtooth16");
+
+      // modulationType / baseType / carrierType harmonic suffixes, fadeIn/fadeOut, and string envelope times must also clamp.
+      const prevContext = Tone.getContext();
+      const fakeTransport = { bpm: { value: 120 }, timeSignature: 4 };
+      Tone.setContext({ transport: fakeTransport } as unknown as Tone.BaseContext);
+      const fmPatch = eng.createPatch("safe-fm-modtype", {
+        type: "Synth",
+        options: {
+          oscillator: {
+            type: "fmsine",
+            modulationType: "sawtooth99999999",
+            baseType: "square99999999",
+            carrierType: "triangle99999999",
+          },
+          portamento: "2n",
+          noise: { type: "white", fadeIn: 9999, fadeOut: "1000s" },
+          envelope: { attack: "4m", decay: "99999", release: "10000s", sustain: 0.5 },
+        },
+      });
+      try {
+        const fmOsc = fmPatch.options.oscillator as Record<string, unknown>;
+        const fmNoise = fmPatch.options.noise as Record<string, unknown>;
+        const fmEnv = fmPatch.options.envelope as Record<string, unknown>;
+        assert.equal(fmOsc.modulationType, `sawtooth${MAX_OSCILLATOR_PARTIALS}`);
+        assert.equal(fmOsc.baseType, `square${MAX_OSCILLATOR_PARTIALS}`);
+        assert.equal(fmOsc.carrierType, `triangle${MAX_OSCILLATOR_PARTIALS}`);
+        assert.equal(fmNoise.fadeIn, 10);
+        assert.equal(fmNoise.fadeOut, 10);
+        // Notation strings must resolve to bounded numeric seconds so lowering BPM (e.g. 120 -> 40) cannot exceed caps.
+        fakeTransport.bpm.value = 40;
+        assert.equal(typeof fmPatch.options.portamento, "number");
+        assert.ok((fmPatch.options.portamento as number) <= 1);
+        assert.equal(typeof fmEnv.attack, "number");
+        assert.equal(fmEnv.attack, 8);
+        assert.equal(fmEnv.decay, 30);
+        assert.equal(fmEnv.release, 12);
+      } finally {
+        Tone.setContext(prevContext);
+        delete INSTRUMENT_PRESETS["safe-fm-modtype"];
+      }
+
+      // Type-confused numeric strings / arrays must never fall through unclamped to Tone.js constructors.
+      const typeConfused = eng.createPatch("safe-type-confused", {
+        type: "Synth",
+        options: {
+          oscillator: {
+            type: ["fatsawtooth99999999"],
+            modulationType: ["sawtooth99999999"],
+            baseType: 12345,
+            carrierType: { bad: true },
+            count: "500000",
+            partialCount: "50000000",
+            spread: [99999],
+          },
+          maxPolyphony: "100000",
+          maxDelay: "999",
+          attackNoise: [9999],
+          dampening: "999999",
+          resonance: "999999",
+          harmonicity: "999",
+          modulationIndex: "99999",
+          octaves: "999",
+          portamento: ["9999"],
+          pitchDecay: ["9999"],
+          envelope: {
+            attack: ["999999"],
+            decay: ["999999"],
+            sustain: "999",
+            release: ["999999"],
+          },
+          noise: {
+            fadeIn: ["9999"],
+            fadeOut: ["9999"],
+          },
+        },
+      });
+      try {
+        const tcOsc = typeConfused.options.oscillator as Record<string, unknown>;
+        const tcEnv = typeConfused.options.envelope as Record<string, unknown>;
+        const tcNoise = typeConfused.options.noise as Record<string, unknown>;
+        for (const k of ["type", "modulationType", "baseType", "carrierType", "count", "partialCount", "spread"]) {
+          assert.equal(Object.hasOwn(tcOsc, k), false, `type-confused oscillator.${k} must be dropped`);
+        }
+        for (const k of ["maxPolyphony", "maxDelay", "attackNoise", "dampening", "resonance", "harmonicity", "modulationIndex", "octaves", "portamento", "pitchDecay"]) {
+          assert.equal(Object.hasOwn(typeConfused.options, k), false, `type-confused ${k} must be dropped`);
+        }
+        for (const k of ["attack", "decay", "sustain", "release"]) {
+          assert.equal(Object.hasOwn(tcEnv, k), false, `type-confused envelope.${k} must be dropped`);
+        }
+        for (const k of ["fadeIn", "fadeOut"]) {
+          assert.equal(Object.hasOwn(tcNoise, k), false, `type-confused noise.${k} must be dropped`);
+        }
+      } finally {
+        delete INSTRUMENT_PRESETS["safe-type-confused"];
+      }
     } finally {
       delete INSTRUMENT_PRESETS["safe-sanitized-patch"];
+    }
+  });
+
+  test("resolveClampedEffectTimeOrRate clamps out-of-range numeric and musical strings", () => {
+    const prevContext = Tone.getContext();
+    Tone.setContext({ transport: { bpm: { value: 120 }, timeSignature: 4 } } as unknown as Tone.BaseContext);
+    try {
+      // Valid in-range musical strings are preserved for tempo sync.
+      assert.equal(resolveClampedEffectTimeOrRate("8n", "8n", 0, 2, "time"), "8n");
+      assert.equal(resolveClampedEffectTimeOrRate("4n.", "8n", 0, 2, "time"), "4n.");
+      assert.equal(resolveClampedEffectTimeOrRate("0:1:0", "8n", 0, 2, "time"), "0:1:0");
+      assert.equal(resolveClampedEffectTimeOrRate("4n", "4n", 0.01, 40, "rate"), "4n");
+      assert.equal(resolveClampedEffectTimeOrRate("2hz", "4n", 0.01, 40, "rate"), "2hz");
+      // Out-of-range delay strings (e.g. 99999m or 1000s) are clamped to maxNum (2s).
+      assert.equal(resolveClampedEffectTimeOrRate("99999m", "8n", 0, 2, "time"), 2);
+      assert.equal(resolveClampedEffectTimeOrRate("1000s", "8n", 0, 2, "time"), 2);
+      assert.equal(resolveClampedEffectTimeOrRate("100000", "8n", 0, 2, "time"), 2);
+      // Out-of-range LFO rate strings are clamped to [0.01, 40] Hz.
+      assert.equal(resolveClampedEffectTimeOrRate("99999hz", "4n", 0.01, 40, "rate"), 40);
+      assert.equal(resolveClampedEffectTimeOrRate("0.0001hz", "4n", 0.01, 40, "rate"), 0.01);
+      // Unsupported/malformed strings (Tone.js v15 parses "4n+8n" via parseFloat as 4s) fall back safely.
+      assert.equal(resolveClampedEffectTimeOrRate("4n+8n", "8n", 0, 2, "time"), "8n");
+      assert.equal(resolveClampedEffectTimeOrRate("not-a-time", "8n", 0, 2, "time"), "8n");
+      assert.equal(resolveClampedEffectTimeOrRate("1e9", "8n", 0, 2, "time"), "8n");
+      assert.equal(resolveClampedEffectTimeOrRate("99999999999999999m", "8n", 0, 2, "time"), "8n");
+    } finally {
+      Tone.setContext(prevContext);
     }
   });
 });
 
 describe("parameter graph prototype isolation", () => {
-  test("resolveParam blocks __proto__, constructor, prototype, private _ fields, and Object.prototype keys", () => {
+  test("resolveParam blocks __proto__, constructor, prototype, private _ fields, Object.prototype keys, and internal Tone context/graph fields", () => {
     const eng = new AudioEngine();
     const sharedProto = { frequency: 440 };
+    const fakeCtx = {
+      lookAhead: 0.1,
+      destination: { volume: { value: 0, rampTo() {} } },
+      transport: { bpm: { value: 120, rampTo() {} } },
+      rawContext: { destination: { channelCount: 2 } },
+    };
     const fakeNode = Object.create(sharedProto) as Record<string, unknown>;
     fakeNode.wet = { value: 0.5, rampTo() {} };
     fakeNode._internalGain = 1;
+    fakeNode.context = fakeCtx;
+    fakeNode.output = { gain: { value: 1, rampTo() {} } };
+    fakeNode.partialCount = 4;
     (eng as unknown as { tracks: Map<string, unknown> }).tracks.set("t1", {
       config: { id: "t1", name: "t1", instrument: "kick", volume: 0, pattern: { subdivision: "16n", notes: [] } },
       synth: fakeNode,
@@ -60,15 +219,22 @@ describe("parameter graph prototype isolation", () => {
       panner: { pan: { value: 0, rampTo() {} } },
     });
 
-    for (const seg of ["__proto__", "constructor", "prototype", "toString", "_internalGain"]) {
+    for (const seg of ["__proto__", "constructor", "prototype", "toString", "_internalGain", "context", "rawContext", "destination", "transport", "output", "input", "partialCount", "modulationType", "baseType", "carrierType", "maxDelay", "lookAhead"]) {
       assert.equal(isSafeParamSegment(seg), false);
     }
     assert.equal(eng.resolveParam("t1.synth.__proto__.frequency"), null);
     assert.equal(eng.resolveParam("t1.synth.constructor.length"), null);
     assert.equal(eng.resolveParam("t1.synth.toString"), null);
     assert.equal(eng.resolveParam("t1.synth._internalGain"), null);
+    assert.equal(eng.resolveParam("t1.synth.context.lookAhead"), null);
+    assert.equal(eng.resolveParam("t1.synth.context.destination.volume"), null);
+    assert.equal(eng.resolveParam("t1.synth.context.transport.bpm"), null);
+    assert.equal(eng.resolveParam("t1.synth.context.rawContext.destination.channelCount"), null);
+    assert.equal(eng.resolveParam("t1.synth.output.gain"), null);
+    assert.equal(eng.resolveParam("t1.synth.partialCount"), null);
     assert.equal(eng.resolveParam("t1.fx.-1.wet"), null);
     assert.equal(sharedProto.frequency, 440, "prototype property must not be mutated");
+    assert.equal(fakeCtx.lookAhead, 0.1, "context property must not be mutated");
 
     // Legitimate parameter path continues to resolve cleanly.
     const wet = eng.resolveParam("t1.synth.wet");
@@ -362,5 +528,234 @@ describe("importSong validation", () => {
     assert.throws(() => eng.createSection("sec-overflow", "Overflow", 4), /section limit/);
     assert.throws(() => eng.updateSection("sec-0", { bpm: 5 }), /section bpm must be between 40 and 300/);
     assert.throws(() => eng.setArrangement(Array.from({ length: 513 }, () => "sec-0")), /arrangement exceeds maximum/);
+
+    // AudioEngine.mutate must use own-property lookup and reject Object.prototype method names.
+    (eng.tracks as unknown as Map<string, unknown>).set("m-track", {
+      config: { id: "m-track", name: "m-track", instrument: "kick", volume: 0, pattern: { subdivision: "16n", notes: [{ note: "C4" }] } },
+      current: { subdivision: "16n", notes: [{ note: "C4" }] },
+      seed: [{ note: "C4" }],
+      rules: [],
+      isDrum: false,
+    });
+    for (const protoKey of ["toString", "valueOf", "constructor", "__proto__", "hasOwnProperty"]) {
+      assert.throws(() => eng.mutate("m-track", protoKey), /unknown mutation/);
+    }
+  });
+
+  test("genetic, densityMorph, lsystem, MarkovChain, parseSteps, and createPatch enforce runtime CPU/memory and option bounds", () => {
+    // 1. Large-pattern genetic() & densityMorph() must stay bounded and fast (no O(N^2) splice stall or 70M-object blowup).
+    const bigSteps: Step[] = Array.from({ length: MAX_EXPANDED_STEPS }, (_, i) =>
+      i % 2 === 0 ? { note: "C3", duration: "16n", velocity: 0.8 } : { rest: true },
+    );
+    const tMorph = performance.now();
+    const morphed = Mutators.densityMorph(bigSteps, 0.9, { note: "C3", duration: "16n" });
+    assert.equal(morphed.length, MAX_EXPANDED_STEPS);
+    assert.ok(performance.now() - tMorph < 1000, "densityMorph on MAX_EXPANDED_STEPS must run in linear time");
+
+    const tGen = performance.now();
+    const evolved = genetic(bigSteps, { ...ctx, seed: bigSteps }, { density: 0.6, syncopation: 0.4, similarity: 0.8 }, 50, 64, 0.5);
+    assert.equal(evolved.length, MAX_EXPANDED_STEPS);
+    assert.ok(performance.now() - tGen < 2000, "genetic() on MAX_EXPANDED_STEPS must stay within step budget");
+
+    // 2. lsystem() bounds multi-MB rule values before regex/splitting and rejects oversized rule maps.
+    const hugeRule = "0 ".repeat(300_000);
+    const tLs = performance.now();
+    const lsSteps = lsystem("C", "minor", "0 0 0 0", { "0": hugeRule }, 6, 4, 64);
+    assert.equal(lsSteps.length, 64);
+    assert.ok(performance.now() - tLs < 1000, "lsystem() must slice and cache huge rule strings");
+    const tooManyRules = Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`r${i}`, "0 1"]));
+    assert.throws(() => lsystem("C", "minor", "r0", tooManyRules, 2, 4, 16), /at most 64 L-system rules/);
+
+    // 3. MarkovChain.generate() hoists transition keys outside the loop (O(N) instead of O(N^2)).
+    const chain = new MarkovChain(1);
+    const uniqueSteps: Step[] = Array.from({ length: 2048 }, (_, i) => ({ note: `N${i}` }));
+    chain.train(uniqueSteps);
+    const tMk = performance.now();
+    const generated = chain.generate([{ note: "MISSING" }], 2048, 1);
+    assert.equal(generated.length, 2048);
+    assert.ok(performance.now() - tMk < 1000, "MarkovChain.generate() must not copy keys on every miss");
+
+    // 4. parseSteps() bounds note and duration string lengths (including shorthand string steps).
+    assert.throws(() => parseSteps([{ note: "C".repeat(64) }]), /note must be/);
+    assert.throws(() => parseSteps([{ note: ["C4", "D".repeat(64)] }]), /note must be/);
+    assert.throws(() => parseSteps([{ note: "C4", duration: "8".repeat(32) }]), /duration must be/);
+    assert.throws(() => parseSteps(["C".repeat(64)]), /note must be/);
+
+    // 5. createPatch() clamps PluckSynth resonance to NormalRange (0..0.99), restricts rolloff, and enforces MAX_CUSTOM_PATCHES.
+    const eng = new AudioEngine();
+    const createdIds: string[] = [];
+    try {
+      const pluck = eng.createPatch("test-pluck-res", {
+        type: "PluckSynth",
+        options: { resonance: 5000, dampening: 4000 },
+      });
+      createdIds.push("test-pluck-res");
+      assert.equal(pluck.options?.resonance, 0.99, "PluckSynth resonance must clamp to NormalRange <= 0.99");
+
+      const metal = eng.createPatch("test-metal-res", {
+        type: "MetalSynth",
+        options: { resonance: 5000 },
+      });
+      createdIds.push("test-metal-res");
+      assert.equal(metal.options?.resonance, 5000, "MetalSynth resonance keeps Hz range up to 8000");
+
+      const mono = eng.createPatch("test-mono-rolloff", {
+        type: "MonoSynth",
+        options: { filter: { rolloff: -999, type: "lowpass" } },
+      });
+      createdIds.push("test-mono-rolloff");
+      assert.equal((mono.options?.filter as Record<string, unknown>)?.rolloff, undefined, "invalid filter rolloff must be dropped");
+
+      const monoOk = eng.createPatch("test-mono-rolloff", {
+        type: "MonoSynth",
+        options: { filter: { rolloff: -24, type: "lowpass" } },
+      });
+      assert.equal((monoOk.options?.filter as Record<string, unknown>)?.rolloff, -24, "valid filter rolloff must be preserved");
+
+      // Fill remaining custom patch slots up to 128, verify updating succeeds, and adding a 129th rejects.
+      let existingCustom = Object.values(INSTRUMENT_PRESETS).filter((p) => p?.custom === true).length;
+      let idx = 0;
+      while (existingCustom < 128) {
+        const id = `test-cap-patch-${idx++}`;
+        eng.createPatch(id, { type: "Synth", options: {} });
+        createdIds.push(id);
+        existingCustom++;
+      }
+      // Updating an existing custom patch at the cap still succeeds.
+      eng.createPatch("test-pluck-res", { type: "PluckSynth", options: { resonance: 0.8 } });
+      assert.throws(() => eng.createPatch("test-cap-overflow", { type: "Synth", options: {} }), /custom patch limit/);
+    } finally {
+      for (const id of createdIds) delete INSTRUMENT_PRESETS[id];
+    }
+  });
+
+  test("resolveParam/setParam enforce node-aware PluckSynth resonance, block Reverb IR regeneration params, and clamp/round PitchShift/Chebyshev/Freeverb/Compressor", () => {
+    const eng = new AudioEngine();
+    const sets: Array<{ node: string; payload: Record<string, unknown> }> = [];
+    const makeNode = (name: string, props: Record<string, unknown>) => ({
+      name,
+      ...props,
+      get: () => ({ ...props }),
+      set: (payload: Record<string, unknown>) => {
+        sets.push({ node: name, payload });
+        Object.assign(props, payload);
+      },
+    });
+
+    const pluckSynth = makeNode("PluckSynth", { resonance: 0.7, dampening: 4000 });
+    const metalSynth = makeNode("MetalSynth", { resonance: 4000 });
+    const reverbFx = makeNode("Reverb", { decay: 2.5, preDelay: 0.01, wet: { value: 0.3 } });
+    const pitchShiftFx = makeNode("PitchShift", { windowSize: 0.1, pitch: 0, wet: { value: 0.5 } });
+    const chebyFx = makeNode("Chebyshev", { order: 3, wet: { value: 0.3 } });
+    const freeverbFx = makeNode("Freeverb", { roomSize: { value: 0.7 }, wet: { value: 0.3 } });
+    const compFx = makeNode("Compressor", { attack: { value: 0.003 }, release: { value: 0.25 } });
+    const chorusFx = makeNode("Chorus", { delayTime: 3.5, wet: { value: 0.4 } });
+
+    (eng.tracks as unknown as Map<string, unknown>).set("pluck", {
+      synth: pluckSynth,
+      fxSlots: [reverbFx, pitchShiftFx, chebyFx, freeverbFx, compFx, chorusFx],
+      channel: { volume: { value: 0 } },
+      panner: { pan: { value: 0 } },
+      config: { id: "pluck", volume: 0, pan: 0 },
+    });
+    (eng.tracks as unknown as Map<string, unknown>).set("metal", {
+      synth: metalSynth,
+      fxSlots: [],
+      channel: { volume: { value: 0 } },
+      panner: { pan: { value: 0 } },
+      config: { id: "metal", volume: 0, pan: 0 },
+    });
+
+    // 1. PluckSynth resonance clamps to NormalRange [0, 0.99] instead of MetalSynth's [50, 8000].
+    const pluckResHandle = eng.resolveParam("pluck.synth.resonance");
+    assert.ok(pluckResHandle);
+    assert.equal(pluckResHandle!.min, 0);
+    assert.equal(pluckResHandle!.max, 0.99);
+    assert.equal(eng.setParam("pluck.synth.resonance", 8000), 0.99);
+    assert.equal(eng.setParam("pluck.synth.resonance", 0.5), 0.5);
+
+    const metalResHandle = eng.resolveParam("metal.synth.resonance");
+    assert.ok(metalResHandle);
+    assert.equal(metalResHandle!.min, 50);
+    assert.equal(metalResHandle!.max, 8000);
+
+    // 2. Tone.Reverb decay & preDelay are blocked from runtime modulation/setParam; wet stays modulatable.
+    assert.equal(eng.resolveParam("pluck.fx.0.decay"), null, "Reverb.decay must be blocked to prevent OfflineAudioContext regeneration DoS");
+    assert.equal(eng.resolveParam("pluck.fx.0.preDelay"), null, "Reverb.preDelay must be blocked to prevent OfflineAudioContext regeneration DoS");
+    assert.ok(eng.resolveParam("pluck.fx.0.wet"), "Reverb.wet must remain modulatable");
+
+    // 3. PitchShift.windowSize clamps to [0.03, 0.1] so 0 cannot trigger 1.2 / 0 === Infinity.
+    assert.equal(eng.setParam("pluck.fx.1.windowSize", 0), 0.03);
+    assert.equal(eng.setParam("pluck.fx.1.windowSize", 10), 0.1);
+
+    // 4. Chebyshev.order clamps to [1, 100] and rounds to an integer so Tone's assert(Number.isInteger) never throws.
+    assert.equal(eng.setParam("pluck.fx.2.order", 2.7), 3);
+    assert.equal(eng.setParam("pluck.fx.2.order", 0), 1);
+    assert.equal(eng.setParam("pluck.fx.2.order", 9999), 100);
+    assert.equal(sets.at(-1)?.payload.order, 100);
+
+    // 5. Freeverb.roomSize <= 0.99, Compressor attack <= 1 / release <= 5, Chorus delayTime in [2, 20].
+    assert.equal(eng.setParam("pluck.fx.3.roomSize", 1.5), 0.99);
+    assert.equal(eng.setParam("pluck.fx.4.attack", 5), 1);
+    assert.equal(eng.setParam("pluck.fx.4.release", 12), 5);
+    assert.equal(eng.setParam("pluck.fx.5.delayTime", 0), 2);
+    assert.equal(eng.setParam("pluck.fx.5.delayTime", 50), 20);
+  });
+
+  test("importSong ignores unknown section trackPatterns keys and bounds parsed section patterns", async () => {
+    const eng = new AudioEngine();
+    // Stub init() and addTrack() so importSong can be exercised in pure Node/Bun without Web Audio.
+    (eng as unknown as { init: () => Promise<void> }).init = async () => {};
+    (eng as unknown as { stop: () => void }).stop = () => {};
+    (eng as unknown as { setMasterFx: () => void }).setMasterFx = () => {};
+    (eng as unknown as { addTrack: (cfg: { id: string }) => void }).addTrack = (cfg) => {
+      (eng.tracks as unknown as Map<string, unknown>).set(cfg.id, { config: cfg, muted: false, solo: false });
+    };
+    const prevContext = Tone.getContext();
+    Tone.setContext({ transport: { bpm: { value: 120 }, timeSignature: [4, 4] } } as unknown as Tone.BaseContext);
+    try {
+      const floodedPatterns: Record<string, Array<{ note: string }>> = {
+        lead: [{ note: "C4" }],
+      };
+      for (let i = 0; i < 500; i++) {
+        floodedPatterns[`ghost_${i}`] = [{ note: "C4" }];
+      }
+      await eng.importSong({
+        version: 3,
+        name: "bounded-sections",
+        timestamp: 0,
+        bpm: 120,
+        timeSignature: [4, 4],
+        key: "C",
+        scale: "minor",
+        tracks: [
+          {
+            id: "lead",
+            name: "Lead",
+            instrument: "synth",
+            volume: -6,
+            pan: 0,
+            pattern: { subdivision: "16n", notes: [{ note: "C4" }] },
+            fx: [],
+          },
+        ],
+        sections: [
+          {
+            id: "sec1",
+            name: "Section 1",
+            bars: 4,
+            trackPatterns: floodedPatterns,
+          },
+        ],
+        arrangement: ["sec1"],
+        customPatches: [],
+        masterFx: [],
+      });
+      const sec = eng.sections.get("sec1");
+      assert.ok(sec);
+      assert.deepEqual(Object.keys(sec!.trackPatterns), ["lead"]);
+    } finally {
+      Tone.setContext(prevContext);
+    }
   });
 });

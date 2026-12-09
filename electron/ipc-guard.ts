@@ -782,7 +782,7 @@ export function extractBundledCliArgs(
   const rawCount = hasEnvCount ? env.OMNISYNTH_CLI_ARGC!.trim() : "";
   const out: string[] = [];
   if (hasEnvCount && /^\d+$/.test(rawCount)) {
-    const count = Math.min(MAX_CLI_ARGS, Number.parseInt(rawCount, 10));
+    const count = Number.parseInt(rawCount, 10);
     for (let i = 0; i < count; i++) {
       const key = `OMNISYNTH_CLI_ARG_${i}`;
       if (!Object.hasOwn(env, key) || typeof env[key] !== "string") break;

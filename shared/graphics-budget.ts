@@ -2035,6 +2035,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       throw new _RangeError(`${label} rejected: ${decoded.reason}.`);
     }
     if (!isRasterImageSignature(decoded.bytes) && (decoded.isSvgMime || looksLikeSvgOrXml(decoded.bytes))) return;
+    if (!isRasterImageSignature(decoded.bytes) && !decoded.isImageMime && !decoded.isCssMime) return;
+    const check = isRasterBytesWithinLimit(decoded.bytes, true);
     const check = isRasterBytesWithinLimit(decoded.bytes, true);
     if (!check.ok) {
       throw new _RangeError(`${label} rejected: ${check.reason}.`);

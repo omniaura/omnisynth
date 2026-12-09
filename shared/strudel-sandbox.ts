@@ -31,6 +31,7 @@ const _ObjectPreventExtensions = Object.preventExtensions;
 const _ReflectApply = Reflect.apply;
 const _ReflectDeleteProperty = Reflect.deleteProperty;
 const _ReflectOwnKeys = Reflect.ownKeys;
+const _SymbolIterator = Symbol.iterator;
 const _RegExpTest = RegExp.prototype.test;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringSplit = String.prototype.split;
@@ -939,7 +940,11 @@ function sanitizeFxEntry(raw: unknown, fxCount: number, opts?: SanitizeStrudelHa
   }
   if (_ObjectHasOwn(entry, "ir") && entry.ir !== undefined) {
     const sm = opts?.getSoundMap?.();
-    if (typeof entry.ir !== "string" || isSoundInheritedFromPrototype(entry.ir, sm)) {
+    if (
+      typeof entry.ir !== "string" ||
+      entry.ir.length > MAX_SOUNDMAP_KEY_LENGTH ||
+      isSoundInheritedFromPrototype(entry.ir, sm)
+    ) {
       deleteAndShadow(entry, "ir");
     }
   } else {
@@ -1162,14 +1167,25 @@ export function sanitizeStrudelHapValue(
 
   const sm = opts?.getSoundMap?.();
   if (_ObjectHasOwn(out, "ir") && out.ir !== undefined) {
-    if (typeof out.ir !== "string" || isSoundInheritedFromPrototype(out.ir, sm)) {
+    if (
+      typeof out.ir !== "string" ||
+      out.ir.length > MAX_SOUNDMAP_KEY_LENGTH ||
+      isSoundInheritedFromPrototype(out.ir, sm)
+    ) {
       deleteAndShadow(out, "ir");
     }
   }
-  if (sm) {
-    const bankPrefix = _ObjectHasOwn(out, "bank") && typeof out.bank === "string" && out.bank ? `${out.bank}_` : "";
-    for (const sKey of ["s", "sound"] as const) {
-      if (_ObjectHasOwn(out, sKey) && typeof out[sKey] === "string") {
+  if (_ObjectHasOwn(out, "bank") && out.bank !== undefined) {
+    if (typeof out.bank !== "string" || out.bank.length > MAX_SOUNDMAP_KEY_LENGTH) {
+      deleteAndShadow(out, "bank");
+    }
+  }
+  const bankPrefix = _ObjectHasOwn(out, "bank") && typeof out.bank === "string" && out.bank ? `${out.bank}_` : "";
+  for (const sKey of ["s", "sound"] as const) {
+    if (_ObjectHasOwn(out, sKey) && out[sKey] !== undefined) {
+      if (typeof out[sKey] !== "string" || (out[sKey] as string).length > MAX_SOUNDMAP_KEY_LENGTH) {
+        deleteAndShadow(out, sKey);
+      } else if (sm) {
         const rawSound = out[sKey] as string;
         if (
           isSoundInheritedFromPrototype(rawSound, sm) ||
@@ -1222,6 +1238,91 @@ export interface SuperdoughSoundMapLike {
   lc?: number;
 }
 
+const MAX_STRUDEL_NOTE_MAP_ARRAY_VARIANTS = 64;
+const MAX_STRUDEL_NOTE_MAP_TOTAL_URLS = 4096;
+
+function validateSoundMapVariantCollection(
+  key: string,
+  field: "samples" | "tables",
+  raw: unknown,
+  enforceCap: boolean,
+): boolean {
+  const failRange = (msg: string): false => {
+    if (enforceCap) throw new _RangeError(msg);
+    return false;
+  };
+  const failType = (msg: string): false => {
+    if (enforceCap) throw new _TypeError(msg);
+    return false;
+  };
+  if (typeof raw === "string") {
+    if (raw.length > MAX_SAMPLE_URL_LENGTH) {
+      return failRange(`samples() ${field} entry "${key}" URL exceeds ${MAX_SAMPLE_URL_LENGTH} characters.`);
+    }
+    return true;
+  }
+  if (_ArrayIsArray(raw)) {
+    if (raw.length > MAX_STRUDEL_SAMPLE_VARIANTS) {
+      return failRange(`samples() ${field} entry "${key}" exceeds maximum ${MAX_STRUDEL_SAMPLE_VARIANTS} variants.`);
+    }
+    for (let i = 0; i < raw.length; i++) {
+      const item = raw[i];
+      if (typeof item !== "string") {
+        return failType(`samples() ${field} entry "${key}" variants must be URL strings.`);
+      }
+      if (item.length > MAX_SAMPLE_URL_LENGTH) {
+        return failRange(`samples() ${field} entry "${key}" URL exceeds ${MAX_SAMPLE_URL_LENGTH} characters.`);
+      }
+    }
+    return true;
+  }
+  if (raw && typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    const sampleKeys = _ObjectKeys(rec);
+    if (sampleKeys.length > MAX_STRUDEL_SAMPLE_VARIANTS) {
+      return failRange(`samples() note map "${key}" exceeds maximum ${MAX_STRUDEL_SAMPLE_VARIANTS} entries.`);
+    }
+    let totalUrls = 0;
+    for (let i = 0; i < sampleKeys.length; i++) {
+      const nk = sampleKeys[i];
+      if (_ReflectApply(_SetHas, UNSAFE_OBJECT_KEYS, [nk])) continue;
+      const v = rec[nk];
+      if (typeof v === "string") {
+        if (v.length > MAX_SAMPLE_URL_LENGTH) {
+          return failRange(`samples() note map "${key}" URL exceeds ${MAX_SAMPLE_URL_LENGTH} characters.`);
+        }
+        totalUrls++;
+        if (totalUrls > MAX_STRUDEL_NOTE_MAP_TOTAL_URLS) {
+          return failRange(`samples() note map "${key}" exceeds maximum ${MAX_STRUDEL_NOTE_MAP_TOTAL_URLS} total URLs.`);
+        }
+      } else if (_ArrayIsArray(v)) {
+        if (v.length > MAX_STRUDEL_NOTE_MAP_ARRAY_VARIANTS) {
+          return failRange(
+            `samples() note map "${key}" key "${nk}" exceeds maximum ${MAX_STRUDEL_NOTE_MAP_ARRAY_VARIANTS} variants.`,
+          );
+        }
+        for (let j = 0; j < v.length; j++) {
+          const item = v[j];
+          if (typeof item !== "string") {
+            return failType(`samples() note map "${key}" entries must be URL strings.`);
+          }
+          if (item.length > MAX_SAMPLE_URL_LENGTH) {
+            return failRange(`samples() note map "${key}" URL exceeds ${MAX_SAMPLE_URL_LENGTH} characters.`);
+          }
+        }
+        totalUrls += v.length;
+        if (totalUrls > MAX_STRUDEL_NOTE_MAP_TOTAL_URLS) {
+          return failRange(`samples() note map "${key}" exceeds maximum ${MAX_STRUDEL_NOTE_MAP_TOTAL_URLS} total URLs.`);
+        }
+      } else {
+        return failType(`samples() note map "${key}" entries must be URL strings or arrays.`);
+      }
+    }
+    return true;
+  }
+  return failType(`samples() ${field} entry "${key}" must be a URL string, array, or note map.`);
+}
+
 function sanitizeSoundMapEntry(
   key: string,
   entry: unknown,
@@ -1236,18 +1337,12 @@ function sanitizeSoundMapEntry(
       ? ((entry as { data?: Record<string, unknown> }).data as Record<string, unknown> | undefined)
       : undefined;
   const entryType = entryData && typeof entryData === "object" ? entryData.type : undefined;
-  if (entryData && typeof entryData === "object" && entryData.samples !== undefined) {
-    const rawSamples = entryData.samples;
-    if (_ArrayIsArray(rawSamples) && rawSamples.length > MAX_STRUDEL_SAMPLE_VARIANTS) {
-      if (!enforceCap) return { skip: true };
-      throw new _RangeError(`samples() entry "${key}" exceeds maximum ${MAX_STRUDEL_SAMPLE_VARIANTS} variants.`);
+  if (entryData && typeof entryData === "object") {
+    if (entryData.samples !== undefined && !validateSoundMapVariantCollection(key, "samples", entryData.samples, enforceCap)) {
+      return { skip: true };
     }
-    if (rawSamples && typeof rawSamples === "object" && !_ArrayIsArray(rawSamples)) {
-      const sampleKeys = _ObjectKeys(rawSamples as Record<string, unknown>);
-      if (sampleKeys.length > MAX_STRUDEL_SAMPLE_VARIANTS) {
-        if (!enforceCap) return { skip: true };
-        throw new _RangeError(`samples() note map "${key}" exceeds maximum ${MAX_STRUDEL_SAMPLE_VARIANTS} entries.`);
-      }
+    if (entryData.tables !== undefined && !validateSoundMapVariantCollection(key, "tables", entryData.tables, enforceCap)) {
+      return { skip: true };
     }
   }
   const needsTriggerWrap =
@@ -2034,7 +2129,48 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "Function",
   "Reflect",
   "Proxy",
+  "String",
+  "Number",
+  "Boolean",
+  "Symbol",
+  "BigInt",
+  "RegExp",
+  "Math",
+  "JSON",
+  "Date",
+  "Error",
+  "TypeError",
+  "RangeError",
+  "SyntaxError",
+  "ReferenceError",
+  "URIError",
+  "EvalError",
+  "AggregateError",
+  "ArrayBuffer",
+  "DataView",
+  "Int8Array",
+  "Uint8Array",
+  "Uint8ClampedArray",
+  "Int16Array",
+  "Uint16Array",
+  "Int32Array",
+  "Uint32Array",
+  "Float32Array",
+  "Float64Array",
+  "BigInt64Array",
+  "BigUint64Array",
 ];
+
+const ERROR_BUILTIN_NAMES = new _Set<string>([
+  "Error",
+  "TypeError",
+  "RangeError",
+  "SyntaxError",
+  "ReferenceError",
+  "URIError",
+  "EvalError",
+  "AggregateError",
+]);
 
 const OBJECT_PROTO_OVERRIDE_SAFE_KEYS = new _Set<PropertyKey>([
   "constructor",
@@ -2044,6 +2180,16 @@ const OBJECT_PROTO_OVERRIDE_SAFE_KEYS = new _Set<PropertyKey>([
   "hasOwnProperty",
   "isPrototypeOf",
   "propertyIsEnumerable",
+]);
+
+const ERROR_PROTO_OVERRIDE_SAFE_KEYS = new _Set<PropertyKey>([
+  "constructor",
+  "name",
+  "message",
+  // stack is an accessor on V8; lock it directly via lockBuiltinDescriptor.
+  "toString",
+  "valueOf",
+  "toLocaleString",
 ]);
 
 const SUBPROTO_OVERRIDE_SAFE_KEYS = new _Set<PropertyKey>([
@@ -2075,7 +2221,11 @@ function lockBuiltinDescriptor(target: object, key: PropertyKey): void {
 
 function lockOverrideSafeDescriptor(proto: object, key: PropertyKey, lockedProtos: Set<object>): void {
   const desc = _ObjectGetOwnPropertyDescriptor(proto, key);
-  if (!desc || desc.configurable === false || !("value" in desc)) return;
+  if (!desc || desc.configurable === false) return;
+  if (!("value" in desc)) {
+    lockBuiltinDescriptor(proto, key);
+    return;
+  }
   const orig = desc.value;
   _ObjectDefineProperty(proto, key, {
     configurable: false,
@@ -2138,6 +2288,7 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       : null;
 
   const lockedProtos = new _Set<object>();
+  const errorProtos = new _Set<object>();
   const addProtoChain = (start: unknown) => {
     let cur = start;
     while (cur && (typeof cur === "object" || typeof cur === "function")) {
@@ -2150,16 +2301,34 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
 
   if (objectProto) _ReflectApply(_SetAdd, lockedProtos, [objectProto]);
 
-  const ctorsToSeal: object[] = [];
+  const ctorsToSeal = new _Set<object>();
+  const addCtor = (ctor: object) => {
+    if (!_ReflectApply(_SetHas, ctorsToSeal, [ctor])) {
+      _ReflectApply(_SetAdd, ctorsToSeal, [ctor]);
+    }
+  };
   for (let i = 0; i < SANDBOX_LOCKED_BUILTINS.length; i++) {
     const name = SANDBOX_LOCKED_BUILTINS[i];
     const val = target[name];
     if (val == null || (typeof val !== "function" && typeof val !== "object")) continue;
     lockBuiltinDescriptor(target, name);
-    ctorsToSeal[ctorsToSeal.length] = val as object;
+    addCtor(val as object);
+    // Seal shared intrinsic parent constructors such as %TypedArray% (prototype of Uint8Array).
+    const ctorParent = _ObjectGetPrototypeOf(val);
+    if (
+      ctorParent &&
+      typeof ctorParent === "function" &&
+      ctorParent !== functionProto &&
+      ctorParent !== objectProto
+    ) {
+      addCtor(ctorParent);
+    }
     const proto = (val as { prototype?: unknown }).prototype;
     if (proto && (typeof proto === "object" || typeof proto === "function")) {
       addProtoChain(proto);
+      if (_ReflectApply(_SetHas, ERROR_BUILTIN_NAMES, [name])) {
+        _ReflectApply(_SetAdd, errorProtos, [proto as object]);
+      }
     }
   }
 
@@ -2190,6 +2359,15 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       }
     } catch {
       /* ignore non-constructible mock */
+    }
+    try {
+      const strCtor = target.String as { prototype?: Record<PropertyKey, unknown> } | undefined;
+      const strIterFn = strCtor?.prototype?.[_SymbolIterator];
+      if (typeof strIterFn === "function") {
+        sampleIters[sampleIters.length] = _ReflectApply(strIterFn as () => unknown, "", []);
+      }
+    } catch {
+      /* ignore non-iterable mock */
     }
     for (let i = 0; i < sampleIters.length; i++) {
       const iter = sampleIters[i];
@@ -2226,9 +2404,9 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     const overrideSafe =
       proto === objectProto
         ? OBJECT_PROTO_OVERRIDE_SAFE_KEYS
-        : proto === arrayProto || proto === functionProto
-          ? SUBPROTO_OVERRIDE_SAFE_KEYS
-          : null;
+        : _ReflectApply(_SetHas, errorProtos, [proto])
+          ? ERROR_PROTO_OVERRIDE_SAFE_KEYS
+          : SUBPROTO_OVERRIDE_SAFE_KEYS;
     const keys = _ReflectOwnKeys(proto);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
@@ -2241,8 +2419,7 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     _ObjectPreventExtensions(proto);
   }
 
-  for (let i = 0; i < ctorsToSeal.length; i++) {
-    const ctor = ctorsToSeal[i];
+  for (const ctor of ctorsToSeal) {
     const keys = _ReflectOwnKeys(ctor);
     for (let j = 0; j < keys.length; j++) {
       lockBuiltinDescriptor(ctor, keys[j]);

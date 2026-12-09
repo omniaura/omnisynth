@@ -15,7 +15,7 @@ import { ROOT, openRenderHost, type RenderHost } from "./browser.ts";
 import { DEFAULT_COMPOSE_MODEL, TASTE_QUERIES, chat, credits, resolveRouterCredential, saveMemory, searchTaste, tasteToText, type ChatMessage, type ToolCall, type ToolDefinition } from "./ditto.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { checkStrudel, renderInput, songLength, validateSong, type CheckReport } from "./render.ts";
-import { BANK_PRESETS, directiveBanks, resolveBanks, urlPolicy } from "./samples.ts";
+import { BANK_PRESETS, directiveBanks, resolveBanks, stripDirectiveBanks, urlPolicy } from "./samples.ts";
 
 export interface ComposeOptions {
   brief: string;
@@ -226,7 +226,9 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
           if (payload.length > maxPayloadLength) return `Error: payload exceeds maximum of ${maxPayloadLength} characters.`;
           if (name === "check_strudel" || name === "check_song" || name === "submit") {
             report.checks++;
-            const checked = isStrudel ? await checkStrudel(payload, { host, seed: opts.seed, meter: opts.meter, samples: banksFor(payload), cycles: 16 }) : await checkSongJson(payload, host!, opts.seed ?? 0);
+            const checked = isStrudel
+              ? await checkStrudel(stripDirectiveBanks(payload), { host, seed: opts.seed, meter: opts.meter, samples: banksFor(payload), cycles: 16 })
+              : await checkSongJson(payload, host!, opts.seed ?? 0);
             const errors = ("errors" in checked && Array.isArray(checked.errors) ? checked.errors : []) as string[];
             if (!checked.ok) {
               if (lastErrors === 0) report.repairs++;
@@ -254,7 +256,7 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
             const file = join(scratch, `preview-${report.previews}.wav`);
             let input: { kind: "strudel"; code: string; source: string } | { kind: "tone"; song: SongFile; source: string };
             if (isStrudel) {
-              input = { kind: "strudel" as const, code: payload, source: "preview" };
+              input = { kind: "strudel" as const, code: stripDirectiveBanks(payload), source: "preview" };
             } else {
               const song = JSON.parse(payload) as SongFile;
               const v = validateSong(song, tone!.all);
@@ -287,24 +289,27 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
     const { text, title, notes } = final as { text: string; title: string; notes: string };
     report.title = title;
     report.notes = notes;
+    let written: string;
     if (isStrudel) {
       const safeModel = model.replace(/[\r\n\u2028\u2029]+/g, " ");
       const header = [`// ${title.replace(/[\r\n\u2028\u2029]+/g, " ")}`, `// omnisynth compose · Ditto Router (${safeModel})`, `// brief: ${opts.brief.replace(/\s+/g, " ").slice(0, 200)}`].join("\n");
-      // Bank directives first, so later renders of the saved file resolve the same banks.
+      // Bank directives first, so later renders of the saved file resolve the same banks;
+      // strip raw model-written `// @samples` directives so untrusted URLs never persist.
       const bankList = [...new Set(banksFor(text).map((b) => b.replace(/[\r\n\u2028\u2029\x00-\x1f]+/g, "").trim()).filter(Boolean))];
       const banks = bankList.length ? `// @samples ${bankList.join(",")}\n` : "";
-      writeOutputFileAtomic(opts.out, `${banks}${header}\n${text.trim()}\n`);
+      written = `${banks}${header}\n${stripDirectiveBanks(text).trim()}\n`;
+      writeOutputFileAtomic(opts.out, written);
     } else {
       const song = JSON.parse(text) as SongFile;
-      writeOutputFileAtomic(opts.out, JSON.stringify({ ...song, name: song.name || title }, null, 2) + "\n");
+      written = JSON.stringify({ ...song, name: song.name || title }, null, 2) + "\n";
+      writeOutputFileAtomic(opts.out, written);
     }
     report.out = opts.out;
     report.ok = true;
     if (opts.render) {
       try {
-        const code = readFileSync(opts.out, "utf8");
-        const input = isStrudel ? { kind: "strudel" as const, code, source: opts.out } : { kind: "tone" as const, song: JSON.parse(code) as SongFile, source: opts.out };
-        const rendered = await renderInput(input, { out: opts.render, seconds: opts.seconds, seed: opts.seed, host, samples: banksFor(code), normalize: opts.normalize ?? -14, fadeOut: Math.min(4, opts.seconds / 10) });
+        const input = isStrudel ? { kind: "strudel" as const, code: written, source: opts.out } : { kind: "tone" as const, song: JSON.parse(written) as SongFile, source: opts.out };
+        const rendered = await renderInput(input, { out: opts.render, seconds: opts.seconds, seed: opts.seed, host, samples: banksFor(written), normalize: opts.normalize ?? -14, fadeOut: Math.min(4, opts.seconds / 10) });
         report.render = rendered;
         if (rendered.ok) report.analyze = analyzeFile(opts.render, 2);
         else {

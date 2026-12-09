@@ -628,4 +628,77 @@ describe("importSong validation", () => {
       for (const id of createdIds) delete INSTRUMENT_PRESETS[id];
     }
   });
+
+  test("resolveParam/setParam enforce node-aware PluckSynth resonance, block Reverb IR regeneration params, and clamp/round PitchShift/Chebyshev/Freeverb/Compressor", () => {
+    const eng = new AudioEngine();
+    const sets: Array<{ node: string; payload: Record<string, unknown> }> = [];
+    const makeNode = (name: string, props: Record<string, unknown>) => ({
+      name,
+      ...props,
+      get: () => ({ ...props }),
+      set: (payload: Record<string, unknown>) => {
+        sets.push({ node: name, payload });
+        Object.assign(props, payload);
+      },
+    });
+
+    const pluckSynth = makeNode("PluckSynth", { resonance: 0.7, dampening: 4000 });
+    const metalSynth = makeNode("MetalSynth", { resonance: 4000 });
+    const reverbFx = makeNode("Reverb", { decay: 2.5, preDelay: 0.01, wet: { value: 0.3 } });
+    const pitchShiftFx = makeNode("PitchShift", { windowSize: 0.1, pitch: 0, wet: { value: 0.5 } });
+    const chebyFx = makeNode("Chebyshev", { order: 3, wet: { value: 0.3 } });
+    const freeverbFx = makeNode("Freeverb", { roomSize: { value: 0.7 }, wet: { value: 0.3 } });
+    const compFx = makeNode("Compressor", { attack: { value: 0.003 }, release: { value: 0.25 } });
+    const chorusFx = makeNode("Chorus", { delayTime: 3.5, wet: { value: 0.4 } });
+
+    (eng.tracks as unknown as Map<string, unknown>).set("pluck", {
+      synth: pluckSynth,
+      fxSlots: [reverbFx, pitchShiftFx, chebyFx, freeverbFx, compFx, chorusFx],
+      channel: { volume: { value: 0 } },
+      panner: { pan: { value: 0 } },
+      config: { id: "pluck", volume: 0, pan: 0 },
+    });
+    (eng.tracks as unknown as Map<string, unknown>).set("metal", {
+      synth: metalSynth,
+      fxSlots: [],
+      channel: { volume: { value: 0 } },
+      panner: { pan: { value: 0 } },
+      config: { id: "metal", volume: 0, pan: 0 },
+    });
+
+    // 1. PluckSynth resonance clamps to NormalRange [0, 0.99] instead of MetalSynth's [50, 8000].
+    const pluckResHandle = eng.resolveParam("pluck.synth.resonance");
+    assert.ok(pluckResHandle);
+    assert.equal(pluckResHandle!.min, 0);
+    assert.equal(pluckResHandle!.max, 0.99);
+    assert.equal(eng.setParam("pluck.synth.resonance", 8000), 0.99);
+    assert.equal(eng.setParam("pluck.synth.resonance", 0.5), 0.5);
+
+    const metalResHandle = eng.resolveParam("metal.synth.resonance");
+    assert.ok(metalResHandle);
+    assert.equal(metalResHandle!.min, 50);
+    assert.equal(metalResHandle!.max, 8000);
+
+    // 2. Tone.Reverb decay & preDelay are blocked from runtime modulation/setParam; wet stays modulatable.
+    assert.equal(eng.resolveParam("pluck.fx.0.decay"), null, "Reverb.decay must be blocked to prevent OfflineAudioContext regeneration DoS");
+    assert.equal(eng.resolveParam("pluck.fx.0.preDelay"), null, "Reverb.preDelay must be blocked to prevent OfflineAudioContext regeneration DoS");
+    assert.ok(eng.resolveParam("pluck.fx.0.wet"), "Reverb.wet must remain modulatable");
+
+    // 3. PitchShift.windowSize clamps to [0.03, 0.1] so 0 cannot trigger 1.2 / 0 === Infinity.
+    assert.equal(eng.setParam("pluck.fx.1.windowSize", 0), 0.03);
+    assert.equal(eng.setParam("pluck.fx.1.windowSize", 10), 0.1);
+
+    // 4. Chebyshev.order clamps to [1, 100] and rounds to an integer so Tone's assert(Number.isInteger) never throws.
+    assert.equal(eng.setParam("pluck.fx.2.order", 2.7), 3);
+    assert.equal(eng.setParam("pluck.fx.2.order", 0), 1);
+    assert.equal(eng.setParam("pluck.fx.2.order", 9999), 100);
+    assert.equal(sets.at(-1)?.payload.order, 100);
+
+    // 5. Freeverb.roomSize <= 0.99, Compressor attack <= 1 / release <= 5, Chorus delayTime in [2, 20].
+    assert.equal(eng.setParam("pluck.fx.3.roomSize", 1.5), 0.99);
+    assert.equal(eng.setParam("pluck.fx.4.attack", 5), 1);
+    assert.equal(eng.setParam("pluck.fx.4.release", 12), 5);
+    assert.equal(eng.setParam("pluck.fx.5.delayTime", 0), 2);
+    assert.equal(eng.setParam("pluck.fx.5.delayTime", 50), 20);
+  });
 });

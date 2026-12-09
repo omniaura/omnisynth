@@ -171,9 +171,38 @@ const PARAM_RANGES: Record<string, [number, number]> = {
   bpm: [40, 300],
   gain: [0, 2],
   maxPolyphony: [1, 32],
+  order: [1, 100],
+  windowSize: [0.03, 0.1],
+  roomSize: [0, 0.99],
+  pitch: [-48, 48],
+  sensitivity: [-40, 0],
+  smoothing: [0.001, 1],
+  lowFrequency: [20, 5000],
+  highFrequency: [500, 20000],
+  width: [0, 1],
 };
 
-function rangeFor(name: string): [number, number] {
+const INTEGER_PARAMS = new Set(["order", "bits", "count", "maxPolyphony"]);
+
+function isReverbNode(node: unknown): boolean {
+  return Boolean(node && typeof node === "object" && (node instanceof Tone.Reverb || (node as { name?: unknown }).name === "Reverb"));
+}
+
+function rangeFor(name: string, node?: unknown): [number, number] {
+  const nodeName = node && typeof node === "object" && typeof (node as { name?: unknown }).name === "string" ? (node as { name: string }).name : "";
+  if (name === "resonance" && (nodeName === "PluckSynth" || nodeName === "LowpassCombFilter" || node instanceof Tone.PluckSynth)) {
+    return [0, 0.99];
+  }
+  if (nodeName === "Compressor" || node instanceof Tone.Compressor) {
+    if (name === "attack") return [0, 1];
+    if (name === "release") return [0.01, 5];
+  }
+  if (name === "delayTime" && (nodeName === "Chorus" || node instanceof Tone.Chorus)) {
+    return [2, 20];
+  }
+  if (name === "threshold" && (nodeName === "Gate" || node instanceof Tone.Gate)) {
+    return [-100, 0];
+  }
   return Object.hasOwn(PARAM_RANGES, name) ? PARAM_RANGES[name] : [0, 1];
 }
 
@@ -727,7 +756,7 @@ export class AudioEngine {
         return n;
       }
       case "freeverb": {
-        const n = new Tone.Freeverb(clampFinite(fx.roomSize, 0.7, 0, 1), clampFinite(fx.dampening, 3000, 20, 20000));
+        const n = new Tone.Freeverb(clampFinite(fx.roomSize, 0.7, 0, 0.99), clampFinite(fx.dampening, 3000, 20, 20000));
         wet(n);
         return n;
       }
@@ -929,7 +958,7 @@ export class AudioEngine {
     }
   }
 
-  private signalHandle(path: string, sig: Tone.Signal<"number">, min: number, max: number, unit?: string, mirror?: (v: number) => void): ParamHandle {
+  private signalHandle(path: string, sig: Tone.Signal<"number">, min: number, max: number, unit?: string, mirror?: (v: number) => void, integer = false): ParamHandle {
     return {
       path,
       signal: sig,
@@ -939,8 +968,9 @@ export class AudioEngine {
       get: () => sig.value as number,
       set: (v, ramp) => {
         if (!Number.isFinite(v)) return;
-        const c = Math.max(min, Math.min(max, v));
-        if (ramp && Number.isFinite(ramp) && ramp > 0 && typeof sig.rampTo === "function") sig.rampTo(c, Math.min(ramp, 30));
+        const clamped = Math.max(min, Math.min(max, v));
+        const c = integer ? Math.round(clamped) : clamped;
+        if (!integer && ramp && Number.isFinite(ramp) && ramp > 0 && typeof sig.rampTo === "function") sig.rampTo(c, Math.min(ramp, 30));
         else sig.value = c;
         mirror?.(c);
       },
@@ -951,7 +981,11 @@ export class AudioEngine {
   private nodeHandle(path: string, node: Tone.ToneAudioNode, rest: string[]): ParamHandle | null {
     if (rest.length === 0 || rest.length > 6 || !rest.every(isSafeParamSegment)) return null;
     const leaf = rest[rest.length - 1];
-    const [min, max] = rangeFor(leaf);
+    // Tone.Reverb's decay/preDelay setters synchronously spawn an OfflineAudioContext noise render on every write;
+    // block them from runtime modulation/automation/setParam to prevent IR-regeneration CPU/OOM floods (Reverb.wet stays modulatable).
+    if (isReverbNode(node) && rest.length === 1 && (leaf === "decay" || leaf === "preDelay")) return null;
+    const [min, max] = rangeFor(leaf, node);
+    const integer = INTEGER_PARAMS.has(leaf);
     // 1. Direct object walk for Signals/Params (e.g. filter.frequency, wet, feedback, detune).
     let obj: unknown = node;
     for (const seg of rest) {
@@ -968,10 +1002,10 @@ export class AudioEngine {
       }
     }
     if (obj && typeof obj === "object" && "value" in (obj as Record<string, unknown>) && typeof (obj as { value: unknown }).value === "number") {
-      return this.signalHandle(path, obj as Tone.Signal<"number">, min, max);
+      return this.signalHandle(path, obj as Tone.Signal<"number">, min, max, undefined, undefined, integer);
     }
     if (typeof obj === "number") {
-      // Plain numeric property (e.g. Reverb.decay, PolySynth maxPolyphony); set via node.set when possible.
+      // Plain numeric property (e.g. PolySynth maxPolyphony, Chebyshev order); set via node.set when possible.
       const holder = node as unknown as { set?: (o: Record<string, unknown>) => void; get?: () => Record<string, unknown> };
       return {
         path,
@@ -980,7 +1014,8 @@ export class AudioEngine {
         get: () => Number(readPath(holder.get ? holder.get() : (node as unknown as Record<string, unknown>), rest) ?? 0),
         set: (v) => {
           if (!Number.isFinite(v)) return;
-          const c = Math.max(min, Math.min(max, v));
+          const clamped = Math.max(min, Math.min(max, v));
+          const c = integer ? Math.round(clamped) : clamped;
           if (holder.set) holder.set(nest(rest, c));
           else writePath(node as unknown as Record<string, unknown>, rest, c);
         },
@@ -999,7 +1034,9 @@ export class AudioEngine {
           get: () => Number(readPath(holder.get!(), rest) ?? 0),
           set: (v) => {
             if (!Number.isFinite(v)) return;
-            holder.set!(nest(rest, Math.max(min, Math.min(max, v))));
+            const clamped = Math.max(min, Math.min(max, v));
+            const c = integer ? Math.round(clamped) : clamped;
+            holder.set!(nest(rest, c));
           },
         };
       }
@@ -1051,7 +1088,9 @@ export class AudioEngine {
     if (!Number.isFinite(value)) throw new Error("parameter value must be a finite number");
     const h = this.resolveParam(path);
     if (!h) throw new Error(`unknown parameter "${path}"`);
-    const c = Math.max(h.min, Math.min(h.max, value));
+    const leaf = path.slice(path.lastIndexOf(".") + 1);
+    const clamped = Math.max(h.min, Math.min(h.max, value));
+    const c = INTEGER_PARAMS.has(leaf) ? Math.round(clamped) : clamped;
     h.set(c, ramp);
     this.emitChange();
     return c;

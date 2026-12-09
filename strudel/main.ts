@@ -173,10 +173,6 @@ let inBoundedQuery = false;
 // Seal Web Audio constructors, prototypes, and EventTarget listener hooks after all host
 // wrappers (`installAudioAllocationGuards`, `createReverb`) are installed.
 lockWebAudioPrototypes();
-// Lock JS built-in constructors, prototypes (including Object.prototype, Array/Map/Set/WeakRef/
-// Promise/Function), and iterator prototypes so untrusted Strudel code cannot steal the host
-// AudioContext or live AudioNodes through WeakRef replacement, prototype pollution, or built-in hooks.
-lockSandboxBuiltins();
 
 const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420"]);
 function initialReplyOrigin(): string {
@@ -457,6 +453,10 @@ const initialization = initStrudel({
     sanitizedScopeOverrides: scopeOverrides,
   });
   hardenSuperdoughSoundMap(capturedSoundMap, { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap });
+  // Seal JS built-in constructors, prototypes (including String.prototype after initStrudel's
+  // miniAllStrings(), Object/Array/Map/Set/WeakRef/Promise/Function/Number/RegExp/Math/JSON/Error/TypedArray),
+  // and iterator prototypes before ready is signaled or any untrusted Strudel code executes.
+  lockSandboxBuiltins();
   // Guard scheduler.cps against runaway tempo from both setcps() and per-hap .cps() values.
   if (repl?.scheduler) {
     let safeCps = _isFinite(repl.scheduler.cps) && repl.scheduler.cps > 0 && repl.scheduler.cps <= MAX_STRUDEL_CPS ? repl.scheduler.cps : 0.5;

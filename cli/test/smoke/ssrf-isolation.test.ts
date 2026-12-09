@@ -3640,11 +3640,14 @@ test("render host locks superdough/worklet/UI bypass globals and resists WeakRef
           code: `
             try { Object.defineProperty(globalThis, 'WeakRef', { value: function() { throw new Error('hijacked'); }, configurable: false, writable: false }); } catch {}
             globalThis.setTimeout = () => 0;
-            Promise.allSettled = () => new Promise(() => {});
+            try { Promise.allSettled = () => new Promise(() => {}); } catch {}
             performance.now = () => 0;
-            Array.prototype.find = () => undefined;
-            Array.prototype.includes = () => true;
-            Map.prototype.get = () => undefined;
+            try { Array.prototype.find = () => undefined; } catch {}
+            try { Array.prototype.includes = () => true; } catch {}
+            try { Map.prototype.get = () => undefined; } catch {}
+            if (Promise.allSettled.toString().indexOf('native code') === -1) throw new Error('PROMISE_ALLSETTLED_MUTATED');
+            if (Array.prototype.find.toString().indexOf('native code') === -1) throw new Error('ARRAY_FIND_MUTATED');
+            if (Map.prototype.get.toString().indexOf('native code') === -1) throw new Error('MAP_GET_MUTATED');
             const p = note("c3 e3 g3 b3").s("sine");
             const proto = Object.getPrototypeOf(p);
             for (const m of ['play', 'supradough', 'dough', 'rawdsp', 'soundfont']) {
@@ -3755,6 +3758,54 @@ test("Desktop Strudel frame locks strudelScope/worklet/AudioContext-leak globals
     });
     assert.deepEqual(leaked, [], `leaked or configurable desktop Strudel globals: ${leaked.join(", ")}`);
 
+    // 1b. Verify desktop Strudel iframe seals WeakRef, Object.prototype, built-in collection prototypes/iterators,
+    //     and clamps BaseAudioContext.prototype.adjustLength against CPU hangs and forged IR objects.
+    const desktopLockdown = await frame.evaluate(() => {
+      "use strict";
+      const tryMut = (fn: () => void): boolean => {
+        try {
+          fn();
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const wrDesc = Object.getOwnPropertyDescriptor(globalThis, "WeakRef");
+      const anyMut =
+        tryMut(() => { (globalThis as Record<string, unknown>).WeakRef = class {}; }) ||
+        tryMut(() => { (WeakRef.prototype as unknown as Record<string, unknown>).deref = () => undefined; }) ||
+        tryMut(() => { Object.defineProperty(Object.prototype, "5", { get() { return {}; } }); }) ||
+        tryMut(() => { (Array.prototype as unknown as Record<string, unknown>).forEach = () => {}; }) ||
+        tryMut(() => { (Map.prototype as unknown as Record<string, unknown>).set = () => new Map(); }) ||
+        tryMut(() => { (Object as unknown as Record<string, unknown>).values = () => []; }) ||
+        tryMut(() => { (Object.getPrototypeOf(new Map().entries()) as Record<string, unknown>).next = () => ({ done: true }); }) ||
+        tryMut(() => { (Promise as unknown as Record<string, unknown>).race = () => new Promise(() => {}); });
+      const ac = new OfflineAudioContext(1, 128, 44100) as OfflineAudioContext & {
+        adjustLength: (d: number, b: unknown, s?: number, o?: number) => AudioBuffer;
+      };
+      const t0 = performance.now();
+      const buf = ac.adjustLength(1e9, ac.createBuffer(1, 1, 44100));
+      const adjustMs = Math.round(performance.now() - t0);
+      let fakeIrRejected = false;
+      try {
+        ac.adjustLength(10, { sampleRate: 1e9, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) });
+      } catch {
+        fakeIrRejected = true;
+      }
+      return {
+        weakRefLocked: Boolean(wrDesc && wrDesc.configurable === false && wrDesc.writable === false),
+        anyMut,
+        adjustLen: buf.length,
+        adjustMs,
+        fakeIrRejected,
+      };
+    });
+    assert.equal(desktopLockdown.weakRefLocked, true, "desktop Strudel globalThis.WeakRef must be non-configurable and non-writable");
+    assert.equal(desktopLockdown.anyMut, false, "desktop Strudel built-ins, Object.prototype, WeakRef, and iterators must be sealed");
+    assert.equal(desktopLockdown.adjustLen, 1);
+    assert.ok(desktopLockdown.adjustMs < 500, `desktop Strudel adjustLength must return quickly (took ${desktopLockdown.adjustMs}ms)`);
+    assert.equal(desktopLockdown.fakeIrRejected, true, "desktop Strudel adjustLength must reject forged non-AudioBuffer IR objects");
+
     // 2. Clobbering Promise.race, Promise.prototype.then, and setTimeout in eval #1 must NOT wedge eval #2.
     const evalResults = await page.evaluate(async () => {
       const fw = (document.getElementById("f") as HTMLIFrameElement).contentWindow!;
@@ -3774,7 +3825,8 @@ test("Desktop Strudel frame locks strudelScope/worklet/AudioContext-leak globals
       const first = await runEval(
         1,
         `
-        Promise.race = () => new Promise(() => {});
+        try { Promise.race = () => new Promise(() => {}); } catch {}
+        if (Promise.race.toString().indexOf('native code') === -1) throw new Error('PROMISE_RACE_MUTATED');
         globalThis.setTimeout = () => 0;
         const p = s("sbd");
         const proto = Object.getPrototypeOf(p);

@@ -23,10 +23,15 @@ const _MathTrunc = Math.trunc;
 const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ObjectHasOwn = Object.hasOwn;
+const _ObjectIsExtensible = Object.isExtensible;
 const _ObjectKeys = Object.keys;
+const _ObjectPreventExtensions = Object.preventExtensions;
 const _ReflectApply = Reflect.apply;
 const _ReflectDeleteProperty = Reflect.deleteProperty;
+const _ReflectOwnKeys = Reflect.ownKeys;
+const _RegExpTest = RegExp.prototype.test;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringSplit = String.prototype.split;
 const _StringStartsWith = String.prototype.startsWith;
@@ -34,6 +39,7 @@ const _StringSlice = String.prototype.slice;
 const _PromiseResolve = Promise.resolve.bind(Promise);
 const _PromiseThen = Promise.prototype.then;
 const _Set = Set;
+const _SetAdd = Set.prototype.add;
 const _SetHas = Set.prototype.has;
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
@@ -134,6 +140,135 @@ const UNSAFE_OBJECT_KEYS = new _Set<string>(["__proto__", "constructor", "protot
 const BLOCKED_HAP_KEY_SET = new _Set<string>(BLOCKED_STRUDEL_HAP_KEYS);
 const SYNTH_PARTIAL_SOUNDS = new _Set<string>(["triangle", "tri", "square", "sqr", "sawtooth", "saw", "user"]);
 const ZZFX_SOUNDS = new _Set<string>(["zzfx", "z_sine", "z_sawtooth", "z_triangle", "z_square", "z_tan", "z_noise"]);
+
+/**
+ * Canonical allowlist of Superdough modulatable control targets (matching
+ * `superdough/superdoughdata.mjs`, excluding `byteBeatStartTime`). Restricting
+ * `lfo`/`env`/`bmod` `control` and `subControl` to this allowlist prevents
+ * arbitrary prototype-chain property lookups inside `superdough/modulators.mjs`.
+ */
+export const ALLOWED_STRUDEL_MODULATOR_CONTROLS: readonly string[] = [
+  "stretch",
+  "gain",
+  "postgain",
+  "pan",
+  "tremolo",
+  "tremolosync",
+  "tremolodepth",
+  "tremoloskew",
+  "tremolophase",
+  "tremoloshape",
+  "lfo",
+  "lfo_rate",
+  "lfo_sync",
+  "lfo_depth",
+  "lfo_depthabs",
+  "lfo_skew",
+  "lfo_curve",
+  "lfo_dcoffset",
+  "env",
+  "env_attack",
+  "env_decay",
+  "env_sustain",
+  "env_release",
+  "bmod",
+  "bmod_depth",
+  "bmod_depthabs",
+  "cutoff",
+  "resonance",
+  "lprate",
+  "lpsync",
+  "lpdepth",
+  "lpdepthfrequency",
+  "lpshape",
+  "lpdc",
+  "lpskew",
+  "hcutoff",
+  "hresonance",
+  "hprate",
+  "hpsync",
+  "hpdepth",
+  "hpdepthfrequency",
+  "hpshape",
+  "hpdc",
+  "hpskew",
+  "bandf",
+  "bandq",
+  "bprate",
+  "bpsync",
+  "bpdepth",
+  "bpdepthfrequency",
+  "bpshape",
+  "bpdc",
+  "bpskew",
+  "vowel",
+  "coarse",
+  "crush",
+  "shape",
+  "shapevol",
+  "distort",
+  "distortvol",
+  "distorttype",
+  "compressor",
+  "compressorRatio",
+  "compressorKnee",
+  "compressorAttack",
+  "compressorRelease",
+  "phaserrate",
+  "phasersweep",
+  "phasercenter",
+  "phaserdepth",
+  "delay",
+  "delaytime",
+  "delayfeedback",
+  "delaysync",
+  "dry",
+  "room",
+  "djf",
+  "busgain",
+  "s",
+  "detune",
+  "wt",
+  "warp",
+  "freq",
+  "note",
+  "wtdc",
+  "wtskew",
+  "wtrate",
+  "wtsync",
+  "wtdepth",
+  "warpdc",
+  "warpskew",
+  "warprate",
+  "warpsync",
+  "warpdepth",
+  "fmi",
+  "fmi2",
+  "fmi3",
+  "fmi4",
+  "fmi5",
+  "fmi6",
+  "fmi7",
+  "fmi8",
+  "fmh",
+  "fmh2",
+  "fmh3",
+  "fmh4",
+  "fmh5",
+  "fmh6",
+  "fmh7",
+  "fmh8",
+  "pw",
+  "pwrate",
+  "pwsweep",
+  "vib",
+  "vibmod",
+  "spread",
+  "transient",
+];
+const ALLOWED_MODULATOR_CONTROL_SET = new _Set<string>(ALLOWED_STRUDEL_MODULATOR_CONTROLS);
+const MODULATOR_PREFIX_SET = new _Set<string>(["lfo", "env", "bmod"]);
+const SAFE_MODULATOR_ID_RE = /^[A-Za-z0-9-]+$/;
 const ZZFX_TIME_INDICES: readonly [number, number][] = [
   [3, 0],   // attack
   [4, 0],   // sustain
@@ -606,9 +741,30 @@ function clampFinite(raw: unknown, min: number, max: number, fallback: number): 
   return _MathMax(min, _MathMin(max, n));
 }
 
-function isSafeControlIdentifier(raw: unknown): raw is string {
-  if (typeof raw !== "string" || !raw || raw.length > MAX_MODULATOR_CONTROL_LENGTH) return false;
-  return !_ReflectApply(_SetHas, UNSAFE_OBJECT_KEYS, [raw]);
+function parseAllowedModulatorControl(raw: unknown): { control: string; base: string } | null {
+  if (typeof raw !== "string" || !raw || raw.length > MAX_MODULATOR_CONTROL_LENGTH) return null;
+  if (_ReflectApply(_SetHas, UNSAFE_OBJECT_KEYS, [raw])) return null;
+  if (_ReflectApply(_SetHas, ALLOWED_MODULATOR_CONTROL_SET, [raw])) {
+    const parts = _ReflectApply(_StringSplit, raw, ["_"]) as string[];
+    return { control: raw, base: parts[0] };
+  }
+  const parts = _ReflectApply(_StringSplit, raw, ["_"]) as string[];
+  if (
+    parts.length === 2 &&
+    _ReflectApply(_SetHas, MODULATOR_PREFIX_SET, [parts[0]]) &&
+    parts[1].length > 0 &&
+    !_ReflectApply(_SetHas, UNSAFE_OBJECT_KEYS, [parts[1]]) &&
+    (_ReflectApply(_RegExpTest, SAFE_MODULATOR_ID_RE, [parts[1]]) as boolean)
+  ) {
+    return { control: raw, base: parts[0] };
+  }
+  return null;
+}
+
+function isAllowedModulatorSubControl(baseControl: string, rawSub: unknown): rawSub is string {
+  if (typeof rawSub !== "string" || !rawSub || rawSub.length > MAX_MODULATOR_CONTROL_LENGTH) return false;
+  if (_ReflectApply(_SetHas, UNSAFE_OBJECT_KEYS, [rawSub])) return false;
+  return _ReflectApply(_SetHas, ALLOWED_MODULATOR_CONTROL_SET, [`${baseControl}_${rawSub}`]) as boolean;
 }
 
 function isSoundInheritedFromPrototype(
@@ -623,7 +779,11 @@ function isSoundInheritedFromPrototype(
   return (key in sm && !_ObjectHasOwn(sm, key)) || (rawName in sm && !_ObjectHasOwn(sm, rawName));
 }
 
-function sanitizeModulatorBlock(raw: unknown, modKind: "lfo" | "env" | "bmod"): Record<string, unknown> | undefined {
+function sanitizeModulatorBlock(
+  raw: unknown,
+  modKind: "lfo" | "env" | "bmod",
+  fxCount: number,
+): Record<string, unknown> | undefined {
   if (!raw || typeof raw !== "object" || _ArrayIsArray(raw)) return undefined;
   const rec = raw as Record<string, unknown>;
   if (!_ObjectHasOwn(rec, "__ids")) return undefined;
@@ -648,13 +808,21 @@ function sanitizeModulatorBlock(raw: unknown, modKind: "lfo" | "env" | "bmod"): 
       if (_ReflectApply(_SetHas, UNSAFE_OBJECT_KEYS, [pk]) || _ReflectApply(_SetHas, BLOCKED_HAP_KEY_SET, [pk])) continue;
       cleanParams[pk] = pRec[pk];
     }
+    let baseControl = modKind === "lfo" ? "lfo" : "";
     if (_ObjectHasOwn(cleanParams, "control") && cleanParams.control !== undefined) {
-      if (!isSafeControlIdentifier(cleanParams.control)) continue;
-    } else {
+      const parsed = parseAllowedModulatorControl(cleanParams.control);
+      if (!parsed) continue;
+      cleanParams.control = parsed.control;
+      baseControl = parsed.base;
+    } else if (modKind === "lfo") {
       shadowUndefined(cleanParams, "control");
+    } else {
+      continue;
     }
     if (_ObjectHasOwn(cleanParams, "subControl") && cleanParams.subControl !== undefined) {
-      if (!isSafeControlIdentifier(cleanParams.subControl)) deleteAndShadow(cleanParams, "subControl");
+      if (!baseControl || !isAllowedModulatorSubControl(baseControl, cleanParams.subControl)) {
+        deleteAndShadow(cleanParams, "subControl");
+      }
     } else {
       shadowUndefined(cleanParams, "subControl");
     }
@@ -662,7 +830,7 @@ function sanitizeModulatorBlock(raw: unknown, modKind: "lfo" | "env" | "bmod"): 
       const rawFxi = cleanParams.fxi;
       if (rawFxi !== "main") {
         const fi = _Number(rawFxi);
-        if (_isInteger(fi) && fi >= 0 && fi < MAX_STRUDEL_FX_CHAIN) {
+        if (_isInteger(fi) && fi >= 0 && fi < fxCount && fi < MAX_STRUDEL_FX_CHAIN) {
           cleanParams.fxi = fi;
         } else {
           deleteAndShadow(cleanParams, "fxi");
@@ -687,7 +855,7 @@ function sanitizeModulatorBlock(raw: unknown, modKind: "lfo" | "env" | "bmod"): 
   return cleanIds.length > 0 ? block : undefined;
 }
 
-function sanitizeFxEntry(raw: unknown, opts?: SanitizeStrudelHapOptions): Record<string, unknown> | null {
+function sanitizeFxEntry(raw: unknown, fxCount: number, opts?: SanitizeStrudelHapOptions): Record<string, unknown> | null {
   if (!raw || typeof raw !== "object" || _ArrayIsArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
   const entry: Record<string, unknown> = {};
@@ -704,7 +872,7 @@ function sanitizeFxEntry(raw: unknown, opts?: SanitizeStrudelHapOptions): Record
   }
   for (const modKey of ["lfo", "env", "bmod"] as const) {
     if (_ObjectHasOwn(entry, modKey)) {
-      const cleanMod = sanitizeModulatorBlock(entry[modKey], modKey);
+      const cleanMod = sanitizeModulatorBlock(entry[modKey], modKey, fxCount);
       if (cleanMod) entry[modKey] = cleanMod;
       else deleteAndShadow(entry, modKey);
     } else {
@@ -855,14 +1023,24 @@ export function sanitizeStrudelHapValue(
     shadowUndefined(out, BLOCKED_STRUDEL_HAP_KEYS[i]);
   }
 
+  let fxCount = 0;
   if (_ObjectHasOwn(out, "FX")) {
     const rawFx = out.FX;
     if (_ArrayIsArray(rawFx)) {
+      const validRawFx: Record<string, unknown>[] = [];
+      for (let i = 0; i < rawFx.length && validRawFx.length < MAX_STRUDEL_FX_CHAIN; i++) {
+        const candidate = rawFx[i];
+        if (candidate && typeof candidate === "object" && !_ArrayIsArray(candidate)) {
+          validRawFx[validRawFx.length] = candidate as Record<string, unknown>;
+        }
+      }
+      fxCount = validRawFx.length;
       const cleanFx: Record<string, unknown>[] = [];
-      for (let i = 0; i < rawFx.length && cleanFx.length < MAX_STRUDEL_FX_CHAIN; i++) {
-        const entry = sanitizeFxEntry(rawFx[i], opts);
+      for (let i = 0; i < validRawFx.length; i++) {
+        const entry = sanitizeFxEntry(validRawFx[i], fxCount, opts);
         if (entry) cleanFx[cleanFx.length] = entry;
       }
+      fxCount = cleanFx.length;
       out.FX = cleanFx;
     } else {
       out.FX = [];
@@ -870,7 +1048,7 @@ export function sanitizeStrudelHapValue(
   }
   for (const modKey of ["lfo", "env", "bmod"] as const) {
     if (_ObjectHasOwn(out, modKey)) {
-      const cleanMod = sanitizeModulatorBlock(out[modKey], modKey);
+      const cleanMod = sanitizeModulatorBlock(out[modKey], modKey, fxCount);
       if (cleanMod) out[modKey] = cleanMod;
       else deleteAndShadow(out, modKey);
     }
@@ -1464,4 +1642,325 @@ export function wrapStrudelAliasBank(
     ]) as Promise<unknown>;
     return opts.trackPromise ? opts.trackPromise(pending) : pending;
   };
+}
+
+export const MAX_STRUDEL_ADJUST_LENGTH_SECONDS = 20;
+const MAX_STRUDEL_ADJUST_LENGTH_CHANNELS = 32;
+const MAX_STRUDEL_ADJUST_LENGTH_SAMPLES = 32_000_000;
+const MIN_STRUDEL_ADJUST_SAMPLE_RATE = 3000;
+const MAX_STRUDEL_ADJUST_SAMPLE_RATE = 768_000;
+
+export interface GuardSuperdoughAdjustLengthOptions {
+  /** Global object holding `BaseAudioContext` / `AudioBuffer` (defaults to `globalThis`). */
+  target?: Record<string, unknown>;
+  /** Maximum IR duration in seconds (defaults to `MAX_STRUDEL_ADJUST_LENGTH_SECONDS`). */
+  maxSeconds?: number;
+}
+
+/**
+ * Guard Superdough's `BaseAudioContext.prototype.adjustLength` before
+ * `lockWebAudioPrototypes()` seals it:
+ * - Brand-checks `buffer` against `AudioBuffer.prototype` getters (rejecting forged
+ *   plain objects with huge fake `sampleRate` passed directly or via `createReverb(..., ir)`)
+ * - Clamps `duration` to `min(maxSeconds, buffer.length / buffer.sampleRate)` so
+ *   `newLength = buffer.sampleRate * duration` cannot trigger multi-billion-iteration
+ *   synchronous CPU hangs or out-of-bounds loops
+ * - Normalizes `speed` and `offsetAmount` to bounded finite numbers
+ *
+ * Idempotent and safe to call multiple times.
+ */
+export function guardSuperdoughAdjustLength(opts: GuardSuperdoughAdjustLengthOptions = {}): void {
+  const target = opts.target ?? (globalThis as Record<string, unknown>);
+  const maxSeconds =
+    typeof opts.maxSeconds === "number" && _isFinite(opts.maxSeconds) && opts.maxSeconds > 0
+      ? opts.maxSeconds
+      : MAX_STRUDEL_ADJUST_LENGTH_SECONDS;
+  const baseAcCtor = target.BaseAudioContext as { prototype?: Record<string, unknown> } | undefined;
+  const proto = baseAcCtor?.prototype;
+  if (!proto || typeof proto !== "object") return;
+  const desc = _ObjectGetOwnPropertyDescriptor(proto, "adjustLength");
+  if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+  const origAdjustLength = desc.value as (
+    this: unknown,
+    duration: unknown,
+    buffer: unknown,
+    speed?: unknown,
+    offsetAmount?: unknown,
+  ) => unknown;
+
+  const audioBufCtor = target.AudioBuffer as { prototype?: object } | undefined;
+  const audioBufProto = audioBufCtor?.prototype;
+  const srGet = audioBufProto ? _ObjectGetOwnPropertyDescriptor(audioBufProto, "sampleRate")?.get : undefined;
+  const lenGet = audioBufProto ? _ObjectGetOwnPropertyDescriptor(audioBufProto, "length")?.get : undefined;
+  const chGet = audioBufProto ? _ObjectGetOwnPropertyDescriptor(audioBufProto, "numberOfChannels")?.get : undefined;
+
+  _ObjectDefineProperty(proto, "adjustLength", {
+    configurable: false,
+    writable: false,
+    enumerable: desc.enumerable ?? true,
+    value(this: unknown, duration: unknown, buffer: unknown, speed?: unknown, offsetAmount?: unknown) {
+      if (!buffer || typeof buffer !== "object") {
+        throw new _TypeError("BaseAudioContext.adjustLength requires an AudioBuffer.");
+      }
+      const sr = srGet
+        ? _Number(_ReflectApply(srGet, buffer, []))
+        : _Number((buffer as { sampleRate?: unknown }).sampleRate);
+      const len = lenGet
+        ? _Number(_ReflectApply(lenGet, buffer, []))
+        : _Number((buffer as { length?: unknown }).length);
+      const ch = chGet
+        ? _Number(_ReflectApply(chGet, buffer, []))
+        : _Number((buffer as { numberOfChannels?: unknown }).numberOfChannels);
+      if (
+        !_isFinite(sr) ||
+        sr < MIN_STRUDEL_ADJUST_SAMPLE_RATE ||
+        sr > MAX_STRUDEL_ADJUST_SAMPLE_RATE ||
+        !_isFinite(len) ||
+        len < 1 ||
+        len > MAX_STRUDEL_ADJUST_LENGTH_SAMPLES ||
+        !_isFinite(ch) ||
+        ch < 1 ||
+        ch > MAX_STRUDEL_ADJUST_LENGTH_CHANNELS
+      ) {
+        throw new _RangeError("BaseAudioContext.adjustLength buffer dimensions exceed safety limits.");
+      }
+      const maxDur = _MathMin(maxSeconds, len / sr);
+      const safeDuration =
+        duration === undefined
+          ? _MathMin(2, maxDur)
+          : clampFinite(duration, 0, maxDur, _MathMin(2, maxDur));
+      const rawSpeed = speed === undefined ? 1 : _Number(speed);
+      const safeSpeed = _isFinite(rawSpeed) ? rawSpeed : 1;
+      const safeOffset = offsetAmount === undefined ? 0 : clampFinite(offsetAmount, 0, 1, 0);
+      return _ReflectApply(origAdjustLength, this, [safeDuration, buffer, safeSpeed, safeOffset]);
+    },
+  });
+}
+
+const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
+  "Object",
+  "Array",
+  "Map",
+  "Set",
+  "WeakMap",
+  "WeakSet",
+  "WeakRef",
+  "Promise",
+  "Function",
+  "Reflect",
+  "Proxy",
+];
+
+const OBJECT_PROTO_OVERRIDE_SAFE_KEYS = new _Set<PropertyKey>([
+  "constructor",
+  "toString",
+  "valueOf",
+  "toLocaleString",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+]);
+
+const SUBPROTO_OVERRIDE_SAFE_KEYS = new _Set<PropertyKey>([
+  "constructor",
+  "toString",
+  "valueOf",
+  "toLocaleString",
+]);
+
+function lockBuiltinDescriptor(target: object, key: PropertyKey): void {
+  const desc = _ObjectGetOwnPropertyDescriptor(target, key);
+  if (!desc || desc.configurable === false) return;
+  if ("value" in desc) {
+    _ObjectDefineProperty(target, key, {
+      value: desc.value,
+      writable: false,
+      configurable: false,
+      enumerable: desc.enumerable ?? false,
+    });
+  } else {
+    _ObjectDefineProperty(target, key, {
+      get: desc.get,
+      set: desc.set,
+      configurable: false,
+      enumerable: desc.enumerable ?? false,
+    });
+  }
+}
+
+function lockOverrideSafeDescriptor(proto: object, key: PropertyKey, lockedProtos: Set<object>): void {
+  const desc = _ObjectGetOwnPropertyDescriptor(proto, key);
+  if (!desc || desc.configurable === false || !("value" in desc)) return;
+  const orig = desc.value;
+  _ObjectDefineProperty(proto, key, {
+    configurable: false,
+    enumerable: desc.enumerable ?? false,
+    get() {
+      return orig;
+    },
+    set(this: unknown, value: unknown) {
+      if (
+        this === null ||
+        (typeof this !== "object" && typeof this !== "function") ||
+        _ReflectApply(_SetHas, lockedProtos, [this])
+      ) {
+        throw new _TypeError(`Cannot assign to read-only property '${_String(key)}'.`);
+      }
+      _ObjectDefineProperty(this, key, {
+        value,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    },
+  });
+}
+
+export interface LockSandboxBuiltinsOptions {
+  /** Global object to lock down (defaults to `globalThis`; overrideable for isolated unit tests). */
+  target?: Record<string, unknown>;
+  /** Set false in synthetic unit-test harnesses without real Array/Map/Set iterators. */
+  includeIterators?: boolean;
+}
+
+/**
+ * Seal core JavaScript built-in constructors, prototypes, and collection iterator
+ * prototypes in untrusted Strudel sandboxes (`strudel/main.ts`, `cli/render-page/main.ts`):
+ * - Prevents `WeakRef` replacement (desktop Strudel frame) and `WeakRef.prototype.deref`
+ *   hooking from stealing live host `soundHandle`s, `AudioNode`s, or `AudioContext`s
+ * - Makes `Object.prototype` non-extensible and non-configurable (using override-safe
+ *   accessors for `toString`/`valueOf`/`constructor`/etc. so ordinary `obj.toString = fn`
+ *   continues to work without triggering the JS override mistake), closing all
+ *   `Object.prototype` getter/property-pollution leaks in Superdough's plain-object
+ *   maps (`audioController.nodes`/`buses`, `modulators`, `applyFM`, `vowelFormant`)
+ * - Locks `Array`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Promise`, `Function`, `Reflect`,
+ *   `Proxy` constructors (including `Symbol.species` and static methods), their prototypes,
+ *   and `Array`/`Map`/`Set` iterator prototypes so Superdough's internal method calls on
+ *   live `AudioNode`/`Orbit`/`WeakRef` collections cannot be intercepted
+ *
+ * Idempotent and safe to call multiple times.
+ */
+export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void {
+  const target = opts.target ?? (globalThis as Record<string, unknown>);
+  const objectCtor = target.Object as { prototype?: object } | undefined;
+  const objectProto = objectCtor?.prototype && typeof objectCtor.prototype === "object" ? objectCtor.prototype : null;
+  const arrayCtor = target.Array as (new () => { values?: () => unknown }) & { prototype?: object } | undefined;
+  const arrayProto = arrayCtor?.prototype && typeof arrayCtor.prototype === "object" ? arrayCtor.prototype : null;
+  const functionCtor = target.Function as { prototype?: object } | undefined;
+  const functionProto =
+    functionCtor?.prototype && (typeof functionCtor.prototype === "function" || typeof functionCtor.prototype === "object")
+      ? (functionCtor.prototype as object)
+      : null;
+
+  const lockedProtos = new _Set<object>();
+  const addProtoChain = (start: unknown) => {
+    let cur = start;
+    while (cur && (typeof cur === "object" || typeof cur === "function")) {
+      _ReflectApply(_SetAdd, lockedProtos, [cur as object]);
+      if (cur === objectProto) break;
+      cur = _ObjectGetPrototypeOf(cur);
+    }
+  };
+
+  if (objectProto) _ReflectApply(_SetAdd, lockedProtos, [objectProto]);
+
+  const ctorsToSeal: object[] = [];
+  for (let i = 0; i < SANDBOX_LOCKED_BUILTINS.length; i++) {
+    const name = SANDBOX_LOCKED_BUILTINS[i];
+    const val = target[name];
+    if (val == null || (typeof val !== "function" && typeof val !== "object")) continue;
+    lockBuiltinDescriptor(target, name);
+    ctorsToSeal[ctorsToSeal.length] = val as object;
+    const proto = (val as { prototype?: unknown }).prototype;
+    if (proto && (typeof proto === "object" || typeof proto === "function")) {
+      addProtoChain(proto);
+    }
+  }
+
+  if (opts.includeIterators !== false) {
+    const mapCtor = target.Map as (new () => { entries?: () => unknown }) | undefined;
+    const setCtor = target.Set as (new () => { values?: () => unknown }) | undefined;
+    const sampleIters: unknown[] = [];
+    try {
+      if (typeof arrayCtor === "function") {
+        const a = new arrayCtor();
+        if (typeof a?.values === "function") sampleIters[sampleIters.length] = a.values();
+      }
+    } catch {
+      /* ignore non-constructible mock */
+    }
+    try {
+      if (typeof mapCtor === "function") {
+        const m = new mapCtor();
+        if (typeof m?.entries === "function") sampleIters[sampleIters.length] = m.entries();
+      }
+    } catch {
+      /* ignore non-constructible mock */
+    }
+    try {
+      if (typeof setCtor === "function") {
+        const s = new setCtor();
+        if (typeof s?.values === "function") sampleIters[sampleIters.length] = s.values();
+      }
+    } catch {
+      /* ignore non-constructible mock */
+    }
+    for (let i = 0; i < sampleIters.length; i++) {
+      const iter = sampleIters[i];
+      if (iter && typeof iter === "object") {
+        addProtoChain(_ObjectGetPrototypeOf(iter));
+      }
+    }
+  }
+
+  // Ensure Object.prototype.then and Array.prototype.then are locked undefined before preventing extensions.
+  for (const p of [objectProto, arrayProto]) {
+    if (!p) continue;
+    const thenDesc = _ObjectGetOwnPropertyDescriptor(p, "then");
+    if (!thenDesc) {
+      if (_ObjectIsExtensible(p)) {
+        _ObjectDefineProperty(p, "then", {
+          value: undefined,
+          writable: false,
+          configurable: false,
+          enumerable: false,
+        });
+      }
+    } else if (thenDesc.configurable !== false) {
+      _ObjectDefineProperty(p, "then", {
+        value: undefined,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+  }
+
+  for (const proto of lockedProtos) {
+    const overrideSafe =
+      proto === objectProto
+        ? OBJECT_PROTO_OVERRIDE_SAFE_KEYS
+        : proto === arrayProto || proto === functionProto
+          ? SUBPROTO_OVERRIDE_SAFE_KEYS
+          : null;
+    const keys = _ReflectOwnKeys(proto);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (overrideSafe && _ReflectApply(_SetHas, overrideSafe, [k])) {
+        lockOverrideSafeDescriptor(proto, k, lockedProtos);
+      } else {
+        lockBuiltinDescriptor(proto, k);
+      }
+    }
+    _ObjectPreventExtensions(proto);
+  }
+
+  for (let i = 0; i < ctorsToSeal.length; i++) {
+    const ctor = ctorsToSeal[i];
+    const keys = _ReflectOwnKeys(ctor);
+    for (let j = 0; j < keys.length; j++) {
+      lockBuiltinDescriptor(ctor, keys[j]);
+    }
+    _ObjectPreventExtensions(ctor);
+  }
 }

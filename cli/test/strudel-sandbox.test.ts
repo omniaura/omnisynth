@@ -1,11 +1,14 @@
 // Unit tests for shared Strudel / Superdough / Soundfonts scope lockdown.
 import assert from "node:assert/strict";
 import test from "node:test";
+import vm from "node:vm";
 import {
+  ALLOWED_STRUDEL_MODULATOR_CONTROLS,
   BLOCKED_STRUDEL_GLOBALS,
   BLOCKED_STRUDEL_HAP_KEYS,
   BLOCKED_STRUDEL_PATTERN_METHODS,
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
+  MAX_STRUDEL_ADJUST_LENGTH_SECONDS,
   MAX_STRUDEL_ALIASES_PER_BANK,
   MAX_STRUDEL_BUS,
   MAX_STRUDEL_CHANNELS,
@@ -22,7 +25,9 @@ import {
   MAX_STRUDEL_SYNTH_PARTIALS,
   MAX_STRUDEL_UNISON,
   MAX_STRUDEL_ZZFX_SECONDS,
+  guardSuperdoughAdjustLength,
   hardenSuperdoughSoundMap,
+  lockSandboxBuiltins,
   lockdownStrudelPatternPrototype,
   lockdownStrudelScope,
   sanitizeStrudelHapValue,
@@ -779,4 +784,221 @@ test("lockWebAudioPrototypes seals constructors/prototypes and brand-checks Audi
   // Prototype connect remains intact for all other nodes.
   const realGain = new FakeGainNode();
   assert.equal(realGain.connect("dest"), "dest");
+});
+
+test("sanitizeStrudelHapValue allowlists modulator controls/subControls and bounds fxi to actual FX chain length", () => {
+  assert.equal(ALLOWED_STRUDEL_MODULATOR_CONTROLS.includes("cutoff"), true);
+  assert.equal(ALLOWED_STRUDEL_MODULATOR_CONTROLS.includes("byteBeatStartTime"), false);
+
+  // Without FX entries, fxi: 0 is out of bounds and must be stripped; arbitrary/blocked control names must be dropped.
+  const noFx = sanitizeStrudelHapValue({
+    s: "sine",
+    lfo: {
+      __ids: ["ok", "badCtrl", "bb", "modTarget", "badSub"],
+      ok: { control: "cutoff", fxi: 0, rate: 2 },
+      badCtrl: { control: "leakProp", rate: 1 },
+      bb: { control: "byteBeatStartTime", rate: 1 },
+      modTarget: { control: "lfo_1", subControl: "rate", fxi: "main" },
+      badSub: { control: "env_main", subControl: "arbitraryLeak" },
+    },
+    env: {
+      __ids: ["missingCtrl", "validEnv"],
+      missingCtrl: { depth: 1 },
+      validEnv: { control: "gain", fxi: 0 },
+    },
+  });
+  const lfo = noFx.lfo as Record<string, Record<string, unknown>> & { __ids: string[] };
+  assert.deepEqual(lfo.__ids, ["ok", "modTarget", "badSub"]);
+  assert.equal(lfo.ok.fxi, undefined, "fxi: 0 must be stripped when hap has no FX entries");
+  assert.equal(lfo.badCtrl, undefined, "unknown control target must be dropped");
+  assert.equal(lfo.bb, undefined, "byteBeatStartTime control target must be dropped");
+  assert.equal(lfo.modTarget.control, "lfo_1");
+  assert.equal(lfo.modTarget.subControl, "rate");
+  assert.equal(lfo.modTarget.fxi, "main");
+  assert.equal(lfo.badSub.subControl, undefined, "invalid subControl must be stripped");
+
+  const env = noFx.env as Record<string, Record<string, unknown>> & { __ids: string[] };
+  assert.deepEqual(env.__ids, ["validEnv"]);
+  assert.equal(env.validEnv.fxi, undefined);
+
+  // With 1 FX entry, fxi: 0 is preserved while fxi: 1 is stripped.
+  const withFx = sanitizeStrudelHapValue({
+    s: "sine",
+    FX: [{ cutoff: 800 }],
+    lfo: {
+      __ids: ["inRange", "outRange"],
+      inRange: { control: "cutoff", fxi: 0 },
+      outRange: { control: "cutoff", fxi: 1 },
+    },
+  });
+  const withFxLfo = withFx.lfo as Record<string, Record<string, unknown>>;
+  assert.equal(withFxLfo.inRange.fxi, 0);
+  assert.equal(withFxLfo.outRange.fxi, undefined);
+});
+
+test("guardSuperdoughAdjustLength brand-checks AudioBuffer and clamps duration, speed, and offset idempotently", () => {
+  const realBuffers = new WeakSet<object>();
+  class FakeAudioBuffer {
+    readonly #sr: number;
+    readonly #len: number;
+    readonly #ch: number;
+    constructor(ch: number, len: number, sr: number) {
+      this.#ch = ch;
+      this.#len = len;
+      this.#sr = sr;
+      realBuffers.add(this);
+    }
+    get sampleRate() {
+      if (!realBuffers.has(this)) throw new TypeError("Illegal invocation");
+      return this.#sr;
+    }
+    get length() {
+      if (!realBuffers.has(this)) throw new TypeError("Illegal invocation");
+      return this.#len;
+    }
+    get numberOfChannels() {
+      if (!realBuffers.has(this)) throw new TypeError("Illegal invocation");
+      return this.#ch;
+    }
+  }
+  const calls: Array<{ duration: unknown; speed: unknown; offset: unknown }> = [];
+  class FakeBaseAudioContext {
+    adjustLength(duration: unknown, _buffer: unknown, speed?: unknown, offset?: unknown) {
+      calls.push({ duration, speed, offset });
+      return "ok";
+    }
+  }
+  const fakeGlobal: Record<string, unknown> = {
+    AudioBuffer: FakeAudioBuffer,
+    BaseAudioContext: FakeBaseAudioContext,
+  };
+
+  guardSuperdoughAdjustLength({ target: fakeGlobal, maxSeconds: MAX_STRUDEL_ADJUST_LENGTH_SECONDS });
+  // Idempotent second call must not throw.
+  guardSuperdoughAdjustLength({ target: fakeGlobal, maxSeconds: MAX_STRUDEL_ADJUST_LENGTH_SECONDS });
+
+  const ctx = new FakeBaseAudioContext();
+  // Rejects forged plain-object IR buffers with huge fake sampleRate.
+  assert.throws(
+    () => ctx.adjustLength(10, { sampleRate: 1e9, length: 1, numberOfChannels: 1 }),
+    TypeError,
+  );
+  // Clamps duration to min(maxSeconds, buffer.length / buffer.sampleRate), speed to finite, offset to [0, 1].
+  const tiny = new FakeAudioBuffer(1, 100, 44100);
+  ctx.adjustLength(1e9, tiny, Number.POSITIVE_INFINITY, 99);
+  assert.equal(calls.length, 1);
+  assert.ok(Math.abs(Number(calls[0].duration) - 100 / 44100) < 1e-12);
+  assert.equal(calls[0].speed, 1);
+  assert.equal(calls[0].offset, 1);
+
+  // Larger buffer still caps at MAX_STRUDEL_ADJUST_LENGTH_SECONDS.
+  const longBuf = new FakeAudioBuffer(2, 44100 * 60, 44100);
+  ctx.adjustLength(9999, longBuf, -0.5, -2);
+  assert.equal(calls[1].duration, MAX_STRUDEL_ADJUST_LENGTH_SECONDS);
+  assert.equal(calls[1].speed, -0.5);
+  assert.equal(calls[1].offset, 0);
+
+  // Descriptor is non-writable and non-configurable.
+  const desc = Object.getOwnPropertyDescriptor(FakeBaseAudioContext.prototype, "adjustLength");
+  assert.ok(desc && desc.configurable === false && desc.writable === false);
+});
+
+test("lockSandboxBuiltins seals Object/Array/Map/Set/WeakRef/Promise/Function/iterators while preserving override-safety", () => {
+  const realm = vm.createContext({ lockSandboxBuiltins });
+  // Simulate cli/render-page/main.ts installing a GuardedWeakRef subclass before lockSandboxBuiltins().
+  const report = vm.runInContext(
+    `
+    "use strict";
+    const OrigWR = globalThis.WeakRef;
+    class GuardedWeakRef extends OrigWR {}
+    Object.defineProperty(globalThis, "WeakRef", {
+      value: GuardedWeakRef,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+
+    lockSandboxBuiltins({ target: globalThis });
+    // Second call must be idempotent.
+    lockSandboxBuiltins({ target: globalThis });
+
+    const blocked = (fn) => {
+      try {
+        fn();
+        return false;
+      } catch (e) {
+        return Boolean(e && e.name === "TypeError");
+      }
+    };
+
+    // 1. Prototype pollution, accessor injection, and prototype/constructor hooks are all blocked.
+    const checks = {
+      objProtoAdd: blocked(() => { Object.prototype.leak = 1; }),
+      objProtoDefGetter: blocked(() => { Object.defineProperty(Object.prototype, "5", { get() { return 1; } }); }),
+      objProtoToString: blocked(() => { Object.prototype.toString = () => "pwn"; }),
+      objProtoHasOwn: blocked(() => { Object.prototype.hasOwnProperty = () => false; }),
+      objProtoThen: blocked(() => { Object.prototype.then = () => {}; }),
+      arrProtoForEach: blocked(() => { Array.prototype.forEach = () => {}; }),
+      arrProtoPush: blocked(() => { Array.prototype.push = () => 0; }),
+      arrProtoToString: blocked(() => { Array.prototype.toString = () => "pwn"; }),
+      arrSpecies: blocked(() => { Object.defineProperty(Array, Symbol.species, { get() { return Array; } }); }),
+      mapProtoSet: blocked(() => { Map.prototype.set = () => {}; }),
+      mapProtoToString: blocked(() => { Map.prototype.toString = () => "pwn"; }),
+      setProtoAdd: blocked(() => { Set.prototype.add = () => {}; }),
+      weakRefGlobalDesc: (() => {
+        const d = Object.getOwnPropertyDescriptor(globalThis, "WeakRef");
+        try { globalThis.WeakRef = class {}; } catch {}
+        return Boolean(
+          d &&
+          d.configurable === false &&
+          d.writable === false &&
+          globalThis.WeakRef === GuardedWeakRef &&
+          blocked(() => { Object.defineProperty(globalThis, "WeakRef", { value: class {} }); })
+        );
+      })(),
+      weakRefDeref: blocked(() => { OrigWR.prototype.deref = () => null; }),
+      guardedWeakRefDeref: blocked(() => { GuardedWeakRef.prototype.deref = () => null; }),
+      objValues: blocked(() => { Object.values = () => []; }),
+      objEntries: blocked(() => { Object.entries = () => []; }),
+      promiseRace: blocked(() => { Promise.race = () => {}; }),
+      promiseThen: blocked(() => { Promise.prototype.then = () => {}; }),
+      promiseSpecies: blocked(() => { Object.defineProperty(Promise, Symbol.species, { get() { return Promise; } }); }),
+      fnCall: blocked(() => { Function.prototype.call = () => {}; }),
+      fnToString: blocked(() => { Function.prototype.toString = () => "pwn"; }),
+      reflectApply: blocked(() => { Reflect.apply = () => {}; }),
+      mapIterNext: blocked(() => { Object.getPrototypeOf(new Map().entries()).next = () => ({ done: true }); }),
+      arrIterNext: blocked(() => { Object.getPrototypeOf([].values()).next = () => ({ done: true }); }),
+      setIterNext: blocked(() => { Object.getPrototypeOf(new Set().values()).next = () => ({ done: true }); }),
+    };
+
+    // 2. Override-safety: normal objects, arrays, and functions can still assign own toString/valueOf/constructor.
+    const plain = {};
+    plain.toString = () => "custom-plain";
+    plain.valueOf = () => 7;
+    const fn = () => 1;
+    fn.toString = () => "custom-fn";
+    const arr = [1, 2];
+    arr.toString = () => "custom-arr";
+
+    ({
+      checks,
+      overridePlain: plain.toString() === "custom-plain" && plain.valueOf() === 7,
+      overrideFn: fn.toString() === "custom-fn",
+      overrideArr: arr.toString() === "custom-arr",
+    });
+    `,
+    realm,
+  ) as {
+    checks: Record<string, boolean>;
+    overridePlain: boolean;
+    overrideFn: boolean;
+    overrideArr: boolean;
+  };
+
+  for (const [name, passed] of Object.entries(report.checks)) {
+    assert.equal(passed, true, `lockSandboxBuiltins must block ${name}`);
+  }
+  assert.equal(report.overridePlain, true, "plain objects must retain override-safe toString/valueOf");
+  assert.equal(report.overrideFn, true, "functions must retain override-safe toString");
+  assert.equal(report.overrideArr, true, "arrays must retain override-safe toString");
 });

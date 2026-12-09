@@ -460,6 +460,13 @@ export function initScript(seed: number): string {
   if (typeof FontFaceSet !== "undefined") {
     lockDisabledMethod(FontFaceSet.prototype, "add", "FontFaceSet.add");
   }
+  if (typeof History !== "undefined") {
+    lockDisabledMethod(History.prototype, "pushState", "History.pushState");
+    lockDisabledMethod(History.prototype, "replaceState", "History.replaceState");
+    lockDisabledMethod(History.prototype, "go", "History.go");
+    lockDisabledMethod(History.prototype, "back", "History.back");
+    lockDisabledMethod(History.prototype, "forward", "History.forward");
+  }
   const lockNullGetter = (proto, prop) => {
     if (!proto) return;
     const desc = _getOwnProp(proto, prop);

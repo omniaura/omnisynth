@@ -665,6 +665,15 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   if (typeof FontFaceSet !== "undefined") {
     disableMethod(FontFaceSet.prototype, "add", "FontFaceSet.add");
   }
+  // Disable History API URL mutations & session navigation (`history.replaceState`, `pushState`,
+  // `go`, `back`, `forward`) so untrusted frames cannot rewrite their committed frame URL.
+  if (typeof History !== "undefined") {
+    disableMethod(History.prototype, "pushState", "History.pushState");
+    disableMethod(History.prototype, "replaceState", "History.replaceState");
+    disableMethod(History.prototype, "go", "History.go");
+    disableMethod(History.prototype, "back", "History.back");
+    disableMethod(History.prototype, "forward", "History.forward");
+  }
 
   // Defense in depth: lock embedded-context realm accessors (`contentWindow`/`contentDocument`/`getSVGDocument`)
   // to return `null` on all frame/object/embed prototypes.

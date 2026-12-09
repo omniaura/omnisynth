@@ -57,6 +57,7 @@ const _DataView = DataView;
 const _dvGetFloat64 = DataView.prototype.getFloat64;
 const _Float32Array = typeof Float32Array === "function" ? Float32Array : undefined;
 const _SymbolIterator = Symbol.iterator;
+const _SymbolHasInstance = Symbol.hasInstance;
 const _ArrayBufferProto = ArrayBuffer.prototype;
 const _abByteLengthGet = _ObjectGetOwnPropertyDescriptor(_ArrayBufferProto, "byteLength")?.get;
 const _typedArrayProto = typeof Uint8Array !== "undefined" ? (_ObjectGetPrototypeOf(Uint8Array.prototype) as object | null) : null;
@@ -3197,15 +3198,25 @@ export function lockWebAudioPrototypes(opts: LockWebAudioPrototypesOptions = {})
   const target = opts.target ?? (globalThis as Record<string, unknown>);
 
   const lockedProtos = new _Set<object>();
+  const ctorsToSeal: object[] = [];
   for (let i = 0; i < WEB_AUDIO_LOCKED_INTERFACES.length; i++) {
     const name = WEB_AUDIO_LOCKED_INTERFACES[i];
     const ctor = target[name];
     if (typeof ctor !== "function") continue;
     lockOwnDescriptor(target, name);
+    ctorsToSeal[ctorsToSeal.length] = ctor;
     const proto = (ctor as { prototype?: unknown }).prototype;
     if (proto && typeof proto === "object") {
       lockedProtos.add(proto);
     }
+  }
+
+  // Lock Function.prototype[Symbol.hasInstance] so `instanceof` checks on sealed Web Audio
+  // constructors (e.g. `ac instanceof OfflineAudioContext`, `node instanceof AudioNode`) cannot
+  // be intercepted even if `lockWebAudioPrototypes()` runs standalone.
+  const fnCtor = target.Function as { prototype?: object } | undefined;
+  if (fnCtor?.prototype && (typeof fnCtor.prototype === "function" || typeof fnCtor.prototype === "object")) {
+    lockOwnDescriptor(fnCtor.prototype, _SymbolHasInstance);
   }
 
   const lockPrototypeMethodAllowingInstanceOverride = (
@@ -3236,12 +3247,14 @@ export function lockWebAudioPrototypes(opts: LockWebAudioPrototypesOptions = {})
     });
   };
 
-  // Lock EventTarget listener methods so untrusted code cannot hook `node.addEventListener("ended", ...)`
-  // or `context.addEventListener("statechange", ...)` to steal the host AudioContext, while allowing
-  // legitimate instance-level wrappers (e.g. Tone.js / standardized-audio-context) on concrete instances.
+  // Lock EventTarget constructor, prototype (including preventExtensions so untrusted code cannot
+  // install setters like `feedbackGain`/`duration` on EventTarget.prototype to steal live AudioNodes
+  // or the host AudioContext), and listener methods (allowing instance-level overrides on concrete
+  // instances for Tone.js / standardized-audio-context compatibility).
   const eventTargetCtor = target.EventTarget;
   if (typeof eventTargetCtor === "function") {
     lockOwnDescriptor(target, "EventTarget");
+    ctorsToSeal[ctorsToSeal.length] = eventTargetCtor;
     const etProto = (eventTargetCtor as { prototype?: unknown }).prototype;
     if (etProto && typeof etProto === "object") {
       lockOwnDescriptor(etProto, "constructor");
@@ -3254,6 +3267,14 @@ export function lockWebAudioPrototypes(opts: LockWebAudioPrototypesOptions = {})
       };
       lockPrototypeMethodAllowingInstanceOverride(etProto, "addEventListener", isConcreteEventTargetInstance);
       lockPrototypeMethodAllowingInstanceOverride(etProto, "removeEventListener", isConcreteEventTargetInstance);
+      // Chromium exposes EventTarget.prototype.when (Observable API), which collides with
+      // Strudel's `evalScope()` assigning `globalThis.when = ...` on Window (an EventTarget).
+      lockPrototypeMethodAllowingInstanceOverride(etProto, "when", isConcreteEventTargetInstance);
+      const etKeys = _ReflectOwnKeys(etProto);
+      for (let i = 0; i < etKeys.length; i++) {
+        lockOwnDescriptor(etProto, etKeys[i]);
+      }
+      _ObjectPreventExtensions(etProto);
     }
   }
 
@@ -3295,6 +3316,17 @@ export function lockWebAudioPrototypes(opts: LockWebAudioPrototypesOptions = {})
       lockOwnDescriptor(proto, keys[i]);
     }
     _ObjectPreventExtensions(proto);
+  }
+
+  // Seal every Web Audio and EventTarget constructor itself (blocking `Object.defineProperty(Ctor, Symbol.hasInstance, ...)`
+  // and `Object.setPrototypeOf(Ctor, ...)` from intercepting `instanceof` checks on live host contexts/nodes/params).
+  for (let i = 0; i < ctorsToSeal.length; i++) {
+    const ctor = ctorsToSeal[i];
+    const keys = _ReflectOwnKeys(ctor);
+    for (let j = 0; j < keys.length; j++) {
+      lockOwnDescriptor(ctor, keys[j]);
+    }
+    _ObjectPreventExtensions(ctor);
   }
 }
 

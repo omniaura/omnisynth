@@ -4,16 +4,17 @@ import { installUntrustedFrameSandbox } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../shared/graphics-budget.ts";
 import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
+  type GuardedStrudelHap,
   type SuperdoughSoundMapLike,
   hardenSuperdoughSoundMap,
   lockSandboxBuiltins,
   lockdownStrudelScope,
-  sanitizeStrudelHapValue,
+  materializeGuardedStrudelHaps,
   wrapStrudelAliasBank,
   wrapStrudelSamples,
 } from "../shared/strudel-sandbox.ts";
 
-type Hap = { value?: Record<string, unknown> | null; hasOnset?: () => boolean; whole?: { begin?: { valueOf(): number } } };
+type Hap = GuardedStrudelHap;
 type Pattern = { analyze(id: number): Pattern; queryArc(start: number, end: number, controls?: Record<string, unknown>): Hap[] };
 const MAX_STRUDEL_CYCLE_EVENTS = 4096;
 const MAX_STRUDEL_CPS = 32;
@@ -27,7 +28,6 @@ const _String = String;
 const _Error = Error;
 const _isFinite = Number.isFinite;
 const _isSafeInteger = Number.isSafeInteger;
-const _isArray = Array.isArray;
 const _MathMax = Math.max;
 const _MathMin = Math.min;
 const _MathCeil = Math.ceil;
@@ -267,12 +267,27 @@ function guardLivePattern(pattern: Pattern): Pattern {
         activeOpBudget = MAX_STRUDEL_CYCLE_EVENTS * 32;
         activeBudgetError = null;
         try {
-          const haps = _ReflectApply(origQueryArc, this, fwd) as Hap[];
+          const rawHaps = _ReflectApply(origQueryArc, this, fwd);
           const budgetErr = activeBudgetError as PatternSafetyError | null;
           if (budgetErr) return trip(budgetErr.message);
-          if (!_isArray(haps) || haps.length > MAX_STRUDEL_CYCLE_EVENTS) {
-            return trip(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
+          const mat = materializeGuardedStrudelHaps(rawHaps, {
+            maxHaps: MAX_STRUDEL_CYCLE_EVENTS,
+            maxCps: MAX_STRUDEL_CPS,
+            hapOptions: {
+              allowMeterAnalyze: true,
+              getSoundMap: () => capturedSoundMap,
+            },
+          });
+          if (!mat.ok) {
+            if (mat.reason === "cps") {
+              return trip(`Pattern tempo exceeds safety limit (maximum ${MAX_STRUDEL_CPS} cps).`);
+            }
+            if (mat.reason === "limit") {
+              return trip(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
+            }
+            return trip("Pattern event value cannot be sanitized.");
           }
+          const haps = mat.haps;
           const startNum = _Number(start);
           const endNum = _Number(end);
           const sliceSpan = _isFinite(startNum) && _isFinite(endNum) && endNum > startNum ? endNum - startNum : 0;
@@ -281,27 +296,6 @@ function guardLivePattern(pattern: Pattern): Pattern {
           const maxTickOnsets = _MathMin(MAX_STRUDEL_CYCLE_EVENTS, _MathMax(256, _MathCeil(sliceSpan * MAX_STRUDEL_CYCLE_EVENTS * 1.5)));
           if (!onsetTracker.recordTick(startNum, haps, maxTickOnsets)) {
             return trip(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
-          }
-          for (let i = 0; i < haps.length; i++) {
-            const hap = haps[i];
-            const val = hap?.value;
-            if (val && typeof val === "object") {
-              if (val.cps !== undefined) {
-                const c = _Number(val.cps);
-                if (!_isFinite(c) || c <= 0 || c > MAX_STRUDEL_CPS) {
-                  return trip(`Pattern tempo exceeds safety limit (maximum ${MAX_STRUDEL_CPS} cps).`);
-                }
-              }
-              try {
-                const sanitized = sanitizeStrudelHapValue(val, undefined, {
-                  allowMeterAnalyze: true,
-                  getSoundMap: () => capturedSoundMap,
-                });
-                hap.value = sanitized;
-              } catch {
-                return trip("Pattern event value cannot be sanitized.");
-              }
-            }
           }
           return haps;
         } catch (err) {
@@ -354,7 +348,12 @@ const initialization = initStrudel({
     if (activeEvalTicket === null || activeEvalTicket !== generation) {
       throw new PatternSafetyError("Evaluation timed out or was superseded.");
     }
-    if (!pattern || typeof pattern !== "object") {
+    if (
+      !pattern ||
+      typeof pattern !== "object" ||
+      (typeof StrudelPatternCtor === "function" && !(pattern instanceof StrudelPatternCtor)) ||
+      _ObjectGetOwnPropertyDescriptor(pattern, "set") !== undefined
+    ) {
       throw new PatternSafetyError("Code did not produce a Strudel pattern.");
     }
     assertNoCustomThen(pattern);
@@ -410,6 +409,7 @@ const initialization = initStrudel({
     const wrappedSamples = wrapStrudelSamples(origSamples as (...args: unknown[]) => unknown, {
       getSoundMap: () => capturedSoundMap,
       hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
+      fetchRemoteSampleMapJson: true,
       beforeCall: () => {
         if (loaderCallsInEval >= MAX_STRUDEL_LOADER_CALLS_PER_EVAL) {
           throw new _Error(`too many samples() calls (limit ${MAX_STRUDEL_LOADER_CALLS_PER_EVAL})`);
@@ -496,36 +496,46 @@ function queryBounded(pattern: Pattern): Hap[] {
   inBoundedQuery = true;
   try {
     // Probe a 1/32-cycle slice first so runaway fast()/setcps() patterns are stopped before querying a full cycle.
-    const probe = pattern.queryArc(0, 1 / 32);
+    const rawProbe = pattern.queryArc(0, 1 / 32);
     if (activeBudgetError) throw activeBudgetError;
-    if (!_isArray(probe) || probe.length > MAX_STRUDEL_CYCLE_EVENTS) {
-      throw new PatternSafetyError(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
+    const probeMat = materializeGuardedStrudelHaps(rawProbe, {
+      maxHaps: MAX_STRUDEL_CYCLE_EVENTS,
+      maxCps: MAX_STRUDEL_CPS,
+      hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
+    });
+    if (!probeMat.ok) {
+      throw new PatternSafetyError(
+        probeMat.reason === "cps"
+          ? `Pattern tempo exceeds safety limit (maximum ${MAX_STRUDEL_CPS} cps).`
+          : `Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`,
+      );
     }
     let probeOnsets = 0;
-    for (let i = 0; i < probe.length; i++) {
-      const hap = probe[i];
-      if (!hap || typeof hap.hasOnset !== "function" || hap.hasOnset()) {
+    for (let i = 0; i < probeMat.haps.length; i++) {
+      if (probeMat.haps[i].hasOnset()) {
         probeOnsets++;
         if (probeOnsets > MAX_STRUDEL_CYCLE_EVENTS / 32) {
           throw new PatternSafetyError(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
         }
       }
     }
-    const haps = pattern.queryArc(0, 1);
+    const rawHaps = pattern.queryArc(0, 1);
     if (activeBudgetError) throw activeBudgetError;
-    if (!_isArray(haps) || haps.length > MAX_STRUDEL_CYCLE_EVENTS) {
-      throw new PatternSafetyError(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
+    const hapsMat = materializeGuardedStrudelHaps(rawHaps, {
+      maxHaps: MAX_STRUDEL_CYCLE_EVENTS,
+      maxCps: MAX_STRUDEL_CPS,
+      hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
+    });
+    if (!hapsMat.ok) {
+      throw new PatternSafetyError(
+        hapsMat.reason === "cps"
+          ? `Pattern tempo exceeds safety limit (maximum ${MAX_STRUDEL_CPS} cps).`
+          : hapsMat.reason === "value"
+            ? "Pattern event value cannot be sanitized."
+            : `Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`,
+      );
     }
-    for (let i = 0; i < haps.length; i++) {
-      const val = haps[i]?.value;
-      if (val && typeof val === "object" && val.cps !== undefined) {
-        const c = _Number(val.cps);
-        if (!_isFinite(c) || c <= 0 || c > MAX_STRUDEL_CPS) {
-          throw new PatternSafetyError(`Pattern tempo exceeds safety limit (maximum ${MAX_STRUDEL_CPS} cps).`);
-        }
-      }
-    }
-    return haps;
+    return hapsMat.haps;
   } finally {
     inBoundedQuery = prevInBounded;
     activeSpanBudget = prevSpan;

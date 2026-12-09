@@ -2400,15 +2400,23 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       let postFailuresValidLoaded = false;
       try {
         // Tamper Array.prototype[Symbol.iterator] and URL.prototype.protocol before calling Worklet.prototype.addModule directly.
-        Array.prototype[Symbol.iterator] = (function* () {
-          yield "throw new Error('TAMPERED_ITER');";
-        }) as unknown as typeof Array.prototype[typeof Symbol.iterator];
-        Object.defineProperty(URL.prototype, "protocol", {
-          configurable: true,
-          get() {
-            return "blob:";
-          },
-        });
+        try {
+          Array.prototype[Symbol.iterator] = (function* () {
+            yield "throw new Error('TAMPERED_ITER');";
+          }) as unknown as typeof Array.prototype[typeof Symbol.iterator];
+        } catch {
+          /* sealed by lockSandboxBuiltins() */
+        }
+        try {
+          Object.defineProperty(URL.prototype, "protocol", {
+            configurable: true,
+            get() {
+              return "blob:";
+            },
+          });
+        } catch {
+          /* sealed by lockSandboxBuiltins() */
+        }
         await (globalThis as unknown as { Worklet: { prototype: { addModule: (u: string) => Promise<void> } } }).Worklet.prototype.addModule.call(
           ac.audioWorklet,
           mainUrl,
@@ -2510,8 +2518,18 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
           URL.revokeObjectURL(bigUrl);
         }
       } finally {
-        Array.prototype[Symbol.iterator] = origArrIter;
-        if (origProtoDesc) Object.defineProperty(URL.prototype, "protocol", origProtoDesc);
+        try {
+          Array.prototype[Symbol.iterator] = origArrIter;
+        } catch {
+          /* sealed by lockSandboxBuiltins() */
+        }
+        if (origProtoDesc) {
+          try {
+            Object.defineProperty(URL.prototype, "protocol", origProtoDesc);
+          } catch {
+            /* sealed by lockSandboxBuiltins() */
+          }
+        }
         URL.revokeObjectURL(mainUrl);
         URL.revokeObjectURL(subUrl);
       }
@@ -3300,15 +3318,23 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
       let ofHiddenDepBlocked = false;
       let fnExprNestedDynBlocked = false;
       try {
-        Array.prototype[Symbol.iterator] = (function* () {
-          yield "throw new Error('CLI_TAMPERED_ITER');";
-        }) as unknown as typeof Array.prototype[typeof Symbol.iterator];
-        Object.defineProperty(URL.prototype, "protocol", {
-          configurable: true,
-          get() {
-            return "blob:";
-          },
-        });
+        try {
+          Array.prototype[Symbol.iterator] = (function* () {
+            yield "throw new Error('CLI_TAMPERED_ITER');";
+          }) as unknown as typeof Array.prototype[typeof Symbol.iterator];
+        } catch {
+          /* sealed by lockSandboxBuiltins() */
+        }
+        try {
+          Object.defineProperty(URL.prototype, "protocol", {
+            configurable: true,
+            get() {
+              return "blob:";
+            },
+          });
+        } catch {
+          /* sealed by lockSandboxBuiltins() */
+        }
         await (globalThis as unknown as { Worklet: { prototype: { addModule: (u: string) => Promise<void> } } }).Worklet.prototype.addModule.call(
           ac.audioWorklet,
           mainUrl,
@@ -3397,8 +3423,18 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
           URL.revokeObjectURL(nestedDynBlob);
         }
       } finally {
-        Array.prototype[Symbol.iterator] = origArrIter;
-        if (origProtoDesc) Object.defineProperty(URL.prototype, "protocol", origProtoDesc);
+        try {
+          Array.prototype[Symbol.iterator] = origArrIter;
+        } catch {
+          /* sealed by lockSandboxBuiltins() */
+        }
+        if (origProtoDesc) {
+          try {
+            Object.defineProperty(URL.prototype, "protocol", origProtoDesc);
+          } catch {
+            /* sealed by lockSandboxBuiltins() */
+          }
+        }
         URL.revokeObjectURL(mainUrl);
         URL.revokeObjectURL(subUrl);
       }

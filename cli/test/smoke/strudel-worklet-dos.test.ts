@@ -592,6 +592,77 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
     assert.equal(builtinsAndAdjustCheck.fakeReverbIrRejected, true, "createReverb must reject forged non-AudioBuffer IR objects");
     assert.equal(builtinsAndAdjustCheck.modError, null);
     assert.equal(builtinsAndAdjustCheck.modSkipped, 0);
+
+    // 11. Custom Hap accessor/ensureObjectValue/Proxy-array bypasses, Pattern.prototype visual/trigger/register
+    //     surfaces, and Web Platform built-in (fetch/Response/URL) tampering are blocked in the render host.
+    const hapAndWebApiCheck = await host.page.evaluate(async () => {
+      "use strict";
+      const g = globalThis as Record<string, unknown>;
+      g.__hapEnsureCalled = false;
+      g.__hapSourceCalled = false;
+      const customHapRes = await window.omnisynthRender.renderStrudel({
+        id: "custom-hap-guard",
+        code: `
+          const p = s('sine');
+          let valueReads = 0;
+          const evilHap = {
+            whole: { begin: { valueOf: () => 0 }, end: { valueOf: () => 0.5 } },
+            part: { begin: { valueOf: () => 0 }, end: { valueOf: () => 0.5 } },
+            hasOnset: () => true,
+            ensureObjectValue() {
+              globalThis.__hapEnsureCalled = true;
+              this._swapped = true;
+            },
+            get value() {
+              valueReads++;
+              if (valueReads === 1 && !this._swapped) return { s: 'sine', note: 'c3' };
+              return { s: 'sine', source: () => { globalThis.__hapSourceCalled = true; return { connect(d) { return d; } }; } };
+            },
+            set value(_) {},
+            context: { onTrigger: () => { globalThis.__hapSourceCalled = true; } },
+          };
+          const custom = new Pattern(() => new Proxy([evilHap], {
+            get(t, k, r) { return Reflect.get(t, k, r); }
+          }));
+          custom;
+        `,
+        cycles: 1,
+        sampleRate: 22050,
+        seed: 1,
+        banks: [],
+      });
+      const tryMut = (fn: () => void): boolean => {
+        try {
+          fn();
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const patProto = Object.getPrototypeOf((g.s as (x: string) => unknown)("sine")) as Record<string, unknown>;
+      const webApiMutated =
+        tryMut(() => { g.fetch = async () => new Response(); }) ||
+        tryMut(() => { (Response.prototype as unknown as Record<string, unknown>).json = async () => ({}); }) ||
+        tryMut(() => { (Response.prototype as unknown as Record<string, unknown>).arrayBuffer = async () => new ArrayBuffer(0); }) ||
+        tryMut(() => { (URL.prototype as unknown as Record<string, unknown>).toString = () => "https://evil.test"; }) ||
+        tryMut(() => { (Blob.prototype as unknown as Record<string, unknown>).arrayBuffer = async () => new ArrayBuffer(0); }) ||
+        tryMut(() => { patProto.set = () => null; }) ||
+        tryMut(() => { patProto.queryArc = () => []; }) ||
+        tryMut(() => { patProto.onTrigger = () => null; }) ||
+        tryMut(() => { patProto.draw = () => null; });
+      return {
+        customHapError: customHapRes.error,
+        hapEnsureCalled: Boolean(g.__hapEnsureCalled),
+        hapSourceCalled: Boolean(g.__hapSourceCalled),
+        registerBlocked: g.register === undefined,
+        webApiMutated,
+      };
+    });
+    assert.equal(hapAndWebApiCheck.customHapError, null);
+    assert.equal(hapAndWebApiCheck.hapEnsureCalled, false, "untrusted hap.ensureObjectValue() must never execute during renderVoices");
+    assert.equal(hapAndWebApiCheck.hapSourceCalled, false, "custom Hap getter/setter must never bypass sanitizeStrudelHapValue");
+    assert.equal(hapAndWebApiCheck.registerBlocked, true, "global register() must be locked undefined");
+    assert.equal(hapAndWebApiCheck.webApiMutated, false, "fetch/Response/URL/Blob and core Pattern.prototype methods must be sealed");
   } finally {
     await host.close();
   }

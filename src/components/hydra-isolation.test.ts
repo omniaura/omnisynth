@@ -106,6 +106,10 @@ test("hydra scope uses own-property checks, binds primordials, installs shared s
   assert.match(src, /"initCam"/);
   assert.match(src, /"initScreen"/);
   assert.match(src, /"initStream"/);
+  assert.match(src, /"initVideo"/);
+  assert.match(src, /guardedSetFunction/);
+  assert.match(src, /origHush\(\)/);
+  assert.match(src, /lockExistingMethod/);
   assert.match(sandbox, /RTCPeerConnection/);
   assert.match(sandbox, /"WebAssembly"/);
   assert.match(sandbox, /"XSLTProcessor"/);
@@ -134,6 +138,8 @@ test("strudel iframe enforces pre-allocation TimeSpan/CPS/reverb/audio/live-tick
   assert.match(src, /installAudioAllocationGuards/);
   assert.match(src, /createLiveCycleOnsetTracker/);
   assert.match(src, /guardLivePattern/);
+  assert.match(src, /materializeGuardedStrudelHaps/);
+  assert.match(src, /fetchRemoteSampleMapJson:\s*true/);
   assert.match(src, /queryArc\(0,\s*1\s*\/\s*32\)/);
   assert.match(src, /evaluate\(code,\s*false\)/);
   assert.match(src, /origPatternAnalyze/);

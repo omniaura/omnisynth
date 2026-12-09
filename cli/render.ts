@@ -999,7 +999,11 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
     if (sm) errors.push(sm);
     if (s.bpm !== undefined && s.bpm !== null && !isValidToneBpm(s.bpm)) errors.push(`${where}: bpm must be ${MIN_TONE_BPM}..${MAX_TONE_BPM}`);
     if (s.trackPatterns && typeof s.trackPatterns === "object" && !Array.isArray(s.trackPatterns)) {
-      for (const key of Object.keys(s.trackPatterns)) if (!ids.has(key)) warnings.push(`${where}: trackPatterns has unknown track "${key}"`);
+      const patternKeys = Object.keys(s.trackPatterns);
+      if (patternKeys.length > MAX_TRACKS * 2) {
+        errors.push(`${where}: trackPatterns exceeds maximum of ${MAX_TRACKS * 2} entries`);
+      }
+      for (const key of patternKeys.slice(0, MAX_TRACKS * 2)) if (!ids.has(key)) warnings.push(`${where}: trackPatterns has unknown track "${key}"`);
     }
   }
   const arrangementIds = Array.isArray(song.arrangement) ? song.arrangement : [];

@@ -22,10 +22,15 @@ const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _Error = Error;
+const _RangeError = RangeError;
+const _TypeError = TypeError;
 const _String = String;
 const _StringTrim = String.prototype.trim;
+const _RegExpTest = RegExp.prototype.test;
 const _FunctionBind = Function.prototype.bind;
+const _Set = Set;
 const _SetHas = Set.prototype.has;
+const _SetAdd = Set.prototype.add;
 const _isSafeInteger = Number.isSafeInteger;
 const _isFinite = Number.isFinite;
 const _isArray = Array.isArray;
@@ -36,6 +41,11 @@ const _Function = Function;
 const _ReflectApply = Reflect.apply;
 const _postMessage = parent.postMessage.bind(parent);
 const MAX_HYDRA_DIM = MAX_SURFACE_DIM;
+const MAX_HYDRA_CUSTOM_FUNCTIONS = 64;
+const MAX_HYDRA_GLSL_CHARS = 16_384;
+const MAX_HYDRA_FUNCTION_INPUTS = 16;
+const SAFE_GLSL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const UNSAFE_HYDRA_KEYS = new _Set<string>(["__proto__", "constructor", "prototype"]);
 const capDim = (v: unknown, fallback: number) => {
   const n = typeof v === "number" && _isFinite(v) ? v : fallback;
   return _MathMax(1, _MathMin(MAX_HYDRA_DIM, _MathFloor(n)));
@@ -185,11 +195,102 @@ for (const method of ["loadScript", "canvasToImage", "getScreenImage"]) {
 }
 const s0Obj = synth.s0 as object | undefined;
 const sourceProto = s0Obj && typeof s0Obj === "object" ? (_ObjectGetPrototypeOf(s0Obj) as object | null) : null;
-for (const method of ["initCam", "initScreen", "initStream"]) {
+for (const method of ["initCam", "initScreen", "initStream", "initVideo"]) {
   if (sourceProto && sourceProto !== Object.prototype) lockDisabledMethod(sourceProto, method);
   for (let i = 0; i < 4; i++) {
     lockDisabledMethod(synth[`s${i}`] as object | undefined, method);
   }
+}
+
+// Lock core Hydra cleanup and frame-loop methods so untrusted sketches cannot overwrite
+// `synth.hush`, `synth.solid`, `synth.render`, `s0..s3.{clear,tick,getTexture}`, or
+// `o0..o3.{tick,render,getCurrent,getTexture}` to persist malicious hooks across sketches.
+const lockExistingMethod = (target: object | null | undefined, method: string) => {
+  if (!target || typeof target !== "object") return;
+  const desc = _ObjectGetOwnPropertyDescriptor(target, method);
+  if (!desc || desc.configurable === false || !("value" in desc)) return;
+  _ObjectDefineProperty(target, method, {
+    value: desc.value,
+    writable: false,
+    configurable: false,
+    enumerable: desc.enumerable ?? false,
+  });
+};
+const origHush =
+  typeof hydraRec.hush === "function"
+    ? (_ReflectApply(_FunctionBind, hydraRec.hush, [hydra]) as () => void)
+    : (_ReflectApply(_FunctionBind, synth.hush, [synth]) as () => void);
+for (const method of ["hush", "solid", "render"]) {
+  lockExistingMethod(synth as unknown as object, method);
+}
+lockExistingMethod(hydraProto, "hush");
+lockExistingMethod(hydraRec, "hush");
+for (const method of ["clear", "tick", "getTexture"]) {
+  if (sourceProto && sourceProto !== Object.prototype) lockExistingMethod(sourceProto, method);
+  for (let i = 0; i < 4; i++) {
+    lockExistingMethod(synth[`s${i}`] as object | undefined, method);
+  }
+}
+const o0Obj = synth.o0 as object | undefined;
+const outputProto = o0Obj && typeof o0Obj === "object" ? (_ObjectGetPrototypeOf(o0Obj) as object | null) : null;
+for (const method of ["tick", "render", "getCurrent", "getTexture"]) {
+  if (outputProto && outputProto !== Object.prototype) lockExistingMethod(outputProto, method);
+  for (let i = 0; i < 4; i++) {
+    lockExistingMethod(synth[`o${i}`] as object | undefined, method);
+  }
+}
+
+// Wrap synth.setFunction so untrusted sketches cannot overwrite built-in/reserved synth
+// methods (e.g. `hush`, `solid`, `render`, `setResolution`) or flood custom GLSL functions.
+const origSetFunction = synth.setFunction;
+if (typeof origSetFunction === "function") {
+  const generatorRec = hydraRec.generator as { sourceClass?: { prototype?: object } } | undefined;
+  const sourceClassProto = generatorRec?.sourceClass?.prototype ?? null;
+  const reservedSynthKeys = new _Set<string>(Object.keys(synth));
+  const reservedSourceProtoKeys = new _Set<string>(
+    sourceClassProto && typeof sourceClassProto === "object" ? Object.getOwnPropertyNames(sourceClassProto) : [],
+  );
+  const registeredCustomFns = new _Set<string>();
+  const guardedSetFunction = function setFunction(rawObj: unknown): unknown {
+    if (!rawObj || typeof rawObj !== "object" || _isArray(rawObj)) {
+      throw new _TypeError("Hydra setFunction() expects a plain configuration object.");
+    }
+    const rec = rawObj as Record<string, unknown>;
+    const name = rec.name;
+    if (
+      typeof name !== "string" ||
+      !(_ReflectApply(_RegExpTest, SAFE_GLSL_IDENT_RE, [name]) as boolean) ||
+      (_ReflectApply(_SetHas, UNSAFE_HYDRA_KEYS, [name]) as boolean) ||
+      (_ReflectApply(_SetHas, BLOCKED_SYNTH_KEYS, [name]) as boolean) ||
+      (_ReflectApply(_SetHas, reservedSynthKeys, [name]) as boolean) ||
+      (_ReflectApply(_SetHas, reservedSourceProtoKeys, [name]) as boolean)
+    ) {
+      throw new _Error(`Hydra setFunction() name "${_String(name)}" is invalid or reserved.`);
+    }
+    if (
+      !(_ReflectApply(_SetHas, registeredCustomFns, [name]) as boolean) &&
+      registeredCustomFns.size >= MAX_HYDRA_CUSTOM_FUNCTIONS
+    ) {
+      throw new _RangeError(`Hydra setFunction() exceeds maximum ${MAX_HYDRA_CUSTOM_FUNCTIONS} custom functions.`);
+    }
+    if (typeof rec.glsl !== "string" || rec.glsl.length > MAX_HYDRA_GLSL_CHARS) {
+      throw new _RangeError(`Hydra setFunction() glsl must be a string up to ${MAX_HYDRA_GLSL_CHARS} characters.`);
+    }
+    if (rec.inputs !== undefined) {
+      if (!_isArray(rec.inputs) || rec.inputs.length > MAX_HYDRA_FUNCTION_INPUTS) {
+        throw new _RangeError(`Hydra setFunction() inputs exceeds maximum ${MAX_HYDRA_FUNCTION_INPUTS} entries.`);
+      }
+    }
+    const res = _ReflectApply(origSetFunction as (o: unknown) => unknown, synth, [rawObj]);
+    _ReflectApply(_SetAdd, registeredCustomFns, [name]);
+    return res;
+  };
+  _ObjectDefineProperty(synth, "setFunction", {
+    value: guardedSetFunction,
+    writable: false,
+    configurable: false,
+    enumerable: true,
+  });
 }
 // Seal core JS built-in constructors, prototypes (including Object.prototype, Array.prototype
 // after Hydra's ArrayUtils.init(), Set/Map/WeakMap/Promise/Function/Proxy/Reflect), and
@@ -225,7 +326,7 @@ const scope = new Proxy(_ObjectCreate(null) as Record<string, unknown>, {
 function evaluate(code: string): void {
   // Clear outputs first so a stale chain never keeps rendering under (or instead of) the new sketch.
   try {
-    synth.hush();
+    origHush();
   } catch {
     /* nothing rendering yet */
   }

@@ -4,6 +4,8 @@ const MAX_RULES_PER_TRACK = 32;
 const MAX_OPS_PER_RULE = 32;
 const MAX_GENETIC_POPULATION = 64;
 const MAX_GENETIC_GENERATIONS = 50;
+const MAX_GENETIC_STEP_BUDGET = 262_144;
+const MAX_LSYSTEM_RULES = 64;
 
 /** The tonic of a free-form key ("Eb minor", "f#", "C") as a note name; fill notes are built from it. */
 function tonic(key: string): string {
@@ -128,14 +130,26 @@ export function lsystem(key: string, scale: string, axiom = "0 2 4 .", rules: Re
   const safeLength = Number.isFinite(length) ? Math.max(1, Math.min(MAX_STEPS, Math.floor(length))) : 32;
   let s = safeAxiom.trim().replace(/([+-])(?=\d)/g, "$1 ").split(/\s+/).filter(Boolean);
   const maxSymbols = 4096;
+  // Pre-slice and cache tokenized rules once so huge rule strings cannot trigger O(N * M) splitting inside the rewrite loop.
+  const tokenizedRules = new Map<string, string[]>();
+  const ruleKeys = Object.keys(safeRules).slice(0, MAX_LSYSTEM_RULES);
+  for (const rk of ruleKeys) {
+    const rawVal = safeRules[rk];
+    if (typeof rawVal !== "string") continue;
+    const tokens = rawVal.slice(0, maxSymbols).trim().replace(/([+-])(?=\d)/g, "$1 ").split(/\s+/).filter(Boolean).slice(0, maxSymbols);
+    tokenizedRules.set(rk, tokens);
+  }
   for (let d = 0; d < safeDepth && s.length < maxSymbols; d++) {
     const next: string[] = [];
     for (const sym of s) {
-      const ruleVal = Object.hasOwn(safeRules, sym) && typeof safeRules[sym] === "string" ? safeRules[sym] : undefined;
-      const replacement = ruleVal
-        ? ruleVal.trim().replace(/([+-])(?=\d)/g, "$1 ").split(/\s+/).filter(Boolean)
-        : [sym];
-      next.push(...replacement.slice(0, maxSymbols - next.length));
+      const replacement = tokenizedRules.get(sym) ?? [sym];
+      const remaining = maxSymbols - next.length;
+      if (replacement.length <= remaining) {
+        for (let i = 0; i < replacement.length; i++) next.push(replacement[i]);
+      } else {
+        for (let i = 0; i < remaining; i++) next.push(replacement[i]);
+        break;
+      }
       if (next.length >= maxSymbols) break;
     }
     s = next;
@@ -188,17 +202,24 @@ export function genetic(steps: Step[], ctx: EvolveContext, targets: GeneticTarge
     else q = Mutators.humanize(q, mut);
     return q;
   };
-  // Bound population and generations so malformed song rules cannot stall or OOM the renderer.
-  const size = Number.isFinite(population) ? Math.max(3, Math.min(MAX_GENETIC_POPULATION, Math.floor(population))) : 12;
-  const gens = Number.isFinite(generations) ? Math.max(1, Math.min(MAX_GENETIC_GENERATIONS, Math.floor(generations))) : 6;
+  // Bound population, generations, and aggregate step work so large expanded patterns cannot stall or OOM the renderer.
+  const stepLen = Math.max(1, steps.length);
+  let size = Number.isFinite(population) ? Math.max(3, Math.min(MAX_GENETIC_POPULATION, Math.floor(population))) : 12;
+  let gens = Number.isFinite(generations) ? Math.max(1, Math.min(MAX_GENETIC_GENERATIONS, Math.floor(generations))) : 6;
+  const maxIndividuals = Math.max(3, Math.floor(MAX_GENETIC_STEP_BUDGET / stepLen));
+  if (size > maxIndividuals) size = maxIndividuals;
+  const maxGens = Math.max(1, Math.floor(maxIndividuals / size));
+  if (gens > maxGens) gens = maxGens;
+  const scorePop = (list: Step[][]) => list.map((item) => ({ item, score: fitness(item) })).sort((a, b) => b.score - a.score);
   let pop = [steps, ...Array.from({ length: size - 1 }, () => mutate(steps))];
   for (let g = 0; g < gens; g++) {
-    pop.sort((a, b) => fitness(b) - fitness(a));
-    const elite = pop.slice(0, Math.max(2, Math.floor(size / 3)));
+    const ranked = scorePop(pop);
+    const eliteCount = Math.max(2, Math.floor(size / 3));
+    const elite = ranked.slice(0, eliteCount).map((entry) => entry.item);
     pop = [...elite, ...Array.from({ length: size - elite.length }, () => mutate(elite[Math.floor(Math.random() * elite.length)]))];
   }
-  pop.sort((a, b) => fitness(b) - fitness(a));
-  return pop[0].map((s, i) => (steps[i]?.lock ? { ...steps[i] } : s));
+  const best = scorePop(pop)[0].item;
+  return best.map((s, i) => (steps[i]?.lock ? { ...steps[i] } : s));
 }
 
 /** Applies one op to a pattern; param_walk/reset are handled by the engine. */

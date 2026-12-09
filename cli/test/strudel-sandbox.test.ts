@@ -1092,3 +1092,125 @@ test("lockSandboxBuiltins seals Object/Array/Map/Set/WeakRef/Promise/Function/it
   assert.equal(report.overrideFn, true, "functions must retain override-safe toString");
   assert.equal(report.overrideArr, true, "arrays must retain override-safe toString");
 });
+
+test("hardenSuperdoughSoundMap caps set/setKey at MAX_STRUDEL_SOUNDMAP_ENTRIES without O(N^2) slowdown and validates remote aliasBank JSON", async () => {
+  let store: Record<string, unknown> = {
+    sine: { onTrigger: () => {}, data: { type: "synth" } },
+  };
+  const sm = {
+    lc: 0,
+    get: () => store,
+    set(next: Record<string, unknown>) {
+      store = next;
+    },
+    setKey(k: string, v: unknown) {
+      store = { ...store, [k]: v };
+    },
+  };
+  hardenSuperdoughSoundMap(sm);
+
+  // Rejects oversized set() directly before populating soundMap.
+  const hugeMap: Record<string, unknown> = {};
+  for (let i = 0; i < MAX_STRUDEL_SOUNDMAP_ENTRIES + 5; i++) {
+    hugeMap[`k_${i}`] = { onTrigger: () => {}, data: { type: "sample" } };
+  }
+  assert.throws(() => sm.set(hugeMap), RangeError);
+  assert.equal(Object.keys(store).length, 1, "rejected set() must not mutate soundMap");
+
+  // Rejects oversized variant arrays injected via setKey (e.g. remote samples(url)).
+  assert.throws(
+    () =>
+      sm.setKey("bad_variants", {
+        onTrigger: () => {},
+        data: { type: "sample", samples: Array.from({ length: MAX_STRUDEL_SAMPLE_VARIANTS + 1 }, () => "a.wav") },
+      }),
+    RangeError,
+  );
+  assert.equal(Object.hasOwn(store, "bad_variants"), false);
+
+  // Fill up to MAX_STRUDEL_SOUNDMAP_ENTRIES via setKey in linear O(N) time (nanostores lc=0 fast path), then reject #4097.
+  const t0 = performance.now();
+  for (let i = 1; i < MAX_STRUDEL_SOUNDMAP_ENTRIES; i++) {
+    sm.setKey(`bank_${i}`, { onTrigger: () => {}, data: { type: "sample" } });
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.equal(Object.keys(store).length, MAX_STRUDEL_SOUNDMAP_ENTRIES);
+  assert.ok(elapsedMs < 500, `bulk setKey fill took too long (${elapsedMs.toFixed(1)}ms)`);
+  assert.throws(
+    () => sm.setKey("overflow_key", { onTrigger: () => {}, data: { type: "sample" } }),
+    RangeError,
+  );
+  // Updating an existing key at the cap still succeeds, including when listeners are attached (immutable copy path).
+  sm.lc = 1;
+  const prevRef = store;
+  sm.setKey("bank_1", { onTrigger: () => {}, data: { type: "sample" } });
+  assert.notEqual(store, prevRef, "setKey with active listeners must produce a fresh map reference");
+  assert.equal(Object.getPrototypeOf(store), null);
+  assert.equal(Object.keys(store).length, MAX_STRUDEL_SOUNDMAP_ENTRIES);
+
+  // Partial additions from a failing remote samples() load that hits guardedSetKey's cap are rolled back cleanly.
+  let rollbackStore: Record<string, unknown> = {
+    sine: { onTrigger: () => {}, data: { type: "synth" } },
+  };
+  const rollbackSm = {
+    lc: 0,
+    get: () => rollbackStore,
+    set(next: Record<string, unknown>) {
+      rollbackStore = next;
+    },
+    setKey(k: string, v: unknown) {
+      rollbackStore = { ...rollbackStore, [k]: v };
+    },
+  };
+  hardenSuperdoughSoundMap(rollbackSm);
+  const failingRemoteSamples = wrapStrudelSamples(
+    async () => {
+      for (let i = 0; i < MAX_STRUDEL_SOUNDMAP_ENTRIES + 10; i++) {
+        rollbackSm.setKey(`remote_${i}`, { onTrigger: () => {}, data: { type: "sample" } });
+      }
+    },
+    { getSoundMap: () => rollbackSm },
+  );
+  await assert.rejects(() => failingRemoteSamples("https://example.test/huge.json"), RangeError);
+  assert.deepEqual(Object.keys(rollbackStore), ["sine"], "partial keys added before overflow must be rolled back");
+
+  // Remote aliasBank(url) with fetchRemoteAliasJson: true validates remote JSON before invoking rawAliasBank.
+  const http = await import("node:http");
+  let serverPayload = JSON.stringify({ gm: Array.from({ length: MAX_STRUDEL_ALIASES_PER_BANK + 5 }, (_, i) => `a${i}`) });
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(serverPayload);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const port = (server.address() as { port: number }).port;
+    let forwarded: unknown = null;
+    let aliasStore: Record<string, unknown> = {
+      gm_piano: { onTrigger: () => {}, data: { type: "soundfont" } },
+    };
+    const aliasSm = {
+      get: () => aliasStore,
+      set(next: Record<string, unknown>) {
+        aliasStore = next;
+      },
+    };
+    const wrappedRemoteAlias = wrapStrudelAliasBank(
+      async (arg: unknown) => {
+        forwarded = arg;
+      },
+      { getSoundMap: () => aliasSm, fetchRemoteAliasJson: true },
+    );
+    await assert.rejects(
+      () => wrappedRemoteAlias(`http://127.0.0.1:${port}/alias.json`),
+      /exceeds maximum/i,
+    );
+    assert.equal(forwarded, null, "rawAliasBank must never run on an oversized remote alias JSON");
+
+    // Valid remote alias JSON is sanitized and forwarded as a plain map object (stripping unsafe keys).
+    serverPayload = JSON.stringify({ GM: ["p", "piano"], __proto__: ["evil"], constructor: ["evil"] });
+    await wrappedRemoteAlias(`http://127.0.0.1:${port}/alias.json`);
+    assert.deepEqual(forwarded, { gm: ["p", "piano"] });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

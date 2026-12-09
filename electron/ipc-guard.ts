@@ -782,7 +782,8 @@ export function extractBundledCliArgs(
   const rawCount = hasEnvCount ? env.OMNISYNTH_CLI_ARGC!.trim() : "";
   const out: string[] = [];
   if (hasEnvCount && /^\d+$/.test(rawCount)) {
-    const count = Number.parseInt(rawCount, 10);
+    const parsedCount = Number.parseInt(rawCount, 10);
+    const count = Number.isFinite(parsedCount) && parsedCount > 0 ? Math.min(MAX_CLI_ARGS, parsedCount) : 0;
     for (let i = 0; i < count; i++) {
       const key = `OMNISYNTH_CLI_ARG_${i}`;
       if (!Object.hasOwn(env, key) || typeof env[key] !== "string") break;
@@ -795,7 +796,7 @@ export function extractBundledCliArgs(
   }
   if (hasEnvCount) return out;
   const idx = argv.indexOf(cliFlag);
-  return idx >= 0 ? argv.slice(idx + 1) : [];
+  return idx >= 0 ? argv.slice(idx + 1, idx + 1 + MAX_CLI_ARGS) : [];
 }
 
 /**

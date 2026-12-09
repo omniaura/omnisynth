@@ -15,7 +15,7 @@ import {
 } from "./engine";
 import { applyOp, cellular, genetic, lsystem, parseRules, type EvolveContext } from "./evolution";
 import { ModMatrix } from "./modulation";
-import { MAX_EXPANDED_STEPS, MAX_STEPS, Mutators, expandToBars, parseSteps, scaleNotes, type Step } from "./patterns";
+import { MAX_EXPANDED_STEPS, MAX_STEPS, MarkovChain, Mutators, expandToBars, parseSteps, scaleNotes, type Step } from "./patterns";
 import { INSTRUMENT_PRESETS } from "./presets";
 import { usePatch, usePattern } from "../library/index";
 import { PATTERN_LIBRARY } from "../library/patterns";
@@ -539,6 +539,91 @@ describe("importSong validation", () => {
     });
     for (const protoKey of ["toString", "valueOf", "constructor", "__proto__", "hasOwnProperty"]) {
       assert.throws(() => eng.mutate("m-track", protoKey), /unknown mutation/);
+    }
+  });
+
+  test("genetic, densityMorph, lsystem, MarkovChain, parseSteps, and createPatch enforce runtime CPU/memory and option bounds", () => {
+    // 1. Large-pattern genetic() & densityMorph() must stay bounded and fast (no O(N^2) splice stall or 70M-object blowup).
+    const bigSteps: Step[] = Array.from({ length: MAX_EXPANDED_STEPS }, (_, i) =>
+      i % 2 === 0 ? { note: "C3", duration: "16n", velocity: 0.8 } : { rest: true },
+    );
+    const tMorph = performance.now();
+    const morphed = Mutators.densityMorph(bigSteps, 0.9, { note: "C3", duration: "16n" });
+    assert.equal(morphed.length, MAX_EXPANDED_STEPS);
+    assert.ok(performance.now() - tMorph < 1000, "densityMorph on MAX_EXPANDED_STEPS must run in linear time");
+
+    const tGen = performance.now();
+    const evolved = genetic(bigSteps, { ...ctx, seed: bigSteps }, { density: 0.6, syncopation: 0.4, similarity: 0.8 }, 50, 64, 0.5);
+    assert.equal(evolved.length, MAX_EXPANDED_STEPS);
+    assert.ok(performance.now() - tGen < 2000, "genetic() on MAX_EXPANDED_STEPS must stay within step budget");
+
+    // 2. lsystem() bounds multi-MB rule values before regex/splitting.
+    const hugeRule = "0 ".repeat(300_000);
+    const tLs = performance.now();
+    const lsSteps = lsystem("C", "minor", "0 0 0 0", { "0": hugeRule }, 6, 4, 64);
+    assert.equal(lsSteps.length, 64);
+    assert.ok(performance.now() - tLs < 1000, "lsystem() must slice and cache huge rule strings");
+
+    // 3. MarkovChain.generate() hoists transition keys outside the loop (O(N) instead of O(N^2)).
+    const chain = new MarkovChain(1);
+    const uniqueSteps: Step[] = Array.from({ length: 2048 }, (_, i) => ({ note: `N${i}` }));
+    chain.train(uniqueSteps);
+    const tMk = performance.now();
+    const generated = chain.generate([{ note: "MISSING" }], 2048, 1);
+    assert.equal(generated.length, 2048);
+    assert.ok(performance.now() - tMk < 1000, "MarkovChain.generate() must not copy keys on every miss");
+
+    // 4. parseSteps() bounds note and duration string lengths.
+    assert.throws(() => parseSteps([{ note: "C".repeat(64) }]), /note must be/);
+    assert.throws(() => parseSteps([{ note: ["C4", "D".repeat(64)] }]), /note must be/);
+    assert.throws(() => parseSteps([{ note: "C4", duration: "8".repeat(32) }]), /duration must be/);
+    assert.equal((parseSteps(["C".repeat(64)])[0].note as string).length, 32);
+
+    // 5. createPatch() clamps PluckSynth resonance to NormalRange (0..0.99), restricts rolloff, and enforces MAX_CUSTOM_PATCHES.
+    const eng = new AudioEngine();
+    const createdIds: string[] = [];
+    try {
+      const pluck = eng.createPatch("test-pluck-res", {
+        type: "PluckSynth",
+        options: { resonance: 5000, dampening: 4000 },
+      });
+      createdIds.push("test-pluck-res");
+      assert.equal(pluck.options?.resonance, 0.99, "PluckSynth resonance must clamp to NormalRange <= 0.99");
+
+      const metal = eng.createPatch("test-metal-res", {
+        type: "MetalSynth",
+        options: { resonance: 5000 },
+      });
+      createdIds.push("test-metal-res");
+      assert.equal(metal.options?.resonance, 5000, "MetalSynth resonance keeps Hz range up to 8000");
+
+      const mono = eng.createPatch("test-mono-rolloff", {
+        type: "MonoSynth",
+        options: { filter: { rolloff: -999, type: "lowpass" } },
+      });
+      createdIds.push("test-mono-rolloff");
+      assert.equal((mono.options?.filter as Record<string, unknown>)?.rolloff, undefined, "invalid filter rolloff must be dropped");
+
+      const monoOk = eng.createPatch("test-mono-rolloff", {
+        type: "MonoSynth",
+        options: { filter: { rolloff: -24, type: "lowpass" } },
+      });
+      assert.equal((monoOk.options?.filter as Record<string, unknown>)?.rolloff, -24, "valid filter rolloff must be preserved");
+
+      // Fill remaining custom patch slots up to 128, verify updating succeeds, and adding a 129th rejects.
+      let existingCustom = Object.values(INSTRUMENT_PRESETS).filter((p) => p?.custom === true).length;
+      let idx = 0;
+      while (existingCustom < 128) {
+        const id = `test-cap-patch-${idx++}`;
+        eng.createPatch(id, { type: "Synth", options: {} });
+        createdIds.push(id);
+        existingCustom++;
+      }
+      // Updating an existing custom patch at the cap still succeeds.
+      eng.createPatch("test-pluck-res", { type: "PluckSynth", options: { resonance: 0.8 } });
+      assert.throws(() => eng.createPatch("test-cap-overflow", { type: "Synth", options: {} }), /custom patch limit/);
+    } finally {
+      for (const id of createdIds) delete INSTRUMENT_PRESETS[id];
     }
   });
 });

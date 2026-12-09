@@ -12,13 +12,20 @@
 import Hydra from "hydra-synth";
 import { installUntrustedFrameSandbox } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards, MAX_SURFACE_DIM } from "../shared/graphics-budget.ts";
+import { lockSandboxBuiltins } from "../shared/strudel-sandbox.ts";
 
 const CHANNEL = "omnisynth-hydra";
 // Capture primordials and lock down realm, Web Audio, graphics, WebGL, and WASM surfaces before Hydra or sketches execute.
+const _ObjectCreate = Object.create;
 const _ObjectHasOwn = Object.hasOwn;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _Error = Error;
+const _String = String;
+const _StringTrim = String.prototype.trim;
+const _FunctionBind = Function.prototype.bind;
+const _SetHas = Set.prototype.has;
 const _isSafeInteger = Number.isSafeInteger;
 const _isFinite = Number.isFinite;
 const _isArray = Array.isArray;
@@ -27,6 +34,7 @@ const _MathMin = Math.min;
 const _MathFloor = Math.floor;
 const _Function = Function;
 const _ReflectApply = Reflect.apply;
+const _postMessage = parent.postMessage.bind(parent);
 const MAX_HYDRA_DIM = MAX_SURFACE_DIM;
 const capDim = (v: unknown, fallback: number) => {
   const n = typeof v === "number" && _isFinite(v) ? v : fallback;
@@ -62,7 +70,7 @@ function initialReplyOrigin(): string {
   return "*";
 }
 let replyOrigin = initialReplyOrigin();
-const post = (value: Record<string, unknown>) => parent.postMessage({ channel: CHANNEL, ...value }, replyOrigin);
+const post = (value: Record<string, unknown>) => _postMessage({ channel: CHANNEL, ...value }, replyOrigin);
 
 interface HydraSynth {
   [fn: string]: unknown;
@@ -151,6 +159,42 @@ for (let i = 0; i < 4; i++) {
   capResize(synth[`o${i}`] as object | undefined);
   capResize(synth[`s${i}`] as object | undefined);
 }
+// Disable side-effectful / device-capture Hydra methods (`screencap`, `loadScript`, `tick`,
+// and source camera/screen/stream capture) so untrusted sketches cannot trigger download loops,
+// script injection attempts, recursive draw floods, or media-device probes.
+const BLOCKED_SYNTH_KEYS = new Set(["screencap", "loadScript", "tick"]);
+const lockDisabledMethod = (target: object | null | undefined, method: string) => {
+  if (!target || typeof target !== "object") return;
+  const desc = _ObjectGetOwnPropertyDescriptor(target, method);
+  if (desc && desc.configurable === false) return;
+  _ObjectDefineProperty(target, method, {
+    configurable: false,
+    writable: false,
+    enumerable: false,
+    value() {
+      throw new _Error(`Hydra ${method}() is disabled in this sandboxed frame.`);
+    },
+  });
+};
+for (const method of ["screencap", "loadScript", "tick"]) {
+  lockDisabledMethod(synth as unknown as object, method);
+}
+for (const method of ["loadScript", "canvasToImage", "getScreenImage"]) {
+  lockDisabledMethod(hydraProto, method);
+  lockDisabledMethod(hydraRec, method);
+}
+const s0Obj = synth.s0 as object | undefined;
+const sourceProto = s0Obj && typeof s0Obj === "object" ? (_ObjectGetPrototypeOf(s0Obj) as object | null) : null;
+for (const method of ["initCam", "initScreen", "initStream"]) {
+  if (sourceProto && sourceProto !== Object.prototype) lockDisabledMethod(sourceProto, method);
+  for (let i = 0; i < 4; i++) {
+    lockDisabledMethod(synth[`s${i}`] as object | undefined, method);
+  }
+}
+// Seal core JS built-in constructors, prototypes (including Object.prototype, Array.prototype
+// after Hydra's ArrayUtils.init(), Set/Map/WeakMap/Promise/Function/Proxy/Reflect), and
+// collection iterators so untrusted Hydra sketches cannot tamper with origin checks or frame control.
+lockSandboxBuiltins();
 // Sketches run inside `with (scope)`: Hydra sources/outputs are bound to the
 // synth, while `time`, `bpm`, `a` and `level` resolve live on every frame so
 // `() => Math.sin(time)` keeps working after evaluation.
@@ -163,14 +207,18 @@ const live: Record<string, () => unknown> = {
   a: () => audio,
   level: () => () => audio.level,
 };
-const scope = new Proxy(Object.create(null) as Record<string, unknown>, {
-  has: (_t, key) => typeof key === "string" && (_ObjectHasOwn(live, key) || _ObjectHasOwn(synth, key)) && !(key in globalThis),
+const scope = new Proxy(_ObjectCreate(null) as Record<string, unknown>, {
+  has: (_t, key) =>
+    typeof key === "string" &&
+    !_ReflectApply(_SetHas, BLOCKED_SYNTH_KEYS, [key]) &&
+    (_ObjectHasOwn(live, key) || _ObjectHasOwn(synth, key)) &&
+    !(key in globalThis),
   get: (_t, key) => {
-    if (typeof key !== "string") return undefined;
+    if (typeof key !== "string" || _ReflectApply(_SetHas, BLOCKED_SYNTH_KEYS, [key])) return undefined;
     if (_ObjectHasOwn(live, key)) return live[key]();
     if (!_ObjectHasOwn(synth, key)) return undefined;
     const v = synth[key];
-    return typeof v === "function" ? (v as (...args: unknown[]) => unknown).bind(synth) : v;
+    return typeof v === "function" ? (_ReflectApply(_FunctionBind, v, [synth]) as unknown) : v;
   },
 });
 
@@ -181,13 +229,19 @@ function evaluate(code: string): void {
   } catch {
     /* nothing rendering yet */
   }
-  if (!code.trim()) return;
+  if (!(_ReflectApply(_StringTrim, code, []) as string)) return;
   new _Function("scope", `with (scope) {\n${code}\n}`)(scope);
 }
 
 window.addEventListener("message", (event) => {
-  if (event.source !== parent || !TRUSTED_PARENTS.has(event.origin) || event.data?.channel !== CHANNEL) return;
-  if (DEV_PARENTS.has(event.origin)) replyOrigin = event.origin;
+  if (
+    event.source !== parent ||
+    !(_ReflectApply(_SetHas, TRUSTED_PARENTS, [event.origin]) as boolean) ||
+    event.data?.channel !== CHANNEL
+  ) {
+    return;
+  }
+  if (_ReflectApply(_SetHas, DEV_PARENTS, [event.origin]) as boolean) replyOrigin = event.origin;
   const data = event.data as { type?: string; id?: unknown; code?: unknown; fft?: unknown; level?: unknown };
   if (data.type === "audio") {
     if (_isArray(data.fft) && data.fft.length === 4) {
@@ -214,7 +268,7 @@ window.addEventListener("message", (event) => {
       evaluate(data.code);
       post({ type: "result", id: data.id, ok: true });
     } catch (error) {
-      post({ type: "result", id: data.id, ok: false, error: error instanceof Error ? error.message : String(error) });
+      post({ type: "result", id: data.id, ok: false, error: error instanceof _Error ? error.message : _String(error) });
     }
   }
 });

@@ -360,7 +360,7 @@ function clampOptionTimeSeconds(v: unknown, fallback: number, min: number, max: 
   return fallback;
 }
 
-function sanitizePlainValue(value: unknown, depth: number): unknown {
+function sanitizePlainValue(value: unknown, depth: number, synthType?: SynthType): unknown {
   if (depth > 4) return undefined;
   if (typeof value === "string") return value.slice(0, 256);
   if (typeof value === "boolean") return value;
@@ -368,7 +368,7 @@ function sanitizePlainValue(value: unknown, depth: number): unknown {
   if (Array.isArray(value)) {
     const out: unknown[] = [];
     for (const item of value.slice(0, 64)) {
-      const clean = sanitizePlainValue(item, depth + 1);
+      const clean = sanitizePlainValue(item, depth + 1, synthType);
       if (clean !== undefined) out.push(clean);
     }
     return out;
@@ -379,7 +379,7 @@ function sanitizePlainValue(value: unknown, depth: number): unknown {
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (count >= 64) break;
       if (!k || k.length > 64 || UNSAFE_KEYS.has(k) || BLOCKED_OPTION_KEYS.has(k) || k.startsWith("_")) continue;
-      const clean = sanitizePlainValue(v, depth + 1);
+      const clean = sanitizePlainValue(v, depth + 1, synthType);
       if (clean === undefined) continue;
       // Deliberately clamp voice/oscillator/envelope allocation keys at any nesting depth.
       // Never fall through on type mismatch (e.g. numeric strings or 1-element arrays like
@@ -394,6 +394,8 @@ function sanitizePlainValue(value: unknown, depth: number): unknown {
         if (typeof clean === "number") out[k] = Math.max(0, Math.min(MAX_OSCILLATOR_PARTIALS, Math.round(clean)));
       } else if (k === "type" || k === "modulationType" || k === "baseType" || k === "carrierType") {
         if (typeof clean === "string") out[k] = sanitizeOscillatorType(clean);
+      } else if (k === "rolloff") {
+        if (typeof clean === "number" && FILTER_ROLLOFFS.has(clean)) out[k] = clean;
       } else if (k === "maxDelay") {
         if (typeof clean === "number") out[k] = Math.max(0, Math.min(2, clean));
       } else if (k === "attackNoise") {
@@ -401,7 +403,8 @@ function sanitizePlainValue(value: unknown, depth: number): unknown {
       } else if (k === "dampening") {
         if (typeof clean === "number") out[k] = Math.max(20, Math.min(20000, clean));
       } else if (k === "resonance") {
-        if (typeof clean === "number") out[k] = Math.max(0, Math.min(8000, clean));
+        // PluckSynth uses LowpassCombFilter feedback gain (NormalRange 0..1); MetalSynth uses Hz (0..8000).
+        if (typeof clean === "number") out[k] = Math.max(0, Math.min(synthType === "PluckSynth" ? 0.99 : 8000, clean));
       } else if (k === "harmonicity") {
         if (typeof clean === "number") out[k] = Math.max(0.1, Math.min(16, clean));
       } else if (k === "modulationIndex") {
@@ -432,8 +435,8 @@ function sanitizePlainValue(value: unknown, depth: number): unknown {
   return undefined;
 }
 
-function sanitizePlainOptions(value: unknown): Record<string, unknown> {
-  const clean = sanitizePlainValue(value, 0);
+function sanitizePlainOptions(value: unknown, synthType?: SynthType): Record<string, unknown> {
+  const clean = sanitizePlainValue(value, 0, synthType);
   return clean && typeof clean === "object" && !Array.isArray(clean) ? (clean as Record<string, unknown>) : {};
 }
 
@@ -623,7 +626,7 @@ export class AudioEngine {
       return new Tone.PolySynth(Tone.Synth) as unknown as SynthNode;
     }
     const Cls = SYNTH_CONSTRUCTORS[preset.type];
-    const safeOpts = sanitizePlainOptions(preset.options);
+    const safeOpts = sanitizePlainOptions(preset.options, preset.type);
     if (MONO_TYPES.has(preset.type)) return new Cls(safeOpts as never) as unknown as SynthNode;
     const poly = new Tone.PolySynth(Cls as unknown as typeof Tone.Synth, safeOpts as never);
     poly.maxPolyphony = 16;
@@ -817,9 +820,18 @@ export class AudioEngine {
     // custom, and the next song import (which drops custom patches) would delete it.
     const existing = Object.hasOwn(INSTRUMENT_PRESETS, id) ? INSTRUMENT_PRESETS[id] : undefined;
     if (existing && existing.custom !== true) throw new Error(`instrument "${id}" is a built-in or library preset; choose a new id`);
+    if (!existing) {
+      let customCount = 0;
+      for (const p of Object.values(INSTRUMENT_PRESETS)) {
+        if (p?.custom === true) customCount++;
+      }
+      if (customCount >= MAX_CUSTOM_PATCHES) {
+        throw new Error(`custom patch limit reached (maximum ${MAX_CUSTOM_PATCHES})`);
+      }
+    }
     INSTRUMENT_PRESETS[id] = {
       type: patch.type,
-      options: sanitizePlainOptions(patch.options),
+      options: sanitizePlainOptions(patch.options, patch.type),
       effects: sanitizeFxList(patch.effects),
       custom: true,
       name: typeof patch.name === "string" && patch.name.trim() ? patch.name.trim().slice(0, 128) : id,
@@ -1797,7 +1809,7 @@ export class AudioEngine {
       }
       INSTRUMENT_PRESETS[id] = {
         type,
-        options: sanitizePlainOptions(options),
+        options: sanitizePlainOptions(options, type),
         effects: sanitizeFxList(effects),
         custom: true,
         name: typeof name === "string" && name.trim() ? name.trim().slice(0, 128) : id,

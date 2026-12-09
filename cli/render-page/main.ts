@@ -331,6 +331,7 @@ function init(): Promise<void> {
       aliasBank: wrapStrudelAliasBank(webaudio.aliasBank as (...args: unknown[]) => unknown, {
         getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
         hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+        fetchRemoteAliasJson: true,
         beforeCall: () => {
           if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) {
             throw new _Error(`too many aliasBank() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
@@ -783,6 +784,7 @@ const loadBankSamples = wrapStrudelSamples(webaudio.samples as (...args: unknown
 const loadBankAlias = wrapStrudelAliasBank(webaudio.aliasBank as (...args: unknown[]) => unknown, {
   getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
   hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+  fetchRemoteAliasJson: true,
 });
 const loadedBanks = new _Set<string>();
 async function loadBanks(banks: string[]): Promise<void> {

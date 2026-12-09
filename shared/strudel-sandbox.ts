@@ -38,6 +38,42 @@ const _StringStartsWith = String.prototype.startsWith;
 const _StringSlice = String.prototype.slice;
 const _PromiseResolve = Promise.resolve.bind(Promise);
 const _PromiseThen = Promise.prototype.then;
+const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : null;
+const _TextDecoder = typeof TextDecoder === "function" ? TextDecoder : null;
+const _TextDecoderDecode = _TextDecoder ? _ObjectGetOwnPropertyDescriptor(_TextDecoder.prototype, "decode")?.value : undefined;
+const _JSONParse = JSON.parse;
+const _ResponseOkGet =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "ok")?.get : undefined;
+const _ResponseStatusGet =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "status")?.get : undefined;
+const _ResponseHeadersGet =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "headers")?.get : undefined;
+const _ResponseBodyGet =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "body")?.get : undefined;
+const _ResponseArrayBuffer =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "arrayBuffer")?.value : undefined;
+const _HeadersGet =
+  typeof Headers !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Headers.prototype, "get")?.value : undefined;
+const _ReadableStreamGetReader =
+  typeof ReadableStream !== "undefined" ? _ObjectGetOwnPropertyDescriptor(ReadableStream.prototype, "getReader")?.value : undefined;
+const _ReaderRead =
+  typeof ReadableStreamDefaultReader !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(ReadableStreamDefaultReader.prototype, "read")?.value
+    : undefined;
+const _ReaderCancel =
+  typeof ReadableStreamDefaultReader !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(ReadableStreamDefaultReader.prototype, "cancel")?.value
+    : undefined;
+const _ReaderReleaseLock =
+  typeof ReadableStreamDefaultReader !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(ReadableStreamDefaultReader.prototype, "releaseLock")?.value
+    : undefined;
+const _abByteLengthGet =
+  typeof ArrayBuffer !== "undefined" ? _ObjectGetOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get : undefined;
+const _u8ByteLengthGet =
+  typeof Uint8Array !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(_ObjectGetPrototypeOf(Uint8Array.prototype), "byteLength")?.get
+    : undefined;
 const _Set = Set;
 const _SetAdd = Set.prototype.add;
 const _SetHas = Set.prototype.has;
@@ -277,6 +313,9 @@ const ZZFX_TIME_INDICES: readonly [number, number][] = [
   [18, 0],  // decay
 ];
 const wrappedSoundTriggers = new _WeakSet<object>();
+const hardenedMapCounts = new _WeakMap<object, number>();
+const MAX_SOUNDMAP_KEY_LENGTH = 128;
+const MAX_REMOTE_ALIAS_JSON_BYTES = 2 * 1024 * 1024;
 interface HardenedSoundMapState {
   origSet: (next: Record<string, unknown>) => void;
   hapOptions?: SanitizeStrudelHapOptions;
@@ -1179,6 +1218,7 @@ export interface SuperdoughSoundMapLike {
   get(): Record<string, unknown>;
   set(next: Record<string, unknown>): void;
   setKey?(key: string, value: unknown): void;
+  lc?: number;
 }
 
 function sanitizeSoundMapEntry(
@@ -1186,13 +1226,26 @@ function sanitizeSoundMapEntry(
   entry: unknown,
   getHapOptions: () => SanitizeStrudelHapOptions | undefined,
 ): { skip: true } | { skip: false; entry: unknown } {
-  if (_ReflectApply(_SetHas, UNSAFE_OBJECT_KEYS, [key])) return { skip: true };
+  if (!key || key.length > MAX_SOUNDMAP_KEY_LENGTH || _ReflectApply(_SetHas, UNSAFE_OBJECT_KEYS, [key])) return { skip: true };
   const lower = _ReflectApply(_StringToLowerCase, key, []) as string;
   if (lower === "bytebeat") return { skip: true };
-  const entryType =
+  const entryData =
     entry && typeof entry === "object"
-      ? ((entry as { data?: { type?: unknown } }).data?.type as unknown)
+      ? ((entry as { data?: Record<string, unknown> }).data as Record<string, unknown> | undefined)
       : undefined;
+  const entryType = entryData && typeof entryData === "object" ? entryData.type : undefined;
+  if (entryData && typeof entryData === "object" && entryData.samples !== undefined) {
+    const rawSamples = entryData.samples;
+    if (_ArrayIsArray(rawSamples) && rawSamples.length > MAX_STRUDEL_SAMPLE_VARIANTS) {
+      throw new _RangeError(`samples() entry "${key}" exceeds maximum ${MAX_STRUDEL_SAMPLE_VARIANTS} variants.`);
+    }
+    if (rawSamples && typeof rawSamples === "object" && !_ArrayIsArray(rawSamples)) {
+      const sampleKeys = _ObjectKeys(rawSamples as Record<string, unknown>);
+      if (sampleKeys.length > MAX_STRUDEL_SAMPLE_VARIANTS) {
+        throw new _RangeError(`samples() note map "${key}" exceeds maximum ${MAX_STRUDEL_SAMPLE_VARIANTS} entries.`);
+      }
+    }
+  }
   const needsTriggerWrap =
     entry &&
     typeof entry === "object" &&
@@ -1229,16 +1282,28 @@ function sanitizeSoundMapEntry(
 function buildHardenedSoundMapObject(
   source: Record<string, unknown>,
   getHapOptions: () => SanitizeStrudelHapOptions | undefined,
+  enforceCap = false,
 ): Record<string, unknown> {
   // Use a null-prototype dictionary so `soundMap.get()[name]` in Superdough's `getSound()`
   // can never resolve properties polluted onto `Object.prototype`.
   const next = _ObjectCreate(null) as Record<string, unknown>;
   const keys = _ObjectKeys(source);
+  if (enforceCap && keys.length > MAX_STRUDEL_SOUNDMAP_ENTRIES) {
+    throw new _RangeError(`soundMap exceeds maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`);
+  }
+  let count = 0;
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
     const sanitized = sanitizeSoundMapEntry(key, source[key], getHapOptions);
-    if (!sanitized.skip) next[key] = sanitized.entry;
+    if (!sanitized.skip) {
+      if (enforceCap && count >= MAX_STRUDEL_SOUNDMAP_ENTRIES) {
+        throw new _RangeError(`soundMap exceeds maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`);
+      }
+      next[key] = sanitized.entry;
+      count++;
+    }
   }
+  _ReflectApply(_WeakMapSet, hardenedMapCounts, [next, count]);
   return next;
 }
 
@@ -1246,7 +1311,10 @@ function buildHardenedSoundMapObject(
  * Harden Superdough's registered `soundMap`:
  * - Stores entries in a null-prototype dictionary and wraps `soundMap.set` / `soundMap.setKey`
  *   so subsequent internal Superdough mutations (`samples()`, `aliasBank()`, `registerSound()`)
- *   cannot restore `Object.prototype` inheritance or re-introduce `bytebeat`
+ *   cannot restore `Object.prototype` inheritance, re-introduce `bytebeat`, or exceed
+ *   `MAX_STRUDEL_SOUNDMAP_ENTRIES` (including remote JSON URLs)
+ * - Copies already-hardened snapshots via native `Object.assign` without re-sanitizing all
+ *   existing entries on each `setKey`, eliminating O(N²) CPU hangs during bulk `samples()` loading
  * - Removes `bytebeat` so `ByteBeatProcessor`'s `new Function` AudioWorklet evaluator
  *   cannot be invoked by untrusted Strudel patterns
  * - Wraps `bus`, ZZFX (`zzfx`, `z_*`), additive synth waveform (`sawtooth`, `square`,
@@ -1273,8 +1341,12 @@ export function hardenSuperdoughSoundMap(
     const guardedSet = function (this: SuperdoughSoundMapLike, next: Record<string, unknown>) {
       const normalized =
         next && typeof next === "object"
-          ? buildHardenedSoundMapObject(next, getOpts)
-          : (_ObjectCreate(null) as Record<string, unknown>);
+          ? buildHardenedSoundMapObject(next, getOpts, true)
+          : (() => {
+              const empty = _ObjectCreate(null) as Record<string, unknown>;
+              _ReflectApply(_WeakMapSet, hardenedMapCounts, [empty, 0]);
+              return empty;
+            })();
       return _ReflectApply(st.origSet, this, [normalized]);
     };
     _ObjectDefineProperty(soundMapObj, "set", {
@@ -1284,23 +1356,78 @@ export function hardenSuperdoughSoundMap(
       enumerable: true,
     });
     if (typeof soundMapObj.setKey === "function") {
+      const cloneNullProto = (src: Record<string, unknown>): Record<string, unknown> => {
+        const copy = _ObjectCreate(null) as Record<string, unknown>;
+        for (const ek in src) copy[ek] = src[ek];
+        return copy;
+      };
       const guardedSetKey = function (this: SuperdoughSoundMapLike, key: string, value: unknown) {
         const cur = this.get();
+        const k = _String(key);
+        const trackedCount =
+          cur && typeof cur === "object"
+            ? (_ReflectApply(_WeakMapGet, hardenedMapCounts, [cur]) as number | undefined)
+            : undefined;
+        if (trackedCount !== undefined && cur && typeof cur === "object") {
+          const hadKey = _ObjectHasOwn(cur, k);
+          // Fast O(1) path for nanostores map with zero active listeners (`lc === 0`): avoids O(N^2) copies during bulk samples() loads.
+          const canMutateInPlace = this.lc === 0;
+          if (value === undefined) {
+            if (!hadKey) return;
+            const nextCount = _MathMax(0, trackedCount - 1);
+            if (canMutateInPlace) {
+              _ReflectDeleteProperty(cur, k);
+              _ReflectApply(_WeakMapSet, hardenedMapCounts, [cur, nextCount]);
+              return;
+            }
+            const normalized = cloneNullProto(cur);
+            _ReflectDeleteProperty(normalized, k);
+            _ReflectApply(_WeakMapSet, hardenedMapCounts, [normalized, nextCount]);
+            _ReflectApply(st.origSet, this, [normalized]);
+            return;
+          }
+          if (!hadKey && trackedCount >= MAX_STRUDEL_SOUNDMAP_ENTRIES) {
+            throw new _RangeError(`soundMap exceeds maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`);
+          }
+          const sanitized = sanitizeSoundMapEntry(k, value, getOpts);
+          if (sanitized.skip) return;
+          const nextCount = hadKey ? trackedCount : trackedCount + 1;
+          if (canMutateInPlace) {
+            cur[k] = sanitized.entry;
+            _ReflectApply(_WeakMapSet, hardenedMapCounts, [cur, nextCount]);
+            return;
+          }
+          const normalized = cloneNullProto(cur);
+          normalized[k] = sanitized.entry;
+          _ReflectApply(_WeakMapSet, hardenedMapCounts, [normalized, nextCount]);
+          _ReflectApply(st.origSet, this, [normalized]);
+          return;
+        }
         const normalized =
           cur && typeof cur === "object"
-            ? buildHardenedSoundMapObject(cur, getOpts)
-            : (_ObjectCreate(null) as Record<string, unknown>);
-        const k = _String(key);
+            ? buildHardenedSoundMapObject(cur, getOpts, false)
+            : (() => {
+                const empty = _ObjectCreate(null) as Record<string, unknown>;
+                _ReflectApply(_WeakMapSet, hardenedMapCounts, [empty, 0]);
+                return empty;
+              })();
+        const baseCount = (_ReflectApply(_WeakMapGet, hardenedMapCounts, [normalized]) as number | undefined) ?? 0;
         if (value === undefined) {
           if (_ObjectHasOwn(normalized, k)) {
             _ReflectDeleteProperty(normalized, k);
+            _ReflectApply(_WeakMapSet, hardenedMapCounts, [normalized, _MathMax(0, baseCount - 1)]);
             _ReflectApply(st.origSet, this, [normalized]);
           }
           return;
         }
+        const hadKey = _ObjectHasOwn(normalized, k);
+        if (!hadKey && baseCount >= MAX_STRUDEL_SOUNDMAP_ENTRIES) {
+          throw new _RangeError(`soundMap exceeds maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`);
+        }
         const sanitized = sanitizeSoundMapEntry(k, value, getOpts);
         if (sanitized.skip) return;
         normalized[k] = sanitized.entry;
+        _ReflectApply(_WeakMapSet, hardenedMapCounts, [normalized, hadKey ? baseCount : baseCount + 1]);
         _ReflectApply(st.origSet, this, [normalized]);
       };
       _ObjectDefineProperty(soundMapObj, "setKey", {
@@ -1316,7 +1443,7 @@ export function hardenSuperdoughSoundMap(
 
   const current = soundMapObj.get();
   if (!current || typeof current !== "object") return;
-  const next = buildHardenedSoundMapObject(current, () => state!.hapOptions);
+  const next = buildHardenedSoundMapObject(current, () => state!.hapOptions, false);
   _ReflectApply(state.origSet, soundMapObj, [next]);
 }
 
@@ -1329,6 +1456,8 @@ export interface StrudelLoaderWrapperOptions {
   beforeCall?: () => void;
   /** Optional promise tracker (e.g. CLI render page `pendingLoads`). */
   trackPromise?: <T>(promise: Promise<T>) => Promise<T>;
+  /** Fetch and validate remote `aliasBank(url)` JSON with byte & expansion caps before invoking Superdough. */
+  fetchRemoteAliasJson?: boolean;
 }
 
 const MAX_SAMPLE_URL_LENGTH = 2048;
@@ -1339,6 +1468,30 @@ function snapshotSoundMapKeys(getSoundMap?: () => SuperdoughSoundMapLike | null 
   if (!sm || typeof sm.get !== "function") return [];
   const cur = sm.get();
   return cur && typeof cur === "object" ? _ObjectKeys(cur) : [];
+}
+
+function rollbackSoundMapKeys(
+  getSoundMap: (() => SuperdoughSoundMapLike | null | undefined) | undefined,
+  previousKeys: Set<string>,
+  hapOptions?: SanitizeStrudelHapOptions,
+): void {
+  const sm = getSoundMap?.();
+  if (!sm || typeof sm.get !== "function" || typeof sm.set !== "function") return;
+  const current = sm.get();
+  if (current && typeof current === "object") {
+    const keys = _ObjectKeys(current);
+    const trimmed = _ObjectCreate(null) as Record<string, unknown>;
+    let kept = 0;
+    for (let i = 0; i < keys.length && kept < MAX_STRUDEL_SOUNDMAP_ENTRIES; i++) {
+      const k = keys[i];
+      if (_ReflectApply(_SetHas, previousKeys, [k])) {
+        trimmed[k] = current[k];
+        kept++;
+      }
+    }
+    sm.set(trimmed);
+  }
+  hardenSuperdoughSoundMap(sm, hapOptions);
 }
 
 function finalizeSoundMapAfterLoad(
@@ -1352,21 +1505,71 @@ function finalizeSoundMapAfterLoad(
   if (current && typeof current === "object") {
     const keys = _ObjectKeys(current);
     if (keys.length > MAX_STRUDEL_SOUNDMAP_ENTRIES) {
-      const trimmed = _ObjectCreate(null) as Record<string, unknown>;
-      let kept = 0;
-      for (let i = 0; i < keys.length && kept < MAX_STRUDEL_SOUNDMAP_ENTRIES; i++) {
-        const k = keys[i];
-        if (_ReflectApply(_SetHas, previousKeys, [k])) {
-          trimmed[k] = current[k];
-          kept++;
-        }
-      }
-      sm.set(trimmed);
-      hardenSuperdoughSoundMap(sm, hapOptions);
+      rollbackSoundMapKeys(getSoundMap, previousKeys, hapOptions);
       throw new _RangeError(`soundMap exceeds maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`);
     }
   }
   hardenSuperdoughSoundMap(sm, hapOptions);
+}
+
+async function fetchBoundedRemoteJson(url: string, maxBytes: number): Promise<unknown> {
+  if (!_fetch || !_TextDecoder || !_TextDecoderDecode) {
+    throw new _Error("Remote aliasBank() loading is unavailable.");
+  }
+  const res = await _fetch(url);
+  const ok = _ResponseOkGet ? _Boolean(_ReflectApply(_ResponseOkGet, res, [])) : res.ok;
+  const status = _ResponseStatusGet ? _Number(_ReflectApply(_ResponseStatusGet, res, [])) : res.status;
+  if (!ok) throw new _Error(`aliasBank() fetch failed (HTTP ${status}).`);
+  const hdrs = _ResponseHeadersGet ? (_ReflectApply(_ResponseHeadersGet, res, []) as Headers) : res.headers;
+  const clRaw = hdrs && _HeadersGet ? _ReflectApply(_HeadersGet, hdrs, ["content-length"]) : null;
+  const declaredLen = clRaw != null ? _Number(clRaw) : NaN;
+  if (_isFinite(declaredLen) && declaredLen > maxBytes) {
+    throw new _RangeError(`aliasBank() response exceeds maximum ${maxBytes} bytes.`);
+  }
+  const decoder = new _TextDecoder("utf-8");
+  let text = "";
+  let totalBytes = 0;
+  const body = _ResponseBodyGet ? (_ReflectApply(_ResponseBodyGet, res, []) as ReadableStream<Uint8Array> | null) : res.body;
+  if (body && _ReadableStreamGetReader && _ReaderRead) {
+    const reader = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
+    const streamOpts = _ObjectCreate(null) as TextDecodeOptions;
+    streamOpts.stream = true;
+    try {
+      for (;;) {
+        const step = (await _ReflectApply(_ReaderRead, reader, [])) as { done: boolean; value?: Uint8Array };
+        if (step.done) break;
+        const val = step.value;
+        const len = val && _u8ByteLengthGet ? _Number(_ReflectApply(_u8ByteLengthGet, val, [])) : (val?.byteLength ?? 0);
+        totalBytes += len;
+        if (totalBytes > maxBytes) {
+          try {
+            if (_ReaderCancel) await _ReflectApply(_ReaderCancel, reader, []);
+          } catch {
+            /* ignore */
+          }
+          throw new _RangeError(`aliasBank() response exceeds maximum ${maxBytes} bytes.`);
+        }
+        if (val) text += _String(_ReflectApply(_TextDecoderDecode, decoder, [val, streamOpts]));
+      }
+      text += _String(_ReflectApply(_TextDecoderDecode, decoder, []));
+    } finally {
+      try {
+        if (_ReaderReleaseLock) _ReflectApply(_ReaderReleaseLock, reader, []);
+      } catch {
+        /* ignore */
+      }
+    }
+  } else if (_ResponseArrayBuffer) {
+    const ab = (await _ReflectApply(_ResponseArrayBuffer, res, [])) as ArrayBuffer;
+    const len = _abByteLengthGet ? _Number(_ReflectApply(_abByteLengthGet, ab, [])) : ab.byteLength;
+    if (len > maxBytes) {
+      throw new _RangeError(`aliasBank() response exceeds maximum ${maxBytes} bytes.`);
+    }
+    text = _String(_ReflectApply(_TextDecoderDecode, decoder, [ab]));
+  } else {
+    throw new _Error("aliasBank() response body cannot be read safely.");
+  }
+  return _JSONParse(text);
 }
 
 function sanitizeSampleVariantValue(raw: unknown): unknown {
@@ -1511,7 +1714,11 @@ export function wrapStrudelSamples(
       },
       (err: unknown) => {
         try {
-          finalizeSoundMapAfterLoad(opts.getSoundMap, previousKeys, opts.hapOptions);
+          if (err instanceof _RangeError) {
+            rollbackSoundMapKeys(opts.getSoundMap, previousKeys, opts.hapOptions);
+          } else {
+            finalizeSoundMapAfterLoad(opts.getSoundMap, previousKeys, opts.hapOptions);
+          }
         } catch {
           /* preserve primary load error after trimming excess entries */
         }
@@ -1533,9 +1740,69 @@ function sanitizeAliasName(raw: unknown, label: string): string {
   return lower;
 }
 
+function sanitizeAliasBankMap(
+  rawMap: Record<string, unknown>,
+  existingKeys: readonly string[],
+): Record<string, string | string[]> {
+  const bankKeys = _ObjectKeys(rawMap);
+  if (bankKeys.length > MAX_STRUDEL_ALIAS_BANKS) {
+    throw new _RangeError(`aliasBank() map exceeds maximum ${MAX_STRUDEL_ALIAS_BANKS} banks.`);
+  }
+  const cleanMap: Record<string, string | string[]> = {};
+  let totalAliases = 0;
+  for (let i = 0; i < bankKeys.length; i++) {
+    const bk = bankKeys[i];
+    if (_ReflectApply(_SetHas, UNSAFE_OBJECT_KEYS, [bk])) continue;
+    const cleanBank = sanitizeAliasName(bk, "bank");
+    const rawTarget = rawMap[bk];
+    if (typeof rawTarget === "string") {
+      totalAliases++;
+      if (totalAliases > MAX_STRUDEL_TOTAL_ALIASES) {
+        throw new _RangeError(`aliasBank() exceeds maximum ${MAX_STRUDEL_TOTAL_ALIASES} total aliases.`);
+      }
+      cleanMap[cleanBank] = sanitizeAliasName(rawTarget, "alias");
+    } else if (_ArrayIsArray(rawTarget)) {
+      if (rawTarget.length > MAX_STRUDEL_ALIASES_PER_BANK) {
+        throw new _RangeError(`aliasBank() exceeds maximum ${MAX_STRUDEL_ALIASES_PER_BANK} aliases per bank.`);
+      }
+      const cleanArr: string[] = [];
+      for (let j = 0; j < rawTarget.length; j++) {
+        totalAliases++;
+        if (totalAliases > MAX_STRUDEL_TOTAL_ALIASES) {
+          throw new _RangeError(`aliasBank() exceeds maximum ${MAX_STRUDEL_TOTAL_ALIASES} total aliases.`);
+        }
+        cleanArr[cleanArr.length] = sanitizeAliasName(rawTarget[j], "alias");
+      }
+      cleanMap[cleanBank] = cleanArr;
+    } else {
+      throw new _TypeError("aliasBank() alias value must be a string or array of strings.");
+    }
+  }
+
+  // Estimate projected soundMap expansion before invoking Superdough's multiplier loop.
+  if (existingKeys.length > 0) {
+    let projectedAdditions = 0;
+    for (let i = 0; i < existingKeys.length; i++) {
+      const parts = _ReflectApply(_StringSplit, existingKeys[i], ["_"]) as string[];
+      if (parts.length < 2 || !parts[1]) continue;
+      const bank = parts[0];
+      if (_ObjectHasOwn(cleanMap, bank)) {
+        const target = cleanMap[bank];
+        projectedAdditions += _ArrayIsArray(target) ? target.length : 1;
+        if (existingKeys.length + projectedAdditions > MAX_STRUDEL_SOUNDMAP_ENTRIES) {
+          throw new _RangeError(
+            `aliasBank() would exceed maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`,
+          );
+        }
+      }
+    }
+  }
+  return cleanMap;
+}
+
 /**
  * Wrap Superdough's `aliasBank()` so untrusted code cannot multiply `soundMap`
- * into millions of entries or inject unsafe prototype keys.
+ * into millions of entries or inject unsafe prototype keys (both inline and remote URL JSON).
  */
 export function wrapStrudelAliasBank(
   rawAliasBank: (...args: unknown[]) => unknown,
@@ -1552,12 +1819,26 @@ export function wrapStrudelAliasBank(
     }
     const previousKeys = new _Set<string>(existingKeys);
 
-    let fwd: unknown[];
+    let callPromise: Promise<unknown>;
     if (args.length === 1 && typeof args[0] === "string") {
       if (!args[0] || args[0].length > MAX_SAMPLE_URL_LENGTH) {
         throw new _RangeError(`aliasBank() URL exceeds ${MAX_SAMPLE_URL_LENGTH} characters.`);
       }
-      fwd = [args[0]];
+      if (opts.fetchRemoteAliasJson) {
+        const remoteUrl = args[0];
+        callPromise = _ReflectApply(_PromiseThen, fetchBoundedRemoteJson(remoteUrl, MAX_REMOTE_ALIAS_JSON_BYTES), [
+          (parsed: unknown) => {
+            if (!parsed || typeof parsed !== "object" || _ArrayIsArray(parsed)) {
+              throw new _TypeError("aliasBank() remote JSON must be a plain object.");
+            }
+            const currentKeys = snapshotSoundMapKeys(opts.getSoundMap);
+            const cleanMap = sanitizeAliasBankMap(parsed as Record<string, unknown>, currentKeys);
+            return _PromiseResolve(_ReflectApply(rawAliasBank, undefined, [cleanMap]));
+          },
+        ]) as Promise<unknown>;
+      } else {
+        callPromise = _PromiseResolve(_ReflectApply(rawAliasBank, undefined, [args[0]]));
+      }
     } else {
       let rawMap: Record<string, unknown>;
       if (args.length === 2) {
@@ -1568,70 +1849,22 @@ export function wrapStrudelAliasBank(
       } else {
         throw new _TypeError("aliasBank() expects a URL string, an alias map object, or (bank, alias).");
       }
-      const bankKeys = _ObjectKeys(rawMap);
-      if (bankKeys.length > MAX_STRUDEL_ALIAS_BANKS) {
-        throw new _RangeError(`aliasBank() map exceeds maximum ${MAX_STRUDEL_ALIAS_BANKS} banks.`);
-      }
-      const cleanMap: Record<string, string | string[]> = {};
-      let totalAliases = 0;
-      for (let i = 0; i < bankKeys.length; i++) {
-        const bk = bankKeys[i];
-        if (_ReflectApply(_SetHas, UNSAFE_OBJECT_KEYS, [bk])) continue;
-        const cleanBank = sanitizeAliasName(bk, "bank");
-        const rawTarget = rawMap[bk];
-        if (typeof rawTarget === "string") {
-          totalAliases++;
-          if (totalAliases > MAX_STRUDEL_TOTAL_ALIASES) {
-            throw new _RangeError(`aliasBank() exceeds maximum ${MAX_STRUDEL_TOTAL_ALIASES} total aliases.`);
-          }
-          cleanMap[cleanBank] = sanitizeAliasName(rawTarget, "alias");
-        } else if (_ArrayIsArray(rawTarget)) {
-          if (rawTarget.length > MAX_STRUDEL_ALIASES_PER_BANK) {
-            throw new _RangeError(`aliasBank() exceeds maximum ${MAX_STRUDEL_ALIASES_PER_BANK} aliases per bank.`);
-          }
-          const cleanArr: string[] = [];
-          for (let j = 0; j < rawTarget.length; j++) {
-            totalAliases++;
-            if (totalAliases > MAX_STRUDEL_TOTAL_ALIASES) {
-              throw new _RangeError(`aliasBank() exceeds maximum ${MAX_STRUDEL_TOTAL_ALIASES} total aliases.`);
-            }
-            cleanArr[cleanArr.length] = sanitizeAliasName(rawTarget[j], "alias");
-          }
-          cleanMap[cleanBank] = cleanArr;
-        } else {
-          throw new _TypeError("aliasBank() alias value must be a string or array of strings.");
-        }
-      }
-
-      // Estimate projected soundMap expansion before invoking Superdough's multiplier loop.
-      if (existingKeys.length > 0) {
-        let projectedAdditions = 0;
-        for (let i = 0; i < existingKeys.length; i++) {
-          const parts = _ReflectApply(_StringSplit, existingKeys[i], ["_"]) as string[];
-          if (parts.length < 2 || !parts[1]) continue;
-          const bank = parts[0];
-          if (_ObjectHasOwn(cleanMap, bank)) {
-            const target = cleanMap[bank];
-            projectedAdditions += _ArrayIsArray(target) ? target.length : 1;
-            if (existingKeys.length + projectedAdditions > MAX_STRUDEL_SOUNDMAP_ENTRIES) {
-              throw new _RangeError(
-                `aliasBank() would exceed maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`,
-              );
-            }
-          }
-        }
-      }
-      fwd = [cleanMap];
+      const cleanMap = sanitizeAliasBankMap(rawMap, existingKeys);
+      callPromise = _PromiseResolve(_ReflectApply(rawAliasBank, undefined, [cleanMap]));
     }
 
-    const pending = _ReflectApply(_PromiseThen, _PromiseResolve(_ReflectApply(rawAliasBank, undefined, fwd)), [
+    const pending = _ReflectApply(_PromiseThen, callPromise, [
       (res: unknown) => {
         finalizeSoundMapAfterLoad(opts.getSoundMap, previousKeys, opts.hapOptions);
         return res;
       },
       (err: unknown) => {
         try {
-          finalizeSoundMapAfterLoad(opts.getSoundMap, previousKeys, opts.hapOptions);
+          if (err instanceof _RangeError) {
+            rollbackSoundMapKeys(opts.getSoundMap, previousKeys, opts.hapOptions);
+          } else {
+            finalizeSoundMapAfterLoad(opts.getSoundMap, previousKeys, opts.hapOptions);
+          }
         } catch {
           /* preserve primary load error after trimming excess entries */
         }

@@ -434,6 +434,7 @@ const initialization = initStrudel({
     const wrappedAliasBank = wrapStrudelAliasBank(origAliasBank as (...args: unknown[]) => unknown, {
       getSoundMap: () => capturedSoundMap,
       hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
+      fetchRemoteAliasJson: true,
       beforeCall: () => {
         if (loaderCallsInEval >= MAX_STRUDEL_LOADER_CALLS_PER_EVAL) {
           throw new _Error(`too many aliasBank() calls (limit ${MAX_STRUDEL_LOADER_CALLS_PER_EVAL})`);

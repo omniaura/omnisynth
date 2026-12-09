@@ -1174,6 +1174,76 @@ test("hardenSuperdoughSoundMap caps set/setKey at MAX_STRUDEL_SOUNDMAP_ENTRIES w
   await assert.rejects(() => failingRemoteSamples("https://example.test/huge.json"), RangeError);
   assert.deepEqual(Object.keys(rollbackStore), ["sine"], "partial keys added before overflow must be rolled back");
 
+  // Initial hardening skips pre-existing oversized sample entries without crashing startup.
+  let preExistingStore: Record<string, unknown> = {
+    sine: { onTrigger: () => {}, data: { type: "synth" } },
+    oversized_pre: {
+      onTrigger: () => {},
+      data: { type: "sample", samples: Array.from({ length: MAX_STRUDEL_SAMPLE_VARIANTS + 5 }, () => "a.wav") },
+    },
+  };
+  const preExistingSm = {
+    lc: 0,
+    get: () => preExistingStore,
+    set(next: Record<string, unknown>) {
+      preExistingStore = next;
+    },
+    setKey(k: string, v: unknown) {
+      preExistingStore = { ...preExistingStore, [k]: v };
+    },
+  };
+  hardenSuperdoughSoundMap(preExistingSm);
+  assert.deepEqual(Object.keys(preExistingStore), ["sine"], "initial hardening must drop oversized pre-existing entries without throwing");
+  assert.throws(
+    () =>
+      preExistingSm.setKey("oversized_new", {
+        onTrigger: () => {},
+        data: { type: "sample", samples: Array.from({ length: MAX_STRUDEL_SAMPLE_VARIANTS + 1 }, () => "a.wav") },
+      }),
+    RangeError,
+  );
+
+  // Overlapping samples() calls on the same soundMap are serialized so a failing rollback cannot delete another loader's additions.
+  let concStore: Record<string, unknown> = {
+    sine: { onTrigger: () => {}, data: { type: "synth" } },
+  };
+  const concSm = {
+    lc: 0,
+    get: () => concStore,
+    set(next: Record<string, unknown>) {
+      concStore = next;
+    },
+    setKey(k: string, v: unknown) {
+      concStore = { ...concStore, [k]: v };
+    },
+  };
+  hardenSuperdoughSoundMap(concSm);
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const concSamples = wrapStrudelSamples(
+    async (arg: unknown) => {
+      if (arg === "https://example.test/fail.json") {
+        concSm.setKey("partial_bad", { onTrigger: () => {}, data: { type: "sample" } });
+        await firstGate;
+        throw new RangeError("simulated cap overflow");
+      }
+      concSm.setKey("good_concurrent", { onTrigger: () => {}, data: { type: "sample" } });
+    },
+    { getSoundMap: () => concSm },
+  );
+  const failingLoad = concSamples("https://example.test/fail.json");
+  const goodLoad = concSamples("https://example.test/good.json");
+  releaseFirst();
+  await assert.rejects(() => failingLoad, RangeError);
+  await goodLoad;
+  assert.deepEqual(
+    Object.keys(concStore).sort(),
+    ["good_concurrent", "sine"],
+    "failing loader rollback must not remove sounds added by a concurrent loader",
+  );
+
   // Remote aliasBank(url) with fetchRemoteAliasJson: true validates remote JSON before invoking rawAliasBank.
   const http = await import("node:http");
   let serverPayload = JSON.stringify({ gm: Array.from({ length: MAX_STRUDEL_ALIASES_PER_BANK + 5 }, (_, i) => `a${i}`) });

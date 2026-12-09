@@ -3857,11 +3857,10 @@ test("bundled CLI launcher passes user args via env transport (preventing Electr
   // Enforces MAX_CLI_ARGS (4096) cap on both env transport and trailing argv fallback while scrubbing all transport keys.
   const hugeEnv: NodeJS.ProcessEnv = { OMNISYNTH_CLI_ARGC: "5000" };
   for (let i = 0; i < 4200; i++) hugeEnv[`OMNISYNTH_CLI_ARG_${i}`] = `a${i}`;
-  const cappedEnvArgs = extractBundledCliArgs(["OmniSynth", "--omnisynth-cli"], hugeEnv);
-  assert.equal(cappedEnvArgs.length, 4096);
+  assert.throws(() => extractBundledCliArgs(["OmniSynth", "--omnisynth-cli"], hugeEnv), RangeError);
   assert.equal(Object.keys(hugeEnv).some((k) => k.startsWith("OMNISYNTH_CLI_ARG")), false);
   const hugeArgv = ["OmniSynth", "--omnisynth-cli", ...Array.from({ length: 4200 }, (_, i) => `v${i}`)];
-  assert.equal(extractBundledCliArgs(hugeArgv, {}).length, 4096);
+  assert.throws(() => extractBundledCliArgs(hugeArgv, {}), RangeError);
 
   // 2. End-to-end execution of build/bin/omnisynth with a stub MacOS/OmniSynth binary.
   if (process.platform === "darwin" || process.platform === "linux") {

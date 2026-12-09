@@ -314,6 +314,7 @@ const ZZFX_TIME_INDICES: readonly [number, number][] = [
 ];
 const wrappedSoundTriggers = new _WeakSet<object>();
 const hardenedMapCounts = new _WeakMap<object, number>();
+const soundMapLoadQueues = new _WeakMap<object, Promise<unknown>>();
 const MAX_SOUNDMAP_KEY_LENGTH = 128;
 const MAX_REMOTE_ALIAS_JSON_BYTES = 2 * 1024 * 1024;
 interface HardenedSoundMapState {
@@ -1225,6 +1226,7 @@ function sanitizeSoundMapEntry(
   key: string,
   entry: unknown,
   getHapOptions: () => SanitizeStrudelHapOptions | undefined,
+  enforceCap = true,
 ): { skip: true } | { skip: false; entry: unknown } {
   if (!key || key.length > MAX_SOUNDMAP_KEY_LENGTH || _ReflectApply(_SetHas, UNSAFE_OBJECT_KEYS, [key])) return { skip: true };
   const lower = _ReflectApply(_StringToLowerCase, key, []) as string;
@@ -1237,11 +1239,13 @@ function sanitizeSoundMapEntry(
   if (entryData && typeof entryData === "object" && entryData.samples !== undefined) {
     const rawSamples = entryData.samples;
     if (_ArrayIsArray(rawSamples) && rawSamples.length > MAX_STRUDEL_SAMPLE_VARIANTS) {
+      if (!enforceCap) return { skip: true };
       throw new _RangeError(`samples() entry "${key}" exceeds maximum ${MAX_STRUDEL_SAMPLE_VARIANTS} variants.`);
     }
     if (rawSamples && typeof rawSamples === "object" && !_ArrayIsArray(rawSamples)) {
       const sampleKeys = _ObjectKeys(rawSamples as Record<string, unknown>);
       if (sampleKeys.length > MAX_STRUDEL_SAMPLE_VARIANTS) {
+        if (!enforceCap) return { skip: true };
         throw new _RangeError(`samples() note map "${key}" exceeds maximum ${MAX_STRUDEL_SAMPLE_VARIANTS} entries.`);
       }
     }
@@ -1294,7 +1298,7 @@ function buildHardenedSoundMapObject(
   let count = 0;
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
-    const sanitized = sanitizeSoundMapEntry(key, source[key], getHapOptions);
+    const sanitized = sanitizeSoundMapEntry(key, source[key], getHapOptions, enforceCap);
     if (!sanitized.skip) {
       if (enforceCap && count >= MAX_STRUDEL_SOUNDMAP_ENTRIES) {
         throw new _RangeError(`soundMap exceeds maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`);
@@ -1470,6 +1474,20 @@ function snapshotSoundMapKeys(getSoundMap?: () => SuperdoughSoundMapLike | null 
   return cur && typeof cur === "object" ? _ObjectKeys(cur) : [];
 }
 
+function serializeSoundMapLoad<T>(
+  getSoundMap: (() => SuperdoughSoundMapLike | null | undefined) | undefined,
+  run: () => Promise<T>,
+): Promise<T> {
+  const sm = getSoundMap?.();
+  if (!sm || typeof sm !== "object") return run();
+  const prev = (_ReflectApply(_WeakMapGet, soundMapLoadQueues, [sm]) as Promise<unknown> | undefined) ?? _PromiseResolve();
+  const settledPrev = _ReflectApply(_PromiseThen, prev, [() => {}, () => {}]) as Promise<unknown>;
+  const next = _ReflectApply(_PromiseThen, settledPrev, [run]) as Promise<T>;
+  const tail = _ReflectApply(_PromiseThen, next, [() => {}, () => {}]) as Promise<unknown>;
+  _ReflectApply(_WeakMapSet, soundMapLoadQueues, [sm, tail]);
+  return next;
+}
+
 function rollbackSoundMapKeys(
   getSoundMap: (() => SuperdoughSoundMapLike | null | undefined) | undefined,
   previousKeys: Set<string>,
@@ -1643,7 +1661,6 @@ export function wrapStrudelSamples(
     if (existingCount >= MAX_STRUDEL_SOUNDMAP_ENTRIES) {
       throw new _RangeError(`soundMap exceeds maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`);
     }
-    const previousKeys = new _Set<string>(existingKeys);
     let cleanBase: string | undefined;
     if (baseUrl !== undefined) {
       if (typeof baseUrl !== "string" || baseUrl.length > MAX_SAMPLE_URL_LENGTH) {
@@ -1707,24 +1724,34 @@ export function wrapStrudelSamples(
       : cleanBase !== undefined
         ? [fwdArg0, cleanBase]
         : [fwdArg0];
-    const pending = _ReflectApply(_PromiseThen, _PromiseResolve(_ReflectApply(rawSamples, undefined, fwd)), [
-      (res: unknown) => {
-        finalizeSoundMapAfterLoad(opts.getSoundMap, previousKeys, opts.hapOptions);
-        return res;
-      },
-      (err: unknown) => {
-        try {
-          if (err instanceof _RangeError) {
-            rollbackSoundMapKeys(opts.getSoundMap, previousKeys, opts.hapOptions);
-          } else {
-            finalizeSoundMapAfterLoad(opts.getSoundMap, previousKeys, opts.hapOptions);
+    const pending = serializeSoundMapLoad(opts.getSoundMap, () => {
+      const liveKeys = snapshotSoundMapKeys(opts.getSoundMap);
+      if (liveKeys.length >= MAX_STRUDEL_SOUNDMAP_ENTRIES) {
+        throw new _RangeError(`soundMap exceeds maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`);
+      }
+      const prevKeys = new _Set<string>(liveKeys);
+      const invokePromise = _ReflectApply(_PromiseThen, _PromiseResolve(), [
+        () => _ReflectApply(rawSamples, undefined, fwd),
+      ]) as Promise<unknown>;
+      return _ReflectApply(_PromiseThen, invokePromise, [
+        (res: unknown) => {
+          finalizeSoundMapAfterLoad(opts.getSoundMap, prevKeys, opts.hapOptions);
+          return res;
+        },
+        (err: unknown) => {
+          try {
+            if (err instanceof _RangeError) {
+              rollbackSoundMapKeys(opts.getSoundMap, prevKeys, opts.hapOptions);
+            } else {
+              finalizeSoundMapAfterLoad(opts.getSoundMap, prevKeys, opts.hapOptions);
+            }
+          } catch {
+            /* preserve primary load error after trimming excess entries */
           }
-        } catch {
-          /* preserve primary load error after trimming excess entries */
-        }
-        throw err;
-      },
-    ]) as Promise<unknown>;
+          throw err;
+        },
+      ]) as Promise<unknown>;
+    });
     return opts.trackPromise ? opts.trackPromise(pending) : pending;
   };
 }
@@ -1817,28 +1844,15 @@ export function wrapStrudelAliasBank(
     if (existingKeys.length >= MAX_STRUDEL_SOUNDMAP_ENTRIES) {
       throw new _RangeError(`soundMap exceeds maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`);
     }
-    const previousKeys = new _Set<string>(existingKeys);
 
-    let callPromise: Promise<unknown>;
-    if (args.length === 1 && typeof args[0] === "string") {
-      if (!args[0] || args[0].length > MAX_SAMPLE_URL_LENGTH) {
+    const isRemoteUrl = args.length === 1 && typeof args[0] === "string";
+    let remoteUrl = "";
+    let cleanInlineMap: Record<string, string | string[]> | null = null;
+    if (isRemoteUrl) {
+      if (!args[0] || (args[0] as string).length > MAX_SAMPLE_URL_LENGTH) {
         throw new _RangeError(`aliasBank() URL exceeds ${MAX_SAMPLE_URL_LENGTH} characters.`);
       }
-      if (opts.fetchRemoteAliasJson) {
-        const remoteUrl = args[0];
-        callPromise = _ReflectApply(_PromiseThen, fetchBoundedRemoteJson(remoteUrl, MAX_REMOTE_ALIAS_JSON_BYTES), [
-          (parsed: unknown) => {
-            if (!parsed || typeof parsed !== "object" || _ArrayIsArray(parsed)) {
-              throw new _TypeError("aliasBank() remote JSON must be a plain object.");
-            }
-            const currentKeys = snapshotSoundMapKeys(opts.getSoundMap);
-            const cleanMap = sanitizeAliasBankMap(parsed as Record<string, unknown>, currentKeys);
-            return _PromiseResolve(_ReflectApply(rawAliasBank, undefined, [cleanMap]));
-          },
-        ]) as Promise<unknown>;
-      } else {
-        callPromise = _PromiseResolve(_ReflectApply(rawAliasBank, undefined, [args[0]]));
-      }
+      remoteUrl = args[0] as string;
     } else {
       let rawMap: Record<string, unknown>;
       if (args.length === 2) {
@@ -1849,28 +1863,59 @@ export function wrapStrudelAliasBank(
       } else {
         throw new _TypeError("aliasBank() expects a URL string, an alias map object, or (bank, alias).");
       }
-      const cleanMap = sanitizeAliasBankMap(rawMap, existingKeys);
-      callPromise = _PromiseResolve(_ReflectApply(rawAliasBank, undefined, [cleanMap]));
+      cleanInlineMap = sanitizeAliasBankMap(rawMap, existingKeys);
     }
 
-    const pending = _ReflectApply(_PromiseThen, callPromise, [
-      (res: unknown) => {
-        finalizeSoundMapAfterLoad(opts.getSoundMap, previousKeys, opts.hapOptions);
-        return res;
-      },
-      (err: unknown) => {
-        try {
-          if (err instanceof _RangeError) {
-            rollbackSoundMapKeys(opts.getSoundMap, previousKeys, opts.hapOptions);
-          } else {
-            finalizeSoundMapAfterLoad(opts.getSoundMap, previousKeys, opts.hapOptions);
-          }
-        } catch {
-          /* preserve primary load error after trimming excess entries */
+    const pending = serializeSoundMapLoad(opts.getSoundMap, () => {
+      const liveKeys = snapshotSoundMapKeys(opts.getSoundMap);
+      if (liveKeys.length >= MAX_STRUDEL_SOUNDMAP_ENTRIES) {
+        throw new _RangeError(`soundMap exceeds maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`);
+      }
+      const prevKeys = new _Set<string>(liveKeys);
+      let callPromise: Promise<unknown>;
+      if (isRemoteUrl) {
+        if (opts.fetchRemoteAliasJson) {
+          callPromise = _ReflectApply(_PromiseThen, fetchBoundedRemoteJson(remoteUrl, MAX_REMOTE_ALIAS_JSON_BYTES), [
+            (parsed: unknown) => {
+              if (!parsed || typeof parsed !== "object" || _ArrayIsArray(parsed)) {
+                throw new _TypeError("aliasBank() remote JSON must be a plain object.");
+              }
+              const currentKeys = snapshotSoundMapKeys(opts.getSoundMap);
+              const cleanMap = sanitizeAliasBankMap(parsed as Record<string, unknown>, currentKeys);
+              return _PromiseResolve(_ReflectApply(rawAliasBank, undefined, [cleanMap]));
+            },
+          ]) as Promise<unknown>;
+        } else {
+          callPromise = _ReflectApply(_PromiseThen, _PromiseResolve(), [
+            () => _ReflectApply(rawAliasBank, undefined, [remoteUrl]),
+          ]) as Promise<unknown>;
         }
-        throw err;
-      },
-    ]) as Promise<unknown>;
+      } else {
+        // Re-check projected expansion against the latest serialized soundMap state.
+        const recheckedMap = sanitizeAliasBankMap(cleanInlineMap as Record<string, unknown>, liveKeys);
+        callPromise = _ReflectApply(_PromiseThen, _PromiseResolve(), [
+          () => _ReflectApply(rawAliasBank, undefined, [recheckedMap]),
+        ]) as Promise<unknown>;
+      }
+      return _ReflectApply(_PromiseThen, callPromise, [
+        (res: unknown) => {
+          finalizeSoundMapAfterLoad(opts.getSoundMap, prevKeys, opts.hapOptions);
+          return res;
+        },
+        (err: unknown) => {
+          try {
+            if (err instanceof _RangeError) {
+              rollbackSoundMapKeys(opts.getSoundMap, prevKeys, opts.hapOptions);
+            } else {
+              finalizeSoundMapAfterLoad(opts.getSoundMap, prevKeys, opts.hapOptions);
+            }
+          } catch {
+            /* preserve primary load error after trimming excess entries */
+          }
+          throw err;
+        },
+      ]) as Promise<unknown>;
+    });
     return opts.trackPromise ? opts.trackPromise(pending) : pending;
   };
 }

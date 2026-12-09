@@ -557,12 +557,14 @@ describe("importSong validation", () => {
     assert.equal(evolved.length, MAX_EXPANDED_STEPS);
     assert.ok(performance.now() - tGen < 2000, "genetic() on MAX_EXPANDED_STEPS must stay within step budget");
 
-    // 2. lsystem() bounds multi-MB rule values before regex/splitting.
+    // 2. lsystem() bounds multi-MB rule values before regex/splitting and rejects oversized rule maps.
     const hugeRule = "0 ".repeat(300_000);
     const tLs = performance.now();
     const lsSteps = lsystem("C", "minor", "0 0 0 0", { "0": hugeRule }, 6, 4, 64);
     assert.equal(lsSteps.length, 64);
     assert.ok(performance.now() - tLs < 1000, "lsystem() must slice and cache huge rule strings");
+    const tooManyRules = Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`r${i}`, "0 1"]));
+    assert.throws(() => lsystem("C", "minor", "r0", tooManyRules, 2, 4, 16), /at most 64 L-system rules/);
 
     // 3. MarkovChain.generate() hoists transition keys outside the loop (O(N) instead of O(N^2)).
     const chain = new MarkovChain(1);
@@ -573,11 +575,11 @@ describe("importSong validation", () => {
     assert.equal(generated.length, 2048);
     assert.ok(performance.now() - tMk < 1000, "MarkovChain.generate() must not copy keys on every miss");
 
-    // 4. parseSteps() bounds note and duration string lengths.
+    // 4. parseSteps() bounds note and duration string lengths (including shorthand string steps).
     assert.throws(() => parseSteps([{ note: "C".repeat(64) }]), /note must be/);
     assert.throws(() => parseSteps([{ note: ["C4", "D".repeat(64)] }]), /note must be/);
     assert.throws(() => parseSteps([{ note: "C4", duration: "8".repeat(32) }]), /duration must be/);
-    assert.equal((parseSteps(["C".repeat(64)])[0].note as string).length, 32);
+    assert.throws(() => parseSteps(["C".repeat(64)]), /note must be/);
 
     // 5. createPatch() clamps PluckSynth resonance to NormalRange (0..0.99), restricts rolloff, and enforces MAX_CUSTOM_PATCHES.
     const eng = new AudioEngine();

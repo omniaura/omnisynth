@@ -323,6 +323,13 @@ if (typeof origSetFunction === "function") {
         const cleanInput: Record<string, unknown> = { name: inputName, type: inputType };
         if (_ObjectHasOwn(inputRec, "default")) {
           const inputDefault = inputRec.default;
+          if (
+            typeof inputDefault !== "number" &&
+            typeof inputDefault !== "boolean" &&
+            typeof inputDefault !== "string"
+          ) {
+            throw new _TypeError("Hydra setFunction() input default must be a primitive value.");
+          }
           if (typeof inputDefault === "string" && inputDefault.length > MAX_HYDRA_INPUT_DEFAULT_STR) {
             throw new _RangeError(`Hydra setFunction() input default exceeds ${MAX_HYDRA_INPUT_DEFAULT_STR} characters.`);
           }

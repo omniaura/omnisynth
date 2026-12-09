@@ -121,6 +121,9 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     "yield",
     "do",
     "else",
+    "break",
+    "continue",
+    "debugger",
   ]) {
     EXPR_KEYWORDS[kw] = true;
   }
@@ -206,10 +209,34 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     OBJ_PUNCT[p] = true;
   }
 
-  return function analyzeWorkletModule(source: string): WorkletModuleAnalysis {
+  const runPass = (
+    source: string,
+    forceRegexOffsets: Record<number, true> | null,
+    recordAmbiguous: number[] | null,
+    phaseOut: { phase: "lex" | "walk" },
+  ): WorkletModuleAnalysis => {
+    phaseOut.phase = "lex";
     const len = source.length;
     const ch = (idx: number): number => _ReflectApply(_charCodeAt, source, [idx]);
     const sub = (a: number, b: number): string => _ReflectApply(_slice, source, [a, b]);
+
+    const canCloseRegexOnSameLine = (pos: number): boolean => {
+      let k = pos + 1;
+      let inCls = false;
+      while (k < len) {
+        const rc = ch(k);
+        if (isLineTerm(rc)) return false;
+        if (rc === 92) {
+          k += 2;
+          continue;
+        }
+        if (rc === 91) inCls = true;
+        else if (rc === 93) inCls = false;
+        else if (rc === 47 && !inCls) return true;
+        k++;
+      }
+      return false;
+    };
 
     type Tok = {
       kind: "ident" | "string" | "punct" | "other";
@@ -245,6 +272,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let prevColonWasExpr = false;
     let prevWasObjKw = false;
     let prevWasAsiExprKw = false;
+    let prevWasBreakContinue = false;
     let prevWasMemberIdent = false;
     let prevWasExport = false;
     let prevWasExportDefault = false;
@@ -252,6 +280,32 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let prevWasForAwait = false;
     let prevAsyncWasExpr = false;
     let prevParenWasFnExpr = false;
+    let prevWasModuleSpec = false;
+    // Track `var` / `let` declarations so ASI-terminated uninitialized bindings
+    // (`let x\n/re/`, `var a = 1, b\n/re/`, `export let z\n/re/`) allow a following RegExp literal:
+    // 0 = idle
+    // 1 = saw `var`/`let` or `,` at varDeclDepth (expecting binding ident -> 2, or `{`/`[` -> 3)
+    // 2 = saw uninitialized binding ident at varDeclDepth (next `=` -> 3, `,` -> 1, `\n/` -> regex!)
+    // 3 = inside initializer or destructuring pattern (`,`: -> 1, `;` or ASI statement boundary: -> 0)
+    let varDeclState = 0;
+    let varDeclDepth = 0;
+    let varDeclCanEnd = false;
+    // Exact top-level `import` / `export ... from` module-specifier state machine (`curDepth === 0`):
+    // 0  = idle
+    // 1  = saw `import` (next: string spec | `*` | `{` | `defer` | `source` | default ident)
+    // 4  = saw `export` (next: `*` | `{`)
+    // 10 = saw `import *` or `import x, *` or `import defer *` (next: `as`)
+    // 11 = inside top-level `import { ... }` / `export { ... }` (closing `}` at depth 0 -> 20)
+    // 12 = saw `import defaultIdent` (next: `,` | `from`)
+    // 13 = saw `import * as` (next: binding ident -> 20)
+    // 14 = saw `import defaultIdent,` (next: `*` | `{`)
+    // 15 = saw `export *` (next: `as` | `from`)
+    // 16 = saw `export * as` (next: ident or string export name -> 20)
+    // 17 = saw `import defer` (next: `*` -> 10 | `,` -> 14 | `from` -> 30)
+    // 18 = saw `import source` (next: `from` -> 30 | `,` -> 14 | binding ident -> 20)
+    // 20 = clause complete; ONLY immediate `from` advances to 30, any other top-level token resets to 0
+    // 30 = saw `from`; ONLY immediate string is a module specifier, any other top-level token resets to 0
+    let moduleDeclState = 0;
     // State machine for `FunctionExpression` headers between `function` and `(`:
     // 0 = none, 1 = saw `function`, 2 = saw `*`, 3 = saw optional name.
     let fnExprHeader = 0;
@@ -260,6 +314,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     const resetTransientState = () => {
       prevWasObjKw = false;
       prevWasAsiExprKw = false;
+      prevWasBreakContinue = false;
       prevWasMemberIdent = false;
       prevWasExport = false;
       prevWasExportDefault = false;
@@ -267,6 +322,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       prevWasForAwait = false;
       prevAsyncWasExpr = false;
       prevParenWasFnExpr = false;
+      prevWasModuleSpec = false;
       fnExprHeader = 0;
       sawLineTerm = false;
     };
@@ -437,7 +493,12 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       const curDepth = braceLen + parenLen + bracketDepth;
 
       // Regex literal vs division operator
-      if (c === 47 && exprAllowed) {
+      const allowRegex =
+        exprAllowed ||
+        (prevWasModuleSpec && sawLineTerm) ||
+        (varDeclState === 2 && curDepth === varDeclDepth && sawLineTerm) ||
+        (forceRegexOffsets !== null && Boolean(forceRegexOffsets[i]));
+      if (c === 47 && allowRegex) {
         const start = i;
         i++;
         let inClass = false;
@@ -461,11 +522,23 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         if (!closed) throw new _Error("Unterminated regular expression literal in worklet module.");
         while (i < len && isIdentPart(ch(i))) i++;
         pushTok("other", "/re/", curDepth, start, i);
+        if (curDepth === 0) moduleDeclState = 0;
+        if (varDeclState !== 0 && curDepth === varDeclDepth) {
+          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
+            varDeclCanEnd = true;
+          } else {
+            varDeclState = 0;
+            varDeclCanEnd = false;
+          }
+        }
         resetTransientState();
         exprAllowed = false;
         prevKind = "other";
         prevValue = "/re/";
         continue;
+      }
+      if (c === 47 && sawLineTerm && recordAmbiguous !== null && canCloseRegexOnSameLine(i)) {
+        recordAmbiguous[recordAmbiguous.length] = i;
       }
 
       // String literal
@@ -473,8 +546,23 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         const strVal = readString(c);
         pushTok("string", strVal, curDepth, start, i);
+        const isModuleSpec = curDepth === 0 && (moduleDeclState === 1 || moduleDeclState === 30);
+        if (curDepth === 0) {
+          moduleDeclState = moduleDeclState === 16 ? 20 : 0;
+        }
+        if (varDeclState !== 0 && curDepth === varDeclDepth) {
+          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
+            varDeclCanEnd = true;
+          } else {
+            varDeclState = 0;
+            varDeclCanEnd = false;
+          }
+        }
         resetTransientState();
+        // A top-level `import "mod"` or `import/export ... from "mod"` module specifier can end via ASI
+        // before a RegExp literal ONLY after a LineTerminator (`prevWasModuleSpec && sawLineTerm`).
         exprAllowed = false;
+        prevWasModuleSpec = isModuleSpec;
         prevKind = "string";
         prevValue = strVal;
         continue;
@@ -484,6 +572,15 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (c === 96) {
         const start = i;
         i++;
+        if (curDepth === 0) moduleDeclState = 0;
+        if (varDeclState === 1 || varDeclState === 2) {
+          if (curDepth === varDeclDepth) {
+            varDeclState = 0;
+            varDeclCanEnd = false;
+          }
+        } else if (varDeclState === 3 && curDepth === varDeclDepth) {
+          varDeclCanEnd = true;
+        }
         pushTok("other", "`", curDepth, start, i);
         scanTemplateSegment();
         continue;
@@ -506,6 +603,15 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           break;
         }
         pushTok("other", "0", curDepth, start, i);
+        if (curDepth === 0) moduleDeclState = 0;
+        if (varDeclState !== 0 && curDepth === varDeclDepth) {
+          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
+            varDeclCanEnd = true;
+          } else {
+            varDeclState = 0;
+            varDeclCanEnd = false;
+          }
+        }
         resetTransientState();
         exprAllowed = false;
         prevKind = "other";
@@ -558,18 +664,83 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const isClassExpr = !prevWasMember && word === "class" && isExprPosForFnClass();
         const nextAsyncWasExpr = !prevWasMember && word === "async" && isExprPosForFnClass();
         const nextForAwait = !prevWasMember && word === "await" && prevWasFor;
+        const isBreakContinueLabel = !prevWasMember && prevWasBreakContinue && !sawLineTerm;
+        const nextBreakContinue = !prevWasMember && (word === "break" || word === "continue");
         const nextFnHeader = isFnExpr
           ? 1
           : fnExprHeader === 1 || fnExprHeader === 2
             ? 3
             : 0;
+        if (curDepth === 0) {
+          if (!prevWasMember && word === "import") {
+            moduleDeclState = 1;
+          } else if (!prevWasMember && word === "export") {
+            moduleDeclState = 4;
+          } else if (moduleDeclState === 1 && !prevWasMember) {
+            moduleDeclState = word === "defer" ? 17 : word === "source" ? 18 : 12;
+          } else if (moduleDeclState === 10 && !prevWasMember && word === "as") {
+            moduleDeclState = 13;
+          } else if (moduleDeclState === 13 && !prevWasMember) {
+            moduleDeclState = 20;
+          } else if (moduleDeclState === 12 && !prevWasMember && word === "from") {
+            moduleDeclState = 30;
+          } else if (moduleDeclState === 17 && !prevWasMember && word === "from") {
+            moduleDeclState = 30;
+          } else if (moduleDeclState === 18 && !prevWasMember) {
+            moduleDeclState = word === "from" ? 30 : 20;
+          } else if (moduleDeclState === 15 && !prevWasMember && word === "as") {
+            moduleDeclState = 16;
+          } else if (moduleDeclState === 15 && !prevWasMember && word === "from") {
+            moduleDeclState = 30;
+          } else if (moduleDeclState === 16 && !prevWasMember) {
+            moduleDeclState = 20;
+          } else if (moduleDeclState === 20 && !prevWasMember && word === "from") {
+            // Per ECMAScript §16.2.3, `ExportDeclaration : export NamedExports FromClause` and
+            // `ImportDeclaration` permit LineTerminators before `from`; ASI before `/` is gated by `sawLineTerm`.
+            moduleDeclState = 30;
+          } else {
+            moduleDeclState = 0;
+          }
+        }
+        if (varDeclState !== 0 && curDepth === varDeclDepth) {
+          if (varDeclState === 1 && !prevWasMember) {
+            varDeclState = 2;
+            varDeclCanEnd = true;
+          } else if (varDeclState === 3) {
+            if (sawLineTerm && varDeclCanEnd && !prevWasMember && word !== "in" && word !== "instanceof") {
+              varDeclState = 0;
+              varDeclCanEnd = false;
+            } else {
+              varDeclCanEnd = prevWasMember || !EXPR_KEYWORDS[word];
+            }
+          } else {
+            varDeclState = 0;
+            varDeclCanEnd = false;
+          }
+        }
+        if (
+          varDeclState === 0 &&
+          !prevWasMember &&
+          (word === "var" || word === "let") &&
+          (exprAllowed || prevWasExport || sawLineTerm) &&
+          parenLen === 0 &&
+          bracketDepth === 0 &&
+          (braceLen === 0 || braceStack[braceLen - 1] !== "expr") &&
+          moduleDeclState !== 11
+        ) {
+          varDeclState = 1;
+          varDeclDepth = curDepth;
+          varDeclCanEnd = false;
+        }
         if (isClassExpr) {
           classExprStack[classExprLen++] = curDepth;
         }
         resetTransientState();
-        exprAllowed = (!prevWasMember && Boolean(EXPR_KEYWORDS[word])) || isForOf || isExportDefault;
+        exprAllowed =
+          (!prevWasMember && Boolean(EXPR_KEYWORDS[word])) || isForOf || isExportDefault || isBreakContinueLabel;
         prevWasObjKw = (!prevWasMember && Boolean(OBJ_KEYWORDS[word])) || isForOf || isExportDefault;
         prevWasAsiExprKw = !prevWasMember && (word === "return" || word === "yield");
+        prevWasBreakContinue = nextBreakContinue;
         prevWasMemberIdent = prevWasMember;
         prevWasExport = !prevWasMember && word === "export";
         prevWasExportDefault = isExportDefault;
@@ -599,6 +770,24 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           classExprLen--;
           braceKind = "expr-block";
         }
+        if (curDepth === 0) {
+          if (moduleDeclState === 1 || moduleDeclState === 4 || moduleDeclState === 14) {
+            moduleDeclState = 11;
+          } else {
+            moduleDeclState = 0;
+          }
+        }
+        if (varDeclState !== 0 && curDepth === varDeclDepth) {
+          if (varDeclState === 1) {
+            varDeclState = 3;
+            varDeclCanEnd = false;
+          } else if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
+            varDeclCanEnd = false;
+          } else {
+            varDeclState = 0;
+            varDeclCanEnd = false;
+          }
+        }
         braceStack[braceLen++] = braceKind;
         ternaryStack[braceLen + parenLen + bracketDepth] = 0;
         i++;
@@ -618,6 +807,17 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           scanTemplateSegment();
           continue;
         }
+        if (nextDepth === 0) {
+          moduleDeclState = moduleDeclState === 11 ? 20 : 0;
+        }
+        if (varDeclState !== 0) {
+          if (nextDepth < varDeclDepth) {
+            varDeclState = 0;
+            varDeclCanEnd = false;
+          } else if (nextDepth === varDeclDepth && varDeclState === 3) {
+            varDeclCanEnd = true;
+          }
+        }
         pushTok("punct", "}", nextDepth, start, i);
         resetTransientState();
         exprAllowed = closedKind === "block";
@@ -629,6 +829,15 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       // Parens
       if (c === 40) {
         const start = i;
+        if (curDepth === 0 && moduleDeclState !== 0) moduleDeclState = 0;
+        if (varDeclState !== 0 && curDepth === varDeclDepth) {
+          if (varDeclState === 3) {
+            varDeclCanEnd = false;
+          } else {
+            varDeclState = 0;
+            varDeclCanEnd = false;
+          }
+        }
         pushTok("punct", "(", curDepth, start, start + 1);
         let pKind = "expr";
         if (fnExprHeader > 0) {
@@ -659,6 +868,14 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const closedParen = parenLen > 0 ? parenStack[--parenLen] : "expr";
         const nextDepth = braceLen + parenLen + bracketDepth;
         pruneClassExprDepth(nextDepth);
+        if (varDeclState !== 0) {
+          if (nextDepth < varDeclDepth) {
+            varDeclState = 0;
+            varDeclCanEnd = false;
+          } else if (nextDepth === varDeclDepth && varDeclState === 3) {
+            varDeclCanEnd = true;
+          }
+        }
         pushTok("punct", ")", nextDepth, start, i);
         resetTransientState();
         exprAllowed = closedParen === "control" || closedParen === "for";
@@ -671,6 +888,16 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       // Brackets
       if (c === 91) {
         const start = i;
+        if (curDepth === 0) moduleDeclState = 0;
+        if (varDeclState !== 0 && curDepth === varDeclDepth) {
+          if (varDeclState === 1 || varDeclState === 3) {
+            varDeclState = 3;
+            varDeclCanEnd = false;
+          } else {
+            varDeclState = 0;
+            varDeclCanEnd = false;
+          }
+        }
         pushTok("punct", "[", curDepth, start, start + 1);
         bracketDepth++;
         ternaryStack[braceLen + parenLen + bracketDepth] = 0;
@@ -687,6 +914,15 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         i++;
         const nextDepth = braceLen + parenLen + bracketDepth;
         pruneClassExprDepth(nextDepth);
+        if (nextDepth === 0) moduleDeclState = 0;
+        if (varDeclState !== 0) {
+          if (nextDepth < varDeclDepth) {
+            varDeclState = 0;
+            varDeclCanEnd = false;
+          } else if (nextDepth === varDeclDepth && varDeclState === 3) {
+            varDeclCanEnd = true;
+          }
+        }
         pushTok("punct", "]", nextDepth, start, i);
         resetTransientState();
         exprAllowed = false;
@@ -699,6 +935,14 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (c === 61 && i + 1 < len && ch(i + 1) === 62) {
         const start = i;
         i += 2;
+        if (curDepth === 0) moduleDeclState = 0;
+        if (varDeclState !== 0 && curDepth === varDeclDepth) {
+          if (varDeclState === 3) varDeclCanEnd = false;
+          else {
+            varDeclState = 0;
+            varDeclCanEnd = false;
+          }
+        }
         pushTok("punct", "=>", curDepth, start, i);
         resetTransientState();
         exprAllowed = true;
@@ -710,6 +954,16 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         const op = c === 43 ? "++" : "--";
         i += 2;
+        if (curDepth === 0) moduleDeclState = 0;
+        if (varDeclState !== 0 && curDepth === varDeclDepth) {
+          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
+            // Postfix ++/-- on the same line keeps varDeclCanEnd; prefix ++/-- does not end initializer.
+            varDeclCanEnd = !exprAllowed;
+          } else {
+            varDeclState = 0;
+            varDeclCanEnd = false;
+          }
+        }
         pushTok("punct", op, curDepth, start, i);
         resetTransientState();
         prevKind = "punct";
@@ -719,6 +973,14 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (c === 46 && i + 2 < len && ch(i + 1) === 46 && ch(i + 2) === 46) {
         const start = i;
         i += 3;
+        if (curDepth === 0) moduleDeclState = 0;
+        if (varDeclState !== 0 && curDepth === varDeclDepth) {
+          if (varDeclState === 3) varDeclCanEnd = false;
+          else {
+            varDeclState = 0;
+            varDeclCanEnd = false;
+          }
+        }
         pushTok("punct", "...", curDepth, start, i);
         resetTransientState();
         exprAllowed = true;
@@ -729,6 +991,14 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (c === 63 && i + 1 < len && ch(i + 1) === 63) {
         const start = i;
         i += 2;
+        if (curDepth === 0) moduleDeclState = 0;
+        if (varDeclState !== 0 && curDepth === varDeclDepth) {
+          if (varDeclState === 3) varDeclCanEnd = false;
+          else {
+            varDeclState = 0;
+            varDeclCanEnd = false;
+          }
+        }
         pushTok("punct", "??", curDepth, start, i);
         resetTransientState();
         exprAllowed = true;
@@ -739,6 +1009,14 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (c === 63 && i + 1 < len && ch(i + 1) === 46 && !(i + 2 < len && ch(i + 2) >= 48 && ch(i + 2) <= 57)) {
         const start = i;
         i += 2;
+        if (curDepth === 0) moduleDeclState = 0;
+        if (varDeclState !== 0 && curDepth === varDeclDepth) {
+          if (varDeclState === 3) varDeclCanEnd = false;
+          else {
+            varDeclState = 0;
+            varDeclCanEnd = false;
+          }
+        }
         pushTok("punct", "?.", curDepth, start, i);
         resetTransientState();
         exprAllowed = false;
@@ -751,6 +1029,34 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       const p = _fromCharCode(c);
       i++;
       pushTok("punct", p, curDepth, start, i);
+      if (curDepth === 0) {
+        if (c === 42 /* * */ && (moduleDeclState === 1 || moduleDeclState === 14 || moduleDeclState === 17)) {
+          moduleDeclState = 10;
+        } else if (c === 42 /* * */ && moduleDeclState === 4) {
+          moduleDeclState = 15;
+        } else if (c === 44 /* , */ && (moduleDeclState === 12 || moduleDeclState === 17 || moduleDeclState === 18)) {
+          moduleDeclState = 14;
+        } else {
+          moduleDeclState = 0;
+        }
+      }
+      if (varDeclState !== 0 && curDepth === varDeclDepth) {
+        if (c === 59 /* ; */) {
+          varDeclState = 0;
+          varDeclCanEnd = false;
+        } else if (c === 44 /* , */ && (varDeclState === 2 || varDeclState === 3)) {
+          varDeclState = 1;
+          varDeclCanEnd = false;
+        } else if (c === 61 /* = */ && varDeclState === 2) {
+          varDeclState = 3;
+          varDeclCanEnd = false;
+        } else if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd && (c === 33 /* ! */ || c === 126 /* ~ */))) {
+          varDeclCanEnd = false;
+        } else {
+          varDeclState = 0;
+          varDeclCanEnd = false;
+        }
+      }
       const nextFnHeader = c === 42 && fnExprHeader === 1 ? 2 : 0;
       if (c === 59) {
         if (parenLen > 0 && parenStack[parenLen - 1] === "for" && braceLen + bracketDepth === forBaseDepth[parenLen - 1]) {
@@ -775,6 +1081,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       prevKind = "punct";
       prevValue = p;
     }
+
+    phaseOut.phase = "walk";
 
     // Walk token stream for static import / re-export declarations, `import.meta`, and dynamic `import()`.
     const specifiers: WorkletSpecifierSpan[] = [];
@@ -912,6 +1220,66 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     out.specifiers = specifiers;
     out.importMetas = importMetas;
     return out;
+  };
+
+  const analysesEqual = (a: WorkletModuleAnalysis, b: WorkletModuleAnalysis): boolean => {
+    if (a.specifiers.length !== b.specifiers.length || a.importMetas.length !== b.importMetas.length) {
+      return false;
+    }
+    for (let k = 0; k < a.specifiers.length; k++) {
+      const sa = a.specifiers[k];
+      const sb = b.specifiers[k];
+      if (
+        sa.value !== sb.value ||
+        sa.start !== sb.start ||
+        sa.end !== sb.end ||
+        sa.hasAttributes !== sb.hasAttributes
+      ) {
+        return false;
+      }
+    }
+    for (let k = 0; k < a.importMetas.length; k++) {
+      const ma = a.importMetas[k];
+      const mb = b.importMetas[k];
+      if (ma.start !== mb.start || ma.end !== mb.end) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  return function analyzeWorkletModule(source: string): WorkletModuleAnalysis {
+    const ambiguous: number[] = [];
+    const primaryPhase: { phase: "lex" | "walk" } = { phase: "lex" };
+    const primary = runPass(source, null, ambiguous, primaryPhase);
+    if (ambiguous.length === 0) return primary;
+    if (ambiguous.length > 16) {
+      throw new _Error("Too many ambiguous newline division/RegExp tokens in worklet module.");
+    }
+    const verifyForced = (offsets: Record<number, true>) => {
+      const altPhase: { phase: "lex" | "walk" } = { phase: "lex" };
+      let alt: WorkletModuleAnalysis;
+      try {
+        alt = runPass(source, offsets, null, altPhase);
+      } catch (err) {
+        if (altPhase.phase === "walk") throw err;
+        return;
+      }
+      if (!analysesEqual(primary, alt)) {
+        throw new _Error("Ambiguous newline division/RegExp literal in worklet module.");
+      }
+    };
+    if (ambiguous.length > 1) {
+      const allOffsets: Record<number, true> = _ObjectCreate(null);
+      for (let k = 0; k < ambiguous.length; k++) allOffsets[ambiguous[k]] = true;
+      verifyForced(allOffsets);
+    }
+    for (let k = 0; k < ambiguous.length; k++) {
+      const single: Record<number, true> = _ObjectCreate(null);
+      single[ambiguous[k]] = true;
+      verifyForced(single);
+    }
+    return primary;
   };
 }
 

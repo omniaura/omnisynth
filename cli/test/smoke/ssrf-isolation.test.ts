@@ -2511,6 +2511,9 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
           `const o = { if: () => 2 }; o.if(1) / 2; import "data:text\\x2fjavascript,export const x=1;"; // 1`,
           `const a = { ...{ x: 1 } / 2 }; import "data:text\\x2fjavascript,export const x=1;"; // 1`,
           `function f() { return\n{} /"/; }; import "data:text/javascript,export const x=1;"; // "`,
+          `debugger\n/'/; import("data:text/javascript,export const x=1;"); //'`,
+          `L: for (;;) { break L\n/'/; import("data:text/javascript,export const x=1;"); //' }`,
+          `import ${JSON.stringify(subUrl)}\n/'/; import("data:text/javascript,export const x=1;"); //'`,
         ];
         dataDepBlocked = true;
         for (let pi = 0; pi < dataDepPayloads.length; pi++) {
@@ -3055,6 +3058,339 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       workletSpamCheck.created > 0 && workletSpamCheck.created < 12,
       `unexpected AudioWorkletNode spam count: ${workletSpamCheck.created}`,
     );
+
+    // Pass 22: Verify pre-decode data: MIME/WHATWG-control hardening, extra DOM image sinks,
+    // CSS rule/animation sinks, and Range <style> mutation guards in the real Strudel Chromium frame.
+    const pass22FrameCheck = await strudelFrame!.evaluate(() => {
+      const mkPngB64 = (w: number, h: number): string => {
+        const p = new Uint8Array(33);
+        p.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52], 0);
+        new DataView(p.buffer).setUint32(16, w, false);
+        new DataView(p.buffer).setUint32(20, h, false);
+        let bin = "";
+        for (let i = 0; i < p.length; i++) bin += String.fromCharCode(p[i]);
+        return btoa(bin);
+      };
+      const hugeB64 = mkPngB64(65535, 65535);
+      const smallB64 = mkPngB64(4, 4);
+      const hugeUrl = `data:image/png;base64,${hugeB64}`;
+      const smallUrl = `data:image/png;base64,${smallB64}`;
+      const mustThrow = (fn: () => void): boolean => {
+        try {
+          fn();
+          return false;
+        } catch {
+          return true;
+        }
+      };
+
+      const img = document.createElement("img");
+      const mimeSmuggleBlocked = mustThrow(() => {
+        img.src = `data:image/png;x=image/svg+xml;base64,${hugeB64}`;
+      });
+      const svgSpoofBlocked = mustThrow(() => {
+        img.src = `data:image/svg+xml;base64,${hugeB64}`;
+      });
+      const tabSchemeBlocked = mustThrow(() => {
+        img.src = `d\tata:image/png;base64,${hugeB64}`;
+      });
+      const c0SrcsetBlocked = mustThrow(() => {
+        img.srcset = `\x01data:image/png;base64,${hugeB64} 1x`;
+      });
+      const tabBase64Blocked = mustThrow(() => {
+        img.src = `data:image/png;ba\tse64,${hugeB64}`;
+      });
+
+      const input = document.createElement("input");
+      const video = document.createElement("video");
+      const link = document.createElement("link");
+      const source = document.createElement("source");
+      const domSinksBlocked =
+        mustThrow(() => { input.src = hugeUrl; }) &&
+        mustThrow(() => { video.poster = hugeUrl; }) &&
+        mustThrow(() => { video.setAttribute("poster", hugeUrl); }) &&
+        mustThrow(() => { link.href = hugeUrl; }) &&
+        mustThrow(() => { link.imageSrcset = `${hugeUrl} 1x`; }) &&
+        mustThrow(() => { link.setAttribute("imagesrcset", `${hugeUrl} 1x`); }) &&
+        mustThrow(() => { source.src = hugeUrl; });
+
+      const sheet = new CSSStyleSheet();
+      sheet.insertRule("@media all {}", 0);
+      const mediaRule = sheet.cssRules[0] as CSSGroupingRule;
+      const groupRuleBlocked = mustThrow(() => {
+        mediaRule.insertRule(`body { background: url("${hugeUrl}"); }`, 0);
+      });
+      const addRuleBlocked =
+        typeof (sheet as unknown as { addRule?: (s: string, r: string) => void }).addRule === "function"
+          ? mustThrow(() => {
+              (sheet as unknown as { addRule: (s: string, r: string) => void }).addRule("body", `background: url("${hugeUrl}")`);
+            })
+          : true;
+      sheet.insertRule("@keyframes p22 {}", 1);
+      const kfRule = sheet.cssRules[1] as CSSKeyframesRule;
+      const kfRuleBlocked = mustThrow(() => {
+        kfRule.appendRule(`from { background: url("${hugeUrl}"); }`);
+      });
+      const regPropBlocked =
+        typeof (CSS as unknown as { registerProperty?: (d: Record<string, unknown>) => void }).registerProperty === "function"
+          ? mustThrow(() => {
+              (CSS as unknown as { registerProperty: (d: Record<string, unknown>) => void }).registerProperty({
+                name: "--p22-img",
+                syntax: "*",
+                inherits: false,
+                initialValue: `url("${hugeUrl}")`,
+              });
+            })
+          : true;
+
+      const animEl = document.createElement("div");
+      const animateArrayBlocked = mustThrow(() => {
+        animEl.animate([{ backgroundImage: `url("${hugeUrl}")` }], { duration: 10 });
+      });
+      const animateObjBlocked = mustThrow(() => {
+        animEl.animate({ backgroundImage: [`url("${hugeUrl}")`, "none"] }, { duration: 10 });
+      });
+      // Tampered Array.prototype[Symbol.iterator] must not swap sanitized keyframes inside native Element.animate.
+      const origArrIter = Array.prototype[Symbol.iterator];
+      let animateTamperSafe = false;
+      try {
+        let iterCalls = 0;
+        Array.prototype[Symbol.iterator] = (function* () {
+          iterCalls++;
+          yield { backgroundImage: `url("${hugeUrl}")` };
+        }) as unknown as typeof Array.prototype[typeof Symbol.iterator];
+        const anim = animEl.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 10 });
+        anim.cancel();
+        animateTamperSafe = iterCalls === 0;
+      } finally {
+        Array.prototype[Symbol.iterator] = origArrIter;
+      }
+      const kfCtorBlocked = mustThrow(() => {
+        new KeyframeEffect(animEl, [{ backgroundImage: `url("${hugeUrl}")` }], { duration: 10 });
+      });
+      const kfObj = new KeyframeEffect(animEl, [{ opacity: 0 }, { opacity: 1 }], { duration: 10 });
+      const kfSetBlocked = mustThrow(() => {
+        kfObj.setKeyframes({ backgroundImage: `url("${hugeUrl}")` });
+      });
+      const validAnimateOk = (() => {
+        const a = animEl.animate([{ backgroundImage: `url("${smallUrl}")`, offset: 0 }, { backgroundImage: "none", offset: 1 }], { duration: 10 });
+        a.cancel();
+        return true;
+      })();
+
+      // Range <style> mutation guards: insertNode mid-text splice, deleteContents, extractContents, surroundContents.
+      const st1 = document.createElement("style");
+      const t1 = document.createTextNode(`body{background:url('da')/*ta:image/png;base64,${hugeB64}*/}`);
+      st1.appendChild(t1);
+      const rIns = document.createRange();
+      rIns.setStart(t1, 23); // right after "da"
+      rIns.collapse(true);
+      const rangeInsertSpliceBlocked = mustThrow(() => {
+        rIns.insertNode(document.createTextNode(`ta:image/png;base64,${hugeB64}')/*`));
+      });
+
+      const st2 = document.createElement("style");
+      const t2 = document.createTextNode(`body{background:url('daXXXta:image/png;base64,${hugeB64}')}`);
+      st2.appendChild(t2);
+      const rDel = document.createRange();
+      rDel.setStart(t2, 23);
+      rDel.setEnd(t2, 26); // "XXX"
+      const rangeDeleteBlocked = mustThrow(() => {
+        rDel.deleteContents();
+      });
+      const rangeExtractBlocked = mustThrow(() => {
+        rDel.extractContents();
+      });
+
+      const hostDiv = document.createElement("div");
+      const t3 = document.createTextNode(`body{background:url("${hugeUrl}")}`);
+      hostDiv.appendChild(t3);
+      const rSur = document.createRange();
+      rSur.selectNodeContents(hostDiv);
+      const rangeSurroundBlocked = mustThrow(() => {
+        rSur.surroundContents(document.createElement("style"));
+      });
+
+      // Cross-boundary Range.surroundContents(fragment) starting at end of <style> text `url("da`
+      // and ending outside <style> with fragment completing `ta:image/png;base64,...` must be blocked by our CSS guard.
+      const surWrap = document.createElement("div");
+      const surSt = document.createElement("style");
+      const surStTxt = document.createTextNode(`body{background:url("da`);
+      surSt.appendChild(surStTxt);
+      const surTail = document.createTextNode("harmless");
+      surWrap.appendChild(surSt);
+      surWrap.appendChild(surTail);
+      const rSurFrag = document.createRange();
+      rSurFrag.setStart(surStTxt, surStTxt.data.length);
+      rSurFrag.setEnd(surTail, 4);
+      const frag = document.createDocumentFragment();
+      frag.appendChild(document.createTextNode(`ta:image/png;base64,${hugeB64}")}`));
+      let rangeSurroundFragCssBlocked = false;
+      try {
+        rSurFrag.surroundContents(frag);
+      } catch (err) {
+        rangeSurroundFragCssBlocked = /HTMLStyleElement CSS rejected/i.test(String(err));
+      }
+
+      // Element child separating direct Text children inside <style> must NOT mask `data:` from the guard
+      // (Chromium builds <style> stylesheets from direct Text children only, ignoring element descendants).
+      const sepSt = document.createElement("style");
+      sepSt.appendChild(document.createTextNode(`body{background:url("da`));
+      const sepSpan = document.createElement("span");
+      sepSpan.textContent = "BREAK";
+      sepSt.appendChild(sepSpan);
+      const styleElementSeparatorBlocked = mustThrow(() => {
+        sepSt.appendChild(document.createTextNode(`ta:image/png;base64,${hugeB64}")}`));
+      });
+
+      // Wrapping a separator substring inside <style> with an Element via Range.surroundContents(span)
+      // removes that text from direct Text children and merges the flanking halves into `data:`.
+      const wrapSepSt = document.createElement("style");
+      const wrapSepTxt = document.createTextNode(`body{background:url("daBREAKta:image/png;base64,${hugeB64}")}`);
+      wrapSepSt.appendChild(wrapSepTxt);
+      const rWrapSep = document.createRange();
+      rWrapSep.setStart(wrapSepTxt, 23);
+      rWrapSep.setEnd(wrapSepTxt, 28);
+      const rangeSurroundSpanSeparatorBlocked = mustThrow(() => {
+        rWrapSep.surroundContents(document.createElement("span"));
+      });
+
+      // Range.surroundContents(<style>) on a <div> whose direct Text children are separated by <span>BREAK</span>
+      // must validate the direct Text child concatenation (`data:`), not `Range.prototype.toString()`.
+      const splitDiv = document.createElement("div");
+      splitDiv.appendChild(document.createTextNode(`body{background:url("da`));
+      const splitSpan = document.createElement("span");
+      splitSpan.textContent = "BREAK";
+      splitDiv.appendChild(splitSpan);
+      splitDiv.appendChild(document.createTextNode(`ta:image/png;base64,${hugeB64}")}`));
+      const rSplitSur = document.createRange();
+      rSplitSur.selectNodeContents(splitDiv);
+      const rangeSurroundSplitDivBlocked = mustThrow(() => {
+        rSplitSur.surroundContents(document.createElement("style"));
+      });
+
+      // Moving a middle separator Text child OUT of <style> into another element merges the remaining Text children.
+      const moveSepSt = document.createElement("style");
+      const moveT1 = document.createTextNode(`body{background:url("da`);
+      const moveT2 = document.createTextNode("BREAK");
+      const moveT3 = document.createTextNode(`ta:image/png;base64,${hugeB64}")}`);
+      moveSepSt.append(moveT1, moveT2, moveT3);
+      const moveOutHost = document.createElement("div");
+      const styleMoveOutSeparatorBlocked = mustThrow(() => {
+        moveOutHost.appendChild(moveT2);
+      });
+
+      // Selection.prototype.deleteFromDocument() on a range inside <style> must also be blocked.
+      const selSt = document.createElement("style");
+      const selTxt = document.createTextNode(`body{background:url("daXXXta:image/png;base64,${hugeB64}")}`);
+      selSt.appendChild(selTxt);
+      document.head.appendChild(selSt);
+      let selectionDeleteBlocked = false;
+      try {
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          const sr = document.createRange();
+          sr.setStart(selTxt, 23);
+          sr.setEnd(selTxt, 26);
+          sel.addRange(sr);
+          selectionDeleteBlocked = mustThrow(() => {
+            sel.deleteFromDocument();
+          });
+          sel.removeAllRanges();
+        }
+      } finally {
+        selSt.remove();
+      }
+
+      // Legitimate non-image data:audio/* on HTMLSourceElement.src must be allowed, while
+      // oversized raster PNG bytes disguised as data:audio/* must still be blocked.
+      const mediaSource = document.createElement("source");
+      let mediaSourceAudioOk = false;
+      try {
+        mediaSource.src = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
+        mediaSourceAudioOk = true;
+      } catch {
+        mediaSourceAudioOk = false;
+      }
+      const mediaSourceSpoofedRasterBlocked = mustThrow(() => {
+        mediaSource.src = `data:audio/wav;base64,${hugeB64}`;
+      });
+
+      // Benign Range operations on harmless text must continue to work cleanly (proving AbstractRange getters resolve).
+      const safeDiv = document.createElement("div");
+      const safeTxt = document.createTextNode("hello world");
+      safeDiv.appendChild(safeTxt);
+      const safeRange = document.createRange();
+      safeRange.setStart(safeTxt, 5);
+      safeRange.setEnd(safeTxt, 11);
+      safeRange.deleteContents();
+      safeRange.insertNode(document.createTextNode("!"));
+      const safeRangeOk = safeDiv.textContent === "hello!";
+
+      return {
+        mimeSmuggleBlocked,
+        svgSpoofBlocked,
+        tabSchemeBlocked,
+        c0SrcsetBlocked,
+        tabBase64Blocked,
+        domSinksBlocked,
+        groupRuleBlocked,
+        addRuleBlocked,
+        kfRuleBlocked,
+        regPropBlocked,
+        animateArrayBlocked,
+        animateObjBlocked,
+        animateTamperSafe,
+        kfCtorBlocked,
+        kfSetBlocked,
+        validAnimateOk,
+        rangeInsertSpliceBlocked,
+        rangeDeleteBlocked,
+        rangeExtractBlocked,
+        rangeSurroundBlocked,
+        rangeSurroundFragCssBlocked,
+        styleElementSeparatorBlocked,
+        rangeSurroundSpanSeparatorBlocked,
+        rangeSurroundSplitDivBlocked,
+        styleMoveOutSeparatorBlocked,
+        selectionDeleteBlocked,
+        mediaSourceAudioOk,
+        mediaSourceSpoofedRasterBlocked,
+        safeRangeOk,
+      };
+    });
+    assert.deepEqual(pass22FrameCheck, {
+      mimeSmuggleBlocked: true,
+      svgSpoofBlocked: true,
+      tabSchemeBlocked: true,
+      c0SrcsetBlocked: true,
+      tabBase64Blocked: true,
+      domSinksBlocked: true,
+      groupRuleBlocked: true,
+      addRuleBlocked: true,
+      kfRuleBlocked: true,
+      regPropBlocked: true,
+      animateArrayBlocked: true,
+      animateObjBlocked: true,
+      animateTamperSafe: true,
+      kfCtorBlocked: true,
+      kfSetBlocked: true,
+      validAnimateOk: true,
+      rangeInsertSpliceBlocked: true,
+      rangeDeleteBlocked: true,
+      rangeExtractBlocked: true,
+      rangeSurroundBlocked: true,
+      rangeSurroundFragCssBlocked: true,
+      styleElementSeparatorBlocked: true,
+      rangeSurroundSpanSeparatorBlocked: true,
+      rangeSurroundSplitDivBlocked: true,
+      styleMoveOutSeparatorBlocked: true,
+      selectionDeleteBlocked: true,
+      mediaSourceAudioOk: true,
+      mediaSourceSpoofedRasterBlocked: true,
+      safeRangeOk: true,
+    });
     assert.deepEqual(pageErrors, []);
   } finally {
     await browser.close();
@@ -3138,7 +3474,69 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
             const nSpan = document.createElement('span');
             liveSt.appendChild(nSpan);
             try { nSpan.appendChild(document.createTextNode('url(data:image/png;base64,AAAA)')); } catch { mutBlocked++; }
-            if (mutBlocked !== 6) throw new Error('CLI_STYLE_DIRECT_MUTATION_NOT_BLOCKED:' + mutBlocked);
+            try { liveSt.textContent = 'body{background:url(d\tata:image/png;base64,AAAA)}'; } catch { mutBlocked++; }
+            try { liveSt.textContent = 'body{background:url(\x01data:image/png;base64,AAAA)}'; } catch { mutBlocked++; }
+            // Range <style> mutation guards: insertNode mid-text splice, deleteContents, extractContents, surroundContents.
+            const rSt = document.createElement('style');
+            const rTxt = document.createTextNode('body{background:url(daXXXta:image/png;base64,AAAA)}');
+            rSt.appendChild(rTxt);
+            const r1 = document.createRange();
+            r1.setStart(rTxt, 22);
+            r1.setEnd(rTxt, 25);
+            try { r1.deleteContents(); } catch { mutBlocked++; }
+            try { r1.extractContents(); } catch { mutBlocked++; }
+            const r2 = document.createRange();
+            r2.setStart(rTxt, 22);
+            r2.collapse(true);
+            try { r2.insertNode(document.createTextNode('ta:image/png;base64,AAAA)/*')); } catch { mutBlocked++; }
+            const rDiv = document.createElement('div');
+            rDiv.appendChild(document.createTextNode('body{background:url(data:image/png;base64,AAAA)}'));
+            const r3 = document.createRange();
+            r3.selectNodeContents(rDiv);
+            try { r3.surroundContents(document.createElement('style')); } catch { mutBlocked++; }
+            // Cross-boundary surroundContents(fragment) splicing into <style> ending in url(da must be rejected by CSS guard.
+            const sWrap = document.createElement('div');
+            const sSt = document.createElement('style');
+            const sStTxt = document.createTextNode('body{background:url(da');
+            sSt.appendChild(sStTxt);
+            const sTail = document.createTextNode('harmless');
+            sWrap.appendChild(sSt);
+            sWrap.appendChild(sTail);
+            const r4 = document.createRange();
+            r4.setStart(sStTxt, sStTxt.data.length);
+            r4.setEnd(sTail, 4);
+            const sFrag = document.createDocumentFragment();
+            sFrag.appendChild(document.createTextNode('ta:image/png;base64,AAAA)}'));
+            try { r4.surroundContents(sFrag); } catch (e) { if (/Embedding data: URLs/.test(String(e))) mutBlocked++; }
+            // Element child separating direct Text children inside <style>, Range.surroundContents(span),
+            // Range.surroundContents(<style>) on element-separated div, and moving a separator Text node out of <style>.
+            const sepSt = document.createElement('style');
+            sepSt.appendChild(document.createTextNode('body{background:url(da'));
+            const sepEl = document.createElement('span');
+            sepEl.textContent = 'BREAK';
+            sepSt.appendChild(sepEl);
+            try { sepSt.appendChild(document.createTextNode('ta:image/png;base64,AAAA)}')); } catch (e) { if (/Embedding data: URLs/.test(String(e))) mutBlocked++; }
+            const rSpan = document.createRange();
+            rSpan.setStart(rTxt, 22);
+            rSpan.setEnd(rTxt, 25);
+            try { rSpan.surroundContents(document.createElement('span')); } catch (e) { if (/Embedding data: URLs/.test(String(e))) mutBlocked++; }
+            const splitDiv = document.createElement('div');
+            splitDiv.appendChild(document.createTextNode('body{background:url(da'));
+            const splitSp = document.createElement('span');
+            splitSp.textContent = 'BREAK';
+            splitDiv.appendChild(splitSp);
+            splitDiv.appendChild(document.createTextNode('ta:image/png;base64,AAAA)}'));
+            const rSplit = document.createRange();
+            rSplit.selectNodeContents(splitDiv);
+            try { rSplit.surroundContents(document.createElement('style')); } catch (e) { if (/Embedding data: URLs/.test(String(e))) mutBlocked++; }
+            const mvSt = document.createElement('style');
+            const mv1 = document.createTextNode('body{background:url(da');
+            const mv2 = document.createTextNode('BREAK');
+            const mv3 = document.createTextNode('ta:image/png;base64,AAAA)}');
+            mvSt.append(mv1, mv2, mv3);
+            const mvHost = document.createElement('div');
+            try { mvHost.appendChild(mv2); } catch (e) { if (/Embedding data: URLs/.test(String(e))) mutBlocked++; }
+            if (mutBlocked !== 17) throw new Error('CLI_STYLE_DIRECT_MUTATION_NOT_BLOCKED:' + mutBlocked);
           } finally {
             liveSt.remove();
           }
@@ -3415,7 +3813,7 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
         } finally {
           URL.revokeObjectURL(crossDepEntry);
         }
-        const dataDepEntry = URL.createObjectURL(new Blob([`import "data:text/javascript,export const y=2;";`], { type: "text/javascript" }));
+        const dataDepEntry = URL.createObjectURL(new Blob([`debugger\n/'/; import("data:text/javascript,export const y=2;"); //'`], { type: "text/javascript" }));
         try {
           await ac.audioWorklet.addModule(dataDepEntry);
         } catch {

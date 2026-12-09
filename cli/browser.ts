@@ -176,6 +176,7 @@ export function initScript(seed: number): string {
   const _defineProperty = Object.defineProperty;
   const _getOwnProp = Object.getOwnPropertyDescriptor;
   const _getOwnPropNames = Object.getOwnPropertyNames;
+  const _getProtoOf = Object.getPrototypeOf;
   const _reflectApply = Reflect.apply;
   const _Number = Number;
   const _String = String;
@@ -183,6 +184,7 @@ export function initScript(seed: number): string {
   const _lastIndexOf = String.prototype.lastIndexOf;
   const _indexOf = String.prototype.indexOf;
   const _slice = String.prototype.slice;
+  const _charCodeAt = String.prototype.charCodeAt;
   const _reTest = RegExp.prototype.test;
   const _setHas = Set.prototype.has;
   const HTML_INJECTION_RE = /^(?:parse|set|append|prepend|before|after|replaceWith|insertAdjacent|stream).*HTML(?:Unsafe)?$/;
@@ -271,6 +273,7 @@ export function initScript(seed: number): string {
   const origNodeTypeGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "nodeType")?.get : undefined;
   const origNodeTextContentGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "textContent")?.get : undefined;
   const origNodeParentElementGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "parentElement")?.get : undefined;
+  const origNodeParentNodeGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "parentNode")?.get : undefined;
   const origNodeFirstChildGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "firstChild")?.get : undefined;
   const origNodeNextSiblingGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "nextSibling")?.get : undefined;
   const origElementLocalNameGet = typeof Element !== "undefined" ? _getOwnProp(Element.prototype, "localName")?.get : undefined;
@@ -280,7 +283,23 @@ export function initScript(seed: number): string {
   const origFragQuerySelectorAll = typeof DocumentFragment !== "undefined" ? _getOwnProp(DocumentFragment.prototype, "querySelectorAll")?.value : undefined;
   const origDocQuerySelector = typeof Document !== "undefined" ? _getOwnProp(Document.prototype, "querySelector")?.value : undefined;
   const origDocQuerySelectorAll = typeof Document !== "undefined" ? _getOwnProp(Document.prototype, "querySelectorAll")?.value : undefined;
-  const origRangeStartContainerGet = typeof Range !== "undefined" ? _getOwnProp(Range.prototype, "startContainer")?.get : undefined;
+  const getProtoGetter = (proto, prop) => {
+    let cur = proto;
+    while (cur) {
+      const desc = _getOwnProp(cur, prop);
+      if (desc && desc.get) return desc.get;
+      cur = _getProtoOf(cur);
+    }
+    return undefined;
+  };
+  const origRangeStartContainerGet = typeof Range !== "undefined" ? getProtoGetter(Range.prototype, "startContainer") : undefined;
+  const origRangeStartOffsetGet = typeof Range !== "undefined" ? getProtoGetter(Range.prototype, "startOffset") : undefined;
+  const origRangeEndContainerGet = typeof Range !== "undefined" ? getProtoGetter(Range.prototype, "endContainer") : undefined;
+  const origRangeEndOffsetGet = typeof Range !== "undefined" ? getProtoGetter(Range.prototype, "endOffset") : undefined;
+  const origRangeCommonAncestorGet = typeof Range !== "undefined" ? getProtoGetter(Range.prototype, "commonAncestorContainer") : undefined;
+  const origRangeToString = typeof Range !== "undefined" ? _getOwnProp(Range.prototype, "toString")?.value : undefined;
+  const origSelRangeCountGet = typeof Selection !== "undefined" ? getProtoGetter(Selection.prototype, "rangeCount") : undefined;
+  const origSelGetRangeAt = typeof Selection !== "undefined" ? _getOwnProp(Selection.prototype, "getRangeAt")?.value : undefined;
   if (typeof XMLHttpRequest !== "undefined") {
     const xp = XMLHttpRequest.prototype;
     const rtDesc = _getOwnProp(xp, "responseType");
@@ -514,26 +533,89 @@ export function initScript(seed: number): string {
       return _reflectApply(_toLower, _String(_reflectApply(origElementLocalNameGet, node, [])), []) === "style";
     } catch { return false; }
   };
-  const readStyleText = (node) => {
+  const readCharNodeText = (node) => {
     if (typeof node === "string") return node;
     if (!origNodeTextContentGet || !node || typeof node !== "object") return "";
     try { const t = _reflectApply(origNodeTextContentGet, node, []); return t == null ? "" : _String(t); } catch { return ""; }
   };
   const assertSafeCliStyleCss = (cssText) => {
     if (!cssText) return;
-    const lowerCss = _reflectApply(_toLower, cssText, []);
-    if (_reflectApply(_indexOf, lowerCss, ["data:"]) >= 0 || _reflectApply(_indexOf, cssText, ["\\\\"]) >= 0) {
+    if (_reflectApply(_indexOf, cssText, ["\\\\"]) >= 0) {
       throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
     }
+    const lowerCss = _reflectApply(_toLower, cssText, []);
+    if (_reflectApply(_indexOf, lowerCss, ["data:"]) >= 0) {
+      throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
+    }
+    let hasC0 = false;
+    for (let i = 0; i < lowerCss.length; i++) {
+      if (_reflectApply(_charCodeAt, lowerCss, [i]) <= 0x1f) { hasC0 = true; break; }
+    }
+    if (hasC0) {
+      let stripped = "";
+      let segStart = 0;
+      for (let i = 0; i < lowerCss.length; i++) {
+        if (_reflectApply(_charCodeAt, lowerCss, [i]) <= 0x1f) {
+          if (i > segStart) stripped += _reflectApply(_slice, lowerCss, [segStart, i]);
+          segStart = i + 1;
+        }
+      }
+      if (lowerCss.length > segStart) stripped += _reflectApply(_slice, lowerCss, [segStart]);
+      if (_reflectApply(_indexOf, stripped, ["data:"]) >= 0) {
+        throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
+      }
+    }
+  };
+  const getParentElementSafe = (node) => {
+    if (!origNodeParentElementGet || !node || typeof node !== "object") return null;
+    try { return _reflectApply(origNodeParentElementGet, node, []); } catch { return null; }
+  };
+  const getParentNodeSafe = (node) => {
+    if (!origNodeParentNodeGet || !node || typeof node !== "object") return getParentElementSafe(node);
+    try { return _reflectApply(origNodeParentNodeGet, node, []); } catch { return null; }
+  };
+  const getNodeTypeSafe = (node) => {
+    if (!origNodeTypeGet || !node || typeof node !== "object") return 0;
+    try { return _Number(_reflectApply(origNodeTypeGet, node, [])); } catch { return 0; }
+  };
+  const readStyleChildText = (styleNode) => {
+    if (!origNodeFirstChildGet || !origNodeNextSiblingGet) {
+      throw new Error("HTMLStyleElement CSS inspection is unavailable in the render host.");
+    }
+    let out = "";
+    let cur = _reflectApply(origNodeFirstChildGet, styleNode, []);
+    while (cur) {
+      const nt = getNodeTypeSafe(cur);
+      if (nt === 3 || nt === 4) out += readCharNodeText(cur);
+      cur = _reflectApply(origNodeNextSiblingGet, cur, []);
+    }
+    return out;
+  };
+  const readDirectStyleInsertText = (candidate) => {
+    if (typeof candidate === "string") return candidate;
+    const nt = getNodeTypeSafe(candidate);
+    if (nt === 3 || nt === 4) return readCharNodeText(candidate);
+    if (nt === 11) {
+      if (!origNodeFirstChildGet || !origNodeNextSiblingGet) {
+        throw new Error("HTMLStyleElement CSS inspection is unavailable in the render host.");
+      }
+      let out = "";
+      let cur = _reflectApply(origNodeFirstChildGet, candidate, []);
+      while (cur) {
+        const cnt = getNodeTypeSafe(cur);
+        if (cnt === 3 || cnt === 4) out += readCharNodeText(cur);
+        cur = _reflectApply(origNodeNextSiblingGet, cur, []);
+      }
+      return out;
+    }
+    return "";
   };
   const assertSafeInsertedStyles = (candidate) => {
     if (!origNodeTypeGet || !candidate || typeof candidate !== "object") return;
     if (isStyleNode(candidate)) {
-      assertSafeCliStyleCss(readStyleText(candidate));
-      return;
+      assertSafeCliStyleCss(readStyleChildText(candidate));
     }
-    let nt = 0;
-    try { nt = _reflectApply(origNodeTypeGet, candidate, []); } catch { return; }
+    const nt = getNodeTypeSafe(candidate);
     let list = null;
     try {
       if (nt === 1 && typeof origElementQuerySelectorAll === "function") list = _reflectApply(origElementQuerySelectorAll, candidate, ["style,STYLE"]);
@@ -541,12 +623,16 @@ export function initScript(seed: number): string {
       else if (nt === 9 && typeof origDocQuerySelectorAll === "function") list = _reflectApply(origDocQuerySelectorAll, candidate, ["style,STYLE"]);
     } catch { list = null; }
     if (list && list.length > 0) {
-      for (let i = 0; i < list.length; i++) assertSafeCliStyleCss(readStyleText(list[i]));
+      for (let i = 0; i < list.length; i++) assertSafeCliStyleCss(readStyleChildText(list[i]));
     }
   };
-  const getParentElementSafe = (node) => {
-    if (!origNodeParentElementGet || !node || typeof node !== "object") return null;
-    try { return _reflectApply(origNodeParentElementGet, node, []); } catch { return null; }
+  const isCliDescendantOrSelf = (node, ancestor) => {
+    let cur = node;
+    while (cur) {
+      if (cur === ancestor) return true;
+      cur = getParentNodeSafe(cur);
+    }
+    return false;
   };
   const collectCliContainingStyles = (node, includeSelf) => {
     const out = [];
@@ -561,94 +647,90 @@ export function initScript(seed: number): string {
     for (let i = 0; i < list.length; i++) { if (list[i] === item) return true; }
     return false;
   };
-  const computeCliStyleText = (styleRoot, targetContainer, mode, refNode, args) => {
-    let ins = "";
-    for (let i = 0; i < args.length; i++) ins += readStyleText(args[i]);
-    if (styleRoot === targetContainer && (mode === "replaceChildren" || mode === "replaceNode")) return ins;
+  const computeCliStyleTextOmittingNodes = (styleRoot, omitted) => {
     if (!origNodeFirstChildGet || !origNodeNextSiblingGet) {
       throw new Error("HTMLStyleElement CSS inspection is unavailable in the render host.");
     }
-    const expandSet = [];
-    const addAnc = (start) => {
-      let cur = start;
-      while (cur) {
-        if (!hasInCliList(expandSet, cur)) expandSet[expandSet.length] = cur;
-        if (cur === styleRoot) break;
-        cur = getParentElementSafe(cur);
-      }
-    };
-    addAnc(targetContainer);
-    for (let i = 0; i < args.length; i++) {
-      const it = args[i];
-      if (it && typeof it === "object") addAnc(getParentElementSafe(it));
-    }
     let out = "";
-    const stack = [styleRoot];
-    let sp = 1;
-    while (sp > 0) {
-      const node = stack[--sp];
-      if (typeof node === "string") {
-        out += node;
-        continue;
+    let cur = _reflectApply(origNodeFirstChildGet, styleRoot, []);
+    while (cur) {
+      if (!hasInCliList(omitted, cur)) {
+        const nt = getNodeTypeSafe(cur);
+        if (nt === 3 || nt === 4) out += readCharNodeText(cur);
       }
-      if (node === targetContainer) {
-        if (mode === "replaceNode" || mode === "replaceChildren") {
-          out += ins;
-          continue;
+      cur = _reflectApply(origNodeNextSiblingGet, cur, []);
+    }
+    return out;
+  };
+  const computeCliStyleText = (styleRoot, targetContainer, mode, refNode, args) => {
+    if (!origNodeFirstChildGet || !origNodeNextSiblingGet) {
+      throw new Error("HTMLStyleElement CSS inspection is unavailable in the render host.");
+    }
+    if (styleRoot !== targetContainer) {
+      if (mode === "replaceNode" || mode === "replaceElementWithText") {
+        let rep = "";
+        for (let i = 0; i < args.length; i++) rep += readDirectStyleInsertText(args[i]);
+        let out = "";
+        let cur = _reflectApply(origNodeFirstChildGet, styleRoot, []);
+        while (cur) {
+          const nt = getNodeTypeSafe(cur);
+          if (cur === targetContainer) {
+            if (nt === 3 || nt === 4 || mode === "replaceElementWithText") out += rep;
+          } else if (nt === 3 || nt === 4) {
+            out += readCharNodeText(cur);
+          }
+          cur = _reflectApply(origNodeNextSiblingGet, cur, []);
         }
-        const items = [];
-        if (mode === "prepend") {
-          items[items.length] = ins;
-          let cur = _reflectApply(origNodeFirstChildGet, node, []);
-          while (cur) {
-            if (!hasInCliList(args, cur)) items[items.length] = cur;
-            cur = _reflectApply(origNodeNextSiblingGet, cur, []);
-          }
-        } else if (mode === "append" || mode === "appendChild") {
-          let cur = _reflectApply(origNodeFirstChildGet, node, []);
-          while (cur) {
-            if (!hasInCliList(args, cur)) items[items.length] = cur;
-            cur = _reflectApply(origNodeNextSiblingGet, cur, []);
-          }
-          items[items.length] = ins;
-        } else {
-          let placed = false;
-          let cur = _reflectApply(origNodeFirstChildGet, node, []);
-          while (cur) {
-            if (cur === refNode) {
-              if (mode === "insertBefore" || mode === "before") {
-                items[items.length] = ins;
-                placed = true;
-                if (!hasInCliList(args, cur)) items[items.length] = cur;
-              } else if (mode === "after") {
-                if (!hasInCliList(args, cur)) items[items.length] = cur;
-                items[items.length] = ins;
-                placed = true;
-              } else if (mode === "replaceChild" || mode === "replaceWith" || mode === "removeChild") {
-                items[items.length] = ins;
-                placed = true;
-              }
-            } else if (!hasInCliList(args, cur)) {
-              items[items.length] = cur;
-            }
-            cur = _reflectApply(origNodeNextSiblingGet, cur, []);
-          }
-          if (!placed && mode === "insertBefore") items[items.length] = ins;
-        }
-        for (let i = items.length - 1; i >= 0; i--) stack[sp++] = items[i];
-        continue;
+        return out;
       }
-      if (!hasInCliList(expandSet, node)) {
-        out += readStyleText(node);
-        continue;
-      }
-      const kids = [];
-      let cur = _reflectApply(origNodeFirstChildGet, node, []);
+      return computeCliStyleTextOmittingNodes(styleRoot, args);
+    }
+    let ins = "";
+    for (let i = 0; i < args.length; i++) ins += readDirectStyleInsertText(args[i]);
+    if (mode === "replaceChildren" || mode === "replaceNode") return ins;
+    let out = "";
+    const appendDirect = (item) => {
+      if (typeof item === "string") { out += item; return; }
+      const nt = getNodeTypeSafe(item);
+      if (nt === 3 || nt === 4) out += readCharNodeText(item);
+    };
+    if (mode === "prepend") {
+      out += ins;
+      let cur = _reflectApply(origNodeFirstChildGet, styleRoot, []);
       while (cur) {
-        if (!hasInCliList(args, cur)) kids[kids.length] = cur;
+        if (!hasInCliList(args, cur)) appendDirect(cur);
         cur = _reflectApply(origNodeNextSiblingGet, cur, []);
       }
-      for (let i = kids.length - 1; i >= 0; i--) stack[sp++] = kids[i];
+    } else if (mode === "append" || mode === "appendChild") {
+      let cur = _reflectApply(origNodeFirstChildGet, styleRoot, []);
+      while (cur) {
+        if (!hasInCliList(args, cur)) appendDirect(cur);
+        cur = _reflectApply(origNodeNextSiblingGet, cur, []);
+      }
+      out += ins;
+    } else {
+      let placed = false;
+      let cur = _reflectApply(origNodeFirstChildGet, styleRoot, []);
+      while (cur) {
+        if (cur === refNode) {
+          if (mode === "insertBefore" || mode === "before") {
+            out += ins;
+            placed = true;
+            if (!hasInCliList(args, cur)) appendDirect(cur);
+          } else if (mode === "after") {
+            if (!hasInCliList(args, cur)) appendDirect(cur);
+            out += ins;
+            placed = true;
+          } else if (mode === "replaceChild" || mode === "replaceWith" || mode === "removeChild") {
+            out += ins;
+            placed = true;
+          }
+        } else if (!hasInCliList(args, cur)) {
+          appendDirect(cur);
+        }
+        cur = _reflectApply(origNodeNextSiblingGet, cur, []);
+      }
+      if (!placed && mode === "insertBefore") out += ins;
     }
     return out;
   };
@@ -656,6 +738,24 @@ export function initScript(seed: number): string {
     const styles = collectCliContainingStyles(container, includeSelf);
     for (let i = 0; i < styles.length; i++) {
       assertSafeCliStyleCss(computeCliStyleText(styles[i], container, mode, refNode, args));
+      if (styles[i] !== container && args.length > 0 && mode !== "replaceNode" && mode !== "replaceElementWithText") {
+        let insText = "";
+        for (let j = 0; j < args.length; j++) insText += readCharNodeText(args[j]);
+        if (insText) assertSafeCliStyleCss(insText);
+      }
+    }
+    if (args.length > 0 && mode !== "replaceNode" && mode !== "replaceElementWithText") {
+      const checked = [];
+      for (let i = 0; i < styles.length; i++) checked[checked.length] = styles[i];
+      for (let i = 0; i < args.length; i++) {
+        const item = args[i];
+        if (!item || typeof item !== "object") continue;
+        const srcParent = getParentElementSafe(item);
+        if (srcParent && isStyleNode(srcParent) && !hasInCliList(checked, srcParent)) {
+          checked[checked.length] = srcParent;
+          assertSafeCliStyleCss(computeCliStyleTextOmittingNodes(srcParent, args));
+        }
+      }
     }
     return styles.length > 0;
   };
@@ -741,8 +841,9 @@ export function initScript(seed: number): string {
             const styles = collectCliContainingStyles(this, prop === "innerText");
             if (styles.length > 0) {
               const valStr = v == null ? "" : _String(v);
+              const mode = prop === "outerText" ? "replaceElementWithText" : "replaceNode";
               for (let i = 0; i < styles.length; i++) {
-                assertSafeCliStyleCss(computeCliStyleText(styles[i], this, "replaceNode", null, [valStr]));
+                assertSafeCliStyleCss(computeCliStyleText(styles[i], this, mode, null, [valStr]));
               }
               _reflectApply(origSet, this, [valStr]);
               return;
@@ -822,6 +923,193 @@ export function initScript(seed: number): string {
       }
     }
   }
+  const computeCliRangeInsertStyleText = (styleRoot, sc, so, insertedNode) => {
+    if (!origNodeFirstChildGet || !origNodeNextSiblingGet) {
+      throw new Error("HTMLStyleElement CSS inspection is unavailable in the render host.");
+    }
+    const insText = readDirectStyleInsertText(insertedNode);
+    let out = "";
+    if (sc === styleRoot) {
+      let cur = _reflectApply(origNodeFirstChildGet, styleRoot, []);
+      let idx = 0;
+      let placed = false;
+      while (cur) {
+        if (idx === so) { out += insText; placed = true; }
+        if (cur !== insertedNode) {
+          const nt = getNodeTypeSafe(cur);
+          if (nt === 3 || nt === 4) out += readCharNodeText(cur);
+        }
+        idx++;
+        cur = _reflectApply(origNodeNextSiblingGet, cur, []);
+      }
+      if (!placed) out += insText;
+      return out;
+    }
+    const scIsDirectChild = getParentNodeSafe(sc) === styleRoot;
+    let cur = _reflectApply(origNodeFirstChildGet, styleRoot, []);
+    while (cur) {
+      const nt = getNodeTypeSafe(cur);
+      if (scIsDirectChild && cur === sc) {
+        if (nt === 3 || nt === 4) {
+          if (cur === insertedNode) {
+            out += insText;
+          } else {
+            const curText = readCharNodeText(cur);
+            const off = so < 0 ? 0 : so > curText.length ? curText.length : so;
+            out += _reflectApply(_slice, curText, [0, off]) + insText + _reflectApply(_slice, curText, [off]);
+          }
+        } else if (nt === 7 || nt === 8) {
+          out += insText;
+        }
+      } else if (cur !== insertedNode && (nt === 3 || nt === 4)) {
+        out += readCharNodeText(cur);
+      }
+      cur = _reflectApply(origNodeNextSiblingGet, cur, []);
+    }
+    return out;
+  };
+  const computeCliRangeReplaceStyleText = (styleRoot, sc, so, ec, eo, replacementText, omitNode) => {
+    if (!origNodeFirstChildGet || !origNodeNextSiblingGet) {
+      throw new Error("HTMLStyleElement CSS inspection is unavailable in the render host.");
+    }
+    const scNt = getNodeTypeSafe(sc);
+    const isDirectStart =
+      sc === styleRoot ||
+      (getParentNodeSafe(sc) === styleRoot && (scNt === 3 || scNt === 4 || scNt === 7 || scNt === 8));
+    const directRepl = isDirectStart ? replacementText : "";
+    let phase = isCliDescendantOrSelf(sc, styleRoot) ? 0 : 1;
+    let out = "";
+    const stack = [styleRoot];
+    let sp = 1;
+    while (sp > 0) {
+      const item = stack[--sp];
+      if (typeof item === "string") { out += item; continue; }
+      if (item === 1) { phase = 1; continue; }
+      if (item === 2) { phase = 2; continue; }
+      if (omitNode && item === omitNode) {
+        if (item === sc && item === ec) {
+          if (directRepl) out += directRepl;
+          phase = 2;
+        } else if (item === sc) {
+          if (directRepl) out += directRepl;
+          phase = 1;
+        } else if (item === ec) {
+          phase = 2;
+        }
+        continue;
+      }
+      const nt = getNodeTypeSafe(item);
+      if (nt === 3 || nt === 4) {
+        const isDirectChild = getParentNodeSafe(item) === styleRoot;
+        const curText = isDirectChild ? readCharNodeText(item) : "";
+        if (item === sc && item === ec) {
+          if (isDirectChild) {
+            const a = so < 0 ? 0 : so > curText.length ? curText.length : so;
+            const b = eo < a ? a : eo > curText.length ? curText.length : eo;
+            out += _reflectApply(_slice, curText, [0, a]) + directRepl + _reflectApply(_slice, curText, [b]);
+          }
+          phase = 2;
+        } else if (item === sc) {
+          if (isDirectChild) {
+            const a = so < 0 ? 0 : so > curText.length ? curText.length : so;
+            out += _reflectApply(_slice, curText, [0, a]) + directRepl;
+          }
+          phase = 1;
+        } else if (item === ec) {
+          if (isDirectChild) {
+            const b = eo < 0 ? 0 : eo > curText.length ? curText.length : eo;
+            out += _reflectApply(_slice, curText, [b]);
+          }
+          phase = 2;
+        } else if (phase !== 1 && isDirectChild) {
+          out += curText;
+        }
+        continue;
+      }
+      if (nt === 7 || nt === 8) {
+        if (item === sc && item === ec) {
+          if (directRepl) out += directRepl;
+          phase = 2;
+        } else if (item === sc) {
+          if (directRepl) out += directRepl;
+          phase = 1;
+        } else if (item === ec) {
+          phase = 2;
+        }
+        continue;
+      }
+      const kids = [];
+      let cur = _reflectApply(origNodeFirstChildGet, item, []);
+      while (cur) {
+        kids[kids.length] = cur;
+        cur = _reflectApply(origNodeNextSiblingGet, cur, []);
+      }
+      const seq = [];
+      for (let i = 0; i <= kids.length; i++) {
+        if (item === sc && i === so) {
+          if (directRepl && item === styleRoot) seq[seq.length] = directRepl;
+          seq[seq.length] = 1;
+        }
+        if (item === ec && i === eo) seq[seq.length] = 2;
+        if (i < kids.length) seq[seq.length] = kids[i];
+      }
+      for (let i = seq.length - 1; i >= 0; i--) stack[sp++] = seq[i];
+    }
+    return out;
+  };
+  const computeCliRangeExtractedDirectText = (ca, sc, so, ec, eo) => {
+    if (!origNodeFirstChildGet || !origNodeNextSiblingGet) return "";
+    const scNt = getNodeTypeSafe(sc);
+    if (sc === ec && (scNt === 3 || scNt === 4)) {
+      const t = readCharNodeText(sc);
+      const a = so < 0 ? 0 : so > t.length ? t.length : so;
+      const b = eo < a ? a : eo > t.length ? t.length : eo;
+      return _reflectApply(_slice, t, [a, b]);
+    }
+    if (!ca) return "";
+    let out = "";
+    let phase = 0;
+    let idx = 0;
+    let cur = _reflectApply(origNodeFirstChildGet, ca, []);
+    while (cur) {
+      if (ca === sc && idx === so) phase = 1;
+      if (ca === ec && idx === eo) phase = 2;
+      const nt = getNodeTypeSafe(cur);
+      if (cur === sc && (nt === 3 || nt === 4)) {
+        const t = readCharNodeText(cur);
+        const a = so < 0 ? 0 : so > t.length ? t.length : so;
+        out += _reflectApply(_slice, t, [a]);
+        phase = 1;
+      } else if (cur === ec && (nt === 3 || nt === 4)) {
+        const t = readCharNodeText(cur);
+        const b = eo < 0 ? 0 : eo > t.length ? t.length : eo;
+        out += _reflectApply(_slice, t, [0, b]);
+        phase = 2;
+      } else if (phase === 1 && (nt === 3 || nt === 4)) {
+        out += readCharNodeText(cur);
+      } else {
+        if (isCliDescendantOrSelf(sc, cur)) phase = 1;
+        if (isCliDescendantOrSelf(ec, cur)) phase = 2;
+      }
+      idx++;
+      cur = _reflectApply(origNodeNextSiblingGet, cur, []);
+    }
+    return out;
+  };
+  const collectCliRangeAffectedStyles = (sc, ec, ca) => {
+    const out = [];
+    const addFrom = (node) => {
+      if (!node) return;
+      const list = collectCliContainingStyles(node, true);
+      for (let i = 0; i < list.length; i++) {
+        if (!hasInCliList(out, list[i])) out[out.length] = list[i];
+      }
+    };
+    addFrom(ca);
+    addFrom(sc);
+    addFrom(ec);
+    return out;
+  };
   const guardInsert = (proto, method, allArgs) => {
     if (!proto) return;
     const desc = _getOwnProp(proto, method);
@@ -834,7 +1122,7 @@ export function initScript(seed: number): string {
       writable: false,
       enumerable: desc.enumerable !== undefined ? desc.enumerable : true,
       value() {
-        if (method !== "removeChild" && method !== "remove" && method !== "insertAdjacentText") {
+        if (method !== "removeChild" && method !== "remove" && method !== "insertAdjacentText" && method !== "deleteContents" && method !== "extractContents") {
           const checkCount = allArgs ? arguments.length : arguments.length > 0 ? 1 : 0;
           for (let i = 0; i < checkCount; i++) {
             assertNoBlockedNode(arguments[i]);
@@ -864,13 +1152,121 @@ export function initScript(seed: number): string {
         } else if (method === "remove") {
           const parent = getParentElementSafe(this);
           if (parent) validateCliContainingStyles(parent, true, "replaceWith", this, []);
-        } else if (method === "insertNode" && origRangeStartContainerGet) {
+        } else if (method === "insertNode") {
+          if (!origRangeStartContainerGet || !origRangeStartOffsetGet) {
+            throw new Error("Range.insertNode CSS inspection is unavailable in the render host.");
+          }
+          if (arguments.length > 0) {
+            let sc = null;
+            let so = 0;
+            let validRange = false;
+            try {
+              sc = _reflectApply(origRangeStartContainerGet, this, []);
+              so = _Number(_reflectApply(origRangeStartOffsetGet, this, []));
+              validRange = true;
+            } catch { validRange = false; }
+            if (validRange && sc) {
+              const targetStyles = collectCliContainingStyles(sc, true);
+              for (let i = 0; i < targetStyles.length; i++) {
+                assertSafeCliStyleCss(computeCliRangeInsertStyleText(targetStyles[i], sc, so, arguments[0]));
+              }
+              const movedParent = getParentElementSafe(arguments[0]);
+              if (movedParent) {
+                const srcStyles = collectCliContainingStyles(movedParent, true);
+                for (let i = 0; i < srcStyles.length; i++) {
+                  if (!hasInCliList(targetStyles, srcStyles[i])) {
+                    assertSafeCliStyleCss(computeCliStyleText(srcStyles[i], movedParent, "replaceWith", arguments[0], []));
+                  }
+                }
+              }
+            }
+          }
+        } else if (method === "deleteContents" || method === "extractContents") {
+          if (!origRangeStartContainerGet || !origRangeStartOffsetGet || !origRangeEndContainerGet || !origRangeEndOffsetGet) {
+            throw new Error("Range." + method + " CSS inspection is unavailable in the render host.");
+          }
           let sc = null;
-          try { sc = _reflectApply(origRangeStartContainerGet, this, []); } catch { sc = null; }
-          if (sc && arguments.length > 0) {
-            const styles = collectCliContainingStyles(sc, true);
+          let so = 0;
+          let ec = null;
+          let eo = 0;
+          let ca = null;
+          let validRange = false;
+          try {
+            sc = _reflectApply(origRangeStartContainerGet, this, []);
+            so = _Number(_reflectApply(origRangeStartOffsetGet, this, []));
+            ec = _reflectApply(origRangeEndContainerGet, this, []);
+            eo = _Number(_reflectApply(origRangeEndOffsetGet, this, []));
+            ca = origRangeCommonAncestorGet ? _reflectApply(origRangeCommonAncestorGet, this, []) : null;
+            validRange = true;
+          } catch { validRange = false; }
+          if (validRange && sc && ec) {
+            const styles = collectCliRangeAffectedStyles(sc, ec, ca);
             for (let i = 0; i < styles.length; i++) {
-              assertSafeCliStyleCss(readStyleText(styles[i]) + readStyleText(arguments[0]));
+              assertSafeCliStyleCss(computeCliRangeReplaceStyleText(styles[i], sc, so, ec, eo, "", null));
+            }
+          }
+        } else if (method === "surroundContents") {
+          if (!origRangeStartContainerGet || !origRangeStartOffsetGet || !origRangeEndContainerGet || !origRangeEndOffsetGet || typeof origRangeToString !== "function") {
+            throw new Error("Range.surroundContents CSS inspection is unavailable in the render host.");
+          }
+          if (arguments.length > 0) {
+            let sc = null;
+            let so = 0;
+            let ec = null;
+            let eo = 0;
+            let ca = null;
+            let rangeText = "";
+            let validRange = false;
+            try {
+              sc = _reflectApply(origRangeStartContainerGet, this, []);
+              so = _Number(_reflectApply(origRangeStartOffsetGet, this, []));
+              ec = _reflectApply(origRangeEndContainerGet, this, []);
+              eo = _Number(_reflectApply(origRangeEndOffsetGet, this, []));
+              ca = origRangeCommonAncestorGet ? _reflectApply(origRangeCommonAncestorGet, this, []) : null;
+              rangeText = _String(_reflectApply(origRangeToString, this, []));
+              validRange = true;
+            } catch { validRange = false; }
+            if (validRange && sc && ec) {
+              const newParent = arguments[0];
+              const newParentDirectText = readDirectStyleInsertText(newParent);
+              const extractedDirectText = computeCliRangeExtractedDirectText(ca, sc, so, ec, eo);
+              if (isStyleNode(newParent)) {
+                assertSafeCliStyleCss(rangeText);
+                if (extractedDirectText && extractedDirectText !== rangeText) {
+                  assertSafeCliStyleCss(extractedDirectText);
+                }
+                const existingStyleText = readStyleChildText(newParent);
+                if (existingStyleText) {
+                  assertSafeCliStyleCss(existingStyleText + rangeText);
+                  if (extractedDirectText && extractedDirectText !== rangeText) {
+                    assertSafeCliStyleCss(existingStyleText + extractedDirectText);
+                  }
+                }
+              }
+              const styles = collectCliRangeAffectedStyles(sc, ec, ca);
+              for (let i = 0; i < styles.length; i++) {
+                assertSafeCliStyleCss(computeCliRangeReplaceStyleText(styles[i], sc, so, ec, eo, "", newParent));
+                if (rangeText) assertSafeCliStyleCss(computeCliRangeReplaceStyleText(styles[i], sc, so, ec, eo, rangeText, newParent));
+                if (extractedDirectText && extractedDirectText !== rangeText) {
+                  assertSafeCliStyleCss(computeCliRangeReplaceStyleText(styles[i], sc, so, ec, eo, extractedDirectText, newParent));
+                }
+                if (newParentDirectText) {
+                  assertSafeCliStyleCss(computeCliRangeReplaceStyleText(styles[i], sc, so, ec, eo, newParentDirectText, newParent));
+                  if (rangeText) assertSafeCliStyleCss(computeCliRangeReplaceStyleText(styles[i], sc, so, ec, eo, newParentDirectText + rangeText, newParent));
+                  if (extractedDirectText && extractedDirectText !== rangeText) {
+                    assertSafeCliStyleCss(computeCliRangeReplaceStyleText(styles[i], sc, so, ec, eo, newParentDirectText + extractedDirectText, newParent));
+                  }
+                }
+              }
+              const movedParent = getParentElementSafe(newParent);
+              if (movedParent) {
+                const srcStyles = collectCliContainingStyles(movedParent, true);
+                for (let i = 0; i < srcStyles.length; i++) {
+                  if (!hasInCliList(styles, srcStyles[i])) {
+                    assertSafeCliStyleCss(computeCliStyleText(srcStyles[i], movedParent, "replaceWith", newParent, []));
+                  }
+                }
+              }
             }
           }
         } else if (method === "insertAdjacentElement" && arguments.length >= 2) {
@@ -923,6 +1319,53 @@ export function initScript(seed: number): string {
   }
   if (typeof Range !== "undefined") {
     guardInsert(Range.prototype, "insertNode", false);
+    guardInsert(Range.prototype, "deleteContents", false);
+    guardInsert(Range.prototype, "extractContents", false);
+    guardInsert(Range.prototype, "surroundContents", false);
+  }
+  if (typeof Selection !== "undefined") {
+    const delDesc = _getOwnProp(Selection.prototype, "deleteFromDocument");
+    if (delDesc && typeof delDesc.value === "function" && delDesc.configurable !== false) {
+      const origDeleteFromDoc = delDesc.value;
+      _defineProperty(Selection.prototype, "deleteFromDocument", {
+        configurable: false,
+        writable: false,
+        enumerable: delDesc.enumerable !== undefined ? delDesc.enumerable : true,
+        value() {
+          if (!origSelRangeCountGet || typeof origSelGetRangeAt !== "function" || !origRangeStartContainerGet || !origRangeStartOffsetGet || !origRangeEndContainerGet || !origRangeEndOffsetGet) {
+            throw new Error("Selection.deleteFromDocument CSS inspection is unavailable in the render host.");
+          }
+          let count = 0;
+          try { count = _Number(_reflectApply(origSelRangeCountGet, this, [])); } catch { count = 0; }
+          for (let rIdx = 0; rIdx < count; rIdx++) {
+            let range = null;
+            try { range = _reflectApply(origSelGetRangeAt, this, [rIdx]); } catch { range = null; }
+            if (!range) continue;
+            let sc = null;
+            let so = 0;
+            let ec = null;
+            let eo = 0;
+            let ca = null;
+            let validRange = false;
+            try {
+              sc = _reflectApply(origRangeStartContainerGet, range, []);
+              so = _Number(_reflectApply(origRangeStartOffsetGet, range, []));
+              ec = _reflectApply(origRangeEndContainerGet, range, []);
+              eo = _Number(_reflectApply(origRangeEndOffsetGet, range, []));
+              ca = origRangeCommonAncestorGet ? _reflectApply(origRangeCommonAncestorGet, range, []) : null;
+              validRange = true;
+            } catch { validRange = false; }
+            if (validRange && sc && ec) {
+              const styles = collectCliRangeAffectedStyles(sc, ec, ca);
+              for (let i = 0; i < styles.length; i++) {
+                assertSafeCliStyleCss(computeCliRangeReplaceStyleText(styles[i], sc, so, ec, eo, "", null));
+              }
+            }
+          }
+          return _reflectApply(origDeleteFromDoc, this, arguments);
+        },
+      });
+    }
   }
   if (typeof Document !== "undefined") {
     for (const m of ["append", "prepend", "replaceChildren"]) guardInsert(Document.prototype, m, true);

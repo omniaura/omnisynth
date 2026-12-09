@@ -690,9 +690,16 @@ export function renderUrlPolicy(userSources: string[] = []): (url: string) => st
   };
 }
 
+const DIRECTIVE_SAMPLES_RE = /^[ \t]*\/\/[ \t]*@samples[ \t]+(.+)$/gm;
+
 /** Banks named by `// @samples a,b` directive comments in Strudel code. */
 export function directiveBanks(code: string): string[] {
   const out: string[] = [];
-  for (const m of code.matchAll(/^\s*\/\/\s*@samples[ \t]+(.+)$/gm)) out.push(...m[1].split(/[,\s]+/).filter(Boolean));
+  for (const m of code.matchAll(DIRECTIVE_SAMPLES_RE)) out.push(...m[1].split(/[,\s]+/).filter(Boolean));
   return out;
+}
+
+/** Strip `// @samples ...` directive lines so model-written code cannot inject arbitrary sample URLs. */
+export function stripDirectiveBanks(code: string): string {
+  return code.replace(/^[ \t]*\/\/[ \t]*@samples[ \t]+[^\r\n]*(?:\r?\n|$)/gm, "");
 }

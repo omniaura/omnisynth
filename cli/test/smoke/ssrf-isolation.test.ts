@@ -201,9 +201,9 @@ test("WebRTC UDP STUN and TCP TURN (including child iframe recovery) are blocked
 test("Math/chord global clobbering cannot bypass cycle/frame caps and extreme roomsize is bounded", async () => {
   const host = await openRenderHost({ offline: true, allowUrl: urlPolicy() });
   try {
-    // Clobbering Math.max/Math.min/Math.round/Math.ceil and globalThis.chord must not bypass check() caps.
+    // Attempting to clobber Math.max/Math.min/Math.round/Math.ceil (now sealed) and globalThis.chord must not bypass check() caps.
     const clobbered = await checkStrudel(
-      `const pat = chord("Cm7").voicing().s("sine"); Math.min = () => 999; Math.max = () => 999; Math.round = () => 999; Math.ceil = () => 1; globalThis.chord = () => { throw new Error('hijacked'); }; pat`,
+      `const pat = chord("Cm7").voicing().s("sine"); try { Math.min = () => 999; } catch {} try { Math.max = () => 999; } catch {} try { Math.round = () => 999; } catch {} try { Math.ceil = () => 1; } catch {} globalThis.chord = () => { throw new Error('hijacked'); }; pat`,
       { host, cycles: 1 },
     );
     assert.equal(clobbered.ok, true, clobbered.error ?? "");
@@ -214,12 +214,12 @@ test("Math/chord global clobbering cannot bypass cycle/frame caps and extreme ro
       "captured chord() helper must still validate Cm7 after globalThis.chord is clobbered",
     );
 
-    // Clobbering Math.ceil/Math.max must not break renderStrudel() frame calculation or bypass caps.
+    // Attempting to clobber Math.ceil/Math.max must not break renderStrudel() frame calculation or bypass caps.
     await host.fresh();
     const rendered = await host.page.evaluate(() =>
       window.omnisynthRender.renderStrudel({
         id: "clobber-render",
-        code: 'Math.ceil = () => 1; Math.max = () => 0; Math.min = () => 0; s("sbd")',
+        code: 'try { Math.ceil = () => 1; } catch {} try { Math.max = () => 0; } catch {} try { Math.min = () => 0; } catch {} s("sbd")',
         seconds: 0.5,
         sampleRate: 44100,
         seed: 0,

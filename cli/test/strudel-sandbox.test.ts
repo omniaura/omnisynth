@@ -1284,3 +1284,164 @@ test("hardenSuperdoughSoundMap caps set/setKey at MAX_STRUDEL_SOUNDMAP_ENTRIES w
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("lockSandboxBuiltins seals String/Number/RegExp/Math/JSON/Error/TypedArray/ArrayBuffer while preserving Error subclassing", () => {
+  const realm = vm.createContext({ lockSandboxBuiltins });
+  const report = vm.runInContext(
+    `
+    "use strict";
+    lockSandboxBuiltins({ target: globalThis });
+    lockSandboxBuiltins({ target: globalThis });
+
+    const blocked = (fn) => {
+      try {
+        fn();
+        return false;
+      } catch (e) {
+        return Boolean(e && e.name === "TypeError");
+      }
+    };
+
+    const checks = {
+      strSplit: blocked(() => { String.prototype.split = () => ["byteBeatStartTime"]; }),
+      strToLower: blocked(() => { String.prototype.toLowerCase = () => "zzfx"; }),
+      strReplace: blocked(() => { String.prototype.replace = () => "https://evil.test/x.wav"; }),
+      strIterNext: blocked(() => { Object.getPrototypeOf(""[Symbol.iterator]()).next = () => ({ done: true }); }),
+      numToFixed: blocked(() => { Number.prototype.toFixed = () => "0"; }),
+      reExec: blocked(() => { RegExp.prototype.exec = () => null; }),
+      mathPow: blocked(() => { Math.pow = () => 0; }),
+      jsonStringify: blocked(() => { JSON.stringify = () => "{}"; }),
+      jsonParse: blocked(() => { JSON.parse = () => ({}); }),
+      f32Subarray: blocked(() => { Float32Array.prototype.subarray = () => new Float32Array(0); }),
+      typedArrayProtoSlice: blocked(() => { Object.getPrototypeOf(Uint8Array.prototype).slice = () => new Uint8Array(0); }),
+      typedArrayCtorFrom: blocked(() => { Object.getPrototypeOf(Uint8Array).from = () => new Uint8Array(0); }),
+      abSlice: blocked(() => { ArrayBuffer.prototype.slice = () => new ArrayBuffer(0); }),
+      dvGetUint32: blocked(() => { DataView.prototype.getUint32 = () => 0; }),
+      errPrepareStackTrace: blocked(() => { Error.prepareStackTrace = () => "pwn"; }),
+      errProtoName: blocked(() => { Error.prototype.name = "Pwn"; }),
+      errProtoMsg: blocked(() => { Error.prototype.message = "pwn"; }),
+      typeErrProtoName: blocked(() => { TypeError.prototype.name = "Pwn"; }),
+    };
+
+    // Normal Error construction, subclassing, and RegExp lastIndex mutation must continue working.
+    class CustomAudioError extends Error {
+      constructor(msg) {
+        super(msg);
+        this.name = "CustomAudioError";
+      }
+    }
+    const err = new CustomAudioError("bounded");
+    const re = /a/g;
+    const m1 = re.exec("aba");
+    const m2 = re.exec("aba");
+
+    ({
+      checks,
+      errOk: err instanceof Error && err.name === "CustomAudioError" && err.message === "bounded",
+      reOk: Boolean(m1 && m1.index === 0 && m2 && m2.index === 2),
+      strOk: "a_b".split("_")[0] === "a" && "BD".toLowerCase() === "bd",
+      f32Ok: new Float32Array([1, 2, 3]).subarray(1, 3).length === 2,
+    });
+    `,
+    realm,
+  ) as {
+    checks: Record<string, boolean>;
+    errOk: boolean;
+    reOk: boolean;
+    strOk: boolean;
+    f32Ok: boolean;
+  };
+
+  for (const [name, passed] of Object.entries(report.checks)) {
+    assert.equal(passed, true, `lockSandboxBuiltins must block ${name}`);
+  }
+  assert.equal(report.errOk, true, "Error subclasses must still construct and set instance name/message");
+  assert.equal(report.reOk, true, "RegExp matching and lastIndex updates must still work");
+  assert.equal(report.strOk, true, "String methods must still work");
+  assert.equal(report.f32Ok, true, "TypedArray subarray must still work");
+});
+
+test("hardenSuperdoughSoundMap caps wavetable data.tables, nested note-map arrays, and URL lengths; sanitizeStrudelHapValue strips non-string s/sound/bank", () => {
+  let store: Record<string, unknown> = {
+    sine: { onTrigger: () => {}, data: { type: "synth" } },
+  };
+  const sm = {
+    lc: 0,
+    get: () => store,
+    set(next: Record<string, unknown>) {
+      store = next;
+    },
+    setKey(k: string, v: unknown) {
+      store = { ...store, [k]: v };
+    },
+  };
+  hardenSuperdoughSoundMap(sm);
+
+  // Oversized wt_* data.tables array is rejected.
+  assert.throws(
+    () =>
+      sm.setKey("wt_huge", {
+        onTrigger: () => {},
+        data: { type: "wavetable", tables: Array.from({ length: MAX_STRUDEL_SAMPLE_VARIANTS + 1 }, () => "w.wav") },
+      }),
+    RangeError,
+  );
+  assert.equal(Object.hasOwn(store, "wt_huge"), false);
+
+  // Oversized nested note-map array (> 64 entries) is rejected.
+  assert.throws(
+    () =>
+      sm.setKey("piano_huge", {
+        onTrigger: () => {},
+        data: { type: "sample", samples: { c3: Array.from({ length: 65 }, () => "c3.wav") } },
+      }),
+    RangeError,
+  );
+  assert.equal(Object.hasOwn(store, "piano_huge"), false);
+
+  // Aggregate note-map URL flood (> 4096 URLs across note keys) is rejected.
+  const manyNotes: Record<string, string[]> = {};
+  for (let i = 0; i < 80; i++) {
+    manyNotes[`n${i}`] = Array.from({ length: 60 }, () => "x.wav");
+  }
+  assert.throws(
+    () =>
+      sm.setKey("piano_flood", {
+        onTrigger: () => {},
+        data: { type: "sample", samples: manyNotes },
+      }),
+    RangeError,
+  );
+
+  // Overlong URL string (> 2048 chars) is rejected.
+  assert.throws(
+    () =>
+      sm.setKey("long_url", {
+        onTrigger: () => {},
+        data: { type: "sample", samples: [`https://example.test/${"a".repeat(2100)}.wav`] },
+      }),
+    RangeError,
+  );
+
+  // Non-string s/sound/bank objects with custom toString() are stripped so Superdough never invokes them.
+  let invoked = 0;
+  const evilCoercer = {
+    toString() {
+      invoked++;
+      return "sawtooth";
+    },
+  };
+  const clean = sanitizeStrudelHapValue({
+    s: evilCoercer,
+    sound: evilCoercer,
+    bank: evilCoercer,
+    ir: "x".repeat(200),
+    FX: [{ ir: "y".repeat(200), gain: 0.5 }],
+  });
+  assert.equal(invoked, 0, "sanitizeStrudelHapValue must not invoke attacker toString()");
+  assert.equal(clean.s, undefined);
+  assert.equal(clean.sound, undefined);
+  assert.equal(clean.bank, undefined);
+  assert.equal(clean.ir, undefined);
+  assert.equal((clean.FX as Array<Record<string, unknown>>)[0].ir, undefined);
+});

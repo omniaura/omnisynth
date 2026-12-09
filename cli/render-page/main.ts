@@ -157,6 +157,11 @@ const _MathRound = Math.round;
 const _MathTrunc = Math.trunc;
 const _btoa = globalThis.btoa.bind(globalThis);
 const _fromCharCode = String.fromCharCode;
+const _JSONStringify = JSON.stringify;
+const _Uint8Array = Uint8Array;
+const _f32Subarray = Float32Array.prototype.subarray;
+const _f32Slice = Float32Array.prototype.slice;
+const _u8Subarray = Uint8Array.prototype.subarray;
 const _reseed = window.__omnisynthReseed;
 let _chordFn: ((s: string) => { voicing(): StrudelPattern }) | undefined;
 const awaitingIR = new _Set<ConvolverNode>();
@@ -391,6 +396,10 @@ function init(): Promise<void> {
     });
     // Re-assert Pattern.prototype lockdown after soundfont registration in case any method was redefined.
     lockdownStrudelPatternPrototype(proto);
+    // Seal JS built-in constructors, prototypes (including String.prototype after miniAllStrings(),
+    // Object/Array/Map/Set/WeakRef/Promise/Function/Number/RegExp/Math/JSON/Error/TypedArray),
+    // and iterator prototypes before any untrusted Strudel code executes.
+    lockSandboxBuiltins();
   })().catch((error) => {
     // A failed setup must not poison later calls: let the next init() retry.
     initialized = null;
@@ -675,7 +684,7 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
         }
         const name = soundName(value);
         if (!name) {
-          if (valueErrors.size < 256) valueErrors.add(`event has no sound or note: ${JSON.stringify(value).slice(0, 120)}`);
+          if (valueErrors.size < 256) valueErrors.add(`event has no sound or note: ${_JSONStringify(value).slice(0, 120)}`);
           continue;
         }
         const entry = lookupKnown(known, name);
@@ -923,10 +932,6 @@ const clampReverbFade = (f: unknown): unknown => {
 // Seal Web Audio constructors, prototypes, and EventTarget listener hooks after all host
 // wrappers (`installAudioAllocationGuards`, `onended`/`addEventListener`, `createReverb`) are installed.
 lockWebAudioPrototypes();
-// Lock JS built-in constructors, prototypes (including Object.prototype, Array/Map/Set/WeakRef/
-// Promise/Function), and iterator prototypes so untrusted Strudel code cannot steal the host
-// OfflineAudioContext or live AudioNodes through prototype pollution or built-in method hooks.
-lockSandboxBuiltins();
 
 async function impulseResponsesReady(timeoutMs = 30000): Promise<void> {
   const getSize = () => (_SetSizeGet ? (_ReflectApply(_SetSizeGet, awaitingIR, []) as number) : awaitingIR.size);
@@ -1267,7 +1272,7 @@ async function renderStrudel(opts: {
   const polyphony = opts.maxPolyphony ?? userPolyphony;
   const r = await renderVoices(haps, { tempo, from, seconds: preroll + seconds, tail, sampleRate: opts.sampleRate, seed: opts.seed, maxPolyphony: polyphony, orbit: opts.orbit });
   const skip = _MathRound(preroll * opts.sampleRate);
-  const channels = skip ? (_ReflectApply(_arrayMap, r.channels, [(c: Float32Array) => c.slice(skip)]) as Float32Array[]) : r.channels;
+  const channels = skip ? (_ReflectApply(_arrayMap, r.channels, [(c: Float32Array) => _ReflectApply(_f32Slice, c, [skip])]) as Float32Array[]) : r.channels;
   storeResult(opts.id, { channels, sampleRate: r.sampleRate });
   const inRange = _ReflectApply(_arrayFilter, haps, [(h: Hap) => h.whole!.begin.valueOf() / tempo >= start]) as Hap[];
   const orbitsSeen: number[] = [];
@@ -1377,11 +1382,13 @@ function chunk(id: string, channel: number, start: number, length: number): stri
   if (!_isInteger(start) || start < 0 || !_isInteger(length) || length < 0 || length > MAX_PAGE_CHUNK_FRAMES || start + length > ch.length) {
     throw new _Error(`invalid render chunk range [${_String(start)}, ${_String(length)}) for ${ch.length} frames`);
   }
-  const data = ch.subarray(start, start + length);
-  const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  const data = _ReflectApply(_f32Subarray, ch, [start, start + length]) as Float32Array;
+  const bytes = new _Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   let binary = "";
   const step = 0x8000;
-  for (let i = 0; i < bytes.length; i += step) binary += _fromCharCode(...bytes.subarray(i, i + step));
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += _ReflectApply(_fromCharCode, null, _ReflectApply(_u8Subarray, bytes, [i, i + step]) as Uint8Array) as string;
+  }
   return _btoa(binary);
 }
 

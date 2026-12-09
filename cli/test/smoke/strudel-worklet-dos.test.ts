@@ -527,7 +527,15 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
         tryMut(() => { (Object.getPrototypeOf(new Map().entries()) as Record<string, unknown>).next = () => ({ done: true }); }) ||
         tryMut(() => { (Promise.prototype as unknown as Record<string, unknown>).then = () => {}; }) ||
         tryMut(() => { (Function.prototype as unknown as Record<string, unknown>).call = () => {}; }) ||
-        tryMut(() => { Object.defineProperty(Array, Symbol.species, { get() { return Array; } }); });
+        tryMut(() => { Object.defineProperty(Array, Symbol.species, { get() { return Array; } }); }) ||
+        tryMut(() => { (String.prototype as unknown as Record<string, unknown>).split = () => ["byteBeatStartTime"]; }) ||
+        tryMut(() => { (String.prototype as unknown as Record<string, unknown>).toLowerCase = () => "zzfx"; }) ||
+        tryMut(() => { (String.prototype as unknown as Record<string, unknown>).replace = () => "https://evil.test/x.wav"; }) ||
+        tryMut(() => { (Float32Array.prototype as unknown as Record<string, unknown>).subarray = () => new Float32Array(0); }) ||
+        tryMut(() => { (JSON as unknown as Record<string, unknown>).stringify = () => "{}"; }) ||
+        tryMut(() => { (Math as unknown as Record<string, unknown>).min = () => 999; }) ||
+        tryMut(() => { (RegExp.prototype as unknown as Record<string, unknown>).exec = () => null; }) ||
+        tryMut(() => { (Error as unknown as Record<string, unknown>).prepareStackTrace = () => "pwn"; });
 
       // Override-safety preserves own toString/valueOf assignments.
       const obj: Record<string, unknown> = {};

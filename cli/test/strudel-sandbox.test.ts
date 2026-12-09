@@ -1561,13 +1561,23 @@ test("materializeGuardedStrudelHaps defeats custom Hap accessor/ensureObjectValu
     (hap as unknown as Record<string, unknown>).value = { source: () => "tamper" };
   }, TypeError);
 
-  // Oversized hap duration/clip clamps to MAX_STRUDEL_HAP_DURATION_CYCLES.
+  // Oversized hap duration/clip (including overflowing finite clip product and huge timespan) clamps to MAX_STRUDEL_HAP_DURATION_CYCLES.
   const longRes = materializeGuardedStrudelHaps(
-    [{ whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine", duration: 1e9, clip: 100 } }],
+    [
+      { whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine", duration: 1e9, clip: 100 } },
+      { whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine", duration: 1024, clip: 1e308 } },
+      { whole: { begin: -1e308, end: 1e308 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine" } },
+      { whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine", duration: -1, clip: 1e308 } },
+    ],
     { maxHaps: 64, maxCps: 32 },
   );
   assert.equal(longRes.ok, true);
-  if (longRes.ok) assert.equal(longRes.haps[0].duration, MAX_STRUDEL_HAP_DURATION_CYCLES);
+  if (longRes.ok) {
+    assert.equal(longRes.haps[0].duration, MAX_STRUDEL_HAP_DURATION_CYCLES);
+    assert.equal(longRes.haps[1].duration, MAX_STRUDEL_HAP_DURATION_CYCLES);
+    assert.equal(longRes.haps[2].duration, MAX_STRUDEL_HAP_DURATION_CYCLES);
+    assert.equal(longRes.haps[3].duration, 0);
+  }
 
   // Excessive per-hap cps is rejected with reason "cps".
   const badCps = materializeGuardedStrudelHaps(

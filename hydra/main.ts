@@ -20,6 +20,7 @@ const _ObjectCreate = Object.create;
 const _ObjectHasOwn = Object.hasOwn;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _Error = Error;
 const _RangeError = RangeError;
@@ -44,8 +45,11 @@ const MAX_HYDRA_DIM = MAX_SURFACE_DIM;
 const MAX_HYDRA_CUSTOM_FUNCTIONS = 64;
 const MAX_HYDRA_GLSL_CHARS = 16_384;
 const MAX_HYDRA_FUNCTION_INPUTS = 16;
+const MAX_HYDRA_INPUT_DEFAULT_STR = 64;
 const SAFE_GLSL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
-const UNSAFE_HYDRA_KEYS = new _Set<string>(["__proto__", "constructor", "prototype"]);
+const UNSAFE_HYDRA_KEYS = new _Set<string>(["__proto__", "constructor", "prototype", ..._ObjectGetOwnPropertyNames(Object.prototype)]);
+const ALLOWED_HYDRA_FN_TYPES = new _Set<string>(["src", "coord", "color", "combine", "combineCoord"]);
+const ALLOWED_HYDRA_INPUT_TYPES = new _Set<string>(["float", "vec2", "vec3", "vec4", "int", "bool", "sampler2D"]);
 const capDim = (v: unknown, fallback: number) => {
   const n = typeof v === "number" && _isFinite(v) ? v : fallback;
   return _MathMax(1, _MathMin(MAX_HYDRA_DIM, _MathFloor(n)));
@@ -240,21 +244,27 @@ for (const method of ["tick", "render", "getCurrent", "getTexture"]) {
   }
 }
 
-// Wrap synth.setFunction so untrusted sketches cannot overwrite built-in/reserved synth
-// methods (e.g. `hush`, `solid`, `render`, `setResolution`) or flood custom GLSL functions.
+// Wrap synth.setFunction so untrusted sketches cannot overwrite built-in/reserved/inherited
+// synth methods (e.g. `hush`, `solid`, `render`, `setResolution`), inject arbitrary GLSL via
+// input names/types, exploit getter TOCTOU, or flood custom GLSL functions.
 const origSetFunction = synth.setFunction;
 if (typeof origSetFunction === "function") {
+  const collectProtoChainKeys = (start: object | null | undefined, out: Set<string>) => {
+    let cur: object | null | undefined = start;
+    while (cur && cur !== Object.prototype) {
+      for (const k of _ObjectGetOwnPropertyNames(cur)) {
+        _ReflectApply(_SetAdd, out, [k]);
+      }
+      cur = _ObjectGetPrototypeOf(cur) as object | null;
+    }
+  };
   const generatorRec = hydraRec.generator as { sourceClass?: { prototype?: object } } | undefined;
   const sourceClassProto = generatorRec?.sourceClass?.prototype ?? null;
-  const synthProto = _ObjectGetPrototypeOf(synth) as object | null;
-  const reservedSynthKeys = new _Set<string>([
-    ...Object.keys(synth),
-    ...(synthProto && synthProto !== Object.prototype ? Object.getOwnPropertyNames(synthProto) : []),
-    ...(hydraProto && hydraProto !== Object.prototype ? Object.getOwnPropertyNames(hydraProto) : []),
-  ]);
-  const reservedSourceProtoKeys = new _Set<string>(
-    sourceClassProto && typeof sourceClassProto === "object" ? Object.getOwnPropertyNames(sourceClassProto) : [],
-  );
+  const reservedSynthKeys = new _Set<string>();
+  collectProtoChainKeys(synth as unknown as object, reservedSynthKeys);
+  collectProtoChainKeys(hydraRec, reservedSynthKeys);
+  const reservedSourceProtoKeys = new _Set<string>();
+  collectProtoChainKeys(sourceClassProto, reservedSourceProtoKeys);
   const registeredCustomFns = new _Set<string>();
   const guardedSetFunction = function setFunction(rawObj: unknown): unknown {
     if (!rawObj || typeof rawObj !== "object" || _isArray(rawObj)) {
@@ -262,6 +272,9 @@ if (typeof origSetFunction === "function") {
     }
     const rec = rawObj as Record<string, unknown>;
     const name = rec.name;
+    const fnType = rec.type;
+    const glsl = rec.glsl;
+    const rawInputs = rec.inputs;
     if (
       typeof name !== "string" ||
       !(_ReflectApply(_RegExpTest, SAFE_GLSL_IDENT_RE, [name]) as boolean) ||
@@ -272,30 +285,54 @@ if (typeof origSetFunction === "function") {
     ) {
       throw new _Error(`Hydra setFunction() name "${_String(name)}" is invalid or reserved.`);
     }
+    if (typeof fnType !== "string" || !(_ReflectApply(_SetHas, ALLOWED_HYDRA_FN_TYPES, [fnType]) as boolean)) {
+      throw new _Error(`Hydra setFunction() type "${_String(fnType)}" is invalid.`);
+    }
     if (
       !(_ReflectApply(_SetHas, registeredCustomFns, [name]) as boolean) &&
       registeredCustomFns.size >= MAX_HYDRA_CUSTOM_FUNCTIONS
     ) {
       throw new _RangeError(`Hydra setFunction() exceeds maximum ${MAX_HYDRA_CUSTOM_FUNCTIONS} custom functions.`);
     }
-    if (typeof rec.glsl !== "string" || rec.glsl.length > MAX_HYDRA_GLSL_CHARS) {
+    if (typeof glsl !== "string" || glsl.length > MAX_HYDRA_GLSL_CHARS) {
       throw new _RangeError(`Hydra setFunction() glsl must be a string up to ${MAX_HYDRA_GLSL_CHARS} characters.`);
     }
-    if (rec.inputs !== undefined) {
-      if (!_isArray(rec.inputs) || rec.inputs.length > MAX_HYDRA_FUNCTION_INPUTS) {
+    const cleanInputs: Array<Record<string, unknown>> = [];
+    if (rawInputs !== undefined) {
+      if (!_isArray(rawInputs) || rawInputs.length > MAX_HYDRA_FUNCTION_INPUTS) {
         throw new _RangeError(`Hydra setFunction() inputs exceeds maximum ${MAX_HYDRA_FUNCTION_INPUTS} entries.`);
       }
-      for (const input of rec.inputs) {
+      for (let i = 0; i < rawInputs.length; i++) {
+        const input = rawInputs[i];
         if (!input || typeof input !== "object" || _isArray(input)) {
           throw new _TypeError("Hydra setFunction() inputs entries must be objects.");
         }
-        const inputName = (input as Record<string, unknown>).name;
-        if (typeof inputName !== "string" || !(_ReflectApply(_RegExpTest, SAFE_GLSL_IDENT_RE, [inputName]) as boolean)) {
+        const inputRec = input as Record<string, unknown>;
+        const inputName = inputRec.name;
+        if (
+          typeof inputName !== "string" ||
+          !(_ReflectApply(_RegExpTest, SAFE_GLSL_IDENT_RE, [inputName]) as boolean) ||
+          (_ReflectApply(_SetHas, UNSAFE_HYDRA_KEYS, [inputName]) as boolean)
+        ) {
           throw new _Error("Hydra setFunction() input name is invalid.");
         }
+        const inputType = inputRec.type;
+        if (typeof inputType !== "string" || !(_ReflectApply(_SetHas, ALLOWED_HYDRA_INPUT_TYPES, [inputType]) as boolean)) {
+          throw new _Error("Hydra setFunction() input type is invalid.");
+        }
+        const cleanInput: Record<string, unknown> = { name: inputName, type: inputType };
+        if (_ObjectHasOwn(inputRec, "default")) {
+          const inputDefault = inputRec.default;
+          if (typeof inputDefault === "string" && inputDefault.length > MAX_HYDRA_INPUT_DEFAULT_STR) {
+            throw new _RangeError(`Hydra setFunction() input default exceeds ${MAX_HYDRA_INPUT_DEFAULT_STR} characters.`);
+          }
+          cleanInput.default = inputDefault;
+        }
+        cleanInputs[cleanInputs.length] = cleanInput;
       }
     }
-    const res = _ReflectApply(origSetFunction as (o: unknown) => unknown, synth, [rawObj]);
+    const cleanConfig = { name, type: fnType, glsl, inputs: cleanInputs };
+    const res = _ReflectApply(origSetFunction as (o: unknown) => unknown, synth, [cleanConfig]);
     _ReflectApply(_SetAdd, registeredCustomFns, [name]);
     return res;
   };

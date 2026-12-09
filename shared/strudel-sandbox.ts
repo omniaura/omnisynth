@@ -1420,7 +1420,12 @@ export function materializeGuardedStrudelHaps(
     }
 
     let finalValue: unknown;
-    let baseDuration = whole ? whole.end - whole.begin : safePart.end - safePart.begin;
+    const rawSpanDur = whole ? whole.end - whole.begin : safePart.end - safePart.begin;
+    let baseDuration = _isFinite(rawSpanDur)
+      ? rawSpanDur
+      : rawSpanDur > 0
+        ? MAX_STRUDEL_HAP_DURATION_CYCLES
+        : 0;
     if (rawVal !== null && typeof rawVal === "object") {
       let sanitized: Record<string, unknown>;
       try {

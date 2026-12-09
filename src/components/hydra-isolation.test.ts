@@ -108,6 +108,8 @@ test("hydra scope uses own-property checks, binds primordials, installs shared s
   assert.match(src, /"initStream"/);
   assert.match(src, /"initVideo"/);
   assert.match(src, /guardedSetFunction/);
+  assert.match(src, /collectProtoChainKeys/);
+  assert.match(src, /ALLOWED_HYDRA_INPUT_TYPES/);
   assert.match(src, /origHush\(\)/);
   assert.match(src, /lockExistingMethod/);
   assert.match(sandbox, /RTCPeerConnection/);

@@ -285,7 +285,7 @@ function guardLivePattern(pattern: Pattern): Pattern {
             if (mat.reason === "limit") {
               return trip(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
             }
-            return trip("Pattern event value cannot be sanitized.");
+            return trip("Pattern event could not be safely materialized.");
           }
           const haps = mat.haps;
           const startNum = _Number(start);
@@ -533,7 +533,7 @@ function queryBounded(pattern: Pattern): Hap[] {
         hapsMat.reason === "cps"
           ? `Pattern tempo exceeds safety limit (maximum ${MAX_STRUDEL_CPS} cps).`
           : hapsMat.reason === "value"
-            ? "Pattern event value cannot be sanitized."
+            ? "Pattern event could not be safely materialized."
             : `Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`,
       );
     }

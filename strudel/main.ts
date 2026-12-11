@@ -198,13 +198,13 @@ const message = (value: Record<string, unknown>) => parent.postMessage({ channel
 const state = () => ({ playing, error, events, audioContext: getAudioContext().state });
 
 const MAX_PROTO_CHAIN_DEPTH = 64;
-function assertNoCustomThen(target: object): void {
+function assertNoCustomProtoOverride(target: object, prop: "then" | "set"): void {
   let cur: object | null = target;
   let depth = 0;
   while (cur !== null && depth < MAX_PROTO_CHAIN_DEPTH) {
     if (cur === Object.prototype || cur === StrudelPatternCtor?.prototype) return;
-    if (_ObjectGetOwnPropertyDescriptor(cur, "then") !== undefined) {
-      throw new PatternSafetyError("Pattern must not define or inherit a custom then property.");
+    if (_ObjectGetOwnPropertyDescriptor(cur, prop) !== undefined) {
+      throw new PatternSafetyError(`Pattern must not define or inherit a custom ${prop} property.`);
     }
     cur = _ObjectGetPrototypeOf(cur) as object | null;
     depth++;
@@ -212,6 +212,10 @@ function assertNoCustomThen(target: object): void {
   if (cur !== null && cur !== Object.prototype && cur !== StrudelPatternCtor?.prototype) {
     throw new PatternSafetyError("Pattern prototype chain exceeds safety depth.");
   }
+}
+
+function assertNoCustomThen(target: object): void {
+  assertNoCustomProtoOverride(target, "then");
 }
 
 /**
@@ -351,15 +355,22 @@ const initialization = initStrudel({
     if (
       !pattern ||
       typeof pattern !== "object" ||
-      (typeof StrudelPatternCtor === "function" && !(pattern instanceof StrudelPatternCtor)) ||
-      _ObjectGetOwnPropertyDescriptor(pattern, "set") !== undefined
+      (typeof StrudelPatternCtor === "function" && !(pattern instanceof StrudelPatternCtor))
     ) {
       throw new PatternSafetyError("Code did not produce a Strudel pattern.");
     }
     assertNoCustomThen(pattern);
+    assertNoCustomProtoOverride(pattern, "set");
     const analyzed = typeof origPatternAnalyze === "function"
       ? (_ReflectApply(origPatternAnalyze, pattern, [1]) as Pattern)
       : pattern;
+    if (
+      !analyzed ||
+      typeof analyzed !== "object" ||
+      (typeof StrudelPatternCtor === "function" && !(analyzed instanceof StrudelPatternCtor))
+    ) {
+      throw new PatternSafetyError("Code did not produce a Strudel pattern.");
+    }
     const guarded = guardLivePattern(analyzed);
     lastEditedPattern = guarded;
     return guarded;

@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -47,9 +47,15 @@ test("the preload never reaches sub-frames", () => {
 
 test("the hydra frame has no privileged surface and checks who is talking", () => {
   const src = read("hydra/main.ts").replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
-  assert.doesNotMatch(src, /omnisynth\s*[.?[]/, "no window.omnisynth access");
-  assert.doesNotMatch(src, /parent\.document/);
-  assert.doesNotMatch(src, /\brequire\s*\(/);
+  const hardeningSrc = read("hydra/hardening.ts").replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+  for (const [name, text] of [
+    ["hydra/main.ts", src],
+    ["hydra/hardening.ts", hardeningSrc],
+  ] as const) {
+    assert.doesNotMatch(text, /omnisynth\s*[.?[]/, `${name}: no window.omnisynth access`);
+    assert.doesNotMatch(text, /parent\.document/, `${name}: no parent.document`);
+    assert.doesNotMatch(text, /\brequire\s*\(/, `${name}: no require()`);
+  }
   assert.match(src, /event\.source\s*!==\s*parent/);
   assert.match(src, /event\.origin/, "validates the sender's origin");
 });
@@ -82,6 +88,7 @@ test("main renderer CSP disables objects, base-uri, and form-action", () => {
 
 test("hydra scope uses own-property checks, binds primordials, installs shared sandbox/graphics caps, disables Web Audio, caps resolution, and avoids wildcard postMessage on dev origins", () => {
   const src = read("hydra/main.ts");
+  const hardening = read("hydra/hardening.ts");
   const sandbox = read("shared/frame-sandbox.ts");
   const graphics = read("shared/graphics-budget.ts");
   assert.match(src, /const _ObjectHasOwn = Object\.hasOwn/);
@@ -98,20 +105,28 @@ test("hydra scope uses own-property checks, binds primordials, installs shared s
   assert.match(src, /MAX_HYDRA_DIM/);
   assert.match(src, /wrapMethodCapped\(proto,\s*"resize"\)/);
   assert.match(src, /wrapMethodCapped\(hydraRec,\s*"setResolution"\)/);
+  assert.match(src, /hardenHydraRuntime\(/);
   assert.match(src, /lockSandboxBuiltins\(\)/);
   assert.match(src, /const _SetHas = Set\.prototype\.has/);
   assert.match(src, /const _StringTrim = String\.prototype\.trim/);
   assert.match(src, /const _FunctionBind = Function\.prototype\.bind/);
-  assert.match(src, /"screencap"/);
-  assert.match(src, /"initCam"/);
-  assert.match(src, /"initScreen"/);
-  assert.match(src, /"initStream"/);
-  assert.match(src, /"initVideo"/);
-  assert.match(src, /guardedSetFunction/);
-  assert.match(src, /collectProtoChainKeys/);
-  assert.match(src, /ALLOWED_HYDRA_INPUT_TYPES/);
-  assert.match(src, /origHush\(\)/);
-  assert.match(src, /lockExistingMethod/);
+  assert.match(hardening, /"screencap"/);
+  assert.match(hardening, /"initCam"/);
+  assert.match(hardening, /"initScreen"/);
+  assert.match(hardening, /"initStream"/);
+  assert.match(hardening, /"initVideo"/);
+  assert.match(hardening, /guardedSetFunction/);
+  assert.match(hardening, /collectProtoChainKeys/);
+  assert.match(hardening, /ALLOWED_HYDRA_INPUT_TYPES/);
+  assert.match(hardening, /origHush\?\.\(\)/);
+  assert.match(hardening, /lockOwnOrInheritedMethod/);
+  assert.match(hardening, /_addMethod/);
+  assert.match(hardening, /origGenSetFunction/);
+  assert.match(hardening, /origGlslOut/);
+  assert.match(hardening, /glslSourceProto/);
+  assert.match(hardening, /outputDrawFns/);
+  assert.match(hardening, /activeRenderTarget/);
+  assert.match(hardening, /resetSketch/);
   assert.match(sandbox, /RTCPeerConnection/);
   assert.match(sandbox, /"WebAssembly"/);
   assert.match(sandbox, /"XSLTProcessor"/);
@@ -151,6 +166,7 @@ test("strudel iframe enforces pre-allocation TimeSpan/CPS/reverb/audio/live-tick
   assert.match(src, /_PromiseRace/);
   assert.match(src, /lastEditedPattern/);
   assert.match(src, /assertNoCustomThen/);
+  assert.match(src, /assertNoCustomProtoOverride\(pattern,\s*"set"\)/);
   assert.match(src, /activeEvalTicket/);
   assert.match(src, /MAX_STRUDEL_POLYPHONY/);
   assert.match(src, /initialReplyOrigin/);
@@ -248,4 +264,147 @@ test("desktop Electron and CLI render hosts block drive-by Chromium downloads, n
   assert.match(audioSrc, /CappedAudioContext/);
   assert.match(read("hydra/main.ts"), /"Worklet"/);
   assert.match(read("src/lib/audio-analysis.ts"), /estimateEncodedAudioSamples\(/);
+});
+
+test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator bypasses against real hydra-synth modules", async () => {
+  // Exercise the real hardenHydraRuntime() implementation directly against hydra-synth's
+  // Output, HydraSource, and GeneratorFactory classes.
+  const [{ hardenHydraRuntime }, { default: Output }, { default: HydraSource }, { default: Generator }] = await Promise.all([
+    import("../../hydra/hardening.ts"),
+    import(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href) as Promise<{
+      default: new (opts: Record<string, unknown>) => Record<string, unknown>;
+    }>,
+    import(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href) as Promise<{
+      default: new (opts: Record<string, unknown>) => Record<string, unknown>;
+    }>,
+    import(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href) as Promise<{
+      default: new (opts: Record<string, unknown>) => Record<string, unknown>;
+    }>,
+  ]);
+  let drawCalls = 0;
+  let failReglDraw = false;
+  let lastDrawTag = "";
+  const mockRegl = Object.assign(
+    (spec: { frag?: string }) => {
+      if (failReglDraw) throw new Error("simulated regl compile failure");
+      const tag = typeof spec?.frag === "string" && spec.frag.includes("solid") ? "solid" : "custom";
+      return () => {
+        drawCalls++;
+        lastDrawTag = tag;
+      };
+    },
+    {
+      buffer: () => ({}),
+      prop: (name: string) => name,
+      texture: () => ({}),
+      framebuffer: () => ({ resize() {} }),
+    },
+  );
+  const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: mockRegl, precision: "mediump", label: `o${i}`, width: 64, height: 64 }));
+  const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: mockRegl, width: 64, height: 64, pb: null, label: `s${i}` }));
+  const synth: Record<string, unknown> = {
+    update: () => {},
+    afterUpdate: () => {},
+    render: () => {},
+    hush: () => {},
+    screencap: () => {},
+    loadScript: () => {},
+    tick: () => {},
+  };
+  for (let i = 0; i < 4; i++) {
+    synth[`o${i}`] = outputs[i];
+    synth[`s${i}`] = sources[i];
+  }
+  const gen = new Generator({
+    defaultOutput: outputs[0],
+    defaultUniforms: outputs[0].uniforms,
+    changeListener: ({ type, method, synth: s }: { type: string; method: string; synth: { generators: Record<string, unknown> } }) => {
+      if (type === "add") synth[method] = s.generators[method];
+    },
+  });
+  synth.setFunction = (gen.setFunction as (...a: unknown[]) => unknown).bind(gen);
+  const hydra: Record<string, unknown> = {
+    o: outputs,
+    s: sources,
+    synth,
+    generator: gen,
+    hush: () => {},
+    loadScript: () => {},
+    canvasToImage: () => {},
+    getScreenImage: () => {},
+  };
+
+  const { resetSketch } = hardenHydraRuntime(hydra, synth);
+  const o0 = outputs[0];
+  const s0 = sources[0];
+  const solid = synth.solid as (r: number, g: number, b: number, a: number) => { out: (o: unknown) => void; constructor: { prototype: object } };
+  const osc = synth.osc as () => { out: (o: unknown) => void; constructor: { prototype: object } };
+
+  // 1. Subclass prototype (`osc().constructor.prototype`) cannot shadow GlslSource.prototype methods.
+  const sourceClassProto = osc().constructor.prototype;
+  for (const method of ["out", "glsl", "compile", "addTransform"]) {
+    assert.throws(
+      () => Object.defineProperty(sourceClassProto, method, { value: () => "hijacked" }),
+      TypeError,
+      `sourceClass.prototype.${method} must be own non-configurable`,
+    );
+  }
+
+  // 2. Output and source instances cannot shadow prototype methods via Object.defineProperty.
+  for (const method of ["tick", "render", "getCurrent", "getTexture"]) {
+    assert.throws(
+      () => Object.defineProperty(o0, method, { value: () => "hijacked" }),
+      TypeError,
+      `o0.${method} must be own non-configurable`,
+    );
+  }
+  for (const method of ["clear", "tick", "getTexture", "initCam", "initScreen", "initStream", "initVideo"]) {
+    assert.throws(
+      () => Object.defineProperty(s0, method, { value: () => "hijacked" }),
+      TypeError,
+      `s0.${method} must be own non-configurable`,
+    );
+  }
+
+  // 3. Direct o0.draw assignment throws, while normal .out(o0) updates draw via Output.prototype.render.
+  assert.throws(() => {
+    o0.draw = () => {};
+  }, /cannot be modified directly/);
+  osc().out(o0);
+  (o0.tick as (props: unknown) => void)({ time: 0, resolution: [64, 64] });
+  assert.equal(drawCalls, 1);
+  assert.equal(lastDrawTag, "custom");
+
+  // 4. Valid custom setFunction completes without recursion; reserved names and direct _addMethod/init throw.
+  (synth.setFunction as (cfg: unknown) => void)({ name: "myCustomGain", type: "color", glsl: "return _c0;", inputs: [] });
+  assert.equal(typeof (sourceClassProto as Record<string, unknown>).myCustomGain, "function");
+  assert.throws(
+    () => (gen.setFunction as (cfg: unknown) => void)({ name: "out", type: "color", glsl: "return _c0;", inputs: [] }),
+    /invalid or reserved/,
+  );
+  assert.throws(() => (gen._addMethod as (m: string, t: unknown) => void)("evil", { type: "src" }), /disabled/);
+  assert.throws(() => (gen.init as () => void)(), /disabled/);
+
+  // 5. resetSketch() survives poisoned s0.src AND clears o0.draw to a no-op even if reset .out() throws.
+  s0.src = {
+    srcObject: {
+      getTracks() {
+        throw new Error("poisoned getTracks");
+      },
+    },
+  };
+  failReglDraw = true;
+  assert.doesNotThrow(() => resetSketch());
+  assert.equal(s0.src, null, "poisoned source must still be cleared on reset");
+  const callsBeforeTick = drawCalls;
+  (o0.tick as (props: unknown) => void)({ time: 1, resolution: [64, 64] });
+  assert.equal(drawCalls, callsBeforeTick, "stale draw function must not run when reset .out() throws");
+
+  // 6. Normal resetSketch() restores a clean blank solid() draw on o0.
+  failReglDraw = false;
+  assert.doesNotThrow(() => resetSketch());
+  (o0.tick as (props: unknown) => void)({ time: 2, resolution: [64, 64] });
+  assert.equal(drawCalls, callsBeforeTick + 1);
+  assert.equal(lastDrawTag, "solid");
+  assert.equal(typeof solid, "function");
 });

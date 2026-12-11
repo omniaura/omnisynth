@@ -13,6 +13,7 @@ import Hydra from "hydra-synth";
 import { installUntrustedFrameSandbox } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards, MAX_SURFACE_DIM } from "../shared/graphics-budget.ts";
 import { lockSandboxBuiltins } from "../shared/strudel-sandbox.ts";
+import { BLOCKED_SYNTH_KEYS, hardenHydraRuntime } from "./hardening.ts";
 
 const CHANNEL = "omnisynth-hydra";
 // Capture primordials and lock down realm, Web Audio, graphics, WebGL, and WASM surfaces before Hydra or sketches execute.
@@ -20,18 +21,12 @@ const _ObjectCreate = Object.create;
 const _ObjectHasOwn = Object.hasOwn;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
-const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _Error = Error;
-const _RangeError = RangeError;
-const _TypeError = TypeError;
 const _String = String;
 const _StringTrim = String.prototype.trim;
-const _RegExpTest = RegExp.prototype.test;
 const _FunctionBind = Function.prototype.bind;
-const _Set = Set;
 const _SetHas = Set.prototype.has;
-const _SetAdd = Set.prototype.add;
 const _isSafeInteger = Number.isSafeInteger;
 const _isFinite = Number.isFinite;
 const _isArray = Array.isArray;
@@ -42,14 +37,6 @@ const _Function = Function;
 const _ReflectApply = Reflect.apply;
 const _postMessage = parent.postMessage.bind(parent);
 const MAX_HYDRA_DIM = MAX_SURFACE_DIM;
-const MAX_HYDRA_CUSTOM_FUNCTIONS = 64;
-const MAX_HYDRA_GLSL_CHARS = 16_384;
-const MAX_HYDRA_FUNCTION_INPUTS = 16;
-const MAX_HYDRA_INPUT_DEFAULT_STR = 64;
-const SAFE_GLSL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
-const UNSAFE_HYDRA_KEYS = new _Set<string>(["__proto__", "constructor", "prototype", ..._ObjectGetOwnPropertyNames(Object.prototype)]);
-const ALLOWED_HYDRA_FN_TYPES = new _Set<string>(["src", "coord", "color", "combine", "combineCoord"]);
-const ALLOWED_HYDRA_INPUT_TYPES = new _Set<string>(["float", "vec2", "vec3", "vec4", "int", "bool", "sampler2D"]);
 const capDim = (v: unknown, fallback: number) => {
   const n = typeof v === "number" && _isFinite(v) ? v : fallback;
   return _MathMax(1, _MathMin(MAX_HYDRA_DIM, _MathFloor(n)));
@@ -173,183 +160,7 @@ for (let i = 0; i < 4; i++) {
   capResize(synth[`o${i}`] as object | undefined);
   capResize(synth[`s${i}`] as object | undefined);
 }
-// Disable side-effectful / device-capture Hydra methods (`screencap`, `loadScript`, `tick`,
-// and source camera/screen/stream capture) so untrusted sketches cannot trigger download loops,
-// script injection attempts, recursive draw floods, or media-device probes.
-const BLOCKED_SYNTH_KEYS = new Set(["screencap", "loadScript", "tick"]);
-const lockDisabledMethod = (target: object | null | undefined, method: string) => {
-  if (!target || typeof target !== "object") return;
-  const desc = _ObjectGetOwnPropertyDescriptor(target, method);
-  if (desc && desc.configurable === false) return;
-  _ObjectDefineProperty(target, method, {
-    configurable: false,
-    writable: false,
-    enumerable: false,
-    value() {
-      throw new _Error(`Hydra ${method}() is disabled in this sandboxed frame.`);
-    },
-  });
-};
-for (const method of ["screencap", "loadScript", "tick"]) {
-  lockDisabledMethod(synth as unknown as object, method);
-}
-for (const method of ["loadScript", "canvasToImage", "getScreenImage"]) {
-  lockDisabledMethod(hydraProto, method);
-  lockDisabledMethod(hydraRec, method);
-}
-const s0Obj = synth.s0 as object | undefined;
-const sourceProto = s0Obj && typeof s0Obj === "object" ? (_ObjectGetPrototypeOf(s0Obj) as object | null) : null;
-for (const method of ["initCam", "initScreen", "initStream", "initVideo"]) {
-  if (sourceProto && sourceProto !== Object.prototype) lockDisabledMethod(sourceProto, method);
-  for (let i = 0; i < 4; i++) {
-    lockDisabledMethod(synth[`s${i}`] as object | undefined, method);
-  }
-}
-
-// Lock core Hydra cleanup and frame-loop methods so untrusted sketches cannot overwrite
-// `synth.hush`, `synth.solid`, `synth.render`, `s0..s3.{clear,tick,getTexture}`, or
-// `o0..o3.{tick,render,getCurrent,getTexture}` to persist malicious hooks across sketches.
-const lockExistingMethod = (target: object | null | undefined, method: string) => {
-  if (!target || typeof target !== "object") return;
-  const desc = _ObjectGetOwnPropertyDescriptor(target, method);
-  if (!desc || desc.configurable === false || !("value" in desc)) return;
-  _ObjectDefineProperty(target, method, {
-    value: desc.value,
-    writable: false,
-    configurable: false,
-    enumerable: desc.enumerable ?? false,
-  });
-};
-const origHush =
-  typeof hydraRec.hush === "function"
-    ? (_ReflectApply(_FunctionBind, hydraRec.hush, [hydra]) as () => void)
-    : (_ReflectApply(_FunctionBind, synth.hush, [synth]) as () => void);
-for (const method of ["hush", "solid", "render"]) {
-  lockExistingMethod(synth as unknown as object, method);
-}
-lockExistingMethod(hydraProto, "hush");
-lockExistingMethod(hydraRec, "hush");
-for (const method of ["clear", "tick", "getTexture"]) {
-  if (sourceProto && sourceProto !== Object.prototype) lockExistingMethod(sourceProto, method);
-  for (let i = 0; i < 4; i++) {
-    lockExistingMethod(synth[`s${i}`] as object | undefined, method);
-  }
-}
-const o0Obj = synth.o0 as object | undefined;
-const outputProto = o0Obj && typeof o0Obj === "object" ? (_ObjectGetPrototypeOf(o0Obj) as object | null) : null;
-for (const method of ["tick", "render", "getCurrent", "getTexture"]) {
-  if (outputProto && outputProto !== Object.prototype) lockExistingMethod(outputProto, method);
-  for (let i = 0; i < 4; i++) {
-    lockExistingMethod(synth[`o${i}`] as object | undefined, method);
-  }
-}
-
-// Wrap synth.setFunction so untrusted sketches cannot overwrite built-in/reserved/inherited
-// synth methods (e.g. `hush`, `solid`, `render`, `setResolution`), inject arbitrary GLSL via
-// input names/types, exploit getter TOCTOU, or flood custom GLSL functions.
-const origSetFunction = synth.setFunction;
-if (typeof origSetFunction === "function") {
-  const collectProtoChainKeys = (start: object | null | undefined, out: Set<string>) => {
-    let cur: object | null | undefined = start;
-    while (cur && cur !== Object.prototype) {
-      for (const k of _ObjectGetOwnPropertyNames(cur)) {
-        _ReflectApply(_SetAdd, out, [k]);
-      }
-      cur = _ObjectGetPrototypeOf(cur) as object | null;
-    }
-  };
-  const generatorRec = hydraRec.generator as { sourceClass?: { prototype?: object } } | undefined;
-  const sourceClassProto = generatorRec?.sourceClass?.prototype ?? null;
-  const reservedSynthKeys = new _Set<string>();
-  collectProtoChainKeys(synth as unknown as object, reservedSynthKeys);
-  collectProtoChainKeys(hydraRec, reservedSynthKeys);
-  const reservedSourceProtoKeys = new _Set<string>();
-  collectProtoChainKeys(sourceClassProto, reservedSourceProtoKeys);
-  const registeredCustomFns = new _Set<string>();
-  const guardedSetFunction = function setFunction(rawObj: unknown): unknown {
-    if (!rawObj || typeof rawObj !== "object" || _isArray(rawObj)) {
-      throw new _TypeError("Hydra setFunction() expects a plain configuration object.");
-    }
-    const rec = rawObj as Record<string, unknown>;
-    const name = rec.name;
-    const fnType = rec.type;
-    const glsl = rec.glsl;
-    const rawInputs = rec.inputs;
-    if (
-      typeof name !== "string" ||
-      !(_ReflectApply(_RegExpTest, SAFE_GLSL_IDENT_RE, [name]) as boolean) ||
-      (_ReflectApply(_SetHas, UNSAFE_HYDRA_KEYS, [name]) as boolean) ||
-      (_ReflectApply(_SetHas, BLOCKED_SYNTH_KEYS, [name]) as boolean) ||
-      (_ReflectApply(_SetHas, reservedSynthKeys, [name]) as boolean) ||
-      (_ReflectApply(_SetHas, reservedSourceProtoKeys, [name]) as boolean)
-    ) {
-      throw new _Error(`Hydra setFunction() name "${_String(name)}" is invalid or reserved.`);
-    }
-    if (typeof fnType !== "string" || !(_ReflectApply(_SetHas, ALLOWED_HYDRA_FN_TYPES, [fnType]) as boolean)) {
-      throw new _Error(`Hydra setFunction() type "${_String(fnType)}" is invalid.`);
-    }
-    if (
-      !(_ReflectApply(_SetHas, registeredCustomFns, [name]) as boolean) &&
-      registeredCustomFns.size >= MAX_HYDRA_CUSTOM_FUNCTIONS
-    ) {
-      throw new _RangeError(`Hydra setFunction() exceeds maximum ${MAX_HYDRA_CUSTOM_FUNCTIONS} custom functions.`);
-    }
-    if (typeof glsl !== "string" || glsl.length > MAX_HYDRA_GLSL_CHARS) {
-      throw new _RangeError(`Hydra setFunction() glsl must be a string up to ${MAX_HYDRA_GLSL_CHARS} characters.`);
-    }
-    const cleanInputs: Array<Record<string, unknown>> = [];
-    if (rawInputs !== undefined) {
-      if (!_isArray(rawInputs) || rawInputs.length > MAX_HYDRA_FUNCTION_INPUTS) {
-        throw new _RangeError(`Hydra setFunction() inputs exceeds maximum ${MAX_HYDRA_FUNCTION_INPUTS} entries.`);
-      }
-      for (let i = 0; i < rawInputs.length; i++) {
-        const input = rawInputs[i];
-        if (!input || typeof input !== "object" || _isArray(input)) {
-          throw new _TypeError("Hydra setFunction() inputs entries must be objects.");
-        }
-        const inputRec = input as Record<string, unknown>;
-        const inputName = inputRec.name;
-        if (
-          typeof inputName !== "string" ||
-          !(_ReflectApply(_RegExpTest, SAFE_GLSL_IDENT_RE, [inputName]) as boolean) ||
-          (_ReflectApply(_SetHas, UNSAFE_HYDRA_KEYS, [inputName]) as boolean)
-        ) {
-          throw new _Error("Hydra setFunction() input name is invalid.");
-        }
-        const inputType = inputRec.type;
-        if (typeof inputType !== "string" || !(_ReflectApply(_SetHas, ALLOWED_HYDRA_INPUT_TYPES, [inputType]) as boolean)) {
-          throw new _Error("Hydra setFunction() input type is invalid.");
-        }
-        const cleanInput: Record<string, unknown> = { name: inputName, type: inputType };
-        if (_ObjectHasOwn(inputRec, "default")) {
-          const inputDefault = inputRec.default;
-          if (
-            typeof inputDefault !== "number" &&
-            typeof inputDefault !== "boolean" &&
-            typeof inputDefault !== "string"
-          ) {
-            throw new _TypeError("Hydra setFunction() input default must be a primitive value.");
-          }
-          if (typeof inputDefault === "string" && inputDefault.length > MAX_HYDRA_INPUT_DEFAULT_STR) {
-            throw new _RangeError(`Hydra setFunction() input default exceeds ${MAX_HYDRA_INPUT_DEFAULT_STR} characters.`);
-          }
-          cleanInput.default = inputDefault;
-        }
-        cleanInputs[cleanInputs.length] = cleanInput;
-      }
-    }
-    const cleanConfig = { name, type: fnType, glsl, inputs: cleanInputs };
-    const res = _ReflectApply(origSetFunction as (o: unknown) => unknown, synth, [cleanConfig]);
-    _ReflectApply(_SetAdd, registeredCustomFns, [name]);
-    return res;
-  };
-  _ObjectDefineProperty(synth, "setFunction", {
-    value: guardedSetFunction,
-    writable: false,
-    configurable: false,
-    enumerable: true,
-  });
-}
+const { resetSketch } = hardenHydraRuntime(hydraRec, synth as unknown as Record<string, unknown>);
 // Seal core JS built-in constructors, prototypes (including Object.prototype, Array.prototype
 // after Hydra's ArrayUtils.init(), Set/Map/WeakMap/Promise/Function/Proxy/Reflect), and
 // collection iterators so untrusted Hydra sketches cannot tamper with origin checks or frame control.
@@ -383,11 +194,7 @@ const scope = new Proxy(_ObjectCreate(null) as Record<string, unknown>, {
 
 function evaluate(code: string): void {
   // Clear outputs first so a stale chain never keeps rendering under (or instead of) the new sketch.
-  try {
-    origHush();
-  } catch {
-    /* nothing rendering yet */
-  }
+  resetSketch();
   if (!(_ReflectApply(_StringTrim, code, []) as string)) return;
   new _Function("scope", `with (scope) {\n${code}\n}`)(scope);
 }

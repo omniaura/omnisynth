@@ -947,7 +947,9 @@ export function classifyDesktopHttpsRequest(ctx: DesktopHttpsRequestContext): "p
     if (ref && isTrustedAppUrl(ref, appOpts)) {
       return isInternalHost(host) ? "block" : "passthrough";
     }
-    if (TRUSTED_APP_HTTPS_HOSTS.has(host)) return "passthrough";
+    if (TRUSTED_APP_HTTPS_HOSTS.has(host) && (ctx.destination === "style" || ctx.destination === "font")) {
+      return "passthrough";
+    }
   }
 
   if (isInternalHost(host)) return "block";

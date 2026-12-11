@@ -7,6 +7,7 @@ import type { ClientRequest, IncomingMessage } from "node:http";
 import type { RequestOptions as HttpsRequestOptions } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import vm from "node:vm";
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import {
   buildBoundedChatBody,
@@ -75,7 +76,7 @@ import {
   WORKLET_LOCKDOWN_PRELUDE,
 } from "../../shared/frame-sandbox.ts";
 import { initScript } from "../browser.ts";
-import { extractWorkletModuleSpecifiers } from "../../shared/worklet-guard.ts";
+import { createWorkletModuleAnalyzer, extractWorkletModuleSpecifiers } from "../../shared/worklet-guard.ts";
 import { buildBudgetedResponse, parseResponseContentEncoding, readBoundedIncomingBody } from "../../shared/net.ts";
 import { cachedFetch, createAssetFetchBudget, MAX_CACHE_STATS_ENTRIES, type CacheStats } from "../samples.ts";
 import {
@@ -1075,8 +1076,10 @@ test("Pass 13: desktop connection-pinned HTTPS, devtools isolation, inline attac
 
   // 2. classifyDesktopHttpsRequest skips DNS pinning for trusted app frame requests (proxy/VPN friendly),
   // routes untrusted /strudel/ and unattributed external HTTPS through connection pinning, and blocks /hydra/ & internal hosts.
-  assert.equal(classifyDesktopHttpsRequest({ url: "https://fonts.googleapis.com/css2?family=Space+Grotesk", method: "GET", referrer: "", origin: null, appIndexUrl, bridgeOrigin }), "passthrough");
-  assert.equal(classifyDesktopHttpsRequest({ url: "https://fonts.gstatic.com/s/spacegrotesk/v1.woff2", method: "GET", referrer: "https://fonts.googleapis.com/", origin: null, appIndexUrl, bridgeOrigin }), "passthrough");
+  assert.equal(classifyDesktopHttpsRequest({ url: "https://fonts.googleapis.com/css2?family=Space+Grotesk", method: "GET", destination: "style", referrer: "", origin: null, appIndexUrl, bridgeOrigin }), "passthrough");
+  assert.equal(classifyDesktopHttpsRequest({ url: "https://fonts.gstatic.com/s/spacegrotesk/v1.woff2", method: "GET", destination: "font", referrer: "https://fonts.googleapis.com/", origin: null, appIndexUrl, bridgeOrigin }), "passthrough");
+  assert.equal(classifyDesktopHttpsRequest({ url: "https://fonts.googleapis.com/css2?family=Space+Grotesk", method: "GET", destination: "", referrer: "", origin: null, appIndexUrl, bridgeOrigin }), "pinned");
+  assert.equal(classifyDesktopHttpsRequest({ url: "https://fonts.gstatic.com/s/spacegrotesk/v1.woff2", method: "GET", destination: "", referrer: "", origin: null, appIndexUrl, bridgeOrigin }), "pinned");
   assert.equal(classifyDesktopHttpsRequest({ url: "https://api.example.com/data.json", method: "GET", referrer: "http://localhost:1420/", origin: "http://localhost:1420", appIndexUrl, devUrl, bridgeOrigin }), "passthrough");
   assert.equal(classifyDesktopHttpsRequest({ url: "https://raw.githubusercontent.com/a/b.json", method: "GET", referrer: strudelUrl, origin: bridgeOrigin, appIndexUrl, bridgeOrigin }), "pinned");
   assert.equal(classifyDesktopHttpsRequest({ url: "https://rebind.example/sample.wav", method: "GET", referrer: "", origin: null, appIndexUrl, bridgeOrigin }), "pinned");
@@ -4273,4 +4276,207 @@ printf 'ARG2=%s\\n' "\${OMNISYNTH_CLI_ARG_2:-}"
       rmSync(root, { recursive: true, force: true });
     }
   }
+});
+
+test("worklet analyzer handles Unicode Zs/NBSP/BOM/LS/PS whitespace without missing imports, import.meta, or ASI regexes", () => {
+  const analyze = createWorkletModuleAnalyzer();
+  const unicodeSpaces = [
+    "\u00a0", // NBSP
+    "\u1680", // OGHAM SPACE MARK
+    "\u2000", // EN QUAD
+    "\u200a", // HAIR SPACE
+    "\u202f", // NARROW NO-BREAK SPACE
+    "\u205f", // MEDIUM MATHEMATICAL SPACE
+    "\u3000", // IDEOGRAPHIC SPACE
+    "\ufeff", // BOM / ZWNBSP
+    "\u2028", // LINE SEPARATOR
+    "\u2029", // PARAGRAPH SEPARATOR
+  ];
+  for (const sp of unicodeSpaces) {
+    const imp = analyze(`import${sp}"https://cdn.example/a.js";`);
+    assert.deepEqual(imp.specifiers.map((s) => s.value), ["https://cdn.example/a.js"], `import + U+${sp.charCodeAt(0).toString(16)}`);
+
+    const exp = analyze(`export${sp}*${sp}from${sp}"https://cdn.example/b.js";`);
+    assert.deepEqual(exp.specifiers.map((s) => s.value), ["https://cdn.example/b.js"], `export * from + U+${sp.charCodeAt(0).toString(16)}`);
+
+    const meta = analyze(`const m = import${sp}.meta.url;`);
+    assert.equal(meta.importMetas.length, 1, `import.meta + U+${sp.charCodeAt(0).toString(16)}`);
+
+    assert.throws(
+      () => analyze(`import${sp}("https://cdn.example/dyn.js");`),
+      /dynamic import/i,
+      `dynamic import() + U+${sp.charCodeAt(0).toString(16)}`,
+    );
+  }
+  assert.throws(
+    () => analyze(`return\u3000/'/; import("data:text/javascript,evil"); //'`),
+    /dynamic import/i,
+    "return + U+3000 + regex must not desync into division",
+  );
+  const withAttr = analyze(`import\u3000"https://cdn.example/a.js"\u3000with\u3000{ type: "json" };`);
+  assert.equal(withAttr.specifiers.length, 1);
+  assert.equal(withAttr.specifiers[0].value, "https://cdn.example/a.js");
+  assert.equal(withAttr.specifiers[0].hasAttributes, true, "import attributes separated by U+3000 must be flagged");
+});
+
+test("CDATASection (nodeType=4) mutations via Node.prototype.{textContent,nodeValue} cannot bypass <style> CSS image guards", () => {
+  const hugePng = new Uint8Array(33);
+  hugePng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52], 0);
+  new DataView(hugePng.buffer).setUint32(16, 16384, false);
+  new DataView(hugePng.buffer).setUint32(20, 16384, false);
+  const evilCss = `body { background: url("data:image/png;base64,${Buffer.from(hugePng).toString("base64")}"); }`;
+  const safeCss = `body { color: red; }`;
+
+  // 1. Desktop / shared installGraphicsAllocationGuards()
+  const prevNode = (globalThis as Record<string, unknown>).Node;
+  const prevElement = (globalThis as Record<string, unknown>).Element;
+  const prevAttr = (globalThis as Record<string, unknown>).Attr;
+  const prevCanvas = (globalThis as Record<string, unknown>).HTMLCanvasElement;
+  try {
+    class FakeNode {
+      _nt: number;
+      _val = "";
+      _parent: FakeNode | null = null;
+      _children: FakeNode[] = [];
+      constructor(nt: number) { this._nt = nt; }
+      get nodeType() { return this._nt; }
+      get parentElement(): FakeNode | null { return this._parent && this._parent._nt === 1 ? this._parent : null; }
+      get parentNode(): FakeNode | null { return this._parent; }
+      get firstChild(): FakeNode | null { return this._children[0] ?? null; }
+      get nextSibling(): FakeNode | null {
+        if (!this._parent) return null;
+        const idx = this._parent._children.indexOf(this);
+        return idx >= 0 ? (this._parent._children[idx + 1] ?? null) : null;
+      }
+      get textContent() { return this._val; }
+      set textContent(v: string | null) { this._val = v == null ? "" : String(v); }
+      get nodeValue() { return this._val; }
+      set nodeValue(v: string | null) { this._val = v == null ? "" : String(v); }
+      appendChild(c: FakeNode) { c._parent = this; this._children.push(c); return c; }
+    }
+    class FakeElement extends FakeNode {
+      _localName: string;
+      constructor(tag: string) { super(1); this._localName = tag; }
+      get localName() { return this._localName; }
+    }
+    class FakeCanvas extends FakeElement {
+      _w = 1;
+      _h = 1;
+      constructor() { super("canvas"); }
+      get width() { return this._w; }
+      set width(v: number) { this._w = v; }
+      get height() { return this._h; }
+      set height(v: number) { this._h = v; }
+    }
+    class FakeAttr extends FakeNode {
+      constructor() { super(2); }
+      get value() { return this._val; }
+      set value(v: string) { this._val = v; }
+    }
+    Object.defineProperty(globalThis, "Node", { value: FakeNode, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "Element", { value: FakeElement, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "HTMLCanvasElement", { value: FakeCanvas, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "Attr", { value: FakeAttr, configurable: true, writable: true });
+
+    installGraphicsAllocationGuards();
+    const style = new FakeElement("style");
+    const cdata = new FakeNode(4); // CDATASection
+    style.appendChild(cdata);
+
+    assert.throws(() => { cdata.textContent = evilCss; }, /exceeds|maximum|rejected/i);
+    assert.throws(() => { cdata.nodeValue = evilCss; }, /exceeds|maximum|rejected/i);
+    assert.doesNotThrow(() => { cdata.textContent = safeCss; });
+    assert.equal(cdata.textContent, safeCss);
+  } finally {
+    if (prevNode === undefined) delete (globalThis as Record<string, unknown>).Node;
+    else Object.defineProperty(globalThis, "Node", { value: prevNode, configurable: true, writable: true });
+    if (prevElement === undefined) delete (globalThis as Record<string, unknown>).Element;
+    else Object.defineProperty(globalThis, "Element", { value: prevElement, configurable: true, writable: true });
+    if (prevCanvas === undefined) delete (globalThis as Record<string, unknown>).HTMLCanvasElement;
+    else Object.defineProperty(globalThis, "HTMLCanvasElement", { value: prevCanvas, configurable: true, writable: true });
+    if (prevAttr === undefined) delete (globalThis as Record<string, unknown>).Attr;
+    else Object.defineProperty(globalThis, "Attr", { value: prevAttr, configurable: true, writable: true });
+  }
+
+  // 2. CLI render-host initScript()
+  const cliVm = vm.createContext({
+    atob,
+    Uint8Array,
+    DataView,
+    ArrayBuffer,
+    TextEncoder,
+    URL,
+  });
+  vm.runInContext(
+    `
+    class FakeNode {
+      constructor(nt) { this._nt = nt; this._val = ""; this._parent = null; this._children = []; }
+      get nodeType() { return this._nt; }
+      get parentElement() { return this._parent && this._parent._nt === 1 ? this._parent : null; }
+      get parentNode() { return this._parent; }
+      get firstChild() { return this._children[0] ?? null; }
+      get nextSibling() {
+        if (!this._parent) return null;
+        const idx = this._parent._children.indexOf(this);
+        return idx >= 0 ? (this._parent._children[idx + 1] ?? null) : null;
+      }
+      get textContent() { return this._val; }
+      set textContent(v) { this._val = v == null ? "" : String(v); }
+      get nodeValue() { return this._val; }
+      set nodeValue(v) { this._val = v == null ? "" : String(v); }
+      appendChild(c) { c._parent = this; this._children.push(c); return c; }
+    }
+    class FakeElement extends FakeNode {
+      constructor(tag) { super(1); this._localName = tag; }
+      get localName() { return this._localName; }
+    }
+    class FakeAttr extends FakeNode {
+      constructor() { super(2); }
+      get value() { return this._val; }
+      set value(v) { this._val = v; }
+    }
+    globalThis.Node = FakeNode;
+    globalThis.Element = FakeElement;
+    globalThis.Attr = FakeAttr;
+    `,
+    cliVm,
+  );
+  vm.runInContext(initScript(7), cliVm);
+  const cliRes = vm.runInContext(
+    `
+    const style = new Element("style");
+    const cdata = new Node(4);
+    style.appendChild(cdata);
+    let tcBlocked = false;
+    let nvBlocked = false;
+    try { cdata.textContent = ${JSON.stringify(evilCss)}; } catch { tcBlocked = true; }
+    try { cdata.nodeValue = ${JSON.stringify(evilCss)}; } catch { nvBlocked = true; }
+    cdata.textContent = ${JSON.stringify(safeCss)};
+    ({ tcBlocked, nvBlocked, safeOk: cdata.textContent === ${JSON.stringify(safeCss)} });
+    `,
+    cliVm,
+  ) as { tcBlocked: boolean; nvBlocked: boolean; safeOk: boolean };
+  assert.equal(cliRes.tcBlocked, true, "CLI initScript must block CDATASection.textContent CSS image bomb");
+  assert.equal(cliRes.nvBlocked, true, "CLI initScript must block CDATASection.nodeValue CSS image bomb");
+  assert.equal(cliRes.safeOk, true, "CLI initScript must still allow safe CDATASection CSS");
+});
+
+test("formatGenerateConsent lists all attached disk paths without hiding files and strips Unicode BiDi and C1 controls", () => {
+  const paths = Array.from({ length: 16 }, (_, i) => `/Users/alice/Documents/file-${i}.txt`);
+  // Include a duplicate to confirm deduplication and ensure the 16th file is never hidden behind "... and N more".
+  const msg = formatGenerateConsent(
+    {
+      prompt: "Use these\u202ereversed\u2066prompt\u009b",
+      source: "App\u202eSpoof\u200f\u061c\u0085Name",
+      attachmentPaths: [paths[0], ...paths],
+      inlineAttachments: [{ name: "track\u202efdp.wav", kind: "audio" }],
+    },
+    "bridge",
+    false,
+  );
+  assert.equal(msg.includes("… and "), false, "consent dialog must never hide disk attachment paths behind ellipsis");
+  for (const p of paths) {
+    assert.ok(msg.includes(p), `consent dialog must explicitly display ${p}`);
+  }
+  assert.doesNotMatch(msg, /[\u0080-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/, "consent dialog must strip BiDi and C1 controls");
 });

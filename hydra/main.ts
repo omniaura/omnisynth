@@ -361,12 +361,18 @@ if (typeof origSetFunction === "function") {
     }
   };
   const generatorRec = hydraRec.generator as (Record<string, unknown> & { sourceClass?: { prototype?: object } }) | undefined;
+  const genProto =
+    generatorRec && typeof generatorRec === "object"
+      ? (_ObjectGetPrototypeOf(generatorRec) as Record<string, unknown> | null)
+      : null;
   // Capture the underlying GeneratorFactory.prototype.setFunction before locking generatorRec/genProto
   // so guardedSetFunction never recurses through a wrapped delegate.
   const origGenSetFunction =
     generatorRec && typeof generatorRec.setFunction === "function"
       ? (generatorRec.setFunction as (this: unknown, o: unknown) => unknown)
-      : null;
+      : genProto && typeof genProto.setFunction === "function"
+        ? (genProto.setFunction as (this: unknown, o: unknown) => unknown)
+        : null;
   const sourceClassProto = generatorRec?.sourceClass?.prototype ?? null;
   const glslSourceProto = sourceClassProto ? (_ObjectGetPrototypeOf(sourceClassProto) as object | null) : null;
   if (glslSourceProto && glslSourceProto !== Object.prototype) {
@@ -458,9 +464,15 @@ if (typeof origSetFunction === "function") {
     allowAddMethod = true;
     let res: unknown;
     try {
-      res = origGenSetFunction && generatorRec
-        ? _ReflectApply(origGenSetFunction, generatorRec, [cleanConfig])
-        : _ReflectApply(origSetFunction as (o: unknown) => unknown, synth, [cleanConfig]);
+      if (generatorRec && typeof generatorRec === "object") {
+        if (!origGenSetFunction) {
+          throw new _Error("Hydra setFunction() is unavailable in this sandboxed frame.");
+        }
+        res = _ReflectApply(origGenSetFunction, generatorRec, [cleanConfig]);
+      } else {
+        // Only reached when hydra.generator is absent and therefore never locked.
+        res = _ReflectApply(origSetFunction as (o: unknown) => unknown, synth, [cleanConfig]);
+      }
     } finally {
       allowAddMethod = prevAllow;
     }
@@ -474,7 +486,6 @@ if (typeof origSetFunction === "function") {
     enumerable: true,
   });
   if (generatorRec && typeof generatorRec === "object") {
-    const genProto = _ObjectGetPrototypeOf(generatorRec) as object | null;
     const lockGenSetFunction = (target: object | null | undefined) => {
       if (!target || typeof target !== "object") return;
       const desc = _ObjectGetOwnPropertyDescriptor(target, "setFunction");

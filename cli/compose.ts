@@ -17,6 +17,32 @@ import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { checkStrudel, renderInput, songLength, validateSong, type CheckReport } from "./render.ts";
 import { BANK_PRESETS, directiveBanks, resolveBanks, stripDirectiveBanks, urlPolicy } from "./samples.ts";
 
+export const MAX_COMPOSE_TITLE_CHARS = 80;
+export const MAX_COMPOSE_NOTES_CHARS = 600;
+
+/**
+ * Sanitize untrusted model/CLI metadata written into Strudel comment headers so it
+ * cannot inject `// @samples`, `// @mix`, `/* @mix ... *\/`, `// @meter`, or `// @intent` directives.
+ */
+export function sanitizeComposeHeaderField(value: unknown, maxChars: number, fallback = ""): string {
+  const cleaned = String(value ?? "")
+    .replace(/[\r\n\u2028\u2029\x00-\x1f\x7f]+/g, " ")
+    // Neutralize comment delimiters so inline `// @mix` or `/* @mix ... */` cannot appear inside a header line.
+    .replace(/\/\/|\/\*|\*\//g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxChars)
+    .trim();
+  return cleaned || fallback;
+}
+
+export function formatComposeStrudelHeader(opts: { title: unknown; model: string; brief: string }): string {
+  const safeTitle = sanitizeComposeHeaderField(opts.title, MAX_COMPOSE_TITLE_CHARS, "Untitled");
+  const safeModel = sanitizeComposeHeaderField(opts.model, 120, "unknown");
+  const safeBrief = sanitizeComposeHeaderField(opts.brief, 200);
+  return [`// title: ${safeTitle}`, `// omnisynth compose · Ditto Router (${safeModel})`, `// brief: ${safeBrief}`].join("\n");
+}
+
 export interface ComposeOptions {
   brief: string;
   engine: "strudel" | "tone";
@@ -238,7 +264,11 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
             }
             lastErrors = 0;
             if (name === "submit") {
-              final = { text: payload, title: String(args.title ?? "Untitled"), notes: String(args.notes ?? "") };
+              final = {
+                text: payload,
+                title: sanitizeComposeHeaderField(args.title, MAX_COMPOSE_TITLE_CHARS, "Untitled"),
+                notes: sanitizeComposeHeaderField(args.notes, MAX_COMPOSE_NOTES_CHARS, ""),
+              };
               report.check = checked;
               return JSON.stringify({ ok: true, accepted: true });
             }
@@ -291,8 +321,7 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
     report.notes = notes;
     let written: string;
     if (isStrudel) {
-      const safeModel = model.replace(/[\r\n\u2028\u2029]+/g, " ");
-      const header = [`// ${title.replace(/[\r\n\u2028\u2029]+/g, " ")}`, `// omnisynth compose · Ditto Router (${safeModel})`, `// brief: ${opts.brief.replace(/\s+/g, " ").slice(0, 200)}`].join("\n");
+      const header = formatComposeStrudelHeader({ title, model, brief: opts.brief });
       // Bank directives first, so later renders of the saved file resolve the same banks;
       // strip raw model-written `// @samples` directives so untrusted URLs never persist.
       const bankList = [...new Set(banksFor(text).map((b) => b.replace(/[\r\n\u2028\u2029\x00-\x1f]+/g, "").trim()).filter(Boolean))];

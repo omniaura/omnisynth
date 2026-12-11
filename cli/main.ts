@@ -6,7 +6,7 @@
  */
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, resolve, sep } from "node:path";
-import { analyzeFile, decodeAudioFile, formatAnalyze } from "./analyze.ts";
+import { analyzeFile, decodeAudioFile, decodedPcmBytes, formatAnalyze, maxDecodedBytes } from "./analyze.ts";
 import { applyFades, integratedLoudness, normalizeLoudness, round, samplePeak, toDb } from "./dsp.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { encodeWav } from "./wav.ts";
@@ -19,7 +19,7 @@ import { saveMemory } from "./ditto.ts";
 import { checkStrudel, loadInput, renderInput, songLength, validateSong, withSongMeter, withSongTempo } from "./render.ts";
 import { BANK_PRESETS, cacheDir, renderUrlPolicy, resolveBanks } from "./samples.ts";
 import type { BitDepth } from "./wav.ts";
-import { formatMixcheck, mixcheck, parseLabels, parseRoles, stemPaths, type Target } from "./mixcheck.ts";
+import { formatMixcheck, MAX_STEMS, mixcheck, parseLabels, parseRoles, stemPaths, type Target } from "./mixcheck.ts";
 import { formatPhone, PHONE_PROFILES, phoneCommand } from "./phone.ts";
 import { applyPlanToStems, master, type MasterTarget } from "./master.ts";
 import { parseMixConfig, type MixConfig } from "./mixchain.ts";
@@ -501,6 +501,7 @@ async function run(argv: string[]): Promise<number> {
       const m4 = meter ?? [4, 4];
       const bpm = num(flags, "cps") !== undefined ? num(flags, "cps")! * 60 * ((m4[0] * 4) / m4[1]) : num(flags, "bpm");
       const mixAudio = decodeAudioFile(file, { mode: "normalize" });
+      let remainingBytes = Math.max(0, maxDecodedBytes() - decodedPcmBytes(mixAudio.channels));
       let labels: Record<string, string>;
       let roles: ReturnType<typeof parseRoles>;
       try {
@@ -511,8 +512,10 @@ async function run(argv: string[]): Promise<number> {
       }
       const intent: string[] = [];
       const excludeArgs = [...list(flags, "exclude"), ...list(flags, "voice"), ...list(flags, "sfx")];
+      if (excludeArgs.length > MAX_STEMS) throw new ArgError(`too many --exclude/--voice/--sfx arguments (maximum ${MAX_STEMS})`);
       const allStems = stemPaths(list(flags, "stems"), file, labels, intent).map((s) => {
-        const a = decodeAudioFile(s.readPath, { mode: "normalize" });
+        const a = decodeAudioFile(s.readPath, { mode: "normalize", maxBytes: remainingBytes });
+        remainingBytes = Math.max(0, remainingBytes - decodedPcmBytes(a.channels));
         return { name: s.name, path: s.path, readPath: s.readPath, channels: a.channels, sampleRate: a.sampleRate };
       });
       const excludedByPath = new Map<string, (typeof allStems)[number]>();
@@ -531,8 +534,14 @@ async function run(argv: string[]): Promise<number> {
         } else {
           const p = needFile(x, "excluded stem");
           const rp = realpathSync(p);
-          const a = decodeAudioFile(rp, { mode: "normalize" });
-          ex = { name: basename(p), path: p, readPath: rp, channels: a.channels, sampleRate: a.sampleRate };
+          const already = excludedByPath.get(rp);
+          if (already) {
+            ex = already;
+          } else {
+            const a = decodeAudioFile(rp, { mode: "normalize", maxBytes: remainingBytes });
+            remainingBytes = Math.max(0, remainingBytes - decodedPcmBytes(a.channels));
+            ex = { name: basename(p), path: p, readPath: rp, channels: a.channels, sampleRate: a.sampleRate };
+          }
         }
         excludedByPath.set(ex.readPath, ex);
       }
@@ -606,7 +615,12 @@ async function run(argv: string[]): Promise<number> {
         const inDir = needDir(str(flags, "stems-in"), "--stems-in directory");
         const outDir = resolve(str(flags, "stems-out")!);
         mkdirSync(outDir, { recursive: true });
-        const stemList = stemPaths([inDir], file).map((p) => ({ ...p, audio: decodeAudioFile(p.readPath, { mode: "normalize" }) }));
+        let remainingBytes = Math.max(0, maxDecodedBytes() - decodedPcmBytes(audio.channels));
+        const stemList = stemPaths([inDir], file).map((p) => {
+          const a = decodeAudioFile(p.readPath, { mode: "normalize", maxBytes: remainingBytes });
+          remainingBytes = Math.max(0, remainingBytes - decodedPcmBytes(a.channels));
+          return { ...p, audio: a };
+        });
         for (const st of stemList) if (st.audio.sampleRate !== audio.sampleRate) throw new Fail(`stem ${st.name} is ${st.audio.sampleRate} Hz but the mix is ${audio.sampleRate} Hz`);
         const r = applyPlanToStems(stemList.map((st) => ({ name: st.name, channels: st.audio.channels })), audio.sampleRate, plan);
         // Mastered stems can exceed full scale on their own; float keeps them summing to the mix.

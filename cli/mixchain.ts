@@ -120,11 +120,38 @@ export function parseMixConfig(raw: unknown, source = "mix config"): MixConfig {
   return { ...(r.orbits !== undefined ? { orbits } : {}), ...(r.master !== undefined ? { master: validateFx(`${source}.master`, r.master) } : {}) };
 }
 
+/** Extract the JSON body of the first `/* @mix ... *\/` block comment in strictly linear O(N) time. */
+function findBlockMixDirective(code: string): string | undefined {
+  let pos = 0;
+  while (pos < code.length) {
+    const start = code.indexOf("/*", pos);
+    if (start < 0) return undefined;
+    let i = start + 2;
+    while (i < code.length && /\s/.test(code[i])) i++;
+    if (code.startsWith("@mix", i)) {
+      const afterTag = i + 4;
+      const sep = code[afterTag];
+      if (sep !== undefined && /\s/.test(sep)) {
+        let bodyStart = afterTag + 1;
+        while (bodyStart < code.length && /\s/.test(code[bodyStart])) {
+          bodyStart++;
+        }
+        const end = code.indexOf("*/", bodyStart);
+        // No closing delimiter exists anywhere in the remainder of the file, so no later `/*` can match either.
+        if (end < 0) return undefined;
+        return code.slice(bodyStart, end);
+      }
+    }
+    pos = start + 2;
+  }
+  return undefined;
+}
+
 /** `// @mix {json}` on one line, or a `/* @mix {json} *\/` block. */
 export function directiveMix(code: string): MixConfig | undefined {
-  const block = /\/\*\s*@mix\s+([\s\S]*?)\*\//.exec(code);
-  const line = /(?:^|\s)\/\/\s*@mix\s+(.+)$/m.exec(code);
-  const text = block?.[1] ?? line?.[1];
+  const blockText = findBlockMixDirective(code);
+  const line = blockText === undefined ? /(?:^|[ \t])\/\/[ \t]*@mix[ \t]+(.+)$/m.exec(code) : null;
+  const text = blockText ?? line?.[1];
   if (!text) return undefined;
   let raw: unknown;
   try {

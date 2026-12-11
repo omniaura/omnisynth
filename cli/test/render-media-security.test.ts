@@ -20,6 +20,8 @@ import { directiveMix, parseMixConfig } from "../mixchain.ts";
 import { phoneProfile } from "../phone.ts";
 import {
   checkStrudel,
+  directiveIntent,
+  directiveMeter,
   loadInput,
   renderInput,
   songLength,
@@ -29,6 +31,7 @@ import {
   validateStrudelResult,
   validateToneResult,
   withSongTempo,
+  withWatchdog,
 } from "../render.ts";
 import { resolveBanks } from "../samples.ts";
 import { butterworthQs, loudnessStats, windowGrid } from "../spectrum.ts";
@@ -1098,4 +1101,176 @@ test("strudel/main.ts and cli/render-page/main.ts lock down superdough/worklet/U
     "shared/strudel-sandbox.ts must make non-configurable stub installation retry-safe",
   );
   assert.equal(renderPageSrc.includes("globalThis.WeakRef = class"), false, "cli/render-page/main.ts must not reassign writable globalThis.WeakRef during renderVoices");
+});
+
+test("orbit FX streams sequentially without 65x stem retention, --stems enforces aggregate stereo budget, and stems share one watchdog deadline", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-orbit-budget-"));
+  const savedLimit = process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES;
+  try {
+    const sampleRate = 24000;
+    const frames = 1000; // 1000 frames * 2 channels * 4 bytes = 8,000 bytes per stereo buffer
+    const orbits = [0, 1, 2, 3, 4, 5];
+    const makeChunk = (_id: string, _ch: number, _start: number, len: number) => {
+      const f = new Float32Array(len).fill(0.05);
+      return Buffer.from(f.buffer, f.byteOffset, f.byteLength).toString("base64");
+    };
+    let stemDelayMs = 0;
+    const host = makeFakeHost({
+      renderStrudel: async (arg) => {
+        if (stemDelayMs > 0 && arg.orbit !== undefined) {
+          await new Promise((r) => setTimeout(r, stemDelayMs));
+        }
+        return {
+          ok: true,
+          frames,
+          sampleRate,
+          cps: 0.5,
+          seconds: frames / sampleRate,
+          cycles: 1,
+          events: 4,
+          orbits,
+          logs: [],
+        };
+      },
+      chunk: makeChunk,
+    });
+
+    // Budget fits 3 stereo buffers (24,000 bytes): streaming orbit FX across 6 orbits (without --stems)
+    // stays within 2x peak memory and succeeds, while --stems rejects upfront instead of retaining 7x buffers.
+    process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES = String(frames * 2 * 4 * 3);
+    const code = '// @mix {"orbits":{"0":{"gain":0}}}\ns("bd")';
+    const outNoStems = join(dir, "orbit-fx.wav");
+    const okReport = await renderInput(
+      { kind: "strudel", code, source: "test.strudel" },
+      { out: outNoStems, sampleRate, seconds: frames / sampleRate, host, timeoutMs: 5000 },
+    );
+    assert.equal(okReport.ok, true, "non-stem orbit FX render should stream orbits sequentially without exceeding budget");
+    const decoded = decodeWav(new Uint8Array(readFileSync(outNoStems)));
+    // 6 orbits * 0.05 = 0.30 amplitude per sample
+    assert.ok(Math.abs(decoded.channels[0][0] - 0.3) < 0.01, `expected summed 6-orbit amplitude ~0.3, got ${decoded.channels[0][0]}`);
+
+    const outWithStems = join(dir, "orbit-stems.wav");
+    await assert.rejects(
+      () =>
+        renderInput(
+          { kind: "strudel", code, source: "test.strudel" },
+          { out: outWithStems, sampleRate, seconds: frames / sampleRate, host, stems: true, timeoutMs: 5000 },
+        ),
+      /exceeds host stereo PCM memory limit/,
+    );
+
+    // Shared watchdog deadline: 6 stems * 300ms = 1800ms must trip a 1000ms total budget
+    // instead of granting each orbit a fresh 1000ms watchdog window.
+    process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES = String(frames * 2 * 4 * 16);
+    stemDelayMs = 300;
+    await assert.rejects(
+      () =>
+        renderInput(
+          { kind: "strudel", code, source: "test.strudel" },
+          { out: join(dir, "watchdog.wav"), sampleRate, seconds: frames / sampleRate, host, timeoutMs: 1000 },
+        ),
+      /watchdog/,
+    );
+    // Already-expired deadline reports clipped 0 s limit instead of the full timeout budget.
+    await assert.rejects(
+      () => withWatchdog(new Promise(() => {}), { out: join(dir, "expired.wav"), timeoutMs: 30_000 }, "stem 1", undefined, Date.now() - 10),
+      /within 0 s \(watchdog\)/,
+    );
+  } finally {
+    if (savedLimit === undefined) delete process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES;
+    else process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES = savedLimit;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("directiveMix, directiveMeter, and directiveIntent run in linear time on adversarial inputs", () => {
+  const unclosedMix = "/* @mix ".repeat(25_000);
+  const blankLines = `${"\n".repeat(40_000)}//`;
+
+  const t0 = performance.now();
+  assert.equal(directiveMix(unclosedMix), undefined);
+  assert.ok(performance.now() - t0 < 200, "directiveMix must not suffer quadratic backtracking on unclosed /* @mix");
+
+  const t1 = performance.now();
+  assert.equal(directiveMeter(blankLines), undefined);
+  assert.ok(performance.now() - t1 < 200, "directiveMeter must not suffer quadratic backtracking across blank lines");
+
+  const t2 = performance.now();
+  assert.deepEqual(directiveIntent(blankLines), []);
+  assert.ok(performance.now() - t2 < 200, "directiveIntent must not suffer quadratic backtracking across blank lines");
+
+  // Legitimate directives continue to parse (including Unicode whitespace after @mix).
+  assert.equal(directiveMix('/* @mix {"master":{"gain":-2}} */\ns("bd")')?.master?.gain, -2);
+  assert.equal(directiveMix('/* @mix\u00a0{"master":{"gain":-3}} */\ns("bd")')?.master?.gain, -3);
+  assert.equal(directiveMix('s("bd") // @mix {"master":{"monoBelow":140}}')?.master?.monoBelow, 140);
+  assert.deepEqual(directiveMeter('  // @meter 7/8\ns("bd")'), [7, 8]);
+  assert.deepEqual(directiveIntent('  // @intent ratchets, swing\ns("bd")'), ["ratchets", "swing"]);
+});
+
+test("mixcheck and master --stems-in reject duplicate canonical stems, cap --exclude count, and enforce aggregate decoded PCM budget", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-stems-agg-"));
+  const savedLimit = process.env.OMNISYNTH_MAX_DECODED_BYTES;
+  try {
+    const sampleRate = 24000;
+    const tone = Float32Array.from({ length: sampleRate }, (_, i) => 0.15 * Math.sin((2 * Math.PI * 220 * i) / sampleRate));
+    const mixWav = join(dir, "mix.wav");
+    writeFileSync(mixWav, encodeWav([tone, tone], sampleRate, 16));
+
+    // 1. Duplicate canonical stem entries in .stems.json and CLI --stems (direct or via symlink) are rejected.
+    const dupDir = join(dir, "dup-stems");
+    mkdirSync(dupDir);
+    const kick = join(dupDir, "kick.wav");
+    writeFileSync(kick, encodeWav([tone, tone], sampleRate, 16));
+    symlinkSync(kick, join(dupDir, "kick-alias.wav"));
+    writeFileSync(join(dupDir, "mix.stems.json"), JSON.stringify({ stems: [{ file: "kick.wav" }, { file: "kick-alias.wav" }] }));
+    assert.throws(() => stemPaths([dupDir], mixWav), /duplicate stem path/);
+    assert.throws(() => stemPaths([kick, join(dupDir, "kick-alias.wav")], mixWav), /--stems: duplicate stem path/);
+
+    // 1b. Non-direct-format decode with exhausted maxBytes: 0 reports explicit budget exhaustion (not 0.00 GiB).
+    const dummyOgg = join(dir, "dummy.ogg");
+    writeFileSync(dummyOgg, "OggS-not-a-wav");
+    assert.throws(() => decodeAudioFile(dummyOgg, { mode: "normalize", maxBytes: 0 }), /decoded-PCM budget exhausted \(0 bytes available\)/);
+
+    // 2. Aggregate decoded float32 PCM budget across mix + stems (1s stereo @ 24kHz = 192,000 bytes per file).
+    const stemsDir = join(dir, "stems");
+    mkdirSync(stemsDir);
+    writeFileSync(join(stemsDir, "s1.wav"), encodeWav([tone, tone], sampleRate, 16));
+    writeFileSync(join(stemsDir, "s2.wav"), encodeWav([tone, tone], sampleRate, 16));
+    writeFileSync(join(stemsDir, "mix.stems.json"), JSON.stringify({ stems: [{ file: "s1.wav" }, { file: "s2.wav" }] }));
+
+    // Allow 2.5 files (mix + 1 stem fits, mix + 2 stems exceeds aggregate budget).
+    process.env.OMNISYNTH_MAX_DECODED_BYTES = String(Math.floor(sampleRate * 2 * 4 * 2.5));
+    const mixcheckCode = await cliMain(["mixcheck", mixWav, "--stems", stemsDir, "--json", "--quiet"]);
+    assert.equal(mixcheckCode, 1, "mixcheck must fail when mix + stems exceed aggregate decoded PCM budget");
+
+    const masterCode = await cliMain([
+      "master",
+      mixWav,
+      "--out",
+      join(dir, "master.wav"),
+      "--stems-in",
+      stemsDir,
+      "--stems-out",
+      join(dir, "stems-out"),
+      "--no-check",
+      "--quiet",
+    ]);
+    assert.equal(masterCode, 1, "master --stems-in must fail when mix + stems exceed aggregate decoded PCM budget");
+
+    // 3. --exclude count cap (> MAX_STEMS rejected with exit code 2).
+    process.env.OMNISYNTH_MAX_DECODED_BYTES = String(sampleRate * 2 * 4 * 16);
+    const manyExcludes = Array.from({ length: 65 }, () => ["--exclude", join(stemsDir, "s1.wav")]).flat();
+    const tooManyExcludes = await cliMain(["mixcheck", mixWav, ...manyExcludes, "--json", "--quiet"]);
+    assert.equal(tooManyExcludes, 2, "mixcheck must reject more than MAX_STEMS --exclude arguments");
+
+    // 4. Verify cli/render-page/main.ts bounds check() recordedLayers loop with shared hap/query/time budgets.
+    const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+    assert.ok(renderPageSrc.includes("MAX_LAYER_CHECK_QUERIES"), "render-page must cap total recordedLayers queries");
+    assert.ok(renderPageSrc.includes("MAX_LAYER_CHECK_MS"), "render-page must cap recordedLayers wall-clock time");
+    assert.ok(renderPageSrc.includes("if (err instanceof EventCapError) break layerLoop"), "render-page must break out of recordedLayers on EventCapError");
+  } finally {
+    if (savedLimit === undefined) delete process.env.OMNISYNTH_MAX_DECODED_BYTES;
+    else process.env.OMNISYNTH_MAX_DECODED_BYTES = savedLimit;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

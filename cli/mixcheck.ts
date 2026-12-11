@@ -1315,8 +1315,13 @@ export function stemPaths(values: string[], mixPath: string, labels: Record<stri
     }
     return join(realpathSync(cur), ...trailing.reverse());
   };
-  const pushStem = (name: string, path: string, readPath: string) => {
+  const seenReadPaths = new Set<string>();
+  const pushStem = (name: string, path: string, readPath: string, sourceLabel?: string) => {
+    if (seenReadPaths.has(readPath)) {
+      throw new Error(`${sourceLabel ?? "--stems"}: duplicate stem path "${name}"`);
+    }
     if (out.length >= MAX_STEMS) throw new Error(`too many stems (maximum ${MAX_STEMS})`);
+    seenReadPaths.add(readPath);
     out.push({ name, path, readPath });
   };
   for (const v of values) {
@@ -1346,7 +1351,7 @@ export function stemPaths(values: string[], mixPath: string, labels: Record<stri
           const checkedPath = canonicalPathOrAncestor(candidate);
           if (!inside(checkedPath, realDir)) throw new Error(`${manifest}: stem path "${st.file}" escapes stems directory`);
           if (exists && !statSync(checkedPath).isFile()) throw new Error(`${manifest}: stem path "${st.file}" is not a regular file`);
-          pushStem(nameOf(st.file), declaredPath, checkedPath);
+          pushStem(nameOf(st.file), declaredPath, checkedPath, manifest);
         }
         if (Array.isArray(m.intent)) intent.push(...m.intent.filter((x): x is string => typeof x === "string").slice(0, 64));
         continue;

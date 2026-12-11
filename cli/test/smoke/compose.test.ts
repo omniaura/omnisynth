@@ -72,7 +72,7 @@ test("compose repairs errors from check before accepting a submission", async ()
   assert.equal(toolReplies.length, 2);
   for (const r of toolReplies) assert.match(r, /not_a_real_synth/);
   const file = readFileSync(out, "utf8");
-  assert.match(file, /^\/\/ Mock Groove/);
+  assert.match(file, /^\/\/ title: Mock Groove/);
   assert.ok(file.includes(FIXED));
   const rendered = report.render as { ok: boolean; output: { durationSec: number } };
   assert.equal(rendered.ok, true);

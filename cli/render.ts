@@ -426,11 +426,11 @@ export async function withWatchdog<T>(work: Promise<T>, opts: RenderOptions, wha
   if (limit <= 0) {
     work.catch(() => {});
     if (host) await host.recover().catch(() => {});
-    throw new Error(`${what} did not finish within ${Math.round(budget / 1000)} s (watchdog); the render page may have crashed`);
+    throw new Error(`${what} did not finish within ${Math.round(limit / 1000)} s (watchdog); the render page may have crashed`);
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${what} did not finish within ${Math.round(budget / 1000)} s (watchdog); the render page may have crashed`)), limit);
+    timer = setTimeout(() => reject(new Error(`${what} did not finish within ${Math.round(limit / 1000)} s (watchdog); the render page may have crashed`)), limit);
   });
   try {
     return await Promise.race([work, timeout]);

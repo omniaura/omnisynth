@@ -31,6 +31,7 @@ import {
   validateStrudelResult,
   validateToneResult,
   withSongTempo,
+  withWatchdog,
 } from "../render.ts";
 import { resolveBanks } from "../samples.ts";
 import { butterworthQs, loudnessStats, windowGrid } from "../spectrum.ts";
@@ -1170,6 +1171,11 @@ test("orbit FX streams sequentially without 65x stem retention, --stems enforces
         ),
       /watchdog/,
     );
+    // Already-expired deadline reports clipped 0 s limit instead of the full timeout budget.
+    await assert.rejects(
+      () => withWatchdog(new Promise(() => {}), { out: join(dir, "expired.wav"), timeoutMs: 30_000 }, "stem 1", undefined, Date.now() - 10),
+      /within 0 s \(watchdog\)/,
+    );
   } finally {
     if (savedLimit === undefined) delete process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES;
     else process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES = savedLimit;
@@ -1193,8 +1199,9 @@ test("directiveMix, directiveMeter, and directiveIntent run in linear time on ad
   assert.deepEqual(directiveIntent(blankLines), []);
   assert.ok(performance.now() - t2 < 200, "directiveIntent must not suffer quadratic backtracking across blank lines");
 
-  // Legitimate directives continue to parse.
+  // Legitimate directives continue to parse (including Unicode whitespace after @mix).
   assert.equal(directiveMix('/* @mix {"master":{"gain":-2}} */\ns("bd")')?.master?.gain, -2);
+  assert.equal(directiveMix('/* @mix\u00a0{"master":{"gain":-3}} */\ns("bd")')?.master?.gain, -3);
   assert.equal(directiveMix('s("bd") // @mix {"master":{"monoBelow":140}}')?.master?.monoBelow, 140);
   assert.deepEqual(directiveMeter('  // @meter 7/8\ns("bd")'), [7, 8]);
   assert.deepEqual(directiveIntent('  // @intent ratchets, swing\ns("bd")'), ["ratchets", "swing"]);
@@ -1209,7 +1216,7 @@ test("mixcheck and master --stems-in reject duplicate canonical stems, cap --exc
     const mixWav = join(dir, "mix.wav");
     writeFileSync(mixWav, encodeWav([tone, tone], sampleRate, 16));
 
-    // 1. Duplicate canonical stem entries in .stems.json (direct or via symlink) are rejected.
+    // 1. Duplicate canonical stem entries in .stems.json and CLI --stems (direct or via symlink) are rejected.
     const dupDir = join(dir, "dup-stems");
     mkdirSync(dupDir);
     const kick = join(dupDir, "kick.wav");
@@ -1217,6 +1224,12 @@ test("mixcheck and master --stems-in reject duplicate canonical stems, cap --exc
     symlinkSync(kick, join(dupDir, "kick-alias.wav"));
     writeFileSync(join(dupDir, "mix.stems.json"), JSON.stringify({ stems: [{ file: "kick.wav" }, { file: "kick-alias.wav" }] }));
     assert.throws(() => stemPaths([dupDir], mixWav), /duplicate stem path/);
+    assert.throws(() => stemPaths([kick, join(dupDir, "kick-alias.wav")], mixWav), /--stems: duplicate stem path/);
+
+    // 1b. Non-direct-format decode with exhausted maxBytes: 0 reports explicit budget exhaustion (not 0.00 GiB).
+    const dummyOgg = join(dir, "dummy.ogg");
+    writeFileSync(dummyOgg, "OggS-not-a-wav");
+    assert.throws(() => decodeAudioFile(dummyOgg, { mode: "normalize", maxBytes: 0 }), /decoded-PCM budget exhausted \(0 bytes available\)/);
 
     // 2. Aggregate decoded float32 PCM budget across mix + stems (1s stereo @ 24kHz = 192,000 bytes per file).
     const stemsDir = join(dir, "stems");

@@ -1318,8 +1318,7 @@ export function stemPaths(values: string[], mixPath: string, labels: Record<stri
   const seenReadPaths = new Set<string>();
   const pushStem = (name: string, path: string, readPath: string, sourceLabel?: string) => {
     if (seenReadPaths.has(readPath)) {
-      if (sourceLabel) throw new Error(`${sourceLabel}: duplicate stem path "${name}"`);
-      return;
+      throw new Error(`${sourceLabel ?? "--stems"}: duplicate stem path "${name}"`);
     }
     if (out.length >= MAX_STEMS) throw new Error(`too many stems (maximum ${MAX_STEMS})`);
     seenReadPaths.add(readPath);

@@ -359,7 +359,7 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
   const tmp = join(dir, "audio.wav");
   try {
     if (mode === "normalize") {
-      if (byteLimit <= 0) throw tooLarge(file, 1, byteLimit);
+      if (byteLimit <= 0) throw new Error(`${file}: decoded-PCM budget exhausted (0 bytes available); split the input or increase the available budget`);
       // -fs stops ffmpeg once the output passes the bound, so an oversized input never
       // fills the disk; reaching the limit means the audio is too large.
       const limitBytes = byteLimit + 4096;

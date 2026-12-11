@@ -127,13 +127,13 @@ function findBlockMixDirective(code: string): string | undefined {
     const start = code.indexOf("/*", pos);
     if (start < 0) return undefined;
     let i = start + 2;
-    while (i < code.length && (code[i] === " " || code[i] === "\t" || code[i] === "\r" || code[i] === "\n")) i++;
+    while (i < code.length && /\s/.test(code[i])) i++;
     if (code.startsWith("@mix", i)) {
       const afterTag = i + 4;
       const sep = code[afterTag];
-      if (sep === " " || sep === "\t" || sep === "\r" || sep === "\n") {
+      if (sep !== undefined && /\s/.test(sep)) {
         let bodyStart = afterTag + 1;
-        while (bodyStart < code.length && (code[bodyStart] === " " || code[bodyStart] === "\t" || code[bodyStart] === "\r" || code[bodyStart] === "\n")) {
+        while (bodyStart < code.length && /\s/.test(code[bodyStart])) {
           bodyStart++;
         }
         const end = code.indexOf("*/", bodyStart);

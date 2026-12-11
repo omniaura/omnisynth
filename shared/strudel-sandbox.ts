@@ -2004,6 +2004,17 @@ function resolveRemoteSampleMapUrl(raw: string): { fetchUrl: string; defaultBase
       if (lp[0]) language = lp[0];
       if (lp[1]) gender = lp[1];
     }
+    const hasUnsafeShabdaPart = (s: string) =>
+      !s ||
+      (_ReflectApply(_StringIndexOf, s, [".."]) as number) >= 0 ||
+      (_ReflectApply(_StringIndexOf, s, ["?"]) as number) >= 0 ||
+      (_ReflectApply(_StringIndexOf, s, ["#"]) as number) >= 0 ||
+      (_ReflectApply(_StringIndexOf, s, ["&"]) as number) >= 0 ||
+      (_ReflectApply(_StringIndexOf, s, ["\\"]) as number) >= 0 ||
+      (_ReflectApply(_StringIndexOf, s, ["/"]) as number) >= 0;
+    if (hasUnsafeShabdaPart(words) || hasUnsafeShabdaPart(language) || hasUnsafeShabdaPart(gender)) {
+      throw new _TypeError("samples() shabda/speech URL is invalid.");
+    }
     url = `https://shabda.ndre.gr/speech/${words}.json?gender=${gender}&language=${language}&strudel=1`;
   }
   if (!_URL) {
@@ -2372,7 +2383,25 @@ export function wrapStrudelAliasBank(
       if (!args[0] || (args[0] as string).length > MAX_SAMPLE_URL_LENGTH) {
         throw new _RangeError(`aliasBank() URL exceeds ${MAX_SAMPLE_URL_LENGTH} characters.`);
       }
-      remoteUrl = args[0] as string;
+      const rawUrl = args[0] as string;
+      if (_ReflectApply(_StringStartsWith, rawUrl, ["local:"])) {
+        throw new _TypeError("aliasBank() local: URLs are disabled in untrusted audio sandboxes.");
+      }
+      if (!_URL) {
+        throw new _Error("Remote aliasBank() loading is unavailable.");
+      }
+      let parsedAliasUrl: URL;
+      try {
+        const baseHref = typeof location !== "undefined" && typeof location.href === "string" ? location.href : undefined;
+        parsedAliasUrl = baseHref ? new _URL(rawUrl, baseHref) : new _URL(rawUrl);
+      } catch {
+        throw new _TypeError("aliasBank() URL is invalid.");
+      }
+      const aliasProto = _URLProtocolGet ? _String(_ReflectApply(_URLProtocolGet, parsedAliasUrl, [])) : parsedAliasUrl.protocol;
+      if (aliasProto !== "https:" && aliasProto !== "http:") {
+        throw new _TypeError(`aliasBank() URL scheme "${aliasProto}" is not allowed.`);
+      }
+      remoteUrl = _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, parsedAliasUrl, [])) : parsedAliasUrl.href;
     } else {
       let rawMap: Record<string, unknown>;
       if (args.length === 2) {

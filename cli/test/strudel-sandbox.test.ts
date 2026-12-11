@@ -1760,3 +1760,42 @@ test("lockSandboxBuiltins seals fetch, Response, Request, Headers, URL, Blob, Te
     assert.equal(v, true, `Web platform built-in check ${k} must pass`);
   }
 });
+
+test("wrapStrudelAliasBank enforces http(s) URL schemes and wrapStrudelSamples rejects shabda/speech traversal/query injection", () => {
+  let called = 0;
+  const wrappedAlias = wrapStrudelAliasBank(
+    () => {
+      called++;
+    },
+    { fetchRemoteAliasJson: true },
+  );
+  for (const badUrl of [
+    "local:drums",
+    "file:///etc/passwd",
+    "data:application/json,%7B%7D",
+    "blob:http://127.0.0.1:41234/abc",
+    "javascript:alert(1)",
+  ]) {
+    assert.throws(() => wrappedAlias(badUrl), /not allowed|disabled|invalid/i, `aliasBank must reject ${badUrl}`);
+  }
+  assert.equal(called, 0);
+
+  let sampleCalled = 0;
+  const wrappedSamples = wrapStrudelSamples(
+    () => {
+      sampleCalled++;
+    },
+    { fetchRemoteSampleMapJson: true },
+  );
+  for (const badShabda of [
+    "shabda/speech/en-GB/f:../../evil",
+    "shabda/speech/en-GB/f:hello?evil=1",
+    "shabda/speech/en-GB/f:hello#frag",
+    "shabda/speech/en-GB&evil=1/f:hello",
+    "shabda/speech/en-GB/f&evil=1:hello",
+    "shabda/speech/en-GB/f:hello\\world",
+  ]) {
+    assert.throws(() => wrappedSamples(badShabda), /invalid/i, `samples() must reject malformed ${badShabda}`);
+  }
+  assert.equal(sampleCalled, 0);
+});

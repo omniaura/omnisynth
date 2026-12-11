@@ -32,6 +32,9 @@ const _FunctionBind = Function.prototype.bind;
 const _Set = Set;
 const _SetHas = Set.prototype.has;
 const _SetAdd = Set.prototype.add;
+const _WeakMap = WeakMap;
+const _WeakMapGet = WeakMap.prototype.get;
+const _WeakMapSet = WeakMap.prototype.set;
 const _isSafeInteger = Number.isSafeInteger;
 const _isFinite = Number.isFinite;
 const _isArray = Array.isArray;
@@ -224,19 +227,116 @@ const origHush =
   typeof hydraRec.hush === "function"
     ? (_ReflectApply(_FunctionBind, hydraRec.hush, [hydra]) as () => void)
     : (_ReflectApply(_FunctionBind, synth.hush, [synth]) as () => void);
+const origSolid =
+  typeof synth.solid === "function"
+    ? (_ReflectApply(_FunctionBind, synth.solid, [synth]) as (r: number, g: number, b: number, a: number) => { out: (o: unknown) => void })
+    : null;
+const origRender =
+  typeof synth.render === "function"
+    ? (_ReflectApply(_FunctionBind, synth.render, [synth]) as (o?: unknown) => void)
+    : null;
 for (const method of ["hush", "solid", "render"]) {
   lockExistingMethod(synth as unknown as object, method);
 }
 lockExistingMethod(hydraProto, "hush");
 lockExistingMethod(hydraRec, "hush");
+
+// Wrap HydraSource.prototype.clear so a malicious `sN.src` (e.g. throwing `srcObject.getTracks`)
+// can never abort source clearing during sketch resets.
+const origSourceClear =
+  sourceProto && typeof (sourceProto as { clear?: unknown }).clear === "function"
+    ? ((sourceProto as { clear: () => void }).clear)
+    : null;
+if (sourceProto && sourceProto !== Object.prototype && origSourceClear) {
+  const clearDesc = _ObjectGetOwnPropertyDescriptor(sourceProto, "clear");
+  if (clearDesc && clearDesc.configurable !== false) {
+    _ObjectDefineProperty(sourceProto, "clear", {
+      configurable: false,
+      writable: false,
+      enumerable: clearDesc.enumerable ?? false,
+      value(this: { src?: unknown; tex?: unknown; regl?: { texture?: (o: unknown) => unknown } }) {
+        try {
+          _ReflectApply(origSourceClear, this, []);
+        } catch {
+          this.src = null;
+          if (this.regl && typeof this.regl.texture === "function") {
+            this.tex = this.regl.texture({ shape: [1, 1] });
+          }
+        }
+      },
+    });
+  }
+}
 for (const method of ["clear", "tick", "getTexture"]) {
   if (sourceProto && sourceProto !== Object.prototype) lockExistingMethod(sourceProto, method);
   for (let i = 0; i < 4; i++) {
     lockExistingMethod(synth[`s${i}`] as object | undefined, method);
   }
 }
+
+// Guard o0..o3.draw behind a private WeakMap slot controlled solely by Output.prototype.render
+// so untrusted sketches cannot freeze or hijack `o0.draw` to persist code across sketch resets.
 const o0Obj = synth.o0 as object | undefined;
 const outputProto = o0Obj && typeof o0Obj === "object" ? (_ObjectGetPrototypeOf(o0Obj) as object | null) : null;
+const outputDrawFns = new _WeakMap<object, (props?: unknown) => unknown>();
+let allowDrawWrite = false;
+for (let i = 0; i < 4; i++) {
+  const outObj = synth[`o${i}`] as { draw?: unknown } | undefined;
+  if (!outObj || typeof outObj !== "object") continue;
+  const initialDraw = typeof outObj.draw === "function" ? (outObj.draw as (props?: unknown) => unknown) : () => {};
+  _ReflectApply(_WeakMapSet, outputDrawFns, [outObj, initialDraw]);
+  const drawDesc = _ObjectGetOwnPropertyDescriptor(outObj, "draw");
+  if (!drawDesc || drawDesc.configurable !== false) {
+    _ObjectDefineProperty(outObj, "draw", {
+      configurable: false,
+      enumerable: true,
+      get(this: object) {
+        return _ReflectApply(_WeakMapGet, outputDrawFns, [this]);
+      },
+      set(this: object, fn: unknown) {
+        if (!allowDrawWrite) {
+          throw new _Error("Hydra output.draw cannot be modified directly in this sandboxed frame.");
+        }
+        if (typeof fn === "function") {
+          _ReflectApply(_WeakMapSet, outputDrawFns, [this, fn as (props?: unknown) => unknown]);
+        }
+      },
+    });
+  }
+}
+if (outputProto && outputProto !== Object.prototype) {
+  const renderDesc = _ObjectGetOwnPropertyDescriptor(outputProto, "render");
+  if (renderDesc && typeof renderDesc.value === "function" && renderDesc.configurable !== false) {
+    const origOutRender = renderDesc.value as (this: object, passes: unknown) => unknown;
+    _ObjectDefineProperty(outputProto, "render", {
+      configurable: false,
+      writable: false,
+      enumerable: renderDesc.enumerable ?? false,
+      value(this: object, passes: unknown) {
+        const prev = allowDrawWrite;
+        allowDrawWrite = true;
+        try {
+          return _ReflectApply(origOutRender, this, [passes]);
+        } finally {
+          allowDrawWrite = prev;
+        }
+      },
+    });
+  }
+  const tickDesc = _ObjectGetOwnPropertyDescriptor(outputProto, "tick");
+  if (tickDesc && typeof tickDesc.value === "function" && tickDesc.configurable !== false) {
+    _ObjectDefineProperty(outputProto, "tick", {
+      configurable: false,
+      writable: false,
+      enumerable: tickDesc.enumerable ?? false,
+      value(this: object, props: unknown) {
+        const fn = _ReflectApply(_WeakMapGet, outputDrawFns, [this]) as ((p: unknown) => unknown) | undefined;
+        if (typeof fn === "function") return _ReflectApply(fn, this, [props]);
+        return undefined;
+      },
+    });
+  }
+}
 for (const method of ["tick", "render", "getCurrent", "getTexture"]) {
   if (outputProto && outputProto !== Object.prototype) lockExistingMethod(outputProto, method);
   for (let i = 0; i < 4; i++) {
@@ -244,9 +344,9 @@ for (const method of ["tick", "render", "getCurrent", "getTexture"]) {
   }
 }
 
-// Wrap synth.setFunction so untrusted sketches cannot overwrite built-in/reserved/inherited
-// synth methods (e.g. `hush`, `solid`, `render`, `setResolution`), inject arbitrary GLSL via
-// input names/types, exploit getter TOCTOU, or flood custom GLSL functions.
+// Wrap synth.setFunction AND the underlying GeneratorFactory (`solid().synth`) so untrusted
+// sketches cannot bypass setFunction validation, overwrite built-in/reserved/inherited methods,
+// invoke `_addMethod`/`init` directly, inject arbitrary GLSL, or clobber `GlslSource.prototype.out`.
 const origSetFunction = synth.setFunction;
 if (typeof origSetFunction === "function") {
   const collectProtoChainKeys = (start: object | null | undefined, out: Set<string>) => {
@@ -258,14 +358,21 @@ if (typeof origSetFunction === "function") {
       cur = _ObjectGetPrototypeOf(cur) as object | null;
     }
   };
-  const generatorRec = hydraRec.generator as { sourceClass?: { prototype?: object } } | undefined;
+  const generatorRec = hydraRec.generator as (Record<string, unknown> & { sourceClass?: { prototype?: object } }) | undefined;
   const sourceClassProto = generatorRec?.sourceClass?.prototype ?? null;
+  const glslSourceProto = sourceClassProto ? (_ObjectGetPrototypeOf(sourceClassProto) as object | null) : null;
+  if (glslSourceProto && glslSourceProto !== Object.prototype) {
+    for (const method of ["out", "glsl", "compile", "addTransform"]) {
+      lockExistingMethod(glslSourceProto, method);
+    }
+  }
   const reservedSynthKeys = new _Set<string>();
   collectProtoChainKeys(synth as unknown as object, reservedSynthKeys);
   collectProtoChainKeys(hydraRec, reservedSynthKeys);
   const reservedSourceProtoKeys = new _Set<string>();
   collectProtoChainKeys(sourceClassProto, reservedSourceProtoKeys);
   const registeredCustomFns = new _Set<string>();
+  let allowAddMethod = false;
   const guardedSetFunction = function setFunction(rawObj: unknown): unknown {
     if (!rawObj || typeof rawObj !== "object" || _isArray(rawObj)) {
       throw new _TypeError("Hydra setFunction() expects a plain configuration object.");
@@ -339,7 +446,14 @@ if (typeof origSetFunction === "function") {
       }
     }
     const cleanConfig = { name, type: fnType, glsl, inputs: cleanInputs };
-    const res = _ReflectApply(origSetFunction as (o: unknown) => unknown, synth, [cleanConfig]);
+    const prevAllow = allowAddMethod;
+    allowAddMethod = true;
+    let res: unknown;
+    try {
+      res = _ReflectApply(origSetFunction as (o: unknown) => unknown, synth, [cleanConfig]);
+    } finally {
+      allowAddMethod = prevAllow;
+    }
     _ReflectApply(_SetAdd, registeredCustomFns, [name]);
     return res;
   };
@@ -349,6 +463,48 @@ if (typeof origSetFunction === "function") {
     configurable: false,
     enumerable: true,
   });
+  if (generatorRec && typeof generatorRec === "object") {
+    const genProto = _ObjectGetPrototypeOf(generatorRec) as object | null;
+    const lockGenSetFunction = (target: object | null | undefined) => {
+      if (!target || typeof target !== "object") return;
+      const desc = _ObjectGetOwnPropertyDescriptor(target, "setFunction");
+      if (desc && desc.configurable === false) return;
+      _ObjectDefineProperty(target, "setFunction", {
+        value: guardedSetFunction,
+        writable: false,
+        configurable: false,
+        enumerable: desc?.enumerable ?? false,
+      });
+    };
+    const lockGenAddMethod = (target: object | null | undefined) => {
+      if (!target || typeof target !== "object") return;
+      const desc = _ObjectGetOwnPropertyDescriptor(target, "_addMethod");
+      if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+      const origAdd = desc.value as (this: unknown, method: unknown, transform: unknown) => unknown;
+      _ObjectDefineProperty(target, "_addMethod", {
+        configurable: false,
+        writable: false,
+        enumerable: desc.enumerable ?? false,
+        value(this: unknown, method: unknown, transform: unknown) {
+          if (!allowAddMethod) {
+            throw new _Error("Hydra _addMethod() is disabled in this sandboxed frame.");
+          }
+          return _ReflectApply(origAdd, this, [method, transform]);
+        },
+      });
+    };
+    if (genProto && genProto !== Object.prototype) {
+      lockGenSetFunction(genProto);
+      lockGenAddMethod(genProto);
+      lockDisabledMethod(genProto, "init");
+    }
+    lockGenSetFunction(generatorRec);
+    lockGenAddMethod(generatorRec);
+    lockDisabledMethod(generatorRec, "init");
+    for (const prop of ["sourceClass", "changeListener", "defaultOutput", "defaultUniforms"]) {
+      lockExistingMethod(generatorRec, prop);
+    }
+  }
 }
 // Seal core JS built-in constructors, prototypes (including Object.prototype, Array.prototype
 // after Hydra's ArrayUtils.init(), Set/Map/WeakMap/Promise/Function/Proxy/Reflect), and
@@ -381,13 +537,55 @@ const scope = new Proxy(_ObjectCreate(null) as Record<string, unknown>, {
   },
 });
 
-function evaluate(code: string): void {
-  // Clear outputs first so a stale chain never keeps rendering under (or instead of) the new sketch.
+function resetSketch(): void {
+  // Independently reset every source, output, and update hook so a poisoned source/object
+  // cannot abort cleanup and leave malicious callbacks running across sketches.
+  for (let i = 0; i < 4; i++) {
+    const srcObj = synth[`s${i}`] as { src?: unknown; clear?: () => void } | undefined;
+    if (srcObj && typeof srcObj === "object") {
+      try {
+        srcObj.src = null;
+      } catch {
+        /* ignore poisoned src setter */
+      }
+      try {
+        if (typeof srcObj.clear === "function") srcObj.clear();
+      } catch {
+        /* ignore source clear failure */
+      }
+    }
+  }
+  for (let i = 0; i < 4; i++) {
+    const outObj = synth[`o${i}`];
+    if (outObj && origSolid) {
+      try {
+        origSolid(0, 0, 0, 0).out(outObj);
+      } catch {
+        /* ignore output reset failure */
+      }
+    }
+  }
+  try {
+    origRender?.(synth.o0);
+  } catch {
+    /* ignore render reset failure */
+  }
+  try {
+    synth.update = () => {};
+    synth.afterUpdate = () => {};
+  } catch {
+    /* ignore update reset failure */
+  }
   try {
     origHush();
   } catch {
     /* nothing rendering yet */
   }
+}
+
+function evaluate(code: string): void {
+  // Clear outputs first so a stale chain never keeps rendering under (or instead of) the new sketch.
+  resetSketch();
   if (!(_ReflectApply(_StringTrim, code, []) as string)) return;
   new _Function("scope", `with (scope) {\n${code}\n}`)(scope);
 }

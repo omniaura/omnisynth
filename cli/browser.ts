@@ -800,7 +800,7 @@ export function initScript(seed: number): string {
                 return;
               }
             }
-            if (prop === "textContent" && (nt === 1 || nt === 3)) {
+            if (prop === "textContent" && (nt === 1 || nt === 3 || nt === 4)) {
               const styles = collectCliContainingStyles(this, nt === 1);
               if (styles.length > 0) {
                 const valStr = v == null ? "" : _String(v);
@@ -810,7 +810,7 @@ export function initScript(seed: number): string {
                 _reflectApply(origSet, this, [valStr]);
                 return;
               }
-            } else if (prop === "nodeValue" && nt === 3) {
+            } else if (prop === "nodeValue" && (nt === 3 || nt === 4)) {
               const styles = collectCliContainingStyles(this, false);
               if (styles.length > 0) {
                 const valStr = v == null ? "" : _String(v);

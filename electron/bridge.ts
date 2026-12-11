@@ -443,12 +443,16 @@ export class Bridge {
       });
     }
     const paths: string[] = [];
+    const seenPaths = new Set<string>();
     const policyOpts = this.attachmentPolicyOpts();
     if (rawPaths.length > 64) throw new BridgeAttachmentBlockedError("too many file-path attachments (maximum 64)");
     for (const p of rawPaths) {
       const check = resolveAllowedBridgeAttachmentPath(p, policyOpts);
       if (!check.ok) throw new BridgeAttachmentBlockedError(check.reason);
-      paths.push(check.realPath);
+      if (!seenPaths.has(check.realPath)) {
+        seenPaths.add(check.realPath);
+        paths.push(check.realPath);
+      }
     }
     if (!paths.length) return { inline, paths: [] };
     const now = Date.now();

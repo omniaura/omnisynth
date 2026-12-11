@@ -3959,7 +3959,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                     return;
                   }
                 }
-              } else if (prop === "textContent" && (nodeType === 1 || nodeType === 3)) {
+              } else if (prop === "textContent" && (nodeType === 1 || nodeType === 3 || nodeType === 4)) {
                 const styles = collectContainingStyleNodes(this, nodeType === 1);
                 if (styles.length > 0) {
                   const valStr = value == null ? "" : _String(value);
@@ -3969,7 +3969,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                   _ReflectApply(origSet, this, [valStr]);
                   return;
                 }
-              } else if (prop === "nodeValue" && nodeType === 3) {
+              } else if (prop === "nodeValue" && (nodeType === 3 || nodeType === 4)) {
                 const styles = collectContainingStyleNodes(this, false);
                 if (styles.length > 0) {
                   const valStr = value == null ? "" : _String(value);

@@ -78,19 +78,6 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
   const _charCodeAt = String.prototype.charCodeAt;
   const _slice = String.prototype.slice;
 
-  const isIdentStart = (c: number): boolean =>
-    (c >= 65 && c <= 90) ||
-    (c >= 97 && c <= 122) ||
-    c === 95 ||
-    c === 36 ||
-    c >= 128;
-
-  const isIdentPart = (c: number): boolean =>
-    isIdentStart(c) || (c >= 48 && c <= 57);
-
-  const isHex = (c: number): boolean =>
-    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
-
   const isWs = (c: number): boolean =>
     c === 32 ||
     c === 9 ||
@@ -99,9 +86,27 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     c === 11 ||
     c === 12 ||
     c === 160 ||
-    c === 0xfeff ||
+    c === 0x1680 ||
+    (c >= 0x2000 && c <= 0x200a) ||
     c === 0x2028 ||
-    c === 0x2029;
+    c === 0x2029 ||
+    c === 0x202f ||
+    c === 0x205f ||
+    c === 0x3000 ||
+    c === 0xfeff;
+
+  const isIdentStart = (c: number): boolean =>
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    c === 95 ||
+    c === 36 ||
+    (c >= 128 && !isWs(c));
+
+  const isIdentPart = (c: number): boolean =>
+    isIdentStart(c) || (c >= 48 && c <= 57);
+
+  const isHex = (c: number): boolean =>
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
 
   const isLineTerm = (c: number): boolean =>
     c === 10 || c === 13 || c === 0x2028 || c === 0x2029;

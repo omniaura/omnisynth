@@ -275,11 +275,13 @@ for (const method of ["clear", "tick", "getTexture"]) {
 }
 
 // Guard o0..o3.draw behind a private WeakMap slot controlled solely by Output.prototype.render
-// so untrusted sketches cannot freeze or hijack `o0.draw` to persist code across sketch resets.
+// (the only hydra-synth path that assigns `self.draw = self.regl(...)`, invoked by
+// `GlslSource.prototype.out() -> output.render(glsl)`) so untrusted sketches cannot freeze or
+// hijack `o0.draw` to persist code across sketch resets.
 const o0Obj = synth.o0 as object | undefined;
 const outputProto = o0Obj && typeof o0Obj === "object" ? (_ObjectGetPrototypeOf(o0Obj) as object | null) : null;
 const outputDrawFns = new _WeakMap<object, (props?: unknown) => unknown>();
-let allowDrawWrite = false;
+let activeRenderTarget: object | null = null;
 for (let i = 0; i < 4; i++) {
   const outObj = synth[`o${i}`] as { draw?: unknown } | undefined;
   if (!outObj || typeof outObj !== "object") continue;
@@ -294,7 +296,7 @@ for (let i = 0; i < 4; i++) {
         return _ReflectApply(_WeakMapGet, outputDrawFns, [this]);
       },
       set(this: object, fn: unknown) {
-        if (!allowDrawWrite) {
+        if (activeRenderTarget !== this) {
           throw new _Error("Hydra output.draw cannot be modified directly in this sandboxed frame.");
         }
         if (typeof fn === "function") {
@@ -313,12 +315,12 @@ if (outputProto && outputProto !== Object.prototype) {
       writable: false,
       enumerable: renderDesc.enumerable ?? false,
       value(this: object, passes: unknown) {
-        const prev = allowDrawWrite;
-        allowDrawWrite = true;
+        const prev = activeRenderTarget;
+        activeRenderTarget = this;
         try {
           return _ReflectApply(origOutRender, this, [passes]);
         } finally {
-          allowDrawWrite = prev;
+          activeRenderTarget = prev;
         }
       },
     });
@@ -359,6 +361,12 @@ if (typeof origSetFunction === "function") {
     }
   };
   const generatorRec = hydraRec.generator as (Record<string, unknown> & { sourceClass?: { prototype?: object } }) | undefined;
+  // Capture the underlying GeneratorFactory.prototype.setFunction before locking generatorRec/genProto
+  // so guardedSetFunction never recurses through a wrapped delegate.
+  const origGenSetFunction =
+    generatorRec && typeof generatorRec.setFunction === "function"
+      ? (generatorRec.setFunction as (this: unknown, o: unknown) => unknown)
+      : null;
   const sourceClassProto = generatorRec?.sourceClass?.prototype ?? null;
   const glslSourceProto = sourceClassProto ? (_ObjectGetPrototypeOf(sourceClassProto) as object | null) : null;
   if (glslSourceProto && glslSourceProto !== Object.prototype) {
@@ -450,7 +458,9 @@ if (typeof origSetFunction === "function") {
     allowAddMethod = true;
     let res: unknown;
     try {
-      res = _ReflectApply(origSetFunction as (o: unknown) => unknown, synth, [cleanConfig]);
+      res = origGenSetFunction && generatorRec
+        ? _ReflectApply(origGenSetFunction, generatorRec, [cleanConfig])
+        : _ReflectApply(origSetFunction as (o: unknown) => unknown, synth, [cleanConfig]);
     } finally {
       allowAddMethod = prevAllow;
     }
@@ -557,11 +567,13 @@ function resetSketch(): void {
   }
   for (let i = 0; i < 4; i++) {
     const outObj = synth[`o${i}`];
-    if (outObj && origSolid) {
+    if (!outObj || typeof outObj !== "object") continue;
+    _ReflectApply(_WeakMapSet, outputDrawFns, [outObj, () => {}]);
+    if (origSolid) {
       try {
         origSolid(0, 0, 0, 0).out(outObj);
       } catch {
-        /* ignore output reset failure */
+        /* keep the no-op draw if output reset fails */
       }
     }
   }

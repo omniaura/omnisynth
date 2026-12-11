@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -113,8 +113,10 @@ test("hydra scope uses own-property checks, binds primordials, installs shared s
   assert.match(src, /origHush\(\)/);
   assert.match(src, /lockExistingMethod/);
   assert.match(src, /_addMethod/);
+  assert.match(src, /origGenSetFunction/);
   assert.match(src, /glslSourceProto/);
   assert.match(src, /outputDrawFns/);
+  assert.match(src, /activeRenderTarget/);
   assert.match(src, /resetSketch/);
   assert.match(sandbox, /RTCPeerConnection/);
   assert.match(sandbox, /"WebAssembly"/);
@@ -253,4 +255,102 @@ test("desktop Electron and CLI render hosts block drive-by Chromium downloads, n
   assert.match(audioSrc, /CappedAudioContext/);
   assert.match(read("hydra/main.ts"), /"Worklet"/);
   assert.match(read("src/lib/audio-analysis.ts"), /estimateEncodedAudioSamples\(/);
+});
+
+test("hydra-synth Output.render + GeneratorFactory runtime behavior matches hydra/main.ts draw/setFunction guards", async () => {
+  // Verify directly against the installed hydra-synth modules that:
+  // 1) GlslSource.prototype.out() updates output.draw solely through Output.prototype.render(),
+  // 2) direct output.draw writes are rejected while normal .out(o0) succeeds, and
+  // 3) capturing GeneratorFactory's original setFunction before locking prevents recursion.
+  const [{ default: Output }, { default: Generator }] = await Promise.all([
+    import(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href) as Promise<{ default: new (opts: Record<string, unknown>) => Record<string, unknown> }>,
+    import(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href) as Promise<{ default: new (opts: Record<string, unknown>) => Record<string, unknown> }>,
+  ]);
+  let drawCalls = 0;
+  const mockRegl = Object.assign(
+    (_spec: unknown) => {
+      return () => {
+        drawCalls++;
+      };
+    },
+    {
+      buffer: () => ({}),
+      prop: (name: string) => name,
+      texture: () => ({}),
+      framebuffer: () => ({ resize() {} }),
+    },
+  );
+  const o0 = new Output({ regl: mockRegl, precision: "mediump", label: "o0", width: 64, height: 64 });
+  const outputProto = Object.getPrototypeOf(o0) as Record<string, unknown>;
+  const outputDrawFns = new WeakMap<object, (props?: unknown) => unknown>();
+  let activeRenderTarget: object | null = null;
+  outputDrawFns.set(o0, o0.draw as (props?: unknown) => unknown);
+  Object.defineProperty(o0, "draw", {
+    configurable: false,
+    enumerable: true,
+    get() {
+      return outputDrawFns.get(this);
+    },
+    set(fn: unknown) {
+      if (activeRenderTarget !== this) throw new Error("blocked direct draw write");
+      if (typeof fn === "function") outputDrawFns.set(this, fn as (props?: unknown) => unknown);
+    },
+  });
+  const origRender = outputProto.render as (this: object, passes: unknown) => unknown;
+  outputProto.render = function (this: object, passes: unknown) {
+    const prev = activeRenderTarget;
+    activeRenderTarget = this;
+    try {
+      return origRender.call(this, passes);
+    } finally {
+      activeRenderTarget = prev;
+    }
+  };
+  try {
+    const synth: Record<string, unknown> = {};
+    const gen = new Generator({
+      defaultOutput: o0,
+      defaultUniforms: o0.uniforms,
+      changeListener: ({ type, method, synth: s }: { type: string; method: string; synth: { generators: Record<string, unknown> } }) => {
+        if (type === "add") synth[method] = s.generators[method];
+      },
+    });
+    const origGenSetFunction = gen.setFunction as (this: unknown, o: unknown) => unknown;
+    const origGenAddMethod = gen._addMethod as (this: unknown, m: unknown, t: unknown) => unknown;
+    let allowAddMethod = false;
+    const guardedSetFunction = (cfg: { name: string; type: string; glsl: string; inputs: unknown[] }) => {
+      if (cfg.name === "hush") throw new Error("reserved");
+      allowAddMethod = true;
+      try {
+        return origGenSetFunction.call(gen, cfg);
+      } finally {
+        allowAddMethod = false;
+      }
+    };
+    Object.defineProperty(gen, "setFunction", { value: guardedSetFunction, writable: false, configurable: false });
+    Object.defineProperty(gen, "_addMethod", {
+      value(this: unknown, m: unknown, t: unknown) {
+        if (!allowAddMethod) throw new Error("blocked _addMethod");
+        return origGenAddMethod.call(this, m, t);
+      },
+      writable: false,
+      configurable: false,
+    });
+
+    // Valid custom setFunction completes without recursing into guardedSetFunction.
+    guardedSetFunction({ name: "myCustomGain", type: "color", glsl: "return _c0;", inputs: [] });
+    assert.equal(typeof (gen.sourceClass as { prototype: Record<string, unknown> }).prototype.myCustomGain, "function");
+    assert.throws(() => (gen.setFunction as (c: unknown) => void)({ name: "hush", type: "color", glsl: "", inputs: [] }), /reserved/);
+    assert.throws(() => (gen._addMethod as (m: string, t: unknown) => void)("evil", { type: "src" }), /blocked _addMethod/);
+
+    // Direct o0.draw assignment throws, while normal solid().out(o0) succeeds and updates draw through Output.prototype.render.
+    assert.throws(() => {
+      o0.draw = () => {};
+    }, /blocked direct draw write/);
+    (synth.solid as (r: number, g: number, b: number, a: number) => { out: (o: unknown) => void })(0, 0, 0, 0).out(o0);
+    (o0.tick as (props: unknown) => void)({ time: 0, resolution: [64, 64] });
+    assert.equal(drawCalls, 1, "GlslSource.prototype.out() must update output.draw via Output.prototype.render()");
+  } finally {
+    outputProto.render = origRender;
+  }
 });

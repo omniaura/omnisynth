@@ -824,3 +824,92 @@ test("stripDirectiveBanks removes model-injected // @samples directives and comp
   assert.equal(composeSrc.includes("stripDirectiveBanks("), true);
   assert.equal(composeSrc.includes("readFileSync(opts.out"), false, "compose must reuse in-memory written content instead of TOCTOU readFileSync(opts.out)");
 });
+
+test("compose header sanitization prevents title/model/brief from injecting @samples, @mix, @meter, or @intent directives and enforces length caps", async () => {
+  const { formatComposeStrudelHeader, MAX_COMPOSE_NOTES_CHARS, MAX_COMPOSE_TITLE_CHARS, sanitizeComposeHeaderField } = await import("../compose.ts");
+  const { directiveBanks } = await import("../samples.ts");
+  const { directiveMix } = await import("../mixchain.ts");
+  const { directiveIntent, directiveMeter } = await import("../render.ts");
+
+  const hostileTitles = [
+    "@samples https://attacker.example/bank.json",
+    "  @samples https://attacker.example/bank.json\u2028// @meter 11/8",
+    'Track // @mix {"orbits":{"0":{"gain":0}}}',
+    'Track /* @mix {"master":{"gain":-3}} */',
+    "@intent ratchets",
+    "@meter 13/8",
+  ];
+  for (const title of hostileTitles) {
+    const header = formatComposeStrudelHeader({
+      title,
+      model: 'evil-model // @mix {"master":{"gain":0}}',
+      brief: 'brief /* @mix {"master":{"gain":0}} */ // @samples https://attacker.example/b.json',
+    });
+    assert.deepEqual(directiveBanks(header), [], `header must not inject @samples for title=${title}`);
+    assert.equal(directiveMix(header), undefined, `header must not inject @mix for title=${title}`);
+    assert.equal(directiveMeter(header), undefined, `header must not inject @meter for title=${title}`);
+    assert.deepEqual(directiveIntent(header), [], `header must not inject @intent for title=${title}`);
+    assert.ok(header.startsWith("// title: "), "title header must carry an explicit // title: prefix");
+  }
+
+  assert.equal(sanitizeComposeHeaderField("a".repeat(500), MAX_COMPOSE_TITLE_CHARS, "Untitled").length, MAX_COMPOSE_TITLE_CHARS);
+  assert.equal(sanitizeComposeHeaderField("b".repeat(5000), MAX_COMPOSE_NOTES_CHARS, "").length, MAX_COMPOSE_NOTES_CHARS);
+  assert.equal(sanitizeComposeHeaderField("   \r\n\t  ", MAX_COMPOSE_TITLE_CHARS, "Untitled"), "Untitled");
+});
+
+test("sanitizedChildEnv strips dynamic linker, Node TLS/loader, shell hook, and ambient auth socket variables", () => {
+  const clean = sanitizedChildEnv({
+    PATH: "/usr/bin",
+    HOME: "/Users/tester",
+    TMPDIR: "/tmp",
+    DYLD_LIBRARY_PATH: "/tmp/evil",
+    DYLD_FRAMEWORK_PATH: "/tmp/evil",
+    LD_LIBRARY_PATH: "/tmp/evil",
+    LD_AUDIT: "/tmp/evil.so",
+    NODE_PATH: "/tmp/evil",
+    NODE_EXTRA_CA_CERTS: "/tmp/mitm.pem",
+    NODE_TLS_REJECT_UNAUTHORIZED: "0",
+    NODE_REDIRECT_WARNINGS: "/tmp/warn.log",
+    ELECTRON_NO_ASAR: "1",
+    SSLKEYLOGFILE: "/tmp/sslkeys.log",
+    CHROME_LOG_FILE: "/tmp/chrome.log",
+    BASH_ENV: "/tmp/pwn.sh",
+    ENV: "/tmp/pwn.sh",
+    ZDOTDIR: "/tmp/zsh",
+    CDPATH: "/tmp",
+    SSH_AUTH_SOCK: "/tmp/ssh.sock",
+    SSH_AGENT_PID: "1234",
+    GPG_AGENT_INFO: "/tmp/gpg",
+    DOCKER_HOST: "tcp://127.0.0.1:2375",
+    DOCKER_CERT_PATH: "/tmp/certs",
+    KUBECONFIG: "/tmp/kubeconfig",
+  });
+  assert.equal(clean.PATH, "/usr/bin");
+  assert.equal(clean.HOME, "/Users/tester");
+  assert.equal(clean.TMPDIR, "/tmp");
+  for (const k of [
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "NODE_REDIRECT_WARNINGS",
+    "ELECTRON_NO_ASAR",
+    "SSLKEYLOGFILE",
+    "CHROME_LOG_FILE",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "CDPATH",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GPG_AGENT_INFO",
+    "DOCKER_HOST",
+    "DOCKER_CERT_PATH",
+    "KUBECONFIG",
+  ]) {
+    assert.equal(k in clean, false, `sanitizedChildEnv must strip ${k}`);
+  }
+});

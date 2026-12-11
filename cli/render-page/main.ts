@@ -63,6 +63,7 @@ interface Rendered {
 
 const _Number = Number;
 const _String = String;
+const _DateNow = Date.now;
 const _Error = Error;
 const _isInteger = Number.isInteger;
 const _isFinite = Number.isFinite;
@@ -713,15 +714,34 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
   const errors = [...(queryError ? [queryError] : []), ...[...unknown].map((n) => `sound "${n}" is not loaded (check spelling, bank, or add samples(...) / --samples)`), ...valueErrors];
   const silentCycles = eventsPerCycle.filter((n) => n === 0).length;
   const warnings: string[] = [];
-  // Layers that never sound: each stack()/arrange() argument queried on its own timeline.
+  // Layers that never sound: each stack()/arrange() argument queried on its own timeline,
+  // bounded by a shared remaining hap, query-count, and wall-clock budget so pathological
+  // layer trees cannot multiply check() CPU work across 256 recorded layers.
   if (!truncatedByEventCap) {
+    const MAX_LAYER_CHECK_QUERIES = 1024;
+    const MAX_LAYER_CHECK_MS = 2000;
+    let layerHapsRemaining = _MathMax(0, MAX_PAGE_CHECK_HAPS - totalHaps);
+    let layerQueries = 0;
+    const layerStartMs = _DateNow();
     const groups = new Set(recordedLayers.map((l) => l.group));
-    for (const layer of recordedLayers) {
+    layerLoop: for (const layer of recordedLayers) {
+      if (layerHapsRemaining <= 0 || layerQueries >= MAX_LAYER_CHECK_QUERIES || _DateNow() - layerStartMs >= MAX_LAYER_CHECK_MS) {
+        break;
+      }
       try {
         let count = 0;
-        for (let c = 0; c < cycles && count === 0; c++) count += onsetHaps(layer.pattern, c, c + 1, tempo).length;
+        for (let c = 0; c < cycles && count === 0; c++) {
+          if (layerHapsRemaining <= 0 || layerQueries >= MAX_LAYER_CHECK_QUERIES || _DateNow() - layerStartMs >= MAX_LAYER_CHECK_MS) {
+            break layerLoop;
+          }
+          layerQueries++;
+          const layerHaps = onsetHaps(layer.pattern, c, c + 1, tempo, layerHapsRemaining);
+          count += layerHaps.length;
+          layerHapsRemaining = _MathMax(0, layerHapsRemaining - _MathMax(1, layerHaps.length));
+        }
         if (count === 0) warnings.push(`${layer.kind} ${layer.index} of ${layer.of}${groups.size > 1 ? ` (call ${layer.group} of ${groups.size})` : ""} produced no events in ${cycles} cycles`);
-      } catch {
+      } catch (err) {
+        if (err instanceof EventCapError) break layerLoop;
         /* the layer's own error surfaces in the full query */
       }
     }

@@ -22,6 +22,11 @@ export const MAX_RENDER_TAIL_SECONDS = 120;
 export const MAX_ORBIT_INDEX = 255;
 export const MAX_RENDER_ORBITS = 64;
 const MAX_RENDER_STEREO_BYTES = 1.5 * 1024 ** 3;
+/** Maximum stereo float32 PCM held in host memory across mix + retained stems (OMNISYNTH_MAX_RENDER_STEREO_BYTES overrides, for tests). */
+export function maxRenderStereoBytes(): number {
+  const v = Number(process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES);
+  return Number.isFinite(v) && v > 0 ? v : MAX_RENDER_STEREO_BYTES;
+}
 const MAX_ARRANGEMENT_SECTIONS = 256;
 const MAX_SECTION_BARS = 256;
 const MAX_SECTIONS = 64;
@@ -273,7 +278,7 @@ export function chordSymbols(code: string): string[] {
 
 /** Meter from a `// @meter 11/8` directive comment. */
 export function directiveMeter(code: string): [number, number] | undefined {
-  const m = /^\s*\/\/\s*@meter\s+(\d+)\s*\/\s*(\d+)/m.exec(code);
+  const m = /^[ \t]*\/\/[ \t]*@meter[ \t]+(\d+)[ \t]*\/[ \t]*(\d+)/m.exec(code);
   return m ? [Number(m[1]), Number(m[2])] : undefined;
 }
 
@@ -407,15 +412,25 @@ function startSeconds(opts: RenderOptions, cps?: number): number | undefined {
   return opts.fromCycle / cps;
 }
 
-/** Reject if a render takes longer than the watchdog allows (never hang). */
-export async function withWatchdog<T>(work: Promise<T>, opts: RenderOptions, what: string, host?: RenderHost): Promise<T> {
+function watchdogBudgetMs(opts: RenderOptions): number {
   const rawSeconds = (opts.seconds ?? 60) + (opts.tail ?? 0);
   const audioSeconds = Number.isFinite(rawSeconds) ? Math.max(0, Math.min(rawSeconds, MAX_RENDER_SECONDS)) : 60;
   const requested = opts.timeoutMs ?? 300_000 + audioSeconds * 6000;
-  const limit = Number.isFinite(requested) ? Math.max(1000, Math.min(requested, 300_000 + MAX_RENDER_SECONDS * 6000)) : 300_000;
+  return Number.isFinite(requested) ? Math.max(1000, Math.min(requested, 300_000 + MAX_RENDER_SECONDS * 6000)) : 300_000;
+}
+
+/** Reject if a render takes longer than the watchdog allows (never hang). */
+export async function withWatchdog<T>(work: Promise<T>, opts: RenderOptions, what: string, host?: RenderHost, deadlineMs?: number): Promise<T> {
+  const budget = watchdogBudgetMs(opts);
+  const limit = deadlineMs !== undefined ? Math.max(0, Math.min(budget, deadlineMs - Date.now())) : budget;
+  if (limit <= 0) {
+    work.catch(() => {});
+    if (host) await host.recover().catch(() => {});
+    throw new Error(`${what} did not finish within ${Math.round(budget / 1000)} s (watchdog); the render page may have crashed`);
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${what} did not finish within ${Math.round(limit / 1000)} s (watchdog); the render page may have crashed`)), limit);
+    timer = setTimeout(() => reject(new Error(`${what} did not finish within ${Math.round(budget / 1000)} s (watchdog); the render page may have crashed`)), limit);
   });
   try {
     return await Promise.race([work, timeout]);
@@ -522,7 +537,7 @@ export function droppedSummary(logs: string[]): Array<{ sound: string; count: nu
 function maxRenderFrames(sampleRate: number): number {
   return Math.min(
     Math.ceil((MAX_RENDER_SECONDS + MAX_RENDER_TAIL_SECONDS) * sampleRate),
-    Math.floor(MAX_RENDER_STEREO_BYTES / (2 * 4)),
+    Math.floor(maxRenderStereoBytes() / (2 * 4)),
   );
 }
 
@@ -689,7 +704,7 @@ export function stemManifestPath(out: string): string {
 
 /** `// @intent ratchets, swing` directives: deliberate choices mixcheck should not flag. */
 export function directiveIntent(code: string): string[] {
-  return [...code.matchAll(/^\s*\/\/\s*@intent\s+(.+)$/gm)].flatMap((m) => m[1].split(/[\s,]+/)).map((x) => x.trim().toLowerCase()).filter(Boolean);
+  return [...code.matchAll(/^[ \t]*\/\/[ \t]*@intent[ \t]+(.+)$/gm)].flatMap((m) => m[1].split(/[\s,]+/)).map((x) => x.trim().toLowerCase()).filter(Boolean);
 }
 
 /**
@@ -774,16 +789,17 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       if (opts.seconds !== undefined) {
         const outputFrames = Math.ceil((opts.seconds + (opts.tail ?? 0)) * sampleRate);
         const pageFrames = Math.ceil((Math.min(start ?? 0, 4) + opts.seconds + (opts.tail ?? 0)) * sampleRate);
-        const maxPageFrames = Math.floor(MAX_RENDER_STEREO_BYTES / (2 * 4));
+        const maxPageFrames = Math.floor(maxRenderStereoBytes() / (2 * 4));
         if (outputFrames > maxRenderFrames(sampleRate) || pageFrames > maxPageFrames) {
           throw new Error(`render exceeds maximum of ${Math.min(maxRenderFrames(sampleRate), maxPageFrames)} stereo frames`);
         }
       }
+      const renderDeadlineMs = Date.now() + watchdogBudgetMs(opts);
       const request = { code: input.code, cps, seconds: opts.seconds, cycles: opts.cycles, start, tail: opts.tail ?? 0, sampleRate, seed, banks, maxPolyphony: opts.maxPolyphony };
-      const rawMain = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "main", ...request }), opts, "render", host);
+      const rawMain = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "main", ...request }), opts, "render", host, renderDeadlineMs);
       const r = validateStrudelResult(rawMain, sampleRate);
       if (!r.ok) return { ok: false, error: r.error ? explainError(r.error, input.code) : r.error, engine: "strudel", input: input.source, seed, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
-      let mix = await fetchChannels(host.page, "main", r.frames);
+      const mix = await fetchChannels(host.page, "main", r.frames);
       // Free the page-side PCM now: a shared host keeps the page for later checks.
       await host.page.evaluate((i) => window.omnisynthRender.release(i), "main");
       const logs = [...r.logs];
@@ -795,35 +811,51 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       // fresh page (no audio nodes shared across contexts) with the same voice indexes and
       // random streams as the mix.
       const stemAudio: Array<{ orbit: number; channels: Float32Array[]; events: number }> = [];
+      const orbitFxActive = hasOrbitFx(mixConfig);
       // Per-orbit passes apply a voice limit on their own, so with a finite limit their sum would
       // keep voices the main render stole.
-      if (hasOrbitFx(mixConfig) && r.maxPolyphony != null && Number.isFinite(r.maxPolyphony) && r.maxPolyphony > 0 && r.maxPolyphony < 1e9) throw new Error("orbit mix-chain settings cannot be combined with --max-polyphony / setMaxPolyphony(): each orbit would apply the voice limit on its own; use master settings, or render without a voice limit");
-      if (opts.stems || hasOrbitFx(mixConfig)) {
+      if (orbitFxActive && r.maxPolyphony != null && Number.isFinite(r.maxPolyphony) && r.maxPolyphony > 0 && r.maxPolyphony < 1e9) throw new Error("orbit mix-chain settings cannot be combined with --max-polyphony / setMaxPolyphony(): each orbit would apply the voice limit on its own; use master settings, or render without a voice limit");
+      if (opts.stems || orbitFxActive) {
+        const stereoBudgetBytes = maxRenderStereoBytes();
+        const channelBytes = (chs: Float32Array[]) => chs.reduce((sum, c) => sum + c.byteLength, 0);
+        let retainedBytes = channelBytes(mix);
+        // When retaining stems in memory (--stems), reject upfront if mix + all stems exceed the host PCM budget.
+        if (opts.stems) {
+          const estimatedTotalBytes = retainedBytes + r.orbits.length * r.frames * 2 * 4;
+          if (estimatedTotalBytes > stereoBudgetBytes) {
+            throw new Error(`render with ${r.orbits.length} stems exceeds host stereo PCM memory limit (${(stereoBudgetBytes / 1024 ** 3).toFixed(2)} GiB); render a shorter window or omit --stems`);
+          }
+        }
+        // When orbit FX is active, replace `mix` with the running sum of processed orbits so
+        // non-stem renders stream one orbit at a time (2x peak memory instead of (orbits+1)x).
+        if (orbitFxActive) {
+          for (const c of mix) c.fill(0);
+        }
         for (const orbit of r.orbits) {
           await host.fresh();
-          const rawStem = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "stem", ...request, orbit }), opts, `stem ${orbit}`, host);
+          const rawStem = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "stem", ...request, orbit }), opts, `stem ${orbit}`, host, renderDeadlineMs);
           const s = validateStrudelResult(rawStem, sampleRate);
           if (!s.ok) throw new Error(`stem for orbit ${orbit} failed: ${s.error}`);
           const channels = await fetchChannels(host.page, "stem", s.frames);
           await host.page.evaluate((i) => window.omnisynthRender.release(i), "stem");
-          stemAudio.push({ orbit, channels, events: s.events });
+          if (orbitFxActive) {
+            const fx = mixConfig!.orbits![String(orbit)];
+            if (fx) mixDone.orbits[String(orbit)] = applyFx(channels, sampleRate, fx);
+            for (let ch = 0; ch < mix.length; ch++) {
+              const dst = mix[ch];
+              const src = channels[ch] ?? channels[0];
+              for (let i = 0; i < dst.length && i < src.length; i++) dst[i] += src[i];
+            }
+          }
+          if (opts.stems) {
+            retainedBytes += channelBytes(channels);
+            if (retainedBytes > stereoBudgetBytes) {
+              throw new Error(`render with ${r.orbits.length} stems exceeds host stereo PCM memory limit (${(stereoBudgetBytes / 1024 ** 3).toFixed(2)} GiB); render a shorter window or omit --stems`);
+            }
+            stemAudio.push({ orbit, channels, events: s.events });
+          }
           logs.push(...s.logs.filter((l) => !logs.includes(l)));
         }
-      }
-      if (hasOrbitFx(mixConfig)) {
-        // Process each orbit, then the mix is the sum of the processed stems.
-        for (const st of stemAudio) {
-          const fx = mixConfig!.orbits![String(st.orbit)];
-          if (fx) mixDone.orbits[String(st.orbit)] = applyFx(st.channels, sampleRate, fx);
-        }
-        mix = mix.map((c, ch) => {
-          const sum = new Float32Array(c.length);
-          for (const st of stemAudio) {
-            const src = st.channels[ch] ?? st.channels[0];
-            for (let i = 0; i < sum.length && i < src.length; i++) sum[i] += src[i];
-          }
-          return sum;
-        });
       }
       if (mixConfig?.master) mixDone.master.push(...applyFx(mix, sampleRate, mixConfig.master));
       if (opts.monoBelow) {

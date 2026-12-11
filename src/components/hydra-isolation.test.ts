@@ -323,16 +323,17 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
     },
   });
   synth.setFunction = (gen.setFunction as (...a: unknown[]) => unknown).bind(gen);
-  const hydra: Record<string, unknown> = {
-    o: outputs,
-    s: sources,
-    synth,
-    generator: gen,
-    hush: () => {},
-    loadScript: () => {},
-    canvasToImage: () => {},
-    getScreenImage: () => {},
-  };
+  class MockHydra {
+    o = outputs;
+    s = sources;
+    synth = synth;
+    generator = gen;
+    hush() {}
+    loadScript() {}
+    canvasToImage() {}
+    getScreenImage() {}
+  }
+  const hydra = new MockHydra() as unknown as Record<string, unknown>;
 
   const { resetSketch } = hardenHydraRuntime(hydra, synth);
   const o0 = outputs[0];

@@ -122,7 +122,7 @@ export function hardenHydraRuntime(
     lockDisabledMethod(synth, method);
   }
   for (const method of ["loadScript", "canvasToImage", "getScreenImage"]) {
-    lockDisabledMethod(hydraProto, method);
+    if (hydraProto && hydraProto !== Object.prototype) lockDisabledMethod(hydraProto, method);
     lockDisabledMethod(hydra, method);
   }
   const s0Obj = synth.s0 as object | undefined;
@@ -154,7 +154,7 @@ export function hardenHydraRuntime(
   for (const method of ["hush", "solid", "render"]) {
     lockOwnOrInheritedMethod(synth, null, method);
   }
-  lockOwnOrInheritedMethod(hydraProto, null, "hush");
+  if (hydraProto && hydraProto !== Object.prototype) lockOwnOrInheritedMethod(hydraProto, null, "hush");
   lockOwnOrInheritedMethod(hydra, hydraProto, "hush");
 
   // Wrap HydraSource.prototype.clear so a malicious `sN.src` (e.g. throwing `srcObject.getTracks`)

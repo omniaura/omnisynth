@@ -6486,13 +6486,24 @@ test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloni
       if (!sawProxyDataClone || keepDagPort.transferred) {
         throw new Error("Proxy over custom class referencing DAG object must propagate DataCloneError without detaching");
       }
-      // Custom-class instance with a true cycle back to an ancestor holding a transferred MessagePort must succeed.
+      // Custom-class instance with a true cycle back to an ancestor holding a transferred MessagePort must succeed,
+      // including through intervening plain containers and when another custom instance memo-hits the first.
       const cyclicPort = new MessagePort("cyclicPort");
-      const cyclicRoot = { p: cyclicPort };
-      cyclicRoot.box = new CustomBox(cyclicRoot);
+      const cyclicRoot = {};
+      const firstBox = new CustomBox(cyclicRoot);
+      const wrapPlain = { inner: firstBox };
+      const secondBox = new CustomBox(wrapPlain);
+      cyclicRoot.wrap = wrapPlain;
+      cyclicRoot.second = secondBox;
+      cyclicRoot.p = cyclicPort;
       const cyclicCloned = structuredClone(cyclicRoot, { transfer: [cyclicPort] });
-      if (!cyclicPort.transferred || cyclicCloned.box.val !== cyclicCloned || !(cyclicCloned.p instanceof FakeMessagePort)) {
-        throw new Error("custom class with cycle to transfer-bearing ancestor broke");
+      if (
+        !cyclicPort.transferred ||
+        cyclicCloned.wrap.inner.val !== cyclicCloned ||
+        cyclicCloned.second.val !== cyclicCloned.wrap ||
+        !(cyclicCloned.p instanceof FakeMessagePort)
+      ) {
+        throw new Error("custom class with cyclic/shared path to transfer-bearing ancestor broke");
       }
       // Deep chain of custom-class instances containing a transferred MessagePort and an uncloneable descendant
       // must traverse iteratively and throw controlled DataCloneError (never JS stack overflow RangeError).

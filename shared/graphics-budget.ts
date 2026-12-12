@@ -174,7 +174,6 @@ const _WeakMapDelete = WeakMap.prototype.delete;
 const _WeakSet = WeakSet;
 const _WeakSetAdd = WeakSet.prototype.add;
 const _WeakSetHas = WeakSet.prototype.has;
-const _WeakSetDelete = WeakSet.prototype.delete;
 const _WeakRef = typeof WeakRef === "function" ? WeakRef : null;
 const _WeakRefDeref = _WeakRef ? _ObjectGetOwnPropertyDescriptor(_WeakRef.prototype, "deref")?.value : undefined;
 const _FinalizationRegistry = typeof FinalizationRegistry === "function" ? FinalizationRegistry : null;
@@ -3340,43 +3339,26 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       label: string,
     ): unknown => {
       const memo = new _WeakMap<object, unknown>();
-      const inProgress = new _WeakSet<object>();
-      const reachesTransfer = new _WeakSet<object>();
-      type ContainerFrame = {
-        obj: object;
-        hasTransfer: boolean;
-        fallback: DeferredFallback | null;
-      };
-      type DeferredFallback = {
-        obj: object;
-        err: unknown;
-        deps: object[];
-        rescued: boolean;
-      };
-      const containerStack: ContainerFrame[] = [];
-      const deferredFallbacks: DeferredFallback[] = [];
+      const transferNodes: object[] = [];
+      const fallbackNodes: Array<{ outObj: object; err: unknown }> = [];
+      const edgeParents: object[] = [];
+      const edgeChildren: object[] = [];
       let nodes = 0;
 
       type WorkItem =
         | { kind: "prop"; src: Record<string, unknown>; dst: Record<string, unknown>; key: string }
         | { kind: "map"; dst: Map<unknown, unknown>; rawKey: unknown; rawVal: unknown }
-        | { kind: "set"; dst: Set<unknown>; rawVal: unknown }
-        | { kind: "leave" };
+        | { kind: "set"; dst: Set<unknown>; rawVal: unknown };
       const work: WorkItem[] = [];
 
-      const markCurrentReachesTransfer = (): void => {
-        if (containerStack.length > 0) {
-          containerStack[containerStack.length - 1].hasTransfer = true;
-        }
-      };
-
-      const recordCycleDep = (targetObj: object): void => {
-        for (let i = containerStack.length - 1; i >= 0; i--) {
-          const cf = containerStack[i];
-          if (cf.obj === targetObj) break;
-          if (cf.fallback) {
-            cf.fallback.deps[cf.fallback.deps.length] = targetObj;
+      const recordEdge = (parent: object, child: unknown): void => {
+        if (child && typeof child === "object") {
+          const idx = edgeParents.length;
+          if (idx >= MAX_CLONE_SCAN_NODES * 4) {
+            throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
           }
+          edgeParents[idx] = parent;
+          edgeChildren[idx] = child as object;
         }
       };
 
@@ -3397,13 +3379,6 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         const obj = cur as object;
         if (_ReflectApply(_WeakMapHas, memo, [obj])) {
-          if (_ReflectApply(_WeakSetHas, reachesTransfer, [obj])) {
-            markCurrentReachesTransfer();
-          } else if (_ReflectApply(_WeakSetHas, inProgress, [obj])) {
-            // True back-edge to an ancestor still under construction; record dependency so any
-            // active fallback is rescued only if that ancestor ultimately reaches a transfer.
-            recordCycleDep(obj);
-          }
           return _ReflectApply(_WeakMapGet, memo, [obj]);
         }
         checkBudget(1);
@@ -3411,8 +3386,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           throw new _RangeError(`${label} cannot clone or transfer graphics surfaces outside the graphics memory budget.`);
         }
         if (_ReflectApply(_SetHas, transferSet, [obj])) {
-          _ReflectApply(_WeakSetAdd, reachesTransfer, [obj]);
-          markCurrentReachesTransfer();
+          transferNodes[transferNodes.length] = obj;
           _ReflectApply(_WeakMapSet, memo, [obj, obj]);
           return obj;
         }
@@ -3424,13 +3398,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const out: unknown[] = [];
           out.length = obj.length;
           _ReflectApply(_WeakMapSet, memo, [obj, out]);
-          _ReflectApply(_WeakSetAdd, inProgress, [obj]);
-          containerStack[containerStack.length] = { obj, hasTransfer: false, fallback: null };
           const keys = _ObjectKeys(obj);
-          if (work.length + keys.length + 1 > MAX_CLONE_SCAN_NODES * 2) {
+          if (work.length + keys.length > MAX_CLONE_SCAN_NODES * 2) {
             throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
           }
-          work[work.length] = { kind: "leave" };
           for (let i = keys.length - 1; i >= 0; i--) {
             work[work.length] = {
               kind: "prop",
@@ -3444,19 +3415,16 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (hasNativeGetter(obj, _MapSizeGet)) {
           const out = new _Map<unknown, unknown>();
           _ReflectApply(_WeakMapSet, memo, [obj, out]);
-          _ReflectApply(_WeakSetAdd, inProgress, [obj]);
-          containerStack[containerStack.length] = { obj, hasTransfer: false, fallback: null };
           const entries: Array<[unknown, unknown]> = [];
           const it = _ReflectApply(_MapEntries, obj, []) as IterableIterator<[unknown, unknown]>;
           for (;;) {
             const step = _ReflectApply(_MapEntriesIterNext, it, []) as IteratorResult<[unknown, unknown]>;
             if (step.done) break;
-            if (work.length + entries.length + 1 >= MAX_CLONE_SCAN_NODES * 2) {
+            if (work.length + entries.length >= MAX_CLONE_SCAN_NODES * 2) {
               throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
             }
             entries[entries.length] = step.value;
           }
-          work[work.length] = { kind: "leave" };
           for (let i = entries.length - 1; i >= 0; i--) {
             work[work.length] = { kind: "map", dst: out, rawKey: entries[i][0], rawVal: entries[i][1] };
           }
@@ -3465,19 +3433,16 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (hasNativeGetter(obj, _SetSizeGet)) {
           const out = new _Set<unknown>();
           _ReflectApply(_WeakMapSet, memo, [obj, out]);
-          _ReflectApply(_WeakSetAdd, inProgress, [obj]);
-          containerStack[containerStack.length] = { obj, hasTransfer: false, fallback: null };
           const vals: unknown[] = [];
           const it = _ReflectApply(_SetValues, obj, []) as IterableIterator<unknown>;
           for (;;) {
             const step = _ReflectApply(_SetIterNext, it, []) as IteratorResult<unknown>;
             if (step.done) break;
-            if (work.length + vals.length + 1 >= MAX_CLONE_SCAN_NODES * 2) {
+            if (work.length + vals.length >= MAX_CLONE_SCAN_NODES * 2) {
               throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
             }
             vals[vals.length] = step.value;
           }
-          work[work.length] = { kind: "leave" };
           for (let i = vals.length - 1; i >= 0; i--) {
             work[work.length] = { kind: "set", dst: out, rawVal: vals[i] };
           }
@@ -3487,13 +3452,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (proto === _ObjectPrototype || proto === null) {
           const out: Record<string, unknown> = {};
           _ReflectApply(_WeakMapSet, memo, [obj, out]);
-          _ReflectApply(_WeakSetAdd, inProgress, [obj]);
-          containerStack[containerStack.length] = { obj, hasTransfer: false, fallback: null };
           const keys = _ObjectKeys(obj);
-          if (work.length + keys.length + 1 > MAX_CLONE_SCAN_NODES * 2) {
+          if (work.length + keys.length > MAX_CLONE_SCAN_NODES * 2) {
             throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
           }
-          work[work.length] = { kind: "leave" };
           for (let i = keys.length - 1; i >= 0; i--) {
             work[work.length] = {
               kind: "prop",
@@ -3516,21 +3478,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           if (err instanceof _RangeError || !err || typeof err !== "object" || (err as { name?: unknown }).name !== "DataCloneError") {
             throw err;
           }
-          // Could be a custom class instance holding a transferred object (or cycle to one) in its
-          // own properties. Materialize its own enumerable properties iteratively into a fresh plain
-          // object ONLY if doing so reaches a transferred object; otherwise rethrow the native
-          // DataCloneError so non-cloneable host objects and Proxies still fail closed without
-          // detaching anything.
+          // Could be a custom class instance whose subgraph reaches a transferred object.
+          // Materialize its own enumerable properties iteratively into a fresh plain object; after
+          // staging completes, exact reverse-BFS reachability from `transferNodes` verifies that
+          // every fallback node genuinely reaches a transferred object (otherwise `err` is rethrown).
           const out: Record<string, unknown> = {};
-          const fallback: DeferredFallback = { obj, err, deps: [], rescued: false };
           _ReflectApply(_WeakMapSet, memo, [obj, out]);
-          _ReflectApply(_WeakSetAdd, inProgress, [obj]);
-          containerStack[containerStack.length] = { obj, hasTransfer: false, fallback };
+          fallbackNodes[fallbackNodes.length] = { outObj: out, err };
           const keys = _ObjectKeys(obj);
-          if (work.length + keys.length + 1 > MAX_CLONE_SCAN_NODES * 2) {
+          if (work.length + keys.length > MAX_CLONE_SCAN_NODES * 2) {
             throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
           }
-          work[work.length] = { kind: "leave" };
           for (let i = keys.length - 1; i >= 0; i--) {
             work[work.length] = {
               kind: "prop",
@@ -3547,24 +3505,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       while (work.length > 0) {
         const item = work[work.length - 1];
         work.length -= 1;
-        if (item.kind === "leave") {
-          const frame = containerStack[containerStack.length - 1];
-          containerStack.length -= 1;
-          _ReflectApply(_WeakSetDelete, inProgress, [frame.obj]);
-          if (frame.hasTransfer) {
-            _ReflectApply(_WeakSetAdd, reachesTransfer, [frame.obj]);
-            if (frame.fallback) frame.fallback.rescued = true;
-            markCurrentReachesTransfer();
-          } else if (frame.fallback) {
-            if (frame.fallback.deps.length === 0) {
-              _ReflectApply(_WeakMapDelete, memo, [frame.obj]);
-              throw frame.fallback.err;
-            }
-            deferredFallbacks[deferredFallbacks.length] = frame.fallback;
-          }
-        } else if (item.kind === "prop") {
+        if (item.kind === "prop") {
           const raw = item.src[item.key];
           const clonedVal = stageNode(raw);
+          recordEdge(item.dst, clonedVal);
           _ObjectDefineProperty(item.dst, item.key, {
             value: clonedVal,
             writable: true,
@@ -3574,35 +3518,55 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         } else if (item.kind === "map") {
           const k = stageNode(item.rawKey);
           const v = stageNode(item.rawVal);
+          recordEdge(item.dst, k);
+          recordEdge(item.dst, v);
           _ReflectApply(_MapSet, item.dst, [k, v]);
         } else {
           const v = stageNode(item.rawVal);
+          recordEdge(item.dst, v);
           _ReflectApply(_SetAdd, item.dst, [v]);
         }
       }
 
-      // Resolve any deferred fallbacks that depended on an in-progress ancestor cycle:
-      // rescue only if that ancestor (transitively) reached a transferred object.
-      if (deferredFallbacks.length > 0) {
-        let changed = true;
-        while (changed) {
-          changed = false;
-          for (let i = 0; i < deferredFallbacks.length; i++) {
-            const fb = deferredFallbacks[i];
-            if (fb.rescued) continue;
-            for (let j = 0; j < fb.deps.length; j++) {
-              if (_ReflectApply(_WeakSetHas, reachesTransfer, [fb.deps[j]])) {
-                fb.rescued = true;
-                _ReflectApply(_WeakSetAdd, reachesTransfer, [fb.obj]);
-                changed = true;
-                break;
-              }
+      // Exact O(V + E) reverse reachability from `transferNodes`: rescue a non-plain fallback
+      // object if and only if a directed path in the staged graph leads from it to a transferred
+      // object (handles arbitrary cycles, intervening containers, and shared fallbacks cleanly).
+      if (fallbackNodes.length > 0) {
+        const revAdj = new _Map<object, object[]>();
+        for (let i = 0; i < edgeChildren.length; i++) {
+          const child = edgeChildren[i];
+          const parent = edgeParents[i];
+          let list = _ReflectApply(_MapGet, revAdj, [child]) as object[] | undefined;
+          if (!list) {
+            list = [];
+            _ReflectApply(_MapSet, revAdj, [child, list]);
+          }
+          list[list.length] = parent;
+        }
+        const canReachTransfer = new _Set<object>();
+        const queue: object[] = [];
+        for (let i = 0; i < transferNodes.length; i++) {
+          const tn = transferNodes[i];
+          if (!_ReflectApply(_SetHas, canReachTransfer, [tn])) {
+            _ReflectApply(_SetAdd, canReachTransfer, [tn]);
+            queue[queue.length] = tn;
+          }
+        }
+        for (let qi = 0; qi < queue.length; qi++) {
+          const cur = queue[qi];
+          const parents = _ReflectApply(_MapGet, revAdj, [cur]) as object[] | undefined;
+          if (!parents) continue;
+          for (let j = 0; j < parents.length; j++) {
+            const p = parents[j];
+            if (!_ReflectApply(_SetHas, canReachTransfer, [p])) {
+              _ReflectApply(_SetAdd, canReachTransfer, [p]);
+              queue[queue.length] = p;
             }
           }
         }
-        for (let i = 0; i < deferredFallbacks.length; i++) {
-          if (!deferredFallbacks[i].rescued) {
-            throw deferredFallbacks[i].err;
+        for (let i = 0; i < fallbackNodes.length; i++) {
+          if (!_ReflectApply(_SetHas, canReachTransfer, [fallbackNodes[i].outObj])) {
+            throw fallbackNodes[i].err;
           }
         }
       }

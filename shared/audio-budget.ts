@@ -3030,8 +3030,14 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         let fwd: unknown[];
         let mode = "clamped-max";
         const rawOpts = argArray[1];
-        if (argArray.length >= 2 && rawOpts != null && typeof rawOpts === "object") {
-          const rec = rawOpts as Record<string, unknown>;
+        if (argArray.length < 2 || rawOpts === undefined || rawOpts === null) {
+          const clean = _ObjectCreate(null) as Record<string, unknown>;
+          clean.channelCount = DELAY_MIN_ACCOUNTED_CHANNELS;
+          clean.channelCountMode = "clamped-max";
+          chCount = DELAY_MIN_ACCOUNTED_CHANNELS;
+          fwd = [ctx, clean];
+        } else if (typeof rawOpts === "object" || typeof rawOpts === "function") {
+          const rec = rawOpts as unknown as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
           if (rec.maxDelayTime !== undefined) {
             mdt = _Number(rec.maxDelayTime);
@@ -3052,14 +3058,8 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             chCount = DELAY_MIN_ACCOUNTED_CHANNELS;
           }
           fwd = [ctx, clean];
-        } else if (argArray.length < 2 || rawOpts === undefined) {
-          const clean = _ObjectCreate(null) as Record<string, unknown>;
-          clean.channelCount = DELAY_MIN_ACCOUNTED_CHANNELS;
-          clean.channelCountMode = "clamped-max";
-          chCount = DELAY_MIN_ACCOUNTED_CHANNELS;
-          fwd = [ctx, clean];
         } else {
-          fwd = [ctx, rawOpts];
+          throw new _TypeError("Failed to construct 'DelayNode': The provided value is not of type 'DelayOptions'.");
         }
         const effectiveCh = chCount ?? DELAY_MIN_ACCOUNTED_CHANNELS;
         const samples = computeDelaySamples(mdt, sr, effectiveCh, mode);

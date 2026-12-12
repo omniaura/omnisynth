@@ -6938,6 +6938,19 @@ test("audio-budget rejects MP3/ADTS polyglots and enforces DelayNode channelCoun
     assert.equal(budget.liveSamples(), 5 * 48000 * DELAY_MIN_ACCOUNTED_CHANNELS);
     const d2 = new DelayNode(ctx, { maxDelayTime: 5 });
     assert.equal(d2.channelCountMode, "clamped-max");
+    // null options (WebIDL empty dictionary) must also normalize to clamped-max @ DELAY_MIN_ACCOUNTED_CHANNELS.
+    const beforeNull = budget.liveSamples();
+    const dNull = new DelayNode(ctx, null);
+    assert.equal(dNull.channelCountMode, "clamped-max");
+    assert.equal(dNull.channelCount, DELAY_MIN_ACCOUNTED_CHANNELS);
+    assert.equal(budget.liveSamples() - beforeNull, 1 * 48000 * DELAY_MIN_ACCOUNTED_CHANNELS);
+    // Callable options (WebIDL dictionary) must go through sanitization and budget checks.
+    const fnOpts = Object.assign(() => {}, { maxDelayTime: 179.99, channelCountMode: "max" });
+    assert.throws(() => new DelayNode(ctx, fnOpts), /exceeds maximum/);
+    const fnMaxOpts = Object.assign(() => {}, { maxDelayTime: 5, channelCountMode: "max" });
+    assert.throws(() => new DelayNode(ctx, fnMaxOpts), /exceeds maximum/);
+    // Non-object primitives must throw TypeError instead of bypassing option sanitization.
+    assert.throws(() => new DelayNode(ctx, 123), TypeError);
     console.log("DELAY_MODE_OK");
   `;
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });

@@ -1901,6 +1901,62 @@ function stripCssComments(cssText: string): string {
   let i = 0;
   while (i < len) {
     const ch = _ReflectApply(_StringCharCodeAt, cssText, [i]) as number;
+    // Preserve single- and double-quoted CSS strings so a quoted `/*` cannot open a comment.
+    if (ch === 0x22 || ch === 0x27) {
+      const quote = ch;
+      i++;
+      while (i < len) {
+        const sc = _ReflectApply(_StringCharCodeAt, cssText, [i]) as number;
+        if (sc === 0x5c) {
+          i += 2;
+          if (
+            i - 1 < len &&
+            (_ReflectApply(_StringCharCodeAt, cssText, [i - 1]) as number) === 0x0d &&
+            i < len &&
+            (_ReflectApply(_StringCharCodeAt, cssText, [i]) as number) === 0x0a
+          ) {
+            i++;
+          }
+          continue;
+        }
+        i++;
+        if (sc === quote || sc === 0x0a || sc === 0x0c || sc === 0x0d) break;
+      }
+      continue;
+    }
+    // Preserve unquoted `url(...)` tokens so `url(/*)` cannot open a comment.
+    if (
+      (ch === 0x75 || ch === 0x55) &&
+      i + 3 < len &&
+      ((_ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number) | 0x20) === 0x72 &&
+      ((_ReflectApply(_StringCharCodeAt, cssText, [i + 2]) as number) | 0x20) === 0x6c &&
+      (_ReflectApply(_StringCharCodeAt, cssText, [i + 3]) as number) === 0x28
+    ) {
+      let j = i + 4;
+      while (j < len) {
+        const ws = _ReflectApply(_StringCharCodeAt, cssText, [j]) as number;
+        if (ws === 0x20 || ws === 0x09 || ws === 0x0a || ws === 0x0c || ws === 0x0d) j++;
+        else break;
+      }
+      if (j < len) {
+        const nextCh = _ReflectApply(_StringCharCodeAt, cssText, [j]) as number;
+        if (nextCh !== 0x22 && nextCh !== 0x27) {
+          while (j < len) {
+            const uc = _ReflectApply(_StringCharCodeAt, cssText, [j]) as number;
+            if (uc === 0x5c) {
+              j += 2;
+              continue;
+            }
+            j++;
+            if (uc === 0x29) break;
+          }
+          i = j;
+          continue;
+        }
+      }
+      i = j;
+      continue;
+    }
     if (ch === 0x2f && i + 1 < len && (_ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number) === 0x2a) {
       if (i > segStart) out += _ReflectApply(_StringSlice, cssText, [segStart, i]) as string;
       i += 2;
@@ -1938,10 +1994,34 @@ function hasBlockedCssBlobImport(cssText: string): boolean {
   }
   if (unescaped.length > segStart) stripped += _ReflectApply(_StringSlice, unescaped, [segStart, unescaped.length]) as string;
   const lower = _ReflectApply(_StringToLowerCase, stripped, []) as string;
-  return (
-    (_ReflectApply(_StringIndexOf, lower, ["@import"]) as number) >= 0 &&
-    (_ReflectApply(_StringIndexOf, lower, ["blob:"]) as number) >= 0
-  );
+  let importPos = _ReflectApply(_StringIndexOf, lower, ["@import"]) as number;
+  while (importPos >= 0) {
+    let stmtEnd = importPos + 7;
+    let inQuote = 0;
+    while (stmtEnd < lower.length) {
+      const ch = _ReflectApply(_StringCharCodeAt, lower, [stmtEnd]) as number;
+      if (inQuote) {
+        if (ch === 0x5c) {
+          stmtEnd += 2;
+          continue;
+        }
+        if (ch === inQuote) inQuote = 0;
+        stmtEnd++;
+        continue;
+      }
+      if (ch === 0x22 || ch === 0x27) {
+        inQuote = ch;
+        stmtEnd++;
+        continue;
+      }
+      if (ch === 0x3b || ch === 0x7b) break;
+      stmtEnd++;
+    }
+    const blobPos = _ReflectApply(_StringIndexOf, lower, ["blob:", importPos + 7]) as number;
+    if (blobPos >= 0 && blobPos < stmtEnd) return true;
+    importPos = _ReflectApply(_StringIndexOf, lower, ["@import", stmtEnd > importPos + 7 ? stmtEnd : importPos + 7]) as number;
+  }
+  return false;
 }
 
 /**

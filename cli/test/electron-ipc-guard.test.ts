@@ -6700,7 +6700,8 @@ test("graphics-budget blocks text/css Blobs, blob: stylesheets, unbudgeted trans
   assert.equal(webglBytesPerPixel(0x190a /* LUMINANCE_ALPHA */, 0x190a, 0x1406 /* FLOAT */), 16);
   assert.equal(webglBytesPerPixel(0x190a /* LUMINANCE_ALPHA */, 0x190a, 0x140b /* HALF_FLOAT */), 8);
 
-  // 2. CSS @import with blob: URLs (including comments/escapes) is rejected by assertSafeCssDataImages.
+  // 2. CSS @import with blob: URLs (including comments/escapes/quoted `/*` and unquoted `url(/*)`) is rejected,
+  //    while an unrelated remote @import followed by a separate blob: declaration is allowed.
   assert.throws(
     () => assertSafeCssDataImages('@import url("blob:null/abc");', "CSS"),
     /blob: URLs/,
@@ -6708,6 +6709,17 @@ test("graphics-budget blocks text/css Blobs, blob: stylesheets, unbudgeted trans
   assert.throws(
     () => assertSafeCssDataImages('@\\69 mport /*x*/ "bl\\6f b:null/abc";', "CSS"),
     /blob: URLs/,
+  );
+  assert.throws(
+    () => assertSafeCssDataImages('@import url("/*"); @import url("blob:null/abc"); /* */', "CSS"),
+    /blob: URLs/,
+  );
+  assert.throws(
+    () => assertSafeCssDataImages('@import url(/*); @import url("blob:null/abc"); /* */', "CSS"),
+    /blob: URLs/,
+  );
+  assert.doesNotThrow(() =>
+    assertSafeCssDataImages('@import url("https://fonts.example/a.css"); body { background-image: url("blob:null/ok"); }', "CSS"),
   );
   assert.doesNotThrow(() => assertSafeCssDataImages('body { background: #111; }', "CSS"));
 

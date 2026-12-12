@@ -178,7 +178,7 @@ Running log of verified vulnerabilities, fixes, clean audits, and owner-only act
 ## Open / Queued Areas (Next Passes)
 
 - Electron version / Chromium CVE tracking (`package.json` currently on EOL `electron@^42.11.18`; active latest is `45.7.0`) and upstream `electron-builder` dev-only transitive advisories (`tar@7`, `minimatch@10`, `glob@14`).
-- CLI and Electron (`cli/`, `electron/`) custom config/error-redaction hardening, bridge attachment denylist completeness (`Library/Application Support/Claude`, unlisted hidden `$HOME` dot-dirs), and newly landed features after PR #78 merges.
+- CLI and Electron (`cli/`, `electron/`) custom config/error-redaction hardening, bridge attachment denylist hardening, and newly landed features after PR #78 merges.
 - Periodic regression review across `electron/`, `src/`, `cli/`, `shared/`, and `scripts/`, plus auditing any newly introduced features or dependency updates.
 - Note on `enableNodeCliInspectArguments`: kept enabled in `electron-builder.json` because `scripts/verify-macos.mjs` / `scripts/package-smoke.mjs` launch the packaged app via Playwright `_electron.launch()` (`--inspect=0`); reconsider disabling on signed builds if Package QA migrates to a non-inspector driver.
 

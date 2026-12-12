@@ -22,6 +22,8 @@ export const MAX_WEBGL_BUFFER_BYTES = 32 * 1024 * 1024;
 export const MAX_LIVE_GRAPHICS_BYTES = 768 * 1024 * 1024;
 export const MAX_LIVE_WEBGL_BYTES = 768 * 1024 * 1024;
 export const MAX_IMAGE_BLOB_BYTES = 50 * 1024 * 1024;
+export const MAX_SVG_INSPECT_BYTES = 2 * 1024 * 1024;
+const SVG_PROBE_BYTES = 4096;
 export const MAX_IMAGE_INSPECT_TIMEOUT_MS = 60_000;
 export const MAX_PATH2D_SEGMENTS = 1_000_000;
 export const PATH2D_BYTES_PER_SEGMENT = 24;
@@ -61,6 +63,7 @@ const _StringFromCodePoint = String.fromCodePoint;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringSlice = String.prototype.slice;
 const _StringIndexOf = String.prototype.indexOf;
+const _StringLastIndexOf = String.prototype.lastIndexOf;
 const _StringStartsWith = String.prototype.startsWith;
 const _StringCharCodeAt = String.prototype.charCodeAt;
 const _StringTrim = String.prototype.trim;
@@ -76,6 +79,27 @@ const _atob = typeof atob === "function" ? atob.bind(globalThis) : undefined;
 const _TextEncoder = typeof TextEncoder === "function" ? TextEncoder : undefined;
 const _teEncode = _TextEncoder ? _ObjectGetOwnPropertyDescriptor(_TextEncoder.prototype, "encode")?.value : undefined;
 const _sharedTextEncoder = _TextEncoder ? new _TextEncoder() : undefined;
+const _TextDecoder = typeof TextDecoder === "function" ? TextDecoder : undefined;
+const _tdDecode = _TextDecoder ? _ObjectGetOwnPropertyDescriptor(_TextDecoder.prototype, "decode")?.value : undefined;
+const _sharedUtf8Decoder = _TextDecoder ? new _TextDecoder("utf-8") : undefined;
+const _sharedUtf16LeDecoder = _TextDecoder
+  ? (() => {
+      try {
+        return new _TextDecoder("utf-16le");
+      } catch {
+        return undefined;
+      }
+    })()
+  : undefined;
+const _sharedUtf16BeDecoder = _TextDecoder
+  ? (() => {
+      try {
+        return new _TextDecoder("utf-16be");
+      } catch {
+        return undefined;
+      }
+    })()
+  : undefined;
 const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : undefined;
 const _AbortController = typeof AbortController === "function" ? AbortController : undefined;
 const _abortControllerAbort = _AbortController
@@ -587,9 +611,26 @@ function isPngSignatureAt(b: Uint8Array, o: number): boolean {
 }
 
 function looksLikeSvgOrXml(b: Uint8Array): boolean {
+  if (b.length >= 2 && ((b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xfe && b[1] === 0xff))) {
+    // UTF-16LE/BE BOM: inspect 16-bit code units for leading whitespace then '<'.
+    const le = b[0] === 0xff;
+    let i = 2;
+    const lim = _MathMin(b.length, SVG_PROBE_BYTES);
+    while (i + 1 < lim) {
+      const cu = le ? b[i] | (b[i + 1] << 8) : (b[i] << 8) | b[i + 1];
+      if (cu === 0x20 || cu === 0x09 || cu === 0x0a || cu === 0x0d || cu === 0x0c) {
+        i += 2;
+        continue;
+      }
+      return cu === 0x3c;
+    }
+    // Fail closed when the entire probe window is whitespace so padded XML/SVG cannot slip past.
+    return i > 2;
+  }
   let i = 0;
   if (b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) i = 3; // UTF-8 BOM
-  while (i < b.length && i < 64) {
+  const lim = _MathMin(b.length, SVG_PROBE_BYTES);
+  while (i < lim) {
     const c = b[i];
     if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0c) {
       i++;
@@ -597,7 +638,133 @@ function looksLikeSvgOrXml(b: Uint8Array): boolean {
     }
     return c === 0x3c; // '<'
   }
-  return false;
+  // Fail closed when the entire probe window is whitespace so padded XML/SVG cannot slip past.
+  return b.length > 0;
+}
+
+function decodeXmlEntitiesOnce(raw: string): string {
+  if ((_ReflectApply(_StringIndexOf, raw, ["&"]) as number) < 0) return raw;
+  const len = raw.length;
+  let out = "";
+  for (let i = 0; i < len; ) {
+    const c = _ReflectApply(_StringCharCodeAt, raw, [i]) as number;
+    if (c !== 0x26) {
+      out += _StringFromCharCode(c);
+      i++;
+      continue;
+    }
+    // Parse numeric character references (`&#...;` / `&#x...;`) in strictly linear O(N) time
+    // with no length cap so arbitrary leading zeros (e.g. `&#0000000000000097;`) are always decoded.
+    if (i + 2 < len && (_ReflectApply(_StringCharCodeAt, raw, [i + 1]) as number) === 0x23) {
+      let j = i + 2;
+      const firstAfterHash = _ReflectApply(_StringCharCodeAt, raw, [j]) as number;
+      const isHex = firstAfterHash === 0x78 || firstAfterHash === 0x58;
+      if (isHex) j++;
+      let sawDigit = false;
+      let cp = 0;
+      let overflow = false;
+      while (j < len) {
+        const d = _ReflectApply(_StringCharCodeAt, raw, [j]) as number;
+        let val = -1;
+        if (d >= 0x30 && d <= 0x39) val = d - 0x30;
+        else if (isHex && d >= 0x41 && d <= 0x46) val = d - 0x41 + 10;
+        else if (isHex && d >= 0x61 && d <= 0x66) val = d - 0x61 + 10;
+        if (val < 0) break;
+        sawDigit = true;
+        if (!overflow) {
+          cp = cp * (isHex ? 16 : 10) + val;
+          if (cp > 0x10ffff) overflow = true;
+        }
+        j++;
+      }
+      if (sawDigit && !overflow && j < len && (_ReflectApply(_StringCharCodeAt, raw, [j]) as number) === 0x3b) {
+        try {
+          out += _StringFromCodePoint(cp);
+          i = j + 1;
+          continue;
+        } catch {
+          /* fall through */
+        }
+      }
+      // Advance past the scanned non-`&` digits in one step so pathological `&#0000...` stays O(N).
+      out += _ReflectApply(_StringSlice, raw, [i, j]) as string;
+      i = j;
+      continue;
+    }
+    const semi = _ReflectApply(_StringIndexOf, raw, [";", i + 1]) as number;
+    if (semi > i + 1 && semi - i <= 16) {
+      const ref = _ReflectApply(_StringSlice, raw, [i + 1, semi]) as string;
+      const lowerRef = _ReflectApply(_StringToLowerCase, ref, []) as string;
+      if (lowerRef === "colon") {
+        out += ":";
+        i = semi + 1;
+        continue;
+      }
+      if (lowerRef === "tab") {
+        out += "\t";
+        i = semi + 1;
+        continue;
+      }
+      if (lowerRef === "newline") {
+        out += "\n";
+        i = semi + 1;
+        continue;
+      }
+      if (lowerRef === "amp") {
+        out += "&";
+        i = semi + 1;
+        continue;
+      }
+    }
+    out += "&";
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Inspect an SVG/XML payload to block embedded `data:` URLs (which Blink's SVGImage
+ * decodes synchronously or via `<image>` / `<feImage>` / `<style>`) and `<!ENTITY`
+ * declarations (which can split `data:` across entity expansions or trigger Billion Laughs).
+ */
+export function inspectSvgPayload(bytes: Uint8Array): { ok: true } | { ok: false; reason: string } {
+  if (bytes.length > MAX_SVG_INSPECT_BYTES) {
+    return { ok: false, reason: `SVG payload exceeds maximum size (${MAX_SVG_INSPECT_BYTES} bytes)` };
+  }
+  let text = "";
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe && _sharedUtf16LeDecoder && _tdDecode) {
+    text = _ReflectApply(_tdDecode, _sharedUtf16LeDecoder, [bytes]) as string;
+  } else if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff && _sharedUtf16BeDecoder && _tdDecode) {
+    text = _ReflectApply(_tdDecode, _sharedUtf16BeDecoder, [bytes]) as string;
+  } else if (_sharedUtf8Decoder && _tdDecode) {
+    text = _ReflectApply(_tdDecode, _sharedUtf8Decoder, [bytes]) as string;
+  } else {
+    for (let i = 0; i < bytes.length; i++) text += _StringFromCharCode(bytes[i]);
+  }
+  let normalized = decodeXmlEntitiesOnce(decodeXmlEntitiesOnce(text));
+  if ((_ReflectApply(_StringIndexOf, normalized, ["\\"]) as number) >= 0) {
+    normalized = unescapeCssText(normalized);
+  }
+  const lower = _ReflectApply(_StringToLowerCase, normalized, []) as string;
+  let compact = "";
+  let segStart = 0;
+  for (let i = 0; i < lower.length; i++) {
+    const c = _ReflectApply(_StringCharCodeAt, lower, [i]) as number;
+    if (c <= 0x1f) {
+      if (i > segStart) compact += _ReflectApply(_StringSlice, lower, [segStart, i]) as string;
+      segStart = i + 1;
+    }
+  }
+  if (lower.length > segStart) {
+    compact = segStart === 0 ? lower : compact + (_ReflectApply(_StringSlice, lower, [segStart]) as string);
+  }
+  if ((_ReflectApply(_StringIndexOf, compact, ["<!entity"]) as number) >= 0) {
+    return { ok: false, reason: "SVG payload contains XML entity declarations" };
+  }
+  if ((_ReflectApply(_StringIndexOf, compact, ["data:"]) as number) >= 0) {
+    return { ok: false, reason: "SVG payload contains embedded data: URL" };
+  }
+  return { ok: true };
 }
 
 export type EncodedImageInspectionResult =
@@ -1160,11 +1327,54 @@ export function extractCssDataUrls(cssText: string): string[] {
     out[out.length] = norm;
   };
 
-  // Pass 1: extract quoted CSS strings (skipping /* ... */ comments and preserving backslash escapes)
-  // so WHATWG tab/newline/C0 obfuscation like `"d\tata:..."` or `"d\9 ata:..."` is normalized before matching `data:`.
+  // Pass 1: extract quoted CSS strings and unquoted `url(...)` tokens (handling unquoted
+  // `url(...)` before `/* ... */` comments so `url(x/*)` cannot desynchronize comment scanning
+  // and hide a subsequent `image-set("d\tata:...")`).
   const rawLen = cssText.length;
+  const isCssWs = (code: number): boolean => code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d;
+  const isIdentChar = (code: number): boolean =>
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    code === 0x5f ||
+    code === 0x2d;
   for (let i = 0; i < rawLen; ) {
     const c = _ReflectApply(_StringCharCodeAt, cssText, [i]) as number;
+    if (
+      (c === 0x75 || c === 0x55) &&
+      i + 3 < rawLen &&
+      (i === 0 || !isIdentChar(_ReflectApply(_StringCharCodeAt, cssText, [i - 1]) as number))
+    ) {
+      const c1 = _ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number;
+      const c2 = _ReflectApply(_StringCharCodeAt, cssText, [i + 2]) as number;
+      const c3 = _ReflectApply(_StringCharCodeAt, cssText, [i + 3]) as number;
+      if ((c1 === 0x72 || c1 === 0x52) && (c2 === 0x6c || c2 === 0x4c) && c3 === 0x28) {
+        let j = i + 4;
+        while (j < rawLen && isCssWs(_ReflectApply(_StringCharCodeAt, cssText, [j]) as number)) j++;
+        if (j < rawLen) {
+          const nextCh = _ReflectApply(_StringCharCodeAt, cssText, [j]) as number;
+          if (nextCh !== 0x22 && nextCh !== 0x27) {
+            const start = j;
+            while (j < rawLen) {
+              const ch = _ReflectApply(_StringCharCodeAt, cssText, [j]) as number;
+              if (ch === 0x5c) {
+                j += 2;
+                continue;
+              }
+              if (ch === 0x29 || ch === 0x7b || ch === 0x7d) break;
+              j++;
+            }
+            const rawInner = _ReflectApply(_StringSlice, cssText, [start, j]) as string;
+            const unescapedInner = (_ReflectApply(_StringIndexOf, rawInner, ["\\"]) as number) >= 0 ? unescapeCssText(rawInner) : rawInner;
+            pushUnique(unescapedInner);
+            i = j < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [j]) as number) === 0x29 ? j + 1 : j;
+            continue;
+          }
+        }
+        i += 4;
+        continue;
+      }
+    }
     if (c === 0x2f && i + 1 < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number) === 0x2a) {
       i += 2;
       while (i + 1 < rawLen) {
@@ -1232,46 +1442,72 @@ export function extractCssDataUrls(cssText: string): string[] {
     uPos = end + 1;
   }
 
-  // Pass 3: direct `data:` scan on unescaped text (handles unquoted custom properties / non-url() contexts).
-  if ((_ReflectApply(_StringIndexOf, lower, ["data:"]) as number) >= 0) {
+  // Pass 3: direct `data:` scan on unescaped text (and a WHATWG control-stripped copy so
+  // tab/newline/C0 obfuscation like `d\tata:` outside quoted strings is never missed).
+  let scanText = text;
+  let scanLower = lower;
+  let hasWhatwgCtrl = false;
+  for (let i = 0; i < len; i++) {
+    const ch = _ReflectApply(_StringCharCodeAt, text, [i]) as number;
+    if (ch <= 0x1f) {
+      hasWhatwgCtrl = true;
+      break;
+    }
+  }
+  if (hasWhatwgCtrl) {
+    let stripped = "";
+    let segStart = 0;
+    for (let i = 0; i < len; i++) {
+      const ch = _ReflectApply(_StringCharCodeAt, text, [i]) as number;
+      if (ch <= 0x1f) {
+        if (i > segStart) stripped += _ReflectApply(_StringSlice, text, [segStart, i]) as string;
+        segStart = i + 1;
+      }
+    }
+    if (len > segStart) stripped += _ReflectApply(_StringSlice, text, [segStart]) as string;
+    scanText = stripped;
+    scanLower = _ReflectApply(_StringToLowerCase, stripped, []) as string;
+  }
+  const scanLen = scanText.length;
+  if ((_ReflectApply(_StringIndexOf, scanLower, ["data:"]) as number) >= 0) {
     const isWs = (c: number): boolean => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
     const isDelim = (c: number): boolean =>
       c <= 0x20 || c === 0x22 || c === 0x27 || c === 0x28 || c === 0x2c || c === 0x3a || c === 0x3b || c === 0x3d;
     let pos = 0;
-    while (pos + 5 <= len) {
-      const idx = _ReflectApply(_StringIndexOf, lower, ["data:", pos]) as number;
+    while (pos + 5 <= scanLen) {
+      const idx = _ReflectApply(_StringIndexOf, scanLower, ["data:", pos]) as number;
       if (idx < 0) break;
-      const prev = idx > 0 ? (_ReflectApply(_StringCharCodeAt, text, [idx - 1]) as number) : 0x20;
+      const prev = idx > 0 ? (_ReflectApply(_StringCharCodeAt, scanText, [idx - 1]) as number) : 0x20;
       if (idx > 0 && !isDelim(prev)) {
         pos = idx + 5;
         continue;
       }
       let back = idx - 1;
-      while (back >= 0 && (_ReflectApply(_StringCharCodeAt, text, [back]) as number) <= 0x20) back--;
-      const nonWsPrev = back >= 0 ? (_ReflectApply(_StringCharCodeAt, text, [back]) as number) : -1;
+      while (back >= 0 && (_ReflectApply(_StringCharCodeAt, scanText, [back]) as number) <= 0x20) back--;
+      const nonWsPrev = back >= 0 ? (_ReflectApply(_StringCharCodeAt, scanText, [back]) as number) : -1;
       if (nonWsPrev === 0x22 || nonWsPrev === 0x27) {
         let end = idx + 5;
-        while (end < len) {
-          const ch = _ReflectApply(_StringCharCodeAt, text, [end]) as number;
+        while (end < scanLen) {
+          const ch = _ReflectApply(_StringCharCodeAt, scanText, [end]) as number;
           if (ch === nonWsPrev) break;
           end++;
         }
-        pushUnique(_ReflectApply(_StringSlice, text, [idx, end]) as string);
+        pushUnique(_ReflectApply(_StringSlice, scanText, [idx, end]) as string);
         pos = end + 1;
       } else if (nonWsPrev === 0x28) {
         let end = idx + 5;
-        while (end < len) {
-          const ch = _ReflectApply(_StringCharCodeAt, text, [end]) as number;
+        while (end < scanLen) {
+          const ch = _ReflectApply(_StringCharCodeAt, scanText, [end]) as number;
           if (ch === 0x29 || ch === 0x28 || ch === 0x22 || ch === 0x27 || ch === 0x7b || ch === 0x7d || isWs(ch)) break;
           end++;
         }
-        pushUnique(_ReflectApply(_StringSlice, text, [idx, end]) as string);
+        pushUnique(_ReflectApply(_StringSlice, scanText, [idx, end]) as string);
         pos = end;
       } else {
         let end = idx + 5;
         let seenComma = false;
-        while (end < len) {
-          const ch = _ReflectApply(_StringCharCodeAt, text, [end]) as number;
+        while (end < scanLen) {
+          const ch = _ReflectApply(_StringCharCodeAt, scanText, [end]) as number;
           if (ch === 0x2c) {
             seenComma = true;
             end++;
@@ -1290,7 +1526,7 @@ export function extractCssDataUrls(cssText: string): string[] {
           }
           end++;
         }
-        pushUnique(_ReflectApply(_StringSlice, text, [idx, end]) as string);
+        pushUnique(_ReflectApply(_StringSlice, scanText, [idx, end]) as string);
         pos = end;
       }
     }
@@ -1316,7 +1552,13 @@ export function assertSafeCssDataImages(cssText: string, label = "CSS image", ma
       throw new _RangeError(`${label} rejected: nested data:text/css URLs are not permitted.`);
     }
     const isRaster = isRasterImageSignature(decoded.bytes);
-    if (!isRaster && (decoded.isSvgMime || looksLikeSvgOrXml(decoded.bytes))) continue;
+    if (!isRaster && (decoded.isSvgMime || looksLikeSvgOrXml(decoded.bytes))) {
+      const svgCheck = inspectSvgPayload(decoded.bytes);
+      if (!svgCheck.ok) {
+        throw new _RangeError(`${label} rejected: ${svgCheck.reason}.`);
+      }
+      continue;
+    }
     if (!isRaster && !decoded.isImageMime) continue;
     const inspected = inspectEncodedImageDimensions(decoded.bytes, MAX_IMAGE_BLOB_BYTES);
     if (
@@ -1962,7 +2204,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       }
       return { ok: true };
     }
-    if (allowSvg && inspected.isSvg) return { ok: true };
+    if (allowSvg && inspected.isSvg) {
+      return inspectSvgPayload(bytes);
+    }
     return { ok: false, reason: inspected.reason };
   };
 
@@ -2038,7 +2282,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       throw new _RangeError(`${label} rejected: data:text/css URLs are not permitted.`);
     }
     const isRaster = isRasterImageSignature(decoded.bytes);
-    if (!isRaster && (decoded.isSvgMime || looksLikeSvgOrXml(decoded.bytes))) return;
+    if (!isRaster && (decoded.isSvgMime || looksLikeSvgOrXml(decoded.bytes))) {
+      const svgCheck = inspectSvgPayload(decoded.bytes);
+      if (!svgCheck.ok) {
+        throw new _RangeError(`${label} rejected: ${svgCheck.reason}.`);
+      }
+      return;
+    }
     if (!isRaster && !decoded.isImageMime) return;
     const check = isRasterBytesWithinLimit(decoded.bytes, true);
     if (!check.ok) {
@@ -2585,6 +2835,20 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return seq as unknown as BlobPart[];
   };
 
+  const classifyBlobHead = (
+    headBytes: Uint8Array,
+    mimeType: string,
+  ): "safe" | "svg" | "raster" => {
+    const lowerMime = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, mimeType, []), []) as string;
+    const isSvgMime = _ReflectApply(_StringStartsWith, lowerMime, ["image/svg"]) as boolean;
+    const isNonSvgImageMime =
+      (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) && !isSvgMime;
+    if (isRasterImageSignature(headBytes)) return "raster";
+    if (isSvgMime || looksLikeSvgOrXml(headBytes)) return "svg";
+    if (isNonSvgImageMime) return "raster";
+    return "safe";
+  };
+
   const classifyConstructedBlobParts = (
     rawParts: unknown,
     mimeType: string,
@@ -2660,7 +2924,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     // Pass 2: after all user coercions have finished, capture final bytes from all parts.
     const byteViews: Uint8Array[] = [];
     let totalBytes = 0;
-    const head32 = new _Uint8Array(32);
+    const headBuf = new _Uint8Array(SVG_PROBE_BYTES);
     let headLen = 0;
     for (let i = 0; i < cleanParts.length; i++) {
       let view = encodedStrings[i];
@@ -2673,23 +2937,40 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       }
       byteViews[byteViews.length] = view;
       totalBytes += view.byteLength;
-      if (headLen < 32 && view.byteLength > 0) {
-        const take = _MathMin(32 - headLen, view.byteLength);
-        for (let k = 0; k < take; k++) head32[headLen++] = view[k];
+      if (headLen < SVG_PROBE_BYTES && view.byteLength > 0) {
+        const take = _MathMin(SVG_PROBE_BYTES - headLen, view.byteLength);
+        _ReflectApply(_u8Set, headBuf, [take === view.byteLength ? view : _ReflectApply(_u8Subarray, view, [0, take]), headLen]);
+        headLen += take;
       }
     }
 
     if (totalBytes === 0) {
       return { cleanParts, verdict: "safe" };
     }
-    const lowerMime = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, mimeType, []), []) as string;
-    const isNonSvgImageMime =
-      (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) &&
-      !(_ReflectApply(_StringStartsWith, lowerMime, ["image/svg"]) as boolean);
     const headSlice =
-      headLen < 32 ? (_ReflectApply(_u8Subarray, head32, [0, headLen]) as Uint8Array) : head32;
-    if (!isRasterImageSignature(headSlice) && !isNonSvgImageMime) {
+      headLen < SVG_PROBE_BYTES ? (_ReflectApply(_u8Subarray, headBuf, [0, headLen]) as Uint8Array) : headBuf;
+    const headKind = classifyBlobHead(headSlice, mimeType);
+    if (headKind === "safe") {
       return { cleanParts, verdict: "safe" };
+    }
+    if (headKind === "svg") {
+      if (totalBytes > MAX_SVG_INSPECT_BYTES) {
+        return { cleanParts, verdict: "blocked" };
+      }
+      let svgBuf: Uint8Array;
+      if (byteViews.length === 1) {
+        svgBuf = byteViews[0];
+      } else {
+        svgBuf = new _Uint8Array(totalBytes);
+        let off = 0;
+        for (let i = 0; i < byteViews.length; i++) {
+          const v = byteViews[i];
+          _ReflectApply(_u8Set, svgBuf, [v, off]);
+          off += v.byteLength;
+        }
+      }
+      const svgCheck = inspectSvgPayload(svgBuf);
+      return { cleanParts, verdict: svgCheck.ok ? "safe" : "blocked" };
     }
     if (totalBytes > MAX_IMAGE_BLOB_BYTES) {
       return { cleanParts, verdict: "blocked" };
@@ -2699,8 +2980,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     if (byteViews.length === 1) {
       inspectBuf = byteViews[0];
     } else if (
-      (headLen >= 4 && head32[0] === 0x89 && head32[1] === 0x50 && head32[2] === 0x4e && head32[3] === 0x47) ||
-      (headLen >= 2 && head32[0] === 0x42 && head32[1] === 0x4d)
+      (headLen >= 4 && headBuf[0] === 0x89 && headBuf[1] === 0x50 && headBuf[2] === 0x4e && headBuf[3] === 0x47) ||
+      (headLen >= 2 && headBuf[0] === 0x42 && headBuf[1] === 0x4d)
     ) {
       // PNG IHDR (24 B) and BMP DIB header (26 B) live strictly in the first 64 bytes.
       const cap = _MathMin(totalBytes, 64);
@@ -2803,9 +3084,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                     ? [s]
                     : [];
             const sliced = _ReflectApply(_blobSlice, this, fwd) as Blob;
+            const retypedImage =
+              ct !== undefined &&
+              (_ReflectApply(_StringStartsWith, _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, ct, []), []), ["image/"]) as boolean);
             if (
               sliced &&
               typeof sliced === "object" &&
+              !retypedImage &&
               _ReflectApply(_WeakSetHas, blobRasterSafe, [this]) &&
               (s === undefined || s === 0) &&
               (e === undefined || (origSize >= 0 && e >= origSize))
@@ -2891,18 +3176,33 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               return b;
             }
             const mime = _blobTypeGet ? _String(_ReflectApply(_blobTypeGet, b, [])) : "";
-            const lowerMime = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, mime, []), []) as string;
-            const isNonSvgImageMime =
-              (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) &&
-              !(_ReflectApply(_StringStartsWith, lowerMime, ["image/svg"]) as boolean);
-            const headBlob = _ReflectApply(_blobSlice, b, [0, _MathMin(32, sz)]) as Blob;
+            const headBlob = _ReflectApply(_blobSlice, b, [0, _MathMin(SVG_PROBE_BYTES, sz)]) as Blob;
             const headP = _ReflectApply(_blobArrayBuffer, headBlob, []) as Promise<ArrayBuffer>;
             return _ReflectApply(_PromiseThen, headP, [
               (headAb: ArrayBuffer) => {
                 const headBytes = new _Uint8Array(headAb);
-                if (!isRasterImageSignature(headBytes) && !isNonSvgImageMime) {
+                const headKind = classifyBlobHead(headBytes, mime);
+                if (headKind === "safe") {
                   _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
                   return b;
+                }
+                if (headKind === "svg") {
+                  if (sz > MAX_SVG_INSPECT_BYTES) {
+                    _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
+                    return b;
+                  }
+                  const fullP = readBoundedBlobForInspect(b, MAX_SVG_INSPECT_BYTES, label);
+                  return _ReflectApply(_PromiseThen, fullP, [
+                    (fullBytes: Uint8Array) => {
+                      const svgCheck = inspectSvgPayload(fullBytes);
+                      applyBlobVerdict(b, svgCheck.ok ? "safe" : "blocked");
+                      return b;
+                    },
+                    () => {
+                      _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
+                      return b;
+                    },
+                  ]) as Promise<Blob>;
                 }
                 if (sz > MAX_IMAGE_BLOB_BYTES) {
                   _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
@@ -3733,26 +4033,27 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   };
   const validateElementAttrValue = (el: unknown, attrName: string, rawVal: unknown): string | null => {
     const lower = _ReflectApply(_StringToLowerCase, attrName, []) as string;
-    if (lower === "style") {
+    const colonIdx = _ReflectApply(_StringLastIndexOf, lower, [":"]) as number;
+    const localLower = colonIdx >= 0 ? (_ReflectApply(_StringSlice, lower, [colonIdx + 1]) as string) : lower;
+    if (localLower === "style") {
       const valStr = _String(rawVal);
       assertSafeCssDataImages(valStr, "Element style attribute", maxDim);
       return valStr;
     }
     if (
-      lower === "src" ||
-      lower === "srcset" ||
-      lower === "href" ||
-      lower === "xlink:href" ||
-      lower === "poster" ||
-      lower === "imagesrcset"
+      localLower === "src" ||
+      localLower === "srcset" ||
+      localLower === "href" ||
+      localLower === "poster" ||
+      localLower === "imagesrcset"
     ) {
       const valStr = _String(rawVal);
-      if (lower === "srcset" || lower === "imagesrcset") {
+      if (localLower === "srcset" || localLower === "imagesrcset") {
         assertSafeSrcsetValue(valStr, `Element ${lower} attribute`);
       } else {
         assertSafeDataImageUrl(valStr, `Element ${lower} attribute`);
       }
-      if (lower === "src" && hasNativeGetter(el, origImgNatWidthGet)) {
+      if (localLower === "src" && hasNativeGetter(el, origImgNatWidthGet)) {
         recordImgBlobSrc(el as object, valStr);
       }
       return valStr;
@@ -4239,11 +4540,23 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         ["maskBorder", "mask-border"],
         ["maskBorderSource", "mask-border-source"],
         ["webkitMask", "-webkit-mask"],
+        ["WebkitMask", "-webkit-mask"],
         ["webkitMaskImage", "-webkit-mask-image"],
+        ["WebkitMaskImage", "-webkit-mask-image"],
         ["webkitMaskBoxImage", "-webkit-mask-box-image"],
+        ["WebkitMaskBoxImage", "-webkit-mask-box-image"],
         ["webkitMaskBoxImageSource", "-webkit-mask-box-image-source"],
+        ["WebkitMaskBoxImageSource", "-webkit-mask-box-image-source"],
         ["webkitBoxReflect", "-webkit-box-reflect"],
+        ["WebkitBoxReflect", "-webkit-box-reflect"],
         ["webkitBorderImage", "-webkit-border-image"],
+        ["WebkitBorderImage", "-webkit-border-image"],
+        ["webkitClipPath", "-webkit-clip-path"],
+        ["WebkitClipPath", "-webkit-clip-path"],
+        ["webkitFilter", "-webkit-filter"],
+        ["WebkitFilter", "-webkit-filter"],
+        ["webkitShapeOutside", "-webkit-shape-outside"],
+        ["WebkitShapeOutside", "-webkit-shape-outside"],
         ["shapeOutside", "shape-outside"],
         ["filter", "filter"],
         ["backdropFilter", "backdrop-filter"],

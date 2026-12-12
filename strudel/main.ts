@@ -45,6 +45,40 @@ const _setTimeout = setTimeout.bind(globalThis);
 const _clearTimeout = clearTimeout.bind(globalThis);
 const _setInterval = setInterval.bind(globalThis);
 const _clearInterval = clearInterval.bind(globalThis);
+const _SetHas = Set.prototype.has;
+// Capture the native brand-checked Event `isTrusted` getter at module load (checking Event.prototype
+// first, then a fresh `new Event("x")` instance where Chromium exposes [LegacyUnforgeable] `isTrusted`).
+// Fails closed (returns false) if the native getter is unavailable or throws on a non-Event receiver.
+const _EventIsTrustedGet = (() => {
+  if (typeof Event === "undefined") return undefined;
+  const protoGet = _ObjectGetOwnPropertyDescriptor(Event.prototype, "isTrusted")?.get;
+  if (typeof protoGet === "function") return protoGet;
+  try {
+    const instGet = _ObjectGetOwnPropertyDescriptor(new Event("x"), "isTrusted")?.get;
+    if (typeof instGet === "function") return instGet;
+  } catch {
+    /* fail closed if Event cannot be instantiated */
+  }
+  return undefined;
+})();
+const isTrustedEvent = (event: Event): boolean => {
+  if (typeof _EventIsTrustedGet !== "function") return false;
+  try {
+    return _ReflectApply(_EventIsTrustedGet, event, []) === true;
+  } catch {
+    return false;
+  }
+};
+const _MessageEventSourceGet =
+  typeof MessageEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "source")?.get : undefined;
+const _MessageEventOriginGet =
+  typeof MessageEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "origin")?.get : undefined;
+const _MessageEventDataGet =
+  typeof MessageEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "data")?.get : undefined;
+const _PageTransitionPersistedGet =
+  typeof PageTransitionEvent !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(PageTransitionEvent.prototype, "persisted")?.get
+    : undefined;
 
 installUntrustedFrameSandbox({ label: "the Strudel frame", extraBlockedGlobals: ["initStrudel"] });
 installGraphicsAllocationGuards();
@@ -568,9 +602,16 @@ function dispose(): Promise<void> {
 }
 // A pagehide that will be restored from the back-forward cache must keep the engine alive.
 window.addEventListener("pagehide", (event) => {
-  if (!event.persisted) void dispose().catch(() => {});
+  if (!isTrustedEvent(event)) return;
+  const persisted = _PageTransitionPersistedGet
+    ? Boolean(_ReflectApply(_PageTransitionPersistedGet, event, []))
+    : event.persisted;
+  if (!persisted) void dispose().catch(() => {});
 });
-window.addEventListener("unload", () => void dispose().catch(() => {}));
+window.addEventListener("unload", (event) => {
+  if (!isTrustedEvent(event)) return;
+  void dispose().catch(() => {});
+});
 
 // Only the app may drive this frame: its file:// window in production or the
 // Vite dev server. The asset server's CSP frame-ancestors allows the same set,
@@ -578,10 +619,23 @@ window.addEventListener("unload", () => void dispose().catch(() => {}));
 const TRUSTED_PARENTS = new Set(["file://", "null", "http://localhost:1420", "http://127.0.0.1:1420"]);
 
 window.addEventListener("message", (event) => {
-  if (event.source !== parent || !TRUSTED_PARENTS.has(event.origin) || event.data?.channel !== "omnisynth-strudel") return;
-  if (DEV_PARENTS.has(event.origin)) replyOrigin = event.origin;
-  const { id, action, code, operation } = event.data;
-  if (!_isSafeInteger(id) || !_isSafeInteger(operation)) return;
+  if (!isTrustedEvent(event)) return;
+  const eventSource = _MessageEventSourceGet ? _ReflectApply(_MessageEventSourceGet, event, []) : event.source;
+  const eventOrigin = _MessageEventOriginGet ? (_ReflectApply(_MessageEventOriginGet, event, []) as string) : event.origin;
+  const eventData = (_MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, event, []) : event.data) as
+    | { channel?: unknown; id?: unknown; action?: unknown; code?: unknown; operation?: unknown }
+    | null
+    | undefined;
+  if (
+    eventSource !== parent ||
+    !(_ReflectApply(_SetHas, TRUSTED_PARENTS, [eventOrigin]) as boolean) ||
+    eventData?.channel !== "omnisynth-strudel"
+  ) {
+    return;
+  }
+  if (_ReflectApply(_SetHas, DEV_PARENTS, [eventOrigin]) as boolean) replyOrigin = eventOrigin;
+  const { id, action, code, operation } = eventData;
+  if (typeof id !== "number" || !_isSafeInteger(id) || typeof operation !== "number" || !_isSafeInteger(operation)) return;
   if (action === "dispose") {
     _ReflectApply(_PromiseThen, dispose(), [
       () => message({ type: "disposed", id, ok: true, audioContext: getAudioContext().state }),

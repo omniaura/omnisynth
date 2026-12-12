@@ -9,6 +9,7 @@
  * app's own Chromium (cli/electron-host.ts); everywhere else Playwright drives
  * its headless Chromium, installed into the user cache on first use.
  */
+import { randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -1383,6 +1384,22 @@ export function initScript(seed: number): string {
 /** The slice of a page the render code uses: evaluate a function with one JSON argument. */
 export type RenderPage = Pick<Page, "evaluate">;
 
+const renderPageTokens = new WeakMap<object, string>();
+
+/** Associate a per-page capability token with a RenderPage (Node/Electron host memory only). */
+export function registerRenderPageToken(page: RenderPage, token: string): void {
+  renderPageTokens.set(page as object, token);
+}
+
+/** Invoke a sealed `window.omnisynthRender` method from the trusted CLI host. */
+export function invokeRender<T = unknown>(page: RenderPage, method: string, ...args: unknown[]): Promise<T> {
+  const token = renderPageTokens.get(page as object) ?? "";
+  return page.evaluate(
+    ([t, m, a]) => window.omnisynthRender.invoke(t as string, m as string, a as unknown[]),
+    [token, method, args] as const,
+  ) as Promise<T>;
+}
+
 export interface RenderHost {
   page: RenderPage;
   stats: CacheStats;
@@ -1589,7 +1606,9 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
       page.on("pageerror", (error) => log(`page error: ${error.message}`));
       await page.goto(`${origin}/index.html`);
       await page.waitForFunction(() => document.title === "omnisynth-render-ready", undefined, { timeout: 30000 });
-      await page.evaluate(() => window.omnisynthRender.init());
+      const hostToken = randomBytes(24).toString("hex");
+      registerRenderPageToken(page, hostToken);
+      await page.evaluate((t) => window.omnisynthRender.init(t), hostToken);
       return page;
     };
     let used = false;
@@ -1652,7 +1671,7 @@ export async function fetchChannels(page: RenderPage, id: string, frames: number
     const out = new Float32Array(frames);
     for (let start = 0; start < frames; start += chunkFrames) {
       const length = Math.min(chunkFrames, frames - start);
-      const b64 = await page.evaluate(([i, ch, s, l]) => window.omnisynthRender.chunk(i as string, ch as number, s as number, l as number), [id, c, start, length] as const);
+      const b64 = await invokeRender<string>(page, "chunk", id, c, start, length);
       if (typeof b64 !== "string") throw new Error("render page returned non-string audio chunk");
       const maxB64Len = Math.ceil((length * 4) / 3) * 4 + 4;
       if (b64.length > maxB64Len) throw new Error(`render page audio chunk exceeds expected size (${b64.length} > ${maxB64Len})`);

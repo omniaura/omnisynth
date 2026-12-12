@@ -9,10 +9,11 @@
  * request answered from the sample cache (session protocol handlers), and a
  * fresh page per render.
  */
+import { randomBytes } from "node:crypto";
 import type { BrowserWindow as ElectronWindow, Session } from "electron";
 import { buildBudgetedResponse, createFetchMemoryBudget } from "../shared/net.ts";
 import { cachedFetch, MAX_CACHE_STATS_ENTRIES, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
-import { ensureRenderPage, initScript, isAllowedRenderNavUrl, serve, type HostOptions, type RenderHost, type RenderPage } from "./browser.ts";
+import { ensureRenderPage, initScript, isAllowedRenderNavUrl, registerRenderPageToken, serve, type HostOptions, type RenderHost, type RenderPage } from "./browser.ts";
 
 const ALLOWED_RENDER_REQUEST_SCHEMES = new Set(["http:", "https:", "data:", "blob:", "about:"]);
 
@@ -141,7 +142,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   ses.protocol.handle("https", handler);
 
   const windows = new Set<ElectronWindow>();
-  const openPage = async (): Promise<ElectronWindow> => {
+  const openPage = async (): Promise<{ win: ElectronWindow; page: RenderPage }> => {
     const win = new BrowserWindow({
       show: false,
       width: 640,
@@ -174,8 +175,10 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
       if (Date.now() > deadline) throw new Error("render page did not become ready within 30 s");
       await new Promise((r) => setTimeout(r, 25));
     }
-    await page.evaluate(() => window.omnisynthRender.init());
-    return win;
+    const hostToken = randomBytes(24).toString("hex");
+    registerRenderPageToken(page, hostToken);
+    await page.evaluate((t) => window.omnisynthRender.init(t), hostToken);
+    return { win, page };
   };
   const destroy = (win: ElectronWindow) => {
     if (!win.isDestroyed()) win.destroy();
@@ -196,22 +199,22 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     let current = await openPage();
     let used = false;
     const host: RenderHost = {
-      page: evaluator(current),
+      page: current.page,
       stats,
       async fresh() {
         if (used) {
-          const old = current;
+          const old = current.win;
           current = await openPage();
-          host.page = evaluator(current);
+          host.page = current.page;
           destroy(old);
         }
         used = true;
         return host.page;
       },
       async recover() {
-        const old = current;
+        const old = current.win;
         current = await openPage();
-        host.page = evaluator(current);
+        host.page = current.page;
         used = false;
         destroy(old);
       },

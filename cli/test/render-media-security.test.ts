@@ -47,18 +47,30 @@ function makeFakeHost(handlers: {
   check?: (arg: Record<string, unknown>) => unknown;
   chunk?: (id: string, channel: number, start: number, length: number) => unknown;
 }): RenderHost {
+  const dispatch = (method: string, args: unknown[]) => {
+    if (method === "renderStrudel") return handlers.renderStrudel ? handlers.renderStrudel(args[0] as Record<string, unknown>) : { ok: false, error: "unhandled", logs: [] };
+    if (method === "renderTone") return handlers.renderTone ? handlers.renderTone(args[0] as Record<string, unknown>) : { ok: false, error: "unhandled", logs: [] };
+    if (method === "check") return handlers.check ? handlers.check(args[0] as Record<string, unknown>) : { ok: false, error: "unhandled", logs: [] };
+    if (method === "chunk") {
+      const [id, ch, start, len] = args as [string, number, number, number];
+      if (handlers.chunk) return handlers.chunk(id, ch, start, len);
+      return Buffer.from(new Float32Array(len).buffer).toString("base64");
+    }
+    if (method === "release") return undefined;
+    throw new Error(`unexpected render method: ${method}`);
+  };
   const page: RenderPage = {
     evaluate: (async (fn: unknown, arg?: unknown) => {
       const src = String(fn);
-      if (src.includes("renderStrudel")) return handlers.renderStrudel ? handlers.renderStrudel(arg as Record<string, unknown>) : { ok: false, error: "unhandled", logs: [] };
-      if (src.includes("renderTone")) return handlers.renderTone ? handlers.renderTone(arg as Record<string, unknown>) : { ok: false, error: "unhandled", logs: [] };
-      if (src.includes(".check(")) return handlers.check ? handlers.check(arg as Record<string, unknown>) : { ok: false, error: "unhandled", logs: [] };
-      if (src.includes(".chunk(")) {
-        const [id, ch, start, len] = arg as [string, number, number, number];
-        if (handlers.chunk) return handlers.chunk(id, ch, start, len);
-        return Buffer.from(new Float32Array(len).buffer).toString("base64");
+      if (src.includes("omnisynthRender.invoke")) {
+        const [, method, args] = arg as [string, string, unknown[]];
+        return dispatch(method, args);
       }
-      if (src.includes(".release(")) return undefined;
+      if (src.includes("renderStrudel")) return dispatch("renderStrudel", [arg]);
+      if (src.includes("renderTone")) return dispatch("renderTone", [arg]);
+      if (src.includes(".check(")) return dispatch("check", [arg]);
+      if (src.includes(".chunk(")) return dispatch("chunk", arg as unknown[]);
+      if (src.includes(".release(")) return dispatch("release", [arg]);
       throw new Error(`unexpected evaluate call: ${src}`);
     }) as RenderPage["evaluate"],
   };
@@ -641,9 +653,14 @@ test("Tone song helpers, loadInput, checkStrudel isolation, and stale stem clean
   assert.equal(reseedDesc?.configurable, false);
   assert.equal(typeof reseedDesc?.value, "function");
 
-  // Render page locks window.omnisynthRender, uses Map/hasOwn for sound & pattern tables, and enforces check/chunk bounds.
+  // Render page locks window.omnisynthRender, seals it behind a per-page host capability token and non-re-entrant lock,
+  // caps stored results & aggregate frames, uses Map/hasOwn for sound & pattern tables, and enforces check/chunk bounds.
   const renderPageSrc = readFileSync(resolve("cli/render-page/main.ts"), "utf8");
   assert.match(renderPageSrc, /_ObjectDefineProperty\(window,\s*"omnisynthRender",\s*\{\s*value:\s*api,\s*writable:\s*false,\s*configurable:\s*false/);
+  assert.match(renderPageSrc, /let sealedHostToken:\s*string \| null = null/);
+  assert.match(renderPageSrc, /let hostOpDepth = 0/);
+  assert.match(renderPageSrc, /const MAX_PAGE_STORED_RESULTS = 2/);
+  assert.match(renderPageSrc, /const MAX_PAGE_STORED_FRAMES = MAX_PAGE_STEREO_FRAMES/);
   assert.match(renderPageSrc, /const pPatterns = new _Map<string, StrudelPattern>\(\)/);
   assert.match(renderPageSrc, /function lookupKnown/);
   assert.match(renderPageSrc, /MAX_PAGE_CHECK_HAPS/);

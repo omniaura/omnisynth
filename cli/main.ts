@@ -12,7 +12,7 @@ import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { encodeWav } from "./wav.ts";
 import { ArgError, bool, bpmToCps, formatHelp, list, num, parseArgs, parseMeter, str, type FlagSpecs } from "./args.ts";
 import { bridgeCall, bridgeGenerate, bridgeState, bridgeStatus, bridgeTools } from "./bridge-client.ts";
-import { inElectronMain, installPlaywrightChromium, openRenderHost, playwrightChromium } from "./browser.ts";
+import { inElectronMain, installPlaywrightChromium, invokeRender, openRenderHost, playwrightChromium } from "./browser.ts";
 import { doctorReport, formatDoctor } from "./doctor.ts";
 import { compose } from "./compose.ts";
 import { saveMemory } from "./ditto.ts";
@@ -429,7 +429,7 @@ async function run(argv: string[]): Promise<number> {
       if (input.kind === "tone") {
         const host = await openRenderHost({ seed, offline: true, log });
         try {
-          const instruments = ((await host.page.evaluate(() => window.omnisynthRender.toneInstruments())) as { all: string[] }).all;
+          const instruments = ((await invokeRender(host.page, "toneInstruments")) as { all: string[] }).all;
           // Same overrides as `render` for Tone songs (--bpm scales section tempos, --meter sets the song meter).
           let song = input.song;
           if (num(flags, "bpm") !== undefined) song = withSongTempo(song, num(flags, "bpm")!);
@@ -708,7 +708,7 @@ async function run(argv: string[]): Promise<number> {
       }
       const host = await openRenderHost({ offline: bool(flags, "offline"), log, allowUrl: renderUrlPolicy(banks), userSources: banks });
       try {
-        const r = (await host.page.evaluate((b) => window.omnisynthRender.listSounds({ banks: b }), banks)) as {
+        const r = (await invokeRender(host.page, "listSounds", { banks })) as {
           groups: Record<string, Array<{ name: string; variants?: number }>>;
           fromBanks: string[];
           tone: { all: string[] };

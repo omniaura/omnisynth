@@ -1537,6 +1537,20 @@ test("parseCritique runs in linear time on unclosed code fences, and describePcm
     /exceeds maximum of/,
   );
 
+  // 2b. CLI `describe` refuses truncated audio instead of silently reporting only the decoded prefix.
+  const descDir = makeTempDir("omnisynth-describe-trunc-");
+  const prevAnalyzeMax = process.env.OMNISYNTH_ANALYZE_MAX_SECONDS;
+  try {
+    process.env.OMNISYNTH_ANALYZE_MAX_SECONDS = "1";
+    const twoSecWav = join(descDir, "two-sec.wav");
+    writeFileSync(twoSecWav, encodeWav([new Float32Array(8000 * 2).fill(0.1)], 8000, 16));
+    assert.equal(await cliMain(["describe", twoSecWav, "--quiet"]), 1, "describe must reject truncated audio instead of reporting partial prefix");
+  } finally {
+    if (prevAnalyzeMax === undefined) delete process.env.OMNISYNTH_ANALYZE_MAX_SECONDS;
+    else process.env.OMNISYNTH_ANALYZE_MAX_SECONDS = prevAnalyzeMax;
+    rmSync(descDir, { recursive: true, force: true });
+  }
+
   // 3. O(1)-memory rmsEnvelope matches exact RMS for both direct (win <= 4*step) and sliding (win > 4*step) modes.
   const sr = 1000;
   const x = Float32Array.from({ length: 1000 }, (_, i) => (i < 500 ? 0.5 : 0.25));

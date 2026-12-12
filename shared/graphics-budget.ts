@@ -3274,23 +3274,26 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   };
 
   if (origStructuredClone) {
+    const detachValidatedTransfers = (safeTransfer: unknown[] | undefined): void => {
+      if (!safeTransfer || safeTransfer.length === 0) return;
+      _ReflectApply(origStructuredClone, globalThis, [null, { transfer: safeTransfer }]);
+    };
+
     const guardedStructuredClone = function structuredClone(value: unknown, options?: unknown): unknown {
-      let cleanOpts: { transfer?: unknown[] } | undefined;
+      let safeTransfer: unknown[] | undefined;
       if (options !== undefined && options !== null) {
         if (typeof options !== "object") {
           throw new _TypeError("structuredClone options must be an object.");
         }
         const rawTransfer = (options as { transfer?: unknown }).transfer;
         if (rawTransfer !== undefined) {
-          cleanOpts = { transfer: extractSafeTransferList(rawTransfer, "structuredClone") };
+          safeTransfer = extractSafeTransferList(rawTransfer, "structuredClone");
         }
       }
-      const cloned = _ReflectApply(
-        origStructuredClone,
-        globalThis,
-        cleanOpts ? [value, cleanOpts] : [value],
-      );
+      // Clone without detaching transferables first so validation failures leave caller buffers attached.
+      const cloned = _ReflectApply(origStructuredClone, globalThis, [value]);
       inspectClonedGraph(cloned, "structuredClone", false);
+      detachValidatedTransfers(safeTransfer);
       return cloned;
     };
 
@@ -3338,12 +3341,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               }
             }
             const safeTransfer = extractSafeTransferList(rawTransfer, "MessagePort.postMessage");
-            const cloned = _ReflectApply(
-              origStructuredClone,
-              globalThis,
-              safeTransfer ? [message, { transfer: safeTransfer }] : [message],
-            );
+            // Clone without transfer first so rejected messages never detach caller buffers.
+            const cloned = _ReflectApply(origStructuredClone, globalThis, [message]);
             const outBuffers = inspectClonedGraph(cloned, "MessagePort.postMessage", true);
+            detachValidatedTransfers(safeTransfer);
             return _ReflectApply(
               origMpPost,
               this,
@@ -3382,12 +3383,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             targetOrigin = _String(targetOriginOrOptions);
           }
           const safeTransfer = extractSafeTransferList(rawTransfer, "window.postMessage");
-          const cloned = _ReflectApply(
-            origStructuredClone,
-            globalThis,
-            safeTransfer ? [message, { transfer: safeTransfer }] : [message],
-          );
+          // Clone without transfer first so rejected messages never detach caller buffers.
+          const cloned = _ReflectApply(origStructuredClone, globalThis, [message]);
           const outBuffers = inspectClonedGraph(cloned, "window.postMessage", true);
+          detachValidatedTransfers(safeTransfer);
           if (usedOptionsObj) {
             const cleanPostOpts: { targetOrigin?: string; transfer?: ArrayBuffer[] } = {};
             if (targetOrigin !== undefined) cleanPostOpts.targetOrigin = targetOrigin;

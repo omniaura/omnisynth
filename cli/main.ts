@@ -697,6 +697,9 @@ async function run(argv: string[]): Promise<number> {
     case "describe": {
       const file = needFile(positionals[0], "audio file");
       const audio = decodeAudioFile(file);
+      if (audio.truncated) {
+        throw new Error(`${file}: audio was truncated to ${audio.analyzedSeconds} s; increase OMNISYNTH_ANALYZE_MAX_SECONDS to describe the full file`);
+      }
       const report = describePcm(audio.channels, audio.sampleRate, file);
       out(json, report, () => formatDescribe(report));
       return 0;

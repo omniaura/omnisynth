@@ -10,6 +10,8 @@ import { join } from "node:path";
 import vm from "node:vm";
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import {
+  BridgeBodyBudgetError,
+  BridgeBodyTooLargeError,
   buildBoundedChatBody,
   buildBudgetedHttpsResponse,
   buildLoginEnvCommand,
@@ -17,6 +19,7 @@ import {
   clampDeviceLoginTiming,
   classifyDesktopHttpsRequest,
   computeInlineAttachmentBytes,
+  createBridgeBodyBudget,
   createPinnedHttpsBudget,
   extractBundledCliArgs,
   fetchPinnedPublicHttps,
@@ -36,6 +39,7 @@ import {
   MAX_DEEP_LINK_PROMPT_CHARS,
   MAX_DEEP_LINK_SOURCE_CHARS,
   MAX_DEEP_LINK_URL_BYTES,
+  MAX_TOTAL_ATTACHMENT_BYTES,
   parseCodexConfig,
   parseEnvNullSeparated,
   parseGenerateDeepLink,
@@ -6005,6 +6009,95 @@ test("estimateEncodedAudioSamples bounds stream-parsed MP4 audio (MP3/ESDS 0x69/
   const smallEst = estimateEncodedAudioSamples(smallMp3, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
   assert.ok(smallEst.ok && smallEst.samples >= 450_000, `expected conservative byte-rate estimate >= 450k, got ${JSON.stringify(smallEst)}`);
 
+  // Real concatenated-frame MP3-in-MP4 bomb in mdat (1 stsz sample of 400 KB filled with 16,666 x 24B MPEG-2.5 24kHz frames).
+  const mpeg25Frame24 = new Uint8Array(24);
+  mpeg25Frame24[0] = 0xff;
+  mpeg25Frame24[1] = 0xe3; // MPEG-2.5 Layer III, no CRC
+  mpeg25Frame24[2] = 0x18; // bitrate index 1 (8 kbps), sampleRate index 2 (24 kHz? Wait: MPEG-2.5 idx 0=11025, 1=12000, 2=8000; use MPEG-2 24kHz = 0xf3, 0x14!)
+  mpeg25Frame24[1] = 0xf3; // MPEG-2 Layer III, no CRC
+  mpeg25Frame24[2] = 0x18; // bitrate idx 1 (8 kbps), sr idx 2 (16 kHz -> 36B); use sr idx 1 (24 kHz -> 24B = 0x14)
+  mpeg25Frame24[2] = 0x14; // 8 kbps, 24 kHz -> frameSize = floor(72*8000/24000) = 24 bytes, 576 samples
+  mpeg25Frame24[3] = 0x00; // stereo
+  const bombMdat = new Uint8Array(16_666 * 24);
+  for (let i = 0; i < 16_666; i++) bombMdat.set(mpeg25Frame24, i * 24);
+  const realMp3Bomb = cat(makeStreamMp4("mp4a", bombMdat.length, 0x6b), box("mdat", bombMdat));
+  assert.equal(
+    estimateEncodedAudioSamples(realMp3Bomb, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok,
+    false,
+    "single-stsz MP3-in-MP4 containing 16,666 concatenated 24B MPEG-2 frames in mdat must be rejected",
+  );
+
+  // Legitimate 1-minute 128 kbps stereo 48 kHz MP3-in-MP4 (2,500 x 384B frames in mdat = 5,760,000 samples) must PASS.
+  const mp3Frame384 = new Uint8Array(384);
+  mp3Frame384[0] = 0xff;
+  mp3Frame384[1] = 0xfb; // MPEG-1 Layer III, no CRC
+  mp3Frame384[2] = 0x94; // 128 kbps (idx 9), 48 kHz (idx 1) -> floor(144*128000/48000) = 384 bytes
+  mp3Frame384[3] = 0x00; // stereo
+  const mp3MinuteMdat = new Uint8Array(2500 * 384);
+  for (let i = 0; i < 2500; i++) mp3MinuteMdat.set(mp3Frame384, i * 384);
+  const makeRealisticStreamMp4 = (fourcc: string, srHz: number, ch: number, frameBytes: number, frameCount: number, spp: number, mdatBody: Uint8Array, esdsOti?: number) => {
+    const entryHdr = new Uint8Array(28);
+    entryHdr[7] = 1;
+    entryHdr[17] = ch;
+    entryHdr[24] = (srHz >>> 8) & 0xff;
+    entryHdr[25] = srHz & 0xff;
+    const esds =
+      esdsOti !== undefined
+        ? box("esds", new Uint8Array([0, 0, 0, 0, 0x03, 19, 0, 1, 0, 0x04, 13, esdsOti, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+        : new Uint8Array(0);
+    const stsd = box("stsd", cat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), box(fourcc, cat(entryHdr, esds))));
+    const stts = box("stts", cat(u32(0), u32(1), u32(frameCount), u32(spp)));
+    const stsz = box("stsz", cat(u32(0), u32(frameBytes), u32(frameCount)));
+    const mdhd = box("mdhd", cat(u32(0), u32(0), u32(0), u32(srHz), u32(frameCount * spp), u32(0)));
+    const hdlr = box("hdlr", cat(u32(0), u32(0), enc("soun"), new Uint8Array(12)));
+    return cat(
+      box("ftyp", enc("isom\0\0\0\0isom")),
+      box("moov", box("trak", box("mdia", cat(mdhd, hdlr, box("minf", box("stbl", cat(stsd, stts, stsz))))))),
+      box("mdat", mdatBody),
+    );
+  };
+  const validMp3Minute = makeRealisticStreamMp4("mp4a", 48000, 2, 384, 2500, 1152, mp3MinuteMdat, 0x6b);
+  const validMp3Est = estimateEncodedAudioSamples(validMp3Minute, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.ok(
+    validMp3Est.ok && validMp3Est.samples === 2500 * 1152 * 2,
+    `valid 1-minute 128 kbps stereo MP3-in-MP4 must pass with 5.76M samples, got ${JSON.stringify(validMp3Est)}`,
+  );
+
+  // Legitimate 1-minute 384 kbps 5.1 48 kHz AC-3-in-MP4 (1,875 x 1,536B frames = 17,280,000 samples) must PASS.
+  const ac3Frame1536 = new Uint8Array(1536);
+  ac3Frame1536[0] = 0x0b;
+  ac3Frame1536[1] = 0x77;
+  ac3Frame1536[4] = 28; // fscod=0 (48 kHz), frmsizecod=28 (384 kbps -> 768 words = 1536 bytes)
+  ac3Frame1536[5] = 8 << 3; // bsid=8 (standard AC-3)
+  ac3Frame1536[6] = 7 << 5; // acmod=7 (5 channels + LFE <= 6)
+  const ac3MinuteMdat = new Uint8Array(1875 * 1536);
+  for (let i = 0; i < 1875; i++) ac3MinuteMdat.set(ac3Frame1536, i * 1536);
+  const validAc3Minute = makeRealisticStreamMp4("ac-3", 48000, 6, 1536, 1875, 1536, ac3MinuteMdat);
+  const validAc3Est = estimateEncodedAudioSamples(validAc3Minute, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.ok(
+    validAc3Est.ok && validAc3Est.samples === 1875 * 1536 * 6,
+    `valid 1-minute 384 kbps 5.1 AC-3-in-MP4 must pass with 17.28M samples, got ${JSON.stringify(validAc3Est)}`,
+  );
+
+  // Legitimate 1-minute 256 kbps 5.1 48 kHz E-AC-3-in-MP4 (1,875 x 1,024B frames = 17,280,000 samples) must PASS.
+  const eac3Frame1024 = new Uint8Array(1024);
+  eac3Frame1024[0] = 0x0b;
+  eac3Frame1024[1] = 0x77;
+  // frmsiz = 511 -> (511 + 1) * 2 = 1024 bytes -> 0x01, 0xff
+  eac3Frame1024[2] = 0x01;
+  eac3Frame1024[3] = 0xff;
+  // fscod=0 (48 kHz), numblkscod=3 (6 blocks = 1536 samples), acmod=7 (5 ch), lfeon=1 -> 6 ch
+  eac3Frame1024[4] = (0 << 6) | (3 << 4) | (7 << 1) | 1;
+  eac3Frame1024[5] = 16 << 3; // bsid=16 (E-AC-3)
+  const eac3MinuteMdat = new Uint8Array(1875 * 1024);
+  for (let i = 0; i < 1875; i++) eac3MinuteMdat.set(eac3Frame1024, i * 1024);
+  const validEac3Minute = makeRealisticStreamMp4("ec-3", 48000, 6, 1024, 1875, 1536, eac3MinuteMdat);
+  const validEac3Est = estimateEncodedAudioSamples(validEac3Minute, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.ok(
+    validEac3Est.ok && validEac3Est.samples === 1875 * 1536 * 6,
+    `valid 1-minute 256 kbps 5.1 E-AC-3-in-MP4 must pass with 17.28M samples, got ${JSON.stringify(validEac3Est)}`,
+  );
+
   // Legitimate single-frame AAC-in-MP4 (ESDS 0x40 with ASC) with a normal packet size still succeeds.
   const aacEsds = box(
     "esds",
@@ -6068,6 +6161,22 @@ test("createLiveCycleOnsetTracker rejects out-of-window whole.begin cycle sprayi
   // Far-past onset bucket with hasOnset() === true must also fail closed.
   const pastSpray = [{ whole: { begin: -50 }, hasOnset: () => true }];
   assert.equal(tracker.recordTick(10.0, pastSpray, 256, 10.5), false, "far-past onset whole.begin must be rejected");
+
+  // Multi-cycle queryArc(0, 16) must accept valid onsets throughout the full requested window (e.g. cycle 6)
+  // while still rejecting onsets outside [start - 1, end + 1].
+  const multiTracker = createLiveCycleOnsetTracker(4096);
+  const multiCycleHaps = [
+    { whole: { begin: 0.5 }, hasOnset: () => true },
+    { whole: { begin: 6.25 }, hasOnset: () => true },
+    { whole: { begin: 15.75 }, hasOnset: () => true },
+  ];
+  assert.equal(multiTracker.recordTick(0, multiCycleHaps, 256, 16), true, "valid multi-cycle onsets inside [0, 16) must be accepted");
+  assert.equal(multiTracker.cycleTotal(6), 1);
+  assert.equal(
+    multiTracker.recordTick(0, [{ whole: { begin: 50 }, hasOnset: () => true }], 256, 16),
+    false,
+    "onset outside [0, 16) window must still be rejected",
+  );
 });
 
 test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloning/transfer via structuredClone and postMessage", async () => {
@@ -6078,6 +6187,7 @@ test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloni
   const probeOut = execFileSync(
     process.execPath,
     [
+      "--input-type=module",
       "--experimental-strip-types",
       "-e",
       `
@@ -6114,11 +6224,16 @@ test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloni
       globalThis.OffscreenCanvas = FakeOffscreenCanvas;
       globalThis.ImageData = FakeImageData;
       globalThis.MessagePort = FakeMessagePort;
-      globalThis.structuredClone = function nativeClone(val) {
+      const realStructuredClone = globalThis.structuredClone;
+      globalThis.structuredClone = function nativeClone(val, opts) {
+        if (opts && opts.transfer && opts.transfer.length > 0) {
+          // Detach real ArrayBuffers via Node's native structuredClone just like Chromium does.
+          realStructuredClone(null, { transfer: opts.transfer.filter((x) => x instanceof ArrayBuffer) });
+        }
         if (val instanceof FakeImageBitmap) return new FakeImageBitmap(val.width, val.height);
         if (val instanceof FakeOffscreenCanvas) return new FakeOffscreenCanvas(val.width, val.height);
         if (val instanceof FakeImageData) return new FakeImageData(val.width, val.height);
-        if (Array.isArray(val)) return val.map(nativeClone);
+        if (Array.isArray(val)) return val.map((x) => nativeClone(x));
         if (val && typeof val === "object") {
           if (val instanceof ArrayBuffer) return val.slice(0);
           if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength));
@@ -6149,15 +6264,30 @@ test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloni
       const port = new MessagePort();
       mustThrow(() => port.postMessage({ bm }), "MessagePort.postMessage(bm)");
       mustThrow(() => port.postMessage({ ok: 1 }, [bm]), "MessagePort.postMessage(transfer bm)");
+      // Rejected MessagePort / window.postMessage / structuredClone must NOT detach caller transferables.
+      const keepPortBuf = new ArrayBuffer(16);
+      mustThrow(() => port.postMessage({ bm, buf: keepPortBuf }, [keepPortBuf]), "MessagePort.postMessage(bm + transfer buf)");
+      if (keepPortBuf.byteLength !== 16) throw new Error("rejected MessagePort.postMessage detached caller buffer");
+      if (portCalls.length !== 0) throw new Error("rejected MessagePort.postMessage delivered message");
+      const keepWinBuf = new ArrayBuffer(16);
+      mustThrow(() => globalThis.postMessage({ bm, buf: keepWinBuf }, "*", [keepWinBuf]), "window.postMessage(bm + transfer buf)");
+      if (keepWinBuf.byteLength !== 16) throw new Error("rejected window.postMessage detached caller buffer");
+      const keepScBuf = new ArrayBuffer(16);
+      mustThrow(() => structuredClone({ bm, buf: keepScBuf }, { transfer: [keepScBuf] }), "structuredClone(bm + transfer buf)");
+      if (keepScBuf.byteLength !== 16) throw new Error("rejected structuredClone detached caller buffer");
       mustThrow(() => globalThis.postMessage({ bm }, "*"), "window.postMessage(bm)");
       mustThrow(() => globalThis.postMessage({ ok: 1 }, { targetOrigin: "*", transfer: [oc] }), "window.postMessage(opts transfer oc)");
+      // Valid transfer detaches caller buffer and delivers the message.
+      const sendBuf = new ArrayBuffer(8);
+      new Uint8Array(sendBuf).set([1, 2, 3, 4, 5, 6, 7, 8]);
+      port.postMessage({ cmd: "tick", buf: sendBuf }, [sendBuf]);
+      if (sendBuf.byteLength !== 0) throw new Error("valid MessagePort.postMessage did not detach transferred buffer");
       // Plain data and TypedArrays must still work cleanly across structuredClone, MessagePort, and window.postMessage.
       const plain = structuredClone({ a: 42, buf: new Uint8Array([1, 2, 3]) });
       if (plain.a !== 42 || plain.buf[2] !== 3) throw new Error("plain structuredClone broke");
-      port.postMessage({ cmd: "tick", data: new Uint8Array([7, 8]) });
       globalThis.postMessage({ hello: "world" }, "*");
       if (portCalls.length !== 1 || winCalls.length !== 1) throw new Error("valid postMessage broke");
-      if (closedCount < 4) throw new Error("expected cloned ImageBitmaps to be closed before throwing, got " + closedCount);
+      if (closedCount < 6) throw new Error("expected cloned ImageBitmaps to be closed before throwing, got " + closedCount);
       console.log("OK:" + closedCount);
       `,
     ],
@@ -6242,7 +6372,7 @@ base_url = "https://gateway.example/v1"
 `;
   assert.deepEqual(parseCodexConfig(badQuoted), { model: undefined });
 
-  // Backslash-escaped quoted key in provider table must fail closed so it cannot hide env_key.
+  // Backslash-escaped quoted key decoding to env_key must fail closed so it cannot hide env_key.
   const escapedKey = `
 model_provider = "custom"
 [model_providers.custom]
@@ -6250,4 +6380,51 @@ base_url = "https://gateway.example/v1"
 "env\\u005fkey" = "HIDDEN_KEY"
 `;
   assert.deepEqual(parseCodexConfig(escapedKey), { model: undefined });
+
+  // Unrelated escaped quoted key after a valid env_key must NOT invalidate the provider configuration.
+  const unrelatedEscaped = `
+model_provider = "custom"
+[model_providers.custom]
+base_url = "https://gateway.example/v1"
+env_key = "VALID_KEY"
+"my\\u0020note" = "hello"
+`;
+  assert.deepEqual(parseCodexConfig(unrelatedEscaped), {
+    baseUrl: "https://gateway.example/v1",
+    envKey: "VALID_KEY",
+    model: undefined,
+  });
+});
+
+test("createBridgeBodyBudget distinguishes route 413 oversize from aggregate 429 capacity and caps total attachments at 50 MiB", async () => {
+  assert.equal(MAX_TOTAL_ATTACHMENT_BYTES, 50 * 1024 * 1024);
+
+  const budget = createBridgeBodyBudget(4, 100);
+  const makeReq = (headers: Record<string, string> = {}) => {
+    const emitter = new EventEmitter() as unknown as IncomingMessage;
+    (emitter as { headers: Record<string, string> }).headers = headers;
+    return emitter;
+  };
+
+  // 1. Individually oversized request -> BridgeBodyTooLargeError (mapped to 413).
+  const bigReq = makeReq();
+  const bigPromise = budget.readJson(bigReq, 50);
+  bigReq.emit("data", Buffer.alloc(60, 0x61));
+  await assert.rejects(() => bigPromise, BridgeBodyTooLargeError);
+
+  // 2. Two individually valid requests whose combined in-flight bytes exceed the shared 100-byte budget
+  // -> second request receives retryable BridgeBodyBudgetError (mapped to 429), not BridgeBodyTooLargeError.
+  const req1 = makeReq();
+  const req2 = makeReq();
+  const p1 = budget.readJson(req1, 80);
+  req1.emit("data", Buffer.from('{"a":"' + "x".repeat(60)));
+  const p2 = budget.readJson(req2, 80);
+  req2.emit("data", Buffer.from('{"b":"' + "y".repeat(40)));
+  await assert.rejects(() => p2, BridgeBodyBudgetError);
+  req1.emit("data", Buffer.from('"}'));
+  req1.emit("end");
+  const parsed1 = (await p1) as { a: string };
+  assert.equal(parsed1.a.length, 60);
+  assert.equal(budget.activeReads(), 0);
+  assert.equal(budget.inflightBytes(), 0);
 });

@@ -97,9 +97,15 @@ const bridge = new Bridge({
   window: () => win,
   readAttachments: (paths) => {
     const out: Attachment[] = [];
+    const skipped: string[] = [];
     let remaining = MAX_TOTAL_ATTACHMENT_BYTES;
     for (const p of paths) {
-      if (remaining <= 0) break;
+      if (remaining <= 0) {
+        skipped.push(
+          `${basename(p)}: total attachment size exceeds ${Math.round(MAX_TOTAL_ATTACHMENT_BYTES / 1024 / 1024)} MB`,
+        );
+        continue;
+      }
       try {
         // Bridge grants always hold canonical realPath values re-verified right before read;
         // refuse symlinks here to close any TOCTOU swap window between consent and openSync.
@@ -108,9 +114,16 @@ const bridge = new Bridge({
           remaining = Math.max(0, remaining - a.size);
           out.push(a);
         }
-      } catch {
-        /* skip unreadable or over-budget file */
+      } catch (error) {
+        skipped.push(errorMessage(error));
       }
+    }
+    if (skipped.length && win && !win.isDestroyed()) {
+      void dialog.showMessageBox(win, {
+        type: "warning",
+        message: skipped.length === 1 ? "A file was not attached" : `${skipped.length} files were not attached`,
+        detail: skipped.join("\n"),
+      });
     }
     return out;
   },

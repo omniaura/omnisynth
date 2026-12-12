@@ -40,6 +40,17 @@ const pending = new Map<number, { operation: number; resolve: (state: unknown) =
 const MIN_FRAME_TOKEN_LEN = 16;
 const ALLOWED_AUDIO_CONTEXT_STATES = new Set(["uninitialized", "suspended", "running", "closed"]);
 
+export function createUnexpectedLoadHandler(onUnexpectedLoad: () => void): () => void {
+  let loadCount = 0;
+  let triggered = false;
+  return () => {
+    loadCount++;
+    if (loadCount <= 1 || triggered) return;
+    triggered = true;
+    onUnexpectedLoad();
+  };
+}
+
 export function createStrudelMessageReceiver(opts: {
   getSource: () => MessageEventSource | null;
   expectedOrigin: string;
@@ -47,33 +58,21 @@ export function createStrudelMessageReceiver(opts: {
   onInitError: (errorMessage: string) => void;
   onMeter: (data: Record<string, unknown>) => void;
   onReply: (data: Record<string, unknown>) => void;
-  onReloadReady?: (token: string) => void;
-}): { receive: (event: MessageEvent) => void; resetForReload: () => void } {
+}): (event: MessageEvent) => void {
   let boundToken: string | null = null;
   let settled = false;
-  let reloading = false;
-  const resetForReload = () => {
-    // Only invoked by the parent's trusted `iframe` `load` event after a real document reload;
-    // untrusted iframe code cannot synthesize this call via postMessage.
-    if (!settled) return;
-    boundToken = null;
-    reloading = true;
-  };
-  const receive = (event: MessageEvent) => {
+  return (event: MessageEvent) => {
     if (event.source !== opts.getSource() || event.origin !== opts.expectedOrigin || event.data?.channel !== "omnisynth-strudel") {
       return;
     }
     const data = event.data as Record<string, unknown>;
     if (data.type === "ready") {
-      // One-time bootstrap handshake (or one-time rebind strictly after a trusted iframe document reload).
-      if (settled && !reloading) return;
+      // Strictly one-time bootstrap handshake; never rebind an existing iframe's token.
+      if (settled) return;
       if (typeof data.token !== "string" || data.token.length < MIN_FRAME_TOKEN_LEN) return;
-      const wasReload = reloading;
       settled = true;
-      reloading = false;
       boundToken = data.token;
-      if (wasReload) opts.onReloadReady?.(data.token);
-      else opts.onReady(data.token);
+      opts.onReady(data.token);
       return;
     }
     if (data.type === "init-error") {
@@ -83,7 +82,7 @@ export function createStrudelMessageReceiver(opts: {
       opts.onInitError(typeof data.error === "string" ? data.error.slice(0, 2000) : "unknown error");
       return;
     }
-    if (!settled || reloading || boundToken === null || typeof data.token !== "string" || data.token !== boundToken) {
+    if (!settled || boundToken === null || typeof data.token !== "string" || data.token !== boundToken) {
       return;
     }
     if (data.type === "meter") {
@@ -94,7 +93,6 @@ export function createStrudelMessageReceiver(opts: {
       opts.onReply(data);
     }
   };
-  return { receive, resetForReload };
 }
 
 function update(value: Record<string, unknown>): void {
@@ -125,23 +123,27 @@ async function initialize(): Promise<void> {
     frame.setAttribute("aria-hidden", "true");
     const iframe = frame;
     await new Promise<void>((resolve, reject) => {
+      let initSettled = false;
       const timer = setTimeout(() => {
+        if (initSettled) return;
+        initSettled = true;
         window.removeEventListener("message", receive);
         iframe.removeEventListener("load", onFrameLoad);
         reject(new Error("Strudel engine did not initialize."));
       }, 15000);
-      const { receive, resetForReload } = createStrudelMessageReceiver({
+      const receive = createStrudelMessageReceiver({
         getSource: () => iframe.contentWindow,
         expectedOrigin: origin,
         onReady: (token) => {
+          if (initSettled) return;
+          initSettled = true;
           clearTimeout(timer);
           frameToken = token;
           resolve();
         },
-        onReloadReady: (token) => {
-          if (frame === iframe) frameToken = token;
-        },
         onInitError: (errMsg) => {
+          if (initSettled) return;
+          initSettled = true;
           clearTimeout(timer);
           window.removeEventListener("message", receive);
           iframe.removeEventListener("load", onFrameLoad);
@@ -160,21 +162,24 @@ async function initialize(): Promise<void> {
           else call.reject(new Error(typeof data.error === "string" ? data.error.slice(0, 2000) : "Strudel evaluation failed."));
         },
       });
-      let loadCount = 0;
-      const onFrameLoad = () => {
-        loadCount++;
-        if (loadCount <= 1 || frame !== iframe) return;
-        // A real document reload inside the pinned iframe emits a fresh capability token.
-        // Fail any in-flight requests from the previous document promptly and allow one fresh `ready` rebind.
-        frameToken = null;
-        resetForReload();
-        const reloadErr = new Error("Strudel frame reloaded.");
-        for (const call of pending.values()) {
-          clearTimeout(call.timer);
-          call.reject(reloadErr);
+      const onFrameLoad = createUnexpectedLoadHandler(() => {
+        if (frame !== iframe) return;
+        const navErr = new Error("Strudel frame navigated unexpectedly; resetting.");
+        if (!initSettled) {
+          initSettled = true;
+          clearTimeout(timer);
+          window.removeEventListener("message", receive);
+          iframe.removeEventListener("load", onFrameLoad);
+          reject(navErr);
+          return;
         }
-        pending.clear();
-      };
+        // Never rebind the channel token after an unexpected reload/navigation: under the frame CSP
+        // (`script-src ... blob:`) with `allow-same-origin`, untrusted code could navigate to a
+        // same-origin `blob:` HTML document and post a forged `ready`. Tear down the iframe
+        // immediately and reject pending calls so the next command creates a fresh iframe from the
+        // parent-controlled `src` with a new one-time handshake.
+        resetFrame(iframe, revision, navErr, true);
+      });
       iframe.addEventListener("load", onFrameLoad);
       window.addEventListener("message", receive);
       removeListener = () => {
@@ -189,7 +194,7 @@ async function initialize(): Promise<void> {
   catch (error) { removeListener(); frame?.remove(); frame = null; frameToken = null; ready = null; throw error; }
 }
 
-function resetFrame(ownedFrame: HTMLIFrameElement | null, operation: number, reason: Error): void {
+function resetFrame(ownedFrame: HTMLIFrameElement | null, operation: number, reason: Error, immediate = false): void {
   if (!ownedFrame || frame !== ownedFrame || revision !== operation) return;
   for (const call of pending.values()) {
     clearTimeout(call.timer);
@@ -200,32 +205,36 @@ function resetFrame(ownedFrame: HTMLIFrameElement | null, operation: number, rea
   const ownedOrigin = origin;
   const ownedToken = frameToken;
   frameToken = null;
-  const id = ++nextID;
-  let removed = false;
-  const finish = () => {
-    if (removed) return;
-    removed = true;
-    clearTimeout(timer);
-    window.removeEventListener("message", receive);
+  if (immediate) {
     ownedFrame.remove();
-  };
-  const receive = (event: MessageEvent) => {
-    if (
-      event.source === ownedFrame.contentWindow &&
-      event.origin === ownedOrigin &&
-      event.data?.channel === "omnisynth-strudel" &&
-      ownedToken !== null &&
-      event.data.token === ownedToken &&
-      event.data.type === "disposed" &&
-      event.data.id === id
-    ) {
-      finish();
-    }
-  };
-  const timer = setTimeout(finish, 1000);
-  window.addEventListener("message", receive);
-  try { ownedFrame.contentWindow?.postMessage({ channel: "omnisynth-strudel", action: "dispose", operation: Number.MAX_SAFE_INTEGER, id }, ownedOrigin); }
-  catch { finish(); }
+  } else {
+    const id = ++nextID;
+    let removed = false;
+    const finish = () => {
+      if (removed) return;
+      removed = true;
+      clearTimeout(timer);
+      window.removeEventListener("message", receive);
+      ownedFrame.remove();
+    };
+    const receive = (event: MessageEvent) => {
+      if (
+        event.source === ownedFrame.contentWindow &&
+        event.origin === ownedOrigin &&
+        event.data?.channel === "omnisynth-strudel" &&
+        ownedToken !== null &&
+        event.data.token === ownedToken &&
+        event.data.type === "disposed" &&
+        event.data.id === id
+      ) {
+        finish();
+      }
+    };
+    const timer = setTimeout(finish, 1000);
+    window.addEventListener("message", receive);
+    try { ownedFrame.contentWindow?.postMessage({ channel: "omnisynth-strudel", action: "dispose", operation: Number.MAX_SAFE_INTEGER, id }, ownedOrigin); }
+    catch { finish(); }
+  }
   frame = null;
   ready = null;
   setStatus((state) => ({ ...state, playing: false, rms: 0, bands: [0, 0, 0, 0] }));

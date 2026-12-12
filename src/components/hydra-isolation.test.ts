@@ -607,7 +607,7 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
 });
 
 test("Hydra and Strudel parent postMessage receivers enforce origin, one-time ready, per-frame capability token, and post-ready init-error immunity", async () => {
-  const [{ createHydraMessageReceiver }, { createStrudelMessageReceiver }] = await Promise.all([
+  const [{ createHydraMessageReceiver }, { createStrudelMessageReceiver, createUnexpectedLoadHandler }] = await Promise.all([
     import("./HydraCanvas.tsx"),
     import("../engine/strudel.ts"),
   ]);
@@ -654,19 +654,21 @@ test("Hydra and Strudel parent postMessage receivers enforce origin, one-time re
   assert.deepEqual(hydraErrors, ["real error"]);
 
   // 2. Strudel receiver: ignores post-ready `init-error` (cannot detach listener), rejects spoofed
-  //    replies/meters/ready, and rebinds cleanly ONLY after a trusted iframe document reload.
+  //    replies/meters/ready, never rebinds on the same iframe, and tears down on unexpected reload.
   const strudelWin = {} as MessageEventSource;
   const strudelOrigin = "http://127.0.0.1:41234";
+  let strudelReadyCount = 0;
   let strudelReadyToken = "";
-  let strudelReloadToken = "";
   let strudelInitErrors = 0;
   const strudelMeters: Array<Record<string, unknown>> = [];
   const strudelReplies: Array<Record<string, unknown>> = [];
-  const { receive: strudelReceive, resetForReload } = createStrudelMessageReceiver({
+  const strudelReceive = createStrudelMessageReceiver({
     getSource: () => strudelWin,
     expectedOrigin: strudelOrigin,
-    onReady: (t) => { strudelReadyToken = t; },
-    onReloadReady: (t) => { strudelReloadToken = t; },
+    onReady: (t) => {
+      strudelReadyCount++;
+      strudelReadyToken = t;
+    },
     onInitError: () => { strudelInitErrors++; },
     onMeter: (d) => strudelMeters.push(d),
     onReply: (d) => strudelReplies.push(d),
@@ -677,12 +679,13 @@ test("Hydra and Strudel parent postMessage receivers enforce origin, one-time re
   assert.equal(strudelReadyToken, "", "ready without capability token must be ignored");
   strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "ready", token: validStrudelToken }));
   assert.equal(strudelReadyToken, validStrudelToken);
+  assert.equal(strudelReadyCount, 1);
 
-  // Forged `ready` without a trusted iframe reload must not rebind the token.
+  // Any subsequent `ready` (e.g. from untrusted code or a same-origin `blob:` navigation) must NEVER rebind the token.
   const forgedToken = "11111111111111111111111111111111";
   strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "ready", token: forgedToken }));
   strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "reply", id: 9, ok: true, token: forgedToken }));
-  assert.equal(strudelReloadToken, "");
+  assert.equal(strudelReadyCount, 1);
   assert.equal(strudelReplies.length, 0);
 
   // Post-ready init-error from untrusted Strudel code must be ignored (never calls onInitError / never detaches listener).
@@ -702,18 +705,32 @@ test("Hydra and Strudel parent postMessage receivers enforce origin, one-time re
   assert.equal(strudelMeters.length, 1);
   assert.equal(strudelReplies.length, 1);
 
-  // After a trusted iframe reload (`resetForReload`), stale-token messages are rejected,
-  // a single fresh `ready` rebinds the token, and subsequent messages with the fresh token work.
-  resetForReload();
-  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "reply", id: 2, ok: true, token: validStrudelToken }));
-  assert.equal(strudelReplies.length, 1, "stale token must be rejected after reload");
-  const reloadedToken = "abcdef0123456789abcdef0123456789";
-  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "ready", token: reloadedToken }));
-  assert.equal(strudelReloadToken, reloadedToken);
-  // A second post-reload `ready` without another reload must again be ignored.
-  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "ready", token: forgedToken }));
-  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "reply", id: 3, ok: true, token: reloadedToken }));
-  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "meter", operation: 2, rms: 0.25, token: reloadedToken }));
-  assert.equal(strudelReplies.length, 2);
-  assert.equal(strudelMeters.length, 2);
+  // Unexpected load handler ignores the initial load and triggers teardown once on any second load
+  // (instead of rebinding the navigated iframe's channel token).
+  let teardowns = 0;
+  const onLoad = createUnexpectedLoadHandler(() => { teardowns++; });
+  onLoad();
+  assert.equal(teardowns, 0, "initial iframe load must not trigger teardown");
+  onLoad();
+  assert.equal(teardowns, 1, "second iframe load must trigger teardown once");
+  onLoad();
+  assert.equal(teardowns, 1, "subsequent loads must not double-trigger teardown");
+
+  // Recreating the iframe installs a fresh receiver that accepts a new one-time handshake.
+  const freshWin = {} as MessageEventSource;
+  const freshToken = "abcdef0123456789abcdef0123456789";
+  let freshReady = "";
+  const freshReplies: Array<Record<string, unknown>> = [];
+  const freshReceive = createStrudelMessageReceiver({
+    getSource: () => freshWin,
+    expectedOrigin: strudelOrigin,
+    onReady: (t) => { freshReady = t; },
+    onInitError: () => {},
+    onMeter: () => {},
+    onReply: (d) => freshReplies.push(d),
+  });
+  freshReceive(mkMsg(freshWin, strudelOrigin, { channel: "omnisynth-strudel", type: "ready", token: freshToken }));
+  freshReceive(mkMsg(freshWin, strudelOrigin, { channel: "omnisynth-strudel", type: "reply", id: 3, ok: true, token: freshToken }));
+  assert.equal(freshReady, freshToken);
+  assert.equal(freshReplies.length, 1);
 });

@@ -1355,6 +1355,23 @@ export function installWorkletAddModuleGuard(
   const _ObjectDefineProperty = Object.defineProperty;
   const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+
+  // Check for Worklet/AudioWorklet before probing fetch/Response/Headers so non-browser
+  // realms (e.g. Node 22 where `Response`/`Headers` are lazy getters that instantiate
+  // undici's llhttp WASM) return early after `WebAssembly` has been disabled.
+  const workletProto =
+    typeof (globalThis as { Worklet?: { prototype?: object } }).Worklet === "function"
+      ? (globalThis as unknown as { Worklet: { prototype: object } }).Worklet.prototype
+      : undefined;
+  const audioWorkletProto = typeof AudioWorklet !== "undefined" ? AudioWorklet.prototype : undefined;
+  const primaryWorkletProto = workletProto ?? audioWorkletProto;
+  if (!primaryWorkletProto) return;
+
+  const addDesc =
+    _ObjectGetOwnPropertyDescriptor(primaryWorkletProto, "addModule") ??
+    (audioWorkletProto ? _ObjectGetOwnPropertyDescriptor(audioWorkletProto, "addModule") : undefined);
+  if (!addDesc || typeof addDesc.value !== "function" || addDesc.configurable === false) return;
+
   const _ReflectApply = Reflect.apply;
   const _SymbolIterator = Symbol.iterator;
   const _Set = Set;
@@ -1444,19 +1461,6 @@ export function installWorkletAddModuleGuard(
     typeof Uint8Array !== "undefined"
       ? _ObjectGetOwnPropertyDescriptor(_ObjectGetPrototypeOf(Uint8Array.prototype), "byteLength")?.get
       : undefined;
-
-  const workletProto =
-    typeof (globalThis as { Worklet?: { prototype?: object } }).Worklet === "function"
-      ? (globalThis as unknown as { Worklet: { prototype: object } }).Worklet.prototype
-      : undefined;
-  const audioWorkletProto = typeof AudioWorklet !== "undefined" ? AudioWorklet.prototype : undefined;
-  const primaryWorkletProto = workletProto ?? audioWorkletProto;
-  if (!primaryWorkletProto) return;
-
-  const addDesc =
-    _ObjectGetOwnPropertyDescriptor(primaryWorkletProto, "addModule") ??
-    (audioWorkletProto ? _ObjectGetOwnPropertyDescriptor(audioWorkletProto, "addModule") : undefined);
-  if (!addDesc || typeof addDesc.value !== "function" || addDesc.configurable === false) return;
 
   const origAdd = addDesc.value as (url: string, options?: WorkletOptions) => Promise<void>;
   const label = opts.label ?? "this sandboxed frame";

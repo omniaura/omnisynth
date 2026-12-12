@@ -180,7 +180,7 @@ export function limit(channels: Float32Array[], sampleRate: number, ceilingDb = 
   const release = Math.exp(-1 / (0.06 * sampleRate));
   // Single-pass streaming look-ahead limiter using O(look) circular buffers (~48 KiB fixed)
   // instead of five full-length typed arrays (5x decoded PCM on mono inputs).
-  const cap = look + 2;
+  const cap = look + 3;
   const envCap = look + 1;
   const needRing = new Float32Array(cap);
   const dq = new Int32Array(cap);

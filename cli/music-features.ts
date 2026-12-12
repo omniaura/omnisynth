@@ -101,7 +101,7 @@ function monoDown(channels: Float32Array[], sampleRate: number, opts: { start?: 
   // Cap FIR length for extreme sample rates (> 192 kHz) and downmix each chunk to mono once
   // before convolving so high-channel-count audio stays O(frames * channels + n * taps) instead
   // of O(n * taps * channels).
-  const taps = Math.min(129, 8 * factor * 2 + 1);
+  const taps = 8 * factor * 2 + 1;
   const half = (taps - 1) / 2;
   const cutoff = 0.45 / factor; // cycles per input sample, just under the new Nyquist
   const h = new Float64Array(taps);

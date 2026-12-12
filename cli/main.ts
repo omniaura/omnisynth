@@ -696,7 +696,7 @@ async function run(argv: string[]): Promise<number> {
     }
     case "describe": {
       const file = needFile(positionals[0], "audio file");
-        const audio = decodeAudioFile(file, { mode: "normalize" });
+      const audio = decodeAudioFile(file);
       const report = describePcm(audio.channels, audio.sampleRate, file);
       out(json, report, () => formatDescribe(report));
       return 0;

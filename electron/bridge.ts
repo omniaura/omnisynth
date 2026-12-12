@@ -74,6 +74,10 @@ interface RendererReply {
 
 // One 50 MiB attachment inline is ~67 MiB of base64 plus JSON.
 const MAX_BODY_BYTES = 72 * 1024 * 1024;
+// Non-attachment control routes (/tools/:name, /mcp) never accept inline binary attachments.
+const MAX_CONTROL_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_CONCURRENT_BODY_READS = 16;
+const MAX_INFLIGHT_BODY_BYTES = 96 * 1024 * 1024;
 const MAX_BODY_IDLE_MS = 60_000;
 const MAX_BODY_TOTAL_MS = 10 * 60_000;
 
@@ -95,6 +99,8 @@ export class Bridge {
   private info: BridgeInfo | null = null;
   private pending = new Map<string, { resolve: (r: RendererReply) => void; timer: ReturnType<typeof setTimeout> }>();
   private attachmentGrants = new Map<string, { paths: string[]; expiresAt: number }>();
+  private activeBodyReads = 0;
+  private inflightBodyBytes = 0;
   private windowProvider: () => BrowserWindow | null;
   private readAttachments: (paths: string[]) => Attachment[];
 
@@ -120,6 +126,7 @@ export class Bridge {
       userDataDir: app.getPath("userData"),
       bridgeDataDir: bridgeDir(),
       xdgConfigHome: process.env.XDG_CONFIG_HOME,
+      dittoConfigDir: process.env.DITTO_CONFIG_DIR,
     };
   }
 
@@ -294,7 +301,7 @@ export class Bridge {
         } catch {
           return json(res, 400, { error: "invalid_tool_name" });
         }
-        const rawArgs = await readJson(req);
+        const rawArgs = await this.readJsonBody(req, MAX_CONTROL_BODY_BYTES);
         if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
           return json(res, 400, { ok: false, error: "tool arguments must be a JSON object" });
         }
@@ -304,7 +311,7 @@ export class Bridge {
         return json(res, r.ok ? 200 : /not open|timed out|shutting down/.test(r.error ?? "") ? 503 : 400, { ok: r.ok, result: r.result, error: r.error });
       }
       if (url.pathname === "/generate" && req.method === "POST") {
-        const rawBody = await readJson(req);
+        const rawBody = await this.readJsonBody(req, MAX_BODY_BYTES);
         if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
           return json(res, 400, { ok: false, error: "generate body must be a JSON object" });
         }
@@ -359,7 +366,7 @@ export class Bridge {
       if (url.pathname === "/mcp" && req.method === "POST") {
         let rpc: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
         try {
-          const parsed = await readJson(req);
+          const parsed = await this.readJsonBody(req, MAX_CONTROL_BODY_BYTES);
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
             return json(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } });
           }
@@ -386,13 +393,51 @@ export class Bridge {
       return json(res, 404, { error: "not_found" });
     } catch (err) {
       if (err instanceof BridgeAttachmentBlockedError) return json(res, 403, { ok: false, error: err.message });
-      if (errorMessage(err) === "body too large") return json(res, 413, { error: "body_too_large" });
+      if (errorMessage(err) === "too many concurrent bodies") {
+        res.setHeader("Connection", "close");
+        res.once("finish", () => req.socket?.destroy());
+        return json(res, 429, { error: "too_many_requests" });
+      }
+      if (errorMessage(err) === "body too large") {
+        res.setHeader("Connection", "close");
+        res.once("finish", () => req.socket?.destroy());
+        return json(res, 413, { error: "body_too_large" });
+      }
       if (errorMessage(err) === "body timeout") {
         res.setHeader("Connection", "close");
         res.once("finish", () => req.socket?.destroy());
         return json(res, 408, { error: "request_timeout" });
       }
       return json(res, 500, { error: errorMessage(err) });
+    }
+  }
+
+  private async readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+    if (this.activeBodyReads >= MAX_CONCURRENT_BODY_READS) {
+      throw new Error("too many concurrent bodies");
+    }
+    this.activeBodyReads++;
+    let reserved = 0;
+    const release = () => {
+      if (reserved > 0) {
+        this.inflightBodyBytes = Math.max(0, this.inflightBodyBytes - reserved);
+        reserved = 0;
+      }
+    };
+    try {
+      return await readJson(req, {
+        maxBytes,
+        reserveBytes: (n) => {
+          if (this.inflightBodyBytes + n > MAX_INFLIGHT_BODY_BYTES) return false;
+          this.inflightBodyBytes += n;
+          reserved += n;
+          return true;
+        },
+        releaseBytes: release,
+      });
+    } finally {
+      release();
+      this.activeBodyReads = Math.max(0, this.activeBodyReads - 1);
     }
   }
 
@@ -575,8 +620,17 @@ function sameSecret(given: string, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function readJson(req: IncomingMessage): Promise<unknown> {
+function readJson(
+  req: IncomingMessage,
+  opts: { maxBytes?: number; reserveBytes?: (n: number) => boolean; releaseBytes?: () => void } = {},
+): Promise<unknown> {
+  const maxBytes = opts.maxBytes ?? MAX_BODY_BYTES;
   return new Promise((resolve, reject) => {
+    const declared = Number(req.headers["content-length"]);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      reject(new Error("body too large"));
+      return;
+    }
     const chunks: Buffer[] = [];
     let size = 0;
     let settled = false;
@@ -585,6 +639,7 @@ function readJson(req: IncomingMessage): Promise<unknown> {
       settled = true;
       clearTimeout(idleTimer);
       clearTimeout(totalTimer);
+      opts.releaseBytes?.();
       fn();
     };
     const onTimeout = () => {
@@ -597,8 +652,7 @@ function readJson(req: IncomingMessage): Promise<unknown> {
       if (settled) return;
       idleTimer.refresh();
       size += c.length;
-      if (size > MAX_BODY_BYTES) {
-        // Keep the socket so the caller still gets a 413: stop buffering and drain the rest.
+      if (size > maxBytes || (opts.reserveBytes && !opts.reserveBytes(c.length))) {
         if (chunks.length) chunks.length = 0;
         finish(() => reject(new Error("body too large")));
         return;
@@ -606,8 +660,9 @@ function readJson(req: IncomingMessage): Promise<unknown> {
       chunks.push(c);
     });
     req.on("end", () => {
-      if (settled || size > MAX_BODY_BYTES) return;
+      if (settled || size > maxBytes) return;
       const text = Buffer.concat(chunks).toString("utf8");
+      chunks.length = 0;
       if (!text.trim()) return finish(() => resolve({}));
       try {
         const parsed: unknown = JSON.parse(text);
@@ -616,7 +671,13 @@ function readJson(req: IncomingMessage): Promise<unknown> {
         finish(() => reject(new Error(`invalid JSON body: ${(e as Error).message}`)));
       }
     });
-    req.on("error", (err) => finish(() => reject(err)));
-    req.on("aborted", () => finish(() => reject(new Error("request aborted"))));
+    req.on("error", (err) => {
+      chunks.length = 0;
+      finish(() => reject(err));
+    });
+    req.on("aborted", () => {
+      chunks.length = 0;
+      finish(() => reject(new Error("request aborted")));
+    });
   });
 }

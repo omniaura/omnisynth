@@ -852,9 +852,9 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       const rawMain = await withWatchdog(invokeRender(host.page, "renderStrudel", { id: "main", ...request }), opts, "render", host, renderDeadlineMs);
       const r = validateStrudelResult(rawMain, sampleRate);
       if (!r.ok) return { ok: false, error: r.error ? explainError(r.error, input.code) : r.error, engine: "strudel", input: input.source, seed, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
-      const mix = await fetchChannels(host.page, "main", r.frames);
+      const mix = await withWatchdog(fetchChannels(host.page, "main", r.frames), opts, "render transfer", host, renderDeadlineMs);
       // Free the page-side PCM now: a shared host keeps the page for later checks.
-      await invokeRender(host.page, "release", "main");
+      await withWatchdog(invokeRender(host.page, "release", "main"), opts, "render release", host, renderDeadlineMs);
       const logs = [...r.logs];
       const mixConfig = opts.mix ?? directiveMix(input.code);
       const mixSource: "--mix" | "@mix" | "--mono-below" = opts.mix ? "--mix" : mixConfig ? "@mix" : "--mono-below";
@@ -889,8 +889,8 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
           const rawStem = await withWatchdog(invokeRender(host.page, "renderStrudel", { id: "stem", ...request, orbit }), opts, `stem ${orbit}`, host, renderDeadlineMs);
           const s = validateStrudelResult(rawStem, sampleRate);
           if (!s.ok) throw new Error(`stem for orbit ${orbit} failed: ${s.error}`);
-          const channels = await fetchChannels(host.page, "stem", s.frames);
-          await invokeRender(host.page, "release", "stem");
+          const channels = await withWatchdog(fetchChannels(host.page, "stem", s.frames), opts, `stem ${orbit} transfer`, host, renderDeadlineMs);
+          await withWatchdog(invokeRender(host.page, "release", "stem"), opts, `stem ${orbit} release`, host, renderDeadlineMs);
           if (orbitFxActive) {
             const fx = mixConfig!.orbits![String(orbit)];
             if (fx) mixDone.orbits[String(orbit)] = applyFx(channels, sampleRate, fx);
@@ -982,16 +982,19 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
     if (Math.ceil(total * sampleRate) > maxRenderFrames(sampleRate)) {
       throw new Error(`Tone render exceeds maximum of ${maxRenderFrames(sampleRate)} stereo frames`);
     }
+    const toneOpts = { ...opts, seconds: total };
+    const toneDeadlineMs = Date.now() + watchdogBudgetMs(toneOpts);
     const rawTone = await withWatchdog(
       invokeRender(host.page, "renderTone", { id: "tone", song, seconds: total, sampleRate, seed }),
-      { ...opts, seconds: total },
+      toneOpts,
       "Tone render",
       host,
+      toneDeadlineMs,
     );
     const r = validateToneResult(rawTone, sampleRate);
     if (!r.ok) return { ok: false, error: r.error, engine: "tone", input: input.source, seed, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
-    let mix = await fetchChannels(host.page, "tone", r.frames);
-    await invokeRender(host.page, "release", "tone");
+    let mix = await withWatchdog(fetchChannels(host.page, "tone", r.frames), toneOpts, "Tone transfer", host, toneDeadlineMs);
+    await withWatchdog(invokeRender(host.page, "release", "tone"), toneOpts, "Tone release", host, toneDeadlineMs);
     // The Tone engine cannot seek, so a range renders from the top and is trimmed.
     const skip = Math.round(start * sampleRate);
     if (skip) mix = mix.map((c) => c.slice(skip));

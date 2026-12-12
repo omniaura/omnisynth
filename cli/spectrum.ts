@@ -268,6 +268,13 @@ export interface SpectralFrames {
   columns?: Float32Array[];
   /** Optional streaming energy-weighted spectral flatness over 100 Hz–8 kHz (computed without storing columns). */
   flatness?: number;
+  /** Optional per-frame streaming band flatness/tonality stats for `describePcm` (computed without storing columns). */
+  describeStats?: {
+    hiFlatNum: Float64Array;
+    hiFlatDen: Float64Array;
+    tonalMid: Float64Array;
+    tonalHigh: Float64Array;
+  };
   binHz: number;
 }
 
@@ -275,7 +282,7 @@ export interface SpectralFrames {
  * Hann-windowed STFT summarized per band. 4096-point frames at 48 kHz (11.7 Hz
  * bins, enough for the sub band) with 50% overlap: ~23 frames per second.
  */
-export function spectralFrames(channels: Float32Array[], sampleRate: number, opts: { stereo?: boolean; size?: number; columns?: boolean; flatness?: boolean } = {}): SpectralFrames {
+export function spectralFrames(channels: Float32Array[], sampleRate: number, opts: { stereo?: boolean; size?: number; columns?: boolean; flatness?: boolean; describeBands?: boolean } = {}): SpectralFrames {
   if (!Number.isFinite(sampleRate) || sampleRate <= 0) throw new Error(`spectralFrames: invalid sample rate ${sampleRate}`);
   const size = opts.size ?? (sampleRate > 60000 ? 8192 : 4096);
   if (!Number.isInteger(size) || size < 64 || size > 65536 || (size & (size - 1)) !== 0) {
@@ -319,6 +326,22 @@ export function spectralFrames(channels: Float32Array[], sampleRate: number, opt
   const wantFlatness = Boolean(opts.flatness) && flatHi > flatLo;
   let flatNum = 0;
   let flatDen = 0;
+  const wantDescribe = Boolean(opts.describeBands);
+  const half = size / 2;
+  const dHiLo = Math.max(1, Math.min(half, Math.round(2000 / binHz)));
+  const dHiHi = Math.max(dHiLo, Math.min(half, Math.round(10000 / binHz)));
+  const dMidLo = Math.max(1, Math.min(half, Math.round(250 / binHz)));
+  const dMidHi = Math.max(dMidLo, Math.min(half, Math.round(2000 / binHz)));
+  const dTopLo = Math.max(1, Math.min(half, Math.round(1000 / binHz)));
+  const dTopHi = Math.max(dTopLo, Math.min(half, Math.round(5000 / binHz)));
+  const describeStats = wantDescribe
+    ? {
+        hiFlatNum: new Float64Array(count),
+        hiFlatDen: new Float64Array(count),
+        tonalMid: new Float64Array(count),
+        tonalHigh: new Float64Array(count),
+      }
+    : undefined;
   for (let f = 0; f < count; f++) {
     const off = f * hop;
     for (let i = 0; i < size; i++) {
@@ -341,6 +364,9 @@ export function spectralFrames(channels: Float32Array[], sampleRate: number, opt
     const col = opts.columns ? new Float32Array(size / 2) : undefined;
     let frameFlatE = 0;
     let frameFlatLg = 0;
+    let dHiE = 0, dHiLg = 0;
+    let dMidE = 0, dMidLg = 0;
+    let dTopE = 0, dTopLg = 0;
     for (let k = 1; k < size / 2; k++) {
       let p: number;
       if (wantStereo) {
@@ -371,11 +397,44 @@ export function spectralFrames(channels: Float32Array[], sampleRate: number, opt
         frameFlatE += pf;
         frameFlatLg += Math.log(pf);
       }
+      if (wantDescribe) {
+        const pf = p + 1e-14;
+        if (k >= dHiLo && k < dHiHi) {
+          dHiE += pf;
+          dHiLg += Math.log(pf);
+        }
+        if (k >= dMidLo && k < dMidHi) {
+          dMidE += pf;
+          dMidLg += Math.log(pf);
+        }
+        if (k >= dTopLo && k < dTopHi) {
+          dTopE += pf;
+          dTopLg += Math.log(pf);
+        }
+      }
     }
     if (wantFlatness) {
       const span = flatHi - flatLo;
       flatNum += (Math.exp(frameFlatLg / span) / (frameFlatE / span)) * frameFlatE;
       flatDen += frameFlatE;
+    }
+    if (describeStats) {
+      if (dHiHi > dHiLo) {
+        const span = dHiHi - dHiLo;
+        const hiFlat = Math.exp(dHiLg / span) / (dHiE / span);
+        describeStats.hiFlatNum[f] = hiFlat * dHiE;
+        describeStats.hiFlatDen[f] = dHiE;
+      }
+      if (dMidHi > dMidLo) {
+        const span = dMidHi - dMidLo;
+        const midFlat = Math.exp(dMidLg / span) / (dMidE / span);
+        describeStats.tonalMid[f] = (1 - Math.min(1, midFlat * 10)) * dMidE;
+      }
+      if (dTopHi > dTopLo) {
+        const span = dTopHi - dTopLo;
+        const topFlat = Math.exp(dTopLg / span) / (dTopE / span);
+        describeStats.tonalHigh[f] = (1 - Math.min(1, topFlat * 10)) * dTopE;
+      }
     }
     band.push(bp);
     third.push(tp);
@@ -399,6 +458,7 @@ export function spectralFrames(channels: Float32Array[], sampleRate: number, opt
     ltas,
     ...(opts.columns ? { columns } : {}),
     ...(opts.flatness ? { flatness: flatDen > 0 ? flatNum / flatDen : 0 } : {}),
+    ...(describeStats ? { describeStats } : {}),
     binHz,
   };
 }
@@ -468,19 +528,39 @@ export function tilt(levels: number[]): Tilt {
 
 // ---------------------------------------------------------------- envelopes and onsets
 
-/** RMS envelope in `stepMs` steps over a `winMs` window. Returns values per step. */
+/** RMS envelope in `stepMs` steps over a `winMs` window. Returns values per step with O(1) auxiliary memory. */
 export function rmsEnvelope(x: Float32Array, sampleRate: number, stepMs = 1, winMs = 2): Float32Array {
   if (!Number.isFinite(sampleRate) || sampleRate <= 0 || x.length === 0) return new Float32Array(0);
   const step = Math.max(1, Math.round((stepMs / 1000) * sampleRate));
   const win = Math.max(1, Math.round((winMs / 1000) * sampleRate));
-  const prefix = new Float64Array(x.length + 1);
-  for (let i = 0; i < x.length; i++) prefix[i + 1] = prefix[i] + x[i] * x[i];
   const count = Math.floor(x.length / step);
   const out = new Float32Array(count);
+  if (win <= step * 4) {
+    for (let k = 0; k < count; k++) {
+      const a = k * step;
+      const b = Math.min(x.length, a + win);
+      let sum = 0;
+      for (let i = a; i < b; i++) sum += x[i] * x[i];
+      out[k] = Math.sqrt(Math.max(0, sum) / Math.max(1, b - a));
+    }
+    return out;
+  }
+  let curA = 0;
+  let curB = 0;
+  let sum = 0;
   for (let k = 0; k < count; k++) {
     const a = k * step;
     const b = Math.min(x.length, a + win);
-    out[k] = Math.sqrt(Math.max(0, prefix[b] - prefix[a]) / Math.max(1, b - a));
+    if (a >= curB || (k & 255) === 0) {
+      sum = 0;
+      for (let i = a; i < b; i++) sum += x[i] * x[i];
+    } else {
+      for (let i = curA; i < a; i++) sum -= x[i] * x[i];
+      for (let i = curB; i < b; i++) sum += x[i] * x[i];
+    }
+    curA = a;
+    curB = b;
+    out[k] = Math.sqrt(Math.max(0, sum) / Math.max(1, b - a));
   }
   return out;
 }

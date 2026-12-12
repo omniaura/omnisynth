@@ -13,6 +13,7 @@ import {
   buildBoundedChatBody,
   buildBudgetedHttpsResponse,
   buildLoginEnvCommand,
+  claimDroppedGrants,
   clampDeviceLoginTiming,
   classifyDesktopHttpsRequest,
   computeInlineAttachmentBytes,
@@ -5950,4 +5951,303 @@ test("audio budget scans Ogg-FLAC and MP4-FLAC frames to block per-frame sample-
     false,
     `Ogg-FLAC boundary-spanning frames exceeding budget must still be rejected (got ${JSON.stringify(oggBoundaryOver)})`,
   );
+});
+
+test("estimateEncodedAudioSamples bounds stream-parsed MP4 audio (MP3/ESDS 0x69/0x6b, .mp3, ac-3, ec-3, bare mp4a) via stszBytes", () => {
+  const u32 = (n: number) => new Uint8Array([(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]);
+  const enc = (s: string) => new TextEncoder().encode(s);
+  const cat = (...parts: Uint8Array[]) => {
+    const out = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  };
+  const box = (type: string, body: Uint8Array) => cat(u32(8 + body.length), enc(type), body);
+  const makeStreamMp4 = (fourcc: string, stszSampleBytes: number, esdsOti?: number) => {
+    const entryHdr = new Uint8Array(28);
+    entryHdr[7] = 1;
+    entryHdr[17] = 2; // 2 channels
+    entryHdr[24] = 0x5d;
+    entryHdr[25] = 0xc0; // 24000 Hz
+    const esds =
+      esdsOti !== undefined
+        ? box("esds", new Uint8Array([0, 0, 0, 0, 0x03, 19, 0, 1, 0, 0x04, 13, esdsOti, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+        : new Uint8Array(0);
+    const stsd = box("stsd", cat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), box(fourcc, cat(entryHdr, esds))));
+    const stts = box("stts", cat(u32(0), u32(1), u32(1), u32(576)));
+    const stsz = box("stsz", cat(u32(0), u32(stszSampleBytes), u32(1)));
+    const mdhd = box("mdhd", cat(u32(0), u32(0), u32(0), u32(24000), u32(576), u32(0)));
+    const hdlr = box("hdlr", cat(u32(0), u32(0), enc("soun"), new Uint8Array(12)));
+    return cat(
+      box("ftyp", enc("isom\0\0\0\0isom")),
+      box("moov", box("trak", box("mdia", cat(mdhd, hdlr, box("minf", box("stbl", cat(stsd, stts, stsz))))))),
+    );
+  };
+
+  // Single oversized stsz sample (400 KB) carrying concatenated MPEG-2.5 frames must exceed the 32M sample budget.
+  for (const [label, mp4] of [
+    ["mp4a ESDS 0x6b", makeStreamMp4("mp4a", 400_000, 0x6b)],
+    ["mp4a ESDS 0x69", makeStreamMp4("mp4a", 400_000, 0x69)],
+    [".mp3 fourcc", makeStreamMp4(".mp3", 400_000)],
+    ["bare mp4a without esds", makeStreamMp4("mp4a", 400_000)],
+    ["ac-3 fourcc", makeStreamMp4("ac-3", 100_000)],
+    ["ec-3 fourcc", makeStreamMp4("ec-3", 100_000)],
+  ] as const) {
+    const res = estimateEncodedAudioSamples(mp4, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+    assert.equal(res.ok, false, `${label} oversized single stsz sample must be rejected (got ${JSON.stringify(res)})`);
+  }
+
+  // Repro size: 4,800-byte single stsz sample (200 x 24B MPEG-2.5 frames) must estimate >= 450,000 (not 27,648).
+  const smallMp3 = makeStreamMp4("mp4a", 4_800, 0x6b);
+  const smallEst = estimateEncodedAudioSamples(smallMp3, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.ok(smallEst.ok && smallEst.samples >= 450_000, `expected conservative byte-rate estimate >= 450k, got ${JSON.stringify(smallEst)}`);
+
+  // Legitimate single-frame AAC-in-MP4 (ESDS 0x40 with ASC) with a normal packet size still succeeds.
+  const aacEsds = box(
+    "esds",
+    new Uint8Array([0, 0, 0, 0, 0x03, 23, 0, 1, 0, 0x04, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 2, 0x11, 0x90]),
+  );
+  const aacHdr = new Uint8Array(28);
+  aacHdr[7] = 1;
+  aacHdr[17] = 2;
+  aacHdr[24] = 0xbb;
+  aacHdr[25] = 0x80; // 48000 Hz
+  const aacMp4 = cat(
+    box("ftyp", enc("isom\0\0\0\0isom")),
+    box(
+      "moov",
+      box(
+        "trak",
+        box(
+          "mdia",
+          cat(
+            box("mdhd", cat(u32(0), u32(0), u32(0), u32(48000), u32(10240), u32(0))),
+            box("hdlr", cat(u32(0), u32(0), enc("soun"), new Uint8Array(12))),
+            box(
+              "minf",
+              box(
+                "stbl",
+                cat(
+                  box("stsd", cat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), box("mp4a", cat(aacHdr, aacEsds)))),
+                  box("stts", cat(u32(0), u32(1), u32(10), u32(1024))),
+                  box("stsz", cat(u32(0), u32(400), u32(10))),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  const aacEst = estimateEncodedAudioSamples(aacMp4, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.ok(aacEst.ok && aacEst.samples === 20_480, `valid AAC MP4 should estimate 20480 samples, got ${JSON.stringify(aacEst)}`);
+});
+
+test("createLiveCycleOnsetTracker rejects out-of-window whole.begin cycle spraying and bounds tracked cycles", () => {
+  const tracker = createLiveCycleOnsetTracker(4096);
+  // Legitimate onsets within [start, end) are accepted and deduplicated across overlapping ticks.
+  const validHaps = [
+    { whole: { begin: 0.25 }, hasOnset: () => true },
+    { whole: { begin: 0.5 }, hasOnset: () => true },
+  ];
+  assert.equal(tracker.recordTick(0.1, validHaps, 256, 0.6), true);
+  assert.equal(tracker.recordTick(0.2, validHaps, 256, 0.7), true);
+  assert.equal(tracker.cycleTotal(0), 2);
+
+  // Far-future onset bucket spray must fail closed instead of growing cycles unboundedly or evading the 4096 cap.
+  const sprayHaps = Array.from({ length: 10 }, (_, i) => ({
+    whole: { begin: 1000 + i },
+    hasOnset: () => true,
+  }));
+  assert.equal(tracker.recordTick(0.2, sprayHaps, 256, 0.7), false, "far-future whole.begin must be rejected");
+  assert.ok(tracker.trackedCycles() <= 4, `trackedCycles must stay bounded, got ${tracker.trackedCycles()}`);
+
+  // Far-past onset bucket with hasOnset() === true must also fail closed.
+  const pastSpray = [{ whole: { begin: -50 }, hasOnset: () => true }];
+  assert.equal(tracker.recordTick(10.0, pastSpray, 256, 10.5), false, "far-past onset whole.begin must be rejected");
+});
+
+test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloning/transfer via structuredClone and postMessage", async () => {
+  assert.ok(DEFAULT_BLOCKED_GLOBALS.includes("MessageChannel"), "DEFAULT_BLOCKED_GLOBALS must block MessageChannel");
+
+  // Run installGraphicsAllocationGuards in a clean Node child with fake ImageBitmap, OffscreenCanvas,
+  // ImageData, MessagePort, structuredClone, and postMessage to verify clone/transfer blocking & TOCTOU immunity.
+  const probeOut = execFileSync(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      "-e",
+      `
+      let closedCount = 0;
+      const bmBrand = new WeakSet();
+      const ocBrand = new WeakSet();
+      const idBrand = new WeakSet();
+      class FakeImageBitmap {
+        constructor(w, h) { this._w = w; this._h = h; bmBrand.add(this); }
+        get width() { if (!bmBrand.has(this)) throw new TypeError("bad"); return this._w; }
+        get height() { if (!bmBrand.has(this)) throw new TypeError("bad"); return this._h; }
+        close() { if (!bmBrand.has(this)) throw new TypeError("bad"); closedCount++; this._w = 0; this._h = 0; }
+      }
+      class FakeOffscreenCanvas {
+        constructor(w, h) { this._w = w; this._h = h; ocBrand.add(this); }
+        get width() { if (!ocBrand.has(this)) throw new TypeError("bad"); return this._w; }
+        set width(v) { if (!ocBrand.has(this)) throw new TypeError("bad"); this._w = v; }
+        get height() { if (!ocBrand.has(this)) throw new TypeError("bad"); return this._h; }
+        set height(v) { if (!ocBrand.has(this)) throw new TypeError("bad"); this._h = v; }
+        transferToImageBitmap() { return new FakeImageBitmap(this._w, this._h); }
+      }
+      class FakeImageData {
+        constructor(w, h) { this._w = w; this._h = h; idBrand.add(this); }
+        get width() { if (!idBrand.has(this)) throw new TypeError("bad"); return this._w; }
+        get height() { if (!idBrand.has(this)) throw new TypeError("bad"); return this._h; }
+      }
+      const portCalls = [];
+      class FakeMessagePort {
+        postMessage(msg, transfer) { portCalls.push({ msg, transfer }); }
+      }
+      const winCalls = [];
+      globalThis.postMessage = function(msg, targetOrigin, transfer) { winCalls.push({ msg, targetOrigin, transfer }); };
+      globalThis.ImageBitmap = FakeImageBitmap;
+      globalThis.OffscreenCanvas = FakeOffscreenCanvas;
+      globalThis.ImageData = FakeImageData;
+      globalThis.MessagePort = FakeMessagePort;
+      globalThis.structuredClone = function nativeClone(val) {
+        if (val instanceof FakeImageBitmap) return new FakeImageBitmap(val.width, val.height);
+        if (val instanceof FakeOffscreenCanvas) return new FakeOffscreenCanvas(val.width, val.height);
+        if (val instanceof FakeImageData) return new FakeImageData(val.width, val.height);
+        if (Array.isArray(val)) return val.map(nativeClone);
+        if (val && typeof val === "object") {
+          if (val instanceof ArrayBuffer) return val.slice(0);
+          if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength));
+          const out = {};
+          for (const k of Object.keys(val)) out[k] = nativeClone(val[k]);
+          return out;
+        }
+        return val;
+      };
+      const { installGraphicsAllocationGuards } = await import("./shared/graphics-budget.ts");
+      installGraphicsAllocationGuards();
+      const oc = new OffscreenCanvas(100, 100);
+      const bm = oc.transferToImageBitmap();
+      const id = new ImageData(10, 10);
+      const mustThrow = (fn, name) => {
+        try { fn(); throw new Error(name + " did not throw"); }
+        catch (e) { if (!(e instanceof RangeError)) throw new Error(name + " threw wrong error: " + e); }
+      };
+      mustThrow(() => structuredClone(bm), "structuredClone(bm)");
+      mustThrow(() => structuredClone({ nested: [bm] }), "structuredClone(nested bm)");
+      mustThrow(() => structuredClone({ a: 1 }, { transfer: [bm] }), "structuredClone(transfer bm)");
+      mustThrow(() => structuredClone(oc), "structuredClone(oc)");
+      mustThrow(() => structuredClone(id), "structuredClone(id)");
+      // Getter TOCTOU: returns ImageBitmap inside structuredClone; cloned bitmap must be closed & rejected.
+      let calls = 0;
+      const toctou = { get x() { calls++; return bm; } };
+      mustThrow(() => structuredClone(toctou), "structuredClone(toctou)");
+      const port = new MessagePort();
+      mustThrow(() => port.postMessage({ bm }), "MessagePort.postMessage(bm)");
+      mustThrow(() => port.postMessage({ ok: 1 }, [bm]), "MessagePort.postMessage(transfer bm)");
+      mustThrow(() => globalThis.postMessage({ bm }, "*"), "window.postMessage(bm)");
+      mustThrow(() => globalThis.postMessage({ ok: 1 }, { targetOrigin: "*", transfer: [oc] }), "window.postMessage(opts transfer oc)");
+      // Plain data and TypedArrays must still work cleanly across structuredClone, MessagePort, and window.postMessage.
+      const plain = structuredClone({ a: 42, buf: new Uint8Array([1, 2, 3]) });
+      if (plain.a !== 42 || plain.buf[2] !== 3) throw new Error("plain structuredClone broke");
+      port.postMessage({ cmd: "tick", data: new Uint8Array([7, 8]) });
+      globalThis.postMessage({ hello: "world" }, "*");
+      if (portCalls.length !== 1 || winCalls.length !== 1) throw new Error("valid postMessage broke");
+      if (closedCount < 4) throw new Error("expected cloned ImageBitmaps to be closed before throwing, got " + closedCount);
+      console.log("OK:" + closedCount);
+      `,
+    ],
+    { encoding: "utf8", cwd: process.cwd() },
+  );
+  assert.match(probeOut.trim(), /^OK:\d+$/);
+});
+
+test("claimDroppedGrants prevents duplicate-path replay and bridge denylist blocks DITTO_CONFIG_DIR and IDE/config dot-dirs", () => {
+  const now = 100_000;
+  const dropped = new Map<string, number>([
+    ["/tmp/a.wav", now + 60_000],
+    ["/tmp/b.wav", now + 60_000],
+    ["/tmp/expired.wav", now - 1],
+  ]);
+  // Replaying /tmp/a.wav in the same IPC batch must only succeed once.
+  const claimed = claimDroppedGrants(dropped, ["/tmp/a.wav", "/tmp/a.wav", "/tmp/expired.wav", "/tmp/b.wav", "/tmp/b.wav"], now);
+  assert.deepEqual(claimed, ["/tmp/a.wav", null, null, "/tmp/b.wav", null]);
+  assert.equal(dropped.has("/tmp/a.wav"), false);
+  assert.equal(dropped.has("/tmp/b.wav"), false);
+
+  // Bridge attachment path policy blocks custom DITTO_CONFIG_DIR and sensitive dot-dirs (~/.cursor, ~/.gemini, ~/.config/*).
+  const root = mkdtempSync(join(tmpdir(), "omnisynth-ditto-cfg-"));
+  try {
+    const home = join(root, "home");
+    const customDitto = join(root, "custom-ditto");
+    mkdirSync(customDitto, { recursive: true });
+    mkdirSync(join(home, ".cursor"), { recursive: true });
+    mkdirSync(join(home, ".gemini"), { recursive: true });
+    mkdirSync(join(home, ".config", "other-tool"), { recursive: true });
+    mkdirSync(join(home, "Music"), { recursive: true });
+
+    const dittoCfg = join(customDitto, "config.json");
+    const cursorMcp = join(home, ".cursor", "mcp.json");
+    const geminiOauth = join(home, ".gemini", "oauth_creds.json");
+    const otherCfg = join(home, ".config", "other-tool", "token.json");
+    const okSong = join(home, "Music", "chord.txt");
+    for (const f of [dittoCfg, cursorMcp, geminiOauth, otherCfg, okSong]) writeFileSync(f, "{}");
+
+    const opts = { home, dittoConfigDir: customDitto };
+    assert.equal(resolveAllowedBridgeAttachmentPath(dittoCfg, opts).ok, false, "DITTO_CONFIG_DIR must be blocked");
+    assert.equal(resolveAllowedBridgeAttachmentPath(cursorMcp, opts).ok, false, "~/.cursor must be blocked");
+    assert.equal(resolveAllowedBridgeAttachmentPath(geminiOauth, opts).ok, false, "~/.gemini must be blocked");
+    assert.equal(resolveAllowedBridgeAttachmentPath(otherCfg, opts).ok, false, "~/.config/* must be blocked");
+    assert.equal(resolveAllowedBridgeAttachmentPath(okSong, opts).ok, true, "~/Music/chord.txt must remain allowed");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("parseCodexConfig parses quoted TOML keys (\"env_key\") and fails closed on invalid or escaped quoted keys", () => {
+  const quoted = `
+model_provider = "custom"
+[model_providers.custom]
+base_url = "https://gateway.example/v1"
+"env_key" = "CUSTOM_API_KEY"
+`;
+  assert.deepEqual(parseCodexConfig(quoted), {
+    baseUrl: "https://gateway.example/v1",
+    envKey: "CUSTOM_API_KEY",
+    model: undefined,
+  });
+
+  const singleQuoted = `
+model_provider = "custom"
+[model_providers.custom]
+'base_url' = 'https://gateway.example/v1'
+'env_key' = 'SINGLE_QUOTED_KEY'
+`;
+  assert.deepEqual(parseCodexConfig(singleQuoted), {
+    baseUrl: "https://gateway.example/v1",
+    envKey: "SINGLE_QUOTED_KEY",
+    model: undefined,
+  });
+
+  // Invalid quoted env_key must fail closed (never falling back to OPENAI_API_KEY).
+  const badQuoted = `
+model_provider = "custom"
+[model_providers.custom]
+base_url = "https://gateway.example/v1"
+"env_key" = 123
+`;
+  assert.deepEqual(parseCodexConfig(badQuoted), { model: undefined });
+
+  // Backslash-escaped quoted key in provider table must fail closed so it cannot hide env_key.
+  const escapedKey = `
+model_provider = "custom"
+[model_providers.custom]
+base_url = "https://gateway.example/v1"
+"env\\u005fkey" = "HIDDEN_KEY"
+`;
+  assert.deepEqual(parseCodexConfig(escapedKey), { model: undefined });
 });

@@ -1143,7 +1143,7 @@ function parseEsdsAudioConfig(
   b: Uint8Array,
   start: number,
   end: number,
-): { ok: true; channels?: number; sampleRate?: number; maxSamplesPerPacket?: number } | { ok: false } {
+): { ok: true; channels?: number; sampleRate?: number; maxSamplesPerPacket?: number; isStreamParsedMp3?: boolean } | { ok: false } {
   // esds FullBox payload starts with 4-byte version/flags followed by ISO 14496-1 descriptors.
   let p = start + 4;
   if (p >= end) return { ok: true };
@@ -1163,6 +1163,7 @@ function parseEsdsAudioConfig(
   let parsedChannels: number | undefined;
   let parsedSr: number | undefined;
   let parsedSamplesPerPacket: number | undefined;
+  let parsedStreamParsedMp3 = false;
 
   const parseAsc = (ascStart: number, ascEnd: number): boolean => {
     const bitLen = (ascEnd - ascStart) * 8;
@@ -1230,8 +1231,9 @@ function parseEsdsAudioConfig(
       } else if (tag === 0x04 /* DecoderConfigDescrTag */ && bodyStart + 13 <= bodyEnd) {
         objectTypeIndication = b[bodyStart];
         if (objectTypeIndication === 0x69 || objectTypeIndication === 0x6b) {
-          // MPEG-1/2 Audio (MP3-in-MP4): MPEG-2.5 frames can decode down to 8 kHz stereo;
-          // apply a conservative 8 kHz floor so a forged stsd sampleRate cannot bypass resampling budgets.
+          // MPEG-1/2 Audio (MP3-in-MP4): MPEG-2.5 frames can decode down to 8 kHz stereo and
+          // FFmpeg's mov demuxer stream-parses multi-frame stsz entries (`AVSTREAM_PARSE_FULL`).
+          parsedStreamParsedMp3 = true;
           parsedSamplesPerPacket = _MathMax(parsedSamplesPerPacket ?? 0, 2304);
           parsedSr = parsedSr !== undefined ? _MathMin(parsedSr, 8000) : 8000;
           parsedChannels = _MathMax(parsedChannels ?? 0, 2);
@@ -1257,7 +1259,13 @@ function parseEsdsAudioConfig(
   };
 
   if (!scanDescriptors(p, end, 0)) return { ok: false };
-  return { ok: true, channels: parsedChannels, sampleRate: parsedSr, maxSamplesPerPacket: parsedSamplesPerPacket };
+  return {
+    ok: true,
+    channels: parsedChannels,
+    sampleRate: parsedSr,
+    maxSamplesPerPacket: parsedSamplesPerPacket,
+    isStreamParsedMp3: parsedStreamParsedMp3 || undefined,
+  };
 }
 
 function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number): { ok: true; samples: number } | { ok: false; reason: string } {
@@ -1284,6 +1292,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     flacDeclaredSamples: number;
     isFlac: boolean;
     isPcm: boolean;
+    isStreamParsedMp3: boolean;
+    isStreamParsedAc3: boolean;
     pcmBytesPerSample: number;
     stsdOverflow: boolean;
     stsdInvalid: boolean;
@@ -1359,6 +1369,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           flacDeclaredSamples: 0,
           isFlac: false,
           isPcm: false,
+          isStreamParsedMp3: false,
+          isStreamParsedAc3: false,
           pcmBytesPerSample: 0,
           stsdOverflow: false,
           stsdInvalid: false,
@@ -1465,6 +1477,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             }
 
             let codecHasExplicitCh = false;
+            let entryHasEsds = false;
             const scanStsdChildren = (from: number, lim: number, cDepth: number): boolean => {
               if (cDepth > 4) return false;
               let cPos = from;
@@ -1492,8 +1505,10 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 const cBodyEnd = cPos + cSize;
                 if (match4(b, cPos + 4, 0x65, 0x73, 0x64, 0x73)) {
                   track.hasAudioIndicators = true;
+                  entryHasEsds = true;
                   const esds = parseEsdsAudioConfig(b, cBodyStart, cBodyEnd);
                   if (!esds.ok) return false;
+                  if (esds.isStreamParsedMp3) track.isStreamParsedMp3 = true;
                   if (esds.channels !== undefined) {
                     track.channels = _MathMax(track.channels, esds.channels);
                     codecHasExplicitCh = true;
@@ -1550,6 +1565,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 track.pcmBytesPerSample > 0 ? _MathMin(track.pcmBytesPerSample, pcmBps) : pcmBps;
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1);
             } else if (isMp4a) {
+              if (!entryHasEsds) track.isStreamParsedMp3 = true;
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1024);
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
@@ -1574,12 +1590,14 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
               }
             } else if (isAc3) {
+              track.isStreamParsedAc3 = true;
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1536);
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
                 track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
               }
             } else if (isMp3) {
+              track.isStreamParsedMp3 = true;
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1152);
               if (!codecHasExplicitCh) {
                 // `.mp3` sample entries without `esds` (or with forged stsd sampleRate) can carry
@@ -1710,7 +1728,18 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       curTrack.isPcm && curTrack.stszBytes > 0
         ? _MathCeil((curTrack.stszBytes / _MathMax(1, curTrack.pcmBytesPerSample)) * scale)
         : 0;
-    const trackSamples = _MathMax(fromDuration, fromPackets, fromFlac, fromPcmBytes);
+    // Stream-parsed MP4 codecs (MPEG-1/2/2.5 audio via ESDS 0x69/0x6b or `.mp3`, bare `mp4a`
+    // without `esds`, and `ac-3`/`ec-3`) split a single oversized `stsz` sample into many
+    // concatenated frames inside FFmpeg's `mov` demuxer (`AVSTREAM_PARSE_FULL`). Bound decoded
+    // output conservatively from `stszBytes` using the minimum valid codec bitrate floor.
+    const fromStreamBytes =
+      curTrack.stszBytes > 0
+        ? _MathMax(
+            curTrack.isStreamParsedAc3 ? _MathCeil((curTrack.stszBytes / 600) * outRate * _MathMax(8, curTrack.channels)) : 0,
+            curTrack.isStreamParsedMp3 ? _MathCeil((curTrack.stszBytes / 950) * outRate * _MathMax(2, curTrack.channels)) : 0,
+          )
+        : 0;
+    const trackSamples = _MathMax(fromDuration, fromPackets, fromFlac, fromPcmBytes, fromStreamBytes);
     if (!_isFinite(trackSamples) || trackSamples <= 0) {
       return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
     }
@@ -3601,6 +3630,7 @@ export interface GuardedHapLike {
  */
 export function createLiveCycleOnsetTracker(maxCycleEvents: number) {
   type CycleEntry = { total: number; perOnset: Map<number, number> };
+  const MAX_TRACKED_CYCLES = 16;
   const cycles = new _Map<number, CycleEntry>();
 
   const getCycle = (cycle: number): CycleEntry => {
@@ -3613,8 +3643,19 @@ export function createLiveCycleOnsetTracker(maxCycleEvents: number) {
   };
 
   return {
-    recordTick(start: number, haps: ReadonlyArray<GuardedHapLike | null | undefined>, maxTickOnsets: number): boolean {
+    recordTick(
+      start: number,
+      haps: ReadonlyArray<GuardedHapLike | null | undefined>,
+      maxTickOnsets: number,
+      end?: number,
+    ): boolean {
       const startBucket = _isFinite(start) ? _MathFloor(start) : 0;
+      const endBucket =
+        end !== undefined && _isFinite(end) && end >= start
+          ? _MathMin(startBucket + 4, _MathFloor(end))
+          : startBucket + 1;
+      const minAllowedCycle = startBucket - 1;
+      const maxAllowedCycle = endBucket + 1;
       const tickByCycle = new _Map<number, Map<number, number>>();
       let tickOnsets = 0;
       let unkeyedOnsets = 0;
@@ -3629,6 +3670,10 @@ export function createLiveCycleOnsetTracker(maxCycleEvents: number) {
           if (_isFinite(onset)) {
             const normOnset = onset === 0 ? 0 : onset;
             const c = _MathFloor(normOnset);
+            // A legitimate onset hap returned by queryArc(start, end) starts within [start, end);
+            // reject far out-of-window whole.begin values so patterns cannot spray unbounded future
+            // cycle buckets or evade the per-cycle onset cap.
+            if (c < minAllowedCycle || c > maxAllowedCycle) return false;
             let onsetMap = _ReflectApply(_MapGet, tickByCycle, [c]) as Map<number, number> | undefined;
             if (!onsetMap) {
               onsetMap = new _Map<number, number>();
@@ -3662,15 +3707,18 @@ export function createLiveCycleOnsetTracker(maxCycleEvents: number) {
         }
       }
 
-      // Prune completed cycles behind the playhead so long sessions keep bounded state.
+      // Prune completed or out-of-window cycles around the playhead so long sessions keep O(1) state.
       const size = _MapSizeGet ? (_ReflectApply(_MapSizeGet, cycles, []) as number) : 0;
       if (size > 4) {
-        const cutoff = startBucket - 2;
+        const minKeep = startBucket - 2;
+        const maxKeep = endBucket + 2;
         const keys = _ReflectApply(_MapKeys, cycles, []) as IterableIterator<number>;
         for (const k of keys) {
-          if (k < cutoff) _ReflectApply(_MapDelete, cycles, [k]);
+          if (k < minKeep || k > maxKeep) _ReflectApply(_MapDelete, cycles, [k]);
         }
       }
+      const afterSize = _MapSizeGet ? (_ReflectApply(_MapSizeGet, cycles, []) as number) : 0;
+      if (afterSize > MAX_TRACKED_CYCLES) return false;
       return true;
     },
     cycleTotal(cycle: number): number {

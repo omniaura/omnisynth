@@ -36,8 +36,36 @@ export const MAX_BRIDGE_PROMPT_CHARS = 64_000;
 export const MAX_BRIDGE_ATTACHMENT_ID_CHARS = 64;
 export const MAX_BRIDGE_INLINE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const MAX_BRIDGE_TOTAL_INLINE_BYTES = 60 * 1024 * 1024;
+export const MAX_TOTAL_ATTACHMENT_BYTES = MAX_BRIDGE_TOTAL_INLINE_BYTES;
 // 80 MiB accommodates a 50 MiB base64 audio/image attachment (~67 MiB) plus messages and tool schemas.
 export const MAX_CHAT_REQUEST_BYTES = 80 * 1024 * 1024;
+
+/**
+ * Claim one-time dropped-file grants in request order. Each granted path is deleted
+ * immediately upon being claimed so duplicate entries in the same IPC batch cannot
+ * replay a single drop grant multiple times.
+ */
+export function claimDroppedGrants(
+  dropped: Map<string, number>,
+  paths: unknown,
+  now = Date.now(),
+  maxPaths = 64,
+): Array<string | null> {
+  if (!Array.isArray(paths)) return [];
+  const cap = Math.max(0, Math.floor(maxPaths));
+  const out: Array<string | null> = [];
+  const len = Math.min(paths.length, cap);
+  for (let i = 0; i < len; i++) {
+    const p = paths[i];
+    if (typeof p === "string" && p && (dropped.get(p) ?? 0) >= now) {
+      dropped.delete(p);
+      out.push(p);
+    } else {
+      out.push(null);
+    }
+  }
+  return out;
+}
 
 /** Compute the real decoded byte length of an inline bridge attachment (never trusting client-supplied `size`). */
 export function computeInlineAttachmentBytes(kind: "image" | "audio" | "text", data: string): number {
@@ -440,22 +468,29 @@ export function parseCodexConfig(text: string): { baseUrl?: string; envKey?: str
       tables.set(name, current);
       continue;
     }
-    const kv = /^\s*([A-Za-z0-9_-]+)\s*=\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)')\s*(?:#.*)?$/.exec(line);
+    const kv = /^\s*(?:"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)'|([A-Za-z0-9_-]+))\s*=\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)')\s*(?:#.*)?$/.exec(line);
     if (kv) {
-      const key = kv[1];
-      const val = kv[2] ?? kv[3] ?? "";
+      const key = kv[1] ?? kv[2] ?? kv[3];
+      const val = kv[4] ?? kv[5] ?? "";
       if (!current.has(key)) current.set(key, val);
       continue;
     }
+    // Fail closed if a basic-quoted key uses backslash escapes (e.g. "env\u005fkey") that could hide env_key.
+    if (/^\s*"[^"\r\n]*\\[^"\r\n]*"\s*=/.test(line)) {
+      current.set("env_key", null);
+    }
     // Record non-string/multiline assignments as invalid (null) so explicit invalid values fail closed.
-    const anyAssign = /^\s*([A-Za-z0-9_-]+)\s*=/.exec(line);
-    if (anyAssign && !current.has(anyAssign[1])) {
-      const closedMultiline = /^\s*[A-Za-z0-9_-]+\s*=\s*(?:"""([^"\\\r\n]*)"""|'''([^'\r\n]*)''')\s*(?:#.*)?$/.exec(line);
-      if (closedMultiline) {
-        current.set(anyAssign[1], closedMultiline[1] ?? closedMultiline[2] ?? "");
-        continue;
-      } else {
-        current.set(anyAssign[1], null);
+    const anyAssign = /^\s*(?:"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)'|([A-Za-z0-9_-]+))\s*=/.exec(line);
+    if (anyAssign) {
+      const key = anyAssign[1] ?? anyAssign[2] ?? anyAssign[3];
+      if (!current.has(key)) {
+        const closedMultiline = /^\s*(?:"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+'|[A-Za-z0-9_-]+)\s*=\s*(?:"""([^"\\\r\n]*)"""|'''([^'\r\n]*)''')\s*(?:#.*)?$/.exec(line);
+        if (closedMultiline) {
+          current.set(key, closedMultiline[1] ?? closedMultiline[2] ?? "");
+          continue;
+        } else {
+          current.set(key, null);
+        }
       }
     }
     inMultiline = advanceTomlMultiline(line, inMultiline);
@@ -757,20 +792,20 @@ const SENSITIVE_HOME_REL_DIRS = [
   ".cargo",
   ".claude",
   ".codex",
+  ".cursor",
+  ".gemini",
+  ".windsurf",
+  ".continue",
+  ".aider",
+  ".antigravity",
   ".ditto",
   ".t3/userdata",
-  ".config/heyditto",
-  ".config/omnisynth",
-  ".config/gh",
-  ".config/gcloud",
-  ".config/opencode",
-  ".config/1Password",
-  ".config/google-chrome",
-  ".config/chromium",
-  ".config/BraveSoftware",
+  ".config",
   ".password-store",
   ".mozilla",
   ".local/share/opencode",
+  ".local/share/keyrings",
+  ".local/share/gnome-keyring",
   "Library/Keychains",
   "Library/Cookies",
   "Library/Safari",
@@ -820,6 +855,7 @@ export interface BridgeAttachmentPolicyOptions {
   userDataDir?: string;
   bridgeDataDir?: string;
   xdgConfigHome?: string;
+  dittoConfigDir?: string;
   resolveReal?: (p: string) => string;
   isRegularFile?: (p: string) => boolean;
 }
@@ -853,6 +889,10 @@ export function resolveAllowedBridgeAttachmentPath(
   };
   for (const dir of [canonicalDir(opts.userDataDir), canonicalDir(opts.bridgeDataDir)]) {
     if (dir && isInsideDir(real, dir)) return { ok: false, reason: "access to OmniSynth application data is blocked" };
+  }
+  const dittoConfig = canonicalDir(opts.dittoConfigDir);
+  if (dittoConfig && isInsideDir(real, dittoConfig)) {
+    return { ok: false, reason: "access to Ditto CLI configuration is blocked" };
   }
   for (const sysDir of SENSITIVE_SYSTEM_DIRS) {
     const blocked = canonicalDir(sysDir) ?? sysDir;

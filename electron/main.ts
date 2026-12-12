@@ -15,6 +15,7 @@ import { deleteSecret, setSecret } from "./secrets";
 import { Bridge } from "./bridge";
 import {
   buildBudgetedHttpsResponse,
+  claimDroppedGrants,
   classifyDesktopHttpsRequest,
   createPinnedHttpsBudget,
   extractBundledCliArgs,
@@ -31,6 +32,7 @@ import {
   MAX_IPC_IDENTIFIER_CHARS,
   MAX_PENDING_GENERATE,
   MAX_SECRET_VALUE_CHARS,
+  MAX_TOTAL_ATTACHMENT_BYTES,
   parseGenerateDeepLink,
   parseQaPort,
   readRegularFileBounded,
@@ -93,18 +95,25 @@ app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 let win: BrowserWindow | null = null;
 const bridge = new Bridge({
   window: () => win,
-  readAttachments: (paths) =>
-    paths
-      .map((p) => {
-        try {
-          // Bridge grants always hold canonical realPath values re-verified right before read;
-          // refuse symlinks here to close any TOCTOU swap window between consent and openSync.
-          return readAttachment(p, { noFollow: true });
-        } catch {
-          return null;
+  readAttachments: (paths) => {
+    const out: Attachment[] = [];
+    let remaining = MAX_TOTAL_ATTACHMENT_BYTES;
+    for (const p of paths) {
+      if (remaining <= 0) break;
+      try {
+        // Bridge grants always hold canonical realPath values re-verified right before read;
+        // refuse symlinks here to close any TOCTOU swap window between consent and openSync.
+        const a = readAttachment(p, { noFollow: true, maxBytes: Math.min(MAX_ATTACHMENT_BYTES, remaining) });
+        if (a) {
+          remaining = Math.max(0, remaining - a.size);
+          out.push(a);
         }
-      })
-      .filter((a): a is Attachment => a !== null),
+      } catch {
+        /* skip unreadable or over-budget file */
+      }
+    }
+    return out;
+  },
 });
 /** A deep-link job that arrived before the renderer finished loading. */
 const pendingGenerate: Array<{ prompt: string; mode?: "new" | "iterate"; source?: string }> = [];
@@ -264,9 +273,17 @@ const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
  */
 function readAttachmentsReportingSkips(paths: string[]): Array<Attachment | null> {
   const skipped: string[] = [];
+  let remaining = MAX_TOTAL_ATTACHMENT_BYTES;
   const out = paths.map((p) => {
+    const cap = Math.min(MAX_ATTACHMENT_BYTES, remaining);
+    if (cap <= 0) {
+      skipped.push(`${basename(p)}: total attachment size exceeds ${Math.round(MAX_TOTAL_ATTACHMENT_BYTES / 1024 / 1024)} MB`);
+      return null;
+    }
     try {
-      return readAttachment(p);
+      const a = readAttachment(p, { maxBytes: cap });
+      if (a) remaining = Math.max(0, remaining - a.size);
+      return a;
     } catch (error) {
       skipped.push(errorMessage(error));
       return null;
@@ -282,15 +299,19 @@ function readAttachmentsReportingSkips(paths: string[]): Array<Attachment | null
   return out;
 }
 
-function readAttachment(path: string, opts: { noFollow?: boolean } = {}): Attachment | null {
+function readAttachment(path: string, opts: { noFollow?: boolean; maxBytes?: number } = {}): Attachment | null {
   const ext = extname(path).toLowerCase();
   const kind: Attachment["kind"] | null = IMAGE_EXT.has(ext) ? "image" : AUDIO_EXT.has(ext) ? "audio" : TEXT_EXT.has(ext) ? "text" : null;
   if (!kind) return null;
+  const limit = Math.min(MAX_ATTACHMENT_BYTES, opts.maxBytes ?? MAX_ATTACHMENT_BYTES);
   let buf: Buffer;
   try {
-    buf = readRegularFileBounded(path, MAX_ATTACHMENT_BYTES, opts);
+    buf = readRegularFileBounded(path, limit, opts);
   } catch (err) {
     if (err instanceof FileTooLargeError) {
+      if (limit < MAX_ATTACHMENT_BYTES) {
+        throw new Error(`${basename(path)}: total attachment size exceeds ${Math.round(MAX_TOTAL_ATTACHMENT_BYTES / 1024 / 1024)} MB`);
+      }
       throw new Error(`${basename(path)} is ${Math.round(err.actualBytes / 1024 / 1024)} MB; attachments are limited to ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB`);
     }
     return null; // vanished, unreadable, or non-regular file: skip it, keep the others
@@ -460,11 +481,8 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.filesReadPaths, (e, paths: unknown) => {
     if (!isMainFrameSender(e) || !Array.isArray(paths)) return [];
-    const now = Date.now();
-    // One entry per requested path, in order (null = not granted, skipped or unreadable), so the
-    // renderer can match results to the dropped File objects by position, not by name.
-    const allowed = paths.slice(0, 64).map((p) => (typeof p === "string" && (dropped.get(p) ?? 0) >= now ? p : null));
-    for (const p of allowed) if (p) dropped.delete(p);
+    // Claim each one-time drop grant immediately so duplicates in the same call cannot replay it.
+    const allowed = claimDroppedGrants(dropped, paths, Date.now(), 64);
     const read = readAttachmentsReportingSkips(allowed.filter((p): p is string => p !== null));
     let next = 0;
     return allowed.map((p) => (p ? read[next++] : null));

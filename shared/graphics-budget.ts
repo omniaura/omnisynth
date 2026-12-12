@@ -34,6 +34,7 @@ export const PATH2D_BUDGET_BLOCK = 4096;
 const _Number = Number;
 const _String = String;
 const _RangeError = RangeError;
+const _TypeError = TypeError;
 const _isFinite = Number.isFinite;
 const _isNaN = Number.isNaN;
 const _parseInt = Number.parseInt;
@@ -149,6 +150,8 @@ const _Set = Set;
 const _SetAdd = Set.prototype.add;
 const _SetDelete = Set.prototype.delete;
 const _SetValues = Set.prototype.values;
+const _SetIterNext = (_ObjectGetPrototypeOf(new _Set().values()) as { next: () => IteratorResult<unknown> }).next;
+const _MapEntriesIterNext = (_ObjectGetPrototypeOf(new _Map().entries()) as { next: () => IteratorResult<[unknown, unknown]> }).next;
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
 const _WeakMapSet = WeakMap.prototype.set;
@@ -2112,6 +2115,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     : undefined;
   const origOffscreenWidthGet = origOffscreenWidthDesc?.get;
   const origOffscreenHeightGet = origOffscreenHeightDesc?.get;
+  const origOffscreenWidthSet = origOffscreenWidthDesc?.set;
+  const origOffscreenHeightSet = origOffscreenHeightDesc?.set;
   if (NativeOffscreenCanvas) {
     capCanvasDimensionAccessor(NativeOffscreenCanvas.prototype, "width", origOffscreenHeightGet, "OffscreenCanvas");
     capCanvasDimensionAccessor(NativeOffscreenCanvas.prototype, "height", origOffscreenWidthGet, "OffscreenCanvas");
@@ -2775,10 +2780,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
   }
 
+  let origImageBitmapClose: (() => void) | undefined;
   if (typeof ImageBitmap !== "undefined") {
     const closeDesc = _ObjectGetOwnPropertyDescriptor(ImageBitmap.prototype, "close");
     if (closeDesc && typeof closeDesc.value === "function" && closeDesc.configurable !== false) {
       const origClose = closeDesc.value as () => void;
+      origImageBitmapClose = origClose;
       _ObjectDefineProperty(ImageBitmap.prototype, "close", {
         configurable: false,
         writable: false,
@@ -3067,6 +3074,337 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         });
       }
     }
+  }
+
+  // --- structuredClone & postMessage graphics-surface cloning/transfer guards ---
+  // Cloning or transferring an ImageBitmap, OffscreenCanvas, or ImageData via structuredClone,
+  // MessagePort.prototype.postMessage, or window.postMessage mints a brand-new native object
+  // outside graphicsBudget's WeakMap so closing the original would zero liveBytes while retaining
+  // untracked multi-GiB GPU/Skia memory.
+  const origStructuredClone =
+    typeof (globalThis as { structuredClone?: unknown }).structuredClone === "function"
+      ? ((globalThis as unknown as { structuredClone: (value: unknown, options?: { transfer?: unknown[] }) => unknown }).structuredClone)
+      : undefined;
+  const MAX_CLONE_TRANSFER_ITEMS = 1024;
+  const MAX_CLONE_SCAN_NODES = 100_000;
+  const isNativeImageBitmap = (v: unknown): boolean => hasNativeGetter(v, origImageBitmapWidthGet);
+  const isNativeOffscreenCanvas = (v: unknown): boolean => hasNativeGetter(v, origOffscreenWidthGet);
+  const isNativeImageData = (v: unknown): boolean => hasNativeGetter(v, origImageDataWidthGet);
+  const isBlockedGraphicsCloneSurface = (v: unknown): boolean =>
+    isNativeImageBitmap(v) || isNativeOffscreenCanvas(v) || isNativeImageData(v);
+
+  const releaseClonedGraphicsSurface = (v: unknown): void => {
+    if (isNativeImageBitmap(v) && origImageBitmapClose) {
+      try {
+        _ReflectApply(origImageBitmapClose, v, []);
+      } catch {
+        /* ignore */
+      }
+    } else if (isNativeOffscreenCanvas(v)) {
+      try {
+        if (origOffscreenWidthSet) _ReflectApply(origOffscreenWidthSet, v, [0]);
+        if (origOffscreenHeightSet) _ReflectApply(origOffscreenHeightSet, v, [0]);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  const extractSafeTransferList = (rawTransfer: unknown, label: string): unknown[] | undefined => {
+    if (rawTransfer === undefined || rawTransfer === null) return undefined;
+    const out: unknown[] = [];
+    if (_ArrayIsArray(rawTransfer)) {
+      const len = rawTransfer.length;
+      if (len > MAX_CLONE_TRANSFER_ITEMS) {
+        throw new _RangeError(`${label} transfer list exceeds maximum of ${MAX_CLONE_TRANSFER_ITEMS} items.`);
+      }
+      for (let i = 0; i < len; i++) {
+        const item = rawTransfer[i];
+        if (isBlockedGraphicsCloneSurface(item)) {
+          throw new _RangeError(`${label} cannot transfer graphics surfaces outside the graphics memory budget.`);
+        }
+        out[out.length] = item;
+      }
+      return out;
+    }
+    if (typeof rawTransfer === "object" || typeof rawTransfer === "string") {
+      const iterFn = (rawTransfer as Record<PropertyKey, unknown>)[_SymbolIterator];
+      if (typeof iterFn !== "function") {
+        throw new _TypeError(`${label} transfer list must be iterable.`);
+      }
+      const iter = _ReflectApply(iterFn as () => Iterator<unknown>, rawTransfer, []);
+      for (;;) {
+        const step = iter.next();
+        if (step.done) break;
+        if (out.length >= MAX_CLONE_TRANSFER_ITEMS) {
+          throw new _RangeError(`${label} transfer list exceeds maximum of ${MAX_CLONE_TRANSFER_ITEMS} items.`);
+        }
+        if (isBlockedGraphicsCloneSurface(step.value)) {
+          throw new _RangeError(`${label} cannot transfer graphics surfaces outside the graphics memory budget.`);
+        }
+        out[out.length] = step.value;
+      }
+      return out;
+    }
+    throw new _TypeError(`${label} transfer list must be iterable.`);
+  };
+
+  const isNativeArrayBuffer = (v: unknown): boolean => {
+    if (!_abByteLengthGet || !v || typeof v !== "object") return false;
+    try {
+      _ReflectApply(_abByteLengthGet, v, []);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const inspectClonedGraph = (
+    root: unknown,
+    label: string,
+    collectArrayBuffers = false,
+  ): ArrayBuffer[] => {
+    const visited = new _WeakSet<object>();
+    const stack: unknown[] = [root];
+    const buffers = collectArrayBuffers ? new _Set<ArrayBuffer>() : null;
+    let nodes = 0;
+    let foundGraphics = false;
+    let overflow = false;
+
+    while (stack.length > 0) {
+      const cur = stack[stack.length - 1];
+      stack.length -= 1;
+      if (!cur || typeof cur !== "object") continue;
+      if (_ReflectApply(_WeakSetHas, visited, [cur])) continue;
+      _ReflectApply(_WeakSetAdd, visited, [cur]);
+
+      if (++nodes > MAX_CLONE_SCAN_NODES) {
+        overflow = true;
+        break;
+      }
+      if (isBlockedGraphicsCloneSurface(cur)) {
+        foundGraphics = true;
+        releaseClonedGraphicsSurface(cur);
+        continue;
+      }
+      if (isNativeArrayBuffer(cur)) {
+        if (buffers) _ReflectApply(_SetAdd, buffers, [cur as ArrayBuffer]);
+        continue;
+      }
+      if (_ArrayBufferIsView(cur)) {
+        if (buffers) {
+          let backing: unknown;
+          try {
+            backing = _typedArrayBufferGet ? _ReflectApply(_typedArrayBufferGet, cur, []) : undefined;
+          } catch {
+            try {
+              backing = _dataViewBufferGet ? _ReflectApply(_dataViewBufferGet, cur, []) : undefined;
+            } catch {
+              backing = undefined;
+            }
+          }
+          if (isNativeArrayBuffer(backing)) _ReflectApply(_SetAdd, buffers, [backing as ArrayBuffer]);
+        }
+        continue;
+      }
+      if (_ArrayIsArray(cur)) {
+        for (let i = 0; i < cur.length; i++) {
+          if (i in cur) stack[stack.length] = cur[i];
+        }
+        continue;
+      }
+      // Native Map / Set created by structuredClone
+      if (_MapSizeGet) {
+        let isMap = false;
+        try {
+          _ReflectApply(_MapSizeGet, cur, []);
+          isMap = true;
+        } catch {
+          isMap = false;
+        }
+        if (isMap) {
+          const it = _ReflectApply(_MapEntries, cur, []) as IterableIterator<[unknown, unknown]>;
+          for (;;) {
+            const step = _ReflectApply(_MapEntriesIterNext, it, []) as IteratorResult<[unknown, unknown]>;
+            if (step.done) break;
+            stack[stack.length] = step.value[0];
+            stack[stack.length] = step.value[1];
+          }
+          continue;
+        }
+      }
+      if (typeof Set !== "undefined") {
+        let isSet = false;
+        try {
+          const it = _ReflectApply(_SetValues, cur, []) as IterableIterator<unknown>;
+          isSet = true;
+          for (;;) {
+            const step = _ReflectApply(_SetIterNext, it, []) as IteratorResult<unknown>;
+            if (step.done) break;
+            stack[stack.length] = step.value;
+          }
+        } catch {
+          isSet = false;
+        }
+        if (isSet) continue;
+      }
+      // Plain objects / Errors / etc. (guaranteed getter-free on structuredClone output)
+      const keys = _ObjectKeys(cur);
+      for (let i = 0; i < keys.length; i++) {
+        stack[stack.length] = (cur as Record<string, unknown>)[keys[i]];
+      }
+    }
+
+    if (foundGraphics) {
+      throw new _RangeError(`${label} cannot clone or transfer graphics surfaces outside the graphics memory budget.`);
+    }
+    if (overflow) {
+      throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+    }
+    const out: ArrayBuffer[] = [];
+    if (buffers) {
+      const it = _ReflectApply(_SetValues, buffers, []) as IterableIterator<ArrayBuffer>;
+      for (;;) {
+        const step = _ReflectApply(_SetIterNext, it, []) as IteratorResult<ArrayBuffer>;
+        if (step.done) break;
+        out[out.length] = step.value;
+      }
+    }
+    return out;
+  };
+
+  if (origStructuredClone) {
+    const guardedStructuredClone = function structuredClone(value: unknown, options?: unknown): unknown {
+      let cleanOpts: { transfer?: unknown[] } | undefined;
+      if (options !== undefined && options !== null) {
+        if (typeof options !== "object") {
+          throw new _TypeError("structuredClone options must be an object.");
+        }
+        const rawTransfer = (options as { transfer?: unknown }).transfer;
+        if (rawTransfer !== undefined) {
+          cleanOpts = { transfer: extractSafeTransferList(rawTransfer, "structuredClone") };
+        }
+      }
+      const cloned = _ReflectApply(
+        origStructuredClone,
+        globalThis,
+        cleanOpts ? [value, cleanOpts] : [value],
+      );
+      inspectClonedGraph(cloned, "structuredClone", false);
+      return cloned;
+    };
+
+    const scDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "structuredClone");
+    if (!scDesc || scDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "structuredClone", {
+        value: guardedStructuredClone,
+        writable: false,
+        configurable: false,
+        enumerable: true,
+      });
+    }
+    if (typeof Window !== "undefined") {
+      const wScDesc = _ObjectGetOwnPropertyDescriptor(Window.prototype, "structuredClone");
+      if (wScDesc && wScDesc.configurable !== false) {
+        _ObjectDefineProperty(Window.prototype, "structuredClone", {
+          value: guardedStructuredClone,
+          writable: false,
+          configurable: false,
+          enumerable: true,
+        });
+      }
+    }
+
+    // Wrap MessagePort.prototype.postMessage BEFORE lockWebAudioPrototypes() seals MessagePort.
+    if (typeof MessagePort !== "undefined") {
+      const mpDesc = _ObjectGetOwnPropertyDescriptor(MessagePort.prototype, "postMessage");
+      if (mpDesc && typeof mpDesc.value === "function" && mpDesc.configurable !== false) {
+        const origMpPost = mpDesc.value as (...args: unknown[]) => void;
+        _ObjectDefineProperty(MessagePort.prototype, "postMessage", {
+          configurable: false,
+          writable: false,
+          enumerable: mpDesc.enumerable ?? true,
+          value(this: MessagePort, message: unknown, transferOrOptions?: unknown) {
+            let rawTransfer: unknown;
+            if (transferOrOptions !== undefined && transferOrOptions !== null) {
+              if (_ArrayIsArray(transferOrOptions)) {
+                rawTransfer = transferOrOptions;
+              } else if (typeof transferOrOptions === "object" && "transfer" in (transferOrOptions as object)) {
+                rawTransfer = (transferOrOptions as { transfer?: unknown }).transfer;
+              } else if (
+                typeof (transferOrOptions as Record<PropertyKey, unknown>)[_SymbolIterator] === "function"
+              ) {
+                rawTransfer = transferOrOptions;
+              }
+            }
+            const safeTransfer = extractSafeTransferList(rawTransfer, "MessagePort.postMessage");
+            const cloned = _ReflectApply(
+              origStructuredClone,
+              globalThis,
+              safeTransfer ? [message, { transfer: safeTransfer }] : [message],
+            );
+            const outBuffers = inspectClonedGraph(cloned, "MessagePort.postMessage", true);
+            return _ReflectApply(
+              origMpPost,
+              this,
+              outBuffers.length > 0 ? [cloned, outBuffers] : [cloned],
+            );
+          },
+        });
+      }
+    }
+
+    // Wrap window.postMessage (both globalThis and Window.prototype) to stop self-postMessage
+    // graphics-surface cloning/transferring while preserving parent.postMessage captured at load.
+    const wrapWindowPostMessage = (hostObj: object, key: string) => {
+      const desc = _ObjectGetOwnPropertyDescriptor(hostObj, key);
+      if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+      const origWinPost = desc.value as (...args: unknown[]) => void;
+      _ObjectDefineProperty(hostObj, key, {
+        configurable: false,
+        writable: false,
+        enumerable: desc.enumerable ?? true,
+        value(this: unknown, message: unknown, targetOriginOrOptions?: unknown, transfer?: unknown) {
+          let targetOrigin: string | undefined;
+          let rawTransfer = transfer;
+          let usedOptionsObj = false;
+          if (
+            arguments.length <= 2 &&
+            targetOriginOrOptions !== undefined &&
+            targetOriginOrOptions !== null &&
+            typeof targetOriginOrOptions === "object"
+          ) {
+            usedOptionsObj = true;
+            const optsObj = targetOriginOrOptions as { targetOrigin?: unknown; transfer?: unknown };
+            if (optsObj.targetOrigin !== undefined) targetOrigin = _String(optsObj.targetOrigin);
+            rawTransfer = optsObj.transfer;
+          } else if (targetOriginOrOptions !== undefined) {
+            targetOrigin = _String(targetOriginOrOptions);
+          }
+          const safeTransfer = extractSafeTransferList(rawTransfer, "window.postMessage");
+          const cloned = _ReflectApply(
+            origStructuredClone,
+            globalThis,
+            safeTransfer ? [message, { transfer: safeTransfer }] : [message],
+          );
+          const outBuffers = inspectClonedGraph(cloned, "window.postMessage", true);
+          if (usedOptionsObj) {
+            const cleanPostOpts: { targetOrigin?: string; transfer?: ArrayBuffer[] } = {};
+            if (targetOrigin !== undefined) cleanPostOpts.targetOrigin = targetOrigin;
+            if (outBuffers.length > 0) cleanPostOpts.transfer = outBuffers;
+            return _ReflectApply(origWinPost, this, [cloned, cleanPostOpts]);
+          }
+          const fwd: unknown[] = [cloned];
+          if (targetOrigin !== undefined) {
+            fwd[fwd.length] = targetOrigin;
+            if (outBuffers.length > 0) fwd[fwd.length] = outBuffers;
+          }
+          return _ReflectApply(origWinPost, this, fwd);
+        },
+      });
+    };
+    wrapWindowPostMessage(globalThis, "postMessage");
+    if (typeof Window !== "undefined") wrapWindowPostMessage(Window.prototype, "postMessage");
   }
 
   // --- Blob / File pre-decode raster inspection, Blob URL tracking & HTMLImageElement.prototype.decode ---

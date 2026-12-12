@@ -1117,42 +1117,57 @@ export function initScript(seed: number): string {
     if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
     const orig = desc.value;
     const isSiblingOp = method === "before" || method === "after" || method === "replaceWith";
-    const isChildOp = method === "appendChild" || method === "insertBefore" || method === "replaceChild" || method === "removeChild" || method === "append" || method === "prepend" || method === "replaceChildren";
+    const isVariadicDomStringOp = method === "append" || method === "prepend" || method === "replaceChildren" || method === "before" || method === "after" || method === "replaceWith";
+    const isChildOp = method === "appendChild" || method === "insertBefore" || method === "moveBefore" || method === "replaceChild" || method === "removeChild" || method === "append" || method === "prepend" || method === "replaceChildren";
     _defineProperty(proto, method, {
       configurable: false,
       writable: false,
       enumerable: desc.enumerable !== undefined ? desc.enumerable : true,
       value() {
+        let forwarded = null;
+        if (isVariadicDomStringOp) {
+          forwarded = [];
+          for (let i = 0; i < arguments.length; i++) {
+            const raw = arguments[i];
+            forwarded[i] = getNodeTypeSafe(raw) > 0 ? raw : _String(raw);
+          }
+        }
+        const effectiveArgs = forwarded || arguments;
         if (method !== "removeChild" && method !== "remove" && method !== "insertAdjacentText" && method !== "deleteContents" && method !== "extractContents") {
-          const checkCount = allArgs ? arguments.length : arguments.length > 0 ? 1 : 0;
+          const checkCount = allArgs ? effectiveArgs.length : effectiveArgs.length > 0 ? 1 : 0;
           for (let i = 0; i < checkCount; i++) {
-            assertNoBlockedNode(arguments[i]);
-            assertSafeInsertedStyles(arguments[i]);
+            assertNoBlockedNode(effectiveArgs[i]);
+            assertSafeInsertedStyles(effectiveArgs[i]);
           }
         }
         if (isChildOp) {
           if (method === "removeChild") {
-            if (arguments.length > 0) validateCliContainingStyles(this, true, "removeChild", arguments[0], []);
+            if (effectiveArgs.length > 0) validateCliContainingStyles(this, true, "removeChild", effectiveArgs[0], []);
           } else {
             const inserted = [];
-            if (method === "appendChild" || method === "insertBefore" || method === "replaceChild") {
-              if (arguments.length > 0) inserted[0] = arguments[0];
+            if (method === "appendChild" || method === "insertBefore" || method === "moveBefore" || method === "replaceChild") {
+              if (effectiveArgs.length > 0) inserted[0] = effectiveArgs[0];
             } else {
-              for (let i = 0; i < arguments.length; i++) inserted[i] = arguments[i];
+              for (let i = 0; i < effectiveArgs.length; i++) inserted[i] = effectiveArgs[i];
             }
-            const ref = method === "insertBefore" || method === "replaceChild" ? arguments[1] : null;
-            validateCliContainingStyles(this, true, method, ref, inserted);
+            const ref = method === "insertBefore" || method === "moveBefore" || method === "replaceChild" ? effectiveArgs[1] : null;
+            validateCliContainingStyles(this, true, method === "moveBefore" ? "insertBefore" : method, ref, inserted);
           }
         } else if (isSiblingOp) {
           const parent = getParentElementSafe(this);
           if (parent) {
             const inserted = [];
-            for (let i = 0; i < arguments.length; i++) inserted[i] = arguments[i];
+            for (let i = 0; i < effectiveArgs.length; i++) inserted[i] = effectiveArgs[i];
             validateCliContainingStyles(parent, true, method, this, inserted);
           }
         } else if (method === "remove") {
           const parent = getParentElementSafe(this);
           if (parent) validateCliContainingStyles(parent, true, "replaceWith", this, []);
+        } else if (method === "adoptNode") {
+          if (effectiveArgs.length > 0) {
+            const parent = getParentElementSafe(effectiveArgs[0]);
+            if (parent) validateCliContainingStyles(parent, true, "replaceWith", effectiveArgs[0], []);
+          }
         } else if (method === "insertNode") {
           if (!origRangeStartContainerGet || !origRangeStartOffsetGet) {
             throw new Error("Range.insertNode CSS inspection is unavailable in the render host.");
@@ -1296,7 +1311,7 @@ export function initScript(seed: number): string {
           }
           return _reflectApply(orig, this, [posStr, dataStr]);
         }
-        return _reflectApply(orig, this, arguments);
+        return _reflectApply(orig, this, forwarded || arguments);
       },
     });
   };
@@ -1309,6 +1324,7 @@ export function initScript(seed: number): string {
   if (typeof Element !== "undefined") {
     for (const m of ["append", "prepend", "after", "before", "replaceWith", "replaceChildren", "insertAdjacentElement"]) guardInsert(Element.prototype, m, true);
     guardInsert(Element.prototype, "remove", false);
+    guardInsert(Element.prototype, "moveBefore", false);
     guardInsert(Element.prototype, "insertAdjacentText", false);
   }
   if (typeof CharacterData !== "undefined") {
@@ -1317,6 +1333,7 @@ export function initScript(seed: number): string {
   }
   if (typeof DocumentType !== "undefined") {
     for (const m of ["after", "before", "replaceWith"]) guardInsert(DocumentType.prototype, m, true);
+    guardInsert(DocumentType.prototype, "remove", false);
   }
   if (typeof Range !== "undefined") {
     guardInsert(Range.prototype, "insertNode", false);
@@ -1370,9 +1387,12 @@ export function initScript(seed: number): string {
   }
   if (typeof Document !== "undefined") {
     for (const m of ["append", "prepend", "replaceChildren"]) guardInsert(Document.prototype, m, true);
+    guardInsert(Document.prototype, "moveBefore", false);
+    guardInsert(Document.prototype, "adoptNode", false);
   }
   if (typeof DocumentFragment !== "undefined") {
     for (const m of ["append", "prepend", "replaceChildren"]) guardInsert(DocumentFragment.prototype, m, true);
+    guardInsert(DocumentFragment.prototype, "moveBefore", false);
   }
   (${installWorkletAddModuleGuard.toString()})(${createWorkletModuleAnalyzer.toString()}, {
     label: "the render host",

@@ -79,6 +79,16 @@ const _PageTransitionPersistedGet =
   typeof PageTransitionEvent !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(PageTransitionEvent.prototype, "persisted")?.get
     : undefined;
+const _postMessage = parent.postMessage.bind(parent);
+// Unguessable per-frame capability token generated before any untrusted Strudel code runs.
+// Authenticates frame -> parent replies, meter updates, and disposal acks.
+const FRAME_TOKEN = (() => {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, "0");
+  return hex;
+})();
 
 installUntrustedFrameSandbox({ label: "the Strudel frame", extraBlockedGlobals: ["initStrudel"] });
 installGraphicsAllocationGuards();
@@ -228,7 +238,8 @@ let commands: Promise<void> = _PromiseResolve();
 let replyOrigin = initialReplyOrigin();
 let lastRejectedCps: number | null = null;
 let replHandle: Awaited<ReturnType<typeof initStrudel>> | null = null;
-const message = (value: Record<string, unknown>) => parent.postMessage({ channel: "omnisynth-strudel", operation: generation, ...value }, replyOrigin);
+const message = (value: Record<string, unknown>) =>
+  _postMessage({ channel: "omnisynth-strudel", token: FRAME_TOKEN, operation: generation, ...value }, replyOrigin);
 const state = () => ({ playing, error, events, audioContext: getAudioContext().state });
 
 const MAX_PROTO_CHAIN_DEPTH = 64;

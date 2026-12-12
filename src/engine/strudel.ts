@@ -31,12 +31,58 @@ const [status, setStatus] = createSignal({ playing: false, error: null as string
 let frame: HTMLIFrameElement | null = null;
 let ready: Promise<void> | null = null;
 let origin = "";
+let frameToken: string | null = null;
 let nextID = 0;
 let revision = 0;
 let removeListener = () => {};
 const pending = new Map<number, { operation: number; resolve: (state: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
 
+const MIN_FRAME_TOKEN_LEN = 16;
 const ALLOWED_AUDIO_CONTEXT_STATES = new Set(["uninitialized", "suspended", "running", "closed"]);
+
+export function createStrudelMessageReceiver(opts: {
+  getSource: () => MessageEventSource | null;
+  expectedOrigin: string;
+  onReady: (token: string) => void;
+  onInitError: (errorMessage: string) => void;
+  onMeter: (data: Record<string, unknown>) => void;
+  onReply: (data: Record<string, unknown>) => void;
+}): (event: MessageEvent) => void {
+  let boundToken: string | null = null;
+  let settled = false;
+  return (event: MessageEvent) => {
+    if (event.source !== opts.getSource() || event.origin !== opts.expectedOrigin || event.data?.channel !== "omnisynth-strudel") {
+      return;
+    }
+    const data = event.data as Record<string, unknown>;
+    if (data.type === "ready") {
+      // One-time bootstrap handshake before any untrusted Strudel code can run.
+      if (settled) return;
+      if (typeof data.token !== "string" || data.token.length < MIN_FRAME_TOKEN_LEN) return;
+      settled = true;
+      boundToken = data.token;
+      opts.onReady(data.token);
+      return;
+    }
+    if (data.type === "init-error") {
+      // Ignore post-ready `init-error` messages so untrusted Strudel code cannot detach the parent listener.
+      if (settled) return;
+      settled = true;
+      opts.onInitError(typeof data.error === "string" ? data.error.slice(0, 2000) : "unknown error");
+      return;
+    }
+    if (!settled || boundToken === null || typeof data.token !== "string" || data.token !== boundToken) {
+      return;
+    }
+    if (data.type === "meter") {
+      opts.onMeter(data);
+      return;
+    }
+    if (data.type === "reply") {
+      opts.onReply(data);
+    }
+  };
+}
 
 function update(value: Record<string, unknown>): void {
   setStatus((previous) => ({
@@ -67,21 +113,32 @@ async function initialize(): Promise<void> {
     const iframe = frame;
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => { window.removeEventListener("message", receive); reject(new Error("Strudel engine did not initialize.")); }, 15000);
-      const receive = (event: MessageEvent) => {
-        if (event.source !== iframe.contentWindow || event.origin !== origin || event.data?.channel !== "omnisynth-strudel") return;
-        const data = event.data;
-        if (data.type === "ready") { clearTimeout(timer); resolve(); return; }
-        if (data.type === "init-error") { clearTimeout(timer); window.removeEventListener("message", receive); reject(new Error(`Strudel engine failed to initialize: ${typeof data.error === "string" ? data.error.slice(0, 2000) : "unknown error"}`)); return; }
-        if (data.type === "meter") { if (data.operation === revision) update(data); return; }
-        if (data.type !== "reply") return;
-        const call = pending.get(data.id);
-        if (!call) return;
-        clearTimeout(call.timer);
-        pending.delete(data.id);
-        if (data.state && typeof data.state === "object" && !Array.isArray(data.state) && call.operation === revision) update(data.state as Record<string, unknown>);
-        if (data.ok === true) call.resolve(data.state);
-        else call.reject(new Error(typeof data.error === "string" ? data.error.slice(0, 2000) : "Strudel evaluation failed."));
-      };
+      const receive = createStrudelMessageReceiver({
+        getSource: () => iframe.contentWindow,
+        expectedOrigin: origin,
+        onReady: (token) => {
+          clearTimeout(timer);
+          frameToken = token;
+          resolve();
+        },
+        onInitError: (errMsg) => {
+          clearTimeout(timer);
+          window.removeEventListener("message", receive);
+          reject(new Error(`Strudel engine failed to initialize: ${errMsg}`));
+        },
+        onMeter: (data) => {
+          if (data.operation === revision) update(data);
+        },
+        onReply: (data) => {
+          const call = typeof data.id === "number" ? pending.get(data.id) : undefined;
+          if (!call) return;
+          clearTimeout(call.timer);
+          pending.delete(data.id as number);
+          if (data.state && typeof data.state === "object" && !Array.isArray(data.state) && call.operation === revision) update(data.state as Record<string, unknown>);
+          if (data.ok === true) call.resolve(data.state);
+          else call.reject(new Error(typeof data.error === "string" ? data.error.slice(0, 2000) : "Strudel evaluation failed."));
+        },
+      });
       window.addEventListener("message", receive);
       removeListener = () => window.removeEventListener("message", receive);
       iframe.src = url;
@@ -89,7 +146,7 @@ async function initialize(): Promise<void> {
     });
   })();
   try { await ready; }
-  catch (error) { removeListener(); frame?.remove(); frame = null; ready = null; throw error; }
+  catch (error) { removeListener(); frame?.remove(); frame = null; frameToken = null; ready = null; throw error; }
 }
 
 function resetFrame(ownedFrame: HTMLIFrameElement | null, operation: number, reason: Error): void {
@@ -101,6 +158,8 @@ function resetFrame(ownedFrame: HTMLIFrameElement | null, operation: number, rea
   pending.clear();
   removeListener();
   const ownedOrigin = origin;
+  const ownedToken = frameToken;
+  frameToken = null;
   const id = ++nextID;
   let removed = false;
   const finish = () => {
@@ -111,7 +170,17 @@ function resetFrame(ownedFrame: HTMLIFrameElement | null, operation: number, rea
     ownedFrame.remove();
   };
   const receive = (event: MessageEvent) => {
-    if (event.source === ownedFrame.contentWindow && event.origin === ownedOrigin && event.data?.channel === "omnisynth-strudel" && event.data.type === "disposed" && event.data.id === id) finish();
+    if (
+      event.source === ownedFrame.contentWindow &&
+      event.origin === ownedOrigin &&
+      event.data?.channel === "omnisynth-strudel" &&
+      ownedToken !== null &&
+      event.data.token === ownedToken &&
+      event.data.type === "disposed" &&
+      event.data.id === id
+    ) {
+      finish();
+    }
   };
   const timer = setTimeout(finish, 1000);
   window.addEventListener("message", receive);

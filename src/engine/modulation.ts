@@ -499,10 +499,17 @@ export function parseModSource(input: unknown): ModSource {
         throw new Error(`source "${raw.type}" requires a positive rate (<= ${MAX_LFO_HZ} Hz)`);
       }
       if (typeof raw.rate === "string") {
-        const seconds = Tone.Time(raw.rate).toSeconds();
+        const trimmedRate = raw.rate.trim();
+        if (!trimmedRate || trimmedRate.length > 16) {
+          throw new Error(`source "${raw.type}" requires a positive rate (<= ${MAX_LFO_HZ} Hz)`);
+        }
+        const seconds = Tone.Time(trimmedRate).toSeconds();
         if (!Number.isFinite(seconds) || seconds <= 0 || 1 / seconds > MAX_LFO_HZ) {
           throw new Error(`source "${raw.type}" requires a positive rate (<= ${MAX_LFO_HZ} Hz)`);
         }
+      }
+      if (raw.type === "random" && raw.smooth !== undefined && (typeof raw.smooth !== "number" || !Number.isFinite(raw.smooth) || raw.smooth < 0 || raw.smooth > 0.99)) {
+        throw new Error('source "random" smooth must be a finite number in 0..0.99');
       }
       if (raw.type === "steps" && (!Array.isArray(raw.values) || raw.values.length > 4096 || !raw.values.every((value) => typeof value === "number" && Number.isFinite(value)))) {
         throw new Error('source "steps" requires up to 4096 finite numeric values');
@@ -512,7 +519,7 @@ export function parseModSource(input: unknown): ModSource {
       break;
     }
     case "follower":
-      if (typeof raw.track !== "string") throw new Error('source "follower" requires a track id');
+      if (!isSafeModKey(raw.track)) throw new Error('source "follower" requires a valid track id');
       for (const key of ["attack", "release"] as const) {
         const v = raw[key];
         if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) throw new Error(`source "follower" ${key} must be a non-negative number of seconds`);
@@ -522,7 +529,7 @@ export function parseModSource(input: unknown): ModSource {
       if (raw.band !== 0 && raw.band !== 1 && raw.band !== 2 && raw.band !== 3) throw new Error('source "band" requires band 0..3');
       break;
     case "macro":
-      if (typeof raw.name !== "string") throw new Error('source "macro" requires a name');
+      if (!isSafeModKey(raw.name)) throw new Error('source "macro" requires a valid name');
       break;
     case "bar":
     case "section":

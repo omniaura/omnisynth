@@ -266,6 +266,8 @@ export interface SpectralFrames {
   ltas: Float64Array;
   /** Optional per-frame log-magnitude columns for a spectrogram image. */
   columns?: Float32Array[];
+  /** Optional streaming energy-weighted spectral flatness over 100 Hz–8 kHz (computed without storing columns). */
+  flatness?: number;
   binHz: number;
 }
 
@@ -273,7 +275,7 @@ export interface SpectralFrames {
  * Hann-windowed STFT summarized per band. 4096-point frames at 48 kHz (11.7 Hz
  * bins, enough for the sub band) with 50% overlap: ~23 frames per second.
  */
-export function spectralFrames(channels: Float32Array[], sampleRate: number, opts: { stereo?: boolean; size?: number; columns?: boolean } = {}): SpectralFrames {
+export function spectralFrames(channels: Float32Array[], sampleRate: number, opts: { stereo?: boolean; size?: number; columns?: boolean; flatness?: boolean } = {}): SpectralFrames {
   if (!Number.isFinite(sampleRate) || sampleRate <= 0) throw new Error(`spectralFrames: invalid sample rate ${sampleRate}`);
   const size = opts.size ?? (sampleRate > 60000 ? 8192 : 4096);
   if (!Number.isInteger(size) || size < 64 || size > 65536 || (size & (size - 1)) !== 0) {
@@ -312,6 +314,11 @@ export function spectralFrames(channels: Float32Array[], sampleRate: number, opt
   const columns: Float32Array[] = [];
   const ltas = new Float64Array(size / 2);
   const wantStereo = opts.stereo && channels.length > 1;
+  const flatLo = Math.max(1, Math.round(100 / binHz));
+  const flatHi = Math.min(size / 2, Math.round(8000 / binHz));
+  const wantFlatness = Boolean(opts.flatness) && flatHi > flatLo;
+  let flatNum = 0;
+  let flatDen = 0;
   for (let f = 0; f < count; f++) {
     const off = f * hop;
     for (let i = 0; i < size; i++) {
@@ -332,6 +339,8 @@ export function spectralFrames(channels: Float32Array[], sampleRate: number, opt
     const fr = wantStereo ? new Float64Array(BANDS.length) : undefined;
     const fx = wantStereo ? new Float64Array(BANDS.length) : undefined;
     const col = opts.columns ? new Float32Array(size / 2) : undefined;
+    let frameFlatE = 0;
+    let frameFlatLg = 0;
     for (let k = 1; k < size / 2; k++) {
       let p: number;
       if (wantStereo) {
@@ -357,6 +366,16 @@ export function spectralFrames(channels: Float32Array[], sampleRate: number, opt
       if (bandOf[k] >= 0) bp[bandOf[k]] += p;
       if (thirdOf[k] >= 0) tp[thirdOf[k]] += p;
       if (col) col[k] = p;
+      if (wantFlatness && k >= flatLo && k < flatHi) {
+        const pf = p + 1e-14;
+        frameFlatE += pf;
+        frameFlatLg += Math.log(pf);
+      }
+    }
+    if (wantFlatness) {
+      const span = flatHi - flatLo;
+      flatNum += (Math.exp(frameFlatLg / span) / (frameFlatE / span)) * frameFlatE;
+      flatDen += frameFlatE;
     }
     band.push(bp);
     third.push(tp);
@@ -379,6 +398,7 @@ export function spectralFrames(channels: Float32Array[], sampleRate: number, opt
     ...(wantStereo ? { ll, rr, lr } : {}),
     ltas,
     ...(opts.columns ? { columns } : {}),
+    ...(opts.flatness ? { flatness: flatDen > 0 ? flatNum / flatDen : 0 } : {}),
     binHz,
   };
 }
@@ -689,6 +709,7 @@ export interface WindowGrid {
 }
 
 const MAX_GRID_WINDOWS = 50_000;
+const GRID_METER_UNITS = new Set([1, 2, 4, 8, 16, 32]);
 
 function buildGridWindows(durationSec: number, offset: number, seconds: number, withBar: boolean): TimeWindow[] {
   const windows: TimeWindow[] = [];
@@ -703,9 +724,18 @@ function buildGridWindows(durationSec: number, offset: number, seconds: number, 
 
 /** Bars from quarter-note BPM and a meter (Strudel: one cycle = one bar), else fixed windows. */
 export function windowGrid(durationSec: number, opts: { bpm?: number; meter?: [number, number]; windowSec?: number; offset?: number }): WindowGrid {
-  const offset = Number.isFinite(opts.offset) ? (opts.offset ?? 0) : 0;
-  if (opts.bpm && opts.bpm > 0) {
+  const offset = opts.offset ?? 0;
+  if (!Number.isFinite(offset) || offset < 0) {
+    throw new Error(`offset must be a finite non-negative number (got ${offset})`);
+  }
+  if (opts.bpm !== undefined) {
+    if (!Number.isFinite(opts.bpm) || opts.bpm < 1 || opts.bpm > 1000) {
+      throw new Error(`bpm must be between 1 and 1000 (got ${opts.bpm})`);
+    }
     const meter = opts.meter ?? [4, 4];
+    if (!Array.isArray(meter) || meter.length !== 2 || !Number.isInteger(meter[0]) || meter[0] < 1 || meter[0] > 32 || !GRID_METER_UNITS.has(meter[1])) {
+      throw new Error(`invalid meter ${JSON.stringify(meter)}`);
+    }
     const seconds = ((meter[0] * 4) / meter[1]) * (60 / opts.bpm);
     if (!Number.isFinite(seconds) || seconds <= 0) throw new Error("invalid bar duration");
     const windows = buildGridWindows(durationSec, offset, seconds, true);

@@ -4,8 +4,14 @@ import { describe, test } from "node:test";
 import * as Tone from "tone";
 import {
   AudioEngine,
+  MAX_EVOLUTION_OPS_PER_BAR,
   MAX_OSCILLATOR_PARTIALS,
   MAX_SECTION_BARS,
+  MAX_TOTAL_EFFECTS,
+  MAX_TOTAL_REVERBS,
+  MAX_TOTAL_REVERB_SECONDS,
+  MAX_TOTAL_SECTION_STEPS,
+  fxResourceUsage,
   isAllowedSynthType,
   isSafeEngineKey,
   isSafeParamSegment,
@@ -757,5 +763,333 @@ describe("importSong validation", () => {
     } finally {
       Tone.setContext(prevContext);
     }
+  });
+
+  test("AudioEngine enforces aggregate effect, reverb, reverb-IR-seconds, and section-step caps", async () => {
+    // 1. fxResourceUsage counts only live supported effects and clamps reverb IR durations.
+    const u = fxResourceUsage([
+      { type: "reverb", decay: 999, preDelay: 99 },
+      { type: "__invalid__" },
+      { type: "filter", frequency: 800 },
+    ]);
+    assert.equal(u.effects, 2);
+    assert.equal(u.reverbs, 1);
+    assert.equal(u.reverbSeconds, 32);
+
+    const eng = new AudioEngine();
+    const baseTrack = (id: string, fx: Array<{ type: string; decay?: number; preDelay?: number }>) => ({
+      id,
+      name: id,
+      instrument: "kick",
+      volume: -6,
+      pan: 0,
+      pattern: { subdivision: "16n" as const, notes: [{ hit: true }] },
+      fx,
+    });
+    const baseSong = (tracks: ReturnType<typeof baseTrack>[], masterFx: Array<{ type: string; decay?: number; preDelay?: number }> = []) => ({
+      version: 3 as const,
+      timestamp: 0,
+      bpm: 120,
+      timeSignature: [4, 4] as [number, number],
+      key: "C",
+      scale: "minor",
+      tracks,
+      sections: [],
+      arrangement: [],
+      customPatches: [],
+      masterFx,
+    });
+
+    // 2. importSong preflight rejects excessive live reverbs, reverb IR seconds, and total effects before mutating state.
+    await assert.rejects(
+      eng.importSong(baseSong([baseTrack("t1", Array.from({ length: MAX_TOTAL_REVERBS + 1 }, () => ({ type: "reverb", decay: 0.5 })))])),
+      /maximum of 16 live reverbs/,
+    );
+    await assert.rejects(
+      eng.importSong(baseSong([baseTrack("t1", Array.from({ length: 4 }, () => ({ type: "reverb", decay: 30, preDelay: 2 })))])),
+      /reverb IR budget/,
+    );
+    await assert.rejects(
+      eng.importSong(
+        baseSong(
+          Array.from({ length: 7 }, (_, i) =>
+            baseTrack(`t${i}`, Array.from({ length: 28 }, () => ({ type: "filter" }))),
+          ),
+        ),
+      ),
+      /maximum of 192 live effects/,
+    );
+
+    // 3. setMasterFx rejects exceeding aggregate reverb/effect limits when existing tracks already consume budget.
+    (eng as unknown as { started: boolean }).started = true;
+    (eng.tracks as unknown as Map<string, unknown>).set("existing", {
+      config: baseTrack("existing", []),
+      current: { subdivision: "16n", notes: [{ hit: true }] },
+      seed: [{ hit: true }],
+      muted: false,
+      solo: false,
+      rules: [],
+      fxBudget: { effects: MAX_TOTAL_EFFECTS - 1, reverbs: MAX_TOTAL_REVERBS, reverbSeconds: MAX_TOTAL_REVERB_SECONDS - 1 },
+      fxSlots: [],
+      effects: [],
+    });
+    assert.throws(() => eng.setMasterFx([{ type: "reverb", decay: 0.5 }]), /reverb limit/);
+    assert.throws(() => eng.setMasterFx([{ type: "filter" }, { type: "filter" }]), /effect limit/);
+
+    // 4. createSection and setSectionPattern enforce MAX_TOTAL_SECTION_STEPS across sections and tracks.
+    const engSec = new AudioEngine();
+    for (let i = 0; i < 64; i++) {
+      (engSec.tracks as unknown as Map<string, unknown>).set(`tr${i}`, {
+        config: { id: `tr${i}`, name: `tr${i}`, instrument: "kick", volume: 0, pattern: { subdivision: "32n", notes: [{ hit: true }] } },
+        current: { subdivision: "32n", notes: [{ hit: true }] },
+        seed: [{ hit: true }],
+        muted: false,
+        solo: false,
+        rules: [],
+        fxSlots: [],
+        effects: [],
+        fxBudget: { effects: 0, reverbs: 0, reverbSeconds: 0 },
+      });
+    }
+    // 64 tracks * 256 bars * 32 steps/bar = 524,288 fits exactly once; a second section must reject.
+    engSec.createSection("s1", "S1", MAX_SECTION_BARS);
+    assert.throws(() => engSec.createSection("s2", "S2", 1), /section pattern budget exceeded/);
+    assert.equal(engSec.sections.has("s2"), false);
+    assert.ok(MAX_TOTAL_SECTION_STEPS === 524_288);
+    // clear() on an uninitialized AudioEngine must succeed without throwing "engine not started".
+    assert.doesNotThrow(() => new AudioEngine().clear());
+
+    // 5. importSong clears prior masterFxBudget before adding incoming tracks so a valid song near the cap is not skipped.
+    const prevContext = Tone.getContext();
+    Tone.setContext({
+      transport: { bpm: { value: 120, rampTo() {}, cancelScheduledValues() {}, setValueAtTime() {} }, timeSignature: [4, 4], stop() {}, position: 0 },
+      state: "running",
+    } as unknown as Tone.BaseContext);
+    try {
+      const engImp = new AudioEngine();
+      (engImp as unknown as { init: () => Promise<void> }).init = async () => {
+        (engImp as unknown as { started: boolean }).started = true;
+      };
+      (engImp as unknown as { masterFxBudget: { effects: number; reverbs: number; reverbSeconds: number } }).masterFxBudget = {
+        effects: 20,
+        reverbs: 4,
+        reverbSeconds: 20,
+      };
+      (engImp as unknown as { setMasterFx: (chain: Array<{ type: string }>) => void }).setMasterFx = (chain) => {
+        const u = fxResourceUsage(chain as never);
+        (engImp as unknown as { assertEffectBudget: (u: unknown, opts: unknown) => void }).assertEffectBudget(u, { excludeMaster: true });
+        (engImp as unknown as { masterFxBudget: typeof u }).masterFxBudget = u;
+      };
+      (engImp as unknown as { addTrack: (cfg: import("./engine").TrackConfig) => void }).addTrack = (cfg) => {
+        const u = fxResourceUsage(cfg.fx);
+        (engImp as unknown as { assertEffectBudget: (u: unknown, opts: unknown) => void }).assertEffectBudget(u, {});
+        (engImp.tracks as unknown as Map<string, unknown>).set(cfg.id, {
+          config: cfg,
+          current: cfg.pattern,
+          seed: cfg.pattern.notes,
+          muted: false,
+          solo: false,
+          rules: [],
+          fxSlots: [],
+          effects: [],
+          fxBudget: u,
+          loop: { stop() {}, dispose() {} },
+          synth: { dispose() {} },
+          panner: { dispose() {} },
+          channel: { dispose() {} },
+          meter: { dispose() {} },
+        });
+      };
+      // 6 tracks * 30 filters = 180 effects + 0 masterFx fits 192, whereas 180 + stale 20 = 200 would fail if masterFx wasn't cleared first.
+      await engImp.importSong(
+        baseSong(
+          Array.from({ length: 6 }, (_, i) => baseTrack(`n${i}`, Array.from({ length: 30 }, () => ({ type: "filter" })))),
+          [],
+        ),
+      );
+      assert.equal(engImp.tracks.size, 6, "importSong must clear prior masterFxBudget before adding tracks");
+    } finally {
+      Tone.setContext(prevContext);
+    }
+
+    // 6. createPatch reducing a shared patch across multiple tracks succeeds against stale sibling budgets and rolls back on rebuild failure.
+    const engPatch = new AudioEngine();
+    (engPatch as unknown as { started: boolean }).started = true;
+    const sharedId = "test-shared-budget-patch";
+    try {
+      const initialPatch = engPatch.createPatch(sharedId, {
+        type: "Synth",
+        options: {},
+        effects: Array.from({ length: 10 }, () => ({ type: "filter" })),
+      });
+      const makeMockTrack = (id: string, instrument: string, effectsCount: number) => ({
+        config: { id, name: id, instrument, volume: 0, pan: 0, pattern: { subdivision: "16n" as const, notes: [{ hit: true }] }, fx: [] },
+        current: { subdivision: "16n", notes: [{ hit: true }] },
+        seed: [{ hit: true }],
+        muted: false,
+        solo: false,
+        rules: [],
+        fxSlots: [],
+        effects: [],
+        fxBudget: { effects: effectsCount, reverbs: 0, reverbSeconds: 0 },
+        loop: { start() {}, stop() {}, dispose() {} },
+      });
+      // Other tracks hold 180 effects; two sibling tracks carry stale 10-effect budgets.
+      // Reducing patch from 10 -> 5 yields final 180 + 5 + 5 = 190 <= 192, even though intermediate 180 + 10 + 5 = 195 > 192.
+      (engPatch.tracks as unknown as Map<string, unknown>).set("other", makeMockTrack("other", "kick", 180));
+      (engPatch.tracks as unknown as Map<string, unknown>).set("s1", makeMockTrack("s1", sharedId, 10));
+      (engPatch.tracks as unknown as Map<string, unknown>).set("s2", makeMockTrack("s2", sharedId, 10));
+      let failRebuild = false;
+      (engPatch as unknown as { addTrack: (cfg: import("./engine").TrackConfig) => void }).addTrack = (cfg) => {
+        if (failRebuild && cfg.id === "s2") throw new Error("simulated rebuild failure");
+        const presetFx = INSTRUMENT_PRESETS[cfg.instrument]?.effects ?? [];
+        const incoming = fxResourceUsage([...presetFx, ...(cfg.fx ?? [])]);
+        const excl = (engPatch as unknown as { budgetExcludeTrackIds: Set<string> | null }).budgetExcludeTrackIds;
+        const excludeTrackIds = excl ? new Set(excl) : new Set([cfg.id]);
+        excludeTrackIds.add(cfg.id);
+        (engPatch as unknown as { assertEffectBudget: (u: unknown, o: unknown) => void }).assertEffectBudget(incoming, { excludeTrackIds });
+        const cur = engPatch.tracks.get(cfg.id) as unknown as { fxBudget: typeof incoming };
+        cur.fxBudget = incoming;
+      };
+      engPatch.createPatch(sharedId, {
+        type: "Synth",
+        options: {},
+        effects: Array.from({ length: 5 }, () => ({ type: "filter" })),
+      });
+      assert.equal((engPatch.tracks.get("s1") as unknown as { fxBudget: { effects: number } }).fxBudget.effects, 5);
+      assert.equal((engPatch.tracks.get("s2") as unknown as { fxBudget: { effects: number } }).fxBudget.effects, 5);
+      assert.equal(INSTRUMENT_PRESETS[sharedId].effects?.length, 5);
+
+      // Failed rebuild restores previous preset and already-rebuilt sibling budget.
+      failRebuild = true;
+      assert.throws(
+        () =>
+          engPatch.createPatch(sharedId, {
+            type: "Synth",
+            options: {},
+            effects: Array.from({ length: 3 }, () => ({ type: "filter" })),
+          }),
+        /simulated rebuild failure/,
+      );
+      assert.equal(INSTRUMENT_PRESETS[sharedId].effects?.length, 5, "failed patch rebuild must restore previous preset");
+      assert.equal((engPatch.tracks.get("s1") as unknown as { fxBudget: { effects: number } }).fxBudget.effects, 5, "failed patch rebuild must roll back s1");
+      assert.equal(initialPatch.type, "Synth");
+    } finally {
+      delete INSTRUMENT_PRESETS[sharedId];
+    }
+  });
+
+  test("MarkovChain, genetic(), parseRules(), runEvolution(), oscillator partialCount/baseType, and ModMatrix sources enforce bounds", () => {
+    // 1. MarkovChain.generate() runs in O(N + M * uniqueStates) rather than O(N * M) on skewed inputs.
+    const skewed = Array.from({ length: 16_384 }, () => ({ note: "C4" }));
+    const chain = new MarkovChain(1);
+    chain.train(skewed);
+    const tMk = performance.now();
+    const outMk = chain.generate([{ note: "C4" }], 4096, 1);
+    assert.equal(outMk.length, 4096);
+    assert.ok(performance.now() - tMk < 250, "MarkovChain.generate() on skewed 16k input must not stall");
+    assert.equal(chain.generate([{ note: "C4" }], Number.NaN, Number.NaN).length, 0);
+    assert.equal(chain.generate([{ note: "C4" }], 16, Number.NaN).length, 16);
+
+    // 2. genetic() accounts for ctx.seed.length in its step budget when similarity is set.
+    const hugeSeed: Step[] = Array.from({ length: 32_768 }, () => ({ note: "C4" }));
+    const tGen = performance.now();
+    const evolved = genetic([{ note: "C4" }], { ...ctx, seed: hugeSeed }, { similarity: 0.5 }, 50, 64, 0.2);
+    assert.equal(evolved.length, 1);
+    assert.ok(performance.now() - tGen < 250, "genetic() must account for ctx.seed.length in MAX_GENETIC_STEP_BUDGET");
+
+    // 3. parseRules() rejects unknown op types and oversized lsystem rules, and non-finite mutator inputs stay safe.
+    assert.throws(() => parseRules([{ ops: [{ type: "not_an_op" as never }] }]), /unknown evolve op/);
+    assert.throws(
+      () =>
+        parseRules([
+          {
+            ops: [
+              {
+                type: "lsystem",
+                axiom: "0",
+                rules: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`k${i}`, "0"])),
+              },
+            ],
+          },
+        ]),
+      /at most 64 L-system rules/,
+    );
+    assert.equal(Mutators.rotate([{ note: "C4" }, { note: "D4" }], Number.NaN).length, 2);
+    assert.equal(Mutators.dropout([{ note: "C4" }], Number.NaN).length, 1);
+    const humanized = Mutators.humanize([{ note: "C4", velocity: 0.8 }], Number.NaN, Number.POSITIVE_INFINITY)[0];
+    assert.ok(Number.isFinite(humanized.velocity) && humanized.velocity! >= 0.2 && humanized.velocity! <= 1.0);
+    assert.equal(humanized.nudge, undefined);
+    assert.equal(Mutators.transposeScale([{ note: "C4" }], Number.NaN, "C", "minor")[0].note, "C4");
+    assert.equal(Mutators.stutter([{ note: "C4" }], Number.NaN, Number.NaN).length, 1);
+    assert.equal(Mutators.scaleSequence("C", "minor", 4, 8, { stepSize: Number.NaN, restProbability: Number.NaN, velocityRange: [Number.NaN, Number.NaN] }).length, 8);
+
+    // 4. runEvolution() caps aggregate evolution ops strictly at MAX_EVOLUTION_OPS_PER_BAR without overshooting.
+    const engEv = new AudioEngine();
+    let appliedOps = 0;
+    let appliedRules = 0;
+    (engEv as unknown as { applyRule: (_id: string, rule: { ops: unknown[] }) => void }).applyRule = (_id, rule) => {
+      appliedRules++;
+      appliedOps += Math.max(1, rule.ops.length);
+    };
+    // 15 rules * 17 ops = 255 ops, followed by a 2-op rule (255 + 2 = 257 > 256) which must not run.
+    const rulesNearCap = parseRules([
+      ...Array.from({ length: 15 }, () => ({ every: 1, ops: Array.from({ length: 17 }, () => ({ type: "reverse" as const })) })),
+      { every: 1, ops: [{ type: "reverse" as const }, { type: "reverse" as const }] },
+    ]);
+    (engEv.tracks as unknown as Map<string, unknown>).set("e1", {
+      config: { id: "e1", name: "e1", instrument: "kick", volume: 0, pattern: { subdivision: "16n", notes: [{ hit: true }] } },
+      current: { subdivision: "16n", notes: [{ hit: true }] },
+      seed: [{ hit: true }],
+      muted: false,
+      solo: false,
+      rules: rulesNearCap,
+      isDrum: true,
+    });
+    (engEv as unknown as { runEvolution: () => void }).runEvolution();
+    assert.equal(appliedRules, 15);
+    assert.equal(appliedOps, 255);
+    assert.ok(appliedOps <= MAX_EVOLUTION_OPS_PER_BAR);
+
+    // 5. Oscillator type/partialCount/baseType alignment prevents Tone digit concatenation (e.g. sine64 + 63 -> sine6463) and clamps playbackRate/Q.
+    const engPatch = new AudioEngine();
+    try {
+      const p1 = engPatch.createPatch("test-osc-concat", {
+        type: "Synth",
+        options: {
+          oscillator: { type: "sine64", partialCount: 63, baseType: "square64" },
+          filter: { Q: 99999 },
+          playbackRate: 99999,
+        },
+      });
+      const o1 = p1.options.oscillator as Record<string, unknown>;
+      assert.equal(o1.type, "sine63");
+      assert.equal(o1.partialCount, 63);
+      assert.equal(o1.baseType, "square");
+      assert.equal((p1.options.filter as Record<string, unknown>).Q, 24);
+      assert.equal(p1.options.playbackRate, 16);
+
+      const p2 = engPatch.createPatch("test-osc-basetype-concat", {
+        type: "Synth",
+        options: { oscillator: { type: "fmsine64", baseType: "sawtooth64" } },
+      });
+      const o2 = p2.options.oscillator as Record<string, unknown>;
+      assert.equal(o2.type, "fmsine64");
+      assert.equal(o2.baseType, "sawtooth");
+    } finally {
+      delete INSTRUMENT_PRESETS["test-osc-concat"];
+      delete INSTRUMENT_PRESETS["test-osc-basetype-concat"];
+    }
+
+    // 6. ModMatrix.add() rejects overlong LFO rate strings, out-of-range random.smooth, and unsafe follower/macro keys.
+    const mods = new ModMatrix(
+      () => ({ path: "bpm", min: 40, max: 300, get: () => 120, set: () => {} }),
+      () => null,
+    );
+    assert.throws(() => mods.add({ id: "m-long", source: { type: "lfo", rate: "4n".repeat(20) }, target: "bpm", depth: 10, offset: 120 }), /positive rate/);
+    assert.throws(() => mods.add({ id: "m-smooth-hi", source: { type: "random", rate: 2, smooth: 1 }, target: "bpm", depth: 10, offset: 120 }), /smooth must be a finite number/);
+    assert.throws(() => mods.add({ id: "m-smooth-nan", source: { type: "random", rate: 2, smooth: Number.NaN }, target: "bpm", depth: 10, offset: 120 }), /smooth must be a finite number/);
+    assert.throws(() => mods.add({ id: "m-fol", source: { type: "follower", track: "__proto__" }, target: "bpm", depth: 10, offset: 120 }), /valid track id/);
+    assert.throws(() => mods.add({ id: "m-mac", source: { type: "macro", name: "constructor" }, target: "bpm", depth: 10, offset: 120 }), /valid name/);
   });
 });

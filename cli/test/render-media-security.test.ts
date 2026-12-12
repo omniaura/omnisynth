@@ -14,8 +14,8 @@ import { buildEvaluatorScript, isAllowedRenderRequestUrl } from "../electron-hos
 import { writeOutputFileAtomic } from "../fs-safe.ts";
 import { encodeClip, parseCritique, readGeminiKey, validateGeminiBase } from "../listen.ts";
 import { main as cliMain } from "../main.ts";
-import { eqFilters, exciter, multiband } from "../master.ts";
-import { stemPaths } from "../mixcheck.ts";
+import { eqFilters, exciter, master, multiband } from "../master.ts";
+import { mixcheck, stemPaths } from "../mixcheck.ts";
 import { directiveMix, parseMixConfig } from "../mixchain.ts";
 import { phoneProfile } from "../phone.ts";
 import {
@@ -1288,6 +1288,144 @@ test("mixcheck and master --stems-in reject duplicate canonical stems, cap --exc
   } finally {
     if (savedLimit === undefined) delete process.env.OMNISYNTH_MAX_DECODED_BYTES;
     else process.env.OMNISYNTH_MAX_DECODED_BYTES = savedLimit;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("validateSong aggregate resource caps, windowGrid bounds, mixcheck streaming/masking scaling, and master/CLI parameter guards", async () => {
+  // 1. validateSong rejects songs exceeding aggregate live effects, reverbs, reverb IR seconds, or total section steps.
+  const baseSong: SongFile = {
+    version: 3,
+    timestamp: 0,
+    bpm: 120,
+    timeSignature: [4, 4],
+    key: "C",
+    scale: "minor",
+    tracks: [{ id: "t1", name: "Kick", instrument: "kick", volume: 0, pattern: { notes: [{ hit: true }], subdivision: "16n" } }],
+    sections: [],
+    arrangement: [],
+    customPatches: [],
+  };
+
+  const tooManyReverbs = validateSong(
+    {
+      ...baseSong,
+      tracks: [
+        {
+          id: "t1",
+          name: "Kick",
+          instrument: "kick",
+          volume: 0,
+          pattern: { notes: [{ hit: true }], subdivision: "16n" },
+          fx: Array.from({ length: 17 }, () => ({ type: "reverb", decay: 0.5 })),
+        },
+      ],
+    },
+    ["kick"],
+  );
+  assert.equal(tooManyReverbs.ok, false);
+  assert.ok(tooManyReverbs.errors.some((e) => /live reverbs/.test(e)));
+
+  const tooMuchIr = validateSong(
+    {
+      ...baseSong,
+      tracks: [
+        {
+          id: "t1",
+          name: "Kick",
+          instrument: "kick",
+          volume: 0,
+          pattern: { notes: [{ hit: true }], subdivision: "16n" },
+          fx: Array.from({ length: 4 }, () => ({ type: "reverb", decay: 30, preDelay: 2 })),
+        },
+      ],
+    },
+    ["kick"],
+  );
+  assert.equal(tooMuchIr.ok, false);
+  assert.ok(tooMuchIr.errors.some((e) => /reverb IR budget/.test(e)));
+
+  const tooManyFx = validateSong(
+    {
+      ...baseSong,
+      tracks: Array.from({ length: 7 }, (_, i) => ({
+        id: `t${i}`,
+        name: `T${i}`,
+        instrument: "kick",
+        volume: 0,
+        pattern: { notes: [{ hit: true }], subdivision: "16n" },
+        fx: Array.from({ length: 28 }, () => ({ type: "filter" })),
+      })),
+    },
+    ["kick"],
+  );
+  assert.equal(tooManyFx.ok, false);
+  assert.ok(tooManyFx.errors.some((e) => /live effects/.test(e)));
+
+  const manyTracks = Array.from({ length: 20 }, (_, i) => ({
+    id: `t${i}`,
+    name: `T${i}`,
+    instrument: "kick",
+    volume: 0,
+    pattern: { notes: [{ hit: true }], subdivision: "32n" as const },
+  }));
+  const bigPat = Array.from({ length: 4000 }, () => ({ hit: true }));
+  const trackPatterns = Object.fromEntries(manyTracks.map((t) => [t.id, bigPat]));
+  const tooManySectionSteps = validateSong(
+    {
+      ...baseSong,
+      tracks: manyTracks,
+      sections: Array.from({ length: 7 }, (_, i) => ({ id: `s${i}`, name: `S${i}`, bars: 125, trackPatterns })),
+      arrangement: ["s0"],
+    },
+    ["kick"],
+  );
+  assert.equal(tooManySectionSteps.ok, false);
+  assert.ok(tooManySectionSteps.errors.some((e) => /total steps/.test(e)));
+
+  // 2. windowGrid rejects negative/non-finite offset, out-of-range bpm, and invalid meter.
+  assert.throws(() => windowGrid(10, { offset: -100 }), /offset must be/);
+  assert.throws(() => windowGrid(10, { offset: Number.NaN }), /offset must be/);
+  assert.throws(() => windowGrid(10, { bpm: 50000 }), /bpm must be between 1 and 1000/);
+  assert.throws(() => windowGrid(10, { bpm: 0 }), /bpm must be between 1 and 1000/);
+  assert.throws(() => windowGrid(10, { bpm: 120, meter: [4, 3] }), /invalid meter/);
+
+  // 3. mixcheck streaming flatness and maskingRuns stay fast and accurate across many stems.
+  const sr = 8000;
+  const tone = Float32Array.from({ length: sr * 2 }, (_, i) => 0.25 * Math.sin((2 * Math.PI * 220 * i) / sr));
+  const noise = Float32Array.from({ length: sr * 2 }, (_, i) => 0.15 * Math.sin(i * 12.9898) * Math.cos(i * 78.233));
+  const stems = Array.from({ length: 24 }, (_, i) => ({
+    name: `stem${i}`,
+    path: `stem${i}.wav`,
+    channels: [i % 2 === 0 ? tone : noise],
+    sampleRate: sr,
+  }));
+  const tMc = performance.now();
+  const rep = mixcheck(
+    { name: "mix.wav", path: "mix.wav", channels: [tone], sampleRate: sr },
+    { stems, windowSec: 0.2 },
+  );
+  assert.equal(rep.stems?.length, 24);
+  assert.ok(performance.now() - tMc < 2000, "mixcheck across 24 stems must stay fast without per-pair window allocations");
+
+  // 4. master() rejects invalid monoBelow and exciterMix directly.
+  assert.throws(() => master([Float32Array.from(tone)], sr, { monoBelow: -10 }), /monoBelow/);
+  assert.throws(() => master([Float32Array.from(tone)], sr, { monoBelow: sr / 2 }), /monoBelow/);
+  assert.throws(() => master([Float32Array.from(tone)], sr, { monoBelow: Number.NaN }), /monoBelow/);
+  assert.throws(() => master([Float32Array.from(tone)], sr, { exciterMix: -0.1 }), /exciterMix/);
+  assert.throws(() => master([Float32Array.from(tone)], sr, { exciterMix: 5 }), /exciterMix/);
+
+  // 5. CLI mixcheck and master reject out-of-range --bpm, --cps, --offset, and --mono-below with exit code 2.
+  const dir = makeTempDir("omnisynth-cli-bounds-");
+  try {
+    const wavPath = join(dir, "tone.wav");
+    writeFileSync(wavPath, encodeWav([tone, tone], sr, 16));
+    assert.equal(await cliMain(["mixcheck", wavPath, "--offset", "-50", "--quiet"]), 2);
+    assert.equal(await cliMain(["mixcheck", wavPath, "--bpm", "50000", "--quiet"]), 2);
+    assert.equal(await cliMain(["mixcheck", wavPath, "--cps", "500", "--quiet"]), 2);
+    assert.equal(await cliMain(["master", wavPath, "--out", join(dir, "m.wav"), "--bpm", "50000", "--no-check", "--quiet"]), 2);
+    assert.equal(await cliMain(["master", wavPath, "--out", join(dir, "m.wav"), "--mono-below", "5000", "--no-check", "--quiet"]), 2);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

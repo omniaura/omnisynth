@@ -76,20 +76,27 @@ export function stepFires(step: Step, pass: number): boolean {
 }
 
 export class MarkovChain {
-  private transitions = new Map<string, Step[]>();
+  private transitions = new Map<string, Map<string, { step: Step; n: number }>>();
   readonly order: number;
 
   constructor(order = 1) {
-    this.order = Math.max(1, Math.min(4, order));
+    this.order = Number.isFinite(order) ? Math.max(1, Math.min(4, Math.floor(order))) : 1;
   }
 
   train(steps: Step[]): void {
     this.transitions.clear();
     for (let i = 0; i < steps.length - this.order; i++) {
       const key = this.contextKey(steps.slice(i, i + this.order));
-      const list = this.transitions.get(key) ?? [];
-      list.push(steps[i + this.order]);
-      this.transitions.set(key, list);
+      let counts = this.transitions.get(key);
+      if (!counts) {
+        counts = new Map();
+        this.transitions.set(key, counts);
+      }
+      const next = steps[i + this.order];
+      const nextKey = stateKey(next);
+      const existing = counts.get(nextKey);
+      if (existing) existing.n++;
+      else counts.set(nextKey, { step: next, n: 1 });
     }
   }
 
@@ -102,7 +109,7 @@ export class MarkovChain {
     let context = seed.slice(-this.order);
     for (let i = 0; i < safeN; i++) {
       let options = this.transitions.get(this.contextKey(context));
-      if (!options || options.length === 0) {
+      if (!options || options.size === 0) {
         options = this.transitions.get(pick(keys))!;
       }
       const next = { ...weightedPick(options, temperature) };
@@ -128,17 +135,17 @@ function pick<T>(arr: T[]): T {
 }
 
 /** Pick by frequency with a temperature: counts are raised to 1/temperature. */
-function weightedPick(options: Step[], temperature: number): Step {
-  const counts = new Map<string, { step: Step; n: number }>();
-  for (const o of options) {
-    const k = stateKey(o);
-    const c = counts.get(k);
-    if (c) c.n++;
-    else counts.set(k, { step: o, n: 1 });
+function weightedPick(counts: Map<string, { step: Step; n: number }>, temperature: number): Step {
+  const t = Number.isFinite(temperature) ? Math.max(0.05, Math.min(100, temperature)) : 1;
+  const invT = 1 / t;
+  const entries: Array<{ step: Step; w: number }> = [];
+  let total = 0;
+  for (const e of counts.values()) {
+    const w = Math.pow(e.n, invT);
+    const safeW = Number.isFinite(w) && w > 0 ? w : 1;
+    entries.push({ step: e.step, w: safeW });
+    total += safeW;
   }
-  const t = Math.max(0.05, temperature);
-  const entries = [...counts.values()].map((e) => ({ step: e.step, w: Math.pow(e.n, 1 / t) }));
-  const total = entries.reduce((a, e) => a + e.w, 0);
   let r = Math.random() * total;
   for (const e of entries) {
     r -= e.w;
@@ -149,15 +156,18 @@ function weightedPick(options: Step[], temperature: number): Step {
 
 export const Mutators = {
   dropout(steps: Step[], probability = 0.15): Step[] {
-    return steps.map((s) => (s.rest || s.lock ? s : Math.random() < probability ? { rest: true } : { ...s }));
+    const prob = Number.isFinite(probability) ? Math.max(0, Math.min(1, probability)) : 0.15;
+    return steps.map((s) => (s.rest || s.lock ? s : Math.random() < prob ? { rest: true } : { ...s }));
   },
 
   humanize(steps: Step[], amount = 0.12, timing = 0): Step[] {
+    const safeAmount = Number.isFinite(amount) ? Math.max(0, Math.min(1, amount)) : 0.12;
+    const safeTiming = Number.isFinite(timing) ? Math.max(0, Math.min(50, timing)) : 0;
     return steps.map((s) => {
       if (s.rest || s.lock || (!s.note && !s.hit)) return s;
-      const vel = (s.velocity ?? 0.8) + (Math.random() * 2 - 1) * amount;
+      const vel = (s.velocity ?? 0.8) + (Math.random() * 2 - 1) * safeAmount;
       const out: Step = { ...s, velocity: Math.max(0.2, Math.min(1.0, vvel(vel))) };
-      if (timing > 0) out.nudge = Math.round((Math.random() * 2 - 1) * timing);
+      if (safeTiming > 0) out.nudge = Math.max(-50, Math.min(50, Math.round((Math.random() * 2 - 1) * safeTiming)));
       return out;
     });
   },
@@ -176,7 +186,8 @@ export const Mutators = {
     const result = [...steps];
     const unlocked = steps.map((step, index) => (step.lock ? -1 : index)).filter((index) => index >= 0);
     if (unlocked.length === 0) return result;
-    const shift = ((n % unlocked.length) + unlocked.length) % unlocked.length;
+    const safeN = Number.isFinite(n) ? Math.trunc(n) : 1;
+    const shift = ((safeN % unlocked.length) + unlocked.length) % unlocked.length;
     const values = unlocked.map((index) => steps[index]);
     unlocked.forEach((index, i) => {
       result[index] = values[(i + shift) % unlocked.length];
@@ -202,14 +213,15 @@ export const Mutators = {
   },
 
   densityMorph(steps: Step[], targetDensity: number, fill?: Step): Step[] {
+    const safeTarget = Number.isFinite(targetDensity) ? Math.max(0, Math.min(1, targetDensity)) : 0.5;
     const inferredNote = steps.find((s) => !s.rest && s.note)?.note;
     const defaultFill: Step = fill ?? (inferredNote ? { note: inferredNote, duration: "16n" } : { hit: true, duration: "16n" });
     const result = steps.map((s) => ({ ...s }));
     if (result.length === 0) return result;
     const active = result.filter((s) => !s.rest).length;
     const current = active / result.length;
-    if (targetDensity > current) {
-      const toAdd = Math.round((targetDensity - current) * result.length);
+    if (safeTarget > current) {
+      const toAdd = Math.round((safeTarget - current) * result.length);
       const restIdx = result.map((s, i) => (s.rest && !s.lock ? i : -1)).filter((i) => i >= 0);
       const limit = Math.min(toAdd, restIdx.length);
       for (let i = 0; i < limit; i++) {
@@ -219,8 +231,8 @@ export const Mutators = {
         restIdx.pop();
         result[idx] = { ...defaultFill, velocity: 0.6 + Math.random() * 0.3 };
       }
-    } else if (targetDensity < current) {
-      const toRemove = Math.round((current - targetDensity) * result.length);
+    } else if (safeTarget < current) {
+      const toRemove = Math.round((current - safeTarget) * result.length);
       const activeIdx = result.map((s, i) => (!s.rest && !s.lock ? i : -1)).filter((i) => i >= 0);
       const limit = Math.min(toRemove, activeIdx.length);
       for (let i = 0; i < limit; i++) {
@@ -236,6 +248,7 @@ export const Mutators = {
 
   /** Shift every note up/down by scale degrees, staying in key. */
   transposeScale(steps: Step[], degrees: number, key: string, scale: string): Step[] {
+    const safeDegrees = Number.isFinite(degrees) ? Math.trunc(degrees) : 0;
     const notes = scaleNotes(key, scale, 0, 8);
     const move = (n: string): string => {
       // scaleNotes spells with NOTE_NAMES; map enharmonics (D#4 → Eb4) before looking up.
@@ -244,7 +257,7 @@ export const Mutators = {
       const octave = match ? Number(match[2]) + (accidental === "cb" ? -1 : accidental === "b#" ? 1 : 0) : 0;
       const idx = notes.indexOf(match ? `${normalizeNote(match[1])}${octave}` : n);
       if (idx < 0) return n;
-      return notes[Math.max(0, Math.min(notes.length - 1, idx + degrees))];
+      return notes[Math.max(0, Math.min(notes.length - 1, idx + safeDegrees))];
     };
     return steps.map((s) => {
       if (s.rest || s.lock || !s.note) return s;
@@ -254,10 +267,11 @@ export const Mutators = {
 
   /** Randomly add ratchets / probability to active steps for IDM-style stutter. */
   stutter(steps: Step[], probability = 0.15, maxRatchet = 3): Step[] {
+    const prob = Number.isFinite(probability) ? Math.max(0, Math.min(1, probability)) : 0.15;
+    const upper = Number.isFinite(maxRatchet) ? Math.max(1, Math.min(4, Math.floor(maxRatchet))) : 3;
     return steps.map((s) => {
       if (s.rest || s.lock) return s;
-      if (Math.random() < probability) {
-        const upper = Math.max(1, Math.min(4, Math.floor(maxRatchet)));
+      if (Math.random() < prob) {
         return { ...s, ratchet: upper < 2 ? 1 : 2 + Math.floor(Math.random() * (upper - 1)) };
       }
       return { ...s };
@@ -274,7 +288,11 @@ export const Mutators = {
     const safeOctave = Number.isFinite(octave) ? Math.max(0, Math.min(8, Math.floor(octave))) : 4;
     const safeLength = Number.isFinite(length) ? Math.max(1, Math.min(MAX_STEPS, Math.floor(length))) : 16;
     const notes = scaleNotes(key, scale, safeOctave - 1, safeOctave + 1);
-    const { direction = "random", stepSize = 1, restProbability = 0.2, velocityRange = [0.5, 0.9], duration = "8n" } = options;
+    const { direction = "random", duration = "8n" } = options;
+    const stepSize = Number.isFinite(options.stepSize) ? Math.max(1, Math.min(12, Math.floor(options.stepSize!))) : 1;
+    const restProbability = Number.isFinite(options.restProbability) ? Math.max(0, Math.min(1, options.restProbability!)) : 0.2;
+    const vLo = Array.isArray(options.velocityRange) && Number.isFinite(options.velocityRange[0]) ? Math.max(0, Math.min(1, options.velocityRange[0])) : 0.5;
+    const vHi = Array.isArray(options.velocityRange) && Number.isFinite(options.velocityRange[1]) ? Math.max(vLo, Math.min(1, options.velocityRange[1])) : 0.9;
     const result: Step[] = [];
     let pos = Math.floor(notes.length / 2);
     let dir = 1;
@@ -283,7 +301,7 @@ export const Mutators = {
         result.push({ rest: true });
         continue;
       }
-      const vel = velocityRange[0] + Math.random() * (velocityRange[1] - velocityRange[0]);
+      const vel = vLo + Math.random() * (vHi - vLo);
       result.push({ note: notes[pos], duration, velocity: vvel(vel) });
       switch (direction) {
         case "up":

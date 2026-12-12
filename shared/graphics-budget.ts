@@ -3355,7 +3355,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (child && typeof child === "object") {
           const idx = edgeParents.length;
           if (idx >= MAX_CLONE_SCAN_NODES * 4) {
-            throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+            throw new _RangeError(`${label} payload exceeds maximum inspectable object graph edge count (${MAX_CLONE_SCAN_NODES * 4}).`);
           }
           edgeParents[idx] = parent;
           edgeChildren[idx] = child as object;
@@ -3589,7 +3589,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     //   single-pass getter-free snapshot first (evaluating every getter at most once and rejecting
     //   graphics surfaces or oversized graphs BEFORE detaching any transferables), then clones
     //   `[snapshot, safeTransfer]` with `{ transfer: safeTransfer }` and runs post-clone inspection
-    //   as defense-in-depth.
+    //   (`inspectClonedGraph`). The final native clone plus post-clone inspection is the authoritative
+    //   security boundary (failing closed if anything slipped past the snapshot, even though transferables
+    //   would already be detached in that unreachable fallback case).
     const cloneAndValidateTransfer = (
       value: unknown,
       safeTransfer: unknown[] | undefined,

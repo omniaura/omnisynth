@@ -4752,13 +4752,19 @@ test("graphics-budget blocks CSS url(/*) + image-set control obfuscation, SVG em
 
     const evilSvgBlob = new Blob([${JSON.stringify(evilSvgs[0])}], { type: "image/svg+xml" });
     assert.throws(() => URL.createObjectURL(evilSvgBlob), RangeError, "evil SVG Blob must be rejected by URL.createObjectURL");
-    // Leading whitespace (>32 bytes and >4096 bytes) without image MIME must still trigger SVG inspection in both new Blob() and Response.blob().
+    // Leading whitespace (>32 bytes, >4096 bytes, and UTF-16LE BOM + whitespace) without image MIME must still
+    // trigger full SVG payload inspection in both new Blob() and Response.blob(), while benign whitespace-only Blobs remain allowed.
     const paddedEvil33 = " ".repeat(64) + ${JSON.stringify(evilSvgs[0])};
     const paddedEvil5000 = " ".repeat(5000) + ${JSON.stringify(evilSvgs[0])};
     const paddedBlob33 = new Blob([paddedEvil33], { type: "text/plain" });
     const paddedBlob5000 = new Blob([paddedEvil5000]);
+    const utf16PaddedEvil = new Blob([new Uint8Array([0xff, 0xfe]), Buffer.from(" ".repeat(64) + ${JSON.stringify(evilSvgs[0])}, "utf16le")]);
     assert.throws(() => URL.createObjectURL(paddedBlob33), RangeError, ">32B whitespace-padded SVG Blob must be rejected");
     assert.throws(() => URL.createObjectURL(paddedBlob5000), RangeError, ">4096B whitespace-padded SVG Blob must be rejected");
+    assert.throws(() => URL.createObjectURL(utf16PaddedEvil), RangeError, "UTF-16LE whitespace-padded SVG Blob must be rejected");
+    const wsOnlyUrl = URL.createObjectURL(new Blob(["   "], { type: "text/plain" }));
+    assert.equal(typeof wsOnlyUrl, "string");
+    URL.revokeObjectURL(wsOnlyUrl);
     const cleanSvgBlob = new Blob([${JSON.stringify(cleanSvg)}], { type: "image/svg+xml" });
     const cleanUrl = URL.createObjectURL(cleanSvgBlob);
     assert.equal(typeof cleanUrl, "string");

@@ -4,13 +4,25 @@ This is an Apple silicon pipeline for the Electron product, which is on `main`.
 
 ## Release workflow
 
-Bump `package.json` to a new stable version and merge it to `main`. The
-**Release** workflow starts automatically and checks for an existing tag
-before requesting approval. You can also run it from `main` in Actions. The
-`omnisynth-release` environment requires reviewer approval and allows
-the maintainer who triggered the release to approve it.
+Every push to `main` queues **Release**. The highest change since the latest
+published stable tag wins. A Conventional Commit with `!` or a
+`BREAKING CHANGE:` footer bumps major, `feat` bumps minor, and everything
+else (including security and dependency changes) bumps patch. Use these
+prefixes on squash titles. Concurrent pushes can share one release. Dispatch
+from main to retry. An already published commit is skipped.
 
-After approval the workflow requires all Apple credentials, signs and notarizes
+The checked-in package version is a minimum. To reproduce a tagged build,
+run `npm pkg set version="${TAG#v}"` with TAG set to the release tag before
+building. CI stamps the app and both CLI packages in its checkout.
+
+Signed Apple silicon builds check GitHub’s latest release for
+`mac-arm64.json` after 30 seconds and every four hours. Electron’s native
+Mac updater downloads the ZIP and checks code signing. Use **OmniSynth →
+Check for Updates** to check now, or choose **Later** to finish working and
+install on quit. Older builds without this feature need one manual upgrade.
+Development, unsigned builds, isolated QA and CLI runs skip the updater.
+
+The workflow requires all Apple credentials, signs and notarizes
 the Apple silicon app and DMG, verifies both distribution formats, and
 exercises both the bundled and Homebrew-installed CLI. It publishes the GitHub
 Release with the DMG, ZIP, CLI tarball, checksums, and provenance at the
@@ -118,8 +130,8 @@ The GitHub workflow expects these environment secrets:
 The workflow decodes the key to a private temporary directory during signing
 and removes the directory when the step exits. Secret names confirm
 configuration presence. The signed artifact checks confirm the values work.
-The release environment must stay restricted to `main` and retain its
-reviewer requirements.
+The release environment must stay restricted to `main` with administrator
+bypass off. Signing runs automatically without a manual reviewer.
 
 ## Coexistence contract
 
@@ -132,9 +144,9 @@ reviewer requirements.
 | Keychain | Electron app name `OmniSynth` (set before ready) | Electron app name `Ditto` / own passkey group |
 | Scheme declared by package | `omnisynth://` | No OmniSynth scheme in Ditto package |
 | Bridge | own `bridge.json`, random loopback port and token | client only when integration is available |
-| Release home / tag | `omniaura/omnisynth`, `omnisynth-v…` | current Ditto pipeline/repository unchanged |
+| Release home / tag | `omniaura/omnisynth`, `v…` | current Ditto pipeline/repository unchanged |
 | Assets | `OmniSynth-…-mac-arm64.*` | `Ditto-…-mac-arm64.*` |
-| Update feed | none; no updater dependency or feed | independently managed by Ditto |
+| Update feed | GitHub Releases mac-arm64.json | independently managed by Ditto |
 
 Single-instance locking follows OmniSynth's own profile. No shared keychain
 access group is added. The existing credential fallback reads CLI or legacy
@@ -232,8 +244,8 @@ Checkout-mode native QA remains available on Boat; it is not packaged proof.
 The November 8 attempt to configure required reviewers failed while the
 repository was private and its GitHub plan lacked that feature. The public
 repository now has a protected release environment. The owner approved
-self-review on December 5. The environment still requires a reviewer, allows
-deployments from `main`, and disables administrator bypass.
+self-review on December 5. On December 12 the owner requested automatic signing.
+Only main can deploy and administrator bypass remains disabled.
 
 References: [electron-builder v26 macOS options](https://www.electron.build/v26/docs/mac/),
 [Electron notarization](https://github.com/electron/notarize),

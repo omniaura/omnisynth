@@ -1,5 +1,6 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
-import { existsSync, writeFileSync } from "node:fs";
+import { createUpdates } from "./updates";
+import { app, autoUpdater, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
+import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -542,11 +543,18 @@ async function installCliCommand(): Promise<void> {
 
 function installMenu(): void {
   if (process.platform !== "darwin") return;
+  const enabled = app.isPackaged && !qaUserData && !qaPort && process.arch === "arm64" &&
+    JSON.parse(readFileSync(join(app.getAppPath(), "package.json"), "utf8")).updatesEnabled === true;
+  const check = enabled ? createUpdates(autoUpdater, app.getVersion(), (text) => {
+    const item = Menu.getApplicationMenu()?.getMenuItemById("updates");
+    if (item) item.label = text;
+  }, async (options) => (await dialog.showMessageBox(options)).response) : null;
   const template: MenuItemConstructorOptions[] = [
     {
       label: app.name,
       submenu: [
         { role: "about" },
+        { id: "updates", label: "Check for Updates…", visible: !!check, click: () => check?.(true) },
         { type: "separator" },
         { label: "Install 'omnisynth' Command in PATH…", click: () => void installCliCommand() },
         { type: "separator" },
@@ -565,6 +573,10 @@ function installMenu(): void {
     { role: "windowMenu" },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+  if (check) {
+    setTimeout(check, 30_000).unref();
+    setInterval(check, 4 * 60 * 60 * 1000).unref();
+  }
 }
 
 app.on("web-contents-created", (_event, contents) => {

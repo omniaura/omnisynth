@@ -1,0 +1,46 @@
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+function parts(value) {
+  if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value)) throw Error("Expected stable SemVer");
+  return value.split(".").map(Number);
+}
+
+export function nextVersion(previous, floor, messages) {
+  const next = parts(previous);
+  const minimum = parts(floor);
+  let bump = 2; // Include security, dependency and unconventional commits.
+  for (const message of messages) {
+    if (/^[\w-]+(?:\([^)]*\))?!:/.test(message) || /^BREAKING[ -]CHANGE:/m.test(message)) {
+      bump = 0;
+      break;
+    }
+    if (/^feat(?:\([^)]*\))?:/.test(message)) bump = 1;
+  }
+  next[bump]++;
+  next.fill(0, bump + 1);
+  const difference = next.findIndex((n, i) => n !== minimum[i]);
+  return difference >= 0 && minimum[difference] > next[difference] ? floor : next.join(".");
+}
+
+export function feed(version, sha256, size, date) {
+  parts(version);
+  const url = `https://github.com/omniaura/omnisynth/releases/download/v${version}/OmniSynth-${version}-mac-arm64.zip`;
+  return { currentRelease: version, releases: [{ version, updateTo: {
+    version, name: version, url, sha256, size, pub_date: date,
+  } }] };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
+  const tag = process.argv[2];
+  parts(tag.slice(1));
+  if (!tag.startsWith("v")) throw Error("Invalid release tag");
+  git("merge-base", "--is-ancestor", tag, "HEAD");
+  if (git("rev-parse", tag + "^{commit}") !== git("rev-parse", "HEAD")) {
+    const messages = git("log", "--format=%B%x00", tag + "..HEAD").split("\0").map(s => s.trim());
+    const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+    console.log("version=" + nextVersion(tag.slice(1), pkg.version, messages));
+  }
+}

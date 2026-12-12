@@ -1,3 +1,4 @@
+import { feed } from "./semantic-release.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -107,5 +108,9 @@ await withCleanup(async () => {
 ]);
 const files = [dmg, zip];
 writeFileSync("release/SHA256SUMS.txt", files.map((path) => `${digest(path)}  ${path.slice(path.lastIndexOf("/") + 1)}\n`).join(""));
-writeFileSync("release/provenance.json", JSON.stringify({ repository: "omniaura/omnisynth", sourceSha, workflowSha: process.env.GITHUB_SHA || null, runId: process.env.GITHUB_RUN_ID || null, version: pkg.version, architecture: "arm64", iconSha256: digest("build/icon.icns"), signed, notarizationVerified: signed, published: false, updaterEnabled: false }, null, 2));
-console.log(`Verified DMG and ZIP; signing/notarization checked=${signed}. Publication and updater remain inactive.`);
+writeFileSync("release/provenance.json", JSON.stringify({ repository: "omniaura/omnisynth", sourceSha, workflowSha: process.env.GITHUB_SHA || null, runId: process.env.GITHUB_RUN_ID || null, version: pkg.version, architecture: "arm64", iconSha256: digest("build/icon.icns"), signed, notarizationVerified: signed, published: false, updaterEnabled: signed }, null, 2));
+if (signed) {
+  const manifest = feed(pkg.version, digest(zip), statSync(zip).size, new Date().toISOString());
+  writeFileSync("release/mac-arm64.json", JSON.stringify(manifest));
+}
+console.log(`Verified DMG and ZIP; signing/notarization checked=${signed}. Publication is a separate step.`);

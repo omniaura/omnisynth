@@ -335,12 +335,12 @@ async function management<T>(accountKey: string, path: string, body?: unknown, m
     throw new Error(`${verb} ${path}: ${redact((error as Error).message, accountKey)}`);
   }
   const text = await readBoundedResponseText(res, 4 * 1024 * 1024);
-  if (!res.ok) throw new Error(`${path}: HTTP ${res.status} ${redact(text.slice(0, 200), accountKey)}`);
+  if (!res.ok) throw new Error(`${path}: HTTP ${res.status} ${redactSnippet(text, 200, accountKey)}`);
   if (res.status === 204 || !text.trim()) return undefined as T;
   try {
     return JSON.parse(text) as T;
   } catch {
-    throw new Error(`${path}: invalid JSON response (HTTP ${res.status}) ${redact(text.slice(0, 200), accountKey)}`);
+    throw new Error(`${path}: invalid JSON response (HTTP ${res.status}) ${redactSnippet(text, 200, accountKey)}`);
   }
 }
 
@@ -515,8 +515,17 @@ export interface ChatResult {
 }
 
 /** Redact anything that looks like a bearer key before it reaches stdout/stderr. */
-export function redact(text: string, key?: string): string {
-  return redactSecrets(text, key);
+export function redact(text: string, ...keys: Array<string | undefined>): string {
+  return redactSecrets(text, ...keys);
+}
+
+/** Redact over a wider window BEFORE truncating so credentials straddling the cutoff cannot leak prefixes. */
+export function redactSnippet(text: string, maxLen: number, ...keys: Array<string | undefined>): string {
+  return redactSecrets(text.slice(0, Math.max(4096, maxLen * 4)), ...keys).slice(0, maxLen);
+}
+
+function ambientDittoSecrets(): Array<string | undefined> {
+  return [process.env.DITTO_API_KEY?.trim() || undefined, process.env.OMNISYNTH_DITTO_KEY?.trim() || undefined, readHeydittoCliConfig()?.apiKey];
 }
 
 export async function chat(cred: RouterCredential, body: { model: string; messages: ChatMessage[]; tools?: ToolDefinition[]; temperature?: number; max_tokens?: number }, signal?: AbortSignal, log: (m: string) => void = () => {}): Promise<ChatResult> {
@@ -554,15 +563,15 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
         continue;
       }
     }
-    if (!res.ok) throw new Error(`Ditto Router HTTP ${res.status}: ${redact(text.slice(0, 500), cred.apiKey)}`);
+    if (!res.ok) throw new Error(`Ditto Router HTTP ${res.status}: ${redactSnippet(text, 500, cred.apiKey)}`);
     let json: { choices?: Array<{ message: ChatMessage; finish_reason: string }>; usage?: ChatResult["usage"]; model?: string };
     try {
       json = JSON.parse(text) as typeof json;
     } catch {
-      throw new Error(`Ditto Router returned invalid JSON (HTTP ${res.status}): ${redact(text.slice(0, 300), cred.apiKey)}`);
+      throw new Error(`Ditto Router returned invalid JSON (HTTP ${res.status}): ${redactSnippet(text, 300, cred.apiKey)}`);
     }
     const choice = json.choices?.[0];
-    if (!choice) throw new Error(`Ditto Router returned no choices: ${redact(text.slice(0, 300), cred.apiKey)}`);
+    if (!choice) throw new Error(`Ditto Router returned no choices: ${redactSnippet(text, 300, cred.apiKey)}`);
     return { message: choice.message, finishReason: choice.finish_reason, usage: json.usage, model: json.model };
   }
   throw lastError ?? new Error("Ditto Router request failed");
@@ -599,7 +608,7 @@ export async function searchTaste(queries: string[], limit = 6): Promise<{ memor
   const args = ["search", "--output", "json", "--limit", String(limit), "--", ...queries];
   const command = `${heydittoBin()} ${args.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(" ")}`;
   const r = await run(heydittoBin(), args);
-  if (r.code !== 0) throw new Error(`heyditto search failed (exit ${r.code}): ${redact(r.stderr.trim().slice(0, 300))}`);
+  if (r.code !== 0) throw new Error(`heyditto search failed (exit ${r.code}): ${redactSnippet(r.stderr.trim(), 300, ...ambientDittoSecrets())}`);
   const parsed = JSON.parse(r.stdout) as { memories?: TasteMemory[]; results?: Array<{ memories?: TasteMemory[] }> };
   const all = [...(parsed.memories ?? []), ...(parsed.results ?? []).flatMap((x) => x.memories ?? [])];
   const seen = new Set<string>();
@@ -623,7 +632,7 @@ export async function saveMemory(content: string, opts: { sourceContext?: string
   if (opts.response) args.push(`--response=${opts.response}`);
   args.push("--", content);
   const r = await run(heydittoBin(), args);
-  if (r.code !== 0) throw new Error(`heyditto save failed (exit ${r.code}): ${redact(r.stderr.trim().slice(0, 300))}`);
+  if (r.code !== 0) throw new Error(`heyditto save failed (exit ${r.code}): ${redactSnippet(r.stderr.trim(), 300, ...ambientDittoSecrets())}`);
   let raw: unknown = r.stdout.trim();
   try {
     raw = JSON.parse(r.stdout);

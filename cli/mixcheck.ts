@@ -537,94 +537,139 @@ function maskingRuns(stems: StemSpec[], grid: WindowGrid): MaskingRun[] {
   const frameSec = stems[0].spec.size / stems[0].spec.sampleRate;
   const hop = stems[0].spec.hopSec;
   const nT = THIRD_OCTAVES.length;
-  // Frame → window mapping.
+  const nW = grid.windows.length;
+  // Frame → window mapping, compacted to only active windows that contain >= 1 frame.
   const frames = Math.min(...stems.map((s) => s.spec.frames));
   const win = new Int32Array(frames).fill(-1);
+  const winToDense = new Int32Array(nW).fill(-1);
+  const activeWins: number[] = [];
   for (let f = 0; f < frames; f++) {
     const center = f * hop + frameSec / 2;
     const w = Math.floor((center - grid.offset) / grid.seconds);
-    if (center >= grid.offset && w < grid.windows.length) win[f] = w;
-  }
-  const nW = grid.windows.length;
-  // Per window × third octave: total stems power (for audibility), plus per-window audibility floor.
-  const total = new Float64Array(nW * nT);
-  for (const s of stems) {
-    for (let f = 0; f < frames; f++) {
-      const w = win[f];
-      if (w < 0) continue;
-      const base = w * nT;
-      const row = s.spec.third[f];
-      for (let k = 0; k < nT; k++) total[base + k] += row[k];
+    if (center >= grid.offset && w >= 0 && w < nW) {
+      let d = winToDense[w];
+      if (d < 0) {
+        d = activeWins.length;
+        winToDense[w] = d;
+        activeWins.push(w);
+      }
+      win[f] = d;
     }
   }
-  const winFloorDb = new Float64Array(nW);
-  for (let w = 0; w < nW; w++) {
-    const base = w * nT;
+  const nA = activeWins.length;
+  if (nA === 0) return [];
+  // Per active window × third octave: total stems power (for audibility) and linear -30 dB floor.
+  const total = new Float64Array(nA * nT);
+  // Precompute sqrt(power) once per stem so O(stems^2) pair loops avoid redundant Math.sqrt calls.
+  const sqrtStems = stems.map((s) => {
+    const flat = new Float64Array(frames * nT);
+    const third = s.spec.third;
+    for (let f = 0; f < frames; f++) {
+      const d = win[f];
+      const row = third[f];
+      const fBase = f * nT;
+      if (d >= 0) {
+        const wBase = d * nT;
+        for (let k = 0; k < nT; k++) {
+          const p = row[k];
+          total[wBase + k] += p;
+          flat[fBase + k] = Math.sqrt(p);
+        }
+      }
+    }
+    return flat;
+  });
+  const winFloorLin = new Float64Array(nA);
+  for (let d = 0; d < nA; d++) {
+    const base = d * nT;
     let maxTot = 0;
     for (let k = 0; k < nT; k++) if (total[base + k] > maxTot) maxTot = total[base + k];
-    winFloorDb[w] = powDb(maxTot) - 30;
+    // powDb(tot) < powDb(maxTot) - 30 <=> tot < maxTot * 1e-3 (in linear power).
+    winFloorLin[d] = maxTot * 1e-3;
   }
-  // Reuse flat per-pair scratch buffers so O(stems^2) pairs stay O(windows × 29) in memory.
-  const num = new Float64Array(nW * nT);
-  const den = new Float64Array(nW * nT);
-  const pa = new Float64Array(nW * nT);
-  const pb = new Float64Array(nW * nT);
+  // Reuse flat per-pair scratch buffers sized to active windows only (O(activeWindows × 29)).
+  const num = new Float64Array(nA * nT);
+  const den = new Float64Array(nA * nT);
+  const pa = new Float64Array(nA * nT);
+  const pb = new Float64Array(nA * nT);
   const out: MaskingRun[] = [];
   const bandOfThird = THIRD_OCTAVES.map((c) => BANDS.findIndex((b) => c >= b.lo && c < b.hi));
+  const bandThirds: number[][] = [];
+  for (let bi = 1; bi <= 4; bi++) {
+    const ks: number[] = [];
+    for (let k = 0; k < nT; k++) if (bandOfThird[k] === bi) ks.push(k);
+    bandThirds.push(ks);
+  }
+  const flagged = new Array<boolean>(nW);
+  const bandsHit = new Array<string[] | undefined>(nW);
   for (let i = 0; i < stems.length; i++) {
     for (let j = i + 1; j < stems.length; j++) {
       const A = stems[i].spec.third;
       const B = stems[j].spec.third;
+      const sA = sqrtStems[i];
+      const sB = sqrtStems[j];
       num.fill(0);
       den.fill(0);
       pa.fill(0);
       pb.fill(0);
       for (let f = 0; f < frames; f++) {
-        const w = win[f];
-        if (w < 0) continue;
-        const base = w * nT;
+        const d = win[f];
+        if (d < 0) continue;
+        const wBase = d * nT;
+        const fBase = f * nT;
         const aRow = A[f];
         const bRow = B[f];
         for (let k = 0; k < nT; k++) {
-          const idx = base + k;
-          const a = Math.sqrt(aRow[k]);
-          const b = Math.sqrt(bRow[k]);
-          num[idx] += Math.min(a, b);
-          den[idx] += (a + b) / 2;
+          const idx = wBase + k;
+          const a = sA[fBase + k];
+          const b = sB[fBase + k];
+          num[idx] += a < b ? a : b;
+          den[idx] += (a + b) * 0.5;
           pa[idx] += aRow[k];
           pb[idx] += bRow[k];
         }
       }
       // A cell counts when both stems are a real part of the sound there.
-      const cell = (w: number, k: number) => {
-        const idx = w * nT + k;
+      // Equivalent to powDb(tot) >= winFloorDb[w] and powDb(pa + pb) >= powDb(tot) - 20.
+      const cell = (d: number, k: number) => {
+        const idx = d * nT + k;
         const tot = total[idx];
-        if (tot <= 0 || den[idx] <= 0) return 0;
-        if (powDb(tot) < winFloorDb[w]) return 0;
-        // The pair must be an audible part of that band (Dice already scores their level match).
-        if (powDb(pa[idx] + pb[idx]) < powDb(tot) - 20) return 0;
-        return num[idx] / den[idx];
+        const dv = den[idx];
+        if (tot <= 0 || dv <= 0) return 0;
+        if (tot < winFloorLin[d]) return 0;
+        if (pa[idx] + pb[idx] < tot * 1e-2) return 0;
+        return num[idx] / dv;
       };
-      // Flag windows where any of the mix bands 60 Hz–5 kHz has ≥ 50% overlap over its cells.
-      const flagged: boolean[] = [];
-      const bandsHit: string[][] = [];
-      for (let w = 0; w < nW; w++) {
-        const hit: string[] = [];
-        for (let bi = 1; bi <= 4; bi++) {
+      // Flag active windows where any of the mix bands 60 Hz–5 kHz has >= OVERLAP_FLAG overlap.
+      flagged.fill(false);
+      bandsHit.fill(undefined);
+      let anyFlagged = false;
+      for (let d = 0; d < nA; d++) {
+        let hit: string[] | undefined;
+        for (let bIdx = 0; bIdx < 4; bIdx++) {
+          const ks = bandThirds[bIdx];
           let n = 0;
-          let d = 0;
-          for (let k = 0; k < nT; k++) {
-            if (bandOfThird[k] !== bi) continue;
-            const c = cell(w, k);
-            const dv = den[w * nT + k];
-            n += c * dv;
-            d += dv;
+          let dvSum = 0;
+          for (let q = 0; q < ks.length; q++) {
+            const k = ks[q];
+            const dv = den[d * nT + k];
+            if (dv <= 0) continue;
+            n += cell(d, k) * dv;
+            dvSum += dv;
           }
-          if (d > 0 && n / d >= OVERLAP_FLAG) hit.push(BANDS[bi].id);
+          if (dvSum > 0 && n / dvSum >= OVERLAP_FLAG) {
+            if (!hit) hit = [];
+            hit.push(BANDS[bIdx + 1].id);
+          }
         }
-        flagged.push(hit.length > 0);
-        bandsHit.push(hit);
+        if (hit) {
+          const w = activeWins[d];
+          flagged[w] = true;
+          bandsHit[w] = hit;
+          anyFlagged = true;
+        }
       }
+      if (!anyFlagged) continue;
       for (const [from, to] of runs(flagged)) {
         // Over the run: overlap per third octave, then the contiguous range of strong cells.
         const per = new Float64Array(nT);
@@ -632,9 +677,12 @@ function maskingRuns(stems: StemSpec[], grid: WindowGrid): MaskingRun[] {
         let ea = 0;
         let eb = 0;
         for (let w = from; w <= to; w++) {
+          const d = winToDense[w];
+          if (d < 0) continue;
           for (let k = 0; k < nT; k++) {
-            const dv = den[w * nT + k];
-            per[k] += cell(w, k) * dv;
+            const dv = den[d * nT + k];
+            if (dv <= 0) continue;
+            per[k] += cell(d, k) * dv;
             dsum[k] += dv;
           }
         }
@@ -650,18 +698,25 @@ function maskingRuns(stems: StemSpec[], grid: WindowGrid): MaskingRun[] {
           if (cur[1] - cur[0] > best[1] - best[0]) best = [cur[0], cur[1]];
         }
         let n = 0;
-        let d = 0;
+        let dvSum = 0;
         for (let k = best[0]; k <= best[1]; k++) {
           n += per[k];
-          d += dsum[k];
+          dvSum += dsum[k];
           for (let w = from; w <= to; w++) {
-            const idx = w * nT + k;
+            const d = winToDense[w];
+            if (d < 0) continue;
+            const idx = d * nT + k;
             ea += pa[idx];
             eb += pb[idx];
           }
         }
         const loHz = thirdOctaveEdges(THIRD_OCTAVES[best[0]])[0];
         const hiHz = thirdOctaveEdges(THIRD_OCTAVES[best[1]])[1];
+        const runBands = new Set<string>();
+        for (let w = from; w <= to; w++) {
+          const bh = bandsHit[w];
+          if (bh) for (const b of bh) runBands.add(b);
+        }
         out.push({
           a: stems[i].name,
           b: stems[j].name,
@@ -672,9 +727,9 @@ function maskingRuns(stems: StemSpec[], grid: WindowGrid): MaskingRun[] {
           end: grid.windows[to].end,
           loHz: Math.round(loHz),
           hiHz: Math.round(hiHz),
-          overlap: round(d > 0 ? n / d : 0, 2),
+          overlap: round(dvSum > 0 ? n / dvSum : 0, 2),
           louder: ea >= eb ? stems[i].name : stems[j].name,
-          bands: [...new Set(bandsHit.slice(from, to + 1).flat())],
+          bands: [...runBands],
         });
       }
     }

@@ -2293,6 +2293,8 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const blockedWorkletSet = opts.blockedWorkletProcessors?.length ? new _Set<string>(opts.blockedWorkletProcessors) : null;
   const soundfontNullOnError = _Boolean(opts.soundfontNullOnError);
   const budget = createAudioSampleBudget({ maxSamples });
+  const isWebIdlObject = (value: unknown): value is object =>
+    value !== null && (typeof value === "object" || typeof value === "function");
 
   const audioCtxSampleRateGet =
     typeof BaseAudioContext !== "undefined" ? _ObjectGetOwnPropertyDescriptor(BaseAudioContext.prototype, "sampleRate")?.get : undefined;
@@ -2455,7 +2457,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       construct(target, argArray, newTarget): AudioBuffer {
         const nt = newTarget === CappedAudioBuffer ? target : newTarget;
         const raw = argArray[0];
-        if (argArray.length >= 1 && raw && typeof raw === "object") {
+        if (argArray.length >= 1 && isWebIdlObject(raw)) {
           const rec = raw as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
           const hasCh = rec.numberOfChannels !== undefined;
@@ -2529,7 +2531,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     const CappedOfflineAudioContext: typeof OfflineAudioContext = new _Proxy(NativeOfflineAudioContext, {
       construct(target, argArray, newTarget): OfflineAudioContext {
         const nt = newTarget === CappedOfflineAudioContext ? target : newTarget;
-        if (argArray.length === 1 && argArray[0] && typeof argArray[0] === "object") {
+        if (argArray.length === 1 && isWebIdlObject(argArray[0])) {
           const rec = argArray[0] as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
           const hasCh = rec.numberOfChannels !== undefined;
@@ -2681,7 +2683,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       for (let i = 0; i < value.length; i++) copy[i] = _Number(value[i]);
       return copy;
     }
-    if (value && typeof value === "object") {
+    if (isWebIdlObject(value)) {
       const iterFn = (value as Record<PropertyKey, unknown>)[_SymbolIterator];
       if (typeof iterFn === "function") {
         const iter = _ReflectApply(iterFn as () => Iterator<unknown>, value, []);
@@ -2767,12 +2769,23 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             return;
           }
           const mode = _String(value);
+          // Per WebIDL §3.2.15, invalid enum values are silently ignored by native setters;
+          // never shrink tracked budget unless a valid enum transition actually took effect.
+          if (mode !== "max" && mode !== "clamped-max" && mode !== "explicit") {
+            _ReflectApply(origModeSet, this, [mode]);
+            return;
+          }
           const nextSamples = computeDelaySamples(meta.maxDelayTime, meta.sampleRate, meta.channelCount, mode);
           const update = budget.prepareObjectUpdate(this, nextSamples, "DelayNode");
           try {
             _ReflectApply(origModeSet, this, [mode]);
-            meta.channelCountMode = mode;
-            update.commit();
+            const actualMode = _String(_ReflectApply(origModeGet, this, []));
+            if (actualMode === mode) {
+              meta.channelCountMode = actualMode;
+              update.commit();
+            } else {
+              update.rollback();
+            }
           } catch (err) {
             update.rollback();
             throw err;
@@ -2940,7 +2953,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           const lenOf = (v: unknown) => readTypedArrayLength(v) ?? (_ArrayIsArray(v) ? (v as unknown[]).length : 0);
           const samples = computeAudioSampleCount(2, _MathMax(lenOf(cleanReal), lenOf(cleanImag)));
           let fwd: unknown[];
-          if (arguments.length >= 3 && constraints != null && typeof constraints === "object") {
+          if (arguments.length >= 3 && isWebIdlObject(constraints)) {
             const cleanConstraints = _ObjectCreate(null) as Record<string, unknown>;
             const rec = constraints as Record<string, unknown>;
             if (rec.disableNormalization !== undefined) cleanConstraints.disableNormalization = _Boolean(rec.disableNormalization);
@@ -3140,7 +3153,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     const CappedConvolverNode: typeof ConvolverNode = new _Proxy(NativeConvolverNode, {
       construct(target, argArray, newTarget): ConvolverNode {
         const nt = newTarget === CappedConvolverNode ? target : newTarget;
-        if (argArray.length < 2 || argArray[1] == null || typeof argArray[1] !== "object") {
+        if (argArray.length < 2 || !isWebIdlObject(argArray[1])) {
           return _ReflectConstruct(target, argArray, nt) as ConvolverNode;
         }
         const ctx = argArray[0];
@@ -3227,7 +3240,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     const CappedWaveShaperNode: typeof WaveShaperNode = new _Proxy(NativeWaveShaperNode, {
       construct(target, argArray, newTarget): WaveShaperNode {
         const nt = newTarget === CappedWaveShaperNode ? target : newTarget;
-        if (argArray.length < 2 || argArray[1] == null || typeof argArray[1] !== "object") {
+        if (argArray.length < 2 || !isWebIdlObject(argArray[1])) {
           return _ReflectConstruct(target, argArray, nt) as WaveShaperNode;
         }
         const ctx = argArray[0];
@@ -3322,7 +3335,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         let fftSize = 2048;
         let fwd: unknown[];
         const rawOpts = argArray[1];
-        if (argArray.length >= 2 && rawOpts != null && typeof rawOpts === "object") {
+        if (argArray.length >= 2 && isWebIdlObject(rawOpts)) {
           const rec = rawOpts as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
           if (rec.fftSize !== undefined) {
@@ -3565,7 +3578,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     const CappedPeriodicWave: typeof PeriodicWave = new _Proxy(NativePeriodicWave, {
       construct(target, argArray, newTarget): PeriodicWave {
         const nt = newTarget === CappedPeriodicWave ? target : newTarget;
-        if (argArray.length >= 2 && argArray[1] != null && typeof argArray[1] === "object") {
+        if (argArray.length >= 2 && isWebIdlObject(argArray[1])) {
           const rec = argArray[1] as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
           if (rec.real !== undefined) clean.real = sanitizePeriodicWaveSequence(rec.real, "PeriodicWave real");
@@ -3647,7 +3660,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         for (let i = 0; i < raw.length; i++) pushCount(raw[i]);
         return { list, total };
       }
-      if (raw && typeof raw === "object") {
+      if (isWebIdlObject(raw)) {
         const iterFn = (raw as Record<PropertyKey, unknown>)[_SymbolIterator];
         if (typeof iterFn === "function") {
           const iter = _ReflectApply(iterFn as () => Iterator<unknown>, raw, []);
@@ -3687,7 +3700,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         let chCount: number | undefined;
         let fwd: unknown[];
         const rawOpts = argArray[2];
-        if (argArray.length >= 3 && rawOpts != null && typeof rawOpts === "object") {
+        if (argArray.length >= 3 && isWebIdlObject(rawOpts)) {
           const rec = rawOpts as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
           if (rec.numberOfInputs !== undefined) {
@@ -3712,7 +3725,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             outChTotal = parsed.total;
           }
           if (rec.parameterData !== undefined) {
-            if (rec.parameterData != null && typeof rec.parameterData === "object") {
+            if (isWebIdlObject(rec.parameterData)) {
               const rawPd = rec.parameterData as Record<string, unknown>;
               const keys = _ObjectKeys(rawPd);
               if (keys.length > 256) {
@@ -3820,7 +3833,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           throw new _RangeError(`Active AudioContext limit exceeded (maximum ${maxLiveAudioContexts} open contexts).`);
         }
         let fwd: unknown[] = [];
-        if (argArray.length >= 1 && argArray[0] != null && typeof argArray[0] === "object") {
+        if (argArray.length >= 1 && isWebIdlObject(argArray[0])) {
           const rec = argArray[0] as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
           if (rec.latencyHint !== undefined) {

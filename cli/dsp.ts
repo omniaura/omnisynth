@@ -35,24 +35,6 @@ function kWeightingFilters(sampleRate: number): Biquad[] {
   return [shelf, highpass];
 }
 
-function filter(input: Float32Array, f: Biquad): Float64Array {
-  const out = new Float64Array(input.length);
-  let x1 = 0;
-  let x2 = 0;
-  let y1 = 0;
-  let y2 = 0;
-  for (let i = 0; i < input.length; i++) {
-    const x = input[i];
-    const y = f.b0 * x + f.b1 * x1 + f.b2 * x2 - f.a1 * y1 - f.a2 * y2;
-    x2 = x1;
-    x1 = x;
-    y2 = y1;
-    y1 = y;
-    out[i] = y;
-  }
-  return out;
-}
-
 /**
  * BS.1770 channel weights for the usual WAV channel orders: front channels 1.0,
  * surrounds 1.41, LFE excluded (4 = quad L R Ls Rs, 5 = L R C Ls Rs,
@@ -77,32 +59,76 @@ export function integratedLoudness(channels: Float32Array[], sampleRate: number)
   if (frames < block) return -Infinity;
   const [shelf, hp] = kWeightingFilters(sampleRate);
   const gains = loudnessWeights(channels.length);
-  const measured = channels.map((c, i) => ({ c, g: gains[i] })).filter((x) => x.g > 0);
-  const weighted = measured.map(({ c }) => {
-    const a = filter(c, shelf);
-    const f32 = new Float32Array(a.length);
-    for (let i = 0; i < a.length; i++) f32[i] = a[i];
-    return filter(f32, hp);
-  });
-  // Prefix sums of squares make every block O(1).
-  const prefix = weighted.map((w) => {
-    const p = new Float64Array(w.length + 1);
-    for (let i = 0; i < w.length; i++) p[i + 1] = p[i] + w[i] * w[i];
-    return p;
-  });
-  const powers: number[] = [];
-  for (let start = 0; start + block <= frames; start += hop) {
-    let z = 0;
-    for (let ch = 0; ch < prefix.length; ch++) z += (measured[ch].g * (prefix[ch][start + block] - prefix[ch][start])) / block;
-    powers.push(z);
+  const numBlocks = Math.floor((frames - block) / hop) + 1;
+  // Stream K-weighting one channel at a time directly into per-block mean-square accumulators
+  // (O(duration) instead of retaining 5x full-length Float64Array buffers per channel).
+  const powers = new Float64Array(numBlocks);
+  const invBlock = 1 / block;
+  for (let ch = 0; ch < channels.length; ch++) {
+    const g = gains[ch];
+    if (!(g > 0)) continue;
+    const c = channels[ch];
+    const wg = g * invBlock;
+    let sx1 = 0;
+    let sx2 = 0;
+    let sy1 = 0;
+    let sy2 = 0;
+    let hx1 = 0;
+    let hx2 = 0;
+    let hy1 = 0;
+    let hy2 = 0;
+    let bLo = 0;
+    let bHi = 0;
+    let nextLoEnd = block;
+    let nextHiStart = 0;
+    for (let i = 0; i < frames; i++) {
+      const x = c[i];
+      const sy = shelf.b0 * x + shelf.b1 * sx1 + shelf.b2 * sx2 - shelf.a1 * sy1 - shelf.a2 * sy2;
+      sx2 = sx1;
+      sx1 = x;
+      sy2 = sy1;
+      sy1 = sy;
+      const hx = Math.fround(sy);
+      const hy = hp.b0 * hx + hp.b1 * hx1 + hp.b2 * hx2 - hp.a1 * hy1 - hp.a2 * hy2;
+      hx2 = hx1;
+      hx1 = hx;
+      hy2 = hy1;
+      hy1 = hy;
+      const e = hy * hy * wg;
+      while (bLo < numBlocks && nextLoEnd <= i) {
+        bLo++;
+        nextLoEnd += hop;
+      }
+      while (bHi < numBlocks && nextHiStart <= i) {
+        bHi++;
+        nextHiStart += hop;
+      }
+      for (let b = bLo; b < bHi; b++) powers[b] += e;
+    }
   }
   const lufs = (z: number) => -0.691 + 10 * Math.log10(z);
-  const absolute = powers.filter((z) => z > 0 && lufs(z) > -70);
-  if (!absolute.length) return -Infinity;
-  const relativeGate = lufs(absolute.reduce((a, b) => a + b, 0) / absolute.length) - 10;
-  const gated = absolute.filter((z) => lufs(z) > relativeGate);
-  if (!gated.length) return -Infinity;
-  return lufs(gated.reduce((a, b) => a + b, 0) / gated.length);
+  let absSum = 0;
+  let absCount = 0;
+  for (let b = 0; b < numBlocks; b++) {
+    const z = powers[b];
+    if (z > 0 && lufs(z) > -70) {
+      absSum += z;
+      absCount++;
+    }
+  }
+  if (!absCount) return -Infinity;
+  const relativeGate = lufs(absSum / absCount) - 10;
+  let gateSum = 0;
+  let gateCount = 0;
+  for (let b = 0; b < numBlocks; b++) {
+    const z = powers[b];
+    if (z > 0 && lufs(z) > -70 && lufs(z) > relativeGate) {
+      gateSum += z;
+      gateCount++;
+    }
+  }
+  if (!gateCount) return -Infinity;
+  return lufs(gateSum / gateCount);
 }
 
 export function samplePeak(channels: Float32Array[]): number {
@@ -152,57 +178,73 @@ export function limit(channels: Float32Array[], sampleRate: number, ceilingDb = 
   if (samplePeak(channels) <= ceiling) return 0;
   const look = Math.max(1, Math.min(4096, Math.round(0.005 * sampleRate)));
   const release = Math.exp(-1 / (0.06 * sampleRate));
-  const need = new Float32Array(frames);
-  for (let i = 0; i < frames; i++) {
-    let p = 0;
-    for (const c of channels) p = Math.max(p, Math.abs(c[i]));
-    need[i] = p > ceiling ? ceiling / p : 1;
-  }
-  // windowMin[i] = min(need[i..i+look]) via a monotonic deque.
-  const windowMin = new Float32Array(frames);
-  const dq = new Int32Array(frames);
-  let h = 0;
-  let t = 0;
+  // Single-pass streaming look-ahead limiter using O(look) circular buffers (~48 KiB fixed)
+  // instead of five full-length typed arrays (5x decoded PCM on mono inputs).
+  const cap = look + 2;
+  const envCap = look + 1;
+  const needRing = new Float32Array(cap);
+  const dq = new Int32Array(cap);
+  const envRing = new Float64Array(envCap);
+  let dqHead = 0;
+  let dqTail = 0;
+  let g = 1;
+  let acc = 0;
+  let maxReduction = 0;
   for (let j = 0; j < frames + look; j++) {
     if (j < frames) {
-      while (t > h && need[dq[t - 1]] >= need[j]) t--;
-      dq[t++] = j;
+      let p = 0;
+      for (const c of channels) {
+        const a = Math.abs(c[j]);
+        if (a > p) p = a;
+      }
+      const needJ = p > ceiling ? ceiling / p : 1;
+      needRing[j % cap] = needJ;
+      while (dqTail !== dqHead) {
+        const lastPos = dqTail === 0 ? cap - 1 : dqTail - 1;
+        if (needRing[dq[lastPos] % cap] < needJ) break;
+        dqTail = lastPos;
+      }
+      dq[dqTail] = j;
+      dqTail = dqTail + 1 === cap ? 0 : dqTail + 1;
     }
     const i = j - look;
     if (i >= 0 && i < frames) {
-      while (dq[h] < i) h++;
-      windowMin[i] = need[dq[h]];
-    }
-  }
-  // Release smoothing, then a trailing box average over the look-ahead length.
-  // Each averaged value covers the current sample, so gain[i] <= need[i] holds.
-  const env = new Float32Array(frames);
-  let g = 1;
-  for (let i = 0; i < frames; i++) {
-    g = Math.min(windowMin[i], 1 - (1 - g) * release);
-    env[i] = g;
-  }
-  let acc = 0;
-  let maxReduction = 0;
-  const applied = new Float32Array(frames);
-  for (let i = 0; i < frames; i++) {
-    acc += env[i];
-    if (i > look) acc -= env[i - look - 1];
-    const gain = acc / Math.min(i + 1, look + 1);
-    applied[i] = gain;
-    maxReduction = Math.max(maxReduction, -toDb(gain));
-    if (envelope) envelope[i] *= gain;
-    for (const c of channels) c[i] *= gain;
-  }
-  // Guard against residual overs from the release smoothing.
-  for (let i = 0; i < frames; i++) {
-    let peak = 0;
-    for (const c of channels) peak = Math.max(peak, Math.abs(c[i]));
-    if (peak > ceiling) {
-      const correction = (ceiling / peak) * (1 - 1e-7);
-      maxReduction = Math.max(maxReduction, -toDb(applied[i] * correction));
-      if (envelope) envelope[i] *= correction;
-      for (const c of channels) c[i] *= correction;
+      while (dqHead !== dqTail && dq[dqHead] < i) {
+        dqHead = dqHead + 1 === cap ? 0 : dqHead + 1;
+      }
+      const winMin = needRing[dq[dqHead] % cap];
+      g = Math.min(winMin, 1 - (1 - g) * release);
+      const slot = i % envCap;
+      if (i > look) {
+        acc -= envRing[slot];
+        envRing[slot] = g;
+        acc += g;
+        // Periodically recompute running sum to avoid floating-point subtraction drift.
+        if ((i & 65535) === 0) {
+          let exact = 0;
+          for (let k = 0; k < envCap; k++) exact += envRing[k];
+          acc = exact;
+        }
+      } else {
+        envRing[slot] = g;
+        acc += g;
+      }
+      const gain = acc / Math.min(i + 1, look + 1);
+      maxReduction = Math.max(maxReduction, -toDb(gain));
+      if (envelope) envelope[i] *= gain;
+      let peak = 0;
+      for (const c of channels) {
+        c[i] *= gain;
+        const a = Math.abs(c[i]);
+        if (a > peak) peak = a;
+      }
+      // Guard against residual overs from the release smoothing.
+      if (peak > ceiling) {
+        const correction = (ceiling / peak) * (1 - 1e-7);
+        maxReduction = Math.max(maxReduction, -toDb(gain * correction));
+        if (envelope) envelope[i] *= correction;
+        for (const c of channels) c[i] *= correction;
+      }
     }
   }
   return maxReduction;

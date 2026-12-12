@@ -15,7 +15,7 @@ import { closeSync, constants, fstatSync, mkdtempSync, openSync, readFileSync, r
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { round } from "./dsp.ts";
-import { redact, resolveRouterCredential } from "./ditto.ts";
+import { redact, redactSnippet, resolveRouterCredential } from "./ditto.ts";
 import { sanitizedChildEnv } from "./env.ts";
 import { simulatePhone } from "./phone.ts";
 import { applyFilters, butterworth } from "./spectrum.ts";
@@ -280,7 +280,7 @@ async function viaRouter(model: string, prompt: string, clips: Clip[], log: (m: 
   }
   const text = await readBoundedText(res);
   if (!res.ok) {
-    const msg = `Ditto Router HTTP ${res.status}: ${redact(text.slice(0, 400), cred.apiKey)}`;
+    const msg = `Ditto Router HTTP ${res.status}: ${redactSnippet(text, 400, cred.apiKey)}`;
     // Audio is not available on this endpoint (e.g. Ditto-funded media) or the model rejects audio parts.
     const unsupportedStatus = [400, 404, 413, 415, 422].includes(res.status);
     // 413: the Router will not take this much inline audio; the Gemini path has its own clear limit.
@@ -291,11 +291,11 @@ async function viaRouter(model: string, prompt: string, clips: Clip[], log: (m: 
   try {
     j = JSON.parse(text) as typeof j;
   } catch {
-    throw new Error(`Ditto Router returned a non-JSON reply (HTTP ${res.status}): ${redact(text.slice(0, 300), cred.apiKey)}`);
+    throw new Error(`Ditto Router returned a non-JSON reply (HTTP ${res.status}): ${redactSnippet(text, 300, cred.apiKey)}`);
   }
   const c = j.choices?.[0]?.message?.content;
   const out = typeof c === "string" ? c : Array.isArray(c) ? c.map((p) => p.text ?? "").join("") : "";
-  if (!out.trim()) throw new Error(`Ditto Router returned an empty reply: ${redact(text.slice(0, 300), cred.apiKey)}`);
+  if (!out.trim()) throw new Error(`Ditto Router returned an empty reply: ${redactSnippet(text, 300, cred.apiKey)}`);
   return { text: out, usage: j.usage, model: j.model ?? model };
 }
 
@@ -356,12 +356,12 @@ async function viaGemini(key: string, model: string, prompt: string, clips: Clip
     throw new Error(`Gemini request failed: ${redact((error as Error).message, key)}`);
   }
   const text = await readBoundedText(res);
-  if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${redact(text.slice(0, 500), key)}`);
+  if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${redactSnippet(text, 500, key)}`);
   let j: { candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> }; finishReason?: string }>; usageMetadata?: unknown; promptFeedback?: unknown };
   try {
     j = JSON.parse(text) as typeof j;
   } catch {
-    throw new Error(`Gemini returned a non-JSON reply (HTTP ${res.status}): ${redact(text.slice(0, 300), key)}`);
+    throw new Error(`Gemini returned a non-JSON reply (HTTP ${res.status}): ${redactSnippet(text, 300, key)}`);
   }
   const out = (j.candidates ?? []).flatMap((c) => c.content?.parts ?? []).filter((p) => !p.thought).map((p) => p.text ?? "").join("");
   if (!out.trim()) {

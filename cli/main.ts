@@ -615,7 +615,7 @@ async function run(argv: string[]): Promise<number> {
       if (lufs !== undefined && !(lufs >= -70 && lufs <= 0)) throw new ArgError("--lufs must be between -70 and 0 LUFS");
       const ceiling = num(flags, "ceiling");
       if (ceiling !== undefined && !(ceiling >= -60 && ceiling <= 0)) throw new ArgError("--ceiling must be between -60 and 0 dBTP");
-      const { plan, ...report } = master(audio.channels, audio.sampleRate, { target, lufs, ceilingDb: ceiling, monoBelow: num(flags, "mono-below"), exciterMix: ex, preserveDynamics: bool(flags, "preserve-dynamics"), loudnessFirst: bool(flags, "loudness-first") });
+      const { plan, ...report } = master(audio.channels, audio.sampleRate, { target, lufs, ceilingDb: ceiling, monoBelow: num(flags, "mono-below"), exciterMix: ex, preserveDynamics: bool(flags, "preserve-dynamics"), loudnessFirst: bool(flags, "loudness-first"), recordPlan: Boolean(str(flags, "stems-in")) });
       writeOutputFileAtomic(resolve(outPath), encodeWav(audio.channels, audio.sampleRate, bitDepth as BitDepth));
       let masteredStems: { dir: string; files: string[]; harmonicsTo?: string } | undefined;
       if (str(flags, "stems-in")) {

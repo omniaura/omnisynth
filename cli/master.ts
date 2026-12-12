@@ -211,35 +211,25 @@ export function truePeakLimit(channels: Float32Array[], sampleRate: number, ceil
   return { limiterDb: round(limiterDb, 2), truePeakDb: tp };
 }
 
-interface Split {
-  bands: Float32Array[][];
-}
-
-/** 4-band Linkwitz-Riley split (120 Hz, 2 kHz, 5 kHz) with allpass compensation so the bands sum flat. */
-function split4(channels: Float32Array[], sampleRate: number): Split {
+/** 4-band Linkwitz-Riley split (120 Hz, 2 kHz, 5 kHz) for a single channel with in-place allpass compensation. */
+function split4Channel(c: Float32Array, sampleRate: number, scratch: Float32Array): [Float32Array, Float32Array, Float32Array, Float32Array] {
   const xs = [120, 2000, 5000];
-  const ap = (x: Float32Array, hz: number) => {
-    const lp = filtered(x, linkwitzRiley("lowpass", hz, sampleRate));
-    const hp = filtered(x, linkwitzRiley("highpass", hz, sampleRate));
-    for (let i = 0; i < x.length; i++) lp[i] += hp[i];
-    return lp;
+  const apInPlace = (x: Float32Array, hz: number) => {
+    scratch.set(x);
+    applyFilters(scratch, linkwitzRiley("highpass", hz, sampleRate));
+    applyFilters(x, linkwitzRiley("lowpass", hz, sampleRate));
+    for (let i = 0; i < x.length; i++) x[i] += scratch[i];
   };
-  const bands: Float32Array[][] = [[], [], [], []];
-  for (const c of channels) {
-    let low = filtered(c, linkwitzRiley("lowpass", xs[0], sampleRate));
-    const rest = filtered(c, linkwitzRiley("highpass", xs[0], sampleRate));
-    let mid = filtered(rest, linkwitzRiley("lowpass", xs[1], sampleRate));
-    const r2 = filtered(rest, linkwitzRiley("highpass", xs[1], sampleRate));
-    const pres = filtered(r2, linkwitzRiley("lowpass", xs[2], sampleRate));
-    const high = filtered(r2, linkwitzRiley("highpass", xs[2], sampleRate));
-    low = ap(ap(low, xs[1]), xs[2]);
-    mid = ap(mid, xs[2]);
-    bands[0].push(low);
-    bands[1].push(mid);
-    bands[2].push(pres);
-    bands[3].push(high);
-  }
-  return { bands };
+  const low = filtered(c, linkwitzRiley("lowpass", xs[0], sampleRate));
+  const rest = filtered(c, linkwitzRiley("highpass", xs[0], sampleRate));
+  const mid = filtered(rest, linkwitzRiley("lowpass", xs[1], sampleRate));
+  applyFilters(rest, linkwitzRiley("highpass", xs[1], sampleRate));
+  const pres = filtered(rest, linkwitzRiley("lowpass", xs[2], sampleRate));
+  applyFilters(rest, linkwitzRiley("highpass", xs[2], sampleRate));
+  apInPlace(low, xs[1]);
+  apInPlace(low, xs[2]);
+  apInPlace(mid, xs[2]);
+  return [low, mid, pres, rest];
 }
 
 /** Per-band gain, one value per control step, so the same gain can be applied to stems. */
@@ -248,8 +238,9 @@ export interface BandGains {
   gains: Float32Array[];
 }
 
-function applyStepGains(chs: Float32Array[], gains: Float32Array, step: number): void {
-  for (const c of chs) for (let i = 0; i < c.length; i++) c[i] *= gains[Math.min(gains.length - 1, Math.floor(i / step))];
+function applyStepGainsChannel(c: Float32Array, gains: Float32Array, step: number): void {
+  const last = gains.length - 1;
+  for (let i = 0; i < c.length; i++) c[i] *= gains[Math.min(last, Math.floor(i / step))];
 }
 
 /**
@@ -257,8 +248,7 @@ function applyStepGains(chs: Float32Array[], gains: Float32Array, step: number):
  * by more than `aboveDb`: peaks get tamed, but a quiet intro and a loud drop keep their
  * difference (loudness range survives). 5 ms control steps, smoothed attack/release.
  */
-function peakCompressGains(chs: Float32Array[], sampleRate: number, step: number, o: { ratio: number; aboveDb: number; maxGrDb: number; attackMs: number; releaseMs: number }): { gains: Float32Array; maxGr: number } {
-  const m = mono(chs);
+function peakCompressGains(m: Float32Array, sampleRate: number, step: number, o: { ratio: number; aboveDb: number; maxGrDb: number; attackMs: number; releaseMs: number }): { gains: Float32Array; maxGr: number } {
   const stepMs = (step / sampleRate) * 1000;
   const fast = rmsEnvelope(m, sampleRate, stepMs, 15);
   const slow = rmsEnvelope(m, sampleRate, stepMs, 2000);
@@ -298,26 +288,31 @@ export interface MultibandReport {
  * Returns the gain curves so stems can get exactly the same processing.
  */
 export function multiband(channels: Float32Array[], sampleRate: number, o: { ratio?: number; deharshDb?: number; deharshDepth?: number; maxGrDb?: number } = {}): MultibandReport & { bandGains: BandGains } {
-  const { bands } = split4(channels, sampleRate);
+  const frames = channels[0]?.length ?? 0;
+  const scratch = new Float32Array(frames);
+  // Linkwitz-Riley filtering is linear, so splitting the mono sum once gives the exact same
+  // control envelopes as mono(split4(channels)) without holding 4x buffers for every channel.
+  const m = channels.length === 1 ? channels[0] : mono(channels);
+  let monoBands: [Float32Array, Float32Array, Float32Array, Float32Array] | undefined = split4Channel(m, sampleRate, scratch);
   const ratio = o.ratio ?? 1.6;
   const step = Math.max(1, Math.round(0.005 * sampleRate));
   const red: number[] = [];
   const gains: Float32Array[] = [];
   for (const k of [0, 1, 3]) {
-    const r = peakCompressGains(bands[k], sampleRate, step, { ratio, aboveDb: 6, maxGrDb: o.maxGrDb ?? 3, attackMs: k === 0 ? 20 : 8, releaseMs: k === 0 ? 200 : 120 });
+    const r = peakCompressGains(monoBands[k], sampleRate, step, { ratio, aboveDb: 6, maxGrDb: o.maxGrDb ?? 3, attackMs: k === 0 ? 20 : 8, releaseMs: k === 0 ? 200 : 120 });
     gains[k] = r.gains;
     red[k] = r.maxGr;
   }
   // Keyed de-harsh: presence vs mid envelopes.
   const stepMs = (step / sampleRate) * 1000;
-  const pEnv = rmsEnvelope(mono(bands[2]), sampleRate, stepMs, 30);
-  const mEnv = rmsEnvelope(mono(bands[1]), sampleRate, stepMs, 30);
+  const pEnv = rmsEnvelope(monoBands[2], sampleRate, stepMs, 30);
+  const mEnv = rmsEnvelope(monoBands[1], sampleRate, stepMs, 30);
   const diff = Array.from(pEnv, (p, i) => (p > 1e-7 && mEnv[i] > 1e-7 ? toDb(p) - toDb(mEnv[i]) : -60));
   const usual = [...diff].filter((d) => d > -59).sort((a, b) => a - b);
   const typical = usual.length ? usual[Math.floor(usual.length * 0.5)] : 0;
   const allow = o.deharshDb ?? 3;
   const depth = o.deharshDepth ?? 4;
-  const n = Math.ceil(bands[2][0].length / step);
+  const n = Math.ceil(frames / step);
   const pg = new Float32Array(n);
   let gr = 0;
   let maxGr = 0;
@@ -333,17 +328,26 @@ export function multiband(channels: Float32Array[], sampleRate: number, o: { rat
   gains[2] = pg;
   red[2] = maxGr;
   const bandGains = { stepSamples: step, gains };
-  applyBandGains(channels, sampleRate, bandGains, bands);
+  if (channels.length === 1) {
+    for (let k = 0; k < 4; k++) applyStepGainsChannel(monoBands[k], gains[k], step);
+    const out = channels[0];
+    for (let i = 0; i < out.length; i++) out[i] = monoBands[0][i] + monoBands[1][i] + monoBands[2][i] + monoBands[3][i];
+  } else {
+    monoBands = undefined;
+    applyBandGains(channels, sampleRate, bandGains, scratch);
+  }
   return { lowDb: round(red[0], 1), midDb: round(red[1], 1), presenceDb: round(red[2], 1), highDb: round(red[3], 1), bandGains };
 }
 
-/** Split, apply the recorded per-band gain curves, and sum back, in place. */
-export function applyBandGains(channels: Float32Array[], sampleRate: number, g: BandGains, pre?: Float32Array[][]): void {
-  const bands = pre ?? split4(channels, sampleRate).bands;
-  for (let k = 0; k < 4; k++) applyStepGains(bands[k], g.gains[k], g.stepSamples);
+/** Split, apply the recorded per-band gain curves, and sum back, in place (one channel at a time). */
+export function applyBandGains(channels: Float32Array[], sampleRate: number, g: BandGains, scratchBuf?: Float32Array): void {
+  const frames = channels[0]?.length ?? 0;
+  const scratch = scratchBuf && scratchBuf.length === frames ? scratchBuf : new Float32Array(frames);
   for (let ch = 0; ch < channels.length; ch++) {
     const out = channels[ch];
-    for (let i = 0; i < out.length; i++) out[i] = bands[0][ch][i] + bands[1][ch][i] + bands[2][ch][i] + bands[3][ch][i];
+    const bands = split4Channel(out, sampleRate, scratch);
+    for (let k = 0; k < 4; k++) applyStepGainsChannel(bands[k], g.gains[k], g.stepSamples);
+    for (let i = 0; i < out.length; i++) out[i] = bands[0][i] + bands[1][i] + bands[2][i] + bands[3][i];
   }
 }
 
@@ -363,6 +367,8 @@ export interface MasterOptions {
   preserveDynamics?: boolean;
   /** Reach the loudness target whatever the peak reduction costs (the old behavior). */
   loudnessFirst?: boolean;
+  /** Record per-sample gain/harmonic buffers for `applyPlanToStems()` (default true). */
+  recordPlan?: boolean;
 }
 
 /** Everything master did, recorded so stems can be processed identically and sum to the mastered mix. */
@@ -486,6 +492,7 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
       changes.push(`bass exciter topped up ${round(20 * Math.log10(1 + extra), 1)} dB so the bass harmonics end no weaker than the input's (${supportBefore} dB)`);
     }
     if (Number.isFinite(r.addedDb)) changes.push(`bass exciter: 2nd/3rd${amount > 0.5 ? "/4th/5th" : ""} harmonics of 40–150 Hz at ${r.addedDb} dB relative to that band, kept to 280 Hz–1.2 kHz, so phones suggest the missing fundamental`);
+    if (o.recordPlan === false) harmonics = undefined;
   }
 
   // 4. Gentle multiband compression with keyed de-harsh (skipped when preserving dynamics).
@@ -502,8 +509,9 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
   // Fixed passes (deterministic).
   const clipMax = o.preserveDynamics ? 2 : 4;
   const limitBudget = budget;
-  const post = channels.map((c) => new Float32Array(c.length).fill(1));
-  const limEnv = new Float32Array(channels[0].length).fill(1);
+  const recordPlan = o.recordPlan !== false;
+  const post = recordPlan ? channels.map((c) => new Float32Array(c.length).fill(1)) : undefined;
+  const limEnv = recordPlan ? new Float32Array(channels[0].length).fill(1) : undefined;
   let gainDb = 0;
   let clipperDb = 0;
   let limiterDb = 0;
@@ -525,7 +533,7 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
     if (!Number.isFinite(step) || (Math.abs(step) < 0.05 && pass > 0)) break;
     const g = Math.pow(10, step / 20);
     for (const c of channels) for (let i = 0; i < c.length; i++) c[i] *= g;
-    for (const p of post) for (let i = 0; i < p.length; i++) p[i] *= g;
+    if (post) for (const p of post) for (let i = 0; i < p.length; i++) p[i] *= g;
     gainDb += step;
     const peakOver = toDb(samplePeak(channels)) - ceiling;
     if (peakOver > 0.5) {
@@ -543,7 +551,7 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
     limiterDb = Math.max(limiterDb, l.limiterDb);
     tp = l.truePeakDb;
   }
-  for (const p of post) for (let i = 0; i < p.length; i++) p[i] *= limEnv[i];
+  if (post && limEnv) for (const p of post) for (let i = 0; i < p.length; i++) p[i] *= limEnv[i];
   const outputLufs = round(integratedLoudness(channels, sampleRate));
   changes.push(`loudness: ${round(inputLufs)} → ${outputLufs} LUFS (gain ${round(gainDb, 1)} dB)${clipperDb > 0 ? `; soft clipper took ${clipperDb} dB off transient overs (input crest ${before.crestDb} dB)` : ""}; true-peak limiter ${limiterDb} dB to ${tp} dBTP (ceiling ${ceiling})`);
   if (capped && lufsTarget - outputLufs > 0.5) warnings.push(`stopped at ${outputLufs} LUFS instead of ${lufsTarget}: getting there would take more than ${clipMax} dB of soft clipping plus ${limitBudget} dB of limiting and flatten the transients and section contrast. Lower the transient layers in Strudel, or pass --loudness-first to push anyway`);
@@ -568,7 +576,7 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
     dynamics,
     // null = no budget (--loudness-first); Infinity would serialize to null anyway, untyped.
     peakBudgetDb: Number.isFinite(budget) ? budget : null,
-    plan: { eq, monoBelow: mb > 0 && channels.length > 1 ? mb : 0, ...(harmonics ? { harmonics } : {}), ...(mbr ? { bandGains: mbr.bandGains } : {}), post },
+    plan: { eq, monoBelow: mb > 0 && channels.length > 1 ? mb : 0, ...(recordPlan && harmonics ? { harmonics } : {}), ...(mbr ? { bandGains: mbr.bandGains } : {}), post: post ?? [] },
   };
 }
 

@@ -19,7 +19,7 @@ import {
   sanitizeFxList,
   sanitizeOscillatorType,
 } from "./engine";
-import { applyOp, cellular, genetic, lsystem, parseRules, type EvolveContext } from "./evolution";
+import { MAX_EVOLUTION_STEP_BUDGET, applyOp, cellular, genetic, lsystem, parseRules, type EvolveContext, type EvolutionStepBudget } from "./evolution";
 import { ModMatrix } from "./modulation";
 import { MAX_EXPANDED_STEPS, MAX_STEPS, MarkovChain, Mutators, expandToBars, parseSteps, scaleNotes, type Step } from "./patterns";
 import { INSTRUMENT_PRESETS } from "./presets";
@@ -1133,5 +1133,98 @@ describe("importSong validation", () => {
     } finally {
       Tone.setContext(prevContext);
     }
+  });
+
+  test("AudioEngine.applyRule() and updateTrack() enforce MAX_TOTAL_SECTION_STEPS and shared evolution step budget", () => {
+    const engine = new AudioEngine();
+    const internal = engine as unknown as {
+      tracks: Map<string, { config: { id: string; instrument: string; volume: number; pan: number; fx: unknown[]; pattern: { notes: Step[]; subdivision: "16n" } }; current: { notes: Step[]; subdivision: "16n" }; seed: Step[]; rules: unknown[]; isDrum: boolean; channel: { volume: { rampTo: () => void } }; panner: { pan: { rampTo: () => void } }; loop: { stop: () => void; dispose: () => void }; synth: { dispose: () => void }; effects: unknown[]; meter: { dispose: () => void }; muted: boolean; solo: boolean; stepIndex: number }>;
+      sections: Map<string, { id: string; name: string; bars: number; trackPatterns: Record<string, Step[]> }>;
+      arrangement: string[];
+      currentSectionIndex: number;
+      currentSectionSteps: () => number;
+      runEvolution: () => void;
+    };
+
+    const seed2: Step[] = [{ note: "C4" }, { note: "E4" }];
+    const mkFakeTrack = (id: string, notes: Step[], rules: unknown[] = []) => ({
+      config: { id, instrument: "lead", volume: -6, pan: 0, fx: [], pattern: { notes: [...notes], subdivision: "16n" as const } },
+      current: { notes: [...notes], subdivision: "16n" as const },
+      seed: [...notes],
+      rules,
+      isDrum: false,
+      channel: { volume: { rampTo() {} } },
+      panner: { pan: { rampTo() {} } },
+      loop: { stop() {}, dispose() {} },
+      synth: { dispose() {} },
+      effects: [],
+      meter: { dispose() {} },
+      muted: false,
+      solo: false,
+      stepIndex: 0,
+    });
+
+    // 1. Pre-fill existing sections right below MAX_TOTAL_SECTION_STEPS (leaving 1000 steps of headroom).
+    const fillerCount = 16;
+    const fillerSteps = Math.floor((MAX_TOTAL_SECTION_STEPS - 1000) / fillerCount);
+    const bigArr = Array.from({ length: fillerSteps }, () => ({ note: "C4" }) as Step);
+    for (let i = 0; i < fillerCount; i++) {
+      const sid = `sec-fill-${i}`;
+      internal.sections.set(sid, { id: sid, name: sid, bars: 1, trackPatterns: { "t-0": bigArr } });
+      internal.arrangement.push(sid);
+    }
+    const activeSecId = "sec-active";
+    internal.sections.set(activeSecId, { id: activeSecId, name: activeSecId, bars: 1, trackPatterns: {} });
+    internal.arrangement.push(activeSecId);
+    internal.currentSectionIndex = internal.arrangement.length - 1;
+    internal.tracks.set("t-0", mkFakeTrack("t-0", seed2));
+
+    // (a) updateTrack({ notes }) exceeding MAX_TOTAL_SECTION_STEPS must throw and leave section untouched.
+    assert.throws(
+      () => engine.updateTrack("t-0", { notes: Array.from({ length: 2048 }, () => ({ note: "C4" })) }),
+      /section pattern budget exceeded/,
+    );
+    assert.equal(internal.sections.get(activeSecId)?.trackPatterns["t-0"], undefined);
+
+    // (b) applyRule() with a markov length growth exceeding MAX_TOTAL_SECTION_STEPS must throw atomically.
+    assert.throws(
+      () =>
+        engine.applyRule("t-0", {
+          id: "grow",
+          every: 1,
+          ops: [{ type: "markov", order: 1, length: 4096 }],
+        }),
+      /section pattern budget exceeded/,
+    );
+    assert.equal(internal.sections.get(activeSecId)?.trackPatterns["t-0"], undefined);
+    assert.ok(internal.currentSectionSteps() <= MAX_TOTAL_SECTION_STEPS);
+
+    // 2. Shared evolution step budget bounds stacked genetic ops across applyAllRules() and runEvolution().
+    const engine2 = new AudioEngine();
+    const internal2 = engine2 as unknown as typeof internal;
+    const longPattern: Step[] = Array.from({ length: 4096 }, (_, i) => (i % 2 === 0 ? { note: "C4" } : { rest: true }));
+    const heavyOps = Array.from({ length: 32 }, () => ({
+      type: "genetic" as const,
+      density: 0.5,
+      syncopation: 0.5,
+      similarity: 0.5,
+      generations: 6,
+      population: 12,
+    }));
+    const heavyRules = Array.from({ length: 8 }, (_, i) => ({ id: `r-${i}`, every: 1, ops: heavyOps }));
+    internal2.tracks.set("t-heavy", mkFakeTrack("t-heavy", longPattern, heavyRules));
+    const t0 = performance.now();
+    engine2.applyAllRules("t-heavy");
+    const elapsedAll = performance.now() - t0;
+    assert.ok(elapsedAll < 500, `applyAllRules() with 256 stacked genetic ops must stay bounded (took ${elapsedAll.toFixed(1)} ms)`);
+
+    // Direct budget test: once exhausted, subsequent genetic() calls return steps immediately.
+    const budget: EvolutionStepBudget = { remaining: MAX_EVOLUTION_STEP_BUDGET };
+    const ctx: EvolveContext = { key: "C", scale: "minor", isDrum: false, seed: longPattern, subdivision: "16n" };
+    genetic(longPattern, ctx, { density: 0.5, syncopation: 0.5, similarity: 0.5 }, 6, 12, 0.15, budget);
+    assert.ok(budget.remaining < MAX_EVOLUTION_STEP_BUDGET, "genetic() must deduct work from shared budget");
+    const drained: EvolutionStepBudget = { remaining: 0 };
+    const unchanged = genetic(longPattern, ctx, { density: 0.5 }, 6, 12, 0.15, drained);
+    assert.equal(unchanged, longPattern, "genetic() must short-circuit when shared step budget is exhausted");
   });
 });

@@ -17,6 +17,7 @@ import { main as cliMain } from "../main.ts";
 import { eqFilters, exciter, master, multiband } from "../master.ts";
 import { mixcheck, stemPaths } from "../mixcheck.ts";
 import { directiveMix, parseMixConfig } from "../mixchain.ts";
+import { estimateTempo } from "../music-features.ts";
 import { phoneProfile } from "../phone.ts";
 import {
   checkStrudel,
@@ -1705,4 +1706,73 @@ test("streaming spectralFrames avoids column OOM in bassHarmonicSupport/writeMix
     if (prevGemBase === undefined) delete process.env.OMNISYNTH_GEMINI_BASE;
     else process.env.OMNISYNTH_GEMINI_BASE = prevGemBase;
   }
+});
+
+test("streaming DSP/master memory bounds, windowGrid min bar duration, maskingRuns speed, and monoDown antialias bounds", () => {
+  // 1. windowGrid rejects absurd sub-50ms bar durations (e.g. 1000 BPM in 1/32 = 7.5 ms/bar).
+  assert.throws(() => windowGrid(120, { bpm: 1000, meter: [1, 32] }), /bar duration must be at least 0\.05s/);
+  const okGrid = windowGrid(10, { bpm: 120, meter: [4, 4] });
+  assert.equal(okGrid.seconds, 2);
+
+  // 2. Streaming integratedLoudness() and limit() preserve exact BS.1770 / ceiling accuracy without multi-x allocations.
+  const sr = 48000;
+  const sine = new Float32Array(sr * 2);
+  for (let i = 0; i < sine.length; i++) sine[i] = Math.sin((2 * Math.PI * 997 * i) / sr);
+  const lufsMono = integratedLoudness([sine], sr);
+  assert.ok(Math.abs(lufsMono - -3.01) < 0.05, `Expected ~-3.01 LUFS, got ${lufsMono}`);
+  const lufsStereo = integratedLoudness([sine, sine], sr);
+  assert.ok(Math.abs(lufsStereo - 0.0) < 0.05, `Expected ~0.0 LUFS, got ${lufsStereo}`);
+
+  const hot = new Float32Array(sr);
+  for (let i = 0; i < hot.length; i++) hot[i] = Math.sin((2 * Math.PI * 440 * i) / sr) * 1.5;
+  const env = new Float32Array(hot.length).fill(1);
+  const red = limit([hot], sr, -1, env);
+  assert.ok(red > 3, `Expected >3 dB limiting reduction, got ${red}`);
+  let maxAbs = 0;
+  for (let i = 0; i < hot.length; i++) maxAbs = Math.max(maxAbs, Math.abs(hot[i]));
+  assert.ok(maxAbs <= Math.pow(10, -1 / 20) + 1e-5, `Limiter peak ${maxAbs} exceeded -1 dBFS ceiling`);
+
+  // 3. master({ recordPlan: false }) skips allocating per-sample post/harmonics buffers while producing identical mastering.
+  const mCh1 = new Float32Array(sr * 2);
+  const mCh2 = new Float32Array(sr * 2);
+  for (let i = 0; i < mCh1.length; i++) {
+    const v = 0.25 * Math.sin((2 * Math.PI * 80 * i) / sr) + 0.15 * Math.sin((2 * Math.PI * 1000 * i) / sr);
+    mCh1[i] = v;
+    mCh2[i] = v;
+  }
+  const resNoPlan = master([mCh1], sr, { target: "balanced", recordPlan: false });
+  const resWithPlan = master([mCh2], sr, { target: "balanced", recordPlan: true });
+  assert.equal(resNoPlan.plan.post.length, 0);
+  assert.equal(resNoPlan.plan.harmonics, undefined);
+  assert.equal(resWithPlan.plan.post.length, 1);
+  assert.equal(resNoPlan.outputLufs, resWithPlan.outputLufs);
+  assert.equal(resNoPlan.outputTruePeakDb, resWithPlan.outputTruePeakDb);
+
+  // 4. mixcheck() maskingRuns handles dense multi-stem + fine grid quickly without quadratic frame-free window scans.
+  const stemSr = 4000;
+  const stemLen = stemSr * 30;
+  const makeStem = (idx: number) => {
+    const buf = new Float32Array(stemLen);
+    for (let i = 0; i < stemLen; i++) buf[i] = 0.3 * Math.sin((2 * Math.PI * (300 + idx * 5) * i) / stemSr);
+    return { name: `s${idx}`, path: `s${idx}.wav`, channels: [buf], sampleRate: stemSr };
+  };
+  const stems = Array.from({ length: 12 }, (_, i) => makeStem(i));
+  const mixBuf = new Float32Array(stemLen);
+  for (const s of stems) for (let i = 0; i < stemLen; i++) mixBuf[i] += s.channels[0][i] / stems.length;
+  const tMask0 = performance.now();
+  const mc = mixcheck({ name: "mix", path: "mix.wav", channels: [mixBuf], sampleRate: stemSr }, { stems, windowSec: 0.05 });
+  const maskMs = performance.now() - tMask0;
+  assert.ok(mc.masking && mc.masking.length > 0, "Expected masking runs between overlapping stems");
+  assert.ok(maskMs < 2000, `12-stem 600-window mixcheck should stay fast (took ${maskMs.toFixed(1)} ms)`);
+
+  // 5. estimateTempo() / monoDown() downmixes once before antialias FIR so high-SR multichannel audio stays fast.
+  const hiSr = 768_000;
+  const hiFrames = hiSr; // 1s at 768 kHz across 16 channels
+  const chTemplate = new Float32Array(hiFrames);
+  for (let i = 0; i < hiFrames; i++) chTemplate[i] = Math.sin((2 * Math.PI * 100 * i) / hiSr) * 0.2;
+  const multiCh = Array.from({ length: 16 }, () => chTemplate);
+  const tTempo0 = performance.now();
+  estimateTempo(multiCh, hiSr);
+  const tempoMs = performance.now() - tTempo0;
+  assert.ok(tempoMs < 2000, `estimateTempo on 768 kHz 16-ch audio must stay bounded (took ${tempoMs.toFixed(1)} ms)`);
 });

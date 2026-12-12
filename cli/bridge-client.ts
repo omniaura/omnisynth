@@ -5,8 +5,8 @@
  * printed.
  */
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { discoveryPath } from "../shared/bridge-discovery.ts";
-import { readBoundedResponseJson, readBoundedResponseText } from "../shared/http.ts";
 import { redactSecrets } from "../shared/redact.ts";
 
 const MAX_DISCOVERY_BYTES = 64 * 1024;
@@ -45,6 +45,83 @@ function installedApp(): string | null {
 
 function isValidBridgePort(port: unknown): port is number {
   return typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+/**
+ * Direct loopback HTTP request via `node:http` with `agent: false` so local bridge
+ * bearer tokens can never be redirected or exfiltrated via `HTTP_PROXY` / `NODE_USE_ENV_PROXY`.
+ */
+function requestLocalBridge(opts: {
+  port: number;
+  method: "GET" | "POST";
+  path: string;
+  headers?: Record<string, string>;
+  body?: string;
+  timeoutMs: number;
+  maxBytes: number;
+}): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const bodyBuf = opts.body === undefined ? undefined : Buffer.from(opts.body, "utf8");
+    const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+    if (bodyBuf !== undefined) {
+      headers["Content-Length"] = String(bodyBuf.byteLength);
+    }
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+    const req = httpRequest(
+      {
+        hostname: "127.0.0.1",
+        port: opts.port,
+        family: 4,
+        method: opts.method,
+        path: opts.path,
+        headers,
+        agent: false,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          finish(() => reject(new Error(`Unexpected redirect (HTTP ${status}) from local bridge`)));
+          return;
+        }
+        const contentLen = Number(res.headers["content-length"]);
+        if (Number.isFinite(contentLen) && contentLen > opts.maxBytes) {
+          res.destroy();
+          finish(() => reject(new Error(`Bridge response exceeded ${opts.maxBytes} bytes`)));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (chunk: Buffer | string) => {
+          const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+          total += buf.byteLength;
+          if (total > opts.maxBytes) {
+            res.destroy();
+            finish(() => reject(new Error(`Bridge response exceeded ${opts.maxBytes} bytes`)));
+            return;
+          }
+          chunks.push(buf);
+        });
+        res.on("end", () => {
+          finish(() => resolve({ status, text: Buffer.concat(chunks, total).toString("utf8") }));
+        });
+        res.on("error", (err) => finish(() => reject(err)));
+      },
+    );
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`Bridge request timed out after ${opts.timeoutMs} ms`));
+    }, opts.timeoutMs);
+    timer.unref?.();
+    req.on("error", (err) => finish(() => reject(err)));
+    if (bodyBuf !== undefined) req.write(bodyBuf);
+    req.end();
+  });
 }
 
 export function readDiscovery(): Discovery | null {
@@ -94,15 +171,19 @@ export async function bridgeStatus(): Promise<BridgeStatus> {
   if (!d) return { ...base, error: "OmniSynth is not running (no bridge discovery file)." };
   const info = { port: d.port, pid: d.pid, version: d.version, startedAt: d.startedAt, protocol: d.protocol };
   try {
-    const res = await fetch(`http://127.0.0.1:${d.port}/health`, {
-      headers: { Authorization: `Bearer ${d.token}` },
-      redirect: "error",
-      signal: AbortSignal.timeout(5000),
+    // `/health` is unauthenticated; never send the bearer token before verifying pid and version.
+    const res = await requestLocalBridge({
+      port: d.port,
+      method: "GET",
+      path: "/health",
+      timeoutMs: 5000,
+      maxBytes: MAX_BRIDGE_HEALTH_BYTES,
     });
-    const rawHealth: unknown = await readBoundedResponseJson(res, MAX_BRIDGE_HEALTH_BYTES);
+    const rawHealth: unknown = JSON.parse(res.text);
     const health = rawHealth && typeof rawHealth === "object" && !Array.isArray(rawHealth) ? (rawHealth as Record<string, unknown>) : {};
     // A bridge that is shutting down still answers /health but without its version.
-    const running = res.ok && health.ok === true && health.pid === d.pid && typeof health.version === "string" && health.version === d.version;
+    const ok = res.status >= 200 && res.status < 300;
+    const running = ok && health.ok === true && health.pid === d.pid && typeof health.version === "string" && health.version === d.version;
     return { ...base, ...info, running, health, ...(running ? {} : { stale: true, error: `bridge health check failed on port ${d.port} (HTTP ${res.status}); expected pid ${d.pid} with ok=true.` }) };
   } catch (error) {
     return { ...base, ...info, stale: true, error: `discovery file is stale (no /health on port ${d.port}): ${redactSecrets((error as Error).message, d.token)}` };
@@ -113,19 +194,21 @@ async function authed<T>(method: "GET" | "POST", path: string, body?: unknown, t
   const d = readDiscovery();
   if (!d) throw new Error("OmniSynth is not running (no bridge discovery file). Open the app first.");
   const redact = (text: string) => redactSecrets(text, d.token);
-  let res: Response;
+  let res: { status: number; text: string };
   try {
-    res = await fetch(`http://127.0.0.1:${d.port}${path}`, {
+    res = await requestLocalBridge({
+      port: d.port,
       method,
+      path,
       headers: { Authorization: `Bearer ${d.token}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
       body: body === undefined ? undefined : JSON.stringify(body),
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
+      timeoutMs,
+      maxBytes: MAX_BRIDGE_RESPONSE_BYTES,
     });
   } catch (error) {
     throw new Error(`OmniSynth bridge on port ${d.port} did not answer (${redact((error as Error).message)}); the app may have quit.`);
   }
-  const text = await readBoundedResponseText(res, MAX_BRIDGE_RESPONSE_BYTES);
+  const text = res.text;
   let parsed: unknown = text;
   try {
     parsed = JSON.parse(text);

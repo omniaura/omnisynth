@@ -587,9 +587,8 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       const state = engine.getState().tracks.find((t) => t.id === id);
       if (!state) return `Error: no track "${id}"`;
       if (!state.rules.length) return `Error: "${id}" has no evolution rules`;
-      let last = "";
-      for (const rule of state.rules) last = describeSteps(engine.applyRule(id, rule), 32);
-      return `Evolved ${id}: ${last}`;
+      const out = engine.applyAllRules(id);
+      return `Evolved ${id}: ${describeSteps(out, 32)}`;
     }
     case "clear_evolution":
       engine.clearEvolution(args.track_id ? String(args.track_id) : undefined);

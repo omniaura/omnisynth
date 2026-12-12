@@ -700,11 +700,28 @@ function kWeightedSteps(channels: Float32Array[], sampleRate: number): { steps: 
   const n = channels[0]?.length ?? 0;
   const count = Math.floor(n / step);
   const steps = new Float64Array(count);
+  // Stream the 2-biquad cascade in place with O(1) auxiliary memory instead of copying each channel.
   for (const c of channels.slice(0, 2)) {
-    const w = filtered(c, [shelf, hp]);
+    let sz1 = 0;
+    let sz2 = 0;
+    let hz1 = 0;
+    let hz2 = 0;
     for (let k = 0; k < count; k++) {
       let acc = 0;
-      for (let i = k * step; i < (k + 1) * step; i++) acc += w[i] * w[i];
+      const start = k * step;
+      const end = start + step;
+      for (let i = start; i < end; i++) {
+        const v = c[i];
+        const sy = shelf.b0 * v + sz1;
+        sz1 = shelf.b1 * v - shelf.a1 * sy + sz2;
+        sz2 = shelf.b2 * v - shelf.a2 * sy;
+        const hv = Math.fround(sy);
+        const hy = hp.b0 * hv + hz1;
+        hz1 = hp.b1 * hv - hp.a1 * hy + hz2;
+        hz2 = hp.b2 * hv - hp.a2 * hy;
+        const w = Math.fround(hy);
+        acc += w * w;
+      }
       steps[k] += acc / step;
     }
   }
@@ -832,7 +849,9 @@ export function windowGrid(durationSec: number, opts: { bpm?: number; meter?: [n
       throw new Error(`invalid meter ${JSON.stringify(meter)}`);
     }
     const seconds = ((meter[0] * 4) / meter[1]) * (60 / opts.bpm);
-    if (!Number.isFinite(seconds) || seconds <= 0) throw new Error("invalid bar duration");
+    if (!Number.isFinite(seconds) || seconds < 0.05) {
+      throw new Error(`bar duration must be at least 0.05s (got ${Number.isFinite(seconds) ? round(seconds, 4) : seconds}s)`);
+    }
     const windows = buildGridWindows(durationSec, offset, seconds, true);
     return { kind: "bars", seconds, windows, bpm: opts.bpm, meter, offset };
   }

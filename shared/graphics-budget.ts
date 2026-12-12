@@ -1902,6 +1902,45 @@ export function extractCssDataUrls(cssText: string): string[] {
 
 function stripCssComments(cssText: string): string {
   const len = cssText.length;
+  const isCssWs = (code: number): boolean => code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d;
+  const isHexDigit = (code: number): boolean =>
+    (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x46) || (code >= 0x61 && code <= 0x66);
+  const isIdentChar = (code: number): boolean =>
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    code === 0x5f ||
+    code === 0x2d ||
+    code >= 0x80;
+  const readCssEscape = (idx: number): { next: number; ch: string } => {
+    let p = idx + 1;
+    if (p >= len) return { next: p, ch: "\ufffd" };
+    const c1 = _ReflectApply(_StringCharCodeAt, cssText, [p]) as number;
+    if (c1 === 0x0a || c1 === 0x0c || c1 === 0x0d) {
+      return { next: idx + 1, ch: "\\" };
+    }
+    if (isHexDigit(c1)) {
+      const hexStart = p;
+      let count = 0;
+      while (p < len && count < 6 && isHexDigit(_ReflectApply(_StringCharCodeAt, cssText, [p]) as number)) {
+        p++;
+        count++;
+      }
+      const cp = _parseInt(_ReflectApply(_StringSlice, cssText, [hexStart, p]) as string, 16);
+      if (p < len) {
+        const ws = _ReflectApply(_StringCharCodeAt, cssText, [p]) as number;
+        if (ws === 0x0d) {
+          p++;
+          if (p < len && (_ReflectApply(_StringCharCodeAt, cssText, [p]) as number) === 0x0a) p++;
+        } else if (isCssWs(ws)) {
+          p++;
+        }
+      }
+      const ch = !_isNaN(cp) && cp > 0 && cp <= 0x10ffff ? _StringFromCodePoint(cp) : "\ufffd";
+      return { next: p, ch };
+    }
+    return { next: p + 1, ch: _StringFromCharCode(c1) };
+  };
   let out = "";
   let segStart = 0;
   let i = 0;
@@ -1930,37 +1969,56 @@ function stripCssComments(cssText: string): string {
       }
       continue;
     }
-    // Preserve unquoted `url(...)` tokens so `url(/*)` cannot open a comment.
-    if (
-      (ch === 0x75 || ch === 0x55) &&
-      i + 3 < len &&
-      ((_ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number) | 0x20) === 0x72 &&
-      ((_ReflectApply(_StringCharCodeAt, cssText, [i + 2]) as number) | 0x20) === 0x6c &&
-      (_ReflectApply(_StringCharCodeAt, cssText, [i + 3]) as number) === 0x28
-    ) {
-      let j = i + 4;
-      while (j < len) {
-        const ws = _ReflectApply(_StringCharCodeAt, cssText, [j]) as number;
-        if (ws === 0x20 || ws === 0x09 || ws === 0x0a || ws === 0x0c || ws === 0x0d) j++;
-        else break;
-      }
-      if (j < len) {
-        const nextCh = _ReflectApply(_StringCharCodeAt, cssText, [j]) as number;
-        if (nextCh !== 0x22 && nextCh !== 0x27) {
-          while (j < len) {
-            const uc = _ReflectApply(_StringCharCodeAt, cssText, [j]) as number;
-            if (uc === 0x5c) {
-              j += 2;
-              continue;
-            }
-            j++;
-            if (uc === 0x29) break;
-          }
-          i = j;
-          continue;
+    // Preserve unquoted `url(...)` tokens (including CSS-escaped forms like `\75 rl(/*)`)
+    // per CSS Syntax Level 3 §4.3.4/§4.3.6 so `/*` inside `<url-token>` cannot open a comment.
+    if (isIdentChar(ch) || ch === 0x5c) {
+      let ident = "";
+      let p = i;
+      while (p < len) {
+        const ic = _ReflectApply(_StringCharCodeAt, cssText, [p]) as number;
+        if (isIdentChar(ic)) {
+          if (ident.length < 4) ident += _StringFromCharCode(ic);
+          p++;
+        } else if (ic === 0x5c) {
+          const esc = readCssEscape(p);
+          if (esc.next === p + 1 && esc.ch === "\\") break;
+          if (ident.length < 4) ident += esc.ch;
+          p = esc.next;
+        } else {
+          break;
         }
       }
-      i = j;
+      if (p === i) {
+        i++;
+        continue;
+      }
+      if (
+        p < len &&
+        (_ReflectApply(_StringCharCodeAt, cssText, [p]) as number) === 0x28 &&
+        (_ReflectApply(_StringToLowerCase, ident, []) as string) === "url"
+      ) {
+        let j = p + 1;
+        while (j < len && isCssWs(_ReflectApply(_StringCharCodeAt, cssText, [j]) as number)) j++;
+        if (j < len) {
+          const nextCh = _ReflectApply(_StringCharCodeAt, cssText, [j]) as number;
+          if (nextCh !== 0x22 && nextCh !== 0x27) {
+            while (j < len) {
+              const uc = _ReflectApply(_StringCharCodeAt, cssText, [j]) as number;
+              if (uc === 0x5c) {
+                j += 2;
+                continue;
+              }
+              j++;
+              if (uc === 0x29) break;
+            }
+            i = j;
+            continue;
+          }
+        }
+        i = p + 1;
+        continue;
+      }
+      i = p;
       continue;
     }
     if (ch === 0x2f && i + 1 < len && (_ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number) === 0x2a) {
@@ -2102,6 +2160,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         : MAX_IMAGE_INSPECT_TIMEOUT_MS;
   const graphicsBudget = createByteBudget({ maxBytes: opts.maxLiveGraphicsBytes ?? MAX_LIVE_GRAPHICS_BYTES });
   const webglBudget = createByteBudget({ maxBytes: opts.maxLiveWebglBytes ?? MAX_LIVE_WEBGL_BYTES });
+  const isWebIdlObject = (value: unknown): value is object =>
+    value !== null && (typeof value === "object" || typeof value === "function");
 
   const capDim = (v: unknown, fallback: number): number => {
     const n = typeof v === "number" && _isFinite(v) ? v : fallback;
@@ -2349,7 +2409,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     ? _ObjectGetOwnPropertyDescriptor(NativeImageData.prototype, "pixelFormat")?.get
     : undefined;
   const sanitizeImageDataSettings = (raw: unknown): { settings: unknown; bpp: number } => {
-    if (raw == null || typeof raw !== "object") return { settings: raw, bpp: 4 };
+    if (!isWebIdlObject(raw)) return { settings: raw, bpp: 4 };
     const rec = raw as Record<string, unknown>;
     const clean = _ObjectCreate(null) as Record<string, unknown>;
     let bpp = 4;
@@ -3058,7 +3118,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   const origCreateImageBitmap = typeof createImageBitmap === "function" ? createImageBitmap : undefined;
   if (origCreateImageBitmap) {
     const sanitizeBitmapOptions = (rawOpts: unknown, srcDims: [number, number] | null): ImageBitmapOptions | undefined => {
-      if (rawOpts == null || typeof rawOpts !== "object") return rawOpts as undefined;
+      if (!isWebIdlObject(rawOpts)) return rawOpts as undefined;
       const optsObj = rawOpts as Record<string, unknown>;
       const clean = _ObjectCreate(null) as Record<string, unknown>;
       if (optsObj.imageOrientation !== undefined) clean.imageOrientation = optsObj.imageOrientation;
@@ -3180,7 +3240,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     // Snapshot raw ImageBitmapOptions properties synchronously in WebIDL order so user getters
     // cannot mutate or observe re-evaluation after awaiting Blob.prototype.arrayBuffer().
     const snapshotRawBitmapOptions = (rawOpts: unknown): unknown => {
-      if (rawOpts == null || typeof rawOpts !== "object") return rawOpts;
+      if (!isWebIdlObject(rawOpts)) return rawOpts;
       const optsObj = rawOpts as Record<string, unknown>;
       const snap = _ObjectCreate(null) as Record<string, unknown>;
       if (optsObj.imageOrientation !== undefined) snap.imageOrientation = _String(optsObj.imageOrientation);
@@ -4173,7 +4233,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     if (rawParts === undefined) {
       return { cleanParts: [], verdict: "safe" };
     }
-    if (!rawParts || typeof rawParts !== "object") {
+    if (!isWebIdlObject(rawParts)) {
       return { cleanParts: null, verdict: "unverified" };
     }
     const cleanParts: BlobPart[] = [];
@@ -4333,7 +4393,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
   if (_Blob) {
     const sanitizeBlobBag = (raw: unknown): { bag: BlobPropertyBag | undefined; mime: string } => {
-      if (raw == null || typeof raw !== "object") return { bag: raw as BlobPropertyBag | undefined, mime: "" };
+      if (!isWebIdlObject(raw)) return { bag: raw as BlobPropertyBag | undefined, mime: "" };
       const rec = raw as Record<string, unknown>;
       const clean = _ObjectCreate(null) as Record<string, unknown>;
       let mime = "";
@@ -4432,7 +4492,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const fileName = _String(argArray[1]);
         let bag: FilePropertyBag | undefined;
         let mime = "";
-        if (argArray.length >= 3 && argArray[2] != null && typeof argArray[2] === "object") {
+        if (argArray.length >= 3 && isWebIdlObject(argArray[2])) {
           const rec = argArray[2] as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
           if (rec.type !== undefined) {
@@ -5880,7 +5940,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           enumerable: attrsDesc.enumerable ?? true,
           get(this: Element) {
             const map = _ReflectApply(origAttrsGet, this, []) as NamedNodeMap;
-            if (map && typeof map === "object" && isNativeCanvas(this)) {
+            if (map && typeof map === "object") {
               _ReflectApply(_WeakMapSet, namedNodeMapOwner, [map, this]);
             }
             return map;
@@ -5890,19 +5950,23 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       const origNamedItem = _ObjectGetOwnPropertyDescriptor(NamedNodeMap.prototype, "item")?.value as
         | ((index: number) => Attr | null)
         | undefined;
-      const resolveNamedMapCanvas = (map: NamedNodeMap): object | undefined => {
+      const resolveNamedMapOwner = (map: NamedNodeMap): object | undefined => {
         const tracked = _ReflectApply(_WeakMapGet, namedNodeMapOwner, [map]) as object | undefined;
         if (tracked) return tracked;
         if (typeof origNamedItem === "function") {
           try {
             const first = _ReflectApply(origNamedItem, map, [0]);
             const meta = readNativeAttrMeta(first);
-            if (meta && isNativeCanvas(meta.owner)) return meta.owner as object;
+            if (meta?.owner && typeof meta.owner === "object") return meta.owner as object;
           } catch {
             /* ignore */
           }
         }
         return undefined;
+      };
+      const resolveNamedMapCanvas = (map: NamedNodeMap): object | undefined => {
+        const owner = resolveNamedMapOwner(map);
+        return owner && isNativeCanvas(owner) ? owner : undefined;
       };
       for (const method of ["setNamedItem", "setNamedItemNS"] as const) {
         const desc = _ObjectGetOwnPropertyDescriptor(NamedNodeMap.prototype, method);
@@ -5913,8 +5977,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             writable: false,
             enumerable: true,
             value(this: NamedNodeMap, attr: Attr) {
-              validateAttrNodeValue(attr);
-              const canvasOwner = resolveNamedMapCanvas(this);
+              const owner = resolveNamedMapOwner(this);
+              validateAttrNodeValue(attr, owner);
+              const canvasOwner = owner && isNativeCanvas(owner) ? owner : undefined;
               const update = clampAttrIfCanvasDim(attr, canvasOwner);
               try {
                 const res = _ReflectApply(orig, this, [attr]);
@@ -6169,7 +6234,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         writable: false,
         enumerable: rpDesc.enumerable ?? true,
         value(this: unknown, def: unknown) {
-          if (def == null || typeof def !== "object") {
+          if (!isWebIdlObject(def)) {
             return _ReflectApply(origRegisterProperty, this, [def]);
           }
           const rec = def as Record<string, unknown>;
@@ -6216,7 +6281,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return items;
   };
   const sanitizeAnimationKeyframes = (raw: unknown, label: string): unknown => {
-    if (raw == null || typeof raw !== "object") return raw;
+    if (!isWebIdlObject(raw)) return raw;
     const sanitizeVal = (key: string, val: unknown): unknown => {
       if (key === "offset") return val == null ? null : _Number(val);
       if (val === undefined || val === null) return val;
@@ -6225,7 +6290,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       return s;
     };
     const sanitizeFrameObj = (frame: unknown): unknown => {
-      if (frame == null || typeof frame !== "object") return frame;
+      if (!isWebIdlObject(frame)) return frame;
       const rec = frame as Record<string, unknown>;
       const clean = _ObjectCreate(null) as Record<string, unknown>;
       const keys = _ObjectKeys(rec);
@@ -6259,7 +6324,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
       const v = rec[k];
-      if (v != null && typeof v === "object") {
+      if (isWebIdlObject(v)) {
         const vIter = (v as Record<PropertyKey, unknown>)[_SymbolIterator];
         if (typeof vIter === "function") {
           const arr: unknown[] = [];

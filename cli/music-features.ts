@@ -98,6 +98,8 @@ function monoDown(channels: Float32Array[], sampleRate: number, opts: { start?: 
     }
     return { x, sr: sampleRate / factor };
   }
+  // Downmix each chunk to mono once before convolving so high-channel-count audio stays
+  // O(frames * channels + n * taps) instead of O(n * taps * channels).
   const taps = 8 * factor * 2 + 1;
   const half = (taps - 1) / 2;
   const cutoff = 0.45 / factor; // cycles per input sample, just under the new Nyquist
@@ -111,11 +113,32 @@ function monoDown(channels: Float32Array[], sampleRate: number, opts: { start?: 
     sum += h[k];
   }
   for (let k = 0; k < taps; k++) h[k] /= sum;
-  for (let i = 0; i < n; i++) {
-    const centre = start + i * factor;
-    let acc = 0;
-    for (let k = 0; k < taps; k++) acc += h[k] * mono(centre + k - half);
-    x[i] = acc;
+  const numCh = channels.length;
+  const invCh = 1 / numCh;
+  const chunkOut = 4096;
+  const chunkBufLen = chunkOut * factor + taps;
+  const monoChunk = new Float32Array(chunkBufLen);
+  for (let outStart = 0; outStart < n; outStart += chunkOut) {
+    const outEnd = Math.min(n, outStart + chunkOut);
+    const inBase = start + outStart * factor - half;
+    const inSpan = (outEnd - 1 - outStart) * factor + taps;
+    monoChunk.fill(0, 0, inSpan);
+    const validLo = Math.max(0, -inBase);
+    const validHi = Math.min(inSpan, total - inBase);
+    for (let ch = 0; ch < numCh; ch++) {
+      const c = channels[ch];
+      const hi = Math.min(validHi, c.length - inBase);
+      for (let idx = validLo; idx < hi; idx++) monoChunk[idx] += c[inBase + idx];
+    }
+    if (numCh > 1) {
+      for (let idx = validLo; idx < validHi; idx++) monoChunk[idx] *= invCh;
+    }
+    for (let i = outStart; i < outEnd; i++) {
+      const off = (i - outStart) * factor;
+      let acc = 0;
+      for (let k = 0; k < taps; k++) acc += h[k] * monoChunk[off + k];
+      x[i] = acc;
+    }
   }
   return { x, sr: sampleRate / factor };
 }

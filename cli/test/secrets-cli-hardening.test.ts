@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { redactSecrets } from "../../shared/redact.ts";
 import { decodeAudioFile } from "../analyze.ts";
 import { bridgeCall, bridgeGenerate, bridgeState, bridgeStatus, bridgeTools, readDiscovery } from "../bridge-client.ts";
-import { chat, dropCachedEndpointKey, redact, resolveRouterCredential, saveMemory, searchTaste, withEndpointCacheLock } from "../ditto.ts";
+import { chat, dropCachedEndpointKey, redact, redactSnippet, resolveRouterCredential, saveMemory, searchTaste, withEndpointCacheLock } from "../ditto.ts";
 import { sanitizedChildEnv } from "../env.ts";
 import { encodeClip, listen } from "../listen.ts";
 import { stemPaths } from "../mixcheck.ts";
@@ -911,5 +911,134 @@ test("sanitizedChildEnv strips dynamic linker, Node TLS/loader, shell hook, and 
     "KUBECONFIG",
   ]) {
     assert.equal(k in clean, false, `sanitizedChildEnv must strip ${k}`);
+  }
+});
+
+test("bridgeStatus omits Authorization on /health and bridge-client bypasses HTTP_PROXY under NODE_USE_ENV_PROXY=1", async () => {
+  const secretToken = ["bridge", "secret", "token", "9876543210abcdef"].join("_");
+  let healthAuthHeader: string | undefined;
+  let toolsAuthHeader: string | undefined;
+  let proxyHits = 0;
+
+  const bridgeSrv = createServer((req, res) => {
+    if (req.url === "/health") {
+      healthAuthHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, pid: process.pid, version: "0.3.4" }));
+      return;
+    }
+    if (req.url === "/tools") {
+      toolsAuthHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify([{ name: "ping", description: "ok" }]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const proxyTrap = createServer((_req, res) => {
+    proxyHits++;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end("{}");
+  });
+
+  const tmpDir = mkdtempSync(join(tmpdir(), "omnisynth-bridge-proxy-"));
+  const discoveryFile = join(tmpDir, "bridge.json");
+  const savedEnv = { ...process.env };
+  try {
+    await new Promise<void>((r) => bridgeSrv.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => proxyTrap.listen(0, "127.0.0.1", r));
+    const bridgePort = (bridgeSrv.address() as { port: number }).port;
+    const proxyPort = (proxyTrap.address() as { port: number }).port;
+    writeFileSync(
+      discoveryFile,
+      JSON.stringify({ port: bridgePort, token: secretToken, pid: process.pid, version: "0.3.4" }),
+      { mode: 0o600 },
+    );
+
+    process.env.OMNISYNTH_QA_USER_DATA_DIR = tmpDir;
+    process.env.NODE_USE_ENV_PROXY = "1";
+    process.env.HTTP_PROXY = `http://127.0.0.1:${proxyPort}`;
+    process.env.http_proxy = `http://127.0.0.1:${proxyPort}`;
+    delete process.env.NO_PROXY;
+    delete process.env.no_proxy;
+
+    const status = await bridgeStatus();
+    assert.equal(status.running, true);
+    assert.equal(healthAuthHeader, undefined, "/health must not receive Authorization bearer token");
+
+    const tools = await bridgeTools();
+    assert.equal(tools.length, 1);
+    assert.equal(toolsAuthHeader, `Bearer ${secretToken}`);
+    assert.equal(proxyHits, 0, "local bridge requests must never route through HTTP_PROXY");
+  } finally {
+    await new Promise<void>((r) => bridgeSrv.close(() => r()));
+    await new Promise<void>((r) => proxyTrap.close(() => r()));
+    rmSync(tmpDir, { recursive: true, force: true });
+    for (const k of ["OMNISYNTH_QA_USER_DATA_DIR", "NODE_USE_ENV_PROXY", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"]) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});
+
+test("redactSnippet and heyditto error paths redact credentials straddling truncation boundaries", async () => {
+  const fakeKey = ["AIza", "SyBoundaryLeakTest", "1234567890abcdef"].join("");
+  const body = `${"x".repeat(485)}${fakeKey} rejected`;
+  const snippet = redactSnippet(body, 500, fakeKey);
+  assert.equal(snippet.includes(fakeKey.slice(0, 12)), false, "redactSnippet must not leak truncated key prefix");
+  assert.ok(snippet.includes("[redacted]"));
+
+  // Verify Ditto Router chat() error redacts key straddling 500-char cutoff.
+  const fakeRouterKey = ["dk", "live", "BoundaryTestKey9876543210"].join("_");
+  const srv = createServer((_req, res) => {
+    res.writeHead(400, { "Content-Type": "text/plain" });
+    res.end(`${"z".repeat(490)}${fakeRouterKey} invalid`);
+  });
+  try {
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const port = (srv.address() as { port: number }).port;
+    await assert.rejects(
+      chat({ baseUrl: `http://127.0.0.1:${port}`, apiKey: fakeRouterKey, source: "test" }, { model: "test", messages: [] }),
+      (err: Error) => {
+        assert.equal(err.message.includes(fakeRouterKey.slice(0, 10)), false, "chat() HTTP error must not leak truncated key prefix");
+        assert.ok(err.message.includes("[redacted]"));
+        return true;
+      },
+    );
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+
+  // Verify heyditto search/save redact DITTO_API_KEY even when straddling the 300-char cutoff.
+  const tmpDir = mkdtempSync(join(tmpdir(), "omnisynth-heyditto-redact-"));
+  const fakeBin = join(tmpDir, "fake-heyditto.mjs");
+  const fakeAcctKey = ["custom", "acct", "secret", "9988776655443322"].join("_");
+  writeFileSync(
+    fakeBin,
+    `#!/usr/bin/env node\nprocess.stderr.write("e".repeat(290) + process.env.DITTO_API_KEY + " boom\\n");\nprocess.exit(1);\n`,
+    { mode: 0o755 },
+  );
+  const savedBin = process.env.HEYDITTO_BIN;
+  const savedAcct = process.env.DITTO_API_KEY;
+  try {
+    process.env.HEYDITTO_BIN = fakeBin;
+    process.env.DITTO_API_KEY = fakeAcctKey;
+    await assert.rejects(searchTaste(["ambient"]), (err: Error) => {
+      assert.equal(err.message.includes(fakeAcctKey.slice(0, 10)), false, "searchTaste must redact truncated DITTO_API_KEY");
+      assert.ok(err.message.includes("[redacted]"));
+      return true;
+    });
+    await assert.rejects(saveMemory("test"), (err: Error) => {
+      assert.equal(err.message.includes(fakeAcctKey.slice(0, 10)), false, "saveMemory must redact truncated DITTO_API_KEY");
+      assert.ok(err.message.includes("[redacted]"));
+      return true;
+    });
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+    if (savedBin === undefined) delete process.env.HEYDITTO_BIN;
+    else process.env.HEYDITTO_BIN = savedBin;
+    if (savedAcct === undefined) delete process.env.DITTO_API_KEY;
+    else process.env.DITTO_API_KEY = savedAcct;
   }
 });

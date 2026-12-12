@@ -2,7 +2,7 @@ import * as Tone from "tone";
 import { DRUM_INSTRUMENTS, INSTRUMENT_PRESETS, MEMBRANE_INSTRUMENTS, MONO_TYPES, type EffectConfig, type Patch, type SynthType } from "./presets";
 import { MAX_EXPANDED_STEPS, STEPS_PER_BAR, expandToBars, isValidMeter, meterOrThrow, parseSteps, stepFires, stepsPerBar, type Pattern, type Step, type Subdivision } from "./patterns";
 import { ModMatrix, type Automation, type Modulation, type ParamHandle } from "./modulation";
-import { applyOp, constrain, parseRules, type EvolveContext, type EvolveRule } from "./evolution";
+import { MAX_EVOLUTION_STEP_BUDGET, applyOp, constrain, parseRules, type EvolveContext, type EvolveRule, type EvolutionStepBudget } from "./evolution";
 
 /**
  * The OmniSynth audio engine: Tone.js transport, tracks (step-sequenced
@@ -1584,6 +1584,11 @@ export class AudioEngine {
     if (updates.pattern?.notes !== undefined && (!Array.isArray(updates.pattern.notes) || updates.pattern.notes.length > MAX_EXPANDED_STEPS)) {
       throw new Error(`track "${id}": pattern exceeds maximum length of ${MAX_EXPANDED_STEPS} steps`);
     }
+    const currentSection = updates.notes ? this.getCurrentSection() : null;
+    if (updates.notes && currentSection) {
+      const prevLen = currentSection.trackPatterns[id]?.length ?? 0;
+      this.assertSectionStepBudget(this.currentSectionSteps() - prevLen + updates.notes.length);
+    }
     const safeVolume = updates.volume !== undefined ? clampFinite(updates.volume, track.config.volume, -60, 6) : track.config.volume;
     const safePan = updates.pan !== undefined ? clampFinite(updates.pan, track.config.pan ?? 0, -1, 1) : track.config.pan;
     const config: TrackConfig = {
@@ -1602,9 +1607,13 @@ export class AudioEngine {
       this.rebuildTrack(config);
       const rebuilt = this.tracks.get(id)!;
       if (updates.notes) {
-        rebuilt.seed = updates.notes.map((s) => ({ ...s }));
         const section = this.getCurrentSection();
-        if (section) section.trackPatterns[id] = updates.notes;
+        if (section) {
+          const prevLen = section.trackPatterns[id]?.length ?? 0;
+          this.assertSectionStepBudget(this.currentSectionSteps() - prevLen + updates.notes.length);
+          section.trackPatterns[id] = updates.notes;
+        }
+        rebuilt.seed = updates.notes.map((s) => ({ ...s }));
       }
       // addTrack starts from the base pattern; restore the playing section's pattern.
       this.applySectionPatterns();
@@ -1889,14 +1898,17 @@ export class AudioEngine {
   }
 
   /** Run one rule's ops on a track right now; returns the resulting steps. */
-  applyRule(trackId: string, rule: EvolveRule): Step[] {
+  applyRule(trackId: string, rule: EvolveRule, stepBudget?: EvolutionStepBudget): Step[] {
     const t = this.tracks.get(trackId);
     if (!t) throw new Error(`no track "${trackId}"`);
+    const budget: EvolutionStepBudget = stepBudget ?? { remaining: MAX_EVOLUTION_STEP_BUDGET };
     const ctx = this.evolveContext(t);
     let steps = t.current.notes.map((s) => ({ ...s }));
     const applied: string[] = [];
     for (const op of rule.ops) {
+      if (budget.remaining <= 0) break;
       if (op.type === "param_walk") {
+        budget.remaining = Math.max(0, budget.remaining - 1);
         const h = this.resolveParam(op.path);
         if (h) {
           const step = op.step ?? (h.max - h.min) * 0.05;
@@ -1908,19 +1920,43 @@ export class AudioEngine {
         }
         continue;
       }
-      steps = applyOp(steps, op, ctx);
-      applied.push(op.type);
+      const beforeRemaining = budget.remaining;
+      steps = applyOp(steps, op, ctx, budget);
+      if (budget.remaining !== beforeRemaining) applied.push(op.type);
     }
     steps = constrain(steps, rule, ctx);
+    const section = this.getCurrentSection();
+    if (section) {
+      const prevLen = section.trackPatterns[trackId]?.length ?? 0;
+      this.assertSectionStepBudget(this.currentSectionSteps() - prevLen + steps.length);
+      section.trackPatterns[trackId] = steps;
+    }
     t.current = { ...t.current, notes: steps };
     t.config.pattern = { ...t.config.pattern, notes: steps };
-    const section = this.getCurrentSection();
-    if (section) section.trackPatterns[trackId] = steps;
-    rule.fired = (rule.fired ?? 0) + 1;
-    const ev: EvolveEvent = { trackId, ruleId: rule.id, ops: applied, bar: this.totalBars };
-    for (const l of this.evolveListeners) l(ev);
+    if (applied.length > 0) {
+      rule.fired = (rule.fired ?? 0) + 1;
+      const ev: EvolveEvent = { trackId, ruleId: rule.id, ops: applied, bar: this.totalBars };
+      for (const l of this.evolveListeners) l(ev);
+    }
     this.emitChange();
     return steps;
+  }
+
+  /** Apply all attached evolution rules on a track under shared op and step-work budgets. */
+  applyAllRules(trackId: string): Step[] {
+    const t = this.tracks.get(trackId);
+    if (!t) throw new Error(`no track "${trackId}"`);
+    let opsRun = 0;
+    const stepBudget: EvolutionStepBudget = { remaining: MAX_EVOLUTION_STEP_BUDGET };
+    let last = t.current.notes;
+    for (const rule of t.rules) {
+      if (opsRun >= MAX_EVOLUTION_OPS_PER_BAR || stepBudget.remaining <= 0) break;
+      const ruleOps = Math.max(1, rule.ops.length);
+      if (opsRun + ruleOps > MAX_EVOLUTION_OPS_PER_BAR) break;
+      opsRun += ruleOps;
+      last = this.applyRule(trackId, rule, stepBudget);
+    }
+    return last;
   }
 
   /**
@@ -1943,9 +1979,10 @@ export class AudioEngine {
   /** Called on every bar boundary. */
   private runEvolution(): void {
     let opsRun = 0;
+    const stepBudget: EvolutionStepBudget = { remaining: MAX_EVOLUTION_STEP_BUDGET };
     for (const [id, t] of this.tracks) {
       for (const rule of t.rules) {
-        if (opsRun >= MAX_EVOLUTION_OPS_PER_BAR) return;
+        if (opsRun >= MAX_EVOLUTION_OPS_PER_BAR || stepBudget.remaining <= 0) return;
         if (rule.max_generations !== undefined && (rule.fired ?? 0) >= rule.max_generations) continue;
         // `every` counts section-local bars (currentBar restarts with each section).
         if (this.currentBar % rule.every !== 0) continue;
@@ -1954,7 +1991,7 @@ export class AudioEngine {
         if (opsRun + ruleOps > MAX_EVOLUTION_OPS_PER_BAR) return;
         opsRun += ruleOps;
         try {
-          this.applyRule(id, rule);
+          this.applyRule(id, rule, stepBudget);
         } catch (err) {
           console.warn(`evolution ${id}/${rule.id}:`, (err as Error).message);
         }

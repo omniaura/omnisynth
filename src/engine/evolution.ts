@@ -5,7 +5,12 @@ const MAX_OPS_PER_RULE = 32;
 const MAX_GENETIC_POPULATION = 64;
 const MAX_GENETIC_GENERATIONS = 50;
 const MAX_GENETIC_STEP_BUDGET = 262_144;
+export const MAX_EVOLUTION_STEP_BUDGET = 262_144;
 const MAX_LSYSTEM_RULES = 64;
+
+export interface EvolutionStepBudget {
+  remaining: number;
+}
 
 export const VALID_EVOLVE_OP_TYPES: ReadonlySet<string> = new Set([
   "markov",
@@ -201,7 +206,15 @@ export interface GeneticTargets {
 }
 
 /** Hill-climb a population of mutated variants toward the fitness targets. */
-export function genetic(steps: Step[], ctx: EvolveContext, targets: GeneticTargets, generations = 6, population = 12, mutation = 0.15): Step[] {
+export function genetic(
+  steps: Step[],
+  ctx: EvolveContext,
+  targets: GeneticTargets,
+  generations = 6,
+  population = 12,
+  mutation = 0.15,
+  budget?: EvolutionStepBudget,
+): Step[] {
   const mut = Number.isFinite(mutation) ? Math.max(0, Math.min(1, mutation)) : 0.15;
   const fill: Step = ctx.isDrum ? { hit: true, duration: "16n" } : { note: `${tonic(ctx.key)}3`, duration: "8n" };
   const fitness = (p: Step[]) => {
@@ -222,15 +235,20 @@ export function genetic(steps: Step[], ctx: EvolveContext, targets: GeneticTarge
     return q;
   };
   // Bound population, generations, and aggregate step work (including similarity() against ctx.seed)
-  // so large expanded patterns or seeds cannot stall or OOM the renderer.
+  // so large expanded patterns, seeds, or stacked rules cannot stall or OOM the renderer.
   const seedLen = targets.similarity !== undefined ? ctx.seed.length : 0;
   const stepLen = Math.max(1, steps.length, seedLen);
+  const effectiveBudget = budget ? Math.min(MAX_GENETIC_STEP_BUDGET, Math.max(0, budget.remaining)) : MAX_GENETIC_STEP_BUDGET;
+  if (budget && effectiveBudget < stepLen * 2) return steps;
   let size = Number.isFinite(population) ? Math.max(3, Math.min(MAX_GENETIC_POPULATION, Math.floor(population))) : 12;
   let gens = Number.isFinite(generations) ? Math.max(1, Math.min(MAX_GENETIC_GENERATIONS, Math.floor(generations))) : 6;
-  const maxIndividuals = Math.max(2, Math.floor(MAX_GENETIC_STEP_BUDGET / stepLen));
+  const maxIndividuals = Math.max(2, Math.floor(effectiveBudget / stepLen));
   size = Math.min(size, Math.max(1, Math.floor(maxIndividuals / 2)));
   const maxGens = Math.max(1, Math.floor(maxIndividuals / size) - 1);
   if (gens > maxGens) gens = maxGens;
+  if (budget) {
+    budget.remaining = Math.max(0, budget.remaining - (gens + 1) * size * stepLen);
+  }
   const scorePop = (list: Step[][]) => list.map((item) => ({ item, score: fitness(item) })).sort((a, b) => b.score - a.score);
   let pop = [steps, ...Array.from({ length: size - 1 }, () => mutate(steps))];
   for (let g = 0; g < gens; g++) {
@@ -244,7 +262,21 @@ export function genetic(steps: Step[], ctx: EvolveContext, targets: GeneticTarge
 }
 
 /** Applies one op to a pattern; param_walk/reset are handled by the engine. */
-export function applyOp(steps: Step[], op: EvolveOp, ctx: EvolveContext): Step[] {
+export function applyOp(steps: Step[], op: EvolveOp, ctx: EvolveContext, budget?: EvolutionStepBudget): Step[] {
+  if (budget) {
+    if (budget.remaining <= 0) return steps;
+    if (op.type !== "genetic") {
+      const targetLen =
+        op.type === "markov" && Number.isFinite(op.length)
+          ? Math.max(1, Math.min(MAX_STEPS, Math.floor(op.length!)))
+          : op.type === "reset"
+            ? ctx.seed.length
+            : steps.length;
+      const work = Math.max(1, steps.length, targetLen);
+      if (budget.remaining < work) return steps;
+      budget.remaining -= work;
+    }
+  }
   const fill: Step = ctx.isDrum ? { hit: true, duration: "16n" } : { note: `${tonic(ctx.key)}3`, duration: "8n" };
   const hits = steps.filter((s) => !s.rest).length;
   switch (op.type) {
@@ -265,7 +297,7 @@ export function applyOp(steps: Step[], op: EvolveOp, ctx: EvolveContext): Step[]
       return Array.from({ length: Math.max(steps.length, generated.length) }, (_, i) => (steps[i]?.lock ? steps[i] : (generated[i] ?? { rest: true })));
     }
     case "genetic":
-      return genetic(steps, ctx, { density: op.density, syncopation: op.syncopation, similarity: op.similarity }, op.generations, op.population, op.mutation);
+      return genetic(steps, ctx, { density: op.density, syncopation: op.syncopation, similarity: op.similarity }, op.generations, op.population, op.mutation, budget);
     case "euclid_morph": {
       const delta = typeof op.delta === "number" && Number.isFinite(op.delta) ? Math.trunc(op.delta) : Math.random() < 0.5 ? -1 : 1;
       const maxHits = Math.max(1, steps.length - 1);

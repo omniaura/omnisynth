@@ -69,6 +69,7 @@ export type WorkletModuleAnalyzer = (source: string) => WorkletModuleAnalysis;
  */
 export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
   const _Error = Error;
+  const _String = String;
   const _ObjectCreate = Object.create;
   const _ReflectApply = Reflect.apply;
   const _parseInt = Number.parseInt;
@@ -219,6 +220,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     forceRegexOffsets: Record<number, true> | null,
     recordAmbiguous: number[] | null,
     phaseOut: { phase: "lex" | "walk" },
+    importExportStartsOut?: Record<number, true>,
   ): WorkletModuleAnalysis => {
     phaseOut.phase = "lex";
     const len = source.length;
@@ -299,6 +301,9 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let varDeclState = 0;
     let varDeclDepth = 0;
     let varDeclCanEnd = false;
+    const varDeclStateStack: Record<number, number> = _ObjectCreate(null);
+    const varDeclDepthStack: Record<number, number> = _ObjectCreate(null);
+    const varDeclCanEndStack: Record<number, boolean> = _ObjectCreate(null);
     // Exact top-level `import` / `export ... from` module-specifier state machine (`curDepth === 0`):
     // 0  = idle
     // 1  = saw `import` (next: string spec | `*` | `{` | `defer` | `source` | default ident)
@@ -377,6 +382,9 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       t.start = start;
       t.end = end;
       tokens[tokCount++] = t;
+      if (importExportStartsOut && kind === "ident" && (value === "import" || value === "export")) {
+        importExportStartsOut[start] = true;
+      }
     };
 
     const readString = (quote: number): string => {
@@ -786,14 +794,17 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             varDeclCanEnd = false;
           }
         }
+        const inStatementBlock =
+          braceLen === 0
+            ? parenLen === 0 && bracketDepth === 0
+            : (braceStack[braceLen - 1] === "block" || braceStack[braceLen - 1] === "expr-block") &&
+              braceContainerDepth[braceLen - 1] === parenLen + bracketDepth;
         if (
           varDeclState === 0 &&
           !prevWasMember &&
           (word === "var" || word === "let") &&
           (exprAllowed || prevWasExport || sawLineTerm) &&
-          parenLen === 0 &&
-          bracketDepth === 0 &&
-          (braceLen === 0 || braceStack[braceLen - 1] !== "expr") &&
+          inStatementBlock &&
           moduleDeclState !== 11
         ) {
           varDeclState = 1;
@@ -860,6 +871,14 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             varDeclCanEnd = false;
           }
         }
+        varDeclStateStack[braceLen] = varDeclState;
+        varDeclDepthStack[braceLen] = varDeclDepth;
+        varDeclCanEndStack[braceLen] = varDeclCanEnd;
+        if (braceKind === "block" || braceKind === "expr-block") {
+          varDeclState = 0;
+          varDeclDepth = curDepth + 1;
+          varDeclCanEnd = false;
+        }
         braceContainerDepth[braceLen] = parenLen + bracketDepth;
         braceStack[braceLen++] = braceKind;
         ternaryStack[braceLen + parenLen + bracketDepth] = 0;
@@ -873,12 +892,18 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (c === 125) {
         const start = i;
         i++;
-        const closedKind = braceLen > 0 ? braceStack[--braceLen] : "block";
+        const hadBrace = braceLen > 0;
+        const closedKind = hadBrace ? braceStack[--braceLen] : "block";
         const nextDepth = braceLen + parenLen + bracketDepth;
         pruneClassExprDepth(nextDepth);
         if (closedKind === "template") {
           scanTemplateSegment();
           continue;
+        }
+        if (hadBrace && (closedKind === "block" || closedKind === "expr-block")) {
+          varDeclState = varDeclStateStack[braceLen] ?? 0;
+          varDeclDepth = varDeclDepthStack[braceLen] ?? 0;
+          varDeclCanEnd = varDeclCanEndStack[braceLen] ?? false;
         }
         if (nextDepth === 0) {
           moduleDeclState = moduleDeclState === 11 ? 20 : 0;
@@ -1356,33 +1381,95 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
   return function analyzeWorkletModule(source: string): WorkletModuleAnalysis {
     const ambiguous: number[] = [];
     const primaryPhase: { phase: "lex" | "walk" } = { phase: "lex" };
-    const primary = runPass(source, null, ambiguous, primaryPhase);
+    const primaryImportExport: Record<number, true> = _ObjectCreate(null);
+    const primary = runPass(source, null, ambiguous, primaryPhase, primaryImportExport);
     if (ambiguous.length === 0) return primary;
     if (ambiguous.length > 16) {
       throw new _Error("Too many ambiguous newline division/RegExp tokens in worklet module.");
     }
-    const verifyForced = (offsets: Record<number, true>) => {
+    const MAX_VERIFY_PASSES = 32;
+    const seenOffsetKeys: Record<string, true> = _ObjectCreate(null);
+    const queue: number[][] = [];
+    let qHead = 0;
+    const enqueue = (list: number[]) => {
+      // Insertion-sort small offset list (<= 16 entries) without relying on Array.prototype.sort.
+      const sorted: number[] = [];
+      for (let k = 0; k < list.length; k++) {
+        const val = list[k];
+        let dup = false;
+        let pos = sorted.length;
+        for (let m = 0; m < sorted.length; m++) {
+          if (sorted[m] === val) {
+            dup = true;
+            break;
+          }
+          if (sorted[m] > val) {
+            pos = m;
+            break;
+          }
+        }
+        if (dup) continue;
+        for (let m = sorted.length; m > pos; m--) sorted[m] = sorted[m - 1];
+        sorted[pos] = val;
+      }
+      if (sorted.length === 0) return;
+      if (sorted.length > 16) {
+        throw new _Error("Too many ambiguous newline division/RegExp tokens in worklet module.");
+      }
+      let key = "";
+      for (let k = 0; k < sorted.length; k++) {
+        key += (k > 0 ? "," : "") + _String(sorted[k]);
+      }
+      if (seenOffsetKeys[key]) return;
+      seenOffsetKeys[key] = true;
+      queue[queue.length] = sorted;
+    };
+
+    if (ambiguous.length > 1) enqueue(ambiguous);
+    for (let k = 0; k < ambiguous.length; k++) enqueue([ambiguous[k]]);
+
+    let passes = 0;
+    while (qHead < queue.length) {
+      if (++passes > MAX_VERIFY_PASSES) {
+        throw new _Error("Too many ambiguous newline division/RegExp verification passes in worklet module.");
+      }
+      const list = queue[qHead++];
+      const offsets: Record<number, true> = _ObjectCreate(null);
+      for (let k = 0; k < list.length; k++) offsets[list[k]] = true;
       const altPhase: { phase: "lex" | "walk" } = { phase: "lex" };
+      const discovered: number[] = [];
+      const altImportExport: Record<number, true> = _ObjectCreate(null);
       let alt: WorkletModuleAnalysis;
       try {
-        alt = runPass(source, offsets, null, altPhase);
+        alt = runPass(source, offsets, discovered, altPhase, altImportExport);
       } catch (err) {
         if (altPhase.phase === "walk") throw err;
-        return;
+        // Fail closed if forcing a RegExp revealed any `import`/`export` token absent from the
+        // primary token stream, even when a subsequent token triggers a lex error.
+        for (const posKey in altImportExport) {
+          if (!primaryImportExport[posKey as unknown as number]) {
+            throw new _Error("Ambiguous newline division/RegExp literal in worklet module.");
+          }
+        }
+        // If forcing this offset uncovered additional ambiguous `/` tokens previously hidden inside
+        // a fake comment/string/regex, iteratively verify with those offsets forced as well.
+        if (discovered.length > 0) {
+          const combined: number[] = [];
+          for (let k = 0; k < list.length; k++) combined[combined.length] = list[k];
+          let added = false;
+          for (let k = 0; k < discovered.length; k++) {
+            if (!offsets[discovered[k]]) {
+              combined[combined.length] = discovered[k];
+              added = true;
+            }
+          }
+          if (added) enqueue(combined);
+        }
+        continue;
       }
       if (!analysesEqual(primary, alt)) {
         throw new _Error("Ambiguous newline division/RegExp literal in worklet module.");
       }
-    };
-    if (ambiguous.length > 1) {
-      const allOffsets: Record<number, true> = _ObjectCreate(null);
-      for (let k = 0; k < ambiguous.length; k++) allOffsets[ambiguous[k]] = true;
-      verifyForced(allOffsets);
-    }
-    for (let k = 0; k < ambiguous.length; k++) {
-      const single: Record<number, true> = _ObjectCreate(null);
-      single[ambiguous[k]] = true;
-      verifyForced(single);
     }
     return primary;
   };

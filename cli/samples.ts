@@ -152,7 +152,8 @@ function readRegularNoFollow(file: string, maxBytes: number): Buffer | null {
   }
 }
 
-export function readCache(url: string, budget?: AssetFetchBudget): CacheEntry | null {
+export function readCache(url: string, budget?: AssetFetchBudget, maxBytes = MAX_ASSET_BYTES): CacheEntry | null {
+  const limit = Math.min(MAX_ASSET_BYTES, Math.max(0, Math.floor(maxBytes)));
   const { dir, file, meta } = keyFor(url);
   if (!isSafeCacheDir(dir)) return null;
   try {
@@ -162,22 +163,28 @@ export function readCache(url: string, budget?: AssetFetchBudget): CacheEntry | 
     if (!m || typeof m !== "object" || typeof m.status !== "number" || !Number.isInteger(m.status) || m.status < 100 || m.status > 599 || typeof m.contentType !== "string") {
       return null;
     }
-    if (budget) {
-      let fileSize = 0;
-      try {
-        const st = lstatSync(file);
-        if (st.isSymbolicLink() || !st.isFile()) return null;
-        fileSize = st.size;
-      } catch {
-        return null;
-      }
-      if (fileSize > MAX_ASSET_BYTES) return null;
-      if (fileSize > 0 && budget.inFlightBytes() + fileSize > budget.maxInFlightBytes) {
-        throw new PolicyError(`aggregate asset memory budget exceeded (${budget.maxInFlightBytes} bytes): ${url}`);
-      }
+    let fileSize = 0;
+    try {
+      const st = lstatSync(file);
+      if (st.isSymbolicLink() || !st.isFile()) return null;
+      fileSize = st.size;
+    } catch {
+      return null;
     }
-    const body = readRegularNoFollow(file, MAX_ASSET_BYTES);
+    if (fileSize > limit) {
+      if (limit < MAX_ASSET_BYTES) {
+        throw new PolicyError(`cached asset exceeds maximum size (${limit} bytes): ${url}`);
+      }
+      return null;
+    }
+    if (budget && fileSize > 0 && budget.inFlightBytes() + fileSize > budget.maxInFlightBytes) {
+      throw new PolicyError(`aggregate asset memory budget exceeded (${budget.maxInFlightBytes} bytes): ${url}`);
+    }
+    const body = readRegularNoFollow(file, limit);
     if (!body) return null;
+    if (body.byteLength > limit) {
+      throw new PolicyError(`cached asset exceeds maximum size (${limit} bytes): ${url}`);
+    }
     return { status: m.status, contentType: m.contentType, body };
   } catch (err) {
     if (err instanceof PolicyError) throw err;
@@ -502,7 +509,7 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
   try {
     let cached: CacheEntry | null = null;
     try {
-      cached = readCache(url, budget);
+      cached = readCache(url, budget, opts.maxBytes ?? MAX_ASSET_BYTES);
     } catch (err) {
       if (err instanceof PolicyError) {
         recordStat(stats.failures, `${url} (${err.message})`);

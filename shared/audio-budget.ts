@@ -1495,8 +1495,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         return null;
       }
       if (chunkBytes > 0) {
-        ranges[ranges.length] = [cStart, cEnd];
         mappedBytes += chunkBytes;
+        if (mappedBytes > b.length) return null;
+        ranges[ranges.length] = [cStart, cEnd];
       }
     }
     if (sampleIdx !== curTrack.stszEntryCount || mappedBytes !== curTrack.stszBytes) return null;
@@ -1965,6 +1966,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
   let flacMetaTotal = 0;
   let hasFlacTrack = false;
   let minFlacSr = 0;
+  let totalStreamScannedBytes = 0;
   for (let i = 0; i < tracks.length; i++) {
     const curTrack = tracks[i];
     if (curTrack.stsdOverflow) {
@@ -2029,10 +2031,13 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         fromStreamBytes = worstFast;
       } else {
         const trackRanges =
-          curTrack.isStreamParsedAc3 && curTrack.isStreamParsedMp3 ? null : resolveTrackChunkRanges(curTrack);
+          (curTrack.isStreamParsedAc3 && curTrack.isStreamParsedMp3) || totalStreamScannedBytes + curTrack.stszBytes > b.length
+            ? null
+            : resolveTrackChunkRanges(curTrack);
         if (!trackRanges) {
           fromStreamBytes = worstFast;
         } else {
+          totalStreamScannedBytes += curTrack.stszBytes;
           const scanned = curTrack.isStreamParsedAc3
             ? scanAc3FramesInRanges(b, trackRanges, remainingBudget, targetSampleRate)
             : scanMp3FramesInRanges(b, trackRanges, remainingBudget, targetSampleRate);

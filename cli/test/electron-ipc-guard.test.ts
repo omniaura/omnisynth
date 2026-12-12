@@ -6138,6 +6138,32 @@ test("estimateEncodedAudioSamples bounds stream-parsed MP4 audio (MP3/ESDS 0x69/
     "aliased stco chunks pointing to the same high-expansion frames must be counted per chunk and rejected",
   );
 
+  // Security regression: 10,000 aliased stco chunks pointing to the same 16 KiB zero-filled mdat
+  // (160 MiB virtual stream bytes in a ~56 KiB MP4) must fail closed in O(1)/O(chunks) without
+  // scanning > file.length bytes (preventing synchronous CPU DoS).
+  const zeroChunk = new Uint8Array(16_384);
+  const zeroChunkCount = 10_000;
+  const zeroStts = box("stts", cat(u32(0), u32(1), u32(zeroChunkCount), u32(1152)));
+  const zeroStsz = box("stsz", cat(u32(0), u32(zeroChunk.length), u32(zeroChunkCount)));
+  const zeroStsc = box("stsc", cat(u32(0), u32(1), u32(1), u32(1), u32(1)));
+  const buildZeroAliasMoov = (chunkOffset: number) => {
+    const offs = new Uint8Array(8 + zeroChunkCount * 4);
+    const dv = new DataView(offs.buffer);
+    dv.setUint32(4, zeroChunkCount, false);
+    for (let i = 0; i < zeroChunkCount; i++) dv.setUint32(8 + i * 4, chunkOffset, false);
+    const stco = box("stco", offs);
+    const mdhd = box("mdhd", cat(u32(0), u32(0), u32(0), u32(48000), u32(zeroChunkCount * 1152), u32(0)));
+    const hdlr = box("hdlr", cat(u32(0), u32(0), enc("soun"), new Uint8Array(12)));
+    return box("moov", box("trak", box("mdia", cat(mdhd, hdlr, box("minf", box("stbl", cat(aliasStsd, zeroStts, zeroStsc, zeroStsz, stco)))))));
+  };
+  const zeroDummyMoov = buildZeroAliasMoov(0);
+  const zeroAliasMp4 = cat(aliasFtyp, buildZeroAliasMoov(aliasFtyp.length + zeroDummyMoov.length + 8), box("mdat", zeroChunk));
+  const t0Alias = performance.now();
+  const zeroAliasEst = estimateEncodedAudioSamples(zeroAliasMp4, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  const aliasElapsedMs = performance.now() - t0Alias;
+  assert.equal(zeroAliasEst.ok, false, "aliased zero-filled stco chunks exceeding file size must be rejected");
+  assert.ok(aliasElapsedMs < 500, `aliased zero-filled MP4 scan must stay fast (< 500ms), took ${aliasElapsedMs.toFixed(1)}ms`);
+
   // Legitimate 1-minute 384 kbps 5.1 48 kHz AC-3-in-MP4 (1,875 x 1,536B frames = 17,280,000 samples) must PASS.
   const ac3Frame1536 = new Uint8Array(1536);
   ac3Frame1536[0] = 0x0b;
@@ -6324,6 +6350,11 @@ test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloni
           if (v instanceof FakeImageData) return new FakeImageData(v.width, v.height);
           if (Array.isArray(v)) return v.map((x) => cloneRec(x));
           if (v && typeof v === "object") {
+            if (v instanceof Error) {
+              const e = new Error(v.message);
+              if ("cause" in v) Object.defineProperty(e, "cause", { value: cloneRec(v.cause), writable: true, configurable: true, enumerable: false });
+              return e;
+            }
             if (v instanceof ArrayBuffer) return v.slice(0);
             if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
             const out = {};
@@ -6370,6 +6401,48 @@ test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloni
       const keepPort = new MessagePort("keep");
       mustThrow(() => port.postMessage({ bm, p: keepPort }, [keepPort]), "MessagePort.postMessage(bm + transfer port)");
       if (keepPort.transferred) throw new Error("rejected MessagePort.postMessage detached caller MessagePort");
+      // Getter returning blocked graphics surface with [port, buf] transfer must reject BEFORE detaching either.
+      const keepGetterPort = new MessagePort("keepGetter");
+      const keepGetterBuf = new ArrayBuffer(16);
+      mustThrow(
+        () => port.postMessage({ p: keepGetterPort, buf: keepGetterBuf, get x() { return id; } }, [keepGetterPort, keepGetterBuf]),
+        "MessagePort.postMessage(getter id + transfer port/buf)",
+      );
+      if (keepGetterPort.transferred || keepGetterBuf.byteLength !== 16) {
+        throw new Error("rejected getter payload detached caller MessagePort or ArrayBuffer");
+      }
+      // Getter TOCTOU with non-ArrayBuffer transfer: getter switching from benign (1) on call 1 to ImageData on call 2
+      // must be evaluated ONLY ONCE during snapshot materialization so ImageData can never sneak into the clone.
+      let toctouTransferCalls = 0;
+      const toctouPort = new MessagePort("toctou");
+      const toctouRes = structuredClone(
+        { p: toctouPort, get x() { return ++toctouTransferCalls > 1 ? id : 1; } },
+        { transfer: [toctouPort] },
+      );
+      if (toctouTransferCalls !== 1 || toctouRes.x !== 1 || !toctouPort.transferred) {
+        throw new Error("getter TOCTOU with non-ArrayBuffer transfer evaluated getter more than once: calls=" + toctouTransferCalls);
+      }
+      // Error.cause (non-enumerable) carrying a graphics surface must be caught and closed.
+      mustThrow(() => structuredClone(new Error("boom", { cause: bm })), "structuredClone(Error.cause bm)");
+      mustThrow(() => structuredClone(new Error("boom", { cause: id })), "structuredClone(Error.cause id)");
+      const keepErrPort = new MessagePort("keepErr");
+      mustThrow(
+        () => structuredClone({ p: keepErrPort, err: new Error("boom", { cause: bm }) }, { transfer: [keepErrPort] }),
+        "structuredClone(Error.cause bm + transfer port)",
+      );
+      if (keepErrPort.transferred) throw new Error("rejected Error.cause payload detached caller MessagePort");
+      // Un-transferred MessagePort alongside a transferred MessagePort must still fail with DataCloneError without detaching.
+      const keepGoodPort = new MessagePort("good");
+      const untransferredPort = new MessagePort("missing");
+      let sawDataClone = false;
+      try {
+        structuredClone({ a: keepGoodPort, b: untransferredPort }, { transfer: [keepGoodPort] });
+      } catch (e) {
+        sawDataClone = Boolean(e && e.name === "DataCloneError");
+      }
+      if (!sawDataClone || keepGoodPort.transferred) {
+        throw new Error("un-transferred MessagePort did not fail cleanly before detaching keepGoodPort");
+      }
       mustThrow(() => globalThis.postMessage({ bm }, "*"), "window.postMessage(bm)");
       mustThrow(() => globalThis.postMessage({ ok: 1 }, { targetOrigin: "*", transfer: [oc] }), "window.postMessage(opts transfer oc)");
       // Valid MessagePort transfers must succeed across structuredClone, MessagePort.postMessage, and window.postMessage.

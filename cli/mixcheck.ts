@@ -348,8 +348,7 @@ export function lowHitPitches(x: Float32Array, sampleRate: number): Array<{ t: n
 function classify(name: string, channels: Float32Array[], sampleRate: number, spec: SpectralFrames): StemRole {
   const m = mono(channels);
   const shares = bandShares(spec);
-  const cols = spectralFrames([m], sampleRate, { columns: true });
-  const flat = flatness(cols);
+  const flat = spec.flatness ?? flatness(spectralFrames([m], sampleRate, { columns: true }));
   const c = centroid(spec);
   const lufs = loudnessStats(channels, sampleRate).integratedLufs;
   const low = shares.sub + shares.low;
@@ -554,45 +553,70 @@ function maskingRuns(stems: StemSpec[], grid: WindowGrid): MaskingRun[] {
     const w = Math.floor((center - grid.offset) / grid.seconds);
     if (center >= grid.offset && w < grid.windows.length) win[f] = w;
   }
-  // Per window × third octave: total stems power (for audibility).
-  const total = grid.windows.map(() => new Float64Array(nT));
-  for (const s of stems) for (let f = 0; f < frames; f++) if (win[f] >= 0) for (let k = 0; k < nT; k++) total[win[f]][k] += s.spec.third[f][k];
+  const nW = grid.windows.length;
+  // Per window × third octave: total stems power (for audibility), plus per-window audibility floor.
+  const total = new Float64Array(nW * nT);
+  for (const s of stems) {
+    for (let f = 0; f < frames; f++) {
+      const w = win[f];
+      if (w < 0) continue;
+      const base = w * nT;
+      const row = s.spec.third[f];
+      for (let k = 0; k < nT; k++) total[base + k] += row[k];
+    }
+  }
+  const winFloorDb = new Float64Array(nW);
+  for (let w = 0; w < nW; w++) {
+    const base = w * nT;
+    let maxTot = 0;
+    for (let k = 0; k < nT; k++) if (total[base + k] > maxTot) maxTot = total[base + k];
+    winFloorDb[w] = powDb(maxTot) - 30;
+  }
+  // Reuse flat per-pair scratch buffers so O(stems^2) pairs stay O(windows × 29) in memory.
+  const num = new Float64Array(nW * nT);
+  const den = new Float64Array(nW * nT);
+  const pa = new Float64Array(nW * nT);
+  const pb = new Float64Array(nW * nT);
   const out: MaskingRun[] = [];
   const bandOfThird = THIRD_OCTAVES.map((c) => BANDS.findIndex((b) => c >= b.lo && c < b.hi));
   for (let i = 0; i < stems.length; i++) {
     for (let j = i + 1; j < stems.length; j++) {
       const A = stems[i].spec.third;
       const B = stems[j].spec.third;
-      const num = grid.windows.map(() => new Float64Array(nT));
-      const den = grid.windows.map(() => new Float64Array(nT));
-      const pa = grid.windows.map(() => new Float64Array(nT));
-      const pb = grid.windows.map(() => new Float64Array(nT));
+      num.fill(0);
+      den.fill(0);
+      pa.fill(0);
+      pb.fill(0);
       for (let f = 0; f < frames; f++) {
         const w = win[f];
         if (w < 0) continue;
+        const base = w * nT;
+        const aRow = A[f];
+        const bRow = B[f];
         for (let k = 0; k < nT; k++) {
-          const a = Math.sqrt(A[f][k]);
-          const b = Math.sqrt(B[f][k]);
-          num[w][k] += Math.min(a, b);
-          den[w][k] += (a + b) / 2;
-          pa[w][k] += A[f][k];
-          pb[w][k] += B[f][k];
+          const idx = base + k;
+          const a = Math.sqrt(aRow[k]);
+          const b = Math.sqrt(bRow[k]);
+          num[idx] += Math.min(a, b);
+          den[idx] += (a + b) / 2;
+          pa[idx] += aRow[k];
+          pb[idx] += bRow[k];
         }
       }
       // A cell counts when both stems are a real part of the sound there.
       const cell = (w: number, k: number) => {
-        const tot = total[w][k];
-        if (tot <= 0 || den[w][k] <= 0) return 0;
-        const maxTot = Math.max(...total[w]);
-        if (powDb(tot) < powDb(maxTot) - 30) return 0;
+        const idx = w * nT + k;
+        const tot = total[idx];
+        if (tot <= 0 || den[idx] <= 0) return 0;
+        if (powDb(tot) < winFloorDb[w]) return 0;
         // The pair must be an audible part of that band (Dice already scores their level match).
-        if (powDb(pa[w][k] + pb[w][k]) < powDb(tot) - 20) return 0;
-        return num[w][k] / den[w][k];
+        if (powDb(pa[idx] + pb[idx]) < powDb(tot) - 20) return 0;
+        return num[idx] / den[idx];
       };
       // Flag windows where any of the mix bands 60 Hz–5 kHz has ≥ 50% overlap over its cells.
       const flagged: boolean[] = [];
       const bandsHit: string[][] = [];
-      for (let w = 0; w < grid.windows.length; w++) {
+      for (let w = 0; w < nW; w++) {
         const hit: string[] = [];
         for (let bi = 1; bi <= 4; bi++) {
           let n = 0;
@@ -600,8 +624,9 @@ function maskingRuns(stems: StemSpec[], grid: WindowGrid): MaskingRun[] {
           for (let k = 0; k < nT; k++) {
             if (bandOfThird[k] !== bi) continue;
             const c = cell(w, k);
-            n += c * den[w][k];
-            d += den[w][k];
+            const dv = den[w * nT + k];
+            n += c * dv;
+            d += dv;
           }
           if (d > 0 && n / d >= OVERLAP_FLAG) hit.push(BANDS[bi].id);
         }
@@ -616,8 +641,9 @@ function maskingRuns(stems: StemSpec[], grid: WindowGrid): MaskingRun[] {
         let eb = 0;
         for (let w = from; w <= to; w++) {
           for (let k = 0; k < nT; k++) {
-            per[k] += cell(w, k) * den[w][k];
-            dsum[k] += den[w][k];
+            const dv = den[w * nT + k];
+            per[k] += cell(w, k) * dv;
+            dsum[k] += dv;
           }
         }
         const strong = THIRD_OCTAVES.map((_, k) => dsum[k] > 0 && per[k] / dsum[k] >= OVERLAP_FLAG - 0.05 && bandOfThird[k] >= 1 && bandOfThird[k] <= 4);
@@ -637,8 +663,9 @@ function maskingRuns(stems: StemSpec[], grid: WindowGrid): MaskingRun[] {
           n += per[k];
           d += dsum[k];
           for (let w = from; w <= to; w++) {
-            ea += pa[w][k];
-            eb += pb[w][k];
+            const idx = w * nT + k;
+            ea += pa[idx];
+            eb += pb[idx];
           }
         }
         const loHz = thirdOctaveEdges(THIRD_OCTAVES[best[0]])[0];
@@ -825,7 +852,7 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
   if (stems.length) {
     roles = [];
     for (const s of stems) {
-      const sp = spectralFrames([mono(s.channels)], sr);
+      const sp = spectralFrames([mono(s.channels)], sr, { flatness: true });
       stemSpecs.push({ name: s.name, spec: sp });
       const given = opts.roles && Object.hasOwn(opts.roles, s.name) ? opts.roles[s.name] : undefined;
       const r = classify(s.name, s.channels, sr, sp);

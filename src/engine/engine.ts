@@ -47,6 +47,8 @@ interface Track {
   synth: SynthNode;
   /** Patch effects followed by track effects. */
   effects: Tone.ToneAudioNode[];
+  /** Aggregate effect/reverb resource usage for this track (patch + track FX). */
+  fxBudget: FxResourceUsage;
   /** Runtime node per entry of the addressable chain (<track>.fx.<i>); null where an unknown effect was skipped. */
   fxSlots: (Tone.ToneAudioNode | null)[];
   patchFxCount: number;
@@ -213,9 +215,72 @@ const MAX_SECTIONS = 128;
 const MAX_ARRANGEMENT = 512;
 const MAX_CUSTOM_PATCHES = 128;
 const MAX_FX_PER_CHAIN = 32;
+/** Engine-wide cap on live Tone effect nodes across all tracks and master bus. */
+export const MAX_TOTAL_EFFECTS = 192;
+/** Engine-wide cap on live Tone.Reverb nodes (each spawns an OfflineAudioContext IR render). */
+export const MAX_TOTAL_REVERBS = 16;
+/** Engine-wide cap on cumulative Tone.Reverb (decay + preDelay) IR seconds across all live reverbs. */
+export const MAX_TOTAL_REVERB_SECONDS = 96;
+/** Engine-wide cap on total expanded section-pattern steps across all sections and tracks. */
+export const MAX_TOTAL_SECTION_STEPS = 524_288;
+/** Maximum evolution operations executed across all tracks on a single bar boundary. */
+export const MAX_EVOLUTION_OPS_PER_BAR = 256;
 const MAX_MODULATIONS = 128;
 const MAX_AUTOMATIONS = 128;
 const MAX_MACROS = 128;
+
+export interface FxResourceUsage {
+  effects: number;
+  reverbs: number;
+  reverbSeconds: number;
+}
+
+const SUPPORTED_EFFECT_TYPES = new Set([
+  "reverb",
+  "delay",
+  "feedbackdelay",
+  "pingpong",
+  "chorus",
+  "distortion",
+  "chebyshev",
+  "saturation",
+  "phaser",
+  "tremolo",
+  "vibrato",
+  "bitcrusher",
+  "autofilter",
+  "autopanner",
+  "autowah",
+  "freeverb",
+  "stereowidener",
+  "pitchshift",
+  "eq",
+  "eq3",
+  "compressor",
+  "limiter",
+  "gate",
+  "filter",
+  "gain",
+]);
+
+/** Compute live Tone effect node and Reverb IR duration budget consumed by an effect chain. */
+export function fxResourceUsage(chain: readonly EffectConfig[] | undefined): FxResourceUsage {
+  let effects = 0;
+  let reverbs = 0;
+  let reverbSeconds = 0;
+  if (!Array.isArray(chain)) return { effects, reverbs, reverbSeconds };
+  for (const fx of chain) {
+    if (!fx || typeof fx !== "object" || typeof fx.type !== "string") continue;
+    const type = fx.type.trim().toLowerCase();
+    if (!SUPPORTED_EFFECT_TYPES.has(type)) continue;
+    effects++;
+    if (type === "reverb") {
+      reverbs++;
+      reverbSeconds += clampFinite(fx.decay, 2.5, 0.01, 30) + clampFinite(fx.preDelay, 0.01, 0, 2);
+    }
+  }
+  return { effects, reverbs, reverbSeconds };
+}
 
 const UNSAFE_KEYS = new Set([
   "__proto__",
@@ -454,10 +519,36 @@ function sanitizePlainValue(value: unknown, depth: number, synthType?: SynthType
         if (typeof clean === "number" || typeof clean === "string") out[k] = clampOptionTimeSeconds(clean, 0.3, 0.001, 12);
       } else if (k === "fadeIn" || k === "fadeOut") {
         if (typeof clean === "number" || typeof clean === "string") out[k] = clampOptionTimeSeconds(clean, 0, 0, 10);
+      } else if (k === "playbackRate") {
+        if (typeof clean === "number") out[k] = Math.max(0.01, Math.min(16, clean));
+      } else if (k === "Q") {
+        if (typeof clean === "number") out[k] = Math.max(0.1, Math.min(24, clean));
       } else {
         out[k] = clean;
       }
       count++;
+    }
+    // Tone.Oscillator constructs `this._type = this.baseType + options.partialCount` using
+    // `this._type.replace(this.partialCount.toString(), "")`, and `set baseType(v)` computes
+    // `v + this.partialCount`. Prevent digit concatenation (e.g. "sine64" + 63 -> "sine6463"
+    // or `type: "sine64", baseType: "square64"` -> "square6464").
+    const typePartialMatch = typeof out.type === "string" ? OSCILLATOR_PARTIAL_TYPE_RE.exec(out.type.trim()) : null;
+    const hasActivePartialCount =
+      (typeof out.partialCount === "number" && out.partialCount > 0) ||
+      (typePartialMatch !== null && Number(typePartialMatch[2]) > 0);
+    if (typeof out.partialCount === "number" && out.partialCount > 0) {
+      for (const typeKey of ["type", "modulationType", "carrierType"] as const) {
+        if (typeof out[typeKey] === "string") {
+          const m = OSCILLATOR_PARTIAL_TYPE_RE.exec((out[typeKey] as string).trim());
+          if (m && Number(m[2]) !== out.partialCount) {
+            out[typeKey] = `${m[1].toLowerCase()}${out.partialCount}`;
+          }
+        }
+      }
+    }
+    if (hasActivePartialCount && typeof out.baseType === "string") {
+      const m = OSCILLATOR_PARTIAL_TYPE_RE.exec(out.baseType.trim());
+      if (m) out.baseType = m[1].toLowerCase();
     }
     return out;
   }
@@ -507,6 +598,7 @@ export class AudioEngine {
   private started = false;
   private master!: Tone.Gain;
   private masterFx: Tone.ToneAudioNode[] = [];
+  private masterFxBudget: FxResourceUsage = { effects: 0, reverbs: 0, reverbSeconds: 0 };
   /** Runtime node per configured master effect (master.fx.<i>); null where an unknown effect was skipped. */
   private masterFxSlots: (Tone.ToneAudioNode | null)[] = [];
   private masterFxConfig: EffectConfig[] = [];
@@ -839,6 +931,61 @@ export class AudioEngine {
     "gain",
   ];
 
+  /** Compute aggregate live effect/reverb usage across tracks and master, optionally excluding one track or master. */
+  private currentEffectUsage(opts: { excludeTrackId?: string; excludeMaster?: boolean; excludeTrackIds?: Set<string> } = {}): FxResourceUsage {
+    let effects = opts.excludeMaster ? 0 : this.masterFxBudget.effects;
+    let reverbs = opts.excludeMaster ? 0 : this.masterFxBudget.reverbs;
+    let reverbSeconds = opts.excludeMaster ? 0 : this.masterFxBudget.reverbSeconds;
+    for (const [id, track] of this.tracks) {
+      if (id === opts.excludeTrackId || opts.excludeTrackIds?.has(id)) continue;
+      const b = track.fxBudget;
+      if (!b) continue;
+      effects += b.effects;
+      reverbs += b.reverbs;
+      reverbSeconds += b.reverbSeconds;
+    }
+    return { effects, reverbs, reverbSeconds };
+  }
+
+  private assertEffectBudget(incoming: FxResourceUsage, opts: { excludeTrackId?: string; excludeMaster?: boolean; excludeTrackIds?: Set<string> } = {}): void {
+    const base = this.currentEffectUsage(opts);
+    const totalEffects = base.effects + incoming.effects;
+    const totalReverbs = base.reverbs + incoming.reverbs;
+    const totalReverbSeconds = base.reverbSeconds + incoming.reverbSeconds;
+    if (totalEffects > MAX_TOTAL_EFFECTS) {
+      throw new Error(`effect limit reached (${totalEffects} > maximum ${MAX_TOTAL_EFFECTS} live effects across song)`);
+    }
+    if (totalReverbs > MAX_TOTAL_REVERBS) {
+      throw new Error(`reverb limit reached (${totalReverbs} > maximum ${MAX_TOTAL_REVERBS} live reverbs across song)`);
+    }
+    if (totalReverbSeconds > MAX_TOTAL_REVERB_SECONDS) {
+      throw new Error(`reverb IR budget exceeded (${Math.round(totalReverbSeconds * 10) / 10}s > maximum ${MAX_TOTAL_REVERB_SECONDS}s across song)`);
+    }
+  }
+
+  private currentSectionSteps(excludeSectionId?: string): number {
+    let total = 0;
+    for (const [id, sec] of this.sections) {
+      if (id === excludeSectionId) continue;
+      for (const steps of Object.values(sec.trackPatterns)) {
+        if (Array.isArray(steps)) total += steps.length;
+      }
+    }
+    return total;
+  }
+
+  private currentSectionSourceSteps(): number {
+    let total = 0;
+    for (const steps of this.sectionSources.values()) total += steps.length;
+    return total;
+  }
+
+  private assertSectionStepBudget(projectedTotal: number): void {
+    if (projectedTotal > MAX_TOTAL_SECTION_STEPS) {
+      throw new Error(`section pattern budget exceeded (${projectedTotal} > maximum ${MAX_TOTAL_SECTION_STEPS} total steps across all sections)`);
+    }
+  }
+
   /** Registers a runtime patch so it can be used as an instrument. */
   createPatch(id: string, patch: Patch): Patch {
     if (!isSafeEngineKey(id)) throw new Error(`invalid patch id "${String(id)}"`);
@@ -858,15 +1005,34 @@ export class AudioEngine {
         throw new Error(`custom patch limit reached (maximum ${MAX_CUSTOM_PATCHES})`);
       }
     }
+    const safeEffects = sanitizeFxList(patch.effects);
+    const affectedTracks = [...this.tracks.values()].filter((track) => track.config.instrument === id);
+    if (affectedTracks.length > 0) {
+      const patchUsage = fxResourceUsage(safeEffects);
+      const excludeTrackIds = new Set(affectedTracks.map((t) => t.config.id));
+      let incomingEffects = 0;
+      let incomingReverbs = 0;
+      let incomingReverbSeconds = 0;
+      for (const track of affectedTracks) {
+        const trackUsage = fxResourceUsage(track.config.fx);
+        incomingEffects += patchUsage.effects + trackUsage.effects;
+        incomingReverbs += patchUsage.reverbs + trackUsage.reverbs;
+        incomingReverbSeconds += patchUsage.reverbSeconds + trackUsage.reverbSeconds;
+      }
+      this.assertEffectBudget(
+        { effects: incomingEffects, reverbs: incomingReverbs, reverbSeconds: incomingReverbSeconds },
+        { excludeTrackIds },
+      );
+    }
     INSTRUMENT_PRESETS[id] = {
       type: patch.type,
       options: sanitizePlainOptions(patch.options, patch.type),
-      effects: sanitizeFxList(patch.effects),
+      effects: safeEffects,
       custom: true,
       name: typeof patch.name === "string" && patch.name.trim() ? patch.name.trim().slice(0, 128) : id,
     };
-    for (const track of [...this.tracks.values()]) {
-      if (track.config.instrument === id) this.rebuildTrack(track.config);
+    for (const track of affectedTracks) {
+      this.rebuildTrack(track.config);
     }
     this.emitChange();
     return INSTRUMENT_PRESETS[id];
@@ -883,6 +1049,8 @@ export class AudioEngine {
   setMasterFx(chain: EffectConfig[]): void {
     if (!this.started) throw new Error("engine not started");
     const safeChain = sanitizeFxList(chain);
+    const incomingBudget = fxResourceUsage(safeChain);
+    this.assertEffectBudget(incomingBudget, { excludeMaster: true });
     const nodes: Tone.ToneAudioNode[] = [];
     const slots: (Tone.ToneAudioNode | null)[] = [];
     try {
@@ -902,6 +1070,7 @@ export class AudioEngine {
     this.master.connect(this.analyser!);
     if (this.analyserNode) Tone.connect(this.master, this.analyserNode);
     this.masterFx = nodes;
+    this.masterFxBudget = incomingBudget;
     this.masterFxSlots = slots;
     this.masterFxConfig = safeChain;
     this.mods.invalidate();
@@ -1152,8 +1321,22 @@ export class AudioEngine {
     const seed = existing?.seed ?? config.pattern.notes.map((s) => ({ ...s }));
     const rules = existing?.rules ?? [];
     const existingIndex = existing ? [...this.tracks.keys()].indexOf(config.id) : -1;
-    const synth = this.createSynth(config.instrument);
     const preset = Object.hasOwn(INSTRUMENT_PRESETS, config.instrument) ? INSTRUMENT_PRESETS[config.instrument] : undefined;
+    const incomingFxBudget = fxResourceUsage([...(preset?.effects ?? []), ...safeFx]);
+    this.assertEffectBudget(incomingFxBudget, { excludeTrackId: existing ? config.id : undefined });
+    const subdivision = config.pattern.subdivision ?? "16n";
+    // Preflight section-pattern expansion budget before creating audio nodes or mutating state.
+    if (config.pattern.notes.length > 0 && this.sections.size > 0) {
+      let addedSectionSteps = 0;
+      this.sections.forEach((section) => {
+        if (!section.trackPatterns[config.id]) {
+          const [b, u] = section.timeSignature ?? this.timeSignature;
+          addedSectionSteps += Math.min(MAX_EXPANDED_STEPS, stepsPerBar(subdivision, b, u) * Math.max(1, Math.min(MAX_SECTION_BARS, Math.floor(section.bars))));
+        }
+      });
+      this.assertSectionStepBudget(this.currentSectionSteps() + addedSectionSteps);
+    }
+    const synth = this.createSynth(config.instrument);
     const effects: Tone.ToneAudioNode[] = [];
     const fxSlots: (Tone.ToneAudioNode | null)[] = [];
     let patchFxCount = 0;
@@ -1183,7 +1366,6 @@ export class AudioEngine {
     for (let i = 0; i < chain.length - 1; i++) chain[i].connect(chain[i + 1]);
     channel.connect(this.master);
 
-    const subdivision = config.pattern.subdivision ?? "16n";
     const isMembrane = MEMBRANE_INSTRUMENTS.has(config.instrument) || preset?.type === "MembraneSynth";
     const isMetal = preset?.type === "MetalSynth";
     const isNoise = preset?.type === "NoiseSynth";
@@ -1194,6 +1376,7 @@ export class AudioEngine {
       config: normalizedConfig,
       synth,
       effects,
+      fxBudget: incomingFxBudget,
       fxSlots,
       patchFxCount,
       panner,
@@ -1465,6 +1648,13 @@ export class AudioEngine {
     bars = Math.floor(bars);
     const section: Section = { id, name, bars, timeSignature: opts.timeSignature === undefined ? undefined : meterOrThrow(opts.timeSignature), bpm: opts.bpm, trackPatterns: {} };
     const [b, u] = section.timeSignature ?? this.timeSignature;
+    let projectedNewSteps = 0;
+    this.tracks.forEach((t) => {
+      if (t.config.pattern.notes.length > 0) {
+        projectedNewSteps += Math.min(MAX_EXPANDED_STEPS, stepsPerBar(t.config.pattern.subdivision, b, u) * bars);
+      }
+    });
+    this.assertSectionStepBudget(this.currentSectionSteps(id) + projectedNewSteps);
     this.tracks.forEach((t, trackId) => {
       section.trackPatterns[trackId] = expandToBars(t.config.pattern.notes, t.config.pattern.subdivision, bars, b, u);
     });
@@ -1480,13 +1670,28 @@ export class AudioEngine {
     if (updates.bpm !== undefined && updates.bpm !== null && (!Number.isFinite(updates.bpm) || updates.bpm < 40 || updates.bpm > 300)) {
       throw new Error("section bpm must be between 40 and 300");
     }
-    if (updates.name !== undefined) s.name = updates.name;
-    if (updates.bars !== undefined) {
-      if (!Number.isFinite(updates.bars) || updates.bars < 1 || updates.bars > MAX_SECTION_BARS) throw new Error(`section bars must be 1..${MAX_SECTION_BARS}`);
-      s.bars = Math.floor(updates.bars);
-    }
-    if (updates.timeSignature !== undefined) s.timeSignature = updates.timeSignature === null ? undefined : meterOrThrow(updates.timeSignature);
+    const nextBars = updates.bars !== undefined
+      ? (() => {
+          if (!Number.isFinite(updates.bars) || updates.bars < 1 || updates.bars > MAX_SECTION_BARS) throw new Error(`section bars must be 1..${MAX_SECTION_BARS}`);
+          return Math.floor(updates.bars);
+        })()
+      : s.bars;
+    const nextTs = updates.timeSignature !== undefined ? (updates.timeSignature === null ? undefined : meterOrThrow(updates.timeSignature)) : s.timeSignature;
     const resized = updates.bars !== undefined || updates.timeSignature !== undefined;
+    if (resized) {
+      const [b, u] = nextTs ?? this.timeSignature;
+      let projectedSectionSteps = 0;
+      this.tracks.forEach((t, trackId) => {
+        const notes = s.trackPatterns[trackId] ?? t.config.pattern.notes;
+        if (notes.length > 0) {
+          projectedSectionSteps += Math.min(MAX_EXPANDED_STEPS, stepsPerBar(t.config.pattern.subdivision, b, u) * nextBars);
+        }
+      });
+      this.assertSectionStepBudget(this.currentSectionSteps(id) + projectedSectionSteps);
+    }
+    if (updates.name !== undefined) s.name = updates.name;
+    s.bars = nextBars;
+    s.timeSignature = nextTs;
     if (resized) {
       const [b, u] = s.timeSignature ?? this.timeSignature;
       this.tracks.forEach((t, trackId) => {
@@ -1497,8 +1702,14 @@ export class AudioEngine {
         const kept = this.sectionSources.get(key);
         const source = kept && kept.length > notes.length && notes.every((step, i) => JSON.stringify(step) === JSON.stringify(kept[i])) ? kept : notes;
         const next = expandToBars(source, t.config.pattern.subdivision, s.bars, b, u);
-        if (next.length < source.length) this.sectionSources.set(key, source);
-        else this.sectionSources.delete(key);
+        if (next.length < source.length) {
+          const prevKeptLen = kept?.length ?? 0;
+          if (this.currentSectionSourceSteps() - prevKeptLen + source.length <= MAX_TOTAL_SECTION_STEPS) {
+            this.sectionSources.set(key, source);
+          }
+        } else {
+          this.sectionSources.delete(key);
+        }
         s.trackPatterns[trackId] = next;
       });
     }
@@ -1540,6 +1751,8 @@ export class AudioEngine {
     if (!Array.isArray(notes) || notes.length > MAX_EXPANDED_STEPS) {
       throw new Error(`section pattern exceeds maximum length of ${MAX_EXPANDED_STEPS} steps`);
     }
+    const prevLen = section.trackPatterns[trackId]?.length ?? 0;
+    this.assertSectionStepBudget(this.currentSectionSteps() - prevLen + notes.length);
     section.trackPatterns[trackId] = notes;
     if (this.getCurrentSection()?.id === sectionId) this.applySectionPatterns();
     this.emitChange();
@@ -1694,12 +1907,15 @@ export class AudioEngine {
 
   /** Called on every bar boundary. */
   private runEvolution(): void {
+    let opsRun = 0;
     for (const [id, t] of this.tracks) {
       for (const rule of t.rules) {
+        if (opsRun >= MAX_EVOLUTION_OPS_PER_BAR) return;
         if (rule.max_generations !== undefined && (rule.fired ?? 0) >= rule.max_generations) continue;
         // `every` counts section-local bars (currentBar restarts with each section).
         if (this.currentBar % rule.every !== 0) continue;
         if ((rule.prob ?? 1) < 1 && Math.random() > (rule.prob ?? 1)) continue;
+        opsRun += Math.max(1, rule.ops.length);
         try {
           this.applyRule(id, rule);
         } catch (err) {
@@ -1813,6 +2029,38 @@ export class AudioEngine {
         },
       };
     });
+    // Preflight aggregate effect/reverb budget across all imported tracks + masterFx before tearing down state.
+    const rawPatches = Array.isArray(song.customPatches) ? song.customPatches.slice(0, MAX_CUSTOM_PATCHES) : [];
+    const incomingPatchFx = new Map<string, EffectConfig[]>();
+    for (const patch of rawPatches) {
+      if (!patch || typeof patch !== "object" || Array.isArray(patch)) continue;
+      const { id, type, effects } = patch;
+      if (!isSafeEngineKey(id) || !isAllowedSynthType(type)) continue;
+      if (Object.hasOwn(INSTRUMENT_PRESETS, id) && INSTRUMENT_PRESETS[id].custom !== true) continue;
+      incomingPatchFx.set(id, sanitizeFxList(effects));
+    }
+    const sanitizedMasterFx = sanitizeFxList(song.masterFx);
+    const totalImportFx = fxResourceUsage(sanitizedMasterFx);
+    for (const { config } of tracks) {
+      const patchFx =
+        incomingPatchFx.get(config.instrument) ??
+        (Object.hasOwn(INSTRUMENT_PRESETS, config.instrument) && INSTRUMENT_PRESETS[config.instrument].custom !== true
+          ? INSTRUMENT_PRESETS[config.instrument].effects
+          : undefined);
+      const u = fxResourceUsage([...(patchFx ?? []), ...(config.fx ?? [])]);
+      totalImportFx.effects += u.effects;
+      totalImportFx.reverbs += u.reverbs;
+      totalImportFx.reverbSeconds += u.reverbSeconds;
+    }
+    if (totalImportFx.effects > MAX_TOTAL_EFFECTS) {
+      throw new Error(`song exceeds maximum of ${MAX_TOTAL_EFFECTS} live effects (${totalImportFx.effects})`);
+    }
+    if (totalImportFx.reverbs > MAX_TOTAL_REVERBS) {
+      throw new Error(`song exceeds maximum of ${MAX_TOTAL_REVERBS} live reverbs (${totalImportFx.reverbs})`);
+    }
+    if (totalImportFx.reverbSeconds > MAX_TOTAL_REVERB_SECONDS) {
+      throw new Error(`song exceeds maximum reverb IR budget of ${MAX_TOTAL_REVERB_SECONDS}s (${Math.round(totalImportFx.reverbSeconds * 10) / 10}s)`);
+    }
     await this.init();
     this.stop();
     this.mods.clear();
@@ -1833,7 +2081,6 @@ export class AudioEngine {
     for (const [id, preset] of Object.entries(INSTRUMENT_PRESETS)) {
       if (preset.custom) delete INSTRUMENT_PRESETS[id];
     }
-    const rawPatches = Array.isArray(song.customPatches) ? song.customPatches.slice(0, MAX_CUSTOM_PATCHES) : [];
     for (const patch of rawPatches) {
       if (!patch || typeof patch !== "object" || Array.isArray(patch)) continue;
       const { id, type, options, effects, name } = patch;
@@ -1874,6 +2121,7 @@ export class AudioEngine {
       if (seed) track.seed = seed;
     }
     const rawSections = Array.isArray(song.sections) ? song.sections.slice(0, MAX_SECTIONS) : [];
+    let importedSectionSteps = 0;
     for (const s of rawSections) {
       if (!s || typeof s !== "object" || Array.isArray(s) || !isSafeEngineKey(s.id)) continue;
       // A section needs a whole, bounded number of bars so the bar clock and pattern expansion stay bounded.
@@ -1887,8 +2135,15 @@ export class AudioEngine {
           if (parsedCount >= MAX_TRACKS) break;
           parsedCount++;
           try {
+            const remaining = MAX_TOTAL_SECTION_STEPS - importedSectionSteps;
+            if (remaining <= 0) {
+              console.warn(`skip section ${s.id} pattern for ${trackId}: aggregate section step budget exceeded`);
+              continue;
+            }
             // Section patterns legitimately expand up to MAX_EXPANDED_STEPS (e.g., 256 bars of 32n = 8192 steps).
-            cleanPatterns[trackId] = parseSteps(patternSteps, MAX_EXPANDED_STEPS);
+            const parsed = parseSteps(patternSteps, Math.min(MAX_EXPANDED_STEPS, remaining));
+            cleanPatterns[trackId] = parsed;
+            importedSectionSteps += parsed.length;
           } catch (err) {
             console.warn(`skip section ${s.id} pattern for ${trackId}:`, (err as Error).message);
           }
@@ -1905,7 +2160,7 @@ export class AudioEngine {
     }
     const rawArrangement = Array.isArray(song.arrangement) ? song.arrangement.slice(0, MAX_ARRANGEMENT) : [];
     this.arrangement = rawArrangement.filter((id): id is string => typeof id === "string" && this.sections.has(id));
-    this.setMasterFx(sanitizeFxList(song.masterFx));
+    this.setMasterFx(sanitizedMasterFx);
     if (song.macros && typeof song.macros === "object" && !Array.isArray(song.macros)) {
       for (const [k, v] of Object.entries(song.macros).slice(0, MAX_MACROS)) {
         if (isSafeEngineKey(k) && typeof v === "number" && Number.isFinite(v)) this.mods.setMacro(k, v);

@@ -6,7 +6,7 @@
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, rmSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
-import { BUILTIN_INSTRUMENTS, SYNTH_TYPES } from "../src/engine/presets.ts";
+import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS, SYNTH_TYPES } from "../src/engine/presets.ts";
 import { fetchChannels, invokeRender, openRenderHost, type RenderHost } from "./browser.ts";
 import { applyFades, integratedLoudness, normalizeLoudness, round, samplePeak, toDb, type NormalizeReport } from "./dsp.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
@@ -32,6 +32,59 @@ const MAX_SECTION_BARS = 256;
 const MAX_SECTIONS = 64;
 const MAX_TRACKS = 64;
 const MAX_CUSTOM_PATCHES = 64;
+const MAX_SONG_TOTAL_EFFECTS = 192;
+const MAX_SONG_TOTAL_REVERBS = 16;
+const MAX_SONG_TOTAL_REVERB_SECONDS = 96;
+const MAX_SONG_TOTAL_SECTION_STEPS = 524_288;
+const SONG_SUPPORTED_EFFECT_TYPES = new Set([
+  "reverb",
+  "delay",
+  "feedbackdelay",
+  "pingpong",
+  "chorus",
+  "distortion",
+  "chebyshev",
+  "saturation",
+  "phaser",
+  "tremolo",
+  "vibrato",
+  "bitcrusher",
+  "autofilter",
+  "autopanner",
+  "autowah",
+  "freeverb",
+  "stereowidener",
+  "pitchshift",
+  "eq",
+  "eq3",
+  "compressor",
+  "limiter",
+  "gate",
+  "filter",
+  "gain",
+]);
+
+function countSongFxUsage(chain: unknown): { effects: number; reverbs: number; reverbSeconds: number } {
+  let effects = 0;
+  let reverbs = 0;
+  let reverbSeconds = 0;
+  if (!Array.isArray(chain)) return { effects, reverbs, reverbSeconds };
+  for (const item of chain.slice(0, 32)) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const fx = item as Record<string, unknown>;
+    if (typeof fx.type !== "string") continue;
+    const type = fx.type.trim().toLowerCase();
+    if (!SONG_SUPPORTED_EFFECT_TYPES.has(type)) continue;
+    effects++;
+    if (type === "reverb") {
+      reverbs++;
+      const decay = typeof fx.decay === "number" && Number.isFinite(fx.decay) ? Math.max(0.01, Math.min(30, fx.decay)) : 2.5;
+      const preDelay = typeof fx.preDelay === "number" && Number.isFinite(fx.preDelay) ? Math.max(0, Math.min(2, fx.preDelay)) : 0.01;
+      reverbSeconds += decay + preDelay;
+    }
+  }
+  return { effects, reverbs, reverbSeconds };
+}
 const MIN_TONE_BPM = 40;
 const MAX_TONE_BPM = 300;
 const isValidToneBpm = (bpm: unknown): bpm is number => typeof bpm === "number" && Number.isFinite(bpm) && bpm >= MIN_TONE_BPM && bpm <= MAX_TONE_BPM;
@@ -975,6 +1028,7 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
   const patches = (Array.isArray(song.customPatches) ? song.customPatches : []) as unknown[];
   if (patches.length > MAX_CUSTOM_PATCHES) errors.push(`customPatches exceeds maximum of ${MAX_CUSTOM_PATCHES}`);
   const known = new Set<string>(instruments);
+  const patchFxMap = new Map<string, unknown>();
   patches.slice(0, MAX_CUSTOM_PATCHES).forEach((p, i) => {
     if (!p || typeof p !== "object" || Array.isArray(p)) {
       errors.push(`customPatches[${i}]: patch must be an object`);
@@ -996,6 +1050,7 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
       return;
     }
     known.add(id);
+    patchFxMap.set(id, rec.effects);
   });
   if (!isValidToneBpm(song.bpm)) errors.push(`bpm must be ${MIN_TONE_BPM}..${MAX_TONE_BPM}, got ${song.bpm}`);
   const m = meterError(song.timeSignature, "song");
@@ -1003,6 +1058,7 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
   if (!Array.isArray(song.tracks) || !song.tracks.length) errors.push("tracks must be a non-empty array");
   else if (song.tracks.length > MAX_TRACKS) errors.push(`tracks exceeds maximum of ${MAX_TRACKS}`);
   const ids = new Set<string>();
+  const fxUsage = countSongFxUsage(song.masterFx);
   for (const [i, t] of (Array.isArray(song.tracks) ? song.tracks.slice(0, MAX_TRACKS) : []).entries()) {
     const where = `tracks[${i}]${t?.id ? ` (${t.id})` : ""}`;
     if (!t?.id || typeof t.id !== "string" || UNSAFE_KEYS.has(t.id)) errors.push(`${where}: id is required`);
@@ -1012,11 +1068,30 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
     if (!t?.pattern || !Array.isArray(t.pattern.notes)) errors.push(`${where}: pattern.notes must be an array`);
     else if (!t.pattern.notes.length) warnings.push(`${where}: empty pattern`);
     if (t?.pattern?.subdivision && !SUBDIVISIONS.has(t.pattern.subdivision)) errors.push(`${where}: subdivision must be 4n, 8n, 16n or 32n`);
+    const patchFx =
+      typeof t?.instrument === "string"
+        ? (patchFxMap.get(t.instrument) ?? (Object.hasOwn(INSTRUMENT_PRESETS, t.instrument) ? INSTRUMENT_PRESETS[t.instrument].effects : undefined))
+        : undefined;
+    const pUsage = countSongFxUsage(patchFx);
+    const tUsage = countSongFxUsage(t?.fx);
+    fxUsage.effects += pUsage.effects + tUsage.effects;
+    fxUsage.reverbs += pUsage.reverbs + tUsage.reverbs;
+    fxUsage.reverbSeconds += pUsage.reverbSeconds + tUsage.reverbSeconds;
+  }
+  if (fxUsage.effects > MAX_SONG_TOTAL_EFFECTS) {
+    errors.push(`song exceeds maximum of ${MAX_SONG_TOTAL_EFFECTS} live effects (${fxUsage.effects})`);
+  }
+  if (fxUsage.reverbs > MAX_SONG_TOTAL_REVERBS) {
+    errors.push(`song exceeds maximum of ${MAX_SONG_TOTAL_REVERBS} live reverbs (${fxUsage.reverbs})`);
+  }
+  if (fxUsage.reverbSeconds > MAX_SONG_TOTAL_REVERB_SECONDS) {
+    errors.push(`song exceeds maximum reverb IR budget of ${MAX_SONG_TOTAL_REVERB_SECONDS}s (${Math.round(fxUsage.reverbSeconds * 10) / 10}s)`);
   }
   const sections = Array.isArray(song.sections) ? song.sections : [];
   if (song.sections != null && !Array.isArray(song.sections)) errors.push("sections must be an array");
   if (sections.length > MAX_SECTIONS) errors.push(`sections exceeds maximum of ${MAX_SECTIONS}`);
   const sectionIds = new Set<string>();
+  let totalSectionSteps = 0;
   for (const [i, s] of sections.slice(0, MAX_SECTIONS).entries()) {
     if (!s || typeof s !== "object" || Array.isArray(s)) {
       errors.push(`sections[${i}]: section must be an object`);
@@ -1035,8 +1110,14 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
       if (patternKeys.length > MAX_TRACKS * 2) {
         errors.push(`${where}: trackPatterns exceeds maximum of ${MAX_TRACKS * 2} entries`);
       }
-      for (const key of patternKeys.slice(0, MAX_TRACKS * 2)) if (!ids.has(key)) warnings.push(`${where}: trackPatterns has unknown track "${key}"`);
+      for (const key of patternKeys.slice(0, MAX_TRACKS * 2)) {
+        if (!ids.has(key)) warnings.push(`${where}: trackPatterns has unknown track "${key}"`);
+        else if (Array.isArray(s.trackPatterns[key])) totalSectionSteps += s.trackPatterns[key].length;
+      }
     }
+  }
+  if (totalSectionSteps > MAX_SONG_TOTAL_SECTION_STEPS) {
+    errors.push(`sections exceed maximum of ${MAX_SONG_TOTAL_SECTION_STEPS} total steps (${totalSectionSteps})`);
   }
   const arrangementIds = Array.isArray(song.arrangement) ? song.arrangement : [];
   if (song.arrangement != null && !Array.isArray(song.arrangement)) errors.push("arrangement must be an array");

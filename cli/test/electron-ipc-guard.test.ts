@@ -6035,7 +6035,17 @@ test("estimateEncodedAudioSamples bounds stream-parsed MP4 audio (MP3/ESDS 0x69/
   mp3Frame384[3] = 0x00; // stereo
   const mp3MinuteMdat = new Uint8Array(2500 * 384);
   for (let i = 0; i < 2500; i++) mp3MinuteMdat.set(mp3Frame384, i * 384);
-  const makeRealisticStreamMp4 = (fourcc: string, srHz: number, ch: number, frameBytes: number, frameCount: number, spp: number, mdatBody: Uint8Array, esdsOti?: number) => {
+  const makeRealisticStreamMp4 = (
+    fourcc: string,
+    srHz: number,
+    ch: number,
+    frameBytes: number,
+    frameCount: number,
+    spp: number,
+    mdatBody: Uint8Array,
+    esdsOti?: number,
+    extraTrailingBox?: { type: string; body: Uint8Array; pointStcoToExtra?: boolean },
+  ) => {
     const entryHdr = new Uint8Array(28);
     entryHdr[7] = 1;
     entryHdr[17] = ch;
@@ -6048,19 +6058,84 @@ test("estimateEncodedAudioSamples bounds stream-parsed MP4 audio (MP3/ESDS 0x69/
     const stsd = box("stsd", cat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), box(fourcc, cat(entryHdr, esds))));
     const stts = box("stts", cat(u32(0), u32(1), u32(frameCount), u32(spp)));
     const stsz = box("stsz", cat(u32(0), u32(frameBytes), u32(frameCount)));
-    const mdhd = box("mdhd", cat(u32(0), u32(0), u32(0), u32(srHz), u32(frameCount * spp), u32(0)));
-    const hdlr = box("hdlr", cat(u32(0), u32(0), enc("soun"), new Uint8Array(12)));
-    return cat(
-      box("ftyp", enc("isom\0\0\0\0isom")),
-      box("moov", box("trak", box("mdia", cat(mdhd, hdlr, box("minf", box("stbl", cat(stsd, stts, stsz))))))),
-      box("mdat", mdatBody),
-    );
+    const stsc = box("stsc", cat(u32(0), u32(1), u32(1), u32(frameCount), u32(1)));
+    const ftyp = box("ftyp", enc("isom\0\0\0\0isom"));
+    const buildMoov = (chunkOffset: number) => {
+      const stco = box("stco", cat(u32(0), u32(1), u32(chunkOffset)));
+      const mdhd = box("mdhd", cat(u32(0), u32(0), u32(0), u32(srHz), u32(frameCount * spp), u32(0)));
+      const hdlr = box("hdlr", cat(u32(0), u32(0), enc("soun"), new Uint8Array(12)));
+      return box("moov", box("trak", box("mdia", cat(mdhd, hdlr, box("minf", box("stbl", cat(stsd, stts, stsc, stsz, stco)))))));
+    };
+    const dummyMoov = buildMoov(0);
+    const mdatBox = box("mdat", mdatBody);
+    const mdatPayloadOffset = ftyp.length + dummyMoov.length + 8;
+    const extraPayloadOffset = ftyp.length + dummyMoov.length + mdatBox.length + 8;
+    const finalMoov = buildMoov(extraTrailingBox?.pointStcoToExtra ? extraPayloadOffset : mdatPayloadOffset);
+    return extraTrailingBox
+      ? cat(ftyp, finalMoov, mdatBox, box(extraTrailingBox.type, extraTrailingBox.body))
+      : cat(ftyp, finalMoov, mdatBox);
   };
   const validMp3Minute = makeRealisticStreamMp4("mp4a", 48000, 2, 384, 2500, 1152, mp3MinuteMdat, 0x6b);
   const validMp3Est = estimateEncodedAudioSamples(validMp3Minute, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
   assert.ok(
     validMp3Est.ok && validMp3Est.samples === 2500 * 1152 * 2,
     `valid 1-minute 128 kbps stereo MP3-in-MP4 must pass with 5.76M samples, got ${JSON.stringify(validMp3Est)}`,
+  );
+
+  // Security regression: decoy valid 128 kbps frames in `mdat` while track `stco` points into a `free` box
+  // holding concatenated 24-byte MPEG-2 frames MUST NOT pass via `mdat` decoy frames (must reject!).
+  const freeBombMdat = new Uint8Array(2500 * 384); // same byte length as mp3MinuteMdat (960,000 bytes)
+  const framesIn960k = Math.floor(freeBombMdat.length / 24); // 40,000 x 24B frames -> > 92M samples
+  for (let i = 0; i < framesIn960k; i++) freeBombMdat.set(mpeg25Frame24, i * 24);
+  const decoyMdatFreeBomb = makeRealisticStreamMp4("mp4a", 48000, 2, 384, 2500, 1152, mp3MinuteMdat, 0x6b, {
+    type: "free",
+    body: freeBombMdat,
+    pointStcoToExtra: true,
+  });
+  assert.equal(
+    estimateEncodedAudioSamples(decoyMdatFreeBomb, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok,
+    false,
+    "decoy frames in mdat must not verify a track whose stco points into a free-box bomb",
+  );
+
+  // Security regression: valid frames in `mdat` outside a track's chunk offsets (track without stco/stsc)
+  // must NOT verify or lower that track's conservative estimate.
+  const noStcoWithDecoyMdat = cat(makeStreamMp4("mp4a", 400_000, 0x6b), box("mdat", mp3MinuteMdat));
+  assert.equal(
+    estimateEncodedAudioSamples(noStcoWithDecoyMdat, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok,
+    false,
+    "unrelated mdat frames must not satisfy track verification when chunk offsets are absent",
+  );
+
+  // Security regression: chunk aliasing (1000 stco entries all pointing to the same 960B chunk of 40 x 24B frames)
+  // must count every aliased chunk and reject.
+  const oneAliasChunk = new Uint8Array(40 * 24); // 960 bytes = 40 x 24B frames -> 92,160 samples per chunk
+  for (let i = 0; i < 40; i++) oneAliasChunk.set(mpeg25Frame24, i * 24);
+  const aliasEntryHdr = new Uint8Array(28);
+  aliasEntryHdr[7] = 1;
+  aliasEntryHdr[17] = 2;
+  aliasEntryHdr[24] = 0x5d;
+  aliasEntryHdr[25] = 0xc0;
+  const aliasEsds = box("esds", new Uint8Array([0, 0, 0, 0, 0x03, 19, 0, 1, 0, 0x04, 13, 0x6b, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+  const aliasStsd = box("stsd", cat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), box("mp4a", cat(aliasEntryHdr, aliasEsds))));
+  const aliasStts = box("stts", cat(u32(0), u32(1), u32(500), u32(576)));
+  const aliasStsz = box("stsz", cat(u32(0), u32(960), u32(500)));
+  const aliasStsc = box("stsc", cat(u32(0), u32(1), u32(1), u32(1), u32(1)));
+  const aliasFtyp = box("ftyp", enc("isom\0\0\0\0isom"));
+  const buildAliasMoov = (chunkOffset: number) => {
+    const offs: Uint8Array[] = [u32(0), u32(500)];
+    for (let i = 0; i < 500; i++) offs.push(u32(chunkOffset));
+    const aliasStco = box("stco", cat(...offs));
+    const mdhd = box("mdhd", cat(u32(0), u32(0), u32(0), u32(24000), u32(500 * 576), u32(0)));
+    const hdlr = box("hdlr", cat(u32(0), u32(0), enc("soun"), new Uint8Array(12)));
+    return box("moov", box("trak", box("mdia", cat(mdhd, hdlr, box("minf", box("stbl", cat(aliasStsd, aliasStts, aliasStsc, aliasStsz, aliasStco)))))));
+  };
+  const aliasDummyMoov = buildAliasMoov(0);
+  const aliasMp4 = cat(aliasFtyp, buildAliasMoov(aliasFtyp.length + aliasDummyMoov.length + 8), box("mdat", oneAliasChunk));
+  assert.equal(
+    estimateEncodedAudioSamples(aliasMp4, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok,
+    false,
+    "aliased stco chunks pointing to the same high-expansion frames must be counted per chunk and rejected",
   );
 
   // Legitimate 1-minute 384 kbps 5.1 48 kHz AC-3-in-MP4 (1,875 x 1,536B frames = 17,280,000 samples) must PASS.
@@ -6216,6 +6291,7 @@ test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloni
       }
       const portCalls = [];
       class FakeMessagePort {
+        constructor(label = "p") { this.label = label; this.transferred = false; }
         postMessage(msg, transfer) { portCalls.push({ msg, transfer }); }
       }
       const winCalls = [];
@@ -6226,22 +6302,37 @@ test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloni
       globalThis.MessagePort = FakeMessagePort;
       const realStructuredClone = globalThis.structuredClone;
       globalThis.structuredClone = function nativeClone(val, opts) {
+        const transferSet = new Set(opts && opts.transfer ? opts.transfer : []);
+        const transferredMap = new Map();
         if (opts && opts.transfer && opts.transfer.length > 0) {
-          // Detach real ArrayBuffers via Node's native structuredClone just like Chromium does.
           realStructuredClone(null, { transfer: opts.transfer.filter((x) => x instanceof ArrayBuffer) });
+          for (const t of opts.transfer) {
+            if (t instanceof FakeMessagePort) {
+              if (t.transferred) throw new DOMException("Port already transferred", "DataCloneError");
+              t.transferred = true;
+              transferredMap.set(t, new FakeMessagePort(t.label + ":transferred"));
+            }
+          }
         }
-        if (val instanceof FakeImageBitmap) return new FakeImageBitmap(val.width, val.height);
-        if (val instanceof FakeOffscreenCanvas) return new FakeOffscreenCanvas(val.width, val.height);
-        if (val instanceof FakeImageData) return new FakeImageData(val.width, val.height);
-        if (Array.isArray(val)) return val.map((x) => nativeClone(x));
-        if (val && typeof val === "object") {
-          if (val instanceof ArrayBuffer) return val.slice(0);
-          if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength));
-          const out = {};
-          for (const k of Object.keys(val)) out[k] = nativeClone(val[k]);
-          return out;
-        }
-        return val;
+        const cloneRec = (v) => {
+          if (v instanceof FakeMessagePort) {
+            if (!transferSet.has(v)) throw new DOMException("MessagePort must be in transfer list", "DataCloneError");
+            return transferredMap.get(v);
+          }
+          if (v instanceof FakeImageBitmap) return new FakeImageBitmap(v.width, v.height);
+          if (v instanceof FakeOffscreenCanvas) return new FakeOffscreenCanvas(v.width, v.height);
+          if (v instanceof FakeImageData) return new FakeImageData(v.width, v.height);
+          if (Array.isArray(v)) return v.map((x) => cloneRec(x));
+          if (v && typeof v === "object") {
+            if (v instanceof ArrayBuffer) return v.slice(0);
+            if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
+            const out = {};
+            for (const k of Object.keys(v)) out[k] = cloneRec(v[k]);
+            return out;
+          }
+          return v;
+        };
+        return cloneRec(val);
       };
       const { installGraphicsAllocationGuards } = await import("./shared/graphics-budget.ts");
       installGraphicsAllocationGuards();
@@ -6261,7 +6352,7 @@ test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloni
       let calls = 0;
       const toctou = { get x() { calls++; return bm; } };
       mustThrow(() => structuredClone(toctou), "structuredClone(toctou)");
-      const port = new MessagePort();
+      const port = new MessagePort("host");
       mustThrow(() => port.postMessage({ bm }), "MessagePort.postMessage(bm)");
       mustThrow(() => port.postMessage({ ok: 1 }, [bm]), "MessagePort.postMessage(transfer bm)");
       // Rejected MessagePort / window.postMessage / structuredClone must NOT detach caller transferables.
@@ -6275,9 +6366,29 @@ test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloni
       const keepScBuf = new ArrayBuffer(16);
       mustThrow(() => structuredClone({ bm, buf: keepScBuf }, { transfer: [keepScBuf] }), "structuredClone(bm + transfer buf)");
       if (keepScBuf.byteLength !== 16) throw new Error("rejected structuredClone detached caller buffer");
+      // Rejected MessagePort transfer with graphics surface must leave the MessagePort un-transferred.
+      const keepPort = new MessagePort("keep");
+      mustThrow(() => port.postMessage({ bm, p: keepPort }, [keepPort]), "MessagePort.postMessage(bm + transfer port)");
+      if (keepPort.transferred) throw new Error("rejected MessagePort.postMessage detached caller MessagePort");
       mustThrow(() => globalThis.postMessage({ bm }, "*"), "window.postMessage(bm)");
       mustThrow(() => globalThis.postMessage({ ok: 1 }, { targetOrigin: "*", transfer: [oc] }), "window.postMessage(opts transfer oc)");
-      // Valid transfer detaches caller buffer and delivers the message.
+      // Valid MessagePort transfers must succeed across structuredClone, MessagePort.postMessage, and window.postMessage.
+      const scPort = new MessagePort("sc");
+      const scCloned = structuredClone({ p: scPort }, { transfer: [scPort] });
+      if (!scPort.transferred || !(scCloned.p instanceof FakeMessagePort) || scCloned.p.label !== "sc:transferred") {
+        throw new Error("structuredClone MessagePort transfer broke");
+      }
+      const mpPort = new MessagePort("mp");
+      port.postMessage({ p: mpPort }, [mpPort]);
+      if (!mpPort.transferred || portCalls.length !== 1 || !portCalls[0].transfer || portCalls[0].transfer[0] !== portCalls[0].msg.p) {
+        throw new Error("MessagePort.postMessage MessagePort transfer lost port");
+      }
+      const winPort = new MessagePort("win");
+      globalThis.postMessage({ p: winPort }, "*", [winPort]);
+      if (!winPort.transferred || winCalls.length !== 1 || !winCalls[0].transfer || winCalls[0].transfer[0] !== winCalls[0].msg.p) {
+        throw new Error("window.postMessage MessagePort transfer lost port");
+      }
+      // Valid ArrayBuffer transfer detaches caller buffer and delivers the message.
       const sendBuf = new ArrayBuffer(8);
       new Uint8Array(sendBuf).set([1, 2, 3, 4, 5, 6, 7, 8]);
       port.postMessage({ cmd: "tick", buf: sendBuf }, [sendBuf]);
@@ -6286,7 +6397,7 @@ test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloni
       const plain = structuredClone({ a: 42, buf: new Uint8Array([1, 2, 3]) });
       if (plain.a !== 42 || plain.buf[2] !== 3) throw new Error("plain structuredClone broke");
       globalThis.postMessage({ hello: "world" }, "*");
-      if (portCalls.length !== 1 || winCalls.length !== 1) throw new Error("valid postMessage broke");
+      if (portCalls.length !== 2 || winCalls.length !== 2) throw new Error("valid postMessage broke");
       if (closedCount < 6) throw new Error("expected cloned ImageBitmaps to be closed before throwing, got " + closedCount);
       console.log("OK:" + closedCount);
       `,

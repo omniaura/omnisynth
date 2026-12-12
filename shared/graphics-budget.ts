@@ -148,6 +148,7 @@ const _MapIterNext = (_ObjectGetPrototypeOf(new _Map().keys()) as { next: () => 
 const _MapSizeGet = _ObjectGetOwnPropertyDescriptor(Map.prototype, "size")?.get;
 const _Set = Set;
 const _SetAdd = Set.prototype.add;
+const _SetHas = Set.prototype.has;
 const _SetDelete = Set.prototype.delete;
 const _SetValues = Set.prototype.values;
 const _SetIterNext = (_ObjectGetPrototypeOf(new _Set().values()) as { next: () => IteratorResult<unknown> }).next;
@@ -3274,9 +3275,132 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   };
 
   if (origStructuredClone) {
-    const detachValidatedTransfers = (safeTransfer: unknown[] | undefined): void => {
-      if (!safeTransfer || safeTransfer.length === 0) return;
-      _ReflectApply(origStructuredClone, globalThis, [null, { transfer: safeTransfer }]);
+    // Pre-inspect a caller value graph without detaching any transferables, so normal rejections
+    // containing graphics surfaces or oversized graphs fail before transfer-only items (e.g. MessagePort)
+    // or ArrayBuffers are detached.
+    const preInspectForGraphics = (root: unknown, label: string): void => {
+      const visited = new _WeakSet<object>();
+      const stack: unknown[] = [root];
+      let nodes = 0;
+      while (stack.length > 0) {
+        const cur = stack[stack.length - 1];
+        stack.length -= 1;
+        if (!cur || typeof cur !== "object") continue;
+        if (_ReflectApply(_WeakSetHas, visited, [cur])) continue;
+        _ReflectApply(_WeakSetAdd, visited, [cur]);
+        if (++nodes > MAX_CLONE_SCAN_NODES) {
+          throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+        }
+        if (isBlockedGraphicsCloneSurface(cur)) {
+          throw new _RangeError(`${label} cannot clone or transfer graphics surfaces outside the graphics memory budget.`);
+        }
+        if (isNativeArrayBuffer(cur) || _ArrayBufferIsView(cur)) continue;
+        if (_ArrayIsArray(cur)) {
+          for (let i = 0; i < cur.length; i++) {
+            if (i in cur) stack[stack.length] = cur[i];
+          }
+          continue;
+        }
+        if (_MapSizeGet) {
+          let isMap = false;
+          try {
+            _ReflectApply(_MapSizeGet, cur, []);
+            isMap = true;
+          } catch {
+            isMap = false;
+          }
+          if (isMap) {
+            const it = _ReflectApply(_MapEntries, cur, []) as IterableIterator<[unknown, unknown]>;
+            for (;;) {
+              const step = _ReflectApply(_MapEntriesIterNext, it, []) as IteratorResult<[unknown, unknown]>;
+              if (step.done) break;
+              stack[stack.length] = step.value[0];
+              stack[stack.length] = step.value[1];
+            }
+            continue;
+          }
+        }
+        if (typeof Set !== "undefined") {
+          let isSet = false;
+          try {
+            const it = _ReflectApply(_SetValues, cur, []) as IterableIterator<unknown>;
+            isSet = true;
+            for (;;) {
+              const step = _ReflectApply(_SetIterNext, it, []) as IteratorResult<unknown>;
+              if (step.done) break;
+              stack[stack.length] = step.value;
+            }
+          } catch {
+            isSet = false;
+          }
+          if (isSet) continue;
+        }
+        const keys = _ObjectKeys(cur);
+        for (let i = 0; i < keys.length; i++) {
+          stack[stack.length] = (cur as Record<string, unknown>)[keys[i]];
+        }
+      }
+    };
+
+    const hasNonArrayBufferTransfer = (transfer: unknown[] | undefined): boolean => {
+      if (!transfer || transfer.length === 0) return false;
+      for (let i = 0; i < transfer.length; i++) {
+        if (!isNativeArrayBuffer(transfer[i])) return true;
+      }
+      return false;
+    };
+
+    // Shared clone + validation helper for structuredClone, MessagePort.prototype.postMessage,
+    // and window.postMessage:
+    // - When transfer contains only ArrayBuffers (or is empty), clones without transfer first so
+    //   validation failures never detach caller buffers, then detaches caller buffers on success.
+    // - When transfer contains non-ArrayBuffer transferables (e.g. MessagePort), pre-inspects
+    //   without detaching, then clones `[value, safeTransfer]` with `{ transfer: safeTransfer }`
+    //   so transfer-only objects succeed and stay preserved in `outTransfer` for postMessage
+    //   delivery, while post-clone inspection still defeats getter TOCTOU.
+    const cloneAndValidateTransfer = (
+      value: unknown,
+      safeTransfer: unknown[] | undefined,
+      label: string,
+      forPostMessage: boolean,
+    ): { cloned: unknown; outTransfer: unknown[] } => {
+      if (hasNonArrayBufferTransfer(safeTransfer)) {
+        preInspectForGraphics(value, label);
+        const pair = _ReflectApply(origStructuredClone, globalThis, [
+          [value, safeTransfer],
+          { transfer: safeTransfer },
+        ]) as [unknown, unknown[]];
+        const cloned = pair[0];
+        const transferredList = _ArrayIsArray(pair[1]) ? pair[1] : [];
+        const extraBuffers = inspectClonedGraph(cloned, label, forPostMessage);
+        if (!forPostMessage) return { cloned, outTransfer: [] };
+        // Combine transferred objects (e.g. MessagePorts, transferred ArrayBuffers) with any
+        // freshly cloned ArrayBuffers in `cloned` without duplicating buffers.
+        const seen = new _Set<unknown>();
+        const outTransfer: unknown[] = [];
+        for (let i = 0; i < transferredList.length; i++) {
+          const item = transferredList[i];
+          if (!_ReflectApply(_SetHas, seen, [item])) {
+            _ReflectApply(_SetAdd, seen, [item]);
+            outTransfer[outTransfer.length] = item;
+          }
+        }
+        for (let i = 0; i < extraBuffers.length; i++) {
+          const buf = extraBuffers[i];
+          if (!_ReflectApply(_SetHas, seen, [buf])) {
+            _ReflectApply(_SetAdd, seen, [buf]);
+            outTransfer[outTransfer.length] = buf;
+          }
+        }
+        return { cloned, outTransfer };
+      }
+
+      const cloned = _ReflectApply(origStructuredClone, globalThis, [value]);
+      const outBuffers = inspectClonedGraph(cloned, label, forPostMessage);
+      if (safeTransfer && safeTransfer.length > 0) {
+        _ReflectApply(origStructuredClone, globalThis, [null, { transfer: safeTransfer }]);
+      }
+      return { cloned, outTransfer: outBuffers };
     };
 
     const guardedStructuredClone = function structuredClone(value: unknown, options?: unknown): unknown {
@@ -3290,11 +3414,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           safeTransfer = extractSafeTransferList(rawTransfer, "structuredClone");
         }
       }
-      // Clone without detaching transferables first so validation failures leave caller buffers attached.
-      const cloned = _ReflectApply(origStructuredClone, globalThis, [value]);
-      inspectClonedGraph(cloned, "structuredClone", false);
-      detachValidatedTransfers(safeTransfer);
-      return cloned;
+      return cloneAndValidateTransfer(value, safeTransfer, "structuredClone", false).cloned;
     };
 
     const scDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "structuredClone");
@@ -3341,14 +3461,16 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               }
             }
             const safeTransfer = extractSafeTransferList(rawTransfer, "MessagePort.postMessage");
-            // Clone without transfer first so rejected messages never detach caller buffers.
-            const cloned = _ReflectApply(origStructuredClone, globalThis, [message]);
-            const outBuffers = inspectClonedGraph(cloned, "MessagePort.postMessage", true);
-            detachValidatedTransfers(safeTransfer);
+            const { cloned, outTransfer } = cloneAndValidateTransfer(
+              message,
+              safeTransfer,
+              "MessagePort.postMessage",
+              true,
+            );
             return _ReflectApply(
               origMpPost,
               this,
-              outBuffers.length > 0 ? [cloned, outBuffers] : [cloned],
+              outTransfer.length > 0 ? [cloned, outTransfer] : [cloned],
             );
           },
         });
@@ -3383,20 +3505,22 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             targetOrigin = _String(targetOriginOrOptions);
           }
           const safeTransfer = extractSafeTransferList(rawTransfer, "window.postMessage");
-          // Clone without transfer first so rejected messages never detach caller buffers.
-          const cloned = _ReflectApply(origStructuredClone, globalThis, [message]);
-          const outBuffers = inspectClonedGraph(cloned, "window.postMessage", true);
-          detachValidatedTransfers(safeTransfer);
+          const { cloned, outTransfer } = cloneAndValidateTransfer(
+            message,
+            safeTransfer,
+            "window.postMessage",
+            true,
+          );
           if (usedOptionsObj) {
-            const cleanPostOpts: { targetOrigin?: string; transfer?: ArrayBuffer[] } = {};
+            const cleanPostOpts: { targetOrigin?: string; transfer?: unknown[] } = {};
             if (targetOrigin !== undefined) cleanPostOpts.targetOrigin = targetOrigin;
-            if (outBuffers.length > 0) cleanPostOpts.transfer = outBuffers;
+            if (outTransfer.length > 0) cleanPostOpts.transfer = outTransfer;
             return _ReflectApply(origWinPost, this, [cloned, cleanPostOpts]);
           }
           const fwd: unknown[] = [cloned];
           if (targetOrigin !== undefined) {
             fwd[fwd.length] = targetOrigin;
-            if (outBuffers.length > 0) fwd[fwd.length] = outBuffers;
+            if (outTransfer.length > 0) fwd[fwd.length] = outTransfer;
           }
           return _ReflectApply(origWinPost, this, fwd);
         },

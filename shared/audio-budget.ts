@@ -52,6 +52,7 @@ const _ReflectApply = Reflect.apply;
 const _ReflectConstruct = Reflect.construct;
 const _ReflectOwnKeys = Reflect.ownKeys;
 const _Uint8Array = Uint8Array;
+const _Uint32Array = Uint32Array;
 const _u8Subarray = Uint8Array.prototype.subarray;
 const _DataView = DataView;
 const _dvGetFloat64 = DataView.prototype.getFloat64;
@@ -1414,7 +1415,6 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
   let mvhdTimescale = 0;
   let mvhdDuration = 0;
   let boxCount = 0;
-  const mdatRanges: Array<readonly [number, number]> = [];
 
   type TrackInfo = {
     isAudio: boolean;
@@ -1427,6 +1427,13 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     sttsPackets: number;
     stszPackets: number;
     stszBytes: number;
+    stszFixedSize: number;
+    stszEntryCount: number;
+    stszEntrySizes: Uint32Array | null;
+    stszCountBoxes: number;
+    chunkOffsets: number[] | null;
+    stscRuns: Array<{ firstChunk: number; samplesPerChunk: number }> | null;
+    chunkTableInvalid: boolean;
     elstTicks: number;
     channels: number;
     sampleRate: number;
@@ -1443,6 +1450,58 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     hasUnknownFourcc: boolean;
   };
   const tracks: TrackInfo[] = [];
+
+  const resolveTrackChunkRanges = (curTrack: TrackInfo): Array<readonly [number, number]> | null => {
+    if (
+      curTrack.chunkTableInvalid ||
+      curTrack.stszCountBoxes !== 1 ||
+      !curTrack.chunkOffsets ||
+      !curTrack.stscRuns ||
+      curTrack.chunkOffsets.length === 0 ||
+      curTrack.stscRuns.length === 0 ||
+      curTrack.stszEntryCount <= 0
+    ) {
+      return null;
+    }
+    const offsets = curTrack.chunkOffsets;
+    const runs = curTrack.stscRuns;
+    if (runs[0].firstChunk !== 1) return null;
+    for (let i = 0; i < runs.length; i++) {
+      if (runs[i].samplesPerChunk <= 0) return null;
+      if (i > 0 && runs[i].firstChunk <= runs[i - 1].firstChunk) return null;
+    }
+    const sizes = curTrack.stszEntrySizes;
+    const fixed = curTrack.stszFixedSize;
+    if (fixed <= 0 && (!sizes || sizes.length < curTrack.stszEntryCount)) return null;
+
+    const ranges: Array<readonly [number, number]> = [];
+    let runIdx = 0;
+    let sampleIdx = 0;
+    let mappedBytes = 0;
+    for (let chunkIdx = 0; chunkIdx < offsets.length && sampleIdx < curTrack.stszEntryCount; chunkIdx++) {
+      const chunkNum = chunkIdx + 1;
+      while (runIdx + 1 < runs.length && chunkNum >= runs[runIdx + 1].firstChunk) runIdx++;
+      const n = _MathMin(runs[runIdx].samplesPerChunk, curTrack.stszEntryCount - sampleIdx);
+      let chunkBytes = 0;
+      if (fixed > 0) {
+        chunkBytes = n * fixed;
+      } else {
+        for (let k = 0; k < n; k++) chunkBytes += sizes![sampleIdx + k];
+      }
+      sampleIdx += n;
+      const cStart = offsets[chunkIdx];
+      const cEnd = cStart + chunkBytes;
+      if (!_isFinite(cStart) || !_isFinite(cEnd) || cStart < 0 || cEnd < cStart || cEnd > b.length) {
+        return null;
+      }
+      if (chunkBytes > 0) {
+        ranges[ranges.length] = [cStart, cEnd];
+        mappedBytes += chunkBytes;
+      }
+    }
+    if (sampleIdx !== curTrack.stszEntryCount || mappedBytes !== curTrack.stszBytes) return null;
+    return ranges;
+  };
 
   const readF64Be = (offset: number): number => {
     if (offset + 8 > b.length) return 0;
@@ -1490,9 +1549,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       ) {
         return false;
       }
-      if (match4(b, pos + 4, 0x6d, 0x64, 0x61, 0x74)) {
-        if (bodyEnd > bodyStart) mdatRanges[mdatRanges.length] = [bodyStart, bodyEnd];
-      } else if (match4(b, pos + 4, 0x6d, 0x6f, 0x6f, 0x76) || match4(b, pos + 4, 0x6d, 0x64, 0x69, 0x61) || match4(b, pos + 4, 0x6d, 0x69, 0x6e, 0x66) || match4(b, pos + 4, 0x73, 0x74, 0x62, 0x6c) || match4(b, pos + 4, 0x65, 0x64, 0x74, 0x73)) {
+      if (match4(b, pos + 4, 0x6d, 0x6f, 0x6f, 0x76) || match4(b, pos + 4, 0x6d, 0x64, 0x69, 0x61) || match4(b, pos + 4, 0x6d, 0x69, 0x6e, 0x66) || match4(b, pos + 4, 0x73, 0x74, 0x62, 0x6c) || match4(b, pos + 4, 0x65, 0x64, 0x74, 0x73)) {
         if (!walkBoxes(bodyStart, bodyEnd, depth + 1, track)) return false;
       } else if (match4(b, pos + 4, 0x74, 0x72, 0x61, 0x6b)) {
         const curTrack: TrackInfo = {
@@ -1506,6 +1563,13 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           sttsPackets: 0,
           stszPackets: 0,
           stszBytes: 0,
+          stszFixedSize: 0,
+          stszEntryCount: 0,
+          stszEntrySizes: null,
+          stszCountBoxes: 0,
+          chunkOffsets: null,
+          stscRuns: null,
+          chunkTableInvalid: false,
           elstTicks: 0,
           channels: 2,
           sampleRate: 0,
@@ -1779,14 +1843,28 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x73, 0x7a) && bodyStart + 12 <= bodyEnd) {
         const fixedSize = u32be(b, bodyStart + 4);
         const count = u32be(b, bodyStart + 8);
+        track.stszCountBoxes++;
         track.stszPackets = _MathMax(track.stszPackets, count);
         if (fixedSize > 0) {
           track.stszBytes = _MathMax(track.stszBytes, fixedSize * count);
+          if (track.stszCountBoxes === 1) {
+            track.stszFixedSize = fixedSize;
+            track.stszEntryCount = count;
+          }
         } else {
           if (count > 250_000 || bodyStart + 12 + count * 4 > bodyEnd) return false;
+          const sizes = track.stszCountBoxes === 1 ? new _Uint32Array(count) : null;
           let sum = 0;
-          for (let i = 0; i < count; i++) sum += u32be(b, bodyStart + 12 + i * 4);
+          for (let i = 0; i < count; i++) {
+            const sz = u32be(b, bodyStart + 12 + i * 4);
+            sum += sz;
+            if (sizes) sizes[i] = sz;
+          }
           track.stszBytes = _MathMax(track.stszBytes, sum);
+          if (sizes) {
+            track.stszEntryCount = count;
+            track.stszEntrySizes = sizes;
+          }
         }
       } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x7a, 0x32) && bodyStart + 12 <= bodyEnd) {
         const fieldSize = b[bodyStart + 7];
@@ -1794,19 +1872,74 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         if ((fieldSize !== 4 && fieldSize !== 8 && fieldSize !== 16) || count > 250_000) return false;
         const payloadBytes = fieldSize === 4 ? _MathCeil(count / 2) : fieldSize === 8 ? count : count * 2;
         if (bodyStart + 12 + payloadBytes > bodyEnd) return false;
+        track.stszCountBoxes++;
+        const sizes = track.stszCountBoxes === 1 ? new _Uint32Array(count) : null;
         let sum = 0;
         if (fieldSize === 4) {
           for (let i = 0; i < count; i++) {
             const byte = b[bodyStart + 12 + (i >> 1)];
-            sum += (i & 1) === 0 ? (byte >> 4) & 0x0f : byte & 0x0f;
+            const sz = (i & 1) === 0 ? (byte >> 4) & 0x0f : byte & 0x0f;
+            sum += sz;
+            if (sizes) sizes[i] = sz;
           }
         } else if (fieldSize === 8) {
-          for (let i = 0; i < count; i++) sum += b[bodyStart + 12 + i];
+          for (let i = 0; i < count; i++) {
+            const sz = b[bodyStart + 12 + i];
+            sum += sz;
+            if (sizes) sizes[i] = sz;
+          }
         } else {
-          for (let i = 0; i < count; i++) sum += u16be(b, bodyStart + 12 + i * 2);
+          for (let i = 0; i < count; i++) {
+            const sz = u16be(b, bodyStart + 12 + i * 2);
+            sum += sz;
+            if (sizes) sizes[i] = sz;
+          }
         }
         track.stszPackets = _MathMax(track.stszPackets, count);
         track.stszBytes = _MathMax(track.stszBytes, sum);
+        if (sizes) {
+          track.stszEntryCount = count;
+          track.stszEntrySizes = sizes;
+        }
+      } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x73, 0x63) && bodyStart + 8 <= bodyEnd) {
+        // Sample-to-Chunk Box (stsc): 4B version/flags + 4B entry_count + 12B * entry_count
+        const count = u32be(b, bodyStart + 4);
+        if (count > 250_000 || bodyStart + 8 + count * 12 > bodyEnd) {
+          track.chunkTableInvalid = true;
+        } else if (track.stscRuns !== null) {
+          track.chunkTableInvalid = true;
+        } else {
+          const runs: Array<{ firstChunk: number; samplesPerChunk: number }> = [];
+          for (let i = 0; i < count; i++) {
+            const off = bodyStart + 8 + i * 12;
+            runs[i] = { firstChunk: u32be(b, off), samplesPerChunk: u32be(b, off + 4) };
+          }
+          track.stscRuns = runs;
+        }
+      } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x63, 0x6f) && bodyStart + 8 <= bodyEnd) {
+        // Chunk Offset Box (stco): 4B version/flags + 4B entry_count + 4B * entry_count
+        const count = u32be(b, bodyStart + 4);
+        if (count > 250_000 || bodyStart + 8 + count * 4 > bodyEnd) {
+          track.chunkTableInvalid = true;
+        } else if (track.chunkOffsets !== null) {
+          track.chunkTableInvalid = true;
+        } else {
+          const offsets: number[] = [];
+          for (let i = 0; i < count; i++) offsets[i] = u32be(b, bodyStart + 8 + i * 4);
+          track.chunkOffsets = offsets;
+        }
+      } else if (track && match4(b, pos + 4, 0x63, 0x6f, 0x36, 0x34) && bodyStart + 8 <= bodyEnd) {
+        // 64-bit Chunk Offset Box (co64): 4B version/flags + 4B entry_count + 8B * entry_count
+        const count = u32be(b, bodyStart + 4);
+        if (count > 250_000 || bodyStart + 8 + count * 8 > bodyEnd) {
+          track.chunkTableInvalid = true;
+        } else if (track.chunkOffsets !== null) {
+          track.chunkTableInvalid = true;
+        } else {
+          const offsets: number[] = [];
+          for (let i = 0; i < count; i++) offsets[i] = u64be(b, bodyStart + 8 + i * 8);
+          track.chunkOffsets = offsets;
+        }
       } else if (track && match4(b, pos + 4, 0x65, 0x6c, 0x73, 0x74) && bodyStart + 8 <= bodyEnd) {
         const ver = b[bodyStart];
         const count = u32be(b, bodyStart + 4);
@@ -1877,9 +2010,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     // without `esds`, and `ac-3`/`ec-3`) split a single oversized `stsz` sample into many
     // concatenated frames inside FFmpeg's `mov` demuxer (`AVSTREAM_PARSE_FULL`).
     // Use the fast worst-case byte-rate bound when it fits the budget; when it exceeds the
-    // budget (such as ordinary 128+ kbps MP3 or AC-3/E-AC-3 files), scan actual codec frames
-    // in `mdat` so legitimate streams pass accurately while oversized concatenated-frame or
-    // unaccounted header-only bombs remain rejected.
+    // budget (such as ordinary 128+ kbps MP3 or AC-3/E-AC-3 files), resolve the track's own
+    // chunk byte ranges from `stco`/`co64` + `stsc` + `stsz`/`stz2` and scan ONLY those bytes
+    // so unrelated `mdat` decoys or `free`-box redirections cannot forge verification.
     const remainingBudget = _MathMax(0, maxSamples - nonFlacTotal - flacMetaTotal);
     let fromStreamBytes = 0;
     let streamScanVerified = false;
@@ -1895,19 +2028,25 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       if (worstFast <= remainingBudget && fromPackets <= remainingBudget) {
         fromStreamBytes = worstFast;
       } else {
-        const scanned = curTrack.isStreamParsedAc3
-          ? scanAc3FramesInRanges(b, mdatRanges, remainingBudget, targetSampleRate)
-          : scanMp3FramesInRanges(b, mdatRanges, remainingBudget, targetSampleRate);
-        if (!scanned.ok) return scanned;
-        const unaccounted = _MathMax(0, curTrack.stszBytes - scanned.parsedBytes);
-        const fallbackPerByte = curTrack.isStreamParsedAc3
-          ? (outRate * _MathMax(8, curTrack.channels)) / 600
-          : (outRate * _MathMax(2, curTrack.channels)) / 950;
-        fromStreamBytes = scanned.samples + (unaccounted > 0 ? _MathCeil(unaccounted * fallbackPerByte) : 0);
-        // When every declared byte in stsz was accounted for by verified codec frames in mdat,
-        // the parsed frame sample sum and channel count supersede conservative worst-case floors.
-        streamScanVerified = scanned.parsedBytes > 0 && unaccounted === 0;
-        if (streamScanVerified && scanned.maxChannels > 0) streamVerifiedChannels = scanned.maxChannels;
+        const trackRanges =
+          curTrack.isStreamParsedAc3 && curTrack.isStreamParsedMp3 ? null : resolveTrackChunkRanges(curTrack);
+        if (!trackRanges) {
+          fromStreamBytes = worstFast;
+        } else {
+          const scanned = curTrack.isStreamParsedAc3
+            ? scanAc3FramesInRanges(b, trackRanges, remainingBudget, targetSampleRate)
+            : scanMp3FramesInRanges(b, trackRanges, remainingBudget, targetSampleRate);
+          if (!scanned.ok) return scanned;
+          const unaccounted = _MathMax(0, curTrack.stszBytes - scanned.parsedBytes);
+          const fallbackPerByte = curTrack.isStreamParsedAc3
+            ? (outRate * _MathMax(8, curTrack.channels)) / 600
+            : (outRate * _MathMax(2, curTrack.channels)) / 950;
+          fromStreamBytes = scanned.samples + (unaccounted > 0 ? _MathCeil(unaccounted * fallbackPerByte) : 0);
+          // Only trust the scanned frame sum over conservative floors when 100% of this track's
+          // own chunk-table bytes were accounted for by verified codec frames.
+          streamScanVerified = scanned.parsedBytes === curTrack.stszBytes && unaccounted === 0;
+          if (streamScanVerified && scanned.maxChannels > 0) streamVerifiedChannels = scanned.maxChannels;
+        }
       }
     }
     const verifiedDuration = streamScanVerified ? _MathCeil(sec * outRate * streamVerifiedChannels) : fromDuration;

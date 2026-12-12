@@ -1813,7 +1813,7 @@ export function extractCssDataUrls(cssText: string): string[] {
           if (ch === nonWsPrev) break;
           end++;
         }
-        pushUnique(unescapeCssText(_ReflectApply(_StringSlice, scanText, [idx, end]) as string));
+        pushUnique(_ReflectApply(_StringSlice, scanText, [idx, end]) as string);
         pos = end + 1;
       } else if (nonWsPrev === 0x28) {
         let end = idx + 5;

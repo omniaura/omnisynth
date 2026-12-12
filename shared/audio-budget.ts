@@ -861,12 +861,22 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
         const bridge = new _Uint8Array(st.flacTail.length + takeHead);
         for (let bi = 0; bi < st.flacTail.length; bi++) bridge[bi] = st.flacTail[bi];
         for (let bi = 0; bi < takeHead; bi++) bridge[st.flacTail.length + bi] = b[flacScanStart + bi];
+        const tailOnlyScan = scanFlacFrameSamples(
+          bridge,
+          0,
+          st.flacTail.length,
+          st.sampleRate,
+          _MathMax(0, maxSamples - completedSamples),
+          targetSampleRate,
+        );
+        if (!tailOnlyScan.ok) return tailOnlyScan;
+        const bridgeBudget = remBudget + tailOnlyScan.samples;
         const bridgeScan = scanFlacFrameSamples(
           bridge,
           0,
           bridge.length,
           st.sampleRate,
-          remBudget,
+          bridgeBudget,
           targetSampleRate,
         );
         if (!bridgeScan.ok) return bridgeScan;
@@ -879,7 +889,7 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
           targetSampleRate,
         );
         if (!headOnlyScan.ok) return headOnlyScan;
-        st.flacFrameSamples += _MathMax(0, bridgeScan.samples - headOnlyScan.samples);
+        st.flacFrameSamples += _MathMax(0, bridgeScan.samples - tailOnlyScan.samples - headOnlyScan.samples);
       }
       const remAfterBridge = _MathMax(0, maxSamples - completedSamples - st.flacFrameSamples);
       const pageScan = scanFlacFrameSamples(
@@ -1280,7 +1290,6 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     hasUnknownFourcc: boolean;
   };
   const tracks: TrackInfo[] = [];
-  const mdatRanges: Array<{ start: number; end: number }> = [];
 
   const readF64Be = (offset: number): number => {
     if (offset + 8 > b.length) return 0;
@@ -1328,9 +1337,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       ) {
         return false;
       }
-      if (match4(b, pos + 4, 0x6d, 0x64, 0x61, 0x74)) {
-        mdatRanges[mdatRanges.length] = { start: bodyStart, end: bodyEnd };
-      } else if (match4(b, pos + 4, 0x6d, 0x6f, 0x6f, 0x76) || match4(b, pos + 4, 0x6d, 0x64, 0x69, 0x61) || match4(b, pos + 4, 0x6d, 0x69, 0x6e, 0x66) || match4(b, pos + 4, 0x73, 0x74, 0x62, 0x6c) || match4(b, pos + 4, 0x65, 0x64, 0x74, 0x73)) {
+      if (match4(b, pos + 4, 0x6d, 0x6f, 0x6f, 0x76) || match4(b, pos + 4, 0x6d, 0x64, 0x69, 0x61) || match4(b, pos + 4, 0x6d, 0x69, 0x6e, 0x66) || match4(b, pos + 4, 0x73, 0x74, 0x62, 0x6c) || match4(b, pos + 4, 0x65, 0x64, 0x74, 0x73)) {
         if (!walkBoxes(bodyStart, bodyEnd, depth + 1, track)) return false;
       } else if (match4(b, pos + 4, 0x74, 0x72, 0x61, 0x6b)) {
         const curTrack: TrackInfo = {
@@ -1658,7 +1665,10 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
   }
   if (tracks.length === 0) return { ok: false, reason: "MP4 container has no valid audio track" };
-  let totalSamples = 0;
+  let nonFlacTotal = 0;
+  let flacMetaTotal = 0;
+  let hasFlacTrack = false;
+  let minFlacSr = 0;
   for (let i = 0; i < tracks.length; i++) {
     const curTrack = tracks[i];
     if (curTrack.stsdOverflow) {
@@ -1700,27 +1710,35 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       curTrack.isPcm && curTrack.stszBytes > 0
         ? _MathCeil((curTrack.stszBytes / _MathMax(1, curTrack.pcmBytesPerSample)) * scale)
         : 0;
-    let fromFlacFrames = 0;
-    if (curTrack.isFlac && mdatRanges.length > 0) {
-      for (let mi = 0; mi < mdatRanges.length; mi++) {
-        const rem = _MathMax(0, maxSamples - totalSamples - fromFlacFrames);
-        const scanned = scanFlacFrameSamples(
-          b,
-          mdatRanges[mi].start,
-          mdatRanges[mi].end,
-          sr,
-          rem,
-          targetSampleRate,
-        );
-        if (!scanned.ok) return scanned;
-        fromFlacFrames += scanned.samples;
-      }
-    }
-    const trackSamples = _MathMax(fromDuration, fromPackets, fromFlac, fromPcmBytes, fromFlacFrames);
-    if (!_isFinite(trackSamples) || trackSamples <= 0 || totalSamples + trackSamples > maxSamples) {
+    const trackSamples = _MathMax(fromDuration, fromPackets, fromFlac, fromPcmBytes);
+    if (!_isFinite(trackSamples) || trackSamples <= 0) {
       return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
     }
-    totalSamples += trackSamples;
+    if (curTrack.isFlac) {
+      hasFlacTrack = true;
+      minFlacSr = minFlacSr === 0 ? sr : _MathMin(minFlacSr, sr);
+      flacMetaTotal += trackSamples;
+    } else {
+      nonFlacTotal += trackSamples;
+    }
+    if (nonFlacTotal + flacMetaTotal > maxSamples) {
+      return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
+    }
+  }
+  let flacTotal = flacMetaTotal;
+  if (hasFlacTrack) {
+    // Scan the entire MP4 container once for CRC-8-validated FLAC frame headers so:
+    // 1. Frames stored outside `mdat` (e.g. `free`/`skip`/unknown boxes or trailing bytes
+    //    referenced by `stco`/`co64`) cannot evade per-frame sample-rate/channel checks.
+    // 2. Multi-FLAC-track containers are not charged once per track for the shared payload.
+    const flacBudget = _MathMax(0, maxSamples - nonFlacTotal);
+    const scanned = scanFlacFrameSamples(b, 0, b.length, minFlacSr || targetSampleRate, flacBudget, targetSampleRate);
+    if (!scanned.ok) return scanned;
+    flacTotal = _MathMax(flacMetaTotal, scanned.samples);
+  }
+  const totalSamples = nonFlacTotal + flacTotal;
+  if (!_isFinite(totalSamples) || totalSamples <= 0 || totalSamples > maxSamples) {
+    return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
   }
   return { ok: true, samples: totalSamples };
 }

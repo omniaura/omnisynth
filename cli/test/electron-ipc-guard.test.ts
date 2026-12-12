@@ -5737,6 +5737,26 @@ test("SVG payload guard blocks ISO-2022-JP/ESC/UTF-32/UTF-16LE smuggling and CSS
       `assertSafeCssDataImages must reject obfuscated SVG payload in: ${css}`,
     );
   }
+
+  // Escaped literal backslash followed by `64 ata:` inside a quoted CSS string must NOT be double-unescaped into `data:`.
+  const escapedBackslashCss =
+    'div{background:image-set("data:image/svg+xml,<svg xmlns=\'http://www.w3.org/2000/svg\'><text>\\\\64 ata:ok</text></svg>" 1x)}';
+  const extractedEscaped = extractCssDataUrls(escapedBackslashCss);
+  assert.equal(extractedEscaped.length, 1, "Pass-3 must not emit a second double-unescaped data: URL candidate");
+  assert.ok(
+    extractedEscaped[0].includes("\\64 ata:ok") && !extractedEscaped[0].includes("data:ok"),
+    `quoted candidate must remain single-unescaped (got ${extractedEscaped[0]})`,
+  );
+  // A benign CSS-escaped literal backslash before `61 bc` in a valid SVG data URL passes cleanly.
+  assert.doesNotThrow(
+    () =>
+      assertSafeCssDataImages(
+        'div{background:image-set("data:image/svg+xml,<svg xmlns=\'http://www.w3.org/2000/svg\'><text>\\\\61 bc</text></svg>" 1x)}',
+        "test CSS",
+        4096,
+      ),
+    "valid SVG data URL with CSS-escaped literal backslash must pass",
+  );
 });
 
 test("audio budget scans Ogg-FLAC and MP4-FLAC frames to block per-frame sample-rate and channel mismatch bombs", () => {
@@ -5873,5 +5893,61 @@ test("audio budget scans Ogg-FLAC and MP4-FLAC frames to block per-frame sample-
   assert.ok(
     mp4GoodEst.ok && mp4GoodEst.samples > 0 && mp4GoodEst.samples < 200_000,
     `valid MP4-FLAC should estimate normally (got ${JSON.stringify(mp4GoodEst)})`,
+  );
+
+  // MP4-FLAC with forged bomb frames placed in a top-level `free` box (and no `mdat` at all) must still be rejected.
+  const mp4FreeBomb = concatBytes(ftyp, moov, makeMp4Box("free", bombFrame));
+  const mp4FreeEst = estimateEncodedAudioSamples(mp4FreeBomb, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.equal(mp4FreeEst.ok, false, `MP4-FLAC bomb hidden in free box must be rejected (got ${JSON.stringify(mp4FreeEst)})`);
+  if (!mp4FreeEst.ok) assert.match(mp4FreeEst.reason, /exceeds? maximum audio sample budget/i);
+
+  // Multi-FLAC-track MP4: shared container payload must be counted once (not once per track), while over-limit still fails.
+  const siSmall = makeFlacStreamInfo34(48_000, 2, 4_096);
+  const mdhdSmall = new Uint8Array(24);
+  new DataView(mdhdSmall.buffer).setUint32(12, 48_000, false);
+  new DataView(mdhdSmall.buffer).setUint32(16, 4_096, false);
+  const flacEntrySmall = makeMp4Box(
+    "fLaC",
+    concatBytes(flacEntryHeader, makeMp4Box("dfLa", concatBytes(new Uint8Array([0, 0, 0, 0, 0x80, 0, 0, 34]), siSmall))),
+  );
+  const stsdSmall = concatBytes(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), flacEntrySmall);
+  const makeSmallFlacTrak = () =>
+    makeMp4Box(
+      "trak",
+      makeMp4Box("mdia", concatBytes(makeMp4Box("mdhd", mdhdSmall), makeMp4Box("minf", makeMp4Box("stbl", makeMp4Box("stsd", stsdSmall))))),
+    );
+  const twoTrackMoov = makeMp4Box("moov", concatBytes(makeSmallFlacTrak(), makeSmallFlacTrak()));
+  const twoFrames = concatBytes(goodFrame, goodFrame); // 2 * 4096 * 2ch = 16,384 samples total
+  const twoTrackMp4 = concatBytes(ftyp, twoTrackMoov, makeMp4Box("mdat", twoFrames));
+  // Budget = 20,000: combined 16,384 fits once, whereas scanning per track would double-count 32,768 > 20,000!
+  const twoTrackOk = estimateEncodedAudioSamples(twoTrackMp4, 20_000, 48_000);
+  assert.ok(
+    twoTrackOk.ok && twoTrackOk.samples === 16_384,
+    `two-track MP4-FLAC fitting budget must not double-count shared payload (got ${JSON.stringify(twoTrackOk)})`,
+  );
+  const twoTrackOver = estimateEncodedAudioSamples(twoTrackMp4, 15_000, 48_000);
+  assert.equal(twoTrackOver.ok, false, `over-budget two-track MP4-FLAC must still be rejected (got ${JSON.stringify(twoTrackOver)})`);
+
+  // Ogg-FLAC tail boundary test: a frame wholly inside the prior page's last 16 bytes + a frame spanning the boundary
+  // must NOT double-count the tail frame near the sample budget.
+  // Each 3000 Hz / 8ch / 4096-sample frame resamples to ceil(4096 * 16) * 8 = 524,288 samples (above 2-packet 1ch floor 131,072).
+  const midFrame = makeFlacFrameHeader({ blockSize: 4096, srHz: 3000, channels: 8 });
+  // Page 1 has one complete `midFrame` (inside the last 16 bytes) + first 4 bytes of a second `midFrame`.
+  // Page 2 has the remaining bytes of the second `midFrame`. Total = exactly 2 * 524,288 = 1,048,576 (NOT 1,572,864!).
+  const oggBoundaryExact = concatBytes(
+    makeOggPage(3, 0x02, 0n, oggFlacBos),
+    makeOggPage(3, 0x00, 4_096n, concatBytes(midFrame, midFrame.subarray(0, 4))),
+    makeOggPage(3, 0x04, 8_192n, midFrame.subarray(4)),
+  );
+  const oggBoundaryOk = estimateEncodedAudioSamples(oggBoundaryExact, 1_200_000, 48_000);
+  assert.ok(
+    oggBoundaryOk.ok && oggBoundaryOk.samples === 1_048_576,
+    `Ogg-FLAC tail frame must not be double-counted across page boundary (got ${JSON.stringify(oggBoundaryOk)})`,
+  );
+  const oggBoundaryOver = estimateEncodedAudioSamples(oggBoundaryExact, 900_000, 48_000);
+  assert.equal(
+    oggBoundaryOver.ok,
+    false,
+    `Ogg-FLAC boundary-spanning frames exceeding budget must still be rejected (got ${JSON.stringify(oggBoundaryOver)})`,
   );
 });

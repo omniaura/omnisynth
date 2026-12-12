@@ -23,7 +23,7 @@ import {
   userInternalOrigins,
   type CacheStats,
 } from "../samples.ts";
-import { PAGE_OUT, classifyRenderRoute, isAllowedRenderNavUrl, renderPageCsp, sanitizedBrowserEnv, serve } from "../browser.ts";
+import { PAGE_OUT, classifyRenderRoute, invokeRender, isAllowedRenderNavUrl, registerRenderPageToken, renderPageCsp, revokeRenderPageToken, sanitizedBrowserEnv, serve, type RenderPage } from "../browser.ts";
 
 test("every preset source fetches from a trusted host", () => {
   for (const preset of Object.values(BANK_PRESETS)) {
@@ -412,4 +412,56 @@ test("render host route policy blocks data:/blob:/external navigations, credenti
   assert.equal(classifyRenderRoute("blob:http://127.0.0.1:43210/worklet", "GET", origin, false), "continue");
   assert.equal(classifyRenderRoute("https://raw.githubusercontent.com/a/b.wav", "GET", origin, false), "fetch");
   assert.equal(classifyRenderRoute("https://raw.githubusercontent.com/a/b.wav", "POST", origin, false), "abort");
+});
+
+test("renderPageCsp omits unsafe-inline by default, invokeRender blocks blob: navigation token capture, and resolveBanks redacts @ in passwords", async () => {
+  const defaultCsp = renderPageCsp();
+  assert.doesNotMatch(defaultCsp, /script-src[^;]*'unsafe-inline'/, "Playwright renderPageCsp must omit 'unsafe-inline' from script-src");
+  const inlineCsp = renderPageCsp([], { allowInlineScript: true });
+  assert.match(inlineCsp, /script-src[^;]*'unsafe-inline'/, "headScript inline mode may opt into 'unsafe-inline'");
+
+  // invokeRender rejects missing/revoked tokens and rejects pages that navigated to a blob: URL before invoking page.evaluate().
+  const origin = "http://127.0.0.1:45678";
+  let currentUrl = `${origin}/index.html`;
+  let evaluateCalls = 0;
+  let capturedToken = "";
+  const fakePage: RenderPage = {
+    url: () => currentUrl,
+    evaluate: (async (_fn: unknown, arg: unknown) => {
+      evaluateCalls++;
+      capturedToken = String((arg as readonly unknown[])?.[0] ?? "");
+      return "ok";
+    }) as RenderPage["evaluate"],
+  };
+
+  registerRenderPageToken(fakePage, "tok-secret-123", origin);
+  assert.equal(await invokeRender(fakePage, "chunk"), "ok");
+  assert.equal(evaluateCalls, 1);
+
+  // Simulate top-level blob: navigation escape (which CDP Fetch / context.route() does not intercept).
+  currentUrl = `blob:${origin}/00000000-0000-0000-0000-000000000000`;
+  capturedToken = "";
+  await assert.rejects(() => invokeRender(fakePage, "chunk"), /navigated away/);
+  assert.equal(evaluateCalls, 1, "invokeRender must not call page.evaluate or deliver hostToken after navigation");
+  assert.equal(capturedToken, "");
+
+  // Token remains revoked even if url() later reports the original origin again.
+  currentUrl = `${origin}/index.html`;
+  await assert.rejects(() => invokeRender(fakePage, "chunk"), /revoked/);
+
+  registerRenderPageToken(fakePage, "tok-secret-456", origin);
+  revokeRenderPageToken(fakePage);
+  await assert.rejects(() => invokeRender(fakePage, "chunk"), /revoked/);
+
+  // resolveBanks must not leak password tail when password contains '@'.
+  const pwTail = "tail" + "SecretPart";
+  assert.throws(
+    () => resolveBanks([`https://user:head@${pwTail}@example.com/bank.json`]),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.doesNotMatch(err.message, new RegExp(pwTail), "password tail after @ must not leak in error message");
+      assert.match(err.message, /embedded credentials are not allowed/);
+      return true;
+    },
+  );
 });

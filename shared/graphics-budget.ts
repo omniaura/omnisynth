@@ -3855,6 +3855,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return seq as unknown as BlobPart[];
   };
 
+  const isHtmlDocumentMimeType = (rawMime: string): boolean => {
+    const semi = _ReflectApply(_StringIndexOf, rawMime, [";"]) as number;
+    const rawEssence = semi >= 0 ? (_ReflectApply(_StringSlice, rawMime, [0, semi]) as string) : rawMime;
+    const essence = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, rawEssence, []), []) as string;
+    return essence === "text/html" || essence === "application/xhtml+xml";
+  };
+
   const isXmlMimeType = (lowerMime: string): boolean =>
     (_ReflectApply(_StringStartsWith, lowerMime, ["image/svg"]) as boolean) ||
     lowerMime === "application/xml" ||
@@ -4277,6 +4284,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         enumerable: createUrlDesc.enumerable ?? true,
         value(this: unknown, obj: Blob | MediaSource) {
           if (isNativeBlobObj(obj)) {
+            const blobMime = _blobTypeGet ? _String(_ReflectApply(_blobTypeGet, obj, [])) : "";
+            if (isHtmlDocumentMimeType(blobMime)) {
+              throw new _RangeError("URL.createObjectURL rejected HTML/XHTML document Blob.");
+            }
             if (_ReflectApply(_WeakSetHas, blobRasterBlocked, [obj])) {
               throw new _RangeError("URL.createObjectURL rejected oversized or invalid raster image Blob.");
             }

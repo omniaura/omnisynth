@@ -5305,6 +5305,17 @@ test("variadic DOM coercion, Document.prototype.adoptNode, moveBefore, and canva
     globalThis.Element = FakeElement;
     globalThis.CharacterData = FakeCharacterData;
     globalThis.Document = FakeDocument;
+    // Clear Node's lazy undici globals via Object.defineProperty (without invoking getters) before importing
+    // frame-sandbox.ts; otherwise graphics-budget.ts's module-load fetch/Response capture starts undici's
+    // async llhttp WebAssembly.compile().then(() => WebAssembly.instantiate(...)), which rejects after
+    // installUntrustedFrameSandbox disables globalThis.WebAssembly on Node 22.
+    for (const k of ["fetch", "Response", "Request", "Headers", "FormData", "WebSocket", "EventSource"]) {
+      try {
+        Object.defineProperty(globalThis, k, { value: undefined, configurable: true, writable: true });
+      } catch {
+        /* ignore non-configurable globals */
+      }
+    }
     const { installUntrustedFrameSandbox } = await import("./shared/frame-sandbox.ts");
     installUntrustedFrameSandbox({ label: "test-frame" });
 

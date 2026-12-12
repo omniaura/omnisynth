@@ -856,6 +856,8 @@ describe("importSong validation", () => {
     assert.throws(() => engSec.createSection("s2", "S2", 1), /section pattern budget exceeded/);
     assert.equal(engSec.sections.has("s2"), false);
     assert.ok(MAX_TOTAL_SECTION_STEPS === 524_288);
+    // clear() on an uninitialized AudioEngine must succeed without throwing "engine not started".
+    assert.doesNotThrow(() => new AudioEngine().clear());
 
     // 5. importSong clears prior masterFxBudget before adding incoming tracks so a valid song near the cap is not skipped.
     const prevContext = Tone.getContext();

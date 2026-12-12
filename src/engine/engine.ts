@@ -2226,7 +2226,11 @@ export class AudioEngine {
     this.stop();
     this.mods.clear();
     [...this.tracks.keys()].forEach((id) => this.removeTrack(id, false));
-    this.setMasterFx([]);
+    if (this.started) this.setMasterFx([]);
+    else {
+      this.masterFxConfig = [];
+      this.masterFxBudget = { effects: 0, reverbs: 0, reverbSeconds: 0 };
+    }
     this.sections.clear();
     this.sectionSources.clear();
     this.arrangement = [];

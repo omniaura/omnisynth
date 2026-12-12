@@ -180,7 +180,35 @@ AGPL selection does not publish the private repository, configure signing
 secrets, notarize a package or activate an updater. Validate matching source,
 dependency notices and any additional asset terms before public distribution.
 
-## Release closeout (2026-11-08)
+## Recovery
+
+1. Inspect `gh run list -w Release` and `gh run view RUN_ID --log-failed`.
+   Confirm the failed commit is still on main and check whether a newer
+   release already includes it. Never re-publish a superseded build.
+2. If the latest release is missing, malformed or outside main history,
+   stop and investigate the repository and tag history. Never guess a
+   baseline. If it changed during packaging, start a fresh run on main.
+3. After correcting a transient failure, use
+   `gh workflow run release.yml --ref main`. CI recomputes the version and
+   skips occupied draft/tag numbers by advancing patch. Preserve the old
+   objects for inspection. For a bad published build, revert or fix it
+   through a new PR and roll forward. Never replace a signed asset.
+4. Check `gh release view --json tagName,assets`. In an empty directory,
+   download all assets for that tag with `gh release download TAG -R omniaura/omnisynth`
+   and run `shasum -a 256 -c SHA256SUMS.txt`. Match provenance source and
+   workflow SHAs to the tag commit. Check signed, notarizationVerified,
+   published and updaterEnabled. Confirm mac-arm64.json points to the same
+   tag and ZIP with matching size and SHA-256. Test a signed upgrade on a
+   disposable Mac install before claiming end-to-end installation.
+5. If automatic checks fail, use **Retry Update** or **Download Latest Release**
+   in the app menu. Older clients can use [GitHub Releases](https://github.com/omniaura/omnisynth/releases/latest).
+   Keep Gatekeeper enabled. Save work and quit before replacing the app.
+6. For tap-only failures, dispatch `gh workflow run release.yml --ref main -f homebrew_only=true`.
+   The scheduled sync also retries. Leave the signed release in place.
+
+## Historical closeout (2026-11-08)
+
+The following notes describe past attempts. Use the workflow above for current releases.
 
 The full Electron candidate now integrates the selected Light loom icon from
 main commit `c1f420863b14f423bb4b02ea91f739b83239f6c5`. Artifact verification

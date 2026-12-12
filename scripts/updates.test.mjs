@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { nextVersion, feed } from "./semantic-release.mjs";
+import { availableVersion, nextVersion, feed } from "./semantic-release.mjs";
 import { createUpdates } from "../electron/updates.ts";
 
 test("highest change since last release wins, including unclassified patches", () => {
@@ -70,4 +70,11 @@ test("a rejected dialog never restarts and the menu can retry", async () => {
   check(true);
   await new Promise(setImmediate);
   assert.equal(installs, 1);
+});
+
+test("interrupted releases reserve versions without reusing tags or drafts", () => {
+  assert.equal(availableVersion("0.3.0", ["v0.2.2"]), "0.3.0");
+  assert.equal(availableVersion("0.3.0", ["v0.3.0", "v0.3.1", "v0.3.1"]), "0.3.2");
+  assert.throws(() => availableVersion("0.3.0-beta", []));
+  assert.throws(() => availableVersion("0.3.9007199254740991", ["v0.3.9007199254740991"]));
 });

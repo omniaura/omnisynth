@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
+      baseline: ${{ steps.version.outputs.baseline }}
     steps:
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
@@ -37,6 +38,7 @@ jobs:
           set -euo pipefail
           tag="$(gh release view --json tagName --jq .tagName)"
           node scripts/semantic-release.mjs "$tag" >> "$GITHUB_OUTPUT"
+          echo "baseline=$tag" >> "$GITHUB_OUTPUT"
 
   package:
     needs: plan
@@ -47,7 +49,8 @@ jobs:
     permissions:
       contents: write
     env:
-      VERSION: ${{ needs.plan.outputs.version }}
+      PLANNED: ${{ needs.plan.outputs.version }}
+      BASELINE: ${{ needs.plan.outputs.baseline }}
     steps:
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
@@ -78,10 +81,12 @@ jobs:
           # planning because the version might have been released while waiting.
           releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
           tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name')"
-          if grep -Fxq "v$VERSION" <<<"$releases" || grep -Fxq "v$VERSION" <<<"$tags"; then
-            echo "::error::Version v$VERSION already has a release or tag. Inspect its assets or bump the version."
-            exit 1
+          test "$(gh release view --json tagName --jq .tagName)" = "$BASELINE"
+          version="$(printf '%s\n' "$releases" "$tags" | node scripts/semantic-release.mjs --reserve "$PLANNED")"
+          if [ "$version" != "$PLANNED" ]; then
+            echo "::warning::Reserved version v$PLANNED. Using v$version without changing existing drafts or tags."
           fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Stamp the app, bundled source and CLI with the planned version
         run: npm pkg set "version=$VERSION"
       - run: bun install --frozen-lockfile
@@ -126,6 +131,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          test "$(gh release view --json tagName --jq .tagName)" = "$BASELINE"
           cd release
           tarball="omnisynth-cli-$VERSION.tar.gz"
           archive="OmniSynth-$VERSION-mac-arm64.zip"

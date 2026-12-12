@@ -554,6 +554,10 @@ function installMenu(): void {
       label: app.name,
       submenu: [
         { role: "about" },
+        { label: "Download Latest Release…", visible: !!check, click: () => {
+          void shell.openExternal("https://github.com/omniaura/omnisynth/releases/latest").catch(() =>
+            dialog.showErrorBox("Couldn’t open your browser", "Visit github.com/omniaura/omnisynth/releases/latest"));
+        } },
         { id: "updates", label: "Check for Updates…", visible: !!check, click: () => check?.(true) },
         { type: "separator" },
         { label: "Install 'omnisynth' Command in PATH…", click: () => void installCliCommand() },

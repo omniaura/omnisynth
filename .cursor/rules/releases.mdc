@@ -1,0 +1,7 @@
+---
+description: OmniSynth release policy
+alwaysApply: true
+---
+Follow [AGENTS.md](../../AGENTS.md) for every PR. Preserve semantic squash titles.
+Every push to main can ship. CI owns version stamping, tags and publication.
+See [release and recovery](../../docs/MACOS_RELEASE.md).

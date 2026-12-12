@@ -4,7 +4,9 @@ import { pathToFileURL } from "node:url";
 
 function parts(value) {
   if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value)) throw Error("Expected stable SemVer");
-  return value.split(".").map(Number);
+  const numbers = value.split(".").map(Number);
+  if (!numbers.every(Number.isSafeInteger)) throw Error("Unsafe version component");
+  return numbers;
 }
 
 export function nextVersion(previous, floor, messages) {
@@ -24,6 +26,16 @@ export function nextVersion(previous, floor, messages) {
   return difference >= 0 && minimum[difference] > next[difference] ? floor : next.join(".");
 }
 
+// Interrupted publication may leave a draft or tag. Never mutate either.
+export function availableVersion(planned, reserved) {
+  const version = parts(planned);
+  const taken = new Set(reserved);
+  while (taken.has("v" + version.join("."))) {
+    if (!Number.isSafeInteger(++version[2])) throw Error("Patch overflow");
+  }
+  return version.join(".");
+}
+
 export function feed(version, sha256, size, date) {
   parts(version);
   const url = `https://github.com/omniaura/omnisynth/releases/download/v${version}/OmniSynth-${version}-mac-arm64.zip`;
@@ -33,6 +45,11 @@ export function feed(version, sha256, size, date) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  if (process.argv[2] === "--reserve") {
+    const taken = readFileSync(0, "utf8").split(/\r?\n/);
+    console.log(availableVersion(process.argv[3], taken));
+    process.exit(0);
+  }
   const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
   const tag = process.argv[2];
   parts(tag.slice(1));

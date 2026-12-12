@@ -85,6 +85,7 @@ QA against a running app: `OMNISYNTH_QA_PORT=9333 bun run dev` then
 
 Signed releases, private candidate QA, owner credential setup and coexistence
 with Ditto are documented in [docs/MACOS_RELEASE.md](docs/MACOS_RELEASE.md).
+Contributors should follow [AGENTS.md](AGENTS.md) for semantic squash titles.
 Every push to `main` queues a semantic release with signing, notarization and
 package verification. Install the latest Mac build once to receive future
 updates automatically. Use **OmniSynth → Check for Updates** to check now.

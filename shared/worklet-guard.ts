@@ -289,6 +289,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let prevAsyncWasExpr = false;
     let prevParenWasFnExpr = false;
     let prevWasModuleSpec = false;
+    let prevWasPrefixUpdate = false;
     // Track `var` / `let` declarations so ASI-terminated uninitialized bindings
     // (`let x\n/re/`, `var a = 1, b\n/re/`, `export let z\n/re/`) allow a following RegExp literal:
     // 0 = idle
@@ -331,6 +332,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       prevAsyncWasExpr = false;
       prevParenWasFnExpr = false;
       prevWasModuleSpec = false;
+      prevWasPrefixUpdate = false;
       fnExprHeader = 0;
       sawLineTerm = false;
     };
@@ -348,6 +350,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       }
       if (prevKind === "punct") {
         if (prevValue === ":") return prevColonWasExpr;
+        if (prevValue === "++" || prevValue === "--") return prevWasPrefixUpdate;
         return prevValue === "${" || prevValue === "=>" || Boolean(OBJ_PUNCT[prevValue]);
       }
       return prevKind === "ident" && prevWasObjKw && !(prevWasAsiExprKw && sawLineTerm);
@@ -601,21 +604,65 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         continue;
       }
 
-      // Numeric literal
+      // Numeric literal (strict ECMA-262 radix/decimal boundaries so `0xe-/re/` and `1..e-/re/`
+      // never swallow `-`/`+` or a member-access `.` as part of the numeric literal).
       if ((c >= 48 && c <= 57) || (c === 46 && i + 1 < len && ch(i + 1) >= 48 && ch(i + 1) <= 57)) {
         const start = i;
-        i++;
-        while (i < len) {
-          const nc = ch(i);
-          if ((nc === 101 || nc === 69) && i + 1 < len && (ch(i + 1) === 43 || ch(i + 1) === 45)) {
+        if (c === 48 && i + 1 < len) {
+          const r = ch(i + 1);
+          if (r === 120 || r === 88) {
             i += 2;
-            continue;
-          }
-          if (isIdentPart(nc) || nc === 46) {
+            while (i < len && (isHex(ch(i)) || ch(i) === 95)) i++;
+            if (i < len && ch(i) === 110) i++;
+          } else if (r === 98 || r === 66) {
+            i += 2;
+            while (i < len && (ch(i) === 48 || ch(i) === 49 || ch(i) === 95)) i++;
+            if (i < len && ch(i) === 110) i++;
+          } else if (r === 111 || r === 79) {
+            i += 2;
+            while (i < len && ((ch(i) >= 48 && ch(i) <= 55) || ch(i) === 95)) i++;
+            if (i < len && ch(i) === 110) i++;
+          } else {
             i++;
-            continue;
+            while (i < len && ((ch(i) >= 48 && ch(i) <= 57) || ch(i) === 95)) i++;
+            let hasDotOrExp = false;
+            if (i < len && ch(i) === 46) {
+              hasDotOrExp = true;
+              i++;
+              while (i < len && ((ch(i) >= 48 && ch(i) <= 57) || ch(i) === 95)) i++;
+            }
+            if (i < len && (ch(i) === 101 || ch(i) === 69)) {
+              hasDotOrExp = true;
+              i++;
+              if (i < len && (ch(i) === 43 || ch(i) === 45)) i++;
+              while (i < len && ((ch(i) >= 48 && ch(i) <= 57) || ch(i) === 95)) i++;
+            }
+            if (!hasDotOrExp && i < len && ch(i) === 110) i++;
           }
-          break;
+        } else if (c === 46) {
+          i++;
+          while (i < len && ((ch(i) >= 48 && ch(i) <= 57) || ch(i) === 95)) i++;
+          if (i < len && (ch(i) === 101 || ch(i) === 69)) {
+            i++;
+            if (i < len && (ch(i) === 43 || ch(i) === 45)) i++;
+            while (i < len && ((ch(i) >= 48 && ch(i) <= 57) || ch(i) === 95)) i++;
+          }
+        } else {
+          i++;
+          while (i < len && ((ch(i) >= 48 && ch(i) <= 57) || ch(i) === 95)) i++;
+          let hasDotOrExp = false;
+          if (i < len && ch(i) === 46) {
+            hasDotOrExp = true;
+            i++;
+            while (i < len && ((ch(i) >= 48 && ch(i) <= 57) || ch(i) === 95)) i++;
+          }
+          if (i < len && (ch(i) === 101 || ch(i) === 69)) {
+            hasDotOrExp = true;
+            i++;
+            if (i < len && (ch(i) === 43 || ch(i) === 45)) i++;
+            while (i < len && ((ch(i) >= 48 && ch(i) <= 57) || ch(i) === 95)) i++;
+          }
+          if (!hasDotOrExp && i < len && ch(i) === 110) i++;
         }
         pushTok("other", "0", curDepth, start, i);
         if (curDepth === 0) moduleDeclState = 0;
@@ -732,7 +779,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
               varDeclState = 0;
               varDeclCanEnd = false;
             } else {
-              varDeclCanEnd = prevWasMember || !EXPR_KEYWORDS[word];
+              varDeclCanEnd = prevWasMember || !EXPR_KEYWORDS[word] || word === "yield";
             }
           } else {
             varDeclState = 0;
@@ -780,7 +827,11 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         pushTok("punct", "{", curDepth, start, start + 1);
         const isObjBrace =
           (prevKind === "punct" &&
-            (prevValue === ":" ? prevColonWasExpr : prevValue === "${" || Boolean(OBJ_PUNCT[prevValue]))) ||
+            (prevValue === ":"
+              ? prevColonWasExpr
+              : prevValue === "++" || prevValue === "--"
+                ? prevWasPrefixUpdate
+                : prevValue === "${" || Boolean(OBJ_PUNCT[prevValue]))) ||
           (prevKind === "ident" && prevWasObjKw && !(prevWasAsiExprKw && sawLineTerm));
         let braceKind = "block";
         if (isObjBrace) {
@@ -983,10 +1034,12 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           forCanBeOf[parenLen - 1] = false;
         }
         if (curDepth === 0) moduleDeclState = 0;
+        // Postfix `++`/`--` has [no LineTerminator here], so `++`/`--` after a newline is always prefix.
+        const isPrefixUpdate = exprAllowed || sawLineTerm;
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
           if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
             // Postfix ++/-- on the same line keeps varDeclCanEnd; prefix ++/-- does not end initializer.
-            varDeclCanEnd = !exprAllowed;
+            varDeclCanEnd = !isPrefixUpdate;
           } else {
             varDeclState = 0;
             varDeclCanEnd = false;
@@ -994,6 +1047,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         }
         pushTok("punct", op, curDepth, start, i);
         resetTransientState();
+        exprAllowed = isPrefixUpdate;
+        prevWasPrefixUpdate = isPrefixUpdate;
         prevKind = "punct";
         prevValue = op;
         continue;
@@ -1084,7 +1139,10 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         } else if (c === 61 /* = */ && varDeclState === 2) {
           varDeclState = 3;
           varDeclCanEnd = false;
-        } else if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd && (c === 33 /* ! */ || c === 126 /* ~ */))) {
+        } else if (
+          varDeclState === 3 &&
+          !(sawLineTerm && varDeclCanEnd && (c === 33 /* ! */ || c === 126 /* ~ */ || c === 35 /* # */ || c === 64 /* @ */))
+        ) {
           varDeclCanEnd = false;
         } else {
           varDeclState = 0;
@@ -1123,6 +1181,10 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       exprAllowed = Boolean(EXPR_PUNCT[p]);
       prevKind = "punct";
       prevValue = p;
+    }
+
+    if (braceLen !== 0 || parenLen !== 0 || bracketDepth !== 0) {
+      throw new _Error("Unbalanced delimiters in worklet module.");
     }
 
     phaseOut.phase = "walk";

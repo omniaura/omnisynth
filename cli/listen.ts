@@ -364,7 +364,12 @@ async function viaGemini(key: string, model: string, prompt: string, clips: Clip
     throw new Error(`Gemini returned a non-JSON reply (HTTP ${res.status}): ${redact(text.slice(0, 300), key)}`);
   }
   const out = (j.candidates ?? []).flatMap((c) => c.content?.parts ?? []).filter((p) => !p.thought).map((p) => p.text ?? "").join("");
-  if (!out.trim()) throw new Error(`Gemini returned no text (finish ${j.candidates?.[0]?.finishReason ?? "?"}, usage ${JSON.stringify(j.usageMetadata)}, feedback ${JSON.stringify(j.promptFeedback)})`);
+  if (!out.trim()) {
+    const finish = redact(String(j.candidates?.[0]?.finishReason ?? "?").slice(0, 64), key);
+    const usageStr = redact(String(JSON.stringify(j.usageMetadata) ?? "undefined").slice(0, 300), key);
+    const feedbackStr = redact(String(JSON.stringify(j.promptFeedback) ?? "undefined").slice(0, 300), key);
+    throw new Error(`Gemini returned no text (finish ${finish}, usage ${usageStr}, feedback ${feedbackStr})`);
+  }
   return { text: out, usage: j.usageMetadata, model };
 }
 

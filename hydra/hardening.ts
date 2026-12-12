@@ -30,6 +30,8 @@ const _Error = Error;
 const _TypeError = TypeError;
 const _RangeError = RangeError;
 const _String = String;
+const _Number = Number;
+const _isFinite = Number.isFinite;
 
 const SAFE_GLSL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const ALLOWED_HYDRA_FN_TYPES = new _Set(["src", "coord", "color", "combine", "combineCoord"]);
@@ -162,11 +164,34 @@ export function hardenHydraRuntime(
   }
   const s0Obj = synth.s0 as object | undefined;
   const sourceProto = s0Obj && typeof s0Obj === "object" ? (_ObjectGetPrototypeOf(s0Obj) as object | null) : null;
-  for (const method of ["initCam", "initScreen", "initStream", "initVideo"]) {
+  for (const method of ["initCam", "initScreen", "initStream", "initVideo", "initImage"]) {
     if (sourceProto && sourceProto !== Object.prototype) lockDisabledMethod(sourceProto, method);
     for (let i = 0; i < 4; i++) {
       lockDisabledMethod(synth[`s${i}`] as object | undefined, method);
     }
+  }
+
+  // Lock `synth.stats` behind a private slot so sketches cannot define a persistent
+  // `stats.fps` getter/setter that executes on every HydraRenderer.tick() across resetSketch().
+  const statsObj = synth.stats;
+  if (statsObj && typeof statsObj === "object") {
+    let statsFps = typeof (statsObj as { fps?: unknown }).fps === "number" ? (statsObj as { fps: number }).fps : 0;
+    const fpsDesc = _ObjectGetOwnPropertyDescriptor(statsObj, "fps");
+    if (!fpsDesc || fpsDesc.configurable !== false) {
+      _ObjectDefineProperty(statsObj, "fps", {
+        configurable: false,
+        enumerable: true,
+        get() {
+          return statsFps;
+        },
+        set(v: unknown) {
+          const n = _Number(v);
+          statsFps = _isFinite(n) ? n : 0;
+        },
+      });
+    }
+    _ObjectPreventExtensions(statsObj);
+    lockExistingMethod(synth, "stats");
   }
 
   // Capture and lock core Hydra cleanup and frame-loop methods so untrusted sketches cannot
@@ -388,7 +413,29 @@ export function hardenHydraRuntime(
         },
       });
     }
-    if (outObj.fbos && typeof outObj.fbos === "object") _ObjectFreeze(outObj.fbos);
+    if (outObj.fbos && typeof outObj.fbos === "object") {
+      if (_isArray(outObj.fbos)) {
+        for (let fi = 0; fi < outObj.fbos.length; fi++) {
+          const fbo = outObj.fbos[fi] as { color?: unknown } | null | undefined;
+          if (fbo && (typeof fbo === "object" || typeof fbo === "function")) {
+            lockDisabledMethod(fbo as object, "destroy");
+            if (_isArray(fbo.color)) {
+              for (let ci = 0; ci < fbo.color.length; ci++) {
+                const tex = fbo.color[ci];
+                if (tex && (typeof tex === "object" || typeof tex === "function")) {
+                  lockDisabledMethod(tex as object, "destroy");
+                }
+              }
+              _ObjectFreeze(fbo.color);
+            }
+          }
+        }
+      }
+      _ObjectFreeze(outObj.fbos);
+    }
+    if (outObj.positionBuffer && (typeof outObj.positionBuffer === "object" || typeof outObj.positionBuffer === "function")) {
+      lockDisabledMethod(outObj.positionBuffer as object, "destroy");
+    }
     if (outObj.attributes && typeof outObj.attributes === "object") _ObjectFreeze(outObj.attributes);
     if (outObj.uniforms && typeof outObj.uniforms === "object") _ObjectFreeze(outObj.uniforms);
     for (const prop of ["fbos", "attributes", "uniforms", "vert", "positionBuffer", "precision"]) {

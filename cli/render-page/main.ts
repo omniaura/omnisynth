@@ -1377,6 +1377,11 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
     return nullProto({ ok: false, error: error instanceof _Error ? error.message : _String(error), logs: _ReflectApply(_arraySlice, logs, []) as string[] });
   } finally {
     Tone.Reverb.prototype.generate = generate;
+    try {
+      Tone.getDraw().cancel(0);
+    } catch {
+      /* ignore draw cleanup errors */
+    }
   }
 }
 

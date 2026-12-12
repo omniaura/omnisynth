@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import type { RequestOptions as HttpsRequestOptions } from "node:https";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import {
@@ -6687,4 +6688,259 @@ test("createBridgeBodyBudget distinguishes route 413 oversize from aggregate 429
   assert.equal(parsed1.a.length, 60);
   assert.equal(budget.activeReads(), 0);
   assert.equal(budget.inflightBytes(), 0);
+});
+
+test("graphics-budget blocks text/css Blobs, blob: stylesheets, unbudgeted transferFromImageBitmap/createPattern, unsized float WebGL1 textures, and >512-space XML encodings", () => {
+  // 1. WebGL1 unsized ALPHA / LUMINANCE / LUMINANCE_ALPHA / RED / RG float & half-float textures.
+  assert.equal(webglBytesPerPixel(0x1906 /* ALPHA */, 0x1906, 0x1401 /* UNSIGNED_BYTE */), 1);
+  assert.equal(webglBytesPerPixel(0x1906 /* ALPHA */, 0x1906, 0x1406 /* FLOAT */), 16);
+  assert.equal(webglBytesPerPixel(0x1909 /* LUMINANCE */, 0x1909, 0x1406 /* FLOAT */), 16);
+  assert.equal(webglBytesPerPixel(0x1909 /* LUMINANCE */, 0x1909, 0x8d61 /* HALF_FLOAT_OES */), 8);
+  assert.equal(webglBytesPerPixel(0x190a /* LUMINANCE_ALPHA */, 0x190a, 0x1401 /* UNSIGNED_BYTE */), 2);
+  assert.equal(webglBytesPerPixel(0x190a /* LUMINANCE_ALPHA */, 0x190a, 0x1406 /* FLOAT */), 16);
+  assert.equal(webglBytesPerPixel(0x190a /* LUMINANCE_ALPHA */, 0x190a, 0x140b /* HALF_FLOAT */), 8);
+
+  // 2. CSS @import with blob: URLs (including comments/escapes) is rejected by assertSafeCssDataImages.
+  assert.throws(
+    () => assertSafeCssDataImages('@import url("blob:null/abc");', "CSS"),
+    /blob: URLs/,
+  );
+  assert.throws(
+    () => assertSafeCssDataImages('@\\69 mport /*x*/ "bl\\6f b:null/abc";', "CSS"),
+    /blob: URLs/,
+  );
+  assert.doesNotThrow(() => assertSafeCssDataImages('body { background: #111; }', "CSS"));
+
+  // 3. XML declaration padded past 512 spaces before encoding="..." or oversized/unterminated <?xml fails closed.
+  const paddedXml = `<?xml version="1.0"${" ".repeat(600)}encoding="iso-8859-1"?><svg xmlns="http://www.w3.org/2000/svg"/>`;
+  assert.equal(inspectSvgPayload(new TextEncoder().encode(paddedXml), "image/svg+xml").ok, false);
+  const hugeXmlDecl = `<?xml version="1.0"${" ".repeat(5000)}?><svg xmlns="http://www.w3.org/2000/svg"/>`;
+  assert.equal(inspectSvgPayload(new TextEncoder().encode(hugeXmlDecl), "image/svg+xml").ok, false);
+  const validPaddedXml = `<?xml version="1.0"${" ".repeat(600)}encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg"/>`;
+  assert.equal(inspectSvgPayload(new TextEncoder().encode(validPaddedXml), "image/svg+xml").ok, true);
+
+  // 4. Runtime sandbox check in isolated Node subprocess: text/css Blob inspection, <link href="blob:...">,
+  //    ImageBitmapRenderingContext.transferFromImageBitmap budget retention, and CanvasPattern createPattern budget.
+  const graphicsUrl = pathToFileURL(resolve(process.cwd(), "shared", "graphics-budget.ts")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    const bmBrand = new WeakSet();
+    const ocBrand = new WeakSet();
+    const cvBrand = new WeakSet();
+    const linkBrand = new WeakSet();
+    class FakeImageBitmap {
+      constructor(w, h) { this._w = w; this._h = h; bmBrand.add(this); }
+      get width() { if (!bmBrand.has(this)) throw new TypeError("bad"); return this._w; }
+      get height() { if (!bmBrand.has(this)) throw new TypeError("bad"); return this._h; }
+      close() { if (!bmBrand.has(this)) throw new TypeError("bad"); this._w = 0; this._h = 0; }
+    }
+    class FakeOffscreenCanvas {
+      constructor(w, h) { this._w = w; this._h = h; ocBrand.add(this); }
+      get width() { if (!ocBrand.has(this)) throw new TypeError("bad"); return this._w; }
+      set width(v) { if (!ocBrand.has(this)) throw new TypeError("bad"); this._w = v; }
+      get height() { if (!ocBrand.has(this)) throw new TypeError("bad"); return this._h; }
+      set height(v) { if (!ocBrand.has(this)) throw new TypeError("bad"); this._h = v; }
+      transferToImageBitmap() { return new FakeImageBitmap(this._w, this._h); }
+    }
+    class FakeImageBitmapRenderingContext {
+      constructor() { this.bitmap = null; }
+      transferFromImageBitmap(bm) { this.bitmap = bm; }
+    }
+    class FakeCanvasRenderingContext2D {
+      drawImage() {}
+      createPattern(src, rep) { return { src, rep }; }
+    }
+    class FakeHTMLCanvasElement {
+      constructor(w = 300, h = 150) { this._w = w; this._h = h; cvBrand.add(this); }
+      get width() { if (!cvBrand.has(this)) throw new TypeError("bad"); return this._w; }
+      set width(v) { if (!cvBrand.has(this)) throw new TypeError("bad"); this._w = v; }
+      get height() { if (!cvBrand.has(this)) throw new TypeError("bad"); return this._h; }
+      set height(v) { if (!cvBrand.has(this)) throw new TypeError("bad"); this._h = v; }
+      getContext() { return new FakeCanvasRenderingContext2D(); }
+    }
+    class FakeElement {
+      constructor() { this._attrs = new Map(); }
+      setAttribute(name, val) { this._attrs.set(name, val); }
+      setAttributeNS(_ns, name, val) { this._attrs.set(name, val); }
+    }
+    class FakeHTMLLinkElement extends FakeElement {
+      constructor() { super(); this._rel = "stylesheet"; this._href = ""; linkBrand.add(this); }
+      get rel() { if (!linkBrand.has(this)) throw new TypeError("bad"); return this._rel; }
+      set rel(v) { this._rel = v; }
+      get href() { if (!linkBrand.has(this)) throw new TypeError("bad"); return this._href; }
+      set href(v) { this._href = v; }
+      get imageSrcset() { return ""; }
+      set imageSrcset(_v) {}
+    }
+    class MockBlob {
+      constructor(parts = [], opts = {}) {
+        const chunks = [];
+        for (const p of parts) {
+          if (typeof p === "string") chunks.push(new TextEncoder().encode(p));
+          else if (p instanceof Uint8Array) chunks.push(p);
+          else if (p instanceof MockBlob) chunks.push(p._bytes);
+        }
+        const total = chunks.reduce((s, c) => s + c.byteLength, 0);
+        this._bytes = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) { this._bytes.set(c, off); off += c.byteLength; }
+        this._type = String(opts?.type ?? "");
+      }
+      get size() { return this._bytes.byteLength; }
+      get type() { return this._type; }
+      slice(start = 0, end = this._bytes.byteLength, type = "") {
+        return new MockBlob([this._bytes.slice(start, end)], { type });
+      }
+      async arrayBuffer() { return this._bytes.buffer.slice(this._bytes.byteOffset, this._bytes.byteOffset + this._bytes.byteLength); }
+    }
+    globalThis.Blob = MockBlob;
+    let urlSeq = 0;
+    URL.createObjectURL = () => \`blob:mock/\${++urlSeq}\`;
+    URL.revokeObjectURL = () => {};
+    globalThis.ImageBitmap = FakeImageBitmap;
+    globalThis.OffscreenCanvas = FakeOffscreenCanvas;
+    globalThis.ImageBitmapRenderingContext = FakeImageBitmapRenderingContext;
+    globalThis.CanvasRenderingContext2D = FakeCanvasRenderingContext2D;
+    globalThis.HTMLCanvasElement = FakeHTMLCanvasElement;
+    globalThis.Element = FakeElement;
+    globalThis.HTMLLinkElement = FakeHTMLLinkElement;
+    const { installGraphicsAllocationGuards } = await import(${JSON.stringify(graphicsUrl)});
+    const budgets = installGraphicsAllocationGuards({ maxDim: 4096, maxLiveGraphicsBytes: 128 * 1024 * 1024 });
+
+    // (a) text/css Blob with oversized PNG data URL or @import blob: must be rejected by URL.createObjectURL.
+    const png65k = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]).toString("base64");
+    const evilCssBlob = new Blob([\`body{background-image:url("data:image/png;base64,\${png65k}")}\`], { type: "text/css" });
+    assert.throws(() => URL.createObjectURL(evilCssBlob), /rejected/);
+    const importBlobCss = new Blob(['@import url("blob:null/test");'], { type: "text/css" });
+    assert.throws(() => URL.createObjectURL(importBlobCss), /rejected/);
+    const plainThenSliced = new Blob([\`body{background-image:url("data:image/png;base64,\${png65k}")}\`], { type: "text/plain" });
+    assert.throws(() => URL.createObjectURL(plainThenSliced.slice(0, plainThenSliced.size, "text/css")), /rejected/);
+    assert.throws(() => URL.createObjectURL(new Blob([plainThenSliced], { type: "text/css" })), /rejected/);
+    const benignCssBlob = new Blob(["body { color: white; }"], { type: "text/css" });
+    const benignUrl = URL.createObjectURL(benignCssBlob);
+    assert.ok(benignUrl.startsWith("blob:"));
+    URL.revokeObjectURL(benignUrl);
+
+    // (b) <link href> rejects blob: URLs via both IDL setter and setAttribute.
+    const link = new FakeHTMLLinkElement();
+    assert.throws(() => { link.href = "blob:null/abc"; }, /blob: URLs/);
+    assert.throws(() => link.setAttribute("href", "blob:null/abc"), /blob: URLs/);
+
+    // (c) ImageBitmapRenderingContext.transferFromImageBitmap retains the 64 MiB charge after bm.close().
+    const oc = new OffscreenCanvas(4096, 4096); // 64 MiB
+    const bm = oc.transferToImageBitmap();      // +64 MiB (128 MiB total = at cap)
+    assert.equal(budgets.graphics.liveBytes(), 128 * 1024 * 1024);
+    const ibrCtx = new FakeImageBitmapRenderingContext();
+    ibrCtx.transferFromImageBitmap(bm);         // ownership transfers from bm -> ibrCtx (still 128 MiB)
+    bm.close();                                 // must NOT drop ibrCtx's 64 MiB charge!
+    assert.equal(budgets.graphics.liveBytes(), 128 * 1024 * 1024);
+    assert.throws(() => oc.transferToImageBitmap(), /exceeds maximum budget/);
+    ibrCtx.transferFromImageBitmap(null);       // releases ibrCtx's 64 MiB
+    assert.equal(budgets.graphics.liveBytes(), 64 * 1024 * 1024);
+
+    // (d) CanvasRenderingContext2D.createPattern bills snapshot bytes and blocks unbounded pattern retention.
+    const canvas = new FakeHTMLCanvasElement(4096, 4096);
+    const ctx2d = canvas.getContext("2d"); // charges 64 MiB -> 128 MiB total
+    assert.throws(() => ctx2d.createPattern(canvas, "repeat"), /exceeds maximum budget/);
+    console.log("GRAPHICS_HARDENING_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
+  assert.equal(run.status, 0, `graphics-budget subprocess failed:\n${run.stderr}`);
+  assert.match(run.stdout, /GRAPHICS_HARDENING_OK/);
+});
+
+test("audio-budget rejects MP3/ADTS polyglots and enforces DelayNode channelCountMode='max' 32-channel budget", () => {
+  // 1. Alternating incompatible MPEG headers (MPEG-1 Layer III 32 kHz + MPEG-1 Layer II 44.1 kHz) must be rejected.
+  const altMp3 = new Uint8Array(1440 + 1253);
+  altMp3.set([0xff, 0xfb, 0xe8, 0x00], 0);     // MPEG-1 L3 320 kbps 32 kHz (1440 B)
+  altMp3.set([0xff, 0xfd, 0xe0, 0x00], 1440);  // MPEG-1 L2 384 kbps 44.1 kHz (1253 B)
+  assert.equal(estimateEncodedAudioSamples(altMp3, MAX_UNTRUSTED_AUDIO_SAMPLES, 48000).ok, false);
+
+  // 2. Consistent MPEG frames hiding a 4+ frame ADTS AAC chain inside skipped frame bodies must be rejected.
+  const mp3Poly = new Uint8Array(1440 * 2);
+  mp3Poly.set([0xff, 0xfb, 0xe8, 0x00], 0);
+  mp3Poly.set([0xff, 0xfb, 0xe8, 0x00], 1440);
+  const makeAdtsFrame = (len: number, srIdx = 12, chCfg = 7, idBit = 0): Uint8Array => {
+    const f = new Uint8Array(len);
+    f[0] = 0xff;
+    f[1] = 0xf1 | (idBit << 3);
+    f[2] = (1 << 6) | (srIdx << 2) | ((chCfg >> 2) & 1);
+    f[3] = ((chCfg & 3) << 6) | ((len >> 11) & 3);
+    f[4] = (len >> 3) & 0xff;
+    f[5] = ((len & 7) << 5) | 0x1f;
+    f[6] = 0xfc | 3; // 4 raw data blocks
+    return f;
+  };
+  for (let i = 0; i < 6; i++) {
+    mp3Poly.set(makeAdtsFrame(20, 12, 7, 0), 8 + i * 20);
+  }
+  const mp3PolyRes = estimateEncodedAudioSamples(mp3Poly, MAX_UNTRUSTED_AUDIO_SAMPLES, 48000);
+  assert.equal(mp3PolyRes.ok, false);
+
+  // 3. Alternating MPEG-2/MPEG-4 ADTS headers and ADTS wrapping 4+ MPEG frames must be rejected.
+  const altAdts = new Uint8Array(40);
+  altAdts.set(makeAdtsFrame(20, 4, 2, 0), 0);
+  altAdts.set(makeAdtsFrame(20, 4, 2, 1), 20);
+  assert.equal(estimateEncodedAudioSamples(altAdts, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, false);
+
+  const adtsPoly = new Uint8Array(2048);
+  adtsPoly.set(makeAdtsFrame(1024, 4, 2, 0), 0);
+  adtsPoly.set(makeAdtsFrame(1024, 4, 2, 0), 1024);
+  for (let i = 0; i < 6; i++) {
+    adtsPoly.set([0xff, 0xe3, 0x18, 0x00], 16 + i * 72); // MPEG-2.5 L3 8 kbps 8 kHz (frameSize = 72 B)
+  }
+  assert.equal(estimateEncodedAudioSamples(adtsPoly, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, false);
+
+  // 4. Runtime DelayNode channelCountMode='max' clamping & 32-channel billing in isolated Node subprocess.
+  const audioUrl = pathToFileURL(resolve(process.cwd(), "shared", "audio-budget.ts")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    class FakeAudioNode {
+      constructor() { this._cc = 2; this._ccm = "max"; }
+      get channelCount() { return this._cc; }
+      set channelCount(v) { this._cc = v; }
+      get channelCountMode() { return this._ccm; }
+      set channelCountMode(v) { this._ccm = v; }
+    }
+    class FakeDelayNode extends FakeAudioNode {
+      constructor(_ctx, opts = {}) {
+        super();
+        if (opts.channelCount !== undefined) this._cc = opts.channelCount;
+        if (opts.channelCountMode !== undefined) this._ccm = opts.channelCountMode;
+      }
+    }
+    class FakeBaseAudioContext {
+      constructor() { this.sampleRate = 48000; }
+      createDelay() { return new FakeDelayNode(this); }
+    }
+    globalThis.AudioNode = FakeAudioNode;
+    globalThis.DelayNode = FakeDelayNode;
+    globalThis.BaseAudioContext = FakeBaseAudioContext;
+    const { installAudioAllocationGuards, DELAY_MIN_ACCOUNTED_CHANNELS } = await import(${JSON.stringify(audioUrl)});
+    const budget = installAudioAllocationGuards({ maxSamples: 10_000_000, maxDelaySeconds: 10 });
+    const ctx = new FakeBaseAudioContext();
+    const d1 = ctx.createDelay(5);
+    assert.equal(d1.channelCountMode, "clamped-max", "default createDelay must clamp channelCountMode");
+    assert.equal(d1.channelCount, DELAY_MIN_ACCOUNTED_CHANNELS);
+    assert.equal(budget.liveSamples(), 5 * 48000 * DELAY_MIN_ACCOUNTED_CHANNELS);
+    // Escalating to channelCountMode="max" bills 32 channels (5 * 48000 * 32 = 7.68M <= 10M).
+    d1.channelCountMode = "max";
+    assert.equal(budget.liveSamples(), 5 * 48000 * 32);
+    // A second DelayNode constructed with channelCountMode="max" (5 * 48000 * 32 = 7.68M) exceeds 10M.
+    assert.throws(() => new DelayNode(ctx, { maxDelayTime: 5, channelCountMode: "max" }), /exceeds maximum/);
+    // Switching d1 back to clamped-max releases the extra channels.
+    d1.channelCountMode = "clamped-max";
+    assert.equal(budget.liveSamples(), 5 * 48000 * DELAY_MIN_ACCOUNTED_CHANNELS);
+    const d2 = new DelayNode(ctx, { maxDelayTime: 5 });
+    assert.equal(d2.channelCountMode, "clamped-max");
+    console.log("DELAY_MODE_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
+  assert.equal(run.status, 0, `audio-budget subprocess failed:\n${run.stderr}`);
+  assert.match(run.stdout, /DELAY_MODE_OK/);
 });

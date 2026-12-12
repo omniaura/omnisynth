@@ -138,30 +138,55 @@ const F_HI = 16000;
 const yOf = (hz: number, top: number, h: number) => top + h - 1 - Math.round(((Math.log(hz) - Math.log(F_LO)) / (Math.log(F_HI) - Math.log(F_LO))) * (h - 1));
 
 function drawSpectrogram(cv: Canvas, x0: number, top: number, w: number, h: number, channels: Float32Array[], sampleRate: number, title: string, dbRange = 80): void {
-  const s = spectralFrames([mono(channels)], sampleRate, { columns: true });
-  const cols = s.columns ?? [];
   const binOfRow = new Int32Array(h);
   const binOfRowHi = new Int32Array(h);
-  for (let r = 0; r < h; r++) {
-    const frac = (h - 1 - r) / (h - 1);
-    const hz = Math.exp(Math.log(F_LO) + frac * (Math.log(F_HI) - Math.log(F_LO)));
-    const hzNext = Math.exp(Math.log(F_LO) + ((h - r) / (h - 1)) * (Math.log(F_HI) - Math.log(F_LO)));
-    binOfRow[r] = Math.max(1, Math.round(hz / s.binHz));
-    binOfRowHi[r] = Math.max(binOfRow[r], Math.round(hzNext / s.binHz));
-  }
-  // Column images: max power over frames in each pixel column.
+  const colF0 = new Int32Array(w);
+  const colF1 = new Int32Array(w);
+  const rowMax = new Float32Array(h);
+  // Column images: max power over frames in each pixel column, streamed without retaining full STFT columns.
+  const imgPower = new Float32Array(w * h);
+  let xCursor = 0;
+  spectralFrames([mono(channels)], sampleRate, {
+    skipBands: true,
+    onFrame(f, power, binHz, totalFrames) {
+      if (f === 0) {
+        for (let r = 0; r < h; r++) {
+          const frac = (h - 1 - r) / (h - 1);
+          const hz = Math.exp(Math.log(F_LO) + frac * (Math.log(F_HI) - Math.log(F_LO)));
+          const hzNext = Math.exp(Math.log(F_LO) + ((h - r) / (h - 1)) * (Math.log(F_HI) - Math.log(F_LO)));
+          binOfRow[r] = Math.max(1, Math.round(hz / binHz));
+          binOfRowHi[r] = Math.max(binOfRow[r], Math.round(hzNext / binHz));
+        }
+        for (let x = 0; x < w; x++) {
+          const f0 = Math.floor((x / w) * totalFrames);
+          colF0[x] = f0;
+          colF1[x] = Math.min(totalFrames, Math.max(f0 + 1, Math.floor(((x + 1) / w) * totalFrames)));
+        }
+      }
+      while (xCursor < w && colF1[xCursor] <= f) xCursor++;
+      if (xCursor >= w || colF0[xCursor] > f) return;
+      for (let r = 0; r < h; r++) {
+        let p = 0;
+        const hi = Math.min(binOfRowHi[r], power.length - 1);
+        for (let k = binOfRow[r]; k <= hi; k++) if (power[k] > p) p = power[k];
+        rowMax[r] = p;
+      }
+      for (let x = xCursor; x < w && colF0[x] <= f; x++) {
+        if (f >= colF1[x]) continue;
+        for (let r = 0; r < h; r++) {
+          const idx = r * w + x;
+          if (rowMax[r] > imgPower[idx]) imgPower[idx] = rowMax[r];
+        }
+      }
+    },
+  });
   const img = new Float32Array(w * h);
   let max = -200;
-  for (let x = 0; x < w; x++) {
-    const f0 = Math.floor((x / w) * cols.length);
-    const f1 = Math.max(f0 + 1, Math.floor(((x + 1) / w) * cols.length));
-    for (let r = 0; r < h; r++) {
-      let p = 0;
-      for (let f = f0; f < Math.min(cols.length, f1); f++) for (let k = binOfRow[r]; k <= binOfRowHi[r] && k < cols[f].length; k++) p = Math.max(p, cols[f][k]);
-      const db = p > 1e-20 ? 10 * Math.log10(p) : -200;
-      img[r * w + x] = db;
-      if (db > max) max = db;
-    }
+  for (let i = 0; i < img.length; i++) {
+    const p = imgPower[i];
+    const db = p > 1e-20 ? 10 * Math.log10(p) : -200;
+    img[i] = db;
+    if (db > max) max = db;
   }
   for (let r = 0; r < h; r++) for (let x = 0; x < w; x++) cv.set(x0 + x, top + r, colormap(max > -200 ? (img[r * w + x] - (max - dbRange)) / dbRange : 0)); // silence stays dark
   // Band boundaries and labels.

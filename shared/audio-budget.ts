@@ -947,7 +947,10 @@ const MP3_SR_V1 = [44100, 48000, 32000];
 const MP3_SR_V2 = [22050, 24000, 16000];
 const MP3_SR_V25 = [11025, 12000, 8000];
 
-function parseMpegFrameHeader(b: Uint8Array, pos: number): { frameSize: number; samplesPerFrame: number; channels: number; sampleRate: number } | null {
+function parseMpegFrameHeader(
+  b: Uint8Array,
+  pos: number,
+): { frameSize: number; samplesPerFrame: number; channels: number; sampleRate: number; headerKey: number } | null {
   if (pos + 4 > b.length) return null;
   if (b[pos] !== 0xff || (b[pos + 1] & 0xe0) !== 0xe0) return null;
   const ver = (b[pos + 1] >> 3) & 0x03;
@@ -975,7 +978,9 @@ function parseMpegFrameHeader(b: Uint8Array, pos: number): { frameSize: number; 
       ? (_MathFloor((12 * kbps * 1000) / sr) + pad) * 4
       : _MathFloor(((samplesPerFrame / 8) * kbps * 1000) / sr) + pad;
   if (frameSize < 4) return null;
-  return { frameSize, samplesPerFrame, channels: chMode === 3 ? 1 : 2, sampleRate: sr };
+  // Matches FFmpeg mp3_read_probe consistency mask 0xFFFE0C00 (sync + version + layer + sample rate).
+  const headerKey = (((b[pos] << 24) | (b[pos + 1] << 16) | (b[pos + 2] << 8) | b[pos + 3]) & 0xfffe0c00) >>> 0;
+  return { frameSize, samplesPerFrame, channels: chMode === 3 ? 1 : 2, sampleRate: sr, headerKey };
 }
 
 const ADTS_SAMPLE_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
@@ -1030,7 +1035,7 @@ function hasEmbeddedContainerSignature(b: Uint8Array, pos: number): boolean {
 function parseAdtsFrameHeader(
   b: Uint8Array,
   pos: number,
-): { frameSize: number; samplesPerFrame: number; channels: number; sampleRate: number; pce: boolean } | null {
+): { frameSize: number; samplesPerFrame: number; channels: number; sampleRate: number; pce: boolean; headerKey: number } | null {
   if (pos + 7 > b.length) return null;
   // ADTS syncword 0xFFF with MPEG layer == 00 (bits 1..2 of byte 1 are 0).
   if (b[pos] !== 0xff || (b[pos + 1] & 0xf6) !== 0xf0) return null;
@@ -1046,16 +1051,61 @@ function parseAdtsFrameHeader(
   const blocks = (b[pos + 6] & 0x03) + 1;
   // Low sample rates (<= 24 kHz) may carry HE-AAC SBR (2048 output samples/block); upper-bound conservatively.
   const blockSamples = sampleRate <= 24000 ? 2048 : 1024;
-  return { frameSize, samplesPerFrame: blocks * blockSamples, channels, sampleRate, pce: chCfg === 0 };
+  // Consistency key: MPEG-2/4 ID + layer + profile + sample_rate_index + channel_configuration.
+  const headerKey = (((b[pos + 1] & 0x0e) << 16) | ((b[pos + 2] & 0xfd) << 8) | (b[pos + 3] & 0xc0)) >>> 0;
+  return { frameSize, samplesPerFrame: blocks * blockSamples, channels, sampleRate, pce: chCfg === 0, headerKey };
+}
+
+const POLYGLOT_PROBE_LIMIT_BYTES = 262_144;
+const POLYGLOT_CHAIN_MIN_FRAMES = 4;
+
+function hasEmbeddedAdtsChain(b: Uint8Array, startPos: number): boolean {
+  const limit = _MathMin(b.length, startPos + POLYGLOT_PROBE_LIMIT_BYTES);
+  for (let p = startPos + 1; p + 7 <= limit; p++) {
+    if (b[p] !== 0xff || (b[p + 1] & 0xf6) !== 0xf0) continue;
+    const first = parseAdtsFrameHeader(b, p);
+    if (!first) continue;
+    let cur = p + first.frameSize;
+    let chained = 1;
+    while (chained < POLYGLOT_CHAIN_MIN_FRAMES && cur + 7 <= b.length) {
+      const next = parseAdtsFrameHeader(b, cur);
+      if (!next || next.headerKey !== first.headerKey) break;
+      chained++;
+      cur += next.frameSize;
+    }
+    if (chained >= POLYGLOT_CHAIN_MIN_FRAMES) return true;
+  }
+  return false;
+}
+
+function hasEmbeddedMpegChain(b: Uint8Array, startPos: number): boolean {
+  const limit = _MathMin(b.length, startPos + POLYGLOT_PROBE_LIMIT_BYTES);
+  for (let p = startPos + 1; p + 4 <= limit; p++) {
+    if (b[p] !== 0xff || (b[p + 1] & 0xe0) !== 0xe0) continue;
+    const first = parseMpegFrameHeader(b, p);
+    if (!first) continue;
+    let cur = p + first.frameSize;
+    let chained = 1;
+    while (chained < POLYGLOT_CHAIN_MIN_FRAMES && cur + 4 <= b.length) {
+      const next = parseMpegFrameHeader(b, cur);
+      if (!next || next.headerKey !== first.headerKey) break;
+      chained++;
+      cur += next.frameSize;
+    }
+    if (chained >= POLYGLOT_CHAIN_MIN_FRAMES) return true;
+  }
+  return false;
 }
 
 function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: number): { ok: true; samples: number } | { ok: false; reason: string } {
   const id3 = skipLeadingId3v2Checked(b);
   if (!id3.ok) return id3;
-  let pos = id3.pos;
+  const startPos = id3.pos;
+  let pos = startPos;
   let totalSamples = 0;
   let frames = 0;
   let totalSkipped = 0;
+  let expectedHeaderKey = -1;
   while (pos + 7 <= b.length) {
     const hdr = parseAdtsFrameHeader(b, pos);
     if (hdr) {
@@ -1068,6 +1118,11 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
         }
         // Otherwise treat isolated bytes as non-ADTS so an ID3-prefixed MP3 can fall back cleanly.
       } else {
+        if (expectedHeaderKey < 0) {
+          expectedHeaderKey = hdr.headerKey;
+        } else if (hdr.headerKey !== expectedHeaderKey) {
+          return { ok: false, reason: "inconsistent ADTS AAC stream parameters" };
+        }
         frames++;
         const scale = resampleScale(hdr.sampleRate, targetSampleRate);
         totalSamples += _MathCeil(hdr.samplesPerFrame * hdr.channels * scale);
@@ -1090,6 +1145,9 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
     pos++;
   }
   if (frames === 0) return { ok: false, reason: "no valid ADTS AAC frames found" };
+  if (hasEmbeddedMpegChain(b, startPos)) {
+    return { ok: false, reason: "ambiguous ADTS/MPEG audio polyglot detected" };
+  }
   return { ok: true, samples: totalSamples };
 }
 
@@ -1102,15 +1160,22 @@ function estimateMp3(
 ): { ok: true; samples: number } | { ok: false; reason: string } {
   const id3 = skipLeadingId3v2Checked(b);
   if (!id3.ok) return id3;
-  let pos = id3.pos;
+  const startPos = id3.pos;
+  let pos = startPos;
 
   let totalSamples = 0;
   let frames = 0;
   let skippedNonFrame = 0;
   let totalSkipped = 0;
+  let expectedHeaderKey = -1;
   while (pos + 4 <= b.length) {
     const hdr = parseMpegFrameHeader(b, pos);
     if (hdr) {
+      if (expectedHeaderKey < 0) {
+        expectedHeaderKey = hdr.headerKey;
+      } else if (hdr.headerKey !== expectedHeaderKey) {
+        return { ok: false, reason: "inconsistent MPEG audio stream parameters" };
+      }
       frames++;
       skippedNonFrame = 0;
       const scale = resampleScale(hdr.sampleRate, targetSampleRate);
@@ -1137,6 +1202,9 @@ function estimateMp3(
     pos++;
   }
   if (frames === 0) return { ok: false, reason: "no valid MPEG audio frames found" };
+  if (hasEmbeddedAdtsChain(b, startPos)) {
+    return { ok: false, reason: "ambiguous MPEG/ADTS audio polyglot detected" };
+  }
   return { ok: true, samples: totalSamples };
 }
 
@@ -2570,8 +2638,16 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     return chCount;
   };
 
-  const computeDelaySamples = (maxDelayTime: number, sampleRate: number, channelCount?: number): number => {
+  const computeDelaySamples = (
+    maxDelayTime: number,
+    sampleRate: number,
+    channelCount?: number,
+    channelCountMode?: string,
+  ): number => {
     if (!_isFinite(maxDelayTime) || maxDelayTime <= 0) return 0;
+    if (channelCountMode === "max") {
+      return _MathCeil(maxDelayTime * sampleRate) * 32;
+    }
     const ch =
       channelCount !== undefined && _isFinite(channelCount) && channelCount > 0
         ? _MathMin(32, _MathMax(DELAY_MIN_ACCOUNTED_CHANNELS, _MathFloor(channelCount)))
@@ -2628,15 +2704,19 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const sanitizePeriodicWaveSequence = (value: unknown, label: string): unknown =>
     sanitizeFloat32Sequence(value, maxPeriodicWaveLength, label);
 
-  // --- DelayNode, createDelay, createFeedbackDelay, adjustLength, and AudioNode.channelCount ---
+  // --- DelayNode, createDelay, createFeedbackDelay, adjustLength, and AudioNode.channelCount/Mode ---
 
-  const delayMeta = new _WeakMap<object, { maxDelayTime: number; sampleRate: number }>();
+  type DelayMeta = { maxDelayTime: number; sampleRate: number; channelCount: number; channelCountMode: string };
+  const delayMeta = new _WeakMap<object, DelayMeta>();
+  let origAudioNodeChannelCountSet: ((value: unknown) => void) | undefined;
+  let origAudioNodeChannelCountModeSet: ((value: unknown) => void) | undefined;
 
   if (typeof AudioNode !== "undefined") {
     const ccDesc = _ObjectGetOwnPropertyDescriptor(AudioNode.prototype, "channelCount");
     if (ccDesc?.get && ccDesc.set && ccDesc.configurable !== false) {
       const origGet = ccDesc.get;
       const origSet = ccDesc.set;
+      origAudioNodeChannelCountSet = origSet;
       _ObjectDefineProperty(AudioNode.prototype, "channelCount", {
         configurable: false,
         enumerable: ccDesc.enumerable ?? true,
@@ -2644,18 +2724,48 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           return _ReflectApply(origGet, this, []);
         },
         set(this: AudioNode, value: unknown) {
-          const meta = _ReflectApply(_WeakMapGet, delayMeta, [this]) as
-            | { maxDelayTime: number; sampleRate: number }
-            | undefined;
+          const meta = _ReflectApply(_WeakMapGet, delayMeta, [this]) as DelayMeta | undefined;
           if (!meta) {
             _ReflectApply(origSet, this, [value]);
             return;
           }
           const cc = _Number(value);
-          const nextSamples = computeDelaySamples(meta.maxDelayTime, meta.sampleRate, cc);
+          const nextSamples = computeDelaySamples(meta.maxDelayTime, meta.sampleRate, cc, meta.channelCountMode);
           const update = budget.prepareObjectUpdate(this, nextSamples, "DelayNode");
           try {
             _ReflectApply(origSet, this, [cc]);
+            meta.channelCount = cc;
+            update.commit();
+          } catch (err) {
+            update.rollback();
+            throw err;
+          }
+        },
+      });
+    }
+    const ccmDesc = _ObjectGetOwnPropertyDescriptor(AudioNode.prototype, "channelCountMode");
+    if (ccmDesc?.get && ccmDesc.set && ccmDesc.configurable !== false) {
+      const origModeGet = ccmDesc.get;
+      const origModeSet = ccmDesc.set;
+      origAudioNodeChannelCountModeSet = origModeSet;
+      _ObjectDefineProperty(AudioNode.prototype, "channelCountMode", {
+        configurable: false,
+        enumerable: ccmDesc.enumerable ?? true,
+        get(this: AudioNode) {
+          return _ReflectApply(origModeGet, this, []);
+        },
+        set(this: AudioNode, value: unknown) {
+          const meta = _ReflectApply(_WeakMapGet, delayMeta, [this]) as DelayMeta | undefined;
+          if (!meta) {
+            _ReflectApply(origModeSet, this, [value]);
+            return;
+          }
+          const mode = _String(value);
+          const nextSamples = computeDelaySamples(meta.maxDelayTime, meta.sampleRate, meta.channelCount, mode);
+          const update = budget.prepareObjectUpdate(this, nextSamples, "DelayNode");
+          try {
+            _ReflectApply(origModeSet, this, [mode]);
+            meta.channelCountMode = mode;
             update.commit();
           } catch (err) {
             update.rollback();
@@ -2665,6 +2775,23 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       });
     }
   }
+
+  const clampDefaultDelayChannels = (node: DelayNode): void => {
+    // Web Audio DelayNode defaults to channelCountMode="max", allowing a 32-channel upstream node
+    // to expand the delay line 4x beyond DELAY_MIN_ACCOUNTED_CHANNELS. Clamp defaults to
+    // clamped-max @ DELAY_MIN_ACCOUNTED_CHANNELS so stereo/mono/8ch audio is unaffected while
+    // explicit escalation to "max" or >8 channels is billed accurately.
+    try {
+      if (origAudioNodeChannelCountSet) {
+        _ReflectApply(origAudioNodeChannelCountSet, node, [DELAY_MIN_ACCOUNTED_CHANNELS]);
+      }
+      if (origAudioNodeChannelCountModeSet) {
+        _ReflectApply(origAudioNodeChannelCountModeSet, node, ["clamped-max"]);
+      }
+    } catch {
+      /* ignore if host mock lacks native setters */
+    }
+  };
 
   if (typeof BaseAudioContext !== "undefined") {
     const proto = BaseAudioContext.prototype as BaseAudioContext & {
@@ -2685,12 +2812,16 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             throw new _RangeError(`DelayNode maxDelayTime (${mdt}s) exceeds maximum ${maxDelaySeconds}s.`);
           }
           const sr = readContextSampleRate(this);
-          const samples = computeDelaySamples(mdt, sr);
+          const samples = computeDelaySamples(mdt, sr, DELAY_MIN_ACCOUNTED_CHANNELS, "clamped-max");
           const rollback = budget.reserve(samples, "createDelay");
           try {
             const node = _ReflectApply(origCreateDelay, this, hasArg ? [mdt] : []) as DelayNode;
+            clampDefaultDelayChannels(node);
             budget.commitObject(node, samples, rollback);
-            _ReflectApply(_WeakMapSet, delayMeta, [node, { maxDelayTime: mdt, sampleRate: sr }]);
+            _ReflectApply(_WeakMapSet, delayMeta, [
+              node,
+              { maxDelayTime: mdt, sampleRate: sr, channelCount: DELAY_MIN_ACCOUNTED_CHANNELS, channelCountMode: "clamped-max" },
+            ]);
             return node;
           } catch (err) {
             rollback();
@@ -2709,7 +2840,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         enumerable: cfdDesc.enumerable ?? true,
         value(this: BaseAudioContext) {
           const sr = readContextSampleRate(this);
-          const samples = computeDelaySamples(1, sr);
+          const samples = computeDelaySamples(1, sr, DELAY_MIN_ACCOUNTED_CHANNELS, "clamped-max");
           const rollback = budget.reserve(samples, "createFeedbackDelay");
           try {
             const node = _ReflectApply(origCreateFeedbackDelay, this, arguments) as DelayNode;
@@ -2717,8 +2848,12 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               if (budget.objectSamples(node) > 0) {
                 rollback();
               } else {
+                clampDefaultDelayChannels(node);
                 budget.commitObject(node, samples, rollback);
-                _ReflectApply(_WeakMapSet, delayMeta, [node, { maxDelayTime: 1, sampleRate: sr }]);
+                _ReflectApply(_WeakMapSet, delayMeta, [
+                  node,
+                  { maxDelayTime: 1, sampleRate: sr, channelCount: DELAY_MIN_ACCOUNTED_CHANNELS, channelCountMode: "clamped-max" },
+                ]);
               }
             } else {
               rollback();
@@ -2893,6 +3028,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         let mdt = 1;
         let chCount: number | undefined;
         let fwd: unknown[];
+        let mode = "clamped-max";
         const rawOpts = argArray[1];
         if (argArray.length >= 2 && rawOpts != null && typeof rawOpts === "object") {
           const rec = rawOpts as Record<string, unknown>;
@@ -2906,16 +3042,35 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           }
           if (rec.delayTime !== undefined) clean.delayTime = _Number(rec.delayTime);
           chCount = sanitizeAudioNodeOptions(rec, clean);
+          if (clean.channelCountMode !== undefined) {
+            mode = clean.channelCountMode as string;
+          } else {
+            clean.channelCountMode = "clamped-max";
+          }
+          if (clean.channelCount === undefined && mode !== "max") {
+            clean.channelCount = DELAY_MIN_ACCOUNTED_CHANNELS;
+            chCount = DELAY_MIN_ACCOUNTED_CHANNELS;
+          }
+          fwd = [ctx, clean];
+        } else if (argArray.length < 2 || rawOpts === undefined) {
+          const clean = _ObjectCreate(null) as Record<string, unknown>;
+          clean.channelCount = DELAY_MIN_ACCOUNTED_CHANNELS;
+          clean.channelCountMode = "clamped-max";
+          chCount = DELAY_MIN_ACCOUNTED_CHANNELS;
           fwd = [ctx, clean];
         } else {
-          fwd = argArray.length >= 2 ? [ctx, rawOpts] : [ctx];
+          fwd = [ctx, rawOpts];
         }
-        const samples = computeDelaySamples(mdt, sr, chCount);
+        const effectiveCh = chCount ?? DELAY_MIN_ACCOUNTED_CHANNELS;
+        const samples = computeDelaySamples(mdt, sr, effectiveCh, mode);
         const rollback = budget.reserve(samples, "DelayNode");
         try {
           const node = _ReflectConstruct(target, fwd, nt) as DelayNode;
           budget.commitObject(node, samples, rollback);
-          _ReflectApply(_WeakMapSet, delayMeta, [node, { maxDelayTime: mdt, sampleRate: sr }]);
+          _ReflectApply(_WeakMapSet, delayMeta, [
+            node,
+            { maxDelayTime: mdt, sampleRate: sr, channelCount: effectiveCh, channelCountMode: mode },
+          ]);
           return node;
         } catch (err) {
           rollback();

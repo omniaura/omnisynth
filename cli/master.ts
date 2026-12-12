@@ -511,15 +511,18 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
   let capped = false;
   for (let pass = 0; pass < 3; pass++) {
     const cur = round(integratedLoudness(channels, sampleRate), 2);
+    if (!Number.isFinite(cur)) break;
     let step = round(lufsTarget - cur, 2);
-    const over = truePeakDb(channels) + step - ceiling;
+    if (!Number.isFinite(step)) break;
+    const peakDb = truePeakDb(channels);
+    const over = Number.isFinite(peakDb) ? peakDb + step - ceiling : -Infinity;
     const allowance = Math.max(0, clipMax - clipperDb) + Math.max(0, limitBudget - limiterDb);
-    if (over > allowance) {
+    if (Number.isFinite(over) && over > allowance) {
       const allowed = round(step - (over - allowance), 2);
       if (allowed < step) capped = true;
       step = allowed;
     }
-    if (Math.abs(step) < 0.05 && pass > 0) break;
+    if (!Number.isFinite(step) || (Math.abs(step) < 0.05 && pass > 0)) break;
     const g = Math.pow(10, step / 20);
     for (const c of channels) for (let i = 0; i < c.length; i++) c[i] *= g;
     for (const p of post) for (let i = 0; i < p.length; i++) p[i] *= g;

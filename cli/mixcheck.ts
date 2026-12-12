@@ -159,12 +159,6 @@ export interface MixcheckReport {
 export const MAX_STEMS = 64;
 export const MAX_STEMS_MANIFEST_BYTES = 1024 * 1024;
 
-function arrayMin(v: number[], fallback = Infinity): number {
-  let m = fallback;
-  for (let i = 0; i < v.length; i++) if (v[i] < m) m = v[i];
-  return m;
-}
-
 function arrayMax(v: number[], fallback = -Infinity): number {
   let m = fallback;
   for (let i = 0; i < v.length; i++) if (v[i] > m) m = v[i];
@@ -283,28 +277,6 @@ function medianDecayMs(x: Float32Array, sampleRate: number): number {
   return decays.length ? median(decays) : 1000;
 }
 
-/** Energy-weighted spectral flatness over 100 Hz–8 kHz: drums and noise ≳ 0.02, pitched parts ≲ 0.005. */
-function flatness(sp: SpectralFrames): number {
-  const lo = Math.max(1, Math.round(100 / sp.binHz));
-  const hi = Math.min(sp.size / 2, Math.round(8000 / sp.binHz));
-  if (hi <= lo) return 0;
-  let num = 0;
-  let den = 0;
-  for (const col of sp.columns ?? []) {
-    let e = 0;
-    let lg = 0;
-    for (let k = lo; k < hi; k++) {
-      const p = col[k] + 1e-14;
-      e += p;
-      lg += Math.log(p);
-    }
-    const n = hi - lo;
-    num += (Math.exp(lg / n) / (e / n)) * e;
-    den += e;
-  }
-  return den > 0 ? num / den : 0;
-}
-
 /**
  * Share of low-band hits within ±1 semitone of the median pitch: a kick drum hits one pitch
  * every time, a bass line moves. Pitch per hit = the strongest 35–200 Hz peak of a 16384-point
@@ -348,7 +320,7 @@ export function lowHitPitches(x: Float32Array, sampleRate: number): Array<{ t: n
 function classify(name: string, channels: Float32Array[], sampleRate: number, spec: SpectralFrames): StemRole {
   const m = mono(channels);
   const shares = bandShares(spec);
-  const flat = spec.flatness ?? flatness(spectralFrames([m], sampleRate, { columns: true }));
+  const flat = spec.flatness ?? spectralFrames([m], sampleRate, { flatness: true, skipBands: true }).flatness ?? 0;
   const c = centroid(spec);
   const lufs = loudnessStats(channels, sampleRate).integratedLufs;
   const low = shares.sub + shares.low;
@@ -492,22 +464,42 @@ function flamClusters(grid: WindowGrid, events: Array<{ t: number; ms: number }>
     return g.length / span >= 0.5 && median(gaps.map((v) => Math.abs(v - m))) <= 3;
   });
   // Merge groups that share a gap bucket and overlap in time.
-  const merged: Array<Array<{ t: number; ms: number }>> = [];
+  type FlamCluster = { events: Array<{ t: number; ms: number }>; lo: number; hi: number };
+  const merged: FlamCluster[] = [];
+  const byGap = new Map<number, FlamCluster[]>();
   for (const g of strong.sort((a, b) => a[0].t - b[0].t)) {
     const gap = Math.round(median(g.map((e) => e.ms)) / 10);
-    const lo = arrayMin(g.map((e) => e.t));
-    const hi = arrayMax(g.map((e) => e.t));
-    const into = merged.find((m) => {
-      const mt = m.map((e) => e.t);
-      return Math.round(median(m.map((e) => e.ms)) / 10) === gap && arrayMin(mt) <= hi + grid.seconds && arrayMax(mt) >= lo - grid.seconds;
-    });
-    if (into) into.push(...g);
-    else merged.push([...g]);
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const e of g) {
+      if (e.t < lo) lo = e.t;
+      if (e.t > hi) hi = e.t;
+    }
+    const bucket = byGap.get(gap);
+    let into: FlamCluster | undefined;
+    if (bucket) {
+      for (let i = bucket.length - 1; i >= 0; i--) {
+        const c = bucket[i];
+        if (c.lo <= hi + grid.seconds && c.hi >= lo - grid.seconds) {
+          into = c;
+          break;
+        }
+      }
+    }
+    if (into) {
+      into.events.push(...g);
+      if (lo < into.lo) into.lo = lo;
+      if (hi > into.hi) into.hi = hi;
+    } else {
+      const cluster: FlamCluster = { events: [...g], lo, hi };
+      merged.push(cluster);
+      if (bucket) bucket.push(cluster);
+      else byGap.set(gap, [cluster]);
+    }
   }
   // Many positions at once is texture (crackle, rolls), not two layers flamming.
-  return merged.filter((g) => new Set(g.map((e) => step(e.t))).size <= 4).map((g) => {
-    const ts = g.map((e) => e.t);
-    return { from: windowIndex(grid, arrayMin(ts)), to: windowIndex(grid, arrayMax(ts)), events: g.sort((a, b) => a.t - b.t), positions: [...new Set(g.map((e) => step(e.t)))].sort((a, b) => a - b) };
+  return merged.filter((c) => new Set(c.events.map((e) => step(e.t))).size <= 4).map((c) => {
+    return { from: windowIndex(grid, c.lo), to: windowIndex(grid, c.hi), events: c.events.sort((a, b) => a.t - b.t), positions: [...new Set(c.events.map((e) => step(e.t)))].sort((a, b) => a - b) };
   });
 }
 
@@ -699,42 +691,62 @@ function maskingRuns(stems: StemSpec[], grid: WindowGrid): MaskingRun[] {
  */
 export function bassHarmonicSupport(x: Float32Array, sampleRate: number): number | null {
   if (!Number.isFinite(sampleRate) || sampleRate <= 0 || x.length === 0) return null;
-  const sp = spectralFrames([x], sampleRate, { columns: true });
-  const cols = sp.columns ?? [];
-  const lo = Math.max(1, Math.ceil(40 / sp.binHz));
-  const hi = Math.min(sp.size / 2 - 1, Math.floor(150 / sp.binHz));
-  if (hi < lo) return null;
-  const energy = cols.map((c) => {
-    let e = 0;
-    for (let k = lo; k <= hi; k++) e += c[k];
-    return e;
-  });
-  // A loop, not Math.max(...energy): long files exceed the engine's argument limit.
+  let energy: Float64Array | null = null;
+  let ratio: Float64Array | null = null;
+  let validRange = true;
   let maxE = 0;
-  for (const e of energy) if (e > maxE) maxE = e;
-  if (maxE <= 0) return null;
-  const vals: number[] = [];
-  cols.forEach((c, f) => {
-    if (energy[f] < maxE * 1e-3) return;
-    let kb = lo;
-    for (let k = lo; k <= hi; k++) if (c[k] > c[kb]) kb = k;
-    const a = c[kb - 1] ?? 0;
-    const b = c[kb];
-    const d = c[kb + 1] ?? 0;
-    const den = a - 2 * b + d;
-    const f0 = (kb + (den < 0 ? (0.5 * (a - d)) / den : 0)) * sp.binHz;
-    const fund = a + b + d;
-    let harm = 0;
-    for (let n = 2; n <= 8; n++) {
-      const hz = n * f0;
-      if (hz < 280 || hz > 1200) continue;
-      const k = Math.round(hz / sp.binHz);
-      if (k < 0 || k >= c.length) continue;
-      harm += Math.max(c[k - 1] ?? 0, c[k] ?? 0, c[k + 1] ?? 0);
-    }
-    // Floor at -60 dB: no harmonics at all is "none", not a log of zero.
-    if (fund > 0) vals.push(Math.max(-60, 10 * Math.log10(Math.max(harm, 1e-20) / fund)));
+  let lo = 1;
+  let hi = 0;
+  let totalFrames = 0;
+  spectralFrames([x], sampleRate, {
+    skipBands: true,
+    onFrame(f, c, binHz, count) {
+      if (f === 0) {
+        totalFrames = count;
+        lo = Math.max(1, Math.ceil(40 / binHz));
+        hi = Math.min(c.length - 1, Math.floor(150 / binHz));
+        if (hi < lo) {
+          validRange = false;
+          return;
+        }
+        energy = new Float64Array(count);
+        ratio = new Float64Array(count).fill(Number.NaN);
+      }
+      if (!validRange || !energy || !ratio) return;
+      let e = 0;
+      let kb = lo;
+      for (let k = lo; k <= hi; k++) {
+        const v = c[k];
+        e += v;
+        if (v > c[kb]) kb = k;
+      }
+      energy[f] = e;
+      if (e > maxE) maxE = e;
+      const a = c[kb - 1] ?? 0;
+      const b = c[kb];
+      const d = c[kb + 1] ?? 0;
+      const den = a - 2 * b + d;
+      const f0 = (kb + (den < 0 ? (0.5 * (a - d)) / den : 0)) * binHz;
+      const fund = a + b + d;
+      if (fund <= 0) return;
+      let harm = 0;
+      for (let n = 2; n <= 8; n++) {
+        const hz = n * f0;
+        if (hz < 280 || hz > 1200) continue;
+        const k = Math.round(hz / binHz);
+        if (k < 0 || k >= c.length) continue;
+        harm += Math.max(c[k - 1] ?? 0, c[k] ?? 0, c[k + 1] ?? 0);
+      }
+      // Floor at -60 dB: no harmonics at all is "none", not a log of zero.
+      ratio[f] = Math.max(-60, 10 * Math.log10(Math.max(harm, 1e-20) / fund));
+    },
   });
+  if (!validRange || !energy || !ratio || maxE <= 0) return null;
+  const threshold = maxE * 1e-3;
+  const vals: number[] = [];
+  for (let f = 0; f < totalFrames; f++) {
+    if (energy[f] >= threshold && Number.isFinite(ratio[f])) vals.push(ratio[f]);
+  }
   return vals.length >= 10 ? round(median(vals), 1) : null;
 }
 
@@ -944,7 +956,8 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
     }
   }
   if (kickPunch !== null && buried.length >= Math.max(2, grid.windows.length * 0.2)) {
-    const r = runs(grid.windows.map((_, i) => buried.includes(i)));
+    const buriedSet = new Set(buried);
+    const r = runs(grid.windows.map((_, i) => buriedSet.has(i)));
     const longest = r.sort((x, y) => y[1] - y[0] - (x[1] - x[0]))[0];
     add({
       kind: "kick-bass",

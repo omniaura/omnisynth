@@ -1572,3 +1572,131 @@ test("parseCritique runs in linear time on unclosed code fences, and describePcm
   assert.ok(bridgeSrc.includes("dittoConfigDir: process.env.DITTO_CONFIG_DIR"), "electron/bridge.ts must pass DITTO_CONFIG_DIR into attachment policy");
   assert.equal(/case "describe":[\s\S]{0,160}mode:\s*"normalize"/.test(cliMainSrc), false, "cli/main.ts describe must not decode with unbounded normalize mode");
 });
+
+test("streaming spectralFrames avoids column OOM in bassHarmonicSupport/writeMixcheckPng, mixcheck stays linear, cachedFetch enforces maxBytes, listen redacts Gemini empty-reply errors, and master guards non-finite loudness", async () => {
+  const { spectralFrames } = await import("../spectrum.ts");
+  const { bassHarmonicSupport, mixcheck } = await import("../mixcheck.ts");
+  const { writeMixcheckPng } = await import("../png.ts");
+  const { master } = await import("../master.ts");
+  const { cachedFetch, PolicyError, readCache } = await import("../samples.ts");
+  const { listen } = await import("../listen.ts");
+  const { createServer } = await import("node:http");
+
+  // 1. spectralFrames({ skipBands: true, onFrame }) streams with zero retained columns/bands and matches bassHarmonicSupport.
+  const sr = 48000;
+  const n = sr * 2;
+  const bassSig = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / sr;
+    bassSig[i] = 0.6 * Math.sin(2 * Math.PI * 80 * t) + 0.25 * Math.sin(2 * Math.PI * 320 * t);
+  }
+  let streamedFrames = 0;
+  const streamed = spectralFrames([bassSig], sr, {
+    skipBands: true,
+    onFrame() {
+      streamedFrames++;
+    },
+  });
+  assert.ok(streamedFrames > 10);
+  assert.equal(streamed.band.length, 0);
+  assert.equal(streamed.third.length, 0);
+  assert.equal(streamed.columns, undefined);
+  const support = bassHarmonicSupport(bassSig, sr);
+  assert.ok(support !== null && Number.isFinite(support) && support > -20 && support < 0, `unexpected bassHarmonicSupport: ${support}`);
+
+  // 2. writeMixcheckPng streams spectrograms without columns:true and emits a valid PNG.
+  const pngDir = makeTempDir("omnisynth-png-stream-");
+  try {
+    const report = mixcheck({ channels: [bassSig, bassSig], sampleRate: sr, name: "bass.wav", path: "bass.wav" }, { bpm: 120 });
+    const pngPath = join(pngDir, "mixcheck.png");
+    writeMixcheckPng(pngPath, [bassSig, bassSig], sr, report);
+    const pngBytes = readFileSync(pngPath);
+    assert.deepEqual([...pngBytes.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  } finally {
+    rmSync(pngDir, { recursive: true, force: true });
+  }
+  const mixcheckSrc = readFileSync(resolve(process.cwd(), "cli", "mixcheck.ts"), "utf8");
+  const pngSrc = readFileSync(resolve(process.cwd(), "cli", "png.ts"), "utf8");
+  assert.equal(mixcheckSrc.includes("columns: true"), false, "cli/mixcheck.ts must not retain full STFT columns");
+  assert.equal(pngSrc.includes("columns: true"), false, "cli/png.ts must not retain full STFT columns");
+  assert.equal(mixcheckSrc.includes("buried.includes("), false, "cli/mixcheck.ts must use Set lookup instead of O(W^2) buried.includes()");
+
+  // 3. master() breaks cleanly instead of propagating NaN when HPF pushes a sub-bass signal below -70 LUFS.
+  const sub = new Float32Array(sr * 2);
+  for (let i = 0; i < sub.length; i++) sub[i] = 0.02 * Math.sin(2 * Math.PI * 10 * (i / sr));
+  const subCopy = new Float32Array(sub);
+  const mRes = master([sub, subCopy], sr, { target: "phone" });
+  assert.equal(Number.isFinite(mRes.gainDb), true, `master() produced non-finite gainDb: ${mRes.gainDb}`);
+  assert.equal(Number.isNaN(sub[1000]), false, "master() must not corrupt audio samples to NaN");
+  assert.equal(Number.isNaN(mRes.plan.post[0][1000]), false, "master() must not corrupt stem post-gain envelope to NaN");
+
+  // 4. cachedFetch/readCache enforces caller-specified opts.maxBytes on disk cache hits.
+  const cacheTmp = makeTempDir("omnisynth-cache-maxbytes-");
+  const prevCacheEnv = process.env.OMNISYNTH_CACHE_DIR;
+  let srv: ReturnType<typeof createServer> | null = null;
+  try {
+    process.env.OMNISYNTH_CACHE_DIR = cacheTmp;
+    const payload = Buffer.alloc(4096, 0x41);
+    srv = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.end(payload);
+    });
+    await new Promise<void>((ok) => srv!.listen(0, "127.0.0.1", () => ok()));
+    const addr = srv.address() as { port: number };
+    const url = `http://127.0.0.1:${addr.port}/sample.bin`;
+    const stats = { hits: 0, misses: 0, failures: [] as string[], cacheWarnings: [] as string[] };
+    const first = await cachedFetch(url, false, stats, { allowInternal: true });
+    assert.equal(first.body.byteLength, 4096);
+    first.release?.();
+    assert.throws(() => readCache(url, undefined, 1024), PolicyError);
+    await assert.rejects(() => cachedFetch(url, true, stats, { allowInternal: true, maxBytes: 1024 }), PolicyError);
+  } finally {
+    if (srv) await new Promise<void>((ok) => srv!.close(() => ok()));
+    if (prevCacheEnv === undefined) delete process.env.OMNISYNTH_CACHE_DIR;
+    else process.env.OMNISYNTH_CACHE_DIR = prevCacheEnv;
+    rmSync(cacheTmp, { recursive: true, force: true });
+  }
+
+  // 5. Gemini empty-response error path redacts API key and bounds oversized usageMetadata/promptFeedback.
+  const fakeGemKey = ["AIza", "FakeGeminiKey", "9876543210"].join("_");
+  const prevGemKey = process.env.GEMINI_API_KEY;
+  const prevGemBase = process.env.OMNISYNTH_GEMINI_BASE;
+  let gemSrv: ReturnType<typeof createServer> | null = null;
+  try {
+    gemSrv = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          candidates: [{ finishReason: `STOP_${fakeGemKey}` }],
+          usageMetadata: { blob: `${fakeGemKey}_${"X".repeat(5000)}` },
+          promptFeedback: { blockReason: `${fakeGemKey}_${"Y".repeat(5000)}` },
+        }),
+      );
+    });
+    await new Promise<void>((ok) => gemSrv!.listen(0, "127.0.0.1", () => ok()));
+    const gemAddr = gemSrv.address() as { port: number };
+    process.env.GEMINI_API_KEY = fakeGemKey;
+    process.env.OMNISYNTH_GEMINI_BASE = `http://127.0.0.1:${gemAddr.port}`;
+    await assert.rejects(
+      () =>
+        listen({
+          file: "test.wav",
+          durationSec: 2,
+          clips: [{ label: "full", description: "full clip", format: "wav", data: Buffer.from("RIFF") }],
+          via: "gemini",
+        }),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.equal(msg.includes(fakeGemKey), false, "Gemini empty-response error must redact API key");
+        assert.ok(msg.length < 1000, `Gemini empty-response error must be bounded (got ${msg.length} chars)`);
+        return true;
+      },
+    );
+  } finally {
+    if (gemSrv) await new Promise<void>((ok) => gemSrv!.close(() => ok()));
+    if (prevGemKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGemKey;
+    if (prevGemBase === undefined) delete process.env.OMNISYNTH_GEMINI_BASE;
+    else process.env.OMNISYNTH_GEMINI_BASE = prevGemBase;
+  }
+});

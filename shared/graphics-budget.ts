@@ -375,19 +375,14 @@ export function createByteBudget(opts: {
  */
 export function webglBytesPerPixel(internalformat: number, format?: number, type?: number): number {
   switch (internalformat) {
-    // 1-byte formats
-    case 0x1906: // ALPHA
-    case 0x1909: // LUMINANCE
-    case 0x1903: // RED
+    // 1-byte sized formats
     case 0x8229: // R8
     case 0x8f94: // R8_SNORM
     case 0x8231: // R8I
     case 0x8232: // R8UI
     case 0x8d48: // STENCIL_INDEX8
       return 1;
-    // 2-byte formats
-    case 0x190a: // LUMINANCE_ALPHA
-    case 0x8227: // RG
+    // 2-byte sized formats
     case 0x822b: // RG8
     case 0x8f95: // RG8_SNORM
     case 0x8237: // RG8I
@@ -447,6 +442,28 @@ export function webglBytesPerPixel(internalformat: number, format?: number, type
     case 0x8d83: // RGB32I
     case 0x8d71: // RGB32UI
       return 16;
+    // Unsized 1-channel formats (`ALPHA` / `LUMINANCE` / `RED`): depend on `type`
+    // (ANGLE/Metal expand unsized float/half-float textures up to RGBA32F/RGBA16F).
+    case 0x1906: // ALPHA
+    case 0x1909: // LUMINANCE
+    case 0x1903: // RED
+      if (type === 0x1406 /* FLOAT */ || type === 0x1405 /* UNSIGNED_INT */ || type === 0x1404 /* INT */) {
+        return 16;
+      }
+      if (type === 0x140b /* HALF_FLOAT */ || type === 0x8d61 /* HALF_FLOAT_OES */ || type === 0x1403 /* UNSIGNED_SHORT */) {
+        return 8;
+      }
+      return 1;
+    // Unsized 2-channel formats (`LUMINANCE_ALPHA` / `RG`): depend on `type`.
+    case 0x190a: // LUMINANCE_ALPHA
+    case 0x8227: // RG
+      if (type === 0x1406 /* FLOAT */ || type === 0x1405 /* UNSIGNED_INT */ || type === 0x1404 /* INT */) {
+        return 16;
+      }
+      if (type === 0x140b /* HALF_FLOAT */ || type === 0x8d61 /* HALF_FLOAT_OES */ || type === 0x1403 /* UNSIGNED_SHORT */) {
+        return 8;
+      }
+      return 2;
     // Unsized WebGL1 internalformats (`RGB` / `RGBA`): depend on `type`.
     case 0x1907: // RGB
     case 0x1908: // RGBA
@@ -903,12 +920,16 @@ function extractMimeCharset(mimeOrMeta: string | null | undefined): string | nul
 }
 
 function inspectXmlDeclaredEncoding(text: string): { ok: true } | { ok: false; reason: string } {
-  const head = _ReflectApply(_StringSlice, text, [0, 512]) as string;
+  const MAX_XML_DECL_CHARS = 4096;
+  const head = _ReflectApply(_StringSlice, text, [0, MAX_XML_DECL_CHARS]) as string;
   const lower = _ReflectApply(_StringToLowerCase, head, []) as string;
   const xmlIdx = _ReflectApply(_StringIndexOf, lower, ["<?xml"]) as number;
   if (xmlIdx < 0) return { ok: true };
   const closeIdx = _ReflectApply(_StringIndexOf, lower, ["?>", xmlIdx + 5]) as number;
-  const decl = closeIdx >= 0 ? (_ReflectApply(_StringSlice, lower, [xmlIdx + 5, closeIdx]) as string) : (_ReflectApply(_StringSlice, lower, [xmlIdx + 5]) as string);
+  if (closeIdx < 0) {
+    return { ok: false, reason: "SVG payload has oversized or unterminated XML declaration" };
+  }
+  const decl = _ReflectApply(_StringSlice, lower, [xmlIdx + 5, closeIdx]) as string;
   const encIdx = _ReflectApply(_StringIndexOf, decl, ["encoding"]) as number;
   if (encIdx < 0) return { ok: true };
   let p = encIdx + 8;
@@ -1873,11 +1894,65 @@ export function extractCssDataUrls(cssText: string): string[] {
   return out;
 }
 
+function stripCssComments(cssText: string): string {
+  const len = cssText.length;
+  let out = "";
+  let segStart = 0;
+  let i = 0;
+  while (i < len) {
+    const ch = _ReflectApply(_StringCharCodeAt, cssText, [i]) as number;
+    if (ch === 0x2f && i + 1 < len && (_ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number) === 0x2a) {
+      if (i > segStart) out += _ReflectApply(_StringSlice, cssText, [segStart, i]) as string;
+      i += 2;
+      while (i < len) {
+        if (
+          (_ReflectApply(_StringCharCodeAt, cssText, [i]) as number) === 0x2a &&
+          i + 1 < len &&
+          (_ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number) === 0x2f
+        ) {
+          i += 2;
+          break;
+        }
+        i++;
+      }
+      segStart = i;
+      continue;
+    }
+    i++;
+  }
+  if (len > segStart) out += _ReflectApply(_StringSlice, cssText, [segStart, len]) as string;
+  return out;
+}
+
+function hasBlockedCssBlobImport(cssText: string): boolean {
+  const decommented = stripCssComments(cssText);
+  const unescaped = (_ReflectApply(_StringIndexOf, decommented, ["\\"]) as number) >= 0 ? unescapeCssText(decommented) : decommented;
+  let stripped = "";
+  let segStart = 0;
+  for (let i = 0; i < unescaped.length; i++) {
+    const ch = _ReflectApply(_StringCharCodeAt, unescaped, [i]) as number;
+    if (ch <= 0x1f) {
+      if (i > segStart) stripped += _ReflectApply(_StringSlice, unescaped, [segStart, i]) as string;
+      segStart = i + 1;
+    }
+  }
+  if (unescaped.length > segStart) stripped += _ReflectApply(_StringSlice, unescaped, [segStart, unescaped.length]) as string;
+  const lower = _ReflectApply(_StringToLowerCase, stripped, []) as string;
+  return (
+    (_ReflectApply(_StringIndexOf, lower, ["@import"]) as number) >= 0 &&
+    (_ReflectApply(_StringIndexOf, lower, ["blob:"]) as number) >= 0
+  );
+}
+
 /**
  * Synchronously validate that a CSS string contains no oversized or unsupported raster
- * `data:` image URLs (blocking DOM/CSS rasterization bombs before Blink decodes them).
+ * `data:` image URLs or `@import` `blob:` stylesheet loads (blocking DOM/CSS rasterization
+ * and SVG bombs before Blink decodes them).
  */
 export function assertSafeCssDataImages(cssText: string, label = "CSS image", maxDim = MAX_SURFACE_DIM): void {
+  if (hasBlockedCssBlobImport(cssText)) {
+    throw new _RangeError(`${label} rejected: @import with blob: URLs is not permitted.`);
+  }
   const urls = extractCssDataUrls(cssText);
   if (urls.length === 0) return;
   const maxPixels = maxDim * maxDim;
@@ -2611,6 +2686,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     ]) as Promise<Uint8Array>;
   };
 
+  const origLinkRelGet =
+    typeof HTMLLinkElement !== "undefined" ? _ObjectGetOwnPropertyDescriptor(HTMLLinkElement.prototype, "rel")?.get : undefined;
+  const isNativeLinkElement = (el: unknown): boolean => hasNativeGetter(el, origLinkRelGet);
+
   const assertSafeDataImageUrl = (rawUrl: string, label: string): void => {
     const normalized = stripWhatwgUrlControls(rawUrl);
     const lower = _ReflectApply(_StringToLowerCase, normalized, []) as string;
@@ -2634,6 +2713,15 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const check = isRasterBytesWithinLimit(decoded.bytes, true);
     if (!check.ok) {
       throw new _RangeError(`${label} rejected: ${check.reason}.`);
+    }
+  };
+
+  const assertSafeLinkHrefUrl = (rawUrl: string, label: string): void => {
+    assertSafeDataImageUrl(rawUrl, label);
+    const normalized = stripWhatwgUrlControls(rawUrl);
+    const lower = _ReflectApply(_StringToLowerCase, normalized, []) as string;
+    if (_ReflectApply(_StringStartsWith, lower, ["blob:"]) as boolean) {
+      throw new _RangeError(`${label} rejected: blob: URLs are not permitted on <link> elements.`);
     }
   };
 
@@ -2720,45 +2808,113 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     source: unknown,
     label: string,
     preReadDims?: [number, number] | null,
-  ): void => {
+  ): [number, number] | null => {
     // SVGImageElement does not expose naturalWidth/naturalHeight and can rasterize arbitrary oversized SVGs even
     // when its own width/height attributes are omitted (0x0), so reject SVGImageElement sources fail-closed.
     if (isNativeSvgImage(source)) {
       throw new _RangeError(`${label} does not allow SVGImageElement sources.`);
     }
     const srcDims = preReadDims !== undefined ? preReadDims : readBitmapSourceDims(source);
-    if (!srcDims) return;
+    if (!srcDims) return null;
     if (srcDims[0] * srcDims[1] > maxSourcePixels || srcDims[0] > maxDim * 4 || srcDims[1] > maxDim * 4) {
       throw new _RangeError(
         `${label} source (${srcDims[0]}x${srcDims[1]}) exceeds maximum rasterization area.`,
       );
     }
+    return srcDims;
   };
 
-  const capContextImageSourceMethod = (proto: object | undefined, method: "drawImage" | "createPattern") => {
+  const capContextDrawImage = (proto: object | undefined) => {
     if (!proto) return;
-    const desc = _ObjectGetOwnPropertyDescriptor(proto, method);
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, "drawImage");
     if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
     const orig = desc.value as (...args: unknown[]) => unknown;
-    _ObjectDefineProperty(proto, method, {
+    _ObjectDefineProperty(proto, "drawImage", {
       configurable: false,
       writable: false,
       enumerable: desc.enumerable ?? true,
       value(this: unknown, ...args: unknown[]) {
         if (args.length >= 1) {
-          assertSourceAreaWithinLimit(args[0], method);
+          assertSourceAreaWithinLimit(args[0], "drawImage");
         }
         return _ReflectApply(orig, this, args);
       },
     });
   };
+  const capContextCreatePattern = (proto: object | undefined) => {
+    if (!proto) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, "createPattern");
+    if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+    const orig = desc.value as (...args: unknown[]) => unknown;
+    _ObjectDefineProperty(proto, "createPattern", {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable ?? true,
+      value(this: unknown, ...args: unknown[]) {
+        const srcDims = args.length >= 1 ? assertSourceAreaWithinLimit(args[0], "createPattern") : null;
+        const bytes = srcDims ? srcDims[0] * srcDims[1] * 4 : 0;
+        const rollback = graphicsBudget.reserve(bytes, "createPattern");
+        try {
+          const pattern = _ReflectApply(orig, this, args);
+          if (pattern && typeof pattern === "object") {
+            graphicsBudget.commit(pattern, bytes, rollback);
+          } else {
+            rollback();
+          }
+          return pattern;
+        } catch (err) {
+          rollback();
+          throw err;
+        }
+      },
+    });
+  };
   if (typeof CanvasRenderingContext2D !== "undefined") {
-    capContextImageSourceMethod(CanvasRenderingContext2D.prototype, "drawImage");
-    capContextImageSourceMethod(CanvasRenderingContext2D.prototype, "createPattern");
+    capContextDrawImage(CanvasRenderingContext2D.prototype);
+    capContextCreatePattern(CanvasRenderingContext2D.prototype);
   }
   if (typeof OffscreenCanvasRenderingContext2D !== "undefined") {
-    capContextImageSourceMethod(OffscreenCanvasRenderingContext2D.prototype, "drawImage");
-    capContextImageSourceMethod(OffscreenCanvasRenderingContext2D.prototype, "createPattern");
+    capContextDrawImage(OffscreenCanvasRenderingContext2D.prototype);
+    capContextCreatePattern(OffscreenCanvasRenderingContext2D.prototype);
+  }
+
+  if (typeof ImageBitmapRenderingContext !== "undefined") {
+    const tfDesc = _ObjectGetOwnPropertyDescriptor(ImageBitmapRenderingContext.prototype, "transferFromImageBitmap");
+    if (tfDesc && typeof tfDesc.value === "function" && tfDesc.configurable !== false) {
+      const origTransferFrom = tfDesc.value as (bitmap: ImageBitmap | null) => void;
+      _ObjectDefineProperty(ImageBitmapRenderingContext.prototype, "transferFromImageBitmap", {
+        configurable: false,
+        writable: false,
+        enumerable: tfDesc.enumerable ?? true,
+        value(this: ImageBitmapRenderingContext, bitmap: ImageBitmap | null) {
+          if (bitmap === null || bitmap === undefined) {
+            const res = _ReflectApply(origTransferFrom, this, [bitmap]);
+            graphicsBudget.releaseObject(this);
+            return res;
+          }
+          const dims = readDimPair(bitmap, origImageBitmapWidthGet, origImageBitmapHeightGet);
+          if (!dims) {
+            return _ReflectApply(origTransferFrom, this, [bitmap]);
+          }
+          const bytes = dims[0] * dims[1] * 4;
+          const prevCtxBytes = graphicsBudget.objectBytes(this);
+          const srcTrackedBytes = graphicsBudget.objectBytes(bitmap as object);
+          const extra = _MathMax(0, bytes - prevCtxBytes - srcTrackedBytes);
+          const extraRollback = graphicsBudget.reserve(extra, "ImageBitmapRenderingContext.transferFromImageBitmap");
+          try {
+            const res = _ReflectApply(origTransferFrom, this, [bitmap]);
+            extraRollback();
+            graphicsBudget.releaseObject(bitmap as object);
+            const update = graphicsBudget.prepareObjectUpdate(this, bytes, "ImageBitmapRenderingContext.transferFromImageBitmap");
+            update.commit();
+            return res;
+          } catch (err) {
+            extraRollback();
+            throw err;
+          }
+        },
+      });
+    }
   }
 
   if (NativeOffscreenCanvas && origOffscreenWidthGet && origOffscreenHeightGet) {
@@ -3862,21 +4018,61 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     lowerMime === "application/xhtml+xml" ||
     (_ReflectApply(_StringIndexOf, lowerMime, ["+xml"]) as number) >= 0;
 
+  const isCssMimeType = (lowerMime: string): boolean => {
+    const semi = _ReflectApply(_StringIndexOf, lowerMime, [";"]) as number;
+    const essence = semi >= 0 ? (_ReflectApply(_StringTrim, _ReflectApply(_StringSlice, lowerMime, [0, semi]), []) as string) : lowerMime;
+    return essence === "text/css";
+  };
+
   const isImageOrXmlMimeType = (rawMime: string): boolean => {
     const lowerMime = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, rawMime, []), []) as string;
-    return (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) || isXmlMimeType(lowerMime);
+    return (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) || isXmlMimeType(lowerMime) || isCssMimeType(lowerMime);
+  };
+
+  const inspectCssBlobPayload = (bytes: Uint8Array, mimeType: string): { ok: true } | { ok: false } => {
+    if (bytes.length > MAX_SVG_INSPECT_BYTES) return { ok: false };
+    const declaredCharset = extractMimeCharset(mimeType);
+    if (
+      declaredCharset &&
+      declaredCharset !== "utf-8" &&
+      declaredCharset !== "utf8" &&
+      declaredCharset !== "us-ascii" &&
+      declaredCharset !== "ascii" &&
+      declaredCharset !== "unicode-1-1-utf-8"
+    ) {
+      return { ok: false };
+    }
+    // Reject UTF-16/UTF-32 BOMs, ESC (ISO-2022), and NUL bytes (BOM-less UTF-16) fail-closed.
+    if (
+      (bytes.length >= 2 && ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff))) ||
+      (bytes.length >= 4 && bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0xfe && bytes[3] === 0xff)
+    ) {
+      return { ok: false };
+    }
+    for (let i = 0; i < bytes.length; i++) {
+      const b = bytes[i];
+      if (b === 0x00 || b === 0x1b) return { ok: false };
+    }
+    const text = decodeSvgBytes(bytes, "utf8");
+    try {
+      assertSafeCssDataImages(text, "CSS Blob", maxDim);
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
   };
 
   const classifyBlobHead = (
     headBytes: Uint8Array,
     mimeType: string,
-  ): "safe" | "svg" | "raster" => {
+  ): "safe" | "svg" | "raster" | "css" => {
     const lowerMime = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, mimeType, []), []) as string;
     const isSvgOrXml = isXmlMimeType(lowerMime);
     const isNonSvgImageMime =
       (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) && !isSvgOrXml;
     if (isRasterImageSignature(headBytes)) return "raster";
     if (isSvgOrXml || looksLikeSvgOrXml(headBytes)) return "svg";
+    if (isCssMimeType(lowerMime)) return "css";
     if (isNonSvgImageMime) return "raster";
     return "safe";
   };
@@ -3991,24 +4187,24 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     if (headKind === "safe") {
       return { cleanParts, verdict: "safe" };
     }
-    if (headKind === "svg") {
+    if (headKind === "svg" || headKind === "css") {
       if (totalBytes > MAX_SVG_INSPECT_BYTES) {
         return { cleanParts, verdict: "blocked" };
       }
-      let svgBuf: Uint8Array;
+      let payloadBuf: Uint8Array;
       if (byteViews.length === 1) {
-        svgBuf = byteViews[0];
+        payloadBuf = byteViews[0];
       } else {
-        svgBuf = new _Uint8Array(totalBytes);
+        payloadBuf = new _Uint8Array(totalBytes);
         let off = 0;
         for (let i = 0; i < byteViews.length; i++) {
           const v = byteViews[i];
-          _ReflectApply(_u8Set, svgBuf, [v, off]);
+          _ReflectApply(_u8Set, payloadBuf, [v, off]);
           off += v.byteLength;
         }
       }
-      const svgCheck = inspectSvgPayload(svgBuf, mimeType);
-      return { cleanParts, verdict: svgCheck.ok ? "safe" : "blocked" };
+      const check = headKind === "css" ? inspectCssBlobPayload(payloadBuf, mimeType) : inspectSvgPayload(payloadBuf, mimeType);
+      return { cleanParts, verdict: check.ok ? "safe" : "blocked" };
     }
     if (totalBytes > MAX_IMAGE_BLOB_BYTES) {
       return { cleanParts, verdict: "blocked" };
@@ -4222,7 +4418,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                   _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
                   return b;
                 }
-                if (headKind === "svg") {
+                if (headKind === "svg" || headKind === "css") {
                   if (sz > MAX_SVG_INSPECT_BYTES) {
                     _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
                     return b;
@@ -4230,8 +4426,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                   const fullP = readBoundedBlobForInspect(b, MAX_SVG_INSPECT_BYTES, label);
                   return _ReflectApply(_PromiseThen, fullP, [
                     (fullBytes: Uint8Array) => {
-                      const svgCheck = inspectSvgPayload(fullBytes, mime);
-                      applyBlobVerdict(b, svgCheck.ok ? "safe" : "blocked");
+                      const check = headKind === "css" ? inspectCssBlobPayload(fullBytes, mime) : inspectSvgPayload(fullBytes, mime);
+                      applyBlobVerdict(b, check.ok ? "safe" : "blocked");
                       return b;
                     },
                     () => {
@@ -4360,7 +4556,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     guardUrlStringAccessor(HTMLVideoElement.prototype, "poster", "HTMLVideoElement.poster", assertSafeDataImageUrl);
   }
   if (typeof HTMLLinkElement !== "undefined") {
-    guardUrlStringAccessor(HTMLLinkElement.prototype, "href", "HTMLLinkElement.href", assertSafeDataImageUrl);
+    guardUrlStringAccessor(HTMLLinkElement.prototype, "href", "HTMLLinkElement.href", assertSafeLinkHrefUrl);
     guardUrlStringAccessor(HTMLLinkElement.prototype, "imageSrcset", "HTMLLinkElement.imageSrcset", assertSafeSrcsetValue);
   }
 
@@ -5086,6 +5282,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       const valStr = _String(rawVal);
       if (localLower === "srcset" || localLower === "imagesrcset") {
         assertSafeSrcsetValue(valStr, `Element ${lower} attribute`);
+      } else if (localLower === "href" && isNativeLinkElement(el)) {
+        assertSafeLinkHrefUrl(valStr, `Element ${lower} attribute`);
       } else {
         assertSafeDataImageUrl(valStr, `Element ${lower} attribute`);
       }

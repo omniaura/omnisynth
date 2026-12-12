@@ -6326,6 +6326,7 @@ test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloni
       globalThis.OffscreenCanvas = FakeOffscreenCanvas;
       globalThis.ImageData = FakeImageData;
       globalThis.MessagePort = FakeMessagePort;
+      const { types: utilTypes } = await import("node:util");
       const realStructuredClone = globalThis.structuredClone;
       globalThis.structuredClone = function nativeClone(val, opts) {
         const transferSet = new Set(opts && opts.transfer ? opts.transfer : []);
@@ -6340,7 +6341,17 @@ test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloni
             }
           }
         }
-        const cloneRec = (v) => {
+        const seen = new WeakMap();
+        const work = [];
+        const cloneNode = (v) => {
+          if (typeof v === "function" || typeof v === "symbol") {
+            throw new DOMException("Function/Symbol could not be cloned", "DataCloneError");
+          }
+          if (!v || typeof v !== "object") return v;
+          if (utilTypes.isProxy(v)) {
+            throw new DOMException("Proxy could not be cloned", "DataCloneError");
+          }
+          if (seen.has(v)) return seen.get(v);
           if (v instanceof FakeMessagePort) {
             if (!transferSet.has(v)) throw new DOMException("MessagePort must be in transfer list", "DataCloneError");
             return transferredMap.get(v);
@@ -6348,22 +6359,38 @@ test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloni
           if (v instanceof FakeImageBitmap) return new FakeImageBitmap(v.width, v.height);
           if (v instanceof FakeOffscreenCanvas) return new FakeOffscreenCanvas(v.width, v.height);
           if (v instanceof FakeImageData) return new FakeImageData(v.width, v.height);
-          if (Array.isArray(v)) return v.map((x) => cloneRec(x));
-          if (v && typeof v === "object") {
-            if (v instanceof Error) {
-              const e = new Error(v.message);
-              if ("cause" in v) Object.defineProperty(e, "cause", { value: cloneRec(v.cause), writable: true, configurable: true, enumerable: false });
-              return e;
-            }
-            if (v instanceof ArrayBuffer) return v.slice(0);
-            if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
-            const out = {};
-            for (const k of Object.keys(v)) out[k] = cloneRec(v[k]);
-            return out;
+          if (v instanceof ArrayBuffer) return v.slice(0);
+          if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
+          if (v instanceof Error) {
+            const e = new Error(v.message);
+            seen.set(v, e);
+            if ("cause" in v) work.push({ kind: "cause", src: v, dst: e });
+            return e;
           }
-          return v;
+          if (Array.isArray(v)) {
+            const arr = [];
+            seen.set(v, arr);
+            for (let i = v.length - 1; i >= 0; i--) work.push({ kind: "arr", src: v, dst: arr, idx: i });
+            return arr;
+          }
+          const out = {};
+          seen.set(v, out);
+          const keys = Object.keys(v);
+          for (let i = keys.length - 1; i >= 0; i--) work.push({ kind: "obj", src: v, dst: out, key: keys[i] });
+          return out;
         };
-        return cloneRec(val);
+        const rootOut = cloneNode(val);
+        while (work.length > 0) {
+          const item = work.pop();
+          if (item.kind === "cause") {
+            Object.defineProperty(item.dst, "cause", { value: cloneNode(item.src.cause), writable: true, configurable: true, enumerable: false });
+          } else if (item.kind === "arr") {
+            item.dst[item.idx] = cloneNode(item.src[item.idx]);
+          } else {
+            item.dst[item.key] = cloneNode(item.src[item.key]);
+          }
+        }
+        return rootOut;
       };
       const { installGraphicsAllocationGuards } = await import("./shared/graphics-budget.ts");
       installGraphicsAllocationGuards();
@@ -6442,6 +6469,44 @@ test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloni
       }
       if (!sawDataClone || keepGoodPort.transferred) {
         throw new Error("un-transferred MessagePort did not fail cleanly before detaching keepGoodPort");
+      }
+      // Proxy around a custom-class instance referencing an already-staged DAG object must NOT be rescued.
+      class CustomBox {
+        constructor(val) { this.val = val; }
+      }
+      const dagShared = { ok: 1 };
+      const proxyOverCustom = new Proxy(new CustomBox(dagShared), {});
+      const keepDagPort = new MessagePort("dagPort");
+      let sawProxyDataClone = false;
+      try {
+        structuredClone({ first: dagShared, second: proxyOverCustom, p: keepDagPort }, { transfer: [keepDagPort] });
+      } catch (e) {
+        sawProxyDataClone = Boolean(e && e.name === "DataCloneError");
+      }
+      if (!sawProxyDataClone || keepDagPort.transferred) {
+        throw new Error("Proxy over custom class referencing DAG object must propagate DataCloneError without detaching");
+      }
+      // Custom-class instance with a true cycle back to an ancestor holding a transferred MessagePort must succeed.
+      const cyclicPort = new MessagePort("cyclicPort");
+      const cyclicRoot = { p: cyclicPort };
+      cyclicRoot.box = new CustomBox(cyclicRoot);
+      const cyclicCloned = structuredClone(cyclicRoot, { transfer: [cyclicPort] });
+      if (!cyclicPort.transferred || cyclicCloned.box.val !== cyclicCloned || !(cyclicCloned.p instanceof FakeMessagePort)) {
+        throw new Error("custom class with cycle to transfer-bearing ancestor broke");
+      }
+      // Deep chain of custom-class instances containing a transferred MessagePort and an uncloneable descendant
+      // must traverse iteratively and throw controlled DataCloneError (never JS stack overflow RangeError).
+      const deepPort = new MessagePort("deepPort");
+      let deepChain = { p: deepPort, bad: () => {} };
+      for (let i = 0; i < 3000; i++) deepChain = new CustomBox(deepChain);
+      let deepErr = null;
+      try {
+        structuredClone(deepChain, { transfer: [deepPort] });
+      } catch (e) {
+        deepErr = e;
+      }
+      if (!deepErr || deepErr.name !== "DataCloneError" || deepPort.transferred) {
+        throw new Error("deep custom-class chain did not terminate with controlled DataCloneError: " + deepErr);
       }
       mustThrow(() => globalThis.postMessage({ bm }, "*"), "window.postMessage(bm)");
       mustThrow(() => globalThis.postMessage({ ok: 1 }, { targetOrigin: "*", transfer: [oc] }), "window.postMessage(opts transfer oc)");

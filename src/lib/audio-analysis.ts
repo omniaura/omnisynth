@@ -79,23 +79,35 @@ export function analyzeChannels(channels: Float32Array[], sr: number, opts: { sk
     ? Math.min(opts.maxSeconds, MAX_DEFAULT_ANALYSIS_SECONDS)
     : MAX_DEFAULT_ANALYSIS_SECONDS;
   const len = Math.max(0, Math.min(total - start, Math.floor(sr * maxSec)));
-  const mono = new Float32Array(len);
-  for (const data of channels) {
-    const usable = Math.min(len, Math.max(0, data.length - start));
-    for (let i = 0; i < usable; i++) mono[i] += data[start + i] / channels.length;
-  }
+  const invCh = 1 / channels.length;
+  const monoAt = (idx: number): number => {
+    const pos = start + idx;
+    let sum = 0;
+    for (let c = 0; c < channels.length; c++) {
+      const data = channels[c];
+      if (pos < data.length) sum += data[pos];
+    }
+    return sum * invCh;
+  };
 
   // Onset envelope via frame RMS differences.
-  const hop = 512;
+  // Scale hop with sample rate above 22.05 kHz so autocorrelation stays ~43 fps (O(duration))
+  // rather than blowing up quadratically at high sample rates (up to 768 kHz WAVs), and compute
+  // RMS directly over channels without allocating a full-length mono Float32Array.
+  const hop = Math.max(512, Math.round((512 * sr) / ANALYSIS_SAMPLE_RATE));
+  const rmsStride = Math.max(1, Math.floor(hop / 512));
   const frames = Math.floor(len / hop);
   const rms = new Float32Array(frames);
   for (let f = 0; f < frames; f++) {
+    const base = f * hop;
     let s = 0;
-    for (let i = 0; i < hop; i++) {
-      const v = mono[f * hop + i];
+    let samples = 0;
+    for (let i = 0; i < hop; i += rmsStride) {
+      const v = monoAt(base + i);
       s += v * v;
+      samples++;
     }
-    rms[f] = Math.sqrt(s / hop);
+    rms[f] = samples > 0 ? Math.sqrt(s / samples) : 0;
   }
   const onset = new Float32Array(frames);
   for (let f = 1; f < frames; f++) onset[f] = Math.max(0, rms[f] - rms[f - 1]);
@@ -137,7 +149,7 @@ export function analyzeChannels(channels: Float32Array[], sr: number, opts: { sk
     const off = Math.max(0, Math.floor(((len - N) * w) / Math.max(1, windows - 1)));
     for (let i = 0; i < N; i++) {
       const hann = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / N);
-      re[i] = (mono[off + i] ?? 0) * hann;
+      re[i] = (off + i < len ? monoAt(off + i) : 0) * hann;
       im[i] = 0;
     }
     fft(re, im);

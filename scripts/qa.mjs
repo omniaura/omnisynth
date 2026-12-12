@@ -8,7 +8,9 @@
  *   node scripts/qa.mjs smoke|generate|edit|all [--port 9333]
  */
 import { chromium } from "playwright-core";
-import { mkdirSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const args = process.argv.slice(2);
 // The first positional argument that is not the value of --port/--prompt/--files.
@@ -36,8 +38,7 @@ if (!/^[1-9]\d{0,4}$/.test(rawPort) || Number(rawPort) > 65535) {
   throw new Error(`Invalid QA port: ${rawPort}`);
 }
 const port = rawPort;
-const outDir = "/tmp/omnisynth-qa";
-mkdirSync(outDir, { recursive: true });
+const outDir = mkdtempSync(join(tmpdir(), "omnisynth-qa-"));
 
 const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
 const pages = browser.contexts().flatMap((context) => context.pages());

@@ -5,7 +5,7 @@
  */
 import type { LookupAddress } from "node:dns";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
@@ -528,18 +528,184 @@ export function parseEnvNullSeparated(raw: string, marker?: string): Record<stri
   return out;
 }
 
-/** Validate SHELL is an absolute path to an executable file before spawning it for login-env discovery. */
-export function resolveSafeLoginShell(rawShell: unknown, platform: NodeJS.Platform = process.platform): string {
-  const fallback = platform === "darwin" ? "/bin/zsh" : "/bin/sh";
-  if (typeof rawShell !== "string" || !rawShell.trim() || /[\u0000-\u001f\u007f]/.test(rawShell)) return fallback;
-  const candidate = rawShell.trim();
-  if (!isAbsolute(candidate)) return fallback;
+const FALLBACK_ALLOWED_LOGIN_SHELLS = [
+  "/bin/sh",
+  "/bin/bash",
+  "/bin/zsh",
+  "/bin/dash",
+  "/bin/ksh",
+  "/bin/tcsh",
+  "/bin/csh",
+  "/usr/bin/sh",
+  "/usr/bin/bash",
+  "/usr/bin/zsh",
+  "/usr/bin/dash",
+  "/usr/bin/fish",
+  "/opt/homebrew/bin/zsh",
+  "/opt/homebrew/bin/bash",
+  "/opt/homebrew/bin/fish",
+];
+
+const MAX_ETC_SHELLS_BYTES = 64 * 1024;
+
+function canonicalShellPath(shellPath: string): string {
   try {
-    accessSync(candidate, constants.X_OK);
-    return statSync(candidate).isFile() ? candidate : fallback;
+    return realpathSync(shellPath);
   } catch {
-    return fallback;
+    return shellPath;
   }
+}
+
+function loadAllowedLoginShells(etcShellsPath = "/etc/shells"): Set<string> {
+  const allowed = new Set<string>();
+  const addEntry = (entry: string) => {
+    const trimmed = entry.trim();
+    if (!trimmed || trimmed.startsWith("#") || !isAbsolute(trimmed) || /[\u0000-\u001f\u007f]/.test(trimmed)) return;
+    allowed.add(trimmed);
+    allowed.add(canonicalShellPath(trimmed));
+  };
+  let loadedFromFile = false;
+  try {
+    const raw = readRegularFileBounded(etcShellsPath, MAX_ETC_SHELLS_BYTES).toString("utf-8");
+    for (const line of raw.split(/\r?\n/)) addEntry(line);
+    loadedFromFile = allowed.size > 0;
+  } catch {
+    /* fall back to built-in standard shell paths */
+  }
+  if (!loadedFromFile) {
+    for (const sh of FALLBACK_ALLOWED_LOGIN_SHELLS) addEntry(sh);
+  }
+  return allowed;
+}
+
+export interface SafeLoginShellOptions {
+  /** Override allowed shell paths (defaults to `/etc/shells` or built-in standard shells). */
+  allowedShells?: Iterable<string>;
+  /** Secondary shell candidate (e.g. `os.userInfo().shell`) tried when `rawShell` is unset or untrusted. */
+  userShell?: unknown;
+  /** Override `/etc/shells` path for testing. */
+  etcShellsPath?: string;
+}
+
+/**
+ * Validate SHELL is an absolute path to an executable regular file listed in `/etc/shells`
+ * (or the explicit allowlist) before spawning it for login-env discovery.
+ */
+export function resolveSafeLoginShell(
+  rawShell: unknown,
+  platform: NodeJS.Platform = process.platform,
+  opts: SafeLoginShellOptions = {},
+): string {
+  const fallback = platform === "darwin" ? "/bin/zsh" : "/bin/sh";
+  let allowed: Set<string>;
+  if (opts.allowedShells) {
+    allowed = new Set<string>();
+    for (const entry of opts.allowedShells) {
+      if (typeof entry !== "string") continue;
+      const trimmed = entry.trim();
+      if (!trimmed || !isAbsolute(trimmed) || /[\u0000-\u001f\u007f]/.test(trimmed)) continue;
+      allowed.add(trimmed);
+      allowed.add(canonicalShellPath(trimmed));
+    }
+  } else {
+    allowed = loadAllowedLoginShells(opts.etcShellsPath);
+  }
+  const validateCandidate = (raw: unknown): string | null => {
+    if (typeof raw !== "string" || !raw.trim() || /[\u0000-\u001f\u007f]/.test(raw)) return null;
+    const candidate = raw.trim();
+    if (!isAbsolute(candidate)) return null;
+    try {
+      accessSync(candidate, constants.X_OK);
+      if (!statSync(candidate).isFile()) return null;
+      const canonical = realpathSync(candidate);
+      if (!allowed.has(candidate) && !allowed.has(canonical)) return null;
+      return candidate;
+    } catch {
+      return null;
+    }
+  };
+  return validateCandidate(rawShell) ?? validateCandidate(opts.userShell) ?? fallback;
+}
+
+function isLoopbackDevOrigin(u: URL): boolean {
+  if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password) return false;
+  const host = u.hostname.toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+}
+
+/**
+ * Resolve `VITE_DEV_SERVER_URL` strictly for unpackaged development runs and loopback origins.
+ * Packaged builds always ignore `VITE_DEV_SERVER_URL` so an environment variable can never
+ * bypass ASAR integrity validation or attach preload IPC to an attacker-controlled origin.
+ */
+export function resolveTrustedDevServerUrl(raw: unknown, isPackaged: boolean): string | undefined {
+  if (isPackaged || typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const u = URL.parse(trimmed);
+  if (!u || !isLoopbackDevOrigin(u) || u.search || u.hash) return undefined;
+  return u.href;
+}
+
+/**
+ * Validate that `OMNISYNTH_QA_USER_DATA_DIR` refers to a genuinely disposable profile directory
+ * (never the default OS `userData` directory or an ancestor/descendant of it, and never a profile
+ * that already contains `secrets.json`) before allowing QA consent auto-approval.
+ */
+export function isDisposableQaProfileDir(
+  rawQaDir: unknown,
+  defaultUserDataDir: string,
+  opts: { resolveReal?: (p: string) => string; hasSecretsFile?: (dir: string) => boolean } = {},
+): boolean {
+  if (typeof rawQaDir !== "string" || !rawQaDir.trim() || /[\u0000-\u001f\u007f]/.test(rawQaDir)) return false;
+  if (!defaultUserDataDir || !defaultUserDataDir.trim()) return false;
+  const resolveReal = opts.resolveReal ?? ((p: string) => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return resolve(p);
+    }
+  });
+  const qaResolved = resolve(rawQaDir.trim());
+  const defaultResolved = resolve(defaultUserDataDir.trim());
+  const qaReal = resolveReal(qaResolved);
+  const defaultReal = resolveReal(defaultResolved);
+  if (
+    isInsideDir(qaResolved, defaultResolved) ||
+    isInsideDir(defaultResolved, qaResolved) ||
+    isInsideDir(qaReal, defaultReal) ||
+    isInsideDir(defaultReal, qaReal)
+  ) {
+    return false;
+  }
+  const hasSecrets = opts.hasSecretsFile ?? ((dir: string) => existsSync(resolve(dir, "secrets.json")));
+  if (hasSecrets(qaResolved) || (qaReal !== qaResolved && hasSecrets(qaReal))) return false;
+  return true;
+}
+
+/** True only for `file://` subresources strictly inside the app's own `dist/` directory. */
+export function isAllowedAppFileUrl(requestUrl: string, appIndexUrl: string): boolean {
+  const actual = URL.parse(requestUrl);
+  const expected = URL.parse(appIndexUrl);
+  if (!actual || !expected) return false;
+  if (actual.protocol !== "file:" || expected.protocol !== "file:") return false;
+  if (actual.username || actual.password) return false;
+  if (actual.host !== expected.host) return false;
+  if (/%(?:00|2e|2f|5c)/i.test(actual.pathname) || actual.pathname.includes("\\")) return false;
+  let actualPath: string;
+  let expectedPath: string;
+  try {
+    actualPath = decodeURIComponent(actual.pathname);
+    expectedPath = decodeURIComponent(expected.pathname);
+  } catch {
+    return false;
+  }
+  if (actualPath.includes("\0") || actualPath.includes("\\")) return false;
+  if (actualPath.split("/").includes("..")) return false;
+  const lastSlash = expectedPath.lastIndexOf("/");
+  if (lastSlash < 0) return false;
+  const distDir = expectedPath.slice(0, lastSlash + 1);
+  return actualPath.startsWith(distDir) && actualPath.length > distDir.length;
 }
 
 /** Only credential-free http(s) URLs may be opened via shell.openExternal or window.open. */
@@ -559,13 +725,13 @@ export function sanitizeSuggestedFilename(raw: unknown, fallback = "song.omnisyn
   return base || fallback;
 }
 
-/** True only for the app's own top-level UI page (exact file:// index.html in production, or DEV_URL origin in dev). */
+/** True only for the app's own top-level UI page (exact file:// index.html in production, or loopback DEV_URL origin in dev). */
 export function isTrustedAppUrl(frameUrl: string, opts: { appIndexUrl: string; devUrl?: string }): boolean {
   const actual = URL.parse(frameUrl);
   if (!actual) return false;
   if (opts.devUrl) {
     const dev = URL.parse(opts.devUrl);
-    return Boolean(dev && (dev.protocol === "http:" || dev.protocol === "https:") && actual.origin === dev.origin);
+    return Boolean(dev && isLoopbackDevOrigin(dev) && actual.origin === dev.origin);
   }
   const expected = URL.parse(opts.appIndexUrl);
   return Boolean(expected && actual.protocol === "file:" && expected.protocol === "file:" && actual.host === expected.host && actual.pathname === expected.pathname);
@@ -834,7 +1000,7 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
     const dev = URL.parse(ctx.devUrl);
     const sourceUrl = ctx.resourceType === "mainFrame" ? ctx.url : ctx.frameUrl;
     if (
-      dev && sourceUrl &&
+      dev && isLoopbackDevOrigin(dev) && sourceUrl &&
       isTrustedAppUrl(sourceUrl, { appIndexUrl: ctx.appIndexUrl, devUrl: ctx.devUrl }) &&
       u.host === dev.host &&
       (u.protocol === "http:" || u.protocol === "https:" || u.protocol === "ws:" || u.protocol === "wss:")
@@ -864,7 +1030,7 @@ export function isBlockedDesktopSessionRequest(ctx: DesktopRequestContext): bool
   if (u.protocol === "data:" || u.protocol === "blob:") return false;
 
   if (isFromMain) {
-    if (u.protocol === "file:") return false;
+    if (u.protocol === "file:") return !isAllowedAppFileUrl(ctx.url, ctx.appIndexUrl);
     if (upperMethod !== "GET" && upperMethod !== "HEAD") return true;
     if (ctx.bridgeOrigin && u.origin === ctx.bridgeOrigin) {
       return !(u.pathname.startsWith("/strudel/") || u.pathname.startsWith("/hydra/"));
@@ -942,7 +1108,7 @@ export function classifyDesktopHttpsRequest(ctx: DesktopHttpsRequestContext): "p
   if (!fromBridge) {
     if (ctx.devUrl) {
       const dev = URL.parse(ctx.devUrl);
-      if (dev && dev.protocol === "https:" && u.host === dev.host) return "passthrough";
+      if (dev && isLoopbackDevOrigin(dev) && dev.protocol === "https:" && u.host === dev.host) return "passthrough";
     }
     if (ref && isTrustedAppUrl(ref, appOpts)) {
       return isInternalHost(host) ? "block" : "passthrough";

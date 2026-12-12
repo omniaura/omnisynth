@@ -22,7 +22,8 @@ const privateHistoryTool = (name: string) => name === "search_conversation_histo
  * each one. Only the disposable QA profile pre-approves (bridge.qaAutoConsent).
  */
 function consent(args: BridgeGenerateArgs, via: "bridge" | "deep link"): boolean {
-  if (desktopBridge()?.qaAutoConsent) return true;
+  // Disposable QA runs may auto-approve authenticated local bridge calls, never external deep links.
+  if (via === "bridge" && desktopBridge()?.qaAutoConsent) return true;
   return window.confirm(
     formatGenerateConsent(
       {

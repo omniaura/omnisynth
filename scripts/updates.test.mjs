@@ -45,13 +45,29 @@ test("checks serialize, recover, and restart only on explicit choice", async () 
   updater.emit("update-available");
   check();
   updater.emit("update-downloaded", {}, "", "0.3.1");
-  await Promise.resolve();
+  await new Promise(setImmediate);
   assert.match(labels.at(-1), /0\.3\.1/);
   check();
   assert.equal(installs, 0);
   choice = 0;
   check(true);
-  await Promise.resolve();
+  await new Promise(setImmediate);
   assert.equal(installs, 1);
   assert.equal(checks, 3);
+});
+
+test("a rejected dialog never restarts and the menu can retry", async () => {
+  const updater = new EventEmitter();
+  let attempts = 0, installs = 0;
+  updater.quitAndInstall = () => installs++;
+  const check = createUpdates(updater, "0.3.0", () => {}, async () => {
+    if (++attempts === 1) throw Error("closing");
+    return 0;
+  });
+  updater.emit("update-downloaded", {}, "", "0.3.1");
+  await new Promise(setImmediate);
+  assert.equal(installs, 0);
+  check(true);
+  await new Promise(setImmediate);
+  assert.equal(installs, 1);
 });

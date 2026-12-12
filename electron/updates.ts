@@ -11,16 +11,27 @@ export function createUpdates(
   let target = "";
   let prompting = false;
 
+  async function notify(options: MessageBoxOptions) {
+    try {
+      return await show(options);
+    } catch {
+      // A closing app can reject a dialog. Never treat that as consent.
+      return -1;
+    }
+  }
+
   async function prompt() {
     if (prompting) return;
     prompting = true;
     try {
-      const choice = await show({
+      const choice = await notify({
         type: "info", message: `OmniSynth ${target} is ready`,
         detail: `You’re running ${version}. Save your work before restarting. If you wait, the update installs when you quit.`,
         buttons: ["Restart and Install", "Later"], defaultId: 1, cancelId: 1,
       });
       if (choice === 0 && state === "ready") updater.quitAndInstall();
+    } catch {
+      setLabel("Retry Restart…");
     } finally {
       prompting = false;
     }
@@ -29,7 +40,7 @@ export function createUpdates(
   function finish(error?: Error) {
     state = "idle";
     setLabel(error ? "Retry Update…" : "Check for Updates…");
-    if (manual) void show({
+    if (manual) void notify({
       type: error ? "warning" : "info",
       message: error ? "Couldn’t update OmniSynth" : "OmniSynth is up to date",
       detail: error ? "Check your connection and run OmniSynth from Applications, then try again." : `You’re running ${version}.`,

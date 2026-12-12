@@ -5513,32 +5513,34 @@ test("packaged QA CDP/handle require disposable profile, QA isolates external cr
   // 3. Verify Worklet.prototype.addModule is disabled even when "Worklet" is in extraBlockedGlobals,
   //    WebSocket is disabled in DEFAULT_BLOCKED_GLOBALS, URL.createObjectURL rejects HTML Blobs,
   //    and worklet import.meta rewriting hoists once without quadratic amplification.
-  const sandboxScript = `
-    import assert from "node:assert/strict";
-    import { DEFAULT_BLOCKED_GLOBALS, installUntrustedFrameSandbox } from "./shared/frame-sandbox.ts";
-    import { installGraphicsAllocationGuards } from "./shared/graphics-budget.ts";
-    import { createWorkletModuleAnalyzer, installWorkletAddModuleGuard } from "./shared/worklet-guard.ts";
+  assert.ok(DEFAULT_BLOCKED_GLOBALS.includes("WebSocket"), "WebSocket must be in DEFAULT_BLOCKED_GLOBALS");
 
-    assert.ok(DEFAULT_BLOCKED_GLOBALS.includes("WebSocket"), "WebSocket must be in DEFAULT_BLOCKED_GLOBALS");
-
-    // (a) extraBlockedGlobals: ["Worklet", "AudioWorklet"] must still lock Worklet.prototype.addModule.
-    class FakeWorklet {
-      addModule() { return Promise.resolve("native"); }
+  // (a) extraBlockedGlobals: ["Worklet", "AudioWorklet"] must still lock Worklet.prototype.addModule.
+  // Run in-process (matching lines 4187 & 5323 above) so Node 22 subprocess startup never races with
+  // installUntrustedFrameSandbox disabling globalThis.WebAssembly before lazy undici init.
+  class FakeWorklet {
+    addModule() {
+      return Promise.resolve("native");
     }
-    const fakeWorkletProto = FakeWorklet.prototype;
-    globalThis.Worklet = FakeWorklet;
-    globalThis.AudioWorklet = FakeWorklet;
-    globalThis.WebSocket = function FakeWebSocket() {};
-    installUntrustedFrameSandbox({ label: "test-hydra", extraBlockedGlobals: ["Worklet", "AudioWorklet"] });
-    assert.equal(globalThis.Worklet, undefined);
-    assert.equal(globalThis.WebSocket, undefined);
-    assert.throws(() => fakeWorkletProto.addModule("blob:x"), /disabled in test-hydra/);
-    assert.equal(Object.getOwnPropertyDescriptor(fakeWorkletProto, "addModule")?.configurable, false);
+  }
+  const fakeWorkletProto = FakeWorklet.prototype;
+  const g = globalThis as Record<string, unknown>;
+  Object.defineProperty(globalThis, "Worklet", { value: FakeWorklet, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "AudioWorklet", { value: FakeWorklet, configurable: true, writable: true });
+  installUntrustedFrameSandbox({ label: "test-hydra", extraBlockedGlobals: ["Worklet", "AudioWorklet"] });
+  assert.equal(g.Worklet, undefined);
+  assert.equal(g.WebSocket, undefined);
+  assert.equal(Object.getOwnPropertyDescriptor(globalThis, "WebSocket")?.configurable, false);
+  assert.throws(() => (fakeWorkletProto.addModule as (u: string) => unknown)("blob:x"), /disabled in test-hydra/);
+  assert.equal(Object.getOwnPropertyDescriptor(fakeWorkletProto, "addModule")?.configurable, false);
 
-    // (b) URL.createObjectURL rejects text/html and application/xhtml+xml Blobs.
+  // (b) URL.createObjectURL rejects text/html and application/xhtml+xml Blobs (clean subprocess without frame-sandbox).
+  const blobUrlScript = `
+    import assert from "node:assert/strict";
+
     const created = [];
-    const origCreate = URL.createObjectURL;
     URL.createObjectURL = (obj) => { created.push(obj); return "blob:http://127.0.0.1:1/test"; };
+    const { installGraphicsAllocationGuards } = await import("./shared/graphics-budget.ts");
     installGraphicsAllocationGuards();
     assert.throws(
       () => URL.createObjectURL(new Blob(["hello <script>1</script>"], { type: "text/html; charset=utf-8" })),
@@ -5553,24 +5555,8 @@ test("packaged QA CDP/handle require disposable profile, QA isolates external cr
     const jsUrl = URL.createObjectURL(new Blob(["export const x = 1;"], { type: "text/javascript" }));
     assert.ok(jsUrl.startsWith("blob:"));
     assert.equal(created.length, 1);
-
-    // (c) Worklet import.meta hoisting avoids quadratic expansion on large data: URLs.
-    class GuardWorklet {
-      addModule(url) { return Promise.resolve(url); }
-    }
-    const blobStore = new Map();
-    let seq = 0;
-    const rawCreate = (b) => {
-      const u = "blob:http://127.0.0.1:1/w-" + (++seq);
-      blobStore.set(u, b);
-      return u;
-    };
-    const rawRevoke = () => {};
-    Object.defineProperty(globalThis, "Worklet", { value: undefined, configurable: false });
-    // Test installWorkletAddModuleGuard in an isolated subprocess below for clean Worklet prototype.
-    void GuardWorklet; void blobStore; void rawCreate; void rawRevoke; void origCreate; void createWorkletModuleAnalyzer; void installWorkletAddModuleGuard;
   `;
-  execFileSync(process.execPath, ["--input-type=module", "-e", sandboxScript], {
+  execFileSync(process.execPath, ["--input-type=module", "-e", blobUrlScript], {
     cwd: process.cwd(),
     stdio: "pipe",
   });

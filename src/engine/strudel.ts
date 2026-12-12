@@ -47,21 +47,33 @@ export function createStrudelMessageReceiver(opts: {
   onInitError: (errorMessage: string) => void;
   onMeter: (data: Record<string, unknown>) => void;
   onReply: (data: Record<string, unknown>) => void;
-}): (event: MessageEvent) => void {
+  onReloadReady?: (token: string) => void;
+}): { receive: (event: MessageEvent) => void; resetForReload: () => void } {
   let boundToken: string | null = null;
   let settled = false;
-  return (event: MessageEvent) => {
+  let reloading = false;
+  const resetForReload = () => {
+    // Only invoked by the parent's trusted `iframe` `load` event after a real document reload;
+    // untrusted iframe code cannot synthesize this call via postMessage.
+    if (!settled) return;
+    boundToken = null;
+    reloading = true;
+  };
+  const receive = (event: MessageEvent) => {
     if (event.source !== opts.getSource() || event.origin !== opts.expectedOrigin || event.data?.channel !== "omnisynth-strudel") {
       return;
     }
     const data = event.data as Record<string, unknown>;
     if (data.type === "ready") {
-      // One-time bootstrap handshake before any untrusted Strudel code can run.
-      if (settled) return;
+      // One-time bootstrap handshake (or one-time rebind strictly after a trusted iframe document reload).
+      if (settled && !reloading) return;
       if (typeof data.token !== "string" || data.token.length < MIN_FRAME_TOKEN_LEN) return;
+      const wasReload = reloading;
       settled = true;
+      reloading = false;
       boundToken = data.token;
-      opts.onReady(data.token);
+      if (wasReload) opts.onReloadReady?.(data.token);
+      else opts.onReady(data.token);
       return;
     }
     if (data.type === "init-error") {
@@ -71,7 +83,7 @@ export function createStrudelMessageReceiver(opts: {
       opts.onInitError(typeof data.error === "string" ? data.error.slice(0, 2000) : "unknown error");
       return;
     }
-    if (!settled || boundToken === null || typeof data.token !== "string" || data.token !== boundToken) {
+    if (!settled || reloading || boundToken === null || typeof data.token !== "string" || data.token !== boundToken) {
       return;
     }
     if (data.type === "meter") {
@@ -82,6 +94,7 @@ export function createStrudelMessageReceiver(opts: {
       opts.onReply(data);
     }
   };
+  return { receive, resetForReload };
 }
 
 function update(value: Record<string, unknown>): void {
@@ -112,8 +125,12 @@ async function initialize(): Promise<void> {
     frame.setAttribute("aria-hidden", "true");
     const iframe = frame;
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => { window.removeEventListener("message", receive); reject(new Error("Strudel engine did not initialize.")); }, 15000);
-      const receive = createStrudelMessageReceiver({
+      const timer = setTimeout(() => {
+        window.removeEventListener("message", receive);
+        iframe.removeEventListener("load", onFrameLoad);
+        reject(new Error("Strudel engine did not initialize."));
+      }, 15000);
+      const { receive, resetForReload } = createStrudelMessageReceiver({
         getSource: () => iframe.contentWindow,
         expectedOrigin: origin,
         onReady: (token) => {
@@ -121,9 +138,13 @@ async function initialize(): Promise<void> {
           frameToken = token;
           resolve();
         },
+        onReloadReady: (token) => {
+          if (frame === iframe) frameToken = token;
+        },
         onInitError: (errMsg) => {
           clearTimeout(timer);
           window.removeEventListener("message", receive);
+          iframe.removeEventListener("load", onFrameLoad);
           reject(new Error(`Strudel engine failed to initialize: ${errMsg}`));
         },
         onMeter: (data) => {
@@ -139,8 +160,27 @@ async function initialize(): Promise<void> {
           else call.reject(new Error(typeof data.error === "string" ? data.error.slice(0, 2000) : "Strudel evaluation failed."));
         },
       });
+      let loadCount = 0;
+      const onFrameLoad = () => {
+        loadCount++;
+        if (loadCount <= 1 || frame !== iframe) return;
+        // A real document reload inside the pinned iframe emits a fresh capability token.
+        // Fail any in-flight requests from the previous document promptly and allow one fresh `ready` rebind.
+        frameToken = null;
+        resetForReload();
+        const reloadErr = new Error("Strudel frame reloaded.");
+        for (const call of pending.values()) {
+          clearTimeout(call.timer);
+          call.reject(reloadErr);
+        }
+        pending.clear();
+      };
+      iframe.addEventListener("load", onFrameLoad);
       window.addEventListener("message", receive);
-      removeListener = () => window.removeEventListener("message", receive);
+      removeListener = () => {
+        window.removeEventListener("message", receive);
+        iframe.removeEventListener("load", onFrameLoad);
+      };
       iframe.src = url;
       document.body.append(iframe);
     });

@@ -487,7 +487,8 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   );
 
   // A hostile transforms getter on a genuine GlslSource must not be able to invoke o0.render()
-  // during glsl() compilation because allowedOutputTarget is not armed until after glsl() returns.
+  // during glsl() compilation because allowedOutputTarget is not armed until after glsl() returns,
+  // and the resulting empty-passes validation error must propagate out of .out() to evaluate().
   let transformsGetterRenderErr = "";
   const poisonedSource = osc() as unknown as { transforms: unknown[]; out: (o: unknown) => void };
   Object.defineProperty(poisonedSource, "transforms", {
@@ -501,7 +502,7 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
       return [];
     },
   });
-  poisonedSource.out(o0);
+  assert.throws(() => poisonedSource.out(o0), /non-empty passes array/, ".out() must propagate render validation failures");
   assert.match(transformsGetterRenderErr, /cannot be called directly/, "transforms getter must not invoke o0.render() while glsl() runs");
 
   // regl must be non-extensible with locked texture/prop/buffer methods and disabled destroy/frame/on.
@@ -652,17 +653,20 @@ test("Hydra and Strudel parent postMessage receivers enforce origin, one-time re
   hydraReceive(mkMsg(hydraWin, "null", { channel: "omnisynth-hydra", type: "result", id: 1, ok: false, error: "real error", token: validHydraToken }));
   assert.deepEqual(hydraErrors, ["real error"]);
 
-  // 2. Strudel receiver: ignores post-ready `init-error` (cannot detach listener) and rejects spoofed replies/meters.
+  // 2. Strudel receiver: ignores post-ready `init-error` (cannot detach listener), rejects spoofed
+  //    replies/meters/ready, and rebinds cleanly ONLY after a trusted iframe document reload.
   const strudelWin = {} as MessageEventSource;
   const strudelOrigin = "http://127.0.0.1:41234";
   let strudelReadyToken = "";
+  let strudelReloadToken = "";
   let strudelInitErrors = 0;
   const strudelMeters: Array<Record<string, unknown>> = [];
   const strudelReplies: Array<Record<string, unknown>> = [];
-  const strudelReceive = createStrudelMessageReceiver({
+  const { receive: strudelReceive, resetForReload } = createStrudelMessageReceiver({
     getSource: () => strudelWin,
     expectedOrigin: strudelOrigin,
     onReady: (t) => { strudelReadyToken = t; },
+    onReloadReady: (t) => { strudelReloadToken = t; },
     onInitError: () => { strudelInitErrors++; },
     onMeter: (d) => strudelMeters.push(d),
     onReply: (d) => strudelReplies.push(d),
@@ -673,6 +677,13 @@ test("Hydra and Strudel parent postMessage receivers enforce origin, one-time re
   assert.equal(strudelReadyToken, "", "ready without capability token must be ignored");
   strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "ready", token: validStrudelToken }));
   assert.equal(strudelReadyToken, validStrudelToken);
+
+  // Forged `ready` without a trusted iframe reload must not rebind the token.
+  const forgedToken = "11111111111111111111111111111111";
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "ready", token: forgedToken }));
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "reply", id: 9, ok: true, token: forgedToken }));
+  assert.equal(strudelReloadToken, "");
+  assert.equal(strudelReplies.length, 0);
 
   // Post-ready init-error from untrusted Strudel code must be ignored (never calls onInitError / never detaches listener).
   strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "init-error", error: "detach", token: validStrudelToken }));
@@ -690,4 +701,19 @@ test("Hydra and Strudel parent postMessage receivers enforce origin, one-time re
   strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "reply", id: 1, ok: true, token: validStrudelToken }));
   assert.equal(strudelMeters.length, 1);
   assert.equal(strudelReplies.length, 1);
+
+  // After a trusted iframe reload (`resetForReload`), stale-token messages are rejected,
+  // a single fresh `ready` rebinds the token, and subsequent messages with the fresh token work.
+  resetForReload();
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "reply", id: 2, ok: true, token: validStrudelToken }));
+  assert.equal(strudelReplies.length, 1, "stale token must be rejected after reload");
+  const reloadedToken = "abcdef0123456789abcdef0123456789";
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "ready", token: reloadedToken }));
+  assert.equal(strudelReloadToken, reloadedToken);
+  // A second post-reload `ready` without another reload must again be ignored.
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "ready", token: forgedToken }));
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "reply", id: 3, ok: true, token: reloadedToken }));
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "meter", operation: 2, rms: 0.25, token: reloadedToken }));
+  assert.equal(strudelReplies.length, 2);
+  assert.equal(strudelMeters.length, 2);
 });

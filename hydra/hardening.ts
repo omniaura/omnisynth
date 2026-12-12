@@ -492,24 +492,20 @@ export function hardenHydraRuntime(
           throw new _TypeError("Hydra .out() must be invoked on a valid GlslSource instance.");
         }
         if (origGlslFn && wrappedOutRender) {
-          try {
-            // Compile passes BEFORE arming `allowedOutputTarget` so hostile getters on
-            // `this.transforms` cannot call `o0.render(...)` directly during compilation.
-            const passes = _ReflectApply(origGlslFn, this, [target]);
-            if (_isArray(passes)) {
-              const synthRef = (this as { synth?: { currentFunctions?: unknown[] } }).synth;
-              if (synthRef && typeof synthRef === "object") synthRef.currentFunctions = [];
-              const prevTarget = allowedOutputTarget;
-              allowedOutputTarget = target;
-              try {
-                _ReflectApply(wrappedOutRender, target, [passes]);
-              } finally {
-                allowedOutputTarget = prevTarget;
-              }
-              return;
+          // Compile passes BEFORE arming `allowedOutputTarget` so hostile getters on
+          // `this.transforms` cannot call `o0.render(...)` directly during compilation.
+          // Propagate compilation and validation failures to hydra/main.ts so evaluate() reports `{ ok: false }`.
+          const passes = _ReflectApply(origGlslFn, this, [target]);
+          if (_isArray(passes)) {
+            const synthRef = (this as { synth?: { currentFunctions?: unknown[] } }).synth;
+            if (synthRef && typeof synthRef === "object") synthRef.currentFunctions = [];
+            const prevTarget = allowedOutputTarget;
+            allowedOutputTarget = target;
+            try {
+              _ReflectApply(wrappedOutRender, target, [passes]);
+            } finally {
+              allowedOutputTarget = prevTarget;
             }
-          } catch (error) {
-            console.warn("shader could not compile", error);
             return;
           }
         }

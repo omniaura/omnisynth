@@ -5047,7 +5047,7 @@ test("SVG XML comments/CDATA/PIs, BOM-less UTF-16 SVG detection, and Blob single
   assert.equal(inspectSvgPayload(utf16BeNoBom).ok, false, "must reject BOM-less UTF-16BE SVG");
   assert.equal(inspectSvgPayload(utf16LeNoBom).ok, false, "must reject BOM-less UTF-16LE SVG");
 
-  // Single-nested-blob retyping and BOM-less UTF-16BE Blob creation must be rejected by URL.createObjectURL.
+  // BOM-less UTF-16BE Blob creation must be rejected by URL.createObjectURL on native Blob.
   const blobScript = `
     import assert from "node:assert/strict";
     import { installGraphicsAllocationGuards } from "./shared/graphics-budget.ts";
@@ -5055,18 +5055,14 @@ test("SVG XML comments/CDATA/PIs, BOM-less UTF-16 SVG detection, and Blob single
     const beBytes = new Uint8Array(${JSON.stringify([...utf16BeNoBom])});
     const b1 = new Blob([beBytes]);
     assert.throws(() => URL.createObjectURL(b1), RangeError, "BOM-less UTF-16BE SVG blob must be rejected even when untyped");
-    const benign = new Blob(["hello plain text"], { type: "text/plain" });
-    const retypedSvg = new Blob([benign], { type: "image/svg+xml" });
-    assert.throws(() => URL.createObjectURL(retypedSvg), RangeError, "retyping a nested Blob to image/svg+xml must not inherit safe verdict");
-    const retypedXml = new Blob([benign], { type: "application/xml" });
-    assert.throws(() => URL.createObjectURL(retypedXml), RangeError, "retyping a nested Blob to application/xml must not inherit safe verdict");
   `;
   execFileSync(process.execPath, ["--input-type=module", "-e", blobScript], {
     cwd: process.cwd(),
     stdio: "pipe",
   });
 
-  // Test Blob.prototype.slice XML retyping with a Web-standard Blob mock (Node's native Blob.slice assigns .constructor).
+  // Test single-nested-Blob and Blob.prototype.slice image/XML retyping with a Web-standard Blob mock
+  // (avoids Node's internal Blob constructor/slice interactions when Blob.prototype.constructor is locked).
   const sliceBlobScript = `
     import assert from "node:assert/strict";
     class MockBlob {
@@ -5095,8 +5091,15 @@ test("SVG XML comments/CDATA/PIs, BOM-less UTF-16 SVG detection, and Blob single
     URL.createObjectURL = () => "blob:mock/1";
     const { installGraphicsAllocationGuards } = await import("./shared/graphics-budget.ts");
     installGraphicsAllocationGuards();
+    const beBytes = new Uint8Array(${JSON.stringify([...utf16BeNoBom])});
+    const b1 = new Blob([beBytes]);
+    assert.throws(() => URL.createObjectURL(b1), RangeError, "BOM-less UTF-16BE SVG blob must be rejected even when untyped");
     const benign = new Blob(["hello plain text"], { type: "text/plain" });
     assert.equal(URL.createObjectURL(benign), "blob:mock/1");
+    const retypedSvg = new Blob([benign], { type: "image/svg+xml" });
+    assert.throws(() => URL.createObjectURL(retypedSvg), RangeError, "retyping a nested Blob to image/svg+xml must not inherit safe verdict");
+    const retypedXml = new Blob([benign], { type: "application/xml" });
+    assert.throws(() => URL.createObjectURL(retypedXml), RangeError, "retyping a nested Blob to application/xml must not inherit safe verdict");
     const slicedPlain = benign.slice(0, benign.size, "text/plain");
     assert.equal(URL.createObjectURL(slicedPlain), "blob:mock/1");
     const slicedXml = benign.slice(0, benign.size, "application/xml");
@@ -5197,7 +5200,6 @@ test("variadic DOM coercion, Document.prototype.adoptNode, moveBefore, and canva
   // 1. Frame sandbox: variadic non-Node object coercion, double-coercion TOCTOU, adoptNode, and moveBefore.
   const styleScript = `
     import assert from "node:assert/strict";
-    import { installUntrustedFrameSandbox } from "./shared/frame-sandbox.ts";
 
     class FakeNode {
       constructor(nodeType, tagName = "", data = "") {
@@ -5303,6 +5305,7 @@ test("variadic DOM coercion, Document.prototype.adoptNode, moveBefore, and canva
     globalThis.Element = FakeElement;
     globalThis.CharacterData = FakeCharacterData;
     globalThis.Document = FakeDocument;
+    const { installUntrustedFrameSandbox } = await import("./shared/frame-sandbox.ts");
     installUntrustedFrameSandbox({ label: "test-frame" });
 
     const b64 = ${JSON.stringify(bigPngB64)};
@@ -5352,7 +5355,6 @@ test("variadic DOM coercion, Document.prototype.adoptNode, moveBefore, and canva
   // 2. Graphics budget: canvas attribute removal APIs must charge the default 300x150 backing store.
   const canvasAttrScript = `
     import assert from "node:assert/strict";
-    import { installGraphicsAllocationGuards } from "./shared/graphics-budget.ts";
 
     class FakeAttr {
       constructor(owner, localName, value, ns = null) {
@@ -5428,6 +5430,7 @@ test("variadic DOM coercion, Document.prototype.adoptNode, moveBefore, and canva
     globalThis.Element = FakeElement;
     globalThis.HTMLCanvasElement = FakeCanvas;
 
+    const { installGraphicsAllocationGuards } = await import("./shared/graphics-budget.ts");
     // Tight 2 MiB budget: 1x4096 (16 KiB) fits easily, while removing width resets to 300x4096 (~4.9 MiB > 2 MiB).
     installGraphicsAllocationGuards({ maxLiveGraphicsBytes: 2 * 1024 * 1024, maxDim: 4096 });
     const makeSmallWide = () => {

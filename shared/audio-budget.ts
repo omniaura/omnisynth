@@ -2013,7 +2013,10 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       enumerable: false,
     });
     const webkitOfflineDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "webkitOfflineAudioContext");
-    if (webkitOfflineDesc && webkitOfflineDesc.configurable !== false) {
+    if (
+      typeof (globalThis as Record<string, unknown>).webkitOfflineAudioContext === "function" &&
+      (!webkitOfflineDesc || webkitOfflineDesc.configurable !== false)
+    ) {
       _ObjectDefineProperty(globalThis, "webkitOfflineAudioContext", {
         value: CappedOfflineAudioContext,
         writable: false,
@@ -3200,7 +3203,10 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       });
     }
     const webkitDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "webkitAudioContext");
-    if (webkitDesc && webkitDesc.configurable !== false && webkitDesc.value === NativeAudioContext) {
+    if (
+      typeof (globalThis as Record<string, unknown>).webkitAudioContext === "function" &&
+      (!webkitDesc || webkitDesc.configurable !== false)
+    ) {
       _ObjectDefineProperty(globalThis, "webkitAudioContext", {
         value: CappedAudioContext,
         writable: false,

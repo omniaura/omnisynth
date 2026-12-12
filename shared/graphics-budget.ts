@@ -23,6 +23,7 @@ export const MAX_LIVE_GRAPHICS_BYTES = 768 * 1024 * 1024;
 export const MAX_LIVE_WEBGL_BYTES = 768 * 1024 * 1024;
 export const MAX_IMAGE_BLOB_BYTES = 50 * 1024 * 1024;
 export const MAX_SVG_INSPECT_BYTES = 2 * 1024 * 1024;
+const SVG_PROBE_BYTES = 4096;
 export const MAX_IMAGE_INSPECT_TIMEOUT_MS = 60_000;
 export const MAX_PATH2D_SEGMENTS = 1_000_000;
 export const PATH2D_BYTES_PER_SEGMENT = 24;
@@ -614,7 +615,7 @@ function looksLikeSvgOrXml(b: Uint8Array): boolean {
     // UTF-16LE/BE BOM: inspect 16-bit code units for leading whitespace then '<'.
     const le = b[0] === 0xff;
     let i = 2;
-    const lim = _MathMin(b.length, 4096);
+    const lim = _MathMin(b.length, SVG_PROBE_BYTES);
     while (i + 1 < lim) {
       const cu = le ? b[i] | (b[i + 1] << 8) : (b[i] << 8) | b[i + 1];
       if (cu === 0x20 || cu === 0x09 || cu === 0x0a || cu === 0x0d || cu === 0x0c) {
@@ -623,11 +624,12 @@ function looksLikeSvgOrXml(b: Uint8Array): boolean {
       }
       return cu === 0x3c;
     }
-    return false;
+    // Fail closed when the entire probe window is whitespace so padded XML/SVG cannot slip past.
+    return b.length >= SVG_PROBE_BYTES;
   }
   let i = 0;
   if (b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) i = 3; // UTF-8 BOM
-  const lim = _MathMin(b.length, 4096);
+  const lim = _MathMin(b.length, SVG_PROBE_BYTES);
   while (i < lim) {
     const c = b[i];
     if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0c) {
@@ -636,7 +638,8 @@ function looksLikeSvgOrXml(b: Uint8Array): boolean {
     }
     return c === 0x3c; // '<'
   }
-  return false;
+  // Fail closed when the entire probe window is whitespace so padded XML/SVG cannot slip past.
+  return b.length >= SVG_PROBE_BYTES;
 }
 
 function decodeXmlEntitiesOnce(raw: string): string {
@@ -2886,7 +2889,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     // Pass 2: after all user coercions have finished, capture final bytes from all parts.
     const byteViews: Uint8Array[] = [];
     let totalBytes = 0;
-    const head32 = new _Uint8Array(32);
+    const headBuf = new _Uint8Array(SVG_PROBE_BYTES);
     let headLen = 0;
     for (let i = 0; i < cleanParts.length; i++) {
       let view = encodedStrings[i];
@@ -2899,9 +2902,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       }
       byteViews[byteViews.length] = view;
       totalBytes += view.byteLength;
-      if (headLen < 32 && view.byteLength > 0) {
-        const take = _MathMin(32 - headLen, view.byteLength);
-        for (let k = 0; k < take; k++) head32[headLen++] = view[k];
+      if (headLen < SVG_PROBE_BYTES && view.byteLength > 0) {
+        const take = _MathMin(SVG_PROBE_BYTES - headLen, view.byteLength);
+        _ReflectApply(_u8Set, headBuf, [take === view.byteLength ? view : _ReflectApply(_u8Subarray, view, [0, take]), headLen]);
+        headLen += take;
       }
     }
 
@@ -2913,7 +2917,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const isNonSvgImageMime =
       (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) && !isSvgMime;
     const headSlice =
-      headLen < 32 ? (_ReflectApply(_u8Subarray, head32, [0, headLen]) as Uint8Array) : head32;
+      headLen < SVG_PROBE_BYTES ? (_ReflectApply(_u8Subarray, headBuf, [0, headLen]) as Uint8Array) : headBuf;
     const isRasterHead = isRasterImageSignature(headSlice);
     const isSvgBlob = !isRasterHead && (isSvgMime || looksLikeSvgOrXml(headSlice));
     if (!isRasterHead && !isNonSvgImageMime && !isSvgBlob) {
@@ -2946,8 +2950,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     if (byteViews.length === 1) {
       inspectBuf = byteViews[0];
     } else if (
-      (headLen >= 4 && head32[0] === 0x89 && head32[1] === 0x50 && head32[2] === 0x4e && head32[3] === 0x47) ||
-      (headLen >= 2 && head32[0] === 0x42 && head32[1] === 0x4d)
+      (headLen >= 4 && headBuf[0] === 0x89 && headBuf[1] === 0x50 && headBuf[2] === 0x4e && headBuf[3] === 0x47) ||
+      (headLen >= 2 && headBuf[0] === 0x42 && headBuf[1] === 0x4d)
     ) {
       // PNG IHDR (24 B) and BMP DIB header (26 B) live strictly in the first 64 bytes.
       const cap = _MathMin(totalBytes, 64);
@@ -3146,7 +3150,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             const isSvgMime = _ReflectApply(_StringStartsWith, lowerMime, ["image/svg"]) as boolean;
             const isNonSvgImageMime =
               (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) && !isSvgMime;
-            const headBlob = _ReflectApply(_blobSlice, b, [0, _MathMin(32, sz)]) as Blob;
+            const headBlob = _ReflectApply(_blobSlice, b, [0, _MathMin(SVG_PROBE_BYTES, sz)]) as Blob;
             const headP = _ReflectApply(_blobArrayBuffer, headBlob, []) as Promise<ArrayBuffer>;
             return _ReflectApply(_PromiseThen, headP, [
               (headAb: ArrayBuffer) => {

@@ -56,6 +56,7 @@ test("the hydra frame has no privileged surface and checks who is talking", () =
     assert.doesNotMatch(text, /parent\.document/, `${name}: no parent.document`);
     assert.doesNotMatch(text, /\brequire\s*\(/, `${name}: no require()`);
   }
+  assert.match(src, /event\.isTrusted\s*!==\s*true/, "rejects synthetic MessageEvent dispatch");
   assert.match(src, /eventSource\s*!==\s*parent/);
   assert.match(src, /_MessageEventOriginGet/, "reads sender origin via primordial MessageEvent.prototype.origin getter");
   assert.match(src, /_MessageEventSourceGet/, "reads sender source via primordial MessageEvent.prototype.source getter");
@@ -98,6 +99,7 @@ test("hydra scope uses own-property checks, binds primordials, installs shared s
   assert.match(src, /_ObjectHasOwn\(synth,\s*key\)/);
   assert.doesNotMatch(src, /key\s+in\s+(live|synth)\b/);
   assert.match(src, /initialReplyOrigin/);
+  assert.match(src, /event\.isTrusted\s*!==\s*true/);
   assert.match(src, /const _isSafeInteger = Number\.isSafeInteger/);
   assert.match(src, /installUntrustedFrameSandbox/);
   assert.match(src, /"AudioContext"/);
@@ -174,6 +176,7 @@ test("strudel iframe enforces pre-allocation TimeSpan/CPS/reverb/audio/live-tick
   assert.match(src, /activeEvalTicket/);
   assert.match(src, /MAX_STRUDEL_POLYPHONY/);
   assert.match(src, /initialReplyOrigin/);
+  assert.match(src, /event\.isTrusted\s*!==\s*true/);
   assert.match(src, /const _isSafeInteger = Number\.isSafeInteger/);
   assert.match(strudelSandbox, /BLOCKED_STRUDEL_GLOBALS/);
   assert.match(strudelSandbox, /"strudelScope"/);
@@ -449,8 +452,9 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
       `synth.${prop} must reject getter redefinition`,
     );
   }
-  // Hostile pass.uniforms getter during .out.call(fakeThis, o0) must not be able to overwrite o0.draw mid-render.
+  // Hostile pass.uniforms getter during .out.call(fakeThis, o0) must throw before arming activeRenderTarget and not hijack o0.draw.
   let hijackedDrawCalled = false;
+  let getterCaughtErr = "";
   const fakeThis = {
     synth: gen as Record<string, unknown>,
     glsl() {
@@ -459,9 +463,14 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
           frag: "void main() {}",
           uniforms: {
             get evil() {
-              o0.draw = () => {
-                hijackedDrawCalled = true;
-              };
+              try {
+                o0.draw = () => {
+                  hijackedDrawCalled = true;
+                };
+              } catch (err) {
+                getterCaughtErr = err instanceof Error ? err.message : String(err);
+                throw err;
+              }
               return 1;
             },
           },
@@ -470,6 +479,69 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
     },
   };
   (sourceClassProto as { out: (o: unknown) => void }).out.call(fakeThis, o0);
+  assert.match(getterCaughtErr, /cannot be modified directly/, "hostile uniforms getter must hit the guarded o0.draw setter before activeRenderTarget is armed");
   (o0.tick as (props: unknown) => void)({ time: 3, resolution: [64, 64] });
   assert.equal(hijackedDrawCalled, false, "hostile uniforms getter must not arm activeRenderTarget and hijack o0.draw");
+
+  // Verify chained Hydra sketch compiles & renders cleanly.
+  const chained = (osc as unknown as (f: number, s: number, o: number) => { rotate: (n: number) => { kaleid: (n: number) => { out: (o: unknown) => void } } })(10, 0.1, 1)
+    .rotate(0.5)
+    .kaleid(4);
+  chained.out(o0);
+  (o0.tick as (props: unknown) => void)({ time: 4, resolution: [64, 64] });
+  assert.equal(lastDrawTag, "custom", "chained multi-transform Hydra sketch must still render cleanly");
+
+  // Verify the render wrapper validates every pass (rejecting oversized GLSL in pass[1]) and forwards all passes.
+  const badSecondPass = {
+    synth: gen as Record<string, unknown>,
+    glsl() {
+      return [
+        { frag: "void main() {}", uniforms: { a: 1 } },
+        { frag: "x".repeat(200_000), uniforms: { b: 2 } },
+      ];
+    },
+  };
+  const callsBeforeBadPass = drawCalls;
+  (sourceClassProto as { out: (o: unknown) => void }).out.call(badSecondPass, o0);
+  assert.equal(drawCalls, callsBeforeBadPass);
+
+  // Verify a second runtime with a multi-pass capturing Output.prototype.render receives all passes in order.
+  let forwardedPasses: Array<{ frag: string; uniforms: Record<string, unknown> }> = [];
+  class MultiPassOutput {
+    draw = () => {};
+    fbos = [{}];
+    attributes = {};
+    uniforms = { time: "t" };
+    vert = "";
+    positionBuffer = {};
+    precision = "mediump";
+    pingPongIndex = 0;
+    regl = mockRegl;
+    render(passes: unknown) {
+      forwardedPasses = passes as Array<{ frag: string; uniforms: Record<string, unknown> }>;
+    }
+    tick() {}
+    getCurrent() {}
+    getTexture() {}
+  }
+  class BaseGlsl {
+    out(o: { render: (p: unknown) => void }) {
+      o.render([
+        { frag: "pass-0", uniforms: { u0: 1 } },
+        { frag: "pass-1", uniforms: { u1: 2 } },
+      ]);
+    }
+    glsl() {}
+    compile() {}
+    addTransform() {}
+  }
+  class SubGlsl extends BaseGlsl {}
+  const mpOut = new MultiPassOutput();
+  const mpSynth: Record<string, unknown> = { o0: mpOut, update: () => {}, afterUpdate: () => {}, hush: () => {}, render: () => {}, solid: () => new SubGlsl() };
+  hardenHydraRuntime({ synth: mpSynth, generator: { sourceClass: SubGlsl } }, mpSynth);
+  new SubGlsl().out(mpOut);
+  assert.equal(forwardedPasses.length, 2, "Output.prototype.render wrapper must preserve all passes");
+  assert.equal(forwardedPasses[0].frag, "pass-0");
+  assert.equal(forwardedPasses[1].frag, "pass-1");
+  assert.deepEqual(forwardedPasses[1].uniforms, { u1: 2 });
 });

@@ -228,6 +228,7 @@ function evaluate(code: string): void {
 }
 
 window.addEventListener("message", (event) => {
+  if (event.isTrusted !== true) return;
   const eventSource = _MessageEventSourceGet ? _ReflectApply(_MessageEventSourceGet, event, []) : event.source;
   const eventOrigin = _MessageEventOriginGet ? (_ReflectApply(_MessageEventOriginGet, event, []) as string) : event.origin;
   const eventData = (_MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, event, []) : event.data) as

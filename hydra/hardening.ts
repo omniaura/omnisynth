@@ -343,41 +343,45 @@ export function hardenHydraRuntime(
           if (!_isArray(passes) || passes.length === 0 || passes.length > 16) {
             throw new _TypeError("Hydra output.render() expects a non-empty passes array.");
           }
-          const rawPass = passes[0];
-          if (!rawPass || typeof rawPass !== "object" || _isArray(rawPass)) {
-            throw new _TypeError("Hydra output.render() pass must be an object.");
-          }
-          const passRec = rawPass as Record<string, unknown>;
-          const frag = passRec.frag;
-          if (typeof frag !== "string" || frag.length > MAX_HYDRA_RENDER_GLSL_CHARS) {
-            throw new _RangeError(
-              `Hydra output.render() shader exceeds maximum ${MAX_HYDRA_RENDER_GLSL_CHARS} characters.`,
-            );
-          }
-          // Snapshot own uniforms into a plain object BEFORE arming `activeRenderTarget` so a
-          // hostile getter on `pass.uniforms` cannot write `o0.draw = ...` mid-render.
-          const cleanUniforms: Record<string, unknown> = {};
-          const rawUniforms = passRec.uniforms;
-          if (rawUniforms !== undefined && rawUniforms !== null) {
-            if (typeof rawUniforms !== "object" || _isArray(rawUniforms)) {
-              throw new _TypeError("Hydra output.render() uniforms must be an object.");
+          const cleanPasses: Array<{ frag: string; uniforms: Record<string, unknown> }> = [];
+          for (let pi = 0; pi < passes.length; pi++) {
+            const rawPass = passes[pi];
+            if (!rawPass || typeof rawPass !== "object" || _isArray(rawPass)) {
+              throw new _TypeError("Hydra output.render() pass must be an object.");
             }
-            const uKeys = _ObjectKeys(rawUniforms as Record<string, unknown>);
-            if (uKeys.length > MAX_HYDRA_RENDER_UNIFORMS) {
+            const passRec = rawPass as Record<string, unknown>;
+            const frag = passRec.frag;
+            if (typeof frag !== "string" || frag.length > MAX_HYDRA_RENDER_GLSL_CHARS) {
               throw new _RangeError(
-                `Hydra output.render() uniforms exceeds maximum ${MAX_HYDRA_RENDER_UNIFORMS} entries.`,
+                `Hydra output.render() shader exceeds maximum ${MAX_HYDRA_RENDER_GLSL_CHARS} characters.`,
               );
             }
-            for (let ui = 0; ui < uKeys.length; ui++) {
-              const k = uKeys[ui];
-              if (_ReflectApply(_SetHas, UNSAFE_HYDRA_KEYS, [k]) as boolean) continue;
-              cleanUniforms[k] = (rawUniforms as Record<string, unknown>)[k];
+            // Snapshot own uniforms into a plain object BEFORE arming `activeRenderTarget` so a
+            // hostile getter on `pass.uniforms` cannot write `o0.draw = ...` mid-render.
+            const cleanUniforms: Record<string, unknown> = {};
+            const rawUniforms = passRec.uniforms;
+            if (rawUniforms !== undefined && rawUniforms !== null) {
+              if (typeof rawUniforms !== "object" || _isArray(rawUniforms)) {
+                throw new _TypeError("Hydra output.render() uniforms must be an object.");
+              }
+              const uKeys = _ObjectKeys(rawUniforms as Record<string, unknown>);
+              if (uKeys.length > MAX_HYDRA_RENDER_UNIFORMS) {
+                throw new _RangeError(
+                  `Hydra output.render() uniforms exceeds maximum ${MAX_HYDRA_RENDER_UNIFORMS} entries.`,
+                );
+              }
+              for (let ui = 0; ui < uKeys.length; ui++) {
+                const k = uKeys[ui];
+                if (_ReflectApply(_SetHas, UNSAFE_HYDRA_KEYS, [k]) as boolean) continue;
+                cleanUniforms[k] = (rawUniforms as Record<string, unknown>)[k];
+              }
             }
+            cleanPasses[cleanPasses.length] = { frag, uniforms: cleanUniforms };
           }
           const prev = activeRenderTarget;
           activeRenderTarget = this;
           try {
-            return _ReflectApply(origOutRender, this, [[{ frag, uniforms: cleanUniforms }]]);
+            return _ReflectApply(origOutRender, this, [cleanPasses]);
           } finally {
             activeRenderTarget = prev;
           }

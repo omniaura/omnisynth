@@ -579,12 +579,16 @@ function dispose(): Promise<void> {
 }
 // A pagehide that will be restored from the back-forward cache must keep the engine alive.
 window.addEventListener("pagehide", (event) => {
+  if (event.isTrusted !== true) return;
   const persisted = _PageTransitionPersistedGet
     ? Boolean(_ReflectApply(_PageTransitionPersistedGet, event, []))
     : event.persisted;
   if (!persisted) void dispose().catch(() => {});
 });
-window.addEventListener("unload", () => void dispose().catch(() => {}));
+window.addEventListener("unload", (event) => {
+  if (event.isTrusted !== true) return;
+  void dispose().catch(() => {});
+});
 
 // Only the app may drive this frame: its file:// window in production or the
 // Vite dev server. The asset server's CSP frame-ancestors allows the same set,
@@ -592,6 +596,7 @@ window.addEventListener("unload", () => void dispose().catch(() => {}));
 const TRUSTED_PARENTS = new Set(["file://", "null", "http://localhost:1420", "http://127.0.0.1:1420"]);
 
 window.addEventListener("message", (event) => {
+  if (event.isTrusted !== true) return;
   const eventSource = _MessageEventSourceGet ? _ReflectApply(_MessageEventSourceGet, event, []) : event.source;
   const eventOrigin = _MessageEventOriginGet ? (_ReflectApply(_MessageEventOriginGet, event, []) as string) : event.origin;
   const eventData = (_MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, event, []) : event.data) as

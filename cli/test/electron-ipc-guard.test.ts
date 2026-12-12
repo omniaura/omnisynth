@@ -4614,8 +4614,13 @@ test("installAudioAllocationGuards wraps webkitOfflineAudioContext with CappedOf
       constructor(ch, len, sr) { this.numberOfChannels = ch; this.length = len; this.sampleRate = sr; }
       startRendering() { return Promise.resolve({ numberOfChannels: this.numberOfChannels, length: this.length, sampleRate: this.sampleRate }); }
     }
+    // Install webkitOfflineAudioContext on globalThis's prototype to verify inherited aliases are also shadowed.
+    Object.defineProperty(Object.getPrototypeOf(globalThis), "webkitOfflineAudioContext", {
+      value: FakeOfflineAudioContext,
+      configurable: true,
+      writable: true,
+    });
     globalThis.OfflineAudioContext = FakeOfflineAudioContext;
-    globalThis.webkitOfflineAudioContext = FakeOfflineAudioContext;
     installAudioAllocationGuards();
     lockWebAudioPrototypes();
     assert.strictEqual(globalThis.webkitOfflineAudioContext, globalThis.OfflineAudioContext);
@@ -4745,6 +4750,13 @@ test("graphics-budget blocks CSS url(/*) + image-set control obfuscation, SVG em
 
     const evilSvgBlob = new Blob([${JSON.stringify(evilSvgs[0])}], { type: "image/svg+xml" });
     assert.throws(() => URL.createObjectURL(evilSvgBlob), RangeError, "evil SVG Blob must be rejected by URL.createObjectURL");
+    // Leading whitespace (>32 bytes and >4096 bytes) without image MIME must still trigger SVG inspection in both new Blob() and Response.blob().
+    const paddedEvil33 = " ".repeat(64) + ${JSON.stringify(evilSvgs[0])};
+    const paddedEvil5000 = " ".repeat(5000) + ${JSON.stringify(evilSvgs[0])};
+    const paddedBlob33 = new Blob([paddedEvil33], { type: "text/plain" });
+    const paddedBlob5000 = new Blob([paddedEvil5000]);
+    assert.throws(() => URL.createObjectURL(paddedBlob33), RangeError, ">32B whitespace-padded SVG Blob must be rejected");
+    assert.throws(() => URL.createObjectURL(paddedBlob5000), RangeError, ">4096B whitespace-padded SVG Blob must be rejected");
     const cleanSvgBlob = new Blob([${JSON.stringify(cleanSvg)}], { type: "image/svg+xml" });
     const cleanUrl = URL.createObjectURL(cleanSvgBlob);
     assert.equal(typeof cleanUrl, "string");
@@ -4752,6 +4764,54 @@ test("graphics-budget blocks CSS url(/*) + image-set control obfuscation, SVG em
     void prevCreateObjUrl;
   `;
   execFileSync(process.execPath, ["--input-type=module", "-e", domScript], {
+    cwd: process.cwd(),
+    stdio: "pipe",
+  });
+
+  // Also test the async Response.prototype.blob() path in isolation using a Web-standard Blob mock
+  // (avoids Node's internal Blob.slice `transferredBlob.constructor = Blob` assignment when Blob.prototype.constructor is locked).
+  const respBlobScript = `
+    import assert from "node:assert/strict";
+    class MockBlob {
+      constructor(parts = [], opts = {}) {
+        const chunks = [];
+        const enc = new TextEncoder();
+        for (const p of parts) {
+          if (typeof p === "string") chunks.push(enc.encode(p));
+          else if (p instanceof Uint8Array) chunks.push(p);
+          else if (p instanceof MockBlob) chunks.push(p._bytes);
+        }
+        const total = chunks.reduce((s, c) => s + c.byteLength, 0);
+        this._bytes = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) { this._bytes.set(c, off); off += c.byteLength; }
+        this._type = String(opts?.type ?? "");
+      }
+      get size() { return this._bytes.byteLength; }
+      get type() { return this._type; }
+      slice(start = 0, end = this._bytes.byteLength, type = "") {
+        return new MockBlob([this._bytes.slice(start, end)], { type });
+      }
+      async arrayBuffer() { return this._bytes.buffer.slice(this._bytes.byteOffset, this._bytes.byteOffset + this._bytes.byteLength); }
+    }
+    class MockResponse {
+      constructor(body, type = "") { this._body = body; this._type = type; }
+      async blob() { return new MockBlob([this._body], { type: this._type }); }
+    }
+    globalThis.Blob = MockBlob;
+    globalThis.Response = MockResponse;
+    URL.createObjectURL = () => "blob:mock/1";
+    const { installGraphicsAllocationGuards } = await import("./shared/graphics-budget.ts");
+    installGraphicsAllocationGuards();
+    const evilSvg = ${JSON.stringify(evilSvgs[0])};
+    const r33 = await new MockResponse(" ".repeat(64) + evilSvg, "text/plain").blob();
+    assert.throws(() => URL.createObjectURL(r33), RangeError, "async Response.blob() >32B whitespace-padded SVG must be rejected");
+    const r5000 = await new MockResponse(" ".repeat(5000) + evilSvg, "").blob();
+    assert.throws(() => URL.createObjectURL(r5000), RangeError, "async Response.blob() >4096B whitespace-padded SVG must be rejected");
+    const rClean = await new MockResponse(${JSON.stringify(cleanSvg)}, "image/svg+xml").blob();
+    assert.equal(URL.createObjectURL(rClean), "blob:mock/1");
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", respBlobScript], {
     cwd: process.cwd(),
     stdio: "pipe",
   });

@@ -90,6 +90,7 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
       banks: [],
     });
     const protoPolluteAttempt = await host.page.evaluate(() => {
+      "use strict";
       let protoThrew = false;
       try {
         (Object.prototype as Record<string, unknown>).workletSrc = "x";
@@ -98,27 +99,42 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
       }
       return {
         protoThrew,
+        hasOwnPolluted: Object.hasOwn(Object.prototype, "workletSrc"),
         compileKabelStillUndefined: (globalThis as Record<string, unknown>).compileKabel === undefined,
       };
     });
-    const kbProto = await runStrudel({
-      id: "kb-proto",
-      code: "s('sine')",
-      cycles: 1,
-      sampleRate: 22050,
-      seed: 1,
-      banks: [],
-    });
+    let kbProto: RenderRes;
+    try {
+      kbProto = await runStrudel({
+        id: "kb-proto",
+        code: "s('sine')",
+        cycles: 1,
+        sampleRate: 22050,
+        seed: 1,
+        banks: [],
+      });
+    } finally {
+      await host.page.evaluate(() => {
+        try {
+          delete (Object.prototype as Record<string, unknown>).workletSrc;
+        } catch {
+          /* ignore if sealed */
+        }
+      });
+    }
     const kabelCheck = {
       compileKabelStillUndefined: protoPolluteAttempt.compileKabelStillUndefined,
       directError: kbDirect.error,
       directLogs: kbDirect.logs ?? [],
       protoThrew: protoPolluteAttempt.protoThrew,
+      hasOwnPolluted: protoPolluteAttempt.hasOwnPolluted,
       protoError: kbProto.error,
       protoLogs: kbProto.logs ?? [],
     };
     assert.equal(kabelCheck.compileKabelStillUndefined, true);
     assert.equal(kabelCheck.directError, null);
+    assert.equal(kabelCheck.protoThrew, true, "sealed Object.prototype must reject workletSrc pollution");
+    assert.equal(kabelCheck.hasOwnPolluted, false);
     assert.equal(kabelCheck.protoError, null);
     assert.ok(
       !kabelCheck.directLogs.some((l) => /compileKabel|generic-processor/i.test(l)),
@@ -211,28 +227,41 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
       seed: 1,
       banks: [],
     });
-    const ownCalled = await host.page.evaluate(() => {
+    const sourceProtoSetup = await host.page.evaluate(() => {
+      "use strict";
       const g = globalThis as Record<string, unknown>;
       const called = Boolean(g.__sourceCalled);
       g.__sourceCalled = false;
+      let protoThrew = false;
       try {
         (Object.prototype as Record<string, unknown>).source = () => {
           g.__sourceCalled = true;
           return { connect(d: unknown) { return d; } };
         };
       } catch {
-        /* Object.prototype is sealed */
+        protoThrew = true;
       }
-      return called;
+      return { ownCalled: called, protoThrew, hasOwnPolluted: Object.hasOwn(Object.prototype, "source") };
     });
-    const rProto = await runStrudel({
-      id: "src-proto",
-      code: "s('sine')",
-      cycles: 1,
-      sampleRate: 22050,
-      seed: 1,
-      banks: [],
-    });
+    let rProto: RenderRes;
+    try {
+      rProto = await runStrudel({
+        id: "src-proto",
+        code: "s('sine')",
+        cycles: 1,
+        sampleRate: 22050,
+        seed: 1,
+        banks: [],
+      });
+    } finally {
+      await host.page.evaluate(() => {
+        try {
+          delete (Object.prototype as Record<string, unknown>).source;
+        } catch {
+          /* ignore if sealed */
+        }
+      });
+    }
     const workletAudit = await host.page.evaluate(() => {
       const g = globalThis as Record<string, unknown>;
       const protoCalled = Boolean(g.__sourceCalled);
@@ -248,7 +277,9 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
       return { protoCalled, bbErr: tryWorklet("byte-beat-processor"), gpErr: tryWorklet("generic-processor") };
     });
     assert.equal(rOwn.error, null);
-    assert.equal(ownCalled, false, "hap.value.source callback must never execute");
+    assert.equal(sourceProtoSetup.ownCalled, false, "hap.value.source callback must never execute");
+    assert.equal(sourceProtoSetup.protoThrew, true, "sealed Object.prototype must reject source pollution");
+    assert.equal(sourceProtoSetup.hasOwnPolluted, false);
     assert.equal(rProto.error, null);
     assert.equal(workletAudit.protoCalled, false, "Object.prototype.source callback must never execute");
     assert.match(workletAudit.bbErr, /blocked/i);
@@ -547,14 +578,24 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
       banks: [],
     });
     assert.equal(renderApiBlocked.error, null, `sealed render API sync check failed: ${renderApiBlocked.error ?? ""}`);
-    const asyncApiBlocked = await host.page.evaluate(() => {
+    const asyncApiBlocked = await host.page.evaluate(async () => {
       let blocked = 0;
       try { window.omnisynthRender.renderTone({ id: "pwn", song: {} as never, seconds: 100, sampleRate: 48000, seed: 1 }); } catch { blocked++; }
       try { window.omnisynthRender.check({ code: "s('sine')", cycles: 1 }); } catch { blocked++; }
       try { window.omnisynthRender.invoke("forged", "toneInstruments", []); } catch { blocked++; }
-      return blocked;
+      // Also verify whitespace-padded SVG Blobs (>32B and >4096B) are rejected in real Chromium for both Blob and Response.blob().
+      const evilSvg = '<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA//8AAP//"/></svg>';
+      let svgBlocked = 0;
+      for (const pad of [64, 5000]) {
+        const text = " ".repeat(pad) + evilSvg;
+        try { URL.createObjectURL(new Blob([text], { type: "text/plain" })); } catch { svgBlocked++; }
+        const rb = await new Response(text, { headers: { "content-type": "text/plain" } }).blob();
+        try { URL.createObjectURL(rb); } catch { svgBlocked++; }
+      }
+      return { blocked, svgBlocked };
     });
-    assert.equal(asyncApiBlocked, 3, "window.omnisynthRender must remain sealed against async/post-eval calls from page code");
+    assert.equal(asyncApiBlocked.blocked, 3, "window.omnisynthRender must remain sealed against async/post-eval calls from page code");
+    assert.equal(asyncApiBlocked.svgBlocked, 4, "whitespace-padded SVG Blobs must be blocked in both Blob and Response.blob()");
   } finally {
     await host.close();
   }

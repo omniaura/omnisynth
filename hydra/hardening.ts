@@ -44,6 +44,7 @@ const MAX_HYDRA_FUNCTION_INPUTS = 16;
 const MAX_HYDRA_GLSL_CHARS = 16_384;
 const MAX_HYDRA_RENDER_GLSL_CHARS = 131_072;
 const MAX_HYDRA_RENDER_UNIFORMS = 256;
+const MAX_HYDRA_TRANSFORMS = 128;
 const MAX_HYDRA_INPUT_DEFAULT_STR = 64;
 
 export const BLOCKED_SYNTH_KEYS: ReadonlySet<string> = new _Set(["screencap", "loadScript", "tick"]);
@@ -167,16 +168,31 @@ export function hardenHydraRuntime(
   if (hydraProto && hydraProto !== Object.prototype) lockOwnOrInheritedMethod(hydraProto, null, "hush");
   lockOwnOrInheritedMethod(hydra, hydraProto, "hush");
 
+  // Freeze live `o`/`s` output/source arrays and lock `o`, `s`, `o0..o3`, `s0..s3` properties on
+  // both `hydra` and `synth` so untrusted sketches cannot append persistent `{ tick() {} }` hooks
+  // to Hydra's frame loop or replace outputs/sources across sketch resets.
+  for (const arr of [hydra.o, hydra.s, synth.o, synth.s]) {
+    if (_isArray(arr)) _ObjectFreeze(arr);
+  }
+  for (const prop of ["o", "s", "o0", "o1", "o2", "o3", "s0", "s1", "s2", "s3"]) {
+    lockExistingMethod(hydra, prop);
+    lockExistingMethod(synth, prop);
+  }
+
   // Capture and harden the shared `regl` instance(s) so untrusted sketches cannot
   // overwrite `regl.texture` to persist hooks across resets, call `regl.destroy()` to kill
   // the shared WebGL context, or register persistent `regl.frame()`/`regl.on()` callbacks.
   const lockedReglSet = new _WeakSet<object>();
   let capturedReglTexture: ((o: unknown) => unknown) | null = null;
+  let capturedReglFn: ((...args: unknown[]) => unknown) | null = null;
   const hardenRegl = (candidate: unknown): void => {
     if (!candidate || (typeof candidate !== "object" && typeof candidate !== "function")) return;
     const reglObj = candidate as object & Record<string, unknown>;
     if (_ReflectApply(_WeakSetHas, lockedReglSet, [reglObj])) return;
     _ReflectApply(_WeakSetAdd, lockedReglSet, [reglObj]);
+    if (!capturedReglFn && typeof reglObj === "function") {
+      capturedReglFn = reglObj as unknown as (...args: unknown[]) => unknown;
+    }
     if (!capturedReglTexture && typeof reglObj.texture === "function") {
       capturedReglTexture = _ReflectApply(_FunctionBind, reglObj.texture, [reglObj]) as (o: unknown) => unknown;
     }
@@ -277,7 +293,27 @@ export function hardenHydraRuntime(
   for (let i = 0; i < 4; i++) {
     const srcObj = synth[`s${i}`] as Record<string, unknown> | undefined;
     if (!srcObj || typeof srcObj !== "object") continue;
-    lockExistingMethod(srcObj, "regl");
+    // Replace sN.regl with a frozen non-callable texture-only facade so untrusted sketches
+    // cannot invoke regl(...) directly through s0..s3.regl to bypass Output.prototype.render limits.
+    const srcOrigRegl = srcObj.regl as { texture?: (o: unknown) => unknown } | undefined;
+    const srcTextureFn =
+      srcOrigRegl && typeof srcOrigRegl.texture === "function"
+        ? (_ReflectApply(_FunctionBind, srcOrigRegl.texture, [srcOrigRegl]) as (o: unknown) => unknown)
+        : capturedReglTexture;
+    if (srcTextureFn) {
+      const reglDesc = _ObjectGetOwnPropertyDescriptor(srcObj, "regl");
+      if (!reglDesc || reglDesc.configurable !== false) {
+        const restrictedSrcRegl = _ObjectFreeze({ texture: srcTextureFn });
+        _ObjectDefineProperty(srcObj, "regl", {
+          value: restrictedSrcRegl,
+          writable: false,
+          configurable: false,
+          enumerable: reglDesc?.enumerable ?? true,
+        });
+      }
+    } else {
+      lockExistingMethod(srcObj, "regl");
+    }
     lockExistingMethod(srcObj, "label");
     _ReflectApply(_WeakMapSet, sourceSrcMap, [srcObj, srcObj.src ?? null]);
     _ReflectApply(_WeakMapSet, sourceTexMap, [srcObj, srcObj.tex]);
@@ -325,6 +361,8 @@ export function hardenHydraRuntime(
   const outputPingPong = new _WeakMap<object, 0 | 1>();
   let allowedOutputTarget: object | null = null;
   let activeRenderTarget: object | null = null;
+  let inReglCompile = false;
+  let pendingCompiledDraw: unknown = null;
   for (let i = 0; i < 4; i++) {
     const outObj = synth[`o${i}`] as Record<string, unknown> | undefined;
     if (!outObj || typeof outObj !== "object") continue;
@@ -341,14 +379,50 @@ export function hardenHydraRuntime(
           return _ReflectApply(_WeakMapGet, outputDrawFns, [this]);
         },
         set(this: object, fn: unknown) {
-          if (activeRenderTarget !== this) {
+          if (
+            activeRenderTarget !== this ||
+            inReglCompile ||
+            (pendingCompiledDraw !== null && fn !== pendingCompiledDraw)
+          ) {
             throw new _Error("Hydra output.draw cannot be modified directly in this sandboxed frame.");
           }
           if (typeof fn === "function") {
+            pendingCompiledDraw = null;
             _ReflectApply(_WeakMapSet, outputDrawFns, [this, fn as (props?: unknown) => unknown]);
           }
         },
       });
+    }
+    // Gate oN.regl so untrusted sketches cannot call o0.regl({ frag, vert, uniforms }) directly
+    // outside Output.prototype.render, and bracket regl compilation with `inReglCompile` so hostile
+    // uniform Proxies cannot hijack o0.draw mid-compile.
+    const outOrigRegl =
+      typeof outObj.regl === "function" ? (outObj.regl as (...args: unknown[]) => unknown) : capturedReglFn;
+    if (outOrigRegl) {
+      const reglDesc = _ObjectGetOwnPropertyDescriptor(outObj, "regl");
+      if (!reglDesc || reglDesc.configurable !== false) {
+        const gatedOutRegl = function gatedOutputRegl(this: unknown, ...args: unknown[]) {
+          if (activeRenderTarget !== outObj) {
+            throw new _Error("Hydra output.regl() cannot be called directly in this sandboxed frame.");
+          }
+          const prevCompile = inReglCompile;
+          inReglCompile = true;
+          try {
+            const compiled = _ReflectApply(outOrigRegl, outOrigRegl, args);
+            pendingCompiledDraw = compiled;
+            return compiled;
+          } finally {
+            inReglCompile = prevCompile;
+          }
+        };
+        _ObjectFreeze(gatedOutRegl);
+        _ObjectDefineProperty(outObj, "regl", {
+          value: gatedOutRegl,
+          writable: false,
+          configurable: false,
+          enumerable: reglDesc?.enumerable ?? true,
+        });
+      }
     }
     const ppDesc = _ObjectGetOwnPropertyDescriptor(outObj, "pingPongIndex");
     if (!ppDesc || ppDesc.configurable !== false) {
@@ -421,11 +495,14 @@ export function hardenHydraRuntime(
           cleanPasses[cleanPasses.length] = { frag, uniforms: cleanUniforms };
         }
         const prev = activeRenderTarget;
+        const prevPending = pendingCompiledDraw;
         activeRenderTarget = this;
+        pendingCompiledDraw = null;
         try {
           return _ReflectApply(origOutRender, this, [cleanPasses]);
         } finally {
           activeRenderTarget = prev;
+          pendingCompiledDraw = prevPending;
         }
       };
       _ObjectDefineProperty(outputProto, "render", {
@@ -484,12 +561,29 @@ export function hardenHydraRuntime(
         if (!target || typeof target !== "object" || !_ReflectApply(_WeakSetHas, validOutputs, [target])) {
           throw new _TypeError("Hydra .out() target must be a valid Hydra output (o0-o3).");
         }
-        if (
-          (glslSourceProto && !_ReflectApply(_ObjectIsPrototypeOf, glslSourceProto, [this])) ||
-          _ObjectHasOwn(this, "glsl") ||
-          _ObjectHasOwn(this, "compile")
-        ) {
+        const proto = _ObjectGetPrototypeOf(this);
+        const validReceiver = sourceClassProto
+          ? proto === sourceClassProto
+          : Boolean(glslSourceProto && _ReflectApply(_ObjectIsPrototypeOf, glslSourceProto, [this]));
+        if (!validReceiver || _ObjectHasOwn(this, "glsl") || _ObjectHasOwn(this, "compile")) {
           throw new _TypeError("Hydra .out() must be invoked on a valid GlslSource instance.");
+        }
+        const rawTransforms = (this as { transforms?: unknown }).transforms;
+        if (rawTransforms !== undefined) {
+          if (!_isArray(rawTransforms) || rawTransforms.length > MAX_HYDRA_TRANSFORMS) {
+            throw new _RangeError(
+              `Hydra .out() transforms must be an array up to ${MAX_HYDRA_TRANSFORMS} entries.`,
+            );
+          }
+          for (let ti = 0; ti < rawTransforms.length; ti++) {
+            const tr = rawTransforms[ti] as { transform?: { glsl?: unknown } } | null | undefined;
+            const trGlsl = tr && typeof tr === "object" ? tr.transform?.glsl : undefined;
+            if (typeof trGlsl === "string" && trGlsl.length > MAX_HYDRA_GLSL_CHARS) {
+              throw new _RangeError(
+                `Hydra .out() transform shader exceeds maximum ${MAX_HYDRA_GLSL_CHARS} characters.`,
+              );
+            }
+          }
         }
         if (origGlslFn && wrappedOutRender) {
           // Compile passes BEFORE arming `allowedOutputTarget` so hostile getters on

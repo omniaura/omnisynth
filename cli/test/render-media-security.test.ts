@@ -1291,3 +1291,83 @@ test("mixcheck and master --stems-in reject duplicate canonical stems, cap --exc
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("decodeWav and decodeAudioFile enforce zero-byte budgets and reject duplicate fmt / trailing data chunk desync", () => {
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-wav-desync-"));
+  const savedSec = process.env.OMNISYNTH_ANALYZE_MAX_SECONDS;
+  try {
+    const buildChunk = (id: string, body: Uint8Array): Uint8Array => {
+      const pad = body.length % 2;
+      const out = new Uint8Array(8 + body.length + pad);
+      for (let i = 0; i < 4; i++) out[i] = id.charCodeAt(i);
+      new DataView(out.buffer).setUint32(4, body.length, true);
+      out.set(body, 8);
+      return out;
+    };
+    const buildFmt = (sr: number, ch = 1, bits = 8): Uint8Array => {
+      const b = new Uint8Array(16);
+      const dv = new DataView(b.buffer);
+      dv.setUint16(0, 1, true);
+      dv.setUint16(2, ch, true);
+      dv.setUint32(4, sr, true);
+      dv.setUint32(8, sr * ch * (bits / 8), true);
+      dv.setUint16(12, ch * (bits / 8), true);
+      dv.setUint16(14, bits, true);
+      return buildChunk("fmt ", b);
+    };
+    const wrapRiff = (...chunks: Uint8Array[]): Uint8Array => {
+      const bodyLen = chunks.reduce((n, c) => n + c.length, 0);
+      const out = new Uint8Array(12 + bodyLen);
+      out.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+      new DataView(out.buffer).setUint32(4, 4 + bodyLen, true);
+      out.set([0x57, 0x41, 0x56, 0x45], 8); // WAVE
+      let off = 12;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.length;
+      }
+      return out;
+    };
+
+    // 1. decodeWav(bytes, 0) must reject non-empty WAVs instead of falling back to 1.5 GiB.
+    const smallWav = encodeWav([new Float32Array(100)], 8000, 16);
+    assert.throws(() => decodeWav(smallWav, 0), /exceeding maximum 0/);
+    assert.throws(() => decodeWav(smallWav, -10), /exceeding maximum 0/);
+
+    // 2. Duplicate fmt chunk before data is rejected.
+    const dupFmt = wrapRiff(buildFmt(8000), buildFmt(44100), buildChunk("data", new Uint8Array(16)));
+    assert.throws(() => decodeWav(dupFmt), /duplicate fmt/);
+
+    // 3. Trailing second data/fmt chunk after an empty first data chunk must NOT bypass maxBytes: 0 or maxAnalyzeSeconds.
+    const smuggledWav = wrapRiff(
+      buildFmt(768000, 1, 8),
+      buildChunk("data", new Uint8Array(0)),
+      buildFmt(1000, 1, 8),
+      buildChunk("data", new Uint8Array(10_000).fill(128)),
+    );
+    const decodedDirect = decodeWav(smuggledWav);
+    assert.equal(decodedDirect.channels[0].length, 0, "decodeWav must stop at the first data chunk");
+    assert.equal(decodedDirect.sampleRate, 768000, "trailing fmt chunk after data must not overwrite sampleRate");
+
+    const smuggledPath = join(dir, "smuggled.wav");
+    writeFileSync(smuggledPath, smuggledWav);
+    assert.throws(
+      () => decodeAudioFile(smuggledPath, { mode: "normalize", maxBytes: 0 }),
+      /decoded-PCM budget exhausted/,
+      "direct WAV normalize path must reject maxBytes: 0",
+    );
+    assert.throws(
+      () => decodeAudioFile(smuggledPath, { mode: "analyze", maxBytes: 0 }),
+      /more than this command holds in memory/,
+      "direct WAV analyze path must reject maxBytes: 0",
+    );
+
+    process.env.OMNISYNTH_ANALYZE_MAX_SECONDS = "1";
+    const analyzed = decodeAudioFile(smuggledPath, { mode: "analyze" });
+    assert.equal(analyzed.channels[0].length, 0, "smuggled trailing data chunk must not bypass maxAnalyzeSeconds");
+  } finally {
+    if (savedSec === undefined) delete process.env.OMNISYNTH_ANALYZE_MAX_SECONDS;
+    else process.env.OMNISYNTH_ANALYZE_MAX_SECONDS = savedSec;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

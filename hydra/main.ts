@@ -10,6 +10,7 @@
  *   frame  → parent { type: "ready" } | { type: "result", id, ok, error? }
  */
 import Hydra from "hydra-synth";
+import { lockWebAudioPrototypes } from "../shared/audio-budget.ts";
 import { installUntrustedFrameSandbox } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards, MAX_SURFACE_DIM } from "../shared/graphics-budget.ts";
 import { lockSandboxBuiltins } from "../shared/strudel-sandbox.ts";
@@ -222,8 +223,10 @@ for (let i = 0; i < 4; i++) {
 }
 const { resetSketch } = hardenHydraRuntime(hydraRec, synth as unknown as Record<string, unknown>);
 // Seal core JS built-in constructors, prototypes (including Object.prototype, Array.prototype
-// after Hydra's ArrayUtils.init(), Set/Map/WeakMap/Promise/Function/Proxy/Reflect), and
-// collection iterators so untrusted Hydra sketches cannot tamper with origin checks or frame control.
+// after Hydra's ArrayUtils.init(), Set/Map/WeakMap/Promise/Function/Proxy/Reflect),
+// EventTarget.prototype (via lockWebAudioPrototypes), and collection iterators so untrusted
+// Hydra sketches cannot tamper with origin checks, DOM events, or frame control.
+lockWebAudioPrototypes();
 lockSandboxBuiltins();
 // Sketches run inside `with (scope)`: Hydra sources/outputs are bound to the
 // synth, while `time`, `bpm`, `a` and `level` resolve live on every frame so

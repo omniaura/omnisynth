@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import type { RequestOptions as HttpsRequestOptions } from "node:https";
 import { tmpdir } from "node:os";
@@ -29,6 +29,7 @@ import {
   isBlockedDesktopSessionRequest,
   isBlockedStrudelFrameRequest,
   isDisposableQaProfileDir,
+  isQaCredentialsIsolated,
   isSafeExternalUrl,
   isTrustedAppUrl,
   isValidProviderId,
@@ -43,8 +44,11 @@ import {
   resolveAllowedBridgeAttachmentPath,
   resolveSafeLoginShell,
   resolveTrustedDevServerUrl,
+  resolveTrustedQaPort,
   sanitizeSuggestedFilename,
   selectPrivateOmnisynthEndpoint,
+  setQaCredentialsIsolated,
+  shouldExposeQaDebugHandle,
   validateCustomBaseUrl,
   validateDeviceVerificationUrl,
   validateDittoExternalUrl,
@@ -5463,6 +5467,152 @@ test("variadic DOM coercion, Document.prototype.adoptNode, moveBefore, and canva
     assert.throws(() => cMapNs.attributes.removeNamedItemNS(null, "width"), RangeError, "attributes.removeNamedItemNS(null, 'width') must enforce graphicsBudget");
   `;
   execFileSync(process.execPath, ["--input-type=module", "-e", canvasAttrScript], {
+    cwd: process.cwd(),
+    stdio: "pipe",
+  });
+});
+
+test("packaged QA CDP/handle require disposable profile, QA isolates external credentials, and inference/bridge guard edge cases", () => {
+  // 1. Packaged builds reject OMNISYNTH_QA_PORT and --omnisynth-qa unless qaConsentAllowed is true.
+  assert.equal(resolveTrustedQaPort("9333", { isPackaged: true, cliMode: false, qaConsentAllowed: false }), null);
+  assert.equal(resolveTrustedQaPort("9333", { isPackaged: true, cliMode: false, qaConsentAllowed: true }), "9333");
+  assert.equal(resolveTrustedQaPort("9333", { isPackaged: false, cliMode: false, qaConsentAllowed: false }), "9333");
+  assert.equal(resolveTrustedQaPort("9333", { isPackaged: false, cliMode: true, qaConsentAllowed: true }), null);
+
+  assert.equal(shouldExposeQaDebugHandle({ isPackaged: true, qaConsentAllowed: false, qaPort: "9333" }), false);
+  assert.equal(shouldExposeQaDebugHandle({ isPackaged: true, qaConsentAllowed: false, qaPort: null }), false);
+  assert.equal(shouldExposeQaDebugHandle({ isPackaged: true, qaConsentAllowed: true, qaPort: null }), true);
+  assert.equal(shouldExposeQaDebugHandle({ isPackaged: false, qaConsentAllowed: false, qaPort: "9333" }), true);
+  assert.equal(shouldExposeQaDebugHandle({ isPackaged: false, qaConsentAllowed: false, qaPort: null }), false);
+
+  // 2. QA credential isolation toggle works and is wired across main/providers/ditto,
+  //    and inference/bridge guard anonymous chats and malformed replies.
+  assert.equal(isQaCredentialsIsolated(), false);
+  setQaCredentialsIsolated(true);
+  try {
+    assert.equal(isQaCredentialsIsolated(), true);
+  } finally {
+    setQaCredentialsIsolated(false);
+  }
+  assert.equal(isQaCredentialsIsolated(), false);
+
+  const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
+  const providersSrc = readFileSync(join(process.cwd(), "electron", "providers.ts"), "utf8");
+  const dittoSrc = readFileSync(join(process.cwd(), "electron", "ditto.ts"), "utf8");
+  const inferenceSrc = readFileSync(join(process.cwd(), "electron", "inference.ts"), "utf8");
+  const bridgeSrc = readFileSync(join(process.cwd(), "electron", "bridge.ts"), "utf8");
+  assert.match(mainSrc, /if \(qaConsentAllowed\) setQaCredentialsIsolated\(true\)/);
+  assert.match(mainSrc, /resolveTrustedQaPort\(process\.env\.OMNISYNTH_QA_PORT/);
+  assert.match(mainSrc, /shouldExposeQaDebugHandle\(/);
+  assert.match(providersSrc, /if \(isQaCredentialsIsolated\(\)\) return Promise\.resolve\(\)/);
+  assert.match(providersSrc, /if \(isQaCredentialsIsolated\(\)\) return Object\.create\(null\)/);
+  assert.match(dittoSrc, /if \(isQaCredentialsIsolated\(\)\)/);
+  assert.match(inferenceSrc, /Symbol\("anon-chat"\)/);
+  assert.match(bridgeSrc, /if \(!reply \|\| typeof reply !== "object" \|\| typeof reply\.id !== "string"\) return;/);
+
+  // 3. Verify Worklet.prototype.addModule is disabled even when "Worklet" is in extraBlockedGlobals,
+  //    WebSocket is disabled in DEFAULT_BLOCKED_GLOBALS, URL.createObjectURL rejects HTML Blobs,
+  //    and worklet import.meta rewriting hoists once without quadratic amplification.
+  const sandboxScript = `
+    import assert from "node:assert/strict";
+    import { DEFAULT_BLOCKED_GLOBALS, installUntrustedFrameSandbox } from "./shared/frame-sandbox.ts";
+    import { installGraphicsAllocationGuards } from "./shared/graphics-budget.ts";
+    import { createWorkletModuleAnalyzer, installWorkletAddModuleGuard } from "./shared/worklet-guard.ts";
+
+    assert.ok(DEFAULT_BLOCKED_GLOBALS.includes("WebSocket"), "WebSocket must be in DEFAULT_BLOCKED_GLOBALS");
+
+    // (a) extraBlockedGlobals: ["Worklet", "AudioWorklet"] must still lock Worklet.prototype.addModule.
+    class FakeWorklet {
+      addModule() { return Promise.resolve("native"); }
+    }
+    const fakeWorkletProto = FakeWorklet.prototype;
+    globalThis.Worklet = FakeWorklet;
+    globalThis.AudioWorklet = FakeWorklet;
+    globalThis.WebSocket = function FakeWebSocket() {};
+    installUntrustedFrameSandbox({ label: "test-hydra", extraBlockedGlobals: ["Worklet", "AudioWorklet"] });
+    assert.equal(globalThis.Worklet, undefined);
+    assert.equal(globalThis.WebSocket, undefined);
+    assert.throws(() => fakeWorkletProto.addModule("blob:x"), /disabled in test-hydra/);
+    assert.equal(Object.getOwnPropertyDescriptor(fakeWorkletProto, "addModule")?.configurable, false);
+
+    // (b) URL.createObjectURL rejects text/html and application/xhtml+xml Blobs.
+    const created = [];
+    const origCreate = URL.createObjectURL;
+    URL.createObjectURL = (obj) => { created.push(obj); return "blob:http://127.0.0.1:1/test"; };
+    installGraphicsAllocationGuards();
+    assert.throws(
+      () => URL.createObjectURL(new Blob(["hello <script>1</script>"], { type: "text/html; charset=utf-8" })),
+      RangeError,
+      "text/html Blob URL must be rejected",
+    );
+    assert.throws(
+      () => URL.createObjectURL(new Blob(["plain"], { type: "application/xhtml+xml" })),
+      RangeError,
+      "application/xhtml+xml Blob URL must be rejected",
+    );
+    const jsUrl = URL.createObjectURL(new Blob(["export const x = 1;"], { type: "text/javascript" }));
+    assert.ok(jsUrl.startsWith("blob:"));
+    assert.equal(created.length, 1);
+
+    // (c) Worklet import.meta hoisting avoids quadratic expansion on large data: URLs.
+    class GuardWorklet {
+      addModule(url) { return Promise.resolve(url); }
+    }
+    const blobStore = new Map();
+    let seq = 0;
+    const rawCreate = (b) => {
+      const u = "blob:http://127.0.0.1:1/w-" + (++seq);
+      blobStore.set(u, b);
+      return u;
+    };
+    const rawRevoke = () => {};
+    Object.defineProperty(globalThis, "Worklet", { value: undefined, configurable: false });
+    // Test installWorkletAddModuleGuard in an isolated subprocess below for clean Worklet prototype.
+    void GuardWorklet; void blobStore; void rawCreate; void rawRevoke; void origCreate; void createWorkletModuleAnalyzer; void installWorkletAddModuleGuard;
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", sandboxScript], {
+    cwd: process.cwd(),
+    stdio: "pipe",
+  });
+
+  const workletHoistScript = `
+    import assert from "node:assert/strict";
+    import { createWorkletModuleAnalyzer, installWorkletAddModuleGuard } from "./shared/worklet-guard.ts";
+
+    const blobTexts = new Map();
+    let seq = 0;
+    URL.createObjectURL = (blob) => {
+      const u = "blob:http://127.0.0.1:1/w-" + (++seq);
+      blobTexts.set(u, blob);
+      return u;
+    };
+    URL.revokeObjectURL = () => {};
+    const captured = [];
+    class FakeWorklet {
+      async addModule(shimUrl) {
+        const shim = await blobTexts.get(shimUrl).text();
+        captured.push(shim);
+      }
+    }
+    globalThis.Worklet = FakeWorklet;
+    globalThis.AudioWorklet = FakeWorklet;
+    installWorkletAddModuleGuard(createWorkletModuleAnalyzer, { label: "test-hoist", maxBytes: 128 * 1024 });
+
+    // ~64 KiB data: URL containing 2,000 repetitions of "import.meta;" (would expand to ~130 MiB without hoisting).
+    const body = "import.meta;".repeat(2000) + "//" + "a".repeat(30_000);
+    const dataUrl = "data:text/javascript," + encodeURIComponent(body);
+    const w = new FakeWorklet();
+    await w.addModule(dataUrl);
+    assert.equal(captured.length, 1);
+    // Find the rewritten entry blob (first created blob in materialize).
+    const rewrittenEntry = await blobTexts.get("blob:http://127.0.0.1:1/w-1").text();
+    assert.ok(rewrittenEntry.startsWith("const __omnisynthImportMeta=Object.freeze({__proto__:null,url:"), "import.meta must be hoisted once");
+    assert.ok(rewrittenEntry.length < 256 * 1024, "rewritten module must stay linear in size (got " + rewrittenEntry.length + ")");
+    const rewrittenBody = rewrittenEntry.slice(rewrittenEntry.indexOf("\\n") + 1);
+    assert.equal(rewrittenBody.includes("import.meta"), false, "all import.meta spans in module body must be rewritten");
+    assert.ok(rewrittenBody.includes("__omnisynthImportMeta;"), "module body must reference hoisted import.meta binding");
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", workletHoistScript], {
     cwd: process.cwd(),
     stdio: "pipe",
   });

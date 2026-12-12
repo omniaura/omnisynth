@@ -43,7 +43,8 @@ function evaluator(win: ElectronWindow): RenderPage {
     if (!r || !r.ok) throw new Error(r?.error ?? "page evaluation failed");
     return r.value;
   };
-  return { evaluate } as unknown as RenderPage;
+  const url = () => (win.isDestroyed() ? "" : win.webContents.getURL());
+  return { evaluate, url } as unknown as RenderPage;
 }
 
 export async function openElectronRenderHost(opts: HostOptions = {}): Promise<RenderHost> {
@@ -176,7 +177,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
       await new Promise((r) => setTimeout(r, 25));
     }
     const hostToken = randomBytes(24).toString("hex");
-    registerRenderPageToken(page, hostToken);
+    registerRenderPageToken(page, hostToken, origin);
     await page.evaluate((t) => window.omnisynthRender.init(t), hostToken);
     return { win, page };
   };

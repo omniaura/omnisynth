@@ -1756,12 +1756,41 @@ export function installWorkletAddModuleGuard(
         }
 
         // Merge the two already-sorted, non-overlapping edit lists (`deps` and `importMetas`) in O(n).
+        // Hoist `import.meta` into a single frozen null-prototype constant per module so a large
+        // `data:` entry URL repeating `import.meta;` cannot amplify quadratically into a multi-GiB string.
         const src = node.sourceText;
-        const metaReplacement = `({__proto__:null,url:${_JSONStringify(node.href)}})`;
+        let metaIdent = "";
+        let metaDecl = "";
+        if (node.importMetas.length > 0) {
+          let candidate = "__omnisynthImportMeta";
+          let suffix = 0;
+          while ((_ReflectApply(_StringIndexOf, src, [candidate]) as number) >= 0) {
+            candidate = `__omnisynthImportMeta_${++suffix}`;
+          }
+          metaIdent = candidate;
+          metaDecl = `const ${metaIdent}=Object.freeze({__proto__:null,url:${_JSONStringify(node.href)}});\n`;
+        }
+        const maxRewrittenChars = maxBytes * 2;
         let di = 0;
         let mi = 0;
         let pos = 0;
         let rewritten = "";
+        if (metaDecl) {
+          // Preserve any leading shebang (`#!...`) on line 1 before hoisting the binding.
+          if (src.length >= 2 && src[0] === "#" && src[1] === "!") {
+            let nl = _ReflectApply(_StringIndexOf, src, ["\n"]) as number;
+            const cr = _ReflectApply(_StringIndexOf, src, ["\r"]) as number;
+            if (cr >= 0 && (nl < 0 || cr < nl)) nl = cr;
+            const lineEnd = nl >= 0 ? nl + 1 : src.length;
+            rewritten = (_ReflectApply(_StringSlice, src, [0, lineEnd]) as string) + (nl >= 0 ? "" : "\n") + metaDecl;
+            pos = lineEnd;
+          } else {
+            rewritten = metaDecl;
+          }
+          if (rewritten.length > maxRewrittenChars) {
+            throw new _Error(`Rewritten worklet module exceeds maximum size (${maxRewrittenChars} chars) in ${label}.`);
+          }
+        }
         while (di < node.depCount || mi < node.importMetas.length) {
           const useDep =
             di < node.depCount &&
@@ -1773,11 +1802,17 @@ export function installWorkletAddModuleGuard(
             pos = dep.end;
           } else {
             const meta = node.importMetas[mi++];
-            rewritten += _ReflectApply(_StringSlice, src, [pos, meta.start]) + metaReplacement;
+            rewritten += _ReflectApply(_StringSlice, src, [pos, meta.start]) + metaIdent;
             pos = meta.end;
+          }
+          if (rewritten.length > maxRewrittenChars) {
+            throw new _Error(`Rewritten worklet module exceeds maximum size (${maxRewrittenChars} chars) in ${label}.`);
           }
         }
         rewritten += _ReflectApply(_StringSlice, src, [pos, src.length]);
+        if (rewritten.length > maxRewrittenChars) {
+          throw new _Error(`Rewritten worklet module exceeds maximum size (${maxRewrittenChars} chars) in ${label}.`);
+        }
 
         const blobUrl = makeJsBlobUrl(rewritten);
         _ReflectApply(_SetDelete, visiting, [href]);

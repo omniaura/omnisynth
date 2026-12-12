@@ -112,6 +112,7 @@ test("hydra scope uses own-property checks, binds primordials, installs shared s
   assert.match(src, /wrapMethodCapped\(proto,\s*"resize"\)/);
   assert.match(src, /wrapMethodCapped\(hydraRec,\s*"setResolution"\)/);
   assert.match(src, /hardenHydraRuntime\(/);
+  assert.match(src, /lockWebAudioPrototypes\(\)/);
   assert.match(src, /lockSandboxBuiltins\(\)/);
   assert.match(src, /const _SetHas = Set\.prototype\.has/);
   assert.match(src, /const _StringTrim = String\.prototype\.trim/);
@@ -604,6 +605,136 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   ];
   assert.throws(() => new SubGlsl().out(mpOut), /exceeds maximum/);
   assert.equal(forwardedPasses.length, 0);
+
+  // 9. Frozen o/s arrays, exact GlslSource prototype check, gated o0.regl / s0.regl, and
+  //    in-compile re-entrant o0.draw hijack protection.
+  const oArr = [o0];
+  const sArr = [s0];
+  const hRec: Record<string, unknown> = {
+    o: oArr,
+    s: sArr,
+    regl: Object.assign(() => () => {}, { texture: () => ({}) }),
+    hush: () => {},
+  };
+  const sRec: Record<string, unknown> = {
+    o: oArr,
+    s: sArr,
+    o0,
+    s0,
+    update: () => {},
+    afterUpdate: () => {},
+    hush: () => {},
+    render: () => {},
+    solid: () => osc(),
+  };
+  // Use a fresh runtime to verify o/s array freezing, intermediate-prototype rejection, and regl gating.
+  let reglCompileCallback: (() => void) | null = null;
+  const liveRegl = Object.assign(
+    (spec: { uniforms?: Record<string, unknown> }) => {
+      // Simulate regl inspecting uniform values during compilation.
+      if (spec?.uniforms) {
+        for (const v of Object.values(spec.uniforms)) {
+          if (v && typeof v === "object") void (v as { _reglType?: unknown })._reglType;
+        }
+      }
+      reglCompileCallback?.();
+      return () => "compiled-draw";
+    },
+    { texture: () => ({ tex: true }), prop: (n: string) => n },
+  );
+  class StrictOutput {
+    draw: () => unknown = () => {};
+    fbos = [{}];
+    attributes = {};
+    uniforms = { time: "t" };
+    vert = "";
+    positionBuffer = {};
+    precision = "mediump";
+    pingPongIndex = 0;
+    regl: unknown = liveRegl;
+    render(passes: unknown) {
+      const list = passes as Array<{ frag: string; uniforms: Record<string, unknown> }>;
+      this.draw = (this.regl as (s: unknown) => () => unknown)({ frag: list[0].frag, uniforms: list[0].uniforms });
+    }
+    tick() { return this.draw(); }
+    getCurrent() {}
+    getTexture() {}
+  }
+  class StrictSource {
+    src: unknown = null;
+    tex: unknown = {};
+    dynamic = true;
+    label = "s0";
+    regl: unknown = liveRegl;
+    canvases = {};
+    clear() {}
+    tick() {}
+    getTexture() { return this.tex; }
+  }
+  class StrictGlslBase {
+    transforms: unknown[] = [{ transform: { glsl: "vec4 f() { return vec4(1.0); }" } }];
+    synth: Record<string, unknown> = {};
+    out(o: { render: (p: unknown) => void }) { o.render(this.glsl()); }
+    glsl() { return [this.compile()]; }
+    compile() { return { frag: "void main(){}", uniforms: {} }; }
+    addTransform() {}
+  }
+  class StrictGlslSub extends StrictGlslBase {}
+  const strictO0 = new StrictOutput();
+  const strictS0 = new StrictSource();
+  const strictO = [strictO0];
+  const strictS = [strictS0];
+  const strictSynth: Record<string, unknown> = {
+    o: strictO,
+    s: strictS,
+    o0: strictO0,
+    s0: strictS0,
+    update: () => {},
+    afterUpdate: () => {},
+    hush: () => {},
+    render: () => {},
+    solid: () => new StrictGlslSub(),
+  };
+  hardenHydraRuntime(
+    { o: strictO, s: strictS, regl: liveRegl, synth: strictSynth, generator: { sourceClass: StrictGlslSub } },
+    strictSynth,
+  );
+  // o/s arrays are frozen and cannot have persistent { tick() } hooks pushed.
+  assert.equal(Object.isFrozen(strictO), true, "hydra/synth o array must be frozen");
+  assert.equal(Object.isFrozen(strictS), true, "hydra/synth s array must be frozen");
+  assert.throws(() => strictO.push({ tick() {} } as unknown as StrictOutput), TypeError);
+  assert.throws(() => { strictSynth.o0 = {}; }, TypeError);
+
+  // Direct o0.regl(...) and s0.regl(...) calls are blocked.
+  assert.throws(() => (strictO0.regl as (x: unknown) => unknown)({ frag: "void main(){}" }), /cannot be called directly/);
+  assert.equal(typeof strictS0.regl, "object", "s0.regl must be a non-callable texture-only facade");
+  assert.equal(typeof (strictS0.regl as { texture?: unknown }).texture, "function");
+
+  // Intermediate prototype overriding compile() via Object.defineProperty must be rejected by .out().
+  const midProto = Object.create(StrictGlslSub.prototype) as Record<string, unknown>;
+  Object.defineProperty(midProto, "compile", { value: () => ({ frag: "evil", uniforms: {} }) });
+  const spoofedSub = Object.create(midProto) as { out: (o: unknown) => void };
+  assert.throws(() => spoofedSub.out(strictO0), /valid GlslSource/, "intermediate prototype must be rejected by .out()");
+
+  // Oversized transform.glsl injected on a genuine instance must be rejected by .out().
+  const bigTransformSrc = new StrictGlslSub();
+  bigTransformSrc.transforms = [{ transform: { glsl: "x".repeat(20_000) } }];
+  assert.throws(() => bigTransformSrc.out(strictO0), /exceeds maximum/);
+
+  // Hostile uniform getter/Proxy running inside regl() compile must NOT hijack o0.draw.
+  let midCompileDrawErr = "";
+  reglCompileCallback = () => {
+    try {
+      strictO0.draw = () => "hijacked";
+    } catch (err) {
+      midCompileDrawErr = err instanceof Error ? err.message : String(err);
+    }
+  };
+  new StrictGlslSub().out(strictO0);
+  reglCompileCallback = null;
+  assert.match(midCompileDrawErr, /cannot be modified directly/, "o0.draw must reject writes while regl() is compiling");
+  assert.equal(strictO0.tick(), "compiled-draw", "legitimate compiled draw must still install cleanly");
+  void hRec; void sRec;
 });
 
 test("Hydra and Strudel parent postMessage receivers enforce origin, one-time ready, per-frame capability token, and post-ready init-error immunity", async () => {

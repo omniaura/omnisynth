@@ -213,6 +213,7 @@ export class Bridge {
 
   /** Renderer replies arrive here (wired from main.ts via ipcMain.on). */
   onReply(reply: RendererReply): void {
+    if (!reply || typeof reply !== "object" || typeof reply.id !== "string") return;
     const p = this.pending.get(reply.id);
     if (!p) return;
     clearTimeout(p.timer);

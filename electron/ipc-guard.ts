@@ -683,6 +683,46 @@ export function isDisposableQaProfileDir(
   return true;
 }
 
+/**
+ * Resolve `OMNISYNTH_QA_PORT` safely:
+ * - Never enabled in bundled CLI mode.
+ * - In packaged builds, permitted ONLY alongside a verified disposable QA profile (`qaConsentAllowed`)
+ *   so an env var alone can never bind an unauthenticated CDP listener to the user's real profile.
+ */
+export function resolveTrustedQaPort(
+  rawPort: string | undefined,
+  opts: { isPackaged: boolean; cliMode: boolean; qaConsentAllowed: boolean },
+): string | null {
+  if (opts.cliMode) return null;
+  if (opts.isPackaged && !opts.qaConsentAllowed) return null;
+  return parseQaPort(rawPort);
+}
+
+/**
+ * Determine whether the renderer QA debug handle (`--omnisynth-qa` / `window.__omnisynth`)
+ * may be exposed: allowed on a verified disposable QA profile or in unpackaged local dev with a QA port.
+ */
+export function shouldExposeQaDebugHandle(opts: {
+  isPackaged: boolean;
+  qaConsentAllowed: boolean;
+  qaPort: string | null;
+}): boolean {
+  if (opts.qaConsentAllowed) return true;
+  return !opts.isPackaged && Boolean(opts.qaPort);
+}
+
+let qaCredentialsIsolated = false;
+
+/** Isolate disposable QA profiles from real `$HOME` / login-shell / ambient-env credentials. */
+export function setQaCredentialsIsolated(isolated: boolean): void {
+  qaCredentialsIsolated = isolated;
+}
+
+/** True when running in a disposable QA profile that must not read real user external credentials. */
+export function isQaCredentialsIsolated(): boolean {
+  return qaCredentialsIsolated;
+}
+
 /** True only for `file://` subresources strictly inside the app's own `dist/` directory. */
 export function isAllowedAppFileUrl(requestUrl: string, appIndexUrl: string): boolean {
   const actual = URL.parse(requestUrl);

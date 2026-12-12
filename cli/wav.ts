@@ -74,6 +74,7 @@ export function decodeWav(bytes: Uint8Array, maxDecodedBytes = MAX_WAV_DECODED_B
   // RF64 (ffmpeg -rf64 auto for > 4 GiB) has the same layout with 0xFFFFFFFF chunk sizes.
   if (bytes.length < 12 || (tag(0) !== "RIFF" && tag(0) !== "RF64") || tag(8) !== "WAVE") throw new Error("not a RIFF/WAVE file");
   let offset = 12;
+  let foundFmt = false;
   let format = 0;
   let channelCount = 0;
   let sampleRate = 0;
@@ -85,6 +86,8 @@ export function decodeWav(bytes: Uint8Array, maxDecodedBytes = MAX_WAV_DECODED_B
     const size = view.getUint32(offset + 4, true);
     const body = offset + 8;
     if (id === "fmt " && size >= 16 && body + 16 <= bytes.length) {
+      if (foundFmt) throw new Error("WAV has duplicate fmt chunk");
+      foundFmt = true;
       format = view.getUint16(body, true);
       channelCount = view.getUint16(body + 2, true);
       sampleRate = view.getUint32(body + 4, true);
@@ -97,7 +100,9 @@ export function decodeWav(bytes: Uint8Array, maxDecodedBytes = MAX_WAV_DECODED_B
       const declared = size === 0xffffffff ? (rf64DataSize ?? bytes.length - body) : size;
       if (declared > bytes.length - body) throw new Error(`WAV data chunk declares ${declared} bytes but only ${bytes.length - body} are present (file truncated?)`);
       data = { start: body, length: declared };
-      if (size === 0xffffffff) break;
+      // Stop at the first data chunk to match readWavHeader() and fixStreamedWav() and prevent
+      // trailing fmt/data chunks from desyncing pre-decode checks.
+      break;
     }
     offset = body + size + (size % 2);
   }
@@ -113,7 +118,7 @@ export function decodeWav(bytes: Uint8Array, maxDecodedBytes = MAX_WAV_DECODED_B
   const frameSize = bytesPerSample * channelCount;
   if (data.length % frameSize !== 0) throw new Error("WAV data chunk ends mid-frame");
   const frames = data.length / frameSize;
-  const decodedLimit = Number.isFinite(maxDecodedBytes) && maxDecodedBytes > 0 ? maxDecodedBytes : MAX_WAV_DECODED_BYTES;
+  const decodedLimit = Number.isFinite(maxDecodedBytes) ? Math.max(0, maxDecodedBytes) : MAX_WAV_DECODED_BYTES;
   if (frames * channelCount * 4 > decodedLimit) {
     throw new Error(`WAV decodes to ${frames * channelCount * 4} bytes of float audio, exceeding maximum ${decodedLimit}`);
   }

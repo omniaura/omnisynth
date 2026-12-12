@@ -31,10 +31,12 @@ import {
   MAX_PENDING_GENERATE,
   MAX_SECRET_VALUE_CHARS,
   parseGenerateDeepLink,
-  parseQaPort,
   readRegularFileBounded,
   resolveTrustedDevServerUrl,
+  resolveTrustedQaPort,
   sanitizeSuggestedFilename,
+  setQaCredentialsIsolated,
+  shouldExposeQaDebugHandle,
   validateCustomBaseUrl,
 } from "./ipc-guard";
 import { loginEnv, warmLoginEnv } from "./providers";
@@ -52,6 +54,7 @@ app.setName("OmniSynth");
 const defaultUserData = app.getPath("userData");
 const qaUserData = process.env.OMNISYNTH_QA_USER_DATA_DIR;
 const qaConsentAllowed = Boolean(qaUserData && isDisposableQaProfileDir(qaUserData, defaultUserData));
+if (qaConsentAllowed) setQaCredentialsIsolated(true);
 if (qaUserData) app.setPath("userData", qaUserData);
 
 // `OmniSynth --omnisynth-cli <args>` is the bundled `omnisynth` command
@@ -78,9 +81,13 @@ if (cliMode) {
 }
 
 // QA automation: OMNISYNTH_QA_PORT exposes the Chrome DevTools protocol so a
-// driver (Playwright over CDP) can control the packaged app end to end.
-// Never expose CDP when running as the bundled CLI.
-const qaPort = cliMode ? null : parseQaPort(process.env.OMNISYNTH_QA_PORT);
+// driver (Playwright over CDP) can control the app end to end.
+// Never expose CDP in bundled CLI mode or against a real user profile in packaged builds.
+const qaPort = resolveTrustedQaPort(process.env.OMNISYNTH_QA_PORT, {
+  isPackaged: app.isPackaged,
+  cliMode,
+  qaConsentAllowed,
+});
 if (qaPort) {
   app.commandLine.appendSwitch("remote-debugging-port", qaPort);
   // Only local DevTools pages may open the debugging socket (Playwright's client sends no Origin).
@@ -160,7 +167,7 @@ function createWindow(): void {
       additionalArguments: [
         `--omnisynth-version=${app.getVersion()}`,
         ...(qaConsentAllowed ? ["--omnisynth-qa-consent"] : []),
-        ...(qaUserData || qaPort ? ["--omnisynth-qa"] : []),
+        ...(shouldExposeQaDebugHandle({ isPackaged: app.isPackaged, qaConsentAllowed, qaPort }) ? ["--omnisynth-qa"] : []),
       ],
       contextIsolation: true,
       nodeIntegration: false,

@@ -322,6 +322,9 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
     opts.maxBytes !== undefined && Number.isFinite(opts.maxBytes)
       ? Math.min(maxDecodedBytes(), Math.max(0, Math.floor(opts.maxBytes)))
       : maxDecodedBytes();
+  if (mode === "normalize" && byteLimit <= 0) {
+    throw new Error(`${file}: decoded-PCM budget exhausted (0 bytes available); split the input or increase the available budget`);
+  }
   const limitSeconds = maxAnalyzeSeconds();
   const header = readWavHeader(file);
   if (header) {
@@ -337,7 +340,7 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
   if (header && directDepth) {
     const decodedBytes = header.frames * header.channels * 4;
     if (mode === "normalize" && decodedBytes > byteLimit) throw tooLarge(file, decodedBytes, byteLimit);
-    const capFrames = Math.floor(limitSeconds * header.sampleRate);
+    if (mode === "analyze" && byteLimit <= 0) throw tooLarge(file, Math.max(decodedBytes, 1), byteLimit);
     if (decodedBytes <= byteLimit) {
       // Bound raw file size tightly against declared PCM payload + metadata overhead so a crafted
       // WAV with a tiny `data` chunk and gigabytes of trailing data cannot bypass maxDecodedBytes().
@@ -348,6 +351,7 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
       // Patch a streamed (unknown-size) header the same way the ffmpeg path does.
       const wav = decodeWav(fixStreamedWav(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)), byteLimit);
       const frames = wav.channels[0]?.length ?? 0;
+      const capFrames = Math.floor(limitSeconds * wav.sampleRate);
       if (mode === "analyze" && frames > capFrames) {
         return { ...wav, channels: wav.channels.map((c) => c.subarray(0, capFrames)), via: "wav", analyzedSeconds: round(capFrames / wav.sampleRate, 3), truncated: true };
       }

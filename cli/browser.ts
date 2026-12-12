@@ -74,10 +74,11 @@ export function sanitizedBrowserEnv(base: NodeJS.ProcessEnv = process.env): Reco
 }
 
 /** Build the Content-Security-Policy for the headless render page (no ws:/wss:, no frames/objects, https + explicit --samples http origins only). */
-export function renderPageCsp(allowHttpOrigins: string[] = []): string {
+export function renderPageCsp(allowHttpOrigins: string[] = [], opts: { allowInlineScript?: boolean } = {}): string {
   const extraHttp = allowHttpOrigins.filter((o) => /^http:\/\/[^\s;,'"<>]+$/i.test(o)).join(" ");
   const net = ["'self'", "https:", ...(extraHttp ? [extraHttp] : []), "data:", "blob:"].join(" ");
-  return `default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; worker-src blob:; connect-src ${net}; media-src ${net}; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
+  const scriptSrc = opts.allowInlineScript ? "'self' 'unsafe-inline' 'unsafe-eval' blob:" : "'self' 'unsafe-eval' blob:";
+  return `default-src 'none'; script-src ${scriptSrc}; worker-src blob:; connect-src ${net}; media-src ${net}; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
 }
 
 /**
@@ -87,7 +88,7 @@ export function renderPageCsp(allowHttpOrigins: string[] = []): string {
  */
 export function serve(headScript?: string, opts: { allowHttpOrigins?: string[] } = {}): Promise<{ server: Server; origin: string }> {
   let expectedHost = "";
-  const csp = renderPageCsp(opts.allowHttpOrigins);
+  const csp = renderPageCsp(opts.allowHttpOrigins, { allowInlineScript: Boolean(headScript) });
   const server = createServer((req, res) => {
     if (expectedHost && req.headers.host !== expectedHost) {
       res.statusCode = 403;
@@ -1402,17 +1403,39 @@ export function initScript(seed: number): string {
 }
 
 /** The slice of a page the render code uses: evaluate a function with one JSON argument. */
-export type RenderPage = Pick<Page, "evaluate">;
+export type RenderPage = Pick<Page, "evaluate"> & { url?: () => string };
 
 const renderPageTokens = new WeakMap<object, string>();
+const renderPageOrigins = new WeakMap<object, string>();
+const revokedRenderPages = new WeakSet<object>();
 
-/** Associate a per-page capability token with a RenderPage (Node/Electron host memory only). */
-export function registerRenderPageToken(page: RenderPage, token: string): void {
+/** Associate a per-page capability token (and optional trusted origin) with a RenderPage (Node/Electron host memory only). */
+export function registerRenderPageToken(page: RenderPage, token: string, origin?: string): void {
+  revokedRenderPages.delete(page as object);
   renderPageTokens.set(page as object, token);
+  if (origin) renderPageOrigins.set(page as object, origin);
+}
+
+/** Revoke a RenderPage's capability token so no subsequent invokeRender() can deliver it. */
+export function revokeRenderPageToken(page: RenderPage): void {
+  revokedRenderPages.add(page as object);
+  renderPageTokens.delete(page as object);
+  renderPageOrigins.delete(page as object);
 }
 
 /** Invoke a sealed `window.omnisynthRender` method from the trusted CLI host. */
 export function invokeRender<T = unknown>(page: RenderPage, method: string, ...args: unknown[]): Promise<T> {
+  if (revokedRenderPages.has(page as object)) {
+    return Promise.reject(new Error("render page capability token was revoked"));
+  }
+  const expectedOrigin = renderPageOrigins.get(page as object);
+  if (expectedOrigin && typeof page.url === "function") {
+    const currentUrl = page.url();
+    if (!isAllowedRenderNavUrl(currentUrl, expectedOrigin)) {
+      revokeRenderPageToken(page);
+      return Promise.reject(new Error(`render page navigated away from trusted render origin (${currentUrl || "unknown"})`));
+    }
+  }
   const token = renderPageTokens.get(page as object) ?? "";
   return page.evaluate(
     ([t, m, a]) => window.omnisynthRender.invoke(t as string, m as string, a as unknown[]),
@@ -1616,6 +1639,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     });
     const openPage = async () => {
       const page = await context.newPage();
+      let initialLoadSeen = false;
       page.on("dialog", (dialog) => void dialog.dismiss().catch(() => {}));
       page.on("popup", (popup) => void popup.close().catch(() => {}));
       page.on("download", (download) => {
@@ -1624,10 +1648,30 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
         void download.cancel().catch(() => {});
       });
       page.on("pageerror", (error) => log(`page error: ${error.message}`));
+      // Playwright's context.route() uses CDP Fetch and does not intercept blob:/data: top-level
+      // navigations; immediately revoke the host token and tear down the page if untrusted code
+      // navigates away (or reloads/navigates again after initial render-page load).
+      page.on("framenavigated", (frame) => {
+        const navUrl = frame.url();
+        const isInitialMainLoad = !initialLoadSeen && frame === page.mainFrame() && isAllowedRenderNavUrl(navUrl, origin);
+        if (isInitialMainLoad) {
+          initialLoadSeen = true;
+          return;
+        }
+        revokeRenderPageToken(page);
+        recordFailure(`${navUrl} (blocked: navigation is not allowed in the render host)`);
+        log(`navigation blocked: ${navUrl}`);
+        void page.close({ runBeforeUnload: false }).catch(() => {});
+      });
       await page.goto(`${origin}/index.html`);
+      initialLoadSeen = true;
       await page.waitForFunction(() => document.title === "omnisynth-render-ready", undefined, { timeout: 30000 });
+      if (!isAllowedRenderNavUrl(page.url(), origin)) {
+        await page.close({ runBeforeUnload: false }).catch(() => {});
+        throw new Error(`render page navigated to unexpected URL during startup: ${page.url()}`);
+      }
       const hostToken = randomBytes(24).toString("hex");
-      registerRenderPageToken(page, hostToken);
+      registerRenderPageToken(page, hostToken, origin);
       await page.evaluate((t) => window.omnisynthRender.init(t), hostToken);
       return page;
     };

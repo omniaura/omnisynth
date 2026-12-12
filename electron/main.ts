@@ -1,5 +1,6 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
-import { existsSync, writeFileSync } from "node:fs";
+import { createUpdates } from "./updates";
+import { app, autoUpdater, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
+import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,6 +15,7 @@ import { deleteSecret, setSecret } from "./secrets";
 import { Bridge } from "./bridge";
 import {
   buildBudgetedHttpsResponse,
+  claimDroppedGrants,
   classifyDesktopHttpsRequest,
   createPinnedHttpsBudget,
   extractBundledCliArgs,
@@ -30,6 +32,7 @@ import {
   MAX_IPC_IDENTIFIER_CHARS,
   MAX_PENDING_GENERATE,
   MAX_SECRET_VALUE_CHARS,
+  MAX_TOTAL_ATTACHMENT_BYTES,
   parseGenerateDeepLink,
   readRegularFileBounded,
   resolveTrustedDevServerUrl,
@@ -99,18 +102,38 @@ app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 let win: BrowserWindow | null = null;
 const bridge = new Bridge({
   window: () => win,
-  readAttachments: (paths) =>
-    paths
-      .map((p) => {
-        try {
-          // Bridge grants always hold canonical realPath values re-verified right before read;
-          // refuse symlinks here to close any TOCTOU swap window between consent and openSync.
-          return readAttachment(p, { noFollow: true });
-        } catch {
-          return null;
+  readAttachments: (paths) => {
+    const out: Attachment[] = [];
+    const skipped: string[] = [];
+    let remaining = MAX_TOTAL_ATTACHMENT_BYTES;
+    for (const p of paths) {
+      if (remaining <= 0) {
+        skipped.push(
+          `${basename(p)}: total attachment size exceeds ${Math.round(MAX_TOTAL_ATTACHMENT_BYTES / 1024 / 1024)} MB`,
+        );
+        continue;
+      }
+      try {
+        // Bridge grants always hold canonical realPath values re-verified right before read;
+        // refuse symlinks here to close any TOCTOU swap window between consent and openSync.
+        const a = readAttachment(p, { noFollow: true, maxBytes: Math.min(MAX_ATTACHMENT_BYTES, remaining) });
+        if (a) {
+          remaining = Math.max(0, remaining - a.size);
+          out.push(a);
         }
-      })
-      .filter((a): a is Attachment => a !== null),
+      } catch (error) {
+        skipped.push(errorMessage(error));
+      }
+    }
+    if (skipped.length && win && !win.isDestroyed()) {
+      void dialog.showMessageBox(win, {
+        type: "warning",
+        message: skipped.length === 1 ? "A file was not attached" : `${skipped.length} files were not attached`,
+        detail: skipped.join("\n"),
+      });
+    }
+    return out;
+  },
 });
 /** A deep-link job that arrived before the renderer finished loading. */
 const pendingGenerate: Array<{ prompt: string; mode?: "new" | "iterate"; source?: string }> = [];
@@ -270,9 +293,17 @@ const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
  */
 function readAttachmentsReportingSkips(paths: string[]): Array<Attachment | null> {
   const skipped: string[] = [];
+  let remaining = MAX_TOTAL_ATTACHMENT_BYTES;
   const out = paths.map((p) => {
+    const cap = Math.min(MAX_ATTACHMENT_BYTES, remaining);
+    if (cap <= 0) {
+      skipped.push(`${basename(p)}: total attachment size exceeds ${Math.round(MAX_TOTAL_ATTACHMENT_BYTES / 1024 / 1024)} MB`);
+      return null;
+    }
     try {
-      return readAttachment(p);
+      const a = readAttachment(p, { maxBytes: cap });
+      if (a) remaining = Math.max(0, remaining - a.size);
+      return a;
     } catch (error) {
       skipped.push(errorMessage(error));
       return null;
@@ -288,15 +319,19 @@ function readAttachmentsReportingSkips(paths: string[]): Array<Attachment | null
   return out;
 }
 
-function readAttachment(path: string, opts: { noFollow?: boolean } = {}): Attachment | null {
+function readAttachment(path: string, opts: { noFollow?: boolean; maxBytes?: number } = {}): Attachment | null {
   const ext = extname(path).toLowerCase();
   const kind: Attachment["kind"] | null = IMAGE_EXT.has(ext) ? "image" : AUDIO_EXT.has(ext) ? "audio" : TEXT_EXT.has(ext) ? "text" : null;
   if (!kind) return null;
+  const limit = Math.min(MAX_ATTACHMENT_BYTES, opts.maxBytes ?? MAX_ATTACHMENT_BYTES);
   let buf: Buffer;
   try {
-    buf = readRegularFileBounded(path, MAX_ATTACHMENT_BYTES, opts);
+    buf = readRegularFileBounded(path, limit, opts);
   } catch (err) {
     if (err instanceof FileTooLargeError) {
+      if (limit < MAX_ATTACHMENT_BYTES) {
+        throw new Error(`${basename(path)}: total attachment size exceeds ${Math.round(MAX_TOTAL_ATTACHMENT_BYTES / 1024 / 1024)} MB`);
+      }
       throw new Error(`${basename(path)} is ${Math.round(err.actualBytes / 1024 / 1024)} MB; attachments are limited to ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB`);
     }
     return null; // vanished, unreadable, or non-regular file: skip it, keep the others
@@ -466,11 +501,8 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.filesReadPaths, (e, paths: unknown) => {
     if (!isMainFrameSender(e) || !Array.isArray(paths)) return [];
-    const now = Date.now();
-    // One entry per requested path, in order (null = not granted, skipped or unreadable), so the
-    // renderer can match results to the dropped File objects by position, not by name.
-    const allowed = paths.slice(0, 64).map((p) => (typeof p === "string" && (dropped.get(p) ?? 0) >= now ? p : null));
-    for (const p of allowed) if (p) dropped.delete(p);
+    // Claim each one-time drop grant immediately so duplicates in the same call cannot replay it.
+    const allowed = claimDroppedGrants(dropped, paths, Date.now(), 64);
     const read = readAttachmentsReportingSkips(allowed.filter((p): p is string => p !== null));
     let next = 0;
     return allowed.map((p) => (p ? read[next++] : null));
@@ -549,11 +581,22 @@ async function installCliCommand(): Promise<void> {
 
 function installMenu(): void {
   if (process.platform !== "darwin") return;
+  const enabled = app.isPackaged && !qaUserData && !qaPort && process.arch === "arm64" &&
+    JSON.parse(readFileSync(join(app.getAppPath(), "package.json"), "utf8")).updatesEnabled === true;
+  const check = enabled ? createUpdates(autoUpdater, app.getVersion(), (text) => {
+    const item = Menu.getApplicationMenu()?.getMenuItemById("updates");
+    if (item) item.label = text;
+  }, async (options) => (await dialog.showMessageBox(options)).response) : null;
   const template: MenuItemConstructorOptions[] = [
     {
       label: app.name,
       submenu: [
         { role: "about" },
+        { label: "Download Latest Release…", visible: !!check, click: () => {
+          void shell.openExternal("https://github.com/omniaura/omnisynth/releases/latest").catch(() =>
+            dialog.showErrorBox("Couldn’t open your browser", "Visit github.com/omniaura/omnisynth/releases/latest"));
+        } },
+        { id: "updates", label: "Check for Updates…", visible: !!check, click: () => check?.(true) },
         { type: "separator" },
         { label: "Install 'omnisynth' Command in PATH…", click: () => void installCliCommand() },
         { type: "separator" },
@@ -572,6 +615,10 @@ function installMenu(): void {
     { role: "windowMenu" },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+  if (check) {
+    setTimeout(check, 30_000).unref();
+    setInterval(check, 4 * 60 * 60 * 1000).unref();
+  }
 }
 
 app.on("web-contents-created", (_event, contents) => {

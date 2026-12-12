@@ -1,5 +1,8 @@
 # Homebrew packaging
 
+The [semantic release workflow](../../docs/MACOS_RELEASE.md) stamps the desktop app and CLI together.
+Use the published tag for the shipped version. CI owns version changes.
+
 Source of truth for OmniSynth's entries in
 [omniaura/homebrew-tap](https://github.com/omniaura/homebrew-tap). The tap
 workflow updates the URLs, version, and checksums through a PR after a signed

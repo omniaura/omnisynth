@@ -181,14 +181,16 @@ export function softClip(channels: Float32Array[], thresholdDb: number, ceilingD
   const c = Math.pow(10, ceilingDb / 20);
   const room = Math.max(1e-6, c - t);
   let maxRed = 0;
-  for (const ch of channels) {
+  for (let chIdx = 0; chIdx < channels.length; chIdx++) {
+    const ch = channels[chIdx];
+    const chGains = gains ? gains[chIdx] : undefined;
     for (let i = 0; i < ch.length; i++) {
       const a = Math.abs(ch[i]);
       if (a <= t) continue;
       const y = t + room * Math.tanh((a - t) / room);
       maxRed = Math.max(maxRed, 20 * Math.log10(a / y));
       ch[i] = Math.sign(ch[i]) * y;
-      if (gains) gains[channels.indexOf(ch)][i] *= y / a;
+      if (chGains) chGains[i] *= y / a;
     }
   }
   return round(maxRed, 2);
@@ -410,6 +412,14 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
   if (!Number.isFinite(ceiling) || ceiling < -60 || ceiling > 0) {
     throw new Error(`master: ceilingDb must be between -60 and 0 (got ${ceiling})`);
   }
+  const mb = o.monoBelow ?? 120;
+  if (!Number.isFinite(mb) || mb < 0 || mb >= sampleRate / 2) {
+    throw new Error(`master: monoBelow must be >= 0 and < ${sampleRate / 2} Hz (got ${mb})`);
+  }
+  const exMix = o.exciterMix ?? (target === "phone" ? 0.7 : target === "balanced" ? 0.4 : 0);
+  if (!Number.isFinite(exMix) || exMix < 0 || exMix > 2) {
+    throw new Error(`master: exciterMix must be between 0 and 2 (got ${exMix})`);
+  }
   const changes: string[] = [];
   const warnings: string[] = [];
   const inputLufs = integratedLoudness(channels, sampleRate);
@@ -422,7 +432,6 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
   const eq: EqBand[] = [{ type: "hpf", hz: sub, order: 4 }];
   changes.push(`high-pass ${sub} Hz (24 dB/oct): removes inaudible rumble that eats headroom`);
   applyEq(channels, sampleRate, eq);
-  const mb = o.monoBelow ?? 120;
   if (mb > 0 && channels.length > 1) {
     monoBelow(channels, sampleRate, mb);
     changes.push(`low end mono below ${mb} Hz (side channel high-passed): bass and kick sit centered and survive a mono speaker`);
@@ -458,7 +467,6 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
   // 3. Bass exciter.
   let ex: MasterReport["exciter"];
   let harmonics: Float32Array | undefined;
-  const exMix = o.exciterMix ?? (target === "phone" ? 0.7 : target === "balanced" ? 0.4 : 0);
   if (exMix > 0) {
     const amount = target === "phone" ? 0.7 : 0.4;
     const supportBefore = bassHarmonicSupport(mono(channels), sampleRate);

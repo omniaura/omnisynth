@@ -497,9 +497,13 @@ async function run(argv: string[]): Promise<number> {
       const profile = str(flags, "profile") ?? "iphone";
       if (!Object.hasOwn(PHONE_PROFILES, profile)) throw new ArgError(`--profile must be one of ${Object.keys(PHONE_PROFILES).join(", ")}`);
       if (num(flags, "bpm") !== undefined && num(flags, "cps") !== undefined) throw new ArgError("use --bpm or --cps, not both");
-      for (const k of ["bpm", "cps", "window"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
+      if (num(flags, "bpm") !== undefined && !(num(flags, "bpm")! >= 1 && num(flags, "bpm")! <= 1000)) throw new ArgError("--bpm must be between 1 and 1000");
+      if (num(flags, "cps") !== undefined && !(num(flags, "cps")! > 0 && num(flags, "cps")! <= 1000)) throw new ArgError("--cps must be between 0 and 1000");
+      if (num(flags, "window") !== undefined && !(num(flags, "window")! > 0)) throw new ArgError("--window must be positive");
+      if (num(flags, "offset") !== undefined && !(num(flags, "offset")! >= 0)) throw new ArgError("--offset must be >= 0");
       const m4 = meter ?? [4, 4];
       const bpm = num(flags, "cps") !== undefined ? num(flags, "cps")! * 60 * ((m4[0] * 4) / m4[1]) : num(flags, "bpm");
+      if (bpm !== undefined && !(bpm >= 1 && bpm <= 1000)) throw new ArgError("--cps resolves to an out-of-range BPM (expected 1..1000)");
       const mixAudio = decodeAudioFile(file, { mode: "normalize" });
       let remainingBytes = Math.max(0, maxDecodedBytes() - decodedPcmBytes(mixAudio.channels));
       let labels: Record<string, string>;
@@ -594,10 +598,13 @@ async function run(argv: string[]): Promise<number> {
       if (![16, 24, 32].includes(bitDepth)) throw new ArgError("--bit-depth must be 16, 24 or 32");
       const audio = decodeAudioFile(file, { mode: "normalize" });
       const m4 = meter ?? [4, 4];
-      for (const k of ["bpm", "cps"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
+      if (num(flags, "bpm") !== undefined && num(flags, "cps") !== undefined) throw new ArgError("use --bpm or --cps, not both");
+      if (num(flags, "bpm") !== undefined && !(num(flags, "bpm")! >= 1 && num(flags, "bpm")! <= 1000)) throw new ArgError("--bpm must be between 1 and 1000");
+      if (num(flags, "cps") !== undefined && !(num(flags, "cps")! > 0 && num(flags, "cps")! <= 1000)) throw new ArgError("--cps must be between 0 and 1000");
       const mb = num(flags, "mono-below");
-      if (mb !== undefined && mb < 0) throw new ArgError("--mono-below must be >= 0 (0 disables)");
+      if (mb !== undefined && !(mb >= 0 && mb < audio.sampleRate / 2)) throw new ArgError(`--mono-below must be >= 0 and < ${audio.sampleRate / 2} Hz (0 disables)`);
       const bpm = num(flags, "cps") !== undefined ? num(flags, "cps")! * 60 * ((m4[0] * 4) / m4[1]) : num(flags, "bpm");
+      if (bpm !== undefined && !(bpm >= 1 && bpm <= 1000)) throw new ArgError("--cps resolves to an out-of-range BPM (expected 1..1000)");
       const check = (channels: Float32Array[]) => mixcheck({ name: basename(file), path: file, channels, sampleRate: audio.sampleRate }, { bpm, meter: bpm ? m4 : undefined, target: "both" });
       const before = flags["no-check"] ? undefined : check(audio.channels);
       log(`mastering ${basename(file)} for ${target}…`);
@@ -689,7 +696,10 @@ async function run(argv: string[]): Promise<number> {
     }
     case "describe": {
       const file = needFile(positionals[0], "audio file");
-        const audio = decodeAudioFile(file, { mode: "normalize" });
+      const audio = decodeAudioFile(file);
+      if (audio.truncated) {
+        throw new Error(`${file}: audio was truncated to ${audio.analyzedSeconds} s; increase OMNISYNTH_ANALYZE_MAX_SECONDS to describe the full file`);
+      }
       const report = describePcm(audio.channels, audio.sampleRate, file);
       out(json, report, () => formatDescribe(report));
       return 0;

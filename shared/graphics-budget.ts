@@ -34,6 +34,7 @@ export const PATH2D_BUDGET_BLOCK = 4096;
 const _Number = Number;
 const _String = String;
 const _RangeError = RangeError;
+const _TypeError = TypeError;
 const _isFinite = Number.isFinite;
 const _isNaN = Number.isNaN;
 const _parseInt = Number.parseInt;
@@ -52,8 +53,20 @@ const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectPrototype = Object.prototype;
 const _ObjectKeys = Object.keys;
+const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectHasOwn = Object.prototype.hasOwnProperty;
+const _DateGetTime = Date.prototype.getTime;
+const _RegExpPrototype = RegExp.prototype;
+const _RegExpSourceGet = _ObjectGetOwnPropertyDescriptor(RegExp.prototype, "source")?.get;
+const _BooleanPrototype = Boolean.prototype;
+const _BooleanValueOf = Boolean.prototype.valueOf;
+const _NumberPrototype = Number.prototype;
+const _NumberValueOf = Number.prototype.valueOf;
+const _StringPrototype = String.prototype;
+const _StringValueOf = String.prototype.valueOf;
+const _BigIntValueOf = typeof BigInt !== "undefined" ? BigInt.prototype.valueOf : undefined;
 const _Proxy = Proxy;
 const _ReflectApply = Reflect.apply;
 const _ReflectConstruct = Reflect.construct;
@@ -147,10 +160,15 @@ const _MapIterNext = (_ObjectGetPrototypeOf(new _Map().keys()) as { next: () => 
 const _MapSizeGet = _ObjectGetOwnPropertyDescriptor(Map.prototype, "size")?.get;
 const _Set = Set;
 const _SetAdd = Set.prototype.add;
+const _SetHas = Set.prototype.has;
 const _SetDelete = Set.prototype.delete;
 const _SetValues = Set.prototype.values;
+const _SetSizeGet = _ObjectGetOwnPropertyDescriptor(Set.prototype, "size")?.get;
+const _SetIterNext = (_ObjectGetPrototypeOf(new _Set().values()) as { next: () => IteratorResult<unknown> }).next;
+const _MapEntriesIterNext = (_ObjectGetPrototypeOf(new _Map().entries()) as { next: () => IteratorResult<[unknown, unknown]> }).next;
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
+const _WeakMapHas = WeakMap.prototype.has;
 const _WeakMapSet = WeakMap.prototype.set;
 const _WeakMapDelete = WeakMap.prototype.delete;
 const _WeakSet = WeakSet;
@@ -840,36 +858,122 @@ function compactSvgInspectText(raw: string): string {
   return compact;
 }
 
-/**
- * Inspect an SVG/XML payload to block embedded `data:` URLs (which Blink's SVGImage
- * decodes synchronously or via `<image>` / `<feImage>` / `<style>`) and `<!ENTITY`
- * declarations (which can split `data:` across entity expansions or trigger Billion Laughs).
- */
-export function inspectSvgPayload(bytes: Uint8Array): { ok: true } | { ok: false; reason: string } {
-  if (bytes.length > MAX_SVG_INSPECT_BYTES) {
-    return { ok: false, reason: `SVG payload exceeds maximum size (${MAX_SVG_INSPECT_BYTES} bytes)` };
+const ALLOWED_SVG_CHARSETS: Record<string, true> = (() => {
+  const m = _ObjectCreate(null) as Record<string, true>;
+  m["utf-8"] = true;
+  m["utf8"] = true;
+  m["us-ascii"] = true;
+  m["ascii"] = true;
+  m["utf-16"] = true;
+  m["utf-16le"] = true;
+  m["utf-16be"] = true;
+  m["unicode-1-1-utf-8"] = true;
+  return m;
+})();
+
+function extractMimeCharset(mimeOrMeta: string | null | undefined): string | null {
+  if (typeof mimeOrMeta !== "string" || !mimeOrMeta) return null;
+  let pos = _ReflectApply(_StringIndexOf, mimeOrMeta, [";"]) as number;
+  while (pos >= 0 && pos < mimeOrMeta.length) {
+    let end = _ReflectApply(_StringIndexOf, mimeOrMeta, [";", pos + 1]) as number;
+    if (end < 0) end = mimeOrMeta.length;
+    const part = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, mimeOrMeta, [pos + 1, end]), []) as string;
+    const eq = _ReflectApply(_StringIndexOf, part, ["="]) as number;
+    if (eq > 0) {
+      const key = _ReflectApply(
+        _StringToLowerCase,
+        _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, part, [0, eq]), []),
+        [],
+      ) as string;
+      if (key === "charset") {
+        let val = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, part, [eq + 1]), []) as string;
+        if (val.length >= 2) {
+          const first = _ReflectApply(_StringCharCodeAt, val, [0]) as number;
+          const last = _ReflectApply(_StringCharCodeAt, val, [val.length - 1]) as number;
+          if ((first === 0x22 && last === 0x22) || (first === 0x27 && last === 0x27)) {
+            val = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, val, [1, val.length - 1]), []) as string;
+          }
+        }
+        return _ReflectApply(_StringToLowerCase, val, []) as string;
+      }
+    }
+    pos = end < mimeOrMeta.length ? end : -1;
   }
-  let text = "";
-  const utf16 = detectXmlUtf16(bytes);
-  if (utf16 === "utf16le") {
+  return null;
+}
+
+function inspectXmlDeclaredEncoding(text: string): { ok: true } | { ok: false; reason: string } {
+  const head = _ReflectApply(_StringSlice, text, [0, 512]) as string;
+  const lower = _ReflectApply(_StringToLowerCase, head, []) as string;
+  const xmlIdx = _ReflectApply(_StringIndexOf, lower, ["<?xml"]) as number;
+  if (xmlIdx < 0) return { ok: true };
+  const closeIdx = _ReflectApply(_StringIndexOf, lower, ["?>", xmlIdx + 5]) as number;
+  const decl = closeIdx >= 0 ? (_ReflectApply(_StringSlice, lower, [xmlIdx + 5, closeIdx]) as string) : (_ReflectApply(_StringSlice, lower, [xmlIdx + 5]) as string);
+  const encIdx = _ReflectApply(_StringIndexOf, decl, ["encoding"]) as number;
+  if (encIdx < 0) return { ok: true };
+  let p = encIdx + 8;
+  while (p < decl.length) {
+    const ch = _ReflectApply(_StringCharCodeAt, decl, [p]) as number;
+    if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) p++;
+    else break;
+  }
+  if (p >= decl.length || (_ReflectApply(_StringCharCodeAt, decl, [p]) as number) !== 0x3d) {
+    return { ok: true };
+  }
+  p++;
+  while (p < decl.length) {
+    const ch = _ReflectApply(_StringCharCodeAt, decl, [p]) as number;
+    if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) p++;
+    else break;
+  }
+  if (p >= decl.length) return { ok: false, reason: "SVG payload has malformed XML encoding declaration" };
+  const quote = _ReflectApply(_StringCharCodeAt, decl, [p]) as number;
+  if (quote !== 0x22 && quote !== 0x27) {
+    return { ok: false, reason: "SVG payload has malformed XML encoding declaration" };
+  }
+  const endQuote = _ReflectApply(_StringIndexOf, decl, [_StringFromCharCode(quote), p + 1]) as number;
+  if (endQuote < 0) return { ok: false, reason: "SVG payload has unterminated XML encoding declaration" };
+  const enc = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, decl, [p + 1, endQuote]), []) as string;
+  if (!enc || !ALLOWED_SVG_CHARSETS[enc]) {
+    return { ok: false, reason: `SVG payload declares unsupported XML encoding (${enc || "empty"})` };
+  }
+  return { ok: true };
+}
+
+function decodeSvgBytes(bytes: Uint8Array, mode: "utf8" | "utf16le" | "utf16be"): string {
+  if (mode === "utf16le") {
     if (_sharedUtf16LeDecoder && _tdDecode) {
-      text = _ReflectApply(_tdDecode, _sharedUtf16LeDecoder, [bytes]) as string;
-    } else {
-      const start = bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe ? 2 : 0;
-      for (let i = start; i + 1 < bytes.length; i += 2) text += _StringFromCharCode(bytes[i] | (bytes[i + 1] << 8));
+      return _ReflectApply(_tdDecode, _sharedUtf16LeDecoder, [bytes]) as string;
     }
-  } else if (utf16 === "utf16be") {
-    if (_sharedUtf16BeDecoder && _tdDecode) {
-      text = _ReflectApply(_tdDecode, _sharedUtf16BeDecoder, [bytes]) as string;
-    } else {
-      const start = bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff ? 2 : 0;
-      for (let i = start; i + 1 < bytes.length; i += 2) text += _StringFromCharCode((bytes[i] << 8) | bytes[i + 1]);
-    }
-  } else if (_sharedUtf8Decoder && _tdDecode) {
-    text = _ReflectApply(_tdDecode, _sharedUtf8Decoder, [bytes]) as string;
-  } else {
-    for (let i = 0; i < bytes.length; i++) text += _StringFromCharCode(bytes[i]);
+    const start = bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe ? 2 : 0;
+    let out = "";
+    for (let i = start; i + 1 < bytes.length; i += 2) out += _StringFromCharCode(bytes[i] | (bytes[i + 1] << 8));
+    return out;
   }
+  if (mode === "utf16be") {
+    if (_sharedUtf16BeDecoder && _tdDecode) {
+      return _ReflectApply(_tdDecode, _sharedUtf16BeDecoder, [bytes]) as string;
+    }
+    const start = bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff ? 2 : 0;
+    let out = "";
+    for (let i = start; i + 1 < bytes.length; i += 2) out += _StringFromCharCode((bytes[i] << 8) | bytes[i + 1]);
+    return out;
+  }
+  if (_sharedUtf8Decoder && _tdDecode) {
+    return _ReflectApply(_tdDecode, _sharedUtf8Decoder, [bytes]) as string;
+  }
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += _StringFromCharCode(bytes[i]);
+  return out;
+}
+
+function inspectDecodedSvgText(text: string): { ok: true } | { ok: false; reason: string } {
+  // Reject U+001B (ESC) which is forbidden in XML 1.0 and introduces stateful ISO-2022 escape sequences.
+  if ((_ReflectApply(_StringIndexOf, text, ["\u001b"]) as number) >= 0) {
+    return { ok: false, reason: "SVG payload contains disallowed escape character" };
+  }
+  const encCheck = inspectXmlDeclaredEncoding(text);
+  if (!encCheck.ok) return encCheck;
   const rawCompact = compactSvgInspectText(text);
   if ((_ReflectApply(_StringIndexOf, rawCompact, ["<!entity"]) as number) >= 0) {
     return { ok: false, reason: "SVG payload contains XML entity declarations" };
@@ -886,6 +990,53 @@ export function inspectSvgPayload(bytes: Uint8Array): { ok: true } | { ok: false
     if ((_ReflectApply(_StringIndexOf, strippedCompact, ["data:"]) as number) >= 0) {
       return { ok: false, reason: "SVG payload contains embedded data: URL" };
     }
+  }
+  return { ok: true };
+}
+
+/**
+ * Inspect an SVG/XML payload to block embedded `data:` URLs (which Blink's SVGImage
+ * decodes synchronously or via `<image>` / `<feImage>` / `<style>`), `<!ENTITY`
+ * declarations (which can split `data:` across entity expansions or trigger Billion Laughs),
+ * and non-UTF-8/UTF-16 encodings (such as `ISO-2022-JP` ESC sequences) that could hide tokens.
+ */
+export function inspectSvgPayload(bytes: Uint8Array, mimeType?: string): { ok: true } | { ok: false; reason: string } {
+  if (bytes.length > MAX_SVG_INSPECT_BYTES) {
+    return { ok: false, reason: `SVG payload exceeds maximum size (${MAX_SVG_INSPECT_BYTES} bytes)` };
+  }
+  if (
+    bytes.length >= 4 &&
+    ((bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0xfe && bytes[3] === 0xff) ||
+      (bytes[0] === 0xff && bytes[1] === 0xfe && bytes[2] === 0x00 && bytes[3] === 0x00))
+  ) {
+    return { ok: false, reason: "SVG payload uses unsupported UTF-32 encoding" };
+  }
+  const mimeCharset = extractMimeCharset(mimeType);
+  if (mimeCharset !== null && (!mimeCharset || !ALLOWED_SVG_CHARSETS[mimeCharset])) {
+    return { ok: false, reason: `SVG payload uses unsupported charset (${mimeCharset || "empty"})` };
+  }
+  const utf16 = detectXmlUtf16(bytes);
+  if (utf16 === null) {
+    for (let i = 0; i < bytes.length; i++) {
+      if (bytes[i] === 0x1b) {
+        return { ok: false, reason: "SVG payload contains disallowed escape byte" };
+      }
+    }
+  }
+  const primaryMode: "utf8" | "utf16le" | "utf16be" = utf16 ?? "utf8";
+  const primaryRes = inspectDecodedSvgText(decodeSvgBytes(bytes, primaryMode));
+  if (!primaryRes.ok) return primaryRes;
+  if (mimeCharset === "utf-16le" && primaryMode !== "utf16le") {
+    const altRes = inspectDecodedSvgText(decodeSvgBytes(bytes, "utf16le"));
+    if (!altRes.ok) return altRes;
+  } else if (mimeCharset === "utf-16be" && primaryMode !== "utf16be") {
+    const altRes = inspectDecodedSvgText(decodeSvgBytes(bytes, "utf16be"));
+    if (!altRes.ok) return altRes;
+  } else if (mimeCharset === "utf-16" && primaryMode === "utf8") {
+    const leRes = inspectDecodedSvgText(decodeSvgBytes(bytes, "utf16le"));
+    if (!leRes.ok) return leRes;
+    const beRes = inspectDecodedSvgText(decodeSvgBytes(bytes, "utf16be"));
+    if (!beRes.ok) return beRes;
   }
   return { ok: true };
 }
@@ -1248,7 +1399,9 @@ function stripWhatwgUrlControls(raw: string): string {
 export function decodeDataUrlBytes(
   url: string,
   maxBytes: number,
-): { ok: true; bytes: Uint8Array; isSvgMime: boolean; isImageMime: boolean; isCssMime: boolean } | { ok: false; reason: string } {
+):
+  | { ok: true; bytes: Uint8Array; isSvgMime: boolean; isImageMime: boolean; isCssMime: boolean; mimeType: string }
+  | { ok: false; reason: string } {
   const normalized = stripWhatwgUrlControls(url);
   if (normalized.length < 6) return { ok: false, reason: "malformed data: image URL" };
   const prefixLower = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringSlice, normalized, [0, 5]), []) as string;
@@ -1289,7 +1442,7 @@ export function decodeDataUrlBytes(
       for (let i = 0; i < bin.length; i++) {
         out[i] = (_ReflectApply(_StringCharCodeAt, bin, [i]) as number) & 0xff;
       }
-      return { ok: true, bytes: out, isSvgMime, isImageMime, isCssMime };
+      return { ok: true, bytes: out, isSvgMime, isImageMime, isCssMime, mimeType: meta };
     } catch {
       return { ok: false, reason: "invalid base64 data: image URL" };
     }
@@ -1326,7 +1479,7 @@ export function decodeDataUrlBytes(
   }
   const bytes = new _Uint8Array(length);
   for (let i = 0; i < length; i++) bytes[i] = out[i];
-  return { ok: true, bytes, isSvgMime, isImageMime, isCssMime };
+  return { ok: true, bytes, isSvgMime, isImageMime, isCssMime, mimeType: meta };
 }
 
 /** True when `bytes` begins with a supported raster image container signature (PNG/GIF/JPEG/WebP/BMP/ICO/AVIF/HEIF). */
@@ -1450,54 +1603,52 @@ export function extractCssDataUrls(cssText: string): string[] {
     out[out.length] = norm;
   };
 
-  // Pass 1: extract quoted CSS strings and unquoted `url(...)` tokens (handling unquoted
-  // `url(...)` before `/* ... */` comments so `url(x/*)` cannot desynchronize comment scanning
-  // and hide a subsequent `image-set("d\tata:...")`).
+  // Pass 1: CSS Syntax Level 3 escape-aware tokenization of identifiers (`url(` / `\75 rl(`),
+  // unquoted `<url-token>` / `<bad-url-token>` (consuming through `)` even across `{`/`}`/`/*`),
+  // `/* ... */` comments, and quoted strings (preserving `\"` / `\'` escapes) so no escaped
+  // identifier, bad-url token, or escaped `\/` can desynchronize comment/string scanning.
   const rawLen = cssText.length;
   const isCssWs = (code: number): boolean => code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d;
+  const isHexDigit = (code: number): boolean =>
+    (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x46) || (code >= 0x61 && code <= 0x66);
   const isIdentChar = (code: number): boolean =>
     (code >= 0x30 && code <= 0x39) ||
     (code >= 0x41 && code <= 0x5a) ||
     (code >= 0x61 && code <= 0x7a) ||
     code === 0x5f ||
-    code === 0x2d;
+    code === 0x2d ||
+    code >= 0x80;
+  const readCssEscape = (idx: number): { next: number; ch: string } => {
+    let p = idx + 1;
+    if (p >= rawLen) return { next: p, ch: "\ufffd" };
+    const c1 = _ReflectApply(_StringCharCodeAt, cssText, [p]) as number;
+    if (c1 === 0x0a || c1 === 0x0c || c1 === 0x0d) {
+      return { next: idx + 1, ch: "\\" };
+    }
+    if (isHexDigit(c1)) {
+      const hexStart = p;
+      let count = 0;
+      while (p < rawLen && count < 6 && isHexDigit(_ReflectApply(_StringCharCodeAt, cssText, [p]) as number)) {
+        p++;
+        count++;
+      }
+      const cp = _parseInt(_ReflectApply(_StringSlice, cssText, [hexStart, p]) as string, 16);
+      if (p < rawLen) {
+        const ws = _ReflectApply(_StringCharCodeAt, cssText, [p]) as number;
+        if (ws === 0x0d) {
+          p++;
+          if (p < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [p]) as number) === 0x0a) p++;
+        } else if (isCssWs(ws)) {
+          p++;
+        }
+      }
+      const ch = !_isNaN(cp) && cp > 0 && cp <= 0x10ffff ? _StringFromCodePoint(cp) : "\ufffd";
+      return { next: p, ch };
+    }
+    return { next: p + 1, ch: _StringFromCharCode(c1) };
+  };
   for (let i = 0; i < rawLen; ) {
     const c = _ReflectApply(_StringCharCodeAt, cssText, [i]) as number;
-    if (
-      (c === 0x75 || c === 0x55) &&
-      i + 3 < rawLen &&
-      (i === 0 || !isIdentChar(_ReflectApply(_StringCharCodeAt, cssText, [i - 1]) as number))
-    ) {
-      const c1 = _ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number;
-      const c2 = _ReflectApply(_StringCharCodeAt, cssText, [i + 2]) as number;
-      const c3 = _ReflectApply(_StringCharCodeAt, cssText, [i + 3]) as number;
-      if ((c1 === 0x72 || c1 === 0x52) && (c2 === 0x6c || c2 === 0x4c) && c3 === 0x28) {
-        let j = i + 4;
-        while (j < rawLen && isCssWs(_ReflectApply(_StringCharCodeAt, cssText, [j]) as number)) j++;
-        if (j < rawLen) {
-          const nextCh = _ReflectApply(_StringCharCodeAt, cssText, [j]) as number;
-          if (nextCh !== 0x22 && nextCh !== 0x27) {
-            const start = j;
-            while (j < rawLen) {
-              const ch = _ReflectApply(_StringCharCodeAt, cssText, [j]) as number;
-              if (ch === 0x5c) {
-                j += 2;
-                continue;
-              }
-              if (ch === 0x29 || ch === 0x7b || ch === 0x7d) break;
-              j++;
-            }
-            const rawInner = _ReflectApply(_StringSlice, cssText, [start, j]) as string;
-            const unescapedInner = (_ReflectApply(_StringIndexOf, rawInner, ["\\"]) as number) >= 0 ? unescapeCssText(rawInner) : rawInner;
-            pushUnique(unescapedInner);
-            i = j < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [j]) as number) === 0x29 ? j + 1 : j;
-            continue;
-          }
-        }
-        i += 4;
-        continue;
-      }
-    }
     if (c === 0x2f && i + 1 < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number) === 0x2a) {
       i += 2;
       while (i + 1 < rawLen) {
@@ -1520,7 +1671,12 @@ export function extractCssDataUrls(cssText: string): string[] {
         const ch = _ReflectApply(_StringCharCodeAt, cssText, [i]) as number;
         if (ch === 0x5c) {
           i += 2;
-          if (i - 1 < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [i - 1]) as number) === 0x0d && i < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [i]) as number) === 0x0a) {
+          if (
+            i - 1 < rawLen &&
+            (_ReflectApply(_StringCharCodeAt, cssText, [i - 1]) as number) === 0x0d &&
+            i < rawLen &&
+            (_ReflectApply(_StringCharCodeAt, cssText, [i]) as number) === 0x0a
+          ) {
             i++;
           }
           continue;
@@ -1532,6 +1688,62 @@ export function extractCssDataUrls(cssText: string): string[] {
       const unescapedInner = (_ReflectApply(_StringIndexOf, rawInner, ["\\"]) as number) >= 0 ? unescapeCssText(rawInner) : rawInner;
       pushUnique(unescapedInner);
       if (i < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [i]) as number) === quote) i++;
+      continue;
+    }
+    if (isIdentChar(c) || c === 0x5c) {
+      let ident = "";
+      let p = i;
+      while (p < rawLen) {
+        const ic = _ReflectApply(_StringCharCodeAt, cssText, [p]) as number;
+        if (isIdentChar(ic)) {
+          if (ident.length < 4) ident += _StringFromCharCode(ic);
+          p++;
+        } else if (ic === 0x5c) {
+          const esc = readCssEscape(p);
+          if (esc.next === p + 1 && esc.ch === "\\") break;
+          if (ident.length < 4) ident += esc.ch;
+          p = esc.next;
+        } else {
+          break;
+        }
+      }
+      if (p === i) {
+        i++;
+        continue;
+      }
+      if (
+        p < rawLen &&
+        (_ReflectApply(_StringCharCodeAt, cssText, [p]) as number) === 0x28 &&
+        (_ReflectApply(_StringToLowerCase, ident, []) as string) === "url"
+      ) {
+        let j = p + 1;
+        while (j < rawLen && isCssWs(_ReflectApply(_StringCharCodeAt, cssText, [j]) as number)) j++;
+        if (j < rawLen) {
+          const nextCh = _ReflectApply(_StringCharCodeAt, cssText, [j]) as number;
+          if (nextCh !== 0x22 && nextCh !== 0x27) {
+            // Unquoted `<url-token>` / `<bad-url-token>`: per CSS Syntax §4.3.6 & §4.3.14,
+            // consume all characters (including `{`, `}`, `/*`) up to the next unescaped `)`.
+            const start = j;
+            while (j < rawLen) {
+              const ch = _ReflectApply(_StringCharCodeAt, cssText, [j]) as number;
+              if (ch === 0x5c) {
+                j += 2;
+                continue;
+              }
+              if (ch === 0x29) break;
+              j++;
+            }
+            const rawInner = _ReflectApply(_StringSlice, cssText, [start, j]) as string;
+            const unescapedInner = (_ReflectApply(_StringIndexOf, rawInner, ["\\"]) as number) >= 0 ? unescapeCssText(rawInner) : rawInner;
+            pushUnique(unescapedInner);
+            i = j < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [j]) as number) === 0x29 ? j + 1 : j;
+            continue;
+          }
+        }
+        i = p + 1;
+        continue;
+      }
+      i = p;
       continue;
     }
     i++;
@@ -1612,6 +1824,10 @@ export function extractCssDataUrls(cssText: string): string[] {
         let end = idx + 5;
         while (end < scanLen) {
           const ch = _ReflectApply(_StringCharCodeAt, scanText, [end]) as number;
+          if (ch === 0x5c && end + 1 < scanLen) {
+            end += 2;
+            continue;
+          }
           if (ch === nonWsPrev) break;
           end++;
         }
@@ -1676,7 +1892,7 @@ export function assertSafeCssDataImages(cssText: string, label = "CSS image", ma
     }
     const isRaster = isRasterImageSignature(decoded.bytes);
     if (!isRaster && (decoded.isSvgMime || looksLikeSvgOrXml(decoded.bytes))) {
-      const svgCheck = inspectSvgPayload(decoded.bytes);
+      const svgCheck = inspectSvgPayload(decoded.bytes, decoded.mimeType);
       if (!svgCheck.ok) {
         throw new _RangeError(`${label} rejected: ${svgCheck.reason}.`);
       }
@@ -1914,6 +2130,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     : undefined;
   const origOffscreenWidthGet = origOffscreenWidthDesc?.get;
   const origOffscreenHeightGet = origOffscreenHeightDesc?.get;
+  const origOffscreenWidthSet = origOffscreenWidthDesc?.set;
+  const origOffscreenHeightSet = origOffscreenHeightDesc?.set;
   if (NativeOffscreenCanvas) {
     capCanvasDimensionAccessor(NativeOffscreenCanvas.prototype, "width", origOffscreenHeightGet, "OffscreenCanvas");
     capCanvasDimensionAccessor(NativeOffscreenCanvas.prototype, "height", origOffscreenWidthGet, "OffscreenCanvas");
@@ -2406,7 +2624,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
     const isRaster = isRasterImageSignature(decoded.bytes);
     if (!isRaster && (decoded.isSvgMime || looksLikeSvgOrXml(decoded.bytes))) {
-      const svgCheck = inspectSvgPayload(decoded.bytes);
+      const svgCheck = inspectSvgPayload(decoded.bytes, decoded.mimeType);
       if (!svgCheck.ok) {
         throw new _RangeError(`${label} rejected: ${svgCheck.reason}.`);
       }
@@ -2577,10 +2795,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
   }
 
+  let origImageBitmapClose: (() => void) | undefined;
   if (typeof ImageBitmap !== "undefined") {
     const closeDesc = _ObjectGetOwnPropertyDescriptor(ImageBitmap.prototype, "close");
     if (closeDesc && typeof closeDesc.value === "function" && closeDesc.configurable !== false) {
       const origClose = closeDesc.value as () => void;
+      origImageBitmapClose = origClose;
       _ObjectDefineProperty(ImageBitmap.prototype, "close", {
         configurable: false,
         writable: false,
@@ -2871,6 +3091,683 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
   }
 
+  // --- structuredClone & postMessage graphics-surface cloning/transfer guards ---
+  // Cloning or transferring an ImageBitmap, OffscreenCanvas, or ImageData via structuredClone,
+  // MessagePort.prototype.postMessage, or window.postMessage mints a brand-new native object
+  // outside graphicsBudget's WeakMap so closing the original would zero liveBytes while retaining
+  // untracked multi-GiB GPU/Skia memory.
+  const origStructuredClone =
+    typeof (globalThis as { structuredClone?: unknown }).structuredClone === "function"
+      ? ((globalThis as unknown as { structuredClone: (value: unknown, options?: { transfer?: unknown[] }) => unknown }).structuredClone)
+      : undefined;
+  const MAX_CLONE_TRANSFER_ITEMS = 1024;
+  const MAX_CLONE_SCAN_NODES = 100_000;
+  const isNativeImageBitmap = (v: unknown): boolean => hasNativeGetter(v, origImageBitmapWidthGet);
+  const isNativeOffscreenCanvas = (v: unknown): boolean => hasNativeGetter(v, origOffscreenWidthGet);
+  const isNativeImageData = (v: unknown): boolean => hasNativeGetter(v, origImageDataWidthGet);
+  const isBlockedGraphicsCloneSurface = (v: unknown): boolean =>
+    isNativeImageBitmap(v) || isNativeOffscreenCanvas(v) || isNativeImageData(v);
+
+  const releaseClonedGraphicsSurface = (v: unknown): void => {
+    if (isNativeImageBitmap(v) && origImageBitmapClose) {
+      try {
+        _ReflectApply(origImageBitmapClose, v, []);
+      } catch {
+        /* ignore */
+      }
+    } else if (isNativeOffscreenCanvas(v)) {
+      try {
+        if (origOffscreenWidthSet) _ReflectApply(origOffscreenWidthSet, v, [0]);
+        if (origOffscreenHeightSet) _ReflectApply(origOffscreenHeightSet, v, [0]);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  const extractSafeTransferList = (rawTransfer: unknown, label: string): unknown[] | undefined => {
+    if (rawTransfer === undefined || rawTransfer === null) return undefined;
+    const out: unknown[] = [];
+    if (_ArrayIsArray(rawTransfer)) {
+      const len = rawTransfer.length;
+      if (len > MAX_CLONE_TRANSFER_ITEMS) {
+        throw new _RangeError(`${label} transfer list exceeds maximum of ${MAX_CLONE_TRANSFER_ITEMS} items.`);
+      }
+      for (let i = 0; i < len; i++) {
+        const item = rawTransfer[i];
+        if (isBlockedGraphicsCloneSurface(item)) {
+          throw new _RangeError(`${label} cannot transfer graphics surfaces outside the graphics memory budget.`);
+        }
+        out[out.length] = item;
+      }
+      return out;
+    }
+    if (typeof rawTransfer === "object" || typeof rawTransfer === "string") {
+      const iterFn = (rawTransfer as Record<PropertyKey, unknown>)[_SymbolIterator];
+      if (typeof iterFn !== "function") {
+        throw new _TypeError(`${label} transfer list must be iterable.`);
+      }
+      const iter = _ReflectApply(iterFn as () => Iterator<unknown>, rawTransfer, []);
+      for (;;) {
+        const step = iter.next();
+        if (step.done) break;
+        if (out.length >= MAX_CLONE_TRANSFER_ITEMS) {
+          throw new _RangeError(`${label} transfer list exceeds maximum of ${MAX_CLONE_TRANSFER_ITEMS} items.`);
+        }
+        if (isBlockedGraphicsCloneSurface(step.value)) {
+          throw new _RangeError(`${label} cannot transfer graphics surfaces outside the graphics memory budget.`);
+        }
+        out[out.length] = step.value;
+      }
+      return out;
+    }
+    throw new _TypeError(`${label} transfer list must be iterable.`);
+  };
+
+  const isNativeArrayBuffer = (v: unknown): boolean => {
+    if (!_abByteLengthGet || !v || typeof v !== "object") return false;
+    try {
+      _ReflectApply(_abByteLengthGet, v, []);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const inspectClonedGraph = (
+    root: unknown,
+    label: string,
+    collectArrayBuffers = false,
+  ): ArrayBuffer[] => {
+    const visited = new _WeakSet<object>();
+    const stack: unknown[] = [root];
+    const buffers = collectArrayBuffers ? new _Set<ArrayBuffer>() : null;
+    let nodes = 0;
+    let foundGraphics = false;
+    let overflow = false;
+
+    while (stack.length > 0) {
+      const cur = stack[stack.length - 1];
+      stack.length -= 1;
+      if (!cur || typeof cur !== "object") continue;
+      if (_ReflectApply(_WeakSetHas, visited, [cur])) continue;
+      _ReflectApply(_WeakSetAdd, visited, [cur]);
+
+      if (++nodes > MAX_CLONE_SCAN_NODES) {
+        overflow = true;
+        break;
+      }
+      if (isBlockedGraphicsCloneSurface(cur)) {
+        foundGraphics = true;
+        releaseClonedGraphicsSurface(cur);
+        continue;
+      }
+      if (isNativeArrayBuffer(cur)) {
+        if (buffers) _ReflectApply(_SetAdd, buffers, [cur as ArrayBuffer]);
+        continue;
+      }
+      if (_ArrayBufferIsView(cur)) {
+        if (buffers) {
+          let backing: unknown;
+          try {
+            backing = _typedArrayBufferGet ? _ReflectApply(_typedArrayBufferGet, cur, []) : undefined;
+          } catch {
+            try {
+              backing = _dataViewBufferGet ? _ReflectApply(_dataViewBufferGet, cur, []) : undefined;
+            } catch {
+              backing = undefined;
+            }
+          }
+          if (isNativeArrayBuffer(backing)) _ReflectApply(_SetAdd, buffers, [backing as ArrayBuffer]);
+        }
+        continue;
+      }
+      if (_ArrayIsArray(cur)) {
+        for (let i = 0; i < cur.length; i++) {
+          if (i in cur) stack[stack.length] = cur[i];
+        }
+        continue;
+      }
+      // Native Map / Set created by structuredClone
+      if (_MapSizeGet) {
+        let isMap = false;
+        try {
+          _ReflectApply(_MapSizeGet, cur, []);
+          isMap = true;
+        } catch {
+          isMap = false;
+        }
+        if (isMap) {
+          const it = _ReflectApply(_MapEntries, cur, []) as IterableIterator<[unknown, unknown]>;
+          for (;;) {
+            const step = _ReflectApply(_MapEntriesIterNext, it, []) as IteratorResult<[unknown, unknown]>;
+            if (step.done) break;
+            stack[stack.length] = step.value[0];
+            stack[stack.length] = step.value[1];
+          }
+          continue;
+        }
+      }
+      if (typeof Set !== "undefined") {
+        let isSet = false;
+        try {
+          const it = _ReflectApply(_SetValues, cur, []) as IterableIterator<unknown>;
+          isSet = true;
+          for (;;) {
+            const step = _ReflectApply(_SetIterNext, it, []) as IteratorResult<unknown>;
+            if (step.done) break;
+            stack[stack.length] = step.value;
+          }
+        } catch {
+          isSet = false;
+        }
+        if (isSet) continue;
+      }
+      // Plain objects / Errors / etc. (guaranteed getter-free on structuredClone output;
+      // use getOwnPropertyNames so non-enumerable Error.cause / AggregateError.errors are inspected too)
+      const keys = _ObjectGetOwnPropertyNames(cur);
+      for (let i = 0; i < keys.length; i++) {
+        stack[stack.length] = (cur as Record<string, unknown>)[keys[i]];
+      }
+    }
+
+    if (foundGraphics) {
+      throw new _RangeError(`${label} cannot clone or transfer graphics surfaces outside the graphics memory budget.`);
+    }
+    if (overflow) {
+      throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+    }
+    const out: ArrayBuffer[] = [];
+    if (buffers) {
+      const it = _ReflectApply(_SetValues, buffers, []) as IterableIterator<ArrayBuffer>;
+      for (;;) {
+        const step = _ReflectApply(_SetIterNext, it, []) as IteratorResult<ArrayBuffer>;
+        if (step.done) break;
+        out[out.length] = step.value;
+      }
+    }
+    return out;
+  };
+
+  if (origStructuredClone) {
+    const isNativeSharedArrayBuffer = (v: unknown): boolean => {
+      if (!_sabByteLengthGet || !v || typeof v !== "object") return false;
+      try {
+        _ReflectApply(_sabByteLengthGet, v, []);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const isNativeMethodMatch = (v: unknown, fn: ((...args: unknown[]) => unknown) | undefined): boolean => {
+      if (!fn || !v || typeof v !== "object") return false;
+      try {
+        _ReflectApply(fn, v, []);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    // Native value/leaf types whose structuredClone serialization reads only internal slots
+    // (never user getters) and cannot hold references to graphics surfaces.
+    const isNativeCloneLeaf = (v: unknown): boolean =>
+      isNativeArrayBuffer(v) ||
+      isNativeSharedArrayBuffer(v) ||
+      _ArrayBufferIsView(v) ||
+      isNativeBlobObj(v) ||
+      isNativeMethodMatch(v, _DateGetTime) ||
+      (v !== _RegExpPrototype && hasNativeGetter(v, _RegExpSourceGet)) ||
+      (v !== _BooleanPrototype && isNativeMethodMatch(v, _BooleanValueOf)) ||
+      (v !== _NumberPrototype && isNativeMethodMatch(v, _NumberValueOf)) ||
+      (v !== _StringPrototype && isNativeMethodMatch(v, _StringValueOf)) ||
+      isNativeMethodMatch(v, _BigIntValueOf);
+
+    // Materialize a single-pass, getter-free snapshot of `root` before passing non-ArrayBuffer
+    // transferables (such as MessagePort) to native `structuredClone`:
+    // - Every own enumerable property/getter on plain objects, arrays, and custom containers is
+    //   read AT MOST ONCE, eliminating getter TOCTOU between validation and native cloning.
+    // - Blocked graphics surfaces, oversized graphs, and non-cloneable values throw BEFORE any
+    //   caller transferable is detached.
+    // - Objects present in `transferSet` (already verified not to be graphics surfaces) are kept
+    //   by reference so the final native `origStructuredClone([snapshot, safeTransfer], { transfer })`
+    //   transfers them intact.
+    const materializeTransferSafeSnapshot = (
+      root: unknown,
+      transferSet: Set<unknown>,
+      label: string,
+    ): unknown => {
+      const memo = new _WeakMap<object, unknown>();
+      const transferNodes: object[] = [];
+      const fallbackNodes: Array<{ outObj: object; err: unknown }> = [];
+      const edgeParents: object[] = [];
+      const edgeChildren: object[] = [];
+      let nodes = 0;
+
+      type WorkItem =
+        | { kind: "prop"; src: Record<string, unknown>; dst: Record<string, unknown>; key: string }
+        | { kind: "map"; dst: Map<unknown, unknown>; rawKey: unknown; rawVal: unknown }
+        | { kind: "set"; dst: Set<unknown>; rawVal: unknown };
+      const work: WorkItem[] = [];
+
+      const recordEdge = (parent: object, child: unknown): void => {
+        if (child && typeof child === "object") {
+          const idx = edgeParents.length;
+          if (idx >= MAX_CLONE_SCAN_NODES * 4) {
+            throw new _RangeError(`${label} payload exceeds maximum inspectable object graph edge count (${MAX_CLONE_SCAN_NODES * 4}).`);
+          }
+          edgeParents[idx] = parent;
+          edgeChildren[idx] = child as object;
+        }
+      };
+
+      const checkBudget = (add = 1): void => {
+        nodes += add;
+        if (nodes > MAX_CLONE_SCAN_NODES) {
+          throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+        }
+      };
+
+      const stageNode = (cur: unknown): unknown => {
+        if (cur === null || cur === undefined) return cur;
+        const t = typeof cur;
+        if (t === "boolean" || t === "number" || t === "string" || t === "bigint") return cur;
+        if (t === "function" || t === "symbol") {
+          // Trigger native DataCloneError before any transferables are detached.
+          return _ReflectApply(origStructuredClone, globalThis, [cur]);
+        }
+        const obj = cur as object;
+        if (_ReflectApply(_WeakMapHas, memo, [obj])) {
+          return _ReflectApply(_WeakMapGet, memo, [obj]);
+        }
+        checkBudget(1);
+        if (isBlockedGraphicsCloneSurface(obj)) {
+          throw new _RangeError(`${label} cannot clone or transfer graphics surfaces outside the graphics memory budget.`);
+        }
+        if (_ReflectApply(_SetHas, transferSet, [obj])) {
+          transferNodes[transferNodes.length] = obj;
+          _ReflectApply(_WeakMapSet, memo, [obj, obj]);
+          return obj;
+        }
+        if (isNativeCloneLeaf(obj)) {
+          _ReflectApply(_WeakMapSet, memo, [obj, obj]);
+          return obj;
+        }
+        if (_ArrayIsArray(obj)) {
+          const out: unknown[] = [];
+          out.length = obj.length;
+          _ReflectApply(_WeakMapSet, memo, [obj, out]);
+          const keys = _ObjectKeys(obj);
+          if (work.length + keys.length > MAX_CLONE_SCAN_NODES * 2) {
+            throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+          }
+          for (let i = keys.length - 1; i >= 0; i--) {
+            work[work.length] = {
+              kind: "prop",
+              src: obj as unknown as Record<string, unknown>,
+              dst: out as unknown as Record<string, unknown>,
+              key: keys[i],
+            };
+          }
+          return out;
+        }
+        if (hasNativeGetter(obj, _MapSizeGet)) {
+          const out = new _Map<unknown, unknown>();
+          _ReflectApply(_WeakMapSet, memo, [obj, out]);
+          const entries: Array<[unknown, unknown]> = [];
+          const it = _ReflectApply(_MapEntries, obj, []) as IterableIterator<[unknown, unknown]>;
+          for (;;) {
+            const step = _ReflectApply(_MapEntriesIterNext, it, []) as IteratorResult<[unknown, unknown]>;
+            if (step.done) break;
+            if (work.length + entries.length >= MAX_CLONE_SCAN_NODES * 2) {
+              throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+            }
+            entries[entries.length] = step.value;
+          }
+          for (let i = entries.length - 1; i >= 0; i--) {
+            work[work.length] = { kind: "map", dst: out, rawKey: entries[i][0], rawVal: entries[i][1] };
+          }
+          return out;
+        }
+        if (hasNativeGetter(obj, _SetSizeGet)) {
+          const out = new _Set<unknown>();
+          _ReflectApply(_WeakMapSet, memo, [obj, out]);
+          const vals: unknown[] = [];
+          const it = _ReflectApply(_SetValues, obj, []) as IterableIterator<unknown>;
+          for (;;) {
+            const step = _ReflectApply(_SetIterNext, it, []) as IteratorResult<unknown>;
+            if (step.done) break;
+            if (work.length + vals.length >= MAX_CLONE_SCAN_NODES * 2) {
+              throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+            }
+            vals[vals.length] = step.value;
+          }
+          for (let i = vals.length - 1; i >= 0; i--) {
+            work[work.length] = { kind: "set", dst: out, rawVal: vals[i] };
+          }
+          return out;
+        }
+        const proto = _ObjectGetPrototypeOf(obj);
+        if (proto === _ObjectPrototype || proto === null) {
+          const out: Record<string, unknown> = {};
+          _ReflectApply(_WeakMapSet, memo, [obj, out]);
+          const keys = _ObjectKeys(obj);
+          if (work.length + keys.length > MAX_CLONE_SCAN_NODES * 2) {
+            throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+          }
+          for (let i = keys.length - 1; i >= 0; i--) {
+            work[work.length] = {
+              kind: "prop",
+              src: obj as Record<string, unknown>,
+              dst: out,
+              key: keys[i],
+            };
+          }
+          return out;
+        }
+        // Non-plain object (Error, DOMPoint, CryptoKey, custom class instance, or exotic Proxy):
+        // Clone without transfer first so failures or blocked graphics surfaces never detach caller
+        // transferables.
+        try {
+          const subClone = _ReflectApply(origStructuredClone, globalThis, [obj]);
+          inspectClonedGraph(subClone, label, false);
+          _ReflectApply(_WeakMapSet, memo, [obj, subClone]);
+          return subClone;
+        } catch (err) {
+          if (err instanceof _RangeError || !err || typeof err !== "object" || (err as { name?: unknown }).name !== "DataCloneError") {
+            throw err;
+          }
+          // Could be a custom class instance whose subgraph reaches a transferred object.
+          // Materialize its own enumerable properties iteratively into a fresh plain object; after
+          // staging completes, exact reverse-BFS reachability from `transferNodes` verifies that
+          // every fallback node genuinely reaches a transferred object (otherwise `err` is rethrown).
+          const out: Record<string, unknown> = {};
+          _ReflectApply(_WeakMapSet, memo, [obj, out]);
+          fallbackNodes[fallbackNodes.length] = { outObj: out, err };
+          const keys = _ObjectKeys(obj);
+          if (work.length + keys.length > MAX_CLONE_SCAN_NODES * 2) {
+            throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+          }
+          for (let i = keys.length - 1; i >= 0; i--) {
+            work[work.length] = {
+              kind: "prop",
+              src: obj as Record<string, unknown>,
+              dst: out,
+              key: keys[i],
+            };
+          }
+          return out;
+        }
+      };
+
+      const rootOut = stageNode(root);
+      while (work.length > 0) {
+        const item = work[work.length - 1];
+        work.length -= 1;
+        if (item.kind === "prop") {
+          const raw = item.src[item.key];
+          const clonedVal = stageNode(raw);
+          recordEdge(item.dst, clonedVal);
+          _ObjectDefineProperty(item.dst, item.key, {
+            value: clonedVal,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } else if (item.kind === "map") {
+          const k = stageNode(item.rawKey);
+          const v = stageNode(item.rawVal);
+          recordEdge(item.dst, k);
+          recordEdge(item.dst, v);
+          _ReflectApply(_MapSet, item.dst, [k, v]);
+        } else {
+          const v = stageNode(item.rawVal);
+          recordEdge(item.dst, v);
+          _ReflectApply(_SetAdd, item.dst, [v]);
+        }
+      }
+
+      // Exact O(V + E) reverse reachability from `transferNodes`: rescue a non-plain fallback
+      // object if and only if a directed path in the staged graph leads from it to a transferred
+      // object (handles arbitrary cycles, intervening containers, and shared fallbacks cleanly).
+      if (fallbackNodes.length > 0) {
+        const revAdj = new _Map<object, object[]>();
+        for (let i = 0; i < edgeChildren.length; i++) {
+          const child = edgeChildren[i];
+          const parent = edgeParents[i];
+          let list = _ReflectApply(_MapGet, revAdj, [child]) as object[] | undefined;
+          if (!list) {
+            list = [];
+            _ReflectApply(_MapSet, revAdj, [child, list]);
+          }
+          list[list.length] = parent;
+        }
+        const canReachTransfer = new _Set<object>();
+        const queue: object[] = [];
+        for (let i = 0; i < transferNodes.length; i++) {
+          const tn = transferNodes[i];
+          if (!_ReflectApply(_SetHas, canReachTransfer, [tn])) {
+            _ReflectApply(_SetAdd, canReachTransfer, [tn]);
+            queue[queue.length] = tn;
+          }
+        }
+        for (let qi = 0; qi < queue.length; qi++) {
+          const cur = queue[qi];
+          const parents = _ReflectApply(_MapGet, revAdj, [cur]) as object[] | undefined;
+          if (!parents) continue;
+          for (let j = 0; j < parents.length; j++) {
+            const p = parents[j];
+            if (!_ReflectApply(_SetHas, canReachTransfer, [p])) {
+              _ReflectApply(_SetAdd, canReachTransfer, [p]);
+              queue[queue.length] = p;
+            }
+          }
+        }
+        for (let i = 0; i < fallbackNodes.length; i++) {
+          if (!_ReflectApply(_SetHas, canReachTransfer, [fallbackNodes[i].outObj])) {
+            throw fallbackNodes[i].err;
+          }
+        }
+      }
+      return rootOut;
+    };
+
+    const hasNonArrayBufferTransfer = (transfer: unknown[] | undefined): boolean => {
+      if (!transfer || transfer.length === 0) return false;
+      for (let i = 0; i < transfer.length; i++) {
+        if (!isNativeArrayBuffer(transfer[i])) return true;
+      }
+      return false;
+    };
+
+    // Shared clone + validation helper for structuredClone, MessagePort.prototype.postMessage,
+    // and window.postMessage:
+    // - When transfer contains only ArrayBuffers (or is empty), clones without transfer first so
+    //   validation failures never detach caller buffers, then detaches caller buffers on success.
+    // - When transfer contains non-ArrayBuffer transferables (e.g. MessagePort), materializes a
+    //   single-pass getter-free snapshot first (evaluating every getter at most once and rejecting
+    //   graphics surfaces or oversized graphs BEFORE detaching any transferables), then clones
+    //   `[snapshot, safeTransfer]` with `{ transfer: safeTransfer }` and runs post-clone inspection
+    //   (`inspectClonedGraph`). The final native clone plus post-clone inspection is the authoritative
+    //   security boundary (failing closed if anything slipped past the snapshot, even though transferables
+    //   would already be detached in that unreachable fallback case).
+    const cloneAndValidateTransfer = (
+      value: unknown,
+      safeTransfer: unknown[] | undefined,
+      label: string,
+      forPostMessage: boolean,
+    ): { cloned: unknown; outTransfer: unknown[] } => {
+      if (hasNonArrayBufferTransfer(safeTransfer)) {
+        const transferSet = new _Set<unknown>();
+        for (let i = 0; i < safeTransfer!.length; i++) {
+          _ReflectApply(_SetAdd, transferSet, [safeTransfer![i]]);
+        }
+        const snapshot = materializeTransferSafeSnapshot(value, transferSet, label);
+        const pair = _ReflectApply(origStructuredClone, globalThis, [
+          [snapshot, safeTransfer],
+          { transfer: safeTransfer },
+        ]) as [unknown, unknown[]];
+        const cloned = pair[0];
+        const transferredList = _ArrayIsArray(pair[1]) ? pair[1] : [];
+        const extraBuffers = inspectClonedGraph(cloned, label, forPostMessage);
+        if (!forPostMessage) return { cloned, outTransfer: [] };
+        // Combine transferred objects (e.g. MessagePorts, transferred ArrayBuffers) with any
+        // freshly cloned ArrayBuffers in `cloned` without duplicating buffers.
+        const seen = new _Set<unknown>();
+        const outTransfer: unknown[] = [];
+        for (let i = 0; i < transferredList.length; i++) {
+          const item = transferredList[i];
+          if (!_ReflectApply(_SetHas, seen, [item])) {
+            _ReflectApply(_SetAdd, seen, [item]);
+            outTransfer[outTransfer.length] = item;
+          }
+        }
+        for (let i = 0; i < extraBuffers.length; i++) {
+          const buf = extraBuffers[i];
+          if (!_ReflectApply(_SetHas, seen, [buf])) {
+            _ReflectApply(_SetAdd, seen, [buf]);
+            outTransfer[outTransfer.length] = buf;
+          }
+        }
+        return { cloned, outTransfer };
+      }
+
+      const cloned = _ReflectApply(origStructuredClone, globalThis, [value]);
+      const outBuffers = inspectClonedGraph(cloned, label, forPostMessage);
+      if (safeTransfer && safeTransfer.length > 0) {
+        _ReflectApply(origStructuredClone, globalThis, [null, { transfer: safeTransfer }]);
+      }
+      return { cloned, outTransfer: outBuffers };
+    };
+
+    const guardedStructuredClone = function structuredClone(value: unknown, options?: unknown): unknown {
+      let safeTransfer: unknown[] | undefined;
+      if (options !== undefined && options !== null) {
+        if (typeof options !== "object") {
+          throw new _TypeError("structuredClone options must be an object.");
+        }
+        const rawTransfer = (options as { transfer?: unknown }).transfer;
+        if (rawTransfer !== undefined) {
+          safeTransfer = extractSafeTransferList(rawTransfer, "structuredClone");
+        }
+      }
+      return cloneAndValidateTransfer(value, safeTransfer, "structuredClone", false).cloned;
+    };
+
+    const scDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "structuredClone");
+    if (!scDesc || scDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "structuredClone", {
+        value: guardedStructuredClone,
+        writable: false,
+        configurable: false,
+        enumerable: true,
+      });
+    }
+    if (typeof Window !== "undefined") {
+      const wScDesc = _ObjectGetOwnPropertyDescriptor(Window.prototype, "structuredClone");
+      if (wScDesc && wScDesc.configurable !== false) {
+        _ObjectDefineProperty(Window.prototype, "structuredClone", {
+          value: guardedStructuredClone,
+          writable: false,
+          configurable: false,
+          enumerable: true,
+        });
+      }
+    }
+
+    // Wrap MessagePort.prototype.postMessage BEFORE lockWebAudioPrototypes() seals MessagePort.
+    if (typeof MessagePort !== "undefined") {
+      const mpDesc = _ObjectGetOwnPropertyDescriptor(MessagePort.prototype, "postMessage");
+      if (mpDesc && typeof mpDesc.value === "function" && mpDesc.configurable !== false) {
+        const origMpPost = mpDesc.value as (...args: unknown[]) => void;
+        _ObjectDefineProperty(MessagePort.prototype, "postMessage", {
+          configurable: false,
+          writable: false,
+          enumerable: mpDesc.enumerable ?? true,
+          value(this: MessagePort, message: unknown, transferOrOptions?: unknown) {
+            let rawTransfer: unknown;
+            if (transferOrOptions !== undefined && transferOrOptions !== null) {
+              if (_ArrayIsArray(transferOrOptions)) {
+                rawTransfer = transferOrOptions;
+              } else if (typeof transferOrOptions === "object" && "transfer" in (transferOrOptions as object)) {
+                rawTransfer = (transferOrOptions as { transfer?: unknown }).transfer;
+              } else if (
+                typeof (transferOrOptions as Record<PropertyKey, unknown>)[_SymbolIterator] === "function"
+              ) {
+                rawTransfer = transferOrOptions;
+              }
+            }
+            const safeTransfer = extractSafeTransferList(rawTransfer, "MessagePort.postMessage");
+            const { cloned, outTransfer } = cloneAndValidateTransfer(
+              message,
+              safeTransfer,
+              "MessagePort.postMessage",
+              true,
+            );
+            return _ReflectApply(
+              origMpPost,
+              this,
+              outTransfer.length > 0 ? [cloned, outTransfer] : [cloned],
+            );
+          },
+        });
+      }
+    }
+
+    // Wrap window.postMessage (both globalThis and Window.prototype) to stop self-postMessage
+    // graphics-surface cloning/transferring while preserving parent.postMessage captured at load.
+    const wrapWindowPostMessage = (hostObj: object, key: string) => {
+      const desc = _ObjectGetOwnPropertyDescriptor(hostObj, key);
+      if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+      const origWinPost = desc.value as (...args: unknown[]) => void;
+      _ObjectDefineProperty(hostObj, key, {
+        configurable: false,
+        writable: false,
+        enumerable: desc.enumerable ?? true,
+        value(this: unknown, message: unknown, targetOriginOrOptions?: unknown, transfer?: unknown) {
+          let targetOrigin: string | undefined;
+          let rawTransfer = transfer;
+          let usedOptionsObj = false;
+          if (
+            arguments.length <= 2 &&
+            targetOriginOrOptions !== undefined &&
+            targetOriginOrOptions !== null &&
+            typeof targetOriginOrOptions === "object"
+          ) {
+            usedOptionsObj = true;
+            const optsObj = targetOriginOrOptions as { targetOrigin?: unknown; transfer?: unknown };
+            if (optsObj.targetOrigin !== undefined) targetOrigin = _String(optsObj.targetOrigin);
+            rawTransfer = optsObj.transfer;
+          } else if (targetOriginOrOptions !== undefined) {
+            targetOrigin = _String(targetOriginOrOptions);
+          }
+          const safeTransfer = extractSafeTransferList(rawTransfer, "window.postMessage");
+          const { cloned, outTransfer } = cloneAndValidateTransfer(
+            message,
+            safeTransfer,
+            "window.postMessage",
+            true,
+          );
+          if (usedOptionsObj) {
+            const cleanPostOpts: { targetOrigin?: string; transfer?: unknown[] } = {};
+            if (targetOrigin !== undefined) cleanPostOpts.targetOrigin = targetOrigin;
+            if (outTransfer.length > 0) cleanPostOpts.transfer = outTransfer;
+            return _ReflectApply(origWinPost, this, [cloned, cleanPostOpts]);
+          }
+          const fwd: unknown[] = [cloned];
+          if (targetOrigin !== undefined) {
+            fwd[fwd.length] = targetOrigin;
+            if (outTransfer.length > 0) fwd[fwd.length] = outTransfer;
+          }
+          return _ReflectApply(origWinPost, this, fwd);
+        },
+      });
+    };
+    wrapWindowPostMessage(globalThis, "postMessage");
+    if (typeof Window !== "undefined") wrapWindowPostMessage(Window.prototype, "postMessage");
+  }
+
   // --- Blob / File pre-decode raster inspection, Blob URL tracking & HTMLImageElement.prototype.decode ---
 
   const MAX_TRACKED_BLOB_URLS = 4096;
@@ -3117,7 +4014,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           off += v.byteLength;
         }
       }
-      const svgCheck = inspectSvgPayload(svgBuf);
+      const svgCheck = inspectSvgPayload(svgBuf, mimeType);
       return { cleanParts, verdict: svgCheck.ok ? "safe" : "blocked" };
     }
     if (totalBytes > MAX_IMAGE_BLOB_BYTES) {
@@ -3340,7 +4237,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                   const fullP = readBoundedBlobForInspect(b, MAX_SVG_INSPECT_BYTES, label);
                   return _ReflectApply(_PromiseThen, fullP, [
                     (fullBytes: Uint8Array) => {
-                      const svgCheck = inspectSvgPayload(fullBytes);
+                      const svgCheck = inspectSvgPayload(fullBytes, mime);
                       applyBlobVerdict(b, svgCheck.ok ? "safe" : "blocked");
                       return b;
                     },
@@ -4879,6 +5776,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         ["shapeOutside", "shape-outside"],
         ["filter", "filter"],
         ["backdropFilter", "backdrop-filter"],
+        ["webkitBackdropFilter", "-webkit-backdrop-filter"],
+        ["WebkitBackdropFilter", "-webkit-backdrop-filter"],
         ["clipPath", "clip-path"],
         ["offsetPath", "offset-path"],
       ];
@@ -5632,14 +6531,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       _ReflectApply(_WeakMapSet, texLevelBytes, [tex, slots]);
     }
     const prevSlot = (_ReflectApply(_MapGet, slots, [slotKey]) as number | undefined) ?? 0;
+    // WebGL texture errors (GL_INVALID_VALUE / GL_INVALID_ENUM / GL_INVALID_OPERATION) fail
+    // silently without throwing JS exceptions and leave existing GPU VRAM intact. Keep each
+    // texture slot monotonic (high-water mark) until owning deleteTexture / context loss / GC.
+    const effectiveSlotBytes = _MathMax(prevSlot, slotBytes);
     let total = 0;
     const vals = _ReflectApply(_MapValues, slots, []) as IterableIterator<number>;
     for (const v of vals) total += v;
-    const nextTotal = _MathMax(0, total - prevSlot + slotBytes);
+    const nextTotal = _MathMax(0, total - prevSlot + effectiveSlotBytes);
     const update = webglBudget.prepareObjectUpdate(tex, nextTotal, label);
     return {
       commit() {
-        _ReflectApply(_MapSet, slots!, [slotKey, slotBytes]);
+        _ReflectApply(_MapSet, slots!, [slotKey, effectiveSlotBytes]);
         update.commit();
       },
       rollback() {
@@ -5652,6 +6555,16 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     if (!proto) return;
     const getParamDesc = _ObjectGetOwnPropertyDescriptor(proto, "getParameter");
     const origGetParam = getParamDesc && typeof getParamDesc.value === "function" ? (getParamDesc.value as (p: number) => unknown) : null;
+    const getBufParamDesc = _ObjectGetOwnPropertyDescriptor(proto, "getBufferParameter");
+    const origGetBufParam =
+      getBufParamDesc && typeof getBufParamDesc.value === "function"
+        ? (getBufParamDesc.value as (target: number, pname: number) => unknown)
+        : null;
+    const getRbParamDesc = _ObjectGetOwnPropertyDescriptor(proto, "getRenderbufferParameter");
+    const origGetRbParam =
+      getRbParamDesc && typeof getRbParamDesc.value === "function"
+        ? (getRbParamDesc.value as (target: number, pname: number) => unknown)
+        : null;
     const getFbAttachDesc = _ObjectGetOwnPropertyDescriptor(proto, "getFramebufferAttachmentParameter");
     const origGetFbAttachParam =
       getFbAttachDesc && typeof getFbAttachDesc.value === "function"
@@ -5885,6 +6798,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (level < 0 || level >= MAX_WEBGL_MIP_LEVELS) {
           throw new _RangeError(`WebGL texImage2D level (${level}) out of bounds.`);
         }
+        if (w < 0 || h < 0) {
+          return _ReflectApply(orig, this, fwd);
+        }
         const bpp = webglBytesPerPixel(internalformat, format, type);
         const bytes = w > 0 && h > 0 ? w * h * bpp : 0;
         if (bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
@@ -5922,6 +6838,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (level < 0 || level >= MAX_WEBGL_MIP_LEVELS) {
           throw new _RangeError(`WebGL copyTexImage2D level (${level}) out of bounds.`);
         }
+        if (w < 0 || h < 0) {
+          return _ReflectApply(orig, this, [target, level, internalformat, x, y, w, h, border]);
+        }
         const bytes = w > 0 && h > 0 ? w * h * webglBytesPerPixel(internalformat) : 0;
         if (bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
           throw new _RangeError(`WebGL copyTexImage2D allocation (${bytes} bytes) exceeds per-texture limit.`);
@@ -5952,8 +6871,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (w > maxDim || h > maxDim || levels < 1 || levels > MAX_WEBGL_MIP_LEVELS) {
           throw new _RangeError(`WebGL texStorage2D (${w}x${h}, levels=${levels}) exceeds safety limits.`);
         }
+        if (w <= 0 || h <= 0) {
+          return _ReflectApply(orig, this, [target, levels, internalformat, w, h]);
+        }
         const faces = target === 0x8513 ? 6 : 1;
-        const bytes = w > 0 && h > 0 ? estimateWebglMipChainBytes(w, h, 1, levels, webglBytesPerPixel(internalformat)) * faces : 0;
+        const bytes = estimateWebglMipChainBytes(w, h, 1, levels, webglBytesPerPixel(internalformat)) * faces;
         if (bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
           throw new _RangeError(`WebGL texStorage2D allocation (${bytes} bytes) exceeds per-texture limit.`);
         }
@@ -5986,6 +6908,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const type = toGLenum(args[8]);
         if (w > maxDim || h > maxDim || d > MAX_WEBGL_3D_DEPTH || level < 0 || level >= MAX_WEBGL_MIP_LEVELS) {
           throw new _RangeError(`WebGL texImage3D (${w}x${h}x${d}) exceeds safety limits.`);
+        }
+        if (w < 0 || h < 0 || d < 0) {
+          const src = args[9];
+          const cleanSrc =
+            src === null || src === undefined || isNativeBufferSource(src) || isNativeTexImageSource(src)
+              ? src
+              : toGLint(src);
+          const negFwd =
+            args.length >= 11
+              ? [target, level, internalformat, w, h, d, border, format, type, cleanSrc, toGLenum(args[10])]
+              : [target, level, internalformat, w, h, d, border, format, type, cleanSrc];
+          return _ReflectApply(orig, this, negFwd);
         }
         const bytes = w > 0 && h > 0 && d > 0 ? w * h * d * webglBytesPerPixel(internalformat, format, type) : 0;
         if (bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
@@ -6059,17 +6993,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (w > maxDim || h > maxDim || d > MAX_WEBGL_3D_DEPTH || levels < 1 || levels > MAX_WEBGL_MIP_LEVELS) {
           throw new _RangeError(`WebGL texStorage3D (${w}x${h}x${d}, levels=${levels}) exceeds safety limits.`);
         }
-        const bytes =
-          w > 0 && h > 0 && d > 0
-            ? estimateWebglMipChainBytes(
-                w,
-                h,
-                d,
-                levels,
-                webglBytesPerPixel(internalformat),
-                target === 0x8c1a /* TEXTURE_2D_ARRAY */,
-              )
-            : 0;
+        if (w <= 0 || h <= 0 || d <= 0) {
+          return _ReflectApply(orig, this, [target, levels, internalformat, w, h, d]);
+        }
+        const bytes = estimateWebglMipChainBytes(
+          w,
+          h,
+          d,
+          levels,
+          webglBytesPerPixel(internalformat),
+          target === 0x8c1a /* TEXTURE_2D_ARRAY */,
+        );
         if (bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
           throw new _RangeError(`WebGL texStorage3D allocation (${bytes} bytes) exceeds per-texture limit.`);
         }
@@ -6201,15 +7135,38 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (w > maxDim || h > maxDim) {
           throw new _RangeError(`WebGL renderbufferStorage (${w}x${h}) exceeds maximum ${maxDim}.`);
         }
+        if (w < 0 || h < 0) {
+          return _ReflectApply(orig, this, [target, internalformat, w, h]);
+        }
         const bytes = w > 0 && h > 0 ? w * h * webglBytesPerPixel(internalformat) : 0;
         if (bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
           throw new _RangeError(`WebGL renderbufferStorage allocation (${bytes} bytes) exceeds per-buffer limit.`);
         }
         const rb = getBound(this, 0x8ca7 /* RENDERBUFFER_BINDING */);
-        const update = rb ? webglBudget.prepareObjectUpdate(rb, bytes, "WebGL renderbufferStorage") : { commit() {}, rollback() {} };
+        const prevBytes = rb ? webglBudget.objectBytes(rb) : 0;
+        const isShrink = Boolean(rb && bytes < prevBytes);
+        const update =
+          rb && !isShrink
+            ? webglBudget.prepareObjectUpdate(rb, bytes, "WebGL renderbufferStorage")
+            : { commit() {}, rollback() {} };
         try {
           const res = _ReflectApply(orig, this, [target, internalformat, w, h]);
-          update.commit();
+          if (isShrink && rb && target === 0x8d41 /* RENDERBUFFER */ && origGetRbParam) {
+            try {
+              const actualW = _Number(_ReflectApply(origGetRbParam, this, [0x8d41, 0x8d42 /* RENDERBUFFER_WIDTH */]));
+              const actualH = _Number(_ReflectApply(origGetRbParam, this, [0x8d41, 0x8d43 /* RENDERBUFFER_HEIGHT */]));
+              const actualFmt = _Number(
+                _ReflectApply(origGetRbParam, this, [0x8d41, 0x8d44 /* RENDERBUFFER_INTERNAL_FORMAT */]),
+              );
+              if (actualW === w && actualH === h && (w === 0 || h === 0 || actualFmt === internalformat)) {
+                webglBudget.prepareObjectUpdate(rb, bytes, "WebGL renderbufferStorage").commit();
+              }
+            } catch {
+              /* retain previous tracked bytes if GL state cannot be verified */
+            }
+          } else {
+            update.commit();
+          }
           return res;
         } catch (err) {
           update.rollback();
@@ -6231,18 +7188,46 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (samples > MAX_WEBGL_MSAA_SAMPLES || w > maxDim || h > maxDim) {
           throw new _RangeError(`WebGL renderbufferStorageMultisample (${samples}x, ${w}x${h}) exceeds safety limits.`);
         }
+        if (samples < 0 || w < 0 || h < 0) {
+          return _ReflectApply(orig, this, [target, samples, internalformat, w, h]);
+        }
         const effectiveSamples = _MathMax(1, samples);
         const bytes = w > 0 && h > 0 ? w * h * effectiveSamples * webglBytesPerPixel(internalformat) : 0;
         if (bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
           throw new _RangeError(`WebGL renderbufferStorageMultisample allocation (${bytes} bytes) exceeds per-buffer limit.`);
         }
         const rb = getBound(this, 0x8ca7 /* RENDERBUFFER_BINDING */);
-        const update = rb
-          ? webglBudget.prepareObjectUpdate(rb, bytes, "WebGL renderbufferStorageMultisample")
-          : { commit() {}, rollback() {} };
+        const prevBytes = rb ? webglBudget.objectBytes(rb) : 0;
+        const isShrink = Boolean(rb && bytes < prevBytes);
+        const update =
+          rb && !isShrink
+            ? webglBudget.prepareObjectUpdate(rb, bytes, "WebGL renderbufferStorageMultisample")
+            : { commit() {}, rollback() {} };
         try {
           const res = _ReflectApply(orig, this, [target, samples, internalformat, w, h]);
-          update.commit();
+          if (isShrink && rb && target === 0x8d41 /* RENDERBUFFER */ && origGetRbParam) {
+            try {
+              const actualW = _Number(_ReflectApply(origGetRbParam, this, [0x8d41, 0x8d42 /* RENDERBUFFER_WIDTH */]));
+              const actualH = _Number(_ReflectApply(origGetRbParam, this, [0x8d41, 0x8d43 /* RENDERBUFFER_HEIGHT */]));
+              const actualFmt = _Number(
+                _ReflectApply(origGetRbParam, this, [0x8d41, 0x8d44 /* RENDERBUFFER_INTERNAL_FORMAT */]),
+              );
+              const actualSamples = _Number(
+                _ReflectApply(origGetRbParam, this, [0x8d41, 0x8cab /* RENDERBUFFER_SAMPLES */]),
+              );
+              if (
+                actualW === w &&
+                actualH === h &&
+                (w === 0 || h === 0 || (actualFmt === internalformat && actualSamples >= samples))
+              ) {
+                webglBudget.prepareObjectUpdate(rb, bytes, "WebGL renderbufferStorageMultisample").commit();
+              }
+            } catch {
+              /* retain previous tracked bytes if GL state cannot be verified */
+            }
+          } else {
+            update.commit();
+          }
           return res;
         } catch (err) {
           update.rollback();
@@ -6332,11 +7317,28 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (!_isFinite(bytes) || bytes < 0 || bytes > MAX_WEBGL_BUFFER_BYTES) {
           throw new _RangeError(`WebGL bufferData allocation (${bytes} bytes) exceeds maximum ${MAX_WEBGL_BUFFER_BYTES} bytes.`);
         }
-        const buf = getBound(this, bufferBindingForTarget(target));
-        const update = buf ? webglBudget.prepareObjectUpdate(buf, bytes, "WebGL bufferData") : { commit() {}, rollback() {} };
+        const bufBinding = bufferBindingForTarget(target);
+        const buf = getBound(this, bufBinding);
+        const prevBytes = buf ? webglBudget.objectBytes(buf) : 0;
+        const isShrink = Boolean(buf && bytes < prevBytes);
+        const update =
+          buf && !isShrink
+            ? webglBudget.prepareObjectUpdate(buf, bytes, "WebGL bufferData")
+            : { commit() {}, rollback() {} };
         try {
           const res = _ReflectApply(orig, this, fwd);
-          update.commit();
+          if (isShrink && buf && bufBinding !== null && origGetBufParam) {
+            try {
+              const actualSize = _Number(_ReflectApply(origGetBufParam, this, [target, 0x8764 /* BUFFER_SIZE */]));
+              if (_isFinite(actualSize) && actualSize === bytes) {
+                webglBudget.prepareObjectUpdate(buf, bytes, "WebGL bufferData").commit();
+              }
+            } catch {
+              /* retain previous tracked bytes if GL state cannot be verified */
+            }
+          } else {
+            update.commit();
+          }
           return res;
         } catch (err) {
           update.rollback();

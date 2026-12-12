@@ -14,8 +14,8 @@ import { buildEvaluatorScript, isAllowedRenderRequestUrl } from "../electron-hos
 import { writeOutputFileAtomic } from "../fs-safe.ts";
 import { encodeClip, parseCritique, readGeminiKey, validateGeminiBase } from "../listen.ts";
 import { main as cliMain } from "../main.ts";
-import { eqFilters, exciter, multiband } from "../master.ts";
-import { stemPaths } from "../mixcheck.ts";
+import { eqFilters, exciter, master, multiband } from "../master.ts";
+import { mixcheck, stemPaths } from "../mixcheck.ts";
 import { directiveMix, parseMixConfig } from "../mixchain.ts";
 import { phoneProfile } from "../phone.ts";
 import {
@@ -46,6 +46,8 @@ function makeFakeHost(handlers: {
   renderTone?: (arg: Record<string, unknown>) => unknown;
   check?: (arg: Record<string, unknown>) => unknown;
   chunk?: (id: string, channel: number, start: number, length: number) => unknown;
+  release?: (id: string) => unknown;
+  recover?: () => Promise<void>;
 }): RenderHost {
   const dispatch = (method: string, args: unknown[]) => {
     if (method === "renderStrudel") return handlers.renderStrudel ? handlers.renderStrudel(args[0] as Record<string, unknown>) : { ok: false, error: "unhandled", logs: [] };
@@ -56,7 +58,7 @@ function makeFakeHost(handlers: {
       if (handlers.chunk) return handlers.chunk(id, ch, start, len);
       return Buffer.from(new Float32Array(len).buffer).toString("base64");
     }
-    if (method === "release") return undefined;
+    if (method === "release") return handlers.release ? handlers.release(args[0] as string) : undefined;
     throw new Error(`unexpected render method: ${method}`);
   };
   const page: RenderPage = {
@@ -80,7 +82,9 @@ function makeFakeHost(handlers: {
     async fresh() {
       return page;
     },
-    async recover() {},
+    async recover() {
+      await handlers.recover?.();
+    },
     async close() {},
   };
 }
@@ -1370,4 +1374,281 @@ test("decodeWav and decodeAudioFile enforce zero-byte budgets and reject duplica
     else process.env.OMNISYNTH_ANALYZE_MAX_SECONDS = savedSec;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("validateSong aggregate resource caps, windowGrid bounds, mixcheck streaming/masking scaling, and master/CLI parameter guards", async () => {
+  // 1. validateSong rejects songs exceeding aggregate live effects, reverbs, reverb IR seconds, or total section steps.
+  const baseSong: SongFile = {
+    version: 3,
+    timestamp: 0,
+    bpm: 120,
+    timeSignature: [4, 4],
+    key: "C",
+    scale: "minor",
+    tracks: [{ id: "t1", name: "Kick", instrument: "kick", volume: 0, pattern: { notes: [{ hit: true }], subdivision: "16n" } }],
+    sections: [],
+    arrangement: [],
+    customPatches: [],
+  };
+
+  const tooManyReverbs = validateSong(
+    {
+      ...baseSong,
+      tracks: [
+        {
+          id: "t1",
+          name: "Kick",
+          instrument: "kick",
+          volume: 0,
+          pattern: { notes: [{ hit: true }], subdivision: "16n" },
+          fx: Array.from({ length: 17 }, () => ({ type: "reverb", decay: 0.5 })),
+        },
+      ],
+    },
+    ["kick"],
+  );
+  assert.equal(tooManyReverbs.ok, false);
+  assert.ok(tooManyReverbs.errors.some((e) => /live reverbs/.test(e)));
+
+  const tooMuchIr = validateSong(
+    {
+      ...baseSong,
+      tracks: [
+        {
+          id: "t1",
+          name: "Kick",
+          instrument: "kick",
+          volume: 0,
+          pattern: { notes: [{ hit: true }], subdivision: "16n" },
+          fx: Array.from({ length: 4 }, () => ({ type: "reverb", decay: 30, preDelay: 2 })),
+        },
+      ],
+    },
+    ["kick"],
+  );
+  assert.equal(tooMuchIr.ok, false);
+  assert.ok(tooMuchIr.errors.some((e) => /reverb IR budget/.test(e)));
+
+  const tooManyFx = validateSong(
+    {
+      ...baseSong,
+      tracks: Array.from({ length: 7 }, (_, i) => ({
+        id: `t${i}`,
+        name: `T${i}`,
+        instrument: "kick",
+        volume: 0,
+        pattern: { notes: [{ hit: true }], subdivision: "16n" },
+        fx: Array.from({ length: 28 }, () => ({ type: "filter" })),
+      })),
+    },
+    ["kick"],
+  );
+  assert.equal(tooManyFx.ok, false);
+  assert.ok(tooManyFx.errors.some((e) => /live effects/.test(e)));
+
+  const manyTracks = Array.from({ length: 20 }, (_, i) => ({
+    id: `t${i}`,
+    name: `T${i}`,
+    instrument: "kick",
+    volume: 0,
+    pattern: { notes: [{ hit: true }], subdivision: "32n" as const },
+  }));
+  const bigPat = Array.from({ length: 4000 }, () => ({ hit: true }));
+  const trackPatterns = Object.fromEntries(manyTracks.map((t) => [t.id, bigPat]));
+  const tooManySectionSteps = validateSong(
+    {
+      ...baseSong,
+      tracks: manyTracks,
+      sections: Array.from({ length: 7 }, (_, i) => ({ id: `s${i}`, name: `S${i}`, bars: 125, trackPatterns })),
+      arrangement: ["s0"],
+    },
+    ["kick"],
+  );
+  assert.equal(tooManySectionSteps.ok, false);
+  assert.ok(tooManySectionSteps.errors.some((e) => /total steps/.test(e)));
+
+  // 2. windowGrid rejects negative/non-finite offset, out-of-range bpm, and invalid meter.
+  assert.throws(() => windowGrid(10, { offset: -100 }), /offset must be/);
+  assert.throws(() => windowGrid(10, { offset: Number.NaN }), /offset must be/);
+  assert.throws(() => windowGrid(10, { bpm: 50000 }), /bpm must be between 1 and 1000/);
+  assert.throws(() => windowGrid(10, { bpm: 0 }), /bpm must be between 1 and 1000/);
+  assert.throws(() => windowGrid(10, { bpm: 120, meter: [4, 3] }), /invalid meter/);
+
+  // 3. mixcheck streaming flatness and maskingRuns stay fast and accurate across many stems.
+  const sr = 8000;
+  const tone = Float32Array.from({ length: sr * 2 }, (_, i) => 0.25 * Math.sin((2 * Math.PI * 220 * i) / sr));
+  const noise = Float32Array.from({ length: sr * 2 }, (_, i) => 0.15 * Math.sin(i * 12.9898) * Math.cos(i * 78.233));
+  const stems = Array.from({ length: 24 }, (_, i) => ({
+    name: `stem${i}`,
+    path: `stem${i}.wav`,
+    channels: [i % 2 === 0 ? tone : noise],
+    sampleRate: sr,
+  }));
+  const tMc = performance.now();
+  const rep = mixcheck(
+    { name: "mix.wav", path: "mix.wav", channels: [tone], sampleRate: sr },
+    { stems, windowSec: 0.2 },
+  );
+  assert.equal(rep.stems?.length, 24);
+  assert.ok(performance.now() - tMc < 2000, "mixcheck across 24 stems must stay fast without per-pair window allocations");
+
+  // 4. master() rejects invalid monoBelow and exciterMix directly.
+  assert.throws(() => master([Float32Array.from(tone)], sr, { monoBelow: -10 }), /monoBelow/);
+  assert.throws(() => master([Float32Array.from(tone)], sr, { monoBelow: sr / 2 }), /monoBelow/);
+  assert.throws(() => master([Float32Array.from(tone)], sr, { monoBelow: Number.NaN }), /monoBelow/);
+  assert.throws(() => master([Float32Array.from(tone)], sr, { exciterMix: -0.1 }), /exciterMix/);
+  assert.throws(() => master([Float32Array.from(tone)], sr, { exciterMix: 5 }), /exciterMix/);
+
+  // 5. CLI mixcheck and master reject out-of-range --bpm, --cps, --offset, and --mono-below with exit code 2.
+  const dir = makeTempDir("omnisynth-cli-bounds-");
+  try {
+    const wavPath = join(dir, "tone.wav");
+    writeFileSync(wavPath, encodeWav([tone, tone], sr, 16));
+    assert.equal(await cliMain(["mixcheck", wavPath, "--offset", "-50", "--quiet"]), 2);
+    assert.equal(await cliMain(["mixcheck", wavPath, "--bpm", "50000", "--quiet"]), 2);
+    assert.equal(await cliMain(["mixcheck", wavPath, "--cps", "500", "--quiet"]), 2);
+    assert.equal(await cliMain(["master", wavPath, "--out", join(dir, "m.wav"), "--bpm", "50000", "--no-check", "--quiet"]), 2);
+    assert.equal(await cliMain(["master", wavPath, "--out", join(dir, "m.wav"), "--mono-below", "5000", "--no-check", "--quiet"]), 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("renderInput enforces watchdog timeout on post-render fetchChannels and release IPC", async () => {
+  const dir = makeTempDir("omnisynth-post-render-watchdog-");
+  try {
+    const outPath = join(dir, "out.wav");
+    const sampleRate = 24000;
+    const frames = 2400;
+
+    // 1. Hanging chunk transfer after renderStrudel resolves must trip the watchdog.
+    let recoveredChunkHost = false;
+    const hangingChunkHost = makeFakeHost({
+      renderStrudel: () => ({
+        ok: true,
+        frames,
+        sampleRate,
+        cps: 0.5,
+        seconds: frames / sampleRate,
+        cycles: 1,
+        events: 1,
+        orbits: [0],
+        logs: [],
+      }),
+      chunk: () => new Promise(() => {}),
+      recover: async () => {
+        recoveredChunkHost = true;
+      },
+    });
+    const t0 = performance.now();
+    await assert.rejects(
+      () =>
+        renderInput(
+          { kind: "strudel", source: "<test>", code: 's("bd")' },
+          { out: outPath, seconds: 0.1, sampleRate, timeoutMs: 150, host: hangingChunkHost },
+        ),
+      /render transfer did not finish within/i,
+    );
+    assert.ok(performance.now() - t0 < 2500, "hanging chunk transfer must abort promptly on watchdog");
+    assert.equal(recoveredChunkHost, true, "watchdog must recover host on hanging chunk transfer");
+
+    // 2. Hanging release call after fetchChannels completes must also trip the watchdog.
+    let recoveredReleaseHost = false;
+    const hangingReleaseHost = makeFakeHost({
+      renderStrudel: () => ({
+        ok: true,
+        frames,
+        sampleRate,
+        cps: 0.5,
+        seconds: frames / sampleRate,
+        cycles: 1,
+        events: 1,
+        orbits: [0],
+        logs: [],
+      }),
+      chunk: (_id, _ch, _start, len) => {
+        const f = new Float32Array(len).fill(0.05);
+        return Buffer.from(f.buffer, f.byteOffset, f.byteLength).toString("base64");
+      },
+      release: () => new Promise(() => {}),
+      recover: async () => {
+        recoveredReleaseHost = true;
+      },
+    });
+    const t1 = performance.now();
+    await assert.rejects(
+      () =>
+        renderInput(
+          { kind: "strudel", source: "<test>", code: 's("bd")' },
+          { out: outPath, seconds: 0.1, sampleRate, timeoutMs: 150, host: hangingReleaseHost },
+        ),
+      /render release did not finish within/i,
+    );
+    assert.ok(performance.now() - t1 < 2500, "hanging release IPC must abort promptly on watchdog");
+    assert.equal(recoveredReleaseHost, true, "watchdog must recover host on hanging release IPC");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseCritique runs in linear time on unclosed code fences, and describePcm/rmsEnvelope enforce bounds without column or prefix-sum OOM", async () => {
+  const { parseCritique } = await import("../listen.ts");
+  const { describePcm, MAX_DESCRIBE_WINDOWS } = await import("../describe.ts");
+  const { rmsEnvelope } = await import("../spectrum.ts");
+
+  // 1. parseCritique: 200 KB of whitespace after an unclosed triple-backtick fence must finish in linear time.
+  const hostile = "```" + " ".repeat(200_000);
+  const t0 = performance.now();
+  const resHostile = parseCritique(hostile);
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 100, `parseCritique took ${elapsed.toFixed(1)} ms on 200k unclosed spaces (must be O(N))`);
+  assert.equal(resHostile.scores, undefined);
+
+  // Valid trailing JSON block still parses cleanly.
+  const valid = 'Good groove.\n```json\n{"scores":{"overall":8},"issues":[{"note":"kick hot"}]}\n```';
+  const parsed = parseCritique(valid);
+  assert.equal(parsed.scores?.overall, 8);
+  assert.equal(parsed.issues?.[0]?.note, "kick hot");
+  assert.equal(parsed.critique, "Good groove.");
+
+  // 2. describePcm rejects excessive window counts without allocating spectral columns.
+  assert.throws(
+    () => describePcm([new Float32Array((MAX_DESCRIBE_WINDOWS + 10) * 1000)], 1000, "long.wav"),
+    /exceeds maximum of/,
+  );
+
+  // 2b. CLI `describe` refuses truncated audio instead of silently reporting only the decoded prefix.
+  const descDir = makeTempDir("omnisynth-describe-trunc-");
+  const prevAnalyzeMax = process.env.OMNISYNTH_ANALYZE_MAX_SECONDS;
+  try {
+    process.env.OMNISYNTH_ANALYZE_MAX_SECONDS = "1";
+    const twoSecWav = join(descDir, "two-sec.wav");
+    writeFileSync(twoSecWav, encodeWav([new Float32Array(8000 * 2).fill(0.1)], 8000, 16));
+    assert.equal(await cliMain(["describe", twoSecWav, "--quiet"]), 1, "describe must reject truncated audio instead of reporting partial prefix");
+  } finally {
+    if (prevAnalyzeMax === undefined) delete process.env.OMNISYNTH_ANALYZE_MAX_SECONDS;
+    else process.env.OMNISYNTH_ANALYZE_MAX_SECONDS = prevAnalyzeMax;
+    rmSync(descDir, { recursive: true, force: true });
+  }
+
+  // 3. O(1)-memory rmsEnvelope matches exact RMS for both direct (win <= 4*step) and sliding (win > 4*step) modes.
+  const sr = 1000;
+  const x = Float32Array.from({ length: 1000 }, (_, i) => (i < 500 ? 0.5 : 0.25));
+  const envDirect = rmsEnvelope(x, sr, 10, 30);
+  assert.ok(Math.abs(envDirect[0] - 0.5) < 1e-5);
+  assert.ok(Math.abs(envDirect[envDirect.length - 1] - 0.25) < 1e-5);
+  const envSlide = rmsEnvelope(x, sr, 10, 100);
+  assert.ok(Math.abs(envSlide[0] - 0.5) < 1e-5);
+  assert.ok(Math.abs(envSlide[envSlide.length - 1] - 0.25) < 1e-5);
+
+  // 4. Static regression checks on Electron main/bridge attachment & body limits and CLI describe mode.
+  const mainSrc = readFileSync(resolve(process.cwd(), "electron", "main.ts"), "utf8");
+  const bridgeSrc = readFileSync(resolve(process.cwd(), "electron", "bridge.ts"), "utf8");
+  const cliMainSrc = readFileSync(resolve(process.cwd(), "cli", "main.ts"), "utf8");
+  assert.ok(mainSrc.includes("claimDroppedGrants("), "electron/main.ts must consume drop grants via claimDroppedGrants");
+  assert.ok(mainSrc.includes("MAX_TOTAL_ATTACHMENT_BYTES"), "electron/main.ts must cap aggregate attachment bytes");
+  assert.ok(bridgeSrc.includes("MAX_CONTROL_BODY_BYTES"), "electron/bridge.ts must enforce tighter body cap on /tools and /mcp");
+  assert.ok(bridgeSrc.includes("MAX_CONCURRENT_BODY_READS") && bridgeSrc.includes("MAX_INFLIGHT_BODY_BYTES"), "electron/bridge.ts must bound concurrent body buffering");
+  assert.ok(bridgeSrc.includes("dittoConfigDir: process.env.DITTO_CONFIG_DIR"), "electron/bridge.ts must pass DITTO_CONFIG_DIR into attachment policy");
+  assert.equal(/case "describe":[\s\S]{0,160}mode:\s*"normalize"/.test(cliMainSrc), false, "cli/main.ts describe must not decode with unbounded normalize mode");
 });

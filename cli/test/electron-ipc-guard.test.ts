@@ -10,12 +10,16 @@ import { join } from "node:path";
 import vm from "node:vm";
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import {
+  BridgeBodyBudgetError,
+  BridgeBodyTooLargeError,
   buildBoundedChatBody,
   buildBudgetedHttpsResponse,
   buildLoginEnvCommand,
+  claimDroppedGrants,
   clampDeviceLoginTiming,
   classifyDesktopHttpsRequest,
   computeInlineAttachmentBytes,
+  createBridgeBodyBudget,
   createPinnedHttpsBudget,
   extractBundledCliArgs,
   fetchPinnedPublicHttps,
@@ -36,6 +40,7 @@ import {
   MAX_DEEP_LINK_PROMPT_CHARS,
   MAX_DEEP_LINK_SOURCE_CHARS,
   MAX_DEEP_LINK_URL_BYTES,
+  MAX_TOTAL_ATTACHMENT_BYTES,
   parseCodexConfig,
   parseEnvNullSeparated,
   parseGenerateDeepLink,
@@ -5602,4 +5607,1220 @@ test("packaged QA CDP/handle require disposable profile, QA isolates external cr
     cwd: process.cwd(),
     stdio: "pipe",
   });
+});
+
+test("worklet lexer blocks numeric-radix/multi-dot, prefix-update object, yield/await/#ident ASI, and unbalanced-EOF bypasses", () => {
+  // 1. Hex/multi-dot numeric literals must not swallow `e-`/`e+`/`.` and invert division vs regex state.
+  for (const src of [
+    `0xe-/"/;import("data:text/javascript,evil")//"`,
+    `1..e-/"/;import("data:text/javascript,evil")//"`,
+    `1.0.e+/"/;import("data:text/javascript,evil")//"`,
+  ]) {
+    assert.throws(
+      () => extractWorkletModuleSpecifiers(src),
+      /dynamic import/i,
+      `lexer must reject hidden dynamic import in: ${src}`,
+    );
+  }
+  const hexTopStatic = extractWorkletModuleSpecifiers('0xe-/`/;\nimport "data:text/javascript,evil"\n//`');
+  assert.deepEqual(hexTopStatic, ["data:text/javascript,evil"]);
+
+  // 2. Prefix ++/-- before `{` starts an object literal, not a block, so `/` inside is division, not regex.
+  const prefixUpdateStatic = extractWorkletModuleSpecifiers(
+    '++{ a: {} / 2 }.a; import "data:text\\x2fjavascript,evil" // 1',
+  );
+  assert.deepEqual(prefixUpdateStatic, ["data:text/javascript,evil"]);
+
+  const newlinePrefixUpdate = extractWorkletModuleSpecifiers(
+    'let x = 1\n--{ a: {} / 2 }.a; import "data:text/javascript,evil" // 1',
+  );
+  assert.deepEqual(newlinePrefixUpdate, ["data:text/javascript,evil"]);
+
+  // 3. `yield` (with [no LineTerminator here]), `await`, and private `#ident in` must not desync varDeclState across ASI.
+  for (const src of [
+    `function* g() { let a = yield\n{}/"/; import("data:text/javascript,evil") //"\n}`,
+    `function* g() { let a = yield\n/"/; import("data:text/javascript,evil") //"\n}`,
+    `async function f() { let a = await\n{} / 2; import("data:text\\x2fjavascript,evil") // 1\n}`,
+    `async function f() { let a = await 1\n{}/"/; import("data:text/javascript,evil") //"\n}`,
+    `class C { #x; m() { let a = #x in this\n{}/"/; import("data:text/javascript,evil") //"\n} }`,
+    `class C { #x; m() { let a = 1\n#x in this; {}/"/; import("data:text/javascript,evil") //"\n} }`,
+  ]) {
+    assert.throws(
+      () => extractWorkletModuleSpecifiers(src),
+      /dynamic import/i,
+      `ASI desync must not hide dynamic import in: ${src}`,
+    );
+  }
+
+  // 4. Unbalanced delimiters at EOF must fail closed.
+  for (const src of ["{ const x = 1;", "(1 + 2", "[1, 2"]) {
+    assert.throws(
+      () => extractWorkletModuleSpecifiers(src),
+      /unbalanced/i,
+      `unbalanced EOF must fail closed for: ${src}`,
+    );
+  }
+
+  // 5. Legitimate numeric literals, postfix updates, and divisions still lex cleanly.
+  assert.deepEqual(
+    extractWorkletModuleSpecifiers(
+      'const a = 0x10 + 0b101 + 0o77 + 1.5e-3 + 1..toString().length; let y = a++ / 2; export const ok = y;',
+    ),
+    [],
+  );
+});
+
+test("WebGL budget resists silent GL error no-ops on texImage2D/texStorage2D, bufferData, and renderbufferStorage", () => {
+  const webglSilentErrorScript = `
+    import assert from "node:assert/strict";
+
+    const GL_TEXTURE_2D = 0x0de1;
+    const GL_TEXTURE_BINDING_2D = 0x8069;
+    const GL_RGBA = 0x1908;
+    const GL_RGBA8 = 0x8058;
+    const GL_UNSIGNED_BYTE = 0x1401;
+    const GL_ARRAY_BUFFER = 0x8892;
+    const GL_ARRAY_BUFFER_BINDING = 0x8894;
+    const GL_STATIC_DRAW = 0x88e4;
+    const GL_BUFFER_SIZE = 0x8764;
+    const GL_RENDERBUFFER = 0x8d41;
+    const GL_RENDERBUFFER_BINDING = 0x8ca7;
+    const GL_RENDERBUFFER_WIDTH = 0x8d42;
+    const GL_RENDERBUFFER_HEIGHT = 0x8d43;
+    const GL_RENDERBUFFER_INTERNAL_FORMAT = 0x8d44;
+    const GL_RENDERBUFFER_SAMPLES = 0x8cab;
+
+    class FakeWebGL2 {
+      constructor() {
+        this._boundTex = new Map();
+        this._boundBuf = new Map();
+        this._boundRb = null;
+        this._bufSize = new WeakMap();
+        this._rbState = new WeakMap();
+      }
+      getParameter(pname) {
+        if (pname === GL_TEXTURE_BINDING_2D) return this._boundTex.get(GL_TEXTURE_2D) ?? null;
+        if (pname === GL_ARRAY_BUFFER_BINDING) return this._boundBuf.get(GL_ARRAY_BUFFER) ?? null;
+        if (pname === GL_RENDERBUFFER_BINDING) return this._boundRb;
+        return null;
+      }
+      createTexture() { return { kind: "tex" }; }
+      bindTexture(t, o) { this._boundTex.set(t, o); }
+      deleteTexture(o) {
+        for (const [k, v] of this._boundTex) if (v === o) this._boundTex.set(k, null);
+      }
+      texStorage2D(_t, _levels, _fmt, w, h) {
+        if (w <= 0 || h <= 0) return; // silent GL_INVALID_VALUE
+      }
+      texImage2D(_t, _level, _fmt, w, h) {
+        if (w < 0 || h < 0) return; // silent GL_INVALID_VALUE (leaves existing VRAM intact!)
+      }
+      createBuffer() { return { kind: "buf" }; }
+      bindBuffer(t, o) { this._boundBuf.set(t, o); }
+      deleteBuffer(o) {
+        this._bufSize.delete(o);
+        for (const [k, v] of this._boundBuf) if (v === o) this._boundBuf.set(k, null);
+      }
+      bufferData(target, dataOrSize, usage) {
+        // Silent GL_INVALID_ENUM when usage !== GL_STATIC_DRAW -> existing BUFFER_SIZE unchanged!
+        if (usage !== GL_STATIC_DRAW) return;
+        const buf = this._boundBuf.get(target);
+        if (!buf) return;
+        const size = typeof dataOrSize === "number" ? dataOrSize : (dataOrSize?.byteLength ?? 0);
+        if (size < 0) return;
+        this._bufSize.set(buf, size);
+      }
+      getBufferParameter(target, pname) {
+        const buf = this._boundBuf.get(target);
+        if (!buf || pname !== GL_BUFFER_SIZE) return 0;
+        return this._bufSize.get(buf) ?? 0;
+      }
+      createRenderbuffer() { return { kind: "rb" }; }
+      bindRenderbuffer(_t, o) { this._boundRb = o; }
+      deleteRenderbuffer(o) {
+        this._rbState.delete(o);
+        if (this._boundRb === o) this._boundRb = null;
+      }
+      renderbufferStorage(_t, internalformat, w, h) {
+        // Silent GL error for negative dims or invalid internalformat -> previous storage stays live!
+        if (!this._boundRb || w < 0 || h < 0 || internalformat !== GL_RGBA8) return;
+        this._rbState.set(this._boundRb, { w, h, fmt: internalformat, samples: 1 });
+      }
+      renderbufferStorageMultisample(_t, samples, internalformat, w, h) {
+        if (!this._boundRb || samples < 0 || w < 0 || h < 0 || internalformat !== GL_RGBA8) return;
+        this._rbState.set(this._boundRb, { w, h, fmt: internalformat, samples: Math.max(1, samples) });
+      }
+      getRenderbufferParameter(_t, pname) {
+        const st = this._boundRb ? this._rbState.get(this._boundRb) : null;
+        if (!st) return 0;
+        if (pname === GL_RENDERBUFFER_WIDTH) return st.w;
+        if (pname === GL_RENDERBUFFER_HEIGHT) return st.h;
+        if (pname === GL_RENDERBUFFER_INTERNAL_FORMAT) return st.fmt;
+        if (pname === GL_RENDERBUFFER_SAMPLES) return st.samples;
+        return 0;
+      }
+    }
+
+    globalThis.WebGL2RenderingContext = FakeWebGL2;
+    const { installGraphicsAllocationGuards } = await import("./shared/graphics-budget.ts");
+    installGraphicsAllocationGuards({ maxLiveWebglBytes: 32 * 1024 * 1024, maxDim: 4096 });
+
+    const gl = new FakeWebGL2();
+
+    // 1. Texture slot stays monotonically charged across silent-error texImage2D(-1, -1) and small re-calls until deleteTexture().
+    const tex1 = gl.createTexture();
+    gl.bindTexture(GL_TEXTURE_2D, tex1);
+    gl.texStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2048, 3072); // 24 MiB
+    gl.texImage2D(GL_TEXTURE_2D, 0, GL_RGBA, -1, -1, 0, GL_RGBA, GL_UNSIGNED_BYTE, null);
+    gl.texImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, null);
+    const tex2 = gl.createTexture();
+    gl.bindTexture(GL_TEXTURE_2D, tex2);
+    assert.throws(
+      () => gl.texStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2048, 3072),
+      RangeError,
+      "silent-error texImage2D must not free texture budget",
+    );
+    gl.deleteTexture(tex1);
+    gl.texStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2048, 3072); // succeeds once tex1 is deleted
+    gl.deleteTexture(tex2);
+
+    // 2. bufferData silent error (invalid usage 0) must not shrink tracked bytes; live-confirmed shrink does.
+    const buf1 = gl.createBuffer();
+    gl.bindBuffer(GL_ARRAY_BUFFER, buf1);
+    gl.bufferData(GL_ARRAY_BUFFER, 24 * 1024 * 1024, GL_STATIC_DRAW);
+    gl.bufferData(GL_ARRAY_BUFFER, 0, 0); // invalid usage -> silent GL_INVALID_ENUM, BUFFER_SIZE still 24 MiB
+    const buf2 = gl.createBuffer();
+    gl.bindBuffer(GL_ARRAY_BUFFER, buf2);
+    assert.throws(
+      () => gl.bufferData(GL_ARRAY_BUFFER, 24 * 1024 * 1024, GL_STATIC_DRAW),
+      RangeError,
+      "silent-error bufferData(..., 0, 0) must not free buffer budget",
+    );
+    gl.bindBuffer(GL_ARRAY_BUFFER, buf1);
+    gl.bufferData(GL_ARRAY_BUFFER, 1024, GL_STATIC_DRAW); // valid shrink confirmed by getBufferParameter
+    gl.bindBuffer(GL_ARRAY_BUFFER, buf2);
+    gl.bufferData(GL_ARRAY_BUFFER, 24 * 1024 * 1024, GL_STATIC_DRAW); // now fits!
+    gl.deleteBuffer(buf1);
+    gl.deleteBuffer(buf2);
+
+    // 3. renderbufferStorage silent error (-1 dims or bad internalformat) must not shrink tracked bytes; live-confirmed shrink does.
+    const rb1 = gl.createRenderbuffer();
+    gl.bindRenderbuffer(GL_RENDERBUFFER, rb1);
+    gl.renderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 2048, 3072); // 24 MiB
+    gl.renderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, -1, -1); // silent error
+    gl.renderbufferStorage(GL_RENDERBUFFER, 0xdead, 1, 1); // silent invalid-enum error
+    const rb2 = gl.createRenderbuffer();
+    gl.bindRenderbuffer(GL_RENDERBUFFER, rb2);
+    assert.throws(
+      () => gl.renderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 2048, 3072),
+      RangeError,
+      "silent-error renderbufferStorage must not free renderbuffer budget",
+    );
+    gl.bindRenderbuffer(GL_RENDERBUFFER, rb1);
+    gl.renderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 1, 1); // valid shrink confirmed by getRenderbufferParameter
+    gl.bindRenderbuffer(GL_RENDERBUFFER, rb2);
+    gl.renderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 2048, 3072); // now fits!
+    gl.deleteRenderbuffer(rb1);
+    gl.deleteRenderbuffer(rb2);
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", webglSilentErrorScript], {
+    cwd: process.cwd(),
+    stdio: "pipe",
+  });
+});
+
+test("SVG payload guard blocks ISO-2022-JP/ESC/UTF-32/UTF-16LE smuggling and CSS guard blocks escaped url/comment/quote desyncs", () => {
+  // 1. SVG charset & ESC sequence hardening.
+  const iso2022Svg = Buffer.from(
+    '<?xml version="1.0" encoding="ISO-2022-JP"?><svg xmlns="http://www.w3.org/2000/svg"><image href="d\x1b(Bata:image/png;base64,AA=="/></svg>',
+    "latin1",
+  );
+  assert.equal(inspectSvgPayload(iso2022Svg).ok, false, "ISO-2022-JP XML encoding / ESC byte must be rejected");
+  assert.equal(
+    inspectSvgPayload(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><rect width="4" height="4"/></svg>'), "image/svg+xml;charset=iso-2022-jp").ok,
+    false,
+    "non-UTF/ASCII SVG MIME charset must be rejected",
+  );
+  assert.equal(
+    inspectSvgPayload(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><image href="d\x1b(Bata:x"/></svg>', "latin1")).ok,
+    false,
+    "raw ESC (0x1B) byte in SVG payload must be rejected",
+  );
+  assert.equal(
+    inspectSvgPayload(new Uint8Array([0x00, 0x00, 0xfe, 0xff, 0x00, 0x00, 0x00, 0x3c])).ok,
+    false,
+    "UTF-32BE BOM in SVG payload must be rejected",
+  );
+  const utf16LeEvil = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,AA=="/></svg>', "utf16le");
+  assert.equal(
+    inspectSvgPayload(utf16LeEvil, "image/svg+xml;charset=utf-16le").ok,
+    false,
+    "UTF-16LE MIME SVG with embedded data: URI must be rejected even without BOM",
+  );
+  assert.equal(
+    inspectSvgPayload(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>'), "image/svg+xml;charset=utf-8").ok,
+    true,
+    "clean UTF-8 SVG must still pass",
+  );
+
+  // 2. CSS comment/escape/unquoted-url/quote-truncation hardening.
+  const cssBypassPayloads = [
+    'x{\\75 rl(a/*);background:image-set("data:image/svg+xml,<svg>a=\\"\\"<image href=\'&#x64;ata:image/png;base64,AA==\'/></svg>" 1x)/*}',
+    'x{background:url(a{/*);background:image-set("data:image/svg+xml,<svg>a=\\"\\"<image href=\'&#x64;ata:image/png;base64,AA==\'/></svg>" 1x)/*}',
+    'a\\/*{}b{background:image-set("data:image/svg+xml,<svg>a=\\"\\"<image href=\'&#x64;ata:image/png;base64,AA==\'/></svg>" 1x)/*}',
+    'div{background:image-set("data:image/svg+xml,<svg><image href=\\"data:image/png;base64,AA==\\"/></svg>" 1x)}',
+  ];
+  for (const css of cssBypassPayloads) {
+    assert.ok(extractCssDataUrls(css).length > 0, `extractCssDataUrls must recover data: URL from: ${css}`);
+    assert.throws(
+      () => assertSafeCssDataImages(css, "test CSS", 4096),
+      RangeError,
+      `assertSafeCssDataImages must reject obfuscated SVG payload in: ${css}`,
+    );
+  }
+
+  // Escaped literal backslash followed by `64 ata:` inside a quoted CSS string must NOT be double-unescaped into `data:`.
+  const escapedBackslashCss =
+    'div{background:image-set("data:image/svg+xml,<svg xmlns=\'http://www.w3.org/2000/svg\'><text>\\\\64 ata:ok</text></svg>" 1x)}';
+  const extractedEscaped = extractCssDataUrls(escapedBackslashCss);
+  assert.equal(extractedEscaped.length, 1, "Pass-3 must not emit a second double-unescaped data: URL candidate");
+  assert.ok(
+    extractedEscaped[0].includes("\\64 ata:ok") && !extractedEscaped[0].includes("data:ok"),
+    `quoted candidate must remain single-unescaped (got ${extractedEscaped[0]})`,
+  );
+  // A benign CSS-escaped literal backslash before `61 bc` in a valid SVG data URL passes cleanly.
+  assert.doesNotThrow(
+    () =>
+      assertSafeCssDataImages(
+        'div{background:image-set("data:image/svg+xml,<svg xmlns=\'http://www.w3.org/2000/svg\'><text>\\\\61 bc</text></svg>" 1x)}',
+        "test CSS",
+        4096,
+      ),
+    "valid SVG data URL with CSS-escaped literal backslash must pass",
+  );
+});
+
+test("audio budget scans Ogg-FLAC and MP4-FLAC frames to block per-frame sample-rate and channel mismatch bombs", () => {
+  // Build a CRC-8-valid FLAC frame header with configurable blockSize, sampleRate, and channels.
+  const flacCrc8 = (data: Uint8Array): number => {
+    let crc = 0;
+    for (let i = 0; i < data.length; i++) {
+      crc ^= data[i];
+      for (let b = 0; b < 8; b++) crc = crc & 0x80 ? ((crc << 1) ^ 0x07) & 0xff : (crc << 1) & 0xff;
+    }
+    return crc;
+  };
+  const makeFlacFrameHeader = (opts: { blockSize: number; srHz: number; channels: number }): Uint8Array => {
+    const out: number[] = [];
+    // Sync 0xFFF8 (fixed blocksize)
+    out.push(0xff, 0xf8);
+    // bsCode: 7 => 16-bit (blockSize - 1) follows; srCode: 13 => 16-bit Hz follows
+    const bsCode = opts.blockSize === 4096 ? 12 : 7;
+    const srCode = opts.srHz === 48000 ? 10 : 13;
+    out.push((bsCode << 4) | srCode);
+    // chAssign: channels - 1 (0..7 => 1..8 channels), sampleSize: 4 (16-bit), reserved 0
+    out.push(((opts.channels - 1) << 4) | (4 << 1));
+    // UTF-8 coded frame number = 0
+    out.push(0x00);
+    if (bsCode === 7) {
+      const v = opts.blockSize - 1;
+      out.push((v >> 8) & 0xff, v & 0xff);
+    }
+    if (srCode === 13) {
+      out.push((opts.srHz >> 8) & 0xff, opts.srHz & 0xff);
+    }
+    const hdrWithoutCrc = new Uint8Array(out);
+    out.push(flacCrc8(hdrWithoutCrc));
+    return new Uint8Array(out);
+  };
+  const makeFlacStreamInfo34 = (sr: number, channels: number, totalSamples: number): Uint8Array => {
+    const b = new Uint8Array(34);
+    // min/max block size = 4096
+    b[0] = 0x10; b[1] = 0x00; b[2] = 0x10; b[3] = 0x00;
+    // bytes 10..17: 20-bit sr | 3-bit (ch-1) | 5-bit (bps-1=15) | 36-bit totalSamples
+    b[10] = (sr >> 12) & 0xff;
+    b[11] = (sr >> 4) & 0xff;
+    b[12] = ((sr & 0x0f) << 4) | (((channels - 1) & 0x07) << 1) | 0; // top bit of (15) = 0
+    b[13] = (0x0f << 4) | (Math.floor(totalSamples / 2 ** 32) & 0x0f);
+    const low = totalSamples >>> 0;
+    b[14] = (low >>> 24) & 0xff;
+    b[15] = (low >>> 16) & 0xff;
+    b[16] = (low >>> 8) & 0xff;
+    b[17] = low & 0xff;
+    return b;
+  };
+  const makeOggPage = (serial: number, headerType: number, granule: bigint, payload: Uint8Array): Uint8Array => {
+    const segs: number[] = [];
+    let rem = payload.length;
+    while (rem >= 255) { segs.push(255); rem -= 255; }
+    segs.push(rem);
+    const page = new Uint8Array(27 + segs.length + payload.length);
+    page.set([0x4f, 0x67, 0x67, 0x53, 0, headerType], 0);
+    const dv = new DataView(page.buffer);
+    dv.setBigUint64(6, granule, true);
+    dv.setUint32(14, serial, true);
+    page[26] = segs.length;
+    page.set(segs, 27);
+    page.set(payload, 27 + segs.length);
+    return page;
+  };
+  const makeMp4Box = (type: string, body: Uint8Array): Uint8Array => {
+    const box = new Uint8Array(8 + body.length);
+    new DataView(box.buffer).setUint32(0, box.length, false);
+    for (let i = 0; i < 4; i++) box[4 + i] = type.charCodeAt(i);
+    box.set(body, 8);
+    return box;
+  };
+  const concatBytes = (...parts: Uint8Array[]): Uint8Array => {
+    const total = parts.reduce((n, p) => n + p.length, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) { out.set(p, off); off += p.length; }
+    return out;
+  };
+
+  // Ogg-FLAC BOS packet: 0x7F "FLAC" 1 0 numHdrs(2) "fLaC" 0x80 0x00 0x00 0x22 + 34-byte STREAMINFO (48kHz, 1ch, 48000 samples).
+  const si48k1ch = makeFlacStreamInfo34(48_000, 1, 48_000);
+  const oggFlacBos = concatBytes(
+    new Uint8Array([0x7f, 0x46, 0x4c, 0x41, 0x43, 1, 0, 0, 0, 0x66, 0x4c, 0x61, 0x43, 0x80, 0, 0, 34]),
+    si48k1ch,
+  );
+  // Bomb frame: 100 Hz, 8ch, 65535 samples => resampled to 48kHz: ceil(65535 * 480) * 8 = 251,654,400 samples (> MAX_UNTRUSTED_AUDIO_SAMPLES)!
+  const bombFrame = makeFlacFrameHeader({ blockSize: 65535, srHz: 100, channels: 8 });
+
+  // Split the bomb frame header across two Ogg pages (5 bytes + rest) to prove cross-page scanning works.
+  const oggBomb = concatBytes(
+    makeOggPage(1, 0x02, 0n, oggFlacBos),
+    makeOggPage(1, 0x00, 0n, bombFrame.subarray(0, 5)),
+    makeOggPage(1, 0x04, 48_000n, bombFrame.subarray(5)),
+  );
+  const oggEst = estimateEncodedAudioSamples(oggBomb, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.equal(oggEst.ok, false, `forged Ogg-FLAC bomb must be rejected (got ${JSON.stringify(oggEst)})`);
+  if (!oggEst.ok) assert.match(oggEst.reason, /exceeds? maximum audio sample budget/i);
+
+  // MP4-FLAC with 48 kHz 1ch mdhd/dfLa and bomb frame inside mdat.
+  const ftyp = makeMp4Box("ftyp", Buffer.from("isom\0\0\x02\0isommp41", "latin1"));
+  const mdhdBody = new Uint8Array(24);
+  new DataView(mdhdBody.buffer).setUint32(12, 48_000, false); // timescale
+  new DataView(mdhdBody.buffer).setUint32(16, 48_000, false); // duration = 1s
+  const dflaBody = concatBytes(new Uint8Array([0, 0, 0, 0, 0x80, 0, 0, 34]), si48k1ch);
+  const flacEntryHeader = new Uint8Array(28);
+  new DataView(flacEntryHeader.buffer).setUint16(16, 1, false); // channelcount = 1
+  const flacEntry = makeMp4Box("fLaC", concatBytes(flacEntryHeader, makeMp4Box("dfLa", dflaBody)));
+  const stsdBody = concatBytes(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), flacEntry);
+  const moov = makeMp4Box("moov", makeMp4Box("trak", makeMp4Box("mdia", concatBytes(
+    makeMp4Box("mdhd", mdhdBody),
+    makeMp4Box("minf", makeMp4Box("stbl", makeMp4Box("stsd", stsdBody))),
+  ))));
+  const mp4Bomb = concatBytes(ftyp, moov, makeMp4Box("mdat", bombFrame));
+  const mp4Est = estimateEncodedAudioSamples(mp4Bomb, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.equal(mp4Est.ok, false, `forged MP4-FLAC bomb must be rejected (got ${JSON.stringify(mp4Est)})`);
+  if (!mp4Est.ok) assert.match(mp4Est.reason, /exceeds? maximum audio sample budget/i);
+
+  // Valid small Ogg-FLAC & MP4-FLAC (48 kHz, 2ch, 4096-sample frame) must still estimate cleanly well below limit.
+  const goodFrame = makeFlacFrameHeader({ blockSize: 4096, srHz: 48_000, channels: 2 });
+  const oggGood = concatBytes(
+    makeOggPage(2, 0x02, 0n, oggFlacBos),
+    makeOggPage(2, 0x04, 4096n, goodFrame),
+  );
+  const oggGoodEst = estimateEncodedAudioSamples(oggGood, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.ok(
+    oggGoodEst.ok && oggGoodEst.samples > 0 && oggGoodEst.samples < 200_000,
+    `valid Ogg-FLAC should estimate normally (got ${JSON.stringify(oggGoodEst)})`,
+  );
+
+  const mp4Good = concatBytes(ftyp, moov, makeMp4Box("mdat", goodFrame));
+  const mp4GoodEst = estimateEncodedAudioSamples(mp4Good, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.ok(
+    mp4GoodEst.ok && mp4GoodEst.samples > 0 && mp4GoodEst.samples < 200_000,
+    `valid MP4-FLAC should estimate normally (got ${JSON.stringify(mp4GoodEst)})`,
+  );
+
+  // MP4-FLAC with forged bomb frames placed in a top-level `free` box (and no `mdat` at all) must still be rejected.
+  const mp4FreeBomb = concatBytes(ftyp, moov, makeMp4Box("free", bombFrame));
+  const mp4FreeEst = estimateEncodedAudioSamples(mp4FreeBomb, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.equal(mp4FreeEst.ok, false, `MP4-FLAC bomb hidden in free box must be rejected (got ${JSON.stringify(mp4FreeEst)})`);
+  if (!mp4FreeEst.ok) assert.match(mp4FreeEst.reason, /exceeds? maximum audio sample budget/i);
+
+  // Multi-FLAC-track MP4: shared container payload must be counted once (not once per track), while over-limit still fails.
+  const siSmall = makeFlacStreamInfo34(48_000, 2, 4_096);
+  const mdhdSmall = new Uint8Array(24);
+  new DataView(mdhdSmall.buffer).setUint32(12, 48_000, false);
+  new DataView(mdhdSmall.buffer).setUint32(16, 4_096, false);
+  const flacEntrySmall = makeMp4Box(
+    "fLaC",
+    concatBytes(flacEntryHeader, makeMp4Box("dfLa", concatBytes(new Uint8Array([0, 0, 0, 0, 0x80, 0, 0, 34]), siSmall))),
+  );
+  const stsdSmall = concatBytes(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), flacEntrySmall);
+  const makeSmallFlacTrak = () =>
+    makeMp4Box(
+      "trak",
+      makeMp4Box("mdia", concatBytes(makeMp4Box("mdhd", mdhdSmall), makeMp4Box("minf", makeMp4Box("stbl", makeMp4Box("stsd", stsdSmall))))),
+    );
+  const twoTrackMoov = makeMp4Box("moov", concatBytes(makeSmallFlacTrak(), makeSmallFlacTrak()));
+  const twoFrames = concatBytes(goodFrame, goodFrame); // 2 * 4096 * 2ch = 16,384 samples total
+  const twoTrackMp4 = concatBytes(ftyp, twoTrackMoov, makeMp4Box("mdat", twoFrames));
+  // Budget = 20,000: combined 16,384 fits once, whereas scanning per track would double-count 32,768 > 20,000!
+  const twoTrackOk = estimateEncodedAudioSamples(twoTrackMp4, 20_000, 48_000);
+  assert.ok(
+    twoTrackOk.ok && twoTrackOk.samples === 16_384,
+    `two-track MP4-FLAC fitting budget must not double-count shared payload (got ${JSON.stringify(twoTrackOk)})`,
+  );
+  const twoTrackOver = estimateEncodedAudioSamples(twoTrackMp4, 15_000, 48_000);
+  assert.equal(twoTrackOver.ok, false, `over-budget two-track MP4-FLAC must still be rejected (got ${JSON.stringify(twoTrackOver)})`);
+
+  // Ogg-FLAC tail boundary test: a frame wholly inside the prior page's last 16 bytes + a frame spanning the boundary
+  // must NOT double-count the tail frame near the sample budget.
+  // Each 3000 Hz / 8ch / 4096-sample frame resamples to ceil(4096 * 16) * 8 = 524,288 samples (above 2-packet 1ch floor 131,072).
+  const midFrame = makeFlacFrameHeader({ blockSize: 4096, srHz: 3000, channels: 8 });
+  // Page 1 has one complete `midFrame` (inside the last 16 bytes) + first 4 bytes of a second `midFrame`.
+  // Page 2 has the remaining bytes of the second `midFrame`. Total = exactly 2 * 524,288 = 1,048,576 (NOT 1,572,864!).
+  const oggBoundaryExact = concatBytes(
+    makeOggPage(3, 0x02, 0n, oggFlacBos),
+    makeOggPage(3, 0x00, 4_096n, concatBytes(midFrame, midFrame.subarray(0, 4))),
+    makeOggPage(3, 0x04, 8_192n, midFrame.subarray(4)),
+  );
+  const oggBoundaryOk = estimateEncodedAudioSamples(oggBoundaryExact, 1_200_000, 48_000);
+  assert.ok(
+    oggBoundaryOk.ok && oggBoundaryOk.samples === 1_048_576,
+    `Ogg-FLAC tail frame must not be double-counted across page boundary (got ${JSON.stringify(oggBoundaryOk)})`,
+  );
+  const oggBoundaryOver = estimateEncodedAudioSamples(oggBoundaryExact, 900_000, 48_000);
+  assert.equal(
+    oggBoundaryOver.ok,
+    false,
+    `Ogg-FLAC boundary-spanning frames exceeding budget must still be rejected (got ${JSON.stringify(oggBoundaryOver)})`,
+  );
+});
+
+test("estimateEncodedAudioSamples bounds stream-parsed MP4 audio (MP3/ESDS 0x69/0x6b, .mp3, ac-3, ec-3, bare mp4a) via stszBytes", () => {
+  const u32 = (n: number) => new Uint8Array([(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]);
+  const enc = (s: string) => new TextEncoder().encode(s);
+  const cat = (...parts: Uint8Array[]) => {
+    const out = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  };
+  const box = (type: string, body: Uint8Array) => cat(u32(8 + body.length), enc(type), body);
+  const makeStreamMp4 = (fourcc: string, stszSampleBytes: number, esdsOti?: number) => {
+    const entryHdr = new Uint8Array(28);
+    entryHdr[7] = 1;
+    entryHdr[17] = 2; // 2 channels
+    entryHdr[24] = 0x5d;
+    entryHdr[25] = 0xc0; // 24000 Hz
+    const esds =
+      esdsOti !== undefined
+        ? box("esds", new Uint8Array([0, 0, 0, 0, 0x03, 19, 0, 1, 0, 0x04, 13, esdsOti, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+        : new Uint8Array(0);
+    const stsd = box("stsd", cat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), box(fourcc, cat(entryHdr, esds))));
+    const stts = box("stts", cat(u32(0), u32(1), u32(1), u32(576)));
+    const stsz = box("stsz", cat(u32(0), u32(stszSampleBytes), u32(1)));
+    const mdhd = box("mdhd", cat(u32(0), u32(0), u32(0), u32(24000), u32(576), u32(0)));
+    const hdlr = box("hdlr", cat(u32(0), u32(0), enc("soun"), new Uint8Array(12)));
+    return cat(
+      box("ftyp", enc("isom\0\0\0\0isom")),
+      box("moov", box("trak", box("mdia", cat(mdhd, hdlr, box("minf", box("stbl", cat(stsd, stts, stsz))))))),
+    );
+  };
+
+  // Single oversized stsz sample (400 KB) carrying concatenated MPEG-2.5 frames must exceed the 32M sample budget.
+  for (const [label, mp4] of [
+    ["mp4a ESDS 0x6b", makeStreamMp4("mp4a", 400_000, 0x6b)],
+    ["mp4a ESDS 0x69", makeStreamMp4("mp4a", 400_000, 0x69)],
+    [".mp3 fourcc", makeStreamMp4(".mp3", 400_000)],
+    ["bare mp4a without esds", makeStreamMp4("mp4a", 400_000)],
+    ["ac-3 fourcc", makeStreamMp4("ac-3", 100_000)],
+    ["ec-3 fourcc", makeStreamMp4("ec-3", 100_000)],
+  ] as const) {
+    const res = estimateEncodedAudioSamples(mp4, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+    assert.equal(res.ok, false, `${label} oversized single stsz sample must be rejected (got ${JSON.stringify(res)})`);
+  }
+
+  // Repro size: 4,800-byte single stsz sample (200 x 24B MPEG-2.5 frames) must estimate >= 450,000 (not 27,648).
+  const smallMp3 = makeStreamMp4("mp4a", 4_800, 0x6b);
+  const smallEst = estimateEncodedAudioSamples(smallMp3, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.ok(smallEst.ok && smallEst.samples >= 450_000, `expected conservative byte-rate estimate >= 450k, got ${JSON.stringify(smallEst)}`);
+
+  // Real concatenated-frame MP3-in-MP4 bomb in mdat (1 stsz sample of 400 KB filled with 16,666 x 24B MPEG-2.5 24kHz frames).
+  const mpeg25Frame24 = new Uint8Array(24);
+  mpeg25Frame24[0] = 0xff;
+  mpeg25Frame24[1] = 0xe3; // MPEG-2.5 Layer III, no CRC
+  mpeg25Frame24[2] = 0x18; // bitrate index 1 (8 kbps), sampleRate index 2 (24 kHz? Wait: MPEG-2.5 idx 0=11025, 1=12000, 2=8000; use MPEG-2 24kHz = 0xf3, 0x14!)
+  mpeg25Frame24[1] = 0xf3; // MPEG-2 Layer III, no CRC
+  mpeg25Frame24[2] = 0x18; // bitrate idx 1 (8 kbps), sr idx 2 (16 kHz -> 36B); use sr idx 1 (24 kHz -> 24B = 0x14)
+  mpeg25Frame24[2] = 0x14; // 8 kbps, 24 kHz -> frameSize = floor(72*8000/24000) = 24 bytes, 576 samples
+  mpeg25Frame24[3] = 0x00; // stereo
+  const bombMdat = new Uint8Array(16_666 * 24);
+  for (let i = 0; i < 16_666; i++) bombMdat.set(mpeg25Frame24, i * 24);
+  const realMp3Bomb = cat(makeStreamMp4("mp4a", bombMdat.length, 0x6b), box("mdat", bombMdat));
+  assert.equal(
+    estimateEncodedAudioSamples(realMp3Bomb, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok,
+    false,
+    "single-stsz MP3-in-MP4 containing 16,666 concatenated 24B MPEG-2 frames in mdat must be rejected",
+  );
+
+  // Legitimate 1-minute 128 kbps stereo 48 kHz MP3-in-MP4 (2,500 x 384B frames in mdat = 5,760,000 samples) must PASS.
+  const mp3Frame384 = new Uint8Array(384);
+  mp3Frame384[0] = 0xff;
+  mp3Frame384[1] = 0xfb; // MPEG-1 Layer III, no CRC
+  mp3Frame384[2] = 0x94; // 128 kbps (idx 9), 48 kHz (idx 1) -> floor(144*128000/48000) = 384 bytes
+  mp3Frame384[3] = 0x00; // stereo
+  const mp3MinuteMdat = new Uint8Array(2500 * 384);
+  for (let i = 0; i < 2500; i++) mp3MinuteMdat.set(mp3Frame384, i * 384);
+  const makeRealisticStreamMp4 = (
+    fourcc: string,
+    srHz: number,
+    ch: number,
+    frameBytes: number,
+    frameCount: number,
+    spp: number,
+    mdatBody: Uint8Array,
+    esdsOti?: number,
+    extraTrailingBox?: { type: string; body: Uint8Array; pointStcoToExtra?: boolean },
+  ) => {
+    const entryHdr = new Uint8Array(28);
+    entryHdr[7] = 1;
+    entryHdr[17] = ch;
+    entryHdr[24] = (srHz >>> 8) & 0xff;
+    entryHdr[25] = srHz & 0xff;
+    const esds =
+      esdsOti !== undefined
+        ? box("esds", new Uint8Array([0, 0, 0, 0, 0x03, 19, 0, 1, 0, 0x04, 13, esdsOti, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+        : new Uint8Array(0);
+    const stsd = box("stsd", cat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), box(fourcc, cat(entryHdr, esds))));
+    const stts = box("stts", cat(u32(0), u32(1), u32(frameCount), u32(spp)));
+    const stsz = box("stsz", cat(u32(0), u32(frameBytes), u32(frameCount)));
+    const stsc = box("stsc", cat(u32(0), u32(1), u32(1), u32(frameCount), u32(1)));
+    const ftyp = box("ftyp", enc("isom\0\0\0\0isom"));
+    const buildMoov = (chunkOffset: number) => {
+      const stco = box("stco", cat(u32(0), u32(1), u32(chunkOffset)));
+      const mdhd = box("mdhd", cat(u32(0), u32(0), u32(0), u32(srHz), u32(frameCount * spp), u32(0)));
+      const hdlr = box("hdlr", cat(u32(0), u32(0), enc("soun"), new Uint8Array(12)));
+      return box("moov", box("trak", box("mdia", cat(mdhd, hdlr, box("minf", box("stbl", cat(stsd, stts, stsc, stsz, stco)))))));
+    };
+    const dummyMoov = buildMoov(0);
+    const mdatBox = box("mdat", mdatBody);
+    const mdatPayloadOffset = ftyp.length + dummyMoov.length + 8;
+    const extraPayloadOffset = ftyp.length + dummyMoov.length + mdatBox.length + 8;
+    const finalMoov = buildMoov(extraTrailingBox?.pointStcoToExtra ? extraPayloadOffset : mdatPayloadOffset);
+    return extraTrailingBox
+      ? cat(ftyp, finalMoov, mdatBox, box(extraTrailingBox.type, extraTrailingBox.body))
+      : cat(ftyp, finalMoov, mdatBox);
+  };
+  const validMp3Minute = makeRealisticStreamMp4("mp4a", 48000, 2, 384, 2500, 1152, mp3MinuteMdat, 0x6b);
+  const validMp3Est = estimateEncodedAudioSamples(validMp3Minute, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.ok(
+    validMp3Est.ok && validMp3Est.samples === 2500 * 1152 * 2,
+    `valid 1-minute 128 kbps stereo MP3-in-MP4 must pass with 5.76M samples, got ${JSON.stringify(validMp3Est)}`,
+  );
+
+  // Security regression: decoy valid 128 kbps frames in `mdat` while track `stco` points into a `free` box
+  // holding concatenated 24-byte MPEG-2 frames MUST NOT pass via `mdat` decoy frames (must reject!).
+  const freeBombMdat = new Uint8Array(2500 * 384); // same byte length as mp3MinuteMdat (960,000 bytes)
+  const framesIn960k = Math.floor(freeBombMdat.length / 24); // 40,000 x 24B frames -> > 92M samples
+  for (let i = 0; i < framesIn960k; i++) freeBombMdat.set(mpeg25Frame24, i * 24);
+  const decoyMdatFreeBomb = makeRealisticStreamMp4("mp4a", 48000, 2, 384, 2500, 1152, mp3MinuteMdat, 0x6b, {
+    type: "free",
+    body: freeBombMdat,
+    pointStcoToExtra: true,
+  });
+  assert.equal(
+    estimateEncodedAudioSamples(decoyMdatFreeBomb, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok,
+    false,
+    "decoy frames in mdat must not verify a track whose stco points into a free-box bomb",
+  );
+
+  // Security regression: valid frames in `mdat` outside a track's chunk offsets (track without stco/stsc)
+  // must NOT verify or lower that track's conservative estimate.
+  const noStcoWithDecoyMdat = cat(makeStreamMp4("mp4a", 400_000, 0x6b), box("mdat", mp3MinuteMdat));
+  assert.equal(
+    estimateEncodedAudioSamples(noStcoWithDecoyMdat, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok,
+    false,
+    "unrelated mdat frames must not satisfy track verification when chunk offsets are absent",
+  );
+
+  // Security regression: chunk aliasing (1000 stco entries all pointing to the same 960B chunk of 40 x 24B frames)
+  // must count every aliased chunk and reject.
+  const oneAliasChunk = new Uint8Array(40 * 24); // 960 bytes = 40 x 24B frames -> 92,160 samples per chunk
+  for (let i = 0; i < 40; i++) oneAliasChunk.set(mpeg25Frame24, i * 24);
+  const aliasEntryHdr = new Uint8Array(28);
+  aliasEntryHdr[7] = 1;
+  aliasEntryHdr[17] = 2;
+  aliasEntryHdr[24] = 0x5d;
+  aliasEntryHdr[25] = 0xc0;
+  const aliasEsds = box("esds", new Uint8Array([0, 0, 0, 0, 0x03, 19, 0, 1, 0, 0x04, 13, 0x6b, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+  const aliasStsd = box("stsd", cat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), box("mp4a", cat(aliasEntryHdr, aliasEsds))));
+  const aliasStts = box("stts", cat(u32(0), u32(1), u32(500), u32(576)));
+  const aliasStsz = box("stsz", cat(u32(0), u32(960), u32(500)));
+  const aliasStsc = box("stsc", cat(u32(0), u32(1), u32(1), u32(1), u32(1)));
+  const aliasFtyp = box("ftyp", enc("isom\0\0\0\0isom"));
+  const buildAliasMoov = (chunkOffset: number) => {
+    const offs: Uint8Array[] = [u32(0), u32(500)];
+    for (let i = 0; i < 500; i++) offs.push(u32(chunkOffset));
+    const aliasStco = box("stco", cat(...offs));
+    const mdhd = box("mdhd", cat(u32(0), u32(0), u32(0), u32(24000), u32(500 * 576), u32(0)));
+    const hdlr = box("hdlr", cat(u32(0), u32(0), enc("soun"), new Uint8Array(12)));
+    return box("moov", box("trak", box("mdia", cat(mdhd, hdlr, box("minf", box("stbl", cat(aliasStsd, aliasStts, aliasStsc, aliasStsz, aliasStco)))))));
+  };
+  const aliasDummyMoov = buildAliasMoov(0);
+  const aliasMp4 = cat(aliasFtyp, buildAliasMoov(aliasFtyp.length + aliasDummyMoov.length + 8), box("mdat", oneAliasChunk));
+  assert.equal(
+    estimateEncodedAudioSamples(aliasMp4, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok,
+    false,
+    "aliased stco chunks pointing to the same high-expansion frames must be counted per chunk and rejected",
+  );
+
+  // Security regression: 10,000 aliased stco chunks pointing to the same 16 KiB zero-filled mdat
+  // (160 MiB virtual stream bytes in a ~56 KiB MP4) must fail closed in O(1)/O(chunks) without
+  // scanning > file.length bytes (preventing synchronous CPU DoS).
+  const zeroChunk = new Uint8Array(16_384);
+  const zeroChunkCount = 10_000;
+  const zeroStts = box("stts", cat(u32(0), u32(1), u32(zeroChunkCount), u32(1152)));
+  const zeroStsz = box("stsz", cat(u32(0), u32(zeroChunk.length), u32(zeroChunkCount)));
+  const zeroStsc = box("stsc", cat(u32(0), u32(1), u32(1), u32(1), u32(1)));
+  const buildZeroAliasMoov = (chunkOffset: number) => {
+    const offs = new Uint8Array(8 + zeroChunkCount * 4);
+    const dv = new DataView(offs.buffer);
+    dv.setUint32(4, zeroChunkCount, false);
+    for (let i = 0; i < zeroChunkCount; i++) dv.setUint32(8 + i * 4, chunkOffset, false);
+    const stco = box("stco", offs);
+    const mdhd = box("mdhd", cat(u32(0), u32(0), u32(0), u32(48000), u32(zeroChunkCount * 1152), u32(0)));
+    const hdlr = box("hdlr", cat(u32(0), u32(0), enc("soun"), new Uint8Array(12)));
+    return box("moov", box("trak", box("mdia", cat(mdhd, hdlr, box("minf", box("stbl", cat(aliasStsd, zeroStts, zeroStsc, zeroStsz, stco)))))));
+  };
+  const zeroDummyMoov = buildZeroAliasMoov(0);
+  const zeroAliasMp4 = cat(aliasFtyp, buildZeroAliasMoov(aliasFtyp.length + zeroDummyMoov.length + 8), box("mdat", zeroChunk));
+  const t0Alias = performance.now();
+  const zeroAliasEst = estimateEncodedAudioSamples(zeroAliasMp4, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  const aliasElapsedMs = performance.now() - t0Alias;
+  assert.equal(zeroAliasEst.ok, false, "aliased zero-filled stco chunks exceeding file size must be rejected");
+  assert.ok(aliasElapsedMs < 500, `aliased zero-filled MP4 scan must stay fast (< 500ms), took ${aliasElapsedMs.toFixed(1)}ms`);
+
+  // Legitimate 1-minute 384 kbps 5.1 48 kHz AC-3-in-MP4 (1,875 x 1,536B frames = 17,280,000 samples) must PASS.
+  const ac3Frame1536 = new Uint8Array(1536);
+  ac3Frame1536[0] = 0x0b;
+  ac3Frame1536[1] = 0x77;
+  ac3Frame1536[4] = 28; // fscod=0 (48 kHz), frmsizecod=28 (384 kbps -> 768 words = 1536 bytes)
+  ac3Frame1536[5] = 8 << 3; // bsid=8 (standard AC-3)
+  ac3Frame1536[6] = 7 << 5; // acmod=7 (5 channels + LFE <= 6)
+  const ac3MinuteMdat = new Uint8Array(1875 * 1536);
+  for (let i = 0; i < 1875; i++) ac3MinuteMdat.set(ac3Frame1536, i * 1536);
+  const validAc3Minute = makeRealisticStreamMp4("ac-3", 48000, 6, 1536, 1875, 1536, ac3MinuteMdat);
+  const validAc3Est = estimateEncodedAudioSamples(validAc3Minute, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.ok(
+    validAc3Est.ok && validAc3Est.samples === 1875 * 1536 * 6,
+    `valid 1-minute 384 kbps 5.1 AC-3-in-MP4 must pass with 17.28M samples, got ${JSON.stringify(validAc3Est)}`,
+  );
+
+  // Legitimate 1-minute 256 kbps 5.1 48 kHz E-AC-3-in-MP4 (1,875 x 1,024B frames = 17,280,000 samples) must PASS.
+  const eac3Frame1024 = new Uint8Array(1024);
+  eac3Frame1024[0] = 0x0b;
+  eac3Frame1024[1] = 0x77;
+  // frmsiz = 511 -> (511 + 1) * 2 = 1024 bytes -> 0x01, 0xff
+  eac3Frame1024[2] = 0x01;
+  eac3Frame1024[3] = 0xff;
+  // fscod=0 (48 kHz), numblkscod=3 (6 blocks = 1536 samples), acmod=7 (5 ch), lfeon=1 -> 6 ch
+  eac3Frame1024[4] = (0 << 6) | (3 << 4) | (7 << 1) | 1;
+  eac3Frame1024[5] = 16 << 3; // bsid=16 (E-AC-3)
+  const eac3MinuteMdat = new Uint8Array(1875 * 1024);
+  for (let i = 0; i < 1875; i++) eac3MinuteMdat.set(eac3Frame1024, i * 1024);
+  const validEac3Minute = makeRealisticStreamMp4("ec-3", 48000, 6, 1024, 1875, 1536, eac3MinuteMdat);
+  const validEac3Est = estimateEncodedAudioSamples(validEac3Minute, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.ok(
+    validEac3Est.ok && validEac3Est.samples === 1875 * 1536 * 6,
+    `valid 1-minute 256 kbps 5.1 E-AC-3-in-MP4 must pass with 17.28M samples, got ${JSON.stringify(validEac3Est)}`,
+  );
+
+  // Legitimate single-frame AAC-in-MP4 (ESDS 0x40 with ASC) with a normal packet size still succeeds.
+  const aacEsds = box(
+    "esds",
+    new Uint8Array([0, 0, 0, 0, 0x03, 23, 0, 1, 0, 0x04, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 2, 0x11, 0x90]),
+  );
+  const aacHdr = new Uint8Array(28);
+  aacHdr[7] = 1;
+  aacHdr[17] = 2;
+  aacHdr[24] = 0xbb;
+  aacHdr[25] = 0x80; // 48000 Hz
+  const aacMp4 = cat(
+    box("ftyp", enc("isom\0\0\0\0isom")),
+    box(
+      "moov",
+      box(
+        "trak",
+        box(
+          "mdia",
+          cat(
+            box("mdhd", cat(u32(0), u32(0), u32(0), u32(48000), u32(10240), u32(0))),
+            box("hdlr", cat(u32(0), u32(0), enc("soun"), new Uint8Array(12))),
+            box(
+              "minf",
+              box(
+                "stbl",
+                cat(
+                  box("stsd", cat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), box("mp4a", cat(aacHdr, aacEsds)))),
+                  box("stts", cat(u32(0), u32(1), u32(10), u32(1024))),
+                  box("stsz", cat(u32(0), u32(400), u32(10))),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  const aacEst = estimateEncodedAudioSamples(aacMp4, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.ok(aacEst.ok && aacEst.samples === 20_480, `valid AAC MP4 should estimate 20480 samples, got ${JSON.stringify(aacEst)}`);
+});
+
+test("createLiveCycleOnsetTracker rejects out-of-window whole.begin cycle spraying and bounds tracked cycles", () => {
+  const tracker = createLiveCycleOnsetTracker(4096);
+  // Legitimate onsets within [start, end) are accepted and deduplicated across overlapping ticks.
+  const validHaps = [
+    { whole: { begin: 0.25 }, hasOnset: () => true },
+    { whole: { begin: 0.5 }, hasOnset: () => true },
+  ];
+  assert.equal(tracker.recordTick(0.1, validHaps, 256, 0.6), true);
+  assert.equal(tracker.recordTick(0.2, validHaps, 256, 0.7), true);
+  assert.equal(tracker.cycleTotal(0), 2);
+
+  // Far-future onset bucket spray must fail closed instead of growing cycles unboundedly or evading the 4096 cap.
+  const sprayHaps = Array.from({ length: 10 }, (_, i) => ({
+    whole: { begin: 1000 + i },
+    hasOnset: () => true,
+  }));
+  assert.equal(tracker.recordTick(0.2, sprayHaps, 256, 0.7), false, "far-future whole.begin must be rejected");
+  assert.ok(tracker.trackedCycles() <= 4, `trackedCycles must stay bounded, got ${tracker.trackedCycles()}`);
+
+  // Far-past onset bucket with hasOnset() === true must also fail closed.
+  const pastSpray = [{ whole: { begin: -50 }, hasOnset: () => true }];
+  assert.equal(tracker.recordTick(10.0, pastSpray, 256, 10.5), false, "far-past onset whole.begin must be rejected");
+
+  // Multi-cycle queryArc(0, 16) must accept valid onsets throughout the full requested window (e.g. cycle 6)
+  // while still rejecting onsets outside [start - 1, end + 1].
+  const multiTracker = createLiveCycleOnsetTracker(4096);
+  const multiCycleHaps = [
+    { whole: { begin: 0.5 }, hasOnset: () => true },
+    { whole: { begin: 6.25 }, hasOnset: () => true },
+    { whole: { begin: 15.75 }, hasOnset: () => true },
+  ];
+  assert.equal(multiTracker.recordTick(0, multiCycleHaps, 256, 16), true, "valid multi-cycle onsets inside [0, 16) must be accepted");
+  assert.equal(multiTracker.cycleTotal(6), 1);
+  assert.equal(
+    multiTracker.recordTick(0, [{ whole: { begin: 50 }, hasOnset: () => true }], 256, 16),
+    false,
+    "onset outside [0, 16) window must still be rejected",
+  );
+});
+
+test("graphics sandbox blocks MessageChannel and prevents graphics-surface cloning/transfer via structuredClone and postMessage", async () => {
+  assert.ok(DEFAULT_BLOCKED_GLOBALS.includes("MessageChannel"), "DEFAULT_BLOCKED_GLOBALS must block MessageChannel");
+
+  // Run installGraphicsAllocationGuards in a clean Node child with fake ImageBitmap, OffscreenCanvas,
+  // ImageData, MessagePort, structuredClone, and postMessage to verify clone/transfer blocking & TOCTOU immunity.
+  const probeOut = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--experimental-strip-types",
+      "-e",
+      `
+      let closedCount = 0;
+      const bmBrand = new WeakSet();
+      const ocBrand = new WeakSet();
+      const idBrand = new WeakSet();
+      class FakeImageBitmap {
+        constructor(w, h) { this._w = w; this._h = h; bmBrand.add(this); }
+        get width() { if (!bmBrand.has(this)) throw new TypeError("bad"); return this._w; }
+        get height() { if (!bmBrand.has(this)) throw new TypeError("bad"); return this._h; }
+        close() { if (!bmBrand.has(this)) throw new TypeError("bad"); closedCount++; this._w = 0; this._h = 0; }
+      }
+      class FakeOffscreenCanvas {
+        constructor(w, h) { this._w = w; this._h = h; ocBrand.add(this); }
+        get width() { if (!ocBrand.has(this)) throw new TypeError("bad"); return this._w; }
+        set width(v) { if (!ocBrand.has(this)) throw new TypeError("bad"); this._w = v; }
+        get height() { if (!ocBrand.has(this)) throw new TypeError("bad"); return this._h; }
+        set height(v) { if (!ocBrand.has(this)) throw new TypeError("bad"); this._h = v; }
+        transferToImageBitmap() { return new FakeImageBitmap(this._w, this._h); }
+      }
+      class FakeImageData {
+        constructor(w, h) { this._w = w; this._h = h; idBrand.add(this); }
+        get width() { if (!idBrand.has(this)) throw new TypeError("bad"); return this._w; }
+        get height() { if (!idBrand.has(this)) throw new TypeError("bad"); return this._h; }
+      }
+      const portCalls = [];
+      class FakeMessagePort {
+        constructor(label = "p") { this.label = label; this.transferred = false; }
+        postMessage(msg, transfer) { portCalls.push({ msg, transfer }); }
+      }
+      const winCalls = [];
+      globalThis.postMessage = function(msg, targetOrigin, transfer) { winCalls.push({ msg, targetOrigin, transfer }); };
+      globalThis.ImageBitmap = FakeImageBitmap;
+      globalThis.OffscreenCanvas = FakeOffscreenCanvas;
+      globalThis.ImageData = FakeImageData;
+      globalThis.MessagePort = FakeMessagePort;
+      const { types: utilTypes } = await import("node:util");
+      const realStructuredClone = globalThis.structuredClone;
+      globalThis.structuredClone = function nativeClone(val, opts) {
+        const transferSet = new Set(opts && opts.transfer ? opts.transfer : []);
+        const transferredMap = new Map();
+        if (opts && opts.transfer && opts.transfer.length > 0) {
+          realStructuredClone(null, { transfer: opts.transfer.filter((x) => x instanceof ArrayBuffer) });
+          for (const t of opts.transfer) {
+            if (t instanceof FakeMessagePort) {
+              if (t.transferred) throw new DOMException("Port already transferred", "DataCloneError");
+              t.transferred = true;
+              transferredMap.set(t, new FakeMessagePort(t.label + ":transferred"));
+            }
+          }
+        }
+        const seen = new WeakMap();
+        const work = [];
+        const cloneNode = (v) => {
+          if (typeof v === "function" || typeof v === "symbol") {
+            throw new DOMException("Function/Symbol could not be cloned", "DataCloneError");
+          }
+          if (!v || typeof v !== "object") return v;
+          if (utilTypes.isProxy(v)) {
+            throw new DOMException("Proxy could not be cloned", "DataCloneError");
+          }
+          if (seen.has(v)) return seen.get(v);
+          if (v instanceof FakeMessagePort) {
+            if (!transferSet.has(v)) throw new DOMException("MessagePort must be in transfer list", "DataCloneError");
+            return transferredMap.get(v);
+          }
+          if (v instanceof FakeImageBitmap) return new FakeImageBitmap(v.width, v.height);
+          if (v instanceof FakeOffscreenCanvas) return new FakeOffscreenCanvas(v.width, v.height);
+          if (v instanceof FakeImageData) return new FakeImageData(v.width, v.height);
+          if (v instanceof ArrayBuffer) return v.slice(0);
+          if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
+          if (v instanceof Error) {
+            const e = new Error(v.message);
+            seen.set(v, e);
+            if ("cause" in v) work.push({ kind: "cause", src: v, dst: e });
+            return e;
+          }
+          if (Array.isArray(v)) {
+            const arr = [];
+            seen.set(v, arr);
+            for (let i = v.length - 1; i >= 0; i--) work.push({ kind: "arr", src: v, dst: arr, idx: i });
+            return arr;
+          }
+          const out = {};
+          seen.set(v, out);
+          const keys = Object.keys(v);
+          for (let i = keys.length - 1; i >= 0; i--) work.push({ kind: "obj", src: v, dst: out, key: keys[i] });
+          return out;
+        };
+        const rootOut = cloneNode(val);
+        while (work.length > 0) {
+          const item = work.pop();
+          if (item.kind === "cause") {
+            Object.defineProperty(item.dst, "cause", { value: cloneNode(item.src.cause), writable: true, configurable: true, enumerable: false });
+          } else if (item.kind === "arr") {
+            item.dst[item.idx] = cloneNode(item.src[item.idx]);
+          } else {
+            item.dst[item.key] = cloneNode(item.src[item.key]);
+          }
+        }
+        return rootOut;
+      };
+      const { installGraphicsAllocationGuards } = await import("./shared/graphics-budget.ts");
+      installGraphicsAllocationGuards();
+      const oc = new OffscreenCanvas(100, 100);
+      const bm = oc.transferToImageBitmap();
+      const id = new ImageData(10, 10);
+      const mustThrow = (fn, name) => {
+        try { fn(); throw new Error(name + " did not throw"); }
+        catch (e) { if (!(e instanceof RangeError)) throw new Error(name + " threw wrong error: " + e); }
+      };
+      mustThrow(() => structuredClone(bm), "structuredClone(bm)");
+      mustThrow(() => structuredClone({ nested: [bm] }), "structuredClone(nested bm)");
+      mustThrow(() => structuredClone({ a: 1 }, { transfer: [bm] }), "structuredClone(transfer bm)");
+      mustThrow(() => structuredClone(oc), "structuredClone(oc)");
+      mustThrow(() => structuredClone(id), "structuredClone(id)");
+      // Getter TOCTOU: returns ImageBitmap inside structuredClone; cloned bitmap must be closed & rejected.
+      let calls = 0;
+      const toctou = { get x() { calls++; return bm; } };
+      mustThrow(() => structuredClone(toctou), "structuredClone(toctou)");
+      const port = new MessagePort("host");
+      mustThrow(() => port.postMessage({ bm }), "MessagePort.postMessage(bm)");
+      mustThrow(() => port.postMessage({ ok: 1 }, [bm]), "MessagePort.postMessage(transfer bm)");
+      // Rejected MessagePort / window.postMessage / structuredClone must NOT detach caller transferables.
+      const keepPortBuf = new ArrayBuffer(16);
+      mustThrow(() => port.postMessage({ bm, buf: keepPortBuf }, [keepPortBuf]), "MessagePort.postMessage(bm + transfer buf)");
+      if (keepPortBuf.byteLength !== 16) throw new Error("rejected MessagePort.postMessage detached caller buffer");
+      if (portCalls.length !== 0) throw new Error("rejected MessagePort.postMessage delivered message");
+      const keepWinBuf = new ArrayBuffer(16);
+      mustThrow(() => globalThis.postMessage({ bm, buf: keepWinBuf }, "*", [keepWinBuf]), "window.postMessage(bm + transfer buf)");
+      if (keepWinBuf.byteLength !== 16) throw new Error("rejected window.postMessage detached caller buffer");
+      const keepScBuf = new ArrayBuffer(16);
+      mustThrow(() => structuredClone({ bm, buf: keepScBuf }, { transfer: [keepScBuf] }), "structuredClone(bm + transfer buf)");
+      if (keepScBuf.byteLength !== 16) throw new Error("rejected structuredClone detached caller buffer");
+      // Rejected MessagePort transfer with graphics surface must leave the MessagePort un-transferred.
+      const keepPort = new MessagePort("keep");
+      mustThrow(() => port.postMessage({ bm, p: keepPort }, [keepPort]), "MessagePort.postMessage(bm + transfer port)");
+      if (keepPort.transferred) throw new Error("rejected MessagePort.postMessage detached caller MessagePort");
+      // Getter returning blocked graphics surface with [port, buf] transfer must reject BEFORE detaching either.
+      const keepGetterPort = new MessagePort("keepGetter");
+      const keepGetterBuf = new ArrayBuffer(16);
+      mustThrow(
+        () => port.postMessage({ p: keepGetterPort, buf: keepGetterBuf, get x() { return id; } }, [keepGetterPort, keepGetterBuf]),
+        "MessagePort.postMessage(getter id + transfer port/buf)",
+      );
+      if (keepGetterPort.transferred || keepGetterBuf.byteLength !== 16) {
+        throw new Error("rejected getter payload detached caller MessagePort or ArrayBuffer");
+      }
+      // Getter TOCTOU with non-ArrayBuffer transfer: getter switching from benign (1) on call 1 to ImageData on call 2
+      // must be evaluated ONLY ONCE during snapshot materialization so ImageData can never sneak into the clone.
+      let toctouTransferCalls = 0;
+      const toctouPort = new MessagePort("toctou");
+      const toctouRes = structuredClone(
+        { p: toctouPort, get x() { return ++toctouTransferCalls > 1 ? id : 1; } },
+        { transfer: [toctouPort] },
+      );
+      if (toctouTransferCalls !== 1 || toctouRes.x !== 1 || !toctouPort.transferred) {
+        throw new Error("getter TOCTOU with non-ArrayBuffer transfer evaluated getter more than once: calls=" + toctouTransferCalls);
+      }
+      // Error.cause (non-enumerable) carrying a graphics surface must be caught and closed.
+      mustThrow(() => structuredClone(new Error("boom", { cause: bm })), "structuredClone(Error.cause bm)");
+      mustThrow(() => structuredClone(new Error("boom", { cause: id })), "structuredClone(Error.cause id)");
+      const keepErrPort = new MessagePort("keepErr");
+      mustThrow(
+        () => structuredClone({ p: keepErrPort, err: new Error("boom", { cause: bm }) }, { transfer: [keepErrPort] }),
+        "structuredClone(Error.cause bm + transfer port)",
+      );
+      if (keepErrPort.transferred) throw new Error("rejected Error.cause payload detached caller MessagePort");
+      // Un-transferred MessagePort alongside a transferred MessagePort must still fail with DataCloneError without detaching.
+      const keepGoodPort = new MessagePort("good");
+      const untransferredPort = new MessagePort("missing");
+      let sawDataClone = false;
+      try {
+        structuredClone({ a: keepGoodPort, b: untransferredPort }, { transfer: [keepGoodPort] });
+      } catch (e) {
+        sawDataClone = Boolean(e && e.name === "DataCloneError");
+      }
+      if (!sawDataClone || keepGoodPort.transferred) {
+        throw new Error("un-transferred MessagePort did not fail cleanly before detaching keepGoodPort");
+      }
+      // Proxy around a custom-class instance referencing an already-staged DAG object must NOT be rescued.
+      class CustomBox {
+        constructor(val) { this.val = val; }
+      }
+      const dagShared = { ok: 1 };
+      const proxyOverCustom = new Proxy(new CustomBox(dagShared), {});
+      const keepDagPort = new MessagePort("dagPort");
+      let sawProxyDataClone = false;
+      try {
+        structuredClone({ first: dagShared, second: proxyOverCustom, p: keepDagPort }, { transfer: [keepDagPort] });
+      } catch (e) {
+        sawProxyDataClone = Boolean(e && e.name === "DataCloneError");
+      }
+      if (!sawProxyDataClone || keepDagPort.transferred) {
+        throw new Error("Proxy over custom class referencing DAG object must propagate DataCloneError without detaching");
+      }
+      // Custom-class instance with a true cycle back to an ancestor holding a transferred MessagePort must succeed,
+      // including through intervening plain containers and when another custom instance memo-hits the first.
+      const cyclicPort = new MessagePort("cyclicPort");
+      const cyclicRoot = {};
+      const firstBox = new CustomBox(cyclicRoot);
+      const wrapPlain = { inner: firstBox };
+      const secondBox = new CustomBox(wrapPlain);
+      cyclicRoot.wrap = wrapPlain;
+      cyclicRoot.second = secondBox;
+      cyclicRoot.p = cyclicPort;
+      const cyclicCloned = structuredClone(cyclicRoot, { transfer: [cyclicPort] });
+      if (
+        !cyclicPort.transferred ||
+        cyclicCloned.wrap.inner.val !== cyclicCloned ||
+        cyclicCloned.second.val !== cyclicCloned.wrap ||
+        !(cyclicCloned.p instanceof FakeMessagePort)
+      ) {
+        throw new Error("custom class with cyclic/shared path to transfer-bearing ancestor broke");
+      }
+      // Deep chain of custom-class instances containing a transferred MessagePort and an uncloneable descendant
+      // must traverse iteratively and throw controlled DataCloneError (never JS stack overflow RangeError).
+      const deepPort = new MessagePort("deepPort");
+      let deepChain = { p: deepPort, bad: () => {} };
+      for (let i = 0; i < 3000; i++) deepChain = new CustomBox(deepChain);
+      let deepErr = null;
+      try {
+        structuredClone(deepChain, { transfer: [deepPort] });
+      } catch (e) {
+        deepErr = e;
+      }
+      if (!deepErr || deepErr.name !== "DataCloneError" || deepPort.transferred) {
+        throw new Error("deep custom-class chain did not terminate with controlled DataCloneError: " + deepErr);
+      }
+      mustThrow(() => globalThis.postMessage({ bm }, "*"), "window.postMessage(bm)");
+      mustThrow(() => globalThis.postMessage({ ok: 1 }, { targetOrigin: "*", transfer: [oc] }), "window.postMessage(opts transfer oc)");
+      // Valid MessagePort transfers must succeed across structuredClone, MessagePort.postMessage, and window.postMessage.
+      const scPort = new MessagePort("sc");
+      const scCloned = structuredClone({ p: scPort }, { transfer: [scPort] });
+      if (!scPort.transferred || !(scCloned.p instanceof FakeMessagePort) || scCloned.p.label !== "sc:transferred") {
+        throw new Error("structuredClone MessagePort transfer broke");
+      }
+      const mpPort = new MessagePort("mp");
+      port.postMessage({ p: mpPort }, [mpPort]);
+      if (!mpPort.transferred || portCalls.length !== 1 || !portCalls[0].transfer || portCalls[0].transfer[0] !== portCalls[0].msg.p) {
+        throw new Error("MessagePort.postMessage MessagePort transfer lost port");
+      }
+      const winPort = new MessagePort("win");
+      globalThis.postMessage({ p: winPort }, "*", [winPort]);
+      if (!winPort.transferred || winCalls.length !== 1 || !winCalls[0].transfer || winCalls[0].transfer[0] !== winCalls[0].msg.p) {
+        throw new Error("window.postMessage MessagePort transfer lost port");
+      }
+      // Valid ArrayBuffer transfer detaches caller buffer and delivers the message.
+      const sendBuf = new ArrayBuffer(8);
+      new Uint8Array(sendBuf).set([1, 2, 3, 4, 5, 6, 7, 8]);
+      port.postMessage({ cmd: "tick", buf: sendBuf }, [sendBuf]);
+      if (sendBuf.byteLength !== 0) throw new Error("valid MessagePort.postMessage did not detach transferred buffer");
+      // Plain data and TypedArrays must still work cleanly across structuredClone, MessagePort, and window.postMessage.
+      const plain = structuredClone({ a: 42, buf: new Uint8Array([1, 2, 3]) });
+      if (plain.a !== 42 || plain.buf[2] !== 3) throw new Error("plain structuredClone broke");
+      globalThis.postMessage({ hello: "world" }, "*");
+      if (portCalls.length !== 2 || winCalls.length !== 2) throw new Error("valid postMessage broke");
+      if (closedCount < 6) throw new Error("expected cloned ImageBitmaps to be closed before throwing, got " + closedCount);
+      console.log("OK:" + closedCount);
+      `,
+    ],
+    { encoding: "utf8", cwd: process.cwd() },
+  );
+  assert.match(probeOut.trim(), /^OK:\d+$/);
+});
+
+test("claimDroppedGrants prevents duplicate-path replay and bridge denylist blocks DITTO_CONFIG_DIR and IDE/config dot-dirs", () => {
+  const now = 100_000;
+  const dropped = new Map<string, number>([
+    ["/tmp/a.wav", now + 60_000],
+    ["/tmp/b.wav", now + 60_000],
+    ["/tmp/expired.wav", now - 1],
+  ]);
+  // Replaying /tmp/a.wav in the same IPC batch must only succeed once.
+  const claimed = claimDroppedGrants(dropped, ["/tmp/a.wav", "/tmp/a.wav", "/tmp/expired.wav", "/tmp/b.wav", "/tmp/b.wav"], now);
+  assert.deepEqual(claimed, ["/tmp/a.wav", null, null, "/tmp/b.wav", null]);
+  assert.equal(dropped.has("/tmp/a.wav"), false);
+  assert.equal(dropped.has("/tmp/b.wav"), false);
+
+  // Bridge attachment path policy blocks custom DITTO_CONFIG_DIR and sensitive dot-dirs (~/.cursor, ~/.gemini, ~/.config/*).
+  const root = mkdtempSync(join(tmpdir(), "omnisynth-ditto-cfg-"));
+  try {
+    const home = join(root, "home");
+    const customDitto = join(root, "custom-ditto");
+    mkdirSync(customDitto, { recursive: true });
+    mkdirSync(join(home, ".cursor"), { recursive: true });
+    mkdirSync(join(home, ".gemini"), { recursive: true });
+    mkdirSync(join(home, ".config", "other-tool"), { recursive: true });
+    mkdirSync(join(home, "Music"), { recursive: true });
+
+    const dittoCfg = join(customDitto, "config.json");
+    const cursorMcp = join(home, ".cursor", "mcp.json");
+    const geminiOauth = join(home, ".gemini", "oauth_creds.json");
+    const otherCfg = join(home, ".config", "other-tool", "token.json");
+    const okSong = join(home, "Music", "chord.txt");
+    for (const f of [dittoCfg, cursorMcp, geminiOauth, otherCfg, okSong]) writeFileSync(f, "{}");
+
+    const opts = { home, dittoConfigDir: customDitto };
+    assert.equal(resolveAllowedBridgeAttachmentPath(dittoCfg, opts).ok, false, "DITTO_CONFIG_DIR must be blocked");
+    assert.equal(resolveAllowedBridgeAttachmentPath(cursorMcp, opts).ok, false, "~/.cursor must be blocked");
+    assert.equal(resolveAllowedBridgeAttachmentPath(geminiOauth, opts).ok, false, "~/.gemini must be blocked");
+    assert.equal(resolveAllowedBridgeAttachmentPath(otherCfg, opts).ok, false, "~/.config/* must be blocked");
+    assert.equal(resolveAllowedBridgeAttachmentPath(okSong, opts).ok, true, "~/Music/chord.txt must remain allowed");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("parseCodexConfig parses quoted TOML keys (\"env_key\") and fails closed on invalid or escaped quoted keys", () => {
+  const quoted = `
+model_provider = "custom"
+[model_providers.custom]
+base_url = "https://gateway.example/v1"
+"env_key" = "CUSTOM_API_KEY"
+`;
+  assert.deepEqual(parseCodexConfig(quoted), {
+    baseUrl: "https://gateway.example/v1",
+    envKey: "CUSTOM_API_KEY",
+    model: undefined,
+  });
+
+  const singleQuoted = `
+model_provider = "custom"
+[model_providers.custom]
+'base_url' = 'https://gateway.example/v1'
+'env_key' = 'SINGLE_QUOTED_KEY'
+`;
+  assert.deepEqual(parseCodexConfig(singleQuoted), {
+    baseUrl: "https://gateway.example/v1",
+    envKey: "SINGLE_QUOTED_KEY",
+    model: undefined,
+  });
+
+  // Invalid quoted env_key must fail closed (never falling back to OPENAI_API_KEY).
+  const badQuoted = `
+model_provider = "custom"
+[model_providers.custom]
+base_url = "https://gateway.example/v1"
+"env_key" = 123
+`;
+  assert.deepEqual(parseCodexConfig(badQuoted), { model: undefined });
+
+  // Backslash-escaped quoted key decoding to env_key must fail closed so it cannot hide env_key.
+  const escapedKey = `
+model_provider = "custom"
+[model_providers.custom]
+base_url = "https://gateway.example/v1"
+"env\\u005fkey" = "HIDDEN_KEY"
+`;
+  assert.deepEqual(parseCodexConfig(escapedKey), { model: undefined });
+
+  // Unrelated escaped quoted key after a valid env_key must NOT invalidate the provider configuration.
+  const unrelatedEscaped = `
+model_provider = "custom"
+[model_providers.custom]
+base_url = "https://gateway.example/v1"
+env_key = "VALID_KEY"
+"my\\u0020note" = "hello"
+`;
+  assert.deepEqual(parseCodexConfig(unrelatedEscaped), {
+    baseUrl: "https://gateway.example/v1",
+    envKey: "VALID_KEY",
+    model: undefined,
+  });
+});
+
+test("createBridgeBodyBudget distinguishes route 413 oversize from aggregate 429 capacity and caps total attachments at 50 MiB", async () => {
+  assert.equal(MAX_TOTAL_ATTACHMENT_BYTES, 50 * 1024 * 1024);
+
+  const budget = createBridgeBodyBudget(4, 100);
+  const makeReq = (headers: Record<string, string> = {}) => {
+    const emitter = new EventEmitter() as unknown as IncomingMessage;
+    (emitter as { headers: Record<string, string> }).headers = headers;
+    return emitter;
+  };
+
+  // 1. Individually oversized request -> BridgeBodyTooLargeError (mapped to 413).
+  const bigReq = makeReq();
+  const bigPromise = budget.readJson(bigReq, 50);
+  bigReq.emit("data", Buffer.alloc(60, 0x61));
+  await assert.rejects(() => bigPromise, BridgeBodyTooLargeError);
+
+  // 2. Two individually valid requests whose combined in-flight bytes exceed the shared 100-byte budget
+  // -> second request receives retryable BridgeBodyBudgetError (mapped to 429), not BridgeBodyTooLargeError.
+  const req1 = makeReq();
+  const req2 = makeReq();
+  const p1 = budget.readJson(req1, 80);
+  req1.emit("data", Buffer.from('{"a":"' + "x".repeat(60)));
+  const p2 = budget.readJson(req2, 80);
+  req2.emit("data", Buffer.from('{"b":"' + "y".repeat(40)));
+  await assert.rejects(() => p2, BridgeBodyBudgetError);
+  req1.emit("data", Buffer.from('"}'));
+  req1.emit("end");
+  const parsed1 = (await p1) as { a: string };
+  assert.equal(parsed1.a.length, 60);
+  assert.equal(budget.activeReads(), 0);
+  assert.equal(budget.inflightBytes(), 0);
 });

@@ -1,0 +1,80 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { availableVersion, nextVersion, feed } from "./semantic-release.mjs";
+import { createUpdates } from "../electron/updates.ts";
+
+test("highest change since last release wins, including unclassified patches", () => {
+  const next = (...messages) => nextVersion("0.2.9", "0.2.3", messages);
+  for (const change of ["fix(security): bounds", "security: patch", "update dependencies"]) {
+    assert.equal(next(change), "0.2.10");
+  }
+  assert.equal(next("feat(app): updates", "fix: crash"), "0.3.0");
+  assert.equal(next("feat: new", "fix!: remove"), "1.0.0");
+  assert.equal(next("refactor: api\n\nBREAKING CHANGE: remove"), "1.0.0");
+  assert.equal(nextVersion("0.2.2", "0.5.0", ["fix: patch"]), "0.5.0");
+  assert.throws(() => nextVersion("0.2.2-beta", "0.2.3", []));
+});
+
+test("static Mac feed pins the signed ZIP to the published tag", () => {
+  const data = feed("0.3.0", "digest", 42, "date");
+  const entry = data.releases.find(r => r.version === data.currentRelease);
+  assert.equal(entry.updateTo.url, "https://github.com/omniaura/omnisynth/releases/download/v0.3.0/OmniSynth-0.3.0-mac-arm64.zip");
+  assert.equal(entry.updateTo.sha256, "digest");
+});
+
+test("checks serialize, recover, and restart only on explicit choice", async () => {
+  const updater = new EventEmitter();
+  let checks = 0, installs = 0, choice = 1;
+  updater.setFeedURL = config => assert.equal(config.serverType, "json");
+  updater.checkForUpdates = () => checks++;
+  updater.quitAndInstall = () => installs++;
+  const labels = [], dialogs = [];
+  const check = createUpdates(updater, "0.3.0", label => labels.push(label), async options => {
+    dialogs.push(options);
+    return choice;
+  });
+  check();
+  updater.emit("error", Error("offline"));
+  assert.equal(dialogs.length, 0);
+  check();
+  check(true);
+  updater.emit("update-not-available");
+  assert.equal(dialogs.length, 1);
+  check();
+  updater.emit("update-available");
+  check();
+  updater.emit("update-downloaded", {}, "", "0.3.1");
+  await new Promise(setImmediate);
+  assert.match(labels.at(-1), /0\.3\.1/);
+  check();
+  assert.equal(installs, 0);
+  choice = 0;
+  check(true);
+  await new Promise(setImmediate);
+  assert.equal(installs, 1);
+  assert.equal(checks, 3);
+});
+
+test("a rejected dialog never restarts and the menu can retry", async () => {
+  const updater = new EventEmitter();
+  let attempts = 0, installs = 0;
+  updater.quitAndInstall = () => installs++;
+  const check = createUpdates(updater, "0.3.0", () => {}, async () => {
+    if (++attempts === 1) throw Error("closing");
+    return 0;
+  });
+  updater.emit("update-downloaded", {}, "", "0.3.1");
+  await new Promise(setImmediate);
+  assert.equal(installs, 0);
+  check(true);
+  await new Promise(setImmediate);
+  assert.equal(installs, 1);
+});
+
+test("interrupted releases reserve versions without reusing tags or drafts", () => {
+  assert.equal(availableVersion("0.3.0", ["v0.2.2"]), "0.3.0");
+  assert.equal(availableVersion("0.3.0", ["v0.3.0", "v0.3.1", "v0.3.1"]), "0.3.2");
+  assert.throws(() => availableVersion("0.3.0-beta", []));
+  assert.throws(() => availableVersion("0.3.9007199254740991", ["v0.3.9007199254740991"]));
+});

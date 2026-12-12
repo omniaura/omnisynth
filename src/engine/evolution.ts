@@ -7,6 +7,24 @@ const MAX_GENETIC_GENERATIONS = 50;
 const MAX_GENETIC_STEP_BUDGET = 262_144;
 const MAX_LSYSTEM_RULES = 64;
 
+export const VALID_EVOLVE_OP_TYPES: ReadonlySet<string> = new Set([
+  "markov",
+  "cellular",
+  "lsystem",
+  "genetic",
+  "euclid_morph",
+  "rotate",
+  "dropout",
+  "humanize",
+  "density",
+  "transpose_scale",
+  "stutter",
+  "probability",
+  "reverse",
+  "param_walk",
+  "reset",
+]);
+
 /** The tonic of a free-form key ("Eb minor", "f#", "C") as a note name; fill notes are built from it. */
 function tonic(key: string): string {
   const m = /^\s*([A-Ga-g][#b]?)/.exec(key ?? "");
@@ -203,8 +221,10 @@ export function genetic(steps: Step[], ctx: EvolveContext, targets: GeneticTarge
     else q = Mutators.humanize(q, mut);
     return q;
   };
-  // Bound population, generations, and aggregate step work so large expanded patterns cannot stall or OOM the renderer.
-  const stepLen = Math.max(1, steps.length);
+  // Bound population, generations, and aggregate step work (including similarity() against ctx.seed)
+  // so large expanded patterns or seeds cannot stall or OOM the renderer.
+  const seedLen = targets.similarity !== undefined ? ctx.seed.length : 0;
+  const stepLen = Math.max(1, steps.length, seedLen);
   let size = Number.isFinite(population) ? Math.max(3, Math.min(MAX_GENETIC_POPULATION, Math.floor(population))) : 12;
   let gens = Number.isFinite(generations) ? Math.max(1, Math.min(MAX_GENETIC_GENERATIONS, Math.floor(generations))) : 6;
   const maxIndividuals = Math.max(2, Math.floor(MAX_GENETIC_STEP_BUDGET / stepLen));
@@ -235,8 +255,10 @@ export function applyOp(steps: Step[], op: EvolveOp, ctx: EvolveContext): Step[]
       const generated = chain.generate(steps, len, op.temperature ?? 1);
       return generated.length < len ? steps : generated.map((s, i) => (steps[i]?.lock ? steps[i] : s));
     }
-    case "cellular":
-      return cellular(steps, op.rule ?? 90, op.seed ?? "pattern", op.wrap ?? true, fill);
+    case "cellular": {
+      const safeRule = typeof op.rule === "number" && Number.isFinite(op.rule) ? Math.trunc(op.rule) & 0xff : 90;
+      return cellular(steps, safeRule, op.seed ?? "pattern", op.wrap ?? true, fill);
+    }
     case "lsystem": {
       // Keep locked steps in place, like the other generators; pad so locks past a short result survive.
       const generated = lsystem(ctx.key, ctx.scale, op.axiom, op.rules, op.depth ?? 2, op.octave ?? 4, steps.length || 32, ctx.subdivision);
@@ -245,9 +267,11 @@ export function applyOp(steps: Step[], op: EvolveOp, ctx: EvolveContext): Step[]
     case "genetic":
       return genetic(steps, ctx, { density: op.density, syncopation: op.syncopation, similarity: op.similarity }, op.generations, op.population, op.mutation);
     case "euclid_morph": {
-      const delta = op.delta ?? (Math.random() < 0.5 ? -1 : 1);
+      const delta = typeof op.delta === "number" && Number.isFinite(op.delta) ? Math.trunc(op.delta) : Math.random() < 0.5 ? -1 : 1;
       const maxHits = Math.max(1, steps.length - 1);
-      const target = Math.min(maxHits, Math.max(op.min ?? 1, Math.min(op.max ?? maxHits, hits + delta)));
+      const minH = typeof op.min === "number" && Number.isFinite(op.min) ? Math.max(0, Math.trunc(op.min)) : 1;
+      const maxH = typeof op.max === "number" && Number.isFinite(op.max) ? Math.max(minH, Math.trunc(op.max)) : maxHits;
+      const target = Math.min(maxHits, Math.max(minH, Math.min(maxH, hits + delta)));
       const sample = steps.find((s) => !s.rest) ?? fill;
       const note = ctx.isDrum ? null : Array.isArray(sample.note) ? sample.note[0] : (sample.note ?? `${tonic(ctx.key)}3`);
       const pat = Mutators.euclidean(target, steps.length || 16, sample.velocity ?? 0.8, note, sample.duration ?? ctx.subdivision, op.rotation ?? 0);
@@ -260,7 +284,8 @@ export function applyOp(steps: Step[], op: EvolveOp, ctx: EvolveContext): Step[]
     case "humanize":
       return Mutators.humanize(steps, op.amount ?? 0.12, op.timing ?? 0);
     case "density": {
-      const target = op.density ?? Math.max(0.05, Math.min(0.95, density(steps) + (op.delta ?? 0.1)));
+      const delta = typeof op.delta === "number" && Number.isFinite(op.delta) ? op.delta : 0.1;
+      const target = typeof op.density === "number" && Number.isFinite(op.density) ? op.density : Math.max(0.05, Math.min(0.95, density(steps) + delta));
       return Mutators.densityMorph(steps, target, fill);
     }
     case "transpose_scale": {
@@ -272,7 +297,8 @@ export function applyOp(steps: Step[], op: EvolveOp, ctx: EvolveContext): Step[]
     case "probability":
       return steps.map((s) => {
         if (s.rest || s.lock) return s;
-        const base = op.prob ?? (s.prob ?? 1) + (op.delta ?? -0.1);
+        const delta = typeof op.delta === "number" && Number.isFinite(op.delta) ? op.delta : -0.1;
+        const base = typeof op.prob === "number" && Number.isFinite(op.prob) ? op.prob : (s.prob ?? 1) + delta;
         return { ...s, prob: Math.max(0.1, Math.min(1, base)) };
       });
     case "reverse":
@@ -307,8 +333,23 @@ export function parseRules(input: unknown): EvolveRule[] {
   if (list.length > MAX_RULES_PER_TRACK) throw new Error(`at most ${MAX_RULES_PER_TRACK} evolution rules per track`);
   return list.map((r, i) => {
     const rule = r as Partial<EvolveRule>;
-    if (!rule || !Array.isArray(rule.ops) || rule.ops.length === 0) throw new Error(`rule ${i}: ops[] required`);
+    if (!rule || typeof rule !== "object" || Array.isArray(rule) || !Array.isArray(rule.ops) || rule.ops.length === 0) throw new Error(`rule ${i}: ops[] required`);
     if (rule.ops.length > MAX_OPS_PER_RULE) throw new Error(`rule ${i}: at most ${MAX_OPS_PER_RULE} ops per rule`);
+    for (let j = 0; j < rule.ops.length; j++) {
+      const op = rule.ops[j] as unknown;
+      if (!op || typeof op !== "object" || Array.isArray(op)) {
+        throw new Error(`rule ${i}: ops[${j}] must be an object`);
+      }
+      const opRec = op as Record<string, unknown>;
+      if (typeof opRec.type !== "string" || !VALID_EVOLVE_OP_TYPES.has(opRec.type)) {
+        throw new Error(`rule ${i}: unknown evolve op "${String(opRec.type)}"`);
+      }
+      if (opRec.type === "lsystem" && opRec.rules && typeof opRec.rules === "object" && !Array.isArray(opRec.rules)) {
+        if (Object.keys(opRec.rules as Record<string, unknown>).length > MAX_LSYSTEM_RULES) {
+          throw new Error(`rule ${i}: at most ${MAX_LSYSTEM_RULES} L-system rules`);
+        }
+      }
+    }
     return {
       id: typeof rule.id === "string" && rule.id ? rule.id : `rule-${i + 1}`,
       every: (() => {

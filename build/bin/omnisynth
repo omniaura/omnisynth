@@ -25,8 +25,8 @@ if [ ! -x "$app_binary" ]; then
   exit 1
 fi
 export OMNISYNTH_INSTALL="${OMNISYNTH_INSTALL:-app}"
-# Never let inherited Node/Electron/QA env flags divert or expose debugging on the bundled app binary.
-unset ELECTRON_RUN_AS_NODE NODE_OPTIONS OMNISYNTH_QA_PORT
+# Never let inherited Node/Electron/QA/dev-server env flags divert or expose debugging on the bundled app binary.
+unset ELECTRON_RUN_AS_NODE NODE_OPTIONS OMNISYNTH_QA_PORT VITE_DEV_SERVER_URL
 # Pass CLI arguments via indexed env vars instead of Electron's argv so
 # Chromium/V8 never parse untrusted positional args or flag values
 # (e.g. --inspect, --remote-debugging-port, --no-sandbox) as runtime switches.

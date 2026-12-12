@@ -163,6 +163,21 @@ describe("audio analysis safety bounds", () => {
     const oversized = { length: 70_000_001 } as unknown as string;
     await assert.rejects(() => analyzeAudio(oversized, "audio/wav"), /exceeds maximum size/);
   });
+
+  test("analyzeChannels stays fast without O(sr^2) blowup on high-sample-rate audio (768 kHz)", () => {
+    const sr = 768_000;
+    // 10 seconds at 768 kHz = 7.68M samples; previously fixed hop=512 caused ~15M lag-frame products + 30MB mono copy.
+    const ch = new Float32Array(sr * 10);
+    for (let i = 0; i < ch.length; i += 64) ch[i] = Math.sin((2 * Math.PI * 110 * i) / sr) * 0.4;
+    const t0 = performance.now();
+    const res = analyzeChannels([ch], sr);
+    const elapsedMs = performance.now() - t0;
+    assert.equal(res.durationSec, 10);
+    assert.equal(Number.isFinite(res.bpm), true);
+    assert.equal(Number.isFinite(res.brightnessHz), true);
+    assert.equal(Number.isFinite(res.bassRatio), true);
+    assert.ok(elapsedMs < 1000, `768 kHz analyzeChannels should stay fast (took ${Math.round(elapsedMs)} ms)`);
+  });
 });
 
 describe("MIME and CSS color sanitization", () => {

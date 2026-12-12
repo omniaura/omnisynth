@@ -23,6 +23,7 @@ import {
   isAllowedDesktopWindowOpen,
   isAllowedSecretProvider,
   isBlockedDesktopSessionRequest,
+  isDisposableQaProfileDir,
   isSafeExternalUrl,
   isTrustedAppUrl,
   isValidProviderId,
@@ -32,6 +33,7 @@ import {
   parseGenerateDeepLink,
   parseQaPort,
   readRegularFileBounded,
+  resolveTrustedDevServerUrl,
   sanitizeSuggestedFilename,
   validateCustomBaseUrl,
 } from "./ipc-guard";
@@ -39,14 +41,17 @@ import { loginEnv, warmLoginEnv } from "./providers";
 import type { BridgeReply } from "../shared/ipc";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
-const DEV_URL = process.env.VITE_DEV_SERVER_URL;
+// Only honor VITE_DEV_SERVER_URL in unpackaged local dev builds and on loopback origins.
+const DEV_URL = resolveTrustedDevServerUrl(process.env.VITE_DEV_SERVER_URL, app.isPackaged);
 const APP_INDEX_PATH = join(__dirname, "../dist/index.html");
 const APP_URL_OPTS = { appIndexUrl: pathToFileURL(APP_INDEX_PATH).href, devUrl: DEV_URL };
 
 // Keep the keychain service, Chromium profile and instance lock independent of
 // Ditto and of the Electron executable used during development.
 app.setName("OmniSynth");
+const defaultUserData = app.getPath("userData");
 const qaUserData = process.env.OMNISYNTH_QA_USER_DATA_DIR;
+const qaConsentAllowed = Boolean(qaUserData && isDisposableQaProfileDir(qaUserData, defaultUserData));
 if (qaUserData) app.setPath("userData", qaUserData);
 
 // `OmniSynth --omnisynth-cli <args>` is the bundled `omnisynth` command
@@ -111,6 +116,8 @@ if (!qaUserData && !cliMode) {
 }
 
 function handleDeepLink(raw: string): void {
+  // Never process external deep links during isolated QA runs or bundled CLI invocations.
+  if (qaUserData || cliMode) return;
   const args = parseGenerateDeepLink(raw, PROTOCOL);
   if (!args) return;
   if (win && !win.isDestroyed() && !win.webContents.isLoading()) {
@@ -148,10 +155,11 @@ function createWindow(): void {
     trafficLightPosition: { x: 14, y: 14 },
     webPreferences: {
       preload: join(__dirname, "preload.cjs"),
-      // Only a disposable QA profile pre-approves external generate requests (smoke tests have nobody to click).
+      // Only a verified disposable QA profile (distinct from the default userData dir and without
+      // pre-existing secrets.json) pre-approves bridge generate requests in automated smoke tests.
       additionalArguments: [
         `--omnisynth-version=${app.getVersion()}`,
-        ...(qaUserData ? ["--omnisynth-qa-consent"] : []),
+        ...(qaConsentAllowed ? ["--omnisynth-qa-consent"] : []),
         ...(qaUserData || qaPort ? ["--omnisynth-qa"] : []),
       ],
       contextIsolation: true,

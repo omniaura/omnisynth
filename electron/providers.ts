@@ -1,6 +1,6 @@
 import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { delimiter, join } from "node:path";
 import { execFile } from "node:child_process";
 import type { ProviderId, ProviderInfo } from "../shared/ipc";
@@ -86,7 +86,13 @@ export function warmLoginEnv(): Promise<void> {
   // A failing shell profile is retried at most once a minute.
   if (loginEnvFailedAt && Date.now() - loginEnvFailedAt < 60_000) return Promise.resolve();
   return (warming = new Promise<void>((resolve) => {
-    const shell = resolveSafeLoginShell(process.env.SHELL);
+    let userShell: string | undefined;
+    try {
+      userShell = userInfo().shell ?? undefined;
+    } catch {
+      userShell = undefined;
+    }
+    const shell = resolveSafeLoginShell(process.env.SHELL, process.platform, { userShell });
     const marker = `__OMNISYNTH_ENV_${randomBytes(8).toString("hex")}__`;
     // Uses `/usr/bin/env awk` (no `env -0` or POSIX-only `command` builtin) so macOS/Linux and POSIX/csh shells all work.
     const cmd = buildLoginEnvCommand(marker);

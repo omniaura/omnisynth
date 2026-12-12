@@ -20,6 +20,7 @@ import {
   extractBundledCliArgs,
   fetchPinnedPublicHttps,
   FileTooLargeError,
+  isAllowedAppFileUrl,
   isAllowedBridgeHost,
   isAllowedDesktopFrameNavigation,
   isAllowedDesktopWindowOpen,
@@ -27,6 +28,7 @@ import {
   isBlockedBridgeAttachmentPath,
   isBlockedDesktopSessionRequest,
   isBlockedStrudelFrameRequest,
+  isDisposableQaProfileDir,
   isSafeExternalUrl,
   isTrustedAppUrl,
   isValidProviderId,
@@ -40,6 +42,7 @@ import {
   readRegularFileBounded,
   resolveAllowedBridgeAttachmentPath,
   resolveSafeLoginShell,
+  resolveTrustedDevServerUrl,
   sanitizeSuggestedFilename,
   selectPrivateOmnisynthEndpoint,
   validateCustomBaseUrl,
@@ -329,24 +332,36 @@ test("parseEnvNullSeparated and buildLoginEnvCommand capture shell env portably,
   }
 });
 
-test("resolveSafeLoginShell accepts executable absolute paths and falls back for invalid/non-executable shells", () => {
+test("resolveSafeLoginShell requires an allowlisted executable shell and rejects arbitrary binaries", () => {
   const root = mkdtempSync(join(tmpdir(), "omnisynth-shell-"));
   try {
     const execShell = join(root, "fake-sh");
+    const approvedShell = join(root, "approved-zsh");
     const nonExec = join(root, "not-exec");
+    const etcShells = join(root, "shells");
     writeFileSync(execShell, "#!/bin/sh\n");
     chmodSync(execShell, 0o755);
+    writeFileSync(approvedShell, "#!/bin/sh\n");
+    chmodSync(approvedShell, 0o755);
     writeFileSync(nonExec, "plain file");
     chmodSync(nonExec, 0o644);
+    writeFileSync(etcShells, `# comment\n${approvedShell}\n`);
 
-    assert.equal(resolveSafeLoginShell(execShell, "darwin"), execShell);
+    // An arbitrary executable binary outside /etc/shells must be rejected.
+    assert.equal(resolveSafeLoginShell(execShell, "darwin"), "/bin/zsh");
+    assert.equal(resolveSafeLoginShell(execShell, "linux"), "/bin/sh");
+    // A shell listed in /etc/shells (or explicit allowedShells) is accepted.
+    assert.equal(resolveSafeLoginShell(approvedShell, "darwin", { etcShellsPath: etcShells }), approvedShell);
+    assert.equal(resolveSafeLoginShell(execShell, "darwin", { allowedShells: [execShell] }), execShell);
+    // When SHELL is untrusted, a valid userShell from /etc/shells is preferred before the fallback.
+    assert.equal(resolveSafeLoginShell(execShell, "darwin", { etcShellsPath: etcShells, userShell: approvedShell }), approvedShell);
     assert.equal(resolveSafeLoginShell("zsh", "darwin"), "/bin/zsh");
     assert.equal(resolveSafeLoginShell("./relative/sh", "linux"), "/bin/sh");
-    assert.equal(resolveSafeLoginShell(`${execShell}\n`, "darwin"), "/bin/zsh");
-    assert.equal(resolveSafeLoginShell(`${execShell}\0extra`, "darwin"), "/bin/zsh");
-    assert.equal(resolveSafeLoginShell(root, "darwin"), "/bin/zsh");
-    assert.equal(resolveSafeLoginShell(nonExec, "darwin"), "/bin/zsh");
-    assert.equal(resolveSafeLoginShell(join(root, "missing"), "linux"), "/bin/sh");
+    assert.equal(resolveSafeLoginShell(`${approvedShell}\n`, "darwin", { etcShellsPath: etcShells }), "/bin/zsh");
+    assert.equal(resolveSafeLoginShell(`${approvedShell}\0extra`, "darwin", { etcShellsPath: etcShells }), "/bin/zsh");
+    assert.equal(resolveSafeLoginShell(root, "darwin", { allowedShells: [root] }), "/bin/zsh");
+    assert.equal(resolveSafeLoginShell(nonExec, "darwin", { allowedShells: [nonExec] }), "/bin/zsh");
+    assert.equal(resolveSafeLoginShell(join(root, "missing"), "linux", { allowedShells: [join(root, "missing")] }), "/bin/sh");
     assert.equal(resolveSafeLoginShell(undefined, "darwin"), "/bin/zsh");
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -4479,4 +4494,112 @@ test("formatGenerateConsent lists all attached disk paths without hiding files a
     assert.ok(msg.includes(p), `consent dialog must explicitly display ${p}`);
   }
   assert.doesNotMatch(msg, /[\u0080-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/, "consent dialog must strip BiDi and C1 controls");
+});
+
+test("resolveTrustedDevServerUrl disables VITE_DEV_SERVER_URL in packaged builds and rejects non-loopback dev origins", () => {
+  // Packaged builds must always ignore VITE_DEV_SERVER_URL (even loopback).
+  assert.equal(resolveTrustedDevServerUrl("http://localhost:1420", true), undefined);
+  assert.equal(resolveTrustedDevServerUrl("http://127.0.0.1:1420", true), undefined);
+  assert.equal(resolveTrustedDevServerUrl("https://evil.example", true), undefined);
+
+  // Unpackaged builds accept loopback http/https without credentials/query/fragment.
+  assert.equal(resolveTrustedDevServerUrl("http://localhost:1420", false), "http://localhost:1420/");
+  assert.equal(resolveTrustedDevServerUrl("http://127.0.0.1:1420/", false), "http://127.0.0.1:1420/");
+  assert.equal(resolveTrustedDevServerUrl("http://[::1]:1420", false), "http://[::1]:1420/");
+
+  // Non-loopback, credentialed, query/fragment, or non-http(s) URLs are rejected even unpackaged.
+  for (const bad of [
+    "https://evil.example",
+    "http://evil.example:1420",
+    "http://192.168.1.5:1420",
+    "http://user:pass@localhost:1420",
+    "http://localhost:1420/?x=1",
+    "http://localhost:1420/#hash",
+    "file:///tmp/index.html",
+    "",
+    undefined,
+  ]) {
+    assert.equal(resolveTrustedDevServerUrl(bad, false), undefined, `should reject ${String(bad)}`);
+  }
+
+  // Defense-in-depth: isTrustedAppUrl, isBlockedDesktopSessionRequest, and classifyDesktopHttpsRequest
+  // reject non-loopback devUrl even if passed directly.
+  const appIndexUrl = "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/index.html";
+  const remoteDev = "https://evil.example";
+  assert.equal(isTrustedAppUrl("https://evil.example/", { appIndexUrl, devUrl: remoteDev }), false);
+  assert.equal(
+    isBlockedDesktopSessionRequest({ url: "https://evil.example/", method: "GET", resourceType: "mainFrame", appIndexUrl, devUrl: remoteDev }),
+    true,
+  );
+  assert.equal(
+    classifyDesktopHttpsRequest({ url: "https://evil.example/app.js", method: "GET", referrer: "https://evil.example/", appIndexUrl, devUrl: remoteDev }),
+    "pinned",
+  );
+});
+
+test("isAllowedAppFileUrl and isBlockedDesktopSessionRequest restrict main-frame file:// reads to app dist/", () => {
+  const appIndexUrl = "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/index.html";
+  const bridgeOrigin = "http://127.0.0.1:41234";
+
+  // Legitimate dist/ assets are allowed.
+  for (const ok of [
+    appIndexUrl,
+    "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/assets/index-abc.js",
+    "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/assets/style.css?v=1",
+  ]) {
+    assert.equal(isAllowedAppFileUrl(ok, appIndexUrl), true, `should allow ${ok}`);
+    assert.equal(
+      isBlockedDesktopSessionRequest({ url: ok, method: "GET", frameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }),
+      false,
+      `session should allow ${ok}`,
+    );
+  }
+
+  // Arbitrary local files, directory traversal, percent-encoded traversal, sibling dirs, and foreign file hosts are blocked.
+  for (const bad of [
+    "file:///etc/passwd",
+    "file:///Users/alice/.ssh/id_ed25519",
+    "file:///Users/alice/Library/Application%20Support/OmniSynth/bridge.json",
+    "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/package.json",
+    "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/../package.json",
+    "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/%2e%2e/package.json",
+    "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist-evil/secret.js",
+    "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/",
+    "file://attacker-host/Applications/OmniSynth.app/Contents/Resources/app.asar/dist/assets/index.js",
+  ]) {
+    assert.equal(isAllowedAppFileUrl(bad, appIndexUrl), false, `should block ${bad}`);
+    assert.equal(
+      isBlockedDesktopSessionRequest({ url: bad, method: "GET", frameUrl: appIndexUrl, appIndexUrl, bridgeOrigin }),
+      true,
+      `session should block ${bad}`,
+    );
+  }
+});
+
+test("isDisposableQaProfileDir blocks production userData overlap, symlinks, and profiles with secrets.json", () => {
+  const root = mkdtempSync(join(tmpdir(), "omnisynth-qa-prof-"));
+  try {
+    const defaultDir = join(root, "Application Support", "OmniSynth");
+    const cleanQa = join(root, "qa-clean");
+    const dirtyQa = join(root, "qa-with-secrets");
+    const nestedInDefault = join(defaultDir, "sub");
+    const symlinkToDefault = join(root, "qa-link");
+    mkdirSync(defaultDir, { recursive: true });
+    mkdirSync(cleanQa, { recursive: true });
+    mkdirSync(dirtyQa, { recursive: true });
+    mkdirSync(nestedInDefault, { recursive: true });
+    writeFileSync(join(dirtyQa, "secrets.json"), "{}");
+    symlinkSync(defaultDir, symlinkToDefault);
+
+    assert.equal(isDisposableQaProfileDir(cleanQa, defaultDir), true);
+    assert.equal(isDisposableQaProfileDir(defaultDir, defaultDir), false);
+    assert.equal(isDisposableQaProfileDir(nestedInDefault, defaultDir), false);
+    assert.equal(isDisposableQaProfileDir(root, defaultDir), false);
+    assert.equal(isDisposableQaProfileDir(symlinkToDefault, defaultDir), false);
+    assert.equal(isDisposableQaProfileDir(dirtyQa, defaultDir), false);
+    assert.equal(isDisposableQaProfileDir("", defaultDir), false);
+    assert.equal(isDisposableQaProfileDir(`${cleanQa}\0`, defaultDir), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

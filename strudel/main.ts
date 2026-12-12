@@ -46,13 +46,28 @@ const _clearTimeout = clearTimeout.bind(globalThis);
 const _setInterval = setInterval.bind(globalThis);
 const _clearInterval = clearInterval.bind(globalThis);
 const _SetHas = Set.prototype.has;
-const _EventIsTrustedGet =
-  typeof Event !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Event.prototype, "isTrusted")?.get : undefined;
+// Capture the native brand-checked Event `isTrusted` getter at module load (checking Event.prototype
+// first, then a fresh `new Event("x")` instance where Chromium exposes [LegacyUnforgeable] `isTrusted`).
+// Fails closed (returns false) if the native getter is unavailable or throws on a non-Event receiver.
+const _EventIsTrustedGet = (() => {
+  if (typeof Event === "undefined") return undefined;
+  const protoGet = _ObjectGetOwnPropertyDescriptor(Event.prototype, "isTrusted")?.get;
+  if (typeof protoGet === "function") return protoGet;
+  try {
+    const instGet = _ObjectGetOwnPropertyDescriptor(new Event("x"), "isTrusted")?.get;
+    if (typeof instGet === "function") return instGet;
+  } catch {
+    /* fail closed if Event cannot be instantiated */
+  }
+  return undefined;
+})();
 const isTrustedEvent = (event: Event): boolean => {
-  if (_EventIsTrustedGet) return _ReflectApply(_EventIsTrustedGet, event, []) === true;
-  const ownDesc = _ObjectGetOwnPropertyDescriptor(event, "isTrusted");
-  if (ownDesc && typeof ownDesc.get === "function") return _ReflectApply(ownDesc.get, event, []) === true;
-  return event.isTrusted === true;
+  if (typeof _EventIsTrustedGet !== "function") return false;
+  try {
+    return _ReflectApply(_EventIsTrustedGet, event, []) === true;
+  } catch {
+    return false;
+  }
 };
 const _MessageEventSourceGet =
   typeof MessageEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "source")?.get : undefined;

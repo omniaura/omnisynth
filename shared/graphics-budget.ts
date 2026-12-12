@@ -625,7 +625,7 @@ function looksLikeSvgOrXml(b: Uint8Array): boolean {
       return cu === 0x3c;
     }
     // Fail closed when the entire probe window is whitespace so padded XML/SVG cannot slip past.
-    return b.length >= SVG_PROBE_BYTES;
+    return i > 2;
   }
   let i = 0;
   if (b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) i = 3; // UTF-8 BOM
@@ -639,7 +639,7 @@ function looksLikeSvgOrXml(b: Uint8Array): boolean {
     return c === 0x3c; // '<'
   }
   // Fail closed when the entire probe window is whitespace so padded XML/SVG cannot slip past.
-  return b.length >= SVG_PROBE_BYTES;
+  return b.length > 0;
 }
 
 function decodeXmlEntitiesOnce(raw: string): string {
@@ -2835,6 +2835,20 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return seq as unknown as BlobPart[];
   };
 
+  const classifyBlobHead = (
+    headBytes: Uint8Array,
+    mimeType: string,
+  ): "safe" | "svg" | "raster" => {
+    const lowerMime = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, mimeType, []), []) as string;
+    const isSvgMime = _ReflectApply(_StringStartsWith, lowerMime, ["image/svg"]) as boolean;
+    const isNonSvgImageMime =
+      (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) && !isSvgMime;
+    if (isRasterImageSignature(headBytes)) return "raster";
+    if (isSvgMime || looksLikeSvgOrXml(headBytes)) return "svg";
+    if (isNonSvgImageMime) return "raster";
+    return "safe";
+  };
+
   const classifyConstructedBlobParts = (
     rawParts: unknown,
     mimeType: string,
@@ -2933,18 +2947,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     if (totalBytes === 0) {
       return { cleanParts, verdict: "safe" };
     }
-    const lowerMime = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, mimeType, []), []) as string;
-    const isSvgMime = _ReflectApply(_StringStartsWith, lowerMime, ["image/svg"]) as boolean;
-    const isNonSvgImageMime =
-      (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) && !isSvgMime;
     const headSlice =
       headLen < SVG_PROBE_BYTES ? (_ReflectApply(_u8Subarray, headBuf, [0, headLen]) as Uint8Array) : headBuf;
-    const isRasterHead = isRasterImageSignature(headSlice);
-    const isSvgBlob = !isRasterHead && (isSvgMime || looksLikeSvgOrXml(headSlice));
-    if (!isRasterHead && !isNonSvgImageMime && !isSvgBlob) {
+    const headKind = classifyBlobHead(headSlice, mimeType);
+    if (headKind === "safe") {
       return { cleanParts, verdict: "safe" };
     }
-    if (isSvgBlob) {
+    if (headKind === "svg") {
       if (totalBytes > MAX_SVG_INSPECT_BYTES) {
         return { cleanParts, verdict: "blocked" };
       }
@@ -3167,22 +3176,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               return b;
             }
             const mime = _blobTypeGet ? _String(_ReflectApply(_blobTypeGet, b, [])) : "";
-            const lowerMime = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, mime, []), []) as string;
-            const isSvgMime = _ReflectApply(_StringStartsWith, lowerMime, ["image/svg"]) as boolean;
-            const isNonSvgImageMime =
-              (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) && !isSvgMime;
             const headBlob = _ReflectApply(_blobSlice, b, [0, _MathMin(SVG_PROBE_BYTES, sz)]) as Blob;
             const headP = _ReflectApply(_blobArrayBuffer, headBlob, []) as Promise<ArrayBuffer>;
             return _ReflectApply(_PromiseThen, headP, [
               (headAb: ArrayBuffer) => {
                 const headBytes = new _Uint8Array(headAb);
-                const isRasterHead = isRasterImageSignature(headBytes);
-                const isSvgBlob = !isRasterHead && (isSvgMime || looksLikeSvgOrXml(headBytes));
-                if (!isRasterHead && !isNonSvgImageMime && !isSvgBlob) {
+                const headKind = classifyBlobHead(headBytes, mime);
+                if (headKind === "safe") {
                   _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
                   return b;
                 }
-                if (isSvgBlob) {
+                if (headKind === "svg") {
                   if (sz > MAX_SVG_INSPECT_BYTES) {
                     _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
                     return b;

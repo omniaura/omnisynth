@@ -63,8 +63,8 @@ if (qaUserData) app.setPath("userData", qaUserData);
 // dock icon, no bridge, no single-instance lock (it runs beside the open app).
 const CLI_FLAG = "--omnisynth-cli";
 const cliMode = process.argv.includes(CLI_FLAG);
-/** The precompiled CLI (scripts/build-cli.mjs). */
-const cliRoot = app.isPackaged ? join(process.resourcesPath, "omnisynth-cli") : join(__dirname, "..", "dist-cli", "pkg");
+/** The precompiled CLI (scripts/build-cli.mjs), sealed inside app.asar when packaged. */
+const cliRoot = app.isPackaged ? join(__dirname, "..", "omnisynth-cli") : join(__dirname, "..", "dist-cli", "pkg");
 if (cliMode) {
   app.dock?.hide();
   app.commandLine.appendSwitch("log-level", "3");

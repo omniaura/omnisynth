@@ -301,10 +301,10 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
       };
     },
     {
-      buffer: () => ({}),
+      buffer: () => ({ destroy() {} }),
       prop: (name: string) => name,
-      texture: () => ({}),
-      framebuffer: () => ({ resize() {} }),
+      texture: () => ({ destroy() {} }),
+      framebuffer: () => ({ resize() {}, destroy() {}, color: [{ destroy() {} }] }),
     },
   );
   const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: mockRegl, precision: "mediump", label: `o${i}`, width: 64, height: 64 }));
@@ -317,6 +317,7 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
     screencap: () => {},
     loadScript: () => {},
     tick: () => {},
+    stats: { fps: 0 },
   };
   for (let i = 0; i < 4; i++) {
     synth[`o${i}`] = outputs[i];
@@ -610,6 +611,23 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
     // Built-ins remain intact after sweep.
     assert.equal(typeof synth.solid, "function");
     assert.equal(typeof (sourceClassProto as Record<string, unknown>).rotate, "function");
+
+    // synth.stats.fps cannot be redefined as a cross-sketch hook, inner regl .destroy() methods are disabled, and s0.initImage is disabled.
+    const stats = synth.stats as { fps: number };
+    assert.throws(
+      () => Object.defineProperty(stats, "fps", { get() { return 60; }, set() {} }),
+      TypeError,
+      "synth.stats.fps must resist getter/setter redefinition",
+    );
+    stats.fps = 59;
+    assert.equal(stats.fps, 59);
+    assert.equal(Object.isExtensible(stats), false, "synth.stats must be non-extensible");
+    const fbo0 = (o0.fbos as Array<{ destroy: () => void; color: Array<{ destroy: () => void }> }>)[0];
+    assert.throws(() => fbo0.destroy(), /disabled/, "o0.fbos[0].destroy must be disabled");
+    assert.throws(() => fbo0.color[0].destroy(), /disabled/, "o0.fbos[0].color[0].destroy must be disabled");
+    assert.equal(Object.isFrozen(fbo0.color), true, "o0.fbos[0].color must be frozen");
+    assert.throws(() => (o0.positionBuffer as { destroy: () => void }).destroy(), /disabled/, "o0.positionBuffer.destroy must be disabled");
+    assert.throws(() => (s0.initImage as (u: string) => void)("data:image/png;base64,"), /disabled/, "s0.initImage must be disabled");
   }
 
   // Verify a second runtime's Output.prototype.render validates every pass, snapshots uniforms

@@ -6,7 +6,7 @@
   "publish": null,
   "protocols": [{ "name": "OmniSynth", "schemes": ["omnisynth"] }],
   "directories": { "output": "release" },
-  "files": ["dist/**", "dist-electron/**", "package.json"],
+  "files": ["dist/**", "dist-electron/**", "omnisynth-cli/**", "package.json"],
   "asar": true,
   "electronFuses": {
     "runAsNode": false,

@@ -25,8 +25,9 @@ await withCleanup(async () => {
   prepareSource(resources);
   const sourceSha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" });
   writeFileSync(join(resources, "BUILD_SHA"), sourceSha);
-  // The `omnisynth` CLI ships inside the app: precompiled JS plus the render
-  // page, run by the app's own Electron through Resources/bin/omnisynth.
+  // The `omnisynth` CLI ships inside app.asar (covered by ElectronAsarIntegrity):
+  // precompiled JS plus the render page, run by the app's own Electron through
+  // Resources/bin/omnisynth.
   const cli = join(snapshot, "omnisynth-cli");
   await buildCli({ out: cli });
   for (const dir of ["dist", "dist-electron"]) cpSync(dir, join(snapshot, dir), { recursive: true });
@@ -39,7 +40,6 @@ await withCleanup(async () => {
   config.mac.entitlementsInherit = resolve(config.mac.entitlementsInherit);
   config.extraResources = [
     { from: resources, to: "licensing" },
-    { from: cli, to: "omnisynth-cli" },
     { from: resolve("build/bin/omnisynth"), to: "bin/omnisynth" },
   ];
   const { build, Platform, Arch } = await import("electron-builder");

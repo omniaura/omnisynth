@@ -282,7 +282,19 @@ export interface SpectralFrames {
  * Hann-windowed STFT summarized per band. 4096-point frames at 48 kHz (11.7 Hz
  * bins, enough for the sub band) with 50% overlap: ~23 frames per second.
  */
-export function spectralFrames(channels: Float32Array[], sampleRate: number, opts: { stereo?: boolean; size?: number; columns?: boolean; flatness?: boolean; describeBands?: boolean } = {}): SpectralFrames {
+export function spectralFrames(
+  channels: Float32Array[],
+  sampleRate: number,
+  opts: {
+    stereo?: boolean;
+    size?: number;
+    columns?: boolean;
+    flatness?: boolean;
+    describeBands?: boolean;
+    skipBands?: boolean;
+    onFrame?: (frameIndex: number, power: Float32Array, binHz: number, totalFrames: number) => void;
+  } = {},
+): SpectralFrames {
   if (!Number.isFinite(sampleRate) || sampleRate <= 0) throw new Error(`spectralFrames: invalid sample rate ${sampleRate}`);
   const size = opts.size ?? (sampleRate > 60000 ? 8192 : 4096);
   if (!Number.isInteger(size) || size < 64 || size > 65536 || (size & (size - 1)) !== 0) {
@@ -321,6 +333,8 @@ export function spectralFrames(channels: Float32Array[], sampleRate: number, opt
   const columns: Float32Array[] = [];
   const ltas = new Float64Array(size / 2);
   const wantStereo = opts.stereo && channels.length > 1;
+  const wantBands = !opts.skipBands;
+  const frameScratch = opts.onFrame && !opts.columns ? new Float32Array(size / 2) : undefined;
   const flatLo = Math.max(1, Math.round(100 / binHz));
   const flatHi = Math.min(size / 2, Math.round(8000 / binHz));
   const wantFlatness = Boolean(opts.flatness) && flatHi > flatLo;
@@ -356,12 +370,12 @@ export function spectralFrames(channels: Float32Array[], sampleRate: number, opt
     }
     fft(lre, lim);
     if (wantStereo) fft(rre, rim);
-    const bp = new Float64Array(BANDS.length);
-    const tp = new Float64Array(THIRD_OCTAVES.length);
+    const bp = wantBands ? new Float64Array(BANDS.length) : undefined;
+    const tp = wantBands ? new Float64Array(THIRD_OCTAVES.length) : undefined;
     const fl = wantStereo ? new Float64Array(BANDS.length) : undefined;
     const fr = wantStereo ? new Float64Array(BANDS.length) : undefined;
     const fx = wantStereo ? new Float64Array(BANDS.length) : undefined;
-    const col = opts.columns ? new Float32Array(size / 2) : undefined;
+    const col = opts.columns ? new Float32Array(size / 2) : frameScratch;
     let frameFlatE = 0;
     let frameFlatLg = 0;
     let dHiE = 0, dHiLg = 0;
@@ -389,8 +403,8 @@ export function spectralFrames(channels: Float32Array[], sampleRate: number, opt
         p = ar * ar + ai * ai;
       }
       ltas[k] += p;
-      if (bandOf[k] >= 0) bp[bandOf[k]] += p;
-      if (thirdOf[k] >= 0) tp[thirdOf[k]] += p;
+      if (bp && bandOf[k] >= 0) bp[bandOf[k]] += p;
+      if (tp && thirdOf[k] >= 0) tp[thirdOf[k]] += p;
       if (col) col[k] = p;
       if (wantFlatness && k >= flatLo && k < flatHi) {
         const pf = p + 1e-14;
@@ -436,14 +450,15 @@ export function spectralFrames(channels: Float32Array[], sampleRate: number, opt
         describeStats.tonalHigh[f] = (1 - Math.min(1, topFlat * 10)) * dTopE;
       }
     }
-    band.push(bp);
-    third.push(tp);
+    if (bp) band.push(bp);
+    if (tp) third.push(tp);
     if (wantStereo) {
       ll.push(fl!);
       rr.push(fr!);
       lr.push(fx!);
     }
-    if (col) columns.push(col);
+    if (opts.onFrame && col) opts.onFrame(f, col, binHz, count);
+    if (opts.columns && col) columns.push(col);
   }
   if (count) for (let k = 0; k < ltas.length; k++) ltas[k] /= count;
   return {

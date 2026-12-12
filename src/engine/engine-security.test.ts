@@ -1092,4 +1092,46 @@ describe("importSong validation", () => {
     assert.throws(() => mods.add({ id: "m-fol", source: { type: "follower", track: "__proto__" }, target: "bpm", depth: 10, offset: 120 }), /valid track id/);
     assert.throws(() => mods.add({ id: "m-mac", source: { type: "macro", name: "constructor" }, target: "bpm", depth: 10, offset: 120 }), /valid name/);
   });
+
+  test("AudioEngine skips Tone.getDraw().schedule() when stepListeners is empty or context is offline", () => {
+    const engine = new AudioEngine();
+    const prevContext = Tone.getContext();
+    let scheduleCalls = 0;
+    const scheduledFns: Array<() => void> = [];
+    const fakeDraw = {
+      schedule(fn: () => void) {
+        scheduleCalls++;
+        scheduledFns.push(fn);
+      },
+      cancel() {},
+    };
+    const fakeCtx = { draw: fakeDraw, isOffline: false };
+    Tone.setContext(fakeCtx as unknown as Tone.BaseContext);
+    try {
+      const invokeDraw = (engine as unknown as { scheduleStepDraw: (id: string, step: number, time: number) => void }).scheduleStepDraw.bind(engine);
+      // 1. With no stepListeners registered, stepping must not schedule any Draw callbacks.
+      for (let i = 0; i < 16; i++) invokeDraw("draw-test-track", i, i * 0.025);
+      assert.equal(scheduleCalls, 0, "Tone.getDraw().schedule must not be called when stepListeners is empty");
+
+      // 2. Even with a stepListener registered, offline contexts must not schedule Draw callbacks.
+      const seen: Array<{ trackId: string; step: number }> = [];
+      const unsub = engine.onStep((ev) => seen.push(ev));
+      try {
+        fakeCtx.isOffline = true;
+        for (let i = 0; i < 16; i++) invokeDraw("draw-test-track", i, i * 0.025);
+        assert.equal(scheduleCalls, 0, "Tone.getDraw().schedule must not be called during offline renders");
+
+        // 3. When online with a listener, Draw scheduling still fires normally.
+        fakeCtx.isOffline = false;
+        invokeDraw("draw-test-track", 3, 1.0);
+        assert.equal(scheduleCalls, 1, "Tone.getDraw().schedule should run when online with active stepListeners");
+        scheduledFns[0]();
+        assert.deepEqual(seen, [{ trackId: "draw-test-track", step: 3 }]);
+      } finally {
+        unsub();
+      }
+    } finally {
+      Tone.setContext(prevContext);
+    }
+  });
 });

@@ -1438,9 +1438,7 @@ export class AudioEngine {
       track.stepIndex++;
 
       this.advanceBarClock(track, subdivision, time);
-      Tone.getDraw().schedule(() => {
-        for (const l of this.stepListeners) l({ trackId: config.id, step: idx });
-      }, time);
+      this.scheduleStepDraw(config.id, idx, time);
 
       if (!step || !stepFires(step, pass)) return;
       if (track.muted) return;
@@ -1504,6 +1502,13 @@ export class AudioEngine {
    * `time` is the scheduled time of the step that completes the bar, so a section's tempo takes
    * effect one step later, exactly on the next bar line (not during the bar's last step).
    */
+  private scheduleStepDraw(trackId: string, step: number, time: number): void {
+    if (this.stepListeners.length === 0 || Tone.getContext().isOffline) return;
+    Tone.getDraw().schedule(() => {
+      for (const l of this.stepListeners) l({ trackId, step });
+    }, time);
+  }
+
   private advanceBarClock(track: Track, subdivision: Subdivision, time?: number): void {
     const first = this.tracks.keys().next().value;
     if (first !== track.config.id) return;

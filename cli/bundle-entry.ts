@@ -18,4 +18,6 @@ function real(path: string | undefined): string {
   }
 }
 
-if (real(process.argv[1]) === real(fileURLToPath(import.meta.url))) await runAndExit();
+const invoked = real(process.argv[1]);
+const self = real(fileURLToPath(import.meta.url));
+if (invoked && invoked === self) await runAndExit();

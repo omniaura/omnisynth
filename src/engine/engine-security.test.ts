@@ -824,6 +824,11 @@ describe("importSong validation", () => {
     (eng as unknown as { started: boolean }).started = true;
     (eng.tracks as unknown as Map<string, unknown>).set("existing", {
       config: baseTrack("existing", []),
+      current: { subdivision: "16n", notes: [{ hit: true }] },
+      seed: [{ hit: true }],
+      muted: false,
+      solo: false,
+      rules: [],
       fxBudget: { effects: MAX_TOTAL_EFFECTS - 1, reverbs: MAX_TOTAL_REVERBS, reverbSeconds: MAX_TOTAL_REVERB_SECONDS - 1 },
       fxSlots: [],
       effects: [],

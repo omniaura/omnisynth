@@ -663,10 +663,11 @@ export class AudioEngine {
   private emitChange(): void {
     // Coalesce bursts (evolution touching several tracks, bar ticks while the
     // UI is busy) into at most ~20 state snapshots per second.
-    if (this.changeScheduled) return;
+    if (this.changeScheduled || this.changeListeners.length === 0) return;
     this.changeScheduled = true;
     setTimeout(() => {
       this.changeScheduled = false;
+      if (this.changeListeners.length === 0) return;
       const state = this.getState();
       for (const l of this.changeListeners) l(state);
     }, 48);

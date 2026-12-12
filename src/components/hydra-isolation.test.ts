@@ -219,7 +219,7 @@ test("desktop Electron and CLI render hosts block drive-by Chromium downloads, n
   assert.match(renderPageSrc, /lockdownStrudelPatternPrototype\(proto\)/);
   assert.match(renderPageSrc, /_PromiseAllSettled/);
   assert.match(renderPageSrc, /_sleep\(/);
-  assert.match(renderPageSrc, /Object\.prototype,\s*Array\.prototype/);
+  assert.match(renderPageSrc, /lockSandboxBuiltins\(\)/);
   assert.match(renderPageSrc, /const nullProto =/);
   const browserSrc = read("cli/browser.ts");
   assert.match(browserSrc, /acceptDownloads:\s*false,\s*serviceWorkers:\s*"block"/);

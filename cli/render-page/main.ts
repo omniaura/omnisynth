@@ -175,16 +175,8 @@ installAudioAllocationGuards({
     if (value) _ReflectApply(_SetDelete, awaitingIR, [node]);
   },
 });
-// Prevent untrusted code from poisoning Object.prototype.then / Array.prototype.then to hijack
-// or hang Promise assimilation inside @strudel/core, renderStrudel/check, or host evaluators.
-for (const proto of [Object.prototype, Array.prototype]) {
-  _ObjectDefineProperty(proto, "then", {
-    value: undefined,
-    writable: false,
-    configurable: false,
-    enumerable: false,
-  });
-}
+// `lockSandboxBuiltins()` inside `init()` installs override-safe `Object.prototype.then` /
+// `Array.prototype.then` locks before evaluating any untrusted Strudel code.
 
 const MAX_PAGE_RENDER_SECONDS = 3600;
 const MAX_PAGE_TAIL_SECONDS = 120;

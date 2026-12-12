@@ -93,16 +93,8 @@ const FRAME_TOKEN = (() => {
 installUntrustedFrameSandbox({ label: "the Strudel frame", extraBlockedGlobals: ["initStrudel"] });
 installGraphicsAllocationGuards();
 installAudioAllocationGuards({ blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS });
-// Prevent untrusted code from poisoning Object.prototype.then / Array.prototype.then to hijack
-// or hang Promise assimilation inside @strudel/web or frame command handling.
-for (const proto of [Object.prototype, Array.prototype]) {
-  _ObjectDefineProperty(proto, "then", {
-    value: undefined,
-    writable: false,
-    configurable: false,
-    enumerable: false,
-  });
-}
+// `lockSandboxBuiltins()` below installs override-safe `Object.prototype.then` / `Array.prototype.then`
+// locks before signaling `ready` or evaluating any untrusted Strudel code.
 
 class PatternSafetyError extends Error {
   constructor(message: string) {

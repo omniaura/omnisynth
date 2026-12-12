@@ -16,6 +16,38 @@ import { errorMessage } from "../../shared/errors";
  */
 
 const CHANNEL = "omnisynth-hydra";
+const MIN_FRAME_TOKEN_LEN = 16;
+
+export function createHydraMessageReceiver(opts: {
+  getFrame: () => { contentWindow: MessageEventSource | null } | undefined;
+  getLatestId: () => number;
+  onReady: () => void;
+  onError: (msg: string | null) => void;
+}): (event: MessageEvent) => void {
+  let frameToken: string | null = null;
+  return (event: MessageEvent) => {
+    const frameRef = opts.getFrame();
+    // Only this component's own frame; its sandboxed allow-scripts-only origin is opaque ("null").
+    if (!frameRef || event.source !== frameRef.contentWindow || event.origin !== "null" || event.data?.channel !== CHANNEL) {
+      return;
+    }
+    const data = event.data as { type?: unknown; token?: unknown; id?: unknown; ok?: unknown; error?: unknown };
+    if (data.type === "ready") {
+      // One-time handshake: ignore duplicate `ready` messages so untrusted sketches cannot trigger re-evaluation storms.
+      if (frameToken !== null) return;
+      if (typeof data.token !== "string" || data.token.length < MIN_FRAME_TOKEN_LEN) return;
+      frameToken = data.token;
+      opts.onReady();
+      return;
+    }
+    // Authenticate control messages against the per-frame capability token established before any sketch ran.
+    if (frameToken === null || typeof data.token !== "string" || data.token !== frameToken) return;
+    // Only the newest evaluation's result is shown.
+    if (data.type === "result" && data.id === opts.getLatestId()) {
+      opts.onError(data.ok === true ? null : typeof data.error === "string" ? data.error.slice(0, 2000) : "Hydra evaluation failed");
+    }
+  };
+}
 
 export default function HydraCanvas(props: { onError: (msg: string | null) => void }) {
   let frameRef: HTMLIFrameElement | undefined;
@@ -71,20 +103,15 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
   }
 
   onMount(() => {
-    const receive = (event: MessageEvent) => {
-      // Only this component's own frame; its origin is opaque ("null").
-      if (!frameRef || event.source !== frameRef.contentWindow || event.data?.channel !== CHANNEL) return;
-      const data = event.data as { type?: string; id?: number; ok?: boolean; error?: unknown };
-      if (data.type === "ready") {
+    const receive = createHydraMessageReceiver({
+      getFrame: () => frameRef,
+      getLatestId: () => latestID,
+      onReady: () => {
         ready = true;
         evaluate(store.visuals());
-        return;
-      }
-      // Only the newest evaluation's result is shown.
-      if (data.type === "result" && data.id === latestID) {
-        props.onError(data.ok ? null : typeof data.error === "string" ? data.error.slice(0, 2000) : "Hydra evaluation failed");
-      }
-    };
+      },
+      onError: (msg) => props.onError(msg),
+    });
     window.addEventListener("message", receive);
     raf = requestAnimationFrame(tickAudio);
     onCleanup(() => {

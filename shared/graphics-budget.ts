@@ -610,11 +610,49 @@ function isPngSignatureAt(b: Uint8Array, o: number): boolean {
   );
 }
 
+function detectXmlUtf16(b: Uint8Array): "utf16le" | "utf16be" | null {
+  if (b.length < 2) return null;
+  if (b[0] === 0xff && b[1] === 0xfe) return "utf16le";
+  if (b[0] === 0xfe && b[1] === 0xff) return "utf16be";
+  // XML 1.0 Appendix F auto-detects BOM-less UTF-16BE (`00 3C` / `00 <ws>`) and UTF-16LE (`3C 00` / `<ws> 00`).
+  const lim = _MathMin(b.length, SVG_PROBE_BYTES);
+  if (b[0] === 0x00) {
+    let i = 0;
+    while (i + 1 < lim && b[i] === 0x00) {
+      const c = b[i + 1];
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0c) {
+        i += 2;
+        continue;
+      }
+      if (c === 0x3c) return "utf16be";
+      break;
+    }
+    if (i > 0 && i + 1 >= lim) return "utf16be";
+  }
+  if (b[1] === 0x00) {
+    let i = 0;
+    while (i + 1 < lim && b[i + 1] === 0x00) {
+      const c = b[i];
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0c) {
+        i += 2;
+        continue;
+      }
+      if (c === 0x3c) return "utf16le";
+      break;
+    }
+    if (i > 0 && i + 1 >= lim) return "utf16le";
+  }
+  return null;
+}
+
 function looksLikeSvgOrXml(b: Uint8Array): boolean {
-  if (b.length >= 2 && ((b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xfe && b[1] === 0xff))) {
-    // UTF-16LE/BE BOM: inspect 16-bit code units for leading whitespace then '<'.
-    const le = b[0] === 0xff;
-    let i = 2;
+  const utf16 = detectXmlUtf16(b);
+  if (utf16) {
+    // UTF-16LE/BE (with or without BOM): inspect 16-bit code units for leading whitespace then '<'.
+    const le = utf16 === "utf16le";
+    const hasBom = b.length >= 2 && ((b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xfe && b[1] === 0xff));
+    const start = hasBom ? 2 : 0;
+    let i = start;
     const lim = _MathMin(b.length, SVG_PROBE_BYTES);
     while (i + 1 < lim) {
       const cu = le ? b[i] | (b[i + 1] << 8) : (b[i] << 8) | b[i + 1];
@@ -625,7 +663,7 @@ function looksLikeSvgOrXml(b: Uint8Array): boolean {
       return cu === 0x3c;
     }
     // Fail closed when the entire probe window is whitespace so padded XML/SVG cannot slip past.
-    return i > 2;
+    return i > start;
   }
   let i = 0;
   if (b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) i = 3; // UTF-8 BOM
@@ -723,25 +761,66 @@ function decodeXmlEntitiesOnce(raw: string): string {
 }
 
 /**
- * Inspect an SVG/XML payload to block embedded `data:` URLs (which Blink's SVGImage
- * decodes synchronously or via `<image>` / `<feImage>` / `<style>`) and `<!ENTITY`
- * declarations (which can split `data:` across entity expansions or trigger Billion Laughs).
+ * Linear O(N) stripper for XML comments (`<!--...-->`), processing instructions (`<?...?>`),
+ * and CDATA section wrappers (`<![CDATA[` / `]]>`) so SVG `<style>` text reconstructed by
+ * Blink's XML parser cannot split `data:` URLs across comment/PI/CDATA boundaries.
  */
-export function inspectSvgPayload(bytes: Uint8Array): { ok: true } | { ok: false; reason: string } {
-  if (bytes.length > MAX_SVG_INSPECT_BYTES) {
-    return { ok: false, reason: `SVG payload exceeds maximum size (${MAX_SVG_INSPECT_BYTES} bytes)` };
+function stripXmlMarkupNoise(raw: string): string {
+  const len = raw.length;
+  let out = "";
+  let segStart = 0;
+  let i = 0;
+  while (i < len) {
+    const c = _ReflectApply(_StringCharCodeAt, raw, [i]) as number;
+    if (c === 0x3c /* < */ && i + 1 < len) {
+      const next = _ReflectApply(_StringCharCodeAt, raw, [i + 1]) as number;
+      if (
+        next === 0x21 /* ! */ &&
+        i + 8 < len &&
+        (_ReflectApply(_StringSlice, raw, [i, i + 9]) as string) === "<![CDATA["
+      ) {
+        if (i > segStart) out += _ReflectApply(_StringSlice, raw, [segStart, i]) as string;
+        const closeIdx = _ReflectApply(_StringIndexOf, raw, ["]]>", i + 9]) as number;
+        if (closeIdx >= 0) {
+          out += _ReflectApply(_StringSlice, raw, [i + 9, closeIdx]) as string;
+          i = closeIdx + 3;
+          segStart = i;
+          continue;
+        }
+        out += _ReflectApply(_StringSlice, raw, [i + 9]) as string;
+        return out;
+      }
+      if (
+        next === 0x21 /* ! */ &&
+        i + 3 < len &&
+        (_ReflectApply(_StringCharCodeAt, raw, [i + 2]) as number) === 0x2d &&
+        (_ReflectApply(_StringCharCodeAt, raw, [i + 3]) as number) === 0x2d
+      ) {
+        if (i > segStart) out += _ReflectApply(_StringSlice, raw, [segStart, i]) as string;
+        const closeIdx = _ReflectApply(_StringIndexOf, raw, ["-->", i + 4]) as number;
+        if (closeIdx < 0) return out;
+        i = closeIdx + 3;
+        segStart = i;
+        continue;
+      }
+      if (next === 0x3f /* ? */) {
+        if (i > segStart) out += _ReflectApply(_StringSlice, raw, [segStart, i]) as string;
+        const closeIdx = _ReflectApply(_StringIndexOf, raw, ["?>", i + 2]) as number;
+        if (closeIdx < 0) return out;
+        i = closeIdx + 2;
+        segStart = i;
+        continue;
+      }
+    }
+    i++;
   }
-  let text = "";
-  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe && _sharedUtf16LeDecoder && _tdDecode) {
-    text = _ReflectApply(_tdDecode, _sharedUtf16LeDecoder, [bytes]) as string;
-  } else if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff && _sharedUtf16BeDecoder && _tdDecode) {
-    text = _ReflectApply(_tdDecode, _sharedUtf16BeDecoder, [bytes]) as string;
-  } else if (_sharedUtf8Decoder && _tdDecode) {
-    text = _ReflectApply(_tdDecode, _sharedUtf8Decoder, [bytes]) as string;
-  } else {
-    for (let i = 0; i < bytes.length; i++) text += _StringFromCharCode(bytes[i]);
-  }
-  let normalized = decodeXmlEntitiesOnce(decodeXmlEntitiesOnce(text));
+  if (segStart === 0) return raw;
+  if (len > segStart) out += _ReflectApply(_StringSlice, raw, [segStart]) as string;
+  return out;
+}
+
+function compactSvgInspectText(raw: string): string {
+  let normalized = decodeXmlEntitiesOnce(decodeXmlEntitiesOnce(raw));
   if ((_ReflectApply(_StringIndexOf, normalized, ["\\"]) as number) >= 0) {
     normalized = unescapeCssText(normalized);
   }
@@ -758,11 +837,55 @@ export function inspectSvgPayload(bytes: Uint8Array): { ok: true } | { ok: false
   if (lower.length > segStart) {
     compact = segStart === 0 ? lower : compact + (_ReflectApply(_StringSlice, lower, [segStart]) as string);
   }
-  if ((_ReflectApply(_StringIndexOf, compact, ["<!entity"]) as number) >= 0) {
+  return compact;
+}
+
+/**
+ * Inspect an SVG/XML payload to block embedded `data:` URLs (which Blink's SVGImage
+ * decodes synchronously or via `<image>` / `<feImage>` / `<style>`) and `<!ENTITY`
+ * declarations (which can split `data:` across entity expansions or trigger Billion Laughs).
+ */
+export function inspectSvgPayload(bytes: Uint8Array): { ok: true } | { ok: false; reason: string } {
+  if (bytes.length > MAX_SVG_INSPECT_BYTES) {
+    return { ok: false, reason: `SVG payload exceeds maximum size (${MAX_SVG_INSPECT_BYTES} bytes)` };
+  }
+  let text = "";
+  const utf16 = detectXmlUtf16(bytes);
+  if (utf16 === "utf16le") {
+    if (_sharedUtf16LeDecoder && _tdDecode) {
+      text = _ReflectApply(_tdDecode, _sharedUtf16LeDecoder, [bytes]) as string;
+    } else {
+      const start = bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe ? 2 : 0;
+      for (let i = start; i + 1 < bytes.length; i += 2) text += _StringFromCharCode(bytes[i] | (bytes[i + 1] << 8));
+    }
+  } else if (utf16 === "utf16be") {
+    if (_sharedUtf16BeDecoder && _tdDecode) {
+      text = _ReflectApply(_tdDecode, _sharedUtf16BeDecoder, [bytes]) as string;
+    } else {
+      const start = bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff ? 2 : 0;
+      for (let i = start; i + 1 < bytes.length; i += 2) text += _StringFromCharCode((bytes[i] << 8) | bytes[i + 1]);
+    }
+  } else if (_sharedUtf8Decoder && _tdDecode) {
+    text = _ReflectApply(_tdDecode, _sharedUtf8Decoder, [bytes]) as string;
+  } else {
+    for (let i = 0; i < bytes.length; i++) text += _StringFromCharCode(bytes[i]);
+  }
+  const rawCompact = compactSvgInspectText(text);
+  if ((_ReflectApply(_StringIndexOf, rawCompact, ["<!entity"]) as number) >= 0) {
     return { ok: false, reason: "SVG payload contains XML entity declarations" };
   }
-  if ((_ReflectApply(_StringIndexOf, compact, ["data:"]) as number) >= 0) {
+  if ((_ReflectApply(_StringIndexOf, rawCompact, ["data:"]) as number) >= 0) {
     return { ok: false, reason: "SVG payload contains embedded data: URL" };
+  }
+  const stripped = stripXmlMarkupNoise(text);
+  if (stripped !== text) {
+    const strippedCompact = compactSvgInspectText(stripped);
+    if ((_ReflectApply(_StringIndexOf, strippedCompact, ["<!entity"]) as number) >= 0) {
+      return { ok: false, reason: "SVG payload contains XML entity declarations" };
+    }
+    if ((_ReflectApply(_StringIndexOf, strippedCompact, ["data:"]) as number) >= 0) {
+      return { ok: false, reason: "SVG payload contains embedded data: URL" };
+    }
   }
   return { ok: true };
 }
@@ -2835,16 +2958,28 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return seq as unknown as BlobPart[];
   };
 
+  const isXmlMimeType = (lowerMime: string): boolean =>
+    (_ReflectApply(_StringStartsWith, lowerMime, ["image/svg"]) as boolean) ||
+    lowerMime === "application/xml" ||
+    lowerMime === "text/xml" ||
+    lowerMime === "application/xhtml+xml" ||
+    (_ReflectApply(_StringIndexOf, lowerMime, ["+xml"]) as number) >= 0;
+
+  const isImageOrXmlMimeType = (rawMime: string): boolean => {
+    const lowerMime = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, rawMime, []), []) as string;
+    return (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) || isXmlMimeType(lowerMime);
+  };
+
   const classifyBlobHead = (
     headBytes: Uint8Array,
     mimeType: string,
   ): "safe" | "svg" | "raster" => {
     const lowerMime = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, mimeType, []), []) as string;
-    const isSvgMime = _ReflectApply(_StringStartsWith, lowerMime, ["image/svg"]) as boolean;
+    const isSvgOrXml = isXmlMimeType(lowerMime);
     const isNonSvgImageMime =
-      (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) && !isSvgMime;
+      (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) && !isSvgOrXml;
     if (isRasterImageSignature(headBytes)) return "raster";
-    if (isSvgMime || looksLikeSvgOrXml(headBytes)) return "svg";
+    if (isSvgOrXml || looksLikeSvgOrXml(headBytes)) return "svg";
     if (isNonSvgImageMime) return "raster";
     return "safe";
   };
@@ -2909,7 +3044,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
 
     if (hasNestedBlob) {
-      if (cleanParts.length === 1 && _ReflectApply(_WeakSetHas, blobRasterSafe, [cleanParts[0] as object])) {
+      // Do not propagate "safe" from a nested Blob when retyped to an image/ or XML MIME type,
+      // because an untyped Blob that bypassed SVG/raster sniffing could otherwise be retyped to image/svg+xml.
+      if (
+        !isImageOrXmlMimeType(mimeType) &&
+        cleanParts.length === 1 &&
+        _ReflectApply(_WeakSetHas, blobRasterSafe, [cleanParts[0] as object])
+      ) {
         return { cleanParts, verdict: "safe" };
       }
       if (cleanParts.length === 1 && _ReflectApply(_WeakSetHas, blobRasterBlocked, [cleanParts[0] as object])) {
@@ -3084,9 +3225,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                     ? [s]
                     : [];
             const sliced = _ReflectApply(_blobSlice, this, fwd) as Blob;
-            const retypedImage =
-              ct !== undefined &&
-              (_ReflectApply(_StringStartsWith, _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, ct, []), []), ["image/"]) as boolean);
+            const retypedImage = ct !== undefined && isImageOrXmlMimeType(ct);
             if (
               sliced &&
               typeof sliced === "object" &&
@@ -4185,6 +4324,132 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       });
     }
 
+    // Removing `width`/`height` attributes from an HTMLCanvasElement resets the dimension to
+    // the HTML spec default (300x150), reallocating the backing store; account for it in graphicsBudget.
+    const defaultCanvasDimStr = (attrName: string): string => {
+      const lower = _ReflectApply(_StringToLowerCase, attrName, []) as string;
+      return lower === "height" ? "150" : "300";
+    };
+    const origHasAttr = _ObjectGetOwnPropertyDescriptor(elemProto, "hasAttribute")?.value as
+      | ((name: string) => boolean)
+      | undefined;
+
+    const raDesc = _ObjectGetOwnPropertyDescriptor(elemProto, "removeAttribute");
+    if (raDesc && typeof raDesc.value === "function" && raDesc.configurable !== false) {
+      const origRemoveAttr = raDesc.value as (name: string) => void;
+      _ObjectDefineProperty(elemProto, "removeAttribute", {
+        configurable: false,
+        writable: false,
+        enumerable: true,
+        value(this: Element, name: string) {
+          const nameStr = _String(name);
+          if (isNativeCanvas(this) && isCanvasDimAttr(nameStr)) {
+            const update = prepareCanvasAttrBudget(this, nameStr, defaultCanvasDimStr(nameStr));
+            try {
+              const res = _ReflectApply(origRemoveAttr, this, [nameStr]);
+              update.commit();
+              return res;
+            } catch (err) {
+              update.rollback();
+              throw err;
+            }
+          }
+          return _ReflectApply(origRemoveAttr, this, [nameStr]);
+        },
+      });
+    }
+
+    const raNsDesc = _ObjectGetOwnPropertyDescriptor(elemProto, "removeAttributeNS");
+    if (raNsDesc && typeof raNsDesc.value === "function" && raNsDesc.configurable !== false) {
+      const origRemoveAttrNS = raNsDesc.value as (ns: string | null, localName: string) => void;
+      _ObjectDefineProperty(elemProto, "removeAttributeNS", {
+        configurable: false,
+        writable: false,
+        enumerable: true,
+        value(this: Element, ns: string | null, localName: string) {
+          const nsStr = ns == null ? null : _String(ns);
+          const nameStr = _String(localName);
+          if (isNativeCanvas(this) && !nsStr && isCanvasDimAttr(nameStr)) {
+            const update = prepareCanvasAttrBudget(this, nameStr, defaultCanvasDimStr(nameStr));
+            try {
+              const res = _ReflectApply(origRemoveAttrNS, this, [nsStr, nameStr]);
+              update.commit();
+              return res;
+            } catch (err) {
+              update.rollback();
+              throw err;
+            }
+          }
+          return _ReflectApply(origRemoveAttrNS, this, [nsStr, nameStr]);
+        },
+      });
+    }
+
+    const ranDesc = _ObjectGetOwnPropertyDescriptor(elemProto, "removeAttributeNode");
+    if (ranDesc && typeof ranDesc.value === "function" && ranDesc.configurable !== false) {
+      const origRemoveAttrNode = ranDesc.value as (attr: Attr) => Attr;
+      _ObjectDefineProperty(elemProto, "removeAttributeNode", {
+        configurable: false,
+        writable: false,
+        enumerable: true,
+        value(this: Element, attr: Attr) {
+          const meta = isNativeCanvas(this) ? readNativeAttrMeta(attr) : null;
+          if (meta && meta.owner === this && !meta.ns && isCanvasDimAttr(meta.localName)) {
+            const update = prepareCanvasAttrBudget(this, meta.localName, defaultCanvasDimStr(meta.localName));
+            try {
+              const res = _ReflectApply(origRemoveAttrNode, this, [attr]);
+              update.commit();
+              return res;
+            } catch (err) {
+              update.rollback();
+              throw err;
+            }
+          }
+          return _ReflectApply(origRemoveAttrNode, this, [attr]);
+        },
+      });
+    }
+
+    const taDesc = _ObjectGetOwnPropertyDescriptor(elemProto, "toggleAttribute");
+    if (taDesc && typeof taDesc.value === "function" && taDesc.configurable !== false) {
+      const origToggleAttr = taDesc.value as (name: string, force?: boolean) => boolean;
+      _ObjectDefineProperty(elemProto, "toggleAttribute", {
+        configurable: false,
+        writable: false,
+        enumerable: true,
+        value(this: Element, name: string, force?: boolean) {
+          const nameStr = _String(name);
+          const hasForce = arguments.length >= 2 && force !== undefined;
+          const forceBool = hasForce ? Boolean(force) : undefined;
+          const fwd = hasForce ? [nameStr, forceBool] : [nameStr];
+          if (isNativeCanvas(this) && isCanvasDimAttr(nameStr)) {
+            let alreadyHas = true;
+            if (typeof origHasAttr === "function") {
+              try {
+                alreadyHas = Boolean(_ReflectApply(origHasAttr, this, [nameStr]));
+              } catch {
+                alreadyHas = true;
+              }
+            }
+            const willMutate = hasForce ? (forceBool ? !alreadyHas : alreadyHas) : true;
+            if (willMutate) {
+              // Both removing and setting to "" reset canvas width/height to 300/150 per HTML spec.
+              const update = prepareCanvasAttrBudget(this, nameStr, defaultCanvasDimStr(nameStr));
+              try {
+                const res = _ReflectApply(origToggleAttr, this, fwd);
+                update.commit();
+                return res;
+              } catch (err) {
+                update.rollback();
+                throw err;
+              }
+            }
+          }
+          return _ReflectApply(origToggleAttr, this, fwd);
+        },
+      });
+    }
+
     if (AttrCtor && origAttrValueDesc?.get && origAttrValueDesc.set && origAttrValueDesc.configurable !== false) {
       const origGet = origAttrValueDesc.get;
       const origSet = origAttrValueDesc.set;
@@ -4478,6 +4743,49 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                 update.rollback();
                 throw err;
               }
+            },
+          });
+        }
+      }
+      for (const method of ["removeNamedItem", "removeNamedItemNS"] as const) {
+        const desc = _ObjectGetOwnPropertyDescriptor(NamedNodeMap.prototype, method);
+        if (desc && typeof desc.value === "function" && desc.configurable !== false) {
+          const orig = desc.value as (...args: unknown[]) => Attr;
+          _ObjectDefineProperty(NamedNodeMap.prototype, method, {
+            configurable: false,
+            writable: false,
+            enumerable: true,
+            value(this: NamedNodeMap, arg0: unknown, arg1?: unknown) {
+              const canvasOwner = resolveNamedMapCanvas(this);
+              if (method === "removeNamedItem") {
+                const nameStr = _String(arg0);
+                if (canvasOwner && isCanvasDimAttr(nameStr)) {
+                  const update = prepareCanvasAttrBudget(canvasOwner, nameStr, defaultCanvasDimStr(nameStr));
+                  try {
+                    const res = _ReflectApply(orig, this, [nameStr]);
+                    update.commit();
+                    return res;
+                  } catch (err) {
+                    update.rollback();
+                    throw err;
+                  }
+                }
+                return _ReflectApply(orig, this, [nameStr]);
+              }
+              const nsStr = arg0 == null ? null : _String(arg0);
+              const nameStr = _String(arg1);
+              if (canvasOwner && !nsStr && isCanvasDimAttr(nameStr)) {
+                const update = prepareCanvasAttrBudget(canvasOwner, nameStr, defaultCanvasDimStr(nameStr));
+                try {
+                  const res = _ReflectApply(orig, this, [nsStr, nameStr]);
+                  update.commit();
+                  return res;
+                } catch (err) {
+                  update.rollback();
+                  throw err;
+                }
+              }
+              return _ReflectApply(orig, this, [nsStr, nameStr]);
             },
           });
         }

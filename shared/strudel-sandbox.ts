@@ -2842,24 +2842,33 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
   }
 
   // Ensure Object.prototype.then and Array.prototype.then are locked undefined before preventing extensions.
+  // Use an override-safe accessor so assigning `obj.then = ...` on ordinary objects/functions (e.g. regl's
+  // internal codegen) works in strict mode while prototype pollution (`Object.prototype.then = ...`) throws.
   for (const p of [objectProto, arrayProto]) {
     if (!p) continue;
     const thenDesc = _ObjectGetOwnPropertyDescriptor(p, "then");
-    if (!thenDesc) {
-      if (_ObjectIsExtensible(p)) {
-        _ObjectDefineProperty(p, "then", {
-          value: undefined,
-          writable: false,
-          configurable: false,
-          enumerable: false,
-        });
-      }
-    } else if (thenDesc.configurable !== false) {
+    if ((!thenDesc && _ObjectIsExtensible(p)) || (thenDesc && thenDesc.configurable !== false)) {
       _ObjectDefineProperty(p, "then", {
-        value: undefined,
-        writable: false,
         configurable: false,
         enumerable: false,
+        get() {
+          return undefined;
+        },
+        set(this: unknown, value: unknown) {
+          if (
+            this === null ||
+            (typeof this !== "object" && typeof this !== "function") ||
+            _ReflectApply(_SetHas, lockedProtos, [this])
+          ) {
+            throw new _TypeError("Cannot assign to read-only property 'then'.");
+          }
+          _ObjectDefineProperty(this, "then", {
+            value,
+            writable: true,
+            configurable: true,
+            enumerable: true,
+          });
+        },
       });
     }
   }

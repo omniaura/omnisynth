@@ -66,6 +66,15 @@ const _MessageEventOriginGet =
 const _MessageEventDataGet =
   typeof MessageEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "data")?.get : undefined;
 const _postMessage = parent.postMessage.bind(parent);
+// Unguessable per-frame capability token generated before any untrusted Hydra sketch runs.
+// Authenticates frame -> parent control messages so untrusted sketches cannot spoof `ready` or `result`.
+const FRAME_TOKEN = (() => {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, "0");
+  return hex;
+})();
 const MAX_HYDRA_DIM = MAX_SURFACE_DIM;
 const capDim = (v: unknown, fallback: number) => {
   const n = typeof v === "number" && _isFinite(v) ? v : fallback;
@@ -102,7 +111,7 @@ function initialReplyOrigin(): string {
   return "*";
 }
 let replyOrigin = initialReplyOrigin();
-const post = (value: Record<string, unknown>) => _postMessage({ channel: CHANNEL, ...value }, replyOrigin);
+const post = (value: Record<string, unknown>) => _postMessage({ channel: CHANNEL, token: FRAME_TOKEN, ...value }, replyOrigin);
 
 interface HydraSynth {
   [fn: string]: unknown;

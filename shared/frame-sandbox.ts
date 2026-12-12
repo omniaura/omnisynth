@@ -1242,9 +1242,17 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
     const orig = desc.value as (...args: unknown[]) => unknown;
     const isSiblingOp = method === "before" || method === "after" || method === "replaceWith";
+    const isVariadicDomStringOp =
+      method === "append" ||
+      method === "prepend" ||
+      method === "replaceChildren" ||
+      method === "before" ||
+      method === "after" ||
+      method === "replaceWith";
     const isChildOp =
       method === "appendChild" ||
       method === "insertBefore" ||
+      method === "moveBefore" ||
       method === "replaceChild" ||
       method === "removeChild" ||
       method === "append" ||
@@ -1255,6 +1263,17 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
       writable: false,
       enumerable: desc.enumerable ?? true,
       value(this: unknown) {
+        let forwarded: unknown[] | null = null;
+        if (isVariadicDomStringOp) {
+          // Coerce non-Node arguments once upfront to match WebIDL `(Node or DOMString)...`
+          // so custom `toString()` objects cannot bypass <style> CSS inspection or cause TOCTOU.
+          forwarded = [];
+          for (let i = 0; i < arguments.length; i++) {
+            const raw = arguments[i];
+            forwarded[i] = getNodeTypeSafe(raw) > 0 ? raw : _String(raw);
+          }
+        }
+        const effectiveArgs: ArrayLike<unknown> = forwarded ?? arguments;
         if (
           method !== "removeChild" &&
           method !== "remove" &&
@@ -1262,38 +1281,54 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
           method !== "deleteContents" &&
           method !== "extractContents"
         ) {
-          const checkCount = checkAllArgs ? arguments.length : arguments.length > 0 ? 1 : 0;
+          const checkCount = checkAllArgs ? effectiveArgs.length : effectiveArgs.length > 0 ? 1 : 0;
           for (let i = 0; i < checkCount; i++) {
-            assertNoBlockedNode(arguments[i]);
-            assertSafeInsertedStyleSubtree(arguments[i]);
+            assertNoBlockedNode(effectiveArgs[i]);
+            assertSafeInsertedStyleSubtree(effectiveArgs[i]);
           }
         }
         if (isChildOp) {
           if (method === "removeChild") {
-            if (arguments.length > 0) {
-              validateContainingStyles(this, true, "removeChild", arguments[0], []);
+            if (effectiveArgs.length > 0) {
+              validateContainingStyles(this, true, "removeChild", effectiveArgs[0], []);
             }
           } else {
             const inserted: unknown[] = [];
-            if (method === "appendChild" || method === "insertBefore" || method === "replaceChild") {
-              if (arguments.length > 0) inserted[0] = arguments[0];
+            if (method === "appendChild" || method === "insertBefore" || method === "moveBefore" || method === "replaceChild") {
+              if (effectiveArgs.length > 0) inserted[0] = effectiveArgs[0];
             } else {
-              for (let i = 0; i < arguments.length; i++) inserted[i] = arguments[i];
+              for (let i = 0; i < effectiveArgs.length; i++) inserted[i] = effectiveArgs[i];
             }
-            const ref = method === "insertBefore" || method === "replaceChild" ? arguments[1] : null;
-            validateContainingStyles(this, true, method, ref, inserted);
+            const ref =
+              method === "insertBefore" || method === "moveBefore" || method === "replaceChild"
+                ? effectiveArgs[1]
+                : null;
+            validateContainingStyles(
+              this,
+              true,
+              method === "moveBefore" ? "insertBefore" : method,
+              ref,
+              inserted,
+            );
           }
         } else if (isSiblingOp) {
           const parent = getParentElementSafe(this);
           if (parent) {
             const inserted: unknown[] = [];
-            for (let i = 0; i < arguments.length; i++) inserted[i] = arguments[i];
+            for (let i = 0; i < effectiveArgs.length; i++) inserted[i] = effectiveArgs[i];
             validateContainingStyles(parent, true, method, this, inserted);
           }
         } else if (method === "remove") {
           const parent = getParentElementSafe(this);
           if (parent) {
             validateContainingStyles(parent, true, "replaceWith", this, []);
+          }
+        } else if (method === "adoptNode") {
+          if (effectiveArgs.length > 0) {
+            const parent = getParentElementSafe(effectiveArgs[0]);
+            if (parent) {
+              validateContainingStyles(parent, true, "replaceWith", effectiveArgs[0], []);
+            }
           }
         } else if (method === "insertNode") {
           if (!origRangeStartContainerGet || !origRangeStartOffsetGet) {
@@ -1501,7 +1536,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
           }
           return _ReflectApply(orig, this, [posStr, dataStr]);
         }
-        return _ReflectApply(orig, this, arguments);
+        return _ReflectApply(orig, this, forwarded ?? arguments);
       },
     });
   };
@@ -1520,6 +1555,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     guardInsertion(Element.prototype, "replaceWith", true);
     guardInsertion(Element.prototype, "remove", false);
     guardInsertion(Element.prototype, "replaceChildren", true);
+    guardInsertion(Element.prototype, "moveBefore", false);
     guardInsertion(Element.prototype, "insertAdjacentElement", true);
     guardInsertion(Element.prototype, "insertAdjacentText", false);
   }
@@ -1533,6 +1569,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     guardInsertion(DocumentType.prototype, "after", true);
     guardInsertion(DocumentType.prototype, "before", true);
     guardInsertion(DocumentType.prototype, "replaceWith", true);
+    guardInsertion(DocumentType.prototype, "remove", false);
   }
   if (typeof Range !== "undefined") {
     guardInsertion(Range.prototype, "insertNode", false);
@@ -1608,11 +1645,14 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     guardInsertion(Document.prototype, "append", true);
     guardInsertion(Document.prototype, "prepend", true);
     guardInsertion(Document.prototype, "replaceChildren", true);
+    guardInsertion(Document.prototype, "moveBefore", false);
+    guardInsertion(Document.prototype, "adoptNode", false);
   }
   if (typeof DocumentFragment !== "undefined") {
     guardInsertion(DocumentFragment.prototype, "append", true);
     guardInsertion(DocumentFragment.prototype, "prepend", true);
     guardInsertion(DocumentFragment.prototype, "replaceChildren", true);
+    guardInsertion(DocumentFragment.prototype, "moveBefore", false);
   }
   if (activeServiceWorkerController) {
     throw new _Error(`Active ServiceWorker controls ${label}; refusing to run untrusted code.`);

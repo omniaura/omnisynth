@@ -1030,6 +1030,8 @@ test("lockSandboxBuiltins seals Object/Array/Map/Set/WeakRef/Promise/Function/it
       objProtoToString: blocked(() => { Object.prototype.toString = () => "pwn"; }),
       objProtoHasOwn: blocked(() => { Object.prototype.hasOwnProperty = () => false; }),
       objProtoThen: blocked(() => { Object.prototype.then = () => {}; }),
+      arrProtoThen: blocked(() => { Array.prototype.then = () => {}; }),
+      fnProtoThen: blocked(() => { Function.prototype.then = () => {}; }),
       arrProtoForEach: blocked(() => { Array.prototype.forEach = () => {}; }),
       arrProtoPush: blocked(() => { Array.prototype.push = () => 0; }),
       arrProtoToString: blocked(() => { Array.prototype.toString = () => "pwn"; }),
@@ -1063,20 +1065,21 @@ test("lockSandboxBuiltins seals Object/Array/Map/Set/WeakRef/Promise/Function/it
       setIterNext: blocked(() => { Object.getPrototypeOf(new Set().values()).next = () => ({ done: true }); }),
     };
 
-    // 2. Override-safety: normal objects, arrays, and functions can still assign own toString/valueOf/constructor.
+    // 2. Override-safety: normal objects, arrays, and functions can still assign own toString/valueOf/constructor/then.
     const plain = {};
     plain.toString = () => "custom-plain";
     plain.valueOf = () => 7;
     const fn = () => 1;
     fn.toString = () => "custom-fn";
+    fn.then = () => "custom-then";
     const arr = [1, 2];
     arr.toString = () => "custom-arr";
 
     ({
       checks,
-      overridePlain: plain.toString() === "custom-plain" && plain.valueOf() === 7,
-      overrideFn: fn.toString() === "custom-fn",
-      overrideArr: arr.toString() === "custom-arr",
+      overridePlain: plain.toString() === "custom-plain" && plain.valueOf() === 7 && plain.then === undefined,
+      overrideFn: fn.toString() === "custom-fn" && fn.then() === "custom-then",
+      overrideArr: arr.toString() === "custom-arr" && arr.then === undefined,
     });
     `,
     realm,

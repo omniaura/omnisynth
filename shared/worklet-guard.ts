@@ -262,7 +262,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     // Paren stack entries: "control" | "for" | "block-header" | "fn-expr-params" | "expr"
     const parenStack: Record<number, string> = _ObjectCreate(null);
     let parenLen = 0;
-    const forHasSemi: Record<number, boolean> = _ObjectCreate(null);
+    const forCanBeOf: Record<number, boolean> = _ObjectCreate(null);
     const forBaseDepth: Record<number, number> = _ObjectCreate(null);
     // Depths of pending `ClassExpression` headers whose opening `{` begins an expression class body.
     const classExprStack: Record<number, number> = _ObjectCreate(null);
@@ -656,19 +656,25 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const word = sub(start, i);
         pushTok("ident", word, curDepth, start, i);
         const prevWasMember = prevKind === "punct" && (prevValue === "." || prevValue === "#");
+        const inForHeader =
+          parenLen > 0 &&
+          parenStack[parenLen - 1] === "for" &&
+          braceLen + bracketDepth === forBaseDepth[parenLen - 1];
         const isForOf =
           !prevWasMember &&
           word === "of" &&
-          parenLen > 0 &&
-          parenStack[parenLen - 1] === "for" &&
-          !forHasSemi[parenLen - 1] &&
-          braceLen + bracketDepth === forBaseDepth[parenLen - 1] &&
+          inForHeader &&
+          forCanBeOf[parenLen - 1] === true &&
           ((prevKind === "ident" &&
-            prevValue !== "var" &&
-            prevValue !== "let" &&
-            prevValue !== "const" &&
-            prevValue !== "await") ||
+            (prevWasMemberIdent ||
+              (prevValue !== "var" &&
+                prevValue !== "let" &&
+                prevValue !== "const" &&
+                !EXPR_KEYWORDS[prevValue]))) ||
             (prevKind === "punct" && (prevValue === "]" || prevValue === "}" || prevValue === ")")));
+        if (inForHeader && (isForOf || (!prevWasMember && EXPR_KEYWORDS[word] && word !== "new"))) {
+          forCanBeOf[parenLen - 1] = false;
+        }
         const isExportDefault = !prevWasMember && word === "default" && prevWasExport;
         const isFnExpr =
           !prevWasMember &&
@@ -861,7 +867,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         } else if (prevKind === "ident" && !prevWasMemberIdent) {
           if (prevWasFor || prevWasForAwait) {
             pKind = "for";
-            forHasSemi[parenLen] = false;
+            forCanBeOf[parenLen] = true;
             forBaseDepth[parenLen] = braceLen + bracketDepth;
           } else if (CONTROL_PAREN_KEYWORDS[prevValue]) {
             pKind = "control";
@@ -951,6 +957,9 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (c === 61 && i + 1 < len && ch(i + 1) === 62) {
         const start = i;
         i += 2;
+        if (parenLen > 0 && parenStack[parenLen - 1] === "for" && braceLen + bracketDepth === forBaseDepth[parenLen - 1]) {
+          forCanBeOf[parenLen - 1] = false;
+        }
         if (curDepth === 0) moduleDeclState = 0;
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
           if (varDeclState === 3) varDeclCanEnd = false;
@@ -970,6 +979,9 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         const op = c === 43 ? "++" : "--";
         i += 2;
+        if (parenLen > 0 && parenStack[parenLen - 1] === "for" && braceLen + bracketDepth === forBaseDepth[parenLen - 1]) {
+          forCanBeOf[parenLen - 1] = false;
+        }
         if (curDepth === 0) moduleDeclState = 0;
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
           if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
@@ -989,6 +1001,9 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (c === 46 && i + 2 < len && ch(i + 1) === 46 && ch(i + 2) === 46) {
         const start = i;
         i += 3;
+        if (parenLen > 0 && parenStack[parenLen - 1] === "for" && braceLen + bracketDepth === forBaseDepth[parenLen - 1]) {
+          forCanBeOf[parenLen - 1] = false;
+        }
         if (curDepth === 0) moduleDeclState = 0;
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
           if (varDeclState === 3) varDeclCanEnd = false;
@@ -1007,6 +1022,9 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (c === 63 && i + 1 < len && ch(i + 1) === 63) {
         const start = i;
         i += 2;
+        if (parenLen > 0 && parenStack[parenLen - 1] === "for" && braceLen + bracketDepth === forBaseDepth[parenLen - 1]) {
+          forCanBeOf[parenLen - 1] = false;
+        }
         if (curDepth === 0) moduleDeclState = 0;
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
           if (varDeclState === 3) varDeclCanEnd = false;
@@ -1073,11 +1091,17 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           varDeclCanEnd = false;
         }
       }
+      if (
+        parenLen > 0 &&
+        parenStack[parenLen - 1] === "for" &&
+        braceLen + bracketDepth === forBaseDepth[parenLen - 1] &&
+        c !== 46 /* . */ &&
+        c !== 35 /* # */
+      ) {
+        forCanBeOf[parenLen - 1] = false;
+      }
       const nextFnHeader = c === 42 && fnExprHeader === 1 ? 2 : 0;
       if (c === 59) {
-        if (parenLen > 0 && parenStack[parenLen - 1] === "for" && braceLen + bracketDepth === forBaseDepth[parenLen - 1]) {
-          forHasSemi[parenLen - 1] = true;
-        }
         pruneClassExprDepth(curDepth);
       } else if (c === 63) {
         ternaryStack[curDepth] = (ternaryStack[curDepth] || 0) + 1;
@@ -1331,6 +1355,23 @@ export function installWorkletAddModuleGuard(
   const _ObjectDefineProperty = Object.defineProperty;
   const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+
+  // Check for Worklet/AudioWorklet before probing fetch/Response/Headers so non-browser
+  // realms (e.g. Node 22 where `Response`/`Headers` are lazy getters that instantiate
+  // undici's llhttp WASM) return early after `WebAssembly` has been disabled.
+  const workletProto =
+    typeof (globalThis as { Worklet?: { prototype?: object } }).Worklet === "function"
+      ? (globalThis as unknown as { Worklet: { prototype: object } }).Worklet.prototype
+      : undefined;
+  const audioWorkletProto = typeof AudioWorklet !== "undefined" ? AudioWorklet.prototype : undefined;
+  const primaryWorkletProto = workletProto ?? audioWorkletProto;
+  if (!primaryWorkletProto) return;
+
+  const addDesc =
+    _ObjectGetOwnPropertyDescriptor(primaryWorkletProto, "addModule") ??
+    (audioWorkletProto ? _ObjectGetOwnPropertyDescriptor(audioWorkletProto, "addModule") : undefined);
+  if (!addDesc || typeof addDesc.value !== "function" || addDesc.configurable === false) return;
+
   const _ReflectApply = Reflect.apply;
   const _SymbolIterator = Symbol.iterator;
   const _Set = Set;
@@ -1420,19 +1461,6 @@ export function installWorkletAddModuleGuard(
     typeof Uint8Array !== "undefined"
       ? _ObjectGetOwnPropertyDescriptor(_ObjectGetPrototypeOf(Uint8Array.prototype), "byteLength")?.get
       : undefined;
-
-  const workletProto =
-    typeof (globalThis as { Worklet?: { prototype?: object } }).Worklet === "function"
-      ? (globalThis as unknown as { Worklet: { prototype: object } }).Worklet.prototype
-      : undefined;
-  const audioWorkletProto = typeof AudioWorklet !== "undefined" ? AudioWorklet.prototype : undefined;
-  const primaryWorkletProto = workletProto ?? audioWorkletProto;
-  if (!primaryWorkletProto) return;
-
-  const addDesc =
-    _ObjectGetOwnPropertyDescriptor(primaryWorkletProto, "addModule") ??
-    (audioWorkletProto ? _ObjectGetOwnPropertyDescriptor(audioWorkletProto, "addModule") : undefined);
-  if (!addDesc || typeof addDesc.value !== "function" || addDesc.configurable === false) return;
 
   const origAdd = addDesc.value as (url: string, options?: WorkletOptions) => Promise<void>;
   const label = opts.label ?? "this sandboxed frame";

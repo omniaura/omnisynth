@@ -79,20 +79,22 @@ const _PageTransitionPersistedGet =
   typeof PageTransitionEvent !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(PageTransitionEvent.prototype, "persisted")?.get
     : undefined;
+const _postMessage = parent.postMessage.bind(parent);
+// Unguessable per-frame capability token generated before any untrusted Strudel code runs.
+// Authenticates frame -> parent replies, meter updates, and disposal acks.
+const FRAME_TOKEN = (() => {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, "0");
+  return hex;
+})();
 
 installUntrustedFrameSandbox({ label: "the Strudel frame", extraBlockedGlobals: ["initStrudel"] });
 installGraphicsAllocationGuards();
 installAudioAllocationGuards({ blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS });
-// Prevent untrusted code from poisoning Object.prototype.then / Array.prototype.then to hijack
-// or hang Promise assimilation inside @strudel/web or frame command handling.
-for (const proto of [Object.prototype, Array.prototype]) {
-  _ObjectDefineProperty(proto, "then", {
-    value: undefined,
-    writable: false,
-    configurable: false,
-    enumerable: false,
-  });
-}
+// `lockSandboxBuiltins()` below installs override-safe `Object.prototype.then` / `Array.prototype.then`
+// locks before signaling `ready` or evaluating any untrusted Strudel code.
 
 class PatternSafetyError extends Error {
   constructor(message: string) {
@@ -228,7 +230,8 @@ let commands: Promise<void> = _PromiseResolve();
 let replyOrigin = initialReplyOrigin();
 let lastRejectedCps: number | null = null;
 let replHandle: Awaited<ReturnType<typeof initStrudel>> | null = null;
-const message = (value: Record<string, unknown>) => parent.postMessage({ channel: "omnisynth-strudel", operation: generation, ...value }, replyOrigin);
+const message = (value: Record<string, unknown>) =>
+  _postMessage({ channel: "omnisynth-strudel", token: FRAME_TOKEN, operation: generation, ...value }, replyOrigin);
 const state = () => ({ playing, error, events, audioContext: getAudioContext().state });
 
 const MAX_PROTO_CHAIN_DEPTH = 64;

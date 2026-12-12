@@ -1141,7 +1141,20 @@ function parseEsdsAudioConfig(
       } else if (tag === 0x04 /* DecoderConfigDescrTag */ && bodyStart + 13 <= bodyEnd) {
         objectTypeIndication = b[bodyStart];
         if (objectTypeIndication === 0x69 || objectTypeIndication === 0x6b) {
-          parsedSamplesPerPacket = _MathMax(parsedSamplesPerPacket ?? 0, 1152);
+          // MPEG-1/2 Audio (MP3-in-MP4): MPEG-2.5 frames can decode down to 8 kHz stereo;
+          // apply a conservative 8 kHz floor so a forged stsd sampleRate cannot bypass resampling budgets.
+          parsedSamplesPerPacket = _MathMax(parsedSamplesPerPacket ?? 0, 2304);
+          parsedSr = parsedSr !== undefined ? _MathMin(parsedSr, 8000) : 8000;
+          parsedChannels = _MathMax(parsedChannels ?? 0, 2);
+        } else if (
+          objectTypeIndication !== 0x40 &&
+          objectTypeIndication !== 0x66 &&
+          objectTypeIndication !== 0x67 &&
+          objectTypeIndication !== 0x68
+        ) {
+          // Fail closed on unparsed ESDS codecs (e.g. Vorbis 0xdd, Opus-in-esds 0xad, etc.)
+          // whose real channel count, frame size, and sample rate are hidden inside codec headers.
+          return false;
         }
         if (!scanDescriptors(bodyStart + 13, bodyEnd, depth + 1)) return false;
       } else if (tag === 0x05 /* DecSpecificInfoTag */ && bodyStart < bodyEnd) {
@@ -1184,6 +1197,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     pcmBytesPerSample: number;
     stsdOverflow: boolean;
     stsdInvalid: boolean;
+    hasUnknownFourcc: boolean;
   };
   const tracks: TrackInfo[] = [];
 
@@ -1257,6 +1271,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           pcmBytesPerSample: 0,
           stsdOverflow: false,
           stsdInvalid: false,
+          hasUnknownFourcc: false,
         };
         if (!walkBoxes(bodyStart, bodyEnd, depth + 1, curTrack)) return false;
         if (
@@ -1447,21 +1462,30 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
                 track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 2048);
+                track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
               }
             } else if (isOpus) {
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 5760);
+              track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 48000) : 48000;
               if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
             } else if (isFlac) {
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
                 track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 65535);
+                track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
               }
             } else if (isAlac) {
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 4096);
-              if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
+              if (!codecHasExplicitCh) {
+                track.channels = _MathMax(track.channels, 8);
+                track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
+              }
             } else if (isAc3) {
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1536);
-              if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
+              if (!codecHasExplicitCh) {
+                track.channels = _MathMax(track.channels, 8);
+                track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
+              }
             } else if (isMp3) {
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1152);
               if (!codecHasExplicitCh) {
@@ -1472,8 +1496,12 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 2304);
               }
             } else {
+              track.hasUnknownFourcc = true;
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 4096);
-              if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
+              if (!codecHasExplicitCh) {
+                track.channels = _MathMax(track.channels, 8);
+                track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
+              }
             }
             entryPos = entryEnd;
           }
@@ -1552,6 +1580,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     }
     if (curTrack.stsdInvalid) {
       return { ok: false, reason: "MP4 audio track has invalid sample description box" };
+    }
+    if (curTrack.hasUnknownFourcc) {
+      return { ok: false, reason: "MP4 audio track uses an unsupported codec entry" };
     }
     if (curTrack.elstTicks > 0 && mvhdTimescale <= 0) {
       return { ok: false, reason: "MP4 edit list missing movie timescale" };

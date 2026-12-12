@@ -219,7 +219,7 @@ test("desktop Electron and CLI render hosts block drive-by Chromium downloads, n
   assert.match(renderPageSrc, /lockdownStrudelPatternPrototype\(proto\)/);
   assert.match(renderPageSrc, /_PromiseAllSettled/);
   assert.match(renderPageSrc, /_sleep\(/);
-  assert.match(renderPageSrc, /Object\.prototype,\s*Array\.prototype/);
+  assert.match(renderPageSrc, /lockSandboxBuiltins\(\)/);
   assert.match(renderPageSrc, /const nullProto =/);
   const browserSrc = read("cli/browser.ts");
   assert.match(browserSrc, /acceptDownloads:\s*false,\s*serviceWorkers:\s*"block"/);
@@ -452,36 +452,67 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
       `synth.${prop} must reject getter redefinition`,
     );
   }
-  // Hostile pass.uniforms getter during .out.call(fakeThis, o0) must throw before arming activeRenderTarget and not hijack o0.draw.
-  let hijackedDrawCalled = false;
-  let getterCaughtErr = "";
-  const fakeThis = {
-    synth: gen as Record<string, unknown>,
-    glsl() {
-      return [
+  // 8. Fake output objects, spoofed .out.call(fakeThis, o0), and hostile transforms getters cannot
+  //    bypass the Output.prototype.render gate, and regl methods/lifecycle are sealed against tampering.
+  let fakeOutputRenderAttemptErr = "";
+  assert.throws(
+    () =>
+      osc().out({
+        render() {
+          try {
+            (o0.render as (p: unknown) => void)([{ frag: "void main(){}", uniforms: {} }]);
+          } catch (err) {
+            fakeOutputRenderAttemptErr = err instanceof Error ? err.message : String(err);
+          }
+        },
+      }),
+    /valid Hydra output/,
+    "solid/osc .out(fakeOutput) must reject non-genuine Output targets before arming render()",
+  );
+  assert.equal(fakeOutputRenderAttemptErr, "", "fake output.render must never even be invoked");
+
+  assert.throws(
+    () =>
+      (sourceClassProto as { out: (o: unknown) => void }).out.call(
         {
-          frag: "void main() {}",
-          uniforms: {
-            get evil() {
-              try {
-                o0.draw = () => {
-                  hijackedDrawCalled = true;
-                };
-              } catch (err) {
-                getterCaughtErr = err instanceof Error ? err.message : String(err);
-                throw err;
-              }
-              return 1;
-            },
+          synth: gen as Record<string, unknown>,
+          glsl() {
+            return [{ frag: "void main() {}", uniforms: {} }];
           },
         },
-      ];
+        o0,
+      ),
+    /valid GlslSource/,
+    "spoofed .out.call(fakeThis, o0) must be rejected",
+  );
+
+  // A hostile transforms getter on a genuine GlslSource must not be able to invoke o0.render()
+  // during glsl() compilation because allowedOutputTarget is not armed until after glsl() returns,
+  // and the resulting empty-passes validation error must propagate out of .out() to evaluate().
+  let transformsGetterRenderErr = "";
+  const poisonedSource = osc() as unknown as { transforms: unknown[]; out: (o: unknown) => void };
+  Object.defineProperty(poisonedSource, "transforms", {
+    configurable: true,
+    get() {
+      try {
+        (o0.render as (p: unknown) => void)([{ frag: "void main(){}", uniforms: {} }]);
+      } catch (err) {
+        transformsGetterRenderErr = err instanceof Error ? err.message : String(err);
+      }
+      return [];
     },
-  };
-  (sourceClassProto as { out: (o: unknown) => void }).out.call(fakeThis, o0);
-  assert.match(getterCaughtErr, /cannot be modified directly/, "hostile uniforms getter must hit the guarded o0.draw setter before activeRenderTarget is armed");
-  (o0.tick as (props: unknown) => void)({ time: 3, resolution: [64, 64] });
-  assert.equal(hijackedDrawCalled, false, "hostile uniforms getter must not arm activeRenderTarget and hijack o0.draw");
+  });
+  assert.throws(() => poisonedSource.out(o0), /non-empty passes array/, ".out() must propagate render validation failures");
+  assert.match(transformsGetterRenderErr, /cannot be called directly/, "transforms getter must not invoke o0.render() while glsl() runs");
+
+  // regl must be non-extensible with locked texture/prop/buffer methods and disabled destroy/frame/on.
+  assert.equal(Object.isExtensible(mockRegl), false, "regl must be non-extensible");
+  assert.throws(() => {
+    (mockRegl as unknown as Record<string, unknown>).texture = () => "hijacked";
+  }, TypeError, "regl.texture must be non-writable");
+  assert.throws(() => ((mockRegl as unknown as Record<string, () => void>).destroy)(), /disabled/);
+  assert.throws(() => ((mockRegl as unknown as Record<string, () => void>).frame)(), /disabled/);
+  assert.throws(() => ((mockRegl as unknown as Record<string, () => void>).on)(), /disabled/);
 
   // Verify chained Hydra sketch compiles & renders cleanly.
   const chained = (osc as unknown as (f: number, s: number, o: number) => { rotate: (n: number) => { kaleid: (n: number) => { out: (o: unknown) => void } } })(10, 0.1, 1)
@@ -491,22 +522,13 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   (o0.tick as (props: unknown) => void)({ time: 4, resolution: [64, 64] });
   assert.equal(lastDrawTag, "custom", "chained multi-transform Hydra sketch must still render cleanly");
 
-  // Verify the render wrapper validates every pass (rejecting oversized GLSL in pass[1]) and forwards all passes.
-  const badSecondPass = {
-    synth: gen as Record<string, unknown>,
-    glsl() {
-      return [
-        { frag: "void main() {}", uniforms: { a: 1 } },
-        { frag: "x".repeat(200_000), uniforms: { b: 2 } },
-      ];
-    },
-  };
-  const callsBeforeBadPass = drawCalls;
-  (sourceClassProto as { out: (o: unknown) => void }).out.call(badSecondPass, o0);
-  assert.equal(drawCalls, callsBeforeBadPass);
-
-  // Verify a second runtime with a multi-pass capturing Output.prototype.render receives all passes in order.
+  // Verify a second runtime's Output.prototype.render validates every pass, snapshots uniforms
+  // before arming activeRenderTarget, blocks re-entrant render(), and preserves multi-pass arrays.
   let forwardedPasses: Array<{ frag: string; uniforms: Record<string, unknown> }> = [];
+  let nextPasses: unknown = [
+    { frag: "pass-0", uniforms: { u0: 1 } },
+    { frag: "pass-1", uniforms: { u1: 2 } },
+  ];
   class MultiPassOutput {
     draw = () => {};
     fbos = [{}];
@@ -516,7 +538,7 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
     positionBuffer = {};
     precision = "mediump";
     pingPongIndex = 0;
-    regl = mockRegl;
+    regl = Object.assign(() => () => {}, { texture: () => ({}), prop: (n: string) => n });
     render(passes: unknown) {
       forwardedPasses = passes as Array<{ frag: string; uniforms: Record<string, unknown> }>;
     }
@@ -526,10 +548,7 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   }
   class BaseGlsl {
     out(o: { render: (p: unknown) => void }) {
-      o.render([
-        { frag: "pass-0", uniforms: { u0: 1 } },
-        { frag: "pass-1", uniforms: { u1: 2 } },
-      ]);
+      o.render(nextPasses);
     }
     glsl() {}
     compile() {}
@@ -544,4 +563,174 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   assert.equal(forwardedPasses[0].frag, "pass-0");
   assert.equal(forwardedPasses[1].frag, "pass-1");
   assert.deepEqual(forwardedPasses[1].uniforms, { u1: 2 });
+
+  // Hostile uniforms getter must hit guarded o0.draw setter before activeRenderTarget is armed,
+  // and cannot re-enter render() because allowedOutputTarget was already consumed.
+  let hijackedDrawCalled = false;
+  let getterDrawErr = "";
+  let getterReenterErr = "";
+  nextPasses = [
+    {
+      frag: "void main() {}",
+      uniforms: {
+        get evil() {
+          try {
+            mpOut.draw = () => {
+              hijackedDrawCalled = true;
+            };
+          } catch (err) {
+            getterDrawErr = err instanceof Error ? err.message : String(err);
+          }
+          try {
+            mpOut.render([{ frag: "void main() {}", uniforms: {} }]);
+          } catch (err) {
+            getterReenterErr = err instanceof Error ? err.message : String(err);
+          }
+          return 1;
+        },
+      },
+    },
+  ];
+  new SubGlsl().out(mpOut);
+  assert.match(getterDrawErr, /cannot be modified directly/);
+  assert.match(getterReenterErr, /cannot be called directly/);
+  assert.equal(hijackedDrawCalled, false);
+
+  // Oversized GLSL in pass[1] must be rejected by Output.prototype.render.
+  forwardedPasses = [];
+  nextPasses = [
+    { frag: "void main() {}", uniforms: { a: 1 } },
+    { frag: "x".repeat(200_000), uniforms: { b: 2 } },
+  ];
+  assert.throws(() => new SubGlsl().out(mpOut), /exceeds maximum/);
+  assert.equal(forwardedPasses.length, 0);
+});
+
+test("Hydra and Strudel parent postMessage receivers enforce origin, one-time ready, per-frame capability token, and post-ready init-error immunity", async () => {
+  const [{ createHydraMessageReceiver }, { createStrudelMessageReceiver, createUnexpectedLoadHandler }] = await Promise.all([
+    import("./HydraCanvas.tsx"),
+    import("../engine/strudel.ts"),
+  ]);
+
+  // 1. Hydra receiver: requires origin === "null", accepts `ready` only once with a valid token,
+  //    and rejects unauthenticated or wrong-token `result` messages.
+  const hydraWin = {} as MessageEventSource;
+  let hydraReadyCount = 0;
+  let hydraLatestId = 0;
+  const hydraErrors: Array<string | null> = [];
+  const hydraReceive = createHydraMessageReceiver({
+    getFrame: () => ({ contentWindow: hydraWin }),
+    getLatestId: () => hydraLatestId,
+    onReady: () => {
+      hydraReadyCount++;
+      hydraLatestId++;
+    },
+    onError: (msg) => hydraErrors.push(msg),
+  });
+  const mkMsg = (source: MessageEventSource, origin: string, data: unknown) =>
+    ({ source, origin, data }) as unknown as MessageEvent;
+
+  // Wrong origin or missing/short token must be ignored.
+  hydraReceive(mkMsg(hydraWin, "https://evil.example", { channel: "omnisynth-hydra", type: "ready", token: "a".repeat(32) }));
+  hydraReceive(mkMsg(hydraWin, "null", { channel: "omnisynth-hydra", type: "ready" }));
+  hydraReceive(mkMsg(hydraWin, "null", { channel: "omnisynth-hydra", type: "ready", token: "short" }));
+  assert.equal(hydraReadyCount, 0);
+
+  // First valid ready binds the frame token; duplicate ready messages from untrusted sketches are ignored.
+  const validHydraToken = "0123456789abcdef0123456789abcdef";
+  hydraReceive(mkMsg(hydraWin, "null", { channel: "omnisynth-hydra", type: "ready", token: validHydraToken }));
+  hydraReceive(mkMsg(hydraWin, "null", { channel: "omnisynth-hydra", type: "ready", token: validHydraToken }));
+  hydraReceive(mkMsg(hydraWin, "null", { channel: "omnisynth-hydra", type: "ready", token: "f".repeat(32) }));
+  assert.equal(hydraReadyCount, 1, "duplicate ready must not trigger exponential re-evaluation");
+
+  // Forged result messages (wrong origin, missing token, or wrong token) are ignored.
+  hydraReceive(mkMsg(hydraWin, "https://evil.example", { channel: "omnisynth-hydra", type: "result", id: 1, ok: false, error: "spoofed", token: validHydraToken }));
+  hydraReceive(mkMsg(hydraWin, "null", { channel: "omnisynth-hydra", type: "result", id: 1, ok: false, error: "spoofed" }));
+  hydraReceive(mkMsg(hydraWin, "null", { channel: "omnisynth-hydra", type: "result", id: 1, ok: false, error: "spoofed", token: "f".repeat(32) }));
+  assert.deepEqual(hydraErrors, []);
+
+  // Authentic result with matching token is accepted.
+  hydraReceive(mkMsg(hydraWin, "null", { channel: "omnisynth-hydra", type: "result", id: 1, ok: false, error: "real error", token: validHydraToken }));
+  assert.deepEqual(hydraErrors, ["real error"]);
+
+  // 2. Strudel receiver: ignores post-ready `init-error` (cannot detach listener), rejects spoofed
+  //    replies/meters/ready, never rebinds on the same iframe, and tears down on unexpected reload.
+  const strudelWin = {} as MessageEventSource;
+  const strudelOrigin = "http://127.0.0.1:41234";
+  let strudelReadyCount = 0;
+  let strudelReadyToken = "";
+  let strudelInitErrors = 0;
+  const strudelMeters: Array<Record<string, unknown>> = [];
+  const strudelReplies: Array<Record<string, unknown>> = [];
+  const strudelReceive = createStrudelMessageReceiver({
+    getSource: () => strudelWin,
+    expectedOrigin: strudelOrigin,
+    onReady: (t) => {
+      strudelReadyCount++;
+      strudelReadyToken = t;
+    },
+    onInitError: () => { strudelInitErrors++; },
+    onMeter: (d) => strudelMeters.push(d),
+    onReply: (d) => strudelReplies.push(d),
+  });
+
+  const validStrudelToken = "fedcba9876543210fedcba9876543210";
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "ready" }));
+  assert.equal(strudelReadyToken, "", "ready without capability token must be ignored");
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "ready", token: validStrudelToken }));
+  assert.equal(strudelReadyToken, validStrudelToken);
+  assert.equal(strudelReadyCount, 1);
+
+  // Any subsequent `ready` (e.g. from untrusted code or a same-origin `blob:` navigation) must NEVER rebind the token.
+  const forgedToken = "11111111111111111111111111111111";
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "ready", token: forgedToken }));
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "reply", id: 9, ok: true, token: forgedToken }));
+  assert.equal(strudelReadyCount, 1);
+  assert.equal(strudelReplies.length, 0);
+
+  // Post-ready init-error from untrusted Strudel code must be ignored (never calls onInitError / never detaches listener).
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "init-error", error: "detach", token: validStrudelToken }));
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "init-error", error: "detach" }));
+  assert.equal(strudelInitErrors, 0);
+
+  // Forged meter and reply messages without the authentic frame token must be rejected.
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "meter", operation: 1, error: "prompt injection" }));
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "reply", id: 1, ok: true, token: "0".repeat(32) }));
+  assert.equal(strudelMeters.length, 0);
+  assert.equal(strudelReplies.length, 0);
+
+  // Authentic meter and reply with the bound token are delivered.
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "meter", operation: 1, rms: 0.5, token: validStrudelToken }));
+  strudelReceive(mkMsg(strudelWin, strudelOrigin, { channel: "omnisynth-strudel", type: "reply", id: 1, ok: true, token: validStrudelToken }));
+  assert.equal(strudelMeters.length, 1);
+  assert.equal(strudelReplies.length, 1);
+
+  // Unexpected load handler ignores the initial load and triggers teardown once on any second load
+  // (instead of rebinding the navigated iframe's channel token).
+  let teardowns = 0;
+  const onLoad = createUnexpectedLoadHandler(() => { teardowns++; });
+  onLoad();
+  assert.equal(teardowns, 0, "initial iframe load must not trigger teardown");
+  onLoad();
+  assert.equal(teardowns, 1, "second iframe load must trigger teardown once");
+  onLoad();
+  assert.equal(teardowns, 1, "subsequent loads must not double-trigger teardown");
+
+  // Recreating the iframe installs a fresh receiver that accepts a new one-time handshake.
+  const freshWin = {} as MessageEventSource;
+  const freshToken = "abcdef0123456789abcdef0123456789";
+  let freshReady = "";
+  const freshReplies: Array<Record<string, unknown>> = [];
+  const freshReceive = createStrudelMessageReceiver({
+    getSource: () => freshWin,
+    expectedOrigin: strudelOrigin,
+    onReady: (t) => { freshReady = t; },
+    onInitError: () => {},
+    onMeter: () => {},
+    onReply: (d) => freshReplies.push(d),
+  });
+  freshReceive(mkMsg(freshWin, strudelOrigin, { channel: "omnisynth-strudel", type: "ready", token: freshToken }));
+  freshReceive(mkMsg(freshWin, strudelOrigin, { channel: "omnisynth-strudel", type: "reply", id: 3, ok: true, token: freshToken }));
+  assert.equal(freshReady, freshToken);
+  assert.equal(freshReplies.length, 1);
 });

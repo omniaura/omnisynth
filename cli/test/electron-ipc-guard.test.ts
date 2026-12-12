@@ -6730,6 +6730,8 @@ test("graphics-budget blocks text/css Blobs, blob: stylesheets, unbudgeted trans
   assert.equal(inspectSvgPayload(new TextEncoder().encode(hugeXmlDecl), "image/svg+xml").ok, false);
   const validPaddedXml = `<?xml version="1.0"${" ".repeat(600)}encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg"/>`;
   assert.equal(inspectSvgPayload(new TextEncoder().encode(validPaddedXml), "image/svg+xml").ok, true);
+  const xmlInComment = `<!-- <?xml --><svg xmlns="http://www.w3.org/2000/svg"/>`;
+  assert.equal(inspectSvgPayload(new TextEncoder().encode(xmlInComment), "image/svg+xml").ok, true);
 
   // 4. Runtime sandbox check in isolated Node subprocess: text/css Blob inspection, <link href="blob:...">,
   //    ImageBitmapRenderingContext.transferFromImageBitmap budget retention, and CanvasPattern createPattern budget.
@@ -6963,6 +6965,12 @@ test("audio-budget rejects MP3/ADTS polyglots and enforces DelayNode channelCoun
     assert.throws(() => new DelayNode(ctx, fnMaxOpts), /exceeds maximum/);
     // Non-object primitives must throw TypeError instead of bypassing option sanitization.
     assert.throws(() => new DelayNode(ctx, 123), TypeError);
+    // Explicit mode without channelCount must preserve Web Audio's native default channelCount (2) while billing >= 8 channels.
+    const beforeExplicit = budget.liveSamples();
+    const dExplicit = new DelayNode(ctx, { channelCountMode: "explicit" });
+    assert.equal(dExplicit.channelCountMode, "explicit");
+    assert.equal(dExplicit.channelCount, 2);
+    assert.equal(budget.liveSamples() - beforeExplicit, 1 * 48000 * DELAY_MIN_ACCOUNTED_CHANNELS);
     console.log("DELAY_MODE_OK");
   `;
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });

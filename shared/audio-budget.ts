@@ -3053,7 +3053,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           } else {
             clean.channelCountMode = "clamped-max";
           }
-          if (clean.channelCount === undefined && mode !== "max") {
+          if (clean.channelCount === undefined && mode === "clamped-max") {
             clean.channelCount = DELAY_MIN_ACCOUNTED_CHANNELS;
             chCount = DELAY_MIN_ACCOUNTED_CHANNELS;
           }

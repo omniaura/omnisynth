@@ -925,6 +925,12 @@ function inspectXmlDeclaredEncoding(text: string): { ok: true } | { ok: false; r
   const lower = _ReflectApply(_StringToLowerCase, head, []) as string;
   const xmlIdx = _ReflectApply(_StringIndexOf, lower, ["<?xml"]) as number;
   if (xmlIdx < 0) return { ok: true };
+  for (let prefixIdx = 0; prefixIdx < xmlIdx; prefixIdx++) {
+    const ch = _ReflectApply(_StringCharCodeAt, lower, [prefixIdx]) as number;
+    if (ch !== 0xfeff && ch !== 0x20 && ch !== 0x09 && ch !== 0x0a && ch !== 0x0d) {
+      return { ok: true };
+    }
+  }
   const closeIdx = _ReflectApply(_StringIndexOf, lower, ["?>", xmlIdx + 5]) as number;
   if (closeIdx < 0) {
     return { ok: false, reason: "SVG payload has oversized or unterminated XML declaration" };

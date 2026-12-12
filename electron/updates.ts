@@ -73,6 +73,8 @@ export function createUpdates(
     try {
       updater.setFeedURL({
         url: "https://github.com/omniaura/omnisynth/releases/latest/download/mac-arm64.json",
+        // Static JSONFILE mode consumes currentRelease + releases[].updateTo.
+        // https://github.com/electron/electron/blob/v42.11.18/shell/browser/auto_updater_mac.mm#L82-L89
         serverType: "json",
       });
       updater.checkForUpdates();

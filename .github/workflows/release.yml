@@ -36,6 +36,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # Existing stable history is mandatory. Never bootstrap from a
+          # missing latest release or a transient API failure.
           tag="$(gh release view --json tagName --jq .tagName)"
           node scripts/semantic-release.mjs "$tag" >> "$GITHUB_OUTPUT"
           echo "baseline=$tag" >> "$GITHUB_OUTPUT"

@@ -36,6 +36,11 @@ export function availableVersion(planned, reserved) {
   return version.join(".");
 }
 
+// Electron 42.11.18 serverType "json" calls initWithUpdateRequest:forVersion:
+// (shell/browser/auto_updater_mac.mm:82-89). This selects JSONFILE, whose
+// parser reads currentRelease then releases[i].updateTo. Flat responses are
+// for RELEASESERVER only. See the exact dependency pinned by Electron DEPS:
+// https://github.com/Squirrel/Squirrel.Mac/blob/0e5d146ba13101a1302d59ea6e6e0b3cace4ae38/Squirrel/SQRLUpdater.m#L263-L285
 export function feed(version, sha256, size, date) {
   parts(version);
   const url = `https://github.com/omniaura/omnisynth/releases/download/v${version}/OmniSynth-${version}-mac-arm64.zip`;

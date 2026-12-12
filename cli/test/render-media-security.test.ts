@@ -1732,6 +1732,22 @@ test("streaming DSP/master memory bounds, windowGrid min bar duration, maskingRu
   for (let i = 0; i < hot.length; i++) maxAbs = Math.max(maxAbs, Math.abs(hot[i]));
   assert.ok(maxAbs <= Math.pow(10, -1 / 20) + 1e-5, `Limiter peak ${maxAbs} exceeded -1 dBFS ceiling`);
 
+  // 2b. Limiter circular deque must keep a spare slot across > look+1 strictly decreasing peaks (increasing needJ).
+  const rampSr = 8000;
+  const rampLook = Math.max(1, Math.min(4096, Math.round(0.005 * rampSr))); // 40
+  const ramp = new Float32Array(rampLook * 4);
+  for (let i = 0; i < rampLook + 10; i++) {
+    ramp[i] = 2.0 - i * 0.015; // strictly decreasing peaks > ceiling => strictly increasing needJ
+  }
+  const rampEnv = new Float32Array(ramp.length).fill(1);
+  limit([ramp], rampSr, -1, rampEnv);
+  const rampCeiling = Math.pow(10, -1 / 20);
+  for (let i = 0; i < ramp.length; i++) {
+    assert.ok(Math.abs(ramp[i]) <= rampCeiling + 1e-5, `Ramp sample ${i} exceeded ceiling (${Math.abs(ramp[i])})`);
+  }
+  // At sample i = rampLook + 2, the minimum need in [i..i+rampLook] is need[i] = ceiling / ramp[i], NOT the expired need[0].
+  assert.ok(rampEnv[rampLook + 2] > rampCeiling / 2.0 + 0.02, `Expected limiter envelope to release after expired peak (got ${rampEnv[rampLook + 2]})`);
+
   // 3. master({ recordPlan: false }) skips allocating per-sample post/harmonics buffers while producing identical mastering.
   const mCh1 = new Float32Array(sr * 2);
   const mCh2 = new Float32Array(sr * 2);

@@ -1226,5 +1226,24 @@ describe("importSong validation", () => {
     const drained: EvolutionStepBudget = { remaining: 0 };
     const unchanged = genetic(longPattern, ctx, { density: 0.5 }, 6, 12, 0.15, drained);
     assert.equal(unchanged, longPattern, "genetic() must short-circuit when shared step budget is exhausted");
+
+    // A rule skipped because the remaining shared budget is too small for its genetic op must not
+    // advance rule.fired or emit a false EvolveEvent.
+    const events: unknown[] = [];
+    const unsubEvolve = engine2.onEvolve((ev) => events.push(ev));
+    try {
+      const skippedRule: { id: string; every: number; max_generations: number; fired?: number; ops: Array<{ type: "genetic"; density: number; generations: number; population: number }> } = {
+        id: "r-skip",
+        every: 1,
+        max_generations: 1,
+        ops: [{ type: "genetic", density: 0.5, generations: 2, population: 4 }],
+      };
+      const tinyBudget: EvolutionStepBudget = { remaining: 100 };
+      engine2.applyRule("t-heavy", skippedRule, tinyBudget);
+      assert.equal(skippedRule.fired ?? 0, 0, "budget-skipped rule must not increment fired");
+      assert.equal(events.length, 0, "budget-skipped rule must not emit EvolveEvent");
+    } finally {
+      unsubEvolve();
+    }
   });
 });

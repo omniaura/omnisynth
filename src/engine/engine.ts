@@ -1933,9 +1933,11 @@ export class AudioEngine {
     }
     t.current = { ...t.current, notes: steps };
     t.config.pattern = { ...t.config.pattern, notes: steps };
-    rule.fired = (rule.fired ?? 0) + 1;
-    const ev: EvolveEvent = { trackId, ruleId: rule.id, ops: applied, bar: this.totalBars };
-    for (const l of this.evolveListeners) l(ev);
+    if (applied.length > 0) {
+      rule.fired = (rule.fired ?? 0) + 1;
+      const ev: EvolveEvent = { trackId, ruleId: rule.id, ops: applied, bar: this.totalBars };
+      for (const l of this.evolveListeners) l(ev);
+    }
     this.emitChange();
     return steps;
   }

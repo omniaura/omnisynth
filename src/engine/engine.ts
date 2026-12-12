@@ -599,6 +599,7 @@ export class AudioEngine {
   private master!: Tone.Gain;
   private masterFx: Tone.ToneAudioNode[] = [];
   private masterFxBudget: FxResourceUsage = { effects: 0, reverbs: 0, reverbSeconds: 0 };
+  private budgetExcludeTrackIds: Set<string> | null = null;
   /** Runtime node per configured master effect (master.fx.<i>); null where an unknown effect was skipped. */
   private masterFxSlots: (Tone.ToneAudioNode | null)[] = [];
   private masterFxConfig: EffectConfig[] = [];
@@ -1025,6 +1026,7 @@ export class AudioEngine {
         { excludeTrackIds },
       );
     }
+    const prevPreset = existing;
     INSTRUMENT_PRESETS[id] = {
       type: patch.type,
       options: sanitizePlainOptions(patch.options, patch.type),
@@ -1032,8 +1034,33 @@ export class AudioEngine {
       custom: true,
       name: typeof patch.name === "string" && patch.name.trim() ? patch.name.trim().slice(0, 128) : id,
     };
-    for (const track of affectedTracks) {
-      this.rebuildTrack(track.config);
+    if (affectedTracks.length > 0) {
+      const pendingIds = new Set(affectedTracks.map((t) => t.config.id));
+      const rebuiltTracks: TrackConfig[] = [];
+      this.budgetExcludeTrackIds = pendingIds;
+      try {
+        for (const track of affectedTracks) {
+          this.rebuildTrack(track.config);
+          pendingIds.delete(track.config.id);
+          rebuiltTracks.push(track.config);
+        }
+      } catch (err) {
+        if (prevPreset) INSTRUMENT_PRESETS[id] = prevPreset;
+        else delete INSTRUMENT_PRESETS[id];
+        const rollbackIds = new Set(rebuiltTracks.map((c) => c.id));
+        this.budgetExcludeTrackIds = rollbackIds;
+        for (const cfg of rebuiltTracks) {
+          try {
+            this.rebuildTrack(cfg);
+            rollbackIds.delete(cfg.id);
+          } catch {
+            /* best-effort rollback */
+          }
+        }
+        throw err;
+      } finally {
+        this.budgetExcludeTrackIds = null;
+      }
     }
     this.emitChange();
     return INSTRUMENT_PRESETS[id];
@@ -1324,7 +1351,9 @@ export class AudioEngine {
     const existingIndex = existing ? [...this.tracks.keys()].indexOf(config.id) : -1;
     const preset = Object.hasOwn(INSTRUMENT_PRESETS, config.instrument) ? INSTRUMENT_PRESETS[config.instrument] : undefined;
     const incomingFxBudget = fxResourceUsage([...(preset?.effects ?? []), ...safeFx]);
-    this.assertEffectBudget(incomingFxBudget, { excludeTrackId: existing ? config.id : undefined });
+    const excludeTrackIds = this.budgetExcludeTrackIds ? new Set(this.budgetExcludeTrackIds) : undefined;
+    if (existing && excludeTrackIds) excludeTrackIds.add(config.id);
+    this.assertEffectBudget(incomingFxBudget, excludeTrackIds ? { excludeTrackIds } : { excludeTrackId: existing ? config.id : undefined });
     const subdivision = config.pattern.subdivision ?? "16n";
     // Preflight section-pattern expansion budget before creating audio nodes or mutating state.
     if (config.pattern.notes.length > 0 && this.sections.size > 0) {
@@ -1916,7 +1945,9 @@ export class AudioEngine {
         // `every` counts section-local bars (currentBar restarts with each section).
         if (this.currentBar % rule.every !== 0) continue;
         if ((rule.prob ?? 1) < 1 && Math.random() > (rule.prob ?? 1)) continue;
-        opsRun += Math.max(1, rule.ops.length);
+        const ruleOps = Math.max(1, rule.ops.length);
+        if (opsRun + ruleOps > MAX_EVOLUTION_OPS_PER_BAR) return;
+        opsRun += ruleOps;
         try {
           this.applyRule(id, rule);
         } catch (err) {
@@ -2067,6 +2098,7 @@ export class AudioEngine {
     this.mods.clear();
     this.mods.macros.clear();
     [...this.tracks.keys()].forEach((id) => this.removeTrack(id, false));
+    this.setMasterFx([]);
     this.sections.clear();
     this.sectionSources.clear();
     this.arrangement = [];
@@ -2194,6 +2226,7 @@ export class AudioEngine {
     this.stop();
     this.mods.clear();
     [...this.tracks.keys()].forEach((id) => this.removeTrack(id, false));
+    this.setMasterFx([]);
     this.sections.clear();
     this.sectionSources.clear();
     this.arrangement = [];

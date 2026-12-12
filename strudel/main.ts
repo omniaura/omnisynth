@@ -335,7 +335,7 @@ function guardLivePattern(pattern: Pattern): Pattern {
           // Bound per-tick onset density proportional to slice length so a dense cycle-1 explosion
           // trips BEFORE its first tick can hand thousands of voices to superdough.
           const maxTickOnsets = _MathMin(MAX_STRUDEL_CYCLE_EVENTS, _MathMax(256, _MathCeil(sliceSpan * MAX_STRUDEL_CYCLE_EVENTS * 1.5)));
-          if (!onsetTracker.recordTick(startNum, haps, maxTickOnsets)) {
+          if (!onsetTracker.recordTick(startNum, haps, maxTickOnsets, endNum)) {
             return trip(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
           }
           return haps;

@@ -52,6 +52,7 @@ const _ReflectApply = Reflect.apply;
 const _ReflectConstruct = Reflect.construct;
 const _ReflectOwnKeys = Reflect.ownKeys;
 const _Uint8Array = Uint8Array;
+const _Uint32Array = Uint32Array;
 const _u8Subarray = Uint8Array.prototype.subarray;
 const _DataView = DataView;
 const _dvGetFloat64 = DataView.prototype.getFloat64;
@@ -1143,7 +1144,7 @@ function parseEsdsAudioConfig(
   b: Uint8Array,
   start: number,
   end: number,
-): { ok: true; channels?: number; sampleRate?: number; maxSamplesPerPacket?: number } | { ok: false } {
+): { ok: true; channels?: number; sampleRate?: number; maxSamplesPerPacket?: number; isStreamParsedMp3?: boolean } | { ok: false } {
   // esds FullBox payload starts with 4-byte version/flags followed by ISO 14496-1 descriptors.
   let p = start + 4;
   if (p >= end) return { ok: true };
@@ -1163,6 +1164,7 @@ function parseEsdsAudioConfig(
   let parsedChannels: number | undefined;
   let parsedSr: number | undefined;
   let parsedSamplesPerPacket: number | undefined;
+  let parsedStreamParsedMp3 = false;
 
   const parseAsc = (ascStart: number, ascEnd: number): boolean => {
     const bitLen = (ascEnd - ascStart) * 8;
@@ -1230,8 +1232,9 @@ function parseEsdsAudioConfig(
       } else if (tag === 0x04 /* DecoderConfigDescrTag */ && bodyStart + 13 <= bodyEnd) {
         objectTypeIndication = b[bodyStart];
         if (objectTypeIndication === 0x69 || objectTypeIndication === 0x6b) {
-          // MPEG-1/2 Audio (MP3-in-MP4): MPEG-2.5 frames can decode down to 8 kHz stereo;
-          // apply a conservative 8 kHz floor so a forged stsd sampleRate cannot bypass resampling budgets.
+          // MPEG-1/2 Audio (MP3-in-MP4): MPEG-2.5 frames can decode down to 8 kHz stereo and
+          // FFmpeg's mov demuxer stream-parses multi-frame stsz entries (`AVSTREAM_PARSE_FULL`).
+          parsedStreamParsedMp3 = true;
           parsedSamplesPerPacket = _MathMax(parsedSamplesPerPacket ?? 0, 2304);
           parsedSr = parsedSr !== undefined ? _MathMin(parsedSr, 8000) : 8000;
           parsedChannels = _MathMax(parsedChannels ?? 0, 2);
@@ -1257,7 +1260,155 @@ function parseEsdsAudioConfig(
   };
 
   if (!scanDescriptors(p, end, 0)) return { ok: false };
-  return { ok: true, channels: parsedChannels, sampleRate: parsedSr, maxSamplesPerPacket: parsedSamplesPerPacket };
+  return {
+    ok: true,
+    channels: parsedChannels,
+    sampleRate: parsedSr,
+    maxSamplesPerPacket: parsedSamplesPerPacket,
+    isStreamParsedMp3: parsedStreamParsedMp3 || undefined,
+  };
+}
+
+// ATSC A/52 Table 5.18: AC-3 frame sizes in 16-bit words for [48 kHz, 44.1 kHz, 32 kHz].
+const AC3_FRAME_WORDS: ReadonlyArray<readonly [number, number, number]> = [
+  [64, 69, 96], [64, 70, 96], [80, 87, 120], [80, 88, 120],
+  [96, 104, 144], [96, 105, 144], [112, 121, 168], [112, 122, 168],
+  [128, 139, 192], [128, 140, 192], [160, 174, 240], [160, 175, 240],
+  [192, 208, 288], [192, 209, 288], [224, 243, 336], [224, 244, 336],
+  [256, 278, 384], [256, 279, 384], [320, 348, 480], [320, 349, 480],
+  [384, 417, 576], [384, 418, 576], [448, 487, 672], [448, 488, 672],
+  [512, 557, 768], [512, 558, 768], [640, 696, 960], [640, 697, 960],
+  [768, 835, 1152], [768, 836, 1152], [896, 975, 1344], [896, 976, 1344],
+  [1024, 1114, 1536], [1024, 1115, 1536], [1152, 1253, 1728], [1152, 1254, 1728],
+  [1280, 1393, 1920], [1280, 1394, 1920],
+];
+const AC3_SAMPLE_RATES = [48000, 44100, 32000] as const;
+const EAC3_REDUCED_SAMPLE_RATES = [24000, 22050, 16000] as const;
+const EAC3_BLOCK_SAMPLES = [256, 512, 768, 1536] as const;
+const AC3_ACMOD_CHANNELS = [2, 1, 2, 3, 3, 4, 4, 5] as const;
+
+function parseAc3FrameHeader(
+  b: Uint8Array,
+  pos: number,
+  end: number,
+): { frameSize: number; sampleRate: number; channels: number; samplesPerFrame: number } | null {
+  if (pos + 7 > end || b[pos] !== 0x0b || b[pos + 1] !== 0x77) return null;
+  const bsid = (b[pos + 5] >> 3) & 0x1f;
+  if (bsid <= 10) {
+    // Standard AC-3
+    const fscod = (b[pos + 4] >> 6) & 0x03;
+    const frmsizecod = b[pos + 4] & 0x3f;
+    if (fscod >= 3 || frmsizecod >= AC3_FRAME_WORDS.length) return null;
+    const frameSize = AC3_FRAME_WORDS[frmsizecod][fscod] * 2;
+    if (frameSize < 128 || pos + frameSize > end) return null;
+    const acmod = (b[pos + 6] >> 5) & 0x07;
+    // Conservatively include LFE (+1, capped at 6) without parsing variable-length mix levels.
+    const channels = _MathMin(6, AC3_ACMOD_CHANNELS[acmod] + 1);
+    return { frameSize, sampleRate: AC3_SAMPLE_RATES[fscod], channels, samplesPerFrame: 1536 };
+  }
+  if (bsid <= 16) {
+    // Enhanced AC-3 (E-AC-3)
+    const frmsiz = ((b[pos + 2] & 0x07) << 8) | b[pos + 3];
+    const frameSize = (frmsiz + 1) * 2;
+    if (frameSize < 8 || pos + frameSize > end) return null;
+    const fscod = (b[pos + 4] >> 6) & 0x03;
+    const fscod2OrBlocks = (b[pos + 4] >> 4) & 0x03;
+    let sampleRate: number;
+    let samplesPerFrame: number;
+    if (fscod === 3) {
+      if (fscod2OrBlocks >= 3) return null;
+      sampleRate = EAC3_REDUCED_SAMPLE_RATES[fscod2OrBlocks];
+      samplesPerFrame = 1536;
+    } else {
+      sampleRate = AC3_SAMPLE_RATES[fscod];
+      samplesPerFrame = EAC3_BLOCK_SAMPLES[fscod2OrBlocks];
+    }
+    const acmod = (b[pos + 4] >> 1) & 0x07;
+    const lfeon = b[pos + 4] & 0x01;
+    const channels = AC3_ACMOD_CHANNELS[acmod] + lfeon;
+    return { frameSize, sampleRate, channels, samplesPerFrame };
+  }
+  return null;
+}
+
+function scanMp3FramesInRanges(
+  b: Uint8Array,
+  ranges: ReadonlyArray<readonly [number, number]>,
+  maxSamples: number,
+  targetSampleRate: number,
+): { ok: true; samples: number; parsedBytes: number; maxChannels: number } | { ok: false; reason: string } {
+  let samples = 0;
+  let parsedBytes = 0;
+  let maxChannels = 0;
+  for (let r = 0; r < ranges.length; r++) {
+    const rStart = ranges[r][0];
+    const rEnd = ranges[r][1];
+    let pos = rStart;
+    while (pos + 4 <= rEnd) {
+      const hdr = parseMpegFrameHeader(b, pos);
+      if (hdr && pos + hdr.frameSize <= rEnd) {
+        const nextPos = pos + hdr.frameSize;
+        const chained =
+          nextPos === rEnd ||
+          (() => {
+            const next = nextPos + 4 <= rEnd ? parseMpegFrameHeader(b, nextPos) : null;
+            return Boolean(next && next.sampleRate === hdr.sampleRate);
+          })();
+        if (chained) {
+          samples += _MathCeil(hdr.samplesPerFrame * hdr.channels * resampleScale(hdr.sampleRate, targetSampleRate));
+          parsedBytes += hdr.frameSize;
+          if (hdr.channels > maxChannels) maxChannels = hdr.channels;
+          if (!_isFinite(samples) || samples > maxSamples) {
+            return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
+          }
+          pos = nextPos;
+          continue;
+        }
+      }
+      pos++;
+    }
+  }
+  return { ok: true, samples, parsedBytes, maxChannels };
+}
+
+function scanAc3FramesInRanges(
+  b: Uint8Array,
+  ranges: ReadonlyArray<readonly [number, number]>,
+  maxSamples: number,
+  targetSampleRate: number,
+): { ok: true; samples: number; parsedBytes: number; maxChannels: number } | { ok: false; reason: string } {
+  let samples = 0;
+  let parsedBytes = 0;
+  let maxChannels = 0;
+  for (let r = 0; r < ranges.length; r++) {
+    const rStart = ranges[r][0];
+    const rEnd = ranges[r][1];
+    let pos = rStart;
+    while (pos + 7 <= rEnd) {
+      const hdr = parseAc3FrameHeader(b, pos, rEnd);
+      if (hdr) {
+        const nextPos = pos + hdr.frameSize;
+        const chained =
+          nextPos === rEnd ||
+          (() => {
+            const next = nextPos + 7 <= rEnd ? parseAc3FrameHeader(b, nextPos, rEnd) : null;
+            return Boolean(next && next.sampleRate === hdr.sampleRate);
+          })();
+        if (chained) {
+          samples += _MathCeil(hdr.samplesPerFrame * hdr.channels * resampleScale(hdr.sampleRate, targetSampleRate));
+          parsedBytes += hdr.frameSize;
+          if (hdr.channels > maxChannels) maxChannels = hdr.channels;
+          if (!_isFinite(samples) || samples > maxSamples) {
+            return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
+          }
+          pos = nextPos;
+          continue;
+        }
+      }
+      pos++;
+    }
+  }
+  return { ok: true, samples, parsedBytes, maxChannels };
 }
 
 function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number): { ok: true; samples: number } | { ok: false; reason: string } {
@@ -1276,6 +1427,13 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     sttsPackets: number;
     stszPackets: number;
     stszBytes: number;
+    stszFixedSize: number;
+    stszEntryCount: number;
+    stszEntrySizes: Uint32Array | null;
+    stszCountBoxes: number;
+    chunkOffsets: number[] | null;
+    stscRuns: Array<{ firstChunk: number; samplesPerChunk: number }> | null;
+    chunkTableInvalid: boolean;
     elstTicks: number;
     channels: number;
     sampleRate: number;
@@ -1284,12 +1442,67 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     flacDeclaredSamples: number;
     isFlac: boolean;
     isPcm: boolean;
+    isStreamParsedMp3: boolean;
+    isStreamParsedAc3: boolean;
     pcmBytesPerSample: number;
     stsdOverflow: boolean;
     stsdInvalid: boolean;
     hasUnknownFourcc: boolean;
   };
   const tracks: TrackInfo[] = [];
+
+  const resolveTrackChunkRanges = (curTrack: TrackInfo): Array<readonly [number, number]> | null => {
+    if (
+      curTrack.chunkTableInvalid ||
+      curTrack.stszCountBoxes !== 1 ||
+      !curTrack.chunkOffsets ||
+      !curTrack.stscRuns ||
+      curTrack.chunkOffsets.length === 0 ||
+      curTrack.stscRuns.length === 0 ||
+      curTrack.stszEntryCount <= 0
+    ) {
+      return null;
+    }
+    const offsets = curTrack.chunkOffsets;
+    const runs = curTrack.stscRuns;
+    if (runs[0].firstChunk !== 1) return null;
+    for (let i = 0; i < runs.length; i++) {
+      if (runs[i].samplesPerChunk <= 0) return null;
+      if (i > 0 && runs[i].firstChunk <= runs[i - 1].firstChunk) return null;
+    }
+    const sizes = curTrack.stszEntrySizes;
+    const fixed = curTrack.stszFixedSize;
+    if (fixed <= 0 && (!sizes || sizes.length < curTrack.stszEntryCount)) return null;
+
+    const ranges: Array<readonly [number, number]> = [];
+    let runIdx = 0;
+    let sampleIdx = 0;
+    let mappedBytes = 0;
+    for (let chunkIdx = 0; chunkIdx < offsets.length && sampleIdx < curTrack.stszEntryCount; chunkIdx++) {
+      const chunkNum = chunkIdx + 1;
+      while (runIdx + 1 < runs.length && chunkNum >= runs[runIdx + 1].firstChunk) runIdx++;
+      const n = _MathMin(runs[runIdx].samplesPerChunk, curTrack.stszEntryCount - sampleIdx);
+      let chunkBytes = 0;
+      if (fixed > 0) {
+        chunkBytes = n * fixed;
+      } else {
+        for (let k = 0; k < n; k++) chunkBytes += sizes![sampleIdx + k];
+      }
+      sampleIdx += n;
+      const cStart = offsets[chunkIdx];
+      const cEnd = cStart + chunkBytes;
+      if (!_isFinite(cStart) || !_isFinite(cEnd) || cStart < 0 || cEnd < cStart || cEnd > b.length) {
+        return null;
+      }
+      if (chunkBytes > 0) {
+        mappedBytes += chunkBytes;
+        if (mappedBytes > b.length) return null;
+        ranges[ranges.length] = [cStart, cEnd];
+      }
+    }
+    if (sampleIdx !== curTrack.stszEntryCount || mappedBytes !== curTrack.stszBytes) return null;
+    return ranges;
+  };
 
   const readF64Be = (offset: number): number => {
     if (offset + 8 > b.length) return 0;
@@ -1351,6 +1564,13 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           sttsPackets: 0,
           stszPackets: 0,
           stszBytes: 0,
+          stszFixedSize: 0,
+          stszEntryCount: 0,
+          stszEntrySizes: null,
+          stszCountBoxes: 0,
+          chunkOffsets: null,
+          stscRuns: null,
+          chunkTableInvalid: false,
           elstTicks: 0,
           channels: 2,
           sampleRate: 0,
@@ -1359,6 +1579,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           flacDeclaredSamples: 0,
           isFlac: false,
           isPcm: false,
+          isStreamParsedMp3: false,
+          isStreamParsedAc3: false,
           pcmBytesPerSample: 0,
           stsdOverflow: false,
           stsdInvalid: false,
@@ -1465,6 +1687,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             }
 
             let codecHasExplicitCh = false;
+            let entryHasEsds = false;
             const scanStsdChildren = (from: number, lim: number, cDepth: number): boolean => {
               if (cDepth > 4) return false;
               let cPos = from;
@@ -1492,8 +1715,10 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 const cBodyEnd = cPos + cSize;
                 if (match4(b, cPos + 4, 0x65, 0x73, 0x64, 0x73)) {
                   track.hasAudioIndicators = true;
+                  entryHasEsds = true;
                   const esds = parseEsdsAudioConfig(b, cBodyStart, cBodyEnd);
                   if (!esds.ok) return false;
+                  if (esds.isStreamParsedMp3) track.isStreamParsedMp3 = true;
                   if (esds.channels !== undefined) {
                     track.channels = _MathMax(track.channels, esds.channels);
                     codecHasExplicitCh = true;
@@ -1550,6 +1775,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 track.pcmBytesPerSample > 0 ? _MathMin(track.pcmBytesPerSample, pcmBps) : pcmBps;
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1);
             } else if (isMp4a) {
+              if (!entryHasEsds) track.isStreamParsedMp3 = true;
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1024);
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
@@ -1574,12 +1800,14 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
               }
             } else if (isAc3) {
+              track.isStreamParsedAc3 = true;
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1536);
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
                 track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
               }
             } else if (isMp3) {
+              track.isStreamParsedMp3 = true;
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1152);
               if (!codecHasExplicitCh) {
                 // `.mp3` sample entries without `esds` (or with forged stsd sampleRate) can carry
@@ -1616,14 +1844,28 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x73, 0x7a) && bodyStart + 12 <= bodyEnd) {
         const fixedSize = u32be(b, bodyStart + 4);
         const count = u32be(b, bodyStart + 8);
+        track.stszCountBoxes++;
         track.stszPackets = _MathMax(track.stszPackets, count);
         if (fixedSize > 0) {
           track.stszBytes = _MathMax(track.stszBytes, fixedSize * count);
+          if (track.stszCountBoxes === 1) {
+            track.stszFixedSize = fixedSize;
+            track.stszEntryCount = count;
+          }
         } else {
           if (count > 250_000 || bodyStart + 12 + count * 4 > bodyEnd) return false;
+          const sizes = track.stszCountBoxes === 1 ? new _Uint32Array(count) : null;
           let sum = 0;
-          for (let i = 0; i < count; i++) sum += u32be(b, bodyStart + 12 + i * 4);
+          for (let i = 0; i < count; i++) {
+            const sz = u32be(b, bodyStart + 12 + i * 4);
+            sum += sz;
+            if (sizes) sizes[i] = sz;
+          }
           track.stszBytes = _MathMax(track.stszBytes, sum);
+          if (sizes) {
+            track.stszEntryCount = count;
+            track.stszEntrySizes = sizes;
+          }
         }
       } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x7a, 0x32) && bodyStart + 12 <= bodyEnd) {
         const fieldSize = b[bodyStart + 7];
@@ -1631,19 +1873,74 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         if ((fieldSize !== 4 && fieldSize !== 8 && fieldSize !== 16) || count > 250_000) return false;
         const payloadBytes = fieldSize === 4 ? _MathCeil(count / 2) : fieldSize === 8 ? count : count * 2;
         if (bodyStart + 12 + payloadBytes > bodyEnd) return false;
+        track.stszCountBoxes++;
+        const sizes = track.stszCountBoxes === 1 ? new _Uint32Array(count) : null;
         let sum = 0;
         if (fieldSize === 4) {
           for (let i = 0; i < count; i++) {
             const byte = b[bodyStart + 12 + (i >> 1)];
-            sum += (i & 1) === 0 ? (byte >> 4) & 0x0f : byte & 0x0f;
+            const sz = (i & 1) === 0 ? (byte >> 4) & 0x0f : byte & 0x0f;
+            sum += sz;
+            if (sizes) sizes[i] = sz;
           }
         } else if (fieldSize === 8) {
-          for (let i = 0; i < count; i++) sum += b[bodyStart + 12 + i];
+          for (let i = 0; i < count; i++) {
+            const sz = b[bodyStart + 12 + i];
+            sum += sz;
+            if (sizes) sizes[i] = sz;
+          }
         } else {
-          for (let i = 0; i < count; i++) sum += u16be(b, bodyStart + 12 + i * 2);
+          for (let i = 0; i < count; i++) {
+            const sz = u16be(b, bodyStart + 12 + i * 2);
+            sum += sz;
+            if (sizes) sizes[i] = sz;
+          }
         }
         track.stszPackets = _MathMax(track.stszPackets, count);
         track.stszBytes = _MathMax(track.stszBytes, sum);
+        if (sizes) {
+          track.stszEntryCount = count;
+          track.stszEntrySizes = sizes;
+        }
+      } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x73, 0x63) && bodyStart + 8 <= bodyEnd) {
+        // Sample-to-Chunk Box (stsc): 4B version/flags + 4B entry_count + 12B * entry_count
+        const count = u32be(b, bodyStart + 4);
+        if (count > 250_000 || bodyStart + 8 + count * 12 > bodyEnd) {
+          track.chunkTableInvalid = true;
+        } else if (track.stscRuns !== null) {
+          track.chunkTableInvalid = true;
+        } else {
+          const runs: Array<{ firstChunk: number; samplesPerChunk: number }> = [];
+          for (let i = 0; i < count; i++) {
+            const off = bodyStart + 8 + i * 12;
+            runs[i] = { firstChunk: u32be(b, off), samplesPerChunk: u32be(b, off + 4) };
+          }
+          track.stscRuns = runs;
+        }
+      } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x63, 0x6f) && bodyStart + 8 <= bodyEnd) {
+        // Chunk Offset Box (stco): 4B version/flags + 4B entry_count + 4B * entry_count
+        const count = u32be(b, bodyStart + 4);
+        if (count > 250_000 || bodyStart + 8 + count * 4 > bodyEnd) {
+          track.chunkTableInvalid = true;
+        } else if (track.chunkOffsets !== null) {
+          track.chunkTableInvalid = true;
+        } else {
+          const offsets: number[] = [];
+          for (let i = 0; i < count; i++) offsets[i] = u32be(b, bodyStart + 8 + i * 4);
+          track.chunkOffsets = offsets;
+        }
+      } else if (track && match4(b, pos + 4, 0x63, 0x6f, 0x36, 0x34) && bodyStart + 8 <= bodyEnd) {
+        // 64-bit Chunk Offset Box (co64): 4B version/flags + 4B entry_count + 8B * entry_count
+        const count = u32be(b, bodyStart + 4);
+        if (count > 250_000 || bodyStart + 8 + count * 8 > bodyEnd) {
+          track.chunkTableInvalid = true;
+        } else if (track.chunkOffsets !== null) {
+          track.chunkTableInvalid = true;
+        } else {
+          const offsets: number[] = [];
+          for (let i = 0; i < count; i++) offsets[i] = u64be(b, bodyStart + 8 + i * 8);
+          track.chunkOffsets = offsets;
+        }
       } else if (track && match4(b, pos + 4, 0x65, 0x6c, 0x73, 0x74) && bodyStart + 8 <= bodyEnd) {
         const ver = b[bodyStart];
         const count = u32be(b, bodyStart + 4);
@@ -1669,6 +1966,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
   let flacMetaTotal = 0;
   let hasFlacTrack = false;
   let minFlacSr = 0;
+  let totalStreamScannedBytes = 0;
   for (let i = 0; i < tracks.length; i++) {
     const curTrack = tracks[i];
     if (curTrack.stsdOverflow) {
@@ -1710,7 +2008,56 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       curTrack.isPcm && curTrack.stszBytes > 0
         ? _MathCeil((curTrack.stszBytes / _MathMax(1, curTrack.pcmBytesPerSample)) * scale)
         : 0;
-    const trackSamples = _MathMax(fromDuration, fromPackets, fromFlac, fromPcmBytes);
+    // Stream-parsed MP4 codecs (MPEG-1/2/2.5 audio via ESDS 0x69/0x6b or `.mp3`, bare `mp4a`
+    // without `esds`, and `ac-3`/`ec-3`) split a single oversized `stsz` sample into many
+    // concatenated frames inside FFmpeg's `mov` demuxer (`AVSTREAM_PARSE_FULL`).
+    // Use the fast worst-case byte-rate bound when it fits the budget; when it exceeds the
+    // budget (such as ordinary 128+ kbps MP3 or AC-3/E-AC-3 files), resolve the track's own
+    // chunk byte ranges from `stco`/`co64` + `stsc` + `stsz`/`stz2` and scan ONLY those bytes
+    // so unrelated `mdat` decoys or `free`-box redirections cannot forge verification.
+    const remainingBudget = _MathMax(0, maxSamples - nonFlacTotal - flacMetaTotal);
+    let fromStreamBytes = 0;
+    let streamScanVerified = false;
+    let streamVerifiedChannels = curTrack.channels;
+    if (curTrack.stszBytes > 0 && (curTrack.isStreamParsedAc3 || curTrack.isStreamParsedMp3)) {
+      const worstAc3 = curTrack.isStreamParsedAc3
+        ? _MathCeil((curTrack.stszBytes / 600) * outRate * _MathMax(8, curTrack.channels))
+        : 0;
+      const worstMp3 = curTrack.isStreamParsedMp3
+        ? _MathCeil((curTrack.stszBytes / 950) * outRate * _MathMax(2, curTrack.channels))
+        : 0;
+      const worstFast = _MathMax(worstAc3, worstMp3);
+      if (worstFast <= remainingBudget && fromPackets <= remainingBudget) {
+        fromStreamBytes = worstFast;
+      } else {
+        const trackRanges =
+          (curTrack.isStreamParsedAc3 && curTrack.isStreamParsedMp3) || totalStreamScannedBytes + curTrack.stszBytes > b.length
+            ? null
+            : resolveTrackChunkRanges(curTrack);
+        if (!trackRanges) {
+          fromStreamBytes = worstFast;
+        } else {
+          totalStreamScannedBytes += curTrack.stszBytes;
+          const scanned = curTrack.isStreamParsedAc3
+            ? scanAc3FramesInRanges(b, trackRanges, remainingBudget, targetSampleRate)
+            : scanMp3FramesInRanges(b, trackRanges, remainingBudget, targetSampleRate);
+          if (!scanned.ok) return scanned;
+          const unaccounted = _MathMax(0, curTrack.stszBytes - scanned.parsedBytes);
+          const fallbackPerByte = curTrack.isStreamParsedAc3
+            ? (outRate * _MathMax(8, curTrack.channels)) / 600
+            : (outRate * _MathMax(2, curTrack.channels)) / 950;
+          fromStreamBytes = scanned.samples + (unaccounted > 0 ? _MathCeil(unaccounted * fallbackPerByte) : 0);
+          // Only trust the scanned frame sum over conservative floors when 100% of this track's
+          // own chunk-table bytes were accounted for by verified codec frames.
+          streamScanVerified = scanned.parsedBytes === curTrack.stszBytes && unaccounted === 0;
+          if (streamScanVerified && scanned.maxChannels > 0) streamVerifiedChannels = scanned.maxChannels;
+        }
+      }
+    }
+    const verifiedDuration = streamScanVerified ? _MathCeil(sec * outRate * streamVerifiedChannels) : fromDuration;
+    const trackSamples = streamScanVerified
+      ? _MathMax(verifiedDuration, fromFlac, fromPcmBytes, fromStreamBytes)
+      : _MathMax(fromDuration, fromPackets, fromFlac, fromPcmBytes, fromStreamBytes);
     if (!_isFinite(trackSamples) || trackSamples <= 0) {
       return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
     }
@@ -3601,6 +3948,7 @@ export interface GuardedHapLike {
  */
 export function createLiveCycleOnsetTracker(maxCycleEvents: number) {
   type CycleEntry = { total: number; perOnset: Map<number, number> };
+  const MAX_TRACKED_CYCLES = 20;
   const cycles = new _Map<number, CycleEntry>();
 
   const getCycle = (cycle: number): CycleEntry => {
@@ -3613,8 +3961,19 @@ export function createLiveCycleOnsetTracker(maxCycleEvents: number) {
   };
 
   return {
-    recordTick(start: number, haps: ReadonlyArray<GuardedHapLike | null | undefined>, maxTickOnsets: number): boolean {
+    recordTick(
+      start: number,
+      haps: ReadonlyArray<GuardedHapLike | null | undefined>,
+      maxTickOnsets: number,
+      end?: number,
+    ): boolean {
       const startBucket = _isFinite(start) ? _MathFloor(start) : 0;
+      const endBucket =
+        end !== undefined && _isFinite(end) && end >= start
+          ? _MathFloor(end)
+          : startBucket + 1;
+      const minAllowedCycle = startBucket - 1;
+      const maxAllowedCycle = endBucket + 1;
       const tickByCycle = new _Map<number, Map<number, number>>();
       let tickOnsets = 0;
       let unkeyedOnsets = 0;
@@ -3629,6 +3988,10 @@ export function createLiveCycleOnsetTracker(maxCycleEvents: number) {
           if (_isFinite(onset)) {
             const normOnset = onset === 0 ? 0 : onset;
             const c = _MathFloor(normOnset);
+            // A legitimate onset hap returned by queryArc(start, end) starts within [start, end);
+            // reject far out-of-window whole.begin values so patterns cannot spray unbounded future
+            // cycle buckets or evade the per-cycle onset cap.
+            if (c < minAllowedCycle || c > maxAllowedCycle) return false;
             let onsetMap = _ReflectApply(_MapGet, tickByCycle, [c]) as Map<number, number> | undefined;
             if (!onsetMap) {
               onsetMap = new _Map<number, number>();
@@ -3662,15 +4025,18 @@ export function createLiveCycleOnsetTracker(maxCycleEvents: number) {
         }
       }
 
-      // Prune completed cycles behind the playhead so long sessions keep bounded state.
+      // Prune completed or out-of-window cycles around the playhead so long sessions keep O(1) state.
       const size = _MapSizeGet ? (_ReflectApply(_MapSizeGet, cycles, []) as number) : 0;
       if (size > 4) {
-        const cutoff = startBucket - 2;
+        const minKeep = startBucket - 2;
+        const maxKeep = endBucket + 2;
         const keys = _ReflectApply(_MapKeys, cycles, []) as IterableIterator<number>;
         for (const k of keys) {
-          if (k < cutoff) _ReflectApply(_MapDelete, cycles, [k]);
+          if (k < minKeep || k > maxKeep) _ReflectApply(_MapDelete, cycles, [k]);
         }
       }
+      const afterSize = _MapSizeGet ? (_ReflectApply(_MapSizeGet, cycles, []) as number) : 0;
+      if (afterSize > MAX_TRACKED_CYCLES) return false;
       return true;
     },
     cycleTotal(cycle: number): number {

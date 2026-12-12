@@ -158,12 +158,25 @@ Plain prose and lists, no preamble. End with exactly one fenced JSON block:
 
 const UNSAFE_SCORE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
-/** Pull the trailing JSON block (scores and issues) out of the model's reply. */
+/** Pull the trailing JSON block (scores and issues) out of the model's reply in linear O(N) time. */
 export function parseCritique(text: string): { critique: string; scores?: Record<string, number | null>; issues?: ListenIssue[] } {
-  const blocks = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)];
-  for (const b of blocks.reverse()) {
+  const blocks: Array<{ full: string; body: string }> = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const open = text.indexOf("```", pos);
+    if (open === -1) break;
+    let bodyStart = open + 3;
+    if (text.startsWith("json", bodyStart)) bodyStart += 4;
+    while (bodyStart < text.length && /\s/.test(text[bodyStart])) bodyStart++;
+    const close = text.indexOf("```", bodyStart);
+    if (close === -1) break;
+    blocks.push({ full: text.slice(open, close + 3), body: text.slice(bodyStart, close) });
+    pos = close + 3;
+  }
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const b = blocks[i];
     try {
-      const j = JSON.parse(b[1]) as { scores?: unknown; issues?: unknown };
+      const j = JSON.parse(b.body) as { scores?: unknown; issues?: unknown };
       if (!j || typeof j !== "object" || Array.isArray(j)) continue;
       let scores: Record<string, number | null> | undefined;
       if (j.scores && typeof j.scores === "object" && !Array.isArray(j.scores)) {
@@ -187,7 +200,7 @@ export function parseCritique(text: string): { critique: string; scores?: Record
             ...(typeof item.fix === "string" ? { fix: item.fix } : {}),
           }));
       }
-      if (scores || issues) return { critique: text.replace(b[0], "").trim(), scores, issues };
+      if (scores || issues) return { critique: text.replace(b.full, "").trim(), scores, issues };
     } catch {
       /* not this block */
     }

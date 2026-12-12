@@ -106,6 +106,7 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "webkitResolveLocalFileSystemURL",
   "FileSystemWritableFileStream",
   "BroadcastChannel",
+  "MessageChannel",
   "Notification",
   "PaymentRequest",
   "navigation",

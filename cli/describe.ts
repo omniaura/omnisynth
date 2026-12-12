@@ -86,17 +86,24 @@ function countRateInRange(sorted: number[], a: number, b: number): number {
   return (lo - first) / (b - a);
 }
 
+export const MAX_DESCRIBE_WINDOWS = 7200;
+const MAX_SECTION_SIGNATURE_CLUSTERS = 128;
+
 export function describePcm(channels: Float32Array[], sampleRate: number, file = ""): DescribeReport {
   const sr = sampleRate;
   if (!Number.isFinite(sr) || sr <= 0) throw new Error(`describePcm: invalid sample rate ${sr}`);
-  const m = mono(channels);
+  const m = channels.length === 1 ? channels[0] : mono(channels);
   const dur = m.length / sr;
+  const win = 1; // seconds per feature window
+  const nWin = Math.max(1, Math.ceil(dur / win));
+  if (nWin > MAX_DESCRIBE_WINDOWS) {
+    throw new Error(`describePcm: audio duration (${dur.toFixed(1)} s) exceeds maximum of ${MAX_DESCRIBE_WINDOWS} windows`);
+  }
   const tempo = estimateTempo(channels, sr);
   const key = estimateKey(channels, sr);
   const loud = loudnessStats(channels, sr);
-  const sp = spectralFrames([m], sr, { columns: true });
-  const win = 1; // seconds per feature window
-  const nWin = Math.max(1, Math.ceil(dur / win));
+  const sp = spectralFrames([m], sr, { describeBands: true });
+  const dStats = sp.describeStats!;
   // Onset streams per family band.
   // Kicks: low hits at the most common low pitch (a kick repeats its pitch; bass notes move).
   const hits = lowHitPitches(m, sr);
@@ -128,29 +135,10 @@ export function describePcm(channels: Float32Array[], sampleRate: number, file =
     for (let f = f0; f < Math.min(f1, sp.frames); f++) {
       frames++;
       for (let k = 0; k < BANDS.length; k++) band[k] += sp.band[f][k];
-      const col = sp.columns![f];
-      // Flatness 2–10 kHz (noise) and peakiness 250 Hz–2 kHz / 2–5 kHz (tonal content).
-      const fl = (lo: number, hi: number) => {
-        // Clamp to the bins that exist (a 32 kHz file has nothing above 16 kHz).
-        const k0 = Math.min(col.length, Math.round(lo / sp.binHz));
-        const k1 = Math.min(col.length, Math.round(hi / sp.binHz));
-        if (k1 <= k0) return { flat: 0, e: 0 };
-        let e = 0;
-        let lg = 0;
-        for (let k = k0; k < k1; k++) {
-          const p = col[k] + 1e-14;
-          e += p;
-          lg += Math.log(p);
-        }
-        return { flat: Math.exp(lg / (k1 - k0)) / (e / (k1 - k0)), e };
-      };
-      const hiF = fl(2000, 10000);
-      flatNum += hiF.flat * hiF.e;
-      flatDen += hiF.e;
-      const mid = fl(250, 2000);
-      tonalMid += (1 - Math.min(1, mid.flat * 10)) * mid.e;
-      const top = fl(1000, 5000);
-      tonalHigh += (1 - Math.min(1, top.flat * 10)) * top.e;
+      flatNum += dStats.hiFlatNum[f];
+      flatDen += dStats.hiFlatDen[f];
+      tonalMid += dStats.tonalMid[f];
+      tonalHigh += dStats.tonalHigh[f];
     }
     const bandDb = band.map((p) => powDb(p / Math.max(1, frames)));
     const count = (ts: number[]) => countRateInRange(ts, a, b);
@@ -221,15 +209,19 @@ export function describePcm(channels: Float32Array[], sampleRate: number, file =
   // Letters: sections whose signatures are close share a letter (A, B, A').
   const letters: string[] = [];
   const seen: Array<{ letter: string; sig: number[]; count: number }> = [];
+  let extraLabelIndex = 0;
   for (const sig of signatures) {
     const match = seen.find((p) => Math.sqrt(p.sig.reduce((a, v, k) => a + (v - sig[k]) ** 2, 0)) < 1.6);
     if (match) {
       match.count++;
       letters.push(`${match.letter}${"'".repeat(match.count - 1)}`);
-    } else {
+    } else if (seen.length < MAX_SECTION_SIGNATURE_CLUSTERS) {
       const letter = seen.length < 26 ? String.fromCharCode(65 + seen.length) : `S${seen.length + 1}`;
       seen.push({ letter, sig, count: 1 });
       letters.push(letter);
+    } else {
+      extraLabelIndex++;
+      letters.push(`S${MAX_SECTION_SIGNATURE_CLUSTERS + extraLabelIndex}`);
     }
   }
   sections.forEach((s, i) => (s.label = letters[i]));

@@ -8,7 +8,11 @@ import type { Attachment, RendererBridgeInfo } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
 import { sanitizeAttachmentMime } from "../shared/sanitize";
 import {
+  BridgeBodyBudgetError,
+  BridgeBodyTimeoutError,
+  BridgeBodyTooLargeError,
   computeInlineAttachmentBytes,
+  createBridgeBodyBudget,
   isAllowedBridgeHost,
   MAX_BRIDGE_ATTACHMENT_ID_CHARS,
   MAX_BRIDGE_INLINE_ATTACHMENT_BYTES,
@@ -74,6 +78,10 @@ interface RendererReply {
 
 // One 50 MiB attachment inline is ~67 MiB of base64 plus JSON.
 const MAX_BODY_BYTES = 72 * 1024 * 1024;
+// Non-attachment control routes (/tools/:name, /mcp) never accept inline binary attachments.
+const MAX_CONTROL_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_CONCURRENT_BODY_READS = 16;
+const MAX_INFLIGHT_BODY_BYTES = 96 * 1024 * 1024;
 const MAX_BODY_IDLE_MS = 60_000;
 const MAX_BODY_TOTAL_MS = 10 * 60_000;
 
@@ -95,6 +103,7 @@ export class Bridge {
   private info: BridgeInfo | null = null;
   private pending = new Map<string, { resolve: (r: RendererReply) => void; timer: ReturnType<typeof setTimeout> }>();
   private attachmentGrants = new Map<string, { paths: string[]; expiresAt: number }>();
+  private bodyBudget = createBridgeBodyBudget(MAX_CONCURRENT_BODY_READS, MAX_INFLIGHT_BODY_BYTES);
   private windowProvider: () => BrowserWindow | null;
   private readAttachments: (paths: string[]) => Attachment[];
 
@@ -120,6 +129,7 @@ export class Bridge {
       userDataDir: app.getPath("userData"),
       bridgeDataDir: bridgeDir(),
       xdgConfigHome: process.env.XDG_CONFIG_HOME,
+      dittoConfigDir: process.env.DITTO_CONFIG_DIR,
     };
   }
 
@@ -294,7 +304,7 @@ export class Bridge {
         } catch {
           return json(res, 400, { error: "invalid_tool_name" });
         }
-        const rawArgs = await readJson(req);
+        const rawArgs = await this.readJsonBody(req, MAX_CONTROL_BODY_BYTES);
         if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
           return json(res, 400, { ok: false, error: "tool arguments must be a JSON object" });
         }
@@ -304,7 +314,7 @@ export class Bridge {
         return json(res, r.ok ? 200 : /not open|timed out|shutting down/.test(r.error ?? "") ? 503 : 400, { ok: r.ok, result: r.result, error: r.error });
       }
       if (url.pathname === "/generate" && req.method === "POST") {
-        const rawBody = await readJson(req);
+        const rawBody = await this.readJsonBody(req, MAX_BODY_BYTES);
         if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
           return json(res, 400, { ok: false, error: "generate body must be a JSON object" });
         }
@@ -359,7 +369,7 @@ export class Bridge {
       if (url.pathname === "/mcp" && req.method === "POST") {
         let rpc: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
         try {
-          const parsed = await readJson(req);
+          const parsed = await this.readJsonBody(req, MAX_CONTROL_BODY_BYTES);
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
             return json(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } });
           }
@@ -386,14 +396,27 @@ export class Bridge {
       return json(res, 404, { error: "not_found" });
     } catch (err) {
       if (err instanceof BridgeAttachmentBlockedError) return json(res, 403, { ok: false, error: err.message });
-      if (errorMessage(err) === "body too large") return json(res, 413, { error: "body_too_large" });
-      if (errorMessage(err) === "body timeout") {
+      if (err instanceof BridgeBodyBudgetError) {
+        res.setHeader("Connection", "close");
+        res.once("finish", () => req.socket?.destroy());
+        return json(res, 429, { error: "too_many_requests" });
+      }
+      if (err instanceof BridgeBodyTooLargeError) {
+        res.setHeader("Connection", "close");
+        res.once("finish", () => req.socket?.destroy());
+        return json(res, 413, { error: "body_too_large" });
+      }
+      if (err instanceof BridgeBodyTimeoutError) {
         res.setHeader("Connection", "close");
         res.once("finish", () => req.socket?.destroy());
         return json(res, 408, { error: "request_timeout" });
       }
       return json(res, 500, { error: errorMessage(err) });
     }
+  }
+
+  private readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+    return this.bodyBudget.readJson(req, maxBytes, { idleMs: MAX_BODY_IDLE_MS, totalMs: MAX_BODY_TOTAL_MS });
   }
 
   /**
@@ -573,50 +596,4 @@ function sameSecret(given: string, expected: string): boolean {
   const a = Buffer.from(given);
   const b = Buffer.from(expected);
   return a.length === b.length && timingSafeEqual(a, b);
-}
-
-function readJson(req: IncomingMessage): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    let settled = false;
-    const finish = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(idleTimer);
-      clearTimeout(totalTimer);
-      fn();
-    };
-    const onTimeout = () => {
-      chunks.length = 0;
-      finish(() => reject(new Error("body timeout")));
-    };
-    const idleTimer = setTimeout(onTimeout, MAX_BODY_IDLE_MS);
-    const totalTimer = setTimeout(onTimeout, MAX_BODY_TOTAL_MS);
-    req.on("data", (c: Buffer) => {
-      if (settled) return;
-      idleTimer.refresh();
-      size += c.length;
-      if (size > MAX_BODY_BYTES) {
-        // Keep the socket so the caller still gets a 413: stop buffering and drain the rest.
-        if (chunks.length) chunks.length = 0;
-        finish(() => reject(new Error("body too large")));
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on("end", () => {
-      if (settled || size > MAX_BODY_BYTES) return;
-      const text = Buffer.concat(chunks).toString("utf8");
-      if (!text.trim()) return finish(() => resolve({}));
-      try {
-        const parsed: unknown = JSON.parse(text);
-        finish(() => resolve(parsed));
-      } catch (e) {
-        finish(() => reject(new Error(`invalid JSON body: ${(e as Error).message}`)));
-      }
-    });
-    req.on("error", (err) => finish(() => reject(err)));
-    req.on("aborted", () => finish(() => reject(new Error("request aborted"))));
-  });
 }

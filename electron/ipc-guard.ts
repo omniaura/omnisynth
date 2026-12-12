@@ -36,8 +36,179 @@ export const MAX_BRIDGE_PROMPT_CHARS = 64_000;
 export const MAX_BRIDGE_ATTACHMENT_ID_CHARS = 64;
 export const MAX_BRIDGE_INLINE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const MAX_BRIDGE_TOTAL_INLINE_BYTES = 60 * 1024 * 1024;
+// 50 MiB of binary attachments expands to ~67 MiB of base64, fitting inside MAX_CHAT_REQUEST_BYTES (80 MiB) with framing.
+export const MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 // 80 MiB accommodates a 50 MiB base64 audio/image attachment (~67 MiB) plus messages and tool schemas.
 export const MAX_CHAT_REQUEST_BYTES = 80 * 1024 * 1024;
+
+export class BridgeBodyTooLargeError extends Error {
+  constructor() {
+    super("body too large");
+    this.name = "BridgeBodyTooLargeError";
+  }
+}
+
+export class BridgeBodyBudgetError extends Error {
+  constructor() {
+    super("body budget exceeded");
+    this.name = "BridgeBodyBudgetError";
+  }
+}
+
+export class BridgeBodyTimeoutError extends Error {
+  constructor() {
+    super("body timeout");
+    this.name = "BridgeBodyTimeoutError";
+  }
+}
+
+export interface BridgeBodyBudget {
+  readonly maxConcurrent: number;
+  readonly maxInflightBytes: number;
+  activeReads(): number;
+  inflightBytes(): number;
+  readJson(req: IncomingMessage, maxBytes: number, opts?: { idleMs?: number; totalMs?: number }): Promise<unknown>;
+}
+
+/** Shared concurrent-reader and aggregate in-flight byte budget for bridge JSON request bodies. */
+export function createBridgeBodyBudget(maxConcurrent = 16, maxInflightBytes = 96 * 1024 * 1024): BridgeBodyBudget {
+  let active = 0;
+  let inflight = 0;
+  return {
+    maxConcurrent,
+    maxInflightBytes,
+    activeReads: () => active,
+    inflightBytes: () => inflight,
+    async readJson(req, maxBytes, opts = {}) {
+      if (active >= maxConcurrent) throw new BridgeBodyBudgetError();
+      active++;
+      let reserved = 0;
+      const release = () => {
+        if (reserved > 0) {
+          inflight = Math.max(0, inflight - reserved);
+          reserved = 0;
+        }
+      };
+      try {
+        return await readBoundedBridgeJson(req, {
+          maxBytes,
+          idleMs: opts.idleMs,
+          totalMs: opts.totalMs,
+          reserveBytes: (n) => {
+            if (inflight + n > maxInflightBytes) return false;
+            inflight += n;
+            reserved += n;
+            return true;
+          },
+          releaseBytes: release,
+        });
+      } finally {
+        release();
+        active = Math.max(0, active - 1);
+      }
+    },
+  };
+}
+
+function readBoundedBridgeJson(
+  req: IncomingMessage,
+  opts: {
+    maxBytes: number;
+    idleMs?: number;
+    totalMs?: number;
+    reserveBytes?: (n: number) => boolean;
+    releaseBytes?: () => void;
+  },
+): Promise<unknown> {
+  const { maxBytes, idleMs = 60_000, totalMs = 10 * 60_000 } = opts;
+  return new Promise((resolve, reject) => {
+    const declared = Number(req.headers["content-length"]);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      reject(new BridgeBodyTooLargeError());
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(idleTimer);
+      clearTimeout(totalTimer);
+      opts.releaseBytes?.();
+      fn();
+    };
+    const onTimeout = () => {
+      chunks.length = 0;
+      finish(() => reject(new BridgeBodyTimeoutError()));
+    };
+    const idleTimer = setTimeout(onTimeout, idleMs);
+    const totalTimer = setTimeout(onTimeout, totalMs);
+    req.on("data", (c: Buffer) => {
+      if (settled) return;
+      idleTimer.refresh();
+      size += c.length;
+      if (size > maxBytes) {
+        chunks.length = 0;
+        finish(() => reject(new BridgeBodyTooLargeError()));
+        return;
+      }
+      if (opts.reserveBytes && !opts.reserveBytes(c.length)) {
+        chunks.length = 0;
+        finish(() => reject(new BridgeBodyBudgetError()));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => {
+      if (settled || size > maxBytes) return;
+      const text = Buffer.concat(chunks).toString("utf8");
+      chunks.length = 0;
+      if (!text.trim()) return finish(() => resolve({}));
+      try {
+        const parsed: unknown = JSON.parse(text);
+        finish(() => resolve(parsed));
+      } catch (e) {
+        finish(() => reject(new Error(`invalid JSON body: ${(e as Error).message}`)));
+      }
+    });
+    req.on("error", (err) => {
+      chunks.length = 0;
+      finish(() => reject(err));
+    });
+    req.on("aborted", () => {
+      chunks.length = 0;
+      finish(() => reject(new Error("request aborted")));
+    });
+  });
+}
+
+/**
+ * Claim one-time dropped-file grants in request order. Each granted path is deleted
+ * immediately upon being claimed so duplicate entries in the same IPC batch cannot
+ * replay a single drop grant multiple times.
+ */
+export function claimDroppedGrants(
+  dropped: Map<string, number>,
+  paths: unknown,
+  now = Date.now(),
+  maxPaths = 64,
+): Array<string | null> {
+  if (!Array.isArray(paths)) return [];
+  const cap = Math.max(0, Math.floor(maxPaths));
+  const out: Array<string | null> = [];
+  const len = Math.min(paths.length, cap);
+  for (let i = 0; i < len; i++) {
+    const p = paths[i];
+    if (typeof p === "string" && p && (dropped.get(p) ?? 0) >= now) {
+      dropped.delete(p);
+      out.push(p);
+    } else {
+      out.push(null);
+    }
+  }
+  return out;
+}
 
 /** Compute the real decoded byte length of an inline bridge attachment (never trusting client-supplied `size`). */
 export function computeInlineAttachmentBytes(kind: "image" | "audio" | "text", data: string): number {
@@ -440,22 +611,58 @@ export function parseCodexConfig(text: string): { baseUrl?: string; envKey?: str
       tables.set(name, current);
       continue;
     }
-    const kv = /^\s*([A-Za-z0-9_-]+)\s*=\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)')\s*(?:#.*)?$/.exec(line);
+    const kv = /^\s*(?:"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)'|([A-Za-z0-9_-]+))\s*=\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)')\s*(?:#.*)?$/.exec(line);
     if (kv) {
-      const key = kv[1];
-      const val = kv[2] ?? kv[3] ?? "";
+      const key = kv[1] ?? kv[2] ?? kv[3];
+      const val = kv[4] ?? kv[5] ?? "";
       if (!current.has(key)) current.set(key, val);
       continue;
     }
+    // Fail closed only when a basic-quoted key decodes to a guarded provider key (`env_key`, `base_url`, `model_provider`).
+    const escapedKey = /^\s*"([^"\r\n]*)"\s*=/.exec(line);
+    if (escapedKey && escapedKey[1].includes("\\")) {
+      let decoded = "";
+      let valid = true;
+      for (let i = 0; i < escapedKey[1].length; i++) {
+        const ch = escapedKey[1][i];
+        if (ch !== "\\") {
+          decoded += ch;
+          continue;
+        }
+        const esc = /^(?:([btnfr"\\])|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8}))/.exec(escapedKey[1].slice(i + 1));
+        if (!esc) {
+          valid = false;
+          break;
+        }
+        i += esc[0].length;
+        if (esc[1]) {
+          const simple: Record<string, string> = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", '"': '"', "\\": "\\" };
+          decoded += simple[esc[1]];
+        } else {
+          const cp = parseInt(esc[2] ?? esc[3], 16);
+          if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+            valid = false;
+            break;
+          }
+          decoded += String.fromCodePoint(cp);
+        }
+      }
+      if (valid && (decoded === "env_key" || decoded === "base_url" || decoded === "model_provider")) {
+        current.set(decoded, null);
+      }
+    }
     // Record non-string/multiline assignments as invalid (null) so explicit invalid values fail closed.
-    const anyAssign = /^\s*([A-Za-z0-9_-]+)\s*=/.exec(line);
-    if (anyAssign && !current.has(anyAssign[1])) {
-      const closedMultiline = /^\s*[A-Za-z0-9_-]+\s*=\s*(?:"""([^"\\\r\n]*)"""|'''([^'\r\n]*)''')\s*(?:#.*)?$/.exec(line);
-      if (closedMultiline) {
-        current.set(anyAssign[1], closedMultiline[1] ?? closedMultiline[2] ?? "");
-        continue;
-      } else {
-        current.set(anyAssign[1], null);
+    const anyAssign = /^\s*(?:"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)'|([A-Za-z0-9_-]+))\s*=/.exec(line);
+    if (anyAssign) {
+      const key = anyAssign[1] ?? anyAssign[2] ?? anyAssign[3];
+      if (!current.has(key)) {
+        const closedMultiline = /^\s*(?:"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+'|[A-Za-z0-9_-]+)\s*=\s*(?:"""([^"\\\r\n]*)"""|'''([^'\r\n]*)''')\s*(?:#.*)?$/.exec(line);
+        if (closedMultiline) {
+          current.set(key, closedMultiline[1] ?? closedMultiline[2] ?? "");
+          continue;
+        } else {
+          current.set(key, null);
+        }
       }
     }
     inMultiline = advanceTomlMultiline(line, inMultiline);
@@ -757,20 +964,20 @@ const SENSITIVE_HOME_REL_DIRS = [
   ".cargo",
   ".claude",
   ".codex",
+  ".cursor",
+  ".gemini",
+  ".windsurf",
+  ".continue",
+  ".aider",
+  ".antigravity",
   ".ditto",
   ".t3/userdata",
-  ".config/heyditto",
-  ".config/omnisynth",
-  ".config/gh",
-  ".config/gcloud",
-  ".config/opencode",
-  ".config/1Password",
-  ".config/google-chrome",
-  ".config/chromium",
-  ".config/BraveSoftware",
+  ".config",
   ".password-store",
   ".mozilla",
   ".local/share/opencode",
+  ".local/share/keyrings",
+  ".local/share/gnome-keyring",
   "Library/Keychains",
   "Library/Cookies",
   "Library/Safari",
@@ -820,6 +1027,7 @@ export interface BridgeAttachmentPolicyOptions {
   userDataDir?: string;
   bridgeDataDir?: string;
   xdgConfigHome?: string;
+  dittoConfigDir?: string;
   resolveReal?: (p: string) => string;
   isRegularFile?: (p: string) => boolean;
 }
@@ -853,6 +1061,10 @@ export function resolveAllowedBridgeAttachmentPath(
   };
   for (const dir of [canonicalDir(opts.userDataDir), canonicalDir(opts.bridgeDataDir)]) {
     if (dir && isInsideDir(real, dir)) return { ok: false, reason: "access to OmniSynth application data is blocked" };
+  }
+  const dittoConfig = canonicalDir(opts.dittoConfigDir);
+  if (dittoConfig && isInsideDir(real, dittoConfig)) {
+    return { ok: false, reason: "access to Ditto CLI configuration is blocked" };
   }
   for (const sysDir of SENSITIVE_SYSTEM_DIRS) {
     const blocked = canonicalDir(sysDir) ?? sysDir;

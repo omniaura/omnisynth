@@ -34,6 +34,7 @@ export const PATH2D_BUDGET_BLOCK = 4096;
 const _Number = Number;
 const _String = String;
 const _RangeError = RangeError;
+const _TypeError = TypeError;
 const _isFinite = Number.isFinite;
 const _isNaN = Number.isNaN;
 const _parseInt = Number.parseInt;
@@ -52,8 +53,20 @@ const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectPrototype = Object.prototype;
 const _ObjectKeys = Object.keys;
+const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectHasOwn = Object.prototype.hasOwnProperty;
+const _DateGetTime = Date.prototype.getTime;
+const _RegExpPrototype = RegExp.prototype;
+const _RegExpSourceGet = _ObjectGetOwnPropertyDescriptor(RegExp.prototype, "source")?.get;
+const _BooleanPrototype = Boolean.prototype;
+const _BooleanValueOf = Boolean.prototype.valueOf;
+const _NumberPrototype = Number.prototype;
+const _NumberValueOf = Number.prototype.valueOf;
+const _StringPrototype = String.prototype;
+const _StringValueOf = String.prototype.valueOf;
+const _BigIntValueOf = typeof BigInt !== "undefined" ? BigInt.prototype.valueOf : undefined;
 const _Proxy = Proxy;
 const _ReflectApply = Reflect.apply;
 const _ReflectConstruct = Reflect.construct;
@@ -147,10 +160,15 @@ const _MapIterNext = (_ObjectGetPrototypeOf(new _Map().keys()) as { next: () => 
 const _MapSizeGet = _ObjectGetOwnPropertyDescriptor(Map.prototype, "size")?.get;
 const _Set = Set;
 const _SetAdd = Set.prototype.add;
+const _SetHas = Set.prototype.has;
 const _SetDelete = Set.prototype.delete;
 const _SetValues = Set.prototype.values;
+const _SetSizeGet = _ObjectGetOwnPropertyDescriptor(Set.prototype, "size")?.get;
+const _SetIterNext = (_ObjectGetPrototypeOf(new _Set().values()) as { next: () => IteratorResult<unknown> }).next;
+const _MapEntriesIterNext = (_ObjectGetPrototypeOf(new _Map().entries()) as { next: () => IteratorResult<[unknown, unknown]> }).next;
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
+const _WeakMapHas = WeakMap.prototype.has;
 const _WeakMapSet = WeakMap.prototype.set;
 const _WeakMapDelete = WeakMap.prototype.delete;
 const _WeakSet = WeakSet;
@@ -2112,6 +2130,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     : undefined;
   const origOffscreenWidthGet = origOffscreenWidthDesc?.get;
   const origOffscreenHeightGet = origOffscreenHeightDesc?.get;
+  const origOffscreenWidthSet = origOffscreenWidthDesc?.set;
+  const origOffscreenHeightSet = origOffscreenHeightDesc?.set;
   if (NativeOffscreenCanvas) {
     capCanvasDimensionAccessor(NativeOffscreenCanvas.prototype, "width", origOffscreenHeightGet, "OffscreenCanvas");
     capCanvasDimensionAccessor(NativeOffscreenCanvas.prototype, "height", origOffscreenWidthGet, "OffscreenCanvas");
@@ -2775,10 +2795,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
   }
 
+  let origImageBitmapClose: (() => void) | undefined;
   if (typeof ImageBitmap !== "undefined") {
     const closeDesc = _ObjectGetOwnPropertyDescriptor(ImageBitmap.prototype, "close");
     if (closeDesc && typeof closeDesc.value === "function" && closeDesc.configurable !== false) {
       const origClose = closeDesc.value as () => void;
+      origImageBitmapClose = origClose;
       _ObjectDefineProperty(ImageBitmap.prototype, "close", {
         configurable: false,
         writable: false,
@@ -3067,6 +3089,683 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         });
       }
     }
+  }
+
+  // --- structuredClone & postMessage graphics-surface cloning/transfer guards ---
+  // Cloning or transferring an ImageBitmap, OffscreenCanvas, or ImageData via structuredClone,
+  // MessagePort.prototype.postMessage, or window.postMessage mints a brand-new native object
+  // outside graphicsBudget's WeakMap so closing the original would zero liveBytes while retaining
+  // untracked multi-GiB GPU/Skia memory.
+  const origStructuredClone =
+    typeof (globalThis as { structuredClone?: unknown }).structuredClone === "function"
+      ? ((globalThis as unknown as { structuredClone: (value: unknown, options?: { transfer?: unknown[] }) => unknown }).structuredClone)
+      : undefined;
+  const MAX_CLONE_TRANSFER_ITEMS = 1024;
+  const MAX_CLONE_SCAN_NODES = 100_000;
+  const isNativeImageBitmap = (v: unknown): boolean => hasNativeGetter(v, origImageBitmapWidthGet);
+  const isNativeOffscreenCanvas = (v: unknown): boolean => hasNativeGetter(v, origOffscreenWidthGet);
+  const isNativeImageData = (v: unknown): boolean => hasNativeGetter(v, origImageDataWidthGet);
+  const isBlockedGraphicsCloneSurface = (v: unknown): boolean =>
+    isNativeImageBitmap(v) || isNativeOffscreenCanvas(v) || isNativeImageData(v);
+
+  const releaseClonedGraphicsSurface = (v: unknown): void => {
+    if (isNativeImageBitmap(v) && origImageBitmapClose) {
+      try {
+        _ReflectApply(origImageBitmapClose, v, []);
+      } catch {
+        /* ignore */
+      }
+    } else if (isNativeOffscreenCanvas(v)) {
+      try {
+        if (origOffscreenWidthSet) _ReflectApply(origOffscreenWidthSet, v, [0]);
+        if (origOffscreenHeightSet) _ReflectApply(origOffscreenHeightSet, v, [0]);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  const extractSafeTransferList = (rawTransfer: unknown, label: string): unknown[] | undefined => {
+    if (rawTransfer === undefined || rawTransfer === null) return undefined;
+    const out: unknown[] = [];
+    if (_ArrayIsArray(rawTransfer)) {
+      const len = rawTransfer.length;
+      if (len > MAX_CLONE_TRANSFER_ITEMS) {
+        throw new _RangeError(`${label} transfer list exceeds maximum of ${MAX_CLONE_TRANSFER_ITEMS} items.`);
+      }
+      for (let i = 0; i < len; i++) {
+        const item = rawTransfer[i];
+        if (isBlockedGraphicsCloneSurface(item)) {
+          throw new _RangeError(`${label} cannot transfer graphics surfaces outside the graphics memory budget.`);
+        }
+        out[out.length] = item;
+      }
+      return out;
+    }
+    if (typeof rawTransfer === "object" || typeof rawTransfer === "string") {
+      const iterFn = (rawTransfer as Record<PropertyKey, unknown>)[_SymbolIterator];
+      if (typeof iterFn !== "function") {
+        throw new _TypeError(`${label} transfer list must be iterable.`);
+      }
+      const iter = _ReflectApply(iterFn as () => Iterator<unknown>, rawTransfer, []);
+      for (;;) {
+        const step = iter.next();
+        if (step.done) break;
+        if (out.length >= MAX_CLONE_TRANSFER_ITEMS) {
+          throw new _RangeError(`${label} transfer list exceeds maximum of ${MAX_CLONE_TRANSFER_ITEMS} items.`);
+        }
+        if (isBlockedGraphicsCloneSurface(step.value)) {
+          throw new _RangeError(`${label} cannot transfer graphics surfaces outside the graphics memory budget.`);
+        }
+        out[out.length] = step.value;
+      }
+      return out;
+    }
+    throw new _TypeError(`${label} transfer list must be iterable.`);
+  };
+
+  const isNativeArrayBuffer = (v: unknown): boolean => {
+    if (!_abByteLengthGet || !v || typeof v !== "object") return false;
+    try {
+      _ReflectApply(_abByteLengthGet, v, []);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const inspectClonedGraph = (
+    root: unknown,
+    label: string,
+    collectArrayBuffers = false,
+  ): ArrayBuffer[] => {
+    const visited = new _WeakSet<object>();
+    const stack: unknown[] = [root];
+    const buffers = collectArrayBuffers ? new _Set<ArrayBuffer>() : null;
+    let nodes = 0;
+    let foundGraphics = false;
+    let overflow = false;
+
+    while (stack.length > 0) {
+      const cur = stack[stack.length - 1];
+      stack.length -= 1;
+      if (!cur || typeof cur !== "object") continue;
+      if (_ReflectApply(_WeakSetHas, visited, [cur])) continue;
+      _ReflectApply(_WeakSetAdd, visited, [cur]);
+
+      if (++nodes > MAX_CLONE_SCAN_NODES) {
+        overflow = true;
+        break;
+      }
+      if (isBlockedGraphicsCloneSurface(cur)) {
+        foundGraphics = true;
+        releaseClonedGraphicsSurface(cur);
+        continue;
+      }
+      if (isNativeArrayBuffer(cur)) {
+        if (buffers) _ReflectApply(_SetAdd, buffers, [cur as ArrayBuffer]);
+        continue;
+      }
+      if (_ArrayBufferIsView(cur)) {
+        if (buffers) {
+          let backing: unknown;
+          try {
+            backing = _typedArrayBufferGet ? _ReflectApply(_typedArrayBufferGet, cur, []) : undefined;
+          } catch {
+            try {
+              backing = _dataViewBufferGet ? _ReflectApply(_dataViewBufferGet, cur, []) : undefined;
+            } catch {
+              backing = undefined;
+            }
+          }
+          if (isNativeArrayBuffer(backing)) _ReflectApply(_SetAdd, buffers, [backing as ArrayBuffer]);
+        }
+        continue;
+      }
+      if (_ArrayIsArray(cur)) {
+        for (let i = 0; i < cur.length; i++) {
+          if (i in cur) stack[stack.length] = cur[i];
+        }
+        continue;
+      }
+      // Native Map / Set created by structuredClone
+      if (_MapSizeGet) {
+        let isMap = false;
+        try {
+          _ReflectApply(_MapSizeGet, cur, []);
+          isMap = true;
+        } catch {
+          isMap = false;
+        }
+        if (isMap) {
+          const it = _ReflectApply(_MapEntries, cur, []) as IterableIterator<[unknown, unknown]>;
+          for (;;) {
+            const step = _ReflectApply(_MapEntriesIterNext, it, []) as IteratorResult<[unknown, unknown]>;
+            if (step.done) break;
+            stack[stack.length] = step.value[0];
+            stack[stack.length] = step.value[1];
+          }
+          continue;
+        }
+      }
+      if (typeof Set !== "undefined") {
+        let isSet = false;
+        try {
+          const it = _ReflectApply(_SetValues, cur, []) as IterableIterator<unknown>;
+          isSet = true;
+          for (;;) {
+            const step = _ReflectApply(_SetIterNext, it, []) as IteratorResult<unknown>;
+            if (step.done) break;
+            stack[stack.length] = step.value;
+          }
+        } catch {
+          isSet = false;
+        }
+        if (isSet) continue;
+      }
+      // Plain objects / Errors / etc. (guaranteed getter-free on structuredClone output;
+      // use getOwnPropertyNames so non-enumerable Error.cause / AggregateError.errors are inspected too)
+      const keys = _ObjectGetOwnPropertyNames(cur);
+      for (let i = 0; i < keys.length; i++) {
+        stack[stack.length] = (cur as Record<string, unknown>)[keys[i]];
+      }
+    }
+
+    if (foundGraphics) {
+      throw new _RangeError(`${label} cannot clone or transfer graphics surfaces outside the graphics memory budget.`);
+    }
+    if (overflow) {
+      throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+    }
+    const out: ArrayBuffer[] = [];
+    if (buffers) {
+      const it = _ReflectApply(_SetValues, buffers, []) as IterableIterator<ArrayBuffer>;
+      for (;;) {
+        const step = _ReflectApply(_SetIterNext, it, []) as IteratorResult<ArrayBuffer>;
+        if (step.done) break;
+        out[out.length] = step.value;
+      }
+    }
+    return out;
+  };
+
+  if (origStructuredClone) {
+    const isNativeSharedArrayBuffer = (v: unknown): boolean => {
+      if (!_sabByteLengthGet || !v || typeof v !== "object") return false;
+      try {
+        _ReflectApply(_sabByteLengthGet, v, []);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const isNativeMethodMatch = (v: unknown, fn: ((...args: unknown[]) => unknown) | undefined): boolean => {
+      if (!fn || !v || typeof v !== "object") return false;
+      try {
+        _ReflectApply(fn, v, []);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    // Native value/leaf types whose structuredClone serialization reads only internal slots
+    // (never user getters) and cannot hold references to graphics surfaces.
+    const isNativeCloneLeaf = (v: unknown): boolean =>
+      isNativeArrayBuffer(v) ||
+      isNativeSharedArrayBuffer(v) ||
+      _ArrayBufferIsView(v) ||
+      isNativeBlobObj(v) ||
+      isNativeMethodMatch(v, _DateGetTime) ||
+      (v !== _RegExpPrototype && hasNativeGetter(v, _RegExpSourceGet)) ||
+      (v !== _BooleanPrototype && isNativeMethodMatch(v, _BooleanValueOf)) ||
+      (v !== _NumberPrototype && isNativeMethodMatch(v, _NumberValueOf)) ||
+      (v !== _StringPrototype && isNativeMethodMatch(v, _StringValueOf)) ||
+      isNativeMethodMatch(v, _BigIntValueOf);
+
+    // Materialize a single-pass, getter-free snapshot of `root` before passing non-ArrayBuffer
+    // transferables (such as MessagePort) to native `structuredClone`:
+    // - Every own enumerable property/getter on plain objects, arrays, and custom containers is
+    //   read AT MOST ONCE, eliminating getter TOCTOU between validation and native cloning.
+    // - Blocked graphics surfaces, oversized graphs, and non-cloneable values throw BEFORE any
+    //   caller transferable is detached.
+    // - Objects present in `transferSet` (already verified not to be graphics surfaces) are kept
+    //   by reference so the final native `origStructuredClone([snapshot, safeTransfer], { transfer })`
+    //   transfers them intact.
+    const materializeTransferSafeSnapshot = (
+      root: unknown,
+      transferSet: Set<unknown>,
+      label: string,
+    ): unknown => {
+      const memo = new _WeakMap<object, unknown>();
+      const transferNodes: object[] = [];
+      const fallbackNodes: Array<{ outObj: object; err: unknown }> = [];
+      const edgeParents: object[] = [];
+      const edgeChildren: object[] = [];
+      let nodes = 0;
+
+      type WorkItem =
+        | { kind: "prop"; src: Record<string, unknown>; dst: Record<string, unknown>; key: string }
+        | { kind: "map"; dst: Map<unknown, unknown>; rawKey: unknown; rawVal: unknown }
+        | { kind: "set"; dst: Set<unknown>; rawVal: unknown };
+      const work: WorkItem[] = [];
+
+      const recordEdge = (parent: object, child: unknown): void => {
+        if (child && typeof child === "object") {
+          const idx = edgeParents.length;
+          if (idx >= MAX_CLONE_SCAN_NODES * 4) {
+            throw new _RangeError(`${label} payload exceeds maximum inspectable object graph edge count (${MAX_CLONE_SCAN_NODES * 4}).`);
+          }
+          edgeParents[idx] = parent;
+          edgeChildren[idx] = child as object;
+        }
+      };
+
+      const checkBudget = (add = 1): void => {
+        nodes += add;
+        if (nodes > MAX_CLONE_SCAN_NODES) {
+          throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+        }
+      };
+
+      const stageNode = (cur: unknown): unknown => {
+        if (cur === null || cur === undefined) return cur;
+        const t = typeof cur;
+        if (t === "boolean" || t === "number" || t === "string" || t === "bigint") return cur;
+        if (t === "function" || t === "symbol") {
+          // Trigger native DataCloneError before any transferables are detached.
+          return _ReflectApply(origStructuredClone, globalThis, [cur]);
+        }
+        const obj = cur as object;
+        if (_ReflectApply(_WeakMapHas, memo, [obj])) {
+          return _ReflectApply(_WeakMapGet, memo, [obj]);
+        }
+        checkBudget(1);
+        if (isBlockedGraphicsCloneSurface(obj)) {
+          throw new _RangeError(`${label} cannot clone or transfer graphics surfaces outside the graphics memory budget.`);
+        }
+        if (_ReflectApply(_SetHas, transferSet, [obj])) {
+          transferNodes[transferNodes.length] = obj;
+          _ReflectApply(_WeakMapSet, memo, [obj, obj]);
+          return obj;
+        }
+        if (isNativeCloneLeaf(obj)) {
+          _ReflectApply(_WeakMapSet, memo, [obj, obj]);
+          return obj;
+        }
+        if (_ArrayIsArray(obj)) {
+          const out: unknown[] = [];
+          out.length = obj.length;
+          _ReflectApply(_WeakMapSet, memo, [obj, out]);
+          const keys = _ObjectKeys(obj);
+          if (work.length + keys.length > MAX_CLONE_SCAN_NODES * 2) {
+            throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+          }
+          for (let i = keys.length - 1; i >= 0; i--) {
+            work[work.length] = {
+              kind: "prop",
+              src: obj as unknown as Record<string, unknown>,
+              dst: out as unknown as Record<string, unknown>,
+              key: keys[i],
+            };
+          }
+          return out;
+        }
+        if (hasNativeGetter(obj, _MapSizeGet)) {
+          const out = new _Map<unknown, unknown>();
+          _ReflectApply(_WeakMapSet, memo, [obj, out]);
+          const entries: Array<[unknown, unknown]> = [];
+          const it = _ReflectApply(_MapEntries, obj, []) as IterableIterator<[unknown, unknown]>;
+          for (;;) {
+            const step = _ReflectApply(_MapEntriesIterNext, it, []) as IteratorResult<[unknown, unknown]>;
+            if (step.done) break;
+            if (work.length + entries.length >= MAX_CLONE_SCAN_NODES * 2) {
+              throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+            }
+            entries[entries.length] = step.value;
+          }
+          for (let i = entries.length - 1; i >= 0; i--) {
+            work[work.length] = { kind: "map", dst: out, rawKey: entries[i][0], rawVal: entries[i][1] };
+          }
+          return out;
+        }
+        if (hasNativeGetter(obj, _SetSizeGet)) {
+          const out = new _Set<unknown>();
+          _ReflectApply(_WeakMapSet, memo, [obj, out]);
+          const vals: unknown[] = [];
+          const it = _ReflectApply(_SetValues, obj, []) as IterableIterator<unknown>;
+          for (;;) {
+            const step = _ReflectApply(_SetIterNext, it, []) as IteratorResult<unknown>;
+            if (step.done) break;
+            if (work.length + vals.length >= MAX_CLONE_SCAN_NODES * 2) {
+              throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+            }
+            vals[vals.length] = step.value;
+          }
+          for (let i = vals.length - 1; i >= 0; i--) {
+            work[work.length] = { kind: "set", dst: out, rawVal: vals[i] };
+          }
+          return out;
+        }
+        const proto = _ObjectGetPrototypeOf(obj);
+        if (proto === _ObjectPrototype || proto === null) {
+          const out: Record<string, unknown> = {};
+          _ReflectApply(_WeakMapSet, memo, [obj, out]);
+          const keys = _ObjectKeys(obj);
+          if (work.length + keys.length > MAX_CLONE_SCAN_NODES * 2) {
+            throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+          }
+          for (let i = keys.length - 1; i >= 0; i--) {
+            work[work.length] = {
+              kind: "prop",
+              src: obj as Record<string, unknown>,
+              dst: out,
+              key: keys[i],
+            };
+          }
+          return out;
+        }
+        // Non-plain object (Error, DOMPoint, CryptoKey, custom class instance, or exotic Proxy):
+        // Clone without transfer first so failures or blocked graphics surfaces never detach caller
+        // transferables.
+        try {
+          const subClone = _ReflectApply(origStructuredClone, globalThis, [obj]);
+          inspectClonedGraph(subClone, label, false);
+          _ReflectApply(_WeakMapSet, memo, [obj, subClone]);
+          return subClone;
+        } catch (err) {
+          if (err instanceof _RangeError || !err || typeof err !== "object" || (err as { name?: unknown }).name !== "DataCloneError") {
+            throw err;
+          }
+          // Could be a custom class instance whose subgraph reaches a transferred object.
+          // Materialize its own enumerable properties iteratively into a fresh plain object; after
+          // staging completes, exact reverse-BFS reachability from `transferNodes` verifies that
+          // every fallback node genuinely reaches a transferred object (otherwise `err` is rethrown).
+          const out: Record<string, unknown> = {};
+          _ReflectApply(_WeakMapSet, memo, [obj, out]);
+          fallbackNodes[fallbackNodes.length] = { outObj: out, err };
+          const keys = _ObjectKeys(obj);
+          if (work.length + keys.length > MAX_CLONE_SCAN_NODES * 2) {
+            throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_CLONE_SCAN_NODES}).`);
+          }
+          for (let i = keys.length - 1; i >= 0; i--) {
+            work[work.length] = {
+              kind: "prop",
+              src: obj as Record<string, unknown>,
+              dst: out,
+              key: keys[i],
+            };
+          }
+          return out;
+        }
+      };
+
+      const rootOut = stageNode(root);
+      while (work.length > 0) {
+        const item = work[work.length - 1];
+        work.length -= 1;
+        if (item.kind === "prop") {
+          const raw = item.src[item.key];
+          const clonedVal = stageNode(raw);
+          recordEdge(item.dst, clonedVal);
+          _ObjectDefineProperty(item.dst, item.key, {
+            value: clonedVal,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } else if (item.kind === "map") {
+          const k = stageNode(item.rawKey);
+          const v = stageNode(item.rawVal);
+          recordEdge(item.dst, k);
+          recordEdge(item.dst, v);
+          _ReflectApply(_MapSet, item.dst, [k, v]);
+        } else {
+          const v = stageNode(item.rawVal);
+          recordEdge(item.dst, v);
+          _ReflectApply(_SetAdd, item.dst, [v]);
+        }
+      }
+
+      // Exact O(V + E) reverse reachability from `transferNodes`: rescue a non-plain fallback
+      // object if and only if a directed path in the staged graph leads from it to a transferred
+      // object (handles arbitrary cycles, intervening containers, and shared fallbacks cleanly).
+      if (fallbackNodes.length > 0) {
+        const revAdj = new _Map<object, object[]>();
+        for (let i = 0; i < edgeChildren.length; i++) {
+          const child = edgeChildren[i];
+          const parent = edgeParents[i];
+          let list = _ReflectApply(_MapGet, revAdj, [child]) as object[] | undefined;
+          if (!list) {
+            list = [];
+            _ReflectApply(_MapSet, revAdj, [child, list]);
+          }
+          list[list.length] = parent;
+        }
+        const canReachTransfer = new _Set<object>();
+        const queue: object[] = [];
+        for (let i = 0; i < transferNodes.length; i++) {
+          const tn = transferNodes[i];
+          if (!_ReflectApply(_SetHas, canReachTransfer, [tn])) {
+            _ReflectApply(_SetAdd, canReachTransfer, [tn]);
+            queue[queue.length] = tn;
+          }
+        }
+        for (let qi = 0; qi < queue.length; qi++) {
+          const cur = queue[qi];
+          const parents = _ReflectApply(_MapGet, revAdj, [cur]) as object[] | undefined;
+          if (!parents) continue;
+          for (let j = 0; j < parents.length; j++) {
+            const p = parents[j];
+            if (!_ReflectApply(_SetHas, canReachTransfer, [p])) {
+              _ReflectApply(_SetAdd, canReachTransfer, [p]);
+              queue[queue.length] = p;
+            }
+          }
+        }
+        for (let i = 0; i < fallbackNodes.length; i++) {
+          if (!_ReflectApply(_SetHas, canReachTransfer, [fallbackNodes[i].outObj])) {
+            throw fallbackNodes[i].err;
+          }
+        }
+      }
+      return rootOut;
+    };
+
+    const hasNonArrayBufferTransfer = (transfer: unknown[] | undefined): boolean => {
+      if (!transfer || transfer.length === 0) return false;
+      for (let i = 0; i < transfer.length; i++) {
+        if (!isNativeArrayBuffer(transfer[i])) return true;
+      }
+      return false;
+    };
+
+    // Shared clone + validation helper for structuredClone, MessagePort.prototype.postMessage,
+    // and window.postMessage:
+    // - When transfer contains only ArrayBuffers (or is empty), clones without transfer first so
+    //   validation failures never detach caller buffers, then detaches caller buffers on success.
+    // - When transfer contains non-ArrayBuffer transferables (e.g. MessagePort), materializes a
+    //   single-pass getter-free snapshot first (evaluating every getter at most once and rejecting
+    //   graphics surfaces or oversized graphs BEFORE detaching any transferables), then clones
+    //   `[snapshot, safeTransfer]` with `{ transfer: safeTransfer }` and runs post-clone inspection
+    //   (`inspectClonedGraph`). The final native clone plus post-clone inspection is the authoritative
+    //   security boundary (failing closed if anything slipped past the snapshot, even though transferables
+    //   would already be detached in that unreachable fallback case).
+    const cloneAndValidateTransfer = (
+      value: unknown,
+      safeTransfer: unknown[] | undefined,
+      label: string,
+      forPostMessage: boolean,
+    ): { cloned: unknown; outTransfer: unknown[] } => {
+      if (hasNonArrayBufferTransfer(safeTransfer)) {
+        const transferSet = new _Set<unknown>();
+        for (let i = 0; i < safeTransfer!.length; i++) {
+          _ReflectApply(_SetAdd, transferSet, [safeTransfer![i]]);
+        }
+        const snapshot = materializeTransferSafeSnapshot(value, transferSet, label);
+        const pair = _ReflectApply(origStructuredClone, globalThis, [
+          [snapshot, safeTransfer],
+          { transfer: safeTransfer },
+        ]) as [unknown, unknown[]];
+        const cloned = pair[0];
+        const transferredList = _ArrayIsArray(pair[1]) ? pair[1] : [];
+        const extraBuffers = inspectClonedGraph(cloned, label, forPostMessage);
+        if (!forPostMessage) return { cloned, outTransfer: [] };
+        // Combine transferred objects (e.g. MessagePorts, transferred ArrayBuffers) with any
+        // freshly cloned ArrayBuffers in `cloned` without duplicating buffers.
+        const seen = new _Set<unknown>();
+        const outTransfer: unknown[] = [];
+        for (let i = 0; i < transferredList.length; i++) {
+          const item = transferredList[i];
+          if (!_ReflectApply(_SetHas, seen, [item])) {
+            _ReflectApply(_SetAdd, seen, [item]);
+            outTransfer[outTransfer.length] = item;
+          }
+        }
+        for (let i = 0; i < extraBuffers.length; i++) {
+          const buf = extraBuffers[i];
+          if (!_ReflectApply(_SetHas, seen, [buf])) {
+            _ReflectApply(_SetAdd, seen, [buf]);
+            outTransfer[outTransfer.length] = buf;
+          }
+        }
+        return { cloned, outTransfer };
+      }
+
+      const cloned = _ReflectApply(origStructuredClone, globalThis, [value]);
+      const outBuffers = inspectClonedGraph(cloned, label, forPostMessage);
+      if (safeTransfer && safeTransfer.length > 0) {
+        _ReflectApply(origStructuredClone, globalThis, [null, { transfer: safeTransfer }]);
+      }
+      return { cloned, outTransfer: outBuffers };
+    };
+
+    const guardedStructuredClone = function structuredClone(value: unknown, options?: unknown): unknown {
+      let safeTransfer: unknown[] | undefined;
+      if (options !== undefined && options !== null) {
+        if (typeof options !== "object") {
+          throw new _TypeError("structuredClone options must be an object.");
+        }
+        const rawTransfer = (options as { transfer?: unknown }).transfer;
+        if (rawTransfer !== undefined) {
+          safeTransfer = extractSafeTransferList(rawTransfer, "structuredClone");
+        }
+      }
+      return cloneAndValidateTransfer(value, safeTransfer, "structuredClone", false).cloned;
+    };
+
+    const scDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "structuredClone");
+    if (!scDesc || scDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "structuredClone", {
+        value: guardedStructuredClone,
+        writable: false,
+        configurable: false,
+        enumerable: true,
+      });
+    }
+    if (typeof Window !== "undefined") {
+      const wScDesc = _ObjectGetOwnPropertyDescriptor(Window.prototype, "structuredClone");
+      if (wScDesc && wScDesc.configurable !== false) {
+        _ObjectDefineProperty(Window.prototype, "structuredClone", {
+          value: guardedStructuredClone,
+          writable: false,
+          configurable: false,
+          enumerable: true,
+        });
+      }
+    }
+
+    // Wrap MessagePort.prototype.postMessage BEFORE lockWebAudioPrototypes() seals MessagePort.
+    if (typeof MessagePort !== "undefined") {
+      const mpDesc = _ObjectGetOwnPropertyDescriptor(MessagePort.prototype, "postMessage");
+      if (mpDesc && typeof mpDesc.value === "function" && mpDesc.configurable !== false) {
+        const origMpPost = mpDesc.value as (...args: unknown[]) => void;
+        _ObjectDefineProperty(MessagePort.prototype, "postMessage", {
+          configurable: false,
+          writable: false,
+          enumerable: mpDesc.enumerable ?? true,
+          value(this: MessagePort, message: unknown, transferOrOptions?: unknown) {
+            let rawTransfer: unknown;
+            if (transferOrOptions !== undefined && transferOrOptions !== null) {
+              if (_ArrayIsArray(transferOrOptions)) {
+                rawTransfer = transferOrOptions;
+              } else if (typeof transferOrOptions === "object" && "transfer" in (transferOrOptions as object)) {
+                rawTransfer = (transferOrOptions as { transfer?: unknown }).transfer;
+              } else if (
+                typeof (transferOrOptions as Record<PropertyKey, unknown>)[_SymbolIterator] === "function"
+              ) {
+                rawTransfer = transferOrOptions;
+              }
+            }
+            const safeTransfer = extractSafeTransferList(rawTransfer, "MessagePort.postMessage");
+            const { cloned, outTransfer } = cloneAndValidateTransfer(
+              message,
+              safeTransfer,
+              "MessagePort.postMessage",
+              true,
+            );
+            return _ReflectApply(
+              origMpPost,
+              this,
+              outTransfer.length > 0 ? [cloned, outTransfer] : [cloned],
+            );
+          },
+        });
+      }
+    }
+
+    // Wrap window.postMessage (both globalThis and Window.prototype) to stop self-postMessage
+    // graphics-surface cloning/transferring while preserving parent.postMessage captured at load.
+    const wrapWindowPostMessage = (hostObj: object, key: string) => {
+      const desc = _ObjectGetOwnPropertyDescriptor(hostObj, key);
+      if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+      const origWinPost = desc.value as (...args: unknown[]) => void;
+      _ObjectDefineProperty(hostObj, key, {
+        configurable: false,
+        writable: false,
+        enumerable: desc.enumerable ?? true,
+        value(this: unknown, message: unknown, targetOriginOrOptions?: unknown, transfer?: unknown) {
+          let targetOrigin: string | undefined;
+          let rawTransfer = transfer;
+          let usedOptionsObj = false;
+          if (
+            arguments.length <= 2 &&
+            targetOriginOrOptions !== undefined &&
+            targetOriginOrOptions !== null &&
+            typeof targetOriginOrOptions === "object"
+          ) {
+            usedOptionsObj = true;
+            const optsObj = targetOriginOrOptions as { targetOrigin?: unknown; transfer?: unknown };
+            if (optsObj.targetOrigin !== undefined) targetOrigin = _String(optsObj.targetOrigin);
+            rawTransfer = optsObj.transfer;
+          } else if (targetOriginOrOptions !== undefined) {
+            targetOrigin = _String(targetOriginOrOptions);
+          }
+          const safeTransfer = extractSafeTransferList(rawTransfer, "window.postMessage");
+          const { cloned, outTransfer } = cloneAndValidateTransfer(
+            message,
+            safeTransfer,
+            "window.postMessage",
+            true,
+          );
+          if (usedOptionsObj) {
+            const cleanPostOpts: { targetOrigin?: string; transfer?: unknown[] } = {};
+            if (targetOrigin !== undefined) cleanPostOpts.targetOrigin = targetOrigin;
+            if (outTransfer.length > 0) cleanPostOpts.transfer = outTransfer;
+            return _ReflectApply(origWinPost, this, [cloned, cleanPostOpts]);
+          }
+          const fwd: unknown[] = [cloned];
+          if (targetOrigin !== undefined) {
+            fwd[fwd.length] = targetOrigin;
+            if (outTransfer.length > 0) fwd[fwd.length] = outTransfer;
+          }
+          return _ReflectApply(origWinPost, this, fwd);
+        },
+      });
+    };
+    wrapWindowPostMessage(globalThis, "postMessage");
+    if (typeof Window !== "undefined") wrapWindowPostMessage(Window.prototype, "postMessage");
   }
 
   // --- Blob / File pre-decode raster inspection, Blob URL tracking & HTMLImageElement.prototype.decode ---

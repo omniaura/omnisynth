@@ -1165,6 +1165,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
 
   type TrackInfo = {
     isAudio: boolean;
+    hasHdlr: boolean;
+    isExplicitNonAudio: boolean;
+    hasAudioIndicators: boolean;
     mdhdTimescale: number;
     mdhdDuration: number;
     sttsTicks: number;
@@ -1235,6 +1238,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       } else if (match4(b, pos + 4, 0x74, 0x72, 0x61, 0x6b)) {
         const curTrack: TrackInfo = {
           isAudio: false,
+          hasHdlr: false,
+          isExplicitNonAudio: false,
+          hasAudioIndicators: false,
           mdhdTimescale: 0,
           mdhdDuration: 0,
           sttsTicks: 0,
@@ -1253,7 +1259,13 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           stsdInvalid: false,
         };
         if (!walkBoxes(bodyStart, bodyEnd, depth + 1, curTrack)) return false;
-        if (curTrack.isAudio) tracks[tracks.length] = curTrack;
+        if (
+          curTrack.isAudio ||
+          (!curTrack.isExplicitNonAudio &&
+            (curTrack.hasAudioIndicators || !curTrack.hasHdlr || curTrack.stsdInvalid || curTrack.stsdOverflow))
+        ) {
+          tracks[tracks.length] = curTrack;
+        }
       } else if (match4(b, pos + 4, 0x6d, 0x76, 0x68, 0x64) && bodyStart + 20 <= bodyEnd) {
         const ver = b[bodyStart];
         if (ver === 0 && bodyStart + 20 <= bodyEnd) {
@@ -1272,8 +1284,28 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           track.mdhdTimescale = u32be(b, bodyStart + 20);
           track.mdhdDuration = u64be(b, bodyStart + 24);
         }
+      } else if (track && match4(b, pos + 4, 0x73, 0x6d, 0x68, 0x64)) {
+        // Sound Media Header Box (smhd) indicates an audio track even if hdlr is absent or non-standard.
+        track.hasAudioIndicators = true;
       } else if (track && match4(b, pos + 4, 0x68, 0x64, 0x6c, 0x72) && bodyStart + 12 <= bodyEnd) {
-        if (match4(b, bodyStart + 8, 0x73, 0x6f, 0x75, 0x6e)) track.isAudio = true; // "soun"
+        track.hasHdlr = true;
+        if (match4(b, bodyStart + 8, 0x73, 0x6f, 0x75, 0x6e)) {
+          track.isAudio = true; // "soun"
+        } else if (
+          match4(b, bodyStart + 8, 0x76, 0x69, 0x64, 0x65) || // "vide"
+          match4(b, bodyStart + 8, 0x74, 0x65, 0x78, 0x74) || // "text"
+          match4(b, bodyStart + 8, 0x73, 0x62, 0x74, 0x6c) || // "sbtl"
+          match4(b, bodyStart + 8, 0x73, 0x75, 0x62, 0x74) || // "subt"
+          match4(b, bodyStart + 8, 0x68, 0x69, 0x6e, 0x74) || // "hint"
+          match4(b, bodyStart + 8, 0x6d, 0x65, 0x74, 0x61) || // "meta"
+          match4(b, bodyStart + 8, 0x74, 0x6d, 0x63, 0x64) || // "tmcd"
+          match4(b, bodyStart + 8, 0x63, 0x6c, 0x63, 0x70) || // "clcp"
+          match4(b, bodyStart + 8, 0x6d, 0x64, 0x69, 0x72) || // "mdir"
+          match4(b, bodyStart + 8, 0x6f, 0x64, 0x73, 0x6d) || // "odsm"
+          match4(b, bodyStart + 8, 0x73, 0x64, 0x73, 0x6d) // "sdsm"
+        ) {
+          track.isExplicitNonAudio = true;
+        }
       } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x73, 0x64)) {
         if (bodyStart + 8 > bodyEnd) {
           track.stsdInvalid = true;
@@ -1322,6 +1354,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             const isAlac = match4(b, entryPos + 4, 0x61, 0x6c, 0x61, 0x63); // alac
             const isAc3 = match4(b, entryPos + 4, 0x61, 0x63, 0x2d, 0x33) || match4(b, entryPos + 4, 0x65, 0x63, 0x2d, 0x33);
             const isMp3 = match4(b, entryPos + 4, 0x2e, 0x6d, 0x70, 0x33); // .mp3
+            if (pcmBps > 0 || isMp4a || isOpus || isFlac || isAlac || isAc3 || isMp3) {
+              track.hasAudioIndicators = true;
+            }
 
             let codecHasExplicitCh = false;
             const scanStsdChildren = (from: number, lim: number, cDepth: number): boolean => {
@@ -1350,6 +1385,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 const cBodyStart = cPos + cHdrLen;
                 const cBodyEnd = cPos + cSize;
                 if (match4(b, cPos + 4, 0x65, 0x73, 0x64, 0x73)) {
+                  track.hasAudioIndicators = true;
                   const esds = parseEsdsAudioConfig(b, cBodyStart, cBodyEnd);
                   if (!esds.ok) return false;
                   if (esds.channels !== undefined) {
@@ -1363,6 +1399,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                     track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, esds.maxSamplesPerPacket);
                   }
                 } else if (match4(b, cPos + 4, 0x64, 0x4f, 0x70, 0x73)) {
+                  track.hasAudioIndicators = true;
                   // OpusSpecificBox (dOps): version (1B), OutputChannelCount (1B), PreSkip (2B), InputSampleRate (4B), ...
                   if (cBodyStart + 11 > cBodyEnd) return false;
                   const opCh = b[cBodyStart + 1];
@@ -1372,6 +1409,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 48000) : 48000;
                   track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 5760);
                 } else if (match4(b, cPos + 4, 0x64, 0x66, 0x4c, 0x61)) {
+                  track.hasAudioIndicators = true;
                   // FLACSpecificBox (dfLa): 4B FullBox header + 4B metadata header + 34B STREAMINFO.
                   if (cBodyStart + 42 > cBodyEnd) return false;
                   const si = cBodyStart + 8;
@@ -1386,6 +1424,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, maxBlock >= 16 ? maxBlock : 65535);
                   track.flacDeclaredSamples = _MathMax(track.flacDeclaredSamples, flTotal);
                 } else if (match4(b, cPos + 4, 0x77, 0x61, 0x76, 0x65)) {
+                  track.hasAudioIndicators = true;
                   // QuickTime `wave` (siDecompressionParam) container wraps `esds` inside MOV v1/v2 audio entries.
                   if (!scanStsdChildren(cBodyStart, cBodyEnd, cDepth + 1)) return false;
                 }
@@ -1425,6 +1464,13 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
             } else if (isMp3) {
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1152);
+              if (!codecHasExplicitCh) {
+                // `.mp3` sample entries without `esds` (or with forged stsd sampleRate) can carry
+                // MPEG-1/2/2.5 frames at down to 8 kHz stereo; bound conservatively against resampling OOM.
+                track.channels = _MathMax(track.channels, 2);
+                track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
+                track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 2304);
+              }
             } else {
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 4096);
               if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
@@ -1876,7 +1922,12 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   }
 
   const NativeOfflineAudioContext =
-    opts.OfflineAudioContextCtor ?? (typeof OfflineAudioContext !== "undefined" ? OfflineAudioContext : undefined);
+    opts.OfflineAudioContextCtor ??
+    (typeof OfflineAudioContext !== "undefined"
+      ? OfflineAudioContext
+      : typeof (globalThis as Record<string, unknown>).webkitOfflineAudioContext === "function"
+        ? ((globalThis as Record<string, unknown>).webkitOfflineAudioContext as typeof OfflineAudioContext)
+        : undefined);
   if (NativeOfflineAudioContext) {
     const oacRecords = new _WeakMap<object, { samples: number; token: object; transferred: boolean }>();
     const srDesc = _ObjectGetOwnPropertyDescriptor(NativeOfflineAudioContext.prototype, "startRendering");
@@ -1961,6 +2012,15 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       configurable: false,
       enumerable: false,
     });
+    const webkitOfflineDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "webkitOfflineAudioContext");
+    if (webkitOfflineDesc && webkitOfflineDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "webkitOfflineAudioContext", {
+        value: CappedOfflineAudioContext,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
   }
 
   // --- Shared helpers for Web Audio node & context guards ---

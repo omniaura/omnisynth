@@ -201,7 +201,8 @@ const MAX_PAGE_CHECK_HAPS = 200_000;
 const MAX_PAGE_CHECK_CHORDS = 256;
 const MAX_PAGE_SOUNDS = 1024;
 const MAX_PAGE_CHUNK_FRAMES = 1 << 20;
-const MAX_PAGE_STORED_RESULTS = 8;
+const MAX_PAGE_STORED_RESULTS = 2;
+const MAX_PAGE_STORED_FRAMES = MAX_PAGE_STEREO_FRAMES;
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const METER_UNITS = new Set([1, 2, 4, 8, 16, 32]);
 
@@ -210,6 +211,7 @@ function lookupKnown<T>(map: Record<string, T> | null | undefined, name: string)
 }
 
 const results = new _Map<string, Rendered>();
+let storedFrames = 0;
 const logs: string[] = [];
 const pushLog = (message: string) => {
   if (logs.length < 500) _ReflectApply(_arrayPush, logs, [message]);
@@ -1204,14 +1206,29 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   return nullProto({ channels: [buffer.getChannelData(0), buffer.getChannelData(1)], sampleRate: buffer.sampleRate, scheduled: next, stolen, skipped });
 }
 
+function deleteStoredResult(key: string): void {
+  const existing = _ReflectApply(_MapGet, results, [key]) as Rendered | undefined;
+  if (!existing) return;
+  _ReflectApply(_MapDelete, results, [key]);
+  const frames = existing.channels[0]?.length ?? 0;
+  storedFrames = _MathMax(0, storedFrames - frames);
+}
+
 function storeResult(id: string, rendered: Rendered): void {
   if (typeof id !== "string" || !id || id.length > 128) throw new _Error("invalid render result id");
-  if (!_ReflectApply(_MapHas, results, [id]) && _mapSize(results) >= MAX_PAGE_STORED_RESULTS) {
+  const newFrames = rendered.channels[0]?.length ?? 0;
+  if (_ReflectApply(_MapHas, results, [id])) deleteStoredResult(id);
+  while (
+    _mapSize(results) >= MAX_PAGE_STORED_RESULTS ||
+    (storedFrames + newFrames > MAX_PAGE_STORED_FRAMES && _mapSize(results) > 0)
+  ) {
     const keysIter = _ReflectApply(_MapKeys, results, []) as IterableIterator<string>;
     const first = _ReflectApply(_MapIterNext, keysIter, []) as IteratorResult<string>;
-    if (!first.done && first.value !== undefined) _ReflectApply(_MapDelete, results, [first.value]);
+    if (first.done || first.value === undefined) break;
+    deleteStoredResult(first.value);
   }
   _ReflectApply(_MapSet, results, [id, rendered]);
+  storedFrames += newFrames;
 }
 
 async function renderStrudel(opts: {
@@ -1423,10 +1440,100 @@ function release(id: string): void {
   }
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
-    if (key === id || key.startsWith(`${id}:`)) _ReflectApply(_MapDelete, results, [key]);
+    if (key === id || key.startsWith(`${id}:`)) deleteStoredResult(key);
   }
 }
 
-const api = _ObjectFreeze(nullProto({ init, check, renderStrudel, renderTone, listSounds, chunk, release, toneInstruments }));
+// Seal window.omnisynthRender behind a per-page host capability token and a non-re-entrant
+// operation lock so untrusted Strudel code (sync or async via timers/microtasks) cannot call
+// renderTone()/renderStrudel() to allocate unwrapped _OfflineAudioContext buffers or corrupt
+// stored results/logs.
+let sealedHostToken: string | null = null;
+let hostOpDepth = 0;
+
+function assertUnsealedAndIdle(): void {
+  if (sealedHostToken !== null || hostOpDepth > 0) {
+    throw new _Error("window.omnisynthRender is restricted to the CLI host.");
+  }
+}
+
+async function runHostOp<T>(fn: () => Promise<T> | T): Promise<T> {
+  if (hostOpDepth > 0) {
+    throw new _Error("window.omnisynthRender does not allow re-entrant calls.");
+  }
+  hostOpDepth++;
+  try {
+    return await fn();
+  } finally {
+    hostOpDepth--;
+  }
+}
+
+const internalApi = nullProto({
+  init: () => runHostOp(() => init()),
+  check: (opts: Parameters<typeof check>[0]) => runHostOp(() => check(opts)),
+  renderStrudel: (opts: Parameters<typeof renderStrudel>[0]) => runHostOp(() => renderStrudel(opts)),
+  renderTone: (opts: Parameters<typeof renderTone>[0]) => runHostOp(() => renderTone(opts)),
+  listSounds: (opts: Parameters<typeof listSounds>[0]) => runHostOp(() => listSounds(opts)),
+  chunk: (id: string, channel: number, start: number, length: number) => chunk(id, channel, start, length),
+  release: (id: string) => release(id),
+  toneInstruments: () => toneInstruments(),
+});
+
+function initHost(hostToken?: string): Promise<void> {
+  if (sealedHostToken !== null) {
+    throw new _Error("window.omnisynthRender is restricted to the CLI host.");
+  }
+  if (typeof hostToken === "string" && hostToken.length >= 16) {
+    sealedHostToken = hostToken;
+  }
+  return runHostOp(() => init());
+}
+
+function invoke(token: string, method: string, args: unknown[] = []): unknown {
+  if (sealedHostToken === null || typeof token !== "string" || token !== sealedHostToken) {
+    throw new _Error("window.omnisynthRender is restricted to the CLI host.");
+  }
+  if (typeof method !== "string" || !_ObjectHasOwn(internalApi, method)) {
+    throw new _Error(`unknown render host method: ${_String(method)}`);
+  }
+  const fn = (internalApi as Record<string, (...a: unknown[]) => unknown>)[method];
+  return _ReflectApply(fn, undefined, _ArrayIsArray(args) ? args : []);
+}
+
+const api = _ObjectFreeze(
+  nullProto({
+    init: initHost,
+    invoke,
+    check: (opts: Parameters<typeof check>[0]) => {
+      assertUnsealedAndIdle();
+      return internalApi.check(opts);
+    },
+    renderStrudel: (opts: Parameters<typeof renderStrudel>[0]) => {
+      assertUnsealedAndIdle();
+      return internalApi.renderStrudel(opts);
+    },
+    renderTone: (opts: Parameters<typeof renderTone>[0]) => {
+      assertUnsealedAndIdle();
+      return internalApi.renderTone(opts);
+    },
+    listSounds: (opts: Parameters<typeof listSounds>[0]) => {
+      assertUnsealedAndIdle();
+      return internalApi.listSounds(opts);
+    },
+    chunk: (id: string, channel: number, start: number, length: number) => {
+      assertUnsealedAndIdle();
+      return internalApi.chunk(id, channel, start, length);
+    },
+    release: (id: string) => {
+      assertUnsealedAndIdle();
+      return internalApi.release(id);
+    },
+    toneInstruments: () => {
+      assertUnsealedAndIdle();
+      return internalApi.toneInstruments();
+    },
+  }),
+);
 _ObjectDefineProperty(window, "omnisynthRender", { value: api, writable: false, configurable: false, enumerable: true });
 document.title = "omnisynth-render-ready";

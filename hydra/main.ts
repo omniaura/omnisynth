@@ -18,6 +18,7 @@ import { BLOCKED_SYNTH_KEYS, hardenHydraRuntime } from "./hardening.ts";
 const CHANNEL = "omnisynth-hydra";
 // Capture primordials and lock down realm, Web Audio, graphics, WebGL, and WASM surfaces before Hydra or sketches execute.
 const _ObjectCreate = Object.create;
+const _ObjectFreeze = Object.freeze;
 const _ObjectHasOwn = Object.hasOwn;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -35,6 +36,12 @@ const _MathMin = Math.min;
 const _MathFloor = Math.floor;
 const _Function = Function;
 const _ReflectApply = Reflect.apply;
+const _MessageEventSourceGet =
+  typeof MessageEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "source")?.get : undefined;
+const _MessageEventOriginGet =
+  typeof MessageEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "origin")?.get : undefined;
+const _MessageEventDataGet =
+  typeof MessageEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "data")?.get : undefined;
 const _postMessage = parent.postMessage.bind(parent);
 const MAX_HYDRA_DIM = MAX_SURFACE_DIM;
 const capDim = (v: unknown, fallback: number) => {
@@ -49,6 +56,7 @@ installUntrustedFrameSandbox({
     "AudioContext",
     "webkitAudioContext",
     "OfflineAudioContext",
+    "webkitOfflineAudioContext",
     "AudioBuffer",
     "BaseAudioContext",
     "Worklet",
@@ -98,16 +106,36 @@ window.addEventListener("resize", () => {
 });
 
 // Standard sketches call a.setBins()/a.setSmooth()/a.show(); our bands are fixed, so these are no-ops.
-const audio = {
-  fft: [0, 0, 0, 0],
-  level: 0,
+// Back fft/level with private closure state exposed through frozen read-only getters so untrusted
+// sketches cannot attach persistent getters/setters to `a` or `a.fft` that survive sketch resets.
+const fftBands = [0, 0, 0, 0];
+let audioLevel = 0;
+const fftView: number[] = [0, 0, 0, 0];
+for (let i = 0; i < 4; i++) {
+  const idx = i;
+  _ObjectDefineProperty(fftView, idx, {
+    configurable: false,
+    enumerable: true,
+    get() {
+      return fftBands[idx];
+    },
+  });
+}
+_ObjectFreeze(fftView);
+const audio = _ObjectFreeze({
+  get fft() {
+    return fftView;
+  },
+  get level() {
+    return audioLevel;
+  },
   setBins: (_n: number) => {},
   setSmooth: (_s: number) => {},
   setCutoff: (_c: number) => {},
   setScale: (_s: number) => {},
   show: () => {},
   hide: () => {},
-};
+});
 
 const synth = hydra.synth as unknown as HydraSynth;
 // Cap setResolution and exposed output/source/framebuffer resize methods (including shared prototypes,
@@ -200,15 +228,21 @@ function evaluate(code: string): void {
 }
 
 window.addEventListener("message", (event) => {
+  const eventSource = _MessageEventSourceGet ? _ReflectApply(_MessageEventSourceGet, event, []) : event.source;
+  const eventOrigin = _MessageEventOriginGet ? (_ReflectApply(_MessageEventOriginGet, event, []) as string) : event.origin;
+  const eventData = (_MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, event, []) : event.data) as
+    | { channel?: unknown; type?: string; id?: unknown; code?: unknown; fft?: unknown; level?: unknown }
+    | null
+    | undefined;
   if (
-    event.source !== parent ||
-    !(_ReflectApply(_SetHas, TRUSTED_PARENTS, [event.origin]) as boolean) ||
-    event.data?.channel !== CHANNEL
+    eventSource !== parent ||
+    !(_ReflectApply(_SetHas, TRUSTED_PARENTS, [eventOrigin]) as boolean) ||
+    eventData?.channel !== CHANNEL
   ) {
     return;
   }
-  if (_ReflectApply(_SetHas, DEV_PARENTS, [event.origin]) as boolean) replyOrigin = event.origin;
-  const data = event.data as { type?: string; id?: unknown; code?: unknown; fft?: unknown; level?: unknown };
+  if (_ReflectApply(_SetHas, DEV_PARENTS, [eventOrigin]) as boolean) replyOrigin = eventOrigin;
+  const data = eventData;
   if (data.type === "audio") {
     if (_isArray(data.fft) && data.fft.length === 4) {
       let valid = true;
@@ -219,10 +253,10 @@ window.addEventListener("message", (event) => {
         }
       }
       if (valid) {
-        for (let i = 0; i < 4; i++) audio.fft[i] = _MathMax(0, _MathMin(1, data.fft[i] as number));
+        for (let i = 0; i < 4; i++) fftBands[i] = _MathMax(0, _MathMin(1, data.fft[i] as number));
       }
     }
-    if (typeof data.level === "number" && _isFinite(data.level)) audio.level = _MathMax(0, _MathMin(1, data.level));
+    if (typeof data.level === "number" && _isFinite(data.level)) audioLevel = _MathMax(0, _MathMin(1, data.level));
     return;
   }
   if (data.type === "code" && _isSafeInteger(data.id)) {

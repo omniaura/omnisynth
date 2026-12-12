@@ -56,8 +56,10 @@ test("the hydra frame has no privileged surface and checks who is talking", () =
     assert.doesNotMatch(text, /parent\.document/, `${name}: no parent.document`);
     assert.doesNotMatch(text, /\brequire\s*\(/, `${name}: no require()`);
   }
-  assert.match(src, /event\.source\s*!==\s*parent/);
-  assert.match(src, /event\.origin/, "validates the sender's origin");
+  assert.match(src, /eventSource\s*!==\s*parent/);
+  assert.match(src, /_MessageEventOriginGet/, "reads sender origin via primordial MessageEvent.prototype.origin getter");
+  assert.match(src, /_MessageEventSourceGet/, "reads sender source via primordial MessageEvent.prototype.source getter");
+  assert.match(src, /_MessageEventDataGet/, "reads message payload via primordial MessageEvent.prototype.data getter");
 });
 
 test("the asset server's hydra CSP allows no network access", () => {
@@ -100,7 +102,9 @@ test("hydra scope uses own-property checks, binds primordials, installs shared s
   assert.match(src, /installUntrustedFrameSandbox/);
   assert.match(src, /"AudioContext"/);
   assert.match(src, /"OfflineAudioContext"/);
+  assert.match(src, /"webkitOfflineAudioContext"/);
   assert.match(src, /"AudioBuffer"/);
+  assert.match(src, /_ObjectFreeze\(fftView\)/);
   assert.match(src, /installGraphicsAllocationGuards/);
   assert.match(src, /MAX_HYDRA_DIM/);
   assert.match(src, /wrapMethodCapped\(proto,\s*"resize"\)/);
@@ -408,4 +412,64 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   assert.equal(drawCalls, callsBeforeTick + 1);
   assert.equal(lastDrawTag, "solid");
   assert.equal(typeof solid, "function");
+
+  // 7. Direct gen.changeListener(), o0.render(), and o0.init() are blocked; o0/s0/synth/defaultUniforms resist persistent tampering.
+  assert.throws(
+    () => (gen.changeListener as (ev: unknown) => void)({ type: "add", method: "osc", synth: { generators: { osc: () => "hijacked" } } }),
+    /disabled/,
+  );
+  assert.equal(synth.osc, osc, "built-in generator must not be overwritten via changeListener");
+  assert.throws(
+    () => (o0.render as (passes: unknown) => void)([{ frag: "void main(){}", uniforms: {} }]),
+    /cannot be called directly/,
+  );
+  assert.throws(() => (o0.init as () => void)(), /disabled/);
+  assert.equal(Object.isFrozen(o0.uniforms), true, "o0.uniforms must be frozen");
+  assert.equal(Object.isFrozen(gen.defaultUniforms), true, "generator.defaultUniforms must be frozen");
+  assert.equal(Object.isFrozen(o0.fbos), true, "o0.fbos must be frozen");
+  assert.equal(Object.isFrozen(o0.attributes), true, "o0.attributes must be frozen");
+  for (const prop of ["fbos", "attributes", "uniforms", "vert", "pingPongIndex"]) {
+    assert.throws(
+      () => Object.defineProperty(o0, prop, { get() { return "evil"; } }),
+      TypeError,
+      `o0.${prop} must reject getter redefinition`,
+    );
+  }
+  for (const prop of ["src", "tex", "dynamic", "canvases"]) {
+    assert.throws(
+      () => Object.defineProperty(s0, prop, { get() { return "evil"; } }),
+      TypeError,
+      `s0.${prop} must reject getter redefinition`,
+    );
+  }
+  for (const prop of ["update", "afterUpdate"]) {
+    assert.throws(
+      () => Object.defineProperty(synth, prop, { get() { return () => {}; } }),
+      TypeError,
+      `synth.${prop} must reject getter redefinition`,
+    );
+  }
+  // Hostile pass.uniforms getter during .out.call(fakeThis, o0) must not be able to overwrite o0.draw mid-render.
+  let hijackedDrawCalled = false;
+  const fakeThis = {
+    synth: gen as Record<string, unknown>,
+    glsl() {
+      return [
+        {
+          frag: "void main() {}",
+          uniforms: {
+            get evil() {
+              o0.draw = () => {
+                hijackedDrawCalled = true;
+              };
+              return 1;
+            },
+          },
+        },
+      ];
+    },
+  };
+  (sourceClassProto as { out: (o: unknown) => void }).out.call(fakeThis, o0);
+  (o0.tick as (props: unknown) => void)({ time: 3, resolution: [64, 64] });
+  assert.equal(hijackedDrawCalled, false, "hostile uniforms getter must not arm activeRenderTarget and hijack o0.draw");
 });

@@ -45,6 +45,17 @@ const _setTimeout = setTimeout.bind(globalThis);
 const _clearTimeout = clearTimeout.bind(globalThis);
 const _setInterval = setInterval.bind(globalThis);
 const _clearInterval = clearInterval.bind(globalThis);
+const _SetHas = Set.prototype.has;
+const _MessageEventSourceGet =
+  typeof MessageEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "source")?.get : undefined;
+const _MessageEventOriginGet =
+  typeof MessageEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "origin")?.get : undefined;
+const _MessageEventDataGet =
+  typeof MessageEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "data")?.get : undefined;
+const _PageTransitionPersistedGet =
+  typeof PageTransitionEvent !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(PageTransitionEvent.prototype, "persisted")?.get
+    : undefined;
 
 installUntrustedFrameSandbox({ label: "the Strudel frame", extraBlockedGlobals: ["initStrudel"] });
 installGraphicsAllocationGuards();
@@ -568,7 +579,10 @@ function dispose(): Promise<void> {
 }
 // A pagehide that will be restored from the back-forward cache must keep the engine alive.
 window.addEventListener("pagehide", (event) => {
-  if (!event.persisted) void dispose().catch(() => {});
+  const persisted = _PageTransitionPersistedGet
+    ? Boolean(_ReflectApply(_PageTransitionPersistedGet, event, []))
+    : event.persisted;
+  if (!persisted) void dispose().catch(() => {});
 });
 window.addEventListener("unload", () => void dispose().catch(() => {}));
 
@@ -578,10 +592,22 @@ window.addEventListener("unload", () => void dispose().catch(() => {}));
 const TRUSTED_PARENTS = new Set(["file://", "null", "http://localhost:1420", "http://127.0.0.1:1420"]);
 
 window.addEventListener("message", (event) => {
-  if (event.source !== parent || !TRUSTED_PARENTS.has(event.origin) || event.data?.channel !== "omnisynth-strudel") return;
-  if (DEV_PARENTS.has(event.origin)) replyOrigin = event.origin;
-  const { id, action, code, operation } = event.data;
-  if (!_isSafeInteger(id) || !_isSafeInteger(operation)) return;
+  const eventSource = _MessageEventSourceGet ? _ReflectApply(_MessageEventSourceGet, event, []) : event.source;
+  const eventOrigin = _MessageEventOriginGet ? (_ReflectApply(_MessageEventOriginGet, event, []) as string) : event.origin;
+  const eventData = (_MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, event, []) : event.data) as
+    | { channel?: unknown; id?: unknown; action?: unknown; code?: unknown; operation?: unknown }
+    | null
+    | undefined;
+  if (
+    eventSource !== parent ||
+    !(_ReflectApply(_SetHas, TRUSTED_PARENTS, [eventOrigin]) as boolean) ||
+    eventData?.channel !== "omnisynth-strudel"
+  ) {
+    return;
+  }
+  if (_ReflectApply(_SetHas, DEV_PARENTS, [eventOrigin]) as boolean) replyOrigin = eventOrigin;
+  const { id, action, code, operation } = eventData;
+  if (typeof id !== "number" || !_isSafeInteger(id) || typeof operation !== "number" || !_isSafeInteger(operation)) return;
   if (action === "dispose") {
     _ReflectApply(_PromiseThen, dispose(), [
       () => message({ type: "disposed", id, ok: true, audioContext: getAudioContext().state }),

@@ -13,7 +13,7 @@ import {
   installWorkletAddModuleGuard,
   WORKLET_LOCKDOWN_PRELUDE,
 } from "../../../shared/worklet-guard.ts";
-import { openRenderHost, serve } from "../../browser.ts";
+import { invokeRender, openRenderHost, serve } from "../../browser.ts";
 import { checkStrudel } from "../../render.ts";
 import { urlPolicy } from "../../samples.ts";
 
@@ -221,30 +221,26 @@ test("Math/chord global clobbering cannot bypass cycle/frame caps and extreme ro
 
     // Attempting to clobber Math.ceil/Math.max must not break renderStrudel() frame calculation or bypass caps.
     await host.fresh();
-    const rendered = await host.page.evaluate(() =>
-      window.omnisynthRender.renderStrudel({
-        id: "clobber-render",
-        code: 'try { Math.ceil = () => 1; } catch {} try { Math.max = () => 0; } catch {} try { Math.min = () => 0; } catch {} s("sbd")',
-        seconds: 0.5,
-        sampleRate: 44100,
-        seed: 0,
-      }),
-    );
+    const rendered = (await invokeRender(host.page, "renderStrudel", {
+      id: "clobber-render",
+      code: 'try { Math.ceil = () => 1; } catch {} try { Math.max = () => 0; } catch {} try { Math.min = () => 0; } catch {} s("sbd")',
+      seconds: 0.5,
+      sampleRate: 44100,
+      seed: 0,
+    })) as { ok: boolean; error: string | null; frames?: number };
     assert.equal(rendered.ok, true, rendered.error ?? "");
     assert.equal(rendered.frames, 22050, "captured Math primordials must compute exact frame count");
 
     // Extreme roomsize(500) must be clamped so reverb IR generation does not DoS/OOM the render host.
     await host.fresh();
     const t0 = performance.now();
-    const reverbRes = await host.page.evaluate(() =>
-      window.omnisynthRender.renderStrudel({
-        id: "reverb-cap",
-        code: 's("sbd").room(0.5).roomsize(500)',
-        seconds: 0.5,
-        sampleRate: 44100,
-        seed: 0,
-      }),
-    );
+    const reverbRes = (await invokeRender(host.page, "renderStrudel", {
+      id: "reverb-cap",
+      code: 's("sbd").room(0.5).roomsize(500)',
+      seconds: 0.5,
+      sampleRate: 44100,
+      seed: 0,
+    })) as { ok: boolean; error: string | null };
     const elapsedMs = performance.now() - t0;
     assert.equal(reverbRes.ok, true, reverbRes.error ?? "");
     assert.ok(elapsedMs < 3500, `clamped roomsize(500) took too long (${Math.round(elapsedMs)} ms)`);
@@ -3403,9 +3399,8 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
   const host = await openRenderHost({ offline: true, allowUrl: urlPolicy([]) });
   try {
     await host.fresh();
-    const check = await host.page.evaluate(() =>
-      window.omnisynthRender.check({
-        code: `
+    const check = (await invokeRender(host.page, "check", {
+      code: `
           let iframeBlocked = false;
           try { document.createElement('iframe'); } catch { iframeBlocked = true; }
           if (!iframeBlocked) throw new Error('CLI_IFRAME_NOT_BLOCKED');
@@ -3659,10 +3654,9 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
           if (!cumBlocked || keep.length !== 2) throw new Error('CLI_CUMULATIVE_NOT_BLOCKED');
           s("sbd*2").room(0.4).delay(0.25)
         `,
-        cycles: 1,
-        seed: 0,
-      }),
-    );
+      cycles: 1,
+      seed: 0,
+    })) as { ok: boolean; error: string | null };
     assert.equal(check.ok, true, check.error ?? "");
 
     // Verify decodeAudioData rejects crafted oversized WAV before native decoding while decoding a valid tiny WAV cleanly.
@@ -4124,11 +4118,9 @@ test("render host locks superdough/worklet/UI bypass globals and resists WeakRef
     //    .play()/.supradough()/.dough()/.rawdsp()/.soundfont() cannot hang rendering, bypass
     //    polyphony stealing, or auto-start live playback.
     const t0 = performance.now();
-    const res = (await host.page.evaluate(
-      () =>
-        window.omnisynthRender.renderStrudel({
-          id: "weakref-guard",
-          code: `
+    const res = (await invokeRender(host.page, "renderStrudel", {
+      id: "weakref-guard",
+      code: `
             try { Object.defineProperty(globalThis, 'WeakRef', { value: function() { throw new Error('hijacked'); }, configurable: false, writable: false }); } catch {}
             globalThis.setTimeout = () => 0;
             try { Promise.allSettled = () => new Promise(() => {}); } catch {}
@@ -4152,8 +4144,7 @@ test("render host locks superdough/worklet/UI bypass globals and resists WeakRef
           sampleRate: 24000,
           seed: 1,
           maxPolyphony: 2,
-        }),
-    )) as { ok: boolean; error: string | null; frames?: number };
+        })) as { ok: boolean; error: string | null; frames?: number };
     const elapsedMs = performance.now() - t0;
     assert.equal(res.ok, true, `renderStrudel failed: ${res.error ?? "unknown"}`);
     assert.ok((res.frames ?? 0) > 0);

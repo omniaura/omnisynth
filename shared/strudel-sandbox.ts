@@ -2618,6 +2618,10 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "AbortController",
   "AbortSignal",
   "DOMException",
+  "Event",
+  "MessageEvent",
+  "CustomEvent",
+  "PageTransitionEvent",
 ];
 
 const ERROR_BUILTIN_NAMES = new _Set<string>([

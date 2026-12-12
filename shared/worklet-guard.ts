@@ -255,6 +255,9 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
 
     // Brace stack entries: "block" | "expr" | "expr-block" | "template"
     const braceStack: Record<number, string> = _ObjectCreate(null);
+    // Record `parenLen + bracketDepth` at each `{` push so nested `(` / `[` inside an
+    // object literal do not inherit object-literal `,` / `:` semantics.
+    const braceContainerDepth: Record<number, number> = _ObjectCreate(null);
     let braceLen = 0;
     // Paren stack entries: "control" | "for" | "block-header" | "fn-expr-params" | "expr"
     const parenStack: Record<number, string> = _ObjectCreate(null);
@@ -334,7 +337,13 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
 
     const isExprPosForFnClass = (): boolean => {
       if (prevWasExport || prevWasExportDefault) return false;
-      if (braceLen > 0 && braceStack[braceLen - 1] === "expr" && prevKind === "punct" && (prevValue === "{" || prevValue === ",")) {
+      if (
+        braceLen > 0 &&
+        braceStack[braceLen - 1] === "expr" &&
+        braceContainerDepth[braceLen - 1] === parenLen + bracketDepth &&
+        prevKind === "punct" &&
+        (prevValue === "{" || prevValue === ",")
+      ) {
         return false;
       }
       if (prevKind === "punct") {
@@ -452,6 +461,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         }
         if (c === 36 && i + 1 < len && ch(i + 1) === 123) {
           i += 2;
+          braceContainerDepth[braceLen] = parenLen + bracketDepth;
           braceStack[braceLen++] = "template";
           ternaryStack[braceLen + parenLen + bracketDepth] = 0;
           resetTransientState();
@@ -793,6 +803,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             varDeclCanEnd = false;
           }
         }
+        braceContainerDepth[braceLen] = parenLen + bracketDepth;
         braceStack[braceLen++] = braceKind;
         ternaryStack[braceLen + parenLen + bracketDepth] = 0;
         i++;
@@ -1072,7 +1083,10 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         ternaryStack[curDepth] = (ternaryStack[curDepth] || 0) + 1;
       } else if (c === 58) {
         const hasTernary = (ternaryStack[curDepth] || 0) > 0;
-        const inObj = braceLen > 0 && braceStack[braceLen - 1] === "expr";
+        const inObj =
+          braceLen > 0 &&
+          braceStack[braceLen - 1] === "expr" &&
+          braceContainerDepth[braceLen - 1] === parenLen + bracketDepth;
         if (hasTernary) {
           ternaryStack[curDepth]--;
           prevColonWasExpr = true;

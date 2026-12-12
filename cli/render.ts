@@ -7,7 +7,7 @@ import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readS
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
 import { BUILTIN_INSTRUMENTS, SYNTH_TYPES } from "../src/engine/presets.ts";
-import { fetchChannels, openRenderHost, type RenderHost } from "./browser.ts";
+import { fetchChannels, invokeRender, openRenderHost, type RenderHost } from "./browser.ts";
 import { applyFades, integratedLoudness, normalizeLoudness, round, samplePeak, toDb, type NormalizeReport } from "./dsp.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { directiveBanks, renderUrlPolicy, resolveBanks } from "./samples.ts";
@@ -331,7 +331,7 @@ export async function checkStrudel(code: string, opts: CheckOptions = {}): Promi
     const failuresBefore = host.stats.failures.length;
     const cacheWarningsBefore = host.stats.cacheWarnings.length;
     const rawReport = await withWatchdog(
-      host.page.evaluate((o) => window.omnisynthRender.check(o), { code, cps: opts.cps, cycles: opts.cycles ?? 8, banks, seed: opts.seed ?? 0, chords: chordSymbols(code) }),
+      invokeRender(host.page, "check", { code, cps: opts.cps, cycles: opts.cycles ?? 8, banks, seed: opts.seed ?? 0, chords: chordSymbols(code) }),
       { out: "", timeoutMs: 120_000 },
       "check",
       host,
@@ -796,12 +796,12 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       }
       const renderDeadlineMs = Date.now() + watchdogBudgetMs(opts);
       const request = { code: input.code, cps, seconds: opts.seconds, cycles: opts.cycles, start, tail: opts.tail ?? 0, sampleRate, seed, banks, maxPolyphony: opts.maxPolyphony };
-      const rawMain = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "main", ...request }), opts, "render", host, renderDeadlineMs);
+      const rawMain = await withWatchdog(invokeRender(host.page, "renderStrudel", { id: "main", ...request }), opts, "render", host, renderDeadlineMs);
       const r = validateStrudelResult(rawMain, sampleRate);
       if (!r.ok) return { ok: false, error: r.error ? explainError(r.error, input.code) : r.error, engine: "strudel", input: input.source, seed, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
       const mix = await fetchChannels(host.page, "main", r.frames);
       // Free the page-side PCM now: a shared host keeps the page for later checks.
-      await host.page.evaluate((i) => window.omnisynthRender.release(i), "main");
+      await invokeRender(host.page, "release", "main");
       const logs = [...r.logs];
       const mixConfig = opts.mix ?? directiveMix(input.code);
       const mixSource: "--mix" | "@mix" | "--mono-below" = opts.mix ? "--mix" : mixConfig ? "@mix" : "--mono-below";
@@ -833,11 +833,11 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
         }
         for (const orbit of r.orbits) {
           await host.fresh();
-          const rawStem = await withWatchdog(host.page.evaluate((o) => window.omnisynthRender.renderStrudel(o), { id: "stem", ...request, orbit }), opts, `stem ${orbit}`, host, renderDeadlineMs);
+          const rawStem = await withWatchdog(invokeRender(host.page, "renderStrudel", { id: "stem", ...request, orbit }), opts, `stem ${orbit}`, host, renderDeadlineMs);
           const s = validateStrudelResult(rawStem, sampleRate);
           if (!s.ok) throw new Error(`stem for orbit ${orbit} failed: ${s.error}`);
           const channels = await fetchChannels(host.page, "stem", s.frames);
-          await host.page.evaluate((i) => window.omnisynthRender.release(i), "stem");
+          await invokeRender(host.page, "release", "stem");
           if (orbitFxActive) {
             const fx = mixConfig!.orbits![String(orbit)];
             if (fx) mixDone.orbits[String(orbit)] = applyFx(channels, sampleRate, fx);
@@ -930,7 +930,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       throw new Error(`Tone render exceeds maximum of ${maxRenderFrames(sampleRate)} stereo frames`);
     }
     const rawTone = await withWatchdog(
-      host.page.evaluate((o) => window.omnisynthRender.renderTone(o), { id: "tone", song, seconds: total, sampleRate, seed }),
+      invokeRender(host.page, "renderTone", { id: "tone", song, seconds: total, sampleRate, seed }),
       { ...opts, seconds: total },
       "Tone render",
       host,
@@ -938,7 +938,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
     const r = validateToneResult(rawTone, sampleRate);
     if (!r.ok) return { ok: false, error: r.error, engine: "tone", input: input.source, seed, cache: cache(), logs: r.logs, renderMs: Date.now() - started };
     let mix = await fetchChannels(host.page, "tone", r.frames);
-    await host.page.evaluate(() => window.omnisynthRender.release("tone"));
+    await invokeRender(host.page, "release", "tone");
     // The Tone engine cannot seek, so a range renders from the top and is trimmed.
     const skip = Math.round(start * sampleRate);
     if (skip) mix = mix.map((c) => c.slice(skip));

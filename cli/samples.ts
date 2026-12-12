@@ -153,7 +153,7 @@ function readRegularNoFollow(file: string, maxBytes: number): Buffer | null {
 }
 
 export function readCache(url: string, budget?: AssetFetchBudget, maxBytes = MAX_ASSET_BYTES): CacheEntry | null {
-  const limit = Math.min(MAX_ASSET_BYTES, Math.max(0, Math.floor(maxBytes)));
+  const limit = Number.isFinite(maxBytes) ? Math.min(MAX_ASSET_BYTES, Math.max(0, Math.floor(maxBytes))) : MAX_ASSET_BYTES;
   const { dir, file, meta } = keyFor(url);
   if (!isSafeCacheDir(dir)) return null;
   try {

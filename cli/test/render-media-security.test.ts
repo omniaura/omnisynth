@@ -1650,6 +1650,11 @@ test("streaming spectralFrames avoids column OOM in bassHarmonicSupport/writeMix
     first.release?.();
     assert.throws(() => readCache(url, undefined, 1024), PolicyError);
     await assert.rejects(() => cachedFetch(url, true, stats, { allowInternal: true, maxBytes: 1024 }), PolicyError);
+    const nanCache = readCache(url, undefined, Number.NaN);
+    assert.equal(nanCache?.body.byteLength, 4096, "readCache with NaN maxBytes must fall back to MAX_ASSET_BYTES");
+    const nanFetch = await cachedFetch(url, true, stats, { allowInternal: true, maxBytes: Number.NaN });
+    assert.equal(nanFetch.body.byteLength, 4096, "cachedFetch with NaN maxBytes must return cached body");
+    nanFetch.release?.();
   } finally {
     if (srv) await new Promise<void>((ok) => srv!.close(() => ok()));
     if (prevCacheEnv === undefined) delete process.env.OMNISYNTH_CACHE_DIR;
@@ -1667,9 +1672,9 @@ test("streaming spectralFrames avoids column OOM in bassHarmonicSupport/writeMix
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
-          candidates: [{ finishReason: `STOP_${fakeGemKey}` }],
-          usageMetadata: { blob: `${fakeGemKey}_${"X".repeat(5000)}` },
-          promptFeedback: { blockReason: `${fakeGemKey}_${"Y".repeat(5000)}` },
+          candidates: [{ finishReason: `${"S".repeat(56)}${fakeGemKey}` }],
+          usageMetadata: { blob: `${"X".repeat(285)}${fakeGemKey}${"X".repeat(5000)}` },
+          promptFeedback: { blockReason: `${"Y".repeat(280)}${fakeGemKey}${"Y".repeat(5000)}` },
         }),
       );
     });
@@ -1688,6 +1693,7 @@ test("streaming spectralFrames avoids column OOM in bassHarmonicSupport/writeMix
       (err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         assert.equal(msg.includes(fakeGemKey), false, "Gemini empty-response error must redact API key");
+        assert.equal(msg.includes(fakeGemKey.slice(0, 12)), false, "Gemini empty-response error must redact API key straddling truncation boundary");
         assert.ok(msg.length < 1000, `Gemini empty-response error must be bounded (got ${msg.length} chars)`);
         return true;
       },

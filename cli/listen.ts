@@ -365,9 +365,9 @@ async function viaGemini(key: string, model: string, prompt: string, clips: Clip
   }
   const out = (j.candidates ?? []).flatMap((c) => c.content?.parts ?? []).filter((p) => !p.thought).map((p) => p.text ?? "").join("");
   if (!out.trim()) {
-    const finish = redact(String(j.candidates?.[0]?.finishReason ?? "?").slice(0, 64), key);
-    const usageStr = redact(String(JSON.stringify(j.usageMetadata) ?? "undefined").slice(0, 300), key);
-    const feedbackStr = redact(String(JSON.stringify(j.promptFeedback) ?? "undefined").slice(0, 300), key);
+    const finish = redact(String(j.candidates?.[0]?.finishReason ?? "?"), key).slice(0, 64);
+    const usageStr = redact(String(JSON.stringify(j.usageMetadata) ?? "undefined"), key).slice(0, 300);
+    const feedbackStr = redact(String(JSON.stringify(j.promptFeedback) ?? "undefined"), key).slice(0, 300);
     throw new Error(`Gemini returned no text (finish ${finish}, usage ${usageStr}, feedback ${feedbackStr})`);
   }
   return { text: out, usage: j.usageMetadata, model };

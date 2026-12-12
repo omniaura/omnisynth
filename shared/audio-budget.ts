@@ -1142,6 +1142,9 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
       return { ok: false, reason: "embedded non-AAC audio container detected" };
     }
     if (++totalSkipped > 256) return { ok: false, reason: "invalid ADTS AAC framing" };
+    // Reset chain consistency across byte-wise resync gaps so a stray header in junk bytes
+    // does not poison or invalidate the subsequent real contiguous ADTS chain.
+    expectedHeaderKey = -1;
     pos++;
   }
   if (frames === 0) return { ok: false, reason: "no valid ADTS AAC frames found" };
@@ -1199,6 +1202,9 @@ function estimateMp3(
     if (++skippedNonFrame > maxConsecutiveSkipped || (maxTotalSkipped !== undefined && ++totalSkipped > maxTotalSkipped)) {
       return { ok: false, reason: "invalid MPEG audio framing" };
     }
+    // Reset chain consistency across byte-wise resync gaps so a stray header in junk bytes
+    // does not poison or invalidate the subsequent real contiguous MPEG chain.
+    expectedHeaderKey = -1;
     pos++;
   }
   if (frames === 0) return { ok: false, reason: "no valid MPEG audio frames found" };
@@ -2778,15 +2784,19 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
 
   const clampDefaultDelayChannels = (node: DelayNode): void => {
     // Web Audio DelayNode defaults to channelCountMode="max", allowing a 32-channel upstream node
-    // to expand the delay line 4x beyond DELAY_MIN_ACCOUNTED_CHANNELS. Clamp defaults to
-    // clamped-max @ DELAY_MIN_ACCOUNTED_CHANNELS so stereo/mono/8ch audio is unaffected while
-    // explicit escalation to "max" or >8 channels is billed accurately.
+    // to expand the delay line 4x beyond DELAY_MIN_ACCOUNTED_CHANNELS. Set channelCountMode before
+    // channelCount (separate try blocks) so native setters that reject channelCount while mode==="max"
+    // cannot skip the mode switch.
+    try {
+      if (origAudioNodeChannelCountModeSet) {
+        _ReflectApply(origAudioNodeChannelCountModeSet, node, ["clamped-max"]);
+      }
+    } catch {
+      /* ignore if host mock lacks native setters */
+    }
     try {
       if (origAudioNodeChannelCountSet) {
         _ReflectApply(origAudioNodeChannelCountSet, node, [DELAY_MIN_ACCOUNTED_CHANNELS]);
-      }
-      if (origAudioNodeChannelCountModeSet) {
-        _ReflectApply(origAudioNodeChannelCountModeSet, node, ["clamped-max"]);
       }
     } catch {
       /* ignore if host mock lacks native setters */

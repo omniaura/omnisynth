@@ -6910,6 +6910,14 @@ test("audio-budget rejects MP3/ADTS polyglots and enforces DelayNode channelCoun
   }
   assert.equal(estimateEncodedAudioSamples(adtsPoly, MAX_UNTRUSTED_AUDIO_SAMPLES, 44100).ok, false);
 
+  // 3b. Valid MP3 with a stray differently-keyed header separated by a non-frame byte resyncs cleanly.
+  const resyncMp3 = new Uint8Array(417 + 1 + 417 * 2);
+  resyncMp3.set([0xff, 0xfb, 0x90, 0x00], 0);       // stray 44.1 kHz frame
+  resyncMp3[417] = 0x55;                            // non-frame resync byte
+  resyncMp3.set([0xff, 0xfb, 0x94, 0x00], 418);     // real 48 kHz 128 kbps frame (384 B)
+  resyncMp3.set([0xff, 0xfb, 0x94, 0x00], 418 + 384);
+  assert.equal(estimateEncodedAudioSamples(resyncMp3, MAX_UNTRUSTED_AUDIO_SAMPLES, 48000).ok, true);
+
   // 4. Runtime DelayNode channelCountMode='max' clamping & 32-channel billing in isolated Node subprocess.
   const audioUrl = pathToFileURL(resolve(process.cwd(), "shared", "audio-budget.ts")).href;
   const script = `
@@ -6917,7 +6925,10 @@ test("audio-budget rejects MP3/ADTS polyglots and enforces DelayNode channelCoun
     class FakeAudioNode {
       constructor() { this._cc = 2; this._ccm = "max"; }
       get channelCount() { return this._cc; }
-      set channelCount(v) { this._cc = v; }
+      set channelCount(v) {
+        if (this._ccm === "max") throw new Error("NotSupportedError: cannot set channelCount while channelCountMode is max");
+        this._cc = v;
+      }
       get channelCountMode() { return this._ccm; }
       set channelCountMode(v) { this._ccm = v; }
     }

@@ -478,7 +478,7 @@ function flamClusters(grid: WindowGrid, events: Array<{ t: number; ms: number }>
     const bucket = byGap.get(gap);
     let into: FlamCluster | undefined;
     if (bucket) {
-      for (let i = bucket.length - 1; i >= 0; i--) {
+      for (let i = 0; i < bucket.length; i++) {
         const c = bucket[i];
         if (c.lo <= hi + grid.seconds && c.hi >= lo - grid.seconds) {
           into = c;

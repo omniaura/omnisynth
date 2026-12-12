@@ -1,5 +1,8 @@
 # OmniSynth CLI
 
+The [semantic release workflow](MACOS_RELEASE.md) stamps the desktop app and CLI together.
+Use the published tag for the shipped version. CI owns version changes.
+
 `omnisynth` is the agent-facing command line for OmniSynth. It renders
 Strudel code and OmniSynth songs to WAV without the app, checks code in a
 fraction of a second, measures audio, lists every sound it can call, composes

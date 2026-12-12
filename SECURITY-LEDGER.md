@@ -173,6 +173,6 @@ Running log of verified vulnerabilities, fixes, clean audits, and owner-only act
 
 ## Owner Actions
 
-- **Branch protection & release environment**: Verify `main` branch protection requires passing CI + Package QA + code review and restricts force pushes; verify `omnisynth-release` GitHub Environment requires maintainer approval before signing/notarizing releases.
+- **Branch protection & release environment**: Verify `main` branch protection requires passing CI + Package QA + code review and restricts force pushes; verify the `omnisynth-release` environment only permits main, with admin bypass off. The owner removed manual signing approval on 2026-12-12. Follow [release recovery](docs/MACOS_RELEASE.md#recovery).
 - **Homebrew tap dispatch**: The private GitHub App is installed only on `omniaura/homebrew-tap`. Keep its key in the `homebrew-tap-dispatch` environment restricted to `main`. The app token requests Contents write for `repository_dispatch`. The tap's own Actions token handles PR creation and merges after verifying Ditto approval of the exact PR head.
 - **Apple signing & Homebrew tap**: Ensure `omniaura/homebrew-tap` formulas/casks are updated only from verified `release/SHA256SUMS.txt` outputs of signed releases.

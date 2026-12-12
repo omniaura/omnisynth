@@ -32,7 +32,7 @@ await withCleanup(async () => {
   for (const dir of ["dist", "dist-electron"]) cpSync(dir, join(snapshot, dir), { recursive: true });
   const pkg = JSON.parse(readFileSync("package.json", "utf8"));
   const metadata = Object.fromEntries(["name", "productName", "version", "description", "type", "main", "license"].map((key) => [key, pkg[key]]));
-  writeFileSync(join(snapshot, "package.json"), JSON.stringify({ ...metadata, private: true, dependencies: {} }, null, 2));
+  writeFileSync(join(snapshot, "package.json"), JSON.stringify({ ...metadata, updatesEnabled: !unsigned, private: true, dependencies: {} }, null, 2));
   config.directories = { app: snapshot, output: resolve(directoryOnly ? "release/dir" : "release"), buildResources: resolve("build") };
   config.mac.icon = resolve(config.mac.icon);
   config.mac.entitlements = resolve(config.mac.entitlements);

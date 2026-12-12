@@ -1,5 +1,8 @@
 # OmniSynth architecture
 
+The [semantic release workflow](MACOS_RELEASE.md) stamps the desktop app and CLI together.
+Use the published tag for the shipped version. CI owns version changes.
+
 OmniSynth is an LLM-native DAW for electronic music. The artist gives a
 multisensory prompt — text plus images, audio and notes — and an agent builds a
 playable, editable song out of synthesizers, step sequencers, effects and
@@ -159,5 +162,5 @@ engine and store for inspection.
 ```sh
 bun install
 bun run dev        # Vite + Electron with HMR
-bun run dist       # release/OmniSynth-<version>-arm64.dmg (unsigned)
+bun run dist:unsigned  # release/OmniSynth-<version>-mac-arm64.dmg
 ```

@@ -5198,133 +5198,131 @@ test("variadic DOM coercion, Document.prototype.adoptNode, moveBefore, and canva
   const bigPngB64 = Buffer.from(bigPng).toString("base64");
 
   // 1. Frame sandbox: variadic non-Node object coercion, double-coercion TOCTOU, adoptNode, and moveBefore.
-  const styleScript = `
-    import assert from "node:assert/strict";
+  // Run in-process (matching the History lockdown test above) so Node 22 subprocess startup never races with
+  // installUntrustedFrameSandbox disabling globalThis.WebAssembly.
+  class FakeNode {
+    _nodeType: number;
+    _tagName: string;
+    _data: string;
+    _parent: FakeNode | null = null;
+    _children: FakeNode[] = [];
+    constructor(nodeType: number, tagName = "", data = "") {
+      this._nodeType = nodeType;
+      this._tagName = tagName;
+      this._data = data;
+    }
+    get nodeType() { return this._nodeType; }
+    get nodeName() { return this._tagName || "#text"; }
+    get data() { return this._data; }
+    set data(v: string) { this._data = String(v); }
+    get nodeValue() { return this._nodeType === 3 || this._nodeType === 4 ? this._data : null; }
+    get textContent(): string {
+      if (this._nodeType === 3 || this._nodeType === 4) return this._data;
+      return this._children.map((c) => c.textContent).join("");
+    }
+    get parentNode(): FakeNode | null { return this._parent; }
+    get parentElement(): FakeNode | null { return this._parent && this._parent._nodeType === 1 ? this._parent : null; }
+    get firstChild(): FakeNode | null { return this._children[0] ?? null; }
+    get nextSibling(): FakeNode | null {
+      if (!this._parent) return null;
+      const idx = this._parent._children.indexOf(this);
+      return idx >= 0 ? (this._parent._children[idx + 1] ?? null) : null;
+    }
+    _detach(child: FakeNode) {
+      if (child._parent) {
+        const i = child._parent._children.indexOf(child);
+        if (i >= 0) child._parent._children.splice(i, 1);
+        child._parent = null;
+      }
+    }
+    appendChild(child: FakeNode) {
+      this._detach(child);
+      child._parent = this;
+      this._children.push(child);
+      return child;
+    }
+    insertBefore(child: FakeNode, ref: FakeNode | null) {
+      this._detach(child);
+      child._parent = this;
+      const idx = ref ? this._children.indexOf(ref) : -1;
+      if (idx >= 0) this._children.splice(idx, 0, child);
+      else this._children.push(child);
+      return child;
+    }
+    replaceChild(n: FakeNode, o: FakeNode) { this.insertBefore(n, o); this._detach(o); return o; }
+    removeChild(c: FakeNode) { this._detach(c); return c; }
+  }
+  class FakeElement extends FakeNode {
+    constructor(tag: string) { super(1, tag.toUpperCase()); }
+    get tagName() { return this._tagName; }
+    get localName() { return this._tagName.toLowerCase(); }
+    querySelectorAll() { return []; }
+    append(...items: unknown[]) {
+      for (const it of items) {
+        const node = it instanceof FakeNode ? it : new FakeNode(3, "", String(it));
+        this.appendChild(node);
+      }
+    }
+    prepend(...items: unknown[]) {
+      for (let i = items.length - 1; i >= 0; i--) {
+        const it = items[i];
+        const node = it instanceof FakeNode ? it : new FakeNode(3, "", String(it));
+        this.insertBefore(node, this._children[0] ?? null);
+      }
+    }
+    replaceChildren(...items: unknown[]) {
+      for (const c of [...this._children]) this._detach(c);
+      this.append(...items);
+    }
+    before() {}
+    after() {}
+    replaceWith() {}
+    remove() { if (this._parent) this._parent._detach(this); }
+    moveBefore(node: FakeNode, ref: FakeNode | null) { this.insertBefore(node, ref); }
+  }
+  class FakeCharacterData extends FakeNode {
+    before(...items: unknown[]) {
+      if (!this._parent) return;
+      for (const it of items) {
+        const node = it instanceof FakeNode ? it : new FakeNode(3, "", String(it));
+        this._parent.insertBefore(node, this);
+      }
+    }
+    after() {}
+    replaceWith() {}
+    remove() { if (this._parent) this._parent._detach(this); }
+  }
+  class FakeDocument extends FakeNode {
+    constructor() { super(9, "#document"); }
+    adoptNode(node: FakeNode) {
+      this._detach(node);
+      return node;
+    }
+    append() {}
+    prepend() {}
+    replaceChildren() {}
+    moveBefore(node: FakeNode, ref: FakeNode | null) { this.insertBefore(node, ref); }
+  }
 
-    class FakeNode {
-      constructor(nodeType, tagName = "", data = "") {
-        this._nodeType = nodeType;
-        this._tagName = tagName;
-        this._data = data;
-        this._parent = null;
-        this._children = [];
-      }
-      get nodeType() { return this._nodeType; }
-      get nodeName() { return this._tagName || "#text"; }
-      get data() { return this._data; }
-      set data(v) { this._data = String(v); }
-      get nodeValue() { return this._nodeType === 3 || this._nodeType === 4 ? this._data : null; }
-      get textContent() {
-        if (this._nodeType === 3 || this._nodeType === 4) return this._data;
-        return this._children.map((c) => c.textContent).join("");
-      }
-      get parentNode() { return this._parent; }
-      get parentElement() { return this._parent && this._parent._nodeType === 1 ? this._parent : null; }
-      get firstChild() { return this._children[0] ?? null; }
-      get nextSibling() {
-        if (!this._parent) return null;
-        const idx = this._parent._children.indexOf(this);
-        return idx >= 0 ? (this._parent._children[idx + 1] ?? null) : null;
-      }
-      _detach(child) {
-        if (child._parent) {
-          const i = child._parent._children.indexOf(child);
-          if (i >= 0) child._parent._children.splice(i, 1);
-          child._parent = null;
-        }
-      }
-      appendChild(child) {
-        this._detach(child);
-        child._parent = this;
-        this._children.push(child);
-        return child;
-      }
-      insertBefore(child, ref) {
-        this._detach(child);
-        child._parent = this;
-        const idx = ref ? this._children.indexOf(ref) : -1;
-        if (idx >= 0) this._children.splice(idx, 0, child);
-        else this._children.push(child);
-        return child;
-      }
-      replaceChild(n, o) { this.insertBefore(n, o); this._detach(o); return o; }
-      removeChild(c) { this._detach(c); return c; }
-    }
-    class FakeElement extends FakeNode {
-      constructor(tag) { super(1, tag.toUpperCase()); }
-      get tagName() { return this._tagName; }
-      get localName() { return this._tagName.toLowerCase(); }
-      querySelectorAll() { return []; }
-      append(...items) {
-        for (const it of items) {
-          const node = it instanceof FakeNode ? it : new FakeNode(3, "", String(it));
-          this.appendChild(node);
-        }
-      }
-      prepend(...items) {
-        for (let i = items.length - 1; i >= 0; i--) {
-          const it = items[i];
-          const node = it instanceof FakeNode ? it : new FakeNode(3, "", String(it));
-          this.insertBefore(node, this._children[0] ?? null);
-        }
-      }
-      replaceChildren(...items) {
-        for (const c of [...this._children]) this._detach(c);
-        this.append(...items);
-      }
-      before() {}
-      after() {}
-      replaceWith() {}
-      remove() { if (this._parent) this._parent._detach(this); }
-      moveBefore(node, ref) { this.insertBefore(node, ref); }
-    }
-    class FakeCharacterData extends FakeNode {
-      before(...items) {
-        if (!this._parent) return;
-        for (const it of items) {
-          const node = it instanceof FakeNode ? it : new FakeNode(3, "", String(it));
-          this._parent.insertBefore(node, this);
-        }
-      }
-      after() {}
-      replaceWith() {}
-      remove() { if (this._parent) this._parent._detach(this); }
-    }
-    class FakeDocument extends FakeNode {
-      constructor() { super(9, "#document"); }
-      adoptNode(node) {
-        this._detach(node);
-        return node;
-      }
-      append() {}
-      prepend() {}
-      replaceChildren() {}
-      moveBefore(node, ref) { this.insertBefore(node, ref); }
-    }
-    globalThis.Node = FakeNode;
-    globalThis.Element = FakeElement;
-    globalThis.CharacterData = FakeCharacterData;
-    globalThis.Document = FakeDocument;
-    // Clear Node's lazy undici globals via Object.defineProperty (without invoking getters) before importing
-    // frame-sandbox.ts; otherwise graphics-budget.ts's module-load fetch/Response capture starts undici's
-    // async llhttp WebAssembly.compile().then(() => WebAssembly.instantiate(...)), which rejects after
-    // installUntrustedFrameSandbox disables globalThis.WebAssembly on Node 22.
-    for (const k of ["fetch", "Response", "Request", "Headers", "FormData", "WebSocket", "EventSource"]) {
-      try {
-        Object.defineProperty(globalThis, k, { value: undefined, configurable: true, writable: true });
-      } catch {
-        /* ignore non-configurable globals */
-      }
-    }
-    const { installUntrustedFrameSandbox } = await import("./shared/frame-sandbox.ts");
+  const g = globalThis as Record<string, unknown>;
+  const savedDomGlobals = {
+    Node: g.Node,
+    Element: g.Element,
+    CharacterData: g.CharacterData,
+    Document: g.Document,
+  };
+  try {
+    Object.defineProperty(globalThis, "Node", { value: FakeNode, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "Element", { value: FakeElement, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "CharacterData", { value: FakeCharacterData, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "Document", { value: FakeDocument, configurable: true, writable: true });
     installUntrustedFrameSandbox({ label: "test-frame" });
 
-    const b64 = ${JSON.stringify(bigPngB64)};
     const style = new FakeElement("style");
 
     // Non-Node object coercion must be rejected on append/prepend/replaceChildren/before.
     assert.throws(
-      () => style.append({ toString: () => 'body{background:url("data:image/png;base64,' + b64 + '")}' }),
+      () => style.append({ toString: () => `body{background:url("data:image/png;base64,${bigPngB64}")}` }),
       RangeError,
       "style.append({ toString }) with oversized data: PNG must be rejected",
     );
@@ -5333,7 +5331,7 @@ test("variadic DOM coercion, Document.prototype.adoptNode, moveBefore, and canva
     const toctou = {
       toString() {
         toStringCalls++;
-        return toStringCalls === 1 ? "body{color:red}" : 'body{background:url("data:image/png;base64,' + b64 + '")}';
+        return toStringCalls === 1 ? "body{color:red}" : `body{background:url("data:image/png;base64,${bigPngB64}")}`;
       },
     };
     style.append(toctou);
@@ -5344,7 +5342,7 @@ test("variadic DOM coercion, Document.prototype.adoptNode, moveBefore, and canva
     const style2 = new FakeElement("style");
     const t1 = new FakeCharacterData(3, "", 'body{background:url("data');
     const t2 = new FakeCharacterData(3, "", "X");
-    const t3 = new FakeCharacterData(3, "", ':image/png;base64,' + b64 + '")}');
+    const t3 = new FakeCharacterData(3, "", `:image/png;base64,${bigPngB64}")}`);
     style2.appendChild(t1);
     style2.appendChild(t2);
     style2.appendChild(t3);
@@ -5353,15 +5351,16 @@ test("variadic DOM coercion, Document.prototype.adoptNode, moveBefore, and canva
     const otherDiv = new FakeElement("div");
     assert.throws(() => otherDiv.moveBefore(t2, null), RangeError, "moveBefore detaching separator text inside <style> must be rejected");
     assert.throws(
-      () => t1.before({ toString: () => 'body{background:url("data:image/png;base64,' + b64 + '")}' }),
+      () => t1.before({ toString: () => `body{background:url("data:image/png;base64,${bigPngB64}")}` }),
       RangeError,
       "CharacterData.before({ toString }) inside <style> must be rejected",
     );
-  `;
-  execFileSync(process.execPath, ["--input-type=module", "-e", styleScript], {
-    cwd: process.cwd(),
-    stdio: "pipe",
-  });
+  } finally {
+    for (const [k, v] of Object.entries(savedDomGlobals)) {
+      if (v === undefined) delete g[k];
+      else Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
+    }
+  }
 
   // 2. Graphics budget: canvas attribute removal APIs must charge the default 300x150 backing store.
   const canvasAttrScript = `

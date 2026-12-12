@@ -46,6 +46,14 @@ const _clearTimeout = clearTimeout.bind(globalThis);
 const _setInterval = setInterval.bind(globalThis);
 const _clearInterval = clearInterval.bind(globalThis);
 const _SetHas = Set.prototype.has;
+const _EventIsTrustedGet =
+  typeof Event !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Event.prototype, "isTrusted")?.get : undefined;
+const isTrustedEvent = (event: Event): boolean => {
+  if (_EventIsTrustedGet) return _ReflectApply(_EventIsTrustedGet, event, []) === true;
+  const ownDesc = _ObjectGetOwnPropertyDescriptor(event, "isTrusted");
+  if (ownDesc && typeof ownDesc.get === "function") return _ReflectApply(ownDesc.get, event, []) === true;
+  return event.isTrusted === true;
+};
 const _MessageEventSourceGet =
   typeof MessageEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "source")?.get : undefined;
 const _MessageEventOriginGet =
@@ -579,14 +587,14 @@ function dispose(): Promise<void> {
 }
 // A pagehide that will be restored from the back-forward cache must keep the engine alive.
 window.addEventListener("pagehide", (event) => {
-  if (event.isTrusted !== true) return;
+  if (!isTrustedEvent(event)) return;
   const persisted = _PageTransitionPersistedGet
     ? Boolean(_ReflectApply(_PageTransitionPersistedGet, event, []))
     : event.persisted;
   if (!persisted) void dispose().catch(() => {});
 });
 window.addEventListener("unload", (event) => {
-  if (event.isTrusted !== true) return;
+  if (!isTrustedEvent(event)) return;
   void dispose().catch(() => {});
 });
 
@@ -596,7 +604,7 @@ window.addEventListener("unload", (event) => {
 const TRUSTED_PARENTS = new Set(["file://", "null", "http://localhost:1420", "http://127.0.0.1:1420"]);
 
 window.addEventListener("message", (event) => {
-  if (event.isTrusted !== true) return;
+  if (!isTrustedEvent(event)) return;
   const eventSource = _MessageEventSourceGet ? _ReflectApply(_MessageEventSourceGet, event, []) : event.source;
   const eventOrigin = _MessageEventOriginGet ? (_ReflectApply(_MessageEventOriginGet, event, []) as string) : event.origin;
   const eventData = (_MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, event, []) : event.data) as

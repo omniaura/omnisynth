@@ -4691,6 +4691,8 @@ test("graphics-budget blocks CSS url(/*) + image-set control obfuscation, SVG em
   const evilSvgs = [
     `<svg xmlns="http://www.w3.org/2000/svg"><image href="${bigPngDataUrl}"/></svg>`,
     `<svg xmlns="http://www.w3.org/2000/svg"><image href="&#x64;ata:image/png;base64,${bigPngB64}"/></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg"><image href="d&#000000000000000000000097;ta:image/png;base64,${bigPngB64}"/></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg"><image href="&#x000000000000000000000064;ata:image/png;base64,${bigPngB64}"/></svg>`,
     `<svg xmlns="http://www.w3.org/2000/svg"><image href="d&#9;ata&colon;image/png;base64,${bigPngB64}"/></svg>`,
     `<svg xmlns="http://www.w3.org/2000/svg"><style>rect{background:url(\\64 ata:image/png;base64,${bigPngB64})}</style></svg>`,
     `<!DOCTYPE svg [<!ENTITY a "da"><!ENTITY b "ta:">]><svg><image href="&a;&b;image/png;base64,${bigPngB64}"/></svg>`,

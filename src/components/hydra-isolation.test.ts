@@ -56,7 +56,7 @@ test("the hydra frame has no privileged surface and checks who is talking", () =
     assert.doesNotMatch(text, /parent\.document/, `${name}: no parent.document`);
     assert.doesNotMatch(text, /\brequire\s*\(/, `${name}: no require()`);
   }
-  assert.match(src, /event\.isTrusted\s*!==\s*true/, "rejects synthetic MessageEvent dispatch");
+  assert.match(src, /!isTrustedEvent\(event\)/, "rejects synthetic MessageEvent dispatch");
   assert.match(src, /eventSource\s*!==\s*parent/);
   assert.match(src, /_MessageEventOriginGet/, "reads sender origin via primordial MessageEvent.prototype.origin getter");
   assert.match(src, /_MessageEventSourceGet/, "reads sender source via primordial MessageEvent.prototype.source getter");
@@ -99,7 +99,7 @@ test("hydra scope uses own-property checks, binds primordials, installs shared s
   assert.match(src, /_ObjectHasOwn\(synth,\s*key\)/);
   assert.doesNotMatch(src, /key\s+in\s+(live|synth)\b/);
   assert.match(src, /initialReplyOrigin/);
-  assert.match(src, /event\.isTrusted\s*!==\s*true/);
+  assert.match(src, /!isTrustedEvent\(event\)/);
   assert.match(src, /const _isSafeInteger = Number\.isSafeInteger/);
   assert.match(src, /installUntrustedFrameSandbox/);
   assert.match(src, /"AudioContext"/);
@@ -176,7 +176,7 @@ test("strudel iframe enforces pre-allocation TimeSpan/CPS/reverb/audio/live-tick
   assert.match(src, /activeEvalTicket/);
   assert.match(src, /MAX_STRUDEL_POLYPHONY/);
   assert.match(src, /initialReplyOrigin/);
-  assert.match(src, /event\.isTrusted\s*!==\s*true/);
+  assert.match(src, /!isTrustedEvent\(event\)/);
   assert.match(src, /const _isSafeInteger = Number\.isSafeInteger/);
   assert.match(strudelSandbox, /BLOCKED_STRUDEL_GLOBALS/);
   assert.match(strudelSandbox, /"strudelScope"/);

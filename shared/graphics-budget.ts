@@ -653,46 +653,67 @@ function decodeXmlEntitiesOnce(raw: string): string {
       i++;
       continue;
     }
+    // Parse numeric character references (`&#...;` / `&#x...;`) in strictly linear O(N) time
+    // with no length cap so arbitrary leading zeros (e.g. `&#0000000000000097;`) are always decoded.
+    if (i + 2 < len && (_ReflectApply(_StringCharCodeAt, raw, [i + 1]) as number) === 0x23) {
+      let j = i + 2;
+      const firstAfterHash = _ReflectApply(_StringCharCodeAt, raw, [j]) as number;
+      const isHex = firstAfterHash === 0x78 || firstAfterHash === 0x58;
+      if (isHex) j++;
+      let sawDigit = false;
+      let cp = 0;
+      let overflow = false;
+      while (j < len) {
+        const d = _ReflectApply(_StringCharCodeAt, raw, [j]) as number;
+        let val = -1;
+        if (d >= 0x30 && d <= 0x39) val = d - 0x30;
+        else if (isHex && d >= 0x41 && d <= 0x46) val = d - 0x41 + 10;
+        else if (isHex && d >= 0x61 && d <= 0x66) val = d - 0x61 + 10;
+        if (val < 0) break;
+        sawDigit = true;
+        if (!overflow) {
+          cp = cp * (isHex ? 16 : 10) + val;
+          if (cp > 0x10ffff) overflow = true;
+        }
+        j++;
+      }
+      if (sawDigit && !overflow && j < len && (_ReflectApply(_StringCharCodeAt, raw, [j]) as number) === 0x3b) {
+        try {
+          out += _StringFromCodePoint(cp);
+          i = j + 1;
+          continue;
+        } catch {
+          /* fall through */
+        }
+      }
+      // Advance past the scanned non-`&` digits in one step so pathological `&#0000...` stays O(N).
+      out += _ReflectApply(_StringSlice, raw, [i, j]) as string;
+      i = j;
+      continue;
+    }
     const semi = _ReflectApply(_StringIndexOf, raw, [";", i + 1]) as number;
     if (semi > i + 1 && semi - i <= 16) {
       const ref = _ReflectApply(_StringSlice, raw, [i + 1, semi]) as string;
-      const first = _ReflectApply(_StringCharCodeAt, ref, [0]) as number;
-      if (first === 0x23 && ref.length >= 2) {
-        const second = _ReflectApply(_StringCharCodeAt, ref, [1]) as number;
-        const isHex = second === 0x78 || second === 0x58;
-        const digits = _ReflectApply(_StringSlice, ref, [isHex ? 2 : 1]) as string;
-        const cp = digits.length > 0 ? _parseInt(digits, isHex ? 16 : 10) : Number.NaN;
-        if (_isFinite(cp) && cp >= 0 && cp <= 0x10ffff) {
-          try {
-            out += _StringFromCodePoint(cp);
-            i = semi + 1;
-            continue;
-          } catch {
-            /* fall through */
-          }
-        }
-      } else {
-        const lowerRef = _ReflectApply(_StringToLowerCase, ref, []) as string;
-        if (lowerRef === "colon") {
-          out += ":";
-          i = semi + 1;
-          continue;
-        }
-        if (lowerRef === "tab") {
-          out += "\t";
-          i = semi + 1;
-          continue;
-        }
-        if (lowerRef === "newline") {
-          out += "\n";
-          i = semi + 1;
-          continue;
-        }
-        if (lowerRef === "amp") {
-          out += "&";
-          i = semi + 1;
-          continue;
-        }
+      const lowerRef = _ReflectApply(_StringToLowerCase, ref, []) as string;
+      if (lowerRef === "colon") {
+        out += ":";
+        i = semi + 1;
+        continue;
+      }
+      if (lowerRef === "tab") {
+        out += "\t";
+        i = semi + 1;
+        continue;
+      }
+      if (lowerRef === "newline") {
+        out += "\n";
+        i = semi + 1;
+        continue;
+      }
+      if (lowerRef === "amp") {
+        out += "&";
+        i = semi + 1;
+        continue;
       }
     }
     out += "&";

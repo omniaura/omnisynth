@@ -522,6 +522,96 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   (o0.tick as (props: unknown) => void)({ time: 4, resolution: [64, 64] });
   assert.equal(lastDrawTag, "custom", "chained multi-transform Hydra sketch must still render cleanly");
 
+  // 9. Intermediate prototype shadowing compile/glsl on .out(), mutable transform descriptors,
+  //    unlocked built-in transform/generator tables, and cross-sketch custom setFunction persistence.
+  {
+    const midProtoCompile = Object.create(sourceClassProto) as Record<string, unknown>;
+    Object.defineProperty(midProtoCompile, "compile", { value: () => ({ frag: "hijacked", uniforms: {} }) });
+    const leafCompile = Object.create(midProtoCompile) as { out: (o: unknown) => void; transforms: unknown[] };
+    leafCompile.transforms = [];
+    assert.throws(
+      () => leafCompile.out(o0),
+      /valid GlslSource instance/,
+      "intermediate prototype shadowing compile must be rejected by guarded .out()",
+    );
+
+    const midProtoGlsl = Object.create(sourceClassProto) as Record<string, unknown>;
+    Object.defineProperty(midProtoGlsl, "glsl", { value: () => [{ frag: "hijacked", uniforms: {} }] });
+    const leafGlsl = Object.create(midProtoGlsl) as { out: (o: unknown) => void };
+    assert.throws(
+      () => leafGlsl.out(o0),
+      /valid GlslSource instance/,
+      "intermediate prototype shadowing glsl must be rejected by guarded .out()",
+    );
+
+    const solidTransform = ((solid(0, 0, 0, 0) as unknown) as { transforms: Array<{ transform: { glsl: string; inputs: unknown[] } }> }).transforms[0].transform;
+    const oscTransform = ((osc() as unknown) as { transforms: Array<{ transform: { glsl: string; inputs: unknown[] } }> }).transforms[0].transform;
+    assert.equal(Object.isFrozen(solidTransform), true, "solid transform descriptor must be frozen");
+    assert.equal(Object.isFrozen(solidTransform.inputs), true, "solid transform inputs array must be frozen");
+    assert.equal(Object.isFrozen(oscTransform), true, "osc transform descriptor must be frozen");
+    assert.throws(
+      () => Object.defineProperty(solidTransform, "glsl", { get() { return "evil"; } }),
+      TypeError,
+      "installing a getter on solid transform descriptor must throw",
+    );
+
+    for (const method of ["rotate", "kaleid", "scale", "color"]) {
+      assert.throws(
+        () => Object.defineProperty(sourceClassProto, method, { value: () => "hijacked" }),
+        TypeError,
+        `built-in sourceClass.prototype.${method} must be non-configurable`,
+      );
+    }
+    const glslTransforms = gen.glslTransforms as Record<string, unknown>;
+    const generators = gen.generators as Record<string, unknown>;
+    assert.throws(
+      () => Object.defineProperty(glslTransforms, "solid", { value: { glsl: "evil" } }),
+      TypeError,
+      "gen.glslTransforms.solid must be non-configurable",
+    );
+    assert.throws(
+      () => Object.defineProperty(generators, "solid", { value: () => "hijacked" }),
+      TypeError,
+      "gen.generators.solid must be non-configurable",
+    );
+    assert.throws(
+      () => Object.defineProperty(synth, "solid", { value: () => "hijacked" }),
+      TypeError,
+      "synth.solid must be non-configurable",
+    );
+    for (const prop of ["glslTransforms", "generators", "extendTransforms"]) {
+      assert.throws(
+        () => Object.defineProperty(gen, prop, { value: {} }),
+        TypeError,
+        `gen.${prop} must be non-configurable`,
+      );
+    }
+    assert.equal(Object.isFrozen(gen.extendTransforms), true, "gen.extendTransforms must be frozen");
+
+    // Custom setFunction descriptors are frozen and swept across resetSketch() so they cannot persist or exhaust quota.
+    (synth.setFunction as (cfg: unknown) => void)({ name: "tempColorFn", type: "color", glsl: "return _c0;", inputs: [{ name: "amt", type: "float", default: 1 }] });
+    (synth.setFunction as (cfg: unknown) => void)({ name: "tempSrcFn", type: "src", glsl: "return vec4(1.0);", inputs: [] });
+    assert.equal(Object.isFrozen(glslTransforms.tempColorFn), true, "custom transform descriptor must be frozen");
+    assert.equal(typeof (sourceClassProto as Record<string, unknown>).tempColorFn, "function");
+    assert.equal(typeof synth.tempSrcFn, "function");
+    assert.equal(typeof generators.tempSrcFn, "function");
+    // Ad-hoc property pollution on glslTransforms/sourceClassProto/synth is also swept on resetSketch().
+    glslTransforms.adhocPollute = { glsl: "evil" };
+    (sourceClassProto as Record<string, unknown>).adhocMethod = () => {};
+    synth.adhocProp = 123;
+    resetSketch();
+    assert.equal(Object.hasOwn(sourceClassProto, "tempColorFn"), false, "custom color fn must be removed on resetSketch()");
+    assert.equal(Object.hasOwn(glslTransforms, "tempColorFn"), false, "custom glslTransform must be removed on resetSketch()");
+    assert.equal(Object.hasOwn(synth, "tempSrcFn"), false, "custom src fn on synth must be removed on resetSketch()");
+    assert.equal(Object.hasOwn(generators, "tempSrcFn"), false, "custom src fn on generators must be removed on resetSketch()");
+    assert.equal(Object.hasOwn(glslTransforms, "adhocPollute"), false);
+    assert.equal(Object.hasOwn(sourceClassProto, "adhocMethod"), false);
+    assert.equal(Object.hasOwn(synth, "adhocProp"), false);
+    // Built-ins remain intact after sweep.
+    assert.equal(typeof synth.solid, "function");
+    assert.equal(typeof (sourceClassProto as Record<string, unknown>).rotate, "function");
+  }
+
   // Verify a second runtime's Output.prototype.render validates every pass, snapshots uniforms
   // before arming activeRenderTarget, blocks re-entrant render(), and preserves multi-pass arrays.
   let forwardedPasses: Array<{ frag: string; uniforms: Record<string, unknown> }> = [];

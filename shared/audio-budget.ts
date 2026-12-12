@@ -553,6 +553,97 @@ function flacCrc8(b: Uint8Array, start: number, end: number): number {
 
 const FLAC_SAMPLE_RATES = [0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000];
 
+/**
+ * Scan raw bytes `[start, end)` for CRC-8-validated FLAC frame headers and return the
+ * cumulative resampled PCM sample count (failing closed once `maxSamples` is exceeded).
+ * Shared across raw FLAC (`estimateFlac`), Ogg-FLAC (`estimateOgg`), and MP4-FLAC (`estimateMp4`)
+ * so forged container `STREAMINFO` sampleRate/channel counts cannot hide low-rate/8-channel frames.
+ */
+function scanFlacFrameSamples(
+  b: Uint8Array,
+  start: number,
+  end: number,
+  streamSampleRate: number,
+  maxSamples: number,
+  targetSampleRate: number,
+): { ok: true; samples: number } | { ok: false; reason: string } {
+  const lim = _MathMin(end, b.length);
+  let frameSamples = 0;
+  for (let p = start; p + 6 < lim; p++) {
+    if (b[p] !== 0xff || (b[p + 1] & 0xfe) !== 0xf8) continue;
+    const bsCode = b[p + 2] >> 4;
+    const srCode = b[p + 2] & 0x0f;
+    const chCode = b[p + 3] >> 4;
+    const ssCode = (b[p + 3] >> 1) & 0x07;
+    if (bsCode === 0 || srCode === 15 || chCode > 10 || ssCode === 3 || ssCode === 7 || (b[p + 3] & 0x01) !== 0) continue;
+
+    // Decode UTF-8-like coded frame/sample number length (1..7 bytes).
+    const firstNum = b[p + 4];
+    let utfLen = 1;
+    if ((firstNum & 0x80) === 0) utfLen = 1;
+    else if ((firstNum & 0xe0) === 0xc0) utfLen = 2;
+    else if ((firstNum & 0xf0) === 0xe0) utfLen = 3;
+    else if ((firstNum & 0xf8) === 0xf0) utfLen = 4;
+    else if ((firstNum & 0xfc) === 0xf8) utfLen = 5;
+    else if ((firstNum & 0xfe) === 0xfc) utfLen = 6;
+    else if (firstNum === 0xfe) utfLen = 7;
+    else continue;
+
+    let hdrEnd = p + 4 + utfLen;
+    if (hdrEnd >= lim) continue;
+    let validUtf = true;
+    for (let k = 1; k < utfLen; k++) {
+      if ((b[p + 4 + k] & 0xc0) !== 0x80) {
+        validUtf = false;
+        break;
+      }
+    }
+    if (!validUtf) continue;
+
+    let blockSize = 0;
+    if (bsCode === 1) blockSize = 192;
+    else if (bsCode >= 2 && bsCode <= 5) blockSize = 576 << (bsCode - 2);
+    else if (bsCode === 6) {
+      if (hdrEnd + 1 >= lim) continue;
+      blockSize = b[hdrEnd] + 1;
+      hdrEnd += 1;
+    } else if (bsCode === 7) {
+      if (hdrEnd + 2 >= lim) continue;
+      blockSize = u16be(b, hdrEnd) + 1;
+      hdrEnd += 2;
+    } else {
+      blockSize = 256 << (bsCode - 8);
+    }
+
+    let frameSr = streamSampleRate;
+    if (srCode >= 1 && srCode <= 11) frameSr = FLAC_SAMPLE_RATES[srCode];
+    else if (srCode === 12) {
+      if (hdrEnd + 1 >= lim) continue;
+      frameSr = b[hdrEnd] * 1000;
+      hdrEnd += 1;
+    } else if (srCode === 13) {
+      if (hdrEnd + 2 >= lim) continue;
+      frameSr = u16be(b, hdrEnd);
+      hdrEnd += 2;
+    } else if (srCode === 14) {
+      if (hdrEnd + 2 >= lim) continue;
+      frameSr = u16be(b, hdrEnd) * 10;
+      hdrEnd += 2;
+    }
+    if (srCode >= 12 && frameSr === 0) continue;
+    if (hdrEnd >= lim) continue;
+    if (flacCrc8(b, p, hdrEnd) !== b[hdrEnd]) continue;
+
+    const frameChannels = chCode <= 7 ? chCode + 1 : 2;
+    const scale = resampleScale(frameSr || streamSampleRate, targetSampleRate);
+    frameSamples += _MathCeil(blockSize * frameChannels * scale);
+    if (!_isFinite(frameSamples) || frameSamples > maxSamples) {
+      return { ok: false, reason: `decoded FLAC frames exceed maximum audio sample budget (${maxSamples} samples)` };
+    }
+  }
+  return { ok: true, samples: frameSamples };
+}
+
 function estimateFlac(b: Uint8Array, maxSamples: number, targetSampleRate: number): { ok: true; samples: number } | { ok: false; reason: string } {
   if (b.length < 42) return { ok: false, reason: "truncated FLAC header" };
   const firstType = b[4] & 0x7f;
@@ -589,80 +680,9 @@ function estimateFlac(b: Uint8Array, maxSamples: number, targetSampleRate: numbe
 
   // Scan audio payload for CRC-8-validated FLAC frame headers so forged/zero STREAMINFO totalSamples
   // cannot hide thousands of compressed silence frames.
-  let frameSamples = 0;
-  for (let p = pos; p + 6 < b.length; p++) {
-    if (b[p] !== 0xff || (b[p + 1] & 0xfe) !== 0xf8) continue;
-    const bsCode = b[p + 2] >> 4;
-    const srCode = b[p + 2] & 0x0f;
-    const chCode = b[p + 3] >> 4;
-    const ssCode = (b[p + 3] >> 1) & 0x07;
-    if (bsCode === 0 || srCode === 15 || chCode > 10 || ssCode === 3 || ssCode === 7 || (b[p + 3] & 0x01) !== 0) continue;
-
-    // Decode UTF-8-like coded frame/sample number length (1..7 bytes).
-    const firstNum = b[p + 4];
-    let utfLen = 1;
-    if ((firstNum & 0x80) === 0) utfLen = 1;
-    else if ((firstNum & 0xe0) === 0xc0) utfLen = 2;
-    else if ((firstNum & 0xf0) === 0xe0) utfLen = 3;
-    else if ((firstNum & 0xf8) === 0xf0) utfLen = 4;
-    else if ((firstNum & 0xfc) === 0xf8) utfLen = 5;
-    else if ((firstNum & 0xfe) === 0xfc) utfLen = 6;
-    else if (firstNum === 0xfe) utfLen = 7;
-    else continue;
-
-    let hdrEnd = p + 4 + utfLen;
-    if (hdrEnd >= b.length) continue;
-    let validUtf = true;
-    for (let k = 1; k < utfLen; k++) {
-      if ((b[p + 4 + k] & 0xc0) !== 0x80) {
-        validUtf = false;
-        break;
-      }
-    }
-    if (!validUtf) continue;
-
-    let blockSize = 0;
-    if (bsCode === 1) blockSize = 192;
-    else if (bsCode >= 2 && bsCode <= 5) blockSize = 576 << (bsCode - 2);
-    else if (bsCode === 6) {
-      if (hdrEnd + 1 >= b.length) continue;
-      blockSize = b[hdrEnd] + 1;
-      hdrEnd += 1;
-    } else if (bsCode === 7) {
-      if (hdrEnd + 2 >= b.length) continue;
-      blockSize = u16be(b, hdrEnd) + 1;
-      hdrEnd += 2;
-    } else {
-      blockSize = 256 << (bsCode - 8);
-    }
-
-    let frameSr = streamSampleRate;
-    if (srCode >= 1 && srCode <= 11) frameSr = FLAC_SAMPLE_RATES[srCode];
-    else if (srCode === 12) {
-      if (hdrEnd + 1 >= b.length) continue;
-      frameSr = b[hdrEnd] * 1000;
-      hdrEnd += 1;
-    } else if (srCode === 13) {
-      if (hdrEnd + 2 >= b.length) continue;
-      frameSr = u16be(b, hdrEnd);
-      hdrEnd += 2;
-    } else if (srCode === 14) {
-      if (hdrEnd + 2 >= b.length) continue;
-      frameSr = u16be(b, hdrEnd) * 10;
-      hdrEnd += 2;
-    }
-    if (hdrEnd >= b.length) continue;
-    if (flacCrc8(b, p, hdrEnd) !== b[hdrEnd]) continue;
-
-    const frameChannels = chCode <= 7 ? chCode + 1 : 2;
-    const scale = resampleScale(frameSr || streamSampleRate, targetSampleRate);
-    frameSamples += _MathCeil(blockSize * frameChannels * scale);
-    if (!_isFinite(frameSamples) || frameSamples > maxSamples) {
-      return { ok: false, reason: `decoded FLAC frames exceed maximum audio sample budget (${maxSamples} samples)` };
-    }
-  }
-
-  return { ok: true, samples: _MathMax(declaredSamples, frameSamples) };
+  const scanned = scanFlacFrameSamples(b, pos, b.length, streamSampleRate, maxSamples, targetSampleRate);
+  if (!scanned.ok) return scanned;
+  return { ok: true, samples: _MathMax(declaredSamples, scanned.samples) };
 }
 
 function opusPacketSamples(b: Uint8Array, offset: number, length: number): number {
@@ -695,6 +715,8 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
     blocksize1: number;
     packetsSeen: number;
     audioPacketSamples: number;
+    flacFrameSamples: number;
+    flacTail: Uint8Array | null;
     maxGranule: number;
     declaredSamples: number;
     continuedPacket: boolean;
@@ -709,7 +731,7 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
     const fromGranule = _MathCeil(st.maxGranule * st.channels * scale);
     const fromPackets = _MathCeil(st.audioPacketSamples * st.channels * scale);
     const fromDeclared = _MathCeil(st.declaredSamples * st.channels * scale);
-    return _MathMax(fromGranule, fromPackets, fromDeclared);
+    return _MathMax(fromGranule, fromPackets, fromDeclared, st.flacFrameSamples);
   };
 
   while (pos < b.length && pages < 200_000) {
@@ -735,6 +757,7 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
     const isBos = (headerType & 0x02) !== 0;
     const isCont = (headerType & 0x01) !== 0;
     let st = _ReflectApply(_MapGet, streams, [serial]) as StreamState | undefined;
+    let bosPktLen = 0;
     if (isBos) {
       if (st) {
         completedSamples += finalizeStream(st);
@@ -749,6 +772,7 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
         pktLen += s;
         if (s < 255) break;
       }
+      bosPktLen = pktLen;
       if (
         pktLen >= 30 &&
         b[payloadStart] === 1 &&
@@ -763,7 +787,7 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
         if (ch < 1 || ch > 32 || sr < 1000 || sr > 384000 || bs1 === 0) {
           return { ok: false, reason: "invalid Ogg Vorbis identification header" };
         }
-        st = { codec: "vorbis", channels: ch, sampleRate: sr, blocksize1: bs1, packetsSeen: 0, audioPacketSamples: 0, maxGranule: 0, declaredSamples: 0, continuedPacket: false };
+        st = { codec: "vorbis", channels: ch, sampleRate: sr, blocksize1: bs1, packetsSeen: 0, audioPacketSamples: 0, flacFrameSamples: 0, flacTail: null, maxGranule: 0, declaredSamples: 0, continuedPacket: false };
       } else if (
         pktLen >= 19 &&
         match4(b, payloadStart, 0x4f, 0x70, 0x75, 0x73) && // Opus
@@ -771,7 +795,7 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
       ) {
         const ch = b[payloadStart + 9];
         if (ch < 1 || ch > 32) return { ok: false, reason: "invalid Ogg Opus header" };
-        st = { codec: "opus", channels: ch, sampleRate: 48000, blocksize1: 5760, packetsSeen: 0, audioPacketSamples: 0, maxGranule: 0, declaredSamples: 0, continuedPacket: false };
+        st = { codec: "opus", channels: ch, sampleRate: 48000, blocksize1: 5760, packetsSeen: 0, audioPacketSamples: 0, flacFrameSamples: 0, flacTail: null, maxGranule: 0, declaredSamples: 0, continuedPacket: false };
       } else if (
         pktLen >= 51 &&
         b[payloadStart] === 0x7f &&
@@ -783,7 +807,7 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
         const ch = ((b[si + 12] >> 1) & 0x07) + 1;
         const total = (b[si + 13] & 0x0f) * 4294967296 + u32be(b, si + 14);
         if (ch < 1 || ch > 8 || sr < 1000 || sr > 384000) return { ok: false, reason: "invalid Ogg FLAC header" };
-        st = { codec: "flac", channels: ch, sampleRate: sr, blocksize1: 65536, packetsSeen: 0, audioPacketSamples: 0, maxGranule: 0, declaredSamples: total, continuedPacket: false };
+        st = { codec: "flac", channels: ch, sampleRate: sr, blocksize1: 65536, packetsSeen: 0, audioPacketSamples: 0, flacFrameSamples: 0, flacTail: null, maxGranule: 0, declaredSamples: total, continuedPacket: false };
       } else {
         return { ok: false, reason: "unsupported Ogg codec" };
       }
@@ -823,6 +847,61 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
       }
     }
     st.continuedPacket = segCount > 0 && b[segTableStart + segCount - 1] === 255;
+
+    // For Ogg-FLAC streams, inspect actual CRC-8-validated FLAC frame headers in audio payloads
+    // (carrying up to 16 bytes across arbitrary page boundaries, including 1-byte pages and
+    // trailing packets on BOS pages) so forged STREAMINFO sampleRate/channel counts cannot hide
+    // low-rate or 8-channel compressed silence frames.
+    const flacScanStart = isBos ? payloadStart + bosPktLen : payloadStart;
+    const flacScanLen = nextPos - flacScanStart;
+    if (st.codec === "flac" && flacScanLen > 0) {
+      const remBudget = _MathMax(0, maxSamples - completedSamples - st.flacFrameSamples);
+      if (st.flacTail && st.flacTail.length > 0) {
+        const takeHead = _MathMin(16, flacScanLen);
+        const bridge = new _Uint8Array(st.flacTail.length + takeHead);
+        for (let bi = 0; bi < st.flacTail.length; bi++) bridge[bi] = st.flacTail[bi];
+        for (let bi = 0; bi < takeHead; bi++) bridge[st.flacTail.length + bi] = b[flacScanStart + bi];
+        const bridgeScan = scanFlacFrameSamples(
+          bridge,
+          0,
+          bridge.length,
+          st.sampleRate,
+          remBudget,
+          targetSampleRate,
+        );
+        if (!bridgeScan.ok) return bridgeScan;
+        const headOnlyScan = scanFlacFrameSamples(
+          bridge,
+          st.flacTail.length,
+          bridge.length,
+          st.sampleRate,
+          remBudget,
+          targetSampleRate,
+        );
+        if (!headOnlyScan.ok) return headOnlyScan;
+        st.flacFrameSamples += _MathMax(0, bridgeScan.samples - headOnlyScan.samples);
+      }
+      const remAfterBridge = _MathMax(0, maxSamples - completedSamples - st.flacFrameSamples);
+      const pageScan = scanFlacFrameSamples(
+        b,
+        flacScanStart,
+        nextPos,
+        st.sampleRate,
+        remAfterBridge,
+        targetSampleRate,
+      );
+      if (!pageScan.ok) return pageScan;
+      st.flacFrameSamples += pageScan.samples;
+      const prevTailLen = st.flacTail ? st.flacTail.length : 0;
+      const combinedTailLen = _MathMin(16, prevTailLen + flacScanLen);
+      const nextTail = new _Uint8Array(combinedTailLen);
+      const keepFromPrev = _MathMax(0, combinedTailLen - flacScanLen);
+      const prevStart = prevTailLen - keepFromPrev;
+      for (let ti = 0; ti < keepFromPrev; ti++) nextTail[ti] = st.flacTail![prevStart + ti];
+      const pageTailLen = combinedTailLen - keepFromPrev;
+      for (let ti = 0; ti < pageTailLen; ti++) nextTail[keepFromPrev + ti] = b[nextPos - pageTailLen + ti];
+      st.flacTail = nextTail;
+    }
 
     const curTotal = completedSamples + finalizeStream(st);
     if (!_isFinite(curTotal) || curTotal > maxSamples) {
@@ -1193,6 +1272,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     codecSampleRate: number;
     maxSamplesPerPacket: number;
     flacDeclaredSamples: number;
+    isFlac: boolean;
     isPcm: boolean;
     pcmBytesPerSample: number;
     stsdOverflow: boolean;
@@ -1200,6 +1280,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     hasUnknownFourcc: boolean;
   };
   const tracks: TrackInfo[] = [];
+  const mdatRanges: Array<{ start: number; end: number }> = [];
 
   const readF64Be = (offset: number): number => {
     if (offset + 8 > b.length) return 0;
@@ -1247,7 +1328,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       ) {
         return false;
       }
-      if (match4(b, pos + 4, 0x6d, 0x6f, 0x6f, 0x76) || match4(b, pos + 4, 0x6d, 0x64, 0x69, 0x61) || match4(b, pos + 4, 0x6d, 0x69, 0x6e, 0x66) || match4(b, pos + 4, 0x73, 0x74, 0x62, 0x6c) || match4(b, pos + 4, 0x65, 0x64, 0x74, 0x73)) {
+      if (match4(b, pos + 4, 0x6d, 0x64, 0x61, 0x74)) {
+        mdatRanges[mdatRanges.length] = { start: bodyStart, end: bodyEnd };
+      } else if (match4(b, pos + 4, 0x6d, 0x6f, 0x6f, 0x76) || match4(b, pos + 4, 0x6d, 0x64, 0x69, 0x61) || match4(b, pos + 4, 0x6d, 0x69, 0x6e, 0x66) || match4(b, pos + 4, 0x73, 0x74, 0x62, 0x6c) || match4(b, pos + 4, 0x65, 0x64, 0x74, 0x73)) {
         if (!walkBoxes(bodyStart, bodyEnd, depth + 1, track)) return false;
       } else if (match4(b, pos + 4, 0x74, 0x72, 0x61, 0x6b)) {
         const curTrack: TrackInfo = {
@@ -1267,6 +1350,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           codecSampleRate: 0,
           maxSamplesPerPacket: 0,
           flacDeclaredSamples: 0,
+          isFlac: false,
           isPcm: false,
           pcmBytesPerSample: 0,
           stsdOverflow: false,
@@ -1425,6 +1509,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 5760);
                 } else if (match4(b, cPos + 4, 0x64, 0x66, 0x4c, 0x61)) {
                   track.hasAudioIndicators = true;
+                  track.isFlac = true;
                   // FLACSpecificBox (dfLa): 4B FullBox header + 4B metadata header + 34B STREAMINFO.
                   if (cBodyStart + 42 > cBodyEnd) return false;
                   const si = cBodyStart + 8;
@@ -1469,6 +1554,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 48000) : 48000;
               if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
             } else if (isFlac) {
+              track.isFlac = true;
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
                 track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 65535);
@@ -1614,7 +1700,23 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       curTrack.isPcm && curTrack.stszBytes > 0
         ? _MathCeil((curTrack.stszBytes / _MathMax(1, curTrack.pcmBytesPerSample)) * scale)
         : 0;
-    const trackSamples = _MathMax(fromDuration, fromPackets, fromFlac, fromPcmBytes);
+    let fromFlacFrames = 0;
+    if (curTrack.isFlac && mdatRanges.length > 0) {
+      for (let mi = 0; mi < mdatRanges.length; mi++) {
+        const rem = _MathMax(0, maxSamples - totalSamples - fromFlacFrames);
+        const scanned = scanFlacFrameSamples(
+          b,
+          mdatRanges[mi].start,
+          mdatRanges[mi].end,
+          sr,
+          rem,
+          targetSampleRate,
+        );
+        if (!scanned.ok) return scanned;
+        fromFlacFrames += scanned.samples;
+      }
+    }
+    const trackSamples = _MathMax(fromDuration, fromPackets, fromFlac, fromPcmBytes, fromFlacFrames);
     if (!_isFinite(trackSamples) || trackSamples <= 0 || totalSamples + trackSamples > maxSamples) {
       return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
     }

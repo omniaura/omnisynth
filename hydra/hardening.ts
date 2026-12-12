@@ -11,12 +11,13 @@ const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectKeys = Object.keys;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ObjectHasOwn = Object.hasOwn;
-const _ObjectIsPrototypeOf = Object.prototype.isPrototypeOf;
 const _ReflectApply = Reflect.apply;
+const _ReflectDeleteProperty = Reflect.deleteProperty;
 const _FunctionBind = Function.prototype.bind;
 const _Set = Set;
 const _SetHas = Set.prototype.has;
 const _SetAdd = Set.prototype.add;
+const _SetClear = Set.prototype.clear;
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
 const _WeakMapSet = WeakMap.prototype.set;
@@ -116,6 +117,30 @@ const collectProtoChainKeys = (start: object | null | undefined, out: Set<string
       _ReflectApply(_SetAdd, out, [k]);
     }
     cur = _ObjectGetPrototypeOf(cur) as object | null;
+  }
+};
+
+const deepFreezeTransform = (t: unknown): void => {
+  if (!t || typeof t !== "object") return;
+  const rec = t as Record<string, unknown>;
+  const inputs = rec.inputs;
+  if (_isArray(inputs)) {
+    for (let i = 0; i < inputs.length; i++) {
+      const item = inputs[i];
+      if (item && typeof item === "object") _ObjectFreeze(item);
+    }
+    _ObjectFreeze(inputs);
+  }
+  _ObjectFreeze(t);
+};
+
+const sweepExtraOwnKeys = (target: object | null | undefined, keep: Set<string>): void => {
+  if (!target || typeof target !== "object") return;
+  const keys = _ObjectGetOwnPropertyNames(target);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (_ReflectApply(_SetHas, keep, [k]) as boolean) continue;
+    _ReflectDeleteProperty(target, k);
   }
 };
 
@@ -484,11 +509,24 @@ export function hardenHydraRuntime(
         if (!target || typeof target !== "object" || !_ReflectApply(_WeakSetHas, validOutputs, [target])) {
           throw new _TypeError("Hydra .out() target must be a valid Hydra output (o0-o3).");
         }
-        if (
-          (glslSourceProto && !_ReflectApply(_ObjectIsPrototypeOf, glslSourceProto, [this])) ||
-          _ObjectHasOwn(this, "glsl") ||
-          _ObjectHasOwn(this, "compile")
-        ) {
+        let curProto: object | null = this;
+        let reachedProto = false;
+        for (let hops = 0; hops < 8 && curProto && curProto !== Object.prototype; hops++) {
+          if (curProto === sourceClassProto || curProto === glslSourceProto) {
+            reachedProto = true;
+            break;
+          }
+          if (
+            _ObjectHasOwn(curProto, "glsl") ||
+            _ObjectHasOwn(curProto, "compile") ||
+            _ObjectHasOwn(curProto, "out") ||
+            _ObjectHasOwn(curProto, "addTransform")
+          ) {
+            throw new _TypeError("Hydra .out() must be invoked on a valid GlslSource instance.");
+          }
+          curProto = _ObjectGetPrototypeOf(curProto) as object | null;
+        }
+        if (glslSourceProto && !reachedProto) {
           throw new _TypeError("Hydra .out() must be invoked on a valid GlslSource instance.");
         }
         if (origGlslFn && wrappedOutRender) {
@@ -530,9 +568,9 @@ export function hardenHydraRuntime(
     }
   }
 
-  // Lock `out`, `glsl`, `compile`, and `addTransform` on BOTH GlslSource.prototype and
-  // generator.sourceClass.prototype (`osc().constructor.prototype`) as own non-configurable
-  // properties so untrusted sketches cannot shadow them via `Object.defineProperty`.
+  // Lock `out`, `glsl`, `compile`, `addTransform`, and all existing built-in methods on BOTH
+  // GlslSource.prototype and generator.sourceClass.prototype (`osc().constructor.prototype`)
+  // as own non-configurable properties so untrusted sketches cannot shadow or replace them.
   if (glslSourceProto && glslSourceProto !== Object.prototype) {
     for (const method of ["out", "glsl", "compile", "addTransform"]) {
       lockOwnOrInheritedMethod(glslSourceProto, null, method);
@@ -540,11 +578,64 @@ export function hardenHydraRuntime(
         lockOwnOrInheritedMethod(sourceClassProto, glslSourceProto, method);
       }
     }
+    for (const key of _ObjectGetOwnPropertyNames(glslSourceProto)) {
+      lockExistingMethod(glslSourceProto, key);
+    }
+  }
+  const initialSourceProtoKeys = new _Set<string>();
+  if (sourceClassProto && sourceClassProto !== Object.prototype) {
+    for (const key of _ObjectGetOwnPropertyNames(sourceClassProto)) {
+      lockExistingMethod(sourceClassProto, key);
+      _ReflectApply(_SetAdd, initialSourceProtoKeys, [key]);
+    }
+  }
+
+  // Deep-freeze built-in transform descriptors and lock built-in entries on generator.glslTransforms,
+  // generator.generators, generator.extendTransforms, and corresponding built-in generator bindings on synth.
+  const glslTransformsObj =
+    generatorRec && typeof generatorRec.glslTransforms === "object" && generatorRec.glslTransforms !== null
+      ? (generatorRec.glslTransforms as Record<string, unknown>)
+      : null;
+  const generatorsObj =
+    generatorRec && typeof generatorRec.generators === "object" && generatorRec.generators !== null
+      ? (generatorRec.generators as Record<string, unknown>)
+      : null;
+  const initialGlslTransformKeys = new _Set<string>();
+  if (glslTransformsObj) {
+    for (const key of _ObjectGetOwnPropertyNames(glslTransformsObj)) {
+      deepFreezeTransform(glslTransformsObj[key]);
+      lockExistingMethod(glslTransformsObj, key);
+      _ReflectApply(_SetAdd, initialGlslTransformKeys, [key]);
+    }
+  }
+  const initialGeneratorKeys = new _Set<string>();
+  if (generatorsObj) {
+    for (const key of _ObjectGetOwnPropertyNames(generatorsObj)) {
+      lockExistingMethod(generatorsObj, key);
+      lockExistingMethod(synth, key);
+      _ReflectApply(_SetAdd, initialGeneratorKeys, [key]);
+    }
+  }
+  if (generatorRec && typeof generatorRec === "object") {
+    if (generatorRec.extendTransforms && typeof generatorRec.extendTransforms === "object") {
+      if (_isArray(generatorRec.extendTransforms)) {
+        for (let i = 0; i < generatorRec.extendTransforms.length; i++) {
+          deepFreezeTransform(generatorRec.extendTransforms[i]);
+        }
+      } else {
+        deepFreezeTransform(generatorRec.extendTransforms);
+      }
+      _ObjectFreeze(generatorRec.extendTransforms);
+    }
+    for (const prop of ["glslTransforms", "generators", "extendTransforms"]) {
+      lockExistingMethod(generatorRec, prop);
+    }
   }
 
   // Wrap synth.setFunction AND the underlying GeneratorFactory (`solid().synth`) so untrusted
   // sketches cannot bypass setFunction validation, overwrite built-in/reserved/inherited methods,
   // invoke `_addMethod`/`init` directly, or inject arbitrary GLSL.
+  const registeredCustomFns = new _Set<string>();
   const origSetFunction = synth.setFunction;
   if (typeof origSetFunction === "function") {
     const genProto =
@@ -564,7 +655,6 @@ export function hardenHydraRuntime(
     collectProtoChainKeys(hydra, reservedSynthKeys);
     const reservedSourceProtoKeys = new _Set<string>();
     collectProtoChainKeys(sourceClassProto, reservedSourceProtoKeys);
-    const registeredCustomFns = new _Set<string>();
     let allowAddMethod = false;
     const guardedSetFunction = function setFunction(rawObj: unknown): unknown {
       if (!rawObj || typeof rawObj !== "object" || _isArray(rawObj)) {
@@ -688,6 +778,7 @@ export function hardenHydraRuntime(
             if (!allowAddMethod) {
               throw new _Error("Hydra _addMethod() is disabled in this sandboxed frame.");
             }
+            deepFreezeTransform(transform);
             return _ReflectApply(origGenAddMethod, this, [method, transform]);
           }
         : null;
@@ -734,7 +825,19 @@ export function hardenHydraRuntime(
     }
   }
 
+  const initialSynthKeys = new _Set<string>();
+  for (const key of _ObjectGetOwnPropertyNames(synth)) {
+    _ReflectApply(_SetAdd, initialSynthKeys, [key]);
+  }
+
   function resetSketch(): void {
+    // Sweep custom functions and ad-hoc properties added by the previous sketch so custom
+    // GLSL transforms cannot persist across sketches or exhaust the custom-function quota.
+    sweepExtraOwnKeys(glslTransformsObj, initialGlslTransformKeys);
+    sweepExtraOwnKeys(generatorsObj, initialGeneratorKeys);
+    sweepExtraOwnKeys(sourceClassProto, initialSourceProtoKeys);
+    sweepExtraOwnKeys(synth, initialSynthKeys);
+    _ReflectApply(_SetClear, registeredCustomFns, []);
     // Independently reset every source, output, and update hook so a poisoned source/object
     // cannot abort cleanup and leave malicious Hydra callbacks running across sketches.
     // (Note: iframe-scoped timers such as setTimeout/requestAnimationFrame are outside Hydra state.)

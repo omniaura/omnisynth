@@ -5602,6 +5602,24 @@ test("packaged QA CDP/handle require disposable profile, QA isolates external cr
     const rewrittenBody = rewrittenEntry.slice(rewrittenEntry.indexOf("\\n") + 1);
     assert.equal(rewrittenBody.includes("import.meta"), false, "all import.meta spans in module body must be rewritten");
     assert.ok(rewrittenBody.includes("__omnisynthImportMeta;"), "module body must reference hoisted import.meta binding");
+
+    // Collision + O(N) scan check: padded source with thousands of candidate names in a comment
+    // must select a collision-free identifier in linear time without quadratic rescans.
+    const names = ["__omnisynthImportMeta"];
+    for (let i = 1; i <= 2500; i++) names.push("__omnisynthImportMeta_" + i);
+    const paddedCollisionBody = "// " + "p".repeat(40_000) + "\\n// " + names.join(" ") + "\\nexport const u = import.meta.url;";
+    const collisionUrl = "data:text/javascript," + encodeURIComponent(paddedCollisionBody);
+    const t0 = performance.now();
+    await w.addModule(collisionUrl);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 2000, "hoist identifier selection must be linear-time (took " + elapsedMs + "ms)");
+    const rewrittenCollision = await blobTexts.get("blob:http://127.0.0.1:1/w-4").text();
+    const match = /^const (__omnisynthImportMeta_[0-9]+)=Object\\.freeze\\(/.exec(rewrittenCollision);
+    assert.ok(match, "expected suffixed hoisted identifier when base name collides");
+    assert.equal(paddedCollisionBody.includes(match[1]), false, "chosen identifier must not occur anywhere in source");
+    const collisionBody = rewrittenCollision.slice(rewrittenCollision.indexOf("\\n") + 1);
+    assert.equal(collisionBody.includes("import.meta"), false);
+    assert.ok(collisionBody.includes("export const u = " + match[1] + ".url;"));
   `;
   execFileSync(process.execPath, ["--input-type=module", "-e", workletHoistScript], {
     cwd: process.cwd(),

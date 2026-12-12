@@ -1447,6 +1447,7 @@ export function installWorkletAddModuleGuard(
   const _StringStartsWith = String.prototype.startsWith;
   const _StringSlice = String.prototype.slice;
   const _StringIndexOf = String.prototype.indexOf;
+  const _StringCharCodeAt = String.prototype.charCodeAt;
   const _StringTrim = String.prototype.trim;
   const _StringToLowerCase = String.prototype.toLowerCase;
   const JS_MIME_TYPES = _ObjectCreate(null) as Record<string, true>;
@@ -1824,10 +1825,48 @@ export function installWorkletAddModuleGuard(
         let metaIdent = "";
         let metaDecl = "";
         if (node.importMetas.length > 0) {
-          let candidate = "__omnisynthImportMeta";
-          let suffix = 0;
-          while ((_ReflectApply(_StringIndexOf, src, [candidate]) as number) >= 0) {
-            candidate = `__omnisynthImportMeta_${++suffix}`;
+          const baseIdent = "__omnisynthImportMeta";
+          const baseLen = baseIdent.length;
+          let baseUsed = false;
+          const rawSuffixes: string[] = [];
+          let scanPos = 0;
+          while (scanPos < src.length) {
+            const found = _ReflectApply(_StringIndexOf, src, [baseIdent, scanPos]) as number;
+            if (found < 0) break;
+            baseUsed = true;
+            const afterBase = found + baseLen;
+            if (afterBase < src.length && (_ReflectApply(_StringCharCodeAt, src, [afterBase]) as number) === 95 /* _ */) {
+              let endIdx = afterBase + 1;
+              while (endIdx < src.length) {
+                const dc = _ReflectApply(_StringCharCodeAt, src, [endIdx]) as number;
+                if (dc >= 48 && dc <= 57) endIdx++;
+                else break;
+              }
+              if (endIdx > afterBase + 1) {
+                rawSuffixes[rawSuffixes.length] = _ReflectApply(_StringSlice, src, [afterBase + 1, endIdx]) as string;
+              }
+            }
+            scanPos = afterBase;
+          }
+          let candidate = baseIdent;
+          if (baseUsed) {
+            const k = rawSuffixes.length;
+            let digits = 1;
+            let startNum = 1;
+            while (9 * startNum <= k) {
+              digits++;
+              startNum *= 10;
+            }
+            const blocked = new _Set<string>();
+            for (let si = 0; si < k; si++) {
+              const s = rawSuffixes[si];
+              if (s.length >= digits) {
+                _ReflectApply(_SetAdd, blocked, [_ReflectApply(_StringSlice, s, [0, digits]) as string]);
+              }
+            }
+            let suffix = startNum;
+            while (_ReflectApply(_SetHas, blocked, [_String(suffix)])) suffix++;
+            candidate = `${baseIdent}_${suffix}`;
           }
           metaIdent = candidate;
           metaDecl = `const ${metaIdent}=Object.freeze({__proto__:null,url:${_JSONStringify(node.href)}});\n`;

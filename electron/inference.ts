@@ -16,7 +16,7 @@ const MAX_MODELS_LIST = 4096;
 const MAX_CHAT_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_MODELS_RESPONSE_BYTES = 8 * 1024 * 1024;
 
-const inflight = new Map<string, AbortController>();
+const inflight = new Map<string | symbol, AbortController>();
 
 export function cancelChat(requestId: string): void {
   inflight.get(requestId)?.abort();
@@ -47,17 +47,16 @@ async function post(provider: Awaited<ReturnType<typeof resolveProvider>>, seria
 export async function chat(req: ChatRequest): Promise<ChatResponse> {
   const { body, serialized } = buildBoundedChatBody(req);
   const controller = new AbortController();
-  if (req.requestId) {
-    const existing = inflight.get(req.requestId);
-    if (existing) existing.abort();
-    else if (inflight.size >= MAX_INFLIGHT_CHATS) throw new Error("too many concurrent inference requests");
-    inflight.set(req.requestId, controller);
-  }
+  const inflightKey: string | symbol = req.requestId || Symbol("anon-chat");
+  const existing = req.requestId ? inflight.get(req.requestId) : undefined;
+  if (existing) existing.abort();
+  else if (inflight.size >= MAX_INFLIGHT_CHATS) throw new Error("too many concurrent inference requests");
+  inflight.set(inflightKey, controller);
   let provider: Awaited<ReturnType<typeof resolveProvider>>;
   try {
     provider = await resolveProvider(req.provider);
   } catch (error) {
-    if (req.requestId && inflight.get(req.requestId) === controller) inflight.delete(req.requestId);
+    if (inflight.get(inflightKey) === controller) inflight.delete(inflightKey);
     throw error;
   }
 
@@ -96,7 +95,7 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
     if (!choice?.message) throw new Error(`${req.provider} returned no choices`);
     return { id: data.id, model: data.model, message: choice.message, finish_reason: choice.finish_reason, usage: data.usage };
   } finally {
-    if (req.requestId && inflight.get(req.requestId) === controller) inflight.delete(req.requestId);
+    if (inflight.get(inflightKey) === controller) inflight.delete(inflightKey);
   }
 }
 

@@ -70,6 +70,7 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "showSaveFilePicker",
   "showDirectoryPicker",
   // Network transports outside fetch/XHR
+  "WebSocket",
   "WebSocketStream",
   "WebTransport",
   "EventSource",
@@ -184,6 +185,48 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
       }
     }
   };
+
+  // Capture Worklet / AudioWorklet prototypes BEFORE disabling `extraBlockedGlobals`
+  // so frames that block `Worklet` (e.g. Hydra) still lock `Worklet.prototype.addModule`
+  // instead of leaving it unwrapped via non-global entry points (e.g. `CSS.paintWorklet`).
+  let workletBlockedByExtra = false;
+  for (let i = 0; i < extra.length; i++) {
+    if (extra[i] === "Worklet") {
+      workletBlockedByExtra = true;
+      break;
+    }
+  }
+  const workletProtoBeforeDisable =
+    typeof (globalThis as { Worklet?: { prototype?: object } }).Worklet === "function"
+      ? (globalThis as unknown as { Worklet: { prototype: object } }).Worklet.prototype
+      : undefined;
+  const audioWorkletProtoBeforeDisable =
+    typeof AudioWorklet !== "undefined" ? AudioWorklet.prototype : undefined;
+
+  if (workletBlockedByExtra) {
+    const lockDisabledAddModule = (proto: object | undefined) => {
+      if (!proto) return;
+      const d = _ObjectGetOwnPropertyDescriptor(proto, "addModule");
+      if (!d || d.configurable === false) return;
+      _ObjectDefineProperty(proto, "addModule", {
+        configurable: false,
+        writable: false,
+        enumerable: d.enumerable ?? true,
+        value() {
+          throw new _Error(`Worklet.addModule is disabled in ${label}.`);
+        },
+      });
+    };
+    lockDisabledAddModule(workletProtoBeforeDisable);
+    lockDisabledAddModule(audioWorkletProtoBeforeDisable);
+  } else {
+    // Harden Worklet.prototype.addModule (inherited by AudioWorklet.prototype) using the shared
+    // single-fetch transitive graph guard (`shared/worklet-guard.ts`) BEFORE disabling globals.
+    installWorkletAddModuleGuard(createWorkletModuleAnalyzer, {
+      label,
+      prelude: WORKLET_LOCKDOWN_PRELUDE,
+    });
+  }
 
   for (let i = 0; i < DEFAULT_BLOCKED_GLOBALS.length; i++) {
     disableGlobal(DEFAULT_BLOCKED_GLOBALS[i]);
@@ -368,12 +411,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     }
   }
 
-  // Harden Worklet.prototype.addModule (inherited by AudioWorklet.prototype) using the shared
-  // single-fetch transitive graph guard (`shared/worklet-guard.ts`).
-  installWorkletAddModuleGuard(createWorkletModuleAnalyzer, {
-    label,
-    prelude: WORKLET_LOCKDOWN_PRELUDE,
-  });
+  // Worklet.prototype.addModule was already hardened/disabled above before `extraBlockedGlobals` ran.
 
   const origNodeTypeGet =
     typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "nodeType")?.get : undefined;

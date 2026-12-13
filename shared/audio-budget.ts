@@ -1029,6 +1029,9 @@ function skipLeadingId3v2Checked(b: Uint8Array): { ok: true; pos: number } | { o
     if (pos + 10 > b.length) {
       return { ok: false, reason: "truncated ID3v2 header" };
     }
+    if (b[pos + 3] === 0xff || b[pos + 4] === 0xff) {
+      return { ok: false, reason: "invalid ID3v2 version header" };
+    }
     if (
       (b[pos + 6] & 0x80) !== 0 ||
       (b[pos + 7] & 0x80) !== 0 ||
@@ -1305,7 +1308,7 @@ function parseEsdsAudioConfig(
 
   const parseAsc = (ascStart: number, ascEnd: number): boolean => {
     const bitLen = (ascEnd - ascStart) * 8;
-    if (bitLen < 16) return true;
+    if (bitLen < 16) return false;
     let bitPos = 0;
     const readBits = (n: number): number => {
       if (bitPos + n > bitLen) return -1;
@@ -1319,14 +1322,27 @@ function parseEsdsAudioConfig(
       return val;
     };
     let aot = readBits(5);
-    if (aot < 0) return true;
+    if (aot < 0) return false;
     if (aot === 31) {
       const ext = readBits(6);
-      if (ext < 0) return true;
+      if (ext < 0) return false;
       aot = 32 + ext;
     }
+    if (aot === 32 || aot === 33 || aot === 34) {
+      // MPEG-4 AudioSpecificConfig AOT 32/33/34 selects MPEG-1/2 Layer 1/2/3 (`AVSTREAM_PARSE_FULL`
+      // in FFmpeg's mov demuxer), so treat it identically to OTI 0x69/0x6b stream-parsed MP3.
+      parsedStreamParsedMp3 = true;
+      parsedSamplesPerPacket = _MathMax(parsedSamplesPerPacket ?? 0, 2304);
+      parsedSr = parsedSr !== undefined ? _MathMin(parsedSr, 8000) : 8000;
+      parsedChannels = _MathMax(parsedChannels ?? 0, 2);
+      return true;
+    }
+    if (aot !== 1 && aot !== 2 && aot !== 3 && aot !== 4 && aot !== 5 && aot !== 29) {
+      // Fail closed on non-AAC MPEG-4 AudioObjectTypes (e.g. ALS 36, SLS 37, ER/CELP/HVXC).
+      return false;
+    }
     const srIdx = readBits(4);
-    if (srIdx < 0) return true;
+    if (srIdx < 0) return false;
     let sr = 0;
     if (srIdx === 15) {
       const explicitSr = readBits(24);
@@ -1338,7 +1354,7 @@ function parseEsdsAudioConfig(
       return false;
     }
     const chCfg = readBits(4);
-    if (chCfg < 0) return true;
+    if (chCfg < 0) return false;
     if (chCfg === 0 || chCfg > 7) {
       // channelConfiguration 0 uses in-stream PCE (hiding true channel count) and >7 is unsupported/ambiguous.
       return false;
@@ -1353,20 +1369,27 @@ function parseEsdsAudioConfig(
   const scanDescriptors = (from: number, lim: number, depth: number): boolean => {
     if (depth > 4) return false;
     let cur = from;
+    while (cur < lim && b[cur] === 0) cur++;
     while (cur + 2 <= lim) {
       const tag = b[cur++];
       const sz = readLen(cur, lim);
-      if (!sz) break;
+      if (!sz) return false;
       const bodyStart = sz.next;
       const bodyEnd = _MathMin(lim, bodyStart + sz.len);
-      if (tag === 0x03 /* ES_DescrTag */ && bodyStart + 3 <= bodyEnd) {
+      if (tag === 0x03 /* ES_DescrTag */) {
+        if (bodyStart + 3 > bodyEnd) return false;
         let off = bodyStart + 2;
         const flags = b[off++];
         if ((flags & 0x80) !== 0) off += 2;
-        if ((flags & 0x40) !== 0 && off < bodyEnd) off += 1 + b[off];
+        if ((flags & 0x40) !== 0) {
+          if (off >= bodyEnd) return false;
+          off += 1 + b[off];
+        }
         if ((flags & 0x20) !== 0) off += 2;
+        if (off > bodyEnd) return false;
         if (off < bodyEnd && !scanDescriptors(off, bodyEnd, depth + 1)) return false;
-      } else if (tag === 0x04 /* DecoderConfigDescrTag */ && bodyStart + 13 <= bodyEnd) {
+      } else if (tag === 0x04 /* DecoderConfigDescrTag */) {
+        if (bodyStart + 13 > bodyEnd) return false;
         objectTypeIndication = b[bodyStart];
         if (objectTypeIndication === 0x69 || objectTypeIndication === 0x6b) {
           // MPEG-1/2 Audio (MP3-in-MP4): MPEG-2.5 frames can decode down to 8 kHz stereo and
@@ -1386,12 +1409,13 @@ function parseEsdsAudioConfig(
           return false;
         }
         if (!scanDescriptors(bodyStart + 13, bodyEnd, depth + 1)) return false;
-      } else if (tag === 0x05 /* DecSpecificInfoTag */ && bodyStart < bodyEnd) {
+      } else if (tag === 0x05 /* DecSpecificInfoTag */) {
         if (objectTypeIndication === 0x40 || objectTypeIndication === 0x66 || objectTypeIndication === 0x67 || objectTypeIndication === 0x68 || objectTypeIndication === 0) {
           if (!parseAsc(bodyStart, bodyEnd)) return false;
         }
       }
       cur = bodyEnd;
+      while (cur < lim && b[cur] === 0) cur++;
     }
     return true;
   };

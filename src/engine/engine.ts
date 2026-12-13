@@ -194,6 +194,14 @@ function isChebyshevNode(node: unknown): boolean {
   return Boolean(node && typeof node === "object" && (node instanceof Tone.Chebyshev || (node as { name?: unknown }).name === "Chebyshev"));
 }
 
+function isChorusNode(node: unknown): boolean {
+  return Boolean(node && typeof node === "object" && (node instanceof Tone.Chorus || (node as { name?: unknown }).name === "Chorus"));
+}
+
+function isTremoloNode(node: unknown): boolean {
+  return Boolean(node && typeof node === "object" && (node instanceof Tone.Tremolo || (node as { name?: unknown }).name === "Tremolo"));
+}
+
 function rangeFor(name: string, node?: unknown): [number, number] {
   const nodeName = node && typeof node === "object" && typeof (node as { name?: unknown }).name === "string" ? (node as { name: string }).name : "";
   if (name === "resonance" && (nodeName === "PluckSynth" || nodeName === "LowpassCombFilter" || node instanceof Tone.PluckSynth)) {
@@ -1195,10 +1203,12 @@ export class AudioEngine {
     const leaf = rest[rest.length - 1];
     // Tone.Reverb's decay/preDelay setters synchronously spawn an OfflineAudioContext noise render on every write;
     // Chebyshev.order synchronously recomputes a 4096-point recursive polynomial WaveShaper curve;
+    // Chorus.spread and Tremolo.spread write both LFO `.phase` setters (2x 4096-pt PeriodicWave FFT + ~139k trig ops);
     // FatOscillator.count and PolySynth.maxPolyphony tear down and recreate full voice/oscillator subgraphs.
     // Block these structural/rebuild properties from runtime modulation/automation to prevent 32n-tick CPU DoS.
     if (isReverbNode(node) && rest.length === 1 && (leaf === "decay" || leaf === "preDelay")) return null;
     if (isChebyshevNode(node) && rest.length === 1 && leaf === "order") return null;
+    if ((isChorusNode(node) || isTremoloNode(node)) && rest.length === 1 && leaf === "spread") return null;
     if (leaf === "maxPolyphony" || leaf === "count") return null;
     const [min, max] = rangeFor(leaf, node);
     const integer = INTEGER_PARAMS.has(leaf);

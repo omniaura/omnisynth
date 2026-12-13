@@ -13,7 +13,7 @@
  * same output and the report says what changed and why.
  */
 import { maxDecodedBytes } from "./analyze.ts";
-import { integratedLoudness, limit, round, samplePeak, toDb } from "./dsp.ts";
+import { applyGain, integratedLoudness, limit, round, samplePeak, toDb } from "./dsp.ts";
 import { bassHarmonicSupport } from "./mixcheck.ts";
 import { applyFilters, biquad, type Biquad, butterworth, filtered, linkwitzRiley, loudnessStats, MAX_RMS_ENVELOPE_STEPS, mono, rmsEnvelope, spectralFrames, thirdOctaveLtas, tilt, truePeakDb, REFERENCE_TILT } from "./spectrum.ts";
 
@@ -200,11 +200,18 @@ export function softClip(channels: Float32Array[], thresholdDb: number, ceilingD
     const ch = channels[chIdx];
     const chGains = gains ? gains[chIdx] : undefined;
     for (let i = 0; i < ch.length; i++) {
-      const a = Math.abs(ch[i]);
+      const s = ch[i];
+      if (!Number.isFinite(s)) {
+        ch[i] = 0;
+        if (chGains) chGains[i] = 0;
+        continue;
+      }
+      const a = Math.abs(s);
       if (a <= t) continue;
       const y = t + room * Math.tanh((a - t) / room);
-      maxRed = Math.max(maxRed, 20 * Math.log10(a / y));
-      ch[i] = Math.sign(ch[i]) * y;
+      const red = 20 * Math.log10(a / y);
+      if (Number.isFinite(red) && red > maxRed) maxRed = red;
+      ch[i] = Math.sign(s) * y;
       if (chGains) chGains[i] *= y / a;
     }
   }
@@ -237,6 +244,8 @@ function makeCascade(filters: Biquad[]): StatefulCascade {
   return { filters, z1: new Float64Array(filters.length), z2: new Float64Array(filters.length) };
 }
 
+const MAX_CASCADE_FINITE_SAMPLE = 1e12;
+
 function runCascade(x: Float32Array, len: number, c: StatefulCascade): void {
   const { filters, z1, z2 } = c;
   for (let k = 0; k < filters.length; k++) {
@@ -244,14 +253,27 @@ function runCascade(x: Float32Array, len: number, c: StatefulCascade): void {
     let s1 = z1[k];
     let s2 = z2[k];
     for (let i = 0; i < len; i++) {
-      const v = x[i];
+      const raw = x[i];
+      const v = Number.isFinite(raw)
+        ? raw > MAX_CASCADE_FINITE_SAMPLE
+          ? MAX_CASCADE_FINITE_SAMPLE
+          : raw < -MAX_CASCADE_FINITE_SAMPLE
+            ? -MAX_CASCADE_FINITE_SAMPLE
+            : raw
+        : 0;
       const y = f.b0 * v + s1;
       s1 = f.b1 * v - f.a1 * y + s2;
       s2 = f.b2 * v - f.a2 * y;
-      x[i] = y;
+      x[i] = Number.isFinite(y)
+        ? y > MAX_CASCADE_FINITE_SAMPLE
+          ? MAX_CASCADE_FINITE_SAMPLE
+          : y < -MAX_CASCADE_FINITE_SAMPLE
+            ? -MAX_CASCADE_FINITE_SAMPLE
+            : y
+        : 0;
     }
-    z1[k] = s1;
-    z2[k] = s2;
+    z1[k] = Number.isFinite(s1) ? s1 : 0;
+    z2[k] = Number.isFinite(s2) ? s2 : 0;
   }
 }
 
@@ -702,8 +724,8 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
     }
     if (!Number.isFinite(step) || (Math.abs(step) < 0.05 && pass > 0)) break;
     const g = Math.pow(10, step / 20);
-    for (const c of channels) for (let i = 0; i < c.length; i++) c[i] *= g;
-    if (post) for (const p of post) for (let i = 0; i < p.length; i++) p[i] *= g;
+    applyGain(channels, g);
+    if (post) applyGain(post, g);
     gainDb += step;
     const peakOver = toDb(samplePeak(channels)) - ceiling;
     if (peakOver > 0.5) {

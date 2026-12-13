@@ -1430,4 +1430,40 @@ describe("importSong validation", () => {
     }, "ModMatrix.step must catch handle.set errors without aborting remaining modulations");
     assert.equal(secondModSet, true, "remaining modulations after a throwing handle must still execute");
   });
+
+  test("Pass 37: AudioEngine.nodeHandle blocks Chorus.spread and Tremolo.spread while preserving FatOscillator.spread", () => {
+    const engine = new AudioEngine();
+    const internal = engine as unknown as {
+      nodeHandle: (path: string, node: Tone.ToneAudioNode, rest: string[]) => { get: () => number; set: (v: number) => void } | null;
+    };
+    const fakeChorus = {
+      name: "Chorus",
+      spread: 180,
+      wet: { value: 0.5 },
+      get: () => ({ spread: 180, wet: 0.5 }),
+      set: () => {},
+    } as unknown as Tone.ToneAudioNode;
+    const fakeTremolo = {
+      name: "Tremolo",
+      spread: 180,
+      wet: { value: 0.5 },
+      get: () => ({ spread: 180, wet: 0.5 }),
+      set: () => {},
+    } as unknown as Tone.ToneAudioNode;
+    const fakeSynth = {
+      name: "PolySynth",
+      oscillator: { spread: 20 },
+      get: () => ({ oscillator: { spread: 20 } }),
+      set: () => {},
+    } as unknown as Tone.ToneAudioNode;
+
+    assert.equal(internal.nodeHandle("master.fx.0.spread", fakeChorus, ["spread"]), null, "Chorus.spread must be blocked");
+    assert.equal(internal.nodeHandle("t1.fx.0.spread", fakeTremolo, ["spread"]), null, "Tremolo.spread must be blocked");
+    assert.notEqual(internal.nodeHandle("master.fx.0.wet", fakeChorus, ["wet"]), null, "Chorus.wet must remain addressable");
+    assert.notEqual(
+      internal.nodeHandle("t1.synth.oscillator.spread", fakeSynth, ["oscillator", "spread"]),
+      null,
+      "FatOscillator oscillator.spread must remain addressable",
+    );
+  });
 });

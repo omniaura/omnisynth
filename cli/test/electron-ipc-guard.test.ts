@@ -9249,3 +9249,215 @@ test("Pass 36: worklet chained-ambiguous/multiline-init lexer, storageBuckets bl
   const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
   assert.match(renderPageSrc, /lockScopeGlobals:\s*true/);
 });
+
+test("Pass 37: Worklet for-of LHS/escaped-await-using lexer, ID3v2 0xFF & MP4 esds AOT parsers, AVIF grid/stsd bounds, and CLI Float32 biquad/gain clamping", async () => {
+  // 1. Worklet analyzer detects static imports hidden after escaped `for (await using ... of /.../)`
+  //    and `for (class/function/function*/extends ... of /.../)` left-hand-side expressions.
+  const workletPayloads = [
+    `async function f() { for (await u\\u0073ing x of /[/*]/) {} }\nimport "./evil.js";\n// */ 1]){} }`,
+    `async function f() { for (await \\u{75}sing x of /[/*]/) {} }\nimport "./evil.js";\n// */ 1]){} }`,
+    `async function f() { for (await u\\u0073ing of of /[/*]/) {} }\nimport "./evil.js";\n// */ 1]){} }`,
+    `for (class of {}.x of /[/*]/) {}\nimport "./evil.js";\n// */ 1]){}`,
+    `for (class of extends A {}.x of /[/*]/) {}\nimport "./evil.js";\n// */ 1]){}`,
+    `for (class C extends A {}.x of /[/*]/) {}\nimport "./evil.js";\n// */ 1]){}`,
+    `for (class extends of {}.x of /[/*]/) {}\nimport "./evil.js";\n// */ 1]){}`,
+    `for (function of(){}.x of /[/*]/) {}\nimport "./evil.js";\n// */ 1]){}`,
+    `for (function* (){}.x of /[/*]/) {}\nimport "./evil.js";\n// */ 1]){}`,
+    `for (function* of(){}.x of /[/*]/) {}\nimport "./evil.js";\n// */ 1]){}`,
+    `for (async function* of(){}.x of /[/*]/) {}\nimport "./evil.js";\n// */ 1]){}`,
+  ];
+  for (const src of workletPayloads) {
+    const specs = extractWorkletModuleSpecifiers(src);
+    assert.deepEqual(specs, ["./evil.js"], `worklet analyzer must extract static import for: ${src.split("\n")[0]}`);
+  }
+  assert.throws(
+    () => extractWorkletModuleSpecifiers("const u\\u00 = 1;"),
+    /Invalid unicode escape/,
+    "malformed identifier unicode escape must fail closed",
+  );
+
+  // 2. ID3v2 version bytes 0xFF must fail closed so Chromium's FFmpeg cannot reject the ID3v2 tag
+  //    and probe hidden raw MP3/ADTS frames while the pre-decode estimator skips to a trailing WAV.
+  const makeTinyWav = () => {
+    const wav = new Uint8Array(46);
+    wav.set(new TextEncoder().encode("RIFF"), 0);
+    new DataView(wav.buffer).setUint32(4, 38, true);
+    wav.set(new TextEncoder().encode("WAVEfmt "), 8);
+    new DataView(wav.buffer).setUint32(16, 16, true);
+    new DataView(wav.buffer).setUint16(20, 1, true); // PCM
+    new DataView(wav.buffer).setUint16(22, 1, true); // mono
+    new DataView(wav.buffer).setUint32(24, 48_000, true);
+    new DataView(wav.buffer).setUint32(28, 96_000, true);
+    new DataView(wav.buffer).setUint16(32, 2, true);
+    new DataView(wav.buffer).setUint16(34, 16, true);
+    wav.set(new TextEncoder().encode("data"), 36);
+    new DataView(wav.buffer).setUint32(40, 2, true);
+    return wav;
+  };
+  const makeFakeId3WithWav = (verMajor: number, verMinor: number) => {
+    const wav = makeTinyWav();
+    const bodyLen = 16;
+    const out = new Uint8Array(10 + bodyLen + wav.length);
+    out.set([0x49, 0x44, 0x33, verMajor, verMinor, 0x00, 0x00, 0x00, 0x00, bodyLen], 0);
+    out.set(wav, 10 + bodyLen);
+    return out;
+  };
+  assert.equal(estimateEncodedAudioSamples(makeFakeId3WithWav(0x03, 0x00), MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok, true);
+  assert.equal(estimateEncodedAudioSamples(makeFakeId3WithWav(0xff, 0x00), MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok, false);
+  assert.equal(estimateEncodedAudioSamples(makeFakeId3WithWav(0x03, 0xff), MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok, false);
+
+  // 3. MP4 esds AudioObjectType validation: AOT 32/33/34 (MP1/MP2/MP3 under OTI 0x40) must enforce
+  //    stream-parsed MP3 byte-rate bounds; AOT 36 (ALS) and truncated ASC must fail closed; AAC-LC passes.
+  const u32be = (n: number) => new Uint8Array([(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]);
+  const enc = (s: string) => new TextEncoder().encode(s);
+  const cat = (...parts: Uint8Array[]) => {
+    const out = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  };
+  const box = (type: string, body: Uint8Array) => cat(u32be(8 + body.length), enc(type), body);
+  const makeMp4WithAsc = (ascBytes: Uint8Array, stszSampleBytes: number) => {
+    const entryHdr = new Uint8Array(28);
+    entryHdr[7] = 1;
+    entryHdr[17] = 1; // 1 ch
+    entryHdr[24] = 0xbb;
+    entryHdr[25] = 0x80; // 48000 Hz
+    const decSpec = cat(new Uint8Array([0x05, ascBytes.length]), ascBytes);
+    const decCfg = cat(new Uint8Array([0x04, 13 + decSpec.length, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), decSpec);
+    const esDescr = cat(new Uint8Array([0x03, 3 + decCfg.length, 0, 1, 0]), decCfg);
+    const esds = box("esds", cat(new Uint8Array(4), esDescr));
+    const stsd = box("stsd", cat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), box("mp4a", cat(entryHdr, esds))));
+    const stts = box("stts", cat(u32be(0), u32be(1), u32be(1), u32be(1024)));
+    const stsz = box("stsz", cat(u32be(0), u32be(stszSampleBytes), u32be(1)));
+    const mdhd = box("mdhd", cat(u32be(0), u32be(0), u32be(0), u32be(48_000), u32be(1024), u32be(0)));
+    const hdlr = box("hdlr", cat(u32be(0), u32be(0), enc("soun"), new Uint8Array(12)));
+    return cat(
+      box("ftyp", enc("isom\0\0\0\0isom")),
+      box("moov", box("trak", box("mdia", cat(mdhd, hdlr, box("minf", box("stbl", cat(stsd, stts, stsz))))))),
+    );
+  };
+  // AOT 2 (AAC-LC), srIdx 3 (48kHz), chCfg 1 -> 00010 0011 0001 000 = 0x11 0x88
+  const validAacMp4 = makeMp4WithAsc(new Uint8Array([0x11, 0x88]), 512);
+  assert.equal(estimateEncodedAudioSamples(validAacMp4, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok, true);
+  // AOT 34 (MP3: 5-bit 31 + 6-bit 2), srIdx 3, chCfg 1 -> 11111 000010 0011 0001 00000 -> 0xF8 0x46 0x20
+  const mp3Aot34Bomb = makeMp4WithAsc(new Uint8Array([0xf8, 0x46, 0x20]), 400_000);
+  assert.equal(estimateEncodedAudioSamples(mp3Aot34Bomb, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok, false);
+  // AOT 36 (ALS: 5-bit 31 + 6-bit 4), srIdx 3, chCfg 1 -> 11111 000100 0011 0001 00000 -> 0xF8 0x86 0x20
+  const alsAot36 = makeMp4WithAsc(new Uint8Array([0xf8, 0x86, 0x20]), 512);
+  assert.equal(estimateEncodedAudioSamples(alsAot36, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok, false);
+  // Truncated 1-byte ASC must fail closed.
+  const truncAsc = makeMp4WithAsc(new Uint8Array([0x11]), 512);
+  assert.equal(estimateEncodedAudioSamples(truncAsc, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok, false);
+
+  // 4. AVIF derived `grid`/`iovl` item dimensions are inspected from `iloc` even if `ispe` is forged small,
+  //    and malformed/oversized `stsd` boxes fail closed.
+  const makeAvifDerived = (kind: "grid" | "iovl", outW: number, outH: number) => {
+    // Minimal OBU_SEQUENCE_HEADER (reduced_still_picture_header=1, 64x64)
+    const av1Tile = new Uint8Array([0x0a, 0x04, 0x18, 0x15, 0x7f, 0xf8]);
+    const derivedPayload =
+      kind === "grid"
+        ? new Uint8Array([
+            0x00, 0x01, // version=0, flags=1 (32-bit output dims)
+            0x00, 0x00, // 1x1 grid
+            (outW >>> 24) & 255, (outW >>> 16) & 255, (outW >>> 8) & 255, outW & 255,
+            (outH >>> 24) & 255, (outH >>> 16) & 255, (outH >>> 8) & 255, outH & 255,
+          ])
+        : new Uint8Array([
+            0x00, 0x01, // version=0, flags=1 (32-bit output dims)
+            0, 0, 0, 0, 0, 0, 0, 0, // canvas_fill_value (4x u16)
+            (outW >>> 24) & 255, (outW >>> 16) & 255, (outW >>> 8) & 255, outW & 255,
+            (outH >>> 24) & 255, (outH >>> 16) & 255, (outH >>> 8) & 255, outH & 255,
+          ]);
+    const infe1 = box("infe", cat(new Uint8Array([2, 0, 0, 0, 0, 1, 0, 0]), enc("av01"), new Uint8Array([0])));
+    const infe2 = box("infe", cat(new Uint8Array([2, 0, 0, 0, 0, 2, 0, 0]), enc(kind), new Uint8Array([0])));
+    const iinf = box("iinf", cat(new Uint8Array([0, 0, 0, 0, 0, 2]), infe1, infe2));
+    const idat = box("idat", cat(av1Tile, derivedPayload));
+    const iloc = box("iloc", cat(
+      new Uint8Array([1, 0, 0, 0, 0x44, 0x00, 0x00, 0x02]),
+      new Uint8Array([0, 1, 0, 1, 0, 0, 0, 1]), u32be(0), u32be(av1Tile.length),
+      new Uint8Array([0, 2, 0, 1, 0, 0, 0, 1]), u32be(av1Tile.length), u32be(derivedPayload.length),
+    ));
+    const ispe = box("ispe", cat(new Uint8Array(4), u32be(64), u32be(64)));
+    const iprp = box("iprp", box("ipco", ispe));
+    const meta = box("meta", cat(new Uint8Array(4), iinf, iprp, iloc, idat));
+    return cat(box("ftyp", enc("avif\0\0\0\0avifmif1")), meta);
+  };
+  const gridInsp = inspectEncodedImageDimensions(makeAvifDerived("grid", 16_384, 16_384));
+  assert.equal(gridInsp.ok, true);
+  if (gridInsp.ok) {
+    assert.ok(gridInsp.width >= 16_384 && gridInsp.height >= 16_384, `AVIF grid payload dimensions must not be hidden by small ispe: ${JSON.stringify(gridInsp)}`);
+  }
+  const iovlInsp = inspectEncodedImageDimensions(makeAvifDerived("iovl", 12_000, 10_000));
+  assert.equal(iovlInsp.ok, true);
+  if (iovlInsp.ok) {
+    assert.ok(iovlInsp.width >= 12_000 && iovlInsp.height >= 10_000, `AVIF iovl payload dimensions must not be hidden by small ispe: ${JSON.stringify(iovlInsp)}`);
+  }
+  const badStsdAvif = cat(
+    box("ftyp", enc("avis\0\0\0\0avismsf1")),
+    box("moov", box("trak", box("mdia", box("minf", box("stbl", box("stsd", cat(u32be(0), u32be(99)))))))),
+  );
+  assert.equal(inspectEncodedImageDimensions(badStsdAvif).ok, false, "AVIF stsd with >16 entries must fail closed");
+
+  // 5. CLI Float32 biquad cascades and gain stages clamp extreme finite float32 samples (3.4e38)
+  //    without poisoning master(), loudnessStats(), applyFilters(), simulatePhone(), or bandSurvival() with NaN/Infinity.
+  const { applyFilters, butterworth, loudnessStats } = await import("../spectrum.ts");
+  const { master, softClip } = await import("../master.ts");
+  const { bandSurvival, phoneProfile, simulatePhone } = await import("../phone.ts");
+  const sr = 48_000;
+  const nFrames = sr * 4;
+  const mkSpiked = () => {
+    const ch0 = new Float32Array(nFrames);
+    const ch1 = new Float32Array(nFrames);
+    for (let i = 0; i < nFrames; i++) {
+      const s = 0.2 * Math.sin((2 * Math.PI * 440 * i) / sr);
+      ch0[i] = s;
+      ch1[i] = s;
+    }
+    ch0[100] = 3.4e38;
+    ch0[101] = -3.4e38;
+    ch1[100] = 3.4e38;
+    ch1[101] = -3.4e38;
+    return [ch0, ch1];
+  };
+  const filtBuf = Float32Array.from(mkSpiked()[0]);
+  applyFilters(filtBuf, butterworth("highpass", 120, sr, 4));
+  for (let i = 0; i < filtBuf.length; i++) {
+    assert.ok(Number.isFinite(filtBuf[i]), `applyFilters sample ${i} must remain finite`);
+  }
+  const lStats = loudnessStats(mkSpiked(), sr);
+  assert.ok(Number.isFinite(lStats.integratedLufs), `loudnessStats integratedLufs must be finite, got ${lStats.integratedLufs}`);
+  assert.ok(lStats.shortTermMaxLufs !== null && Number.isFinite(lStats.shortTermMaxLufs), `shortTermMaxLufs must be finite, got ${lStats.shortTermMaxLufs}`);
+  assert.ok(lStats.momentaryMaxLufs !== null && Number.isFinite(lStats.momentaryMaxLufs), `momentaryMaxLufs must be finite, got ${lStats.momentaryMaxLufs}`);
+
+  const mChannels = mkSpiked();
+  const mRep = master(mChannels, sr);
+  assert.ok(Number.isFinite(mRep.outputLufs), `master outputLufs must be finite, got ${mRep.outputLufs}`);
+  assert.ok(Number.isFinite(mRep.outputTruePeakDb), `master outputTruePeakDb must be finite, got ${mRep.outputTruePeakDb}`);
+  assert.ok(Number.isFinite(mRep.clipperDb), `master clipperDb must be finite, got ${mRep.clipperDb}`);
+  for (const ch of mChannels) {
+    for (let i = 0; i < ch.length; i++) {
+      assert.ok(Number.isFinite(ch[i]), `master output sample ${i} must remain finite`);
+    }
+  }
+  const scGains = [new Float32Array([1, 1, 1, 1])];
+  assert.ok(Number.isFinite(softClip([new Float32Array([Infinity, -Infinity, NaN, 2.0])], -3, -1, scGains)));
+  assert.equal(scGains[0][0], 0, "softClip must zero stem gain for +Infinity sample");
+  assert.equal(scGains[0][1], 0, "softClip must zero stem gain for -Infinity sample");
+  assert.equal(scGains[0][2], 0, "softClip must zero stem gain for NaN sample");
+  assert.ok(scGains[0][3] > 0 && scGains[0][3] < 1, "softClip must preserve attenuated stem gain for clipped finite sample");
+
+  const pSim = simulatePhone(mkSpiked(), sr, "iphone");
+  assert.ok(Number.isFinite(pSim.compressorDb), `simulatePhone compressorDb must be finite, got ${pSim.compressorDb}`);
+  assert.ok(Number.isFinite(pSim.limiterDb), `simulatePhone limiterDb must be finite, got ${pSim.limiterDb}`);
+  for (const ch of pSim.channels) {
+    for (let i = 0; i < ch.length; i++) {
+      assert.ok(Number.isFinite(ch[i]), `simulatePhone sample ${i} must remain finite`);
+    }
+  }
+  const surv = bandSurvival(mkSpiked(), sr, phoneProfile("iphone"));
+  assert.ok(Number.isFinite(surv.totalKept), `bandSurvival totalKept must be finite, got ${surv.totalKept}`);
+});

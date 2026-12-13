@@ -206,9 +206,9 @@ test("WebRTC UDP STUN and TCP TURN (including child iframe recovery) are blocked
 test("Math/chord global clobbering cannot bypass cycle/frame caps and extreme roomsize is bounded", async () => {
   const host = await openRenderHost({ offline: true, allowUrl: urlPolicy() });
   try {
-    // Attempting to clobber Math.max/Math.min/Math.round/Math.ceil (now sealed) and globalThis.chord must not bypass check() caps.
+    // Attempting to clobber Math.max/Math.min/Math.round/Math.ceil and globalThis.chord (all now sealed/locked) must not bypass check() caps.
     const clobbered = await checkStrudel(
-      `const pat = chord("Cm7").voicing().s("sine"); try { Math.min = () => 999; } catch {} try { Math.max = () => 999; } catch {} try { Math.round = () => 999; } catch {} try { Math.ceil = () => 1; } catch {} globalThis.chord = () => { throw new Error('hijacked'); }; pat`,
+      `const pat = chord("Cm7").voicing().s("sine"); try { Math.min = () => 999; } catch {} try { Math.max = () => 999; } catch {} try { Math.round = () => 999; } catch {} try { Math.ceil = () => 1; } catch {} let chordLocked = false; try { globalThis.chord = () => { throw new Error('hijacked'); }; } catch { chordLocked = true; } if (!chordLocked) throw new Error('globalThis.chord must be read-only'); pat`,
       { host, cycles: 1 },
     );
     assert.equal(clobbered.ok, true, clobbered.error ?? "");

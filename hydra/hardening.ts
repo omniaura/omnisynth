@@ -489,10 +489,11 @@ export function hardenHydraRuntime(
             const vw = src.videoWidth;
             if (vw && vw !== tex.width && typeof tex.resize === "function") {
               tex.resize(vw, src.videoHeight);
-            }
-            const w = src.width;
-            if (w && w !== tex.width && typeof tex.resize === "function") {
-              tex.resize(w, src.height);
+            } else {
+              const w = src.width;
+              if (w && w !== tex.width && typeof tex.resize === "function") {
+                tex.resize(w, src.height);
+              }
             }
             if (typeof tex.subimage === "function") {
               tex.subimage(src);

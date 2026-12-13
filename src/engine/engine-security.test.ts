@@ -694,11 +694,9 @@ describe("importSong validation", () => {
     assert.equal(eng.setParam("pluck.fx.1.windowSize", 0), 0.03);
     assert.equal(eng.setParam("pluck.fx.1.windowSize", 10), 0.1);
 
-    // 4. Chebyshev.order clamps to [1, 100] and rounds to an integer so Tone's assert(Number.isInteger) never throws.
-    assert.equal(eng.setParam("pluck.fx.2.order", 2.7), 3);
-    assert.equal(eng.setParam("pluck.fx.2.order", 0), 1);
-    assert.equal(eng.setParam("pluck.fx.2.order", 9999), 100);
-    assert.equal(sets.at(-1)?.payload.order, 100);
+    // 4. Chebyshev.order is blocked from runtime modulation/setParam (rebuilds 4096-point WaveShaper curve synchronously); wet stays modulatable.
+    assert.equal(eng.resolveParam("pluck.fx.2.order"), null, "Chebyshev.order must be blocked to prevent 32n-tick CPU DoS");
+    assert.ok(eng.resolveParam("pluck.fx.2.wet"), "Chebyshev.wet must remain modulatable");
 
     // 5. Freeverb.roomSize <= 0.99, Compressor attack <= 1 / release <= 5, Chorus delayTime in [2, 20].
     assert.equal(eng.setParam("pluck.fx.3.roomSize", 1.5), 0.99);
@@ -1292,5 +1290,44 @@ describe("importSong validation", () => {
     } finally {
       unsubFast();
     }
+  });
+
+  test("blocks Chebyshev.order, FatOscillator.count, and maxPolyphony from runtime modulation and runs MarkovChain.generate in O(N log M)", () => {
+    const engine = new AudioEngine();
+    const internal = engine as unknown as {
+      nodeHandle: (path: string, node: Tone.ToneAudioNode, rest: string[]) => unknown;
+    };
+    const fakeCheby = {
+      name: "Chebyshev",
+      order: 4,
+      wet: { value: 0.5 },
+      get: () => ({ order: 4, wet: 0.5 }),
+      set: () => {},
+    } as unknown as Tone.ToneAudioNode;
+    assert.equal(internal.nodeHandle("master.fx.0.order", fakeCheby, ["order"]), null, "Chebyshev.order must not be modulatable at 32n rate");
+    assert.notEqual(internal.nodeHandle("master.fx.0.wet", fakeCheby, ["wet"]), null, "Chebyshev.wet remains modulatable");
+    const fakeSynth = {
+      maxPolyphony: 8,
+      oscillator: { count: 4 },
+      get: () => ({ maxPolyphony: 8, oscillator: { count: 4 } }),
+      set: () => {},
+    } as unknown as Tone.ToneAudioNode;
+    assert.equal(internal.nodeHandle("t.synth.maxPolyphony", fakeSynth, ["maxPolyphony"]), null);
+    assert.equal(internal.nodeHandle("t.synth.oscillator.count", fakeSynth, ["oscillator", "count"]), null);
+
+    // High-fanout MarkovChain (2048 distinct transitions from C4): CDF caching keeps 4096 steps fast.
+    const highFanoutSeed: Step[] = [];
+    for (let i = 0; i < 2048; i++) {
+      highFanoutSeed.push({ note: "C4" }, { note: `N${i}` });
+    }
+    const chain = new MarkovChain(1);
+    chain.train(highFanoutSeed);
+    const t0 = performance.now();
+    for (let r = 0; r < 16; r++) {
+      const out = chain.generate(highFanoutSeed, 4096, 0.7);
+      assert.equal(out.length, 4096);
+    }
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 500, `16 high-fanout Markov generations must stay fast with CDF caching (took ${elapsedMs.toFixed(1)} ms)`);
   });
 });

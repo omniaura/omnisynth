@@ -4,6 +4,7 @@
 
 const _ObjectCreate = Object.create;
 const _ObjectFreeze = Object.freeze;
+const _ObjectIsExtensible = Object.isExtensible;
 const _ObjectPreventExtensions = Object.preventExtensions;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -65,6 +66,7 @@ const lockDisabledMethod = (target: object | null | undefined, method: string): 
   if (!target || (typeof target !== "object" && typeof target !== "function")) return;
   const desc = _ObjectGetOwnPropertyDescriptor(target, method);
   if (desc && desc.configurable === false) return;
+  if (!desc && !_ObjectIsExtensible(target)) return;
   _ObjectDefineProperty(target, method, {
     configurable: false,
     writable: false,
@@ -206,6 +208,33 @@ export function hardenHydraRuntime(
     }
     _ObjectPreventExtensions(statsObj);
     lockExistingMethod(synth, "stats");
+  }
+
+  // Lock `synth.mouse` (`x`, `y`) behind private numeric slots so untrusted sketches cannot
+  // install persistent getters/setters that execute on every mousemove across `resetSketch()`.
+  const mouseObj = synth.mouse;
+  if (mouseObj && typeof mouseObj === "object") {
+    let mouseX = typeof (mouseObj as { x?: unknown }).x === "number" ? (mouseObj as { x: number }).x : 0;
+    let mouseY = typeof (mouseObj as { y?: unknown }).y === "number" ? (mouseObj as { y: number }).y : 0;
+    for (const [axis, getVal, setVal] of [
+      ["x", () => mouseX, (n: number) => { mouseX = n; }],
+      ["y", () => mouseY, (n: number) => { mouseY = n; }],
+    ] as const) {
+      const desc = _ObjectGetOwnPropertyDescriptor(mouseObj, axis);
+      if (!desc || desc.configurable !== false) {
+        _ObjectDefineProperty(mouseObj, axis, {
+          configurable: false,
+          enumerable: true,
+          get: getVal,
+          set(v: unknown) {
+            const n = _Number(v);
+            setVal(_isFinite(n) ? n : 0);
+          },
+        });
+      }
+    }
+    _ObjectPreventExtensions(mouseObj);
+    lockExistingMethod(synth, "mouse");
   }
 
   // Capture and lock core Hydra cleanup and frame-loop methods so untrusted sketches cannot
@@ -689,9 +718,30 @@ export function hardenHydraRuntime(
   const generatorRec = hydra.generator as (Record<string, unknown> & { sourceClass?: { prototype?: object } }) | undefined;
   const sourceClassProto = generatorRec?.sourceClass?.prototype ?? null;
   const glslSourceProto = sourceClassProto ? (_ObjectGetPrototypeOf(sourceClassProto) as object | null) : null;
+  const trustedTransforms = new _WeakSet<object>();
+  let hasTrustedTransformRegistry = false;
+  let currentFunctionsSlot: unknown[] = [];
+  if (generatorRec && typeof generatorRec === "object") {
+    if (_isArray(generatorRec.currentFunctions)) {
+      currentFunctionsSlot = generatorRec.currentFunctions as unknown[];
+    }
+    const cfDesc = _ObjectGetOwnPropertyDescriptor(generatorRec, "currentFunctions");
+    if (!cfDesc || cfDesc.configurable !== false) {
+      _ObjectDefineProperty(generatorRec, "currentFunctions", {
+        configurable: false,
+        enumerable: cfDesc?.enumerable ?? true,
+        get() {
+          return currentFunctionsSlot;
+        },
+        set(v: unknown) {
+          currentFunctionsSlot = _isArray(v) ? (v as unknown[]) : [];
+        },
+      });
+    }
+  }
   // Deep-snapshot and validate a GlslSource's transform DAG BEFORE calling `origGlslFn` / `generateGlsl`
-  // so hostile getters on `this.transforms`, `step.userArgs`, or nested `GlslSource` args cannot
-  // return `[]` during validation and an exponential DAG during compilation (TOCTOU -> V8 OOM).
+  // so hostile getters on `this.transforms`, `step.transform`, `step.userArgs`, or nested `GlslSource`
+  // args cannot swap in forged/oversized transforms or an exponential DAG during compilation (TOCTOU).
   const snapshotSafeHydraGraph = (rootTransforms: unknown): unknown[] => {
     let visits = 0;
     const walk = (transforms: unknown, depth: number): unknown[] => {
@@ -719,24 +769,81 @@ export function hardenHydraRuntime(
           continue;
         }
         const stepTransform = step.transform;
-        const trGlsl =
-          stepTransform && typeof stepTransform === "object"
-            ? (stepTransform as { glsl?: unknown }).glsl
-            : undefined;
-        if (typeof trGlsl === "string" && trGlsl.length > MAX_HYDRA_GLSL_CHARS) {
-          throw new _RangeError(
-            `Hydra .out() transform shader exceeds maximum ${MAX_HYDRA_GLSL_CHARS} characters.`,
-          );
+        let safeTransform: unknown = stepTransform;
+        if (stepTransform !== undefined && stepTransform !== null) {
+          if (typeof stepTransform !== "object" || _isArray(stepTransform)) {
+            throw new _TypeError("Hydra transform descriptor must be a valid registered transform object.");
+          }
+          if (hasTrustedTransformRegistry) {
+            if (!_ReflectApply(_WeakSetHas, trustedTransforms, [stepTransform as object])) {
+              throw new _TypeError("Hydra transform descriptor must be registered via built-ins or setFunction().");
+            }
+          } else {
+            const trRec = stepTransform as Record<string, unknown>;
+            const trGlsl = trRec.glsl;
+            if (typeof trGlsl === "string" && trGlsl.length > MAX_HYDRA_GLSL_CHARS) {
+              throw new _RangeError(
+                `Hydra .out() transform shader exceeds maximum ${MAX_HYDRA_GLSL_CHARS} characters.`,
+              );
+            }
+              const rawInputs = trRec.inputs;
+              let safeInputs: unknown[] | undefined;
+              if (_isArray(rawInputs)) {
+                const inputLen = rawInputs.length;
+                if (inputLen > MAX_HYDRA_USER_ARGS) {
+                  throw new _RangeError(`Hydra transform exceeds maximum ${MAX_HYDRA_USER_ARGS} inputs.`);
+                }
+                safeInputs = [];
+                for (let ii = 0; ii < inputLen; ii++) {
+                  const rawInput = rawInputs[ii];
+                  if (!rawInput || typeof rawInput !== "object" || _isArray(rawInput)) {
+                    throw new _TypeError("Hydra transform inputs must be descriptor objects.");
+                  }
+                  const inputRec = rawInput as Record<string, unknown>;
+                  const inputName = inputRec.name;
+                  const inputType = inputRec.type;
+                  const inputDefault = inputRec.default;
+                  if (
+                    typeof inputName !== "string" ||
+                    inputName.length > MAX_HYDRA_INPUT_DEFAULT_STR ||
+                    !(_ReflectApply(_RegExpTest, SAFE_GLSL_IDENT_RE, [inputName]) as boolean) ||
+                    (_ReflectApply(_SetHas, UNSAFE_HYDRA_KEYS, [inputName]) as boolean) ||
+                    typeof inputType !== "string" ||
+                    !(_ReflectApply(_SetHas, ALLOWED_HYDRA_INPUT_TYPES, [inputType]) as boolean) ||
+                    (inputDefault !== undefined &&
+                      typeof inputDefault !== "string" &&
+                      typeof inputDefault !== "number" &&
+                      typeof inputDefault !== "boolean")
+                  ) {
+                    throw new _TypeError("Hydra transform input descriptor has invalid fields.");
+                  }
+                  if (typeof inputDefault === "string" && inputDefault.length > MAX_HYDRA_INPUT_DEFAULT_STR) {
+                    throw new _RangeError(`Hydra transform input default exceeds ${MAX_HYDRA_INPUT_DEFAULT_STR} characters.`);
+                  }
+                  safeInputs[ii] = _ObjectFreeze({ name: inputName, type: inputType, default: inputDefault });
+                }
+                _ObjectFreeze(safeInputs);
+              }
+              safeTransform = _ObjectFreeze({
+                name: trRec.name,
+                type: trRec.type,
+                glsl: trGlsl,
+                inputs: safeInputs,
+              });
+          }
         }
         const clonedStep: Record<string, unknown> = {
           name: step.name,
-          transform: stepTransform,
+          transform: safeTransform,
           defaultOutput: step.defaultOutput,
           defaultUniforms: generatorRec?.defaultUniforms ?? step.defaultUniforms,
           synth: hydra.generator ?? step.synth,
         };
         const uArgs = step.userArgs;
-        if (_isArray(uArgs)) {
+        if (uArgs !== undefined && uArgs !== null) {
+          if (!_isArray(uArgs)) {
+            throw new _TypeError("Hydra transform userArgs must be an array.");
+          }
           const argLen = uArgs.length;
           if (argLen > MAX_HYDRA_USER_ARGS) {
             throw new _RangeError(`Hydra transform exceeds maximum ${MAX_HYDRA_USER_ARGS} arguments.`);
@@ -871,8 +978,17 @@ export function hardenHydraRuntime(
           // Propagate compilation and validation failures to hydra/main.ts so evaluate() reports `{ ok: false }`.
           const passes = _ReflectApply(origGlslFn, compileTarget, [target]);
           if (_isArray(passes)) {
-            const synthRef = (this as { synth?: { currentFunctions?: unknown[] } }).synth;
-            if (synthRef && typeof synthRef === "object") synthRef.currentFunctions = [];
+            if (generatorRec && typeof generatorRec === "object") {
+              currentFunctionsSlot = [];
+              try {
+                generatorRec.currentFunctions = [];
+              } catch {
+                /* ignore */
+              }
+            } else {
+              const synthRef = (this as { synth?: { currentFunctions?: unknown[] } }).synth;
+              if (synthRef && typeof synthRef === "object") synthRef.currentFunctions = [];
+            }
             const prevTarget = allowedOutputTarget;
             allowedOutputTarget = target;
             try {
@@ -938,8 +1054,13 @@ export function hardenHydraRuntime(
       : null;
   const initialGlslTransformKeys = new _Set<string>();
   if (glslTransformsObj) {
+    hasTrustedTransformRegistry = true;
     for (const key of _ObjectGetOwnPropertyNames(glslTransformsObj)) {
-      deepFreezeTransform(glslTransformsObj[key]);
+      const trVal = glslTransformsObj[key];
+      deepFreezeTransform(trVal);
+      if (trVal && typeof trVal === "object") {
+        _ReflectApply(_WeakSetAdd, trustedTransforms, [trVal as object]);
+      }
       lockExistingMethod(glslTransformsObj, key);
       _ReflectApply(_SetAdd, initialGlslTransformKeys, [key]);
     }
@@ -956,10 +1077,15 @@ export function hardenHydraRuntime(
     if (generatorRec.extendTransforms && typeof generatorRec.extendTransforms === "object") {
       if (_isArray(generatorRec.extendTransforms)) {
         for (let i = 0; i < generatorRec.extendTransforms.length; i++) {
-          deepFreezeTransform(generatorRec.extendTransforms[i]);
+          const extTr = generatorRec.extendTransforms[i];
+          deepFreezeTransform(extTr);
+          if (extTr && typeof extTr === "object") {
+            _ReflectApply(_WeakSetAdd, trustedTransforms, [extTr as object]);
+          }
         }
       } else {
         deepFreezeTransform(generatorRec.extendTransforms);
+        _ReflectApply(_WeakSetAdd, trustedTransforms, [generatorRec.extendTransforms as object]);
       }
       _ObjectFreeze(generatorRec.extendTransforms);
     }
@@ -1115,6 +1241,9 @@ export function hardenHydraRuntime(
               throw new _Error("Hydra _addMethod() is disabled in this sandboxed frame.");
             }
             deepFreezeTransform(transform);
+            if (transform && typeof transform === "object") {
+              _ReflectApply(_WeakSetAdd, trustedTransforms, [transform as object]);
+            }
             return _ReflectApply(origGenAddMethod, this, [method, transform]);
           }
         : null;
@@ -1201,6 +1330,14 @@ export function hardenHydraRuntime(
       }
     }
     _ReflectApply(_SetClear, registeredCustomFns, []);
+    currentFunctionsSlot = [];
+    if (generatorRec && typeof generatorRec === "object") {
+      try {
+        generatorRec.currentFunctions = [];
+      } catch {
+        /* ignore */
+      }
+    }
     // Independently reset every source, output, and update hook so a poisoned source/object
     // (including non-configurable properties on `sN.canvases`) cannot abort cleanup and leave
     // malicious Hydra callbacks running across sketches.

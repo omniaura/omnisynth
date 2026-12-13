@@ -5,7 +5,7 @@ import { delimiter, join } from "node:path";
 import { execFile } from "node:child_process";
 import type { ProviderId, ProviderInfo } from "../shared/ipc";
 import { readBoundedResponseJson } from "../shared/http";
-import { buildLoginEnvCommand, isQaCredentialsIsolated, isValidProviderId, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveSafeLoginShell, validateCustomBaseUrl } from "./ipc-guard";
+import { buildLoginEnvCommand, isQaCredentialsIsolated, isValidProviderId, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveClaudeCodeGateway, resolveCodexEnvKeyName, resolveSafeLoginShell, validateCustomBaseUrl } from "./ipc-guard";
 import { getSecret } from "./secrets";
 import { dittoRouterBaseUrl, readDittoSession, routerKey } from "./ditto";
 
@@ -23,7 +23,7 @@ export interface ResolvedProvider {
 
 function readJson(path: string): Record<string, unknown> | undefined {
   try {
-    const parsed: unknown = JSON.parse(readRegularFileBounded(path, MAX_PROVIDER_CONFIG_BYTES).toString("utf-8"));
+    const parsed: unknown = JSON.parse(readRegularFileBounded(path, MAX_PROVIDER_CONFIG_BYTES, { noFollow: true }).toString("utf-8"));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
   } catch {
     return undefined;
@@ -47,7 +47,7 @@ function asRecord(val: unknown): Record<string, unknown> | undefined {
  */
 function codexConfig(path: string): { baseUrl?: string; envKey?: string; model?: string } {
   try {
-    return parseCodexConfig(readRegularFileBounded(path, MAX_PROVIDER_CONFIG_BYTES).toString("utf-8"));
+    return parseCodexConfig(readRegularFileBounded(path, MAX_PROVIDER_CONFIG_BYTES, { noFollow: true }).toString("utf-8"));
   } catch {
     return {};
   }
@@ -138,8 +138,7 @@ function claudeCodeProvider(): ProviderInfo {
   const env = loginEnv();
   const settings = readJson(join(homedir(), ".claude", "settings.json"));
   const settingsEnv = asRecord(settings?.env);
-  const baseUrl = env.ANTHROPIC_BASE_URL || ownString(settingsEnv, "ANTHROPIC_BASE_URL");
-  const token = env.ANTHROPIC_AUTH_TOKEN || ownString(settingsEnv, "ANTHROPIC_AUTH_TOKEN") || env.ANTHROPIC_API_KEY;
+  const { baseUrl, token, defaultModel } = resolveClaudeCodeGateway(env, settingsEnv);
   // A configured gateway works without the claude CLI; the CLI only refines the note.
   if (!baseUrl || !token) {
     const installed = which("claude");
@@ -180,7 +179,7 @@ function claudeCodeProvider(): ProviderInfo {
     baseUrl: url.endsWith("/v1") ? url : `${url}/v1`,
     authenticated: true,
     source: "ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN",
-    defaultModel: env.ANTHROPIC_MODEL || ownString(settingsEnv, "ANTHROPIC_MODEL") || "",
+    defaultModel: defaultModel || "",
   };
 }
 
@@ -193,9 +192,9 @@ function codexProvider(): ProviderInfo {
     return { id: "codex", label: "Codex", baseUrl: "", authenticated: false, note: "codex CLI not found" };
   }
   const { baseUrl, envKey, model } = codexConfig(cfg);
-  const envKeyName = envKey || "OPENAI_API_KEY";
+  const envKeyName = resolveCodexEnvKeyName(baseUrl, envKey);
   const env = loginEnv();
-  const key = Object.hasOwn(env, envKeyName) ? env[envKeyName] : undefined;
+  const key = envKeyName && Object.hasOwn(env, envKeyName) ? env[envKeyName] : undefined;
   if (!baseUrl || !key) {
     return { id: "codex", label: "Codex", baseUrl: "", authenticated: false, note: "Codex found but no OpenAI-compatible provider configured" };
   }
@@ -362,16 +361,22 @@ export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider>
         headers: { "HTTP-Referer": "https://github.com/omniaura/omnisynth", "X-Title": "OmniSynth" },
       };
     case "claude-code": {
-      // Mirror claudeCodeProvider(): detection accepts a token from ~/.claude/settings.json too.
+      // Host and token from a single source/read so an edit between detection and resolution cannot pair them wrongly.
       const settings = readJson(join(homedir(), ".claude", "settings.json"));
       const settingsEnv = asRecord(settings?.env);
-      return { baseUrl: info.baseUrl, apiKey: env.ANTHROPIC_AUTH_TOKEN || ownString(settingsEnv, "ANTHROPIC_AUTH_TOKEN") || env.ANTHROPIC_API_KEY };
+      const { baseUrl, token } = resolveClaudeCodeGateway(env, settingsEnv);
+      if (!baseUrl || !token) throw new Error("Claude Code configuration changed while resolving the provider; try again");
+      const url = validateCustomBaseUrl(baseUrl);
+      if (new URL(url).hostname === "api.anthropic.com") {
+        throw new Error("ANTHROPIC_BASE_URL points to Anthropic's native API, not an OpenAI-compatible gateway");
+      }
+      return { baseUrl: url.endsWith("/v1") ? url : `${url}/v1`, apiKey: token };
     }
     case "codex": {
       // Host and key from one read of the config, so an edit between detection and here cannot pair them wrongly.
       const { baseUrl, envKey } = codexConfig(join(homedir(), ".codex", "config.toml"));
-      const envKeyName = envKey || "OPENAI_API_KEY";
-      const apiKey = Object.hasOwn(env, envKeyName) ? env[envKeyName] : undefined;
+      const envKeyName = resolveCodexEnvKeyName(baseUrl, envKey);
+      const apiKey = envKeyName && Object.hasOwn(env, envKeyName) ? env[envKeyName] : undefined;
       if (!baseUrl || !apiKey) throw new Error("Codex configuration changed while resolving the provider; try again");
       return { baseUrl, apiKey };
     }

@@ -106,13 +106,46 @@ export class MarkovChain {
     const safeN = Number.isFinite(n) ? Math.max(0, Math.min(MAX_EXPANDED_STEPS, Math.floor(n))) : 0;
     const keys = [...this.transitions.keys()];
     if (keys.length === 0 || safeN === 0) return out;
+    const t = Number.isFinite(temperature) ? Math.max(0.05, Math.min(100, temperature)) : 1;
+    const invT = 1 / t;
+    // Precompute per-context cumulative distribution tables lazily so each generated step
+    // runs in O(log |options|) binary search instead of O(|options|) Math.pow rescans.
+    const cdfCache = new Map<Map<string, { step: Step; n: number }>, { steps: Step[]; cdf: Float64Array; total: number }>();
+    const pickFrom = (options: Map<string, { step: Step; n: number }>): Step => {
+      let cached = cdfCache.get(options);
+      if (!cached) {
+        const stepsArr: Step[] = new Array(options.size);
+        const cdf = new Float64Array(options.size);
+        let total = 0;
+        let idx = 0;
+        for (const e of options.values()) {
+          const w = Math.pow(e.n, invT);
+          const safeW = Number.isFinite(w) && w > 0 ? w : 1;
+          total += safeW;
+          stepsArr[idx] = e.step;
+          cdf[idx] = total;
+          idx++;
+        }
+        cached = { steps: stepsArr, cdf, total };
+        cdfCache.set(options, cached);
+      }
+      const target = Math.random() * cached.total;
+      let lo = 0;
+      let hi = cached.cdf.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (cached.cdf[mid] < target) lo = mid + 1;
+        else hi = mid;
+      }
+      return cached.steps[lo];
+    };
     let context = seed.slice(-this.order);
     for (let i = 0; i < safeN; i++) {
       let options = this.transitions.get(this.contextKey(context));
       if (!options || options.size === 0) {
         options = this.transitions.get(pick(keys))!;
       }
-      const next = { ...weightedPick(options, temperature) };
+      const next = { ...pickFrom(options) };
       out.push(next);
       context = [...context, next].slice(-this.order);
     }
@@ -132,26 +165,6 @@ function stateKey(step: Step): string {
 
 function pick<T>(arr: T[]): T {
   return arr[Math.floor(Math.random() * arr.length)];
-}
-
-/** Pick by frequency with a temperature: counts are raised to 1/temperature. */
-function weightedPick(counts: Map<string, { step: Step; n: number }>, temperature: number): Step {
-  const t = Number.isFinite(temperature) ? Math.max(0.05, Math.min(100, temperature)) : 1;
-  const invT = 1 / t;
-  const entries: Array<{ step: Step; w: number }> = [];
-  let total = 0;
-  for (const e of counts.values()) {
-    const w = Math.pow(e.n, invT);
-    const safeW = Number.isFinite(w) && w > 0 ? w : 1;
-    entries.push({ step: e.step, w: safeW });
-    total += safeW;
-  }
-  let r = Math.random() * total;
-  for (const e of entries) {
-    r -= e.w;
-    if (r <= 0) return e.step;
-  }
-  return entries[entries.length - 1].step;
 }
 
 export const Mutators = {

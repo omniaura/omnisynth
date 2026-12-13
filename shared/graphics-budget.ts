@@ -52,6 +52,7 @@ const _ArrayIsArray = Array.isArray;
 const _ArrayBufferIsView = ArrayBuffer.isView;
 const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
+const _ObjectFreeze = Object.freeze;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ObjectPrototype = Object.prototype;
@@ -2545,7 +2546,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (_ArrayBufferIsView(argArray[0])) {
           const data = argArray[0];
           const rawSw = _Number(argArray[1]);
-          const sw = _isFinite(rawSw) ? _MathFloor(rawSw) : rawSw;
+          // Per WebIDL, ImageData sw/sh are `unsigned long` (ToUint32); normalize before
+          // bounds checks so negative values like -(2**32 - 8192) cannot wrap past maxDim.
+          const sw = _isFinite(rawSw) ? rawSw >>> 0 : rawSw;
           if (sw > maxDim) {
             throw new _RangeError(`ImageData width must not exceed ${maxDim}.`);
           }
@@ -2554,7 +2557,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           let estH = 0;
           if (hasSh) {
             const rawSh = _Number(argArray[2]);
-            coercedSh = _isFinite(rawSh) ? _MathFloor(rawSh) : rawSh;
+            coercedSh = _isFinite(rawSh) ? rawSh >>> 0 : rawSh;
             if (coercedSh > maxDim) {
               throw new _RangeError(`ImageData height must not exceed ${maxDim}.`);
             }
@@ -2976,6 +2979,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const lower = _ReflectApply(_StringToLowerCase, normalized, []) as string;
     if (_ReflectApply(_StringStartsWith, lower, ["blob:"]) as boolean) {
       throw new _RangeError(`${label} rejected: blob: URLs are not permitted on <link> elements.`);
+    }
+  };
+
+  const BLOCKED_LINK_REL_RE = /(?:^|[\t\n\f\r ])(?:dns-prefetch|preconnect|prefetch|preload|modulepreload|prerender)(?:$|[\t\n\f\r ])/i;
+  const assertSafeLinkRelValue = (rawRel: string, label: string): void => {
+    if (_ReflectApply(_RegExpExec, BLOCKED_LINK_REL_RE, [rawRel]) !== null) {
+      throw new _RangeError(`${label} rejected: resource-hint <link rel> values are not permitted in this sandbox.`);
     }
   };
 
@@ -4845,6 +4855,47 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   if (typeof HTMLLinkElement !== "undefined") {
     guardUrlStringAccessor(HTMLLinkElement.prototype, "href", "HTMLLinkElement.href", assertSafeLinkHrefUrl);
     guardUrlStringAccessor(HTMLLinkElement.prototype, "imageSrcset", "HTMLLinkElement.imageSrcset", assertSafeSrcsetValue);
+    guardUrlStringAccessor(HTMLLinkElement.prototype, "rel", "HTMLLinkElement.rel", assertSafeLinkRelValue);
+    const relListDesc = _ObjectGetOwnPropertyDescriptor(HTMLLinkElement.prototype, "relList");
+    if (relListDesc && relListDesc.configurable !== false) {
+      // Return a frozen read-only stub so Vite's modulepreload feature-detect
+      // (`createElement("link").relList.supports("modulepreload")`) succeeds while mutations
+      // (`add`/`replace`/`toggle`/`value`) cannot set resource-hint rel values.
+      const readonlyRelList = _ObjectFreeze({
+        supports(token: unknown) {
+          return _String(token) === "modulepreload";
+        },
+        add() {
+          throw new _RangeError("HTMLLinkElement.relList mutations are disabled in this sandbox.");
+        },
+        replace() {
+          throw new _RangeError("HTMLLinkElement.relList mutations are disabled in this sandbox.");
+        },
+        toggle() {
+          throw new _RangeError("HTMLLinkElement.relList mutations are disabled in this sandbox.");
+        },
+        remove() {},
+        contains() {
+          return false;
+        },
+        get value() {
+          return "";
+        },
+        set value(_v: unknown) {
+          throw new _RangeError("HTMLLinkElement.relList mutations are disabled in this sandbox.");
+        },
+      });
+      _ObjectDefineProperty(HTMLLinkElement.prototype, "relList", {
+        configurable: false,
+        enumerable: relListDesc.enumerable ?? true,
+        get() {
+          return readonlyRelList;
+        },
+        set() {
+          throw new _RangeError("HTMLLinkElement.relList is read-only in this sandbox.");
+        },
+      });
+    }
   }
   if (typeof HTMLBodyElement !== "undefined") {
     guardUrlStringAccessor(HTMLBodyElement.prototype, "background", "HTMLBodyElement.background", assertSafeDataImageUrl);
@@ -5601,9 +5652,26 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const lower = _ReflectApply(_StringToLowerCase, attrName, []) as string;
     const colonIdx = _ReflectApply(_StringLastIndexOf, lower, [":"]) as number;
     const localLower = colonIdx >= 0 ? (_ReflectApply(_StringSlice, lower, [colonIdx + 1]) as string) : lower;
-    if (localLower === "style") {
+    if (
+      localLower === "style" ||
+      localLower === "mask" ||
+      localLower === "filter" ||
+      localLower === "clip-path" ||
+      localLower === "cursor" ||
+      localLower === "fill" ||
+      localLower === "stroke" ||
+      localLower === "marker" ||
+      localLower === "marker-start" ||
+      localLower === "marker-mid" ||
+      localLower === "marker-end"
+    ) {
       const valStr = _String(rawVal);
-      assertSafeCssDataImages(valStr, "Element style attribute", maxDim);
+      assertSafeCssDataImages(valStr, `Element ${lower} attribute`, maxDim);
+      return valStr;
+    }
+    if (localLower === "rel" && isNativeLinkElement(el)) {
+      const valStr = _String(rawVal);
+      assertSafeLinkRelValue(valStr, `Element ${lower} attribute`);
       return valStr;
     }
     if (localLower === "to" || localLower === "from" || localLower === "by" || localLower === "values") {
@@ -5642,6 +5710,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const lower = _ReflectApply(_StringToLowerCase, meta.localName, []) as string;
     if (
       lower === "style" ||
+      lower === "mask" ||
+      lower === "filter" ||
+      lower === "clip-path" ||
+      lower === "cursor" ||
+      lower === "fill" ||
+      lower === "stroke" ||
+      lower === "marker" ||
+      lower === "marker-start" ||
+      lower === "marker-mid" ||
+      lower === "marker-end" ||
+      lower === "rel" ||
       lower === "src" ||
       lower === "srcset" ||
       lower === "href" ||
@@ -6318,7 +6397,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         ["webkitBackdropFilter", "-webkit-backdrop-filter"],
         ["WebkitBackdropFilter", "-webkit-backdrop-filter"],
         ["clipPath", "clip-path"],
+        ["offset", "offset"],
         ["offsetPath", "offset-path"],
+        ["fill", "fill"],
+        ["stroke", "stroke"],
+        ["marker", "marker"],
+        ["markerStart", "marker-start"],
+        ["markerMid", "marker-mid"],
+        ["markerEnd", "marker-end"],
       ];
       // Guard both CSSStyleDeclaration.prototype AND Chromium 136+ CSS sub-interface prototypes
       // (CSSStyleProperties.prototype shadows CSSStyleDeclaration.prototype on element.style and
@@ -7076,12 +7162,15 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   const deletedResources = new _WeakSet<object>();
   const resourceOwner = new _WeakMap<object, object>();
   const vaoExtOwner = new _WeakMap<object, object>();
+  const multiviewExtOwner = new _WeakMap<object, object>();
+  const drawingBufferTokens = new _WeakMap<object, object>();
   const containerSlots = new _WeakMap<object, Map<string, object>>();
   const containerWeakRef = new _WeakMap<object, WeakRef<object>>();
   const resourceRetainers = new _WeakMap<object, Set<WeakRef<object>>>();
   const hasOesVaoExt = new _WeakSet<object>();
   const hasDrawBuffersExt = new _WeakSet<object>();
   const wrappedVaoExts = new _WeakSet<object>();
+  const wrappedMultiviewExts = new _WeakSet<object>();
 
   const trackResourceOwner = (ctx: unknown, obj: unknown): void => {
     if (ctx && typeof ctx === "object" && obj && typeof obj === "object") {
@@ -8171,64 +8260,165 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       };
     });
 
-    if (!isWebGL2) {
-      wrapMethod("getExtension", (orig) => {
-        return function (this: unknown, name: unknown) {
-          const nameStr = _String(name);
-          const ext = _ReflectApply(orig, this, [nameStr]);
-          const lowerName = _ReflectApply(_StringToLowerCase, nameStr, []);
-          if (ext && typeof ext === "object" && lowerName === "webgl_draw_buffers") {
-            if (this && typeof this === "object") _ReflectApply(_WeakSetAdd, hasDrawBuffersExt, [this as object]);
+    const origDrawingBufferWidthGet = _ObjectGetOwnPropertyDescriptor(proto, "drawingBufferWidth")?.get;
+    const origDrawingBufferHeightGet = _ObjectGetOwnPropertyDescriptor(proto, "drawingBufferHeight")?.get;
+
+    wrapMethod("drawingBufferStorage", (orig) => {
+      return function (this: unknown, ...args: unknown[]) {
+        if (args.length < 3) return _ReflectApply(orig, this, args);
+        const sizedFormat = toGLenum(args[0]);
+        const w = toGLint(args[1]);
+        const h = toGLint(args[2]);
+        if (w > maxDim || h > maxDim || w < 0 || h < 0) {
+          throw new _RangeError(`WebGL drawingBufferStorage (${w}x${h}) exceeds maximum dimension ${maxDim}.`);
+        }
+        const bytes = w * h * webglBytesPerPixel(sizedFormat);
+        if (!_isFinite(bytes) || bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
+          throw new _RangeError(`WebGL drawingBufferStorage allocation (${bytes} bytes) exceeds per-surface limit.`);
+        }
+        let token: object | null = null;
+        if (this && typeof this === "object") {
+          token = _ReflectApply(_WeakMapGet, drawingBufferTokens, [this as object]) as object | undefined ?? null;
+          if (!token) {
+            token = _ObjectCreate(null) as object;
+            _ReflectApply(_WeakMapSet, drawingBufferTokens, [this as object, token]);
           }
-          if (ext && typeof ext === "object" && lowerName === "oes_vertex_array_object") {
-            if (this && typeof this === "object") {
-              _ReflectApply(_WeakSetAdd, hasOesVaoExt, [this as object]);
-              _ReflectApply(_WeakMapSet, vaoExtOwner, [ext as object, this as object]);
-            }
-            const extProto = _ObjectGetPrototypeOf(ext) as object | null;
-            const target = extProto && extProto !== Object.prototype ? extProto : (ext as object);
-            if (!_ReflectApply(_WeakSetHas, wrappedVaoExts, [target])) {
-              _ReflectApply(_WeakSetAdd, wrappedVaoExts, [target]);
-              const createDesc = _ObjectGetOwnPropertyDescriptor(target, "createVertexArrayOES");
-              if (createDesc && typeof createDesc.value === "function" && createDesc.configurable !== false) {
-                const origCreate = createDesc.value as () => unknown;
-                _ObjectDefineProperty(target, "createVertexArrayOES", {
-                  configurable: false,
-                  writable: false,
-                  enumerable: createDesc.enumerable ?? true,
-                  value(this: unknown) {
-                    const vao = _ReflectApply(origCreate, this, arguments);
-                    const ownerCtx =
-                      this && typeof this === "object" ? _ReflectApply(_WeakMapGet, vaoExtOwner, [this as object]) : undefined;
-                    trackResourceOwner(ownerCtx, vao);
-                    return vao;
-                  },
-                });
+        }
+        const prevBytes = token ? webglBudget.objectBytes(token) : 0;
+        const isShrink = Boolean(token && bytes < prevBytes);
+        const update =
+          token && !isShrink
+            ? webglBudget.prepareObjectUpdate(token, bytes, "WebGL drawingBufferStorage")
+            : { commit() {}, rollback() {} };
+        try {
+          const res = _ReflectApply(orig, this, [sizedFormat, w, h]);
+          if (isShrink && token && origDrawingBufferWidthGet && origDrawingBufferHeightGet) {
+            try {
+              const actualW = _Number(_ReflectApply(origDrawingBufferWidthGet, this, []));
+              const actualH = _Number(_ReflectApply(origDrawingBufferHeightGet, this, []));
+              if (actualW === w && actualH === h) {
+                webglBudget.prepareObjectUpdate(token, bytes, "WebGL drawingBufferStorage").commit();
               }
-              const delDesc = _ObjectGetOwnPropertyDescriptor(target, "deleteVertexArrayOES");
-              if (delDesc && typeof delDesc.value === "function" && delDesc.configurable !== false) {
-                const origDel = delDesc.value as (vao: unknown) => void;
-                _ObjectDefineProperty(target, "deleteVertexArrayOES", {
+            } catch {
+              /* retain previous tracked bytes if GL state cannot be verified */
+            }
+          } else {
+            update.commit();
+          }
+          return res;
+        } catch (err) {
+          update.rollback();
+          throw err;
+        }
+      };
+    });
+
+    wrapMethod("getExtension", (orig) => {
+      return function (this: unknown, name: unknown) {
+        const nameStr = _String(name);
+        const lowerName = _ReflectApply(_StringToLowerCase, nameStr, []) as string;
+        // Block WEBGL_lose_context so untrusted code cannot permanently kill a shared WebGL context
+        // (such as Hydra's persistent canvas context) across sketch resets.
+        if (lowerName === "webgl_lose_context") {
+          return null;
+        }
+        const ext = _ReflectApply(orig, this, [nameStr]);
+        if (!isWebGL2 && ext && typeof ext === "object" && lowerName === "webgl_draw_buffers") {
+          if (this && typeof this === "object") _ReflectApply(_WeakSetAdd, hasDrawBuffersExt, [this as object]);
+        }
+        if (!isWebGL2 && ext && typeof ext === "object" && lowerName === "oes_vertex_array_object") {
+          if (this && typeof this === "object") {
+            _ReflectApply(_WeakSetAdd, hasOesVaoExt, [this as object]);
+            _ReflectApply(_WeakMapSet, vaoExtOwner, [ext as object, this as object]);
+          }
+          const extProto = _ObjectGetPrototypeOf(ext) as object | null;
+          const target = extProto && extProto !== Object.prototype ? extProto : (ext as object);
+          if (!_ReflectApply(_WeakSetHas, wrappedVaoExts, [target])) {
+            _ReflectApply(_WeakSetAdd, wrappedVaoExts, [target]);
+            const createDesc = _ObjectGetOwnPropertyDescriptor(target, "createVertexArrayOES");
+            if (createDesc && typeof createDesc.value === "function" && createDesc.configurable !== false) {
+              const origCreate = createDesc.value as () => unknown;
+              _ObjectDefineProperty(target, "createVertexArrayOES", {
+                configurable: false,
+                writable: false,
+                enumerable: createDesc.enumerable ?? true,
+                value(this: unknown) {
+                  const vao = _ReflectApply(origCreate, this, arguments);
+                  const ownerCtx =
+                    this && typeof this === "object" ? _ReflectApply(_WeakMapGet, vaoExtOwner, [this as object]) : undefined;
+                  trackResourceOwner(ownerCtx, vao);
+                  return vao;
+                },
+              });
+            }
+            const delDesc = _ObjectGetOwnPropertyDescriptor(target, "deleteVertexArrayOES");
+            if (delDesc && typeof delDesc.value === "function" && delDesc.configurable !== false) {
+              const origDel = delDesc.value as (vao: unknown) => void;
+              _ObjectDefineProperty(target, "deleteVertexArrayOES", {
+                configurable: false,
+                writable: false,
+                enumerable: delDesc.enumerable ?? true,
+                value(this: unknown, vao: unknown) {
+                  const r = _ReflectApply(origDel, this, arguments);
+                  const ownerCtx =
+                    this && typeof this === "object" ? _ReflectApply(_WeakMapGet, vaoExtOwner, [this as object]) : undefined;
+                  if (canDeleteOnContext(ownerCtx, vao)) {
+                    releaseContainer(vao);
+                  }
+                  return r;
+                },
+              });
+            }
+          }
+        }
+        if (
+          isWebGL2 &&
+          ext &&
+          typeof ext === "object" &&
+          (lowerName === "ovr_multiview2" || lowerName === "oculus_multiview")
+        ) {
+          if (this && typeof this === "object") {
+            _ReflectApply(_WeakMapSet, multiviewExtOwner, [ext as object, this as object]);
+          }
+          const extProto = _ObjectGetPrototypeOf(ext) as object | null;
+          const target = extProto && extProto !== Object.prototype ? extProto : (ext as object);
+          if (!_ReflectApply(_WeakSetHas, wrappedMultiviewExts, [target])) {
+            _ReflectApply(_WeakSetAdd, wrappedMultiviewExts, [target]);
+            for (const mvMethod of [
+              "framebufferTextureMultiviewOVR",
+              "framebufferTextureMultisampleMultiviewOVR",
+            ] as const) {
+              const mvDesc = _ObjectGetOwnPropertyDescriptor(target, mvMethod);
+              if (mvDesc && typeof mvDesc.value === "function" && mvDesc.configurable !== false) {
+                const origMv = mvDesc.value as (...a: unknown[]) => unknown;
+                _ObjectDefineProperty(target, mvMethod, {
                   configurable: false,
                   writable: false,
-                  enumerable: delDesc.enumerable ?? true,
-                  value(this: unknown, vao: unknown) {
-                    const r = _ReflectApply(origDel, this, arguments);
+                  enumerable: mvDesc.enumerable ?? true,
+                  value(this: unknown, ...mvArgs: unknown[]) {
                     const ownerCtx =
-                      this && typeof this === "object" ? _ReflectApply(_WeakMapGet, vaoExtOwner, [this as object]) : undefined;
-                    if (canDeleteOnContext(ownerCtx, vao)) {
-                      releaseContainer(vao);
+                      this && typeof this === "object"
+                        ? _ReflectApply(_WeakMapGet, multiviewExtOwner, [this as object])
+                        : undefined;
+                    if (mvArgs.length < 2) return _ReflectApply(origMv, this, mvArgs);
+                    const fbTarget = toGLenum(mvArgs[0]);
+                    const attachment = toGLenum(mvArgs[1]);
+                    const fwdArgs: unknown[] = [fbTarget, attachment];
+                    for (let ai = 2; ai < mvArgs.length; ai++) {
+                      fwdArgs[ai] = ai === 2 ? mvArgs[ai] : toGLint(mvArgs[ai]);
                     }
-                    return r;
+                    const res = _ReflectApply(origMv, this, fwdArgs);
+                    syncFramebufferAttachment(ownerCtx, fbTarget, attachment);
+                    return res;
                   },
                 });
               }
             }
           }
-          return ext;
-        };
-      });
-    }
+        }
+        return ext;
+      };
+    });
 
     for (const delContainer of ["deleteFramebuffer", "deleteVertexArray", "deleteTransformFeedback"] as const) {
       wrapMethod(delContainer, (orig) => {

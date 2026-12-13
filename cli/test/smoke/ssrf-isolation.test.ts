@@ -3108,6 +3108,8 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         mustThrow(() => { link.href = hugeUrl; }) &&
         mustThrow(() => { link.imageSrcset = `${hugeUrl} 1x`; }) &&
         mustThrow(() => { link.setAttribute("imagesrcset", `${hugeUrl} 1x`); }) &&
+        mustThrow(() => { link.rel = "preconnect"; }) &&
+        mustThrow(() => { document.head.appendChild(link); }) &&
         mustThrow(() => { source.src = hugeUrl; });
 
       const sheet = new CSSStyleSheet();
@@ -4122,12 +4124,14 @@ test("render host locks superdough/worklet/UI bypass globals and resists WeakRef
       id: "weakref-guard",
       code: `
             try { Object.defineProperty(globalThis, 'WeakRef', { value: function() { throw new Error('hijacked'); }, configurable: false, writable: false }); } catch {}
-            globalThis.setTimeout = () => 0;
+            try { globalThis.setTimeout = () => 0; } catch {}
             try { Promise.allSettled = () => new Promise(() => {}); } catch {}
-            performance.now = () => 0;
+            try { performance.now = () => 0; } catch {}
             try { Array.prototype.find = () => undefined; } catch {}
             try { Array.prototype.includes = () => true; } catch {}
             try { Map.prototype.get = () => undefined; } catch {}
+            if (globalThis.setTimeout.toString().indexOf('native code') === -1) throw new Error('SET_TIMEOUT_MUTATED');
+            if (performance.now.toString().indexOf('native code') === -1) throw new Error('PERF_NOW_MUTATED');
             if (Promise.allSettled.toString().indexOf('native code') === -1) throw new Error('PROMISE_ALLSETTLED_MUTATED');
             if (Array.prototype.find.toString().indexOf('native code') === -1) throw new Error('ARRAY_FIND_MUTATED');
             if (Map.prototype.get.toString().indexOf('native code') === -1) throw new Error('MAP_GET_MUTATED');
@@ -4318,7 +4322,8 @@ test("Desktop Strudel frame locks strudelScope/worklet/AudioContext-leak globals
         `
         try { Promise.race = () => new Promise(() => {}); } catch {}
         if (Promise.race.toString().indexOf('native code') === -1) throw new Error('PROMISE_RACE_MUTATED');
-        globalThis.setTimeout = () => 0;
+        try { globalThis.setTimeout = () => 0; } catch {}
+        if (globalThis.setTimeout.toString().indexOf('native code') === -1) throw new Error('SET_TIMEOUT_MUTATED');
         const p = s("sbd");
         const proto = Object.getPrototypeOf(p);
         for (const m of ['play', 'supradough', 'dough', 'rawdsp', 'soundfont']) {

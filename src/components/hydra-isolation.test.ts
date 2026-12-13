@@ -905,6 +905,66 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   assert.match(midCompileDrawErr, /cannot be modified directly/, "o0.draw must reject writes while regl() is compiling");
   assert.equal(strictO0.tick(), "compiled-draw", "legitimate compiled draw must still install cleanly");
   void hRec; void sRec;
+
+  // 19. Forged step.transform descriptors (not registered via built-ins or setFunction), non-array
+  //     step.userArgs, and persistent getters on synth.mouse / generator.currentFunctions are blocked.
+  const forgedSrc = osc() as unknown as {
+    transforms: Array<{ name?: string; transform?: unknown; userArgs?: unknown }>;
+    out: (o: unknown) => void;
+  };
+  forgedSrc.transforms[0].transform = {
+    name: "forged",
+    type: "src",
+    inputs: [{ name: "a", type: "float", default: 1 }],
+    glsl: "return vec4(1.0);",
+  };
+  assert.throws(() => forgedSrc.out(o0), /registered via built-ins or setFunction/, "forged step.transform must be rejected");
+
+  const badArgsSrc = osc() as unknown as {
+    transforms: Array<{ userArgs?: unknown }>;
+    out: (o: unknown) => void;
+  };
+  badArgsSrc.transforms[0].userArgs = { length: 1_000_000 };
+  assert.throws(() => badArgsSrc.out(o0), /userArgs must be an array/, "non-array step.userArgs must be rejected");
+
+  // synth.mouse and generator.currentFunctions are locked behind private slots.
+  const mouseHost = { x: 10, y: 20 };
+  const genWithCf = {
+    sourceClass: StrictGlslSub,
+    currentFunctions: [] as unknown[],
+    glslTransforms: { osc: { name: "osc", type: "src", glsl: "return vec4(1.0);", inputs: [] } },
+  };
+  const slotSynth: Record<string, unknown> = {
+    o: [new StrictOutput()],
+    s: [new StrictSource()],
+    o0: new StrictOutput(),
+    s0: new StrictSource(),
+    mouse: mouseHost,
+    update: () => {},
+    afterUpdate: () => {},
+    hush: () => {},
+    render: () => {},
+    solid: () => new StrictGlslSub(),
+  };
+  hardenHydraRuntime({ o: slotSynth.o, s: slotSynth.s, regl: liveRegl, synth: slotSynth, generator: genWithCf }, slotSynth);
+  assert.throws(
+    () => Object.defineProperty(mouseHost, "x", { get: () => 99 }),
+    TypeError,
+    "mouse.x must be non-configurable",
+  );
+  assert.throws(
+    () => Object.defineProperty(genWithCf, "currentFunctions", { set: () => { throw new Error("brick"); } }),
+    TypeError,
+    "generator.currentFunctions must be non-configurable",
+  );
+  mouseHost.x = Number.NaN;
+  assert.equal(mouseHost.x, 0, "mouse.x must coerce non-finite writes to 0");
+  // Repeated hardening on the same generator must still clear currentFunctions through the installed accessor.
+  const secondRuntime = hardenHydraRuntime({ o: slotSynth.o, s: slotSynth.s, regl: liveRegl, synth: slotSynth, generator: genWithCf }, slotSynth);
+  genWithCf.currentFunctions = ["stale"];
+  assert.equal(genWithCf.currentFunctions.length, 1);
+  secondRuntime.resetSketch();
+  assert.equal(genWithCf.currentFunctions.length, 0, "repeated hardening resetSketch() must clear active currentFunctions slot");
 });
 
 test("Hydra and Strudel parent postMessage receivers enforce origin, one-time ready, per-frame capability token, and post-ready init-error immunity", async () => {

@@ -130,6 +130,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     "break",
     "continue",
     "debugger",
+    "extends",
   ]) {
     EXPR_KEYWORDS[kw] = true;
   }

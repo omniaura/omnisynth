@@ -1888,4 +1888,37 @@ test("Strudel sandbox blocks controls/createParam, seals core prototypes with si
   (smStore.bd as { onTrigger: (t: number, v: Record<string, unknown>) => unknown }).onTrigger(0, { s: "bd" });
   await (smStore.pad as { onTrigger: (t: number, v: Record<string, unknown>) => Promise<unknown> }).onTrigger(0, { s: "pad" });
   assert.deepEqual(handles, [syncHandle, asyncHandle]);
+
+  // 5. Subsequent hardenSuperdoughSoundMap() calls (e.g. bank loads) omitting onVoiceHandle
+  // must preserve the previously registered trusted voice-handle callback.
+  hardenSuperdoughSoundMap(sm, { getSoundMap: () => sm });
+  sm.set({ ...smStore, snare: { onTrigger: () => ({ node: { kind: "snare" }, stop() {} }), data: { type: "sample" } } });
+  const prevCount = handles.length;
+  (smStore.bd as { onTrigger: (t: number, v: Record<string, unknown>) => unknown }).onTrigger(0, { s: "bd" });
+  (smStore.snare as { onTrigger: (t: number, v: Record<string, unknown>) => unknown }).onTrigger(0, { s: "snare" });
+  assert.equal(handles.length, prevCount + 2, "bank re-hardening without onVoiceHandle must not wipe voice handle capture");
+
+  // 6. lockSandboxBuiltins seals timer/RAF/microtask/performance globals against persistent frame hijacking.
+  const timerProto = { now() { return 1; } };
+  const fakePerf = Object.create(timerProto);
+  const timerTarget: Record<string, unknown> = {
+    Object,
+    Array,
+    Function,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    queueMicrotask: () => {},
+    performance: fakePerf,
+  };
+  lockSandboxBuiltins({ target: timerTarget, includeIterators: false });
+  for (const name of ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "requestAnimationFrame", "cancelAnimationFrame", "queueMicrotask", "performance"] as const) {
+    const d = Object.getOwnPropertyDescriptor(timerTarget, name);
+    assert.equal(d?.writable, false, `${name} must be non-writable`);
+    assert.equal(d?.configurable, false, `${name} must be non-configurable`);
+  }
+  assert.equal(Object.getOwnPropertyDescriptor(timerProto, "now")?.writable, false, "Performance.prototype.now must be non-writable");
 });

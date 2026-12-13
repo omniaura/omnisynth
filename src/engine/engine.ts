@@ -190,6 +190,10 @@ function isReverbNode(node: unknown): boolean {
   return Boolean(node && typeof node === "object" && (node instanceof Tone.Reverb || (node as { name?: unknown }).name === "Reverb"));
 }
 
+function isChebyshevNode(node: unknown): boolean {
+  return Boolean(node && typeof node === "object" && (node instanceof Tone.Chebyshev || (node as { name?: unknown }).name === "Chebyshev"));
+}
+
 function rangeFor(name: string, node?: unknown): [number, number] {
   const nodeName = node && typeof node === "object" && typeof (node as { name?: unknown }).name === "string" ? (node as { name: string }).name : "";
   if (name === "resonance" && (nodeName === "PluckSynth" || nodeName === "LowpassCombFilter" || node instanceof Tone.PluckSynth)) {
@@ -1187,8 +1191,12 @@ export class AudioEngine {
     if (rest.length === 0 || rest.length > 6 || !rest.every(isSafeParamSegment)) return null;
     const leaf = rest[rest.length - 1];
     // Tone.Reverb's decay/preDelay setters synchronously spawn an OfflineAudioContext noise render on every write;
-    // block them from runtime modulation/automation/setParam to prevent IR-regeneration CPU/OOM floods (Reverb.wet stays modulatable).
+    // Chebyshev.order synchronously recomputes a 4096-point recursive polynomial WaveShaper curve;
+    // FatOscillator.count and PolySynth.maxPolyphony tear down and recreate full voice/oscillator subgraphs.
+    // Block these structural/rebuild properties from runtime modulation/automation to prevent 32n-tick CPU DoS.
     if (isReverbNode(node) && rest.length === 1 && (leaf === "decay" || leaf === "preDelay")) return null;
+    if (isChebyshevNode(node) && rest.length === 1 && leaf === "order") return null;
+    if (leaf === "maxPolyphony" || (leaf === "count" && rest.length >= 2 && rest[rest.length - 2] === "oscillator")) return null;
     const [min, max] = rangeFor(leaf, node);
     const integer = INTEGER_PARAMS.has(leaf);
     // 1. Direct object walk for Signals/Params (e.g. filter.frequency, wet, feedback, detune).

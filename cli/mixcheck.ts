@@ -260,16 +260,30 @@ function medianDecayMs(x: Float32Array, sampleRate: number): number {
  * every time, a bass line moves. Pitch per hit = the strongest 35–200 Hz peak of a 16384-point
  * FFT (2.9 Hz bins) over the first 340 ms of the hit.
  */
-export function samePitchShare(x: Float32Array, sampleRate: number): number {
-  const pitches = lowHitPitches(x, sampleRate).map((h) => h.semitone);
+export const MAX_LOW_HIT_PITCH_FFTS_PER_STEM = 250;
+const MAX_LOW_HIT_PITCH_FFTS_TOTAL = 2_000;
+const MAX_CROSS_FLAM_ONSETS_PER_STEM = 4_000;
+const MAX_CROSS_FLAM_PAIR_EVENTS = 64_000;
+
+export function samePitchShare(x: Float32Array, sampleRate: number, fftBudget?: { remaining: number }): number {
+  const maxHits = fftBudget ? Math.min(MAX_LOW_HIT_PITCH_FFTS_PER_STEM, Math.max(0, fftBudget.remaining)) : MAX_LOW_HIT_PITCH_FFTS_PER_STEM;
+  if (maxHits < 6) return 0;
+  const pitches = lowHitPitches(x, sampleRate, maxHits).map((h) => h.semitone);
+  if (fftBudget) fftBudget.remaining = Math.max(0, fftBudget.remaining - pitches.length);
   if (pitches.length < 6) return 0;
   const m = median(pitches);
   return pitches.filter((p) => Math.abs(p - m) <= 1).length / pitches.length;
 }
 
 /** Low-band hits (< 200 Hz) with the pitch of each (semitones above A1 = 55 Hz). */
-export function lowHitPitches(x: Float32Array, sampleRate: number): Array<{ t: number; semitone: number }> {
+export function lowHitPitches(
+  x: Float32Array,
+  sampleRate: number,
+  maxHits = MAX_LOW_HIT_PITCH_FFTS_PER_STEM,
+): Array<{ t: number; semitone: number }> {
   if (!Number.isFinite(sampleRate) || sampleRate <= 0 || x.length === 0) return [];
+  const cap = Number.isFinite(maxHits) ? Math.max(0, Math.min(MAX_LOW_HIT_PITCH_FFTS_PER_STEM, Math.floor(maxHits))) : MAX_LOW_HIT_PITCH_FFTS_PER_STEM;
+  if (cap === 0) return [];
   const low = filtered(x, butterworth("lowpass", 200, sampleRate, 4));
   const on = detectOnsets(low, sampleRate, { minRiseDb: 9, floorMs: 30, refractoryMs: 80, relMinDb: -24, winMs: 10 });
   const size = 16384;
@@ -280,7 +294,11 @@ export function lowHitPitches(x: Float32Array, sampleRate: number): Array<{ t: n
   const re = new Float64Array(size);
   const im = new Float64Array(size);
   const pitches: Array<{ t: number; semitone: number }> = [];
-  for (const o of on.slice(0, 2000)) {
+  // Evenly sample up to `cap` hits across the track so long low-rate WAVs stay bounded without biasing toward the intro.
+  const step = on.length > cap ? on.length / cap : 1;
+  const count = Math.min(on.length, cap);
+  for (let idx = 0; idx < count; idx++) {
+    const o = on[Math.floor(idx * step)];
     const start = Math.round(o.t * sampleRate);
     const len = Math.min(size, Math.round(0.34 * sampleRate), x.length - start);
     if (len < sampleRate * 0.05) continue;
@@ -295,7 +313,13 @@ export function lowHitPitches(x: Float32Array, sampleRate: number): Array<{ t: n
   return pitches;
 }
 
-function classify(name: string, channels: Float32Array[], sampleRate: number, spec: SpectralFrames): StemRole {
+function classify(
+  name: string,
+  channels: Float32Array[],
+  sampleRate: number,
+  spec: SpectralFrames,
+  fftBudget?: { remaining: number },
+): StemRole {
   const m = mono(channels);
   const shares = bandShares(spec);
   const flat = spec.flatness ?? spectralFrames([m], sampleRate, { flatness: true, skipBands: true }).flatness ?? 0;
@@ -306,7 +330,7 @@ function classify(name: string, channels: Float32Array[], sampleRate: number, sp
   let role: StemRole["role"];
   if (shares.air + shares.presence > 0.6 && c > 4000) role = flat > 0.2 || decay < 60 ? "texture" : "lead/high";
   else if (flat > 0.02 || decay < 60) role = "drums";
-  else if (low > 0.55) role = decay < 300 && samePitchShare(m, sampleRate) >= 0.8 ? "drums" : "bass";
+  else if (low > 0.55) role = decay < 300 && samePitchShare(m, sampleRate, fftBudget) >= 0.8 ? "drums" : "bass";
   else if (c > 2500) role = "lead/high";
   else role = "keys/pad";
   return { name, role, roleFrom: "auto", decaySec: round(Math.min(1, decay / 1000), 3), flatness: round(flat, 3), bandShares: shares, lufs, centroidHz: c };
@@ -926,11 +950,12 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
   });
   if (stems.length) {
     roles = [];
+    const lowHitFftBudget = { remaining: MAX_LOW_HIT_PITCH_FFTS_TOTAL };
     for (const s of stems) {
       const sp = spectralFrames([mono(s.channels)], sr, { flatness: true });
       stemSpecs.push({ name: s.name, spec: sp });
       const given = opts.roles && Object.hasOwn(opts.roles, s.name) ? opts.roles[s.name] : undefined;
-      const r = classify(s.name, s.channels, sr, sp);
+      const r = classify(s.name, s.channels, sr, sp, lowHitFftBudget);
       roles.push(given ? { ...r, role: given, roleFrom: "given" } : r);
     }
     // Stems that no longer sum to this mix (mastered, re-rendered or edited since) make stem
@@ -1094,17 +1119,29 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
   if (drumIdx.length > 1) {
     // Cross-stem flams between percussive stems (sample attack shapes make keys vs drums unreliable).
     const hp = butterworth("highpass", 150, sr, 2);
-    const on = new Map(drumIdx.map((i) => [i, detectOnsets(filtered(mono(stems[i].channels), hp), sr, { minRiseDb: 15, refractoryMs: 30, relMinDb: -24 })]));
-    for (const i of drumIdx) {
+    const on = new Map(
+      drumIdx.map((i) => {
+        const detected = detectOnsets(filtered(mono(stems[i].channels), hp), sr, { minRiseDb: 15, refractoryMs: 30, relMinDb: -24 });
+        const sampled = detected.length > MAX_CROSS_FLAM_ONSETS_PER_STEM
+          ? Array.from({ length: MAX_CROSS_FLAM_ONSETS_PER_STEM }, (_, n) => detected[Math.floor(n * (detected.length - 1) / (MAX_CROSS_FLAM_ONSETS_PER_STEM - 1))]!)
+          : detected;
+        return [i, sampled] as const;
+      }),
+    );
+    let pairEventsBudget = MAX_CROSS_FLAM_PAIR_EVENTS;
+    outer: for (const i of drumIdx) {
       for (const j of drumIdx) {
         if (j <= i) continue;
+        if (pairEventsBudget <= 0) break outer;
         const oi = on.get(i)!;
         const oj = on.get(j)!;
         if (oi.length < 4 || oj.length < 4) continue;
         const ev = crossFlams(oi, oj);
+        pairEventsBudget -= Math.max(1, ev.length);
         for (const r of flamClusters(grid, ev)) {
-          const late = median(r.events.map((e) => e.ms)) > 0 ? stems[j].name : stems[i].name;
-          flams.push({ source: `${stems[i].name} vs ${stems[j].name}`, from: r.from, to: r.to, where: fmtSpan(r.from, r.to), start: grid.windows[r.from].start, end: grid.windows[r.to].end, count: r.events.length, medianMs: round(Math.abs(median(r.events.map((e) => e.ms))), 1), positions: r.positions ?? commonPositions(r.events.map((e) => e.t), grid), late });
+          const medMs = median(r.events.map((e) => e.ms));
+          const late = medMs > 0 ? stems[j].name : stems[i].name;
+          flams.push({ source: `${stems[i].name} vs ${stems[j].name}`, from: r.from, to: r.to, where: fmtSpan(r.from, r.to), start: grid.windows[r.from].start, end: grid.windows[r.to].end, count: r.events.length, medianMs: round(Math.abs(medMs), 1), positions: r.positions ?? commonPositions(r.events.map((e) => e.t), grid), late });
         }
       }
     }

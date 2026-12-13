@@ -19,6 +19,7 @@ import {
   MAX_BRIDGE_PROMPT_CHARS,
   MAX_BRIDGE_TOTAL_INLINE_BYTES,
   parseQaPort,
+  readRegularFileBounded,
   resolveAllowedBridgeAttachmentPath,
 } from "./ipc-guard";
 import { serveFrame } from "./strudel-assets";
@@ -205,10 +206,18 @@ export class Bridge {
   }
 
   stop(): void {
-    try {
-      rmSync(discoveryPath(), { force: true });
-    } catch {
-      /* ignore */
+    const owned = this.info;
+    if (owned) {
+      try {
+        const path = discoveryPath();
+        const raw = readRegularFileBounded(path, 64 * 1024, { noFollow: true }).toString("utf-8");
+        const parsed = JSON.parse(raw) as { pid?: unknown; token?: unknown };
+        if (parsed && parsed.pid === owned.pid && parsed.token === owned.token) {
+          rmSync(path, { force: true });
+        }
+      } catch {
+        /* discovery file already removed, replaced, or owned by another instance */
+      }
     }
     this.server?.close();
     this.server = null;

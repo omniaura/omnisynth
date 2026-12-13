@@ -352,14 +352,22 @@ export function initScript(seed: number): string {
       });
     }
   }
-  // Block child-frame creation (about:blank iframes regain unpatched realms) and raw HTML injection APIs.
+  // Block child-frame creation (about:blank iframes regain unpatched realms), DOM insertion of <link>
+  // resource hints (dns-prefetch/preconnect bypass CSP and route() interception), and raw HTML injection APIs.
   const BLOCKED_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe"]);
-  const BLOCKED_SEL = "iframe,frame,object,embed,portal,fencedframe,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME";
+  const BLOCKED_INSERT_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe", "link"]);
+  const BLOCKED_SEL = "iframe,frame,object,embed,portal,fencedframe,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,LINK";
   const isBlockedTag = (name) => {
     const lower = _reflectApply(_toLower, name, []);
     const colon = _reflectApply(_lastIndexOf, lower, [":"]);
     const local = colon >= 0 ? _reflectApply(_slice, lower, [colon + 1]) : lower;
     return _reflectApply(_setHas, BLOCKED_TAGS, [local]);
+  };
+  const isBlockedInsertTag = (name) => {
+    const lower = _reflectApply(_toLower, name, []);
+    const colon = _reflectApply(_lastIndexOf, lower, [":"]);
+    const local = colon >= 0 ? _reflectApply(_slice, lower, [colon + 1]) : lower;
+    return _reflectApply(_setHas, BLOCKED_INSERT_TAGS, [local]);
   };
   const lockHtmlSetter = (proto, prop) => {
     if (!proto) return;
@@ -522,7 +530,7 @@ export function initScript(seed: number): string {
     if (nt === 1) {
       if (origElementLocalNameGet) {
         const local = _String(_reflectApply(origElementLocalNameGet, candidate, []));
-        if (isBlockedTag(local)) throw new Error("Inserting <" + local + "> elements is disabled in the render host.");
+        if (isBlockedInsertTag(local)) throw new Error("Inserting <" + local + "> elements is disabled in the render host.");
       }
       if (typeof origElementQuerySelector === "function" && _reflectApply(origElementQuerySelector, candidate, [BLOCKED_SEL])) {
         throw new Error("Inserting embedded frame/object elements is disabled in the render host.");
@@ -1591,9 +1599,10 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
   const { server, origin } = await serve(undefined, { allowHttpOrigins: userHttpOrigins(userSources) });
   let browser: Browser | undefined;
   let chromiumServer: BrowserServer | undefined;
-  try {
-    // launchServer keeps a handle on the Chromium process so a hung close can be killed.
-    chromiumServer = await chromium.launchServer({
+  const launchBrowser = async (
+    onServer?: (srv: BrowserServer) => void,
+  ): Promise<{ srv: BrowserServer; b: Browser; ctx: Awaited<ReturnType<Browser["newContext"]>> }> => {
+    const srv = await chromium.launchServer({
       headless: true,
       executablePath: chromiumPath(),
       env: sanitizedBrowserEnv(),
@@ -1602,9 +1611,34 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
         "--disable-background-timer-throttling",
         "--disable-renderer-backgrounding",
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--dns-prefetch-disable",
+        "--disable-background-networking",
+        // All external sample fetches are intercepted and served by Node via context.route();
+        // prevent Chromium's Network Service from resolving external DNS directly (e.g. via resource hints).
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
       ],
     });
-    browser = await chromium.connect(chromiumServer.wsEndpoint());
+    onServer?.(srv);
+    try {
+      const b = await chromium.connect(srv.wsEndpoint());
+      const ctx = await b.newContext({ acceptDownloads: false, serviceWorkers: "block" });
+      return { srv, b, ctx };
+    } catch (err) {
+      try {
+        srv.process().kill("SIGKILL");
+      } catch {
+        /* ignore */
+      }
+      throw err;
+    }
+  };
+  let context: Awaited<ReturnType<Browser["newContext"]>> | undefined;
+  try {
+    // launchServer keeps a handle on the Chromium process so a hung close can be killed.
+    const launched = await launchBrowser();
+    chromiumServer = launched.srv;
+    browser = launched.b;
+    context = launched.ctx;
   } catch (error) {
     chromiumServer?.process().kill("SIGKILL");
     server.close();
@@ -1612,7 +1646,6 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
   }
   const hostAbort = new AbortController();
   try {
-    const context = await browser.newContext({ acceptDownloads: false, serviceWorkers: "block" });
     const fetchBudget = createFetchMemoryBudget({
       maxTotalRequests: DEFAULT_SESSION_MAX_REQUESTS,
       maxTotalBytes: DEFAULT_SESSION_MAX_BYTES,
@@ -1622,49 +1655,52 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     const recordFailure = (msg: string) => {
       if (stats.failures.length < MAX_CACHE_STATS_ENTRIES) stats.failures.push(msg);
     };
-    await context.addInitScript({ content: initScript(opts.seed ?? 0) });
-    // Defense in depth beside the render page's CSP: block WebSockets so untrusted code cannot bypass route() or --offline.
-    await context.routeWebSocket("**/*", (ws) => {
-      recordFailure(`${ws.url()} (blocked: WebSockets are not allowed in the render host)`);
-      log(`websocket blocked: ${ws.url()}`);
-      void ws.close({ code: 1008, reason: "WebSockets are blocked in the render host" });
-    });
-    await context.route("**/*", async (route) => {
-      const req = route.request();
-      const url = req.url();
-      const action = classifyRenderRoute(url, req.method(), origin, req.isNavigationRequest());
-      if (action === "continue") return route.continue();
-      if (action === "abort") return route.abort();
-      const blocked = allowUrl(url);
-      if (blocked) {
-        recordFailure(`${url} (blocked: ${blocked})`);
-        log(`asset blocked: ${url} (${blocked})`);
-        return route.abort("blockedbyclient");
-      }
-      try {
-        const allowInternal = internalOrigins.has(URL.parse(url)?.origin.toLowerCase() ?? "");
-        const entry = await cachedFetch(url, Boolean(opts.offline), stats, {
-          allowInternal,
-          budget: fetchBudget,
-          signal: hostAbort.signal,
-        });
-        try {
-          await route.fulfill({
-            status: entry.status,
-            contentType: entry.contentType,
-            body: entry.body,
-            headers: { "Access-Control-Allow-Origin": origin, "X-Content-Type-Options": "nosniff" },
-          });
-        } finally {
-          entry.release?.();
+    const wireContext = async (ctx: Awaited<ReturnType<Browser["newContext"]>>) => {
+      await ctx.addInitScript({ content: initScript(opts.seed ?? 0) });
+      // Defense in depth beside the render page's CSP: block WebSockets so untrusted code cannot bypass route() or --offline.
+      await ctx.routeWebSocket("**/*", (ws) => {
+        recordFailure(`${ws.url()} (blocked: WebSockets are not allowed in the render host)`);
+        log(`websocket blocked: ${ws.url()}`);
+        void ws.close({ code: 1008, reason: "WebSockets are blocked in the render host" });
+      });
+      await ctx.route("**/*", async (route) => {
+        const req = route.request();
+        const url = req.url();
+        const action = classifyRenderRoute(url, req.method(), origin, req.isNavigationRequest());
+        if (action === "continue") return route.continue();
+        if (action === "abort") return route.abort();
+        const blocked = allowUrl(url);
+        if (blocked) {
+          recordFailure(`${url} (blocked: ${blocked})`);
+          log(`asset blocked: ${url} (${blocked})`);
+          return route.abort("blockedbyclient");
         }
-      } catch (error) {
-        log(`asset unavailable: ${(error as Error).message}`);
-        await route.abort("internetdisconnected");
-      }
-    });
+        try {
+          const allowInternal = internalOrigins.has(URL.parse(url)?.origin.toLowerCase() ?? "");
+          const entry = await cachedFetch(url, Boolean(opts.offline), stats, {
+            allowInternal,
+            budget: fetchBudget,
+            signal: hostAbort.signal,
+          });
+          try {
+            await route.fulfill({
+              status: entry.status,
+              contentType: entry.contentType,
+              body: entry.body,
+              headers: { "Access-Control-Allow-Origin": origin, "X-Content-Type-Options": "nosniff" },
+            });
+          } finally {
+            entry.release?.();
+          }
+        } catch (error) {
+          log(`asset unavailable: ${(error as Error).message}`);
+          await route.abort("internetdisconnected");
+        }
+      });
+    };
+    await wireContext(context);
     const openPage = async () => {
-      const page = await context.newPage();
+      const page = await context!.newPage();
       let initialLoadSeen = false;
       page.on("dialog", (dialog) => void dialog.dismiss().catch(() => {}));
       page.on("popup", (popup) => void popup.close().catch(() => {}));
@@ -1730,11 +1766,77 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
         return host.page;
       },
       async recover() {
-        // Abandon a page whose evaluation timed out: it may still be rendering.
+        // Abandon a page whose evaluation timed out: it may still be wedged in a tight JS loop.
+        // Bound both page replacement and teardown so a wedged Chromium process cannot hang past
+        // the CLI watchdog; fall back to SIGKILL + fresh browser relaunch if recovery stalls.
         const old = current;
-        host.page = current = await openPage();
+        revokeRenderPageToken(old);
+        const bounded = async <T>(p: Promise<T>, ms: number): Promise<{ ok: true; value: T } | { ok: false }> => {
+          let t: ReturnType<typeof setTimeout> | undefined;
+          try {
+            return await Promise.race([
+              p.then((value) => ({ ok: true as const, value })),
+              new Promise<{ ok: false }>((r) => {
+                t = setTimeout(() => r({ ok: false }), ms);
+              }),
+            ]);
+          } finally {
+            clearTimeout(t);
+          }
+        };
+        const closed = await bounded(old.close({ runBeforeUnload: false }).catch(() => {}), 3000);
+        const nextPage = closed.ok ? await bounded(openPage().catch(() => null), 10000) : { ok: false as const };
+        if (nextPage.ok && nextPage.value) {
+          host.page = current = nextPage.value;
+          used = false;
+          return;
+        }
+        // Browser/renderer wedged: kill Chromium and relaunch a clean browser context under a bounded timeout.
+        const killServer = (srv: BrowserServer | undefined) => {
+          try {
+            srv?.process().kill("SIGKILL");
+          } catch {
+            /* ignore */
+          }
+        };
+        killServer(chromiumServer);
+        chromiumServer = undefined;
+        browser = undefined;
+        context = undefined;
+        let pendingSrv: BrowserServer | undefined;
+        let timedOut = false;
+        const relaunchStep = (async () => {
+          const relaunched = await launchBrowser((srv) => {
+            pendingSrv = srv;
+            if (timedOut) killServer(srv);
+          });
+          if (timedOut) {
+            killServer(relaunched.srv);
+            return null;
+          }
+          await wireContext(relaunched.ctx);
+          if (timedOut) {
+            killServer(relaunched.srv);
+            return null;
+          }
+          chromiumServer = relaunched.srv;
+          browser = relaunched.b;
+          context = relaunched.ctx;
+          const freshPage = await openPage();
+          return freshPage;
+        })();
+        const relaunchRes = await bounded(relaunchStep, 20_000);
+        if (!relaunchRes.ok || !relaunchRes.value) {
+          timedOut = true;
+          killServer(pendingSrv);
+          killServer(chromiumServer);
+          chromiumServer = undefined;
+          browser = undefined;
+          context = undefined;
+          throw new Error("render host recovery timed out while relaunching Chromium");
+        }
+        host.page = current = relaunchRes.value;
         used = false;
-        await old.close({ runBeforeUnload: false }).catch(() => {});
       },
       close: shutdown,
     };

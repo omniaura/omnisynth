@@ -190,8 +190,15 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
     const text = await readBoundedResponseText(res, MAX_DITTO_API_RESPONSE_BYTES).catch(() => "");
     let detail = text;
     try {
-      const parsed = JSON.parse(text) as { message?: string; error?: { message?: string } | string };
-      detail = (typeof parsed.error === "object" ? parsed.error?.message : parsed.error) || parsed.message || text;
+      const parsed = JSON.parse(text) as { message?: unknown; error?: { message?: unknown } | unknown };
+      const errMsg =
+        typeof parsed.error === "string"
+          ? parsed.error
+          : parsed.error && typeof parsed.error === "object" && typeof (parsed.error as { message?: unknown }).message === "string"
+            ? ((parsed.error as { message: string }).message)
+            : undefined;
+      const msg = typeof parsed.message === "string" ? parsed.message : undefined;
+      detail = errMsg || msg || text;
     } catch {
       /* raw */
     }

@@ -257,14 +257,13 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
           revokeRenderPageToken(current.page);
           // Destroy the previous window BEFORE opening the replacement so a deferred infinite loop
           // in the old same-origin renderer process cannot hang `openPage()`.
+          destroy(old);
           try {
             current = await openPage();
           } catch (error) {
-            await host.recover();
+            await host.recover().catch(() => {});
             throw error;
           }
-          host.page = current.page;
-          current = await openPage();
           host.page = current.page;
         }
         used = true;

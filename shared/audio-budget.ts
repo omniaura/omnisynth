@@ -3230,17 +3230,22 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         configurable: false,
         writable: false,
         enumerable: cfdDesc.enumerable ?? true,
-          value(this: BaseAudioContext, wet: unknown = 0.5, time: unknown = 0.25, feedback: unknown = 0.5) {
+        value(this: BaseAudioContext, wet: unknown = 0.5, time: unknown = 0.25, feedback: unknown = 0.5) {
           if (guardedCreateDelay && origCreateGainFn) {
+            // Coerce and validate all AudioParam inputs BEFORE reserving DelayNode budget so
+            // invalid/non-finite arguments throw cleanly without leaking budget.
+            const wetNum = _MathAbs(_Number(wet));
+            const timeNum = _Number(time);
+            const fbNum = _MathMin(_MathAbs(_Number(feedback)), 0.995);
+            if (!_isFinite(wetNum) || !_isFinite(timeNum) || !_isFinite(fbNum)) {
+              throw new _TypeError("createFeedbackDelay requires finite numeric wet, time, and feedback arguments.");
+            }
             const delayNode = _ReflectApply(guardedCreateDelay, this, []) as DelayNode & {
               feedbackGain?: GainNode;
               feedback?: AudioParam;
               delayGain?: GainNode;
               start?: (t: number) => void;
             };
-            const wetNum = _MathAbs(_Number(wet));
-            const timeNum = _Number(time);
-            const fbNum = _MathMin(_MathAbs(_Number(feedback)), 0.995);
             const delayTimeParam = readParam(delayNode, origDelayTimeParamGet, "delayTime");
             setParamVal(delayTimeParam, timeNum);
             const feedbackGain = _ReflectApply(origCreateGainFn, this, []) as GainNode;

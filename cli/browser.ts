@@ -622,7 +622,20 @@ export function initScript(seed: number): string {
       if (normalized.length > seg) out += _reflectApply(_slice, normalized, [seg]);
       decommented = out;
     }
-    let importPos = _reflectApply(_indexOf, decommented, ["@import"]);
+    const findNextImport = (from) => {
+      let quote = 0;
+      for (let i = from; i < decommented.length; i++) {
+        const ch = _reflectApply(_charCodeAt, decommented, [i]);
+        if (quote) {
+          if (ch === quote) quote = 0;
+          continue;
+        }
+        if (ch === 0x22 || ch === 0x27) { quote = ch; continue; }
+        if (ch === 0x40 && _reflectApply(_indexOf, decommented, ["@import", i]) === i) return i;
+      }
+      return -1;
+    };
+    let importPos = findNextImport(0);
     while (importPos >= 0) {
       let stmtEnd = importPos + 7;
       let quote = 0;
@@ -641,7 +654,7 @@ export function initScript(seed: number): string {
       if (blobPos >= 0 && blobPos < stmtEnd) {
         throw new Error("@import with blob: URLs inside <style> is disabled in the render host.");
       }
-      importPos = _reflectApply(_indexOf, decommented, ["@import", stmtEnd > importPos + 7 ? stmtEnd : importPos + 7]);
+      importPos = findNextImport(stmtEnd > importPos + 7 ? stmtEnd : importPos + 7);
     }
   };
   const getParentElementSafe = (node) => {

@@ -1368,6 +1368,12 @@ describe("importSong validation", () => {
     const elapsedMs = performance.now() - t0;
     assert.equal(budget.remaining, 0, "lsystem must charge rewrite symbol work against EvolutionStepBudget (not just steps.length = 1)");
     assert.ok(elapsedMs < 200, `256 stacked lsystem ops under budget must complete rapidly (took ${elapsedMs.toFixed(1)} ms)`);
+    // Direct lsystem() calls hitting the aggregate 2048-char rule cap preserve unexpanded symbols instead of erasing them.
+    const capRules: Record<string, string> = {};
+    for (let i = 0; i < 8; i++) capRules[String(i)] = "0 ".repeat(128); // 8 * 256 = 2048 chars
+    capRules["."] = ". 0";
+    const capSteps = lsystem("C", "minor", "0 1 2 3 4 5 6 7 .", capRules, 1, 4, 2000);
+    assert.ok(capSteps.some((s) => s.rest), "rule truncated at aggregate char cap must preserve symbol as identity instead of erasing it");
 
     // 3. BLOCKED_PARAM_SEGMENTS blocks oscillator.phase, filter.rolloff, and exponent from runtime modulation,
     //    and ModMatrix.step() isolates a throwing handle.set() so later modulations still run.

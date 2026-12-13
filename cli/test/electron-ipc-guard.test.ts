@@ -9210,6 +9210,12 @@ test("Pass 36: worklet chained-ambiguous/multiline-init lexer, storageBuckets bl
     const budget = installAudioAllocationGuards({ maxSamples: 1_000_000 });
     lockWebAudioPrototypes();
     const ctx = new FakeBaseAudioContext(48000);
+    // Non-finite arguments must throw BEFORE reserving DelayNode budget.
+    assert.throws(() => ctx.createFeedbackDelay(Number.NaN, 0.25, 0.4), TypeError);
+    assert.equal(budget.liveSamples(), 0, "failed createFeedbackDelay must not leak delay budget");
+    // Omitted / partial arguments must use finite defaults cleanly.
+    const fdDefault = ctx.createFeedbackDelay();
+    assert.equal(fdDefault.delayTime.value, 0.25);
     const fd = ctx.createFeedbackDelay(0.5, 0.25, 0.4);
     assert.equal(Object.getPrototypeOf(fd), FakeDelayNode.prototype, "createFeedbackDelay must return plain DelayNode with sealed prototype");
     assert.equal(Object.getPrototypeOf(fd).constructor, globalThis.DelayNode, "DelayNode prototype constructor must be CappedDelayNode, never raw NativeDelayNode");

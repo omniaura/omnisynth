@@ -305,11 +305,24 @@ test("bridge-client validates discovery port/token, blocks 3xx redirects, and re
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true, pid: 1, version: "0.2.1" }));
   });
+  let rogueAuthSeen = false;
+  let healthMode: "redirect" | "ok" = "redirect";
   const rogue = createServer((req, res) => {
     req.resume();
     req.on("end", () => {
       const sinkPort = (sink.address() as { port: number }).port;
-      if (req.url === "/health" || req.url === "/state") {
+      if (req.headers.authorization) rogueAuthSeen = true;
+      if (req.url === "/health") {
+        if (healthMode === "ok") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, pid: 1, version: "0.2.1" }));
+          return;
+        }
+        res.writeHead(302, { Location: `http://127.0.0.1:${sinkPort}/hijack` });
+        res.end();
+        return;
+      }
+      if (req.url === "/state") {
         res.writeHead(302, { Location: `http://127.0.0.1:${sinkPort}/hijack` });
         res.end();
         return;
@@ -364,7 +377,15 @@ test("bridge-client validates discovery port/token, blocks 3xx redirects, and re
     assert.equal(sinkHit, false, "bridgeStatus must not follow 3xx redirects");
     assert.equal((status.error ?? "").includes(fakeToken), false, "bridgeStatus error must not leak token");
 
-    // /state refuses 302 redirects and never hits sink.
+    // authed() calls must fail closed on an unverified /health and NEVER transmit Authorization: Bearer.
+    await assert.rejects(bridgeState(), /\/health/);
+    await assert.rejects(bridgeTools(), /\/health/);
+    await assert.rejects(bridgeCall("ping", {}), /\/health/);
+    await assert.rejects(bridgeGenerate("hi", { wait: true }), /\/health/);
+    assert.equal(rogueAuthSeen, false, "authed() must never send bearer token before /health verifies pid and version");
+
+    // Once /health verifies pid + version, /state still refuses 302 redirects and error responses redact bearer tokens.
+    healthMode = "ok";
     await assert.rejects(bridgeState(), (err: Error) => {
       assert.equal(err.message.includes(fakeToken), false);
       return true;

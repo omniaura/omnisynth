@@ -1943,7 +1943,13 @@ export function hardenSuperdoughSoundMap(
       });
     }
   } else if (hapOptions !== undefined) {
-    state.hapOptions = hapOptions;
+    // Merge defensively so subsequent bank-load calls without `onVoiceHandle` cannot
+    // clobber an already-registered trusted voice-handle callback (polyphony enforcement).
+    state.hapOptions = {
+      ...state.hapOptions,
+      ...hapOptions,
+      onVoiceHandle: hapOptions.onVoiceHandle ?? state.hapOptions?.onVoiceHandle,
+    };
   }
 
   const current = soundMapObj.get();
@@ -3042,10 +3048,33 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     _ObjectPreventExtensions(proto);
   }
 
-  // Lock global `fetch` non-writable/non-configurable so untrusted code in persistent frames
-  // cannot hijack subsequent sample, soundfont, or worklet fetches across evaluations.
-  if (typeof target.fetch === "function") {
-    lockBuiltinDescriptor(target, "fetch");
+  // Lock global `fetch` and browser scheduler/clock globals non-writable/non-configurable so
+  // untrusted code in persistent desktop frames cannot hijack subsequent sample/soundfont/worklet
+  // fetches, suppress Cyclist/Superdough `clearInterval`/`clearTimeout` on `hush()`, hijack
+  // Hydra's `requestAnimationFrame` render loop, or tamper with `performance.now()`.
+  for (const gFn of [
+    "fetch",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    "clearInterval",
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
+    "queueMicrotask",
+  ] as const) {
+    if (typeof target[gFn] === "function") {
+      lockBuiltinDescriptor(target, gFn);
+    }
+  }
+  const perfObj = target.performance as object | undefined;
+  if (perfObj && typeof perfObj === "object") {
+    lockBuiltinDescriptor(target, "performance");
+    const perfProto = _ObjectGetPrototypeOf(perfObj) as object | null;
+    if (perfProto && perfProto !== objectProto) {
+      lockBuiltinDescriptor(perfProto, "now");
+      _ObjectPreventExtensions(perfProto);
+    }
+    lockBuiltinDescriptor(perfObj, "now");
   }
 
   for (const ctor of ctorsToSeal) {

@@ -164,19 +164,27 @@ function handleDeepLink(raw: string): void {
   win?.focus();
 }
 
-if (!cliMode && !app.requestSingleInstanceLock()) app.quit();
-app.on("second-instance", (_e, argv) => {
-  const link = argv.find((a) => a.startsWith(`${PROTOCOL}://`));
-  if (link) handleDeepLink(link);
-  if (win) {
-    if (win.isMinimized()) win.restore();
-    win.focus();
-  }
-});
-app.on("open-url", (e, url) => {
-  e.preventDefault();
-  handleDeepLink(url);
-});
+const hasSingleInstanceLock = cliMode || app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  app.quit();
+} else if (cliMode) {
+  app.commandLine.appendSwitch("dns-prefetch-disable");
+  app.commandLine.appendSwitch("disable-background-networking");
+}
+if (hasSingleInstanceLock) {
+  app.on("second-instance", (_e, argv) => {
+    const link = argv.find((a) => a.startsWith(`${PROTOCOL}://`));
+    if (link) handleDeepLink(link);
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.focus();
+    }
+  });
+  app.on("open-url", (e, url) => {
+    e.preventDefault();
+    handleDeepLink(url);
+  });
+}
 
 function createWindow(): void {
   win = new BrowserWindow({
@@ -631,8 +639,9 @@ app.on("web-contents-created", (_event, contents) => {
   contents.setWindowOpenHandler(() => ({ action: "deny" }));
 });
 
-if (!cliMode) registerIpc();
+if (hasSingleInstanceLock && !cliMode) registerIpc();
 
+if (hasSingleInstanceLock) {
 app.whenReady().then(async () => {
   if (cliMode) return;
   // Deny browser permission, hardware device, display-capture, and Bluetooth prompts by default.
@@ -745,3 +754,4 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 app.on("before-quit", () => bridge.stop());
+}

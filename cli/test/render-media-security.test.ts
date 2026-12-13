@@ -1958,3 +1958,19 @@ test("long low-sample-rate WAV duration caps bound integratedLoudness/loudnessSt
   assert.ok(stats.momentaryMaxLufs !== null && Number.isFinite(stats.momentaryMaxLufs));
   assert.ok(MAX_LOUDNESS_BLOCKS === MAX_LOUDNESS_STEPS);
 });
+
+test("lowHitPitches caps 16K FFT count per stem on long low-sample-rate impulse trains", async () => {
+  const { lowHitPitches } = await import("../mixcheck.ts");
+  const sr = 1000;
+  const seconds = 120;
+  const x = new Float32Array(sr * seconds);
+  // Create ~600 low-frequency bursts (every 200 ms) at 80 Hz.
+  for (let hit = 0; hit < 600; hit++) {
+    const start = hit * 200;
+    for (let i = 0; i < 120 && start + i < x.length; i++) {
+      x[start + i] = Math.sin((2 * Math.PI * 80 * i) / sr) * (1 - i / 120);
+    }
+  }
+  const pitches = lowHitPitches(x, sr);
+  assert.ok(pitches.length > 0 && pitches.length <= 250, `expected <= 250 lowHitPitches FFTs, got ${pitches.length}`);
+});

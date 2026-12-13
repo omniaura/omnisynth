@@ -819,12 +819,18 @@ async function tryLoadBanks(banks: string[]): Promise<string | null> {
 
 const loadBankSamples = wrapStrudelSamples(webaudio.samples as (...args: unknown[]) => unknown, {
   getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
-  hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+  hapOptions: {
+    getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+    onVoiceHandle: captureTrustedVoiceHandle,
+  },
   fetchRemoteSampleMapJson: true,
 });
 const loadBankAlias = wrapStrudelAliasBank(webaudio.aliasBank as (...args: unknown[]) => unknown, {
   getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
-  hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+  hapOptions: {
+    getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+    onVoiceHandle: captureTrustedVoiceHandle,
+  },
   fetchRemoteAliasJson: true,
 });
 const loadedBanks = new _Set<string>();

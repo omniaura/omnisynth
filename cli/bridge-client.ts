@@ -190,9 +190,38 @@ export async function bridgeStatus(): Promise<BridgeStatus> {
   }
 }
 
+async function verifyBridgeHealth(d: Discovery): Promise<void> {
+  const redact = (text: string) => redactSecrets(text, d.token);
+  let res: { status: number; text: string };
+  try {
+    res = await requestLocalBridge({
+      port: d.port,
+      method: "GET",
+      path: "/health",
+      timeoutMs: 5000,
+      maxBytes: MAX_BRIDGE_HEALTH_BYTES,
+    });
+  } catch (error) {
+    throw new Error(`OmniSynth bridge on port ${d.port} did not answer /health (${redact((error as Error).message)}); the app may have quit.`);
+  }
+  let rawHealth: unknown;
+  try {
+    rawHealth = JSON.parse(res.text);
+  } catch {
+    rawHealth = {};
+  }
+  const health = rawHealth && typeof rawHealth === "object" && !Array.isArray(rawHealth) ? (rawHealth as Record<string, unknown>) : {};
+  const ok = res.status >= 200 && res.status < 300;
+  const verified = ok && health.ok === true && health.pid === d.pid && typeof health.version === "string" && health.version === d.version;
+  if (!verified) {
+    throw new Error(`OmniSynth bridge health check failed on port ${d.port} (HTTP ${res.status}); refusing to send credentials to an unverified listener.`);
+  }
+}
+
 async function authed<T>(method: "GET" | "POST", path: string, body?: unknown, timeoutMs = 120_000): Promise<{ status: number; body: T; redact: (text: string) => string }> {
   const d = readDiscovery();
   if (!d) throw new Error("OmniSynth is not running (no bridge discovery file). Open the app first.");
+  await verifyBridgeHealth(d);
   const redact = (text: string) => redactSecrets(text, d.token);
   let res: { status: number; text: string };
   try {

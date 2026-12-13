@@ -51,8 +51,16 @@ export const BLOCKED_SANDBOX_TAGS: ReadonlySet<string> = new Set([
   "fencedframe",
 ]);
 
+// Also block DOM insertion of `<link>` elements (which trigger dns-prefetch/preconnect resource hints
+// outside CSP and Fetch/route interception) while allowing Vite's modulepreload feature-detect
+// `document.createElement("link").relList.supports("modulepreload")` to succeed without insertion.
+export const BLOCKED_SANDBOX_INSERTION_TAGS: ReadonlySet<string> = new Set([
+  ...BLOCKED_SANDBOX_TAGS,
+  "link",
+]);
+
 const BLOCKED_TAG_SELECTOR =
-  "iframe,frame,object,embed,portal,fencedframe,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME";
+  "iframe,frame,object,embed,portal,fencedframe,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,LINK";
 
 export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "RTCPeerConnection",
@@ -783,6 +791,12 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
 
   // Defense in depth: block inserting any blocked element (or fragment/subtree containing one) into the DOM
   // so no child browsing context (`window[0]`) can ever be created even if a detached element were obtained.
+  const isBlockedInsertionTag = (tagName: unknown): boolean => {
+    const lower = _ReflectApply(_StringToLowerCase, _String(tagName), []) as string;
+    const colon = _ReflectApply(_StringLastIndexOf, lower, [":"]) as number;
+    const local = colon >= 0 ? (_ReflectApply(_StringSlice, lower, [colon + 1]) as string) : lower;
+    return _ReflectApply(_SetHas, BLOCKED_SANDBOX_INSERTION_TAGS, [local]) as boolean;
+  };
   const assertNoBlockedNode = (candidate: unknown): void => {
     if (!origNodeTypeGet || !candidate || typeof candidate !== "object") return;
     let nodeType: unknown = 0;
@@ -794,7 +808,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     if (nodeType === 1) {
       if (origElementLocalNameGet) {
         const local = _String(_ReflectApply(origElementLocalNameGet, candidate, []));
-        if (isBlockedSandboxTag(local)) {
+        if (isBlockedInsertionTag(local)) {
           throw new _Error(`Inserting <${local}> elements is disabled in ${label}.`);
         }
       }

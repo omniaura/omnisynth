@@ -1765,3 +1765,50 @@ export function isAllowedDesktopWindowOpen(
   }
   return true;
 }
+
+function ownNonEmptyString(obj: Record<string, unknown> | undefined, key: string): string | undefined {
+  if (!obj || !Object.hasOwn(obj, key)) return undefined;
+  const val = obj[key];
+  return typeof val === "string" && val.length > 0 ? val : undefined;
+}
+
+/**
+ * Resolve Claude Code gateway credentials from a single source (either both from the login
+ * environment or both from one read of `~/.claude/settings.json`), never mixing a gateway URL
+ * from one source with a token from another and never sending `ANTHROPIC_API_KEY` to arbitrary
+ * third-party or plaintext gateways.
+ */
+export function resolveClaudeCodeGateway(
+  env: NodeJS.ProcessEnv,
+  settingsEnv: Record<string, unknown> | undefined,
+): { baseUrl?: string; token?: string; defaultModel?: string } {
+  const envBase = typeof env.ANTHROPIC_BASE_URL === "string" && env.ANTHROPIC_BASE_URL.length > 0 ? env.ANTHROPIC_BASE_URL : undefined;
+  if (envBase) {
+    const envToken = typeof env.ANTHROPIC_AUTH_TOKEN === "string" && env.ANTHROPIC_AUTH_TOKEN.length > 0 ? env.ANTHROPIC_AUTH_TOKEN : undefined;
+    const envModel = typeof env.ANTHROPIC_MODEL === "string" && env.ANTHROPIC_MODEL.length > 0 ? env.ANTHROPIC_MODEL : undefined;
+    return { baseUrl: envBase, token: envToken, defaultModel: envModel };
+  }
+  const settingsBase = ownNonEmptyString(settingsEnv, "ANTHROPIC_BASE_URL");
+  if (settingsBase) {
+    return {
+      baseUrl: settingsBase,
+      token: ownNonEmptyString(settingsEnv, "ANTHROPIC_AUTH_TOKEN"),
+      defaultModel: ownNonEmptyString(settingsEnv, "ANTHROPIC_MODEL"),
+    };
+  }
+  return {};
+}
+
+/**
+ * Only default Codex's missing `env_key` to `OPENAI_API_KEY` for OpenAI's official HTTPS API host.
+ * Custom gateways without an explicit `env_key` must not silently receive `OPENAI_API_KEY`.
+ */
+export function resolveCodexEnvKeyName(baseUrl: string | undefined, envKey: string | undefined): string | undefined {
+  if (envKey) return envKey;
+  if (!baseUrl) return undefined;
+  const parsed = URL.parse(baseUrl);
+  if (parsed && parsed.protocol === "https:" && parsed.hostname.toLowerCase() === "api.openai.com") {
+    return "OPENAI_API_KEY";
+  }
+  return undefined;
+}

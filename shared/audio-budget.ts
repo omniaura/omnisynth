@@ -2798,7 +2798,10 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const sanitizeAudioNodeOptions = (rec: Record<string, unknown>, clean: Record<string, unknown>): number | undefined => {
     let chCount: number | undefined;
     if (rec.channelCount !== undefined) {
-      chCount = _Number(rec.channelCount);
+      // Per WebIDL, AudioNodeOptions.channelCount is `unsigned long` (ToUint32); normalize before
+      // budget calculation and native forwarding so negative values cannot wrap to 32 channels.
+      const raw = _Number(rec.channelCount);
+      chCount = _isFinite(raw) ? raw >>> 0 : raw;
       clean.channelCount = chCount;
     }
     if (rec.channelCountMode !== undefined) clean.channelCountMode = _String(rec.channelCountMode);
@@ -2897,7 +2900,9 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             _ReflectApply(origSet, this, [value]);
             return;
           }
-          const cc = _Number(value);
+          const rawCc = _Number(value);
+          // Per WebIDL, AudioNode.channelCount is `unsigned long` (ToUint32).
+          const cc = _isFinite(rawCc) ? rawCc >>> 0 : rawCc;
           const nextSamples = computeDelaySamples(meta.maxDelayTime, meta.sampleRate, cc, meta.channelCountMode);
           const update = budget.prepareObjectUpdate(this, nextSamples, "DelayNode");
           try {

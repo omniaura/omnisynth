@@ -19,7 +19,7 @@ import {
   DEFAULT_SESSION_MAX_REQUESTS,
 } from "../shared/net.ts";
 import { cachedFetch, MAX_CACHE_STATS_ENTRIES, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
-import { ensureRenderPage, initScript, isAllowedRenderNavUrl, registerRenderPageToken, serve, type HostOptions, type RenderHost, type RenderPage } from "./browser.ts";
+import { ensureRenderPage, initScript, isAllowedRenderNavUrl, registerRenderPageToken, revokeRenderPageToken, serve, type HostOptions, type RenderHost, type RenderPage } from "./browser.ts";
 
 const ALLOWED_RENDER_REQUEST_SCHEMES = new Set(["http:", "https:", "data:", "blob:", "about:"]);
 
@@ -165,22 +165,44 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     win.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
     win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     win.webContents.on("will-attach-webview", (event) => event.preventDefault());
+    let initialLoadCompleted = false;
+    let boundPage: RenderPage | null = null;
+    const teardownOnNav = () => {
+      if (boundPage) revokeRenderPageToken(boundPage);
+      if (!win.isDestroyed()) win.destroy();
+    };
     win.webContents.on("will-navigate", (event, navUrl) => {
-      if (!isAllowedRenderNavUrl(navUrl, origin)) event.preventDefault();
+      if (initialLoadCompleted || !isAllowedRenderNavUrl(navUrl, origin)) {
+        event.preventDefault();
+        if (initialLoadCompleted) teardownOnNav();
+      }
     });
     win.webContents.on("will-redirect", (event, navUrl) => {
-      if (!isAllowedRenderNavUrl(navUrl, origin)) event.preventDefault();
+      if (initialLoadCompleted || !isAllowedRenderNavUrl(navUrl, origin)) {
+        event.preventDefault();
+        if (initialLoadCompleted) teardownOnNav();
+      }
     });
     // Electron's `will-frame-navigate` delivers a single Event<WebContentsWillFrameNavigateEventParams> object (`details.url` + `details.preventDefault()`).
     win.webContents.on("will-frame-navigate", (details) => {
-      if (!details.isMainFrame || !isAllowedRenderNavUrl(details.url, origin)) details.preventDefault();
+      if (initialLoadCompleted || !details.isMainFrame || !isAllowedRenderNavUrl(details.url, origin)) {
+        details.preventDefault();
+        if (initialLoadCompleted) teardownOnNav();
+      }
+    });
+    win.webContents.on("did-navigate", (_event, navUrl) => {
+      if (initialLoadCompleted || !isAllowedRenderNavUrl(navUrl, origin)) {
+        teardownOnNav();
+      }
     });
     win.webContents.on("console-message", (event) => {
       const e = event as unknown as { level?: string; message?: string };
       if (e.level === "error") log(`page error: ${e.message ?? ""}`);
     });
     await win.loadURL(`${origin}/index.html`);
+    initialLoadCompleted = true;
     const page = evaluator(win);
+    boundPage = page;
     const deadline = Date.now() + 30000;
     while ((await win.webContents.executeJavaScript("document.title", true)) !== "omnisynth-render-ready") {
       if (Date.now() > deadline) throw new Error("render page did not become ready within 30 s");

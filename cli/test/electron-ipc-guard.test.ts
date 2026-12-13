@@ -8483,90 +8483,95 @@ test("worklet guard rewrites hashbang+U+2028/U+2029 imports, audio-budget enforc
   assert.match(pRun.stdout, /CANCEL_AND_HOLD_OK/);
 
   // 4. Sibling DOM ops (before/after/replaceWith) on a DocumentFragment child must still validate moved-out <style> text nodes.
-  const frameSandboxUrl = pathToFileURL(resolve(process.cwd(), "shared", "frame-sandbox.ts")).href;
-  const fragScript = `
-    import assert from "node:assert/strict";
-    class FakeNode {
-      constructor(nodeType, tagName = "", data = "") {
-        this._nodeType = nodeType;
-        this._tagName = tagName;
-        this._data = data;
-        this._parentNode = null;
-        this._children = [];
-      }
-      get nodeType() { return this._nodeType; }
-      get tagName() { return this._tagName; }
-      get parentNode() { return this._parentNode; }
-      get parentElement() { return this._parentNode && this._parentNode._nodeType === 1 ? this._parentNode : null; }
-      get firstChild() { return this._children[0] ?? null; }
-      get nextSibling() {
-        if (!this._parentNode) return null;
-        const idx = this._parentNode._children.indexOf(this);
-        return idx >= 0 ? (this._parentNode._children[idx + 1] ?? null) : null;
-      }
-      get textContent() { return this._nodeType === 3 ? this._data : this._children.map((c) => c.textContent).join(""); }
-      set textContent(v) { this._data = String(v); }
-      get nodeValue() { return this._nodeType === 3 ? this._data : null; }
-      set nodeValue(v) { this._data = String(v); }
-      appendChild(child) {
-        if (child._parentNode) {
-          const i = child._parentNode._children.indexOf(child);
-          if (i >= 0) child._parentNode._children.splice(i, 1);
-        }
-        child._parentNode = this;
-        this._children.push(child);
-        return child;
-      }
+  // Run in-process (matching lines 4187, 5323, 5527) so Node 22 subprocess startup never races with
+  // installUntrustedFrameSandbox disabling globalThis.WebAssembly before lazy undici init.
+  class FakeFragNode {
+    _nodeType: number;
+    _tagName: string;
+    _data: string;
+    _parentNode: FakeFragNode | null = null;
+    _children: FakeFragNode[] = [];
+    constructor(nodeType: number, tagName = "", data = "") {
+      this._nodeType = nodeType;
+      this._tagName = tagName;
+      this._data = data;
     }
-    class FakeCharacterData extends FakeNode {
-      get data() { return this._data; }
-      set data(v) { this._data = String(v); }
-      after(...nodes) {
-        if (!this._parentNode) return;
-        for (const n of nodes) this._parentNode.appendChild(n);
-      }
-      before(...nodes) { this.after(...nodes); }
-      replaceWith(...nodes) { this.after(...nodes); }
+    get nodeType() { return this._nodeType; }
+    get tagName() { return this._tagName; }
+    get parentNode() { return this._parentNode; }
+    get parentElement(): FakeFragNode | null { return this._parentNode && this._parentNode._nodeType === 1 ? this._parentNode : null; }
+    get firstChild(): FakeFragNode | null { return this._children[0] ?? null; }
+    get nextSibling(): FakeFragNode | null {
+      if (!this._parentNode) return null;
+      const idx = this._parentNode._children.indexOf(this);
+      return idx >= 0 ? (this._parentNode._children[idx + 1] ?? null) : null;
     }
-    class FakeElement extends FakeNode {
-      get localName() { return this._tagName.toLowerCase(); }
-      after(...nodes) {
-        if (!this._parentNode) return;
-        for (const n of nodes) this._parentNode.appendChild(n);
+    get textContent(): string { return this._nodeType === 3 ? this._data : this._children.map((c) => c.textContent).join(""); }
+    set textContent(v: string) { this._data = String(v); }
+    get nodeValue(): string | null { return this._nodeType === 3 ? this._data : null; }
+    set nodeValue(v: string | null) { this._data = String(v); }
+    appendChild(child: FakeFragNode) {
+      if (child._parentNode) {
+        const i = child._parentNode._children.indexOf(child);
+        if (i >= 0) child._parentNode._children.splice(i, 1);
       }
-      before(...nodes) { this.after(...nodes); }
-      replaceWith(...nodes) { this.after(...nodes); }
+      child._parentNode = this;
+      this._children.push(child);
+      return child;
     }
-    globalThis.Node = FakeNode;
-    globalThis.CharacterData = FakeCharacterData;
-    globalThis.Element = FakeElement;
-    const { installUntrustedFrameSandbox } = await import(${JSON.stringify(frameSandboxUrl)});
-    installUntrustedFrameSandbox({ label: "test" });
+  }
+  class FakeFragCharacterData extends FakeFragNode {
+    get data() { return this._data; }
+    set data(v: string) { this._data = String(v); }
+    after(...nodes: FakeFragNode[]) {
+      if (!this._parentNode) return;
+      for (const n of nodes) this._parentNode.appendChild(n);
+    }
+    before(...nodes: FakeFragNode[]) { this.after(...nodes); }
+    replaceWith(...nodes: FakeFragNode[]) { this.after(...nodes); }
+  }
+  class FakeFragElement extends FakeFragNode {
+    get localName() { return this._tagName.toLowerCase(); }
+    after(...nodes: FakeFragNode[]) {
+      if (!this._parentNode) return;
+      for (const n of nodes) this._parentNode.appendChild(n);
+    }
+    before(...nodes: FakeFragNode[]) { this.after(...nodes); }
+    replaceWith(...nodes: FakeFragNode[]) { this.after(...nodes); }
+  }
+  const gDom = globalThis as Record<string, unknown>;
+  const savedDom = { Node: gDom.Node, CharacterData: gDom.CharacterData, Element: gDom.Element };
+  try {
+    Object.defineProperty(globalThis, "Node", { value: FakeFragNode, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "CharacterData", { value: FakeFragCharacterData, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "Element", { value: FakeFragElement, configurable: true, writable: true });
+    installUntrustedFrameSandbox({ label: "test-frag-sibling" });
     const png16k = Buffer.from([
       0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
       0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
       0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x40, 0x00,
       0x08, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ]).toString("base64");
-    const style = new FakeElement(1, "STYLE");
-    const t1 = new FakeCharacterData(3, "", 'body{background:url("da');
-    const t2 = new FakeCharacterData(3, "", "SPLIT");
-    const t3 = new FakeCharacterData(3, "", 'ta:image/png;base64,' + png16k + '")}');
+    const style = new FakeFragElement(1, "STYLE");
+    const t1 = new FakeFragCharacterData(3, "", 'body{background:url("da');
+    const t2 = new FakeFragCharacterData(3, "", "SPLIT");
+    const t3 = new FakeFragCharacterData(3, "", `ta:image/png;base64,${png16k}")}`);
     style.appendChild(t1);
     style.appendChild(t2);
     style.appendChild(t3);
-    const frag = new FakeNode(11);
-    const dummy = new FakeElement(1, "DIV");
+    const frag = new FakeFragNode(11);
+    const dummy = new FakeFragElement(1, "DIV");
     frag.appendChild(dummy);
     assert.equal(dummy.parentElement, null);
     assert.throws(() => dummy.after(t2), /HTMLStyleElement CSS rejected/);
     assert.throws(() => dummy.before(t2), /HTMLStyleElement CSS rejected/);
     assert.throws(() => dummy.replaceWith(t2), /HTMLStyleElement CSS rejected/);
-    console.log("FRAG_SIBLING_OK");
-  `;
-  const fRun = spawnSync(process.execPath, ["--input-type=module", "-e", fragScript], { encoding: "utf8", timeout: 15000 });
-  assert.equal(fRun.status, 0, `DocumentFragment sibling style test failed:\n${fRun.stderr}`);
-  assert.match(fRun.stdout, /FRAG_SIBLING_OK/);
+  } finally {
+    for (const [k, v] of Object.entries(savedDom)) {
+      if (v === undefined) delete gDom[k];
+      else Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
+    }
+  }
 
   // Also verify cli/browser.ts initScript mirrors getParentNodeSafe(this) for isSiblingOp.
   const browserSrc = readFileSync(resolve(process.cwd(), "cli", "browser.ts"), "utf8");

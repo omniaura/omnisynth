@@ -1952,9 +1952,9 @@ export function inspectEncodedImageDimensions(
           if (len < 14 || buf[start] !== 0) return false;
           const fieldLen32 = (buf[start + 1] & 1) !== 0;
           if (fieldLen32) {
-            if (len < 18) return false;
-            const ow = imgU32be(buf, start + 10);
-            const oh = imgU32be(buf, start + 14);
+            if (len < 26) return false;
+            const ow = imgU32be(buf, start + 18);
+            const oh = imgU32be(buf, start + 22);
             if (ow < 1 || oh < 1) return false;
             maxW = _MathMax(maxW, ow);
             maxH = _MathMax(maxH, oh);

@@ -203,6 +203,7 @@ export function softClip(channels: Float32Array[], thresholdDb: number, ceilingD
       const s = ch[i];
       if (!Number.isFinite(s)) {
         ch[i] = 0;
+        if (chGains) chGains[i] = 0;
         continue;
       }
       const a = Math.abs(s);

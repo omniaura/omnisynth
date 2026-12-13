@@ -74,6 +74,27 @@ async function generate(args: BridgeGenerateArgs, via: "bridge" | "deep link"): 
   return { summary: result.summary, state: compactState(engine.getState()) };
 }
 
+/** Maximum concurrent/queued external `omnisynth://generate` deep-link requests in the renderer. */
+export const MAX_QUEUED_DEEP_LINK_GENERATES = 1;
+
+/** Guard against unbounded deep-link consent dialog queueing on the shared bridge queue. */
+export function createDeepLinkQueueGuard(maxQueued = MAX_QUEUED_DEEP_LINK_GENERATES) {
+  let pending = 0;
+  return {
+    tryAcquire(): (() => void) | null {
+      if (pending >= maxQueued) return null;
+      pending++;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        pending = Math.max(0, pending - 1);
+      };
+    },
+    pendingCount: () => pending,
+  };
+}
+
 /** Bridge edits run one at a time: two calls must not interleave on the shared engine across awaits. */
 let bridgeQueue: Promise<unknown> = Promise.resolve();
 function serialize<T>(work: () => Promise<T>): Promise<T> {
@@ -85,6 +106,7 @@ function serialize<T>(work: () => Promise<T>): Promise<T> {
 export function installBridgeHandlers(): () => void {
   const b = desktopBridge();
   if (!b) return () => {};
+  const deepLinkGuard = createDeepLinkQueueGuard();
   const offCall = b.bridge.onCall(async (call: BridgeCall) => {
     switch (call.kind) {
       case "tools":
@@ -127,9 +149,16 @@ export function installBridgeHandlers(): () => void {
     }
   });
   const offGenerate = b.bridge.onGenerateRequest((args) => {
+    const release = deepLinkGuard.tryAcquire();
+    if (!release) {
+      store.showToast("Another deep-link generation request is already pending in OmniSynth.");
+      return;
+    }
     store.setComposerOpen(true);
     // Serialize with bridge edits and other external generate requests.
-    void serialize(() => generate(args, "deep link")).catch((err) => store.showToast((err as Error).message));
+    void serialize(() => generate(args, "deep link"))
+      .catch((err) => store.showToast((err as Error).message))
+      .finally(release);
   });
   return () => {
     offCall();

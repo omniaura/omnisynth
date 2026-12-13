@@ -17,6 +17,7 @@ import {
   buildBudgetedHttpsResponse,
   claimDroppedGrants,
   classifyDesktopHttpsRequest,
+  createDeepLinkRateLimiter,
   createPinnedHttpsBudget,
   extractBundledCliArgs,
   fetchPinnedPublicHttps,
@@ -130,6 +131,7 @@ const bridge = new Bridge({
 });
 /** A deep-link job that arrived before the renderer finished loading. */
 const pendingGenerate: Array<{ prompt: string; mode?: "new" | "iterate"; source?: string }> = [];
+const deepLinkRateLimiter = createDeepLinkRateLimiter();
 
 // omnisynth://generate?prompt=...&mode=new — Ditto Desktop and the shell can open the app with a job.
 const PROTOCOL = "omnisynth";
@@ -143,10 +145,13 @@ function handleDeepLink(raw: string): void {
   if (qaUserData || cliMode) return;
   const args = parseGenerateDeepLink(raw, PROTOCOL);
   if (!args) return;
+  if (!deepLinkRateLimiter.allow()) return;
   if (win && !win.isDestroyed() && !win.webContents.isLoading()) {
     win.webContents.send(IPC.bridgeGenerateRequest, args);
   } else if (pendingGenerate.length < MAX_PENDING_GENERATE) {
     pendingGenerate.push(args);
+  } else {
+    return;
   }
   win?.show();
   win?.focus();

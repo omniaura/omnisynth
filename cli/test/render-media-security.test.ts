@@ -9,7 +9,7 @@ import { test } from "node:test";
 import type { SongFile } from "../../src/engine/engine.ts";
 import { analyzePcm, decodeAudioFile, FFMPEG_ALLOWED_INPUT_FORMATS, readWavHeader } from "../analyze.ts";
 import { fetchChannels, type RenderHost, type RenderPage } from "../browser.ts";
-import { integratedLoudness, limit } from "../dsp.ts";
+import { integratedLoudness, limit, MAX_LOUDNESS_BLOCKS } from "../dsp.ts";
 import { buildEvaluatorScript, isAllowedRenderRequestUrl } from "../electron-host.ts";
 import { writeOutputFileAtomic } from "../fs-safe.ts";
 import { encodeClip, parseCritique, readGeminiKey, validateGeminiBase } from "../listen.ts";
@@ -18,7 +18,7 @@ import { eqFilters, exciter, master, multiband } from "../master.ts";
 import { mixcheck, stemPaths } from "../mixcheck.ts";
 import { directiveMix, parseMixConfig } from "../mixchain.ts";
 import { estimateTempo } from "../music-features.ts";
-import { phoneProfile } from "../phone.ts";
+import { phoneCommand, phoneProfile } from "../phone.ts";
 import {
   checkStrudel,
   directiveIntent,
@@ -35,7 +35,17 @@ import {
   withWatchdog,
 } from "../render.ts";
 import { resolveBanks } from "../samples.ts";
-import { butterworthQs, detectOnsets, loudnessStats, MAX_RMS_ENVELOPE_STEPS, rmsEnvelope, windowGrid } from "../spectrum.ts";
+import {
+  butterworthQs,
+  detectOnsets,
+  loudnessStats,
+  MAX_LOUDNESS_STEPS,
+  MAX_RMS_ENVELOPE_STEPS,
+  MAX_SPECTRAL_FRAMES,
+  rmsEnvelope,
+  spectralFrames,
+  windowGrid,
+} from "../spectrum.ts";
 import { decodeWav, encodeWav } from "../wav.ts";
 
 function makeTempDir(prefix: string): string {
@@ -1832,4 +1842,39 @@ test("low-sample-rate WAV K-weighting stays finite, rmsEnvelope/detectOnsets/dou
   assert.match(mainSrc, /withWatchdog\(invokeRender\(host\.page,\s*"listSounds"/);
   assert.match(mainSrc, /withWatchdog\(invokeRender\(host\.page,\s*"toneInstruments"/);
   assert.match(composeSrc, /withWatchdog\(invokeRender\(host\.page,\s*"toneInstruments"/);
+});
+
+test("long low-sample-rate WAV duration caps bound integratedLoudness/loudnessStats/spectralFrames/phoneCommand/multiband/exciter and streaming multiband matches block boundaries", () => {
+  // 1. Multi-hour low-sample-rate fake channel lengths fail closed immediately before allocating buffers.
+  const huge1k = { length: (MAX_LOUDNESS_STEPS + 100) * 100 } as unknown as Float32Array; // > 4 hours @ 1000 Hz
+  assert.throws(() => integratedLoudness([huge1k], 1000), /maximum loudness analysis budget/i);
+  assert.throws(() => loudnessStats([huge1k], 1000), /maximum/i);
+  assert.throws(() => phoneCommand("huge.wav", [huge1k], 1000, "out.wav", "iphone"), /maximum/i);
+
+  const hugeFrames = { length: (MAX_SPECTRAL_FRAMES + 5) * 2048 } as unknown as Float32Array;
+  assert.throws(() => spectralFrames([hugeFrames], 48000), /frame count .* exceeds maximum/i);
+
+  const hugeSteps = { length: (MAX_RMS_ENVELOPE_STEPS + 10) * 5 } as unknown as Float32Array;
+  assert.throws(() => multiband([hugeSteps], 1000), /exceeds maximum multiband analysis budget/i);
+  assert.throws(() => exciter([huge1k], 1000), /exceeds maximum exciter analysis budget/i);
+
+  // 2. Streaming block-wise multiband (>65,536 samples to cross block boundaries) and O(N) loudnessStats
+  // produce finite, accurate results on mono inputs without 5x-6x buffer amplification.
+  const sr = 48000;
+  const len = 80_000; // crosses SPLIT4_BLOCK_SAMPLES = 65536
+  const monoSig = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    const env = i > 40_000 && i < 50_000 ? 0.8 : 0.15;
+    monoSig[i] = env * (Math.sin((2 * Math.PI * 80 * i) / sr) + 0.5 * Math.sin((2 * Math.PI * 3000 * i) / sr));
+  }
+  const mb = multiband([monoSig], sr);
+  assert.ok(Number.isFinite(mb.lowDb) && mb.lowDb >= 0);
+  assert.ok(Number.isFinite(mb.presenceDb) && mb.presenceDb >= 0);
+  assert.ok(monoSig.every((v) => Number.isFinite(v)), "streaming multiband output must remain finite across block boundaries");
+
+  const stats = loudnessStats([monoSig], sr);
+  assert.ok(Number.isFinite(stats.integratedLufs) && stats.integratedLufs < 0);
+  assert.ok(Number.isFinite(stats.lra) && stats.lra >= 0);
+  assert.ok(stats.momentaryMaxLufs !== null && Number.isFinite(stats.momentaryMaxLufs));
+  assert.ok(MAX_LOUDNESS_BLOCKS === MAX_LOUDNESS_STEPS);
 });

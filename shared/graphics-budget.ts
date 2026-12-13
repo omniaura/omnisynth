@@ -1715,14 +1715,18 @@ export function extractCssDataUrls(cssText: string): string[] {
       while (i < rawLen) {
         const ch = _ReflectApply(_StringCharCodeAt, cssText, [i]) as number;
         if (ch === 0x5c) {
-          i += 2;
-          if (
-            i - 1 < rawLen &&
-            (_ReflectApply(_StringCharCodeAt, cssText, [i - 1]) as number) === 0x0d &&
-            i < rawLen &&
-            (_ReflectApply(_StringCharCodeAt, cssText, [i]) as number) === 0x0a
-          ) {
+          if (i + 1 >= rawLen) {
             i++;
+            break;
+          }
+          const nextCh = _ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number;
+          if (nextCh === 0x0d) {
+            i += 2;
+            if (i < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [i]) as number) === 0x0a) i++;
+          } else if (nextCh === 0x0a || nextCh === 0x0c) {
+            i += 2;
+          } else {
+            i = readCssEscape(i).next;
           }
           continue;
         }
@@ -1772,7 +1776,16 @@ export function extractCssDataUrls(cssText: string): string[] {
             while (j < rawLen) {
               const ch = _ReflectApply(_StringCharCodeAt, cssText, [j]) as number;
               if (ch === 0x5c) {
-                j += 2;
+                if (j + 1 >= rawLen) {
+                  j++;
+                  break;
+                }
+                const nextCh = _ReflectApply(_StringCharCodeAt, cssText, [j + 1]) as number;
+                if (nextCh === 0x0a || nextCh === 0x0c || nextCh === 0x0d) {
+                  j++;
+                } else {
+                  j = readCssEscape(j).next;
+                }
                 continue;
               }
               if (ch === 0x29) break;
@@ -1971,14 +1984,18 @@ function stripCssComments(cssText: string): string {
       while (i < len) {
         const sc = _ReflectApply(_StringCharCodeAt, cssText, [i]) as number;
         if (sc === 0x5c) {
-          i += 2;
-          if (
-            i - 1 < len &&
-            (_ReflectApply(_StringCharCodeAt, cssText, [i - 1]) as number) === 0x0d &&
-            i < len &&
-            (_ReflectApply(_StringCharCodeAt, cssText, [i]) as number) === 0x0a
-          ) {
+          if (i + 1 >= len) {
             i++;
+            break;
+          }
+          const nextCh = _ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number;
+          if (nextCh === 0x0d) {
+            i += 2;
+            if (i < len && (_ReflectApply(_StringCharCodeAt, cssText, [i]) as number) === 0x0a) i++;
+          } else if (nextCh === 0x0a || nextCh === 0x0c) {
+            i += 2;
+          } else {
+            i = readCssEscape(i).next;
           }
           continue;
         }
@@ -2023,7 +2040,16 @@ function stripCssComments(cssText: string): string {
             while (j < len) {
               const uc = _ReflectApply(_StringCharCodeAt, cssText, [j]) as number;
               if (uc === 0x5c) {
-                j += 2;
+                if (j + 1 >= len) {
+                  j++;
+                  break;
+                }
+                const nextCh = _ReflectApply(_StringCharCodeAt, cssText, [j + 1]) as number;
+                if (nextCh === 0x0a || nextCh === 0x0c || nextCh === 0x0d) {
+                  j++;
+                } else {
+                  j = readCssEscape(j).next;
+                }
                 continue;
               }
               j++;
@@ -7341,10 +7367,23 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       }
     };
 
+    const defaultTfByContext = new _WeakMap<object, object>();
+    const getBoundTransformFeedbackOrDefault = (ctx: unknown): object | null => {
+      const bound = getBound(ctx, 0x8e25 /* TRANSFORM_FEEDBACK_BINDING */);
+      if (bound) return bound;
+      if (!ctx || typeof ctx !== "object") return null;
+      let defTf = _ReflectApply(_WeakMapGet, defaultTfByContext, [ctx as object]) as object | undefined;
+      if (!defTf) {
+        defTf = _ObjectCreate(null) as object;
+        _ReflectApply(_WeakMapSet, defaultTfByContext, [ctx as object, defTf]);
+      }
+      return defTf;
+    };
+
     const maxTfBindingsByContext = new _WeakMap<object, number>();
     const syncTransformFeedbackBinding = (ctx: unknown, index: number): void => {
       if (!origGetIndexedParam || !origGetParam) return;
-      const tf = getBound(ctx, 0x8e25 /* TRANSFORM_FEEDBACK_BINDING */);
+      const tf = getBoundTransformFeedbackOrDefault(ctx);
       if (!tf || !ctx || typeof ctx !== "object") return;
       try {
         let maxBindings = _ReflectApply(_WeakMapGet, maxTfBindingsByContext, [ctx]) as number | undefined;
@@ -8227,7 +8266,20 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                 }
               }
               if (isWebGL2) {
-                detachAllSlotsForResource(getBound(this, 0x8e25 /* TRANSFORM_FEEDBACK_BINDING */), obj);
+                // Per OpenGL ES 3.0 §5.1.2 / WebGL2, glDeleteBuffers does NOT detach a buffer
+                // from the currently bound TransformFeedback (default or custom) while transform
+                // feedback is active (including paused), so VRAM stays pinned until endTransformFeedback.
+                let tfActive = false;
+                if (origGetParam) {
+                  try {
+                    tfActive = Boolean(_ReflectApply(origGetParam, this, [0x8e24 /* TRANSFORM_FEEDBACK_ACTIVE */]));
+                  } catch {
+                    tfActive = true;
+                  }
+                }
+                if (!tfActive) {
+                  detachAllSlotsForResource(getBoundTransformFeedbackOrDefault(this), obj);
+                }
               }
             }
             releaseIfDeletedAndUnretained(obj);

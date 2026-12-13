@@ -376,4 +376,20 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       engine.init = origInit;
     }
   });
+
+  test("createDeepLinkQueueGuard drops overlapping deep-link generate storms until the active request settles", async () => {
+    const { createDeepLinkQueueGuard, MAX_QUEUED_DEEP_LINK_GENERATES } = await import("../lib/bridge");
+    assert.equal(MAX_QUEUED_DEEP_LINK_GENERATES, 1);
+    const guard = createDeepLinkQueueGuard();
+    const first = guard.tryAcquire();
+    assert.ok(first !== null, "first deep-link request must be accepted");
+    assert.equal(guard.pendingCount(), 1);
+    assert.equal(guard.tryAcquire(), null, "concurrent deep-link request while one is pending must be dropped");
+    first();
+    first(); // idempotent release
+    assert.equal(guard.pendingCount(), 0);
+    const second = guard.tryAcquire();
+    assert.ok(second !== null, "subsequent deep-link request after release must be accepted");
+    second();
+  });
 });

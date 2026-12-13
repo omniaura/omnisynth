@@ -761,6 +761,19 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   ];
   assert.throws(() => new SubGlsl().out(mpOut), /exceeds maximum/);
   assert.equal(forwardedPasses.length, 0);
+
+  // 17. Hostile `transforms` getter (TOCTOU: returns [] on validation read, exponential DAG on 2nd read)
+  // must NOT bypass snapshotSafeHydraGraph() because origGlslFn compiles the validated snapshot once.
+  let toctouReads = 0;
+  const toctouSource = osc() as unknown as { transforms: unknown[]; out: (o: unknown) => void };
+  Object.defineProperty(toctouSource, "transforms", {
+    configurable: true,
+    get() {
+      return ++toctouReads === 1 ? [] : (dag as { transforms: unknown[] }).transforms;
+    },
+  });
+  assert.throws(() => toctouSource.out(o0), /non-empty passes array/);
+  assert.equal(toctouReads, 1, "transforms getter must only be read once during snapshotSafeHydraGraph (no TOCTOU)");
 });
 
 test("Hydra and Strudel parent postMessage receivers enforce origin, one-time ready, per-frame capability token, and post-ready init-error immunity", async () => {

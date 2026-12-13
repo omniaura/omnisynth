@@ -1245,5 +1245,52 @@ describe("importSong validation", () => {
     } finally {
       unsubEvolve();
     }
+
+    // 3. `param_walk`-only rules must NOT clone/constrain the 32,768-step track pattern on every firing.
+    const bigSteps: Step[] = Array.from({ length: 16_384 }, (_, i) => (i % 2 === 0 ? { note: "C4" } : { rest: true }));
+    const pwTrack = mkFakeTrack("t-pw", bigSteps, []);
+    internal2.tracks.set("t-pw", pwTrack);
+    const pwRule = { id: "r-pw", every: 1, ops: [{ type: "param_walk" as const, path: "t-pw.volume", step: 0.1 }] };
+    const pwBudget: EvolutionStepBudget = { remaining: 100 };
+    const beforeNotesRef = pwTrack.current.notes;
+    engine2.applyRule("t-pw", pwRule, pwBudget, false);
+    assert.equal(pwTrack.current.notes, beforeNotesRef, "param_walk-only rule must not clone pattern array");
+    assert.equal(pwBudget.remaining, 99, "param_walk deducts 1 budget unit without cloning");
+
+    // 4. Bar-clock evolution rate-limits rapid short bars (e.g. 1/32 @ 300 BPM = 0.025 s/bar = 40 bars/sec)
+    // and enforces a cumulative offline step budget across bars.
+    const engine3 = new AudioEngine();
+    const internal3 = engine3 as unknown as typeof internal & {
+      runEvolution: (barSeconds?: number) => void;
+      currentBar: number;
+      evolutionStepTokens: number;
+      offlineEvolutionRemaining: number;
+    };
+    const fastPattern: Step[] = Array.from({ length: 8192 }, (_, i) => (i % 2 === 0 ? { note: "C4" } : { rest: true }));
+    const fastRules = [
+      {
+        id: "r-fast",
+        every: 1,
+        ops: [{ type: "genetic" as const, density: 0.5, syncopation: 0.5, similarity: 0.5, generations: 20, population: 32 }],
+      },
+    ];
+    internal3.tracks.set("t-fast", mkFakeTrack("t-fast", fastPattern, fastRules));
+    internal3.currentBar = 1;
+    // Drain initial burst, then simulate 200 rapid 0.025 s bars (5 seconds of song time at 1/32 @ 300 BPM).
+    internal3.evolutionStepTokens = 0;
+    let totalFired = 0;
+    const unsubFast = engine3.onEvolve(() => totalFired++);
+    try {
+      const tFast0 = performance.now();
+      for (let bar = 1; bar <= 200; bar++) {
+        internal3.currentBar = bar;
+        internal3.runEvolution(0.025);
+      }
+      const fastMs = performance.now() - tFast0;
+      assert.ok(fastMs < 1000, `200 rapid 0.025s bars of heavy genetic evolution must stay bounded (took ${fastMs.toFixed(1)} ms)`);
+      assert.ok(totalFired < 100, `rapid 0.025s bars must be rate-limited by song time (fired ${totalFired} times out of 200 bars)`);
+    } finally {
+      unsubFast();
+    }
   });
 });

@@ -164,8 +164,9 @@ export interface BandSurvival {
 
 /** Per-band energy kept by the speaker's linear response, and the input's band shares. */
 export function bandSurvival(channels: Float32Array[], sampleRate: number, p: PhoneProfile, linear?: Float32Array[]): { bands: BandSurvival[]; totalKept: number } {
-  const input = spectralFrames([mono(channels)], sampleRate);
-  const output = spectralFrames([mono(linear ?? phoneLinear(channels, sampleRate, p))], sampleRate);
+  const lin = linear ?? phoneLinear(channels, sampleRate, p);
+  const input = spectralFrames(channels.length === 1 ? channels : [mono(channels)], sampleRate);
+  const output = spectralFrames(lin.length === 1 ? lin : [mono(lin)], sampleRate);
   const sum = (s: typeof input, k: number) => s.band.reduce((a, f) => a + f[k], 0);
   const total = BANDS.reduce((a, _, k) => a + sum(input, k), 0);
   const totalOut = BANDS.reduce((a, _, k) => a + sum(output, k), 0);
@@ -217,13 +218,14 @@ export function formatPhone(r: PhoneReport): string {
 
 export function phoneCommand(file: string, channels: Float32Array[], sampleRate: number, out: string, profileId: string): { report: PhoneReport; channels: Float32Array[] } {
   const p = phoneProfile(profileId);
+  // Validate input duration/loudness first (before allocating the linear copy or running STFTs).
+  // Measure a mono input on the same duplicated-channel basis as the mono output.
+  const inStats = loudnessStats(channels.length === 1 ? [channels[0], channels[0]] : channels, sampleRate);
   // One linear pass: measure band survival on it first, then the simulation processes it in place.
   const linear = phoneLinear(channels, sampleRate, p);
   const survival = bandSurvival(channels, sampleRate, p, linear);
   const sim = simulatePhone(channels, sampleRate, profileId, linear);
   const outCh = sim.channels.length === 1 ? [sim.channels[0], sim.channels[0]] : sim.channels;
-  // Measure a mono input on the same duplicated-channel basis as the mono output.
-  const inStats = loudnessStats(channels.length === 1 ? [channels[0], channels[0]] : channels, sampleRate);
   const outStats = loudnessStats(outCh, sampleRate);
   return {
     channels: outCh,

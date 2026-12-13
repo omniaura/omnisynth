@@ -110,6 +110,7 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
     detachFrameListeners();
     frameRef = el;
     ready = false;
+    skipAutoEvalOnReady = false;
     const receive = createHydraMessageReceiver({
       getFrame: () => (frameRef === el ? el : undefined),
       getLatestId: () => latestID,

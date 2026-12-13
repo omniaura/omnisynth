@@ -3740,7 +3740,14 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               // cancelAndHoldAtTime(t) truncates an active ramp or inserts a hold event at `t`
               // in Blink's AudioParamTimeline::events_. Account for that retained hold event
               // before invoking native cancel so repeated schedule+cancelAndHold pairs stay bounded.
-              const nextScalarCount = keptTimes.length + 1;
+              let hasScalarAtT = false;
+              for (let i = 0; i < keptTimes.length; i++) {
+                if (keptTimes[i] === t) {
+                  hasScalarAtT = true;
+                  break;
+                }
+              }
+              const nextScalarCount = keptTimes.length + (hasScalarAtT ? 0 : 1);
               if (nextScalarCount > maxParamTimelineEvents) {
                 throw new _RangeError(
                   `AudioParam.${method} exceeds maximum scheduled timeline events (${maxParamTimelineEvents}).`,
@@ -3750,7 +3757,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               const update = budget.prepareObjectUpdate(this, nextTotal, `AudioParam.${method}`);
               try {
                 const ret = _ReflectApply(origCancel, this, [t]);
-                keptTimes[keptTimes.length] = t;
+                if (!hasScalarAtT) keptTimes[keptTimes.length] = t;
                 st.curves = keptCurves;
                 st.curveSamples = remainingCurve;
                 st.scalarTimes = keptTimes;

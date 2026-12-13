@@ -28,7 +28,7 @@ async function stageSnapshot(snapshot) {
 
 if (stageDir) {
   // Stage build and licensing inputs in a secret-free step before signing credentials enter the environment.
-  rmSync(stageDir, { recursive: true, force: true });
+  mkdirSync(stageDir);
   await stageSnapshot(stageDir);
   console.log(`OmniSynth package snapshot staged at ${stageDir} (unsigned=${unsigned}).`);
   process.exit(0);

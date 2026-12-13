@@ -2027,11 +2027,18 @@ export function installWorkletAddModuleGuard(
         let rewritten = "";
         if (metaDecl) {
           // Preserve any leading shebang (`#!...`) on line 1 before hoisting the binding.
+          // Match ECMA-262 §12.5 HashbangComment across all four LineTerminator characters
+          // (\n, \r, \u2028, \u2029) so U+2028/U+2029 never skip over static imports or import.meta.
           if (src.length >= 2 && src[0] === "#" && src[1] === "!") {
             let nl = _ReflectApply(_StringIndexOf, src, ["\n"]) as number;
             const cr = _ReflectApply(_StringIndexOf, src, ["\r"]) as number;
             if (cr >= 0 && (nl < 0 || cr < nl)) nl = cr;
-            const lineEnd = nl >= 0 ? nl + 1 : src.length;
+            const ls = _ReflectApply(_StringIndexOf, src, ["\u2028"]) as number;
+            if (ls >= 0 && (nl < 0 || ls < nl)) nl = ls;
+            const ps = _ReflectApply(_StringIndexOf, src, ["\u2029"]) as number;
+            if (ps >= 0 && (nl < 0 || ps < nl)) nl = ps;
+            const lineEnd =
+              nl >= 0 ? (src[nl] === "\r" && src[nl + 1] === "\n" ? nl + 2 : nl + 1) : src.length;
             rewritten = (_ReflectApply(_StringSlice, src, [0, lineEnd]) as string) + (nl >= 0 ? "" : "\n") + metaDecl;
             pos = lineEnd;
           } else {
@@ -2047,11 +2054,17 @@ export function installWorkletAddModuleGuard(
             (mi >= node.importMetas.length || node.deps[di].start < node.importMetas[mi].start);
           if (useDep) {
             const dep = node.deps[di++];
+            if (dep.start < pos) {
+              throw new _Error(`Invalid worklet module rewrite offset in ${label}.`);
+            }
             const depBlob = _ReflectApply(_MapGet, blobUrls, [dep.depHref]) as string;
             rewritten += _ReflectApply(_StringSlice, src, [pos, dep.start]) + _JSONStringify(depBlob);
             pos = dep.end;
           } else {
             const meta = node.importMetas[mi++];
+            if (meta.start < pos) {
+              throw new _Error(`Invalid worklet module rewrite offset in ${label}.`);
+            }
             rewritten += _ReflectApply(_StringSlice, src, [pos, meta.start]) + metaIdent;
             pos = meta.end;
           }

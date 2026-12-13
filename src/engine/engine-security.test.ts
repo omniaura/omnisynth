@@ -1309,11 +1309,13 @@ describe("importSong validation", () => {
     const fakeSynth = {
       maxPolyphony: 8,
       oscillator: { count: 4 },
-      get: () => ({ maxPolyphony: 8, oscillator: { count: 4 } }),
+      modulation: { count: 4 },
+      get: () => ({ maxPolyphony: 8, oscillator: { count: 4 }, modulation: { count: 4 } }),
       set: () => {},
     } as unknown as Tone.ToneAudioNode;
     assert.equal(internal.nodeHandle("t.synth.maxPolyphony", fakeSynth, ["maxPolyphony"]), null);
     assert.equal(internal.nodeHandle("t.synth.oscillator.count", fakeSynth, ["oscillator", "count"]), null);
+    assert.equal(internal.nodeHandle("t.synth.modulation.count", fakeSynth, ["modulation", "count"]), null);
 
     // High-fanout MarkovChain (2048 distinct transitions from C4): CDF caching keeps 4096 steps fast.
     const highFanoutSeed: Step[] = [];

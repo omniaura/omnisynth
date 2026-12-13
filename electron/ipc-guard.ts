@@ -492,6 +492,22 @@ export interface DittoEndpointCandidate {
 }
 
 /**
+ * Verify that an endpoint record satisfies OmniSynth's privacy policy (passthrough mode with
+ * memory recording disabled). Endpoints omitting `modelMode`/`recordEnabled` are accepted only
+ * when they match the endpoint previously provisioned by this app by both ID and slug.
+ */
+export function isPrivateOmnisynthEndpoint(
+  endpoint: DittoEndpointCandidate,
+  ownedEndpoint?: { id?: string; slug?: string },
+): boolean {
+  if (!endpoint || typeof endpoint.id !== "string" || typeof endpoint.slug !== "string") return false;
+  const ours = Boolean(ownedEndpoint && ownedEndpoint.id && endpoint.id === ownedEndpoint.id && endpoint.slug === ownedEndpoint.slug);
+  const modeOk = endpoint.modelMode === "passthrough" || (endpoint.modelMode === undefined && ours);
+  const recordOk = endpoint.recordEnabled === false || (endpoint.recordEnabled === undefined && ours);
+  return modeOk && recordOk;
+}
+
+/**
  * Select a reusable OmniSynth Ditto endpoint only when privacy guarantees hold:
  * `omnisynth*` slug, matching model, passthrough mode, and memory recording off.
  * Endpoints omitting `modelMode`/`recordEnabled` are accepted only when they match
@@ -504,10 +520,7 @@ export function selectPrivateOmnisynthEndpoint<T extends DittoEndpointCandidate>
 ): T | undefined {
   return endpoints.find((e) => {
     if (!e || typeof e.slug !== "string" || !e.slug.startsWith("omnisynth") || e.model !== model) return false;
-    const ours = Boolean(ownedEndpoint && ownedEndpoint.id && e.id === ownedEndpoint.id && e.slug === ownedEndpoint.slug);
-    const modeOk = e.modelMode === "passthrough" || (e.modelMode === undefined && ours);
-    const recordOk = e.recordEnabled === false || (e.recordEnabled === undefined && ours);
-    return modeOk && recordOk;
+    return isPrivateOmnisynthEndpoint(e, ownedEndpoint);
   });
 }
 

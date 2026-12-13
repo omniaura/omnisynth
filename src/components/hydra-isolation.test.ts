@@ -1095,3 +1095,119 @@ test("Hydra and Strudel parent postMessage receivers enforce origin, one-time re
   assert.equal(freshReady, freshToken);
   assert.equal(freshReplies.length, 1);
 });
+
+test("Hydra hardening seals GlslSource.prototype, locks positionBuffer.subdata/fbo.color.subimage, freezes scope Proxy target, and HydraCanvas recovers on unexpected iframe load", async () => {
+  const { hardenHydraRuntime } = await import("../../hydra/hardening.ts");
+
+  // 1. GlslSource.prototype must be non-extensible and guardedGlslOut must define snap fields without [[Set]].
+  class FakeGlslBase {
+    transforms: unknown[] = [];
+    type = "GlslSource";
+    defaultOutput: unknown;
+    defaultUniforms: unknown;
+    synth: unknown;
+    glsl(target: unknown) {
+      return [{ frag: "void main(){}", uniforms: {}, target }];
+    }
+    compile() { return { frag: "void main(){}", uniforms: {} }; }
+    addTransform() {}
+    out(this: FakeGlslBase, target: { render: (p: unknown) => void }) {
+      target.render(this.glsl(target));
+    }
+  }
+  class FakeGlslSub extends FakeGlslBase {}
+  const subdataCalls: unknown[] = [];
+  const subimageCalls: unknown[] = [];
+  class FakeOutput {
+    precision = "mediump";
+    pingPongIndex = 0;
+    positionBuffer = { destroy() {}, subdata(d: unknown) { subdataCalls.push(d); } };
+    fbos = [{ destroy() {}, color: [{ destroy() {}, subimage(d: unknown) { subimageCalls.push(d); } }] }];
+    attributes = {};
+    uniforms = {};
+    vert = "";
+    regl = Object.assign(() => () => {}, { destroy() {}, frame() {}, on() {} });
+    draw = () => {};
+    init() {}
+    render() {}
+    tick() {}
+    getCurrent() { return this.fbos[0]; }
+    getTexture() { return this.fbos[0]; }
+  }
+  class FakeSource {
+    src = null;
+    tex = {};
+    dynamic = true;
+    canvases = {};
+    regl = { texture() { return {}; } };
+    clear() {}
+    tick() {}
+    getTexture() { return this.tex; }
+    initImage() {}
+    initVideo() {}
+    initCam() {}
+    initScreen() {}
+    initStream() {}
+  }
+  class FakeGen {
+    sourceClass = FakeGlslSub;
+    defaultOutput: FakeOutput;
+    defaultUniforms = { time: () => 0 };
+    glslTransforms = { solid: { name: "solid", type: "src", inputs: [], glsl: "return vec4(0.0);" } };
+    generators = { solid: () => new FakeGlslSub() };
+    currentFunctions: unknown[] = [];
+    constructor(out0: FakeOutput) { this.defaultOutput = out0; }
+    setFunction() {}
+    _addMethod() {}
+    init() {}
+    changeListener() {}
+  }
+  const o0 = new FakeOutput();
+  const s0 = new FakeSource();
+  const gen = new FakeGen(o0);
+  const synth: Record<string, unknown> = {
+    o0, o1: new FakeOutput(), o2: new FakeOutput(), o3: new FakeOutput(),
+    s0, s1: new FakeSource(), s2: new FakeSource(), s3: new FakeSource(),
+    o: [o0], s: [s0],
+    solid: () => {
+      const g = new FakeGlslSub();
+      g.transforms = [{ name: "solid", transform: gen.glslTransforms.solid, userArgs: [] }];
+      g.defaultOutput = o0;
+      g.defaultUniforms = gen.defaultUniforms;
+      g.synth = gen;
+      return g;
+    },
+    render: () => {},
+    hush: () => {},
+    setFunction: () => {},
+  };
+  hardenHydraRuntime({ synth, generator: gen, regl: o0.regl } as never, synth);
+
+  assert.equal(Object.isExtensible(FakeGlslBase.prototype), false, "GlslSource.prototype must be non-extensible");
+  assert.throws(
+    () => Object.defineProperty(FakeGlslBase.prototype, "type", { configurable: false, set() {} }),
+    TypeError,
+    "installing a setter on GlslSource.prototype.type must throw TypeError",
+  );
+  assert.equal(Object.isExtensible(FakeOutput.prototype), false, "Output.prototype must be non-extensible");
+  assert.equal(Object.isExtensible(FakeSource.prototype), false, "HydraSource.prototype must be non-extensible");
+  assert.equal(Object.isExtensible(FakeGen.prototype), false, "GeneratorFactory.prototype must be non-extensible");
+  assert.throws(() => o0.positionBuffer.subdata(new Float32Array(12)), /disabled/);
+  assert.throws(() => o0.fbos[0].color[0].subimage({}), /disabled/);
+  assert.equal(subdataCalls.length, 0);
+  assert.equal(subimageCalls.length, 0);
+
+  // 2. hydra/main.ts freezes the scope Proxy target, blocks defineProperty/set mutations, and hides `scope`.
+  const hydraMainSrc = read("hydra/main.ts");
+  assert.match(hydraMainSrc, /new Proxy\(_ObjectFreeze\(_ObjectCreate\(null\)\)/);
+  assert.match(hydraMainSrc, /defineProperty:\s*\(\)\s*=>\s*false/);
+  assert.match(hydraMainSrc, /set:\s*\(\)\s*=>\s*false/);
+  assert.doesNotMatch(hydraMainSrc, /new _Function\("scope"/);
+
+  // 3. HydraCanvas.tsx mounts unexpected-load recovery via createUnexpectedLoadHandler without infinite reload loops or about:blank startup resets.
+  const hydraCanvasSrc = read("src/components/HydraCanvas.tsx");
+  assert.match(hydraCanvasSrc, /createUnexpectedLoadHandler/);
+  assert.match(hydraCanvasSrc, /el\.addEventListener\("load",\s*onUnexpectedLoad\)/);
+  assert.match(hydraCanvasSrc, /blockedVisuals\s*=\s*store\.visuals\(\)/);
+  assert.match(hydraCanvasSrc, /src=\{mount\.url\}/);
+});

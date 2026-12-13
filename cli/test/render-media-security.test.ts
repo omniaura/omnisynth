@@ -1974,3 +1974,66 @@ test("lowHitPitches caps 16K FFT count per stem on long low-sample-rate impulse 
   const pitches = lowHitPitches(x, sr);
   assert.ok(pitches.length > 0 && pitches.length <= 250, `expected <= 250 lowHitPitches FFTs, got ${pitches.length}`);
 });
+
+test("master --stems-in and applyPlanToStems enforce post-upmix PCM budget and plan.post bytes; render-page bounds ADSR/duckorbit polyphony and convolver.generate throws; electron-host tears down before recover", async () => {
+  const { applyPlanToStems } = await import("../master.ts");
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-upmix-oom-"));
+  const savedLimit = process.env.OMNISYNTH_MAX_DECODED_BYTES;
+  try {
+    // 1. Direct applyPlanToStems: 64-ch mix plan with a mono stem whose upmixed size (64 * 4000 * 4 = 1,024,000 B)
+    // exceeds maxBytes (200,000 B) must throw BEFORE cloning 63 copies.
+    const plan64 = {
+      eq: [],
+      monoBelow: 0,
+      post: Array.from({ length: 64 }, () => new Float32Array(100).fill(1)),
+    };
+    const monoStem = { name: "mono", channels: [new Float32Array(4000)] };
+    assert.throws(
+      () => applyPlanToStems([monoStem], 8000, plan64, { maxBytes: 200_000 }),
+      /exceed decoded-PCM budget after upmix/,
+    );
+    assert.equal(monoStem.channels.length, 1, "rejected upmix must not allocate cloned channels");
+
+    // 2. CLI master --stems-in: 64-ch 100-frame mix (25.6 KiB) + 1 mono 8000-frame stem (32 KiB raw -> 2.048 MiB after 64x upmix)
+    // must be rejected under a 256 KiB OMNISYNTH_MAX_DECODED_BYTES cap.
+    const sr = 8000;
+    const mix64 = Array.from({ length: 64 }, () => new Float32Array(100).fill(0.1));
+    const mixWav = join(dir, "mix64.wav");
+    writeFileSync(mixWav, encodeWav(mix64, sr, 16));
+    const stemsIn = join(dir, "stems-in");
+    mkdirSync(stemsIn);
+    writeFileSync(join(stemsIn, "mono.wav"), encodeWav([new Float32Array(8000).fill(0.1)], sr, 16));
+    process.env.OMNISYNTH_MAX_DECODED_BYTES = String(256 * 1024);
+    const rc = await cliMain([
+      "master",
+      mixWav,
+      "--out",
+      join(dir, "master64.wav"),
+      "--stems-in",
+      stemsIn,
+      "--stems-out",
+      join(dir, "stems-out"),
+      "--no-check",
+      "--quiet",
+    ]);
+    assert.equal(rc, 1, "master --stems-in must reject mono-to-64ch upmix exceeding decoded PCM budget");
+
+    // 3. render-page tracks attack/hold/decay/FXrelease + duckorbit voices in maxPolyphony, and cleans up awaitingIR on throw.
+    const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+    assert.match(renderPageSrc, /const isHostContext = this === activeRenderContext;/);
+    assert.match(renderPageSrc, /catch \(err\) \{\s*if \(trackIR\) _ReflectApply\(_SetDelete, awaitingIR, \[convolver\]\);/);
+    assert.match(renderPageSrc, /const activeSpan = _MathMax\(voiceDuration, attack \+ hold \+ decay\) \+ release \+ fxRelease;/);
+    assert.doesNotMatch(renderPageSrc, /if \(o\.maxPolyphony && sounding\)/);
+
+    // 4. electron-host.ts recover() revokes token and destroys wedged window BEFORE calling openPage().
+    const electronHostSrc = readFileSync(resolve(process.cwd(), "cli", "electron-host.ts"), "utf8");
+    assert.match(
+      electronHostSrc,
+      /async recover\(\) \{\s*const old = current\.win;\s*revokeRenderPageToken\(current\.page\);\s*destroy\(old\);\s*current = await openPage\(\);/,
+    );
+  } finally {
+    if (savedLimit === undefined) delete process.env.OMNISYNTH_MAX_DECODED_BYTES;
+    else process.env.OMNISYNTH_MAX_DECODED_BYTES = savedLimit;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

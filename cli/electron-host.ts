@@ -246,10 +246,11 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
       },
       async recover() {
         const old = current.win;
+        revokeRenderPageToken(current.page);
+        destroy(old);
         current = await openPage();
         host.page = current.page;
         used = false;
-        destroy(old);
       },
       async close() {
         await Promise.all([...windows].map(closeWindow));

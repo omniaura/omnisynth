@@ -1,7 +1,7 @@
-import { onMount, onCleanup, createEffect } from "solid-js";
+import { Show, onMount, onCleanup, createEffect, createSignal } from "solid-js";
 import { engine } from "../engine/engine";
 import { store } from "../stores/app";
-import { strudel } from "../engine/strudel";
+import { createUnexpectedLoadHandler, strudel } from "../engine/strudel";
 import { bridge } from "../agent/client";
 import { errorMessage } from "../../shared/errors";
 
@@ -50,9 +50,14 @@ export function createHydraMessageReceiver(opts: {
 }
 
 export default function HydraCanvas(props: { onError: (msg: string | null) => void }) {
+  const [frameMount, setFrameMount] = createSignal<{ gen: number; url: string } | null>(null);
   let frameRef: HTMLIFrameElement | undefined;
+  let detachFrameListeners = () => {};
   let raf = 0;
   let ready = false;
+  // Record the sketch code that triggered an unexpected navigation so the replacement frame
+  // does not re-run it in an infinite remount loop, while immediately evaluating any newer sketch.
+  let blockedVisuals: string | null = null;
   let nextID = 0;
   let latestID = 0;
   const fft = [0, 0, 0, 0];
@@ -102,40 +107,74 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
     send({ type: "code", id: latestID, code });
   }
 
-  onMount(() => {
+  function attachFrame(el: HTMLIFrameElement): void {
+    detachFrameListeners();
+    frameRef = el;
+    ready = false;
     const receive = createHydraMessageReceiver({
-      getFrame: () => frameRef,
+      getFrame: () => (frameRef === el ? el : undefined),
       getLatestId: () => latestID,
       onReady: () => {
+        if (frameRef !== el) return;
         ready = true;
-        evaluate(store.visuals());
+        const visuals = store.visuals();
+        if (visuals !== blockedVisuals) {
+          blockedVisuals = null;
+          evaluate(visuals);
+        }
       },
       onError: (msg) => props.onError(msg),
     });
+    const onUnexpectedLoad = createUnexpectedLoadHandler(() => {
+      if (frameRef !== el) return;
+      ready = false;
+      blockedVisuals = store.visuals();
+      props.onError("Visuals frame navigated unexpectedly; resetting.");
+      setFrameMount((prev) => (prev ? { gen: prev.gen + 1, url: prev.url } : prev));
+    });
     window.addEventListener("message", receive);
+    el.addEventListener("load", onUnexpectedLoad);
+    detachFrameListeners = () => {
+      window.removeEventListener("message", receive);
+      el.removeEventListener("load", onUnexpectedLoad);
+    };
+  }
+
+  onMount(() => {
     raf = requestAnimationFrame(tickAudio);
     onCleanup(() => {
-      window.removeEventListener("message", receive);
+      detachFrameListeners();
       cancelAnimationFrame(raf);
     });
     void (async () => {
       const info = await bridge()?.bridge.info();
       if (!info?.port) throw new Error("Visuals need the OmniSynth desktop bridge.");
-      if (frameRef) frameRef.src = `http://127.0.0.1:${info.port}/hydra/index.html`;
+      setFrameMount({ gen: 1, url: `http://127.0.0.1:${info.port}/hydra/index.html` });
     })().catch((error) => props.onError(errorMessage(error)));
   });
 
-  createEffect(() => evaluate(store.visuals()));
+  createEffect(() => {
+    const visuals = store.visuals();
+    if (visuals !== blockedVisuals) {
+      blockedVisuals = null;
+      evaluate(visuals);
+    }
+  });
 
   return (
-    <iframe
-      ref={frameRef}
-      class="hydra-canvas"
-      title="Visuals"
-      // allow-scripts only: an opaque origin with no access to the app, its storage or its preload.
-      sandbox="allow-scripts"
-      aria-hidden="true"
-      tabindex="-1"
-    />
+    <Show when={frameMount()} keyed>
+      {(mount) => (
+        <iframe
+          ref={attachFrame}
+          src={mount.url}
+          class="hydra-canvas"
+          title="Visuals"
+          // allow-scripts only: an opaque origin with no access to the app, its storage or its preload.
+          sandbox="allow-scripts"
+          aria-hidden="true"
+          tabindex="-1"
+        />
+      )}
+    </Show>
   );
 }

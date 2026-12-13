@@ -8262,6 +8262,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
     const origDrawingBufferWidthGet = _ObjectGetOwnPropertyDescriptor(proto, "drawingBufferWidth")?.get;
     const origDrawingBufferHeightGet = _ObjectGetOwnPropertyDescriptor(proto, "drawingBufferHeight")?.get;
+    const origDrawingBufferFormatGet = _ObjectGetOwnPropertyDescriptor(proto, "drawingBufferFormat")?.get;
 
     wrapMethod("drawingBufferStorage", (orig) => {
       return function (this: unknown, ...args: unknown[]) {
@@ -8296,7 +8297,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             try {
               const actualW = _Number(_ReflectApply(origDrawingBufferWidthGet, this, []));
               const actualH = _Number(_ReflectApply(origDrawingBufferHeightGet, this, []));
-              if (actualW === w && actualH === h) {
+              const formatMatches =
+                w === 0 ||
+                h === 0 ||
+                (origDrawingBufferFormatGet != null &&
+                  _Number(_ReflectApply(origDrawingBufferFormatGet, this, [])) === sizedFormat);
+              if (actualW === w && actualH === h && formatMatches) {
                 webglBudget.prepareObjectUpdate(token, bytes, "WebGL drawingBufferStorage").commit();
               }
             } catch {

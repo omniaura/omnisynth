@@ -8342,3 +8342,297 @@ test("worklet extends regex lexing, WebIDL ToUint32 audio/ImageData bounds, WebG
   assert.equal(resolveCodexEnvKeyName("https://custom-proxy.example/v1", undefined), undefined);
   assert.equal(resolveCodexEnvKeyName("https://custom-proxy.example/v1", "MY_PROXY_KEY"), "MY_PROXY_KEY");
 });
+
+test("worklet guard rewrites hashbang+U+2028/U+2029 imports, audio-budget enforces ALAC cookies and cancelAndHoldAtTime caps, frame-sandbox guards DocumentFragment sibling ops, graphics-budget checks drawingBufferFormat, and ditto useEndpoint enforces privacy", async () => {
+  // 1. Worklet hashbang (#!) terminated by U+2028 / U+2029 / CRLF must still rewrite static import & import.meta.
+  const workletUrl = pathToFileURL(resolve(process.cwd(), "shared", "worklet-guard.ts")).href;
+  const workletScript = `
+    import assert from "node:assert/strict";
+    const { createWorkletModuleAnalyzer, installWorkletAddModuleGuard } = await import(${JSON.stringify(workletUrl)});
+    const blobs = new Map();
+    let seq = 0;
+    URL.createObjectURL = (blob) => {
+      const u = "blob:http://127.0.0.1:8080/" + (++seq);
+      blobs.set(u, blob);
+      return u;
+    };
+    URL.revokeObjectURL = () => {};
+    globalThis.location = { href: "http://127.0.0.1:8080/", origin: "http://127.0.0.1:8080" };
+    const sources = new Map([
+      ["http://127.0.0.1:8080/entry-ls.js", "#!\\u2028import \\"http://127.0.0.1:8080/dep.js\\";//\\nvoid import.meta;"],
+      ["http://127.0.0.1:8080/entry-ps.js", "#!\\u2029import \\"http://127.0.0.1:8080/dep.js\\";\\nvoid import.meta;"],
+      ["http://127.0.0.1:8080/entry-crlf.js", "#!shebang\\r\\nimport \\"http://127.0.0.1:8080/dep.js\\";\\nvoid import.meta;"],
+      ["http://127.0.0.1:8080/dep.js", "export const ok = 1;"],
+    ]);
+    globalThis.fetch = async (url) => {
+      const src = sources.get(String(url));
+      if (!src) return new Response("not found", { status: 404 });
+      return new Response(src, { status: 200, headers: { "content-type": "text/javascript" } });
+    };
+    const loaded = [];
+    class FakeWorklet {
+      async addModule(u) { loaded.push(u); }
+    }
+    globalThis.Worklet = FakeWorklet;
+    installWorkletAddModuleGuard(createWorkletModuleAnalyzer, { label: "test" });
+    const w = new FakeWorklet();
+    for (const entry of ["entry-ls.js", "entry-ps.js", "entry-crlf.js"]) {
+      await w.addModule("http://127.0.0.1:8080/" + entry);
+      // Entry module blob is the blob right before the two-import shim blob.
+      const shimUrl = loaded[loaded.length - 1];
+      const shimText = await blobs.get(shimUrl).text();
+      const m = [...shimText.matchAll(/import\\s+"(blob:[^"]+)"/g)];
+      assert.equal(m.length, 2, entry + ": shim must import prelude + entry");
+      const entryText = await blobs.get(m[1][1]).text();
+      assert.equal(entryText.includes('import "http://127.0.0.1:8080/dep.js"'), false, entry + ": raw static import leaked unrewritten");
+      assert.equal(entryText.includes("import.meta"), false, entry + ": raw import.meta leaked unrewritten");
+      assert.match(entryText, /import\\s+"blob:http:\\/\\/127\\.0\\.0\\.1:8080\\/\\d+"/);
+    }
+    console.log("WORKLET_HASHBANG_OK");
+  `;
+  const wRun = spawnSync(process.execPath, ["--input-type=module", "-e", workletScript], { encoding: "utf8", timeout: 15000 });
+  assert.equal(wRun.status, 0, `worklet hashbang test failed:\n${wRun.stderr}`);
+  assert.match(wRun.stdout, /WORKLET_HASHBANG_OK/);
+
+  // 2. MP4 ALAC magic cookie parsing blocks >240x frameLength/sampleRate bypass and rejects missing cookie, while accepting valid ALAC.
+  const u32be = (n: number) => new Uint8Array([(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]);
+  const enc = (s: string) => new TextEncoder().encode(s);
+  const cat = (...parts: Uint8Array[]) => {
+    const out = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+    let o = 0;
+    for (const p of parts) { out.set(p, o); o += p.length; }
+    return out;
+  };
+  const box = (type: string, body: Uint8Array) => cat(u32be(8 + body.length), enc(type), body);
+  const makeAlacMp4 = (opts: { includeCookie: boolean; frameLen: number; cookieCh: number; cookieSr: number; stsdSr: number; packets: number }) => {
+    const alacHdr = new Uint8Array(28);
+    alacHdr[7] = 1;
+    alacHdr[17] = 2;
+    alacHdr[24] = (opts.stsdSr >>> 8) & 0xff;
+    alacHdr[25] = opts.stsdSr & 0xff;
+    let alacEntryBody = alacHdr;
+    if (opts.includeCookie) {
+      const cookie = new Uint8Array(28); // 4B FullBox header (0) + 24B ALACSpecificConfig
+      cookie.set(u32be(opts.frameLen), 4);
+      cookie[4 + 9] = opts.cookieCh;
+      cookie.set(u32be(opts.cookieSr), 4 + 20);
+      alacEntryBody = cat(alacHdr, box("alac", cookie));
+    }
+    return cat(
+      box("ftyp", enc("M4A \0\0\0\0isom")),
+      box("moov", box("trak", box("mdia", cat(
+        box("mdhd", cat(u32be(0), u32be(0), u32be(0), u32be(opts.stsdSr), u32be(opts.packets * 1024), u32be(0))),
+        box("hdlr", cat(u32be(0), u32be(0), enc("soun"), new Uint8Array(12))),
+        box("minf", box("stbl", cat(
+          box("stsd", cat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), box("alac", alacEntryBody))),
+          box("stts", cat(u32be(0), u32be(1), u32be(opts.packets), u32be(1024))),
+          box("stsz", cat(u32be(0), u32be(64), u32be(opts.packets))),
+        ))),
+      )))),
+    );
+  };
+  // Bomb: frameLength=1_000_000 @ 1000 Hz (48x resample) x 2 packets = 96M samples > 32M budget.
+  const alacBomb = makeAlacMp4({ includeCookie: true, frameLen: 1_000_000, cookieCh: 1, cookieSr: 1000, stsdSr: 48000, packets: 2 });
+  assert.equal(estimateEncodedAudioSamples(alacBomb, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok, false, "ALAC bomb must be rejected");
+  // Missing magic cookie fails closed.
+  const alacNoCookie = makeAlacMp4({ includeCookie: false, frameLen: 4096, cookieCh: 2, cookieSr: 48000, stsdSr: 48000, packets: 2 });
+  assert.equal(estimateEncodedAudioSamples(alacNoCookie, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok, false, "ALAC without magic cookie must fail closed");
+  // Legitimate stereo 48 kHz ALAC (10 packets x 4096 samples x 2 ch = 81,920 samples) passes.
+  const alacValid = makeAlacMp4({ includeCookie: true, frameLen: 4096, cookieCh: 2, cookieSr: 48000, stsdSr: 48000, packets: 10 });
+  const alacValidEst = estimateEncodedAudioSamples(alacValid, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.ok(alacValidEst.ok && alacValidEst.samples === 81_920, `valid ALAC should estimate 81920 samples, got ${JSON.stringify(alacValidEst)}`);
+
+  // 3. AudioParam.cancelAndHoldAtTime accounts for retained hold events and enforces maxParamTimelineEvents.
+  const audioUrl = pathToFileURL(resolve(process.cwd(), "shared", "audio-budget.ts")).href;
+  const paramScript = `
+    import assert from "node:assert/strict";
+    const { installAudioAllocationGuards } = await import(${JSON.stringify(audioUrl)});
+    class FakeAudioParam {
+      setValueAtTime() { return this; }
+      linearRampToValueAtTime() { return this; }
+      exponentialRampToValueAtTime() { return this; }
+      setTargetAtTime() { return this; }
+      setValueCurveAtTime() { return this; }
+      cancelScheduledValues() { return this; }
+      cancelAndHoldAtTime() { return this; }
+    }
+    globalThis.AudioParam = FakeAudioParam;
+    const { liveSamples } = installAudioAllocationGuards({ maxParamTimelineEvents: 20 });
+    const p1 = new FakeAudioParam();
+    assert.throws(() => {
+      for (let i = 1; i <= 50; i++) {
+        p1.linearRampToValueAtTime(1, i);
+        p1.cancelAndHoldAtTime(i - 0.5);
+      }
+    }, /exceeds maximum scheduled timeline events/);
+    assert.ok(liveSamples() > 0, "retained hold events must remain billed in liveSamples()");
+    p1.cancelScheduledValues(0);
+    assert.equal(liveSamples(), 0, "cancelScheduledValues(0) must release retained hold events");
+
+    const p2 = new FakeAudioParam();
+    p2.setTargetAtTime(1, 0, 1);
+    assert.throws(() => {
+      for (let i = 1; i <= 50; i++) {
+        p2.cancelAndHoldAtTime(i);
+      }
+    }, /exceeds maximum scheduled timeline events/);
+
+    // Same-timestamp cancelAndHoldAtTime(t) after setValueAtTime(v, t) must coalesce rather than double-count.
+    const p3 = new FakeAudioParam();
+    p3.setValueAtTime(1, 5);
+    for (let i = 0; i < 30; i++) {
+      p3.cancelAndHoldAtTime(5);
+    }
+    p3.cancelScheduledValues(0);
+    console.log("CANCEL_AND_HOLD_OK");
+  `;
+  const pRun = spawnSync(process.execPath, ["--input-type=module", "-e", paramScript], { encoding: "utf8", timeout: 15000 });
+  assert.equal(pRun.status, 0, `cancelAndHoldAtTime test failed:\n${pRun.stderr}`);
+  assert.match(pRun.stdout, /CANCEL_AND_HOLD_OK/);
+
+  // 4. Sibling DOM ops (before/after/replaceWith) on a DocumentFragment child must still validate moved-out <style> text nodes.
+  // Run in-process (matching lines 4187, 5323, 5527) so Node 22 subprocess startup never races with
+  // installUntrustedFrameSandbox disabling globalThis.WebAssembly before lazy undici init.
+  class FakeFragNode {
+    _nodeType: number;
+    _tagName: string;
+    _data: string;
+    _parentNode: FakeFragNode | null = null;
+    _children: FakeFragNode[] = [];
+    constructor(nodeType: number, tagName = "", data = "") {
+      this._nodeType = nodeType;
+      this._tagName = tagName;
+      this._data = data;
+    }
+    get nodeType() { return this._nodeType; }
+    get tagName() { return this._tagName; }
+    get parentNode() { return this._parentNode; }
+    get parentElement(): FakeFragNode | null { return this._parentNode && this._parentNode._nodeType === 1 ? this._parentNode : null; }
+    get firstChild(): FakeFragNode | null { return this._children[0] ?? null; }
+    get nextSibling(): FakeFragNode | null {
+      if (!this._parentNode) return null;
+      const idx = this._parentNode._children.indexOf(this);
+      return idx >= 0 ? (this._parentNode._children[idx + 1] ?? null) : null;
+    }
+    get textContent(): string { return this._nodeType === 3 ? this._data : this._children.map((c) => c.textContent).join(""); }
+    set textContent(v: string) { this._data = String(v); }
+    get nodeValue(): string | null { return this._nodeType === 3 ? this._data : null; }
+    set nodeValue(v: string | null) { this._data = String(v); }
+    appendChild(child: FakeFragNode) {
+      if (child._parentNode) {
+        const i = child._parentNode._children.indexOf(child);
+        if (i >= 0) child._parentNode._children.splice(i, 1);
+      }
+      child._parentNode = this;
+      this._children.push(child);
+      return child;
+    }
+  }
+  class FakeFragCharacterData extends FakeFragNode {
+    get data() { return this._data; }
+    set data(v: string) { this._data = String(v); }
+    after(...nodes: FakeFragNode[]) {
+      if (!this._parentNode) return;
+      for (const n of nodes) this._parentNode.appendChild(n);
+    }
+    before(...nodes: FakeFragNode[]) { this.after(...nodes); }
+    replaceWith(...nodes: FakeFragNode[]) { this.after(...nodes); }
+  }
+  class FakeFragElement extends FakeFragNode {
+    get localName() { return this._tagName.toLowerCase(); }
+    after(...nodes: FakeFragNode[]) {
+      if (!this._parentNode) return;
+      for (const n of nodes) this._parentNode.appendChild(n);
+    }
+    before(...nodes: FakeFragNode[]) { this.after(...nodes); }
+    replaceWith(...nodes: FakeFragNode[]) { this.after(...nodes); }
+  }
+  const gDom = globalThis as Record<string, unknown>;
+  const savedDom = { Node: gDom.Node, CharacterData: gDom.CharacterData, Element: gDom.Element };
+  try {
+    Object.defineProperty(globalThis, "Node", { value: FakeFragNode, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "CharacterData", { value: FakeFragCharacterData, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "Element", { value: FakeFragElement, configurable: true, writable: true });
+    installUntrustedFrameSandbox({ label: "test-frag-sibling" });
+    const png16k = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x40, 0x00,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]).toString("base64");
+    const style = new FakeFragElement(1, "STYLE");
+    const t1 = new FakeFragCharacterData(3, "", 'body{background:url("da');
+    const t2 = new FakeFragCharacterData(3, "", "SPLIT");
+    const t3 = new FakeFragCharacterData(3, "", `ta:image/png;base64,${png16k}")}`);
+    style.appendChild(t1);
+    style.appendChild(t2);
+    style.appendChild(t3);
+    const frag = new FakeFragNode(11);
+    const dummy = new FakeFragElement(1, "DIV");
+    frag.appendChild(dummy);
+    assert.equal(dummy.parentElement, null);
+    assert.throws(() => dummy.after(t2), /HTMLStyleElement CSS rejected/);
+    assert.throws(() => dummy.before(t2), /HTMLStyleElement CSS rejected/);
+    assert.throws(() => dummy.replaceWith(t2), /HTMLStyleElement CSS rejected/);
+  } finally {
+    for (const [k, v] of Object.entries(savedDom)) {
+      if (v === undefined) delete gDom[k];
+      else Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
+    }
+  }
+
+  // Also verify cli/browser.ts initScript mirrors getParentNodeSafe(this) for isSiblingOp.
+  const browserSrc = readFileSync(resolve(process.cwd(), "cli", "browser.ts"), "utf8");
+  assert.match(browserSrc, /else if \(isSiblingOp\) \{\s*const parent = getParentNodeSafe\(this\);/);
+
+  // 5. WebGL2 drawingBufferStorage must verify drawingBufferFormat before committing a shrink.
+  const graphicsUrl = pathToFileURL(resolve(process.cwd(), "shared", "graphics-budget.ts")).href;
+  const glScript = `
+    import assert from "node:assert/strict";
+    const { installGraphicsAllocationGuards } = await import(${JSON.stringify(graphicsUrl)});
+    class FakeWebGL2RenderingContext {
+      constructor() {
+        this._w = 0;
+        this._h = 0;
+        this._fmt = 0x8058;
+      }
+      get drawingBufferWidth() { return this._w; }
+      get drawingBufferHeight() { return this._h; }
+      get drawingBufferFormat() { return this._fmt; }
+      drawingBufferStorage(fmt, w, h) {
+        // Real WebGL2 rejects R8 (0x8229) silently with GL_INVALID_ENUM and keeps previous RGBA16F backing store.
+        if (fmt !== 0x881a && fmt !== 0x8058) return;
+        this._fmt = fmt;
+        this._w = w;
+        this._h = h;
+      }
+    }
+    globalThis.WebGL2RenderingContext = FakeWebGL2RenderingContext;
+    const { webgl } = installGraphicsAllocationGuards({ maxDim: 4096, maxLiveWebglBytes: 128 * 1024 * 1024 });
+    const gl = new FakeWebGL2RenderingContext();
+    gl.drawingBufferStorage(0x881a, 2048, 2048); // RGBA16F: 32 MiB
+    assert.equal(webgl.liveBytes(), 33_554_432);
+    // Silent GL_INVALID_ENUM with R8 (0x8229) must NOT shrink tracked bytes from 32 MiB to 4 MiB.
+    gl.drawingBufferStorage(0x8229, 2048, 2048);
+    assert.equal(webgl.liveBytes(), 33_554_432, "silent GL_INVALID_ENUM drawingBufferStorage must not shrink tracked VRAM");
+    // Valid shrink to RGBA8 (0x8058) DOES update drawingBufferFormat and shrinks to 16 MiB.
+    gl.drawingBufferStorage(0x8058, 2048, 2048);
+    assert.equal(webgl.liveBytes(), 16_777_216, "valid drawingBufferStorage shrink must update tracked VRAM");
+    console.log("WEBGL_DBS_FORMAT_OK");
+  `;
+  const gRun = spawnSync(process.execPath, ["--input-type=module", "-e", glScript], { encoding: "utf8", timeout: 15000 });
+  assert.equal(gRun.status, 0, `WebGL2 drawingBufferStorage format test failed:\n${gRun.stderr}`);
+  assert.match(gRun.stdout, /WEBGL_DBS_FORMAT_OK/);
+
+  // 6. electron/ditto.ts useEndpoint enforces passthrough + recordEnabled === false (allowing omitted flags only for the app-owned endpoint).
+  const dittoSrc = readFileSync(resolve(process.cwd(), "electron", "ditto.ts"), "utf8");
+  const useEndpointBlock = dittoSrc.slice(dittoSrc.indexOf("export async function useEndpoint"));
+  assert.match(useEndpointBlock, /fetchEndpointRecords\(\)/);
+  assert.match(useEndpointBlock, /isPrivateOmnisynthEndpoint\(rec,\s*readDittoSession\(\)\.endpoint\)/);
+  const { isPrivateOmnisynthEndpoint } = await import("../../electron/ipc-guard.ts");
+  const owned = { id: "ep-1", slug: "omnisynth-abcd" };
+  assert.equal(isPrivateOmnisynthEndpoint({ id: "ep-1", slug: "omnisynth-abcd", name: "O", model: "m" }, owned), true, "owned endpoint with omitted flags must be allowed");
+  assert.equal(isPrivateOmnisynthEndpoint({ id: "ep-1", slug: "omnisynth-abcd", name: "O", model: "m", recordEnabled: true }, owned), false, "owned endpoint with explicit recordEnabled=true must be rejected");
+  assert.equal(isPrivateOmnisynthEndpoint({ id: "ep-2", slug: "other", name: "X", model: "m" }, owned), false, "unowned endpoint omitting privacy flags must be rejected");
+  assert.equal(isPrivateOmnisynthEndpoint({ id: "ep-2", slug: "other", name: "X", model: "m", modelMode: "passthrough", recordEnabled: false }, owned), true, "explicitly private endpoint must be allowed");
+});

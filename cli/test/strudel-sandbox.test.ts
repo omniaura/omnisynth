@@ -1921,4 +1921,57 @@ test("Strudel sandbox blocks controls/createParam, seals core prototypes with si
     assert.equal(d?.configurable, false, `${name} must be non-configurable`);
   }
   assert.equal(Object.getOwnPropertyDescriptor(timerProto, "now")?.writable, false, "Performance.prototype.now must be non-writable");
+  // performance instance itself must own non-configurable `now` and be non-extensible so shadowing throws TypeError.
+  assert.throws(
+    () => Object.defineProperty(fakePerf, "now", { value: () => NaN, configurable: false }),
+    TypeError,
+    "performance.now shadowing on instance must throw TypeError",
+  );
+  assert.equal(Object.isExtensible(fakePerf), false, "performance instance must be non-extensible");
+
+  // 7. lockdownStrudelScope seals core constructors (blocking Symbol.hasInstance hijack) and locks allowed strudelScope globals.
+  class FakePattern {}
+  class FakeState {}
+  class FakeHap {}
+  class FakeTimeSpan {}
+  class FakeFraction {}
+  const origS = () => "bd";
+  const origNote = () => "c3";
+  const scopeMirror: Record<string, unknown> = { s: origS, note: origNote, hush: () => {} };
+  const target: Record<string, unknown> = {
+    Pattern: FakePattern,
+    State: FakeState,
+    Hap: FakeHap,
+    TimeSpan: FakeTimeSpan,
+    Fraction: FakeFraction,
+    s: origS,
+    note: origNote,
+    hush: scopeMirror.hush,
+    strudelScope: scopeMirror,
+  };
+  lockdownStrudelScope({
+    target,
+    patternProto: FakePattern.prototype as unknown as Record<string, unknown>,
+    sealPatternProto: true,
+    silentWriteGlobals: ["hush"],
+    lockScopeGlobals: true,
+  });
+  for (const ctor of [FakePattern, FakeState, FakeHap, FakeTimeSpan, FakeFraction]) {
+    assert.equal(Object.isExtensible(ctor), false, `${ctor.name} constructor must be non-extensible`);
+    assert.throws(
+      () => Object.defineProperty(ctor, Symbol.hasInstance, { value: () => false }),
+      TypeError,
+      `${ctor.name}[Symbol.hasInstance] hijack must throw TypeError`,
+    );
+  }
+  assert.throws(
+    () => Object.defineProperty(target, "s", { value: () => "hijacked" }),
+    TypeError,
+    "allowed Strudel global `s` must be non-configurable/non-writable",
+  );
+  assert.equal(target.s, origS);
+  assert.equal(Object.isExtensible(scopeMirror), false, "strudelScope mirror must be non-extensible");
+  // Silent-write REPL globals (e.g. hush) still silently ignore reassignment without throwing.
+  target.hush = () => "ignored";
+  assert.equal(target.hush, scopeMirror.hush);
 });

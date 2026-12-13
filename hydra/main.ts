@@ -240,7 +240,7 @@ const live: Record<string, () => unknown> = {
   a: () => audio,
   level: () => () => audio.level,
 };
-const scope = new Proxy(_ObjectCreate(null) as Record<string, unknown>, {
+const scope = new Proxy(_ObjectFreeze(_ObjectCreate(null)) as Record<string, unknown>, {
   has: (_t, key) =>
     typeof key === "string" &&
     !_ReflectApply(_SetHas, BLOCKED_SYNTH_KEYS, [key]) &&
@@ -253,13 +253,20 @@ const scope = new Proxy(_ObjectCreate(null) as Record<string, unknown>, {
     const v = synth[key];
     return typeof v === "function" ? (_ReflectApply(_FunctionBind, v, [synth]) as unknown) : v;
   },
+  set: () => false,
+  defineProperty: () => false,
+  deleteProperty: () => false,
+  setPrototypeOf: () => false,
+  preventExtensions: () => false,
+  getOwnPropertyDescriptor: () => undefined,
+  ownKeys: () => [],
 });
 
 function evaluate(code: string): void {
   // Clear outputs first so a stale chain never keeps rendering under (or instead of) the new sketch.
   resetSketch();
   if (!(_ReflectApply(_StringTrim, code, []) as string)) return;
-  new _Function("scope", `with (scope) {\n${code}\n}`)(scope);
+  new _Function("__omnisynthHydraScope", `with (__omnisynthHydraScope) {\n${code}\n}`)(scope);
 }
 
 window.addEventListener("message", (event) => {

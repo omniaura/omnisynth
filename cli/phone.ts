@@ -8,7 +8,7 @@
  * only, so "the bass loses 78% of its energy" is about the speaker, not the
  * compressor.
  */
-import { integratedLoudness, limit, round } from "./dsp.ts";
+import { applyGain, integratedLoudness, limit, round } from "./dsp.ts";
 import { applyFilters, BANDS, biquad, butterworth, type Biquad, loudnessStats, mono, spectralFrames } from "./spectrum.ts";
 
 export interface PhoneProfile {
@@ -108,10 +108,22 @@ export function compress(channels: Float32Array[], sampleRate: number, c: { thre
   let ms = 0;
   let gr = 0;
   let maxGr = 0;
+  const MAX_COMPRESS_SAMPLE = 1e12;
   const n = channels[0]?.length ?? 0;
   for (let i = 0; i < n; i++) {
     let p = 0;
-    for (const ch of channels) p = Math.max(p, ch[i] * ch[i]);
+    for (const ch of channels) {
+      const raw = ch[i];
+      const s = Number.isFinite(raw)
+        ? raw > MAX_COMPRESS_SAMPLE
+          ? MAX_COMPRESS_SAMPLE
+          : raw < -MAX_COMPRESS_SAMPLE
+            ? -MAX_COMPRESS_SAMPLE
+            : raw
+        : 0;
+      if (s !== raw) ch[i] = s;
+      p = Math.max(p, s * s);
+    }
     ms = rmsCoef * ms + (1 - rmsCoef) * p;
     const level = 10 * Math.log10(ms + 1e-20);
     const over = level - c.thresholdDb;
@@ -120,9 +132,18 @@ export function compress(channels: Float32Array[], sampleRate: number, c: { thre
     else if (over > -knee / 2) target = ((over + knee / 2) ** 2 / (2 * knee)) * (1 - 1 / c.ratio);
     if (c.maxGrDb !== undefined) target = Math.min(target, c.maxGrDb);
     gr = target > gr ? att * gr + (1 - att) * target : rel * gr + (1 - rel) * target;
-    if (gr > maxGr) maxGr = gr;
+    if (Number.isFinite(gr) && gr > maxGr) maxGr = gr;
     const g = Math.pow(10, -gr / 20) * makeup;
-    for (const ch of channels) ch[i] *= g;
+    for (const ch of channels) {
+      const y = ch[i] * g;
+      ch[i] = Number.isFinite(y)
+        ? y > MAX_COMPRESS_SAMPLE
+          ? MAX_COMPRESS_SAMPLE
+          : y < -MAX_COMPRESS_SAMPLE
+            ? -MAX_COMPRESS_SAMPLE
+            : y
+        : 0;
+    }
   }
   return maxGr;
 }
@@ -147,7 +168,7 @@ export function simulatePhone(channels: Float32Array[], sampleRate: number, prof
   const after = integratedLoudness(out.length === 1 ? [out[0], out[0]] : out, sampleRate);
   if (Number.isFinite(before) && Number.isFinite(after)) {
     const g = Math.pow(10, (before - after) / 20);
-    for (const c of out) for (let i = 0; i < c.length; i++) c[i] *= g;
+    applyGain(out, g);
   }
   const compressorDb = compress(out, sampleRate, p.compressor);
   const limiterDb = limit(out, sampleRate, p.ceilingDb);
@@ -172,9 +193,13 @@ export function bandSurvival(channels: Float32Array[], sampleRate: number, p: Ph
   const totalOut = BANDS.reduce((a, _, k) => a + sum(output, k), 0);
   const bands = BANDS.map((b, k) => {
     const i = sum(input, k);
-    return { band: b.id, label: b.label, kept: i > 0 ? round(sum(output, k) / i, 3) : 0, inputShare: total > 0 ? round(i / total, 3) : 0 };
+    const o = sum(output, k);
+    const kept = Number.isFinite(i) && i > 0 && Number.isFinite(o) ? round(o / i, 3) : 0;
+    const inputShare = Number.isFinite(total) && total > 0 && Number.isFinite(i) ? round(i / total, 3) : 0;
+    return { band: b.id, label: b.label, kept, inputShare };
   });
-  return { bands, totalKept: total > 0 ? round(totalOut / total, 3) : 0 };
+  const totalKept = Number.isFinite(total) && total > 0 && Number.isFinite(totalOut) ? round(totalOut / total, 3) : 0;
+  return { bands, totalKept };
 }
 
 export interface PhoneReport {

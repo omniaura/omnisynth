@@ -2071,3 +2071,59 @@ test("Pass 35: lockSandboxBuiltins locks parseInt/isNaN/atob, materializeGuarded
   assert.match(strudelMainSrc, /capturedSetMaxPolyphony,\s*undefined,\s*\[currentMaxPolyphony\]/);
   assert.match(strudelMainSrc, /maxDurationSeconds:\s*MAX_STRUDEL_VOICE_DURATION_SECONDS/);
 });
+
+test("Pass 37: repeated lockdownStrudelScope retains strudelScope for lockScopeGlobals and sanitizeStrudelHapValue clamps hold", () => {
+  // 1. Mimic cli/render-page/main.ts: first lockdownStrudelScope() clears target.strudelScope,
+  //    then a helper is added to scope before the second call with lockScopeGlobals: true.
+  class FakePattern {}
+  class FakeState {}
+  class FakeHap {}
+  class FakeTimeSpan {}
+  class FakeFraction {}
+  const scopeMirror: Record<string, unknown> = {
+    s: () => "orig-s",
+    stack: () => "orig-stack",
+    setcps: () => "orig-setcps",
+    register: () => "evil",
+  };
+  const fakeTarget: Record<string, unknown> = {
+    strudelScope: scopeMirror,
+    s: scopeMirror.s,
+    stack: scopeMirror.stack,
+    setcps: scopeMirror.setcps,
+    register: scopeMirror.register,
+    Pattern: FakePattern,
+    State: FakeState,
+    Hap: FakeHap,
+    TimeSpan: FakeTimeSpan,
+    Fraction: FakeFraction,
+  };
+  lockdownStrudelScope({ target: fakeTarget, patternProto: FakePattern.prototype as unknown as Record<string, unknown> });
+  assert.equal(fakeTarget.strudelScope, undefined, "first lockdownStrudelScope clears target.strudelScope");
+
+  // Second call (after registering extra helpers) must still lock all allowed globals and seal scopeMirror.
+  scopeMirror.cpm = () => "orig-cpm";
+  fakeTarget.cpm = scopeMirror.cpm;
+  lockdownStrudelScope({
+    target: fakeTarget,
+    patternProto: FakePattern.prototype as unknown as Record<string, unknown>,
+    sealPatternProto: true,
+    lockScopeGlobals: true,
+  });
+  for (const key of ["s", "stack", "setcps", "cpm", "Pattern", "State", "Hap", "TimeSpan", "Fraction"]) {
+    const desc = Object.getOwnPropertyDescriptor(fakeTarget, key);
+    assert.ok(desc && desc.configurable === false && desc.writable === false, `target.${key} must be locked non-writable/non-configurable`);
+  }
+  assert.equal(Object.isExtensible(scopeMirror), false, "captured strudelScope mirror must be non-extensible");
+
+  // 2. sanitizeStrudelHapValue clamps own and prototype-inherited `hold` to MAX_STRUDEL_RELEASE_SECONDS.
+  const ownHold = sanitizeStrudelHapValue({ s: "sine", hold: 1e9 });
+  assert.equal(ownHold.hold, MAX_STRUDEL_RELEASE_SECONDS);
+  const negHold = sanitizeStrudelHapValue({ s: "sine", hold: -5 });
+  assert.equal(negHold.hold, 0);
+  const proto = { hold: 1e9 };
+  const inherited = Object.create(proto) as Record<string, unknown>;
+  inherited.s = "sine";
+  const sanInherited = sanitizeStrudelHapValue(inherited);
+  assert.equal(sanInherited.hold, undefined, "prototype-inherited hold must be shadowed");
+});

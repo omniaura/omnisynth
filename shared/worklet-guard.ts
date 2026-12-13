@@ -736,23 +736,59 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       // Identifier or keyword
       if (isIdentStart(c) || (c === 92 && i + 1 < len && ch(i + 1) === 117)) {
         const start = i;
+        let hasUnicodeEscape = false;
+        let decodedWord = "";
+        let segStart = i;
         while (i < len) {
           const ic = ch(i);
           if (isIdentPart(ic)) {
             i++;
           } else if (ic === 92 && i + 1 < len && ch(i + 1) === 117) {
+            hasUnicodeEscape = true;
+            if (i > segStart) decodedWord += sub(segStart, i);
             i += 2;
             if (i < len && ch(i) === 123) {
-              while (i < len && ch(i) !== 125) i++;
-              if (i < len) i++;
+              i++;
+              const hexStart = i;
+              while (i < len && ch(i) !== 125) {
+                if (!isHex(ch(i))) {
+                  throw new _Error("Invalid unicode escape in identifier in worklet module.");
+                }
+                i++;
+              }
+              if (i >= len || i === hexStart) {
+                throw new _Error("Invalid unicode escape in identifier in worklet module.");
+              }
+              const cp = _parseInt(sub(hexStart, i), 16);
+              i++;
+              if (_isNaN(cp) || cp > 0x10ffff) {
+                throw new _Error("Invalid unicode code point in identifier in worklet module.");
+              }
+              decodedWord += _fromCodePoint(cp);
             } else {
+              if (
+                i + 4 > len ||
+                !isHex(ch(i)) ||
+                !isHex(ch(i + 1)) ||
+                !isHex(ch(i + 2)) ||
+                !isHex(ch(i + 3))
+              ) {
+                throw new _Error("Invalid unicode escape in identifier in worklet module.");
+              }
+              decodedWord += _fromCharCode(_parseInt(sub(i, i + 4), 16));
               i += 4;
             }
+            segStart = i;
           } else {
             break;
           }
         }
         const word = sub(start, i);
+        if (hasUnicodeEscape) {
+          if (i > segStart) decodedWord += sub(segStart, i);
+        } else {
+          decodedWord = word;
+        }
         pushTok("ident", word, curDepth, start, i);
         const prevWasMember = prevKind === "punct" && (prevValue === "." || prevValue === "#");
         const inForHeader = isInForHeader();
@@ -764,7 +800,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             forAwaitUsingState[parenLen - 1] = 1;
             isAwaitUsingLead = true;
           } else if (awSt === 1) {
-            if (!prevWasMember && !sawLineTerm && word === "using") {
+            if (!prevWasMember && !sawLineTerm && decodedWord === "using") {
               forAwaitUsingState[parenLen - 1] = 2;
               isAwaitUsingLead = true;
             } else {
@@ -788,6 +824,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const isForOf =
           !prevWasMember &&
           !isAwaitUsingBinding &&
+          fnExprHeader !== 1 &&
+          fnExprHeader !== 2 &&
           word === "of" &&
           inForHeader &&
           forCanBeOf[parenLen - 1] === true &&
@@ -796,12 +834,14 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
               (prevValue !== "var" &&
                 prevValue !== "let" &&
                 prevValue !== "const" &&
+                prevValue !== "class" &&
+                prevValue !== "function" &&
                 !EXPR_KEYWORDS[prevValue]))) ||
             (prevKind === "punct" && (prevValue === "]" || prevValue === "}" || prevValue === ")")));
         if (
           inForHeader &&
           !isAwaitUsingLead &&
-          (isForOf || (!prevWasMember && EXPR_KEYWORDS[word] && word !== "new"))
+          (isForOf || (!prevWasMember && EXPR_KEYWORDS[word] && word !== "new" && word !== "extends"))
         ) {
           forCanBeOf[parenLen - 1] = false;
         }
@@ -1271,7 +1311,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         parenStack[parenLen - 1] === "for" &&
         braceLen + bracketDepth === forBaseDepth[parenLen - 1] &&
         c !== 46 /* . */ &&
-        c !== 35 /* # */
+        c !== 35 /* # */ &&
+        !(c === 42 /* * */ && fnExprHeader === 1)
       ) {
         forCanBeOf[parenLen - 1] = false;
       }

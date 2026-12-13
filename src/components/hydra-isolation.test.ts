@@ -1491,3 +1491,121 @@ test("Pass 36: Hydra o0.resize/o0.tick reject fake receivers and hostile getters
   assert.equal(run.status, 0, `Hydra Pass 36 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /HYDRA_PASS36_OK/);
 });
+
+test("Pass 37: Hydra guardedGlslOut defeats transforms getter TOCTOU and wrapUntrustedCallback coerces return values before restoring hostOutputResourceDepth", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const script = `
+    import assert from "node:assert/strict";
+    import { hardenHydraRuntime } from ${JSON.stringify(pathToFileURL(join(ROOT, "hydra/hardening.ts")).href)};
+    import Output from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href)};
+    import HydraSource from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href)};
+    import GeneratorFactory from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href)};
+
+    const reglFn = (spec) => (props) => {
+      // Simulate regl's draw pass invoking every dynamic uniform function and coercing its return value
+      // to Number / array elements while Output.prototype.tick holds hostOutputResourceDepth > 0.
+      if (spec && spec.uniforms) {
+        for (const v of Object.values(spec.uniforms)) {
+          if (typeof v === "function") {
+            const out = v({}, props || {});
+            if (out && typeof out === "object") {
+              Number(out);
+              if (typeof out.length === "number") {
+                for (let i = 0; i < out.length; i++) Number(out[i]);
+              }
+            } else {
+              Number(out);
+            }
+          }
+        }
+      }
+      if (typeof spec.framebuffer === "function") spec.framebuffer();
+      return spec;
+    };
+    const fakeRegl = Object.assign(reglFn, {
+      buffer: () => Object.assign(() => {}, { destroy() {}, subdata() {}, _buffer: { destroy() {} } }),
+      texture: () => Object.assign(() => {}, { destroy() {}, subimage() {}, resize() {}, width: 64, height: 64 }),
+      framebuffer: (opts) => Object.assign(() => {}, { color: [opts.color], destroy() {}, use() {}, resize() {} }),
+      prop: (k) => ({ __prop: k }),
+      clear() {},
+      frame() { return { cancel() {} }; },
+      destroy() {},
+      on() {},
+    });
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, precision: "mediump", label: "o" + i, width: 64, height: 64 }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const synth = {
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      render() {}, hush() {}, update: () => {}, afterUpdate: () => {},
+    };
+    const gen = new GeneratorFactory({
+      defaultOutput: outputs[0],
+      defaultUniforms: { time: fakeRegl.prop("time"), resolution: fakeRegl.prop("resolution") },
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    synth.setFunction = gen.setFunction.bind(gen);
+    const hydraObj = { o: outputs, s: sources, regl: fakeRegl, generator: gen, synth, hush() {}, tick() {} };
+    hardenHydraRuntime(hydraObj, synth);
+
+    // 1. TOCTOU getter on GlslSource.transforms returning undefined on 1st read and forged transforms
+    //    on 2nd read must never bypass snapshotSafeHydraGraph() or invoke raw this.transforms twice.
+    const g = synth.osc(10);
+    const forged = g.transforms;
+    let toctouReads = 0;
+    let leakedFromToctou = false;
+    forged[0].userArgs = [
+      () => {
+        if (outputs[0].fbos !== undefined || outputs[0].positionBuffer !== undefined || sources[0].tex !== undefined) {
+          leakedFromToctou = true;
+        }
+        return 10;
+      },
+    ];
+    Object.defineProperty(g, "transforms", {
+      get() {
+        return toctouReads++ === 0 ? undefined : forged;
+      },
+    });
+    assert.throws(() => g.out(outputs[0]), "TOCTOU undefined-then-forged transforms getter must fail");
+    assert.equal(toctouReads, 1, "transforms getter must only be read once");
+    assert.equal(leakedFromToctou, false, "unwrapped forged callback must never run");
+
+    // 2. Hostile valueOf() / array element getter returned from a uniform callback or array-utils _ease
+    //    must be coerced BEFORE wrapUntrustedCallback restores hostOutputResourceDepth.
+    let leakedFromValueOf = false;
+    let leakedFromEase = false;
+    synth.osc(() => ({
+      valueOf() {
+        if (outputs[0].fbos !== undefined || outputs[0].positionBuffer !== undefined || sources[0].tex !== undefined) {
+          leakedFromValueOf = true;
+        }
+        try { outputs[0].getCurrent(); leakedFromValueOf = true; } catch {}
+        try { sources[0].regl.texture({}); leakedFromValueOf = true; } catch {}
+        return 10;
+      },
+    })).out(outputs[0]);
+    outputs[0].tick({ time: 1, bpm: 120, resolution: [64, 64] });
+    assert.equal(leakedFromValueOf, false, "uniform callback return valueOf() must execute with hostOutputResourceDepth === 0");
+
+    const seqArr = [1, 2];
+    seqArr._smooth = 0.5;
+    seqArr._ease = () => ({
+      valueOf() {
+        if (outputs[0].fbos !== undefined || outputs[0].positionBuffer !== undefined || sources[0].tex !== undefined) {
+          leakedFromEase = true;
+        }
+        try { sources[0].regl.texture({}); leakedFromEase = true; } catch {}
+        return 0.5;
+      },
+    });
+    synth.osc(seqArr).out(outputs[0]);
+    outputs[0].tick({ time: 1, bpm: 120, resolution: [64, 64] });
+    assert.equal(leakedFromEase, false, "array-utils _ease return valueOf() must execute with hostOutputResourceDepth === 0");
+    console.log("HYDRA_PASS37_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 37 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS37_OK/);
+});

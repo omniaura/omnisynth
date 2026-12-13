@@ -1877,22 +1877,34 @@ export function inspectEncodedImageDimensions(
                 }
               }
             } else if (imgMatch4(bytes, p + 4, 0x73, 0x74, 0x73, 0x64) && bodyStart + 8 <= bodyEnd) {
-              const cnt = _MathMin(imgU32be(bytes, bodyStart + 4), 16);
+              const rawCnt = imgU32be(bytes, bodyStart + 4);
+              if (rawCnt > 16) return false;
               let ep = bodyStart + 8;
-              for (let i = 0; i < cnt && ep + 36 <= bodyEnd; i++) {
-                const esz = imgU32be(bytes, ep);
-                if (esz < 36 || ep + esz > bodyEnd) break;
+              for (let i = 0; i < rawCnt; i++) {
+                if (ep + 8 > bodyEnd) return false;
+                let esz = imgU32be(bytes, ep);
+                let ehLen = 8;
+                if (esz === 1) {
+                  if (ep + 16 > bodyEnd) return false;
+                  esz = imgU64be(bytes, ep + 8);
+                  ehLen = 16;
+                } else if (esz === 0) {
+                  esz = bodyEnd - ep;
+                }
+                if (esz < ehLen + 28 || ep + esz > bodyEnd) return false;
+                const entryTypeOff = ep + 4;
+                const visualOff = ep + ehLen;
                 if (
-                  imgMatch4(bytes, ep + 4, 0x68, 0x76, 0x63, 0x31) || // hvc1
-                  imgMatch4(bytes, ep + 4, 0x68, 0x65, 0x76, 0x31) // hev1
+                  imgMatch4(bytes, entryTypeOff, 0x68, 0x76, 0x63, 0x31) || // hvc1
+                  imgMatch4(bytes, entryTypeOff, 0x68, 0x65, 0x76, 0x31) // hev1
                 ) {
                   hasUnsupportedCodec = true;
-                } else if (imgMatch4(bytes, ep + 4, 0x61, 0x76, 0x30, 0x31)) {
+                } else if (imgMatch4(bytes, entryTypeOff, 0x61, 0x76, 0x30, 0x31)) {
                   if (curTrack) curTrack.isAv1 = true;
-                  // VisualSampleEntry stores width/height as u16be at offset +32/+34, child boxes from +86.
-                  maxW = _MathMax(maxW, imgU16be(bytes, ep + 32));
-                  maxH = _MathMax(maxH, imgU16be(bytes, ep + 34));
-                  if (ep + 86 <= ep + esz && !walkAvif(ep + 86, ep + esz, depth + 1, curTrack)) return false;
+                  // VisualSampleEntry stores width/height as u16be at +24/+26 after the box header, child boxes at +78.
+                  maxW = _MathMax(maxW, imgU16be(bytes, visualOff + 24));
+                  maxH = _MathMax(maxH, imgU16be(bytes, visualOff + 26));
+                  if (visualOff + 78 <= ep + esz && !walkAvif(visualOff + 78, ep + esz, depth + 1, curTrack)) return false;
                 }
                 ep += esz;
               }
@@ -1906,16 +1918,63 @@ export function inspectEncodedImageDimensions(
           return { ok: false, reason: "invalid or unsupported AVIF/HEIF container" };
         }
 
-        // Inspect all AV1 item payloads referenced by `iloc` (reassembling multi-extent items).
+        // Inspect all AV1 item payloads and derived `grid`/`iovl` canvas dimensions referenced by `iloc`.
         const isNonAv1MetaItemType = (t: string | undefined): boolean =>
-          t === "Exif" || t === "mime" || t === "uri " || t === "grid" || t === "iden" || t === "iovl" || t === "tmap";
+          t === "Exif" || t === "mime" || t === "uri " || t === "iden" || t === "tmap";
+        const inspectDerivedImagePayload = (
+          kind: "grid" | "iovl",
+          buf: Uint8Array,
+          start: number,
+          end: number,
+        ): boolean => {
+          const len = end - start;
+          if (kind === "grid") {
+            // ISO/IEC 23008-12 §6.6.2.3.2 ImageGrid: version(1), flags(1), rows_m1(1), cols_m1(1), output_width/height (2B or 4B each).
+            if (len < 8 || buf[start] !== 0) return false;
+            const fieldLen32 = (buf[start + 1] & 1) !== 0;
+            if (fieldLen32) {
+              if (len < 12) return false;
+              const gw = imgU32be(buf, start + 4);
+              const gh = imgU32be(buf, start + 8);
+              if (gw < 1 || gh < 1) return false;
+              maxW = _MathMax(maxW, gw);
+              maxH = _MathMax(maxH, gh);
+            } else {
+              const gw = imgU16be(buf, start + 4);
+              const gh = imgU16be(buf, start + 6);
+              if (gw < 1 || gh < 1) return false;
+              maxW = _MathMax(maxW, gw);
+              maxH = _MathMax(maxH, gh);
+            }
+            return true;
+          }
+          // ISO/IEC 23008-12 §6.6.2.4.2 ImageOverlay: version(1), flags(1), canvas_fill_value(4x u16 = 8B), output_width/height (2B or 4B each).
+          if (len < 14 || buf[start] !== 0) return false;
+          const fieldLen32 = (buf[start + 1] & 1) !== 0;
+          if (fieldLen32) {
+            if (len < 18) return false;
+            const ow = imgU32be(buf, start + 10);
+            const oh = imgU32be(buf, start + 14);
+            if (ow < 1 || oh < 1) return false;
+            maxW = _MathMax(maxW, ow);
+            maxH = _MathMax(maxH, oh);
+          } else {
+            const ow = imgU16be(buf, start + 10);
+            const oh = imgU16be(buf, start + 12);
+            if (ow < 1 || oh < 1) return false;
+            maxW = _MathMax(maxW, ow);
+            maxH = _MathMax(maxH, oh);
+          }
+          return true;
+        };
         if (ilocItems.length > 0) {
           let totalReassembled = 0;
           for (let ii = 0; ii < ilocItems.length; ii++) {
             const item = ilocItems[ii];
             const tStr = itemTypes[item.id];
             if (hasIinf && isNonAv1MetaItemType(tStr)) continue;
-            if (hasIinf && tStr !== undefined && tStr !== "av01") {
+            const isDerived = hasIinf && (tStr === "grid" || tStr === "iovl");
+            if (hasIinf && !isDerived && tStr !== undefined && tStr !== "av01") {
               return { ok: false, reason: "AVIF contains unsupported image item type" };
             }
             const origin = item.method === 1 ? idatStart : 0;
@@ -1930,9 +1989,15 @@ export function inspectEncodedImageDimensions(
               if (extOff < origin || extLen < 0 || extOff + extLen > limit) {
                 return { ok: false, reason: "AVIF iloc extent out of bounds" };
               }
-              const found = scanAv1Obus(bytes, extOff, extOff + extLen);
-              if (found < 0) return { ok: false, reason: "invalid AV1 OBU bitstream in AVIF item" };
-              av1ItemSeqCount += found;
+              if (isDerived) {
+                if (!inspectDerivedImagePayload(tStr as "grid" | "iovl", bytes, extOff, extOff + extLen)) {
+                  return { ok: false, reason: `invalid AVIF ${tStr} item payload` };
+                }
+              } else {
+                const found = scanAv1Obus(bytes, extOff, extOff + extLen);
+                if (found < 0) return { ok: false, reason: "invalid AV1 OBU bitstream in AVIF item" };
+                av1ItemSeqCount += found;
+              }
             } else {
               let itemLen = 0;
               for (let ei = 0; ei < item.extents.length; ei++) {
@@ -1956,9 +2021,15 @@ export function inspectEncodedImageDimensions(
                 _ReflectApply(_u8Set, joined, [slice, dst]);
                 dst += extLen;
               }
-              const found = scanAv1Obus(joined, 0, joined.length);
-              if (found < 0) return { ok: false, reason: "invalid AV1 OBU bitstream in AVIF item" };
-              av1ItemSeqCount += found;
+              if (isDerived) {
+                if (!inspectDerivedImagePayload(tStr as "grid" | "iovl", joined, 0, joined.length)) {
+                  return { ok: false, reason: `invalid AVIF ${tStr} item payload` };
+                }
+              } else {
+                const found = scanAv1Obus(joined, 0, joined.length);
+                if (found < 0) return { ok: false, reason: "invalid AV1 OBU bitstream in AVIF item" };
+                av1ItemSeqCount += found;
+              }
             }
           }
         }

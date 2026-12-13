@@ -27,6 +27,7 @@ const _WeakSetAdd = WeakSet.prototype.add;
 const _WeakSetHas = WeakSet.prototype.has;
 const _RegExpTest = RegExp.prototype.test;
 const _isArray = Array.isArray;
+const _isArrayBufferView = ArrayBuffer.isView;
 const _Error = Error;
 const _TypeError = TypeError;
 const _RangeError = RangeError;
@@ -183,7 +184,34 @@ export function hardenHydraRuntime(
       const savedDepth = hostOutputResourceDepth;
       hostOutputResourceDepth = 0;
       try {
-        return _ReflectApply(fn, this, args);
+        const res = _ReflectApply(fn, this, args);
+        // Coerce/snapshot non-primitive return values BEFORE restoring `hostOutputResourceDepth` so
+        // hostile `valueOf` / `[Symbol.toPrimitive]` / array-element getters cannot execute inside
+        // regl's `gl.uniform*` or Hydra's `array-utils` while `hostOutputResourceDepth > 0`.
+        if (
+          res === undefined ||
+          res === null ||
+          typeof res === "number" ||
+          typeof res === "boolean" ||
+          typeof res === "string"
+        ) {
+          return res;
+        }
+        if (_isArray(res) || _isArrayBufferView(res)) {
+          const len = (res as ArrayLike<unknown>).length;
+          if (typeof len !== "number" || len > MAX_HYDRA_UNIFORM_ARRAY_LEN) {
+            throw new _RangeError(`Hydra uniform array exceeds maximum ${MAX_HYDRA_UNIFORM_ARRAY_LEN} elements.`);
+          }
+          const copy: number[] = [];
+          for (let i = 0; i < len; i++) {
+            copy[i] = _Number((res as ArrayLike<unknown>)[i]);
+          }
+          return copy;
+        }
+        if (typeof res === "symbol" || typeof res === "function") {
+          return NaN;
+        }
+        return _Number(res);
       } finally {
         hostOutputResourceDepth = savedDepth;
       }
@@ -824,7 +852,7 @@ export function hardenHydraRuntime(
         return _ReflectApply(origFn, undefined, uArgs);
       };
     }
-    if (_isArray(val) || ArrayBuffer.isView(val)) {
+    if (_isArray(val) || _isArrayBufferView(val)) {
       const len = (val as ArrayLike<unknown>).length;
       if (typeof len !== "number" || len > MAX_HYDRA_UNIFORM_ARRAY_LEN) {
         throw new _RangeError(`Hydra uniform array exceeds maximum ${MAX_HYDRA_UNIFORM_ARRAY_LEN} elements.`);
@@ -1318,34 +1346,33 @@ export function hardenHydraRuntime(
         }
         const rawTransforms = (this as { transforms?: unknown }).transforms;
         const safeTransforms = rawTransforms !== undefined ? snapshotSafeHydraGraph(rawTransforms) : undefined;
+        // Always build a getter-free snapshot so hostile getters on `this` (including a `transforms`
+        // getter returning `undefined` on first read and forged transforms on second read) cannot
+        // bypass `snapshotSafeHydraGraph()` inside `origGlslFn` or `origGlslOut`.
+        const snap = _ObjectCreate(activeSourceClassProto ?? glslSourceProto ?? Object.prototype) as Record<string, unknown>;
+        const defineSnapField = (key: string, val: unknown) => {
+          _ObjectDefineProperty(snap, key, {
+            value: val,
+            writable: false,
+            configurable: false,
+            enumerable: true,
+          });
+        };
+        defineSnapField("transforms", safeTransforms);
+        defineSnapField("type", (this as { type?: unknown }).type);
+        defineSnapField("defaultOutput", target);
+        defineSnapField(
+          "defaultUniforms",
+          generatorRec?.defaultUniforms ?? (this as { defaultUniforms?: unknown }).defaultUniforms,
+        );
+        defineSnapField("synth", hydra.generator ?? (this as { synth?: unknown }).synth);
+        _ObjectPreventExtensions(snap);
         if (origGlslFn && wrappedOutRender) {
-          // Compile passes on a getter-free snapshot BEFORE arming `allowedOutputTarget` so
-          // hostile getters on `this.transforms` cannot swap in an exponential DAG (TOCTOU)
-          // or call `o0.render(...)` directly during compilation.
-          let compileTarget: object = this;
-          if (safeTransforms !== undefined) {
-            const snap = _ObjectCreate(activeSourceClassProto ?? glslSourceProto ?? Object.prototype) as Record<string, unknown>;
-            const defineSnapField = (key: string, val: unknown) => {
-              _ObjectDefineProperty(snap, key, {
-                value: val,
-                writable: false,
-                configurable: false,
-                enumerable: true,
-              });
-            };
-            defineSnapField("transforms", safeTransforms);
-            defineSnapField("type", (this as { type?: unknown }).type);
-            defineSnapField("defaultOutput", target);
-            defineSnapField(
-              "defaultUniforms",
-              generatorRec?.defaultUniforms ?? (this as { defaultUniforms?: unknown }).defaultUniforms,
-            );
-            defineSnapField("synth", hydra.generator ?? (this as { synth?: unknown }).synth);
-            _ObjectPreventExtensions(snap);
-            compileTarget = snap;
-          }
+          // Compile passes on the getter-free snapshot BEFORE arming `allowedOutputTarget` so
+          // hostile getters on `this` cannot swap in an exponential DAG (TOCTOU), inject unwrapped
+          // callbacks, or call `o0.render(...)` directly during compilation.
           // Propagate compilation and validation failures to hydra/main.ts so evaluate() reports `{ ok: false }`.
-          const passes = _ReflectApply(origGlslFn, compileTarget, [target]);
+          const passes = _ReflectApply(origGlslFn, snap, [target]);
           if (_isArray(passes)) {
             if (generatorRec && typeof generatorRec === "object") {
               currentFunctionsSlot = [];
@@ -1371,7 +1398,7 @@ export function hardenHydraRuntime(
         const prevTarget = allowedOutputTarget;
         allowedOutputTarget = target;
         try {
-          return _ReflectApply(origGlslOut, this, [target]);
+          return _ReflectApply(origGlslOut, snap, [target]);
         } finally {
           allowedOutputTarget = prevTarget;
         }

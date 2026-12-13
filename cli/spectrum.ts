@@ -152,17 +152,32 @@ export function linkwitzRiley(kind: "lowpass" | "highpass", freq: number, sample
   return [s, { ...s }];
 }
 
+const MAX_BIQUAD_FINITE_SAMPLE = 1e12;
+
 /** Filter in place through a cascade (transposed direct form II, float64 state). */
 export function applyFilters(x: Float32Array, filters: Biquad[]): Float32Array {
   for (const f of filters) {
     let z1 = 0;
     let z2 = 0;
     for (let i = 0; i < x.length; i++) {
-      const v = x[i];
+      const raw = x[i];
+      const v = Number.isFinite(raw)
+        ? raw > MAX_BIQUAD_FINITE_SAMPLE
+          ? MAX_BIQUAD_FINITE_SAMPLE
+          : raw < -MAX_BIQUAD_FINITE_SAMPLE
+            ? -MAX_BIQUAD_FINITE_SAMPLE
+            : raw
+        : 0;
       const y = f.b0 * v + z1;
       z1 = f.b1 * v - f.a1 * y + z2;
       z2 = f.b2 * v - f.a2 * y;
-      x[i] = y;
+      x[i] = Number.isFinite(y)
+        ? y > MAX_BIQUAD_FINITE_SAMPLE
+          ? MAX_BIQUAD_FINITE_SAMPLE
+          : y < -MAX_BIQUAD_FINITE_SAMPLE
+            ? -MAX_BIQUAD_FINITE_SAMPLE
+            : y
+        : 0;
     }
   }
   return x;
@@ -738,7 +753,16 @@ function kWeightedSteps(channels: Float32Array[], sampleRate: number): { steps: 
       const start = k * step;
       const end = start + step;
       for (let i = start; i < end; i++) {
-        const v = c[i];
+        // Clamp extreme finite float32 samples (e.g. 3.4e38) identically to integratedLoudness()
+        // so the +4 dB high-shelf stage cannot overflow float32 into Infinity and produce NaN.
+        const raw = c[i];
+        const v = Number.isFinite(raw)
+          ? raw > MAX_BIQUAD_FINITE_SAMPLE
+            ? MAX_BIQUAD_FINITE_SAMPLE
+            : raw < -MAX_BIQUAD_FINITE_SAMPLE
+              ? -MAX_BIQUAD_FINITE_SAMPLE
+              : raw
+          : 0;
         const sy = shelf.b0 * v + sz1;
         sz1 = shelf.b1 * v - shelf.a1 * sy + sz2;
         sz2 = shelf.b2 * v - shelf.a2 * sy;

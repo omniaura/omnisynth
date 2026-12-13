@@ -168,6 +168,7 @@ const SHADOWED_STRUDEL_CONTROL_KEYS: readonly string[] = [
   "bus",
   "cut",
   "attack",
+  "hold",
   "decay",
   "release",
   "FXrelease",
@@ -758,6 +759,8 @@ export function lockdownStrudelPatternPrototype(
   }
 }
 
+const capturedStrudelScopes = new _WeakMap<object, Record<string, unknown>>();
+
 /**
  * Strip all blocked globals from both `globalThis` and `@strudel/core`'s `strudelScope`
  * mirror object, lock `globalThis.strudelScope` to `undefined`, and lock dangerous
@@ -765,11 +768,17 @@ export function lockdownStrudelPatternPrototype(
  */
 export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
   const target = opts.target ?? (globalThis as Record<string, unknown>);
-  const scopeObj = target.strudelScope;
+  const rawScopeObj = target.strudelScope;
+  let scopeRec: Record<string, unknown> | undefined;
+  if (rawScopeObj && typeof rawScopeObj === "object") {
+    scopeRec = rawScopeObj as Record<string, unknown>;
+    _ReflectApply(_WeakMapSet, capturedStrudelScopes, [target, scopeRec]);
+  } else {
+    scopeRec = _ReflectApply(_WeakMapGet, capturedStrudelScopes, [target]) as Record<string, unknown> | undefined;
+  }
   const extra = opts.extraBlockedGlobals ?? [];
 
-  if (scopeObj && typeof scopeObj === "object") {
-    const scopeRec = scopeObj as Record<string, unknown>;
+  if (scopeRec) {
     for (let i = 0; i < BLOCKED_STRUDEL_GLOBALS.length; i++) {
       const name = BLOCKED_STRUDEL_GLOBALS[i];
       if (_ReflectApply(_SetHas, SILENT_WRITE_BLOCKED_GLOBALS, [name])) {
@@ -799,14 +808,13 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
     for (let i = 0; i < opts.silentWriteGlobals.length; i++) {
       const name = opts.silentWriteGlobals[i];
       lockReadOnlySilentWrite(target, name);
-      if (scopeObj && typeof scopeObj === "object") {
-        lockReadOnlySilentWrite(scopeObj as Record<string, unknown>, name);
+      if (scopeRec) {
+        lockReadOnlySilentWrite(scopeRec, name);
       }
     }
   }
 
-  if (opts.lockScopeGlobals && scopeObj && typeof scopeObj === "object") {
-    const scopeRec = scopeObj as Record<string, unknown>;
+  if (opts.lockScopeGlobals && scopeRec) {
     const scopeKeys = _ReflectOwnKeys(scopeRec);
     for (let i = 0; i < scopeKeys.length; i++) {
       const key = scopeKeys[i];
@@ -865,6 +873,19 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
           sealPrototypeObject(coreProto);
         }
         sealPrototypeObject(ctor as (...args: never[]) => unknown);
+        const ctorDesc = _ObjectGetOwnPropertyDescriptor(target, coreCtorName);
+        if (ctorDesc && ctorDesc.configurable !== false) {
+          try {
+            _ObjectDefineProperty(target, coreCtorName, {
+              configurable: false,
+              writable: false,
+              enumerable: ctorDesc.enumerable ?? true,
+              value: ctor,
+            });
+          } catch {
+            /* ignore non-configurable host global */
+          }
+        }
       }
     }
   }
@@ -1382,6 +1403,9 @@ export function sanitizeStrudelHapValue(
   }
   if (_ObjectHasOwn(out, "attack") && out.attack !== undefined) {
     out.attack = clampFinite(out.attack, 0, MAX_STRUDEL_RELEASE_SECONDS, 0.001);
+  }
+  if (_ObjectHasOwn(out, "hold") && out.hold !== undefined) {
+    out.hold = clampFinite(out.hold, 0, MAX_STRUDEL_RELEASE_SECONDS, 0);
   }
   if (_ObjectHasOwn(out, "decay") && out.decay !== undefined) {
     out.decay = clampFinite(out.decay, 0, MAX_STRUDEL_RELEASE_SECONDS, 0.1);

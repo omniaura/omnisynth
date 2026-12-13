@@ -208,6 +208,15 @@ export function initScript(seed: number): string {
     }
   }
   if (typeof Navigator !== "undefined") {
+    let activeSwController = false;
+    const swDescEarly = _getOwnProp(Navigator.prototype, "serviceWorker");
+    if (swDescEarly && swDescEarly.get && typeof navigator !== "undefined" && typeof ServiceWorkerContainer !== "undefined") {
+      try {
+        const swc = _reflectApply(swDescEarly.get, navigator, []);
+        const ctrlGet = _getOwnProp(ServiceWorkerContainer.prototype, "controller")?.get;
+        if (swc && ctrlGet) activeSwController = _reflectApply(ctrlGet, swc, []) != null;
+      } catch { activeSwController = false; }
+    }
     for (const prop of ${JSON.stringify(["serviceWorker", ...BLOCKED_NAVIGATOR_GETTERS])}) {
       const navDesc = _getOwnProp(Navigator.prototype, prop);
       if (navDesc && navDesc.configurable !== false) {
@@ -217,6 +226,9 @@ export function initScript(seed: number): string {
           get() { return undefined; },
         });
       }
+    }
+    if (activeSwController) {
+      throw new Error("Active ServiceWorker controller detected in the render host.");
     }
     const beaconDesc = _getOwnProp(Navigator.prototype, "sendBeacon");
     if (beaconDesc && typeof beaconDesc.value === "function" && beaconDesc.configurable !== false) {
@@ -558,27 +570,94 @@ export function initScript(seed: number): string {
     if (_reflectApply(_indexOf, cssText, ["\\\\"]) >= 0) {
       throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
     }
-    const lowerCss = _reflectApply(_toLower, cssText, []);
-    if (_reflectApply(_indexOf, lowerCss, ["data:"]) >= 0) {
-      throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
-    }
+    let normalized = _reflectApply(_toLower, cssText, []);
     let hasC0 = false;
-    for (let i = 0; i < lowerCss.length; i++) {
-      if (_reflectApply(_charCodeAt, lowerCss, [i]) <= 0x1f) { hasC0 = true; break; }
+    for (let i = 0; i < normalized.length; i++) {
+      if (_reflectApply(_charCodeAt, normalized, [i]) <= 0x1f) { hasC0 = true; break; }
     }
     if (hasC0) {
       let stripped = "";
       let segStart = 0;
-      for (let i = 0; i < lowerCss.length; i++) {
-        if (_reflectApply(_charCodeAt, lowerCss, [i]) <= 0x1f) {
-          if (i > segStart) stripped += _reflectApply(_slice, lowerCss, [segStart, i]);
+      for (let i = 0; i < normalized.length; i++) {
+        if (_reflectApply(_charCodeAt, normalized, [i]) <= 0x1f) {
+          if (i > segStart) stripped += _reflectApply(_slice, normalized, [segStart, i]);
           segStart = i + 1;
         }
       }
-      if (lowerCss.length > segStart) stripped += _reflectApply(_slice, lowerCss, [segStart]);
-      if (_reflectApply(_indexOf, stripped, ["data:"]) >= 0) {
-        throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
+      if (normalized.length > segStart) stripped += _reflectApply(_slice, normalized, [segStart]);
+      normalized = stripped;
+    }
+    if (_reflectApply(_indexOf, normalized, ["data:"]) >= 0) {
+      throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
+    }
+    // Strip CSS comments outside string literals so /* */ cannot split @import or blob:.
+    let decommented = normalized;
+    if (_reflectApply(_indexOf, normalized, ["/*"]) >= 0) {
+      let out = "";
+      let seg = 0;
+      let i = 0;
+      let quote = 0;
+      while (i < normalized.length) {
+        const ch = _reflectApply(_charCodeAt, normalized, [i]);
+        if (quote) {
+          if (ch === 0x5c) { i += 2; continue; }
+          if (ch === quote) quote = 0;
+          i++;
+          continue;
+        }
+        if (ch === 0x22 || ch === 0x27) {
+          quote = ch;
+          i++;
+          continue;
+        }
+        if (ch === 0x2f && i + 1 < normalized.length && _reflectApply(_charCodeAt, normalized, [i + 1]) === 0x2a) {
+          if (i > seg) out += _reflectApply(_slice, normalized, [seg, i]);
+          const end = _reflectApply(_indexOf, normalized, ["*/", i + 2]);
+          if (end < 0) { seg = normalized.length; break; }
+          i = end + 2;
+          seg = i;
+          continue;
+        }
+        i++;
       }
+      if (normalized.length > seg) out += _reflectApply(_slice, normalized, [seg]);
+      decommented = out;
+    }
+    const findNextImport = (from) => {
+      let quote = 0;
+      for (let i = from; i < decommented.length; i++) {
+        const ch = _reflectApply(_charCodeAt, decommented, [i]);
+        if (quote) {
+          if (ch === 0x5c) { i++; continue; }
+          if (ch === quote) quote = 0;
+          continue;
+        }
+        if (ch === 0x22 || ch === 0x27) { quote = ch; continue; }
+        if (ch === 0x40 && _reflectApply(_indexOf, decommented, ["@import", i]) === i) return i;
+      }
+      return -1;
+    };
+    let importPos = findNextImport(0);
+    while (importPos >= 0) {
+      let stmtEnd = importPos + 7;
+      let quote = 0;
+      while (stmtEnd < decommented.length) {
+        const ch = _reflectApply(_charCodeAt, decommented, [stmtEnd]);
+        if (quote) {
+          if (ch === 0x5c) { stmtEnd += 2; continue; }
+          if (ch === quote) quote = 0;
+          stmtEnd++;
+          continue;
+        }
+        if (ch === 0x22 || ch === 0x27) { quote = ch; stmtEnd++; continue; }
+        if (ch === 0x3b || ch === 0x7b) break;
+        stmtEnd++;
+      }
+      const blobPos = _reflectApply(_indexOf, decommented, ["blob:", importPos + 7]);
+      if (blobPos >= 0 && blobPos < stmtEnd) {
+        throw new Error("@import with blob: URLs inside <style> is disabled in the render host.");
+      }
+      importPos = findNextImport(stmtEnd > importPos + 7 ? stmtEnd : importPos + 7);
     }
   };
   const getParentElementSafe = (node) => {
@@ -1752,6 +1831,19 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
       server.closeAllConnections();
       server.close();
     };
+    const bounded = async <T>(p: Promise<T>, ms: number): Promise<{ ok: true; value: T } | { ok: false }> => {
+      let t: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          p.then((value) => ({ ok: true as const, value })),
+          new Promise<{ ok: false }>((r) => {
+            t = setTimeout(() => r({ ok: false }), ms);
+          }),
+        ]);
+      } finally {
+        clearTimeout(t);
+      }
+    };
     let current: Page = await openPage();
     const host: RenderHost = {
       page: current,
@@ -1759,8 +1851,17 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
       async fresh() {
         if (used) {
           const old = current;
-          host.page = current = await openPage();
-          await old.close().catch(() => {});
+          revokeRenderPageToken(old);
+          // Tear down `old` under a strict timeout BEFORE/alongside opening a fresh page so a
+          // deferred timer (`setTimeout(() => { while (true) {} }, 20)`) left behind by the
+          // previous evaluation cannot wedge `old.close()` or `openPage()` indefinitely.
+          const closed = await bounded(old.close({ runBeforeUnload: false }).catch(() => {}), 3000);
+          const next = closed.ok ? await bounded(openPage().catch(() => null), 15_000) : { ok: false as const };
+          if (next.ok && next.value) {
+            host.page = current = next.value;
+          } else {
+            await host.recover();
+          }
         }
         used = true;
         return host.page;
@@ -1771,19 +1872,6 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
         // the CLI watchdog; fall back to SIGKILL + fresh browser relaunch if recovery stalls.
         const old = current;
         revokeRenderPageToken(old);
-        const bounded = async <T>(p: Promise<T>, ms: number): Promise<{ ok: true; value: T } | { ok: false }> => {
-          let t: ReturnType<typeof setTimeout> | undefined;
-          try {
-            return await Promise.race([
-              p.then((value) => ({ ok: true as const, value })),
-              new Promise<{ ok: false }>((r) => {
-                t = setTimeout(() => r({ ok: false }), ms);
-              }),
-            ]);
-          } finally {
-            clearTimeout(t);
-          }
-        };
         const closed = await bounded(old.close({ runBeforeUnload: false }).catch(() => {}), 3000);
         const nextPage = closed.ok ? await bounded(openPage().catch(() => null), 10000) : { ok: false as const };
         if (nextPage.ok && nextPage.value) {

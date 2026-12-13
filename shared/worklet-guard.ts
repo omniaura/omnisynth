@@ -594,7 +594,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         pushTok("other", "/re/", curDepth, start, i);
         if (curDepth === 0) moduleDeclState = 0;
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
-          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
+          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd && exprAllowed)) {
             varDeclCanEnd = true;
           } else {
             varDeclState = 0;
@@ -621,7 +621,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           moduleDeclState = moduleDeclState === 16 ? 20 : 0;
         }
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
-          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
+          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd && exprAllowed)) {
             varDeclCanEnd = true;
           } else {
             varDeclState = 0;
@@ -644,7 +644,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         i++;
         if (curDepth === 0) moduleDeclState = 0;
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
-          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
+          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd && exprAllowed)) {
             varDeclCanEnd = true;
           } else {
             varDeclState = 0;
@@ -719,7 +719,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         pushTok("other", "0", curDepth, start, i);
         if (curDepth === 0) moduleDeclState = 0;
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
-          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
+          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd && exprAllowed)) {
             varDeclCanEnd = true;
           } else {
             varDeclState = 0;
@@ -942,7 +942,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           if (varDeclState === 1) {
             varDeclState = 3;
             varDeclCanEnd = false;
-          } else if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
+          } else if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd && exprAllowed)) {
             varDeclCanEnd = false;
           } else {
             varDeclState = 0;
@@ -1010,7 +1010,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         if (curDepth === 0 && moduleDeclState !== 0) moduleDeclState = 0;
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
-          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
+          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd && exprAllowed)) {
             varDeclCanEnd = false;
           } else {
             varDeclState = 0;
@@ -1073,7 +1073,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           if (varDeclState === 1) {
             varDeclState = 3;
             varDeclCanEnd = false;
-          } else if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
+          } else if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd && exprAllowed)) {
             varDeclCanEnd = false;
           } else {
             varDeclState = 0;
@@ -1253,7 +1253,11 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           !(
             sawLineTerm &&
             varDeclCanEnd &&
-            (c === 33 /* ! */ || c === 43 /* + */ || c === 45 /* - */ || c === 126 /* ~ */ || c === 35 /* # */ || c === 64 /* @ */)
+            (c === 33 /* ! */ ||
+              c === 126 /* ~ */ ||
+              c === 35 /* # */ ||
+              c === 64 /* @ */ ||
+              (exprAllowed && (c === 43 /* + */ || c === 45 /* - */)))
           )
         ) {
           varDeclCanEnd = false;
@@ -1546,6 +1550,42 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       const discovered: number[] = [];
       const discoveredDiv: number[] = [];
       const altImportExport: Record<number, true> = _ObjectCreate(null);
+      const appendOne = (base: number[], extra: number): number[] => {
+        const out: number[] = [];
+        for (let k = 0; k < base.length; k++) out[out.length] = base[k];
+        out[out.length] = extra;
+        return out;
+      };
+      const enqueueDiscovered = (): void => {
+        if (discovered.length === 0 && discoveredDiv.length === 0) return;
+        const nextRegex: number[] = [];
+        for (let k = 0; k < item.regex.length; k++) nextRegex[nextRegex.length] = item.regex[k];
+        const nextDiv: number[] = [];
+        for (let k = 0; k < item.div.length; k++) nextDiv[nextDiv.length] = item.div[k];
+        const addedRegex: number[] = [];
+        const addedDiv: number[] = [];
+        for (let k = 0; k < discovered.length; k++) {
+          const off = discovered[k];
+          if (!(regexOffsets && regexOffsets[off]) && !(divOffsets && divOffsets[off])) {
+            nextRegex[nextRegex.length] = off;
+            addedRegex[addedRegex.length] = off;
+          }
+        }
+        for (let k = 0; k < discoveredDiv.length; k++) {
+          const off = discoveredDiv[k];
+          if (!(divOffsets && divOffsets[off]) && !(regexOffsets && regexOffsets[off])) {
+            nextDiv[nextDiv.length] = off;
+            addedDiv[addedDiv.length] = off;
+          }
+        }
+        if (addedRegex.length > 0 || addedDiv.length > 0) {
+          enqueue(nextRegex, nextDiv);
+          if (addedRegex.length + addedDiv.length > 1) {
+            for (let k = 0; k < addedRegex.length; k++) enqueue(appendOne(item.regex, addedRegex[k]), item.div);
+            for (let k = 0; k < addedDiv.length; k++) enqueue(item.regex, appendOne(item.div, addedDiv[k]));
+          }
+        }
+      };
       let alt: WorkletModuleAnalysis;
       try {
         alt = runPass(source, regexOffsets, discovered, altPhase, altImportExport, divOffsets, discoveredDiv);
@@ -1560,33 +1600,15 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         }
         // If forcing these offsets uncovered additional ambiguous `/` tokens (regex or division)
         // previously hidden inside a fake comment/string/regex, iteratively verify with them too.
-        if (discovered.length > 0 || discoveredDiv.length > 0) {
-          const nextRegex: number[] = [];
-          for (let k = 0; k < item.regex.length; k++) nextRegex[nextRegex.length] = item.regex[k];
-          const nextDiv: number[] = [];
-          for (let k = 0; k < item.div.length; k++) nextDiv[nextDiv.length] = item.div[k];
-          let added = false;
-          for (let k = 0; k < discovered.length; k++) {
-            const off = discovered[k];
-            if (!(regexOffsets && regexOffsets[off]) && !(divOffsets && divOffsets[off])) {
-              nextRegex[nextRegex.length] = off;
-              added = true;
-            }
-          }
-          for (let k = 0; k < discoveredDiv.length; k++) {
-            const off = discoveredDiv[k];
-            if (!(divOffsets && divOffsets[off]) && !(regexOffsets && regexOffsets[off])) {
-              nextDiv[nextDiv.length] = off;
-              added = true;
-            }
-          }
-          if (added) enqueue(nextRegex, nextDiv);
-        }
+        enqueueDiscovered();
         continue;
       }
       if (!analysesEqual(primary, alt)) {
         throw new _Error("Ambiguous newline division/RegExp literal in worklet module.");
       }
+      // Even when the alternate pass succeeded cleanly, enqueue any newly revealed ambiguous `/`
+      // offsets so chained ambiguous tokens cannot mask a hidden static/dynamic import.
+      enqueueDiscovered();
     }
     return primary;
   };

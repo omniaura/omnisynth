@@ -2114,3 +2114,46 @@ test("Pass 35: crafted float32/float64 WAVs do not crash mixcheck --png or injec
     mixcheck({ name: "flam", path: "flam.wav", channels: [ch], sampleRate: sr }, { bpm: 1, meter: [2, 16] });
   }, "mixcheck flamClusters must merge large flam groups without stack overflow");
 });
+
+test("Pass 36: dsp.ts prevents finite float32 overflow to Infinity/NaN in integratedLoudness/applyGain/limit/normalizeLoudness, and render.ts/browser.ts/electron-host.ts bound host.fresh()", async () => {
+  const { integratedLoudness, normalizeLoudness, samplePeak } = await import("../dsp.ts");
+  const { decodeWav, encodeWav } = await import("../wav.ts");
+
+  // 1. 6-channel (5.1) float WAV with quiet sine on ch0 and 1e37 spike on LFE (ch3, weight 0):
+  //    normalizeLoudness must NOT overflow to Infinity -> NaN or poison samplePeak().
+  const sr = 48000;
+  const frames = sr * 2;
+  const chs = Array.from({ length: 6 }, () => new Float32Array(frames));
+  for (let i = 0; i < frames; i++) chs[0][i] = 1e-3 * Math.sin((2 * Math.PI * 440 * i) / sr);
+  chs[3][sr] = 1e37;
+  const decoded51 = decodeWav(encodeWav(chs, sr, 32));
+  const norm = normalizeLoudness(decoded51.channels, sr, -14, -1);
+  assert.equal(norm.silent, false);
+  assert.equal(Number.isFinite(norm.limiterReductionDb), true, "limiterReductionDb must remain finite");
+  assert.equal(Number.isFinite(norm.outputPeakDb), true, "outputPeakDb must remain finite");
+  assert.equal(Number.isNaN(decoded51.channels[3][sr]), false, "LFE sample must not become NaN");
+  assert.equal(Number.isFinite(samplePeak(decoded51.channels)), true, "samplePeak must remain finite");
+
+  // 2. Mono float32 WAV with extreme finite 3.4e38 sine must not overflow K-weighting into NaN.
+  const extremeMono = [new Float32Array(sr)];
+  for (let i = 0; i < sr; i++) extremeMono[0][i] = 3.4e38 * Math.sin((2 * Math.PI * 440 * i) / sr);
+  const lufs = integratedLoudness(extremeMono, sr);
+  assert.equal(Number.isFinite(lufs), true, "integratedLoudness must stay finite on extreme finite float32 samples");
+
+  // 3. cli/render.ts wraps host.fresh() inside withWatchdog, and cli/browser.ts + cli/electron-host.ts
+  //    revoke tokens and bound teardown inside fresh().
+  const renderSrc = readFileSync(resolve(process.cwd(), "cli", "render.ts"), "utf8");
+  assert.doesNotMatch(renderSrc, /await host\.fresh\(\);/, "all host.fresh() calls in cli/render.ts must run inside withWatchdog");
+  const browserSrc = readFileSync(resolve(process.cwd(), "cli", "browser.ts"), "utf8");
+  const freshBlock = browserSrc.slice(browserSrc.indexOf("async fresh()"), browserSrc.indexOf("async recover()"));
+  assert.match(freshBlock, /revokeRenderPageToken\(old\)/);
+  assert.match(freshBlock, /bounded\(old\.close\(\{ runBeforeUnload: false \}\)/);
+  assert.match(freshBlock, /await host\.recover\(\)/);
+  const electronHostSrc = readFileSync(resolve(process.cwd(), "cli", "electron-host.ts"), "utf8");
+  const ehFreshBlock = electronHostSrc.slice(electronHostSrc.indexOf("async fresh()"), electronHostSrc.indexOf("async recover()"));
+  assert.match(ehFreshBlock, /revokeRenderPageToken\(current\.page\)/);
+  assert.ok(
+    ehFreshBlock.indexOf("destroy(old)") < ehFreshBlock.indexOf("await openPage()"),
+    "electron-host fresh() must destroy old window before opening replacement",
+  );
+});

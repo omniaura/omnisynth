@@ -1332,4 +1332,102 @@ describe("importSong validation", () => {
     const elapsedMs = performance.now() - t0;
     assert.ok(elapsedMs < 500, `16 high-fanout Markov generations must stay fast with CDF caching (took ${elapsedMs.toFixed(1)} ms)`);
   });
+
+  test("Pass 36: lsystem charges EvolutionStepBudget & caps rule/axiom sizes, and blocks oscillator.phase/filter.rolloff/exponent from modulation", () => {
+    // 1. parseRules rejects oversized lsystem axioms, individual rules, and aggregate rule chars.
+    assert.throws(
+      () => parseRules([{ id: "r1", every: 1, ops: [{ type: "lsystem", axiom: "0 ".repeat(400) }] }]),
+      /L-system axiom exceeds/,
+    );
+    assert.throws(
+      () => parseRules([{ id: "r1", every: 1, ops: [{ type: "lsystem", rules: { "0": "0 ".repeat(200) } }] }]),
+      /exceeds 256 characters/,
+    );
+    const aggregateRules: Record<string, string> = {};
+    for (let i = 0; i < 16; i++) aggregateRules[String(i)] = "0 ".repeat(100); // 16 * 200 = 3200 > 2048
+    assert.throws(
+      () => parseRules([{ id: "r1", every: 1, ops: [{ type: "lsystem", rules: aggregateRules }] }]),
+      /exceed 2048 total characters/,
+    );
+
+    // 2. applyOp("lsystem") on a 1-step track deducts real tokenization + rewrite work from EvolutionStepBudget
+    //    and terminates quickly even across 256 stacked depth=6 ops.
+    const ctx: EvolveContext = { key: "C", scale: "minor", isDrum: false, seed: [{ note: "C4" }], subdivision: "32n" };
+    const oneStep: Step[] = [{ note: "C4" }];
+    const budget: EvolutionStepBudget = { remaining: 5000 };
+    const heavyOp = {
+      type: "lsystem" as const,
+      axiom: "0 0 0 0",
+      rules: { "0": "0 0 0 0 0 0 0 0" },
+      depth: 6,
+    };
+    const t0 = performance.now();
+    for (let i = 0; i < 256; i++) {
+      applyOp(oneStep, heavyOp, ctx, budget);
+    }
+    const elapsedMs = performance.now() - t0;
+    assert.equal(budget.remaining, 0, "lsystem must charge rewrite symbol work against EvolutionStepBudget (not just steps.length = 1)");
+    assert.ok(elapsedMs < 200, `256 stacked lsystem ops under budget must complete rapidly (took ${elapsedMs.toFixed(1)} ms)`);
+    // Direct lsystem() calls hitting the aggregate 2048-char rule cap preserve unexpanded symbols instead of erasing them.
+    const capRules: Record<string, string> = {};
+    for (let i = 0; i < 8; i++) capRules[String(i)] = "0 ".repeat(128); // 8 * 256 = 2048 chars
+    capRules["."] = ". 0";
+    const capSteps = lsystem("C", "minor", "0 1 2 3 4 5 6 7 .", capRules, 1, 4, 2000);
+    assert.ok(capSteps.some((s) => s.rest), "rule truncated at aggregate char cap must preserve symbol as identity instead of erasing it");
+
+    // 3. BLOCKED_PARAM_SEGMENTS blocks oscillator.phase, filter.rolloff, and exponent from runtime modulation,
+    //    and ModMatrix.step() isolates a throwing handle.set() so later modulations still run.
+    const engine = new AudioEngine();
+    const internal = engine as unknown as {
+      nodeHandle: (path: string, node: Tone.ToneAudioNode, rest: string[]) => unknown;
+    };
+    const fakeNode = {
+      oscillator: { phase: 0 },
+      filter: { rolloff: -12 },
+      exponent: 2,
+      get: () => ({ oscillator: { phase: 0 }, filter: { rolloff: -12 }, exponent: 2 }),
+      set: () => {},
+    } as unknown as Tone.ToneAudioNode;
+    assert.equal(internal.nodeHandle("t.synth.oscillator.phase", fakeNode, ["oscillator", "phase"]), null);
+    assert.equal(internal.nodeHandle("t.synth.filter.rolloff", fakeNode, ["filter", "rolloff"]), null);
+    assert.equal(internal.nodeHandle("t.fx.0.rolloff", fakeNode, ["rolloff"]), null);
+    assert.equal(internal.nodeHandle("t.synth.exponent", fakeNode, ["exponent"]), null);
+
+    let secondModSet = false;
+    const matrix = new ModMatrix(
+      (target) => {
+        if (target === "bad.param") {
+          return {
+            path: target,
+            min: 0,
+            max: 1,
+            get: () => 0,
+            set: () => {
+              throw new Error("rolloff can only be -12, -24, -48, -96");
+            },
+          };
+        }
+        if (target === "good.param") {
+          return {
+            path: target,
+            min: 0,
+            max: 1,
+            get: () => 0,
+            set: () => {
+              secondModSet = true;
+            },
+          };
+        }
+        return null;
+      },
+      () => null,
+    );
+    matrix.setMacro("a", 0.5);
+    matrix.add({ id: "m1", source: { type: "macro", name: "a" }, target: "bad.param", depth: 0.5, offset: 0.5 });
+    matrix.add({ id: "m2", source: { type: "macro", name: "a" }, target: "good.param", depth: 0.5, offset: 0.5 });
+    assert.doesNotThrow(() => {
+      (matrix as unknown as { step: (t: number) => void }).step(Tone.now() + 1);
+    }, "ModMatrix.step must catch handle.set errors without aborting remaining modulations");
+    assert.equal(secondModSet, true, "remaining modulations after a throwing handle must still execute");
+  });
 });

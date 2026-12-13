@@ -377,8 +377,9 @@ export async function checkStrudel(code: string, opts: CheckOptions = {}): Promi
   const userSources = resolveBanks(opts.samples ?? []);
   const host = opts.host ?? (await openRenderHost({ seed: opts.seed, offline: opts.offline, log: opts.log, allowUrl: renderUrlPolicy(userSources), userSources }));
   try {
-    // Isolate untrusted evaluations across calls on a shared render host.
-    await host.fresh();
+    // Isolate untrusted evaluations across calls on a shared render host under the watchdog.
+    const checkDeadlineMs = Date.now() + 120_000;
+    await withWatchdog(host.fresh(), { out: "", timeoutMs: 120_000 }, "check setup", host, checkDeadlineMs);
     const banks = resolveBanks([...(opts.samples ?? []), ...directiveBanks(code)]);
     // Model- or user-supplied code can loop forever; the watchdog bounds the check like a render.
     const failuresBefore = host.stats.failures.length;
@@ -388,6 +389,7 @@ export async function checkStrudel(code: string, opts: CheckOptions = {}): Promi
       { out: "", timeoutMs: 120_000 },
       "check",
       host,
+      checkDeadlineMs,
     );
     const report = validateCheckReport(rawReport);
     const meter = opts.meter ?? report.meter ?? directiveMeter(code);
@@ -827,7 +829,8 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
   const host = opts.host ?? (await openRenderHost({ seed, offline: opts.offline, log: opts.log, allowUrl: renderUrlPolicy(userSources), userSources }));
   const cache = () => ({ hits: host.stats.hits, misses: host.stats.misses, failures: [...host.stats.failures], cacheWarnings: [...host.stats.cacheWarnings] });
   try {
-    await host.fresh();
+    const renderDeadlineMs = Date.now() + watchdogBudgetMs(opts);
+    await withWatchdog(host.fresh(), opts, "render setup", host, renderDeadlineMs);
     if (input.kind === "strudel") {
       const banks = resolveBanks([...(opts.samples ?? []), ...directiveBanks(input.code)]);
       let cps = opts.cps;
@@ -847,7 +850,6 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
           throw new Error(`render exceeds maximum of ${Math.min(maxRenderFrames(sampleRate), maxPageFrames)} stereo frames`);
         }
       }
-      const renderDeadlineMs = Date.now() + watchdogBudgetMs(opts);
       const request = { code: input.code, cps, seconds: opts.seconds, cycles: opts.cycles, start, tail: opts.tail ?? 0, sampleRate, seed, banks, maxPolyphony: opts.maxPolyphony };
       const rawMain = await withWatchdog(invokeRender(host.page, "renderStrudel", { id: "main", ...request }), opts, "render", host, renderDeadlineMs);
       const r = validateStrudelResult(rawMain, sampleRate);
@@ -885,7 +887,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
           for (const c of mix) c.fill(0);
         }
         for (const orbit of r.orbits) {
-          await host.fresh();
+          await withWatchdog(host.fresh(), opts, `stem ${orbit} setup`, host, renderDeadlineMs);
           const rawStem = await withWatchdog(invokeRender(host.page, "renderStrudel", { id: "stem", ...request, orbit }), opts, `stem ${orbit}`, host, renderDeadlineMs);
           const s = validateStrudelResult(rawStem, sampleRate);
           if (!s.ok) throw new Error(`stem for orbit ${orbit} failed: ${s.error}`);

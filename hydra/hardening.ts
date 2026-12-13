@@ -533,7 +533,7 @@ export function hardenHydraRuntime(
     }
   }
 
-  for (const method of ["clear", "tick", "getTexture", "init"]) {
+  for (const method of ["clear", "tick", "getTexture", "init", "initCanvas", "resize"]) {
     if (sourceProto && sourceProto !== Object.prototype) lockOwnOrInheritedMethod(sourceProto, null, method);
     for (let i = 0; i < 4; i++) {
       lockOwnOrInheritedMethod(synth[`s${i}`] as object | undefined, sourceProto, method);
@@ -918,11 +918,40 @@ export function hardenHydraRuntime(
         writable: false,
         enumerable: tickDesc.enumerable ?? false,
         value(this: object, props: unknown) {
+          if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, validOutputs, [this])) {
+            throw new _TypeError("Invalid Hydra output receiver.");
+          }
           const fn = _ReflectApply(_WeakMapGet, outputDrawFns, [this]) as ((p: unknown) => unknown) | undefined;
           if (typeof fn !== "function") return undefined;
+          // Snapshot untrusted `props` with `hostOutputResourceDepth === 0` so attacker-defined
+          // getters (`{ get time() { ... } }`) cannot read `o0.fbos`, `o0.positionBuffer`, `s0.tex`,
+          // or call `s0.regl.texture()` while host output resources are unlocked.
+          let safeProps: Record<string, unknown> | undefined;
+          if (props !== undefined) {
+            const savedDepth = hostOutputResourceDepth;
+            hostOutputResourceDepth = 0;
+            try {
+              const p = props && typeof props === "object" ? (props as Record<string, unknown>) : null;
+              safeProps = _ObjectCreate(null) as Record<string, unknown>;
+              if (p) {
+                if ("time" in p) safeProps.time = _Number(p.time);
+                if ("bpm" in p) safeProps.bpm = _Number(p.bpm);
+                if ("mouse" in p && p.mouse && typeof p.mouse === "object") {
+                  const m = p.mouse as Record<string, unknown>;
+                  safeProps.mouse = { x: _Number(m.x), y: _Number(m.y) };
+                }
+                if ("resolution" in p && p.resolution && typeof p.resolution === "object") {
+                  const r = p.resolution as Record<number, unknown>;
+                  safeProps.resolution = [_Number(r[0]), _Number(r[1])];
+                }
+              }
+            } finally {
+              hostOutputResourceDepth = savedDepth;
+            }
+          }
           hostOutputResourceDepth++;
           try {
-            return _ReflectApply(fn, this, [props]);
+            return _ReflectApply(fn, this, safeProps !== undefined ? [safeProps] : []);
           } finally {
             hostOutputResourceDepth--;
           }
@@ -937,9 +966,22 @@ export function hardenHydraRuntime(
         writable: false,
         enumerable: resizeDesc.enumerable ?? false,
         value(this: object, ...args: unknown[]) {
+          if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, validOutputs, [this])) {
+            throw new _TypeError("Invalid Hydra output receiver.");
+          }
+          // Coerce width/height BEFORE elevating `hostOutputResourceDepth` so hostile valueOf()
+          // arguments cannot run while `o0.fbos` / `o0.positionBuffer` / `s0.tex` are accessible.
+          const savedDepth = hostOutputResourceDepth;
+          hostOutputResourceDepth = 0;
+          let coercedArgs: unknown[];
+          try {
+            coercedArgs = args.length === 0 ? [] : args.length === 1 ? [_Number(args[0])] : [_Number(args[0]), _Number(args[1])];
+          } finally {
+            hostOutputResourceDepth = savedDepth;
+          }
           hostOutputResourceDepth++;
           try {
-            return _ReflectApply(origOutResize, this, args);
+            return _ReflectApply(origOutResize, this, coercedArgs);
           } finally {
             hostOutputResourceDepth--;
           }
@@ -975,9 +1017,20 @@ export function hardenHydraRuntime(
         writable: false,
         enumerable: ownResizeDesc.enumerable ?? false,
         value(this: object, ...args: unknown[]) {
+          if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, validOutputs, [this])) {
+            throw new _TypeError("Invalid Hydra output receiver.");
+          }
+          const savedDepth = hostOutputResourceDepth;
+          hostOutputResourceDepth = 0;
+          let coercedArgs: unknown[];
+          try {
+            coercedArgs = args.length === 0 ? [] : args.length === 1 ? [_Number(args[0])] : [_Number(args[0]), _Number(args[1])];
+          } finally {
+            hostOutputResourceDepth = savedDepth;
+          }
           hostOutputResourceDepth++;
           try {
-            return _ReflectApply(origOwnResize, this, args);
+            return _ReflectApply(origOwnResize, this, coercedArgs);
           } finally {
             hostOutputResourceDepth--;
           }
@@ -1650,18 +1703,36 @@ export function hardenHydraRuntime(
       }
     }
   }
-  if (outputProto && outputProto !== Object.prototype) {
+  const lockAllOwnProps = (proto: object | null | undefined): void => {
+    if (!proto || proto === Object.prototype) return;
+    const keys = _ObjectGetOwnPropertyNames(proto);
+    for (let i = 0; i < keys.length; i++) {
+      lockExistingMethod(proto, keys[i]);
+    }
     try {
-      if (_ObjectIsExtensible(outputProto)) _ObjectPreventExtensions(outputProto);
+      if (_ObjectIsExtensible(proto)) _ObjectPreventExtensions(proto);
     } catch {
       /* ignore */
     }
-  }
-  if (sourceProto && sourceProto !== Object.prototype) {
-    try {
-      if (_ObjectIsExtensible(sourceProto)) _ObjectPreventExtensions(sourceProto);
-    } catch {
-      /* ignore */
+  };
+  lockAllOwnProps(outputProto);
+  lockAllOwnProps(sourceProto);
+  for (let i = 0; i < 4; i++) {
+    const srcObj = synth[`s${i}`];
+    if (srcObj && typeof srcObj === "object") {
+      try {
+        if (_ObjectIsExtensible(srcObj)) _ObjectPreventExtensions(srcObj);
+      } catch {
+        /* ignore */
+      }
+    }
+    const outObj = synth[`o${i}`];
+    if (outObj && typeof outObj === "object") {
+      try {
+        if (_ObjectIsExtensible(outObj)) _ObjectPreventExtensions(outObj);
+      } catch {
+        /* ignore */
+      }
     }
   }
 

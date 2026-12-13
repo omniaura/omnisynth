@@ -28,7 +28,10 @@ const _Error = Error;
 const _String = String;
 const _StringTrim = String.prototype.trim;
 const _FunctionBind = Function.prototype.bind;
+const _Set = Set;
+const _SetAdd = Set.prototype.add;
 const _SetHas = Set.prototype.has;
+const _ReflectOwnKeys = Reflect.ownKeys;
 const _isSafeInteger = Number.isSafeInteger;
 const _isFinite = Number.isFinite;
 const _isArray = Array.isArray;
@@ -255,12 +258,21 @@ const live: Record<string, () => unknown> = {
   a: () => audio,
   level: () => () => audio.level,
 };
+// Snapshot host global keys BEFORE any untrusted sketch runs so a previous sketch cannot
+// define `globalThis.osc` / `globalThis.o0` / `globalThis.time` (even non-configurably) to
+// hijack Hydra built-in bindings in subsequent sketches.
+const initialHostGlobalKeys = new _Set<PropertyKey>();
+for (let cur: object | null = globalThis; cur && cur !== Object.prototype; cur = _ObjectGetPrototypeOf(cur) as object | null) {
+  const keys = _ReflectOwnKeys(cur);
+  for (let i = 0; i < keys.length; i++) {
+    _ReflectApply(_SetAdd, initialHostGlobalKeys, [keys[i]]);
+  }
+}
 const scope = new Proxy(_ObjectFreeze(_ObjectCreate(null)) as Record<string, unknown>, {
   has: (_t, key) =>
     typeof key === "string" &&
     !_ReflectApply(_SetHas, BLOCKED_SYNTH_KEYS, [key]) &&
-    (_ObjectHasOwn(live, key) || _ObjectHasOwn(synth, key)) &&
-    !(key in globalThis),
+    (_ObjectHasOwn(live, key) || (_ObjectHasOwn(synth, key) && !_ReflectApply(_SetHas, initialHostGlobalKeys, [key]))),
   get: (_t, key) => {
     if (typeof key !== "string" || _ReflectApply(_SetHas, BLOCKED_SYNTH_KEYS, [key])) return undefined;
     if (_ObjectHasOwn(live, key)) return live[key]();

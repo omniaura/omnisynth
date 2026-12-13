@@ -1392,4 +1392,102 @@ test("Pass 35: Hydra hides callable o0 regl FBO/buffer handles from sketches and
   const hydraMainSrc = read("hydra/main.ts");
   assert.match(hydraMainSrc, /autoLoop:\s*false/);
   assert.match(hydraMainSrc, /_requestAnimationFrame\(runFrameLoop\);\s*\n\s*tickFrame\(dt\);/);
+  // 5. hydra/main.ts snapshots initialHostGlobalKeys so Sketch 1 defining globalThis.osc cannot hijack Sketch 2.
+  assert.match(hydraMainSrc, /initialHostGlobalKeys/);
+  assert.doesNotMatch(hydraMainSrc, /!\(key in globalThis\)/);
+});
+
+test("Pass 36: Hydra o0.resize/o0.tick reject fake receivers and hostile getters without leaking hostOutputResourceDepth, and HydraSource.prototype.initCanvas is locked", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const script = `
+    import assert from "node:assert/strict";
+    import { hardenHydraRuntime } from ${JSON.stringify(pathToFileURL(join(ROOT, "hydra/hardening.ts")).href)};
+    import Output from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href)};
+    import HydraSource from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href)};
+    import GeneratorFactory from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href)};
+
+    const reglFn = (spec) => (props) => {
+      if (props && typeof props === "object") {
+        void props.time;
+        void props.resolution;
+      }
+      if (typeof spec.framebuffer === "function") spec.framebuffer();
+      return spec;
+    };
+    const fakeRegl = Object.assign(reglFn, {
+      buffer: () => Object.assign(() => {}, { destroy() {}, subdata() {}, _buffer: { destroy() {} } }),
+      texture: () => Object.assign(() => {}, { destroy() {}, subimage() {}, resize() {}, width: 64, height: 64 }),
+      framebuffer: (opts) => Object.assign(() => {}, { color: [opts.color], destroy() {}, use() {}, resize() {} }),
+      prop: (k) => ({ __prop: k }),
+      destroy() {}, frame() {}, on() {},
+    });
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, precision: "mediump", label: "o" + i, width: 64, height: 64 }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const synth = {
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      render() {}, hush() {}, update: () => {}, afterUpdate: () => {},
+    };
+    const gen = new GeneratorFactory({
+      defaultOutput: outputs[0],
+      defaultUniforms: { time: fakeRegl.prop("time"), resolution: fakeRegl.prop("resolution") },
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    synth.setFunction = gen.setFunction.bind(gen);
+    const hydraObj = { o: outputs, s: sources, regl: fakeRegl, generator: gen, synth, hush() {}, tick() {} };
+    hardenHydraRuntime(hydraObj, synth);
+    synth.osc(10).out(outputs[0]);
+
+    // 1. o0.resize.call(fakeThis) must throw TypeError before elevating hostOutputResourceDepth.
+    let resizeGetterRan = false;
+    assert.throws(() => {
+      outputs[0].resize.call({
+        get fbos() {
+          resizeGetterRan = true;
+          return [outputs[0].fbos];
+        },
+      }, 10, 10);
+    }, TypeError);
+    assert.equal(resizeGetterRan, false, "fake receiver fbos getter must never run");
+
+    // 2. Hostile valueOf() argument to o0.resize() must execute with hostOutputResourceDepth === 0.
+    let leakedFromResizeArg = false;
+    outputs[0].resize({
+      valueOf() {
+        if (outputs[0].fbos !== undefined || outputs[0].positionBuffer !== undefined || sources[0].tex !== undefined) {
+          leakedFromResizeArg = true;
+        }
+        try { sources[0].regl.texture({}); leakedFromResizeArg = true; } catch {}
+        return 16;
+      },
+    }, 16);
+    assert.equal(leakedFromResizeArg, false, "o0.resize argument coercion must not observe hostOutputResourceDepth");
+
+    // 3. o0.tick(evilProps) must snapshot props with hostOutputResourceDepth === 0 and reject fake receivers.
+    assert.throws(() => outputs[0].tick.call({}, {}), TypeError);
+    let leakedFromTickProps = false;
+    outputs[0].tick({
+      get time() {
+        if (outputs[0].fbos !== undefined || outputs[0].positionBuffer !== undefined || sources[0].tex !== undefined) {
+          leakedFromTickProps = true;
+        }
+        try { outputs[0].getCurrent(); leakedFromTickProps = true; } catch {}
+        try { sources[0].regl.texture({}); leakedFromTickProps = true; } catch {}
+        return 1;
+      },
+      resolution: [64, 64],
+    });
+    assert.equal(leakedFromTickProps, false, "o0.tick props getter must not observe hostOutputResourceDepth");
+
+    // 4. HydraSource.prototype.initCanvas and s0/o0 instances must be locked/non-extensible.
+    assert.throws(() => { Object.getPrototypeOf(sources[0]).initCanvas = () => "pwn"; }, TypeError);
+    assert.throws(() => { sources[0].initCanvas = () => "pwn"; }, TypeError);
+    assert.equal(Object.isExtensible(sources[0]), false, "s0 instance must be non-extensible");
+    assert.equal(Object.isExtensible(outputs[0]), false, "o0 instance must be non-extensible");
+    console.log("HYDRA_PASS36_OK");
+  `;
+  const run = spawnSync(process.execPath, ["-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 36 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS36_OK/);
 });

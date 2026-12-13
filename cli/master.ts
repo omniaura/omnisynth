@@ -588,15 +588,15 @@ export interface MasterReport {
   exciter?: { mix: number; amount: number; addedDb: number };
   /** Input crest (peak - RMS) and how the transient overs were handled. */
   crestDb: number;
-  /** Loudness range and section contrast (short-term P95 - P10) before → after. */
-  dynamics: { lraBefore: number; lraAfter: number; contrastBefore: number; contrastAfter: number };
+  /** Loudness range and section contrast (short-term P95 - P10) before → after (null when clip has < 4 short-term windows). */
+  dynamics: { lraBefore: number; lraAfter: number; contrastBefore: number | null; contrastAfter: number | null };
   /** Limiting allowed for loudness, dB (the soft clipper has its own 4 dB, 2 with --preserve-dynamics). */
   peakBudgetDb: number | null;
 }
 
-function contrast(shortTerm: number[]): number {
+function contrast(shortTerm: number[]): number | null {
   const v = shortTerm.filter((x) => Number.isFinite(x) && x > -70).sort((a, b) => a - b);
-  if (v.length < 4) return NaN;
+  if (v.length < 4) return null;
   return round(v[Math.floor(v.length * 0.95)] - v[Math.floor(v.length * 0.1)], 1);
 }
 
@@ -744,20 +744,27 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
     tp = l.truePeakDb;
   }
   if (post && limEnv) for (const p of post) for (let i = 0; i < p.length; i++) p[i] *= limEnv[i];
-  const outputLufs = round(integratedLoudness(channels, sampleRate));
-  changes.push(`loudness: ${round(inputLufs)} → ${outputLufs} LUFS (gain ${round(gainDb, 1)} dB)${clipperDb > 0 ? `; soft clipper took ${clipperDb} dB off transient overs (input crest ${before.crestDb} dB)` : ""}; true-peak limiter ${limiterDb} dB to ${tp} dBTP (ceiling ${ceiling})`);
+  const rawOutputLufs = integratedLoudness(channels, sampleRate);
+  const outputLufs = Number.isFinite(rawOutputLufs) ? Math.max(-180, round(rawOutputLufs)) : -180;
+  const outputTruePeakDb = Number.isFinite(tp) ? Math.max(-180, tp) : -180;
+  changes.push(`loudness: ${round(inputLufs)} → ${outputLufs} LUFS (gain ${round(gainDb, 1)} dB)${clipperDb > 0 ? `; soft clipper took ${clipperDb} dB off transient overs (input crest ${before.crestDb} dB)` : ""}; true-peak limiter ${limiterDb} dB to ${outputTruePeakDb} dBTP (ceiling ${ceiling})`);
   if (capped && lufsTarget - outputLufs > 0.5) warnings.push(`stopped at ${outputLufs} LUFS instead of ${lufsTarget}: getting there would take more than ${clipMax} dB of soft clipping plus ${limitBudget} dB of limiting and flatten the transients and section contrast. Lower the transient layers in Strudel, or pass --loudness-first to push anyway`);
   if (limiterDb > 4) warnings.push(`the limiter reduced ${limiterDb} dB; transient layers (clicks, beaters) are peaking far above the body of the mix. Lower them in Strudel or aim for a quieter --lufs`);
   const afterStats = loudnessStats(channels, sampleRate);
   const dynamics = { lraBefore: before.lra, lraAfter: afterStats.lra, contrastBefore: contrast(before.shortTerm), contrastAfter: contrast(afterStats.shortTerm) };
-  if (dynamics.lraBefore - dynamics.lraAfter > 1.5 || dynamics.contrastBefore - dynamics.contrastAfter > 2) warnings.push(`dynamics shrank: loudness range ${dynamics.lraBefore} → ${dynamics.lraAfter} LU, section contrast (loud vs quiet parts) ${dynamics.contrastBefore} → ${dynamics.contrastAfter} dB. If the quiet/loud moments are intentional, use --preserve-dynamics`);
+  const contrastShrank = dynamics.contrastBefore !== null && dynamics.contrastAfter !== null && dynamics.contrastBefore - dynamics.contrastAfter > 2;
+  if (dynamics.lraBefore - dynamics.lraAfter > 1.5 || contrastShrank) {
+    const cBefore = dynamics.contrastBefore ?? "n/a";
+    const cAfter = dynamics.contrastAfter ?? "n/a";
+    warnings.push(`dynamics shrank: loudness range ${dynamics.lraBefore} → ${dynamics.lraAfter} LU, section contrast (loud vs quiet parts) ${cBefore} → ${cAfter} dB. If the quiet/loud moments are intentional, use --preserve-dynamics`);
+  }
   return {
     target,
     changes,
     warnings,
     inputLufs: round(inputLufs),
     outputLufs,
-    outputTruePeakDb: tp,
+    outputTruePeakDb,
     gainDb: round(gainDb, 2),
     clipperDb,
     limiterDb,

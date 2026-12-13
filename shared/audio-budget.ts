@@ -860,7 +860,10 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
     let pktOffset = payloadStart;
     let curPktLen = 0;
     let curPktStart = payloadStart;
-    let curIsCont = isCont && st.continuedPacket;
+    // RFC 3533 §6: header_type bit 0 (0x01) marks the first packet on this page as a continuation
+    // of the prior page's trailing packet. Do not require st.continuedPacket to remain set across
+    // intermediate empty (segCount === 0) pages, so a tail page cannot be misparsed as an Opus TOC.
+    let curIsCont = isCont;
     for (let i = 0; i < segCount; i++) {
       const seg = b[segTableStart + i];
       curPktLen += seg;
@@ -881,7 +884,9 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
         curIsCont = false;
       }
     }
-    st.continuedPacket = segCount > 0 && b[segTableStart + segCount - 1] === 255;
+    if (segCount > 0) {
+      st.continuedPacket = b[segTableStart + segCount - 1] === 255;
+    }
 
     // For Ogg-FLAC streams, inspect actual CRC-8-validated FLAC frame headers in audio payloads
     // (carrying up to 16 bytes across arbitrary page boundaries, including 1-byte pages and
@@ -1029,8 +1034,21 @@ function skipLeadingId3v2Checked(b: Uint8Array): { ok: true; pos: number } | { o
     if (pos + 10 > b.length) {
       return { ok: false, reason: "truncated ID3v2 header" };
     }
-    if (b[pos + 3] === 0xff || b[pos + 4] === 0xff) {
+    const major = b[pos + 3];
+    const minor = b[pos + 4];
+    if (major < 2 || major > 4 || minor === 0xff) {
       return { ok: false, reason: "invalid ID3v2 version header" };
+    }
+    const flags = b[pos + 5];
+    // Only ID3v2.4 defines the 10-byte footer flag (0x10). FFmpeg's probe skips +10 for
+    // flags & 0x10 regardless of version while id3v2_read_internal only skips the footer on v2.4,
+    // creating a 10-byte probe-vs-demux differential on v2.2/v2.3 headers with bit 0x10 set.
+    if (major !== 4 && (flags & 0x10) !== 0) {
+      return { ok: false, reason: "invalid ID3v2 footer flag for version" };
+    }
+    const allowedFlags = major === 2 ? 0xc0 : major === 3 ? 0xe0 : 0xf0;
+    if ((flags & ~allowedFlags) !== 0) {
+      return { ok: false, reason: "invalid ID3v2 reserved header flags" };
     }
     if (
       (b[pos + 6] & 0x80) !== 0 ||
@@ -1041,13 +1059,12 @@ function skipLeadingId3v2Checked(b: Uint8Array): { ok: true; pos: number } | { o
       return { ok: false, reason: "malformed ID3v2 syncsafe size" };
     }
     id3Skips++;
-    const flags = b[pos + 5];
     const size =
       ((b[pos + 6] & 0x7f) << 21) |
       ((b[pos + 7] & 0x7f) << 14) |
       ((b[pos + 8] & 0x7f) << 7) |
       (b[pos + 9] & 0x7f);
-    const next = pos + 10 + size + ((flags & 0x10) !== 0 ? 10 : 0);
+    const next = pos + 10 + size + (major === 4 && (flags & 0x10) !== 0 ? 10 : 0);
     if (next <= pos || next > b.length) {
       return { ok: false, reason: "truncated ID3v2 header" };
     }
@@ -1596,8 +1613,11 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     stszCountBoxes: number;
     chunkOffsets: number[] | null;
     stscRuns: Array<{ firstChunk: number; samplesPerChunk: number }> | null;
+    maxStscSamplesPerChunk: number;
     chunkTableInvalid: boolean;
     elstTicks: number;
+    elstTotalEntries: number;
+    elstNonEmptyEntries: number;
     channels: number;
     sampleRate: number;
     codecSampleRate: number;
@@ -1753,8 +1773,11 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           stszCountBoxes: 0,
           chunkOffsets: null,
           stscRuns: null,
+          maxStscSamplesPerChunk: 0,
           chunkTableInvalid: false,
           elstTicks: 0,
+          elstTotalEntries: 0,
+          elstNonEmptyEntries: 0,
           channels: 2,
           sampleRate: 0,
           codecSampleRate: 0,
@@ -2189,7 +2212,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           const runs: Array<{ firstChunk: number; samplesPerChunk: number }> = [];
           for (let i = 0; i < count; i++) {
             const off = bodyStart + 8 + i * 12;
-            runs[i] = { firstChunk: u32be(b, off), samplesPerChunk: u32be(b, off + 4) };
+            const spc = u32be(b, off + 4);
+            runs[i] = { firstChunk: u32be(b, off), samplesPerChunk: spc };
+            if (spc > track.maxStscSamplesPerChunk) track.maxStscSamplesPerChunk = spc;
           }
           track.stscRuns = runs;
         }
@@ -2219,13 +2244,25 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         }
       } else if (track && match4(b, pos + 4, 0x65, 0x6c, 0x73, 0x74) && bodyStart + 8 <= bodyEnd) {
         const ver = b[bodyStart];
+        if (ver > 1) return false;
         const count = u32be(b, bodyStart + 4);
         const stride = ver === 1 ? 20 : 12;
-        if (count > 65536 || bodyStart + 8 + count * stride > bodyEnd) return false;
+        if (count > 65536 || track.elstTotalEntries + count > 65536 || bodyStart + 8 + count * stride > bodyEnd) return false;
+        track.elstTotalEntries += count;
         let ticks = 0;
         for (let i = 0; i < count; i++) {
           const off = bodyStart + 8 + i * stride;
           ticks += ver === 1 ? u64be(b, off) : u32be(b, off);
+          // Count every non-empty edit (media_time != -1). In FFmpeg mov_fix_index, each non-empty
+          // edit entry replays at least one full audio packet/chunk regardless of how small
+          // segment_duration is.
+          const isEmptyEdit =
+            ver === 1
+              ? u32be(b, off + 8) === 0xffffffff && u32be(b, off + 12) === 0xffffffff
+              : u32be(b, off + 4) === 0xffffffff;
+          if (!isEmptyEdit) {
+            track.elstNonEmptyEntries++;
+          }
         }
         track.elstTicks += ticks;
       }
@@ -2280,12 +2317,21 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     }
     const fromDuration = _MathCeil(sec * outRate * curTrack.channels);
     const packetCount = _MathMax(curTrack.sttsPackets, curTrack.stszPackets);
+    const effectivePackets =
+      curTrack.elstNonEmptyEntries > 1 ? _MathMax(packetCount, curTrack.elstNonEmptyEntries) : packetCount;
     const spp = curTrack.maxSamplesPerPacket > 0 ? curTrack.maxSamplesPerPacket : 1024;
-    const fromPackets = _MathCeil(packetCount * spp * curTrack.channels * scale);
+    const fromPackets = _MathCeil(effectivePackets * spp * curTrack.channels * scale);
     const fromFlac = _MathCeil(curTrack.flacDeclaredSamples * curTrack.channels * scale);
     const fromPcmBytes =
       curTrack.isPcm && curTrack.stszBytes > 0
         ? _MathCeil((curTrack.stszBytes / _MathMax(1, curTrack.pcmBytesPerSample)) * scale)
+        : 0;
+    // When multiple non-empty `elst` entries exist on a PCM track, FFmpeg `mov_fix_index` replays
+    // whole chunks per edit entry (at least 1024 frames or `samplesPerChunk`), even when
+    // `segment_duration` is 1 tick.
+    const fromElstPcm =
+      curTrack.isPcm && curTrack.elstNonEmptyEntries > 1
+        ? _MathCeil(curTrack.elstNonEmptyEntries * _MathMax(1024, curTrack.maxStscSamplesPerChunk) * curTrack.channels * scale)
         : 0;
     // Stream-parsed MP4 codecs (MPEG-1/2/2.5 audio via ESDS 0x69/0x6b or `.mp3`, bare `mp4a`
     // without `esds`, and `ac-3`/`ec-3`) split a single oversized `stsz` sample into many
@@ -2334,9 +2380,15 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       }
     }
     const verifiedDuration = streamScanVerified ? _MathCeil(sec * outRate * streamVerifiedChannels) : fromDuration;
+    const verifiedElstPackets =
+      curTrack.elstNonEmptyEntries > 1 ? _MathCeil(curTrack.elstNonEmptyEntries * spp * streamVerifiedChannels * scale) : 0;
+    const fromElstStream =
+      curTrack.elstNonEmptyEntries > 1 && fromStreamBytes > 0
+        ? fromStreamBytes * curTrack.elstNonEmptyEntries
+        : 0;
     const trackSamples = streamScanVerified
-      ? _MathMax(verifiedDuration, fromFlac, fromPcmBytes, fromStreamBytes)
-      : _MathMax(fromDuration, fromPackets, fromFlac, fromPcmBytes, fromStreamBytes);
+      ? _MathMax(verifiedDuration, verifiedElstPackets, fromFlac, fromPcmBytes, fromElstPcm, fromStreamBytes, fromElstStream)
+      : _MathMax(fromDuration, fromPackets, fromFlac, fromPcmBytes, fromElstPcm, fromStreamBytes, fromElstStream);
     if (!_isFinite(trackSamples) || trackSamples <= 0) {
       return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
     }
@@ -2344,22 +2396,24 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       hasFlacTrack = true;
       minFlacSr = minFlacSr === 0 ? sr : _MathMin(minFlacSr, sr);
       // Do not trust `dfLa` STREAMINFO `maxBlock`/`channels`/`sampleRate` against aliased `stco`
-      // chunks (many chunk offsets pointing to the same high-expansion FLAC silence frame in `mdat`).
+      // chunks (many chunk offsets pointing to the same high-expansion FLAC silence frame in `mdat`)
+      // or multi-entry `elst` short-segment packet replay.
       // Resolve the track's own chunk ranges: if chunks alias beyond container bytes or cannot be
       // resolved cleanly, fall back to worst-case per-packet FLAC expansion (65535 * 8ch @ 8kHz).
       let flacTrackSamples = trackSamples;
+      const worstFlacFrameSamples = _MathCeil(65535 * 8 * resampleScale(8000, targetSampleRate));
       const hasChunkTable =
         curTrack.chunkOffsets !== null || curTrack.stscRuns !== null || curTrack.chunkTableInvalid;
       if (hasChunkTable) {
         const flacRanges = resolveTrackChunkRanges(curTrack, b.length);
         if (!flacRanges) {
-          const worstFlacScale = resampleScale(8000, targetSampleRate);
-          const worstFlacPackets = _MathCeil(packetCount * 65535 * 8 * worstFlacScale);
+          const worstFlacPackets = _MathCeil(effectivePackets * worstFlacFrameSamples);
           flacTrackSamples = _MathMax(flacTrackSamples, worstFlacPackets);
         } else {
           // Scan each referenced chunk range individually so repeated `stco` offsets pointing at
           // the same compressed FLAC silence frame are billed on every reference.
           let flacRangeSamples = 0;
+          let maxSingleRangeSamples = 0;
           const flacRangeBudget = _MathMax(0, maxSamples - nonFlacTotal - flacMetaTotal);
           for (let ri = 0; ri < flacRanges.length; ri++) {
             const [rStart, rEnd] = flacRanges[ri];
@@ -2373,12 +2427,19 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             );
             if (!rangeScan.ok) return rangeScan;
             flacRangeSamples += rangeScan.samples;
+            if (rangeScan.samples > maxSingleRangeSamples) maxSingleRangeSamples = rangeScan.samples;
             if (!_isFinite(flacRangeSamples) || flacRangeSamples > flacRangeBudget) {
               return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
             }
           }
           flacTrackSamples = _MathMax(flacTrackSamples, flacRangeSamples);
+          if (curTrack.elstNonEmptyEntries > 1) {
+            const elstUnit = maxSingleRangeSamples > 0 ? maxSingleRangeSamples : worstFlacFrameSamples;
+            flacTrackSamples = _MathMax(flacTrackSamples, curTrack.elstNonEmptyEntries * elstUnit);
+          }
         }
+      } else if (curTrack.elstNonEmptyEntries > 1) {
+        flacTrackSamples = _MathMax(flacTrackSamples, curTrack.elstNonEmptyEntries * worstFlacFrameSamples);
       }
       flacMetaTotal += flacTrackSamples;
     } else {

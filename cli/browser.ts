@@ -570,82 +570,98 @@ export function initScript(seed: number): string {
     if (_reflectApply(_indexOf, cssText, ["\\\\"]) >= 0) {
       throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
     }
-    let normalized = _reflectApply(_toLower, cssText, []);
-    let hasC0 = false;
-    for (let i = 0; i < normalized.length; i++) {
-      if (_reflectApply(_charCodeAt, normalized, [i]) <= 0x1f) { hasC0 = true; break; }
-    }
-    if (hasC0) {
+    const stripC0 = (s) => {
+      let hasC0 = false;
+      for (let i = 0; i < s.length; i++) {
+        if (_reflectApply(_charCodeAt, s, [i]) <= 0x1f) { hasC0 = true; break; }
+      }
+      if (!hasC0) return s;
       let stripped = "";
       let segStart = 0;
-      for (let i = 0; i < normalized.length; i++) {
-        if (_reflectApply(_charCodeAt, normalized, [i]) <= 0x1f) {
-          if (i > segStart) stripped += _reflectApply(_slice, normalized, [segStart, i]);
+      for (let i = 0; i < s.length; i++) {
+        if (_reflectApply(_charCodeAt, s, [i]) <= 0x1f) {
+          if (i > segStart) stripped += _reflectApply(_slice, s, [segStart, i]);
           segStart = i + 1;
         }
       }
-      if (normalized.length > segStart) stripped += _reflectApply(_slice, normalized, [segStart]);
-      normalized = stripped;
-    }
-    if (_reflectApply(_indexOf, normalized, ["data:"]) >= 0) {
-      throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
-    }
-    // Strip CSS comments outside string literals so /* */ cannot split @import or blob:.
-    let decommented = normalized;
-    if (_reflectApply(_indexOf, normalized, ["/*"]) >= 0) {
+      if (s.length > segStart) stripped += _reflectApply(_slice, s, [segStart]);
+      return stripped;
+    };
+    const isCssWs = (c) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
+    const isIdentChar = (c) =>
+      (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f || c === 0x2d || c >= 0x80;
+    const lower = _reflectApply(_toLower, cssText, []);
+    // Strip CSS comments BEFORE stripping C0/newlines so CSS Syntax Level 3 bad-string
+    // newline termination and unquoted url(/*) tokens match Blink's tokenizer.
+    let decommented = lower;
+    if (_reflectApply(_indexOf, lower, ["/*"]) >= 0) {
       let out = "";
       let seg = 0;
       let i = 0;
-      let quote = 0;
-      while (i < normalized.length) {
-        const ch = _reflectApply(_charCodeAt, normalized, [i]);
-        if (quote) {
-          if (ch === 0x5c) { i += 2; continue; }
-          if (ch === quote) quote = 0;
-          i++;
-          continue;
-        }
+      const len = lower.length;
+      while (i < len) {
+        const ch = _reflectApply(_charCodeAt, lower, [i]);
         if (ch === 0x22 || ch === 0x27) {
-          quote = ch;
+          const quote = ch;
           i++;
+          while (i < len) {
+            const sc = _reflectApply(_charCodeAt, lower, [i]);
+            i++;
+            if (sc === quote || sc === 0x0a || sc === 0x0c || sc === 0x0d) break;
+          }
           continue;
         }
-        if (ch === 0x2f && i + 1 < normalized.length && _reflectApply(_charCodeAt, normalized, [i + 1]) === 0x2a) {
-          if (i > seg) out += _reflectApply(_slice, normalized, [seg, i]);
-          const end = _reflectApply(_indexOf, normalized, ["*/", i + 2]);
-          if (end < 0) { seg = normalized.length; break; }
+        if (isIdentChar(ch)) {
+          let p = i;
+          while (p < len && isIdentChar(_reflectApply(_charCodeAt, lower, [p]))) p++;
+          if (p < len && _reflectApply(_charCodeAt, lower, [p]) === 0x28 && p - i === 3 && _reflectApply(_slice, lower, [i, p]) === "url") {
+            let j = p + 1;
+            while (j < len && isCssWs(_reflectApply(_charCodeAt, lower, [j]))) j++;
+            if (j < len) {
+              const nextCh = _reflectApply(_charCodeAt, lower, [j]);
+              if (nextCh !== 0x22 && nextCh !== 0x27) {
+                while (j < len) {
+                  const uc = _reflectApply(_charCodeAt, lower, [j]);
+                  j++;
+                  if (uc === 0x29) break;
+                }
+                i = j;
+                continue;
+              }
+            }
+            i = p + 1;
+            continue;
+          }
+          i = p;
+          continue;
+        }
+        if (ch === 0x2f && i + 1 < len && _reflectApply(_charCodeAt, lower, [i + 1]) === 0x2a) {
+          if (i > seg) out += _reflectApply(_slice, lower, [seg, i]);
+          const end = _reflectApply(_indexOf, lower, ["*/", i + 2]);
+          if (end < 0) { seg = len; break; }
           i = end + 2;
           seg = i;
           continue;
         }
         i++;
       }
-      if (normalized.length > seg) out += _reflectApply(_slice, normalized, [seg]);
+      if (len > seg) out += _reflectApply(_slice, lower, [seg]);
       decommented = out;
     }
-    const findNextImport = (from) => {
-      let quote = 0;
-      for (let i = from; i < decommented.length; i++) {
-        const ch = _reflectApply(_charCodeAt, decommented, [i]);
-        if (quote) {
-          if (ch === 0x5c) { i++; continue; }
-          if (ch === quote) quote = 0;
-          continue;
-        }
-        if (ch === 0x22 || ch === 0x27) { quote = ch; continue; }
-        if (ch === 0x40 && _reflectApply(_indexOf, decommented, ["@import", i]) === i) return i;
-      }
-      return -1;
-    };
-    let importPos = findNextImport(0);
+    const normalized = stripC0(decommented);
+    if (_reflectApply(_indexOf, normalized, ["data:"]) >= 0 || _reflectApply(_indexOf, stripC0(lower), ["data:"]) >= 0) {
+      throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
+    }
+    // Check every @import occurrence (matching shared/graphics-budget.ts hasBlockedCssBlobImport)
+    // without skipping strings, using newline-aware bad-string termination on decommented CSS.
+    let importPos = _reflectApply(_indexOf, decommented, ["@import", 0]);
     while (importPos >= 0) {
       let stmtEnd = importPos + 7;
       let quote = 0;
       while (stmtEnd < decommented.length) {
         const ch = _reflectApply(_charCodeAt, decommented, [stmtEnd]);
         if (quote) {
-          if (ch === 0x5c) { stmtEnd += 2; continue; }
-          if (ch === quote) quote = 0;
+          if (ch === quote || ch === 0x0a || ch === 0x0c || ch === 0x0d) quote = 0;
           stmtEnd++;
           continue;
         }
@@ -653,11 +669,11 @@ export function initScript(seed: number): string {
         if (ch === 0x3b || ch === 0x7b) break;
         stmtEnd++;
       }
-      const blobPos = _reflectApply(_indexOf, decommented, ["blob:", importPos + 7]);
-      if (blobPos >= 0 && blobPos < stmtEnd) {
+      const stmtText = stripC0(_reflectApply(_slice, decommented, [importPos + 7, stmtEnd]));
+      if (_reflectApply(_indexOf, stmtText, ["blob:"]) >= 0) {
         throw new Error("@import with blob: URLs inside <style> is disabled in the render host.");
       }
-      importPos = findNextImport(stmtEnd > importPos + 7 ? stmtEnd : importPos + 7);
+      importPos = _reflectApply(_indexOf, decommented, ["@import", stmtEnd > importPos + 7 ? stmtEnd : importPos + 7]);
     }
   };
   const getParentElementSafe = (node) => {

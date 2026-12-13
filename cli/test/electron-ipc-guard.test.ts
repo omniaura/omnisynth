@@ -9461,3 +9461,295 @@ test("Pass 37: Worklet for-of LHS/escaped-await-using lexer, ID3v2 0xFF & MP4 es
   const surv = bandSurvival(mkSpiked(), sr, phoneProfile("iphone"));
   assert.ok(Number.isFinite(surv.totalKept), `bandSurvival totalKept must be finite, got ${surv.totalKept}`);
 });
+
+test("Pass 38: pre-decode ID3v2.3/MP4-elst/Ogg-Opus parsers, Transferable Streams, AVIF moov/meta shadowing, WebGL2 MSAA/compressedTex, CLI style CSS, and Float32 DSP bounds", async () => {
+  const { estimateEncodedAudioSamples, MAX_UNTRUSTED_AUDIO_SAMPLES } = await import("../../shared/audio-budget.ts");
+  const { inspectEncodedImageDimensions } = await import("../../shared/graphics-budget.ts");
+
+  const enc = (s: string) => new TextEncoder().encode(s);
+  const u32be = (n: number) => new Uint8Array([(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]);
+  const cat = (...parts: Uint8Array[]) => {
+    const out = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
+    let o = 0;
+    for (const p of parts) {
+      out.set(p, o);
+      o += p.length;
+    }
+    return out;
+  };
+  const box = (type: string, body: Uint8Array) => cat(u32be(8 + body.length), enc(type), body);
+
+  // 1. ID3v2.3 with footer flag (0x10) must fail closed (probe vs demux differential).
+  const id3v23Footer = cat(
+    new Uint8Array([0x49, 0x44, 0x33, 3, 0, 0x10, 0, 0, 0, 0]), // ID3v2.3 + invalid footer flag
+    new Uint8Array([0x49, 0x44, 0x33, 4, 0, 0x00, 0, 0, 0, 0]),
+    enc("fLaC"),
+    new Uint8Array(38),
+  );
+  assert.equal(estimateEncodedAudioSamples(id3v23Footer, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok, false, "ID3v2.3 footer flag must fail closed");
+  const id3v25Invalid = cat(new Uint8Array([0x49, 0x44, 0x33, 5, 0, 0x00, 0, 0, 0, 0]), new Uint8Array(32));
+  assert.equal(estimateEncodedAudioSamples(id3v25Invalid, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok, false, "unsupported ID3v2 major version must fail closed");
+  const id3v24Reserved = cat(new Uint8Array([0x49, 0x44, 0x33, 4, 0, 0x01, 0, 0, 0, 0]), new Uint8Array(32));
+  assert.equal(estimateEncodedAudioSamples(id3v24Reserved, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok, false, "reserved ID3v2.4 flag bit must fail closed");
+
+  // 2. MP4 `elst` short-segment packet replay (FLAC & PCM) must bill per non-empty edit entry.
+  const makeMp4Elst = (fourcc: "fLaC" | "raw ", editCount: number) => {
+    const mvhd = box("mvhd", cat(new Uint8Array(12), u32be(8000), u32be(8000), new Uint8Array(80)));
+    const entryHdr = new Uint8Array(28);
+    entryHdr[7] = 1;
+    entryHdr[17] = fourcc === "fLaC" ? 8 : 2;
+    entryHdr[24] = 0x1f;
+    entryHdr[25] = 0x40; // 8000 Hz
+    const stsd = box("stsd", cat(u32be(0), u32be(1), box(fourcc, entryHdr)));
+    const stts = box("stts", cat(u32be(0), u32be(1), u32be(1), u32be(1)));
+    const stsz = box("stsz", cat(u32be(0), u32be(34), u32be(1)));
+    const mdhd = box("mdhd", cat(new Uint8Array(12), u32be(8000), u32be(1), u32be(0)));
+    const hdlr = box("hdlr", cat(u32be(0), u32be(0), enc("soun"), new Uint8Array(12)));
+    const elstEntries = new Uint8Array(editCount * 12);
+    for (let i = 0; i < editCount; i++) {
+      const off = i * 12;
+      elstEntries[off + 3] = 1; // segment_duration = 1 tick
+      // media_time = 0 (non-empty)
+      elstEntries[off + 9] = 1; // media_rate_integer = 1
+    }
+    const elst = box("elst", cat(u32be(0), u32be(editCount), elstEntries));
+    const edts = box("edts", elst);
+    const trak = box("trak", cat(edts, box("mdia", cat(mdhd, hdlr, box("minf", box("stbl", cat(stsd, stts, stsz)))))));
+    return cat(box("ftyp", enc("isom\0\0\0\0isom")), box("moov", cat(mvhd, trak)));
+  };
+  const flacElstBomb = makeMp4Elst("fLaC", 50);
+  assert.equal(estimateEncodedAudioSamples(flacElstBomb, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok, false, "MP4 FLAC 50-entry short-segment elst replay must exceed budget");
+  const pcmElstBomb = makeMp4Elst("raw ", 3000);
+  assert.equal(estimateEncodedAudioSamples(pcmElstBomb, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok, false, "MP4 PCM 3000-entry short-segment elst replay must exceed budget");
+  const singleEditOk = makeMp4Elst("raw ", 1);
+  assert.equal(estimateEncodedAudioSamples(singleEditOk, MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000).ok, true, "normal single-entry elst MP4 remains allowed");
+
+  // 3. Ogg Opus empty continuation page (segCount === 0) must not reset continuation billing.
+  const makeOggPage = (headerType: number, granLo: number, seq: number, segs: number[], payload: Uint8Array) => {
+    const hdr = new Uint8Array(27 + segs.length);
+    hdr.set(enc("OggS"), 0);
+    hdr[5] = headerType;
+    hdr[6] = granLo & 255;
+    hdr[7] = (granLo >>> 8) & 255;
+    hdr[8] = (granLo >>> 16) & 255;
+    hdr[9] = (granLo >>> 24) & 255;
+    hdr[14] = 1; // serial = 1
+    hdr[18] = seq & 255;
+    hdr[19] = (seq >>> 8) & 255;
+    hdr[26] = segs.length;
+    for (let i = 0; i < segs.length; i++) hdr[27 + i] = segs[i];
+    return cat(hdr, payload);
+  };
+  const opusHead = cat(enc("OpusHead"), new Uint8Array([1, 2, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0]));
+  const opusTags = cat(enc("OpusTags"), new Uint8Array(8));
+  const oggPages: Uint8Array[] = [
+    makeOggPage(0x02, 0, 0, [opusHead.length], opusHead),
+    makeOggPage(0x00, 0, 1, [opusTags.length], opusTags),
+  ];
+  let seq = 2;
+  for (let p = 0; p < 10; p++) {
+    // Page A: 255-byte packet prefix (continued)
+    oggPages.push(makeOggPage(0x00, 0, seq++, [255], new Uint8Array(255).fill(0x1d)));
+    // Page B: empty continuation page (segCount === 0)
+    oggPages.push(makeOggPage(0x01, 0, seq++, [], new Uint8Array(0)));
+    // Page C: tail bytes starting with 0x80 (would falsely look like 2.5ms = 120 samples if misparsed)
+    oggPages.push(makeOggPage(0x01, 120 * (p + 1), seq++, [2], new Uint8Array([0x80, 0x00])));
+  }
+  const oggEst = estimateEncodedAudioSamples(cat(...oggPages), MAX_UNTRUSTED_AUDIO_SAMPLES, 48_000);
+  assert.equal(oggEst.ok, true);
+  if (oggEst.ok) {
+    assert.ok(oggEst.samples >= 10 * 5760 * 2, `Ogg Opus continuation across empty page must bill >= 115200 samples, got ${oggEst.samples}`);
+  }
+
+  // 4. AVIF `moov/meta/iinf/infe` item-ID shadowing and duplicate `infe` IDs must fail closed or keep inspecting item 1.
+  const av1Tiny64 = new Uint8Array([0x0a, 0x04, 0x18, 0x15, 0x7f, 0xf8]); // 64x64
+  // Build a valid 1-byte reduced_still_picture_header AV1 seq header declaring 8192x8192 (13-bit max dims: width_bits=13-1=12, height_bits=13-1=12)
+  // seq_profile=0(3b), still_picture=1(1b), reduced_still_picture_header=1(1b), seq_level_idx=0(5b),
+  // frame_width_bits_minus_1=12(4b: 1100), frame_height_bits_minus_1=12(4b: 1100),
+  // max_frame_width_minus_1=8191(13b: 1111111111111), max_frame_height_minus_1=8191(13b: 1111111111111)
+  // Bits: 000 1 1 00000 1100 1100 1111111111111 1111111111111 0000
+  // Bytes: 00011000=0x18, 00110011=0x33, 00111111=0x3f, 11111111=0xff, 11111111=0xff, 11110000=0xf0
+  const av1Huge8192 = new Uint8Array([0x0a, 0x06, 0x18, 0x33, 0x3f, 0xff, 0xff, 0xf0]);
+  const infeAv1_1 = box("infe", cat(new Uint8Array([2, 0, 0, 0, 0, 1, 0, 0]), enc("av01"), new Uint8Array([0])));
+  const infeAv1_2 = box("infe", cat(new Uint8Array([2, 0, 0, 0, 0, 2, 0, 0]), enc("av01"), new Uint8Array([0])));
+  const infeExif_1 = box("infe", cat(new Uint8Array([2, 0, 0, 0, 0, 1, 0, 0]), enc("Exif"), new Uint8Array([0])));
+  const topIinf = box("iinf", cat(new Uint8Array([0, 0, 0, 0, 0, 2]), infeAv1_1, infeAv1_2));
+  const topIdat = box("idat", cat(av1Huge8192, av1Tiny64));
+  const topIloc = box("iloc", cat(
+    new Uint8Array([1, 0, 0, 0, 0x44, 0x00, 0x00, 0x02]),
+    new Uint8Array([0, 1, 0, 1, 0, 0, 0, 1]), u32be(0), u32be(av1Huge8192.length),
+    new Uint8Array([0, 2, 0, 1, 0, 0, 0, 1]), u32be(av1Huge8192.length), u32be(av1Tiny64.length),
+  ));
+  const topIspe = box("ispe", cat(new Uint8Array(4), u32be(16), u32be(16)));
+  const topMeta = box("meta", cat(new Uint8Array(4), topIinf, box("iprp", box("ipco", topIspe)), topIloc, topIdat));
+  const shadowMoov = box("moov", box("meta", cat(new Uint8Array(4), box("iinf", cat(new Uint8Array([0, 0, 0, 0, 0, 1]), infeExif_1)))));
+  const shadowedAvif = cat(box("ftyp", enc("avif\0\0\0\0avifmif1")), topMeta, shadowMoov);
+  const shadowInsp = inspectEncodedImageDimensions(shadowedAvif);
+  assert.equal(shadowInsp.ok, true);
+  if (shadowInsp.ok) {
+    assert.ok(shadowInsp.width >= 8192 && shadowInsp.height >= 8192, `moov/meta must not shadow top-level av01 item 1: ${JSON.stringify(shadowInsp)}`);
+  }
+  // Duplicate itemId inside top-level iinf must fail closed.
+  const dupIinf = box("iinf", cat(new Uint8Array([0, 0, 0, 0, 0, 2]), infeAv1_1, infeExif_1));
+  const dupMeta = box("meta", cat(new Uint8Array(4), dupIinf, box("iprp", box("ipco", topIspe)), topIloc, topIdat));
+  const dupAvif = cat(box("ftyp", enc("avif\0\0\0\0avifmif1")), dupMeta);
+  assert.equal(inspectEncodedImageDimensions(dupAvif).ok, false, "duplicate infe itemId must fail closed");
+
+  // 5. Transferable Web Streams (ReadableStream/WritableStream/TransformStream) and WebGL2 MSAA round-up + compressedTexImage2D/3D
+  //    in an isolated Node child process running installGraphicsAllocationGuards().
+  const gScript = `
+    import assert from "node:assert/strict";
+    import { installGraphicsAllocationGuards } from ${JSON.stringify(pathToFileURL(resolve(process.cwd(), "shared/graphics-budget.ts")).href)};
+
+    let rbW = 0, rbH = 0, rbFmt = 0, rbSamples = 0;
+    const fakeRb = {};
+    const fakeTex = {};
+    class FakeWebGL2 {
+      getParameter(p) {
+        if (p === 0x8ca7) return fakeRb;
+        if (p === 0x8069 || p === 0x806a || p === 0x8c1d) return fakeTex;
+        return null;
+      }
+      getRenderbufferParameter(_t, p) {
+        if (p === 0x8d42) return rbW;
+        if (p === 0x8d43) return rbH;
+        if (p === 0x8d44) return rbFmt;
+        if (p === 0x8cab) return rbSamples;
+        return 0;
+      }
+      renderbufferStorageMultisample(_t, samples, fmt, w, h) {
+        rbW = w;
+        rbH = h;
+        rbFmt = fmt;
+        // Simulate Chromium/ANGLE rounding requested samples=1 UP to 4x MSAA.
+        rbSamples = w > 0 && h > 0 ? (samples > 0 ? Math.max(4, samples) : 0) : 0;
+      }
+      compressedTexImage2D() {}
+      compressedTexImage3D() {}
+    }
+    globalThis.WebGL2RenderingContext = FakeWebGL2;
+    globalThis.postMessage = () => {};
+    installGraphicsAllocationGuards({ maxDim: 4096 });
+
+    // (a) Transferable Web Streams must be rejected in structuredClone and window.postMessage.
+    const ts = new TransformStream();
+    assert.throws(() => structuredClone(ts.readable, { transfer: [ts.readable] }), /cannot transfer graphics surfaces or streams/);
+    assert.throws(() => structuredClone(ts.writable, { transfer: [ts.writable] }), /cannot transfer graphics surfaces or streams/);
+    assert.throws(() => structuredClone(ts, { transfer: [ts] }), /cannot transfer graphics surfaces or streams/);
+    assert.throws(() => globalThis.postMessage(ts.readable, "*", [ts.readable]), /cannot transfer graphics surfaces or streams/);
+
+    // (b) WebGL2 renderbufferStorageMultisample with samples=1 rounded up to 4x MSAA by ANGLE:
+    //     4096x4096xRGBA8 (4B) x 4 = 256 MiB > MAX_WEBGL_SINGLE_ALLOC_BYTES (128 MiB) must throw & reset rb to 0x0.
+    const gl = new FakeWebGL2();
+    assert.throws(
+      () => gl.renderbufferStorageMultisample(0x8d41, 1, 0x8058 /* RGBA8 */, 4096, 4096),
+      /actual MSAA allocation/,
+      "rounded-up 4x MSAA renderbuffer exceeding per-buffer limit must fail closed",
+    );
+    assert.equal(rbW, 0, "rejected MSAA renderbuffer must be reset to 0x0");
+    assert.equal(rbH, 0, "rejected MSAA renderbuffer must be reset to 0x0");
+
+    // (c) compressedTexImage2D / 3D must bill uncompressed RGBA8 footprint (preventing ETC2/ASTC VRAM amplification).
+    //     4096x4096x16 slices -> 1 GiB uncompressed > 128 MiB single cap even with tiny compressed payload.
+    assert.throws(
+      () => gl.compressedTexImage3D(0x806f, 0, 0x9274 /* COMPRESSED_RGB8_ETC2 */, 4096, 4096, 16, 0, new Uint8Array(64)),
+      /per-texture limit/,
+      "compressedTexImage3D must enforce uncompressed RGBA8 footprint limit",
+    );
+    console.log("GRAPHICS_PASS38_OK");
+  `;
+  const gRun = spawnSync(process.execPath, ["--input-type=module", "-e", gScript], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(gRun.status, 0, `Pass 38 graphics child test failed:\n${gRun.stderr}`);
+  assert.match(gRun.stdout, /GRAPHICS_PASS38_OK/);
+
+  // 6. CLI browser initScript assertSafeCliStyleCss must block newline bad-string and unquoted url(/*) @import blob: bypasses.
+  const { initScript } = await import("../browser.ts");
+  const cssScript = `
+    import assert from "node:assert/strict";
+    let textContentStore = "";
+    class FakeNode {
+      get nodeType() { return 1; }
+      get firstChild() { return null; }
+      get nextSibling() { return null; }
+      get parentNode() { return null; }
+      get parentElement() { return null; }
+      get textContent() { return textContentStore; }
+      set textContent(v) { textContentStore = String(v); }
+      get nodeValue() { return null; }
+      set nodeValue(_) {}
+    }
+    class FakeElement extends FakeNode {
+      get localName() { return "style"; }
+    }
+    class FakeHTMLStyleElement extends FakeElement {}
+    class FakeCharData extends FakeNode {
+      get nodeType() { return 3; }
+    }
+    globalThis.window = globalThis;
+    globalThis.Node = FakeNode;
+    globalThis.Element = FakeElement;
+    globalThis.HTMLStyleElement = FakeHTMLStyleElement;
+    globalThis.CharacterData = FakeCharData;
+    globalThis.Document = class {};
+    globalThis.DocumentFragment = class {};
+    globalThis.ShadowRoot = class {};
+    globalThis.Range = class {};
+    globalThis.Selection = class {};
+    globalThis.HTMLIFrameElement = class {};
+    globalThis.document = { createElement: () => new FakeHTMLStyleElement() };
+    (0, eval)(${JSON.stringify(initScript(1))});
+    const styleEl = new FakeHTMLStyleElement();
+    assert.throws(
+      () => { styleEl.textContent = '@import url(/*);\\n@import "blob:https://example.com/1";'; },
+      /@import with blob:/,
+      "unquoted url(/*) must not hide subsequent @import blob:",
+    );
+    assert.throws(
+      () => { styleEl.textContent = '@import "a\\n"/*";\\n@import "blob:https://example.com/2";'; },
+      /@import with blob:/,
+      "newline-terminated bad-string before /* must not hide subsequent @import blob:",
+    );
+    assert.doesNotThrow(
+      () => { styleEl.textContent = "body { color: red; }"; },
+      "benign CSS remains allowed",
+    );
+    console.log("CLI_CSS_PASS38_OK");
+  `;
+  const cssRun = spawnSync(process.execPath, ["--input-type=module", "-e", cssScript], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(cssRun.status, 0, `Pass 38 CLI CSS child test failed:\n${cssRun.stderr}`);
+  assert.match(cssRun.stdout, /CLI_CSS_PASS38_OK/);
+
+  // 7. CLI Float32 arithmetic clamping (`applyFx`, `mixcheck` `stemsMatch`/`kickToMixDb`) & `master()` floored metrics.
+  const { applyFx } = await import("../mixchain.ts");
+  const { mixcheck } = await import("../mixcheck.ts");
+  const { master } = await import("../master.ts");
+  const sr = 48_000;
+  const fxChs = [new Float32Array(sr).fill(3e38), new Float32Array(sr).fill(-3e38)];
+  applyFx(fxChs, sr, { gain: 12, width: 2 });
+  assert.equal(Number.isFinite(fxChs[0][0]), true, "applyFx gain+width must clamp finite float32 without ±Infinity");
+  assert.equal(Number.isFinite(fxChs[1][0]), true, "applyFx gain+width must clamp finite float32 without ±Infinity");
+
+  const stemA = new Float32Array(sr).fill(3e38);
+  const stemB = new Float32Array(sr).fill(3e38);
+  const mixBuf = new Float32Array(sr).fill(3e38);
+  const mcReport = mixcheck(
+    { name: "mix.wav", path: "mix.wav", channels: [mixBuf, mixBuf], sampleRate: sr },
+    {
+      stems: [
+        { name: "a.wav", path: "a.wav", channels: [stemA, stemA], sampleRate: sr },
+        { name: "b.wav", path: "b.wav", channels: [stemB, stemB], sampleRate: sr },
+      ],
+    },
+  );
+  assert.equal(Number.isFinite(mcReport.stemsMatch?.correlation), true, "stemsMatch.correlation must stay finite on 3e38 stems");
+  assert.equal(Number.isFinite(mcReport.stemsMatch?.levelDb), true, "stemsMatch.levelDb must stay finite on 3e38 stems");
+
+  // Quiet 20 Hz sub-bass clip attenuated below -70 LUFS by master() HPF must floor outputLufs at -180 and report null contrast.
+  const sub20 = new Float32Array(sr * 2);
+  for (let i = 0; i < sub20.length; i++) sub20[i] = 0.002 * Math.sin((2 * Math.PI * 20 * i) / sr);
+  const mLow = master([Float32Array.from(sub20), Float32Array.from(sub20)], sr, { target: "phone" });
+  assert.equal(Number.isFinite(mLow.outputLufs), true, `master outputLufs must be finite, got ${mLow.outputLufs}`);
+  assert.ok(mLow.outputLufs >= -180, `master outputLufs must be floored at -180, got ${mLow.outputLufs}`);
+  assert.equal(mLow.dynamics.contrastBefore, null, "short clip contrastBefore must be null rather than NaN");
+  assert.equal(mLow.dynamics.contrastAfter, null, "short clip contrastAfter must be null rather than NaN");
+});

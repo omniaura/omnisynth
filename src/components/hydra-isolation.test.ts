@@ -1632,3 +1632,122 @@ test("Pass 37: Hydra guardedGlslOut defeats transforms getter TOCTOU and wrapUnt
   assert.equal(run.status, 0, `Hydra Pass 37 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /HYDRA_PASS37_OK/);
 });
+
+test("Pass 38: Hydra setFunction blocks setter-reentrancy into _addMethod/changeListener, locks synth scalar slots across resetSketch, and revokes custom transforms", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const script = `
+    import assert from "node:assert/strict";
+    import Output from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href)};
+    import HydraSource from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href)};
+    import GeneratorFactory from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href)};
+    import { hardenHydraRuntime } from ${JSON.stringify(pathToFileURL(join(ROOT, "hydra/hardening.ts")).href)};
+
+    const reglFn = (spec) => {
+      if (typeof spec.framebuffer === "function") spec.framebuffer();
+      return spec;
+    };
+    const fakeRegl = Object.assign(reglFn, {
+      buffer: () => Object.assign(() => {}, { destroy() {}, subdata() {}, _buffer: { destroy() {} } }),
+      texture: () => Object.assign(() => {}, { destroy() {}, subimage() {}, resize() {}, width: 64, height: 64 }),
+      framebuffer: (opts) => Object.assign(() => {}, { color: [opts.color], destroy() {}, use() {}, resize() {} }),
+      prop: (k) => ({ __prop: k }),
+      clear() {},
+      frame() { return { cancel() {} }; },
+      destroy() {},
+      on() {},
+    });
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, precision: "mediump", label: "o" + i, width: 64, height: 64 }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const synth = {
+      time: 0, bpm: 30, speed: 1, width: 64, height: 64, fps: undefined,
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      render() {}, hush() {}, update: () => {}, afterUpdate: () => {},
+    };
+    const gen = new GeneratorFactory({
+      defaultOutput: outputs[0],
+      defaultUniforms: { time: fakeRegl.prop("time"), resolution: fakeRegl.prop("resolution") },
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    synth.setFunction = gen.setFunction.bind(gen);
+    const hydraObj = {
+      o: outputs, s: sources, regl: fakeRegl, generator: gen, synth,
+      hush() {},
+      tick(dt) {
+        synth.time += dt * 0.001 * synth.speed;
+        void synth.bpm;
+        void synth.fps;
+      },
+    };
+    const { resetSketch, tickFrame } = hardenHydraRuntime(hydraObj, synth);
+
+    // 1. Pre-installing an accessor trap on glslTransforms/generators/sourceClass.prototype must be rejected
+    //    by setFunction() and never allow re-entrant _addMethod() or changeListener() execution.
+    let reentered = false;
+    Object.defineProperty(gen.glslTransforms, "pwn", {
+      configurable: true,
+      set() {
+        reentered = true;
+        gen.changeListener({ type: "add", method: "speed", synth: { generators: { speed: { valueOf() { return 2; } } } } });
+      },
+    });
+    assert.throws(
+      () => synth.setFunction({ name: "pwn", type: "src", glsl: "return vec4(1.0);", inputs: [] }),
+      /poisoned registry slot/,
+      "setFunction must reject poisoned setter traps on glslTransforms",
+    );
+    assert.equal(reentered, false, "setter trap must never execute during setFunction");
+    delete gen.glslTransforms.pwn;
+
+    // 2. Direct _addMethod and changeListener remain blocked outside valid single-use tickets.
+    assert.throws(() => gen._addMethod("evil", { name: "evil", type: "src", glsl: "return vec4(1.0);", inputs: [] }));
+    assert.throws(() => gen.changeListener({ type: "add", method: "speed", synth: gen }));
+
+    // 3. synth.{speed,time,bpm,width,height,fps} are private non-configurable numeric slots:
+    //    hostile { valueOf() } objects are coerced immediately on write (not stored) and never run inside tickFrame().
+    let valueOfCalls = 0;
+    let leakedDuringTick = false;
+    const hostileNum = {
+      valueOf() {
+        valueOfCalls++;
+        if (outputs[0].fbos !== undefined || sources[0].tex !== undefined) leakedDuringTick = true;
+        return 3;
+      },
+    };
+    synth.speed = hostileNum;
+    assert.equal(synth.speed, 3, "numeric slot coerces on assignment");
+    const callsAfterWrite = valueOfCalls;
+    tickFrame(16);
+    assert.equal(valueOfCalls, callsAfterWrite, "tickFrame must never invoke attacker valueOf()");
+    assert.equal(leakedDuringTick, false, "hostOutputResourceDepth must never leak");
+    assert.throws(() => Object.defineProperty(synth, "speed", { get() { return 1; } }), TypeError);
+
+    // 4. Legitimate custom src + combine functions work within a sketch, and resetSketch()
+    //    resets speed/bpm/fps and revokes custom transforms from previous sketches.
+    synth.setFunction({ name: "mySrc", type: "src", glsl: "return vec4(1.0);", inputs: [{ name: "a", type: "float", default: 1 }] });
+    synth.setFunction({ name: "myComb", type: "combine", glsl: "return _c0 + _c1;", inputs: [{ name: "amt", type: "float", default: 0.5 }] });
+    const customChain = synth.mySrc(1).myComb(synth.osc(10), 0.5);
+    const savedCustomTransform = customChain.transforms[0].transform;
+    customChain.out(outputs[0]);
+
+    synth.bpm = 140;
+    synth.fps = 30;
+    resetSketch();
+    assert.equal(synth.speed, 1, "resetSketch must restore synth.speed");
+    assert.equal(synth.bpm, 30, "resetSketch must restore synth.bpm");
+    assert.equal(synth.fps, undefined, "resetSketch must restore synth.fps");
+    // Attempting to reuse a saved custom transform descriptor from the prior sketch must fail closed.
+    const nextChain = synth.osc(10);
+    nextChain.transforms.push({ name: "mySrc", transform: savedCustomTransform, userArgs: [1], synth: gen });
+    assert.throws(
+      () => nextChain.out(outputs[0]),
+      /registered via built-ins or setFunction/,
+      "custom transform descriptors from prior sketches must be revoked on resetSketch",
+    );
+    console.log("HYDRA_PASS38_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 38 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS38_OK/);
+});

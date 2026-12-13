@@ -202,6 +202,26 @@ function isTremoloNode(node: unknown): boolean {
   return Boolean(node && typeof node === "object" && (node instanceof Tone.Tremolo || (node as { name?: unknown }).name === "Tremolo"));
 }
 
+function isFreeverbNode(node: unknown): boolean {
+  return Boolean(node && typeof node === "object" && (node instanceof Tone.Freeverb || (node as { name?: unknown }).name === "Freeverb"));
+}
+
+function isPluckSynthNode(node: unknown): boolean {
+  return Boolean(node && typeof node === "object" && (node instanceof Tone.PluckSynth || (node as { name?: unknown }).name === "PluckSynth"));
+}
+
+function isGateNode(node: unknown): boolean {
+  return Boolean(node && typeof node === "object" && (node instanceof Tone.Gate || (node as { name?: unknown }).name === "Gate"));
+}
+
+function isAutoWahNode(node: unknown): boolean {
+  return Boolean(node && typeof node === "object" && (node instanceof Tone.AutoWah || (node as { name?: unknown }).name === "AutoWah"));
+}
+
+function isDistortionNode(node: unknown): boolean {
+  return Boolean(node && typeof node === "object" && (node instanceof Tone.Distortion || (node as { name?: unknown }).name === "Distortion"));
+}
+
 function rangeFor(name: string, node?: unknown): [number, number] {
   const nodeName = node && typeof node === "object" && typeof (node as { name?: unknown }).name === "string" ? (node as { name: string }).name : "";
   if (name === "resonance" && (nodeName === "PluckSynth" || nodeName === "LowpassCombFilter" || node instanceof Tone.PluckSynth)) {
@@ -233,6 +253,8 @@ export const MAX_TOTAL_EFFECTS = 192;
 export const MAX_TOTAL_REVERBS = 16;
 /** Engine-wide cap on cumulative Tone.Reverb (decay + preDelay) IR seconds across all live reverbs. */
 export const MAX_TOTAL_REVERB_SECONDS = 96;
+/** Engine-wide cap on live Tone AudioWorkletNode instances (Freeverb=8, BitCrusher=1, PluckSynth=1). */
+export const MAX_TOTAL_WORKLETS = 64;
 /** Engine-wide cap on total expanded section-pattern steps across all sections and tracks. */
 export const MAX_TOTAL_SECTION_STEPS = 524_288;
 /** Maximum evolution operations executed across all tracks on a single bar boundary. */
@@ -247,6 +269,7 @@ export interface FxResourceUsage {
   effects: number;
   reverbs: number;
   reverbSeconds: number;
+  worklets: number;
 }
 
 const SUPPORTED_EFFECT_TYPES = new Set([
@@ -277,12 +300,13 @@ const SUPPORTED_EFFECT_TYPES = new Set([
   "gain",
 ]);
 
-/** Compute live Tone effect node and Reverb IR duration budget consumed by an effect chain. */
-export function fxResourceUsage(chain: readonly EffectConfig[] | undefined): FxResourceUsage {
+/** Compute live Tone effect node, Reverb IR duration, and AudioWorkletNode budget consumed by an effect chain (plus optional synth type). */
+export function fxResourceUsage(chain: readonly EffectConfig[] | undefined, synthType?: SynthType): FxResourceUsage {
   let effects = 0;
   let reverbs = 0;
   let reverbSeconds = 0;
-  if (!Array.isArray(chain)) return { effects, reverbs, reverbSeconds };
+  let worklets = synthType === "PluckSynth" ? 1 : 0;
+  if (!Array.isArray(chain)) return { effects, reverbs, reverbSeconds, worklets };
   for (const fx of chain) {
     if (!fx || typeof fx !== "object" || typeof fx.type !== "string") continue;
     const type = fx.type.trim().toLowerCase();
@@ -291,9 +315,14 @@ export function fxResourceUsage(chain: readonly EffectConfig[] | undefined): FxR
     if (type === "reverb") {
       reverbs++;
       reverbSeconds += clampFinite(fx.decay, 2.5, 0.01, 30) + clampFinite(fx.preDelay, 0.01, 0, 2);
+    } else if (type === "freeverb") {
+      // Tone.Freeverb instantiates 8 LowpassCombFilter -> 8 FeedbackCombFilter AudioWorkletNodes.
+      worklets += 8;
+    } else if (type === "bitcrusher") {
+      worklets += 1;
     }
   }
-  return { effects, reverbs, reverbSeconds };
+  return { effects, reverbs, reverbSeconds, worklets };
 }
 
 const UNSAFE_KEYS = new Set([
@@ -615,7 +644,7 @@ export class AudioEngine {
   private started = false;
   private master!: Tone.Gain;
   private masterFx: Tone.ToneAudioNode[] = [];
-  private masterFxBudget: FxResourceUsage = { effects: 0, reverbs: 0, reverbSeconds: 0 };
+  private masterFxBudget: FxResourceUsage = { effects: 0, reverbs: 0, reverbSeconds: 0, worklets: 0 };
   private budgetExcludeTrackIds: Set<string> | null = null;
   /** Runtime node per configured master effect (master.fx.<i>); null where an unknown effect was skipped. */
   private masterFxSlots: (Tone.ToneAudioNode | null)[] = [];
@@ -956,11 +985,12 @@ export class AudioEngine {
     "gain",
   ];
 
-  /** Compute aggregate live effect/reverb usage across tracks and master, optionally excluding one track or master. */
+  /** Compute aggregate live effect/reverb/worklet usage across tracks and master, optionally excluding one track or master. */
   private currentEffectUsage(opts: { excludeTrackId?: string; excludeMaster?: boolean; excludeTrackIds?: Set<string> } = {}): FxResourceUsage {
     let effects = opts.excludeMaster ? 0 : this.masterFxBudget.effects;
     let reverbs = opts.excludeMaster ? 0 : this.masterFxBudget.reverbs;
     let reverbSeconds = opts.excludeMaster ? 0 : this.masterFxBudget.reverbSeconds;
+    let worklets = opts.excludeMaster ? 0 : this.masterFxBudget.worklets;
     for (const [id, track] of this.tracks) {
       if (id === opts.excludeTrackId || opts.excludeTrackIds?.has(id)) continue;
       const b = track.fxBudget;
@@ -968,8 +998,9 @@ export class AudioEngine {
       effects += b.effects;
       reverbs += b.reverbs;
       reverbSeconds += b.reverbSeconds;
+      worklets += b.worklets;
     }
-    return { effects, reverbs, reverbSeconds };
+    return { effects, reverbs, reverbSeconds, worklets };
   }
 
   private assertEffectBudget(incoming: FxResourceUsage, opts: { excludeTrackId?: string; excludeMaster?: boolean; excludeTrackIds?: Set<string> } = {}): void {
@@ -977,6 +1008,7 @@ export class AudioEngine {
     const totalEffects = base.effects + incoming.effects;
     const totalReverbs = base.reverbs + incoming.reverbs;
     const totalReverbSeconds = base.reverbSeconds + incoming.reverbSeconds;
+    const totalWorklets = base.worklets + incoming.worklets;
     if (totalEffects > MAX_TOTAL_EFFECTS) {
       throw new Error(`effect limit reached (${totalEffects} > maximum ${MAX_TOTAL_EFFECTS} live effects across song)`);
     }
@@ -985,6 +1017,9 @@ export class AudioEngine {
     }
     if (totalReverbSeconds > MAX_TOTAL_REVERB_SECONDS) {
       throw new Error(`reverb IR budget exceeded (${Math.round(totalReverbSeconds * 10) / 10}s > maximum ${MAX_TOTAL_REVERB_SECONDS}s across song)`);
+    }
+    if (totalWorklets > MAX_TOTAL_WORKLETS) {
+      throw new Error(`AudioWorklet limit reached (${totalWorklets} > maximum ${MAX_TOTAL_WORKLETS} live worklets across song)`);
     }
   }
 
@@ -1033,19 +1068,21 @@ export class AudioEngine {
     const safeEffects = sanitizeFxList(patch.effects);
     const affectedTracks = [...this.tracks.values()].filter((track) => track.config.instrument === id);
     if (affectedTracks.length > 0) {
-      const patchUsage = fxResourceUsage(safeEffects);
+      const patchUsage = fxResourceUsage(safeEffects, patch.type);
       const excludeTrackIds = new Set(affectedTracks.map((t) => t.config.id));
       let incomingEffects = 0;
       let incomingReverbs = 0;
       let incomingReverbSeconds = 0;
+      let incomingWorklets = 0;
       for (const track of affectedTracks) {
         const trackUsage = fxResourceUsage(track.config.fx);
         incomingEffects += patchUsage.effects + trackUsage.effects;
         incomingReverbs += patchUsage.reverbs + trackUsage.reverbs;
         incomingReverbSeconds += patchUsage.reverbSeconds + trackUsage.reverbSeconds;
+        incomingWorklets += patchUsage.worklets + trackUsage.worklets;
       }
       this.assertEffectBudget(
-        { effects: incomingEffects, reverbs: incomingReverbs, reverbSeconds: incomingReverbSeconds },
+        { effects: incomingEffects, reverbs: incomingReverbs, reverbSeconds: incomingReverbSeconds, worklets: incomingWorklets },
         { excludeTrackIds },
       );
     }
@@ -1202,13 +1239,19 @@ export class AudioEngine {
     if (rest.length === 0 || rest.length > 6 || !rest.every(isSafeParamSegment)) return null;
     const leaf = rest[rest.length - 1];
     // Tone.Reverb's decay/preDelay setters synchronously spawn an OfflineAudioContext noise render on every write;
-    // Chebyshev.order synchronously recomputes a 4096-point recursive polynomial WaveShaper curve;
+    // Chebyshev.order and Distortion.distortion synchronously rebuild 1024..4096-point WaveShaper curves;
     // Chorus.spread and Tremolo.spread write both LFO `.phase` setters (2x 4096-pt PeriodicWave FFT + ~139k trig ops);
+    // Freeverb.dampening (8x), PluckSynth.dampening, Gate.smoothing, and AutoWah.follower rebuild native
+    // IIRFilterNodes via OnePoleFilter._createFilter() with graph connect/disconnect + setTimeout churn;
     // FatOscillator.count and PolySynth.maxPolyphony tear down and recreate full voice/oscillator subgraphs.
-    // Block these structural/rebuild properties from runtime modulation/automation to prevent 32n-tick CPU DoS.
+    // Block these structural/rebuild properties from runtime modulation/automation to prevent 32n-tick CPU/graph DoS.
     if (isReverbNode(node) && rest.length === 1 && (leaf === "decay" || leaf === "preDelay")) return null;
     if (isChebyshevNode(node) && rest.length === 1 && leaf === "order") return null;
+    if (isDistortionNode(node) && rest.length === 1 && leaf === "distortion") return null;
     if ((isChorusNode(node) || isTremoloNode(node)) && rest.length === 1 && leaf === "spread") return null;
+    if ((isFreeverbNode(node) || isPluckSynthNode(node)) && rest.length === 1 && leaf === "dampening") return null;
+    if (isGateNode(node) && rest.length === 1 && leaf === "smoothing") return null;
+    if (isAutoWahNode(node) && rest.length === 1 && leaf === "follower") return null;
     if (leaf === "maxPolyphony" || leaf === "count") return null;
     const [min, max] = rangeFor(leaf, node);
     const integer = INTEGER_PARAMS.has(leaf);
@@ -1379,7 +1422,7 @@ export class AudioEngine {
     const rules = existing?.rules ?? [];
     const existingIndex = existing ? [...this.tracks.keys()].indexOf(config.id) : -1;
     const preset = Object.hasOwn(INSTRUMENT_PRESETS, config.instrument) ? INSTRUMENT_PRESETS[config.instrument] : undefined;
-    const incomingFxBudget = fxResourceUsage([...(preset?.effects ?? []), ...safeFx]);
+    const incomingFxBudget = fxResourceUsage([...(preset?.effects ?? []), ...safeFx], preset?.type);
     const excludeTrackIds = this.budgetExcludeTrackIds ? new Set(this.budgetExcludeTrackIds) : undefined;
     if (existing && excludeTrackIds) excludeTrackIds.add(config.id);
     this.assertEffectBudget(incomingFxBudget, excludeTrackIds ? { excludeTrackIds } : { excludeTrackId: existing ? config.id : undefined });
@@ -2166,28 +2209,31 @@ export class AudioEngine {
         },
       };
     });
-    // Preflight aggregate effect/reverb budget across all imported tracks + masterFx before tearing down state.
+    // Preflight aggregate effect/reverb/worklet budget across all imported tracks + masterFx before tearing down state.
     const rawPatches = Array.isArray(song.customPatches) ? song.customPatches.slice(0, MAX_CUSTOM_PATCHES) : [];
-    const incomingPatchFx = new Map<string, EffectConfig[]>();
+    const incomingPatchFx = new Map<string, { effects: EffectConfig[]; type: SynthType }>();
     for (const patch of rawPatches) {
       if (!patch || typeof patch !== "object" || Array.isArray(patch)) continue;
       const { id, type, effects } = patch;
       if (!isSafeEngineKey(id) || !isAllowedSynthType(type)) continue;
       if (Object.hasOwn(INSTRUMENT_PRESETS, id) && INSTRUMENT_PRESETS[id].custom !== true) continue;
-      incomingPatchFx.set(id, sanitizeFxList(effects));
+      incomingPatchFx.set(id, { effects: sanitizeFxList(effects), type });
     }
     const sanitizedMasterFx = sanitizeFxList(song.masterFx);
     const totalImportFx = fxResourceUsage(sanitizedMasterFx);
     for (const { config } of tracks) {
-      const patchFx =
-        incomingPatchFx.get(config.instrument) ??
-        (Object.hasOwn(INSTRUMENT_PRESETS, config.instrument) && INSTRUMENT_PRESETS[config.instrument].custom !== true
-          ? INSTRUMENT_PRESETS[config.instrument].effects
-          : undefined);
-      const u = fxResourceUsage([...(patchFx ?? []), ...(config.fx ?? [])]);
+      const customPatch = incomingPatchFx.get(config.instrument);
+      const builtinPreset =
+        !customPatch && Object.hasOwn(INSTRUMENT_PRESETS, config.instrument) && INSTRUMENT_PRESETS[config.instrument].custom !== true
+          ? INSTRUMENT_PRESETS[config.instrument]
+          : undefined;
+      const patchFx = customPatch?.effects ?? builtinPreset?.effects;
+      const synthType = customPatch?.type ?? builtinPreset?.type;
+      const u = fxResourceUsage([...(patchFx ?? []), ...(config.fx ?? [])], synthType);
       totalImportFx.effects += u.effects;
       totalImportFx.reverbs += u.reverbs;
       totalImportFx.reverbSeconds += u.reverbSeconds;
+      totalImportFx.worklets += u.worklets;
     }
     if (totalImportFx.effects > MAX_TOTAL_EFFECTS) {
       throw new Error(`song exceeds maximum of ${MAX_TOTAL_EFFECTS} live effects (${totalImportFx.effects})`);
@@ -2197,6 +2243,9 @@ export class AudioEngine {
     }
     if (totalImportFx.reverbSeconds > MAX_TOTAL_REVERB_SECONDS) {
       throw new Error(`song exceeds maximum reverb IR budget of ${MAX_TOTAL_REVERB_SECONDS}s (${Math.round(totalImportFx.reverbSeconds * 10) / 10}s)`);
+    }
+    if (totalImportFx.worklets > MAX_TOTAL_WORKLETS) {
+      throw new Error(`song exceeds maximum of ${MAX_TOTAL_WORKLETS} live AudioWorklet nodes (${totalImportFx.worklets})`);
     }
     await this.init();
     this.stop();
@@ -2336,7 +2385,7 @@ export class AudioEngine {
     if (this.started) this.setMasterFx([]);
     else {
       this.masterFxConfig = [];
-      this.masterFxBudget = { effects: 0, reverbs: 0, reverbSeconds: 0 };
+      this.masterFxBudget = { effects: 0, reverbs: 0, reverbSeconds: 0, worklets: 0 };
     }
     this.sections.clear();
     this.sectionSources.clear();

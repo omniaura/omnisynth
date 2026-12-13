@@ -117,3 +117,102 @@ test("an endpoint whose list entry omits its privacy flags is reused only if thi
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Pass 38: CLI Ditto endpoint key cache enforces API and Router origin binding on reuse, minting, and 401 revocation", async () => {
+  const { chat } = await import("../ditto.ts");
+  const env = { ...process.env };
+  const realFetch = globalThis.fetch;
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-cred-origin-"));
+  const seenUrls: string[] = [];
+  const deletedUrls: string[] = [];
+  try {
+    delete process.env.OMNISYNTH_DITTO_KEY;
+    delete process.env.DITTO_API_BASE;
+    delete process.env.DITTO_ROUTER_BASE;
+    process.env.DITTO_API_KEY = ACCOUNT_KEY;
+    process.env.XDG_CONFIG_HOME = dir;
+
+    // 1. Mint & cache a production endpoint key on default API + Router origins.
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      seenUrls.push(`${init?.method ?? "GET"} ${url}`);
+      if (init?.method === "DELETE") {
+        deletedUrls.push(url);
+        return new Response("", { status: 204 });
+      }
+      if (url === "https://api.heyditto.ai/api/v5/inference/endpoints" && !init?.body) {
+        return Response.json({
+          endpoints: [{ id: "e-prod", slug: "omnisynth-prod", name: "OmniSynth", model: "wanted/model", modelMode: "passthrough", recordEnabled: false }],
+        });
+      }
+      if (url === "https://api.heyditto.ai/api/v5/inference/endpoints/e-prod/keys") {
+        return Response.json({ key: "ek_prod_secret", id: "k-prod" });
+      }
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+    const prodCred = await resolveRouterCredential(() => {}, "wanted/model");
+    assert.equal(prodCred.apiKey, "ek_prod_secret");
+    assert.equal(prodCred.baseUrl, "https://router.heyditto.ai/v1");
+
+    // 2. Pointing DITTO_ROUTER_BASE at a local origin while DITTO_API_BASE stays default MUST refuse
+    //    instead of leaking the cached production key or minting a new prod key for the custom router.
+    process.env.DITTO_ROUTER_BASE = "http://127.0.0.1:18787";
+    await assert.rejects(
+      resolveRouterCredential(() => {}, "wanted/model"),
+      /non-default DITTO_ROUTER_BASE/,
+      "must refuse default API key reuse/minting for non-default DITTO_ROUTER_BASE",
+    );
+
+    // 3. Pointing DITTO_API_BASE at a custom origin while DITTO_ROUTER_BASE stays default MUST also refuse.
+    delete process.env.DITTO_ROUTER_BASE;
+    process.env.DITTO_API_BASE = "http://127.0.0.1:18788";
+    await assert.rejects(
+      resolveRouterCredential(() => {}, "wanted/model"),
+      /without a matching DITTO_ROUTER_BASE/,
+      "must refuse custom API key minting for default DITTO_ROUTER_BASE",
+    );
+
+    // 4. Setting BOTH custom origins must NOT reuse the cached production key AND must NOT revoke the
+    //    production key against the custom API origin.
+    process.env.DITTO_ROUTER_BASE = "http://127.0.0.1:18789";
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      seenUrls.push(`${init?.method ?? "GET"} ${url}`);
+      if (init?.method === "DELETE") {
+        deletedUrls.push(url);
+        return new Response("", { status: 204 });
+      }
+      if (url === "http://127.0.0.1:18788/api/v5/inference/endpoints" && !init?.body) {
+        return Response.json({
+          endpoints: [{ id: "e-prod", slug: "omnisynth-prod", name: "OmniSynth", model: "wanted/model", modelMode: "passthrough", recordEnabled: false }],
+        });
+      }
+      if (url === "http://127.0.0.1:18788/api/v5/inference/endpoints/e-prod/keys") {
+        return Response.json({ key: "ek_custom_only", id: "k-custom" });
+      }
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+    const customCred = await resolveRouterCredential(() => {}, "wanted/model");
+    assert.equal(customCred.apiKey, "ek_custom_only", "must mint fresh key for custom origin pair instead of reusing prod key");
+    assert.equal(deletedUrls.length, 0, "must not revoke cached prod key against a different API origin");
+
+    // 5. A 401 from a mismatched router origin in chat() must NOT revoke the cached key from another origin.
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (init?.method === "DELETE") {
+        deletedUrls.push(url);
+        return new Response("", { status: 204 });
+      }
+      return new Response("unauthorized", { status: 401 });
+    }) as typeof fetch;
+    await assert.rejects(
+      chat({ ...customCred, baseUrl: "http://127.0.0.1:19999/v1" }, { model: "wanted/model", messages: [{ role: "user", content: "hi" }] }),
+      /HTTP 401/,
+    );
+    assert.equal(deletedUrls.length, 0, "401 from mismatched router origin must not trigger key revocation");
+  } finally {
+    globalThis.fetch = realFetch;
+    process.env = env;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

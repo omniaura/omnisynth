@@ -92,11 +92,9 @@ test("packaging stage/staged argument parsing, snapshot validation, and release 
     assert.throws(() => parsePackageArgs(["--stage", join(repoAlias, "src")], repo), /\.tmp\//);
     if (process.platform === "darwin") {
       // On case-insensitive macOS volumes, realpathSync.native resolves existing REPO -> repo.
-      try {
         if (existsSync(join(dir, "REPO"))) {
           assert.throws(() => parsePackageArgs(["--stage", join(dir, "REPO")], repo), /repository root/);
         }
-      } catch {}
     }
     assert.throws(() => parsePackageArgs(["--unknown"], repo), /Unknown packaging option/);
     assert.equal(parsePackageArgs(["--stage", ".tmp/stage-ok"], repo).stageDir, join(repo, ".tmp", "stage-ok"));

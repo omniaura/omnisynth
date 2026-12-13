@@ -1011,7 +1011,7 @@ export function hardenHydraRuntime(
     }
     if (pinnedKeys.length > 0) {
       try {
-        console.warn(`Hydra resetSketch: could not remove pinned properties: ${pinnedKeys.join(", ")}`);
+        console.warn(`Hydra resetSketch: could not remove pinned properties: ${pinnedKeys.slice(0, 8).map((k) => (k.length > 64 ? k.slice(0, 61) + "..." : k)).join(", ")}${pinnedKeys.length > 8 ? ` (+${pinnedKeys.length - 8} more)` : ""}`);
       } catch {
         /* ignore console failure */
       }

@@ -1952,6 +1952,7 @@ export function installWorkletAddModuleGuard(
         ? _ReflectApply(origAdd, this, [shimUrl])
         : _ReflectApply(origAdd, this, [shimUrl, forwardOptions]);
       nativeAddCalled = true;
+      committed = true;
       const settled = new _Promise<void>((resolve, reject) => {
         let shadowed = false;
         let attached = false;
@@ -1997,7 +1998,7 @@ export function installWorkletAddModuleGuard(
       return result;
     } finally {
       activeWorkletLoads--;
-      if (!committed && (!nativeAddCalled || nativeAddRejected)) {
+      if (!committed && !nativeAddCalled) {
         loadedWorklets -= reservedModules;
       }
       for (let i = 0; i < createdBlobCount; i++) {

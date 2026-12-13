@@ -5,7 +5,7 @@ import { delimiter, join } from "node:path";
 import { execFile } from "node:child_process";
 import type { ProviderId, ProviderInfo } from "../shared/ipc";
 import { readBoundedResponseJson } from "../shared/http";
-import { buildLoginEnvCommand, isValidProviderId, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveSafeLoginShell, validateCustomBaseUrl } from "./ipc-guard";
+import { buildLoginEnvCommand, isQaCredentialsIsolated, isValidProviderId, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveSafeLoginShell, validateCustomBaseUrl } from "./ipc-guard";
 import { getSecret } from "./secrets";
 import { dittoRouterBaseUrl, readDittoSession, routerKey } from "./ditto";
 
@@ -81,6 +81,7 @@ export function which(bin: string): boolean {
  */
 let warming: Promise<void> | null = null;
 export function warmLoginEnv(): Promise<void> {
+  if (isQaCredentialsIsolated()) return Promise.resolve();
   if (cachedLoginEnv || (process.platform !== "darwin" && process.platform !== "linux")) return Promise.resolve();
   if (warming) return warming;
   // A failing shell profile is retried at most once a minute.
@@ -120,6 +121,7 @@ let loginEnvFailedAt = 0;
  * ANTHROPIC_* variables Claude Code is configured with.
  */
 export function loginEnv(): NodeJS.ProcessEnv {
+  if (isQaCredentialsIsolated()) return Object.create(null) as NodeJS.ProcessEnv;
   if (cachedLoginEnv) return cachedLoginEnv;
   const env = Object.assign(Object.create(null), process.env) as NodeJS.ProcessEnv;
   if (process.platform !== "darwin" && process.platform !== "linux") return (cachedLoginEnv = env);
@@ -130,6 +132,9 @@ export function loginEnv(): NodeJS.ProcessEnv {
 }
 
 function claudeCodeProvider(): ProviderInfo {
+  if (isQaCredentialsIsolated()) {
+    return { id: "claude-code", label: "Claude Code", baseUrl: "", authenticated: false, note: "external credentials disabled in disposable QA profile" };
+  }
   const env = loginEnv();
   const settings = readJson(join(homedir(), ".claude", "settings.json"));
   const settingsEnv = asRecord(settings?.env);
@@ -180,6 +185,9 @@ function claudeCodeProvider(): ProviderInfo {
 }
 
 function codexProvider(): ProviderInfo {
+  if (isQaCredentialsIsolated()) {
+    return { id: "codex", label: "Codex", baseUrl: "", authenticated: false, note: "external credentials disabled in disposable QA profile" };
+  }
   const cfg = join(homedir(), ".codex", "config.toml");
   if (!which("codex") && !existsSync(cfg)) {
     return { id: "codex", label: "Codex", baseUrl: "", authenticated: false, note: "codex CLI not found" };
@@ -195,6 +203,9 @@ function codexProvider(): ProviderInfo {
 }
 
 function opencodeProvider(): ProviderInfo {
+  if (isQaCredentialsIsolated()) {
+    return { id: "opencode", label: "OpenCode", baseUrl: "", authenticated: false, note: "external credentials disabled in disposable QA profile" };
+  }
   const auth = readJson(join(homedir(), ".local", "share", "opencode", "auth.json"));
   if (!which("opencode") && !auth) {
     return { id: "opencode", label: "OpenCode", baseUrl: "", authenticated: false, note: "opencode CLI not found" };

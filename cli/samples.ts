@@ -71,7 +71,8 @@ export function resolveBanks(names: string[]): string[] {
         if (/^https?:\/\//.test(rawUrl)) {
           const parsed = URL.parse(rawUrl);
           if (!parsed || parsed.username || parsed.password) {
-            throw new Error(`invalid sample bank URL "${name.replace(/\/\/[^/@]+@/, "//[redacted]@")}": embedded credentials are not allowed`);
+            const safeDisplay = parsed ? `${parsed.origin}${parsed.pathname}` : name.replace(/\/\/[^/]+@/, "//[redacted]@");
+            throw new Error(`invalid sample bank URL "${safeDisplay}": embedded credentials are not allowed`);
           }
         }
         out.push(name);

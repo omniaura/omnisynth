@@ -24,7 +24,7 @@ import {
   userInternalOrigins,
   type CacheStats,
 } from "../samples.ts";
-import { PAGE_OUT, classifyRenderRoute, isAllowedRenderNavUrl, renderPageCsp, sanitizedBrowserEnv, serve } from "../browser.ts";
+import { PAGE_OUT, classifyRenderRoute, invokeRender, isAllowedRenderNavUrl, registerRenderPageToken, renderPageCsp, revokeRenderPageToken, sanitizedBrowserEnv, serve, type RenderPage } from "../browser.ts";
 
 test("every preset source fetches from a trusted host", () => {
   for (const preset of Object.values(BANK_PRESETS)) {
@@ -503,4 +503,109 @@ test("cachedFetch enforces per-session request/byte/negative-write caps and glob
     else process.env.OMNISYNTH_CACHE_DIR = prevCache;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("renderPageCsp omits unsafe-inline by default, invokeRender blocks blob: navigation token capture, and resolveBanks redacts @ in passwords", async () => {
+  const defaultCsp = renderPageCsp();
+  assert.doesNotMatch(defaultCsp, /script-src[^;]*'unsafe-inline'/, "Playwright renderPageCsp must omit 'unsafe-inline' from script-src");
+  const inlineCsp = renderPageCsp([], { allowInlineScript: true });
+  assert.match(inlineCsp, /script-src[^;]*'unsafe-inline'/, "headScript inline mode may opt into 'unsafe-inline'");
+
+  // invokeRender rejects missing/revoked tokens and rejects pages that navigated to a blob: URL before invoking page.evaluate().
+  const origin = "http://127.0.0.1:45678";
+  let currentUrl = `${origin}/index.html`;
+  let evaluateCalls = 0;
+  let capturedToken = "";
+  const fakePage: RenderPage = {
+    url: () => currentUrl,
+    evaluate: (async (_fn: unknown, arg: unknown) => {
+      evaluateCalls++;
+      capturedToken = String((arg as readonly unknown[])?.[0] ?? "");
+      return "ok";
+    }) as RenderPage["evaluate"],
+  };
+
+  registerRenderPageToken(fakePage, "tok-secret-123", origin);
+  assert.equal(await invokeRender(fakePage, "chunk"), "ok");
+  assert.equal(evaluateCalls, 1);
+
+  // Simulate top-level blob: navigation escape (which CDP Fetch / context.route() does not intercept).
+  currentUrl = `blob:${origin}/00000000-0000-0000-0000-000000000000`;
+  capturedToken = "";
+  await assert.rejects(() => invokeRender(fakePage, "chunk"), /navigated away/);
+  assert.equal(evaluateCalls, 1, "invokeRender must not call page.evaluate or deliver hostToken after navigation");
+  assert.equal(capturedToken, "");
+
+  // Token remains revoked even if url() later reports the original origin again.
+  currentUrl = `${origin}/index.html`;
+  await assert.rejects(() => invokeRender(fakePage, "chunk"), /revoked/);
+
+  registerRenderPageToken(fakePage, "tok-secret-456", origin);
+  revokeRenderPageToken(fakePage);
+  await assert.rejects(() => invokeRender(fakePage, "chunk"), /revoked/);
+
+  // Navigation committing AFTER host page.url() check but BEFORE page.evaluate() callback runs
+  // (e.g., same-origin blob: URL) must still be rejected inside the callback before touching window.omnisynthRender.
+  let trapInvoked = false;
+  let evalCallback: ((arg: unknown) => unknown) | null = null;
+  let evalArg: unknown = null;
+  const racePage: RenderPage = {
+    url: () => `${origin}/index.html`,
+    evaluate: (async (fn: unknown, arg: unknown) => {
+      evalCallback = fn as (a: unknown) => unknown;
+      evalArg = arg;
+      return (fn as (a: unknown) => unknown)(arg);
+    }) as RenderPage["evaluate"],
+  };
+  registerRenderPageToken(racePage, "tok-race-789", origin);
+  const g = globalThis as Record<string, unknown>;
+  const prevLocation = g.location;
+  const prevWindow = g.window;
+  try {
+    g.window = {
+      omnisynthRender: {
+        invoke() {
+          trapInvoked = true;
+          return "stolen";
+        },
+      },
+    };
+    g.location = {
+      protocol: "blob:",
+      host: "",
+      origin,
+      href: `blob:${origin}/00000000-0000-0000-0000-000000000000`,
+      pathname: "/00000000-0000-0000-0000-000000000000",
+    };
+    await assert.rejects(() => invokeRender(racePage, "chunk"), /navigated away/);
+    assert.equal(trapInvoked, false, "same-origin blob: document must not receive hostToken");
+    assert.ok(evalCallback && evalArg);
+    // Valid render-origin location succeeds and invokes window.omnisynthRender.invoke.
+    g.location = {
+      protocol: "http:",
+      host: "127.0.0.1:45678",
+      origin,
+      href: `${origin}/index.html`,
+      pathname: "/index.html",
+    };
+    assert.equal(await invokeRender(racePage, "chunk"), "stolen");
+    assert.equal(trapInvoked, true);
+  } finally {
+    if (prevLocation === undefined) delete g.location;
+    else g.location = prevLocation;
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+  }
+
+  // resolveBanks must not leak password tail when password contains '@'.
+  const pwTail = "tail" + "SecretPart";
+  assert.throws(
+    () => resolveBanks([`https://user:head@${pwTail}@example.com/bank.json`]),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.doesNotMatch(err.message, new RegExp(pwTail), "password tail after @ must not leak in error message");
+      assert.match(err.message, /embedded credentials are not allowed/);
+      return true;
+    },
+  );
 });

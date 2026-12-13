@@ -1,5 +1,5 @@
 import type { CreditSnapshot, DittoDeviceCode, DittoEndpoint, DittoStatus } from "../shared/ipc";
-import { clampDeviceLoginTiming, selectPrivateOmnisynthEndpoint, validateCustomBaseUrl, validateDeviceVerificationUrl, validateDittoExternalUrl } from "./ipc-guard";
+import { clampDeviceLoginTiming, isQaCredentialsIsolated, selectPrivateOmnisynthEndpoint, validateCustomBaseUrl, validateDeviceVerificationUrl, validateDittoExternalUrl } from "./ipc-guard";
 import { which } from "./providers";
 import { deleteSecret, getSecret, setSecret } from "./secrets";
 import { detectDittoDesktop } from "./ditto-desktop";
@@ -71,6 +71,9 @@ export function readDittoSession(): Session {
   }
   const appKey = getSecret(SECRET_ACCOUNT_KEY);
   if (appKey) return { loggedIn: true, source: "app", accountKey: appKey, endpointKey, endpoint };
+  if (isQaCredentialsIsolated()) {
+    return { loggedIn: false, endpointKey, endpoint };
+  }
   const envKey = process.env.DITTO_API_KEY?.trim();
   if (envKey) return { loggedIn: true, source: "env", accountKey: envKey, endpointKey, endpoint };
   const cli = cliConfig();
@@ -91,7 +94,7 @@ export function cliInstalled(): boolean {
 
 export function dittoStatus(): DittoStatus {
   const s = readDittoSession();
-  const desktop = detectDittoDesktop();
+  const desktop = isQaCredentialsIsolated() ? null : detectDittoDesktop();
   return {
     loggedIn: s.loggedIn,
     source: s.source,

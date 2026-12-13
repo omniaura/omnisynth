@@ -16,7 +16,7 @@ function canonicalizePath(targetPath) {
 }
 
 function normalizePathForCompare(p) {
-  return process.platform === "darwin" || process.platform === "win32" ? p.toLowerCase() : p;
+  return p;
 }
 
 export function parsePackageArgs(argv, cwd = process.cwd()) {

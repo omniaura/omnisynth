@@ -188,7 +188,7 @@ test("master: --preserve-dynamics keeps a quiet section quiet", () => {
     return out;
   });
   const r = master(ch, sr, { target: "balanced", preserveDynamics: true });
-  assert.ok(r.dynamics.contrastAfter >= r.dynamics.contrastBefore - 1.5, JSON.stringify(r.dynamics));
+  assert.ok(r.dynamics.contrastBefore !== null && r.dynamics.contrastAfter !== null && r.dynamics.contrastAfter >= r.dynamics.contrastBefore - 1.5, JSON.stringify(r.dynamics));
 });
 
 test("monoBelow: below the corner the side channel is gone, above it is kept", () => {

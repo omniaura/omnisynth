@@ -1553,6 +1553,7 @@ export function inspectEncodedImageDimensions(
         let idatEnd = -1;
         const mdatRanges: Array<readonly [number, number]> = [];
         const itemTypes: Record<number, string> = _ObjectCreate(null);
+        let hasTopLevelMeta = false;
         let hasIinf = false;
         type IlocItem = {
           id: number;
@@ -1652,6 +1653,15 @@ export function inspectEncodedImageDimensions(
             const bodyStart = p + hLen;
             const bodyEnd = p + sz;
             if (imgMatch4(bytes, p + 4, 0x6d, 0x65, 0x74, 0x61)) {
+              // Chromium's libavif only reads the single top-level `meta` box for still AVIF items
+              // and ignores `moov/meta`. Reject duplicate top-level `meta` boxes and do not merge
+              // nested `moov/meta` boxes into top-level `iinf`/`iloc`/`idat` tables.
+              if (depth !== 0) {
+                p = bodyEnd;
+                continue;
+              }
+              if (hasTopLevelMeta) return false;
+              hasTopLevelMeta = true;
               if (bodyStart + 4 <= bodyEnd && !walkAvif(bodyStart + 4, bodyEnd, depth + 1, curTrack)) return false;
             } else if (imgMatch4(bytes, p + 4, 0x74, 0x72, 0x61, 0x6b)) {
               const nextTrack: AvifTrack = {
@@ -1698,6 +1708,7 @@ export function inspectEncodedImageDimensions(
               mdatRanges[mdatRanges.length] = [bodyStart, bodyEnd];
             } else if (imgMatch4(bytes, p + 4, 0x69, 0x69, 0x6e, 0x66) && bodyStart + 6 <= bodyEnd) {
               // ItemInfoBox (`iinf`): FullBox + count (u16 v0, u32 v1+) + `infe` children.
+              if (hasIinf) return false;
               hasIinf = true;
               const ver = bytes[bodyStart];
               const infeStart = ver === 0 ? bodyStart + 6 : bodyStart + 8;
@@ -1715,6 +1726,8 @@ export function inspectEncodedImageDimensions(
                 typeOff = bodyStart + 10;
               }
               if (itemId >= 0 && typeOff + 4 <= bodyEnd) {
+                // Fail closed on duplicate item IDs so a later entry cannot shadow an earlier `av01` item.
+                if (itemTypes[itemId] !== undefined) return false;
                 const tStr =
                   _StringFromCharCode(bytes[typeOff], bytes[typeOff + 1], bytes[typeOff + 2], bytes[typeOff + 3]);
                 itemTypes[itemId] = tStr;
@@ -4242,11 +4255,33 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       : undefined;
   const MAX_CLONE_TRANSFER_ITEMS = 1024;
   const MAX_CLONE_SCAN_NODES = 100_000;
+  const origReadableStreamLockedGet =
+    typeof ReadableStream !== "undefined"
+      ? _ObjectGetOwnPropertyDescriptor(ReadableStream.prototype, "locked")?.get
+      : undefined;
+  const origWritableStreamLockedGet =
+    typeof WritableStream !== "undefined"
+      ? _ObjectGetOwnPropertyDescriptor(WritableStream.prototype, "locked")?.get
+      : undefined;
+  const origTransformStreamReadableGet =
+    typeof TransformStream !== "undefined"
+      ? _ObjectGetOwnPropertyDescriptor(TransformStream.prototype, "readable")?.get
+      : undefined;
   const isNativeImageBitmap = (v: unknown): boolean => hasNativeGetter(v, origImageBitmapWidthGet);
   const isNativeOffscreenCanvas = (v: unknown): boolean => hasNativeGetter(v, origOffscreenWidthGet);
   const isNativeImageData = (v: unknown): boolean => hasNativeGetter(v, origImageDataWidthGet);
+  const isNativeTransferableStream = (v: unknown): boolean =>
+    hasNativeGetter(v, origReadableStreamLockedGet) ||
+    hasNativeGetter(v, origWritableStreamLockedGet) ||
+    hasNativeGetter(v, origTransformStreamReadableGet);
   const isBlockedGraphicsCloneSurface = (v: unknown): boolean =>
     isNativeImageBitmap(v) || isNativeOffscreenCanvas(v) || isNativeImageData(v);
+  // Transferring a Web Stream (`ReadableStream` / `WritableStream` / `TransformStream`) via
+  // `structuredClone` or `postMessage` creates a C++-internal `MessageChannel` pipe that bypasses
+  // JS `MessagePort.prototype.postMessage` guards and clones `ImageBitmap`/`ImageData` chunks
+  // outside `graphicsBudget`.
+  const isBlockedTransferItem = (v: unknown): boolean =>
+    isBlockedGraphicsCloneSurface(v) || isNativeTransferableStream(v);
 
   const releaseClonedGraphicsSurface = (v: unknown): void => {
     if (isNativeImageBitmap(v) && origImageBitmapClose) {
@@ -4275,8 +4310,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       }
       for (let i = 0; i < len; i++) {
         const item = rawTransfer[i];
-        if (isBlockedGraphicsCloneSurface(item)) {
-          throw new _RangeError(`${label} cannot transfer graphics surfaces outside the graphics memory budget.`);
+        if (isBlockedTransferItem(item)) {
+          throw new _RangeError(`${label} cannot transfer graphics surfaces or streams outside the graphics memory budget.`);
         }
         out[out.length] = item;
       }
@@ -4294,8 +4329,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (out.length >= MAX_CLONE_TRANSFER_ITEMS) {
           throw new _RangeError(`${label} transfer list exceeds maximum of ${MAX_CLONE_TRANSFER_ITEMS} items.`);
         }
-        if (isBlockedGraphicsCloneSurface(step.value)) {
-          throw new _RangeError(`${label} cannot transfer graphics surfaces outside the graphics memory budget.`);
+        if (isBlockedTransferItem(step.value)) {
+          throw new _RangeError(`${label} cannot transfer graphics surfaces or streams outside the graphics memory budget.`);
         }
         out[out.length] = step.value;
       }
@@ -8727,8 +8762,15 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (!_isFinite(bytes) || bytes < 0 || bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
           throw new _RangeError(`WebGL compressedTexImage2D allocation exceeds per-texture limit.`);
         }
+        // Desktop/software ANGLE backends transcode core WebGL2 ETC2/EAC and ASTC formats to
+        // uncompressed RGBA8 (4 BPP) in VRAM; bill at least uncompressed RGBA8 footprint.
+        const decodedBytes = w > 0 && h > 0 ? w * h * 4 : 0;
+        const billedBytes = _MathMax(bytes, decodedBytes);
+        if (!_isFinite(billedBytes) || billedBytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
+          throw new _RangeError(`WebGL compressedTexImage2D allocation exceeds per-texture limit.`);
+        }
         const tex = getBound(this, textureBindingForTarget(target));
-        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL compressedTexImage2D");
+        const update = prepareTextureSlot(tex, `${target}:${level}`, billedBytes, "WebGL compressedTexImage2D");
         try {
           const res = _ReflectApply(orig, this, fwd);
           update.commit();
@@ -8779,8 +8821,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (!_isFinite(bytes) || bytes < 0 || bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
           throw new _RangeError(`WebGL compressedTexImage3D allocation exceeds per-texture limit.`);
         }
+        const decodedBytes = w > 0 && h > 0 && d > 0 ? w * h * d * 4 : 0;
+        const billedBytes = _MathMax(bytes, decodedBytes);
+        if (!_isFinite(billedBytes) || billedBytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
+          throw new _RangeError(`WebGL compressedTexImage3D allocation exceeds per-texture limit.`);
+        }
         const tex = getBound(this, textureBindingForTarget(target));
-        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL compressedTexImage3D");
+        const update = prepareTextureSlot(tex, `${target}:${level}`, billedBytes, "WebGL compressedTexImage3D");
         try {
           const res = _ReflectApply(orig, this, fwd);
           update.commit();
@@ -8874,25 +8921,94 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             : { commit() {}, rollback() {} };
         try {
           const res = _ReflectApply(orig, this, [target, samples, internalformat, w, h]);
-          if (isShrink && rb && target === 0x8d41 /* RENDERBUFFER */ && origGetRbParam) {
+          if (rb && target === 0x8d41 /* RENDERBUFFER */ && origGetRbParam) {
+            let actualW = -1;
+            let actualH = -1;
+            let actualFmt = -1;
+            let actualSamples = -1;
+            let queried = false;
             try {
-              const actualW = _Number(_ReflectApply(origGetRbParam, this, [0x8d41, 0x8d42 /* RENDERBUFFER_WIDTH */]));
-              const actualH = _Number(_ReflectApply(origGetRbParam, this, [0x8d41, 0x8d43 /* RENDERBUFFER_HEIGHT */]));
-              const actualFmt = _Number(
+              actualW = _Number(_ReflectApply(origGetRbParam, this, [0x8d41, 0x8d42 /* RENDERBUFFER_WIDTH */]));
+              actualH = _Number(_ReflectApply(origGetRbParam, this, [0x8d41, 0x8d43 /* RENDERBUFFER_HEIGHT */]));
+              actualFmt = _Number(
                 _ReflectApply(origGetRbParam, this, [0x8d41, 0x8d44 /* RENDERBUFFER_INTERNAL_FORMAT */]),
               );
-              const actualSamples = _Number(
+              actualSamples = _Number(
                 _ReflectApply(origGetRbParam, this, [0x8d41, 0x8cab /* RENDERBUFFER_SAMPLES */]),
               );
-              if (
+              queried = true;
+            } catch {
+              /* fall through to conservative accounting if GL state cannot be queried */
+            }
+            if (queried) {
+              const matched =
                 actualW === w &&
                 actualH === h &&
-                (w === 0 || h === 0 || (actualFmt === internalformat && actualSamples >= samples))
-              ) {
-                webglBudget.prepareObjectUpdate(rb, bytes, "WebGL renderbufferStorageMultisample").commit();
+                (w === 0 || h === 0 || (actualFmt === internalformat && actualSamples >= samples));
+              if (matched) {
+                // OpenGL ES 3.0 §4.4.2.1 rounds `samples` UP to the smallest supported MSAA sample count
+                // (e.g. requesting samples=1 allocates 4x MSAA on Chromium/ANGLE). Reconcile against
+                // the live RENDERBUFFER_SAMPLES so rounded-up allocations cannot bypass caps.
+                const resolvedSamples =
+                  w > 0 && h > 0
+                    ? _MathMax(effectiveSamples, _isFinite(actualSamples) && actualSamples > 0 ? actualSamples : effectiveSamples)
+                    : 0;
+                const actualBytes =
+                  w > 0 && h > 0 ? w * h * resolvedSamples * webglBytesPerPixel(internalformat) : 0;
+                if (actualBytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
+                  try {
+                    _ReflectApply(orig, this, [target, 0, internalformat, 0, 0]);
+                  } catch {
+                    /* ignore reset failure */
+                  }
+                  update.rollback();
+                  if (prevBytes > 0) {
+                    try {
+                      const resetW = _Number(_ReflectApply(origGetRbParam, this, [0x8d41, 0x8d42]));
+                      if (resetW === 0) {
+                        webglBudget.prepareObjectUpdate(rb, 0, "WebGL renderbufferStorageMultisample").commit();
+                      }
+                    } catch {
+                      /* retain conservative prevBytes */
+                    }
+                  }
+                  throw new _RangeError(
+                    `WebGL renderbufferStorageMultisample actual MSAA allocation (${resolvedSamples}x, ${actualBytes} bytes) exceeds per-buffer limit.`,
+                  );
+                }
+                if (actualBytes > bytes) {
+                  update.rollback();
+                  try {
+                    webglBudget.prepareObjectUpdate(rb, actualBytes, "WebGL renderbufferStorageMultisample").commit();
+                  } catch (budgetErr) {
+                    try {
+                      _ReflectApply(orig, this, [target, 0, internalformat, 0, 0]);
+                    } catch {
+                      /* ignore reset failure */
+                    }
+                    if (prevBytes > 0) {
+                      try {
+                        const resetW = _Number(_ReflectApply(origGetRbParam, this, [0x8d41, 0x8d42]));
+                        if (resetW === 0) {
+                          webglBudget.prepareObjectUpdate(rb, 0, "WebGL renderbufferStorageMultisample").commit();
+                        }
+                      } catch {
+                        /* retain conservative prevBytes */
+                      }
+                    }
+                    throw budgetErr;
+                  }
+                } else if (isShrink) {
+                  webglBudget.prepareObjectUpdate(rb, actualBytes, "WebGL renderbufferStorageMultisample").commit();
+                } else {
+                  update.commit();
+                }
+              } else if (!isShrink) {
+                // Silent GL error left the renderbuffer unchanged or different; stay monotonic/conservative.
+                update.commit();
               }
-            } catch {
-              /* retain previous tracked bytes if GL state cannot be verified */
+            } else if (!isShrink) {
+              update.commit();
             }
           } else {
             update.commit();

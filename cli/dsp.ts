@@ -197,9 +197,17 @@ export function applyFades(channels: Float32Array[], sampleRate: number, fadeIn:
   }
 }
 
+/** Maximum finite float32 magnitude permitted in CLI DSP arithmetic (prevents ±Infinity / NaN overflow). */
+export const MAX_DSP_FINITE_SAMPLE = 1e12;
+
+/** Clamp a sample to finite [-MAX_DSP_FINITE_SAMPLE, MAX_DSP_FINITE_SAMPLE], mapping NaN/Infinity to 0. */
+export function clampFiniteSample(raw: number): number {
+  if (!Number.isFinite(raw)) return 0;
+  return raw > MAX_DSP_FINITE_SAMPLE ? MAX_DSP_FINITE_SAMPLE : raw < -MAX_DSP_FINITE_SAMPLE ? -MAX_DSP_FINITE_SAMPLE : raw;
+}
+
 export function applyGain(channels: Float32Array[], gain: number): void {
   if (!Number.isFinite(gain)) return;
-  const MAX_FINITE_F32 = 1e30;
   for (const c of channels) {
     for (let i = 0; i < c.length; i++) {
       const s = c[i];
@@ -208,7 +216,7 @@ export function applyGain(channels: Float32Array[], gain: number): void {
         continue;
       }
       const v = s * gain;
-      c[i] = v > MAX_FINITE_F32 ? MAX_FINITE_F32 : v < -MAX_FINITE_F32 ? -MAX_FINITE_F32 : v;
+      c[i] = v > MAX_DSP_FINITE_SAMPLE ? MAX_DSP_FINITE_SAMPLE : v < -MAX_DSP_FINITE_SAMPLE ? -MAX_DSP_FINITE_SAMPLE : v;
     }
   }
 }

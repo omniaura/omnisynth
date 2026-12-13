@@ -6,7 +6,7 @@
  * EBU R128 short-term loudness and loudness range. Everything is
  * deterministic: same input, same numbers.
  */
-import { integratedLoudness, round, toDb } from "./dsp.ts";
+import { clampFiniteSample, integratedLoudness, round, toDb } from "./dsp.ts";
 
 // ---------------------------------------------------------------- bands
 
@@ -382,8 +382,8 @@ export function spectralFrames(
   for (let f = 0; f < count; f++) {
     const off = f * hop;
     for (let i = 0; i < size; i++) {
-      const a = off + i < n ? L[off + i] : 0;
-      const b = off + i < n ? R[off + i] : 0;
+      const a = off + i < n ? clampFiniteSample(L[off + i]) : 0;
+      const b = off + i < n ? clampFiniteSample(R[off + i]) : 0;
       if (wantStereo) {
         lre[i] = a * win[i];
         rre[i] = b * win[i];
@@ -708,18 +708,18 @@ export function truePeakDb(channels: Float32Array[]): number {
   let peak = 0;
   for (const c of channels) {
     for (let i = 0; i < c.length; i++) {
-      const a = Math.abs(c[i]);
+      const a = Math.abs(clampFiniteSample(c[i]));
       if (a > peak) peak = a;
     }
     for (let i = 0; i < c.length; i++) {
       // Only interpolate where a sample is near the running peak; others cannot exceed it.
-      if (Math.abs(c[i]) < peak * 0.5) continue;
+      if (Math.abs(clampFiniteSample(c[i])) < peak * 0.5) continue;
       for (let p = 1; p < phases; p++) {
         let acc = 0;
         const k = kernel[p];
         for (let t = -taps; t < taps; t++) {
           const j = i - t;
-          if (j >= 0 && j < c.length) acc += c[j] * k[t + taps];
+          if (j >= 0 && j < c.length) acc += clampFiniteSample(c[j]) * k[t + taps];
         }
         const a = Math.abs(acc);
         if (a > peak) peak = a;

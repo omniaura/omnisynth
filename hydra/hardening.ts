@@ -286,6 +286,59 @@ export function hardenHydraRuntime(
     lockExistingMethod(synth, "mouse");
   }
 
+  // Lock scalar Hydra runtime properties (`time`, `speed`, `bpm`, `width`, `height`, `fps`) behind
+  // private non-configurable numeric slots so untrusted sketches cannot install hostile objects
+  // (`{ valueOf() {} }`) or getters/setters that execute inside `tickFrame()` while
+  // `hostOutputResourceDepth > 0` or persist across `resetSketch()`.
+  let synthTime = typeof synth.time === "number" && _isFinite(synth.time) ? synth.time : 0;
+  let synthSpeed = typeof synth.speed === "number" && _isFinite(synth.speed) ? synth.speed : 1;
+  let synthBpm = typeof synth.bpm === "number" && _isFinite(synth.bpm) ? synth.bpm : 30;
+  let synthWidth = typeof synth.width === "number" && _isFinite(synth.width) ? synth.width : 1280;
+  let synthHeight = typeof synth.height === "number" && _isFinite(synth.height) ? synth.height : 720;
+  let synthFps: number | undefined =
+    typeof synth.fps === "number" && _isFinite(synth.fps) && synth.fps > 0 ? synth.fps : undefined;
+  const defineNumericSlot = (
+    prop: string,
+    getVal: () => number,
+    setVal: (n: number) => void,
+    fallback: number,
+  ): void => {
+    const desc = _ObjectGetOwnPropertyDescriptor(synth, prop);
+    if (desc && desc.configurable === false) return;
+    _ObjectDefineProperty(synth, prop, {
+      configurable: false,
+      enumerable: desc?.enumerable ?? true,
+      get: getVal,
+      set(v: unknown) {
+        const n = _Number(v);
+        setVal(_isFinite(n) ? n : fallback);
+      },
+    });
+  };
+  defineNumericSlot("time", () => synthTime, (n) => { synthTime = n; }, 0);
+  defineNumericSlot("speed", () => synthSpeed, (n) => { synthSpeed = n; }, 1);
+  defineNumericSlot("bpm", () => synthBpm, (n) => { synthBpm = n; }, 30);
+  defineNumericSlot("width", () => synthWidth, (n) => { synthWidth = n; }, synthWidth);
+  defineNumericSlot("height", () => synthHeight, (n) => { synthHeight = n; }, synthHeight);
+  const fpsPropDesc = _ObjectGetOwnPropertyDescriptor(synth, "fps");
+  if (!fpsPropDesc || fpsPropDesc.configurable !== false) {
+    _ObjectDefineProperty(synth, "fps", {
+      configurable: false,
+      enumerable: fpsPropDesc?.enumerable ?? true,
+      get() {
+        return synthFps;
+      },
+      set(v: unknown) {
+        if (v === undefined || v === null) {
+          synthFps = undefined;
+          return;
+        }
+        const n = _Number(v);
+        synthFps = _isFinite(n) && n > 0 ? n : undefined;
+      },
+    });
+  }
+
   // Capture and lock core Hydra cleanup and frame-loop methods so untrusted sketches cannot
   // overwrite or shadow `synth.{hush,solid,render}`, `s0..s3.{clear,tick,getTexture}`, or
   // `o0..o3.{tick,render,getCurrent,getTexture}` to persist malicious hooks across sketches.
@@ -1094,6 +1147,7 @@ export function hardenHydraRuntime(
       ? ((glslSourceProto as { constructor: new (...args: unknown[]) => object }).constructor)
       : null;
   const trustedTransforms = new _WeakSet<object>();
+  let customTrustedTransforms = new _WeakSet<object>();
   let hasTrustedTransformRegistry = false;
   let currentFunctionsSlot: unknown[] = [];
   if (generatorRec && typeof generatorRec === "object") {
@@ -1150,7 +1204,10 @@ export function hardenHydraRuntime(
             throw new _TypeError("Hydra transform descriptor must be a valid registered transform object.");
           }
           if (hasTrustedTransformRegistry) {
-            if (!_ReflectApply(_WeakSetHas, trustedTransforms, [stepTransform as object])) {
+            const isTrusted =
+              (_ReflectApply(_WeakSetHas, trustedTransforms, [stepTransform as object]) as boolean) ||
+              (_ReflectApply(_WeakSetHas, customTrustedTransforms, [stepTransform as object]) as boolean);
+            if (!isTrusted) {
               throw new _TypeError("Hydra transform descriptor must be registered via built-ins or setFunction().");
             }
           } else {
@@ -1546,7 +1603,64 @@ export function hardenHydraRuntime(
     collectProtoChainKeys(hydra, reservedSynthKeys);
     const reservedSourceProtoKeys = new _Set<string>();
     collectProtoChainKeys(activeSourceClassProto, reservedSourceProtoKeys);
-    let allowAddMethod = false;
+    let pendingAddMethodName: string | null = null;
+    let pendingChangeListenerName: string | null = null;
+    const assertNoPoisonedProperty = (target: object | null | undefined, key: string): void => {
+      if (!target || typeof target !== "object") return;
+      const desc = _ObjectGetOwnPropertyDescriptor(target, key);
+      if (!desc) return;
+      if (desc.configurable === false || typeof desc.get === "function" || typeof desc.set === "function") {
+        throw new _Error(`Hydra setFunction() cannot register "${key}" onto a poisoned registry slot.`);
+      }
+    };
+    const assertValidCustomTransform = (method: string, transform: unknown): Record<string, unknown> => {
+      if (!transform || typeof transform !== "object" || _isArray(transform)) {
+        throw new _TypeError("Hydra _addMethod() requires a valid transform object.");
+      }
+      const trRec = transform as Record<string, unknown>;
+      if (typeof trRec.type !== "string" || !(_ReflectApply(_SetHas, ALLOWED_HYDRA_FN_TYPES, [trRec.type]) as boolean)) {
+        throw new _Error("Hydra _addMethod() transform type is invalid.");
+      }
+      if (typeof trRec.glsl !== "string" || trRec.glsl.length > MAX_HYDRA_GLSL_CHARS * 4) {
+        throw new _RangeError("Hydra _addMethod() transform glsl exceeds safety limits.");
+      }
+      if (trRec.name !== undefined && trRec.name !== method) {
+        throw new _Error("Hydra _addMethod() transform name mismatch.");
+      }
+      const rawInputs = trRec.inputs;
+      if (rawInputs !== undefined) {
+        // `processGlsl()` prepends the second combine arg (`_c1`/`_c0`) to `inputs` for combine/combineCoord.
+        if (!_isArray(rawInputs) || rawInputs.length > MAX_HYDRA_FUNCTION_INPUTS + 1) {
+          throw new _RangeError(`Hydra _addMethod() inputs exceeds maximum ${MAX_HYDRA_FUNCTION_INPUTS} entries.`);
+        }
+        for (let i = 0; i < rawInputs.length; i++) {
+          const inp = rawInputs[i];
+          if (!inp || typeof inp !== "object" || _isArray(inp)) {
+            throw new _TypeError("Hydra _addMethod() input descriptor must be an object.");
+          }
+          const inpRec = inp as Record<string, unknown>;
+          if (
+            typeof inpRec.name !== "string" ||
+            !(_ReflectApply(_RegExpTest, SAFE_GLSL_IDENT_RE, [inpRec.name]) as boolean) ||
+            (_ReflectApply(_SetHas, UNSAFE_HYDRA_KEYS, [inpRec.name]) as boolean) ||
+            typeof inpRec.type !== "string" ||
+            !(_ReflectApply(_SetHas, ALLOWED_HYDRA_INPUT_TYPES, [inpRec.type]) as boolean)
+          ) {
+            throw new _Error("Hydra _addMethod() input descriptor is invalid.");
+          }
+          if (_ObjectHasOwn(inpRec, "default")) {
+            const d = inpRec.default;
+            if (d !== undefined && typeof d !== "number" && typeof d !== "boolean" && typeof d !== "string") {
+              throw new _TypeError("Hydra _addMethod() input default must be a primitive value.");
+            }
+            if (typeof d === "string" && d.length > MAX_HYDRA_INPUT_DEFAULT_STR) {
+              throw new _RangeError(`Hydra _addMethod() input default exceeds ${MAX_HYDRA_INPUT_DEFAULT_STR} characters.`);
+            }
+          }
+        }
+      }
+      return trRec;
+    };
     const guardedSetFunction = function setFunction(rawObj: unknown): unknown {
       if (!rawObj || typeof rawObj !== "object" || _isArray(rawObj)) {
         throw new _TypeError("Hydra setFunction() expects a plain configuration object.");
@@ -1619,9 +1733,17 @@ export function hardenHydraRuntime(
           cleanInputs[cleanInputs.length] = cleanInput;
         }
       }
+      // Reject pre-installed accessor traps on mutable registries so Hydra's internal assignments
+      // inside `_addMethod()` cannot execute untrusted setters re-entrantly.
+      assertNoPoisonedProperty(activeGlslTransforms, name);
+      assertNoPoisonedProperty(activeGenerators, name);
+      assertNoPoisonedProperty(activeSourceClassProto, name);
+      assertNoPoisonedProperty(synth, name);
       const cleanConfig = { name, type: fnType, glsl, inputs: cleanInputs };
-      const prevAllow = allowAddMethod;
-      allowAddMethod = true;
+      const prevAddName = pendingAddMethodName;
+      const prevChangeName = pendingChangeListenerName;
+      pendingAddMethodName = name;
+      pendingChangeListenerName = null;
       let res: unknown;
       try {
         if (generatorRec && typeof generatorRec === "object") {
@@ -1634,7 +1756,8 @@ export function hardenHydraRuntime(
           res = _ReflectApply(origSetFunction as (o: unknown) => unknown, synth, [cleanConfig]);
         }
       } finally {
-        allowAddMethod = prevAllow;
+        pendingAddMethodName = prevAddName;
+        pendingChangeListenerName = prevChangeName;
       }
       _ReflectApply(_SetAdd, registeredCustomFns, [name]);
       return res;
@@ -1666,14 +1789,27 @@ export function hardenHydraRuntime(
           : null;
       const guardedAddMethod = origGenAddMethod
         ? function _addMethod(this: unknown, method: unknown, transform: unknown) {
-            if (!allowAddMethod) {
+            if (
+              pendingAddMethodName === null ||
+              this !== generatorRec ||
+              typeof method !== "string" ||
+              method !== pendingAddMethodName
+            ) {
               throw new _Error("Hydra _addMethod() is disabled in this sandboxed frame.");
             }
-            deepFreezeTransform(transform);
-            if (transform && typeof transform === "object") {
-              _ReflectApply(_WeakSetAdd, trustedTransforms, [transform as object]);
+            // Single-use registration ticket: consume immediately before touching mutable registries.
+            const expectedName = pendingAddMethodName;
+            pendingAddMethodName = null;
+            const validTr = assertValidCustomTransform(expectedName, transform);
+            deepFreezeTransform(validTr);
+            _ReflectApply(_WeakSetAdd, customTrustedTransforms, [validTr]);
+            const prevChangeName = pendingChangeListenerName;
+            pendingChangeListenerName = validTr.type === "src" ? expectedName : null;
+            try {
+              return _ReflectApply(origGenAddMethod, this, [method, validTr]);
+            } finally {
+              pendingChangeListenerName = prevChangeName;
             }
-            return _ReflectApply(origGenAddMethod, this, [method, transform]);
           }
         : null;
       const lockGenAddMethod = (target: object | null | undefined) => {
@@ -1703,10 +1839,23 @@ export function hardenHydraRuntime(
           writable: false,
           enumerable: clDesc.enumerable ?? false,
           value(this: unknown, ev: unknown) {
-            if (!allowAddMethod) {
+            if (pendingChangeListenerName === null || !ev || typeof ev !== "object") {
               throw new _Error("Hydra changeListener() is disabled in this sandboxed frame.");
             }
-            return _ReflectApply(origChangeListener, this, [ev]);
+            const expectedName = pendingChangeListenerName;
+            pendingChangeListenerName = null;
+            const evRec = ev as Record<string, unknown>;
+            if (
+              evRec.type !== "add" ||
+              evRec.method !== expectedName ||
+              evRec.synth !== generatorRec ||
+              (_ReflectApply(_SetHas, UNSAFE_HYDRA_KEYS, [expectedName]) as boolean) ||
+              (_ReflectApply(_SetHas, BLOCKED_SYNTH_KEYS, [expectedName]) as boolean) ||
+              (_ReflectApply(_SetHas, reservedSynthKeys, [expectedName]) as boolean)
+            ) {
+              throw new _Error("Hydra changeListener() event is invalid in this sandboxed frame.");
+            }
+            return _ReflectApply(origChangeListener, this, [{ type: "add", method: expectedName, synth: generatorRec }]);
           },
         });
       }
@@ -1850,6 +1999,10 @@ export function hardenHydraRuntime(
       }
     }
     _ReflectApply(_SetClear, registeredCustomFns, []);
+    customTrustedTransforms = new _WeakSet<object>();
+    synthSpeed = 1;
+    synthBpm = 30;
+    synthFps = undefined;
     currentFunctionsSlot = [];
     if (generatorRec && typeof generatorRec === "object") {
       try {

@@ -7,7 +7,7 @@
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, resolve, sep } from "node:path";
 import { analyzeFile, decodeAudioFile, decodedPcmBytes, formatAnalyze, maxDecodedBytes } from "./analyze.ts";
-import { applyFades, integratedLoudness, normalizeLoudness, round, samplePeak, toDb } from "./dsp.ts";
+import { applyFades, clampFiniteSample, integratedLoudness, normalizeLoudness, round, samplePeak, toDb } from "./dsp.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { encodeWav } from "./wav.ts";
 import { ArgError, bool, bpmToCps, formatHelp, list, num, parseArgs, parseMeter, str, type FlagSpecs } from "./args.ts";
@@ -561,7 +561,9 @@ async function run(argv: string[]): Promise<number> {
         if (ex.sampleRate !== mixAudio.sampleRate) throw new Fail(`excluded stem ${ex.name} is ${ex.sampleRate} Hz but the mix is ${mixAudio.sampleRate} Hz`);
         mixAudio.channels.forEach((c, ch) => {
           const src = ex.channels[ch] ?? ex.channels[0];
-          for (let i = 0; i < c.length && i < src.length; i++) c[i] -= src[i];
+          for (let i = 0; i < c.length && i < src.length; i++) {
+            c[i] = clampFiniteSample(clampFiniteSample(c[i]) - clampFiniteSample(src[i]));
+          }
         });
       }
       if (excluded.length) log(`subtracted ${excluded.map((e) => e.name).join(", ")} from the mix (analyzing the music only)`);

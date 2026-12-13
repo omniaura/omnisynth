@@ -498,6 +498,7 @@ test("cli/ditto serializes concurrent multi-process cache writes, recovers stale
       ...process.env,
       DITTO_API_KEY: fakeAccountKey,
       DITTO_API_BASE: `http://127.0.0.1:${apiPort}`,
+      DITTO_ROUTER_BASE: `http://127.0.0.1:${apiPort}`,
       XDG_CONFIG_HOME: dir,
     };
     delete workerEnv.OMNISYNTH_DITTO_KEY;

@@ -8,7 +8,7 @@
  */
 import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { round } from "./dsp.ts";
+import { clampFiniteSample, round } from "./dsp.ts";
 import { bandSurvival, phoneLinear, phoneProfile, type BandSurvival } from "./phone.ts";
 import {
   BANDS,
@@ -964,7 +964,9 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
       const out = new Float32Array(c.length);
       for (const st of stems) {
         const src = st.channels[ch] ?? st.channels[0];
-        for (let i = 0; i < src.length; i++) out[i] += src[i];
+        for (let i = 0; i < src.length && i < out.length; i++) {
+          out[i] = clampFiniteSample(out[i] + clampFiniteSample(src[i]));
+        }
       }
       return out;
     });
@@ -975,13 +977,16 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
       const a = channels[ch];
       const b = sum[ch];
       for (let i = 0; i < a.length; i += 4) {
-        xy += a[i] * b[i];
-        xx += a[i] * a[i];
-        yy += b[i] * b[i];
+        const av = clampFiniteSample(a[i]);
+        const bv = clampFiniteSample(b[i]);
+        xy += av * bv;
+        xx += av * av;
+        yy += bv * bv;
       }
     }
-    const corr = xx > 0 && yy > 0 ? xy / Math.sqrt(xx * yy) : 0;
-    stemsMatch = { correlation: round(corr, 3), levelDb: round(10 * Math.log10(Math.max(1e-20, yy) / Math.max(1e-20, xx)), 1) };
+    const corr = xx > 0 && yy > 0 && Number.isFinite(xy) && Number.isFinite(xx) && Number.isFinite(yy) ? xy / Math.sqrt(xx * yy) : 0;
+    const levelRatio = Number.isFinite(yy) && Number.isFinite(xx) ? Math.max(1e-20, yy) / Math.max(1e-20, xx) : 1;
+    stemsMatch = { correlation: round(Number.isFinite(corr) ? corr : 0, 3), levelDb: round(10 * Math.log10(levelRatio), 1) };
     // Ignore stems that are essentially silent.
     const audible = stemSpecs.filter((_, i) => Number.isFinite(roles![i].lufs) && roles![i].lufs > -60);
     masking = audible.length > 1 ? maskingRuns(audible, grid) : [];
@@ -1262,7 +1267,7 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
       const bodyRise = round(rise(bodyEnv), 1);
       const clickRise = round(rise(clickEnv), 1);
       let kickToMixDb: number | undefined;
-      if (kickSrc) {
+      if (kickSrc && stemKickTimes.length > 0) {
         // Kick-only signal: the drum stem's hits that start in the low band, 1–4 kHz through the phone, 30 ms after each kick.
         const kEnv = rmsEnvelope(band(mono(phoneLinear(kickSrc.channels, sr, p)), 1000, 4000), sr, 5, 10);
         kickToMixDb = round(median(stemKickTimes.map((t0) => {

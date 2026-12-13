@@ -16,7 +16,7 @@
  * With orbit settings, render renders every orbit as a stem, processes each,
  * and sums them into the mix before --normalize.
  */
-import { round } from "./dsp.ts";
+import { applyGain, clampFiniteSample, round } from "./dsp.ts";
 import { compress } from "./phone.ts";
 import { applyEq, type EqBand, exciter, type ExciterOptions, MAX_BUTTERWORTH_ORDER, MAX_EQ_BANDS, monoBelow, saturate } from "./master.ts";
 
@@ -167,7 +167,7 @@ export function applyFx(channels: Float32Array[], sampleRate: number, fx: FxSett
   const done: string[] = [];
   if (fx.gain) {
     const g = Math.pow(10, fx.gain / 20);
-    for (const c of channels) for (let i = 0; i < c.length; i++) c[i] *= g;
+    applyGain(channels, g);
     done.push(`gain ${fx.gain} dB`);
   }
   const bands: EqBand[] = [...(fx.hpf ? [{ type: "hpf" as const, hz: fx.hpf }] : []), ...(fx.lpf ? [{ type: "lpf" as const, hz: fx.lpf }] : []), ...(fx.eq ?? [])];
@@ -194,10 +194,12 @@ export function applyFx(channels: Float32Array[], sampleRate: number, fx: FxSett
   if (fx.width !== undefined && fx.width !== 1 && channels.length > 1) {
     const [L, R] = channels;
     for (let i = 0; i < L.length; i++) {
-      const m = (L[i] + R[i]) / 2;
-      const s = ((L[i] - R[i]) / 2) * fx.width;
-      L[i] = m + s;
-      R[i] = m - s;
+      const l = clampFiniteSample(L[i]);
+      const r = clampFiniteSample(R[i]);
+      const m = (l + r) / 2;
+      const s = ((l - r) / 2) * fx.width;
+      L[i] = clampFiniteSample(m + s);
+      R[i] = clampFiniteSample(m - s);
     }
     done.push(`width ${fx.width}`);
   }

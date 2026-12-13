@@ -1466,4 +1466,66 @@ describe("importSong validation", () => {
       "FatOscillator oscillator.spread must remain addressable",
     );
   });
+
+  test("Pass 38: blocks OnePoleFilter/WaveShaper rebuild params from runtime modulation and enforces MAX_TOTAL_WORKLETS across Freeverb/BitCrusher/PluckSynth", async () => {
+    const { fxResourceUsage, MAX_TOTAL_WORKLETS } = await import("./engine.ts");
+    const engine = new AudioEngine();
+    const internal = engine as unknown as {
+      nodeHandle: (path: string, node: Tone.ToneAudioNode, rest: string[]) => { get: () => number; set: (v: number) => void } | null;
+    };
+    const mk = (name: string, props: Record<string, unknown>) =>
+      ({ name, ...props, get: () => props, set: () => {} }) as unknown as Tone.ToneAudioNode;
+
+    assert.equal(internal.nodeHandle("master.fx.0.dampening", mk("Freeverb", { dampening: 3000, roomSize: { value: 0.7 } }), ["dampening"]), null, "Freeverb.dampening must be blocked");
+    assert.notEqual(internal.nodeHandle("master.fx.0.roomSize", mk("Freeverb", { dampening: 3000, roomSize: { value: 0.7 } }), ["roomSize"]), null, "Freeverb.roomSize signal remains addressable");
+    assert.equal(internal.nodeHandle("t1.synth.dampening", mk("PluckSynth", { dampening: 4000, resonance: 0.9 }), ["dampening"]), null, "PluckSynth.dampening must be blocked");
+    assert.equal(internal.nodeHandle("master.fx.0.smoothing", mk("Gate", { smoothing: 0.1, threshold: -40 }), ["smoothing"]), null, "Gate.smoothing must be blocked");
+    assert.equal(internal.nodeHandle("master.fx.0.follower", mk("AutoWah", { follower: 0.2, sensitivity: 0 }), ["follower"]), null, "AutoWah.follower must be blocked");
+    assert.equal(internal.nodeHandle("master.fx.0.distortion", mk("Distortion", { distortion: 0.4, wet: { value: 0.5 } }), ["distortion"]), null, "Distortion.distortion must be blocked");
+    assert.notEqual(internal.nodeHandle("master.fx.0.wet", mk("Distortion", { distortion: 0.4, wet: { value: 0.5 } }), ["wet"]), null, "Distortion.wet signal remains addressable");
+
+    // Freeverb charges 8 AudioWorkletNodes, BitCrusher charges 1, PluckSynth charges 1.
+    const u = fxResourceUsage([{ type: "freeverb" }, { type: "bitcrusher" }], "PluckSynth");
+    assert.equal(u.worklets, 10);
+
+    // 9 Freeverbs = 72 worklets > MAX_TOTAL_WORKLETS (64) must be rejected by importSong and validateSong.
+    const nineFreeverbs = Array.from({ length: 9 }, () => ({ type: "freeverb" }));
+    const overWorkletSong = {
+      version: 3,
+      name: "Worklet Flood",
+      timestamp: Date.now(),
+      bpm: 120,
+      timeSignature: [4, 4] as [number, number],
+      key: "C",
+      scale: "minor",
+      tracks: [
+        {
+          id: "t1",
+          name: "T1",
+          instrument: "lead",
+          volume: -6,
+          pan: 0,
+          pattern: { subdivision: "16n" as const, notes: [{ note: "C4", duration: "16n", velocity: 0.8 }] },
+          fx: nineFreeverbs,
+          muted: false,
+          rules: [],
+        },
+      ],
+      masterFx: [],
+      sections: [],
+      arrangement: [],
+      modulations: [],
+      macros: {},
+    };
+    await assert.rejects(
+      () => engine.importSong(overWorkletSong as never),
+      new RegExp(`maximum of ${MAX_TOTAL_WORKLETS} live AudioWorklet nodes`),
+      "importSong must reject songs exceeding MAX_TOTAL_WORKLETS",
+    );
+
+    const { validateSong } = await import("../../cli/render.ts");
+    const vRes = validateSong(overWorkletSong as never, ["lead", "pluck"]);
+    assert.equal(vRes.ok, false, "validateSong must reject songs exceeding MAX_TOTAL_WORKLETS");
+    assert.ok(vRes.errors.some((e) => e.includes("AudioWorklet")), `expected AudioWorklet error, got: ${vRes.errors.join("; ")}`);
+  });
 });

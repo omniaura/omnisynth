@@ -370,9 +370,17 @@ export class ModMatrix {
       const clamped = Math.max(handle.min, Math.min(handle.max, value));
       if (live.sampledHandle !== handle) {
         live.sampledHandle = handle;
-        live.sampledBase = handle.get();
+        try {
+          live.sampledBase = handle.get();
+        } catch {
+          live.sampledBase = clamped;
+        }
       }
-      handle.set(clamped, 0.03);
+      try {
+        handle.set(clamped, 0.03);
+      } catch {
+        continue;
+      }
       live.sampledLast = clamped;
       this.values.set(m.id, clamped);
       snapshot[m.id] = clamped;

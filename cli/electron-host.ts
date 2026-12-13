@@ -204,8 +204,25 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     const page = evaluator(win);
     boundPage = page;
     const deadline = Date.now() + 30000;
-    while ((await win.webContents.executeJavaScript("document.title", true)) !== "omnisynth-render-ready") {
-      if (Date.now() > deadline) throw new Error("render page did not become ready within 30 s");
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        destroy(win);
+        throw new Error("render page did not become ready within 30 s");
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const title = await Promise.race([
+        win.webContents.executeJavaScript("document.title", true).catch(() => null),
+        new Promise<null>((r) => {
+          timer = setTimeout(() => r(null), remaining);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (title === "omnisynth-render-ready") break;
+      if (Date.now() > deadline) {
+        destroy(win);
+        throw new Error("render page did not become ready within 30 s");
+      }
       await new Promise((r) => setTimeout(r, 25));
     }
     const hostToken = randomBytes(24).toString("hex");
@@ -237,9 +254,12 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
       async fresh() {
         if (used) {
           const old = current.win;
+          revokeRenderPageToken(current.page);
+          // Destroy the previous window BEFORE opening the replacement so a deferred infinite loop
+          // in the old same-origin renderer process cannot hang `openPage()`.
+          destroy(old);
           current = await openPage();
           host.page = current.page;
-          destroy(old);
         }
         used = true;
         return host.page;

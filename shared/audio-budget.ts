@@ -38,6 +38,7 @@ const _ArrayIsArray = Array.isArray;
 const _ArrayBufferIsView = ArrayBuffer.isView;
 const _MathMax = Math.max;
 const _MathMin = Math.min;
+const _MathAbs = Math.abs;
 const _MathCeil = Math.ceil;
 const _MathFloor = Math.floor;
 const _MathPow = Math.pow;
@@ -608,7 +609,8 @@ function scanFlacFrameSamples(
     const srCode = b[p + 2] & 0x0f;
     const chCode = b[p + 3] >> 4;
     const ssCode = (b[p + 3] >> 1) & 0x07;
-    if (bsCode === 0 || srCode === 15 || chCode > 10 || ssCode === 3 || ssCode === 7 || (b[p + 3] & 0x01) !== 0) continue;
+    // RFC 9639 (FLAC 1.4.0+): ssCode === 7 is valid 32-bit PCM; only ssCode === 3 is reserved.
+    if (bsCode === 0 || srCode === 15 || chCode > 10 || ssCode === 3 || (b[p + 3] & 0x01) !== 0) continue;
 
     // Decode UTF-8-like coded frame/sample number length (1..7 bytes).
     const firstNum = b[p + 4];
@@ -1838,17 +1840,43 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             let ch = u16be(b, entryPos + 24);
             let sr = u16be(b, entryPos + 32);
             let childStart = entryPos + 36;
-            if (qtVer === 1 && entryPos + 52 <= entryEnd) {
+            let qtPcmSpp = 1;
+            let qtBitsPerChannel = 0;
+            let qtBytesPerPacket = 0;
+            if (qtVer === 1) {
+              if (entryPos + 52 > entryEnd) {
+                track.stsdInvalid = true;
+                break;
+              }
+              const v1Spp = u32be(b, entryPos + 36);
+              if (v1Spp > 1) qtPcmSpp = v1Spp;
               childStart = entryPos + 52;
-            } else if (qtVer === 2 && entryPos + 72 <= entryEnd) {
-              const fSr = readF64Be(entryPos + 36);
+            } else if (qtVer === 2) {
+              if (entryPos + 72 > entryEnd) {
+                track.stsdInvalid = true;
+                break;
+              }
+              // QuickTime SoundSampleDescriptionV2: +36..39 is sizeOfStructOnly,
+              // +40..47 is float64 audioSampleRate, +48..51 is uint32 numAudioChannels.
+              const fSr = readF64Be(entryPos + 40);
               if (fSr !== 0 && (!_isFinite(fSr) || fSr < 1000 || fSr > 384000)) {
                 track.stsdInvalid = true;
                 break;
               }
               sr = fSr;
-              ch = u32be(b, entryPos + 44);
+              ch = u32be(b, entryPos + 48);
+              if (ch > 32) {
+                track.stsdInvalid = true;
+                break;
+              }
+              qtBitsPerChannel = u32be(b, entryPos + 56);
+              qtBytesPerPacket = u32be(b, entryPos + 64);
+              const v2FramesPerPkt = u32be(b, entryPos + 68);
+              if (v2FramesPerPkt > 1) qtPcmSpp = v2FramesPerPkt;
               childStart = entryPos + 72;
+            } else if (qtVer > 2) {
+              track.stsdInvalid = true;
+              break;
             }
             if (ch >= 1 && ch <= 32) track.channels = _MathMax(track.channels, ch);
             if (sr > 0) {
@@ -1984,9 +2012,16 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
 
             if (pcmBps > 0) {
               track.isPcm = true;
+              const effBps =
+                qtVer === 2 && qtBitsPerChannel > 0 ? _MathMax(1, _MathFloor(qtBitsPerChannel / 8)) : pcmBps;
               track.pcmBytesPerSample =
-                track.pcmBytesPerSample > 0 ? _MathMin(track.pcmBytesPerSample, pcmBps) : pcmBps;
-              track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1);
+                track.pcmBytesPerSample > 0 ? _MathMin(track.pcmBytesPerSample, effBps) : effBps;
+              let effSpp = qtPcmSpp;
+              if (qtVer === 2 && qtBytesPerPacket > 0 && effSpp <= 1) {
+                const effCh = ch >= 1 && ch <= 32 ? ch : 1;
+                effSpp = _MathMax(1, _MathCeil(qtBytesPerPacket / _MathMax(1, effCh * effBps)));
+              }
+              track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, effSpp);
             } else if (isMp4a) {
               if (!entryHasEsds) track.isStreamParsedMp3 = true;
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1024);
@@ -3055,49 +3090,198 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   if (typeof BaseAudioContext !== "undefined") {
     const proto = BaseAudioContext.prototype as BaseAudioContext & {
       createFeedbackDelay?: (...args: unknown[]) => DelayNode;
+      createVowelFilter?: (...args: unknown[]) => GainNode;
       adjustLength?: (...args: unknown[]) => AudioBuffer;
     };
+    const origCreateDelayFn = _ObjectGetOwnPropertyDescriptor(proto, "createDelay")?.value as
+      | ((maxDelayTime?: number) => DelayNode)
+      | undefined;
+    const origCreateGainFn = _ObjectGetOwnPropertyDescriptor(proto, "createGain")?.value as (() => GainNode) | undefined;
+    const origCreateBiquadFn = _ObjectGetOwnPropertyDescriptor(proto, "createBiquadFilter")?.value as
+      | (() => BiquadFilterNode)
+      | undefined;
+    const audioNodeProtoForSuperdough = typeof AudioNode !== "undefined" ? AudioNode.prototype : undefined;
+    const origNodeConnectFn = audioNodeProtoForSuperdough
+      ? (_ObjectGetOwnPropertyDescriptor(audioNodeProtoForSuperdough, "connect")?.value as ((...args: unknown[]) => unknown) | undefined)
+      : undefined;
+    const origNodeDisconnectFn = audioNodeProtoForSuperdough
+      ? (_ObjectGetOwnPropertyDescriptor(audioNodeProtoForSuperdough, "disconnect")?.value as ((...args: unknown[]) => unknown) | undefined)
+      : undefined;
+    const gainNodeProto = typeof GainNode !== "undefined" ? GainNode.prototype : undefined;
+    const origGainParamGet = gainNodeProto ? _ObjectGetOwnPropertyDescriptor(gainNodeProto, "gain")?.get : undefined;
+    const delayNodeProto = typeof DelayNode !== "undefined" ? DelayNode.prototype : undefined;
+    const origDelayTimeParamGet = delayNodeProto ? _ObjectGetOwnPropertyDescriptor(delayNodeProto, "delayTime")?.get : undefined;
+    const biquadProto = typeof BiquadFilterNode !== "undefined" ? BiquadFilterNode.prototype : undefined;
+    const origBiquadTypeSet = biquadProto ? _ObjectGetOwnPropertyDescriptor(biquadProto, "type")?.set : undefined;
+    const origBiquadQGet = biquadProto ? _ObjectGetOwnPropertyDescriptor(biquadProto, "Q")?.get : undefined;
+    const origBiquadFreqGet = biquadProto ? _ObjectGetOwnPropertyDescriptor(biquadProto, "frequency")?.get : undefined;
+    const audioParamProtoForSuperdough = typeof AudioParam !== "undefined" ? AudioParam.prototype : undefined;
+    const origParamValGet = audioParamProtoForSuperdough
+      ? _ObjectGetOwnPropertyDescriptor(audioParamProtoForSuperdough, "value")?.get
+      : undefined;
+    const origParamValSet = audioParamProtoForSuperdough
+      ? _ObjectGetOwnPropertyDescriptor(audioParamProtoForSuperdough, "value")?.set
+      : undefined;
+    const origParamSetValAtTime = audioParamProtoForSuperdough
+      ? (_ObjectGetOwnPropertyDescriptor(audioParamProtoForSuperdough, "setValueAtTime")?.value as
+          | ((value: number, startTime: number) => AudioParam)
+          | undefined)
+      : undefined;
+    const safeConnect = (src: unknown, dst: unknown): unknown => {
+      if (origNodeConnectFn) {
+        try {
+          return _ReflectApply(origNodeConnectFn, src, [dst]);
+        } catch {
+          /* fall back for lightweight mock nodes in unit tests */
+        }
+      }
+      return (src as { connect: (d: unknown) => unknown }).connect(dst);
+    };
+    const safeDisconnect = (node: unknown): void => {
+      if (!node || typeof node !== "object") return;
+      if (origNodeDisconnectFn) {
+        try {
+          _ReflectApply(origNodeDisconnectFn, node, []);
+          return;
+        } catch {
+          /* fall back for lightweight mock nodes */
+        }
+      }
+      try {
+        (node as { disconnect?: () => void }).disconnect?.();
+      } catch {
+        /* ignore */
+      }
+    };
+    const readParam = (node: unknown, getter: (() => unknown) | undefined, prop: string): AudioParam => {
+      if (getter) {
+        try {
+          return _ReflectApply(getter, node, []) as AudioParam;
+        } catch {
+          /* fall back for lightweight mock nodes */
+        }
+      }
+      return (node as Record<string, unknown>)[prop] as AudioParam;
+    };
+    const getParamVal = (param: AudioParam): number => {
+      if (origParamValGet) {
+        try {
+          return _Number(_ReflectApply(origParamValGet, param, []));
+        } catch {
+          /* fall back */
+        }
+      }
+      return _Number(param.value);
+    };
+    const setParamVal = (param: AudioParam, value: number): void => {
+      if (origParamValSet) {
+        try {
+          _ReflectApply(origParamValSet, param, [value]);
+          return;
+        } catch {
+          /* fall back */
+        }
+      }
+      param.value = value;
+    };
+
     const cdDesc = _ObjectGetOwnPropertyDescriptor(proto, "createDelay");
+    let guardedCreateDelay: ((this: BaseAudioContext, maxDelayTime?: unknown) => DelayNode) | undefined;
     if (cdDesc && typeof cdDesc.value === "function" && cdDesc.configurable !== false) {
       const origCreateDelay = cdDesc.value as (maxDelayTime?: number) => DelayNode;
+      guardedCreateDelay = function (this: BaseAudioContext, maxDelayTime?: unknown) {
+        const hasArg = arguments.length >= 1 && maxDelayTime !== undefined;
+        const mdt = hasArg ? _Number(maxDelayTime) : 1;
+        if (!_isFinite(mdt) || mdt > maxDelaySeconds) {
+          throw new _RangeError(`DelayNode maxDelayTime (${mdt}s) exceeds maximum ${maxDelaySeconds}s.`);
+        }
+        const sr = readContextSampleRate(this);
+        const samples = computeDelaySamples(mdt, sr, DELAY_MIN_ACCOUNTED_CHANNELS, "clamped-max");
+        const rollback = budget.reserve(samples, "createDelay");
+        try {
+          const node = _ReflectApply(origCreateDelay, this, hasArg ? [mdt] : []) as DelayNode;
+          clampDefaultDelayChannels(node);
+          budget.commitObject(node, samples, rollback);
+          _ReflectApply(_WeakMapSet, delayMeta, [
+            node,
+            { maxDelayTime: mdt, sampleRate: sr, channelCount: DELAY_MIN_ACCOUNTED_CHANNELS, channelCountMode: "clamped-max" },
+          ]);
+          return node;
+        } catch (err) {
+          rollback();
+          throw err;
+        }
+      };
       _ObjectDefineProperty(proto, "createDelay", {
         configurable: false,
         writable: false,
         enumerable: cdDesc.enumerable ?? true,
-        value(this: BaseAudioContext, maxDelayTime?: unknown) {
-          const hasArg = arguments.length >= 1 && maxDelayTime !== undefined;
-          const mdt = hasArg ? _Number(maxDelayTime) : 1;
-          if (!_isFinite(mdt) || mdt > maxDelaySeconds) {
-            throw new _RangeError(`DelayNode maxDelayTime (${mdt}s) exceeds maximum ${maxDelaySeconds}s.`);
-          }
-          const sr = readContextSampleRate(this);
-          const samples = computeDelaySamples(mdt, sr, DELAY_MIN_ACCOUNTED_CHANNELS, "clamped-max");
-          const rollback = budget.reserve(samples, "createDelay");
-          try {
-            const node = _ReflectApply(origCreateDelay, this, hasArg ? [mdt] : []) as DelayNode;
-            clampDefaultDelayChannels(node);
-            budget.commitObject(node, samples, rollback);
-            _ReflectApply(_WeakMapSet, delayMeta, [
-              node,
-              { maxDelayTime: mdt, sampleRate: sr, channelCount: DELAY_MIN_ACCOUNTED_CHANNELS, channelCountMode: "clamped-max" },
-            ]);
-            return node;
-          } catch (err) {
-            rollback();
-            throw err;
-          }
-        },
+        value: guardedCreateDelay,
       });
     }
 
     const cfdDesc = _ObjectGetOwnPropertyDescriptor(proto, "createFeedbackDelay");
     if (cfdDesc && typeof cfdDesc.value === "function" && cfdDesc.configurable !== false) {
+      // Replace Superdough's `FeedbackDelayNode extends DelayNode` factory with a plain guarded
+      // `DelayNode` builder so untrusted code can neither reach an unsealed `FeedbackDelayNode.prototype`
+      // nor walk `Object.getPrototypeOf(FeedbackDelayNode)` to recover the raw unwrapped `NativeDelayNode`.
       const origCreateFeedbackDelay = cfdDesc.value as (...args: unknown[]) => DelayNode;
       _ObjectDefineProperty(proto, "createFeedbackDelay", {
         configurable: false,
         writable: false,
         enumerable: cfdDesc.enumerable ?? true,
-        value(this: BaseAudioContext) {
+        value(this: BaseAudioContext, wet?: unknown, time?: unknown, feedback?: unknown) {
+          if (guardedCreateDelay && origCreateGainFn) {
+            const delayNode = _ReflectApply(guardedCreateDelay, this, []) as DelayNode & {
+              feedbackGain?: GainNode;
+              feedback?: AudioParam;
+              delayGain?: GainNode;
+              start?: (t: number) => void;
+            };
+            const wetNum = _MathAbs(_Number(wet));
+            const timeNum = _Number(time);
+            const fbNum = _MathMin(_MathAbs(_Number(feedback)), 0.995);
+            const delayTimeParam = readParam(delayNode, origDelayTimeParamGet, "delayTime");
+            setParamVal(delayTimeParam, timeNum);
+            const feedbackGain = _ReflectApply(origCreateGainFn, this, []) as GainNode;
+            const fbGainParam = readParam(feedbackGain, origGainParamGet, "gain");
+            setParamVal(fbGainParam, fbNum);
+            const delayGain = _ReflectApply(origCreateGainFn, this, []) as GainNode;
+            const delayGainParam = readParam(delayGain, origGainParamGet, "gain");
+            setParamVal(delayGainParam, wetNum);
+            safeConnect(delayNode, feedbackGain);
+            safeConnect(delayNode, delayGain);
+            safeConnect(feedbackGain, delayNode);
+            _ObjectDefineProperty(delayNode, "feedbackGain", { value: feedbackGain, writable: true, configurable: true, enumerable: true });
+            _ObjectDefineProperty(delayNode, "feedback", { value: fbGainParam, writable: true, configurable: true, enumerable: true });
+            _ObjectDefineProperty(delayNode, "delayGain", { value: delayGain, writable: true, configurable: true, enumerable: true });
+            _ObjectDefineProperty(delayNode, "connect", {
+              value: (target: unknown) => safeConnect(delayGain, target),
+              writable: true,
+              configurable: true,
+              enumerable: true,
+            });
+            _ObjectDefineProperty(delayNode, "start", {
+              value: (t: unknown) => {
+                const startT = _Number(t) + getParamVal(delayTimeParam);
+                const val = getParamVal(delayGainParam);
+                if (origParamSetValAtTime) {
+                  try {
+                    _ReflectApply(origParamSetValAtTime, delayGainParam, [val, startT]);
+                    return;
+                  } catch {
+                    /* fall back for mock AudioParam */
+                  }
+                }
+                delayGainParam.setValueAtTime(val, startT);
+              },
+              writable: true,
+              configurable: true,
+              enumerable: true,
+            });
+            return delayNode;
+          }
+          // Fallback only for stripped unit-test mocks without createDelay/createGain.
           const sr = readContextSampleRate(this);
           const samples = computeDelaySamples(1, sr, DELAY_MIN_ACCOUNTED_CHANNELS, "clamped-max");
           const rollback = budget.reserve(samples, "createFeedbackDelay");
@@ -3125,6 +3309,107 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         },
       });
     }
+
+    const cvfDesc = _ObjectGetOwnPropertyDescriptor(proto, "createVowelFilter");
+    if (cvfDesc && typeof cvfDesc.value === "function" && cvfDesc.configurable !== false) {
+      // Replace Superdough's `VowelNode extends GainNode` factory with a plain `GainNode` builder
+      // so untrusted code cannot obtain and tamper with an unsealed `VowelNode.prototype` to
+      // intercept `.connect()`/`.disconnect()` on the live host AudioContext.
+      type VowelFormantDef = { readonly freqs: readonly number[]; readonly gains: readonly number[]; readonly qs: readonly number[] };
+      const VOWEL_FORMANTS: Record<string, VowelFormantDef> = _ObjectCreate(null);
+      VOWEL_FORMANTS.a = { freqs: [660, 1120, 2750, 3000, 3350], gains: [1, 0.5012, 0.0708, 0.0631, 0.0126], qs: [80, 90, 120, 130, 140] };
+      VOWEL_FORMANTS.e = { freqs: [440, 1800, 2700, 3000, 3300], gains: [1, 0.1995, 0.1259, 0.1, 0.1], qs: [70, 80, 100, 120, 120] };
+      VOWEL_FORMANTS.i = { freqs: [270, 1850, 2900, 3350, 3590], gains: [1, 0.0631, 0.0631, 0.0158, 0.0158], qs: [40, 90, 100, 120, 120] };
+      VOWEL_FORMANTS.o = { freqs: [430, 820, 2700, 3000, 3300], gains: [1, 0.3162, 0.0501, 0.0794, 0.01995], qs: [40, 80, 100, 120, 120] };
+      VOWEL_FORMANTS.u = { freqs: [370, 630, 2750, 3000, 3400], gains: [1, 0.1, 0.0708, 0.0316, 0.01995], qs: [40, 60, 100, 120, 120] };
+      VOWEL_FORMANTS.ae = { freqs: [650, 1515, 2400, 3000, 3350], gains: [1, 0.5, 0.1008, 0.0631, 0.0126], qs: [80, 90, 120, 130, 140] };
+      VOWEL_FORMANTS.aa = { freqs: [560, 900, 2570, 3000, 3300], gains: [1, 0.5, 0.0708, 0.0631, 0.0126], qs: [80, 90, 120, 130, 140] };
+      VOWEL_FORMANTS.oe = { freqs: [500, 1430, 2300, 3000, 3300], gains: [1, 0.2, 0.0708, 0.0316, 0.01995], qs: [40, 60, 100, 120, 120] };
+      VOWEL_FORMANTS.ue = { freqs: [250, 1750, 2150, 3200, 3300], gains: [1, 0.1, 0.0708, 0.0316, 0.01995], qs: [40, 60, 100, 120, 120] };
+      VOWEL_FORMANTS.y = { freqs: [400, 1460, 2400, 3000, 3300], gains: [1, 0.2, 0.0708, 0.0316, 0.02995], qs: [40, 60, 100, 120, 120] };
+      VOWEL_FORMANTS.uh = { freqs: [600, 1250, 2100, 3100, 3500], gains: [1, 0.3, 0.0608, 0.0316, 0.01995], qs: [40, 70, 100, 120, 130] };
+      VOWEL_FORMANTS.un = { freqs: [500, 1240, 2280, 3000, 3500], gains: [1, 0.1, 0.1708, 0.0216, 0.02995], qs: [40, 60, 100, 120, 120] };
+      VOWEL_FORMANTS.en = { freqs: [600, 1480, 2450, 3200, 3300], gains: [1, 0.15, 0.0708, 0.0316, 0.02995], qs: [40, 60, 100, 120, 120] };
+      VOWEL_FORMANTS.an = { freqs: [700, 1050, 2500, 3000, 3300], gains: [1, 0.1, 0.0708, 0.0316, 0.02995], qs: [40, 60, 100, 120, 120] };
+      VOWEL_FORMANTS.on = { freqs: [500, 1080, 2350, 3000, 3300], gains: [1, 0.1, 0.0708, 0.0316, 0.02995], qs: [40, 60, 100, 120, 120] };
+      VOWEL_FORMANTS["æ"] = VOWEL_FORMANTS.ae;
+      VOWEL_FORMANTS["ø"] = VOWEL_FORMANTS.oe;
+      VOWEL_FORMANTS["ɑ"] = VOWEL_FORMANTS.aa;
+      VOWEL_FORMANTS["å"] = VOWEL_FORMANTS.aa;
+      VOWEL_FORMANTS["ö"] = VOWEL_FORMANTS.oe;
+      VOWEL_FORMANTS["ü"] = VOWEL_FORMANTS.ue;
+      VOWEL_FORMANTS["ı"] = VOWEL_FORMANTS.y;
+      _ObjectDefineProperty(proto, "createVowelFilter", {
+        configurable: false,
+        writable: false,
+        enumerable: cvfDesc.enumerable ?? true,
+        value(this: BaseAudioContext, letter?: unknown) {
+          const key = _String(letter);
+          const formant = VOWEL_FORMANTS[key];
+          if (!formant) {
+            throw new _Error(`vowel: unknown vowel ${key}`);
+          }
+          if (!origCreateGainFn || !origCreateBiquadFn) {
+            throw new _Error("Web Audio GainNode/BiquadFilterNode factory unavailable.");
+          }
+          const root = _ReflectApply(origCreateGainFn, this, []) as GainNode & {
+            makeupGain?: GainNode | null;
+            filters?: BiquadFilterNode[] | null;
+            gains?: GainNode[] | null;
+          };
+          const makeupGain = _ReflectApply(origCreateGainFn, this, []) as GainNode;
+          const filters: BiquadFilterNode[] = [];
+          const gains: GainNode[] = [];
+          for (let i = 0; i < 5; i++) {
+            const g = _ReflectApply(origCreateGainFn, this, []) as GainNode;
+            setParamVal(readParam(g, origGainParamGet, "gain"), formant.gains[i]);
+            const f = _ReflectApply(origCreateBiquadFn, this, []) as BiquadFilterNode;
+            if (origBiquadTypeSet) {
+              try {
+                _ReflectApply(origBiquadTypeSet, f, ["bandpass"]);
+              } catch {
+                f.type = "bandpass";
+              }
+            } else {
+              f.type = "bandpass";
+            }
+            setParamVal(readParam(f, origBiquadQGet, "Q"), formant.qs[i]);
+            setParamVal(readParam(f, origBiquadFreqGet, "frequency"), formant.freqs[i]);
+            safeConnect(root, f);
+            safeConnect(f, g);
+            safeConnect(g, makeupGain);
+            filters[filters.length] = f;
+            gains[gains.length] = g;
+          }
+          setParamVal(readParam(makeupGain, origGainParamGet, "gain"), 8);
+          _ObjectDefineProperty(root, "makeupGain", { value: makeupGain, writable: true, configurable: true, enumerable: true });
+          _ObjectDefineProperty(root, "filters", { value: filters, writable: true, configurable: true, enumerable: true });
+          _ObjectDefineProperty(root, "gains", { value: gains, writable: true, configurable: true, enumerable: true });
+          _ObjectDefineProperty(root, "connect", {
+            value: (target: unknown) => safeConnect(makeupGain, target),
+            writable: true,
+            configurable: true,
+            enumerable: true,
+          });
+          _ObjectDefineProperty(root, "disconnect", {
+            value: () => {
+              safeDisconnect(makeupGain);
+              for (let i = 0; i < filters.length; i++) safeDisconnect(filters[i]);
+              for (let i = 0; i < gains.length; i++) safeDisconnect(gains[i]);
+              safeDisconnect(root);
+              root.makeupGain = null;
+              root.filters = null;
+              root.gains = null;
+            },
+            writable: true,
+            configurable: true,
+            enumerable: true,
+          });
+          return root;
+        },
+      });
+    }
+    void origCreateDelayFn;
 
     const adjDesc = _ObjectGetOwnPropertyDescriptor(proto, "adjustLength");
     if (adjDesc && typeof adjDesc.value === "function" && adjDesc.configurable !== false) {

@@ -26,6 +26,11 @@ const SECRET_ENDPOINT_KEY = "ditto.endpointKey";
 const SECRET_ENDPOINT = "ditto.endpoint";
 /** Server id of the stored endpoint key, so a replaced or signed-out key can be revoked. */
 const SECRET_ENDPOINT_KEY_ID = "ditto.endpointKeyId";
+/** Management API origin that issued the stored endpoint key (binds revocation to the issuing host). */
+const SECRET_ENDPOINT_API_ORIGIN = "ditto.endpointApiOrigin";
+/** Ditto Router origin the stored endpoint key is authorized for (prevents cross-host bearer leakage). */
+const SECRET_ENDPOINT_ROUTER_ORIGIN = "ditto.endpointRouterOrigin";
+const DEFAULT_DITTO_ROUTER_ORIGIN = "https://router.heyditto.ai";
 /** Bumped by logout and by each new login, so a stale device-login poll can't store credentials. */
 let loginGeneration = 0;
 
@@ -41,6 +46,8 @@ interface Session {
   apiBaseUrl?: string;
   endpointKey?: string;
   endpoint?: DittoEndpoint;
+  endpointApiOrigin?: string;
+  endpointRouterOrigin?: string;
 }
 
 /** A linked account's API host, accepted only over https (or http to loopback), with no credentials, query, or fragment. */
@@ -61,6 +68,8 @@ function cliConfig(): HeydittoCliConfig | undefined {
 export function readDittoSession(): Session {
   const endpointKey = getSecret(SECRET_ENDPOINT_KEY);
   const endpointRaw = getSecret(SECRET_ENDPOINT);
+  const endpointApiOrigin = getSecret(SECRET_ENDPOINT_API_ORIGIN);
+  const endpointRouterOrigin = getSecret(SECRET_ENDPOINT_ROUTER_ORIGIN);
   let endpoint: DittoEndpoint | undefined;
   if (endpointRaw) {
     try {
@@ -69,22 +78,23 @@ export function readDittoSession(): Session {
       endpoint = undefined;
     }
   }
+  const epFields = { endpointKey, endpoint, endpointApiOrigin, endpointRouterOrigin };
   const appKey = getSecret(SECRET_ACCOUNT_KEY);
-  if (appKey) return { loggedIn: true, source: "app", accountKey: appKey, endpointKey, endpoint };
+  if (appKey) return { loggedIn: true, source: "app", accountKey: appKey, ...epFields };
   if (isQaCredentialsIsolated()) {
-    return { loggedIn: false, endpointKey, endpoint };
+    return { loggedIn: false, ...epFields };
   }
   const envKey = process.env.DITTO_API_KEY?.trim();
-  if (envKey) return { loggedIn: true, source: "env", accountKey: envKey, endpointKey, endpoint };
+  if (envKey) return { loggedIn: true, source: "env", accountKey: envKey, ...epFields };
   const cli = cliConfig();
-  if (cli?.apiKey) return { loggedIn: true, source: "cli", accountKey: cli.apiKey, endpointKey, endpoint };
+  if (cli?.apiKey) return { loggedIn: true, source: "cli", accountKey: cli.apiKey, ...epFields };
   const desktop = detectDittoDesktop();
   if (desktop?.account) {
     // Send this key only to the host it was issued for; never to the default API.
     const apiBaseUrl = trustedApiBase(desktop.account.apiBaseUrl);
-    if (apiBaseUrl) return { loggedIn: true, source: "ditto-desktop", accountKey: desktop.account.apiKey, apiBaseUrl, endpointKey, endpoint };
+    if (apiBaseUrl) return { loggedIn: true, source: "ditto-desktop", accountKey: desktop.account.apiKey, apiBaseUrl, ...epFields };
   }
-  return { loggedIn: false, endpointKey, endpoint };
+  return { loggedIn: false, ...epFields };
 }
 
 export function cliInstalled(): boolean {
@@ -112,12 +122,22 @@ export function dittoStatus(): DittoStatus {
  * go to the account API through api().
  */
 export function routerKey(session: Session, env: NodeJS.ProcessEnv): string | undefined {
-  if (session.endpointKey) return session.endpointKey;
+  let router: URL;
+  try {
+    router = new URL(dittoRouterBase());
+  } catch {
+    return undefined;
+  }
+  if (session.endpointKey) {
+    // Bind stored endpoint keys to the router origin they were provisioned for (legacy entries
+    // without recorded metadata remain pinned to the default production Ditto Router origin).
+    const boundRouterOrigin = session.endpointRouterOrigin ?? DEFAULT_DITTO_ROUTER_ORIGIN;
+    if (boundRouterOrigin === router.origin) return session.endpointKey;
+  }
   // Exact origin match against the active Ditto Router target: prevents leaking a Claude Code
   // token configured for one router origin (or non-default port) when DITTO_ROUTER_BASE differs.
   try {
     const validated = new URL(validateCustomBaseUrl(env.ANTHROPIC_BASE_URL));
-    const router = new URL(dittoRouterBase());
     const token = env.ANTHROPIC_AUTH_TOKEN?.trim();
     return validated.origin === router.origin && token ? token : undefined;
   } catch {
@@ -279,6 +299,8 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
         deleteSecret(SECRET_ENDPOINT_KEY);
         deleteSecret(SECRET_ENDPOINT_KEY_ID);
         deleteSecret(SECRET_ENDPOINT);
+        deleteSecret(SECRET_ENDPOINT_API_ORIGIN);
+        deleteSecret(SECRET_ENDPOINT_ROUTER_ORIGIN);
         setSecret(SECRET_ACCOUNT_KEY, result.accessToken);
         return;
       case "slow_down":
@@ -296,14 +318,21 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
   throw new Error("timed out waiting for browser approval");
 }
 
-/** Revoke the stored endpoint key on the server (best effort; needs the account key). */
+/** Revoke the stored endpoint key on the server (best effort; needs the account key for the same API origin). */
 async function revokeStoredKey(): Promise<void> {
   const keyId = getSecret(SECRET_ENDPOINT_KEY_ID);
   const raw = getSecret(SECRET_ENDPOINT);
+  const storedApiOrigin = getSecret(SECRET_ENDPOINT_API_ORIGIN);
   if (!keyId || !raw) return;
   try {
+    const session = readDittoSession();
+    const activeApiOrigin = new URL(session.apiBaseUrl ?? dittoApiBase()).origin;
+    if (storedApiOrigin && storedApiOrigin !== activeApiOrigin) {
+      console.warn("[omnisynth] skipping previous endpoint key revocation: active Ditto API origin differs from the issuing origin");
+      return;
+    }
     const endpoint = JSON.parse(raw) as DittoEndpoint;
-    await api(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys/${encodeURIComponent(keyId)}`, { method: "DELETE" });
+    await api(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys/${encodeURIComponent(keyId)}`, { method: "DELETE", session });
   } catch (error) {
     console.warn("[omnisynth] could not revoke the previous endpoint key:", errorMessage(error));
   }
@@ -316,6 +345,8 @@ export async function logout(): Promise<void> {
   deleteSecret(SECRET_ENDPOINT_KEY);
   deleteSecret(SECRET_ENDPOINT_KEY_ID);
   deleteSecret(SECRET_ENDPOINT);
+  deleteSecret(SECRET_ENDPOINT_API_ORIGIN);
+  deleteSecret(SECRET_ENDPOINT_ROUTER_ORIGIN);
 }
 
 interface EndpointRecord {
@@ -339,6 +370,13 @@ export async function listEndpoints(): Promise<DittoEndpoint[]> {
 async function mintKey(endpoint: DittoEndpoint): Promise<void> {
   const generation = loginGeneration;
   const session = readDittoSession();
+  const issuingApiBase = session.apiBaseUrl ?? dittoApiBase();
+  const issuingApiOrigin = new URL(issuingApiBase).origin;
+  const defaultApiOrigin = new URL(dittoApiBase()).origin;
+  const targetRouterOrigin = new URL(dittoRouterBase()).origin;
+  if (issuingApiOrigin !== defaultApiOrigin && !process.env.DITTO_ROUTER_BASE?.trim()) {
+    throw new Error("Refusing to mint an endpoint key on a non-default Ditto API host without a matching DITTO_ROUTER_BASE.");
+  }
   const key = await api<{ key?: string; id?: string }>(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys`, {
     method: "POST",
     body: { name: `OmniSynth on ${process.env.HOSTNAME || "this Mac"}` },
@@ -356,11 +394,14 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
   }
   const previousKeyId = getSecret(SECRET_ENDPOINT_KEY_ID);
   const previousEndpointRaw = getSecret(SECRET_ENDPOINT);
+  const previousApiOrigin = getSecret(SECRET_ENDPOINT_API_ORIGIN);
   let newKeyStored = false;
   try {
     setSecret(SECRET_ENDPOINT_KEY, key.key);
     newKeyStored = true;
     setSecret(SECRET_ENDPOINT, JSON.stringify(endpoint));
+    setSecret(SECRET_ENDPOINT_API_ORIGIN, issuingApiOrigin);
+    setSecret(SECRET_ENDPOINT_ROUTER_ORIGIN, targetRouterOrigin);
     if (key.id) setSecret(SECRET_ENDPOINT_KEY_ID, key.id);
     else deleteSecret(SECRET_ENDPOINT_KEY_ID);
   } catch (error) {
@@ -370,7 +411,7 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
         console.warn("[omnisynth] could not revoke an endpoint key that failed to store:", errorMessage(revokeError)),
       );
     }
-    if (newKeyStored && previousKeyId && previousEndpointRaw) {
+    if (newKeyStored && previousKeyId && previousEndpointRaw && (!previousApiOrigin || previousApiOrigin === issuingApiOrigin)) {
       try {
         const previousEndpoint = JSON.parse(previousEndpointRaw) as DittoEndpoint;
         await api(`/api/v5/inference/endpoints/${encodeURIComponent(previousEndpoint.id)}/keys/${encodeURIComponent(previousKeyId)}`, { method: "DELETE", session });
@@ -379,7 +420,13 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
       }
     }
     if (newKeyStored) {
-      for (const secret of [SECRET_ENDPOINT_KEY, SECRET_ENDPOINT_KEY_ID, SECRET_ENDPOINT] as const) {
+      for (const secret of [
+        SECRET_ENDPOINT_KEY,
+        SECRET_ENDPOINT_KEY_ID,
+        SECRET_ENDPOINT,
+        SECRET_ENDPOINT_API_ORIGIN,
+        SECRET_ENDPOINT_ROUTER_ORIGIN,
+      ] as const) {
         try {
           deleteSecret(secret);
         } catch (cleanupError: unknown) {
@@ -389,7 +436,7 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
     }
     throw error;
   }
-  if (previousKeyId && previousEndpointRaw) {
+  if (previousKeyId && previousEndpointRaw && (!previousApiOrigin || previousApiOrigin === issuingApiOrigin)) {
     try {
       const previousEndpoint = JSON.parse(previousEndpointRaw) as DittoEndpoint;
       // The session captured for the mint: the previous key belongs to that account and host.

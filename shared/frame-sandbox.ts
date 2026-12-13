@@ -108,6 +108,8 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   // Persistent origin storage, cookies, legacy sandboxed FS, navigation, speech, and hardware pickers
   "indexedDB",
   "caches",
+  "StorageBucketManager",
+  "StorageBucket",
   "localStorage",
   "sessionStorage",
   "cookieStore",
@@ -136,9 +138,14 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
 export const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
   "gpu",
   "storage",
+  "storageBuckets",
+  "webkitTemporaryStorage",
+  "webkitPersistentStorage",
   "locks",
   "clipboard",
   "mediaDevices",
+  "getUserMedia",
+  "webkitGetUserMedia",
   "bluetooth",
   "usb",
   "hid",

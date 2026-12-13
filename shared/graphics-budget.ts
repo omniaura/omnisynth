@@ -1013,6 +1013,117 @@ function decodeSvgBytes(bytes: Uint8Array, mode: "utf8" | "utf16le" | "utf16be")
   return out;
 }
 
+function hasNestedMarkupInSvgStyle(raw: string): boolean {
+  const len = raw.length;
+  const isNameChar = (c: number): boolean =>
+    (c >= 0x41 && c <= 0x5a) ||
+    (c >= 0x61 && c <= 0x7a) ||
+    (c >= 0x30 && c <= 0x39) ||
+    c === 0x5f ||
+    c === 0x2d ||
+    c === 0x2e ||
+    c === 0x3a ||
+    c >= 0x80;
+  const isStyleLocalName = (name: string): boolean => {
+    const colon = _ReflectApply(_StringLastIndexOf, name, [":"]) as number;
+    const local = colon >= 0 ? (_ReflectApply(_StringSlice, name, [colon + 1]) as string) : name;
+    return (_ReflectApply(_StringToLowerCase, local, []) as string) === "style";
+  };
+  let i = 0;
+  let inStyle = false;
+  while (i < len) {
+    const c = _ReflectApply(_StringCharCodeAt, raw, [i]) as number;
+    if (c !== 0x3c /* < */) {
+      i++;
+      continue;
+    }
+    if (i + 1 >= len) {
+      if (inStyle) return true;
+      break;
+    }
+    const next = _ReflectApply(_StringCharCodeAt, raw, [i + 1]) as number;
+    if (
+      next === 0x21 /* ! */ &&
+      i + 8 < len &&
+      (_ReflectApply(_StringSlice, raw, [i, i + 9]) as string) === "<![CDATA["
+    ) {
+      const closeIdx = _ReflectApply(_StringIndexOf, raw, ["]]>", i + 9]) as number;
+      if (closeIdx < 0) return inStyle;
+      i = closeIdx + 3;
+      continue;
+    }
+    if (
+      next === 0x21 /* ! */ &&
+      i + 3 < len &&
+      (_ReflectApply(_StringCharCodeAt, raw, [i + 2]) as number) === 0x2d &&
+      (_ReflectApply(_StringCharCodeAt, raw, [i + 3]) as number) === 0x2d
+    ) {
+      const closeIdx = _ReflectApply(_StringIndexOf, raw, ["-->", i + 4]) as number;
+      if (closeIdx < 0) return inStyle;
+      i = closeIdx + 3;
+      continue;
+    }
+    if (next === 0x3f /* ? */) {
+      const closeIdx = _ReflectApply(_StringIndexOf, raw, ["?>", i + 2]) as number;
+      if (closeIdx < 0) return inStyle;
+      i = closeIdx + 2;
+      continue;
+    }
+    if (inStyle) {
+      if (next !== 0x2f /* / */) return true;
+      let p = i + 2;
+      while (p < len && isNameChar(_ReflectApply(_StringCharCodeAt, raw, [p]) as number)) p++;
+      const closeName = _ReflectApply(_StringSlice, raw, [i + 2, p]) as string;
+      if (!isStyleLocalName(closeName)) return true;
+      while (p < len) {
+        const wc = _ReflectApply(_StringCharCodeAt, raw, [p]) as number;
+        if (wc === 0x20 || wc === 0x09 || wc === 0x0a || wc === 0x0d) p++;
+        else break;
+      }
+      if (p >= len || (_ReflectApply(_StringCharCodeAt, raw, [p]) as number) !== 0x3e /* > */) return true;
+      inStyle = false;
+      i = p + 1;
+      continue;
+    }
+    if (next === 0x2f || next === 0x21) {
+      i++;
+      continue;
+    }
+    let p = i + 1;
+    while (p < len && isNameChar(_ReflectApply(_StringCharCodeAt, raw, [p]) as number)) p++;
+    const tagName = _ReflectApply(_StringSlice, raw, [i + 1, p]) as string;
+    if (tagName.length > 0 && isStyleLocalName(tagName)) {
+      let quote = 0;
+      let lastNonWs = 0;
+      while (p < len) {
+        const tc = _ReflectApply(_StringCharCodeAt, raw, [p]) as number;
+        if (quote !== 0) {
+          if (tc === quote) quote = 0;
+          p++;
+          continue;
+        }
+        if (tc === 0x22 || tc === 0x27) {
+          quote = tc;
+          lastNonWs = tc;
+          p++;
+          continue;
+        }
+        if (tc === 0x3e /* > */) {
+          if (lastNonWs !== 0x2f /* / */) inStyle = true;
+          p++;
+          break;
+        }
+        if (tc !== 0x20 && tc !== 0x09 && tc !== 0x0a && tc !== 0x0d) lastNonWs = tc;
+        p++;
+      }
+      i = p;
+      continue;
+    }
+    i = p > i ? p : i + 1;
+  }
+  return false;
+}
+
 function inspectDecodedSvgText(text: string): { ok: true } | { ok: false; reason: string } {
   // Reject U+001B (ESC) which is forbidden in XML 1.0 and introduces stateful ISO-2022 escape sequences.
   if ((_ReflectApply(_StringIndexOf, text, ["\u001b"]) as number) >= 0) {
@@ -1020,6 +1131,9 @@ function inspectDecodedSvgText(text: string): { ok: true } | { ok: false; reason
   }
   const encCheck = inspectXmlDeclaredEncoding(text);
   if (!encCheck.ok) return encCheck;
+  if (hasNestedMarkupInSvgStyle(text)) {
+    return { ok: false, reason: "SVG payload contains nested XML markup inside <style>" };
+  }
   const rawCompact = compactSvgInspectText(text);
   if ((_ReflectApply(_StringIndexOf, rawCompact, ["<!entity"]) as number) >= 0) {
     return { ok: false, reason: "SVG payload contains XML entity declarations" };
@@ -5515,15 +5629,126 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const decodeDesc = _ObjectGetOwnPropertyDescriptor(imgProto, "decode");
     if (decodeDesc && typeof decodeDesc.value === "function" && decodeDesc.configurable !== false) {
       const origDecode = decodeDesc.value as (this: HTMLImageElement) => Promise<void>;
+      const origNodeParentElGetForImg =
+        typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "parentElement")?.get : undefined;
+      const origNodeFirstChildGetForImg =
+        typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "firstChild")?.get : undefined;
+      const origNodeNextSiblingGetForImg =
+        typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "nextSibling")?.get : undefined;
+      const origNodeTypeGetForImg =
+        typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "nodeType")?.get : undefined;
+      const origElLocalNameGetForImg =
+        typeof Element !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Element.prototype, "localName")?.get : undefined;
+      const origElGetAttributeForImg =
+        typeof Element !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Element.prototype, "getAttribute")?.value : undefined;
+      const origSourceSrcsetGetForImg =
+        typeof HTMLSourceElement !== "undefined"
+          ? _ObjectGetOwnPropertyDescriptor(HTMLSourceElement.prototype, "srcset")?.get
+          : undefined;
+      const MAX_PICTURE_SIBLINGS_INSPECT = 64;
+      const readPictureSourceSrcsets = (
+        img: HTMLImageElement,
+      ): { ok: true; srcsets: string[]; key: string } | { ok: false } => {
+        const srcsets: string[] = [];
+        if (
+          !origNodeParentElGetForImg ||
+          !origNodeFirstChildGetForImg ||
+          !origNodeNextSiblingGetForImg ||
+          !origNodeTypeGetForImg ||
+          !origElLocalNameGetForImg
+        ) {
+          return { ok: true, srcsets, key: "" };
+        }
+        let parent: unknown;
+        try {
+          parent = _ReflectApply(origNodeParentElGetForImg, img, []);
+        } catch {
+          return { ok: true, srcsets, key: "" };
+        }
+        if (!parent || typeof parent !== "object") return { ok: true, srcsets, key: "" };
+        let parentLocal = "";
+        try {
+          if (_ReflectApply(origNodeTypeGetForImg, parent, []) !== 1) return { ok: true, srcsets, key: "" };
+          parentLocal = _ReflectApply(
+            _StringToLowerCase,
+            _String(_ReflectApply(origElLocalNameGetForImg, parent, [])),
+            [],
+          ) as string;
+        } catch {
+          return { ok: true, srcsets, key: "" };
+        }
+        if (parentLocal !== "picture") return { ok: true, srcsets, key: "" };
+        let child: unknown;
+        try {
+          child = _ReflectApply(origNodeFirstChildGetForImg, parent, []);
+        } catch {
+          return { ok: false };
+        }
+        let seen = 0;
+        let key = "P:";
+        while (child && typeof child === "object" && child !== img) {
+          if (++seen > MAX_PICTURE_SIBLINGS_INSPECT) return { ok: false };
+          try {
+            if (_ReflectApply(origNodeTypeGetForImg, child, []) === 1) {
+              const childLocal = _ReflectApply(
+                _StringToLowerCase,
+                _String(_ReflectApply(origElLocalNameGetForImg, child, [])),
+                [],
+              ) as string;
+              if (childLocal === "source") {
+                let ss = "";
+                if (origSourceSrcsetGetForImg) {
+                  try {
+                    ss = _String(_ReflectApply(origSourceSrcsetGetForImg, child, []));
+                  } catch {
+                    ss = "";
+                  }
+                }
+                if (!ss && typeof origElGetAttributeForImg === "function") {
+                  const attr = _ReflectApply(origElGetAttributeForImg, child, ["srcset"]);
+                  if (attr != null) ss = _String(attr);
+                }
+                if (ss) {
+                  srcsets[srcsets.length] = ss;
+                  key += `${ss.length}:${ss}\u0000`;
+                }
+              }
+            }
+            child = _ReflectApply(origNodeNextSiblingGetForImg, child, []);
+          } catch {
+            return { ok: false };
+          }
+        }
+        return { ok: true, srcsets, key };
+      };
       const readImgSourceState = (
         img: HTMLImageElement,
-      ): { src: string; currentSrc: string; srcset: string; complete: boolean; targetUrl: string } => {
+      ): {
+        src: string;
+        currentSrc: string;
+        srcset: string;
+        complete: boolean;
+        targetUrl: string;
+        pictureOk: boolean;
+        pictureSrcsets: string[];
+        pictureKey: string;
+      } => {
         const src = origImgSrcGet ? _String(_ReflectApply(origImgSrcGet, img, [])) : "";
         const currentSrc = origImgCurrentSrcGet ? _String(_ReflectApply(origImgCurrentSrcGet, img, [])) : "";
         const srcset = origImgSrcsetGet ? _String(_ReflectApply(origImgSrcsetGet, img, [])) : "";
         const complete = origImgCompleteGet ? Boolean(_ReflectApply(origImgCompleteGet, img, [])) : false;
         const targetUrl = currentSrc || src;
-        return { src, currentSrc, srcset, complete, targetUrl };
+        const pic = readPictureSourceSrcsets(img);
+        return {
+          src,
+          currentSrc,
+          srcset,
+          complete,
+          targetUrl,
+          pictureOk: pic.ok,
+          pictureSrcsets: pic.ok ? pic.srcsets : [],
+          pictureKey: pic.ok ? pic.key : "",
+        };
       };
       const validateDecodedRasterBytes = (bytes: Uint8Array): void => {
         // SVG <img>.decode() only parses XML without allocating a raster bitmap; oversized SVG
@@ -5536,7 +5761,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       };
       const inFlightImgDecodes = new _WeakMap<
         object,
-        { src: string; currentSrc: string; srcset: string; promise: Promise<void> }
+        { src: string; currentSrc: string; srcset: string; pictureKey: string; promise: Promise<void> }
       >();
       const inspectBoundedBackingBlob = (backing: Blob, maxBytes: number): Promise<number> => {
         const bytesP = readBoundedBlobForInspect(backing, maxBytes, "HTMLImageElement.decode");
@@ -5842,11 +6067,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       };
       const assertImgSourceUnchanged = (
         img: HTMLImageElement,
-        initial: { src: string; currentSrc: string; srcset: string; targetUrl: string },
+        initial: { src: string; currentSrc: string; srcset: string; targetUrl: string; pictureKey: string },
         validatedUrls: string[],
       ): void => {
         const after = readImgSourceState(img);
-        if (after.src !== initial.src || after.srcset !== initial.srcset) {
+        if (!after.pictureOk || after.src !== initial.src || after.srcset !== initial.srcset || after.pictureKey !== initial.pictureKey) {
           throw new _RangeError("HTMLImageElement.decode source changed during validation.");
         }
         if (after.currentSrc !== "") {
@@ -5871,33 +6096,51 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           if (!this || typeof this !== "object") {
             return _ReflectApply(origDecode, this, []) as Promise<void>;
           }
-          let initial: { src: string; currentSrc: string; srcset: string; complete: boolean; targetUrl: string };
+          let initial: {
+            src: string;
+            currentSrc: string;
+            srcset: string;
+            complete: boolean;
+            targetUrl: string;
+            pictureOk: boolean;
+            pictureSrcsets: string[];
+            pictureKey: string;
+          };
           try {
             initial = readImgSourceState(this);
           } catch {
             return _ReflectApply(origDecode, this, []) as Promise<void>;
           }
+          if (!initial.pictureOk) {
+            return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect <picture> source candidates."));
+          }
           // Coalesce concurrent decode() calls on the same image while its source state is unchanged
           // (entry is cleared immediately on settle so later calls always re-validate fresh bytes).
           const existingDecode = _ReflectApply(_WeakMapGet, inFlightImgDecodes, [this]) as
-            | { src: string; currentSrc: string; srcset: string; promise: Promise<void> }
+            | { src: string; currentSrc: string; srcset: string; pictureKey: string; promise: Promise<void> }
             | undefined;
           if (
             existingDecode &&
             existingDecode.src === initial.src &&
             existingDecode.currentSrc === initial.currentSrc &&
-            existingDecode.srcset === initial.srcset
+            existingDecode.srcset === initial.srcset &&
+            existingDecode.pictureKey === initial.pictureKey
           ) {
             return existingDecode.promise;
           }
 
           const primaryUrl = initial.targetUrl;
-          if (!primaryUrl && !initial.srcset) {
+          if (!primaryUrl && !initial.srcset && initial.pictureSrcsets.length === 0) {
             return _ReflectApply(origDecode, this, []) as Promise<void>;
           }
           // For already-loaded non-data/non-blob images with known intrinsic dimensions and matching src/currentSrc,
           // validate intrinsic dimensions synchronously; pending images (0x0 / !complete) MUST fetch & inspect headers first.
-          if (primaryUrl && initial.complete && (!initial.src || initial.src === primaryUrl || initial.currentSrc === primaryUrl)) {
+          if (
+            primaryUrl &&
+            initial.complete &&
+            initial.pictureSrcsets.length === 0 &&
+            (!initial.src || initial.src === primaryUrl || initial.currentSrc === primaryUrl)
+          ) {
             const lowerPrimary = _ReflectApply(_StringToLowerCase, stripWhatwgUrlControls(primaryUrl), []) as string;
             const isDataOrBlob =
               (_ReflectApply(_StringStartsWith, lowerPrimary, ["data:"]) as boolean) ||
@@ -5925,20 +6168,30 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           };
           addUniqueUrl(primaryUrl);
           addUniqueUrl(initial.src);
-          if (initial.srcset) {
-            let baseUri = "";
-            if (_NodeBaseUriGet) {
-              try {
-                baseUri = _String(_ReflectApply(_NodeBaseUriGet, this, []));
-              } catch {
-                baseUri = "";
-              }
+          let baseUri = "";
+          if ((initial.srcset || initial.pictureSrcsets.length > 0) && _NodeBaseUriGet) {
+            try {
+              baseUri = _String(_ReflectApply(_NodeBaseUriGet, this, []));
+            } catch {
+              baseUri = "";
             }
+          }
+          if (initial.srcset) {
             const candidates = parseSrcsetCandidates(initial.srcset, baseUri);
             if (!candidates) {
               return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect pending srcset image source."));
             }
             for (let i = 0; i < candidates.length; i++) addUniqueUrl(candidates[i]);
+          }
+          for (let pi = 0; pi < initial.pictureSrcsets.length; pi++) {
+            const candidates = parseSrcsetCandidates(initial.pictureSrcsets[pi], baseUri);
+            if (!candidates) {
+              return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect pending <picture> srcset source."));
+            }
+            for (let i = 0; i < candidates.length; i++) addUniqueUrl(candidates[i]);
+            if (urlsToInspect.length > 32) {
+              return _PromiseReject(new _RangeError("HTMLImageElement.decode <picture> source candidate count exceeded limit."));
+            }
           }
           if (urlsToInspect.length === 0) {
             return _ReflectApply(origDecode, this, []) as Promise<void>;
@@ -6022,6 +6275,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             src: initial.src,
             currentSrc: initial.currentSrc,
             srcset: initial.srcset,
+            pictureKey: initial.pictureKey,
             promise: finalPromise,
           };
           _ReflectApply(_WeakMapSet, inFlightImgDecodes, [this, inFlightEntry]);
@@ -8856,9 +9110,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       return function (this: unknown, name: unknown) {
         const nameStr = _String(name);
         const lowerName = _ReflectApply(_StringToLowerCase, nameStr, []) as string;
-        // Block WEBGL_lose_context so untrusted code cannot permanently kill a shared WebGL context
-        // (such as Hydra's persistent canvas context) across sketch resets.
-        if (lowerName === "webgl_lose_context") {
+        // Block WEBGL_lose_context (prevents killing shared contexts across resets) and
+        // WEBGL_shader_pixel_local_storage (whose FBO plane attachments retain GPU textures
+        // past deleteTexture outside standard framebufferTexture2D/multiview tracking).
+        if (lowerName === "webgl_lose_context" || lowerName === "webgl_shader_pixel_local_storage") {
           return null;
         }
         const ext = _ReflectApply(orig, this, [nameStr]);

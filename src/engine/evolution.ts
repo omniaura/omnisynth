@@ -6,7 +6,10 @@ const MAX_GENETIC_POPULATION = 64;
 const MAX_GENETIC_GENERATIONS = 50;
 const MAX_GENETIC_STEP_BUDGET = 262_144;
 export const MAX_EVOLUTION_STEP_BUDGET = 262_144;
-const MAX_LSYSTEM_RULES = 64;
+export const MAX_LSYSTEM_RULES = 64;
+export const MAX_LSYSTEM_RULE_CHARS = 256;
+export const MAX_LSYSTEM_TOTAL_RULE_CHARS = 2048;
+export const MAX_LSYSTEM_AXIOM_CHARS = 512;
 
 export interface EvolutionStepBudget {
   remaining: number;
@@ -145,38 +148,87 @@ export function cellular(steps: Step[], rule = 90, seedMode: "pattern" | "random
  * "+"/"-" = octave up/down for following notes, "." = rest, "[" "]" ignored.
  * Default rules grow a motif into a longer, self-similar line.
  */
-export function lsystem(key: string, scale: string, axiom = "0 2 4 .", rules: Record<string, string> = { "0": "0 2", "2": "4 .", "4": "2 0 +4", ".": ". 0" }, depth = 2, octave = 4, length = 32, duration = "8n"): Step[] {
-  const safeAxiom = typeof axiom === "string" ? axiom.slice(0, 4096) : "0 2 4 .";
+export function lsystem(
+  key: string,
+  scale: string,
+  axiom = "0 2 4 .",
+  rules: Record<string, string> = { "0": "0 2", "2": "4 .", "4": "2 0 +4", ".": ". 0" },
+  depth = 2,
+  octave = 4,
+  length = 32,
+  duration = "8n",
+  budget?: EvolutionStepBudget,
+): Step[] {
+  const safeAxiom = typeof axiom === "string" ? axiom.slice(0, MAX_LSYSTEM_AXIOM_CHARS) : "0 2 4 .";
   const safeRules = rules && typeof rules === "object" && !Array.isArray(rules) ? rules : {};
   const safeDepth = Number.isFinite(depth) ? Math.max(0, Math.min(6, Math.floor(depth))) : 2;
   const safeOctave = Number.isFinite(octave) ? Math.max(0, Math.min(8, Math.floor(octave))) : 4;
   const safeLength = Number.isFinite(length) ? Math.max(1, Math.min(MAX_STEPS, Math.floor(length))) : 32;
-  let s = safeAxiom.trim().replace(/([+-])(?=\d)/g, "$1 ").split(/\s+/).filter(Boolean);
-  const maxSymbols = 4096;
-  // Pre-slice and cache tokenized rules once so huge rule strings cannot trigger O(N * M) splitting inside the rewrite loop.
-  const tokenizedRules = new Map<string, string[]>();
   const ruleKeys = Object.keys(safeRules);
   if (ruleKeys.length > MAX_LSYSTEM_RULES) throw new Error(`at most ${MAX_LSYSTEM_RULES} L-system rules`);
-  for (const rk of ruleKeys) {
-    const rawVal = safeRules[rk];
-    if (typeof rawVal !== "string") continue;
-    const tokens = rawVal.slice(0, maxSymbols).trim().replace(/([+-])(?=\d)/g, "$1 ").split(/\s+/).filter(Boolean).slice(0, maxSymbols);
-    tokenizedRules.set(rk, tokens);
-  }
-  for (let d = 0; d < safeDepth && s.length < maxSymbols; d++) {
-    const next: string[] = [];
-    for (const sym of s) {
-      const replacement = tokenizedRules.get(sym) ?? [sym];
-      const remaining = maxSymbols - next.length;
-      if (replacement.length <= remaining) {
-        for (let i = 0; i < replacement.length; i++) next.push(replacement[i]);
-      } else {
-        for (let i = 0; i < remaining; i++) next.push(replacement[i]);
-        break;
-      }
-      if (next.length >= maxSymbols) break;
+  const chargeBudget = (units: number): boolean => {
+    if (!budget) return true;
+    const cost = Math.max(1, units);
+    if (budget.remaining < cost) {
+      budget.remaining = 0;
+      return false;
     }
-    s = next;
+    budget.remaining -= cost;
+    return true;
+  };
+  let s = safeAxiom.trim().replace(/([+-])(?=\d)/g, "$1 ").split(/\s+/).filter(Boolean);
+  const maxSymbols = 4096;
+  if (s.length > maxSymbols) s = s.slice(0, maxSymbols);
+  // Lazily tokenize only referenced rule keys under per-rule and aggregate character bounds,
+  // and charge both tokenization and rewrite symbol work against EvolutionStepBudget so a
+  // 1-step track cannot run unbounded L-system rewrites every bar.
+  const tokenizedRules = new Map<string, string[]>();
+  let totalRuleCharsTokenized = 0;
+  const getReplacement = (sym: string): string[] | null => {
+    const cached = tokenizedRules.get(sym);
+    if (cached !== undefined) return cached;
+    if (!Object.hasOwn(safeRules, sym)) {
+      const identity = [sym];
+      tokenizedRules.set(sym, identity);
+      return identity;
+    }
+    const rawVal = safeRules[sym];
+    if (typeof rawVal !== "string") {
+      const identity = [sym];
+      tokenizedRules.set(sym, identity);
+      return identity;
+    }
+    const remainingRuleChars = Math.max(0, MAX_LSYSTEM_TOTAL_RULE_CHARS - totalRuleCharsTokenized);
+    const boundedVal = rawVal.slice(0, Math.min(MAX_LSYSTEM_RULE_CHARS, remainingRuleChars));
+    totalRuleCharsTokenized += boundedVal.length;
+    if (!chargeBudget(Math.max(1, boundedVal.length))) return null;
+    const tokens = boundedVal.trim().replace(/([+-])(?=\d)/g, "$1 ").split(/\s+/).filter(Boolean).slice(0, maxSymbols);
+    tokenizedRules.set(sym, tokens);
+    return tokens;
+  };
+  if (chargeBudget(Math.max(1, safeAxiom.length))) {
+    for (let d = 0; d < safeDepth && s.length < maxSymbols; d++) {
+      if (budget && budget.remaining <= 0) break;
+      const next: string[] = [];
+      let budgetExhausted = false;
+      for (const sym of s) {
+        const replacement = getReplacement(sym);
+        if (replacement === null) {
+          budgetExhausted = true;
+          break;
+        }
+        const remaining = maxSymbols - next.length;
+        const take = Math.min(replacement.length, remaining);
+        if (!chargeBudget(Math.max(1, take))) {
+          budgetExhausted = true;
+          break;
+        }
+        for (let i = 0; i < take; i++) next.push(replacement[i]);
+        if (next.length >= maxSymbols) break;
+      }
+      if (next.length > 0) s = next;
+      if (budgetExhausted) break;
+    }
   }
   const notes = scaleNotes(key, scale, safeOctave - 1, safeOctave + 2);
   const degrees = Math.floor(notes.length / 4);
@@ -293,7 +345,7 @@ export function applyOp(steps: Step[], op: EvolveOp, ctx: EvolveContext, budget?
     }
     case "lsystem": {
       // Keep locked steps in place, like the other generators; pad so locks past a short result survive.
-      const generated = lsystem(ctx.key, ctx.scale, op.axiom, op.rules, op.depth ?? 2, op.octave ?? 4, steps.length || 32, ctx.subdivision);
+      const generated = lsystem(ctx.key, ctx.scale, op.axiom, op.rules, op.depth ?? 2, op.octave ?? 4, steps.length || 32, ctx.subdivision, budget);
       return Array.from({ length: Math.max(steps.length, generated.length) }, (_, i) => (steps[i]?.lock ? steps[i] : (generated[i] ?? { rest: true })));
     }
     case "genetic":
@@ -376,9 +428,26 @@ export function parseRules(input: unknown): EvolveRule[] {
       if (typeof opRec.type !== "string" || !VALID_EVOLVE_OP_TYPES.has(opRec.type)) {
         throw new Error(`rule ${i}: unknown evolve op "${String(opRec.type)}"`);
       }
-      if (opRec.type === "lsystem" && opRec.rules && typeof opRec.rules === "object" && !Array.isArray(opRec.rules)) {
-        if (Object.keys(opRec.rules as Record<string, unknown>).length > MAX_LSYSTEM_RULES) {
-          throw new Error(`rule ${i}: at most ${MAX_LSYSTEM_RULES} L-system rules`);
+      if (opRec.type === "lsystem") {
+        if (typeof opRec.axiom === "string" && opRec.axiom.length > MAX_LSYSTEM_AXIOM_CHARS) {
+          throw new Error(`rule ${i}: L-system axiom exceeds ${MAX_LSYSTEM_AXIOM_CHARS} characters`);
+        }
+        if (opRec.rules && typeof opRec.rules === "object" && !Array.isArray(opRec.rules)) {
+          const entries = Object.entries(opRec.rules as Record<string, unknown>);
+          if (entries.length > MAX_LSYSTEM_RULES) {
+            throw new Error(`rule ${i}: at most ${MAX_LSYSTEM_RULES} L-system rules`);
+          }
+          let totalRuleChars = 0;
+          for (const [rk, rv] of entries) {
+            if (typeof rv !== "string") continue;
+            if (rv.length > MAX_LSYSTEM_RULE_CHARS) {
+              throw new Error(`rule ${i}: L-system rule "${rk}" exceeds ${MAX_LSYSTEM_RULE_CHARS} characters`);
+            }
+            totalRuleChars += rv.length;
+            if (totalRuleChars > MAX_LSYSTEM_TOTAL_RULE_CHARS) {
+              throw new Error(`rule ${i}: L-system rules exceed ${MAX_LSYSTEM_TOTAL_RULE_CHARS} total characters`);
+            }
+          }
         }
       }
     }

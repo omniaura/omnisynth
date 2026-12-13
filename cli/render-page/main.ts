@@ -381,12 +381,15 @@ function init(): Promise<void> {
       typeof proto.seed === "function"
         ? (proto.seed as (this: StrudelPattern, seed: number) => StrudelPattern)
         : null;
-    // Re-assert and seal Pattern/State/Hap/TimeSpan/Fraction prototypes after soundfont registration
-    // so untrusted code cannot poison `.seed()`, `.voicing()`, `.withValue()`, `.p()`, or `.cpm()`.
+    // Re-assert and seal Pattern/State/Hap/TimeSpan/Fraction prototypes AND lock all allowed
+    // Strudel scope globals on `globalThis`/`strudelScope` after soundfont registration so
+    // untrusted code cannot poison `.seed()`, `.voicing()`, `.withValue()`, `.p()`, `.cpm()`,
+    // or global helpers (`s`, `note`, `stack`, `setcps`, etc.) across reused render-page calls.
     lockdownStrudelPatternPrototype(proto, { sealAll: true });
     lockdownStrudelScope({
       patternProto: proto,
       sealPatternProto: true,
+      lockScopeGlobals: true,
       extraSealedProtos: [
         core.State?.prototype,
         core.Hap?.prototype,

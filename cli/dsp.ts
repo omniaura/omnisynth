@@ -104,7 +104,10 @@ export function integratedLoudness(channels: Float32Array[], sampleRate: number)
     let nextLoEnd = block;
     let nextHiStart = 0;
     for (let i = 0; i < frames; i++) {
-      const x = c[i];
+      // Clamp extreme finite float32 samples (e.g. 3.4e38) before K-weighting so the +4 dB
+      // high-shelf stage cannot overflow float32 into Infinity and produce NaN in the HP filter.
+      const raw = c[i];
+      const x = Number.isFinite(raw) ? (raw > 1e12 ? 1e12 : raw < -1e12 ? -1e12 : raw) : 0;
       const sy = shelf.b0 * x + shelf.b1 * sx1 + shelf.b2 * sx2 - shelf.a1 * sy1 - shelf.a2 * sy2;
       sx2 = sx1;
       sx1 = x;
@@ -155,7 +158,17 @@ export function integratedLoudness(channels: Float32Array[], sampleRate: number)
 
 export function samplePeak(channels: Float32Array[]): number {
   let peak = 0;
-  for (const c of channels) for (let i = 0; i < c.length; i++) peak = Math.max(peak, Math.abs(c[i]));
+  for (const c of channels) {
+    for (let i = 0; i < c.length; i++) {
+      const s = c[i];
+      if (!Number.isFinite(s)) {
+        if (!Number.isNaN(s)) return Infinity;
+        continue;
+      }
+      const a = Math.abs(s);
+      if (a > peak) peak = a;
+    }
+  }
   return peak;
 }
 
@@ -185,7 +198,19 @@ export function applyFades(channels: Float32Array[], sampleRate: number, fadeIn:
 }
 
 export function applyGain(channels: Float32Array[], gain: number): void {
-  for (const c of channels) for (let i = 0; i < c.length; i++) c[i] *= gain;
+  if (!Number.isFinite(gain)) return;
+  const MAX_FINITE_F32 = 1e30;
+  for (const c of channels) {
+    for (let i = 0; i < c.length; i++) {
+      const s = c[i];
+      if (!Number.isFinite(s)) {
+        c[i] = 0;
+        continue;
+      }
+      const v = s * gain;
+      c[i] = v > MAX_FINITE_F32 ? MAX_FINITE_F32 : v < -MAX_FINITE_F32 ? -MAX_FINITE_F32 : v;
+    }
+  }
 }
 
 /**
@@ -204,7 +229,9 @@ export function limit(channels: Float32Array[], sampleRate: number, ceilingDb = 
   // instead of five full-length typed arrays (5x decoded PCM on mono inputs).
   const cap = look + 3;
   const envCap = look + 1;
-  const needRing = new Float32Array(cap);
+  // Use Float64Array so extreme finite peaks (up to ~3.4e38) never underflow `ceiling / p` to 0
+  // and turn `Infinity * 0` into `NaN` or `-toDb(0)` into `Infinity`.
+  const needRing = new Float64Array(cap);
   const dq = new Int32Array(cap);
   const envRing = new Float64Array(envCap);
   let dqHead = 0;
@@ -216,7 +243,12 @@ export function limit(channels: Float32Array[], sampleRate: number, ceilingDb = 
     if (j < frames) {
       let p = 0;
       for (const c of channels) {
-        const a = Math.abs(c[j]);
+        const s = c[j];
+        if (!Number.isFinite(s)) {
+          c[j] = 0;
+          continue;
+        }
+        const a = Math.abs(s);
         if (a > p) p = a;
       }
       const needJ = p > ceiling ? ceiling / p : 1;
@@ -252,20 +284,29 @@ export function limit(channels: Float32Array[], sampleRate: number, ceilingDb = 
         acc += g;
       }
       const gain = acc / Math.min(i + 1, look + 1);
-      maxReduction = Math.max(maxReduction, -toDb(gain));
+      if (gain > 0) maxReduction = Math.max(maxReduction, -toDb(gain));
       if (envelope) envelope[i] *= gain;
       let peak = 0;
       for (const c of channels) {
-        c[i] *= gain;
+        const s = c[i];
+        if (!Number.isFinite(s)) {
+          c[i] = 0;
+          continue;
+        }
+        const scaled = s * gain;
+        c[i] = Number.isFinite(scaled) ? scaled : Math.sign(s) * ceiling;
         const a = Math.abs(c[i]);
         if (a > peak) peak = a;
       }
       // Guard against residual overs from the release smoothing.
       if (peak > ceiling) {
         const correction = (ceiling / peak) * (1 - 1e-7);
-        maxReduction = Math.max(maxReduction, -toDb(gain * correction));
+        if (gain * correction > 0) maxReduction = Math.max(maxReduction, -toDb(gain * correction));
         if (envelope) envelope[i] *= correction;
-        for (const c of channels) c[i] *= correction;
+        for (const c of channels) {
+          const scaled = c[i] * correction;
+          c[i] = Number.isFinite(scaled) ? scaled : Math.sign(c[i]) * ceiling;
+        }
       }
     }
   }

@@ -1603,6 +1603,20 @@ test("Pass 37: Hydra guardedGlslOut defeats transforms getter TOCTOU and wrapUnt
     synth.osc(seqArr).out(outputs[0]);
     outputs[0].tick({ time: 1, bpm: 120, resolution: [64, 64] });
     assert.equal(leakedFromEase, false, "array-utils _ease return valueOf() must execute with hostOutputResourceDepth === 0");
+
+    // 3. Proxy-wrapped array with NaN length returned from a callback must fail closed (RangeError).
+    let nanLenThrew = false;
+    const origWarn = console.warn;
+    console.warn = (msg, err) => {
+      if (err instanceof RangeError) nanLenThrew = true;
+    };
+    try {
+      synth.osc(() => new Proxy([1, 2], { get(t, p, r) { return p === "length" ? NaN : Reflect.get(t, p, r); } })).out(outputs[0]);
+      outputs[0].tick({ time: 1, bpm: 120, resolution: [64, 64] });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.equal(nanLenThrew, true, "Proxy array with NaN length must fail closed with RangeError");
     console.log("HYDRA_PASS37_OK");
   `;
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });

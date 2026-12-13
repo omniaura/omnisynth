@@ -854,7 +854,7 @@ export function hardenHydraRuntime(
     }
     if (_isArray(val) || _isArrayBufferView(val)) {
       const len = (val as ArrayLike<unknown>).length;
-      if (typeof len !== "number" || len > MAX_HYDRA_UNIFORM_ARRAY_LEN) {
+      if (typeof len !== "number" || len < 0 || len > MAX_HYDRA_UNIFORM_ARRAY_LEN || len % 1 !== 0) {
         throw new _RangeError(`Hydra uniform array exceeds maximum ${MAX_HYDRA_UNIFORM_ARRAY_LEN} elements.`);
       }
       const copy: number[] = [];

@@ -1948,13 +1948,15 @@ export function inspectEncodedImageDimensions(
             }
             return true;
           }
-          // ISO/IEC 23008-12 §6.6.2.4.2 ImageOverlay: version(1), flags(1), canvas_fill_value(4x u16 = 8B), output_width/height (2B or 4B each).
+          // ISO/IEC 23008-12 §6.6.2.4.2 ImageOverlay (`iovl`):
+          // version(u8) + flags(u8) + canvas_fill_value(always 4x u16 = 8B, fixed regardless of flags & 1)
+          // followed by output_width & output_height using FieldLength = ((flags & 1) + 1) * 16 (2B or 4B each).
           if (len < 14 || buf[start] !== 0) return false;
           const fieldLen32 = (buf[start + 1] & 1) !== 0;
           if (fieldLen32) {
-            if (len < 26) return false;
-            const ow = imgU32be(buf, start + 18);
-            const oh = imgU32be(buf, start + 22);
+            if (len < 18) return false;
+            const ow = imgU32be(buf, start + 10);
+            const oh = imgU32be(buf, start + 14);
             if (ow < 1 || oh < 1) return false;
             maxW = _MathMax(maxW, ow);
             maxH = _MathMax(maxH, oh);

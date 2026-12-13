@@ -9443,7 +9443,12 @@ test("Pass 37: Worklet for-of LHS/escaped-await-using lexer, ID3v2 0xFF & MP4 es
       assert.ok(Number.isFinite(ch[i]), `master output sample ${i} must remain finite`);
     }
   }
-  assert.ok(Number.isFinite(softClip([new Float32Array([Infinity, -Infinity, NaN, 2.0])], -3, -1)));
+  const scGains = [new Float32Array([1, 1, 1, 1])];
+  assert.ok(Number.isFinite(softClip([new Float32Array([Infinity, -Infinity, NaN, 2.0])], -3, -1, scGains)));
+  assert.equal(scGains[0][0], 0, "softClip must zero stem gain for +Infinity sample");
+  assert.equal(scGains[0][1], 0, "softClip must zero stem gain for -Infinity sample");
+  assert.equal(scGains[0][2], 0, "softClip must zero stem gain for NaN sample");
+  assert.ok(scGains[0][3] > 0 && scGains[0][3] < 1, "softClip must preserve attenuated stem gain for clipped finite sample");
 
   const pSim = simulatePhone(mkSpiked(), sr, "iphone");
   assert.ok(Number.isFinite(pSim.compressorDb), `simulatePhone compressorDb must be finite, got ${pSim.compressorDb}`);

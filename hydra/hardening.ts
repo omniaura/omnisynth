@@ -803,13 +803,20 @@ export function hardenHydraRuntime(
                   const inputDefault = inputRec.default;
                   if (
                     typeof inputName !== "string" ||
+                    inputName.length > MAX_HYDRA_INPUT_DEFAULT_STR ||
+                    !(_ReflectApply(_RegExpTest, SAFE_GLSL_IDENT_RE, [inputName]) as boolean) ||
+                    (_ReflectApply(_SetHas, UNSAFE_HYDRA_KEYS, [inputName]) as boolean) ||
                     typeof inputType !== "string" ||
+                    !(_ReflectApply(_SetHas, ALLOWED_HYDRA_INPUT_TYPES, [inputType]) as boolean) ||
                     (inputDefault !== undefined &&
                       typeof inputDefault !== "string" &&
                       typeof inputDefault !== "number" &&
                       typeof inputDefault !== "boolean")
                   ) {
                     throw new _TypeError("Hydra transform input descriptor has invalid fields.");
+                  }
+                  if (typeof inputDefault === "string" && inputDefault.length > MAX_HYDRA_INPUT_DEFAULT_STR) {
+                    throw new _RangeError(`Hydra transform input default exceeds ${MAX_HYDRA_INPUT_DEFAULT_STR} characters.`);
                   }
                   safeInputs[ii] = _ObjectFreeze({ name: inputName, type: inputType, default: inputDefault });
                 }

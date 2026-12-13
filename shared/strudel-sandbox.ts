@@ -788,7 +788,11 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
 
   if (opts.silentWriteGlobals) {
     for (let i = 0; i < opts.silentWriteGlobals.length; i++) {
-      lockReadOnlySilentWrite(target, opts.silentWriteGlobals[i]);
+      const name = opts.silentWriteGlobals[i];
+      lockReadOnlySilentWrite(target, name);
+      if (scopeObj && typeof scopeObj === "object") {
+        lockReadOnlySilentWrite(scopeObj as Record<string, unknown>, name);
+      }
     }
   }
 

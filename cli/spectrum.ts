@@ -640,7 +640,10 @@ export function detectOnsets(x: Float32Array, sampleRate: number, opts: { minRis
     const mid = floor + (peak - floor) / 2;
     let j = i;
     while (j > i - floorSteps && db[j - 1] >= mid) j--;
-    if (onsets.length >= maxOnsets) break;
+    if (onsets.length >= maxOnsets) {
+      console.warn(`detectOnsets: results truncated at ${maxOnsets} onsets`);
+      break;
+    }
     onsets.push({ t: j / 1000 + 0.001, riseDb: round(peak - floor, 1), peakDb: round(peak, 1) });
     last = i;
     // Skip to the attack peak so the same rise does not retrigger.

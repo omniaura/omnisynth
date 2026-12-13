@@ -442,8 +442,6 @@ const initialization = initStrudel({
   bootstrappingRepl = true;
   try {
     await evaluate("silence", false);
-  } catch {
-    /* ignore bootstrap failure; lockdown still proceeds */
   } finally {
     bootstrappingRepl = false;
   }

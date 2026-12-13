@@ -7636,27 +7636,37 @@ test("sandbox guards block CSSStyleProperties shadowing, Blob/Path2D newTarget T
       if (origSpecies) Object.defineProperty(Promise, Symbol.species, origSpecies);
     }
 
-    // 9. Worklet addModule refunds confirmed native rejections while resisting Promise.prototype tampering.
+    // 9. Worklet addModule refunds pre-invocation failures, commits once native addModule runs
+    // (so throwing worklets with side effects cannot refund slots), and resists Promise.prototype tampering.
     const { createWorkletModuleAnalyzer, installWorkletAddModuleGuard } = await import(${JSON.stringify(workletUrl)});
     let nativeAddCalls = 0;
-    let shouldRejectNative = true;
+    let shouldFailFetch = true;
+    let shouldRejectNative = false;
     class FakeWorklet {
       addModule() {
         nativeAddCalls++;
-        return shouldRejectNative ? Promise.reject(new SyntaxError("bad worklet")) : Promise.resolve();
+        return shouldRejectNative ? Promise.reject(new Error("post-side-effect throw")) : Promise.resolve();
       }
     }
     globalThis.Worklet = FakeWorklet;
-    globalThis.fetch = async () => new Response("registerProcessor('p', class {});", { status: 200, headers: { "content-type": "text/javascript" } });
-    installWorkletAddModuleGuard(createWorkletModuleAnalyzer, { maxModules: 2, label: "test" });
+    globalThis.fetch = async () =>
+      shouldFailFetch
+        ? new Response("not-js", { status: 200, headers: { "content-type": "text/plain" } })
+        : new Response("registerProcessor('p', class {});", { status: 200, headers: { "content-type": "text/javascript" } });
+    installWorkletAddModuleGuard(createWorkletModuleAnalyzer, { maxModules: 3, label: "test" });
     const w = new FakeWorklet();
-    // Repeated confirmed native rejections must refund module slots so later valid loads still succeed.
+    // Pre-invocation failures (non-JS MIME) must refund slots so later valid loads still succeed.
     for (let i = 0; i < 4; i++) {
-      await assert.rejects(() => w.addModule("data:text/javascript,export%20const%20x=1;"), /bad worklet/);
+      await assert.rejects(() => w.addModule("data:text/javascript,export%20const%20x=1;"), /non-JavaScript MIME/i);
     }
-    assert.equal(nativeAddCalls, 4);
+    assert.equal(nativeAddCalls, 0);
+    // Post-invocation native rejection must NOT refund slots (prevents throw-after-side-effect cap bypass).
+    shouldFailFetch = false;
+    shouldRejectNative = true;
+    await assert.rejects(() => w.addModule("data:text/javascript,export%20const%20x=1;"), /post-side-effect throw/);
+    assert.equal(nativeAddCalls, 1);
+    // Tampering Promise.prototype.{constructor,then} still cannot bypass remaining 2 slots.
     shouldRejectNative = false;
-    nativeAddCalls = 0;
     const origPromiseThen = Promise.prototype.then;
     const origPromiseCtor = Promise.prototype.constructor;
     Promise.prototype.constructor = function () {};
@@ -7667,7 +7677,7 @@ test("sandbox guards block CSSStyleProperties shadowing, Blob/Path2D newTarget T
       for (let i = 0; i < 4; i++) {
         await new Promise((r) => origPromiseThen.call(w.addModule("data:text/javascript,export%20const%20x=1;"), r, r));
       }
-      assert.equal(nativeAddCalls, 2, "tampering Promise.prototype must not bypass MAX_WORKLET_MODULES");
+      assert.equal(nativeAddCalls, 3, "tampering Promise.prototype or throwing after eval must not bypass MAX_WORKLET_MODULES");
     } finally {
       Promise.prototype.constructor = origPromiseCtor;
       Promise.prototype.then = origPromiseThen;

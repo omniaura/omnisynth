@@ -1522,9 +1522,6 @@ export function installWorkletAddModuleGuard(
   if (!addDesc || typeof addDesc.value !== "function" || addDesc.configurable === false) return;
 
   const _ReflectApply = Reflect.apply;
-  const _ReflectDeleteProperty = Reflect.deleteProperty;
-  const _Promise = Promise;
-  const _PromiseThen = Promise.prototype.then;
   const _SymbolIterator = Symbol.iterator;
   const _Set = Set;
   const _SetHas = Set.prototype.has;
@@ -1773,8 +1770,6 @@ export function installWorkletAddModuleGuard(
     activeWorkletLoads++;
     let reservedModules = 0;
     let committed = false;
-    let nativeAddCalled = false;
-    let nativeAddRejected = false;
     const createdBlobUrls: Record<number, string> = _ObjectCreate(null);
     let createdBlobCount = 0;
     const makeJsBlobUrl = (src: string): string => {
@@ -1943,62 +1938,19 @@ export function installWorkletAddModuleGuard(
       const preludeUrl = makeJsBlobUrl(preludeSource);
       const shimUrl = makeJsBlobUrl(`import ${_JSONStringify(preludeUrl)};\nimport ${_JSONStringify(entryBlobUrl)};\n`);
 
-      // Attach to native addModule()'s returned Promise using captured Promise.prototype.then
-      // with own `constructor: undefined` shadowed so ECMA-262 SpeciesConstructor bypasses
-      // hostile Promise.prototype.{constructor,then} and Promise[Symbol.species] tampering.
-      // Only a confirmed native rejection (or synchronous throw before invocation) refunds
-      // `reservedModules`; a successful native load or ambiguous interception never rolls back.
+      // Commit `reservedModules` as soon as native `addModule()` is invoked: once Chromium begins
+      // evaluating the shim/graph, dependencies or top-level code may already have registered
+      // processors or retained worklet memory even if the module later throws and rejects, and
+      // hostile Promise.prototype interception cannot roll the counter back. Pre-invocation
+      // failures (fetch/size/MIME/analysis errors) still refund `reservedModules` in `finally`.
       const addPromise = forwardOptions === undefined
         ? _ReflectApply(origAdd, this, [shimUrl])
         : _ReflectApply(origAdd, this, [shimUrl, forwardOptions]);
-      nativeAddCalled = true;
       committed = true;
-      const settled = new _Promise<void>((resolve, reject) => {
-        let shadowed = false;
-        let attached = false;
-        try {
-          if (addPromise && typeof addPromise === "object") {
-            _ObjectDefineProperty(addPromise, "constructor", {
-              value: undefined,
-              configurable: true,
-              writable: true,
-              enumerable: false,
-            });
-            shadowed = true;
-          }
-          _ReflectApply(_PromiseThen, addPromise, [
-            (val: void) => {
-              committed = true;
-              resolve(val);
-            },
-            (err: unknown) => {
-              nativeAddRejected = true;
-              reject(err);
-            },
-          ]);
-          attached = true;
-        } catch (err) {
-          // Non-Promise return or non-extensible exotic object: fail closed (do not refund).
-          committed = true;
-          reject(err);
-        } finally {
-          if (shadowed) {
-            try {
-              _ReflectDeleteProperty(addPromise, "constructor");
-            } catch {
-              /* ignore */
-            }
-          }
-        }
-        if (!attached) {
-          committed = true;
-        }
-      });
-      const result = await settled;
-      return result;
+      return await addPromise;
     } finally {
       activeWorkletLoads--;
-      if (nativeAddRejected || (!committed && !nativeAddCalled)) {
+      if (!committed) {
         loadedWorklets -= reservedModules;
       }
       for (let i = 0; i < createdBlobCount; i++) {

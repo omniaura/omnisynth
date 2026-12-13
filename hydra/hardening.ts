@@ -172,10 +172,11 @@ export function hardenHydraRuntime(
     typeof hydra.tick === "function"
       ? (_ReflectApply(_FunctionBind, hydra.tick, [hydra]) as (dt: number) => unknown)
       : null;
-  // Private depth counter granting host-only access to o0..o3.{fbos,positionBuffer,attributes}
-  // and o0..o3.{getCurrent,getTexture} during Output.prototype.{render,tick,resize} and host ticks.
-  // Untrusted callbacks (synth.update, synth.afterUpdate, dynamic uniform functions) zero this
-  // counter while executing so sketches can never obtain callable regl FBO/buffer/texture handles.
+  // Private depth counter granting host-only access to o0..o3.{fbos,positionBuffer,attributes},
+  // o0..o3.{getCurrent,getTexture}, and s0..s3.{tex,getTexture,regl.texture} during Output/Source
+  // host operations and host ticks. Untrusted callbacks (synth.update, synth.afterUpdate, dynamic
+  // uniform functions) zero this counter while executing so sketches can never obtain callable regl
+  // FBO/buffer/texture handles.
   let hostOutputResourceDepth = 0;
   const wrapUntrustedCallback = (fn: (...args: unknown[]) => unknown): ((...args: unknown[]) => unknown) =>
     function wrappedHydraUserCallback(this: unknown, ...args: unknown[]) {
@@ -329,8 +330,29 @@ export function hardenHydraRuntime(
     hardenRegl((synth[`o${i}`] as { regl?: unknown } | undefined)?.regl);
   }
 
+  const lockSourceTexture = (tex: unknown): void => {
+    if (!tex || (typeof tex !== "object" && typeof tex !== "function")) return;
+    lockDisabledMethod(tex as object, "destroy");
+    lockExistingMethod(tex as object, "_texture");
+  };
+
+  // Back s0..s3 mutable fields (`src`, `tex`, `dynamic`) with private WeakMap slots, gate
+  // `s0..s3.{tex,getTexture,regl.texture}` behind `hostOutputResourceDepth` so untrusted sketches
+  // can never obtain callable regl texture handles, and lock `regl`, `label`, and `canvases`.
+  const sourceSrcMap = new _WeakMap<object, unknown>();
+  const sourceTexMap = new _WeakMap<object, unknown>();
+  const sourceDynamicMap = new _WeakMap<object, boolean>();
+  const sourceCanvasesMap = new _WeakMap<object, Record<string, unknown>>();
+  const sourceTextureCreators = new _WeakMap<object, (o: unknown) => unknown>();
+  const hardenedSources = new _WeakSet<object>();
+  for (let i = 0; i < 4; i++) {
+    const s = synth[`s${i}`];
+    if (s && typeof s === "object") _ReflectApply(_WeakSetAdd, hardenedSources, [s]);
+  }
+
   // Wrap HydraSource.prototype.clear so a malicious `sN.src` (e.g. throwing `srcObject.getTracks`)
-  // can never abort source clearing during sketch resets.
+  // can never abort source clearing during sketch resets, and never exposes host resource depth
+  // to user-controlled `src.srcObject` getters.
   const origSourceClearDesc = sourceProto ? resolvePrototypeDataDescriptor(sourceProto, "clear") : null;
   const origSourceClear =
     origSourceClearDesc && typeof origSourceClearDesc.value === "function"
@@ -339,19 +361,32 @@ export function hardenHydraRuntime(
   let safeSourceClear: ((this: { src?: unknown; tex?: unknown; regl?: { texture?: (o: unknown) => unknown } }) => void) | null = null;
   if (origSourceClear) {
     safeSourceClear = function clear(this: { src?: unknown; tex?: unknown; regl?: { texture?: (o: unknown) => unknown } }) {
+      if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, hardenedSources, [this])) {
+        throw new _TypeError("Hydra source.clear() requires a valid Hydra source.");
+      }
+      const savedDepth = hostOutputResourceDepth;
+      hostOutputResourceDepth = 0;
       try {
-        _ReflectApply(origSourceClear, this, []);
+        const curSrc = _ReflectApply(_WeakMapGet, sourceSrcMap, [this]) as { srcObject?: { getTracks?: () => Array<{ stop?: () => void }> } } | null | undefined;
+        if (curSrc && typeof curSrc === "object" && curSrc.srcObject && typeof curSrc.srcObject.getTracks === "function") {
+          const tracks = curSrc.srcObject.getTracks();
+          if (_isArray(tracks)) {
+            for (let ti = 0; ti < tracks.length; ti++) {
+              if (tracks[ti] && typeof tracks[ti].stop === "function") tracks[ti].stop!();
+            }
+          }
+        }
       } catch {
-        try {
-          this.src = null;
-        } catch {
-          /* ignore poisoned src setter */
-        }
-        if (capturedReglTexture) {
-          this.tex = capturedReglTexture({ shape: [1, 1] });
-        } else if (this.regl && typeof this.regl.texture === "function") {
-          this.tex = this.regl.texture({ shape: [1, 1] });
-        }
+        /* ignore poisoned srcObject getter */
+      } finally {
+        hostOutputResourceDepth = savedDepth;
+      }
+      _ReflectApply(_WeakMapSet, sourceSrcMap, [this, null]);
+      const mkTex = (_ReflectApply(_WeakMapGet, sourceTextureCreators, [this]) as ((o: unknown) => unknown) | undefined) ?? capturedReglTexture;
+      if (mkTex) {
+        const freshTex = mkTex({ shape: [1, 1] });
+        lockSourceTexture(freshTex);
+        _ReflectApply(_WeakMapSet, sourceTexMap, [this, freshTex]);
       }
     };
   }
@@ -363,6 +398,109 @@ export function hardenHydraRuntime(
         writable: false,
         enumerable: clearDesc.enumerable ?? false,
         value: safeSourceClear,
+      });
+    }
+  }
+  if (sourceProto && sourceProto !== Object.prototype) {
+    const srcGetTexDesc = _ObjectGetOwnPropertyDescriptor(sourceProto, "getTexture");
+    if (srcGetTexDesc && typeof srcGetTexDesc.value === "function" && srcGetTexDesc.configurable !== false) {
+      _ObjectDefineProperty(sourceProto, "getTexture", {
+        configurable: false,
+        writable: false,
+        enumerable: srcGetTexDesc.enumerable ?? false,
+        value(this: object) {
+          if (hostOutputResourceDepth <= 0) {
+            throw new _Error("Hydra source.getTexture() cannot be called directly in this sandboxed frame.");
+          }
+          return _ReflectApply(_WeakMapGet, sourceTexMap, [this]);
+        },
+      });
+    }
+    const srcInitDesc = _ObjectGetOwnPropertyDescriptor(sourceProto, "init");
+    if (srcInitDesc && typeof srcInitDesc.value === "function" && srcInitDesc.configurable !== false) {
+      _ObjectDefineProperty(sourceProto, "init", {
+        configurable: false,
+        writable: false,
+        enumerable: srcInitDesc.enumerable ?? false,
+        value(this: object, opts: unknown, params?: unknown) {
+          if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, hardenedSources, [this])) {
+            throw new _TypeError("Hydra source.init() requires a valid Hydra source.");
+          }
+          if (!opts || typeof opts !== "object") {
+            throw new _TypeError("Hydra source.init() options must be an object.");
+          }
+          const savedDepth = hostOutputResourceDepth;
+          hostOutputResourceDepth = 0;
+          try {
+            const optsRec = opts as Record<string, unknown>;
+            const hasSrc = "src" in optsRec;
+            const srcVal = hasSrc ? optsRec.src : undefined;
+            const hasDynamic = "dynamic" in optsRec;
+            const dynamicVal = hasDynamic ? Boolean(optsRec.dynamic) : undefined;
+            const cleanParams: Record<string, unknown> = {};
+            if (params && typeof params === "object" && !_isArray(params)) {
+              const pKeys = _ObjectKeys(params as Record<string, unknown>);
+              for (let pi = 0; pi < pKeys.length; pi++) {
+                const pk = pKeys[pi];
+                if (_ReflectApply(_SetHas, UNSAFE_HYDRA_KEYS, [pk]) as boolean) continue;
+                cleanParams[pk] = (params as Record<string, unknown>)[pk];
+              }
+            }
+            if (hasSrc) {
+              _ReflectApply(_WeakMapSet, sourceSrcMap, [this, srcVal]);
+              const mkTex = (_ReflectApply(_WeakMapGet, sourceTextureCreators, [this]) as ((o: unknown) => unknown) | undefined) ?? capturedReglTexture;
+              if (mkTex) {
+                const nextTex = mkTex({ data: srcVal, ...cleanParams });
+                lockSourceTexture(nextTex);
+                _ReflectApply(_WeakMapSet, sourceTexMap, [this, nextTex]);
+              }
+            }
+            if (hasDynamic) {
+              _ReflectApply(_WeakMapSet, sourceDynamicMap, [this, Boolean(dynamicVal)]);
+            }
+            return undefined;
+          } finally {
+            hostOutputResourceDepth = savedDepth;
+          }
+        },
+      });
+    }
+    const srcTickDesc = _ObjectGetOwnPropertyDescriptor(sourceProto, "tick");
+    if (srcTickDesc && typeof srcTickDesc.value === "function" && srcTickDesc.configurable !== false) {
+      _ObjectDefineProperty(sourceProto, "tick", {
+        configurable: false,
+        writable: false,
+        enumerable: srcTickDesc.enumerable ?? false,
+        value(this: object) {
+          const savedDepth = hostOutputResourceDepth;
+          hostOutputResourceDepth = 0;
+          try {
+            const src = _ReflectApply(_WeakMapGet, sourceSrcMap, [this]) as
+              | { videoWidth?: unknown; videoHeight?: unknown; width?: unknown; height?: unknown }
+              | null
+              | undefined;
+            const dyn = _ReflectApply(_WeakMapGet, sourceDynamicMap, [this]) as boolean | undefined;
+            if (!src || dyn !== true) return;
+            const tex = _ReflectApply(_WeakMapGet, sourceTexMap, [this]) as
+              | { width?: unknown; height?: unknown; resize?: (w: unknown, h: unknown) => void; subimage?: (s: unknown) => void }
+              | null
+              | undefined;
+            if (!tex || (typeof tex !== "object" && typeof tex !== "function")) return;
+            const vw = src.videoWidth;
+            if (vw && vw !== tex.width && typeof tex.resize === "function") {
+              tex.resize(vw, src.videoHeight);
+            }
+            const w = src.width;
+            if (w && w !== tex.width && typeof tex.resize === "function") {
+              tex.resize(w, src.height);
+            }
+            if (typeof tex.subimage === "function") {
+              tex.subimage(src);
+            }
+          } finally {
+            hostOutputResourceDepth = savedDepth;
+          }
+        },
       });
     }
   }
@@ -390,33 +528,36 @@ export function hardenHydraRuntime(
     }
   }
 
-  for (const method of ["clear", "tick", "getTexture"]) {
+  for (const method of ["clear", "tick", "getTexture", "init"]) {
     if (sourceProto && sourceProto !== Object.prototype) lockOwnOrInheritedMethod(sourceProto, null, method);
     for (let i = 0; i < 4; i++) {
       lockOwnOrInheritedMethod(synth[`s${i}`] as object | undefined, sourceProto, method);
     }
   }
-  // Back s0..s3 mutable fields (`src`, `tex`, `dynamic`) with private WeakMap slots and lock
-  // `regl`, `label`, and `canvases` so untrusted sketches cannot install persistent getters/setters.
-  const sourceSrcMap = new _WeakMap<object, unknown>();
-  const sourceTexMap = new _WeakMap<object, unknown>();
-  const sourceDynamicMap = new _WeakMap<object, boolean>();
-  const sourceCanvasesMap = new _WeakMap<object, Record<string, unknown>>();
   for (let i = 0; i < 4; i++) {
     const srcObj = synth[`s${i}`] as Record<string, unknown> | undefined;
     if (!srcObj || typeof srcObj !== "object") continue;
-    // Replace sN.regl with a frozen non-callable texture-only facade so untrusted sketches
-    // cannot invoke regl(...) directly through s0..s3.regl to bypass Output.prototype.render limits.
+    // Replace sN.regl with a frozen non-callable facade whose `texture()` is host-gated so untrusted
+    // sketches cannot invoke regl(...) or mint/obtain callable regl texture handles directly.
     const srcOrigRegl = srcObj.regl as { texture?: (o: unknown) => unknown } | undefined;
     const srcTextureFn =
       srcOrigRegl && typeof srcOrigRegl.texture === "function"
         ? (_ReflectApply(_FunctionBind, srcOrigRegl.texture, [srcOrigRegl]) as (o: unknown) => unknown)
         : capturedReglTexture;
     if (srcTextureFn) {
+      _ReflectApply(_WeakMapSet, sourceTextureCreators, [srcObj, srcTextureFn]);
       const reglDesc = _ObjectGetOwnPropertyDescriptor(srcObj, "regl");
       if (!reglDesc || reglDesc.configurable !== false) {
+        const gatedSrcTexture = function gatedSourceTexture(this: unknown, o: unknown) {
+          if (hostOutputResourceDepth <= 0) {
+            throw new _Error("Hydra source.regl.texture() cannot be called directly in this sandboxed frame.");
+          }
+          const tex = srcTextureFn(o);
+          lockSourceTexture(tex);
+          return tex;
+        };
         const restrictedSrcRegl = _ObjectFreeze({
-          texture: srcTextureFn,
+          texture: gatedSrcTexture,
           ...(srcOrigRegl && typeof (srcOrigRegl as { clear?: unknown }).clear === "function"
             ? { clear: _ReflectApply(_FunctionBind, (srcOrigRegl as { clear: (...a: unknown[]) => unknown }).clear, [srcOrigRegl]) }
             : {}),
@@ -433,6 +574,7 @@ export function hardenHydraRuntime(
     }
     lockExistingMethod(srcObj, "label");
     _ReflectApply(_WeakMapSet, sourceSrcMap, [srcObj, srcObj.src ?? null]);
+    lockSourceTexture(srcObj.tex);
     _ReflectApply(_WeakMapSet, sourceTexMap, [srcObj, srcObj.tex]);
     _ReflectApply(_WeakMapSet, sourceDynamicMap, [srcObj, Boolean(srcObj.dynamic ?? true)]);
     const cleanCanvases = _ObjectCreate(null) as Record<string, unknown>;
@@ -450,9 +592,26 @@ export function hardenHydraRuntime(
         },
       });
     }
+    const texDesc = _ObjectGetOwnPropertyDescriptor(srcObj, "tex");
+    if (!texDesc || texDesc.configurable !== false) {
+      _ObjectDefineProperty(srcObj, "tex", {
+        configurable: false,
+        enumerable: true,
+        get(this: object) {
+          if (hostOutputResourceDepth <= 0) return undefined;
+          return _ReflectApply(_WeakMapGet, sourceTexMap, [this]);
+        },
+        set(this: object, v: unknown) {
+          if (hostOutputResourceDepth <= 0) {
+            throw new _Error("Hydra source.tex cannot be modified directly in this sandboxed frame.");
+          }
+          lockSourceTexture(v);
+          _ReflectApply(_WeakMapSet, sourceTexMap, [this, v]);
+        },
+      });
+    }
     for (const [field, map, coerce] of [
       ["src", sourceSrcMap, (v: unknown) => v],
-      ["tex", sourceTexMap, (v: unknown) => v],
       ["dynamic", sourceDynamicMap, (v: unknown) => Boolean(v)],
     ] as const) {
       const d = _ObjectGetOwnPropertyDescriptor(srcObj, field);

@@ -1447,9 +1447,19 @@ export function inspectEncodedImageDimensions(
           extents: Array<readonly [number, number]>;
         };
         const ilocItems: IlocItem[] = [];
-        const trackChunkOffsets: number[] = [];
-        const trackSampleSizes: number[] = [];
-        let trackFixedSampleSize = 0;
+        type AvifTrack = {
+          isAv1: boolean;
+          chunkOffsets: number[];
+          hasChunkTable: boolean;
+          stscRuns: Array<readonly [number, number]>;
+          hasStsc: boolean;
+          fixedSampleSize: number;
+          sampleCount: number;
+          sampleSizes: number[];
+          hasStsz: boolean;
+          tableInvalid: boolean;
+        };
+        const avifTracks: AvifTrack[] = [];
         let obuCount = 0;
         const MAX_AV1_OBUS = 4096;
 
@@ -1510,7 +1520,7 @@ export function inspectEncodedImageDimensions(
         };
 
         let boxes = 0;
-        const walkAvif = (start: number, end: number, depth: number): boolean => {
+        const walkAvif = (start: number, end: number, depth: number, curTrack: AvifTrack | null = null): boolean => {
           if (depth > 8) return false;
           let p = start;
           while (p + 8 <= end) {
@@ -1528,22 +1538,37 @@ export function inspectEncodedImageDimensions(
             const bodyStart = p + hLen;
             const bodyEnd = p + sz;
             if (imgMatch4(bytes, p + 4, 0x6d, 0x65, 0x74, 0x61)) {
-              if (bodyStart + 4 <= bodyEnd && !walkAvif(bodyStart + 4, bodyEnd, depth + 1)) return false;
+              if (bodyStart + 4 <= bodyEnd && !walkAvif(bodyStart + 4, bodyEnd, depth + 1, curTrack)) return false;
+            } else if (imgMatch4(bytes, p + 4, 0x74, 0x72, 0x61, 0x6b)) {
+              const nextTrack: AvifTrack = {
+                isAv1: false,
+                chunkOffsets: [],
+                hasChunkTable: false,
+                stscRuns: [],
+                hasStsc: false,
+                fixedSampleSize: 0,
+                sampleCount: 0,
+                sampleSizes: [],
+                hasStsz: false,
+                tableInvalid: false,
+              };
+              avifTracks[avifTracks.length] = nextTrack;
+              if (!walkAvif(bodyStart, bodyEnd, depth + 1, nextTrack)) return false;
             } else if (
               imgMatch4(bytes, p + 4, 0x69, 0x70, 0x72, 0x70) || // iprp
               imgMatch4(bytes, p + 4, 0x69, 0x70, 0x63, 0x6f) || // ipco
               imgMatch4(bytes, p + 4, 0x6d, 0x6f, 0x6f, 0x76) || // moov
-              imgMatch4(bytes, p + 4, 0x74, 0x72, 0x61, 0x6b) || // trak
               imgMatch4(bytes, p + 4, 0x6d, 0x64, 0x69, 0x61) || // mdia
               imgMatch4(bytes, p + 4, 0x6d, 0x69, 0x6e, 0x66) || // minf
               imgMatch4(bytes, p + 4, 0x73, 0x74, 0x62, 0x6c) // stbl
             ) {
-              if (!walkAvif(bodyStart, bodyEnd, depth + 1)) return false;
+              if (!walkAvif(bodyStart, bodyEnd, depth + 1, curTrack)) return false;
             } else if (imgMatch4(bytes, p + 4, 0x69, 0x73, 0x70, 0x65) && bodyStart + 12 <= bodyEnd) {
               maxW = _MathMax(maxW, imgU32be(bytes, bodyStart + 4));
               maxH = _MathMax(maxH, imgU32be(bytes, bodyStart + 8));
             } else if (imgMatch4(bytes, p + 4, 0x61, 0x76, 0x31, 0x43) && bodyStart + 4 <= bodyEnd) {
               hasAv1CodecBox = true;
+              if (curTrack) curTrack.isAv1 = true;
               if (bodyStart + 4 < bodyEnd) {
                 const found = scanAv1Obus(bytes, bodyStart + 4, bodyEnd);
                 if (found < 0) return false;
@@ -1562,7 +1587,7 @@ export function inspectEncodedImageDimensions(
               hasIinf = true;
               const ver = bytes[bodyStart];
               const infeStart = ver === 0 ? bodyStart + 6 : bodyStart + 8;
-              if (infeStart <= bodyEnd && !walkAvif(infeStart, bodyEnd, depth + 1)) return false;
+              if (infeStart <= bodyEnd && !walkAvif(infeStart, bodyEnd, depth + 1, curTrack)) return false;
             } else if (imgMatch4(bytes, p + 4, 0x69, 0x6e, 0x66, 0x65) && bodyStart + 12 <= bodyEnd) {
               // ItemInfoEntry (`infe`): v2 uses u16 item_ID + u16 protection + 4B item_type; v3 uses u32 item_ID.
               const ver = bytes[bodyStart];
@@ -1656,24 +1681,85 @@ export function inspectEncodedImageDimensions(
                 ilocItems[ilocItems.length] = { id, method, baseOffset: baseOff, extents };
               }
             } else if (imgMatch4(bytes, p + 4, 0x73, 0x74, 0x63, 0x6f) && bodyStart + 8 <= bodyEnd) {
-              const cnt = imgU32be(bytes, bodyStart + 4);
-              if (cnt > 4096 || bodyStart + 8 + cnt * 4 > bodyEnd) return false;
-              for (let ci = 0; ci < cnt; ci++) {
-                trackChunkOffsets[trackChunkOffsets.length] = imgU32be(bytes, bodyStart + 8 + ci * 4);
+              if (curTrack) {
+                const cnt = imgU32be(bytes, bodyStart + 4);
+                if (curTrack.hasChunkTable || cnt > 4096 || bodyStart + 8 + cnt * 4 > bodyEnd) {
+                  curTrack.tableInvalid = true;
+                } else {
+                  curTrack.hasChunkTable = true;
+                  for (let ci = 0; ci < cnt; ci++) {
+                    curTrack.chunkOffsets[curTrack.chunkOffsets.length] = imgU32be(bytes, bodyStart + 8 + ci * 4);
+                  }
+                }
               }
             } else if (imgMatch4(bytes, p + 4, 0x63, 0x6f, 0x36, 0x34) && bodyStart + 8 <= bodyEnd) {
-              const cnt = imgU32be(bytes, bodyStart + 4);
-              if (cnt > 4096 || bodyStart + 8 + cnt * 8 > bodyEnd) return false;
-              for (let ci = 0; ci < cnt; ci++) {
-                trackChunkOffsets[trackChunkOffsets.length] = imgU64be(bytes, bodyStart + 8 + ci * 8);
+              if (curTrack) {
+                const cnt = imgU32be(bytes, bodyStart + 4);
+                if (curTrack.hasChunkTable || cnt > 4096 || bodyStart + 8 + cnt * 8 > bodyEnd) {
+                  curTrack.tableInvalid = true;
+                } else {
+                  curTrack.hasChunkTable = true;
+                  for (let ci = 0; ci < cnt; ci++) {
+                    curTrack.chunkOffsets[curTrack.chunkOffsets.length] = imgU64be(bytes, bodyStart + 8 + ci * 8);
+                  }
+                }
+              }
+            } else if (imgMatch4(bytes, p + 4, 0x73, 0x74, 0x73, 0x63) && bodyStart + 8 <= bodyEnd) {
+              if (curTrack) {
+                const cnt = imgU32be(bytes, bodyStart + 4);
+                if (curTrack.hasStsc || cnt > 4096 || bodyStart + 8 + cnt * 12 > bodyEnd) {
+                  curTrack.tableInvalid = true;
+                } else {
+                  curTrack.hasStsc = true;
+                  for (let ri = 0; ri < cnt; ri++) {
+                    const firstChunk = imgU32be(bytes, bodyStart + 8 + ri * 12);
+                    const samplesPerChunk = imgU32be(bytes, bodyStart + 12 + ri * 12);
+                    curTrack.stscRuns[curTrack.stscRuns.length] = [firstChunk, samplesPerChunk];
+                  }
+                }
               }
             } else if (imgMatch4(bytes, p + 4, 0x73, 0x74, 0x73, 0x7a) && bodyStart + 12 <= bodyEnd) {
-              trackFixedSampleSize = imgU32be(bytes, bodyStart + 4);
-              const cnt = imgU32be(bytes, bodyStart + 8);
-              if (trackFixedSampleSize === 0) {
-                if (cnt > 4096 || bodyStart + 12 + cnt * 4 > bodyEnd) return false;
-                for (let si = 0; si < cnt; si++) {
-                  trackSampleSizes[trackSampleSizes.length] = imgU32be(bytes, bodyStart + 12 + si * 4);
+              if (curTrack) {
+                const fixedSize = imgU32be(bytes, bodyStart + 4);
+                const cnt = imgU32be(bytes, bodyStart + 8);
+                if (curTrack.hasStsz || cnt > 4096 || (fixedSize === 0 && bodyStart + 12 + cnt * 4 > bodyEnd)) {
+                  curTrack.tableInvalid = true;
+                } else {
+                  curTrack.hasStsz = true;
+                  curTrack.fixedSampleSize = fixedSize;
+                  curTrack.sampleCount = cnt;
+                  if (fixedSize === 0) {
+                    for (let si = 0; si < cnt; si++) {
+                      curTrack.sampleSizes[curTrack.sampleSizes.length] = imgU32be(bytes, bodyStart + 12 + si * 4);
+                    }
+                  }
+                }
+              }
+            } else if (imgMatch4(bytes, p + 4, 0x73, 0x74, 0x7a, 0x32) && bodyStart + 12 <= bodyEnd) {
+              if (curTrack) {
+                const fieldSize = bytes[bodyStart + 7];
+                const cnt = imgU32be(bytes, bodyStart + 8);
+                const neededBytes =
+                  fieldSize === 4 ? ((cnt + 1) >> 1) : fieldSize === 8 ? cnt : fieldSize === 16 ? cnt * 2 : -1;
+                if (curTrack.hasStsz || neededBytes < 0 || cnt > 4096 || bodyStart + 12 + neededBytes > bodyEnd) {
+                  curTrack.tableInvalid = true;
+                } else {
+                  curTrack.hasStsz = true;
+                  curTrack.fixedSampleSize = 0;
+                  curTrack.sampleCount = cnt;
+                  const dataOff = bodyStart + 12;
+                  for (let si = 0; si < cnt; si++) {
+                    let sSize = 0;
+                    if (fieldSize === 4) {
+                      const b = bytes[dataOff + (si >> 1)];
+                      sSize = (si & 1) === 0 ? (b >> 4) & 0x0f : b & 0x0f;
+                    } else if (fieldSize === 8) {
+                      sSize = bytes[dataOff + si];
+                    } else {
+                      sSize = imgU16be(bytes, dataOff + si * 2);
+                    }
+                    curTrack.sampleSizes[curTrack.sampleSizes.length] = sSize;
+                  }
                 }
               }
             } else if (imgMatch4(bytes, p + 4, 0x73, 0x74, 0x73, 0x64) && bodyStart + 8 <= bodyEnd) {
@@ -1688,10 +1774,11 @@ export function inspectEncodedImageDimensions(
                 ) {
                   hasUnsupportedCodec = true;
                 } else if (imgMatch4(bytes, ep + 4, 0x61, 0x76, 0x30, 0x31)) {
+                  if (curTrack) curTrack.isAv1 = true;
                   // VisualSampleEntry stores width/height as u16be at offset +32/+34, child boxes from +86.
                   maxW = _MathMax(maxW, imgU16be(bytes, ep + 32));
                   maxH = _MathMax(maxH, imgU16be(bytes, ep + 34));
-                  if (ep + 86 <= ep + esz && !walkAvif(ep + 86, ep + esz, depth + 1)) return false;
+                  if (ep + 86 <= ep + esz && !walkAvif(ep + 86, ep + esz, depth + 1, curTrack)) return false;
                 }
                 ep += esz;
               }
@@ -1760,30 +1847,72 @@ export function inspectEncodedImageDimensions(
               av1ItemSeqCount += found;
             }
           }
-        } else if (trackChunkOffsets.length > 0) {
-          // Animated AVIF (`avis`/`msf1`): inspect track sample chunks referenced by `stco`/`co64`.
-          // A single chunk can contain multiple concatenated AV1 samples (`stsc`), so scan through
-          // the containing `mdat` end (capped at the next chunk offset when chunks are contiguous).
-          for (let ci = 0; ci < trackChunkOffsets.length; ci++) {
-            const off = trackChunkOffsets[ci];
-            let chunkEnd = bytes.length;
-            for (let mi = 0; mi < mdatRanges.length; mi++) {
-              if (off >= mdatRanges[mi][0] && off < mdatRanges[mi][1]) {
-                chunkEnd = mdatRanges[mi][1];
-                break;
+        }
+        if (avifTracks.length > 0) {
+          // Animated AVIF (`avis`/`msf1`): resolve exact sample ranges per AV1 track from its own
+          // `stco`/`co64` + `stsc` + `stsz`/`stz2` tables so interleaved non-AV1 tracks are never
+          // parsed as AV1 OBUs and aliased/malformed tables fail closed. Run even when `iloc` items
+          // are also present (standard `avis` files carry both a primary cover item and tracks).
+          let scannedAv1Tracks = 0;
+          let totalTrackScannedBytes = 0;
+          for (let ti = 0; ti < avifTracks.length; ti++) {
+            const tr = avifTracks[ti];
+            if (!tr.isAv1) continue;
+            scannedAv1Tracks++;
+            if (tr.tableInvalid || !tr.hasChunkTable || !tr.hasStsz || tr.chunkOffsets.length === 0 || tr.sampleCount === 0) {
+              return { ok: false, reason: "invalid AVIF track sample table" };
+            }
+            const runs: Array<readonly [number, number]> =
+              tr.stscRuns.length > 0
+                ? tr.stscRuns
+                : tr.sampleCount === tr.chunkOffsets.length
+                  ? [[1, 1]]
+                  : [];
+            if (runs.length === 0 || runs[0][0] !== 1) {
+              return { ok: false, reason: "invalid AVIF track stsc table" };
+            }
+            for (let ri = 0; ri < runs.length; ri++) {
+              if (runs[ri][1] <= 0 || (ri > 0 && runs[ri][0] <= runs[ri - 1][0])) {
+                return { ok: false, reason: "invalid AVIF track stsc table" };
               }
             }
-            if (ci + 1 < trackChunkOffsets.length && trackChunkOffsets[ci + 1] > off && trackChunkOffsets[ci + 1] < chunkEnd) {
-              chunkEnd = trackChunkOffsets[ci + 1];
+            let runIdx = 0;
+            let sampleIdx = 0;
+            for (let ci = 0; ci < tr.chunkOffsets.length && sampleIdx < tr.sampleCount; ci++) {
+              const chunkNum = ci + 1;
+              while (runIdx + 1 < runs.length && chunkNum >= runs[runIdx + 1][0]) runIdx++;
+              const n = _MathMin(runs[runIdx][1], tr.sampleCount - sampleIdx);
+              let curOff = tr.chunkOffsets[ci];
+              if (!_isFinite(curOff) || curOff < 0 || curOff > bytes.length) {
+                return { ok: false, reason: "AVIF track chunk offset out of bounds" };
+              }
+              for (let k = 0; k < n; k++) {
+                const sSize = tr.fixedSampleSize > 0 ? tr.fixedSampleSize : tr.sampleSizes[sampleIdx + k];
+                if (!_isFinite(sSize) || sSize < 0 || curOff + sSize > bytes.length) {
+                  return { ok: false, reason: "AVIF track sample range out of bounds" };
+                }
+                totalTrackScannedBytes += sSize;
+                if (totalTrackScannedBytes > maxBytes) {
+                  return { ok: false, reason: "AVIF track scanned bytes exceed size cap" };
+                }
+                if (sSize > 0) {
+                  const found = scanAv1Obus(bytes, curOff, curOff + sSize);
+                  if (found < 0) return { ok: false, reason: "invalid AV1 OBU bitstream in AVIF track" };
+                  av1ItemSeqCount += found;
+                }
+                curOff += sSize;
+              }
+              sampleIdx += n;
             }
-            if (off < 0 || off >= bytes.length || chunkEnd <= off) {
-              return { ok: false, reason: "AVIF track chunk offset out of bounds" };
+            if (sampleIdx !== tr.sampleCount) {
+              return { ok: false, reason: "AVIF track sample table truncated" };
             }
-            const found = scanAv1Obus(bytes, off, chunkEnd);
-            if (found < 0) return { ok: false, reason: "invalid AV1 OBU bitstream in AVIF track" };
-            av1ItemSeqCount += found;
           }
-        } else if (hasMediaData) {
+          if (scannedAv1Tracks === 0 && ilocItems.length === 0 && hasMediaData) {
+            return { ok: false, reason: "AVIF container has no AV1 track" };
+          }
+        }
+        if (ilocItems.length === 0 && avifTracks.length === 0 && hasMediaData) {
           // Fallback when mdat/idat is present without iloc or track offsets: scan raw OBU streams.
           for (let mi = 0; mi < mdatRanges.length; mi++) {
             const found = scanAv1Obus(bytes, mdatRanges[mi][0], mdatRanges[mi][1]);

@@ -1272,36 +1272,58 @@ test("Pass 35: Hydra hides callable o0 regl FBO/buffer handles from sketches and
     };
     const { resetSketch, tickFrame } = hardenHydraRuntime(hydraObj, synth);
 
-    // 1. Direct access to callable regl FBO/buffer/texture handles and getCurrent/getTexture is blocked.
+    // 1. Direct access to callable regl FBO/buffer/texture handles and getCurrent/getTexture is blocked
+    //    for both outputs (o0..o3) and sources (s0..s3).
     assert.equal(outputs[0].fbos, undefined);
     assert.equal(outputs[0].positionBuffer, undefined);
     assert.equal(outputs[0].attributes, undefined);
     assert.throws(() => outputs[0].getCurrent(), /cannot be called directly/);
     assert.throws(() => outputs[0].getTexture(), /cannot be called directly/);
+    assert.equal(sources[0].tex, undefined, "s0.tex must be hidden outside host operations");
+    assert.throws(() => { sources[0].tex = {}; }, /cannot be modified directly/);
+    assert.throws(() => sources[0].getTexture(), /cannot be called directly/);
+    assert.throws(() => sources[0].regl.texture({ shape: [1, 1] }), /cannot be called directly/);
 
-    // 2. Host operations (resize, .out(), tickFrame) succeed while untrusted callbacks inside tickFrame
-    // (synth.update, synth.afterUpdate, dynamic uniform functions) cannot observe o0 regl handles.
+    // 2. Host operations (resize, .out(), s0.init(), tickFrame) succeed while untrusted callbacks inside tickFrame
+    // (synth.update, synth.afterUpdate, dynamic uniform functions, and s0.src getters) cannot observe regl handles.
     outputs[0].resize(128, 128);
     assert.equal(fboResizes, 2, "o0.resize must resize both internal FBOs");
     let callbackLeaked = false;
+    sources[0].init({
+      src: {
+        get width() {
+          if (sources[0].tex !== undefined || outputs[0].fbos !== undefined) callbackLeaked = true;
+          try { sources[0].getTexture(); callbackLeaked = true; } catch {}
+          return 32;
+        },
+        height: 32,
+      },
+      dynamic: true,
+    });
+    sources[0].tick(16);
     synth.update = () => {
-      if (outputs[0].fbos !== undefined || outputs[0].positionBuffer !== undefined) callbackLeaked = true;
+      if (outputs[0].fbos !== undefined || outputs[0].positionBuffer !== undefined || sources[0].tex !== undefined) callbackLeaked = true;
       try { outputs[0].getCurrent(); callbackLeaked = true; } catch {}
+      try { sources[0].getTexture(); callbackLeaked = true; } catch {}
     };
     synth.afterUpdate = () => {
-      if (outputs[0].fbos !== undefined) callbackLeaked = true;
+      if (outputs[0].fbos !== undefined || sources[0].tex !== undefined) callbackLeaked = true;
       try { outputs[0].getTexture(); callbackLeaked = true; } catch {}
+      try { sources[0].getTexture(); callbackLeaked = true; } catch {}
     };
+    synth.src(sources[0]).out(outputs[1]);
     synth.osc(() => {
-      if (outputs[0].fbos !== undefined || outputs[0].positionBuffer !== undefined) callbackLeaked = true;
+      if (outputs[0].fbos !== undefined || outputs[0].positionBuffer !== undefined || sources[0].tex !== undefined) callbackLeaked = true;
       try { outputs[0].getCurrent(); callbackLeaked = true; } catch {}
+      try { sources[0].getTexture(); callbackLeaked = true; } catch {}
       return 10;
     }).out(outputs[0]);
     uniformCalls = 0;
     tickFrame(16);
+    outputs[1].tick({ time: 1, resolution: [64, 64] });
     assert.ok(uniformCalls >= 2, "tickFrame must invoke both prevBuffer and user uniform callbacks");
     assert.equal(hydraTickSawFbo, true, "host tickFrame must retain access to o0.getCurrent()");
-    assert.equal(callbackLeaked, false, "untrusted update/afterUpdate/uniform callbacks must not observe o0 regl handles");
+    assert.equal(callbackLeaked, false, "untrusted update/afterUpdate/uniform/source-src callbacks must not observe regl handles");
     assert.equal(fboCalls, 0);
     assert.equal(bufCalls, 0);
     assert.equal(texCalls, 0);
@@ -1337,8 +1359,9 @@ test("Pass 35: Hydra hides callable o0 regl FBO/buffer handles from sketches and
   assert.equal(run.status, 0, `Hydra Pass 35 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /HYDRA_PASS35_OK/);
 
-  // 4. hydra/main.ts disables autoLoop and drives tickFrame via captured RAF/performance.now.
+  // 4. hydra/main.ts disables autoLoop and schedules the next RAF frame before calling tickFrame(dt)
+  //    so a throwing user frame callback never permanently stops rendering.
   const hydraMainSrc = read("hydra/main.ts");
   assert.match(hydraMainSrc, /autoLoop:\s*false/);
-  assert.match(hydraMainSrc, /tickFrame\(dt\)/);
+  assert.match(hydraMainSrc, /_requestAnimationFrame\(runFrameLoop\);\s*\n\s*tickFrame\(dt\);/);
 });

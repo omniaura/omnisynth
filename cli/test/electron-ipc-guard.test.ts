@@ -8840,6 +8840,71 @@ test("Pass 35: worklet for-header/await-using lexer, MP4 non-soun hdlr audio pro
   const heicOnly = box("ftyp", new TextEncoder().encode("heic\x00\x00\x00\x00heic"));
   assert.equal(inspectEncodedImageDimensions(heicOnly).ok, false, "HEIC-only brand must fail closed");
 
+  // Animated AVIF (`avis`) with interleaved AV1 and non-AV1 tracks whose `trak` order differs from
+  // physical `mdat` chunk order must scan only the AV1 track's exact sample ranges.
+  const makeInterleavedAvis = (av1Sample1: Uint8Array, av1Sample2: Uint8Array) => {
+    const avisFtyp = box("ftyp", new TextEncoder().encode("avis\x00\x00\x00\x00msf1avis"));
+    const nonAv1Junk = new Uint8Array([0xff, 0xff, 0x80, 0x80, 0xde, 0xad, 0xbe, 0xef]); // invalid as AV1 OBU (forbidden_bit=1)
+    const av1C = box("av1C", new Uint8Array([0x81, 0x00, 0x0c, 0x00]));
+    const av01Body = new Uint8Array(78);
+    new DataView(av01Body.buffer).setUint16(24, 64, false);
+    new DataView(av01Body.buffer).setUint16(26, 64, false);
+    const av01Stsd = box("stsd", concatU8(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), box("av01", concatU8(av01Body, av1C))));
+    const metaStsd = box("stsd", concatU8(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), box("mebx", new Uint8Array(36))));
+    const makeStsc1 = () => {
+      const b = new Uint8Array(20);
+      const dv = new DataView(b.buffer);
+      dv.setUint32(4, 1, false);
+      dv.setUint32(8, 1, false);
+      dv.setUint32(12, 1, false);
+      dv.setUint32(16, 1, false);
+      return box("stsc", b);
+    };
+    const makeStsz = (sizes: number[]) => {
+      const b = new Uint8Array(12 + sizes.length * 4);
+      const dv = new DataView(b.buffer);
+      dv.setUint32(8, sizes.length, false);
+      for (let i = 0; i < sizes.length; i++) dv.setUint32(12 + i * 4, sizes[i], false);
+      return box("stsz", b);
+    };
+    const makeStco = (offs: number[]) => {
+      const b = new Uint8Array(8 + offs.length * 4);
+      const dv = new DataView(b.buffer);
+      dv.setUint32(4, offs.length, false);
+      for (let i = 0; i < offs.length; i++) dv.setUint32(8 + i * 4, offs[i], false);
+      return box("stco", b);
+    };
+    const build = (mdatStart: number) => {
+      // Physical mdat layout: [av1Sample1] [nonAv1Junk] [av1Sample2]
+      // Trak order in moov: non-AV1 track FIRST, AV1 track SECOND (differs from physical order!).
+      const offAv1_1 = mdatStart;
+      const offNonAv1 = offAv1_1 + av1Sample1.length;
+      const offAv1_2 = offNonAv1 + nonAv1Junk.length;
+      const nonAv1Trak = box(
+        "trak",
+        box("mdia", box("minf", box("stbl", concatU8(metaStsd, makeStsc1(), makeStsz([nonAv1Junk.length]), makeStco([offNonAv1]))))),
+      );
+      const av1Trak = box(
+        "trak",
+        box("mdia", box("minf", box("stbl", concatU8(av01Stsd, makeStsc1(), makeStsz([av1Sample1.length, av1Sample2.length]), makeStco([offAv1_1, offAv1_2]))))),
+      );
+      return concatU8(avisFtyp, box("moov", concatU8(nonAv1Trak, av1Trak)), box("mdat", concatU8(av1Sample1, nonAv1Junk, av1Sample2)));
+    };
+    const pass1 = build(0);
+    const mdatHeaderIdx = Buffer.from(pass1).indexOf("mdat");
+    return build(mdatHeaderIdx + 4);
+  };
+  assert.deepEqual(
+    inspectEncodedImageDimensions(makeInterleavedAvis(makeAv1SeqObu(64, 64), makeAv1SeqObu(128, 96))),
+    { ok: true, width: 128, height: 96, format: "avif" },
+    "interleaved multi-track animated AVIF must scan only AV1 track sample ranges without failing on non-AV1 chunks",
+  );
+  assert.equal(
+    inspectEncodedImageDimensions(makeInterleavedAvis(makeAv1SeqObu(64, 64), new Uint8Array([0xff, 0x00]))).ok,
+    false,
+    "malformed AV1 sample inside animated AVIF track must still be rejected",
+  );
+
   // 4. electron/ditto.ts routerKey() requires an exact origin match with dittoRouterBase() (no cross-origin or port-mismatch token reuse).
   const dittoSrc = readFileSync(resolve(process.cwd(), "electron", "ditto.ts"), "utf8");
   const routerKeyBlock = dittoSrc.slice(dittoSrc.indexOf("export function routerKey"), dittoSrc.indexOf("export async function creditSnapshot"));

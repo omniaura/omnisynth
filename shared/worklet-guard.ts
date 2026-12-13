@@ -1503,7 +1503,30 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
               added = true;
             }
           }
+        if (discovered.length > 0) {
+          const combined: number[] = [];
+          for (let k = 0; k < list.length; k++) combined[combined.length] = list[k];
+          let added = false;
+          for (let k = 0; k < discovered.length; k++) {
+            if (!offsets[discovered[k]]) {
+              combined[combined.length] = discovered[k];
+              added = true;
+            }
+          }
           if (added) enqueue("regex", combined);
+        }
+        if (discoveredDiv.length > 0) {
+          const combined: number[] = [];
+          for (let k = 0; k < list.length; k++) combined[combined.length] = list[k];
+          let added = false;
+          for (let k = 0; k < discoveredDiv.length; k++) {
+            if (!offsets[discoveredDiv[k]]) {
+              combined[combined.length] = discoveredDiv[k];
+              added = true;
+            }
+          }
+          if (added) enqueue("div", combined);
+        }
         }
         continue;
       }

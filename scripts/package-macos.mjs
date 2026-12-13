@@ -28,7 +28,9 @@ async function stageSnapshot(snapshot) {
 
 if (stageDir) {
   // Stage build and licensing inputs in a secret-free step before signing credentials enter the environment.
-  mkdirSync(stageDir);
+if (mkdirSync(stageDir, { recursive: true }) === undefined) {
+    throw new Error(`--stage directory already exists: ${stageDir}`);
+  }
   await stageSnapshot(stageDir);
   console.log(`OmniSynth package snapshot staged at ${stageDir} (unsigned=${unsigned}).`);
   process.exit(0);

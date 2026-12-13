@@ -519,11 +519,11 @@ function flamClusters(grid: WindowGrid, events: Array<{ t: number; ms: number }>
       }
     }
     if (into) {
-      into.events.push(...g);
+      for (let k = 0; k < g.length; k++) into.events.push(g[k]);
       if (lo < into.lo) into.lo = lo;
       if (hi > into.hi) into.hi = hi;
     } else {
-      const cluster: FlamCluster = { events: [...g], lo, hi };
+      const cluster: FlamCluster = { events: g.slice(), lo, hi };
       merged.push(cluster);
       if (bucket) bucket.push(cluster);
       else byGap.set(gap, [cluster]);

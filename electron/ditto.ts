@@ -113,10 +113,13 @@ export function dittoStatus(): DittoStatus {
  */
 export function routerKey(session: Session, env: NodeJS.ProcessEnv): string | undefined {
   if (session.endpointKey) return session.endpointKey;
-  // Exact host match on a validated HTTPS URL: rejects plaintext http, credentials, query/fragment, and substring spoofs.
+  // Exact origin match against the active Ditto Router target: prevents leaking a Claude Code
+  // token configured for one router origin (or non-default port) when DITTO_ROUTER_BASE differs.
   try {
-    const validated = validateCustomBaseUrl(env.ANTHROPIC_BASE_URL);
-    return new URL(validated).hostname === "router.heyditto.ai" ? env.ANTHROPIC_AUTH_TOKEN : undefined;
+    const validated = new URL(validateCustomBaseUrl(env.ANTHROPIC_BASE_URL));
+    const router = new URL(dittoRouterBase());
+    const token = env.ANTHROPIC_AUTH_TOKEN?.trim();
+    return validated.origin === router.origin && token ? token : undefined;
   } catch {
     return undefined;
   }

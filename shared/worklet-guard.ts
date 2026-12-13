@@ -269,6 +269,10 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let parenLen = 0;
     const forCanBeOf: Record<number, boolean> = _ObjectCreate(null);
     const forBaseDepth: Record<number, number> = _ObjectCreate(null);
+    // Tracks ES2025 `for (await using <ident> of ...)` headers per active `for` paren:
+    // 0 = idle, 1 = saw `await` directly after `(`, 2 = saw same-line `await using`,
+    // 3 = saw `await using <bindingIdent>` (next `of` is the `for-of` keyword).
+    const forAwaitUsingState: Record<number, number> = _ObjectCreate(null);
     // Depths of pending `ClassExpression` headers whose opening `{` begins an expression class body.
     const classExprStack: Record<number, number> = _ObjectCreate(null);
     let classExprLen = 0;
@@ -347,6 +351,21 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       sawLineTerm = false;
     };
 
+    const isInForHeader = (): boolean =>
+      parenLen > 0 &&
+      parenStack[parenLen - 1] === "for" &&
+      braceLen + bracketDepth === forBaseDepth[parenLen - 1];
+
+    const abortPendingForAwaitUsing = () => {
+      if (isInForHeader()) {
+        const st = forAwaitUsingState[parenLen - 1];
+        if (st === 1 || st === 2) {
+          forCanBeOf[parenLen - 1] = false;
+        }
+        if (st) forAwaitUsingState[parenLen - 1] = 0;
+      }
+    };
+
     const isExprPosForFnClass = (): boolean => {
       if (prevWasExport || prevWasExportDefault) return false;
       if (
@@ -361,6 +380,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (prevKind === "punct") {
         if (prevValue === ":") return prevColonWasExpr;
         if (prevValue === "++" || prevValue === "--") return prevWasPrefixUpdate;
+        if (prevValue === ";") return isInForHeader();
         return prevValue === "${" || prevValue === "=>" || Boolean(OBJ_PUNCT[prevValue]);
       }
       return prevKind === "ident" && prevWasObjKw && !(prevWasAsiExprKw && sawLineTerm);
@@ -380,6 +400,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     }
 
     const pushTok = (kind: Tok["kind"], value: string, depth: number, start: number, end: number) => {
+      if (kind !== "ident") abortPendingForAwaitUsing();
       const t = _ObjectCreate(null) as Tok;
       t.kind = kind;
       t.value = value;
@@ -734,12 +755,39 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const word = sub(start, i);
         pushTok("ident", word, curDepth, start, i);
         const prevWasMember = prevKind === "punct" && (prevValue === "." || prevValue === "#");
-        const inForHeader =
-          parenLen > 0 &&
-          parenStack[parenLen - 1] === "for" &&
-          braceLen + bracketDepth === forBaseDepth[parenLen - 1];
+        const inForHeader = isInForHeader();
+        let isAwaitUsingBinding = false;
+        let isAwaitUsingLead = false;
+        if (inForHeader) {
+          const awSt = forAwaitUsingState[parenLen - 1] || 0;
+          if (!prevWasMember && prevKind === "punct" && prevValue === "(" && word === "await") {
+            forAwaitUsingState[parenLen - 1] = 1;
+            isAwaitUsingLead = true;
+          } else if (awSt === 1) {
+            if (!prevWasMember && !sawLineTerm && word === "using") {
+              forAwaitUsingState[parenLen - 1] = 2;
+              isAwaitUsingLead = true;
+            } else {
+              forAwaitUsingState[parenLen - 1] = 0;
+              forCanBeOf[parenLen - 1] = false;
+            }
+          } else if (awSt === 2) {
+            if (!prevWasMember && !sawLineTerm) {
+              // BindingIdentifier in `for (await using <ident> of ...)` may itself be `of`
+              // (`for (await using of of /re/)`), so this token is not the `for-of` keyword.
+              forAwaitUsingState[parenLen - 1] = 3;
+              isAwaitUsingBinding = true;
+            } else {
+              forAwaitUsingState[parenLen - 1] = 0;
+              forCanBeOf[parenLen - 1] = false;
+            }
+          } else if (awSt === 3) {
+            forAwaitUsingState[parenLen - 1] = 0;
+          }
+        }
         const isForOf =
           !prevWasMember &&
+          !isAwaitUsingBinding &&
           word === "of" &&
           inForHeader &&
           forCanBeOf[parenLen - 1] === true &&
@@ -750,7 +798,11 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
                 prevValue !== "const" &&
                 !EXPR_KEYWORDS[prevValue]))) ||
             (prevKind === "punct" && (prevValue === "]" || prevValue === "}" || prevValue === ")")));
-        if (inForHeader && (isForOf || (!prevWasMember && EXPR_KEYWORDS[word] && word !== "new"))) {
+        if (
+          inForHeader &&
+          !isAwaitUsingLead &&
+          (isForOf || (!prevWasMember && EXPR_KEYWORDS[word] && word !== "new"))
+        ) {
           forCanBeOf[parenLen - 1] = false;
         }
         const isExportDefault = !prevWasMember && word === "default" && prevWasExport;
@@ -866,7 +918,9 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
               ? prevColonWasExpr
               : prevValue === "++" || prevValue === "--"
                 ? prevWasPrefixUpdate
-                : prevValue === "${" || Boolean(OBJ_PUNCT[prevValue]))) ||
+                : prevValue === ";"
+                  ? isInForHeader()
+                  : prevValue === "${" || Boolean(OBJ_PUNCT[prevValue]))) ||
           (prevKind === "ident" && prevWasObjKw && !(prevWasAsiExprKw && sawLineTerm));
         let braceKind = "block";
         if (isObjBrace) {
@@ -972,6 +1026,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             pKind = "for";
             forCanBeOf[parenLen] = true;
             forBaseDepth[parenLen] = braceLen + bracketDepth;
+            forAwaitUsingState[parenLen] = 0;
           } else if (CONTROL_PAREN_KEYWORDS[prevValue]) {
             pKind = "control";
           } else if (BLOCK_AFTER_PAREN_KEYWORDS[prevValue]) {

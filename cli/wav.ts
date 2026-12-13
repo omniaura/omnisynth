@@ -128,7 +128,7 @@ export function decodeWav(bytes: Uint8Array, maxDecodedBytes = MAX_WAV_DECODED_B
     for (let c = 0; c < channelCount; c++) {
       let v: number;
       if (float) {
-        v = bitDepth === 64 ? view.getFloat64(p, true) : view.getFloat32(p, true);
+        v = Math.fround(bitDepth === 64 ? view.getFloat64(p, true) : view.getFloat32(p, true));
         if (!Number.isFinite(v)) v = 0;
       }
       else if (bitDepth === 8) v = (bytes[p] - 128) / 128;

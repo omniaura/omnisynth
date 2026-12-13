@@ -562,6 +562,7 @@ export function hardenHydraRuntime(
                 const tex = fbo.color[ci];
                 if (tex && (typeof tex === "object" || typeof tex === "function")) {
                   lockDisabledMethod(tex as object, "destroy");
+                  lockDisabledMethod(tex as object, "subimage");
                 }
               }
               _ObjectFreeze(fbo.color);
@@ -573,6 +574,7 @@ export function hardenHydraRuntime(
     }
     if (outObj.positionBuffer && (typeof outObj.positionBuffer === "object" || typeof outObj.positionBuffer === "function")) {
       lockDisabledMethod(outObj.positionBuffer as object, "destroy");
+      lockDisabledMethod(outObj.positionBuffer as object, "subdata");
     }
     if (outObj.attributes && typeof outObj.attributes === "object") _ObjectFreeze(outObj.attributes);
     if (outObj.uniforms && typeof outObj.uniforms === "object") _ObjectFreeze(outObj.uniforms);
@@ -856,16 +858,23 @@ export function hardenHydraRuntime(
               if (nestedTransforms !== undefined && nestedTransforms !== null) {
                 const snapNested = walk(nestedTransforms, depth + 1);
                 const nestedClone = _ObjectCreate(sourceClassProto ?? glslSourceProto ?? Object.prototype) as Record<string, unknown>;
-                _ObjectDefineProperty(nestedClone, "transforms", {
-                  value: snapNested,
-                  writable: false,
-                  configurable: false,
-                  enumerable: true,
-                });
-                nestedClone.type = (arg as { type?: unknown }).type;
-                nestedClone.defaultOutput = (arg as { defaultOutput?: unknown }).defaultOutput;
-                nestedClone.defaultUniforms = generatorRec?.defaultUniforms ?? (arg as { defaultUniforms?: unknown }).defaultUniforms;
-                nestedClone.synth = hydra.generator ?? (arg as { synth?: unknown }).synth;
+                const defineCloneField = (key: string, val: unknown) => {
+                  _ObjectDefineProperty(nestedClone, key, {
+                    value: val,
+                    writable: false,
+                    configurable: false,
+                    enumerable: true,
+                  });
+                };
+                defineCloneField("transforms", snapNested);
+                defineCloneField("type", (arg as { type?: unknown }).type);
+                defineCloneField("defaultOutput", (arg as { defaultOutput?: unknown }).defaultOutput);
+                defineCloneField(
+                  "defaultUniforms",
+                  generatorRec?.defaultUniforms ?? (arg as { defaultUniforms?: unknown }).defaultUniforms,
+                );
+                defineCloneField("synth", hydra.generator ?? (arg as { synth?: unknown }).synth);
+                _ObjectPreventExtensions(nestedClone);
                 clonedArgs[ai] = nestedClone;
                 continue;
               }
@@ -963,16 +972,23 @@ export function hardenHydraRuntime(
           let compileTarget: object = this;
           if (safeTransforms !== undefined) {
             const snap = _ObjectCreate(sourceClassProto ?? glslSourceProto ?? Object.prototype) as Record<string, unknown>;
-            _ObjectDefineProperty(snap, "transforms", {
-              value: safeTransforms,
-              writable: false,
-              configurable: false,
-              enumerable: true,
-            });
-            snap.type = (this as { type?: unknown }).type;
-            snap.defaultOutput = target;
-            snap.defaultUniforms = generatorRec?.defaultUniforms ?? (this as { defaultUniforms?: unknown }).defaultUniforms;
-            snap.synth = hydra.generator ?? (this as { synth?: unknown }).synth;
+            const defineSnapField = (key: string, val: unknown) => {
+              _ObjectDefineProperty(snap, key, {
+                value: val,
+                writable: false,
+                configurable: false,
+                enumerable: true,
+              });
+            };
+            defineSnapField("transforms", safeTransforms);
+            defineSnapField("type", (this as { type?: unknown }).type);
+            defineSnapField("defaultOutput", target);
+            defineSnapField(
+              "defaultUniforms",
+              generatorRec?.defaultUniforms ?? (this as { defaultUniforms?: unknown }).defaultUniforms,
+            );
+            defineSnapField("synth", hydra.generator ?? (this as { synth?: unknown }).synth);
+            _ObjectPreventExtensions(snap);
             compileTarget = snap;
           }
           // Propagate compilation and validation failures to hydra/main.ts so evaluate() reports `{ ok: false }`.
@@ -1032,6 +1048,11 @@ export function hardenHydraRuntime(
     }
     for (const key of _ObjectGetOwnPropertyNames(glslSourceProto)) {
       lockExistingMethod(glslSourceProto, key);
+    }
+    try {
+      if (_ObjectIsExtensible(glslSourceProto)) _ObjectPreventExtensions(glslSourceProto);
+    } catch {
+      /* ignore non-extensible prototype */
     }
   }
   const initialSourceProtoKeys = new _Set<string>();
@@ -1287,6 +1308,27 @@ export function hardenHydraRuntime(
       for (const prop of ["sourceClass", "changeListener", "defaultOutput", "defaultUniforms"]) {
         lockExistingMethod(generatorRec, prop);
       }
+      if (genProto && genProto !== Object.prototype) {
+        try {
+          if (_ObjectIsExtensible(genProto)) _ObjectPreventExtensions(genProto);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+  if (outputProto && outputProto !== Object.prototype) {
+    try {
+      if (_ObjectIsExtensible(outputProto)) _ObjectPreventExtensions(outputProto);
+    } catch {
+      /* ignore */
+    }
+  }
+  if (sourceProto && sourceProto !== Object.prototype) {
+    try {
+      if (_ObjectIsExtensible(sourceProto)) _ObjectPreventExtensions(sourceProto);
+    } catch {
+      /* ignore */
     }
   }
 

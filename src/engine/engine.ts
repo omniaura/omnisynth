@@ -1196,7 +1196,7 @@ export class AudioEngine {
     // Block these structural/rebuild properties from runtime modulation/automation to prevent 32n-tick CPU DoS.
     if (isReverbNode(node) && rest.length === 1 && (leaf === "decay" || leaf === "preDelay")) return null;
     if (isChebyshevNode(node) && rest.length === 1 && leaf === "order") return null;
-    if (leaf === "maxPolyphony" || (leaf === "count" && rest.length >= 2 && rest[rest.length - 2] === "oscillator")) return null;
+    if (leaf === "maxPolyphony" || leaf === "count") return null;
     const [min, max] = rangeFor(leaf, node);
     const integer = INTEGER_PARAMS.has(leaf);
     // 1. Direct object walk for Signals/Params (e.g. filter.frequency, wet, feedback, detune).

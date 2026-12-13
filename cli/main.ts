@@ -626,14 +626,32 @@ async function run(argv: string[]): Promise<number> {
         const inDir = needDir(str(flags, "stems-in"), "--stems-in directory");
         const outDir = resolve(str(flags, "stems-out")!);
         mkdirSync(outDir, { recursive: true });
-        let remainingBytes = Math.max(0, maxDecodedBytes() - decodedPcmBytes(audio.channels));
+        const planBytes = decodedPcmBytes(plan.post) + (plan.harmonics?.byteLength ?? 0);
+        const initialStemBudget = Math.max(0, maxDecodedBytes() - decodedPcmBytes(audio.channels) - planBytes);
+        let remainingBytes = initialStemBudget;
+        const mixChannels = plan.post.length;
         const stemList = stemPaths([inDir], file).map((p) => {
           const a = decodeAudioFile(p.readPath, { mode: "normalize", maxBytes: remainingBytes });
-          remainingBytes = Math.max(0, remainingBytes - decodedPcmBytes(a.channels));
+          if (a.sampleRate !== audio.sampleRate) throw new Fail(`stem ${p.name} is ${a.sampleRate} Hz but the mix is ${audio.sampleRate} Hz`);
+          if (a.channels.length > mixChannels) {
+            throw new Fail(`stem "${p.name}" has ${a.channels.length} channels but the mix has ${mixChannels}; mastered stems would not sum to the mastered mix`);
+          }
+          if (a.channels.length < mixChannels && a.channels.length !== 1) {
+            throw new Fail(`stem "${p.name}" has ${a.channels.length} channels but the mix has ${mixChannels}`);
+          }
+          const postUpmixBytes = Math.max(decodedPcmBytes(a.channels), mixChannels * (a.channels[0]?.byteLength ?? 0));
+          if (postUpmixBytes > remainingBytes) {
+            throw new Fail(`stem "${p.name}" exceeds decoded-PCM budget after upmix to ${mixChannels} channels (${postUpmixBytes} > ${remainingBytes} bytes available)`);
+          }
+          remainingBytes -= postUpmixBytes;
           return { ...p, audio: a };
         });
-        for (const st of stemList) if (st.audio.sampleRate !== audio.sampleRate) throw new Fail(`stem ${st.name} is ${st.audio.sampleRate} Hz but the mix is ${audio.sampleRate} Hz`);
-        const r = applyPlanToStems(stemList.map((st) => ({ name: st.name, channels: st.audio.channels })), audio.sampleRate, plan);
+        const r = applyPlanToStems(
+          stemList.map((st) => ({ name: st.name, channels: st.audio.channels })),
+          audio.sampleRate,
+          plan,
+          { maxBytes: initialStemBudget },
+        );
         // Mastered stems can exceed full scale on their own; float keeps them summing to the mix.
         const outFiles: string[] = [];
         const usedNames = new Set<string>();

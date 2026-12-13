@@ -95,8 +95,11 @@ jobs:
       - run: bun run test:engine
       - run: bun run test:cli
       - run: bun run test:release
-      - name: Build the app
-        run: bun run build
+      - name: Build the app and stage package inputs
+        run: |
+          set -euo pipefail
+          bun run build
+          node scripts/package-macos.mjs --stage "$RUNNER_TEMP/omnisynth-stage"
       - name: Package, sign and notarize
         env:
           CSC_LINK: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
@@ -108,12 +111,12 @@ jobs:
           set -euo pipefail
           umask 077
           key_dir="$(mktemp -d "$RUNNER_TEMP/omnisynth-notary.XXXXXX")"
-          trap 'rm -rf "$key_dir"' EXIT
+          trap 'rm -rf "$key_dir" "$RUNNER_TEMP/omnisynth-stage"' EXIT
           export APPLE_API_KEY="$key_dir/AuthKey.p8"
           printf '%s' "$APPLE_API_KEY_BASE64" | base64 -D > "$APPLE_API_KEY"
           unset APPLE_API_KEY_BASE64
           umask 022
-          node scripts/package-macos.mjs
+          node scripts/package-macos.mjs --staged "$RUNNER_TEMP/omnisynth-stage"
       - name: Verify signed DMG, ZIP and packaged UI
         run: node scripts/verify-macos.mjs
       - name: Verify continuing producer conversation with an isolated fixture

@@ -74,7 +74,12 @@ on Boat. This task does not export or upload any credential.
 
 Packaging snapshots only compiled frontend/main/preload files and minimal
 metadata. No workspace node_modules, env files, credentials or unrelated
-source are packaged. The archive subprocess PATH puts `/usr/bin` first and
+source are packaged. In CI, `node scripts/package-macos.mjs --stage <dir>`
+prepares licensing source bundles (`prepareSource`) and compiles the bundled
+CLI (`buildCli`) in the secret-free build step before the signing step runs
+`node scripts/package-macos.mjs --staged <dir>`, so build tools and upstream
+downloads never execute with Apple signing or notarization credentials in
+`process.env`. The archive subprocess PATH puts `/usr/bin` first and
 checks that `ditto` resolves to `/usr/bin/ditto`; `@heyditto/cli` must not
 intercept Apple's archiver. Both automatic electron-builder publishing and
 update metadata generation are disabled.

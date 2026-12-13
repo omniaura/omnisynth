@@ -31,8 +31,16 @@ jobs:
       - run: bun run test:engine
       - run: bun run test:release
       - run: bun test scripts/conversation.test.ts
+      - name: Build app and stage unsigned package snapshot
+        run: |
+          set -euo pipefail
+          bun run build
+          node scripts/package-macos.mjs --unsigned --stage "$RUNNER_TEMP/omnisynth-stage"
       - name: Build unsigned package (no signing credentials)
-        run: bun run dist:unsigned
+        run: |
+          set -euo pipefail
+          trap 'rm -rf "$RUNNER_TEMP/omnisynth-stage"' EXIT
+          node scripts/package-macos.mjs --unsigned --staged "$RUNNER_TEMP/omnisynth-stage"
       - name: Verify DMG, ZIP and packaged UI
         run: node scripts/verify-macos.mjs --unsigned
       - name: Verify continuing producer conversation (isolated model fixture)

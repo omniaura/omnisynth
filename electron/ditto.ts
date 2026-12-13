@@ -430,8 +430,12 @@ export async function createEndpoint(model = DEFAULT_ENDPOINT_MODEL): Promise<Di
 }
 
 export async function useEndpoint(id: string): Promise<DittoEndpoint> {
-  const endpoint = (await listEndpoints()).find((e) => e.id === id || e.slug === id);
-  if (!endpoint) throw new Error(`no endpoint "${id}"`);
+  const rec = (await fetchEndpointRecords()).find((e) => e.id === id || e.slug === id);
+  if (!rec) throw new Error(`no endpoint "${id}"`);
+  if (rec.modelMode !== "passthrough" || rec.recordEnabled !== false) {
+    throw new Error(`endpoint "${rec.slug || rec.id}" cannot be used by OmniSynth: requires passthrough mode with recording disabled`);
+  }
+  const endpoint: DittoEndpoint = { id: rec.id, slug: rec.slug, name: rec.name, model: rec.model };
   await mintKey(endpoint);
   return endpoint;
 }

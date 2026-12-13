@@ -1168,7 +1168,7 @@ export function initScript(seed: number): string {
             validateCliContainingStyles(this, true, method === "moveBefore" ? "insertBefore" : method, ref, inserted);
           }
         } else if (isSiblingOp) {
-          const parent = getParentElementSafe(this);
+          const parent = getParentNodeSafe(this);
           if (parent) {
             const inserted = [];
             for (let i = 0; i < effectiveArgs.length; i++) inserted[i] = effectiveArgs[i];

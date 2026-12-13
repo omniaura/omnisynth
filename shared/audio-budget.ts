@@ -1834,6 +1834,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
 
             let codecHasExplicitCh = false;
             let entryHasEsds = false;
+            let entryHasAlacConfig = false;
             const scanStsdChildren = (from: number, lim: number, cDepth: number): boolean => {
               if (cDepth > 4) return false;
               let cPos = from;
@@ -1901,6 +1902,34 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, flSr) : flSr;
                   track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, maxBlock >= 16 ? maxBlock : 65535);
                   track.flacDeclaredSamples = _MathMax(track.flacDeclaredSamples, flTotal);
+                } else if (match4(b, cPos + 4, 0x61, 0x6c, 0x61, 0x63)) {
+                  track.hasAudioIndicators = true;
+                  entryHasAlacConfig = true;
+                  // ALACSpecificConfig (24B): u32be frameLength, u8 compatibleVersion, u8 bitDepth,
+                  // u8 pb, u8 mb, u8 kb, u8 numChannels, u16be maxRun, u32be maxFrameBytes,
+                  // u32be avgBitRate, u32be sampleRate.
+                  // In MP4 this is a FullBox (4B version/flags + 24B config = 28B+ body).
+                  // In QuickTime MOV (`wave` -> `alac`) it may be raw 24B or wrapped in a nested 12B `alac` header.
+                  const bodyLen = cBodyEnd - cBodyStart;
+                  let cfgOff = -1;
+                  if (bodyLen >= 36 && match4(b, cBodyStart + 4, 0x61, 0x6c, 0x61, 0x63)) {
+                    cfgOff = cBodyStart + 12;
+                  } else if (bodyLen >= 28 && u32be(b, cBodyStart) === 0) {
+                    cfgOff = cBodyStart + 4;
+                  } else if (bodyLen === 24) {
+                    cfgOff = cBodyStart;
+                  } else {
+                    return false;
+                  }
+                  if (cfgOff + 24 > cBodyEnd) return false;
+                  const alacFrameLen = u32be(b, cfgOff);
+                  const alacCh = b[cfgOff + 9];
+                  const alacSr = u32be(b, cfgOff + 20);
+                  if (alacFrameLen < 1 || alacCh < 1 || alacCh > 8 || alacSr < 1000 || alacSr > 384000) return false;
+                  track.channels = _MathMax(track.channels, alacCh);
+                  codecHasExplicitCh = true;
+                  track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, alacSr) : alacSr;
+                  track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, alacFrameLen);
                 } else if (match4(b, cPos + 4, 0x77, 0x61, 0x76, 0x65)) {
                   track.hasAudioIndicators = true;
                   // QuickTime `wave` (siDecompressionParam) container wraps `esds` inside MOV v1/v2 audio entries.
@@ -1940,6 +1969,10 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
               }
             } else if (isAlac) {
+              if (!entryHasAlacConfig) {
+                track.stsdInvalid = true;
+                break;
+              }
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 4096);
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
@@ -3685,6 +3718,50 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             return _ReflectApply(origCancel, this, arguments);
           }
           const t = _Number(cancelTime);
+          if (strictAfter && _isFinite(t)) {
+            const st = _ReflectApply(_WeakMapGet, paramSchedules, [this]) as ParamScheduleState | undefined;
+            if (st && (st.curves.length > 0 || st.scalarTimes.length > 0)) {
+              const keptCurves: ParamCurveEvent[] = [];
+              let remainingCurve = 0;
+              for (let i = 0; i < st.curves.length; i++) {
+                const ev = st.curves[i];
+                if (!(ev.startTime > t)) {
+                  keptCurves[keptCurves.length] = ev;
+                  remainingCurve += ev.samples;
+                }
+              }
+              const keptTimes: number[] = [];
+              for (let i = 0; i < st.scalarTimes.length; i++) {
+                const evTime = st.scalarTimes[i];
+                if (!(evTime > t)) {
+                  keptTimes[keptTimes.length] = evTime;
+                }
+              }
+              // cancelAndHoldAtTime(t) truncates an active ramp or inserts a hold event at `t`
+              // in Blink's AudioParamTimeline::events_. Account for that retained hold event
+              // before invoking native cancel so repeated schedule+cancelAndHold pairs stay bounded.
+              const nextScalarCount = keptTimes.length + 1;
+              if (nextScalarCount > maxParamTimelineEvents) {
+                throw new _RangeError(
+                  `AudioParam.${method} exceeds maximum scheduled timeline events (${maxParamTimelineEvents}).`,
+                );
+              }
+              const nextTotal = remainingCurve + scalarBudgetSamples(nextScalarCount);
+              const update = budget.prepareObjectUpdate(this, nextTotal, `AudioParam.${method}`);
+              try {
+                const ret = _ReflectApply(origCancel, this, [t]);
+                keptTimes[keptTimes.length] = t;
+                st.curves = keptCurves;
+                st.curveSamples = remainingCurve;
+                st.scalarTimes = keptTimes;
+                update.commit();
+                return ret;
+              } catch (err) {
+                update.rollback();
+                throw err;
+              }
+            }
+          }
           const ret = _ReflectApply(origCancel, this, [t]);
           const st = _ReflectApply(_WeakMapGet, paramSchedules, [this]) as ParamScheduleState | undefined;
           if (st && _isFinite(t)) {

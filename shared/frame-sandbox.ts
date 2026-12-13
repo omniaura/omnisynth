@@ -1365,7 +1365,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
             );
           }
         } else if (isSiblingOp) {
-          const parent = getParentElementSafe(this);
+          const parent = getParentNodeSafe(this);
           if (parent) {
             const inserted: unknown[] = [];
             for (let i = 0; i < effectiveArgs.length; i++) inserted[i] = effectiveArgs[i];

@@ -1,4 +1,68 @@
 import { existsSync, readFileSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
+
+export function parsePackageArgs(argv, cwd = process.cwd()) {
+  let unsigned = false;
+  let directoryOnly = false;
+  let stageDir = null;
+  let stagedDir = null;
+  const repoRoot = resolve(cwd);
+  const rootPrefix = repoRoot.endsWith(sep) ? repoRoot : `${repoRoot}${sep}`;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--unsigned") unsigned = true;
+    else if (arg === "--dir") directoryOnly = true;
+    else if (arg === "--stage") {
+      const value = argv[++i];
+      if (!value || value.startsWith("-")) throw new Error("--stage requires a directory path.");
+      stageDir = resolve(cwd, value);
+      const stagePrefix = stageDir.endsWith(sep) ? stageDir : `${stageDir}${sep}`;
+      if (stageDir === repoRoot || repoRoot.startsWith(stagePrefix) || stageDir === sep) {
+        throw new Error(`--stage directory must not be or enclose the repository root: ${stageDir}`);
+      }
+      if (stageDir.startsWith(rootPrefix) && !stageDir.startsWith(join(repoRoot, ".tmp") + sep)) {
+        throw new Error(`--stage inside the repository must live under .tmp/: ${stageDir}`);
+      }
+    } else if (arg === "--staged") {
+      const value = argv[++i];
+      if (!value || value.startsWith("-")) throw new Error("--staged requires a directory path.");
+      stagedDir = resolve(cwd, value);
+    } else {
+      throw new Error(`Unknown packaging option: ${arg}`);
+    }
+  }
+  if (stageDir && stagedDir) throw new Error("Choose either --stage or --staged, not both.");
+  return { unsigned, directoryOnly, stageDir, stagedDir };
+}
+
+export function validateStagedSnapshot(snapshotDir, { expectedSha, expectedVersion, unsigned }) {
+  const requiredFiles = [
+    "package.json",
+    "dist/index.html",
+    "dist-electron/main.js",
+    "omnisynth-cli/cli/omnisynth.mjs",
+    "omnisynth-cli/dist-cli/render-page/index.html",
+    "license-resources/BUILD_SHA",
+    "license-resources/LICENSE",
+  ];
+  for (const rel of requiredFiles) {
+    if (!existsSync(join(snapshotDir, rel))) {
+      throw new Error(`Staged package snapshot is missing required file: ${rel}`);
+    }
+  }
+  const stagedSha = readFileSync(join(snapshotDir, "license-resources/BUILD_SHA"), "utf8").trim();
+  if (expectedSha && stagedSha !== expectedSha.trim()) {
+    throw new Error(`Staged snapshot BUILD_SHA (${stagedSha}) does not match checkout HEAD (${expectedSha.trim()}).`);
+  }
+  const stagedPkg = JSON.parse(readFileSync(join(snapshotDir, "package.json"), "utf8"));
+  if (expectedVersion && stagedPkg.version !== expectedVersion) {
+    throw new Error(`Staged snapshot version (${stagedPkg.version}) does not match package.json (${expectedVersion}).`);
+  }
+  if (stagedPkg.updatesEnabled !== !unsigned) {
+    throw new Error(`Staged snapshot updatesEnabled (${String(stagedPkg.updatesEnabled)}) does not match signing mode (unsigned=${unsigned}).`);
+  }
+  return stagedPkg;
+}
 
 export function releaseConfig(env, { unsigned = false } = {}) {
   const config = JSON.parse(readFileSync(new URL("../electron-builder.json", import.meta.url), "utf8"));

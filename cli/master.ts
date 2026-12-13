@@ -12,6 +12,7 @@
  * Every decision is computed from measurements, so the same input gives the
  * same output and the report says what changed and why.
  */
+import { maxDecodedBytes } from "./analyze.ts";
 import { integratedLoudness, limit, round, samplePeak, toDb } from "./dsp.ts";
 import { bassHarmonicSupport } from "./mixcheck.ts";
 import { applyFilters, biquad, type Biquad, butterworth, filtered, linkwitzRiley, loudnessStats, MAX_RMS_ENVELOPE_STEPS, mono, rmsEnvelope, spectralFrames, thirdOctaveLtas, tilt, truePeakDb, REFERENCE_TILT } from "./spectrum.ts";
@@ -755,7 +756,34 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
  * per-sample loudness/clipper/limiter gain. The exciter's harmonics are added to the stem
  * with the most 40–150 Hz energy (named in `harmonicsTo`).
  */
-export function applyPlanToStems(stems: Array<{ name: string; channels: Float32Array[] }>, sampleRate: number, plan: MasterPlan): { harmonicsTo?: string } {
+export function applyPlanToStems(
+  stems: Array<{ name: string; channels: Float32Array[] }>,
+  sampleRate: number,
+  plan: MasterPlan,
+  opts?: { maxBytes?: number },
+): { harmonicsTo?: string } {
+  const mixChannels = plan.post.length;
+  const budget = opts?.maxBytes ?? maxDecodedBytes();
+  let totalPostBytes = 0;
+  for (const st of stems) {
+    // Validate channel compatibility and post-upmix PCM byte budget BEFORE cloning mono channels
+    // so a mono-to-multichannel upmix (up to 64x) cannot bypass maxDecodedBytes().
+    if (st.channels.length > mixChannels) {
+      throw new Error(`stem "${st.name}" has ${st.channels.length} channels but the mix has ${mixChannels}; mastered stems would not sum to the mastered mix`);
+    }
+    if (st.channels.length < mixChannels && st.channels.length !== 1) {
+      throw new Error(`stem "${st.name}" has ${st.channels.length} channels but the mix has ${mixChannels}`);
+    }
+    const frames = st.channels[0]?.length ?? 0;
+    const postBytes = Math.max(
+      st.channels.reduce((sum, c) => sum + c.byteLength, 0),
+      mixChannels * frames * Float32Array.BYTES_PER_ELEMENT,
+    );
+    totalPostBytes += postBytes;
+    if (!Number.isFinite(totalPostBytes) || totalPostBytes > budget) {
+      throw new Error(`mastered stems exceed decoded-PCM budget after upmix (${totalPostBytes} > ${budget} bytes)`);
+    }
+  }
   let harmonicsTo: string | undefined;
   if (plan.harmonics) {
     let best = -1;
@@ -769,10 +797,8 @@ export function applyPlanToStems(stems: Array<{ name: string; channels: Float32A
   for (const st of stems) {
     // Per-channel gains need one stem channel per mix channel. A mono stem feeds every mix
     // channel equally, so it is upmixed; a stem with more channels than the mix cannot map.
-    if (st.channels.length > plan.post.length) throw new Error(`stem "${st.name}" has ${st.channels.length} channels but the mix has ${plan.post.length}; mastered stems would not sum to the mastered mix`);
-    if (st.channels.length < plan.post.length) {
-      if (st.channels.length !== 1) throw new Error(`stem "${st.name}" has ${st.channels.length} channels but the mix has ${plan.post.length}`);
-      while (st.channels.length < plan.post.length) st.channels.push(Float32Array.from(st.channels[0]));
+    if (st.channels.length < mixChannels) {
+      while (st.channels.length < mixChannels) st.channels.push(Float32Array.from(st.channels[0]));
     }
     applyEq(st.channels, sampleRate, plan.eq);
     if (plan.monoBelow) monoBelow(st.channels, sampleRate, plan.monoBelow);

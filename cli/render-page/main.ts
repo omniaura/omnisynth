@@ -925,6 +925,7 @@ const clampReverbFade = (f: unknown): unknown => {
   return _isFinite(n) ? _MathMax(0, _MathMin(MAX_REVERB_FADE_SECONDS, n)) : 0.1;
 };
 
+let activeRenderContext: BaseAudioContext | null = null;
 (() => {
   type ReverbNode = ConvolverNode & { duration?: unknown; fade?: unknown; generate(...g: unknown[]): void };
   type ReverbContext = BaseAudioContext & { createReverb?: (...args: unknown[]) => ReverbNode };
@@ -940,10 +941,11 @@ const clampReverbFade = (f: unknown): unknown => {
       const rawFade = args[1];
       args[0] = clampReverbDuration(rawDuration);
       args[1] = clampReverbFade(rawFade);
+      const isHostContext = this === activeRenderContext;
       const convolver = _ReflectApply(create, this, args);
       if (rawDuration !== undefined) convolver.duration = args[0];
       if (rawFade !== undefined) convolver.fade = args[1];
-      if (!args[4] && !convolver.buffer) _ReflectApply(_SetAdd, awaitingIR, [convolver]);
+      if (isHostContext && !args[4] && !convolver.buffer) _ReflectApply(_SetAdd, awaitingIR, [convolver]);
       const generate = convolver.generate;
       if (typeof generate === "function") {
         _ObjectDefineProperty(convolver, "generate", {
@@ -955,8 +957,14 @@ const clampReverbFade = (f: unknown): unknown => {
             const gFade = g[1];
             g[0] = clampReverbDuration(gDur);
             g[1] = clampReverbFade(gFade);
-            if (!g[4]) _ReflectApply(_SetAdd, awaitingIR, [convolver]);
-            _ReflectApply(generate, convolver, g);
+            const trackIR = isHostContext && !g[4];
+            if (trackIR) _ReflectApply(_SetAdd, awaitingIR, [convolver]);
+            try {
+              _ReflectApply(generate, convolver, g);
+            } catch (err) {
+              if (trackIR) _ReflectApply(_SetDelete, awaitingIR, [convolver]);
+              throw err;
+            }
             if (gDur !== undefined) convolver.duration = g[0];
             if (gFade !== undefined) convolver.fade = g[1];
             if (convolver.buffer && g[4]) _ReflectApply(_SetDelete, awaitingIR, [convolver]);
@@ -1086,6 +1094,9 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   const duration = o.seconds + o.tail;
   const frames = _MathMax(1, _MathCeil(duration * o.sampleRate));
   const context = new _OfflineAudioContext(2, frames, o.sampleRate);
+  activeRenderContext = context;
+  _ReflectApply(_SetClear, awaitingIR, []);
+  try {
   webaudio.setAudioContext(context);
   webaudio.setSuperdoughAudioController(null);
   webaudio.resetGlobalEffects();
@@ -1186,11 +1197,21 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
       } finally {
         activeVoiceHandleCapture = null;
       }
-      if (o.maxPolyphony && sounding) {
+      if (o.maxPolyphony) {
         _ReflectApply(_arrayReverse, captured, []);
         const handle = _ReflectApply(_arrayFind, captured, [(c: unknown) => c && typeof c === "object" && ("node" in c || "stop" in c)]) as (typeof active)[number]["handle"] | undefined;
-        const release = _Number(value.release ?? 0.1);
-        if (handle) _ReflectApply(_arrayPush, active, [{ end: onset + voiceDuration + (_isFinite(release) ? release : 0.1), handle }]);
+        const clampEnv = (raw: unknown, fallback: number): number => {
+          if (raw === undefined || raw === null) return fallback;
+          const n = _Number(raw);
+          return _isFinite(n) && n >= 0 ? _MathMin(MAX_STRUDEL_VOICE_DURATION_SECONDS, n) : fallback;
+        };
+        const attack = clampEnv(value.attack, 0);
+        const hold = clampEnv(value.hold, 0);
+        const decay = clampEnv(value.decay, 0);
+        const release = clampEnv(value.release, 0.1);
+        const fxRelease = clampEnv(value.FXrelease, 0);
+        const activeSpan = _MathMax(voiceDuration, attack + hold + decay) + release + fxRelease;
+        if (handle) _ReflectApply(_arrayPush, active, [{ end: onset + activeSpan, handle }]);
       }
     }
   };
@@ -1223,6 +1244,10 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   }
   webaudio.resetGlobalEffects();
   return nullProto({ channels: [buffer.getChannelData(0), buffer.getChannelData(1)], sampleRate: buffer.sampleRate, scheduled: next, stolen, skipped });
+  } finally {
+    activeRenderContext = null;
+    _ReflectApply(_SetClear, awaitingIR, []);
+  }
 }
 
 function deleteStoredResult(key: string): void {

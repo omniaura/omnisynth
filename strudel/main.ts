@@ -236,7 +236,7 @@ const message = (value: Record<string, unknown>) =>
 const state = () => ({ playing, error, events, audioContext: getAudioContext().state });
 
 const MAX_PROTO_CHAIN_DEPTH = 64;
-function assertNoCustomProtoOverride(target: object, prop: "then" | "set"): void {
+function assertNoCustomProtoOverride(target: object, prop: "then" | "set" | "withValue" | "analyze"): void {
   let cur: object | null = target;
   let depth = 0;
   while (cur !== null && depth < MAX_PROTO_CHAIN_DEPTH) {
@@ -402,6 +402,8 @@ const initialization = initStrudel({
     }
     assertNoCustomThen(pattern);
     assertNoCustomProtoOverride(pattern, "set");
+    assertNoCustomProtoOverride(pattern, "withValue");
+    assertNoCustomProtoOverride(pattern, "analyze");
     const analyzed = typeof origPatternAnalyze === "function"
       ? (_ReflectApply(origPatternAnalyze, pattern, [1]) as Pattern)
       : pattern;
@@ -544,6 +546,7 @@ const initialization = initStrudel({
     ],
     silentWriteGlobals: ["all", "each", "hush", "cpm", "setCps", "setcps", "setCpm", "setcpm"],
     extraSealedProtos: [TimeSpan?.prototype],
+    lockScopeGlobals: true,
   });
   hardenSuperdoughSoundMap(capturedSoundMap, { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap });
   // Seal JS built-in constructors, prototypes (including String.prototype after initStrudel's

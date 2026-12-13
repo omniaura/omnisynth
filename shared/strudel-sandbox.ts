@@ -635,6 +635,12 @@ export interface StrudelLockdownOptions {
   silentWriteGlobals?: readonly string[];
   /** Additional core prototypes (`State.prototype`, `Hap.prototype`, `TimeSpan.prototype`, `Fraction.prototype`) to seal. */
   extraSealedProtos?: readonly (object | null | undefined)[];
+  /**
+   * Lock all remaining allowed Strudel globals (discovered via `strudelScope`) as own
+   * non-writable, non-configurable properties on `target` (and `strudelScope`) so untrusted
+   * patterns cannot persistently trojanize or brick `s`, `note`, `stack`, etc. across evaluations.
+   */
+  lockScopeGlobals?: boolean;
 }
 
 function lockReadOnlySilentWrite(target: Record<string, unknown>, name: string): void {
@@ -660,8 +666,11 @@ function lockReadOnlySilentWrite(target: Record<string, unknown>, name: string):
   }
 }
 
-function sealPrototypeObject(proto: object | null | undefined, silentWriteKeys?: Set<string>): void {
-  if (!proto || typeof proto !== "object") return;
+function sealPrototypeObject(
+  proto: object | ((...args: never[]) => unknown) | null | undefined,
+  silentWriteKeys?: Set<string>,
+): void {
+  if (!proto || (typeof proto !== "object" && typeof proto !== "function")) return;
   const keys = _ReflectOwnKeys(proto);
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
@@ -796,6 +805,43 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
     }
   }
 
+  if (opts.lockScopeGlobals && scopeObj && typeof scopeObj === "object") {
+    const scopeRec = scopeObj as Record<string, unknown>;
+    const scopeKeys = _ReflectOwnKeys(scopeRec);
+    for (let i = 0; i < scopeKeys.length; i++) {
+      const key = scopeKeys[i];
+      if (typeof key !== "string" || !key) continue;
+      for (const container of [target, scopeRec]) {
+        const desc = _ObjectGetOwnPropertyDescriptor(container, key);
+        if (!desc || desc.configurable === false) continue;
+        try {
+          if ("value" in desc) {
+            _ObjectDefineProperty(container, key, {
+              configurable: false,
+              writable: false,
+              enumerable: desc.enumerable ?? true,
+              value: desc.value,
+            });
+          } else {
+            _ObjectDefineProperty(container, key, {
+              configurable: false,
+              enumerable: desc.enumerable ?? true,
+              get: desc.get,
+              set: desc.set,
+            });
+          }
+        } catch {
+          /* ignore non-configurable host global */
+        }
+      }
+    }
+    try {
+      if (_ObjectIsExtensible(scopeRec)) _ObjectPreventExtensions(scopeRec);
+    } catch {
+      /* ignore */
+    }
+  }
+
   if (opts.patternProto) {
     lockdownStrudelPatternPrototype(opts.patternProto, {
       sealAll: opts.sealPatternProto,
@@ -803,19 +849,36 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
     });
   }
   if (opts.sealPatternProto) {
-    for (const coreCtorName of ["State", "Hap", "TimeSpan", "Fraction"] as const) {
+    const patternCtor =
+      (opts.patternProto && typeof (opts.patternProto as { constructor?: unknown }).constructor === "function"
+        ? ((opts.patternProto as { constructor?: unknown }).constructor as (...args: never[]) => unknown)
+        : undefined) ??
+      (typeof target.Pattern === "function" ? (target.Pattern as (...args: never[]) => unknown) : undefined);
+    if (patternCtor && patternCtor !== Object) {
+      sealPrototypeObject(patternCtor);
+    }
+    for (const coreCtorName of ["Pattern", "State", "Hap", "TimeSpan", "Fraction"] as const) {
       const ctor = target[coreCtorName] as unknown;
       if (typeof ctor === "function") {
         const coreProto = (ctor as { prototype?: unknown }).prototype;
         if (coreProto && typeof coreProto === "object") {
           sealPrototypeObject(coreProto);
         }
+        sealPrototypeObject(ctor as (...args: never[]) => unknown);
       }
     }
   }
   if (opts.extraSealedProtos) {
     for (let i = 0; i < opts.extraSealedProtos.length; i++) {
-      sealPrototypeObject(opts.extraSealedProtos[i]);
+      const extraProto = opts.extraSealedProtos[i];
+      sealPrototypeObject(extraProto);
+      const extraCtor =
+        extraProto && typeof (extraProto as { constructor?: unknown }).constructor === "function"
+          ? ((extraProto as { constructor?: unknown }).constructor as (...args: never[]) => unknown)
+          : undefined;
+      if (extraCtor && extraCtor !== Object) {
+        sealPrototypeObject(extraCtor);
+      }
     }
   }
 }
@@ -3074,7 +3137,38 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       lockBuiltinDescriptor(perfProto, "now");
       _ObjectPreventExtensions(perfProto);
     }
-    lockBuiltinDescriptor(perfObj, "now");
+    const ownPerfNow = _ObjectGetOwnPropertyDescriptor(perfObj, "now");
+    if (ownPerfNow) {
+      lockBuiltinDescriptor(perfObj, "now");
+    } else if (perfProto && perfProto !== objectProto) {
+      const protoPerfNow = _ObjectGetOwnPropertyDescriptor(perfProto, "now");
+      if (protoPerfNow) {
+        try {
+          if ("value" in protoPerfNow) {
+            _ObjectDefineProperty(perfObj, "now", {
+              value: protoPerfNow.value,
+              writable: false,
+              enumerable: protoPerfNow.enumerable ?? false,
+              configurable: false,
+            });
+          } else {
+            _ObjectDefineProperty(perfObj, "now", {
+              get: protoPerfNow.get,
+              set: protoPerfNow.set,
+              enumerable: protoPerfNow.enumerable ?? false,
+              configurable: false,
+            });
+          }
+        } catch {
+          /* ignore non-configurable exotic property */
+        }
+      }
+    }
+    try {
+      if (_ObjectIsExtensible(perfObj)) _ObjectPreventExtensions(perfObj);
+    } catch {
+      /* ignore non-extensible exotic host object */
+    }
   }
 
   for (const ctor of ctorsToSeal) {

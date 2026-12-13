@@ -30,6 +30,7 @@ const _Error = Error;
 const _TypeError = TypeError;
 const _RangeError = RangeError;
 const _String = String;
+const _StringSlice = String.prototype.slice;
 const _Number = Number;
 const _isFinite = Number.isFinite;
 
@@ -1011,7 +1012,15 @@ export function hardenHydraRuntime(
     }
     if (pinnedKeys.length > 0) {
       try {
-        console.warn(`Hydra resetSketch: could not remove pinned properties: ${pinnedKeys.slice(0, 8).map((k) => (k.length > 64 ? k.slice(0, 61) + "..." : k)).join(", ")}${pinnedKeys.length > 8 ? ` (+${pinnedKeys.length - 8} more)` : ""}`);
+        const limit = pinnedKeys.length < 8 ? pinnedKeys.length : 8;
+        let summary = "";
+        for (let i = 0; i < limit; i++) {
+          const key = pinnedKeys[i];
+          const truncated = key.length > 64 ? `${_ReflectApply(_StringSlice, key, [0, 61])}...` : key;
+          summary = i === 0 ? truncated : `${summary}, ${truncated}`;
+        }
+        const extra = pinnedKeys.length > 8 ? ` (+${pinnedKeys.length - 8} more)` : "";
+        console.warn(`Hydra resetSketch: could not remove pinned properties: ${summary}${extra}`);
       } catch {
         /* ignore console failure */
       }

@@ -385,6 +385,7 @@ let lastEditedPattern: Pattern | null = null;
 let activeEvalTicket: number | null = null;
 let evalInFlight = 0;
 let bootstrappingRepl = false;
+let bootstrapEvalError: Error | null = null;
 
 const initialization = initStrudel({
   editPattern: (pattern: Pattern) => {
@@ -429,6 +430,10 @@ const initialization = initStrudel({
     }
   },
   onEvalError: (value: Error) => {
+    if (bootstrappingRepl) {
+      bootstrapEvalError = value;
+      return;
+    }
     if (activeEvalTicket !== null && activeEvalTicket === generation) {
       error = value.message;
     }
@@ -440,10 +445,18 @@ const initialization = initStrudel({
   // so every `repl.evaluate()` thereafter sees non-configurable read-only bindings with silent-write
   // setters instead of writable/configurable targets that untrusted code can poison or brick.
   bootstrappingRepl = true;
+  bootstrapEvalError = null;
+  let bootstrapPattern: unknown;
   try {
-    await evaluate("silence", false);
+    bootstrapPattern = await evaluate("silence", false);
   } finally {
     bootstrappingRepl = false;
+  }
+  if (bootstrapEvalError) {
+    throw bootstrapEvalError;
+  }
+  if (!bootstrapPattern) {
+    throw new _Error("Strudel REPL lockdown bootstrap failed.");
   }
   const rawSoundMap = (globalThis as Record<string, unknown>).soundMap;
   if (rawSoundMap && typeof rawSoundMap === "object") {

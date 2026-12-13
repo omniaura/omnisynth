@@ -1122,7 +1122,10 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
     const on = new Map(
       drumIdx.map((i) => {
         const detected = detectOnsets(filtered(mono(stems[i].channels), hp), sr, { minRiseDb: 15, refractoryMs: 30, relMinDb: -24 });
-        return [i, detected.length > MAX_CROSS_FLAM_ONSETS_PER_STEM ? detected.slice(0, MAX_CROSS_FLAM_ONSETS_PER_STEM) : detected] as const;
+        const sampled = detected.length > MAX_CROSS_FLAM_ONSETS_PER_STEM
+          ? Array.from({ length: MAX_CROSS_FLAM_ONSETS_PER_STEM }, (_, n) => detected[Math.floor(n * (detected.length - 1) / (MAX_CROSS_FLAM_ONSETS_PER_STEM - 1))]!)
+          : detected;
+        return [i, sampled] as const;
       }),
     );
     let pairEventsBudget = MAX_CROSS_FLAM_PAIR_EVENTS;

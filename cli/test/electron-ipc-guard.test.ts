@@ -8216,7 +8216,7 @@ test("worklet extends regex lexing, WebIDL ToUint32 audio/ImageData bounds, WebG
     globalThis.CSSStyleDeclaration = FakeCssStyle;
     globalThis.WebGL2RenderingContext = FakeWebGL2;
 
-    const { webgl } = installGraphicsAllocationGuards({ maxSurfaceDim: 4096, maxWebglBytes: 64 * 1024 * 1024 });
+    const { webgl } = installGraphicsAllocationGuards({ maxDim: 4096, maxLiveWebglBytes: 64 * 1024 * 1024 });
 
     // A. ImageData ToUint32 negative wraparound must be rejected.
     const arr = new Uint8ClampedArray(4 * 8192 * 2);

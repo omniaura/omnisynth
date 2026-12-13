@@ -784,12 +784,43 @@ export function hardenHydraRuntime(
                 `Hydra .out() transform shader exceeds maximum ${MAX_HYDRA_GLSL_CHARS} characters.`,
               );
             }
-            safeTransform = _ObjectFreeze({
-              name: trRec.name,
-              type: trRec.type,
-              glsl: trGlsl,
-              inputs: _isArray(trRec.inputs) ? trRec.inputs : undefined,
-            });
+              const rawInputs = trRec.inputs;
+              let safeInputs: unknown[] | undefined;
+              if (_isArray(rawInputs)) {
+                const inputLen = rawInputs.length;
+                if (inputLen > MAX_HYDRA_USER_ARGS) {
+                  throw new _RangeError(`Hydra transform exceeds maximum ${MAX_HYDRA_USER_ARGS} inputs.`);
+                }
+                safeInputs = [];
+                for (let ii = 0; ii < inputLen; ii++) {
+                  const rawInput = rawInputs[ii];
+                  if (!rawInput || typeof rawInput !== "object" || _isArray(rawInput)) {
+                    throw new _TypeError("Hydra transform inputs must be descriptor objects.");
+                  }
+                  const inputRec = rawInput as Record<string, unknown>;
+                  const inputName = inputRec.name;
+                  const inputType = inputRec.type;
+                  const inputDefault = inputRec.default;
+                  if (
+                    typeof inputName !== "string" ||
+                    typeof inputType !== "string" ||
+                    (inputDefault !== undefined &&
+                      typeof inputDefault !== "string" &&
+                      typeof inputDefault !== "number" &&
+                      typeof inputDefault !== "boolean")
+                  ) {
+                    throw new _TypeError("Hydra transform input descriptor has invalid fields.");
+                  }
+                  safeInputs[ii] = _ObjectFreeze({ name: inputName, type: inputType, default: inputDefault });
+                }
+                _ObjectFreeze(safeInputs);
+              }
+              safeTransform = _ObjectFreeze({
+                name: trRec.name,
+                type: trRec.type,
+                glsl: trGlsl,
+                inputs: safeInputs,
+              });
           }
         }
         const clonedStep: Record<string, unknown> = {

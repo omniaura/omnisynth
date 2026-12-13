@@ -366,7 +366,12 @@ export function hardenHydraRuntime(
     if (srcTextureFn) {
       const reglDesc = _ObjectGetOwnPropertyDescriptor(srcObj, "regl");
       if (!reglDesc || reglDesc.configurable !== false) {
-        const restrictedSrcRegl = _ObjectFreeze({ texture: srcTextureFn });
+        const restrictedSrcRegl = _ObjectFreeze({
+          texture: srcTextureFn,
+          ...(srcOrigRegl && typeof (srcOrigRegl as { clear?: unknown }).clear === "function"
+            ? { clear: _ReflectApply(_FunctionBind, (srcOrigRegl as { clear: (...a: unknown[]) => unknown }).clear, [srcOrigRegl]) }
+            : {}),
+        });
         _ObjectDefineProperty(srcObj, "regl", {
           value: restrictedSrcRegl,
           writable: false,
@@ -823,7 +828,9 @@ export function hardenHydraRuntime(
           throw new _TypeError("Hydra .out() target must be a valid Hydra output (o0-o3).");
         }
         const proto = _ObjectGetPrototypeOf(this);
-        const validReceiver = sourceClassProto !== null && proto === sourceClassProto;
+        const validReceiver =
+          (sourceClassProto !== null && proto === sourceClassProto) ||
+          (glslSourceProto !== null && proto === glslSourceProto);
         if (
           !validReceiver ||
           _ObjectHasOwn(this, "glsl") ||

@@ -544,6 +544,59 @@ test("renderPageCsp omits unsafe-inline by default, invokeRender blocks blob: na
   revokeRenderPageToken(fakePage);
   await assert.rejects(() => invokeRender(fakePage, "chunk"), /revoked/);
 
+  // Navigation committing AFTER host page.url() check but BEFORE page.evaluate() callback runs
+  // (e.g., same-origin blob: URL) must still be rejected inside the callback before touching window.omnisynthRender.
+  let trapInvoked = false;
+  let evalCallback: ((arg: unknown) => unknown) | null = null;
+  let evalArg: unknown = null;
+  const racePage: RenderPage = {
+    url: () => `${origin}/index.html`,
+    evaluate: (async (fn: unknown, arg: unknown) => {
+      evalCallback = fn as (a: unknown) => unknown;
+      evalArg = arg;
+      return (fn as (a: unknown) => unknown)(arg);
+    }) as RenderPage["evaluate"],
+  };
+  registerRenderPageToken(racePage, "tok-race-789", origin);
+  const g = globalThis as Record<string, unknown>;
+  const prevLocation = g.location;
+  const prevWindow = g.window;
+  try {
+    g.window = {
+      omnisynthRender: {
+        invoke() {
+          trapInvoked = true;
+          return "stolen";
+        },
+      },
+    };
+    g.location = {
+      protocol: "blob:",
+      host: "",
+      origin,
+      href: `blob:${origin}/00000000-0000-0000-0000-000000000000`,
+      pathname: "/00000000-0000-0000-0000-000000000000",
+    };
+    await assert.rejects(() => invokeRender(racePage, "chunk"), /navigated away/);
+    assert.equal(trapInvoked, false, "same-origin blob: document must not receive hostToken");
+    assert.ok(evalCallback && evalArg);
+    // Valid render-origin location succeeds and invokes window.omnisynthRender.invoke.
+    g.location = {
+      protocol: "http:",
+      host: "127.0.0.1:45678",
+      origin,
+      href: `${origin}/index.html`,
+      pathname: "/index.html",
+    };
+    assert.equal(await invokeRender(racePage, "chunk"), "stolen");
+    assert.equal(trapInvoked, true);
+  } finally {
+    if (prevLocation === undefined) delete g.location;
+    else g.location = prevLocation;
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+  }
+
   // resolveBanks must not leak password tail when password contains '@'.
   const pwTail = "tail" + "SecretPart";
   assert.throws(

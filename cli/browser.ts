@@ -1442,6 +1442,23 @@ export function invokeRender<T = unknown>(page: RenderPage, method: string, ...a
     }
   }
   const token = renderPageTokens.get(page as object) ?? "";
+  if (expectedOrigin) {
+    return page.evaluate(
+      ([t, m, a, o]) => {
+        const proto = location.protocol;
+        if (
+          (proto !== "http:" && proto !== "https:") ||
+          location.origin !== o ||
+          `${proto}//${location.host}` !== o ||
+          (location.pathname !== "/" && location.pathname !== "/index.html")
+        ) {
+          throw new Error("render page navigated away from trusted render origin");
+        }
+        return window.omnisynthRender.invoke(t as string, m as string, a as unknown[]);
+      },
+      [token, method, args, expectedOrigin] as const,
+    ) as Promise<T>;
+  }
   return page.evaluate(
     ([t, m, a]) => window.omnisynthRender.invoke(t as string, m as string, a as unknown[]),
     [token, method, args] as const,

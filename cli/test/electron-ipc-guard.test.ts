@@ -9664,60 +9664,58 @@ test("Pass 38: pre-decode ID3v2.3/MP4-elst/Ogg-Opus parsers, Transferable Stream
 
   // 6. CLI browser initScript assertSafeCliStyleCss must block newline bad-string and unquoted url(/*) @import blob: bypasses.
   const { initScript } = await import("../browser.ts");
-  const cssScript = `
-    import assert from "node:assert/strict";
-    let textContentStore = "";
-    class FakeNode {
-      get nodeType() { return 1; }
-      get firstChild() { return null; }
-      get nextSibling() { return null; }
-      get parentNode() { return null; }
-      get parentElement() { return null; }
-      get textContent() { return textContentStore; }
-      set textContent(v) { textContentStore = String(v); }
-      get nodeValue() { return null; }
-      set nodeValue(_) {}
-    }
-    class FakeElement extends FakeNode {
-      get localName() { return "style"; }
-    }
-    class FakeHTMLStyleElement extends FakeElement {}
-    class FakeCharData extends FakeNode {
-      get nodeType() { return 3; }
-    }
-    globalThis.window = globalThis;
-    globalThis.Node = FakeNode;
-    globalThis.Element = FakeElement;
-    globalThis.HTMLStyleElement = FakeHTMLStyleElement;
-    globalThis.CharacterData = FakeCharData;
-    globalThis.Document = class {};
-    globalThis.DocumentFragment = class {};
-    globalThis.ShadowRoot = class {};
-    globalThis.Range = class {};
-    globalThis.Selection = class {};
-    globalThis.HTMLIFrameElement = class {};
-    globalThis.document = { createElement: () => new FakeHTMLStyleElement() };
-    (0, eval)(${JSON.stringify(initScript(1))});
-    const styleEl = new FakeHTMLStyleElement();
-    assert.throws(
-      () => { styleEl.textContent = '@import url(/*);\\n@import "blob:https://example.com/1";'; },
-      /@import with blob:/,
-      "unquoted url(/*) must not hide subsequent @import blob:",
-    );
-    assert.throws(
-      () => { styleEl.textContent = '@import "a\\n"/*";\\n@import "blob:https://example.com/2";'; },
-      /@import with blob:/,
-      "newline-terminated bad-string before /* must not hide subsequent @import blob:",
-    );
-    assert.doesNotThrow(
-      () => { styleEl.textContent = "body { color: red; }"; },
-      "benign CSS remains allowed",
-    );
-    console.log("CLI_CSS_PASS38_OK");
-  `;
-  const cssRun = spawnSync(process.execPath, ["--input-type=module"], { input: cssScript, encoding: "utf8", timeout: 15_000 });
-  assert.equal(cssRun.status, 0, `Pass 38 CLI CSS child test failed:\n${cssRun.error?.message ?? cssRun.stderr}`);
-  assert.match(cssRun.stdout, /CLI_CSS_PASS38_OK/);
+  const vm = await import("node:vm");
+  let textContentStore = "";
+  class FakeNode {
+    get nodeType() { return 1; }
+    get firstChild() { return null; }
+    get nextSibling() { return null; }
+    get parentNode() { return null; }
+    get parentElement() { return null; }
+    get textContent() { return textContentStore; }
+    set textContent(v: unknown) { textContentStore = String(v); }
+    get nodeValue() { return null; }
+    set nodeValue(_: unknown) {}
+  }
+  class FakeElement extends FakeNode {
+    get localName() { return "style"; }
+  }
+  class FakeHTMLStyleElement extends FakeElement {}
+  class FakeCharData extends FakeNode {
+    get nodeType() { return 3; }
+  }
+  const cssCtx: Record<string, unknown> = {
+    Node: FakeNode,
+    Element: FakeElement,
+    HTMLStyleElement: FakeHTMLStyleElement,
+    CharacterData: FakeCharData,
+    Document: class {},
+    DocumentFragment: class {},
+    ShadowRoot: class {},
+    Range: class {},
+    Selection: class {},
+    HTMLIFrameElement: class {},
+    document: { createElement: () => new FakeHTMLStyleElement() },
+    console,
+  };
+  cssCtx.window = cssCtx;
+  cssCtx.globalThis = cssCtx;
+  vm.runInNewContext(initScript(1), cssCtx);
+  const styleEl = new FakeHTMLStyleElement();
+  assert.throws(
+    () => { styleEl.textContent = '@import url(/*);\n@import "blob:https://example.com/1";'; },
+    /@import with blob:/,
+    "unquoted url(/*) must not hide subsequent @import blob:",
+  );
+  assert.throws(
+    () => { styleEl.textContent = '@import "a\n"/*";\n@import "blob:https://example.com/2";'; },
+    /@import with blob:/,
+    "newline-terminated bad-string before /* must not hide subsequent @import blob:",
+  );
+  assert.doesNotThrow(
+    () => { styleEl.textContent = "body { color: red; }"; },
+    "benign CSS remains allowed",
+  );
 
   // 7. CLI Float32 arithmetic clamping (`applyFx`, `mixcheck` `stemsMatch`/`kickToMixDb`) & `master()` floored metrics.
   const { applyFx } = await import("../mixchain.ts");

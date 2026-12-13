@@ -3230,7 +3230,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         configurable: false,
         writable: false,
         enumerable: cfdDesc.enumerable ?? true,
-        value(this: BaseAudioContext, wet?: unknown, time?: unknown, feedback?: unknown) {
+          value(this: BaseAudioContext, wet: unknown = 0.5, time: unknown = 0.25, feedback: unknown = 0.5) {
           if (guardedCreateDelay && origCreateGainFn) {
             const delayNode = _ReflectApply(guardedCreateDelay, this, []) as DelayNode & {
               feedbackGain?: GainNode;

@@ -373,7 +373,10 @@ export class ModMatrix {
         try {
           live.sampledBase = handle.get();
         } catch {
-          live.sampledBase = clamped;
+          live.handle = undefined;
+          live.sampledHandle = undefined;
+          live.sampledBase = undefined;
+          continue;
         }
       }
       try {

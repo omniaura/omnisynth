@@ -203,6 +203,11 @@ export function lsystem(
     totalRuleCharsTokenized += boundedVal.length;
     if (!chargeBudget(Math.max(1, boundedVal.length))) return null;
     const tokens = boundedVal.trim().replace(/([+-])(?=\d)/g, "$1 ").split(/\s+/).filter(Boolean).slice(0, maxSymbols);
+    if (boundedVal.length < rawVal.length && tokens.length === 0) {
+      const identity = [sym];
+      tokenizedRules.set(sym, identity);
+      return identity;
+    }
     tokenizedRules.set(sym, tokens);
     return tokens;
   };

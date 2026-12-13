@@ -1,13 +1,33 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
+
+function canonicalizePath(targetPath) {
+  const abs = resolve(targetPath);
+  const missing = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) return abs;
+    missing.unshift(cur.slice(parent.endsWith(sep) ? parent.length : parent.length + 1));
+    cur = parent;
+  }
+  const realBase = realpathSync(cur);
+  return missing.length > 0 ? join(realBase, ...missing) : realBase;
+}
+
+function normalizePathForCompare(p) {
+  return process.platform === "darwin" || process.platform === "win32" ? p.toLowerCase() : p;
+}
 
 export function parsePackageArgs(argv, cwd = process.cwd()) {
   let unsigned = false;
   let directoryOnly = false;
   let stageDir = null;
   let stagedDir = null;
-  const repoRoot = resolve(cwd);
-  const rootPrefix = repoRoot.endsWith(sep) ? repoRoot : `${repoRoot}${sep}`;
+  const repoRoot = canonicalizePath(cwd);
+  const repoRootCmp = normalizePathForCompare(repoRoot);
+  const rootPrefixCmp = repoRootCmp.endsWith(sep) ? repoRootCmp : `${repoRootCmp}${sep}`;
+  const tmpPrefixCmp = normalizePathForCompare(join(repoRoot, ".tmp") + sep);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--unsigned") unsigned = true;
@@ -16,11 +36,13 @@ export function parsePackageArgs(argv, cwd = process.cwd()) {
       const value = argv[++i];
       if (!value || value.startsWith("-")) throw new Error("--stage requires a directory path.");
       stageDir = resolve(cwd, value);
-      const stagePrefix = stageDir.endsWith(sep) ? stageDir : `${stageDir}${sep}`;
-      if (stageDir === repoRoot || repoRoot.startsWith(stagePrefix) || stageDir === sep) {
+      const canonicalStageDir = canonicalizePath(stageDir);
+      const stageCmp = normalizePathForCompare(canonicalStageDir);
+      const stagePrefixCmp = stageCmp.endsWith(sep) ? stageCmp : `${stageCmp}${sep}`;
+      if (stageCmp === repoRootCmp || repoRootCmp.startsWith(stagePrefixCmp) || canonicalStageDir === sep) {
         throw new Error(`--stage directory must not be or enclose the repository root: ${stageDir}`);
       }
-      if (stageDir.startsWith(rootPrefix) && !stageDir.startsWith(join(repoRoot, ".tmp") + sep)) {
+      if (stageCmp.startsWith(rootPrefixCmp) && !stageCmp.startsWith(tmpPrefixCmp)) {
         throw new Error(`--stage inside the repository must live under .tmp/: ${stageDir}`);
       }
     } else if (arg === "--staged") {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -85,6 +85,13 @@ test("packaging stage/staged argument parsing, snapshot validation, and release 
     assert.throws(() => parsePackageArgs(["--stage", "."], repo), /repository root/);
     assert.throws(() => parsePackageArgs(["--stage", ".."], repo), /repository root/);
     assert.throws(() => parsePackageArgs(["--stage", "src"], repo), /\.tmp\//);
+    const repoAlias = join(dir, "repo-link");
+    symlinkSync(repo, repoAlias);
+    assert.throws(() => parsePackageArgs(["--stage", repoAlias], repo), /repository root/);
+    assert.throws(() => parsePackageArgs(["--stage", join(repoAlias, "src")], repo), /\.tmp\//);
+    if (process.platform === "darwin") {
+      assert.throws(() => parsePackageArgs(["--stage", join(dir, "REPO")], repo), /repository root/);
+    }
     assert.throws(() => parsePackageArgs(["--unknown"], repo), /Unknown packaging option/);
     assert.equal(parsePackageArgs(["--stage", ".tmp/stage-ok"], repo).stageDir, join(repo, ".tmp", "stage-ok"));
 

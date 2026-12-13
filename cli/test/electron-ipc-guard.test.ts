@@ -8343,7 +8343,7 @@ test("worklet extends regex lexing, WebIDL ToUint32 audio/ImageData bounds, WebG
   assert.equal(resolveCodexEnvKeyName("https://custom-proxy.example/v1", "MY_PROXY_KEY"), "MY_PROXY_KEY");
 });
 
-test("worklet guard rewrites hashbang+U+2028/U+2029 imports, audio-budget enforces ALAC cookies and cancelAndHoldAtTime caps, frame-sandbox guards DocumentFragment sibling ops, graphics-budget checks drawingBufferFormat, and ditto useEndpoint enforces privacy", () => {
+test("worklet guard rewrites hashbang+U+2028/U+2029 imports, audio-budget enforces ALAC cookies and cancelAndHoldAtTime caps, frame-sandbox guards DocumentFragment sibling ops, graphics-budget checks drawingBufferFormat, and ditto useEndpoint enforces privacy", async () => {
   // 1. Worklet hashbang (#!) terminated by U+2028 / U+2029 / CRLF must still rewrite static import & import.meta.
   const workletUrl = pathToFileURL(resolve(process.cwd(), "shared", "worklet-guard.ts")).href;
   const workletScript = `
@@ -8476,6 +8476,14 @@ test("worklet guard rewrites hashbang+U+2028/U+2029 imports, audio-budget enforc
         p2.cancelAndHoldAtTime(i);
       }
     }, /exceeds maximum scheduled timeline events/);
+
+    // Same-timestamp cancelAndHoldAtTime(t) after setValueAtTime(v, t) must coalesce rather than double-count.
+    const p3 = new FakeAudioParam();
+    p3.setValueAtTime(1, 5);
+    for (let i = 0; i < 30; i++) {
+      p3.cancelAndHoldAtTime(5);
+    }
+    p3.cancelScheduledValues(0);
     console.log("CANCEL_AND_HOLD_OK");
   `;
   const pRun = spawnSync(process.execPath, ["--input-type=module", "-e", paramScript], { encoding: "utf8", timeout: 15000 });
@@ -8616,9 +8624,15 @@ test("worklet guard rewrites hashbang+U+2028/U+2029 imports, audio-budget enforc
   assert.equal(gRun.status, 0, `WebGL2 drawingBufferStorage format test failed:\n${gRun.stderr}`);
   assert.match(gRun.stdout, /WEBGL_DBS_FORMAT_OK/);
 
-  // 6. electron/ditto.ts useEndpoint must enforce passthrough + recordEnabled === false privacy checks.
+  // 6. electron/ditto.ts useEndpoint enforces passthrough + recordEnabled === false (allowing omitted flags only for the app-owned endpoint).
   const dittoSrc = readFileSync(resolve(process.cwd(), "electron", "ditto.ts"), "utf8");
   const useEndpointBlock = dittoSrc.slice(dittoSrc.indexOf("export async function useEndpoint"));
   assert.match(useEndpointBlock, /fetchEndpointRecords\(\)/);
-  assert.match(useEndpointBlock, /rec\.modelMode !== "passthrough" \|\| rec\.recordEnabled !== false/);
+  assert.match(useEndpointBlock, /isPrivateOmnisynthEndpoint\(rec,\s*readDittoSession\(\)\.endpoint\)/);
+  const { isPrivateOmnisynthEndpoint } = await import("../../electron/ipc-guard.ts");
+  const owned = { id: "ep-1", slug: "omnisynth-abcd" };
+  assert.equal(isPrivateOmnisynthEndpoint({ id: "ep-1", slug: "omnisynth-abcd", name: "O", model: "m" }, owned), true, "owned endpoint with omitted flags must be allowed");
+  assert.equal(isPrivateOmnisynthEndpoint({ id: "ep-1", slug: "omnisynth-abcd", name: "O", model: "m", recordEnabled: true }, owned), false, "owned endpoint with explicit recordEnabled=true must be rejected");
+  assert.equal(isPrivateOmnisynthEndpoint({ id: "ep-2", slug: "other", name: "X", model: "m" }, owned), false, "unowned endpoint omitting privacy flags must be rejected");
+  assert.equal(isPrivateOmnisynthEndpoint({ id: "ep-2", slug: "other", name: "X", model: "m", modelMode: "passthrough", recordEnabled: false }, owned), true, "explicitly private endpoint must be allowed");
 });

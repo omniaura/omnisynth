@@ -1,5 +1,5 @@
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { resolve, join, dirname } from "node:path";
 import { execFileSync } from "node:child_process";
 import { parsePackageArgs, releaseConfig, packagingEnv, validateStagedSnapshot } from "./release-config.mjs";
 import { withCleanup } from "./with-cleanup.mjs";
@@ -28,9 +28,9 @@ async function stageSnapshot(snapshot) {
 
 if (stageDir) {
   // Stage build and licensing inputs in a secret-free step before signing credentials enter the environment.
-if (mkdirSync(stageDir, { recursive: true }) === undefined) {
-    throw new Error(`--stage directory already exists: ${stageDir}`);
-  }
+  // Never recursively delete a caller-supplied path; refuse to overwrite any existing file or directory.
+  mkdirSync(dirname(stageDir), { recursive: true });
+  mkdirSync(stageDir);
   await stageSnapshot(stageDir);
   console.log(`OmniSynth package snapshot staged at ${stageDir} (unsigned=${unsigned}).`);
   process.exit(0);

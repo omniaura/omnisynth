@@ -50,12 +50,14 @@ export function createHydraMessageReceiver(opts: {
 }
 
 export default function HydraCanvas(props: { onError: (msg: string | null) => void }) {
+  const [frameSrc, setFrameSrc] = createSignal<string | null>(null);
   const [frameGen, setFrameGen] = createSignal(1);
   let frameRef: HTMLIFrameElement | undefined;
-  let frameUrl: string | null = null;
   let detachFrameListeners = () => {};
   let raf = 0;
   let ready = false;
+  // After an unexpected navigation, keep the replacement frame blank until store.visuals()
+  // changes so a navigating sketch cannot trigger an infinite remount loop.
   let skipAutoEvalOnReady = false;
   let nextID = 0;
   let latestID = 0;
@@ -107,10 +109,11 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
   }
 
   function attachFrame(el: HTMLIFrameElement): void {
+    const url = frameSrc();
+    if (!url) return;
     detachFrameListeners();
     frameRef = el;
     ready = false;
-    skipAutoEvalOnReady = false;
     const receive = createHydraMessageReceiver({
       getFrame: () => (frameRef === el ? el : undefined),
       getLatestId: () => latestID,
@@ -134,7 +137,7 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
       window.removeEventListener("message", receive);
       el.removeEventListener("load", onUnexpectedLoad);
     };
-    if (frameUrl) el.src = frameUrl;
+    el.src = url;
   }
 
   onMount(() => {
@@ -146,8 +149,7 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
     void (async () => {
       const info = await bridge()?.bridge.info();
       if (!info?.port) throw new Error("Visuals need the OmniSynth desktop bridge.");
-      frameUrl = `http://127.0.0.1:${info.port}/hydra/index.html`;
-      if (frameRef) frameRef.src = frameUrl;
+      setFrameSrc(`http://127.0.0.1:${info.port}/hydra/index.html`);
     })().catch((error) => props.onError(errorMessage(error)));
   });
 
@@ -158,7 +160,7 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
   });
 
   return (
-    <Show when={frameGen()} keyed>
+    <Show when={frameSrc() ? frameGen() : 0} keyed>
       {(_gen) => (
         <iframe
           ref={attachFrame}

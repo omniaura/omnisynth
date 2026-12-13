@@ -99,6 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           bun run build
+          rm -rf "$RUNNER_TEMP/omnisynth-stage"
           node scripts/package-macos.mjs --stage "$RUNNER_TEMP/omnisynth-stage"
       - name: Package, sign and notarize
         env:

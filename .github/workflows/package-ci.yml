@@ -35,6 +35,7 @@ jobs:
         run: |
           set -euo pipefail
           bun run build
+          rm -rf "$RUNNER_TEMP/omnisynth-stage"
           node scripts/package-macos.mjs --unsigned --stage "$RUNNER_TEMP/omnisynth-stage"
       - name: Build unsigned package (no signing credentials)
         run: |

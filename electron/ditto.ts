@@ -1,5 +1,5 @@
 import type { CreditSnapshot, DittoDeviceCode, DittoEndpoint, DittoStatus } from "../shared/ipc";
-import { clampDeviceLoginTiming, isQaCredentialsIsolated, selectPrivateOmnisynthEndpoint, validateCustomBaseUrl, validateDeviceVerificationUrl, validateDittoExternalUrl } from "./ipc-guard";
+import { clampDeviceLoginTiming, isPrivateOmnisynthEndpoint, isQaCredentialsIsolated, selectPrivateOmnisynthEndpoint, validateCustomBaseUrl, validateDeviceVerificationUrl, validateDittoExternalUrl } from "./ipc-guard";
 import { which } from "./providers";
 import { deleteSecret, getSecret, setSecret } from "./secrets";
 import { detectDittoDesktop } from "./ditto-desktop";
@@ -432,7 +432,7 @@ export async function createEndpoint(model = DEFAULT_ENDPOINT_MODEL): Promise<Di
 export async function useEndpoint(id: string): Promise<DittoEndpoint> {
   const rec = (await fetchEndpointRecords()).find((e) => e.id === id || e.slug === id);
   if (!rec) throw new Error(`no endpoint "${id}"`);
-  if (rec.modelMode !== "passthrough" || rec.recordEnabled !== false) {
+  if (!isPrivateOmnisynthEndpoint(rec, readDittoSession().endpoint)) {
     throw new Error(`endpoint "${rec.slug || rec.id}" cannot be used by OmniSynth: requires passthrough mode with recording disabled`);
   }
   const endpoint: DittoEndpoint = { id: rec.id, slug: rec.slug, name: rec.name, model: rec.model };

@@ -487,12 +487,16 @@ export function hardenHydraRuntime(
               | undefined;
             if (!tex || (typeof tex !== "object" && typeof tex !== "function")) return;
             const vw = src.videoWidth;
-            if (vw && vw !== tex.width && typeof tex.resize === "function") {
-              tex.resize(vw, src.videoHeight);
+            if (vw) {
+              const vh = src.videoHeight;
+              if ((vw !== tex.width || (vh && vh !== tex.height)) && typeof tex.resize === "function") {
+                tex.resize(vw, vh);
+              }
             } else {
               const w = src.width;
-              if (w && w !== tex.width && typeof tex.resize === "function") {
-                tex.resize(w, src.height);
+              const h = src.height;
+              if (w && (w !== tex.width || (h && h !== tex.height)) && typeof tex.resize === "function") {
+                tex.resize(w, h);
               }
             }
             if (typeof tex.subimage === "function") {

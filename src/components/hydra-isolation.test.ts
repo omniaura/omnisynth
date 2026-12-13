@@ -1227,6 +1227,7 @@ test("Pass 35: Hydra hides callable o0 regl FBO/buffer handles from sketches and
     import GeneratorFactory from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href)};
 
     let fboCalls = 0, bufCalls = 0, texCalls = 0, fboResizes = 0;
+    const texResizeLog = [];
     let uniformCalls = 0;
     const reglFn = (spec) => () => {
       if (typeof spec.framebuffer === "function") spec.framebuffer();
@@ -1241,7 +1242,17 @@ test("Pass 35: Hydra hides callable o0 regl FBO/buffer handles from sketches and
     };
     const fakeRegl = Object.assign(reglFn, {
       buffer: () => Object.assign(() => { bufCalls++; }, { destroy() {}, subdata() {}, _buffer: { buffer: { id: 1 } } }),
-      texture: () => Object.assign(() => { texCalls++; }, { destroy() {}, subimage() {}, resize() {}, width: 64, height: 64, _texture: { texture: { id: 2 } } }),
+      texture: () => {
+        const t = Object.assign(() => { texCalls++; }, {
+          destroy() {},
+          subimage() {},
+          resize(w, h) { texResizeLog.push([w, h]); t.width = w; t.height = h; },
+          width: 64,
+          height: 64,
+          _texture: { texture: { id: 2 } },
+        });
+        return t;
+      },
       framebuffer: (opts) => Object.assign(() => { fboCalls++; }, { color: [opts.color], destroy() {}, use() {}, resize() { fboResizes++; }, _framebuffer: { framebuffer: { id: 3 } } }),
       prop: (k) => ({ __prop: k }),
       destroy() {}, frame() {}, on() {},
@@ -1301,6 +1312,23 @@ test("Pass 35: Hydra hides callable o0 regl FBO/buffer handles from sketches and
       dynamic: true,
     });
     sources[0].tick(16);
+    // Video source with intrinsic dimensions differing from element width/height attributes
+    // must resize to videoWidth/videoHeight once and remain stable on subsequent ticks.
+    const prevSrc = sources[0].src;
+    texResizeLog.length = 0;
+    sources[0].init({
+      src: { videoWidth: 128, videoHeight: 72, width: 64, height: 36 },
+      dynamic: true,
+    });
+    sources[0].tick(16);
+    sources[0].tick(32);
+    assert.deepEqual(texResizeLog, [[128, 72]], "video tick must resize to videoWidth/videoHeight once without oscillating to width/height attributes");
+    // Updating only dynamic via init({ dynamic: false }) preserves existing src (upstream hydra-synth parity).
+    sources[0].init({ dynamic: false });
+    assert.ok(sources[0].src && sources[0].src.videoWidth === 128, "init({ dynamic: false }) must preserve existing src");
+    assert.equal(sources[0].dynamic, false, "init({ dynamic: false }) must update dynamic flag");
+    sources[0].init({ src: prevSrc, dynamic: true });
+    sources[0].tick(48);
     synth.update = () => {
       if (outputs[0].fbos !== undefined || outputs[0].positionBuffer !== undefined || sources[0].tex !== undefined) callbackLeaked = true;
       try { outputs[0].getCurrent(); callbackLeaked = true; } catch {}

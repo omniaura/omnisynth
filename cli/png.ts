@@ -125,7 +125,8 @@ const MAGMA: Array<[number, number, number]> = [
   [0, 0, 4], [28, 16, 68], [79, 18, 123], [129, 37, 129], [181, 54, 122], [229, 80, 100], [251, 135, 97], [254, 194, 135], [252, 253, 191],
 ];
 function colormap(v: number): [number, number, number] {
-  const x = Math.max(0, Math.min(1, v)) * (MAGMA.length - 1);
+  const clamped = Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0;
+  const x = clamped * (MAGMA.length - 1);
   const i = Math.min(MAGMA.length - 2, Math.floor(x));
   const t = x - i;
   const a = MAGMA[i];
@@ -184,7 +185,7 @@ function drawSpectrogram(cv: Canvas, x0: number, top: number, w: number, h: numb
   let max = -200;
   for (let i = 0; i < img.length; i++) {
     const p = imgPower[i];
-    const db = p > 1e-20 ? 10 * Math.log10(p) : -200;
+    const db = p > 1e-20 ? (Number.isFinite(p) ? 10 * Math.log10(p) : 385) : -200;
     img[i] = db;
     if (db > max) max = db;
   }

@@ -109,7 +109,7 @@ test("hydra scope uses own-property checks, binds primordials, installs shared s
   assert.match(src, /_ObjectFreeze\(fftView\)/);
   assert.match(src, /installGraphicsAllocationGuards/);
   assert.match(src, /MAX_HYDRA_DIM/);
-  assert.match(src, /wrapMethodCapped\(proto,\s*"resize"\)/);
+  assert.match(src, /wrapMethodCapped\(proto,\s*"resize"/);
   assert.match(src, /wrapMethodCapped\(hydraRec,\s*"setResolution"\)/);
   assert.match(src, /hardenHydraRuntime\(/);
   assert.match(src, /lockWebAudioPrototypes\(\)/);
@@ -431,8 +431,9 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   assert.throws(() => (o0.init as () => void)(), /disabled/);
   assert.equal(Object.isFrozen(o0.uniforms), true, "o0.uniforms must be frozen");
   assert.equal(Object.isFrozen(gen.defaultUniforms), true, "generator.defaultUniforms must be frozen");
-  assert.equal(Object.isFrozen(o0.fbos), true, "o0.fbos must be frozen");
-  assert.equal(Object.isFrozen(o0.attributes), true, "o0.attributes must be frozen");
+  assert.equal(o0.fbos, undefined, "o0.fbos must be hidden from untrusted sketches");
+  assert.equal(o0.positionBuffer, undefined, "o0.positionBuffer must be hidden from untrusted sketches");
+  assert.equal(o0.attributes, undefined, "o0.attributes must be hidden from untrusted sketches");
   for (const prop of ["fbos", "attributes", "uniforms", "vert", "pingPongIndex"]) {
     assert.throws(
       () => Object.defineProperty(o0, prop, { get() { return "evil"; } }),
@@ -557,9 +558,10 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
       "installing a getter on solid transform descriptor must throw",
     );
 
+    const curSourceClassProto = (gen.sourceClass as { prototype: Record<string, unknown> }).prototype;
     for (const method of ["rotate", "kaleid", "scale", "color"]) {
       assert.throws(
-        () => Object.defineProperty(sourceClassProto, method, { value: () => "hijacked" }),
+        () => Object.defineProperty(curSourceClassProto, method, { value: () => "hijacked" }),
         TypeError,
         `built-in sourceClass.prototype.${method} must be non-configurable`,
       );
@@ -594,26 +596,26 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
     (synth.setFunction as (cfg: unknown) => void)({ name: "tempColorFn", type: "color", glsl: "return _c0;", inputs: [{ name: "amt", type: "float", default: 1 }] });
     (synth.setFunction as (cfg: unknown) => void)({ name: "tempSrcFn", type: "src", glsl: "return vec4(1.0);", inputs: [] });
     assert.equal(Object.isFrozen(glslTransforms.tempColorFn), true, "custom transform descriptor must be frozen");
-    assert.equal(typeof (sourceClassProto as Record<string, unknown>).tempColorFn, "function");
+    assert.equal(typeof curSourceClassProto.tempColorFn, "function");
     assert.equal(typeof synth.tempSrcFn, "function");
     assert.equal(typeof generators.tempSrcFn, "function");
     // Ad-hoc property pollution on glslTransforms/sourceClassProto/synth is also swept on resetSketch().
     glslTransforms.adhocPollute = { glsl: "evil" };
-    (sourceClassProto as Record<string, unknown>).adhocMethod = () => {};
+    curSourceClassProto.adhocMethod = () => {};
     synth.adhocProp = 123;
     resetSketch();
-    assert.equal(Object.hasOwn(sourceClassProto, "tempColorFn"), false, "custom color fn must be removed on resetSketch()");
+    assert.equal(Object.hasOwn(curSourceClassProto, "tempColorFn"), false, "custom color fn must be removed on resetSketch()");
     assert.equal(Object.hasOwn(glslTransforms, "tempColorFn"), false, "custom glslTransform must be removed on resetSketch()");
     assert.equal(Object.hasOwn(synth, "tempSrcFn"), false, "custom src fn on synth must be removed on resetSketch()");
     assert.equal(Object.hasOwn(generators, "tempSrcFn"), false, "custom src fn on generators must be removed on resetSketch()");
     assert.equal(Object.hasOwn(glslTransforms, "adhocPollute"), false);
-    assert.equal(Object.hasOwn(sourceClassProto, "adhocMethod"), false);
+    assert.equal(Object.hasOwn(curSourceClassProto, "adhocMethod"), false);
     assert.equal(Object.hasOwn(synth, "adhocProp"), false);
-    // Built-ins remain intact after sweep.
+    // Built-ins remain intact on the fresh registries after resetSketch().
     assert.equal(typeof synth.solid, "function");
-    assert.equal(typeof (sourceClassProto as Record<string, unknown>).rotate, "function");
+    assert.equal(typeof ((gen.sourceClass as { prototype: Record<string, unknown> }).prototype).rotate, "function");
 
-    // synth.stats.fps cannot be redefined as a cross-sketch hook, inner regl .destroy() methods are disabled, and s0.initImage is disabled.
+    // synth.stats.fps cannot be redefined as a cross-sketch hook, inner regl handles are hidden, and s0.initImage is disabled.
     const stats = synth.stats as { fps: number };
     assert.throws(
       () => Object.defineProperty(stats, "fps", { get() { return 60; }, set() {} }),
@@ -623,11 +625,10 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
     stats.fps = 59;
     assert.equal(stats.fps, 59);
     assert.equal(Object.isExtensible(stats), false, "synth.stats must be non-extensible");
-    const fbo0 = (o0.fbos as Array<{ destroy: () => void; color: Array<{ destroy: () => void }> }>)[0];
-    assert.throws(() => fbo0.destroy(), /disabled/, "o0.fbos[0].destroy must be disabled");
-    assert.throws(() => fbo0.color[0].destroy(), /disabled/, "o0.fbos[0].color[0].destroy must be disabled");
-    assert.equal(Object.isFrozen(fbo0.color), true, "o0.fbos[0].color must be frozen");
-    assert.throws(() => (o0.positionBuffer as { destroy: () => void }).destroy(), /disabled/, "o0.positionBuffer.destroy must be disabled");
+    assert.equal(o0.fbos, undefined, "o0.fbos must be hidden from untrusted sketches");
+    assert.equal(o0.positionBuffer, undefined, "o0.positionBuffer must be hidden from untrusted sketches");
+    assert.throws(() => (o0.getCurrent as () => unknown)(), /cannot be called directly/, "o0.getCurrent must be gated");
+    assert.throws(() => (o0.getTexture as () => unknown)(), /cannot be called directly/, "o0.getTexture must be gated");
     assert.throws(() => (s0.initImage as (u: string) => void)("data:image/png;base64,"), /disabled/, "s0.initImage must be disabled");
   }
 
@@ -1181,6 +1182,8 @@ test("Hydra hardening seals GlslSource.prototype, locks positionBuffer.subdata/f
     hush: () => {},
     setFunction: () => {},
   };
+  const rawPosBuf = o0.positionBuffer;
+  const rawFbo0 = o0.fbos[0];
   hardenHydraRuntime({ synth, generator: gen, regl: o0.regl } as never, synth);
 
   assert.equal(Object.isExtensible(FakeGlslBase.prototype), false, "GlslSource.prototype must be non-extensible");
@@ -1192,8 +1195,10 @@ test("Hydra hardening seals GlslSource.prototype, locks positionBuffer.subdata/f
   assert.equal(Object.isExtensible(FakeOutput.prototype), false, "Output.prototype must be non-extensible");
   assert.equal(Object.isExtensible(FakeSource.prototype), false, "HydraSource.prototype must be non-extensible");
   assert.equal(Object.isExtensible(FakeGen.prototype), false, "GeneratorFactory.prototype must be non-extensible");
-  assert.throws(() => o0.positionBuffer.subdata(new Float32Array(12)), /disabled/);
-  assert.throws(() => o0.fbos[0].color[0].subimage({}), /disabled/);
+  assert.equal(o0.positionBuffer, undefined, "o0.positionBuffer must be hidden outside host operations");
+  assert.equal(o0.fbos, undefined, "o0.fbos must be hidden outside host operations");
+  assert.throws(() => rawPosBuf.subdata(new Float32Array(12)), /disabled/);
+  assert.throws(() => rawFbo0.color[0].subimage({}), /disabled/);
   assert.equal(subdataCalls.length, 0);
   assert.equal(subimageCalls.length, 0);
 
@@ -1210,4 +1215,130 @@ test("Hydra hardening seals GlslSource.prototype, locks positionBuffer.subdata/f
   assert.match(hydraCanvasSrc, /el\.addEventListener\("load",\s*onUnexpectedLoad\)/);
   assert.match(hydraCanvasSrc, /blockedVisuals\s*=\s*store\.visuals\(\)/);
   assert.match(hydraCanvasSrc, /src=\{mount\.url\}/);
+});
+
+test("Pass 35: Hydra hides callable o0 regl FBO/buffer handles from sketches and callbacks, gates getCurrent/getTexture, and rebuilds sketch registries across resetSketch()", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const script = `
+    import assert from "node:assert/strict";
+    import { hardenHydraRuntime } from ${JSON.stringify(pathToFileURL(join(ROOT, "hydra/hardening.ts")).href)};
+    import Output from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href)};
+    import HydraSource from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href)};
+    import GeneratorFactory from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href)};
+
+    let fboCalls = 0, bufCalls = 0, texCalls = 0, fboResizes = 0;
+    let uniformCalls = 0;
+    const reglFn = (spec) => () => {
+      if (typeof spec.framebuffer === "function") spec.framebuffer();
+      if (spec.uniforms) {
+        for (const val of Object.values(spec.uniforms)) {
+          if (typeof val === "function") {
+            uniformCalls++;
+            val();
+          }
+        }
+      }
+    };
+    const fakeRegl = Object.assign(reglFn, {
+      buffer: () => Object.assign(() => { bufCalls++; }, { destroy() {}, subdata() {}, _buffer: { buffer: { id: 1 } } }),
+      texture: () => Object.assign(() => { texCalls++; }, { destroy() {}, subimage() {}, resize() {}, width: 64, height: 64, _texture: { texture: { id: 2 } } }),
+      framebuffer: (opts) => Object.assign(() => { fboCalls++; }, { color: [opts.color], destroy() {}, use() {}, resize() { fboResizes++; }, _framebuffer: { framebuffer: { id: 3 } } }),
+      prop: (k) => ({ __prop: k }),
+      destroy() {}, frame() {}, on() {},
+    });
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, precision: "mediump", label: "o" + i, width: 64, height: 64 }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const synth = {
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      render() {}, hush() {}, update: () => {}, afterUpdate: () => {},
+    };
+    const gen = new GeneratorFactory({
+      defaultOutput: outputs[0],
+      defaultUniforms: { time: fakeRegl.prop("time"), resolution: fakeRegl.prop("resolution") },
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    synth.setFunction = gen.setFunction.bind(gen);
+    let hydraTickSawFbo = false;
+    const hydraObj = {
+      o: outputs, s: sources, regl: fakeRegl, generator: gen, synth, hush() {},
+      tick() {
+        synth.update();
+        outputs[0].tick({ time: 1, resolution: [64, 64] });
+        hydraTickSawFbo = typeof outputs[0].getCurrent() === "function";
+        synth.afterUpdate();
+      },
+    };
+    const { resetSketch, tickFrame } = hardenHydraRuntime(hydraObj, synth);
+
+    // 1. Direct access to callable regl FBO/buffer/texture handles and getCurrent/getTexture is blocked.
+    assert.equal(outputs[0].fbos, undefined);
+    assert.equal(outputs[0].positionBuffer, undefined);
+    assert.equal(outputs[0].attributes, undefined);
+    assert.throws(() => outputs[0].getCurrent(), /cannot be called directly/);
+    assert.throws(() => outputs[0].getTexture(), /cannot be called directly/);
+
+    // 2. Host operations (resize, .out(), tickFrame) succeed while untrusted callbacks inside tickFrame
+    // (synth.update, synth.afterUpdate, dynamic uniform functions) cannot observe o0 regl handles.
+    outputs[0].resize(128, 128);
+    assert.equal(fboResizes, 2, "o0.resize must resize both internal FBOs");
+    let callbackLeaked = false;
+    synth.update = () => {
+      if (outputs[0].fbos !== undefined || outputs[0].positionBuffer !== undefined) callbackLeaked = true;
+      try { outputs[0].getCurrent(); callbackLeaked = true; } catch {}
+    };
+    synth.afterUpdate = () => {
+      if (outputs[0].fbos !== undefined) callbackLeaked = true;
+      try { outputs[0].getTexture(); callbackLeaked = true; } catch {}
+    };
+    synth.osc(() => {
+      if (outputs[0].fbos !== undefined || outputs[0].positionBuffer !== undefined) callbackLeaked = true;
+      try { outputs[0].getCurrent(); callbackLeaked = true; } catch {}
+      return 10;
+    }).out(outputs[0]);
+    uniformCalls = 0;
+    tickFrame(16);
+    assert.ok(uniformCalls >= 2, "tickFrame must invoke both prevBuffer and user uniform callbacks");
+    assert.equal(hydraTickSawFbo, true, "host tickFrame must retain access to o0.getCurrent()");
+    assert.equal(callbackLeaked, false, "untrusted update/afterUpdate/uniform callbacks must not observe o0 regl handles");
+    assert.equal(fboCalls, 0);
+    assert.equal(bufCalls, 0);
+    assert.equal(texCalls, 0);
+
+    // 3. generator is non-extensible, and freezing or installing non-configurable setters on
+    // sourceClass.prototype, gen.glslTransforms, or gen.generators cannot break or hijack Sketch 2 after resetSketch().
+    assert.equal(Object.isExtensible(gen), false, "hydra.generator must be non-extensible");
+    let hijackedSetter = false;
+    const oldProto = Object.getPrototypeOf(synth.osc());
+    const oldTransforms = gen.glslTransforms;
+    const oldGenerators = gen.generators;
+    Object.defineProperty(oldTransforms, "sketch2Fx", { configurable: false, set() { hijackedSetter = true; } });
+    Object.defineProperty(oldProto, "sketch2Fx", { configurable: false, set() { hijackedSetter = true; } });
+    Object.preventExtensions(oldProto);
+    Object.preventExtensions(oldTransforms);
+    Object.preventExtensions(oldGenerators);
+
+    resetSketch();
+
+    assert.notEqual(gen.glslTransforms, oldTransforms, "resetSketch must replace glslTransforms with a fresh registry");
+    assert.notEqual(gen.generators, oldGenerators, "resetSketch must replace generators with a fresh registry");
+    assert.notEqual(gen.sourceClass.prototype, oldProto, "resetSketch must replace sourceClass.prototype");
+    assert.doesNotThrow(() => {
+      synth.setFunction({ name: "sketch2Fx", type: "color", glsl: "return _c0;", inputs: [] });
+    }, "Sketch 2 setFunction must succeed after Sketch 1 froze prior registries");
+    assert.equal(hijackedSetter, false, "Sketch 1 non-configurable setters must never execute during Sketch 2 setFunction");
+    const nextSource = synth.osc();
+    assert.equal(typeof nextSource.sketch2Fx, "function", "Sketch 2 custom method must exist on fresh osc() instances");
+    assert.doesNotThrow(() => nextSource.sketch2Fx().out(outputs[0]), "Sketch 2 custom chain must compile and render cleanly");
+    console.log("HYDRA_PASS35_OK");
+  `;
+  const run = spawnSync(process.execPath, ["-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 35 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS35_OK/);
+
+  // 4. hydra/main.ts disables autoLoop and drives tickFrame via captured RAF/performance.now.
+  const hydraMainSrc = read("hydra/main.ts");
+  assert.match(hydraMainSrc, /autoLoop:\s*false/);
+  assert.match(hydraMainSrc, /tickFrame\(dt\)/);
 });

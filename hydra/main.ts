@@ -37,6 +37,8 @@ const _MathMin = Math.min;
 const _MathFloor = Math.floor;
 const _Function = Function;
 const _ReflectApply = Reflect.apply;
+const _requestAnimationFrame = requestAnimationFrame.bind(globalThis);
+const _performanceNow = performance.now.bind(performance);
 // Capture the native brand-checked Event `isTrusted` getter at module load (checking Event.prototype
 // first, then a fresh `new Event("x")` instance where Chromium exposes [LegacyUnforgeable] `isTrusted`).
 // Fails closed (returns false) if the native getter is unavailable or throws on a non-Event receiver.
@@ -126,7 +128,7 @@ const hydra = new Hydra({
   canvas,
   detectAudio: false,
   enableStreamCapture: false,
-  autoLoop: true,
+  autoLoop: false,
   makeGlobal: false,
   numSources: 4,
   numOutputs: 4,
@@ -174,14 +176,14 @@ const synth = hydra.synth as unknown as HydraSynth;
 // Cap setResolution and exposed output/source/framebuffer resize methods (including shared prototypes,
 // locked non-writable/non-configurable) so untrusted sketches cannot allocate giant WebGL framebuffers.
 const wrappedObjs = new WeakMap<object, Set<string>>();
-const wrapMethodCapped = (target: object, method: "resize" | "setResolution") => {
+const wrapMethodCapped = (target: object, method: "resize" | "setResolution", lock = true) => {
   let seen = wrappedObjs.get(target);
   if (seen?.has(method)) return;
   const desc = _ObjectGetOwnPropertyDescriptor(target, method);
   if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
   const orig = desc.value as (this: unknown, w: number, h: number) => unknown;
   _ObjectDefineProperty(target, method, {
-    configurable: false,
+    configurable: !lock,
     writable: false,
     enumerable: desc.enumerable ?? false,
     value(this: unknown, w: unknown, h: unknown) {
@@ -194,17 +196,17 @@ const wrapMethodCapped = (target: object, method: "resize" | "setResolution") =>
   }
   seen.add(method);
 };
-const capResize = (obj: object | null | undefined) => {
+const capResize = (obj: object | null | undefined, deferOutputLock = false) => {
   if (!obj || typeof obj !== "object") return;
   const proto = _ObjectGetPrototypeOf(obj) as object | null;
-  if (proto && proto !== Object.prototype) wrapMethodCapped(proto, "resize");
-  wrapMethodCapped(obj, "resize");
+  if (proto && proto !== Object.prototype) wrapMethodCapped(proto, "resize", !deferOutputLock);
+  wrapMethodCapped(obj, "resize", !deferOutputLock);
   const fbos = (obj as { fbos?: unknown }).fbos;
   if (_isArray(fbos)) {
     for (let i = 0; i < fbos.length; i++) {
       const fbo = fbos[i];
       if (fbo && (typeof fbo === "object" || typeof fbo === "function")) {
-        wrapMethodCapped(fbo as object, "resize");
+        wrapMethodCapped(fbo as object, "resize", true);
       }
     }
   }
@@ -214,14 +216,27 @@ const hydraProto = _ObjectGetPrototypeOf(hydra) as object | null;
 if (hydraProto && hydraProto !== Object.prototype) wrapMethodCapped(hydraProto, "setResolution");
 wrapMethodCapped(hydraRec, "setResolution");
 wrapMethodCapped(synth as unknown as object, "setResolution");
-for (const targets of [hydraRec.o, hydraRec.s, synth.o, synth.s]) {
-  if (_isArray(targets)) targets.forEach((t) => capResize(t as object));
+for (const targets of [hydraRec.o, synth.o]) {
+  if (_isArray(targets)) targets.forEach((t) => capResize(t as object, true));
+}
+for (const targets of [hydraRec.s, synth.s]) {
+  if (_isArray(targets)) targets.forEach((t) => capResize(t as object, false));
 }
 for (let i = 0; i < 4; i++) {
-  capResize(synth[`o${i}`] as object | undefined);
-  capResize(synth[`s${i}`] as object | undefined);
+  capResize(synth[`o${i}`] as object | undefined, true);
+  capResize(synth[`s${i}`] as object | undefined, false);
 }
-const { resetSketch } = hardenHydraRuntime(hydraRec, synth as unknown as Record<string, unknown>);
+const { resetSketch, tickFrame } = hardenHydraRuntime(hydraRec, synth as unknown as Record<string, unknown>);
+// Drive Hydra's render loop via the host-only `tickFrame` capability so `o0..o3.getCurrent()`,
+// `o0..o3.getTexture()`, and `o0..o3.{fbos,positionBuffer,attributes}` stay hidden from sketches.
+let lastFrameTime = _performanceNow();
+const runFrameLoop = (now: number) => {
+  const dt = _isFinite(now) ? _MathMax(0, _MathMin(1000, now - lastFrameTime)) : 16;
+  lastFrameTime = _isFinite(now) ? now : lastFrameTime;
+  tickFrame(dt);
+  _requestAnimationFrame(runFrameLoop);
+};
+_requestAnimationFrame(runFrameLoop);
 // Seal core JS built-in constructors, prototypes (including Object.prototype, Array.prototype
 // after Hydra's ArrayUtils.init(), Set/Map/WeakMap/Promise/Function/Proxy/Reflect),
 // EventTarget.prototype (via lockWebAudioPrototypes), and collection iterators so untrusted

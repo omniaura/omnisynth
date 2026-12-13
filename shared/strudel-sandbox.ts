@@ -1508,6 +1508,10 @@ export interface MaterializeStrudelHapsOptions {
   maxRawHaps?: number;
   /** Optional maximum finite per-hap `cps` value (rejects non-finite, <=0, or >maxCps). */
   maxCps?: number;
+  /** Optional upper bound on materialized hap duration in seconds (scaled by active/hap `cps`). */
+  maxDurationSeconds?: number;
+  /** Current scheduler tempo in cycles per second used with `maxDurationSeconds`. */
+  cps?: number;
   /** When true, only haps with `hasOnset() === true` (and a valid finite `whole`) are included. */
   onlyOnsets?: boolean;
   /** Options forwarded to `sanitizeStrudelHapValue`. */
@@ -1613,11 +1617,20 @@ export function materializeGuardedStrudelHaps(
     }
 
     let finalValue: unknown;
+    let maxDurCycles = MAX_STRUDEL_HAP_DURATION_CYCLES;
+    const baseCps =
+      opts.cps !== undefined && _isFinite(opts.cps) && opts.cps >= MIN_STRUDEL_CPS
+        ? opts.cps
+        : undefined;
+    if (opts.maxDurationSeconds !== undefined && _isFinite(opts.maxDurationSeconds) && opts.maxDurationSeconds > 0) {
+      const effCps = baseCps ?? MIN_STRUDEL_CPS;
+      maxDurCycles = _MathMin(maxDurCycles, opts.maxDurationSeconds * effCps);
+    }
     const rawSpanDur = whole ? whole.end - whole.begin : safePart.end - safePart.begin;
     let baseDuration = _isFinite(rawSpanDur)
       ? rawSpanDur
       : rawSpanDur > 0
-        ? MAX_STRUDEL_HAP_DURATION_CYCLES
+        ? maxDurCycles
         : 0;
     if (rawVal !== null && typeof rawVal === "object") {
       let sanitized: Record<string, unknown>;
@@ -1637,17 +1650,39 @@ export function materializeGuardedStrudelHaps(
         }
         sanitized.cps = c;
       }
+      if (opts.maxDurationSeconds !== undefined && _isFinite(opts.maxDurationSeconds) && opts.maxDurationSeconds > 0) {
+        const hapCps =
+          _ObjectHasOwn(sanitized, "cps") && typeof sanitized.cps === "number" && _isFinite(sanitized.cps) && sanitized.cps >= MIN_STRUDEL_CPS
+            ? sanitized.cps
+            : undefined;
+        const minCps =
+          baseCps !== undefined && hapCps !== undefined
+            ? _MathMin(baseCps, hapCps)
+            : (hapCps ?? baseCps ?? MIN_STRUDEL_CPS);
+        maxDurCycles = _MathMin(MAX_STRUDEL_HAP_DURATION_CYCLES, opts.maxDurationSeconds * minCps);
+      }
       if (_ObjectHasOwn(sanitized, "duration") && typeof sanitized.duration === "number" && _isFinite(sanitized.duration)) {
         baseDuration = sanitized.duration;
       }
       if (_ObjectHasOwn(sanitized, "clip") && typeof sanitized.clip === "number" && _isFinite(sanitized.clip)) {
-        baseDuration = _MathMax(0, _MathMin(baseDuration * sanitized.clip, MAX_STRUDEL_HAP_DURATION_CYCLES));
+        baseDuration = _MathMax(0, _MathMin(baseDuration * sanitized.clip, maxDurCycles));
       }
       finalValue = sanitized;
     } else {
       finalValue = rawVal;
     }
-    const safeDuration = clampFinite(baseDuration, 0, MAX_STRUDEL_HAP_DURATION_CYCLES, 0);
+    const safeDuration = clampFinite(baseDuration, 0, maxDurCycles, 0);
+    if (
+      finalValue !== null &&
+      typeof finalValue === "object" &&
+      _ObjectHasOwn(finalValue as Record<string, unknown>, "duration") &&
+      typeof (finalValue as Record<string, unknown>).duration === "number"
+    ) {
+      (finalValue as Record<string, unknown>).duration = _MathMin(
+        (finalValue as Record<string, unknown>).duration as number,
+        safeDuration,
+      );
+    }
     const fixedOnset = onset;
     const hap = _ObjectCreate(null) as GuardedStrudelHap;
     _ObjectDefineProperty(hap, "whole", { value: whole, writable: false, configurable: false, enumerable: true });
@@ -3111,10 +3146,11 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     _ObjectPreventExtensions(proto);
   }
 
-  // Lock global `fetch` and browser scheduler/clock globals non-writable/non-configurable so
-  // untrusted code in persistent desktop frames cannot hijack subsequent sample/soundfont/worklet
-  // fetches, suppress Cyclist/Superdough `clearInterval`/`clearTimeout` on `hush()`, hijack
-  // Hydra's `requestAnimationFrame` render loop, or tamper with `performance.now()`.
+  // Lock global `fetch`, browser scheduler/clock globals, and global JS coercion/encoding helpers
+  // non-writable/non-configurable so untrusted code in persistent desktop frames cannot hijack
+  // subsequent fetches, suppress `clearInterval`/`clearTimeout` on `hush()`, tamper with
+  // `performance.now()`, or override `parseInt`/`isNaN`/`atob` to bypass Superdough's
+  // `setMaxPolyphony` cap or soundfont decoding.
   for (const gFn of [
     "fetch",
     "setTimeout",
@@ -3124,6 +3160,18 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     "requestAnimationFrame",
     "cancelAnimationFrame",
     "queueMicrotask",
+    "parseInt",
+    "parseFloat",
+    "isNaN",
+    "isFinite",
+    "atob",
+    "btoa",
+    "decodeURI",
+    "decodeURIComponent",
+    "encodeURI",
+    "encodeURIComponent",
+    "escape",
+    "unescape",
   ] as const) {
     if (typeof target[gFn] === "function") {
       lockBuiltinDescriptor(target, gFn);

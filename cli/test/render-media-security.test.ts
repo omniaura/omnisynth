@@ -2037,3 +2037,80 @@ test("master --stems-in and applyPlanToStems enforce post-upmix PCM budget and p
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Pass 35: crafted float32/float64 WAVs do not crash mixcheck --png or inject Infinity/NaN, directiveBanks avoids stack overflow and caps entries, and flamClusters merges large groups without spread overflow", async () => {
+  const { decodeWav } = await import("../wav.ts");
+  const { mixcheck } = await import("../mixcheck.ts");
+  const { writeMixcheckPng } = await import("../png.ts");
+  const { directiveBanks, MAX_DIRECTIVE_BANKS } = await import("../samples.ts");
+
+  const makeFloatWav = (bitDepth: 32 | 64, frames: number, sr: number, spikeIdx: number, spikeVal: number): Uint8Array => {
+    const bps = bitDepth / 8;
+    const dataBytes = frames * bps;
+    const buf = new Uint8Array(44 + dataBytes);
+    const v = new DataView(buf.buffer);
+    const ascii = (o: number, s: string) => {
+      for (let i = 0; i < s.length; i++) buf[o + i] = s.charCodeAt(i);
+    };
+    ascii(0, "RIFF");
+    v.setUint32(4, 36 + dataBytes, true);
+    ascii(8, "WAVE");
+    ascii(12, "fmt ");
+    v.setUint32(16, 16, true);
+    v.setUint16(20, 3, true); // IEEE float
+    v.setUint16(22, 1, true);
+    v.setUint32(24, sr, true);
+    v.setUint32(28, sr * bps, true);
+    v.setUint16(32, bps, true);
+    v.setUint16(34, bitDepth, true);
+    ascii(36, "data");
+    v.setUint32(40, dataBytes, true);
+    if (bitDepth === 64) v.setFloat64(44 + spikeIdx * bps, spikeVal, true);
+    else v.setFloat32(44 + spikeIdx * bps, spikeVal, true);
+    return buf;
+  };
+
+  // 1. Float32 1e38 spike overflows float32 power to Infinity; mixcheck + writeMixcheckPng must succeed without crashing colormap().
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-float-wav-"));
+  try {
+    const wav32 = decodeWav(makeFloatWav(32, 5000, 4000, 2048, 1e38));
+    const report32 = mixcheck({ name: "t", path: "t.wav", channels: wav32.channels, sampleRate: 4000 });
+    const pngPath = join(dir, "mixcheck.png");
+    assert.doesNotThrow(() => writeMixcheckPng(pngPath, wav32.channels, 4000, report32));
+    assert.ok(readFileSync(pngPath).length > 8, "mixcheck PNG must be written cleanly");
+
+    // 2. Float64 1e40 narrows to Float32 Infinity unless narrowed before Number.isFinite; decodeWav must sanitize it to 0.
+    const wav64 = decodeWav(makeFloatWav(64, 64, 4000, 10, 1e40));
+    assert.equal(wav64.channels[0][10], 0, "float64 value overflowing float32 must sanitize to 0");
+    assert.equal(Number.isFinite(wav64.channels[0][10]), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3. directiveBanks handles 200,000 tokens on a single // @samples line without stack overflow and caps at MAX_DIRECTIVE_BANKS.
+  const banks = directiveBanks(`// @samples ${"a ".repeat(200_000)}`);
+  assert.equal(banks.length, MAX_DIRECTIVE_BANKS);
+
+  // 4. flamClusters merges >125,000 events without RangeError: Maximum call stack size exceeded.
+  const sr = 8000;
+  const ch = new Float32Array(sr * 3600);
+  const pulse = (ms: number) => {
+    const s = Math.floor((ms / 1000) * sr);
+    for (let k = 0; k < 16 && s + k < ch.length; k++) ch[s + k] = (k % 2 === 0 ? 1 : -1) * 0.9;
+  };
+  for (let b = 0; b < 3; b++) {
+    pulse(b * 30000 + 500);
+    pulse(b * 30000 + 508);
+  }
+  for (let b = 0; b < 115; b++) {
+    let t = b * 30000 + 8000;
+    let idx = 0;
+    while (t < b * 30000 + 22000) {
+      pulse(t);
+      t += idx++ % 2 === 0 ? 7 : 12;
+    }
+  }
+  assert.doesNotThrow(() => {
+    mixcheck({ name: "flam", path: "flam.wav", channels: [ch], sampleRate: sr }, { bpm: 1, meter: [2, 16] });
+  }, "mixcheck flamClusters must merge large flam groups without stack overflow");
+});

@@ -413,7 +413,7 @@ export function spectralFrames(
       ltas[k] += p;
       if (bp && bandOf[k] >= 0) bp[bandOf[k]] += p;
       if (tp && thirdOf[k] >= 0) tp[thirdOf[k]] += p;
-      if (col) col[k] = p;
+      if (col) col[k] = Number.isFinite(p) ? Math.min(p, 3.4e38) : 3.4e38;
       if (wantFlatness && k >= flatLo && k < flatHi) {
         const pf = p + 1e-14;
         frameFlatE += pf;

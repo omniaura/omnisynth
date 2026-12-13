@@ -60,6 +60,7 @@ export const BLOCKED_SYNTH_KEYS: ReadonlySet<string> = new _Set(["screencap", "l
 
 export interface HardenedHydraRuntime {
   resetSketch: () => void;
+  tickFrame: (dt: number) => void;
 }
 
 const lockDisabledMethod = (target: object | null | undefined, method: string): void => {
@@ -167,6 +168,25 @@ export function hardenHydraRuntime(
   synth: Record<string, unknown>,
 ): HardenedHydraRuntime {
   const hydraProto = _ObjectGetPrototypeOf(hydra) as object | null;
+  const origHydraTick =
+    typeof hydra.tick === "function"
+      ? (_ReflectApply(_FunctionBind, hydra.tick, [hydra]) as (dt: number) => unknown)
+      : null;
+  // Private depth counter granting host-only access to o0..o3.{fbos,positionBuffer,attributes}
+  // and o0..o3.{getCurrent,getTexture} during Output.prototype.{render,tick,resize} and host ticks.
+  // Untrusted callbacks (synth.update, synth.afterUpdate, dynamic uniform functions) zero this
+  // counter while executing so sketches can never obtain callable regl FBO/buffer/texture handles.
+  let hostOutputResourceDepth = 0;
+  const wrapUntrustedCallback = (fn: (...args: unknown[]) => unknown): ((...args: unknown[]) => unknown) =>
+    function wrappedHydraUserCallback(this: unknown, ...args: unknown[]) {
+      const savedDepth = hostOutputResourceDepth;
+      hostOutputResourceDepth = 0;
+      try {
+        return _ReflectApply(fn, this, args);
+      } finally {
+        hostOutputResourceDepth = savedDepth;
+      }
+    };
 
   // Disable side-effectful / device-capture Hydra methods (`screencap`, `loadScript`, `tick`,
   // and source camera/screen/stream capture) so untrusted sketches cannot trigger download loops,
@@ -350,9 +370,9 @@ export function hardenHydraRuntime(
   // cannot freeze or install persistent getters on them across sketch resets.
   const noopUpdate = () => {};
   let synthUpdateFn: (...args: unknown[]) => unknown =
-    typeof synth.update === "function" ? (synth.update as (...args: unknown[]) => unknown) : noopUpdate;
+    typeof synth.update === "function" ? wrapUntrustedCallback(synth.update as (...args: unknown[]) => unknown) : noopUpdate;
   let synthAfterUpdateFn: (...args: unknown[]) => unknown =
-    typeof synth.afterUpdate === "function" ? (synth.afterUpdate as (...args: unknown[]) => unknown) : noopUpdate;
+    typeof synth.afterUpdate === "function" ? wrapUntrustedCallback(synth.afterUpdate as (...args: unknown[]) => unknown) : noopUpdate;
   for (const [prop, getFn, setFn] of [
     ["update", () => synthUpdateFn, (fn: (...args: unknown[]) => unknown) => { synthUpdateFn = fn; }],
     ["afterUpdate", () => synthAfterUpdateFn, (fn: (...args: unknown[]) => unknown) => { synthAfterUpdateFn = fn; }],
@@ -364,7 +384,7 @@ export function hardenHydraRuntime(
         enumerable: true,
         get: getFn,
         set(v: unknown) {
-          setFn(typeof v === "function" ? (v as (...args: unknown[]) => unknown) : noopUpdate);
+          setFn(typeof v === "function" ? wrapUntrustedCallback(v as (...args: unknown[]) => unknown) : noopUpdate);
         },
       });
     }
@@ -466,6 +486,9 @@ export function hardenHydraRuntime(
   const outputDrawFns = new _WeakMap<object, (props?: unknown) => unknown>();
   const outputPingPong = new _WeakMap<object, 0 | 1>();
   const outputDefaultUniformValues = new _WeakMap<object, Set<unknown>>();
+  const outputFbosMap = new _WeakMap<object, unknown>();
+  const outputPositionBufferMap = new _WeakMap<object, unknown>();
+  const outputAttributesMap = new _WeakMap<object, unknown>();
   let allowedOutputTarget: object | null = null;
   let activeRenderTarget: object | null = null;
   let inReglCompile = false;
@@ -554,15 +577,18 @@ export function hardenHydraRuntime(
     if (outObj.fbos && typeof outObj.fbos === "object") {
       if (_isArray(outObj.fbos)) {
         for (let fi = 0; fi < outObj.fbos.length; fi++) {
-          const fbo = outObj.fbos[fi] as { color?: unknown } | null | undefined;
+          const fbo = outObj.fbos[fi] as { color?: unknown; _framebuffer?: unknown } | null | undefined;
           if (fbo && (typeof fbo === "object" || typeof fbo === "function")) {
             lockDisabledMethod(fbo as object, "destroy");
+            lockDisabledMethod(fbo as object, "use");
+            lockExistingMethod(fbo as object, "_framebuffer");
             if (_isArray(fbo.color)) {
               for (let ci = 0; ci < fbo.color.length; ci++) {
                 const tex = fbo.color[ci];
                 if (tex && (typeof tex === "object" || typeof tex === "function")) {
                   lockDisabledMethod(tex as object, "destroy");
                   lockDisabledMethod(tex as object, "subimage");
+                  lockExistingMethod(tex as object, "_texture");
                 }
               }
               _ObjectFreeze(fbo.color);
@@ -571,14 +597,40 @@ export function hardenHydraRuntime(
         }
       }
       _ObjectFreeze(outObj.fbos);
+      _ReflectApply(_WeakMapSet, outputFbosMap, [outObj, outObj.fbos]);
     }
     if (outObj.positionBuffer && (typeof outObj.positionBuffer === "object" || typeof outObj.positionBuffer === "function")) {
       lockDisabledMethod(outObj.positionBuffer as object, "destroy");
       lockDisabledMethod(outObj.positionBuffer as object, "subdata");
+      lockExistingMethod(outObj.positionBuffer as object, "_buffer");
+      _ReflectApply(_WeakMapSet, outputPositionBufferMap, [outObj, outObj.positionBuffer]);
     }
-    if (outObj.attributes && typeof outObj.attributes === "object") _ObjectFreeze(outObj.attributes);
+    if (outObj.attributes && typeof outObj.attributes === "object") {
+      _ObjectFreeze(outObj.attributes);
+      _ReflectApply(_WeakMapSet, outputAttributesMap, [outObj, outObj.attributes]);
+    }
+    // Hide callable regl FBO/buffer/texture handles and attributes behind host-gated getters so
+    // untrusted sketches cannot invoke `o0.positionBuffer(0)`, `o0.fbos[0](1, 1)`, `o0.fbos[0].color[0](...)`,
+    // or mutate internal `_buffer`/`_framebuffer`/`_texture` handles across sketch resets.
+    for (const [prop, map] of [
+      ["fbos", outputFbosMap],
+      ["positionBuffer", outputPositionBufferMap],
+      ["attributes", outputAttributesMap],
+    ] as const) {
+      const desc = _ObjectGetOwnPropertyDescriptor(outObj, prop);
+      if (!desc || desc.configurable !== false) {
+        _ObjectDefineProperty(outObj, prop, {
+          configurable: false,
+          enumerable: desc?.enumerable ?? true,
+          get(this: object) {
+            if (hostOutputResourceDepth <= 0) return undefined;
+            return _ReflectApply(_WeakMapGet, map, [this]);
+          },
+        });
+      }
+    }
     if (outObj.uniforms && typeof outObj.uniforms === "object") _ObjectFreeze(outObj.uniforms);
-    for (const prop of ["fbos", "attributes", "uniforms", "vert", "positionBuffer", "precision", "regl"]) {
+    for (const prop of ["uniforms", "vert", "precision", "regl"]) {
       lockExistingMethod(outObj, prop);
     }
   }
@@ -600,6 +652,9 @@ export function hardenHydraRuntime(
     if (typeof val === "function") {
       // Wrap user/hydra dynamic uniform callbacks in a plain host function with no `_reglType`
       // own property so regl's introspection cannot trigger untrusted getters during compilation.
+      // Note: Hydra's built-in `() => x.getTexture()` thunks run inside Output.prototype.tick
+      // and need `hostOutputResourceDepth`, whereas user-supplied function args are wrapped
+      // with `wrapUntrustedCallback` inside `snapshotSafeHydraGraph` before reaching Hydra.
       const origFn = val as (...a: unknown[]) => unknown;
       return function (...uArgs: unknown[]) {
         return _ReflectApply(origFn, undefined, uArgs);
@@ -676,9 +731,11 @@ export function hardenHydraRuntime(
         const prevPending = pendingCompiledDraw;
         activeRenderTarget = this;
         pendingCompiledDraw = null;
+        hostOutputResourceDepth++;
         try {
           return _ReflectApply(origOutRender, this, [cleanPasses]);
         } finally {
+          hostOutputResourceDepth--;
           activeRenderTarget = prev;
           pendingCompiledDraw = prevPending;
         }
@@ -698,13 +755,75 @@ export function hardenHydraRuntime(
         enumerable: tickDesc.enumerable ?? false,
         value(this: object, props: unknown) {
           const fn = _ReflectApply(_WeakMapGet, outputDrawFns, [this]) as ((p: unknown) => unknown) | undefined;
-          if (typeof fn === "function") return _ReflectApply(fn, this, [props]);
-          return undefined;
+          if (typeof fn !== "function") return undefined;
+          hostOutputResourceDepth++;
+          try {
+            return _ReflectApply(fn, this, [props]);
+          } finally {
+            hostOutputResourceDepth--;
+          }
         },
       });
     }
+    const resizeDesc = _ObjectGetOwnPropertyDescriptor(outputProto, "resize");
+    if (resizeDesc && typeof resizeDesc.value === "function" && resizeDesc.configurable !== false) {
+      const origOutResize = resizeDesc.value as (this: object, ...a: unknown[]) => unknown;
+      _ObjectDefineProperty(outputProto, "resize", {
+        configurable: false,
+        writable: false,
+        enumerable: resizeDesc.enumerable ?? false,
+        value(this: object, ...args: unknown[]) {
+          hostOutputResourceDepth++;
+          try {
+            return _ReflectApply(origOutResize, this, args);
+          } finally {
+            hostOutputResourceDepth--;
+          }
+        },
+      });
+    }
+    for (const getterMethod of ["getCurrent", "getTexture"] as const) {
+      const gDesc = _ObjectGetOwnPropertyDescriptor(outputProto, getterMethod);
+      if (gDesc && typeof gDesc.value === "function" && gDesc.configurable !== false) {
+        const origGetter = gDesc.value as (this: object) => unknown;
+        _ObjectDefineProperty(outputProto, getterMethod, {
+          configurable: false,
+          writable: false,
+          enumerable: gDesc.enumerable ?? false,
+          value(this: object) {
+            if (hostOutputResourceDepth <= 0) {
+              throw new _Error(`Hydra output.${getterMethod}() cannot be called directly in this sandboxed frame.`);
+            }
+            return _ReflectApply(origGetter, this, []);
+          },
+        });
+      }
+    }
   }
-  for (const method of ["tick", "render", "getCurrent", "getTexture"]) {
+  for (let i = 0; i < 4; i++) {
+    const outObj = synth[`o${i}`] as object | undefined;
+    if (!outObj || typeof outObj !== "object") continue;
+    const ownResizeDesc = _ObjectGetOwnPropertyDescriptor(outObj, "resize");
+    if (ownResizeDesc && typeof ownResizeDesc.value === "function" && ownResizeDesc.configurable !== false) {
+      const origOwnResize = ownResizeDesc.value as (this: object, ...a: unknown[]) => unknown;
+      _ObjectDefineProperty(outObj, "resize", {
+        configurable: false,
+        writable: false,
+        enumerable: ownResizeDesc.enumerable ?? false,
+        value(this: object, ...args: unknown[]) {
+          hostOutputResourceDepth++;
+          try {
+            return _ReflectApply(origOwnResize, this, args);
+          } finally {
+            hostOutputResourceDepth--;
+          }
+        },
+      });
+    } else {
+      lockOwnOrInheritedMethod(outObj, outputProto, "resize");
+    }
+  }
+  for (const method of ["tick", "render", "getCurrent", "getTexture", "resize"]) {
     if (outputProto && outputProto !== Object.prototype) lockOwnOrInheritedMethod(outputProto, null, method);
     for (let i = 0; i < 4; i++) {
       lockOwnOrInheritedMethod(synth[`o${i}`] as object | undefined, outputProto, method);
@@ -718,8 +837,17 @@ export function hardenHydraRuntime(
   // Wrap and lock GlslSource.prototype.out (and sourceClass.prototype.out) so Output.prototype.render
   // is armed solely during legitimate `.out()` compilation/dispatch.
   const generatorRec = hydra.generator as (Record<string, unknown> & { sourceClass?: { prototype?: object } }) | undefined;
-  const sourceClassProto = generatorRec?.sourceClass?.prototype ?? null;
-  const glslSourceProto = sourceClassProto ? (_ObjectGetPrototypeOf(sourceClassProto) as object | null) : null;
+  const initialSourceClass =
+    typeof generatorRec?.sourceClass === "function"
+      ? (generatorRec.sourceClass as unknown as new (...args: unknown[]) => object)
+      : null;
+  let activeSourceClass: (new (...args: unknown[]) => object) | null = initialSourceClass;
+  let activeSourceClassProto: object | null = initialSourceClass?.prototype ?? generatorRec?.sourceClass?.prototype ?? null;
+  const glslSourceProto = activeSourceClassProto ? (_ObjectGetPrototypeOf(activeSourceClassProto) as object | null) : null;
+  const glslSourceCtor =
+    glslSourceProto && typeof (glslSourceProto as { constructor?: unknown }).constructor === "function"
+      ? ((glslSourceProto as { constructor: new (...args: unknown[]) => object }).constructor)
+      : null;
   const trustedTransforms = new _WeakSet<object>();
   let hasTrustedTransformRegistry = false;
   let currentFunctionsSlot: unknown[] = [];
@@ -857,7 +985,7 @@ export function hardenHydraRuntime(
               const nestedTransforms = (arg as { transforms?: unknown }).transforms;
               if (nestedTransforms !== undefined && nestedTransforms !== null) {
                 const snapNested = walk(nestedTransforms, depth + 1);
-                const nestedClone = _ObjectCreate(sourceClassProto ?? glslSourceProto ?? Object.prototype) as Record<string, unknown>;
+                const nestedClone = _ObjectCreate(activeSourceClassProto ?? glslSourceProto ?? Object.prototype) as Record<string, unknown>;
                 const defineCloneField = (key: string, val: unknown) => {
                   _ObjectDefineProperty(nestedClone, key, {
                     value: val,
@@ -899,7 +1027,11 @@ export function hardenHydraRuntime(
                 for (const metaKey of ["_speed", "_smooth", "_offset", "_ease"] as const) {
                   if (_ObjectHasOwn(arg, metaKey)) {
                     const mv = (arg as unknown as Record<string, unknown>)[metaKey];
-                    if (typeof mv === "number" || typeof mv === "string" || typeof mv === "boolean" || typeof mv === "function") {
+                    if (typeof mv === "function") {
+                      (arrCopy as unknown as Record<string, unknown>)[metaKey] = wrapUntrustedCallback(
+                        mv as (...a: unknown[]) => unknown,
+                      );
+                    } else if (typeof mv === "number" || typeof mv === "string" || typeof mv === "boolean") {
                       (arrCopy as unknown as Record<string, unknown>)[metaKey] = mv;
                     }
                   }
@@ -910,6 +1042,10 @@ export function hardenHydraRuntime(
               throw new _TypeError(
                 "Hydra transform object arguments must be a GlslSource, array, or valid Hydra source/output (s0-s3, o0-o3).",
               );
+            }
+            if (typeof arg === "function") {
+              clonedArgs[ai] = wrapUntrustedCallback(arg as (...a: unknown[]) => unknown);
+              continue;
             }
             clonedArgs[ai] = arg;
           }
@@ -945,7 +1081,7 @@ export function hardenHydraRuntime(
         }
         const proto = _ObjectGetPrototypeOf(this);
         const validReceiver =
-          (sourceClassProto !== null && proto === sourceClassProto) ||
+          (activeSourceClassProto !== null && proto === activeSourceClassProto) ||
           (glslSourceProto !== null && proto === glslSourceProto);
         if (
           !validReceiver ||
@@ -971,7 +1107,7 @@ export function hardenHydraRuntime(
           // or call `o0.render(...)` directly during compilation.
           let compileTarget: object = this;
           if (safeTransforms !== undefined) {
-            const snap = _ObjectCreate(sourceClassProto ?? glslSourceProto ?? Object.prototype) as Record<string, unknown>;
+            const snap = _ObjectCreate(activeSourceClassProto ?? glslSourceProto ?? Object.prototype) as Record<string, unknown>;
             const defineSnapField = (key: string, val: unknown) => {
               _ObjectDefineProperty(snap, key, {
                 value: val,
@@ -1042,8 +1178,8 @@ export function hardenHydraRuntime(
   if (glslSourceProto && glslSourceProto !== Object.prototype) {
     for (const method of ["out", "glsl", "compile", "addTransform"]) {
       lockOwnOrInheritedMethod(glslSourceProto, null, method);
-      if (sourceClassProto && sourceClassProto !== Object.prototype) {
-        lockOwnOrInheritedMethod(sourceClassProto, glslSourceProto, method);
+      if (activeSourceClassProto && activeSourceClassProto !== Object.prototype) {
+        lockOwnOrInheritedMethod(activeSourceClassProto, glslSourceProto, method);
       }
     }
     for (const key of _ObjectGetOwnPropertyNames(glslSourceProto)) {
@@ -1056,42 +1192,52 @@ export function hardenHydraRuntime(
     }
   }
   const initialSourceProtoKeys = new _Set<string>();
-  if (sourceClassProto && sourceClassProto !== Object.prototype) {
-    for (const key of _ObjectGetOwnPropertyNames(sourceClassProto)) {
-      lockExistingMethod(sourceClassProto, key);
+  const builtinSourceProtoDescs: Array<readonly [string, PropertyDescriptor]> = [];
+  if (activeSourceClassProto && activeSourceClassProto !== Object.prototype) {
+    for (const key of _ObjectGetOwnPropertyNames(activeSourceClassProto)) {
+      lockExistingMethod(activeSourceClassProto, key);
       _ReflectApply(_SetAdd, initialSourceProtoKeys, [key]);
+      if (key !== "constructor") {
+        const d = _ObjectGetOwnPropertyDescriptor(activeSourceClassProto, key);
+        if (d) builtinSourceProtoDescs[builtinSourceProtoDescs.length] = [key, d];
+      }
     }
   }
 
   // Deep-freeze built-in transform descriptors and lock built-in entries on generator.glslTransforms,
   // generator.generators, generator.extendTransforms, and corresponding built-in generator bindings on synth.
-  const glslTransformsObj =
+  let activeGlslTransforms: Record<string, unknown> | null =
     generatorRec && typeof generatorRec.glslTransforms === "object" && generatorRec.glslTransforms !== null
       ? (generatorRec.glslTransforms as Record<string, unknown>)
       : null;
-  const generatorsObj =
+  let activeGenerators: Record<string, unknown> | null =
     generatorRec && typeof generatorRec.generators === "object" && generatorRec.generators !== null
       ? (generatorRec.generators as Record<string, unknown>)
       : null;
   const initialGlslTransformKeys = new _Set<string>();
-  if (glslTransformsObj) {
+  const builtinGlslTransformEntries: Array<readonly [string, unknown]> = [];
+  if (activeGlslTransforms) {
     hasTrustedTransformRegistry = true;
-    for (const key of _ObjectGetOwnPropertyNames(glslTransformsObj)) {
-      const trVal = glslTransformsObj[key];
+    for (const key of _ObjectGetOwnPropertyNames(activeGlslTransforms)) {
+      const trVal = activeGlslTransforms[key];
       deepFreezeTransform(trVal);
       if (trVal && typeof trVal === "object") {
         _ReflectApply(_WeakSetAdd, trustedTransforms, [trVal as object]);
       }
-      lockExistingMethod(glslTransformsObj, key);
+      lockExistingMethod(activeGlslTransforms, key);
       _ReflectApply(_SetAdd, initialGlslTransformKeys, [key]);
+      builtinGlslTransformEntries[builtinGlslTransformEntries.length] = [key, trVal];
     }
   }
   const initialGeneratorKeys = new _Set<string>();
-  if (generatorsObj) {
-    for (const key of _ObjectGetOwnPropertyNames(generatorsObj)) {
-      lockExistingMethod(generatorsObj, key);
+  const builtinGeneratorEntries: Array<readonly [string, unknown]> = [];
+  if (activeGenerators) {
+    for (const key of _ObjectGetOwnPropertyNames(activeGenerators)) {
+      const gVal = activeGenerators[key];
+      lockExistingMethod(activeGenerators, key);
       lockExistingMethod(synth, key);
       _ReflectApply(_SetAdd, initialGeneratorKeys, [key]);
+      builtinGeneratorEntries[builtinGeneratorEntries.length] = [key, gVal];
     }
   }
   if (generatorRec && typeof generatorRec === "object") {
@@ -1110,8 +1256,26 @@ export function hardenHydraRuntime(
       }
       _ObjectFreeze(generatorRec.extendTransforms);
     }
-    for (const prop of ["glslTransforms", "generators", "extendTransforms"]) {
-      lockExistingMethod(generatorRec, prop);
+    lockExistingMethod(generatorRec, "extendTransforms");
+    // Back generator.{glslTransforms, generators, sourceClass} with private closure slots so
+    // resetSketch() can abandon objects frozen or polluted with non-configurable setters by a
+    // previous sketch and install fresh built-in-only registries for the next sketch.
+    for (const [prop, getter] of [
+      ["glslTransforms", () => activeGlslTransforms],
+      ["generators", () => activeGenerators],
+      ["sourceClass", () => activeSourceClass],
+    ] as const) {
+      if (prop === "glslTransforms" && !activeGlslTransforms) continue;
+      if (prop === "generators" && !activeGenerators) continue;
+      if (prop === "sourceClass" && !activeSourceClass) continue;
+      const d = _ObjectGetOwnPropertyDescriptor(generatorRec, prop);
+      if (!d || d.configurable !== false) {
+        _ObjectDefineProperty(generatorRec, prop, {
+          configurable: false,
+          enumerable: d?.enumerable ?? true,
+          get: getter,
+        });
+      }
     }
   }
 
@@ -1137,7 +1301,7 @@ export function hardenHydraRuntime(
     collectProtoChainKeys(synth, reservedSynthKeys);
     collectProtoChainKeys(hydra, reservedSynthKeys);
     const reservedSourceProtoKeys = new _Set<string>();
-    collectProtoChainKeys(sourceClassProto, reservedSourceProtoKeys);
+    collectProtoChainKeys(activeSourceClassProto, reservedSourceProtoKeys);
     let allowAddMethod = false;
     const guardedSetFunction = function setFunction(rawObj: unknown): unknown {
       if (!rawObj || typeof rawObj !== "object" || _isArray(rawObj)) {
@@ -1305,8 +1469,13 @@ export function hardenHydraRuntime(
       if (generatorRec.defaultUniforms && typeof generatorRec.defaultUniforms === "object") {
         _ObjectFreeze(generatorRec.defaultUniforms);
       }
-      for (const prop of ["sourceClass", "changeListener", "defaultOutput", "defaultUniforms"]) {
+      for (const prop of ["changeListener", "defaultOutput", "defaultUniforms"]) {
         lockExistingMethod(generatorRec, prop);
+      }
+      try {
+        if (_ObjectIsExtensible(generatorRec)) _ObjectPreventExtensions(generatorRec);
+      } catch {
+        /* ignore */
       }
       if (genProto && genProto !== Object.prototype) {
         try {
@@ -1337,14 +1506,57 @@ export function hardenHydraRuntime(
     _ReflectApply(_SetAdd, initialSynthKeys, [key]);
   }
 
+  function rebuildSketchRegistries(): void {
+    if (activeGlslTransforms) {
+      const freshTransforms: Record<string, unknown> = {};
+      for (let i = 0; i < builtinGlslTransformEntries.length; i++) {
+        const [k, v] = builtinGlslTransformEntries[i];
+        _ObjectDefineProperty(freshTransforms, k, {
+          value: v,
+          writable: false,
+          configurable: false,
+          enumerable: true,
+        });
+      }
+      activeGlslTransforms = freshTransforms;
+    }
+    if (activeGenerators) {
+      const freshGenerators: Record<string, unknown> = {};
+      for (let i = 0; i < builtinGeneratorEntries.length; i++) {
+        const [k, v] = builtinGeneratorEntries[i];
+        _ObjectDefineProperty(freshGenerators, k, {
+          value: v,
+          writable: false,
+          configurable: false,
+          enumerable: true,
+        });
+      }
+      activeGenerators = freshGenerators;
+    }
+    if (activeSourceClass && glslSourceCtor) {
+      const FreshSourceClass = class extends glslSourceCtor {};
+      const freshProto = FreshSourceClass.prototype;
+      for (let i = 0; i < builtinSourceProtoDescs.length; i++) {
+        const [k, d] = builtinSourceProtoDescs[i];
+        _ObjectDefineProperty(freshProto, k, {
+          ...d,
+          writable: false,
+          configurable: false,
+        });
+      }
+      activeSourceClass = FreshSourceClass;
+      activeSourceClassProto = freshProto;
+    }
+  }
+
   function resetSketch(): void {
     // Sweep custom functions and ad-hoc properties added by the previous sketch so custom
     // GLSL transforms cannot persist across sketches or exhaust the custom-function quota.
     const pinnedKeys: string[] = [];
     for (const [label, obj, keep] of [
-      ["glslTransforms", glslTransformsObj, initialGlslTransformKeys],
-      ["generators", generatorsObj, initialGeneratorKeys],
-      ["sourceClass.prototype", sourceClassProto, initialSourceProtoKeys],
+      ["glslTransforms", activeGlslTransforms, initialGlslTransformKeys],
+      ["generators", activeGenerators, initialGeneratorKeys],
+      ["sourceClass.prototype", activeSourceClassProto, initialSourceProtoKeys],
       ["synth", synth, initialSynthKeys],
     ] as const) {
       try {
@@ -1356,6 +1568,10 @@ export function hardenHydraRuntime(
         /* ignore sweep failure */
       }
     }
+    // Replace mutable sketch registries with fresh copies of the frozen built-ins so
+    // Object.preventExtensions() / non-configurable setter traps on the previous sketch's
+    // glslTransforms, generators, or sourceClass.prototype cannot brick or hijack future sketches.
+    rebuildSketchRegistries();
     if (pinnedKeys.length > 0) {
       try {
         const limit = pinnedKeys.length < 8 ? pinnedKeys.length : 8;
@@ -1434,5 +1650,15 @@ export function hardenHydraRuntime(
     }
   }
 
-  return { resetSketch };
+  function tickFrame(dt: number): void {
+    if (!origHydraTick) return;
+    hostOutputResourceDepth++;
+    try {
+      origHydraTick(dt);
+    } finally {
+      hostOutputResourceDepth--;
+    }
+  }
+
+  return { resetSketch, tickFrame };
 }

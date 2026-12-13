@@ -786,11 +786,20 @@ export function renderUrlPolicy(userSources: string[] = []): (url: string) => st
 }
 
 const DIRECTIVE_SAMPLES_RE = /^[ \t]*\/\/[ \t]*@samples[ \t]+(.+)$/gm;
+const DIRECTIVE_BANK_TOKEN_RE = /[^,\s]+/g;
+export const MAX_DIRECTIVE_BANKS = 64;
 
 /** Banks named by `// @samples a,b` directive comments in Strudel code. */
 export function directiveBanks(code: string): string[] {
   const out: string[] = [];
-  for (const m of code.matchAll(DIRECTIVE_SAMPLES_RE)) out.push(...m[1].split(/[,\s]+/).filter(Boolean));
+  for (const m of code.matchAll(DIRECTIVE_SAMPLES_RE)) {
+    DIRECTIVE_BANK_TOKEN_RE.lastIndex = 0;
+    let tok: RegExpExecArray | null;
+    while (out.length < MAX_DIRECTIVE_BANKS && (tok = DIRECTIVE_BANK_TOKEN_RE.exec(m[1])) !== null) {
+      out.push(tok[0]);
+    }
+    if (out.length >= MAX_DIRECTIVE_BANKS) break;
+  }
   return out;
 }
 

@@ -1324,21 +1324,191 @@ export function inspectEncodedImageDimensions(
   if (bytes.length >= 16 && imgMatch4(bytes, 4, 0x66, 0x74, 0x79, 0x70)) {
     const ftypSize = imgU32be(bytes, 0);
     if (ftypSize >= 16 && ftypSize <= bytes.length) {
-      const isImageBrand = (o: number): boolean =>
+      const isAvifBrand = (o: number): boolean =>
         imgMatch4(bytes, o, 0x61, 0x76, 0x69, 0x66) || // avif
         imgMatch4(bytes, o, 0x61, 0x76, 0x69, 0x73) || // avis
         imgMatch4(bytes, o, 0x6d, 0x69, 0x66, 0x31) || // mif1
-        imgMatch4(bytes, o, 0x6d, 0x73, 0x66, 0x31) || // msf1
+        imgMatch4(bytes, o, 0x6d, 0x73, 0x66, 0x31); // msf1
+      const isHeicOnlyBrand = (o: number): boolean =>
         imgMatch4(bytes, o, 0x68, 0x65, 0x69, 0x63) || // heic
         imgMatch4(bytes, o, 0x68, 0x65, 0x69, 0x78) || // heix
         imgMatch4(bytes, o, 0x6d, 0x69, 0x66, 0x32); // mif2
-      let matchedBrand = isImageBrand(8);
-      for (let bp = 16; !matchedBrand && bp + 4 <= ftypSize; bp += 4) {
-        if (isImageBrand(bp)) matchedBrand = true;
+      let matchedAvif = isAvifBrand(8);
+      let matchedHeic = isHeicOnlyBrand(8);
+      for (let bp = 16; bp + 4 <= ftypSize; bp += 4) {
+        if (isAvifBrand(bp)) matchedAvif = true;
+        if (isHeicOnlyBrand(bp)) matchedHeic = true;
       }
-      if (matchedBrand) {
+      if (matchedHeic && !matchedAvif) {
+        return { ok: false, reason: "unsupported HEIF/HEVC image brand" };
+      }
+      if (matchedAvif) {
+        // Parse AV1 OBU_SEQUENCE_HEADER (AV1 §5.3.1 / §5.5.1) from av1C configOBUs and
+        // exact iloc/stco/idat/mdat AV1 item payloads so a forged small `ispe` box cannot
+        // hide a giant AV1 bitstream decoded by Chromium's libavif/dav1d.
+        const parseAv1SequenceHeader = (
+          buf: Uint8Array,
+          start: number,
+          end: number,
+        ): { width: number; height: number } | null => {
+          let bitPos = start * 8;
+          const bitEnd = end * 8;
+          const readBits = (n: number): number => {
+            if (n < 0 || bitPos + n > bitEnd) return -1;
+            let val = 0;
+            for (let k = 0; k < n; k++) {
+              const byteIdx = bitPos >> 3;
+              const shift = 7 - (bitPos & 7);
+              val = val * 2 + ((buf[byteIdx] >> shift) & 1);
+              bitPos++;
+            }
+            return val;
+          };
+          const seqProfile = readBits(3);
+          const stillPicture = readBits(1);
+          const reducedStillPictureHeader = readBits(1);
+          if (seqProfile < 0 || stillPicture < 0 || reducedStillPictureHeader < 0) return null;
+          if (reducedStillPictureHeader) {
+            if (readBits(5) < 0) return null; // seq_level_idx[0]
+          } else {
+            const timingInfoPresent = readBits(1);
+            if (timingInfoPresent < 0) return null;
+            let decoderModelPresent = 0;
+            let bdlm1 = 0;
+            if (timingInfoPresent) {
+              if (readBits(32) < 0 || readBits(32) < 0) return null;
+              const equalPic = readBits(1);
+              if (equalPic < 0) return null;
+              if (equalPic) {
+                let leadingZeros = 0;
+                while (leadingZeros < 32) {
+                  const b = readBits(1);
+                  if (b < 0) return null;
+                  if (b === 1) break;
+                  leadingZeros++;
+                }
+                if (leadingZeros < 32 && readBits(leadingZeros) < 0) return null;
+              }
+              decoderModelPresent = readBits(1);
+              if (decoderModelPresent < 0) return null;
+              if (decoderModelPresent) {
+                bdlm1 = readBits(5);
+                if (bdlm1 < 0 || readBits(32) < 0 || readBits(5) < 0 || readBits(5) < 0) return null;
+              }
+            }
+            const initDispPresent = readBits(1);
+            const opCountMinus1 = readBits(5);
+            if (initDispPresent < 0 || opCountMinus1 < 0) return null;
+            for (let oi = 0; oi <= opCountMinus1; oi++) {
+              if (readBits(12) < 0) return null; // operating_point_idc
+              const seqLevelIdx = readBits(5);
+              if (seqLevelIdx < 0) return null;
+              if (seqLevelIdx > 7 && readBits(1) < 0) return null; // seq_tier
+              if (decoderModelPresent) {
+                const dmpForOp = readBits(1);
+                if (dmpForOp < 0) return null;
+                if (dmpForOp) {
+                  const nBits = bdlm1 + 1;
+                  if (readBits(nBits) < 0 || readBits(nBits) < 0 || readBits(1) < 0) return null;
+                }
+              }
+              if (initDispPresent) {
+                const idpForOp = readBits(1);
+                if (idpForOp < 0) return null;
+                if (idpForOp && readBits(4) < 0) return null;
+              }
+            }
+          }
+          const frameWidthBitsMinus1 = readBits(4);
+          const frameHeightBitsMinus1 = readBits(4);
+          if (frameWidthBitsMinus1 < 0 || frameHeightBitsMinus1 < 0) return null;
+          const maxFrameWidthMinus1 = readBits(frameWidthBitsMinus1 + 1);
+          const maxFrameHeightMinus1 = readBits(frameHeightBitsMinus1 + 1);
+          if (maxFrameWidthMinus1 < 0 || maxFrameHeightMinus1 < 0) return null;
+          return { width: maxFrameWidthMinus1 + 1, height: maxFrameHeightMinus1 + 1 };
+        };
+
         let maxW = 0;
         let maxH = 0;
+        let av1ConfigSeqCount = 0;
+        let av1ItemSeqCount = 0;
+        let hasAv1CodecBox = false;
+        let hasMediaData = false;
+        let hasUnsupportedCodec = false;
+        let idatStart = -1;
+        let idatEnd = -1;
+        const mdatRanges: Array<readonly [number, number]> = [];
+        const itemTypes: Record<number, string> = _ObjectCreate(null);
+        let hasIinf = false;
+        type IlocItem = {
+          id: number;
+          method: number;
+          baseOffset: number;
+          extents: Array<readonly [number, number]>;
+        };
+        const ilocItems: IlocItem[] = [];
+        const trackChunkOffsets: number[] = [];
+        const trackSampleSizes: number[] = [];
+        let trackFixedSampleSize = 0;
+        let obuCount = 0;
+        const MAX_AV1_OBUS = 4096;
+
+        const scanAv1Obus = (buf: Uint8Array, start: number, end: number): number => {
+          let found = 0;
+          let p = start;
+          while (p < end) {
+            if (++obuCount > MAX_AV1_OBUS) return -1;
+            const hdr = buf[p++];
+            if ((hdr & 0x80) !== 0) return -1;
+            const obuType = (hdr >> 3) & 0x0f;
+            const hasExt = (hdr & 0x04) !== 0;
+            const hasSize = (hdr & 0x02) !== 0;
+            if (hasExt) {
+              if (p >= end) return -1;
+              p++;
+            }
+            let obuSize: number;
+            if (hasSize) {
+              let val = 0;
+              let shift = 1;
+              let done = false;
+              for (let k = 0; k < 8; k++) {
+                if (p >= end) return -1;
+                const b = buf[p++];
+                val += (b & 0x7f) * shift;
+                if ((b & 0x80) === 0) {
+                  done = true;
+                  break;
+                }
+                shift *= 128;
+              }
+              if (!done || !_isFinite(val) || val < 0 || p + val > end) return -1;
+              obuSize = val;
+            } else {
+              obuSize = end - p;
+            }
+            const payloadStart = p;
+            const payloadEnd = p + obuSize;
+            if (obuType === 1 /* OBU_SEQUENCE_HEADER */) {
+              const seqDims = parseAv1SequenceHeader(buf, payloadStart, payloadEnd);
+              if (!seqDims || seqDims.width < 1 || seqDims.height < 1) return -1;
+              maxW = _MathMax(maxW, seqDims.width);
+              maxH = _MathMax(maxH, seqDims.height);
+              found++;
+            }
+            p = payloadEnd;
+          }
+          return found;
+        };
+
+        const readSizedUInt = (pos: number, size: number, end: number): number => {
+          if (size === 0) return 0;
+          if (pos + size > end) return -1;
+          if (size === 4) return imgU32be(bytes, pos);
+          if (size === 8) return imgU64be(bytes, pos);
+          return -1;
+        };
+
         let boxes = 0;
         const walkAvif = (start: number, end: number, depth: number): boolean => {
           if (depth > 8) return false;
@@ -1358,7 +1528,6 @@ export function inspectEncodedImageDimensions(
             const bodyStart = p + hLen;
             const bodyEnd = p + sz;
             if (imgMatch4(bytes, p + 4, 0x6d, 0x65, 0x74, 0x61)) {
-              // FullBox `meta` starts with 4-byte version/flags before child boxes.
               if (bodyStart + 4 <= bodyEnd && !walkAvif(bodyStart + 4, bodyEnd, depth + 1)) return false;
             } else if (
               imgMatch4(bytes, p + 4, 0x69, 0x70, 0x72, 0x70) || // iprp
@@ -1371,23 +1540,158 @@ export function inspectEncodedImageDimensions(
             ) {
               if (!walkAvif(bodyStart, bodyEnd, depth + 1)) return false;
             } else if (imgMatch4(bytes, p + 4, 0x69, 0x73, 0x70, 0x65) && bodyStart + 12 <= bodyEnd) {
-              // ImageSpatialExtentsProperty (`ispe`): 4B version/flags + 4B width + 4B height.
               maxW = _MathMax(maxW, imgU32be(bytes, bodyStart + 4));
               maxH = _MathMax(maxH, imgU32be(bytes, bodyStart + 8));
+            } else if (imgMatch4(bytes, p + 4, 0x61, 0x76, 0x31, 0x43) && bodyStart + 4 <= bodyEnd) {
+              hasAv1CodecBox = true;
+              if (bodyStart + 4 < bodyEnd) {
+                const found = scanAv1Obus(bytes, bodyStart + 4, bodyEnd);
+                if (found < 0) return false;
+                av1ConfigSeqCount += found;
+              }
+            } else if (imgMatch4(bytes, p + 4, 0x69, 0x64, 0x61, 0x74)) {
+              hasMediaData = true;
+              if (idatStart >= 0) return false;
+              idatStart = bodyStart;
+              idatEnd = bodyEnd;
+            } else if (imgMatch4(bytes, p + 4, 0x6d, 0x64, 0x61, 0x74)) {
+              hasMediaData = true;
+              mdatRanges[mdatRanges.length] = [bodyStart, bodyEnd];
+            } else if (imgMatch4(bytes, p + 4, 0x69, 0x69, 0x6e, 0x66) && bodyStart + 6 <= bodyEnd) {
+              // ItemInfoBox (`iinf`): FullBox + count (u16 v0, u32 v1+) + `infe` children.
+              hasIinf = true;
+              const ver = bytes[bodyStart];
+              const infeStart = ver === 0 ? bodyStart + 6 : bodyStart + 8;
+              if (infeStart <= bodyEnd && !walkAvif(infeStart, bodyEnd, depth + 1)) return false;
+            } else if (imgMatch4(bytes, p + 4, 0x69, 0x6e, 0x66, 0x65) && bodyStart + 12 <= bodyEnd) {
+              // ItemInfoEntry (`infe`): v2 uses u16 item_ID + u16 protection + 4B item_type; v3 uses u32 item_ID.
+              const ver = bytes[bodyStart];
+              let itemId = -1;
+              let typeOff = -1;
+              if (ver === 2 && bodyStart + 12 <= bodyEnd) {
+                itemId = imgU16be(bytes, bodyStart + 4);
+                typeOff = bodyStart + 8;
+              } else if (ver === 3 && bodyStart + 14 <= bodyEnd) {
+                itemId = imgU32be(bytes, bodyStart + 4);
+                typeOff = bodyStart + 10;
+              }
+              if (itemId >= 0 && typeOff + 4 <= bodyEnd) {
+                const tStr =
+                  _StringFromCharCode(bytes[typeOff], bytes[typeOff + 1], bytes[typeOff + 2], bytes[typeOff + 3]);
+                itemTypes[itemId] = tStr;
+                if (tStr === "hvc1" || tStr === "hev1") hasUnsupportedCodec = true;
+              }
+            } else if (imgMatch4(bytes, p + 4, 0x69, 0x6c, 0x6f, 0x63) && bodyStart + 8 <= bodyEnd) {
+              // ItemLocationBox (`iloc`, ISO/IEC 14496-12 §8.11.3)
+              const ver = bytes[bodyStart];
+              if (ver > 2) return false;
+              let q = bodyStart + 4;
+              const offSize = bytes[q] >> 4;
+              const lenSize = bytes[q] & 0x0f;
+              const baseOffSize = bytes[q + 1] >> 4;
+              const idxSize = ver === 1 || ver === 2 ? bytes[q + 1] & 0x0f : 0;
+              q += 2;
+              if (
+                (offSize !== 0 && offSize !== 4 && offSize !== 8) ||
+                (lenSize !== 0 && lenSize !== 4 && lenSize !== 8) ||
+                (baseOffSize !== 0 && baseOffSize !== 4 && baseOffSize !== 8) ||
+                (idxSize !== 0 && idxSize !== 4 && idxSize !== 8)
+              ) {
+                return false;
+              }
+              let itemCount = 0;
+              if (ver < 2) {
+                if (q + 2 > bodyEnd) return false;
+                itemCount = imgU16be(bytes, q);
+                q += 2;
+              } else {
+                if (q + 4 > bodyEnd) return false;
+                itemCount = imgU32be(bytes, q);
+                q += 4;
+              }
+              if (itemCount > 1024) return false;
+              for (let ii = 0; ii < itemCount; ii++) {
+                let id = 0;
+                if (ver < 2) {
+                  if (q + 2 > bodyEnd) return false;
+                  id = imgU16be(bytes, q);
+                  q += 2;
+                } else {
+                  if (q + 4 > bodyEnd) return false;
+                  id = imgU32be(bytes, q);
+                  q += 4;
+                }
+                let method = 0;
+                if (ver === 1 || ver === 2) {
+                  if (q + 2 > bodyEnd) return false;
+                  method = imgU16be(bytes, q) & 0x0f;
+                  q += 2;
+                }
+                if (method > 1) return false; // Fail closed on construction_method === 2 (item-relative).
+                if (q + 2 > bodyEnd) return false;
+                const dataRefIdx = imgU16be(bytes, q);
+                q += 2;
+                if (dataRefIdx !== 0) return false;
+                const baseOff = readSizedUInt(q, baseOffSize, bodyEnd);
+                if (baseOff < 0) return false;
+                q += baseOffSize;
+                if (q + 2 > bodyEnd) return false;
+                const extCount = imgU16be(bytes, q);
+                q += 2;
+                if (extCount > 64) return false;
+                const extents: Array<readonly [number, number]> = [];
+                for (let ei = 0; ei < extCount; ei++) {
+                  if (idxSize > 0) {
+                    if (q + idxSize > bodyEnd) return false;
+                    q += idxSize;
+                  }
+                  const eOff = readSizedUInt(q, offSize, bodyEnd);
+                  if (eOff < 0) return false;
+                  q += offSize;
+                  const eLen = readSizedUInt(q, lenSize, bodyEnd);
+                  if (eLen < 0) return false;
+                  q += lenSize;
+                  extents[extents.length] = [eOff, eLen];
+                }
+                ilocItems[ilocItems.length] = { id, method, baseOffset: baseOff, extents };
+              }
+            } else if (imgMatch4(bytes, p + 4, 0x73, 0x74, 0x63, 0x6f) && bodyStart + 8 <= bodyEnd) {
+              const cnt = imgU32be(bytes, bodyStart + 4);
+              if (cnt > 4096 || bodyStart + 8 + cnt * 4 > bodyEnd) return false;
+              for (let ci = 0; ci < cnt; ci++) {
+                trackChunkOffsets[trackChunkOffsets.length] = imgU32be(bytes, bodyStart + 8 + ci * 4);
+              }
+            } else if (imgMatch4(bytes, p + 4, 0x63, 0x6f, 0x36, 0x34) && bodyStart + 8 <= bodyEnd) {
+              const cnt = imgU32be(bytes, bodyStart + 4);
+              if (cnt > 4096 || bodyStart + 8 + cnt * 8 > bodyEnd) return false;
+              for (let ci = 0; ci < cnt; ci++) {
+                trackChunkOffsets[trackChunkOffsets.length] = imgU64be(bytes, bodyStart + 8 + ci * 8);
+              }
+            } else if (imgMatch4(bytes, p + 4, 0x73, 0x74, 0x73, 0x7a) && bodyStart + 12 <= bodyEnd) {
+              trackFixedSampleSize = imgU32be(bytes, bodyStart + 4);
+              const cnt = imgU32be(bytes, bodyStart + 8);
+              if (trackFixedSampleSize === 0) {
+                if (cnt > 4096 || bodyStart + 12 + cnt * 4 > bodyEnd) return false;
+                for (let si = 0; si < cnt; si++) {
+                  trackSampleSizes[trackSampleSizes.length] = imgU32be(bytes, bodyStart + 12 + si * 4);
+                }
+              }
             } else if (imgMatch4(bytes, p + 4, 0x73, 0x74, 0x73, 0x64) && bodyStart + 8 <= bodyEnd) {
               const cnt = _MathMin(imgU32be(bytes, bodyStart + 4), 16);
               let ep = bodyStart + 8;
               for (let i = 0; i < cnt && ep + 36 <= bodyEnd; i++) {
                 const esz = imgU32be(bytes, ep);
                 if (esz < 36 || ep + esz > bodyEnd) break;
-                // VisualSampleEntry stores width/height as u16be at offset +32/+34.
                 if (
-                  imgMatch4(bytes, ep + 4, 0x61, 0x76, 0x30, 0x31) || // av01
                   imgMatch4(bytes, ep + 4, 0x68, 0x76, 0x63, 0x31) || // hvc1
                   imgMatch4(bytes, ep + 4, 0x68, 0x65, 0x76, 0x31) // hev1
                 ) {
+                  hasUnsupportedCodec = true;
+                } else if (imgMatch4(bytes, ep + 4, 0x61, 0x76, 0x30, 0x31)) {
+                  // VisualSampleEntry stores width/height as u16be at offset +32/+34, child boxes from +86.
                   maxW = _MathMax(maxW, imgU16be(bytes, ep + 32));
                   maxH = _MathMax(maxH, imgU16be(bytes, ep + 34));
+                  if (ep + 86 <= ep + esz && !walkAvif(ep + 86, ep + esz, depth + 1)) return false;
                 }
                 ep += esz;
               }
@@ -1396,8 +1700,108 @@ export function inspectEncodedImageDimensions(
           }
           return true;
         };
-        if (!walkAvif(0, bytes.length, 0) || maxW < 1 || maxH < 1) {
+
+        if (!walkAvif(0, bytes.length, 0) || hasUnsupportedCodec) {
+          return { ok: false, reason: "invalid or unsupported AVIF/HEIF container" };
+        }
+
+        // Inspect all AV1 item payloads referenced by `iloc` (reassembling multi-extent items).
+        const isNonAv1MetaItemType = (t: string | undefined): boolean =>
+          t === "Exif" || t === "mime" || t === "uri " || t === "grid" || t === "iden" || t === "iovl" || t === "tmap";
+        if (ilocItems.length > 0) {
+          let totalReassembled = 0;
+          for (let ii = 0; ii < ilocItems.length; ii++) {
+            const item = ilocItems[ii];
+            const tStr = itemTypes[item.id];
+            if (hasIinf && isNonAv1MetaItemType(tStr)) continue;
+            if (hasIinf && tStr !== undefined && tStr !== "av01") {
+              return { ok: false, reason: "AVIF contains unsupported image item type" };
+            }
+            const origin = item.method === 1 ? idatStart : 0;
+            const limit = item.method === 1 ? idatEnd : bytes.length;
+            if (item.method === 1 && idatStart < 0) {
+              return { ok: false, reason: "AVIF iloc references missing idat box" };
+            }
+            if (item.extents.length === 0) continue;
+            if (item.extents.length === 1) {
+              const extOff = origin + item.baseOffset + item.extents[0][0];
+              const extLen = item.extents[0][1] === 0 ? limit - extOff : item.extents[0][1];
+              if (extOff < origin || extLen < 0 || extOff + extLen > limit) {
+                return { ok: false, reason: "AVIF iloc extent out of bounds" };
+              }
+              const found = scanAv1Obus(bytes, extOff, extOff + extLen);
+              if (found < 0) return { ok: false, reason: "invalid AV1 OBU bitstream in AVIF item" };
+              av1ItemSeqCount += found;
+            } else {
+              let itemLen = 0;
+              for (let ei = 0; ei < item.extents.length; ei++) {
+                const extOff = origin + item.baseOffset + item.extents[ei][0];
+                const extLen = item.extents[ei][1] === 0 ? limit - extOff : item.extents[ei][1];
+                if (extOff < origin || extLen < 0 || extOff + extLen > limit) {
+                  return { ok: false, reason: "AVIF iloc extent out of bounds" };
+                }
+                itemLen += extLen;
+              }
+              totalReassembled += itemLen;
+              if (totalReassembled > maxBytes) {
+                return { ok: false, reason: "AVIF reassembled item exceeds size cap" };
+              }
+              const joined = new _Uint8Array(itemLen);
+              let dst = 0;
+              for (let ei = 0; ei < item.extents.length; ei++) {
+                const extOff = origin + item.baseOffset + item.extents[ei][0];
+                const extLen = item.extents[ei][1] === 0 ? limit - extOff : item.extents[ei][1];
+                const slice = _ReflectApply(_u8Subarray, bytes, [extOff, extOff + extLen]) as Uint8Array;
+                _ReflectApply(_u8Set, joined, [slice, dst]);
+                dst += extLen;
+              }
+              const found = scanAv1Obus(joined, 0, joined.length);
+              if (found < 0) return { ok: false, reason: "invalid AV1 OBU bitstream in AVIF item" };
+              av1ItemSeqCount += found;
+            }
+          }
+        } else if (trackChunkOffsets.length > 0) {
+          // Animated AVIF (`avis`/`msf1`): inspect track sample chunks referenced by `stco`/`co64`.
+          // A single chunk can contain multiple concatenated AV1 samples (`stsc`), so scan through
+          // the containing `mdat` end (capped at the next chunk offset when chunks are contiguous).
+          for (let ci = 0; ci < trackChunkOffsets.length; ci++) {
+            const off = trackChunkOffsets[ci];
+            let chunkEnd = bytes.length;
+            for (let mi = 0; mi < mdatRanges.length; mi++) {
+              if (off >= mdatRanges[mi][0] && off < mdatRanges[mi][1]) {
+                chunkEnd = mdatRanges[mi][1];
+                break;
+              }
+            }
+            if (ci + 1 < trackChunkOffsets.length && trackChunkOffsets[ci + 1] > off && trackChunkOffsets[ci + 1] < chunkEnd) {
+              chunkEnd = trackChunkOffsets[ci + 1];
+            }
+            if (off < 0 || off >= bytes.length || chunkEnd <= off) {
+              return { ok: false, reason: "AVIF track chunk offset out of bounds" };
+            }
+            const found = scanAv1Obus(bytes, off, chunkEnd);
+            if (found < 0) return { ok: false, reason: "invalid AV1 OBU bitstream in AVIF track" };
+            av1ItemSeqCount += found;
+          }
+        } else if (hasMediaData) {
+          // Fallback when mdat/idat is present without iloc or track offsets: scan raw OBU streams.
+          for (let mi = 0; mi < mdatRanges.length; mi++) {
+            const found = scanAv1Obus(bytes, mdatRanges[mi][0], mdatRanges[mi][1]);
+            if (found < 0) return { ok: false, reason: "invalid AV1 OBU bitstream in AVIF mdat" };
+            av1ItemSeqCount += found;
+          }
+          if (idatStart >= 0 && idatEnd > idatStart) {
+            const found = scanAv1Obus(bytes, idatStart, idatEnd);
+            if (found < 0) return { ok: false, reason: "invalid AV1 OBU bitstream in AVIF idat" };
+            av1ItemSeqCount += found;
+          }
+        }
+
+        if (maxW < 1 || maxH < 1) {
           return { ok: false, reason: "invalid or missing AVIF/HEIF dimensions" };
+        }
+        if ((hasMediaData || hasAv1CodecBox) && av1ConfigSeqCount + av1ItemSeqCount === 0) {
+          return { ok: false, reason: "AVIF media payload missing parseable AV1 sequence header" };
         }
         return { ok: true, width: maxW, height: maxH, format: "avif" };
       }

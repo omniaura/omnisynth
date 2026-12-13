@@ -1975,3 +1975,99 @@ test("Strudel sandbox blocks controls/createParam, seals core prototypes with si
   target.hush = () => "ignored";
   assert.equal(target.hush, scopeMirror.hush);
 });
+
+test("Pass 35: lockSandboxBuiltins locks parseInt/isNaN/atob, materializeGuardedStrudelHaps clamps live voice duration in seconds, and strudel/main disarms initAudioOnFirstClick mousedown", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { MAX_STRUDEL_VOICE_DURATION_SECONDS, MIN_STRUDEL_CPS } = await import("../../shared/strudel-sandbox.ts");
+
+  // 1. Global JS coercion/encoding helpers are locked non-writable/non-configurable so untrusted code
+  // cannot override `globalThis.parseInt` to turn Superdough's `setMaxPolyphony` into Infinity/NaN.
+  const helperTarget: Record<string, unknown> = {
+    parseInt: globalThis.parseInt,
+    parseFloat: globalThis.parseFloat,
+    isNaN: globalThis.isNaN,
+    isFinite: globalThis.isFinite,
+    atob: globalThis.atob,
+    btoa: globalThis.btoa,
+    decodeURI: globalThis.decodeURI,
+    decodeURIComponent: globalThis.decodeURIComponent,
+    encodeURI: globalThis.encodeURI,
+    encodeURIComponent: globalThis.encodeURIComponent,
+  };
+  lockSandboxBuiltins({ target: helperTarget, includeIterators: false });
+  for (const name of [
+    "parseInt",
+    "parseFloat",
+    "isNaN",
+    "isFinite",
+    "atob",
+    "btoa",
+    "decodeURI",
+    "decodeURIComponent",
+    "encodeURI",
+    "encodeURIComponent",
+  ]) {
+    const desc = Object.getOwnPropertyDescriptor(helperTarget, name);
+    assert.equal(desc?.writable, false, `${name} must be non-writable`);
+    assert.equal(desc?.configurable, false, `${name} must be non-configurable`);
+  }
+
+  // 2. materializeGuardedStrudelHaps caps live hap.duration in seconds using active/hap cps
+  // so `setcps(1/60); s("supersaw").slow(1024)` cannot schedule 61,440-second voices.
+  const slowRaw = [
+    {
+      whole: { begin: 0, end: 1024 },
+      part: { begin: 0, end: 1 },
+      value: { s: "supersaw", duration: 1024 },
+      hasOnset: () => true,
+    },
+  ];
+  const matSlow = materializeGuardedStrudelHaps(slowRaw, {
+    maxHaps: 64,
+    maxCps: 32,
+    maxDurationSeconds: MAX_STRUDEL_VOICE_DURATION_SECONDS,
+    cps: MIN_STRUDEL_CPS,
+  });
+  assert.equal(matSlow.ok, true);
+  if (matSlow.ok) {
+    assert.ok(
+      matSlow.haps[0].duration / MIN_STRUDEL_CPS <= MAX_STRUDEL_VOICE_DURATION_SECONDS + 1e-9,
+      `expected hap duration <= ${MAX_STRUDEL_VOICE_DURATION_SECONDS}s at MIN_STRUDEL_CPS, got ${matSlow.haps[0].duration / MIN_STRUDEL_CPS}s`,
+    );
+    assert.ok(
+      ((matSlow.haps[0].value as { duration: number }).duration) / MIN_STRUDEL_CPS <= MAX_STRUDEL_VOICE_DURATION_SECONDS + 1e-9,
+      "sanitized value.duration must also be capped in seconds",
+    );
+  }
+  // Per-hap slower cps also clamps duration using min(tickCps, hapCps).
+  const perHapSlow = [
+    {
+      whole: { begin: 0, end: 500 },
+      part: { begin: 0, end: 1 },
+      value: { s: "sine", cps: MIN_STRUDEL_CPS },
+      hasOnset: () => true,
+    },
+  ];
+  const matPerHap = materializeGuardedStrudelHaps(perHapSlow, {
+    maxHaps: 64,
+    maxCps: 32,
+    maxDurationSeconds: MAX_STRUDEL_VOICE_DURATION_SECONDS,
+    cps: 2,
+  });
+  assert.equal(matPerHap.ok, true);
+  if (matPerHap.ok) {
+    assert.ok(
+      matPerHap.haps[0].duration / MIN_STRUDEL_CPS <= MAX_STRUDEL_VOICE_DURATION_SECONDS + 1e-9,
+      "per-hap slow cps must bound duration in seconds",
+    );
+  }
+
+  // 3. strudel/main.ts disarms initAudioOnFirstClick's document "mousedown" listener during initStrudel(),
+  // re-enforces currentMaxPolyphony in beforeStart and before evaluate, and passes maxDurationSeconds + cps.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /if \(this === document && type === "mousedown" && listener\)/);
+  assert.match(strudelMainSrc, /delete \(document as unknown as Record<string, unknown>\)\.addEventListener;/);
+  assert.match(strudelMainSrc, /capturedSetMaxPolyphony,\s*undefined,\s*\[currentMaxPolyphony\]/);
+  assert.match(strudelMainSrc, /maxDurationSeconds:\s*MAX_STRUDEL_VOICE_DURATION_SECONDS/);
+});

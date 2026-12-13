@@ -1554,8 +1554,10 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
   type TrackInfo = {
     isAudio: boolean;
     hasHdlr: boolean;
+    isVideoHdlr: boolean;
     isExplicitNonAudio: boolean;
     hasAudioIndicators: boolean;
+    hasUnsafeNonAudioEntry: boolean;
     mdhdTimescale: number;
     mdhdDuration: number;
     sttsTicks: number;
@@ -1662,6 +1664,21 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     return 0;
   };
 
+  const isSafeNonAudioFourcc = (o: number): boolean =>
+    match4(b, o, 0x74, 0x78, 0x33, 0x67) || // tx3g
+    match4(b, o, 0x74, 0x65, 0x78, 0x74) || // text
+    match4(b, o, 0x77, 0x76, 0x74, 0x74) || // wvtt
+    match4(b, o, 0x73, 0x74, 0x70, 0x70) || // stpp
+    match4(b, o, 0x63, 0x36, 0x30, 0x38) || // c608
+    match4(b, o, 0x63, 0x37, 0x30, 0x38) || // c708
+    match4(b, o, 0x74, 0x6d, 0x63, 0x64) || // tmcd
+    match4(b, o, 0x6d, 0x65, 0x62, 0x78) || // mebx
+    match4(b, o, 0x6d, 0x65, 0x74, 0x74) || // mett
+    match4(b, o, 0x6d, 0x65, 0x74, 0x78) || // metx
+    match4(b, o, 0x75, 0x72, 0x69, 0x6d) || // urim
+    match4(b, o, 0x72, 0x74, 0x70, 0x20) || // rtp 
+    match4(b, o, 0x73, 0x64, 0x70, 0x20); // sdp 
+
   const walkBoxes = (start: number, end: number, depth: number, track: TrackInfo | null): boolean => {
     if (depth > 16) return false;
     let pos = start;
@@ -1694,8 +1711,10 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         const curTrack: TrackInfo = {
           isAudio: false,
           hasHdlr: false,
+          isVideoHdlr: false,
           isExplicitNonAudio: false,
           hasAudioIndicators: false,
+          hasUnsafeNonAudioEntry: false,
           mdhdTimescale: 0,
           mdhdDuration: 0,
           sttsTicks: 0,
@@ -1727,8 +1746,12 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         if (!walkBoxes(bodyStart, bodyEnd, depth + 1, curTrack)) return false;
         if (
           curTrack.isAudio ||
-          (!curTrack.isExplicitNonAudio &&
-            (curTrack.hasAudioIndicators || !curTrack.hasHdlr || curTrack.stsdInvalid || curTrack.stsdOverflow))
+          (!curTrack.isVideoHdlr &&
+            (curTrack.hasAudioIndicators ||
+              curTrack.hasUnsafeNonAudioEntry ||
+              !curTrack.isExplicitNonAudio ||
+              curTrack.stsdInvalid ||
+              curTrack.stsdOverflow))
         ) {
           tracks[tracks.length] = curTrack;
         }
@@ -1757,8 +1780,10 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         track.hasHdlr = true;
         if (match4(b, bodyStart + 8, 0x73, 0x6f, 0x75, 0x6e)) {
           track.isAudio = true; // "soun"
+        } else if (match4(b, bodyStart + 8, 0x76, 0x69, 0x64, 0x65)) {
+          track.isVideoHdlr = true; // "vide"
+          track.isExplicitNonAudio = true;
         } else if (
-          match4(b, bodyStart + 8, 0x76, 0x69, 0x64, 0x65) || // "vide"
           match4(b, bodyStart + 8, 0x74, 0x65, 0x78, 0x74) || // "text"
           match4(b, bodyStart + 8, 0x73, 0x62, 0x74, 0x6c) || // "sbtl"
           match4(b, bodyStart + 8, 0x73, 0x75, 0x62, 0x74) || // "subt"
@@ -1786,16 +1811,29 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           const count = _MathMin(rawCount, MAX_STSD_ENTRIES);
           let entryPos = bodyStart + 8;
           for (let i = 0; i < count; i++) {
-            if (entryPos + 36 > bodyEnd) {
+            if (entryPos + 8 > bodyEnd) {
               track.stsdInvalid = true;
               break;
             }
             const entrySize = u32be(b, entryPos);
-            if (entrySize < 36 || entryPos + entrySize > bodyEnd) {
+            if (entrySize < 8 || entryPos + entrySize > bodyEnd) {
               track.stsdInvalid = true;
               break;
             }
             const entryEnd = entryPos + entrySize;
+            if (isSafeNonAudioFourcc(entryPos + 4)) {
+              // Legitimate subtitle/metadata/timecode/hint entry (e.g. tx3g/mebx/tmcd):
+              // skip audio sample-entry offset checks, but keep hasUnknownFourcc for `soun` tracks.
+              track.hasUnknownFourcc = true;
+              entryPos = entryEnd;
+              continue;
+            }
+            if (entrySize < 36 || entryPos + 36 > bodyEnd) {
+              track.stsdInvalid = true;
+              break;
+            }
+            track.hasUnsafeNonAudioEntry = true;
+            const isMp4v = match4(b, entryPos + 4, 0x6d, 0x70, 0x34, 0x76); // mp4v
             const qtVer = u16be(b, entryPos + 16);
             let ch = u16be(b, entryPos + 24);
             let sr = u16be(b, entryPos + 32);
@@ -1861,7 +1899,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 const cBodyStart = cPos + cHdrLen;
                 const cBodyEnd = cPos + cSize;
                 if (match4(b, cPos + 4, 0x65, 0x73, 0x64, 0x73)) {
-                  track.hasAudioIndicators = true;
+                  if (!isMp4v) track.hasAudioIndicators = true;
                   entryHasEsds = true;
                   const esds = parseEsdsAudioConfig(b, cBodyStart, cBodyEnd);
                   if (!esds.ok) return false;

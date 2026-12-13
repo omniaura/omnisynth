@@ -4,6 +4,7 @@ import { installUntrustedFrameSandbox } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../shared/graphics-budget.ts";
 import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
+  MAX_STRUDEL_VOICE_DURATION_SECONDS,
   MIN_STRUDEL_CPS,
   type GuardedStrudelHap,
   type SuperdoughSoundMapLike,
@@ -312,9 +313,13 @@ function guardLivePattern(pattern: Pattern): Pattern {
           const rawHaps = _ReflectApply(origQueryArc, this, fwd);
           const budgetErr = activeBudgetError as PatternSafetyError | null;
           if (budgetErr) return trip(budgetErr.message);
+          const ctrlCps = controls && typeof controls._cps === "number" && _isFinite(controls._cps) ? controls._cps : undefined;
+          const activeCps = ctrlCps ?? (replHandle?.scheduler && _isFinite(replHandle.scheduler.cps) ? replHandle.scheduler.cps : 0.5);
           const mat = materializeGuardedStrudelHaps(rawHaps, {
             maxHaps: MAX_STRUDEL_CYCLE_EVENTS,
             maxCps: MAX_STRUDEL_CPS,
+            maxDurationSeconds: MAX_STRUDEL_VOICE_DURATION_SECONDS,
+            cps: activeCps,
             hapOptions: {
               allowMeterAnalyze: true,
               getSoundMap: () => capturedSoundMap,
@@ -377,9 +382,12 @@ const origPatternAnalyze = (StrudelPatternCtor?.prototype as { analyze?: (id: nu
 })();
 
 const MAX_STRUDEL_POLYPHONY = 256;
+const DEFAULT_STRUDEL_POLYPHONY = 128;
 const MAX_STRUDEL_LOADER_CALLS_PER_EVAL = 64;
 
 let capturedSoundMap: SuperdoughSoundMapLike | null = null;
+let capturedSetMaxPolyphony: ((x: number) => unknown) | null = null;
+let currentMaxPolyphony = DEFAULT_STRUDEL_POLYPHONY;
 let loaderCallsInEval = 0;
 let lastEditedPattern: Pattern | null = null;
 let activeEvalTicket: number | null = null;
@@ -387,7 +395,37 @@ let evalInFlight = 0;
 let bootstrappingRepl = false;
 let bootstrapEvalError: Error | null = null;
 
-const initialization = initStrudel({
+// Disarm Superdough's `initAudioOnFirstClick()` document "mousedown" listener during
+// `initStrudel()`: the Strudel iframe is off-screen (never clicked by a user), and if left
+// armed an untrusted pattern can dispatch a synthetic `mousedown` event that calls
+// `initAudio(undefined)` -> `setMaxPolyphony(undefined)` -> `maxPolyphony = NaN`,
+// permanently disabling voice stealing.
+const initMousedownListeners: Array<{
+  listener: EventListenerOrEventListenerObject;
+  options: boolean | AddEventListenerOptions | undefined;
+}> = [];
+const _origDocAddEventListener = EventTarget.prototype.addEventListener;
+const _origDocRemoveEventListener = EventTarget.prototype.removeEventListener;
+_ObjectDefineProperty(document, "addEventListener", {
+  configurable: true,
+  writable: true,
+  enumerable: false,
+  value(
+    this: EventTarget,
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | AddEventListenerOptions,
+  ) {
+    if (this === document && type === "mousedown" && listener) {
+      initMousedownListeners.push({ listener, options });
+      return;
+    }
+    return _ReflectApply(_origDocAddEventListener, this, [type, listener, options]);
+  },
+});
+let initializationRaw: ReturnType<typeof initStrudel>;
+try {
+  initializationRaw = initStrudel({
   editPattern: (pattern: Pattern) => {
     if (bootstrappingRepl) return pattern;
     if (activeEvalTicket === null || activeEvalTicket !== generation) {
@@ -419,6 +457,9 @@ const initialization = initStrudel({
     return guarded;
   },
   beforeStart: () => {
+    if (capturedSetMaxPolyphony) {
+      _ReflectApply(capturedSetMaxPolyphony, undefined, [currentMaxPolyphony]);
+    }
     hardenSuperdoughSoundMap(capturedSoundMap, {
       allowMeterAnalyze: true,
       getSoundMap: () => capturedSoundMap,
@@ -440,7 +481,19 @@ const initialization = initStrudel({
       error = value.message;
     }
   },
-}).then(async (repl) => {
+  });
+} finally {
+  delete (document as unknown as Record<string, unknown>).addEventListener;
+  for (let i = 0; i < initMousedownListeners.length; i++) {
+    const entry = initMousedownListeners[i];
+    try {
+      _ReflectApply(_origDocRemoveEventListener, document, ["mousedown", entry.listener, entry.options]);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+const initialization = initializationRaw.then(async (repl) => {
   replHandle = repl;
   // Trigger Strudel's one-time `injectPatternMethods()` BEFORE sealing Pattern.prototype and
   // locking REPL-injected globals (`all`, `each`, `hush`, `cpm`, `setCps`, `setcps`, `setCpm`, `setcpm`)
@@ -467,10 +520,13 @@ const initialization = initStrudel({
   const scopeOverrides: Record<string, unknown> = {};
   const origSetMaxPolyphony = (globalThis as Record<string, unknown>).setMaxPolyphony;
   if (typeof origSetMaxPolyphony === "function") {
+    capturedSetMaxPolyphony = origSetMaxPolyphony as (x: number) => unknown;
+    _ReflectApply(capturedSetMaxPolyphony, undefined, [currentMaxPolyphony]);
     const wrappedSetMaxPolyphony = function setMaxPolyphony(n: unknown) {
       const v = _Number(n);
       const clamped = _isFinite(v) && v > 0 ? _MathMax(1, _MathMin(MAX_STRUDEL_POLYPHONY, _MathCeil(v))) : MAX_STRUDEL_POLYPHONY;
-      return _ReflectApply(origSetMaxPolyphony as (x: number) => unknown, undefined, [clamped]);
+      currentMaxPolyphony = clamped;
+      return _ReflectApply(capturedSetMaxPolyphony!, undefined, [clamped]);
     };
     _ObjectDefineProperty(globalThis, "setMaxPolyphony", {
       configurable: false,
@@ -597,9 +653,12 @@ function queryBounded(pattern: Pattern): Hap[] {
     // Probe a 1/32-cycle slice first so runaway fast()/setcps() patterns are stopped before querying a full cycle.
     const rawProbe = pattern.queryArc(0, 1 / 32);
     if (activeBudgetError) throw activeBudgetError;
+    const probeCps = replHandle?.scheduler && _isFinite(replHandle.scheduler.cps) ? replHandle.scheduler.cps : 0.5;
     const probeMat = materializeGuardedStrudelHaps(rawProbe, {
       maxHaps: MAX_STRUDEL_CYCLE_EVENTS,
       maxCps: MAX_STRUDEL_CPS,
+      maxDurationSeconds: MAX_STRUDEL_VOICE_DURATION_SECONDS,
+      cps: probeCps,
       hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
     });
     if (!probeMat.ok) {
@@ -625,6 +684,8 @@ function queryBounded(pattern: Pattern): Hap[] {
     const hapsMat = materializeGuardedStrudelHaps(rawHaps, {
       maxHaps: MAX_STRUDEL_CYCLE_EVENTS,
       maxCps: MAX_STRUDEL_CPS,
+      maxDurationSeconds: MAX_STRUDEL_VOICE_DURATION_SECONDS,
+      cps: probeCps,
       hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
     });
     if (!hapsMat.ok) {
@@ -717,6 +778,10 @@ window.addEventListener("message", (event) => {
       playing = false;
       lastRejectedCps = null;
       replHandle?.scheduler.setCps(0.5);
+      currentMaxPolyphony = DEFAULT_STRUDEL_POLYPHONY;
+      if (capturedSetMaxPolyphony) {
+        _ReflectApply(capturedSetMaxPolyphony, undefined, [currentMaxPolyphony]);
+      }
       await getAudioContext().resume();
       if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
       if (evalInFlight > 0) {

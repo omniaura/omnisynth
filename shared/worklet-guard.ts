@@ -1998,7 +1998,7 @@ export function installWorkletAddModuleGuard(
       return result;
     } finally {
       activeWorkletLoads--;
-      if (!committed && !nativeAddCalled) {
+      if (nativeAddRejected || (!committed && !nativeAddCalled)) {
         loadedWorklets -= reservedModules;
       }
       for (let i = 0; i < createdBlobCount; i++) {

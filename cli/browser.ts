@@ -600,6 +600,7 @@ export function initScript(seed: number): string {
       while (i < normalized.length) {
         const ch = _reflectApply(_charCodeAt, normalized, [i]);
         if (quote) {
+          if (ch === 0x5c) { i += 2; continue; }
           if (ch === quote) quote = 0;
           i++;
           continue;
@@ -643,6 +644,7 @@ export function initScript(seed: number): string {
       while (stmtEnd < decommented.length) {
         const ch = _reflectApply(_charCodeAt, decommented, [stmtEnd]);
         if (quote) {
+          if (ch === 0x5c) { stmtEnd += 2; continue; }
           if (ch === quote) quote = 0;
           stmtEnd++;
           continue;

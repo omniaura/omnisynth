@@ -1204,9 +1204,10 @@ test("Hydra hardening seals GlslSource.prototype, locks positionBuffer.subdata/f
   assert.match(hydraMainSrc, /set:\s*\(\)\s*=>\s*false/);
   assert.doesNotMatch(hydraMainSrc, /new _Function\("scope"/);
 
-  // 3. HydraCanvas.tsx mounts unexpected-load recovery via createUnexpectedLoadHandler without infinite reload loops.
+  // 3. HydraCanvas.tsx mounts unexpected-load recovery via createUnexpectedLoadHandler without infinite reload loops or about:blank startup resets.
   const hydraCanvasSrc = read("src/components/HydraCanvas.tsx");
   assert.match(hydraCanvasSrc, /createUnexpectedLoadHandler/);
   assert.match(hydraCanvasSrc, /el\.addEventListener\("load",\s*onUnexpectedLoad\)/);
-  assert.match(hydraCanvasSrc, /skipAutoEvalOnReady\s*=\s*true/);
+  assert.match(hydraCanvasSrc, /blockedVisuals\s*=\s*store\.visuals\(\)/);
+  assert.match(hydraCanvasSrc, /src=\{mount\.url\}/);
 });

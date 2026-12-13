@@ -50,15 +50,14 @@ export function createHydraMessageReceiver(opts: {
 }
 
 export default function HydraCanvas(props: { onError: (msg: string | null) => void }) {
-  const [frameSrc, setFrameSrc] = createSignal<string | null>(null);
-  const [frameGen, setFrameGen] = createSignal(1);
+  const [frameMount, setFrameMount] = createSignal<{ gen: number; url: string } | null>(null);
   let frameRef: HTMLIFrameElement | undefined;
   let detachFrameListeners = () => {};
   let raf = 0;
   let ready = false;
-  // After an unexpected navigation, keep the replacement frame blank until store.visuals()
-  // changes so a navigating sketch cannot trigger an infinite remount loop.
-  let skipAutoEvalOnReady = false;
+  // Record the sketch code that triggered an unexpected navigation so the replacement frame
+  // does not re-run it in an infinite remount loop, while immediately evaluating any newer sketch.
+  let blockedVisuals: string | null = null;
   let nextID = 0;
   let latestID = 0;
   const fft = [0, 0, 0, 0];
@@ -109,8 +108,6 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
   }
 
   function attachFrame(el: HTMLIFrameElement): void {
-    const url = frameSrc();
-    if (!url) return;
     detachFrameListeners();
     frameRef = el;
     ready = false;
@@ -120,16 +117,20 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
       onReady: () => {
         if (frameRef !== el) return;
         ready = true;
-        if (!skipAutoEvalOnReady) evaluate(store.visuals());
+        const visuals = store.visuals();
+        if (visuals !== blockedVisuals) {
+          blockedVisuals = null;
+          evaluate(visuals);
+        }
       },
       onError: (msg) => props.onError(msg),
     });
     const onUnexpectedLoad = createUnexpectedLoadHandler(() => {
       if (frameRef !== el) return;
       ready = false;
-      skipAutoEvalOnReady = true;
+      blockedVisuals = store.visuals();
       props.onError("Visuals frame navigated unexpectedly; resetting.");
-      setFrameGen((n) => n + 1);
+      setFrameMount((prev) => (prev ? { gen: prev.gen + 1, url: prev.url } : prev));
     });
     window.addEventListener("message", receive);
     el.addEventListener("load", onUnexpectedLoad);
@@ -137,7 +138,6 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
       window.removeEventListener("message", receive);
       el.removeEventListener("load", onUnexpectedLoad);
     };
-    el.src = url;
   }
 
   onMount(() => {
@@ -149,21 +149,24 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
     void (async () => {
       const info = await bridge()?.bridge.info();
       if (!info?.port) throw new Error("Visuals need the OmniSynth desktop bridge.");
-      setFrameSrc(`http://127.0.0.1:${info.port}/hydra/index.html`);
+      setFrameMount({ gen: 1, url: `http://127.0.0.1:${info.port}/hydra/index.html` });
     })().catch((error) => props.onError(errorMessage(error)));
   });
 
   createEffect(() => {
     const visuals = store.visuals();
-    skipAutoEvalOnReady = false;
-    evaluate(visuals);
+    if (visuals !== blockedVisuals) {
+      blockedVisuals = null;
+      evaluate(visuals);
+    }
   });
 
   return (
-    <Show when={frameSrc() ? frameGen() : 0} keyed>
-      {(_gen) => (
+    <Show when={frameMount()} keyed>
+      {(mount) => (
         <iframe
           ref={attachFrame}
+          src={mount.url}
           class="hydra-canvas"
           title="Visuals"
           // allow-scripts only: an opaque origin with no access to the app, its storage or its preload.

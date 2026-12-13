@@ -704,13 +704,25 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   assert.match(getterReenterErr, /cannot be called directly/);
   assert.equal(hijackedDrawCalled, false);
 
-  // 14. Non-configurable property on s0.canvases must NOT abort resetSketch() or survive reset.
+  // 14. Non-configurable property on s0.canvases must NOT abort resetSketch() or survive reset,
+  // and a pinned property on synth must not stop sweeping later configurable extra keys.
   osc().out(o0);
   (o0.tick as (p: unknown) => void)({});
   assert.equal(lastDrawTag, "custom");
   Object.defineProperty(s0.canvases as object, "lock", { value: 1, enumerable: true, configurable: false });
-  assert.doesNotThrow(() => resetSketch());
+  Object.defineProperty(synth, "__pinnedExtra", { value: 1, enumerable: true, configurable: false });
+  synth.__laterExtra = "should-be-swept";
+  const warnedPinned: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...a: unknown[]) => warnedPinned.push(a.map(String).join(" "));
+  try {
+    assert.doesNotThrow(() => resetSketch());
+  } finally {
+    console.warn = origWarn;
+  }
   assert.equal((s0.canvases as Record<string, unknown>).lock, undefined, "resetSketch must replace s0.canvases with a fresh map");
+  assert.equal(Object.hasOwn(synth, "__laterExtra"), false, "later extra key must still be swept after a pinned key");
+  assert.ok(warnedPinned.some((w) => w.includes("synth.__pinnedExtra")), "resetSketch must report pinned keys");
   (o0.tick as (p: unknown) => void)({});
   assert.equal(lastDrawTag, "solid", "o0 draw must still be reset to blank solid() after poisoned s0.canvases");
 

@@ -7636,15 +7636,27 @@ test("sandbox guards block CSSStyleProperties shadowing, Blob/Path2D newTarget T
       if (origSpecies) Object.defineProperty(Promise, Symbol.species, origSpecies);
     }
 
-    // 9. Worklet addModule maxModules cannot be bypassed by Promise.prototype.constructor + .then tampering.
+    // 9. Worklet addModule refunds confirmed native rejections while resisting Promise.prototype tampering.
     const { createWorkletModuleAnalyzer, installWorkletAddModuleGuard } = await import(${JSON.stringify(workletUrl)});
     let nativeAddCalls = 0;
+    let shouldRejectNative = true;
     class FakeWorklet {
-      addModule() { nativeAddCalls++; return Promise.resolve(); }
+      addModule() {
+        nativeAddCalls++;
+        return shouldRejectNative ? Promise.reject(new SyntaxError("bad worklet")) : Promise.resolve();
+      }
     }
     globalThis.Worklet = FakeWorklet;
     globalThis.fetch = async () => new Response("registerProcessor('p', class {});", { status: 200, headers: { "content-type": "text/javascript" } });
     installWorkletAddModuleGuard(createWorkletModuleAnalyzer, { maxModules: 2, label: "test" });
+    const w = new FakeWorklet();
+    // Repeated confirmed native rejections must refund module slots so later valid loads still succeed.
+    for (let i = 0; i < 4; i++) {
+      await assert.rejects(() => w.addModule("data:text/javascript,export%20const%20x=1;"), /bad worklet/);
+    }
+    assert.equal(nativeAddCalls, 4);
+    shouldRejectNative = false;
+    nativeAddCalls = 0;
     const origPromiseThen = Promise.prototype.then;
     const origPromiseCtor = Promise.prototype.constructor;
     Promise.prototype.constructor = function () {};
@@ -7652,7 +7664,6 @@ test("sandbox guards block CSSStyleProperties shadowing, Blob/Path2D newTarget T
       return origPromiseThen.call(this, (v) => (v === undefined ? onR?.(new Error("rb")) : onF?.(v)), onR);
     };
     try {
-      const w = new FakeWorklet();
       for (let i = 0; i < 4; i++) {
         await new Promise((r) => origPromiseThen.call(w.addModule("data:text/javascript,export%20const%20x=1;"), r, r));
       }
@@ -7661,6 +7672,28 @@ test("sandbox guards block CSSStyleProperties shadowing, Blob/Path2D newTarget T
       Promise.prototype.constructor = origPromiseCtor;
       Promise.prototype.then = origPromiseThen;
     }
+
+    // 10. Failed commitObject registration on a target with no prior record must not invalidate an in-flight prepareObjectUpdate.
+    const { createAudioSampleBudget } = await import(${JSON.stringify(audioUrl)} + "?fr=1");
+    let failNextRegister = true;
+    const regEntries = new Map();
+    const budgetWithFail = createAudioSampleBudget({
+      maxSamples: 1_000_000,
+      createRegistry: () => ({
+        register(t, held, tok) {
+          if (failNextRegister) { failNextRegister = false; throw new Error("reg-fail"); }
+          regEntries.set(tok ?? t, { t, held });
+        },
+        unregister(tok) { regEntries.delete(tok); },
+      }),
+    });
+    const nodeObj = {};
+    const upd = budgetWithFail.prepareObjectUpdate(nodeObj, 5000, "test");
+    const rb = budgetWithFail.reserve(1000, "test");
+    budgetWithFail.commitObject(nodeObj, 1000, rb); // registration fails & rolls back
+    upd.commit();
+    assert.equal(budgetWithFail.objectSamples(nodeObj), 5000);
+    assert.equal(budgetWithFail.liveSamples(), 5000);
 
     console.log("SANDBOX_PASS_ALL_OK");
   `;

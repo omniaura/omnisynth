@@ -226,10 +226,15 @@ export function createAudioSampleBudget(opts: {
         rollback();
         return;
       }
+      const prevEpoch = (_ReflectApply(_WeakMapGet, mutableEpochs, [target]) as number | undefined) ?? 0;
       bumpMutableEpoch(target);
       const existing = _ReflectApply(_WeakMapGet, mutableRecords, [target]) as ObjRecord | undefined;
       const prevSamples = existing ? existing.samples : 0;
       if (!setMutableRecord(target, samples)) {
+        const curEpoch = (_ReflectApply(_WeakMapGet, mutableEpochs, [target]) as number | undefined) ?? 0;
+        if (!existing && curEpoch === prevEpoch + 1) {
+          _ReflectApply(_WeakMapSet, mutableEpochs, [target, prevEpoch]);
+        }
         rollback();
         return;
       }

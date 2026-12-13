@@ -140,14 +140,22 @@ const deepFreezeTransform = (t: unknown): void => {
   _ObjectFreeze(t);
 };
 
-const sweepExtraOwnKeys = (target: object | null | undefined, keep: Set<string>): void => {
-  if (!target || typeof target !== "object") return;
+const sweepExtraOwnKeys = (target: object | null | undefined, keep: Set<string>): string[] => {
+  const pinned: string[] = [];
+  if (!target || typeof target !== "object") return pinned;
   const keys = _ObjectGetOwnPropertyNames(target);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
     if (_ReflectApply(_SetHas, keep, [k]) as boolean) continue;
-    _ReflectDeleteProperty(target, k);
+    let deleted = false;
+    try {
+      deleted = _ReflectDeleteProperty(target, k);
+    } catch {
+      deleted = false;
+    }
+    if (!deleted) pinned[pinned.length] = k;
   }
+  return pinned;
 };
 
 export function hardenHydraRuntime(
@@ -985,16 +993,27 @@ export function hardenHydraRuntime(
   function resetSketch(): void {
     // Sweep custom functions and ad-hoc properties added by the previous sketch so custom
     // GLSL transforms cannot persist across sketches or exhaust the custom-function quota.
-    for (const [obj, keep] of [
-      [glslTransformsObj, initialGlslTransformKeys],
-      [generatorsObj, initialGeneratorKeys],
-      [sourceClassProto, initialSourceProtoKeys],
-      [synth, initialSynthKeys],
+    const pinnedKeys: string[] = [];
+    for (const [label, obj, keep] of [
+      ["glslTransforms", glslTransformsObj, initialGlslTransformKeys],
+      ["generators", generatorsObj, initialGeneratorKeys],
+      ["sourceClass.prototype", sourceClassProto, initialSourceProtoKeys],
+      ["synth", synth, initialSynthKeys],
     ] as const) {
       try {
-        sweepExtraOwnKeys(obj, keep);
+        const failed = sweepExtraOwnKeys(obj, keep);
+        for (let fi = 0; fi < failed.length; fi++) {
+          pinnedKeys[pinnedKeys.length] = `${label}.${failed[fi]}`;
+        }
       } catch {
         /* ignore sweep failure */
+      }
+    }
+    if (pinnedKeys.length > 0) {
+      try {
+        console.warn(`Hydra resetSketch: could not remove pinned properties: ${pinnedKeys.join(", ")}`);
+      } catch {
+        /* ignore console failure */
       }
     }
     _ReflectApply(_SetClear, registeredCustomFns, []);

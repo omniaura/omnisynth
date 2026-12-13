@@ -1822,11 +1822,13 @@ test("Strudel sandbox blocks controls/createParam, seals core prototypes with si
     setControls() { return this; }
   }
   const origHush = () => "real-hush";
+  const mockMirror: Record<string, unknown> = { hush: origHush };
   const mockTarget: Record<string, unknown> = {
     controls: { registerControl: () => {} },
     createParam: () => {},
     createParams: () => {},
     hush: origHush,
+    strudelScope: mockMirror,
     State: MockState,
   };
   lockdownStrudelScope({
@@ -1847,6 +1849,8 @@ test("Strudel sandbox blocks controls/createParam, seals core prototypes with si
   assert.notEqual(((MockPattern.prototype as unknown as Record<string, () => unknown>).p)(), "hijacked");
   mockTarget.hush = () => "hijacked";
   assert.equal((mockTarget.hush as () => string)(), "real-hush");
+  mockMirror.hush = () => "hijacked-mirror";
+  assert.equal((mockMirror.hush as () => string)(), "real-hush", "strudelScope mirror must also keep silent-write global locked");
   assert.throws(() => Object.defineProperty(mockTarget, "hush", { value: () => {}, configurable: false }), TypeError);
 
   // 3. MIN_STRUDEL_CPS rejects near-zero tempo and non-ZZFX attack/decay/duration are clamped.

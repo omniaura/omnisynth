@@ -1599,7 +1599,9 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
   const { server, origin } = await serve(undefined, { allowHttpOrigins: userHttpOrigins(userSources) });
   let browser: Browser | undefined;
   let chromiumServer: BrowserServer | undefined;
-  const launchBrowser = async (): Promise<{ srv: BrowserServer; b: Browser; ctx: Awaited<ReturnType<Browser["newContext"]>> }> => {
+  const launchBrowser = async (
+    onServer?: (srv: BrowserServer) => void,
+  ): Promise<{ srv: BrowserServer; b: Browser; ctx: Awaited<ReturnType<Browser["newContext"]>> }> => {
     const srv = await chromium.launchServer({
       headless: true,
       executablePath: chromiumPath(),
@@ -1616,9 +1618,19 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
       ],
     });
-    const b = await chromium.connect(srv.wsEndpoint());
-    const ctx = await b.newContext({ acceptDownloads: false, serviceWorkers: "block" });
-    return { srv, b, ctx };
+    onServer?.(srv);
+    try {
+      const b = await chromium.connect(srv.wsEndpoint());
+      const ctx = await b.newContext({ acceptDownloads: false, serviceWorkers: "block" });
+      return { srv, b, ctx };
+    } catch (err) {
+      try {
+        srv.process().kill("SIGKILL");
+      } catch {
+        /* ignore */
+      }
+      throw err;
+    }
   };
   let context: Awaited<ReturnType<Browser["newContext"]>> | undefined;
   try {
@@ -1779,18 +1791,51 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
           used = false;
           return;
         }
-        // Browser/renderer wedged: kill Chromium and relaunch a clean browser context.
-        try {
-          chromiumServer?.process().kill("SIGKILL");
-        } catch {
-          /* ignore */
+        // Browser/renderer wedged: kill Chromium and relaunch a clean browser context under a bounded timeout.
+        const killServer = (srv: BrowserServer | undefined) => {
+          try {
+            srv?.process().kill("SIGKILL");
+          } catch {
+            /* ignore */
+          }
+        };
+        killServer(chromiumServer);
+        chromiumServer = undefined;
+        browser = undefined;
+        context = undefined;
+        let pendingSrv: BrowserServer | undefined;
+        let timedOut = false;
+        const relaunchStep = (async () => {
+          const relaunched = await launchBrowser((srv) => {
+            pendingSrv = srv;
+            if (timedOut) killServer(srv);
+          });
+          if (timedOut) {
+            killServer(relaunched.srv);
+            return null;
+          }
+          await wireContext(relaunched.ctx);
+          if (timedOut) {
+            killServer(relaunched.srv);
+            return null;
+          }
+          chromiumServer = relaunched.srv;
+          browser = relaunched.b;
+          context = relaunched.ctx;
+          const freshPage = await openPage();
+          return freshPage;
+        })();
+        const relaunchRes = await bounded(relaunchStep, 20_000);
+        if (!relaunchRes.ok || !relaunchRes.value) {
+          timedOut = true;
+          killServer(pendingSrv);
+          killServer(chromiumServer);
+          chromiumServer = undefined;
+          browser = undefined;
+          context = undefined;
+          throw new Error("render host recovery timed out while relaunching Chromium");
         }
-        const relaunched = await launchBrowser();
-        chromiumServer = relaunched.srv;
-        browser = relaunched.b;
-        context = relaunched.ctx;
-        await wireContext(context);
-        host.page = current = await openPage();
+        host.page = current = relaunchRes.value;
         used = false;
       },
       close: shutdown,

@@ -959,6 +959,12 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   );
   mouseHost.x = Number.NaN;
   assert.equal(mouseHost.x, 0, "mouse.x must coerce non-finite writes to 0");
+  // Repeated hardening on the same generator must still clear currentFunctions through the installed accessor.
+  const secondRuntime = hardenHydraRuntime({ o: slotSynth.o, s: slotSynth.s, regl: liveRegl, synth: slotSynth, generator: genWithCf }, slotSynth);
+  genWithCf.currentFunctions = ["stale"];
+  assert.equal(genWithCf.currentFunctions.length, 1);
+  secondRuntime.resetSketch();
+  assert.equal(genWithCf.currentFunctions.length, 0, "repeated hardening resetSketch() must clear active currentFunctions slot");
 });
 
 test("Hydra and Strudel parent postMessage receivers enforce origin, one-time ready, per-frame capability token, and post-ready init-error immunity", async () => {

@@ -4,6 +4,7 @@
 
 const _ObjectCreate = Object.create;
 const _ObjectFreeze = Object.freeze;
+const _ObjectIsExtensible = Object.isExtensible;
 const _ObjectPreventExtensions = Object.preventExtensions;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -65,6 +66,7 @@ const lockDisabledMethod = (target: object | null | undefined, method: string): 
   if (!target || (typeof target !== "object" && typeof target !== "function")) return;
   const desc = _ObjectGetOwnPropertyDescriptor(target, method);
   if (desc && desc.configurable === false) return;
+  if (!desc && !_ObjectIsExtensible(target)) return;
   _ObjectDefineProperty(target, method, {
     configurable: false,
     writable: false,
@@ -978,6 +980,11 @@ export function hardenHydraRuntime(
           if (_isArray(passes)) {
             if (generatorRec && typeof generatorRec === "object") {
               currentFunctionsSlot = [];
+              try {
+                generatorRec.currentFunctions = [];
+              } catch {
+                /* ignore */
+              }
             } else {
               const synthRef = (this as { synth?: { currentFunctions?: unknown[] } }).synth;
               if (synthRef && typeof synthRef === "object") synthRef.currentFunctions = [];
@@ -1324,6 +1331,13 @@ export function hardenHydraRuntime(
     }
     _ReflectApply(_SetClear, registeredCustomFns, []);
     currentFunctionsSlot = [];
+    if (generatorRec && typeof generatorRec === "object") {
+      try {
+        generatorRec.currentFunctions = [];
+      } catch {
+        /* ignore */
+      }
+    }
     // Independently reset every source, output, and update hook so a poisoned source/object
     // (including non-configurable properties on `sN.canvases`) cannot abort cleanup and leave
     // malicious Hydra callbacks running across sketches.

@@ -456,7 +456,7 @@ function estimateWav(b: Uint8Array, maxSamples: number, targetSampleRate: number
     for (let i = 0; i < dataSlices.length; i++) {
       const slice = _ReflectApply(_u8Subarray, b, [dataSlices[i].start, dataSlices[i].end]) as Uint8Array;
       const rem = maxSamples - mp3Samples;
-      const est = estimateMp3(slice, rem, targetSampleRate);
+      const est = estimateMp3(slice, rem, targetSampleRate, 2048, 2048);
       if (!est.ok) return est;
       mp3Samples += est.samples;
       if (!_isFinite(mp3Samples) || mp3Samples > maxSamples) {
@@ -1091,12 +1091,30 @@ function parseAdtsFrameHeader(
 const POLYGLOT_PROBE_LIMIT_BYTES = 262_144;
 const POLYGLOT_CHAIN_MIN_FRAMES = 4;
 
-function hasEmbeddedAdtsChain(b: Uint8Array, startPos: number): boolean {
+function isTrailingAudioTagOrZero(b: Uint8Array, pos: number): boolean {
+  if (pos >= b.length) return true;
+  if (isAllZeroFrom(b, pos)) return true;
+  if (pos + 3 <= b.length && b[pos] === 0x54 && b[pos + 1] === 0x41 && b[pos + 2] === 0x47 && b.length - pos <= 256) {
+    return true;
+  }
+  if (
+    pos + 8 <= b.length &&
+    match4(b, pos, 0x41, 0x50, 0x45, 0x54) &&
+    match4(b, pos + 4, 0x41, 0x47, 0x45, 0x58) &&
+    b.length - pos <= 1024
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function hasEmbeddedAdtsChain(b: Uint8Array, startPos: number, excludeHeaderKey = -1): boolean {
   const limit = _MathMin(b.length, startPos + POLYGLOT_PROBE_LIMIT_BYTES);
   for (let p = startPos + 1; p + 7 <= limit; p++) {
     if (b[p] !== 0xff || (b[p + 1] & 0xf6) !== 0xf0) continue;
     const first = parseAdtsFrameHeader(b, p);
     if (!first) continue;
+    if (excludeHeaderKey >= 0 && first.headerKey === excludeHeaderKey) continue;
     let cur = p + first.frameSize;
     let chained = 1;
     while (chained < POLYGLOT_CHAIN_MIN_FRAMES && cur + 7 <= b.length) {
@@ -1110,12 +1128,13 @@ function hasEmbeddedAdtsChain(b: Uint8Array, startPos: number): boolean {
   return false;
 }
 
-function hasEmbeddedMpegChain(b: Uint8Array, startPos: number): boolean {
+function hasEmbeddedMpegChain(b: Uint8Array, startPos: number, excludeHeaderKey = -1): boolean {
   const limit = _MathMin(b.length, startPos + POLYGLOT_PROBE_LIMIT_BYTES);
   for (let p = startPos + 1; p + 4 <= limit; p++) {
     if (b[p] !== 0xff || (b[p + 1] & 0xe0) !== 0xe0) continue;
     const first = parseMpegFrameHeader(b, p);
     if (!first) continue;
+    if (excludeHeaderKey >= 0 && first.headerKey === excludeHeaderKey) continue;
     let cur = p + first.frameSize;
     let chained = 1;
     while (chained < POLYGLOT_CHAIN_MIN_FRAMES && cur + 4 <= b.length) {
@@ -1150,37 +1169,42 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
         }
         // Otherwise treat isolated bytes as non-ADTS so an ID3-prefixed MP3 can fall back cleanly.
       } else {
-        if (expectedHeaderKey < 0) {
-          expectedHeaderKey = hdr.headerKey;
-        } else if (hdr.headerKey !== expectedHeaderKey) {
+        const nextPos = pos + hdr.frameSize;
+        const nextHdr = nextPos + 7 <= b.length ? parseAdtsFrameHeader(b, nextPos) : null;
+        if (nextHdr !== null && !nextHdr.pce && nextHdr.headerKey !== hdr.headerKey) {
           return { ok: false, reason: "inconsistent ADTS AAC stream parameters" };
         }
-        frames++;
-        const scale = resampleScale(hdr.sampleRate, targetSampleRate);
-        totalSamples += _MathCeil(hdr.samplesPerFrame * hdr.channels * scale);
-        if (!_isFinite(totalSamples) || totalSamples > maxSamples) {
-          return { ok: false, reason: `decoded AAC audio exceeds maximum audio sample budget (${maxSamples} samples)` };
+        const chainsToNext = nextHdr !== null && !nextHdr.pce && nextHdr.headerKey === hdr.headerKey;
+        const endsCleanly = isTrailingAudioTagOrZero(b, nextPos);
+        if (chainsToNext || endsCleanly) {
+          if (expectedHeaderKey < 0) {
+            expectedHeaderKey = hdr.headerKey;
+          } else if (hdr.headerKey !== expectedHeaderKey) {
+            return { ok: false, reason: "inconsistent ADTS AAC stream parameters" };
+          }
+          frames++;
+          const scale = resampleScale(hdr.sampleRate, targetSampleRate);
+          totalSamples += _MathCeil(hdr.samplesPerFrame * hdr.channels * scale);
+          if (!_isFinite(totalSamples) || totalSamples > maxSamples) {
+            return { ok: false, reason: `decoded AAC audio exceeds maximum audio sample budget (${maxSamples} samples)` };
+          }
+          pos = nextPos;
+          continue;
         }
-        pos += hdr.frameSize;
-        continue;
+        if (expectedHeaderKey >= 0 && hdr.headerKey !== expectedHeaderKey) {
+          return { ok: false, reason: "inconsistent ADTS AAC stream parameters" };
+        }
       }
     }
-    if (frames > 0) {
-      if (isAllZeroFrom(b, pos)) break;
-      if (b[pos] === 0x54 && b[pos + 1] === 0x41 && b[pos + 2] === 0x47 && b.length - pos <= 256) break;
-      if (match4(b, pos, 0x41, 0x50, 0x45, 0x54) && match4(b, pos + 4, 0x41, 0x47, 0x45, 0x58) && b.length - pos <= 1024) break;
-    }
+    if (frames > 0 && isTrailingAudioTagOrZero(b, pos)) break;
     if (hasEmbeddedContainerSignature(b, pos)) {
       return { ok: false, reason: "embedded non-AAC audio container detected" };
     }
     if (++totalSkipped > 256) return { ok: false, reason: "invalid ADTS AAC framing" };
-    // Reset chain consistency across byte-wise resync gaps so a stray header in junk bytes
-    // does not poison or invalidate the subsequent real contiguous ADTS chain.
-    expectedHeaderKey = -1;
     pos++;
   }
   if (frames === 0) return { ok: false, reason: "no valid ADTS AAC frames found" };
-  if (hasEmbeddedMpegChain(b, startPos)) {
+  if (hasEmbeddedMpegChain(b, startPos) || hasEmbeddedAdtsChain(b, startPos, expectedHeaderKey)) {
     return { ok: false, reason: "ambiguous ADTS/MPEG audio polyglot detected" };
   }
   return { ok: true, samples: totalSamples };
@@ -1190,8 +1214,8 @@ function estimateMp3(
   b: Uint8Array,
   maxSamples: number,
   targetSampleRate: number,
-  maxTotalSkipped?: number,
-  maxConsecutiveSkipped = maxTotalSkipped === undefined ? 65536 : 256,
+  maxTotalSkipped = 1024,
+  maxConsecutiveSkipped = 256,
 ): { ok: true; samples: number } | { ok: false; reason: string } {
   const id3 = skipLeadingId3v2Checked(b);
   if (!id3.ok) return id3;
@@ -1206,41 +1230,46 @@ function estimateMp3(
   while (pos + 4 <= b.length) {
     const hdr = parseMpegFrameHeader(b, pos);
     if (hdr) {
-      if (expectedHeaderKey < 0) {
-        expectedHeaderKey = hdr.headerKey;
-      } else if (hdr.headerKey !== expectedHeaderKey) {
+      const nextPos = pos + hdr.frameSize;
+      const nextHdr = nextPos + 4 <= b.length ? parseMpegFrameHeader(b, nextPos) : null;
+      if (nextHdr !== null && nextHdr.headerKey !== hdr.headerKey) {
         return { ok: false, reason: "inconsistent MPEG audio stream parameters" };
       }
-      frames++;
-      skippedNonFrame = 0;
-      const scale = resampleScale(hdr.sampleRate, targetSampleRate);
-      totalSamples += _MathCeil(hdr.samplesPerFrame * hdr.channels * scale);
-      if (!_isFinite(totalSamples) || totalSamples > maxSamples) {
-        return { ok: false, reason: `decoded MPEG audio exceeds maximum audio sample budget (${maxSamples} samples)` };
+      const chainsToNext = nextHdr !== null && nextHdr.headerKey === hdr.headerKey;
+      const endsCleanly = isTrailingAudioTagOrZero(b, nextPos);
+      if (chainsToNext || endsCleanly) {
+        if (expectedHeaderKey < 0) {
+          expectedHeaderKey = hdr.headerKey;
+        } else if (hdr.headerKey !== expectedHeaderKey) {
+          return { ok: false, reason: "inconsistent MPEG audio stream parameters" };
+        }
+        frames++;
+        skippedNonFrame = 0;
+        const scale = resampleScale(hdr.sampleRate, targetSampleRate);
+        totalSamples += _MathCeil(hdr.samplesPerFrame * hdr.channels * scale);
+        if (!_isFinite(totalSamples) || totalSamples > maxSamples) {
+          return { ok: false, reason: `decoded MPEG audio exceeds maximum audio sample budget (${maxSamples} samples)` };
+        }
+        pos = nextPos;
+        continue;
       }
-      pos += hdr.frameSize;
-      continue;
+      if (expectedHeaderKey >= 0 && hdr.headerKey !== expectedHeaderKey) {
+        return { ok: false, reason: "inconsistent MPEG audio stream parameters" };
+      }
     }
-    if (frames > 0) {
-      if (isAllZeroFrom(b, pos)) break;
-      // ID3v1 "TAG" / "TAG+" or small trailing APEv2 "APETAGEX" tag.
-      if (b[pos] === 0x54 && b[pos + 1] === 0x41 && b[pos + 2] === 0x47 && b.length - pos <= 256) break;
-      if (match4(b, pos, 0x41, 0x50, 0x45, 0x54) && match4(b, pos + 4, 0x41, 0x47, 0x45, 0x58) && b.length - pos <= 1024) break;
-    }
+    if (frames > 0 && isTrailingAudioTagOrZero(b, pos)) break;
     // Reject embedded non-MPEG container headers (e.g. FLAC/Ogg/WAV/WebM smuggled after ID3v2 or between frames).
     if (hasEmbeddedContainerSignature(b, pos)) {
       return { ok: false, reason: "embedded non-MPEG audio container detected" };
     }
-    if (++skippedNonFrame > maxConsecutiveSkipped || (maxTotalSkipped !== undefined && ++totalSkipped > maxTotalSkipped)) {
+    const maxRun = frames === 0 ? _MathMin(maxTotalSkipped, _MathMax(maxConsecutiveSkipped, 512)) : maxConsecutiveSkipped;
+    if (++skippedNonFrame > maxRun || ++totalSkipped > maxTotalSkipped) {
       return { ok: false, reason: "invalid MPEG audio framing" };
     }
-    // Reset chain consistency across byte-wise resync gaps so a stray header in junk bytes
-    // does not poison or invalidate the subsequent real contiguous MPEG chain.
-    expectedHeaderKey = -1;
     pos++;
   }
   if (frames === 0) return { ok: false, reason: "no valid MPEG audio frames found" };
-  if (hasEmbeddedAdtsChain(b, startPos)) {
+  if (hasEmbeddedAdtsChain(b, startPos) || hasEmbeddedMpegChain(b, startPos, expectedHeaderKey)) {
     return { ok: false, reason: "ambiguous MPEG/ADTS audio polyglot detected" };
   }
   return { ok: true, samples: totalSamples };
@@ -1775,12 +1804,20 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               childStart = entryPos + 52;
             } else if (qtVer === 2 && entryPos + 72 <= entryEnd) {
               const fSr = readF64Be(entryPos + 36);
-              if (_isFinite(fSr) && fSr >= 1000 && fSr <= 384000) sr = fSr;
+              if (fSr !== 0 && (!_isFinite(fSr) || fSr < 1000 || fSr > 384000)) {
+                track.stsdInvalid = true;
+                break;
+              }
+              sr = fSr;
               ch = u32be(b, entryPos + 44);
               childStart = entryPos + 72;
             }
             if (ch >= 1 && ch <= 32) track.channels = _MathMax(track.channels, ch);
-            if (sr >= 1000 && sr <= 384000) {
+            if (sr > 0) {
+              if (sr < 1000 || sr > 384000) {
+                track.stsdInvalid = true;
+                break;
+              }
               track.sampleRate = track.sampleRate > 0 ? _MathMin(track.sampleRate, sr) : sr;
             }
 
@@ -2089,6 +2126,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     }
     if (curTrack.elstTicks > 0 && mvhdTimescale <= 0) {
       return { ok: false, reason: "MP4 edit list missing movie timescale" };
+    }
+    if (curTrack.codecSampleRate === 0 && curTrack.sampleRate === 0 && curTrack.mdhdTimescale > 0 && curTrack.mdhdTimescale < 1000) {
+      return { ok: false, reason: "MP4 audio track has unsupported sample rate" };
     }
     const sr =
       curTrack.codecSampleRate >= 1000

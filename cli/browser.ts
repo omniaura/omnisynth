@@ -18,7 +18,12 @@ import { spawnSync } from "node:child_process";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Browser, BrowserServer, Page } from "playwright-core";
-import { createFetchMemoryBudget } from "../shared/net.ts";
+import {
+  createFetchMemoryBudget,
+  DEFAULT_SESSION_MAX_BYTES,
+  DEFAULT_SESSION_MAX_NEGATIVE_WRITES,
+  DEFAULT_SESSION_MAX_REQUESTS,
+} from "../shared/net.ts";
 import { BLOCKED_NAVIGATOR_GETTERS, DEFAULT_BLOCKED_GLOBALS } from "../shared/frame-sandbox.ts";
 import {
   createWorkletModuleAnalyzer,
@@ -1568,7 +1573,11 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
   const hostAbort = new AbortController();
   try {
     const context = await browser.newContext({ acceptDownloads: false, serviceWorkers: "block" });
-    const fetchBudget = createFetchMemoryBudget();
+    const fetchBudget = createFetchMemoryBudget({
+      maxTotalRequests: DEFAULT_SESSION_MAX_REQUESTS,
+      maxTotalBytes: DEFAULT_SESSION_MAX_BYTES,
+      maxNegativeWrites: DEFAULT_SESSION_MAX_NEGATIVE_WRITES,
+    });
     const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
     const recordFailure = (msg: string) => {
       if (stats.failures.length < MAX_CACHE_STATS_ENTRIES) stats.failures.push(msg);

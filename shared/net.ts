@@ -114,17 +114,32 @@ export const DEFAULT_FETCH_MAX_QUEUED = 64;
 // 128 MiB aggregate in-flight budget across concurrent host-fetched untrusted assets
 // (accommodates one 50 MiB asset + transient concat copy while blocking multi-GiB fan-out OOMs).
 export const DEFAULT_FETCH_MAX_INFLIGHT_BYTES = 128 * 1024 * 1024;
+/** Default cumulative network-miss request cap for a single CLI render-host session. */
+export const DEFAULT_SESSION_MAX_REQUESTS = 512;
+/** Default cumulative downloaded/cached byte cap for a single CLI render-host session (256 MiB). */
+export const DEFAULT_SESSION_MAX_BYTES = 256 * 1024 * 1024;
+/** Default cumulative negative-cache (.missing.json) write cap for a single CLI render-host session. */
+export const DEFAULT_SESSION_MAX_NEGATIVE_WRITES = 64;
 
 export interface FetchMemoryBudget {
   readonly maxConcurrent: number;
   readonly maxQueued: number;
   readonly maxInFlightBytes: number;
+  readonly maxTotalRequests: number;
+  readonly maxTotalBytes: number;
+  readonly maxNegativeWrites: number;
   activeRequests(): number;
   queuedRequests(): number;
   inFlightBytes(): number;
+  totalRequests(): number;
+  totalBytes(): number;
+  negativeWrites(): number;
   acquireSlot(signal?: AbortSignal): Promise<() => void>;
   reserveBytes(bytes: number): void;
   releaseBytes(bytes: number): void;
+  recordRequest(): void;
+  recordTotalBytes(bytes: number): void;
+  tryRecordNegativeWrite(): boolean;
 }
 
 /**
@@ -136,12 +151,21 @@ export function createFetchMemoryBudget(opts: {
   maxConcurrent?: number;
   maxQueued?: number;
   maxInFlightBytes?: number;
+  maxTotalRequests?: number;
+  maxTotalBytes?: number;
+  maxNegativeWrites?: number;
 } = {}): FetchMemoryBudget {
   const maxConcurrent = Math.max(1, opts.maxConcurrent ?? DEFAULT_FETCH_MAX_CONCURRENT);
   const maxQueued = Math.max(0, opts.maxQueued ?? DEFAULT_FETCH_MAX_QUEUED);
   const maxInFlightBytes = Math.max(1, opts.maxInFlightBytes ?? DEFAULT_FETCH_MAX_INFLIGHT_BYTES);
+  const maxTotalRequests = opts.maxTotalRequests === undefined ? Infinity : Math.max(0, Math.floor(opts.maxTotalRequests));
+  const maxTotalBytes = opts.maxTotalBytes === undefined ? Infinity : Math.max(0, Math.floor(opts.maxTotalBytes));
+  const maxNegativeWrites = opts.maxNegativeWrites === undefined ? Infinity : Math.max(0, Math.floor(opts.maxNegativeWrites));
   let active = 0;
   let inFlight = 0;
+  let totalReqs = 0;
+  let totalByteCount = 0;
+  let negWrites = 0;
   type Waiter = { grant: () => void; cleanup: () => void };
   const queue: Waiter[] = [];
 
@@ -164,9 +188,15 @@ export function createFetchMemoryBudget(opts: {
     maxConcurrent,
     maxQueued,
     maxInFlightBytes,
+    maxTotalRequests,
+    maxTotalBytes,
+    maxNegativeWrites,
     activeRequests: () => active,
     queuedRequests: () => queue.length,
     inFlightBytes: () => inFlight,
+    totalRequests: () => totalReqs,
+    totalBytes: () => totalByteCount,
+    negativeWrites: () => negWrites,
     acquireSlot(signal?: AbortSignal): Promise<() => void> {
       if (signal?.aborted) return Promise.reject(new Error("request aborted"));
       if (active < maxConcurrent) {
@@ -201,6 +231,25 @@ export function createFetchMemoryBudget(opts: {
     releaseBytes(bytes: number): void {
       if (!Number.isFinite(bytes) || bytes <= 0) return;
       inFlight = Math.max(0, inFlight - bytes);
+    },
+    recordRequest(): void {
+      if (totalReqs + 1 > maxTotalRequests) {
+        throw new Error(`session asset fetch request limit exceeded (${maxTotalRequests} requests)`);
+      }
+      totalReqs++;
+    },
+    recordTotalBytes(bytes: number): void {
+      if (!Number.isFinite(bytes) || bytes < 0) throw new Error("invalid byte count");
+      if (bytes === 0) return;
+      if (totalByteCount + bytes > maxTotalBytes) {
+        throw new Error(`session asset fetch byte limit exceeded (${maxTotalBytes} bytes)`);
+      }
+      totalByteCount += bytes;
+    },
+    tryRecordNegativeWrite(): boolean {
+      if (negWrites + 1 > maxNegativeWrites) return false;
+      negWrites++;
+      return true;
     },
   };
 }

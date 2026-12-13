@@ -221,6 +221,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     recordAmbiguous: number[] | null,
     phaseOut: { phase: "lex" | "walk" },
     importExportStartsOut?: Record<number, true>,
+    forceDivisionOffsets: Record<number, true> | null = null,
+    recordAmbiguousDiv: number[] | null = null,
   ): WorkletModuleAnalysis => {
     phaseOut.phase = "lex";
     const len = source.length;
@@ -301,9 +303,11 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let varDeclState = 0;
     let varDeclDepth = 0;
     let varDeclCanEnd = false;
+    let varDeclMultilineInit = false;
     const varDeclStateStack: Record<number, number> = _ObjectCreate(null);
     const varDeclDepthStack: Record<number, number> = _ObjectCreate(null);
     const varDeclCanEndStack: Record<number, boolean> = _ObjectCreate(null);
+    const varDeclMultilineInitStack: Record<number, boolean> = _ObjectCreate(null);
     // Exact top-level `import` / `export ... from` module-specifier state machine (`curDepth === 0`):
     // 0  = idle
     // 1  = saw `import` (next: string spec | `*` | `{` | `defer` | `source` | default ident)
@@ -518,14 +522,32 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
 
       const curDepth = braceLen + parenLen + bracketDepth;
 
+      // Track whether any newline occurred while inside a `var`/`let` initializer (state 3),
+      // which is the only case where ASI could have terminated the declaration before a later `, y\n/`.
+      if (sawLineTerm && varDeclState === 3) {
+        varDeclMultilineInit = true;
+      }
+
       // Regex literal vs division operator
+      const regexViaVarDecl =
+        !exprAllowed &&
+        !(prevWasModuleSpec && sawLineTerm) &&
+        varDeclState === 2 &&
+        curDepth === varDeclDepth &&
+        sawLineTerm &&
+        varDeclMultilineInit;
+      const forcedDiv = forceDivisionOffsets !== null && Boolean(forceDivisionOffsets[i]);
       const allowRegex =
-        exprAllowed ||
-        (prevWasModuleSpec && sawLineTerm) ||
-        (varDeclState === 2 && curDepth === varDeclDepth && sawLineTerm) ||
-        (forceRegexOffsets !== null && Boolean(forceRegexOffsets[i]));
+        !forcedDiv &&
+        (exprAllowed ||
+          (prevWasModuleSpec && sawLineTerm) ||
+          (varDeclState === 2 && curDepth === varDeclDepth && sawLineTerm) ||
+          (forceRegexOffsets !== null && Boolean(forceRegexOffsets[i])));
       if (c === 47 && allowRegex) {
         const start = i;
+        if (regexViaVarDecl && recordAmbiguousDiv !== null) {
+          recordAmbiguousDiv[recordAmbiguousDiv.length] = start;
+        }
         i++;
         let inClass = false;
         let closed = false;
@@ -599,13 +621,13 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         i++;
         if (curDepth === 0) moduleDeclState = 0;
-        if (varDeclState === 1 || varDeclState === 2) {
-          if (curDepth === varDeclDepth) {
+        if (varDeclState !== 0 && curDepth === varDeclDepth) {
+          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
+            varDeclCanEnd = true;
+          } else {
             varDeclState = 0;
             varDeclCanEnd = false;
           }
-        } else if (varDeclState === 3 && curDepth === varDeclDepth) {
-          varDeclCanEnd = true;
         }
         pushTok("other", "`", curDepth, start, i);
         scanTemplateSegment();
@@ -810,6 +832,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           varDeclState = 1;
           varDeclDepth = curDepth;
           varDeclCanEnd = false;
+          varDeclMultilineInit = false;
         }
         if (isClassExpr) {
           classExprStack[classExprLen++] = curDepth;
@@ -874,10 +897,12 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         varDeclStateStack[braceLen] = varDeclState;
         varDeclDepthStack[braceLen] = varDeclDepth;
         varDeclCanEndStack[braceLen] = varDeclCanEnd;
+        varDeclMultilineInitStack[braceLen] = varDeclMultilineInit;
         if (braceKind === "block" || braceKind === "expr-block") {
           varDeclState = 0;
           varDeclDepth = curDepth + 1;
           varDeclCanEnd = false;
+          varDeclMultilineInit = false;
         }
         braceContainerDepth[braceLen] = parenLen + bracketDepth;
         braceStack[braceLen++] = braceKind;
@@ -904,6 +929,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           varDeclState = varDeclStateStack[braceLen] ?? 0;
           varDeclDepth = varDeclDepthStack[braceLen] ?? 0;
           varDeclCanEnd = varDeclCanEndStack[braceLen] ?? false;
+          varDeclMultilineInit = varDeclMultilineInitStack[braceLen] ?? false;
         }
         if (nextDepth === 0) {
           moduleDeclState = moduleDeclState === 11 ? 20 : 0;
@@ -929,7 +955,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         if (curDepth === 0 && moduleDeclState !== 0) moduleDeclState = 0;
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
-          if (varDeclState === 3) {
+          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
             varDeclCanEnd = false;
           } else {
             varDeclState = 0;
@@ -988,8 +1014,10 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         const start = i;
         if (curDepth === 0) moduleDeclState = 0;
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
-          if (varDeclState === 1 || varDeclState === 3) {
+          if (varDeclState === 1) {
             varDeclState = 3;
+            varDeclCanEnd = false;
+          } else if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
             varDeclCanEnd = false;
           } else {
             varDeclState = 0;
@@ -1038,7 +1066,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         }
         if (curDepth === 0) moduleDeclState = 0;
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
-          if (varDeclState === 3) varDeclCanEnd = false;
+          if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) varDeclCanEnd = false;
           else {
             varDeclState = 0;
             varDeclCanEnd = false;
@@ -1166,7 +1194,11 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           varDeclCanEnd = false;
         } else if (
           varDeclState === 3 &&
-          !(sawLineTerm && varDeclCanEnd && (c === 33 /* ! */ || c === 126 /* ~ */ || c === 35 /* # */ || c === 64 /* @ */))
+          !(
+            sawLineTerm &&
+            varDeclCanEnd &&
+            (c === 33 /* ! */ || c === 43 /* + */ || c === 45 /* - */ || c === 126 /* ~ */ || c === 35 /* # */ || c === 64 /* @ */)
+          )
         ) {
           varDeclCanEnd = false;
         } else {
@@ -1380,18 +1412,19 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
 
   return function analyzeWorkletModule(source: string): WorkletModuleAnalysis {
     const ambiguous: number[] = [];
+    const ambiguousDiv: number[] = [];
     const primaryPhase: { phase: "lex" | "walk" } = { phase: "lex" };
     const primaryImportExport: Record<number, true> = _ObjectCreate(null);
-    const primary = runPass(source, null, ambiguous, primaryPhase, primaryImportExport);
-    if (ambiguous.length === 0) return primary;
-    if (ambiguous.length > 16) {
+    const primary = runPass(source, null, ambiguous, primaryPhase, primaryImportExport, null, ambiguousDiv);
+    if (ambiguous.length === 0 && ambiguousDiv.length === 0) return primary;
+    if (ambiguous.length > 16 || ambiguousDiv.length > 16) {
       throw new _Error("Too many ambiguous newline division/RegExp tokens in worklet module.");
     }
     const MAX_VERIFY_PASSES = 32;
     const seenOffsetKeys: Record<string, true> = _ObjectCreate(null);
-    const queue: number[][] = [];
+    const queue: Array<{ regex: number[]; div: number[] }> = [];
     let qHead = 0;
-    const enqueue = (list: number[]) => {
+    const sortUnique = (list: number[]): number[] => {
       // Insertion-sort small offset list (<= 16 entries) without relying on Array.prototype.sort.
       const sorted: number[] = [];
       for (let k = 0; k < list.length; k++) {
@@ -1412,58 +1445,86 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         for (let m = sorted.length; m > pos; m--) sorted[m] = sorted[m - 1];
         sorted[pos] = val;
       }
-      if (sorted.length === 0) return;
-      if (sorted.length > 16) {
+      return sorted;
+    };
+    const enqueue = (regexList: number[], divList: number[]) => {
+      const sortedRegex = sortUnique(regexList);
+      const sortedDiv = sortUnique(divList);
+      if (sortedRegex.length === 0 && sortedDiv.length === 0) return;
+      if (sortedRegex.length > 16 || sortedDiv.length > 16) {
         throw new _Error("Too many ambiguous newline division/RegExp tokens in worklet module.");
       }
-      let key = "";
-      for (let k = 0; k < sorted.length; k++) {
-        key += (k > 0 ? "," : "") + _String(sorted[k]);
+      let key = "r:";
+      for (let k = 0; k < sortedRegex.length; k++) {
+        key += (k > 0 ? "," : "") + _String(sortedRegex[k]);
+      }
+      key += "|d:";
+      for (let k = 0; k < sortedDiv.length; k++) {
+        key += (k > 0 ? "," : "") + _String(sortedDiv[k]);
       }
       if (seenOffsetKeys[key]) return;
       seenOffsetKeys[key] = true;
-      queue[queue.length] = sorted;
+      queue[queue.length] = { regex: sortedRegex, div: sortedDiv };
     };
 
-    if (ambiguous.length > 1) enqueue(ambiguous);
-    for (let k = 0; k < ambiguous.length; k++) enqueue([ambiguous[k]]);
+    if (ambiguous.length > 1) enqueue(ambiguous, []);
+    for (let k = 0; k < ambiguous.length; k++) enqueue([ambiguous[k]], []);
+    if (ambiguousDiv.length > 1) enqueue([], ambiguousDiv);
+    for (let k = 0; k < ambiguousDiv.length; k++) enqueue([], [ambiguousDiv[k]]);
 
     let passes = 0;
     while (qHead < queue.length) {
       if (++passes > MAX_VERIFY_PASSES) {
         throw new _Error("Too many ambiguous newline division/RegExp verification passes in worklet module.");
       }
-      const list = queue[qHead++];
-      const offsets: Record<number, true> = _ObjectCreate(null);
-      for (let k = 0; k < list.length; k++) offsets[list[k]] = true;
+      const item = queue[qHead++];
+      const regexOffsets: Record<number, true> | null = item.regex.length > 0 ? _ObjectCreate(null) : null;
+      if (regexOffsets) {
+        for (let k = 0; k < item.regex.length; k++) regexOffsets[item.regex[k]] = true;
+      }
+      const divOffsets: Record<number, true> | null = item.div.length > 0 ? _ObjectCreate(null) : null;
+      if (divOffsets) {
+        for (let k = 0; k < item.div.length; k++) divOffsets[item.div[k]] = true;
+      }
       const altPhase: { phase: "lex" | "walk" } = { phase: "lex" };
       const discovered: number[] = [];
+      const discoveredDiv: number[] = [];
       const altImportExport: Record<number, true> = _ObjectCreate(null);
       let alt: WorkletModuleAnalysis;
       try {
-        alt = runPass(source, offsets, discovered, altPhase, altImportExport);
+        alt = runPass(source, regexOffsets, discovered, altPhase, altImportExport, divOffsets, discoveredDiv);
       } catch (err) {
         if (altPhase.phase === "walk") throw err;
-        // Fail closed if forcing a RegExp revealed any `import`/`export` token absent from the
-        // primary token stream, even when a subsequent token triggers a lex error.
+        // Fail closed if forcing an alternate `/` parse revealed any `import`/`export` token absent
+        // from the primary token stream, even when a subsequent token triggers a lex error.
         for (const posKey in altImportExport) {
           if (!primaryImportExport[posKey as unknown as number]) {
             throw new _Error("Ambiguous newline division/RegExp literal in worklet module.");
           }
         }
-        // If forcing this offset uncovered additional ambiguous `/` tokens previously hidden inside
-        // a fake comment/string/regex, iteratively verify with those offsets forced as well.
-        if (discovered.length > 0) {
-          const combined: number[] = [];
-          for (let k = 0; k < list.length; k++) combined[combined.length] = list[k];
+        // If forcing these offsets uncovered additional ambiguous `/` tokens (regex or division)
+        // previously hidden inside a fake comment/string/regex, iteratively verify with them too.
+        if (discovered.length > 0 || discoveredDiv.length > 0) {
+          const nextRegex: number[] = [];
+          for (let k = 0; k < item.regex.length; k++) nextRegex[nextRegex.length] = item.regex[k];
+          const nextDiv: number[] = [];
+          for (let k = 0; k < item.div.length; k++) nextDiv[nextDiv.length] = item.div[k];
           let added = false;
           for (let k = 0; k < discovered.length; k++) {
-            if (!offsets[discovered[k]]) {
-              combined[combined.length] = discovered[k];
+            const off = discovered[k];
+            if (!(regexOffsets && regexOffsets[off]) && !(divOffsets && divOffsets[off])) {
+              nextRegex[nextRegex.length] = off;
               added = true;
             }
           }
-          if (added) enqueue(combined);
+          for (let k = 0; k < discoveredDiv.length; k++) {
+            const off = discoveredDiv[k];
+            if (!(divOffsets && divOffsets[off]) && !(regexOffsets && regexOffsets[off])) {
+              nextDiv[nextDiv.length] = off;
+              added = true;
+            }
+          }
+          if (added) enqueue(nextRegex, nextDiv);
         }
         continue;
       }

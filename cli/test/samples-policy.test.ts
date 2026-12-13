@@ -10,6 +10,7 @@ import {
   PolicyError,
   TRUSTED_ASSET_HOSTS,
   cachedFetch,
+  createAssetFetchBudget,
   isInternalHost,
   isInternalIp,
   readCache,
@@ -412,4 +413,94 @@ test("render host route policy blocks data:/blob:/external navigations, credenti
   assert.equal(classifyRenderRoute("blob:http://127.0.0.1:43210/worklet", "GET", origin, false), "continue");
   assert.equal(classifyRenderRoute("https://raw.githubusercontent.com/a/b.wav", "GET", origin, false), "fetch");
   assert.equal(classifyRenderRoute("https://raw.githubusercontent.com/a/b.wav", "POST", origin, false), "abort");
+});
+
+test("cachedFetch enforces per-session request/byte/negative-write caps and global disk cache quota", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-cache-quota-"));
+  const prevCache = process.env.OMNISYNTH_CACHE_DIR;
+  process.env.OMNISYNTH_CACHE_DIR = dir;
+  let reqCount = 0;
+  const server = createServer((req, res) => {
+    reqCount++;
+    if (req.url?.startsWith("/miss")) {
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("not found");
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/octet-stream" });
+    res.end(Buffer.alloc(1024, 0x41));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    // 1. Per-session request cap stops unbounded sequential fetch loops.
+    const reqBudget = createAssetFetchBudget({ maxTotalRequests: 2 });
+    const stats1: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    const r1 = await cachedFetch(`http://127.0.0.1:${port}/a?n=1`, false, stats1, { allowInternal: true, budget: reqBudget });
+    r1.release?.();
+    const r2 = await cachedFetch(`http://127.0.0.1:${port}/a?n=2`, false, stats1, { allowInternal: true, budget: reqBudget });
+    r2.release?.();
+    await assert.rejects(
+      () => cachedFetch(`http://127.0.0.1:${port}/a?n=3`, false, stats1, { allowInternal: true, budget: reqBudget }),
+      /request limit exceeded/i,
+    );
+
+    // 2. Per-session cumulative byte cap stops sequential large-file fetches after in-flight RAM is released.
+    const byteBudget = createAssetFetchBudget({ maxTotalBytes: 2048 });
+    const stats2: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    const b1 = await cachedFetch(`http://127.0.0.1:${port}/b?n=1`, false, stats2, { allowInternal: true, budget: byteBudget });
+    b1.release?.();
+    const b2 = await cachedFetch(`http://127.0.0.1:${port}/b?n=2`, false, stats2, { allowInternal: true, budget: byteBudget });
+    b2.release?.();
+    await assert.rejects(
+      () => cachedFetch(`http://127.0.0.1:${port}/b?n=3`, false, stats2, { allowInternal: true, budget: byteBudget }),
+      /byte limit exceeded/i,
+    );
+
+    // 3. Per-session negative-cache write cap stops unbounded .missing.json spray on 404s.
+    const negBudget = createAssetFetchBudget({ maxNegativeWrites: 1 });
+    const stats3: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    const m1 = await cachedFetch(`http://127.0.0.1:${port}/miss?n=1`, false, stats3, { allowInternal: true, budget: negBudget });
+    m1.release?.();
+    const m2 = await cachedFetch(`http://127.0.0.1:${port}/miss?n=2`, false, stats3, { allowInternal: true, budget: negBudget });
+    m2.release?.();
+    assert.ok(readNegative(`http://127.0.0.1:${port}/miss?n=1`) !== null, "first 404 should be negative-cached");
+    assert.equal(readNegative(`http://127.0.0.1:${port}/miss?n=2`), null, "404 beyond maxNegativeWrites must not write to disk");
+
+    // 4. Global disk cache quota skips persisting new cache entries once full (recording a cache warning).
+    const stats4: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    const q1 = await cachedFetch(`http://127.0.0.1:${port}/q?n=1`, false, stats4, { allowInternal: true, maxDiskCacheBytes: 512 });
+    q1.release?.();
+    assert.equal(q1.status, 200);
+    assert.equal(readCache(`http://127.0.0.1:${port}/q?n=1`), null, "oversized write past disk cache quota must not persist");
+    assert.ok(stats4.cacheWarnings.some((w) => /disk cache quota exceeded/i.test(w)));
+
+    // 5. Aborted waiters before acquiring a slot must NOT consume maxTotalRequests.
+    const abortBudget = createAssetFetchBudget({ maxTotalRequests: 1 });
+    const stats5: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      () => cachedFetch(`http://127.0.0.1:${port}/aborted?n=1`, false, stats5, { allowInternal: true, budget: abortBudget, signal: preAborted.signal }),
+      /aborted/i,
+    );
+    assert.equal(abortBudget.totalRequests(), 0, "aborted queued fetch must not consume session request budget");
+    const afterAbort = await cachedFetch(`http://127.0.0.1:${port}/aborted?n=2`, false, stats5, { allowInternal: true, budget: abortBudget });
+    afterAbort.release?.();
+    assert.equal(abortBudget.totalRequests(), 1);
+
+    // 6. Non-2xx (404) response bodies must also count against maxTotalBytes.
+    const errByteBudget = createAssetFetchBudget({ maxTotalBytes: 4 });
+    const stats6: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    await assert.rejects(
+      () => cachedFetch(`http://127.0.0.1:${port}/miss?n=oversize`, false, stats6, { allowInternal: true, budget: errByteBudget }),
+      /byte limit exceeded/i,
+    );
+    assert.ok(reqCount >= 7);
+  } finally {
+    server.close();
+    if (prevCache === undefined) delete process.env.OMNISYNTH_CACHE_DIR;
+    else process.env.OMNISYNTH_CACHE_DIR = prevCache;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

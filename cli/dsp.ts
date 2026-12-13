@@ -66,6 +66,9 @@ export function loudnessWeights(count: number): number[] {
   return layouts[count] ?? Array.from({ length: count }, () => 1);
 }
 
+/** Maximum number of 100 ms loudness blocks processed by `integratedLoudness()` (4 hours = 144,000 blocks). */
+export const MAX_LOUDNESS_BLOCKS = 144_000;
+
 /** Integrated loudness in LUFS (BS.1770-4, 400 ms blocks, 75% overlap, -70 LUFS absolute and -10 LU relative gates). */
 export function integratedLoudness(channels: Float32Array[], sampleRate: number): number {
   if (!Number.isFinite(sampleRate) || sampleRate <= 0) return -Infinity;
@@ -76,6 +79,9 @@ export function integratedLoudness(channels: Float32Array[], sampleRate: number)
   const [shelf, hp] = kWeightingFilters(sampleRate);
   const gains = loudnessWeights(channels.length);
   const numBlocks = Math.floor((frames - block) / hop) + 1;
+  if (numBlocks > MAX_LOUDNESS_BLOCKS) {
+    throw new Error(`audio duration exceeds maximum loudness analysis budget (${MAX_LOUDNESS_BLOCKS / 10}s)`);
+  }
   // Stream K-weighting one channel at a time directly into per-block mean-square accumulators
   // (O(duration) instead of retaining 5x full-length Float64Array buffers per channel).
   const powers = new Float64Array(numBlocks);

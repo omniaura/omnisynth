@@ -225,6 +225,8 @@ export const MAX_TOTAL_REVERB_SECONDS = 96;
 export const MAX_TOTAL_SECTION_STEPS = 524_288;
 /** Maximum evolution operations executed across all tracks on a single bar boundary. */
 export const MAX_EVOLUTION_OPS_PER_BAR = 256;
+export const MAX_EVOLUTION_STEPS_PER_SECOND = MAX_EVOLUTION_STEP_BUDGET;
+export const MAX_OFFLINE_EVOLUTION_STEP_BUDGET = 8_388_608;
 const MAX_MODULATIONS = 128;
 const MAX_AUTOMATIONS = 128;
 const MAX_MACROS = 128;
@@ -614,6 +616,8 @@ export class AudioEngine {
   private evolveListeners: Listener<EvolveEvent>[] = [];
   private barSteps = 0;
   private changeScheduled = false;
+  private evolutionStepTokens = MAX_EVOLUTION_STEP_BUDGET;
+  private offlineEvolutionRemaining = MAX_OFFLINE_EVOLUTION_STEP_BUDGET;
 
   constructor() {
     this.mods = new ModMatrix(
@@ -713,6 +717,8 @@ export class AudioEngine {
     });
     this.currentBar = 0;
     this.barSteps = 0;
+    this.evolutionStepTokens = MAX_EVOLUTION_STEP_BUDGET;
+    this.offlineEvolutionRemaining = MAX_OFFLINE_EVOLUTION_STEP_BUDGET;
     this.applySectionPatterns();
     this.applySectionTransport();
     this.mods.start();
@@ -738,6 +744,8 @@ export class AudioEngine {
     this.isPlaying = false;
     this.currentBar = 0;
     this.barSteps = 0;
+    this.evolutionStepTokens = MAX_EVOLUTION_STEP_BUDGET;
+    this.offlineEvolutionRemaining = MAX_OFFLINE_EVOLUTION_STEP_BUDGET;
     this.emitChange();
   }
 
@@ -1521,10 +1529,11 @@ export class AudioEngine {
     const section = this.getCurrentSection();
     const nextSection = section && this.currentBar >= section.bars ? this.sections.get(this.arrangement[(this.currentSectionIndex + 1) % this.arrangement.length]) : section;
     const [nextBeats, nextUnit] = nextSection?.timeSignature ?? this.timeSignature;
+    const curSecondsPerBar = (60 / (section?.bpm ?? this.bpm)) * beats * (4 / unit);
     const secondsPerBar = (60 / (nextSection?.bpm ?? this.bpm)) * nextBeats * (4 / nextUnit);
     this.mods.onBar(this.totalBars, secondsPerBar);
     this.mods.setPositions(section ? this.currentBar / section.bars : (this.currentBar % 8) / 8, this.arrangement.length ? this.currentSectionIndex / this.arrangement.length : 0);
-    this.runEvolution();
+    this.runEvolution(curSecondsPerBar);
     if (section && this.currentBar >= section.bars) {
       this.currentBar = 0;
       this.currentSectionIndex = (this.currentSectionIndex + 1) % this.arrangement.length;
@@ -1533,7 +1542,7 @@ export class AudioEngine {
       this.applySectionTransport(time === undefined ? undefined : time + Tone.Time(subdivision).toSeconds());
       this.notifySection();
     }
-    this.emitChange();
+    if (!Tone.getContext().isOffline) this.emitChange();
   }
 
   private anySolo(): boolean {
@@ -1840,6 +1849,8 @@ export class AudioEngine {
     }
     this.currentBar = 0;
     this.barSteps = 0;
+    this.evolutionStepTokens = MAX_EVOLUTION_STEP_BUDGET;
+    this.offlineEvolutionRemaining = MAX_OFFLINE_EVOLUTION_STEP_BUDGET;
     this.applySectionPatterns();
     this.applySectionTransport();
     this.notifySection();
@@ -1898,12 +1909,12 @@ export class AudioEngine {
   }
 
   /** Run one rule's ops on a track right now; returns the resulting steps. */
-  applyRule(trackId: string, rule: EvolveRule, stepBudget?: EvolutionStepBudget): Step[] {
+  applyRule(trackId: string, rule: EvolveRule, stepBudget?: EvolutionStepBudget, emit = true): Step[] {
     const t = this.tracks.get(trackId);
     if (!t) throw new Error(`no track "${trackId}"`);
     const budget: EvolutionStepBudget = stepBudget ?? { remaining: MAX_EVOLUTION_STEP_BUDGET };
     const ctx = this.evolveContext(t);
-    let steps = t.current.notes.map((s) => ({ ...s }));
+    let steps: Step[] | null = null;
     const applied: string[] = [];
     for (const op of rule.ops) {
       if (budget.remaining <= 0) break;
@@ -1920,26 +1931,36 @@ export class AudioEngine {
         }
         continue;
       }
+      if (steps === null) {
+        const cloneCost = Math.max(1, t.current.notes.length);
+        if (budget.remaining < cloneCost) break;
+        budget.remaining -= cloneCost;
+        steps = t.current.notes.map((s) => ({ ...s }));
+      }
       const beforeRemaining = budget.remaining;
       steps = applyOp(steps, op, ctx, budget);
       if (budget.remaining !== beforeRemaining) applied.push(op.type);
     }
-    steps = constrain(steps, rule, ctx);
-    const section = this.getCurrentSection();
-    if (section) {
-      const prevLen = section.trackPatterns[trackId]?.length ?? 0;
-      this.assertSectionStepBudget(this.currentSectionSteps() - prevLen + steps.length);
-      section.trackPatterns[trackId] = steps;
+    let resultSteps = t.current.notes;
+    if (steps !== null) {
+      steps = constrain(steps, rule, ctx);
+      const section = this.getCurrentSection();
+      if (section) {
+        const prevLen = section.trackPatterns[trackId]?.length ?? 0;
+        this.assertSectionStepBudget(this.currentSectionSteps() - prevLen + steps.length);
+        section.trackPatterns[trackId] = steps;
+      }
+      t.current = { ...t.current, notes: steps };
+      t.config.pattern = { ...t.config.pattern, notes: steps };
+      resultSteps = steps;
     }
-    t.current = { ...t.current, notes: steps };
-    t.config.pattern = { ...t.config.pattern, notes: steps };
     if (applied.length > 0) {
       rule.fired = (rule.fired ?? 0) + 1;
       const ev: EvolveEvent = { trackId, ruleId: rule.id, ops: applied, bar: this.totalBars };
       for (const l of this.evolveListeners) l(ev);
     }
-    this.emitChange();
-    return steps;
+    if (emit) this.emitChange();
+    return resultSteps;
   }
 
   /** Apply all attached evolution rules on a track under shared op and step-work budgets. */
@@ -1949,14 +1970,20 @@ export class AudioEngine {
     let opsRun = 0;
     const stepBudget: EvolutionStepBudget = { remaining: MAX_EVOLUTION_STEP_BUDGET };
     let last = t.current.notes;
-    for (const rule of t.rules) {
-      if (opsRun >= MAX_EVOLUTION_OPS_PER_BAR || stepBudget.remaining <= 0) break;
-      const ruleOps = Math.max(1, rule.ops.length);
-      if (opsRun + ruleOps > MAX_EVOLUTION_OPS_PER_BAR) break;
-      opsRun += ruleOps;
-      last = this.applyRule(trackId, rule, stepBudget);
+    let ranAny = false;
+    try {
+      for (const rule of t.rules) {
+        if (opsRun >= MAX_EVOLUTION_OPS_PER_BAR || stepBudget.remaining <= 0) break;
+        const ruleOps = Math.max(1, rule.ops.length);
+        if (opsRun + ruleOps > MAX_EVOLUTION_OPS_PER_BAR) break;
+        opsRun += ruleOps;
+        last = this.applyRule(trackId, rule, stepBudget, false);
+        ranAny = true;
+      }
+      return last;
+    } finally {
+      if (ranAny) this.emitChange();
     }
-    return last;
   }
 
   /**
@@ -1976,25 +2003,40 @@ export class AudioEngine {
     }
   }
 
-  /** Called on every bar boundary. */
-  private runEvolution(): void {
+  /** Called on every bar boundary, rate-limited by bar duration and capped cumulatively in offline renders. */
+  private runEvolution(barSeconds = 1): void {
+    const refill = Math.floor(Math.max(0, Number.isFinite(barSeconds) ? barSeconds : 1) * MAX_EVOLUTION_STEPS_PER_SECOND);
+    this.evolutionStepTokens = Math.min(MAX_EVOLUTION_STEP_BUDGET, this.evolutionStepTokens + refill);
+    const isOffline = Boolean(Tone.getContext().isOffline);
+    const available = isOffline
+      ? Math.min(this.evolutionStepTokens, this.offlineEvolutionRemaining)
+      : this.evolutionStepTokens;
+    if (available <= 0) return;
     let opsRun = 0;
-    const stepBudget: EvolutionStepBudget = { remaining: MAX_EVOLUTION_STEP_BUDGET };
-    for (const [id, t] of this.tracks) {
-      for (const rule of t.rules) {
-        if (opsRun >= MAX_EVOLUTION_OPS_PER_BAR || stepBudget.remaining <= 0) return;
-        if (rule.max_generations !== undefined && (rule.fired ?? 0) >= rule.max_generations) continue;
-        // `every` counts section-local bars (currentBar restarts with each section).
-        if (this.currentBar % rule.every !== 0) continue;
-        if ((rule.prob ?? 1) < 1 && Math.random() > (rule.prob ?? 1)) continue;
-        const ruleOps = Math.max(1, rule.ops.length);
-        if (opsRun + ruleOps > MAX_EVOLUTION_OPS_PER_BAR) return;
-        opsRun += ruleOps;
-        try {
-          this.applyRule(id, rule, stepBudget);
-        } catch (err) {
-          console.warn(`evolution ${id}/${rule.id}:`, (err as Error).message);
+    const stepBudget: EvolutionStepBudget = { remaining: available };
+    try {
+      for (const [id, t] of this.tracks) {
+        for (const rule of t.rules) {
+          if (opsRun >= MAX_EVOLUTION_OPS_PER_BAR || stepBudget.remaining <= 0) return;
+          if (rule.max_generations !== undefined && (rule.fired ?? 0) >= rule.max_generations) continue;
+          // `every` counts section-local bars (currentBar restarts with each section).
+          if (this.currentBar % rule.every !== 0) continue;
+          if ((rule.prob ?? 1) < 1 && Math.random() > (rule.prob ?? 1)) continue;
+          const ruleOps = Math.max(1, rule.ops.length);
+          if (opsRun + ruleOps > MAX_EVOLUTION_OPS_PER_BAR) return;
+          opsRun += ruleOps;
+          try {
+            this.applyRule(id, rule, stepBudget, false);
+          } catch (err) {
+            console.warn(`evolution ${id}/${rule.id}:`, (err as Error).message);
+          }
         }
+      }
+    } finally {
+      const used = Math.max(0, available - stepBudget.remaining);
+      this.evolutionStepTokens = Math.max(0, this.evolutionStepTokens - used);
+      if (isOffline) {
+        this.offlineEvolutionRemaining = Math.max(0, this.offlineEvolutionRemaining - used);
       }
     }
   }
@@ -2146,6 +2188,8 @@ export class AudioEngine {
     this.arrangement = [];
     this.currentSectionIndex = 0;
     this.totalBars = 0;
+    this.evolutionStepTokens = MAX_EVOLUTION_STEP_BUDGET;
+    this.offlineEvolutionRemaining = MAX_OFFLINE_EVOLUTION_STEP_BUDGET;
     this.bpm = clampFinite(song.bpm, 120, 40, 300);
     Tone.getTransport().bpm.value = this.bpm;
     // A song file with a broken meter falls back to 4/4 rather than stalling the bar clock.
@@ -2278,6 +2322,8 @@ export class AudioEngine {
     this.arrangement = [];
     this.currentSectionIndex = 0;
     this.totalBars = 0;
+    this.evolutionStepTokens = MAX_EVOLUTION_STEP_BUDGET;
+    this.offlineEvolutionRemaining = MAX_OFFLINE_EVOLUTION_STEP_BUDGET;
     this.emitChange();
   }
 

@@ -11,7 +11,13 @@
  */
 import { randomBytes } from "node:crypto";
 import type { BrowserWindow as ElectronWindow, Session } from "electron";
-import { buildBudgetedResponse, createFetchMemoryBudget } from "../shared/net.ts";
+import {
+  buildBudgetedResponse,
+  createFetchMemoryBudget,
+  DEFAULT_SESSION_MAX_BYTES,
+  DEFAULT_SESSION_MAX_NEGATIVE_WRITES,
+  DEFAULT_SESSION_MAX_REQUESTS,
+} from "../shared/net.ts";
 import { cachedFetch, MAX_CACHE_STATS_ENTRIES, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
 import { ensureRenderPage, initScript, isAllowedRenderNavUrl, registerRenderPageToken, serve, type HostOptions, type RenderHost, type RenderPage } from "./browser.ts";
 
@@ -64,7 +70,11 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   await ses.clearStorageData({
     storages: ["serviceworkers", "cookies", "filesystem", "indexdb", "localstorage", "cachestorage", "websql"],
   });
-  const fetchBudget = createFetchMemoryBudget();
+  const fetchBudget = createFetchMemoryBudget({
+    maxTotalRequests: DEFAULT_SESSION_MAX_REQUESTS,
+    maxTotalBytes: DEFAULT_SESSION_MAX_BYTES,
+    maxNegativeWrites: DEFAULT_SESSION_MAX_NEGATIVE_WRITES,
+  });
   ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   ses.setPermissionCheckHandler(() => false);
   ses.setDevicePermissionHandler(() => false);

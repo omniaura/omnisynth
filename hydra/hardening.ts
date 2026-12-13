@@ -388,6 +388,11 @@ export function hardenHydraRuntime(
   const o0Obj = synth.o0 as object | undefined;
   const outputProto = o0Obj && typeof o0Obj === "object" ? (_ObjectGetPrototypeOf(o0Obj) as object | null) : null;
   const validOutputs = new _WeakSet<object>();
+  const validSources = new _WeakSet<object>();
+  for (let i = 0; i < 4; i++) {
+    const srcObj = synth[`s${i}`];
+    if (srcObj && typeof srcObj === "object") _ReflectApply(_WeakSetAdd, validSources, [srcObj]);
+  }
   const outputDrawFns = new _WeakMap<object, (props?: unknown) => unknown>();
   const outputPingPong = new _WeakMap<object, 0 | 1>();
   const outputDefaultUniformValues = new _WeakMap<object, Set<unknown>>();
@@ -602,42 +607,110 @@ export function hardenHydraRuntime(
   const generatorRec = hydra.generator as (Record<string, unknown> & { sourceClass?: { prototype?: object } }) | undefined;
   const sourceClassProto = generatorRec?.sourceClass?.prototype ?? null;
   const glslSourceProto = sourceClassProto ? (_ObjectGetPrototypeOf(sourceClassProto) as object | null) : null;
-  // Walk a GlslSource's transform DAG BEFORE calling `origGlslFn` / `generateGlsl` to prevent
-  // exponential tree expansion (`x = osc().blend(p).blend(p)` repeated N times) from OOMing V8
-  // before `wrappedOutRender` can check `frag.length`.
-  const assertSafeHydraGraph = (rootTransforms: unknown): void => {
+  // Deep-snapshot and validate a GlslSource's transform DAG BEFORE calling `origGlslFn` / `generateGlsl`
+  // so hostile getters on `this.transforms`, `step.userArgs`, or nested `GlslSource` args cannot
+  // return `[]` during validation and an exponential DAG during compilation (TOCTOU -> V8 OOM).
+  const snapshotSafeHydraGraph = (rootTransforms: unknown): unknown[] => {
     let visits = 0;
-    const walk = (transforms: unknown, depth: number): void => {
+    const walk = (transforms: unknown, depth: number): unknown[] => {
       if (depth > MAX_HYDRA_GRAPH_DEPTH) {
         throw new _RangeError(`Hydra shader graph exceeds maximum nesting depth (${MAX_HYDRA_GRAPH_DEPTH}).`);
       }
       if (!_isArray(transforms)) {
         throw new _TypeError("Hydra GlslSource transforms must be an array.");
       }
-      if (transforms.length > MAX_HYDRA_GRAPH_VISITS) {
+      const len = transforms.length;
+      if (len > MAX_HYDRA_GRAPH_VISITS) {
         throw new _RangeError(`Hydra shader graph exceeds maximum ${MAX_HYDRA_GRAPH_VISITS} expanded nodes.`);
       }
-      for (let ti = 0; ti < transforms.length; ti++) {
+      const clonedList: unknown[] = [];
+      for (let ti = 0; ti < len; ti++) {
         if (++visits > MAX_HYDRA_GRAPH_VISITS) {
           throw new _RangeError(`Hydra shader graph exceeds maximum ${MAX_HYDRA_GRAPH_VISITS} expanded nodes.`);
         }
-        const step = transforms[ti] as { userArgs?: unknown } | null | undefined;
-        if (!step || typeof step !== "object") continue;
+        const step = transforms[ti] as Record<string, unknown> | null | undefined;
+        if (!step || typeof step !== "object") {
+          clonedList[ti] = step;
+          continue;
+        }
+        const clonedStep: Record<string, unknown> = {
+          name: step.name,
+          transform: step.transform,
+          defaultOutput: step.defaultOutput,
+          defaultUniforms: generatorRec?.defaultUniforms ?? step.defaultUniforms,
+          synth: hydra.generator ?? step.synth,
+        };
         const uArgs = step.userArgs;
         if (_isArray(uArgs)) {
-          if (uArgs.length > MAX_HYDRA_USER_ARGS) {
+          const argLen = uArgs.length;
+          if (argLen > MAX_HYDRA_USER_ARGS) {
             throw new _RangeError(`Hydra transform exceeds maximum ${MAX_HYDRA_USER_ARGS} arguments.`);
           }
-          for (let ai = 0; ai < uArgs.length; ai++) {
+          const clonedArgs: unknown[] = [];
+          for (let ai = 0; ai < argLen; ai++) {
             const arg = uArgs[ai];
-            if (arg && typeof arg === "object" && (arg as { transforms?: unknown }).transforms) {
-              walk((arg as { transforms?: unknown }).transforms, depth + 1);
+            if (arg && typeof arg === "object") {
+              const nestedTransforms = (arg as { transforms?: unknown }).transforms;
+              if (nestedTransforms !== undefined && nestedTransforms !== null) {
+                const snapNested = walk(nestedTransforms, depth + 1);
+                const nestedClone = _ObjectCreate(sourceClassProto ?? glslSourceProto ?? Object.prototype) as Record<string, unknown>;
+                _ObjectDefineProperty(nestedClone, "transforms", {
+                  value: snapNested,
+                  writable: false,
+                  configurable: false,
+                  enumerable: true,
+                });
+                nestedClone.type = (arg as { type?: unknown }).type;
+                nestedClone.defaultOutput = (arg as { defaultOutput?: unknown }).defaultOutput;
+                nestedClone.defaultUniforms = generatorRec?.defaultUniforms ?? (arg as { defaultUniforms?: unknown }).defaultUniforms;
+                nestedClone.synth = hydra.generator ?? (arg as { synth?: unknown }).synth;
+                clonedArgs[ai] = nestedClone;
+                continue;
+              }
+              if (_ReflectApply(_WeakSetHas, validOutputs, [arg]) || _ReflectApply(_WeakSetHas, validSources, [arg])) {
+                clonedArgs[ai] = arg;
+                continue;
+              }
+              if (_isArray(arg)) {
+                if (arg.length > MAX_HYDRA_GRAPH_VISITS) {
+                  throw new _RangeError(`Hydra array argument exceeds maximum length (${MAX_HYDRA_GRAPH_VISITS}).`);
+                }
+                const arrCopy: unknown[] = [];
+                for (let k = 0; k < arg.length; k++) {
+                  const item = arg[k];
+                  if (typeof item === "number" || typeof item === "string" || typeof item === "boolean") {
+                    arrCopy[k] = item;
+                  } else {
+                    arrCopy[k] = 0;
+                  }
+                }
+                // Preserve Hydra array-utils sequencing metadata (fast/smooth/offset/ease) without passing Proxies/getters.
+                for (const metaKey of ["_speed", "_smooth", "_offset", "_ease"] as const) {
+                  if (_ObjectHasOwn(arg, metaKey)) {
+                    const mv = (arg as unknown as Record<string, unknown>)[metaKey];
+                    if (typeof mv === "number" || typeof mv === "string" || typeof mv === "boolean" || typeof mv === "function") {
+                      (arrCopy as unknown as Record<string, unknown>)[metaKey] = mv;
+                    }
+                  }
+                }
+                clonedArgs[ai] = arrCopy;
+                continue;
+              }
+              throw new _TypeError(
+                "Hydra transform object arguments must be a GlslSource, array, or valid Hydra source/output (s0-s3, o0-o3).",
+              );
             }
+            clonedArgs[ai] = arg;
           }
+          clonedStep.userArgs = clonedArgs;
+        } else {
+          clonedStep.userArgs = uArgs;
         }
+        clonedList[ti] = clonedStep;
       }
+      return clonedList;
     };
-    walk(rootTransforms, 0);
+    return walk(rootTransforms, 0);
   };
 
   const origGlslOutDesc = glslSourceProto ? resolvePrototypeDataDescriptor(glslSourceProto, "out") : null;
@@ -687,14 +760,28 @@ export function hardenHydraRuntime(
           throw new _TypeError("Hydra GlslSource defaultUniforms cannot be replaced in this sandboxed frame.");
         }
         const rawTransforms = (this as { transforms?: unknown }).transforms;
-        if (rawTransforms !== undefined) {
-          assertSafeHydraGraph(rawTransforms);
-        }
+        const safeTransforms = rawTransforms !== undefined ? snapshotSafeHydraGraph(rawTransforms) : undefined;
         if (origGlslFn && wrappedOutRender) {
-          // Compile passes BEFORE arming `allowedOutputTarget` so hostile getters on
-          // `this.transforms` cannot call `o0.render(...)` directly during compilation.
+          // Compile passes on a getter-free snapshot BEFORE arming `allowedOutputTarget` so
+          // hostile getters on `this.transforms` cannot swap in an exponential DAG (TOCTOU)
+          // or call `o0.render(...)` directly during compilation.
+          let compileTarget: object = this;
+          if (safeTransforms !== undefined) {
+            const snap = _ObjectCreate(sourceClassProto ?? glslSourceProto ?? Object.prototype) as Record<string, unknown>;
+            _ObjectDefineProperty(snap, "transforms", {
+              value: safeTransforms,
+              writable: false,
+              configurable: false,
+              enumerable: true,
+            });
+            snap.type = (this as { type?: unknown }).type;
+            snap.defaultOutput = target;
+            snap.defaultUniforms = generatorRec?.defaultUniforms ?? (this as { defaultUniforms?: unknown }).defaultUniforms;
+            snap.synth = hydra.generator ?? (this as { synth?: unknown }).synth;
+            compileTarget = snap;
+          }
           // Propagate compilation and validation failures to hydra/main.ts so evaluate() reports `{ ok: false }`.
-          const passes = _ReflectApply(origGlslFn, this, [target]);
+          const passes = _ReflectApply(origGlslFn, compileTarget, [target]);
           if (_isArray(passes)) {
             const synthRef = (this as { synth?: { currentFunctions?: unknown[] } }).synth;
             if (synthRef && typeof synthRef === "object") synthRef.currentFunctions = [];

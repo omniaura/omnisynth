@@ -278,6 +278,11 @@ export interface SpectralFrames {
   binHz: number;
 }
 
+/** Maximum STFT frames processed by `spectralFrames()` (~3.5 hours at 48 kHz / 2048 hop). */
+export const MAX_SPECTRAL_FRAMES = 300_000;
+/** Maximum 100 ms steps processed by `loudnessStats()` (4 hours = 144,000 steps). */
+export const MAX_LOUDNESS_STEPS = 144_000;
+
 /**
  * Hann-windowed STFT summarized per band. 4096-point frames at 48 kHz (11.7 Hz
  * bins, enough for the sub band) with 50% overlap: ~23 frames per second.
@@ -304,6 +309,9 @@ export function spectralFrames(
   const [L, R] = stereo(channels);
   const n = L.length;
   const count = n >= size ? Math.floor((n - size) / hop) + 1 : n > 0 ? 1 : 0;
+  if (count > MAX_SPECTRAL_FRAMES) {
+    throw new Error(`spectralFrames: frame count ${count} exceeds maximum of ${MAX_SPECTRAL_FRAMES}`);
+  }
   const binHz = sampleRate / size;
   const win = new Float64Array(size);
   for (let i = 0; i < size; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / size);
@@ -715,6 +723,9 @@ function kWeightedSteps(channels: Float32Array[], sampleRate: number): { steps: 
   const step = Math.max(1, Math.round(0.1 * sampleRate));
   const n = channels[0]?.length ?? 0;
   const count = Math.floor(n / step);
+  if (count > MAX_LOUDNESS_STEPS) {
+    throw new Error(`loudnessStats: audio duration exceeds maximum of ${MAX_LOUDNESS_STEPS / 10}s`);
+  }
   const steps = new Float64Array(count);
   // Stream the 2-biquad cascade in place with O(1) auxiliary memory instead of copying each channel.
   for (const c of channels.slice(0, 2)) {
@@ -766,20 +777,41 @@ export function loudnessStats(channels: Float32Array[], sampleRate: number): Lou
   const integrated = integratedLoudness(channels, sampleRate);
   const { steps } = kWeightedSteps(channels, sampleRate);
   const lufs = (z: number) => (z > 0 ? -0.691 + 10 * Math.log10(z) : -Infinity);
-  const windowed = (len: number) => {
-    const out: number[] = [];
-    for (let k = len; k <= steps.length; k++) {
-      let z = 0;
-      for (let j = k - len; j < k; j++) z += steps[j];
-      out.push(lufs(z / len));
+  // O(N) prefix-sum sliding windows in Float64Array instead of O(30*N) nested loops & boxed arrays.
+  const prefix = new Float64Array(steps.length + 1);
+  for (let i = 0; i < steps.length; i++) prefix[i + 1] = prefix[i] + steps[i];
+  const stCount = Math.max(0, steps.length - 29);
+  const st = new Float64Array(stCount);
+  let stMax = -Infinity;
+  let gatedCount = 0;
+  let gatedPowerSum = 0;
+  for (let i = 0; i < stCount; i++) {
+    const z = (prefix[i + 30] - prefix[i]) / 30;
+    const v = lufs(z);
+    st[i] = v;
+    if (v > stMax) stMax = v;
+    if (v > -70) {
+      gatedCount++;
+      gatedPowerSum += Math.pow(10, (v + 0.691) / 10);
     }
-    return out;
-  };
-  const st = windowed(30);
-  const mom = windowed(4);
-  const gated = st.filter((v) => v > -70);
-  const rel = gated.length ? lufs(gated.reduce((s, v) => s + Math.pow(10, (v + 0.691) / 10), 0) / gated.length) - 20 : -Infinity;
-  const pool = gated.filter((v) => v > rel).sort((a, b) => a - b);
+  }
+  let momMax = -Infinity;
+  const momCount = Math.max(0, steps.length - 3);
+  for (let i = 0; i < momCount; i++) {
+    const v = lufs((prefix[i + 4] - prefix[i]) / 4);
+    if (v > momMax) momMax = v;
+  }
+  const rel = gatedCount ? lufs(gatedPowerSum / gatedCount) - 20 : -Infinity;
+  let poolCount = 0;
+  for (let i = 0; i < stCount; i++) {
+    if (st[i] > -70 && st[i] > rel) poolCount++;
+  }
+  const pool = new Float64Array(poolCount);
+  let pi = 0;
+  for (let i = 0; i < stCount; i++) {
+    if (st[i] > -70 && st[i] > rel) pool[pi++] = st[i];
+  }
+  pool.sort();
   const pct = (p: number) => pool[Math.min(pool.length - 1, Math.max(0, Math.round((p / 100) * (pool.length - 1))))];
   const lra = pool.length > 1 ? pct(95) - pct(10) : 0;
   let peak = 0;
@@ -797,17 +829,15 @@ export function loudnessStats(channels: Float32Array[], sampleRate: number): Lou
   const tp = truePeakDb(channels);
   const shortTerm: number[] = [];
   for (let k = 30; k <= steps.length; k += 10) {
-    let z = 0;
-    for (let j = k - 30; j < k; j++) z += steps[j];
-    shortTerm.push(round(lufs(z / 30), 1));
+    shortTerm.push(round(lufs((prefix[k] - prefix[k - 30]) / 30), 1));
   }
   return {
     integratedLufs: round(integrated),
     truePeakDb: tp,
     samplePeakDb: round(toDb(peak)),
     lra: round(lra, 1),
-    shortTermMaxLufs: st.length ? round(st.reduce((a, b) => (b > a ? b : a), -Infinity), 1) : null,
-    momentaryMaxLufs: mom.length ? round(mom.reduce((a, b) => (b > a ? b : a), -Infinity), 1) : null,
+    shortTermMaxLufs: stCount ? round(stMax, 1) : null,
+    momentaryMaxLufs: momCount ? round(momMax, 1) : null,
     // Silence: keep the -Infinity sentinel instead of -Infinity - -Infinity = NaN.
     plr: round(Number.isFinite(integrated) ? tp - integrated : -Infinity, 1),
     crestDb: round(Number.isFinite(rms) ? toDb(peak) - rms : -Infinity, 1),

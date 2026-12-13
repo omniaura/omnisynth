@@ -7,7 +7,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { LookupAddress } from "node:dns";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
@@ -192,8 +192,61 @@ export function readCache(url: string, budget?: AssetFetchBudget, maxBytes = MAX
   }
 }
 
-function writeCache(url: string, entry: CacheEntry): void {
+/** Maximum cumulative size of the on-disk sample cache directory (2 GiB) before new cache writes are skipped. */
+export const MAX_DISK_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
+const diskCacheBytesByRoot = new Map<string, number>();
+
+function measureDiskCacheBytes(root: string): number {
+  let total = 0;
+  let hostDirs: string[];
+  try {
+    hostDirs = readdirSync(root);
+  } catch {
+    return 0;
+  }
+  for (const host of hostDirs) {
+    const dir = join(root, host);
+    let entries: string[];
+    try {
+      const dst = lstatSync(dir);
+      if (!dst.isDirectory() || dst.isSymbolicLink()) continue;
+      entries = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      try {
+        const st = lstatSync(join(dir, name));
+        if (st.isFile() && !st.isSymbolicLink()) total += st.size;
+      } catch {
+        /* ignore transient entry */
+      }
+    }
+  }
+  return total;
+}
+
+function getOrMeasureDiskCacheBytes(root: string): number {
+  const existing = diskCacheBytesByRoot.get(root);
+  if (existing !== undefined) return existing;
+  const measured = measureDiskCacheBytes(root);
+  diskCacheBytesByRoot.set(root, measured);
+  return measured;
+}
+
+function writeCache(url: string, entry: CacheEntry, maxDiskCacheBytes = MAX_DISK_CACHE_BYTES): void {
   const { dir, file, meta } = keyFor(url);
+  const root = resolve(cacheDir());
+  const metaJson = JSON.stringify({ url, status: entry.status, contentType: entry.contentType, fetchedAt: new Date().toISOString(), bytes: entry.body.length });
+  const writeBytes = entry.body.length + Buffer.byteLength(metaJson, "utf8");
+  let currentDiskBytes = getOrMeasureDiskCacheBytes(root);
+  if (currentDiskBytes + writeBytes > maxDiskCacheBytes) {
+    currentDiskBytes = measureDiskCacheBytes(root);
+    diskCacheBytesByRoot.set(root, currentDiskBytes);
+    if (currentDiskBytes + writeBytes > maxDiskCacheBytes) {
+      throw new PolicyError(`sample disk cache quota exceeded (${maxDiskCacheBytes} bytes); skipping cache write`);
+    }
+  }
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (!isSafeCacheDir(dir)) throw new PolicyError("refusing to write sample cache outside cache directory");
   const suffix = `${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
@@ -202,24 +255,36 @@ function writeCache(url: string, entry: CacheEntry): void {
   try {
     writeFileSync(tmp, entry.body, { flag: "wx", mode: 0o600 });
     renameSync(tmp, file);
-    writeFileSync(metaTmp, JSON.stringify({ url, status: entry.status, contentType: entry.contentType, fetchedAt: new Date().toISOString(), bytes: entry.body.length }), { flag: "wx", mode: 0o600 });
+    writeFileSync(metaTmp, metaJson, { flag: "wx", mode: 0o600 });
     renameSync(metaTmp, meta);
+    diskCacheBytesByRoot.set(root, currentDiskBytes + writeBytes);
   } catch (error) {
     rmSync(tmp, { force: true });
     rmSync(metaTmp, { force: true });
+    diskCacheBytesByRoot.set(root, measureDiskCacheBytes(root));
     throw error;
   }
 }
 
-function writeNegative(url: string, status: number): void {
+function writeNegative(url: string, status: number, maxDiskCacheBytes = MAX_DISK_CACHE_BYTES): void {
   const { dir } = keyFor(url);
+  const root = resolve(cacheDir());
+  const payload = JSON.stringify({ url, status, at: new Date().toISOString() });
+  const writeBytes = Buffer.byteLength(payload, "utf8");
+  let currentDiskBytes = getOrMeasureDiskCacheBytes(root);
+  if (currentDiskBytes + writeBytes > maxDiskCacheBytes) {
+    currentDiskBytes = measureDiskCacheBytes(root);
+    diskCacheBytesByRoot.set(root, currentDiskBytes);
+    if (currentDiskBytes + writeBytes > maxDiskCacheBytes) return;
+  }
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (!isSafeCacheDir(dir)) throw new PolicyError("refusing to write sample negative cache outside cache directory");
   const target = negativePath(url);
   const tmp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
-    writeFileSync(tmp, JSON.stringify({ url, status, at: new Date().toISOString() }), { flag: "wx", mode: 0o600 });
+    writeFileSync(tmp, payload, { flag: "wx", mode: 0o600 });
     renameSync(tmp, target);
+    diskCacheBytesByRoot.set(root, currentDiskBytes + writeBytes);
   } catch (error) {
     rmSync(tmp, { force: true });
     throw error;
@@ -261,6 +326,8 @@ export interface CachedFetchOptions {
   budget?: AssetFetchBudget;
   /** Optional AbortSignal to cancel queued or in-flight fetches. */
   signal?: AbortSignal;
+  /** Optional override for global sample disk cache quota in bytes (default MAX_DISK_CACHE_BYTES). */
+  maxDiskCacheBytes?: number;
   /** Optional DNS lookup override (for deterministic unit tests). */
   lookup?: (hostname: string) => Promise<LookupAddress[]>;
   /** Optional HTTP/HTTPS request function override (for deterministic unit tests). */
@@ -542,12 +609,32 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
     }
     // Acquire a network concurrency slot only after cache, negative-cache, and offline checks so
     // cached responses are never blocked by an active or saturated network fetch queue.
-    if (budget) releaseSlot = await budget.acquireSlot(opts.signal);
+    if (budget) {
+      releaseSlot = await budget.acquireSlot(opts.signal);
+      try {
+        budget.recordRequest();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "session asset fetch request limit exceeded";
+        recordStat(stats.failures, `${url} (${msg})`);
+        throw new PolicyError(msg);
+      }
+    }
     stats.misses++;
     let lastError: unknown;
+    const diskQuota = opts.maxDiskCacheBytes ?? MAX_DISK_CACHE_BYTES;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const res = await fetchPinnedAsset(url, opts);
+        if (budget && res.body.byteLength > 0) {
+          try {
+            budget.recordTotalBytes(res.body.byteLength);
+          } catch (err) {
+            if (res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
+            const msg = err instanceof Error ? err.message : "session asset fetch byte limit exceeded";
+            recordStat(stats.failures, `${url} (${msg})`);
+            throw new PolicyError(msg);
+          }
+        }
         if (res.status >= 200 && res.status < 300) {
           const entry: CacheEntry = {
             status: res.status,
@@ -556,7 +643,7 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
             release: makeRelease(res.reservedBytes),
           };
           try {
-            writeCache(url, entry);
+            writeCache(url, entry, diskQuota);
           } catch (error) {
             recordStat(stats.cacheWarnings, `${url}: ${error instanceof Error ? error.message : String(error)}`);
           }
@@ -583,9 +670,9 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
           continue;
         }
         recordStat(stats.failures, `${url} (HTTP ${res.status})`);
-        if (res.status === 404 || res.status === 410) {
+        if ((res.status === 404 || res.status === 410) && (!budget || budget.tryRecordNegativeWrite())) {
           try {
-            writeNegative(url, res.status);
+            writeNegative(url, res.status, diskQuota);
           } catch {
             /* best effort */
           }

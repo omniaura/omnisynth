@@ -14,7 +14,7 @@
  */
 import { integratedLoudness, limit, round, samplePeak, toDb } from "./dsp.ts";
 import { bassHarmonicSupport } from "./mixcheck.ts";
-import { applyFilters, biquad, type Biquad, butterworth, filtered, linkwitzRiley, loudnessStats, mono, peakFollower, rmsEnvelope, spectralFrames, thirdOctaveLtas, tilt, truePeakDb, REFERENCE_TILT } from "./spectrum.ts";
+import { applyFilters, biquad, type Biquad, butterworth, filtered, linkwitzRiley, loudnessStats, MAX_RMS_ENVELOPE_STEPS, mono, rmsEnvelope, spectralFrames, thirdOctaveLtas, tilt, truePeakDb, REFERENCE_TILT } from "./spectrum.ts";
 
 // ---------------------------------------------------------------- processors
 
@@ -67,11 +67,11 @@ export function monoBelow(channels: Float32Array[], sampleRate: number, hz: numb
   const [L, R] = channels;
   const side = new Float32Array(L.length);
   for (let i = 0; i < L.length; i++) side[i] = (L[i] - R[i]) / 2;
-  const hp = filtered(side, linkwitzRiley("highpass", hz, sampleRate));
+  applyFilters(side, linkwitzRiley("highpass", hz, sampleRate));
   for (let i = 0; i < L.length; i++) {
     const m = (L[i] + R[i]) / 2;
-    L[i] = m + hp[i];
-    R[i] = m - hp[i];
+    L[i] = m + side[i];
+    R[i] = m - side[i];
   }
 }
 
@@ -106,20 +106,38 @@ export function exciter(channels: Float32Array[], sampleRate: number, o: Exciter
   if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo <= 0 || hi <= lo) throw new Error("exciter requires 0 < lo < hi");
   const drive = Math.max(0, Math.min(1, o.amount ?? 0.5));
   const mixLevel = Math.max(0, Math.min(2, o.mix ?? 0.5));
-  const m = mono(channels);
+  const frames = channels[0]?.length ?? 0;
+  const envStep = Math.max(1, Math.round(0.001 * sampleRate));
+  if (Math.floor(frames / envStep) > MAX_RMS_ENVELOPE_STEPS) {
+    throw new Error(`audio duration exceeds maximum exciter analysis budget (${MAX_RMS_ENVELOPE_STEPS} ms)`);
+  }
+  // Avoid duplicating mono inputs and stream the peak follower in O(1) memory instead of holding 5x full buffers.
+  const m = channels.length === 1 ? channels[0] : mono(channels);
   const band = filtered(m, [...butterworth("highpass", from, sampleRate, 2), ...butterworth("lowpass", to, sampleRate, 4)]);
   // Envelope: instant-attack peak follower whose release spans the lowest period. It must not
   // lag the attack: a late envelope pins u at ±1 and the polynomials emit a square-wave burst.
-  const smooth = peakFollower(band, sampleRate, Math.max(25, Math.min(2000, 2000 / from)));
+  const releaseMs = Math.max(25, Math.min(2000, 2000 / from));
+  const rel = Math.exp(-1000 / (releaseMs * sampleRate));
+  let peakEnv = 0;
+  let envState = 0;
+  for (let i = 0; i < band.length; i++) {
+    const a = Math.abs(band[i]);
+    envState = a > envState ? a : envState * rel;
+    if (envState > peakEnv) peakEnv = envState;
+  }
   const w = [0, 0, 1, 0.35 + 0.65 * drive, 0.6 * drive, 0.4 * drive];
   const h = new Float32Array(m.length);
-  let peakEnv = 0;
-  for (let i = 0; i < smooth.length; i++) peakEnv = Math.max(peakEnv, smooth[i]);
   const gate = peakEnv * 1e-3;
+  envState = 0;
+  let eb = 0;
   for (let i = 0; i < m.length; i++) {
-    const e = Math.max(smooth[i], Math.abs(band[i]));
+    const bv = band[i];
+    eb += bv * bv;
+    const a = Math.abs(bv);
+    envState = a > envState ? a : envState * rel;
+    const e = Math.max(envState, a);
     if (e <= gate) continue;
-    const u = Math.max(-1, Math.min(1, band[i] / e));
+    const u = Math.max(-1, Math.min(1, bv / e));
     // Chebyshev T_n(u) = cos(n·acos u); with u = sin θ these are pure harmonics.
     const t2 = 2 * u * u - 1;
     const t3 = 4 * u * u * u - 3 * u;
@@ -149,12 +167,8 @@ export function exciter(channels: Float32Array[], sampleRate: number, o: Exciter
     h.fill(0, h.length - shift);
   }
   // Level: harmonics at `mix` × the source band's RMS.
-  let eb = 0;
   let eh = 0;
-  for (let i = 0; i < m.length; i++) {
-    eb += band[i] * band[i];
-    eh += h[i] * h[i];
-  }
+  for (let i = 0; i < h.length; i++) eh += h[i] * h[i];
   if (eb <= 0 || eh <= 0 || mixLevel === 0) return { addedDb: -Infinity, sourceDb: round(toDb(Math.sqrt(eb / Math.max(1, m.length)))) };
   const g = mixLevel * Math.sqrt(eb / eh);
   for (let i = 0; i < h.length; i++) h[i] *= g;
@@ -211,25 +225,99 @@ export function truePeakLimit(channels: Float32Array[], sampleRate: number, ceil
   return { limiterDb: round(limiterDb, 2), truePeakDb: tp };
 }
 
-/** 4-band Linkwitz-Riley split (120 Hz, 2 kHz, 5 kHz) for a single channel with in-place allpass compensation. */
-function split4Channel(c: Float32Array, sampleRate: number, scratch: Float32Array): [Float32Array, Float32Array, Float32Array, Float32Array] {
+/** Stateful biquad cascade for O(blockSize) streaming Linkwitz-Riley splitting. */
+interface StatefulCascade {
+  filters: Biquad[];
+  z1: Float64Array;
+  z2: Float64Array;
+}
+
+function makeCascade(filters: Biquad[]): StatefulCascade {
+  return { filters, z1: new Float64Array(filters.length), z2: new Float64Array(filters.length) };
+}
+
+function runCascade(x: Float32Array, len: number, c: StatefulCascade): void {
+  const { filters, z1, z2 } = c;
+  for (let k = 0; k < filters.length; k++) {
+    const f = filters[k];
+    let s1 = z1[k];
+    let s2 = z2[k];
+    for (let i = 0; i < len; i++) {
+      const v = x[i];
+      const y = f.b0 * v + s1;
+      s1 = f.b1 * v - f.a1 * y + s2;
+      s2 = f.b2 * v - f.a2 * y;
+      x[i] = y;
+    }
+    z1[k] = s1;
+    z2[k] = s2;
+  }
+}
+
+const SPLIT4_BLOCK_SAMPLES = 65536;
+
+interface Split4State {
+  lp0: StatefulCascade;
+  hp0: StatefulCascade;
+  lp1: StatefulCascade;
+  hp1: StatefulCascade;
+  lp2: StatefulCascade;
+  hp2: StatefulCascade;
+  apLow1Lp: StatefulCascade;
+  apLow1Hp: StatefulCascade;
+  apLow2Lp: StatefulCascade;
+  apLow2Hp: StatefulCascade;
+  apMid2Lp: StatefulCascade;
+  apMid2Hp: StatefulCascade;
+}
+
+function createSplit4State(sampleRate: number): Split4State {
   const xs = [120, 2000, 5000];
-  const apInPlace = (x: Float32Array, hz: number) => {
-    scratch.set(x);
-    applyFilters(scratch, linkwitzRiley("highpass", hz, sampleRate));
-    applyFilters(x, linkwitzRiley("lowpass", hz, sampleRate));
-    for (let i = 0; i < x.length; i++) x[i] += scratch[i];
+  return {
+    lp0: makeCascade(linkwitzRiley("lowpass", xs[0], sampleRate)),
+    hp0: makeCascade(linkwitzRiley("highpass", xs[0], sampleRate)),
+    lp1: makeCascade(linkwitzRiley("lowpass", xs[1], sampleRate)),
+    hp1: makeCascade(linkwitzRiley("highpass", xs[1], sampleRate)),
+    lp2: makeCascade(linkwitzRiley("lowpass", xs[2], sampleRate)),
+    hp2: makeCascade(linkwitzRiley("highpass", xs[2], sampleRate)),
+    apLow1Lp: makeCascade(linkwitzRiley("lowpass", xs[1], sampleRate)),
+    apLow1Hp: makeCascade(linkwitzRiley("highpass", xs[1], sampleRate)),
+    apLow2Lp: makeCascade(linkwitzRiley("lowpass", xs[2], sampleRate)),
+    apLow2Hp: makeCascade(linkwitzRiley("highpass", xs[2], sampleRate)),
+    apMid2Lp: makeCascade(linkwitzRiley("lowpass", xs[2], sampleRate)),
+    apMid2Hp: makeCascade(linkwitzRiley("highpass", xs[2], sampleRate)),
   };
-  const low = filtered(c, linkwitzRiley("lowpass", xs[0], sampleRate));
-  const rest = filtered(c, linkwitzRiley("highpass", xs[0], sampleRate));
-  const mid = filtered(rest, linkwitzRiley("lowpass", xs[1], sampleRate));
-  applyFilters(rest, linkwitzRiley("highpass", xs[1], sampleRate));
-  const pres = filtered(rest, linkwitzRiley("lowpass", xs[2], sampleRate));
-  applyFilters(rest, linkwitzRiley("highpass", xs[2], sampleRate));
-  apInPlace(low, xs[1]);
-  apInPlace(low, xs[2]);
-  apInPlace(mid, xs[2]);
-  return [low, mid, pres, rest];
+}
+
+function split4Block(
+  src: Float32Array,
+  len: number,
+  state: Split4State,
+  low: Float32Array,
+  mid: Float32Array,
+  pres: Float32Array,
+  rest: Float32Array,
+  scratch: Float32Array,
+): void {
+  const apBlock = (x: Float32Array, lp: StatefulCascade, hp: StatefulCascade) => {
+    scratch.set(x.subarray(0, len));
+    runCascade(scratch, len, hp);
+    runCascade(x, len, lp);
+    for (let i = 0; i < len; i++) x[i] += scratch[i];
+  };
+  low.set(src.subarray(0, len));
+  rest.set(src.subarray(0, len));
+  runCascade(low, len, state.lp0);
+  runCascade(rest, len, state.hp0);
+  mid.set(rest.subarray(0, len));
+  runCascade(mid, len, state.lp1);
+  runCascade(rest, len, state.hp1);
+  pres.set(rest.subarray(0, len));
+  runCascade(pres, len, state.lp2);
+  runCascade(rest, len, state.hp2);
+  apBlock(low, state.apLow1Lp, state.apLow1Hp);
+  apBlock(low, state.apLow2Lp, state.apLow2Hp);
+  apBlock(mid, state.apMid2Lp, state.apMid2Hp);
 }
 
 /** Per-band gain, one value per control step, so the same gain can be applied to stems. */
@@ -238,9 +326,22 @@ export interface BandGains {
   gains: Float32Array[];
 }
 
-function applyStepGainsChannel(c: Float32Array, gains: Float32Array, step: number): void {
-  const last = gains.length - 1;
-  for (let i = 0; i < c.length; i++) c[i] *= gains[Math.min(last, Math.floor(i / step))];
+/** Compute an RMS envelope over `winSteps` control steps from per-step mean-square prefix sums. */
+function rmsFromStepPrefix(prefix: Float64Array, frames: number, step: number, winMs: number, sampleRate: number): Float32Array {
+  const count = Math.floor(frames / step);
+  const out = new Float32Array(count);
+  const winSamples = Math.max(1, Math.round((winMs / 1000) * sampleRate));
+  const winSteps = Math.max(1, Math.round(winSamples / step));
+  const totalSteps = prefix.length - 1;
+  for (let s = 0; s < count; s++) {
+    const startSample = s * step;
+    const endStep = Math.min(totalSteps, s + winSteps);
+    const endSample = Math.min(frames, endStep * step);
+    const span = Math.max(1, endSample - startSample);
+    const sumSq = Math.max(0, prefix[endStep] - prefix[s]);
+    out[s] = Math.sqrt(sumSq / span);
+  }
+  return out;
 }
 
 /**
@@ -248,15 +349,15 @@ function applyStepGainsChannel(c: Float32Array, gains: Float32Array, step: numbe
  * by more than `aboveDb`: peaks get tamed, but a quiet intro and a loud drop keep their
  * difference (loudness range survives). 5 ms control steps, smoothed attack/release.
  */
-function peakCompressGains(m: Float32Array, sampleRate: number, step: number, o: { ratio: number; aboveDb: number; maxGrDb: number; attackMs: number; releaseMs: number }): { gains: Float32Array; maxGr: number } {
+function peakCompressGainsFromPrefix(prefix: Float64Array, frames: number, sampleRate: number, step: number, o: { ratio: number; aboveDb: number; maxGrDb: number; attackMs: number; releaseMs: number }): { gains: Float32Array; maxGr: number } {
   const stepMs = (step / sampleRate) * 1000;
-  const fast = rmsEnvelope(m, sampleRate, stepMs, 15);
-  const slow = rmsEnvelope(m, sampleRate, stepMs, 2000);
+  const fast = rmsFromStepPrefix(prefix, frames, step, 15, sampleRate);
+  const slow = rmsFromStepPrefix(prefix, frames, step, 2000, sampleRate);
   const att = Math.exp(-stepMs / o.attackMs);
   const rel = Math.exp(-stepMs / o.releaseMs);
   // Center the slow window on each step (rmsEnvelope's window starts at the step).
   const lag = Math.round(1000 / stepMs);
-  const n = Math.ceil(m.length / step);
+  const n = Math.ceil(frames / step);
   const gains = new Float32Array(n);
   let gr = 0;
   let maxGr = 0;
@@ -289,37 +390,87 @@ export interface MultibandReport {
  */
 export function multiband(channels: Float32Array[], sampleRate: number, o: { ratio?: number; deharshDb?: number; deharshDepth?: number; maxGrDb?: number } = {}): MultibandReport & { bandGains: BandGains } {
   const frames = channels[0]?.length ?? 0;
-  const scratch = new Float32Array(frames);
-  // Linkwitz-Riley filtering is linear, so splitting the mono sum once gives the exact same
-  // control envelopes as mono(split4(channels)) without holding 4x buffers for every channel.
-  const m = channels.length === 1 ? channels[0] : mono(channels);
-  let monoBands: [Float32Array, Float32Array, Float32Array, Float32Array] | undefined = split4Channel(m, sampleRate, scratch);
-  const ratio = o.ratio ?? 1.6;
   const step = Math.max(1, Math.round(0.005 * sampleRate));
+  const stepCount = Math.ceil(frames / step);
+  if (stepCount > MAX_RMS_ENVELOPE_STEPS) {
+    throw new Error(`audio duration exceeds maximum multiband analysis budget (${MAX_RMS_ENVELOPE_STEPS} steps)`);
+  }
+  // Stream the mono sum through the 4-band Linkwitz-Riley split in 65,536-sample blocks
+  // (O(blockSize) auxiliary memory instead of holding 5x full-channel buffers in RAM).
+  const prefixes = [
+    new Float64Array(stepCount + 1),
+    new Float64Array(stepCount + 1),
+    new Float64Array(stepCount + 1),
+    new Float64Array(stepCount + 1),
+  ];
+  const blockSize = Math.min(SPLIT4_BLOCK_SAMPLES, Math.max(1, frames));
+  const srcBlock = new Float32Array(blockSize);
+  const low = new Float32Array(blockSize);
+  const mid = new Float32Array(blockSize);
+  const pres = new Float32Array(blockSize);
+  const rest = new Float32Array(blockSize);
+  const scratch = new Float32Array(blockSize);
+  const state = createSplit4State(sampleRate);
+  const chCount = channels.length;
+  const invCh = chCount > 0 ? 1 / chCount : 1;
+  for (let off = 0; off < frames; off += blockSize) {
+    const len = Math.min(blockSize, frames - off);
+    if (chCount === 1) {
+      srcBlock.set(channels[0].subarray(off, off + len));
+    } else {
+      for (let i = 0; i < len; i++) {
+        let sum = 0;
+        for (let c = 0; c < chCount; c++) sum += channels[c][off + i];
+        srcBlock[i] = sum * invCh;
+      }
+    }
+    split4Block(srcBlock, len, state, low, mid, pres, rest, scratch);
+    for (let i = 0; i < len; i++) {
+      const sIdx = Math.floor((off + i) / step) + 1;
+      prefixes[0][sIdx] += low[i] * low[i];
+      prefixes[1][sIdx] += mid[i] * mid[i];
+      prefixes[2][sIdx] += pres[i] * pres[i];
+      prefixes[3][sIdx] += rest[i] * rest[i];
+    }
+  }
+  for (let k = 0; k < 4; k++) {
+    const p = prefixes[k];
+    for (let s = 1; s < p.length; s++) p[s] += p[s - 1];
+  }
+  const ratio = o.ratio ?? 1.6;
   const red: number[] = [];
   const gains: Float32Array[] = [];
   for (const k of [0, 1, 3]) {
-    const r = peakCompressGains(monoBands[k], sampleRate, step, { ratio, aboveDb: 6, maxGrDb: o.maxGrDb ?? 3, attackMs: k === 0 ? 20 : 8, releaseMs: k === 0 ? 200 : 120 });
+    const r = peakCompressGainsFromPrefix(prefixes[k], frames, sampleRate, step, { ratio, aboveDb: 6, maxGrDb: o.maxGrDb ?? 3, attackMs: k === 0 ? 20 : 8, releaseMs: k === 0 ? 200 : 120 });
     gains[k] = r.gains;
     red[k] = r.maxGr;
   }
   // Keyed de-harsh: presence vs mid envelopes.
   const stepMs = (step / sampleRate) * 1000;
-  const pEnv = rmsEnvelope(monoBands[2], sampleRate, stepMs, 30);
-  const mEnv = rmsEnvelope(monoBands[1], sampleRate, stepMs, 30);
-  const diff = Array.from(pEnv, (p, i) => (p > 1e-7 && mEnv[i] > 1e-7 ? toDb(p) - toDb(mEnv[i]) : -60));
-  const usual = [...diff].filter((d) => d > -59).sort((a, b) => a - b);
+  const pEnv = rmsFromStepPrefix(prefixes[2], frames, step, 30, sampleRate);
+  const mEnv = rmsFromStepPrefix(prefixes[1], frames, step, 30, sampleRate);
+  const diff = new Float64Array(pEnv.length);
+  let usualCount = 0;
+  for (let i = 0; i < pEnv.length; i++) {
+    const d = pEnv[i] > 1e-7 && mEnv[i] > 1e-7 ? toDb(pEnv[i]) - toDb(mEnv[i]) : -60;
+    diff[i] = d;
+    if (d > -59) usualCount++;
+  }
+  const usual = new Float64Array(usualCount);
+  let ui = 0;
+  for (let i = 0; i < diff.length; i++) if (diff[i] > -59) usual[ui++] = diff[i];
+  usual.sort();
   const typical = usual.length ? usual[Math.floor(usual.length * 0.5)] : 0;
   const allow = o.deharshDb ?? 3;
   const depth = o.deharshDepth ?? 4;
-  const n = Math.ceil(frames / step);
+  const n = stepCount;
   const pg = new Float32Array(n);
   let gr = 0;
   let maxGr = 0;
   const att = Math.exp(-stepMs / 5);
   const rel = Math.exp(-stepMs / 80);
   for (let s = 0; s < n; s++) {
-    const over = (diff[s] ?? -60) - (typical + allow);
+    const over = (s < diff.length ? diff[s] : -60) - (typical + allow);
     const target = over > 0 ? Math.min(depth, over * 0.7) : 0;
     gr = target > gr ? att * gr + (1 - att) * target : rel * gr + (1 - rel) * target;
     maxGr = Math.max(maxGr, gr);
@@ -328,26 +479,44 @@ export function multiband(channels: Float32Array[], sampleRate: number, o: { rat
   gains[2] = pg;
   red[2] = maxGr;
   const bandGains = { stepSamples: step, gains };
-  if (channels.length === 1) {
-    for (let k = 0; k < 4; k++) applyStepGainsChannel(monoBands[k], gains[k], step);
-    const out = channels[0];
-    for (let i = 0; i < out.length; i++) out[i] = monoBands[0][i] + monoBands[1][i] + monoBands[2][i] + monoBands[3][i];
-  } else {
-    monoBands = undefined;
-    applyBandGains(channels, sampleRate, bandGains, scratch);
-  }
+  applyBandGains(channels, sampleRate, bandGains);
   return { lowDb: round(red[0], 1), midDb: round(red[1], 1), presenceDb: round(red[2], 1), highDb: round(red[3], 1), bandGains };
 }
 
-/** Split, apply the recorded per-band gain curves, and sum back, in place (one channel at a time). */
-export function applyBandGains(channels: Float32Array[], sampleRate: number, g: BandGains, scratchBuf?: Float32Array): void {
+/** Split, apply the recorded per-band gain curves, and sum back, in place (streaming O(blockSize) per channel). */
+export function applyBandGains(channels: Float32Array[], sampleRate: number, g: BandGains): void {
   const frames = channels[0]?.length ?? 0;
-  const scratch = scratchBuf && scratchBuf.length === frames ? scratchBuf : new Float32Array(frames);
+  if (frames === 0) return;
+  const blockSize = Math.min(SPLIT4_BLOCK_SAMPLES, frames);
+  const low = new Float32Array(blockSize);
+  const mid = new Float32Array(blockSize);
+  const pres = new Float32Array(blockSize);
+  const rest = new Float32Array(blockSize);
+  const scratch = new Float32Array(blockSize);
+  const step = g.stepSamples;
+  const g0 = g.gains[0];
+  const g1 = g.gains[1];
+  const g2 = g.gains[2];
+  const g3 = g.gains[3];
+  const last0 = g0.length - 1;
+  const last1 = g1.length - 1;
+  const last2 = g2.length - 1;
+  const last3 = g3.length - 1;
   for (let ch = 0; ch < channels.length; ch++) {
     const out = channels[ch];
-    const bands = split4Channel(out, sampleRate, scratch);
-    for (let k = 0; k < 4; k++) applyStepGainsChannel(bands[k], g.gains[k], g.stepSamples);
-    for (let i = 0; i < out.length; i++) out[i] = bands[0][i] + bands[1][i] + bands[2][i] + bands[3][i];
+    const state = createSplit4State(sampleRate);
+    for (let off = 0; off < frames; off += blockSize) {
+      const len = Math.min(blockSize, frames - off);
+      split4Block(out.subarray(off, off + len), len, state, low, mid, pres, rest, scratch);
+      for (let i = 0; i < len; i++) {
+        const s = Math.floor((off + i) / step);
+        out[off + i] =
+          low[i] * g0[s < last0 ? s : last0] +
+          mid[i] * g1[s < last1 ? s : last1] +
+          pres[i] * g2[s < last2 ? s : last2] +
+          rest[i] * g3[s < last3 ? s : last3];
+      }
+    }
   }
 }
 

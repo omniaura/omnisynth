@@ -415,7 +415,38 @@ export function validateCustomBaseUrl(raw: unknown): string {
 export const MAX_DEEP_LINK_URL_BYTES = 16 * 1024;
 export const MAX_DEEP_LINK_PROMPT_CHARS = 4000;
 export const MAX_DEEP_LINK_SOURCE_CHARS = 120;
-export const MAX_PENDING_GENERATE = 16;
+export const MAX_PENDING_GENERATE = 4;
+export const DEEP_LINK_MIN_INTERVAL_MS = 2000;
+export const DEEP_LINK_MAX_PER_MINUTE = 10;
+
+export interface DeepLinkRateLimiter {
+  allow(now?: number): boolean;
+}
+
+/**
+ * Rate-limit external `omnisynth://generate` deep links so repeated triggers from an
+ * untrusted web page or local process cannot flood focus/consent dialogs on a loaded window.
+ */
+export function createDeepLinkRateLimiter(opts: {
+  minIntervalMs?: number;
+  maxPerMinute?: number;
+} = {}): DeepLinkRateLimiter {
+  const minIntervalMs = Math.max(0, opts.minIntervalMs ?? DEEP_LINK_MIN_INTERVAL_MS);
+  const maxPerMinute = Math.max(1, opts.maxPerMinute ?? DEEP_LINK_MAX_PER_MINUTE);
+  let lastAcceptedAt = -Infinity;
+  const recent: number[] = [];
+  return {
+    allow(now = Date.now()): boolean {
+      if (now - lastAcceptedAt < minIntervalMs) return false;
+      const cutoff = now - 60_000;
+      while (recent.length > 0 && recent[0] <= cutoff) recent.shift();
+      if (recent.length >= maxPerMinute) return false;
+      lastAcceptedAt = now;
+      recent.push(now);
+      return true;
+    },
+  };
+}
 
 export interface ParsedGenerateDeepLink {
   prompt: string;

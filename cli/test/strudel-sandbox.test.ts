@@ -25,7 +25,9 @@ import {
   MAX_STRUDEL_SOUNDMAP_ENTRIES,
   MAX_STRUDEL_SYNTH_PARTIALS,
   MAX_STRUDEL_UNISON,
+  MAX_STRUDEL_VOICE_DURATION_SECONDS,
   MAX_STRUDEL_ZZFX_SECONDS,
+  MIN_STRUDEL_CPS,
   guardSuperdoughAdjustLength,
   hardenSuperdoughSoundMap,
   lockSandboxBuiltins,
@@ -1801,4 +1803,89 @@ test("wrapStrudelAliasBank enforces http(s) URL schemes and wrapStrudelSamples r
     assert.throws(() => wrappedSamples(badShabda), /invalid/i, `samples() must reject malformed ${badShabda}`);
   }
   assert.equal(sampleCalled, 0);
+});
+
+test("Strudel sandbox blocks controls/createParam, seals core prototypes with silent-write REPL slots, enforces MIN_STRUDEL_CPS & envelope clamps, and captures trusted voice handles", async () => {
+  // 1. `controls`, `createParam`, and `createParams` are blocked.
+  const blocked = new Set(BLOCKED_STRUDEL_GLOBALS);
+  for (const name of ["controls", "createParam", "createParams"]) {
+    assert.ok(blocked.has(name), `BLOCKED_STRUDEL_GLOBALS must include ${name}`);
+  }
+
+  // 2. Sealing Pattern.prototype + core prototypes locks existing methods while supporting silent-write REPL slots.
+  class MockPattern {
+    withValue() { return this; }
+    p() { return this; }
+    q() { return this; }
+  }
+  class MockState {
+    setControls() { return this; }
+  }
+  const origHush = () => "real-hush";
+  const mockMirror: Record<string, unknown> = { hush: origHush };
+  const mockTarget: Record<string, unknown> = {
+    controls: { registerControl: () => {} },
+    createParam: () => {},
+    createParams: () => {},
+    hush: origHush,
+    strudelScope: mockMirror,
+    State: MockState,
+  };
+  lockdownStrudelScope({
+    target: mockTarget,
+    patternProto: MockPattern.prototype as unknown as Record<string, unknown>,
+    sealPatternProto: true,
+    silentWritePatternMethods: ["p", "q"],
+    silentWriteGlobals: ["hush"],
+  });
+  assert.equal(mockTarget.controls, undefined);
+  assert.equal(mockTarget.createParam, undefined);
+  assert.equal(mockTarget.createParams, undefined);
+  assert.throws(() => { (MockPattern.prototype as unknown as Record<string, unknown>).withValue = () => "evil"; }, TypeError);
+  assert.throws(() => { (MockPattern.prototype as unknown as Record<string, unknown>).injected = 1; }, TypeError);
+  assert.throws(() => { (MockState.prototype as unknown as Record<string, unknown>).setControls = () => "evil"; }, TypeError);
+  // Silent-write slots absorb strict-mode REPL reassignments without throwing OR replacing the captured function.
+  (MockPattern.prototype as unknown as Record<string, unknown>).p = () => "hijacked";
+  assert.notEqual(((MockPattern.prototype as unknown as Record<string, () => unknown>).p)(), "hijacked");
+  mockTarget.hush = () => "hijacked";
+  assert.equal((mockTarget.hush as () => string)(), "real-hush");
+  mockMirror.hush = () => "hijacked-mirror";
+  assert.equal((mockMirror.hush as () => string)(), "real-hush", "strudelScope mirror must also keep silent-write global locked");
+  assert.throws(() => Object.defineProperty(mockTarget, "hush", { value: () => {}, configurable: false }), TypeError);
+
+  // 3. MIN_STRUDEL_CPS rejects near-zero tempo and non-ZZFX attack/decay/duration are clamped.
+  const tinyCpsRes = materializeGuardedStrudelHaps(
+    [{ whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine", cps: 1e-9 } }],
+    { maxHaps: 16, maxCps: 32 },
+  );
+  assert.equal(tinyCpsRes.ok, false);
+  const okCpsRes = materializeGuardedStrudelHaps(
+    [{ whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, hasOnset: () => true, value: { s: "sine", cps: MIN_STRUDEL_CPS } }],
+    { maxHaps: 16, maxCps: 32 },
+  );
+  assert.equal(okCpsRes.ok, true);
+  const clamped = sanitizeStrudelHapValue({ s: "sine", attack: 1e9, decay: 1e9, duration: 1e9 });
+  assert.equal(clamped.attack, MAX_STRUDEL_RELEASE_SECONDS);
+  assert.equal(clamped.decay, MAX_STRUDEL_RELEASE_SECONDS);
+  assert.equal(clamped.duration, MAX_STRUDEL_VOICE_DURATION_SECONDS);
+
+  // 4. hardenSuperdoughSoundMap onVoiceHandle captures genuine sync/async onTrigger handles only.
+  const handles: unknown[] = [];
+  const syncHandle = { node: { kind: "sync" }, stop() {} };
+  const asyncHandle = { node: { kind: "async" }, stop() {} };
+  let smStore: Record<string, unknown> = {
+    bd: { onTrigger: () => syncHandle, data: { type: "sample" } },
+    pad: { onTrigger: async () => asyncHandle, data: { type: "sample" } },
+  };
+  const sm = {
+    lc: 0,
+    get: () => smStore,
+    set(next: Record<string, unknown>) { smStore = next; },
+  };
+  hardenSuperdoughSoundMap(sm, { onVoiceHandle: (h) => handles.push(h) });
+  // Unrelated WeakRef creation does not affect trusted handle capture.
+  new WeakRef({ stop() {} });
+  (smStore.bd as { onTrigger: (t: number, v: Record<string, unknown>) => unknown }).onTrigger(0, { s: "bd" });
+  await (smStore.pad as { onTrigger: (t: number, v: Record<string, unknown>) => Promise<unknown> }).onTrigger(0, { s: "pad" });
+  assert.deepEqual(handles, [syncHandle, asyncHandle]);
 });

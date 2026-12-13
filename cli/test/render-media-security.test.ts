@@ -35,7 +35,7 @@ import {
   withWatchdog,
 } from "../render.ts";
 import { resolveBanks } from "../samples.ts";
-import { butterworthQs, loudnessStats, windowGrid } from "../spectrum.ts";
+import { butterworthQs, detectOnsets, loudnessStats, MAX_RMS_ENVELOPE_STEPS, rmsEnvelope, windowGrid } from "../spectrum.ts";
 import { decodeWav, encodeWav } from "../wav.ts";
 
 function makeTempDir(prefix: string): string {
@@ -1794,4 +1794,42 @@ test("streaming DSP/master memory bounds, windowGrid min bar duration, maskingRu
   estimateTempo(multiCh, hiSr);
   const tempoMs = performance.now() - tTempo0;
   assert.ok(tempoMs < 2000, `estimateTempo on 768 kHz 16-ch audio must stay bounded (took ${tempoMs.toFixed(1)} ms)`);
+});
+
+test("low-sample-rate WAV K-weighting stays finite, rmsEnvelope/detectOnsets/doubledTransients stay bounded, and sounds/toneInstruments use withWatchdog", () => {
+  // 1. BS.1770 K-weighting remains strictly stable (no Infinity/NaN pole divergence) at 1000..3363 Hz.
+  for (const lowSr of [1000, 1682, 2000, 3363]) {
+    const tone = Float32Array.from({ length: lowSr * 2 }, (_, i) => 0.3 * Math.sin((2 * Math.PI * 200 * i) / lowSr));
+    const lufs = integratedLoudness([tone], lowSr);
+    assert.ok(Number.isFinite(lufs), `integratedLoudness at ${lowSr} Hz must be finite (got ${lufs})`);
+    assert.ok(lufs > -30 && lufs < 0, `integratedLoudness at ${lowSr} Hz out of expected range (${lufs})`);
+  }
+
+  // 2. rmsEnvelope rejects multi-hour durations exceeding MAX_RMS_ENVELOPE_STEPS without allocating huge Float32Arrays.
+  const fakeHuge = { length: MAX_RMS_ENVELOPE_STEPS + 10 } as unknown as Float32Array;
+  assert.throws(() => rmsEnvelope(fakeHuge, 1000, 1, 2), /exceeds maximum envelope analysis budget/i);
+
+  // 3. detectOnsets caps onset records at maxOnsets and mixcheck's doubledTransients stays O(N) on dense pulses.
+  const denseSr = 4000;
+  const denseSec = 20;
+  const dense = new Float32Array(denseSr * denseSec);
+  // Alternating 4 ms bursts every 8 ms -> ~2,500 onsets in 20 s.
+  for (let i = 0; i < dense.length; i++) {
+    const ms = Math.floor((i * 1000) / denseSr);
+    dense[i] = ms % 8 < 4 ? (i % 2 === 0 ? 0.5 : -0.5) : 0;
+  }
+  const capped = detectOnsets(dense, denseSr, { jump: true, minRiseDb: 4, refractoryMs: 3, maxOnsets: 50 });
+  assert.equal(capped.length, 50, "detectOnsets must stop collecting at maxOnsets");
+  const tMc0 = performance.now();
+  const rep = mixcheck({ name: "dense", path: "dense.wav", channels: [dense], sampleRate: denseSr }, { windowSec: 1 });
+  const mcMs = performance.now() - tMc0;
+  assert.equal(rep.ok, true, "mixcheck on dense transient audio must succeed cleanly");
+  assert.ok(mcMs < 2000, `mixcheck doubledTransients O(1) histogram must stay fast (took ${mcMs.toFixed(1)} ms)`);
+
+  // 4. Verify `sounds` and `toneInstruments` RPC call sites are wrapped in withWatchdog.
+  const mainSrc = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
+  const composeSrc = readFileSync(new URL("../compose.ts", import.meta.url), "utf8");
+  assert.match(mainSrc, /withWatchdog\(invokeRender\(host\.page,\s*"listSounds"/);
+  assert.match(mainSrc, /withWatchdog\(invokeRender\(host\.page,\s*"toneInstruments"/);
+  assert.match(composeSrc, /withWatchdog\(invokeRender\(host\.page,\s*"toneInstruments"/);
 });

@@ -30,6 +30,7 @@ const _Error = Error;
 const _TypeError = TypeError;
 const _RangeError = RangeError;
 const _String = String;
+const _StringSlice = String.prototype.slice;
 const _Number = Number;
 const _isFinite = Number.isFinite;
 
@@ -48,6 +49,10 @@ const MAX_HYDRA_GLSL_CHARS = 16_384;
 const MAX_HYDRA_RENDER_GLSL_CHARS = 131_072;
 const MAX_HYDRA_RENDER_UNIFORMS = 256;
 const MAX_HYDRA_INPUT_DEFAULT_STR = 64;
+const MAX_HYDRA_GRAPH_VISITS = 256;
+const MAX_HYDRA_GRAPH_DEPTH = 16;
+const MAX_HYDRA_USER_ARGS = 32;
+const MAX_HYDRA_UNIFORM_ARRAY_LEN = 16;
 
 export const BLOCKED_SYNTH_KEYS: ReadonlySet<string> = new _Set(["screencap", "loadScript", "tick"]);
 
@@ -136,14 +141,22 @@ const deepFreezeTransform = (t: unknown): void => {
   _ObjectFreeze(t);
 };
 
-const sweepExtraOwnKeys = (target: object | null | undefined, keep: Set<string>): void => {
-  if (!target || typeof target !== "object") return;
+const sweepExtraOwnKeys = (target: object | null | undefined, keep: Set<string>): string[] => {
+  const pinned: string[] = [];
+  if (!target || typeof target !== "object") return pinned;
   const keys = _ObjectGetOwnPropertyNames(target);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
     if (_ReflectApply(_SetHas, keep, [k]) as boolean) continue;
-    _ReflectDeleteProperty(target, k);
+    let deleted = false;
+    try {
+      deleted = _ReflectDeleteProperty(target, k);
+    } catch {
+      deleted = false;
+    }
+    if (!deleted) pinned[pinned.length] = k;
   }
+  return pinned;
 };
 
 export function hardenHydraRuntime(
@@ -337,10 +350,14 @@ export function hardenHydraRuntime(
     const canvasesDesc = _ObjectGetOwnPropertyDescriptor(srcObj, "canvases");
     if (!canvasesDesc || canvasesDesc.configurable !== false) {
       _ObjectDefineProperty(srcObj, "canvases", {
-        value: cleanCanvases,
-        writable: false,
         configurable: false,
         enumerable: canvasesDesc?.enumerable ?? true,
+        get(this: object) {
+          return _ReflectApply(_WeakMapGet, sourceCanvasesMap, [this]);
+        },
+        set() {
+          /* ignore external reassignment of source.canvases */
+        },
       });
     }
     for (const [field, map, coerce] of [
@@ -373,6 +390,7 @@ export function hardenHydraRuntime(
   const validOutputs = new _WeakSet<object>();
   const outputDrawFns = new _WeakMap<object, (props?: unknown) => unknown>();
   const outputPingPong = new _WeakMap<object, 0 | 1>();
+  const outputDefaultUniformValues = new _WeakMap<object, Set<unknown>>();
   let allowedOutputTarget: object | null = null;
   let activeRenderTarget: object | null = null;
   for (let i = 0; i < 4; i++) {
@@ -382,6 +400,13 @@ export function hardenHydraRuntime(
     const initialDraw = typeof outObj.draw === "function" ? (outObj.draw as (props?: unknown) => unknown) : () => {};
     _ReflectApply(_WeakMapSet, outputDrawFns, [outObj, initialDraw]);
     _ReflectApply(_WeakMapSet, outputPingPong, [outObj, outObj.pingPongIndex ? 1 : 0]);
+    const allowedUniformObjs = new _Set<unknown>();
+    if (outObj.uniforms && typeof outObj.uniforms === "object") {
+      for (const uk of _ObjectKeys(outObj.uniforms as Record<string, unknown>)) {
+        _ReflectApply(_SetAdd, allowedUniformObjs, [(outObj.uniforms as Record<string, unknown>)[uk]]);
+      }
+    }
+    _ReflectApply(_WeakMapSet, outputDefaultUniformValues, [outObj, allowedUniformObjs]);
     const drawDesc = _ObjectGetOwnPropertyDescriptor(outObj, "draw");
     if (!drawDesc || drawDesc.configurable !== false) {
       _ObjectDefineProperty(outObj, "draw", {
@@ -438,10 +463,46 @@ export function hardenHydraRuntime(
     }
     if (outObj.attributes && typeof outObj.attributes === "object") _ObjectFreeze(outObj.attributes);
     if (outObj.uniforms && typeof outObj.uniforms === "object") _ObjectFreeze(outObj.uniforms);
-    for (const prop of ["fbos", "attributes", "uniforms", "vert", "positionBuffer", "precision"]) {
+    for (const prop of ["fbos", "attributes", "uniforms", "vert", "positionBuffer", "precision", "regl"]) {
       lockExistingMethod(outObj, prop);
     }
   }
+  const genDefaultUniformValues = new _Set<unknown>();
+  const rawGenForUniforms = hydra.generator as { defaultUniforms?: unknown } | undefined;
+  if (rawGenForUniforms?.defaultUniforms && typeof rawGenForUniforms.defaultUniforms === "object") {
+    for (const uk of _ObjectKeys(rawGenForUniforms.defaultUniforms as Record<string, unknown>)) {
+      _ReflectApply(_SetAdd, genDefaultUniformValues, [(rawGenForUniforms.defaultUniforms as Record<string, unknown>)[uk]]);
+    }
+  }
+  const sanitizeUniformValue = (val: unknown, allowedDefaults: Set<unknown> | undefined): unknown => {
+    if (typeof val === "number" || typeof val === "boolean") return val;
+    if (
+      (allowedDefaults && (_ReflectApply(_SetHas, allowedDefaults, [val]) as boolean)) ||
+      (_ReflectApply(_SetHas, genDefaultUniformValues, [val]) as boolean)
+    ) {
+      return val;
+    }
+    if (typeof val === "function") {
+      // Wrap user/hydra dynamic uniform callbacks in a plain host function with no `_reglType`
+      // own property so regl's introspection cannot trigger untrusted getters during compilation.
+      const origFn = val as (...a: unknown[]) => unknown;
+      return function (...uArgs: unknown[]) {
+        return _ReflectApply(origFn, undefined, uArgs);
+      };
+    }
+    if (_isArray(val) || ArrayBuffer.isView(val)) {
+      const len = (val as ArrayLike<unknown>).length;
+      if (typeof len !== "number" || len > MAX_HYDRA_UNIFORM_ARRAY_LEN) {
+        throw new _RangeError(`Hydra uniform array exceeds maximum ${MAX_HYDRA_UNIFORM_ARRAY_LEN} elements.`);
+      }
+      const copy: number[] = [];
+      for (let i = 0; i < len; i++) {
+        copy[i] = _Number((val as ArrayLike<unknown>)[i]);
+      }
+      return copy;
+    }
+    throw new _TypeError("Hydra output.render() uniform value is not allowed in this sandboxed frame.");
+  };
   let wrappedOutRender: ((this: object, passes: unknown) => unknown) | null = null;
   if (outputProto && outputProto !== Object.prototype) {
     lockDisabledMethod(outputProto, "init");
@@ -457,6 +518,9 @@ export function hardenHydraRuntime(
         if (!_isArray(passes) || passes.length === 0 || passes.length > 16) {
           throw new _TypeError("Hydra output.render() expects a non-empty passes array.");
         }
+        const allowedDefaults = _ReflectApply(_WeakMapGet, outputDefaultUniformValues, [this]) as
+          | Set<unknown>
+          | undefined;
         const cleanPasses: Array<{ frag: string; uniforms: Record<string, unknown> }> = [];
         for (let pi = 0; pi < passes.length; pi++) {
           const rawPass = passes[pi];
@@ -470,8 +534,6 @@ export function hardenHydraRuntime(
               `Hydra output.render() shader exceeds maximum ${MAX_HYDRA_RENDER_GLSL_CHARS} characters.`,
             );
           }
-          // Snapshot own uniforms into a plain object BEFORE arming `activeRenderTarget` so a
-          // hostile getter on `pass.uniforms` cannot write `o0.draw = ...` mid-render.
           const cleanUniforms: Record<string, unknown> = {};
           const rawUniforms = passRec.uniforms;
           if (rawUniforms !== undefined && rawUniforms !== null) {
@@ -487,7 +549,10 @@ export function hardenHydraRuntime(
             for (let ui = 0; ui < uKeys.length; ui++) {
               const k = uKeys[ui];
               if (_ReflectApply(_SetHas, UNSAFE_HYDRA_KEYS, [k]) as boolean) continue;
-              cleanUniforms[k] = (rawUniforms as Record<string, unknown>)[k];
+              cleanUniforms[k] = sanitizeUniformValue(
+                (rawUniforms as Record<string, unknown>)[k],
+                allowedDefaults,
+              );
             }
           }
           cleanPasses[cleanPasses.length] = { frag, uniforms: cleanUniforms };
@@ -537,6 +602,44 @@ export function hardenHydraRuntime(
   const generatorRec = hydra.generator as (Record<string, unknown> & { sourceClass?: { prototype?: object } }) | undefined;
   const sourceClassProto = generatorRec?.sourceClass?.prototype ?? null;
   const glslSourceProto = sourceClassProto ? (_ObjectGetPrototypeOf(sourceClassProto) as object | null) : null;
+  // Walk a GlslSource's transform DAG BEFORE calling `origGlslFn` / `generateGlsl` to prevent
+  // exponential tree expansion (`x = osc().blend(p).blend(p)` repeated N times) from OOMing V8
+  // before `wrappedOutRender` can check `frag.length`.
+  const assertSafeHydraGraph = (rootTransforms: unknown): void => {
+    let visits = 0;
+    const walk = (transforms: unknown, depth: number): void => {
+      if (depth > MAX_HYDRA_GRAPH_DEPTH) {
+        throw new _RangeError(`Hydra shader graph exceeds maximum nesting depth (${MAX_HYDRA_GRAPH_DEPTH}).`);
+      }
+      if (!_isArray(transforms)) {
+        throw new _TypeError("Hydra GlslSource transforms must be an array.");
+      }
+      if (transforms.length > MAX_HYDRA_GRAPH_VISITS) {
+        throw new _RangeError(`Hydra shader graph exceeds maximum ${MAX_HYDRA_GRAPH_VISITS} expanded nodes.`);
+      }
+      for (let ti = 0; ti < transforms.length; ti++) {
+        if (++visits > MAX_HYDRA_GRAPH_VISITS) {
+          throw new _RangeError(`Hydra shader graph exceeds maximum ${MAX_HYDRA_GRAPH_VISITS} expanded nodes.`);
+        }
+        const step = transforms[ti] as { userArgs?: unknown } | null | undefined;
+        if (!step || typeof step !== "object") continue;
+        const uArgs = step.userArgs;
+        if (_isArray(uArgs)) {
+          if (uArgs.length > MAX_HYDRA_USER_ARGS) {
+            throw new _RangeError(`Hydra transform exceeds maximum ${MAX_HYDRA_USER_ARGS} arguments.`);
+          }
+          for (let ai = 0; ai < uArgs.length; ai++) {
+            const arg = uArgs[ai];
+            if (arg && typeof arg === "object" && (arg as { transforms?: unknown }).transforms) {
+              walk((arg as { transforms?: unknown }).transforms, depth + 1);
+            }
+          }
+        }
+      }
+    };
+    walk(rootTransforms, 0);
+  };
+
   const origGlslOutDesc = glslSourceProto ? resolvePrototypeDataDescriptor(glslSourceProto, "out") : null;
   const origGlslOut =
     origGlslOutDesc && typeof origGlslOutDesc.value === "function"
@@ -575,6 +678,17 @@ export function hardenHydraRuntime(
         }
         if (glslSourceProto && !reachedProto) {
           throw new _TypeError("Hydra .out() must be invoked on a valid GlslSource instance.");
+        }
+        if (
+          generatorRec &&
+          generatorRec.defaultUniforms !== undefined &&
+          (this as { defaultUniforms?: unknown }).defaultUniforms !== generatorRec.defaultUniforms
+        ) {
+          throw new _TypeError("Hydra GlslSource defaultUniforms cannot be replaced in this sandboxed frame.");
+        }
+        const rawTransforms = (this as { transforms?: unknown }).transforms;
+        if (rawTransforms !== undefined) {
+          assertSafeHydraGraph(rawTransforms);
         }
         if (origGlslFn && wrappedOutRender) {
           // Compile passes BEFORE arming `allowedOutputTarget` so hostile getters on
@@ -880,24 +994,50 @@ export function hardenHydraRuntime(
   function resetSketch(): void {
     // Sweep custom functions and ad-hoc properties added by the previous sketch so custom
     // GLSL transforms cannot persist across sketches or exhaust the custom-function quota.
-    sweepExtraOwnKeys(glslTransformsObj, initialGlslTransformKeys);
-    sweepExtraOwnKeys(generatorsObj, initialGeneratorKeys);
-    sweepExtraOwnKeys(sourceClassProto, initialSourceProtoKeys);
-    sweepExtraOwnKeys(synth, initialSynthKeys);
+    const pinnedKeys: string[] = [];
+    for (const [label, obj, keep] of [
+      ["glslTransforms", glslTransformsObj, initialGlslTransformKeys],
+      ["generators", generatorsObj, initialGeneratorKeys],
+      ["sourceClass.prototype", sourceClassProto, initialSourceProtoKeys],
+      ["synth", synth, initialSynthKeys],
+    ] as const) {
+      try {
+        const failed = sweepExtraOwnKeys(obj, keep);
+        for (let fi = 0; fi < failed.length; fi++) {
+          pinnedKeys[pinnedKeys.length] = `${label}.${failed[fi]}`;
+        }
+      } catch {
+        /* ignore sweep failure */
+      }
+    }
+    if (pinnedKeys.length > 0) {
+      try {
+        const limit = pinnedKeys.length < 8 ? pinnedKeys.length : 8;
+        let summary = "";
+        for (let i = 0; i < limit; i++) {
+          const key = pinnedKeys[i];
+          const truncated = key.length > 64 ? `${_ReflectApply(_StringSlice, key, [0, 61])}...` : key;
+          summary = i === 0 ? truncated : `${summary}, ${truncated}`;
+        }
+        const extra = pinnedKeys.length > 8 ? ` (+${pinnedKeys.length - 8} more)` : "";
+        console.warn(`Hydra resetSketch: could not remove pinned properties: ${summary}${extra}`);
+      } catch {
+        /* ignore console failure */
+      }
+    }
     _ReflectApply(_SetClear, registeredCustomFns, []);
     // Independently reset every source, output, and update hook so a poisoned source/object
-    // cannot abort cleanup and leave malicious Hydra callbacks running across sketches.
+    // (including non-configurable properties on `sN.canvases`) cannot abort cleanup and leave
+    // malicious Hydra callbacks running across sketches.
     // (Note: iframe-scoped timers such as setTimeout/requestAnimationFrame are outside Hydra state.)
     for (let i = 0; i < 4; i++) {
       const srcObj = synth[`s${i}`] as { src?: unknown; clear?: () => void } | undefined;
       if (srcObj && typeof srcObj === "object") {
         _ReflectApply(_WeakMapSet, sourceSrcMap, [srcObj, null]);
         _ReflectApply(_WeakMapSet, sourceDynamicMap, [srcObj, true]);
-        const cMap = _ReflectApply(_WeakMapGet, sourceCanvasesMap, [srcObj]) as Record<string, unknown> | undefined;
-        if (cMap) {
-          const cKeys = _ObjectKeys(cMap);
-          for (let ci = 0; ci < cKeys.length; ci++) delete cMap[cKeys[ci]];
-        }
+        // Replace `sN.canvases` with a brand-new null-prototype dictionary instead of deleting
+        // keys in place so non-configurable attacker properties cannot throw or persist.
+        _ReflectApply(_WeakMapSet, sourceCanvasesMap, [srcObj, _ObjectCreate(null) as Record<string, unknown>]);
         try {
           if (safeSourceClear) {
             _ReflectApply(safeSourceClear, srcObj, []);

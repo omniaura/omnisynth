@@ -109,8 +109,12 @@ export const MAX_STRUDEL_ORBIT = 255;
 export const MAX_STRUDEL_BUS = 63;
 /** Maximum cut-group index allowed per hap (`cut`). */
 export const MAX_STRUDEL_CUT = 255;
+/** Minimum cycles-per-second tempo allowed (1 cycle/minute) to prevent multi-decade or Infinity voice durations. */
+export const MIN_STRUDEL_CPS = 1 / 60;
 /** Maximum voice/FX release tail (seconds) allowed per hap (`release`, `FXrelease`). */
 export const MAX_STRUDEL_RELEASE_SECONDS = 60;
+/** Maximum voice duration (seconds) allowed per hap (`duration`) and per rendered voice. */
+export const MAX_STRUDEL_VOICE_DURATION_SECONDS = 60;
 /** Maximum unison voices allowed per hap (`unison`, matching Superdough `supersaw`). */
 export const MAX_STRUDEL_UNISON = 100;
 /** Maximum `fft` exponent allowed per hap (`2 ** (fft + 5)`, max 4096). */
@@ -163,8 +167,11 @@ const SHADOWED_STRUDEL_CONTROL_KEYS: readonly string[] = [
   "orbit",
   "bus",
   "cut",
+  "attack",
+  "decay",
   "release",
   "FXrelease",
+  "duration",
   "ir",
   "s",
   "sound",
@@ -504,6 +511,10 @@ export const BLOCKED_STRUDEL_GLOBALS: readonly string[] = [
   "analysersData",
   "getAnalyserById",
   "getAnalyzerData",
+  // Control namespace & dynamic control/parameter registrars that re-expose blocked controls or mutate Pattern.prototype
+  "controls",
+  "createParam",
+  "createParams",
   // Superdough reverbGen leaks a BiquadFilterNode (and its OfflineAudioContext) onto window.filterNode
   "filterNode",
 ];
@@ -600,6 +611,13 @@ function lockGlobalUndefined(target: Record<string, unknown>, name: string): voi
   });
 }
 
+export interface StrudelPatternLockdownOptions {
+  /** Lock all own properties on Pattern.prototype and call Object.preventExtensions(). */
+  sealAll?: boolean;
+  /** Methods that upstream `repl.evaluate()` reassigns on every evaluation (locked as non-configurable read-only value + silent no-op setter). */
+  silentWriteMethods?: readonly string[];
+}
+
 export interface StrudelLockdownOptions {
   /** Global object to lock down (defaults to `globalThis`; overrideable for isolated unit tests). */
   target?: Record<string, unknown>;
@@ -609,13 +627,81 @@ export interface StrudelLockdownOptions {
   extraBlockedGlobals?: readonly string[];
   /** Wrapped replacements to mirror into `strudelScope` (or delete if omitted) so raw upstream functions are never retained. */
   sanitizedScopeOverrides?: Record<string, unknown>;
+  /** Lock all own properties on Pattern.prototype (and Strudel core prototypes on `target`) and make them non-extensible. */
+  sealPatternProto?: boolean;
+  /** Pattern.prototype methods to lock with a silent no-op setter (for REPL `injectPatternMethods` reassignments). */
+  silentWritePatternMethods?: readonly string[];
+  /** Globals on `target` to lock to their current value with a silent no-op setter (for REPL `evalScope` reassignments). */
+  silentWriteGlobals?: readonly string[];
+  /** Additional core prototypes (`State.prototype`, `Hap.prototype`, `TimeSpan.prototype`, `Fraction.prototype`) to seal. */
+  extraSealedProtos?: readonly (object | null | undefined)[];
+}
+
+function lockReadOnlySilentWrite(target: Record<string, unknown>, name: string): void {
+  const existing = _ObjectGetOwnPropertyDescriptor(target, name);
+  if (!existing || existing.configurable === false) return;
+  if ("value" in existing) {
+    const fixed = existing.value;
+    _ObjectDefineProperty(target, name, {
+      configurable: false,
+      enumerable: existing.enumerable ?? false,
+      get() {
+        return fixed;
+      },
+      set: silentNoopSetter,
+    });
+  } else {
+    _ObjectDefineProperty(target, name, {
+      configurable: false,
+      enumerable: existing.enumerable ?? false,
+      get: existing.get,
+      set: existing.set ?? silentNoopSetter,
+    });
+  }
+}
+
+function sealPrototypeObject(proto: object | null | undefined, silentWriteKeys?: Set<string>): void {
+  if (!proto || typeof proto !== "object") return;
+  const keys = _ReflectOwnKeys(proto);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, key);
+    if (!desc || desc.configurable === false) continue;
+    if (typeof key === "string" && silentWriteKeys && _ReflectApply(_SetHas, silentWriteKeys, [key])) {
+      lockReadOnlySilentWrite(proto as Record<string, unknown>, key);
+      continue;
+    }
+    if ("value" in desc) {
+      _ObjectDefineProperty(proto, key, {
+        configurable: false,
+        writable: false,
+        enumerable: desc.enumerable ?? false,
+        value: desc.value,
+      });
+    } else {
+      _ObjectDefineProperty(proto, key, {
+        configurable: false,
+        enumerable: desc.enumerable ?? false,
+        get: desc.get,
+        set: desc.set,
+      });
+    }
+  }
+  try {
+    if (_ObjectIsExtensible(proto)) _ObjectPreventExtensions(proto);
+  } catch {
+    /* ignore non-extensible exotic prototype */
+  }
 }
 
 /**
  * Lock down `Pattern.prototype` playback/DSP/soundfont/then surfaces before or after
  * Strudel initialization. Safe to call multiple times (idempotent).
  */
-export function lockdownStrudelPatternPrototype(patternProto: Record<string, unknown> | null | undefined): void {
+export function lockdownStrudelPatternPrototype(
+  patternProto: Record<string, unknown> | null | undefined,
+  opts?: StrudelPatternLockdownOptions,
+): void {
   if (!patternProto) return;
   for (let i = 0; i < BLOCKED_STRUDEL_PATTERN_METHODS.length; i++) {
     const method = BLOCKED_STRUDEL_PATTERN_METHODS[i];
@@ -657,6 +743,10 @@ export function lockdownStrudelPatternPrototype(patternProto: Record<string, unk
       enumerable: false,
     });
   }
+  if (opts?.sealAll) {
+    const swSet = opts.silentWriteMethods?.length ? new _Set<string>(opts.silentWriteMethods) : undefined;
+    sealPrototypeObject(patternProto, swSet);
+  }
 }
 
 /**
@@ -696,8 +786,37 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
     lockGlobalUndefined(target, extra[i]);
   }
 
+  if (opts.silentWriteGlobals) {
+    for (let i = 0; i < opts.silentWriteGlobals.length; i++) {
+      const name = opts.silentWriteGlobals[i];
+      lockReadOnlySilentWrite(target, name);
+      if (scopeObj && typeof scopeObj === "object") {
+        lockReadOnlySilentWrite(scopeObj as Record<string, unknown>, name);
+      }
+    }
+  }
+
   if (opts.patternProto) {
-    lockdownStrudelPatternPrototype(opts.patternProto);
+    lockdownStrudelPatternPrototype(opts.patternProto, {
+      sealAll: opts.sealPatternProto,
+      silentWriteMethods: opts.silentWritePatternMethods,
+    });
+  }
+  if (opts.sealPatternProto) {
+    for (const coreCtorName of ["State", "Hap", "TimeSpan", "Fraction"] as const) {
+      const ctor = target[coreCtorName] as unknown;
+      if (typeof ctor === "function") {
+        const coreProto = (ctor as { prototype?: unknown }).prototype;
+        if (coreProto && typeof coreProto === "object") {
+          sealPrototypeObject(coreProto);
+        }
+      }
+    }
+  }
+  if (opts.extraSealedProtos) {
+    for (let i = 0; i < opts.extraSealedProtos.length; i++) {
+      sealPrototypeObject(opts.extraSealedProtos[i]);
+    }
   }
 }
 
@@ -1093,6 +1212,8 @@ export interface SanitizeStrudelHapOptions {
   allowMeterAnalyze?: boolean;
   /** Optional `soundMap` accessor used to reject prototype-inherited `s`/`ir` lookups as defense-in-depth. */
   getSoundMap?: () => SuperdoughSoundMapLike | null | undefined;
+  /** Optional trusted callback notified with genuine voice handles returned by Superdough `onTrigger` calls. */
+  onVoiceHandle?: (handle: unknown) => void;
 }
 
 /**
@@ -1196,11 +1317,20 @@ export function sanitizeStrudelHapValue(
     if (_isInteger(n) && n >= 0 && n <= MAX_STRUDEL_CUT) out.cut = n;
     else deleteAndShadow(out, "cut");
   }
+  if (_ObjectHasOwn(out, "attack") && out.attack !== undefined) {
+    out.attack = clampFinite(out.attack, 0, MAX_STRUDEL_RELEASE_SECONDS, 0.001);
+  }
+  if (_ObjectHasOwn(out, "decay") && out.decay !== undefined) {
+    out.decay = clampFinite(out.decay, 0, MAX_STRUDEL_RELEASE_SECONDS, 0.1);
+  }
   if (_ObjectHasOwn(out, "release") && out.release !== undefined) {
     out.release = clampFinite(out.release, 0, MAX_STRUDEL_RELEASE_SECONDS, 0.1);
   }
   if (_ObjectHasOwn(out, "FXrelease") && out.FXrelease !== undefined) {
     out.FXrelease = clampFinite(out.FXrelease, 0, MAX_STRUDEL_RELEASE_SECONDS, 0);
+  }
+  if (_ObjectHasOwn(out, "duration") && out.duration !== undefined) {
+    out.duration = clampFinite(out.duration, 0, MAX_STRUDEL_VOICE_DURATION_SECONDS, 0.2);
   }
   if (_ObjectHasOwn(out, "unison") && out.unison !== undefined) {
     const n = _Number(out.unison);
@@ -1435,8 +1565,12 @@ export function materializeGuardedStrudelHaps(
       }
       if (opts.maxCps !== undefined && _ObjectHasOwn(sanitized, "cps") && sanitized.cps !== undefined) {
         const c = _Number(sanitized.cps);
-        if (!_isFinite(c) || c <= 0 || c > opts.maxCps) {
-          return { ok: false, reason: "cps", message: `Pattern tempo exceeds safety limit (maximum ${opts.maxCps} cps).` };
+        if (!_isFinite(c) || c < MIN_STRUDEL_CPS || c > opts.maxCps) {
+          return {
+            ok: false,
+            reason: "cps",
+            message: `Pattern tempo exceeds safety limit (${MIN_STRUDEL_CPS.toFixed(4)}..${opts.maxCps} cps).`,
+          };
         }
         sanitized.cps = c;
       }
@@ -1601,10 +1735,12 @@ function sanitizeSoundMapEntry(
       return { skip: true };
     }
   }
+  const wantVoiceCapture = typeof getHapOptions()?.onVoiceHandle === "function";
   const needsTriggerWrap =
     entry &&
     typeof entry === "object" &&
-    (lower === "bus" ||
+    (wantVoiceCapture ||
+      lower === "bus" ||
       _ReflectApply(_SetHas, ZZFX_SOUNDS, [lower]) ||
       _ReflectApply(_SetHas, SYNTH_PARTIAL_SOUNDS, [lower]) ||
       entryType === "wavetable" ||
@@ -1614,11 +1750,25 @@ function sanitizeSoundMapEntry(
     const orig = rec.onTrigger;
     if (typeof orig === "function" && !_ReflectApply(_WeakSetHas, wrappedSoundTriggers, [orig])) {
       const wrapped = function (this: unknown, t: unknown, val: unknown, onended: unknown, cps: unknown) {
+        const curOpts = getHapOptions();
         const safeVal =
           val && typeof val === "object"
-            ? sanitizeStrudelHapValue(val as Record<string, unknown>, lower, getHapOptions())
+            ? sanitizeStrudelHapValue(val as Record<string, unknown>, lower, curOpts)
             : val;
-        return _ReflectApply(orig, this, [t, safeVal, onended, cps]);
+        const res = _ReflectApply(orig, this, [t, safeVal, onended, cps]);
+        const onHandle = curOpts?.onVoiceHandle;
+        if (onHandle && res) {
+          if (typeof (res as PromiseLike<unknown>).then === "function") {
+            return _ReflectApply(_PromiseThen, res as Promise<unknown>, [
+              (h: unknown) => {
+                if (h && typeof h === "object") onHandle(h);
+                return h;
+              },
+            ]);
+          }
+          if (typeof res === "object") onHandle(res);
+        }
+        return res;
       };
       _ReflectApply(_WeakSetAdd, wrappedSoundTriggers, [wrapped]);
       const wrappedEntry: Record<string, unknown> = {};

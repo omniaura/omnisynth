@@ -543,12 +543,22 @@ export function tilt(levels: number[]): Tilt {
 
 // ---------------------------------------------------------------- envelopes and onsets
 
+/** Maximum envelope steps allocated by `rmsEnvelope()` (2 hours at 1 ms resolution = ~28.8 MiB). */
+export const MAX_RMS_ENVELOPE_STEPS = 7_200_000;
+/** Maximum onset records returned by `detectOnsets()` to prevent V8 heap OOM on crafted low-rate WAVs. */
+export const MAX_DETECT_ONSETS = 250_000;
+
 /** RMS envelope in `stepMs` steps over a `winMs` window. Returns values per step with O(1) auxiliary memory. */
 export function rmsEnvelope(x: Float32Array, sampleRate: number, stepMs = 1, winMs = 2): Float32Array {
-  if (!Number.isFinite(sampleRate) || sampleRate <= 0 || x.length === 0) return new Float32Array(0);
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0 || !Number.isFinite(stepMs) || stepMs <= 0 || x.length === 0) {
+    return new Float32Array(0);
+  }
   const step = Math.max(1, Math.round((stepMs / 1000) * sampleRate));
   const win = Math.max(1, Math.round((winMs / 1000) * sampleRate));
   const count = Math.floor(x.length / step);
+  if (count > MAX_RMS_ENVELOPE_STEPS) {
+    throw new Error(`audio duration exceeds maximum envelope analysis budget (${MAX_RMS_ENVELOPE_STEPS} steps)`);
+  }
   const out = new Float32Array(count);
   if (win <= step * 4) {
     for (let k = 0; k < count; k++) {
@@ -597,17 +607,19 @@ export interface Onset {
  * drum hits. `refractoryMs` stops one attack from counting twice; keep it
  * below 5 ms to see flams.
  */
-export function detectOnsets(x: Float32Array, sampleRate: number, opts: { minRiseDb?: number; floorMs?: number; refractoryMs?: number; minDb?: number; relMinDb?: number; jump?: boolean; winMs?: number } = {}): Onset[] {
+export function detectOnsets(x: Float32Array, sampleRate: number, opts: { minRiseDb?: number; floorMs?: number; refractoryMs?: number; minDb?: number; relMinDb?: number; jump?: boolean; winMs?: number; maxOnsets?: number } = {}): Onset[] {
   const minRise = opts.minRiseDb ?? 9;
   const floorSteps = opts.floorMs ?? (opts.jump ? 3 : 6);
   const refractory = opts.refractoryMs ?? 4;
+  const maxOnsets = opts.maxOnsets !== undefined && Number.isFinite(opts.maxOnsets) ? Math.max(0, Math.floor(opts.maxOnsets)) : MAX_DETECT_ONSETS;
   // 2 ms resolves clicks; low-frequency material needs a longer window or the waveform itself ripples.
-  const env = rmsEnvelope(x, sampleRate, 1, opts.winMs ?? 2);
-  const db = new Float32Array(env.length);
+  // Convert the RMS envelope to dB in-place to avoid allocating a second full-length Float32Array.
+  const db = rmsEnvelope(x, sampleRate, 1, opts.winMs ?? 2);
   let peakAll = -200;
-  for (let i = 0; i < env.length; i++) {
-    db[i] = env[i] > 1e-9 ? 20 * Math.log10(env[i]) : -180;
-    if (db[i] > peakAll) peakAll = db[i];
+  for (let i = 0; i < db.length; i++) {
+    const v = db[i] > 1e-9 ? 20 * Math.log10(db[i]) : -180;
+    db[i] = v;
+    if (v > peakAll) peakAll = v;
   }
   const minDb = Math.max(opts.minDb ?? -60, peakAll + (opts.relMinDb ?? -40));
   const onsets: Onset[] = [];
@@ -628,6 +640,10 @@ export function detectOnsets(x: Float32Array, sampleRate: number, opts: { minRis
     const mid = floor + (peak - floor) / 2;
     let j = i;
     while (j > i - floorSteps && db[j - 1] >= mid) j--;
+    if (onsets.length >= maxOnsets) {
+      console.warn(`detectOnsets: results truncated at ${maxOnsets} onsets`);
+      break;
+    }
     onsets.push({ t: j / 1000 + 0.001, riseDb: round(peak - floor, 1), peakDb: round(peak, 1) });
     last = i;
     // Skip to the attack peak so the same rise does not retrigger.

@@ -12,26 +12,42 @@ interface Biquad {
   a2: number;
 }
 
-function kWeightingFilters(sampleRate: number): Biquad[] {
+function kWeightingFilters(sampleRate: number): [Biquad, Biquad] {
+  const identity: Biquad = { b0: 1, b1: 0, b2: 0, a1: 0, a2: 0 };
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) return [identity, identity];
   // BS.1770 K-weighting re-derived for any sample rate (libebur128's design);
   // at 48 kHz this reproduces the coefficients printed in the standard.
-  const shelf = (() => {
-    const f0 = 1681.974450955533;
-    const G = 3.999843853973347;
-    const Q = 0.7071752369554196;
-    const K = Math.tan((Math.PI * f0) / sampleRate);
-    const Vh = Math.pow(10, G / 20);
-    const Vb = Math.pow(Vh, 0.4996667741545416);
-    const a0 = 1 + K / Q + K * K;
-    return { b0: (Vh + (Vb * K) / Q + K * K) / a0, b1: (2 * (K * K - Vh)) / a0, b2: (Vh - (Vb * K) / Q + K * K) / a0, a1: (2 * (K * K - 1)) / a0, a2: (1 - K / Q + K * K) / a0 };
-  })();
-  const highpass = (() => {
-    const f0 = 38.13547087602444;
-    const Q = 0.5003270373238773;
-    const K = Math.tan((Math.PI * f0) / sampleRate);
-    const a0 = 1 + K / Q + K * K;
-    return { b0: 1, b1: -2, b2: 1, a1: (2 * (K * K - 1)) / a0, a2: (1 - K / Q + K * K) / a0 };
-  })();
+  // Bypass stages whose corner frequency meets or exceeds Nyquist (sampleRate * 0.49) so low-rate
+  // WAVs (e.g. 1000..3363 Hz) never produce negative tan(pi*f0/sr) poles outside the unit circle.
+  const shelfF0 = 1681.974450955533;
+  const shelf: Biquad =
+    shelfF0 < sampleRate * 0.49
+      ? (() => {
+          const G = 3.999843853973347;
+          const Q = 0.7071752369554196;
+          const K = Math.tan((Math.PI * shelfF0) / sampleRate);
+          const Vh = Math.pow(10, G / 20);
+          const Vb = Math.pow(Vh, 0.4996667741545416);
+          const a0 = 1 + K / Q + K * K;
+          return {
+            b0: (Vh + (Vb * K) / Q + K * K) / a0,
+            b1: (2 * (K * K - Vh)) / a0,
+            b2: (Vh - (Vb * K) / Q + K * K) / a0,
+            a1: (2 * (K * K - 1)) / a0,
+            a2: (1 - K / Q + K * K) / a0,
+          };
+        })()
+      : identity;
+  const hpF0 = 38.13547087602444;
+  const highpass: Biquad =
+    hpF0 < sampleRate * 0.49
+      ? (() => {
+          const Q = 0.5003270373238773;
+          const K = Math.tan((Math.PI * hpF0) / sampleRate);
+          const a0 = 1 + K / Q + K * K;
+          return { b0: 1, b1: -2, b2: 1, a1: (2 * (K * K - 1)) / a0, a2: (1 - K / Q + K * K) / a0 };
+        })()
+      : identity;
   return [shelf, highpass];
 }
 

@@ -1938,14 +1938,21 @@ export function installWorkletAddModuleGuard(
       const preludeUrl = makeJsBlobUrl(preludeSource);
       const shimUrl = makeJsBlobUrl(`import ${_JSONStringify(preludeUrl)};\nimport ${_JSONStringify(entryBlobUrl)};\n`);
 
-      const result = await (forwardOptions === undefined
+      // Commit `reservedModules` as soon as native `addModule()` is invoked: once Chromium begins
+      // evaluating the shim/graph, dependencies or top-level code may already have registered
+      // processors or retained worklet memory even if the module later throws and rejects, and
+      // hostile Promise.prototype interception cannot roll the counter back. Pre-invocation
+      // failures (fetch/size/MIME/analysis errors) still refund `reservedModules` in `finally`.
+      const addPromise = forwardOptions === undefined
         ? _ReflectApply(origAdd, this, [shimUrl])
-        : _ReflectApply(origAdd, this, [shimUrl, forwardOptions]));
+        : _ReflectApply(origAdd, this, [shimUrl, forwardOptions]);
       committed = true;
-      return result;
+      return await addPromise;
     } finally {
       activeWorkletLoads--;
-      if (!committed) loadedWorklets -= reservedModules;
+      if (!committed) {
+        loadedWorklets -= reservedModules;
+      }
       for (let i = 0; i < createdBlobCount; i++) {
         _revokeObjectURL(createdBlobUrls[i]);
       }

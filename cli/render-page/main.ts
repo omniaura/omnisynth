@@ -30,6 +30,8 @@ import { installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts
 import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   MAX_STRUDEL_DUCK_TARGETS,
+  MAX_STRUDEL_VOICE_DURATION_SECONDS,
+  MIN_STRUDEL_CPS,
   type GuardedStrudelHap,
   type SuperdoughSoundMapLike,
   hardenSuperdoughSoundMap,
@@ -119,30 +121,16 @@ const _WeakMapHas = WeakMap.prototype.has;
 const _EventTargetAddEventListener = EventTarget.prototype.addEventListener;
 const _mapSize = <K, V>(m: Map<K, V>): number => (_MapSizeGet ? (_ReflectApply(_MapSizeGet, m, []) as number) : m.size);
 const _sleep = (ms: number): Promise<void> => new _Promise<void>((resolve) => { _setTimeout(resolve, ms); });
-const _WeakRef = globalThis.WeakRef;
-// Install a permanent, non-configurable WeakRef wrapper before any untrusted Strudel code runs
-// so renderVoices() can capture voice handles for polyphony stealing without reassigning a
-// writable globalThis.WeakRef that untrusted code could freeze, redefine, or hook.
-let activeWeakRefCapture: unknown[] | null = null;
-if (typeof _WeakRef === "function") {
-  class GuardedWeakRef<T extends WeakKey> extends _WeakRef<T> {
-    constructor(target: T) {
-      super(target);
-      if (activeWeakRefCapture !== null) {
-        _ReflectApply(_arrayPush, activeWeakRefCapture, [target]);
-      }
-    }
+// Trusted voice-handle capture populated exclusively by hardenSuperdoughSoundMap()'s wrapped
+// `onTrigger` callbacks (never by globalThis.WeakRef), so untrusted Strudel timers cannot
+// spoof voice handles or bypass `maxPolyphony` via `new WeakRef({ stop() {} })`.
+let activeVoiceHandleCapture: unknown[] | null = null;
+const captureTrustedVoiceHandle = (handle: unknown): void => {
+  if (activeVoiceHandleCapture !== null && handle && typeof handle === "object") {
+    _ReflectApply(_arrayPush, activeVoiceHandleCapture, [handle]);
   }
-  const wrDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "WeakRef");
-  if (!wrDesc || wrDesc.configurable !== false) {
-    _ObjectDefineProperty(globalThis, "WeakRef", {
-      value: GuardedWeakRef,
-      writable: false,
-      configurable: false,
-      enumerable: wrDesc?.enumerable ?? false,
-    });
-  }
-}
+};
+let origPatternSeedFn: ((this: StrudelPattern, seed: number) => StrudelPattern) | null = null;
 const _OfflineAudioContext = globalThis.OfflineAudioContext;
 const _MathImul = Math.imul;
 const _MathMax = Math.max;
@@ -313,7 +301,10 @@ function init(): Promise<void> {
       },
       samples: wrapStrudelSamples(webaudio.samples as (...args: unknown[]) => unknown, {
         getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
-        hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+        hapOptions: {
+          getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+          onVoiceHandle: captureTrustedVoiceHandle,
+        },
         fetchRemoteSampleMapJson: true,
         beforeCall: () => {
           if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) {
@@ -324,7 +315,10 @@ function init(): Promise<void> {
       }),
       aliasBank: wrapStrudelAliasBank(webaudio.aliasBank as (...args: unknown[]) => unknown, {
         getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
-        hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+        hapOptions: {
+          getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+          onVoiceHandle: captureTrustedVoiceHandle,
+        },
         fetchRemoteAliasJson: true,
         beforeCall: () => {
           if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) {
@@ -381,9 +375,25 @@ function init(): Promise<void> {
     soundfonts.registerSoundfonts();
     hardenSuperdoughSoundMap(webaudio.soundMap as SuperdoughSoundMapLike, {
       getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+      onVoiceHandle: captureTrustedVoiceHandle,
     });
-    // Re-assert Pattern.prototype lockdown after soundfont registration in case any method was redefined.
-    lockdownStrudelPatternPrototype(proto);
+    origPatternSeedFn =
+      typeof proto.seed === "function"
+        ? (proto.seed as (this: StrudelPattern, seed: number) => StrudelPattern)
+        : null;
+    // Re-assert and seal Pattern/State/Hap/TimeSpan/Fraction prototypes after soundfont registration
+    // so untrusted code cannot poison `.seed()`, `.voicing()`, `.withValue()`, `.p()`, or `.cpm()`.
+    lockdownStrudelPatternPrototype(proto, { sealAll: true });
+    lockdownStrudelScope({
+      patternProto: proto,
+      sealPatternProto: true,
+      extraSealedProtos: [
+        core.State?.prototype,
+        core.Hap?.prototype,
+        core.TimeSpan?.prototype,
+        core.Fraction?.prototype,
+      ],
+    });
     // Seal JS built-in constructors, prototypes (including String.prototype after miniAllStrings(),
     // Object/Array/Map/Set/WeakRef/Promise/Function/Number/RegExp/Math/JSON/Error/TypedArray),
     // and iterator prototypes before any untrusted Strudel code executes.
@@ -442,8 +452,8 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
     } else if (eachTransform) pattern = eachTransform(pattern);
     for (let i = 0; i < allTransforms.length; i++) pattern = allTransforms[i](pattern);
     if (!core.isPattern(pattern)) return nullProto({ pattern: null, error: "Code did not produce a Strudel pattern. End with a pattern expression (e.g. stack(...)) or use $: labels.", cps });
-    if (!_isFinite(cps) || cps <= 0 || cps > MAX_PAGE_CPS) {
-      return nullProto({ pattern: null, error: `Invalid tempo: cps=${cps}. Use setcpm(BPM/4) or setcps(n) with a positive number (<= ${MAX_PAGE_CPS} cps).`, cps });
+    if (!_isFinite(cps) || cps < MIN_STRUDEL_CPS || cps > MAX_PAGE_CPS) {
+      return nullProto({ pattern: null, error: `Invalid tempo: cps=${cps}. Use setcpm(BPM/4) or setcps(n) between ${MIN_STRUDEL_CPS.toFixed(4)} and ${MAX_PAGE_CPS} cps.`, cps });
     }
     return nullProto({ pattern, error: null, cps });
   } catch (error) {
@@ -746,7 +756,14 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
   for (const symbol of chordsToCheck) {
     if (typeof symbol !== "string") continue;
     try {
-      if (!_chordFn || !_chordFn(symbol).voicing().queryArc(0, 1).length) unknownChords.push(symbol);
+      if (!_chordFn) {
+        unknownChords.push(symbol);
+        continue;
+      }
+      const voiced = _chordFn(symbol).voicing();
+      if (!core.isPattern(voiced) || !onsetHapsBounded(voiced, 0, 1, tempo, 256).length) {
+        unknownChords.push(symbol);
+      }
     } catch {
       unknownChords.push(symbol);
     }
@@ -1142,8 +1159,12 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
       }
       const captured: unknown[] = [];
       if (o.maxPolyphony) {
-        activeWeakRefCapture = captured;
+        activeVoiceHandleCapture = captured;
       }
+      const rawVoiceDur = hap.duration.valueOf() / o.tempo;
+      const voiceDuration = _isFinite(rawVoiceDur)
+        ? _MathMax(0, _MathMin(MAX_STRUDEL_VOICE_DURATION_SECONDS, rawVoiceDur))
+        : MAX_STRUDEL_VOICE_DURATION_SECONDS;
       try {
         // superdough schedules a duck callback at t - 10 ms, which throws for a hit in the first
         // 10 ms of the render. Drop that one duck up front (not as a retry, so unrelated
@@ -1152,18 +1173,18 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
           delete value.duckorbit;
           pushLog(`duckorbit on the hit at ${onset.toFixed(3)}s was skipped (superdough cannot duck in the first 10 ms)`);
         }
-        await playVoice(value, onset, hap.duration.valueOf() / o.tempo, o.tempo, hap.whole!.begin.valueOf());
+        await playVoice(value, onset, voiceDuration, o.tempo, hap.whole!.begin.valueOf());
       } catch (error) {
         skipped++;
         pushLog(`skipped a ${_String(value.s ?? value.note ?? "voice")} event at ${onset.toFixed(2)}s: ${error instanceof _Error ? error.message : _String(error)}`);
       } finally {
-        activeWeakRefCapture = null;
+        activeVoiceHandleCapture = null;
       }
       if (o.maxPolyphony && sounding) {
         _ReflectApply(_arrayReverse, captured, []);
         const handle = _ReflectApply(_arrayFind, captured, [(c: unknown) => c && typeof c === "object" && ("node" in c || "stop" in c)]) as (typeof active)[number]["handle"] | undefined;
         const release = _Number(value.release ?? 0.1);
-        if (handle) _ReflectApply(_arrayPush, active, [{ end: onset + hap.duration.valueOf() / o.tempo + (_isFinite(release) ? release : 0.1), handle }]);
+        if (handle) _ReflectApply(_arrayPush, active, [{ end: onset + voiceDuration + (_isFinite(release) ? release : 0.1), handle }]);
       }
     }
   };
@@ -1261,9 +1282,22 @@ async function renderStrudel(opts: {
   const evaluated = await evaluateCode(opts.code, opts.cps);
   if (!evaluated.pattern) return nullProto({ ok: false, error: evaluated.error, logs: [...logs] });
   let pattern = evaluated.pattern;
-  if (opts.patternSeed != null && typeof pattern.seed === "function") pattern = pattern.seed(opts.patternSeed);
+  if (opts.patternSeed != null && origPatternSeedFn) {
+    try {
+      pattern = _ReflectApply(origPatternSeedFn, pattern, [opts.patternSeed]);
+    } catch (error) {
+      return nullProto({
+        ok: false,
+        error: error instanceof _Error ? error.message : _String(error),
+        logs: [...logs],
+      });
+    }
+    if (!core.isPattern(pattern)) {
+      return nullProto({ ok: false, error: "Code did not produce a valid Strudel pattern after seeding.", logs: [...logs] });
+    }
+  }
   const tempo = evaluated.cps;
-  if (!_isFinite(tempo) || tempo <= 0 || tempo > MAX_PAGE_CPS) return nullProto({ ok: false, error: `invalid tempo: cps=${tempo}`, logs: [...logs] });
+  if (!_isFinite(tempo) || tempo < MIN_STRUDEL_CPS || tempo > MAX_PAGE_CPS) return nullProto({ ok: false, error: `invalid tempo: cps=${tempo}`, logs: [...logs] });
   const seconds = opts.seconds ?? (opts.cycles ?? 8) / tempo;
   const start = _MathMax(0, opts.start ?? 0);
   const tail = _MathMax(0, opts.tail ?? 0);

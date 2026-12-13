@@ -165,28 +165,6 @@ function arrayMax(v: number[], fallback = -Infinity): number {
   return m;
 }
 
-function insertSorted(arr: number[], value: number): void {
-  let lo = 0;
-  let hi = arr.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (arr[mid] < value) lo = mid + 1;
-    else hi = mid;
-  }
-  arr.splice(lo, 0, value);
-}
-
-function removeSorted(arr: number[], value: number): void {
-  let lo = 0;
-  let hi = arr.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (arr[mid] < value) lo = mid + 1;
-    else hi = mid;
-  }
-  if (lo < arr.length && arr[lo] === value) arr.splice(lo, 1);
-}
-
 function readRegularManifestBounded(path: string, maxBytes: number): string {
   const flags = constants.O_RDONLY | (process.platform === "win32" ? 0 : (constants.O_NONBLOCK ?? 0));
   const fd = openSync(path, flags);
@@ -393,22 +371,52 @@ function doubledTransients(x: Float32Array, sampleRate: number): Array<{ t: numb
   const all = detectOnsets(hp, sampleRate, { jump: true, minRiseDb: 4, refractoryMs: 3, relMinDb: -30 });
   // Keep attacks within 18 dB of the loud hits around them (90th percentile within ±2 s), so
   // crackle, hiss and ghost texture under the drums cannot pass for flams.
-  // `all` is sorted by `t`, so maintain the ±2 s sliding window incrementally instead of O(N^2).
+  // `all` is sorted by `t` and `peakDb` is quantized to 0.1 dB by `detectOnsets()`, so maintain
+  // the ±2 s sliding window in a 2-level 0.1 dB histogram (O(1) insert/remove/percentile, no splice DoS).
   const on: Onset[] = [];
-  const winDb: number[] = [];
+  const DB_MIN_TENTHS = -1800; // -180.0 dB
+  const DB_BINS = 2048; // -180.0 .. +24.7 dB in 0.1 dB steps (32 coarse blocks of 64)
+  const fine = new Int32Array(DB_BINS);
+  const coarse = new Int32Array(32);
+  const toBin = (dbVal: number): number => {
+    const b = Math.round(dbVal * 10) - DB_MIN_TENTHS;
+    return b < 0 ? 0 : b >= DB_BINS ? DB_BINS - 1 : b;
+  };
+  let winCount = 0;
   let winLo = 0;
   let winHi = 0;
   for (let idx = 0; idx < all.length; idx++) {
     const o = all[idx];
     while (winHi < all.length && all[winHi].t - o.t <= 2) {
-      insertSorted(winDb, all[winHi].peakDb);
+      const b = toBin(all[winHi].peakDb);
+      fine[b]++;
+      coarse[b >> 6]++;
+      winCount++;
       winHi++;
     }
     while (winLo < winHi && o.t - all[winLo].t > 2) {
-      removeSorted(winDb, all[winLo].peakDb);
+      const b = toBin(all[winLo].peakDb);
+      fine[b]--;
+      coarse[b >> 6]--;
+      winCount--;
       winLo++;
     }
-    if (winDb.length > 0 && o.peakDb >= winDb[Math.floor(winDb.length * 0.9)] - 18) on.push(o);
+    if (winCount > 0) {
+      let target = Math.floor(winCount * 0.9);
+      let blk = 0;
+      while (blk < 31 && target >= coarse[blk]) {
+        target -= coarse[blk];
+        blk++;
+      }
+      let bin = blk << 6;
+      const endBin = Math.min(DB_BINS - 1, bin + 63);
+      while (bin < endBin && target >= fine[bin]) {
+        target -= fine[bin];
+        bin++;
+      }
+      const p90Db = (bin + DB_MIN_TENTHS) / 10;
+      if (o.peakDb >= p90Db - 18) on.push(o);
+    }
   }
   const out: Array<{ t: number; ms: number }> = [];
   // A ratchet or roll (ply) is a chain of three or more evenly spaced hits; a flam is two.

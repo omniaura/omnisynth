@@ -14,7 +14,7 @@ import { bpmToCps } from "./args.ts";
 import { ROOT, invokeRender, openRenderHost, type RenderHost } from "./browser.ts";
 import { DEFAULT_COMPOSE_MODEL, TASTE_QUERIES, chat, credits, resolveRouterCredential, saveMemory, searchTaste, tasteToText, type ChatMessage, type ToolCall, type ToolDefinition } from "./ditto.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
-import { checkStrudel, renderInput, songLength, validateSong, type CheckReport } from "./render.ts";
+import { checkStrudel, renderInput, songLength, validateSong, withWatchdog, type CheckReport } from "./render.ts";
 import { BANK_PRESETS, directiveBanks, resolveBanks, stripDirectiveBanks, urlPolicy } from "./samples.ts";
 
 export const MAX_COMPOSE_TITLE_CHARS = 80;
@@ -189,7 +189,11 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
     host = await openRenderHost({ seed: opts.seed, offline: opts.offline, log: opts.log, allowUrl: urlPolicy(userSources), userSources });
     const maxPreview = 20;
     const isStrudel = opts.engine === "strudel";
-    const tone = isStrudel ? null : ((await invokeRender(host.page, "toneInstruments")) as { all: string[] });
+    const tone = isStrudel
+      ? null
+      : ((await withWatchdog(invokeRender(host.page, "toneInstruments"), { out: "", timeoutMs: 60_000 }, "toneInstruments", host)) as {
+          all: string[];
+        });
     const system = isStrudel
       ? `${STRUDEL_SYSTEM}\n${STRUDEL_CLI_ADDENDUM}\n\n${cookbook()}`
       : `${TONE_SYSTEM}\n${TONE_CLI_ADDENDUM}\nInstrument ids: ${tone!.all.join(", ")}.`;
@@ -385,7 +389,11 @@ export async function checkSongJson(json: string, host: RenderHost, seed: number
   } catch (error) {
     return { ok: false, errors: [`invalid JSON: ${(error as Error).message}`] };
   }
-  const instruments = ((await invokeRender(host.page, "toneInstruments")) as { all: string[] }).all;
+  const instruments = (
+    (await withWatchdog(invokeRender(host.page, "toneInstruments"), { out: "", timeoutMs: 60_000 }, "toneInstruments", host)) as {
+      all: string[];
+    }
+  ).all;
   const v = validateSong(song, instruments);
   if (!v.ok) return { ...v, ok: false };
   const checkDir = mkdtempSync(join(tmpdir(), "omnisynth-check-"));

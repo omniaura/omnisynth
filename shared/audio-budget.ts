@@ -66,6 +66,17 @@ const _typedArrayLenGet = _typedArrayProto ? _ObjectGetOwnPropertyDescriptor(_ty
 const _PromiseReject = Promise.reject.bind(Promise);
 const _PromiseResolve = Promise.resolve.bind(Promise);
 const _PromiseThen = Promise.prototype.then;
+const _ReflectDeleteProperty = Reflect.deleteProperty;
+const _EventTargetAddListener =
+  typeof EventTarget !== "undefined"
+    ? (_ObjectGetOwnPropertyDescriptor(EventTarget.prototype, "addEventListener")?.value as
+        | ((type: string, listener: EventListenerOrEventListenerObject, options?: AddEventListenerOptions) => void)
+        | undefined)
+    : undefined;
+const _OacRenderedBufferGet =
+  typeof OfflineAudioCompletionEvent !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(OfflineAudioCompletionEvent.prototype, "renderedBuffer")?.get
+    : undefined;
 const _Map = Map;
 const _MapGet = Map.prototype.get;
 const _MapSet = Map.prototype.set;
@@ -119,6 +130,11 @@ export function createAudioSampleBudget(opts: {
   let live = 0;
   type ObjRecord = { samples: number; token: object };
   const mutableRecords = new _WeakMap<object, ObjRecord>();
+  const mutableEpochs = new _WeakMap<object, number>();
+  const bumpMutableEpoch = (target: object): void => {
+    const cur = (_ReflectApply(_WeakMapGet, mutableEpochs, [target]) as number | undefined) ?? 0;
+    _ReflectApply(_WeakMapSet, mutableEpochs, [target, cur + 1]);
+  };
 
   const onFinalize = (samples: number) => {
     live = _MathMax(0, live - samples);
@@ -210,6 +226,7 @@ export function createAudioSampleBudget(opts: {
         rollback();
         return;
       }
+      bumpMutableEpoch(target);
       const existing = _ReflectApply(_WeakMapGet, mutableRecords, [target]) as ObjRecord | undefined;
       const prevSamples = existing ? existing.samples : 0;
       if (!setMutableRecord(target, samples)) {
@@ -222,6 +239,7 @@ export function createAudioSampleBudget(opts: {
       if (!_isFinite(newSamples) || newSamples < 0) {
         throw new _RangeError(`${label} exceeds maximum audio sample budget (${maxSamples} samples).`);
       }
+      const startEpoch = (_ReflectApply(_WeakMapGet, mutableEpochs, [target]) as number | undefined) ?? 0;
       const existing = _ReflectApply(_WeakMapGet, mutableRecords, [target]) as ObjRecord | undefined;
       const prevSamples = existing ? existing.samples : 0;
       const delta = newSamples - prevSamples;
@@ -238,6 +256,14 @@ export function createAudioSampleBudget(opts: {
         commit() {
           if (settled) return;
           settled = true;
+          const curEpoch = (_ReflectApply(_WeakMapGet, mutableEpochs, [target]) as number | undefined) ?? 0;
+          if (curEpoch !== startEpoch) {
+            if (reservedDelta > 0) {
+              live = _MathMax(0, live - reservedDelta);
+            }
+            return;
+          }
+          bumpMutableEpoch(target);
           if (delta < 0) {
             live = _MathMax(0, live + delta);
           }
@@ -257,6 +283,7 @@ export function createAudioSampleBudget(opts: {
     releaseObject(target: object): void {
       const existing = _ReflectApply(_WeakMapGet, mutableRecords, [target]) as ObjRecord | undefined;
       if (!existing) return;
+      bumpMutableEpoch(target);
       unregisterToken(existing.token);
       live = _MathMax(0, live - existing.samples);
       _ReflectApply(_WeakMapDelete, mutableRecords, [target]);
@@ -1525,58 +1552,61 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
   };
   const tracks: TrackInfo[] = [];
 
-  const resolveTrackChunkRanges = (curTrack: TrackInfo): Array<readonly [number, number]> | null => {
-    if (
-      curTrack.chunkTableInvalid ||
-      curTrack.stszCountBoxes !== 1 ||
-      !curTrack.chunkOffsets ||
-      !curTrack.stscRuns ||
-      curTrack.chunkOffsets.length === 0 ||
-      curTrack.stscRuns.length === 0 ||
-      curTrack.stszEntryCount <= 0
-    ) {
-      return null;
-    }
-    const offsets = curTrack.chunkOffsets;
-    const runs = curTrack.stscRuns;
-    if (runs[0].firstChunk !== 1) return null;
-    for (let i = 0; i < runs.length; i++) {
-      if (runs[i].samplesPerChunk <= 0) return null;
-      if (i > 0 && runs[i].firstChunk <= runs[i - 1].firstChunk) return null;
-    }
-    const sizes = curTrack.stszEntrySizes;
-    const fixed = curTrack.stszFixedSize;
-    if (fixed <= 0 && (!sizes || sizes.length < curTrack.stszEntryCount)) return null;
-
-    const ranges: Array<readonly [number, number]> = [];
-    let runIdx = 0;
-    let sampleIdx = 0;
-    let mappedBytes = 0;
-    for (let chunkIdx = 0; chunkIdx < offsets.length && sampleIdx < curTrack.stszEntryCount; chunkIdx++) {
-      const chunkNum = chunkIdx + 1;
-      while (runIdx + 1 < runs.length && chunkNum >= runs[runIdx + 1].firstChunk) runIdx++;
-      const n = _MathMin(runs[runIdx].samplesPerChunk, curTrack.stszEntryCount - sampleIdx);
-      let chunkBytes = 0;
-      if (fixed > 0) {
-        chunkBytes = n * fixed;
-      } else {
-        for (let k = 0; k < n; k++) chunkBytes += sizes![sampleIdx + k];
-      }
-      sampleIdx += n;
-      const cStart = offsets[chunkIdx];
-      const cEnd = cStart + chunkBytes;
-      if (!_isFinite(cStart) || !_isFinite(cEnd) || cStart < 0 || cEnd < cStart || cEnd > b.length) {
+    const resolveTrackChunkRanges = (
+      curTrack: TrackInfo,
+      maxMappedBytes: number = b.length,
+    ): Array<readonly [number, number]> | null => {
+      if (
+        curTrack.chunkTableInvalid ||
+        curTrack.stszCountBoxes !== 1 ||
+        !curTrack.chunkOffsets ||
+        !curTrack.stscRuns ||
+        curTrack.chunkOffsets.length === 0 ||
+        curTrack.stscRuns.length === 0 ||
+        curTrack.stszEntryCount <= 0
+      ) {
         return null;
       }
-      if (chunkBytes > 0) {
-        mappedBytes += chunkBytes;
-        if (mappedBytes > b.length) return null;
-        ranges[ranges.length] = [cStart, cEnd];
+      const offsets = curTrack.chunkOffsets;
+      const runs = curTrack.stscRuns;
+      if (runs[0].firstChunk !== 1) return null;
+      for (let i = 0; i < runs.length; i++) {
+        if (runs[i].samplesPerChunk <= 0) return null;
+        if (i > 0 && runs[i].firstChunk <= runs[i - 1].firstChunk) return null;
       }
-    }
-    if (sampleIdx !== curTrack.stszEntryCount || mappedBytes !== curTrack.stszBytes) return null;
-    return ranges;
-  };
+      const sizes = curTrack.stszEntrySizes;
+      const fixed = curTrack.stszFixedSize;
+      if (fixed <= 0 && (!sizes || sizes.length < curTrack.stszEntryCount)) return null;
+
+      const ranges: Array<readonly [number, number]> = [];
+      let runIdx = 0;
+      let sampleIdx = 0;
+      let mappedBytes = 0;
+      for (let chunkIdx = 0; chunkIdx < offsets.length && sampleIdx < curTrack.stszEntryCount; chunkIdx++) {
+        const chunkNum = chunkIdx + 1;
+        while (runIdx + 1 < runs.length && chunkNum >= runs[runIdx + 1].firstChunk) runIdx++;
+        const n = _MathMin(runs[runIdx].samplesPerChunk, curTrack.stszEntryCount - sampleIdx);
+        let chunkBytes = 0;
+        if (fixed > 0) {
+          chunkBytes = n * fixed;
+        } else {
+          for (let k = 0; k < n; k++) chunkBytes += sizes![sampleIdx + k];
+        }
+        sampleIdx += n;
+        const cStart = offsets[chunkIdx];
+        const cEnd = cStart + chunkBytes;
+        if (!_isFinite(cStart) || !_isFinite(cEnd) || cStart < 0 || cEnd < cStart || cEnd > b.length) {
+          return null;
+        }
+        if (chunkBytes > 0) {
+          mappedBytes += chunkBytes;
+          if (mappedBytes > maxMappedBytes) return null;
+          ranges[ranges.length] = [cStart, cEnd];
+        }
+      }
+      if (sampleIdx !== curTrack.stszEntryCount || mappedBytes !== curTrack.stszBytes) return null;
+      return ranges;
+    };
 
   const readF64Be = (offset: number): number => {
     if (offset + 8 > b.length) return 0;
@@ -2138,7 +2168,44 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     if (curTrack.isFlac) {
       hasFlacTrack = true;
       minFlacSr = minFlacSr === 0 ? sr : _MathMin(minFlacSr, sr);
-      flacMetaTotal += trackSamples;
+      // Do not trust `dfLa` STREAMINFO `maxBlock`/`channels`/`sampleRate` against aliased `stco`
+      // chunks (many chunk offsets pointing to the same high-expansion FLAC silence frame in `mdat`).
+      // Resolve the track's own chunk ranges: if chunks alias beyond container bytes or cannot be
+      // resolved cleanly, fall back to worst-case per-packet FLAC expansion (65535 * 8ch @ 8kHz).
+      let flacTrackSamples = trackSamples;
+      const hasChunkTable =
+        curTrack.chunkOffsets !== null || curTrack.stscRuns !== null || curTrack.chunkTableInvalid;
+      if (hasChunkTable) {
+        const flacRanges = resolveTrackChunkRanges(curTrack, b.length);
+        if (!flacRanges) {
+          const worstFlacScale = resampleScale(8000, targetSampleRate);
+          const worstFlacPackets = _MathCeil(packetCount * 65535 * 8 * worstFlacScale);
+          flacTrackSamples = _MathMax(flacTrackSamples, worstFlacPackets);
+        } else {
+          // Scan each referenced chunk range individually so repeated `stco` offsets pointing at
+          // the same compressed FLAC silence frame are billed on every reference.
+          let flacRangeSamples = 0;
+          const flacRangeBudget = _MathMax(0, maxSamples - nonFlacTotal - flacMetaTotal);
+          for (let ri = 0; ri < flacRanges.length; ri++) {
+            const [rStart, rEnd] = flacRanges[ri];
+            const rangeScan = scanFlacFrameSamples(
+              b,
+              rStart,
+              rEnd,
+              sr || targetSampleRate,
+              _MathMax(0, flacRangeBudget - flacRangeSamples),
+              targetSampleRate,
+            );
+            if (!rangeScan.ok) return rangeScan;
+            flacRangeSamples += rangeScan.samples;
+            if (!_isFinite(flacRangeSamples) || flacRangeSamples > flacRangeBudget) {
+              return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
+            }
+          }
+          flacTrackSamples = _MathMax(flacTrackSamples, flacRangeSamples);
+        }
+      }
+      flacMetaTotal += flacTrackSamples;
     } else {
       nonFlacTotal += trackSamples;
     }
@@ -2513,17 +2580,65 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         enumerable: srDesc.enumerable ?? true,
         value(this: OfflineAudioContext) {
           const rec = _ReflectApply(_WeakMapGet, oacRecords, [this]) as { samples: number; token: object; transferred: boolean } | undefined;
+          const transferRendered = (buf: unknown): void => {
+            if (rec && buf && typeof buf === "object" && !rec.transferred) {
+              rec.transferred = true;
+              budget.transfer(rec.token, buf, rec.samples);
+            }
+          };
+          // Register a native one-shot `complete` listener BEFORE calling `origStartRendering` so
+          // even if Promise[Symbol.species] or Promise.prototype.then is poisoned, `oncomplete`
+          // cannot receive an untracked `renderedBuffer` after `oac` is GC'd.
+          if (rec && _EventTargetAddListener) {
+            try {
+              const listenerOpts = _ObjectCreate(null) as AddEventListenerOptions;
+              listenerOpts.once = true;
+              _ReflectApply(_EventTargetAddListener, this, [
+                "complete",
+                (ev: Event) => {
+                  const buf =
+                    _OacRenderedBufferGet
+                      ? _ReflectApply(_OacRenderedBufferGet, ev, [])
+                      : (ev as { renderedBuffer?: unknown }).renderedBuffer;
+                  transferRendered(buf);
+                },
+                listenerOpts,
+              ]);
+            } catch {
+              /* non-EventTarget mock */
+            }
+          }
           const promise = _ReflectApply(origStartRendering, this, []) as Promise<AudioBuffer>;
           if (!rec) return promise;
-          return _ReflectApply(_PromiseThen, promise, [
-            (buf: AudioBuffer) => {
-              if (buf && typeof buf === "object" && !rec.transferred) {
-                rec.transferred = true;
-                budget.transfer(rec.token, buf, rec.samples);
+          // Temporarily shadow own `constructor: undefined` on `promise` so ECMA-262
+          // `SpeciesConstructor(promise, %Promise%)` returns `%Promise%` directly without
+          // reading `Promise[Symbol.species]` or `Promise.prototype.constructor`.
+          let shadowed = false;
+          try {
+            if (promise && typeof promise === "object") {
+              _ObjectDefineProperty(promise, "constructor", {
+                value: undefined,
+                configurable: true,
+                writable: true,
+                enumerable: false,
+              });
+              shadowed = true;
+            }
+            return _ReflectApply(_PromiseThen, promise, [
+              (buf: AudioBuffer) => {
+                transferRendered(buf);
+                return buf;
+              },
+            ]) as Promise<AudioBuffer>;
+          } finally {
+            if (shadowed) {
+              try {
+                _ReflectDeleteProperty(promise, "constructor");
+              } catch {
+                /* ignore */
               }
-              return buf;
-            },
-          ]) as Promise<AudioBuffer>;
+            }
+          }
         },
       });
     }

@@ -33,6 +33,7 @@ export const PATH2D_BUDGET_BLOCK = 4096;
 // Capture primordials at module load before any untrusted script executes.
 const _Number = Number;
 const _String = String;
+const _Boolean = Boolean;
 const _RangeError = RangeError;
 const _TypeError = TypeError;
 const _isFinite = Number.isFinite;
@@ -234,6 +235,11 @@ export function createByteBudget(opts: {
 
   type ObjRecord = { bytes: number; token: object };
   const records = new _WeakMap<object, ObjRecord>();
+  const epochs = new _WeakMap<object, number>();
+  const bumpEpoch = (target: object): void => {
+    const cur = (_ReflectApply(_WeakMapGet, epochs, [target]) as number | undefined) ?? 0;
+    _ReflectApply(_WeakMapSet, epochs, [target, cur + 1]);
+  };
 
   const onFinalize = (held: number) => {
     live = _MathMax(0, live - held);
@@ -265,6 +271,7 @@ export function createByteBudget(opts: {
   };
 
   const setRecord = (target: object, newBytes: number): boolean => {
+    bumpEpoch(target);
     const existing = _ReflectApply(_WeakMapGet, records, [target]) as ObjRecord | undefined;
     if (existing) {
       unregisterToken(existing.token);
@@ -321,6 +328,7 @@ export function createByteBudget(opts: {
       if (!_isFinite(newBytes) || newBytes < 0) {
         throw new _RangeError(`${label} exceeds maximum budget (${maxBytes} ${unit}).`);
       }
+      const startEpoch = (_ReflectApply(_WeakMapGet, epochs, [target]) as number | undefined) ?? 0;
       const existing = _ReflectApply(_WeakMapGet, records, [target]) as ObjRecord | undefined;
       const prevBytes = existing ? existing.bytes : 0;
       const delta = newBytes - prevBytes;
@@ -338,6 +346,15 @@ export function createByteBudget(opts: {
         commit() {
           if (settled) return;
           settled = true;
+          const curEpoch = (_ReflectApply(_WeakMapGet, epochs, [target]) as number | undefined) ?? 0;
+          if (curEpoch !== startEpoch) {
+            // A re-entrant update already updated `records[target]` and `live` to a newer size;
+            // only release our upfront reservation without clobbering the newer record or double-subtracting.
+            if (reservedDelta > 0) {
+              live = _MathMax(0, live - reservedDelta);
+            }
+            return;
+          }
           if (delta < 0) {
             live = _MathMax(0, live + delta);
           }
@@ -358,6 +375,7 @@ export function createByteBudget(opts: {
     releaseObject(target: object): void {
       const existing = _ReflectApply(_WeakMapGet, records, [target]) as ObjRecord | undefined;
       if (!existing) return;
+      bumpEpoch(target);
       unregisterToken(existing.token);
       live = _MathMax(0, live - existing.bytes);
       _ReflectApply(_WeakMapDelete, records, [target]);
@@ -2248,6 +2266,32 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return origGet;
   };
 
+  const sanitizeContextOptions = (raw: unknown): unknown => {
+    if (!isWebIdlObject(raw)) return raw;
+    const rec = raw as Record<string, unknown>;
+    const clean = _ObjectCreate(null) as Record<string, unknown>;
+    for (const boolKey of [
+      "alpha",
+      "desynchronized",
+      "willReadFrequently",
+      "depth",
+      "stencil",
+      "antialias",
+      "premultipliedAlpha",
+      "preserveDrawingBuffer",
+      "failIfMajorPerformanceCaveat",
+      "xrCompatible",
+    ] as const) {
+      const v = rec[boolKey];
+      if (v !== undefined) clean[boolKey] = _Boolean(v);
+    }
+    for (const strKey of ["colorSpace", "powerPreference", "pixelFormat"] as const) {
+      const v = rec[strKey];
+      if (v !== undefined) clean[strKey] = _String(v);
+    }
+    return clean;
+  };
+
   if (CanvasCtor) {
     capCanvasDimensionAccessor(CanvasCtor.prototype, "width", origCanvasHeightGet, "HTMLCanvasElement");
     capCanvasDimensionAccessor(CanvasCtor.prototype, "height", origCanvasWidthGet, "HTMLCanvasElement");
@@ -2259,12 +2303,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         writable: false,
         enumerable: gcDesc.enumerable ?? true,
         value(this: HTMLCanvasElement, ...args: unknown[]) {
+          // Coerce contextId and context attributes BEFORE reserving budget so hostile option
+          // getters cannot re-enter canvas resizing between prepareObjectUpdate() and commit().
+          const fwd: unknown[] = [];
+          if (args.length >= 1) fwd[0] = _String(args[0]);
+          if (args.length >= 2) fwd[1] = sanitizeContextOptions(args[1]);
           const curW = _Number(_ReflectApply(origCanvasWidthGet, this, []));
           const curH = _Number(_ReflectApply(origCanvasHeightGet, this, []));
           const bytes = _isFinite(curW) && _isFinite(curH) && curW > 0 && curH > 0 ? curW * curH * 4 : 0;
           const update = graphicsBudget.prepareObjectUpdate(this, bytes, "HTMLCanvasElement");
           try {
-            const ctx = _ReflectApply(origGetContext, this, args);
+            const ctx = _ReflectApply(origGetContext, this, fwd);
             if (ctx) update.commit();
             else update.rollback();
             return ctx;
@@ -2356,6 +2405,39 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   if (NativeOffscreenCanvas) {
     capCanvasDimensionAccessor(NativeOffscreenCanvas.prototype, "width", origOffscreenHeightGet, "OffscreenCanvas");
     capCanvasDimensionAccessor(NativeOffscreenCanvas.prototype, "height", origOffscreenWidthGet, "OffscreenCanvas");
+    const ocGcDesc = _ObjectGetOwnPropertyDescriptor(NativeOffscreenCanvas.prototype, "getContext");
+    if (
+      ocGcDesc &&
+      typeof ocGcDesc.value === "function" &&
+      ocGcDesc.configurable !== false &&
+      origOffscreenWidthGet &&
+      origOffscreenHeightGet
+    ) {
+      const origOcGetContext = ocGcDesc.value as (...args: unknown[]) => unknown;
+      _ObjectDefineProperty(NativeOffscreenCanvas.prototype, "getContext", {
+        configurable: false,
+        writable: false,
+        enumerable: ocGcDesc.enumerable ?? true,
+        value(this: OffscreenCanvas, ...args: unknown[]) {
+          const fwd: unknown[] = [];
+          if (args.length >= 1) fwd[0] = _String(args[0]);
+          if (args.length >= 2) fwd[1] = sanitizeContextOptions(args[1]);
+          const curW = _Number(_ReflectApply(origOffscreenWidthGet, this, []));
+          const curH = _Number(_ReflectApply(origOffscreenHeightGet, this, []));
+          const bytes = _isFinite(curW) && _isFinite(curH) && curW > 0 && curH > 0 ? curW * curH * 4 : 0;
+          const update = graphicsBudget.prepareObjectUpdate(this, bytes, "OffscreenCanvas");
+          try {
+            const ctx = _ReflectApply(origOcGetContext, this, fwd);
+            if (ctx) update.commit();
+            else update.rollback();
+            return ctx;
+          } catch (err) {
+            update.rollback();
+            throw err;
+          }
+        },
+      });
+    }
     const CappedOffscreenCanvas: typeof OffscreenCanvas = new _Proxy(NativeOffscreenCanvas, {
       construct(target, argArray, newTarget): OffscreenCanvas {
         const w = capDimValue(argArray[0], 1);
@@ -4226,6 +4308,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   const classifyConstructedBlobParts = (
     rawParts: unknown,
     mimeType: string,
+    copyBufferParts = false,
   ): {
     cleanParts: BlobPart[] | null;
     verdict: "safe" | "blocked" | "unverified";
@@ -4304,6 +4387,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     // Pass 2: after all user coercions have finished, capture final bytes from all parts.
     const byteViews: Uint8Array[] = [];
     let totalBytes = 0;
+    let hasBufferPart = false;
     const headBuf = new _Uint8Array(SVG_PROBE_BYTES);
     let headLen = 0;
     for (let i = 0; i < cleanParts.length; i++) {
@@ -4314,6 +4398,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           return { cleanParts, verdict: "unverified" };
         }
         view = fresh.view;
+        hasBufferPart = true;
       }
       byteViews[byteViews.length] = view;
       totalBytes += view.byteLength;
@@ -4321,6 +4406,25 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const take = _MathMin(SVG_PROBE_BYTES - headLen, view.byteLength);
         _ReflectApply(_u8Set, headBuf, [take === view.byteLength ? view : _ReflectApply(_u8Subarray, view, [0, take]), headLen]);
         headLen += take;
+      }
+    }
+    // When constructed with a custom `newTarget` (e.g. Proxy subclassing via Reflect.construct),
+    // V8 reads `newTarget.prototype` AFTER this classification and BEFORE native Blob/File copies
+    // BufferSource bytes. Snapshot caller-owned buffers into private Uint8Array copies (up to
+    // MAX_IMAGE_BLOB_BYTES) or mark unverified so a `newTarget.prototype` getter cannot mutate
+    // already-verified bytes in place.
+    if (copyBufferParts && hasBufferPart) {
+      if (totalBytes > MAX_IMAGE_BLOB_BYTES) {
+        return { cleanParts, verdict: "unverified" };
+      }
+      for (let i = 0; i < cleanParts.length; i++) {
+        if (!encodedStrings[i]) {
+          const src = byteViews[i];
+          const copy = new _Uint8Array(src.byteLength);
+          if (src.byteLength > 0) _ReflectApply(_u8Set, copy, [src, 0]);
+          cleanParts[i] = copy;
+          byteViews[i] = copy;
+        }
       }
     }
 
@@ -4413,7 +4517,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           return b;
         }
         const { bag, mime } = argArray.length >= 2 ? sanitizeBlobBag(argArray[1]) : { bag: undefined, mime: "" };
-        const classified = classifyConstructedBlobParts(argArray[0], mime);
+        const classified = classifyConstructedBlobParts(argArray[0], mime, nt !== target);
         if (classified.cleanParts === null) {
           return _ReflectConstruct(target, bag !== undefined ? [argArray[0], bag] : [argArray[0]], nt) as Blob;
         }
@@ -4503,7 +4607,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           if (rec.lastModified !== undefined) clean.lastModified = _Number(rec.lastModified);
           bag = clean as FilePropertyBag;
         }
-        const classified = classifyConstructedBlobParts(argArray[0], mime);
+        const classified = classifyConstructedBlobParts(argArray[0], mime, nt !== target);
         if (classified.cleanParts === null) {
           return _ReflectConstruct(target, bag !== undefined ? [argArray[0], fileName, bag] : [argArray[0], fileName], nt) as File;
         }
@@ -4704,6 +4808,27 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   if (typeof HTMLLinkElement !== "undefined") {
     guardUrlStringAccessor(HTMLLinkElement.prototype, "href", "HTMLLinkElement.href", assertSafeLinkHrefUrl);
     guardUrlStringAccessor(HTMLLinkElement.prototype, "imageSrcset", "HTMLLinkElement.imageSrcset", assertSafeSrcsetValue);
+  }
+  if (typeof HTMLBodyElement !== "undefined") {
+    guardUrlStringAccessor(HTMLBodyElement.prototype, "background", "HTMLBodyElement.background", assertSafeDataImageUrl);
+  }
+  if (typeof HTMLTableElement !== "undefined") {
+    guardUrlStringAccessor(HTMLTableElement.prototype, "background", "HTMLTableElement.background", assertSafeDataImageUrl);
+  }
+  if (typeof HTMLTableSectionElement !== "undefined") {
+    guardUrlStringAccessor(HTMLTableSectionElement.prototype, "background", "HTMLTableSectionElement.background", assertSafeDataImageUrl);
+  }
+  if (typeof HTMLTableRowElement !== "undefined") {
+    guardUrlStringAccessor(HTMLTableRowElement.prototype, "background", "HTMLTableRowElement.background", assertSafeDataImageUrl);
+  }
+  if (typeof HTMLTableCellElement !== "undefined") {
+    guardUrlStringAccessor(HTMLTableCellElement.prototype, "background", "HTMLTableCellElement.background", assertSafeDataImageUrl);
+  }
+  if (typeof HTMLObjectElement !== "undefined") {
+    guardUrlStringAccessor(HTMLObjectElement.prototype, "data", "HTMLObjectElement.data", assertSafeDataImageUrl);
+  }
+  if (typeof HTMLEmbedElement !== "undefined") {
+    guardUrlStringAccessor(HTMLEmbedElement.prototype, "src", "HTMLEmbedElement.src", assertSafeDataImageUrl);
   }
 
   if (typeof SVGAnimatedString !== "undefined") {
@@ -5409,6 +5534,32 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
     return true;
   };
+  const assertSafeSmilAnimValue = (valStr: string, attrLabel: string, splitList: boolean): void => {
+    assertSafeCssDataImages(valStr, attrLabel, maxDim);
+    assertSafeDataImageUrl(valStr, attrLabel);
+    if (splitList && _ReflectApply(_StringIndexOf, valStr, [";"]) >= 0) {
+      let start = 0;
+      const len = valStr.length;
+      while (start <= len) {
+        const semi = _ReflectApply(_StringIndexOf, valStr, [";", start]) as number;
+        const end = semi >= 0 ? semi : len;
+        const seg = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, valStr, [start, end]), []) as string;
+        if (seg.length > 0) {
+          assertSafeDataImageUrl(seg, attrLabel);
+        }
+        if (semi < 0) break;
+        start = semi + 1;
+      }
+    }
+  };
+  const isNativeObjectElement = (el: unknown): boolean => {
+    if (!origElementLocalNameGet || !el || typeof el !== "object") return false;
+    try {
+      return _ReflectApply(origElementLocalNameGet, el, []) === "object";
+    } catch {
+      return false;
+    }
+  };
   const validateElementAttrValue = (el: unknown, attrName: string, rawVal: unknown): string | null => {
     const lower = _ReflectApply(_StringToLowerCase, attrName, []) as string;
     const colonIdx = _ReflectApply(_StringLastIndexOf, lower, [":"]) as number;
@@ -5418,12 +5569,19 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       assertSafeCssDataImages(valStr, "Element style attribute", maxDim);
       return valStr;
     }
+    if (localLower === "to" || localLower === "from" || localLower === "by" || localLower === "values") {
+      const valStr = _String(rawVal);
+      assertSafeSmilAnimValue(valStr, `Element ${lower} attribute`, localLower === "values");
+      return valStr;
+    }
     if (
       localLower === "src" ||
       localLower === "srcset" ||
       localLower === "href" ||
       localLower === "poster" ||
-      localLower === "imagesrcset"
+      localLower === "imagesrcset" ||
+      localLower === "background" ||
+      (localLower === "data" && isNativeObjectElement(el))
     ) {
       const valStr = _String(rawVal);
       if (localLower === "srcset" || localLower === "imagesrcset") {
@@ -5451,7 +5609,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       lower === "srcset" ||
       lower === "href" ||
       lower === "poster" ||
-      lower === "imagesrcset"
+      lower === "imagesrcset" ||
+      lower === "background" ||
+      lower === "data" ||
+      lower === "to" ||
+      lower === "from" ||
+      lower === "by" ||
+      lower === "values"
     ) {
       const cur = _ReflectApply(origAttrValueDesc.get, attr, []);
       validateElementAttrValue(targetEl ?? meta.owner, lower, cur);
@@ -6119,26 +6283,55 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         ["clipPath", "clip-path"],
         ["offsetPath", "offset-path"],
       ];
-      for (let i = 0; i < imageStyleProps.length; i++) {
-        const camel = imageStyleProps[i][0];
-        const kebab = imageStyleProps[i][1];
-        const names = camel === kebab ? [camel] : [camel, kebab];
-        for (let j = 0; j < names.length; j++) {
-          const propName = names[j];
-          const d = _ObjectGetOwnPropertyDescriptor(cssProto, propName);
-          if (d && d.configurable === false) continue;
-          _ObjectDefineProperty(cssProto, propName, {
-            configurable: false,
-            enumerable: true,
-            get(this: CSSStyleDeclaration) {
-              return _ReflectApply(origGetPropertyValue, this, [kebab]);
-            },
-            set(this: CSSStyleDeclaration, value: unknown) {
-              const valStr = value == null ? "" : _String(value);
-              assertSafeCssDataImages(valStr, `CSSStyleDeclaration.${propName}`, maxDim);
-              _ReflectApply(origSetProperty, this, [kebab, valStr]);
-            },
-          });
+      // Guard both CSSStyleDeclaration.prototype AND Chromium 136+ CSS sub-interface prototypes
+      // (CSSStyleProperties.prototype shadows CSSStyleDeclaration.prototype on element.style and
+      // CSSStyleRule.style, so property assignments would otherwise bypass CSSStyleDeclaration).
+      const cssTargetProtos: object[] = [cssProto];
+      const gRec = globalThis as Record<string, unknown>;
+      for (const subName of [
+        "CSSStyleProperties",
+        "CSSPageDescriptors",
+        "CSSPositionTryDescriptors",
+        "CSSKeyframeProperties",
+      ] as const) {
+        const subCtor = gRec[subName];
+        if (typeof subCtor === "function") {
+          const subProto = (subCtor as { prototype?: unknown }).prototype;
+          if (subProto && typeof subProto === "object") {
+            let dup = false;
+            for (let pi = 0; pi < cssTargetProtos.length; pi++) {
+              if (cssTargetProtos[pi] === subProto) {
+                dup = true;
+                break;
+              }
+            }
+            if (!dup) cssTargetProtos[cssTargetProtos.length] = subProto;
+          }
+        }
+      }
+      for (let pi = 0; pi < cssTargetProtos.length; pi++) {
+        const targetProto = cssTargetProtos[pi];
+        for (let i = 0; i < imageStyleProps.length; i++) {
+          const camel = imageStyleProps[i][0];
+          const kebab = imageStyleProps[i][1];
+          const names = camel === kebab ? [camel] : [camel, kebab];
+          for (let j = 0; j < names.length; j++) {
+            const propName = names[j];
+            const d = _ObjectGetOwnPropertyDescriptor(targetProto, propName);
+            if (d && d.configurable === false) continue;
+            _ObjectDefineProperty(targetProto, propName, {
+              configurable: false,
+              enumerable: true,
+              get(this: CSSStyleDeclaration) {
+                return _ReflectApply(origGetPropertyValue, this, [kebab]);
+              },
+              set(this: CSSStyleDeclaration, value: unknown) {
+                const valStr = value == null ? "" : _String(value);
+                assertSafeCssDataImages(valStr, `CSSStyleDeclaration.${propName}`, maxDim);
+                _ReflectApply(origSetProperty, this, [kebab, valStr]);
+              },
+            });
+          }
         }
       }
     }
@@ -6530,6 +6723,22 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       nextBytes !== prevBytes ? graphicsBudget.prepareObjectUpdate(target, nextBytes, label) : null;
     return {
       commit() {
+        const cur = (_ReflectApply(_WeakMapGet, pathSegmentCounts, [target]) as number | undefined) ?? 0;
+        if (cur !== prev) {
+          // Defense in depth: if any re-entrant path mutation occurred despite arg coercion,
+          // accumulate onto the current count instead of overwriting with the stale `next`.
+          const merged = cur + delta;
+          budgetUpdate?.rollback();
+          if (!_isFinite(merged) || merged > MAX_PATH2D_SEGMENTS) {
+            _ReflectApply(_WeakMapSet, pathSegmentCounts, [target, MAX_PATH2D_SEGMENTS]);
+            throw new _RangeError(`${label} exceeds maximum path segments (${MAX_PATH2D_SEGMENTS}).`);
+          }
+          const mergedBytes = pathBudgetBlocks(merged);
+          const syncUpdate = graphicsBudget.prepareObjectUpdate(target, mergedBytes, label);
+          syncUpdate.commit();
+          _ReflectApply(_WeakMapSet, pathSegmentCounts, [target, merged]);
+          return;
+        }
         budgetUpdate?.commit();
         _ReflectApply(_WeakMapSet, pathSegmentCounts, [target, next]);
       },
@@ -6537,6 +6746,102 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         budgetUpdate?.rollback();
       },
     };
+  };
+
+  const sanitizeDomPointRadii = (raw: unknown): unknown => {
+    if (raw === undefined) return undefined;
+    if (typeof raw === "number") return raw;
+    if (!isWebIdlObject(raw)) return _Number(raw);
+    const rec = raw as Record<string, unknown>;
+    // DOMPointInit (`{ x, y }`) vs iterable sequence of up to 4 radii.
+    const iterFn = (raw as Record<PropertyKey, unknown>)[_SymbolIterator];
+    if (typeof iterFn === "function") {
+      const iter = _ReflectApply(iterFn as () => Iterator<unknown>, raw, []);
+      const arr: unknown[] = [];
+      // Canvas roundRect rejects > 4 radii with RangeError; collect up to 5 so native error matches.
+      while (arr.length < 5) {
+        const step = iter.next();
+        if (step.done) break;
+        const item = step.value;
+        if (isWebIdlObject(item)) {
+          const pt = item as Record<string, unknown>;
+          const cleanPt = _ObjectCreate(null) as Record<string, unknown>;
+          if (pt.x !== undefined) cleanPt.x = _Number(pt.x);
+          if (pt.y !== undefined) cleanPt.y = _Number(pt.y);
+          arr[arr.length] = cleanPt;
+        } else {
+          arr[arr.length] = _Number(item);
+        }
+      }
+      return arr;
+    }
+    const cleanPt = _ObjectCreate(null) as Record<string, unknown>;
+    if (rec.x !== undefined) cleanPt.x = _Number(rec.x);
+    if (rec.y !== undefined) cleanPt.y = _Number(rec.y);
+    return cleanPt;
+  };
+
+  const sanitizeDomMatrix2DInit = (raw: unknown): unknown => {
+    if (!isWebIdlObject(raw)) return raw;
+    const rec = raw as Record<string, unknown>;
+    const clean = _ObjectCreate(null) as Record<string, unknown>;
+    for (const numKey of [
+      "a",
+      "b",
+      "c",
+      "d",
+      "e",
+      "f",
+      "m11",
+      "m12",
+      "m13",
+      "m14",
+      "m21",
+      "m22",
+      "m23",
+      "m24",
+      "m31",
+      "m32",
+      "m33",
+      "m34",
+      "m41",
+      "m42",
+      "m43",
+      "m44",
+    ] as const) {
+      const v = rec[numKey];
+      if (v !== undefined) clean[numKey] = _Number(v);
+    }
+    if (rec.is2D !== undefined) clean.is2D = _Boolean(rec.is2D);
+    return clean;
+  };
+
+  const coercePathMethodArgs = (method: string, rawArgs: IArguments): unknown[] => {
+    const argc = rawArgs.length;
+    if (method === "closePath") return [];
+    const out: unknown[] = [];
+    if (method === "arc") {
+      for (let k = 0; k < argc && k < 6; k++) {
+        out[k] = k === 5 ? _Boolean(rawArgs[k]) : _Number(rawArgs[k]);
+      }
+      return out;
+    }
+    if (method === "ellipse") {
+      for (let k = 0; k < argc && k < 8; k++) {
+        out[k] = k === 7 ? _Boolean(rawArgs[k]) : _Number(rawArgs[k]);
+      }
+      return out;
+    }
+    if (method === "roundRect") {
+      for (let k = 0; k < argc && k < 4; k++) out[k] = _Number(rawArgs[k]);
+      if (argc >= 5) out[4] = sanitizeDomPointRadii(rawArgs[4]);
+      return out;
+    }
+    const maxNumeric = method === "bezierCurveTo" ? 6 : method === "arcTo" ? 5 : method === "quadraticCurveTo" || method === "rect" ? 4 : 2;
+    for (let k = 0; k < argc && k < maxNumeric; k++) {
+      out[k] = _Number(rawArgs[k]);
+    }
+    return out;
   };
 
   const PATH_CMD_COSTS: ReadonlyArray<readonly [string, number]> = [
@@ -6587,9 +6892,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           if (!this || typeof this !== "object") {
             return _ReflectApply(orig, this, arguments);
           }
+          // Coerce all WebIDL arguments upfront so hostile `valueOf()` / dictionary getters
+          // cannot re-enter path builders between `preparePathIncrement()` and `commit()`.
+          const coerced = coercePathMethodArgs(method, arguments);
           const update = preparePathIncrement(this, cost, `${labelPrefix}.${method}`);
           try {
-            const res = _ReflectApply(orig, this, arguments);
+            const res = _ReflectApply(orig, this, coerced);
             update.commit();
             return res;
           } catch (err) {
@@ -6633,6 +6941,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           if (!this || typeof this !== "object" || !path || typeof path !== "object") {
             return _ReflectApply(origAddPath, this, arguments);
           }
+          // Sanitize optional DOMMatrix2DInit BEFORE reading segment counts so transform getters
+          // cannot mutate `this` or `path` between accounting and native `addPath()`.
+          const fwd: unknown[] = [path as Path2D];
+          if (rest.length >= 1 && rest[0] !== undefined) {
+            fwd[1] = sanitizeDomMatrix2DInit(rest[0]);
+          }
           const selfSegs = (_ReflectApply(_WeakMapGet, pathSegmentCounts, [this]) as number | undefined) ?? 0;
           const srcSegs =
             path === this
@@ -6642,7 +6956,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                 : 1024;
           const update = preparePathIncrement(this, srcSegs, "Path2D.addPath");
           try {
-            const res = _ReflectApply(origAddPath, this, [path as Path2D, ...rest]);
+            const res = _ReflectApply(origAddPath, this, fwd);
             update.commit();
             return res;
           } catch (err) {
@@ -6663,10 +6977,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const arg0 = argArray[0];
           if (arg0 && typeof arg0 === "object" && _ReflectApply(_WeakSetHas, trackedPath2Ds, [arg0])) {
             initSegs = (_ReflectApply(_WeakMapGet, pathSegmentCounts, [arg0]) as number | undefined) ?? 0;
-            fwd = [arg0];
+            // When subclassed with a custom `newTarget`, snapshot `arg0` via native Path2D first so
+            // a `newTarget.prototype` getter cannot mutate `arg0` before native copy reads it.
+            fwd = [nt !== target ? _ReflectConstruct(target, [arg0], target) : arg0];
           } else if (isNativePath2DObject(arg0)) {
             initSegs = MAX_PATH2D_SEGMENTS;
-            fwd = [arg0];
+            fwd = [nt !== target ? _ReflectConstruct(target, [arg0], target) : arg0];
           } else {
             const dStr = _String(arg0);
             initSegs = estimateSvgPathSegments(dStr);
@@ -6985,10 +7301,26 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       }
     };
 
+    const defaultVaoByContext = new _WeakMap<object, object>();
+    const getBoundVaoOrDefault = (ctx: unknown, queryBoundVao: boolean): object | null => {
+      if (queryBoundVao) {
+        const bound = getBound(ctx, 0x85b5 /* VERTEX_ARRAY_BINDING */);
+        if (bound) return bound;
+      }
+      if (!ctx || typeof ctx !== "object") return null;
+      let defVao = _ReflectApply(_WeakMapGet, defaultVaoByContext, [ctx as object]) as object | undefined;
+      if (!defVao) {
+        defVao = _ObjectCreate(null) as object;
+        _ReflectApply(_WeakMapSet, defaultVaoByContext, [ctx as object, defVao]);
+      }
+      return defVao;
+    };
+
     const maxVertexAttribsByContext = new _WeakMap<object, number>();
     const syncVaoAttribBinding = (ctx: unknown, index: number): void => {
       if (!origGetVertexAttrib || !origGetParam) return;
-      const vao = getBound(ctx, 0x85b5 /* VERTEX_ARRAY_BINDING */);
+      const queryBoundVao = isWebGL2 || (Boolean(ctx && typeof ctx === "object") && _ReflectApply(_WeakSetHas, hasOesVaoExt, [ctx as object]));
+      const vao = getBoundVaoOrDefault(ctx, queryBoundVao);
       if (!vao || !ctx || typeof ctx !== "object") return;
       try {
         let maxAttribs = _ReflectApply(_WeakMapGet, maxVertexAttribsByContext, [ctx]) as number | undefined;
@@ -7732,8 +8064,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const target = toGLenum(args[0]);
         const buf = args[1];
         const res = _ReflectApply(orig, this, [target, buf]);
-        if (target === 0x8893 /* ELEMENT_ARRAY_BUFFER */ && (isWebGL2 || (this && typeof this === "object" && _ReflectApply(_WeakSetHas, hasOesVaoExt, [this as object])))) {
-          const vao = getBound(this, 0x85b5 /* VERTEX_ARRAY_BINDING */);
+        if (target === 0x8893 /* ELEMENT_ARRAY_BUFFER */) {
+          const queryBoundVao = isWebGL2 || (Boolean(this && typeof this === "object") && _ReflectApply(_WeakSetHas, hasOesVaoExt, [this as object]));
+          const vao = getBoundVaoOrDefault(this, queryBoundVao);
           if (vao) setContainerSlot(vao, "ebo", getBound(this, 0x8895 /* ELEMENT_ARRAY_BUFFER_BINDING */));
         }
         return res;
@@ -7745,9 +8078,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (args.length < 6) return _ReflectApply(orig, this, args);
         const index = toGLenum(args[0]);
         const res = _ReflectApply(orig, this, [index, args[1], args[2], args[3], args[4], args[5]]);
-        if (isWebGL2 || (this && typeof this === "object" && _ReflectApply(_WeakSetHas, hasOesVaoExt, [this as object]))) {
-          syncVaoAttribBinding(this, index);
-        }
+        syncVaoAttribBinding(this, index);
         return res;
       };
     });
@@ -7887,13 +8218,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               // Per OpenGL ES 3.0 spec section 5.1.2, glDeleteBuffers detaches ELEMENT_ARRAY_BUFFER
               // from the currently bound VAO and inactive TransformFeedback slots, whereas generic
               // vertexAttribPointer bindings (`attr:*`) stay pinned until VAO deletion or rebind.
-              if (isWebGL2 || (this && typeof this === "object" && _ReflectApply(_WeakSetHas, hasOesVaoExt, [this as object]))) {
-                const boundVao = getBound(this, 0x85b5 /* VERTEX_ARRAY_BINDING */);
-                if (boundVao) {
-                  const vaoSlots = _ReflectApply(_WeakMapGet, containerSlots, [boundVao]) as Map<string, object> | undefined;
-                  if (vaoSlots && _ReflectApply(_MapGet, vaoSlots, ["ebo"]) === obj) {
-                    setContainerSlot(boundVao, "ebo", null);
-                  }
+              const queryBoundVao = isWebGL2 || (Boolean(this && typeof this === "object") && _ReflectApply(_WeakSetHas, hasOesVaoExt, [this as object]));
+              const boundVao = getBoundVaoOrDefault(this, queryBoundVao);
+              if (boundVao) {
+                const vaoSlots = _ReflectApply(_WeakMapGet, containerSlots, [boundVao]) as Map<string, object> | undefined;
+                if (vaoSlots && _ReflectApply(_MapGet, vaoSlots, ["ebo"]) === obj) {
+                  setContainerSlot(boundVao, "ebo", null);
                 }
               }
               if (isWebGL2) {

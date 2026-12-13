@@ -4,6 +4,7 @@ import { installUntrustedFrameSandbox } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../shared/graphics-budget.ts";
 import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
+  MIN_STRUDEL_CPS,
   type GuardedStrudelHap,
   type SuperdoughSoundMapLike,
   hardenSuperdoughSoundMap,
@@ -383,9 +384,11 @@ let loaderCallsInEval = 0;
 let lastEditedPattern: Pattern | null = null;
 let activeEvalTicket: number | null = null;
 let evalInFlight = 0;
+let bootstrappingRepl = false;
 
 const initialization = initStrudel({
   editPattern: (pattern: Pattern) => {
+    if (bootstrappingRepl) return pattern;
     if (activeEvalTicket === null || activeEvalTicket !== generation) {
       throw new PatternSafetyError("Evaluation timed out or was superseded.");
     }
@@ -430,8 +433,20 @@ const initialization = initStrudel({
       error = value.message;
     }
   },
-}).then((repl) => {
+}).then(async (repl) => {
   replHandle = repl;
+  // Trigger Strudel's one-time `injectPatternMethods()` BEFORE sealing Pattern.prototype and
+  // locking REPL-injected globals (`all`, `each`, `hush`, `cpm`, `setCps`, `setcps`, `setCpm`, `setcpm`)
+  // so every `repl.evaluate()` thereafter sees non-configurable read-only bindings with silent-write
+  // setters instead of writable/configurable targets that untrusted code can poison or brick.
+  bootstrappingRepl = true;
+  try {
+    await evaluate("silence", false);
+  } catch {
+    /* ignore bootstrap failure; lockdown still proceeds */
+  } finally {
+    bootstrappingRepl = false;
+  }
   const rawSoundMap = (globalThis as Record<string, unknown>).soundMap;
   if (rawSoundMap && typeof rawSoundMap === "object") {
     capturedSoundMap = rawSoundMap as SuperdoughSoundMapLike;
@@ -495,26 +510,48 @@ const initialization = initStrudel({
     scopeOverrides.aliasBank = wrappedAliasBank;
   }
   // Lock down REPL/scheduler/context/worklet/superdough/soundfont globals on BOTH globalThis and
-  // @strudel/core's strudelScope mirror before any untrusted code runs.
+  // @strudel/core's strudelScope mirror, seal Pattern/State/Hap/TimeSpan/Fraction prototypes, and
+  // lock REPL-reassigned methods/globals as non-configurable silent-write slots before any untrusted code runs.
   lockdownStrudelScope({
     patternProto: StrudelPatternCtor?.prototype as Record<string, unknown> | undefined,
     sanitizedScopeOverrides: scopeOverrides,
+    sealPatternProto: true,
+    silentWritePatternMethods: [
+      "p",
+      "q",
+      "q1",
+      "q2",
+      "q3",
+      "q4",
+      "q5",
+      "q6",
+      "q7",
+      "q8",
+      "q9",
+      "cpm",
+      "_cpm",
+    ],
+    silentWriteGlobals: ["all", "each", "hush", "cpm", "setCps", "setcps", "setCpm", "setcpm"],
+    extraSealedProtos: [TimeSpan?.prototype],
   });
   hardenSuperdoughSoundMap(capturedSoundMap, { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap });
   // Seal JS built-in constructors, prototypes (including String.prototype after initStrudel's
   // miniAllStrings(), Object/Array/Map/Set/WeakRef/Promise/Function/Number/RegExp/Math/JSON/Error/TypedArray),
   // and iterator prototypes before ready is signaled or any untrusted Strudel code executes.
   lockSandboxBuiltins();
-  // Guard scheduler.cps against runaway tempo from both setcps() and per-hap .cps() values.
+  // Guard scheduler.cps against runaway or near-zero tempo from both setcps() and per-hap .cps() values.
   if (repl?.scheduler) {
-    let safeCps = _isFinite(repl.scheduler.cps) && repl.scheduler.cps > 0 && repl.scheduler.cps <= MAX_STRUDEL_CPS ? repl.scheduler.cps : 0.5;
+    let safeCps =
+      _isFinite(repl.scheduler.cps) && repl.scheduler.cps >= MIN_STRUDEL_CPS && repl.scheduler.cps <= MAX_STRUDEL_CPS
+        ? repl.scheduler.cps
+        : 0.5;
     _ObjectDefineProperty(repl.scheduler, "cps", {
       configurable: false,
       enumerable: true,
       get: () => safeCps,
       set: (value: unknown) => {
         const n = _Number(value);
-        if (!_isFinite(n) || n <= 0 || n > MAX_STRUDEL_CPS) {
+        if (!_isFinite(n) || n < MIN_STRUDEL_CPS || n > MAX_STRUDEL_CPS) {
           if (activeEvalTicket !== null && activeEvalTicket === generation) {
             lastRejectedCps = n;
           }

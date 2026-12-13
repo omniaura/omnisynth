@@ -16,7 +16,7 @@ import { inElectronMain, installPlaywrightChromium, invokeRender, openRenderHost
 import { doctorReport, formatDoctor } from "./doctor.ts";
 import { compose } from "./compose.ts";
 import { saveMemory } from "./ditto.ts";
-import { checkStrudel, loadInput, renderInput, songLength, validateSong, withSongMeter, withSongTempo } from "./render.ts";
+import { checkStrudel, loadInput, renderInput, songLength, validateSong, withSongMeter, withSongTempo, withWatchdog } from "./render.ts";
 import { BANK_PRESETS, cacheDir, renderUrlPolicy, resolveBanks } from "./samples.ts";
 import type { BitDepth } from "./wav.ts";
 import { formatMixcheck, MAX_STEMS, mixcheck, parseLabels, parseRoles, stemPaths, type Target } from "./mixcheck.ts";
@@ -429,7 +429,11 @@ async function run(argv: string[]): Promise<number> {
       if (input.kind === "tone") {
         const host = await openRenderHost({ seed, offline: true, log });
         try {
-          const instruments = ((await invokeRender(host.page, "toneInstruments")) as { all: string[] }).all;
+          const instruments = (
+            (await withWatchdog(invokeRender(host.page, "toneInstruments"), { out: "", timeoutMs: 60_000 }, "toneInstruments", host)) as {
+              all: string[];
+            }
+          ).all;
           // Same overrides as `render` for Tone songs (--bpm scales section tempos, --meter sets the song meter).
           let song = input.song;
           if (num(flags, "bpm") !== undefined) song = withSongTempo(song, num(flags, "bpm")!);
@@ -718,7 +722,7 @@ async function run(argv: string[]): Promise<number> {
       }
       const host = await openRenderHost({ offline: bool(flags, "offline"), log, allowUrl: renderUrlPolicy(banks), userSources: banks });
       try {
-        const r = (await invokeRender(host.page, "listSounds", { banks })) as {
+        const r = (await withWatchdog(invokeRender(host.page, "listSounds", { banks }), { out: "", timeoutMs: 120_000 }, "sounds", host)) as {
           groups: Record<string, Array<{ name: string; variants?: number }>>;
           fromBanks: string[];
           tone: { all: string[] };

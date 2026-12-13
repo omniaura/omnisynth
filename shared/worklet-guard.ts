@@ -1938,10 +1938,13 @@ export function installWorkletAddModuleGuard(
       const preludeUrl = makeJsBlobUrl(preludeSource);
       const shimUrl = makeJsBlobUrl(`import ${_JSONStringify(preludeUrl)};\nimport ${_JSONStringify(entryBlobUrl)};\n`);
 
+      // Once native addModule() is invoked with a validated module graph, commit the reserved
+      // module count upfront so hostile Promise/thenable interception cannot force a rollback
+      // after Chromium has already loaded modules into AudioWorkletGlobalScope.
+      committed = true;
       const result = await (forwardOptions === undefined
         ? _ReflectApply(origAdd, this, [shimUrl])
         : _ReflectApply(origAdd, this, [shimUrl, forwardOptions]));
-      committed = true;
       return result;
     } finally {
       activeWorkletLoads--;

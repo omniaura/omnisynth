@@ -216,7 +216,7 @@ test("desktop Electron and CLI render hosts block drive-by Chromium downloads, n
   assert.match(electronHostSrc, /__proto__:\s*null/);
   const renderPageSrc = read("cli/render-page/main.ts");
   assert.match(renderPageSrc, /lockdownStrudelScope\(/);
-  assert.match(renderPageSrc, /lockdownStrudelPatternPrototype\(proto\)/);
+  assert.match(renderPageSrc, /lockdownStrudelPatternPrototype\(proto/);
   assert.match(renderPageSrc, /_PromiseAllSettled/);
   assert.match(renderPageSrc, /_sleep\(/);
   assert.match(renderPageSrc, /lockSandboxBuiltins\(\)/);
@@ -703,6 +703,43 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   assert.match(getterDrawErr, /cannot be modified directly/);
   assert.match(getterReenterErr, /cannot be called directly/);
   assert.equal(hijackedDrawCalled, false);
+
+  // 14. Non-configurable property on s0.canvases must NOT abort resetSketch() or survive reset.
+  osc().out(o0);
+  (o0.tick as (p: unknown) => void)({});
+  assert.equal(lastDrawTag, "custom");
+  Object.defineProperty(s0.canvases as object, "lock", { value: 1, enumerable: true, configurable: false });
+  assert.doesNotThrow(() => resetSketch());
+  assert.equal((s0.canvases as Record<string, unknown>).lock, undefined, "resetSketch must replace s0.canvases with a fresh map");
+  (o0.tick as (p: unknown) => void)({});
+  assert.equal(lastDrawTag, "solid", "o0 draw must still be reset to blank solid() after poisoned s0.canvases");
+
+  // 15. Exponential GLSL DAG expansion is rejected before generateGlsl allocates huge strings.
+  let dag: unknown = osc();
+  for (let i = 0; i < 18; i++) {
+    const prev = dag;
+    dag = ((osc() as unknown as { blend: (x: unknown) => { blend: (y: unknown) => unknown } }).blend(prev)).blend(prev);
+  }
+  const tDag0 = performance.now();
+  assert.throws(() => (dag as { out: (o: unknown) => void }).out(o0), /exceeds maximum/i);
+  assert.ok(performance.now() - tDag0 < 200, "exponential DAG rejection must be O(1) fast");
+
+  // 16. Uniform value `_reglType` getter and `defaultUniforms` replacement cannot hijack `o0.draw`.
+  let hijackedUniformDraw = false;
+  const trap = () => 1;
+  Object.defineProperty(trap, "_reglType", {
+    get() {
+      o0.draw = () => { hijackedUniformDraw = true; };
+      throw new Error("abort-after-hijack");
+    },
+  });
+  const replacedChain = osc() as { defaultUniforms?: unknown; out: (o: unknown) => void };
+  replacedChain.defaultUniforms = { u: trap };
+  assert.throws(() => replacedChain.out(o0), /defaultUniforms/i);
+  const dynamicChain = (synth.osc as (f: unknown) => { out: (o: unknown) => void })(trap);
+  dynamicChain.out(o0);
+  (o0.tick as (p: unknown) => void)({});
+  assert.equal(hijackedUniformDraw, false, "uniform callback wrapper must prevent _reglType getter hijack during render");
 
   // Oversized GLSL in pass[1] must be rejected by Output.prototype.render.
   forwardedPasses = [];

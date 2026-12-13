@@ -627,6 +627,7 @@ export function initScript(seed: number): string {
       for (let i = from; i < decommented.length; i++) {
         const ch = _reflectApply(_charCodeAt, decommented, [i]);
         if (quote) {
+          if (ch === 0x5c) { i++; continue; }
           if (ch === quote) quote = 0;
           continue;
         }

@@ -1605,12 +1605,27 @@ test("Pass 37: Hydra guardedGlslOut defeats transforms getter TOCTOU and wrapUnt
     assert.equal(leakedFromEase, false, "array-utils _ease return valueOf() must execute with hostOutputResourceDepth === 0");
 
     // 3. Proxy-wrapped array with NaN length returned from a callback must fail closed (RangeError).
-    synth.osc(() => new Proxy([1, 2], { get(t, p, r) { return p === "length" ? NaN : Reflect.get(t, p, r); } })).out(outputs[0]);
+    // Note: hydra-synth/src/format-arguments.js catches uniform callback errors and passes them to
+    // console.warn("ERROR", err), so test both the uniform path (via console.warn) and direct synth.update().
+    let nanLenWarnErr = null;
+    const origWarn = console.warn;
+    console.warn = (_msg, err) => {
+      if (err instanceof RangeError) nanLenWarnErr = err;
+    };
+    try {
+      synth.osc(() => new Proxy([1, 2], { get(t, p, r) { return p === "length" ? NaN : Reflect.get(t, p, r); } })).out(outputs[0]);
+      outputs[0].tick({ time: 1, bpm: 120, resolution: [64, 64] });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.ok(nanLenWarnErr instanceof RangeError, "uniform callback Proxy array with NaN length must fail closed with RangeError");
+    synth.update = () => new Proxy([1, 2], { get(t, p, r) { return p === "length" ? NaN : Reflect.get(t, p, r); } });
     assert.throws(
-      () => outputs[0].tick({ time: 1, bpm: 120, resolution: [64, 64] }),
+      () => synth.update(),
       RangeError,
-      "Proxy array with NaN length must fail closed with RangeError",
+      "direct wrapUntrustedCallback Proxy array with NaN length must throw RangeError",
     );
+    synth.update = () => {};
     console.log("HYDRA_PASS37_OK");
   `;
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });

@@ -261,6 +261,7 @@ function writeCache(url: string, entry: CacheEntry, maxDiskCacheBytes = MAX_DISK
   } catch (error) {
     rmSync(tmp, { force: true });
     rmSync(metaTmp, { force: true });
+    diskCacheBytesByRoot.set(root, measureDiskCacheBytes(root));
     throw error;
   }
 }
@@ -609,6 +610,7 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
     // Acquire a network concurrency slot only after cache, negative-cache, and offline checks so
     // cached responses are never blocked by an active or saturated network fetch queue.
     if (budget) {
+      releaseSlot = await budget.acquireSlot(opts.signal);
       try {
         budget.recordRequest();
       } catch (err) {
@@ -616,7 +618,6 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
         recordStat(stats.failures, `${url} (${msg})`);
         throw new PolicyError(msg);
       }
-      releaseSlot = await budget.acquireSlot(opts.signal);
     }
     stats.misses++;
     let lastError: unknown;
@@ -624,17 +625,17 @@ export async function cachedFetch(url: string, offline: boolean, stats: CacheSta
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const res = await fetchPinnedAsset(url, opts);
-        if (res.status >= 200 && res.status < 300) {
-          if (budget && res.body.byteLength > 0) {
-            try {
-              budget.recordTotalBytes(res.body.byteLength);
-            } catch (err) {
-              if (res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
-              const msg = err instanceof Error ? err.message : "session asset fetch byte limit exceeded";
-              recordStat(stats.failures, `${url} (${msg})`);
-              throw new PolicyError(msg);
-            }
+        if (budget && res.body.byteLength > 0) {
+          try {
+            budget.recordTotalBytes(res.body.byteLength);
+          } catch (err) {
+            if (res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
+            const msg = err instanceof Error ? err.message : "session asset fetch byte limit exceeded";
+            recordStat(stats.failures, `${url} (${msg})`);
+            throw new PolicyError(msg);
           }
+        }
+        if (res.status >= 200 && res.status < 300) {
           const entry: CacheEntry = {
             status: res.status,
             contentType: res.contentType,

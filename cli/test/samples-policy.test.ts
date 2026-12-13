@@ -474,6 +474,28 @@ test("cachedFetch enforces per-session request/byte/negative-write caps and glob
     assert.equal(q1.status, 200);
     assert.equal(readCache(`http://127.0.0.1:${port}/q?n=1`), null, "oversized write past disk cache quota must not persist");
     assert.ok(stats4.cacheWarnings.some((w) => /disk cache quota exceeded/i.test(w)));
+
+    // 5. Aborted waiters before acquiring a slot must NOT consume maxTotalRequests.
+    const abortBudget = createAssetFetchBudget({ maxTotalRequests: 1 });
+    const stats5: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      () => cachedFetch(`http://127.0.0.1:${port}/aborted?n=1`, false, stats5, { allowInternal: true, budget: abortBudget, signal: preAborted.signal }),
+      /aborted/i,
+    );
+    assert.equal(abortBudget.totalRequests(), 0, "aborted queued fetch must not consume session request budget");
+    const afterAbort = await cachedFetch(`http://127.0.0.1:${port}/aborted?n=2`, false, stats5, { allowInternal: true, budget: abortBudget });
+    afterAbort.release?.();
+    assert.equal(abortBudget.totalRequests(), 1);
+
+    // 6. Non-2xx (404) response bodies must also count against maxTotalBytes.
+    const errByteBudget = createAssetFetchBudget({ maxTotalBytes: 4 });
+    const stats6: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    await assert.rejects(
+      () => cachedFetch(`http://127.0.0.1:${port}/miss?n=oversize`, false, stats6, { allowInternal: true, budget: errByteBudget }),
+      /byte limit exceeded/i,
+    );
     assert.ok(reqCount >= 7);
   } finally {
     server.close();

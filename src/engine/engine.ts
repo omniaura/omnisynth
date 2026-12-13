@@ -1971,16 +1971,19 @@ export class AudioEngine {
     const stepBudget: EvolutionStepBudget = { remaining: MAX_EVOLUTION_STEP_BUDGET };
     let last = t.current.notes;
     let ranAny = false;
-    for (const rule of t.rules) {
-      if (opsRun >= MAX_EVOLUTION_OPS_PER_BAR || stepBudget.remaining <= 0) break;
-      const ruleOps = Math.max(1, rule.ops.length);
-      if (opsRun + ruleOps > MAX_EVOLUTION_OPS_PER_BAR) break;
-      opsRun += ruleOps;
-      last = this.applyRule(trackId, rule, stepBudget, false);
-      ranAny = true;
+    try {
+      for (const rule of t.rules) {
+        if (opsRun >= MAX_EVOLUTION_OPS_PER_BAR || stepBudget.remaining <= 0) break;
+        const ruleOps = Math.max(1, rule.ops.length);
+        if (opsRun + ruleOps > MAX_EVOLUTION_OPS_PER_BAR) break;
+        opsRun += ruleOps;
+        last = this.applyRule(trackId, rule, stepBudget, false);
+        ranAny = true;
+      }
+      return last;
+    } finally {
+      if (ranAny) this.emitChange();
     }
-    if (ranAny) this.emitChange();
-    return last;
   }
 
   /**

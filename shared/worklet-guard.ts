@@ -1422,9 +1422,9 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     }
     const MAX_VERIFY_PASSES = 32;
     const seenOffsetKeys: Record<string, true> = _ObjectCreate(null);
-    const queue: Array<{ mode: "regex" | "div"; list: number[] }> = [];
+    const queue: Array<{ regex: number[]; div: number[] }> = [];
     let qHead = 0;
-    const enqueue = (mode: "regex" | "div", list: number[]) => {
+    const sortUnique = (list: number[]): number[] => {
       // Insertion-sort small offset list (<= 16 entries) without relying on Array.prototype.sort.
       const sorted: number[] = [];
       for (let k = 0; k < list.length; k++) {
@@ -1445,23 +1445,32 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         for (let m = sorted.length; m > pos; m--) sorted[m] = sorted[m - 1];
         sorted[pos] = val;
       }
-      if (sorted.length === 0) return;
-      if (sorted.length > 16) {
+      return sorted;
+    };
+    const enqueue = (regexList: number[], divList: number[]) => {
+      const sortedRegex = sortUnique(regexList);
+      const sortedDiv = sortUnique(divList);
+      if (sortedRegex.length === 0 && sortedDiv.length === 0) return;
+      if (sortedRegex.length > 16 || sortedDiv.length > 16) {
         throw new _Error("Too many ambiguous newline division/RegExp tokens in worklet module.");
       }
-      let key = mode + ":";
-      for (let k = 0; k < sorted.length; k++) {
-        key += (k > 0 ? "," : "") + _String(sorted[k]);
+      let key = "r:";
+      for (let k = 0; k < sortedRegex.length; k++) {
+        key += (k > 0 ? "," : "") + _String(sortedRegex[k]);
+      }
+      key += "|d:";
+      for (let k = 0; k < sortedDiv.length; k++) {
+        key += (k > 0 ? "," : "") + _String(sortedDiv[k]);
       }
       if (seenOffsetKeys[key]) return;
       seenOffsetKeys[key] = true;
-      queue[queue.length] = { mode, list: sorted };
+      queue[queue.length] = { regex: sortedRegex, div: sortedDiv };
     };
 
-    if (ambiguous.length > 1) enqueue("regex", ambiguous);
-    for (let k = 0; k < ambiguous.length; k++) enqueue("regex", [ambiguous[k]]);
-    if (ambiguousDiv.length > 1) enqueue("div", ambiguousDiv);
-    for (let k = 0; k < ambiguousDiv.length; k++) enqueue("div", [ambiguousDiv[k]]);
+    if (ambiguous.length > 1) enqueue(ambiguous, []);
+    for (let k = 0; k < ambiguous.length; k++) enqueue([ambiguous[k]], []);
+    if (ambiguousDiv.length > 1) enqueue([], ambiguousDiv);
+    for (let k = 0; k < ambiguousDiv.length; k++) enqueue([], [ambiguousDiv[k]]);
 
     let passes = 0;
     while (qHead < queue.length) {
@@ -1469,19 +1478,21 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         throw new _Error("Too many ambiguous newline division/RegExp verification passes in worklet module.");
       }
       const item = queue[qHead++];
-      const list = item.list;
-      const offsets: Record<number, true> = _ObjectCreate(null);
-      for (let k = 0; k < list.length; k++) offsets[list[k]] = true;
+      const regexOffsets: Record<number, true> | null = item.regex.length > 0 ? _ObjectCreate(null) : null;
+      if (regexOffsets) {
+        for (let k = 0; k < item.regex.length; k++) regexOffsets[item.regex[k]] = true;
+      }
+      const divOffsets: Record<number, true> | null = item.div.length > 0 ? _ObjectCreate(null) : null;
+      if (divOffsets) {
+        for (let k = 0; k < item.div.length; k++) divOffsets[item.div[k]] = true;
+      }
       const altPhase: { phase: "lex" | "walk" } = { phase: "lex" };
       const discovered: number[] = [];
       const discoveredDiv: number[] = [];
       const altImportExport: Record<number, true> = _ObjectCreate(null);
       let alt: WorkletModuleAnalysis;
       try {
-        alt =
-          item.mode === "regex"
-            ? runPass(source, offsets, discovered, altPhase, altImportExport, null, discoveredDiv)
-            : runPass(source, null, discovered, altPhase, altImportExport, offsets, discoveredDiv);
+        alt = runPass(source, regexOffsets, discovered, altPhase, altImportExport, divOffsets, discoveredDiv);
       } catch (err) {
         if (altPhase.phase === "walk") throw err;
         // Fail closed if forcing an alternate `/` parse revealed any `import`/`export` token absent
@@ -1491,42 +1502,29 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             throw new _Error("Ambiguous newline division/RegExp literal in worklet module.");
           }
         }
-        // If forcing this offset uncovered additional ambiguous `/` tokens previously hidden inside
-        // a fake comment/string/regex, iteratively verify with those offsets forced as well.
-        if (item.mode === "regex" && discovered.length > 0) {
-          const combined: number[] = [];
-          for (let k = 0; k < list.length; k++) combined[combined.length] = list[k];
+        // If forcing these offsets uncovered additional ambiguous `/` tokens (regex or division)
+        // previously hidden inside a fake comment/string/regex, iteratively verify with them too.
+        if (discovered.length > 0 || discoveredDiv.length > 0) {
+          const nextRegex: number[] = [];
+          for (let k = 0; k < item.regex.length; k++) nextRegex[nextRegex.length] = item.regex[k];
+          const nextDiv: number[] = [];
+          for (let k = 0; k < item.div.length; k++) nextDiv[nextDiv.length] = item.div[k];
           let added = false;
           for (let k = 0; k < discovered.length; k++) {
-            if (!offsets[discovered[k]]) {
-              combined[combined.length] = discovered[k];
+            const off = discovered[k];
+            if (!(regexOffsets && regexOffsets[off]) && !(divOffsets && divOffsets[off])) {
+              nextRegex[nextRegex.length] = off;
               added = true;
             }
           }
-        if (discovered.length > 0) {
-          const combined: number[] = [];
-          for (let k = 0; k < list.length; k++) combined[combined.length] = list[k];
-          let added = false;
-          for (let k = 0; k < discovered.length; k++) {
-            if (!offsets[discovered[k]]) {
-              combined[combined.length] = discovered[k];
-              added = true;
-            }
-          }
-          if (added) enqueue("regex", combined);
-        }
-        if (discoveredDiv.length > 0) {
-          const combined: number[] = [];
-          for (let k = 0; k < list.length; k++) combined[combined.length] = list[k];
-          let added = false;
           for (let k = 0; k < discoveredDiv.length; k++) {
-            if (!offsets[discoveredDiv[k]]) {
-              combined[combined.length] = discoveredDiv[k];
+            const off = discoveredDiv[k];
+            if (!(divOffsets && divOffsets[off]) && !(regexOffsets && regexOffsets[off])) {
+              nextDiv[nextDiv.length] = off;
               added = true;
             }
           }
-          if (added) enqueue("div", combined);
-        }
+          if (added) enqueue(nextRegex, nextDiv);
         }
         continue;
       }

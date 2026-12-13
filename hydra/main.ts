@@ -233,8 +233,8 @@ let lastFrameTime = _performanceNow();
 const runFrameLoop = (now: number) => {
   const dt = _isFinite(now) ? _MathMax(0, _MathMin(1000, now - lastFrameTime)) : 16;
   lastFrameTime = _isFinite(now) ? now : lastFrameTime;
-  tickFrame(dt);
   _requestAnimationFrame(runFrameLoop);
+  tickFrame(dt);
 };
 _requestAnimationFrame(runFrameLoop);
 // Seal core JS built-in constructors, prototypes (including Object.prototype, Array.prototype

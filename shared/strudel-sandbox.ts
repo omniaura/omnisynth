@@ -1826,8 +1826,8 @@ export function materializeGuardedStrudelHaps(
     } else {
       finalValue = rawVal;
     }
-    if (nextHapCps !== undefined) {
-      runningCps = onset ? nextHapCps : runningCps !== undefined ? _MathMin(runningCps, nextHapCps) : nextHapCps;
+    if (nextHapCps !== undefined && onset) {
+      runningCps = nextHapCps;
     }
     const safeDuration = clampFinite(baseDuration, 0, maxDurCycles, 0);
     if (

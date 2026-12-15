@@ -1534,7 +1534,7 @@ export function initScript(seed: number): string {
   });
   if (typeof CSS !== "undefined" && CSS && (typeof CSS === "object" || typeof CSS === "function")) {
     for (const key of ["paintWorklet", "layoutWorklet", "animationWorklet"]) {
-      const d = _getOwnPropDesc(CSS, key);
+      const d = _getOwnProp(CSS, key);
       if (d && d.configurable === false) continue;
       try {
         _defineProperty(CSS, key, { value: undefined, writable: false, configurable: false, enumerable: false });

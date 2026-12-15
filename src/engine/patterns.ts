@@ -428,8 +428,8 @@ export function parseSteps(input: unknown, max = MAX_STEPS): Step[] {
         const negate = match[1] === "!";
         const n = Number(match[2]);
         const of = Number(match[3]);
-        if (!Number.isSafeInteger(n) || !Number.isSafeInteger(of) || n < 1 || of < 1 || of > 1024 || n > of) {
-          throw new Error(`step cond "${o.cond}" is out of range: n must be 1..of with of 1..1024`);
+        if (!Number.isSafeInteger(n) || !Number.isSafeInteger(of) || n < 1 || of < 1 || n > of) {
+          throw new Error(`step cond "${o.cond}" is out of range: n must be 1..of with of > 0`);
         }
         clean.cond = `${negate ? "!" : ""}${n}:${of}`;
       }

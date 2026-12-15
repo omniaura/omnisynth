@@ -1,4 +1,5 @@
 // Isolated Electron fixture. Chromium supplies synthetic input. No provider calls.
+import { routerRequest } from "@heyditto/sdk";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
@@ -38,6 +39,11 @@ try {
   await page.getByTestId("prompt").press("Enter");
   await page.waitForFunction(() => window.__omnisynth.store.running() === "idle");
   const [perception, production] = await app.evaluate(() => globalThis.requests);
+  // Validate the actual messages and tools that the desktop bridge receives.
+  for (const { model, messages, tools } of [perception, production]) {
+    routerRequest.parse({ model, messages, tools });
+  }
+  assert.ok(production.tools.some(t => t.function.name === "open_feedback"));
   assert.equal(perception.provider, "ditto");
   assert.equal(perception.model, "google/gemini-3.5-flash-lite");
   const part = perception.messages.at(-1).content.find(p => p.type === "input_audio");

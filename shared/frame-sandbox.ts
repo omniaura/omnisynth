@@ -2440,7 +2440,11 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           if (receiver === target && (typeStr === "message" || typeStr === "messageerror")) {
             throw new _Error(`${label} cannot register window "${typeStr}" listeners.`);
           }
-          if (allowUntrustedRegistration && !allowUntrustedRegistration()) {
+          if (
+            allowUntrustedRegistration &&
+            !allowUntrustedRegistration() &&
+            !(typeStr === "ended" && allowAudioNodeEnded && allowAudioNodeEnded(receiver))
+          ) {
             throw new _Error(`${label} cannot register event listeners while a stopped evaluation is settling.`);
           }
           if (listener === null || listener === undefined) return;

@@ -45,8 +45,11 @@ function assertSafeHydraGlsl(
   maxChars: number,
   opts: { allowLoops: boolean; requireBalancedBody: boolean },
 ): string {
-  if (typeof glsl !== "string" || glsl.length > maxChars) {
+  if (typeof glsl !== "string") {
     throw new _RangeError(`${label} must be a string up to ${maxChars} characters.`);
+  }
+  if (glsl.length > maxChars) {
+    throw new _RangeError(`${label} exceeds maximum ${maxChars} characters.`);
   }
   const len = glsl.length;
   let braceDepth = 0;
@@ -1520,15 +1523,23 @@ export function hardenHydraRuntime(
               });
           }
         }
-        const safeStepName =
+        const trName =
           safeTransform && typeof safeTransform === "object"
             ? (safeTransform as { name?: unknown }).name
             : undefined;
-        if (
-          typeof safeStepName !== "string" ||
-          !(_ReflectApply(_RegExpTest, SAFE_GLSL_IDENT_RE, [safeStepName]) as boolean)
-        ) {
+        let safeStepName: unknown;
+        if (trName !== undefined) {
+          if (typeof trName !== "string" || !(_ReflectApply(_RegExpTest, SAFE_GLSL_IDENT_RE, [trName]) as boolean)) {
+            throw new _TypeError("Hydra transform step name must be a valid GLSL identifier.");
+          }
+          safeStepName = trName;
+        } else if (hasTrustedTransformRegistry) {
           throw new _TypeError("Hydra transform step name must be a valid GLSL identifier.");
+        } else if (step.name !== undefined) {
+          if (typeof step.name !== "string" || !(_ReflectApply(_RegExpTest, SAFE_GLSL_IDENT_RE, [step.name]) as boolean)) {
+            throw new _TypeError("Hydra transform step name must be a valid GLSL identifier.");
+          }
+          safeStepName = step.name;
         }
         const clonedStep: Record<string, unknown> = {
           name: safeStepName,

@@ -28,6 +28,11 @@ exercises both the bundled and Homebrew-installed CLI. It publishes the GitHub
 Release with the DMG, ZIP, CLI tarball, checksums, and provenance at the
 commit it built. Pull requests run unsigned package QA.
 
+The [direct Mac download](https://github.com/omniaura/omnisynth/releases/latest/download/OmniSynth-mac-arm64.dmg)
+tracks the latest stable release. Publish the verified DMG under both its
+versioned name and `OmniSynth-mac-arm64.dmg`. Both SHA256SUMS entries must
+match. Check the permanent URL after publishing.
+
 After publication, the **Notify the tap of the published release** step
 triggers the [tap's sync workflow](https://github.com/omniaura/homebrew-tap/actions/workflows/omnisynth-release.yml).
 The tap verifies the release, opens a PR for both entries, and merges after

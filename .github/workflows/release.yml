@@ -141,7 +141,9 @@ jobs:
           cd release
           tarball="omnisynth-cli-$VERSION.tar.gz"
           archive="OmniSynth-$VERSION-mac-arm64.zip"
-          shasum -a 256 "$tarball" mac-arm64.json >> SHA256SUMS.txt
+          # The website uses releases/latest/download/OmniSynth-mac-arm64.dmg.
+          ln "OmniSynth-$VERSION-mac-arm64.dmg" OmniSynth-mac-arm64.dmg
+          shasum -a 256 "$tarball" mac-arm64.json OmniSynth-mac-arm64.dmg >> SHA256SUMS.txt
           shasum -a 256 -c SHA256SUMS.txt
           jq '.published = true' provenance.json > "$RUNNER_TEMP/published-provenance.json"
           mv "$RUNNER_TEMP/published-provenance.json" provenance.json
@@ -155,7 +157,7 @@ jobs:
           } > "$notes"
           gh release create "v$VERSION" --draft --target "$GITHUB_SHA" \
             --title "OmniSynth $VERSION" --notes-file "$notes" \
-            "OmniSynth-$VERSION-mac-arm64.dmg" "$archive" \
+            "OmniSynth-$VERSION-mac-arm64.dmg" OmniSynth-mac-arm64.dmg "$archive" \
             "$tarball" mac-arm64.json SHA256SUMS.txt provenance.json
           # Bind the tag to the build before publishing the uploaded draft.
           tag_ref="refs/tags/v$VERSION"

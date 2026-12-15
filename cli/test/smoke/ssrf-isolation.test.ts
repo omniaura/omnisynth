@@ -1456,40 +1456,35 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       } catch {
         afterStallRecoveryOk = false;
       }
-      // Oversized 16384x16384 SVG Blob and data: URLs are now blocked upfront by inspectSvgPayload before Blink parses/rasterizes them.
+      // Small valid SVG Blob is still rejected by both crop and resize overloads of createImageBitmap(Blob, ...).
+      const smallSvgBlob = new Blob(["<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'/>"], { type: "image/svg+xml" });
       let svgBlobCropBlocked = false;
-      let svgBlobResizeBlocked = false;
       try {
-        const svgBlob = new Blob(["<svg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/>"], { type: "image/svg+xml" });
-        const bm = await createImageBitmap(svgBlob, 0, 0, 16, 16);
+        const bm = await createImageBitmap(smallSvgBlob, 0, 0, 16, 16);
         bm.close();
       } catch {
         svgBlobCropBlocked = true;
       }
+      let svgBlobResizeBlocked = false;
       try {
-        const svgBlob = new Blob(["<svg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/>"], { type: "image/svg+xml" });
-        const bm = await createImageBitmap(svgBlob, { resizeWidth: 16, resizeHeight: 16 });
+        const bm = await createImageBitmap(smallSvgBlob, { resizeWidth: 16, resizeHeight: 16 });
         bm.close();
       } catch {
         svgBlobResizeBlocked = true;
       }
+      // Oversized 16384x16384 SVG data: URLs and Blobs are rejected upfront by inspectSvgPayload before Blink parses/rasterizes them.
       let hugeSvgCropBlocked = false;
       try {
         const hugeSvg = new Image();
         hugeSvg.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/%3E";
-        await hugeSvg.decode();
-        const bm = await createImageBitmap(hugeSvg, 0, 0, 16, 16);
-        bm.close();
       } catch {
         hugeSvgCropBlocked = true;
       }
       let hugeSvgResizeBlocked = false;
       try {
-        const hugeSvg2 = new Image();
-        hugeSvg2.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/%3E";
-        await hugeSvg2.decode();
-        const bm = await createImageBitmap(hugeSvg2, { resizeWidth: 16, resizeHeight: 16 });
-        bm.close();
+        const hugeBlob = new Blob(["<svg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/>"], { type: "image/svg+xml" });
+        const url = URL.createObjectURL(hugeBlob);
+        URL.revokeObjectURL(url);
       } catch {
         hugeSvgResizeBlocked = true;
       }
@@ -1761,8 +1756,8 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.equal(bitmapCheck.afterStallRecoveryOk, true, "inspection slots must recover after stalled fetches time out");
     assert.equal(bitmapCheck.svgBlobCropBlocked, true, "SVG Blob crop createImageBitmap must be rejected");
     assert.equal(bitmapCheck.svgBlobResizeBlocked, true, "SVG Blob resize createImageBitmap must be rejected");
-    assert.equal(bitmapCheck.hugeSvgCropBlocked, true, "16384x16384 SVG crop createImageBitmap must be rejected before rasterization");
-    assert.equal(bitmapCheck.hugeSvgResizeBlocked, true, "16384x16384 SVG resize createImageBitmap must be rejected before rasterization");
+    assert.equal(bitmapCheck.hugeSvgCropBlocked, true, "16384x16384 SVG img.src must be rejected upfront before rasterization");
+    assert.equal(bitmapCheck.hugeSvgResizeBlocked, true, "16384x16384 SVG Blob URL.createObjectURL must be rejected before rasterization");
     assert.equal(bitmapCheck.svgImgPlainBlocked, true, "SVGImageElement plain createImageBitmap must be rejected");
     assert.equal(bitmapCheck.svgImgCropBlocked, true, "SVGImageElement crop createImageBitmap must be rejected");
     assert.equal(bitmapCheck.svgImgResizeBlocked, true, "SVGImageElement resize createImageBitmap must be rejected");

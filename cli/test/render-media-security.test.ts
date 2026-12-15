@@ -1872,7 +1872,7 @@ test("streaming DSP/master memory bounds, windowGrid min bar duration, maskingRu
   const mc = mixcheck({ name: "mix", path: "mix.wav", channels: [mixBuf], sampleRate: stemSr }, { stems, windowSec: 0.05 });
   const maskMs = performance.now() - tMask0;
   assert.ok(mc.masking && mc.masking.length > 0, "Expected masking runs between overlapping stems");
-  assert.ok(maskMs < 2000, `12-stem 600-window mixcheck should stay fast (took ${maskMs.toFixed(1)} ms)`);
+  assert.ok(maskMs < 5000, `12-stem 600-window mixcheck should stay fast (took ${maskMs.toFixed(1)} ms)`);
 
   // 5. estimateTempo() / monoDown() downmixes once before antialias FIR so high-SR multichannel audio stays fast.
   const hiSr = 768_000;

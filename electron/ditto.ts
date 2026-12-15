@@ -387,15 +387,22 @@ export async function listEndpoints(): Promise<DittoEndpoint[]> {
   return (await fetchEndpointRecords()).map(({ id, slug, name, model }) => ({ id, slug, name, model }));
 }
 
+function assertMatchingDittoOrigins(issuingApiOrigin: string, targetRouterOrigin: string): void {
+  if (issuingApiOrigin === DEFAULT_DITTO_API_ORIGIN && targetRouterOrigin !== DEFAULT_DITTO_ROUTER_ORIGIN) {
+    throw new Error("Refusing to mint a default Ditto API endpoint key for a non-default DITTO_ROUTER_BASE.");
+  }
+  if (issuingApiOrigin !== DEFAULT_DITTO_API_ORIGIN && targetRouterOrigin === DEFAULT_DITTO_ROUTER_ORIGIN) {
+    throw new Error("Refusing to mint an endpoint key on a non-default Ditto API host without a matching non-default DITTO_ROUTER_BASE.");
+  }
+}
+
 async function mintKey(endpoint: DittoEndpoint): Promise<void> {
   const generation = loginGeneration;
   const session = readDittoSession();
   const issuingApiBase = session.apiBaseUrl ?? dittoApiBase();
   const issuingApiOrigin = new URL(issuingApiBase).origin;
   const targetRouterOrigin = new URL(dittoRouterBase()).origin;
-  if (issuingApiOrigin !== DEFAULT_DITTO_API_ORIGIN && !process.env.DITTO_ROUTER_BASE?.trim()) {
-    throw new Error("Refusing to mint an endpoint key on a non-default Ditto API host without a matching DITTO_ROUTER_BASE.");
-  }
+  assertMatchingDittoOrigins(issuingApiOrigin, targetRouterOrigin);
   const key = await api<{ key?: string; id?: string }>(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys`, {
     method: "POST",
     body: { name: `OmniSynth on ${process.env.HOSTNAME || "this Mac"}` },
@@ -468,7 +475,11 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
 
 /** Reuses an existing private omnisynth-* endpoint (passthrough, recording off) when present, otherwise creates one; always mints a fresh key for this install. */
 export async function createEndpoint(model = DEFAULT_ENDPOINT_MODEL): Promise<DittoEndpoint> {
-  const owned = readDittoSession().endpoint;
+  const session = readDittoSession();
+  const issuingApiOrigin = new URL(session.apiBaseUrl ?? dittoApiBase()).origin;
+  const targetRouterOrigin = new URL(dittoRouterBase()).origin;
+  assertMatchingDittoOrigins(issuingApiOrigin, targetRouterOrigin);
+  const owned = session.endpoint;
   const matched = selectPrivateOmnisynthEndpoint(await fetchEndpointRecords(), model, owned);
   let endpoint: DittoEndpoint | undefined = matched ? { id: matched.id, slug: matched.slug, name: matched.name, model: matched.model } : undefined;
   if (!endpoint) {
@@ -499,6 +510,10 @@ export async function createEndpoint(model = DEFAULT_ENDPOINT_MODEL): Promise<Di
 }
 
 export async function useEndpoint(id: string): Promise<DittoEndpoint> {
+  const session = readDittoSession();
+  const issuingApiOrigin = new URL(session.apiBaseUrl ?? dittoApiBase()).origin;
+  const targetRouterOrigin = new URL(dittoRouterBase()).origin;
+  assertMatchingDittoOrigins(issuingApiOrigin, targetRouterOrigin);
   const rec = (await fetchEndpointRecords()).find((e) => e.id === id || e.slug === id);
   if (!rec) throw new Error(`no endpoint "${id}"`);
   if (!isPrivateOmnisynthEndpoint(rec, readDittoSession().endpoint)) {

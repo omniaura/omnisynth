@@ -2401,3 +2401,40 @@ test("Pass 42: strudel/main revokes cross-eval timers/listeners and gates global
   assert.match(mainSrc, /samples\(\) can only be called during active pattern evaluation/);
   assert.match(mainSrc, /aliasBank\(\) can only be called during active pattern evaluation/);
 });
+
+test("Pass 43: Strudel blocks getDefaultValue and freezes default channels, scopes AudioNode ended listeners & closes untrusted AudioContexts, and blocks stopped-eval timer rescheduling", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { BLOCKED_STRUDEL_GLOBALS, lockdownStrudelScope } = await import("../../shared/strudel-sandbox.ts");
+
+  assert.ok(BLOCKED_STRUDEL_GLOBALS.includes("getDefaultValue"), "getDefaultValue must be in BLOCKED_STRUDEL_GLOBALS");
+  const defaultChannels = [1, 2];
+  const startRules = ["root"];
+  const fakeTarget: Record<string, unknown> = {
+    getDefaultValue: (k: string) => (k === "channels" ? defaultChannels : undefined),
+    StartRules: startRules,
+  };
+  const fakeScope: Record<string, unknown> = {
+    getDefaultValue: fakeTarget.getDefaultValue,
+    StartRules: startRules,
+  };
+  fakeTarget.strudelScope = fakeScope;
+  lockdownStrudelScope({ target: fakeTarget });
+  assert.equal(fakeTarget.getDefaultValue, undefined, "getDefaultValue must be locked to undefined on target");
+  assert.equal("getDefaultValue" in fakeScope, false, "getDefaultValue must be removed from strudelScope");
+  assert.equal(Object.isFrozen(defaultChannels), true, "Superdough default channels array must be frozen before locking getDefaultValue");
+  assert.equal(Object.isFrozen(startRules), true, "StartRules export must be frozen");
+  assert.throws(() => {
+    defaultChannels.push(3);
+  }, TypeError);
+
+  const mainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(mainSrc, /onAudioContextCreated:/);
+  assert.match(mainSrc, /closeUntrustedAudioContexts\(\)/);
+  assert.match(mainSrc, /_ReflectApply\(_AudioNodeContextGet,\s*receiver,\s*\[\]\)\s*===\s*hostAudioContext/);
+  assert.match(mainSrc, /pruneAddedDomNodes:\s*true/);
+  assert.match(mainSrc, /settlingEvalEpoch\s*=\s*activeEvalEpoch;/);
+  assert.match(mainSrc, /allowUntrustedRegistration:\s*\(\)\s*=>\s*!\(settlingEvalEpoch !== null && activeEvalTicket === null\)/);
+  assert.match(mainSrc, /if \(isSettling\) \{\s*scopedListeners\.resetEpoch\(\);\s*closeUntrustedAudioContexts\(\);/);
+  assert.match(mainSrc, /const safeDelay = delay === undefined \? 0 : _Number\(delay\);/);
+});

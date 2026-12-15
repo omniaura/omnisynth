@@ -63,6 +63,18 @@ function assertSafeHydraGlsl(
     throw new _RangeError(`${label} exceeds maximum ${maxChars} characters.`);
   }
   const len = glsl.length;
+  // Reject NUL bytes and backslashes unconditionally BEFORE comment scanning so C-style
+  // backslash line-continuations (`\<LF>` / `\<CR><LF>` / `\<CR>`) inside `//` or `/* ... */`
+  // comments cannot splice comment delimiters in ANGLE's GLSL ES preprocessor and hide live code.
+  for (let k = 0; k < len; k++) {
+    const ch = _ReflectApply(_StringCharCodeAt, glsl, [k]) as number;
+    if (ch === 0x00) {
+      throw new _Error(`${label} contains a disallowed NUL byte.`);
+    }
+    if (ch === 0x5c /* \ */) {
+      throw new _Error(`${label} contains a disallowed backslash escape or line continuation.`);
+    }
+  }
   let braceDepth = 0;
   let i = 0;
   const isIdentStart = (c: number) =>

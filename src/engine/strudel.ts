@@ -326,9 +326,13 @@ async function restoreProject(value: StrudelProject, replay = false): Promise<vo
     await stopStrudel();
     writeSelection(value.selected ? "strudel" : "tone");
   }
-  if (value.selected && wasPlaying && replay) {
-    // A draft can be invalid. Restoring its text still succeeds and the panel reports the evaluation error.
-    await runCode().catch(() => {});
+  if (replay && wasPlaying) {
+    if (value.selected) {
+      // A draft can be invalid. Restoring its text still succeeds and the panel reports the evaluation error.
+      await runCode().catch(() => {});
+    } else {
+      await engine.play().catch(() => {});
+    }
   }
 }
 

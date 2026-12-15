@@ -26,11 +26,13 @@ function captureProject(): string {
 
 async function restoreProject(snapshot: string): Promise<void> {
   const value = JSON.parse(snapshot);
+  const wasPlaying = engine.isPlaying;
   await strudel.stop();
   await engine.restoreEditState(value.tone);
   await strudel.restoreProject(value.strudel);
   store.setVisuals(value.visuals, false);
   store.setSongName(value.name, false);
+  if (wasPlaying && !engine.isPlaying) await engine.play();
 }
 
 async function importProject(file: ProjectFile, fallbackName: string): Promise<string> {

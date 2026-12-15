@@ -27,7 +27,7 @@ export function createHistory() {
     const time = Date.now();
     const entry = { undo: () => apply(before), redo: () => apply(after), size, group, time };
     if (group && previous?.group === group && time - previous.time < 500 && future.length === 0) {
-      past[past.length - 1] = { ...entry, undo: previous.undo, size: Math.max(previous.size, entry.size * 2) };
+      past[past.length - 1] = { ...entry, undo: previous.undo, size: previous.size + entry.size };
     } else past.push(entry);
     future.length = 0;
     let retained = past.reduce((total, item) => total + item.size, 0);

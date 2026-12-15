@@ -313,11 +313,11 @@ export function setStrudelCode(value: string, group?: object): void {
 function recordProject(before: StrudelProject, group?: object, replay = false): void {
   const previous = JSON.stringify(before);
   const next = JSON.stringify(captureProject());
-  projectHistory.record(previous, next, (snapshot) => restoreProject(JSON.parse(snapshot), replay), previous.length + next.length, group);
+  projectHistory.record(previous, next, (snapshot) => restoreProject(JSON.parse(snapshot), replay), group);
 }
 
 async function restoreProject(value: StrudelProject, replay = false): Promise<void> {
-  const wasPlaying = status().playing;
+  const wasPlaying = engine.isPlaying || status().playing;
   const changedEngine = value.selected !== (selected() === "strudel");
   writeCode(value.code);
   writeOverride(readTempo(value.tempo));
@@ -327,12 +327,8 @@ async function restoreProject(value: StrudelProject, replay = false): Promise<vo
     writeSelection(value.selected ? "strudel" : "tone");
   }
   if (replay && wasPlaying) {
-    if (value.selected) {
-      // A draft can be invalid. Restoring its text still succeeds and the panel reports the evaluation error.
-      await runCode().catch(() => {});
-    } else {
-      await engine.play().catch(() => {});
-    }
+    // A draft can be invalid. Restoring its text still succeeds and the panel reports the evaluation error.
+    await resumeAfterHistory().catch(() => {});
   }
 }
 
@@ -354,13 +350,13 @@ async function applyTempo(value: TempoOverride | undefined): Promise<void> {
 export async function setStrudelTempo(bpm: number): Promise<void> {
   if (!Number.isFinite(bpm) || bpm < 40 || bpm > 300) throw new Error("BPM must be between 40 and 300.");
   if (evaluating()) throw new Error("Wait for Strudel to finish evaluating before adjusting tempo.");
-  await projectHistory.exclusive(async () => {
+  await projectHistory.exclusive(async (recordEdit) => {
     if (selected() !== "strudel" || Math.abs(bpm - getTempo()) < 0.00001) return;
     const before = override();
     const source = sourceTempo();
     const after = { bpm, beats: source && (status().playing || source.code === code()) ? source.beats : DEFAULT_BEATS_PER_CYCLE };
     await applyTempo(after);
-    projectHistory.record(before, after, applyTempo);
+    recordEdit(before, after, applyTempo);
   });
 }
 
@@ -423,12 +419,22 @@ export async function selectEngine(value: "tone" | "strudel"): Promise<void> {
   recordProject({ ...captureProject(), selected: before.selected });
 }
 export async function playSelected(): Promise<void> {
-  if (selected() === "strudel") { await evaluateStrudel(); return; }
+  projectHistory.check();
+  if (selected() === "strudel") await evaluateStrudel();
+  else await playTone();
+}
+
+async function playTone(): Promise<void> {
   const ticket = revision + 1;
   await stopStrudel();
   if (revision !== ticket || selected() !== "tone") return;
   await engine.play();
   if (revision !== ticket || selected() !== "tone") engine.stop();
 }
+async function resumeAfterHistory(): Promise<void> {
+  if (selected() === "strudel") await runCode();
+  else await playTone();
+}
+
 export async function stopAll(): Promise<void> { engine.stop(); await stopStrudel(); }
-export const strudel = { code, selected, status, captureProject, restoreProject, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, play: playSelected, select: selectEngine };
+export const strudel = { code, selected, status, captureProject, restoreProject, resumeAfterHistory, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, play: playSelected, select: selectEngine };

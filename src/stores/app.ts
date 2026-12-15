@@ -150,7 +150,7 @@ export const store = createRoot(() => {
     if (record) projectHistory.check();
     const before = songName();
     writeSongName(name);
-    if (record) projectHistory.record(before, name, (value) => setSongName(value, false), before.length + name.length);
+    if (record) projectHistory.record(before, name, (value) => setSongName(value, false));
   }
 
   function setVisuals(code: string, record = true): void {
@@ -159,7 +159,7 @@ export const store = createRoot(() => {
     if (code.length > 32_000) throw new Error("Visuals code exceeds 32,000 characters.");
     setVisualsSignal(code);
     storageSet("omnisynth.visuals", code);
-    if (record) projectHistory.record(before, code, (value) => setVisuals(value, false), before.length + code.length);
+    if (record) projectHistory.record(before, code, (value) => setVisuals(value, false));
   }
 
   function updateSettings(patch: Partial<Settings>): void {

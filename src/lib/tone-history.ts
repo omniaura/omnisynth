@@ -7,6 +7,6 @@ export function editTone<T>(edit: () => T, group?: object): T {
   try { return edit(); }
   finally {
     const after = engine.captureEditState();
-    projectHistory.record(before, after, (snapshot) => engine.restoreEditState(snapshot), before.length + after.length, group);
+    projectHistory.record(before, after, (snapshot) => engine.restoreEditState(snapshot), group);
   }
 }

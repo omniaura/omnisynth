@@ -407,6 +407,18 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     return `Strudel BPM ${Math.round(strudel.getTempo() * 100) / 100}.`;
   }
   await engine.init();
+  if (name === "play") {
+    await strudel.play();
+    return "Playing.";
+  }
+  if (name === "stop") {
+    await strudel.stop();
+    return "Stopped.";
+  }
+  if (name === "load_song") {
+    if (typeof args.key !== "string" || !args.key.trim()) return "Error: song key required";
+    return ctx.loadSong(args.key);
+  }
   const apply = () => applyTool(name, args, ctx);
   return TONE_EDITS.has(name) ? editTone(apply) : apply();
 }
@@ -419,7 +431,7 @@ const TONE_EDITS = new Set([
   "evolve_now", "clear_evolution", "use_patch", "apply_template",
 ]);
 
-function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext): string | Promise<string> {
+function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext): string {
   switch (name) {
     case "set_bpm": {
       const bpm = argNum(args, "bpm");
@@ -623,10 +635,6 @@ function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext
       ctx.setView(view);
       return `View: ${view}.`;
 
-    case "play":
-      return strudel.play().then(() => "Playing.");
-    case "stop":
-      return strudel.stop().then(() => "Stopped.");
     case "save_song":
       if (typeof args.name !== "string" || !args.name.trim()) return "Error: song name required";
       return `Saved as ${ctx.saveSong(args.name)}.`;
@@ -634,9 +642,6 @@ function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext
       const songs = ctx.listSongs();
       return songs.length ? songs.map((s) => `${s.name} [key: ${s.key}] ${s.bpm} BPM, ${s.tracks} tracks`).join("\n") : "No saved songs.";
     }
-    case "load_song":
-      if (typeof args.key !== "string" || !args.key.trim()) return "Error: song key required";
-      return ctx.loadSong(args.key);
     case "get_knowledge":
       return KNOWLEDGE;
     case "list_library":

@@ -26,13 +26,13 @@ function captureProject(): string {
 
 async function restoreProject(snapshot: string): Promise<void> {
   const value = JSON.parse(snapshot);
-  const wasPlaying = engine.isPlaying;
+  const wasPlaying = engine.isPlaying || strudel.status().playing;
   await strudel.stop();
   await engine.restoreEditState(value.tone);
   await strudel.restoreProject(value.strudel);
   store.setVisuals(value.visuals, false);
   store.setSongName(value.name, false);
-  if (wasPlaying && !engine.isPlaying) await engine.play();
+  if (wasPlaying) await strudel.resumeAfterHistory().catch((error) => store.showToast(error.message));
 }
 
 async function importProject(file: ProjectFile, fallbackName: string): Promise<string> {
@@ -43,7 +43,7 @@ async function importProject(file: ProjectFile, fallbackName: string): Promise<s
     throw new Error(`visuals sketch exceeds ${MAX_VISUALS_CHARS.toLocaleString()} characters`);
   }
   const name = typeof file.name === "string" && file.name.trim() ? file.name.trim().slice(0, MAX_SONG_NAME_CHARS) : fallbackName;
-  return projectHistory.exclusive(async () => {
+  return projectHistory.exclusive(async (recordEdit) => {
     const before = captureProject();
     await strudel.stop();
     await engine.importSong(file);
@@ -57,7 +57,7 @@ async function importProject(file: ProjectFile, fallbackName: string): Promise<s
     if (typeof file.visuals === "string") store.setVisuals(file.visuals, false);
     store.setSongName(name, false);
     const after = captureProject();
-    projectHistory.record(before, after, restoreProject, before.length + after.length);
+    recordEdit(before, after, restoreProject);
     return name;
   });
 }

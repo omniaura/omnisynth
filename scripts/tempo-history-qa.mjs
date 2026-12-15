@@ -108,4 +108,27 @@ export async function checkTempoHistory(page, tool) {
   await section.waitFor({ state: "detached" });
   await redo.click();
   await section.waitFor();
+
+  const toneKey = /Saved as (.*)\./.exec(await call("save_song", { name: "Tone History QA" }))[1];
+  await call("set_bpm", { bpm: 111 });
+  await call("load_song", { key: toneKey });
+  await waitBpm(104);
+  await call("play");
+  await undo.click();
+  await waitBpm(111);
+  await page.waitForFunction(() => !document.querySelector('[data-testid="redo"]').disabled);
+  assert.equal(JSON.parse(await call("get_audio_status")).tone.playing, true, "Project history stopped Tone");
+
+  await call("evaluate_strudel", { code: pattern(128) });
+  await waitBpm(128);
+  await undo.click();
+  await waitBpm(111);
+  await page.waitForFunction(() => !document.querySelector('[data-testid="redo"]').disabled);
+  assert.equal(JSON.parse(await call("get_audio_status")).tone.playing, true, "Undo across engines stopped Tone");
+  await redo.click();
+  await waitBpm(128);
+  await page.waitForFunction(() => !document.querySelector('[data-testid="undo"]').disabled);
+  await verifyCps(128 * 2 / 7 / 60);
+  await call("stop");
+  await call("select_music_engine", { engine: "tone" });
 }

@@ -26,9 +26,10 @@ export default function App() {
   const [draft, setDraft] = createSignal(store.visuals());
   const [draftDirty, setDraftDirty] = createSignal(false);
   const editDraft = (code: string) => {
+    projectHistory.check();
     const before = draft();
     applyDraft(code);
-    projectHistory.record(before, code, applyDraft, before.length + code.length, draftGroup);
+    projectHistory.record(before, code, applyDraft, draftGroup);
   };
   const draftGroup = {};
   const applyDraft = (code: string) => {
@@ -160,7 +161,7 @@ export default function App() {
                       <span class="error tiny">{visualError()}</span>
                     </Show>
                     <div class="spacer" />
-                    <button class="btn-primary small" onClick={runDraft}>
+                    <button class="btn-primary small" disabled={projectHistory.busy()} onClick={runDraft}>
                       Run ⌘↵
                     </button>
                   </div>

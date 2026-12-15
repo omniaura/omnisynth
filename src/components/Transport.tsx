@@ -52,6 +52,7 @@ export default function Transport(props: { onToggleView: () => void }) {
         </div>
         <input
           class="song-name"
+          disabled={projectHistory.busy()}
           value={store.songName()}
           onChange={(e) => store.setSongName(e.currentTarget.value)}
           aria-label="Song name"
@@ -75,12 +76,12 @@ export default function Transport(props: { onToggleView: () => void }) {
         <TempoControl />
         <label class="field">
           <span>Key</span>
-          <select disabled={strudel.selected() === "strudel"} value={song.key} onChange={(e) => editTone(() => engine.setKey(e.currentTarget.value, song.scale))} data-testid="key">
+          <select disabled={strudel.selected() === "strudel" || projectHistory.busy()} value={song.key} onChange={(e) => editTone(() => engine.setKey(e.currentTarget.value, song.scale))} data-testid="key">
             {NOTE_NAMES.map((n) => (
               <option value={n}>{n}</option>
             ))}
           </select>
-          <select disabled={strudel.selected() === "strudel"} value={song.scale} onChange={(e) => editTone(() => engine.setKey(song.key, e.currentTarget.value))} data-testid="scale">
+          <select disabled={strudel.selected() === "strudel" || projectHistory.busy()} value={song.scale} onChange={(e) => editTone(() => engine.setKey(song.key, e.currentTarget.value))} data-testid="scale">
             {SCALE_NAMES.map((s) => (
               <option value={s}>{s}</option>
             ))}
@@ -88,7 +89,7 @@ export default function Transport(props: { onToggleView: () => void }) {
         </label>
         <label class="field">
           <span>Sig</span>
-          <select disabled={strudel.selected() === "strudel"} value={`${song.timeSignature[0]}/${song.timeSignature[1]}`} onChange={(e) => {
+          <select disabled={strudel.selected() === "strudel" || projectHistory.busy()} value={`${song.timeSignature[0]}/${song.timeSignature[1]}`} onChange={(e) => {
             const [b, u] = e.currentTarget.value.split("/").map(Number);
             editTone(() => engine.setTimeSignature(b, u));
           }}>
@@ -112,13 +113,13 @@ export default function Transport(props: { onToggleView: () => void }) {
       <div class="transport-right">
         <button class="btn-ghost" disabled={!projectHistory.canUndo()} onClick={() => void projectHistory.undo().catch((error) => store.showToast(error.message))} aria-label="Undo" title="Undo" data-testid="undo">↶</button>
         <button class="btn-ghost" disabled={!projectHistory.canRedo()} onClick={() => void projectHistory.redo().catch((error) => store.showToast(error.message))} aria-label="Redo" title="Redo" data-testid="redo">↷</button>
-        <button class="btn-ghost" onClick={() => { try { saveSong(store.songName() || "Untitled"); } catch { store.showToast("Could not save song (storage unavailable or full)"); } }} title="Save to library">
+        <button class="btn-ghost" disabled={projectHistory.busy()} onClick={() => { try { saveSong(store.songName() || "Untitled"); } catch { store.showToast("Could not save song (storage unavailable or full)"); } }} title="Save to library">
           Save
         </button>
         <button class="btn-ghost" onClick={() => void exportSongFile().catch((error) => store.showToast(`Export failed: ${error instanceof Error ? error.message : String(error)}`))} title="Export .omnisynth.json">
           Export
         </button>
-        <button class="btn-ghost" onClick={() => void importSongFile()} title="Import song file">
+        <button class="btn-ghost" disabled={projectHistory.busy()} onClick={() => void importSongFile()} title="Import song file">
           Import
         </button>
         <button class={`btn-ghost ${store.visualsOpen() ? "active" : ""}`} onClick={() => store.setVisualsOpen(!store.visualsOpen())} title="Visuals code">

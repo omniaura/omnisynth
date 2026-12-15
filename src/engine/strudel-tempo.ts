@@ -124,10 +124,17 @@ export function declaredBpm(code: string): number | undefined {
       let dParen = 0;
       let dBrace = 0;
       let dBracket = 0;
+      let endedOnSemicolon = false;
       while (j < tokens.length) {
         const cur = tokens[j];
         if (dParen === 0 && dBrace === 0 && dBracket === 0) {
-          if (cur.kind === "punct" && cur.value === ";") break;
+          if (cur.kind === "punct" && cur.value === ";") {
+            endedOnSemicolon = true;
+            break;
+          }
+          if (cur.kind === "ident" && (cur.value === "const" || cur.value === "let" || cur.value === "var")) {
+            break;
+          }
           if (
             cur.kind === "ident" &&
             cur.value === "BPM" &&
@@ -162,6 +169,10 @@ export function declaredBpm(code: string): number | undefined {
         }
         j++;
       }
+      parenDepth += dParen;
+      braceDepth += dBrace;
+      bracketDepth += dBracket;
+      i = endedOnSemicolon ? j : j - 1;
       continue;
     }
 

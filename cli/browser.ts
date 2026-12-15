@@ -30,6 +30,7 @@ import {
   installWorkletAddModuleGuard,
   WORKLET_LOCKDOWN_PRELUDE,
 } from "../shared/worklet-guard.ts";
+import { clampFiniteSample } from "./dsp.ts";
 import { cachedFetch, MAX_CACHE_STATS_ENTRIES, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -2009,7 +2010,10 @@ export async function fetchChannels(page: RenderPage, id: string, frames: number
       if (bytes.byteLength !== length * 4) {
         throw new Error(`render page audio chunk byte length mismatch (got ${bytes.byteLength}, expected ${length * 4})`);
       }
-      out.set(new Float32Array(bytes.buffer, bytes.byteOffset, length), start);
+      const view = new Float32Array(bytes.buffer, bytes.byteOffset, length);
+      for (let i = 0; i < length; i++) {
+        out[start + i] = clampFiniteSample(view[i]);
+      }
     }
     channels.push(out);
   }

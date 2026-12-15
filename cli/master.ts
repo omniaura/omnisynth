@@ -13,7 +13,7 @@
  * same output and the report says what changed and why.
  */
 import { maxDecodedBytes } from "./analyze.ts";
-import { applyGain, integratedLoudness, limit, round, samplePeak, toDb } from "./dsp.ts";
+import { applyGain, clampFiniteSample, integratedLoudness, limit, round, samplePeak, toDb } from "./dsp.ts";
 import { bassHarmonicSupport } from "./mixcheck.ts";
 import { applyFilters, biquad, type Biquad, butterworth, filtered, linkwitzRiley, loudnessStats, MAX_RMS_ENVELOPE_STEPS, mono, rmsEnvelope, spectralFrames, thirdOctaveLtas, tilt, truePeakDb, REFERENCE_TILT } from "./spectrum.ts";
 
@@ -67,12 +67,18 @@ export function monoBelow(channels: Float32Array[], sampleRate: number, hz: numb
   if (channels.length < 2 || !(hz > 0)) return;
   const [L, R] = channels;
   const side = new Float32Array(L.length);
-  for (let i = 0; i < L.length; i++) side[i] = (L[i] - R[i]) / 2;
+  for (let i = 0; i < L.length; i++) {
+    const l = clampFiniteSample(L[i]);
+    const r = clampFiniteSample(R[i]);
+    L[i] = l;
+    R[i] = r;
+    side[i] = (l - r) / 2;
+  }
   applyFilters(side, linkwitzRiley("highpass", hz, sampleRate));
   for (let i = 0; i < L.length; i++) {
     const m = (L[i] + R[i]) / 2;
-    L[i] = m + side[i];
-    R[i] = m - side[i];
+    L[i] = clampFiniteSample(m + side[i]);
+    R[i] = clampFiniteSample(m - side[i]);
   }
 }
 

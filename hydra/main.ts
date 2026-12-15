@@ -11,7 +11,11 @@
  */
 import Hydra from "hydra-synth";
 import { lockWebAudioPrototypes } from "../shared/audio-budget.ts";
-import { installUntrustedFrameSandbox } from "../shared/frame-sandbox.ts";
+import {
+  installScopedEventListeners,
+  installScopedTimers,
+  installUntrustedFrameSandbox,
+} from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards, MAX_SURFACE_DIM } from "../shared/graphics-budget.ts";
 import { lockSandboxBuiltins } from "../shared/strudel-sandbox.ts";
 import { BLOCKED_SYNTH_KEYS, hardenHydraRuntime } from "./hardening.ts";
@@ -31,26 +35,16 @@ const _FunctionBind = Function.prototype.bind;
 const _Set = Set;
 const _SetAdd = Set.prototype.add;
 const _SetHas = Set.prototype.has;
-const _SetDelete = Set.prototype.delete;
-const _SetClear = Set.prototype.clear;
-const _SetValues = Set.prototype.values;
-const _SetIterNext = (_ObjectGetPrototypeOf(new _Set().values()) as { next: () => IteratorResult<unknown> }).next;
 const _ReflectOwnKeys = Reflect.ownKeys;
 const _isSafeInteger = Number.isSafeInteger;
 const _isFinite = Number.isFinite;
-const _Number = Number;
 const _isArray = Array.isArray;
 const _MathMax = Math.max;
 const _MathMin = Math.min;
 const _MathFloor = Math.floor;
 const _Function = Function;
 const _ReflectApply = Reflect.apply;
-const _setTimeout = setTimeout.bind(globalThis);
-const _clearTimeout = clearTimeout.bind(globalThis);
-const _setInterval = setInterval.bind(globalThis);
-const _clearInterval = clearInterval.bind(globalThis);
 const _requestAnimationFrame = requestAnimationFrame.bind(globalThis);
-const _cancelAnimationFrame = cancelAnimationFrame.bind(globalThis);
 const _performanceNow = performance.now.bind(performance);
 // Capture the native brand-checked Event `isTrusted` getter at module load (checking Event.prototype
 // first, then a fresh `new Event("x")` instance where Chromium exposes [LegacyUnforgeable] `isTrusted`).
@@ -253,108 +247,11 @@ const runFrameLoop = (now: number) => {
   tickFrame(dt);
 };
 _requestAnimationFrame(runFrameLoop);
-// Track and revoke sketch-scheduled timers and animation frames on every sketch reset so an
-// untrusted song's visuals cannot persist or hijack subsequent sketches after loading another song.
-const MAX_SKETCH_TIMERS = 128;
-const sketchTimeouts = new _Set<number>();
-const sketchIntervals = new _Set<number>();
-const sketchRafs = new _Set<number>();
-let sketchEpoch = 0;
-
-function clearSketchTimers(): void {
-  sketchEpoch++;
-  for (const [set, cancel] of [
-    [sketchTimeouts, _clearTimeout],
-    [sketchIntervals, _clearInterval],
-    [sketchRafs, _cancelAnimationFrame],
-  ] as const) {
-    const iter = _ReflectApply(_SetValues, set, []) as IterableIterator<number>;
-    for (;;) {
-      const next = _ReflectApply(_SetIterNext, iter, []) as IteratorResult<number>;
-      if (next.done) break;
-      try {
-        cancel(next.value);
-      } catch {
-        /* ignore */
-      }
-    }
-    _ReflectApply(_SetClear, set, []);
-  }
-}
-
-const installSketchTimer = (name: string, fn: (...args: unknown[]) => unknown) => {
-  const desc = _ObjectGetOwnPropertyDescriptor(globalThis, name);
-  if (desc && desc.configurable === false) return;
-  _ObjectDefineProperty(globalThis, name, {
-    configurable: false,
-    writable: false,
-    enumerable: desc?.enumerable ?? true,
-    value: fn,
-  });
-};
-installSketchTimer("setTimeout", function setTimeout(cb: unknown, delay?: unknown, ...rest: unknown[]) {
-  if (typeof cb !== "function") throw new _Error("Hydra setTimeout() requires a function callback.");
-  if (sketchTimeouts.size >= MAX_SKETCH_TIMERS) throw new _Error("Hydra setTimeout() active timer limit exceeded.");
-  const epoch = sketchEpoch;
-  let handle = 0;
-  handle = _setTimeout(() => {
-    _ReflectApply(_SetDelete, sketchTimeouts, [handle]);
-    if (epoch !== sketchEpoch) return;
-    _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
-  }, delay as number) as unknown as number;
-  _ReflectApply(_SetAdd, sketchTimeouts, [handle]);
-  return handle;
-});
-installSketchTimer("clearTimeout", function clearTimeout(id?: unknown) {
-  const n = _Number(id);
-  if (_ReflectApply(_SetHas, sketchTimeouts, [n]) as boolean) {
-    _ReflectApply(_SetDelete, sketchTimeouts, [n]);
-    _clearTimeout(n);
-  }
-});
-installSketchTimer("setInterval", function setInterval(cb: unknown, delay?: unknown, ...rest: unknown[]) {
-  if (typeof cb !== "function") throw new _Error("Hydra setInterval() requires a function callback.");
-  if (sketchIntervals.size >= MAX_SKETCH_TIMERS) throw new _Error("Hydra setInterval() active timer limit exceeded.");
-  const epoch = sketchEpoch;
-  let handle = 0;
-  handle = _setInterval(() => {
-    if (epoch !== sketchEpoch) {
-      _ReflectApply(_SetDelete, sketchIntervals, [handle]);
-      _clearInterval(handle);
-      return;
-    }
-    _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
-  }, delay as number) as unknown as number;
-  _ReflectApply(_SetAdd, sketchIntervals, [handle]);
-  return handle;
-});
-installSketchTimer("clearInterval", function clearInterval(id?: unknown) {
-  const n = _Number(id);
-  if (_ReflectApply(_SetHas, sketchIntervals, [n]) as boolean) {
-    _ReflectApply(_SetDelete, sketchIntervals, [n]);
-    _clearInterval(n);
-  }
-});
-installSketchTimer("requestAnimationFrame", function requestAnimationFrame(cb: unknown) {
-  if (typeof cb !== "function") throw new _Error("Hydra requestAnimationFrame() requires a function callback.");
-  if (sketchRafs.size >= MAX_SKETCH_TIMERS) throw new _Error("Hydra requestAnimationFrame() active callback limit exceeded.");
-  const epoch = sketchEpoch;
-  let handle = 0;
-  handle = _requestAnimationFrame((ts: number) => {
-    _ReflectApply(_SetDelete, sketchRafs, [handle]);
-    if (epoch !== sketchEpoch) return;
-    _ReflectApply(cb as (t: number) => unknown, undefined, [ts]);
-  });
-  _ReflectApply(_SetAdd, sketchRafs, [handle]);
-  return handle;
-});
-installSketchTimer("cancelAnimationFrame", function cancelAnimationFrame(id?: unknown) {
-  const n = _Number(id);
-  if (_ReflectApply(_SetHas, sketchRafs, [n]) as boolean) {
-    _ReflectApply(_SetDelete, sketchRafs, [n]);
-    _cancelAnimationFrame(n);
-  }
-});
+// Track and revoke sketch-scheduled timers, animation frames, and event listeners on every
+// sketch reset (and block window "message" listeners / EventTarget.prototype.when / onmessage)
+// so an untrusted song's visuals cannot persist, intercept future code, or hijack subsequent sketches.
+const scopedTimers = installScopedTimers({ label: "Hydra", maxTimers: 128 });
+const scopedListeners = installScopedEventListeners({ label: "Hydra", maxListeners: 128 });
 
 // Seal core JS built-in constructors, prototypes (including Object.prototype, Array.prototype
 // after Hydra's ArrayUtils.init(), Set/Map/WeakMap/Promise/Function/Proxy/Reflect),
@@ -405,19 +302,25 @@ const scope = new Proxy(_ObjectFreeze(_ObjectCreate(null)) as Record<string, unk
   ownKeys: () => [],
 });
 
+function clearSketchTimers(): void {
+  scopedTimers.resetEpoch();
+  scopedListeners.resetEpoch();
+}
+
 function evaluate(code: string): void {
-  // Clear prior sketch timers and outputs first so a stale chain never keeps rendering under (or instead of) the new sketch.
+  // Clear prior sketch timers, listeners, and outputs first so a stale chain never keeps rendering under (or instead of) the new sketch.
   clearSketchTimers();
   resetSketch();
   if (!(_ReflectApply(_StringTrim, code, []) as string)) return;
   new _Function("__omnisynthHydraScope", `with (__omnisynthHydraScope) {\n${code}\n}`)(scope);
 }
 
-window.addEventListener("message", (event) => {
+scopedListeners.addHostListener(window, "message", (event: Event) => {
   if (!isTrustedEvent(event)) return;
-  const eventSource = _MessageEventSourceGet ? _ReflectApply(_MessageEventSourceGet, event, []) : event.source;
-  const eventOrigin = _MessageEventOriginGet ? (_ReflectApply(_MessageEventOriginGet, event, []) as string) : event.origin;
-  const eventData = (_MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, event, []) : event.data) as
+  const msgEvent = event as MessageEvent;
+  const eventSource = _MessageEventSourceGet ? _ReflectApply(_MessageEventSourceGet, msgEvent, []) : msgEvent.source;
+  const eventOrigin = _MessageEventOriginGet ? (_ReflectApply(_MessageEventOriginGet, msgEvent, []) as string) : msgEvent.origin;
+  const eventData = (_MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, msgEvent, []) : msgEvent.data) as
     | { channel?: unknown; type?: string; id?: unknown; code?: unknown; fft?: unknown; level?: unknown }
     | null
     | undefined;

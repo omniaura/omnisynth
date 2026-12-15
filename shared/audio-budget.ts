@@ -1386,6 +1386,44 @@ function parseEsdsAudioConfig(
       // channelConfiguration 0 uses in-stream PCE (hiding true channel count) and >7 is unsupported/ambiguous.
       return false;
     }
+    // ISO/IEC 14496-3 Table 1.15: explicit hierarchical SBR (AOT 5) / PS (AOT 29) wraps an inner
+    // extensionSamplingFrequencyIndex (+ optional 24-bit rate) and core audioObjectType. FFmpeg
+    // overwrites the active codec with that inner audioObjectType, so validate it through the same
+    // allowlist and stream-parsed MP3 routing before proceeding to GASpecificConfig.
+    if (aot === 5 || aot === 29) {
+      const extSrIdx = readBits(4);
+      if (extSrIdx < 0) return false;
+      let extSr = 0;
+      if (extSrIdx === 15) {
+        const explicitExtSr = readBits(24);
+        if (explicitExtSr < 1000 || explicitExtSr > 384000) return false;
+        extSr = explicitExtSr;
+      } else if (extSrIdx < ADTS_SAMPLE_RATES.length) {
+        extSr = ADTS_SAMPLE_RATES[extSrIdx];
+      } else {
+        return false;
+      }
+      let coreAot = readBits(5);
+      if (coreAot < 0) return false;
+      if (coreAot === 31) {
+        const ext = readBits(6);
+        if (ext < 0) return false;
+        coreAot = 32 + ext;
+      }
+      if (coreAot === 32 || coreAot === 33 || coreAot === 34) {
+        parsedStreamParsedMp3 = true;
+        parsedSamplesPerPacket = _MathMax(parsedSamplesPerPacket ?? 0, 2304);
+        parsedSr = parsedSr !== undefined ? _MathMin(parsedSr, 8000) : 8000;
+        parsedChannels = _MathMax(parsedChannels ?? 0, 2);
+        return true;
+      }
+      if (coreAot !== 1 && coreAot !== 2 && coreAot !== 3 && coreAot !== 4) {
+        // Fail closed on non-AAC wrapped core AudioObjectTypes (e.g. ALS 36, SLS 37, nested 5/29, ER/CELP).
+        return false;
+      }
+      // Keep the smaller of core/extension sample rates so resampling to targetSampleRate never undercounts.
+      sr = _MathMin(sr, extSr);
+    }
     let effCh = aot === 29 && chCfg === 1 ? 2 : chCfg === 7 ? 8 : chCfg;
     // HE-AAC SBR/PS (AOT 5/29) or low base rate (<= 24 kHz, may carry implicit/explicit SBR) can output 2048 samples/frame.
     let effSpp = aot === 5 || aot === 29 || sr <= 24000 ? 2048 : 1024;

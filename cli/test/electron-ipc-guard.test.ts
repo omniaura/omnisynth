@@ -10455,11 +10455,11 @@ test("Pass 41: MP4 duplicate esds/HE-AAC v2/mixed-codec stsd audio parsers, SVG 
     "MP4 with duplicate esds 0x05 descriptors must be rejected fail-closed",
   );
 
-  // 2. HE-AAC v2 (AOT=29, chCfg=1) Parametric Stereo must bill 2 output channels (not 1), and trailing explicit SBR/PS extension bits must bill 2048 spp & >=2ch.
+  // 2. HE-AAC v2 (AOT=29, srIdx=6 -> 24 kHz, chCfg=1, extSrIdx=3 -> 48 kHz, coreAot=2 AAC-LC) Parametric Stereo must bill 2 output channels (not 1).
   const esdsPsPayload = new Uint8Array([
-    0x03, 0x16, 0x00, 0x01, 0x00,
-    0x04, 0x11, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x05, 0x02, 0xec, 0x88, // AOT=29 (11101), srIdx=9 (1001 -> 24000 Hz), chCfg=1 (0001)
+    0x03, 0x17, 0x00, 0x01, 0x00,
+    0x04, 0x12, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x05, 0x03, 0xeb, 0x09, 0x88, // AOT=29 (11101), srIdx=6 (0110 -> 24000 Hz), chCfg=1 (0001), extSrIdx=3 (0011 -> 48000 Hz), coreAot=2 (00010)
   ]);
   const mp4aPs = box(
     "mp4a",
@@ -10605,4 +10605,187 @@ test("Pass 41: MP4 duplicate esds/HE-AAC v2/mixed-codec stsd audio parsers, SVG 
   const micSrc = readFileSync(resolve(process.cwd(), "src", "lib", "microphone.ts"), "utf8");
   assert.match(micSrc, /MAX_VOICE_BLOB_BYTES/);
   assert.match(micSrc, /MAX_VOICE_SAMPLES/);
+});
+
+test("Pass 42: MP4 esds AOT 5/29 core-AOT validation, SVG namespace/shadowing/leading-zero/unit hardening, and scoped frame timers/listeners", async () => {
+  const ascii = (s: string) => new TextEncoder().encode(s);
+  const concat = (...parts: Uint8Array[]) => {
+    const out = new Uint8Array(parts.reduce((sum, p) => sum + p.length, 0));
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  };
+  const u16 = (n: number) => new Uint8Array([(n >>> 8) & 0xff, n & 0xff]);
+  const u32 = (n: number) => new Uint8Array([(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]);
+  const box = (type: string, ...parts: Uint8Array[]) => {
+    const body = concat(...parts);
+    return concat(u32(8 + body.length), ascii(type), body);
+  };
+  const fullBox = (type: string, version: number, ...parts: Uint8Array[]) =>
+    box(type, new Uint8Array([version, 0, 0, 0]), ...parts);
+  const buildEsdsMp4 = (ascBytes: Uint8Array, pktCount = 4, pktSize = 16) => {
+    const decSpec = concat(new Uint8Array([0x05, ascBytes.length]), ascBytes);
+    const decConfig = concat(
+      new Uint8Array([0x04, 13 + decSpec.length, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+      decSpec,
+    );
+    const esDescr = concat(new Uint8Array([0x03, 3 + decConfig.length, 0x00, 0x01, 0x00]), decConfig);
+    const mp4a = box(
+      "mp4a",
+      new Uint8Array(6),
+      u16(1),
+      new Uint8Array(8),
+      u16(2),
+      u16(16),
+      u32(0),
+      u16(48000),
+      u16(0),
+      fullBox("esds", 0, esDescr),
+    );
+    const stsd = fullBox("stsd", 0, u32(1), mp4a);
+    const stts = fullBox("stts", 0, u32(1), u32(pktCount), u32(1024));
+    const stsz = fullBox("stsz", 0, u32(pktSize), u32(pktCount));
+    const stsc = fullBox("stsc", 0, u32(1), u32(1), u32(pktCount), u32(1));
+    const stco = fullBox("stco", 0, u32(1), u32(0));
+    const stbl = box("stbl", stsd, stts, stsz, stsc, stco);
+    const minf = box("minf", stbl);
+    const hdlr = fullBox("hdlr", 0, u32(0), ascii("soun"), new Uint8Array(12), new Uint8Array([0]));
+    const mdhd = fullBox("mdhd", 0, u32(0), u32(0), u32(48000), u32(pktCount * 1024), u32(0));
+    const mdia = box("mdia", mdhd, hdlr, minf);
+    const trak = box("trak", mdia);
+    const moov = box("moov", trak);
+    const ftyp = box("ftyp", ascii("isom"), u32(0), ascii("isom"));
+    const mdat = box("mdat", new Uint8Array(pktCount * pktSize));
+    return concat(ftyp, moov, mdat);
+  };
+
+  // 1. MP4 esds AOT 5 (SBR) / AOT 29 (PS) wrapping non-AAC core AOT (e.g., AOT_ALS = 36), nested AOT 5, or truncated ASC must fail closed.
+  // Bit layout: aot=5 (00101), srIdx=3 (0011 -> 48k), chCfg=2 (0010), extSrIdx=3 (0011), coreAot=31 (11111) + ext=4 (000100 -> AOT 36 ALS)
+  // Bits: 00101001 10010001 11111100 01000000 => 0x29 0x91 0xfc 0x40
+  const alsWrappedAsc = new Uint8Array([0x29, 0x91, 0xfc, 0x40]);
+  assert.equal(
+    estimateEncodedAudioSamples(buildEsdsMp4(alsWrappedAsc), 32_000_000, 48_000).ok,
+    false,
+    "AOT 5 (SBR) wrapping AOT 36 (ALS) must be rejected fail-closed",
+  );
+  // AOT 29 (PS) wrapping AOT 36 (ALS): 11101001 10010001 11111100 01000000 => 0xe9 0x91 0xfc 0x40
+  const psAlsWrappedAsc = new Uint8Array([0xe9, 0x91, 0xfc, 0x40]);
+  assert.equal(
+    estimateEncodedAudioSamples(buildEsdsMp4(psAlsWrappedAsc), 32_000_000, 48_000).ok,
+    false,
+    "AOT 29 (PS) wrapping AOT 36 (ALS) must be rejected fail-closed",
+  );
+  // Nested AOT 5 wrapping AOT 5: 00101001 10010001 10010100 => 0x29 0x91 0x94
+  assert.equal(
+    estimateEncodedAudioSamples(buildEsdsMp4(new Uint8Array([0x29, 0x91, 0x94])), 32_000_000, 48_000).ok,
+    false,
+    "Nested AOT 5 wrapping AOT 5 must be rejected fail-closed",
+  );
+  // Truncated 2-byte AOT 5 without extSrIdx + coreAot must fail closed.
+  assert.equal(
+    estimateEncodedAudioSamples(buildEsdsMp4(new Uint8Array([0x29, 0x90])), 32_000_000, 48_000).ok,
+    false,
+    "Truncated AOT 5 ASC missing extensionSamplingFrequencyIndex/coreAot must fail closed",
+  );
+  // AOT 5 wrapping coreAot=32 (mp3on4): 00101001 10010001 11111100 00000000 => 0x29 0x91 0xfc 0x00
+  const sbrMp3Est = estimateEncodedAudioSamples(buildEsdsMp4(new Uint8Array([0x29, 0x91, 0xfc, 0x00]), 10, 4096), 32_000_000, 48_000);
+  assert.equal(sbrMp3Est.ok, true);
+  if (sbrMp3Est.ok) {
+    // Stream-parsed MP3 routing must bill byte-rate upper bound (>= 10 * 4096 * 960 = 39M? Wait: 4096 bytes @ 48kHz / 24B min frame * 1152 * 2ch * 6x)
+    assert.ok(sbrMp3Est.samples >= 10 * 2304 * 2 * 6, `AOT 5 wrapping mp3on4 must route to stream-parsed MP3 bounds (got ${sbrMp3Est.samples})`);
+  }
+  // Valid AOT 5 wrapping AAC-LC (coreAot=2): 00101011 00010001 10001000 => 0x2b 0x11 0x88 (srIdx=6 24kHz, chCfg=2, extSrIdx=3 48kHz, coreAot=2)
+  const validSbrEst = estimateEncodedAudioSamples(buildEsdsMp4(new Uint8Array([0x2b, 0x11, 0x88]), 2, 16), 32_000_000, 48_000);
+  assert.equal(validSbrEst.ok, true, "Valid AOT 5 (SBR) wrapping AAC-LC (coreAot=2) must remain allowed");
+
+  // 2. SVG non-ASCII namespace prefixes, namespaced attribute shadowing, leading-zero numeric entities, and fail-closed units.
+  const nonAsciiNsSvg =
+    '<é:svg xmlns:é="http://www.w3.org/2000/svg" width="99999" height="99999"><é:foreignObject/><é:g id="a"><é:use href="#a"/></é:g></é:svg>';
+  assert.equal(inspectSvgPayload(ascii(nonAsciiNsSvg), "image/svg+xml").ok, false, "non-ASCII XML namespace prefix must not bypass SVG inspection");
+  const nonAsciiForeign = '<é:svg xmlns:é="http://www.w3.org/2000/svg"><é:foreignObject/></é:svg>';
+  assert.equal(inspectSvgPayload(ascii(nonAsciiForeign), "image/svg+xml").ok, false, "non-ASCII namespaced <foreignObject> must be rejected");
+  const shadowedDimSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://x" x:width="10" x:height="10" width="99999" height="99999"/>';
+  assert.equal(inspectSvgPayload(ascii(shadowedDimSvg), "image/svg+xml").ok, false, "namespaced x:width must not shadow real SVG width");
+  const shadowedUseSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://x"><g x:id="fake" id="a"><use x:href="" href="#a"/></g></svg>';
+  assert.equal(inspectSvgPayload(ascii(shadowedUseSvg), "image/svg+xml").ok, false, "namespaced x:id/x:href must not shadow cyclic <use>");
+  const shadowedBlurSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://x"><filter x:width="10" width="9999%"><feGaussianBlur x:stdDeviation="1" stdDeviation="9999"/></filter></svg>';
+  assert.equal(inspectSvgPayload(ascii(shadowedBlurSvg), "image/svg+xml").ok, false, "namespaced x:stdDeviation must not shadow real stdDeviation");
+  const leadingZeroDimSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="&#000000000000057;9999" height="&#000000000000057;9999"/>';
+  assert.equal(inspectSvgPayload(ascii(leadingZeroDimSvg), "image/svg+xml").ok, false, "leading-zero numeric entity must not bypass SVG width/height");
+  const leadingZeroUseSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg"><g id="a"><use href="&#000000000000035;a"/></g></svg>';
+  assert.equal(inspectSvgPayload(ascii(leadingZeroUseSvg), "image/svg+xml").ok, false, "leading-zero numeric entity must not bypass SVG <use> cycle detection");
+  assert.equal(
+    inspectSvgPayload(ascii('<svg xmlns="http://www.w3.org/2000/svg" width="99999ex" height="99999ex"/>'), "image/svg+xml").ok,
+    false,
+    "oversized ex unit must be rejected",
+  );
+  assert.equal(
+    inspectSvgPayload(ascii('<svg xmlns="http://www.w3.org/2000/svg" width="100vw" height="100vh"/>'), "image/svg+xml").ok,
+    false,
+    "unsupported vw/vh units must fail closed on <svg>",
+  );
+  assert.equal(
+    inspectSvgPayload(ascii('<svg xmlns="http://www.w3.org/2000/svg" width="calc(99999px)" height="100"/>'), "image/svg+xml").ok,
+    false,
+    "calc() width must fail closed on <svg>",
+  );
+  assert.equal(
+    inspectSvgPayload(ascii('<svg xmlns="http://www.w3.org/2000/svg"><filter width="10000ex" height="10000ex"><feGaussianBlur stdDeviation="2"/></filter></svg>'), "image/svg+xml").ok,
+    false,
+    "oversized ex unit on <filter> must be rejected",
+  );
+  assert.equal(
+    inspectSvgPayload(ascii('<svg xmlns="http://www.w3.org/2000/svg" width="auto" height="auto" viewBox="0 0 64 64"><rect width="64" height="64"/></svg>'), "image/svg+xml").ok,
+    true,
+    "valid SVG with width=auto/height=auto and bounded viewBox must remain allowed",
+  );
+
+  // 3. DEFAULT_BLOCKED_GLOBALS includes idle callbacks & observers, and installScopedTimers/installScopedEventListeners revoke cross-epoch callbacks and block window message interception.
+  for (const name of ["requestIdleCallback", "cancelIdleCallback", "ResizeObserver", "MutationObserver", "IntersectionObserver", "PerformanceObserver", "ReportingObserver"]) {
+    assert.ok(DEFAULT_BLOCKED_GLOBALS.includes(name), `DEFAULT_BLOCKED_GLOBALS must block ${name}`);
+  }
+  const frameSandboxUrl = pathToFileURL(resolve(process.cwd(), "shared/frame-sandbox.ts")).href;
+  const scopedScript = `
+    import assert from "node:assert/strict";
+    import { installScopedTimers, installScopedEventListeners } from ${JSON.stringify(frameSandboxUrl)};
+    const fakeWin = new EventTarget();
+    Object.defineProperty(fakeWin, "onmessage", { configurable: true, enumerable: true, get() { return null; }, set() {} });
+    fakeWin.EventTarget = EventTarget;
+    let hostMessages = 0;
+    let sketchEvents = 0;
+    const listeners = installScopedEventListeners({ target: fakeWin, label: "TestSandbox", maxListeners: 8 });
+    listeners.addHostListener(fakeWin, "message", () => { hostMessages++; });
+    // Untrusted code cannot register window "message" or assign window.onmessage.
+    assert.throws(() => fakeWin.addEventListener("message", () => {}), /message/);
+    assert.throws(() => { fakeWin.onmessage = () => {}; }, /onmessage/);
+    // Untrusted non-message listeners fire within their epoch and are revoked by resetEpoch().
+    fakeWin.addEventListener("custom", () => { sketchEvents++; });
+    fakeWin.dispatchEvent(new Event("custom"));
+    assert.equal(sketchEvents, 1);
+    listeners.resetEpoch();
+    fakeWin.dispatchEvent(new Event("custom"));
+    assert.equal(sketchEvents, 1, "resetEpoch must detach previous epoch's listeners");
+    fakeWin.dispatchEvent(new Event("message"));
+    assert.equal(hostMessages, 1, "host listener registered via addHostListener must survive resetEpoch");
+    // Scoped timers cancel cleanly on resetEpoch().
+    let timerFired = 0;
+    const timerTarget = { setTimeout, clearTimeout, setInterval, clearInterval };
+    const timers = installScopedTimers({ target: timerTarget, label: "TestSandbox", maxTimers: 8 });
+    timerTarget.setTimeout(() => { timerFired++; }, 20);
+    timers.resetEpoch();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(timerFired, 0, "resetEpoch must cancel prior epoch's timers");
+    console.log("SCOPED_FRAME_PASS42_OK");
+  `;
+  const scopedRun = spawnSync(process.execPath, ["--input-type=module", "-e", scopedScript], { encoding: "utf8", timeout: 15000 });
+  assert.equal(scopedRun.status, 0, `Pass 42 scoped timers/listeners test failed:\n${scopedRun.stderr}`);
+  assert.match(scopedRun.stdout, /SCOPED_FRAME_PASS42_OK/);
 });

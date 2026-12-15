@@ -18,7 +18,17 @@ const _FunctionBind = Function.prototype.bind;
 const _Set = Set;
 const _SetHas = Set.prototype.has;
 const _SetAdd = Set.prototype.add;
+const _SetDelete = Set.prototype.delete;
 const _SetClear = Set.prototype.clear;
+const _SetValues = Set.prototype.values;
+const _SetIterNext = (_ObjectGetPrototypeOf(new _Set().values()) as { next: () => IteratorResult<unknown> }).next;
+const _Map = Map;
+const _MapGet = Map.prototype.get;
+const _MapSet = Map.prototype.set;
+const _MapHas = Map.prototype.has;
+const _MapClear = Map.prototype.clear;
+const _MapEntries = Map.prototype.entries;
+const _MapIterNext = (_ObjectGetPrototypeOf(new _Map().entries()) as { next: () => IteratorResult<[unknown, unknown]> }).next;
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
 const _WeakMapSet = WeakMap.prototype.set;
@@ -38,12 +48,13 @@ const _Number = Number;
 const _isFinite = Number.isFinite;
 
 const HYDRA_BLOCKED_GLSL_LOOP_WORDS = new _Set(["for", "while", "do"]);
+const MAX_HYDRA_CUSTOM_CALL_WEIGHT = 32;
 
 function assertSafeHydraGlsl(
   glsl: unknown,
   label: string,
   maxChars: number,
-  opts: { allowLoops: boolean; requireBalancedBody: boolean },
+  opts: { allowLoops: boolean; requireBalancedBody: boolean; callCounts?: Map<string, number> },
 ): string {
   if (typeof glsl !== "string") {
     throw new _RangeError(`${label} must be a string up to ${maxChars} characters.`);
@@ -57,6 +68,48 @@ function assertSafeHydraGlsl(
   const isIdentStart = (c: number) =>
     (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f;
   const isIdentCont = (c: number) => isIdentStart(c) || (c >= 0x30 && c <= 0x39);
+  const isWs = (c: number) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0c || c === 0x0b;
+  const skipWsAndComments = (pos: number): number => {
+    let p = pos;
+    while (p < len) {
+      const ch = _ReflectApply(_StringCharCodeAt, glsl, [p]) as number;
+      if (isWs(ch)) {
+        p++;
+        continue;
+      }
+      if (ch === 0x2f /* / */ && p + 1 < len) {
+        const nxt = _ReflectApply(_StringCharCodeAt, glsl, [p + 1]) as number;
+        if (nxt === 0x2f /* // */) {
+          p += 2;
+          while (p < len) {
+            const lc = _ReflectApply(_StringCharCodeAt, glsl, [p]) as number;
+            if (lc === 0x0a || lc === 0x0d) break;
+            p++;
+          }
+          continue;
+        }
+        if (nxt === 0x2a /* /* */) {
+          p += 2;
+          let closed = false;
+          while (p + 1 < len) {
+            if (
+              (_ReflectApply(_StringCharCodeAt, glsl, [p]) as number) === 0x2a &&
+              (_ReflectApply(_StringCharCodeAt, glsl, [p + 1]) as number) === 0x2f
+            ) {
+              p += 2;
+              closed = true;
+              break;
+            }
+            p++;
+          }
+          if (!closed) return p;
+          continue;
+        }
+      }
+      break;
+    }
+    return p;
+  };
   while (i < len) {
     const c = _ReflectApply(_StringCharCodeAt, glsl, [i]) as number;
     if (c === 0x00) {
@@ -112,13 +165,20 @@ function assertSafeHydraGlsl(
       i++;
       continue;
     }
-    if (!opts.allowLoops && isIdentStart(c)) {
+    if ((!opts.allowLoops || opts.callCounts) && isIdentStart(c)) {
       const start = i;
       i++;
       while (i < len && isIdentCont(_ReflectApply(_StringCharCodeAt, glsl, [i]) as number)) i++;
       const word = _ReflectApply(_StringSlice, glsl, [start, i]) as string;
-      if (_ReflectApply(_SetHas, HYDRA_BLOCKED_GLSL_LOOP_WORDS, [word]) as boolean) {
+      if (!opts.allowLoops && (_ReflectApply(_SetHas, HYDRA_BLOCKED_GLSL_LOOP_WORDS, [word]) as boolean)) {
         throw new _Error(`${label} cannot contain GLSL loop statements (${word}).`);
+      }
+      if (opts.callCounts) {
+        const afterWs = skipWsAndComments(i);
+        if (afterWs < len && (_ReflectApply(_StringCharCodeAt, glsl, [afterWs]) as number) === 0x28 /* ( */) {
+          const prev = (_ReflectApply(_MapGet, opts.callCounts, [word]) as number | undefined) ?? 0;
+          _ReflectApply(_MapSet, opts.callCounts, [word, prev + 1]);
+        }
       }
       continue;
     }
@@ -1873,6 +1933,57 @@ export function hardenHydraRuntime(
   // sketches cannot bypass setFunction validation, overwrite built-in/reserved/inherited methods,
   // invoke `_addMethod`/`init` directly, or inject arbitrary GLSL.
   const registeredCustomFns = new _Set<string>();
+  const customFnCallCounts = new _Map<string, Map<string, number>>();
+  const assertSafeCustomCallGraph = (candidateName: string, candidateCalls: Map<string, number>): void => {
+    if (_ReflectApply(_MapHas, candidateCalls, [candidateName]) as boolean) {
+      throw new _Error(`Hydra setFunction() glsl cannot recursively call itself (${candidateName}).`);
+    }
+    const memo = new _Map<string, number>();
+    const visiting = new _Set<string>();
+    const hasCustomFn = (fnName: string): boolean =>
+      fnName === candidateName || (_ReflectApply(_SetHas, registeredCustomFns, [fnName]) as boolean);
+    const getCalls = (fnName: string): Map<string, number> | undefined =>
+      fnName === candidateName
+        ? candidateCalls
+        : (_ReflectApply(_MapGet, customFnCallCounts, [fnName]) as Map<string, number> | undefined);
+    const evalWeight = (fnName: string): number => {
+      if (_ReflectApply(_SetHas, visiting, [fnName]) as boolean) {
+        throw new _Error(`Hydra setFunction() glsl contains cyclic custom function calls involving "${fnName}".`);
+      }
+      const cached = _ReflectApply(_MapGet, memo, [fnName]) as number | undefined;
+      if (cached !== undefined) return cached;
+      _ReflectApply(_SetAdd, visiting, [fnName]);
+      let weight = 1;
+      const calls = getCalls(fnName);
+      if (calls) {
+        const iter = _ReflectApply(_MapEntries, calls, []) as IterableIterator<[string, number]>;
+        for (;;) {
+          const step = _ReflectApply(_MapIterNext, iter, []) as IteratorResult<[string, number]>;
+          if (step.done) break;
+          const [callee, mult] = step.value;
+          if (!hasCustomFn(callee)) continue;
+          const subWeight = evalWeight(callee);
+          weight += mult * subWeight;
+          if (weight > MAX_HYDRA_CUSTOM_CALL_WEIGHT) {
+            _ReflectApply(_SetDelete, visiting, [fnName]);
+            throw new _RangeError(
+              `Hydra setFunction() custom GLSL call-graph expansion exceeds limit (${MAX_HYDRA_CUSTOM_CALL_WEIGHT}).`,
+            );
+          }
+        }
+      }
+      _ReflectApply(_SetDelete, visiting, [fnName]);
+      _ReflectApply(_MapSet, memo, [fnName, weight]);
+      return weight;
+    };
+    evalWeight(candidateName);
+    const regIter = _ReflectApply(_SetValues, registeredCustomFns, []) as IterableIterator<string>;
+    for (;;) {
+      const step = _ReflectApply(_SetIterNext, regIter, []) as IteratorResult<string>;
+      if (step.done) break;
+      evalWeight(step.value);
+    }
+  };
   const origSetFunction = synth.setFunction;
   if (typeof origSetFunction === "function") {
     const genProto =
@@ -2002,10 +2113,13 @@ export function hardenHydraRuntime(
       ) {
         throw new _RangeError(`Hydra setFunction() exceeds maximum ${MAX_HYDRA_CUSTOM_FUNCTIONS} custom functions.`);
       }
+      const candidateCalls = new _Map<string, number>();
       assertSafeHydraGlsl(glsl, "Hydra setFunction() glsl", MAX_HYDRA_GLSL_CHARS, {
         allowLoops: false,
         requireBalancedBody: true,
+        callCounts: candidateCalls,
       });
+      assertSafeCustomCallGraph(name, candidateCalls);
       const cleanInputs: Array<Record<string, unknown>> = [];
       if (rawInputs !== undefined) {
         if (!_isArray(rawInputs) || rawInputs.length > MAX_HYDRA_FUNCTION_INPUTS) {
@@ -2080,6 +2194,7 @@ export function hardenHydraRuntime(
         pendingChangeTransform = prevChangeTransform;
       }
       _ReflectApply(_SetAdd, registeredCustomFns, [name]);
+      _ReflectApply(_MapSet, customFnCallCounts, [name, candidateCalls]);
       return res;
     };
     _ObjectDefineProperty(synth, "setFunction", {
@@ -2342,6 +2457,7 @@ export function hardenHydraRuntime(
       }
     }
     _ReflectApply(_SetClear, registeredCustomFns, []);
+    _ReflectApply(_MapClear, customFnCallCounts, []);
     customTrustedTransforms = new _WeakSet<object>();
     synthSpeed = 1;
     synthBpm = 30;

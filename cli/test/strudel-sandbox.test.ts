@@ -2386,3 +2386,18 @@ test("Pass 41: materializeGuardedStrudelHaps shadows stripped overrideCps and st
   const commitIdx = mainSrc.indexOf("sourceCps = nextSourceCps;");
   assert.ok(qbIdx > 0 && commitIdx > qbIdx, "sourceCps must only be committed after queryBounded() succeeds");
 });
+
+test("Pass 42: strudel/main revokes cross-eval timers/listeners and gates global playback/loader mutators on active evaluation", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const mainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(mainSrc, /installScopedEventListeners\(/);
+  assert.match(mainSrc, /scopedListeners\.activate\(\)/);
+  assert.match(mainSrc, /installEvalTimers\(\)/);
+  assert.match(mainSrc, /clearEvalEffects\("all"\)/);
+  assert.match(mainSrc, /clearEvalEffects\(evalInFlight > 0 \? "prior-only" : "all"\)/);
+  assert.match(mainSrc, /if \(!allowHostCpsWrite && !isActiveCurrentEval\(\)\)/);
+  assert.match(mainSrc, /for \(const fnName of \["hush", "all", "each"\] as const\)/);
+  assert.match(mainSrc, /samples\(\) can only be called during active pattern evaluation/);
+  assert.match(mainSrc, /aliasBank\(\) can only be called during active pattern evaluation/);
+});

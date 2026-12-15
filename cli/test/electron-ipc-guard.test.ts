@@ -10938,6 +10938,7 @@ test("Pass 43: bare addEventListener/body.onmessage/aux-timers/re-entrant delay,
       constructor() { this._ls = []; }
       addEventListener(type, fn) { this._ls.push([type, fn]); }
       removeEventListener(type, fn) { this._ls = this._ls.filter(([t, f]) => t !== type || f !== fn); }
+      dispatch(type) { for (const [t, f] of [...this._ls]) if (t === type) f({ type }); }
     }
     const lateWin = new LateET();
     let lateOnClick = null;
@@ -10977,10 +10978,17 @@ test("Pass 43: bare addEventListener/body.onmessage/aux-timers/re-entrant delay,
     lateListeners.resetEpoch();
     assert.deepEqual(lateBody._children, [trustedChild], "uncaptured body container must never be pruned on resetEpoch");
     assert.deepEqual(lateHead._children, [lateBase], "captured head container must still prune untrusted additions");
-    // While settling (allowReg === false), regular listeners, ended fast-path listeners, and inline on* assignments must all be rejected.
+    // While settling (allowReg === false), regular listeners and inline on* assignments must be rejected,
+    // while host AudioNode "ended" cleanup listeners remain allowed but are epoch-gated across resetEpoch().
     allowReg = false;
     assert.throws(() => lateWin.addEventListener("custom", () => {}), /settling/);
-    assert.throws(() => lateAudioNode.addEventListener("ended", () => {}), /settling/);
+    let endedHits = 0;
+    lateAudioNode.addEventListener("ended", () => { endedHits++; });
+    lateAudioNode.dispatch("ended");
+    assert.equal(endedHits, 1, "host AudioNode ended listener must still work during settlement");
+    lateListeners.resetEpoch();
+    lateAudioNode.dispatch("ended");
+    assert.equal(endedHits, 1, "epoch-gated host AudioNode ended listener must not fire after resetEpoch");
     assert.throws(() => { lateWin.onclick = () => {}; }, /settling/);
     assert.equal(lateWin.onclick, null, "rejected inline handler assignment must leave handler null");
     // Clearing to null must still succeed while settling.

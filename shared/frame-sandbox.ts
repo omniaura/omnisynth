@@ -2440,23 +2440,60 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           if (receiver === target && (typeStr === "message" || typeStr === "messageerror")) {
             throw new _Error(`${label} cannot register window "${typeStr}" listeners.`);
           }
-          if (
-            allowUntrustedRegistration &&
-            !allowUntrustedRegistration() &&
-            !(typeStr === "ended" && allowAudioNodeEnded && allowAudioNodeEnded(receiver))
-          ) {
+          const isAllowedAudioEnded = Boolean(
+            typeStr === "ended" && allowAudioNodeEnded && allowAudioNodeEnded(receiver),
+          );
+          if (allowUntrustedRegistration && !allowUntrustedRegistration() && !isAllowedAudioEnded) {
             throw new _Error(`${label} cannot register event listeners while a stopped evaluation is settling.`);
           }
           if (listener === null || listener === undefined) return;
           if (typeof listener !== "function" && typeof listener !== "object") {
             throw new _TypeError("Event listener must be a function or object.");
           }
-          if (typeStr === "ended" && allowAudioNodeEnded && allowAudioNodeEnded(receiver)) {
-            return _ReflectApply(origAdd, receiver, [
-              typeStr,
-              listener as EventListenerOrEventListenerObject,
-              options,
-            ]);
+          if (isAllowedAudioEnded) {
+            // Host-context AudioNode "ended" listeners bypass maxListeners so high-polyphony voices
+            // never exhaust the untrusted listener cap, while still enforcing epoch isolation so
+            // callbacks registered during or before settlement cannot execute after `resetEpoch()`.
+            const ownerEpoch = epoch;
+            const typedListener = listener as EventListenerOrEventListenerObject;
+            const capture = extractCapture(options);
+            const once = Boolean(options && typeof options === "object" && (options as { once?: unknown }).once);
+            const passive =
+              options && typeof options === "object" && "passive" in options
+                ? Boolean((options as { passive?: unknown }).passive)
+                : undefined;
+            const signal =
+              options && typeof options === "object" && "signal" in options
+                ? (options as { signal?: AbortSignal }).signal
+                : undefined;
+            const endedOptions: boolean | AddEventListenerOptions =
+              options && typeof options === "object"
+                ? {
+                    capture,
+                    once,
+                    ...(passive !== undefined ? { passive } : {}),
+                    ...(signal !== undefined ? { signal } : {}),
+                  }
+                : capture;
+            const wrappedEnded: EventListener = (ev: Event) => {
+              if (ownerEpoch !== epoch) {
+                try {
+                  _ReflectApply(origRemove, receiver, [typeStr, wrappedEnded, capture]);
+                } catch {
+                  /* ignore */
+                }
+                return;
+              }
+              if (typeof typedListener === "function") {
+                _ReflectApply(typedListener, receiver, [ev]);
+              } else {
+                const he = (typedListener as { handleEvent?: unknown }).handleEvent;
+                if (typeof he === "function") {
+                  _ReflectApply(he, typedListener, [ev]);
+                }
+              }
+            };
+            return _ReflectApply(origAdd, receiver, [typeStr, wrappedEnded, endedOptions]);
           }
           if (!receiver || typeof receiver !== "object") {
             return _ReflectApply(origAdd, receiver, [

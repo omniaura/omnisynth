@@ -10,23 +10,39 @@ export function declaredBpm(code: string): number | undefined {
     const text = code.slice(from, to);
     return /^\d+(?:\.\d+)?$/.test(text) && Number(text) > 0 ? Number(text) : undefined;
   };
+  let bpmConstant: number | undefined;
+  let bpm: number | undefined;
   for (let node = tree.topNode.firstChild; node; node = node.nextSibling) {
     if (node.name === "VariableDeclaration") {
       for (let name = node.firstChild; name; name = name.nextSibling) {
         if (name.name !== "VariableDefinition" || code.slice(name.from, name.to) !== "BPM") continue;
         const value = name.nextSibling?.nextSibling;
-        if (value?.name === "Number") return readNumber(value.from, value.to);
+        bpmConstant = value?.name === "Number" ? readNumber(value.from, value.to) : undefined;
       }
     }
     const call = node.name === "ExpressionStatement" ? node.firstChild : null;
     const callee = call?.firstChild;
-    const argument = callee?.nextSibling?.getChild("BinaryExpression");
-    if (call?.name === "CallExpression" && callee?.name === "VariableName" &&
-        /^setcpm$/i.test(code.slice(callee.from, callee.to)) && argument?.firstChild?.name === "Number" &&
-        argument.getChild("ArithOp") && code.slice(argument.firstChild.to, argument.lastChild?.from).trim() === "/") {
-      return readNumber(argument.firstChild.from, argument.firstChild.to);
+    if (call?.name !== "CallExpression" || callee?.name !== "VariableName" ||
+        !/^setcp[ms]$/i.test(code.slice(callee.from, callee.to))) continue;
+    const argument = callee.nextSibling?.firstChild?.nextSibling;
+    // A later tempo call takes precedence even if its BPM is unknown.
+    bpm = undefined;
+    if (!argument) continue;
+    const cursor = argument.cursor();
+    do {
+      if (cursor.name === "VariableName" && code.slice(cursor.from, cursor.to) === "BPM") {
+        bpm = bpmConstant;
+        break;
+      }
+    } while (cursor.next() && cursor.from < argument.to);
+    if (bpm !== undefined || argument.name !== "BinaryExpression") continue;
+    const numerator = argument.firstChild;
+    const operator = argument.getChild("ArithOp");
+    if (numerator?.name === "Number" && operator && code.slice(operator.from, operator.to) === "/") {
+      bpm = readNumber(numerator.from, numerator.to);
     }
   }
+  return bpm;
 }
 
 export function beatsPerCycle(code: string, cps: number): number {

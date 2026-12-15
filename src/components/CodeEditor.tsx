@@ -1,5 +1,5 @@
 import { onMount, onCleanup, createEffect } from "solid-js";
-import { Annotation, EditorState } from "@codemirror/state";
+import { Annotation, Compartment, EditorState } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers, highlightActiveLine } from "@codemirror/view";
 import { javascript } from "@codemirror/lang-javascript";
 import { oneDark } from "@codemirror/theme-one-dark";
@@ -17,6 +17,8 @@ interface CodeEditorProps {
 }
 
 export default function CodeEditor(props: CodeEditorProps) {
+  const editability = new Compartment();
+  const editorMode = (busy: boolean) => [EditorView.editable.of(!busy), EditorState.readOnly.of(busy)];
   let containerRef: HTMLDivElement | undefined;
   let editorView: EditorView | undefined;
 
@@ -45,6 +47,7 @@ export default function CodeEditor(props: CodeEditorProps) {
       extensions: [
         lineNumbers(),
         highlightActiveLine(),
+        editability.of(editorMode(projectHistory.busy())),
         EditorState.transactionFilter.of((transaction) =>
           transaction.docChanged && !transaction.annotation(projectUpdate) && (projectHistory.busy() || transaction.newDoc.length > 32000)
             ? [] : transaction),
@@ -83,6 +86,11 @@ export default function CodeEditor(props: CodeEditorProps) {
     editorView?.destroy();
   });
 
+  createEffect(() => {
+    const busy = projectHistory.busy();
+    editorView?.dispatch({ effects: editability.reconfigure(editorMode(busy)) });
+  });
+
   // Sync code from props (for AI-generated code)
   createEffect(() => {
     const newCode = props.code();
@@ -99,7 +107,7 @@ export default function CodeEditor(props: CodeEditorProps) {
   });
 
   return (
-    <div class="code-editor">
+    <div class="code-editor" aria-busy={projectHistory.busy()}>
       <div class="editor-header">
         <span class="editor-label">{props.label}</span>
         <span class="editor-hint">Ctrl+Enter to run</span>

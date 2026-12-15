@@ -58,7 +58,7 @@ export default function App() {
   function hasNativeTextHistory(target: Element | null): boolean {
     return target instanceof HTMLElement && !target.closest(".cm-editor") &&
       (target.isContentEditable || target instanceof HTMLTextAreaElement ||
-        (target instanceof HTMLInputElement && target.type === "text"));
+        (target instanceof HTMLInputElement && /^(text|number|search|email|password|tel|url)$/.test(target.type)));
   }
 
   function changeHistory(direction: "undo" | "redo"): void {
@@ -66,10 +66,11 @@ export default function App() {
   }
 
   function onKeyDown(e: KeyboardEvent): void {
+    if (e.defaultPrevented) return;
     const target = e.target as HTMLElement;
     const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable;
     const shortcut = (e.metaKey || e.ctrlKey) && !e.altKey ? e.key.toLowerCase() : "";
-    if (!e.defaultPrevented && !hasNativeTextHistory(target) && (shortcut === "z" || shortcut === "y")) {
+    if (!hasNativeTextHistory(target) && (shortcut === "z" || shortcut === "y")) {
       e.preventDefault();
       changeHistory(shortcut === "y" || e.shiftKey ? "redo" : "undo");
       return;

@@ -9,6 +9,11 @@ describe("Strudel beat display", () => {
     assert.ok(Math.abs(beatsPerCycle(source, (152 * 2) / 7 / 60) - 3.5) < 1e-8);
   });
 
+  test("the last scheduler tempo wins, including an opaque expression", () => {
+    assert.equal(declaredBpm("const BPM = 120; setcpm(BPM / 4); setcpm(150 / 3);"), 150);
+    assert.equal(declaredBpm("setcpm(150 / 3); setcps(0.7);"), undefined);
+  });
+
   test("reads documented setcpm(BPM / beats) and falls back for cycles-only code", () => {
     assert.equal(declaredBpm("setcpm(95 / 4); note('c3')"), 95);
     assert.equal(beatsPerCycle("setcpm(95 / 4)", 95 / 4 / 60), 4);

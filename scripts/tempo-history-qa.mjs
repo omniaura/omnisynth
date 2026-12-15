@@ -24,7 +24,8 @@ export async function checkTempoHistory(page, tool) {
     assert.ok(Math.abs(status.cps - value) < 1e-8, `Expected ${value} cps, got ${status.cps}`);
   }
 
-  await page.getByTestId("music-engine").selectOption("tone");
+  await call("select_music_engine", { engine: "tone" });
+  await page.getByTestId("strudel-panel").waitFor({ state: "hidden" });
   const tone = Number(await bpm.inputValue());
   await enterBpm(104);
   await undo.click();
@@ -43,7 +44,7 @@ export async function checkTempoHistory(page, tool) {
   await enterBpm(180);
   await verifyCps(180 * 2 / 7 / 60);
 
-  const box = await bpm.boundingBox();
+  const box = await page.getByTestId("bpm-drag").boundingBox();
   assert.ok(box);
   const x = box.x + box.width / 2;
   const y = box.y + box.height / 2;

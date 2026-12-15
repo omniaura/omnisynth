@@ -60,7 +60,13 @@ export default function Transport(props: { onToggleView: () => void }) {
       </div>
 
       <div class="transport-center">
-        <select aria-label="Music engine" value={strudel.selected()} onChange={(event) => void strudel.select(event.currentTarget.value as "tone" | "strudel")} data-testid="music-engine">
+        <select aria-label="Music engine" value={strudel.selected()} disabled={projectHistory.busy()} onChange={(event) => {
+          const select = event.currentTarget;
+          void strudel.select(select.value as "tone" | "strudel").catch((error) => {
+            select.value = strudel.selected();
+            store.showToast(error.message);
+          });
+        }} data-testid="music-engine">
           <option value="tone">Tone DAW</option><option value="strudel">Strudel</option>
         </select>
         <button class={`btn-play ${song.isPlaying || strudel.status().playing ? "playing" : ""}`} onClick={() => void toggle().catch((error) => store.showToast(error.message))} title={song.isPlaying || strudel.status().playing ? "Stop (Space)" : "Play (Space)"} data-testid="play">

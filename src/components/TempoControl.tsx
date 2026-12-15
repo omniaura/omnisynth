@@ -45,23 +45,26 @@ export default function TempoControl() {
 
   return (
     <label class="field tempo-field"
-      title="Type a tempo or drag to adjust. Right or up increases BPM."
+      title="Type a tempo or drag the BPM label. Right or up increases BPM."
       onPointerDown={(event) => {
-        if (disabled() || event.button !== 0) return;
+        if (disabled() || event.button !== 0 || event.target instanceof HTMLInputElement) return;
+        event.preventDefault();
+        event.currentTarget.setPointerCapture(event.pointerId);
         drag = { id: event.pointerId, x: event.clientX, y: event.clientY, start: bpm() };
       }}
       onPointerMove={(event) => {
         if (drag?.id !== event.pointerId || !(event.buttons & 1)) return;
-        const delta = event.clientX - drag.x + drag.y - event.clientY;
+        const dx = event.clientX - drag.x;
+        const dy = drag.y - event.clientY;
+        const delta = Math.abs(dx) >= Math.abs(dy) ? dx : dy;
         if (preview() === undefined && Math.abs(delta) < 5) return;
-        event.currentTarget.setPointerCapture(event.pointerId);
         setDraft(undefined);
         setPreview(clamp(Math.round(drag.start + delta / 3)));
       }}
       onPointerUp={(event) => finish(event, true)}
       onPointerCancel={(event) => finish(event, false)}
       onLostPointerCapture={(event) => finish(event, false)}>
-      <span>BPM</span>
+      <span class="tempo-drag" data-testid="bpm-drag">BPM</span>
       <input aria-label="BPM" disabled={disabled()} type="number" min={MIN} max={MAX} step="any"
         value={preview() !== undefined ? display(preview()!) : draft() ?? display(bpm())}
         onInput={(event) => setDraft(event.currentTarget.value)}
@@ -71,7 +74,7 @@ export default function TempoControl() {
             event.preventDefault();
             commitInput(event.currentTarget);
           } else if (event.key === "Escape" && draft() !== undefined) {
-            event.stopPropagation();
+            event.preventDefault();
             setDraft(undefined);
             event.currentTarget.value = display(bpm());
           } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {

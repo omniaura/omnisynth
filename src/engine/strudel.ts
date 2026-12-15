@@ -413,10 +413,10 @@ export async function selectEngine(value: "tone" | "strudel"): Promise<void> {
   engine.stop();
   const ticket = revision + 1;
   await stopStrudel();
-  if (revision === ticket && !projectHistory.busy()) {
-    writeSelection(value);
-    recordProject({ ...captureProject(), selected: before.selected });
-  }
+  if (revision !== ticket) return;
+  projectHistory.check();
+  writeSelection(value);
+  recordProject({ ...captureProject(), selected: before.selected });
 }
 export async function playSelected(): Promise<void> {
   if (selected() === "strudel") { await evaluateStrudel(); return; }

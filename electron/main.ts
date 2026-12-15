@@ -647,7 +647,20 @@ function installMenu(): void {
       ],
     },
     { role: "fileMenu" },
-    { role: "editMenu" },
+    {
+      label: "Edit",
+      submenu: [
+        { label: "Undo", accelerator: "Command+Z", click: () => win?.webContents.send(IPC.projectHistory, "undo") },
+        { label: "Redo", accelerator: "Command+Shift+Z", click: () => win?.webContents.send(IPC.projectHistory, "redo") },
+        { type: "separator" },
+        { role: "cut" },
+        { role: "copy" },
+        { role: "paste" },
+        { role: "pasteAndMatchStyle" },
+        { role: "delete" },
+        { role: "selectAll" },
+      ],
+    },
     { role: "viewMenu" },
     { role: "windowMenu" },
   ];

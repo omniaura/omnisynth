@@ -4,6 +4,7 @@ import type { Attachment, CreditSnapshot, ProviderId, ProviderInfo } from "../..
 import { engine, type SongState } from "../engine/engine";
 import type { Brief } from "../agent/perceive";
 import type { RunEvent } from "../agent/orchestrate";
+import { projectHistory } from "../lib/history";
 import { conversation } from "../lib/conversation";
 
 /** Renderer-wide reactive state. Engine state is mirrored here via engine.onChange. */
@@ -113,7 +114,7 @@ export const store = createRoot(() => {
   const [settingsOpen, setSettingsOpen] = createSignal(false);
   const [visualsOpen, setVisualsOpen] = createSignal(false);
   const [composerOpen, setComposerOpen] = createSignal(true);
-  const [songName, setSongName] = createSignal("Untitled");
+  const [songName, writeSongName] = createSignal("Untitled");
   const [toast, setToast] = createSignal<string | null>(null);
   const [view, setView] = createSignal<"studio" | "visualizer">("studio");
   const [credits, setCredits] = createSignal<CreditSnapshot | null>(null);
@@ -145,10 +146,20 @@ export const store = createRoot(() => {
     });
   });
 
-  function setVisuals(code: string): void {
+  function setSongName(name: string, record = true): void {
+    if (record) projectHistory.check();
+    const before = songName();
+    writeSongName(name);
+    if (record) projectHistory.record(before, name, (value) => setSongName(value, false));
+  }
+
+  function setVisuals(code: string, record = true): void {
+    if (record) projectHistory.check();
+    const before = visuals();
     if (code.length > 32_000) throw new Error("Visuals code exceeds 32,000 characters.");
     setVisualsSignal(code);
     storageSet("omnisynth.visuals", code);
+    if (record) projectHistory.record(before, code, (value) => setVisuals(value, false));
   }
 
   function updateSettings(patch: Partial<Settings>): void {

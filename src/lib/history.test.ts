@@ -1,0 +1,75 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHistory } from "./history";
+
+test("undo and redo move through grouped changes, skipping no-ops and branching on new edits", async () => {
+  const history = createHistory();
+  const group = {};
+  let value = 0;
+  const apply = (next: number) => { value = next; };
+  history.record(0, 1, apply, group);
+  history.record(1, 2, apply, group);
+  history.record(2, 2, apply);
+  apply(2);
+  await history.undo();
+  assert.equal(value, 0);
+  assert.equal(history.canUndo(), false);
+  await history.redo();
+  assert.equal(value, 2);
+  await history.undo();
+  history.record(0, 3, apply);
+  assert.equal(history.canRedo(), false);
+});
+
+test("failed and concurrent replays preserve the history cursor", async () => {
+  const history = createHistory();
+  let attempts = 0;
+  history.record(0, 1, async () => {
+    if (++attempts === 1) throw new Error("restore failed");
+  });
+  const first = history.undo();
+  await history.undo();
+  await assert.rejects(first, /restore failed/);
+  assert.equal(attempts, 1);
+  assert.equal(history.canUndo(), true);
+  await history.undo();
+  assert.equal(history.canRedo(), true);
+});
+
+test("history rejects an unrelated edit while a replay is awaiting restoration", async () => {
+  const history = createHistory();
+  let value = 1;
+  let finish!: () => void;
+  const delay = new Promise<void>((resolve) => { finish = resolve; });
+  history.record(0, 1, async (next) => { await delay; value = next; });
+  const undo = history.undo();
+  assert.throws(() => {
+    history.check();
+    value = 2;
+    history.record(1, 2, (next) => { value = next; });
+  }, /current project change/);
+  assert.throws(() => history.record(1, 2, () => {}), /current project change/);
+  assert.equal(value, 1);
+  finish();
+  await undo;
+  assert.equal(value, 0);
+  assert.equal(history.canUndo(), false);
+  assert.equal(history.canRedo(), true);
+  await history.redo();
+  assert.equal(value, 1);
+});
+
+test("grouped history counts the first and last snapshots against the storage budget", async () => {
+  const history = createHistory();
+  const group = {};
+  const large = "a".repeat(10 * 1024 * 1024);
+  const latest = "b".repeat(7 * 1024 * 1024);
+  let value = latest;
+  const apply = (next: string) => { value = next; };
+  history.record("older", large, apply);
+  history.record(large, "", apply, group);
+  history.record("", latest, apply, group);
+  await history.undo();
+  assert.equal(value, large);
+  assert.equal(history.canUndo(), false);
+});

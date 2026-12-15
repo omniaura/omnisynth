@@ -1,5 +1,7 @@
+import { projectHistory } from "../lib/history";
 import { For, Show } from "solid-js";
 import { engine } from "../engine/engine";
+import { editTone } from "../lib/tone-history";
 import { store } from "../stores/app";
 
 /** Section chips in arrangement order; click to jump, drag-free reorder via arrows. */
@@ -12,14 +14,16 @@ export default function Arrangement() {
     if (j < 0 || j >= arr.length) return;
     [arr[i], arr[j]] = [arr[j], arr[i]];
     // setArrangement keeps the playing section and its bar when it stays arranged.
-    engine.setArrangement(arr);
+    editTone(() => engine.setArrangement(arr));
   }
 
   function addSection(): void {
     let n = 1;
     while (song.sections.some((s) => s.id === `section-${n}`)) n++;
-    engine.createSection(`section-${n}`, `Section ${n}`, 8);
-    if (!song.arrangement.includes(`section-${n}`)) engine.setArrangement([...song.arrangement, `section-${n}`]);
+    editTone(() => {
+      engine.createSection(`section-${n}`, `Section ${n}`, 8);
+      if (!song.arrangement.includes(`section-${n}`)) engine.setArrangement([...song.arrangement, `section-${n}`]);
+    });
   }
 
   return (
@@ -28,7 +32,7 @@ export default function Arrangement() {
         <h2>Arrangement</h2>
         <span class="muted">{song.arrangement.length ? `${song.arrangement.length} sections` : "looping patterns"}</span>
         <div class="spacer" />
-        <button class="btn-ghost small" onClick={addSection}>
+        <button disabled={projectHistory.busy()} class="btn-ghost small" onClick={addSection}>
           + Section
         </button>
       </div>
@@ -39,7 +43,7 @@ export default function Arrangement() {
               const sec = () => song.sections.find((s) => s.id === id);
               return (
                 <div class={`section-chip ${i() === song.currentSectionIndex ? "current" : ""}`} style={{ "--bars": sec()?.bars ?? 8 }}>
-                  <button class="section-jump" onClick={() => engine.jumpToSection(id)} title="Jump to section">
+                  <button disabled={projectHistory.busy()} class="section-jump" onClick={() => engine.jumpToSection(id)} title="Jump to section">
                     <span class="section-name">{sec()?.name ?? id}</span>
                     <span class="section-bars">
                       {sec()?.bars ?? "?"} bars
@@ -48,13 +52,13 @@ export default function Arrangement() {
                     </span>
                   </button>
                   <div class="section-actions">
-                    <button onClick={() => move(i(), -1)} title="Move left">
+                    <button disabled={projectHistory.busy()} onClick={() => move(i(), -1)} title="Move left">
                       ‹
                     </button>
-                    <button onClick={() => move(i(), 1)} title="Move right">
+                    <button disabled={projectHistory.busy()} onClick={() => move(i(), 1)} title="Move right">
                       ›
                     </button>
-                    <button onClick={() => engine.setArrangement(song.arrangement.filter((_, k) => k !== i()))} title="Remove from arrangement">
+                    <button disabled={projectHistory.busy()} onClick={() => editTone(() => engine.setArrangement(song.arrangement.filter((_, k) => k !== i())))} title="Remove from arrangement">
                       ×
                     </button>
                   </div>

@@ -233,10 +233,16 @@ let ready = false;
 let commands: Promise<void> = _PromiseResolve();
 let replyOrigin = initialReplyOrigin();
 let lastRejectedCps: number | null = null;
+let tempoOverride: number | undefined;
+let sourceCps = 0.5;
 let replHandle: Awaited<ReturnType<typeof initStrudel>> | null = null;
 const message = (value: Record<string, unknown>) =>
   _postMessage({ channel: "omnisynth-strudel", token: FRAME_TOKEN, operation: generation, ...value }, replyOrigin);
-const state = () => ({ playing, error, events, audioContext: getAudioContext().state });
+const state = () => ({ playing, error, events, cps: replHandle?.scheduler.cps, audioContext: getAudioContext().state });
+
+function validTempo(value: unknown): value is number {
+  return typeof value === "number" && _isFinite(value) && value >= MIN_STRUDEL_CPS && value <= MAX_STRUDEL_CPS;
+}
 
 const MAX_PROTO_CHAIN_DEPTH = 64;
 function assertNoCustomProtoOverride(target: object, prop: "then" | "set" | "withValue" | "analyze"): void {
@@ -322,6 +328,7 @@ function guardLivePattern(pattern: Pattern): Pattern {
             maxCps: MAX_STRUDEL_CPS,
             maxDurationSeconds: MAX_STRUDEL_VOICE_DURATION_SECONDS,
             cps: activeCps,
+            overrideCps: tempoOverride,
             hapOptions: {
               allowMeterAnalyze: true,
               getSoundMap: () => capturedSoundMap,
@@ -741,7 +748,7 @@ window.addEventListener("message", (event) => {
   const eventSource = _MessageEventSourceGet ? _ReflectApply(_MessageEventSourceGet, event, []) : event.source;
   const eventOrigin = _MessageEventOriginGet ? (_ReflectApply(_MessageEventOriginGet, event, []) as string) : event.origin;
   const eventData = (_MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, event, []) : event.data) as
-    | { channel?: unknown; id?: unknown; action?: unknown; code?: unknown; operation?: unknown }
+    | { channel?: unknown; id?: unknown; action?: unknown; code?: unknown; operation?: unknown; cps?: unknown }
     | null
     | undefined;
   if (
@@ -752,7 +759,7 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (_ReflectApply(_SetHas, DEV_PARENTS, [eventOrigin]) as boolean) replyOrigin = eventOrigin;
-  const { id, action, code, operation } = eventData;
+  const { id, action, code, operation, cps } = eventData;
   if (typeof id !== "number" || !_isSafeInteger(id) || typeof operation !== "number" || !_isSafeInteger(operation)) return;
   if (action === "dispose") {
     _ReflectApply(_PromiseThen, dispose(), [
@@ -771,7 +778,11 @@ window.addEventListener("message", (event) => {
     await initialization;
     if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
     if (action === "stop") { hush(); playing = false; }
-    else if (action === "evaluate") {
+    else if (action === "tempo") {
+      if (cps !== null && !validTempo(cps)) throw new _Error("Strudel tempo is outside the scheduler limits.");
+      tempoOverride = cps ?? undefined;
+      replHandle?.scheduler.setCps(tempoOverride ?? sourceCps);
+    } else if (action === "evaluate") {
       if (typeof code !== "string" || !code.trim() || code.length > 32000) throw new Error("Use 1–32,000 characters of Strudel code.");
       if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
       error = null;
@@ -832,6 +843,13 @@ window.addEventListener("message", (event) => {
         throw new _Error(`Pattern tempo exceeds safety limit (cps=${badCps}; maximum ${MAX_STRUDEL_CPS} cps).`);
       }
       if (error || !guardedPattern || guardedPattern !== pattern || typeof guardedPattern.queryArc !== "function") { hush(); playing = false; throw new _Error(error || "Code did not produce a Strudel pattern."); }
+      sourceCps = replHandle?.scheduler.cps ?? 0.5;
+      tempoOverride = undefined;
+      if (cps !== undefined) {
+        if (!validTempo(cps)) throw new _Error("Strudel tempo is outside the scheduler limits.");
+        tempoOverride = cps;
+        replHandle?.scheduler.setCps(cps);
+      }
       let haps: Hap[];
       try {
         haps = queryBounded(guardedPattern);
@@ -844,6 +862,8 @@ window.addEventListener("message", (event) => {
       if (replHandle) await replHandle.start();
       if (ticket !== generation) { hush(); playing = false; message({ type: "reply", id, ok: false, error: "Superseded by a newer transport command." }); return; }
       events = haps.length;
+      message({ type: "reply", id, ok: true, state: { ...state(), sourceCps } });
+      return;
     } else throw new _Error("Unknown Strudel action.");
     message({ type: "reply", id, ok: true, state: state() });
   } catch (value) {

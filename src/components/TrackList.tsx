@@ -1,3 +1,5 @@
+import { editTone } from "../lib/tone-history";
+import { projectHistory } from "../lib/history";
 import { For, Show, createEffect, createSignal, onCleanup, onMount } from "solid-js";
 import { engine, type TrackState } from "../engine/engine";
 import { store } from "../stores/app";
@@ -143,6 +145,7 @@ function TrackRow(props: { track: TrackState }) {
   const dense = () => props.track.pattern.notes.length > BUTTON_GRID_MAX;
 
   function toggleStep(i: number): void {
+    if (projectHistory.busy()) return;
     const notes = props.track.pattern.notes.map((s) => ({ ...s }));
     const s = notes[i];
     if (!s) return;
@@ -151,7 +154,7 @@ function TrackRow(props: { track: TrackState }) {
       if (s.hit || s.note !== undefined) notes[i] = { ...s, rest: false };
       else notes[i] = isDrum() ? { hit: true, velocity: 0.85 } : { note: `${store.song.key}3`, duration: props.track.pattern.subdivision, velocity: 0.8 };
     } else notes[i] = { ...s, rest: true };
-    engine.updateTrack(props.track.id, { notes });
+    editTone(() => engine.updateTrack(props.track.id, { notes }));
   }
 
   /** The pattern as it was when the editor opened; Apply refuses if the grid changed it since. */
@@ -195,7 +198,7 @@ function TrackRow(props: { track: TrackState }) {
         })
       ) throw new Error("expected an array of valid step objects");
       const notes = parseSteps(parsed, MAX_EXPANDED_STEPS);
-      engine.updateTrack(props.track.id, { notes });
+      editTone(() => engine.updateTrack(props.track.id, { notes }));
       setEditing(false);
     } catch (err) {
       store.showToast(`Pattern JSON invalid: ${(err as Error).message}`);
@@ -206,8 +209,8 @@ function TrackRow(props: { track: TrackState }) {
     <div class={`track ${props.track.muted ? "muted" : ""} ${props.track.solo ? "solo" : ""}`} data-testid={`track-${props.track.id}`}>
       <div class="track-head">
         <div class="track-title">
-          <input class="track-name" value={props.track.name} onChange={(e) => engine.updateTrack(props.track.id, { name: e.currentTarget.value })} />
-          <select class="track-instrument" value={props.track.instrument} onChange={(e) => engine.updateTrack(props.track.id, { instrument: e.currentTarget.value })} title="Instrument">
+          <input disabled={projectHistory.busy()} class="track-name" value={props.track.name} onChange={(e) => editTone(() => engine.updateTrack(props.track.id, { name: e.currentTarget.value }))} />
+          <select disabled={projectHistory.busy()} class="track-instrument" value={props.track.instrument} onChange={(e) => editTone(() => engine.updateTrack(props.track.id, { instrument: e.currentTarget.value }))} title="Instrument">
             <For each={Object.keys(INSTRUMENT_PRESETS)}>{(name) => <option value={name}>{name}</option>}</For>
           </select>
         </div>
@@ -221,21 +224,37 @@ function TrackRow(props: { track: TrackState }) {
           <Show when={props.track.rules.length}>
             <span class="badge tiny evolve" title={props.track.rules.map((r) => `${r.id}: ${r.ops.map((o) => o.type).join(",")} every ${r.every} bars`).join("\n")}>evolving</span>
           </Show>
-          <button class={`chip ${props.track.muted ? "on" : ""}`} onClick={() => engine.setMute(props.track.id, !props.track.muted)} title="Mute">
+          <button disabled={projectHistory.busy()} class={`chip ${props.track.muted ? "on" : ""}`} onClick={() => editTone(() => engine.setMute(props.track.id, !props.track.muted))} title="Mute">
             M
           </button>
-          <button class={`chip ${props.track.solo ? "on solo" : ""}`} onClick={() => engine.setSolo(props.track.id, !props.track.solo)} title="Solo">
+          <button disabled={projectHistory.busy()} class={`chip ${props.track.solo ? "on solo" : ""}`} onClick={() => editTone(() => engine.setSolo(props.track.id, !props.track.solo))} title="Solo">
             S
           </button>
-          <input class="fader" type="range" min="-40" max="6" step="0.5" value={props.track.volume} onInput={(e) => engine.updateTrack(props.track.id, { volume: Number(e.currentTarget.value) })} title={`${props.track.volume} dB`} />
-          <input class="pan" type="range" min="-1" max="1" step="0.05" value={props.track.pan} onInput={(e) => engine.updateTrack(props.track.id, { pan: Number(e.currentTarget.value) })} title="Pan" />
+          <input disabled={projectHistory.busy()} class="fader" type="range" min="-40" max="6" step="0.5" value={props.track.volume} onInput={(e) => {
+            if (projectHistory.busy()) return;
+            const id = props.track.id;
+            const before = engine.trackMixValue(id, "volume");
+            const after = Number(e.currentTarget.value);
+            const apply = (value: number) => { engine.updateTrack(id, { volume: value }); };
+            apply(after);
+            projectHistory.record(before, after, apply, e.currentTarget);
+          }} title={`${props.track.volume} dB`} />
+          <input disabled={projectHistory.busy()} class="pan" type="range" min="-1" max="1" step="0.05" value={props.track.pan} onInput={(e) => {
+            if (projectHistory.busy()) return;
+            const id = props.track.id;
+            const before = engine.trackMixValue(id, "pan");
+            const after = Number(e.currentTarget.value);
+            const apply = (value: number) => { engine.updateTrack(id, { pan: value }); };
+            apply(after);
+            projectHistory.record(before, after, apply, e.currentTarget);
+          }} title="Pan" />
           <span class="grid-label">
             {props.track.pattern.notes.length}·{props.track.pattern.subdivision}
           </span>
-          <button class="chip" onClick={openEditor} title="Edit pattern JSON">
+          <button disabled={projectHistory.busy()} class="chip" onClick={openEditor} title="Edit pattern JSON">
             {"{}"}
           </button>
-          <button class="chip danger" onClick={() => engine.removeTrack(props.track.id)} title="Remove track">
+          <button disabled={projectHistory.busy()} class="chip danger" onClick={() => editTone(() => engine.removeTrack(props.track.id))} title="Remove track">
             ×
           </button>
         </div>
@@ -244,7 +263,7 @@ function TrackRow(props: { track: TrackState }) {
         <div class="steps" style={{ "--count": props.track.pattern.notes.length }}>
           <For each={props.track.pattern.notes}>
             {(step, i) => (
-              <button class={`step ${step.rest ? "" : "on"} ${current() === i() ? "now" : ""} ${i() % 4 === 0 ? "beat" : ""} ${step.lock ? "locked" : ""} ${step.prob !== undefined && step.prob < 1 ? "prob" : ""}`} style={{ "--vel": step.velocity ?? 0.8 }} onClick={() => toggleStep(i())} title={`Step ${i() + 1}${step.prob !== undefined ? ` · p${step.prob}` : ""}${step.ratchet ? ` · ×${step.ratchet}` : ""}${step.cond ? ` · ${step.cond}` : ""}`}>
+              <button disabled={projectHistory.busy()} class={`step ${step.rest ? "" : "on"} ${current() === i() ? "now" : ""} ${i() % 4 === 0 ? "beat" : ""} ${step.lock ? "locked" : ""} ${step.prob !== undefined && step.prob < 1 ? "prob" : ""}`} style={{ "--vel": step.velocity ?? 0.8 }} onClick={() => toggleStep(i())} title={`Step ${i() + 1}${step.prob !== undefined ? ` · p${step.prob}` : ""}${step.ratchet ? ` · ×${step.ratchet}` : ""}${step.cond ? ` · ${step.cond}` : ""}`}>
                 <span>{stepLabel(step)}</span>
                 <Show when={step.ratchet && step.ratchet > 1}>
                   <i class="ratchet">×{step.ratchet}</i>
@@ -258,7 +277,7 @@ function TrackRow(props: { track: TrackState }) {
         <div class="pattern-editor">
           <textarea value={notesText()} onInput={(e) => setNotesText(e.currentTarget.value)} rows="3" spellcheck={false} />
           <div class="row">
-            <button class="btn-primary small" onClick={applyNotes}>
+            <button disabled={projectHistory.busy()} class="btn-primary small" onClick={applyNotes}>
               Apply
             </button>
             <button class="btn-ghost small" onClick={() => setEditing(false)}>
@@ -279,7 +298,7 @@ export default function TrackList() {
     let n = song.tracks.length + 1;
     while (song.tracks.some((track) => track.id === `track-${n}`)) n++;
     const id = `track-${n}`;
-    engine.addTrack({ id, name: `Track ${n}`, instrument: "synth", volume: -8, pattern: { subdivision: "16n", notes: Array.from({ length: 16 }, () => ({ rest: true })) } });
+    editTone(() => engine.addTrack({ id, name: `Track ${n}`, instrument: "synth", volume: -8, pattern: { subdivision: "16n", notes: Array.from({ length: 16 }, () => ({ rest: true })) } }));
   }
 
   return (
@@ -288,7 +307,7 @@ export default function TrackList() {
         <h2>Tracks</h2>
         <span class="muted">{song.tracks.length}</span>
         <div class="spacer" />
-        <button class="btn-ghost small" onClick={() => void addEmptyTrack().catch((error) => store.showToast(error instanceof Error ? error.message : String(error)))} data-testid="add-track">
+        <button disabled={projectHistory.busy()} class="btn-ghost small" onClick={() => void addEmptyTrack().catch((error) => store.showToast(error instanceof Error ? error.message : String(error)))} data-testid="add-track">
           + Track
         </button>
       </div>

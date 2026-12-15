@@ -629,6 +629,7 @@ export function sanitizeFxList(input: unknown): EffectConfig[] {
 export class AudioEngine {
   /** Pre-shrink section patterns by `${sectionId}\u0000${trackId}`, restored on regrow. */
   private sectionSources = new Map<string, Step[]>();
+  private parameterEdits = new Map<string, number>();
   readonly tracks = new Map<string, Track>();
   readonly sections = new Map<string, Section>();
   arrangement: string[] = [];
@@ -1161,6 +1162,7 @@ export class AudioEngine {
     this.masterFxBudget = incomingBudget;
     this.masterFxSlots = slots;
     this.masterFxConfig = safeChain;
+    for (const path of this.parameterEdits.keys()) if (path.startsWith("master.fx.")) this.parameterEdits.delete(path);
     this.mods.invalidate();
     this.emitChange();
   }
@@ -1361,6 +1363,15 @@ export class AudioEngine {
     const clamped = Math.max(h.min, Math.min(h.max, value));
     const c = INTEGER_PARAMS.has(leaf) ? Math.round(clamped) : clamped;
     h.set(c, ramp);
+    // Volume, pan and BPM are already mirrored in the song configuration.
+    const [target, section, index] = path.split(".");
+    if (target === "master" && section === "volume") this.parameterEdits.set("master.volume", c);
+    else if (section === "synth") this.parameterEdits.set(path, c);
+    else if (section === "fx") {
+      // Index aliases address the same node. Store one key for each real parameter.
+      const tail = path.slice(target.length + section.length + index.length + 3);
+      this.parameterEdits.set(`${target}.fx.${Number(index)}.${tail}`, c);
+    }
     this.emitChange();
     return c;
   }
@@ -1638,6 +1649,7 @@ export class AudioEngine {
     track.channel.dispose();
     track.meter.dispose();
     this.tracks.delete(id);
+    for (const path of this.parameterEdits.keys()) if (path.startsWith(`${id}.`)) this.parameterEdits.delete(path);
     this.mods.invalidate();
     if (!keepMods) {
       this.sections.forEach((s) => delete s.trackPatterns[id]);
@@ -1646,6 +1658,10 @@ export class AudioEngine {
       for (const key of [...this.sectionSources.keys()]) if (key.endsWith(`\u0000${id}`)) this.sectionSources.delete(key);
     }
     if (emit) this.emitChange();
+  }
+
+  trackMixValue(id: string, parameter: "volume" | "pan"): number {
+    return this.tracks.get(id)?.config[parameter] ?? 0;
   }
 
   updateTrack(id: string, updates: Partial<Omit<TrackConfig, "id">> & { notes?: Step[] }): TrackState {
@@ -2179,7 +2195,30 @@ export class AudioEngine {
     };
   }
 
-  async importSong(song: SongFile): Promise<void> {
+  captureEditState(): string {
+    const { timestamp, ...song } = this.exportSong();
+    return JSON.stringify({ song, sectionSources: [...this.sectionSources], parameters: [...this.parameterEdits] });
+  }
+
+  async restoreEditState(snapshot: string): Promise<void> {
+    const { song, sectionSources, parameters } = JSON.parse(snapshot) as {
+      song: SongFile;
+      sectionSources: [string, Step[]][];
+      parameters: [string, number][];
+    };
+    const playing = this.isPlaying;
+    const section = this.getCurrentSection()?.id;
+    await this.importSong(song, true);
+    this.sectionSources = new Map(sectionSources);
+    if (this.master) this.master.gain.value = 0.8;
+    for (const [path, value] of parameters) {
+      if (this.resolveParam(path)) this.setParam(path, value, 0);
+    }
+    if (playing) await this.play();
+    if (section && this.arrangement.includes(section)) this.jumpToSection(section);
+  }
+
+  async importSong(song: SongFile, restoreHistory = false): Promise<void> {
     if (!song || typeof song !== "object" || Array.isArray(song)) {
       throw new Error("song file must be a JSON object");
     }
@@ -2255,6 +2294,7 @@ export class AudioEngine {
     this.setMasterFx([]);
     this.sections.clear();
     this.sectionSources.clear();
+    this.parameterEdits.clear();
     this.arrangement = [];
     this.currentSectionIndex = 0;
     this.totalBars = 0;
@@ -2302,7 +2342,7 @@ export class AudioEngine {
       if (solo) track.solo = true;
       if (rules) {
         try {
-          track.rules = parseRules(rules).map((r) => ({ ...r, fired: 0 }));
+          track.rules = parseRules(rules).map((r, index) => ({ ...r, fired: restoreHistory ? rules[index]?.fired ?? 0 : 0 }));
         } catch (err) {
           console.warn(`skip rules for track ${config.id}:`, (err as Error).message);
         }
@@ -2389,6 +2429,7 @@ export class AudioEngine {
     }
     this.sections.clear();
     this.sectionSources.clear();
+    this.parameterEdits.clear();
     this.arrangement = [];
     this.currentSectionIndex = 0;
     this.totalBars = 0;

@@ -1,9 +1,11 @@
 import prism from "../../cli/examples/prism-140.strudel?raw";
 import { strudel, DEFAULT_STRUDEL } from "../engine/strudel";
 import { store } from "../stores/app";
+import { projectHistory } from "../lib/history";
 import CodeEditor from "./CodeEditor";
 
 export default function StrudelPanel() {
+  const typingGroup = {};
   function loadDemo(code: string) {
     const current = strudel.code();
     if (current !== DEFAULT_STRUDEL && current !== prism && current.trim() && !window.confirm("Replace your current Strudel draft with the demo?")) return;
@@ -15,13 +17,13 @@ export default function StrudelPanel() {
       <h2>Strudel</h2>
       <span class="muted">Tone tracks preserved</span>
       <span class="spacer" />
-      <button onClick={() => loadDemo(DEFAULT_STRUDEL)}>Synth demo</button>
-      <button onClick={() => loadDemo(prism)} data-testid="prism">Prism 140</button>
-      <button class="btn-primary small" onClick={run} data-testid="strudel-evaluate">Evaluate & play ⌘↵</button>
+      <button disabled={projectHistory.busy()} onClick={() => loadDemo(DEFAULT_STRUDEL)}>Synth demo</button>
+      <button disabled={projectHistory.busy()} onClick={() => loadDemo(prism)} data-testid="prism">Prism 140</button>
+      <button class="btn-primary small" disabled={projectHistory.busy()} onClick={run} data-testid="strudel-evaluate">Evaluate & play ⌘↵</button>
         <button onClick={() => void strudel.stop().catch((error) => store.showToast(error.message))} data-testid="strudel-stop">Stop</button>
     </div>
     <div class="strudel-editor"><CodeEditor label="Strudel code" code={strudel.code} onCodeChange={(value) => {
-      try { strudel.setCode(value); }
+      try { strudel.setCode(value, typingGroup); }
       catch (error) { store.showToast((error as Error).message); }
     }} onEvaluate={run} /></div>
     <div class="strudel-status" role="status" data-testid="strudel-status">

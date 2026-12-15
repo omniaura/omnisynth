@@ -132,3 +132,12 @@ test("packaging stage/staged argument parsing, snapshot validation, and release 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("publish the verified Apple silicon DMG under the permanent website download name", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+  const publish = workflow.slice(workflow.indexOf("cd release"), workflow.indexOf("# Bind the tag"));
+  const alias = "OmniSynth-mac-arm64.dmg";
+  assert.ok(publish.includes(`ln "OmniSynth-$VERSION-mac-arm64.dmg" ${alias}`));
+  assert.ok(publish.split("\n").some(line => line.includes("shasum -a 256 ") && line.includes(alias) && line.includes(">> SHA256SUMS.txt")));
+  assert.ok(publish.slice(publish.indexOf("gh release create")).includes(alias));
+});

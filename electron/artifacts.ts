@@ -46,7 +46,7 @@ export async function runArtifactRequest(req: ArtifactRequest) {
         typeof data !== "object" ||
         !("version" in data) ||
         data.version !== 3 ||
-        JSON.stringify(data).length > 1048576
+        Buffer.byteLength(JSON.stringify(data), "utf8") > 1048576
       )
         throw Error("Unsupported project or project exceeds 1 MB.");
       if (

@@ -27,3 +27,12 @@ test("web imports cannot include executable or additional properties", () => {
     assert.equal(loopSchema.safeParse({ ...loop, ...extra }).success, false);
   }
 });
+test("web exports reject a conditional or uncertain rhythm", () => {
+  const song = loopSong(loop, "Conditions");
+  for (const modifier of [{ prob: 0 }, { prob: 0.5 }, { cond: "1:2" }]) {
+    song.tracks[0].pattern.notes[1] = { note: "F4", ...modifier };
+    assert.throws(() => projectLoop(song), /conditional or probabilistic/);
+  }
+  song.tracks[0].pattern.notes[1] = { note: "F4", prob: 1 };
+  assert.deepEqual(projectLoop(song), loop);
+});

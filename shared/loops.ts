@@ -34,6 +34,8 @@ export function projectLoop(file: SongFile): Loop {
     available.delete(row);
     rows[row] = Array.from({ length: 16 }, (_, i) => {
       const step = notes[(i / stride) % notes.length];
+      if (step && ((step.prob !== undefined && step.prob !== 1) || step.cond !== undefined))
+        throw Error("The web kit does not support conditional or probabilistic steps.");
       return i % stride === 0 && step && !step.rest && (step.hit || step.note) ? "1" : "0";
     }).join("");
   }

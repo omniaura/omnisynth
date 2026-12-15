@@ -1,6 +1,8 @@
-import { createSignal } from "solid-js";
+import { createMemo, createRoot, createSignal } from "solid-js";
 import { bridge } from "../agent/client";
 import { engine } from "./engine";
+import { projectHistory } from "../lib/history";
+import { beatsPerCycle, declaredBpm, DEFAULT_BEATS_PER_CYCLE } from "./strudel-tempo";
 
 export const DEFAULT_STRUDEL = `setcpm(120/4)
 stack(
@@ -26,8 +28,27 @@ function storageSet(key: string, value: string): void {
 }
 
 const [code, setCodeSignal] = createSignal(storageGet("omnisynth.strudel.code") ?? DEFAULT_STRUDEL);
+const codeBpm = createRoot(() => createMemo(() => declaredBpm(code())));
 const [selected, setSelected] = createSignal<"tone" | "strudel">(storageGet("omnisynth.music-engine") === "strudel" ? "strudel" : "tone");
-const [status, setStatus] = createSignal({ playing: false, error: null as string | null, events: 0, rms: 0, bands: [0, 0, 0, 0], audioContext: "uninitialized" });
+type TempoOverride = { bpm: number; beats: number };
+export type StrudelProject = { code: string; selected: boolean; tempo?: TempoOverride };
+
+function readTempo(value: unknown): TempoOverride | undefined {
+  if (!value || typeof value !== "object") return;
+  const { bpm, beats } = value as Partial<TempoOverride>;
+  if (typeof bpm === "number" && bpm >= 40 && bpm <= 300 && typeof beats === "number" && beats >= 0.5 && beats <= 32) return { bpm, beats };
+}
+
+const savedTempo = () => {
+  try {
+    const saved = JSON.parse(storageGet("omnisynth.strudel.tempo") ?? "null");
+    if (saved?.code === code()) return readTempo(saved.tempo);
+  } catch { /* Invalid local preference. */ }
+};
+const [override, setOverride] = createSignal<TempoOverride | undefined>(savedTempo());
+const [sourceTempo, setSourceTempo] = createSignal<{ code: string; bpm: number; beats: number }>();
+const [evaluating, setEvaluating] = createSignal(false);
+const [status, setStatus] = createSignal({ playing: false, error: null as string | null, events: 0, cps: 0.5, rms: 0, bands: [0, 0, 0, 0], audioContext: "uninitialized" });
 let frame: HTMLIFrameElement | null = null;
 let ready: Promise<void> | null = null;
 let origin = "";
@@ -99,6 +120,7 @@ function update(value: Record<string, unknown>): void {
   setStatus((previous) => ({
     ...previous,
     playing: typeof value.playing === "boolean" ? value.playing : previous.playing,
+    cps: typeof value.cps === "number" && value.cps >= 1 / 60 && value.cps <= 32 ? value.cps : previous.cps,
     error: value.error === null ? null : typeof value.error === "string" ? value.error.slice(0, 2000) : previous.error,
     events: typeof value.events === "number" && Number.isInteger(value.events) && value.events >= 0 ? value.events : previous.events,
     audioContext: typeof value.audioContext === "string" && ALLOWED_AUDIO_CONTEXT_STATES.has(value.audioContext) ? value.audioContext : previous.audioContext,
@@ -240,7 +262,7 @@ function resetFrame(ownedFrame: HTMLIFrameElement | null, operation: number, rea
   setStatus((state) => ({ ...state, playing: false, rms: 0, bands: [0, 0, 0, 0] }));
 }
 
-async function request(action: "evaluate" | "stop", source?: string, operation = revision): Promise<unknown> {
+async function request(action: "evaluate" | "stop" | "tempo", source?: string, operation = revision, cps?: number | null): Promise<unknown> {
   await initialize();
   if (operation !== revision) throw new Error("Superseded by a newer transport command.");
   const id = ++nextID;
@@ -255,17 +277,92 @@ async function request(action: "evaluate" | "stop", source?: string, operation =
       reject(error);
     }, action === "stop" ? 2000 : 15000);
     pending.set(id, { operation, resolve, reject, timer });
-    ownedFrame.contentWindow!.postMessage({ channel: "omnisynth-strudel", id, operation, action, code: source }, origin);
+    ownedFrame.contentWindow!.postMessage({ channel: "omnisynth-strudel", id, operation, action, code: source, cps }, origin);
   });
 }
 
-export function setStrudelCode(value: string): void {
+function writeOverride(value: TempoOverride | undefined): void {
+  setOverride(value);
+  storageSet("omnisynth.strudel.tempo", value ? JSON.stringify({ code: code(), tempo: value }) : "");
+}
+
+function writeCode(value: string): void {
   if (value.length > 32000) throw new Error("Strudel code exceeds 32,000 characters.");
+  if (value === code()) return;
   setCodeSignal(value);
   storageSet("omnisynth.strudel.code", value);
+  writeOverride(undefined);
 }
+
+function writeSelection(value: "tone" | "strudel"): void {
+  setSelected(value);
+  storageSet("omnisynth.music-engine", value);
+}
+
+function captureProject(): StrudelProject {
+  return { code: code(), selected: selected() === "strudel", tempo: override() };
+}
+
+export function setStrudelCode(value: string, group?: object): void {
+  projectHistory.check();
+  const before = captureProject();
+  writeCode(value);
+  recordProject(before, group);
+}
+
+function recordProject(before: StrudelProject, group?: object, replay = false): void {
+  const previous = JSON.stringify(before);
+  const next = JSON.stringify(captureProject());
+  projectHistory.record(previous, next, (snapshot) => restoreProject(JSON.parse(snapshot), replay), previous.length + next.length, group);
+}
+
+async function restoreProject(value: StrudelProject, replay = false): Promise<void> {
+  const wasPlaying = status().playing;
+  const changedEngine = value.selected !== (selected() === "strudel");
+  writeCode(value.code);
+  writeOverride(readTempo(value.tempo));
+  if (changedEngine || (replay && evaluating())) {
+    engine.stop();
+    await stopStrudel();
+    writeSelection(value.selected ? "strudel" : "tone");
+  }
+  if (value.selected && wasPlaying && replay) {
+    // A draft can be invalid. Restoring its text still succeeds and the panel reports the evaluation error.
+    await runCode().catch(() => {});
+  }
+}
+
+function getTempo(): number {
+  const source = sourceTempo();
+  const relevant = source && (status().playing || source.code === code());
+  if (status().playing && relevant) return status().cps * source.beats * 60;
+  return override()?.bpm ?? (relevant ? source.bpm : codeBpm() ?? 120);
+}
+
+async function applyTempo(value: TempoOverride | undefined): Promise<void> {
+  if (status().playing) {
+    const cps = value ? value.bpm / (60 * value.beats) : null;
+    await request("tempo", undefined, revision, cps);
+  }
+  writeOverride(value);
+}
+
+export async function setStrudelTempo(bpm: number): Promise<void> {
+  if (!Number.isFinite(bpm) || bpm < 40 || bpm > 300) throw new Error("BPM must be between 40 and 300.");
+  if (evaluating()) throw new Error("Wait for Strudel to finish evaluating before adjusting tempo.");
+  await projectHistory.exclusive(async () => {
+    if (selected() !== "strudel" || Math.abs(bpm - getTempo()) < 0.00001) return;
+    const before = override();
+    const source = sourceTempo();
+    const after = { bpm, beats: source && (status().playing || source.code === code()) ? source.beats : DEFAULT_BEATS_PER_CYCLE };
+    await applyTempo(after);
+    projectHistory.record(before, after, applyTempo);
+  });
+}
+
 export async function stopStrudel(): Promise<void> {
   const ticket = ++revision;
+  setEvaluating(false);
   const ownedFrame = frame;
   if (frame) {
     try { await request("stop", undefined, ticket); }
@@ -276,29 +373,50 @@ export async function stopStrudel(): Promise<void> {
   if (revision === ticket) setStatus((state) => ({ ...state, playing: false, rms: 0, bands: [0, 0, 0, 0] }));
 }
 export async function evaluateStrudel(value = code()): Promise<string> {
-  setStrudelCode(value);
+  projectHistory.check();
+  const before = captureProject();
+  writeCode(value);
+  writeSelection("strudel");
+  recordProject(before, undefined, true);
+  return runCode();
+}
+
+async function runCode(): Promise<string> {
+  const value = code();
+  const tempo = override();
   const ticket = ++revision;
   engine.stop();
-  setSelected("strudel");
-  storageSet("omnisynth.music-engine", "strudel");
+  setEvaluating(true);
   try {
     await initialize();
     if (ticket !== revision) throw new Error("Strudel evaluation was cancelled.");
-    await request("evaluate", value, ticket);
+    const reply = await request("evaluate", value, ticket, tempo ? tempo.bpm / (60 * tempo.beats) : undefined) as { sourceCps?: number };
     if (ticket !== revision) throw new Error("Strudel evaluation was cancelled.");
+    const cps = reply?.sourceCps;
+    if (typeof cps === "number" && cps >= 1 / 60 && cps <= 32) {
+      const beats = tempo?.beats ?? beatsPerCycle(value, cps);
+      setSourceTempo({ code: value, bpm: 60 * cps * beats, beats });
+    }
     setStatus((state) => ({ ...state, error: null }));
     return JSON.stringify({ engine: "strudel", ...status(), code: code() });
   } catch (value) {
     const error = value instanceof Error ? value : new Error(String(value));
     if (ticket === revision) setStatus((state) => ({ ...state, error: error.message }));
     throw error;
+  } finally {
+    if (ticket === revision) setEvaluating(false);
   }
 }
 export async function selectEngine(value: "tone" | "strudel"): Promise<void> {
+  projectHistory.check();
+  const before = captureProject();
   engine.stop();
   const ticket = revision + 1;
   await stopStrudel();
-  if (revision === ticket) { setSelected(value); storageSet("omnisynth.music-engine", value); }
+  if (revision === ticket && !projectHistory.busy()) {
+    writeSelection(value);
+    recordProject({ ...captureProject(), selected: before.selected });
+  }
 }
 export async function playSelected(): Promise<void> {
   if (selected() === "strudel") { await evaluateStrudel(); return; }
@@ -309,4 +427,4 @@ export async function playSelected(): Promise<void> {
   if (revision !== ticket || selected() !== "tone") engine.stop();
 }
 export async function stopAll(): Promise<void> { engine.stop(); await stopStrudel(); }
-export const strudel = { code, selected, status, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, play: playSelected, select: selectEngine };
+export const strudel = { code, selected, status, captureProject, restoreProject, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, play: playSelected, select: selectEngine };

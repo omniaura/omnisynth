@@ -1,3 +1,5 @@
+import { editTone } from "../lib/tone-history";
+import { projectHistory } from "../lib/history";
 import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
 import { engine, type EvolveEvent } from "../engine/engine";
 import { store } from "../stores/app";
@@ -49,7 +51,7 @@ export default function ModPanel() {
                 <div class="mod-bar">
                   <div class="mod-fill" style={{ width: `${Math.round(normalized(modValue(m.id), m) * 100)}%` }} />
                 </div>
-                <button class="chip danger" onClick={() => engine.removeModulation(m.id)} title="Remove">
+                <button class="chip danger" onClick={() => editTone(() => engine.removeModulation(m.id))} title="Remove">
                   ×
                 </button>
               </div>
@@ -65,7 +67,7 @@ export default function ModPanel() {
                 <span class="mod-value">
                   {a.from} → {a.to} / {a.bars}b
                 </span>
-                <button class="chip danger" onClick={() => engine.removeAutomation(a.id)} title="Remove">
+                <button class="chip danger" onClick={() => editTone(() => engine.removeAutomation(a.id))} title="Remove">
                   ×
                 </button>
               </div>
@@ -76,7 +78,14 @@ export default function ModPanel() {
               <div class="mod-row macro">
                 <span class="mod-id">{name}</span>
                 <span class="mod-src">macro</span>
-                <input type="range" min="0" max="1" step="0.01" value={value} onInput={(e) => engine.setMacro(name, Number(e.currentTarget.value))} />
+                <input type="range" min="0" max="1" step="0.01" value={value} onInput={(e) => {
+                  if (projectHistory.busy()) return;
+                  const before = engine.mods.macros.get(name) ?? 0;
+                  const after = Number(e.currentTarget.value);
+                  const apply = (value: number) => engine.setMacro(name, value);
+                  apply(after);
+                  projectHistory.record(before, after, apply, 0, e.currentTarget);
+                }} />
                 <span class="mod-value">{value.toFixed(2)}</span>
               </div>
             )}
@@ -88,7 +97,7 @@ export default function ModPanel() {
                 <span class="mod-src">every {rule.every}b{rule.prob !== undefined && rule.prob < 1 ? ` p${rule.prob}` : ""}</span>
                 <span class="mod-target">{rule.ops.map((o) => o.type).join(" · ")}</span>
                 <span class="mod-value">×{rule.fired ?? 0}{rule.max_generations ? `/${rule.max_generations}` : ""}</span>
-                <button class="chip" onClick={() => engine.evolveNow(track, index)} title="Evolve now">
+                <button class="chip" onClick={() => editTone(() => engine.evolveNow(track, index))} title="Evolve now">
                   ▸
                 </button>
                 <button class="chip danger" onClick={() => {
@@ -100,7 +109,7 @@ export default function ModPanel() {
                     JSON.stringify(rule, (key, value) => key === "fired" ? undefined : value);
                   // Remove only if this row still identifies the rule at its rendered index.
                   if (currentRule && sameRule(currentRule)) {
-                    engine.setEvolution(track, currentTrack.rules.filter((_, i) => i !== index));
+                    editTone(() => engine.setEvolution(track, currentTrack.rules.filter((_, i) => i !== index)));
                   }
                 }} title="Remove rule">
                   ×

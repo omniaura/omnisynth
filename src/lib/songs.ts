@@ -2,7 +2,8 @@ import { engine, type SongFile } from "../engine/engine";
 import { store } from "../stores/app";
 import { bridge } from "../agent/client";
 import type { ToolContext } from "../agent/tools";
-import { strudel } from "../engine/strudel";
+import { strudel, type StrudelProject } from "../engine/strudel";
+import { projectHistory } from "./history";
 
 const MAX_VISUALS_CHARS = 32_000;
 
@@ -10,28 +11,53 @@ export function isValidSongKey(key: unknown): key is string {
   return typeof key === "string" && key.startsWith("omnisynth.song.") && key.length > "omnisynth.song.".length && key.length <= 256;
 }
 
-type ProjectFile = SongFile & { strudel?: { code: string; selected: boolean } };
+type ProjectFile = SongFile & { strudel?: StrudelProject };
 function exportProject(name: string): ProjectFile {
-  return { ...engine.exportSong(name, store.visuals()), strudel: { code: strudel.code(), selected: strudel.selected() === "strudel" } };
+  return { ...engine.exportSong(name, store.visuals()), strudel: strudel.captureProject() };
 }
-async function importProject(file: ProjectFile): Promise<void> {
+function captureProject(): string {
+  return JSON.stringify({
+    tone: engine.captureEditState(),
+    name: store.songName(),
+    visuals: store.visuals(),
+    strudel: strudel.captureProject(),
+  });
+}
+
+async function restoreProject(snapshot: string): Promise<void> {
+  const value = JSON.parse(snapshot);
+  await strudel.stop();
+  await engine.restoreEditState(value.tone);
+  await strudel.restoreProject(value.strudel);
+  store.setVisuals(value.visuals, false);
+  store.setSongName(value.name, false);
+}
+
+async function importProject(file: ProjectFile, fallbackName: string): Promise<string> {
   if (!file || typeof file !== "object" || Array.isArray(file)) {
     throw new Error("song file must be a JSON object");
   }
   if (typeof file.visuals === "string" && file.visuals.length > MAX_VISUALS_CHARS) {
     throw new Error(`visuals sketch exceeds ${MAX_VISUALS_CHARS.toLocaleString()} characters`);
   }
-  await strudel.stop();
-  await engine.importSong(file);
-  if (file.strudel && typeof file.strudel === "object" && typeof file.strudel.code === "string") {
-    try {
-      strudel.setCode(file.strudel.code);
-    } catch {
-      const label = typeof file.name === "string" ? file.name : "project";
-      store.showToast(`Strudel code from "${label}" could not be loaded.`);
-    }
-  }
-  await strudel.select(file.strudel && typeof file.strudel === "object" && file.strudel.selected === true ? "strudel" : "tone");
+  const name = typeof file.name === "string" && file.name.trim() ? file.name.trim().slice(0, MAX_SONG_NAME_CHARS) : fallbackName;
+  return projectHistory.exclusive(async () => {
+    const before = captureProject();
+    await strudel.stop();
+    await engine.importSong(file);
+    const validCode = typeof file.strudel?.code === "string" && file.strudel.code.length <= 32000;
+    if (typeof file.strudel?.code === "string" && !validCode) store.showToast(`Strudel code from "${name}" could not be loaded.`);
+    await strudel.restoreProject({
+      code: validCode ? file.strudel!.code : strudel.code(),
+      selected: file.strudel?.selected === true,
+      tempo: validCode ? file.strudel?.tempo : undefined,
+    });
+    if (typeof file.visuals === "string") store.setVisuals(file.visuals, false);
+    store.setSongName(name, false);
+    const after = captureProject();
+    projectHistory.record(before, after, restoreProject, before.length + after.length);
+    return name;
+  });
 }
 
 /** Song persistence: a local library in localStorage plus file export/import through the shell. */
@@ -89,6 +115,7 @@ function index(): string[] {
 }
 
 export function saveSong(name: string): string {
+  projectHistory.check();
   const cleanName = typeof name === "string" ? name.trim().slice(0, MAX_SONG_NAME_CHARS) : "";
   if (!cleanName) throw new Error("song name required");
   const baseKey = songKeyBase(cleanName);
@@ -149,10 +176,7 @@ export async function loadSong(key: string): Promise<string> {
   const raw = localStorage.getItem(key);
   if (!raw) throw new Error(`song "${key}" not found`);
   const file = JSON.parse(raw) as ProjectFile;
-  await importProject(file);
-  if (typeof file.visuals === "string") store.setVisuals(file.visuals);
-  const name = typeof file.name === "string" && file.name.trim() ? file.name.trim().slice(0, MAX_SONG_NAME_CHARS) : "Untitled";
-  store.setSongName(name);
+  const name = await importProject(file, "Untitled");
   return `Loaded "${name}" (${Array.isArray(file.tracks) ? file.tracks.length : 0} tracks, ${file.bpm ?? "?"} BPM).`;
 }
 
@@ -198,10 +222,7 @@ export async function importSongFile(): Promise<void> {
     const json = await b.files.openJson();
     if (!json) return;
     const file = JSON.parse(json) as ProjectFile;
-    await importProject(file);
-    if (typeof file.visuals === "string") store.setVisuals(file.visuals);
-    const name = typeof file.name === "string" && file.name.trim() ? file.name.trim().slice(0, MAX_SONG_NAME_CHARS) : "Imported";
-    store.setSongName(name);
+    const name = await importProject(file, "Imported");
     store.showToast(`Imported "${name}"`);
   } catch (err) {
     store.showToast(`Could not import song file: ${err instanceof Error ? err.message : String(err)}`);

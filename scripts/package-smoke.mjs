@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { _electron as electron } from "playwright-core";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { checkTempoHistory } from "./tempo-history-qa.mjs";
 import { withCleanup } from "./with-cleanup.mjs";
 
 const executablePath = process.argv[2];
@@ -68,8 +69,8 @@ try {
   const strudelState = await (await fetch(`${base}/state`, { headers: { Authorization: `Bearer ${discovery.token}` } })).json();
   assert.equal(strudelState.musicEngine, "strudel");
   assert.ok(strudelState.tracks.some((track) => track.id === "track-1"));
-    assert.equal((await tool("stop")).ok, true);
-  await page.getByTestId("music-engine").selectOption("tone");
+  assert.equal((await tool("stop")).ok, true);
+  await checkTempoHistory(page, tool);
   mkdirSync("release", { recursive: true });
   await page.screenshot({ path: "release/package-qa.png" });
   await page.evaluate(() => localStorage.setItem("omnisynth.release-qa", "profile persists"));
@@ -79,7 +80,7 @@ try {
   assert.equal(readFileSync(sentinel, "utf8"), '{"preserve":"Ditto fixture"}');
   assert.deepEqual(errors, []);
   mkdirSync("release", { recursive: true });
-  writeFileSync("release/package-qa.json", JSON.stringify({ identity: { ...identity, userData: "isolated QA profile" }, checks: ["packaged identity", "settings", "track edit", "play/stop UI", "bridge auth", "bridge state", "profile reload", "Ditto fixture untouched"], limitations: ["No production credentials or inference", "No audio-output assertion", "No simultaneous live Ditto process or real keychain encryption assertion"] }, null, 2));
+  writeFileSync("release/package-qa.json", JSON.stringify({ identity: { ...identity, userData: "isolated QA profile" }, checks: ["packaged identity", "settings", "track edit", "play/stop UI", "bridge auth", "bridge state", "tempo typing and dragging", "Strudel scheduler tempo", "project undo/redo", "profile reload", "Ditto fixture untouched"], limitations: ["No production credentials or inference", "No audio-output assertion", "No simultaneous live Ditto process or real keychain encryption assertion"] }, null, 2));
   console.log("Packaged OmniSynth smoke passed (isolated profile; Ditto fixture preserved).");
 } catch (error) {
   try {

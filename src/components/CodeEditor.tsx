@@ -1,9 +1,12 @@
 import { onMount, onCleanup, createEffect } from "solid-js";
-import { EditorState } from "@codemirror/state";
+import { Annotation, EditorState } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers, highlightActiveLine } from "@codemirror/view";
 import { javascript } from "@codemirror/lang-javascript";
 import { oneDark } from "@codemirror/theme-one-dark";
-import { defaultKeymap, history, historyKeymap, undo, redo } from "@codemirror/commands";
+import { defaultKeymap } from "@codemirror/commands";
+import { projectHistory } from "../lib/history";
+
+const projectUpdate = Annotation.define<boolean>();
 
 interface CodeEditorProps {
   code: () => string;
@@ -13,50 +16,15 @@ interface CodeEditorProps {
   label: string;
 }
 
-export interface EditorRef {
-  undo: () => void;
-  redo: () => void;
-  getCode: () => string;
-  setCode: (code: string) => void;
-}
-
 export default function CodeEditor(props: CodeEditorProps) {
   let containerRef: HTMLDivElement | undefined;
   let editorView: EditorView | undefined;
-
-  // Expose editor methods for external control
-  const editorRef: EditorRef = {
-    undo: () => {
-      if (editorView) {
-        undo(editorView);
-      }
-    },
-    redo: () => {
-      if (editorView) {
-        redo(editorView);
-      }
-    },
-    getCode: () => {
-      return editorView?.state.doc.toString() ?? "";
-    },
-    setCode: (code: string) => {
-      if (editorView) {
-        editorView.dispatch({
-          changes: {
-            from: 0,
-            to: editorView.state.doc.length,
-            insert: code,
-          },
-        });
-      }
-    },
-  };
 
   onMount(() => {
     if (!containerRef) return;
 
     const updateListener = EditorView.updateListener.of((update) => {
-      if (update.docChanged) {
+      if (update.docChanged && !update.transactions.some((transaction) => transaction.annotation(projectUpdate))) {
         props.onCodeChange(update.state.doc.toString());
       }
     });
@@ -77,10 +45,12 @@ export default function CodeEditor(props: CodeEditorProps) {
       extensions: [
         lineNumbers(),
         highlightActiveLine(),
-        history(),
+        EditorState.transactionFilter.of((transaction) =>
+          transaction.docChanged && !transaction.annotation(projectUpdate) && (projectHistory.busy() || transaction.newDoc.length > 32000)
+            ? [] : transaction),
         javascript(),
         oneDark,
-        keymap.of([...defaultKeymap, ...historyKeymap]),
+        keymap.of(defaultKeymap),
         evalKeymap,
         updateListener,
         EditorView.theme({
@@ -107,8 +77,6 @@ export default function CodeEditor(props: CodeEditorProps) {
       parent: containerRef,
     });
 
-    // Attach ref to container for parent access
-    (containerRef as HTMLDivElement & { editorRef?: EditorRef }).editorRef = editorRef;
   });
 
   onCleanup(() => {
@@ -120,6 +88,7 @@ export default function CodeEditor(props: CodeEditorProps) {
     const newCode = props.code();
     if (editorView && editorView.state.doc.toString() !== newCode) {
       editorView.dispatch({
+        annotations: projectUpdate.of(true),
         changes: {
           from: 0,
           to: editorView.state.doc.length,
@@ -138,10 +107,5 @@ export default function CodeEditor(props: CodeEditorProps) {
       <div ref={containerRef} class="editor-container" />
     </div>
   );
-}
-
-// Helper to get EditorRef from container
-export function getEditorRef(container: HTMLDivElement | undefined): EditorRef | undefined {
-  return (container as HTMLDivElement & { editorRef?: EditorRef })?.editorRef;
 }
 

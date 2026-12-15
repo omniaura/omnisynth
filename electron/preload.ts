@@ -46,6 +46,11 @@ const bridge: OmniSynthBridge = {
   version: process.argv.find((a) => a.startsWith("--omnisynth-version="))?.slice("--omnisynth-version=".length) ?? "",
   qaAutoConsent: process.argv.includes("--omnisynth-qa-consent"),
   qa: process.argv.includes("--omnisynth-qa"),
+  onProjectHistory: (handler) => {
+    const listener = (_event: unknown, direction: "undo" | "redo") => handler(direction);
+    ipcRenderer.on(IPC.projectHistory, listener);
+    return () => ipcRenderer.removeListener(IPC.projectHistory, listener);
+  },
   providers: {
     detect: () => ipcRenderer.invoke(IPC.providersDetect),
     setKey: (provider, key) => ipcRenderer.invoke(IPC.providersSetKey, provider, key),

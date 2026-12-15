@@ -6,6 +6,10 @@ import { strudel } from "../engine/strudel";
 import { NOTE_NAMES, SCALE_NAMES } from "../engine/presets";
 import { exportSongFile, importSongFile, saveSong } from "../lib/songs";
 
+import TempoControl from "./TempoControl";
+import { projectHistory } from "../lib/history";
+import { editTone } from "../lib/tone-history";
+
 const Icon = {
   play: () => (
     <svg viewBox="0 0 24 24" fill="currentColor" width="18" height="18">
@@ -62,23 +66,15 @@ export default function Transport(props: { onToggleView: () => void }) {
         <button class={`btn-play ${song.isPlaying || strudel.status().playing ? "playing" : ""}`} onClick={() => void toggle().catch((error) => store.showToast(error.message))} title={song.isPlaying || strudel.status().playing ? "Stop (Space)" : "Play (Space)"} data-testid="play">
           {song.isPlaying || strudel.status().playing ? <Icon.stop /> : <Icon.play />}
         </button>
-        <label class="field">
-          <span>{strudel.selected() === "strudel" ? "Tone BPM" : "BPM"}</span>
-          <input disabled={strudel.selected() === "strudel"} type="number" min="40" max="300" value={song.bpm} onChange={(e) => {
-            const bpm = Number(e.currentTarget.value);
-            // An emptied or out-of-range field must not reach the transport (Number("") is 0).
-            if (e.currentTarget.value.trim() !== "" && Number.isFinite(bpm) && bpm >= 40 && bpm <= 300) engine.setBPM(bpm);
-            else e.currentTarget.value = String(song.bpm);
-          }} data-testid="bpm" />
-        </label>
+        <TempoControl />
         <label class="field">
           <span>Key</span>
-          <select disabled={strudel.selected() === "strudel"} value={song.key} onChange={(e) => engine.setKey(e.currentTarget.value, song.scale)} data-testid="key">
+          <select disabled={strudel.selected() === "strudel"} value={song.key} onChange={(e) => editTone(() => engine.setKey(e.currentTarget.value, song.scale))} data-testid="key">
             {NOTE_NAMES.map((n) => (
               <option value={n}>{n}</option>
             ))}
           </select>
-          <select disabled={strudel.selected() === "strudel"} value={song.scale} onChange={(e) => engine.setKey(song.key, e.currentTarget.value)} data-testid="scale">
+          <select disabled={strudel.selected() === "strudel"} value={song.scale} onChange={(e) => editTone(() => engine.setKey(song.key, e.currentTarget.value))} data-testid="scale">
             {SCALE_NAMES.map((s) => (
               <option value={s}>{s}</option>
             ))}
@@ -88,7 +84,7 @@ export default function Transport(props: { onToggleView: () => void }) {
           <span>Sig</span>
           <select disabled={strudel.selected() === "strudel"} value={`${song.timeSignature[0]}/${song.timeSignature[1]}`} onChange={(e) => {
             const [b, u] = e.currentTarget.value.split("/").map(Number);
-            engine.setTimeSignature(b, u);
+            editTone(() => engine.setTimeSignature(b, u));
           }}>
             {!['4/4', '3/4', '6/8', '7/8', '5/4'].includes(`${song.timeSignature[0]}/${song.timeSignature[1]}`) && (
               <option value={`${song.timeSignature[0]}/${song.timeSignature[1]}`}>
@@ -108,6 +104,8 @@ export default function Transport(props: { onToggleView: () => void }) {
       </div>
 
       <div class="transport-right">
+        <button class="btn-ghost" disabled={!projectHistory.canUndo()} onClick={() => void projectHistory.undo().catch((error) => store.showToast(error.message))} aria-label="Undo" title="Undo" data-testid="undo">↶</button>
+        <button class="btn-ghost" disabled={!projectHistory.canRedo()} onClick={() => void projectHistory.redo().catch((error) => store.showToast(error.message))} aria-label="Redo" title="Redo" data-testid="redo">↷</button>
         <button class="btn-ghost" onClick={() => { try { saveSong(store.songName() || "Untitled"); } catch { store.showToast("Could not save song (storage unavailable or full)"); } }} title="Save to library">
           Save
         </button>

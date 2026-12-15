@@ -1538,6 +1538,7 @@ export interface MaterializeStrudelHapsOptions {
   maxCps?: number;
   /** Optional upper bound on materialized hap duration in seconds (scaled by active/hap `cps`). */
   maxDurationSeconds?: number;
+  overrideCps?: number;
   /** Current scheduler tempo in cycles per second used with `maxDurationSeconds`. */
   cps?: number;
   /** When true, only haps with `hasOnset() === true` (and a valid finite `whole`) are included. */
@@ -1676,7 +1677,8 @@ export function materializeGuardedStrudelHaps(
             message: `Pattern tempo exceeds safety limit (${MIN_STRUDEL_CPS.toFixed(4)}..${opts.maxCps} cps).`,
           };
         }
-        sanitized.cps = c;
+        if (opts.overrideCps !== undefined) delete sanitized.cps;
+        else sanitized.cps = c;
       }
       if (opts.maxDurationSeconds !== undefined && _isFinite(opts.maxDurationSeconds) && opts.maxDurationSeconds > 0) {
         const hapCps =

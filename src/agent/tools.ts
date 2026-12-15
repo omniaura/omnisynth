@@ -1,3 +1,4 @@
+import { editTone } from "../lib/tone-history";
 import type { ChatToolDefinition } from "../../shared/ipc";
 import { AudioEngine, engine, type SongState } from "../engine/engine";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS, OSCILLATOR_TYPES, SCALE_NAMES, SYNTH_TYPES, type EffectConfig, type Patch, type SynthType } from "../engine/presets";
@@ -51,7 +52,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("strudel_status", "Read the Strudel draft, evaluation/scheduler error, playing state, events per cycle, audio-context state, measured RMS and four frequency bands.", {}),
     def("select_music_engine", "Stop playback and choose Strudel live code or the existing Tone DAW. Switching preserves Tone tracks and the Strudel draft.", { engine: { type: "string", enum: ["tone", "strudel"] } }, ["engine"]),
     // --- Transport / song ---
-    def("set_bpm", "Set the song tempo.", { bpm: { type: "number", description: "40-300" } }, ["bpm"]),
+    def("set_bpm", "Set the tempo of the selected music engine.", { bpm: { type: "number", description: "40-300" } }, ["bpm"]),
     def(
       "set_key",
       "Set the song key and scale; generators and evolution stay in it.",
@@ -399,7 +400,26 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     return `Selected ${args.engine}; playback stopped, both projects preserved.`;
   }
   if (name === "get_audio_status") return JSON.stringify({ selectedEngine: strudel.selected(), tone: engine.audioStatus(), strudel: strudel.status() });
+  if (name === "set_bpm" && strudel.selected() === "strudel") {
+    const bpm = argNum(args, "bpm");
+    if (bpm === undefined || bpm < 40 || bpm > 300) return "Error: BPM must be between 40 and 300.";
+    await strudel.setTempo(bpm);
+    return `Strudel BPM ${Math.round(strudel.getTempo() * 100) / 100}.`;
+  }
   await engine.init();
+  const apply = () => applyTool(name, args, ctx);
+  return TONE_EDITS.has(name) ? editTone(apply) : apply();
+}
+
+const TONE_EDITS = new Set([
+  "set_bpm", "set_key", "set_time_signature", "add_track", "update_track", "remove_track",
+  "mute_track", "create_patch", "set_track_fx", "set_master_fx", "set_param",
+  "automate_param", "add_modulation", "remove_modulation", "set_macro", "create_section",
+  "update_section", "set_section_pattern", "set_arrangement", "mutate_pattern", "set_evolution",
+  "evolve_now", "clear_evolution", "use_patch", "apply_template",
+]);
+
+function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext): string | Promise<string> {
   switch (name) {
     case "set_bpm": {
       const bpm = argNum(args, "bpm");
@@ -604,11 +624,9 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       return `View: ${view}.`;
 
     case "play":
-      await strudel.play();
-      return "Playing.";
+      return strudel.play().then(() => "Playing.");
     case "stop":
-      await strudel.stop();
-      return "Stopped.";
+      return strudel.stop().then(() => "Stopped.");
     case "save_song":
       if (typeof args.name !== "string" || !args.name.trim()) return "Error: song name required";
       return `Saved as ${ctx.saveSong(args.name)}.`;

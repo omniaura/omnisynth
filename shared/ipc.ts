@@ -186,6 +186,7 @@ export interface OmniSynthBridge {
   qaAutoConsent: boolean;
   /** Launched for QA automation (QA profile or debugging port): exposes the window.__omnisynth handle. */
   qa: boolean;
+  onProjectHistory?: (handler: (direction: "undo" | "redo") => void) => () => void;
   providers: {
     detect(): Promise<ProviderInfo[]>;
     setKey(provider: ProviderId, key: string): Promise<void>;
@@ -257,6 +258,7 @@ export const IPC = {
   filesGrantDropped: "files:grantDropped",
   filesSaveJson: "files:saveJson",
   filesOpenJson: "files:openJson",
+  projectHistory: "project:history",
   shellOpenExternal: "shell:openExternal",
   dittoCredits: "ditto:credits",
   bridgeInfo: "bridge:info",

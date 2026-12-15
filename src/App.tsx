@@ -18,6 +18,7 @@ import { bridge } from "./agent/client";
 import { registerLibraryPatches } from "./library";
 import { executeTool } from "./agent/tools";
 import { toolContext } from "./lib/songs";
+import { projectHistory } from "./lib/history";
 import { errorMessage } from "../shared/errors";
 
 export default function App() {
@@ -25,6 +26,12 @@ export default function App() {
   const [draft, setDraft] = createSignal(store.visuals());
   const [draftDirty, setDraftDirty] = createSignal(false);
   const editDraft = (code: string) => {
+    const before = draft();
+    applyDraft(code);
+    projectHistory.record(before, code, applyDraft, before.length + code.length, draftGroup);
+  };
+  const draftGroup = {};
+  const applyDraft = (code: string) => {
     setDraft(code);
     setDraftDirty(code !== store.visuals());
   };
@@ -48,9 +55,25 @@ export default function App() {
 
   const toggleView = () => store.setView(store.view() === "visualizer" ? "studio" : "visualizer");
 
+  function hasNativeTextHistory(target: Element | null): boolean {
+    return target instanceof HTMLElement && !target.closest(".cm-editor") &&
+      (target.isContentEditable || target instanceof HTMLTextAreaElement ||
+        (target instanceof HTMLInputElement && target.type === "text"));
+  }
+
+  function changeHistory(direction: "undo" | "redo"): void {
+    void projectHistory[direction]().catch((error) => store.showToast(errorMessage(error)));
+  }
+
   function onKeyDown(e: KeyboardEvent): void {
     const target = e.target as HTMLElement;
     const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable;
+    const shortcut = (e.metaKey || e.ctrlKey) && !e.altKey ? e.key.toLowerCase() : "";
+    if (!e.defaultPrevented && !hasNativeTextHistory(target) && (shortcut === "z" || shortcut === "y")) {
+      e.preventDefault();
+      changeHistory(shortcut === "y" || e.shiftKey ? "redo" : "undo");
+      return;
+    }
     if (e.repeat && (e.key === " " || e.key === "f" || e.key === "F")) return;
     if ((typing && e.key !== "Escape") || (store.settingsOpen() && (e.key === " " || e.key === "f" || e.key === "F"))) return;
     if (e.key === " ") {
@@ -93,6 +116,11 @@ export default function App() {
     registerLibraryPatches();
     const uninstallBridge = installBridgeHandlers();
     onCleanup(uninstallBridge);
+    const unsubHistory = bridge()?.onProjectHistory?.((direction) => {
+      if (hasNativeTextHistory(document.activeElement)) document.execCommand(direction);
+      else changeHistory(direction);
+    });
+    if (unsubHistory) onCleanup(unsubHistory);
     document.addEventListener("keydown", onKeyDown);
     document.addEventListener("pointermove", onPointerMove);
     void refreshProviders().catch((error) => store.showToast(errorMessage(error)));

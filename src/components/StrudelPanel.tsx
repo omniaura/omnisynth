@@ -4,6 +4,7 @@ import { store } from "../stores/app";
 import CodeEditor from "./CodeEditor";
 
 export default function StrudelPanel() {
+  const typingGroup = {};
   function loadDemo(code: string) {
     const current = strudel.code();
     if (current !== DEFAULT_STRUDEL && current !== prism && current.trim() && !window.confirm("Replace your current Strudel draft with the demo?")) return;
@@ -21,7 +22,7 @@ export default function StrudelPanel() {
         <button onClick={() => void strudel.stop().catch((error) => store.showToast(error.message))} data-testid="strudel-stop">Stop</button>
     </div>
     <div class="strudel-editor"><CodeEditor label="Strudel code" code={strudel.code} onCodeChange={(value) => {
-      try { strudel.setCode(value); }
+      try { strudel.setCode(value, typingGroup); }
       catch (error) { store.showToast((error as Error).message); }
     }} onEvaluate={run} /></div>
     <div class="strudel-status" role="status" data-testid="strudel-status">

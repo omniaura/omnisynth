@@ -45,7 +45,7 @@ export async function refreshProviders(): Promise<void> {
 /** Budget tiers: how much the run may spend. The router balance is read live and clamps the tier down. */
 const TIERS = {
   frugal: { ditto: { perceive: "z-ai/glm-5.3-flash", orchestrate: "z-ai/glm-5.3-flash" }, openrouter: { perceive: "google/gemini-3.5-flash-lite", orchestrate: "google/gemini-3.5-flash-lite" }, maxTurns: 14 },
-  balanced: { ditto: { perceive: "anthropic/claude-sonnet-5.5", orchestrate: "anthropic/claude-sonnet-5.5" }, openrouter: { perceive: "google/gemini-3.5-flash-lite", orchestrate: "typesafe/jev-router" }, maxTurns: 40 },
+  balanced: { ditto: { perceive: "anthropic/claude-sonnet-5.5", orchestrate: "typesafe/jev-router" }, openrouter: { perceive: "google/gemini-3.5-flash-lite", orchestrate: "typesafe/jev-router" }, maxTurns: 40 },
   lavish: { ditto: { perceive: "anthropic/claude-sonnet-5.5", orchestrate: "anthropic/claude-opus-5.5" }, openrouter: { perceive: "google/gemini-3.8-flash", orchestrate: "typesafe/jev-router" }, maxTurns: 60 },
 } as const;
 type Tier = keyof typeof TIERS;
@@ -59,7 +59,7 @@ export function effectiveTier(balance: number | null | undefined): Tier {
   return wanted;
 }
 
-export function resolveModel(stage: "perceive" | "orchestrate", tier: Tier = store.settings.budget): { provider: string; model: string; maxTurns: number } {
+export function resolveModel(stage: "perceive" | "orchestrate", tier: Tier = store.settings.budget, attachments = store.attachments()): { provider: string; model: string; maxTurns: number } {
   const s = store.settings;
   const providerId = stage === "perceive" ? s.perceiveProvider : s.orchestrateProvider;
   const explicit = stage === "perceive" ? s.perceiveModel : s.orchestrateModel;
@@ -70,7 +70,10 @@ export function resolveModel(stage: "perceive" | "orchestrate", tier: Tier = sto
   const tiered = Object.hasOwn(tierRecord, providerId) ? tierRecord[providerId] : undefined;
   const tierModel = tiered && typeof tiered === "object" ? tiered[stage] : "";
   const tableModel = Object.hasOwn(table, providerId) ? table[providerId] : "";
-  // Ditto Router endpoints are pinned to a model server-side; the model name can be anything.
+  // OmniSynth provisions passthrough endpoints (electron/ditto.ts). The request model overrides the endpoint default.
+  if (stage === "perceive" && providerId === "ditto" && !explicit && attachments.some(a => a.kind === "audio")) {
+    return { provider: providerId, model: "google/gemini-3.5-flash-lite", maxTurns: TIERS[safeTier].maxTurns };
+  }
   const fallback = tierModel || tableModel || info?.defaultModel || (providerId === "ditto" ? "default" : "");
   return { provider: providerId, model: explicit || fallback, maxTurns: TIERS[safeTier].maxTurns };
 }
@@ -118,7 +121,7 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
     const wantsPerceive = !store.settings.skipPerceive && attachments.length > 0;
     if (wantsPerceive) {
       store.setRunning("perceiving");
-      const { provider, model } = resolveModel("perceive", perceiveTier);
+      const { provider, model } = resolveModel("perceive", perceiveTier, attachments);
       if (!model) throw new Error(`No model selected for ${provider}; pick a perception model in Settings.`);
       store.pushLog({ type: "status", text: `Perceiving with ${model || provider}…` });
       brief = await perceive({ provider: provider as never, model, prompt, attachments, signal: handle });

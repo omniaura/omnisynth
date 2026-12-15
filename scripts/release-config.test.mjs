@@ -58,7 +58,8 @@ test("OmniSynth's bundle, protocol and artifact identity cannot overwrite Ditto"
   assert.equal(config.electronFuses.resetAdHocDarwinSignature, true);
   assert.ok(config.files.includes("omnisynth-cli/**"), "Bundled CLI must be packed inside app.asar for ASAR integrity validation");
   const entitlements = readFileSync(new URL("../build/entitlements.mac.plist", import.meta.url), "utf8");
-  assert.equal(entitlements.includes("com.apple.security.device.audio-input"), false, "Unused microphone entitlement should not be granted");
+  assert.equal(entitlements.includes("com.apple.security.device.audio-input"), true);
+  assert.match(config.mac.extendInfo.NSMicrophoneUsageDescription, /Record/);
   assert.equal(packagingEnv({ PATH: "/heyditto/bin:/usr/bin" }, false).PATH.split(":")[0], "/usr/bin");
 });
 

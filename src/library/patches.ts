@@ -280,6 +280,17 @@ export const PATCH_LIBRARY: LibraryPatch[] = [
     grid: "8n",
   },
   {
+    id: "bass-prism",
+    role: "bass",
+    tags: ["edm", "fm", "mid", "bass music", "prism"],
+    reference: "Prism mid layer. Short FM bite falls into a hollow tail. Pair with sub-sine one octave below.",
+    type: "FMSynth",
+    options: { harmonicity: 1.5, modulationIndex: 3.6, envelope: env(0.003, 0.12, 0.3, 0.045), modulation: { type: "sine" }, modulationEnvelope: env(0.002, 0.09, 0.12, 0.04) },
+    effects: [{ type: "filter", filterType: "highpass", frequency: 245, Q: 0.7 }, { type: "distortion", distortion: 0.24, wet: 0.32 }, { type: "filter", frequency: 2400, Q: 0.8 }],
+    mix: { volume: -10, octaveLow: 2, octaveHigh: 3, note: "Mirror the sub rhythm. Alternate cutoff 1500–3500 Hz on fx.2 and leave gaps for the kick." },
+    grid: "16n",
+  },
+  {
     id: "bass-wobble",
     role: "bass",
     tags: ["dubstep", "wobble", "lfo", "brostep"],

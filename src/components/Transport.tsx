@@ -1,4 +1,5 @@
-import { Show } from "solid-js";
+import { bridge } from "../agent/client";
+import { Show, createSignal, onCleanup, onMount } from "solid-js";
 import { engine } from "../engine/engine";
 import { store } from "../stores/app";
 import { strudel } from "../engine/strudel";
@@ -25,6 +26,11 @@ const Icon = {
 };
 
 export default function Transport(props: { onToggleView: () => void }) {
+  const [update, setUpdate] = createSignal("");
+  onMount(() => {
+    const unsubscribe = bridge()?.updates.subscribe((text) => setUpdate(text));
+    if (unsubscribe) onCleanup(unsubscribe);
+  });
   const song = store.song;
   const provider = () => store.providers().find((p) => p.id === store.settings.orchestrateProvider);
 
@@ -120,6 +126,9 @@ export default function Transport(props: { onToggleView: () => void }) {
         <button class={`btn-ghost ${store.composerOpen() ? "active" : ""}`} onClick={() => store.setComposerOpen(!store.composerOpen())} title="Toggle composer">
           Composer
         </button>
+        <Show when={update() && update() !== "Check for Updates…"}>
+          <button class="btn-ghost small" onClick={() => bridge()?.updates.check()}>{update()}</button>
+        </Show>
         <button class={`provider-pill ${provider()?.authenticated ? "ok" : "warn"}`} onClick={() => store.setSettingsOpen(true)} title="Inference settings" data-testid="provider-pill">
           <span class="dot" />
           <span class="pill-label">{provider()?.authenticated ? provider()!.label : "Connect inference"}</span>

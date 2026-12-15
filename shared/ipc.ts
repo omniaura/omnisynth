@@ -176,6 +176,10 @@ export interface BridgeGenerateArgs {
 }
 
 export interface OmniSynthBridge {
+  updates: {
+    subscribe: (listener: (label: string) => void) => () => void;
+    check: () => void;
+  };
   platform: NodeJS.Platform;
   version: string;
   /** Isolated QA profile only (OMNISYNTH_QA_USER_DATA_DIR): external generate requests are pre-approved. */
@@ -232,6 +236,8 @@ export interface OmniSynthBridge {
 }
 
 export const IPC = {
+  updateStatus: "updates:status",
+  updateCheck: "updates:check",
   providersDetect: "providers:detect",
   providersSetKey: "providers:setKey",
   providersClearKey: "providers:clearKey",

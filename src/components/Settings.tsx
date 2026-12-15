@@ -12,7 +12,7 @@ import { refreshProviders } from "../lib/run";
 
 const STAGE_HELP: Record<"perceive" | "orchestrate", string> = {
   perceive: "Cheap multimodal model that reads your images/audio/text into a brief. Gemini Flash-Lite class works well.",
-  orchestrate: "The producer agent that calls DAW tools. Jev (typesafe/jev-router) via OpenRouter is the reference; any tool-calling model works.",
+  orchestrate: "The producer agent that calls DAW tools. Jev (typesafe/jev-router) works through Ditto Router or OpenRouter; any tool-calling model works.",
 };
 
 /** Refresh after a Ditto or provider action; a failed refresh is reported, never thrown into a `void` click handler. */
@@ -200,7 +200,7 @@ function DittoCard() {
           </button>
         </Show>
       </div>
-      <p class="muted tiny">Jev isn't on Ditto Router yet, so the endpoint defaults to Claude Sonnet in passthrough mode; pick any router model per stage above. Use OpenRouter for Jev.</p>
+      <p class="muted tiny">Balanced uses Jev Router for production and Gemini Flash Lite for audio. Override either stage above.</p>
     </div>
   );
 }
@@ -319,7 +319,10 @@ export default function Settings() {
       <div class="modal-overlay" onClick={() => store.setSettingsOpen(false)}>
         <div class="modal" onClick={(e) => e.stopPropagation()} data-testid="settings-modal">
           <div class="modal-head">
-            <h2>Inference</h2>
+            <h2>Settings</h2>
+            <Show when={bridge()?.platform === "darwin"}>
+              <span class="muted">OmniSynth {bridge()?.version}</span>
+            </Show>
             <button class="btn-icon" onClick={() => store.setSettingsOpen(false)} title="Close" data-testid="settings-close">
               ×
             </button>
@@ -336,7 +339,7 @@ export default function Settings() {
               <Show when={isDesktop()} fallback={<p class="muted">Running in a browser: keys are kept in memory for this session only. Use the desktop app for Ditto sign-in and local agent detection.</p>}>
                 <DittoCard />
               </Show>
-              <KeyCard provider="openrouter" title="OpenRouter" placeholder="sk-or-…" help="Needed for Jev (typesafe/jev-router) and the full OpenRouter catalog." />
+              <KeyCard provider="openrouter" title="OpenRouter" placeholder="sk-or-…" help="Optional direct access to the OpenRouter catalog." />
               <div class="card">
                 <div class="card-head">
                   <h3>On this computer</h3>

@@ -141,11 +141,12 @@ auto-hides). The agent can switch with `set_view`.
 
 | Stage | Ditto Router | OpenRouter | Local |
 | --- | --- | --- | --- |
-| Perceive | `anthropic/claude-sonnet-5.5` (images; audio as analysis text) | `google/gemini-3.5-flash-lite` (images + audio) | any vision model |
-| Orchestrate | `anthropic/claude-sonnet-5.5` | `typesafe/jev-router` (Jev) | any tool-calling model |
+| Perceive | `anthropic/claude-sonnet-5.5` (images), Gemini 3.5 Flash Lite (audio) | `google/gemini-3.5-flash-lite` (images + audio) | any vision model |
+| Orchestrate | `typesafe/jev-router` (Balanced) | `typesafe/jev-router` (Jev) | any tool-calling model |
 
-Jev is not on Ditto Router yet (SYNTH-24). When it lands, the Ditto defaults
-switch to it.
+Jev Router selects a chat model through the existing passthrough endpoint.
+The raw Jev decisions API cannot produce a tool-calling assistant reply.
+Frugal keeps GLM and Lavish keeps Opus. Explicit model choices take precedence.
 
 ## QA
 
@@ -164,3 +165,48 @@ bun install
 bun run dev        # Vite + Electron with HMR
 bun run dist:unsigned  # release/OmniSynth-<version>-mac-arm64.dmg
 ```
+
+
+## One pattern, two instruments
+
+Today src/engine/strudel.ts stops the previous engine when switching.
+Strudel schedules inside an isolated frame, while Tone owns the editable
+tracks, effects, modulation and arrangement. Playing both independently
+would introduce two clocks. The CLI already renders both offline.
+
+Try **Strudel → Prism 140 → Evaluate & play** for a four-bar bass sketch.
+The Tone counterpart is the `bass-prism` mid voice. Double `sub-sine` one
+octave up with it. They share a recipe, with different effects and voicing.
+The Strudel file uses a sine sub, an FM transient and a filtered saw three
+octaves above the sub. Keeping the notes linked makes a rhythm edit cheap.
+Render with `omnisynth render cli/examples/prism-140.strudel --cycles 4 --normalize -14 --ceiling -1.5 --out prism.wav`.
+Check harmonics with `omnisynth mixcheck prism.wav` and listen on headphones,
+in mono and on a phone. The heuristic cannot assess a hook or timbre.
+
+### Next experiment (SYNTH-56 and SYNTH-57)
+
+1. Make the host transport authoritative. Query the isolated Strudel pattern
+   for the next bounded beat interval. Return validated note, beat, duration,
+   velocity and patch ID data only. Cap event density and polyphony. Discard
+   late batches or a stale transport revision after stop, seek or tempo edits.
+2. Schedule the events in Tone against the same timeline as the arrangement.
+   Keep Strudel-specific samples and unsupported effects in its native mode.
+   Render the same events offline and compare onset samples over 64 bars,
+   including tempo changes, swing and a seek. Keep the original source editable.
+3. Expose patch IDs and four normalized controls (bite, movement, width,
+   release). Keep the sub mono. Let a tool change a single control and return
+   only the diff. Measure tokens per revision and blind-test matched renders.
+4. Prototype one native voice only if profiling shows a specific bottleneck.
+   Compare a Zig or Rust AudioWorklet WASM kernel against Web Audio at the same
+   voice count. Measure missed deadlines, worst block time, aliasing, CPU,
+   memory and offline parity before considering a new language or runtime.
+
+### Sound design experiments
+
+| Reference | Experiment | What to compare |
+| --- | --- | --- |
+| [Serum 2](https://www.xferrecords.com/products/serum-2) | Resample a short FM hit, scan it as a wavetable, then freeze partials for a spectral answer | Motion and aliasing across octaves |
+| [Phase Plant](https://kilohearts.com/docs/phase_plant) | Map one macro to phase modulation depth, filter drive and envelope decay | Transient character at equal loudness |
+| [Pigments](https://www.arturia.com/company/press/press-releases/pigments-6-the-next-chapter-arrives-january-28th) | Use a recorded tap to excite modal resonators and scatter grains from the tail | Pitch stability and legibility of the original gesture |
+| [Live 12](https://www.ableton.com/en/release-notes/live-12/) | Split the sub before parallel saturation, oversample the driven mids, duck on kick onsets | Phone harmonics, intersample peaks and mono cancellation |
+| [Strudel synthesis](https://dough.strudel.cc/) | Render the same riff through FM, unison and noise attacks using one pattern | Edit cost and timing against the Tone voice |

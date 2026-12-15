@@ -15,8 +15,7 @@ import { errorMessage } from "../../shared/errors";
 
 export const DEFAULT_ORCHESTRATE_MODEL: Record<string, string> = {
   openrouter: "typesafe/jev-router",
-  // Until Jev is on Ditto Router, Sonnet is the strongest tool-caller reachable there.
-  ditto: "anthropic/claude-sonnet-5.5",
+  ditto: "typesafe/jev-router",
   "claude-code": "anthropic/claude-sonnet-5.5",
   ollama: "",
 };

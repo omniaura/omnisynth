@@ -20,6 +20,7 @@ Signed Apple silicon builds check GitHub’s latest release for
 Mac updater downloads the ZIP and checks code signing. Use **OmniSynth →
 Check for Updates** to check now, or choose **Later** to finish working and
 install on quit. Older builds without this feature need one manual upgrade.
+The studio toolbar mirrors download, retry and restart actions from the app menu.
 Development, unsigned builds, isolated QA and CLI runs skip the updater.
 
 The workflow requires all Apple credentials, signs and notarizes

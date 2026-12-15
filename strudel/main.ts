@@ -1,6 +1,10 @@
 import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById } from "@strudel/web";
 import { createLiveCycleOnsetTracker, installAudioAllocationGuards, lockWebAudioPrototypes } from "../shared/audio-budget.ts";
-import { installUntrustedFrameSandbox } from "../shared/frame-sandbox.ts";
+import {
+  REUSED_FRAME_BLOCKED_OBSERVERS,
+  installScopedEventListeners,
+  installUntrustedFrameSandbox,
+} from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../shared/graphics-budget.ts";
 import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
@@ -49,7 +53,16 @@ const _setTimeout = setTimeout.bind(globalThis);
 const _clearTimeout = clearTimeout.bind(globalThis);
 const _setInterval = setInterval.bind(globalThis);
 const _clearInterval = clearInterval.bind(globalThis);
+const _requestAnimationFrame = typeof requestAnimationFrame === "function" ? requestAnimationFrame.bind(globalThis) : null;
+const _cancelAnimationFrame = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame.bind(globalThis) : null;
 const _SetHas = Set.prototype.has;
+const _Map = Map;
+const _MapHas = Map.prototype.has;
+const _MapSet = Map.prototype.set;
+const _MapDelete = Map.prototype.delete;
+const _MapClear = Map.prototype.clear;
+const _MapEntries = Map.prototype.entries;
+const _MapIterNext = (_ObjectGetPrototypeOf(new _Map().entries()) as { next: () => IteratorResult<[unknown, unknown]> }).next;
 // Capture the native brand-checked Event `isTrusted` getter at module load (checking Event.prototype
 // first, then a fresh `new Event("x")` instance where Chromium exposes [LegacyUnforgeable] `isTrusted`).
 // Fails closed (returns false) if the native getter is unavailable or throws on a non-Event receiver.
@@ -94,7 +107,10 @@ const FRAME_TOKEN = (() => {
   return hex;
 })();
 
-installUntrustedFrameSandbox({ label: "the Strudel frame", extraBlockedGlobals: ["initStrudel"] });
+installUntrustedFrameSandbox({
+  label: "the Strudel frame",
+  extraBlockedGlobals: ["initStrudel", ...REUSED_FRAME_BLOCKED_OBSERVERS],
+});
 installGraphicsAllocationGuards();
 installAudioAllocationGuards({ blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS });
 // `lockSandboxBuiltins()` below installs override-safe `Object.prototype.then` / `Array.prototype.then`
@@ -210,8 +226,16 @@ let inBoundedQuery = false;
     },
   });
 })();
+// Install epoch-scoped EventTarget listener guards (bypassed until initStrudel() finishes
+// registering Strudel's own listeners) BEFORE lockWebAudioPrototypes() seals EventTarget.prototype.
+const scopedListeners = installScopedEventListeners({
+  label: "Strudel",
+  maxListeners: 128,
+  initialBypass: true,
+  allowAudioNodeEnded: (receiver) => typeof AudioNode === "function" && receiver instanceof AudioNode,
+});
 // Seal Web Audio constructors, prototypes, and EventTarget listener hooks after all host
-// wrappers (`installAudioAllocationGuards`, `createReverb`) are installed.
+// wrappers (`installAudioAllocationGuards`, `createReverb`, `scopedListeners`) are installed.
 lockWebAudioPrototypes();
 
 const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420"]);
@@ -524,6 +548,144 @@ try {
     }
   }
 }
+const MAX_EVAL_TIMERS = 128;
+const evalTimeouts = new _Map<unknown, number>();
+const evalIntervals = new _Map<unknown, number>();
+const evalRafs = new _Map<number, number>();
+let evalEpoch = 0;
+let activeEvalEpoch = 0;
+const isActiveCurrentEval = (): boolean => activeEvalTicket !== null && activeEvalTicket === generation;
+
+function clearEvalEffects(mode: "all" | "prior-only" = "all"): void {
+  if (mode === "all") {
+    evalEpoch++;
+  }
+  const drainTimers = (
+    map: Map<unknown, number>,
+    cancel: (id: unknown) => void,
+    keepEpoch: number | null,
+  ) => {
+    const iter = _ReflectApply(_MapEntries, map, []) as IterableIterator<[unknown, number]>;
+    const toRemove: unknown[] = [];
+    for (;;) {
+      const step = _ReflectApply(_MapIterNext, iter, []) as IteratorResult<[unknown, number]>;
+      if (step.done) break;
+      const [handle, ownerEpoch] = step.value;
+      if (keepEpoch !== null && ownerEpoch === keepEpoch) continue;
+      toRemove[toRemove.length] = handle;
+      try {
+        cancel(handle);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (keepEpoch === null) {
+      _ReflectApply(_MapClear, map, []);
+    } else {
+      for (let i = 0; i < toRemove.length; i++) {
+        _ReflectApply(_MapDelete, map, [toRemove[i]]);
+      }
+    }
+  };
+  const keepTimeoutEpoch = mode === "prior-only" ? activeEvalEpoch : null;
+  drainTimers(evalTimeouts, (id) => _clearTimeout(id as number), keepTimeoutEpoch);
+  drainTimers(evalIntervals, (id) => _clearInterval(id as number), null);
+  if (_cancelAnimationFrame) {
+    drainTimers(evalRafs as Map<unknown, number>, (id) => _cancelAnimationFrame(id as number), null);
+  }
+  if (mode === "all") {
+    scopedListeners.resetEpoch();
+  }
+}
+
+function installEvalTimers(): void {
+  const defineTimer = (name: string, fn: (...args: unknown[]) => unknown) => {
+    const desc = _ObjectGetOwnPropertyDescriptor(globalThis, name);
+    if (desc && desc.configurable === false) return;
+    _ObjectDefineProperty(globalThis, name, {
+      configurable: false,
+      writable: false,
+      enumerable: desc?.enumerable ?? true,
+      value: fn,
+    });
+  };
+  defineTimer("setTimeout", function setTimeout(cb: unknown, delay?: unknown, ...rest: unknown[]) {
+    if (typeof cb !== "function") throw new _Error("Strudel setTimeout() requires a function callback.");
+    if (evalTimeouts.size >= MAX_EVAL_TIMERS) throw new _Error("Strudel setTimeout() active timer limit exceeded.");
+    const ownerEpoch = evalEpoch;
+    let handle: unknown;
+    handle = _setTimeout(() => {
+      _ReflectApply(_MapDelete, evalTimeouts, [handle]);
+      if (ownerEpoch !== evalEpoch) return;
+      _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
+    }, delay as number);
+    _ReflectApply(_MapSet, evalTimeouts, [handle, ownerEpoch]);
+    return handle;
+  });
+  defineTimer("clearTimeout", function clearTimeout(id?: unknown) {
+    if (_ReflectApply(_MapHas, evalTimeouts, [id]) as boolean) {
+      _ReflectApply(_MapDelete, evalTimeouts, [id]);
+      _clearTimeout(id as number);
+      return;
+    }
+    const n = _Number(id);
+    if (_ReflectApply(_MapHas, evalTimeouts, [n]) as boolean) {
+      _ReflectApply(_MapDelete, evalTimeouts, [n]);
+      _clearTimeout(n);
+    }
+  });
+  defineTimer("setInterval", function setInterval(cb: unknown, delay?: unknown, ...rest: unknown[]) {
+    if (typeof cb !== "function") throw new _Error("Strudel setInterval() requires a function callback.");
+    if (evalIntervals.size >= MAX_EVAL_TIMERS) throw new _Error("Strudel setInterval() active timer limit exceeded.");
+    const ownerEpoch = evalEpoch;
+    let handle: unknown;
+    handle = _setInterval(() => {
+      if (ownerEpoch !== evalEpoch) {
+        _ReflectApply(_MapDelete, evalIntervals, [handle]);
+        _clearInterval(handle as number);
+        return;
+      }
+      _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
+    }, delay as number);
+    _ReflectApply(_MapSet, evalIntervals, [handle, ownerEpoch]);
+    return handle;
+  });
+  defineTimer("clearInterval", function clearInterval(id?: unknown) {
+    if (_ReflectApply(_MapHas, evalIntervals, [id]) as boolean) {
+      _ReflectApply(_MapDelete, evalIntervals, [id]);
+      _clearInterval(id as number);
+      return;
+    }
+    const n = _Number(id);
+    if (_ReflectApply(_MapHas, evalIntervals, [n]) as boolean) {
+      _ReflectApply(_MapDelete, evalIntervals, [n]);
+      _clearInterval(n);
+    }
+  });
+  if (_requestAnimationFrame && _cancelAnimationFrame) {
+    defineTimer("requestAnimationFrame", function requestAnimationFrame(cb: unknown) {
+      if (typeof cb !== "function") throw new _Error("Strudel requestAnimationFrame() requires a function callback.");
+      if (evalRafs.size >= MAX_EVAL_TIMERS) throw new _Error("Strudel requestAnimationFrame() active callback limit exceeded.");
+      const ownerEpoch = evalEpoch;
+      let handle = 0;
+      handle = _requestAnimationFrame((ts: number) => {
+        _ReflectApply(_MapDelete, evalRafs, [handle]);
+        if (ownerEpoch !== evalEpoch) return;
+        _ReflectApply(cb as (t: number) => unknown, undefined, [ts]);
+      });
+      _ReflectApply(_MapSet, evalRafs, [handle, ownerEpoch]);
+      return handle;
+    });
+    defineTimer("cancelAnimationFrame", function cancelAnimationFrame(id?: unknown) {
+      const n = _Number(id);
+      if (_ReflectApply(_MapHas, evalRafs, [n]) as boolean) {
+        _ReflectApply(_MapDelete, evalRafs, [n]);
+        _cancelAnimationFrame(n);
+      }
+    });
+  }
+}
+
 const initialization = initializationRaw.then(async (repl) => {
   replHandle = repl;
   // Trigger Strudel's one-time `injectPatternMethods()` BEFORE sealing Pattern.prototype and
@@ -554,6 +716,7 @@ const initialization = initializationRaw.then(async (repl) => {
     capturedSetMaxPolyphony = origSetMaxPolyphony as (x: number) => unknown;
     _ReflectApply(capturedSetMaxPolyphony, undefined, [currentMaxPolyphony]);
     const wrappedSetMaxPolyphony = function setMaxPolyphony(n: unknown) {
+      if (!isActiveCurrentEval()) return;
       const v = _Number(n);
       const clamped = _isFinite(v) && v > 0 ? _MathMax(1, _MathMin(MAX_STRUDEL_POLYPHONY, _MathCeil(v))) : MAX_STRUDEL_POLYPHONY;
       currentMaxPolyphony = clamped;
@@ -574,6 +737,9 @@ const initialization = initializationRaw.then(async (repl) => {
       hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
       fetchRemoteSampleMapJson: true,
       beforeCall: () => {
+        if (!isActiveCurrentEval()) {
+          throw new _Error("samples() can only be called during active pattern evaluation.");
+        }
         if (loaderCallsInEval >= MAX_STRUDEL_LOADER_CALLS_PER_EVAL) {
           throw new _Error(`too many samples() calls (limit ${MAX_STRUDEL_LOADER_CALLS_PER_EVAL})`);
         }
@@ -595,6 +761,9 @@ const initialization = initializationRaw.then(async (repl) => {
       hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
       fetchRemoteAliasJson: true,
       beforeCall: () => {
+        if (!isActiveCurrentEval()) {
+          throw new _Error("aliasBank() can only be called during active pattern evaluation.");
+        }
         if (loaderCallsInEval >= MAX_STRUDEL_LOADER_CALLS_PER_EVAL) {
           throw new _Error(`too many aliasBank() calls (limit ${MAX_STRUDEL_LOADER_CALLS_PER_EVAL})`);
         }
@@ -608,6 +777,18 @@ const initialization = initializationRaw.then(async (repl) => {
       value: wrappedAliasBank,
     });
     scopeOverrides.aliasBank = wrappedAliasBank;
+  }
+  // Gate global playback/transform mutators so deferred callbacks from an earlier evaluation
+  // cannot hush playback or poison subsequent songs after evaluation finishes.
+  for (const fnName of ["hush", "all", "each"] as const) {
+    const origFn = (globalThis as Record<string, unknown>)[fnName];
+    if (typeof origFn !== "function") continue;
+    const wrappedFn = function (this: unknown, ...args: unknown[]) {
+      if (!isActiveCurrentEval()) return undefined;
+      return _ReflectApply(origFn as (...a: unknown[]) => unknown, this, args);
+    };
+    (globalThis as Record<string, unknown>)[fnName] = wrappedFn;
+    scopeOverrides[fnName] = wrappedFn;
   }
   // Lock down REPL/scheduler/context/worklet/superdough/soundfont globals on BOTH globalThis and
   // @strudel/core's strudelScope mirror, seal Pattern/State/Hap/TimeSpan/Fraction prototypes, and
@@ -637,11 +818,18 @@ const initialization = initializationRaw.then(async (repl) => {
   });
   hardenSuperdoughSoundMap(capturedSoundMap, { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap });
   captureStrudelSoundMapBaseline(capturedSoundMap);
+  // Activate untrusted listener restrictions and epoch-scoped timers AFTER initStrudel() so
+  // Cyclist's internal clock keeps its captured native setInterval/clearInterval while untrusted
+  // pattern timers/listeners are revoked on every evaluation and stop.
+  scopedListeners.activate();
+  installEvalTimers();
   // Seal JS built-in constructors, prototypes (including String.prototype after initStrudel's
   // miniAllStrings(), Object/Array/Map/Set/WeakRef/Promise/Function/Number/RegExp/Math/JSON/Error/TypedArray),
   // and iterator prototypes before ready is signaled or any untrusted Strudel code executes.
   lockSandboxBuiltins();
-  // Guard scheduler.cps against runaway or near-zero tempo from both setcps() and per-hap .cps() values.
+  // Guard scheduler.cps against runaway or near-zero tempo from both setcps() and per-hap .cps() values,
+  // and reject untrusted cps writes outside an active current evaluation (preventing deferred tempo hijack
+  // or lastRejectedCps sabotage from stale callbacks).
   if (repl?.scheduler) {
     let safeCps =
       _isFinite(repl.scheduler.cps) && repl.scheduler.cps >= MIN_STRUDEL_CPS && repl.scheduler.cps <= MAX_STRUDEL_CPS
@@ -652,12 +840,15 @@ const initialization = initializationRaw.then(async (repl) => {
       enumerable: true,
       get: () => safeCps,
       set: (value: unknown) => {
+        if (!allowHostCpsWrite && !isActiveCurrentEval()) {
+          return;
+        }
         if (!allowHostCpsWrite && (inQueryArcDepth > 0 || inBoundedQuery || tempoOverride !== undefined)) {
           return;
         }
         const n = _Number(value);
         if (!_isFinite(n) || n < MIN_STRUDEL_CPS || n > MAX_STRUDEL_CPS) {
-          if (!allowHostCpsWrite && activeEvalTicket !== null && activeEvalTicket === generation) {
+          if (!allowHostCpsWrite && isActiveCurrentEval()) {
             lastRejectedCps = n;
           }
           return;
@@ -752,20 +943,21 @@ let disposal: Promise<void> | undefined;
 function dispose(): Promise<void> {
   return disposal ??= (async () => {
     generation = Number.MAX_SAFE_INTEGER;
+    clearEvalEffects("all");
     try { hush(); } catch { /* Initialization may still be pending. */ }
     playing = false;
     await getAudioContext().close();
   })();
 }
 // A pagehide that will be restored from the back-forward cache must keep the engine alive.
-window.addEventListener("pagehide", (event) => {
+scopedListeners.addHostListener(window, "pagehide", (event: Event) => {
   if (!isTrustedEvent(event)) return;
   const persisted = _PageTransitionPersistedGet
     ? Boolean(_ReflectApply(_PageTransitionPersistedGet, event, []))
-    : event.persisted;
+    : (event as PageTransitionEvent).persisted;
   if (!persisted) void dispose().catch(() => {});
 });
-window.addEventListener("unload", (event) => {
+scopedListeners.addHostListener(window, "unload", (event: Event) => {
   if (!isTrustedEvent(event)) return;
   void dispose().catch(() => {});
 });
@@ -775,11 +967,12 @@ window.addEventListener("unload", (event) => {
 // so no other page can embed the frame in the first place.
 const TRUSTED_PARENTS = new Set(["file://", "null", "http://localhost:1420", "http://127.0.0.1:1420"]);
 
-window.addEventListener("message", (event) => {
+scopedListeners.addHostListener(window, "message", (event: Event) => {
   if (!isTrustedEvent(event)) return;
-  const eventSource = _MessageEventSourceGet ? _ReflectApply(_MessageEventSourceGet, event, []) : event.source;
-  const eventOrigin = _MessageEventOriginGet ? (_ReflectApply(_MessageEventOriginGet, event, []) as string) : event.origin;
-  const eventData = (_MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, event, []) : event.data) as
+  const msgEvent = event as MessageEvent;
+  const eventSource = _MessageEventSourceGet ? _ReflectApply(_MessageEventSourceGet, msgEvent, []) : msgEvent.source;
+  const eventOrigin = _MessageEventOriginGet ? (_ReflectApply(_MessageEventOriginGet, msgEvent, []) as string) : msgEvent.origin;
+  const eventData = (_MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, msgEvent, []) : msgEvent.data) as
     | { channel?: unknown; id?: unknown; action?: unknown; code?: unknown; operation?: unknown; cps?: unknown }
     | null
     | undefined;
@@ -809,8 +1002,11 @@ window.addEventListener("message", (event) => {
   try {
     await initialization;
     if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
-    if (action === "stop") { hush(); playing = false; }
-    else if (action === "tempo") {
+    if (action === "stop") {
+      clearEvalEffects(evalInFlight > 0 ? "prior-only" : "all");
+      hush();
+      playing = false;
+    } else if (action === "tempo") {
       if (cps !== null && !validTempo(cps)) throw new _Error("Strudel tempo is outside the scheduler limits.");
       tempoOverride = cps ?? undefined;
       setHostCps(tempoOverride ?? sourceCps);
@@ -818,8 +1014,10 @@ window.addEventListener("message", (event) => {
       if (typeof code !== "string" || !code.trim() || code.length > 32000) throw new Error("Use 1–32,000 characters of Strudel code.");
       if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
       error = null;
-      // Stop any running scheduler and reset tempo before untrusted code evaluates so
-      // runaway patterns or tempo changes never execute before safety bounds are verified.
+      // Stop any running scheduler, clear timers/listeners from earlier evaluations, and reset tempo
+      // before untrusted code evaluates so runaway patterns or callbacks never persist across songs.
+      clearEvalEffects("all");
+      activeEvalEpoch = evalEpoch;
       hush();
       playing = false;
       lastRejectedCps = null;
@@ -868,6 +1066,7 @@ window.addEventListener("message", (event) => {
       } finally {
         if (evalTimer !== undefined) _clearTimeout(evalTimer);
         if (activeEvalTicket === ticket) activeEvalTicket = null;
+        if (ticket !== generation) clearEvalEffects("all");
       }
       const guardedPattern = lastEditedPattern as Pattern | null;
       lastEditedPattern = null;

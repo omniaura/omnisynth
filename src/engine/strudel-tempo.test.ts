@@ -32,4 +32,14 @@ describe("Strudel beat display", () => {
     const elapsedMs = performance.now() - t0;
     assert.ok(elapsedMs < 2000, `declaredBpm must scan 32 KB adversarial JS in linear time (took ${elapsedMs.toFixed(1)} ms)`);
   });
+
+  test("Pass 42: declaredBpm scans repeated ASI var/let/const declarations in O(N) time", () => {
+    const multiDecl = "const x = 1\nconst BPM = 136\nsetcpm(BPM / 4)";
+    assert.equal(declaredBpm(multiDecl), 136);
+    const repeatedLet = "let,".repeat(5330) + "s ".repeat(5330) + "setcpm(120/4)";
+    const t0 = performance.now();
+    assert.equal(declaredBpm(repeatedLet), 120);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 100, `declaredBpm must not be quadratic on repeated let/var declarations (took ${elapsedMs.toFixed(1)} ms)`);
+  });
 });

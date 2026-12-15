@@ -14,6 +14,7 @@ import { execFileSync } from "node:child_process";
 import { closeSync, constants, fstatSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { validateServiceBaseUrl } from "../shared/http.ts";
 import { round } from "./dsp.ts";
 import { redact, redactSnippet, resolveRouterCredential } from "./ditto.ts";
 import { sanitizedChildEnv } from "./env.ts";
@@ -244,17 +245,7 @@ async function readBoundedText(res: Response, maxBytes = MAX_API_RESPONSE_BYTES)
 
 /** Validate OMNISYNTH_GEMINI_BASE: https anywhere, or http only on loopback, with no credentials, query, or fragment. */
 export function validateGeminiBase(raw: string | undefined): string {
-  const value = (raw || "https://generativelanguage.googleapis.com").trim();
-  const u = URL.parse(value);
-  if (!u) throw new Error("OMNISYNTH_GEMINI_BASE is not a valid URL");
-  if (u.username || u.password) throw new Error("OMNISYNTH_GEMINI_BASE must not contain embedded credentials");
-  if (u.search || u.hash) throw new Error("OMNISYNTH_GEMINI_BASE must not contain query parameters or fragments");
-  const host = u.hostname.toLowerCase();
-  const loopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
-  if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) {
-    throw new Error("OMNISYNTH_GEMINI_BASE must use https:// (or http:// on localhost/127.0.0.1/[::1])");
-  }
-  return u.href.replace(/\/+$/, "");
+  return validateServiceBaseUrl(raw || "https://generativelanguage.googleapis.com", "OMNISYNTH_GEMINI_BASE");
 }
 
 function b64(data: Uint8Array): string {

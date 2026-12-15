@@ -213,6 +213,21 @@ test("fetchChannels rejects bad frame counts, non-string chunks, and misaligned 
     chunk: () => Buffer.alloc(4).toString("base64"), // 1 float instead of 16
   });
   await assert.rejects(() => fetchChannels(wrongLenHost.page, "main", 16), /byte length mismatch/);
+
+  // Non-finite (+/-Infinity, NaN) and extreme float32 samples from an untrusted render page must be sanitized at the boundary.
+  const badF32 = new Float32Array([Infinity, -Infinity, Number.NaN, 0.5, 1e30, -1e30]);
+  const badB64 = Buffer.from(badF32.buffer).toString("base64");
+  const badSamplesHost = makeFakeHost({ chunk: () => badB64 });
+  const sanitized = await fetchChannels(badSamplesHost.page, "main", badF32.length);
+  assert.equal(sanitized.length, 2);
+  for (const ch of sanitized) {
+    assert.equal(ch[0], 0, "Infinity sample must map to 0");
+    assert.equal(ch[1], 0, "-Infinity sample must map to 0");
+    assert.equal(ch[2], 0, "NaN sample must map to 0");
+    assert.equal(ch[3], 0.5, "normal sample must be preserved");
+    assert.ok(Number.isFinite(ch[4]) && ch[4] <= 1e12, "extreme positive float must be clamped");
+    assert.ok(Number.isFinite(ch[5]) && ch[5] >= -1e12, "extreme negative float must be clamped");
+  }
 });
 
 test("renderInput rejects out-of-bounds CLI options and safely ignores tampered stale stem manifests", async () => {
@@ -2249,9 +2264,96 @@ test("Pass 41: Hydra blocks GLSL injection via setFunction/userArgs/step.name/re
   // 5. hydra/main.ts tracks & revokes sketch timers on reset, and HydraCanvas.tsx resets wedged frames after timeout.
   const hydraMainSrc = readFileSync(join(ROOT, "hydra/main.ts"), "utf8");
   assert.match(hydraMainSrc, /function clearSketchTimers\(\)/);
-  assert.match(hydraMainSrc, /installSketchTimer\("setInterval"/);
+  assert.match(hydraMainSrc, /installScopedTimers\(/);
   assert.match(hydraMainSrc, /clearSketchTimers\(\);\s*resetSketch\(\);/);
   const hydraCanvasSrc = readFileSync(join(ROOT, "src/components/HydraCanvas.tsx"), "utf8");
   assert.match(hydraCanvasSrc, /HYDRA_EVAL_TIMEOUT_MS/);
   assert.match(hydraCanvasSrc, /Visuals sketch timed out; resetting visuals frame\./);
+});
+
+test("Pass 42: Hydra blocks GLSL exponential call-DAG & recursive setFunction chains, revokes listeners on reset, and avoids blocklisting innocent sketches after async freeze", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const { pathToFileURL } = await import("node:url");
+  const ROOT = process.cwd();
+  const hardeningUrl = pathToFileURL(join(ROOT, "hydra/hardening.ts")).href;
+  const childScript = `
+    import assert from "node:assert/strict";
+    import { hardenHydraRuntime } from ${JSON.stringify(hardeningUrl)};
+
+    class GlslSource {
+      constructor(opts) { this.transforms = opts?.transforms ?? []; this.synth = opts?.synth; }
+      out(o) { return o; }
+    }
+    const glslTransforms = {
+      solid: { name: "solid", type: "src", inputs: [], glsl: "return vec4(0.0);" },
+    };
+    const generators = {};
+    class SourceClass extends GlslSource {}
+    const generator = {
+      glslTransforms,
+      generators,
+      sourceClass: SourceClass,
+      currentFunctions: [],
+      setFunction(cfg) {
+        this.glslTransforms[cfg.name] = cfg;
+        this.generators[cfg.name] = () => new this.sourceClass({ transforms: [cfg], synth });
+        this.sourceClass.prototype[cfg.name] = function() {
+          return new this.constructor({ transforms: [...this.transforms, cfg], synth });
+        };
+      },
+    };
+    const synth = {
+      setFunction: (cfg) => generator.setFunction(cfg),
+      solid: () => new SourceClass({ transforms: [glslTransforms.solid], synth }),
+      render: () => {},
+      o0: { draw: () => {}, render: () => {}, tick: () => {} },
+      o1: { draw: () => {}, render: () => {}, tick: () => {} },
+      o2: { draw: () => {}, render: () => {}, tick: () => {} },
+      o3: { draw: () => {}, render: () => {}, tick: () => {} },
+      s0: { clear: () => {} },
+      s1: { clear: () => {} },
+      s2: { clear: () => {} },
+      s3: { clear: () => {} },
+    };
+    const hydra = { synth, generator, o: [synth.o0, synth.o1, synth.o2, synth.o3], s: [synth.s0, synth.s1, synth.s2, synth.s3] };
+    const { resetSketch } = hardenHydraRuntime(hydra, synth);
+
+    // 1. Direct self-recursion must be rejected.
+    assert.throws(
+      () => synth.setFunction({ name: "selfRec", type: "color", inputs: [], glsl: "return selfRec(_c0);" }),
+      /recursively/,
+    );
+
+    // 2. Exponential custom call DAG (f_k calling f_{k-1} twice) must be rejected once expanded weight exceeds cap (32).
+    synth.setFunction({ name: "f0", type: "color", inputs: [], glsl: "return _c0;" });
+    synth.setFunction({ name: "f1", type: "color", inputs: [], glsl: "return f0(_c0) * 0.5 + f0(_c0) * 0.5;" });
+    synth.setFunction({ name: "f2", type: "color", inputs: [], glsl: "return f1(_c0) * 0.5 + f1(_c0) * 0.5;" });
+    synth.setFunction({ name: "f3", type: "color", inputs: [], glsl: "return f2(_c0) * 0.5 + f2(_c0) * 0.5;" });
+    synth.setFunction({ name: "f4", type: "color", inputs: [], glsl: "return f3(_c0) * 0.5 + f3(_c0) * 0.5;" });
+    assert.throws(
+      () => synth.setFunction({ name: "f5", type: "color", inputs: [], glsl: "return f4(_c0) * 0.5 + f4(_c0) * 0.5;" }),
+      /call-graph expansion/,
+    );
+
+    // 3. Re-registering an earlier function to create mutual recursion (f0 -> f1 -> f0) must be rejected.
+    assert.throws(
+      () => synth.setFunction({ name: "f0", type: "color", inputs: [], glsl: "return f1(_c0);" }),
+      /cyclic/,
+    );
+
+    // 4. resetSketch() clears the custom call graph so subsequent sketches start fresh.
+    resetSketch();
+    synth.setFunction({ name: "f0", type: "color", inputs: [], glsl: "return _c0;" });
+    console.log("HYDRA_PASS42_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", childScript], { encoding: "utf8", timeout: 15000 });
+  assert.equal(run.status, 0, `Hydra Pass 42 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS42_OK/);
+
+  const hydraMainSrc = readFileSync(join(ROOT, "hydra/main.ts"), "utf8");
+  assert.match(hydraMainSrc, /installScopedEventListeners\(/);
+  assert.match(hydraMainSrc, /scopedListeners\.resetEpoch\(\)/);
+  assert.match(hydraMainSrc, /scopedListeners\.addHostListener\(window,\s*"message"/);
+  const hydraCanvasSrc = readFileSync(join(ROOT, "src/components/HydraCanvas.tsx"), "utf8");
+  assert.match(hydraCanvasSrc, /activeVisualsOnFrame === null \|\| activeVisualsOnFrame === code/);
 });

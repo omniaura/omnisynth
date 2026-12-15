@@ -1064,3 +1064,42 @@ test("redactSnippet and heyditto error paths redact credentials straddling trunc
     else process.env.DITTO_API_KEY = savedAcct;
   }
 });
+
+test("Pass 42: validateGeminiBase rejects bare ?/#, sanitizedChildEnv scans long values in linear time, and fetchChannels/monoBelow sanitize non-finite float32 samples", async () => {
+  const { validateGeminiBase } = await import("../listen.ts");
+  // 1. validateGeminiBase delegates to validateServiceBaseUrl and rejects bare trailing ? or #.
+  assert.throws(() => validateGeminiBase("https://generativelanguage.googleapis.com/?"), /query parameters or fragments/);
+  assert.throws(() => validateGeminiBase("https://generativelanguage.googleapis.com/#"), /query parameters or fragments/);
+  assert.equal(validateGeminiBase("https://generativelanguage.googleapis.com/"), "https://generativelanguage.googleapis.com");
+
+  // 2. sanitizedChildEnv strips credentialed URLs and stays strictly linear on huge alphanumeric values.
+  const { sanitizedChildEnv } = await import("../env.ts");
+  const envOut = sanitizedChildEnv({
+    CLEAN: "https://example.com/path?email=user@example.com",
+    LEAK_PAIR: "postgres://admin:s3cr3t@db.internal:5432/app",
+    LEAK_HASH_PASS: "postgres://admin:s3cr3t#x@db.internal/app",
+    LEAK_QUERY_USER: "https://ghp_token?x@github.com/org",
+    LEAK_USER: "https://ghp_token@github.com/org/repo.git",
+    LONG: "a".repeat(80_000),
+  });
+  assert.equal(envOut.CLEAN, "https://example.com/path?email=user@example.com");
+  assert.equal("LEAK_PAIR" in envOut, false);
+  assert.equal("LEAK_HASH_PASS" in envOut, false);
+  assert.equal("LEAK_QUERY_USER" in envOut, false);
+  assert.equal("LEAK_USER" in envOut, false);
+  assert.equal(envOut.LONG?.length, 80_000);
+  const t0 = performance.now();
+  sanitizedChildEnv({ HUGE: "a".repeat(100_000) });
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 100, `sanitizedChildEnv must run in linear time on long values (took ${elapsedMs.toFixed(1)} ms)`);
+
+  // 3. monoBelow clamps/zeroes non-finite (+/-Infinity, NaN) and extreme float32 samples without emitting NaN/Infinity.
+  const { monoBelow } = await import("../master.ts");
+  const L = new Float32Array([Infinity, -Infinity, Number.NaN, 0.25, 1e35, -1e35]);
+  const R = new Float32Array([-Infinity, Infinity, 0.25, Number.NaN, -1e35, 1e35]);
+  monoBelow([L, R], 44100, 120);
+  for (let i = 0; i < L.length; i++) {
+    assert.equal(Number.isFinite(L[i]), true, `monoBelow L[${i}] must be finite (got ${L[i]})`);
+    assert.equal(Number.isFinite(R[i]), true, `monoBelow R[${i}] must be finite (got ${R[i]})`);
+  }
+});

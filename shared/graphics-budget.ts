@@ -1142,27 +1142,52 @@ function decodeXmlAttrEntities(raw: string): string {
   while (i < len) {
     const ch = _ReflectApply(_StringCharCodeAt, raw, [i]) as number;
     if (ch === 0x26 /* & */) {
+      // Parse numeric character references (`&#...;` / `&#x...;`) in linear O(N) time with no
+      // length cap so arbitrary leading zeros (e.g. `&#000000000000057;`) are always decoded.
+      if (i + 2 < len && (_ReflectApply(_StringCharCodeAt, raw, [i + 1]) as number) === 0x23 /* # */) {
+        let j = i + 2;
+        const second = _ReflectApply(_StringCharCodeAt, raw, [j]) as number;
+        const isHex = second === 0x78 /* x */ || second === 0x58 /* X */;
+        if (isHex) j++;
+        let sawDigit = false;
+        let cp = 0;
+        let overflow = false;
+        while (j < len) {
+          const d = _ReflectApply(_StringCharCodeAt, raw, [j]) as number;
+          let val = -1;
+          if (d >= 0x30 && d <= 0x39) val = d - 0x30;
+          else if (isHex && d >= 0x41 && d <= 0x46) val = d - 0x41 + 10;
+          else if (isHex && d >= 0x61 && d <= 0x66) val = d - 0x61 + 10;
+          if (val < 0) break;
+          sawDigit = true;
+          if (!overflow) {
+            cp = cp * (isHex ? 16 : 10) + val;
+            if (cp > 0x10ffff) overflow = true;
+          }
+          j++;
+        }
+        if (sawDigit && !overflow && cp >= 1 && j < len && (_ReflectApply(_StringCharCodeAt, raw, [j]) as number) === 0x3b /* ; */) {
+          try {
+            out += _StringFromCodePoint(cp);
+            i = j + 1;
+            continue;
+          } catch {
+            /* fall through */
+          }
+        }
+        out += _ReflectApply(_StringSlice, raw, [i, j]) as string;
+        i = j;
+        continue;
+      }
       const semi = _ReflectApply(_StringIndexOf, raw, [";", i + 1]) as number;
       if (semi > i + 1 && semi - i <= 12) {
         const ent = _ReflectApply(_StringSlice, raw, [i + 1, semi]) as string;
-        if (ent.length >= 2 && (_ReflectApply(_StringCharCodeAt, ent, [0]) as number) === 0x23 /* # */) {
-          const second = _ReflectApply(_StringCharCodeAt, ent, [1]) as number;
-          const isHex = second === 0x78 /* x */ || second === 0x58 /* X */;
-          const digits = _ReflectApply(_StringSlice, ent, [isHex ? 2 : 1]) as string;
-          const cp = _parseInt(digits, isHex ? 16 : 10);
-          if (_isFinite(cp) && cp >= 1 && cp <= 0x10ffff) {
-            out += _StringFromCodePoint(cp);
-            i = semi + 1;
-            continue;
-          }
-        } else {
-          const lower = _ReflectApply(_StringToLowerCase, ent, []) as string;
-          if (lower === "amp") { out += "&"; i = semi + 1; continue; }
-          if (lower === "lt") { out += "<"; i = semi + 1; continue; }
-          if (lower === "gt") { out += ">"; i = semi + 1; continue; }
-          if (lower === "quot") { out += '"'; i = semi + 1; continue; }
-          if (lower === "apos") { out += "'"; i = semi + 1; continue; }
-        }
+        const lower = _ReflectApply(_StringToLowerCase, ent, []) as string;
+        if (lower === "amp") { out += "&"; i = semi + 1; continue; }
+        if (lower === "lt") { out += "<"; i = semi + 1; continue; }
+        if (lower === "gt") { out += ">"; i = semi + 1; continue; }
+        if (lower === "quot") { out += '"'; i = semi + 1; continue; }
+        if (lower === "apos") { out += "'"; i = semi + 1; continue; }
       }
     }
     out += _ReflectApply(_StringSlice, raw, [i, i + 1]) as string;
@@ -1171,15 +1196,19 @@ function decodeXmlAttrEntities(raw: string): string {
   return out;
 }
 
-const SVG_LENGTH_RE = /^\s*[+-]?(\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*(px|pt|pc|in|cm|mm|q|em|rem|%)?\s*$/i;
+const SVG_LENGTH_RE = /^\s*[+-]?(\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*(px|pt|pc|in|cm|mm|q|em|rem|ex|ch|cap|ic|lh|rlh|%)?\s*$/i;
 const SVG_NUM_TOKEN_RE = /[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/gi;
+const SVG_NUM_LIST_RE = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?(?:[\s,]+[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)*\s*$/i;
 
-function parseSvgLengthPx(raw: string): { kind: "px"; value: number } | { kind: "percent"; value: number } | null {
+function parseSvgLengthPx(
+  raw: string,
+): { kind: "empty" } | { kind: "auto" } | { kind: "invalid" } | { kind: "px"; value: number } | { kind: "percent"; value: number } {
   const decoded = decodeXmlAttrEntities(raw);
   const trimmed = _ReflectApply(_StringTrim, decoded, []) as string;
-  if (!trimmed) return null;
+  if (!trimmed) return { kind: "empty" };
+  if ((_ReflectApply(_StringToLowerCase, trimmed, []) as string) === "auto") return { kind: "auto" };
   const m = _ReflectApply(_RegExpExec, SVG_LENGTH_RE, [trimmed]) as RegExpExecArray | null;
-  if (!m) return null;
+  if (!m) return { kind: "invalid" };
   const unit = m[2] ? (_ReflectApply(_StringToLowerCase, m[2], []) as string) : "px";
   const numStr = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, trimmed, [0, trimmed.length - (m[2] ? m[2].length : 0)]), []) as string;
   const n = _Number(numStr);
@@ -1193,21 +1222,27 @@ function parseSvgLengthPx(raw: string): { kind: "px"; value: number } | { kind: 
     unit === "pt" ? 96 / 72 :
     unit === "pc" ? 16 :
     unit === "q" ? 96 / 101.6 :
-    unit === "em" || unit === "rem" ? 16 :
+    unit === "em" || unit === "rem" || unit === "ex" || unit === "ch" ? 16 :
+    unit === "cap" || unit === "ic" || unit === "lh" || unit === "rlh" ? 32 :
     1;
   return { kind: "px", value: abs * scale };
 }
 
-function parseSvgNumbers(raw: string, maxCount: number): number[] {
+function parseSvgNumbersStrict(raw: string, maxCount: number): { ok: true; nums: number[] } | { ok: false } {
   const decoded = decodeXmlAttrEntities(raw);
+  const trimmed = _ReflectApply(_StringTrim, decoded, []) as string;
+  if (!trimmed) return { ok: true, nums: [] };
+  if (_ReflectApply(_RegExpExec, SVG_NUM_LIST_RE, [trimmed]) === null) {
+    return { ok: false };
+  }
   const out: number[] = [];
   SVG_NUM_TOKEN_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = _ReflectApply(_RegExpExec, SVG_NUM_TOKEN_RE, [decoded]) as RegExpExecArray | null) !== null) {
+  while ((m = _ReflectApply(_RegExpExec, SVG_NUM_TOKEN_RE, [trimmed]) as RegExpExecArray | null) !== null) {
     out[out.length] = _Number(m[0]);
     if (out.length >= maxCount) break;
   }
-  return out;
+  return { ok: true, nums: out };
 }
 
 function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false; reason: string } {
@@ -1216,7 +1251,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
   let useCount = 0;
   let filterCount = 0;
   let filterPrimCount = 0;
-  const openStack: Array<{ tag: string; id: string | null }> = [];
+  const openStack: Array<{ tag: string; ids: string[] }> = [];
   const edges = new _Map<string, string[]>();
   const topUseTargets: string[] = [];
 
@@ -1228,7 +1263,8 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     c === 0x2d ||
     c === 0x5f ||
     c === 0x3a ||
-    c === 0x2e;
+    c === 0x2e ||
+    c >= 0x80;
 
   while (i < len) {
     const lt = _ReflectApply(_StringIndexOf, text, ["<", i]) as number;
@@ -1276,8 +1312,10 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       continue;
     }
 
-    // Parse start-tag attributes cleanly, respecting single/double quotes.
-    const attrs = _ObjectCreate(null) as Record<string, string>;
+    // Parse start-tag attributes cleanly, respecting single/double quotes and recording ALL
+    // values per local attribute name so namespaced dummy attributes (e.g. `x:width="10" width="99999"`
+    // or `x:href="" href="#a"`) can never shadow real SVG attributes.
+    const attrs = _ObjectCreate(null) as Record<string, string[]>;
     let selfClosing = false;
     while (p < len) {
       while (p < len && isWs(_ReflectApply(_StringCharCodeAt, text, [p]) as number)) p++;
@@ -1332,7 +1370,12 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           }
         }
       }
-      if (!(attrName in attrs)) attrs[attrName] = attrVal;
+      let attrList = attrs[attrName];
+      if (!attrList) {
+        attrList = [];
+        attrs[attrName] = attrList;
+      }
+      attrList[attrList.length] = attrVal;
     }
     i = p;
 
@@ -1340,43 +1383,55 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       return { ok: false, reason: "SVG payload contains disallowed <foreignObject> element" };
     }
 
-    const elemId = typeof attrs.id === "string" ? (_ReflectApply(_StringTrim, decodeXmlAttrEntities(attrs.id), []) as string) : "";
+    const elemIds: string[] = [];
+    const rawIds = attrs.id;
+    if (rawIds) {
+      for (let idi = 0; idi < rawIds.length; idi++) {
+        const decodedId = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawIds[idi]), []) as string;
+        if (decodedId) elemIds[elemIds.length] = decodedId;
+      }
+    }
 
     if (localTag === "use") {
       if (++useCount > MAX_SVG_USE_ELEMENTS) {
         return { ok: false, reason: `SVG payload exceeds maximum <use> element count (${MAX_SVG_USE_ELEMENTS})` };
       }
-      const rawHref = typeof attrs.href === "string" ? attrs.href : "";
-      const decodedHref = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawHref), []) as string;
-      if (decodedHref.length > 0) {
-        const hashIdx = _ReflectApply(_StringIndexOf, decodedHref, ["#"]) as number;
-        if (hashIdx >= 0) {
-          const targetId = _ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string;
-          if (targetId) {
-            let hasAncestorId = false;
-            for (let s = 0; s < openStack.length; s++) {
-              const ancId = openStack[s].id;
-              if (ancId) {
+      const rawHrefs = attrs.href;
+      if (rawHrefs) {
+        for (let hi = 0; hi < rawHrefs.length; hi++) {
+          const decodedHref = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawHrefs[hi]), []) as string;
+          if (!decodedHref) continue;
+          const hashIdx = _ReflectApply(_StringIndexOf, decodedHref, ["#"]) as number;
+          if (hashIdx >= 0) {
+            const targetId = _ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string;
+            if (targetId) {
+              let hasAncestorId = false;
+              for (let s = 0; s < openStack.length; s++) {
+                const ancIds = openStack[s].ids;
+                for (let ai = 0; ai < ancIds.length; ai++) {
+                  const ancId = ancIds[ai];
+                  hasAncestorId = true;
+                  let list = _ReflectApply(_MapGet, edges, [ancId]) as string[] | undefined;
+                  if (!list) {
+                    list = [];
+                    _ReflectApply(_MapSet, edges, [ancId, list]);
+                  }
+                  list[list.length] = targetId;
+                }
+              }
+              for (let ei = 0; ei < elemIds.length; ei++) {
+                const elemId = elemIds[ei];
                 hasAncestorId = true;
-                let list = _ReflectApply(_MapGet, edges, [ancId]) as string[] | undefined;
+                let list = _ReflectApply(_MapGet, edges, [elemId]) as string[] | undefined;
                 if (!list) {
                   list = [];
-                  _ReflectApply(_MapSet, edges, [ancId, list]);
+                  _ReflectApply(_MapSet, edges, [elemId, list]);
                 }
                 list[list.length] = targetId;
               }
-            }
-            if (elemId) {
-              hasAncestorId = true;
-              let list = _ReflectApply(_MapGet, edges, [elemId]) as string[] | undefined;
-              if (!list) {
-                list = [];
-                _ReflectApply(_MapSet, edges, [elemId, list]);
+              if (!hasAncestorId) {
+                topUseTargets[topUseTargets.length] = targetId;
               }
-              list[list.length] = targetId;
-            }
-            if (!hasAncestorId) {
-              topUseTargets[topUseTargets.length] = targetId;
             }
           }
         }
@@ -1384,29 +1439,57 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     } else if (localTag === "svg") {
       const MAX_SVG_SINGLE_DIM = MAX_SURFACE_DIM * 4;
       const MAX_SVG_AREA = MAX_SURFACE_DIM * MAX_SURFACE_DIM;
-      const wLen = typeof attrs.width === "string" ? parseSvgLengthPx(attrs.width) : null;
-      const hLen = typeof attrs.height === "string" ? parseSvgLengthPx(attrs.height) : null;
-      const wPx = wLen && wLen.kind === "px" ? wLen.value : null;
-      const hPx = hLen && hLen.kind === "px" ? hLen.value : null;
-      if (
-        (wPx !== null && (!_isFinite(wPx) || wPx > MAX_SVG_SINGLE_DIM)) ||
-        (hPx !== null && (!_isFinite(hPx) || hPx > MAX_SVG_SINGLE_DIM))
-      ) {
-        return { ok: false, reason: `SVG dimensions exceed maximum surface dimension (${MAX_SVG_SINGLE_DIM})` };
+      let maxWPx: number | null = null;
+      let maxHPx: number | null = null;
+      const rawWidths = attrs.width;
+      if (rawWidths) {
+        for (let wi = 0; wi < rawWidths.length; wi++) {
+          const wLen = parseSvgLengthPx(rawWidths[wi]);
+          if (wLen.kind === "invalid") {
+            return { ok: false, reason: "SVG width uses unsupported or invalid length syntax" };
+          }
+          if (wLen.kind === "px") {
+            if (!_isFinite(wLen.value) || wLen.value > MAX_SVG_SINGLE_DIM) {
+              return { ok: false, reason: `SVG dimensions exceed maximum surface dimension (${MAX_SVG_SINGLE_DIM})` };
+            }
+            maxWPx = maxWPx === null ? wLen.value : _MathMax(maxWPx, wLen.value);
+          }
+        }
       }
-      if ((wPx !== null || hPx !== null) && (wPx ?? 300) * (hPx ?? 150) > MAX_SVG_AREA) {
+      const rawHeights = attrs.height;
+      if (rawHeights) {
+        for (let hi = 0; hi < rawHeights.length; hi++) {
+          const hLen = parseSvgLengthPx(rawHeights[hi]);
+          if (hLen.kind === "invalid") {
+            return { ok: false, reason: "SVG height uses unsupported or invalid length syntax" };
+          }
+          if (hLen.kind === "px") {
+            if (!_isFinite(hLen.value) || hLen.value > MAX_SVG_SINGLE_DIM) {
+              return { ok: false, reason: `SVG dimensions exceed maximum surface dimension (${MAX_SVG_SINGLE_DIM})` };
+            }
+            maxHPx = maxHPx === null ? hLen.value : _MathMax(maxHPx, hLen.value);
+          }
+        }
+      }
+      if ((maxWPx !== null || maxHPx !== null) && (maxWPx ?? 300) * (maxHPx ?? 150) > MAX_SVG_AREA) {
         return { ok: false, reason: "SVG pixel area exceeds maximum surface limit" };
       }
-      if (typeof attrs.viewbox === "string") {
-        const nums = parseSvgNumbers(attrs.viewbox, 4);
-        if (nums.length >= 4) {
-          const vbW = _MathAbs(nums[2]);
-          const vbH = _MathAbs(nums[3]);
-          if (!_isFinite(vbW) || !_isFinite(vbH) || vbW > MAX_SVG_SINGLE_DIM * 4 || vbH > MAX_SVG_SINGLE_DIM * 4) {
-            return { ok: false, reason: "SVG viewBox exceeds maximum surface dimension" };
+      const rawViewBoxes = attrs.viewbox;
+      if (rawViewBoxes) {
+        for (let vi = 0; vi < rawViewBoxes.length; vi++) {
+          const parsedVb = parseSvgNumbersStrict(rawViewBoxes[vi], 5);
+          if (!parsedVb.ok || (parsedVb.nums.length > 0 && parsedVb.nums.length !== 4)) {
+            return { ok: false, reason: "SVG viewBox uses unsupported or invalid numeric syntax" };
           }
-          if ((wPx === null || hPx === null) && (vbW > MAX_SVG_SINGLE_DIM || vbH > MAX_SVG_SINGLE_DIM || vbW * vbH > MAX_SVG_AREA)) {
-            return { ok: false, reason: "SVG viewBox pixel area exceeds maximum surface limit" };
+          if (parsedVb.nums.length === 4) {
+            const vbW = _MathAbs(parsedVb.nums[2]);
+            const vbH = _MathAbs(parsedVb.nums[3]);
+            if (!_isFinite(vbW) || !_isFinite(vbH) || vbW > MAX_SVG_SINGLE_DIM * 4 || vbH > MAX_SVG_SINGLE_DIM * 4) {
+              return { ok: false, reason: "SVG viewBox exceeds maximum surface dimension" };
+            }
+            if ((maxWPx === null || maxHPx === null) && (vbW > MAX_SVG_SINGLE_DIM || vbH > MAX_SVG_SINGLE_DIM || vbW * vbH > MAX_SVG_AREA)) {
+              return { ok: false, reason: "SVG viewBox pixel area exceeds maximum surface limit" };
+            }
           }
         }
       }
@@ -1415,9 +1498,13 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         return { ok: false, reason: `SVG payload exceeds maximum <filter> count (${MAX_SVG_FILTERS})` };
       }
       for (const dimAttr of ["width", "height"] as const) {
-        if (typeof attrs[dimAttr] === "string") {
-          const parsed = parseSvgLengthPx(attrs[dimAttr]);
-          if (parsed) {
+        const rawDims = attrs[dimAttr];
+        if (rawDims) {
+          for (let di = 0; di < rawDims.length; di++) {
+            const parsed = parseSvgLengthPx(rawDims[di]);
+            if (parsed.kind === "invalid") {
+              return { ok: false, reason: `SVG <filter> ${dimAttr} uses unsupported or invalid length syntax` };
+            }
             if (parsed.kind === "percent" && (!_isFinite(parsed.value) || parsed.value > 400)) {
               return { ok: false, reason: "SVG <filter> percentage region exceeds safety limit" };
             }
@@ -1432,37 +1519,61 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         return { ok: false, reason: `SVG payload exceeds maximum filter primitive count (${MAX_SVG_FILTER_PRIMITIVES})` };
       }
       if (localTag === "fegaussianblur" || localTag === "fedropshadow") {
-        if (typeof attrs.stddeviation === "string") {
-          const nums = parseSvgNumbers(attrs.stddeviation, 2);
-          for (let ni = 0; ni < nums.length; ni++) {
-            if (!_isFinite(nums[ni]) || _MathAbs(nums[ni]) > MAX_SVG_BLUR_STD_DEV) {
-              return { ok: false, reason: `SVG <${localTag}> stdDeviation exceeds safety limit (${MAX_SVG_BLUR_STD_DEV})` };
+        const rawDevs = attrs.stddeviation;
+        if (rawDevs) {
+          for (let si = 0; si < rawDevs.length; si++) {
+            const parsed = parseSvgNumbersStrict(rawDevs[si], 2);
+            if (!parsed.ok) {
+              return { ok: false, reason: `SVG <${localTag}> stdDeviation uses invalid syntax` };
+            }
+            for (let ni = 0; ni < parsed.nums.length; ni++) {
+              if (!_isFinite(parsed.nums[ni]) || _MathAbs(parsed.nums[ni]) > MAX_SVG_BLUR_STD_DEV) {
+                return { ok: false, reason: `SVG <${localTag}> stdDeviation exceeds safety limit (${MAX_SVG_BLUR_STD_DEV})` };
+              }
             }
           }
         }
       } else if (localTag === "feconvolvematrix") {
-        if (typeof attrs.order === "string") {
-          const nums = parseSvgNumbers(attrs.order, 2);
-          const ox = nums.length >= 1 ? _MathAbs(nums[0]) : 3;
-          const oy = nums.length >= 2 ? _MathAbs(nums[1]) : ox;
-          if (!_isFinite(ox) || !_isFinite(oy) || ox > MAX_SVG_CONVOLVE_ORDER || oy > MAX_SVG_CONVOLVE_ORDER || ox * oy > MAX_SVG_CONVOLVE_KERNEL) {
-            return { ok: false, reason: "SVG <feConvolveMatrix> order exceeds safety limit" };
+        const rawOrders = attrs.order;
+        if (rawOrders) {
+          for (let oi = 0; oi < rawOrders.length; oi++) {
+            const parsed = parseSvgNumbersStrict(rawOrders[oi], 2);
+            if (!parsed.ok) {
+              return { ok: false, reason: "SVG <feConvolveMatrix> order uses invalid syntax" };
+            }
+            const ox = parsed.nums.length >= 1 ? _MathAbs(parsed.nums[0]) : 3;
+            const oy = parsed.nums.length >= 2 ? _MathAbs(parsed.nums[1]) : ox;
+            if (!_isFinite(ox) || !_isFinite(oy) || ox > MAX_SVG_CONVOLVE_ORDER || oy > MAX_SVG_CONVOLVE_ORDER || ox * oy > MAX_SVG_CONVOLVE_KERNEL) {
+              return { ok: false, reason: "SVG <feConvolveMatrix> order exceeds safety limit" };
+            }
           }
         }
       } else if (localTag === "femorphology") {
-        if (typeof attrs.radius === "string") {
-          const nums = parseSvgNumbers(attrs.radius, 2);
-          for (let ni = 0; ni < nums.length; ni++) {
-            if (!_isFinite(nums[ni]) || _MathAbs(nums[ni]) > MAX_SVG_MORPHOLOGY_RADIUS) {
-              return { ok: false, reason: `SVG <feMorphology> radius exceeds safety limit (${MAX_SVG_MORPHOLOGY_RADIUS})` };
+        const rawRadii = attrs.radius;
+        if (rawRadii) {
+          for (let ri = 0; ri < rawRadii.length; ri++) {
+            const parsed = parseSvgNumbersStrict(rawRadii[ri], 2);
+            if (!parsed.ok) {
+              return { ok: false, reason: "SVG <feMorphology> radius uses invalid syntax" };
+            }
+            for (let ni = 0; ni < parsed.nums.length; ni++) {
+              if (!_isFinite(parsed.nums[ni]) || _MathAbs(parsed.nums[ni]) > MAX_SVG_MORPHOLOGY_RADIUS) {
+                return { ok: false, reason: `SVG <feMorphology> radius exceeds safety limit (${MAX_SVG_MORPHOLOGY_RADIUS})` };
+              }
             }
           }
         }
       } else if (localTag === "feturbulence") {
-        if (typeof attrs.numoctaves === "string") {
-          const nums = parseSvgNumbers(attrs.numoctaves, 1);
-          if (nums.length >= 1 && (!_isFinite(nums[0]) || _MathAbs(nums[0]) > MAX_SVG_TURBULENCE_OCTAVES)) {
-            return { ok: false, reason: `SVG <feTurbulence> numOctaves exceeds safety limit (${MAX_SVG_TURBULENCE_OCTAVES})` };
+        const rawOcts = attrs.numoctaves;
+        if (rawOcts) {
+          for (let ti = 0; ti < rawOcts.length; ti++) {
+            const parsed = parseSvgNumbersStrict(rawOcts[ti], 1);
+            if (!parsed.ok) {
+              return { ok: false, reason: "SVG <feTurbulence> numOctaves uses invalid syntax" };
+            }
+            if (parsed.nums.length >= 1 && (!_isFinite(parsed.nums[0]) || _MathAbs(parsed.nums[0]) > MAX_SVG_TURBULENCE_OCTAVES)) {
+              return { ok: false, reason: `SVG <feTurbulence> numOctaves exceeds safety limit (${MAX_SVG_TURBULENCE_OCTAVES})` };
+            }
           }
         }
       }
@@ -1472,7 +1583,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       if (openStack.length >= 512) {
         return { ok: false, reason: "SVG payload nesting depth exceeds inspection limit (512)" };
       }
-      openStack[openStack.length] = { tag: localTag, id: elemId || null };
+      openStack[openStack.length] = { tag: localTag, ids: elemIds };
     }
   }
 

@@ -4328,8 +4328,10 @@ test("Desktop Strudel frame locks strudelScope/worklet/AudioContext-leak globals
         `
         try { Promise.race = () => new Promise(() => {}); } catch {}
         if (Promise.race.toString().indexOf('native code') === -1) throw new Error('PROMISE_RACE_MUTATED');
+        const origSetTimeout = globalThis.setTimeout;
         try { globalThis.setTimeout = () => 0; } catch {}
-        if (globalThis.setTimeout.toString().indexOf('native code') === -1) throw new Error('SET_TIMEOUT_MUTATED');
+        const stDesc = Object.getOwnPropertyDescriptor(globalThis, 'setTimeout');
+        if (globalThis.setTimeout !== origSetTimeout || !stDesc || stDesc.configurable !== false || stDesc.writable !== false) throw new Error('SET_TIMEOUT_MUTATED');
         const p = s("sbd");
         const proto = Object.getPrototypeOf(p);
         for (const m of ['play', 'supradough', 'dough', 'rawdsp', 'soundfont']) {

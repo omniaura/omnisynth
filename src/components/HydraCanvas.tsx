@@ -59,6 +59,8 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
   // Record the sketch code that triggered an unexpected navigation so the replacement frame
   // does not re-run it in an infinite remount loop, while immediately evaluating any newer sketch.
   let blockedVisuals: string | null = null;
+  let activeVisualsOnFrame: string | null = null;
+  let pendingVisuals: string | null = null;
   let nextID = 0;
   let latestID = 0;
   let evalTimer: ReturnType<typeof setTimeout> | undefined;
@@ -114,12 +116,18 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
     clearEvalTimer();
     const id = ++nextID;
     latestID = id;
+    pendingVisuals = code;
     const targetFrame = frameRef;
     evalTimer = setTimeout(() => {
       if (latestID !== id || frameRef !== targetFrame) return;
       ready = false;
-      blockedVisuals = code;
-      props.onError("Visuals sketch timed out; resetting visuals frame.");
+      // Only blocklist `code` when it timed out on a clean iframe (or after already running on it).
+      // If a different prior sketch was active, that prior sketch may have frozen the iframe
+      // asynchronously (e.g. inside `update`), so retry `code` once on a fresh iframe first.
+      if (activeVisualsOnFrame === null || activeVisualsOnFrame === code) {
+        blockedVisuals = code;
+        props.onError("Visuals sketch timed out; resetting visuals frame.");
+      }
       setFrameMount((prev) => (prev ? { gen: prev.gen + 1, url: prev.url } : prev));
     }, HYDRA_EVAL_TIMEOUT_MS);
     send({ type: "code", id, code });
@@ -129,6 +137,8 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
     detachFrameListeners();
     frameRef = el;
     ready = false;
+    activeVisualsOnFrame = null;
+    pendingVisuals = null;
     const receive = createHydraMessageReceiver({
       getFrame: () => (frameRef === el ? el : undefined),
       getLatestId: () => latestID,
@@ -143,6 +153,7 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
       },
       onError: (msg) => {
         clearEvalTimer();
+        activeVisualsOnFrame = pendingVisuals;
         props.onError(msg);
       },
     });

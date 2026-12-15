@@ -26,6 +26,8 @@ export { WORKLET_LOCKDOWN_PRELUDE };
 const _Number = Number;
 const _String = String;
 const _Error = Error;
+const _TypeError = TypeError;
+const _Set = Set;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
@@ -36,7 +38,12 @@ const _StringLastIndexOf = String.prototype.lastIndexOf;
 const _StringSlice = String.prototype.slice;
 const _StringStartsWith = String.prototype.startsWith;
 const _RegExpTest = RegExp.prototype.test;
+const _SetAdd = Set.prototype.add;
 const _SetHas = Set.prototype.has;
+const _SetDelete = Set.prototype.delete;
+const _SetClear = Set.prototype.clear;
+const _SetValues = Set.prototype.values;
+const _SetIterNext = (_ObjectGetPrototypeOf(new _Set().values()) as { next: () => IteratorResult<unknown> }).next;
 const _URL = typeof URL === "function" ? URL : undefined;
 
 const HTML_INJECTION_METHOD_RE =
@@ -133,6 +140,22 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "CompressionStream",
   "DecompressionStream",
   "FontFace",
+];
+
+/**
+ * Idle callbacks and DOM/performance observers blocked in long-lived desktop iframes
+ * (`hydra/main.ts`, `strudel/main.ts`) so untrusted sketches/patterns cannot persist
+ * callbacks across evaluations. Kept separate from `DEFAULT_BLOCKED_GLOBALS` because
+ * Playwright's `InjectedScript` in the standalone CLI render page depends on `MutationObserver`.
+ */
+export const REUSED_FRAME_BLOCKED_OBSERVERS: readonly string[] = [
+  "requestIdleCallback",
+  "cancelIdleCallback",
+  "ResizeObserver",
+  "MutationObserver",
+  "IntersectionObserver",
+  "PerformanceObserver",
+  "ReportingObserver",
 ];
 
 export const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
@@ -1735,4 +1758,589 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   if (activeServiceWorkerController) {
     throw new _Error(`Active ServiceWorker controls ${label}; refusing to run untrusted code.`);
   }
+}
+
+export interface ScopedTimersController {
+  /** Cancel all pending untrusted timers/intervals/animation frames and advance the epoch. */
+  resetEpoch(): void;
+  /** Current epoch counter. */
+  getEpoch(): number;
+}
+
+export interface InstallScopedTimersOptions {
+  /** Global object to install wrapped timer methods on (defaults to `globalThis`). */
+  target?: Record<string, unknown>;
+  /** Human-readable surface label used in error messages (e.g. `"Hydra"` or `"Strudel"`). */
+  label: string;
+  /** Maximum concurrently active handles per timer family (default 128). */
+  maxTimers?: number;
+}
+
+/**
+ * Wrap `setTimeout`/`clearTimeout`, `setInterval`/`clearInterval`, and
+ * `requestAnimationFrame`/`cancelAnimationFrame` on `target` as non-configurable,
+ * epoch-scoped globals so untrusted sketches/patterns cannot persist callbacks
+ * across `resetEpoch()` transitions or exhaust timer tables.
+ */
+export function installScopedTimers(opts: InstallScopedTimersOptions): ScopedTimersController {
+  const target = opts.target ?? (globalThis as Record<string, unknown>);
+  const label = opts.label;
+  const maxTimers = opts.maxTimers ?? 128;
+
+  const rawSetTimeout = typeof target.setTimeout === "function" ? (target.setTimeout as (...a: unknown[]) => unknown) : null;
+  const rawClearTimeout = typeof target.clearTimeout === "function" ? (target.clearTimeout as (id?: unknown) => unknown) : null;
+  const rawSetInterval = typeof target.setInterval === "function" ? (target.setInterval as (...a: unknown[]) => unknown) : null;
+  const rawClearInterval = typeof target.clearInterval === "function" ? (target.clearInterval as (id?: unknown) => unknown) : null;
+  const rawRaf = typeof target.requestAnimationFrame === "function" ? (target.requestAnimationFrame as (cb: (ts: number) => void) => number) : null;
+  const rawCancelRaf = typeof target.cancelAnimationFrame === "function" ? (target.cancelAnimationFrame as (id: number) => void) : null;
+
+  const timeouts = new _Set<unknown>();
+  const intervals = new _Set<unknown>();
+  const rafs = new _Set<number>();
+  let epoch = 0;
+
+  const drain = (set: Set<unknown>, cancel: ((id: unknown) => unknown) | null) => {
+    const iter = _ReflectApply(_SetValues, set, []) as IterableIterator<unknown>;
+    for (;;) {
+      const step = _ReflectApply(_SetIterNext, iter, []) as IteratorResult<unknown>;
+      if (step.done) break;
+      if (cancel) {
+        try {
+          _ReflectApply(cancel, target, [step.value]);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    _ReflectApply(_SetClear, set, []);
+  };
+
+  const defineTimer = (name: string, fn: (...args: unknown[]) => unknown) => {
+    const desc = _ObjectGetOwnPropertyDescriptor(target, name);
+    if (desc && desc.configurable === false) return;
+    _ObjectDefineProperty(target, name, {
+      configurable: false,
+      writable: false,
+      enumerable: desc?.enumerable ?? true,
+      value: fn,
+    });
+  };
+
+  if (rawSetTimeout && rawClearTimeout) {
+    defineTimer("setTimeout", function setTimeout(cb: unknown, delay?: unknown, ...rest: unknown[]) {
+      if (typeof cb !== "function") throw new _Error(`${label} setTimeout() requires a function callback.`);
+      if (timeouts.size >= maxTimers) throw new _Error(`${label} setTimeout() active timer limit exceeded.`);
+      const ownerEpoch = epoch;
+      let handle: unknown;
+      handle = _ReflectApply(rawSetTimeout, target, [
+        () => {
+          _ReflectApply(_SetDelete, timeouts, [handle]);
+          if (ownerEpoch !== epoch) return;
+          _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
+        },
+        delay,
+      ]);
+      _ReflectApply(_SetAdd, timeouts, [handle]);
+      return handle;
+    });
+    defineTimer("clearTimeout", function clearTimeout(id?: unknown) {
+      if (_ReflectApply(_SetHas, timeouts, [id]) as boolean) {
+        _ReflectApply(_SetDelete, timeouts, [id]);
+        _ReflectApply(rawClearTimeout, target, [id]);
+        return;
+      }
+      const n = _Number(id);
+      if (_ReflectApply(_SetHas, timeouts, [n]) as boolean) {
+        _ReflectApply(_SetDelete, timeouts, [n]);
+        _ReflectApply(rawClearTimeout, target, [n]);
+      }
+    });
+  }
+
+  if (rawSetInterval && rawClearInterval) {
+    defineTimer("setInterval", function setInterval(cb: unknown, delay?: unknown, ...rest: unknown[]) {
+      if (typeof cb !== "function") throw new _Error(`${label} setInterval() requires a function callback.`);
+      if (intervals.size >= maxTimers) throw new _Error(`${label} setInterval() active timer limit exceeded.`);
+      const ownerEpoch = epoch;
+      let handle: unknown;
+      handle = _ReflectApply(rawSetInterval, target, [
+        () => {
+          if (ownerEpoch !== epoch) {
+            _ReflectApply(_SetDelete, intervals, [handle]);
+            _ReflectApply(rawClearInterval, target, [handle]);
+            return;
+          }
+          _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
+        },
+        delay,
+      ]);
+      _ReflectApply(_SetAdd, intervals, [handle]);
+      return handle;
+    });
+    defineTimer("clearInterval", function clearInterval(id?: unknown) {
+      if (_ReflectApply(_SetHas, intervals, [id]) as boolean) {
+        _ReflectApply(_SetDelete, intervals, [id]);
+        _ReflectApply(rawClearInterval, target, [id]);
+        return;
+      }
+      const n = _Number(id);
+      if (_ReflectApply(_SetHas, intervals, [n]) as boolean) {
+        _ReflectApply(_SetDelete, intervals, [n]);
+        _ReflectApply(rawClearInterval, target, [n]);
+      }
+    });
+  }
+
+  if (rawRaf && rawCancelRaf) {
+    defineTimer("requestAnimationFrame", function requestAnimationFrame(cb: unknown) {
+      if (typeof cb !== "function") throw new _Error(`${label} requestAnimationFrame() requires a function callback.`);
+      if (rafs.size >= maxTimers) throw new _Error(`${label} requestAnimationFrame() active callback limit exceeded.`);
+      const ownerEpoch = epoch;
+      let handle = 0;
+      handle = _ReflectApply(rawRaf, target, [
+        (ts: number) => {
+          _ReflectApply(_SetDelete, rafs, [handle]);
+          if (ownerEpoch !== epoch) return;
+          _ReflectApply(cb as (t: number) => unknown, undefined, [ts]);
+        },
+      ]) as number;
+      _ReflectApply(_SetAdd, rafs, [handle]);
+      return handle;
+    });
+    defineTimer("cancelAnimationFrame", function cancelAnimationFrame(id?: unknown) {
+      const n = _Number(id);
+      if (_ReflectApply(_SetHas, rafs, [n]) as boolean) {
+        _ReflectApply(_SetDelete, rafs, [n]);
+        _ReflectApply(rawCancelRaf, target, [n]);
+      }
+    });
+  }
+
+  return {
+    resetEpoch() {
+      epoch++;
+      drain(timeouts, rawClearTimeout);
+      drain(intervals, rawClearInterval);
+      drain(rafs as Set<unknown>, rawCancelRaf as ((id: unknown) => unknown) | null);
+    },
+    getEpoch() {
+      return epoch;
+    },
+  };
+}
+
+export interface ScopedEventListenersController {
+  /** Begin enforcing untrusted listener restrictions (no-op if already active). */
+  activate(): void;
+  /** Remove all tracked untrusted listeners, clear common window/document `on*` handlers, and advance epoch. */
+  resetEpoch(): void;
+  /** Register a trusted host listener directly through the captured native `EventTarget.prototype.addEventListener`. */
+  addHostListener(
+    eventTarget: EventTarget,
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  /** Current epoch counter. */
+  getEpoch(): number;
+}
+
+export interface InstallScopedEventListenersOptions {
+  /** Global window/target object (defaults to `globalThis`). */
+  target?: Record<string, unknown>;
+  /** Human-readable surface label used in error messages. */
+  label: string;
+  /** Maximum tracked untrusted listeners (default 256). */
+  maxListeners?: number;
+  /** Start bypassed while trusted initialization runs; call `activate()` before untrusted code executes. */
+  initialBypass?: boolean;
+  /** Optional predicate allowing one-shot `"ended"` listeners on AudioNodes (needed by Superdough voice cleanup). */
+  allowAudioNodeEnded?: (receiver: unknown) => boolean;
+}
+
+const RESETTABLE_EVENT_HANDLER_PROPS: readonly string[] = [
+  "onresize",
+  "onmousemove",
+  "onmousedown",
+  "onmouseup",
+  "onpointermove",
+  "onpointerdown",
+  "onpointerup",
+  "onkeydown",
+  "onkeyup",
+  "onkeypress",
+  "onclick",
+  "ondblclick",
+  "onwheel",
+  "onfocus",
+  "onblur",
+  "onhashchange",
+  "onpopstate",
+  "onvisibilitychange",
+  "onanimationstart",
+  "onanimationend",
+  "onanimationiteration",
+  "ontransitionend",
+  "onerror",
+  "onunhandledrejection",
+  "onrejectionhandled",
+];
+
+/**
+ * Install epoch-scoped `EventTarget.prototype.{addEventListener,removeEventListener}` guards,
+ * disable Chromium's `EventTarget.prototype.when` Observable event-subscription bypass, and
+ * lock `window.onmessage` / `window.onmessageerror` so untrusted sketches or patterns cannot
+ * intercept host control `postMessage` payloads or persist event listeners across evaluations.
+ *
+ * Call BEFORE `lockWebAudioPrototypes()` so the wrapped `EventTarget.prototype` methods are
+ * sealed non-configurably on the prototype.
+ */
+export function installScopedEventListeners(opts: InstallScopedEventListenersOptions): ScopedEventListenersController {
+  const target = opts.target ?? (globalThis as Record<string, unknown>);
+  const label = opts.label;
+  const maxListeners = opts.maxListeners ?? 256;
+  const allowAudioNodeEnded = opts.allowAudioNodeEnded;
+  let active = !opts.initialBypass;
+  let epoch = 0;
+
+  interface ListenerEntry {
+    receiver: object;
+    type: string;
+    original: EventListenerOrEventListenerObject;
+    wrapped: EventListener;
+    capture: boolean;
+    signal?: AbortSignal;
+    onAbort?: EventListener;
+  }
+  const activeListeners = new _Set<ListenerEntry>();
+  const abortSignalAbortedGet =
+    typeof target.AbortSignal === "function"
+      ? _ObjectGetOwnPropertyDescriptor(
+          (target.AbortSignal as { prototype?: Record<string, unknown> }).prototype ?? {},
+          "aborted",
+        )?.get
+      : undefined;
+  const isSignalAborted = (sig: AbortSignal): boolean => {
+    if (typeof abortSignalAbortedGet === "function") {
+      try {
+        return Boolean(_ReflectApply(abortSignalAbortedGet, sig, []));
+      } catch {
+        /* non-AbortSignal object; let native addEventListener validate it */
+      }
+    }
+    return Boolean((sig as { aborted?: unknown }).aborted);
+  };
+
+  const eventTargetCtor = target.EventTarget as { prototype?: Record<string, unknown> } | undefined;
+  const etProto = eventTargetCtor?.prototype;
+  const origAdd =
+    etProto && typeof _ObjectGetOwnPropertyDescriptor(etProto, "addEventListener")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(etProto, "addEventListener")!.value as (
+          this: unknown,
+          type: string,
+          listener: EventListenerOrEventListenerObject | null,
+          options?: boolean | AddEventListenerOptions,
+        ) => void)
+      : null;
+  const origRemove =
+    etProto && typeof _ObjectGetOwnPropertyDescriptor(etProto, "removeEventListener")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(etProto, "removeEventListener")!.value as (
+          this: unknown,
+          type: string,
+          listener: EventListenerOrEventListenerObject | null,
+          options?: boolean | EventListenerOptions,
+        ) => void)
+      : null;
+
+  const detachAbortCleanup = (entry: ListenerEntry): void => {
+    if (entry.signal && entry.onAbort && origRemove) {
+      try {
+        _ReflectApply(origRemove, entry.signal, ["abort", entry.onAbort, false]);
+      } catch {
+        /* ignore */
+      }
+      entry.signal = undefined;
+      entry.onAbort = undefined;
+    }
+  };
+
+  const untrackEntry = (entry: ListenerEntry): void => {
+    _ReflectApply(_SetDelete, activeListeners, [entry]);
+    detachAbortCleanup(entry);
+  };
+
+  const extractCapture = (options: unknown): boolean => {
+    if (typeof options === "boolean") return options;
+    if (options && typeof options === "object") {
+      return Boolean((options as { capture?: unknown }).capture);
+    }
+    return false;
+  };
+
+  const findEntry = (
+    receiver: object,
+    type: string,
+    original: EventListenerOrEventListenerObject,
+    capture: boolean,
+  ): ListenerEntry | null => {
+    const iter = _ReflectApply(_SetValues, activeListeners, []) as IterableIterator<ListenerEntry>;
+    for (;;) {
+      const step = _ReflectApply(_SetIterNext, iter, []) as IteratorResult<ListenerEntry>;
+      if (step.done) return null;
+      const entry = step.value;
+      if (entry.receiver === receiver && entry.type === type && entry.original === original && entry.capture === capture) {
+        return entry;
+      }
+    }
+  };
+
+  const lockBlockedMessageHandlers = () => {
+    const windowProto =
+      typeof target.Window === "function"
+        ? ((target.Window as { prototype?: Record<string, unknown> }).prototype ?? null)
+        : null;
+    for (const host of [target, windowProto]) {
+      if (!host || typeof host !== "object") continue;
+      for (const prop of ["onmessage", "onmessageerror"] as const) {
+        const desc = _ObjectGetOwnPropertyDescriptor(host, prop);
+        if (desc && desc.configurable === false) continue;
+        try {
+          _ObjectDefineProperty(host, prop, {
+            configurable: false,
+            enumerable: desc?.enumerable ?? true,
+            get() {
+              return null;
+            },
+            set() {
+              throw new _Error(`${label} cannot assign ${prop}.`);
+            },
+          });
+        } catch {
+          /* ignore non-redefinable host property */
+        }
+      }
+    }
+  };
+
+  if (etProto && origAdd && origRemove) {
+    // Disable Chromium's Observable `EventTarget.prototype.when(type)` before `lockWebAudioPrototypes()`
+    // seals it with instance-override support (preserving Strudel's `globalThis.when = ...` assignment
+    // while preventing `EventTarget.prototype.when.call(window, "message").subscribe(...)`).
+    const whenDesc = _ObjectGetOwnPropertyDescriptor(etProto, "when");
+    if (whenDesc && whenDesc.configurable !== false) {
+      _ObjectDefineProperty(etProto, "when", {
+        configurable: true,
+        writable: true,
+        enumerable: whenDesc.enumerable ?? true,
+        value: function when() {
+          throw new _Error(`${label} disables EventTarget.prototype.when().`);
+        },
+      });
+    }
+
+    const addDesc = _ObjectGetOwnPropertyDescriptor(etProto, "addEventListener");
+    if (addDesc && addDesc.configurable !== false) {
+      _ObjectDefineProperty(etProto, "addEventListener", {
+        configurable: true,
+        writable: true,
+        enumerable: addDesc.enumerable ?? true,
+        value: function addEventListener(
+          this: unknown,
+          rawType: unknown,
+          listener: unknown,
+          options?: boolean | AddEventListenerOptions,
+        ) {
+          const typeStr = _String(rawType);
+          if (!active) {
+            return _ReflectApply(origAdd, this, [
+              typeStr,
+              listener as EventListenerOrEventListenerObject | null,
+              options,
+            ]);
+          }
+          if (this === target && (typeStr === "message" || typeStr === "messageerror")) {
+            throw new _Error(`${label} cannot register window "${typeStr}" listeners.`);
+          }
+          if (listener === null || listener === undefined) return;
+          if (typeof listener !== "function" && typeof listener !== "object") {
+            throw new _TypeError("Event listener must be a function or object.");
+          }
+          if (typeStr === "ended" && allowAudioNodeEnded && allowAudioNodeEnded(this)) {
+            return _ReflectApply(origAdd, this, [
+              typeStr,
+              listener as EventListenerOrEventListenerObject,
+              options,
+            ]);
+          }
+          if (!this || typeof this !== "object") {
+            return _ReflectApply(origAdd, this, [
+              typeStr,
+              listener as EventListenerOrEventListenerObject,
+              options,
+            ]);
+          }
+          const capture = extractCapture(options);
+          const once = Boolean(options && typeof options === "object" && (options as { once?: unknown }).once);
+          const passive =
+            options && typeof options === "object" && "passive" in options
+              ? Boolean((options as { passive?: unknown }).passive)
+              : undefined;
+          const signal =
+            options && typeof options === "object" && "signal" in options
+              ? (options as { signal?: AbortSignal }).signal
+              : undefined;
+          const safeOptions: boolean | AddEventListenerOptions =
+            options && typeof options === "object"
+              ? {
+                  capture,
+                  once,
+                  ...(passive !== undefined ? { passive } : {}),
+                  ...(signal !== undefined ? { signal } : {}),
+                }
+              : capture;
+          const typedListener = listener as EventListenerOrEventListenerObject;
+          if (findEntry(this, typeStr, typedListener, capture)) return;
+          if (activeListeners.size >= maxListeners) {
+            throw new _Error(`${label} active event listener limit (${maxListeners}) exceeded.`);
+          }
+          const ownerEpoch = epoch;
+          const receiver = this;
+          const entry: ListenerEntry = {
+            receiver,
+            type: typeStr,
+            original: typedListener,
+            wrapped: (ev: Event) => {
+              if (ownerEpoch !== epoch) {
+                untrackEntry(entry);
+                try {
+                  _ReflectApply(origRemove, receiver, [typeStr, entry.wrapped, capture]);
+                } catch {
+                  /* ignore */
+                }
+                return;
+              }
+              if (once) {
+                untrackEntry(entry);
+              }
+              if (typeof typedListener === "function") {
+                _ReflectApply(typedListener, receiver, [ev]);
+              } else {
+                const he = (typedListener as { handleEvent?: unknown }).handleEvent;
+                if (typeof he === "function") {
+                  _ReflectApply(he, typedListener, [ev]);
+                }
+              }
+            },
+            capture,
+          };
+          _ReflectApply(origAdd, receiver, [typeStr, entry.wrapped, safeOptions]);
+          // If the caller supplied an AbortSignal that was already aborted, the platform did not
+          // register the listener; skip tracking so aborted registrations never consume the budget.
+          if (signal && isSignalAborted(signal)) {
+            return;
+          }
+          _ReflectApply(_SetAdd, activeListeners, [entry]);
+          if (signal) {
+            const onAbort: EventListener = () => {
+              untrackEntry(entry);
+            };
+            entry.signal = signal;
+            entry.onAbort = onAbort;
+            try {
+              _ReflectApply(origAdd, signal, ["abort", onAbort, { once: true }]);
+            } catch {
+              entry.signal = undefined;
+              entry.onAbort = undefined;
+            }
+          }
+        },
+      });
+    }
+
+    const remDesc = _ObjectGetOwnPropertyDescriptor(etProto, "removeEventListener");
+    if (remDesc && remDesc.configurable !== false) {
+      _ObjectDefineProperty(etProto, "removeEventListener", {
+        configurable: true,
+        writable: true,
+        enumerable: remDesc.enumerable ?? true,
+        value: function removeEventListener(
+          this: unknown,
+          rawType: unknown,
+          listener: unknown,
+          options?: boolean | EventListenerOptions,
+        ) {
+          const typeStr = _String(rawType);
+          const capture = extractCapture(options);
+          if (this && typeof this === "object" && (typeof listener === "function" || (typeof listener === "object" && listener !== null))) {
+            const entry = findEntry(this, typeStr, listener as EventListenerOrEventListenerObject, capture);
+            if (entry) {
+              untrackEntry(entry);
+              return _ReflectApply(origRemove, this, [typeStr, entry.wrapped, capture]);
+            }
+          }
+          return _ReflectApply(origRemove, this, [
+            typeStr,
+            listener as EventListenerOrEventListenerObject | null,
+            capture,
+          ]);
+        },
+      });
+    }
+  }
+
+  if (active) {
+    lockBlockedMessageHandlers();
+  }
+
+  const clearInlineHandlers = () => {
+    const doc = target.document && typeof target.document === "object" ? (target.document as Record<string, unknown>) : null;
+    for (const host of [target, doc]) {
+      if (!host) continue;
+      for (let i = 0; i < RESETTABLE_EVENT_HANDLER_PROPS.length; i++) {
+        const prop = RESETTABLE_EVENT_HANDLER_PROPS[i];
+        try {
+          if (host[prop] != null) host[prop] = null;
+        } catch {
+          /* ignore non-writable handler slot */
+        }
+      }
+    }
+  };
+
+  return {
+    activate() {
+      if (active) return;
+      active = true;
+      lockBlockedMessageHandlers();
+    },
+    resetEpoch() {
+      epoch++;
+      const iter = _ReflectApply(_SetValues, activeListeners, []) as IterableIterator<ListenerEntry>;
+      for (;;) {
+        const step = _ReflectApply(_SetIterNext, iter, []) as IteratorResult<ListenerEntry>;
+        if (step.done) break;
+        const entry = step.value;
+        detachAbortCleanup(entry);
+        if (origRemove) {
+          try {
+            _ReflectApply(origRemove, entry.receiver, [entry.type, entry.wrapped, entry.capture]);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      _ReflectApply(_SetClear, activeListeners, []);
+      clearInlineHandlers();
+    },
+    addHostListener(eventTarget, type, listener, options) {
+      if (origAdd) {
+        _ReflectApply(origAdd, eventTarget, [type, listener, options]);
+      } else {
+        eventTarget.addEventListener(type, listener, options);
+      }
+    },
+    getEpoch() {
+      return epoch;
+    },
+  };
 }

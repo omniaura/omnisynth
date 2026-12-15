@@ -14,7 +14,9 @@ export function validateServiceBaseUrl(raw: unknown, label = "base URL"): string
   const u = URL.parse(raw.trim());
   if (!u) throw new Error(`${label} is not a valid URL`);
   if (u.username || u.password) throw new Error(`${label} must not contain embedded credentials`);
-  if (u.search || u.hash) throw new Error(`${label} must not contain query parameters or fragments`);
+  if (u.search || u.hash || u.href.includes("?") || u.href.includes("#")) {
+    throw new Error(`${label} must not contain query parameters or fragments`);
+  }
   const host = u.hostname.toLowerCase();
   const loopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
   if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) {

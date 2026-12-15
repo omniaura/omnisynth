@@ -1684,6 +1684,7 @@ export function installWorkletAddModuleGuard(
   const _ObjectDefineProperty = Object.defineProperty;
   const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+  const _ObjectIsPrototypeOf = Object.prototype.isPrototypeOf;
 
   // Check for Worklet/AudioWorklet before probing fetch/Response/Headers so non-browser
   // realms (e.g. Node 22 where `Response`/`Headers` are lazy getters that instantiate
@@ -1693,6 +1694,20 @@ export function installWorkletAddModuleGuard(
       ? (globalThis as unknown as { Worklet: { prototype: object } }).Worklet.prototype
       : undefined;
   const audioWorkletProto = typeof AudioWorklet !== "undefined" ? AudioWorklet.prototype : undefined;
+  const audioWorkletPortGet = audioWorkletProto
+    ? _ObjectGetOwnPropertyDescriptor(audioWorkletProto, "port")?.get
+    : undefined;
+  const blockedCssWorklets: unknown[] = [];
+  if (typeof CSS !== "undefined" && CSS && (typeof CSS === "object" || typeof CSS === "function")) {
+    for (const key of ["paintWorklet", "layoutWorklet", "animationWorklet"] as const) {
+      try {
+        const w = (CSS as unknown as Record<string, unknown>)[key];
+        if (w && typeof w === "object") blockedCssWorklets[blockedCssWorklets.length] = w;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
   const primaryWorkletProto = workletProto ?? audioWorkletProto;
   if (!primaryWorkletProto) return;
 
@@ -1911,6 +1926,23 @@ export function installWorkletAddModuleGuard(
   let activeWorkletLoads = 0;
 
   const guardedAddModule = async function (this: unknown, url: unknown, options?: WorkletOptions): Promise<void> {
+    for (let i = 0; i < blockedCssWorklets.length; i++) {
+      if (this === blockedCssWorklets[i]) {
+        throw new _Error(`Non-AudioWorklet loading is disabled in ${label}.`);
+      }
+    }
+    if (audioWorkletProto) {
+      if (!this || typeof this !== "object" || !(_ReflectApply(_ObjectIsPrototypeOf, audioWorkletProto, [this]) as boolean)) {
+        throw new _Error(`Non-AudioWorklet loading is disabled in ${label}.`);
+      }
+      if (audioWorkletPortGet) {
+        try {
+          _ReflectApply(audioWorkletPortGet, this, []);
+        } catch {
+          throw new _Error(`Non-AudioWorklet loading is disabled in ${label}.`);
+        }
+      }
+    }
     const urlStr = _String(url);
     if (!_URL || !_fetch || !_Blob || !_TextDecoder || !_TextDecoderDecode || !_createObjectURL || !_revokeObjectURL) {
       throw new _Error(`Worklet loading is unavailable in ${label}.`);

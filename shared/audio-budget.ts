@@ -1903,7 +1903,11 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 break;
               }
               const v1Spp = u32be(b, entryPos + 36);
+              const v1Bpp = u32be(b, entryPos + 40);
+              const v1Bpf = u32be(b, entryPos + 44);
               if (v1Spp > 1) qtPcmSpp = v1Spp;
+              const effChV1 = ch >= 1 && ch <= 32 ? ch : 1;
+              qtBytesPerPacket = _MathMax(v1Bpf, v1Bpp * effChV1);
               childStart = entryPos + 52;
             } else if (qtVer === 2) {
               if (entryPos + 72 > entryEnd) {
@@ -2071,9 +2075,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               track.pcmBytesPerSample =
                 track.pcmBytesPerSample > 0 ? _MathMin(track.pcmBytesPerSample, effBps) : effBps;
               let effSpp = qtPcmSpp;
-              if (qtVer === 2 && qtBytesPerPacket > 0 && effSpp <= 1) {
+              if ((qtVer === 1 || qtVer === 2) && qtBytesPerPacket > 0) {
                 const effCh = ch >= 1 && ch <= 32 ? ch : 1;
-                effSpp = _MathMax(1, _MathCeil(qtBytesPerPacket / _MathMax(1, effCh * effBps)));
+                effSpp = _MathMax(effSpp, _MathCeil(qtBytesPerPacket / _MathMax(1, effCh * effBps)));
               }
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, effSpp);
             } else if (isMp4a) {

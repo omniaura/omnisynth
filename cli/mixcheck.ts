@@ -563,8 +563,18 @@ interface StemSpec {
  * every chord under a drum kit.
  */
 const OVERLAP_FLAG = 0.33;
+const MAX_MASKING_RUNS_ALL = 128;
+const MAX_MASKING_RUNS_ELIGIBLE = 64;
 
-function maskingRuns(stems: StemSpec[], grid: WindowGrid): MaskingRun[] {
+function maskingPairWeight(roleA: StemRole["role"] | undefined, roleB: StemRole["role"] | undefined): number {
+  return (roleA === "drums" || roleB === "drums" ? 0.6 : 1) * (roleA === "texture" || roleB === "texture" ? 0.3 : 1);
+}
+
+function maskingRunRank(run: MaskingRun, weight: number): number {
+  return weight * run.overlap * Math.min(8, run.to - run.from + 1) * Math.log2(Math.max(2, run.hiHz / Math.max(1, run.loHz)));
+}
+
+function maskingRuns(stems: StemSpec[], grid: WindowGrid, roleByName?: Map<string, StemRole>): MaskingRun[] {
   if (!stems.length || !grid.windows.length) return [];
   const frameSec = stems[0].spec.size / stems[0].spec.sampleRate;
   const hop = stems[0].spec.hopSec;
@@ -624,7 +634,19 @@ function maskingRuns(stems: StemSpec[], grid: WindowGrid): MaskingRun[] {
   const den = new Float64Array(nA * nT);
   const pa = new Float64Array(nA * nT);
   const pb = new Float64Array(nA * nT);
-  const out: MaskingRun[] = [];
+  // Retain bounded top-K runs (overall + finding-eligible) so 64-stem × fine-grid inputs
+  // never materialize millions of discarded MaskingRun objects or blow up sorting CPU.
+  type RankedRun = { run: MaskingRun; rank: number };
+  let topAll: RankedRun[] = [];
+  let topEligible: RankedRun[] = [];
+  const pushBounded = (bucket: RankedRun[], cap: number, item: RankedRun): RankedRun[] => {
+    bucket.push(item);
+    if (bucket.length >= cap * 2) {
+      bucket.sort((x, y) => y.rank - x.rank);
+      return bucket.slice(0, cap);
+    }
+    return bucket;
+  };
   const bandOfThird = THIRD_OCTAVES.map((c) => BANDS.findIndex((b) => c >= b.lo && c < b.hi));
   const bandThirds: number[][] = [];
   for (let bi = 1; bi <= 4; bi++) {
@@ -749,7 +771,7 @@ function maskingRuns(stems: StemSpec[], grid: WindowGrid): MaskingRun[] {
           const bh = bandsHit[w];
           if (bh) for (const b of bh) runBands.add(b);
         }
-        out.push({
+        const run: MaskingRun = {
           a: stems[i].name,
           b: stems[j].name,
           from,
@@ -762,11 +784,36 @@ function maskingRuns(stems: StemSpec[], grid: WindowGrid): MaskingRun[] {
           overlap: round(dvSum > 0 ? n / dvSum : 0, 2),
           louder: ea >= eb ? stems[i].name : stems[j].name,
           bands: [...runBands],
-        });
+        };
+        const weight = maskingPairWeight(roleByName?.get(run.a)?.role, roleByName?.get(run.b)?.role);
+        const item: RankedRun = { run, rank: maskingRunRank(run, weight) };
+        topAll = pushBounded(topAll, MAX_MASKING_RUNS_ALL, item);
+        if (weight === 1 || run.overlap >= 0.5) {
+          topEligible = pushBounded(topEligible, MAX_MASKING_RUNS_ELIGIBLE, item);
+        }
       }
     }
   }
-  return out;
+  topAll.sort((x, y) => y.rank - x.rank);
+  if (topAll.length > MAX_MASKING_RUNS_ALL) topAll = topAll.slice(0, MAX_MASKING_RUNS_ALL);
+  topEligible.sort((x, y) => y.rank - x.rank);
+  if (topEligible.length > MAX_MASKING_RUNS_ELIGIBLE) topEligible = topEligible.slice(0, MAX_MASKING_RUNS_ELIGIBLE);
+  const seen = new Set<MaskingRun>();
+  const merged: RankedRun[] = [];
+  for (const item of topAll) {
+    if (!seen.has(item.run)) {
+      seen.add(item.run);
+      merged.push(item);
+    }
+  }
+  for (const item of topEligible) {
+    if (!seen.has(item.run)) {
+      seen.add(item.run);
+      merged.push(item);
+    }
+  }
+  merged.sort((x, y) => y.rank - x.rank);
+  return merged.map((item) => item.run);
 }
 
 /**
@@ -987,13 +1034,17 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
     const corr = xx > 0 && yy > 0 && Number.isFinite(xy) && Number.isFinite(xx) && Number.isFinite(yy) ? xy / Math.sqrt(xx * yy) : 0;
     const levelRatio = Number.isFinite(yy) && Number.isFinite(xx) ? Math.max(1e-20, yy) / Math.max(1e-20, xx) : 1;
     stemsMatch = { correlation: round(Number.isFinite(corr) ? corr : 0, 3), levelDb: round(10 * Math.log10(levelRatio), 1) };
+  }
+  const roleByName = new Map<string, StemRole>();
+  if (roles) {
+    for (const r of roles) roleByName.set(r.name, r);
     // Ignore stems that are essentially silent.
     const audible = stemSpecs.filter((_, i) => Number.isFinite(roles![i].lufs) && roles![i].lufs > -60);
-    masking = audible.length > 1 ? maskingRuns(audible, grid) : [];
+    masking = audible.length > 1 ? maskingRuns(audible, grid, roleByName) : [];
   }
-  const roleOf = (name: string) => roles?.find((r) => r.name === name)?.role;
+  const roleOf = (name: string) => roleByName.get(name)?.role;
   const nameRole = (name: string) => {
-    const r = roles?.find((x) => x.name === name);
+    const r = roleByName.get(name);
     return r ? `${name} (${r.role}${r.roleFrom === "auto" ? "?" : ""})` : name;
   };
   const stemSource = (...names: string[]) => `stems: ${names.join(", ")}`;
@@ -1066,8 +1117,8 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
 
   // Masking findings.
   // Pitched parts colliding matter more than a chord under a drum kit (that overlap is normal).
-  const pairWeight = (run: MaskingRun) => (roleOf(run.a) === "drums" || roleOf(run.b) === "drums" ? 0.6 : 1) * (roleOf(run.a) === "texture" || roleOf(run.b) === "texture" ? 0.3 : 1);
-  const rank = (run: MaskingRun) => pairWeight(run) * run.overlap * Math.min(8, run.to - run.from + 1) * Math.log2(Math.max(2, run.hiHz / run.loHz));
+  const pairWeight = (run: MaskingRun) => maskingPairWeight(roleOf(run.a), roleOf(run.b));
+  const rank = (run: MaskingRun) => maskingRunRank(run, pairWeight(run));
   masking?.sort((x, y) => rank(y) - rank(x));
   for (const run of (masking ?? []).filter((r) => pairWeight(r) === 1 || r.overlap >= 0.5).slice(0, 6)) {
     const len = run.to - run.from + 1;
@@ -1088,7 +1139,7 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
       fixes.push(`hpf ${other} at ${hz} Hz (.hpf(${hz})) so ${bass} owns the low end`);
       fixes.push(`voice ${other}'s chords higher (fewer notes below C4), or shorten ${bass}'s notes there (.legato(0.6))`);
     } else {
-      const lowFirst = (roles?.find((r) => r.name === run.a)?.centroidHz ?? 0) <= (roles?.find((r) => r.name === run.b)?.centroidHz ?? 0) ? [run.a, run.b] : [run.b, run.a];
+      const lowFirst = (roleByName.get(run.a)?.centroidHz ?? 0) <= (roleByName.get(run.b)?.centroidHz ?? 0) ? [run.a, run.b] : [run.b, run.a];
       fixes.push(`split the range: .lpf(${Math.round(mid / 50) * 50}) on ${lowFirst[0]} and .hpf(${Math.round(mid / 50) * 50}) on ${lowFirst[1]}, or move ${quieter} up an octave (.add(note(12)) / .transpose(12))`);
       fixes.push(`thin the arrangement there: give one part rests or longer notes in ${grid.kind === "bars" ? `cycles ${grid.windows[run.from].index}–${grid.windows[run.to].index}` : "that span"} (.mask(...)/.struct(...)) so they take turns`);
       if (ra !== "drums" && rb !== "drums") fixes.push(`hpf the lower-priority part at 200 Hz (.hpf(200)) to clear its low-mid weight`);

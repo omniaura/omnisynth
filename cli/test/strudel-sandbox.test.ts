@@ -2208,3 +2208,133 @@ test("Pass 39: lockSandboxBuiltins seals Async/Generator intrinsics & console, a
   assert.equal((fakeSoundMap.get().sine as { data?: { type?: string } })?.data?.type, "synth");
   assert.equal((fakeSoundMap.get().sawtooth as { data?: { type?: string } })?.data?.type, "synth");
 });
+
+test("Pass 40: Strudel freezes singleton Patterns & blocks voicing/RNG mutators, tracks intra-tick cps drops, and clamps sample speed/begin/end/nudge", () => {
+  // 1. simple, complex, calculateSteps, useRNG, keyAlias are blocked; live simple/complex dicts and singleton Patterns are frozen.
+  const blocked = new Set(BLOCKED_STRUDEL_GLOBALS);
+  for (const name of ["simple", "complex", "calculateSteps", "useRNG", "keyAlias"]) {
+    assert.ok(blocked.has(name), `BLOCKED_STRUDEL_GLOBALS must include ${name}`);
+  }
+  class MockPattern {
+    query: () => unknown[];
+    constructor(query: () => unknown[]) { this.query = query; }
+  }
+  const silencePat = new MockPattern(() => []);
+  const sinePat = new MockPattern(() => []);
+  const simpleDict: Record<string, string[]> = { "^7": ["3M 5P 7M 9M"] };
+  const complexDict: Record<string, string[]> = { "-7": ["3m 5P 7m 9M"] };
+  const mockScope: Record<string, unknown> = {
+    silence: silencePat,
+    sine: sinePat,
+    simple: simpleDict,
+    complex: complexDict,
+    calculateSteps: () => {},
+    useRNG: () => {},
+    keyAlias: new Map(),
+  };
+  const mockTarget: Record<string, unknown> = {
+    ...mockScope,
+    strudelScope: mockScope,
+  };
+  lockdownStrudelScope({
+    target: mockTarget,
+    patternProto: MockPattern.prototype as unknown as Record<string, unknown>,
+    sealPatternProto: true,
+    lockScopeGlobals: true,
+  });
+  assert.equal(mockTarget.simple, undefined);
+  assert.equal(mockTarget.complex, undefined);
+  assert.equal(mockTarget.calculateSteps, undefined);
+  assert.equal(mockTarget.useRNG, undefined);
+  assert.equal(mockTarget.keyAlias, undefined);
+  assert.equal(Object.isFrozen(simpleDict), true, "voicing dictionary `simple` must be deeply frozen");
+  assert.equal(Object.isFrozen(simpleDict["^7"]), true, "voicing entries inside `simple` must be frozen");
+  assert.equal(Object.isFrozen(complexDict), true, "voicing dictionary `complex` must be deeply frozen");
+  assert.equal(Object.isExtensible(silencePat), false, "singleton Pattern `silence` must be non-extensible");
+  assert.equal(Object.isExtensible(sinePat), false, "singleton Pattern `sine` must be non-extensible");
+  assert.throws(() => Object.defineProperty(silencePat, "then", { value: () => {} }), TypeError);
+  assert.throws(() => Object.defineProperty(sinePat, "query", { value: () => [] }), TypeError);
+  // Strict-mode mini-notation writes to __steps_source on silence must not throw and must not persist.
+  (silencePat as unknown as Record<string, unknown>).__steps_source = true;
+  assert.equal((silencePat as unknown as Record<string, unknown>).__steps_source, undefined);
+
+  // 2. Intra-tick hap.value.cps drop must immediately cap subsequent haps' duration in seconds.
+  const mat = materializeGuardedStrudelHaps(
+    [
+      { whole: { begin: 0, end: 1 }, part: { begin: 0, end: 1 }, value: { s: "sine", cps: 1 / 60 }, hasOnset: () => true },
+      { whole: { begin: 0, end: 1024 }, part: { begin: 0, end: 1 }, value: { s: "sine", note: "c4" }, hasOnset: () => true },
+    ],
+    { maxHaps: 16, maxCps: 32, maxDurationSeconds: 60, cps: 32 },
+  );
+  assert.equal(mat.ok, true);
+  if (mat.ok) {
+    assert.equal(mat.haps.length, 2);
+    // hap[1] will be divided by 1/60 in Cyclist; its duration in cycles must be <= 60 * (1/60) = 1 cycle (<= 60s).
+    assert.ok(mat.haps[1].duration <= 1.0001, `expected hap[1] duration <= 1 cycle after intra-tick cps drop, got ${mat.haps[1].duration}`);
+  }
+  // A non-onset hap with low cps does NOT update Cyclist's cps and must not truncate a later onset hap.
+  const matNonOnset = materializeGuardedStrudelHaps(
+    [
+      { whole: { begin: 0, end: 1 }, part: { begin: 0.5, end: 1 }, value: { s: "sine", cps: 0.0625 }, hasOnset: () => false },
+      { whole: { begin: 0, end: 2 }, part: { begin: 0, end: 1 }, value: { s: "sine", note: "c4" }, hasOnset: () => true },
+    ],
+    { maxHaps: 16, maxCps: 32, maxDurationSeconds: 2, cps: 1 },
+  );
+  assert.equal(matNonOnset.ok, true);
+  if (matNonOnset.ok) {
+    assert.equal(matNonOnset.haps[1].duration, 2, "non-onset low-cps hap must not clamp subsequent onset hap duration");
+  }
+
+  // 3. Sample controls speed/begin/end/loopBegin/loopEnd/nudge are clamped and shadowed,
+  //    and wrapped sample triggers cap runaway sliceDuration on AudioBufferSourceNode handles.
+  const san = sanitizeStrudelHapValue({
+    s: "bd",
+    speed: 1e-6,
+    begin: -5,
+    end: 1e6,
+    loopBegin: -1,
+    loopEnd: 50,
+    nudge: 1e5,
+  });
+  assert.equal(san.speed, 0.0625);
+  assert.equal(san.begin, 0);
+  assert.equal(san.end, 1);
+  assert.equal(san.loopBegin, 0);
+  assert.equal(san.loopEnd, 1);
+  assert.equal(san.nudge, 2);
+
+  const sanNeg = sanitizeStrudelHapValue({ s: "bd", speed: -1e-6 });
+  assert.equal(sanNeg.speed, -0.0625, "negative speed preserves reverse playback direction");
+  const sanFast = sanitizeStrudelHapValue({ s: "bd", speed: 1000 });
+  assert.equal(sanFast.speed, 64);
+
+  const proto = Object.create(null);
+  proto.speed = 1e-9;
+  proto.end = 1e9;
+  const inherited = Object.create(proto);
+  inherited.s = "bd";
+  const sanInherited = sanitizeStrudelHapValue(inherited);
+  assert.equal(sanInherited.speed, undefined, "prototype-inherited speed must be shadowed");
+  assert.equal(sanInherited.end, undefined, "prototype-inherited end must be shadowed");
+
+  // Sample trigger wrapper caps stop time when pitch transposition stretches sliceDuration > 60s.
+  let cappedStopAt: number | null = null;
+  let sampleStore: Record<string, unknown> = {
+    bd: {
+      data: { type: "sample", samples: ["https://example.test/bd.wav"] },
+      onTrigger: () => ({
+        nodes: { source: [{ buffer: { duration: 1 }, playbackRate: { value: 1e-6 } }] },
+        stop: (endTime: number) => { cappedStopAt = endTime; },
+      }),
+    },
+  };
+  const sm = {
+    lc: 0,
+    get: () => sampleStore,
+    set: (n: Record<string, unknown>) => { sampleStore = n; },
+    setKey: (k: string, v: unknown) => { sampleStore[k] = v; },
+  };
+  hardenSuperdoughSoundMap(sm);
+  (sm.get().bd as { onTrigger: (t: number, v: Record<string, unknown>) => unknown }).onTrigger(10, { s: "bd" });
+  assert.ok(cappedStopAt !== null && cappedStopAt <= 71, `expected sample handle stop <= 71s, got ${cappedStopAt}`);
+});

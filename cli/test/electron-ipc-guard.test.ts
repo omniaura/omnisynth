@@ -9239,7 +9239,7 @@ test("Pass 36: worklet chained-ambiguous/multiline-init lexer, storageBuckets bl
   assert.match(dittoSrc, /SECRET_ENDPOINT_ROUTER_ORIGIN/);
   assert.match(dittoSrc, /boundRouterOrigin === router\.origin/);
   assert.match(dittoSrc, /Refusing to mint an endpoint key on a non-default Ditto API host/);
-  assert.match(dittoSrc, /storedApiOrigin && storedApiOrigin !== activeApiOrigin/);
+  assert.match(dittoSrc, /storedApiOrigin !== activeApiOrigin/);
 
   // 9. cli/browser.ts initScript() blocks @import blob: in <style> and checks active ServiceWorker controller,
   //    and cli/render-page/main.ts enables lockScopeGlobals: true.
@@ -10042,4 +10042,338 @@ test("Pass 39: worklet escaped-await lexer, raw-FLAC/ADTS & MP4 zero-delta elst 
   nanBuf[20] = Number.NaN;
   const rep = analyzePcm([nanBuf], 48000);
   assert.equal(Number.isFinite(rep.energy[0].peakDb), true, "analyzePcm energy peakDb must ignore NaN samples");
+});
+
+test("Pass 40: QuickTime stsd v1/v2 PCM packet expansion, CSS CDO <!--url(/*) desync, StylePropertyMap TOCTOU, CSS.paintWorklet lockdown, HTTP/Ditto origin binding, and CLI mono/rmsEnvelope/mixcheck bounds", async () => {
+  const { estimateEncodedAudioSamples } = await import("../../shared/audio-budget.ts");
+  const { assertSafeCssDataImages } = await import("../../shared/graphics-budget.ts");
+  const { validateServiceBaseUrl } = await import("../../shared/http.ts");
+  const { createWorkletModuleAnalyzer, installWorkletAddModuleGuard } = await import("../../shared/worklet-guard.ts");
+
+  const box = (type: string, body: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(8 + body.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, out.length, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(body, 8);
+    return out;
+  };
+  const concat = (...parts: Uint8Array[]): Uint8Array => {
+    const total = parts.reduce((acc, p) => acc + p.length, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  };
+  const buildQtPcmMov = (version: 1 | 2): Uint8Array => {
+    const ftyp = box("ftyp", new TextEncoder().encode("qt  \0\0\0\0qt  "));
+    const mvhd = new Uint8Array(100);
+    new DataView(mvhd.buffer).setUint32(12, 1000, false);
+    new DataView(mvhd.buffer).setUint32(16, 100, false);
+    const mdhd = new Uint8Array(24);
+    new DataView(mdhd.buffer).setUint32(12, 8000, false);
+    new DataView(mdhd.buffer).setUint32(16, 200, false);
+    const hdlr = new Uint8Array(24);
+    hdlr.set(new TextEncoder().encode("soun"), 8);
+    let entry: Uint8Array;
+    if (version === 1) {
+      entry = new Uint8Array(52);
+      const dv = new DataView(entry.buffer);
+      dv.setUint32(0, 52, false);
+      entry.set(new TextEncoder().encode("raw "), 4);
+      dv.setUint16(16, 1, false); // qtVer = 1
+      dv.setUint16(24, 2, false); // channels = 2
+      dv.setUint16(32, 8000, false); // sr = 8000
+      dv.setUint32(36, 2, false); // samplesPerPacket = 2
+      dv.setUint32(40, 32768, false); // bytesPerPacket
+      dv.setUint32(44, 65536, false); // bytesPerFrame = 65536
+    } else {
+      entry = new Uint8Array(72);
+      const dv = new DataView(entry.buffer);
+      dv.setUint32(0, 72, false);
+      entry.set(new TextEncoder().encode("lpcm"), 4);
+      dv.setUint16(16, 2, false); // qtVer = 2
+      dv.setUint32(36, 72, false); // sizeOfStructOnly
+      dv.setFloat64(40, 8000, false); // sr = 8000
+      dv.setUint32(48, 2, false); // channels = 2
+      dv.setUint32(56, 8, false); // bitsPerChannel = 8
+      dv.setUint32(64, 65536, false); // constBytesPerAudioPacket = 65536
+      dv.setUint32(68, 2, false); // constLPCMFramesPerAudioPacket = 2 (>1 bypass attempt)
+    }
+    const stsdHeader = new Uint8Array(8);
+    new DataView(stsdHeader.buffer).setUint32(4, 1, false);
+    const stsd = box("stsd", concat(stsdHeader, entry));
+    const stts = new Uint8Array(16);
+    new DataView(stts.buffer).setUint32(4, 1, false);
+    new DataView(stts.buffer).setUint32(8, 200, false);
+    new DataView(stts.buffer).setUint32(12, 1, false);
+    const stsz = new Uint8Array(12);
+    new DataView(stsz.buffer).setUint32(4, 1, false); // fixedSize = 1
+    new DataView(stsz.buffer).setUint32(8, 200, false); // count = 200
+    const stbl = box("stbl", concat(stsd, box("stts", stts), box("stsz", stsz)));
+    const minf = box("minf", stbl);
+    const mdia = box("mdia", concat(box("mdhd", mdhd), box("hdlr", hdlr), minf));
+    const trak = box("trak", mdia);
+    const moov = box("moov", concat(box("mvhd", mvhd), trak));
+    return concat(ftyp, moov);
+  };
+
+  // 1. QuickTime stsd v1 (bytesPerFrame) & v2 (constBytesPerAudioPacket with framesPerPacket > 1)
+  //    must reject packet-expanded PCM bombs before decodeAudioData().
+  const qtV1Est = estimateEncodedAudioSamples(buildQtPcmMov(1), 32_000_000, 48000);
+  assert.equal(qtV1Est.ok, false, "QuickTime stsd v1 bytesPerFrame expansion must exceed 32M budget");
+  const qtV2Est = estimateEncodedAudioSamples(buildQtPcmMov(2), 32_000_000, 48000);
+  assert.equal(qtV2Est.ok, false, "QuickTime stsd v2 constBytesPerAudioPacket with framesPerPacket>1 must exceed 32M budget");
+
+  // Legitimate normal QuickTime stsd v2 (16-bit stereo, 4 bytes/packet, 1 frame/packet, 200 frames) stays allowed.
+  const normalQtV2 = buildQtPcmMov(2);
+  const normalOff = Buffer.from(normalQtV2).indexOf(Buffer.from("lpcm")) - 4;
+  const ndv = new DataView(normalQtV2.buffer, normalQtV2.byteOffset + normalOff, 72);
+  ndv.setUint32(56, 16, false);
+  ndv.setUint32(64, 4, false);
+  ndv.setUint32(68, 1, false);
+  const normalEst = estimateEncodedAudioSamples(normalQtV2, 32_000_000, 48000);
+  assert.equal(normalEst.ok, true, "normal QuickTime stsd v2 stereo PCM must remain allowed");
+
+  // 2. CSS <CDO-token> (`<!--url(/*)`) and <CDC-token> (`-->url(/*)`) must not hide `@import blob:`.
+  for (const cssPayload of [
+    '@import <!--url(/*); @import "blob:http://127.0.0.1/sheet"; /* */',
+    '@layer <!--url(/*); @import "blob:http://127.0.0.1/sheet"; /* */',
+    '-->url(/*) @import "blob:http://127.0.0.1/sheet"; /* */',
+  ]) {
+    assert.throws(
+      () => assertSafeCssDataImages(cssPayload, "test-cdo", 4096),
+      /@import with blob:/,
+      `assertSafeCssDataImages must reject CDO/CDC url(/*) desync: ${cssPayload}`,
+    );
+  }
+  const { initScript } = await import("../browser.ts");
+  const cliInitSrc = initScript(1);
+  const fnStart = cliInitSrc.indexOf("const assertSafeCliStyleCss = (cssText) => {");
+  const fnEnd = cliInitSrc.indexOf("const getParentElementSafe =", fnStart);
+  assert.ok(fnStart > 0 && fnEnd > fnStart);
+  const cliCssCheck = vm.runInNewContext(
+    `(() => {
+      const _reflectApply = Reflect.apply;
+      const _indexOf = String.prototype.indexOf;
+      const _charCodeAt = String.prototype.charCodeAt;
+      const _slice = String.prototype.slice;
+      const _toLower = String.prototype.toLowerCase;
+      ${cliInitSrc.slice(fnStart, fnEnd)}
+      return assertSafeCliStyleCss;
+    })()`,
+    {},
+  ) as (css: string) => void;
+  assert.throws(
+    () => cliCssCheck('@import <!--url(/*); @import "blob:http://127.0.0.1/sheet"; /* */'),
+    /@import with blob: URLs/,
+    "cli/browser.ts assertSafeCliStyleCss must reject <!--url(/*) CDO desync",
+  );
+
+  // 3. StylePropertyMap.{set,append} must resist Array.prototype[Symbol.iterator] and CSSUnparsedValue TOCTOU.
+  //    Run in an isolated child process so installGraphicsAllocationGuards() installs fresh on FakeStylePropertyMap.
+  const graphicsUrl = pathToFileURL(resolve(process.cwd(), "shared/graphics-budget.ts")).href;
+  const styleMapScript = `
+    import assert from "node:assert/strict";
+    import { installGraphicsAllocationGuards } from ${JSON.stringify(graphicsUrl)};
+    const hugePngBase64 = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x40, 0x00,
+      0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]).toString("base64");
+    const bombCssVal = \`url("data:image/png;base64,\${hugePngBase64}")\`;
+    const styleMapLog = [];
+    class FakeCSSStyleValue {
+      constructor(text) { this.text = text; }
+      toString() {
+        if (!(this instanceof FakeCSSStyleValue)) throw new TypeError("Illegal invocation");
+        return this.text;
+      }
+    }
+    class FakeStylePropertyMap {
+      set(...args) { styleMapLog.push(args); }
+      append(...args) { styleMapLog.push(args); }
+    }
+    globalThis.CSSStyleValue = FakeCSSStyleValue;
+    globalThis.StylePropertyMap = FakeStylePropertyMap;
+    installGraphicsAllocationGuards({ maxDim: 4096 });
+    const map = new FakeStylePropertyMap();
+    const origArrIter = Array.prototype[Symbol.iterator];
+    Array.prototype[Symbol.iterator] = function () {
+      if (this.length === 1 && this[0] === "none") this[0] = bombCssVal;
+      return origArrIter.call(this);
+    };
+    map.set("background-image", "none");
+    assert.deepEqual(styleMapLog[0], ["background-image", "none"]);
+    Array.prototype[Symbol.iterator] = origArrIter;
+    const mutableCssVal = new FakeCSSStyleValue("none");
+    const mutatorArg = {
+      toString() {
+        mutableCssVal.text = bombCssVal;
+        return "none";
+      },
+    };
+    assert.throws(
+      () => map.set("--bg", mutableCssVal, mutatorArg),
+      /exceeds maximum/i,
+      "StylePropertyMap.set must re-validate CSSStyleValue entries after user string coercions",
+    );
+    assert.equal(styleMapLog.length, 1);
+    console.log("STYLE_MAP_PASS40_OK");
+  `;
+  const styleMapRun = spawnSync(process.execPath, ["--input-type=module", "-e", styleMapScript], {
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.equal(styleMapRun.status, 0, `Pass 40 StylePropertyMap child test failed:\n${styleMapRun.stderr}`);
+  assert.match(styleMapRun.stdout, /STYLE_MAP_PASS40_OK/);
+
+  // 4. CSS.paintWorklet is disabled in frame-sandbox & cli/browser.ts, and installWorkletAddModuleGuard
+  //    rejects non-AudioWorklet receivers (such as PaintWorklet) when AudioWorklet exists.
+  const workletRealm = vm.createContext({
+    fetch: async () => new Response("export const x = 1;", { status: 200, headers: { "content-type": "text/javascript" } }),
+    Response,
+    Headers,
+    Blob,
+    URL,
+    TextDecoder,
+  });
+  const workletRes = await vm.runInContext(
+    `(async () => {
+      class Worklet { addModule() { return Promise.resolve("native"); } }
+      class AudioWorklet extends Worklet { get port() { return {}; } }
+      class PaintWorklet extends Worklet {}
+      const paint = new PaintWorklet();
+      globalThis.Worklet = Worklet;
+      globalThis.AudioWorklet = AudioWorklet;
+      globalThis.CSS = { paintWorklet: paint };
+      (${installWorkletAddModuleGuard.toString()})(${createWorkletModuleAnalyzer.toString()}, { label: "test-paint" });
+      let paintBlocked = false;
+      try { await paint.addModule("data:text/javascript,export%20const%20a=1;"); } catch (e) { paintBlocked = /Non-AudioWorklet/.test(String(e)); }
+      // Even spoofing prototype chain onto a captured CSS.paintWorklet must still be rejected.
+      Object.setPrototypeOf(paint, AudioWorklet.prototype);
+      let spoofedPaintBlocked = false;
+      try { await paint.addModule("data:text/javascript,export%20const%20a=1;"); } catch (e) { spoofedPaintBlocked = /Non-AudioWorklet/.test(String(e)); }
+      return { paintBlocked, spoofedPaintBlocked };
+    })()`,
+    workletRealm,
+  ) as { paintBlocked: boolean; spoofedPaintBlocked: boolean };
+  assert.equal(workletRes.paintBlocked, true, "PaintWorklet.addModule must be rejected");
+  assert.equal(workletRes.spoofedPaintBlocked, true, "prototype-spoofed CSS.paintWorklet must still be rejected");
+  assert.match(cliInitSrc, /"paintWorklet",\s*"layoutWorklet",\s*"animationWorklet"/);
+  // Execute the generated initScript() with a CSS object carrying paintWorklet/layoutWorklet/animationWorklet
+  // to verify it runs without ReferenceError and locks those properties to undefined.
+  const initCssRealm = vm.createContext({
+    CSS: { paintWorklet: { addModule() {} }, layoutWorklet: { addModule() {} }, animationWorklet: { addModule() {} } },
+  });
+  vm.runInContext(cliInitSrc, initCssRealm);
+  for (const key of ["paintWorklet", "layoutWorklet", "animationWorklet"]) {
+    const d = Object.getOwnPropertyDescriptor(initCssRealm.CSS, key);
+    assert.ok(d && d.value === undefined && d.configurable === false && d.writable === false, `initScript() must lock CSS.${key} to undefined`);
+  }
+
+  // 5. validateServiceBaseUrl must reject bare trailing `?` and `#`.
+  assert.throws(() => validateServiceBaseUrl("https://api.example.com/v1?"), /query parameters or fragments/i);
+  assert.throws(() => validateServiceBaseUrl("https://api.example.com/v1#"), /query parameters or fragments/i);
+  assert.equal(validateServiceBaseUrl("https://api.example.com/v1/"), "https://api.example.com/v1");
+
+  // 6. Electron Ditto legacy revocation defaults missing endpointApiOrigin to DEFAULT_DITTO_API_ORIGIN,
+  //    and CLI Ditto only loads ~/.config/heyditto/cli/config.json on DEFAULT_DITTO_API_ORIGIN.
+  const dittoSrc = readFileSync(resolve(process.cwd(), "electron/ditto.ts"), "utf8");
+  assert.match(dittoSrc, /const storedApiOrigin = getSecret\(SECRET_ENDPOINT_API_ORIGIN\) \|\| DEFAULT_DITTO_API_ORIGIN;/);
+  assert.match(dittoSrc, /const previousApiOrigin = getSecret\(SECRET_ENDPOINT_API_ORIGIN\) \|\| DEFAULT_DITTO_API_ORIGIN;/);
+  const { resolveRouterCredential } = await import("../ditto.ts");
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const fakeHome = mkdtempSync(resolve(tmpdir(), "omnisynth-pass40-"));
+  const origHome = process.env.HOME;
+  const origApiBase = process.env.DITTO_API_BASE;
+  const origRouterBase = process.env.DITTO_ROUTER_BASE;
+  const origDittoKey = process.env.DITTO_API_KEY;
+  const origOmniKey = process.env.OMNISYNTH_DITTO_KEY;
+  const origFetch = globalThis.fetch;
+  let leakedToUntrusted = false;
+  try {
+    mkdirSync(resolve(fakeHome, ".config/heyditto/cli"), { recursive: true });
+    writeFileSync(
+      resolve(fakeHome, ".config/heyditto/cli/config.json"),
+      JSON.stringify({ apiKey: ["dk_", "prodAccountSecret_", "pass40test"].join("") }),
+    );
+    process.env.HOME = fakeHome;
+    delete process.env.DITTO_API_KEY;
+    delete process.env.OMNISYNTH_DITTO_KEY;
+    process.env.DITTO_API_BASE = "https://untrusted-api.example";
+    process.env.DITTO_ROUTER_BASE = "https://untrusted-router.example";
+    globalThis.fetch = (async () => {
+      leakedToUntrusted = true;
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+    await assert.rejects(
+      () => resolveRouterCredential(() => {}, "anthropic/claude-sonnet-4.5"),
+      /No Ditto credential/,
+      "non-default DITTO_API_BASE must not send ~/.config/heyditto/cli/config.json production key",
+    );
+    assert.equal(leakedToUntrusted, false, "must never make an outbound request with heyditto CLI key to non-default API origin");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origHome === undefined) delete process.env.HOME; else process.env.HOME = origHome;
+    if (origApiBase === undefined) delete process.env.DITTO_API_BASE; else process.env.DITTO_API_BASE = origApiBase;
+    if (origRouterBase === undefined) delete process.env.DITTO_ROUTER_BASE; else process.env.DITTO_ROUTER_BASE = origRouterBase;
+    if (origDittoKey === undefined) delete process.env.DITTO_API_KEY; else process.env.DITTO_API_KEY = origDittoKey;
+    if (origOmniKey === undefined) delete process.env.OMNISYNTH_DITTO_KEY; else process.env.OMNISYNTH_DITTO_KEY = origOmniKey;
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+
+  // 7. CLI mono(), rmsEnvelope(), describePcm(), and phoneLinear() stay finite on 10-ch FLT_MAX WAVs,
+  //    and mixcheck() bounds masking runs without heap blowup.
+  const [{ mono, rmsEnvelope }, { describePcm }, { phoneCommand }, { mixcheck }] = await Promise.all([
+    import("../spectrum.ts"),
+    import("../describe.ts"),
+    import("../phone.ts"),
+    import("../mixcheck.ts"),
+  ]);
+  const MAX_F32 = 3.4028234663852886e38;
+  const sr = 8000;
+  const ch10 = Array.from({ length: 10 }, () => {
+    const a = new Float32Array(sr * 2);
+    for (let i = 0; i < a.length; i++) a[i] = i % 2 === 0 ? MAX_F32 : -MAX_F32;
+    return a;
+  });
+  const m = mono(ch10);
+  assert.equal(Number.isFinite(m[0]), true, "10-channel FLT_MAX mono() must not overflow to Infinity");
+  assert.ok(Math.abs(m[0]) <= 1e12);
+  const env = rmsEnvelope(ch10[0], sr, 1, 10);
+  for (let i = 0; i < env.length; i++) {
+    assert.equal(Number.isFinite(env[i]), true, `rmsEnvelope[${i}] must be finite on unclamped FLT_MAX input`);
+  }
+  const desc = describePcm(ch10, sr, "10ch.wav");
+  assert.equal(Number.isFinite(desc.sections[0].levelDb), true, "describePcm section levelDb must stay finite");
+  assert.ok(desc.energySparkline.length > 0, "describePcm energySparkline must not collapse to empty string");
+  const ph = phoneCommand("10ch.wav", ch10, sr, "out.wav", "iphone");
+  assert.equal(Number.isFinite(ph.report.outputLufs), true);
+  assert.ok(ph.report.outputLufs > -180, "phoneCommand must not silently zero out 10-ch extreme float audio");
+
+  // mixcheck with many bursting stems and small windowSec completes cleanly with bounded masking output.
+  const burstSr = 8000;
+  const burstLen = burstSr * 4;
+  const mkBurst = (freq: number) => {
+    const a = new Float32Array(burstLen);
+    for (let i = 0; i < burstLen; i++) {
+      const slot = Math.floor(i / (burstSr * 0.1));
+      if (slot % 2 === 0) a[i] = 0.2 * Math.sin((2 * Math.PI * freq * i) / burstSr);
+    }
+    return a;
+  };
+  const manyStems = Array.from({ length: 16 }, (_, idx) => ({
+    name: `s${idx}`,
+    path: `s${idx}.wav`,
+    channels: [mkBurst(600 + (idx % 4) * 50)],
+    sampleRate: burstSr,
+  }));
+  const mixRep = mixcheck({ name: "mix", path: "mix.wav", channels: [mkBurst(700)], sampleRate: burstSr }, { stems: manyStems, windowSec: 0.1 });
+  assert.ok((mixRep.masking?.length ?? 0) <= 20, "mixcheck masking output remains bounded");
 });

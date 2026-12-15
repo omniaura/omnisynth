@@ -2001,8 +2001,27 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     original: EventListenerOrEventListenerObject;
     wrapped: EventListener;
     capture: boolean;
+    signal?: AbortSignal;
+    onAbort?: EventListener;
   }
   const activeListeners = new _Set<ListenerEntry>();
+  const abortSignalAbortedGet =
+    typeof target.AbortSignal === "function"
+      ? _ObjectGetOwnPropertyDescriptor(
+          (target.AbortSignal as { prototype?: Record<string, unknown> }).prototype ?? {},
+          "aborted",
+        )?.get
+      : undefined;
+  const isSignalAborted = (sig: AbortSignal): boolean => {
+    if (typeof abortSignalAbortedGet === "function") {
+      try {
+        return Boolean(_ReflectApply(abortSignalAbortedGet, sig, []));
+      } catch {
+        /* non-AbortSignal object; let native addEventListener validate it */
+      }
+    }
+    return Boolean((sig as { aborted?: unknown }).aborted);
+  };
 
   const eventTargetCtor = target.EventTarget as { prototype?: Record<string, unknown> } | undefined;
   const etProto = eventTargetCtor?.prototype;
@@ -2024,6 +2043,23 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           options?: boolean | EventListenerOptions,
         ) => void)
       : null;
+
+  const detachAbortCleanup = (entry: ListenerEntry): void => {
+    if (entry.signal && entry.onAbort && origRemove) {
+      try {
+        _ReflectApply(origRemove, entry.signal, ["abort", entry.onAbort, false]);
+      } catch {
+        /* ignore */
+      }
+      entry.signal = undefined;
+      entry.onAbort = undefined;
+    }
+  };
+
+  const untrackEntry = (entry: ListenerEntry): void => {
+    _ReflectApply(_SetDelete, activeListeners, [entry]);
+    detachAbortCleanup(entry);
+  };
 
   const extractCapture = (options: unknown): boolean => {
     if (typeof options === "boolean") return options;
@@ -2167,7 +2203,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
             original: typedListener,
             wrapped: (ev: Event) => {
               if (ownerEpoch !== epoch) {
-                _ReflectApply(_SetDelete, activeListeners, [entry]);
+                untrackEntry(entry);
                 try {
                   _ReflectApply(origRemove, receiver, [typeStr, entry.wrapped, capture]);
                 } catch {
@@ -2176,7 +2212,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
                 return;
               }
               if (once) {
-                _ReflectApply(_SetDelete, activeListeners, [entry]);
+                untrackEntry(entry);
               }
               if (typeof typedListener === "function") {
                 _ReflectApply(typedListener, receiver, [ev]);
@@ -2190,7 +2226,25 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
             capture,
           };
           _ReflectApply(origAdd, receiver, [typeStr, entry.wrapped, safeOptions]);
+          // If the caller supplied an AbortSignal that was already aborted, the platform did not
+          // register the listener; skip tracking so aborted registrations never consume the budget.
+          if (signal && isSignalAborted(signal)) {
+            return;
+          }
           _ReflectApply(_SetAdd, activeListeners, [entry]);
+          if (signal) {
+            const onAbort: EventListener = () => {
+              untrackEntry(entry);
+            };
+            entry.signal = signal;
+            entry.onAbort = onAbort;
+            try {
+              _ReflectApply(origAdd, signal, ["abort", onAbort, { once: true }]);
+            } catch {
+              entry.signal = undefined;
+              entry.onAbort = undefined;
+            }
+          }
         },
       });
     }
@@ -2212,7 +2266,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           if (this && typeof this === "object" && (typeof listener === "function" || (typeof listener === "object" && listener !== null))) {
             const entry = findEntry(this, typeStr, listener as EventListenerOrEventListenerObject, capture);
             if (entry) {
-              _ReflectApply(_SetDelete, activeListeners, [entry]);
+              untrackEntry(entry);
               return _ReflectApply(origRemove, this, [typeStr, entry.wrapped, capture]);
             }
           }
@@ -2258,6 +2312,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         const step = _ReflectApply(_SetIterNext, iter, []) as IteratorResult<ListenerEntry>;
         if (step.done) break;
         const entry = step.value;
+        detachAbortCleanup(entry);
         if (origRemove) {
           try {
             _ReflectApply(origRemove, entry.receiver, [entry.type, entry.wrapped, entry.capture]);

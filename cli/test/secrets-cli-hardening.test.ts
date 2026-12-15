@@ -1077,11 +1077,15 @@ test("Pass 42: validateGeminiBase rejects bare ?/#, sanitizedChildEnv scans long
   const envOut = sanitizedChildEnv({
     CLEAN: "https://example.com/path?email=user@example.com",
     LEAK_PAIR: "postgres://admin:s3cr3t@db.internal:5432/app",
+    LEAK_HASH_PASS: "postgres://admin:s3cr3t#x@db.internal/app",
+    LEAK_QUERY_USER: "https://ghp_token?x@github.com/org",
     LEAK_USER: "https://ghp_token@github.com/org/repo.git",
     LONG: "a".repeat(80_000),
   });
   assert.equal(envOut.CLEAN, "https://example.com/path?email=user@example.com");
   assert.equal("LEAK_PAIR" in envOut, false);
+  assert.equal("LEAK_HASH_PASS" in envOut, false);
+  assert.equal("LEAK_QUERY_USER" in envOut, false);
   assert.equal("LEAK_USER" in envOut, false);
   assert.equal(envOut.LONG?.length, 80_000);
   const t0 = performance.now();

@@ -10759,6 +10759,7 @@ test("Pass 42: MP4 esds AOT 5/29 core-AOT validation, SVG namespace/shadowing/le
     const fakeWin = new EventTarget();
     Object.defineProperty(fakeWin, "onmessage", { configurable: true, enumerable: true, get() { return null; }, set() {} });
     fakeWin.EventTarget = EventTarget;
+    fakeWin.AbortSignal = AbortSignal;
     let hostMessages = 0;
     let sketchEvents = 0;
     const listeners = installScopedEventListeners({ target: fakeWin, label: "TestSandbox", maxListeners: 8 });
@@ -10766,6 +10767,15 @@ test("Pass 42: MP4 esds AOT 5/29 core-AOT validation, SVG namespace/shadowing/le
     // Untrusted code cannot register window "message" or assign window.onmessage.
     assert.throws(() => fakeWin.addEventListener("message", () => {}), /message/);
     assert.throws(() => { fakeWin.onmessage = () => {}; }, /onmessage/);
+    // Aborted signals (both pre-aborted and aborted after registration) must release their listener slots.
+    for (let i = 0; i < 12; i++) {
+      const ac = new AbortController();
+      fakeWin.addEventListener("abortable", () => {}, { signal: ac.signal });
+      ac.abort();
+      const preAborted = new AbortController();
+      preAborted.abort();
+      fakeWin.addEventListener("abortable", () => {}, { signal: preAborted.signal });
+    }
     // Untrusted non-message listeners fire within their epoch and are revoked by resetEpoch().
     fakeWin.addEventListener("custom", () => { sketchEvents++; });
     fakeWin.dispatchEvent(new Event("custom"));

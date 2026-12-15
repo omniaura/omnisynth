@@ -1997,6 +1997,8 @@ export interface InstallScopedEventListenersOptions {
   allowAudioNodeEnded?: (receiver: unknown) => boolean;
   /** Snapshot initial `document.head`/`document.body` children on activation and prune untrusted DOM additions on `resetEpoch()`. */
   pruneAddedDomNodes?: boolean;
+  /** Optional predicate; when it returns `false` while active, untrusted `addEventListener` registrations are rejected. */
+  allowUntrustedRegistration?: () => boolean;
 }
 
 const RESETTABLE_EVENT_HANDLER_PROPS: readonly string[] = [
@@ -2041,6 +2043,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const label = opts.label;
   const maxListeners = opts.maxListeners ?? 256;
   const allowAudioNodeEnded = opts.allowAudioNodeEnded;
+  const allowUntrustedRegistration = opts.allowUntrustedRegistration;
   let active = !opts.initialBypass;
   let epoch = 0;
 
@@ -2058,7 +2061,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     _SetSizeGet ? (_ReflectApply(_SetSizeGet, activeListeners, []) as number) : activeListeners.size;
   const pruneAddedDomNodes = Boolean(opts.pruneAddedDomNodes);
   const initialDomNodes = new _WeakSet<object>();
-  let domBaselineCaptured = false;
+  const capturedDomContainers = new _WeakSet<object>();
   const nodeProto =
     typeof target.Node === "function"
       ? ((target.Node as { prototype?: Record<string, unknown> }).prototype ?? null)
@@ -2078,25 +2081,30 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       ? (_ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getAnimations")!.value as (this: unknown) => unknown[])
       : null;
   const captureDomBaseline = (): void => {
-    if (!pruneAddedDomNodes || domBaselineCaptured || !nodeFirstChildGet || !nodeNextSiblingGet) return;
+    if (!pruneAddedDomNodes || !nodeFirstChildGet || !nodeNextSiblingGet) return;
     const doc = target.document && typeof target.document === "object" ? (target.document as Record<string, unknown>) : null;
     if (!doc) return;
-    domBaselineCaptured = true;
     for (const container of [doc.head, doc.body]) {
       if (!container || typeof container !== "object") continue;
+      if (_ReflectApply(_WeakSetHas, capturedDomContainers, [container]) as boolean) continue;
       let child: unknown;
       try {
         child = _ReflectApply(nodeFirstChildGet, container, []);
       } catch {
         continue;
       }
+      let traversedCleanly = true;
       while (child && typeof child === "object") {
         _ReflectApply(_WeakSetAdd, initialDomNodes, [child]);
         try {
           child = _ReflectApply(nodeNextSiblingGet, child, []);
         } catch {
+          traversedCleanly = false;
           break;
         }
+      }
+      if (traversedCleanly) {
+        _ReflectApply(_WeakSetAdd, capturedDomContainers, [container]);
       }
     }
   };
@@ -2372,16 +2380,19 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           if (receiver === target && (typeStr === "message" || typeStr === "messageerror")) {
             throw new _Error(`${label} cannot register window "${typeStr}" listeners.`);
           }
-          if (listener === null || listener === undefined) return;
-          if (typeof listener !== "function" && typeof listener !== "object") {
-            throw new _TypeError("Event listener must be a function or object.");
-          }
           if (typeStr === "ended" && allowAudioNodeEnded && allowAudioNodeEnded(receiver)) {
             return _ReflectApply(origAdd, receiver, [
               typeStr,
               listener as EventListenerOrEventListenerObject,
               options,
             ]);
+          }
+          if (allowUntrustedRegistration && !allowUntrustedRegistration()) {
+            throw new _Error(`${label} cannot register event listeners while a stopped evaluation is settling.`);
+          }
+          if (listener === null || listener === undefined) return;
+          if (typeof listener !== "function" && typeof listener !== "object") {
+            throw new _TypeError("Event listener must be a function or object.");
           }
           if (!receiver || typeof receiver !== "object") {
             return _ReflectApply(origAdd, receiver, [
@@ -2534,9 +2545,11 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         /* ignore */
       }
     }
-    if (pruneAddedDomNodes && domBaselineCaptured && doc && nodeFirstChildGet && nodeNextSiblingGet && nodeRemoveChild) {
+    if (pruneAddedDomNodes && doc && nodeFirstChildGet && nodeNextSiblingGet && nodeRemoveChild) {
       for (const container of [doc.head, doc.body]) {
         if (!container || typeof container !== "object") continue;
+        // Only prune containers whose initial baseline was completely captured.
+        if (!(_ReflectApply(_WeakSetHas, capturedDomContainers, [container]) as boolean)) continue;
         let child: unknown;
         try {
           child = _ReflectApply(nodeFirstChildGet, container, []);

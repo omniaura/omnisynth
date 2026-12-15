@@ -2434,5 +2434,7 @@ test("Pass 43: Strudel blocks getDefaultValue and freezes default channels, scop
   assert.match(mainSrc, /_ReflectApply\(_AudioNodeContextGet,\s*receiver,\s*\[\]\)\s*===\s*hostAudioContext/);
   assert.match(mainSrc, /pruneAddedDomNodes:\s*true/);
   assert.match(mainSrc, /settlingEvalEpoch\s*=\s*activeEvalEpoch;/);
+  assert.match(mainSrc, /allowUntrustedRegistration:\s*\(\)\s*=>\s*!\(settlingEvalEpoch !== null && activeEvalTicket === null\)/);
+  assert.match(mainSrc, /if \(isSettling\) \{\s*scopedListeners\.resetEpoch\(\);\s*closeUntrustedAudioContexts\(\);/);
   assert.match(mainSrc, /const safeDelay = delay === undefined \? 0 : _Number\(delay\);/);
 });

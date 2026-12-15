@@ -10930,6 +10930,46 @@ test("Pass 43: bare addEventListener/body.onmessage/aux-timers/re-entrant delay,
     assert.throws(() => timerTarget.setTimeout(() => {}, evilDelay), /limit exceeded/);
     assert.ok(scheduled <= 4, "re-entrant delay.valueOf() must never schedule more than maxTimers=" + 4 + " (got " + scheduled + ")");
     timers.resetEpoch();
+
+    // Ditto Review regression: activating pruneAddedDomNodes while document.body is null must NOT prune
+    // body content added afterward, while still pruning captured containers (document.head), and
+    // allowUntrustedRegistration must reject listeners while a stopped evaluation is settling.
+    class LateET {
+      constructor() { this._ls = []; }
+      addEventListener(type, fn) { this._ls.push([type, fn]); }
+      removeEventListener(type, fn) { this._ls = this._ls.filter(([t, f]) => t !== type || f !== fn); }
+    }
+    const lateWin = new LateET();
+    const lateHead = new FakeNode("head");
+    const lateBase = new FakeNode("meta");
+    lateHead.appendChild(lateBase);
+    const lateDoc = new FakeDocument();
+    lateDoc.head = lateHead;
+    lateDoc.body = null;
+    lateDoc.documentElement = {};
+    lateWin.EventTarget = LateET;
+    lateWin.Document = FakeDocument;
+    lateWin.Node = FakeNode;
+    lateWin.document = lateDoc;
+    let allowReg = true;
+    const lateListeners = installScopedEventListeners({
+      target: lateWin,
+      label: "LateSandbox",
+      maxListeners: 8,
+      pruneAddedDomNodes: true,
+      allowUntrustedRegistration: () => allowReg,
+    });
+    // Now document.body arrives later with trusted content; head also gets an untrusted child.
+    const lateBody = new FakeNode("body");
+    const trustedChild = new FakeNode("canvas");
+    lateBody.appendChild(trustedChild);
+    lateDoc.body = lateBody;
+    lateHead.appendChild(new FakeNode("style"));
+    lateListeners.resetEpoch();
+    assert.deepEqual(lateBody._children, [trustedChild], "uncaptured body container must never be pruned on resetEpoch");
+    assert.deepEqual(lateHead._children, [lateBase], "captured head container must still prune untrusted additions");
+    allowReg = false;
+    assert.throws(() => lateWin.addEventListener("custom", () => {}), /settling/);
     console.log("PASS43_FRAME_OK");
   `;
   const frameRun = spawnSync(process.execPath, ["--input-type=module", "-e", pass43FrameScript], { encoding: "utf8", timeout: 15000 });

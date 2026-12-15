@@ -131,6 +131,17 @@ installAudioAllocationGuards({
   blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   onAudioContextCreated: (ctx) => {
     if (trackUntrustedAudioContexts && ctx !== hostAudioContext) {
+      if (settlingEvalEpoch !== null && activeEvalTicket === null) {
+        if (_AudioContextClose) {
+          try {
+            const p = _ReflectApply(_AudioContextClose, ctx, []) as Promise<void> | undefined;
+            if (p && typeof p === "object") _ReflectApply(_PromiseCatch, p, [() => {}]);
+          } catch {
+            /* ignore */
+          }
+        }
+        return;
+      }
       _ReflectApply(_SetAdd, untrustedAudioContexts, [ctx]);
     }
   },
@@ -255,6 +266,7 @@ const scopedListeners = installScopedEventListeners({
   maxListeners: 128,
   initialBypass: true,
   pruneAddedDomNodes: true,
+  allowUntrustedRegistration: () => !(settlingEvalEpoch !== null && activeEvalTicket === null),
   allowAudioNodeEnded: (receiver) => {
     if (typeof AudioNode !== "function" || !(receiver instanceof AudioNode)) return false;
     if (!hostAudioContext || !_AudioNodeContextGet) return false;
@@ -689,8 +701,25 @@ function installEvalTimers(): void {
     try {
       handle = _setTimeout(() => {
         _ReflectApply(_MapDelete, evalTimeouts, [handle]);
-        if (ownerEpoch !== evalEpoch && ownerEpoch !== settlingEvalEpoch) return;
-        _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
+        const isSettling = ownerEpoch === settlingEvalEpoch && activeEvalTicket === null;
+        if (ownerEpoch !== evalEpoch && !isSettling) return;
+        try {
+          _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
+        } finally {
+          if (isSettling) {
+            scopedListeners.resetEpoch();
+            closeUntrustedAudioContexts();
+            // Also prune any effects created by immediate async promise continuations resumed by `cb`.
+            _ReflectApply(_PromiseThen, _PromiseResolve(), [
+              () => {
+                if (settlingEvalEpoch === ownerEpoch && activeEvalTicket === null) {
+                  scopedListeners.resetEpoch();
+                  closeUntrustedAudioContexts();
+                }
+              },
+            ]);
+          }
+        }
       }, safeDelay);
     } finally {
       pendingEvalTimeouts--;

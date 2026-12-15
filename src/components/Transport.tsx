@@ -6,6 +6,7 @@ import { strudel } from "../engine/strudel";
 import { NOTE_NAMES, SCALE_NAMES } from "../engine/presets";
 import { exportSongFile, importSongFile, saveSong } from "../lib/songs";
 
+import DittoFiles from "./DittoFiles";
 import TempoControl from "./TempoControl";
 import { projectHistory } from "../lib/history";
 import { editTone } from "../lib/tone-history";
@@ -111,6 +112,7 @@ export default function Transport(props: { onToggleView: () => void }) {
       </div>
 
       <div class="transport-right">
+        <Show when={window.omnisynth?.artifacts}><DittoFiles /></Show>
         <button class="btn-ghost" disabled={!projectHistory.canUndo()} onClick={() => void projectHistory.undo().catch((error) => store.showToast(error.message))} aria-label="Undo" title="Undo" data-testid="undo">↶</button>
         <button class="btn-ghost" disabled={!projectHistory.canRedo()} onClick={() => void projectHistory.redo().catch((error) => store.showToast(error.message))} aria-label="Redo" title="Redo" data-testid="redo">↷</button>
         <button class="btn-ghost" disabled={projectHistory.busy()} onClick={() => { try { saveSong(store.songName() || "Untitled"); } catch { store.showToast("Could not save song (storage unavailable or full)"); } }} title="Save to library">

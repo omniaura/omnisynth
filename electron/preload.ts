@@ -32,6 +32,7 @@ window.addEventListener(
 );
 
 const bridge: OmniSynthBridge = {
+  artifacts: (request) => ipcRenderer.invoke(IPC.artifacts, request),
   updates: {
     subscribe(listener) {
       const changed = (_event: unknown, label: string) => listener(label);

@@ -175,7 +175,13 @@ export interface BridgeGenerateArgs {
   source?: string;
 }
 
+export type ArtifactRequest =
+  | {action:"begin"|"connect"|"logout"|"status"|"list"}
+  | {action:"open"|"revoke";id:string}
+  | {action:"save"|"share";title:string;data:unknown};
+
 export interface OmniSynthBridge {
+  artifacts(request: ArtifactRequest): Promise<unknown>;
   updates: {
     subscribe: (listener: (label: string) => void) => () => void;
     check: () => void;
@@ -237,6 +243,7 @@ export interface OmniSynthBridge {
 }
 
 export const IPC = {
+  artifacts: "artifacts:request",
   updateStatus: "updates:status",
   updateCheck: "updates:check",
   providersDetect: "providers:detect",

@@ -10,6 +10,7 @@
         "@codemirror/state": "^6.5.3",
         "@codemirror/theme-one-dark": "^6.1.3",
         "@codemirror/view": "^6.39.5",
+        "@heyditto/sdk": "github:ditto-assistant/heyditto-sdk#v0.1.0",
         "@strudel/web": "1.3.0",
         "hydra-synth": "^1.4.0",
         "solid-js": "1.9.18",
@@ -169,6 +170,8 @@
     "@esbuild/win32-ia32": ["@esbuild/win32-ia32@0.27.2", "", { "os": "win32", "cpu": "ia32" }, "sha512-Iuws0kxo4yusk7sw70Xa2E2imZU5HoixzxfGCdxwBdhiDgt9vX9VUCBhqcwY7/uh//78A1hMkkROMJq9l27oLQ=="],
 
     "@esbuild/win32-x64": ["@esbuild/win32-x64@0.27.2", "", { "os": "win32", "cpu": "x64" }, "sha512-sRdU18mcKf7F+YgheI/zGf5alZatMUTKj/jNS6l744f9u3WFu4v7twcUI9vu4mknF4Y9aDlblIie0IM+5xxaqQ=="],
+
+    "@heyditto/sdk": ["@heyditto/sdk@github:ditto-assistant/heyditto-sdk#8d15223", {}, "ditto-assistant-heyditto-sdk-8d15223", "sha512-o5wQMe7bkkg2BzIfqUV9Vkr9Mjh4g4nPUVUwHJFURgwHBG2jTugMnJAIzf4z/fISLAle/fqW0Mtt3s7lI4X7fw=="],
 
     "@isaacs/fs-minipass": ["@isaacs/fs-minipass@4.0.1", "", { "dependencies": { "minipass": "^7.0.4" } }, "sha512-wgm9Ehl2jpeqP3zw/7mo3kRHFp5MEDhqAdwy1fTGkHAwnkGOVsgpvQhL8B5n1qlb01jV3n/bI0ZfZp5lWA1k4w=="],
 

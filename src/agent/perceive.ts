@@ -1,3 +1,4 @@
+import { audioPart } from "@heyditto/sdk";
 import type { Attachment, ChatMessage, ChatMessageContent, ProviderId } from "../../shared/ipc";
 import { sanitizeImageMime } from "../../shared/sanitize";
 import { chat, newRequestId } from "./client";
@@ -79,9 +80,8 @@ async function attachmentParts(attachments: Attachment[], sendAudio: boolean): P
         textNotes.push(`Audio "${a.name}" attached (could not decode locally: ${(err as Error).message}).`);
       }
       if (sendAudio) {
-        // input_audio only accepts wav and mp3; other containers keep the local analysis note only.
-        const format = a.mime.includes("wav") ? "wav" : a.mime.includes("mpeg") || a.mime.includes("mp3") ? "mp3" : undefined;
-        if (format) parts.push({ type: "input_audio", input_audio: { data: a.data, format } });
+        const part = audioPart(a.mime, a.data);
+        if (part) parts.push(part);
       }
       } else {
         const text = a.data.length > 6000 ? a.data.slice(0, 6000).replace(/[\uD800-\uDBFF]$/, "") : a.data;

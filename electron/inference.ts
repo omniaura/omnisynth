@@ -1,3 +1,4 @@
+import { createRouter, ROUTER_BASE } from "@heyditto/sdk";
 import { errorMessage } from "../shared/errors";
 import { readBoundedResponseText } from "../shared/http";
 import type { ChatRequest, ChatResponse, ModelInfo, ProviderId } from "../shared/ipc";
@@ -23,8 +24,11 @@ export function cancelChat(requestId: string): void {
   inflight.delete(requestId);
 }
 
-async function post(provider: Awaited<ReturnType<typeof resolveProvider>>, serializedBody: string, signal: AbortSignal): Promise<Response> {
+async function post(id: ProviderId, provider: Awaited<ReturnType<typeof resolveProvider>>, serializedBody: string, signal: AbortSignal): Promise<Response> {
   try {
+    if (id === "ditto" && provider.baseUrl === ROUTER_BASE) {
+      return await createRouter(provider.apiKey ?? "").postSerialized(serializedBody, signal);
+    }
     return await fetch(`${provider.baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
@@ -61,13 +65,13 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
   }
 
   try {
-    let res = await post(provider, serialized, controller.signal);
+    let res = await post(req.provider, provider, serialized, controller.signal);
     let text = await readBoundedResponseText(res, MAX_CHAT_RESPONSE_BYTES);
     // Retry once without sampling params when the model rejects them.
     if (res.status === 400 && /(?:temperature|top_p).{0,80}(?:unsupported|not supported|does not support|not allowed|unrecognized|unknown)|(?:unsupported|not supported|does not support|not allowed|unrecognized|unknown).{0,80}(?:temperature|top_p)/i.test(text) && "temperature" in body) {
       delete body.temperature;
       delete body.top_p;
-      res = await post(provider, JSON.stringify(body), controller.signal);
+      res = await post(req.provider, provider, JSON.stringify(body), controller.signal);
       text = await readBoundedResponseText(res, MAX_CHAT_RESPONSE_BYTES);
     }
     if (!res.ok) {

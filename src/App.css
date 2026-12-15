@@ -439,3 +439,18 @@ kbd { font-family: var(--font-mono); font-size: 10px; opacity: 0.7; margin-left:
 .chat-save-error { padding: 8px 12px; }
 .composer .prompt { flex: none; field-sizing: content; min-height: 82px; max-height: 28vh; overflow-y: auto; }
 .composer > .brief { max-height: 180px; overflow-y: auto; flex: none; }
+
+.feedback {
+  width: min(420px, 90vw);
+  background: var(--bg-panel-solid);
+  color: inherit;
+  border: 1px solid var(--border, #474952);
+  border-radius: 12px;
+  padding: 20px;
+}
+.feedback::backdrop { background: #0009; }
+.feedback h2 { margin: 0 0 16px; }
+.feedback textarea { display: block; margin-top: 8px; width: 100%; resize: vertical; }
+.feedback p { line-height: 1.5; opacity: .8; }
+.feedback footer { display: flex; gap: 8px; margin-top: 16px; }
+.feedback footer button:first-child { margin-right: auto; }

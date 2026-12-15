@@ -235,7 +235,17 @@ let replyOrigin = initialReplyOrigin();
 let lastRejectedCps: number | null = null;
 let tempoOverride: number | undefined;
 let sourceCps = 0.5;
+let allowHostCpsWrite = false;
+let inQueryArcDepth = 0;
 let replHandle: Awaited<ReturnType<typeof initStrudel>> | null = null;
+function setHostCps(value: number): void {
+  allowHostCpsWrite = true;
+  try {
+    replHandle?.scheduler.setCps(value);
+  } finally {
+    allowHostCpsWrite = false;
+  }
+}
 const message = (value: Record<string, unknown>) =>
   _postMessage({ channel: "omnisynth-strudel", token: FRAME_TOKEN, operation: generation, ...value }, replyOrigin);
 const state = () => ({ playing, error, events, cps: replHandle?.scheduler.cps, audioContext: getAudioContext().state });
@@ -317,12 +327,23 @@ function guardLivePattern(pattern: Pattern): Pattern {
         activeSpanBudget = MAX_STRUDEL_CYCLE_EVENTS * 16;
         activeOpBudget = MAX_STRUDEL_CYCLE_EVENTS * 32;
         activeBudgetError = null;
+        inQueryArcDepth++;
         try {
           const rawHaps = _ReflectApply(origQueryArc, this, fwd);
           const budgetErr = activeBudgetError as PatternSafetyError | null;
           if (budgetErr) return trip(budgetErr.message);
-          const ctrlCps = controls && typeof controls._cps === "number" && _isFinite(controls._cps) ? controls._cps : undefined;
-          const activeCps = ctrlCps ?? (replHandle?.scheduler && _isFinite(replHandle.scheduler.cps) ? replHandle.scheduler.cps : 0.5);
+          const ctrlCps =
+            controls && typeof controls._cps === "number" && _isFinite(controls._cps) && controls._cps >= MIN_STRUDEL_CPS
+              ? controls._cps
+              : undefined;
+          const liveCps =
+            replHandle?.scheduler && _isFinite(replHandle.scheduler.cps) && replHandle.scheduler.cps >= MIN_STRUDEL_CPS
+              ? replHandle.scheduler.cps
+              : undefined;
+          const activeCps =
+            ctrlCps !== undefined && liveCps !== undefined
+              ? _MathMin(ctrlCps, liveCps)
+              : (liveCps ?? ctrlCps ?? 0.5);
           const mat = materializeGuardedStrudelHaps(rawHaps, {
             maxHaps: MAX_STRUDEL_CYCLE_EVENTS,
             maxCps: MAX_STRUDEL_CPS,
@@ -358,6 +379,7 @@ function guardLivePattern(pattern: Pattern): Pattern {
           if (err instanceof PatternSafetyError) return trip(err.message);
           throw err;
         } finally {
+          inQueryArcDepth--;
           activeSpanBudget = prevSpan;
           activeOpBudget = prevOp;
           activeBudgetError = prevErr;
@@ -630,9 +652,12 @@ const initialization = initializationRaw.then(async (repl) => {
       enumerable: true,
       get: () => safeCps,
       set: (value: unknown) => {
+        if (!allowHostCpsWrite && (inQueryArcDepth > 0 || inBoundedQuery || tempoOverride !== undefined)) {
+          return;
+        }
         const n = _Number(value);
         if (!_isFinite(n) || n < MIN_STRUDEL_CPS || n > MAX_STRUDEL_CPS) {
-          if (activeEvalTicket !== null && activeEvalTicket === generation) {
+          if (!allowHostCpsWrite && activeEvalTicket !== null && activeEvalTicket === generation) {
             lastRejectedCps = n;
           }
           return;
@@ -650,7 +675,7 @@ void initialization.catch((value) => {
   message({ type: "init-error", error });
 });
 
-function queryBounded(pattern: Pattern): Hap[] {
+function queryBounded(pattern: Pattern, activeCpsOverride?: number, overrideCps?: number): Hap[] {
   const prevSpan = activeSpanBudget;
   const prevOp = activeOpBudget;
   const prevErr = activeBudgetError;
@@ -663,12 +688,17 @@ function queryBounded(pattern: Pattern): Hap[] {
     // Probe a 1/32-cycle slice first so runaway fast()/setcps() patterns are stopped before querying a full cycle.
     const rawProbe = pattern.queryArc(0, 1 / 32);
     if (activeBudgetError) throw activeBudgetError;
-    const probeCps = replHandle?.scheduler && _isFinite(replHandle.scheduler.cps) ? replHandle.scheduler.cps : 0.5;
+    const readSchedCps = () =>
+      replHandle?.scheduler && _isFinite(replHandle.scheduler.cps) && replHandle.scheduler.cps >= MIN_STRUDEL_CPS
+        ? replHandle.scheduler.cps
+        : 0.5;
+    const probeCps = overrideCps ?? activeCpsOverride ?? readSchedCps();
     const probeMat = materializeGuardedStrudelHaps(rawProbe, {
       maxHaps: MAX_STRUDEL_CYCLE_EVENTS,
       maxCps: MAX_STRUDEL_CPS,
       maxDurationSeconds: MAX_STRUDEL_VOICE_DURATION_SECONDS,
       cps: probeCps,
+      overrideCps,
       hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
     });
     if (!probeMat.ok) {
@@ -691,11 +721,13 @@ function queryBounded(pattern: Pattern): Hap[] {
     }
     const rawHaps = pattern.queryArc(0, 1);
     if (activeBudgetError) throw activeBudgetError;
+    const fullCps = overrideCps ?? activeCpsOverride ?? readSchedCps();
     const hapsMat = materializeGuardedStrudelHaps(rawHaps, {
       maxHaps: MAX_STRUDEL_CYCLE_EVENTS,
       maxCps: MAX_STRUDEL_CPS,
       maxDurationSeconds: MAX_STRUDEL_VOICE_DURATION_SECONDS,
-      cps: probeCps,
+      cps: fullCps,
+      overrideCps,
       hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
     });
     if (!hapsMat.ok) {
@@ -781,7 +813,7 @@ window.addEventListener("message", (event) => {
     else if (action === "tempo") {
       if (cps !== null && !validTempo(cps)) throw new _Error("Strudel tempo is outside the scheduler limits.");
       tempoOverride = cps ?? undefined;
-      replHandle?.scheduler.setCps(tempoOverride ?? sourceCps);
+      setHostCps(tempoOverride ?? sourceCps);
     } else if (action === "evaluate") {
       if (typeof code !== "string" || !code.trim() || code.length > 32000) throw new Error("Use 1–32,000 characters of Strudel code.");
       if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
@@ -791,7 +823,9 @@ window.addEventListener("message", (event) => {
       hush();
       playing = false;
       lastRejectedCps = null;
-      replHandle?.scheduler.setCps(0.5);
+      const prevTempoOverride = tempoOverride;
+      tempoOverride = undefined;
+      setHostCps(0.5);
       currentMaxPolyphony = DEFAULT_STRUDEL_POLYPHONY;
       if (capturedSetMaxPolyphony) {
         _ReflectApply(capturedSetMaxPolyphony, undefined, [currentMaxPolyphony]);
@@ -824,6 +858,10 @@ window.addEventListener("message", (event) => {
           }),
         ])) as Pattern | undefined;
       } catch (err) {
+        if (ticket === generation) {
+          tempoOverride = prevTempoOverride;
+          setHostCps(tempoOverride ?? sourceCps);
+        }
         hush();
         playing = false;
         throw err;
@@ -837,28 +875,48 @@ window.addEventListener("message", (event) => {
       if (lastRejectedCps !== null) {
         const badCps = lastRejectedCps;
         lastRejectedCps = null;
-        replHandle?.scheduler.setCps(0.5);
+        tempoOverride = prevTempoOverride;
+        setHostCps(tempoOverride ?? sourceCps);
         hush();
         playing = false;
         throw new _Error(`Pattern tempo exceeds safety limit (cps=${badCps}; maximum ${MAX_STRUDEL_CPS} cps).`);
       }
-      if (error || !guardedPattern || guardedPattern !== pattern || typeof guardedPattern.queryArc !== "function") { hush(); playing = false; throw new _Error(error || "Code did not produce a Strudel pattern."); }
-      sourceCps = replHandle?.scheduler.cps ?? 0.5;
-      tempoOverride = undefined;
+      if (error || !guardedPattern || guardedPattern !== pattern || typeof guardedPattern.queryArc !== "function") {
+        tempoOverride = prevTempoOverride;
+        setHostCps(tempoOverride ?? sourceCps);
+        hush();
+        playing = false;
+        throw new _Error(error || "Code did not produce a Strudel pattern.");
+      }
+      const nextSourceCps = replHandle?.scheduler.cps ?? 0.5;
+      let nextTempoOverride: number | undefined;
       if (cps !== undefined) {
-        if (!validTempo(cps)) throw new _Error("Strudel tempo is outside the scheduler limits.");
-        tempoOverride = cps;
-        replHandle?.scheduler.setCps(cps);
+        if (!validTempo(cps)) {
+          tempoOverride = prevTempoOverride;
+          setHostCps(tempoOverride ?? sourceCps);
+          throw new _Error("Strudel tempo is outside the scheduler limits.");
+        }
+        nextTempoOverride = cps;
       }
       let haps: Hap[];
       try {
-        haps = queryBounded(guardedPattern);
+        haps = queryBounded(guardedPattern, nextTempoOverride ?? nextSourceCps, nextTempoOverride);
       } catch (err) {
+        tempoOverride = prevTempoOverride;
+        setHostCps(tempoOverride ?? sourceCps);
         hush();
         playing = false;
         throw err;
       }
-      if (ticket !== generation) { hush(); playing = false; message({ type: "reply", id, ok: false, error: "Superseded by a newer transport command." }); return; }
+      if (ticket !== generation) {
+        hush();
+        playing = false;
+        message({ type: "reply", id, ok: false, error: "Superseded by a newer transport command." });
+        return;
+      }
+      sourceCps = nextSourceCps;
+      tempoOverride = nextTempoOverride;
+      setHostCps(tempoOverride ?? sourceCps);
       if (replHandle) await replHandle.start();
       if (ticket !== generation) { hush(); playing = false; message({ type: "reply", id, ok: false, error: "Superseded by a newer transport command." }); return; }
       events = haps.length;

@@ -1528,4 +1528,40 @@ describe("importSong validation", () => {
     assert.equal(vRes.ok, false, "validateSong must reject songs exceeding MAX_TOTAL_WORKLETS");
     assert.ok(vRes.errors.some((e) => e.includes("AudioWorklet")), `expected AudioWorklet error, got: ${vRes.errors.join("; ")}`);
   });
+
+  test("Pass 41: parseSteps bounds step.duration and ModMatrix.add normalizes parsed mod.source", async () => {
+    const { ModMatrix } = await import("./modulation.ts");
+    for (const badDur of ["99999999999999m", "64m", "1e9", "0hz", "31s", "0", "foo"]) {
+      assert.throws(
+        () => parseSteps([{ note: "C4", duration: badDur }]),
+        /invalid or out of range/,
+        `parseSteps must reject step duration "${badDur}"`,
+      );
+    }
+    const okSteps = parseSteps([
+      { note: "C4", duration: "16n" },
+      { note: "D4", duration: "4n." },
+      { note: "E4", duration: "2m" },
+      { note: "F4", duration: "0.5s" },
+    ]);
+    assert.equal(okSteps.length, 4);
+
+    // ModMatrix.add must use the parsed ModSource (not discard it) so JSON-string follower sources still validate tracks.
+    let targetVal = 0;
+    const matrix = new ModMatrix(
+      (path: string) => ({ path, get: () => targetVal, set: (v: number) => { targetVal = v; }, min: 0, max: 1 }),
+      () => null,
+    );
+    assert.throws(
+      () =>
+        matrix.add({
+          id: "m1",
+          source: JSON.stringify({ type: "follower", track: "nonexistent" }) as never,
+          target: "t1.volume",
+          depth: 0.5,
+          offset: 0,
+        }),
+      /follower: unknown track "nonexistent"/,
+    );
+  });
 });

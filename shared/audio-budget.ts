@@ -1329,6 +1329,9 @@ function parseEsdsAudioConfig(
   let parsedSr: number | undefined;
   let parsedSamplesPerPacket: number | undefined;
   let parsedStreamParsedMp3 = false;
+  let seenEsDescr = 0;
+  let seenDecConfig = 0;
+  let seenDecSpecific = 0;
 
   const parseAsc = (ascStart: number, ascEnd: number): boolean => {
     const bitLen = (ascEnd - ascStart) * 8;
@@ -1383,10 +1386,28 @@ function parseEsdsAudioConfig(
       // channelConfiguration 0 uses in-stream PCE (hiding true channel count) and >7 is unsupported/ambiguous.
       return false;
     }
-    parsedChannels = chCfg === 7 ? 8 : chCfg;
-    parsedSr = sr;
+    let effCh = aot === 29 && chCfg === 1 ? 2 : chCfg === 7 ? 8 : chCfg;
     // HE-AAC SBR/PS (AOT 5/29) or low base rate (<= 24 kHz, may carry implicit/explicit SBR) can output 2048 samples/frame.
-    parsedSamplesPerPacket = aot === 5 || aot === 29 || sr <= 24000 ? 2048 : 1024;
+    let effSpp = aot === 5 || aot === 29 || sr <= 24000 ? 2048 : 1024;
+    // Backward-compatible explicit SBR/PS sync extensions (0x2b7 / 0x548) follow the 3-bit
+    // GASpecificConfig footer in AudioSpecificConfig. If extra non-zero bits remain beyond
+    // standard 3-bit GASpecificConfig, assume SBR/PS expansion conservatively.
+    if (bitLen > bitPos + 3) {
+      let hasTrailingBits = false;
+      for (let bp = bitPos + 3; bp < bitLen; bp++) {
+        if (((b[ascStart + (bp >> 3)] >> (7 - (bp & 7))) & 1) !== 0) {
+          hasTrailingBits = true;
+          break;
+        }
+      }
+      if (hasTrailingBits) {
+        effSpp = 2048;
+        if (effCh === 1) effCh = 2;
+      }
+    }
+    parsedChannels = _MathMax(parsedChannels ?? 0, effCh);
+    parsedSr = parsedSr !== undefined ? _MathMin(parsedSr, sr) : sr;
+    parsedSamplesPerPacket = _MathMax(parsedSamplesPerPacket ?? 0, effSpp);
     return true;
   };
 
@@ -1401,6 +1422,7 @@ function parseEsdsAudioConfig(
       const bodyStart = sz.next;
       const bodyEnd = _MathMin(lim, bodyStart + sz.len);
       if (tag === 0x03 /* ES_DescrTag */) {
+        if (++seenEsDescr > 1) return false;
         if (bodyStart + 3 > bodyEnd) return false;
         let off = bodyStart + 2;
         const flags = b[off++];
@@ -1413,6 +1435,7 @@ function parseEsdsAudioConfig(
         if (off > bodyEnd) return false;
         if (off < bodyEnd && !scanDescriptors(off, bodyEnd, depth + 1)) return false;
       } else if (tag === 0x04 /* DecoderConfigDescrTag */) {
+        if (++seenDecConfig > 1) return false;
         if (bodyStart + 13 > bodyEnd) return false;
         objectTypeIndication = b[bodyStart];
         if (objectTypeIndication === 0x69 || objectTypeIndication === 0x6b) {
@@ -1434,6 +1457,7 @@ function parseEsdsAudioConfig(
         }
         if (!scanDescriptors(bodyStart + 13, bodyEnd, depth + 1)) return false;
       } else if (tag === 0x05 /* DecSpecificInfoTag */) {
+        if (++seenDecSpecific > 1) return false;
         if (objectTypeIndication === 0x40 || objectTypeIndication === 0x66 || objectTypeIndication === 0x67 || objectTypeIndication === 0x68 || objectTypeIndication === 0) {
           if (!parseAsc(bodyStart, bodyEnd)) return false;
         }
@@ -1634,6 +1658,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     isPcm: boolean;
     isStreamParsedMp3: boolean;
     isStreamParsedAc3: boolean;
+    hasNonStreamParsedCodec: boolean;
     pcmBytesPerSample: number;
     stsdOverflow: boolean;
     stsdInvalid: boolean;
@@ -1794,6 +1819,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           isPcm: false,
           isStreamParsedMp3: false,
           isStreamParsedAc3: false,
+          hasNonStreamParsedCodec: false,
           pcmBytesPerSample: 0,
           stsdOverflow: false,
           stsdInvalid: false,
@@ -1958,6 +1984,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
 
             let codecHasExplicitCh = false;
             let entryHasEsds = false;
+            let entryIsStreamParsedMp3 = false;
             let entryHasAlacConfig = false;
             const scanStsdChildren = (from: number, lim: number, cDepth: number): boolean => {
               if (cDepth > 4) return false;
@@ -1989,7 +2016,10 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   entryHasEsds = true;
                   const esds = parseEsdsAudioConfig(b, cBodyStart, cBodyEnd);
                   if (!esds.ok) return false;
-                  if (esds.isStreamParsedMp3) track.isStreamParsedMp3 = true;
+                  if (esds.isStreamParsedMp3) {
+                    track.isStreamParsedMp3 = true;
+                    entryIsStreamParsedMp3 = true;
+                  }
                   if (esds.channels !== undefined) {
                     track.channels = _MathMax(track.channels, esds.channels);
                     codecHasExplicitCh = true;
@@ -2070,6 +2100,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
 
             if (pcmBps > 0) {
               track.isPcm = true;
+              track.hasNonStreamParsedCodec = true;
               const effBps =
                 qtVer === 2 && qtBitsPerChannel > 0 ? _MathMax(1, _MathFloor(qtBitsPerChannel / 8)) : pcmBps;
               track.pcmBytesPerSample =
@@ -2082,6 +2113,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, effSpp);
             } else if (isMp4a) {
               if (!entryHasEsds) track.isStreamParsedMp3 = true;
+              else if (!entryIsStreamParsedMp3) track.hasNonStreamParsedCodec = true;
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1024);
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
@@ -2089,17 +2121,20 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
               }
             } else if (isOpus) {
+              track.hasNonStreamParsedCodec = true;
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 5760);
               track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 48000) : 48000;
               if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
             } else if (isFlac) {
               track.isFlac = true;
+              track.hasNonStreamParsedCodec = true;
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
                 track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 65535);
                 track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
               }
             } else if (isAlac) {
+              track.hasNonStreamParsedCodec = true;
               if (!entryHasAlacConfig) {
                 track.stsdInvalid = true;
                 break;
@@ -2372,8 +2407,10 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       if (worstFast <= remainingBudget && fromPackets <= remainingBudget) {
         fromStreamBytes = worstFast;
       } else {
+        const exclusiveStreamCodec =
+          !curTrack.hasNonStreamParsedCodec && !(curTrack.isStreamParsedAc3 && curTrack.isStreamParsedMp3);
         const trackRanges =
-          (curTrack.isStreamParsedAc3 && curTrack.isStreamParsedMp3) || totalStreamScannedBytes + curTrack.stszBytes > b.length
+          !exclusiveStreamCodec || totalStreamScannedBytes + curTrack.stszBytes > b.length
             ? null
             : resolveTrackChunkRanges(curTrack);
         if (!trackRanges) {

@@ -1728,8 +1728,16 @@ export function materializeGuardedStrudelHaps(
     return { ok: false, reason: "limit", message: `Pattern exceeds safety limit (maximum ${maxHaps} events).` };
   }
   const out: GuardedStrudelHap[] = [];
-  const initialBaseCps =
+  const rawBaseCps =
     opts.cps !== undefined && _isFinite(opts.cps) && opts.cps >= MIN_STRUDEL_CPS ? opts.cps : undefined;
+  const rawOverrideCps =
+    opts.overrideCps !== undefined && _isFinite(opts.overrideCps) && opts.overrideCps >= MIN_STRUDEL_CPS
+      ? opts.overrideCps
+      : undefined;
+  const initialBaseCps =
+    rawBaseCps !== undefined && rawOverrideCps !== undefined
+      ? _MathMin(rawBaseCps, rawOverrideCps)
+      : (rawOverrideCps ?? rawBaseCps);
   // Track Cyclist's running CPS across haps in this tick: an earlier hap with a lowered `cps`
   // updates `this.cps` before subsequent haps' `hap.duration / this.cps` is computed.
   let runningCps = initialBaseCps;
@@ -1796,17 +1804,19 @@ export function materializeGuardedStrudelHaps(
       } catch {
         return { ok: false, reason: "value", message: "Pattern event value cannot be sanitized." };
       }
-      if (opts.maxCps !== undefined && _ObjectHasOwn(sanitized, "cps") && sanitized.cps !== undefined) {
-        const c = _Number(sanitized.cps);
-        if (!_isFinite(c) || c < MIN_STRUDEL_CPS || c > opts.maxCps) {
-          return {
-            ok: false,
-            reason: "cps",
-            message: `Pattern tempo exceeds safety limit (${MIN_STRUDEL_CPS.toFixed(4)}..${opts.maxCps} cps).`,
-          };
+      if (_ObjectHasOwn(sanitized, "cps") && sanitized.cps !== undefined) {
+        if (opts.maxCps !== undefined) {
+          const c = _Number(sanitized.cps);
+          if (!_isFinite(c) || c < MIN_STRUDEL_CPS || c > opts.maxCps) {
+            return {
+              ok: false,
+              reason: "cps",
+              message: `Pattern tempo exceeds safety limit (${MIN_STRUDEL_CPS.toFixed(4)}..${opts.maxCps} cps).`,
+            };
+          }
+          if (opts.overrideCps === undefined) sanitized.cps = c;
         }
-        if (opts.overrideCps !== undefined) delete sanitized.cps;
-        else sanitized.cps = c;
+        if (opts.overrideCps !== undefined) deleteAndShadow(sanitized, "cps");
       }
       if (_ObjectHasOwn(sanitized, "cps") && typeof sanitized.cps === "number" && _isFinite(sanitized.cps) && sanitized.cps >= MIN_STRUDEL_CPS) {
         nextHapCps = sanitized.cps;

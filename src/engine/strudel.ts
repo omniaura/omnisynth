@@ -27,7 +27,8 @@ function storageSet(key: string, value: string): void {
   }
 }
 
-const [code, setCodeSignal] = createSignal(storageGet("omnisynth.strudel.code") ?? DEFAULT_STRUDEL);
+const savedStrudelCode = storageGet("omnisynth.strudel.code");
+const [code, setCodeSignal] = createSignal(savedStrudelCode ?? DEFAULT_STRUDEL);
 const codeBpm = createRoot(() => createMemo(() => declaredBpm(code())));
 const [selected, setSelected] = createSignal<"tone" | "strudel">(storageGet("omnisynth.music-engine") === "strudel" ? "strudel" : "tone");
 type TempoOverride = { bpm: number; beats: number };
@@ -394,7 +395,7 @@ async function runCode(): Promise<string> {
     if (ticket !== revision) throw new Error("Strudel evaluation was cancelled.");
     const cps = reply?.sourceCps;
     if (typeof cps === "number" && cps >= 1 / 60 && cps <= 32) {
-      const beats = tempo?.beats ?? beatsPerCycle(value, cps);
+      const beats = tempo?.beats ?? beatsPerCycle(value, cps, value === code() ? codeBpm() : undefined);
       setSourceTempo({ code: value, bpm: 60 * cps * beats, beats });
     }
     setStatus((state) => ({ ...state, error: null }));

@@ -182,25 +182,26 @@ export class ModMatrix {
     if (!this.mods.has(mod.id) && this.mods.size >= MAX_MODULATIONS) {
       throw new Error(`modulation limit reached (maximum ${MAX_MODULATIONS})`);
     }
-    parseModSource(mod.source);
-    const handle = this.resolve(mod.target);
-    if (!handle) throw new Error(`unknown parameter "${mod.target}"`);
-    if (mod.source.type === "follower" && !this.followerSource(mod.source.track)) {
-      throw new Error(`follower: unknown track "${mod.source.track}"`);
+    const source = parseModSource(mod.source);
+    const normalized: Modulation = { ...mod, source };
+    const handle = this.resolve(normalized.target);
+    if (!handle) throw new Error(`unknown parameter "${normalized.target}"`);
+    if (normalized.source.type === "follower" && !this.followerSource(normalized.source.track)) {
+      throw new Error(`follower: unknown track "${normalized.source.track}"`);
     }
-    this.remove(mod.id);
-    const live: Live = { mod, phase: 0, shValue: Math.random(), lastStep: -1, smoothed: 0 };
+    this.remove(normalized.id);
+    const live: Live = { mod: normalized, phase: 0, shValue: Math.random(), lastStep: -1, smoothed: 0 };
 
-    if (mod.source.type === "lfo") {
-      const audioRate = handle.signal && audioRateLfo(mod);
+    if (normalized.source.type === "lfo") {
+      const audioRate = handle.signal && audioRateLfo(normalized);
       if (audioRate) this.startAudioLfo(live, handle);
-    } else if (mod.source.type === "follower") {
-      const src = this.followerSource(mod.source.track);
-      if (!src) throw new Error(`follower: unknown track "${mod.source.track}"`);
+    } else if (normalized.source.type === "follower") {
+      const src = this.followerSource(normalized.source.track);
+      if (!src) throw new Error(`follower: unknown track "${normalized.source.track}"`);
       this.attachFollower(live, src);
     }
-    this.mods.set(mod.id, live);
-    return mod;
+    this.mods.set(normalized.id, live);
+    return normalized;
   }
 
   remove(id: string): boolean {

@@ -413,7 +413,22 @@ export function parseSteps(input: unknown, max = MAX_STEPS): Step[] {
         if (typeof o.duration !== "string" || o.duration.length === 0 || o.duration.length > 16) {
           throw new Error('step duration must be a string (1..16 chars) such as "8n"');
         }
-        clean.duration = o.duration;
+        const trimmedDur = o.duration.trim();
+        const musicalMatch = /^([1-9]\d{0,2})([ntm])(\.?)$/.exec(trimmedDur);
+        const secMatch = /^(\d+(?:\.\d+)?)s?$/.exec(trimmedDur);
+        let validDuration = false;
+        if (musicalMatch) {
+          const qty = Number(musicalMatch[1]);
+          const unit = musicalMatch[2];
+          validDuration = unit === "m" ? qty >= 1 && qty <= 16 : qty >= 1 && qty <= 128;
+        } else if (secMatch) {
+          const secs = Number(secMatch[1]);
+          validDuration = Number.isFinite(secs) && secs >= 0.001 && secs <= 30;
+        }
+        if (!validDuration) {
+          throw new Error(`step duration "${o.duration}" is invalid or out of range (use e.g. "16n", "4n.", "2m", or 0.001..30s)`);
+        }
+        clean.duration = trimmedDur;
       }
       if (o.lock !== undefined) {
         if (typeof o.lock !== "boolean") throw new Error("step lock must be a boolean");

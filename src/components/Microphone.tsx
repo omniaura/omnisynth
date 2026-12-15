@@ -56,12 +56,15 @@ export default function Microphone(props: { active: (value: boolean) => void; at
         if (recorder.state !== "inactive") recorder.stop();
         release();
       };
+      const startedAt = Date.now();
       recorder.start();
       setPhase("record");
       setSeconds(0);
       timer = window.setInterval(() => {
-        if (setSeconds(n => n + 1) >= 60) finish?.();
-      }, 1000);
+        const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+        setSeconds(Math.min(60, elapsed));
+        if (elapsed >= 60) finish?.();
+      }, 250);
     } catch (error) { fail(error); }
   }
 

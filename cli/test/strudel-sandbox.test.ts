@@ -2338,3 +2338,51 @@ test("Pass 40: Strudel freezes singleton Patterns & blocks voicing/RNG mutators,
   (sm.get().bd as { onTrigger: (t: number, v: Record<string, unknown>) => unknown }).onTrigger(10, { s: "bd" });
   assert.ok(cappedStopAt !== null && cappedStopAt <= 71, `expected sample handle stop <= 71s, got ${cappedStopAt}`);
 });
+
+test("Pass 41: materializeGuardedStrudelHaps shadows stripped overrideCps and strudel/main blocks queryArc setcps/tempoOverride bypass", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const { spawnSync } = await import("node:child_process");
+
+  // 1. overrideCps must strip and shadow sanitized.cps even without maxCps and even when Object.prototype.cps is polluted.
+  const sandboxUrl = pathToFileURL(resolve(process.cwd(), "shared", "strudel-sandbox.ts")).href;
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+      import assert from "node:assert/strict";
+      import { materializeGuardedStrudelHaps } from ${JSON.stringify(sandboxUrl)};
+      Object.defineProperty(Object.prototype, "cps", { value: 1 / 60, configurable: true, writable: true });
+      const rawHaps = [{ whole: { begin: 0, end: 1024 }, part: { begin: 0, end: 1 }, value: { s: "sine", cps: 32 }, hasOnset: () => true }];
+      const matNoMax = materializeGuardedStrudelHaps(rawHaps, {
+        maxHaps: 64,
+        maxDurationSeconds: 60,
+        cps: 32,
+        overrideCps: 0.5,
+      });
+      assert.equal(matNoMax.ok, true);
+      const val = matNoMax.haps[0].value;
+      assert.equal(Object.hasOwn(val, "cps"), true, "overrideCps must leave an own shadow property when Object.prototype.cps is polluted");
+      assert.equal(val.cps, undefined, "overrideCps must shadow polluted Object.prototype.cps with undefined");
+      assert.ok(matNoMax.haps[0].duration <= 30.0001, "maxDurationSeconds must cap duration against overrideCps=0.5 (<=30 cycles)");
+      console.log("STRUDEL_PASS41_OK");
+      `,
+    ],
+    { encoding: "utf8", timeout: 15000 },
+  );
+  assert.equal(child.status, 0, `Strudel Pass 41 child test failed:\n${child.stderr}`);
+  assert.match(child.stdout, /STRUDEL_PASS41_OK/);
+
+  // 2. strudel/main.ts prevents untrusted scheduler.cps mutations during queryArc / active tempoOverride,
+  //    computes activeCps using min(ctrlCps, liveCps), passes overrideCps into queryBounded, and commits sourceCps after queryBounded.
+  const mainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(mainSrc, /if \(!allowHostCpsWrite && \(inQueryArcDepth > 0 \|\| inBoundedQuery \|\| tempoOverride !== undefined\)\)/);
+  assert.match(mainSrc, /_MathMin\(ctrlCps, liveCps\)/);
+  assert.match(mainSrc, /haps = queryBounded\(guardedPattern, nextTempoOverride \?\? nextSourceCps, nextTempoOverride\);/);
+  const qbIdx = mainSrc.indexOf("haps = queryBounded(guardedPattern,");
+  const commitIdx = mainSrc.indexOf("sourceCps = nextSourceCps;");
+  assert.ok(qbIdx > 0 && commitIdx > qbIdx, "sourceCps must only be committed after queryBounded() succeeds");
+});

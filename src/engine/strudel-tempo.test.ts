@@ -20,4 +20,16 @@ describe("Strudel beat display", () => {
     assert.equal(declaredBpm("note('setcpm(90/3)')"), undefined);
     assert.equal(beatsPerCycle("setcpm(30)", 0.5), 4);
   });
+
+  test("Pass 41: rejects Infinity/out-of-range BPMs and scans adversarial nested JS in linear time", () => {
+    assert.equal(declaredBpm(`setcpm(${"9".repeat(309)}/4)`), undefined);
+    assert.equal(declaredBpm("setcpm(9999/4)"), undefined);
+    assert.equal(declaredBpm("setcpm(10/4)"), undefined);
+    assert.equal(declaredBpm("const BPM = 152 + 1; setcpm(BPM/4)"), undefined);
+    const adversarial = "setcpm(120/4);if(0){" + "[a=".repeat(7990) + "1" + "]".repeat(7990) + "}";
+    const t0 = performance.now();
+    assert.equal(declaredBpm(adversarial), 120);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 2000, `declaredBpm must scan 32 KB adversarial JS in linear time (took ${elapsedMs.toFixed(1)} ms)`);
+  });
 });

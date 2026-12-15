@@ -13,9 +13,11 @@ import Conversation from "./Conversation";
  * Shows the perceived brief (editable) and the orchestrator's tool-call log.
  */
 
-async function fileToAttachment(file: File): Promise<Attachment | null> {
+const MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+
+async function fileToAttachment(file: File, remainingBytes = MAX_TOTAL_ATTACHMENT_BYTES): Promise<Attachment | null> {
   const kind: Attachment["kind"] | null = sanitizeImageMime(file.type) ? "image" : file.type.startsWith("audio/") ? "audio" : file.type.startsWith("text/") || /\.(md|txt|json|lrc)$/i.test(file.name) ? "text" : null;
-  if (!kind || file.size > 50 * 1024 * 1024) return null;
+  if (!kind || file.size > MAX_TOTAL_ATTACHMENT_BYTES || file.size > remainingBytes) return null;
   const mime = sanitizeAttachmentMime(kind, file.type);
   if (!mime) return null;
   const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -98,7 +100,16 @@ export default function Composer() {
       const b = bridge();
       if (b) {
         const picked = await b.files.pick(["image", "audio", "text"]);
-        store.setAttachments([...store.attachments(), ...picked]);
+        const existing = store.attachments();
+        let remaining = Math.max(0, MAX_TOTAL_ATTACHMENT_BYTES - existing.reduce((sum, a) => sum + a.size, 0));
+        const accepted: Attachment[] = [];
+        for (const a of picked) {
+          if (a.size > remaining) continue;
+          remaining -= a.size;
+          accepted.push(a);
+        }
+        if (accepted.length < picked.length) store.showToast("Some files were skipped (total attachments are limited to 50MB)");
+        store.setAttachments([...existing, ...accepted]);
       } else fileInput?.click();
     } catch (err) {
       store.showToast(`Could not attach files: ${String(err)}`);
@@ -110,20 +121,27 @@ export default function Composer() {
     try {
       const list = Array.from(files);
       const b = bridge();
-      // Desktop: the main process reads each dropped file (50 MB cap, type by extension).
-      // A file it doesn't take (e.g. an image with an unusual extension) still gets the
-      // renderer's MIME-based reader, so a mixed drop never silently loses files.
-      // One request for the whole drop, so main reports every skipped file in a single
-      // warning; files main did not take fall back to the renderer's reader.
-      const fromMain: Array<Attachment | null> = b && dropped ? await b.files.readDropped(list).catch(() => list.map(() => null)) : list.map(() => null);
+      const fromMain: Array<Attachment | null> =
+        b && dropped ? await b.files.readDropped(list).catch(() => list.map(() => null)) : list.map(() => null);
+      const existing = store.attachments();
+      let remaining = Math.max(0, MAX_TOTAL_ATTACHMENT_BYTES - existing.reduce((sum, a) => sum + a.size, 0));
       const added: Attachment[] = [];
       for (const [i, file] of list.entries()) {
         // Matched by position, so two dropped files with the same name stay distinct.
-        const attachment = fromMain[i] ?? (await fileToAttachment(file));
-        if (attachment) added.push(attachment);
+        // Always enforce the cumulative 50 MB cap before falling back to fileToAttachment().
+        let attachment = fromMain[i];
+        if (attachment) {
+          if (attachment.size > remaining) continue;
+        } else {
+          attachment = await fileToAttachment(file, remaining);
+        }
+        if (attachment) {
+          remaining = Math.max(0, remaining - attachment.size);
+          added.push(attachment);
+        }
       }
       if (added.length < list.length) store.showToast("Some files were skipped (unsupported type, over the 50MB limit, or unreadable)");
-      store.setAttachments([...store.attachments(), ...added]);
+      store.setAttachments([...existing, ...added]);
     } catch (err) {
       store.showToast(`Could not attach files: ${String(err)}`);
     } finally {
@@ -193,9 +211,11 @@ export default function Composer() {
           + Attach
         </button>
         <Microphone active={setRecording} attach={async file => {
-          const attachment = await fileToAttachment(file);
-          if (!attachment) throw new Error("Invalid recording");
-          store.setAttachments([...store.attachments(), attachment]);
+          const existing = store.attachments();
+          const remaining = Math.max(0, MAX_TOTAL_ATTACHMENT_BYTES - existing.reduce((sum, a) => sum + a.size, 0));
+          const attachment = await fileToAttachment(file, remaining);
+          if (!attachment) throw new Error(file.size > remaining ? "Total attachments are limited to 50MB" : "Invalid recording");
+          store.setAttachments([...existing, attachment]);
           prompt?.focus();
         }} />
         <input ref={fileInput} type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif,audio/*,.txt,.md,.json,.lrc" style={{ display: "none" }} onChange={(e) => e.currentTarget.files && void onFiles(e.currentTarget.files)} />

@@ -1124,6 +1124,408 @@ function hasNestedMarkupInSvgStyle(raw: string): boolean {
   return false;
 }
 
+const MAX_SVG_USE_ELEMENTS = 64;
+const MAX_SVG_USE_EXPANSION = 64;
+const MAX_SVG_FILTERS = 16;
+const MAX_SVG_FILTER_PRIMITIVES = 32;
+const MAX_SVG_BLUR_STD_DEV = 64;
+const MAX_SVG_CONVOLVE_ORDER = 9;
+const MAX_SVG_CONVOLVE_KERNEL = 25;
+const MAX_SVG_MORPHOLOGY_RADIUS = 32;
+const MAX_SVG_TURBULENCE_OCTAVES = 8;
+
+function decodeXmlAttrEntities(raw: string): string {
+  if ((_ReflectApply(_StringIndexOf, raw, ["&"]) as number) < 0) return raw;
+  let out = "";
+  let i = 0;
+  const len = raw.length;
+  while (i < len) {
+    const ch = _ReflectApply(_StringCharCodeAt, raw, [i]) as number;
+    if (ch === 0x26 /* & */) {
+      const semi = _ReflectApply(_StringIndexOf, raw, [";", i + 1]) as number;
+      if (semi > i + 1 && semi - i <= 12) {
+        const ent = _ReflectApply(_StringSlice, raw, [i + 1, semi]) as string;
+        if (ent.length >= 2 && (_ReflectApply(_StringCharCodeAt, ent, [0]) as number) === 0x23 /* # */) {
+          const second = _ReflectApply(_StringCharCodeAt, ent, [1]) as number;
+          const isHex = second === 0x78 /* x */ || second === 0x58 /* X */;
+          const digits = _ReflectApply(_StringSlice, ent, [isHex ? 2 : 1]) as string;
+          const cp = _parseInt(digits, isHex ? 16 : 10);
+          if (_isFinite(cp) && cp >= 1 && cp <= 0x10ffff) {
+            out += _StringFromCodePoint(cp);
+            i = semi + 1;
+            continue;
+          }
+        } else {
+          const lower = _ReflectApply(_StringToLowerCase, ent, []) as string;
+          if (lower === "amp") { out += "&"; i = semi + 1; continue; }
+          if (lower === "lt") { out += "<"; i = semi + 1; continue; }
+          if (lower === "gt") { out += ">"; i = semi + 1; continue; }
+          if (lower === "quot") { out += '"'; i = semi + 1; continue; }
+          if (lower === "apos") { out += "'"; i = semi + 1; continue; }
+        }
+      }
+    }
+    out += _ReflectApply(_StringSlice, raw, [i, i + 1]) as string;
+    i++;
+  }
+  return out;
+}
+
+const SVG_LENGTH_RE = /^\s*[+-]?(\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*(px|pt|pc|in|cm|mm|q|em|rem|%)?\s*$/i;
+const SVG_NUM_TOKEN_RE = /[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/gi;
+
+function parseSvgLengthPx(raw: string): { kind: "px"; value: number } | { kind: "percent"; value: number } | null {
+  const decoded = decodeXmlAttrEntities(raw);
+  const trimmed = _ReflectApply(_StringTrim, decoded, []) as string;
+  if (!trimmed) return null;
+  const m = _ReflectApply(_RegExpExec, SVG_LENGTH_RE, [trimmed]) as RegExpExecArray | null;
+  if (!m) return null;
+  const unit = m[2] ? (_ReflectApply(_StringToLowerCase, m[2], []) as string) : "px";
+  const numStr = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, trimmed, [0, trimmed.length - (m[2] ? m[2].length : 0)]), []) as string;
+  const n = _Number(numStr);
+  if (!_isFinite(n)) return { kind: "px", value: Infinity };
+  const abs = _MathAbs(n);
+  if (unit === "%") return { kind: "percent", value: abs };
+  const scale =
+    unit === "in" ? 96 :
+    unit === "cm" ? 96 / 2.54 :
+    unit === "mm" ? 96 / 25.4 :
+    unit === "pt" ? 96 / 72 :
+    unit === "pc" ? 16 :
+    unit === "q" ? 96 / 101.6 :
+    unit === "em" || unit === "rem" ? 16 :
+    1;
+  return { kind: "px", value: abs * scale };
+}
+
+function parseSvgNumbers(raw: string, maxCount: number): number[] {
+  const decoded = decodeXmlAttrEntities(raw);
+  const out: number[] = [];
+  SVG_NUM_TOKEN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = _ReflectApply(_RegExpExec, SVG_NUM_TOKEN_RE, [decoded]) as RegExpExecArray | null) !== null) {
+    out[out.length] = _Number(m[0]);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false; reason: string } {
+  const len = text.length;
+  let i = 0;
+  let useCount = 0;
+  let filterCount = 0;
+  let filterPrimCount = 0;
+  const openStack: Array<{ tag: string; id: string | null }> = [];
+  const edges = new _Map<string, string[]>();
+  const topUseTargets: string[] = [];
+
+  const isWs = (c: number) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d;
+  const isNameChar = (c: number) =>
+    (c >= 0x41 && c <= 0x5a) ||
+    (c >= 0x61 && c <= 0x7a) ||
+    (c >= 0x30 && c <= 0x39) ||
+    c === 0x2d ||
+    c === 0x5f ||
+    c === 0x3a ||
+    c === 0x2e;
+
+  while (i < len) {
+    const lt = _ReflectApply(_StringIndexOf, text, ["<", i]) as number;
+    if (lt < 0 || lt + 1 >= len) break;
+    const next = _ReflectApply(_StringCharCodeAt, text, [lt + 1]) as number;
+    if (next === 0x21 /* ! */) {
+      if ((_ReflectApply(_StringSlice, text, [lt, lt + 4]) as string) === "<!--") {
+        const end = _ReflectApply(_StringIndexOf, text, ["-->", lt + 4]) as number;
+        i = end < 0 ? len : end + 3;
+      } else if ((_ReflectApply(_StringSlice, text, [lt, lt + 9]) as string) === "<![CDATA[") {
+        const end = _ReflectApply(_StringIndexOf, text, ["]]>", lt + 9]) as number;
+        i = end < 0 ? len : end + 3;
+      } else {
+        const end = _ReflectApply(_StringIndexOf, text, [">", lt + 2]) as number;
+        i = end < 0 ? len : end + 1;
+      }
+      continue;
+    }
+    if (next === 0x3f /* ? */) {
+      const end = _ReflectApply(_StringIndexOf, text, ["?>", lt + 2]) as number;
+      i = end < 0 ? len : end + 2;
+      continue;
+    }
+    const isClose = next === 0x2f /* / */;
+    let p = isClose ? lt + 2 : lt + 1;
+    const nameStart = p;
+    while (p < len && isNameChar(_ReflectApply(_StringCharCodeAt, text, [p]) as number)) p++;
+    if (p === nameStart) {
+      i = lt + 1;
+      continue;
+    }
+    const rawTag = _ReflectApply(_StringSlice, text, [nameStart, p]) as string;
+    const colon = _ReflectApply(_StringLastIndexOf, rawTag, [":"]) as number;
+    const localTag = _ReflectApply(_StringToLowerCase, colon >= 0 ? (_ReflectApply(_StringSlice, rawTag, [colon + 1]) as string) : rawTag, []) as string;
+
+    if (isClose) {
+      const gt = _ReflectApply(_StringIndexOf, text, [">", p]) as number;
+      i = gt < 0 ? len : gt + 1;
+      for (let s = openStack.length - 1; s >= 0; s--) {
+        if (openStack[s].tag === localTag) {
+          openStack.length = s;
+          break;
+        }
+      }
+      continue;
+    }
+
+    // Parse start-tag attributes cleanly, respecting single/double quotes.
+    const attrs = _ObjectCreate(null) as Record<string, string>;
+    let selfClosing = false;
+    while (p < len) {
+      while (p < len && isWs(_ReflectApply(_StringCharCodeAt, text, [p]) as number)) p++;
+      if (p >= len) break;
+      const c = _ReflectApply(_StringCharCodeAt, text, [p]) as number;
+      if (c === 0x3e /* > */) {
+        p++;
+        break;
+      }
+      if (c === 0x2f /* / */) {
+        selfClosing = true;
+        p++;
+        while (p < len && isWs(_ReflectApply(_StringCharCodeAt, text, [p]) as number)) p++;
+        if (p < len && (_ReflectApply(_StringCharCodeAt, text, [p]) as number) === 0x3e) p++;
+        break;
+      }
+      const aStart = p;
+      while (p < len && isNameChar(_ReflectApply(_StringCharCodeAt, text, [p]) as number)) p++;
+      if (p === aStart) {
+        p++;
+        continue;
+      }
+      const rawAttr = _ReflectApply(_StringSlice, text, [aStart, p]) as string;
+      const aColon = _ReflectApply(_StringLastIndexOf, rawAttr, [":"]) as number;
+      const attrName = _ReflectApply(_StringToLowerCase, aColon >= 0 ? (_ReflectApply(_StringSlice, rawAttr, [aColon + 1]) as string) : rawAttr, []) as string;
+      while (p < len && isWs(_ReflectApply(_StringCharCodeAt, text, [p]) as number)) p++;
+      let attrVal = "";
+      if (p < len && (_ReflectApply(_StringCharCodeAt, text, [p]) as number) === 0x3d /* = */) {
+        p++;
+        while (p < len && isWs(_ReflectApply(_StringCharCodeAt, text, [p]) as number)) p++;
+        if (p < len) {
+          const q = _ReflectApply(_StringCharCodeAt, text, [p]) as number;
+          if (q === 0x22 /* " */ || q === 0x27 /* ' */) {
+            p++;
+            const vStart = p;
+            const vEnd = _ReflectApply(_StringIndexOf, text, [q === 0x22 ? '"' : "'", p]) as number;
+            if (vEnd < 0) {
+              attrVal = _ReflectApply(_StringSlice, text, [vStart]) as string;
+              p = len;
+            } else {
+              attrVal = _ReflectApply(_StringSlice, text, [vStart, vEnd]) as string;
+              p = vEnd + 1;
+            }
+          } else {
+            const vStart = p;
+            while (p < len) {
+              const vc = _ReflectApply(_StringCharCodeAt, text, [p]) as number;
+              if (isWs(vc) || vc === 0x3e || vc === 0x2f) break;
+              p++;
+            }
+            attrVal = _ReflectApply(_StringSlice, text, [vStart, p]) as string;
+          }
+        }
+      }
+      if (!(attrName in attrs)) attrs[attrName] = attrVal;
+    }
+    i = p;
+
+    if (localTag === "foreignobject") {
+      return { ok: false, reason: "SVG payload contains disallowed <foreignObject> element" };
+    }
+
+    const elemId = typeof attrs.id === "string" ? (_ReflectApply(_StringTrim, decodeXmlAttrEntities(attrs.id), []) as string) : "";
+
+    if (localTag === "use") {
+      if (++useCount > MAX_SVG_USE_ELEMENTS) {
+        return { ok: false, reason: `SVG payload exceeds maximum <use> element count (${MAX_SVG_USE_ELEMENTS})` };
+      }
+      const rawHref = typeof attrs.href === "string" ? attrs.href : "";
+      const decodedHref = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawHref), []) as string;
+      if (decodedHref.length > 0) {
+        const hashIdx = _ReflectApply(_StringIndexOf, decodedHref, ["#"]) as number;
+        if (hashIdx >= 0) {
+          const targetId = _ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string;
+          if (targetId) {
+            let hasAncestorId = false;
+            for (let s = 0; s < openStack.length; s++) {
+              const ancId = openStack[s].id;
+              if (ancId) {
+                hasAncestorId = true;
+                let list = _ReflectApply(_MapGet, edges, [ancId]) as string[] | undefined;
+                if (!list) {
+                  list = [];
+                  _ReflectApply(_MapSet, edges, [ancId, list]);
+                }
+                list[list.length] = targetId;
+              }
+            }
+            if (elemId) {
+              hasAncestorId = true;
+              let list = _ReflectApply(_MapGet, edges, [elemId]) as string[] | undefined;
+              if (!list) {
+                list = [];
+                _ReflectApply(_MapSet, edges, [elemId, list]);
+              }
+              list[list.length] = targetId;
+            }
+            if (!hasAncestorId) {
+              topUseTargets[topUseTargets.length] = targetId;
+            }
+          }
+        }
+      }
+    } else if (localTag === "svg") {
+      const MAX_SVG_SINGLE_DIM = MAX_SURFACE_DIM * 4;
+      const MAX_SVG_AREA = MAX_SURFACE_DIM * MAX_SURFACE_DIM;
+      const wLen = typeof attrs.width === "string" ? parseSvgLengthPx(attrs.width) : null;
+      const hLen = typeof attrs.height === "string" ? parseSvgLengthPx(attrs.height) : null;
+      const wPx = wLen && wLen.kind === "px" ? wLen.value : null;
+      const hPx = hLen && hLen.kind === "px" ? hLen.value : null;
+      if (
+        (wPx !== null && (!_isFinite(wPx) || wPx > MAX_SVG_SINGLE_DIM)) ||
+        (hPx !== null && (!_isFinite(hPx) || hPx > MAX_SVG_SINGLE_DIM))
+      ) {
+        return { ok: false, reason: `SVG dimensions exceed maximum surface dimension (${MAX_SVG_SINGLE_DIM})` };
+      }
+      if ((wPx !== null || hPx !== null) && (wPx ?? 300) * (hPx ?? 150) > MAX_SVG_AREA) {
+        return { ok: false, reason: "SVG pixel area exceeds maximum surface limit" };
+      }
+      if (typeof attrs.viewbox === "string") {
+        const nums = parseSvgNumbers(attrs.viewbox, 4);
+        if (nums.length >= 4) {
+          const vbW = _MathAbs(nums[2]);
+          const vbH = _MathAbs(nums[3]);
+          if (!_isFinite(vbW) || !_isFinite(vbH) || vbW > MAX_SVG_SINGLE_DIM * 4 || vbH > MAX_SVG_SINGLE_DIM * 4) {
+            return { ok: false, reason: "SVG viewBox exceeds maximum surface dimension" };
+          }
+          if ((wPx === null || hPx === null) && (vbW > MAX_SVG_SINGLE_DIM || vbH > MAX_SVG_SINGLE_DIM || vbW * vbH > MAX_SVG_AREA)) {
+            return { ok: false, reason: "SVG viewBox pixel area exceeds maximum surface limit" };
+          }
+        }
+      }
+    } else if (localTag === "filter") {
+      if (++filterCount > MAX_SVG_FILTERS) {
+        return { ok: false, reason: `SVG payload exceeds maximum <filter> count (${MAX_SVG_FILTERS})` };
+      }
+      for (const dimAttr of ["width", "height"] as const) {
+        if (typeof attrs[dimAttr] === "string") {
+          const parsed = parseSvgLengthPx(attrs[dimAttr]);
+          if (parsed) {
+            if (parsed.kind === "percent" && (!_isFinite(parsed.value) || parsed.value > 400)) {
+              return { ok: false, reason: "SVG <filter> percentage region exceeds safety limit" };
+            }
+            if (parsed.kind === "px" && (!_isFinite(parsed.value) || parsed.value > MAX_SURFACE_DIM)) {
+              return { ok: false, reason: "SVG <filter> pixel region exceeds safety limit" };
+            }
+          }
+        }
+      }
+    } else if ((_ReflectApply(_StringStartsWith, localTag, ["fe"]) as boolean) && localTag.length > 2) {
+      if (++filterPrimCount > MAX_SVG_FILTER_PRIMITIVES) {
+        return { ok: false, reason: `SVG payload exceeds maximum filter primitive count (${MAX_SVG_FILTER_PRIMITIVES})` };
+      }
+      if (localTag === "fegaussianblur" || localTag === "fedropshadow") {
+        if (typeof attrs.stddeviation === "string") {
+          const nums = parseSvgNumbers(attrs.stddeviation, 2);
+          for (let ni = 0; ni < nums.length; ni++) {
+            if (!_isFinite(nums[ni]) || _MathAbs(nums[ni]) > MAX_SVG_BLUR_STD_DEV) {
+              return { ok: false, reason: `SVG <${localTag}> stdDeviation exceeds safety limit (${MAX_SVG_BLUR_STD_DEV})` };
+            }
+          }
+        }
+      } else if (localTag === "feconvolvematrix") {
+        if (typeof attrs.order === "string") {
+          const nums = parseSvgNumbers(attrs.order, 2);
+          const ox = nums.length >= 1 ? _MathAbs(nums[0]) : 3;
+          const oy = nums.length >= 2 ? _MathAbs(nums[1]) : ox;
+          if (!_isFinite(ox) || !_isFinite(oy) || ox > MAX_SVG_CONVOLVE_ORDER || oy > MAX_SVG_CONVOLVE_ORDER || ox * oy > MAX_SVG_CONVOLVE_KERNEL) {
+            return { ok: false, reason: "SVG <feConvolveMatrix> order exceeds safety limit" };
+          }
+        }
+      } else if (localTag === "femorphology") {
+        if (typeof attrs.radius === "string") {
+          const nums = parseSvgNumbers(attrs.radius, 2);
+          for (let ni = 0; ni < nums.length; ni++) {
+            if (!_isFinite(nums[ni]) || _MathAbs(nums[ni]) > MAX_SVG_MORPHOLOGY_RADIUS) {
+              return { ok: false, reason: `SVG <feMorphology> radius exceeds safety limit (${MAX_SVG_MORPHOLOGY_RADIUS})` };
+            }
+          }
+        }
+      } else if (localTag === "feturbulence") {
+        if (typeof attrs.numoctaves === "string") {
+          const nums = parseSvgNumbers(attrs.numoctaves, 1);
+          if (nums.length >= 1 && (!_isFinite(nums[0]) || _MathAbs(nums[0]) > MAX_SVG_TURBULENCE_OCTAVES)) {
+            return { ok: false, reason: `SVG <feTurbulence> numOctaves exceeds safety limit (${MAX_SVG_TURBULENCE_OCTAVES})` };
+          }
+        }
+      }
+    }
+
+    if (!selfClosing) {
+      if (openStack.length >= 512) {
+        return { ok: false, reason: "SVG payload nesting depth exceeds inspection limit (512)" };
+      }
+      openStack[openStack.length] = { tag: localTag, id: elemId || null };
+    }
+  }
+
+  // Evaluate transitive <use> shadow-tree expansion across all referenced IDs (blocks DAG & cyclic bombs).
+  if (useCount > 0) {
+    const memo = new _Map<string, number>();
+    const visiting = new _Set<string>();
+    const evalExpansion = (id: string): number => {
+      if (_ReflectApply(_SetHas, visiting, [id]) as boolean) return -1;
+      const cached = _ReflectApply(_MapGet, memo, [id]) as number | undefined;
+      if (cached !== undefined) return cached;
+      _ReflectApply(_SetAdd, visiting, [id]);
+      const targets = _ReflectApply(_MapGet, edges, [id]) as string[] | undefined;
+      let total = 1;
+      if (targets) {
+        for (let ti = 0; ti < targets.length; ti++) {
+          const sub = evalExpansion(targets[ti]);
+          if (sub < 0) return -1;
+          total += sub;
+          if (total > MAX_SVG_USE_EXPANSION) {
+            _ReflectApply(_SetDelete, visiting, [id]);
+            return MAX_SVG_USE_EXPANSION + 1;
+          }
+        }
+      }
+      _ReflectApply(_SetDelete, visiting, [id]);
+      _ReflectApply(_MapSet, memo, [id, total]);
+      return total;
+    };
+    const keyIter = _ReflectApply(_MapKeys, edges, []) as IterableIterator<string>;
+    for (;;) {
+      const step = _ReflectApply(_MapIterNext, keyIter, []) as IteratorResult<string>;
+      if (step.done) break;
+      const count = evalExpansion(step.value);
+      if (count < 0) return { ok: false, reason: "SVG payload contains cyclic <use> reference" };
+      if (count > MAX_SVG_USE_EXPANSION) {
+        return { ok: false, reason: `SVG payload exceeds maximum <use> expansion limit (${MAX_SVG_USE_EXPANSION})` };
+      }
+    }
+    let totalTopExpanded = 0;
+    for (let ti = 0; ti < topUseTargets.length; ti++) {
+      const count = evalExpansion(topUseTargets[ti]);
+      if (count < 0) return { ok: false, reason: "SVG payload contains cyclic <use> reference" };
+      totalTopExpanded += count;
+      if (totalTopExpanded > MAX_SVG_USE_EXPANSION) {
+        return { ok: false, reason: `SVG payload exceeds maximum <use> expansion limit (${MAX_SVG_USE_EXPANSION})` };
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
 function inspectDecodedSvgText(text: string): { ok: true } | { ok: false; reason: string } {
   // Reject U+001B (ESC) which is forbidden in XML 1.0 and introduces stateful ISO-2022 escape sequences.
   if ((_ReflectApply(_StringIndexOf, text, ["\u001b"]) as number) >= 0) {
@@ -1151,7 +1553,7 @@ function inspectDecodedSvgText(text: string): { ok: true } | { ok: false; reason
       return { ok: false, reason: "SVG payload contains embedded data: URL" };
     }
   }
-  return { ok: true };
+  return inspectSvgComplexityAndBounds(stripped);
 }
 
 /**
@@ -3098,6 +3500,80 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   const origCanvasWidthGet = origCanvasWidthDesc?.get;
   const origCanvasHeightGet = origCanvasHeightDesc?.get;
   const transferredCanvases = new _WeakSet<object>();
+  const drawingBufferTokens = new _WeakMap<object, object>();
+  const drawingBufferMeta = new _WeakMap<object, { antialias: boolean; depthOrStencil: boolean }>();
+  type CanvasBackingInfo = {
+    colorBpp: number;
+    webglBpp: number;
+    webglToken: object | null;
+    antialias: boolean;
+    depthOrStencil: boolean;
+  };
+  const canvasContextInfo = new _WeakMap<object, CanvasBackingInfo>();
+
+  const computeCanvasBackingInfo = (
+    contextId: string,
+    cleanOpts: unknown,
+    existing: CanvasBackingInfo | undefined,
+  ): CanvasBackingInfo => {
+    // Per HTML Canvas spec, once a canvas creates a context, subsequent getContext() calls return
+    // the same context with its original creation attributes; never allow downgrading tracked BPP.
+    if (existing) return existing;
+    const lowerId = _ReflectApply(_StringToLowerCase, contextId, []) as string;
+    const rec = cleanOpts && typeof cleanOpts === "object" ? (cleanOpts as Record<string, unknown>) : null;
+    const pixelFormat = typeof rec?.pixelFormat === "string"
+      ? (_ReflectApply(_StringToLowerCase, rec.pixelFormat, []) as string)
+      : "";
+    const colorBpp = pixelFormat === "float16" ? 8 : 4;
+    const isWebgl =
+      lowerId === "webgl" ||
+      lowerId === "webgl2" ||
+      lowerId === "experimental-webgl" ||
+      lowerId === "webgl-experimental";
+    if (!isWebgl) {
+      return { colorBpp, webglBpp: 0, webglToken: null, antialias: false, depthOrStencil: false };
+    }
+    const antialias = rec?.antialias !== false;
+    const depth = rec?.depth !== false;
+    const stencil = rec?.stencil === true;
+    const depthOrStencil = depth || stencil;
+    const samples = antialias ? 4 : 1;
+    // Account for MSAA color + resolve buffer + depth/stencil attachment VRAM on default WebGL drawing buffers.
+    const webglBpp = colorBpp * samples + (antialias ? colorBpp : 0) + (depthOrStencil ? 4 * samples : 0);
+    return { colorBpp, webglBpp, webglToken: _ObjectCreate(null) as object, antialias, depthOrStencil };
+  };
+
+  const prepareCanvasBackingUpdate = (
+    canvas: object,
+    w: number,
+    h: number,
+    label: string,
+    infoOverride?: CanvasBackingInfo,
+  ) => {
+    const info = infoOverride ?? (_ReflectApply(_WeakMapGet, canvasContextInfo, [canvas]) as CanvasBackingInfo | undefined);
+    const colorBpp = info?.colorBpp ?? 4;
+    const pixels = _isFinite(w) && _isFinite(h) && w > 0 && h > 0 ? w * h : 0;
+    const gfxUpdate = graphicsBudget.prepareObjectUpdate(canvas, pixels * colorBpp, label);
+    if (!info || info.webglBpp <= 0 || !info.webglToken) {
+      return gfxUpdate;
+    }
+    try {
+      const glUpdate = webglBudget.prepareObjectUpdate(info.webglToken, pixels * info.webglBpp, `${label} WebGL drawingBuffer`);
+      return {
+        commit() {
+          gfxUpdate.commit();
+          glUpdate.commit();
+        },
+        rollback() {
+          glUpdate.rollback();
+          gfxUpdate.rollback();
+        },
+      };
+    } catch (err) {
+      gfxUpdate.rollback();
+      throw err;
+    }
+  };
 
   const capCanvasDimensionAccessor = (
     proto: object | undefined,
@@ -3126,8 +3602,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         const otherRaw = otherGet ? _Number(_ReflectApply(otherGet, this, [])) : 1;
         const other = _isFinite(otherRaw) && otherRaw > 0 ? otherRaw : 1;
-        const bytes = clamped * other * 4;
-        const update = graphicsBudget.prepareObjectUpdate(this, bytes, label);
+        const update = prepareCanvasBackingUpdate(this, clamped, other, label);
         try {
           _ReflectApply(origSet, this, [clamped]);
           update.commit();
@@ -3180,16 +3655,31 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           // Coerce contextId and context attributes BEFORE reserving budget so hostile option
           // getters cannot re-enter canvas resizing between prepareObjectUpdate() and commit().
           const fwd: unknown[] = [];
-          if (args.length >= 1) fwd[0] = _String(args[0]);
+          const contextId = args.length >= 1 ? _String(args[0]) : "";
+          if (args.length >= 1) fwd[0] = contextId;
           if (args.length >= 2) fwd[1] = sanitizeContextOptions(args[1]);
+          const existingInfo = _ReflectApply(_WeakMapGet, canvasContextInfo, [this]) as CanvasBackingInfo | undefined;
+          const nextInfo = computeCanvasBackingInfo(contextId, fwd[1], existingInfo);
           const curW = _Number(_ReflectApply(origCanvasWidthGet, this, []));
           const curH = _Number(_ReflectApply(origCanvasHeightGet, this, []));
-          const bytes = _isFinite(curW) && _isFinite(curH) && curW > 0 && curH > 0 ? curW * curH * 4 : 0;
-          const update = graphicsBudget.prepareObjectUpdate(this, bytes, "HTMLCanvasElement");
+          const update = prepareCanvasBackingUpdate(this, curW, curH, "HTMLCanvasElement", nextInfo);
           try {
             const ctx = _ReflectApply(origGetContext, this, fwd);
-            if (ctx) update.commit();
-            else update.rollback();
+            if (ctx) {
+              if (!existingInfo) {
+                _ReflectApply(_WeakMapSet, canvasContextInfo, [this, nextInfo]);
+              }
+              if (nextInfo.webglToken && typeof ctx === "object") {
+                _ReflectApply(_WeakMapSet, drawingBufferTokens, [ctx as object, nextInfo.webglToken]);
+                _ReflectApply(_WeakMapSet, drawingBufferMeta, [
+                  ctx as object,
+                  { antialias: nextInfo.antialias, depthOrStencil: nextInfo.depthOrStencil },
+                ]);
+              }
+              update.commit();
+            } else {
+              update.rollback();
+            }
             return ctx;
           } catch (err) {
             update.rollback();
@@ -3262,7 +3752,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const curH = _Number(_ReflectApply(origCanvasHeightGet, canvas, []));
     const w = lower === "width" ? (_isFinite(nextDim) ? nextDim : 300) : _isFinite(curW) ? curW : 300;
     const h = lower === "height" ? (_isFinite(nextDim) ? nextDim : 150) : _isFinite(curH) ? curH : 150;
-    return graphicsBudget.prepareObjectUpdate(canvas, _MathMax(0, w * h * 4), "HTMLCanvasElement");
+    return prepareCanvasBackingUpdate(canvas, _MathMax(0, w), _MathMax(0, h), "HTMLCanvasElement");
   };
 
   const NativeOffscreenCanvas = typeof OffscreenCanvas !== "undefined" ? OffscreenCanvas : undefined;
@@ -3294,16 +3784,31 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         enumerable: ocGcDesc.enumerable ?? true,
         value(this: OffscreenCanvas, ...args: unknown[]) {
           const fwd: unknown[] = [];
-          if (args.length >= 1) fwd[0] = _String(args[0]);
+          const contextId = args.length >= 1 ? _String(args[0]) : "";
+          if (args.length >= 1) fwd[0] = contextId;
           if (args.length >= 2) fwd[1] = sanitizeContextOptions(args[1]);
+          const existingInfo = _ReflectApply(_WeakMapGet, canvasContextInfo, [this]) as CanvasBackingInfo | undefined;
+          const nextInfo = computeCanvasBackingInfo(contextId, fwd[1], existingInfo);
           const curW = _Number(_ReflectApply(origOffscreenWidthGet, this, []));
           const curH = _Number(_ReflectApply(origOffscreenHeightGet, this, []));
-          const bytes = _isFinite(curW) && _isFinite(curH) && curW > 0 && curH > 0 ? curW * curH * 4 : 0;
-          const update = graphicsBudget.prepareObjectUpdate(this, bytes, "OffscreenCanvas");
+          const update = prepareCanvasBackingUpdate(this, curW, curH, "OffscreenCanvas", nextInfo);
           try {
             const ctx = _ReflectApply(origOcGetContext, this, fwd);
-            if (ctx) update.commit();
-            else update.rollback();
+            if (ctx) {
+              if (!existingInfo) {
+                _ReflectApply(_WeakMapSet, canvasContextInfo, [this, nextInfo]);
+              }
+              if (nextInfo.webglToken && typeof ctx === "object") {
+                _ReflectApply(_WeakMapSet, drawingBufferTokens, [ctx as object, nextInfo.webglToken]);
+                _ReflectApply(_WeakMapSet, drawingBufferMeta, [
+                  ctx as object,
+                  { antialias: nextInfo.antialias, depthOrStencil: nextInfo.depthOrStencil },
+                ]);
+              }
+              update.commit();
+            } else {
+              update.rollback();
+            }
             return ctx;
           } catch (err) {
             update.rollback();
@@ -8186,7 +8691,6 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   const resourceOwner = new _WeakMap<object, object>();
   const vaoExtOwner = new _WeakMap<object, object>();
   const multiviewExtOwner = new _WeakMap<object, object>();
-  const drawingBufferTokens = new _WeakMap<object, object>();
   const containerSlots = new _WeakMap<object, Map<string, object>>();
   const containerWeakRef = new _WeakMap<object, WeakRef<object>>();
   const resourceRetainers = new _WeakMap<object, Set<WeakRef<object>>>();
@@ -9377,7 +9881,22 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (w > maxDim || h > maxDim || w < 0 || h < 0) {
           throw new _RangeError(`WebGL drawingBufferStorage (${w}x${h}) exceeds maximum dimension ${maxDim}.`);
         }
-        const bytes = w * h * webglBytesPerPixel(sizedFormat);
+        const colorBpp = webglBytesPerPixel(sizedFormat);
+        const colorBytes = w * h * colorBpp;
+        if (!_isFinite(colorBytes) || colorBytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
+          throw new _RangeError(`WebGL drawingBufferStorage allocation (${colorBytes} bytes) exceeds per-surface limit.`);
+        }
+        const meta =
+          this && typeof this === "object"
+            ? (_ReflectApply(_WeakMapGet, drawingBufferMeta, [this as object]) as
+                | { antialias: boolean; depthOrStencil: boolean }
+                | undefined)
+            : undefined;
+        const samples = meta?.antialias ? 4 : 1;
+        const effBpp = meta
+          ? colorBpp * samples + (meta.antialias ? colorBpp : 0) + (meta.depthOrStencil ? 4 * samples : 0)
+          : colorBpp;
+        const bytes = w * h * effBpp;
         if (!_isFinite(bytes) || bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
           throw new _RangeError(`WebGL drawingBufferStorage allocation (${bytes} bytes) exceeds per-surface limit.`);
         }

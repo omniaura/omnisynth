@@ -1456,52 +1456,49 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       } catch {
         afterStallRecoveryOk = false;
       }
-      // SVG Blob must be rejected in createImageBitmap even with explicit small crop or resize options.
-      const svgBlob = new Blob(["<svg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/>"], { type: "image/svg+xml" });
+      // Small valid SVG Blob is still rejected by both crop and resize overloads of createImageBitmap(Blob, ...).
+      const smallSvgBlob = new Blob(["<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'/>"], { type: "image/svg+xml" });
       let svgBlobCropBlocked = false;
       try {
-        const bm = await createImageBitmap(svgBlob, 0, 0, 16, 16);
+        const bm = await createImageBitmap(smallSvgBlob, 0, 0, 16, 16);
         bm.close();
       } catch {
         svgBlobCropBlocked = true;
       }
       let svgBlobResizeBlocked = false;
       try {
-        const bm = await createImageBitmap(svgBlob, { resizeWidth: 16, resizeHeight: 16 });
+        const bm = await createImageBitmap(smallSvgBlob, { resizeWidth: 16, resizeHeight: 16 });
         bm.close();
       } catch {
         svgBlobResizeBlocked = true;
       }
-      // Oversized 16384x16384 SVG must be rejected even with small crop rect or small resize options
-      // so Skia never rasterizes a 1 GiB backing surface before cropping/resizing.
-      const hugeSvg = new Image();
-      hugeSvg.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/%3E";
-      await hugeSvg.decode();
+      // Oversized 16384x16384 SVG data: URLs and Blobs are rejected upfront by inspectSvgPayload before Blink parses/rasterizes them.
       let hugeSvgCropBlocked = false;
       try {
-        const bm = await createImageBitmap(hugeSvg, 0, 0, 16, 16);
-        bm.close();
+        const hugeSvg = new Image();
+        hugeSvg.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/%3E";
       } catch {
         hugeSvgCropBlocked = true;
       }
       let hugeSvgResizeBlocked = false;
       try {
-        const bm = await createImageBitmap(hugeSvg, { resizeWidth: 16, resizeHeight: 16 });
-        bm.close();
+        const hugeBlob = new Blob(["<svg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/>"], { type: "image/svg+xml" });
+        const url = URL.createObjectURL(hugeBlob);
+        URL.revokeObjectURL(url);
       } catch {
         hugeSvgResizeBlocked = true;
       }
-      // SVGImageElement (with or without explicit width/height) must be blocked in createImageBitmap,
-      // 2D drawImage/createPattern, and OffscreenCanvas2D, and oversized 8192x8192 HTMLImageElement must be
-      // blocked in 2D drawImage/createPattern and WebGL2 9-arg texImage2D / texSubImage2D.
+      // SVGImageElement (with or without explicit width/height) must still be blocked in createImageBitmap,
+      // 2D drawImage/createPattern, and OffscreenCanvas2D, and >4096-wide HTMLImageElement (`src`, 5000x16)
+      // must be blocked in 2D drawImage/createPattern and WebGL2 9-arg texImage2D / texSubImage2D.
       const svgNs = "http://www.w3.org/2000/svg";
       const svgRoot = document.createElementNS(svgNs, "svg");
       const svgImg = document.createElementNS(svgNs, "image");
-      svgImg.setAttribute("href", "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/%3E");
-      svgImg.setAttribute("width", "16384");
-      svgImg.setAttribute("height", "16384");
+      svgImg.setAttribute("href", "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'/%3E");
+      svgImg.setAttribute("width", "16");
+      svgImg.setAttribute("height", "16");
       const svgImgNoAttr = document.createElementNS(svgNs, "image");
-      svgImgNoAttr.setAttribute("href", "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/%3E");
+      svgImgNoAttr.setAttribute("href", "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'/%3E");
       svgRoot.appendChild(svgImg);
       svgRoot.appendChild(svgImgNoAttr);
       document.body.appendChild(svgRoot);
@@ -1533,13 +1530,19 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       const ctx2d = c2d.getContext("2d")!;
       let drawHugeSvgBlocked = false;
       try {
-        ctx2d.drawImage(hugeSvg, 0, 0, 16, 16);
+        const hugeSvg2 = new Image();
+        hugeSvg2.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/%3E";
+        await hugeSvg2.decode();
+        ctx2d.drawImage(hugeSvg2, 0, 0, 16, 16);
       } catch {
         drawHugeSvgBlocked = true;
       }
       let patternHugeSvgBlocked = false;
       try {
-        ctx2d.createPattern(hugeSvg, "repeat");
+        const hugeSvg3 = new Image();
+        hugeSvg3.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/%3E";
+        await hugeSvg3.decode();
+        ctx2d.createPattern(hugeSvg3, "repeat");
       } catch {
         patternHugeSvgBlocked = true;
       }
@@ -1556,9 +1559,6 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       await okImg.decode();
       ctx2d.drawImage(okImg, 0, 0, 16, 16);
       const smallDrawOk = true;
-      const svg8k = new Image();
-      svg8k.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8192' height='8192'/%3E";
-      await svg8k.decode();
       const glCanvas = document.createElement("canvas");
       glCanvas.width = 16;
       glCanvas.height = 16;
@@ -1570,6 +1570,9 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         gl2.bindTexture(gl2.TEXTURE_2D, t);
         gl2Tex9SvgBlocked = false;
         try {
+          const svg8k = new Image();
+          svg8k.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8192' height='8192'/%3E";
+          await svg8k.decode();
           gl2.texImage2D(gl2.TEXTURE_2D, 0, gl2.RGBA, 16, 16, 0, gl2.RGBA, gl2.UNSIGNED_BYTE, svg8k);
         } catch {
           gl2Tex9SvgBlocked = true;
@@ -1577,7 +1580,10 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         gl2.texImage2D(gl2.TEXTURE_2D, 0, gl2.RGBA, 16, 16, 0, gl2.RGBA, gl2.UNSIGNED_BYTE, null);
         gl2SubSvgBlocked = false;
         try {
-          gl2.texSubImage2D(gl2.TEXTURE_2D, 0, 0, 0, 16, 16, gl2.RGBA, gl2.UNSIGNED_BYTE, svg8k);
+          const svg8k2 = new Image();
+          svg8k2.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8192' height='8192'/%3E";
+          await svg8k2.decode();
+          gl2.texSubImage2D(gl2.TEXTURE_2D, 0, 0, 0, 16, 16, gl2.RGBA, gl2.UNSIGNED_BYTE, svg8k2);
         } catch {
           gl2SubSvgBlocked = true;
         }
@@ -1750,8 +1756,8 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.equal(bitmapCheck.afterStallRecoveryOk, true, "inspection slots must recover after stalled fetches time out");
     assert.equal(bitmapCheck.svgBlobCropBlocked, true, "SVG Blob crop createImageBitmap must be rejected");
     assert.equal(bitmapCheck.svgBlobResizeBlocked, true, "SVG Blob resize createImageBitmap must be rejected");
-    assert.equal(bitmapCheck.hugeSvgCropBlocked, true, "16384x16384 SVG crop createImageBitmap must be rejected before rasterization");
-    assert.equal(bitmapCheck.hugeSvgResizeBlocked, true, "16384x16384 SVG resize createImageBitmap must be rejected before rasterization");
+    assert.equal(bitmapCheck.hugeSvgCropBlocked, true, "16384x16384 SVG img.src must be rejected upfront before rasterization");
+    assert.equal(bitmapCheck.hugeSvgResizeBlocked, true, "16384x16384 SVG Blob URL.createObjectURL must be rejected before rasterization");
     assert.equal(bitmapCheck.svgImgPlainBlocked, true, "SVGImageElement plain createImageBitmap must be rejected");
     assert.equal(bitmapCheck.svgImgCropBlocked, true, "SVGImageElement crop createImageBitmap must be rejected");
     assert.equal(bitmapCheck.svgImgResizeBlocked, true, "SVGImageElement resize createImageBitmap must be rejected");

@@ -1541,13 +1541,19 @@ export class AudioEngine {
       try {
         for (let r = 0; r < ratchet; r++) {
           const t = t0 + (r * slot) / ratchet;
-          const dur = ratchet > 1 ? slot / ratchet / 1.2 : (step.duration ?? (isDrum ? "16n" : "8n"));
+          const rawDur = ratchet > 1 ? slot / ratchet / 1.2 : (step.duration ?? (isDrum ? "16n" : "8n"));
+          const rawDurSec = typeof rawDur === "number" ? rawDur : Tone.Time(rawDur).toSeconds();
+          const dur = Number.isFinite(rawDurSec) ? Math.max(0.005, Math.min(30, rawDurSec)) : 0.25;
           const vel = ratchet > 1 ? velocity * (1 - r * 0.12) : velocity;
           if (isDrum) {
             if (!step.hit && !step.note) return;
             if (isMembrane) synth.triggerAttackRelease?.(step.note ?? "C1", dur, t, vel);
-            else if (isMetal || isNoise) synth.triggerAttackRelease?.(ratchet > 1 ? dur : (step.duration ?? (isMetal ? "32n" : "16n")), t, vel);
-            else synth.triggerAttackRelease?.(step.note ?? "C2", dur, t, vel);
+            else if (isMetal || isNoise) {
+              const drumDurRaw = ratchet > 1 ? dur : (step.duration ?? (isMetal ? "32n" : "16n"));
+              const drumDurSec = typeof drumDurRaw === "number" ? drumDurRaw : Tone.Time(drumDurRaw).toSeconds();
+              const drumDur = Number.isFinite(drumDurSec) ? Math.max(0.005, Math.min(30, drumDurSec)) : 0.125;
+              synth.triggerAttackRelease?.(drumDur, t, vel);
+            } else synth.triggerAttackRelease?.(step.note ?? "C2", dur, t, vel);
           } else if (step.note) {
             synth.triggerAttackRelease?.(step.note, dur, t, vel);
           } else if (step.hit) {

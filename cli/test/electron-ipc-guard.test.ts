@@ -10377,3 +10377,232 @@ test("Pass 40: QuickTime stsd v1/v2 PCM packet expansion, CSS CDO <!--url(/*) de
   const mixRep = mixcheck({ name: "mix", path: "mix.wav", channels: [mkBurst(700)], sampleRate: burstSr }, { stems: manyStems, windowSec: 0.1 });
   assert.ok((mixRep.masking?.length ?? 0) <= 20, "mixcheck masking output remains bounded");
 });
+
+test("Pass 41: MP4 duplicate esds/HE-AAC v2/mixed-codec stsd audio parsers, SVG <use>/dim/filter bombs, WebGL MSAA/float16 VRAM, and Permissions-Policy", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { spawnSync } = await import("node:child_process");
+  const { pathToFileURL } = await import("node:url");
+
+  const u32 = (v: number) => new Uint8Array([(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff]);
+  const u16 = (v: number) => new Uint8Array([(v >>> 8) & 0xff, v & 0xff]);
+  const ascii = (s: string) => new TextEncoder().encode(s);
+  const concat = (...parts: Uint8Array[]) => {
+    const total = parts.reduce((n, p) => n + p.length, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  };
+  const box = (type: string, ...body: Uint8Array[]) => {
+    const payload = concat(...body);
+    return concat(u32(8 + payload.length), ascii(type), payload);
+  };
+  const fullBox = (type: string, ver: number, ...body: Uint8Array[]) =>
+    box(type, new Uint8Array([ver, 0, 0, 0]), ...body);
+
+  const buildSingleTrackMp4 = (stsdEntries: Uint8Array[], packets: Uint8Array[], timescale = 48000, delta = 1024) => {
+    const mdatHeader = 8;
+    const ftyp = box("ftyp", ascii("isom"), u32(0), ascii("isom"));
+    const mvhd = fullBox("mvhd", 0, u32(0), u32(0), u32(timescale), u32(packets.length * delta), new Uint8Array(80));
+    const mdhd = fullBox("mdhd", 0, u32(0), u32(0), u32(timescale), u32(packets.length * delta), new Uint8Array(4));
+    const hdlr = fullBox("hdlr", 0, u32(0), ascii("soun"), new Uint8Array(12), new Uint8Array([0]));
+    const stsd = fullBox("stsd", 0, u32(stsdEntries.length), ...stsdEntries);
+    const stts = fullBox("stts", 0, u32(1), u32(packets.length), u32(delta));
+    const stsc = fullBox("stsc", 0, u32(1), u32(1), u32(packets.length), u32(1));
+    const fixedSize = packets.length > 0 ? packets[0].length : 0;
+    const stsz = fullBox("stsz", 0, u32(fixedSize), u32(packets.length));
+    const mdatPayload = concat(...packets);
+    const buildWithOffset = (chunkOffset: number) => {
+      const stco = fullBox("stco", 0, u32(1), u32(chunkOffset));
+      const stbl = box("stbl", stsd, stts, stsc, stsz, stco);
+      const minf = box("minf", stbl);
+      const mdia = box("mdia", mdhd, hdlr, minf);
+      const trak = box("trak", mdia);
+      const moov = box("moov", mvhd, trak);
+      const mdat = box("mdat", mdatPayload);
+      return { mp4: concat(ftyp, moov, mdat), dataOffset: ftyp.length + moov.length + mdatHeader };
+    };
+    const pass1 = buildWithOffset(0);
+    return buildWithOffset(pass1.dataOffset).mp4;
+  };
+
+  // 1. Duplicate DecSpecificInfoTag (0x05) inside esds must fail closed instead of letting the second descriptor overwrite the first.
+  const esdsDup05Payload = new Uint8Array([
+    0x03, 0x1d, 0x00, 0x01, 0x00, // ES_DescrTag
+    0x04, 0x18, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // DecoderConfigDescrTag OTI=0x40
+    0x05, 0x02, 0x15, 0xb0, // 1st ASC: AAC-LC 5.1 (6ch) @ 8000 Hz
+    0x05, 0x02, 0x11, 0x88, // 2nd ASC decoy: AAC-LC mono @ 48000 Hz
+  ]);
+  const mp4aDup05 = box(
+    "mp4a",
+    new Uint8Array(6),
+    u16(1),
+    new Uint8Array(8),
+    u16(1),
+    u16(16),
+    u32(0),
+    u16(48000),
+    u16(0),
+    fullBox("esds", 0, esdsDup05Payload),
+  );
+  const dup05Mp4 = buildSingleTrackMp4([mp4aDup05], [new Uint8Array(32)]);
+  assert.equal(
+    estimateEncodedAudioSamples(dup05Mp4, 32_000_000, 48_000).ok,
+    false,
+    "MP4 with duplicate esds 0x05 descriptors must be rejected fail-closed",
+  );
+
+  // 2. HE-AAC v2 (AOT=29, chCfg=1) Parametric Stereo must bill 2 output channels (not 1), and trailing explicit SBR/PS extension bits must bill 2048 spp & >=2ch.
+  const esdsPsPayload = new Uint8Array([
+    0x03, 0x16, 0x00, 0x01, 0x00,
+    0x04, 0x11, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x05, 0x02, 0xec, 0x88, // AOT=29 (11101), srIdx=9 (1001 -> 24000 Hz), chCfg=1 (0001)
+  ]);
+  const mp4aPs = box(
+    "mp4a",
+    new Uint8Array(6),
+    u16(1),
+    new Uint8Array(8),
+    u16(1),
+    u16(16),
+    u32(0),
+    u16(24000),
+    u16(0),
+    fullBox("esds", 0, esdsPsPayload),
+  );
+  const psMp4 = buildSingleTrackMp4([mp4aPs], [new Uint8Array(16), new Uint8Array(16)], 24000, 1024);
+  const psEst = estimateEncodedAudioSamples(psMp4, 32_000_000, 48_000);
+  assert.equal(psEst.ok, true);
+  if (psEst.ok) {
+    // 2 packets * 2048 spp * 2ch (Parametric Stereo) * (48000/24000) = 16384 samples
+    assert.ok(psEst.samples >= 16384, `HE-AAC v2 PS must bill >= 2 channels (got ${psEst.samples})`);
+  }
+
+  // 3. Mixed-codec stsd track ([alac 7ch 8kHz frameLen=4096, decoy ac-3]) must NOT drop fromPackets even if packet bytes match AC-3 sync headers.
+  const alacCookie = concat(
+    u32(4096), // frameLength
+    new Uint8Array([0, 16, 40, 10, 14, 7]), // numChannels=7
+    u16(255),
+    u32(192),
+    u32(128000),
+    u32(8000), // sampleRate=8000 Hz
+  );
+  const alacEntry = box(
+    "alac",
+    new Uint8Array(6),
+    u16(1),
+    new Uint8Array(8),
+    u16(7),
+    u16(16),
+    u32(0),
+    u16(8000),
+    u16(0),
+    fullBox("alac", 0, alacCookie),
+  );
+  const ac3DecoyEntry = box(
+    "ac-3",
+    new Uint8Array(6),
+    u16(1),
+    new Uint8Array(8),
+    u16(2),
+    u16(16),
+    u32(0),
+    u16(48000),
+    u16(0),
+  );
+  // 192-byte packet whose prefix parses as a valid 192-byte 48 kHz mono/stereo AC-3 frame (fscod=0, frmsizecod=4 -> 96 words = 192 bytes, bsid=8).
+  const decoyAc3Pkt = new Uint8Array(192);
+  decoyAc3Pkt[0] = 0x0b;
+  decoyAc3Pkt[1] = 0x77;
+  decoyAc3Pkt[4] = 0x04;
+  decoyAc3Pkt[5] = 0x40; // bsid=8
+  const mixedPackets = Array.from({ length: 250 }, () => decoyAc3Pkt);
+  const mixedMp4 = buildSingleTrackMp4([alacEntry, ac3DecoyEntry], mixedPackets, 48000, 1536);
+  const mixedEst = estimateEncodedAudioSamples(mixedMp4, 32_000_000, 48_000);
+  assert.equal(
+    mixedEst.ok,
+    false,
+    "mixed-codec [alac, ac-3] stsd track must retain ALAC fromPackets (43M > 32M) rather than dropping it on decoy AC-3 scan",
+  );
+
+  // 4. SVG <use> exponential DAG bomb, cyclic <use>, <foreignObject>, huge dimensions, and expensive filters must be rejected.
+  let useDefs = '<defs><rect id="g0" width="10" height="10"/>';
+  for (let lvl = 1; lvl <= 12; lvl++) {
+    useDefs += `<g id="g${lvl}"><use href="#g${lvl - 1}"/><use href="#g${lvl - 1}"/><use href="#g${lvl - 1}"/><use href="#g${lvl - 1}"/></g>`;
+  }
+  useDefs += "</defs>";
+  const svgUseBomb = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">${useDefs}<use href="#g12"/></svg>`;
+  assert.equal(inspectSvgPayload(ascii(svgUseBomb), "image/svg+xml").ok, false, "SVG <use> DAG bomb must be rejected");
+  const svgCycle = '<svg xmlns="http://www.w3.org/2000/svg"><g id="a"><use href="#b"/></g><g id="b"><use href="#a"/></g></svg>';
+  assert.equal(inspectSvgPayload(ascii(svgCycle), "image/svg+xml").ok, false, "cyclic SVG <use> must be rejected");
+  const svgHugeDim = '<svg xmlns="http://www.w3.org/2000/svg" width="32768" height="32768"><rect width="10" height="10"/></svg>';
+  assert.equal(inspectSvgPayload(ascii(svgHugeDim), "image/svg+xml").ok, false, "oversized SVG width/height must be rejected");
+  const svgHugeBlur = '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><filter id="f"><feGaussianBlur stdDeviation="1000"/></filter></svg>';
+  assert.equal(inspectSvgPayload(ascii(svgHugeBlur), "image/svg+xml").ok, false, "oversized SVG feGaussianBlur stdDeviation must be rejected");
+  const svgForeignObj = '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><foreignObject width="64" height="64"/></svg>';
+  assert.equal(inspectSvgPayload(ascii(svgForeignObj), "image/svg+xml").ok, false, "SVG foreignObject must be rejected");
+  const svgValidUse = '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><defs><circle id="c" r="4"/><filter id="b"><feGaussianBlur stdDeviation="2"/></filter></defs><use href="#c"/></svg>';
+  assert.equal(inspectSvgPayload(ascii(svgValidUse), "image/svg+xml").ok, true, "small valid SVG with <use> and mild blur must remain allowed");
+
+  // 5. WebGL default drawing buffer MSAA/depth/stencil and float16 2D canvas VRAM accounting.
+  const graphicsUrl = pathToFileURL(resolve(process.cwd(), "shared", "graphics-budget.ts")).href;
+  const glScript = `
+    import assert from "node:assert/strict";
+    class FakeWebGL2 {
+      constructor() { this.drawingBufferWidth = 0; this.drawingBufferHeight = 0; this.drawingBufferFormat = 0x8058; }
+      drawingBufferStorage(fmt, w, h) { this.drawingBufferFormat = fmt; this.drawingBufferWidth = w; this.drawingBufferHeight = h; }
+    }
+    class FakeCanvas {
+      constructor() { this._w = 300; this._h = 150; this._ctx = null; }
+      get width() { return this._w; }
+      set width(v) { this._w = v; }
+      get height() { return this._h; }
+      set height(v) { this._h = v; }
+      getContext(id) {
+        if (!this._ctx) this._ctx = id.includes("webgl") ? new FakeWebGL2() : { kind: id };
+        return this._ctx;
+      }
+    }
+    globalThis.HTMLCanvasElement = FakeCanvas;
+    globalThis.WebGL2RenderingContext = FakeWebGL2;
+    const { installGraphicsAllocationGuards } = await import(${JSON.stringify(graphicsUrl)});
+    const { graphics, webgl } = installGraphicsAllocationGuards({ maxDim: 4096, maxLiveGraphicsBytes: 128 * 1024 * 1024, maxLiveWebglBytes: 256 * 1024 * 1024 });
+
+    // float16 2D canvas bills 8 BPP.
+    const c2d = new FakeCanvas();
+    c2d.width = 1024; c2d.height = 1024;
+    c2d.getContext("2d", { pixelFormat: "float16" });
+    assert.equal(graphics.liveBytes(), 1024 * 1024 * 8, "float16 2D canvas must bill 8 BPP");
+
+    // Default WebGL2 canvas (antialias:true, depth:true) bills 36 BPP to webglBudget.
+    const cgl = new FakeCanvas();
+    cgl.width = 1024; cgl.height = 1024;
+    const gl = cgl.getContext("webgl2");
+    assert.equal(webgl.liveBytes(), 1024 * 1024 * 36, "default WebGL2 canvas must bill 36 BPP (MSAA + resolve + depth)");
+    // Re-calling getContext with antialias:false, depth:false must NOT downgrade existing context BPP.
+    cgl.getContext("webgl2", { antialias: false, depth: false });
+    assert.equal(webgl.liveBytes(), 1024 * 1024 * 36, "subsequent getContext must not downgrade tracked WebGL BPP");
+    // drawingBufferStorage(RGBA8, 1024, 1024) must retain MSAA+depth BPP (36 BPP), not shrink to 4 BPP.
+    gl.drawingBufferStorage(0x8058, 1024, 1024);
+    assert.equal(webgl.liveBytes(), 1024 * 1024 * 36, "drawingBufferStorage must preserve MSAA/depth VRAM accounting");
+    // Resizing the WebGL canvas updates webglBudget proportionally and rejects exceeding webglBudget.
+    assert.throws(() => { cgl.width = 4096; cgl.height = 4096; }, /WebGL/);
+    console.log("WEBGL_MSAA_FLOAT16_OK");
+  `;
+  const glRun = spawnSync(process.execPath, ["--input-type=module", "-e", glScript], { encoding: "utf8", timeout: 15000 });
+  assert.equal(glRun.status, 0, `WebGL MSAA/float16 test failed:\n${glRun.stderr}`);
+  assert.match(glRun.stdout, /WEBGL_MSAA_FLOAT16_OK/);
+
+  // 6. Subframe Permissions-Policy header, Composer cumulative drop cap, and Microphone/voiceFile bounds.
+  const assetsSrc = readFileSync(resolve(process.cwd(), "electron", "strudel-assets.ts"), "utf8");
+  assert.match(assetsSrc, /Permissions-Policy.*microphone=\(\)/, "subframes must deny microphone via Permissions-Policy");
+  const composerSrc = readFileSync(resolve(process.cwd(), "src", "components", "Composer.tsx"), "utf8");
+  assert.match(composerSrc, /MAX_TOTAL_ATTACHMENT_BYTES/);
+  assert.match(composerSrc, /fileToAttachment\(file, remaining\)/);
+  const micSrc = readFileSync(resolve(process.cwd(), "src", "lib", "microphone.ts"), "utf8");
+  assert.match(micSrc, /MAX_VOICE_BLOB_BYTES/);
+  assert.match(micSrc, /MAX_VOICE_SAMPLES/);
+});

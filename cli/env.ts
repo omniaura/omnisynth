@@ -38,7 +38,7 @@ function containsUrlCredentials(value: string): boolean {
         foundAt = true;
         break;
       }
-      if (c === 0x2f /* / */ || c === 0x3f /* ? */ || c === 0x23 /* # */ || c <= 0x20 || c === 0x7f || /\s/.test(value[p])) {
+      if (c === 0x2f /* / */ || c <= 0x20 || c === 0x7f || /\s/.test(value[p])) {
         break;
       }
       hasUserinfo = true;

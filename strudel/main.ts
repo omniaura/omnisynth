@@ -586,7 +586,9 @@ function clearEvalEffects(mode: "all" | "prior-only" = "all"): void {
   if (_cancelAnimationFrame) {
     drainTimers(evalRafs as Map<unknown, number>, (id) => _cancelAnimationFrame(id as number), null);
   }
-  scopedListeners.resetEpoch();
+  if (mode === "all") {
+    scopedListeners.resetEpoch();
+  }
 }
 
 function installEvalTimers(): void {

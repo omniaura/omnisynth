@@ -1,5 +1,5 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 
@@ -18,9 +18,13 @@ export function prepareSource(destination, root = process.cwd()) {
   const sensitiveExt = /\.(p8|p12|pem|key|mobileprovision|cer|crt|jks|keystore)$/i;
   const isExcludedName = (entryName) =>
     excluded.has(entryName) || entryName.startsWith(".env.") || sensitiveExt.test(entryName);
+  const hasExcludedSegment = (relPath) => {
+    if (!relPath || relPath === ".") return false;
+    return relPath.split(/[\\/]/).some((seg) => seg !== "" && isExcludedName(seg));
+  };
   // Symlinks are followed only while their target stays inside `boundary` (the
   // checkout, or the dependency's own directory); links that escape it, dangling
-  // links and excluded names (also as link targets) are skipped.
+  // links and excluded names (including any ancestor segment of the link or target) are skipped.
   const name = (path) => path.split(/[\\/]/).at(-1);
   const copy = (from, to, boundary = from) => {
     const limit = realpathSync(boundary);
@@ -31,17 +35,32 @@ export function prepareSource(destination, root = process.cwd()) {
         try {
           const real = realpathSync(path);
           const target = name(real);
-          return (real === limit || real.startsWith(prefix)) && !(real !== path && path.startsWith(real + sep)) && !isExcludedName(base) && !isExcludedName(target);
+          const inBoundary = real === limit || real.startsWith(prefix);
+          if (!inBoundary || (real !== path && path.startsWith(real + sep))) return false;
+          if (isExcludedName(base) || isExcludedName(target)) return false;
+          if (hasExcludedSegment(relative(limit, real))) return false;
+          if (path === limit || path.startsWith(prefix)) {
+            if (hasExcludedSegment(relative(limit, path))) return false;
+          }
+          return true;
         } catch { return false; }
       } });
   };
   for (const entry of entries) if (existsSync(join(root, entry))) copy(join(root, entry), join(source, entry), root);
   cpSync(join(root, "LICENSE"), join(destination, "LICENSE"));
   const resolvePackage = (name, from) => {
-    if (!/^(@[a-z0-9_.-]+\/)?[a-z0-9_.-]+$/i.test(name)) throw new Error("Invalid package name in dependency closure");
+    // Reject dot-only or leading-dot package/scope segments (`.`, `..`, `@scope/..`, `@../pkg`)
+    // so dependency names cannot traverse out of `node_modules/`.
+    if (!/^(@[a-z0-9_-][a-z0-9_.-]*\/)?[a-z0-9_-][a-z0-9_.-]*$/i.test(name)) {
+      throw new Error("Invalid package name in dependency closure");
+    }
     let directory = from;
     while (true) {
-      const candidate = join(directory, "node_modules", name);
+      const nodeModulesDir = resolve(directory, "node_modules");
+      const candidate = resolve(nodeModulesDir, name);
+      if (!candidate.startsWith(nodeModulesDir + sep)) {
+        throw new Error("Invalid package name in dependency closure");
+      }
       if (existsSync(join(candidate, "package.json"))) return realpathSync(candidate);
       const parent = dirname(directory);
       if (parent === directory) return null;

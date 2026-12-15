@@ -22,6 +22,8 @@ const MAX_DITTO_API_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_CREDIT_RESPONSE_BYTES = 1 * 1024 * 1024;
 
 const SECRET_ACCOUNT_KEY = "ditto.accountKey";
+/** Management API origin that issued the stored account key (prevents sending prod keys to overridden DITTO_API_BASE). */
+const SECRET_ACCOUNT_API_ORIGIN = "ditto.accountApiOrigin";
 const SECRET_ENDPOINT_KEY = "ditto.endpointKey";
 const SECRET_ENDPOINT = "ditto.endpoint";
 /** Server id of the stored endpoint key, so a replaced or signed-out key can be revoked. */
@@ -30,6 +32,7 @@ const SECRET_ENDPOINT_KEY_ID = "ditto.endpointKeyId";
 const SECRET_ENDPOINT_API_ORIGIN = "ditto.endpointApiOrigin";
 /** Ditto Router origin the stored endpoint key is authorized for (prevents cross-host bearer leakage). */
 const SECRET_ENDPOINT_ROUTER_ORIGIN = "ditto.endpointRouterOrigin";
+const DEFAULT_DITTO_API_ORIGIN = "https://api.heyditto.ai";
 const DEFAULT_DITTO_ROUTER_ORIGIN = "https://router.heyditto.ai";
 /** Bumped by logout and by each new login, so a stale device-login poll can't store credentials. */
 let loginGeneration = 0;
@@ -79,15 +82,30 @@ export function readDittoSession(): Session {
     }
   }
   const epFields = { endpointKey, endpoint, endpointApiOrigin, endpointRouterOrigin };
+  let activeApiOrigin: string | null = null;
+  try {
+    activeApiOrigin = new URL(dittoApiBase()).origin;
+  } catch {
+    activeApiOrigin = null;
+  }
   const appKey = getSecret(SECRET_ACCOUNT_KEY);
-  if (appKey) return { loggedIn: true, source: "app", accountKey: appKey, ...epFields };
+  if (appKey) {
+    // Bind stored app account keys to the management API origin that issued them (legacy entries
+    // without recorded metadata remain pinned to the default production Ditto API origin).
+    const boundAccountOrigin = getSecret(SECRET_ACCOUNT_API_ORIGIN) ?? DEFAULT_DITTO_API_ORIGIN;
+    if (activeApiOrigin && boundAccountOrigin === activeApiOrigin) {
+      return { loggedIn: true, source: "app", accountKey: appKey, apiBaseUrl: dittoApiBase(), ...epFields };
+    }
+  }
   if (isQaCredentialsIsolated()) {
     return { loggedIn: false, ...epFields };
   }
   const envKey = process.env.DITTO_API_KEY?.trim();
   if (envKey) return { loggedIn: true, source: "env", accountKey: envKey, ...epFields };
   const cli = cliConfig();
-  if (cli?.apiKey) return { loggedIn: true, source: "cli", accountKey: cli.apiKey, ...epFields };
+  if (cli?.apiKey && activeApiOrigin === DEFAULT_DITTO_API_ORIGIN) {
+    return { loggedIn: true, source: "cli", accountKey: cli.apiKey, apiBaseUrl: DEFAULT_DITTO_API_ORIGIN, ...epFields };
+  }
   const desktop = detectDittoDesktop();
   if (desktop?.account) {
     // Send this key only to the host it was issued for; never to the default API.
@@ -302,6 +320,7 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
         deleteSecret(SECRET_ENDPOINT_API_ORIGIN);
         deleteSecret(SECRET_ENDPOINT_ROUTER_ORIGIN);
         setSecret(SECRET_ACCOUNT_KEY, result.accessToken);
+        setSecret(SECRET_ACCOUNT_API_ORIGIN, new URL(dittoApiBase()).origin);
         return;
       case "slow_down":
         interval = Math.min(60_000, interval + 5000);
@@ -342,6 +361,7 @@ export async function logout(): Promise<void> {
   loginGeneration++;
   await revokeStoredKey();
   deleteSecret(SECRET_ACCOUNT_KEY);
+  deleteSecret(SECRET_ACCOUNT_API_ORIGIN);
   deleteSecret(SECRET_ENDPOINT_KEY);
   deleteSecret(SECRET_ENDPOINT_KEY_ID);
   deleteSecret(SECRET_ENDPOINT);
@@ -372,9 +392,8 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
   const session = readDittoSession();
   const issuingApiBase = session.apiBaseUrl ?? dittoApiBase();
   const issuingApiOrigin = new URL(issuingApiBase).origin;
-  const defaultApiOrigin = new URL(dittoApiBase()).origin;
   const targetRouterOrigin = new URL(dittoRouterBase()).origin;
-  if (issuingApiOrigin !== defaultApiOrigin && !process.env.DITTO_ROUTER_BASE?.trim()) {
+  if (issuingApiOrigin !== DEFAULT_DITTO_API_ORIGIN && !process.env.DITTO_ROUTER_BASE?.trim()) {
     throw new Error("Refusing to mint an endpoint key on a non-default Ditto API host without a matching DITTO_ROUTER_BASE.");
   }
   const key = await api<{ key?: string; id?: string }>(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys`, {

@@ -213,11 +213,14 @@ export const Mutators = {
     const safeTotal = Number.isFinite(totalSteps) ? Math.max(1, Math.min(MAX_STEPS, Math.floor(totalSteps))) : 16;
     const safeHits = Number.isFinite(hits) ? Math.max(0, Math.min(safeTotal, Math.floor(hits))) : 0;
     const safeRotation = Number.isFinite(rotation) ? Math.trunc(rotation) : 0;
+    const safeNote = typeof note === "string" && note.length > 0 ? note.slice(0, 32) : null;
+    const safeDuration = typeof duration === "string" && duration.trim().length > 0 ? duration.slice(0, 16) : "16n";
+    const safeVelocity = Number.isFinite(velocity) ? Math.max(0, Math.min(1, velocity)) : 0.8;
     const pattern: Step[] = [];
     // Bresenham form: step 0 is always a hit, so E(3,8) is the tresillo x..x..x. and E(4,16) is four on the floor.
     for (let i = 0; i < safeTotal; i++) {
       if ((i * safeHits) % safeTotal < safeHits) {
-        pattern.push(note ? { note, duration, velocity } : { hit: true, duration, velocity });
+        pattern.push(safeNote ? { note: safeNote, duration: safeDuration, velocity: safeVelocity } : { hit: true, duration: safeDuration, velocity: safeVelocity });
       } else {
         pattern.push({ rest: true });
       }
@@ -301,7 +304,8 @@ export const Mutators = {
     const safeOctave = Number.isFinite(octave) ? Math.max(0, Math.min(8, Math.floor(octave))) : 4;
     const safeLength = Number.isFinite(length) ? Math.max(1, Math.min(MAX_STEPS, Math.floor(length))) : 16;
     const notes = scaleNotes(key, scale, safeOctave - 1, safeOctave + 1);
-    const { direction = "random", duration = "8n" } = options;
+    const { direction = "random" } = options;
+    const duration = typeof options.duration === "string" && options.duration.trim().length > 0 ? options.duration.slice(0, 16) : "8n";
     const stepSize = Number.isFinite(options.stepSize) ? Math.max(1, Math.min(12, Math.floor(options.stepSize!))) : 1;
     const restProbability = Number.isFinite(options.restProbability) ? Math.max(0, Math.min(1, options.restProbability!)) : 0.2;
     const vLo = Array.isArray(options.velocityRange) && Number.isFinite(options.velocityRange[0]) ? Math.max(0, Math.min(1, options.velocityRange[0])) : 0.5;

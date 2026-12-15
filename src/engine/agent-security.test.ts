@@ -392,4 +392,65 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     assert.ok(second !== null, "subsequent deep-link request after release must be accepted");
     second();
   });
+
+  test("Pass 39: generate_pattern and pattern mutators bound note/duration/key/scale against memory & IPC amplification", async () => {
+    const { executeTool } = await import("../agent/tools");
+    const { engine } = await import("./engine");
+    const { Mutators } = await import("./patterns");
+    const { cellular, lsystem } = await import("./evolution");
+    const origInit = engine.init.bind(engine);
+    engine.init = async () => {};
+    const ctx = {
+      setVisuals: () => {},
+      getVisuals: () => "",
+      setView: () => {},
+      saveSong: () => "omnisynth.song.ok",
+      listSongs: () => [],
+      loadSong: async () => "ok",
+    };
+    try {
+      const huge = "A".repeat(1024);
+      await assert.rejects(
+        () => executeTool("generate_pattern", { type: "euclidean", hits: 4096, steps: 4096, note: huge, duration: "16n" }, ctx),
+        /note exceeds maximum length/,
+      );
+      await assert.rejects(
+        () => executeTool("generate_pattern", { type: "euclidean", hits: 16, steps: 16, duration: huge }, ctx),
+        /duration exceeds maximum length/,
+      );
+      await assert.rejects(
+        () => executeTool("generate_pattern", { type: "euclidean", hits: 16, steps: 16, note: { nested: huge } }, ctx),
+        /note must be a string/,
+      );
+      await assert.rejects(
+        () => executeTool("generate_pattern", { type: "scale_sequence", length: 16, duration: huge }, ctx),
+        /duration exceeds maximum length/,
+      );
+      await assert.rejects(
+        () => executeTool("generate_pattern", { type: "cellular", steps: 16, duration: huge }, ctx),
+        /duration exceeds maximum length/,
+      );
+      await assert.rejects(
+        () => executeTool("generate_pattern", { type: "lsystem", length: 16, duration: huge }, ctx),
+        /duration exceeds maximum length/,
+      );
+      // Direct engine mutator defensive caps also prevent unbounded string amplification.
+      const euc = Mutators.euclidean(4, 4, 0.8, huge, huge, 0);
+      assert.equal(euc[0].note?.length, 32);
+      assert.equal(euc[0].duration?.length, 16);
+      const seq = Mutators.scaleSequence("C", "minor", 4, 4, { restProbability: 0, duration: huge });
+      assert.equal(seq[0].duration?.length, 16);
+      const cell = cellular([{ rest: true }, { rest: true }], 90, "center", true, { hit: true, note: huge, duration: huge });
+      const activeCell = cell.find((s) => !s.rest);
+      assert.ok(activeCell);
+      assert.equal(activeCell!.note?.length, 32);
+      assert.equal(activeCell!.duration?.length, 16);
+      const lsysOut = lsystem("C", "minor", "0 2", undefined, 1, 4, 8, huge);
+      const activeLsys = lsysOut.find((s) => !s.rest);
+      assert.ok(activeLsys);
+      assert.equal(activeLsys!.duration?.length, 16);
+    } finally {
+      engine.init = origInit;
+    }
+  });
 });

@@ -336,6 +336,10 @@ const MAX_REMOTE_ALIAS_JSON_BYTES = 2 * 1024 * 1024;
 interface HardenedSoundMapState {
   origSet: (next: Record<string, unknown>) => void;
   hapOptions?: SanitizeStrudelHapOptions;
+  protectedKeys?: Set<string>;
+  protectedEntries?: Record<string, unknown>;
+  baselineEntries?: Record<string, unknown>;
+  baselineCount?: number;
 }
 const hardenedSoundMaps = new _WeakMap<object, HardenedSoundMapState>();
 
@@ -1974,6 +1978,25 @@ export function hardenSuperdoughSoundMap(
               _ReflectApply(_WeakMapSet, hardenedMapCounts, [empty, 0]);
               return empty;
             })();
+      if (st.protectedEntries && st.protectedKeys) {
+        let count = (_ReflectApply(_WeakMapGet, hardenedMapCounts, [normalized]) as number | undefined) ?? 0;
+        const normalizedKeys = _ObjectKeys(normalized);
+        for (let i = 0; i < normalizedKeys.length; i++) {
+          const nk = normalizedKeys[i];
+          if (
+            (_ReflectApply(_SetHas, st.protectedKeys, [nk]) as boolean) ||
+            (_ReflectApply(_SetHas, st.protectedKeys, [_ReflectApply(_StringToLowerCase, nk, []) as string]) as boolean)
+          ) {
+            _ReflectDeleteProperty(normalized, nk);
+            count = _MathMax(0, count - 1);
+          }
+        }
+        for (const pk in st.protectedEntries) {
+          if (!_ObjectHasOwn(normalized, pk)) count++;
+          normalized[pk] = st.protectedEntries[pk];
+        }
+        _ReflectApply(_WeakMapSet, hardenedMapCounts, [normalized, count]);
+      }
       return _ReflectApply(st.origSet, this, [normalized]);
     };
     _ObjectDefineProperty(soundMapObj, "set", {
@@ -1991,6 +2014,13 @@ export function hardenSuperdoughSoundMap(
       const guardedSetKey = function (this: SuperdoughSoundMapLike, key: string, value: unknown) {
         const cur = this.get();
         const k = _String(key);
+        if (
+          st.protectedKeys &&
+          ((_ReflectApply(_SetHas, st.protectedKeys, [k]) as boolean) ||
+            (_ReflectApply(_SetHas, st.protectedKeys, [_ReflectApply(_StringToLowerCase, k, []) as string]) as boolean))
+        ) {
+          return;
+        }
         const trackedCount =
           cur && typeof cur === "object"
             ? (_ReflectApply(_WeakMapGet, hardenedMapCounts, [cur]) as number | undefined)
@@ -2078,6 +2108,71 @@ export function hardenSuperdoughSoundMap(
   if (!current || typeof current !== "object") return;
   const next = buildHardenedSoundMapObject(current, () => state!.hapOptions, false);
   _ReflectApply(state.origSet, soundMapObj, [next]);
+}
+
+/**
+ * Snapshot the current hardened `soundMap` as the trusted evaluation baseline and protect
+ * built-in non-sample sound entries (`synth`, `input`, `soundfont`, `zzfx`, etc.) from being
+ * overwritten or deleted by untrusted `samples()` / `aliasBank()` calls.
+ */
+export function captureStrudelSoundMapBaseline(
+  soundMapObj: SuperdoughSoundMapLike | null | undefined,
+  opts: { updateBaselineOnly?: boolean } = {},
+): void {
+  if (!soundMapObj || typeof soundMapObj.get !== "function") return;
+  const state = _ReflectApply(_WeakMapGet, hardenedSoundMaps, [soundMapObj]) as HardenedSoundMapState | undefined;
+  if (!state) return;
+  const cur = soundMapObj.get();
+  if (!cur || typeof cur !== "object") return;
+  const baseline = _ObjectCreate(null) as Record<string, unknown>;
+  let baselineCount = 0;
+  const shouldCaptureProtected = !opts.updateBaselineOnly || !state.protectedKeys;
+  const protectedKeys = shouldCaptureProtected ? new _Set<string>() : state.protectedKeys!;
+  const protectedEntries = shouldCaptureProtected
+    ? (_ObjectCreate(null) as Record<string, unknown>)
+    : state.protectedEntries!;
+  const keys = _ObjectKeys(cur);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const entry = cur[k];
+    baseline[k] = entry;
+    baselineCount++;
+    if (shouldCaptureProtected) {
+      const entryType =
+        entry && typeof entry === "object"
+          ? ((entry as { data?: { type?: unknown } }).data?.type ?? undefined)
+          : undefined;
+      if (entryType !== "sample") {
+        _ReflectApply(_SetAdd, protectedKeys, [k]);
+        protectedEntries[k] = entry;
+      }
+    }
+  }
+  state.baselineEntries = baseline;
+  state.baselineCount = baselineCount;
+  if (shouldCaptureProtected) {
+    state.protectedKeys = protectedKeys;
+    state.protectedEntries = protectedEntries;
+  }
+}
+
+/**
+ * Restore a hardened `soundMap` to its last captured trusted baseline so untrusted
+ * `samples()` / `aliasBank()` registrations cannot leak across evaluations or exhaust
+ * the global `MAX_STRUDEL_SOUNDMAP_ENTRIES` quota.
+ */
+export function resetStrudelSoundMapToBaseline(
+  soundMapObj: SuperdoughSoundMapLike | null | undefined,
+): void {
+  if (!soundMapObj || typeof soundMapObj.get !== "function") return;
+  const state = _ReflectApply(_WeakMapGet, hardenedSoundMaps, [soundMapObj]) as HardenedSoundMapState | undefined;
+  if (!state || !state.baselineEntries) return;
+  const copy = _ObjectCreate(null) as Record<string, unknown>;
+  for (const k in state.baselineEntries) {
+    copy[k] = state.baselineEntries[k];
+  }
+  _ReflectApply(_WeakMapSet, hardenedMapCounts, [copy, state.baselineCount ?? 0]);
+  _ReflectApply(state.origSet, soundMapObj, [copy]);
 }
 
 export interface StrudelLoaderWrapperOptions {
@@ -3074,6 +3169,49 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     }
   }
 
+  // Seal non-global async/generator function & iterator intrinsics (`AsyncFunction`,
+  // `GeneratorFunction`, `AsyncGeneratorFunction`, `Generator.prototype`, `AsyncGenerator.prototype`)
+  // so untrusted code in reused sandboxes cannot hijack `tslib.__awaiter` or async/generator control flow.
+  const sealFnIntrinsic = (sampleFn: unknown, isGenerator: boolean) => {
+    if (typeof sampleFn !== "function") return;
+    const fnProto = _ObjectGetPrototypeOf(sampleFn) as (object & { constructor?: unknown; prototype?: unknown }) | null;
+    if (fnProto && (typeof fnProto === "object" || typeof fnProto === "function")) {
+      addProtoChain(fnProto);
+      if (typeof fnProto.constructor === "function") addCtor(fnProto.constructor);
+      if (fnProto.prototype && typeof fnProto.prototype === "object") {
+        addProtoChain(fnProto.prototype);
+      }
+    }
+    if (isGenerator) {
+      try {
+        const genInstance = _ReflectApply(sampleFn as () => unknown, undefined, []);
+        if (genInstance && typeof genInstance === "object") {
+          addProtoChain(_ObjectGetPrototypeOf(genInstance));
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  if (target === (globalThis as Record<string, unknown>)) {
+    sealFnIntrinsic(async () => {}, false);
+    sealFnIntrinsic(function* () {}, true);
+    sealFnIntrinsic(async function* () {}, true);
+  } else if (typeof functionCtor === "function" && opts.includeIterators !== false) {
+    try {
+      const probe = new (functionCtor as unknown as new (body: string) => () => [unknown, unknown, unknown])(
+        "return [async () => {}, function* () {}, async function* () {}];",
+      )();
+      if (_ArrayIsArray(probe)) {
+        sealFnIntrinsic(probe[0], false);
+        sealFnIntrinsic(probe[1], true);
+        sealFnIntrinsic(probe[2], true);
+      }
+    } catch {
+      /* ignore non-constructible Function mock */
+    }
+  }
+
   if (opts.includeIterators !== false) {
     const mapCtor = target.Map as (new () => { entries?: () => unknown }) | undefined;
     const setCtor = target.Set as (new () => { values?: () => unknown }) | undefined;
@@ -3238,6 +3376,44 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     }
     try {
       if (_ObjectIsExtensible(perfObj)) _ObjectPreventExtensions(perfObj);
+    } catch {
+      /* ignore non-extensible exotic host object */
+    }
+  }
+
+  // Lock `console` and its prototype so untrusted Hydra/Strudel code cannot override
+  // `console.log`/`console.warn` to intercept host warnings or run callbacks during host ticks.
+  const consoleObj = target.console as object | undefined;
+  if (consoleObj && typeof consoleObj === "object") {
+    // `globalThis.console` is an accessor property in Node/Chromium whose setter allows reassignment;
+    // replace it with a non-writable, non-configurable data descriptor pointing to the live `console`.
+    const consoleDesc = _ObjectGetOwnPropertyDescriptor(target, "console");
+    if (!consoleDesc || consoleDesc.configurable !== false) {
+      _ObjectDefineProperty(target, "console", {
+        value: consoleObj,
+        writable: false,
+        configurable: false,
+        enumerable: consoleDesc?.enumerable ?? false,
+      });
+    }
+    const consoleProto = _ObjectGetPrototypeOf(consoleObj) as object | null;
+    if (consoleProto && consoleProto !== objectProto) {
+      const protoKeys = _ReflectOwnKeys(consoleProto);
+      for (let i = 0; i < protoKeys.length; i++) {
+        lockBuiltinDescriptor(consoleProto, protoKeys[i]);
+      }
+      try {
+        if (_ObjectIsExtensible(consoleProto)) _ObjectPreventExtensions(consoleProto);
+      } catch {
+        /* ignore */
+      }
+    }
+    const ownConsoleKeys = _ReflectOwnKeys(consoleObj);
+    for (let i = 0; i < ownConsoleKeys.length; i++) {
+      lockBuiltinDescriptor(consoleObj, ownConsoleKeys[i]);
+    }
+    try {
+      if (_ObjectIsExtensible(consoleObj)) _ObjectPreventExtensions(consoleObj);
     } catch {
       /* ignore non-extensible exotic host object */
     }

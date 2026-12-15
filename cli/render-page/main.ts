@@ -34,11 +34,13 @@ import {
   MIN_STRUDEL_CPS,
   type GuardedStrudelHap,
   type SuperdoughSoundMapLike,
+  captureStrudelSoundMapBaseline,
   hardenSuperdoughSoundMap,
   lockSandboxBuiltins,
   lockdownStrudelPatternPrototype,
   lockdownStrudelScope,
   materializeGuardedStrudelHaps,
+  resetStrudelSoundMapToBaseline,
   sanitizeStrudelHapValue,
   wrapStrudelAliasBank,
   wrapStrudelSamples,
@@ -377,6 +379,7 @@ function init(): Promise<void> {
       getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
       onVoiceHandle: captureTrustedVoiceHandle,
     });
+    captureStrudelSoundMapBaseline(webaudio.soundMap as SuperdoughSoundMapLike);
     origPatternSeedFn =
       typeof proto.seed === "function"
         ? (proto.seed as (this: StrudelPattern, seed: number) => StrudelPattern)
@@ -410,6 +413,7 @@ function init(): Promise<void> {
 
 async function evaluateCode(code: string, cpsOverride?: number): Promise<{ pattern: StrudelPattern | null; error: string | null; cps: number }> {
   await init();
+  resetStrudelSoundMapToBaseline(webaudio.soundMap as SuperdoughSoundMapLike);
   resetScope();
   cps = 0.5;
   cpsLocked = false;
@@ -842,14 +846,20 @@ async function loadBanks(banks: string[]): Promise<void> {
   if (banks.length > MAX_PAGE_PENDING_LOADS) {
     throw new _Error(`too many sample banks (limit ${MAX_PAGE_PENDING_LOADS})`);
   }
+  let addedAny = false;
   for (let i = 0; i < banks.length; i++) {
     const spec = banks[i];
     if (_ReflectApply(_SetHas, loadedBanks, [spec])) continue;
+    if (!addedAny) {
+      resetStrudelSoundMapToBaseline(webaudio.soundMap as SuperdoughSoundMapLike);
+    }
     const isAlias = spec.startsWith("alias:");
     const url = isAlias ? spec.slice(6) : spec;
     if (isAlias) await loadBankAlias(url);
     else await loadBankSamples(url);
     _ReflectApply(_SetAdd, loadedBanks, [spec]);
+    addedAny = true;
+    captureStrudelSoundMapBaseline(webaudio.soundMap as SuperdoughSoundMapLike, { updateBaselineOnly: true });
   }
 }
 

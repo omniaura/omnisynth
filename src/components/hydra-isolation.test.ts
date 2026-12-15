@@ -1751,3 +1751,125 @@ test("Pass 38: Hydra setFunction blocks setter-reentrancy into _addMethod/change
   assert.equal(run.status, 0, `Hydra Pass 38 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /HYDRA_PASS38_OK/);
 });
+
+test("Pass 39: Hydra render() validates outputs, locks hydra.canvas width/height & s0..s3 dimensions, and destroys replaced source textures", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const script = `
+    import assert from "node:assert/strict";
+    import Output from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href)};
+    import HydraSource from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href)};
+    import GeneratorFactory from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href)};
+    import { hardenHydraRuntime } from ${JSON.stringify(pathToFileURL(join(ROOT, "hydra/hardening.ts")).href)};
+
+    let destroyedTextures = 0;
+    const reglFn = (spec) => {
+      if (typeof spec.framebuffer === "function") spec.framebuffer();
+      return spec;
+    };
+    const fakeRegl = Object.assign(reglFn, {
+      buffer: () => Object.assign(() => {}, { destroy() {}, subdata() {}, _buffer: { destroy() {} } }),
+      texture: () => Object.assign(() => {}, {
+        destroy() { destroyedTextures++; },
+        subimage() {},
+        resize() {},
+        width: 64,
+        height: 64,
+      }),
+      framebuffer: (opts) => Object.assign(() => {}, { color: [opts.color], destroy() {}, use() {}, resize() {} }),
+      prop: (k) => ({ __prop: k }),
+      clear() {},
+      frame() { return { cancel() {} }; },
+      destroy() {},
+      on() {},
+    });
+    const fakeCanvasProto = {};
+    let backingW = 640;
+    let backingH = 480;
+    Object.defineProperty(fakeCanvasProto, "width", {
+      configurable: true,
+      get() { return backingW; },
+      set(v) { backingW = Number(v); },
+    });
+    Object.defineProperty(fakeCanvasProto, "height", {
+      configurable: true,
+      get() { return backingH; },
+      set(v) { backingH = Number(v); },
+    });
+    const fakeCanvas = Object.create(fakeCanvasProto);
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, precision: "mediump", label: "o" + i, width: 64, height: 64 }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    let activeRenderOut = outputs[0];
+    const hydraObj = {
+      canvas: fakeCanvas,
+      o: outputs,
+      s: sources,
+      regl: fakeRegl,
+      _render(out) { activeRenderOut = out || outputs[0]; },
+      hush() {},
+      tick() {
+        void this.canvas.width;
+        void this.canvas.height;
+        activeRenderOut.getCurrent();
+      },
+    };
+    const synth = {
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      render: hydraObj._render.bind(hydraObj),
+      hush() {},
+      update: () => {},
+      afterUpdate: () => {},
+    };
+    const gen = new GeneratorFactory({
+      defaultOutput: outputs[0],
+      defaultUniforms: { time: fakeRegl.prop("time"), resolution: fakeRegl.prop("resolution") },
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    hydraObj.generator = gen;
+    hydraObj.synth = synth;
+    synth.setFunction = gen.setFunction.bind(gen);
+    const { resetSketch, tickFrame } = hardenHydraRuntime(hydraObj, synth);
+
+    // 1. synth.render(forgedOutput) and hydra._render(forgedOutput) must reject forged objects
+    //    so getCurrent() cannot run inside tickFrame() with hostOutputResourceDepth === 1.
+    let forgedRan = false;
+    assert.throws(() => synth.render({ getCurrent() { forgedRan = true; } }), TypeError);
+    assert.throws(() => hydraObj._render({ getCurrent() { forgedRan = true; } }), TypeError);
+    assert.doesNotThrow(() => synth.render(outputs[1]));
+    assert.doesNotThrow(() => synth.render());
+    tickFrame(16);
+    assert.equal(forgedRan, false);
+
+    // 2. hydra.canvas width/height are non-configurable own accessors and canvas is non-extensible.
+    assert.throws(() => Object.defineProperty(fakeCanvas, "width", { get() { return 1; } }), TypeError);
+    assert.throws(() => Object.defineProperty(fakeCanvas, "height", { get() { return 1; } }), TypeError);
+    assert.equal(Object.isExtensible(fakeCanvas), false);
+    fakeCanvas.width = 800;
+    assert.equal(fakeCanvas.width, 800);
+
+    // 3. s0.init({ src }) and s0.clear() destroy replaced regl textures instead of leaking them.
+    destroyedTextures = 0;
+    sources[0].init({ src: { width: 32, height: 32 } });
+    assert.equal(destroyedTextures, 1, "first s0.init({ src }) must destroy previous texture");
+    sources[0].init({ src: { width: 64, height: 64 } });
+    assert.equal(destroyedTextures, 2, "second s0.init({ src }) must destroy previous texture");
+    sources[0].clear();
+    assert.equal(destroyedTextures, 3, "s0.clear() must destroy previous texture");
+    resetSketch();
+    assert.ok(destroyedTextures >= 7, "resetSketch() must destroy replaced textures across all 4 sources");
+
+    // 4. s0.{width,height,pb} are non-configurable so sketches cannot brick setResolution().
+    assert.throws(() => Object.defineProperty(sources[0], "width", { set() { throw new Error("brick"); } }), TypeError);
+    assert.throws(() => Object.defineProperty(sources[0], "height", { set() { throw new Error("brick"); } }), TypeError);
+    assert.throws(() => Object.defineProperty(sources[0], "pb", { set() { throw new Error("brick"); } }), TypeError);
+    sources[0].width = 320;
+    sources[0].height = 240;
+    assert.equal(sources[0].width, 320);
+    assert.equal(sources[0].height, 240);
+    console.log("HYDRA_PASS39_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 39 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS39_OK/);
+});

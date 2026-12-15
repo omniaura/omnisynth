@@ -796,7 +796,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         let isAwaitUsingLead = false;
         if (inForHeader) {
           const awSt = forAwaitUsingState[parenLen - 1] || 0;
-          if (!prevWasMember && prevKind === "punct" && prevValue === "(" && word === "await") {
+          if (!prevWasMember && prevKind === "punct" && prevValue === "(" && decodedWord === "await") {
             forAwaitUsingState[parenLen - 1] = 1;
             isAwaitUsingLead = true;
           } else if (awSt === 1) {
@@ -854,7 +854,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             : isExprPosForFnClass());
         const isClassExpr = !prevWasMember && word === "class" && isExprPosForFnClass();
         const nextAsyncWasExpr = !prevWasMember && word === "async" && isExprPosForFnClass();
-        const nextForAwait = !prevWasMember && word === "await" && prevWasFor;
+        const nextForAwait = !prevWasMember && decodedWord === "await" && prevWasFor;
         const isBreakContinueLabel = !prevWasMember && prevWasBreakContinue && !sawLineTerm;
         const nextBreakContinue = !prevWasMember && (word === "break" || word === "continue");
         const nextFnHeader = isFnExpr

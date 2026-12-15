@@ -16,6 +16,8 @@
  * often reported as the relative or the parallel key.
  */
 
+import { clampFiniteSample } from "./dsp.ts";
+
 const NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
 const MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
 const MINOR = [6.33, 2.68, 3.52, 5.38, 2.6, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
@@ -87,7 +89,7 @@ function monoDown(channels: Float32Array[], sampleRate: number, opts: { start?: 
   const mono = (j: number) => {
     if (j < 0 || j >= total) return 0;
     let acc = 0;
-    for (const c of channels) acc += j < c.length ? c[j] : 0;
+    for (const c of channels) acc += j < c.length ? clampFiniteSample(c[j]) : 0;
     return acc / channels.length;
   };
   if (!opts.antialias || factor === 1) {
@@ -117,7 +119,9 @@ function monoDown(channels: Float32Array[], sampleRate: number, opts: { start?: 
   const invCh = 1 / numCh;
   const chunkOut = 4096;
   const chunkBufLen = chunkOut * factor + taps;
-  const monoChunk = new Float32Array(chunkBufLen);
+  // Accumulate in float64 with finite sample clamping so multi-channel extreme float32 WAVs
+  // (e.g. ±3e38) cannot overflow float32 into ±Infinity and produce NaN through signed FIR taps.
+  const monoChunk = new Float64Array(chunkBufLen);
   for (let outStart = 0; outStart < n; outStart += chunkOut) {
     const outEnd = Math.min(n, outStart + chunkOut);
     const inBase = start + outStart * factor - half;
@@ -128,7 +132,7 @@ function monoDown(channels: Float32Array[], sampleRate: number, opts: { start?: 
     for (let ch = 0; ch < numCh; ch++) {
       const c = channels[ch];
       const hi = Math.min(validHi, c.length - inBase);
-      for (let idx = validLo; idx < hi; idx++) monoChunk[idx] += c[inBase + idx];
+      for (let idx = validLo; idx < hi; idx++) monoChunk[idx] += clampFiniteSample(c[inBase + idx]);
     }
     if (numCh > 1) {
       for (let idx = validLo; idx < validHi; idx++) monoChunk[idx] *= invCh;
@@ -137,7 +141,7 @@ function monoDown(channels: Float32Array[], sampleRate: number, opts: { start?: 
       const off = (i - outStart) * factor;
       let acc = 0;
       for (let k = 0; k < taps; k++) acc += h[k] * monoChunk[off + k];
-      x[i] = acc;
+      x[i] = clampFiniteSample(acc);
     }
   }
   return { x, sr: sampleRate / factor };
@@ -260,8 +264,8 @@ export function estimateTempo(channels: Float32Array[], sampleRate: number): Tem
     }
     return bpm;
   };
-  if (best.score <= 0) return { bpm: null, confidence: 0, alternative: null };
-  return { bpm: Math.round(refine(best.bpm) * 10) / 10, confidence: Math.round(confidence * 100) / 100, alternative: Math.round(alt.bpm) };
+  if (!best || !Number.isFinite(best.score) || best.score <= 0) return { bpm: null, confidence: 0, alternative: null };
+  return { bpm: Math.round(refine(best.bpm) * 10) / 10, confidence: Number.isFinite(confidence) ? Math.round(confidence * 100) / 100 : 0, alternative: Math.round(alt.bpm) };
 }
 
 function pearson(a: number[], b: number[]): number {
@@ -319,8 +323,9 @@ export function estimateKey(channels: Float32Array[], sampleRate: number): KeyEs
   }
   candidates.sort((a, b) => b.r - a.r);
   const best = candidates[0];
+  if (!best || !Number.isFinite(best.r)) return { key: null, confidence: 0, alternatives: [] };
   const relative = (c: { root: number; minor: boolean }) => (best.minor ? !c.minor && c.root === (best.root + 3) % 12 : c.minor && c.root === (best.root + 9) % 12);
   const rival = candidates.find((c) => c !== best && !relative(c)) ?? candidates[1];
-  const confidence = Math.max(0, Math.min(0.95, (best.r - rival.r) * 2.5));
+  const confidence = Number.isFinite(rival.r) ? Math.max(0, Math.min(0.95, (best.r - rival.r) * 2.5)) : 0;
   return { key: best.key, confidence: Math.round(confidence * 100) / 100, alternatives: candidates.slice(1, 4).map((c) => c.key) };
 }

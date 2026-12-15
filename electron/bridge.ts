@@ -131,6 +131,7 @@ export class Bridge {
       bridgeDataDir: bridgeDir(),
       xdgConfigHome: process.env.XDG_CONFIG_HOME,
       dittoConfigDir: process.env.DITTO_CONFIG_DIR,
+      dittoHomeDirs: [process.env.DITTO_DESKTOP_HOME, process.env.DITTO_HOME, process.env.T3CODE_HOME],
     };
   }
 

@@ -342,6 +342,11 @@ export function hardenHydraRuntime(
   // Capture and lock core Hydra cleanup and frame-loop methods so untrusted sketches cannot
   // overwrite or shadow `synth.{hush,solid,render}`, `s0..s3.{clear,tick,getTexture}`, or
   // `o0..o3.{tick,render,getCurrent,getTexture}` to persist malicious hooks across sketches.
+  const validOutputs = new _WeakSet<object>();
+  for (let i = 0; i < 4; i++) {
+    const outObj = synth[`o${i}`];
+    if (outObj && typeof outObj === "object") _ReflectApply(_WeakSetAdd, validOutputs, [outObj]);
+  }
   const origHush =
     typeof hydra.hush === "function"
       ? (_ReflectApply(_FunctionBind, hydra.hush, [hydra]) as () => void)
@@ -356,11 +361,114 @@ export function hardenHydraRuntime(
     typeof synth.render === "function"
       ? (_ReflectApply(_FunctionBind, synth.render, [synth]) as (o?: unknown) => void)
       : null;
+  const origHydraInternalRender =
+    typeof hydra._render === "function"
+      ? (_ReflectApply(_FunctionBind, hydra._render, [hydra]) as (o?: unknown) => void)
+      : null;
+  const guardedRender = origRender
+    ? function render(this: unknown, output?: unknown) {
+        if (output !== undefined && output !== null) {
+          if (typeof output !== "object" || !_ReflectApply(_WeakSetHas, validOutputs, [output])) {
+            throw new _TypeError("Hydra render() target must be a valid Hydra output (o0..o3) or omitted.");
+          }
+        }
+        return origRender(output);
+      }
+    : null;
+  const guardedHydraInternalRender = origHydraInternalRender
+    ? function _render(this: unknown, output?: unknown) {
+        if (output !== undefined && output !== null) {
+          if (typeof output !== "object" || !_ReflectApply(_WeakSetHas, validOutputs, [output])) {
+            throw new _TypeError("Hydra _render() target must be a valid Hydra output (o0..o3) or omitted.");
+          }
+        }
+        return origHydraInternalRender(output);
+      }
+    : null;
+  if (guardedRender) {
+    const renderDesc = _ObjectGetOwnPropertyDescriptor(synth, "render");
+    if (!renderDesc || renderDesc.configurable !== false) {
+      _ObjectDefineProperty(synth, "render", {
+        value: guardedRender,
+        writable: false,
+        configurable: false,
+        enumerable: renderDesc?.enumerable ?? true,
+      });
+    }
+  }
+  if (guardedHydraInternalRender) {
+    if (hydraProto && hydraProto !== Object.prototype) {
+      const protoRenderDesc = _ObjectGetOwnPropertyDescriptor(hydraProto, "_render");
+      if (!protoRenderDesc || protoRenderDesc.configurable !== false) {
+        _ObjectDefineProperty(hydraProto, "_render", {
+          value: guardedHydraInternalRender,
+          writable: false,
+          configurable: false,
+          enumerable: protoRenderDesc?.enumerable ?? false,
+        });
+      }
+    }
+    const ownInternalRenderDesc = _ObjectGetOwnPropertyDescriptor(hydra, "_render");
+    if (!ownInternalRenderDesc || ownInternalRenderDesc.configurable !== false) {
+      _ObjectDefineProperty(hydra, "_render", {
+        value: guardedHydraInternalRender,
+        writable: false,
+        configurable: false,
+        enumerable: ownInternalRenderDesc?.enumerable ?? false,
+      });
+    }
+  }
   for (const method of ["hush", "solid", "render"]) {
     lockOwnOrInheritedMethod(synth, null, method);
   }
   if (hydraProto && hydraProto !== Object.prototype) lockOwnOrInheritedMethod(hydraProto, null, "hush");
   lockOwnOrInheritedMethod(hydra, hydraProto, "hush");
+
+  // Lock `hydra.canvas` `width`/`height` as own non-configurable accessors and prevent extensions
+  // so untrusted sketches cannot shadow `document.getElementById("hydra").width` with a hostile
+  // getter that runs inside `tickFrame()` while `hostOutputResourceDepth === 1` and survives resets.
+  const hydraCanvas = hydra.canvas;
+  if (hydraCanvas && typeof hydraCanvas === "object") {
+    const canvasObj = hydraCanvas as Record<string, unknown>;
+    for (const dim of ["width", "height"] as const) {
+      const ownDesc = _ObjectGetOwnPropertyDescriptor(canvasObj, dim);
+      if (ownDesc && ownDesc.configurable === false) continue;
+      const protoDesc = resolvePrototypeDataDescriptor(_ObjectGetPrototypeOf(canvasObj) as object | null, dim);
+      if (protoDesc && (typeof protoDesc.get === "function" || typeof protoDesc.set === "function")) {
+        const origGet = protoDesc.get;
+        const origSet = protoDesc.set;
+        _ObjectDefineProperty(canvasObj, dim, {
+          configurable: false,
+          enumerable: true,
+          get(this: unknown) {
+            return origGet ? _ReflectApply(origGet, this, []) : 0;
+          },
+          set(this: unknown, v: unknown) {
+            if (origSet) _ReflectApply(origSet, this, [v]);
+          },
+        });
+      } else {
+        let slot = _Number(canvasObj[dim] ?? 0);
+        if (!_isFinite(slot) || slot < 0) slot = 0;
+        _ObjectDefineProperty(canvasObj, dim, {
+          configurable: false,
+          enumerable: true,
+          get() {
+            return slot;
+          },
+          set(v: unknown) {
+            const n = _Number(v);
+            if (_isFinite(n) && n >= 0) slot = n;
+          },
+        });
+      }
+    }
+    try {
+      if (_ObjectIsExtensible(canvasObj)) _ObjectPreventExtensions(canvasObj);
+    } catch {
+      /* ignore non-extensible host element */
+    }
+  }
 
   // Freeze live `o`/`s` output/source arrays and lock `o`, `s`, `o0..o3`, `s0..s3` properties on
   // both `hydra` and `synth` so untrusted sketches cannot append persistent `{ tick() {} }` hooks
@@ -411,18 +519,41 @@ export function hardenHydraRuntime(
     hardenRegl((synth[`o${i}`] as { regl?: unknown } | undefined)?.regl);
   }
 
+  const sourceTextureDestroyers = new _WeakMap<object, () => void>();
   const lockSourceTexture = (tex: unknown): void => {
     if (!tex || (typeof tex !== "object" && typeof tex !== "function")) return;
+    if (!_ReflectApply(_WeakMapGet, sourceTextureDestroyers, [tex as object])) {
+      const destroyDesc = _ObjectGetOwnPropertyDescriptor(tex as object, "destroy");
+      const rawDestroy = destroyDesc && "value" in destroyDesc ? destroyDesc.value : (tex as { destroy?: unknown }).destroy;
+      if (typeof rawDestroy === "function") {
+        _ReflectApply(_WeakMapSet, sourceTextureDestroyers, [
+          tex as object,
+          _ReflectApply(_FunctionBind, rawDestroy, [tex]) as () => void,
+        ]);
+      }
+    }
     lockDisabledMethod(tex as object, "destroy");
     lockExistingMethod(tex as object, "_texture");
   };
+  const destroySourceTexture = (tex: unknown): void => {
+    if (!tex || (typeof tex !== "object" && typeof tex !== "function")) return;
+    const destroyFn = _ReflectApply(_WeakMapGet, sourceTextureDestroyers, [tex as object]) as (() => void) | undefined;
+    if (!destroyFn) return;
+    try {
+      destroyFn();
+    } catch {
+      /* ignore already-destroyed texture */
+    }
+  };
 
-  // Back s0..s3 mutable fields (`src`, `tex`, `dynamic`) with private WeakMap slots, gate
+  // Back s0..s3 mutable fields (`src`, `tex`, `dynamic`, `width`, `height`) with private WeakMap slots, gate
   // `s0..s3.{tex,getTexture,regl.texture}` behind `hostOutputResourceDepth` so untrusted sketches
-  // can never obtain callable regl texture handles, and lock `regl`, `label`, and `canvases`.
+  // can never obtain callable regl texture handles, and lock `regl`, `label`, `pb`, and `canvases`.
   const sourceSrcMap = new _WeakMap<object, unknown>();
   const sourceTexMap = new _WeakMap<object, unknown>();
   const sourceDynamicMap = new _WeakMap<object, boolean>();
+  const sourceWidthMap = new _WeakMap<object, number>();
+  const sourceHeightMap = new _WeakMap<object, number>();
   const sourceCanvasesMap = new _WeakMap<object, Record<string, unknown>>();
   const sourceTextureCreators = new _WeakMap<object, (o: unknown) => unknown>();
   const hardenedSources = new _WeakSet<object>();
@@ -465,9 +596,11 @@ export function hardenHydraRuntime(
       _ReflectApply(_WeakMapSet, sourceSrcMap, [this, null]);
       const mkTex = (_ReflectApply(_WeakMapGet, sourceTextureCreators, [this]) as ((o: unknown) => unknown) | undefined) ?? capturedReglTexture;
       if (mkTex) {
+        const prevTex = _ReflectApply(_WeakMapGet, sourceTexMap, [this]);
         const freshTex = mkTex({ shape: [1, 1] });
         lockSourceTexture(freshTex);
         _ReflectApply(_WeakMapSet, sourceTexMap, [this, freshTex]);
+        if (prevTex && prevTex !== freshTex) destroySourceTexture(prevTex);
       }
     };
   }
@@ -531,9 +664,11 @@ export function hardenHydraRuntime(
               _ReflectApply(_WeakMapSet, sourceSrcMap, [this, srcVal]);
               const mkTex = (_ReflectApply(_WeakMapGet, sourceTextureCreators, [this]) as ((o: unknown) => unknown) | undefined) ?? capturedReglTexture;
               if (mkTex) {
+                const prevTex = _ReflectApply(_WeakMapGet, sourceTexMap, [this]);
                 const nextTex = mkTex({ data: srcVal, ...cleanParams });
                 lockSourceTexture(nextTex);
                 _ReflectApply(_WeakMapSet, sourceTexMap, [this, nextTex]);
+                if (prevTex && prevTex !== nextTex) destroySourceTexture(prevTex);
               }
             }
             if (hasDynamic) {
@@ -659,10 +794,45 @@ export function hardenHydraRuntime(
       lockExistingMethod(srcObj, "regl");
     }
     lockExistingMethod(srcObj, "label");
+    if (_ObjectHasOwn(srcObj, "pb")) {
+      lockExistingMethod(srcObj, "pb");
+    } else if (_ObjectIsExtensible(srcObj)) {
+      _ObjectDefineProperty(srcObj, "pb", {
+        value: null,
+        writable: false,
+        configurable: false,
+        enumerable: true,
+      });
+    }
     _ReflectApply(_WeakMapSet, sourceSrcMap, [srcObj, srcObj.src ?? null]);
     lockSourceTexture(srcObj.tex);
     _ReflectApply(_WeakMapSet, sourceTexMap, [srcObj, srcObj.tex]);
     _ReflectApply(_WeakMapSet, sourceDynamicMap, [srcObj, Boolean(srcObj.dynamic ?? true)]);
+    const initSrcW = _Number(srcObj.width ?? 0);
+    const initSrcH = _Number(srcObj.height ?? 0);
+    _ReflectApply(_WeakMapSet, sourceWidthMap, [srcObj, _isFinite(initSrcW) && initSrcW >= 0 ? initSrcW : 0]);
+    _ReflectApply(_WeakMapSet, sourceHeightMap, [srcObj, _isFinite(initSrcH) && initSrcH >= 0 ? initSrcH : 0]);
+    for (const [dimField, dimMap] of [
+      ["width", sourceWidthMap],
+      ["height", sourceHeightMap],
+    ] as const) {
+      const dd = _ObjectGetOwnPropertyDescriptor(srcObj, dimField);
+      if (!dd || dd.configurable !== false) {
+        _ObjectDefineProperty(srcObj, dimField, {
+          configurable: false,
+          enumerable: dd?.enumerable ?? true,
+          get(this: object) {
+            return _ReflectApply(_WeakMapGet, dimMap, [this]);
+          },
+          set(this: object, v: unknown) {
+            const n = _Number(v);
+            if (_isFinite(n) && n >= 0) {
+              _ReflectApply(_WeakMapSet, dimMap, [this, n]);
+            }
+          },
+        });
+      }
+    }
     const cleanCanvases = _ObjectCreate(null) as Record<string, unknown>;
     _ReflectApply(_WeakMapSet, sourceCanvasesMap, [srcObj, cleanCanvases]);
     const canvasesDesc = _ObjectGetOwnPropertyDescriptor(srcObj, "canvases");
@@ -722,7 +892,6 @@ export function hardenHydraRuntime(
   // persist malicious getters on `o0.{fbos,attributes,uniforms,vert,pingPongIndex}`.
   const o0Obj = synth.o0 as object | undefined;
   const outputProto = o0Obj && typeof o0Obj === "object" ? (_ObjectGetPrototypeOf(o0Obj) as object | null) : null;
-  const validOutputs = new _WeakSet<object>();
   const validSources = new _WeakSet<object>();
   for (let i = 0; i < 4; i++) {
     const srcObj = synth[`s${i}`];

@@ -2473,6 +2473,25 @@ export function extractCssDataUrls(cssText: string): string[] {
       if (i < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [i]) as number) === quote) i++;
       continue;
     }
+    // CSS Syntax §4.3.1: `#url(` is `<hash-token "url">` + `(` and `@url(` is `<at-keyword-token "url">` + `(`,
+    // never an unquoted `<url-token>`. Consume `#`/`@` + ident/escape so `#url(/*)` and `@url(/*)` open a comment.
+    if (c === 0x23 || c === 0x40) {
+      let p = i + 1;
+      while (p < rawLen) {
+        const ic = _ReflectApply(_StringCharCodeAt, cssText, [p]) as number;
+        if (isIdentChar(ic)) {
+          p++;
+        } else if (ic === 0x5c) {
+          const esc = readCssEscape(p);
+          if (esc.next === p + 1 && esc.ch === "\\") break;
+          p = esc.next;
+        } else {
+          break;
+        }
+      }
+      i = p;
+      continue;
+    }
     if (isIdentChar(c) || c === 0x5c) {
       let ident = "";
       let p = i;
@@ -2738,6 +2757,25 @@ function stripCssComments(cssText: string): string {
       }
       continue;
     }
+    // CSS Syntax §4.3.1: `#url(` (`<hash-token>`) and `@url(` (`<at-keyword-token>`) are not `<url-token>`,
+    // so `/*` immediately following them opens a real CSS comment in Blink.
+    if (ch === 0x23 || ch === 0x40) {
+      let p = i + 1;
+      while (p < len) {
+        const ic = _ReflectApply(_StringCharCodeAt, cssText, [p]) as number;
+        if (isIdentChar(ic)) {
+          p++;
+        } else if (ic === 0x5c) {
+          const esc = readCssEscape(p);
+          if (esc.next === p + 1 && esc.ch === "\\") break;
+          p = esc.next;
+        } else {
+          break;
+        }
+      }
+      i = p;
+      continue;
+    }
     // Preserve unquoted `url(...)` tokens (including CSS-escaped forms like `\75 rl(/*)`)
     // per CSS Syntax Level 3 §4.3.4/§4.3.6 so `/*` inside `<url-token>` cannot open a comment.
     if (isIdentChar(ch) || ch === 0x5c) {
@@ -2825,23 +2863,57 @@ function stripCssComments(cssText: string): string {
 function hasBlockedCssBlobImport(cssText: string): boolean {
   const decommented = stripCssComments(cssText);
   const unescaped = (_ReflectApply(_StringIndexOf, decommented, ["\\"]) as number) >= 0 ? unescapeCssText(decommented) : decommented;
-  let stripped = "";
-  let segStart = 0;
-  for (let i = 0; i < unescaped.length; i++) {
-    const ch = _ReflectApply(_StringCharCodeAt, unescaped, [i]) as number;
-    if (ch <= 0x1f) {
-      if (i > segStart) stripped += _ReflectApply(_StringSlice, unescaped, [segStart, i]) as string;
-      segStart = i + 1;
+  const lowerRaw = _ReflectApply(_StringToLowerCase, unescaped, []) as string;
+  const stripC0Controls = (s: string): string => {
+    let out = "";
+    let segStart = 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = _ReflectApply(_StringCharCodeAt, s, [i]) as number;
+      if (ch <= 0x1f) {
+        if (i > segStart) out += _ReflectApply(_StringSlice, s, [segStart, i]) as string;
+        segStart = i + 1;
+      }
     }
-  }
-  if (unescaped.length > segStart) stripped += _ReflectApply(_StringSlice, unescaped, [segStart, unescaped.length]) as string;
-  const lower = _ReflectApply(_StringToLowerCase, stripped, []) as string;
-  let importPos = _ReflectApply(_StringIndexOf, lower, ["@import"]) as number;
+    if (s.length > segStart) out += _ReflectApply(_StringSlice, s, [segStart, s.length]) as string;
+    return out;
+  };
+  // Scan on newline-preserving decommented CSS first so unescaped newlines terminate bad strings
+  // (CSS Syntax Level 3 §4.3.5), then strip C0 controls within each `@import` statement.
+  let importPos = _ReflectApply(_StringIndexOf, lowerRaw, ["@import"]) as number;
   while (importPos >= 0) {
     let stmtEnd = importPos + 7;
     let inQuote = 0;
-    while (stmtEnd < lower.length) {
-      const ch = _ReflectApply(_StringCharCodeAt, lower, [stmtEnd]) as number;
+    while (stmtEnd < lowerRaw.length) {
+      const ch = _ReflectApply(_StringCharCodeAt, lowerRaw, [stmtEnd]) as number;
+      if (inQuote) {
+        if (ch === 0x5c) {
+          stmtEnd += 2;
+          continue;
+        }
+        if (ch === inQuote || ch === 0x0a || ch === 0x0c || ch === 0x0d) inQuote = 0;
+        stmtEnd++;
+        continue;
+      }
+      if (ch === 0x22 || ch === 0x27) {
+        inQuote = ch;
+        stmtEnd++;
+        continue;
+      }
+      if (ch === 0x3b || ch === 0x7b) break;
+      stmtEnd++;
+    }
+    const stmtText = stripC0Controls(_ReflectApply(_StringSlice, lowerRaw, [importPos + 7, stmtEnd]) as string);
+    if ((_ReflectApply(_StringIndexOf, stmtText, ["blob:"]) as number) >= 0) return true;
+    importPos = _ReflectApply(_StringIndexOf, lowerRaw, ["@import", stmtEnd > importPos + 7 ? stmtEnd : importPos + 7]) as number;
+  }
+  // Also scan C0-stripped text to catch obfuscated `@im\x00port` / `@im\tport` sequences.
+  const stripped = stripC0Controls(lowerRaw);
+  let strippedPos = _ReflectApply(_StringIndexOf, stripped, ["@import"]) as number;
+  while (strippedPos >= 0) {
+    let stmtEnd = strippedPos + 7;
+    let inQuote = 0;
+    while (stmtEnd < stripped.length) {
+      const ch = _ReflectApply(_StringCharCodeAt, stripped, [stmtEnd]) as number;
       if (inQuote) {
         if (ch === 0x5c) {
           stmtEnd += 2;
@@ -2859,9 +2931,9 @@ function hasBlockedCssBlobImport(cssText: string): boolean {
       if (ch === 0x3b || ch === 0x7b) break;
       stmtEnd++;
     }
-    const blobPos = _ReflectApply(_StringIndexOf, lower, ["blob:", importPos + 7]) as number;
+    const blobPos = _ReflectApply(_StringIndexOf, stripped, ["blob:", strippedPos + 7]) as number;
     if (blobPos >= 0 && blobPos < stmtEnd) return true;
-    importPos = _ReflectApply(_StringIndexOf, lower, ["@import", stmtEnd > importPos + 7 ? stmtEnd : importPos + 7]) as number;
+    strippedPos = _ReflectApply(_StringIndexOf, stripped, ["@import", stmtEnd > strippedPos + 7 ? stmtEnd : strippedPos + 7]) as number;
   }
   return false;
 }
@@ -4397,12 +4469,6 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         continue;
       }
-      if (_ArrayIsArray(cur)) {
-        for (let i = 0; i < cur.length; i++) {
-          if (i in cur) stack[stack.length] = cur[i];
-        }
-        continue;
-      }
       // Native Map / Set created by structuredClone
       if (_MapSizeGet) {
         let isMap = false;
@@ -4438,11 +4504,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         if (isSet) continue;
       }
-      // Plain objects / Errors / etc. (guaranteed getter-free on structuredClone output;
-      // use getOwnPropertyNames so non-enumerable Error.cause / AggregateError.errors are inspected too)
+      // Arrays (including expando properties & sparse arrays), plain objects, Errors, etc.
+      // HTML StructuredSerializeInternal clones ALL own enumerable string keys on Arrays, so
+      // traversing getOwnPropertyNames (skipping "length" on Arrays) covers both indexed elements
+      // and expando properties while avoiding O(cur.length) hangs on sparse arrays (`a[0x7fffffff]=1`).
+      // Push only object values so large flat arrays of primitives stay within the visited-object budget.
+      const isArr = _ArrayIsArray(cur);
       const keys = _ObjectGetOwnPropertyNames(cur);
       for (let i = 0; i < keys.length; i++) {
-        stack[stack.length] = (cur as Record<string, unknown>)[keys[i]];
+        const k = keys[i];
+        if (isArr && k === "length") continue;
+        const val = (cur as Record<string, unknown>)[k];
+        if (val && typeof val === "object") stack[stack.length] = val;
       }
     }
 

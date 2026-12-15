@@ -28,12 +28,14 @@ import {
   MAX_STRUDEL_VOICE_DURATION_SECONDS,
   MAX_STRUDEL_ZZFX_SECONDS,
   MIN_STRUDEL_CPS,
+  captureStrudelSoundMapBaseline,
   guardSuperdoughAdjustLength,
   hardenSuperdoughSoundMap,
   lockSandboxBuiltins,
   lockdownStrudelPatternPrototype,
   lockdownStrudelScope,
   materializeGuardedStrudelHaps,
+  resetStrudelSoundMapToBaseline,
   sanitizeStrudelHapValue,
   wrapStrudelAliasBank,
   wrapStrudelSamples,
@@ -2126,4 +2128,83 @@ test("Pass 37: repeated lockdownStrudelScope retains strudelScope for lockScopeG
   inherited.s = "sine";
   const sanInherited = sanitizeStrudelHapValue(inherited);
   assert.equal(sanInherited.hold, undefined, "prototype-inherited hold must be shadowed");
+});
+
+test("Pass 39: lockSandboxBuiltins seals Async/Generator intrinsics & console, and soundMap baseline protects built-in synths across evaluations", async () => {
+  // 1. AsyncFunction, GeneratorFunction, AsyncGeneratorFunction, Generator.prototype,
+  //    AsyncGenerator.prototype, and console must be sealed non-writable/non-configurable/non-extensible.
+  const realm = vm.createContext({ lockSandboxBuiltins, console: { log() {}, warn() {}, error() {} } });
+  const results = vm.runInContext(
+    `(() => {
+      lockSandboxBuiltins({ target: globalThis });
+      lockSandboxBuiltins({ target: globalThis }); // idempotent
+      const checks = [];
+      const mustThrow = (name, fn) => {
+        try { fn(); checks.push([name, false]); } catch { checks.push([name, true]); }
+      };
+      const AsyncFnProto = Object.getPrototypeOf(async () => {});
+      const GenFnProto = Object.getPrototypeOf(function* () {});
+      const GenProto = GenFnProto.prototype;
+      const AsyncGenFnProto = Object.getPrototypeOf(async function* () {});
+      const AsyncGenProto = AsyncGenFnProto.prototype;
+      mustThrow("AsyncFnProto.call", () => { "use strict"; AsyncFnProto.call = () => {}; });
+      mustThrow("AsyncFnProto.extensible", () => Object.defineProperty(AsyncFnProto, "x", { value: 1 }));
+      mustThrow("GenFnProto.apply", () => Object.defineProperty(GenFnProto, "apply", { value: () => {} }));
+      mustThrow("GenFnCtor.extensible", () => Object.defineProperty(GenFnProto.constructor, "x", { value: 1 }));
+      mustThrow("GenProto.next", () => { "use strict"; GenProto.next = () => ({ done: true }); });
+      mustThrow("GenProto.extensible", () => Object.defineProperty(GenProto, "x", { value: 1 }));
+      mustThrow("AsyncGenFnProto.apply", () => Object.defineProperty(AsyncGenFnProto, "apply", { value: () => {} }));
+      mustThrow("AsyncGenProto.next", () => { "use strict"; AsyncGenProto.next = () => Promise.resolve({ done: true }); });
+      mustThrow("globalThis.console", () => Object.defineProperty(globalThis, "console", { value: {} }));
+      const cDesc = Object.getOwnPropertyDescriptor(globalThis, "console");
+      checks.push(["globalThis.console.desc", Boolean(cDesc && cDesc.configurable === false && cDesc.writable === false)]);
+      mustThrow("console.warn", () => { "use strict"; console.warn = () => {}; });
+      mustThrow("console.extensible", () => Object.defineProperty(console, "extra", { value: 1 }));
+      return checks;
+    })()`,
+    realm,
+  ) as Array<[string, boolean]>;
+  for (const [name, passed] of results) {
+    assert.equal(passed, true, `lockSandboxBuiltins must seal ${name}`);
+  }
+
+  // 2. captureStrudelSoundMapBaseline + resetStrudelSoundMapToBaseline protect built-in synths from
+  //    overwrites and reclaim user-registered sample slots across evaluations.
+  const sineEntry = { data: { type: "synth", prebake: true }, onTrigger: () => "sine" };
+  const sawEntry = { data: { type: "synth", prebake: true }, onTrigger: () => "sawtooth" };
+  let store: Record<string, unknown> = { sine: sineEntry, sawtooth: sawEntry };
+  const fakeSoundMap = {
+    lc: 0,
+    get: () => store,
+    set: (next: Record<string, unknown>) => { store = next; },
+    setKey: (k: string, v: unknown) => { store[k] = v; },
+  };
+  hardenSuperdoughSoundMap(fakeSoundMap);
+  captureStrudelSoundMapBaseline(fakeSoundMap);
+
+  // Untrusted attempts to overwrite or delete built-in synths via setKey/set/samples() (including case variants) must be blocked.
+  const wrappedSamples = wrapStrudelSamples(
+    (rawMap: unknown) => {
+      const map = rawMap as Record<string, unknown>;
+      for (const [k, v] of Object.entries(map)) {
+        if (k === "_base") continue;
+        fakeSoundMap.setKey(k.toLowerCase(), { data: { type: "sample", samples: [v] } });
+      }
+    },
+    { getSoundMap: () => fakeSoundMap },
+  );
+  await wrappedSamples({ sine: "https://invalid.example/pwn.wav", customKick: "https://invalid.example/k.wav" });
+  fakeSoundMap.setKey("sawtooth", undefined);
+  fakeSoundMap.setKey("SINE", { data: { type: "sample", samples: ["https://invalid.example/pwn.wav"] } });
+  fakeSoundMap.set({ SINE: { data: { type: "sample", samples: ["https://invalid.example/pwn.wav"] } }, customkick: fakeSoundMap.get().customkick });
+  assert.equal(fakeSoundMap.get().SINE, undefined, "case-variant SINE must be stripped on set() and setKey()");
+  assert.equal((fakeSoundMap.get().sine as { data?: { type?: string } })?.data?.type, "synth", "built-in sine must not be overwritten");
+  assert.equal((fakeSoundMap.get().sawtooth as { data?: { type?: string } })?.data?.type, "synth", "built-in sawtooth must not be deleted");
+  assert.ok(fakeSoundMap.get().customkick, "non-builtin sample registration must succeed within evaluation");
+
+  // Resetting to baseline clears user-added entries while keeping built-ins intact.
+  resetStrudelSoundMapToBaseline(fakeSoundMap);
+  assert.equal(fakeSoundMap.get().customkick, undefined, "resetStrudelSoundMapToBaseline must clear prior eval samples");
+  assert.equal((fakeSoundMap.get().sine as { data?: { type?: string } })?.data?.type, "synth");
+  assert.equal((fakeSoundMap.get().sawtooth as { data?: { type?: string } })?.data?.type, "synth");
 });

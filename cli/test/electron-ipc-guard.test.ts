@@ -9751,3 +9751,295 @@ test("Pass 38: pre-decode ID3v2.3/MP4-elst/Ogg-Opus parsers, Transferable Stream
   assert.equal(mLow.dynamics.contrastBefore, null, "short clip contrastBefore must be null rather than NaN");
   assert.equal(mLow.dynamics.contrastAfter, null, "short clip contrastAfter must be null rather than NaN");
 });
+
+test("Pass 39: worklet escaped-await lexer, raw-FLAC/ADTS & MP4 zero-delta elst audio parsers, Array-expando clone & #url/@url CSS guards, Ditto/attachment isolation, and CLI tempo/DSP clamping", async () => {
+  // 1. Worklet module analyzer catches Unicode-escaped `await` in `for await` and `for (await using ... of)`.
+  const analyzeWorklet = createWorkletModuleAnalyzer();
+  for (const snippet of [
+    'for (\\u0061wait using of of /`/g) {}\nimport "https://example.invalid/x.js"; // `)',
+    'for \\u0061wait (const x of []) /`/g\nimport "https://example.invalid/x.js"; // `',
+    'for \\u0061wait (const x of /`/g) {}\nimport "https://example.invalid/x.js"; // `)',
+  ]) {
+    const res = analyzeWorklet(snippet);
+    assert.ok(
+      res.specifiers.some((s) => s.value === "https://example.invalid/x.js"),
+      `worklet analyzer must detect static import after escaped await in: ${snippet}`,
+    );
+  }
+
+  // 2. Pre-decode audio budget: headerless raw FLAC matching ADTS syncword (`0xFF 0xF8`) must be billed
+  //    against CRC-8-validated FLAC frames rather than a single ADTS frame.
+  const flacCrc8 = (buf: Uint8Array, start: number, end: number): number => {
+    let crc = 0;
+    for (let i = start; i < end; i++) {
+      crc ^= buf[i];
+      for (let b = 0; b < 8; b++) crc = (crc & 0x80) !== 0 ? ((crc << 1) ^ 0x07) & 0xff : (crc << 1) & 0xff;
+    }
+    return crc;
+  };
+  const makeRawFlacFrameHdr = (frameIndex: number): Uint8Array => {
+    // 0xFF 0xF8 (fixed blocksize FLAC syncword, also matches ADTS 0xFF 0xF0 mask),
+    // bsCode=0xE (16384 samples), srCode=0x4 (8 kHz -> 6x resample to 48 kHz),
+    // chCode=0x7 (8 channels), ssCode=0x4 (16-bit), reserved=0 -> 0x78.
+    const hdr = new Uint8Array(6);
+    hdr[0] = 0xff;
+    hdr[1] = 0xf8;
+    hdr[2] = 0xe4;
+    hdr[3] = 0x78;
+    hdr[4] = frameIndex & 0x7f;
+    hdr[5] = flacCrc8(hdr, 0, 5);
+    return hdr;
+  };
+  // Craft first 7 bytes so ADTS frameSize === total length (1800 bytes), filled with 60 valid 8kHz/8ch/16384-sample FLAC frame headers:
+  // 60 * 16384 * 8 * (48000 / 8000) = 47,185,920 samples > 32,000,000 budget!
+  const rawFlacPolyglot = new Uint8Array(1800);
+  const adtsFrameSize = rawFlacPolyglot.length; // 1800 = 0b0_0111_0000_1000
+  rawFlacPolyglot[0] = 0xff;
+  rawFlacPolyglot[1] = 0xf8; // protection_absent=0 -> headerSize=9, MPEG-4 ID=1, layer=00
+  rawFlacPolyglot[2] = 0xe4; // srIdx = (0xe4 >> 2) & 0x0f = 9 (12 kHz), chCfg hi bit = 0
+  rawFlacPolyglot[3] = 0x40 | ((adtsFrameSize >> 11) & 0x03); // chCfg=1 (mono), frameSize top 2 bits
+  rawFlacPolyglot[4] = (adtsFrameSize >> 3) & 0xff;
+  rawFlacPolyglot[5] = (adtsFrameSize & 0x07) << 5;
+  rawFlacPolyglot[6] = 0x00;
+  for (let fi = 0; fi < 60; fi++) {
+    rawFlacPolyglot.set(makeRawFlacFrameHdr(fi), 16 + fi * 24);
+  }
+  const flacPolyRes = estimateEncodedAudioSamples(rawFlacPolyglot, 32_000_000, 48000);
+  assert.equal(flacPolyRes.ok, false, "headerless raw FLAC matching ADTS syncword must be rejected");
+
+  // 3. Pre-decode MP4 `elst` replay with zero-delta `stts` (`sample_delta = 0`) must bill `packetCount * elstNonEmptyEntries`.
+  const box = (type: string, body: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(8 + body.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, out.length, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(body, 8);
+    return out;
+  };
+  const concatU8 = (...parts: Uint8Array[]): Uint8Array => {
+    const total = parts.reduce((s, p) => s + p.length, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) { out.set(p, off); off += p.length; }
+    return out;
+  };
+  const ftyp = box("ftyp", new Uint8Array([0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0, 0x69, 0x73, 0x6f, 0x6d]));
+  const mvhdBody = new Uint8Array(100);
+  new DataView(mvhdBody.buffer).setUint32(12, 1000, false); // timescale = 1000
+  new DataView(mvhdBody.buffer).setUint32(16, 50, false); // duration = 50 ticks
+  const mdhdBody = new Uint8Array(24);
+  new DataView(mdhdBody.buffer).setUint32(12, 48000, false);
+  new DataView(mdhdBody.buffer).setUint32(16, 48000, false);
+  const hdlrBody = new Uint8Array(25);
+  hdlrBody.set([0x73, 0x6f, 0x75, 0x6e], 8); // "soun"
+  // Minimal mp4a sample entry with 2ch @ 48 kHz and AAC-LC esds (AOT=2, srIdx=3 (48kHz), ch=2).
+  const esdsPayload = new Uint8Array([
+    0, 0, 0, 0,
+    0x03, 0x19, 0x00, 0x01, 0x00,
+    0x04, 0x11, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x05, 0x02, 0x11, 0x90,
+  ]);
+  const mp4aBody = new Uint8Array(28 + 8 + esdsPayload.length);
+  const mp4aDv = new DataView(mp4aBody.buffer);
+  mp4aDv.setUint16(16, 2, false); // channels = 2
+  mp4aDv.setUint32(24, 48000 << 16, false); // sampleRate = 48000.0
+  mp4aBody.set(box("esds", esdsPayload), 28);
+  const mp4aBox = box("mp4a", mp4aBody);
+  const stsdBody = concatU8(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), mp4aBox);
+  const sttsBody = new Uint8Array(16);
+  const sttsDv = new DataView(sttsBody.buffer);
+  sttsDv.setUint32(4, 1, false);
+  sttsDv.setUint32(8, 470, false); // 470 packets
+  sttsDv.setUint32(12, 0, false); // sample_delta = 0 (all packets pts = 0)
+  const stszBody = new Uint8Array(12);
+  new DataView(stszBody.buffer).setUint32(4, 10, false); // sample_size = 10
+  new DataView(stszBody.buffer).setUint32(8, 470, false); // sample_count = 470
+  const elstEntries = 50;
+  const elstBody = new Uint8Array(8 + elstEntries * 12);
+  const elstDv = new DataView(elstBody.buffer);
+  elstDv.setUint32(4, elstEntries, false);
+  for (let i = 0; i < elstEntries; i++) {
+    elstDv.setUint32(8 + i * 12, 1, false); // segment_duration = 1
+    elstDv.setInt32(8 + i * 12 + 4, 0, false); // media_time = 0 (non-empty)
+    elstDv.setUint32(8 + i * 12 + 8, 0x00010000, false); // media_rate = 1.0
+  }
+  const stbl = box("stbl", concatU8(box("stsd", stsdBody), box("stts", sttsBody), box("stsz", stszBody)));
+  const minf = box("minf", stbl);
+  const mdia = box("mdia", concatU8(box("mdhd", mdhdBody), box("hdlr", hdlrBody), minf));
+  const edts = box("edts", box("elst", elstBody));
+  const trak = box("trak", concatU8(edts, mdia));
+  const moov = box("moov", concatU8(box("mvhd", mvhdBody), trak));
+  const mp4ZeroDelta = concatU8(ftyp, moov);
+  const mp4Res = estimateEncodedAudioSamples(mp4ZeroDelta, 32_000_000, 48000);
+  assert.equal(mp4Res.ok, false, "MP4 zero-delta stts + 50 elst replay (470*50*1024*2 = 48.1M) must exceed 32M cap");
+
+  // 4. Graphics budget: structuredClone Array expando bypass & sparse array CPU hang, plus #url(/*)/@url(/*) CSS desync.
+  const gScript = `
+    import assert from "node:assert/strict";
+    import { installGraphicsAllocationGuards } from ${JSON.stringify(pathToFileURL(resolve(process.cwd(), "shared/graphics-budget.ts")).href)};
+
+    class FakeImageData {
+      constructor(w, h) { this._w = w; this._h = h; this.data = new Uint8ClampedArray(w * h * 4); }
+      get width() { if (!(this instanceof FakeImageData)) throw new TypeError("Illegal invocation"); return this._w; }
+      get height() { if (!(this instanceof FakeImageData)) throw new TypeError("Illegal invocation"); return this._h; }
+    }
+    const origStructuredClone = globalThis.structuredClone;
+    globalThis.ImageData = FakeImageData;
+    globalThis.structuredClone = (val, opts) => {
+      if (Array.isArray(val) && val.secret instanceof FakeImageData) {
+        const out = [];
+        out.secret = new FakeImageData(val.secret.width, val.secret.height);
+        return out;
+      }
+      return origStructuredClone(val, opts);
+    };
+    installGraphicsAllocationGuards({ maxDim: 4096 });
+
+    const img = new ImageData(16, 16);
+    const arr = [];
+    arr.secret = img;
+    assert.throws(
+      () => structuredClone(arr),
+      /cannot clone or transfer graphics surfaces/,
+      "structuredClone must inspect Array expando properties",
+    );
+
+    const sparse = [];
+    sparse[0x7fffffff] = 1;
+    const t0 = performance.now();
+    const clonedSparse = structuredClone(sparse);
+    const elapsed = performance.now() - t0;
+    assert.equal(clonedSparse[0x7fffffff], 1);
+    assert.ok(elapsed < 500, "sparse array clone inspection must not hang (" + elapsed + "ms)");
+
+    // Large flat arrays of primitives (> MAX_CLONE_SCAN_NODES) must remain cloneable.
+    const flat = new Array(150_000).fill(1);
+    const clonedFlat = structuredClone(flat);
+    assert.equal(clonedFlat.length, 150_000);
+    console.log("GRAPHICS_PASS39_OK");
+  `;
+  const gRun = spawnSync(process.execPath, ["--input-type=module", "-e", gScript], { encoding: "utf8", timeout: 10_000 });
+  assert.equal(gRun.status, 0, `Pass 39 graphics child test failed:\n${gRun.stderr}`);
+  assert.match(gRun.stdout, /GRAPHICS_PASS39_OK/);
+
+  // CSS comment-stripper desync via #url(/*) and @url(/*) must not bypass @import "blob:..." checks.
+  for (const cssPayload of [
+    '@import "x" supports((--a: #url(/*)"*/ "/*")));\n@import "blob:http://127.0.0.1/sheet";',
+    '@import "x" supports((--a: @url(/*)"*/ "/*")));\n@import "blob:http://127.0.0.1/sheet";',
+  ]) {
+    assert.throws(
+      () => assertSafeCssDataImages(cssPayload, "style"),
+      /@import with blob: URLs/,
+      `assertSafeCssDataImages must reject #url/@url desync: ${cssPayload}`,
+    );
+  }
+  // Verify cli/browser.ts initScript() style guard also rejects #url(/*) and @url(/*) desyncs.
+  const styleRealm = vm.createContext({
+    Math,
+    Number,
+    String,
+    Object,
+    Array,
+    Reflect,
+    Set,
+    Error,
+    TypeError,
+    RangeError,
+    document: { createElement: () => ({}), head: {}, documentElement: {} },
+    Node: { prototype: {} },
+    Element: { prototype: {} },
+    HTMLStyleElement: { prototype: {} },
+    CharacterData: { prototype: {} },
+    navigator: {},
+    window: {},
+  });
+  styleRealm.window = styleRealm;
+  // Extract assertSafeCliStyleCss directly from initScript(0) source and test it in isolation.
+  const cliInitSrc = initScript(0);
+  const fnStart = cliInitSrc.indexOf("const assertSafeCliStyleCss = (cssText) => {");
+  const fnEnd = cliInitSrc.indexOf("const getParentElementSafe = (node) => {", fnStart);
+  assert.ok(fnStart > 0 && fnEnd > fnStart, "initScript must contain assertSafeCliStyleCss");
+  const cliCssCheck = vm.runInContext(
+    `(() => {
+      const _String = String;
+      const _reflectApply = Reflect.apply;
+      const _indexOf = String.prototype.indexOf;
+      const _toLower = String.prototype.toLowerCase;
+      const _charCodeAt = String.prototype.charCodeAt;
+      const _slice = String.prototype.slice;
+      ${cliInitSrc.slice(fnStart, fnEnd)}
+      return assertSafeCliStyleCss;
+    })()`,
+    styleRealm,
+  ) as (css: string) => void;
+  for (const cssPayload of [
+    '@import "x" supports((--a: #url(/*)"*/ "/*")));\n@import "blob:http://127.0.0.1/sheet";',
+    '@import "x" supports((--a: @url(/*)"*/ "/*")));\n@import "blob:http://127.0.0.1/sheet";',
+  ]) {
+    assert.throws(
+      () => cliCssCheck(cssPayload),
+      /@import with blob: URLs/,
+      `cli/browser.ts assertSafeCliStyleCss must reject #url/@url desync`,
+    );
+  }
+
+  // 5. Electron Ditto accountKey origin binding, custom.key origin reset, cliMode host-resolver-rules,
+  //    and expanded bridge attachment denylist.
+  const dittoSrc = readFileSync(resolve(process.cwd(), "electron/ditto.ts"), "utf8");
+  assert.match(dittoSrc, /const SECRET_ACCOUNT_API_ORIGIN = "ditto\.accountApiOrigin"/);
+  assert.match(dittoSrc, /const DEFAULT_DITTO_API_ORIGIN = "https:\/\/api\.heyditto\.ai"/);
+  assert.match(dittoSrc, /setSecret\(SECRET_ACCOUNT_API_ORIGIN, new URL\(dittoApiBase\(\)\)\.origin\)/);
+  assert.match(dittoSrc, /deleteSecret\(SECRET_ACCOUNT_API_ORIGIN\)/);
+  assert.match(dittoSrc, /issuingApiOrigin !== DEFAULT_DITTO_API_ORIGIN && !process\.env\.DITTO_ROUTER_BASE\?\.trim\(\)/);
+
+  const mainSrc = readFileSync(resolve(process.cwd(), "electron/main.ts"), "utf8");
+  assert.match(mainSrc, /appendSwitch\("host-resolver-rules", "MAP \* ~NOTFOUND, EXCLUDE 127\.0\.0\.1"\)/);
+  assert.match(mainSrc, /if \(prevOrigin !== new URL\(validatedUrl\)\.origin\) \{\s*deleteSecret\("custom\.key"\);/);
+
+  const home = "/Users/testuser";
+  const attachOpts = {
+    home,
+    dittoHomeDirs: ["/opt/custom-ditto"],
+    resolveReal: (p: string) => p,
+    isRegularFile: () => true,
+  };
+  for (const blocked of [
+    `${home}/.kaggle/kaggle.json`,
+    `${home}/.sfdx/alias.json`,
+    `${home}/Library/Application Support/Claude/claude_desktop_config.json`,
+    `${home}/Library/Application Support/Cursor/User/globalStorage/state.vscdb.json`,
+    `${home}/Projects/song/.git/config`,
+    "/opt/custom-ditto/userdata/secrets/token.json",
+  ]) {
+    assert.equal(resolveAllowedBridgeAttachmentPath(blocked, attachOpts).ok, false, `must block ${blocked}`);
+  }
+  assert.equal(
+    resolveAllowedBridgeAttachmentPath(`${home}/Music/chord.txt`, attachOpts).ok,
+    true,
+    "ordinary user audio/text file must remain allowed",
+  );
+
+  // 6. CLI tempo/key/DSP float32 clamping & NaN resilience.
+  const [{ estimateTempo, estimateKey }, { analyzePcm }, { samplePeak, rmsDb }, { loudnessStats }] = await Promise.all([
+    import("../music-features.ts"),
+    import("../analyze.ts"),
+    import("../dsp.ts"),
+    import("../spectrum.ts"),
+  ]);
+  const extremeL = new Float32Array(48000 * 5).fill(3e38);
+  const extremeR = new Float32Array(48000 * 5).fill(3e38);
+  const tempoRes = estimateTempo([extremeL, extremeR], 48000);
+  assert.equal(tempoRes.bpm, null, "constant 3e38 stereo float32 must not fabricate a tempo via NaN bypass");
+  assert.equal(tempoRes.confidence, 0);
+  const keyRes = estimateKey([extremeL, extremeR], 48000);
+  assert.equal(Number.isFinite(keyRes.confidence), true);
+  assert.ok(samplePeak([extremeL, extremeR]) <= 1e12, "samplePeak must clamp extreme finite float32 samples");
+  assert.ok(rmsDb([extremeL, extremeR]) <= 250, "rmsDb must clamp extreme finite float32 samples");
+  const stats = loudnessStats([extremeL.subarray(0, 48000), extremeR.subarray(0, 48000)], 48000);
+  assert.ok(stats.samplePeakDb <= 250, `loudnessStats samplePeakDb must stay clamped, got ${stats.samplePeakDb}`);
+  const nanBuf = new Float32Array(48000);
+  nanBuf[10] = 0.5;
+  nanBuf[20] = Number.NaN;
+  const rep = analyzePcm([nanBuf], 48000);
+  assert.equal(Number.isFinite(rep.energy[0].peakDb), true, "analyzePcm energy peakDb must ignore NaN samples");
+});

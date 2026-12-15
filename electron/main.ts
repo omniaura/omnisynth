@@ -11,7 +11,7 @@ import { IPC } from "../shared/ipc";
 import { detectProviders } from "./providers";
 import { cancelChat, chat, listModels } from "./inference";
 import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints, logout, readDittoSession, routerKey, useEndpoint } from "./ditto";
-import { deleteSecret, setSecret } from "./secrets";
+import { deleteSecret, getSecret, setSecret } from "./secrets";
 import { Bridge } from "./bridge";
 import {
   buildBudgetedHttpsResponse,
@@ -170,6 +170,7 @@ if (!hasSingleInstanceLock) {
 } else if (cliMode) {
   app.commandLine.appendSwitch("dns-prefetch-disable");
   app.commandLine.appendSwitch("disable-background-networking");
+  app.commandLine.appendSwitch("host-resolver-rules", "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1");
 }
 if (hasSingleInstanceLock) {
   app.on("second-instance", (_e, argv) => {
@@ -390,6 +391,18 @@ function registerIpc(): void {
     assertMainFrame(e);
     const validatedUrl = validateCustomBaseUrl(baseUrl);
     if (typeof model !== "string" || model.length > MAX_IPC_IDENTIFIER_CHARS) throw new Error(`custom model must be a string up to ${MAX_IPC_IDENTIFIER_CHARS} characters`);
+    const prevBaseUrl = getSecret("custom.baseUrl");
+    if (prevBaseUrl) {
+      let prevOrigin: string | null = null;
+      try {
+        prevOrigin = new URL(prevBaseUrl).origin;
+      } catch {
+        prevOrigin = null;
+      }
+      if (prevOrigin !== new URL(validatedUrl).origin) {
+        deleteSecret("custom.key");
+      }
+    }
     setSecret("custom.baseUrl", validatedUrl);
     setSecret("custom.model", model.trim());
   });

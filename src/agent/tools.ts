@@ -650,18 +650,30 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
   }
 }
 
+function validatePatternToken(value: unknown, field: string, maxLen: number): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") throw new Error(`${field} must be a string`);
+  if (value.length > maxLen) throw new Error(`${field} exceeds maximum length of ${maxLen} characters`);
+  return value;
+}
+
 function generatePattern(args: Record<string, unknown>): unknown {
   const num = (k: string, d: number) => argNum(args, k) ?? d;
+  const note = validatePatternToken(args.note, "note", 32);
+  const duration = validatePatternToken(args.duration, "duration", 16);
+  if (duration !== undefined && !duration.trim()) throw new Error("duration must be a non-empty string");
+  const key = validatePatternToken(args.key, "key", 32);
+  const scale = validatePatternToken(args.scale, "scale", 32);
   switch (String(args.type)) {
     case "euclidean":
-      return Mutators.euclidean(num("hits", 5), num("steps", 16), num("velocity", 0.8), (args.note as string) ?? null, (args.duration as string) ?? "16n", num("rotation", 0));
+      return Mutators.euclidean(num("hits", 5), num("steps", 16), num("velocity", 0.8), note ?? null, duration ?? "16n", num("rotation", 0));
     case "polyrhythm":
-      return Mutators.euclidean(num("hits", 3), num("steps", 7), num("velocity", 0.8), (args.note as string) ?? null, (args.duration as string) ?? "16n", num("rotation", 0));
+      return Mutators.euclidean(num("hits", 3), num("steps", 7), num("velocity", 0.8), note ?? null, duration ?? "16n", num("rotation", 0));
     case "scale_sequence":
-      return Mutators.scaleSequence((args.key as string) ?? engine.key, (args.scale as string) ?? engine.scale, num("octave", 4), num("length", 16), {
+      return Mutators.scaleSequence(key ?? engine.key, scale ?? engine.scale, num("octave", 4), num("length", 16), {
         direction: args.direction as "up" | "down" | "random" | "pendulum" | undefined,
         restProbability: num("rest_probability", 0.2),
-        duration: (args.duration as string) ?? "8n",
+        duration: duration ?? "8n",
       });
     case "lsystem": {
       let rules: Record<string, string> | undefined;
@@ -680,20 +692,20 @@ function generatePattern(args: Record<string, unknown>): unknown {
         throw new Error("lsystem axiom must be a string");
       }
       return lsys(
-        (args.key as string) ?? engine.key,
-        (args.scale as string) ?? engine.scale,
+        key ?? engine.key,
+        scale ?? engine.scale,
         args.axiom,
         rules,
         num("depth", 2),
         num("octave", 4),
         num("length", 32),
-        (args.duration as string) ?? "8n",
+        duration ?? "8n",
       );
     }
     case "cellular": {
       const count = Math.max(1, Math.min(MAX_STEPS, Math.floor(num("steps", 16))));
       const steps = Array.from({ length: count }, () => ({ rest: true }));
-      return caStep(steps, num("rule", 90), "random", true, { hit: true, duration: (args.duration as string) ?? "16n", velocity: num("velocity", 0.8) });
+      return caStep(steps, num("rule", 90), "random", true, { hit: true, duration: duration ?? "16n", velocity: num("velocity", 0.8) });
     }
     default:
       throw new Error(`unknown generator "${args.type}"`);

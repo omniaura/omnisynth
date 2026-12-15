@@ -1804,6 +1804,9 @@ export function hardenHydraRuntime(
         cur = _ObjectGetPrototypeOf(cur);
         depth++;
       }
+      if (cur !== null) {
+        throw new _Error(`Hydra setFunction() cannot register "${key}" onto a deeply nested prototype chain.`);
+      }
     };
     const assertValidCustomTransform = (method: string, transform: unknown): Record<string, unknown> => {
       if (!transform || typeof transform !== "object" || _isArray(transform)) {
@@ -1929,7 +1932,7 @@ export function hardenHydraRuntime(
       // so Hydra's internal assignments inside `_addMethod()` cannot execute untrusted setters re-entrantly.
       assertNoPoisonedProperty(activeGlslTransforms, name, Object.prototype);
       assertNoPoisonedProperty(activeGenerators, name, Object.prototype);
-      assertNoPoisonedProperty(activeSourceClassProto, name, glslSourceProto ?? undefined);
+      assertNoPoisonedProperty(activeSourceClassProto, name, glslSourceProto);
       assertNoPoisonedProperty(synth, name);
       // Clear any pre-existing custom own slot before `_addMethod()` writes to it so stale attacker
       // functions cannot be picked up if a registry write ever fails midway.
@@ -2004,7 +2007,7 @@ export function hardenHydraRuntime(
             pendingAddMethodName = null;
             assertNoPoisonedProperty(activeGlslTransforms, expectedName, Object.prototype);
             assertNoPoisonedProperty(activeGenerators, expectedName, Object.prototype);
-            assertNoPoisonedProperty(activeSourceClassProto, expectedName, glslSourceProto ?? undefined);
+            assertNoPoisonedProperty(activeSourceClassProto, expectedName, glslSourceProto);
             assertNoPoisonedProperty(synth, expectedName);
             const validTr = assertValidCustomTransform(expectedName, transform);
             deepFreezeTransform(validTr);

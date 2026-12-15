@@ -2272,6 +2272,18 @@ test("Pass 40: Strudel freezes singleton Patterns & blocks voicing/RNG mutators,
     // hap[1] will be divided by 1/60 in Cyclist; its duration in cycles must be <= 60 * (1/60) = 1 cycle (<= 60s).
     assert.ok(mat.haps[1].duration <= 1.0001, `expected hap[1] duration <= 1 cycle after intra-tick cps drop, got ${mat.haps[1].duration}`);
   }
+  // A non-onset hap with low cps does NOT update Cyclist's cps and must not truncate a later onset hap.
+  const matNonOnset = materializeGuardedStrudelHaps(
+    [
+      { whole: { begin: 0, end: 1 }, part: { begin: 0.5, end: 1 }, value: { s: "sine", cps: 0.0625 }, hasOnset: () => false },
+      { whole: { begin: 0, end: 2 }, part: { begin: 0, end: 1 }, value: { s: "sine", note: "c4" }, hasOnset: () => true },
+    ],
+    { maxHaps: 16, maxCps: 32, maxDurationSeconds: 2, cps: 1 },
+  );
+  assert.equal(matNonOnset.ok, true);
+  if (matNonOnset.ok) {
+    assert.equal(matNonOnset.haps[1].duration, 2, "non-onset low-cps hap must not clamp subsequent onset hap duration");
+  }
 
   // 3. Sample controls speed/begin/end/loopBegin/loopEnd/nudge are clamped and shadowed,
   //    and wrapped sample triggers cap runaway sliceDuration on AudioBufferSourceNode handles.

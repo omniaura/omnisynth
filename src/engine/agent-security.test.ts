@@ -488,14 +488,16 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       // 2. parseSteps rejects oversized or out-of-range Step.cond and normalizes valid cond strings.
       assert.throws(() => parseSteps([{ hit: true, cond: `${"0".repeat(200_000)}1:4` }]), /step cond/);
       assert.throws(() => parseSteps([{ hit: true, cond: `${" ".repeat(50)}1:4` }]), /step cond/);
-      assert.throws(() => parseSteps([{ hit: true, cond: "1:99999" }]), /out of range/);
+      assert.throws(() => parseSteps([{ hit: true, cond: "5:4" }]), /out of range/);
       const clean = parseSteps([
         { hit: true, cond: " 001:004 " },
         { hit: true, cond: " !02:08 " },
+        { hit: true, cond: "1:2000" },
       ]);
       assert.equal(clean[0].cond, "1:4");
       assert.equal(clean[1].cond, "!2:8");
-      assert.equal(describeSteps(clean), "x[1:4] x[!2:8]");
+      assert.equal(clean[2].cond, "1:2000");
+      assert.equal(describeSteps(clean), "x[1:4] x[!2:8] x[1:2000]");
     } finally {
       engine.init = origInit;
     }

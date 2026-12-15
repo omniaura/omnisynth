@@ -10265,6 +10265,16 @@ test("Pass 40: QuickTime stsd v1/v2 PCM packet expansion, CSS CDO <!--url(/*) de
   assert.equal(workletRes.paintBlocked, true, "PaintWorklet.addModule must be rejected");
   assert.equal(workletRes.spoofedPaintBlocked, true, "prototype-spoofed CSS.paintWorklet must still be rejected");
   assert.match(cliInitSrc, /"paintWorklet",\s*"layoutWorklet",\s*"animationWorklet"/);
+  // Execute the generated initScript() with a CSS object carrying paintWorklet/layoutWorklet/animationWorklet
+  // to verify it runs without ReferenceError and locks those properties to undefined.
+  const initCssRealm = vm.createContext({
+    CSS: { paintWorklet: { addModule() {} }, layoutWorklet: { addModule() {} }, animationWorklet: { addModule() {} } },
+  });
+  vm.runInContext(cliInitSrc, initCssRealm);
+  for (const key of ["paintWorklet", "layoutWorklet", "animationWorklet"]) {
+    const d = Object.getOwnPropertyDescriptor(initCssRealm.CSS, key);
+    assert.ok(d && d.value === undefined && d.configurable === false && d.writable === false, `initScript() must lock CSS.${key} to undefined`);
+  }
 
   // 5. validateServiceBaseUrl must reject bare trailing `?` and `#`.
   assert.throws(() => validateServiceBaseUrl("https://api.example.com/v1?"), /query parameters or fragments/i);

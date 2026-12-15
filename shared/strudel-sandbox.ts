@@ -1980,6 +1980,17 @@ export function hardenSuperdoughSoundMap(
             })();
       if (st.protectedEntries && st.protectedKeys) {
         let count = (_ReflectApply(_WeakMapGet, hardenedMapCounts, [normalized]) as number | undefined) ?? 0;
+        const normalizedKeys = _ObjectKeys(normalized);
+        for (let i = 0; i < normalizedKeys.length; i++) {
+          const nk = normalizedKeys[i];
+          if (
+            (_ReflectApply(_SetHas, st.protectedKeys, [nk]) as boolean) ||
+            (_ReflectApply(_SetHas, st.protectedKeys, [_ReflectApply(_StringToLowerCase, nk, []) as string]) as boolean)
+          ) {
+            _ReflectDeleteProperty(normalized, nk);
+            count = _MathMax(0, count - 1);
+          }
+        }
         for (const pk in st.protectedEntries) {
           if (!_ObjectHasOwn(normalized, pk)) count++;
           normalized[pk] = st.protectedEntries[pk];

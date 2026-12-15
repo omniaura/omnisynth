@@ -9911,6 +9911,11 @@ test("Pass 39: worklet escaped-await lexer, raw-FLAC/ADTS & MP4 zero-delta elst 
     const elapsed = performance.now() - t0;
     assert.equal(clonedSparse[0x7fffffff], 1);
     assert.ok(elapsed < 500, "sparse array clone inspection must not hang (" + elapsed + "ms)");
+
+    // Large flat arrays of primitives (> MAX_CLONE_SCAN_NODES) must remain cloneable.
+    const flat = new Array(150_000).fill(1);
+    const clonedFlat = structuredClone(flat);
+    assert.equal(clonedFlat.length, 150_000);
     console.log("GRAPHICS_PASS39_OK");
   `;
   const gRun = spawnSync(process.execPath, ["--input-type=module", "-e", gScript], { encoding: "utf8", timeout: 10_000 });

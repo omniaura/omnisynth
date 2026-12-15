@@ -2182,7 +2182,7 @@ test("Pass 39: lockSandboxBuiltins seals Async/Generator intrinsics & console, a
   hardenSuperdoughSoundMap(fakeSoundMap);
   captureStrudelSoundMapBaseline(fakeSoundMap);
 
-  // Untrusted attempts to overwrite or delete built-in synths via setKey/set/samples() must be ignored.
+  // Untrusted attempts to overwrite or delete built-in synths via setKey/set/samples() (including case variants) must be blocked.
   const wrappedSamples = wrapStrudelSamples(
     (rawMap: unknown) => {
       const map = rawMap as Record<string, unknown>;
@@ -2195,6 +2195,9 @@ test("Pass 39: lockSandboxBuiltins seals Async/Generator intrinsics & console, a
   );
   await wrappedSamples({ sine: "https://invalid.example/pwn.wav", customKick: "https://invalid.example/k.wav" });
   fakeSoundMap.setKey("sawtooth", undefined);
+  fakeSoundMap.setKey("SINE", { data: { type: "sample", samples: ["https://invalid.example/pwn.wav"] } });
+  fakeSoundMap.set({ SINE: { data: { type: "sample", samples: ["https://invalid.example/pwn.wav"] } }, customkick: fakeSoundMap.get().customkick });
+  assert.equal(fakeSoundMap.get().SINE, undefined, "case-variant SINE must be stripped on set() and setKey()");
   assert.equal((fakeSoundMap.get().sine as { data?: { type?: string } })?.data?.type, "synth", "built-in sine must not be overwritten");
   assert.equal((fakeSoundMap.get().sawtooth as { data?: { type?: string } })?.data?.type, "synth", "built-in sawtooth must not be deleted");
   assert.ok(fakeSoundMap.get().customkick, "non-builtin sample registration must succeed within evaluation");

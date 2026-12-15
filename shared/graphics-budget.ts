@@ -4508,16 +4508,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       // HTML StructuredSerializeInternal clones ALL own enumerable string keys on Arrays, so
       // traversing getOwnPropertyNames (skipping "length" on Arrays) covers both indexed elements
       // and expando properties while avoiding O(cur.length) hangs on sparse arrays (`a[0x7fffffff]=1`).
+      // Push only object values so large flat arrays of primitives stay within the visited-object budget.
       const isArr = _ArrayIsArray(cur);
       const keys = _ObjectGetOwnPropertyNames(cur);
-      if (keys.length > MAX_CLONE_SCAN_NODES + 1) {
-        overflow = true;
-        break;
-      }
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
         if (isArr && k === "length") continue;
-        stack[stack.length] = (cur as Record<string, unknown>)[k];
+        const val = (cur as Record<string, unknown>)[k];
+        if (val && typeof val === "object") stack[stack.length] = val;
       }
     }
 

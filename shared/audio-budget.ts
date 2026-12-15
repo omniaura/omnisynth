@@ -2139,8 +2139,15 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             if (pcmBps > 0) {
               track.isPcm = true;
               track.hasNonStreamParsedCodec = true;
-              const effBps =
-                qtVer === 2 && qtBitsPerChannel > 0 ? _MathMax(1, _MathFloor(qtBitsPerChannel / 8)) : pcmBps;
+              const isLpcm = match4(b, entryPos + 4, 0x6c, 0x70, 0x63, 0x6d); // lpcm
+              let effBps = pcmBps;
+              if (isLpcm && qtVer === 2 && qtBitsPerChannel > 0) {
+                if (qtBitsPerChannel > 64) {
+                  track.stsdInvalid = true;
+                  break;
+                }
+                effBps = _MathMin(8, _MathMax(1, _MathFloor(qtBitsPerChannel / 8)));
+              }
               track.pcmBytesPerSample =
                 track.pcmBytesPerSample > 0 ? _MathMin(track.pcmBytesPerSample, effBps) : effBps;
               let effSpp = qtPcmSpp;
@@ -2414,12 +2421,45 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       curTrack.isPcm && curTrack.stszBytes > 0
         ? _MathCeil((curTrack.stszBytes / _MathMax(1, curTrack.pcmBytesPerSample)) * scale)
         : 0;
+    // In FFmpeg's `mov` demuxer (`mov_build_index`), uncompressed PCM audio tracks read
+    // `stsc.samples_per_chunk * bytes_per_frame` per `stco`/`co64` chunk even when `stsz.sample_count`
+    // or `stts` is forged to 1 (and repeated `stco` offsets can alias the same `mdat` slice in memory).
+    let fromPcmChunks = 0;
+    if (curTrack.isPcm) {
+      if (curTrack.chunkTableInvalid) {
+        return { ok: false, reason: "MP4 PCM track has invalid chunk table" };
+      }
+      if (curTrack.stscRuns && curTrack.chunkOffsets && curTrack.chunkOffsets.length > 0) {
+        const runs = curTrack.stscRuns;
+        const chunkCount = curTrack.chunkOffsets.length;
+        if (runs.length === 0 || runs[0].firstChunk !== 1) {
+          return { ok: false, reason: "MP4 PCM track has invalid stsc chunk mapping" };
+        }
+        let totalStscFrames = 0;
+        for (let r = 0; r < runs.length; r++) {
+          const fc = runs[r].firstChunk;
+          if (fc < 1 || (r > 0 && fc <= runs[r - 1].firstChunk)) {
+            return { ok: false, reason: "MP4 PCM track has non-monotonic stsc chunk mapping" };
+          }
+          if (fc > chunkCount) break;
+          const nextFc = r + 1 < runs.length ? _MathMin(runs[r + 1].firstChunk, chunkCount + 1) : chunkCount + 1;
+          const runChunks = nextFc - fc;
+          if (runChunks > 0) {
+            totalStscFrames += runChunks * runs[r].samplesPerChunk;
+            if (!_isFinite(totalStscFrames) || totalStscFrames > maxSamples) {
+              return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
+            }
+          }
+        }
+        fromPcmChunks = _MathCeil(totalStscFrames * spp * curTrack.channels * scale);
+      }
+    }
     // When multiple non-empty `elst` entries exist on a PCM track, FFmpeg `mov_fix_index` can replay
     // either whole chunks or (with zero-delta `stts`) the entire PCM track per edit entry.
     const fromElstPcm =
       curTrack.isPcm && curTrack.elstNonEmptyEntries > 1
         ? _MathMax(
-            fromPcmBytes * curTrack.elstNonEmptyEntries,
+            _MathMax(fromPcmBytes, fromPcmChunks) * curTrack.elstNonEmptyEntries,
             _MathCeil(curTrack.elstNonEmptyEntries * _MathMax(1024, curTrack.maxStscSamplesPerChunk) * curTrack.channels * scale),
           )
         : 0;
@@ -2479,8 +2519,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         ? fromStreamBytes * curTrack.elstNonEmptyEntries
         : 0;
     const trackSamples = streamScanVerified
-      ? _MathMax(verifiedDuration, verifiedElstPackets, fromFlac, fromPcmBytes, fromElstPcm, fromStreamBytes, fromElstStream)
-      : _MathMax(fromDuration, fromPackets, fromFlac, fromPcmBytes, fromElstPcm, fromStreamBytes, fromElstStream);
+      ? _MathMax(verifiedDuration, verifiedElstPackets, fromFlac, fromPcmBytes, fromPcmChunks, fromElstPcm, fromStreamBytes, fromElstStream)
+      : _MathMax(fromDuration, fromPackets, fromFlac, fromPcmBytes, fromPcmChunks, fromElstPcm, fromStreamBytes, fromElstStream);
     if (!_isFinite(trackSamples) || trackSamples <= 0) {
       return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
     }
@@ -2663,6 +2703,8 @@ export interface InstallAudioGuardOptions {
   onConvolverBufferSet?: (node: ConvolverNode, value: AudioBuffer | null) => void;
   /** AudioWorklet processor names blocked from instantiation via `new AudioWorkletNode(ctx, name, ...)`. */
   blockedWorkletProcessors?: readonly string[];
+  /** Optional host hook invoked whenever a new AudioContext is constructed. */
+  onAudioContextCreated?: (ctx: AudioContext) => void;
 }
 
 /**
@@ -2689,6 +2731,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const maxParamTimelineEvents = opts.maxParamTimelineEvents ?? MAX_AUDIOPARAM_TIMELINE_EVENTS;
   const maxLiveAudioContexts = opts.maxLiveAudioContexts ?? MAX_LIVE_AUDIO_CONTEXTS;
   const onConvolverBufferSet = opts.onConvolverBufferSet;
+  const onAudioContextCreated = opts.onAudioContextCreated;
   const blockedWorkletSet = opts.blockedWorkletProcessors?.length ? new _Set<string>(opts.blockedWorkletProcessors) : null;
   const soundfontNullOnError = _Boolean(opts.soundfontNullOnError);
   const budget = createAudioSampleBudget({ maxSamples });
@@ -4610,6 +4653,13 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             _ReflectApply(_frRegister, ctxRegistry, [ctx, 1, token]);
           }
           _ReflectApply(_WeakMapSet, ctxRecords, [ctx, { token, closed: false }]);
+          if (onAudioContextCreated) {
+            try {
+              onAudioContextCreated(ctx);
+            } catch {
+              /* ignore host callback error */
+            }
+          }
           return ctx;
         } catch (err) {
           liveContexts = _MathMax(0, liveContexts - 1);

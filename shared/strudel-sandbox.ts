@@ -466,6 +466,7 @@ export const BLOCKED_STRUDEL_GLOBALS: readonly string[] = [
   "setDefault",
   "setDefaultValue",
   "setDefaultValues",
+  "getDefaultValue",
   "resetDefaults",
   "resetDefaultValues",
   "setVersionDefaults",
@@ -804,6 +805,34 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
   }
   const extra = opts.extraBlockedGlobals ?? [];
 
+  // Freeze live mutable internal arrays/objects returned by `getDefaultValue("channels")` (and
+  // remaining mutable exports) BEFORE locking `getDefaultValue` to undefined so untrusted code
+  // cannot tamper with Superdough's shared default channel array (`[1, 2]`).
+  for (const container of [target, scopeRec]) {
+    if (!container) continue;
+    const origGetDefaultValue = container.getDefaultValue;
+    if (typeof origGetDefaultValue === "function") {
+      try {
+        const defaultChannels = _ReflectApply(origGetDefaultValue as (k: string) => unknown, undefined, ["channels"]);
+        if (defaultChannels && typeof defaultChannels === "object") {
+          _ObjectFreeze(defaultChannels);
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    for (const frozenExport of ["StartRules", "soundfontList"] as const) {
+      const val = container[frozenExport];
+      if (val && typeof val === "object") {
+        try {
+          _ObjectFreeze(val);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
   if (scopeRec) {
     for (let i = 0; i < BLOCKED_STRUDEL_GLOBALS.length; i++) {
       const name = BLOCKED_STRUDEL_GLOBALS[i];
@@ -854,6 +883,7 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
       }
     }
   }
+
   for (let i = 0; i < BLOCKED_STRUDEL_GLOBALS.length; i++) {
     lockGlobalUndefined(target, BLOCKED_STRUDEL_GLOBALS[i]);
   }

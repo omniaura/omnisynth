@@ -17,7 +17,7 @@ import {
   installScopedTimers,
   installUntrustedFrameSandbox,
 } from "../shared/frame-sandbox.ts";
-import { installGraphicsAllocationGuards, MAX_SURFACE_DIM } from "../shared/graphics-budget.ts";
+import { installGraphicsAllocationGuards, MAX_SURFACE_DIM, sealWebglPrototypes } from "../shared/graphics-budget.ts";
 import { lockSandboxBuiltins } from "../shared/strudel-sandbox.ts";
 import { BLOCKED_SYNTH_KEYS, hardenHydraRuntime } from "./hardening.ts";
 
@@ -108,7 +108,11 @@ installUntrustedFrameSandbox({
     ...REUSED_FRAME_BLOCKED_OBSERVERS,
   ],
 });
-installGraphicsAllocationGuards({ maxDim: MAX_HYDRA_DIM });
+let allowHostWebglContext = true;
+installGraphicsAllocationGuards({
+  maxDim: MAX_HYDRA_DIM,
+  allowWebglContext: () => allowHostWebglContext,
+});
 // Only the app may drive this frame: its file:// window in production or the
 // Vite dev server. The asset server's CSP frame-ancestors allows the same set.
 const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420"]);
@@ -135,7 +139,7 @@ canvas.width = capDim(window.innerWidth, 1);
 canvas.height = capDim(window.innerHeight, 1);
 // Hydra draws full-screen quads with depth disabled and FBOs without depthStencil;
 // creating the canvas WebGL context without MSAA or depth/stencil avoids ~9x wasted VRAM.
-canvas.getContext("webgl", { alpha: true, depth: false, stencil: false, antialias: false });
+const hostGl = canvas.getContext("webgl", { alpha: true, depth: false, stencil: false, antialias: false });
 const hydra = new Hydra({
   canvas,
   detectAudio: false,
@@ -146,6 +150,12 @@ const hydra = new Hydra({
   numOutputs: 4,
   precision: "mediump",
 });
+// Once Hydra/regl owns its WebGL context, block all subsequent WebGL getContext() calls (preventing
+// sketches from retrieving `#hydra`'s live WebGLRenderingContext or compiling unvalidated shaders)
+// and seal WebGLRenderingContext.prototype / WebGL2RenderingContext.prototype / hostGl so sketches
+// cannot hook `gl.drawArrays` to execute during `tickFrame()` with `hostOutputResourceDepth === 1`.
+allowHostWebglContext = false;
+sealWebglPrototypes(hostGl);
 window.addEventListener("resize", () => {
   canvas.width = capDim(window.innerWidth, 1);
   canvas.height = capDim(window.innerHeight, 1);
@@ -253,7 +263,11 @@ _requestAnimationFrame(runFrameLoop);
 // sketch reset (and block window "message" listeners / EventTarget.prototype.when / onmessage)
 // so an untrusted song's visuals cannot persist, intercept future code, or hijack subsequent sketches.
 const scopedTimers = installScopedTimers({ label: "Hydra", maxTimers: 128 });
-const scopedListeners = installScopedEventListeners({ label: "Hydra", maxListeners: 128 });
+const scopedListeners = installScopedEventListeners({
+  label: "Hydra",
+  maxListeners: 128,
+  pruneAddedDomNodes: true,
+});
 
 // Seal core JS built-in constructors, prototypes (including Object.prototype, Array.prototype
 // after Hydra's ArrayUtils.init(), Set/Map/WeakMap/Promise/Function/Proxy/Reflect),

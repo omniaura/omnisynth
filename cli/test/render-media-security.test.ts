@@ -2357,3 +2357,130 @@ test("Pass 42: Hydra blocks GLSL exponential call-DAG & recursive setFunction ch
   const hydraCanvasSrc = readFileSync(join(ROOT, "src/components/HydraCanvas.tsx"), "utf8");
   assert.match(hydraCanvasSrc, /activeVisualsOnFrame === null \|\| activeVisualsOnFrame === code/);
 });
+
+test("Pass 43: Hydra rejects GLSL backslash line-continuations/NUL inside comments and locks/seals WebGL contexts and prototypes", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const { pathToFileURL } = await import("node:url");
+  const ROOT = process.cwd();
+  const hardeningUrl = pathToFileURL(join(ROOT, "hydra/hardening.ts")).href;
+  const graphicsUrl = pathToFileURL(join(ROOT, "shared/graphics-budget.ts")).href;
+  const childScript = `
+    import assert from "node:assert/strict";
+    import { hardenHydraRuntime } from ${JSON.stringify(hardeningUrl)};
+    import { installGraphicsAllocationGuards, sealWebglPrototypes } from ${JSON.stringify(graphicsUrl)};
+
+    class GlslSource {
+      constructor(opts) { this.transforms = opts?.transforms ?? []; this.synth = opts?.synth; }
+      out(o) { return o; }
+    }
+    const glslTransforms = {
+      solid: { name: "solid", type: "src", inputs: [], glsl: "return vec4(0.0);" },
+    };
+    const generators = {};
+    class SourceClass extends GlslSource {}
+    const generator = {
+      glslTransforms,
+      generators,
+      sourceClass: SourceClass,
+      currentFunctions: [],
+      setFunction(cfg) {
+        this.glslTransforms[cfg.name] = cfg;
+        this.generators[cfg.name] = () => new this.sourceClass({ transforms: [cfg], synth });
+        this.sourceClass.prototype[cfg.name] = function() {
+          return new this.constructor({ transforms: [...this.transforms, cfg], synth });
+        };
+      },
+    };
+    const synth = {
+      setFunction: (cfg) => generator.setFunction(cfg),
+      solid: () => new SourceClass({ transforms: [glslTransforms.solid], synth }),
+      render: () => {},
+      o0: { draw: () => {}, render: () => {}, tick: () => {} },
+      o1: { draw: () => {}, render: () => {}, tick: () => {} },
+      o2: { draw: () => {}, render: () => {}, tick: () => {} },
+      o3: { draw: () => {}, render: () => {}, tick: () => {} },
+      s0: { clear: () => {} },
+      s1: { clear: () => {} },
+      s2: { clear: () => {} },
+      s3: { clear: () => {} },
+    };
+    const hydra = { synth, generator, o: [synth.o0, synth.o1, synth.o2, synth.o3], s: [synth.s0, synth.s1, synth.s2, synth.s3] };
+    hardenHydraRuntime(hydra, synth);
+
+    // 1. Line-comment backslash splicing \`// \\\\\` + \`/*\` must be rejected.
+    assert.throws(
+      () => synth.setFunction({
+        name: "spliceLine",
+        type: "src",
+        inputs: [],
+        glsl: [
+          "// \\\\",
+          "/*",
+          "#define SECRET 1.0",
+          "for (int i = 0; i < 1000; i++) {}",
+          "// */",
+          "return vec4(1.0);",
+        ].join("\\n"),
+      }),
+      /backslash|line continuation/i,
+    );
+
+    // 2. Block-comment backslash splicing \`/* *\\\\\` + \`/\` must be rejected.
+    assert.throws(
+      () => synth.setFunction({
+        name: "spliceBlock",
+        type: "src",
+        inputs: [],
+        glsl: "/* *\\\\\\n/ for (int i = 0; i < 1000; i++) {} // */\\nreturn vec4(1.0);",
+      }),
+      /backslash|line continuation/i,
+    );
+
+    // 3. NUL byte inside comment must be rejected.
+    assert.throws(
+      () => synth.setFunction({
+        name: "nulComment",
+        type: "src",
+        inputs: [],
+        glsl: "// hi\\x00there\\nreturn vec4(1.0);",
+      }),
+      /NUL/i,
+    );
+
+    // 4. allowWebglContext gate + sealWebglPrototypes prevent retrieving or patching WebGL contexts.
+    class FakeWebGLRenderingContext { drawArrays() {} }
+    globalThis.WebGLRenderingContext = FakeWebGLRenderingContext;
+    class FakeCanvas {
+      constructor() { this._w = 100; this._h = 100; }
+      get width() { return this._w; }
+      set width(v) { this._w = v; }
+      get height() { return this._h; }
+      set height(v) { this._h = v; }
+      getContext(id) { return id === "webgl" ? hostGl : { id }; }
+    }
+    const hostGl = new FakeWebGLRenderingContext();
+    globalThis.HTMLCanvasElement = FakeCanvas;
+    let allowWebgl = true;
+    installGraphicsAllocationGuards({ allowWebglContext: () => allowWebgl });
+    const c = new FakeCanvas();
+    assert.equal(c.getContext("webgl"), hostGl, "host init must obtain WebGL context");
+    allowWebgl = false;
+    sealWebglPrototypes(hostGl);
+    assert.equal(c.getContext("webgl"), null, "post-init getContext('webgl') must return null");
+    assert.equal(c.getContext("webgl2"), null, "post-init getContext('webgl2') must return null");
+    assert.equal(c.getContext("experimental-webgl"), null, "post-init getContext('experimental-webgl') must return null");
+    assert.ok(c.getContext("2d") !== null, "2d canvas contexts must remain available for s0.init()");
+    assert.throws(() => { WebGLRenderingContext.prototype.drawArrays = () => {}; }, TypeError);
+    assert.throws(() => { hostGl.drawArrays = () => {}; }, TypeError);
+    console.log("HYDRA_PASS43_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", childScript], { encoding: "utf8", timeout: 15000 });
+  assert.equal(run.status, 0, `Hydra Pass 43 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS43_OK/);
+
+  const hydraMainSrc = readFileSync(join(ROOT, "hydra/main.ts"), "utf8");
+  assert.match(hydraMainSrc, /allowWebglContext:\s*\(\)\s*=>\s*allowHostWebglContext/);
+  assert.match(hydraMainSrc, /allowHostWebglContext\s*=\s*false;/);
+  assert.match(hydraMainSrc, /sealWebglPrototypes\(hostGl\);/);
+  assert.match(hydraMainSrc, /pruneAddedDomNodes:\s*true/);
+});

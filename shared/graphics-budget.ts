@@ -53,7 +53,10 @@ const _ArrayBufferIsView = ArrayBuffer.isView;
 const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectFreeze = Object.freeze;
+const _ObjectIsExtensible = Object.isExtensible;
+const _ObjectPreventExtensions = Object.preventExtensions;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _ReflectOwnKeys = Reflect.ownKeys;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ObjectPrototype = Object.prototype;
 const _ObjectKeys = Object.keys;
@@ -1196,9 +1199,27 @@ function decodeXmlAttrEntities(raw: string): string {
   return out;
 }
 
-const SVG_LENGTH_RE = /^\s*[+-]?(\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*(px|pt|pc|in|cm|mm|q|em|rem|ex|ch|cap|ic|lh|rlh|%)?\s*$/i;
+// Allow only absolute SVG length units and percentages; reject font-relative units
+// (`em`, `rem`, `ex`, `ch`, `cap`, `ic`, `lh`, `rlh`) because `font-size` attributes or CSS
+// can scale `1em`/`1rem` to arbitrary pixel dimensions bypassing static `<svg>`/`<filter>` caps.
+const SVG_LENGTH_RE = /^\s*[+-]?(\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*(px|pt|pc|in|cm|mm|q|%)?\s*$/i;
 const SVG_NUM_TOKEN_RE = /[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/gi;
 const SVG_NUM_LIST_RE = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?(?:[\s,]+[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)*\s*$/i;
+const SVG_CSS_DISALLOWED_SIZE_PROP_RE =
+  /(?:^|[;{\s])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|font-size|zoom)\s*:/i;
+
+function inspectSvgCssSizing(rawCss: string, label: string): { ok: true } | { ok: false; reason: string } {
+  if (!rawCss) return { ok: true };
+  // Reject CSS backslash escapes (e.g. `w\69 dth:65536px`) so property names cannot be obfuscated.
+  if ((_ReflectApply(_StringIndexOf, rawCss, ["\\"]) as number) >= 0) {
+    return { ok: false, reason: `${label} contains disallowed CSS escape sequence` };
+  }
+  const stripped = stripCssComments(rawCss);
+  if (_ReflectApply(_RegExpExec, SVG_CSS_DISALLOWED_SIZE_PROP_RE, [stripped]) !== null) {
+    return { ok: false, reason: `${label} contains disallowed CSS sizing or font-size declaration` };
+  }
+  return { ok: true };
+}
 
 function parseSvgLengthPx(
   raw: string,
@@ -1222,8 +1243,6 @@ function parseSvgLengthPx(
     unit === "pt" ? 96 / 72 :
     unit === "pc" ? 16 :
     unit === "q" ? 96 / 101.6 :
-    unit === "em" || unit === "rem" || unit === "ex" || unit === "ch" ? 16 :
-    unit === "cap" || unit === "ic" || unit === "lh" || unit === "rlh" ? 32 :
     1;
   return { kind: "px", value: abs * scale };
 }
@@ -1273,19 +1292,41 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     if (next === 0x21 /* ! */) {
       if ((_ReflectApply(_StringSlice, text, [lt, lt + 4]) as string) === "<!--") {
         const end = _ReflectApply(_StringIndexOf, text, ["-->", lt + 4]) as number;
-        i = end < 0 ? len : end + 3;
+        if (end < 0) return { ok: false, reason: "SVG payload contains unterminated XML comment" };
+        i = end + 3;
       } else if ((_ReflectApply(_StringSlice, text, [lt, lt + 9]) as string) === "<![CDATA[") {
         const end = _ReflectApply(_StringIndexOf, text, ["]]>", lt + 9]) as number;
-        i = end < 0 ? len : end + 3;
+        if (end < 0) return { ok: false, reason: "SVG payload contains unterminated CDATA section" };
+        i = end + 3;
       } else {
-        const end = _ReflectApply(_StringIndexOf, text, [">", lt + 2]) as number;
-        i = end < 0 ? len : end + 1;
+        // Scan DOCTYPE / markup declarations respecting quoted strings and rejecting internal DTD subsets (`[`).
+        let dPos = lt + 2;
+        let dQuote = 0;
+        let foundGt = false;
+        while (dPos < len) {
+          const dc = _ReflectApply(_StringCharCodeAt, text, [dPos]) as number;
+          if (dQuote !== 0) {
+            if (dc === dQuote) dQuote = 0;
+          } else if (dc === 0x22 || dc === 0x27) {
+            dQuote = dc;
+          } else if (dc === 0x5b /* [ */) {
+            return { ok: false, reason: "SVG payload contains disallowed internal DTD subset" };
+          } else if (dc === 0x3e /* > */) {
+            dPos++;
+            foundGt = true;
+            break;
+          }
+          dPos++;
+        }
+        if (!foundGt) return { ok: false, reason: "SVG payload contains unterminated markup declaration" };
+        i = dPos;
       }
       continue;
     }
     if (next === 0x3f /* ? */) {
       const end = _ReflectApply(_StringIndexOf, text, ["?>", lt + 2]) as number;
-      i = end < 0 ? len : end + 2;
+      if (end < 0) return { ok: false, reason: "SVG payload contains unterminated processing instruction" };
+      i = end + 2;
       continue;
     }
     const isClose = next === 0x2f /* / */;
@@ -1383,6 +1424,57 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       return { ok: false, reason: "SVG payload contains disallowed <foreignObject> element" };
     }
 
+    if (localTag === "style" && !selfClosing) {
+      // Inspect raw CSS inside `<style>...</style>` (including CDATA bodies) so CSS rules cannot
+      // override `<svg>`/`<filter>` dimensions or `:root` font-size.
+      let sPos = i;
+      let cssContent = "";
+      let closedStyle = false;
+      while (sPos < len) {
+        const nextLt = _ReflectApply(_StringIndexOf, text, ["<", sPos]) as number;
+        if (nextLt < 0) break;
+        cssContent += _ReflectApply(_StringSlice, text, [sPos, nextLt]) as string;
+        if ((_ReflectApply(_StringSlice, text, [nextLt, nextLt + 9]) as string) === "<![CDATA[") {
+          const cEnd = _ReflectApply(_StringIndexOf, text, ["]]>", nextLt + 9]) as number;
+          if (cEnd < 0) return { ok: false, reason: "SVG <style> contains unterminated CDATA section" };
+          cssContent += _ReflectApply(_StringSlice, text, [nextLt + 9, cEnd]) as string;
+          sPos = cEnd + 3;
+          continue;
+        }
+        if ((_ReflectApply(_StringSlice, text, [nextLt, nextLt + 4]) as string) === "<!--") {
+          const cmEnd = _ReflectApply(_StringIndexOf, text, ["-->", nextLt + 4]) as number;
+          if (cmEnd < 0) return { ok: false, reason: "SVG <style> contains unterminated XML comment" };
+          sPos = cmEnd + 3;
+          continue;
+        }
+        if ((_ReflectApply(_StringCharCodeAt, text, [nextLt + 1]) as number) === 0x2f /* / */) {
+          let cp = nextLt + 2;
+          while (cp < len && isNameChar(_ReflectApply(_StringCharCodeAt, text, [cp]) as number)) cp++;
+          const closeRaw = _ReflectApply(_StringSlice, text, [nextLt + 2, cp]) as string;
+          const cCol = _ReflectApply(_StringLastIndexOf, closeRaw, [":"]) as number;
+          const closeLocal = _ReflectApply(
+            _StringToLowerCase,
+            cCol >= 0 ? (_ReflectApply(_StringSlice, closeRaw, [cCol + 1]) as string) : closeRaw,
+            [],
+          ) as string;
+          if (closeLocal === "style") {
+            const gt = _ReflectApply(_StringIndexOf, text, [">", cp]) as number;
+            if (gt < 0) return { ok: false, reason: "SVG <style> closing tag is unterminated" };
+            i = gt + 1;
+            closedStyle = true;
+            break;
+          }
+        }
+        return { ok: false, reason: "SVG payload contains nested XML markup inside <style>" };
+      }
+      if (!closedStyle) {
+        return { ok: false, reason: "SVG <style> element is unterminated" };
+      }
+      const cssCheck = inspectSvgCssSizing(decodeXmlAttrEntities(cssContent), "SVG <style>");
+      if (!cssCheck.ok) return cssCheck;
+      continue;
+    }
+
     const elemIds: string[] = [];
     const rawIds = attrs.id;
     if (rawIds) {
@@ -1474,6 +1566,13 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       if ((maxWPx !== null || maxHPx !== null) && (maxWPx ?? 300) * (maxHPx ?? 150) > MAX_SVG_AREA) {
         return { ok: false, reason: "SVG pixel area exceeds maximum surface limit" };
       }
+      const rawSvgStyles = attrs.style;
+      if (rawSvgStyles) {
+        for (let sti = 0; sti < rawSvgStyles.length; sti++) {
+          const cssCheck = inspectSvgCssSizing(decodeXmlAttrEntities(rawSvgStyles[sti]), "SVG style attribute");
+          if (!cssCheck.ok) return cssCheck;
+        }
+      }
       const rawViewBoxes = attrs.viewbox;
       if (rawViewBoxes) {
         for (let vi = 0; vi < rawViewBoxes.length; vi++) {
@@ -1512,6 +1611,13 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
               return { ok: false, reason: "SVG <filter> pixel region exceeds safety limit" };
             }
           }
+        }
+      }
+      const rawFilterStyles = attrs.style;
+      if (rawFilterStyles) {
+        for (let sti = 0; sti < rawFilterStyles.length; sti++) {
+          const cssCheck = inspectSvgCssSizing(decodeXmlAttrEntities(rawFilterStyles[sti]), "SVG <filter> style attribute");
+          if (!cssCheck.ok) return cssCheck;
         }
       }
     } else if ((_ReflectApply(_StringStartsWith, localTag, ["fe"]) as boolean) && localTag.length > 2) {
@@ -1664,7 +1770,10 @@ function inspectDecodedSvgText(text: string): { ok: true } | { ok: false; reason
       return { ok: false, reason: "SVG payload contains embedded data: URL" };
     }
   }
-  return inspectSvgComplexityAndBounds(stripped);
+  // Pass original `text` (NOT `stripped`) to `inspectSvgComplexityAndBounds`: `stripXmlMarkupNoise()`
+  // unwraps `<![CDATA[...]]>` bodies for substring checks, which would otherwise let CDATA text like
+  // `<desc><![CDATA[<x a="]]></desc>` open a fake double-quoted attribute and hide subsequent elements.
+  return inspectSvgComplexityAndBounds(text);
 }
 
 /**
@@ -3543,6 +3652,8 @@ export interface InstallGraphicsGuardOptions {
   maxLiveGraphicsBytes?: number;
   maxLiveWebglBytes?: number;
   imageInspectTimeoutMs?: number;
+  /** Optional gate controlling whether `getContext("webgl"|"webgl2"|"experimental-webgl")` is allowed. */
+  allowWebglContext?: () => boolean;
 }
 
 export interface GraphicsGuardBudgets {
@@ -3563,6 +3674,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       : _isFinite(rawTimeout) && rawTimeout >= 0
         ? rawTimeout
         : MAX_IMAGE_INSPECT_TIMEOUT_MS;
+  const allowWebglContext = opts.allowWebglContext;
+  const isWebglContextId = (id: string): boolean => {
+    const lower = _ReflectApply(_StringToLowerCase, id, []);
+    return lower === "webgl" || lower === "webgl2" || lower === "experimental-webgl" || lower === "webgl2-compute";
+  };
   const graphicsBudget = createByteBudget({ maxBytes: opts.maxLiveGraphicsBytes ?? MAX_LIVE_GRAPHICS_BYTES });
   const webglBudget = createByteBudget({ maxBytes: opts.maxLiveWebglBytes ?? MAX_LIVE_WEBGL_BYTES });
   const isWebIdlObject = (value: unknown): value is object =>
@@ -3767,6 +3883,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           // getters cannot re-enter canvas resizing between prepareObjectUpdate() and commit().
           const fwd: unknown[] = [];
           const contextId = args.length >= 1 ? _String(args[0]) : "";
+          if (allowWebglContext && isWebglContextId(contextId) && !allowWebglContext()) {
+            return null;
+          }
           if (args.length >= 1) fwd[0] = contextId;
           if (args.length >= 2) fwd[1] = sanitizeContextOptions(args[1]);
           const existingInfo = _ReflectApply(_WeakMapGet, canvasContextInfo, [this]) as CanvasBackingInfo | undefined;
@@ -3896,6 +4015,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         value(this: OffscreenCanvas, ...args: unknown[]) {
           const fwd: unknown[] = [];
           const contextId = args.length >= 1 ? _String(args[0]) : "";
+          if (allowWebglContext && isWebglContextId(contextId) && !allowWebglContext()) {
+            return null;
+          }
           if (args.length >= 1) fwd[0] = contextId;
           if (args.length >= 2) fwd[1] = sanitizeContextOptions(args[1]);
           const existingInfo = _ReflectApply(_WeakMapGet, canvasContextInfo, [this]) as CanvasBackingInfo | undefined;
@@ -10240,4 +10362,56 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   }
 
   return { graphics: graphicsBudget, webgl: webglBudget };
+}
+
+/**
+ * Seal `WebGLRenderingContext` / `WebGL2RenderingContext` constructors, prototypes, and an
+ * optional live host WebGL context (`Object.preventExtensions` + non-writable/non-configurable
+ * own descriptors) so untrusted code cannot patch `drawArrays` or attach persistent hooks.
+ */
+export function sealWebglPrototypes(hostGl?: object | null): void {
+  const sealObj = (obj: object | null | undefined) => {
+    if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
+    const keys = _ReflectOwnKeys(obj);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const desc = _ObjectGetOwnPropertyDescriptor(obj, key);
+      if (!desc || desc.configurable === false) continue;
+      try {
+        if ("get" in desc || "set" in desc) {
+          _ObjectDefineProperty(obj, key, {
+            configurable: false,
+            enumerable: desc.enumerable ?? false,
+            get: desc.get,
+            set: desc.set,
+          });
+        } else {
+          _ObjectDefineProperty(obj, key, {
+            configurable: false,
+            writable: false,
+            enumerable: desc.enumerable ?? false,
+            value: desc.value,
+          });
+        }
+      } catch {
+        /* ignore non-redefinable host property */
+      }
+    }
+    try {
+      if (_ObjectIsExtensible(obj)) _ObjectPreventExtensions(obj);
+    } catch {
+      /* ignore */
+    }
+  };
+  if (typeof WebGLRenderingContext !== "undefined") {
+    sealObj(WebGLRenderingContext.prototype);
+    sealObj(WebGLRenderingContext);
+  }
+  if (typeof WebGL2RenderingContext !== "undefined") {
+    sealObj(WebGL2RenderingContext.prototype);
+    sealObj(WebGL2RenderingContext);
+  }
+  if (hostGl && typeof hostGl === "object") {
+    sealObj(hostGl);
+  }
 }

@@ -108,6 +108,16 @@ until Send. With Ditto and automatic model selection, Gemini Flash Lite hears
 the clip and Jev Router handles the resulting brief on Balanced. Other models
 may receive only local analysis. Audio requires perception.
 
+## Feedback
+
+Choose **Feedback** in Producer or ask the producer to open the feedback form.
+Write your report and choose **Copy report**. **Open GitHub** opens a blank
+public issue. Review what you paste before posting. The form never attaches
+chat history, audio or diagnostics. Discard clears the draft.
+
+The [HeyDitto SDK preview](https://github.com/ditto-assistant/heyditto-sdk) supplies the desktop Router
+transport, multimodal inputs and interactive feedback tool.
+
 ## Lineage
 
 OmniSynth started in 2019 as a SuperCollider sound engine with a Kivy GUI and

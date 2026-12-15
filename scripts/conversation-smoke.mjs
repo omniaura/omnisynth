@@ -30,12 +30,15 @@ try {
       const current = request.messages.slice(lastUser + 1);
       const last = current.at(-1);
       const tool = (name, args) => ({ message: { role: "assistant", content: null, tool_calls: [{ id: "qa-" + globalThis.qaRequests.length, type: "function", function: { name, arguments: JSON.stringify(args) } }] } });
+      if (prompt.startsWith("Report bug")) return last?.name === "open_feedback"
+        ? { message: { role: "assistant", content: "Review the form." } } : tool("open_feedback", {});
       if (prompt.startsWith("Explain")) return { message: { role: "assistant", content: " \nCedar stays in C minor with no reverb; the follow-up slowed it to 95 BPM.\n " } };
       if (prompt.startsWith("Cancel")) return new Promise((_resolve, reject) => {
         globalThis.qaCancelRelease = () => reject(new Error("The operation was aborted."));
       });
       if (prompt.startsWith("External") && (!last || last.role !== "tool")) return tool("read_conversation_turn", { id: "private-id" });
-      if (last?.name === "read_conversation_turn") return tool("done", { summary: "External job cannot read private conversation." });
+      if (last?.name === "read_conversation_turn") return tool("open_feedback", {});
+      if (last?.name === "open_feedback") return tool("done", { summary: "External job cannot read private conversation." });
       if (!last || last.role !== "tool") return tool("evaluate_strudel", { code: prompt.startsWith("Recover") ? "stack(" : `setcpm(${prompt.startsWith("Make") ? 95 : 110}/4); stack(s("sbd*4").gain(0.3), note("c3 eb3 g3 bb3").s("sine").gain(0.1))` });
       if (last.name === "evaluate_strudel" && last.content.startsWith("Error")) return tool("evaluate_strudel", { code: 'setcpm(95/4); note("c3 eb3 g3").s("sine").gain(0.1)' });
       if (last.name === "evaluate_strudel") return tool("strudel_status", {});
@@ -266,6 +269,8 @@ try {
   assert.equal(sensitiveGenerate.status, 403, "Bridge /generate must block sensitive application-data attachments");
   await bridgeGenerate("External song job must not read private conversation.");
   const external = (await app.evaluate(() => globalThis.qaRequests)).find((request) => request.messages.at(-1)?.content === "External song job must not read private conversation.");
+  assert.ok(!external.tools.some(tool => tool.function.name === "open_feedback"));
+  assert.equal(await page.getByRole("dialog", { name: "OmniSynth feedback" }).count(), 0);
   assert.ok(!external.messages.some((message) => message.role === "user" && message.content === "Build Cedar in C minor, no reverb."));
   assert.ok(!external.tools.some((tool) => tool.function.name === "read_conversation_turn" || tool.function.name === "search_conversation_history"));
   const catalog = await fetch(base + "/tools", { headers }).then((response) => response.json());
@@ -333,6 +338,21 @@ try {
   const nextSearch = JSON.parse(await localTool("search_conversation_history", { query: "Oldest original melody", before: firstSearch.nextBefore }));
   assert.equal(nextSearch.matches[0].id, "old-0");
   assert.equal(nextSearch.nextBefore, null);
+  await draft.fill("Report bug");
+  await draft.press("Enter");
+  const form = page.getByRole("dialog", { name: "OmniSynth feedback" });
+  await form.waitFor();
+  const message = form.getByRole("textbox");
+  assert.equal(await message.inputValue(), "");
+  await message.fill("Preserve my swing");
+  await form.getByText("Copy report").click();
+  await form.getByText(/Copied\./).waitFor({ timeout: 4000 });
+  assert.equal(await app.evaluate(({ clipboard }) => clipboard.readText()), "OmniSynth feedback\n\nPreserve my swing");
+  await form.getByText("Discard").click();
+  await page.getByRole("button", { name: "Feedback", exact: true }).click();
+  assert.equal(await message.inputValue(), "");
+  await message.press("Escape");
+  await form.waitFor({ state: "hidden" });
   // Main window must block navigation to untrusted file:// URLs (run last so Playwright's navigation tracker doesn't wait on an aborted load).
   const evilHtml = join(out, "evil-nav.html");
   writeFileSync(evilHtml, "<!doctype html><html><body>evil</body></html>");
@@ -341,7 +361,7 @@ try {
   await page.waitForTimeout(200);
   assert.equal(page.url(), beforeUrl, "Main window must block navigation to untrusted file:// URLs");
   assert.deepEqual(errors, []);
-  writeFileSync(join(out, "proof.json"), JSON.stringify({ passed: true, checks: ["multi-turn context", "tool transcript replay", "question without mutation or auto-play", "syntax recovery", "AbortError cancel", "reload history", "reload draft and engine", "bridge draft preservation", "bridge history privacy", "62-turn archive", "older history search", "older message scroll anchor", "Tone preservation", "first valid syntax repair", "single ordinary-question request", "single padded reply in view and history", "overlapping evaluation ownership", "prompt stop", "expired queue does not play", "closed audio context before frame disposal", "isolated visuals frame (no preload, opaque origin, sketch round trip)"], limitations: ["Deterministic model fixture; actual model prompt QA is separate"] }, null, 2));
+  writeFileSync(join(out, "proof.json"), JSON.stringify({ passed: true, checks: ["feedback isolation and copy", "multi-turn context", "tool transcript replay", "question without mutation or auto-play", "syntax recovery", "AbortError cancel", "reload history", "reload draft and engine", "bridge draft preservation", "bridge history privacy", "62-turn archive", "older history search", "older message scroll anchor", "Tone preservation", "first valid syntax repair", "single ordinary-question request", "single padded reply in view and history", "overlapping evaluation ownership", "prompt stop", "expired queue does not play", "closed audio context before frame disposal", "isolated visuals frame (no preload, opaque origin, sketch round trip)"], limitations: ["Deterministic model fixture; actual model prompt QA is separate"] }, null, 2));
   console.log("Conversation native smoke passed.");
 } catch (error) {
   try { await (await app.firstWindow()).screenshot({ path: join(out, "failure.png") }); } catch {}

@@ -1,4 +1,5 @@
 import type { ChatMessage, ChatToolCall, ProviderId } from "../../shared/ipc";
+import { feedback } from "../lib/feedback";
 import { engine } from "../engine/engine";
 import { cancelChat, chat, newRequestId } from "./client";
 import { briefToText, type Brief } from "./perceive";
@@ -137,7 +138,9 @@ export async function orchestrate(opts: {
   const start = messages.length - 1;
   const checkpoint = () => opts.onMessages?.(messages.slice(start));
   checkpoint();
-  const availableTools = () => toolDefinitions().filter((tool) => opts.allowHistory !== false || !["search_conversation_history", "read_conversation_turn"].includes(tool.function.name));
+  const availableTools = () => opts.allowHistory === false
+    ? toolDefinitions().filter(tool => !["search_conversation_history", "read_conversation_turn"].includes(tool.function.name))
+    : [...toolDefinitions(), feedback.definition];
   const rawMaxTurns = opts.maxTurns ?? 40;
   const maxTurns = Number.isFinite(rawMaxTurns) ? Math.max(1, Math.min(MAX_ORCHESTRATE_TURNS, Math.floor(rawMaxTurns))) : 40;
   let noToolTurns = 0;
@@ -154,6 +157,7 @@ export async function orchestrate(opts: {
       if (handle.cancelled) throw new Error("cancelled");
       throw err;
     });
+    if (handle.cancelled) throw new Error("cancelled");
     const msg = res.message;
     const { calls, droppedMalformed, truncated: truncatedCalls, totalCount: rawCallCount } = sanitizeToolCalls(msg.tool_calls);
     // An assistant turn with neither text nor tool calls must still carry content ("") for OpenAI-compatible APIs.
@@ -206,9 +210,11 @@ export async function orchestrate(opts: {
     for (const call of calls) {
       if (handle.cancelled) throw new Error("cancelled");
       const name = call.function.name;
-      if (toolDefinitions().some((tool) => tool.function.name === name) && !availableTools().some((tool) => tool.function.name === name)) {
+      if (!availableTools().some((tool) => tool.function.name === name)) {
         const args = parseArgs(call);
-        const result = "Error: This tool is unavailable in an external song job.";
+        const result = opts.allowHistory === false
+          ? "Error: This tool is unavailable in an external song job."
+          : "Error: Unknown tool.";
         onEvent({ type: "tool_call", text: describeCall(name, args), tool: name, args });
         onEvent({ type: "tool_result", text: result, tool: name, ok: false });
         messages.push({ role: "tool", tool_call_id: call.id, name, content: result });
@@ -221,7 +227,9 @@ export async function orchestrate(opts: {
       let result: string;
       let ok = true;
       try {
-        result = "__parse_error" in args ? `Error: arguments were not valid JSON: ${String(args.__parse_error).slice(0, 200)}` : await executeTool(name, args, opts.ctx);
+        result = "__parse_error" in args ? `Error: arguments were not valid JSON: ${String(args.__parse_error).slice(0, 200)}`
+          : name === feedback.definition.function.name ? feedback.execute(args)
+          : await executeTool(name, args, opts.ctx);
         ok = !result.startsWith("Error");
       } catch (err) {
         result = `Error: ${errorMessage(err)}`;
@@ -231,7 +239,7 @@ export async function orchestrate(opts: {
       messages.push({ role: "tool", tool_call_id: call.id, name, content: result.length > 4000 ? `${result.slice(0, 4000)}\n[Truncated; full result retained in local history.]` : result });
       checkpoint();
       if (!ok) batchFailed = true;
-      else if (!READ_ONLY_TOOL.test(name) && !TRANSPORT_TOOL.has(name)) changedSong = true;
+      else if (name !== feedback.definition.function.name && !READ_ONLY_TOOL.test(name) && !TRANSPORT_TOOL.has(name)) changedSong = true;
       if (name === "done" && !batchFailed) {
         onEvent({ type: "done", text: result });
         return result;

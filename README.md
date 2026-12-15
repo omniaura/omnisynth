@@ -115,8 +115,9 @@ Write your report and choose **Copy report**. **Open GitHub** opens a blank
 public issue. Review what you paste before posting. The form never attaches
 chat history, audio or diagnostics. Discard clears the draft.
 
-The [HeyDitto SDK preview](https://github.com/ditto-assistant/heyditto-sdk) supplies the desktop Router
-transport, multimodal inputs and interactive feedback tool.
+The [HeyDitto SDK](https://www.npmjs.com/package/@heyditto/sdk) supplies the desktop Router
+transport, multimodal inputs and interactive feedback tool. OmniSynth keeps producer history
+on this device and makes no automatic Dreams requests.
 
 ## Lineage
 

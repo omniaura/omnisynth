@@ -17,6 +17,7 @@ const _TypeError = TypeError;
 const _isFinite = Number.isFinite;
 const _isInteger = Number.isInteger;
 const _ArrayIsArray = Array.isArray;
+const _MathAbs = Math.abs;
 const _MathMax = Math.max;
 const _MathMin = Math.min;
 const _MathTrunc = Math.trunc;
@@ -24,9 +25,11 @@ const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectFreeze = Object.freeze;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ObjectHasOwn = Object.hasOwn;
 const _ObjectIsExtensible = Object.isExtensible;
+const _ObjectIsFrozen = Object.isFrozen;
 const _ObjectKeys = Object.keys;
 const _ObjectPreventExtensions = Object.preventExtensions;
 const _ReflectApply = Reflect.apply;
@@ -154,6 +157,13 @@ export const BLOCKED_STRUDEL_HAP_KEYS: readonly string[] = [
 ];
 
 /** Additional hap control keys shadowed when polluted on `Object.prototype`. */
+/** Minimum absolute playback speed for Strudel samples (4 octaves down) to prevent sliceDuration DoS. */
+export const MIN_STRUDEL_SAMPLE_SPEED = 0.0625;
+/** Maximum absolute playback speed for Strudel samples (6 octaves up). */
+export const MAX_STRUDEL_SAMPLE_SPEED = 64;
+/** Maximum absolute per-voice `nudge` offset in seconds. */
+export const MAX_STRUDEL_NUDGE_SECONDS = 2;
+
 const SHADOWED_STRUDEL_CONTROL_KEYS: readonly string[] = [
   "FX",
   "lfo",
@@ -173,6 +183,12 @@ const SHADOWED_STRUDEL_CONTROL_KEYS: readonly string[] = [
   "release",
   "FXrelease",
   "duration",
+  "speed",
+  "begin",
+  "end",
+  "loopBegin",
+  "loopEnd",
+  "nudge",
   "ir",
   "s",
   "sound",
@@ -469,6 +485,12 @@ export const BLOCKED_STRUDEL_GLOBALS: readonly string[] = [
   "resetVoicings",
   "setDefaultVoicings",
   "setVoicingRange",
+  // Live voicing dictionaries & global state mutators (persisting across desktop/CLI evals)
+  "simple",
+  "complex",
+  "calculateSteps",
+  "useRNG",
+  "keyAlias",
   // Raw AudioNode source injection & speech synthesis
   "source",
   "src",
@@ -801,6 +823,37 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
     }
   }
 
+  const deepFreezePlainObject = (obj: unknown, depth = 0): void => {
+    if (!obj || typeof obj !== "object" || depth > 4) return;
+    try {
+      if (_ObjectIsFrozen(obj)) return;
+    } catch {
+      return;
+    }
+    const proto = _ObjectGetPrototypeOf(obj);
+    if (proto !== Object.prototype && proto !== null && !_ArrayIsArray(obj)) return;
+    const names = _ObjectGetOwnPropertyNames(obj);
+    for (let i = 0; i < names.length; i++) {
+      const d = _ObjectGetOwnPropertyDescriptor(obj, names[i]);
+      if (d && "value" in d && d.value && typeof d.value === "object") {
+        deepFreezePlainObject(d.value, depth + 1);
+      }
+    }
+    try {
+      _ObjectFreeze(obj);
+    } catch {
+      /* ignore */
+    }
+  };
+  for (const dictKey of ["simple", "complex"] as const) {
+    for (const container of [target, scopeRec]) {
+      if (!container) continue;
+      const d = _ObjectGetOwnPropertyDescriptor(container, dictKey);
+      if (d && "value" in d && d.value && typeof d.value === "object") {
+        deepFreezePlainObject(d.value);
+      }
+    }
+  }
   for (let i = 0; i < BLOCKED_STRUDEL_GLOBALS.length; i++) {
     lockGlobalUndefined(target, BLOCKED_STRUDEL_GLOBALS[i]);
   }
@@ -828,6 +881,54 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
         if (!desc || desc.configurable === false) continue;
         try {
           if ("value" in desc) {
+            if (
+              opts.patternProto &&
+              desc.value &&
+              typeof desc.value === "object" &&
+              _ObjectGetPrototypeOf(desc.value) === opts.patternProto
+            ) {
+              try {
+                const patObj = desc.value as Record<string, unknown>;
+                const ownNames = _ObjectGetOwnPropertyNames(patObj);
+                for (let j = 0; j < ownNames.length; j++) {
+                  const pk = ownNames[j];
+                  if (pk === "__steps" || pk === "__steps_source" || pk === "__weight") continue;
+                  const pd = _ObjectGetOwnPropertyDescriptor(patObj, pk);
+                  if (!pd || pd.configurable === false) continue;
+                  if ("value" in pd) {
+                    _ObjectDefineProperty(patObj, pk, {
+                      value: pd.value,
+                      writable: false,
+                      configurable: false,
+                      enumerable: pd.enumerable ?? true,
+                    });
+                  } else {
+                    _ObjectDefineProperty(patObj, pk, {
+                      get: pd.get,
+                      set: pd.set,
+                      configurable: false,
+                      enumerable: pd.enumerable ?? true,
+                    });
+                  }
+                }
+                // `@strudel/mini` writes `pat.__steps_source = ...` onto `silence` when parsing `~` rests;
+                // lock internal step metadata as non-configurable silent-write slots before preventing extensions.
+                for (const metaKey of ["__steps", "__steps_source", "__weight"] as const) {
+                  const md = _ObjectGetOwnPropertyDescriptor(patObj, metaKey);
+                  if (md && md.configurable === false) continue;
+                  const initialMeta = md && "value" in md ? md.value : undefined;
+                  _ObjectDefineProperty(patObj, metaKey, {
+                    configurable: false,
+                    enumerable: false,
+                    get: () => initialMeta,
+                    set: silentNoopSetter,
+                  });
+                }
+                if (_ObjectIsExtensible(patObj)) _ObjectPreventExtensions(patObj);
+              } catch {
+                /* ignore */
+              }
+            }
             _ObjectDefineProperty(container, key, {
               configurable: false,
               writable: false,
@@ -1423,6 +1524,31 @@ export function sanitizeStrudelHapValue(
   if (_ObjectHasOwn(out, "duration") && out.duration !== undefined) {
     out.duration = clampFinite(out.duration, 0, MAX_STRUDEL_VOICE_DURATION_SECONDS, 0.2);
   }
+  if (_ObjectHasOwn(out, "speed") && out.speed !== undefined) {
+    const rawSpeed = _Number(out.speed);
+    if (!_isFinite(rawSpeed)) {
+      out.speed = 1;
+    } else {
+      const sign = rawSpeed < 0 ? -1 : 1;
+      const mag = _MathMax(MIN_STRUDEL_SAMPLE_SPEED, _MathMin(MAX_STRUDEL_SAMPLE_SPEED, _MathAbs(rawSpeed)));
+      out.speed = sign * mag;
+    }
+  }
+  if (_ObjectHasOwn(out, "begin") && out.begin !== undefined) {
+    out.begin = clampFinite(out.begin, 0, 1, 0);
+  }
+  if (_ObjectHasOwn(out, "end") && out.end !== undefined) {
+    out.end = clampFinite(out.end, 0, 1, 1);
+  }
+  if (_ObjectHasOwn(out, "loopBegin") && out.loopBegin !== undefined) {
+    out.loopBegin = clampFinite(out.loopBegin, 0, 1, 0);
+  }
+  if (_ObjectHasOwn(out, "loopEnd") && out.loopEnd !== undefined) {
+    out.loopEnd = clampFinite(out.loopEnd, 0, 1, 1);
+  }
+  if (_ObjectHasOwn(out, "nudge") && out.nudge !== undefined) {
+    out.nudge = clampFinite(out.nudge, -MAX_STRUDEL_NUDGE_SECONDS, MAX_STRUDEL_NUDGE_SECONDS, 0);
+  }
   if (_ObjectHasOwn(out, "unison") && out.unison !== undefined) {
     const n = _Number(out.unison);
     out.unison = _isFinite(n) ? _MathMax(1, _MathMin(MAX_STRUDEL_UNISON, _MathTrunc(n))) : 1;
@@ -1601,6 +1727,11 @@ export function materializeGuardedStrudelHaps(
     return { ok: false, reason: "limit", message: `Pattern exceeds safety limit (maximum ${maxHaps} events).` };
   }
   const out: GuardedStrudelHap[] = [];
+  const initialBaseCps =
+    opts.cps !== undefined && _isFinite(opts.cps) && opts.cps >= MIN_STRUDEL_CPS ? opts.cps : undefined;
+  // Track Cyclist's running CPS across haps in this tick: an earlier hap with a lowered `cps`
+  // updates `this.cps` before subsequent haps' `hap.duration / this.cps` is computed.
+  let runningCps = initialBaseCps;
   for (let i = 0; i < rawLen; i++) {
     const rawHap = (rawHaps as unknown[])[i];
     if (!rawHap || typeof rawHap !== "object") {
@@ -1646,12 +1777,9 @@ export function materializeGuardedStrudelHaps(
 
     let finalValue: unknown;
     let maxDurCycles = MAX_STRUDEL_HAP_DURATION_CYCLES;
-    const baseCps =
-      opts.cps !== undefined && _isFinite(opts.cps) && opts.cps >= MIN_STRUDEL_CPS
-        ? opts.cps
-        : undefined;
+    let nextHapCps: number | undefined;
     if (opts.maxDurationSeconds !== undefined && _isFinite(opts.maxDurationSeconds) && opts.maxDurationSeconds > 0) {
-      const effCps = baseCps ?? MIN_STRUDEL_CPS;
+      const effCps = runningCps ?? MIN_STRUDEL_CPS;
       maxDurCycles = _MathMin(maxDurCycles, opts.maxDurationSeconds * effCps);
     }
     const rawSpanDur = whole ? whole.end - whole.begin : safePart.end - safePart.begin;
@@ -1678,15 +1806,14 @@ export function materializeGuardedStrudelHaps(
         }
         sanitized.cps = c;
       }
+      if (_ObjectHasOwn(sanitized, "cps") && typeof sanitized.cps === "number" && _isFinite(sanitized.cps) && sanitized.cps >= MIN_STRUDEL_CPS) {
+        nextHapCps = sanitized.cps;
+      }
       if (opts.maxDurationSeconds !== undefined && _isFinite(opts.maxDurationSeconds) && opts.maxDurationSeconds > 0) {
-        const hapCps =
-          _ObjectHasOwn(sanitized, "cps") && typeof sanitized.cps === "number" && _isFinite(sanitized.cps) && sanitized.cps >= MIN_STRUDEL_CPS
-            ? sanitized.cps
-            : undefined;
         const minCps =
-          baseCps !== undefined && hapCps !== undefined
-            ? _MathMin(baseCps, hapCps)
-            : (hapCps ?? baseCps ?? MIN_STRUDEL_CPS);
+          runningCps !== undefined && nextHapCps !== undefined
+            ? _MathMin(runningCps, nextHapCps)
+            : (nextHapCps ?? runningCps ?? MIN_STRUDEL_CPS);
         maxDurCycles = _MathMin(MAX_STRUDEL_HAP_DURATION_CYCLES, opts.maxDurationSeconds * minCps);
       }
       if (_ObjectHasOwn(sanitized, "duration") && typeof sanitized.duration === "number" && _isFinite(sanitized.duration)) {
@@ -1698,6 +1825,9 @@ export function materializeGuardedStrudelHaps(
       finalValue = sanitized;
     } else {
       finalValue = rawVal;
+    }
+    if (nextHapCps !== undefined) {
+      runningCps = onset ? nextHapCps : runningCps !== undefined ? _MathMin(runningCps, nextHapCps) : nextHapCps;
     }
     const safeDuration = clampFinite(baseDuration, 0, maxDurCycles, 0);
     if (
@@ -1862,10 +1992,12 @@ function sanitizeSoundMapEntry(
     }
   }
   const wantVoiceCapture = typeof getHapOptions()?.onVoiceHandle === "function";
+  const isSampleEntry = Boolean(entryData && typeof entryData === "object" && entryData.samples !== undefined);
   const needsTriggerWrap =
     entry &&
     typeof entry === "object" &&
     (wantVoiceCapture ||
+      isSampleEntry ||
       lower === "bus" ||
       _ReflectApply(_SetHas, ZZFX_SOUNDS, [lower]) ||
       _ReflectApply(_SetHas, SYNTH_PARTIAL_SOUNDS, [lower]) ||
@@ -1875,6 +2007,33 @@ function sanitizeSoundMapEntry(
     const rec = entry as { onTrigger?: (...args: unknown[]) => unknown; data?: unknown };
     const orig = rec.onTrigger;
     if (typeof orig === "function" && !_ReflectApply(_WeakSetHas, wrappedSoundTriggers, [orig])) {
+      const capSampleHandleStop = (h: unknown, t: unknown, safeVal: unknown): void => {
+        if (!isSampleEntry || !h || typeof h !== "object" || !safeVal || typeof safeVal !== "object") return;
+        const valRec = safeVal as Record<string, unknown>;
+        if (valRec.clip != null || valRec.loop != null || valRec.release != null) return;
+        const handleRec = h as {
+          stop?: (endTime: number) => void;
+          nodes?: { source?: Array<{ buffer?: { duration?: number } | null; playbackRate?: { value?: number } }> };
+        };
+        if (typeof handleRec.stop !== "function") return;
+        const src = handleRec.nodes?.source?.[0];
+        const bufDur = src?.buffer?.duration;
+        const rate = src?.playbackRate?.value;
+        if (typeof bufDur !== "number" || !_isFinite(bufDur) || bufDur <= 0) return;
+        const absRate = typeof rate === "number" && _isFinite(rate) && _MathAbs(rate) > 0 ? _MathAbs(rate) : 0;
+        const begin = typeof valRec.begin === "number" && _isFinite(valRec.begin) ? valRec.begin : 0;
+        const end = typeof valRec.end === "number" && _isFinite(valRec.end) ? valRec.end : 1;
+        const rawSlice = absRate > 0 ? _MathMax(0, end - begin) * (bufDur / absRate) : Infinity;
+        if (rawSlice > MAX_STRUDEL_VOICE_DURATION_SECONDS) {
+          const startT = typeof t === "number" && _isFinite(t) ? t : 0;
+          const nudge = typeof valRec.nudge === "number" && _isFinite(valRec.nudge) ? _MathMax(0, valRec.nudge) : 0;
+          try {
+            handleRec.stop(startT + nudge + MAX_STRUDEL_VOICE_DURATION_SECONDS + 0.02);
+          } catch {
+            /* ignore */
+          }
+        }
+      };
       const wrapped = function (this: unknown, t: unknown, val: unknown, onended: unknown, cps: unknown) {
         const curOpts = getHapOptions();
         const safeVal =
@@ -1883,16 +2042,18 @@ function sanitizeSoundMapEntry(
             : val;
         const res = _ReflectApply(orig, this, [t, safeVal, onended, cps]);
         const onHandle = curOpts?.onVoiceHandle;
-        if (onHandle && res) {
+        if ((onHandle || isSampleEntry) && res) {
           if (typeof (res as PromiseLike<unknown>).then === "function") {
             return _ReflectApply(_PromiseThen, res as Promise<unknown>, [
               (h: unknown) => {
-                if (h && typeof h === "object") onHandle(h);
+                capSampleHandleStop(h, t, safeVal);
+                if (onHandle && h && typeof h === "object") onHandle(h);
                 return h;
               },
             ]);
           }
-          if (typeof res === "object") onHandle(res);
+          capSampleHandleStop(res, t, safeVal);
+          if (onHandle && typeof res === "object") onHandle(res);
         }
         return res;
       };

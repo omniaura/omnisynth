@@ -408,11 +408,12 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       return `BPM ${engine.bpm}.`;
     }
     case "set_key": {
-        const scale = String(args.scale ?? "minor");
-        if (!SCALE_NAMES.includes(scale)) return `Error: scale must be one of ${SCALE_NAMES.join(", ")}`;
-        const key = normalizeNote(String(args.key ?? "C"));
-        if (!KEY_ROOTS.includes(key)) return `Error: key must be one of ${KEY_ROOTS.join(", ")}`;
-        engine.setKey(key, scale);
+      const scale = validatePatternToken(args.scale, "scale", 32) ?? "minor";
+      if (!SCALE_NAMES.includes(scale)) return `Error: scale must be one of ${SCALE_NAMES.join(", ")}`;
+      const rawKey = validatePatternToken(args.key, "key", 32) ?? "C";
+      const key = normalizeNote(rawKey);
+      if (!KEY_ROOTS.includes(key)) return `Error: key must be one of ${KEY_ROOTS.join(", ")}`;
+      engine.setKey(key, scale);
       return `Key ${engine.key} ${engine.scale}.`;
     }
     case "set_time_signature":
@@ -628,11 +629,15 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       return `Instrument "${instrument}" ready (${patch.type}${patch.effects?.length ? `, fx: ${patch.effects.map((e) => e.type).join(">")}` : ""}). Mix: volume ${patch.mix.volume} dB, octaves ${patch.mix.octaveLow}-${patch.mix.octaveHigh}, grid ${patch.grid}${patch.mix.pan ? `, pan ${patch.mix.pan}` : ""}.${patch.mix.note ? ` ${patch.mix.note}.` : ""}`;
     }
     case "use_pattern": {
-      const { pattern, steps } = usePattern(String(args.id), { bars: argNum(args, "bars"), octave: argNum(args, "octave"), key: args.key ? String(args.key) : undefined, scale: args.scale ? String(args.scale) : undefined, swingMs: argNum(args, "swing_ms") });
+      const key = validatePatternToken(args.key, "key", 32);
+      const scale = validatePatternToken(args.scale, "scale", 32);
+      const { pattern, steps } = usePattern(String(args.id), { bars: argNum(args, "bars"), octave: argNum(args, "octave"), key, scale, swingMs: argNum(args, "swing_ms") });
       return JSON.stringify({ subdivision: pattern.subdivision, meter: pattern.meter ?? [4, 4], notes: steps, hint: pattern.notes ?? "" });
     }
     case "use_progression": {
-      const r = useProgression(String(args.id), { key: args.key ? String(args.key) : undefined, mode: args.mode ? String(args.mode) : undefined, voicing: args.voicing as never, octave: argNum(args, "octave"), bassOctave: argNum(args, "bass_octave") });
+      const key = validatePatternToken(args.key, "key", 32);
+      const mode = validatePatternToken(args.mode, "mode", 32);
+      const r = useProgression(String(args.id), { key, mode, voicing: args.voicing as never, octave: argNum(args, "octave"), bassOctave: argNum(args, "bass_octave") });
       return JSON.stringify(r);
     }
     case "apply_template": {

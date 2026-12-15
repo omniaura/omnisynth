@@ -453,4 +453,51 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       engine.init = origInit;
     }
   });
+
+  test("Pass 40: normalizeNote avoids ReDoS and parseSteps bounds and normalizes Step.cond", async () => {
+    const { normalizeNote, parseSteps, describeSteps } = await import("./patterns");
+    const { executeTool } = await import("../agent/tools");
+    const { engine } = await import("./engine");
+    const origInit = engine.init;
+    engine.init = async () => {};
+    try {
+      // 1. normalizeNote must complete in O(N) (< 20 ms) on 100k spaces + trailing non-mode char.
+      const t0 = performance.now();
+      const res = normalizeNote(`C${" ".repeat(100_000)}!`);
+      const elapsed = performance.now() - t0;
+      assert.equal(res, "");
+      assert.ok(elapsed < 50, `normalizeNote took ${elapsed.toFixed(1)}ms on 100k spaces`);
+      assert.equal(normalizeNote("Eb minor"), "Eb");
+      assert.equal(normalizeNote("F#M"), "F#");
+      assert.equal(normalizeNote("Db"), "C#");
+
+      // set_key / use_pattern / use_progression reject overlong key/scale/mode tokens.
+      const dummyCtx = {
+        setVisuals() {},
+        getVisuals: () => "",
+        setView() {},
+        saveSong: () => "",
+        listSongs: () => [],
+        loadSong: async () => "",
+      };
+      const longKey = `C${" ".repeat(500)}!`;
+      await assert.rejects(() => executeTool("set_key", { key: longKey, scale: "minor" }, dummyCtx), /exceeds maximum length/);
+      await assert.rejects(() => executeTool("use_pattern", { id: "house-four-on-floor", key: longKey }, dummyCtx), /exceeds maximum length/);
+      await assert.rejects(() => executeTool("use_progression", { id: "i-VI-III-VII", key: longKey }, dummyCtx), /exceeds maximum length/);
+
+      // 2. parseSteps rejects oversized or out-of-range Step.cond and normalizes valid cond strings.
+      assert.throws(() => parseSteps([{ hit: true, cond: `${"0".repeat(200_000)}1:4` }]), /step cond/);
+      assert.throws(() => parseSteps([{ hit: true, cond: `${" ".repeat(50)}1:4` }]), /step cond/);
+      assert.throws(() => parseSteps([{ hit: true, cond: "1:99999" }]), /out of range/);
+      const clean = parseSteps([
+        { hit: true, cond: " 001:004 " },
+        { hit: true, cond: " !02:08 " },
+      ]);
+      assert.equal(clean[0].cond, "1:4");
+      assert.equal(clean[1].cond, "!2:8");
+      assert.equal(describeSteps(clean), "x[1:4] x[!2:8]");
+    } finally {
+      engine.init = origInit;
+    }
+  });
 });

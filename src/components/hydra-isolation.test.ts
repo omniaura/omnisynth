@@ -1873,3 +1873,70 @@ test("Pass 39: Hydra render() validates outputs, locks hydra.canvas width/height
   assert.equal(run.status, 0, `Hydra Pass 39 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /HYDRA_PASS39_OK/);
 });
+
+test("Pass 40: Hydra setFunction blocks prototype-chain setter escape leaking hydra.synth and custom-function quota bypass", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const hydraHardeningUrl = pathToFileURL(join(ROOT, "hydra/hardening.ts")).href;
+  const genFactoryUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href;
+  const outputUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href;
+  const sourceUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import { hardenHydraRuntime } from ${JSON.stringify(hydraHardeningUrl)};
+    import GeneratorFactory from ${JSON.stringify(genFactoryUrl)};
+    import Output from ${JSON.stringify(outputUrl)};
+    import HydraSource from ${JSON.stringify(sourceUrl)};
+
+    const fakeRegl = Object.assign(() => () => {}, {
+      framebuffer: () => ({ color: [{ subimage() {} }], resize() {}, destroy() {} }),
+      texture: () => ({ destroy() {} }),
+      buffer: () => ({ subdata() {} }),
+      prop: (n) => n,
+    });
+    const fakeCanvas = { width: 64, height: 64 };
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const synth = {
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      render() {}, hush() {}, update: () => {}, afterUpdate: () => {},
+    };
+    const gen = new GeneratorFactory({
+      defaultOutput: outputs[0],
+      defaultUniforms: { time: fakeRegl.prop("time"), resolution: fakeRegl.prop("resolution") },
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    hydraObj.generator = gen;
+    hydraObj.synth = synth;
+    synth.setFunction = gen.setFunction.bind(gen);
+    const { resetSketch } = hardenHydraRuntime(hydraObj, synth);
+
+    // 1. Installing a prototype setter on gen.glslTransforms must NOT let setFunction() run it re-entrantly
+    //    or install a pre-placed attacker function onto hydra.synth via changeListener().
+    let setterRan = false;
+    gen.generators.leakSynth = function () { return this; };
+    Object.setPrototypeOf(gen.glslTransforms, {
+      set leakSynth(_v) {
+        setterRan = true;
+        gen.changeListener({ type: "add", method: "leakSynth", synth: gen });
+      },
+    });
+    assert.throws(
+      () => synth.setFunction({ name: "leakSynth", type: "src", glsl: "return vec4(1.0);", inputs: [] }),
+      /modified prototype|poisoned/i,
+    );
+    assert.equal(setterRan, false, "prototype setter on glslTransforms must never execute");
+    assert.equal(synth.leakSynth, undefined, "attacker function must never be installed onto hydra.synth");
+
+    // 2. Resetting sketch restores clean registries, and legitimate custom src functions still work.
+    resetSketch();
+    synth.setFunction({ name: "safeCustomSrc", type: "src", glsl: "return vec4(1.0);", inputs: [] });
+    assert.equal(typeof synth.safeCustomSrc, "function");
+    console.log("HYDRA_PASS40_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 40 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS40_OK/);
+});

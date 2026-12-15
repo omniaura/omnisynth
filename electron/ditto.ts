@@ -341,12 +341,12 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
 async function revokeStoredKey(): Promise<void> {
   const keyId = getSecret(SECRET_ENDPOINT_KEY_ID);
   const raw = getSecret(SECRET_ENDPOINT);
-  const storedApiOrigin = getSecret(SECRET_ENDPOINT_API_ORIGIN);
+  const storedApiOrigin = getSecret(SECRET_ENDPOINT_API_ORIGIN) || DEFAULT_DITTO_API_ORIGIN;
   if (!keyId || !raw) return;
   try {
     const session = readDittoSession();
     const activeApiOrigin = new URL(session.apiBaseUrl ?? dittoApiBase()).origin;
-    if (storedApiOrigin && storedApiOrigin !== activeApiOrigin) {
+    if (storedApiOrigin !== activeApiOrigin) {
       console.warn("[omnisynth] skipping previous endpoint key revocation: active Ditto API origin differs from the issuing origin");
       return;
     }
@@ -413,7 +413,7 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
   }
   const previousKeyId = getSecret(SECRET_ENDPOINT_KEY_ID);
   const previousEndpointRaw = getSecret(SECRET_ENDPOINT);
-  const previousApiOrigin = getSecret(SECRET_ENDPOINT_API_ORIGIN);
+  const previousApiOrigin = getSecret(SECRET_ENDPOINT_API_ORIGIN) || DEFAULT_DITTO_API_ORIGIN;
   let newKeyStored = false;
   try {
     setSecret(SECRET_ENDPOINT_KEY, key.key);
@@ -430,7 +430,7 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
         console.warn("[omnisynth] could not revoke an endpoint key that failed to store:", errorMessage(revokeError)),
       );
     }
-    if (newKeyStored && previousKeyId && previousEndpointRaw && (!previousApiOrigin || previousApiOrigin === issuingApiOrigin)) {
+    if (newKeyStored && previousKeyId && previousEndpointRaw && previousApiOrigin === issuingApiOrigin) {
       try {
         const previousEndpoint = JSON.parse(previousEndpointRaw) as DittoEndpoint;
         await api(`/api/v5/inference/endpoints/${encodeURIComponent(previousEndpoint.id)}/keys/${encodeURIComponent(previousKeyId)}`, { method: "DELETE", session });
@@ -455,7 +455,7 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
     }
     throw error;
   }
-  if (previousKeyId && previousEndpointRaw && (!previousApiOrigin || previousApiOrigin === issuingApiOrigin)) {
+  if (previousKeyId && previousEndpointRaw && previousApiOrigin === issuingApiOrigin) {
     try {
       const previousEndpoint = JSON.parse(previousEndpointRaw) as DittoEndpoint;
       // The session captured for the mint: the previous key belongs to that account and host.

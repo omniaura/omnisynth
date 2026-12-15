@@ -365,8 +365,10 @@ function vvel(v: number): number {
 export function normalizeNote(name: string): string {
   const map: Record<string, string> = { Db: "C#", "D#": "Eb", Gb: "F#", "G#": "Ab", "A#": "Bb", Cb: "B", "E#": "F", Fb: "E", "B#": "C" };
   const trimmed = name.trim();
+  if (trimmed.length === 0 || trimmed.length > 32) return "";
   // Models write keys with mode suffixes, such as "F#M" or "Eb minor".
-  const base = trimmed.replace(/\s*(?:major|minor|maj|min|m)\s*$/i, "").trim();
+  const modeMatch = /^([A-Ga-g][#b]?)(?:\s+(?:major|minor|maj|min|m)|(?:major|minor|maj|min|m))?$/i.exec(trimmed);
+  const base = modeMatch ? modeMatch[1] : trimmed;
   const cased = base.charAt(0).toUpperCase() + base.slice(1).toLowerCase();
   return Object.hasOwn(map, cased) ? map[cased] : cased;
 }
@@ -418,15 +420,18 @@ export function parseSteps(input: unknown, max = MAX_STEPS): Step[] {
         clean.lock = o.lock;
       }
       if (o.cond !== undefined) {
-        if (typeof o.cond !== "string") throw new Error('step cond must look like "n:of" or "!n:of", e.g. "1:4"');
-        const match = /^\s*!?(\d+):(\d+)\s*$/.exec(o.cond);
-        if (!match) throw new Error('step cond must look like "n:of" or "!n:of", e.g. "1:4"');
-        const n = Number(match[1]);
-        const of = Number(match[2]);
-        if (!Number.isSafeInteger(n) || !Number.isSafeInteger(of) || n < 1 || of < 1 || n > of) {
-          throw new Error(`step cond "${o.cond}" is out of range: n must be 1..of with of > 0`);
+        if (typeof o.cond !== "string" || o.cond.length > 24) {
+          throw new Error('step cond must look like "n:of" or "!n:of", e.g. "1:4"');
         }
-        clean.cond = o.cond;
+        const match = /^\s*(!?)(\d+):(\d+)\s*$/.exec(o.cond);
+        if (!match) throw new Error('step cond must look like "n:of" or "!n:of", e.g. "1:4"');
+        const negate = match[1] === "!";
+        const n = Number(match[2]);
+        const of = Number(match[3]);
+        if (!Number.isSafeInteger(n) || !Number.isSafeInteger(of) || n < 1 || of < 1 || of > 1024 || n > of) {
+          throw new Error(`step cond "${o.cond}" is out of range: n must be 1..of with of 1..1024`);
+        }
+        clean.cond = `${negate ? "!" : ""}${n}:${of}`;
       }
       return clean;
     }

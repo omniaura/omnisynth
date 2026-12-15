@@ -427,6 +427,24 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   }
 
   // Worklet.prototype.addModule was already hardened/disabled above before `extraBlockedGlobals` ran.
+  // Also disable CSS Worklets (`CSS.paintWorklet`, `CSS.layoutWorklet`, `CSS.animationWorklet`) so
+  // frames that keep `AudioWorklet` cannot spawn unguarded `PaintWorkletGlobalScope` contexts.
+  if (typeof CSS !== "undefined" && CSS && (typeof CSS === "object" || typeof CSS === "function")) {
+    for (const key of ["paintWorklet", "layoutWorklet", "animationWorklet"] as const) {
+      const desc = _ObjectGetOwnPropertyDescriptor(CSS, key);
+      if (desc && desc.configurable === false) continue;
+      try {
+        _ObjectDefineProperty(CSS, key, {
+          value: undefined,
+          writable: false,
+          configurable: false,
+          enumerable: false,
+        });
+      } catch {
+        /* ignore non-configurable CSS property */
+      }
+    }
+  }
 
   const origNodeTypeGet =
     typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "nodeType")?.get : undefined;

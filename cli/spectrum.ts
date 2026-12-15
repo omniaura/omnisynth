@@ -204,10 +204,19 @@ export function responseDb(filters: Biquad[], freq: number, sampleRate: number):
 
 export function mono(channels: Float32Array[]): Float32Array {
   const n = channels[0]?.length ?? 0;
-  if (channels.length === 1) return Float32Array.from(channels[0]);
   const out = new Float32Array(n);
-  const g = 1 / channels.length;
-  for (const c of channels) for (let i = 0; i < n; i++) out[i] += c[i] * g;
+  if (channels.length === 0 || n === 0) return out;
+  if (channels.length === 1) {
+    const c = channels[0];
+    for (let i = 0; i < n; i++) out[i] = clampFiniteSample(c[i]);
+    return out;
+  }
+  const inv = 1 / channels.length;
+  for (let i = 0; i < n; i++) {
+    let sum = 0;
+    for (let ch = 0; ch < channels.length; ch++) sum += clampFiniteSample(channels[ch][i]);
+    out[i] = sum * inv;
+  }
   return out;
 }
 
@@ -588,7 +597,10 @@ export function rmsEnvelope(x: Float32Array, sampleRate: number, stepMs = 1, win
       const a = k * step;
       const b = Math.min(x.length, a + win);
       let sum = 0;
-      for (let i = a; i < b; i++) sum += x[i] * x[i];
+      for (let i = a; i < b; i++) {
+        const s = clampFiniteSample(x[i]);
+        sum += s * s;
+      }
       out[k] = Math.sqrt(Math.max(0, sum) / Math.max(1, b - a));
     }
     return out;
@@ -601,10 +613,19 @@ export function rmsEnvelope(x: Float32Array, sampleRate: number, stepMs = 1, win
     const b = Math.min(x.length, a + win);
     if (a >= curB || (k & 255) === 0) {
       sum = 0;
-      for (let i = a; i < b; i++) sum += x[i] * x[i];
+      for (let i = a; i < b; i++) {
+        const s = clampFiniteSample(x[i]);
+        sum += s * s;
+      }
     } else {
-      for (let i = curA; i < a; i++) sum -= x[i] * x[i];
-      for (let i = curB; i < b; i++) sum += x[i] * x[i];
+      for (let i = curA; i < a; i++) {
+        const s = clampFiniteSample(x[i]);
+        sum -= s * s;
+      }
+      for (let i = curB; i < b; i++) {
+        const s = clampFiniteSample(x[i]);
+        sum += s * s;
+      }
     }
     curA = a;
     curB = b;

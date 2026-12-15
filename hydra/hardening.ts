@@ -1774,12 +1774,35 @@ export function hardenHydraRuntime(
     collectProtoChainKeys(activeSourceClassProto, reservedSourceProtoKeys);
     let pendingAddMethodName: string | null = null;
     let pendingChangeListenerName: string | null = null;
-    const assertNoPoisonedProperty = (target: object | null | undefined, key: string): void => {
+    let pendingChangeTransform: object | null = null;
+    const assertNoPoisonedProperty = (
+      target: object | null | undefined,
+      key: string,
+      expectedProto?: object | null,
+    ): void => {
       if (!target || typeof target !== "object") return;
-      const desc = _ObjectGetOwnPropertyDescriptor(target, key);
-      if (!desc) return;
-      if (desc.configurable === false || typeof desc.get === "function" || typeof desc.set === "function") {
-        throw new _Error(`Hydra setFunction() cannot register "${key}" onto a poisoned registry slot.`);
+      if (expectedProto !== undefined) {
+        const actualProto = _ObjectGetPrototypeOf(target);
+        if (actualProto !== expectedProto && actualProto !== null) {
+          throw new _Error(`Hydra setFunction() cannot register "${key}" onto a registry with a modified prototype.`);
+        }
+      }
+      let cur: object | null = target;
+      let depth = 0;
+      while (cur && depth < 32) {
+        const desc = _ObjectGetOwnPropertyDescriptor(cur, key);
+        if (desc) {
+          if (
+            desc.configurable === false ||
+            typeof desc.get === "function" ||
+            typeof desc.set === "function" ||
+            (cur !== target && desc.writable === false)
+          ) {
+            throw new _Error(`Hydra setFunction() cannot register "${key}" onto a poisoned registry slot.`);
+          }
+        }
+        cur = _ObjectGetPrototypeOf(cur);
+        depth++;
       }
     };
     const assertValidCustomTransform = (method: string, transform: unknown): Record<string, unknown> => {
@@ -1902,17 +1925,26 @@ export function hardenHydraRuntime(
           cleanInputs[cleanInputs.length] = cleanInput;
         }
       }
-      // Reject pre-installed accessor traps on mutable registries so Hydra's internal assignments
-      // inside `_addMethod()` cannot execute untrusted setters re-entrantly.
-      assertNoPoisonedProperty(activeGlslTransforms, name);
-      assertNoPoisonedProperty(activeGenerators, name);
-      assertNoPoisonedProperty(activeSourceClassProto, name);
+      // Reject pre-installed accessor traps or tampered prototype chains on mutable registries
+      // so Hydra's internal assignments inside `_addMethod()` cannot execute untrusted setters re-entrantly.
+      assertNoPoisonedProperty(activeGlslTransforms, name, Object.prototype);
+      assertNoPoisonedProperty(activeGenerators, name, Object.prototype);
+      assertNoPoisonedProperty(activeSourceClassProto, name, glslSourceProto ?? undefined);
       assertNoPoisonedProperty(synth, name);
+      // Clear any pre-existing custom own slot before `_addMethod()` writes to it so stale attacker
+      // functions cannot be picked up if a registry write ever fails midway.
+      for (const reg of [activeGlslTransforms, activeGenerators, activeSourceClassProto, synth]) {
+        if (reg && typeof reg === "object" && _ObjectHasOwn(reg, name)) {
+          _ReflectDeleteProperty(reg, name);
+        }
+      }
       const cleanConfig = { name, type: fnType, glsl, inputs: cleanInputs };
       const prevAddName = pendingAddMethodName;
       const prevChangeName = pendingChangeListenerName;
+      const prevChangeTransform = pendingChangeTransform;
       pendingAddMethodName = name;
       pendingChangeListenerName = null;
+      pendingChangeTransform = null;
       let res: unknown;
       try {
         if (generatorRec && typeof generatorRec === "object") {
@@ -1927,6 +1959,7 @@ export function hardenHydraRuntime(
       } finally {
         pendingAddMethodName = prevAddName;
         pendingChangeListenerName = prevChangeName;
+        pendingChangeTransform = prevChangeTransform;
       }
       _ReflectApply(_SetAdd, registeredCustomFns, [name]);
       return res;
@@ -1969,15 +2002,25 @@ export function hardenHydraRuntime(
             // Single-use registration ticket: consume immediately before touching mutable registries.
             const expectedName = pendingAddMethodName;
             pendingAddMethodName = null;
+            assertNoPoisonedProperty(activeGlslTransforms, expectedName, Object.prototype);
+            assertNoPoisonedProperty(activeGenerators, expectedName, Object.prototype);
+            assertNoPoisonedProperty(activeSourceClassProto, expectedName, glslSourceProto ?? undefined);
+            assertNoPoisonedProperty(synth, expectedName);
             const validTr = assertValidCustomTransform(expectedName, transform);
             deepFreezeTransform(validTr);
-            _ReflectApply(_WeakSetAdd, customTrustedTransforms, [validTr]);
             const prevChangeName = pendingChangeListenerName;
+            const prevChangeTransform = pendingChangeTransform;
             pendingChangeListenerName = validTr.type === "src" ? expectedName : null;
+            pendingChangeTransform = validTr.type === "src" ? validTr : null;
             try {
-              return _ReflectApply(origGenAddMethod, this, [method, validTr]);
+              const out = _ReflectApply(origGenAddMethod, this, [method, validTr]);
+              // Only trust the transform after `_addMethod()` completes without throwing so failed
+              // or intercepted registrations cannot mint unbounded `customTrustedTransforms` entries.
+              _ReflectApply(_WeakSetAdd, customTrustedTransforms, [validTr]);
+              return out;
             } finally {
               pendingChangeListenerName = prevChangeName;
+              pendingChangeTransform = prevChangeTransform;
             }
           }
         : null;
@@ -2012,12 +2055,25 @@ export function hardenHydraRuntime(
               throw new _Error("Hydra changeListener() is disabled in this sandboxed frame.");
             }
             const expectedName = pendingChangeListenerName;
+            const expectedTr = pendingChangeTransform;
             pendingChangeListenerName = null;
+            pendingChangeTransform = null;
             const evRec = ev as Record<string, unknown>;
+            const genDesc =
+              activeGenerators && typeof activeGenerators === "object"
+                ? _ObjectGetOwnPropertyDescriptor(activeGenerators, expectedName)
+                : undefined;
+            const trDesc =
+              activeGlslTransforms && typeof activeGlslTransforms === "object"
+                ? _ObjectGetOwnPropertyDescriptor(activeGlslTransforms, expectedName)
+                : undefined;
             if (
               evRec.type !== "add" ||
               evRec.method !== expectedName ||
               evRec.synth !== generatorRec ||
+              !genDesc ||
+              typeof genDesc.value !== "function" ||
+              (expectedTr !== null && (!trDesc || trDesc.value !== expectedTr)) ||
               (_ReflectApply(_SetHas, UNSAFE_HYDRA_KEYS, [expectedName]) as boolean) ||
               (_ReflectApply(_SetHas, BLOCKED_SYNTH_KEYS, [expectedName]) as boolean) ||
               (_ReflectApply(_SetHas, reservedSynthKeys, [expectedName]) as boolean)

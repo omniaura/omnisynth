@@ -1212,7 +1212,11 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
       }
       if (o.maxPolyphony) {
         _ReflectApply(_arrayReverse, captured, []);
-        const handle = _ReflectApply(_arrayFind, captured, [(c: unknown) => c && typeof c === "object" && ("node" in c || "stop" in c)]) as (typeof active)[number]["handle"] | undefined;
+        const handle = _ReflectApply(_arrayFind, captured, [(c: unknown) => c && typeof c === "object" && ("node" in c || "stop" in c)]) as
+          | ((typeof active)[number]["handle"] & {
+              nodes?: { source?: Array<{ buffer?: { duration?: number } | null; playbackRate?: { value?: number } }> };
+            })
+          | undefined;
         const clampEnv = (raw: unknown, fallback: number): number => {
           if (raw === undefined || raw === null) return fallback;
           const n = _Number(raw);
@@ -1223,7 +1227,22 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
         const decay = clampEnv(value.decay, 0);
         const release = clampEnv(value.release, 0.1);
         const fxRelease = clampEnv(value.FXrelease, 0);
-        const activeSpan = _MathMax(voiceDuration, attack + hold + decay) + release + fxRelease;
+        const rawNudge = value.nudge !== undefined && value.nudge !== null ? _Number(value.nudge) : 0;
+        const posNudge = _isFinite(rawNudge) && rawNudge > 0 ? _MathMin(2, rawNudge) : 0;
+        let sampleSliceSpan = 0;
+        if (value.clip == null && value.loop == null && value.release == null) {
+          const src = handle?.nodes?.source?.[0];
+          const bufDur = src?.buffer?.duration;
+          const rate = src?.playbackRate?.value;
+          if (typeof bufDur === "number" && _isFinite(bufDur) && bufDur > 0) {
+            const absRate = typeof rate === "number" && _isFinite(rate) && rate !== 0 ? (rate < 0 ? -rate : rate) : 0;
+            const begin = typeof value.begin === "number" && _isFinite(value.begin) ? _MathMax(0, _MathMin(1, value.begin)) : 0;
+            const end = typeof value.end === "number" && _isFinite(value.end) ? _MathMax(0, _MathMin(1, value.end)) : 1;
+            const rawSlice = absRate > 0 ? _MathMax(0, end - begin) * (bufDur / absRate) : MAX_STRUDEL_VOICE_DURATION_SECONDS;
+            sampleSliceSpan = _MathMin(MAX_STRUDEL_VOICE_DURATION_SECONDS, rawSlice);
+          }
+        }
+        const activeSpan = _MathMax(voiceDuration, sampleSliceSpan, attack + hold + decay) + release + fxRelease + posNudge;
         if (handle) _ReflectApply(_arrayPush, active, [{ end: onset + activeSpan, handle }]);
       }
     }

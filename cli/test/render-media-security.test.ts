@@ -2022,7 +2022,7 @@ test("master --stems-in and applyPlanToStems enforce post-upmix PCM budget and p
     const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
     assert.match(renderPageSrc, /const isHostContext = this === activeRenderContext;/);
     assert.match(renderPageSrc, /catch \(err\) \{\s*if \(trackIR\) _ReflectApply\(_SetDelete, awaitingIR, \[convolver\]\);/);
-    assert.match(renderPageSrc, /const activeSpan = _MathMax\(voiceDuration, attack \+ hold \+ decay\) \+ release \+ fxRelease;/);
+    assert.match(renderPageSrc, /const activeSpan = _MathMax\(voiceDuration, sampleSliceSpan, attack \+ hold \+ decay\) \+ release \+ fxRelease \+ posNudge;/);
     assert.doesNotMatch(renderPageSrc, /if \(o\.maxPolyphony && sounding\)/);
 
     // 4. electron-host.ts recover() revokes token and destroys wedged window BEFORE calling openPage().

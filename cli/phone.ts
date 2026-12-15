@@ -8,7 +8,7 @@
  * only, so "the bass loses 78% of its energy" is about the speaker, not the
  * compressor.
  */
-import { applyGain, integratedLoudness, limit, round } from "./dsp.ts";
+import { applyGain, clampFiniteSample, integratedLoudness, limit, round } from "./dsp.ts";
 import { applyFilters, BANDS, biquad, butterworth, type Biquad, loudnessStats, mono, spectralFrames } from "./spectrum.ts";
 
 export interface PhoneProfile {
@@ -90,8 +90,10 @@ export function phoneLinear(channels: Float32Array[], sampleRate: number, p: Pho
   const l = new Float32Array(L.length);
   const r = new Float32Array(L.length);
   for (let i = 0; i < L.length; i++) {
-    const m = (L[i] + R[i]) / 2;
-    const s = ((L[i] - R[i]) / 2) * p.width;
+    const lv = clampFiniteSample(L[i]);
+    const rv = clampFiniteSample(R[i]);
+    const m = (lv + rv) / 2;
+    const s = ((lv - rv) / 2) * p.width;
     l[i] = m + s;
     r[i] = m - s;
   }

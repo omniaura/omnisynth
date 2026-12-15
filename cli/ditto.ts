@@ -461,7 +461,11 @@ export async function resolveRouterCredential(log: (m: string) => void = () => {
   const explicit = process.env.OMNISYNTH_DITTO_KEY?.trim();
   if (explicit) return { baseUrl, apiKey: explicit, source: "OMNISYNTH_DITTO_KEY" };
   const envKey = process.env.DITTO_API_KEY?.trim();
-  const accountKey = envKey || readHeydittoCliConfig()?.apiKey;
+  const activeApiOrigin = new URL(dittoApiBase()).origin;
+  // `~/.config/heyditto/cli/config.json` stores a production account key without issuing-origin
+  // metadata; only reuse it when talking to the default production Ditto API origin.
+  const cliKey = activeApiOrigin === DEFAULT_DITTO_API_ORIGIN ? readHeydittoCliConfig()?.apiKey : undefined;
+  const accountKey = envKey || cliKey;
   const source = envKey ? "DITTO_API_KEY" : "heyditto CLI login";
   if (!accountKey) throw new Error("No Ditto credential. Run `heyditto login` (or set DITTO_API_KEY) to compose on Ditto Router credits.");
   try {
@@ -592,7 +596,9 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
       } catch {
         /* ignore invalid URL */
       }
-      const accountKey = process.env.DITTO_API_KEY?.trim() || readHeydittoCliConfig()?.apiKey;
+      const envKey = process.env.DITTO_API_KEY?.trim();
+      const cliKey = activeApiOrigin === DEFAULT_DITTO_API_ORIGIN ? readHeydittoCliConfig()?.apiKey : undefined;
+      const accountKey = envKey || cliKey;
       if (accountKey && credRouterOrigin && activeApiOrigin) {
         const cache = readEndpointCache(accountKey, fingerprint(accountKey));
         const rejected = isSafeModelKey(body.model) && Object.hasOwn(cache.byModel, body.model) ? cache.byModel[body.model] : undefined;

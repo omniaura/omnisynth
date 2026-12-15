@@ -2492,6 +2492,27 @@ export function extractCssDataUrls(cssText: string): string[] {
       i = p;
       continue;
     }
+    // CSS Syntax §4.3.1: `<CDO-token>` (`<!--`) and `<CDC-token>` (`-->`) are standalone tokens
+    // rather than identifier prefixes, so `<!--url(/*)` tokenizes as `<CDO-token>` + `<url-token>`.
+    if (
+      c === 0x3c &&
+      i + 3 < rawLen &&
+      (_ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number) === 0x21 &&
+      (_ReflectApply(_StringCharCodeAt, cssText, [i + 2]) as number) === 0x2d &&
+      (_ReflectApply(_StringCharCodeAt, cssText, [i + 3]) as number) === 0x2d
+    ) {
+      i += 4;
+      continue;
+    }
+    if (
+      c === 0x2d &&
+      i + 2 < rawLen &&
+      (_ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number) === 0x2d &&
+      (_ReflectApply(_StringCharCodeAt, cssText, [i + 2]) as number) === 0x3e
+    ) {
+      i += 3;
+      continue;
+    }
     if (isIdentChar(c) || c === 0x5c) {
       let ident = "";
       let p = i;
@@ -2774,6 +2795,27 @@ function stripCssComments(cssText: string): string {
         }
       }
       i = p;
+      continue;
+    }
+    // CSS Syntax §4.3.1: `<CDO-token>` (`<!--`) and `<CDC-token>` (`-->`) are standalone tokens
+    // rather than identifier prefixes, so `<!--url(/*)` does not merge `--` into `--url`.
+    if (
+      ch === 0x3c &&
+      i + 3 < len &&
+      (_ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number) === 0x21 &&
+      (_ReflectApply(_StringCharCodeAt, cssText, [i + 2]) as number) === 0x2d &&
+      (_ReflectApply(_StringCharCodeAt, cssText, [i + 3]) as number) === 0x2d
+    ) {
+      i += 4;
+      continue;
+    }
+    if (
+      ch === 0x2d &&
+      i + 2 < len &&
+      (_ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number) === 0x2d &&
+      (_ReflectApply(_StringCharCodeAt, cssText, [i + 2]) as number) === 0x3e
+    ) {
+      i += 3;
       continue;
     }
     // Preserve unquoted `url(...)` tokens (including CSS-escaped forms like `\75 rl(/*)`)
@@ -3840,15 +3882,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         configurable: false,
         writable: false,
         enumerable: tbDesc.enumerable ?? true,
-        value(this: HTMLCanvasElement, callback: BlobCallback, ...rest: unknown[]) {
+        value(this: HTMLCanvasElement, callback: BlobCallback) {
           if (typeof callback !== "function") {
-            return _ReflectApply(origToBlob, this, [callback, ...rest]);
+            return _ReflectApply(origToBlob, this, arguments);
           }
           const wrappedCb: BlobCallback = (b: Blob | null) => {
             if (b && typeof b === "object") _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
             return _ReflectApply(callback, undefined, [b]);
           };
-          return _ReflectApply(origToBlob, this, [wrappedCb, ...rest]);
+          const fwd: unknown[] = [wrappedCb];
+          for (let i = 1; i < arguments.length; i++) fwd[i] = arguments[i];
+          return _ReflectApply(origToBlob, this, fwd);
         },
       });
     }
@@ -7438,7 +7482,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         configurable: false,
         writable: false,
         enumerable: desc.enumerable ?? true,
-        value(this: CSSStyleSheet, ruleOrText: unknown, ...rest: unknown[]) {
+        value(this: CSSStyleSheet, ruleOrText: unknown) {
           const cssStr = _String(ruleOrText);
           try {
             assertSafeCssDataImages(cssStr, `CSSStyleSheet.${method}`, maxDim);
@@ -7446,7 +7490,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             if (method === "replace") return _PromiseReject(err);
             throw err;
           }
-          return _ReflectApply(orig, this, [cssStr, ...rest]);
+          const fwd: unknown[] = [cssStr];
+          for (let i = 1; i < arguments.length; i++) fwd[i] = arguments[i];
+          return _ReflectApply(orig, this, fwd);
         },
       });
     }
@@ -7723,22 +7769,31 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         configurable: false,
         writable: false,
         enumerable: desc.enumerable ?? true,
-        value(this: unknown, prop: unknown, ...values: unknown[]) {
+        value(this: unknown, prop: unknown) {
           const propStr = _String(prop);
-          const cleanVals: unknown[] = [];
-          for (let i = 0; i < values.length; i++) {
-            const v = values[i];
+          const fwd: unknown[] = [propStr];
+          const cssValueIndices: number[] = [];
+          // Pass 1: coerce all non-CSSStyleValue arguments first so untrusted `toString`/`valueOf`
+          // hooks cannot mutate an earlier `CSSUnparsedValue` after it has been inspected.
+          for (let i = 1; i < arguments.length; i++) {
+            const v = arguments[i];
             if (isNativeCssStyleValue(v)) {
-              const s = _String(_ReflectApply(origCssStyleValToString!, v, []));
-              assertSafeCssDataImages(s, `StylePropertyMap.${method}(${propStr})`, maxDim);
-              cleanVals[i] = v;
+              fwd[i] = v;
+              cssValueIndices[cssValueIndices.length] = i;
             } else {
               const s = _String(v);
               assertSafeCssDataImages(s, `StylePropertyMap.${method}(${propStr})`, maxDim);
-              cleanVals[i] = s;
+              fwd[i] = s;
             }
           }
-          return _ReflectApply(orig, this, [propStr, ...cleanVals]);
+          // Pass 2: inspect all native CSSStyleValue instances after user coercions have finished,
+          // and forward `fwd` directly without array spread (avoiding `Array.prototype[Symbol.iterator]`).
+          for (let j = 0; j < cssValueIndices.length; j++) {
+            const v = fwd[cssValueIndices[j]];
+            const s = _String(_ReflectApply(origCssStyleValToString!, v, []));
+            assertSafeCssDataImages(s, `StylePropertyMap.${method}(${propStr})`, maxDim);
+          }
+          return _ReflectApply(orig, this, fwd);
         },
       });
     }

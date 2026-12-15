@@ -748,8 +748,11 @@ export class AudioEngine {
   }
 
   setKey(key: string, scale: string): void {
-    this.key = key;
-    this.scale = scale;
+    const safeKey = typeof key === "string" ? key.trim().slice(0, 32) : "";
+    const safeScale = typeof scale === "string" ? scale.trim().slice(0, 32) : "";
+    if (!safeKey || !safeScale) throw new Error("key and scale must be non-empty strings (<= 32 chars)");
+    this.key = safeKey;
+    this.scale = safeScale;
     this.emitChange();
   }
 

@@ -617,6 +617,25 @@ export function initScript(seed: number): string {
           i = p;
           continue;
         }
+        if (
+          ch === 0x3c &&
+          i + 3 < len &&
+          _reflectApply(_charCodeAt, lower, [i + 1]) === 0x21 &&
+          _reflectApply(_charCodeAt, lower, [i + 2]) === 0x2d &&
+          _reflectApply(_charCodeAt, lower, [i + 3]) === 0x2d
+        ) {
+          i += 4;
+          continue;
+        }
+        if (
+          ch === 0x2d &&
+          i + 2 < len &&
+          _reflectApply(_charCodeAt, lower, [i + 1]) === 0x2d &&
+          _reflectApply(_charCodeAt, lower, [i + 2]) === 0x3e
+        ) {
+          i += 3;
+          continue;
+        }
         if (isIdentChar(ch)) {
           let p = i;
           while (p < len && isIdentChar(_reflectApply(_charCodeAt, lower, [p]))) p++;
@@ -1513,6 +1532,15 @@ export function initScript(seed: number): string {
     label: "the render host",
     prelude: ${JSON.stringify(`${PRNG(seed)}\n${WORKLET_LOCKDOWN_PRELUDE}`)},
   });
+  if (typeof CSS !== "undefined" && CSS && (typeof CSS === "object" || typeof CSS === "function")) {
+    for (const key of ["paintWorklet", "layoutWorklet", "animationWorklet"]) {
+      const d = _getOwnPropDesc(CSS, key);
+      if (d && d.configurable === false) continue;
+      try {
+        _defineProperty(CSS, key, { value: undefined, writable: false, configurable: false, enumerable: false });
+      } catch {}
+    }
+  }
 })();`;
 }
 

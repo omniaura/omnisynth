@@ -1468,7 +1468,10 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       }
     }
 
-    if (!selfClosing && openStack.length < 512) {
+    if (!selfClosing) {
+      if (openStack.length >= 512) {
+        return { ok: false, reason: "SVG payload nesting depth exceeds inspection limit (512)" };
+      }
       openStack[openStack.length] = { tag: localTag, id: elemId || null };
     }
   }
@@ -9894,6 +9897,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           ? colorBpp * samples + (meta.antialias ? colorBpp : 0) + (meta.depthOrStencil ? 4 * samples : 0)
           : colorBpp;
         const bytes = w * h * effBpp;
+        if (!_isFinite(bytes) || bytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
+          throw new _RangeError(`WebGL drawingBufferStorage allocation (${bytes} bytes) exceeds per-surface limit.`);
+        }
         let token: object | null = null;
         if (this && typeof this === "object") {
           token = _ReflectApply(_WeakMapGet, drawingBufferTokens, [this as object]) as object | undefined ?? null;

@@ -48,9 +48,10 @@ export function createUpdates(
         type: error ? "warning" : "info",
         message: error ? "Couldn’t update OmniSynth" : "OmniSynth is up to date",
         detail: error ? "Check your connection and run OmniSynth from Applications. Try again or choose Download Latest Release from the OmniSynth menu." : `You’re running ${version}.`,
-      }).finally(() => {
-        prompting = false;
-      });
+       }).finally(() => {
+         prompting = false;
+         if (state === "ready") void prompt();
+       });
     }
   }
 

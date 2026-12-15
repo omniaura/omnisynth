@@ -28,9 +28,7 @@ function storageSet(key: string, value: string): void {
 }
 
 const savedStrudelCode = storageGet("omnisynth.strudel.code");
-const [code, setCodeSignal] = createSignal(
-  savedStrudelCode !== null && savedStrudelCode.length <= 32_000 ? savedStrudelCode : DEFAULT_STRUDEL,
-);
+const [code, setCodeSignal] = createSignal(savedStrudelCode ?? DEFAULT_STRUDEL);
 const codeBpm = createRoot(() => createMemo(() => declaredBpm(code())));
 const [selected, setSelected] = createSignal<"tone" | "strudel">(storageGet("omnisynth.music-engine") === "strudel" ? "strudel" : "tone");
 type TempoOverride = { bpm: number; beats: number };

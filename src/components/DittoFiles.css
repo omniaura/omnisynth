@@ -1,12 +1,68 @@
-.ditto-files{width:min(510px,90vw);max-height:80vh;padding:24px;border:1px solid #49474e;border-radius:14px;background:#18181c;color:#fbf8f5;line-height:1.5;overflow-wrap:anywhere}
-.ditto-files::backdrop{background:#060609aa}
-.ditto-files header,.ditto-files .entry,.ditto-files .steps{display:flex;align-items:center;gap:8px;justify-content:space-between}
-.ditto-files fieldset{border:0;padding:0;min-width:0}
-.ditto-files h2,.ditto-files h3{margin:12px 0}
-.ditto-files button,.ditto-files input{padding:9px 12px;margin:4px;border-radius:6px;background:#35353c;color:inherit;border:1px solid #494952;cursor:pointer}
-.ditto-files button:hover,.ditto-files button:focus-visible{border-color:#ffa17d}
-.ditto-files section{padding:10px 14px;background:#242428;border-radius:10px;margin-top:12px}
-.ditto-files .entry button:first-child{flex:1;text-align:left}
-.ditto-files code{color:#ffaa82;letter-spacing:5px;font-size:18px}
-.ditto-files p{margin:12px 0;color:#c9c8cd}
-.ditto-files p[role=status]{color:#fac6a0;user-select:text}
+.ditto-files {
+  width: min(510px, 90vw);
+  max-height: 80vh;
+  padding: 24px;
+  border: 1px solid #49474e;
+  border-radius: 14px;
+  background: #18181c;
+  color: #fbf8f5;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.ditto-files::backdrop {
+  background: #060609aa;
+}
+.ditto-files header,
+.ditto-files .entry,
+.ditto-files .steps {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+}
+.ditto-files fieldset {
+  border: 0;
+  padding: 0;
+  min-width: 0;
+}
+.ditto-files h2,
+.ditto-files h3 {
+  margin: 12px 0;
+}
+.ditto-files button,
+.ditto-files input {
+  padding: 9px 12px;
+  margin: 4px;
+  border-radius: 6px;
+  background: #35353c;
+  color: inherit;
+  border: 1px solid #494952;
+  cursor: pointer;
+}
+.ditto-files button:hover,
+.ditto-files button:focus-visible {
+  border-color: #ffa17d;
+}
+.ditto-files section {
+  padding: 10px 14px;
+  background: #242428;
+  border-radius: 10px;
+  margin-top: 12px;
+}
+.ditto-files .entry button:first-child {
+  flex: 1;
+  text-align: left;
+}
+.ditto-files code {
+  color: #ffaa82;
+  letter-spacing: 5px;
+  font-size: 18px;
+}
+.ditto-files p {
+  margin: 12px 0;
+  color: #c9c8cd;
+}
+.ditto-files p[role="status"] {
+  color: #fac6a0;
+  user-select: text;
+}

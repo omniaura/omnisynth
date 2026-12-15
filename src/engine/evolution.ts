@@ -120,6 +120,11 @@ export function similarity(a: Step[], b: Step[]): number {
 /** Elementary cellular automaton over the on/off mask of the pattern. */
 export function cellular(steps: Step[], rule = 90, seedMode: "pattern" | "random" | "center" = "pattern", wrap = true, fill: Step = { hit: true, duration: "16n" }): Step[] {
   const n = Math.min(MAX_STEPS, steps.length || 16);
+  const safeFill: Step = {
+    ...fill,
+    ...(typeof fill.note === "string" ? { note: fill.note.slice(0, 32) } : {}),
+    duration: typeof fill.duration === "string" && fill.duration.trim().length > 0 ? fill.duration.slice(0, 16) : "16n",
+  };
   let cells: number[];
   if (seedMode === "random") cells = Array.from({ length: n }, () => (Math.random() < 0.3 ? 1 : 0));
   else if (seedMode === "center") cells = Array.from({ length: n }, (_, i) => (i === Math.floor(n / 2) ? 1 : 0));
@@ -138,7 +143,7 @@ export function cellular(steps: Step[], rule = 90, seedMode: "pattern" | "random
   return next.map((v, i) => {
     if (steps[i]?.lock) return steps[i];
     if (!v) return { rest: true };
-    const prev = steps[i] && !steps[i].rest ? steps[i] : fill;
+    const prev = steps[i] && !steps[i].rest ? steps[i] : safeFill;
     return { ...prev, velocity: prev.velocity ?? 0.8 };
   });
 }
@@ -164,6 +169,7 @@ export function lsystem(
   const safeDepth = Number.isFinite(depth) ? Math.max(0, Math.min(6, Math.floor(depth))) : 2;
   const safeOctave = Number.isFinite(octave) ? Math.max(0, Math.min(8, Math.floor(octave))) : 4;
   const safeLength = Number.isFinite(length) ? Math.max(1, Math.min(MAX_STEPS, Math.floor(length))) : 32;
+  const safeDuration = typeof duration === "string" && duration.trim().length > 0 ? duration.slice(0, 16) : "8n";
   const ruleKeys = Object.keys(safeRules);
   if (ruleKeys.length > MAX_LSYSTEM_RULES) throw new Error(`at most ${MAX_LSYSTEM_RULES} L-system rules`);
   const chargeBudget = (units: number): boolean => {
@@ -247,7 +253,7 @@ export function lsystem(
     else if (/^\d$/.test(sym)) {
       const deg = Number(sym) % degrees;
       const note = notes[Math.min(notes.length - 1, oct * degrees + deg)];
-      out.push({ note, duration, velocity: 0.6 + Math.random() * 0.3 });
+      out.push({ note, duration: safeDuration, velocity: 0.6 + Math.random() * 0.3 });
     } else if (sym !== "[" && sym !== "]") {
       throw new Error(`unknown L-system symbol "${sym}" (use single digits, ".", "+", "-")`);
     }

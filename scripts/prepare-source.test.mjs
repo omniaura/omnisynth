@@ -55,3 +55,36 @@ test("source bundle includes transitive production source and notices, excludes 
     assert.throws(() => prepareSource(join(root, ".tmp", "incomplete"), root), /Missing production dependency: oscillator/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("Pass 39: prepareSource blocks symlinks into excluded ancestor directories and rejects dot-segment dependency traversal", () => {
+  const root = mkdtempSync(join(tmpdir(), "omnisynth-source-p39-"));
+  const write = (path, value) => { mkdirSync(join(root, path, ".."), { recursive: true }); writeFileSync(join(root, path), value); };
+  try {
+    write("LICENSE", "Application AGPL fixture");
+    write("third-party/midi-gen-MIT.txt", "Original MIT fixture");
+    write("package.json", JSON.stringify({ dependencies: { synth: "1" } }));
+    write("src/main.ts", "ok");
+    write(".git/config", "PRIVATE GIT REMOTE CREDENTIAL FIXTURE");
+    write(".tmp/local-artifact.json", "PRIVATE TMP ARTIFACT FIXTURE");
+    // Symlink inside included `src/` pointing to an innocent filename nested under excluded `.git/` and `.tmp/`.
+    symlinkSync(join(root, ".git/config"), join(root, "src/innocent-git.txt"));
+    symlinkSync(join(root, ".tmp/local-artifact.json"), join(root, "src/innocent-tmp.json"));
+    write("node_modules/synth/package.json", JSON.stringify({ name: "synth", version: "1", license: "MIT" }));
+    write("node_modules/synth/index.js", "ok");
+    const out = join(root, ".tmp", "bundle");
+    prepareSource(out, root);
+    assert.equal(existsSync(join(out, "source/src/main.ts")), true);
+    assert.equal(existsSync(join(out, "source/src/innocent-git.txt")), false, "symlink into .git/ must be excluded");
+    assert.equal(existsSync(join(out, "source/src/innocent-tmp.json")), false, "symlink into .tmp/ must be excluded");
+
+    // Dot-segment dependency names (`..`, `.`, `@scope/..`, `@../pkg`) must be rejected before resolving node_modules.
+    for (const badDep of ["..", ".", "@scope/..", "@../pkg"]) {
+      write("node_modules/synth/package.json", JSON.stringify({ name: "synth", version: "1", dependencies: { [badDep]: "1" } }));
+      assert.throws(
+        () => prepareSource(join(root, ".tmp", "bad-" + encodeURIComponent(badDep)), root),
+        /Invalid package name in dependency closure/,
+        `dependency name "${badDep}" must be rejected`,
+      );
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

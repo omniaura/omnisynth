@@ -843,9 +843,10 @@ export function loudnessStats(channels: Float32Array[], sampleRate: number): Lou
   let count = 0;
   for (const c of channels) {
     for (let i = 0; i < c.length; i++) {
-      const a = Math.abs(c[i]);
+      const s = clampFiniteSample(c[i]);
+      const a = Math.abs(s);
       if (a > peak) peak = a;
-      acc += c[i] * c[i];
+      acc += s * s;
     }
     count += c.length;
   }

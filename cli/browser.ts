@@ -611,6 +611,12 @@ export function initScript(seed: number): string {
           }
           continue;
         }
+        if (ch === 0x23 || ch === 0x40) {
+          let p = i + 1;
+          while (p < len && isIdentChar(_reflectApply(_charCodeAt, lower, [p]))) p++;
+          i = p;
+          continue;
+        }
         if (isIdentChar(ch)) {
           let p = i;
           while (p < len && isIdentChar(_reflectApply(_charCodeAt, lower, [p]))) p++;

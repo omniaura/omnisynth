@@ -621,7 +621,19 @@ async function run(argv: string[]): Promise<number> {
       if (lufs !== undefined && !(lufs >= -70 && lufs <= 0)) throw new ArgError("--lufs must be between -70 and 0 LUFS");
       const ceiling = num(flags, "ceiling");
       if (ceiling !== undefined && !(ceiling >= -60 && ceiling <= 0)) throw new ArgError("--ceiling must be between -60 and 0 dBTP");
-      const { plan, ...report } = master(audio.channels, audio.sampleRate, { target, lufs, ceilingDb: ceiling, monoBelow: num(flags, "mono-below"), exciterMix: ex, preserveDynamics: bool(flags, "preserve-dynamics"), loudnessFirst: bool(flags, "loudness-first"), recordPlan: Boolean(str(flags, "stems-in")) });
+      const wantStems = Boolean(str(flags, "stems-in"));
+      if (wantStems) {
+        const mixBytes = decodedPcmBytes(audio.channels);
+        const frameBytes = audio.channels[0]?.byteLength ?? 0;
+        // Account for recorded plan buffers (`post`, `limEnv`, and optional exciter `harmonics`)
+        // before running `master(..., { recordPlan: true })` so `--stems-in` cannot spike RAM 3.7x
+        // above `maxDecodedBytes()` and write `--out` only to fail on the first stem.
+        const projectedPlanBytes = mixBytes + frameBytes * (ex === 0 ? 1 : 2);
+        if (mixBytes + projectedPlanBytes > maxDecodedBytes()) {
+          throw new Fail(`mix and mastering plan exceed decoded-PCM budget (${mixBytes + projectedPlanBytes} > ${maxDecodedBytes()} bytes)`);
+        }
+      }
+      const { plan, ...report } = master(audio.channels, audio.sampleRate, { target, lufs, ceilingDb: ceiling, monoBelow: num(flags, "mono-below"), exciterMix: ex, preserveDynamics: bool(flags, "preserve-dynamics"), loudnessFirst: bool(flags, "loudness-first"), recordPlan: wantStems });
       writeOutputFileAtomic(resolve(outPath), encodeWav(audio.channels, audio.sampleRate, bitDepth as BitDepth));
       let masteredStems: { dir: string; files: string[]; harmonicsTo?: string } | undefined;
       if (str(flags, "stems-in")) {

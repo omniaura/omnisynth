@@ -1229,7 +1229,12 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
   if (hasEmbeddedMpegChain(b, startPos) || hasEmbeddedAdtsChain(b, startPos, expectedHeaderKey)) {
     return { ok: false, reason: "ambiguous ADTS/MPEG audio polyglot detected" };
   }
-  return { ok: true, samples: totalSamples };
+  // Raw FLAC syncwords (`0xFF 0xF8`/`0xFF 0xF9`) also match the ADTS sync mask (`0xFF 0xF0`),
+  // so FFmpeg/Chromium can probe a headerless raw FLAC stream as FLAC instead of single-frame ADTS.
+  // Bound against CRC-8-validated FLAC frames across the payload (with a conservative 8 kHz floor).
+  const flacScan = scanFlacFrameSamples(b, startPos, b.length, 8000, maxSamples, targetSampleRate);
+  if (!flacScan.ok) return flacScan;
+  return { ok: true, samples: _MathMax(totalSamples, flacScan.samples) };
 }
 
 function estimateMp3(
@@ -1294,7 +1299,9 @@ function estimateMp3(
   if (hasEmbeddedAdtsChain(b, startPos) || hasEmbeddedMpegChain(b, startPos, expectedHeaderKey)) {
     return { ok: false, reason: "ambiguous MPEG/ADTS audio polyglot detected" };
   }
-  return { ok: true, samples: totalSamples };
+  const flacScan = scanFlacFrameSamples(b, startPos, b.length, 8000, maxSamples, targetSampleRate);
+  if (!flacScan.ok) return flacScan;
+  return { ok: true, samples: _MathMax(totalSamples, flacScan.samples) };
 }
 
 function parseEsdsAudioConfig(
@@ -2317,8 +2324,12 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     }
     const fromDuration = _MathCeil(sec * outRate * curTrack.channels);
     const packetCount = _MathMax(curTrack.sttsPackets, curTrack.stszPackets);
+    // With zero-delta `stts` entries (`sample_delta === 0`), all packets share `pts = 0` so each
+    // non-empty `elst` edit entry can replay the entire packet list (`packetCount * elstNonEmptyEntries`).
     const effectivePackets =
-      curTrack.elstNonEmptyEntries > 1 ? _MathMax(packetCount, curTrack.elstNonEmptyEntries) : packetCount;
+      curTrack.elstNonEmptyEntries > 1
+        ? _MathMax(packetCount * curTrack.elstNonEmptyEntries, curTrack.elstNonEmptyEntries)
+        : packetCount;
     const spp = curTrack.maxSamplesPerPacket > 0 ? curTrack.maxSamplesPerPacket : 1024;
     const fromPackets = _MathCeil(effectivePackets * spp * curTrack.channels * scale);
     const fromFlac = _MathCeil(curTrack.flacDeclaredSamples * curTrack.channels * scale);
@@ -2326,12 +2337,14 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       curTrack.isPcm && curTrack.stszBytes > 0
         ? _MathCeil((curTrack.stszBytes / _MathMax(1, curTrack.pcmBytesPerSample)) * scale)
         : 0;
-    // When multiple non-empty `elst` entries exist on a PCM track, FFmpeg `mov_fix_index` replays
-    // whole chunks per edit entry (at least 1024 frames or `samplesPerChunk`), even when
-    // `segment_duration` is 1 tick.
+    // When multiple non-empty `elst` entries exist on a PCM track, FFmpeg `mov_fix_index` can replay
+    // either whole chunks or (with zero-delta `stts`) the entire PCM track per edit entry.
     const fromElstPcm =
       curTrack.isPcm && curTrack.elstNonEmptyEntries > 1
-        ? _MathCeil(curTrack.elstNonEmptyEntries * _MathMax(1024, curTrack.maxStscSamplesPerChunk) * curTrack.channels * scale)
+        ? _MathMax(
+            fromPcmBytes * curTrack.elstNonEmptyEntries,
+            _MathCeil(curTrack.elstNonEmptyEntries * _MathMax(1024, curTrack.maxStscSamplesPerChunk) * curTrack.channels * scale),
+          )
         : 0;
     // Stream-parsed MP4 codecs (MPEG-1/2/2.5 audio via ESDS 0x69/0x6b or `.mp3`, bare `mp4a`
     // without `esds`, and `ac-3`/`ec-3`) split a single oversized `stsz` sample into many
@@ -2434,12 +2447,16 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           }
           flacTrackSamples = _MathMax(flacTrackSamples, flacRangeSamples);
           if (curTrack.elstNonEmptyEntries > 1) {
-            const elstUnit = maxSingleRangeSamples > 0 ? maxSingleRangeSamples : worstFlacFrameSamples;
+            // With zero-delta `stts`, each non-empty `elst` entry can replay every chunk range in the track.
+            const elstUnit = flacRangeSamples > 0 ? flacRangeSamples : worstFlacFrameSamples;
             flacTrackSamples = _MathMax(flacTrackSamples, curTrack.elstNonEmptyEntries * elstUnit);
           }
         }
       } else if (curTrack.elstNonEmptyEntries > 1) {
-        flacTrackSamples = _MathMax(flacTrackSamples, curTrack.elstNonEmptyEntries * worstFlacFrameSamples);
+        flacTrackSamples = _MathMax(
+          flacTrackSamples,
+          curTrack.elstNonEmptyEntries * _MathMax(worstFlacFrameSamples, flacTrackSamples),
+        );
       }
       flacMetaTotal += flacTrackSamples;
     } else {

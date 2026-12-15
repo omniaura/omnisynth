@@ -8,10 +8,12 @@ import {
   MIN_STRUDEL_CPS,
   type GuardedStrudelHap,
   type SuperdoughSoundMapLike,
+  captureStrudelSoundMapBaseline,
   hardenSuperdoughSoundMap,
   lockSandboxBuiltins,
   lockdownStrudelScope,
   materializeGuardedStrudelHaps,
+  resetStrudelSoundMapToBaseline,
   wrapStrudelAliasBank,
   wrapStrudelSamples,
 } from "../shared/strudel-sandbox.ts";
@@ -605,6 +607,7 @@ const initialization = initializationRaw.then(async (repl) => {
     lockScopeGlobals: true,
   });
   hardenSuperdoughSoundMap(capturedSoundMap, { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap });
+  captureStrudelSoundMapBaseline(capturedSoundMap);
   // Seal JS built-in constructors, prototypes (including String.prototype after initStrudel's
   // miniAllStrings(), Object/Array/Map/Set/WeakRef/Promise/Function/Number/RegExp/Math/JSON/Error/TypedArray),
   // and iterator prototypes before ready is signaled or any untrusted Strudel code executes.
@@ -789,6 +792,7 @@ window.addEventListener("message", (event) => {
       }
       lastEditedPattern = null;
       loaderCallsInEval = 0;
+      resetStrudelSoundMapToBaseline(capturedSoundMap);
       activeEvalTicket = ticket;
       evalInFlight++;
       const evalPromise = evaluate(code, false);

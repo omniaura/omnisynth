@@ -1078,6 +1078,10 @@ const SENSITIVE_HOME_REL_DIRS = [
   "Library/Application Support/BraveSoftware",
   "Library/Application Support/Arc",
   "Library/Application Support/Microsoft Edge",
+  "Library/Application Support/Claude",
+  "Library/Application Support/Cursor",
+  "Library/Application Support/Code",
+  "Library/Application Support/Slack",
 ];
 
 const SENSITIVE_XDG_CONFIG_SUBDIRS = ["heyditto", "omnisynth", "gh", "gcloud", "opencode", "1Password"];
@@ -1112,6 +1116,7 @@ export interface BridgeAttachmentPolicyOptions {
   bridgeDataDir?: string;
   xdgConfigHome?: string;
   dittoConfigDir?: string;
+  dittoHomeDirs?: ReadonlyArray<string | undefined>;
   resolveReal?: (p: string) => string;
   isRegularFile?: (p: string) => boolean;
 }
@@ -1150,6 +1155,18 @@ export function resolveAllowedBridgeAttachmentPath(
   if (dittoConfig && isInsideDir(real, dittoConfig)) {
     return { ok: false, reason: "access to Ditto CLI configuration is blocked" };
   }
+  if (opts.dittoHomeDirs) {
+    for (const rawHome of opts.dittoHomeDirs) {
+      const dir = canonicalDir(rawHome);
+      if (!dir) continue;
+      for (const sub of ["userdata", "secrets"]) {
+        const blocked = canonicalDir(resolve(dir, sub)) ?? resolve(dir, sub);
+        if (isInsideDir(real, blocked)) {
+          return { ok: false, reason: "access to Ditto Desktop data is blocked" };
+        }
+      }
+    }
+  }
   for (const sysDir of SENSITIVE_SYSTEM_DIRS) {
     const blocked = canonicalDir(sysDir) ?? sysDir;
     if (isInsideDir(real, blocked)) return { ok: false, reason: `access to system directory (${sysDir}) is blocked` };
@@ -1169,6 +1186,19 @@ export function resolveAllowedBridgeAttachmentPath(
   const base = basename(real);
   const lower = base.toLowerCase();
   if (base.startsWith(".")) return { ok: false, reason: `access to hidden dotfiles (${base}) is blocked` };
+  // Block VCS metadata directories anywhere in the path (e.g. .git/config may hold embedded credentials).
+  if (real.split(/[\\/]/).some((seg) => seg.toLowerCase() === ".git")) {
+    return { ok: false, reason: "access to .git directory is blocked" };
+  }
+  // Block hidden top-level dot-directories directly under $HOME (e.g. ~/.kaggle, ~/.sfdx, ~/.postman)
+  // while preserving non-hidden directories and non-$HOME project paths.
+  if (isInsideDir(real, home) && real.length > home.length) {
+    const relFromHome = real.slice(home.endsWith(sep) ? home.length : home.length + 1);
+    const firstHomeSeg = relFromHome.split(/[\\/]/)[0];
+    if (firstHomeSeg && firstHomeSeg.startsWith(".") && firstHomeSeg !== ".t3") {
+      return { ok: false, reason: `access to hidden home directory (~/${firstHomeSeg}) is blocked` };
+    }
+  }
   if (SENSITIVE_BASENAMES.has(lower)) return { ok: false, reason: `access to sensitive file (${base}) is blocked` };
   const checkRegular = opts.isRegularFile ?? ((p: string) => statSync(p).isFile());
   let regular = false;

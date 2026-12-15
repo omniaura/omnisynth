@@ -165,7 +165,7 @@ export function samplePeak(channels: Float32Array[]): number {
         if (!Number.isNaN(s)) return Infinity;
         continue;
       }
-      const a = Math.abs(s);
+      const a = Math.abs(clampFiniteSample(s));
       if (a > peak) peak = a;
     }
   }
@@ -180,7 +180,10 @@ export function rmsDb(channels: Float32Array[], start = 0, end = channels[0]?.le
   let acc = 0;
   let n = 0;
   for (const c of channels) {
-    for (let i = start; i < end; i++) acc += c[i] * c[i];
+    for (let i = start; i < end; i++) {
+      const s = clampFiniteSample(c[i]);
+      acc += s * s;
+    }
     n += Math.max(0, end - start);
   }
   return n ? toDb(Math.sqrt(acc / n)) : -Infinity;

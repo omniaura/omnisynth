@@ -7,7 +7,7 @@ import { closeSync, constants, fstatSync, mkdtempSync, openSync, readSync, rmSyn
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { analyzeChannels } from "../src/lib/audio-analysis.ts";
-import { integratedLoudness, rmsDb, round, samplePeak, toDb } from "./dsp.ts";
+import { clampFiniteSample, integratedLoudness, rmsDb, round, samplePeak, toDb } from "./dsp.ts";
 import { sanitizedChildEnv } from "./env.ts";
 import { estimateKey, estimateTempo } from "./music-features.ts";
 import { decodeWav, MAX_WAV_CHANNELS, MAX_WAV_SAMPLE_RATE, MIN_WAV_SAMPLE_RATE, type DecodedWav } from "./wav.ts";
@@ -78,7 +78,14 @@ export function analyzePcm(channels: Float32Array[], sampleRate: number, opts: {
   for (let start = 0; start < frames; start += win) {
     const end = Math.min(frames, start + win);
     let peak = 0;
-    for (const c of channels) for (let i = start; i < end; i++) peak = Math.max(peak, Math.abs(c[i]));
+    for (const c of channels) {
+      for (let i = start; i < end; i++) {
+        const s = c[i];
+        if (!Number.isFinite(s)) continue;
+        const a = Math.abs(clampFiniteSample(s));
+        if (a > peak) peak = a;
+      }
+    }
     energy.push({ start: round(start / sampleRate, 2), end: round(end / sampleRate, 2), rmsDb: round(rmsDb(channels, start, end), 1), peakDb: round(toDb(peak), 1), energy: 0 });
   }
   const linear = energy.map((w) => (Number.isFinite(w.rmsDb) ? Math.pow(10, w.rmsDb / 20) : 0));

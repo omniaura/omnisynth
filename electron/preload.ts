@@ -32,6 +32,15 @@ window.addEventListener(
 );
 
 const bridge: OmniSynthBridge = {
+  updates: {
+    subscribe(listener) {
+      const changed = (_event: unknown, label: string) => listener(label);
+      ipcRenderer.on(IPC.updateStatus, changed);
+      ipcRenderer.send(IPC.updateStatus);
+      return () => { ipcRenderer.removeListener(IPC.updateStatus, changed); };
+    },
+    check: () => ipcRenderer.send(IPC.updateCheck),
+  },
   platform: process.platform,
   // Passed by the main process (app.getVersion()), so Finder launches report it too.
   version: process.argv.find((a) => a.startsWith("--omnisynth-version="))?.slice("--omnisynth-version=".length) ?? "",

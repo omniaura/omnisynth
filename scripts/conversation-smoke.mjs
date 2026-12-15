@@ -48,7 +48,17 @@ try {
   await page.getByTestId("app").waitFor();
   await page.evaluate(() => window.__omnisynth.store.updateSettings({ skipPerceive: true }));
   await page.getByTestId("music-engine").selectOption("strudel");
-  await page.getByTestId("prompt").fill("Unsent draft survives reload");
+  const draft = page.getByTestId("prompt");
+  const mod = process.platform === "darwin" ? "Meta" : "Control";
+  await draft.focus();
+  await app.evaluate(({ clipboard }) => clipboard.writeText("Paste a melody"));
+  await draft.press(mod + "+v");
+  await draft.press("Shift+Enter");
+  assert.equal(await draft.inputValue(), "Paste a melody\n");
+  await app.evaluate(({ clipboard, nativeImage }) => clipboard.writeImage(nativeImage.createFromBitmap(Buffer.from([0, 255, 128, 255]), { width: 1, height: 1 })));
+  await draft.press(mod + "+v");
+  await page.locator(".attachment.image button").click({ timeout: 4000 });
+  await draft.fill("Unsent draft survives reload");
   // The bridge starts after the window; wait (bounded) for its discovery file.
   let info;
   for (const deadline = Date.now() + 15000; info === undefined; ) {
@@ -96,7 +106,7 @@ try {
   };
   const generate = async (prompt) => {
     await page.getByTestId("prompt").fill(prompt);
-    await page.getByTestId("generate").click();
+    await draft.press(prompt.startsWith("Make") ? mod + "+Enter" : "Enter");
     await page.waitForFunction(() => window.__omnisynth.store.running() === "idle");
   };
   await tool("add_track", { id: "retained", name: "Retained Tone", instrument: "synth", subdivision: "16n", notes: '["C3",null]', volume: -18 });
@@ -247,7 +257,7 @@ try {
   await cancelled;
   assert.equal(await page.getByTestId("chat-turn").count(), 6);
   await page.getByText("Stopped. Send another message to continue.").waitFor();
-  await page.getByTestId("prompt").fill("Unsent draft survives reload");
+  await draft.fill("Unsent draft survives reload");
   const sensitiveGenerate = await fetch(base + "/generate", {
     method: "POST",
     headers,

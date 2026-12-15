@@ -98,6 +98,16 @@ Epics: Electron shell (SYNTH-4), DAW engine (SYNTH-5), multimodal pipeline
 (SYNTH-6), inference providers (SYNTH-7), visuals (SYNTH-8), packaging/QA
 (SYNTH-9). Jev on Ditto Router is tracked as SYNTH-24.
 
+## Producer shortcuts
+
+Enter or Cmd/Ctrl+Enter sends. Shift+Enter adds a line. Paste text or a
+screenshot into the message field. Choose **Record**, hum or tap, then stop
+and preview the WAV before sending. Discard cancels recording. Capture stops
+after 60 seconds. Close the producer to cancel. A clip stays on this device
+until Send. With Ditto and automatic model selection, Gemini Flash Lite hears
+the clip and Jev Router handles the resulting brief on Balanced. Other models
+may receive only local analysis. Audio requires perception.
+
 ## Lineage
 
 OmniSynth started in 2019 as a SuperCollider sound engine with a Kivy GUI and

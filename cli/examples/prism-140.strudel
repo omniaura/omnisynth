@@ -1,0 +1,17 @@
+// Prism • 140 BPM, F minor. Four bars. No sample banks.
+// Keep sub and mid on one rhythm. Change bite and glass without moving the low end.
+setcpm(140/4)
+const bite = 3.6
+const glass = 0.34
+const riff = note("<[~ f1 ~ f1 ~ ~ eb2 ~ ~ f1 f1 ~ ~ ~ c2 ~] [~ f1 ~ ~ ab1 ~ ~ eb2 ~ f1 ~ ~ c2 ~ eb2 ~] [~ f1 ~ f1 ~ ~ eb2 ~ ~ f1 f1 ~ ~ ~ ab1 ~] [~ f1 ~ ~ ~ ab1 ~ ~ ~ ~ c2 ~ eb2 ~ ~ ~]>")
+const sub = riff.s("sine").attack(.005).decay(.16).sustain(.68).release(.055).gain(.21)
+const mid = riff.add(note(12)).s("sine").fm(bite).fmh("1.5 2 1.5 3").fmdecay(.09).fmsustain(.12)
+  .attack(.003).decay(.12).sustain(.3).release(.045).hpf(510).lpf("<2400 1500 3500 1900>").gain(.8)
+const answer = note("<[~ ~ ~ ~ ~ c5 ~ ab4] [~ eb5 ~ ~ ~ ~ ~ ~] [~ ~ ~ ~ ~ c5 ~ eb5] [~ ~ ~ ~ ab4 ~ ~ ~]>")
+  .s("triangle").fm(1.8).fmh(3).decay(.085).sustain(0).release(.06).delay(.28).delaytime(.3214).delayfeedback(.36).room(.24).gain(glass)
+const kick = s("<[sbd ~ ~ ~ ~ ~ ~ sbd ~ ~ ~ ~ sbd ~ ~ ~] [sbd ~ ~ sbd ~ ~ ~ ~ ~ ~ sbd ~ ~ ~ ~ ~]>").gain(.42)
+const snap = stack(s("~ ~ white ~").hpf(1250).decay(.13).sustain(0).gain(.43),
+  note("~ ~ d3 ~").s("sine").decay(.085).sustain(0).gain(.42))
+const air = s("white*16").hpf(8500).decay(".02 .018 .055 .015").sustain(0).gain(".12 .035 .19 .06")
+const edge = riff.add(note(36)).s("sawtooth").hpf(280).lpf(1700).attack(.004).decay(.115).sustain(.35).release(.035).gain(.59)
+stack(kick, snap, air, sub, mid, edge, answer)

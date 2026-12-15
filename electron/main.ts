@@ -372,6 +372,12 @@ function assertMainFrame(e: Electron.IpcMainInvokeEvent): void {
 }
 
 function registerIpc(): void {
+  ipcMain.on(IPC.updateStatus, (event) => {
+    if (isMainFrameSender(event)) event.reply(IPC.updateStatus, updateLabel);
+  });
+  ipcMain.on(IPC.updateCheck, (event) => {
+    if (isMainFrameSender(event)) checkUpdates?.(true);
+  });
   ipcMain.handle(IPC.providersDetect, (e) => {
     assertMainFrame(e);
     return detectProviders();
@@ -605,6 +611,9 @@ async function installCliCommand(): Promise<void> {
   }
 }
 
+let updateLabel = "";
+let checkUpdates: ReturnType<typeof createUpdates> | null = null;
+
 function installMenu(): void {
   if (process.platform !== "darwin") return;
   const enabled = app.isPackaged && !qaUserData && !qaPort && process.arch === "arm64" &&
@@ -612,6 +621,8 @@ function installMenu(): void {
   const check = enabled ? createUpdates(autoUpdater, app.getVersion(), (text) => {
     const item = Menu.getApplicationMenu()?.getMenuItemById("updates");
     if (item) item.label = text;
+    updateLabel = text;
+    if (win && !win.isDestroyed()) win.webContents.send(IPC.updateStatus, text);
   }, async (options) => (await dialog.showMessageBox(options)).response) : null;
   const template: MenuItemConstructorOptions[] = [
     {
@@ -642,6 +653,8 @@ function installMenu(): void {
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
   if (check) {
+    updateLabel = "Check for Updates…";
+    checkUpdates = check;
     setTimeout(check, 30_000).unref();
     setInterval(check, 4 * 60 * 60 * 1000).unref();
   }
@@ -658,8 +671,15 @@ if (hasSingleInstanceLock) {
 app.whenReady().then(async () => {
   if (cliMode) return;
   // Deny browser permission, hardware device, display-capture, and Bluetooth prompts by default.
-  session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
-  session.defaultSession.setPermissionCheckHandler(() => false);
+  const studioFrame = (wc: Electron.WebContents | null, main: boolean, url?: string) =>
+    !!win && !win.isDestroyed() && wc === win.webContents && main && !!url && isTrustedAppUrl(url, APP_URL_OPTS);
+  session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
+    const types = (details as Electron.MediaAccessPermissionRequest).mediaTypes;
+    callback(permission === "media" && types?.length === 1 && types[0] === "audio" &&
+      studioFrame(wc, details.isMainFrame, details.requestingUrl));
+  });
+  session.defaultSession.setPermissionCheckHandler((wc, permission, _origin, details) =>
+    permission === "media" && details.mediaType === "audio" && studioFrame(wc, details.isMainFrame, details.requestingUrl));
   session.defaultSession.setDevicePermissionHandler(() => false);
   session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => callback({}));
   session.defaultSession.setBluetoothPairingHandler?.((_details, callback) => callback({ confirmed: false }));

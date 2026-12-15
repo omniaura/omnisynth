@@ -27,7 +27,6 @@ export interface Brief {
 
 export const DEFAULT_PERCEIVE_MODEL: Record<string, string> = {
   openrouter: "google/gemini-3.5-flash-lite",
-  // Gemini 3.x is not resolvable on Ditto Router yet; Sonnet reads images and gets audio as analyzed text.
   ditto: "anthropic/claude-sonnet-5.5",
   "claude-code": "anthropic/claude-sonnet-5.5",
   ollama: "",
@@ -93,7 +92,8 @@ async function attachmentParts(attachments: Attachment[], sendAudio: boolean): P
 }
 
 export async function perceive(opts: { provider: ProviderId; model: string; prompt: string; attachments: Attachment[]; signal?: { cancelled: boolean; requestId?: string } }): Promise<Brief> {
-  const sendAudio = AUDIO_CAPABLE_PROVIDERS.has(opts.provider) && /gemini|jev|omni|audio/i.test(opts.model);
+  const sendAudio = opts.provider === "ditto" ? /^google\/gemini-/i.test(opts.model)
+    : AUDIO_CAPABLE_PROVIDERS.has(opts.provider) && /gemini|jev|omni|audio/i.test(opts.model);
   const { parts, textNotes } = await attachmentParts(opts.attachments, sendAudio);
   const text = [opts.prompt.trim() || "(no prompt — infer everything from the attachments)", ...textNotes].join("\n\n");
   const content: ChatMessageContent[] = [{ type: "text", text }, ...parts];

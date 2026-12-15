@@ -61,7 +61,7 @@ Prefer library material + small edits over hand-writing 64-step arrays.
 
 ## Sound design shortcuts (use_patch ids)
 Drums: kick-909, kick-808, kick-rumble, kick-dnb, snare-909, snare-dnb, clap-909, hat-closed-909, hat-open-909, hat-trap, ride-909, rim-808, tom-808, perc-glitch.
-Bass: sub-sine, bass-303, bass-303-square, bass-moog, bass-juno-house, bass-reese, bass-wobble, bass-growl-fm, bass-fm-dx, bass-pluck-garage.
+Bass: sub-sine, bass-prism (EDM mid, double sub-sine an octave up), bass-303, bass-303-square, bass-moog, bass-juno-house, bass-reese, bass-wobble, bass-growl-fm, bass-fm-dx, bass-pluck-garage.
 Keys/chords: keys-m1-piano, keys-m1-organ, keys-rhodes, chords-juno-stab, chords-trance-supersaw, chords-dark-stab.
 Pads: pad-juno-strings, pad-dark-drone, pad-airy, pad-choir-glass. Leads/plucks/bells: lead-hoover, lead-supersaw, lead-acid-sq, lead-pwm-synthwave, pluck-trance, pluck-garage-organ, pluck-karplus, bell-fm-silver, bell-dx-ep. FX: fx-riser-noise, fx-impact-sub.
 Fork a library patch with create_patch when you need a variant; keep its mix guidance.`;

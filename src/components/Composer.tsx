@@ -5,6 +5,7 @@ import { store } from "../stores/app";
 import { bridge } from "../agent/client";
 import { cancelRun, runGenerate, resolveModel } from "../lib/run";
 import type { Brief } from "../agent/perceive";
+import Microphone from "./Microphone";
 import Conversation from "./Conversation";
 
 /**
@@ -31,6 +32,9 @@ function AttachmentChip(props: { a: Attachment; onRemove: () => void }) {
     <div class={`attachment ${props.a.kind}`} title={`${props.a.name} · ${(props.a.size / 1024).toFixed(0)} KB`}>
       <Show when={safeImageMime()} fallback={<span class="attachment-icon">{props.a.kind === "audio" ? "♫" : "¶"}</span>}>
         {(mime) => <img src={`data:${mime()};base64,${props.a.data}`} alt="" />}
+      </Show>
+      <Show when={props.a.kind === "audio" && props.a.mime === "audio/wav"}>
+        <audio controls preload="none" aria-label={props.a.name} src={`data:audio/wav;base64,${props.a.data}`} />
       </Show>
       <span class="attachment-name">{props.a.name}</span>
       <button onClick={props.onRemove} title="Remove">
@@ -84,6 +88,9 @@ function BriefCard(props: { brief: Brief }) {
 
 export default function Composer() {
   const [dragging, setDragging] = createSignal(false);
+  const [recording, setRecording] = createSignal(false);
+  const [reading, setReading] = createSignal(0);
+  let prompt: HTMLTextAreaElement | undefined;
   let fileInput: HTMLInputElement | undefined;
 
   async function pick(): Promise<void> {
@@ -98,7 +105,8 @@ export default function Composer() {
     }
   }
 
-  async function onFiles(files: FileList | File[]): Promise<void> {
+  async function onFiles(files: FileList | File[], dropped = true): Promise<void> {
+    setReading(n => n + 1);
     try {
       const list = Array.from(files);
       const b = bridge();
@@ -107,7 +115,7 @@ export default function Composer() {
       // renderer's MIME-based reader, so a mixed drop never silently loses files.
       // One request for the whole drop, so main reports every skipped file in a single
       // warning; files main did not take fall back to the renderer's reader.
-      const fromMain: Array<Attachment | null> = b ? await b.files.readDropped(list).catch(() => list.map(() => null)) : list.map(() => null);
+      const fromMain: Array<Attachment | null> = b && dropped ? await b.files.readDropped(list).catch(() => list.map(() => null)) : list.map(() => null);
       const added: Attachment[] = [];
       for (const [i, file] of list.entries()) {
         // Matched by position, so two dropped files with the same name stay distinct.
@@ -118,7 +126,16 @@ export default function Composer() {
       store.setAttachments([...store.attachments(), ...added]);
     } catch (err) {
       store.showToast(`Could not attach files: ${String(err)}`);
+    } finally {
+      setReading(n => n - 1);
     }
+  }
+
+  function onPaste(e: ClipboardEvent) {
+    const files = Array.from(e.clipboardData?.files ?? []);
+    if (!files.length) return; // Native paste preserves selection, undo and multiline text.
+    if (!e.clipboardData?.getData("text/plain")) e.preventDefault();
+    void onFiles(files, false);
   }
 
   function onDrop(e: DragEvent): void {
@@ -127,12 +144,17 @@ export default function Composer() {
     if (e.dataTransfer?.files?.length) void onFiles(e.dataTransfer.files);
   }
 
+  const blocked = () => recording() || reading() > 0 || (store.settings.skipPerceive && store.attachments().some(a => a.kind === "audio"));
+  function send() {
+    if (busy() || blocked() || (!store.prompt().trim() && !store.attachments().length)) return;
+    prompt?.focus();
+    void runGenerate();
+  }
+
   function onKey(e: KeyboardEvent): void {
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-      e.preventDefault();
-      // Same gate as the hidden Send button: one run at a time.
-      if (store.running() === "idle") void runGenerate();
-    }
+    if (e.key !== "Enter" || e.shiftKey || e.altKey || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    if (!e.repeat) send();
   }
 
   const busy = () => store.running() !== "idle";
@@ -152,7 +174,11 @@ export default function Composer() {
       <Conversation />
 
       <textarea
+        ref={prompt}
         class="prompt"
+        aria-label="Message the producer"
+        title="Enter to send · Shift+Enter for a new line"
+        onPaste={onPaste}
         placeholder="Message the producer…"
         value={store.prompt()}
         onInput={(e) => store.setPrompt(e.currentTarget.value)}
@@ -166,17 +192,30 @@ export default function Composer() {
         <button class="attach-btn" onClick={() => void pick()} title="Attach images, audio or text" data-testid="attach">
           + Attach
         </button>
+        <Microphone active={setRecording} attach={async file => {
+          const attachment = await fileToAttachment(file);
+          if (!attachment) throw new Error("Invalid recording");
+          store.setAttachments([...store.attachments(), attachment]);
+          prompt?.focus();
+        }} />
         <input ref={fileInput} type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif,audio/*,.txt,.md,.json,.lrc" style={{ display: "none" }} onChange={(e) => e.currentTarget.files && void onFiles(e.currentTarget.files)} />
       </div>
 
+      <Show when={store.attachments().some(a => a.kind === "audio")}>
+        <Show when={!store.settings.skipPerceive} fallback={
+          <button class="btn-ghost small" onClick={() => store.updateSettings({ skipPerceive: false })}>Enable perception to send audio</button>
+        }>
+          <span class="muted tiny audio-note">Send shares audio or its analysis with {perceiver().model || perceiver().provider}.</span>
+        </Show>
+      </Show>
       <div class="run-row">
         <Show when={!busy()} fallback={
           <button class="btn-danger" onClick={cancelRun} data-testid="cancel">
             Stop
           </button>
         }>
-          <button class="btn-primary" onClick={() => void runGenerate()} data-testid="generate">
-            Send <kbd>⌘↵</kbd>
+          <button class="btn-primary" onClick={send} disabled={blocked()} data-testid="generate">
+            Send <kbd>↵</kbd>
           </button>
         </Show>
         <div class="run-models muted" title="Perceive → Orchestrate models (change in Settings)">

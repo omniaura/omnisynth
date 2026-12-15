@@ -258,6 +258,10 @@ kbd { font-family: var(--font-mono); font-size: 10px; opacity: 0.7; margin-left:
   display: flex; align-items: center; gap: 6px; height: 34px; padding: 0 8px 0 4px;
   border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-tertiary); max-width: 180px;
 }
+.attachment.audio:has(audio) { max-width: 100%; width: 100%; }
+.attachment audio { min-width: 0; flex: 1; height: 28px; }
+.attachment.audio:has(audio) .attachment-name { display: none; }
+.audio-note { padding: 6px 12px 0; }
 .attachment img { width: 26px; height: 26px; object-fit: cover; border-radius: 5px; }
 .attachment-icon { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 5px; background: var(--bg-secondary); color: var(--accent-secondary); }
 .attachment.text .attachment-icon { color: var(--accent-tertiary); }
@@ -429,5 +433,5 @@ kbd { font-family: var(--font-mono); font-size: 10px; opacity: 0.7; margin-left:
 .chat-empty { color: var(--text-secondary); line-height: 1.6; }
 .chat-save-error, .chat-message.failed, .chat-activity .failed { color: var(--accent-danger); }
 .chat-save-error { padding: 8px 12px; }
-.composer .prompt { flex: none; min-height: 82px; }
+.composer .prompt { flex: none; field-sizing: content; min-height: 82px; max-height: 28vh; overflow-y: auto; }
 .composer > .brief { max-height: 180px; overflow-y: auto; flex: none; }

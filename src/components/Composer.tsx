@@ -14,7 +14,6 @@ import Conversation from "./Conversation";
  */
 
 const MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024 * 1024;
-const MAIN_HANDLED_EXT_RE = /\.(png|jpe?g|webp|gif|mp3|wav|m4a|ogg|flac|aac|txt|md|json|lrc)$/i;
 
 async function fileToAttachment(file: File, remainingBytes = MAX_TOTAL_ATTACHMENT_BYTES): Promise<Attachment | null> {
   const kind: Attachment["kind"] | null = sanitizeImageMime(file.type) ? "image" : file.type.startsWith("audio/") ? "audio" : file.type.startsWith("text/") || /\.(md|txt|json|lrc)$/i.test(file.name) ? "text" : null;
@@ -122,31 +121,18 @@ export default function Composer() {
     try {
       const list = Array.from(files);
       const b = bridge();
-      const useMain = Boolean(b && dropped);
-      // Desktop: the main process reads each dropped file (50 MB cap, type by extension).
-      // Only files with an extension unrecognized by main fall back to the renderer's MIME reader;
-      // files with recognized extensions that main rejected (e.g. over the 50 MB total cap) stay skipped.
-      let fromMain: Array<Attachment | null>;
-      let mainSucceeded = false;
-      if (useMain && b) {
-        try {
-          fromMain = await b.files.readDropped(list);
-          mainSucceeded = true;
-        } catch {
-          fromMain = list.map(() => null);
-        }
-      } else {
-        fromMain = list.map(() => null);
-      }
+      const fromMain: Array<Attachment | null> =
+        b && dropped ? await b.files.readDropped(list).catch(() => list.map(() => null)) : list.map(() => null);
       const existing = store.attachments();
       let remaining = Math.max(0, MAX_TOTAL_ATTACHMENT_BYTES - existing.reduce((sum, a) => sum + a.size, 0));
       const added: Attachment[] = [];
       for (const [i, file] of list.entries()) {
         // Matched by position, so two dropped files with the same name stay distinct.
+        // Always enforce the cumulative 50 MB cap before falling back to fileToAttachment().
         let attachment = fromMain[i];
         if (attachment) {
           if (attachment.size > remaining) continue;
-        } else if (!mainSucceeded || !MAIN_HANDLED_EXT_RE.test(file.name)) {
+        } else {
           attachment = await fileToAttachment(file, remaining);
         }
         if (attachment) {

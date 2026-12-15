@@ -10601,7 +10601,7 @@ test("Pass 41: MP4 duplicate esds/HE-AAC v2/mixed-codec stsd audio parsers, SVG 
   assert.match(assetsSrc, /Permissions-Policy.*microphone=\(\)/, "subframes must deny microphone via Permissions-Policy");
   const composerSrc = readFileSync(resolve(process.cwd(), "src", "components", "Composer.tsx"), "utf8");
   assert.match(composerSrc, /MAX_TOTAL_ATTACHMENT_BYTES/);
-  assert.match(composerSrc, /!mainSucceeded \|\| !MAIN_HANDLED_EXT_RE\.test\(file\.name\)/);
+  assert.match(composerSrc, /fileToAttachment\(file, remaining\)/);
   const micSrc = readFileSync(resolve(process.cwd(), "src", "lib", "microphone.ts"), "utf8");
   assert.match(micSrc, /MAX_VOICE_BLOB_BYTES/);
   assert.match(micSrc, /MAX_VOICE_SAMPLES/);

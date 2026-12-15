@@ -1474,7 +1474,6 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         svgBlobResizeBlocked = true;
       }
       let hugeSvgCropBlocked = false;
-      let hugeSvgResizeBlocked = false;
       try {
         const hugeSvg = new Image();
         hugeSvg.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/%3E";
@@ -1483,6 +1482,15 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         bm.close();
       } catch {
         hugeSvgCropBlocked = true;
+      }
+      let hugeSvgResizeBlocked = false;
+      try {
+        const hugeSvg2 = new Image();
+        hugeSvg2.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16384' height='16384'/%3E";
+        await hugeSvg2.decode();
+        const bm = await createImageBitmap(hugeSvg2, { resizeWidth: 16, resizeHeight: 16 });
+        bm.close();
+      } catch {
         hugeSvgResizeBlocked = true;
       }
       // SVGImageElement (with or without explicit width/height) must still be blocked in createImageBitmap,

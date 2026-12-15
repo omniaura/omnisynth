@@ -12,6 +12,7 @@
 import Hydra from "hydra-synth";
 import { lockWebAudioPrototypes } from "../shared/audio-budget.ts";
 import {
+  REUSED_FRAME_BLOCKED_OBSERVERS,
   installScopedEventListeners,
   installScopedTimers,
   installUntrustedFrameSandbox,
@@ -104,6 +105,7 @@ installUntrustedFrameSandbox({
     "Worklet",
     "AudioWorklet",
     "AudioWorkletNode",
+    ...REUSED_FRAME_BLOCKED_OBSERVERS,
   ],
 });
 installGraphicsAllocationGuards({ maxDim: MAX_HYDRA_DIM });

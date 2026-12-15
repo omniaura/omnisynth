@@ -1,6 +1,10 @@
 import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById } from "@strudel/web";
 import { createLiveCycleOnsetTracker, installAudioAllocationGuards, lockWebAudioPrototypes } from "../shared/audio-budget.ts";
-import { installScopedEventListeners, installUntrustedFrameSandbox } from "../shared/frame-sandbox.ts";
+import {
+  REUSED_FRAME_BLOCKED_OBSERVERS,
+  installScopedEventListeners,
+  installUntrustedFrameSandbox,
+} from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../shared/graphics-budget.ts";
 import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
@@ -103,7 +107,10 @@ const FRAME_TOKEN = (() => {
   return hex;
 })();
 
-installUntrustedFrameSandbox({ label: "the Strudel frame", extraBlockedGlobals: ["initStrudel"] });
+installUntrustedFrameSandbox({
+  label: "the Strudel frame",
+  extraBlockedGlobals: ["initStrudel", ...REUSED_FRAME_BLOCKED_OBSERVERS],
+});
 installGraphicsAllocationGuards();
 installAudioAllocationGuards({ blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS });
 // `lockSandboxBuiltins()` below installs override-safe `Object.prototype.then` / `Array.prototype.then`

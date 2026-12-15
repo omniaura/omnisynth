@@ -140,7 +140,15 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "CompressionStream",
   "DecompressionStream",
   "FontFace",
-  // Idle callbacks and DOM/performance observers that can persist untrusted callbacks across evaluations
+];
+
+/**
+ * Idle callbacks and DOM/performance observers blocked in long-lived desktop iframes
+ * (`hydra/main.ts`, `strudel/main.ts`) so untrusted sketches/patterns cannot persist
+ * callbacks across evaluations. Kept separate from `DEFAULT_BLOCKED_GLOBALS` because
+ * Playwright's `InjectedScript` in the standalone CLI render page depends on `MutationObserver`.
+ */
+export const REUSED_FRAME_BLOCKED_OBSERVERS: readonly string[] = [
   "requestIdleCallback",
   "cancelIdleCallback",
   "ResizeObserver",

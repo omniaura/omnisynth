@@ -10748,10 +10748,14 @@ test("Pass 42: MP4 esds AOT 5/29 core-AOT validation, SVG namespace/shadowing/le
     "valid SVG with width=auto/height=auto and bounded viewBox must remain allowed",
   );
 
-  // 3. DEFAULT_BLOCKED_GLOBALS includes idle callbacks & observers, and installScopedTimers/installScopedEventListeners revoke cross-epoch callbacks and block window message interception.
+  // 3. REUSED_FRAME_BLOCKED_OBSERVERS blocks idle callbacks & observers in desktop Hydra/Strudel frames without breaking Playwright's MutationObserver, and installScopedTimers/installScopedEventListeners revoke cross-epoch callbacks and block window message interception.
+  const { REUSED_FRAME_BLOCKED_OBSERVERS } = await import("../../shared/frame-sandbox.ts");
   for (const name of ["requestIdleCallback", "cancelIdleCallback", "ResizeObserver", "MutationObserver", "IntersectionObserver", "PerformanceObserver", "ReportingObserver"]) {
-    assert.ok(DEFAULT_BLOCKED_GLOBALS.includes(name), `DEFAULT_BLOCKED_GLOBALS must block ${name}`);
+    assert.ok(REUSED_FRAME_BLOCKED_OBSERVERS.includes(name), `REUSED_FRAME_BLOCKED_OBSERVERS must block ${name}`);
   }
+  assert.equal(DEFAULT_BLOCKED_GLOBALS.includes("MutationObserver"), false, "DEFAULT_BLOCKED_GLOBALS must preserve MutationObserver for Playwright InjectedScript");
+  assert.match(readFileSync(resolve(process.cwd(), "hydra", "main.ts"), "utf8"), /REUSED_FRAME_BLOCKED_OBSERVERS/);
+  assert.match(readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8"), /REUSED_FRAME_BLOCKED_OBSERVERS/);
   const frameSandboxUrl = pathToFileURL(resolve(process.cwd(), "shared/frame-sandbox.ts")).href;
   const scopedScript = `
     import assert from "node:assert/strict";

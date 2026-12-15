@@ -10940,6 +10940,14 @@ test("Pass 43: bare addEventListener/body.onmessage/aux-timers/re-entrant delay,
       removeEventListener(type, fn) { this._ls = this._ls.filter(([t, f]) => t !== type || f !== fn); }
     }
     const lateWin = new LateET();
+    let lateOnClick = null;
+    Object.defineProperty(lateWin, "onclick", {
+      configurable: true,
+      enumerable: true,
+      get() { return lateOnClick; },
+      set(v) { lateOnClick = v; },
+    });
+    const lateAudioNode = new LateET();
     const lateHead = new FakeNode("head");
     const lateBase = new FakeNode("meta");
     lateHead.appendChild(lateBase);
@@ -10958,6 +10966,7 @@ test("Pass 43: bare addEventListener/body.onmessage/aux-timers/re-entrant delay,
       maxListeners: 8,
       pruneAddedDomNodes: true,
       allowUntrustedRegistration: () => allowReg,
+      allowAudioNodeEnded: (r) => r === lateAudioNode,
     });
     // Now document.body arrives later with trusted content; head also gets an untrusted child.
     const lateBody = new FakeNode("body");
@@ -10968,8 +10977,14 @@ test("Pass 43: bare addEventListener/body.onmessage/aux-timers/re-entrant delay,
     lateListeners.resetEpoch();
     assert.deepEqual(lateBody._children, [trustedChild], "uncaptured body container must never be pruned on resetEpoch");
     assert.deepEqual(lateHead._children, [lateBase], "captured head container must still prune untrusted additions");
+    // While settling (allowReg === false), regular listeners, ended fast-path listeners, and inline on* assignments must all be rejected.
     allowReg = false;
     assert.throws(() => lateWin.addEventListener("custom", () => {}), /settling/);
+    assert.throws(() => lateAudioNode.addEventListener("ended", () => {}), /settling/);
+    assert.throws(() => { lateWin.onclick = () => {}; }, /settling/);
+    assert.equal(lateWin.onclick, null, "rejected inline handler assignment must leave handler null");
+    // Clearing to null must still succeed while settling.
+    lateWin.onclick = null;
     console.log("PASS43_FRAME_OK");
   `;
   const frameRun = spawnSync(process.execPath, ["--input-type=module", "-e", pass43FrameScript], { encoding: "utf8", timeout: 15000 });

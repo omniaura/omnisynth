@@ -2334,6 +2334,66 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         }
       }
     }
+    if (allowUntrustedRegistration) {
+      // Guard inline `on*` event handler setters across Window and DOM prototypes so a settling
+      // stopped evaluation cannot bypass `allowUntrustedRegistration()` via e.g. `window.onclick = fn`.
+      const inlineHosts: unknown[] = [
+        target,
+        windowProto,
+        docProtoForAnim,
+        typeof target.HTMLElement === "function" ? (target.HTMLElement as { prototype?: unknown }).prototype : null,
+        elementProto,
+        typeof target.SVGElement === "function" ? (target.SVGElement as { prototype?: unknown }).prototype : null,
+      ];
+      for (let hi = 0; hi < inlineHosts.length; hi++) {
+        const host = inlineHosts[hi];
+        if (!host || typeof host !== "object") continue;
+        const isTargetObj = host === target;
+        for (let pi = 0; pi < allResettableHandlerProps.length; pi++) {
+          const prop = allResettableHandlerProps[pi];
+          const desc = _ObjectGetOwnPropertyDescriptor(host, prop);
+          if (!desc || desc.configurable === false) continue;
+          if (typeof desc.set === "function") {
+            const origGet = desc.get;
+            const origSet = desc.set;
+            try {
+              _ObjectDefineProperty(host, prop, {
+                configurable: false,
+                enumerable: desc.enumerable ?? true,
+                get: origGet,
+                set(this: unknown, value: unknown) {
+                  if (active && value != null && !allowUntrustedRegistration()) {
+                    throw new _Error(`${label} cannot assign ${prop} while a stopped evaluation is settling.`);
+                  }
+                  return _ReflectApply(origSet, this, [value]);
+                },
+              });
+            } catch {
+              /* ignore non-redefinable host property */
+            }
+          } else if (isTargetObj && "value" in desc && desc.writable !== false) {
+            let slot = desc.value;
+            try {
+              _ObjectDefineProperty(host, prop, {
+                configurable: false,
+                enumerable: desc.enumerable ?? true,
+                get() {
+                  return slot;
+                },
+                set(value: unknown) {
+                  if (active && value != null && !allowUntrustedRegistration()) {
+                    throw new _Error(`${label} cannot assign ${prop} while a stopped evaluation is settling.`);
+                  }
+                  slot = value;
+                },
+              });
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      }
+    }
     captureDomBaseline();
   };
 
@@ -2380,19 +2440,19 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           if (receiver === target && (typeStr === "message" || typeStr === "messageerror")) {
             throw new _Error(`${label} cannot register window "${typeStr}" listeners.`);
           }
-          if (typeStr === "ended" && allowAudioNodeEnded && allowAudioNodeEnded(receiver)) {
-            return _ReflectApply(origAdd, receiver, [
-              typeStr,
-              listener as EventListenerOrEventListenerObject,
-              options,
-            ]);
-          }
           if (allowUntrustedRegistration && !allowUntrustedRegistration()) {
             throw new _Error(`${label} cannot register event listeners while a stopped evaluation is settling.`);
           }
           if (listener === null || listener === undefined) return;
           if (typeof listener !== "function" && typeof listener !== "object") {
             throw new _TypeError("Event listener must be a function or object.");
+          }
+          if (typeStr === "ended" && allowAudioNodeEnded && allowAudioNodeEnded(receiver)) {
+            return _ReflectApply(origAdd, receiver, [
+              typeStr,
+              listener as EventListenerOrEventListenerObject,
+              options,
+            ]);
           }
           if (!receiver || typeof receiver !== "object") {
             return _ReflectApply(origAdd, receiver, [

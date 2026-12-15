@@ -371,12 +371,18 @@ function assertMainFrame(e: Electron.IpcMainInvokeEvent): void {
   if (!isMainFrameSender(e)) throw new Error("unauthorized IPC sender");
 }
 
+let lastManualUpdateCheckAt = 0;
+
 function registerIpc(): void {
   ipcMain.on(IPC.updateStatus, (event) => {
     if (isMainFrameSender(event)) event.reply(IPC.updateStatus, updateLabel);
   });
   ipcMain.on(IPC.updateCheck, (event) => {
-    if (isMainFrameSender(event)) checkUpdates?.(true);
+    if (!isMainFrameSender(event)) return;
+    const now = Date.now();
+    if (now - lastManualUpdateCheckAt < 2_000) return;
+    lastManualUpdateCheckAt = now;
+    checkUpdates?.(true);
   });
   ipcMain.handle(IPC.providersDetect, (e) => {
     assertMainFrame(e);
@@ -650,8 +656,8 @@ function installMenu(): void {
     {
       label: "Edit",
       submenu: [
-        { label: "Undo", accelerator: "Command+Z", click: () => win?.webContents.send(IPC.projectHistory, "undo") },
-        { label: "Redo", accelerator: "Command+Shift+Z", click: () => win?.webContents.send(IPC.projectHistory, "redo") },
+        { label: "Undo", accelerator: "Command+Z", click: () => { if (win && !win.isDestroyed()) win.webContents.send(IPC.projectHistory, "undo"); } },
+        { label: "Redo", accelerator: "Command+Shift+Z", click: () => { if (win && !win.isDestroyed()) win.webContents.send(IPC.projectHistory, "redo"); } },
         { type: "separator" },
         { role: "cut" },
         { role: "copy" },

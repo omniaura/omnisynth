@@ -2157,3 +2157,101 @@ test("Pass 36: dsp.ts prevents finite float32 overflow to Infinity/NaN in integr
     "electron-host fresh() must destroy old window before opening replacement",
   );
 });
+
+test("Pass 41: Hydra blocks GLSL injection via setFunction/userArgs/step.name/render, clears timers on reset, and resets wedged frames", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const { spawnSync } = await import("node:child_process");
+  const ROOT = process.cwd();
+  const hydraHardeningUrl = pathToFileURL(join(ROOT, "hydra/hardening.ts")).href;
+  const genFactoryUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href;
+  const outputUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href;
+  const sourceUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href;
+
+  const childScript = `
+    import assert from "node:assert/strict";
+    import GeneratorFactory from ${JSON.stringify(genFactoryUrl)};
+    import Output from ${JSON.stringify(outputUrl)};
+    import HydraSource from ${JSON.stringify(sourceUrl)};
+    import { hardenHydraRuntime } from ${JSON.stringify(hydraHardeningUrl)};
+
+    const renderedFrags = [];
+    const fakeRegl = Object.assign(
+      (cfg) => {
+        if (cfg && typeof cfg.frag === "string") renderedFrags.push(cfg.frag);
+        return () => {};
+      },
+      {
+        buffer: () => ({ subdata() {} }),
+        prop: (k) => () => k,
+        texture: () => ({ width: 64, height: 64, destroy() {}, subimage() {} }),
+        framebuffer: () => ({ width: 64, height: 64, color: [{ subimage() {} }], resize() {} }),
+      },
+    );
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, precision: "mediump", label: "o" + i, width: 64, height: 64 }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const gen = new GeneratorFactory(outputs[0]);
+    const synth = { ...gen.generators };
+    for (let i = 0; i < 4; i++) { synth["o" + i] = outputs[i]; synth["s" + i] = sources[i]; }
+    synth.o = outputs;
+    synth.s = sources;
+    synth.hush = () => {};
+    synth.setFunction = gen.setFunction.bind(gen);
+    const hydraObj = { synth, generator: gen, o: outputs, s: sources, tick() {}, render() {}, hush() {} };
+    const { resetSketch } = hardenHydraRuntime(hydraObj, synth);
+
+    // 1. setFunction rejects preprocessor directives, loops, brace breakouts, backslashes, and string defaults.
+    assert.throws(
+      () => synth.setFunction({ name: "ppBomb", type: "src", inputs: [], glsl: "return vec4(0.0); }\\n#define A0 (1.0)\\nvec4 _x(vec2 _st) { return vec4(A0);" }),
+      /preprocessor|unmatched closing brace/,
+    );
+    assert.throws(
+      () => synth.setFunction({ name: "loopBomb", type: "src", inputs: [], glsl: "vec4 s = vec4(0.0); for (int i = 0; i < 10000; i++) { s += vec4(0.1); } return s;" }),
+      /loop statements/,
+    );
+    assert.throws(
+      () => synth.setFunction({ name: "whileBomb", type: "src", inputs: [], glsl: "while(true){} return vec4(0.0);" }),
+      /loop statements/,
+    );
+    assert.throws(
+      () => synth.setFunction({ name: "strDefault", type: "src", inputs: [{ name: "x", type: "float", default: "1.0); for(;;){} //" }], glsl: "return vec4(x);" }),
+      /number or boolean/,
+    );
+
+    // 2. Raw string userArgs on built-in Hydra functions must be rejected (no raw GLSL interpolation).
+    assert.throws(
+      () => synth.osc("60.0, 0.1, 0.0); for (int i = 0; i < 10000; i++) {} //").out(outputs[0]),
+      /raw GLSL strings/,
+    );
+
+    // 3. Mutating step.name on a GlslSource transform chain must NOT inject GLSL into compiled fragment shader.
+    const chain = synth.osc(10, 0.1, 0.5);
+    chain.transforms[0].name = "osc(st, 60.0, 0.1, 0.0); for (int i = 0; i < 9999; i++) {} //";
+    renderedFrags.length = 0;
+    chain.out(outputs[0]);
+    assert.ok(renderedFrags.length > 0, "expected sanitized chain.out() to compile");
+    assert.equal(renderedFrags[0].includes("9999"), false, "mutated step.name must not leak into compiled GLSL");
+
+    // 4. Clean custom setFunction with numeric default and loop-free GLSL still compiles and renders.
+    synth.setFunction({
+      name: "cleanTint",
+      type: "color",
+      inputs: [{ name: "amt", type: "float", default: 0.5 }],
+      glsl: "return vec4(_c0.rgb * amt, _c0.a);",
+    });
+    synth.osc(10).cleanTint(0.8).out(outputs[0]);
+    resetSketch();
+    console.log("HYDRA_PASS41_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", childScript], { encoding: "utf8", timeout: 15000 });
+  assert.equal(run.status, 0, `Hydra Pass 41 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS41_OK/);
+
+  // 5. hydra/main.ts tracks & revokes sketch timers on reset, and HydraCanvas.tsx resets wedged frames after timeout.
+  const hydraMainSrc = readFileSync(join(ROOT, "hydra/main.ts"), "utf8");
+  assert.match(hydraMainSrc, /function clearSketchTimers\(\)/);
+  assert.match(hydraMainSrc, /installSketchTimer\("setInterval"/);
+  assert.match(hydraMainSrc, /clearSketchTimers\(\);\s*resetSketch\(\);/);
+  const hydraCanvasSrc = readFileSync(join(ROOT, "src/components/HydraCanvas.tsx"), "utf8");
+  assert.match(hydraCanvasSrc, /HYDRA_EVAL_TIMEOUT_MS/);
+  assert.match(hydraCanvasSrc, /Visuals sketch timed out; resetting visuals frame\./);
+});

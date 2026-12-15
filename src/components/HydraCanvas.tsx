@@ -17,6 +17,7 @@ import { errorMessage } from "../../shared/errors";
 
 const CHANNEL = "omnisynth-hydra";
 const MIN_FRAME_TOKEN_LEN = 16;
+const HYDRA_EVAL_TIMEOUT_MS = 8_000;
 
 export function createHydraMessageReceiver(opts: {
   getFrame: () => { contentWindow: MessageEventSource | null } | undefined;
@@ -60,6 +61,13 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
   let blockedVisuals: string | null = null;
   let nextID = 0;
   let latestID = 0;
+  let evalTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearEvalTimer = () => {
+    if (evalTimer !== undefined) {
+      clearTimeout(evalTimer);
+      evalTimer = undefined;
+    }
+  };
   const fft = [0, 0, 0, 0];
   let level = 0;
   let lastSent = 0;
@@ -103,8 +111,18 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
 
   function evaluate(code: string): void {
     if (!ready) return;
-    latestID = ++nextID;
-    send({ type: "code", id: latestID, code });
+    clearEvalTimer();
+    const id = ++nextID;
+    latestID = id;
+    const targetFrame = frameRef;
+    evalTimer = setTimeout(() => {
+      if (latestID !== id || frameRef !== targetFrame) return;
+      ready = false;
+      blockedVisuals = code;
+      props.onError("Visuals sketch timed out; resetting visuals frame.");
+      setFrameMount((prev) => (prev ? { gen: prev.gen + 1, url: prev.url } : prev));
+    }, HYDRA_EVAL_TIMEOUT_MS);
+    send({ type: "code", id, code });
   }
 
   function attachFrame(el: HTMLIFrameElement): void {
@@ -123,10 +141,14 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
           evaluate(visuals);
         }
       },
-      onError: (msg) => props.onError(msg),
+      onError: (msg) => {
+        clearEvalTimer();
+        props.onError(msg);
+      },
     });
     const onUnexpectedLoad = createUnexpectedLoadHandler(() => {
       if (frameRef !== el) return;
+      clearEvalTimer();
       ready = false;
       blockedVisuals = store.visuals();
       props.onError("Visuals frame navigated unexpectedly; resetting.");
@@ -135,6 +157,7 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
     window.addEventListener("message", receive);
     el.addEventListener("load", onUnexpectedLoad);
     detachFrameListeners = () => {
+      clearEvalTimer();
       window.removeEventListener("message", receive);
       el.removeEventListener("load", onUnexpectedLoad);
     };

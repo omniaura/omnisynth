@@ -29,6 +29,7 @@ export async function serveFrame(frame: keyof typeof FRAMES, pathname: string, r
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Content-Security-Policy", FRAMES[frame]);
+    res.setHeader("Permissions-Policy", "microphone=(), camera=(), display-capture=(), geolocation=(), midi=(), usb=(), hid=(), serial=()");
     // The Hydra frame runs with an opaque origin (sandbox without allow-same-origin),
     // so its module scripts are cross-origin fetches. These are public build files.
     if (frame === "hydra") res.setHeader("Access-Control-Allow-Origin", "*");

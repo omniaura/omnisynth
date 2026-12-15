@@ -1,9 +1,16 @@
+const MAX_VOICE_BLOB_BYTES = 25 * 1024 * 1024;
+const VOICE_SAMPLE_RATE = 24000;
+const MAX_VOICE_SAMPLES = VOICE_SAMPLE_RATE * 65;
+
 // Browser recordings are usually WebM. Router audio parts need PCM WAV or MP3.
 export async function voiceFile(blob: Blob): Promise<File> {
-  const context = new OfflineAudioContext(1, 1, 24000);
+  if (blob.size <= 0) throw new Error("No audio captured");
+  if (blob.size > MAX_VOICE_BLOB_BYTES) throw new Error("Recording exceeds maximum size");
+  const context = new OfflineAudioContext(1, 1, VOICE_SAMPLE_RATE);
   const audio = await context.decodeAudioData(await blob.arrayBuffer());
-  const samples = audio.getChannelData(0);
-  if (!samples.length) throw new Error("No audio captured");
+  const rawSamples = audio.getChannelData(0);
+  if (!rawSamples.length) throw new Error("No audio captured");
+  const samples = rawSamples.length > MAX_VOICE_SAMPLES ? rawSamples.subarray(0, MAX_VOICE_SAMPLES) : rawSamples;
   const data = new DataView(new ArrayBuffer(44 + samples.length * 2));
   const write = (offset: number, text: string) => {
     for (let i = 0; i < text.length; i++) data.setUint8(offset + i, text.charCodeAt(i));

@@ -78,3 +78,26 @@ test("interrupted releases reserve versions without reusing tags or drafts", () 
   assert.throws(() => availableVersion("0.3.0-beta", []));
   assert.throws(() => availableVersion("0.3.9007199254740991", ["v0.3.9007199254740991"]));
 });
+
+test("Pass 41: rapid manual update checks do not stack concurrent finish dialogs", async () => {
+  const updater = new EventEmitter();
+  updater.setFeedURL = () => {};
+  updater.checkForUpdates = () => {
+    updater.emit("update-not-available");
+  };
+  let openDialogs = 0;
+  let resolveDialog;
+  const check = createUpdates(updater, "0.4.2", () => {}, () => {
+    openDialogs++;
+    return new Promise((resolve) => { resolveDialog = resolve; });
+  });
+  check(true);
+  check(true);
+  check(true);
+  assert.equal(openDialogs, 1, "concurrent manual update checks must not stack OS dialogs");
+  resolveDialog(0);
+  await new Promise(setImmediate);
+  check(true);
+  assert.equal(openDialogs, 2, "manual check after dismissing previous dialog must still work");
+  resolveDialog(0);
+});

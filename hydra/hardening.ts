@@ -33,8 +33,99 @@ const _TypeError = TypeError;
 const _RangeError = RangeError;
 const _String = String;
 const _StringSlice = String.prototype.slice;
+const _StringCharCodeAt = String.prototype.charCodeAt;
 const _Number = Number;
 const _isFinite = Number.isFinite;
+
+const HYDRA_BLOCKED_GLSL_LOOP_WORDS = new _Set(["for", "while", "do"]);
+
+function assertSafeHydraGlsl(
+  glsl: unknown,
+  label: string,
+  maxChars: number,
+  opts: { allowLoops: boolean; requireBalancedBody: boolean },
+): string {
+  if (typeof glsl !== "string" || glsl.length > maxChars) {
+    throw new _RangeError(`${label} must be a string up to ${maxChars} characters.`);
+  }
+  const len = glsl.length;
+  let braceDepth = 0;
+  let i = 0;
+  const isIdentStart = (c: number) =>
+    (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f;
+  const isIdentCont = (c: number) => isIdentStart(c) || (c >= 0x30 && c <= 0x39);
+  while (i < len) {
+    const c = _ReflectApply(_StringCharCodeAt, glsl, [i]) as number;
+    if (c === 0x00) {
+      throw new _Error(`${label} contains a disallowed NUL byte.`);
+    }
+    if (c === 0x5c /* \ */) {
+      throw new _Error(`${label} contains a disallowed backslash escape or line continuation.`);
+    }
+    if (c === 0x2f /* / */ && i + 1 < len) {
+      const next = _ReflectApply(_StringCharCodeAt, glsl, [i + 1]) as number;
+      if (next === 0x2f /* // */) {
+        i += 2;
+        while (i < len) {
+          const lc = _ReflectApply(_StringCharCodeAt, glsl, [i]) as number;
+          if (lc === 0x0a || lc === 0x0d) break;
+          i++;
+        }
+        continue;
+      }
+      if (next === 0x2a /* /* */) {
+        i += 2;
+        let closed = false;
+        while (i + 1 < len) {
+          if (
+            (_ReflectApply(_StringCharCodeAt, glsl, [i]) as number) === 0x2a &&
+            (_ReflectApply(_StringCharCodeAt, glsl, [i + 1]) as number) === 0x2f
+          ) {
+            i += 2;
+            closed = true;
+            break;
+          }
+          i++;
+        }
+        if (!closed) {
+          throw new _Error(`${label} contains an unterminated block comment.`);
+        }
+        continue;
+      }
+    }
+    if (c === 0x23 /* # */) {
+      throw new _Error(`${label} cannot contain GLSL preprocessor directives.`);
+    }
+    if (c === 0x7b /* { */) {
+      braceDepth++;
+      i++;
+      continue;
+    }
+    if (c === 0x7d /* } */) {
+      braceDepth--;
+      if (braceDepth < 0) {
+        throw new _Error(`${label} contains unmatched closing brace.`);
+      }
+      i++;
+      continue;
+    }
+    if (!opts.allowLoops && isIdentStart(c)) {
+      const start = i;
+      i++;
+      while (i < len && isIdentCont(_ReflectApply(_StringCharCodeAt, glsl, [i]) as number)) i++;
+      const word = _ReflectApply(_StringSlice, glsl, [start, i]) as string;
+      if (_ReflectApply(_SetHas, HYDRA_BLOCKED_GLSL_LOOP_WORDS, [word]) as boolean) {
+        throw new _Error(`${label} cannot contain GLSL loop statements (${word}).`);
+      }
+      continue;
+    }
+    i++;
+  }
+  if (opts.requireBalancedBody && braceDepth !== 0) {
+    throw new _Error(`${label} contains unbalanced braces.`);
+  }
+  return glsl;
+}
 
 const SAFE_GLSL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const ALLOWED_HYDRA_FN_TYPES = new _Set(["src", "coord", "color", "combine", "combineCoord"]);
@@ -1112,12 +1203,12 @@ export function hardenHydraRuntime(
             throw new _TypeError("Hydra output.render() pass must be an object.");
           }
           const passRec = rawPass as Record<string, unknown>;
-          const frag = passRec.frag;
-          if (typeof frag !== "string" || frag.length > MAX_HYDRA_RENDER_GLSL_CHARS) {
-            throw new _RangeError(
-              `Hydra output.render() shader exceeds maximum ${MAX_HYDRA_RENDER_GLSL_CHARS} characters.`,
-            );
-          }
+          const frag = assertSafeHydraGlsl(
+            passRec.frag,
+            "Hydra output.render() shader",
+            MAX_HYDRA_RENDER_GLSL_CHARS,
+            { allowLoops: true, requireBalancedBody: true },
+          );
           const cleanUniforms: Record<string, unknown> = {};
           const rawUniforms = passRec.uniforms;
           if (rawUniforms !== undefined && rawUniforms !== null) {
@@ -1412,14 +1503,10 @@ export function hardenHydraRuntime(
                     typeof inputType !== "string" ||
                     !(_ReflectApply(_SetHas, ALLOWED_HYDRA_INPUT_TYPES, [inputType]) as boolean) ||
                     (inputDefault !== undefined &&
-                      typeof inputDefault !== "string" &&
                       typeof inputDefault !== "number" &&
                       typeof inputDefault !== "boolean")
                   ) {
                     throw new _TypeError("Hydra transform input descriptor has invalid fields.");
-                  }
-                  if (typeof inputDefault === "string" && inputDefault.length > MAX_HYDRA_INPUT_DEFAULT_STR) {
-                    throw new _RangeError(`Hydra transform input default exceeds ${MAX_HYDRA_INPUT_DEFAULT_STR} characters.`);
                   }
                   safeInputs[ii] = _ObjectFreeze({ name: inputName, type: inputType, default: inputDefault });
                 }
@@ -1433,8 +1520,18 @@ export function hardenHydraRuntime(
               });
           }
         }
+        const safeStepName =
+          safeTransform && typeof safeTransform === "object"
+            ? (safeTransform as { name?: unknown }).name
+            : undefined;
+        if (
+          typeof safeStepName !== "string" ||
+          !(_ReflectApply(_RegExpTest, SAFE_GLSL_IDENT_RE, [safeStepName]) as boolean)
+        ) {
+          throw new _TypeError("Hydra transform step name must be a valid GLSL identifier.");
+        }
         const clonedStep: Record<string, unknown> = {
-          name: step.name,
+          name: safeStepName,
           transform: safeTransform,
           defaultOutput: step.defaultOutput,
           defaultUniforms: generatorRec?.defaultUniforms ?? step.defaultUniforms,
@@ -1488,8 +1585,10 @@ export function hardenHydraRuntime(
                 const arrCopy: unknown[] = [];
                 for (let k = 0; k < arg.length; k++) {
                   const item = arg[k];
-                  if (typeof item === "number" || typeof item === "string" || typeof item === "boolean") {
+                  if (typeof item === "number" && _isFinite(item)) {
                     arrCopy[k] = item;
+                  } else if (typeof item === "boolean") {
+                    arrCopy[k] = item ? 1 : 0;
                   } else {
                     arrCopy[k] = 0;
                   }
@@ -1502,7 +1601,7 @@ export function hardenHydraRuntime(
                       (arrCopy as unknown as Record<string, unknown>)[metaKey] = wrapUntrustedCallback(
                         mv as (...a: unknown[]) => unknown,
                       );
-                    } else if (typeof mv === "number" || typeof mv === "string" || typeof mv === "boolean") {
+                    } else if (typeof mv === "number" || typeof mv === "boolean" || (metaKey === "_ease" && typeof mv === "string")) {
                       (arrCopy as unknown as Record<string, unknown>)[metaKey] = mv;
                     }
                   }
@@ -1517,6 +1616,16 @@ export function hardenHydraRuntime(
             if (typeof arg === "function") {
               clonedArgs[ai] = wrapUntrustedCallback(arg as (...a: unknown[]) => unknown);
               continue;
+            }
+            if (typeof arg === "string") {
+              throw new _TypeError("Hydra transform arguments cannot be raw GLSL strings.");
+            }
+            if (typeof arg === "number" && !_isFinite(arg)) {
+              clonedArgs[ai] = 0;
+              continue;
+            }
+            if (arg !== undefined && typeof arg !== "number" && typeof arg !== "boolean") {
+              throw new _TypeError("Hydra transform argument has unsupported type.");
             }
             clonedArgs[ai] = arg;
           }
@@ -1816,9 +1925,10 @@ export function hardenHydraRuntime(
       if (typeof trRec.type !== "string" || !(_ReflectApply(_SetHas, ALLOWED_HYDRA_FN_TYPES, [trRec.type]) as boolean)) {
         throw new _Error("Hydra _addMethod() transform type is invalid.");
       }
-      if (typeof trRec.glsl !== "string" || trRec.glsl.length > MAX_HYDRA_GLSL_CHARS * 4) {
-        throw new _RangeError("Hydra _addMethod() transform glsl exceeds safety limits.");
-      }
+      assertSafeHydraGlsl(trRec.glsl, "Hydra _addMethod() transform glsl", MAX_HYDRA_GLSL_CHARS * 4, {
+        allowLoops: false,
+        requireBalancedBody: true,
+      });
       if (trRec.name !== undefined && trRec.name !== method) {
         throw new _Error("Hydra _addMethod() transform name mismatch.");
       }
@@ -1845,11 +1955,8 @@ export function hardenHydraRuntime(
           }
           if (_ObjectHasOwn(inpRec, "default")) {
             const d = inpRec.default;
-            if (d !== undefined && typeof d !== "number" && typeof d !== "boolean" && typeof d !== "string") {
-              throw new _TypeError("Hydra _addMethod() input default must be a primitive value.");
-            }
-            if (typeof d === "string" && d.length > MAX_HYDRA_INPUT_DEFAULT_STR) {
-              throw new _RangeError(`Hydra _addMethod() input default exceeds ${MAX_HYDRA_INPUT_DEFAULT_STR} characters.`);
+            if (d !== undefined && typeof d !== "number" && typeof d !== "boolean") {
+              throw new _TypeError("Hydra _addMethod() input default must be a number or boolean.");
             }
           }
         }
@@ -1884,9 +1991,10 @@ export function hardenHydraRuntime(
       ) {
         throw new _RangeError(`Hydra setFunction() exceeds maximum ${MAX_HYDRA_CUSTOM_FUNCTIONS} custom functions.`);
       }
-      if (typeof glsl !== "string" || glsl.length > MAX_HYDRA_GLSL_CHARS) {
-        throw new _RangeError(`Hydra setFunction() glsl must be a string up to ${MAX_HYDRA_GLSL_CHARS} characters.`);
-      }
+      assertSafeHydraGlsl(glsl, "Hydra setFunction() glsl", MAX_HYDRA_GLSL_CHARS, {
+        allowLoops: false,
+        requireBalancedBody: true,
+      });
       const cleanInputs: Array<Record<string, unknown>> = [];
       if (rawInputs !== undefined) {
         if (!_isArray(rawInputs) || rawInputs.length > MAX_HYDRA_FUNCTION_INPUTS) {
@@ -1913,15 +2021,11 @@ export function hardenHydraRuntime(
           const cleanInput: Record<string, unknown> = { name: inputName, type: inputType };
           if (_ObjectHasOwn(inputRec, "default")) {
             const inputDefault = inputRec.default;
-            if (
-              typeof inputDefault !== "number" &&
-              typeof inputDefault !== "boolean" &&
-              typeof inputDefault !== "string"
-            ) {
-              throw new _TypeError("Hydra setFunction() input default must be a primitive value.");
+            if (typeof inputDefault !== "number" && typeof inputDefault !== "boolean") {
+              throw new _TypeError("Hydra setFunction() input default must be a number or boolean.");
             }
-            if (typeof inputDefault === "string" && inputDefault.length > MAX_HYDRA_INPUT_DEFAULT_STR) {
-              throw new _RangeError(`Hydra setFunction() input default exceeds ${MAX_HYDRA_INPUT_DEFAULT_STR} characters.`);
+            if (typeof inputDefault === "number" && !_isFinite(inputDefault) && inputType !== "sampler2D") {
+              throw new _RangeError("Hydra setFunction() numeric input default must be finite.");
             }
             cleanInput.default = inputDefault;
           }

@@ -38,14 +38,20 @@ export function createUpdates(
   }
 
   function finish(error?: Error) {
+    const shouldNotify = manual;
+    manual = false;
     state = "idle";
     setLabel(error ? "Retry Update…" : "Check for Updates…");
-    if (manual) void notify({
-      type: error ? "warning" : "info",
-      message: error ? "Couldn’t update OmniSynth" : "OmniSynth is up to date",
-      detail: error ? "Check your connection and run OmniSynth from Applications. Try again or choose Download Latest Release from the OmniSynth menu." : `You’re running ${version}.`,
-    });
-    manual = false;
+    if (shouldNotify && !prompting) {
+      prompting = true;
+      void notify({
+        type: error ? "warning" : "info",
+        message: error ? "Couldn’t update OmniSynth" : "OmniSynth is up to date",
+        detail: error ? "Check your connection and run OmniSynth from Applications. Try again or choose Download Latest Release from the OmniSynth menu." : `You’re running ${version}.`,
+      }).finally(() => {
+        prompting = false;
+      });
+    }
   }
 
   updater.on("error", finish);
@@ -66,6 +72,7 @@ export function createUpdates(
       if (userInitiated) void prompt();
       return;
     }
+    if (userInitiated && prompting) return;
     manual ||= userInitiated;
     if (state !== "idle") return;
     state = "checking";

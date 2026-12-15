@@ -859,6 +859,7 @@ async function loadBanks(banks: string[]): Promise<void> {
     else await loadBankSamples(url);
     _ReflectApply(_SetAdd, loadedBanks, [spec]);
     addedAny = true;
+    captureStrudelSoundMapBaseline(webaudio.soundMap as SuperdoughSoundMapLike, { updateBaselineOnly: true });
   }
   if (addedAny) {
     captureStrudelSoundMapBaseline(webaudio.soundMap as SuperdoughSoundMapLike, { updateBaselineOnly: true });

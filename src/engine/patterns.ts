@@ -215,7 +215,7 @@ export const Mutators = {
     const safeRotation = Number.isFinite(rotation) ? Math.trunc(rotation) : 0;
     const safeNote = typeof note === "string" && note.length > 0 ? note.slice(0, 32) : null;
     const safeDuration = typeof duration === "string" && duration.trim().length > 0 ? duration.slice(0, 16) : "16n";
-    const safeVelocity = Number.isFinite(velocity) ? Math.max(0.05, Math.min(1, velocity)) : 0.8;
+    const safeVelocity = Number.isFinite(velocity) ? Math.max(0, Math.min(1, velocity)) : 0.8;
     const pattern: Step[] = [];
     // Bresenham form: step 0 is always a hit, so E(3,8) is the tresillo x..x..x. and E(4,16) is four on the floor.
     for (let i = 0; i < safeTotal; i++) {

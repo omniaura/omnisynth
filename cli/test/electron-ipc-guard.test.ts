@@ -12856,6 +12856,12 @@ test("Pass 48: MP4 vide multi-entry stsd & tx3g VisualSampleEntry child scan, SV
         REUSED_FRAME_BLOCKED_OBSERVERS,
       } = await import(${JSON.stringify(frameSandboxUrl)});
       const { installGraphicsAllocationGuards } = await import(${JSON.stringify(graphicsUrl)});
+      // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+      // installUntrustedFrameSandbox() deletes globalThis.WebAssembly.
+      if (typeof fetch === "function") {
+        try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+      }
+      await new Promise((r) => setTimeout(r, 50));
 
       // Exact hydra/main.ts & strudel/main.ts init sequence:
       installUntrustedFrameSandbox({

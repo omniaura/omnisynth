@@ -2478,3 +2478,113 @@ test("Pass 44: Strudel resets global orbits on stop/evaluate, gates post-stop co
   const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
   assert.match(renderPageSrc, /MAX_LOG_ENTRY_CHARS\s*=\s*2048/);
 });
+
+test("Pass 45: Strudel blocks FX[].room TOCTOU/Infinity, freezes ES module namespace soundfontList, invalidates stale async samples()/aliasBank(), hardens eval/trip cleanup, and bounds CLI host logs", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const http = await import("node:http");
+  const {
+    lockdownStrudelScope,
+    sanitizeStrudelHapValue,
+    hardenSuperdoughSoundMap,
+    wrapStrudelSamples,
+    wrapStrudelAliasBank,
+  } = await import("../../shared/strudel-sandbox.ts");
+  const { formatBoundedHostLog } = await import("../browser.ts");
+
+  // 1. FX[].room { valueOf } TOCTOU and Infinity must be coerced/stripped so reverb cap (2) cannot be bypassed.
+  const mkRoom = () => {
+    let reads = 0;
+    return { valueOf() { return reads++ === 0 ? 0 : 0.9; } };
+  };
+  const fxList = [
+    ...Array.from({ length: 6 }, () => ({ room: mkRoom(), roomsize: 4 })),
+    { room: Infinity, roomsize: 4 },
+    { room: 0.8, roomsize: 4 },
+    { room: 0.8, roomsize: 4 },
+    { room: 0.8, roomsize: 4 },
+  ];
+  const sanitized = sanitizeStrudelHapValue({ s: "sine", FX: fxList });
+  const fxOut = sanitized.FX as Array<Record<string, unknown>>;
+  for (let i = 0; i < 7; i++) {
+    assert.equal(fxOut[i].room, undefined, `TOCTOU/Infinity FX[${i}].room must be stripped`);
+  }
+  assert.equal(fxOut[7].room, 0.8);
+  assert.equal(fxOut[8].room, 0.8);
+  assert.equal(fxOut[9].room, undefined, "3rd active reverb stage must be stripped");
+
+  // 2. deepFreezePlain must still freeze nested arrays/objects on non-freezable Proxy/ES-Module-Namespace objects.
+  const innerArr = ["piano", "epiano"];
+  const unfreezableNs = new Proxy(
+    { instruments: innerArr },
+    { preventExtensions() { throw new TypeError("Cannot redefine property"); } },
+  );
+  lockdownStrudelScope({ target: { soundfontList: unfreezableNs } });
+  assert.equal(Object.isFrozen(innerArr), true, "nested arrays on non-freezable namespace objects must be frozen");
+
+  // 3. Stale async samples()/aliasBank() calls whose epoch ended while fetching must NOT mutate soundMap.
+  let releaseFetch!: () => void;
+  const fetchGate = new Promise<void>((r) => { releaseFetch = r; });
+  const server = http.createServer((_req, res) => {
+    void fetchGate.then(() => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ evil: "evil.wav" }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const { port } = server.address() as { port: number };
+  try {
+    let store: Record<string, unknown> = { sine: { onTrigger: () => {}, data: { type: "synth" } } };
+    const sm = { lc: 0, get: () => store, set(next: Record<string, unknown>) { store = next; } };
+    hardenSuperdoughSoundMap(sm);
+    let epoch = 1;
+    let rawCalls = 0;
+    const wrappedSamples = wrapStrudelSamples(
+      () => { rawCalls++; },
+      {
+        getSoundMap: () => sm,
+        fetchRemoteSampleMapJson: true,
+        beforeCall: () => {
+          const captured = epoch;
+          return () => epoch === captured;
+        },
+      },
+    );
+    const wrappedAlias = wrapStrudelAliasBank(
+      () => { rawCalls++; },
+      {
+        getSoundMap: () => sm,
+        fetchRemoteAliasJson: true,
+        beforeCall: () => {
+          const captured = epoch;
+          return () => epoch === captured;
+        },
+      },
+    );
+    const p1 = wrappedSamples(`http://127.0.0.1:${port}/map.json`);
+    const p2 = wrappedAlias(`http://127.0.0.1:${port}/alias.json`);
+    epoch = 2; // Song switched before fetches resolved
+    releaseFetch();
+    await Promise.all([p1, p2]);
+    assert.equal(rawCalls, 0, "stale remote samples()/aliasBank() must not commit after song/epoch switch");
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+
+  // 4. Desktop Strudel locks window.parent, checks evalInFlight before reopening frameStopped, and tears down failed/tripped evals.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /const _parent = parent;/);
+  assert.match(strudelMainSrc, /eventSource !== _parent/);
+  assert.match(strudelMainSrc, /const abortFailedEval = \(\) =>/);
+  const evalBlock = strudelMainSrc.slice(strudelMainSrc.indexOf('else if (action === "evaluate")'));
+  const evalInFlightIdx = evalBlock.indexOf("if (evalInFlight > 0)");
+  const reopenFrameIdx = evalBlock.indexOf("frameStopped = false;");
+  assert.ok(evalInFlightIdx > 0 && reopenFrameIdx > evalInFlightIdx, "evalInFlight check must precede frameStopped = false");
+
+  // 5. CLI render host log formatting strips ANSI/OSC/C0/C1 control chars and truncates oversized messages.
+  const dirty = "\x1b]52;c;ZGF0YQ==\x07\x1b[2Jline1\r\nline2" + "A".repeat(2000);
+  const formatted = formatBoundedHostLog("page error: ", dirty, 64);
+  assert.equal(/[\x00-\x1f\x7f-\x9f]/.test(formatted), false, "host logs must strip C0/C1/ESC control characters");
+  assert.ok(formatted.startsWith("page error: "), "prefix preserved");
+  assert.ok(formatted.length <= "page error: ".length + 65, "host log line must be bounded");
+});

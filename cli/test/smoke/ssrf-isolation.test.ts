@@ -3029,8 +3029,20 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     const r3 = await evalStrudel(3, `s("sbd*1073741824").late(0.5).play()`);
     assert.equal(r3.ok, false, "runaway .play() pattern must be rejected");
     assert.equal(r3.state?.playing, false, "runaway .play() pattern must not start playback");
+    // Pass 45: Failed/rejected evaluation must keep frameStopped=true, blocking OfflineAudioContext creation until a new eval starts.
+    const postFailBlocked = await strudelFrame!.evaluate(() => {
+      try {
+        new OfflineAudioContext(1, 128, 44100);
+        return false;
+      } catch (err) {
+        return /disabled while no evaluation is active/i.test(String(err));
+      }
+    });
+    assert.equal(postFailBlocked, true, "failed evaluation must keep OfflineAudioContext creation disabled");
 
     // 4. Repeated 32x32 multi-bus AudioWorkletNode allocations must hit the cumulative 32M sample budget.
+    const r4 = await evalStrudel(4, "silence");
+    assert.equal(r4.ok, true, r4.error ?? "");
     for (let attempt = 0; attempt < 6; attempt++) {
       await cdp.send("HeapProfiler.collectGarbage");
       await new Promise((r) => setTimeout(r, 50));

@@ -1206,7 +1206,7 @@ const SVG_LENGTH_RE = /^\s*[+-]?(\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*(px|pt|pc|
 const SVG_NUM_TOKEN_RE = /[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/gi;
 const SVG_NUM_LIST_RE = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?(?:[\s,]+[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)*\s*$/i;
 const SVG_CSS_DISALLOWED_SIZE_PROP_RE =
-  /(?:^|[;{\s])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|font-size|font|zoom|filter|backdrop-filter|-webkit-filter|transform|scale)\s*:/i;
+  /(?:^|[;{}\s)/])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|aspect-ratio|contain-intrinsic-size|contain-intrinsic-width|contain-intrinsic-height|contain-intrinsic-block-size|contain-intrinsic-inline-size|font-size|font|zoom|filter|backdrop-filter|-webkit-filter|transform|scale)\s*:/i;
 
 const SVG_SMIL_ANIMATION_TAGS = new _Set<string>([
   "set",
@@ -1551,6 +1551,10 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       const MAX_SVG_AREA = MAX_SURFACE_DIM * MAX_SURFACE_DIM;
       let maxWPx: number | null = null;
       let maxHPx: number | null = null;
+      let fixedWPx: number | null = null;
+      let fixedHPx: number | null = null;
+      let hasPctW = false;
+      let hasPctH = false;
       const rawWidths = attrs.width;
       if (rawWidths) {
         for (let wi = 0; wi < rawWidths.length; wi++) {
@@ -1562,6 +1566,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             if (!_isFinite(wLen.value) || wLen.value > 400) {
               return { ok: false, reason: "SVG percentage width exceeds safety limit" };
             }
+            hasPctW = true;
             const pctPx = (wLen.value / 100) * MAX_SURFACE_DIM;
             maxWPx = maxWPx === null ? pctPx : _MathMax(maxWPx, pctPx);
           }
@@ -1570,6 +1575,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
               return { ok: false, reason: `SVG dimensions exceed maximum surface dimension (${MAX_SVG_SINGLE_DIM})` };
             }
             maxWPx = maxWPx === null ? wLen.value : _MathMax(maxWPx, wLen.value);
+            fixedWPx = fixedWPx === null ? wLen.value : _MathMax(fixedWPx, wLen.value);
           }
         }
       }
@@ -1584,6 +1590,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             if (!_isFinite(hLen.value) || hLen.value > 400) {
               return { ok: false, reason: "SVG percentage height exceeds safety limit" };
             }
+            hasPctH = true;
             const pctPx = (hLen.value / 100) * MAX_SURFACE_DIM;
             maxHPx = maxHPx === null ? pctPx : _MathMax(maxHPx, pctPx);
           }
@@ -1592,6 +1599,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
               return { ok: false, reason: `SVG dimensions exceed maximum surface dimension (${MAX_SVG_SINGLE_DIM})` };
             }
             maxHPx = maxHPx === null ? hLen.value : _MathMax(maxHPx, hLen.value);
+            fixedHPx = fixedHPx === null ? hLen.value : _MathMax(fixedHPx, hLen.value);
           }
         }
       }
@@ -1611,13 +1619,16 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             if (!_isFinite(vbW) || !_isFinite(vbH) || vbW > MAX_SVG_SINGLE_DIM * 4 || vbH > MAX_SVG_SINGLE_DIM * 4) {
               return { ok: false, reason: "SVG viewBox exceeds maximum surface dimension" };
             }
-            if ((maxWPx === null || maxHPx === null) && (vbW > MAX_SVG_SINGLE_DIM || vbH > MAX_SVG_SINGLE_DIM || vbW * vbH > MAX_SVG_AREA)) {
+            const widthUnfixed = fixedWPx === null || hasPctW;
+            const heightUnfixed = fixedHPx === null || hasPctH;
+            if ((widthUnfixed || heightUnfixed) && (vbW > MAX_SVG_SINGLE_DIM || vbH > MAX_SVG_SINGLE_DIM || vbW * vbH > MAX_SVG_AREA)) {
               return { ok: false, reason: "SVG viewBox pixel area exceeds maximum surface limit" };
             }
             // When one `<svg>` axis is omitted or `auto`/`%`, Blink derives it via `viewBox` aspect
-            // ratio (`known * vbOther / vbKnown`), so a skewed ratio like `width="8000" viewBox="0 0 1 10"`
-            // resolves to 8000 x 80000 (640M px). Validate the aspect-ratio-resolved pair as well.
-            if (maxWPx !== null && maxHPx === null) {
+            // ratio (`known * vbOther / vbKnown`), so a skewed ratio like `width="8000" height="1%" viewBox="0 0 1 10"`
+            // or `width="400%" viewBox="0 0 1 1000"` resolves past MAX_SVG_SINGLE_DIM / MAX_SVG_AREA.
+            // Use the bounded resolved axis (`maxWPx`/`maxHPx`, covering both fixed px and `%` widths/heights).
+            if (maxWPx !== null && heightUnfixed) {
               if (vbW <= 0 && vbH > 0) {
                 return { ok: false, reason: "SVG viewBox has degenerate zero width with positive height" };
               }
@@ -1627,7 +1638,8 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
                   return { ok: false, reason: "SVG viewBox-derived dimensions exceed maximum surface limit" };
                 }
               }
-            } else if (maxHPx !== null && maxWPx === null) {
+            }
+            if (maxHPx !== null && widthUnfixed) {
               if (vbH <= 0 && vbW > 0) {
                 return { ok: false, reason: "SVG viewBox has degenerate zero height with positive width" };
               }
@@ -8953,11 +8965,31 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       });
     }
   }
+  const wrapCanvas2dFilter = (proto: object, label: string): void => {
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, "filter");
+    if (!desc || desc.configurable === false || typeof desc.set !== "function") return;
+    const origGet = desc.get;
+    const origSet = desc.set;
+    _ObjectDefineProperty(proto, "filter", {
+      configurable: false,
+      enumerable: desc.enumerable ?? true,
+      get(this: unknown) {
+        return typeof origGet === "function" ? _ReflectApply(origGet, this, []) : undefined;
+      },
+      set(this: unknown, value: unknown) {
+        const valStr = value == null ? "" : _String(value);
+        assertSafeCssDataImages(valStr, `${label}.filter`, maxDim);
+        _ReflectApply(origSet, this, [valStr]);
+      },
+    });
+  };
   if (typeof CanvasRenderingContext2D !== "undefined") {
     wrapPathBuilderMethods(CanvasRenderingContext2D.prototype, "CanvasRenderingContext2D", true);
+    wrapCanvas2dFilter(CanvasRenderingContext2D.prototype, "CanvasRenderingContext2D");
   }
   if (typeof OffscreenCanvasRenderingContext2D !== "undefined") {
     wrapPathBuilderMethods(OffscreenCanvasRenderingContext2D.prototype, "OffscreenCanvasRenderingContext2D", true);
+    wrapCanvas2dFilter(OffscreenCanvasRenderingContext2D.prototype, "OffscreenCanvasRenderingContext2D");
   }
 
   // --- WebGL1 & WebGL2 GPU texture, renderbuffer, and buffer allocation caps ---

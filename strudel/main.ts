@@ -108,7 +108,22 @@ const _PageTransitionPersistedGet =
   typeof PageTransitionEvent !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(PageTransitionEvent.prototype, "persisted")?.get
     : undefined;
-const _postMessage = parent.postMessage.bind(parent);
+const _parent = parent;
+const _postMessage = _parent.postMessage.bind(_parent);
+// Lock [Replaceable] window.parent so untrusted Strudel code cannot shadow it with a getter
+// that executes on every parent control message across song evaluations.
+try {
+  const parentDesc = _ObjectGetOwnPropertyDescriptor(window, "parent");
+  if (!parentDesc || parentDesc.configurable !== false) {
+    _ObjectDefineProperty(window, "parent", {
+      configurable: false,
+      enumerable: parentDesc?.enumerable ?? true,
+      get: () => _parent,
+    });
+  }
+} catch {
+  /* ignore if host prevents redefining window.parent */
+}
 // Unguessable per-frame capability token generated before any untrusted Strudel code runs.
 // Authenticates frame -> parent replies, meter updates, and disposal acks.
 const FRAME_TOKEN = (() => {
@@ -363,8 +378,10 @@ function guardLivePattern(pattern: Pattern): Pattern {
   const trip = (msg: string): Hap[] => {
     if (tripped) return [];
     tripped = true;
+    frameStopped = true;
     playing = false;
     error = msg;
+    clearEvalEffects(evalInFlight > 0 ? "prior-only" : "all");
     message({ type: "meter", rms: 0, bands: [0, 0, 0, 0], ...state() });
     // Defer hush() until after zyklus's synchronous `while (phase < lookahead)` tick exits;
     // calling clock.stop() synchronously resets `phase = 0` mid-loop and hangs the frame.
@@ -375,6 +392,12 @@ function guardLivePattern(pattern: Pattern): Pattern {
       } catch {
         /* ignore hush failure during safety trip */
       }
+      try {
+        resetGlobalEffects();
+      } catch {
+        /* ignore */
+      }
+      resetStrudelSoundMapToBaseline(capturedSoundMap);
     }, 0);
     return [];
   };
@@ -873,6 +896,9 @@ const initialization = initializationRaw.then(async (repl) => {
           throw new _Error(`too many samples() calls (limit ${MAX_STRUDEL_LOADER_CALLS_PER_EVAL})`);
         }
         loaderCallsInEval++;
+        const callEpoch = evalEpoch;
+        const callGen = generation;
+        return () => !frameStopped && evalEpoch === callEpoch && generation === callGen;
       },
     });
     _ObjectDefineProperty(globalThis, "samples", {
@@ -897,6 +923,9 @@ const initialization = initializationRaw.then(async (repl) => {
           throw new _Error(`too many aliasBank() calls (limit ${MAX_STRUDEL_LOADER_CALLS_PER_EVAL})`);
         }
         loaderCallsInEval++;
+        const callEpoch = evalEpoch;
+        const callGen = generation;
+        return () => !frameStopped && evalEpoch === callEpoch && generation === callGen;
       },
     });
     _ObjectDefineProperty(globalThis, "aliasBank", {
@@ -1113,7 +1142,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
     | null
     | undefined;
   if (
-    eventSource !== parent ||
+    eventSource !== _parent ||
     !(_ReflectApply(_SetHas, TRUSTED_PARENTS, [eventOrigin]) as boolean) ||
     eventData?.channel !== "omnisynth-strudel"
   ) {
@@ -1152,6 +1181,11 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
     } else if (action === "evaluate") {
       if (typeof code !== "string" || !code.trim() || code.length > 32000) throw new Error("Use 1–32,000 characters of Strudel code.");
       if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
+      // Check evalInFlight BEFORE reopening frameStopped / clearing settlingEvalEpoch so a
+      // rejected evaluate cannot re-enable callbacks/AudioContexts for a still-settling timed-out eval.
+      if (evalInFlight > 0) {
+        throw new PatternSafetyError("Previous pattern evaluation timed out and is still settling.");
+      }
       error = null;
       frameStopped = false;
       // Stop any running scheduler, clear timers/listeners from earlier evaluations, reset global
@@ -1170,6 +1204,18 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       if (capturedSetMaxPolyphony) {
         _ReflectApply(capturedSetMaxPolyphony, undefined, [currentMaxPolyphony]);
       }
+      const abortFailedEval = () => {
+        if (ticket === generation) {
+          frameStopped = true;
+          clearEvalEffects(evalInFlight > 0 ? "prior-only" : "all");
+          tempoOverride = prevTempoOverride;
+          setHostCps(tempoOverride ?? sourceCps);
+        }
+        hush();
+        try { resetGlobalEffects(); } catch { /* ignore */ }
+        resetStrudelSoundMapToBaseline(capturedSoundMap);
+        playing = false;
+      };
       await getAudioContext().resume();
       if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
       if (evalInFlight > 0) {
@@ -1198,12 +1244,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
           }),
         ])) as Pattern | undefined;
       } catch (err) {
-        if (ticket === generation) {
-          tempoOverride = prevTempoOverride;
-          setHostCps(tempoOverride ?? sourceCps);
-        }
-        hush();
-        playing = false;
+        abortFailedEval();
         throw err;
       } finally {
         if (evalTimer !== undefined) _clearTimeout(evalTimer);
@@ -1216,25 +1257,18 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       if (lastRejectedCps !== null) {
         const badCps = lastRejectedCps;
         lastRejectedCps = null;
-        tempoOverride = prevTempoOverride;
-        setHostCps(tempoOverride ?? sourceCps);
-        hush();
-        playing = false;
+        abortFailedEval();
         throw new _Error(`Pattern tempo exceeds safety limit (cps=${badCps}; maximum ${MAX_STRUDEL_CPS} cps).`);
       }
       if (error || !guardedPattern || guardedPattern !== pattern || typeof guardedPattern.queryArc !== "function") {
-        tempoOverride = prevTempoOverride;
-        setHostCps(tempoOverride ?? sourceCps);
-        hush();
-        playing = false;
+        abortFailedEval();
         throw new _Error(error || "Code did not produce a Strudel pattern.");
       }
       const nextSourceCps = replHandle?.scheduler.cps ?? 0.5;
       let nextTempoOverride: number | undefined;
       if (cps !== undefined) {
         if (!validTempo(cps)) {
-          tempoOverride = prevTempoOverride;
-          setHostCps(tempoOverride ?? sourceCps);
+          abortFailedEval();
           throw new _Error("Strudel tempo is outside the scheduler limits.");
         }
         nextTempoOverride = cps;
@@ -1243,10 +1277,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       try {
         haps = queryBounded(guardedPattern, nextTempoOverride ?? nextSourceCps, nextTempoOverride);
       } catch (err) {
-        tempoOverride = prevTempoOverride;
-        setHostCps(tempoOverride ?? sourceCps);
-        hush();
-        playing = false;
+        abortFailedEval();
         throw err;
       }
       if (ticket !== generation) {
@@ -1258,7 +1289,14 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       sourceCps = nextSourceCps;
       tempoOverride = nextTempoOverride;
       setHostCps(tempoOverride ?? sourceCps);
-      if (replHandle) await replHandle.start();
+      if (replHandle) {
+        try {
+          await replHandle.start();
+        } catch (err) {
+          abortFailedEval();
+          throw err;
+        }
+      }
       if (ticket !== generation) { hush(); playing = false; message({ type: "reply", id, ok: false, error: "Superseded by a newer transport command." }); return; }
       events = haps.length;
       message({ type: "reply", id, ok: true, state: { ...state(), sourceCps } });

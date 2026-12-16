@@ -19,7 +19,7 @@ import {
   DEFAULT_SESSION_MAX_REQUESTS,
 } from "../shared/net.ts";
 import { cachedFetch, MAX_CACHE_STATS_ENTRIES, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
-import { ensureRenderPage, initScript, isAllowedRenderNavUrl, registerRenderPageToken, revokeRenderPageToken, serve, type HostOptions, type RenderHost, type RenderPage } from "./browser.ts";
+import { ensureRenderPage, formatBoundedHostLog, initScript, isAllowedRenderNavUrl, registerRenderPageToken, revokeRenderPageToken, serve, type HostOptions, type RenderHost, type RenderPage } from "./browser.ts";
 
 const ALLOWED_RENDER_REQUEST_SCHEMES = new Set(["http:", "https:", "data:", "blob:", "about:"]);
 
@@ -195,9 +195,14 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
         teardownOnNav();
       }
     });
+    let pageErrorLogs = 0;
     win.webContents.on("console-message", (event) => {
       const e = event as unknown as { level?: string; message?: string };
-      if (e.level === "error") log(`page error: ${e.message ?? ""}`);
+      if (e.level === "error") {
+        if (pageErrorLogs >= 50) return;
+        pageErrorLogs++;
+        log(formatBoundedHostLog("page error: ", e.message ?? ""));
+      }
     });
     await win.loadURL(`${origin}/index.html`);
     initialLoadCompleted = true;

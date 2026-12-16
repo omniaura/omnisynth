@@ -57,7 +57,7 @@ test("the hydra frame has no privileged surface and checks who is talking", () =
     assert.doesNotMatch(text, /\brequire\s*\(/, `${name}: no require()`);
   }
   assert.match(src, /!isTrustedEvent\(event\)/, "rejects synthetic MessageEvent dispatch");
-  assert.match(src, /eventSource\s*!==\s*parent/);
+  assert.match(src, /eventSource\s*!==\s*_parent/);
   assert.match(src, /_MessageEventOriginGet/, "reads sender origin via primordial MessageEvent.prototype.origin getter");
   assert.match(src, /_MessageEventSourceGet/, "reads sender source via primordial MessageEvent.prototype.source getter");
   assert.match(src, /_MessageEventDataGet/, "reads message payload via primordial MessageEvent.prototype.data getter");
@@ -1939,4 +1939,110 @@ test("Pass 40: Hydra setFunction blocks prototype-chain setter escape leaking hy
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
   assert.equal(run.status, 0, `Hydra Pass 40 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /HYDRA_PASS40_OK/);
+});
+
+test("Pass 45: Hydra blocks setFunction redefinition shader explosion, prices built-ins, validates s0.src/tick, locks window.parent, and restores hostStyleNode", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const hydraHardeningUrl = pathToFileURL(join(ROOT, "hydra/hardening.ts")).href;
+  const genFactoryUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href;
+  const outputUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href;
+  const sourceUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import { hardenHydraRuntime } from ${JSON.stringify(hydraHardeningUrl)};
+    import GeneratorFactory from ${JSON.stringify(genFactoryUrl)};
+    import Output from ${JSON.stringify(outputUrl)};
+    import HydraSource from ${JSON.stringify(sourceUrl)};
+
+    const resizeCalls = [];
+    const subimageCalls = [];
+    const fakeRegl = Object.assign((cfg) => {
+      const drawFn = () => {};
+      drawFn._cfg = cfg;
+      return drawFn;
+    }, {
+      framebuffer: () => ({ destroy() {}, color: [{ destroy() {}, subimage() {} }] }),
+      buffer: () => ({ destroy() {}, subdata() {} }),
+      texture: () => ({
+        width: 1,
+        height: 1,
+        destroy() {},
+        resize(w, h) { resizeCalls.push([w, h]); this.width = w; this.height = h; },
+        subimage(src) { subimageCalls.push(src); },
+      }),
+      prop: (k) => ({ prop: k }),
+      this: (k) => ({ this: k }),
+      destroy() {}, frame() {}, on() {},
+    });
+    const fakeCanvas = { width: 64, height: 64 };
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const synth = {
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      render() {}, hush() {}, update: () => {}, afterUpdate: () => {},
+    };
+    const gen = new GeneratorFactory({
+      defaultOutput: outputs[0],
+      defaultUniforms: { time: fakeRegl.prop("time"), resolution: fakeRegl.prop("resolution") },
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    hydraObj.generator = gen;
+    hydraObj.synth = synth;
+    synth.setFunction = gen.setFunction.bind(gen);
+    const { resetSketch } = hardenHydraRuntime(hydraObj, synth);
+
+    // 1. Stale-transform redefinition shader explosion must be blocked: redefining f0 invalidates
+    //    previously captured transform objects in chain c so c.out(o0) rejects them.
+    synth.setFunction({
+      name: "f0",
+      type: "color",
+      inputs: [],
+      glsl: "vec4 x=_c0; x+=voronoi(_st,5.,0.); x+=voronoi(_st,5.,0.); return x;",
+    });
+    const staleChain = gen.generators.solid().f0();
+    synth.setFunction({ name: "f0", type: "color", inputs: [], glsl: "return _c0;" });
+    assert.throws(() => staleChain.out(synth.o0), /registered via built-ins or setFunction/i);
+
+    // 2. Uncosted Hydra built-ins (prev, osc, shape, exp2, etc.) now carry non-zero costs and
+    //    cannot fan out past MAX_HYDRA_CUSTOM_BUILTIN_COST.
+    assert.throws(() => {
+      synth.setFunction({
+        name: "prevFlood",
+        type: "color",
+        inputs: [],
+        glsl: "vec4 x=_c0;" + "x+=prev(_st);".repeat(40) + "return x;",
+      });
+    }, /operation cost exceeds limit/i);
+
+    // 3. s0.src setter must reject cyclic arrays, primitives, and NDArray descriptors just like s0.init().
+    const cyclic = [];
+    cyclic.push(cyclic);
+    assert.throws(() => { synth.s0.src = cyclic; }, /TypedArray|canvas/i);
+    assert.throws(() => { synth.s0.src = { data: [0], shape: [8192, 8192, 4], stride: [0, 0, 0] }; }, /NDArray|mipmap/i);
+    assert.throws(() => { synth.s0.src = new Uint8Array(65 * 1024 * 1024); }, /maximum texture byte limit/i);
+    assert.equal(subimageCalls.length, 0);
+
+    // 4. s0.tick() clamps oversized source dimensions to MAX_HYDRA_SOURCE_DIM (4096).
+    synth.s0.src = { width: 99999, height: 88888 };
+    synth.s0.dynamic = true;
+    synth.s0.tick();
+    assert.deepEqual(resizeCalls[resizeCalls.length - 1], [4096, 4096]);
+
+    resetSketch();
+    console.log("HYDRA_PASS45_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 45 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS45_OK/);
+
+  // 5. hydra/main.ts captures & locks window.parent, reads innerWidth/innerHeight via captured getters,
+  //    and restores hostStyleNode text/disabled/media and hidden/class attributes across resets.
+  const hydraMainSrc = read("hydra/main.ts");
+  assert.match(hydraMainSrc, /const _parent = parent;/);
+  assert.match(hydraMainSrc, /_ObjectDefineProperty\(window, "parent"/);
+  assert.match(hydraMainSrc, /hostStyleInitialText/);
+  assert.match(hydraMainSrc, /for \(const attr of \["style", "hidden", "class"\] as const\)/);
 });

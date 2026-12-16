@@ -79,10 +79,43 @@ const _MessageEventDataGet =
 const _NodeAppendChild = typeof Node !== "undefined" ? Node.prototype.appendChild : undefined;
 const _NodeIsConnectedGet =
   typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "isConnected")?.get : undefined;
+const _NodeTextContentDesc =
+  typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "textContent") : undefined;
+const _NodeTextContentGet = _NodeTextContentDesc?.get;
+const _NodeTextContentSet = _NodeTextContentDesc?.set;
 const _ElementRemoveAttribute = typeof Element !== "undefined" ? Element.prototype.removeAttribute : undefined;
+const _StyleDisabledSet =
+  typeof HTMLStyleElement !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(HTMLStyleElement.prototype, "disabled")?.set
+    : undefined;
+const _StyleMediaSet =
+  typeof HTMLStyleElement !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(HTMLStyleElement.prototype, "media")?.set
+    : undefined;
+const _WindowInnerWidthGet =
+  _ObjectGetOwnPropertyDescriptor(window, "innerWidth")?.get ??
+  (typeof Window !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Window.prototype, "innerWidth")?.get : undefined);
+const _WindowInnerHeightGet =
+  _ObjectGetOwnPropertyDescriptor(window, "innerHeight")?.get ??
+  (typeof Window !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Window.prototype, "innerHeight")?.get : undefined);
 const _EventTargetAddListener =
   typeof EventTarget !== "undefined" ? EventTarget.prototype.addEventListener : undefined;
-const _postMessage = parent.postMessage.bind(parent);
+const _parent = parent;
+const _postMessage = _parent.postMessage.bind(_parent);
+// Lock [Replaceable] window.parent so untrusted sketches cannot shadow it with a getter
+// that executes on every 30 Hz audio postMessage across sketch resets.
+try {
+  const parentDesc = _ObjectGetOwnPropertyDescriptor(window, "parent");
+  if (!parentDesc || parentDesc.configurable !== false) {
+    _ObjectDefineProperty(window, "parent", {
+      configurable: false,
+      enumerable: parentDesc?.enumerable ?? true,
+      get: () => _parent,
+    });
+  }
+} catch {
+  /* ignore if host prevents redefining window.parent */
+}
 // Unguessable per-frame capability token generated before any untrusted Hydra sketch runs.
 // Authenticates frame -> parent control messages so untrusted sketches cannot spoof `ready` or `result`.
 const FRAME_TOKEN = (() => {
@@ -140,8 +173,23 @@ interface HydraSynth {
   hush: () => void;
 }
 
+const hostDocEl = document.documentElement;
+const hostHead = document.head;
+const hostBody = document.body;
 const canvas = document.getElementById("hydra") as HTMLCanvasElement;
-const hostStyleNode = document.head?.querySelector("style") ?? null;
+const hostStyleNode = hostHead?.querySelector("style") ?? null;
+const hostStyleInitialText =
+  hostStyleNode && _NodeTextContentGet
+    ? (_ReflectApply(_NodeTextContentGet, hostStyleNode, []) as string)
+    : (hostStyleNode?.textContent ?? "");
+const readInnerWidth = (): number =>
+  typeof _WindowInnerWidthGet === "function"
+    ? (_ReflectApply(_WindowInnerWidthGet, window, []) as number)
+    : window.innerWidth;
+const readInnerHeight = (): number =>
+  typeof _WindowInnerHeightGet === "function"
+    ? (_ReflectApply(_WindowInnerHeightGet, window, []) as number)
+    : window.innerHeight;
 // Filter synthetic (untrusted) `webglcontextlost`/`webglcontextrestored` events on `#hydra` before
 // `new Hydra(...)` initializes `regl`, so an untrusted sketch cannot call
 // `canvas.dispatchEvent(new Event("webglcontextlost"))` to permanently brick subsequent sketches
@@ -291,27 +339,40 @@ const hostSetResolution =
     : null;
 const restoreHydraSurface = (): void => {
   try {
-    if (hostStyleNode && document.head && _NodeAppendChild) {
+    if (hostStyleNode && hostHead && _NodeAppendChild) {
       const styleConnected = _NodeIsConnectedGet ? Boolean(_ReflectApply(_NodeIsConnectedGet, hostStyleNode, [])) : hostStyleNode.isConnected;
-      if (!styleConnected) _ReflectApply(_NodeAppendChild, document.head, [hostStyleNode]);
+      if (!styleConnected) _ReflectApply(_NodeAppendChild, hostHead, [hostStyleNode]);
+      if (_NodeTextContentGet && _NodeTextContentSet) {
+        if (_ReflectApply(_NodeTextContentGet, hostStyleNode, []) !== hostStyleInitialText) {
+          _ReflectApply(_NodeTextContentSet, hostStyleNode, [hostStyleInitialText]);
+        }
+      }
+      if (_StyleDisabledSet) {
+        try { _ReflectApply(_StyleDisabledSet, hostStyleNode, [false]); } catch { /* ignore */ }
+      }
+      if (_StyleMediaSet) {
+        try { _ReflectApply(_StyleMediaSet, hostStyleNode, [""]); } catch { /* ignore */ }
+      }
     }
-    if (canvas && document.body && _NodeAppendChild) {
+    if (canvas && hostBody && _NodeAppendChild) {
       const canvasConnected = _NodeIsConnectedGet ? Boolean(_ReflectApply(_NodeIsConnectedGet, canvas, [])) : canvas.isConnected;
-      if (!canvasConnected) _ReflectApply(_NodeAppendChild, document.body, [canvas]);
+      if (!canvasConnected) _ReflectApply(_NodeAppendChild, hostBody, [canvas]);
     }
     if (_ElementRemoveAttribute) {
-      for (const el of [document.documentElement, document.body, canvas]) {
+      for (const el of [hostDocEl, hostBody, canvas]) {
         if (el) {
-          try {
-            _ReflectApply(_ElementRemoveAttribute, el, ["style"]);
-          } catch {
-            /* ignore */
+          for (const attr of ["style", "hidden", "class"] as const) {
+            try {
+              _ReflectApply(_ElementRemoveAttribute, el, [attr]);
+            } catch {
+              /* ignore */
+            }
           }
         }
       }
     }
-    const w = capDim(window.innerWidth, 1);
-    const h = capDim(window.innerHeight, 1);
+    const w = capDim(readInnerWidth(), 1);
+    const h = capDim(readInnerHeight(), 1);
     canvas.width = w;
     canvas.height = h;
     hostSetResolution?.(w, h);
@@ -413,7 +474,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
     | null
     | undefined;
   if (
-    eventSource !== parent ||
+    eventSource !== _parent ||
     !(_ReflectApply(_SetHas, TRUSTED_PARENTS, [eventOrigin]) as boolean) ||
     eventData?.channel !== CHANNEL
   ) {

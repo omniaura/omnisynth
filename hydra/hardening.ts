@@ -29,6 +29,9 @@ const _MapHas = Map.prototype.has;
 const _MapClear = Map.prototype.clear;
 const _MapEntries = Map.prototype.entries;
 const _MapIterNext = (_ObjectGetPrototypeOf(new _Map().entries()) as { next: () => IteratorResult<[unknown, unknown]> }).next;
+const _MathFloor = Math.floor;
+const _MathMax = Math.max;
+const _MathMin = Math.min;
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
 const _WeakMapSet = WeakMap.prototype.set;
@@ -51,25 +54,295 @@ const HYDRA_BLOCKED_GLSL_LOOP_WORDS = new _Set(["for", "while", "do"]);
 const MAX_HYDRA_CUSTOM_CALL_WEIGHT = 32;
 const MAX_HYDRA_CUSTOM_BUILTIN_COST = 96;
 const MAX_HYDRA_RENDER_SHADER_COST = 4096;
-// Static per-invocation cost weights for expensive built-in GLSL helpers (Hydra's 3D simplex
-// `_noise`, nested-loop `voronoi`, texture fetches, and transcendental math) so loop-free
-// custom functions cannot fan out millions of heavy operations per pixel per frame.
+// Static per-invocation cost weights for built-in GLSL helpers (Hydra's 3D simplex
+// `_noise`, nested-loop `voronoi`, texture fetches, Hydra shader helpers, and GLSL ES
+// transcendental/vector math) so loop-free custom functions cannot fan out millions of
+// heavy operations per pixel per frame. Any non-constructor function call not listed here
+// defaults to cost 1 (never 0).
 const HYDRA_BUILTIN_GLSL_COSTS = new _Map<string, number>([
   ["voronoi", 24],
   ["_noise", 16],
   ["noise", 16],
   ["texture2D", 4],
+  ["texture2DProj", 4],
+  ["texture2DLodEXT", 4],
+  ["textureCube", 4],
   ["texture", 4],
+  ["prev", 4],
+  ["src", 4],
+  ["osc", 4],
+  ["shape", 4],
+  ["kaleid", 4],
+  ["kaleidoscope", 4],
+  ["posterize", 4],
+  ["rotate", 3],
+  ["modulate", 4],
+  ["modulateScale", 4],
+  ["modulateRotate", 6],
+  ["modulateRepeat", 4],
+  ["modulateRepeatX", 4],
+  ["modulateRepeatY", 4],
+  ["modulateKaleid", 6],
+  ["modulateScrollX", 4],
+  ["modulateScrollY", 4],
+  ["modulateHue", 8],
+  ["modulatePixelate", 4],
+  ["pixelate", 2],
+  ["repeat", 2],
+  ["repeatX", 2],
+  ["repeatY", 2],
+  ["scroll", 2],
+  ["scrollX", 2],
+  ["scrollY", 2],
+  ["scale", 2],
+  ["gradient", 2],
+  ["solid", 1],
+  ["hue", 4],
+  ["colorama", 4],
+  ["saturate", 2],
+  ["luma", 2],
+  ["mask", 2],
+  ["_rgbToHsv", 3],
+  ["_hsvToRgb", 3],
+  ["_luminance", 1],
   ["pow", 2],
   ["sin", 1],
   ["cos", 1],
   ["tan", 1],
+  ["asin", 2],
+  ["acos", 2],
   ["atan", 2],
+  ["sinh", 2],
+  ["cosh", 2],
+  ["tanh", 2],
   ["exp", 2],
+  ["exp2", 2],
   ["log", 2],
+  ["log2", 2],
   ["sqrt", 1],
   ["inversesqrt", 1],
+  ["normalize", 2],
+  ["length", 2],
+  ["distance", 2],
+  ["refract", 3],
+  ["reflect", 2],
+  ["dFdx", 2],
+  ["dFdy", 2],
+  ["fwidth", 2],
 ]);
+const GLSL_ZERO_COST_CALL_IDENTIFIERS = new _Set<string>([
+  "if",
+  "else",
+  "switch",
+  "return",
+  "vec2",
+  "vec3",
+  "vec4",
+  "ivec2",
+  "ivec3",
+  "ivec4",
+  "bvec2",
+  "bvec3",
+  "bvec4",
+  "mat2",
+  "mat3",
+  "mat4",
+  "float",
+  "int",
+  "bool",
+  "sampler2D",
+  "samplerCube",
+]);
+const getBuiltinGlslCallCost = (callee: string): number => {
+  const known = _ReflectApply(_MapGet, HYDRA_BUILTIN_GLSL_COSTS, [callee]) as number | undefined;
+  if (known !== undefined) return known;
+  if (_ReflectApply(_SetHas, GLSL_ZERO_COST_CALL_IDENTIFIERS, [callee]) as boolean) return 0;
+  return 1;
+};
+
+/**
+ * Parse top-level GLSL function definitions in an emitted fragment shader (`frag`) and compute
+ * the true expanded per-pixel call cost of `main()` directly from the emitted bodies (closing
+ * any discrepancy between mutable JS-side cost maps and actual emitted shader code).
+ */
+function assertSafeRenderFragCost(frag: string): void {
+  const len = frag.length;
+  const isIdentStart = (c: number) =>
+    (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f;
+  const isIdentCont = (c: number) => isIdentStart(c) || (c >= 0x30 && c <= 0x39);
+  const isWs = (c: number) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0c || c === 0x0b;
+  const skipWsAndComments = (pos: number): number => {
+    let p = pos;
+    while (p < len) {
+      const ch = _ReflectApply(_StringCharCodeAt, frag, [p]) as number;
+      if (isWs(ch)) { p++; continue; }
+      if (ch === 0x2f && p + 1 < len) {
+        const nxt = _ReflectApply(_StringCharCodeAt, frag, [p + 1]) as number;
+        if (nxt === 0x2f) {
+          p += 2;
+          while (p < len) {
+            const lc = _ReflectApply(_StringCharCodeAt, frag, [p]) as number;
+            if (lc === 0x0a || lc === 0x0d) break;
+            p++;
+          }
+          continue;
+        }
+        if (nxt === 0x2a) {
+          p += 2;
+          while (p + 1 < len) {
+            if (
+              (_ReflectApply(_StringCharCodeAt, frag, [p]) as number) === 0x2a &&
+              (_ReflectApply(_StringCharCodeAt, frag, [p + 1]) as number) === 0x2f
+            ) {
+              p += 2;
+              break;
+            }
+            p++;
+          }
+          continue;
+        }
+      }
+      break;
+    }
+    return p;
+  };
+  const scanBodyCalls = (bodyStart: number, bodyEnd: number): Map<string, number> => {
+    const counts = new _Map<string, number>();
+    let p = bodyStart;
+    while (p < bodyEnd) {
+      p = skipWsAndComments(p);
+      if (p >= bodyEnd) break;
+      const ch = _ReflectApply(_StringCharCodeAt, frag, [p]) as number;
+      if (isIdentStart(ch)) {
+        const s = p;
+        p++;
+        while (p < bodyEnd && isIdentCont(_ReflectApply(_StringCharCodeAt, frag, [p]) as number)) p++;
+        const word = _ReflectApply(_StringSlice, frag, [s, p]) as string;
+        const after = skipWsAndComments(p);
+        if (after < bodyEnd && (_ReflectApply(_StringCharCodeAt, frag, [after]) as number) === 0x28 /* ( */) {
+          const prev = (_ReflectApply(_MapGet, counts, [word]) as number | undefined) ?? 0;
+          _ReflectApply(_MapSet, counts, [word, prev + 1]);
+        }
+        continue;
+      }
+      p++;
+    }
+    return counts;
+  };
+
+  const fnBodies = new _Map<string, Map<string, number>>();
+  let i = 0;
+  let lastWord = "";
+  let prevWord = "";
+  while (i < len) {
+    i = skipWsAndComments(i);
+    if (i >= len) break;
+    const ch = _ReflectApply(_StringCharCodeAt, frag, [i]) as number;
+    if (isIdentStart(ch)) {
+      const s = i;
+      i++;
+      while (i < len && isIdentCont(_ReflectApply(_StringCharCodeAt, frag, [i]) as number)) i++;
+      prevWord = lastWord;
+      lastWord = _ReflectApply(_StringSlice, frag, [s, i]) as string;
+      continue;
+    }
+    if (ch === 0x28 /* ( */ && lastWord && prevWord) {
+      // Skip parameter list `(...)`
+      let depth = 1;
+      let p = i + 1;
+      while (p < len && depth > 0) {
+        p = skipWsAndComments(p);
+        if (p >= len) break;
+        const pc = _ReflectApply(_StringCharCodeAt, frag, [p]) as number;
+        if (pc === 0x28) depth++;
+        else if (pc === 0x29) depth--;
+        p++;
+      }
+      const afterParams = skipWsAndComments(p);
+      if (afterParams < len && (_ReflectApply(_StringCharCodeAt, frag, [afterParams]) as number) === 0x7b /* { */) {
+        const fnName = lastWord;
+        let bDepth = 1;
+        let bp = afterParams + 1;
+        while (bp < len && bDepth > 0) {
+          bp = skipWsAndComments(bp);
+          if (bp >= len) break;
+          const bc = _ReflectApply(_StringCharCodeAt, frag, [bp]) as number;
+          if (bc === 0x7b) bDepth++;
+          else if (bc === 0x7d) bDepth--;
+          bp++;
+        }
+        const bodyCalls = scanBodyCalls(afterParams + 1, bp > afterParams + 1 ? bp - 1 : afterParams + 1);
+        const existing = _ReflectApply(_MapGet, fnBodies, [fnName]) as Map<string, number> | undefined;
+        if (existing) {
+          const eIter = _ReflectApply(_MapEntries, bodyCalls, []) as IterableIterator<[string, number]>;
+          for (;;) {
+            const eStep = _ReflectApply(_MapIterNext, eIter, []) as IteratorResult<[string, number]>;
+            if (eStep.done) break;
+            const prev = (_ReflectApply(_MapGet, existing, [eStep.value[0]]) as number | undefined) ?? 0;
+            _ReflectApply(_MapSet, existing, [eStep.value[0], prev + eStep.value[1]]);
+          }
+        } else {
+          _ReflectApply(_MapSet, fnBodies, [fnName, bodyCalls]);
+        }
+        i = bp;
+        lastWord = "";
+        prevWord = "";
+        continue;
+      }
+      i = p;
+      continue;
+    }
+    if (ch === 0x3b /* ; */ || ch === 0x7d /* } */) {
+      lastWord = "";
+      prevWord = "";
+    }
+    i++;
+  }
+
+  const memoCost = new _Map<string, number>();
+  const visiting = new _Set<string>();
+  const computeCost = (fnName: string): number => {
+    if (fnName !== "main" && (_ReflectApply(_MapHas, HYDRA_BUILTIN_GLSL_COSTS, [fnName]) as boolean)) {
+      return _ReflectApply(_MapGet, HYDRA_BUILTIN_GLSL_COSTS, [fnName]) as number;
+    }
+    const cached = _ReflectApply(_MapGet, memoCost, [fnName]) as number | undefined;
+    if (cached !== undefined) return cached;
+    if (_ReflectApply(_SetHas, visiting, [fnName]) as boolean) {
+      throw new _RangeError(`Hydra output.render() shader contains recursive GLSL calls involving "${fnName}".`);
+    }
+    const calls = _ReflectApply(_MapGet, fnBodies, [fnName]) as Map<string, number> | undefined;
+    if (!calls) return getBuiltinGlslCallCost(fnName);
+    _ReflectApply(_SetAdd, visiting, [fnName]);
+    let cost = fnName === "main" ? 0 : 1;
+    const cIter = _ReflectApply(_MapEntries, calls, []) as IterableIterator<[string, number]>;
+    for (;;) {
+      const cStep = _ReflectApply(_MapIterNext, cIter, []) as IteratorResult<[string, number]>;
+      if (cStep.done) break;
+      const [callee, mult] = cStep.value;
+      const unitCost =
+        callee !== "main" &&
+        !(_ReflectApply(_MapHas, HYDRA_BUILTIN_GLSL_COSTS, [callee]) as boolean) &&
+        (_ReflectApply(_MapHas, fnBodies, [callee]) as boolean)
+          ? computeCost(callee)
+          : getBuiltinGlslCallCost(callee);
+      if (unitCost > 0) {
+        cost += mult * unitCost;
+        if (cost > MAX_HYDRA_RENDER_SHADER_COST) {
+          _ReflectApply(_SetDelete, visiting, [fnName]);
+          throw new _RangeError(
+            `Hydra output.render() shader complexity exceeds per-pixel safety limit (${MAX_HYDRA_RENDER_SHADER_COST}).`,
+          );
+        }
+      }
+    }
+    _ReflectApply(_SetDelete, visiting, [fnName]);
+    _ReflectApply(_MapSet, memoCost, [fnName, cost]);
+    return cost;
+  };
+  if (_ReflectApply(_MapHas, fnBodies, ["main"]) as boolean) {
+    computeCost("main");
+  }
+}
 
 const ALLOWED_HYDRA_SOURCE_INIT_PARAMS = new _Set<string>([
   "min",
@@ -909,6 +1182,38 @@ export function hardenHydraRuntime(
       });
     }
   }
+  const assertSafeHydraSourceSrc = (srcVal: unknown, label: string): void => {
+    if (srcVal === null || srcVal === undefined) return;
+    // Reject JS arrays (cyclic RectArray causes infinite loop in regl/lib/util/flatten.js)
+    // and NDArray-like descriptors ({ data, shape, stride, mipmap }) that allocate up to 256 MiB
+    // per mipmap level in regl's pre-GL pool before graphics-budget WebGL guards execute.
+    if (_isArray(srcVal) || typeof srcVal !== "object") {
+      throw new _TypeError(`${label} must be a canvas, image, video, ImageBitmap, ImageData, or bounded TypedArray.`);
+    }
+    if (_isArrayBufferView(srcVal)) {
+      if (srcVal.byteLength > MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES) {
+        throw new _RangeError(`${label} TypedArray exceeds maximum texture byte limit.`);
+      }
+    } else {
+      const srcRec = srcVal as Record<string, unknown>;
+      if ("data" in srcRec || "shape" in srcRec || "stride" in srcRec || "mipmap" in srcRec) {
+        throw new _TypeError(`${label} does not allow NDArray/mipmap descriptors.`);
+      }
+      const inBrowserDom = typeof HTMLCanvasElement === "function";
+      if (inBrowserDom) {
+        const isAllowedElement =
+          srcVal instanceof HTMLCanvasElement ||
+          (typeof OffscreenCanvas === "function" && srcVal instanceof OffscreenCanvas) ||
+          (typeof ImageBitmap === "function" && srcVal instanceof ImageBitmap) ||
+          (typeof HTMLImageElement === "function" && srcVal instanceof HTMLImageElement) ||
+          (typeof HTMLVideoElement === "function" && srcVal instanceof HTMLVideoElement) ||
+          (typeof ImageData === "function" && srcVal instanceof ImageData);
+        if (!isAllowedElement) {
+          throw new _TypeError(`${label} must be a valid media/canvas/ImageData element or bounded TypedArray.`);
+        }
+      }
+    }
+  };
   if (sourceProto && sourceProto !== Object.prototype) {
     const srcGetTexDesc = _ObjectGetOwnPropertyDescriptor(sourceProto, "getTexture");
     if (srcGetTexDesc && typeof srcGetTexDesc.value === "function" && srcGetTexDesc.configurable !== false) {
@@ -945,36 +1250,8 @@ export function hardenHydraRuntime(
             const srcVal = hasSrc ? optsRec.src : undefined;
             const hasDynamic = "dynamic" in optsRec;
             const dynamicVal = hasDynamic ? Boolean(optsRec.dynamic) : undefined;
-            if (hasSrc && srcVal !== null && srcVal !== undefined) {
-              // Reject JS arrays (cyclic RectArray causes infinite loop in regl/lib/util/flatten.js)
-              // and NDArray-like descriptors ({ data, shape, stride }) that allocate up to 256 MiB
-              // per mipmap level in regl's pre-GL pool before graphics-budget WebGL guards execute.
-              if (_isArray(srcVal) || typeof srcVal !== "object") {
-                throw new _TypeError("Hydra source.init() src must be a canvas, image, video, ImageBitmap, ImageData, or bounded TypedArray.");
-              }
-              if (_isArrayBufferView(srcVal)) {
-                if (srcVal.byteLength > MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES) {
-                  throw new _RangeError("Hydra source.init() TypedArray exceeds maximum texture byte limit.");
-                }
-              } else {
-                const srcRec = srcVal as Record<string, unknown>;
-                if ("data" in srcRec || "shape" in srcRec || "stride" in srcRec || "mipmap" in srcRec) {
-                  throw new _TypeError("Hydra source.init() does not allow NDArray/mipmap descriptors.");
-                }
-                const inBrowserDom = typeof HTMLCanvasElement === "function";
-                if (inBrowserDom) {
-                  const isAllowedElement =
-                    srcVal instanceof HTMLCanvasElement ||
-                    (typeof OffscreenCanvas === "function" && srcVal instanceof OffscreenCanvas) ||
-                    (typeof ImageBitmap === "function" && srcVal instanceof ImageBitmap) ||
-                    (typeof HTMLImageElement === "function" && srcVal instanceof HTMLImageElement) ||
-                    (typeof HTMLVideoElement === "function" && srcVal instanceof HTMLVideoElement) ||
-                    (typeof ImageData === "function" && srcVal instanceof ImageData);
-                  if (!isAllowedElement) {
-                    throw new _TypeError("Hydra source.init() src must be a valid media/canvas/ImageData element or bounded TypedArray.");
-                  }
-                }
-              }
+            if (hasSrc) {
+              assertSafeHydraSourceSrc(srcVal, "Hydra source.init() src");
             }
             const cleanParams: Record<string, unknown> = {};
             if (params !== undefined && params !== null) {
@@ -1038,22 +1315,28 @@ export function hardenHydraRuntime(
               | undefined;
             const dyn = _ReflectApply(_WeakMapGet, sourceDynamicMap, [this]) as boolean | undefined;
             if (!src || dyn !== true) return;
+            assertSafeHydraSourceSrc(src, "Hydra source.tick() src");
             const tex = _ReflectApply(_WeakMapGet, sourceTexMap, [this]) as
               | { width?: unknown; height?: unknown; resize?: (w: unknown, h: unknown) => void; subimage?: (s: unknown) => void }
               | null
               | undefined;
             if (!tex || (typeof tex !== "object" && typeof tex !== "function")) return;
-            const vw = src.videoWidth;
-            if (vw) {
-              const vh = src.videoHeight;
-              if ((vw !== tex.width || (vh && vh !== tex.height)) && typeof tex.resize === "function") {
-                tex.resize(vw, vh);
+            const clampSrcDim = (raw: unknown): number | null => {
+              const n = _Number(raw);
+              if (!_isFinite(n) || n <= 0) return null;
+              return _MathMax(1, _MathMin(MAX_HYDRA_SOURCE_DIM, _MathFloor(n)));
+            };
+            const vw = clampSrcDim(src.videoWidth);
+            if (vw !== null) {
+              const vh = clampSrcDim(src.videoHeight);
+              if ((vw !== tex.width || (vh !== null && vh !== tex.height)) && typeof tex.resize === "function") {
+                tex.resize(vw, vh ?? tex.height);
               }
             } else {
-              const w = src.width;
-              const h = src.height;
-              if (w && (w !== tex.width || (h && h !== tex.height)) && typeof tex.resize === "function") {
-                tex.resize(w, h);
+              const w = clampSrcDim(src.width);
+              const h = clampSrcDim(src.height);
+              if (w !== null && (w !== tex.width || (h !== null && h !== tex.height)) && typeof tex.resize === "function") {
+                tex.resize(w, h ?? tex.height);
               }
             }
             if (typeof tex.subimage === "function") {
@@ -1208,7 +1491,7 @@ export function hardenHydraRuntime(
       });
     }
     for (const [field, map, coerce] of [
-      ["src", sourceSrcMap, (v: unknown) => v],
+      ["src", sourceSrcMap, (v: unknown) => { assertSafeHydraSourceSrc(v, "Hydra source.src"); return v; }],
       ["dynamic", sourceDynamicMap, (v: unknown) => Boolean(v)],
     ] as const) {
       const d = _ObjectGetOwnPropertyDescriptor(srcObj, field);
@@ -1465,8 +1748,10 @@ export function hardenHydraRuntime(
             MAX_HYDRA_RENDER_GLSL_CHARS,
             { allowLoops: true, requireBalancedBody: true, callCounts: passCalls },
           );
-          // Bound aggregate per-pixel GPU cost across all built-in and expanded custom GLSL calls
-          // so chained custom transforms cannot fan out millions of `_noise`/`voronoi` evaluations.
+          // Bound aggregate per-pixel GPU cost directly from emitted `frag` function bodies
+          // AND across `passCalls` so stale redefined custom functions or unpriced built-ins
+          // cannot fan out millions of heavy operations per pixel per frame.
+          assertSafeRenderFragCost(frag);
           let totalRenderCost = 0;
           const pIter = _ReflectApply(_MapEntries, passCalls, []) as IterableIterator<[string, number]>;
           for (;;) {
@@ -1475,7 +1760,7 @@ export function hardenHydraRuntime(
             const [callee, mult] = pStep.value;
             const unitCost = _ReflectApply(_MapHas, customFnExpandedCost, [callee])
               ? (_ReflectApply(_MapGet, customFnExpandedCost, [callee]) as number)
-              : ((_ReflectApply(_MapGet, HYDRA_BUILTIN_GLSL_COSTS, [callee]) as number | undefined) ?? 0);
+              : getBuiltinGlslCallCost(callee);
             if (unitCost > 0) {
               totalRenderCost += mult * unitCost;
               if (totalRenderCost > MAX_HYDRA_RENDER_SHADER_COST) {
@@ -1683,7 +1968,7 @@ export function hardenHydraRuntime(
       ? ((glslSourceProto as { constructor: new (...args: unknown[]) => object }).constructor)
       : null;
   const trustedTransforms = new _WeakSet<object>();
-  let customTrustedTransforms = new _WeakSet<object>();
+  const activeCustomTransforms = new _Map<string, object>();
   let hasTrustedTransformRegistry = false;
   let currentFunctionsSlot: unknown[] = [];
   if (generatorRec && typeof generatorRec === "object") {
@@ -1740,9 +2025,11 @@ export function hardenHydraRuntime(
             throw new _TypeError("Hydra transform descriptor must be a valid registered transform object.");
           }
           if (hasTrustedTransformRegistry) {
+            const trName = (stepTransform as Record<string, unknown>).name;
             const isTrusted =
               (_ReflectApply(_WeakSetHas, trustedTransforms, [stepTransform as object]) as boolean) ||
-              (_ReflectApply(_WeakSetHas, customTrustedTransforms, [stepTransform as object]) as boolean);
+              (typeof trName === "string" &&
+                _ReflectApply(_MapGet, activeCustomTransforms, [trName]) === (stepTransform as object));
             if (!isTrusted) {
               throw new _TypeError("Hydra transform descriptor must be registered via built-ins or setFunction().");
             }
@@ -2182,7 +2469,7 @@ export function hardenHydraRuntime(
             weight += mult * sub.weight;
             cost += mult * sub.cost;
           } else {
-            const builtinCost = (_ReflectApply(_MapGet, HYDRA_BUILTIN_GLSL_COSTS, [callee]) as number | undefined) ?? 0;
+            const builtinCost = getBuiltinGlslCallCost(callee);
             cost += mult * builtinCost;
           }
           if (weight > MAX_HYDRA_CUSTOM_CALL_WEIGHT) {
@@ -2482,9 +2769,9 @@ export function hardenHydraRuntime(
             pendingChangeTransform = validTr.type === "src" ? validTr : null;
             try {
               const out = _ReflectApply(origGenAddMethod, this, [method, validTr]);
-              // Only trust the transform after `_addMethod()` completes without throwing so failed
-              // or intercepted registrations cannot mint unbounded `customTrustedTransforms` entries.
-              _ReflectApply(_WeakSetAdd, customTrustedTransforms, [validTr]);
+              // Only trust the currently active transform for `expectedName` after `_addMethod()`
+              // completes without throwing, invalidating any stale pre-redefinition transform object.
+              _ReflectApply(_MapSet, activeCustomTransforms, [expectedName, validTr]);
               return out;
             } finally {
               pendingChangeListenerName = prevChangeName;
@@ -2694,7 +2981,7 @@ export function hardenHydraRuntime(
     _ReflectApply(_SetClear, registeredCustomFns, []);
     _ReflectApply(_MapClear, customFnCallCounts, []);
     _ReflectApply(_MapClear, customFnExpandedCost, []);
-    customTrustedTransforms = new _WeakSet<object>();
+    _ReflectApply(_MapClear, activeCustomTransforms, []);
     synthSpeed = 1;
     synthBpm = 30;
     synthFps = undefined;

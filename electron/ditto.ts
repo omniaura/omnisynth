@@ -120,6 +120,17 @@ export function cliInstalled(): boolean {
   return which("heyditto");
 }
 
+export function hasMatchingEndpointKey(session: Session): boolean {
+  if (!session.endpointKey) return false;
+  try {
+    const router = new URL(dittoRouterBase());
+    const boundRouterOrigin = session.endpointRouterOrigin ?? DEFAULT_DITTO_ROUTER_ORIGIN;
+    return boundRouterOrigin === router.origin;
+  } catch {
+    return false;
+  }
+}
+
 export function dittoStatus(): DittoStatus {
   const s = readDittoSession();
   const desktop = isQaCredentialsIsolated() ? null : detectDittoDesktop();
@@ -128,7 +139,7 @@ export function dittoStatus(): DittoStatus {
     source: s.source,
     cliInstalled: cliInstalled(),
     endpoint: s.endpoint,
-    hasEndpointKey: Boolean(s.endpointKey),
+    hasEndpointKey: hasMatchingEndpointKey(s),
     dittoDesktop: desktop ? { installed: true, linked: Boolean(desktop.account), appPath: desktop.appPath } : { installed: false, linked: false },
   };
 }

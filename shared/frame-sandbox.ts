@@ -2135,23 +2135,6 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       : undefined;
   const styleMediaGet = styleMediaDesc?.get;
   const styleMediaSet = styleMediaDesc?.set;
-  const styleSheetGet =
-    typeof target.HTMLStyleElement === "function" &&
-    (target.HTMLStyleElement as { prototype?: Record<string, unknown> }).prototype
-      ? _ObjectGetOwnPropertyDescriptor(
-          (target.HTMLStyleElement as { prototype: Record<string, unknown> }).prototype,
-          "sheet",
-        )?.get
-      : undefined;
-  const cssSheetProto =
-    typeof target.CSSStyleSheet === "function"
-      ? ((target.CSSStyleSheet as { prototype?: Record<string, unknown> }).prototype ?? null)
-      : null;
-  const cssSheetRulesGet = cssSheetProto ? _ObjectGetOwnPropertyDescriptor(cssSheetProto, "cssRules")?.get : undefined;
-  const cssSheetDeleteRule =
-    cssSheetProto && typeof _ObjectGetOwnPropertyDescriptor(cssSheetProto, "deleteRule")?.value === "function"
-      ? (_ObjectGetOwnPropertyDescriptor(cssSheetProto, "deleteRule")!.value as (this: unknown, index: number) => void)
-      : undefined;
   const elemProtoForStyle =
     typeof target.Element === "function"
       ? ((target.Element as { prototype?: Record<string, unknown> }).prototype ?? null)
@@ -3068,24 +3051,13 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
               }
             } catch { /* ignore */ }
           }
-          // Always rewrite `textContent` unconditionally (do NOT short-circuit on `=== snap.text`),
-          // because CSSOM mutations (`sheet.insertRule`/`deleteRule`) alter live rules without
-          // changing `textContent`. When `snap.text === ""`, also delete any live CSSOM rules
-          // directly because setting `textContent = ""` on an empty `<style>` can be a DOM no-op.
-          if (snap.text === "" && styleSheetGet && cssSheetRulesGet && cssSheetDeleteRule) {
-            try {
-              const sheet = _ReflectApply(styleSheetGet, snap.node, []);
-              if (sheet && typeof sheet === "object") {
-                const rules = _ReflectApply(cssSheetRulesGet, sheet, []) as { length?: number } | null;
-                let remaining = rules && typeof rules.length === "number" ? rules.length : 0;
-                while (remaining > 0) {
-                  _ReflectApply(cssSheetDeleteRule, sheet, [0]);
-                  remaining--;
-                }
-              }
-            } catch { /* ignore */ }
-          }
+          // Always rebuild the `<style>` block in O(1) via a two-step `textContent` toggle so
+          // CSSOM mutations (`sheet.insertRule`/`deleteRule`) that leave `textContent` unchanged
+          // (including an arbitrary number of rules inserted into an initially empty `<style>`)
+          // are discarded by HTML's "update a style block" algorithm in constant time without
+          // looping over `deleteRule(0)`.
           if (nodeTextContentSet) {
+            _ReflectApply(nodeTextContentSet, snap.node, [snap.text === "" ? " " : ""]);
             _ReflectApply(nodeTextContentSet, snap.node, [snap.text]);
           }
           if (styleDisabledSet && snap.disabled !== undefined) {

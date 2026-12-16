@@ -30,6 +30,7 @@ const MAX_STRUDEL_SPAN_CYCLES = 16_384;
 const MAX_REVERB_SECONDS = 10;
 const MAX_REVERB_FADE_SECONDS = 10;
 const MAX_EVAL_REVERB_GENERATIONS = 16;
+const MAX_CONVOLVER_REVERB_GENERATIONS = 6;
 let evalReverbGenerations = 0;
 const BAND_RANGES: ReadonlyArray<readonly [number, number]> = [[1, 6], [6, 24], [24, 80], [80, 200]];
 // Capture primordials and lock down realm, graphics/WebGL/WASM, and Web Audio surfaces before untrusted Strudel code runs.
@@ -264,17 +265,23 @@ let inBoundedQuery = false;
       if (rawDuration !== undefined) convolver.duration = args[0];
       if (rawFade !== undefined) convolver.fade = args[1];
       const origGenerate = convolver.generate;
+      let convolverGenerations = 0;
       if (typeof origGenerate === "function") {
         _ObjectDefineProperty(convolver, "generate", {
           configurable: false,
           writable: false,
           enumerable: true,
           value(...g: unknown[]) {
-            // Rate-limit per-eval reverb IR regeneration so varying roomdim/roomsize/roomlp
-            // on every hap cannot trigger synchronous main-thread Math.pow() storms.
-            if (evalReverbGenerations >= MAX_EVAL_REVERB_GENERATIONS && convolver.buffer) {
+            // Unconditionally enforce per-convolver and per-eval IR regeneration caps
+            // (even when prior `convolver.buffer` assignments were rejected and left `buffer === null`)
+            // so varying roomdim/roomsize/roomlp on every hap cannot trigger main-thread CPU storms.
+            if (
+              convolverGenerations >= MAX_CONVOLVER_REVERB_GENERATIONS ||
+              evalReverbGenerations >= MAX_EVAL_REVERB_GENERATIONS
+            ) {
               return;
             }
+            convolverGenerations++;
             evalReverbGenerations++;
             const gDur = g[0];
             const gFade = g[1];

@@ -935,6 +935,7 @@ let deferEnded = false;
 const MAX_REVERB_SECONDS = 10;
 const MAX_REVERB_FADE_SECONDS = 10;
 const MAX_RENDER_REVERB_GENERATIONS = 24;
+const MAX_CONVOLVER_REVERB_GENERATIONS = 8;
 let renderReverbGenerations = 0;
 const clampReverbDuration = (d: unknown): unknown => {
   if (d === undefined) return undefined;
@@ -976,17 +977,25 @@ let activeRenderContext: BaseAudioContext | null = null;
       if (rawFade !== undefined) convolver.fade = args[1];
       if (isHostContext && !args[4] && !convolver.buffer) _ReflectApply(_SetAdd, awaitingIR, [convolver]);
       const generate = convolver.generate;
+      let convolverGenerations = 0;
       if (typeof generate === "function") {
         _ObjectDefineProperty(convolver, "generate", {
           configurable: false,
           writable: false,
           enumerable: true,
           value(...g: unknown[]) {
-            // Rate-limit reverb IR regeneration per render so per-hap roomdim/roomlp/roomsize
-            // changes cannot cause main-thread CPU exhaustion or OfflineAudioContext storms.
-            if (renderReverbGenerations >= MAX_RENDER_REVERB_GENERATIONS && convolver.buffer) {
+            // Unconditionally enforce per-convolver and per-render IR regeneration caps
+            // (even when prior `convolver.buffer` assignments were rejected and left `buffer === null`)
+            // so per-hap parameter churn or repeated budget failures cannot trigger CPU/OfflineAudioContext storms.
+            // The per-convolver cap preserves headroom for other orbits' initial IR generation.
+            if (
+              convolverGenerations >= MAX_CONVOLVER_REVERB_GENERATIONS ||
+              renderReverbGenerations >= MAX_RENDER_REVERB_GENERATIONS
+            ) {
+              if (isHostContext) _ReflectApply(_SetDelete, awaitingIR, [convolver]);
               return;
             }
+            convolverGenerations++;
             renderReverbGenerations++;
             const gDur = g[0];
             const gFade = g[1];

@@ -1663,6 +1663,11 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
   let mvhdTimescale = 0;
   let mvhdDuration = 0;
   let boxCount = 0;
+  let metadataBoxCount = 0;
+  const MAX_MP4_STRUCTURAL_BOXES = 4096;
+  const MAX_MP4_METADATA_BOXES = 16384;
+  const chargeMp4Box = (inMetadata: boolean): boolean =>
+    inMetadata ? ++metadataBoxCount <= MAX_MP4_METADATA_BOXES : ++boxCount <= MAX_MP4_STRUCTURAL_BOXES;
 
   type TrackInfo = {
     isAudio: boolean;
@@ -1870,33 +1875,38 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     return scan(p, bodyEnd, 0) && validVideoOti;
   };
 
-  const walkBoxes = (start: number, end: number, depth: number, track: TrackInfo | null): boolean => {
+  const walkBoxes = (start: number, end: number, depth: number, track: TrackInfo | null, inMetadata = false): boolean => {
     if (depth > 16) return false;
     // Container fourccs dispatched recursively by FFmpeg's `mov_read_default` regardless of parent
     // context. Recursing uniformly across `walkBoxes`, `scanStsdChildren`, and VisualSampleEntry `+86`
     // prevents wrapping `esds`, `elst`, `dOps`, `dfLa`, `alac`, `cmov`, `moof`, or `mvex` inside
     // alternate containers (`sinf`, `schi`, `dinf`, `udta`, `tref`, `gmhd`, `rinf`, `ilst`, `rmra`,
     // `rmda`, `strk`, `wave`, `iprp`, `ipco`, `meta`) to evade pre-decode sample accounting.
-    const isMp4ContainerFourcc = (off: number): boolean =>
+    const isMp4StructuralContainerFourcc = (off: number): boolean =>
       match4(b, off, 0x6d, 0x6f, 0x6f, 0x76) || // moov
       match4(b, off, 0x6d, 0x64, 0x69, 0x61) || // mdia
       match4(b, off, 0x6d, 0x69, 0x6e, 0x66) || // minf
       match4(b, off, 0x73, 0x74, 0x62, 0x6c) || // stbl
       match4(b, off, 0x65, 0x64, 0x74, 0x73) || // edts
       match4(b, off, 0x64, 0x69, 0x6e, 0x66) || // dinf
-      match4(b, off, 0x75, 0x64, 0x74, 0x61) || // udta
       match4(b, off, 0x74, 0x72, 0x65, 0x66) || // tref
       match4(b, off, 0x73, 0x69, 0x6e, 0x66) || // sinf
       match4(b, off, 0x73, 0x63, 0x68, 0x69) || // schi
       match4(b, off, 0x72, 0x69, 0x6e, 0x66) || // rinf
+      match4(b, off, 0x77, 0x61, 0x76, 0x65); // wave
+    // Metadata/auxiliary containers use a separate bounded counter so well-formed MP4s with >4096
+    // benign metadata items (e.g. `udta`/`ilst`/`meta`) do not exhaust the structural box limit.
+    const isMp4MetadataContainerFourcc = (off: number): boolean =>
+      match4(b, off, 0x75, 0x64, 0x74, 0x61) || // udta
       match4(b, off, 0x67, 0x6d, 0x68, 0x64) || // gmhd
       match4(b, off, 0x69, 0x6c, 0x73, 0x74) || // ilst
       match4(b, off, 0x72, 0x6d, 0x72, 0x61) || // rmra
       match4(b, off, 0x72, 0x6d, 0x64, 0x61) || // rmda
       match4(b, off, 0x73, 0x74, 0x72, 0x6b) || // strk
-      match4(b, off, 0x77, 0x61, 0x76, 0x65) || // wave
       match4(b, off, 0x69, 0x70, 0x72, 0x70) || // iprp
       match4(b, off, 0x69, 0x70, 0x63, 0x6f); // ipco
+    const isMp4ContainerFourcc = (off: number): boolean =>
+      isMp4StructuralContainerFourcc(off) || isMp4MetadataContainerFourcc(off);
     const isMetaFourcc = (off: number): boolean => match4(b, off, 0x6d, 0x65, 0x74, 0x61); // meta
     const metaChildStart = (bodyStart: number, bodyEnd: number): number => {
       // Match FFmpeg `mov_read_meta`: QuickTime `meta` omits the 4-byte FullBox header when bytes +4..+7 are `hdlr`.
@@ -1910,7 +1920,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
 
     let pos = start;
     while (pos + 8 <= end) {
-      if (++boxCount > 4096) return false;
+      if (!chargeMp4Box(inMetadata)) return false;
       let size = u32be(b, pos);
       let hdrLen = 8;
       if (size === 1) {
@@ -1929,10 +1939,11 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         return false;
       }
       if (isMp4ContainerFourcc(pos + 4)) {
-        if (!walkBoxes(bodyStart, bodyEnd, depth + 1, track)) return false;
+        const childInMetadata = inMetadata || isMp4MetadataContainerFourcc(pos + 4);
+        if (!walkBoxes(bodyStart, bodyEnd, depth + 1, track, childInMetadata)) return false;
       } else if (isMetaFourcc(pos + 4)) {
         const mStart = metaChildStart(bodyStart, bodyEnd);
-        if (mStart <= bodyEnd && !walkBoxes(mStart, bodyEnd, depth + 1, track)) return false;
+        if (mStart <= bodyEnd && !walkBoxes(mStart, bodyEnd, depth + 1, track, true)) return false;
       } else if (match4(b, pos + 4, 0x74, 0x72, 0x61, 0x6b)) {
         const curTrack: TrackInfo = {
           isAudio: false,
@@ -2093,7 +2104,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             // AudioSampleEntry layout places child boxes before +86.
             if (!isAudioExclusiveFourcc && entryPos + 86 <= entryEnd) {
               let visualAudioSmuggle = false;
-              const scanVisualChildren = (vFrom: number, vLim: number, vDepth: number): void => {
+              const scanVisualChildren = (vFrom: number, vLim: number, vDepth: number, vInMetadata = false): void => {
                 if (visualAudioSmuggle) return;
                 if (vDepth > 8) {
                   visualAudioSmuggle = true;
@@ -2101,7 +2112,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 }
                 let vPos = vFrom;
                 while (vPos + 8 <= vLim) {
-                  if (++boxCount > 4096) {
+                  if (!chargeMp4Box(vInMetadata)) {
                     visualAudioSmuggle = true;
                     return;
                   }
@@ -2148,12 +2159,12 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                     visualAudioSmuggle = true;
                     return;
                   } else if (isMp4ContainerFourcc(vPos + 4) || match4(b, vPos + 4, 0x74, 0x72, 0x61, 0x6b)) {
-                    scanVisualChildren(vBodyStart, vBodyEnd, vDepth + 1);
+                    scanVisualChildren(vBodyStart, vBodyEnd, vDepth + 1, vInMetadata || isMp4MetadataContainerFourcc(vPos + 4));
                     if (visualAudioSmuggle) return;
                   } else if (isMetaFourcc(vPos + 4)) {
                     const mStart = metaChildStart(vBodyStart, vBodyEnd);
                     if (mStart <= vBodyEnd) {
-                      scanVisualChildren(mStart, vBodyEnd, vDepth + 1);
+                      scanVisualChildren(mStart, vBodyEnd, vDepth + 1, true);
                       if (visualAudioSmuggle) return;
                     }
                   }
@@ -2233,11 +2244,11 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             let entryHasEsds = false;
             let entryIsStreamParsedMp3 = false;
             let entryHasAlacConfig = false;
-            const scanStsdChildren = (from: number, lim: number, cDepth: number): boolean => {
+            const scanStsdChildren = (from: number, lim: number, cDepth: number, cInMetadata = false): boolean => {
               if (cDepth > 8) return false;
               let cPos = from;
               while (cPos + 8 <= lim) {
-                if (++boxCount > 4096) return false;
+                if (!chargeMp4Box(cInMetadata)) return false;
                 let cSize = u32be(b, cPos);
                 let cHdrLen = 8;
                 if (cSize === 1) {
@@ -2339,12 +2350,12 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 } else if (match4(b, cPos + 4, 0x77, 0x61, 0x76, 0x65)) {
                   track.hasAudioIndicators = true;
                   // QuickTime `wave` (siDecompressionParam) container wraps `esds` inside MOV v1/v2 audio entries.
-                  if (!scanStsdChildren(cBodyStart, cBodyEnd, cDepth + 1)) return false;
+                  if (!scanStsdChildren(cBodyStart, cBodyEnd, cDepth + 1, cInMetadata)) return false;
                 } else if (isMp4ContainerFourcc(cPos + 4) || match4(b, cPos + 4, 0x74, 0x72, 0x61, 0x6b)) {
-                  if (!scanStsdChildren(cBodyStart, cBodyEnd, cDepth + 1)) return false;
+                  if (!scanStsdChildren(cBodyStart, cBodyEnd, cDepth + 1, cInMetadata || isMp4MetadataContainerFourcc(cPos + 4))) return false;
                 } else if (isMetaFourcc(cPos + 4)) {
                   const mStart = metaChildStart(cBodyStart, cBodyEnd);
-                  if (mStart <= cBodyEnd && !scanStsdChildren(mStart, cBodyEnd, cDepth + 1)) return false;
+                  if (mStart <= cBodyEnd && !scanStsdChildren(mStart, cBodyEnd, cDepth + 1, true)) return false;
                 }
                 cPos = cBodyEnd;
               }

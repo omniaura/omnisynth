@@ -11917,6 +11917,36 @@ test("Pass 46: MP4 container-box recursion, SVG CDATA/viewBox/filter/CSS, frame 
     );
   }
 
+  // 1d. MP4 metadata box-count budget is separate from structural box-count: >4096 benign metadata
+  //     boxes in `udta`/`ilst` must not reject a normal file, while >16384 metadata boxes fail closed.
+  const benignMetaItem = box("free", new Uint8Array(0));
+  const makeMetaHeavyMp4 = (itemCount: number) => {
+    const items = new Uint8Array(itemCount * benignMetaItem.length);
+    for (let mi = 0; mi < itemCount; mi++) items.set(benignMetaItem, mi * benignMetaItem.length);
+    return concatU8(
+      ftyp,
+      box("moov", concatU8(
+        box("mvhd", mvhd),
+        box("udta", box("ilst", items)),
+        box("trak", box("mdia", concatU8(
+          box("mdhd", mdhd),
+          makeHdlr("soun"),
+          box("minf", box("stbl", concatU8(box("stsd", pcmStsdBody), makeStts(1, 1024), makeStsz([2048])))),
+        ))),
+      )),
+    );
+  };
+  assert.equal(
+    estimateEncodedAudioSamples(makeMetaHeavyMp4(5000), MAX_UNTRUSTED_AUDIO_SAMPLES, 48000).ok,
+    true,
+    "well-formed MP4 with 5000 benign ilst metadata items must still estimate cleanly",
+  );
+  assert.equal(
+    estimateEncodedAudioSamples(makeMetaHeavyMp4(17000), MAX_UNTRUSTED_AUDIO_SAMPLES, 48000).ok,
+    false,
+    "MP4 exceeding the independent metadata box-count budget (>16384) must fail closed",
+  );
+
   // 2. SVG: CDATA entity-decoding differential, dimensionless viewBox extreme ratio, presentation filter attr, -webkit-transform.
   const enc = new TextEncoder();
   const svgVectors = [
@@ -11962,8 +11992,12 @@ test("Pass 46: MP4 container-box recursion, SVG CDATA/viewBox/filter/CSS, frame 
       }
       get textContent() { return this._text; }
       set textContent(v) {
-        this._text = String(v);
-        this._sheetRules = this._text ? [this._text] : [];
+        const next = String(v);
+        // Model Blink's HTML "update a style block" behavior: assigning "" on an already-empty
+        // <style> is a no-op, whereas any non-empty -> empty transition rebuilds the sheet in O(1).
+        if (next === "" && this._text === "") return;
+        this._text = next;
+        this._sheetRules = this._text.trim() ? [this._text] : [];
       }
       removeChild(c) {
         this.children = this.children.filter((x) => x !== c);
@@ -11976,10 +12010,10 @@ test("Pass 46: MP4 container-box recursion, SVG CDATA/viewBox/filter/CSS, frame 
       removeAttribute(k) { this._attrs.delete(k); }
     }
     class FakeCSSStyleSheet {
-      constructor(node) { this._node = node; }
+      constructor(node) { this._node = node; this.deleteRuleCalls = 0; }
       get cssRules() { return this._node._sheetRules; }
       insertRule(rule, idx = 0) { this._node._sheetRules.splice(idx, 0, rule); }
-      deleteRule(idx) { this._node._sheetRules.splice(idx, 1); }
+      deleteRule(idx) { this.deleteRuleCalls++; this._node._sheetRules.splice(idx, 1); }
     }
     class FakeHTMLStyleElement extends FakeElement {
       constructor(text) {
@@ -12043,9 +12077,11 @@ test("Pass 46: MP4 container-box recursion, SVG CDATA/viewBox/filter/CSS, frame 
     // Mutate stylesheets via CSSOM (leaving textContent identical) and disable via type attr.
     baseStyle.sheet.insertRule("canvas{display:none!important}", 0);
     baseStyle.setAttribute("type", "text/plain");
-    emptyStyle.sheet.insertRule("body{visibility:hidden}", 0);
+    for (let ri = 0; ri < 5000; ri++) {
+      emptyStyle.sheet.insertRule("body{visibility:hidden}", 0);
+    }
     assert.equal(baseStyle.sheet.cssRules.length, 2);
-    assert.equal(emptyStyle.sheet.cssRules.length, 1);
+    assert.equal(emptyStyle.sheet.cssRules.length, 5000);
 
     let staleHits = 0;
     orientation.onchange = () => { staleHits++; };
@@ -12057,6 +12093,7 @@ test("Pass 46: MP4 container-box recursion, SVG CDATA/viewBox/filter/CSS, frame 
     assert.deepEqual(baseStyle.sheet.cssRules, ["canvas{width:100%}"], "CSSOM mutation on baseline <style> must be wiped even when textContent matched");
     assert.equal(baseStyle.getAttribute("type"), null, "baseline <style type> attribute tampering must be removed");
     assert.deepEqual(emptyStyle.sheet.cssRules, [], "CSSOM mutation on empty baseline <style> must be cleared");
+    assert.equal(emptyStyle.sheet.deleteRuleCalls, 0, "empty baseline <style> cleanup must be O(1) without per-rule deleteRule loops");
     assert.equal(orientation.onchange, null, "screen.orientation.onchange must be cleared on resetEpoch");
     assert.equal(connection.onchange, null, "navigator.connection.onchange must be cleared on resetEpoch");
     capturedPermHandler?.({});

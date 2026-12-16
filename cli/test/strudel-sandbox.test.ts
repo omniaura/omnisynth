@@ -2699,12 +2699,18 @@ test("Pass 46: Strudel clamps top-level roomlp/roomdim/roomsize, caps per-hap FX
   assert.equal(run.status, 0, `Pass 46 convolver child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /PASS46_CONVOLVER_OK/);
 
-  // 4. Verify reverb regeneration rate limits and awaitingIR error cleanup in strudel/main.ts & cli/render-page/main.ts.
+  // 4. Verify reverb regeneration rate limits (unconditional on convolver.buffer, with per-convolver +
+  //    per-eval/render caps) and awaitingIR error cleanup in strudel/main.ts & cli/render-page/main.ts.
   const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
   assert.match(strudelMainSrc, /MAX_EVAL_REVERB_GENERATIONS/);
-  assert.match(strudelMainSrc, /evalReverbGenerations >= MAX_EVAL_REVERB_GENERATIONS && convolver\.buffer/);
+  assert.match(strudelMainSrc, /MAX_CONVOLVER_REVERB_GENERATIONS/);
+  assert.match(strudelMainSrc, /convolverGenerations >= MAX_CONVOLVER_REVERB_GENERATIONS \|\|\s*evalReverbGenerations >= MAX_EVAL_REVERB_GENERATIONS/);
+  assert.equal(strudelMainSrc.includes("evalReverbGenerations >= MAX_EVAL_REVERB_GENERATIONS && convolver.buffer"), false);
   const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
   assert.match(renderPageSrc, /onConvolverBufferError\(node\)/);
   assert.match(renderPageSrc, /MAX_RENDER_REVERB_GENERATIONS/);
+  assert.match(renderPageSrc, /MAX_CONVOLVER_REVERB_GENERATIONS/);
+  assert.match(renderPageSrc, /convolverGenerations >= MAX_CONVOLVER_REVERB_GENERATIONS \|\|\s*renderReverbGenerations >= MAX_RENDER_REVERB_GENERATIONS/);
+  assert.equal(renderPageSrc.includes("renderReverbGenerations >= MAX_RENDER_REVERB_GENERATIONS && convolver.buffer"), false);
   assert.match(renderPageSrc, /renderReverbGenerations = 0;/);
 });

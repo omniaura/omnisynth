@@ -260,6 +260,28 @@ test("Math/chord global clobbering cannot bypass cycle/frame caps and extreme ro
     assert.equal(metaCheck.afterCreate.fade, 10);
     assert.ok((metaCheck.afterBareGenerate.duration ?? 999) <= 10);
     assert.ok((metaCheck.afterBareGenerate.fade ?? 999) <= 10);
+
+    // Repeated budget-rejected reverb generations (leaving convolver.buffer === null) must still hit the cap.
+    const capCheck = await host.page.evaluate(() => {
+      const ac = new OfflineAudioContext(2, 128, 44100) as OfflineAudioContext & {
+        createReverb?: (d?: number, f?: number, lp?: number, dim?: number) => ConvolverNode & { duration?: number; generate?: (...g: unknown[]) => void };
+      };
+      const node = ac.createReverb?.(0.05, 0.01);
+      if (!node || typeof node.generate !== "function") return { supported: false, accepted: 0, bufferSet: false };
+      // Force buffer to null so every subsequent generate() starts with an unset buffer.
+      node.buffer = null;
+      // Trigger repeated generate() calls with distinct durations; once capped, node.duration stops updating.
+      let accepted = 0;
+      for (let i = 1; i <= 20; i++) {
+        const d = 0.1 + i * 0.01;
+        node.generate(d, 0.01, 10000, 5000);
+        if (Math.abs((node.duration ?? 0) - d) < 1e-6) accepted++;
+        node.buffer = null;
+      }
+      return { supported: true, accepted, bufferSet: node.buffer !== null };
+    });
+    assert.equal(capCheck.supported, true);
+    assert.equal(capCheck.accepted, 8, `expected per-convolver cap of 8 even when buffer stays null, got ${capCheck.accepted}`);
   } finally {
     await host.close();
   }

@@ -5,7 +5,7 @@ import { delimiter, join } from "node:path";
 import { execFile } from "node:child_process";
 import type { ProviderId, ProviderInfo } from "../shared/ipc";
 import { readBoundedResponseJson } from "../shared/http";
-import { buildLoginEnvCommand, isQaCredentialsIsolated, isValidProviderId, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveClaudeCodeGateway, resolveCodexEnvKeyName, resolveSafeLoginShell, validateCustomBaseUrl } from "./ipc-guard";
+import { buildLoginEnvCommand, buildSafeLoginShellEnv, isQaCredentialsIsolated, isValidProviderId, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveClaudeCodeGateway, resolveCodexEnvKeyName, resolveSafeLoginShell, validateCustomBaseUrl } from "./ipc-guard";
 import { getSecret } from "./secrets";
 import { dittoRouterBaseUrl, hasMatchingEndpointKey, readDittoSession, routerKey } from "./ditto";
 
@@ -88,16 +88,23 @@ export function warmLoginEnv(): Promise<void> {
   if (loginEnvFailedAt && Date.now() - loginEnvFailedAt < 60_000) return Promise.resolve();
   return (warming = new Promise<void>((resolve) => {
     let userShell: string | undefined;
+    let userHome: string | undefined;
     try {
-      userShell = userInfo().shell ?? undefined;
+      const info = userInfo();
+      userShell = info.shell ?? undefined;
+      userHome = info.homedir || undefined;
     } catch {
       userShell = undefined;
+      userHome = undefined;
     }
-    const shell = resolveSafeLoginShell(process.env.SHELL, process.platform, { userShell });
+    // Prefer the OS account's configured login shell over caller-supplied `SHELL` so an env override
+    // cannot divert a zsh user into another shell's startup files under signed OmniSynth.app.
+    const shell = resolveSafeLoginShell(userShell, process.platform, { userShell: process.env.SHELL });
     const marker = `__OMNISYNTH_ENV_${randomBytes(8).toString("hex")}__`;
-    // Uses `/usr/bin/env awk` (no `env -0` or POSIX-only `command` builtin) so macOS/Linux and POSIX/csh shells all work.
+    // Uses `/usr/bin/env PATH=/usr/bin:/bin awk` so macOS/Linux and POSIX/csh shells work without PATH hijacking.
     const cmd = buildLoginEnvCommand(marker);
-    execFile(shell, ["-ilc", cmd], { encoding: "utf-8", timeout: 4000, maxBuffer: 2 * 1024 * 1024 }, (error, out) => {
+    const safeEnv = buildSafeLoginShellEnv(process.env, { shell, homeDir: userHome });
+    execFile(shell, ["-ilc", cmd], { encoding: "utf-8", timeout: 4000, maxBuffer: 2 * 1024 * 1024, env: safeEnv }, (error, out) => {
       if (!error && !cachedLoginEnv) {
         const parsed = parseEnvNullSeparated(out, marker);
         if (!parsed) {

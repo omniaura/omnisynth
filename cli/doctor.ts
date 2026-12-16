@@ -4,10 +4,9 @@
  * installs the one piece a Node install may lack (Playwright's Chromium).
  */
 import { existsSync } from "node:fs";
-import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { PAGE_OUT, ROOT, inElectronMain, playwrightChromium } from "./browser.ts";
-import { sanitizedChildEnv } from "./env.ts";
+import { resolveTrustedCliBinary } from "./env.ts";
 import { cacheDir } from "./samples.ts";
 
 export interface DoctorReport {
@@ -26,11 +25,8 @@ export interface DoctorReport {
   problems: string[];
 }
 
-function which(cmd: string): string | null {
-  const bin = process.platform === "win32" ? "where" : "/usr/bin/env";
-  const args = process.platform === "win32" ? [cmd] : ["which", cmd];
-  const r = spawnSync(bin, args, { encoding: "utf8", env: sanitizedChildEnv(), timeout: 5000 });
-  return r.status === 0 ? r.stdout.trim().split(/\r?\n/)[0] || null : null;
+function locateFfmpeg(): string | null {
+  return resolveTrustedCliBinary("ffmpeg", "OMNISYNTH_FFMPEG", { requireAbsolute: true });
 }
 
 export function doctorReport(version: string): DoctorReport {
@@ -68,7 +64,7 @@ export function doctorReport(version: string): DoctorReport {
     renderPage: { path: PAGE_OUT, built, source },
     renderer,
     sampleCache: cacheDir(),
-    ffmpeg: which("ffmpeg"),
+    ffmpeg: locateFfmpeg(),
     problems,
   };
 }

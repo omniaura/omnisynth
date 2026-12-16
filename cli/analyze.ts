@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { analyzeChannels } from "../src/lib/audio-analysis.ts";
 import { clampFiniteSample, integratedLoudness, rmsDb, round, samplePeak, toDb } from "./dsp.ts";
-import { sanitizedChildEnv } from "./env.ts";
+import { resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
 import { estimateKey, estimateTempo } from "./music-features.ts";
 import { decodeWav, MAX_WAV_CHANNELS, MAX_WAV_SAMPLE_RATE, MIN_WAV_SAMPLE_RATE, type DecodedWav } from "./wav.ts";
 
@@ -289,9 +289,13 @@ function ffmpegTimeoutMs(): number {
 
 function runFfmpeg(file: string, args: string[], tmp: string): void {
   const timeout = ffmpegTimeoutMs();
+  const ffmpegBin = resolveTrustedCliBinary("ffmpeg", "OMNISYNTH_FFMPEG");
+  if (!ffmpegBin) {
+    throw new Error(`cannot decode ${file}: ffmpeg is not installed in a trusted system directory`);
+  }
   try {
     execFileSync(
-      process.env.OMNISYNTH_FFMPEG || "ffmpeg",
+      ffmpegBin,
       ["-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-format_whitelist", FFMPEG_ALLOWED_INPUT_FORMATS, "-i", resolve(file), "-map", "0:a:0", "-map_metadata", "-1", ...args, "-c:a", "pcm_f32le", "-rf64", "auto", tmp],
       { stdio: ["ignore", "ignore", "pipe"], maxBuffer: 64 * 1024 * 1024, timeout, killSignal: "SIGKILL", env: sanitizedChildEnv() },
     );

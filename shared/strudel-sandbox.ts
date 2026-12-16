@@ -18,6 +18,7 @@ const _isFinite = Number.isFinite;
 const _isInteger = Number.isInteger;
 const _ArrayIsArray = Array.isArray;
 const _MathAbs = Math.abs;
+const _MathFloor = Math.floor;
 const _MathMax = Math.max;
 const _MathMin = Math.min;
 const _MathTrunc = Math.trunc;
@@ -1234,6 +1235,7 @@ function sanitizeModulatorBlock(
   modKind: "lfo" | "env" | "bmod",
   fxCount: number,
   modBudget?: { remaining: number },
+  workletBudget?: { remaining: number },
 ): Record<string, unknown> | undefined {
   if (!raw || typeof raw !== "object" || _ArrayIsArray(raw)) return undefined;
   const rec = raw as Record<string, unknown>;
@@ -1243,8 +1245,10 @@ function sanitizeModulatorBlock(
   const cleanIds: Array<string | number> = [];
   const block: Record<string, unknown> = { __ids: cleanIds };
   const limit = _MathMin(rawIds.length, MAX_STRUDEL_MODULATORS_PER_FX);
+  const usesWorklet = modKind === "lfo" || modKind === "env";
   for (let i = 0; i < limit; i++) {
     if (modBudget && modBudget.remaining <= 0) break;
+    if (usesWorklet && workletBudget && workletBudget.remaining <= 0) break;
     const id = rawIds[i];
     if (typeof id !== "string" && (typeof id !== "number" || !_isFinite(id))) continue;
     const idKey = _String(id);
@@ -1300,6 +1304,7 @@ function sanitizeModulatorBlock(
       shadowUndefined(cleanParams, BLOCKED_STRUDEL_HAP_KEYS[j]);
     }
     if (modBudget) modBudget.remaining--;
+    if (usesWorklet && workletBudget) workletBudget.remaining--;
     cleanIds[cleanIds.length] = id;
     block[idKey] = cleanParams;
   }
@@ -1311,52 +1316,145 @@ const MAX_STRUDEL_FX_REVERB_SECONDS = 4;
 const MAX_STRUDEL_HAP_MODULATORS = 16;
 const MAX_STRUDEL_HAP_WORKLETS = 16;
 
-const SINGLE_WORKLET_FX_KEYS = ["stretch", "transient", "coarse", "crush", "shape", "distort", "lprate", "hprate", "bprate"] as const;
-const WORKLET_FX_GROUPS: ReadonlyArray<readonly string[]> = [
-  ["tremolo", "tremolosync", "tremolodepth", "tremoloskew", "tremolophase", "tremoloshape"],
-  ["phaser", "phaserrate", "phaserdepth", "phasersweep", "phasercenter"],
+const SUPERDOUGH_FILTER_TYPES = ["12db", "ladder", "24db"] as const;
+function resolveSuperdoughFilterType(raw: unknown): string {
+  const v = raw ?? 0;
+  if (typeof v === "number") {
+    if (!_isFinite(v)) return "12db";
+    const idx = _MathFloor(((v % 3) + 3) % 3);
+    return SUPERDOUGH_FILTER_TYPES[idx] ?? "12db";
+  }
+  return typeof v === "string" ? v : "12db";
+}
+
+// Single-property AudioWorklet FX triggers: Superdough instantiates these whenever `!== undefined`
+// (including `0`, `false`, or `null`).
+const SINGLE_WORKLET_FX_KEYS = ["stretch", "transient", "coarse", "crush", "shape", "distort"] as const;
+const TREMOLO_WORKLET_KEYS = [
+  "tremolo",
+  "tremolosync",
+  "tremolodepth",
+  "tremoloskew",
+  "tremolophase",
+  "tremoloshape",
+] as const;
+const PHASER_WORKLET_KEYS = ["phaser", "phaserrate", "phaserdepth", "phasersweep", "phasercenter"] as const;
+// Each active filter band (`cutoff`/`lpf`, `hcutoff`/`hpf`, `bandf`/`bpf`) instantiates an
+// `lfo-processor` AudioWorkletNode in `createFilter()` whenever any of its 6 LFO params is defined,
+// and a `ladder-processor` AudioWorkletNode when `ftype` resolves to `"ladder"`. Both are doubled
+// whenever the top-level `value.ftype` resolves to `"24db"`.
+const FILTER_BAND_WORKLET_SPECS: ReadonlyArray<{
+  freqKeys: readonly string[];
+  syncKey: string;
+  lfoKeys: readonly string[];
+}> = [
+  {
+    freqKeys: ["cutoff", "lpf"],
+    syncKey: "lpsync",
+    lfoKeys: ["lprate", "lpsync", "lpdepth", "lpdepthfrequency", "lpskew", "lpshape"],
+  },
+  {
+    freqKeys: ["hcutoff", "hpf"],
+    syncKey: "hpsync",
+    lfoKeys: ["hprate", "hpsync", "hpdepth", "hpdepthfrequency", "hpskew", "hpshape"],
+  },
+  {
+    freqKeys: ["bandf", "bpf"],
+    syncKey: "bpsync",
+    lfoKeys: ["bprate", "bpsync", "bpdepth", "bpdepthfrequency", "bpskew", "bpshape"],
+  },
 ];
 
-function applyHapWorkletBudget(target: Record<string, unknown>, workletBudget: { remaining: number }): void {
-  const hasTruthyVal = (k: string): boolean => {
-    if (!_ObjectHasOwn(target, k)) return false;
-    const v = target[k];
-    return v !== undefined && v !== null && v !== false && v !== 0;
-  };
+function applyHapWorkletBudget(
+  target: Record<string, unknown>,
+  workletBudget: { remaining: number },
+  topIs24db = false,
+): void {
+  const hasDefinedVal = (k: string): boolean => _ObjectHasOwn(target, k) && target[k] !== undefined;
+  const hasNonNullVal = (k: string): boolean => _ObjectHasOwn(target, k) && target[k] !== undefined && target[k] !== null;
+
   for (let i = 0; i < SINGLE_WORKLET_FX_KEYS.length; i++) {
     const k = SINGLE_WORKLET_FX_KEYS[i];
-    if (!hasTruthyVal(k)) continue;
+    if (!hasDefinedVal(k)) continue;
     if (workletBudget.remaining > 0) {
       workletBudget.remaining--;
     } else {
       deleteAndShadow(target, k);
     }
   }
-  for (let gi = 0; gi < WORKLET_FX_GROUPS.length; gi++) {
-    const group = WORKLET_FX_GROUPS[gi];
-    let present = false;
-    for (let ki = 0; ki < group.length; ki++) {
-      if (hasTruthyVal(group[ki])) {
-        present = true;
-        break;
-      }
-    }
-    if (!present) continue;
+
+  // Tremolo instantiates an `lfo-processor` whenever `tremolo !== undefined` OR `tremolosync != null`.
+  if (hasDefinedVal("tremolo") || hasNonNullVal("tremolosync")) {
     if (workletBudget.remaining > 0) {
       workletBudget.remaining--;
     } else {
-      for (let ki = 0; ki < group.length; ki++) {
-        if (_ObjectHasOwn(target, group[ki])) deleteAndShadow(target, group[ki]);
+      for (let ki = 0; ki < TREMOLO_WORKLET_KEYS.length; ki++) {
+        if (_ObjectHasOwn(target, TREMOLO_WORKLET_KEYS[ki])) deleteAndShadow(target, TREMOLO_WORKLET_KEYS[ki]);
       }
     }
   }
-  // Ladder filter instantiates AudioWorkletNode(s) per active filter band (lpf/hpf/bpf).
+
+  // Phaser instantiates an `lfo-processor` whenever `phaserrate !== undefined` and `phaserdepth > 0`
+  // (default `phaserdepth` is `0.75`).
+  if (hasDefinedVal("phaserrate")) {
+    const rawDepth = _ObjectHasOwn(target, "phaserdepth") ? target.phaserdepth : undefined;
+    const depthNum = rawDepth === undefined ? 0.75 : _Number(rawDepth);
+    if (!_isFinite(depthNum) || depthNum > 0) {
+      if (workletBudget.remaining > 0) {
+        workletBudget.remaining--;
+      } else {
+        for (let ki = 0; ki < PHASER_WORKLET_KEYS.length; ki++) {
+          if (_ObjectHasOwn(target, PHASER_WORKLET_KEYS[ki])) deleteAndShadow(target, PHASER_WORKLET_KEYS[ki]);
+        }
+      }
+    }
+  }
+
+  const filterMultiplier = topIs24db ? 2 : 1;
   const rawFtype = _ObjectHasOwn(target, "ftype") ? target.ftype : undefined;
-  if (rawFtype === "ladder" || rawFtype === 2) {
+  const stageIsLadder = resolveSuperdoughFilterType(rawFtype) === "ladder";
+
+  // Account for filter-LFO worklets per active filter band (all 6 `createFilter` LFO trigger keys).
+  for (let bi = 0; bi < FILTER_BAND_WORKLET_SPECS.length; bi++) {
+    const band = FILTER_BAND_WORKLET_SPECS[bi];
+    let bandActive = false;
+    for (let fi = 0; fi < band.freqKeys.length; fi++) {
+      if (hasDefinedVal(band.freqKeys[fi])) {
+        bandActive = true;
+        break;
+      }
+    }
+    if (!bandActive) continue;
+    let hasBandLfo = false;
+    for (let li = 0; li < band.lfoKeys.length; li++) {
+      const lk = band.lfoKeys[li];
+      if (lk === band.syncKey ? hasNonNullVal(lk) : hasDefinedVal(lk)) {
+        hasBandLfo = true;
+        break;
+      }
+    }
+    if (!hasBandLfo) continue;
+    if (workletBudget.remaining >= filterMultiplier) {
+      workletBudget.remaining -= filterMultiplier;
+    } else {
+      for (let li = 0; li < band.lfoKeys.length; li++) {
+        if (_ObjectHasOwn(target, band.lfoKeys[li])) deleteAndShadow(target, band.lfoKeys[li]);
+      }
+    }
+  }
+
+  // Ladder filter instantiates `filterMultiplier` `ladder-processor` worklets per active filter band.
+  if (stageIsLadder) {
     let needed = 0;
-    if (hasTruthyVal("cutoff") || hasTruthyVal("lpf")) needed++;
-    if (hasTruthyVal("hcutoff") || hasTruthyVal("hpf")) needed++;
-    if (hasTruthyVal("bandf") || hasTruthyVal("bpf")) needed++;
+    for (let bi = 0; bi < FILTER_BAND_WORKLET_SPECS.length; bi++) {
+      const band = FILTER_BAND_WORKLET_SPECS[bi];
+      for (let fi = 0; fi < band.freqKeys.length; fi++) {
+        if (hasDefinedVal(band.freqKeys[fi])) {
+          needed += filterMultiplier;
+          break;
+        }
+      }
+    }
     if (needed > 0) {
       if (workletBudget.remaining >= needed) {
         workletBudget.remaining -= needed;
@@ -1374,6 +1472,7 @@ function sanitizeFxEntry(
   reverbBudget?: { remaining: number },
   modBudget?: { remaining: number },
   workletBudget?: { remaining: number },
+  topIs24db = false,
 ): Record<string, unknown> | null {
   if (!raw || typeof raw !== "object" || _ArrayIsArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
@@ -1391,7 +1490,7 @@ function sanitizeFxEntry(
   }
   for (const modKey of ["lfo", "env", "bmod"] as const) {
     if (_ObjectHasOwn(entry, modKey)) {
-      const cleanMod = sanitizeModulatorBlock(entry[modKey], modKey, fxCount, modBudget);
+      const cleanMod = sanitizeModulatorBlock(entry[modKey], modKey, fxCount, modBudget, workletBudget);
       if (cleanMod) entry[modKey] = cleanMod;
       else deleteAndShadow(entry, modKey);
     } else {
@@ -1399,7 +1498,7 @@ function sanitizeFxEntry(
     }
   }
   if (workletBudget) {
-    applyHapWorkletBudget(entry, workletBudget);
+    applyHapWorkletBudget(entry, workletBudget, topIs24db);
   }
   if (_ObjectHasOwn(entry, "room") && entry.room !== undefined) {
     const rawRoom = _Number(entry.room);
@@ -1595,6 +1694,34 @@ export function sanitizeStrudelHapValue(
   let fxCount = 0;
   const hapModBudget = { remaining: MAX_STRUDEL_HAP_MODULATORS };
   const hapWorkletBudget = { remaining: MAX_STRUDEL_HAP_WORKLETS };
+  const rawSoundName =
+    typeof explicitSoundName === "string" && explicitSoundName
+      ? explicitSoundName
+      : _ObjectHasOwn(out, "s") && typeof out.s === "string"
+        ? out.s
+        : _ObjectHasOwn(out, "sound") && typeof out.sound === "string"
+          ? out.sound
+          : "";
+  const rawBank = _ObjectHasOwn(out, "bank") && typeof out.bank === "string" && out.bank ? `${out.bank}_` : "";
+  const effectiveSoundLower = rawSoundName
+    ? (_ReflectApply(_StringToLowerCase, rawBank ? `${rawBank}${rawSoundName}` : rawSoundName, []) as string)
+    : "";
+  // Charge worklet-backed synth sources (`supersaw`, `pulse`, `wt_*`) and orbit `djf` against the shared hap budget.
+  if (effectiveSoundLower === "supersaw" || (_ReflectApply(_StringStartsWith, effectiveSoundLower, ["wt_"]) as boolean)) {
+    hapWorkletBudget.remaining = _MathMax(0, hapWorkletBudget.remaining - 1);
+  } else if (effectiveSoundLower === "pulse") {
+    const pulseCost =
+      (_ObjectHasOwn(out, "pwrate") && out.pwrate !== undefined) ||
+      (_ObjectHasOwn(out, "pwsweep") && out.pwsweep !== undefined)
+        ? 2
+        : 1;
+    hapWorkletBudget.remaining = _MathMax(0, hapWorkletBudget.remaining - pulseCost);
+  }
+  if (_ObjectHasOwn(out, "djf") && out.djf !== undefined) {
+    if (hapWorkletBudget.remaining > 0) hapWorkletBudget.remaining--;
+    else deleteAndShadow(out, "djf");
+  }
+  const topIs24db = _ObjectHasOwn(out, "ftype") && resolveSuperdoughFilterType(out.ftype) === "24db";
   if (_ObjectHasOwn(out, "FX")) {
     const rawFx = out.FX;
     if (_ArrayIsArray(rawFx)) {
@@ -1609,7 +1736,7 @@ export function sanitizeStrudelHapValue(
       const cleanFx: Record<string, unknown>[] = [];
       const reverbBudget = { remaining: MAX_STRUDEL_FX_REVERB_STAGES };
       for (let i = 0; i < validRawFx.length; i++) {
-        const entry = sanitizeFxEntry(validRawFx[i], fxCount, opts, reverbBudget, hapModBudget, hapWorkletBudget);
+        const entry = sanitizeFxEntry(validRawFx[i], fxCount, opts, reverbBudget, hapModBudget, hapWorkletBudget, topIs24db);
         if (entry) cleanFx[cleanFx.length] = entry;
       }
       fxCount = cleanFx.length;
@@ -1620,12 +1747,12 @@ export function sanitizeStrudelHapValue(
   }
   for (const modKey of ["lfo", "env", "bmod"] as const) {
     if (_ObjectHasOwn(out, modKey)) {
-      const cleanMod = sanitizeModulatorBlock(out[modKey], modKey, fxCount, hapModBudget);
+      const cleanMod = sanitizeModulatorBlock(out[modKey], modKey, fxCount, hapModBudget, hapWorkletBudget);
       if (cleanMod) out[modKey] = cleanMod;
       else deleteAndShadow(out, modKey);
     }
   }
-  applyHapWorkletBudget(out, hapWorkletBudget);
+  applyHapWorkletBudget(out, hapWorkletBudget, topIs24db);
 
   if (_ObjectHasOwn(out, "duckorbit") && out.duckorbit !== undefined) {
     const cleanDuck = sanitizeDuckOrbit(out.duckorbit);

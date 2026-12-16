@@ -250,6 +250,7 @@ let inBoundedQuery = false;
     const n = _Number(hz);
     return _isFinite(n) ? _MathMax(20, _MathMin(24000, n)) : fallback;
   };
+  const origCreateConvolver = proto.createConvolver;
   _ObjectDefineProperty(proto, "createReverb", {
     configurable: false,
     writable: false,
@@ -261,11 +262,27 @@ let inBoundedQuery = false;
       args[1] = clampFade(rawFade);
       if (args.length > 2 && args[2] !== undefined) args[2] = clampFreq(args[2], 10000);
       if (args.length > 3 && args[3] !== undefined) args[3] = clampFreq(args[3], 5000);
+      // Enforce the per-eval IR generation cap BEFORE `origCreate` invokes the unwrapped initial
+      // `convolver.generate(...)` so per-hap FX reverbs and 256-orbit sweeps cannot bypass the cap
+      // with synchronous main-thread `Math.pow` loops and side `OfflineAudioContext` storms.
+      if (evalReverbGenerations >= MAX_EVAL_REVERB_GENERATIONS && typeof origCreateConvolver === "function") {
+        const silent = _ReflectApply(origCreateConvolver, this, []) as ReverbNode;
+        if (rawDuration !== undefined) silent.duration = args[0];
+        if (rawFade !== undefined) silent.fade = args[1];
+        _ObjectDefineProperty(silent, "generate", {
+          configurable: false,
+          writable: false,
+          enumerable: true,
+          value() {},
+        });
+        return silent;
+      }
+      evalReverbGenerations++;
       const convolver = _ReflectApply(origCreate, this, args);
       if (rawDuration !== undefined) convolver.duration = args[0];
       if (rawFade !== undefined) convolver.fade = args[1];
       const origGenerate = convolver.generate;
-      let convolverGenerations = 0;
+      let convolverGenerations = 1;
       if (typeof origGenerate === "function") {
         _ObjectDefineProperty(convolver, "generate", {
           configurable: false,
@@ -676,6 +693,9 @@ function closeUntrustedAudioContexts(): void {
 }
 
 function clearEvalEffects(mode: "all" | "prior-only" = "all"): void {
+  // Prune untrusted DOM nodes and inline handlers BEFORE advancing `evalEpoch` and draining timers
+  // so any browser lifecycle callback triggered during DOM removal cannot register into the new epoch.
+  scopedListeners.resetEpoch();
   if (mode === "all") {
     settlingEvalEpoch = null;
     evalEpoch++;
@@ -721,7 +741,6 @@ function clearEvalEffects(mode: "all" | "prior-only" = "all"): void {
     drainTimers(evalRafs as Map<unknown, number>, (id) => _cancelAnimationFrame(id as number), null);
   }
   evalReverbGenerations = 0;
-  scopedListeners.resetEpoch();
   closeUntrustedAudioContexts();
 }
 
@@ -832,7 +851,7 @@ function installEvalTimers(): void {
     }
   });
   if (_requestAnimationFrame && _cancelAnimationFrame) {
-    defineTimer("requestAnimationFrame", function requestAnimationFrame(cb: unknown) {
+    const scopedRaf = function requestAnimationFrame(cb: unknown) {
       if (typeof cb !== "function") throw new _Error("Strudel requestAnimationFrame() requires a function callback.");
       if (!isFrameActive()) {
         throw new _Error("Strudel requestAnimationFrame() is disabled while playback is stopped.");
@@ -854,14 +873,19 @@ function installEvalTimers(): void {
       }
       _ReflectApply(_MapSet, evalRafs, [handle, ownerEpoch]);
       return handle;
-    });
-    defineTimer("cancelAnimationFrame", function cancelAnimationFrame(id?: unknown) {
+    };
+    const scopedCancelRaf = function cancelAnimationFrame(id?: unknown) {
       const n = _Number(id);
       if (_ReflectApply(_MapHas, evalRafs, [n]) as boolean) {
         _ReflectApply(_MapDelete, evalRafs, [n]);
         _cancelAnimationFrame(n);
       }
-    });
+    };
+    defineTimer("requestAnimationFrame", scopedRaf);
+    defineTimer("cancelAnimationFrame", scopedCancelRaf);
+    // Also lock Chromium/WebKit legacy rAF aliases so untrusted patterns cannot bypass eval timer revocation/caps.
+    if ("webkitRequestAnimationFrame" in globalThis) defineTimer("webkitRequestAnimationFrame", scopedRaf);
+    if ("webkitCancelAnimationFrame" in globalThis) defineTimer("webkitCancelAnimationFrame", scopedCancelRaf);
   }
 }
 

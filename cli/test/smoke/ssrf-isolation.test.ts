@@ -281,7 +281,38 @@ test("Math/chord global clobbering cannot bypass cycle/frame caps and extreme ro
       return { supported: true, accepted, bufferSet: node.buffer !== null };
     });
     assert.equal(capCheck.supported, true);
-    assert.equal(capCheck.accepted, 8, `expected per-convolver cap of 8 even when buffer stays null, got ${capCheck.accepted}`);
+    assert.equal(capCheck.accepted, 7, `expected 1 initial createReverb + 7 generate() = 8 total per-convolver cap even when buffer stays null, got ${capCheck.accepted}`);
+
+    // Direct repeated createReverb() calls must hit the per-render cap (24) before origCreate invokes generateReverb,
+    // returning silent ConvolverNode stubs cleanly (without even hitting OfflineAudioContext limits or running Math.pow loops).
+    const createCapCheck = await host.page.evaluate(() => {
+      const ac = new OfflineAudioContext(2, 128, 44100) as OfflineAudioContext & {
+        createReverb?: (d?: number, f?: number, lp?: number, dim?: number) => ConvolverNode & { duration?: number; generate?: (...g: unknown[]) => void };
+      };
+      let cappedStubs = 0;
+      let oacErrors = 0;
+      for (let i = 0; i < 30; i++) {
+        let node: (ConvolverNode & { duration?: number; generate?: (...g: unknown[]) => void }) | undefined;
+        try {
+          node = ac.createReverb?.(0.05, 0.01);
+        } catch {
+          oacErrors++;
+          continue;
+        }
+        if (!node) continue;
+        // Once capped, createReverb returns a silent ConvolverNode stub whose generate() is a no-op (leaves duration unchanged).
+        const beforeDur = node.duration;
+        try {
+          node.generate?.(0.25, 0.01, 10000, 5000);
+        } catch {
+          oacErrors++;
+          continue;
+        }
+        if (node.duration === beforeDur) cappedStubs++;
+      }
+      return { cappedStubs, oacErrors };
+    });
+    assert.ok(createCapCheck.cappedStubs >= 6, `expected repeated createReverb() to hit the 24-generation cap, got ${createCapCheck.cappedStubs} capped stubs (oacErrors=${createCapCheck.oacErrors})`);
   } finally {
     await host.close();
   }

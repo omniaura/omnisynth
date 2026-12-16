@@ -27,6 +27,8 @@ import {
   isAllowedSecretProvider,
   isBlockedDesktopSessionRequest,
   isDisposableQaProfileDir,
+  isLaunchServicesManagedProcess,
+  isLoopbackServiceUrl,
   isPackagedQaCapabilityBlocked,
   isPackagedQaFileReadBlocked,
   isSafeExternalUrl,
@@ -57,9 +59,17 @@ const APP_URL_OPTS = { appIndexUrl: pathToFileURL(APP_INDEX_PATH).href, devUrl: 
 // Keep the keychain service, Chromium profile and instance lock independent of
 // Ditto and of the Electron executable used during development.
 app.setName("OmniSynth");
-const defaultUserData = app.getPath("userData");
+// Derive the canonical OS default profile path from `appData` rather than `app.getPath("userData")`
+// so a caller-supplied `--user-data-dir=/tmp/decoy` switch cannot spoof `defaultUserData` to bypass
+// `isDisposableQaProfileDir` or split `requestSingleInstanceLock()` in packaged builds.
+const defaultUserData = join(app.getPath("appData"), "OmniSynth");
+const launchServicesManaged = isLaunchServicesManagedProcess();
 const rawQaUserData = process.env.OMNISYNTH_QA_USER_DATA_DIR;
-const qaConsentAllowed = Boolean(rawQaUserData && isDisposableQaProfileDir(rawQaUserData, defaultUserData));
+const qaConsentAllowed = Boolean(
+  (!app.isPackaged || !launchServicesManaged) &&
+  rawQaUserData &&
+  isDisposableQaProfileDir(rawQaUserData, defaultUserData),
+);
 const qaUserData = qaConsentAllowed ? rawQaUserData!.trim() : undefined;
 if (qaConsentAllowed) setQaCredentialsIsolated(true);
 if (qaConsentAllowed) {
@@ -72,7 +82,9 @@ if (qaConsentAllowed) {
 }
 // Keep isolated QA profiles off the real macOS Keychain (and avoid modal Keychain prompts on unsigned QA builds).
 if (qaConsentAllowed) app.commandLine.appendSwitch("use-mock-keychain");
+if (app.isPackaged) app.commandLine.removeSwitch("user-data-dir");
 if (qaUserData) app.setPath("userData", qaUserData);
+else if (app.isPackaged) app.setPath("userData", defaultUserData);
 
 // `OmniSynth --omnisynth-cli <args>` is the bundled `omnisynth` command
 // (Contents/Resources/bin/omnisynth). It runs the precompiled CLI in this main
@@ -83,6 +95,19 @@ const cliMode = process.argv.includes(CLI_FLAG);
 /** The precompiled CLI (scripts/build-cli.mjs), sealed inside app.asar when packaged. */
 const cliRoot = app.isPackaged ? join(__dirname, "..", "omnisynth-cli") : join(__dirname, "..", "dist-cli", "pkg");
 if (cliMode) {
+  if (app.isPackaged) {
+    // Authoritatively mark packaged CLI mode so child helpers refuse env/PATH-hijacked binaries under signed OmniSynth.app.
+    Object.defineProperty(globalThis, Symbol.for("omnisynth.packagedCli"), {
+      value: true,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+    // Prevent env-controlled binary overrides from executing arbitrary binaries under signed OmniSynth.app.
+    delete process.env.OMNISYNTH_FFMPEG;
+    delete process.env.HEYDITTO_BIN;
+    delete process.env.OMNISYNTH_CHROMIUM;
+  }
   app.dock?.hide();
   app.commandLine.appendSwitch("log-level", "3");
   // A separate profile so the CLI never contends with the running app's.
@@ -430,6 +455,9 @@ function registerIpc(): void {
   ipcMain.handle(IPC.providersSetCustom, (e, baseUrl: string, model: string) => {
     assertMainFrame(e);
     const validatedUrl = validateCustomBaseUrl(baseUrl);
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort }) && !isLoopbackServiceUrl(validatedUrl)) {
+      throw new Error("Non-loopback custom provider URLs are disabled in packaged QA sessions.");
+    }
     if (typeof model !== "string" || model.length > MAX_IPC_IDENTIFIER_CHARS) throw new Error(`custom model must be a string up to ${MAX_IPC_IDENTIFIER_CHARS} characters`);
     const prevBaseUrl = getSecret("custom.baseUrl");
     if (prevBaseUrl) {
@@ -450,6 +478,11 @@ function registerIpc(): void {
   ipcMain.handle(IPC.inferenceChat, (e, req: ChatRequest) => {
     assertMainFrame(e);
     if (!req || typeof req !== "object" || !isValidProviderId(req.provider)) throw new Error("invalid inference provider");
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) {
+      if (req.provider !== "custom" || !isLoopbackServiceUrl(getSecret("custom.baseUrl"))) {
+        throw new Error("External inference providers are disabled in packaged QA sessions.");
+      }
+    }
     if (typeof req.model !== "string" || !req.model.trim()) throw new Error("invalid inference model");
     if (!Array.isArray(req.messages)) throw new Error("invalid inference messages");
     return chat(req);
@@ -462,6 +495,11 @@ function registerIpc(): void {
   ipcMain.handle(IPC.inferenceModels, (e, provider: ProviderId) => {
     assertMainFrame(e);
     if (!isValidProviderId(provider)) throw new Error("invalid inference provider");
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) {
+      if (provider !== "custom" || !isLoopbackServiceUrl(getSecret("custom.baseUrl"))) {
+        throw new Error("External inference model listing is disabled in packaged QA sessions.");
+      }
+    }
     return listModels(provider);
   });
 

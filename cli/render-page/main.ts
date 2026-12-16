@@ -960,6 +960,7 @@ let activeRenderContext: BaseAudioContext | null = null;
   const proto = BaseAudioContext.prototype as ReverbContext;
   const create = proto.createReverb;
   if (!create) return;
+  const origCreateConvolver = proto.createConvolver;
   _ObjectDefineProperty(proto, "createReverb", {
     configurable: false,
     writable: false,
@@ -972,12 +973,28 @@ let activeRenderContext: BaseAudioContext | null = null;
       if (args.length > 2 && args[2] !== undefined) args[2] = clampReverbFreq(args[2], 10000);
       if (args.length > 3 && args[3] !== undefined) args[3] = clampReverbFreq(args[3], 5000);
       const isHostContext = this === activeRenderContext;
+      // Enforce the per-render IR generation cap BEFORE `create` invokes the unwrapped initial
+      // `convolver.generate(...)` so per-hap FX reverbs and 256-orbit sweeps cannot bypass the cap
+      // with main-thread CPU storms or repeated side `OfflineAudioContext` renders.
+      if (renderReverbGenerations >= MAX_RENDER_REVERB_GENERATIONS && typeof origCreateConvolver === "function") {
+        const silent = _ReflectApply(origCreateConvolver, this, []) as ReverbNode;
+        if (rawDuration !== undefined) silent.duration = args[0];
+        if (rawFade !== undefined) silent.fade = args[1];
+        _ObjectDefineProperty(silent, "generate", {
+          configurable: false,
+          writable: false,
+          enumerable: true,
+          value() {},
+        });
+        return silent;
+      }
+      renderReverbGenerations++;
       const convolver = _ReflectApply(create, this, args);
       if (rawDuration !== undefined) convolver.duration = args[0];
       if (rawFade !== undefined) convolver.fade = args[1];
       if (isHostContext && !args[4] && !convolver.buffer) _ReflectApply(_SetAdd, awaitingIR, [convolver]);
       const generate = convolver.generate;
-      let convolverGenerations = 0;
+      let convolverGenerations = 1;
       if (typeof generate === "function") {
         _ObjectDefineProperty(convolver, "generate", {
           configurable: false,

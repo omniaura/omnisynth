@@ -5,7 +5,7 @@ import { deleteSecret, getSecret, setSecret } from "./secrets";
 import { detectDittoDesktop } from "./ditto-desktop";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig, type HeydittoCliConfig } from "../shared/ditto-cli-login";
 import { errorMessage } from "../shared/errors";
-import { readBoundedResponseText } from "../shared/http";
+import { assertSafePathSegment, readBoundedResponseText } from "../shared/http";
 import { redactSecrets } from "../shared/redact";
 
 /**
@@ -362,7 +362,9 @@ async function revokeStoredKey(): Promise<void> {
       return;
     }
     const endpoint = JSON.parse(raw) as DittoEndpoint;
-    await api(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys/${encodeURIComponent(keyId)}`, { method: "DELETE", session });
+    const safeEndpointId = assertSafePathSegment(endpoint.id, "endpoint ID");
+    const safeKeyId = assertSafePathSegment(keyId, "endpoint key ID");
+    await api(`/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys/${encodeURIComponent(safeKeyId)}`, { method: "DELETE", session });
   } catch (error) {
     console.warn("[omnisynth] could not revoke the previous endpoint key:", errorMessage(error));
   }
@@ -414,7 +416,8 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
   const issuingApiOrigin = new URL(issuingApiBase).origin;
   const targetRouterOrigin = new URL(dittoRouterBase()).origin;
   assertMatchingDittoOrigins(issuingApiOrigin, targetRouterOrigin);
-  const key = await api<{ key?: string; id?: string }>(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys`, {
+  const safeEndpointId = assertSafePathSegment(endpoint.id, "endpoint ID");
+  const key = await api<{ key?: string; id?: string }>(`/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys`, {
     method: "POST",
     body: { name: `OmniSynth on ${process.env.HOSTNAME || "this Mac"}` },
     session,
@@ -423,9 +426,12 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
   // Signed out (or signed in again) while the key was being created: never store it, and revoke it.
   if (generation !== loginGeneration) {
     if (key.id) {
-      await api(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys/${encodeURIComponent(key.id)}`, { method: "DELETE", session }).catch((error: unknown) =>
-        console.warn("[omnisynth] could not revoke a key minted during sign-out:", errorMessage(error)),
-      );
+      try {
+        const safeNewKeyId = assertSafePathSegment(key.id, "endpoint key ID");
+        await api(`/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys/${encodeURIComponent(safeNewKeyId)}`, { method: "DELETE", session });
+      } catch (error: unknown) {
+        console.warn("[omnisynth] could not revoke a key minted during sign-out:", errorMessage(error));
+      }
     }
     throw new Error("signed out while the endpoint key was being created");
   }
@@ -439,19 +445,24 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
     setSecret(SECRET_ENDPOINT, JSON.stringify(endpoint));
     setSecret(SECRET_ENDPOINT_API_ORIGIN, issuingApiOrigin);
     setSecret(SECRET_ENDPOINT_ROUTER_ORIGIN, targetRouterOrigin);
-    if (key.id) setSecret(SECRET_ENDPOINT_KEY_ID, key.id);
+    if (key.id) setSecret(SECRET_ENDPOINT_KEY_ID, assertSafePathSegment(key.id, "endpoint key ID"));
     else deleteSecret(SECRET_ENDPOINT_KEY_ID);
   } catch (error) {
     // The first write may fail before replacing the working credential; revoke the new key first.
     if (key.id) {
-      await api(`/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys/${encodeURIComponent(key.id)}`, { method: "DELETE", session }).catch((revokeError: unknown) =>
-        console.warn("[omnisynth] could not revoke an endpoint key that failed to store:", errorMessage(revokeError)),
-      );
+      try {
+        const safeNewKeyId = assertSafePathSegment(key.id, "endpoint key ID");
+        await api(`/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys/${encodeURIComponent(safeNewKeyId)}`, { method: "DELETE", session });
+      } catch (revokeError: unknown) {
+        console.warn("[omnisynth] could not revoke an endpoint key that failed to store:", errorMessage(revokeError));
+      }
     }
     if (newKeyStored && previousKeyId && previousEndpointRaw && previousApiOrigin === issuingApiOrigin) {
       try {
         const previousEndpoint = JSON.parse(previousEndpointRaw) as DittoEndpoint;
-        await api(`/api/v5/inference/endpoints/${encodeURIComponent(previousEndpoint.id)}/keys/${encodeURIComponent(previousKeyId)}`, { method: "DELETE", session });
+        const safePrevEndpointId = assertSafePathSegment(previousEndpoint.id, "endpoint ID");
+        const safePrevKeyId = assertSafePathSegment(previousKeyId, "endpoint key ID");
+        await api(`/api/v5/inference/endpoints/${encodeURIComponent(safePrevEndpointId)}/keys/${encodeURIComponent(safePrevKeyId)}`, { method: "DELETE", session });
       } catch (revokeError: unknown) {
         console.warn("[omnisynth] could not revoke the previous endpoint key:", errorMessage(revokeError));
       }
@@ -476,8 +487,10 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
   if (previousKeyId && previousEndpointRaw && previousApiOrigin === issuingApiOrigin) {
     try {
       const previousEndpoint = JSON.parse(previousEndpointRaw) as DittoEndpoint;
+      const safePrevEndpointId = assertSafePathSegment(previousEndpoint.id, "endpoint ID");
+      const safePrevKeyId = assertSafePathSegment(previousKeyId, "endpoint key ID");
       // The session captured for the mint: the previous key belongs to that account and host.
-      await api(`/api/v5/inference/endpoints/${encodeURIComponent(previousEndpoint.id)}/keys/${encodeURIComponent(previousKeyId)}`, { method: "DELETE", session });
+      await api(`/api/v5/inference/endpoints/${encodeURIComponent(safePrevEndpointId)}/keys/${encodeURIComponent(safePrevKeyId)}`, { method: "DELETE", session });
     } catch (error) {
       console.warn("[omnisynth] could not revoke the previous endpoint key:", errorMessage(error));
     }

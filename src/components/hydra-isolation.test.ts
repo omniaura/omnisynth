@@ -2139,3 +2139,10 @@ test("Pass 46: Hydra blocks zero-cost GLSL body/ALU amplification, builtin name 
   assert.match(hydraMainSrc, /for \(const attr of \["type", "media", "disabled", "hidden", "style", "class"\] as const\)/);
   assert.equal(hydraMainSrc.includes("!== hostStyleInitialText"), false, "restoreHydraSurface must rewrite hostStyleNode textContent unconditionally to wipe CSSOM mutations");
 });
+
+test("Pass 47: Hydra restoreHydraSurface removes replaced document.documentElement before restoring hostDocEl and clears DOM before resetting timers", () => {
+  const hydraMainSrc = read("hydra/main.ts");
+  assert.match(hydraMainSrc, /const _NodeRemoveChild = typeof Node !== "undefined" \? Node\.prototype\.removeChild : undefined;/);
+  assert.match(hydraMainSrc, /if \(liveDocEl && liveDocEl !== hostDocEl\) \{\s*_ReflectApply\(_NodeRemoveChild, document, \[liveDocEl\]\);/);
+  assert.match(hydraMainSrc, /function clearSketchTimers\(\): void \{\s*scopedListeners\.resetEpoch\(\);\s*scopedTimers\.resetEpoch\(\);\s*\}/);
+});

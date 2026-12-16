@@ -157,6 +157,11 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "navigation",
   "speechSynthesis",
   "SpeechSynthesisUtterance",
+  "SpeechRecognition",
+  "webkitSpeechRecognition",
+  "CloseWatcher",
+  "EditContext",
+  "RemotePlayback",
   "EyeDropper",
   "Serial",
   "USB",
@@ -180,9 +185,14 @@ export const REUSED_FRAME_BLOCKED_OBSERVERS: readonly string[] = [
   "cancelIdleCallback",
   "ResizeObserver",
   "MutationObserver",
+  "WebKitMutationObserver",
   "IntersectionObserver",
   "PerformanceObserver",
   "ReportingObserver",
+  "customElements",
+  "CustomElementRegistry",
+  "ViewTransition",
+  "FinalizationRegistry",
   "scheduler",
   "TaskController",
   "TaskSignal",
@@ -1949,7 +1959,7 @@ export function installScopedTimers(opts: InstallScopedTimersOptions): ScopedTim
   }
 
   if (rawRaf && rawCancelRaf) {
-    defineTimer("requestAnimationFrame", function requestAnimationFrame(cb: unknown) {
+    const scopedRaf = function requestAnimationFrame(cb: unknown) {
       if (typeof cb !== "function") throw new _Error(`${label} requestAnimationFrame() requires a function callback.`);
       if (setSize(rafs as Set<unknown>) + pendingRafs >= maxTimers) {
         throw new _Error(`${label} requestAnimationFrame() active callback limit exceeded.`);
@@ -1970,14 +1980,19 @@ export function installScopedTimers(opts: InstallScopedTimersOptions): ScopedTim
       }
       _ReflectApply(_SetAdd, rafs, [handle]);
       return handle;
-    });
-    defineTimer("cancelAnimationFrame", function cancelAnimationFrame(id?: unknown) {
+    };
+    const scopedCancelRaf = function cancelAnimationFrame(id?: unknown) {
       const n = _Number(id);
       if (_ReflectApply(_SetHas, rafs, [n]) as boolean) {
         _ReflectApply(_SetDelete, rafs, [n]);
         _ReflectApply(rawCancelRaf, target, [n]);
       }
-    });
+    };
+    defineTimer("requestAnimationFrame", scopedRaf);
+    defineTimer("cancelAnimationFrame", scopedCancelRaf);
+    // Also lock Chromium/WebKit legacy rAF aliases so untrusted code cannot bypass epoch revocation or timer caps.
+    if ("webkitRequestAnimationFrame" in target) defineTimer("webkitRequestAnimationFrame", scopedRaf);
+    if ("webkitCancelAnimationFrame" in target) defineTimer("webkitCancelAnimationFrame", scopedCancelRaf);
   }
 
   return {
@@ -2071,6 +2086,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const allowUntrustedRegistration = opts.allowUntrustedRegistration;
   let active = !opts.initialBypass;
   let epoch = 0;
+  let inEpochReset = false;
 
   interface ListenerEntry {
     receiver: object;
@@ -2271,38 +2287,95 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       }
     }
   };
-  const inlineEventHostProtos = (): unknown[] => [
-    target,
-    typeof target.Window === "function" ? (target.Window as { prototype?: unknown }).prototype : null,
-    typeof target.Document === "function" ? (target.Document as { prototype?: unknown }).prototype : null,
-    typeof target.HTMLElement === "function" ? (target.HTMLElement as { prototype?: unknown }).prototype : null,
-    typeof target.Element === "function" ? (target.Element as { prototype?: unknown }).prototype : null,
-    typeof target.SVGElement === "function" ? (target.SVGElement as { prototype?: unknown }).prototype : null,
-    typeof target.MathMLElement === "function" ? (target.MathMLElement as { prototype?: unknown }).prototype : null,
-    typeof target.HTMLBodyElement === "function" ? (target.HTMLBodyElement as { prototype?: unknown }).prototype : null,
-    typeof target.HTMLFrameSetElement === "function" ? (target.HTMLFrameSetElement as { prototype?: unknown }).prototype : null,
-    typeof target.Animation === "function" ? (target.Animation as { prototype?: unknown }).prototype : null,
-    typeof target.FontFaceSet === "function" ? (target.FontFaceSet as { prototype?: unknown }).prototype : null,
-    typeof target.Performance === "function" ? (target.Performance as { prototype?: unknown }).prototype : null,
-    typeof target.BaseAudioContext === "function" ? (target.BaseAudioContext as { prototype?: unknown }).prototype : null,
-    typeof target.AudioContext === "function" ? (target.AudioContext as { prototype?: unknown }).prototype : null,
-    typeof target.OfflineAudioContext === "function" ? (target.OfflineAudioContext as { prototype?: unknown }).prototype : null,
-    typeof target.AudioScheduledSourceNode === "function" ? (target.AudioScheduledSourceNode as { prototype?: unknown }).prototype : null,
-    typeof target.ScriptProcessorNode === "function" ? (target.ScriptProcessorNode as { prototype?: unknown }).prototype : null,
-    typeof target.AudioWorkletNode === "function" ? (target.AudioWorkletNode as { prototype?: unknown }).prototype : null,
-    typeof target.XMLHttpRequestEventTarget === "function" ? (target.XMLHttpRequestEventTarget as { prototype?: unknown }).prototype : null,
-    typeof target.XMLHttpRequest === "function" ? (target.XMLHttpRequest as { prototype?: unknown }).prototype : null,
-    typeof target.HTMLMediaElement === "function" ? (target.HTMLMediaElement as { prototype?: unknown }).prototype : null,
-    typeof target.HTMLVideoElement === "function" ? (target.HTMLVideoElement as { prototype?: unknown }).prototype : null,
-    typeof target.OffscreenCanvas === "function" ? (target.OffscreenCanvas as { prototype?: unknown }).prototype : null,
-    typeof target.MediaQueryList === "function" ? (target.MediaQueryList as { prototype?: unknown }).prototype : null,
-    typeof target.VisualViewport === "function" ? (target.VisualViewport as { prototype?: unknown }).prototype : null,
-    typeof target.ScreenOrientation === "function" ? (target.ScreenOrientation as { prototype?: unknown }).prototype : null,
-    typeof target.NetworkInformation === "function" ? (target.NetworkInformation as { prototype?: unknown }).prototype : null,
-    typeof target.PermissionStatus === "function" ? (target.PermissionStatus as { prototype?: unknown }).prototype : null,
-    typeof target.FileReader === "function" ? (target.FileReader as { prototype?: unknown }).prototype : null,
-    typeof target.AbortSignal === "function" ? (target.AbortSignal as { prototype?: unknown }).prototype : null,
-  ];
+  const inlineEventHostProtos = (): unknown[] => {
+    const seenProtos = new _WeakSet<object>();
+    const hosts: object[] = [];
+    const addHost = (candidate: unknown) => {
+      if (!candidate || typeof candidate !== "object") return;
+      if (_ReflectApply(_WeakSetHas, seenProtos, [candidate]) as boolean) return;
+      _ReflectApply(_WeakSetAdd, seenProtos, [candidate]);
+      hosts[hosts.length] = candidate;
+    };
+    const explicit: unknown[] = [
+      target,
+      typeof target.Window === "function" ? (target.Window as { prototype?: unknown }).prototype : null,
+      typeof target.Document === "function" ? (target.Document as { prototype?: unknown }).prototype : null,
+      typeof target.HTMLElement === "function" ? (target.HTMLElement as { prototype?: unknown }).prototype : null,
+      typeof target.Element === "function" ? (target.Element as { prototype?: unknown }).prototype : null,
+      typeof target.SVGElement === "function" ? (target.SVGElement as { prototype?: unknown }).prototype : null,
+      typeof target.MathMLElement === "function" ? (target.MathMLElement as { prototype?: unknown }).prototype : null,
+      typeof target.HTMLBodyElement === "function" ? (target.HTMLBodyElement as { prototype?: unknown }).prototype : null,
+      typeof target.HTMLFrameSetElement === "function" ? (target.HTMLFrameSetElement as { prototype?: unknown }).prototype : null,
+      typeof target.Animation === "function" ? (target.Animation as { prototype?: unknown }).prototype : null,
+      typeof target.FontFaceSet === "function" ? (target.FontFaceSet as { prototype?: unknown }).prototype : null,
+      typeof target.Performance === "function" ? (target.Performance as { prototype?: unknown }).prototype : null,
+      typeof target.BaseAudioContext === "function" ? (target.BaseAudioContext as { prototype?: unknown }).prototype : null,
+      typeof target.AudioContext === "function" ? (target.AudioContext as { prototype?: unknown }).prototype : null,
+      typeof target.OfflineAudioContext === "function" ? (target.OfflineAudioContext as { prototype?: unknown }).prototype : null,
+      typeof target.AudioScheduledSourceNode === "function" ? (target.AudioScheduledSourceNode as { prototype?: unknown }).prototype : null,
+      typeof target.ScriptProcessorNode === "function" ? (target.ScriptProcessorNode as { prototype?: unknown }).prototype : null,
+      typeof target.AudioWorkletNode === "function" ? (target.AudioWorkletNode as { prototype?: unknown }).prototype : null,
+      typeof target.XMLHttpRequestEventTarget === "function" ? (target.XMLHttpRequestEventTarget as { prototype?: unknown }).prototype : null,
+      typeof target.XMLHttpRequest === "function" ? (target.XMLHttpRequest as { prototype?: unknown }).prototype : null,
+      typeof target.HTMLMediaElement === "function" ? (target.HTMLMediaElement as { prototype?: unknown }).prototype : null,
+      typeof target.HTMLVideoElement === "function" ? (target.HTMLVideoElement as { prototype?: unknown }).prototype : null,
+      typeof target.OffscreenCanvas === "function" ? (target.OffscreenCanvas as { prototype?: unknown }).prototype : null,
+      typeof target.MediaQueryList === "function" ? (target.MediaQueryList as { prototype?: unknown }).prototype : null,
+      typeof target.VisualViewport === "function" ? (target.VisualViewport as { prototype?: unknown }).prototype : null,
+      typeof target.ScreenOrientation === "function" ? (target.ScreenOrientation as { prototype?: unknown }).prototype : null,
+      typeof target.NetworkInformation === "function" ? (target.NetworkInformation as { prototype?: unknown }).prototype : null,
+      typeof target.PermissionStatus === "function" ? (target.PermissionStatus as { prototype?: unknown }).prototype : null,
+      typeof target.FileReader === "function" ? (target.FileReader as { prototype?: unknown }).prototype : null,
+      typeof target.AbortSignal === "function" ? (target.AbortSignal as { prototype?: unknown }).prototype : null,
+      typeof target.TextTrackList === "function" ? (target.TextTrackList as { prototype?: unknown }).prototype : null,
+      typeof target.TextTrack === "function" ? (target.TextTrack as { prototype?: unknown }).prototype : null,
+      typeof target.TextTrackCue === "function" ? (target.TextTrackCue as { prototype?: unknown }).prototype : null,
+      typeof target.VTTCue === "function" ? (target.VTTCue as { prototype?: unknown }).prototype : null,
+      typeof target.CloseWatcher === "function" ? (target.CloseWatcher as { prototype?: unknown }).prototype : null,
+      typeof target.WindowControlsOverlay === "function" ? (target.WindowControlsOverlay as { prototype?: unknown }).prototype : null,
+      typeof target.EditContext === "function" ? (target.EditContext as { prototype?: unknown }).prototype : null,
+      typeof target.RemotePlayback === "function" ? (target.RemotePlayback as { prototype?: unknown }).prototype : null,
+      typeof target.SpeechRecognition === "function" ? (target.SpeechRecognition as { prototype?: unknown }).prototype : null,
+      typeof target.webkitSpeechRecognition === "function" ? (target.webkitSpeechRecognition as { prototype?: unknown }).prototype : null,
+    ];
+    for (let i = 0; i < explicit.length; i++) addHost(explicit[i]);
+    // Also discover any remaining EventTarget subclass prototypes exposed on the global object
+    // via descriptor inspection (zero getter invocation) so newly added Chromium EventTargets
+    // cannot retain unwrapped `on*` inline handlers across epochs.
+    const etPrototype =
+      typeof target.EventTarget === "function"
+        ? ((target.EventTarget as { prototype?: unknown }).prototype ?? null)
+        : null;
+    const msgPortPrototype =
+      typeof target.MessagePort === "function"
+        ? ((target.MessagePort as { prototype?: unknown }).prototype ?? null)
+        : null;
+    if (etPrototype && typeof etPrototype === "object") {
+      try {
+        const gNames = _ObjectGetOwnPropertyNames(target);
+        for (let gi = 0; gi < gNames.length; gi++) {
+          const gDesc = _ObjectGetOwnPropertyDescriptor(target, gNames[gi]);
+          if (!gDesc || typeof gDesc.value !== "function") continue;
+          const pDesc = _ObjectGetOwnPropertyDescriptor(gDesc.value, "prototype");
+          const proto = pDesc && typeof pDesc.value === "object" ? pDesc.value : null;
+          if (!proto || proto === msgPortPrototype) continue;
+          let cur: unknown = proto;
+          let inheritsEt = false;
+          for (let hops = 0; cur && typeof cur === "object" && hops < 16; hops++) {
+            if (cur === etPrototype) {
+              inheritsEt = true;
+              break;
+            }
+            cur = _ObjectGetPrototypeOf(cur);
+          }
+          if (inheritsEt) addHost(proto);
+        }
+      } catch {
+        /* ignore host enumeration errors */
+      }
+    }
+    return hosts;
+  };
   const allResettableHandlerProps: string[] = [];
   (() => {
     const seen = new _Set<string>();
@@ -2603,6 +2676,21 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           /* ignore */
         }
       }
+      const startVtDesc = _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "startViewTransition");
+      if (startVtDesc && startVtDesc.configurable !== false) {
+        try {
+          _ObjectDefineProperty(docProtoForAnim, "startViewTransition", {
+            configurable: false,
+            writable: false,
+            enumerable: startVtDesc.enumerable ?? true,
+            value: function startViewTransition() {
+              throw new _Error(`${label} disables Document.prototype.startViewTransition().`);
+            },
+          });
+        } catch {
+          /* ignore */
+        }
+      }
     }
     captureDomBaseline();
   };
@@ -2632,7 +2720,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
               if (!active) {
                 return _ReflectApply(origSet, this, [value]);
               }
-              if (value != null && allowUntrustedRegistration && !allowUntrustedRegistration()) {
+              if (value != null && (inEpochReset || (allowUntrustedRegistration && !allowUntrustedRegistration()))) {
                 throw new _Error(`${label} cannot assign ${prop} while a stopped evaluation is settling.`);
               }
               if (typeof value === "function") {
@@ -2663,7 +2751,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
                 slot = value;
                 return;
               }
-              if (value != null && allowUntrustedRegistration && !allowUntrustedRegistration()) {
+              if (value != null && (inEpochReset || (allowUntrustedRegistration && !allowUntrustedRegistration()))) {
                 throw new _Error(`${label} cannot assign ${prop} while a stopped evaluation is settling.`);
               }
               if (typeof value === "function") {
@@ -2743,7 +2831,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           const isAllowedAudioEnded = Boolean(
             typeStr === "ended" && allowAudioNodeEnded && allowAudioNodeEnded(receiver),
           );
-          if (allowUntrustedRegistration && !allowUntrustedRegistration() && !isAllowedAudioEnded) {
+          if ((inEpochReset || (allowUntrustedRegistration && !allowUntrustedRegistration())) && !isAllowedAudioEnded) {
             throw new _Error(`${label} cannot register event listeners while a stopped evaluation is settling.`);
           }
           if (listener === null || listener === undefined) return;
@@ -3080,6 +3168,17 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       lockBlockedMessageHandlers();
     },
     resetEpoch() {
+      // Advance `epoch` first so prior-epoch callbacks (e.g. `Animation.oncancel` fired synchronously
+      // by `anim.cancel()`) are immediately inert; hold `inEpochReset = true` while clearing inline
+      // handlers and pruning untrusted DOM nodes so no synchronous removal lifecycle callback can
+      // register listeners or handlers, then advance `epoch` again and revoke all active listeners.
+      epoch++;
+      inEpochReset = true;
+      try {
+        clearInlineHandlers();
+      } finally {
+        inEpochReset = false;
+      }
       epoch++;
       const iter = _ReflectApply(_SetValues, activeListeners, []) as IterableIterator<ListenerEntry>;
       for (;;) {
@@ -3096,7 +3195,6 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         }
       }
       _ReflectApply(_SetClear, activeListeners, []);
-      clearInlineHandlers();
     },
     addHostListener(eventTarget, type, listener, options) {
       if (origAdd) {

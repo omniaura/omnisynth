@@ -1909,13 +1909,21 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       isMp4StructuralContainerFourcc(off) || isMp4MetadataContainerFourcc(off);
     const isMetaFourcc = (off: number): boolean => match4(b, off, 0x6d, 0x65, 0x74, 0x61); // meta
     const metaChildStart = (bodyStart: number, bodyEnd: number): number => {
-      // Match FFmpeg `mov_read_meta`: QuickTime `meta` omits the 4-byte FullBox header when bytes +4..+7 are `hdlr`.
-      if (bodyStart + 8 <= bodyEnd && match4(b, bodyStart + 4, 0x68, 0x64, 0x6c, 0x72)) return bodyStart;
+      // Match FFmpeg `mov_read_meta`: scan forward in 4-byte steps for `hdlr` and rewind 4 bytes
+      // to its box size header (failing closed if `hdlr` appears at offset 0 and would rewind
+      // into the enclosing `meta` header). Falls back to FullBox `+4` when no `hdlr` is present.
+      for (let p = bodyStart; p + 4 <= bodyEnd; p += 4) {
+        if (match4(b, p, 0x68, 0x64, 0x6c, 0x72)) {
+          if (p < bodyStart + 4) return -1;
+          return p - 4;
+        }
+      }
       return bodyStart + 4;
     };
     const isRejectedDynamicMp4Fourcc = (off: number): boolean =>
       match4(b, off, 0x6d, 0x6f, 0x6f, 0x66) || // moof
       match4(b, off, 0x6d, 0x76, 0x65, 0x78) || // mvex
+      match4(b, off, 0x74, 0x72, 0x61, 0x66) || // traf (Track Fragment Box; mov_read_traf recurses via mov_read_default)
       match4(b, off, 0x63, 0x6d, 0x6f, 0x76); // cmov
 
     let pos = start;
@@ -1943,6 +1951,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         if (!walkBoxes(bodyStart, bodyEnd, depth + 1, track, childInMetadata)) return false;
       } else if (isMetaFourcc(pos + 4)) {
         const mStart = metaChildStart(bodyStart, bodyEnd);
+        if (mStart < 0) return false;
         if (mStart <= bodyEnd && !walkBoxes(mStart, bodyEnd, depth + 1, track, true)) return false;
       } else if (match4(b, pos + 4, 0x74, 0x72, 0x61, 0x6b)) {
         const curTrack: TrackInfo = {
@@ -2137,7 +2146,11 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                     // ISO BMFF / FFmpeg mov_read_default: size === 0 extends to the end of vLim.
                     vSize = vLim - vPos;
                   }
-                  if (vSize < vHdrLen || vPos + vSize > vLim) break;
+                  if (vSize < vHdrLen) break;
+                  // Match FFmpeg `mov_read_default`: clamp oversized child boxes to the enclosing
+                  // sample-entry limit instead of breaking early so smuggled audio `esds`/containers
+                  // inside a `VisualSampleEntry` cannot evade inspection.
+                  if (vPos + vSize > vLim) vSize = vLim - vPos;
                   const vBodyStart = vPos + vHdrLen;
                   const vBodyEnd = vPos + vSize;
                   if (match4(b, vPos + 4, 0x65, 0x73, 0x64, 0x73)) {
@@ -2163,6 +2176,10 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                     if (visualAudioSmuggle) return;
                   } else if (isMetaFourcc(vPos + 4)) {
                     const mStart = metaChildStart(vBodyStart, vBodyEnd);
+                    if (mStart < 0) {
+                      visualAudioSmuggle = true;
+                      return;
+                    }
                     if (mStart <= vBodyEnd) {
                       scanVisualChildren(mStart, vBodyEnd, vDepth + 1, true);
                       if (visualAudioSmuggle) return;
@@ -2355,6 +2372,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   if (!scanStsdChildren(cBodyStart, cBodyEnd, cDepth + 1, cInMetadata || isMp4MetadataContainerFourcc(cPos + 4))) return false;
                 } else if (isMetaFourcc(cPos + 4)) {
                   const mStart = metaChildStart(cBodyStart, cBodyEnd);
+                  if (mStart < 0) return false;
                   if (mStart <= cBodyEnd && !scanStsdChildren(mStart, cBodyEnd, cDepth + 1, true)) return false;
                 }
                 cPos = cBodyEnd;

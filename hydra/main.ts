@@ -77,6 +77,11 @@ const _MessageEventOriginGet =
 const _MessageEventDataGet =
   typeof MessageEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "data")?.get : undefined;
 const _NodeAppendChild = typeof Node !== "undefined" ? Node.prototype.appendChild : undefined;
+const _NodeRemoveChild = typeof Node !== "undefined" ? Node.prototype.removeChild : undefined;
+const _DocumentElementGet =
+  typeof Document !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(Document.prototype, "documentElement")?.get
+    : undefined;
 const _NodeTextContentDesc =
   typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "textContent") : undefined;
 const _NodeTextContentGet = _NodeTextContentDesc?.get;
@@ -434,8 +439,14 @@ const ensureParent = (child: Node | null | undefined, expectedParent: Node | nul
 const restoreHydraSurface = (): void => {
   try {
     // Restore the exact DOM ancestor chain (`document -> html -> head/body`, `head -> style`,
-    // `body -> #hydra`) so reparenting `#hydra` into `<head>` or detaching `<body>`/`<head>`/`<html>`
-    // cannot permanently blank visuals across sketch resets.
+    // `body -> #hydra`) so reparenting `#hydra` into `<head>`, replacing `document.documentElement`,
+    // or detaching `<body>`/`<head>`/`<html>` cannot permanently blank visuals across sketch resets.
+    if (hostDocEl && _NodeRemoveChild) {
+      const liveDocEl = _DocumentElementGet ? (_ReflectApply(_DocumentElementGet, document, []) as Node | null) : document.documentElement;
+      if (liveDocEl && liveDocEl !== hostDocEl) {
+        _ReflectApply(_NodeRemoveChild, document, [liveDocEl]);
+      }
+    }
     ensureParent(hostDocEl, document);
     ensureParent(hostHead, hostDocEl);
     ensureParent(hostBody, hostDocEl);
@@ -550,8 +561,8 @@ const scope = new Proxy(_ObjectFreeze(_ObjectCreate(null)) as Record<string, unk
 });
 
 function clearSketchTimers(): void {
-  scopedTimers.resetEpoch();
   scopedListeners.resetEpoch();
+  scopedTimers.resetEpoch();
 }
 
 function evaluate(code: string): void {

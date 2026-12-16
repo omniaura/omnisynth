@@ -25,6 +25,37 @@ export function validateServiceBaseUrl(raw: unknown, label = "base URL"): string
   return u.href.replace(/\/+$/, "");
 }
 
+/** Return true iff `raw` is a valid credential-free http(s) URL targeting a loopback host. */
+export function isLoopbackServiceUrl(raw: unknown): boolean {
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  const u = URL.parse(raw.trim());
+  if (!u || (u.protocol !== "http:" && u.protocol !== "https:")) return false;
+  if (u.username || u.password || u.search || u.hash || u.href.includes("?") || u.href.includes("#")) return false;
+  const host = u.hostname.toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+}
+
+const MAX_PATH_SEGMENT_CHARS = 256;
+
+/**
+ * Validate an API path segment (such as an endpoint or key ID) before URL interpolation.
+ * Rejects RFC 3986 dot segments (`"."` / `".."`), which `encodeURIComponent` leaves unescaped
+ * and `fetch()` normalizes upward (e.g. `DELETE .../keys/..` -> `DELETE .../endpoints/<id>`),
+ * as well as path separators, percent escapes, query/fragment delimiters, whitespace, and control chars.
+ */
+export function assertSafePathSegment(raw: unknown, label = "identifier"): string {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_PATH_SEGMENT_CHARS) {
+    throw new Error(`Invalid ${label}`);
+  }
+  if (raw !== raw.trim() || raw === "." || raw === "..") {
+    throw new Error(`Invalid ${label}`);
+  }
+  if (/[\/\\?#%\s\u0000-\u001f\u007f-\u009f]/.test(raw)) {
+    throw new Error(`Invalid ${label}`);
+  }
+  return raw;
+}
+
 function isDittoHostedDomain(hostname: string): boolean {
   const h = hostname.toLowerCase();
   return h === "heyditto.ai" || h.endsWith(".heyditto.ai");

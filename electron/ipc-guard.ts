@@ -11,7 +11,7 @@ import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { ChatRequest, ProviderId } from "../shared/ipc";
-import { validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
+import { assertSafePathSegment, isLoopbackServiceUrl, validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
 import {
   buildBudgetedResponse,
   createFetchMemoryBudget,
@@ -26,7 +26,7 @@ import {
   type FetchMemoryBudget,
 } from "../shared/net.ts";
 
-export { isInternalIp, validateDeviceVerificationUrl, validateDittoExternalUrl };
+export { assertSafePathSegment, isInternalIp, isLoopbackServiceUrl, validateDeviceVerificationUrl, validateDittoExternalUrl };
 
 export const MAX_CHAT_MESSAGES = 512;
 export const MAX_CHAT_TOOLS = 256;
@@ -744,13 +744,48 @@ export function parseCodexConfig(text: string): { baseUrl?: string; envKey?: str
 
 /**
  * Build a portable shell command that emits marker-framed, NUL-separated `KEY=VALUE`
- * entries via `/usr/bin/env awk` (works on macOS BSD awk and Linux gawk/mawk without `env -0`,
- * works in both POSIX and csh-family shells without the `command` builtin, and bypasses
- * interactive shell functions that might shadow `awk`, `printf`, or `env`).
+ * entries via `/usr/bin/env PATH=/usr/bin:/bin awk` (works on macOS BSD awk and Linux
+ * gawk/mawk without `env -0`, works in both POSIX and csh-family shells without the
+ * `command` builtin, resists caller `PATH` hijacking of `awk`, and bypasses interactive
+ * shell functions that might shadow `awk`, `printf`, or `env`).
  */
 export function buildLoginEnvCommand(marker: string): string {
   if (!/^[A-Za-z0-9_]+$/.test(marker)) throw new Error("invalid login-env framing marker");
-  return `/usr/bin/env awk -v m='${marker}' 'BEGIN{printf "%s%c",m,0; for(k in ENVIRON) printf "%s=%s%c",k,ENVIRON[k],0; printf "%s%c",m,0}'`;
+  return `/usr/bin/env PATH=/usr/bin:/bin awk -v m='${marker}' 'BEGIN{printf "%s%c",m,0; for(k in ENVIRON) printf "%s=%s%c",k,ENVIRON[k],0; printf "%s%c",m,0}'`;
+}
+
+const LOGIN_SHELL_SAFE_ENV_KEYS = ["USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR"] as const;
+
+/**
+ * Build a minimal, injection-resistant environment for spawning the user's login shell
+ * during `warmLoginEnv()`. Strips shell startup/hook/loader variables (`ZDOTDIR`,
+ * `BASH_ENV`, `ENV`, `CDPATH`, `FPATH`, `SHELLOPTS`, `BASHOPTS`, `PROMPT_COMMAND`,
+ * `PS4`, `IFS`, `DYLD_*`, `LD_*`, `NODE_OPTIONS`, etc.), pins `PATH` to standard system
+ * directories, and pins `HOME` to the OS account directory (`os.userInfo().homedir`) so
+ * a caller-forged `ZDOTDIR` or `HOME` cannot execute arbitrary startup scripts under signed
+ * `OmniSynth.app`.
+ */
+export function buildSafeLoginShellEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  opts: { shell: string; homeDir?: string },
+): Record<string, string> {
+  const out = Object.create(null) as Record<string, string>;
+  for (const key of LOGIN_SHELL_SAFE_ENV_KEYS) {
+    const val = baseEnv[key];
+    if (typeof val === "string" && val.length > 0 && !/[\u0000]/.test(val)) {
+      out[key] = val;
+    }
+  }
+  const safeHome =
+    typeof opts.homeDir === "string" && opts.homeDir.trim() && isAbsolute(opts.homeDir.trim()) && !/[\u0000-\u001f\u007f]/.test(opts.homeDir)
+      ? opts.homeDir.trim()
+      : typeof baseEnv.HOME === "string" && baseEnv.HOME.trim() && isAbsolute(baseEnv.HOME.trim()) && !/[\u0000-\u001f\u007f]/.test(baseEnv.HOME)
+        ? baseEnv.HOME.trim()
+        : undefined;
+  if (safeHome) out.HOME = safeHome;
+  out.SHELL = opts.shell;
+  out.PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
+  return out;
 }
 
 /**
@@ -980,17 +1015,44 @@ export function isPackagedQaFileReadBlocked(opts: {
 }
 
 /**
+ * Detect macOS LaunchServices / `launchd`-parented launches (`ppid === 1`).
+ * On macOS, launching a signed app via `open -a` / `NSWorkspace.openApplication` makes
+ * `OmniSynth.app` its own macOS TCC responsible process under `launchd` (`ppid === 1`).
+ * Packaged QA automation (`scripts/qa-launch.mjs`) always spawns the binary directly from
+ * Node (`ppid > 1`), so refusing packaged QA/CDP mode when `ppid === 1` prevents local
+ * unprivileged processes from invoking LaunchServices to inherit `OmniSynth.app`'s TCC
+ * grants over CDP (`DOM.setFileInputFiles`).
+ */
+export function isLaunchServicesManagedProcess(opts: {
+  platform?: NodeJS.Platform;
+  ppid?: number;
+} = {}): boolean {
+  const platform = opts.platform ?? process.platform;
+  const ppid = opts.ppid ?? process.ppid;
+  return platform === "darwin" && ppid === 1;
+}
+
+/**
  * Resolve `OMNISYNTH_QA_PORT` safely:
  * - Never enabled in bundled CLI mode.
  * - In packaged builds, permitted ONLY alongside a verified disposable QA profile (`qaConsentAllowed`)
- *   so an env var alone can never bind an unauthenticated CDP listener to the user's real profile.
+ *   and never on LaunchServices/`launchd`-parented launches (`ppid === 1`) so an unprivileged local
+ *   process cannot use `open -a OmniSynth --env ...` to bind CDP under `OmniSynth.app`'s TCC identity.
  */
 export function resolveTrustedQaPort(
   rawPort: string | undefined,
-  opts: { isPackaged: boolean; cliMode: boolean; qaConsentAllowed: boolean },
+  opts: {
+    isPackaged: boolean;
+    cliMode: boolean;
+    qaConsentAllowed: boolean;
+    platform?: NodeJS.Platform;
+    ppid?: number;
+  },
 ): string | null {
   if (opts.cliMode) return null;
-  if (opts.isPackaged && !opts.qaConsentAllowed) return null;
+  if (opts.isPackaged && (!opts.qaConsentAllowed || isLaunchServicesManagedProcess({ platform: opts.platform, ppid: opts.ppid }))) {
+    return null;
+  }
   return parseQaPort(rawPort);
 }
 

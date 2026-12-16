@@ -11,11 +11,13 @@ import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import {
+  assertSafePathSegment,
   BridgeBodyBudgetError,
   BridgeBodyTooLargeError,
   buildBoundedChatBody,
   buildBudgetedHttpsResponse,
   buildLoginEnvCommand,
+  buildSafeLoginShellEnv,
   claimDroppedGrants,
   clampDeviceLoginTiming,
   classifyDesktopHttpsRequest,
@@ -35,6 +37,8 @@ import {
   isBlockedDesktopSessionRequest,
   isBlockedStrudelFrameRequest,
   isDisposableQaProfileDir,
+  isLaunchServicesManagedProcess,
+  isLoopbackServiceUrl,
   isPackagedQaCapabilityBlocked,
   isQaCredentialsIsolated,
   isSafeExternalUrl,
@@ -12149,4 +12153,401 @@ test("Pass 46: MP4 container-box recursion, SVG CDATA/viewBox/filter/CSS, frame 
   const convSrc = readFileSync(resolve(process.cwd(), "src", "lib", "conversation.ts"), "utf8");
   assert.match(convSrc, /turn\.id !== active\?\.id && !turn\.external && words\.every/);
   assert.match(convSrc, /if \(!turn \|\| turn\.external\) return "No conversation turn with that id\.";/);
+});
+
+test("Pass 47: MP4 traf/meta/VisualSampleEntry clamping, hyphenless webkit-* CSS aliases, reused-frame rAF/observer/customElements/ViewTransition/EventTarget lockdown, and Electron QA/warmLoginEnv/Ditto path hardening", async () => {
+  const {
+    DEFAULT_BLOCKED_GLOBALS,
+    REUSED_FRAME_BLOCKED_OBSERVERS,
+  } = await import("../../shared/frame-sandbox.ts");
+
+  // 1. MP4 pre-decode parser: traf rejection, meta leading-zero hdlr scan, and oversized VisualSampleEntry child box clamping.
+  const box = (type: string, body: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(8 + body.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, out.length, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(body, 8);
+    return out;
+  };
+  const concat = (...parts: Uint8Array[]): Uint8Array => {
+    const total = parts.reduce((n, p) => n + p.length, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  };
+  const ftyp = box("ftyp", new Uint8Array([0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0]));
+  const mvhdBody = new Uint8Array(96);
+  new DataView(mvhdBody.buffer).setUint32(12, 48000, false);
+  new DataView(mvhdBody.buffer).setUint32(16, 480, false);
+  const mdhdBody = new Uint8Array(24);
+  new DataView(mdhdBody.buffer).setUint32(12, 48000, false);
+  new DataView(mdhdBody.buffer).setUint32(16, 480, false);
+  const hdlrBody = (kind: string): Uint8Array => {
+    const b = new Uint8Array(24);
+    for (let i = 0; i < 4; i++) b[8 + i] = kind.charCodeAt(i);
+    return b;
+  };
+  const bigStscBody = new Uint8Array(4 + 4 + 12);
+  new DataView(bigStscBody.buffer).setUint32(4, 1, false);
+  new DataView(bigStscBody.buffer).setUint32(8, 1, false);
+  new DataView(bigStscBody.buffer).setUint32(12, 65536, false);
+  new DataView(bigStscBody.buffer).setUint32(16, 1, false);
+  const bigStcoBody = new Uint8Array(4 + 4 + 1000 * 4);
+  new DataView(bigStcoBody.buffer).setUint32(4, 1000, false);
+  for (let i = 0; i < 1000; i++) new DataView(bigStcoBody.buffer).setUint32(8 + i * 4, 4096, false);
+  const smallStts = new Uint8Array(16);
+  new DataView(smallStts.buffer).setUint32(4, 1, false);
+  new DataView(smallStts.buffer).setUint32(8, 1, false);
+  new DataView(smallStts.buffer).setUint32(12, 1024, false);
+  const smallStsz = new Uint8Array(12);
+  new DataView(smallStsz.buffer).setUint32(4, 16, false);
+  new DataView(smallStsz.buffer).setUint32(8, 1, false);
+  const lpcmEntry = new Uint8Array(36);
+  new DataView(lpcmEntry.buffer).setUint32(0, 36, false);
+  for (let i = 0; i < 4; i++) lpcmEntry[4 + i] = "sowt".charCodeAt(i);
+  new DataView(lpcmEntry.buffer).setUint16(24, 2, false);
+  new DataView(lpcmEntry.buffer).setUint16(32, 48000, false);
+  const stsdPcm = box("stsd", concat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), lpcmEntry));
+
+  // (a) `traf` inside `stbl` smuggling huge `stsc`/`stco` must be rejected fail-closed.
+  const trafSmuggle = concat(
+    ftyp,
+    box("moov", concat(
+      box("mvhd", mvhdBody),
+      box("trak", box("mdia", concat(
+        box("mdhd", mdhdBody),
+        box("hdlr", hdlrBody("soun")),
+        box("minf", box("stbl", concat(
+          stsdPcm,
+          box("stts", smallStts),
+          box("stsz", smallStsz),
+          box("traf", concat(box("stsc", bigStscBody), box("stco", bigStcoBody))),
+        ))),
+      ))),
+    )),
+  );
+  assert.equal(
+    estimateEncodedAudioSamples(trafSmuggle, 1_000_000, 48000).ok,
+    false,
+    "MP4 traf box smuggling sample tables must fail closed",
+  );
+
+  // (b) `meta` box with 8 leading zero bytes before `hdlr` + big `stsc`/`stco` must scan forward to `hdlr` and fail budget.
+  const metaSmuggle = concat(
+    ftyp,
+    box("moov", concat(
+      box("mvhd", mvhdBody),
+      box("trak", box("mdia", concat(
+        box("mdhd", mdhdBody),
+        box("hdlr", hdlrBody("soun")),
+        box("minf", box("stbl", concat(
+          stsdPcm,
+          box("stts", smallStts),
+          box("stsz", smallStsz),
+          box("meta", concat(new Uint8Array(8), box("hdlr", hdlrBody("mdir")), box("stsc", bigStscBody), box("stco", bigStcoBody))),
+        ))),
+      ))),
+    )),
+  );
+  assert.equal(
+    estimateEncodedAudioSamples(metaSmuggle, 1_000_000, 48000).ok,
+    false,
+    "MP4 meta box with leading zero padding before hdlr must not hide sample tables",
+  );
+
+  // (c) VisualSampleEntry (`hdlr="vide"`) with oversized child `esds(OTI=0x6b MP3)` whose declared vSize > vLim
+  // must clamp to vLim and reject the track instead of breaking early and dropping it.
+  const mp3EsdsBody = new Uint8Array([
+    0, 0, 0, 0, // FullBox version/flags
+    0x03, 0x10, 0x00, 0x01, 0x00, // ES_Descriptor
+    0x04, 0x0b, 0x6b, 0x15, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // DecoderConfigDescr OTI=0x6b (MP3)
+  ]);
+  const oversizedEsds = new Uint8Array(8 + mp3EsdsBody.length);
+  new DataView(oversizedEsds.buffer).setUint32(0, 0x0000ffff, false); // declared size > enclosing mp4v entry!
+  for (let i = 0; i < 4; i++) oversizedEsds[4 + i] = "esds".charCodeAt(i);
+  oversizedEsds.set(mp3EsdsBody, 8);
+  const mp4vEntry = new Uint8Array(86 + oversizedEsds.length);
+  new DataView(mp4vEntry.buffer).setUint32(0, mp4vEntry.length, false);
+  for (let i = 0; i < 4; i++) mp4vEntry[4 + i] = "mp4v".charCodeAt(i);
+  new DataView(mp4vEntry.buffer).setUint16(32, 640, false); // width=640 (< 1000 audio sr floor)
+  mp4vEntry.set(oversizedEsds, 86);
+  const videOversizedChild = concat(
+    ftyp,
+    box("moov", concat(
+      box("mvhd", mvhdBody),
+      box("trak", box("mdia", concat(
+        box("mdhd", mdhdBody),
+        box("hdlr", hdlrBody("vide")),
+        box("minf", box("stbl", concat(
+          box("stsd", concat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), mp4vEntry)),
+          box("stts", smallStts),
+          box("stsz", smallStsz),
+        ))),
+      ))),
+      box("trak", box("mdia", concat(
+        box("mdhd", mdhdBody),
+        box("hdlr", hdlrBody("soun")),
+        box("minf", box("stbl", concat(
+          stsdPcm,
+          box("stts", smallStts),
+          box("stsz", smallStsz),
+        ))),
+      ))),
+    )),
+  );
+  assert.equal(
+    estimateEncodedAudioSamples(videOversizedChild, 1_000_000, 48000).ok,
+    false,
+    "Oversized child esds inside hdlr='vide' VisualSampleEntry must be clamped and rejected",
+  );
+
+  // 2. Sandbox globals/observers lists and runtime checks in an isolated child process.
+  assert.ok(REUSED_FRAME_BLOCKED_OBSERVERS.includes("WebKitMutationObserver"));
+  assert.ok(REUSED_FRAME_BLOCKED_OBSERVERS.includes("customElements"));
+  assert.ok(REUSED_FRAME_BLOCKED_OBSERVERS.includes("CustomElementRegistry"));
+  assert.ok(REUSED_FRAME_BLOCKED_OBSERVERS.includes("ViewTransition"));
+  assert.ok(REUSED_FRAME_BLOCKED_OBSERVERS.includes("FinalizationRegistry"));
+  assert.ok(DEFAULT_BLOCKED_GLOBALS.includes("CloseWatcher"));
+  assert.ok(DEFAULT_BLOCKED_GLOBALS.includes("SpeechRecognition"));
+  assert.ok(DEFAULT_BLOCKED_GLOBALS.includes("webkitSpeechRecognition"));
+
+  const childScript = `
+    import assert from "node:assert/strict";
+    import { installGraphicsAllocationGuards } from "./shared/graphics-budget.ts";
+    import { installScopedEventListeners, installScopedTimers } from "./shared/frame-sandbox.ts";
+
+    // (a) Hyphenless webkit-* CSSStyleDeclaration aliases must validate data: URLs.
+    const setProps = [];
+    class FakeCSSStyleDeclaration {
+      setProperty(k, v) { setProps.push([k, v]); }
+      getPropertyValue(k) { return ""; }
+    }
+    class FakeCSSStyleProperties extends FakeCSSStyleDeclaration {}
+    globalThis.CSSStyleDeclaration = FakeCSSStyleDeclaration;
+    globalThis.CSSStyleProperties = FakeCSSStyleProperties;
+    installGraphicsAllocationGuards({ maxDim: 4096 });
+    const hugePng = new Uint8Array(24);
+    hugePng.set([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82], 0);
+    new DataView(hugePng.buffer).setUint32(16, 16384, false);
+    new DataView(hugePng.buffer).setUint32(20, 16384, false);
+    const bombUrl = 'url("data:image/png;base64,' + Buffer.from(hugePng).toString("base64") + '")';
+    const st = new FakeCSSStyleProperties();
+    for (const alias of [
+      "webkit-mask-image",
+      "webkit-mask",
+      "webkit-filter",
+      "webkit-border-image",
+      "webkit-box-reflect",
+      "webkit-clip-path",
+      "webkit-mask-box-image",
+      "webkit-mask-box-image-source",
+      "webkit-shape-outside",
+      "webkit-backdrop-filter",
+    ]) {
+      assert.throws(() => { st[alias] = bombUrl; }, RangeError, "alias " + alias + " must reject oversized PNG");
+    }
+    assert.equal(setProps.length, 0);
+
+    // (b) webkitRequestAnimationFrame / webkitCancelAnimationFrame are epoch-scoped and capped.
+    let nextRafId = 1;
+    const rafQueue = new Map();
+    const timerTarget = {
+      requestAnimationFrame(cb) { const id = nextRafId++; rafQueue.set(id, cb); return id; },
+      cancelAnimationFrame(id) { rafQueue.delete(id); },
+      webkitRequestAnimationFrame(cb) { const id = nextRafId++; rafQueue.set(id, cb); return id; },
+      webkitCancelAnimationFrame(id) { rafQueue.delete(id); },
+    };
+    const timers = installScopedTimers({ target: timerTarget, label: "Test", maxTimers: 2 });
+    let wrafHits = 0;
+    const id1 = timerTarget.webkitRequestAnimationFrame(() => { wrafHits++; });
+    timerTarget.webkitRequestAnimationFrame(() => { wrafHits++; });
+    assert.throws(() => timerTarget.webkitRequestAnimationFrame(() => {}), /limit exceeded/);
+    timerTarget.webkitCancelAnimationFrame(id1);
+    timers.resetEpoch();
+    for (const cb of [...rafQueue.values()]) cb(16);
+    assert.equal(wrafHits, 0, "webkitRequestAnimationFrame callbacks must be revoked on resetEpoch");
+
+    // (c) Document.prototype.startViewTransition disabled, dynamic EventTarget subclass on* wrapped,
+    //     and synchronous DOM-removal callbacks cannot register listeners into the incoming epoch.
+    class FakeEventTarget {
+      constructor() { this._l = new Map(); }
+      addEventListener(type, fn) {
+        if (!this._l.has(type)) this._l.set(type, new Set());
+        this._l.get(type).add(fn);
+      }
+      removeEventListener(type, fn) { this._l.get(type)?.delete(fn); }
+      dispatch(type) { for (const fn of [...(this._l.get(type) ?? [])]) fn({}); }
+    }
+    class FakeDynamicTarget extends FakeEventTarget {
+      constructor() { super(); this._onping = null; }
+      get onping() { return this._onping; }
+      set onping(v) { this._onping = v; }
+    }
+    class FakeNode extends FakeEventTarget {
+      constructor(tag) { super(); this.tagName = tag; this._children = []; }
+      get firstChild() { return this._children[0] ?? null; }
+      get nextSibling() { return this._next ?? null; }
+      appendChild(c) {
+        const prev = this._children[this._children.length - 1];
+        if (prev) prev._next = c;
+        c._next = null;
+        this._children.push(c);
+        return c;
+      }
+      removeChild(c) {
+        const idx = this._children.indexOf(c);
+        if (idx >= 0) {
+          this._children.splice(idx, 1);
+          if (idx > 0) this._children[idx - 1]._next = this._children[idx] ?? null;
+          c._next = null;
+          if (typeof c._onDisconnect === "function") c._onDisconnect();
+        }
+        return c;
+      }
+    }
+    class FakeDocument {
+      startViewTransition(cb) { cb(); return {}; }
+    }
+    const body = new FakeNode("BODY");
+    const docEl = new FakeNode("HTML");
+    docEl.appendChild(body);
+    const doc = Object.assign(new FakeDocument(), { documentElement: docEl, body });
+    const etTarget = {
+      EventTarget: FakeEventTarget,
+      Node: FakeNode,
+      Document: FakeDocument,
+      FakeDynamicTarget,
+      document: doc,
+    };
+    const scoped = installScopedEventListeners({ target: etTarget, label: "Test", pruneAddedDomNodes: true });
+    assert.throws(() => doc.startViewTransition(() => {}), /startViewTransition/);
+
+    let dynHits = 0;
+    const dyn = new FakeDynamicTarget();
+    dyn.onping = () => { dynHits++; };
+    const capturedDyn = dyn.onping;
+
+    let wormHits = 0;
+    const worm = new FakeNode("X-WORM");
+    worm._onDisconnect = () => {
+      // Simulate customElements disconnectedCallback trying to re-arm into the incoming epoch.
+      FakeEventTarget.prototype.addEventListener.call(body, "custom-ping", () => { wormHits++; });
+    };
+    body.appendChild(worm);
+    scoped.resetEpoch();
+    capturedDyn?.({});
+    body.dispatch("custom-ping");
+    assert.equal(dynHits, 0, "dynamically discovered EventTarget subclass on* handler must be inert after resetEpoch");
+    assert.equal(wormHits, 0, "listener registered synchronously during DOM pruning must not survive resetEpoch");
+    console.log("PASS47_SANDBOX_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", childScript], { encoding: "utf8", timeout: 15000 });
+  assert.equal(run.status, 0, `Pass 47 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /PASS47_SANDBOX_OK/);
+
+  // 3. Ditto path segment validation (`assertSafePathSegment`).
+  assert.equal(assertSafePathSegment("ep_123-abc.v1", "endpoint ID"), "ep_123-abc.v1");
+  for (const bad of ["", ".", "..", "a/b", "a\\b", "../keys", "id?x=1", "id#frag", "id%2e", " id", "id\n", "a".repeat(257), null, 42]) {
+    assert.throws(() => assertSafePathSegment(bad, "endpoint ID"), /Invalid endpoint ID/, `must reject ${String(bad)}`);
+  }
+
+  // 4. Loopback service URL validation for packaged QA custom provider / inference isolation.
+  assert.equal(isLoopbackServiceUrl("http://127.0.0.1:8080/v1"), true);
+  assert.equal(isLoopbackServiceUrl("http://localhost:11434/v1"), true);
+  assert.equal(isLoopbackServiceUrl("https://[::1]:443/v1"), true);
+  assert.equal(isLoopbackServiceUrl("https://example.com/v1"), false);
+  assert.equal(isLoopbackServiceUrl("https://10.0.0.5/v1"), false);
+  assert.equal(isLoopbackServiceUrl("http://169.254.169.254/latest"), false);
+  assert.equal(isLoopbackServiceUrl("http://user:pass@127.0.0.1:8080"), false);
+  assert.equal(isLoopbackServiceUrl("http://127.0.0.1:8080/?q=1"), false);
+
+  // 5. LaunchServices detection & packaged QA CDP gating.
+  assert.equal(isLaunchServicesManagedProcess({ platform: "darwin", ppid: 1 }), true);
+  assert.equal(isLaunchServicesManagedProcess({ platform: "darwin", ppid: 12345 }), false);
+  assert.equal(isLaunchServicesManagedProcess({ platform: "linux", ppid: 1 }), false);
+  assert.equal(
+    resolveTrustedQaPort("9333", { isPackaged: true, cliMode: false, qaConsentAllowed: true, platform: "darwin", ppid: 1 }),
+    null,
+    "packaged macOS LaunchServices launches (ppid===1) must never enable CDP",
+  );
+  assert.equal(
+    resolveTrustedQaPort("9333", { isPackaged: true, cliMode: false, qaConsentAllowed: true, platform: "darwin", ppid: 4242 }),
+    "9333",
+  );
+
+  // 6. warmLoginEnv(): buildSafeLoginShellEnv strips ZDOTDIR/HOME/BASH_ENV/ENV/DYLD/PATH injection and buildLoginEnvCommand pins PATH for awk.
+  const safeShellEnv = buildSafeLoginShellEnv(
+    {
+      USER: "alice",
+      LANG: "en_US.UTF-8",
+      HOME: "/tmp/attacker-home",
+      ZDOTDIR: "/tmp/pwn-zdot",
+      BASH_ENV: "/tmp/pwn.sh",
+      ENV: "/tmp/pwn-sh.sh",
+      CDPATH: "/tmp",
+      FPATH: "/tmp",
+      SHELLOPTS: "xtrace",
+      PROMPT_COMMAND: "id",
+      DYLD_INSERT_LIBRARIES: "/tmp/evil.dylib",
+      NODE_OPTIONS: "--require=/tmp/evil.cjs",
+      PATH: "/tmp/evil-bin:/usr/bin",
+      OPENAI_API_KEY: "sk-leak",
+    },
+    { shell: "/bin/zsh", homeDir: "/Users/alice" },
+  );
+  assert.equal(safeShellEnv.HOME, "/Users/alice");
+  assert.equal(safeShellEnv.SHELL, "/bin/zsh");
+  assert.equal(safeShellEnv.PATH, "/usr/bin:/bin:/usr/sbin:/sbin");
+  assert.equal(safeShellEnv.USER, "alice");
+  assert.equal(safeShellEnv.LANG, "en_US.UTF-8");
+  for (const forbidden of ["ZDOTDIR", "BASH_ENV", "ENV", "CDPATH", "FPATH", "SHELLOPTS", "PROMPT_COMMAND", "DYLD_INSERT_LIBRARIES", "NODE_OPTIONS", "OPENAI_API_KEY"]) {
+    assert.equal(Object.hasOwn(safeShellEnv, forbidden), false, `buildSafeLoginShellEnv must strip ${forbidden}`);
+  }
+  const cmd = buildLoginEnvCommand("__MARKER_47__");
+  assert.match(cmd, /^\/usr\/bin\/env PATH=\/usr\/bin:\/bin awk /);
+  if (process.platform === "darwin" || process.platform === "linux") {
+    const hijackDir = mkdtempSync(join(tmpdir(), "omnisynth-awk-hijack-"));
+    try {
+      const fakeAwk = join(hijackDir, "awk");
+      writeFileSync(fakeAwk, "#!/bin/sh\necho HIJACKED_AWK\n", { mode: 0o755 });
+      const out = execFileSync("/bin/sh", ["-c", cmd], {
+        encoding: "utf-8",
+        env: { PATH: `${hijackDir}:/usr/bin:/bin`, SAFE_CHECK: "ok" },
+      });
+      assert.equal(out.includes("HIJACKED_AWK"), false, "buildLoginEnvCommand must not execute PATH-hijacked awk");
+      const parsed = parseEnvNullSeparated(out, "__MARKER_47__");
+      assert.equal(parsed?.SAFE_CHECK, "ok");
+    } finally {
+      rmSync(hijackDir, { recursive: true, force: true });
+    }
+  }
+
+  // 7. Source wiring verification across electron/main.ts, electron/providers.ts, electron/ditto.ts, cli/ditto.ts.
+  const mainSrc = readFileSync(resolve(process.cwd(), "electron", "main.ts"), "utf8");
+  assert.match(mainSrc, /const defaultUserData = join\(app\.getPath\("appData"\), "OmniSynth"\);/);
+  assert.match(mainSrc, /const launchServicesManaged = isLaunchServicesManagedProcess\(\);/);
+  assert.match(mainSrc, /if \(app\.isPackaged\) app\.commandLine\.removeSwitch\("user-data-dir"\);/);
+  assert.match(mainSrc, /else if \(app\.isPackaged\) app\.setPath\("userData", defaultUserData\);/);
+  assert.match(mainSrc, /Symbol\.for\("omnisynth\.packagedCli"\)/);
+  assert.match(mainSrc, /delete process\.env\.OMNISYNTH_FFMPEG;/);
+  assert.match(mainSrc, /delete process\.env\.HEYDITTO_BIN;/);
+  assert.match(mainSrc, /!isLoopbackServiceUrl\(validatedUrl\)/);
+  assert.match(mainSrc, /req\.provider !== "custom" \|\| !isLoopbackServiceUrl\(getSecret\("custom\.baseUrl"\)\)/);
+  assert.match(mainSrc, /provider !== "custom" \|\| !isLoopbackServiceUrl\(getSecret\("custom\.baseUrl"\)\)/);
+
+  const providersSrc = readFileSync(resolve(process.cwd(), "electron", "providers.ts"), "utf8");
+  assert.match(providersSrc, /const safeEnv = buildSafeLoginShellEnv\(process\.env, \{ shell, homeDir: userHome \}\);/);
+  assert.match(providersSrc, /execFile\(shell, \["-ilc", cmd\], \{[^}]*env: safeEnv \}/);
+
+  const electronDittoSrc = readFileSync(resolve(process.cwd(), "electron", "ditto.ts"), "utf8");
+  assert.match(electronDittoSrc, /assertSafePathSegment\(endpoint\.id, "endpoint ID"\)/);
+  assert.match(electronDittoSrc, /assertSafePathSegment\(keyId, "endpoint key ID"\)/);
+  const cliDittoSrc = readFileSync(resolve(process.cwd(), "cli", "ditto.ts"), "utf8");
+  assert.match(cliDittoSrc, /assertSafePathSegment\(endpointId, "endpoint ID"\)/);
+  assert.match(cliDittoSrc, /assertSafePathSegment\(keyId, "endpoint key ID"\)/);
 });

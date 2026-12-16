@@ -1,3 +1,6 @@
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import { delimiter, isAbsolute, join, sep } from "node:path";
+
 /**
  * Strip API keys, tokens, secrets, passwords, credentialed connection URLs,
  * and runtime injection hooks from environment maps passed to child processes
@@ -70,4 +73,96 @@ export function sanitizedChildEnv(
     out[k] = v;
   }
   return out;
+}
+
+const PACKAGED_CLI_SYMBOL = Symbol.for("omnisynth.packagedCli");
+const TRUSTED_PACKAGED_BIN_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] as const;
+const TRUSTED_PACKAGED_REAL_PREFIXES = ["/opt/homebrew/", "/usr/local/", "/usr/bin/", "/bin/"] as const;
+
+export function isPackagedBundledCli(): boolean {
+  return (globalThis as Record<PropertyKey, unknown>)[PACKAGED_CLI_SYMBOL] === true;
+}
+
+function isExecutableRegularFile(filePath: string): boolean {
+  try {
+    accessSync(filePath, constants.X_OK);
+    const st = statSync(filePath);
+    return st.isFile() && (st.mode & 0o002) === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Locate an executable on PATH purely via filesystem checks (never spawning `/usr/bin/env which`,
+ * which can itself be hijacked by an attacker-supplied `which` earlier on `PATH`).
+ */
+export function findExecutableOnPath(
+  name: string,
+  pathEnv: string | undefined = process.env.PATH,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  if (!name || /[\/\\\u0000]/.test(name)) return null;
+  const dirs = (pathEnv || "").split(delimiter).filter(Boolean);
+  const exts = platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean) : [""];
+  for (const dir of dirs) {
+    if (!isAbsolute(dir)) continue;
+    for (const ext of exts) {
+      const candidate = join(dir, ext && !name.toLowerCase().endsWith(ext.toLowerCase()) ? `${name}${ext}` : name);
+      if (isExecutableRegularFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve a helper binary (`ffmpeg`, `heyditto`) safely:
+ * - In packaged bundled CLI mode (`OmniSynth.app --omnisynth-cli`), ignore caller env overrides
+ *   (`OMNISYNTH_FFMPEG`, `HEYDITTO_BIN`) and untrusted `PATH` directories, accepting only non-world-writable
+ *   executables under fixed system/Homebrew directories whose canonical target stays under trusted prefixes.
+ * - In standalone Node/Bun CLI mode, honor `envOverride` when set or fall back to `binaryName` (or PATH lookup).
+ */
+export function resolveTrustedCliBinary(
+  binaryName: string,
+  envOverrideKey?: string,
+  opts: {
+    packagedCli?: boolean;
+    env?: NodeJS.ProcessEnv;
+    trustedDirs?: readonly string[];
+    trustedRealPrefixes?: readonly string[];
+    requireAbsolute?: boolean;
+  } = {},
+): string | null {
+  const env = opts.env ?? process.env;
+  const packaged = opts.packagedCli ?? isPackagedBundledCli();
+  if (packaged) {
+    const dirs = opts.trustedDirs ?? TRUSTED_PACKAGED_BIN_DIRS;
+    const rawRealPrefixes = opts.trustedRealPrefixes ?? TRUSTED_PACKAGED_REAL_PREFIXES;
+    const realPrefixes = rawRealPrefixes.map((prefix) => {
+      let resolved = prefix;
+      try {
+        resolved = realpathSync(prefix);
+      } catch {
+        /* directory may not exist on this host */
+      }
+      return resolved.endsWith(sep) ? resolved : `${resolved}${sep}`;
+    });
+    for (const dir of dirs) {
+      const candidate = join(dir, binaryName);
+      if (!isExecutableRegularFile(candidate)) continue;
+      let canonical: string;
+      try {
+        canonical = realpathSync(candidate);
+      } catch {
+        continue;
+      }
+      if (!isExecutableRegularFile(canonical)) continue;
+      if (realPrefixes.some((normalized) => canonical.startsWith(normalized))) return candidate;
+    }
+    return null;
+  }
+  const override = envOverrideKey ? env[envOverrideKey] : undefined;
+  if (override && override.trim()) return override.trim();
+  if (opts.requireAbsolute) return findExecutableOnPath(binaryName, env.PATH);
+  return binaryName;
 }

@@ -1103,3 +1103,73 @@ test("Pass 42: validateGeminiBase rejects bare ?/#, sanitizedChildEnv scans long
     assert.equal(Number.isFinite(R[i]), true, `monoBelow R[${i}] must be finite (got ${R[i]})`);
   }
 });
+
+test("Pass 47: bundled packaged CLI blocks OMNISYNTH_FFMPEG/HEYDITTO_BIN/PATH hijacking and doctor avoids spawning which", async () => {
+  const { chmodSync, mkdirSync, readFileSync, symlinkSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { findExecutableOnPath, resolveTrustedCliBinary } = await import("../env.ts");
+  const tmpRoot = mkdtempSync(join(tmpdir(), "omnisynth-bin-guard-"));
+  try {
+    const trustedDir = join(tmpRoot, "trusted", "bin");
+    const attackerDir = join(tmpRoot, "attacker", "bin");
+    const worldWritableDir = join(tmpRoot, "ww", "bin");
+    mkdirSync(trustedDir, { recursive: true });
+    mkdirSync(attackerDir, { recursive: true });
+    mkdirSync(worldWritableDir, { recursive: true });
+
+    const realTrusted = join(trustedDir, "ffmpeg");
+    const fakeAttacker = join(attackerDir, "ffmpeg");
+    const escapingLink = join(trustedDir, "heyditto");
+    writeFileSync(realTrusted, "#!/bin/sh\necho trusted\n", { mode: 0o755 });
+    writeFileSync(fakeAttacker, "#!/bin/sh\necho attacker\n", { mode: 0o755 });
+    symlinkSync(fakeAttacker, escapingLink);
+
+    // 1. Pure-JS PATH search finds executables without spawning `which`.
+    assert.equal(findExecutableOnPath("ffmpeg", `${attackerDir}:/usr/bin`), fakeAttacker);
+    assert.equal(findExecutableOnPath("../ffmpeg", attackerDir), null);
+
+    // 2. Packaged bundled CLI ignores OMNISYNTH_FFMPEG / HEYDITTO_BIN and attacker PATH entries,
+    //    and rejects symlinks escaping trusted roots or world-writable executables.
+    const resolvedTrusted = resolveTrustedCliBinary("ffmpeg", "OMNISYNTH_FFMPEG", {
+      packagedCli: true,
+      env: { OMNISYNTH_FFMPEG: fakeAttacker, PATH: `${attackerDir}:${trustedDir}` },
+      trustedDirs: [trustedDir],
+      trustedRealPrefixes: [join(tmpRoot, "trusted")],
+    });
+    assert.equal(resolvedTrusted, realTrusted);
+
+    const escaped = resolveTrustedCliBinary("heyditto", "HEYDITTO_BIN", {
+      packagedCli: true,
+      env: { HEYDITTO_BIN: fakeAttacker, PATH: `${attackerDir}:${trustedDir}` },
+      trustedDirs: [trustedDir],
+      trustedRealPrefixes: [join(tmpRoot, "trusted")],
+    });
+    assert.equal(escaped, null, "packaged CLI must reject symlinks resolving outside trusted prefixes");
+
+    const wwBin = join(worldWritableDir, "ffmpeg");
+    writeFileSync(wwBin, "#!/bin/sh\necho ww\n", { mode: 0o755 });
+    chmodSync(wwBin, 0o777);
+    const rejectedWw = resolveTrustedCliBinary("ffmpeg", "OMNISYNTH_FFMPEG", {
+      packagedCli: true,
+      env: {},
+      trustedDirs: [worldWritableDir],
+      trustedRealPrefixes: [join(tmpRoot, "ww")],
+    });
+    assert.equal(rejectedWw, null, "packaged CLI must reject world-writable executables");
+
+    // 3. Standalone (non-packaged) CLI continues to honor env overrides for user/test workflows.
+    assert.equal(
+      resolveTrustedCliBinary("ffmpeg", "OMNISYNTH_FFMPEG", { packagedCli: false, env: { OMNISYNTH_FFMPEG: fakeAttacker } }),
+      fakeAttacker,
+    );
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 4. Verify cli/doctor.ts uses resolveTrustedCliBinary (no spawnSync/which) and build/bin/omnisynth unsets overrides.
+  const doctorSrc = readFileSync(resolve(process.cwd(), "cli", "doctor.ts"), "utf8");
+  assert.equal(doctorSrc.includes("spawnSync"), false, "cli/doctor.ts must not spawn /usr/bin/env which");
+  assert.match(doctorSrc, /resolveTrustedCliBinary\("ffmpeg", "OMNISYNTH_FFMPEG"/);
+  const launcherSrc = readFileSync(resolve(process.cwd(), "build", "bin", "omnisynth"), "utf8");
+  assert.match(launcherSrc, /unset .*OMNISYNTH_FFMPEG.*HEYDITTO_BIN.*OMNISYNTH_CHROMIUM/);
+});

@@ -2714,3 +2714,103 @@ test("Pass 46: Strudel clamps top-level roomlp/roomdim/roomsize, caps per-hap FX
   assert.equal(renderPageSrc.includes("renderReverbGenerations >= MAX_RENDER_REVERB_GENERATIONS && convolver.buffer"), false);
   assert.match(renderPageSrc, /renderReverbGenerations = 0;/);
 });
+
+test("Pass 47: Strudel enforces zero-valued/filter-LFO/24db-doubled worklet budgets, caps BaseAudioContext.prototype.createReverb directly, and locks webkitRequestAnimationFrame", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+
+  // 1. Zero-value worklet bypass, 15 missing filter-LFO trigger keys, and top-level 24db doubling
+  //    must all be counted against the shared MAX_STRUDEL_HAP_WORKLETS (16) budget.
+  const zeroBypassStage = () => ({
+    ftype: "ladder",
+    stretch: 0,
+    transient: 0,
+    coarse: 0,
+    crush: 0,
+    shape: 0,
+    distort: 0,
+    tremolo: 0,
+    phaserrate: 0,
+    cutoff: 0,
+    lpsync: 1,
+    hcutoff: 0,
+    hpsync: 1,
+    bandf: 0,
+    bpsync: 1,
+  });
+  const hap = sanitizeStrudelHapValue({
+    ...zeroBypassStage(),
+    s: "supersaw",
+    ftype: "24db",
+    FX: Array.from({ length: 16 }, () => zeroBypassStage()),
+  });
+  const stages = [...(hap.FX as Record<string, unknown>[]), hap];
+  const countWorklets = (stage: Record<string, unknown>, doubled: boolean): number => {
+    let n = 0;
+    const mult = doubled ? 2 : 1;
+    for (const k of ["stretch", "transient", "coarse", "crush", "shape", "distort"] as const) {
+      if (stage[k] !== undefined) n++;
+    }
+    if (stage.tremolo !== undefined || (stage.tremolosync !== undefined && stage.tremolosync !== null)) n++;
+    if (stage.phaserrate !== undefined) n++;
+    const bands: Array<[string, string[]]> = [
+      ["cutoff", ["lprate", "lpsync", "lpdepth", "lpdepthfrequency", "lpskew", "lpshape"]],
+      ["hcutoff", ["hprate", "hpsync", "hpdepth", "hpdepthfrequency", "hpskew", "hpshape"]],
+      ["bandf", ["bprate", "bpsync", "bpdepth", "bpdepthfrequency", "bpskew", "bpshape"]],
+    ];
+    for (const [freq, lfoKeys] of bands) {
+      if (stage[freq] === undefined) continue;
+      if (stage.ftype === "ladder" || stage.ftype === 1) n += mult;
+      if (lfoKeys.some((k) => stage[k] !== undefined)) n += mult;
+    }
+    return n;
+  };
+  const totalStageWorklets = stages.reduce((sum, st) => sum + countWorklets(st, true), 0);
+  // +1 for supersaw source worklet
+  assert.ok(totalStageWorklets + 1 <= 16, `total hap worklets (with 24db doubling & zero values) must be <= 16, got ${totalStageWorklets + 1}`);
+
+  // Numeric ftype=2 / ftype=-1 (24db) with stage ftype=1 (ladder) and lpdepth/lpskew/lpshape also bounded.
+  const numericHap = sanitizeStrudelHapValue({
+    s: "pulse",
+    pwrate: 2,
+    djf: 0.5,
+    ftype: -1, // _mod(-1, 3) === 2 -> '24db'
+    FX: Array.from({ length: 8 }, () => ({
+      ftype: 1, // 'ladder'
+      cutoff: 400,
+      lpdepth: 0,
+      hcutoff: 200,
+      hpskew: 0,
+      bandf: 800,
+      bpshape: "sine",
+    })),
+  });
+  const numTotal = (numericHap.FX as Record<string, unknown>[]).reduce((s, st) => s + countWorklets(st, true), 0) + 2 + (numericHap.djf !== undefined ? 1 : 0);
+  assert.ok(numTotal <= 16, `numeric ftype/pulse/djf worklets must stay <= 16, got ${numTotal}`);
+
+  // lfo/env modulators share the same worklet budget so 16 modulators + 16 FX worklets cannot double the cap.
+  const combinedHap = sanitizeStrudelHapValue({
+    s: "sine",
+    lfo: {
+      __ids: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+      ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [String(i + 1), { control: "gain" }])),
+    },
+    FX: Array.from({ length: 10 }, () => ({ stretch: 0, distort: 0 })),
+  });
+  const modWorklets = ((combinedHap.lfo as { __ids?: unknown[] } | undefined)?.__ids?.length ?? 0);
+  const fxWorklets = (combinedHap.FX as Record<string, unknown>[]).reduce((s, st) => s + countWorklets(st, false), 0);
+  assert.ok(modWorklets + fxWorklets <= 16, `lfo/env modulators + FX worklets must share <= 16 cap, got ${modWorklets} + ${fxWorklets}`);
+
+  // 2. BaseAudioContext.prototype.createReverb enforces per-eval / per-render cap BEFORE origCreate runs.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /if \(evalReverbGenerations >= MAX_EVAL_REVERB_GENERATIONS && typeof origCreateConvolver === "function"\)/);
+  assert.match(strudelMainSrc, /evalReverbGenerations\+\+;\s*const convolver = _ReflectApply\(origCreate, this, args\);/);
+  assert.match(strudelMainSrc, /let convolverGenerations = 1;/);
+  assert.match(strudelMainSrc, /if \("webkitRequestAnimationFrame" in globalThis\) defineTimer\("webkitRequestAnimationFrame", scopedRaf\);/);
+  assert.match(strudelMainSrc, /function clearEvalEffects[\s\S]*?scopedListeners\.resetEpoch\(\);[\s\S]*?evalEpoch\+\+;/);
+
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /if \(renderReverbGenerations >= MAX_RENDER_REVERB_GENERATIONS && typeof origCreateConvolver === "function"\)/);
+  assert.match(renderPageSrc, /renderReverbGenerations\+\+;\s*const convolver = _ReflectApply\(create, this, args\);/);
+  assert.match(renderPageSrc, /let convolverGenerations = 1;/);
+});

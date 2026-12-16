@@ -5,13 +5,13 @@
  * --remember). Keys are never printed.
  */
 import { execFile } from "node:child_process";
-import { sanitizedChildEnv } from "./env.ts";
+import { resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../shared/ditto-cli-login.ts";
-import { readBoundedResponseJson, readBoundedResponseText, validateDittoExternalUrl } from "../shared/http.ts";
+import { assertSafePathSegment, readBoundedResponseJson, readBoundedResponseText, validateDittoExternalUrl } from "../shared/http.ts";
 import { redactSecrets } from "../shared/redact.ts";
 
 export const DEFAULT_COMPOSE_MODEL = "anthropic/claude-sonnet-5.5";
@@ -321,7 +321,9 @@ function writeEndpointCache(cache: EndpointCacheFile): void {
 
 async function revokeEndpointKey(accountKey: string, endpointId: string, keyId: string, log: (m: string) => void): Promise<void> {
   try {
-    await management(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(endpointId)}/keys/${encodeURIComponent(keyId)}`, undefined, "DELETE");
+    const safeEndpointId = assertSafePathSegment(endpointId, "endpoint ID");
+    const safeKeyId = assertSafePathSegment(keyId, "endpoint key ID");
+    await management(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys/${encodeURIComponent(safeKeyId)}`, undefined, "DELETE");
   } catch (error) {
     log(`could not revoke previous OmniSynth CLI key (${redact((error as Error).message, accountKey)})`);
   }
@@ -410,7 +412,8 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
     endpoint = "endpoint" in created ? created.endpoint : created;
     log(`created Ditto endpoint ${endpoint.slug} (passthrough, memory recording off) for OmniSynth`);
   }
-  const minted = await management<{ key?: string; id?: string }>(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys`, { name: `OmniSynth CLI on ${hostname().split(".")[0] || "this machine"}` });
+  const safeEndpointId = assertSafePathSegment(endpoint.id, "endpoint ID");
+  const minted = await management<{ key?: string; id?: string }>(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys`, { name: `OmniSynth CLI on ${hostname().split(".")[0] || "this machine"}` });
   if (!minted.key) throw new Error("endpoint key creation returned no key");
   const entry: CachedEndpointKey = {
     endpointId: endpoint.id,
@@ -648,7 +651,9 @@ function run(bin: string, args: string[], timeoutMs = 60_000): Promise<{ code: n
 }
 
 export function heydittoBin(): string {
-  return process.env.HEYDITTO_BIN || "heyditto";
+  const bin = resolveTrustedCliBinary("heyditto", "HEYDITTO_BIN");
+  if (!bin) throw new Error("heyditto is not installed in a trusted system directory");
+  return bin;
 }
 
 export interface TasteMemory {

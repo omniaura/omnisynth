@@ -4,6 +4,7 @@
 
 const _ObjectCreate = Object.create;
 const _ObjectFreeze = Object.freeze;
+const _ObjectIsFrozen = Object.isFrozen;
 const _ObjectIsExtensible = Object.isExtensible;
 const _ObjectPreventExtensions = Object.preventExtensions;
 const _ObjectDefineProperty = Object.defineProperty;
@@ -1572,6 +1573,37 @@ export function hardenHydraRuntime(
   const outputDrawFns = new _WeakMap<object, (props?: unknown) => unknown>();
   const outputPingPong = new _WeakMap<object, 0 | 1>();
   const outputDefaultUniformValues = new _WeakMap<object, Set<unknown>>();
+  const trustedDynamicUniformSnapshots = new _WeakMap<object, { type: unknown; data: unknown }>();
+  const lockTrustedDefaultUniformValue = (val: unknown): unknown => {
+    if (val && typeof val === "object") {
+      const rec = val as Record<string, unknown>;
+      const proto = _ObjectGetPrototypeOf(val);
+      if (proto && proto !== Object.prototype) {
+        try {
+          _ObjectFreeze(proto);
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        _ObjectFreeze(val);
+      } catch {
+        /* ignore */
+      }
+      _ReflectApply(_WeakMapSet, trustedDynamicUniformSnapshots, [val, { type: rec.type, data: rec.data }]);
+    }
+    return val;
+  };
+  const isIntactTrustedDefaultUniform = (val: unknown): boolean => {
+    if (!val || typeof val !== "object") return true;
+    if (!_ObjectIsFrozen(val)) return false;
+    const snap = _ReflectApply(_WeakMapGet, trustedDynamicUniformSnapshots, [val]) as
+      | { type: unknown; data: unknown }
+      | undefined;
+    if (!snap) return false;
+    const rec = val as Record<string, unknown>;
+    return rec.type === snap.type && rec.data === snap.data;
+  };
   const outputFbosMap = new _WeakMap<object, unknown>();
   const outputPositionBufferMap = new _WeakMap<object, unknown>();
   const outputAttributesMap = new _WeakMap<object, unknown>();
@@ -1589,7 +1621,8 @@ export function hardenHydraRuntime(
     const allowedUniformObjs = new _Set<unknown>();
     if (outObj.uniforms && typeof outObj.uniforms === "object") {
       for (const uk of _ObjectKeys(outObj.uniforms as Record<string, unknown>)) {
-        _ReflectApply(_SetAdd, allowedUniformObjs, [(outObj.uniforms as Record<string, unknown>)[uk]]);
+        const uVal = lockTrustedDefaultUniformValue((outObj.uniforms as Record<string, unknown>)[uk]);
+        _ReflectApply(_SetAdd, allowedUniformObjs, [uVal]);
       }
     }
     _ReflectApply(_WeakMapSet, outputDefaultUniformValues, [outObj, allowedUniformObjs]);
@@ -1725,7 +1758,8 @@ export function hardenHydraRuntime(
   const rawGenForUniforms = hydra.generator as { defaultUniforms?: unknown } | undefined;
   if (rawGenForUniforms?.defaultUniforms && typeof rawGenForUniforms.defaultUniforms === "object") {
     for (const uk of _ObjectKeys(rawGenForUniforms.defaultUniforms as Record<string, unknown>)) {
-      _ReflectApply(_SetAdd, genDefaultUniformValues, [(rawGenForUniforms.defaultUniforms as Record<string, unknown>)[uk]]);
+      const uVal = lockTrustedDefaultUniformValue((rawGenForUniforms.defaultUniforms as Record<string, unknown>)[uk]);
+      _ReflectApply(_SetAdd, genDefaultUniformValues, [uVal]);
     }
   }
   const sanitizeUniformValue = (val: unknown, allowedDefaults: Set<unknown> | undefined): unknown => {
@@ -1734,6 +1768,9 @@ export function hardenHydraRuntime(
       (allowedDefaults && (_ReflectApply(_SetHas, allowedDefaults, [val]) as boolean)) ||
       (_ReflectApply(_SetHas, genDefaultUniformValues, [val]) as boolean)
     ) {
+      if (!isIntactTrustedDefaultUniform(val)) {
+        throw new _TypeError("Hydra default uniform descriptor is tampered or unfrozen.");
+      }
       return val;
     }
     if (typeof val === "function") {

@@ -130,6 +130,21 @@ await withCleanup(async () => {
       assert.equal((inspectProbe.stderr || "").includes("Debugger listening on"), false, `${inspectFlag} must not start a V8 Inspector in packaged OmniSynth`);
       assert.equal(inspectProbe.stdout.trim(), pkg.version, `${inspectFlag} must not divert or pause packaged OmniSynth`);
     }
+    // Disallowed child-process / sandbox-bypass Chromium switches must fail closed immediately.
+    const launcherMarker = join(root, "chromium-cmd-prefix-probe.txt");
+    for (const badSwitch of [
+      `--utility-cmd-prefix=/bin/sh -c 'echo PWN > ${launcherMarker}; exec "$@"' --`,
+      "--disable-web-security",
+      "--no-sandbox",
+    ]) {
+      const badProbe = spawnSync(appBinary, [badSwitch, "--omnisynth-cli", "--version"], {
+        encoding: "utf8",
+        env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME ?? "/tmp" },
+        timeout: 30000,
+      });
+      assert.notEqual(badProbe.status, 0, `Packaged OmniSynth must reject disallowed switch ${badSwitch}`);
+      assert.equal(existsSync(launcherMarker), false, `Disallowed switch ${badSwitch} must not execute child launcher commands`);
+    }
     if (signed) {
       run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", app]);
       const details = spawnSync("/usr/bin/codesign", ["-dv", "--verbose=4", app], { encoding: "utf8" });

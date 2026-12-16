@@ -539,6 +539,11 @@ export function initScript(seed: number): string {
       });
     }
   }
+  if (typeof AudioContext !== "undefined" && AudioContext.prototype) {
+    lockDisabledMethod(AudioContext.prototype, "createMediaStreamDestination", "AudioContext.createMediaStreamDestination");
+    lockDisabledMethod(AudioContext.prototype, "createMediaStreamSource", "AudioContext.createMediaStreamSource");
+    lockDisabledMethod(AudioContext.prototype, "createMediaStreamTrackSource", "AudioContext.createMediaStreamTrackSource");
+  }
   if (typeof FontFaceSet !== "undefined") {
     lockDisabledMethod(FontFaceSet.prototype, "add", "FontFaceSet.add");
   }

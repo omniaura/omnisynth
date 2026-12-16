@@ -11,7 +11,7 @@ import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdi
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../shared/ditto-cli-login.ts";
-import { assertSafePathSegment, readBoundedResponseJson, readBoundedResponseText, validateDittoExternalUrl } from "../shared/http.ts";
+import { assertMatchingDittoOrigins, assertSafePathSegment, DEFAULT_DITTO_API_ORIGIN, DEFAULT_DITTO_ROUTER_ORIGIN, readBoundedResponseJson, readBoundedResponseText, validateDittoExternalUrl } from "../shared/http.ts";
 import { redactSecrets } from "../shared/redact.ts";
 
 export const DEFAULT_COMPOSE_MODEL = "anthropic/claude-sonnet-5.5";
@@ -39,9 +39,6 @@ interface CachedEndpointKey {
   /** Target Ditto Router origin this endpoint key is bound to. */
   routerOrigin?: string;
 }
-
-const DEFAULT_DITTO_API_ORIGIN = "https://api.heyditto.ai";
-const DEFAULT_DITTO_ROUTER_ORIGIN = "https://router.heyditto.ai";
 
 interface EndpointCacheFile {
   accountFingerprint: string;
@@ -364,12 +361,7 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
   type Rec = { id: string; slug: string; name: string; model: string; modelMode?: string; recordEnabled?: boolean };
   const apiOrigin = new URL(dittoApiBase()).origin;
   const routerOrigin = new URL(dittoRouterBase()).origin;
-  if (apiOrigin === DEFAULT_DITTO_API_ORIGIN && routerOrigin !== DEFAULT_DITTO_ROUTER_ORIGIN) {
-    throw new Error("Refusing to use or mint a default Ditto API endpoint key for a non-default DITTO_ROUTER_BASE. Set matching DITTO_API_BASE or OMNISYNTH_DITTO_KEY.");
-  }
-  if (apiOrigin !== DEFAULT_DITTO_API_ORIGIN && routerOrigin === DEFAULT_DITTO_ROUTER_ORIGIN) {
-    throw new Error("Refusing to mint an endpoint key on a non-default DITTO_API_BASE without a matching DITTO_ROUTER_BASE.");
-  }
+  assertMatchingDittoOrigins(apiOrigin, routerOrigin);
   const fp = fingerprint(accountKey);
   const list = await management<{ endpoints?: Rec[] }>(accountKey, "/api/v5/inference/endpoints");
   const endpoints = list.endpoints ?? [];

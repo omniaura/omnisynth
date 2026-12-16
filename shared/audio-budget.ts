@@ -4,6 +4,8 @@
  * and headless CLI renders (`cli/render-page/main.ts`).
  */
 
+import { sanitizeUntrustedStructuredClone } from "./graphics-budget.ts";
+
 // 32M float32 samples (~128 MiB) live budget: covers ~6 min stereo @ 44.1 kHz while blocking GiB audio OOMs.
 export const MAX_UNTRUSTED_AUDIO_SAMPLES = 32_000_000;
 // Keep aligned with MAX_ASSET_BYTES in cli/samples.ts: fetched audio assets up to this limit must be decodable.
@@ -764,8 +766,15 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
 
   const finalizeStream = (st: StreamState): number => {
     const scale = resampleScale(st.sampleRate, targetSampleRate);
+    let packetSamples = st.audioPacketSamples;
+    if (st.continuedPacket) {
+      const headerPackets = st.codec === "vorbis" ? 3 : st.codec === "opus" ? 2 : 1;
+      if (st.packetsSeen >= headerPackets) {
+        packetSamples += st.codec === "vorbis" ? st.blocksize1 / 2 : st.codec === "opus" ? 5760 : st.blocksize1;
+      }
+    }
     const fromGranule = _MathCeil(st.maxGranule * st.channels * scale);
-    const fromPackets = _MathCeil(st.audioPacketSamples * st.channels * scale);
+    const fromPackets = _MathCeil(packetSamples * st.channels * scale);
     const fromDeclared = _MathCeil(st.declaredSamples * st.channels * scale);
     return _MathMax(fromGranule, fromPackets, fromDeclared, st.flacFrameSamples);
   };
@@ -861,10 +870,12 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
     let pktOffset = payloadStart;
     let curPktLen = 0;
     let curPktStart = payloadStart;
-    // RFC 3533 §6: header_type bit 0 (0x01) marks the first packet on this page as a continuation
-    // of the prior page's trailing packet. Do not require st.continuedPacket to remain set across
-    // intermediate empty (segCount === 0) pages, so a tail page cannot be misparsed as an Opus TOC.
-    let curIsCont = isCont;
+    // RFC 3533 §6 & FFmpeg oggdec.c (`ogg_packet`): treat the first packet on this page as a
+    // continuation when EITHER header_type bit 0 (0x01) is set OR the prior non-empty page ended
+    // with an unfinished 255-byte lacing segment (`st.continuedPacket`). Preserving
+    // `st.continuedPacket` across empty (segCount === 0) pages prevents a tail page with
+    // `headerType=0x00` and `seg=[0]`/`seg=[1]` from under-billing a 120ms (5760-sample) Opus packet.
+    let curIsCont = isCont || st.continuedPacket;
     for (let i = 0; i < segCount; i++) {
       const seg = b[segTableStart + i];
       curPktLen += seg;
@@ -1709,6 +1720,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     pcmBytesPerSample: number;
     stsdOverflow: boolean;
     stsdInvalid: boolean;
+    stsdFramingInvalid: boolean;
     hasUnknownFourcc: boolean;
   };
   const tracks: TrackInfo[] = [];
@@ -1925,6 +1937,31 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       match4(b, off, 0x6d, 0x76, 0x65, 0x78) || // mvex
       match4(b, off, 0x74, 0x72, 0x61, 0x66) || // traf (Track Fragment Box; mov_read_traf recurses via mov_read_default)
       match4(b, off, 0x63, 0x6d, 0x6f, 0x76); // cmov
+    // Track/movie-level boxes that FFmpeg's `mov_read_default` dispatches even when smuggled inside
+    // an `AudioSampleEntry` or `VisualSampleEntry` (+36/+52/+72/+86). None belong inside `stsd`.
+    const isForbiddenStsdNestedBoxFourcc = (off: number): boolean =>
+      match4(b, off, 0x65, 0x6c, 0x73, 0x74) || // elst
+      match4(b, off, 0x73, 0x6d, 0x68, 0x64) || // smhd
+      match4(b, off, 0x73, 0x74, 0x73, 0x64) || // stsd
+      match4(b, off, 0x73, 0x74, 0x74, 0x73) || // stts
+      match4(b, off, 0x73, 0x74, 0x73, 0x7a) || // stsz
+      match4(b, off, 0x73, 0x74, 0x7a, 0x32) || // stz2
+      match4(b, off, 0x73, 0x74, 0x73, 0x63) || // stsc
+      match4(b, off, 0x73, 0x74, 0x63, 0x6f) || // stco
+      match4(b, off, 0x63, 0x6f, 0x36, 0x34) || // co64
+      match4(b, off, 0x6d, 0x64, 0x68, 0x64) || // mdhd
+      match4(b, off, 0x6d, 0x76, 0x68, 0x64); // mvhd
+    // Reject `hdlr` smuggled inside `stsd` sample entries (FFmpeg's `mov_read_hdlr` can flip a
+    // `vide` track's `codec_type` to `AVMEDIA_TYPE_AUDIO` mid-`stsd`). Only permit benign
+    // metadata handlers (`mdir`/`mdta`) inside `meta` containers.
+    const isDisallowedStsdHdlr = (fourccOff: number, hBodyStart: number, hBodyEnd: number, inMeta: boolean): boolean => {
+      if (!match4(b, fourccOff, 0x68, 0x64, 0x6c, 0x72)) return false;
+      if (!inMeta || hBodyStart + 12 > hBodyEnd) return true;
+      return (
+        !match4(b, hBodyStart + 8, 0x6d, 0x64, 0x69, 0x72) && // mdir
+        !match4(b, hBodyStart + 8, 0x6d, 0x64, 0x74, 0x61) // mdta
+      );
+    };
 
     let pos = start;
     while (pos + 8 <= end) {
@@ -1994,6 +2031,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           pcmBytesPerSample: 0,
           stsdOverflow: false,
           stsdInvalid: false,
+          stsdFramingInvalid: false,
           hasUnknownFourcc: false,
         };
         if (!walkBoxes(bodyStart, bodyEnd, depth + 1, curTrack)) return false;
@@ -2007,7 +2045,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           curTrack.visualAudioSmuggle ||
           (curTrack.isVideoHdlr &&
             hasTrackSamples &&
-            (curTrack.videoAudioFourcc || curTrack.uninspectedStsdOverflow)) ||
+            (curTrack.videoAudioFourcc || curTrack.uninspectedStsdOverflow || curTrack.stsdFramingInvalid)) ||
           (!curTrack.isVideoHdlr &&
             (curTrack.hasAudioIndicators ||
               curTrack.hasUnsafeNonAudioEntry ||
@@ -2063,11 +2101,13 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x73, 0x64)) {
         if (bodyStart + 8 > bodyEnd) {
           track.stsdInvalid = true;
+          track.stsdFramingInvalid = true;
         } else {
           const MAX_STSD_ENTRIES = 256;
           const rawCount = u32be(b, bodyStart + 4);
           if (rawCount === 0) {
             track.stsdInvalid = true;
+            track.stsdFramingInvalid = true;
           } else if (rawCount > MAX_STSD_ENTRIES) {
             track.stsdOverflow = true;
           }
@@ -2076,12 +2116,40 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           for (let i = 0; i < count; i++) {
             if (entryPos + 8 > bodyEnd) {
               track.stsdInvalid = true;
+              track.stsdFramingInvalid = true;
               break;
             }
-            const entrySize = u32be(b, entryPos);
-            if (entrySize < 8 || entryPos + entrySize > bodyEnd) {
+            let entrySize = u32be(b, entryPos);
+            if (entrySize === 0) {
+              let allZero = true;
+              for (let z = entryPos; z < bodyEnd; z++) {
+                if (b[z] !== 0) {
+                  allZero = false;
+                  break;
+                }
+              }
               track.stsdInvalid = true;
+              track.stsdFramingInvalid = true;
+              if (allZero) break;
+              entrySize = bodyEnd - entryPos;
+            } else if (entrySize === 1) {
+              track.stsdInvalid = true;
+              track.stsdFramingInvalid = true;
+              if (entryPos + 16 > bodyEnd) break;
+              const extSize = u64be(b, entryPos + 8);
+              if (extSize < 16) break;
+              entrySize = _MathMin(extSize, bodyEnd - entryPos);
+            } else if (entrySize < 8) {
+              track.stsdInvalid = true;
+              track.stsdFramingInvalid = true;
               break;
+            } else if (entryPos + entrySize > bodyEnd) {
+              // Match FFmpeg `ff_mov_read_stsd_entries`: clamp oversized entry sizes to remaining
+              // `stsd` bytes while flagging `stsdFramingInvalid` so malformed `vide` entries fail
+              // closed and still undergo fourcc / `+86` visual child inspection.
+              track.stsdInvalid = true;
+              track.stsdFramingInvalid = true;
+              entrySize = bodyEnd - entryPos;
             }
             const entryEnd = entryPos + entrySize;
             const isSafeNonAudio = isSafeNonAudioFourcc(entryPos + 4);
@@ -2158,14 +2226,14 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                     }
                   } else if (
                     isRejectedDynamicMp4Fourcc(vPos + 4) ||
+                    isForbiddenStsdNestedBoxFourcc(vPos + 4) ||
+                    isDisallowedStsdHdlr(vPos + 4, vBodyStart, vBodyEnd, vInMetadata) ||
                     match4(b, vPos + 4, 0x64, 0x4f, 0x70, 0x73) || // dOps
                     match4(b, vPos + 4, 0x64, 0x66, 0x4c, 0x61) || // dfLa
                     match4(b, vPos + 4, 0x61, 0x6c, 0x61, 0x63) || // alac
                     match4(b, vPos + 4, 0x77, 0x61, 0x76, 0x65) || // wave
                     match4(b, vPos + 4, 0x64, 0x61, 0x63, 0x33) || // dac3
-                    match4(b, vPos + 4, 0x64, 0x65, 0x63, 0x33) || // dec3
-                    match4(b, vPos + 4, 0x73, 0x6d, 0x68, 0x64) || // smhd
-                    match4(b, vPos + 4, 0x65, 0x6c, 0x73, 0x74) // elst
+                    match4(b, vPos + 4, 0x64, 0x65, 0x63, 0x33) // dec3
                   ) {
                     visualAudioSmuggle = true;
                     return;
@@ -2298,7 +2366,11 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 if (cSize < cHdrLen || cPos + cSize > lim) return false;
                 const cBodyStart = cPos + cHdrLen;
                 const cBodyEnd = cPos + cSize;
-                if (isRejectedDynamicMp4Fourcc(cPos + 4)) {
+                if (
+                  isRejectedDynamicMp4Fourcc(cPos + 4) ||
+                  isForbiddenStsdNestedBoxFourcc(cPos + 4) ||
+                  isDisallowedStsdHdlr(cPos + 4, cBodyStart, cBodyEnd, cInMetadata)
+                ) {
                   return false;
                 } else if (match4(b, cPos + 4, 0x65, 0x73, 0x64, 0x73)) {
                   if (!isMp4v) track.hasAudioIndicators = true;
@@ -4873,7 +4945,12 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               clean.parameterData = rec.parameterData;
             }
           }
-          if (rec.processorOptions !== undefined) clean.processorOptions = rec.processorOptions;
+          if (rec.processorOptions !== undefined) {
+            clean.processorOptions = sanitizeUntrustedStructuredClone(
+              rec.processorOptions,
+              "AudioWorkletNode processorOptions",
+            );
+          }
           chCount = sanitizeAudioNodeOptions(rec, clean);
           fwd = [ctx, name, clean];
         } else {

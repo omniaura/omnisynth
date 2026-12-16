@@ -4,6 +4,7 @@
 # own Electron and renders on the app's own Chromium: no Node, Bun or browser
 # download needed. Symlink it anywhere on PATH (the app menu does this).
 set -e
+unset CDPATH
 self="$0"
 depth=0
 while [ -L "$self" ]; do
@@ -12,13 +13,13 @@ while [ -L "$self" ]; do
     echo "omnisynth: too many levels of symbolic links while resolving $0" >&2
     exit 1
   fi
-  link="$(readlink "$self")"
+  link="$(readlink -- "$self")"
   case "$link" in
     /*) self="$link" ;;
-    *) self="$(dirname "$self")/$link" ;;
+    *) self="$(dirname -- "$self")/$link" ;;
   esac
 done
-resources="$(cd "$(dirname "$self")/.." && pwd -P)"
+resources="$(CDPATH='' cd -- "$(dirname -- "$self")/.." && pwd -P)"
 app_binary="$resources/../MacOS/OmniSynth"
 if [ ! -x "$app_binary" ]; then
   echo "omnisynth: cannot find the OmniSynth app next to this launcher ($resources)" >&2

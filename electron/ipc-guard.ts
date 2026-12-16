@@ -779,9 +779,7 @@ export function buildSafeLoginShellEnv(
   const safeHome =
     typeof opts.homeDir === "string" && opts.homeDir.trim() && isAbsolute(opts.homeDir.trim()) && !/[\u0000-\u001f\u007f]/.test(opts.homeDir)
       ? opts.homeDir.trim()
-      : typeof baseEnv.HOME === "string" && baseEnv.HOME.trim() && isAbsolute(baseEnv.HOME.trim()) && !/[\u0000-\u001f\u007f]/.test(baseEnv.HOME)
-        ? baseEnv.HOME.trim()
-        : undefined;
+      : undefined;
   if (safeHome) out.HOME = safeHome;
   out.SHELL = opts.shell;
   out.PATH = "/usr/bin:/bin:/usr/sbin:/sbin";

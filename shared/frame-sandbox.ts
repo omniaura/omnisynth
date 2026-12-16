@@ -67,6 +67,14 @@ let _capturedRemotePlaybackProto: Record<string, unknown> | null =
   typeof (globalThis as unknown as { RemotePlayback?: { prototype?: Record<string, unknown> } }).RemotePlayback === "function"
     ? ((globalThis as unknown as { RemotePlayback: { prototype?: Record<string, unknown> } }).RemotePlayback.prototype ?? null)
     : null;
+let _capturedMediaStreamProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { MediaStream?: { prototype?: Record<string, unknown> } }).MediaStream === "function"
+    ? ((globalThis as unknown as { MediaStream: { prototype?: Record<string, unknown> } }).MediaStream.prototype ?? null)
+    : null;
+let _capturedMediaStreamTrackProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { MediaStreamTrack?: { prototype?: Record<string, unknown> } }).MediaStreamTrack === "function"
+    ? ((globalThis as unknown as { MediaStreamTrack: { prototype?: Record<string, unknown> } }).MediaStreamTrack.prototype ?? null)
+    : null;
 
 const HTML_INJECTION_METHOD_RE =
   /^(?:parse|set|append|prepend|before|after|replaceWith|insertAdjacent|stream).*HTML(?:Unsafe)?$/;
@@ -151,6 +159,11 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "MediaStreamTrack",
   "MediaStreamTrackProcessor",
   "MediaStreamTrackGenerator",
+  "MediaStreamAudioDestinationNode",
+  "MediaStreamAudioSourceNode",
+  "MediaStreamTrackAudioSourceNode",
+  "MediaSession",
+  "MediaMetadata",
   // Fenced frames & Sanitizer API
   "FencedFrameConfig",
   "Fence",
@@ -230,6 +243,7 @@ export const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
   "locks",
   "clipboard",
   "mediaDevices",
+  "mediaSession",
   "getUserMedia",
   "webkitGetUserMedia",
   "bluetooth",
@@ -310,6 +324,14 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   if (typeof (globalThis as unknown as { RemotePlayback?: { prototype?: Record<string, unknown> } }).RemotePlayback === "function") {
     const proto = (globalThis as unknown as { RemotePlayback: { prototype?: Record<string, unknown> } }).RemotePlayback.prototype ?? null;
     if (proto) _capturedRemotePlaybackProto = proto;
+  }
+  if (typeof (globalThis as unknown as { MediaStream?: { prototype?: Record<string, unknown> } }).MediaStream === "function") {
+    const proto = (globalThis as unknown as { MediaStream: { prototype?: Record<string, unknown> } }).MediaStream.prototype ?? null;
+    if (proto) _capturedMediaStreamProto = proto;
+  }
+  if (typeof (globalThis as unknown as { MediaStreamTrack?: { prototype?: Record<string, unknown> } }).MediaStreamTrack === "function") {
+    const proto = (globalThis as unknown as { MediaStreamTrack: { prototype?: Record<string, unknown> } }).MediaStreamTrack.prototype ?? null;
+    if (proto) _capturedMediaStreamTrackProto = proto;
   }
   if (_capturedRemotePlaybackProto) {
     for (const rpMethod of ["watchAvailability", "cancelWatchAvailability", "prompt"] as const) {
@@ -908,6 +930,11 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         },
       });
     }
+  }
+  if (typeof AudioContext !== "undefined" && AudioContext.prototype) {
+    disableMethod(AudioContext.prototype, "createMediaStreamDestination", "AudioContext.createMediaStreamDestination");
+    disableMethod(AudioContext.prototype, "createMediaStreamSource", "AudioContext.createMediaStreamSource");
+    disableMethod(AudioContext.prototype, "createMediaStreamTrackSource", "AudioContext.createMediaStreamTrackSource");
   }
   if (typeof FontFaceSet !== "undefined") {
     disableMethod(FontFaceSet.prototype, "add", "FontFaceSet.add");
@@ -2427,6 +2454,16 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         ? (target.RemotePlayback as { prototype?: unknown }).prototype
         : target === globalThis
           ? _capturedRemotePlaybackProto
+          : null,
+      typeof target.MediaStream === "function"
+        ? (target.MediaStream as { prototype?: unknown }).prototype
+        : target === globalThis
+          ? _capturedMediaStreamProto
+          : null,
+      typeof target.MediaStreamTrack === "function"
+        ? (target.MediaStreamTrack as { prototype?: unknown }).prototype
+        : target === globalThis
+          ? _capturedMediaStreamTrackProto
           : null,
       typeof target.SpeechRecognition === "function" ? (target.SpeechRecognition as { prototype?: unknown }).prototype : null,
       typeof target.webkitSpeechRecognition === "function" ? (target.webkitSpeechRecognition as { prototype?: unknown }).prototype : null,

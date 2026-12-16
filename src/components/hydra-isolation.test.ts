@@ -2146,3 +2146,70 @@ test("Pass 47: Hydra restoreHydraSurface removes replaced document.documentEleme
   assert.match(hydraMainSrc, /if \(liveDocEl && liveDocEl !== hostDocEl\) \{\s*_ReflectApply\(_NodeRemoveChild, document, \[liveDocEl\]\);/);
   assert.match(hydraMainSrc, /function clearSketchTimers\(\): void \{\s*scopedListeners\.resetEpoch\(\);\s*scopedTimers\.resetEpoch\(\);\s*\}/);
 });
+
+test("Pass 49: Hydra freezes regl DynamicVariable objects and prototypes in o0..o3.uniforms & generator.defaultUniforms", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const script = `
+    import assert from "node:assert/strict";
+    import { hardenHydraRuntime } from ${JSON.stringify(pathToFileURL(join(ROOT, "hydra/hardening.ts")).href)};
+    import Output from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href)};
+    import HydraSource from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href)};
+    import GeneratorFactory from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href)};
+
+    class DynamicVariable {
+      constructor(type, data) {
+        this.id = 1;
+        this.type = type;
+        this.data = data;
+      }
+    }
+    const reglFn = (spec) => () => {};
+    const fakeRegl = Object.assign(reglFn, {
+      buffer: () => Object.assign(() => {}, { destroy() {}, subdata() {} }),
+      framebuffer: (opts) => Object.assign(() => {}, { color: [opts.color], destroy() {}, use() {}, resize() {} }),
+      texture: () => ({ width: 1, height: 1, destroy() {}, resize() {}, subimage() {} }),
+      prop: (k) => new DynamicVariable(1, JSON.stringify([k])),
+      this: (k) => new DynamicVariable(2, JSON.stringify([k])),
+      destroy() {}, frame() {}, on() {},
+    });
+    const fakeCanvas = { width: 64, height: 64 };
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const synth = {
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      render() {}, hush() {}, update: () => {}, afterUpdate: () => {},
+    };
+    const gen = new GeneratorFactory({
+      defaultOutput: outputs[0],
+      defaultUniforms: outputs[0].uniforms,
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    hydraObj.generator = gen;
+    hydraObj.synth = synth;
+    synth.setFunction = gen.setFunction.bind(gen);
+    const { resetSketch } = hardenHydraRuntime(hydraObj, synth);
+
+    // Every default uniform DynamicVariable and its prototype must be frozen against mutation.
+    assert.equal(Object.isFrozen(DynamicVariable.prototype), true, "DynamicVariable.prototype must be frozen");
+    for (const out of outputs) {
+      assert.equal(Object.isFrozen(out.uniforms), true);
+      for (const val of Object.values(out.uniforms)) {
+        assert.equal(Object.isFrozen(val), true, "oN.uniforms DynamicVariable must be frozen");
+        assert.throws(() => { val.data = '["time"]; g0.gl'; }, TypeError);
+        assert.throws(() => { val.type = 0; }, TypeError);
+      }
+    }
+    assert.equal(Object.isFrozen(gen.defaultUniforms), true);
+    for (const val of Object.values(gen.defaultUniforms)) {
+      assert.equal(Object.isFrozen(val), true, "generator.defaultUniforms DynamicVariable must be frozen");
+    }
+    resetSketch();
+    console.log("HYDRA_PASS49_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 49 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS49_OK/);
+});

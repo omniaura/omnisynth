@@ -2093,3 +2093,82 @@ export function resolveCodexEnvKeyName(baseUrl: string | undefined, envKey: stri
   }
   return undefined;
 }
+
+/**
+ * Chromium / Electron switches that allow arbitrary child-process command execution,
+ * V8/extension code injection, or early OS-sandbox / Same-Origin Policy bypasses.
+ * Packaged and bundled-CLI launches fail closed (`app.exit(1)`) if any of these
+ * appear in `process.argv` or `app.commandLine`.
+ */
+export const FATAL_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
+  "gpu-launcher",
+  "utility-cmd-prefix",
+  "renderer-cmd-prefix",
+  "browser-subprocess-path",
+  "ppapi-plugin-launcher",
+  "nacl-loader-cmd-prefix",
+  "js-flags",
+  "load-extension",
+  "disable-extensions-except",
+  "no-sandbox",
+  "disable-gpu-sandbox",
+  "disable-setuid-sandbox",
+  "disable-namespace-sandbox",
+  "disable-seccomp-filter-sandbox",
+  "disable-web-security",
+  "disable-site-isolation-trials",
+  "allow-universal-access-from-files",
+  "unsafely-treat-insecure-origin-as-secure",
+  "allow-running-insecure-content",
+];
+
+/**
+ * All untrusted Chromium / Electron switches stripped from `app.commandLine` on
+ * packaged or bundled-CLI launches before OmniSynth appends its own trusted switches.
+ */
+export const DANGEROUS_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
+  ...FATAL_PACKAGED_CHROMIUM_SWITCHES,
+  "remote-debugging-port",
+  "remote-debugging-pipe",
+  "remote-allow-origins",
+  "user-data-dir",
+  "disk-cache-dir",
+  "disable-features",
+  "ignore-certificate-errors",
+  "ignore-certificate-errors-spki-list",
+  "proxy-server",
+  "proxy-pac-url",
+  "proxy-bypass-list",
+  "host-resolver-rules",
+  "log-file",
+  "log-net-log",
+  "enable-logging",
+];
+
+const FATAL_PACKAGED_SWITCH_SET = new Set(FATAL_PACKAGED_CHROMIUM_SWITCHES);
+
+/**
+ * Inspect `argv` (prior to `--`) and `commandLine` for fatal Chromium switches
+ * that must terminate packaged / bundled-CLI startup immediately.
+ */
+export function findFatalPackagedChromiumSwitches(
+  argv: readonly string[],
+  commandLine?: { hasSwitch: (name: string) => boolean },
+): string[] {
+  const found = new Set<string>();
+  for (let i = 1; i < argv.length; i++) {
+    const raw = argv[i];
+    if (raw === "--") break;
+    if (typeof raw !== "string" || !raw.startsWith("-")) continue;
+    const stripped = raw.startsWith("--") ? raw.slice(2) : raw.slice(1);
+    const eq = stripped.indexOf("=");
+    const name = (eq >= 0 ? stripped.slice(0, eq) : stripped).toLowerCase();
+    if (FATAL_PACKAGED_SWITCH_SET.has(name)) found.add(name);
+  }
+  if (commandLine) {
+    for (const sw of FATAL_PACKAGED_CHROMIUM_SWITCHES) {
+      if (commandLine.hasSwitch(sw)) found.add(sw);
+    }
+  }
+  return Array.from(found);
+}

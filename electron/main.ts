@@ -19,9 +19,11 @@ import {
   classifyDesktopHttpsRequest,
   createDeepLinkRateLimiter,
   createPinnedHttpsBudget,
+  DANGEROUS_PACKAGED_CHROMIUM_SWITCHES,
   extractBundledCliArgs,
   fetchPinnedPublicHttps,
   FileTooLargeError,
+  findFatalPackagedChromiumSwitches,
   isAllowedDesktopFrameNavigation,
   isAllowedDesktopWindowOpen,
   isAllowedSecretProvider,
@@ -58,6 +60,23 @@ const DEV_URL = resolveTrustedDevServerUrl(process.env.VITE_DEV_SERVER_URL, app.
 const APP_INDEX_PATH = join(__dirname, "../dist/index.html");
 const APP_URL_OPTS = { appIndexUrl: pathToFileURL(APP_INDEX_PATH).href, devUrl: DEV_URL };
 
+const CLI_FLAG = "--omnisynth-cli";
+const cliMode = process.argv.includes(CLI_FLAG);
+if (app.isPackaged || cliMode) {
+  // Reject child-process launcher, extension, V8, and sandbox/SOP-weakening Chromium flags
+  // fail-closed before any browser/utility/renderer child process or profile state initializes.
+  const fatalSwitches = findFatalPackagedChromiumSwitches(process.argv, app.commandLine);
+  if (fatalSwitches.length > 0) {
+    process.stderr.write(
+      `omnisynth: refusing disallowed Chromium switch(es): ${fatalSwitches.map((s) => `--${s}`).join(", ")}\n`,
+    );
+    app.exit(1);
+  }
+  for (const sw of DANGEROUS_PACKAGED_CHROMIUM_SWITCHES) {
+    app.commandLine.removeSwitch(sw);
+  }
+}
+
 // Keep the keychain service, Chromium profile and instance lock independent of
 // Ditto and of the Electron executable used during development.
 app.setName("OmniSynth");
@@ -92,8 +111,6 @@ else if (app.isPackaged) app.setPath("userData", defaultUserData);
 // (Contents/Resources/bin/omnisynth). It runs the precompiled CLI in this main
 // process and renders in hidden windows on the app's Chromium: no window, no
 // dock icon, no bridge, no single-instance lock (it runs beside the open app).
-const CLI_FLAG = "--omnisynth-cli";
-const cliMode = process.argv.includes(CLI_FLAG);
 /** The precompiled CLI (scripts/build-cli.mjs), sealed inside app.asar when packaged. */
 const cliRoot = app.isPackaged ? join(__dirname, "..", "omnisynth-cli") : join(__dirname, "..", "dist-cli", "pkg");
 if (cliMode) {
@@ -122,14 +139,6 @@ if (cliMode) {
       process.stderr.write(`omnisynth: could not start the bundled CLI at ${entry}: ${errorMessage(err)}\n`);
       app.exit(1);
     });
-}
-
-// Strip any user-supplied Chromium debugging switches on packaged or CLI launches before
-// conditionally re-enabling OMNISYNTH_QA_PORT only on verified disposable QA profiles.
-if (app.isPackaged || cliMode) {
-  app.commandLine.removeSwitch("remote-debugging-port");
-  app.commandLine.removeSwitch("remote-debugging-pipe");
-  app.commandLine.removeSwitch("remote-allow-origins");
 }
 
 // QA automation: OMNISYNTH_QA_PORT exposes the Chrome DevTools protocol so a

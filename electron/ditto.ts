@@ -5,7 +5,7 @@ import { deleteSecret, getSecret, setSecret } from "./secrets";
 import { detectDittoDesktop } from "./ditto-desktop";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig, type HeydittoCliConfig } from "../shared/ditto-cli-login";
 import { errorMessage } from "../shared/errors";
-import { assertSafePathSegment, readBoundedResponseText } from "../shared/http";
+import { assertMatchingDittoOrigins, assertSafePathSegment, DEFAULT_DITTO_API_ORIGIN, DEFAULT_DITTO_ROUTER_ORIGIN, readBoundedResponseText } from "../shared/http";
 import { redactSecrets } from "../shared/redact";
 
 /**
@@ -32,8 +32,6 @@ const SECRET_ENDPOINT_KEY_ID = "ditto.endpointKeyId";
 const SECRET_ENDPOINT_API_ORIGIN = "ditto.endpointApiOrigin";
 /** Ditto Router origin the stored endpoint key is authorized for (prevents cross-host bearer leakage). */
 const SECRET_ENDPOINT_ROUTER_ORIGIN = "ditto.endpointRouterOrigin";
-const DEFAULT_DITTO_API_ORIGIN = "https://api.heyditto.ai";
-const DEFAULT_DITTO_ROUTER_ORIGIN = "https://router.heyditto.ai";
 /** Bumped by logout and by each new login, so a stale device-login poll can't store credentials. */
 let loginGeneration = 0;
 
@@ -398,15 +396,6 @@ async function fetchEndpointRecords(): Promise<EndpointRecord[]> {
 
 export async function listEndpoints(): Promise<DittoEndpoint[]> {
   return (await fetchEndpointRecords()).map(({ id, slug, name, model }) => ({ id, slug, name, model }));
-}
-
-function assertMatchingDittoOrigins(issuingApiOrigin: string, targetRouterOrigin: string): void {
-  if (issuingApiOrigin === DEFAULT_DITTO_API_ORIGIN && targetRouterOrigin !== DEFAULT_DITTO_ROUTER_ORIGIN) {
-    throw new Error("Refusing to mint a default Ditto API endpoint key for a non-default DITTO_ROUTER_BASE.");
-  }
-  if (issuingApiOrigin !== DEFAULT_DITTO_API_ORIGIN && targetRouterOrigin === DEFAULT_DITTO_ROUTER_ORIGIN) {
-    throw new Error("Refusing to mint an endpoint key on a non-default Ditto API host without a matching non-default DITTO_ROUTER_BASE.");
-  }
 }
 
 async function mintKey(endpoint: DittoEndpoint): Promise<void> {

@@ -3357,7 +3357,11 @@ test("Pass 20: streaming WAV, WAVE_FORMAT_EXTENSIBLE/MP3-in-WAV, QuickTime wave>
     if (pngMagicPct.ok) assert.deepEqual(Array.from(pngMagicPct.bytes), [0x89, 0x50, 0x4e, 0x47]);
     assert.equal(decodeDataUrlBytes("data:image/png,%ZZ", 1024).ok, false);
     assert.equal(decodeDataUrlBytes("data:image/png,%8", 1024).ok, false);
-    assert.equal(decodeDataUrlBytes("data:image/png,\u2603", 1024).ok, false);
+    // Raw non-ASCII Unicode code points in non-base64 data: URLs are UTF-8-encoded per WHATWG URL/Fetch.
+    const snowman = decodeDataUrlBytes("data:image/png,\u2603", 1024);
+    assert.equal(snowman.ok, true);
+    if (snowman.ok) assert.deepEqual(Array.from(snowman.bytes), [0xe2, 0x98, 0x83]);
+    assert.equal(decodeDataUrlBytes("data:image/png,\u2603\u2603", 5).ok, false);
     assert.equal(decodeDataUrlBytes("data:image/png,12345", 4).ok, false);
 
     // 5. Unowned WebGL containers/resources (when create* descriptor is non-configurable) release cleanly on delete,
@@ -9242,12 +9246,14 @@ test("Pass 36: worklet chained-ambiguous/multiline-init lexer, storageBuckets bl
   assert.equal(sdRun.status, 0, `Pass 36 Superdough audio child test failed:\n${sdRun.stderr}`);
   assert.match(sdRun.stdout, /SUPERDOUGH_AUDIO_PASS36_OK/);
 
-  // 8. electron/ditto.ts binds stored endpoint keys to their router and API origins.
+  // 8. electron/ditto.ts binds stored endpoint keys to their router and API origins via shared assertMatchingDittoOrigins.
   const dittoSrc = readFileSync(resolve(process.cwd(), "electron", "ditto.ts"), "utf8");
+  const httpSrc = readFileSync(resolve(process.cwd(), "shared", "http.ts"), "utf8");
   assert.match(dittoSrc, /SECRET_ENDPOINT_API_ORIGIN/);
   assert.match(dittoSrc, /SECRET_ENDPOINT_ROUTER_ORIGIN/);
   assert.match(dittoSrc, /boundRouterOrigin === router\.origin/);
-  assert.match(dittoSrc, /Refusing to mint an endpoint key on a non-default Ditto API host/);
+  assert.match(dittoSrc, /assertMatchingDittoOrigins\(issuingApiOrigin, targetRouterOrigin\)/);
+  assert.match(httpSrc, /Refusing to mint an endpoint key on a non-default DITTO_API_BASE without a matching DITTO_ROUTER_BASE/);
   assert.match(dittoSrc, /storedApiOrigin !== activeApiOrigin/);
 
   // 9. cli/browser.ts initScript() blocks @import blob: in <style> and checks active ServiceWorker controller,
@@ -9995,8 +10001,9 @@ test("Pass 39: worklet escaped-await lexer, raw-FLAC/ADTS & MP4 zero-delta elst 
   // 5. Electron Ditto accountKey origin binding, custom.key origin reset, cliMode host-resolver-rules,
   //    and expanded bridge attachment denylist.
   const dittoSrc = readFileSync(resolve(process.cwd(), "electron/ditto.ts"), "utf8");
+  const sharedHttpSrc = readFileSync(resolve(process.cwd(), "shared/http.ts"), "utf8");
   assert.match(dittoSrc, /const SECRET_ACCOUNT_API_ORIGIN = "ditto\.accountApiOrigin"/);
-  assert.match(dittoSrc, /const DEFAULT_DITTO_API_ORIGIN = "https:\/\/api\.heyditto\.ai"/);
+  assert.match(sharedHttpSrc, /export const DEFAULT_DITTO_API_ORIGIN = "https:\/\/api\.heyditto\.ai"/);
   assert.match(dittoSrc, /setSecret\(SECRET_ACCOUNT_API_ORIGIN, new URL\(dittoApiBase\(\)\)\.origin\)/);
   assert.match(dittoSrc, /deleteSecret\(SECRET_ACCOUNT_API_ORIGIN\)/);
   assert.match(dittoSrc, /assertMatchingDittoOrigins\(issuingApiOrigin, targetRouterOrigin\)/);
@@ -11190,10 +11197,11 @@ test("Pass 43: bare addEventListener/body.onmessage/aux-timers/re-entrant delay,
   const cleanStyledSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" style="background:transparent"><style><![CDATA[rect{fill:#fff}]]></style><rect width="64" height="64"/></svg>';
   assert.equal(inspectSvgPayload(ascii(cleanStyledSvg), "image/svg+xml").ok, true, "clean SVG with non-sizing style and <style> CDATA must remain allowed");
 
-  // 4. Symmetric Ditto origin binding in electron/ditto.ts across mintKey(), createEndpoint(), and useEndpoint().
+  // 4. Symmetric Ditto origin binding in shared/http.ts + electron/ditto.ts across mintKey(), createEndpoint(), and useEndpoint().
   const dittoSrc = readFileSync(resolve(process.cwd(), "electron", "ditto.ts"), "utf8");
-  assert.match(dittoSrc, /issuingApiOrigin === DEFAULT_DITTO_API_ORIGIN && targetRouterOrigin !== DEFAULT_DITTO_ROUTER_ORIGIN/);
-  assert.match(dittoSrc, /issuingApiOrigin !== DEFAULT_DITTO_API_ORIGIN && targetRouterOrigin === DEFAULT_DITTO_ROUTER_ORIGIN/);
+  const sharedHttpSrc43 = readFileSync(resolve(process.cwd(), "shared", "http.ts"), "utf8");
+  assert.match(sharedHttpSrc43, /apiOrigin === DEFAULT_DITTO_API_ORIGIN/);
+  assert.match(sharedHttpSrc43, /routerOrigin === DEFAULT_DITTO_ROUTER_ORIGIN/);
   const createFn = dittoSrc.slice(dittoSrc.indexOf("export async function createEndpoint"), dittoSrc.indexOf("export async function useEndpoint"));
   assert.ok(
     createFn.indexOf("assertMatchingDittoOrigins(") > 0 &&
@@ -11430,11 +11438,14 @@ test("Pass 44: MP4 vide-track audio esds, SVG aspect/SMIL/%/CSS & live createEle
   assert.equal(run.status, 0, `Pass 44 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /PASS44_SANDBOX_OK/);
 
-  // 5. Verify direct-argv CDP switch stripping, inference response error redaction, and bridge inline base64 validation.
+  // 5. Verify direct-argv dangerous/CDP switch stripping, inference response error redaction, and bridge inline base64 validation.
   const mainSrc = readFileSync(resolve(process.cwd(), "electron", "main.ts"), "utf8");
-  assert.match(mainSrc, /app\.commandLine\.removeSwitch\("remote-debugging-port"\)/);
-  assert.match(mainSrc, /app\.commandLine\.removeSwitch\("remote-debugging-pipe"\)/);
-  assert.match(mainSrc, /app\.commandLine\.removeSwitch\("remote-allow-origins"\)/);
+  assert.match(mainSrc, /for \(const sw of DANGEROUS_PACKAGED_CHROMIUM_SWITCHES\)\s*\{\s*app\.commandLine\.removeSwitch\(sw\);\s*\}/);
+  assert.match(mainSrc, /findFatalPackagedChromiumSwitches\(process\.argv, app\.commandLine\)/);
+  const { DANGEROUS_PACKAGED_CHROMIUM_SWITCHES } = await import("../../electron/ipc-guard.ts");
+  assert.ok(DANGEROUS_PACKAGED_CHROMIUM_SWITCHES.includes("remote-debugging-port"));
+  assert.ok(DANGEROUS_PACKAGED_CHROMIUM_SWITCHES.includes("remote-debugging-pipe"));
+  assert.ok(DANGEROUS_PACKAGED_CHROMIUM_SWITCHES.includes("remote-allow-origins"));
   assert.match(mainSrc, /if \(!e\.sender\.isDestroyed\(\)\) e\.sender\.send\(IPC\.dittoLoginCode, code\)/);
   const inferenceSrc = readFileSync(resolve(process.cwd(), "electron", "inference.ts"), "utf8");
   assert.match(inferenceSrc, /readRedactedResponseText\(res, MAX_CHAT_RESPONSE_BYTES, provider\.apiKey\)/);
@@ -13085,4 +13096,392 @@ test("Pass 48: MP4 vide multi-entry stsd & tx3g VisualSampleEntry child scan, SV
   assert.match(browserSrc, /logBoundedEvent\("websocket blocked: ", ws\.url\(\)\)/);
   assert.match(browserSrc, /logBoundedEvent\("navigation blocked: ", navUrl\)/);
   assert.match(browserSrc, /_getOwnProp\(HTMLMediaElement\.prototype, "remote"\)/);
+});
+
+test("Pass 49: MP4 stsd framing/hdlr/elst & Ogg Opus continuation parsers, UTF-8 data: URL & native-endings Blob differentials, AudioWorkletNode processorOptions clone guard, MediaStream/mediaSession lockdown, dangerous Chromium switches, non-default Ditto origins, and launcher CDPATH", async () => {
+  const { readFileSync, mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } = await import("node:fs");
+  const { resolve, join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { pathToFileURL } = await import("node:url");
+  const { spawnSync } = await import("node:child_process");
+  const { estimateEncodedAudioSamples } = await import("../../shared/audio-budget.ts");
+  const { decodeDataUrlBytes, inspectEncodedImageDimensions, assertSafeCssDataImages } = await import("../../shared/graphics-budget.ts");
+  const { assertMatchingDittoOrigins } = await import("../../shared/http.ts");
+  const { DANGEROUS_PACKAGED_CHROMIUM_SWITCHES, FATAL_PACKAGED_CHROMIUM_SWITCHES, findFatalPackagedChromiumSwitches } = await import("../../electron/ipc-guard.ts");
+
+  const ascii = (s: string) => new TextEncoder().encode(s);
+  const u32 = (n: number) => new Uint8Array([(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]);
+  const concat = (...parts: Uint8Array[]) => {
+    const out = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
+    let off = 0;
+    for (const p of parts) { out.set(p, off); off += p.length; }
+    return out;
+  };
+  const box = (type: string, body: Uint8Array) => concat(u32(8 + body.length), ascii(type), body);
+  const ftyp = box("ftyp", new Uint8Array([0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0]));
+  const mvhd = new Uint8Array(20);
+  new DataView(mvhd.buffer).setUint32(12, 48000, false);
+  new DataView(mvhd.buffer).setUint32(16, 48000, false);
+  const mdhd = new Uint8Array(20);
+  new DataView(mdhd.buffer).setUint32(12, 48000, false);
+  new DataView(mdhd.buffer).setUint32(16, 48000, false);
+  const sounHdlr = concat(new Uint8Array(8), ascii("soun"), new Uint8Array(12));
+  const videHdlr = concat(new Uint8Array(8), ascii("vide"), new Uint8Array(12));
+  const smallStts = concat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), u32(1), u32(1));
+  const tinySounEntry = new Uint8Array(36);
+  new DataView(tinySounEntry.buffer).setUint32(0, 36, false);
+  tinySounEntry.set(ascii("sowt"), 4);
+  new DataView(tinySounEntry.buffer).setUint16(24, 2, false);
+  new DataView(tinySounEntry.buffer).setUint16(32, 48000, false);
+  const tinySounTrak = box("trak", box("mdia", concat(
+    box("mdhd", mdhd),
+    box("hdlr", sounHdlr),
+    box("minf", box("stbl", concat(
+      box("stsd", concat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), tinySounEntry)),
+      box("stts", smallStts),
+      box("stsz", concat(new Uint8Array([0, 0, 0, 0]), u32(4), u32(1))),
+    ))),
+  )));
+
+  // 1a. MP4 vide track with oversized stsd entrySize smuggling audio esds (OTI 0x6b MP3) must fail closed.
+  {
+    const audioEsds = box("esds", new Uint8Array([0, 0, 0, 0, 0x03, 0x12, 0, 1, 0, 0x04, 0x0d, 0x6b, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    const avcBody = concat(new Uint8Array(78), audioEsds);
+    const oversizedEntry = concat(u32(8 + avcBody.length + 4), ascii("avc1"), avcBody);
+    const videTrak = box("trak", box("mdia", concat(
+      box("mdhd", mdhd),
+      box("hdlr", videHdlr),
+      box("minf", box("stbl", concat(
+        box("stsd", concat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), oversizedEntry)),
+        box("stsz", concat(new Uint8Array([0, 0, 0, 0]), u32(100), u32(10000))),
+      ))),
+    )));
+    const mp4 = concat(ftyp, box("moov", concat(box("mvhd", mvhd), videTrak, tinySounTrak)));
+    const est = estimateEncodedAudioSamples(mp4, 100_000, 48000);
+    assert.equal(est.ok, false, "MP4 vide track with oversized stsd entrySize must fail closed");
+  }
+
+  // 1b. MP4 VisualSampleEntry smuggling hdlr("soun") inside "raw " +86 child boxes must fail closed.
+  {
+    const rawVisualWithHdlr = box("raw ", concat(new Uint8Array(78), box("hdlr", sounHdlr)));
+    const rawAudioEntry = new Uint8Array(36);
+    new DataView(rawAudioEntry.buffer).setUint32(0, 36, false);
+    rawAudioEntry.set(ascii("raw "), 4);
+    new DataView(rawAudioEntry.buffer).setUint16(24, 8, false);
+    new DataView(rawAudioEntry.buffer).setUint16(32, 8000, false);
+    const videTrak = box("trak", box("mdia", concat(
+      box("mdhd", mdhd),
+      box("hdlr", videHdlr),
+      box("minf", box("stbl", concat(
+        box("stsd", concat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 2]), rawVisualWithHdlr, rawAudioEntry)),
+        box("stsz", concat(new Uint8Array([0, 0, 0, 0]), u32(8), u32(10000))),
+      ))),
+    )));
+    const mp4 = concat(ftyp, box("moov", concat(box("mvhd", mvhd), videTrak, tinySounTrak)));
+    const est = estimateEncodedAudioSamples(mp4, 100_000, 48000);
+    assert.equal(est.ok, false, "MP4 VisualSampleEntry smuggling hdlr('soun') must fail closed");
+  }
+
+  // 1c. MP4 AudioSampleEntry smuggling elst replay list inside +36 child boxes must fail closed.
+  {
+    const elstEntries = new Uint8Array(8 + 5000 * 12);
+    new DataView(elstEntries.buffer).setUint32(4, 5000, false);
+    for (let i = 0; i < 5000; i++) {
+      new DataView(elstEntries.buffer).setUint32(8 + i * 12, 1024, false);
+      new DataView(elstEntries.buffer).setUint32(8 + i * 12 + 4, 0, false);
+      new DataView(elstEntries.buffer).setUint32(8 + i * 12 + 8, 0x00010000, false);
+    }
+    const smuggledElst = box("elst", elstEntries);
+    const rawBody = new Uint8Array(28);
+    new DataView(rawBody.buffer).setUint16(16, 8, false); // ch=8 at +24
+    new DataView(rawBody.buffer).setUint16(24, 8000, false); // sr=8000 at +32
+    const audioEntry = box("raw ", concat(rawBody, smuggledElst));
+    const sounTrak = box("trak", box("mdia", concat(
+      box("mdhd", mdhd),
+      box("hdlr", sounHdlr),
+      box("minf", box("stbl", concat(
+        box("stsd", concat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), audioEntry)),
+        box("stts", smallStts),
+        box("stsz", concat(new Uint8Array([0, 0, 0, 0]), u32(8), u32(1024))),
+      ))),
+    )));
+    const mp4 = concat(ftyp, box("moov", concat(box("mvhd", mvhd), sounTrak)));
+    const est = estimateEncodedAudioSamples(mp4, 100_000, 48000);
+    assert.equal(est.ok, false, "MP4 AudioSampleEntry smuggling nested elst must fail closed");
+  }
+
+  // 2. Ogg Opus multi-page continuation with headerType=0x00 on Page B (seg=[0] or seg=[1]) must bill 5760/ch.
+  {
+    const makeOggPage = (headerType: number, granLo: number, granHi: number, seq: number, segs: number[], payload: Uint8Array) => {
+      const page = new Uint8Array(27 + segs.length + payload.length);
+      page.set(ascii("OggS"), 0);
+      page[4] = 0;
+      page[5] = headerType;
+      const dv = new DataView(page.buffer);
+      dv.setUint32(6, granLo >>> 0, true);
+      dv.setUint32(10, granHi >>> 0, true);
+      dv.setUint32(14, 1, true); // serial
+      dv.setUint32(18, seq >>> 0, true);
+      page[26] = segs.length;
+      for (let i = 0; i < segs.length; i++) page[27 + i] = segs[i];
+      page.set(payload, 27 + segs.length);
+      return page;
+    };
+    const opusHead = new Uint8Array(19);
+    opusHead.set(ascii("OpusHead"), 0);
+    opusHead[8] = 1; // version
+    opusHead[9] = 2; // 2 channels
+    const opusTags = concat(ascii("OpusTags"), new Uint8Array(8));
+    const pktHead = new Uint8Array(255);
+    pktHead[0] = 0x1b; // 120ms Opus TOC
+    pktHead[1] = 0x42;
+    pktHead[2] = 250;
+    const pages: Uint8Array[] = [
+      makeOggPage(0x02, 0, 0, 0, [opusHead.length], opusHead),
+      makeOggPage(0x00, 0, 0, 1, [opusTags.length], opusTags),
+    ];
+    let seq = 2;
+    for (let i = 0; i < 40; i++) {
+      pages.push(makeOggPage(0x00, 0xffffffff, 0xffffffff, seq++, [255], pktHead));
+      pages.push(makeOggPage(0x00, 0, 0, seq++, [0], new Uint8Array(0)));
+    }
+    const oggBuf = concat(...pages);
+    const est = estimateEncodedAudioSamples(oggBuf, 10_000, 48000);
+    assert.equal(est.ok, false, "Ogg Opus continued packet without 0x01 continuation bit on tail page must bill 5760 samples/ch");
+    const estLarge = estimateEncodedAudioSamples(oggBuf, 10_000_000, 48000);
+    assert.equal(estLarge.ok, true);
+    if (estLarge.ok) {
+      assert.ok(estLarge.samples >= 40 * 5760 * 2, `Expected >= ${40 * 5760 * 2} stereo samples, got ${estLarge.samples}`);
+    }
+  }
+
+  // 3. decodeDataUrlBytes UTF-8 encodes non-ASCII chars in non-base64 data: URLs (closing JPEG COM parser differential).
+  {
+    const pct = (bytes: Uint8Array) => Array.from(bytes, (b) => `%${b.toString(16).padStart(2, "0")}`).join("");
+    const real65535Sof = new Uint8Array([0xff, 0xc0, 0x00, 0x0b, 0x08, 0xff, 0xff, 0xff, 0xff, 0x01, 0x01, 0x11, 0x00]);
+    const decoy1x1Sof = new Uint8Array([0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00]);
+    const eoi = new Uint8Array([0xff, 0xd9]);
+    const N = real65535Sof.length; // 13
+    const soiAndComHdr = new Uint8Array([0xff, 0xd8, 0xff, 0xfe, ((2 + 2 * N) >> 8) & 0xff, (2 + 2 * N) & 0xff]);
+    const url = `data:image/jpeg,${pct(soiAndComHdr)}${"\u00a0".repeat(N)}${pct(real65535Sof)}${pct(decoy1x1Sof)}${pct(eoi)}`;
+    const dec = decodeDataUrlBytes(url, 4096);
+    assert.equal(dec.ok, true);
+    if (dec.ok) {
+      const dim = inspectEncodedImageDimensions(dec.bytes);
+      assert.deepEqual(dim, { ok: true, width: 65535, height: 65535, format: "jpeg" });
+    }
+    assert.throws(
+      () => assertSafeCssDataImages(`background-image: url("${url}");`),
+      /65535x65535|exceeds maximum/,
+      "CSS data: URL with non-ASCII UTF-8 bytes in JPEG COM must see 65535x65535 and throw",
+    );
+  }
+
+  // 4. Child-process runtime tests for Blob/File endings:"native", AudioWorkletNode processorOptions clone guard,
+  //    AudioContext.createMediaStreamDestination disable + MediaStream/MediaStreamTrack epoch wrapping, and navigator.mediaSession block.
+  const graphicsUrl = pathToFileURL(resolve(process.cwd(), "shared", "graphics-budget.ts")).href;
+  const audioUrl = pathToFileURL(resolve(process.cwd(), "shared", "audio-budget.ts")).href;
+  const frameUrl = pathToFileURL(resolve(process.cwd(), "shared", "frame-sandbox.ts")).href;
+  const childScript = `
+    import assert from "node:assert/strict";
+
+    class FakeImageData {
+      constructor(w, h) {
+        this._w = w; this._h = h; this._data = new Uint8ClampedArray(w * h * 4);
+      }
+      get width() { if (!(this instanceof FakeImageData)) throw new TypeError("Illegal invocation"); return this._w; }
+      get height() { if (!(this instanceof FakeImageData)) throw new TypeError("Illegal invocation"); return this._h; }
+      get data() { if (!(this instanceof FakeImageData)) throw new TypeError("Illegal invocation"); return this._data; }
+    }
+    globalThis.ImageData = FakeImageData;
+    const origStructuredClone = globalThis.structuredClone;
+    globalThis.structuredClone = function(val, opts) {
+      if (val && typeof val === "object" && val.img instanceof FakeImageData) {
+        return { img: new FakeImageData(val.img.width, val.img.height) };
+      }
+      return origStructuredClone(val, opts);
+    };
+
+    class FakeMediaStreamTrack extends EventTarget {
+      constructor() { super(); this._onended = null; }
+      get onended() { return this._onended; }
+      set onended(fn) { this._onended = fn; }
+    }
+    class FakeMediaStream extends EventTarget {
+      constructor() { super(); this._onaddtrack = null; this._track = new FakeMediaStreamTrack(); }
+      get onaddtrack() { return this._onaddtrack; }
+      set onaddtrack(fn) { this._onaddtrack = fn; }
+      getTracks() { return [this._track]; }
+    }
+    class FakeAudioContext extends EventTarget {
+      createMediaStreamDestination() { return { stream: new FakeMediaStream() }; }
+      createMediaStreamSource() { return {}; }
+      createMediaStreamTrackSource() { return {}; }
+    }
+    class FakeAudioWorkletNode extends EventTarget {
+      constructor(ctx, name, opts) {
+        super();
+        this.ctx = ctx; this.name = name; this.opts = opts;
+      }
+    }
+    class FakeNavigator {}
+    Object.defineProperty(FakeNavigator.prototype, "mediaSession", {
+      configurable: true,
+      enumerable: true,
+      get() { return { setActionHandler() {} }; },
+    });
+    globalThis.Navigator = FakeNavigator;
+    Object.defineProperty(globalThis, "navigator", { value: new FakeNavigator(), configurable: true });
+    globalThis.MediaStream = FakeMediaStream;
+    globalThis.MediaStreamTrack = FakeMediaStreamTrack;
+    globalThis.MediaStreamAudioDestinationNode = class {};
+    globalThis.MediaSession = class {};
+    globalThis.MediaMetadata = class {};
+    globalThis.AudioContext = FakeAudioContext;
+    globalThis.BaseAudioContext = FakeAudioContext;
+    globalThis.AudioWorkletNode = FakeAudioWorkletNode;
+
+    const trackedBlobUrls = new Map();
+    let urlCounter = 0;
+    globalThis.URL.createObjectURL = (b) => {
+      const u = "blob:null/" + (++urlCounter);
+      trackedBlobUrls.set(u, b);
+      return u;
+    };
+
+    const { installUntrustedFrameSandbox, installScopedEventListeners } = await import(${JSON.stringify(frameUrl)});
+    const { installGraphicsAllocationGuards } = await import(${JSON.stringify(graphicsUrl)});
+    const { installAudioAllocationGuards } = await import(${JSON.stringify(audioUrl)});
+    // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+    // installUntrustedFrameSandbox() deletes globalThis.WebAssembly.
+    if (typeof fetch === "function") {
+      try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 50));
+
+    installUntrustedFrameSandbox({ label: "Pass49Frame" });
+    installGraphicsAllocationGuards();
+    installAudioAllocationGuards();
+    const scoped = installScopedEventListeners({ label: "Pass49Frame" });
+
+    // 4a. Blob/File with endings: "native" cannot use CRLF->LF differential to mark a 65535x65535 JPEG as blobRasterSafe.
+    const decoySofAndSos = new Uint8Array([
+      0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+      0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
+    ]); // 23 bytes
+    const real65535Sof = new Uint8Array([
+      0xff, 0xc0, 0x00, 0x0b, 0x08, 0xff, 0xff, 0xff, 0xff, 0x01, 0x01, 0x11, 0x00,
+      0xff, 0xd9,
+    ]);
+    const N = decoySofAndSos.length; // 23
+    const soiAndCom = new Uint8Array([0xff, 0xd8, 0xff, 0xfe, 0x00, 2 + 2 * N]);
+    const evilBlob = new Blob([soiAndCom, "\\r\\n".repeat(N), decoySofAndSos, real65535Sof], { type: "image/jpeg", endings: "native" });
+    assert.throws(() => URL.createObjectURL(evilBlob), /rejected oversized or invalid raster image Blob/, "Blob with endings:'native' must reject 65535x65535 JPEG");
+    const evilFile = new File([soiAndCom, "\\r\\n".repeat(N), decoySofAndSos, real65535Sof], "a.jpg", { type: "image/jpeg", endings: "native" });
+    assert.throws(() => URL.createObjectURL(evilFile), /rejected oversized or invalid raster image Blob/, "File with endings:'native' must reject 65535x65535 JPEG");
+
+    // 4b. AudioWorkletNode processorOptions rejects ImageData structured-clone smuggling.
+    const ctx = new AudioContext();
+    const imgData = new ImageData(4, 4);
+    assert.throws(
+      () => new AudioWorkletNode(ctx, "safe-proc", { processorOptions: { img: imgData } }),
+      /graphics surfaces outside the graphics memory budget/,
+      "AudioWorkletNode processorOptions must reject ImageData",
+    );
+    const okNode = new AudioWorkletNode(ctx, "safe-proc", { processorOptions: { gain: 0.5 } });
+    assert.equal(okNode.opts.processorOptions.gain, 0.5);
+
+    // 4c. AudioContext MediaStream factories & navigator.mediaSession are disabled, and MediaStreamTrack.onended is epoch-scoped.
+    assert.throws(() => ctx.createMediaStreamDestination(), /disabled in Pass49Frame/);
+    assert.throws(() => ctx.createMediaStreamSource(), /disabled in Pass49Frame/);
+    assert.throws(() => ctx.createMediaStreamTrackSource(), /disabled in Pass49Frame/);
+    assert.equal(globalThis.MediaStreamAudioDestinationNode, undefined);
+    assert.equal(globalThis.MediaSession, undefined);
+    assert.equal(globalThis.MediaMetadata, undefined);
+    assert.equal(navigator.mediaSession, undefined);
+    const leakedTrack = new FakeMediaStreamTrack();
+    let endedHits = 0;
+    leakedTrack.onended = () => { endedHits++; };
+    leakedTrack.onended({});
+    assert.equal(endedHits, 1);
+    scoped.resetEpoch();
+    leakedTrack.onended({});
+    assert.equal(endedHits, 1, "MediaStreamTrack.onended from prior epoch must not fire after resetEpoch()");
+    console.log("PASS49_SANDBOX_OK");
+  `;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", childScript], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(child.status, 0, `Pass 49 sandbox child test failed:\n${child.stderr}`);
+  assert.match(child.stdout, /PASS49_SANDBOX_OK/);
+
+  // 5. Dangerous packaged Chromium switches detection & stripping.
+  assert.deepEqual(
+    findFatalPackagedChromiumSwitches(["/app/OmniSynth", "--utility-cmd-prefix=/bin/sh", "--disable-web-security", "--", "--no-sandbox"]),
+    ["utility-cmd-prefix", "disable-web-security"],
+  );
+  assert.deepEqual(
+    findFatalPackagedChromiumSwitches(["/app/OmniSynth", "--gpu-launcher=id", "-NO-SANDBOX"]),
+    ["gpu-launcher", "no-sandbox"],
+  );
+  assert.deepEqual(
+    findFatalPackagedChromiumSwitches(["/app/OmniSynth", "--omnisynth-cli", "--version"], { hasSwitch: (sw) => sw === "browser-subprocess-path" }),
+    ["browser-subprocess-path"],
+  );
+  for (const sw of ["gpu-launcher", "utility-cmd-prefix", "renderer-cmd-prefix", "browser-subprocess-path", "no-sandbox", "disable-web-security"]) {
+    assert.ok(FATAL_PACKAGED_CHROMIUM_SWITCHES.includes(sw), `Expected ${sw} in FATAL_PACKAGED_CHROMIUM_SWITCHES`);
+    assert.ok(DANGEROUS_PACKAGED_CHROMIUM_SWITCHES.includes(sw), `Expected ${sw} in DANGEROUS_PACKAGED_CHROMIUM_SWITCHES`);
+  }
+  for (const sw of ["proxy-server", "ignore-certificate-errors", "host-resolver-rules", "remote-debugging-port", "user-data-dir"]) {
+    assert.ok(DANGEROUS_PACKAGED_CHROMIUM_SWITCHES.includes(sw), `Expected ${sw} in DANGEROUS_PACKAGED_CHROMIUM_SWITCHES`);
+  }
+
+  // 6. assertMatchingDittoOrigins blocks cross-origin non-default Ditto API / Router pairs while preserving valid pairs.
+  assert.doesNotThrow(() => assertMatchingDittoOrigins("https://api.heyditto.ai", "https://router.heyditto.ai"));
+  assert.doesNotThrow(() => assertMatchingDittoOrigins("https://staging-api.heyditto.ai", "https://staging-router.heyditto.ai"));
+  assert.doesNotThrow(() => assertMatchingDittoOrigins("https://ditto.corp.example", "https://ditto.corp.example"));
+  assert.doesNotThrow(() => assertMatchingDittoOrigins("http://127.0.0.1:4100", "http://127.0.0.1:4101"));
+  assert.throws(() => assertMatchingDittoOrigins("https://staging-api.heyditto.ai", "https://attacker.example"), /non-heyditto\.ai/);
+  assert.throws(() => assertMatchingDittoOrigins("https://staging-api.heyditto.ai", "http://127.0.0.1:4101"), /non-HTTPS/);
+  assert.throws(() => assertMatchingDittoOrigins("https://staging-api.heyditto.ai", "https://router.heyditto.ai"), /without a matching DITTO_ROUTER_BASE/);
+  assert.throws(() => assertMatchingDittoOrigins("https://ditto.corp.example", "https://attacker.example"), /mismatched DITTO_ROUTER_BASE origin/);
+  assert.throws(() => assertMatchingDittoOrigins("http://127.0.0.1:4100", "https://attacker.example"), /non-loopback/);
+  assert.throws(() => assertMatchingDittoOrigins("https://api.heyditto.ai", "https://staging-router.heyditto.ai"), /non-default DITTO_ROUTER_BASE/);
+
+  // 7. build/bin/omnisynth unsets CDPATH and uses `--` terminators; verify decoy CDPATH cannot hijack relative invocation.
+  const launcherSrc = readFileSync(resolve(process.cwd(), "build", "bin", "omnisynth"), "utf8");
+  assert.match(launcherSrc, /^unset CDPATH$/m);
+  assert.match(launcherSrc, /readlink -- "\$self"/);
+  assert.match(launcherSrc, /dirname -- "\$self"/);
+  assert.match(launcherSrc, /CDPATH='' cd -- "\$\(dirname -- "\$self"\)\/\.\."/);
+  const tmpDir = mkdtempSync(join(tmpdir(), "omnisynth-cdpath-"));
+  try {
+    const decoyRes = join(tmpDir, "decoy", "Contents", "Resources");
+    const decoyMac = join(tmpDir, "decoy", "Contents", "MacOS");
+    mkdirSync(join(decoyRes, "bin"), { recursive: true });
+    mkdirSync(decoyMac, { recursive: true });
+    const decoyBin = join(decoyMac, "OmniSynth");
+    writeFileSync(decoyBin, "#!/bin/sh\necho DECOY_HIJACKED\n");
+    chmodSync(decoyBin, 0o755);
+
+    const realRes = join(tmpDir, "real", "Contents", "Resources");
+    const realMac = join(tmpDir, "real", "Contents", "MacOS");
+    mkdirSync(join(realRes, "bin"), { recursive: true });
+    mkdirSync(realMac, { recursive: true });
+    const realBin = join(realMac, "OmniSynth");
+    writeFileSync(realBin, "#!/bin/sh\necho REAL_OK\n");
+    chmodSync(realBin, 0o755);
+    const realLauncher = join(realRes, "bin", "omnisynth");
+    writeFileSync(realLauncher, launcherSrc);
+    chmodSync(realLauncher, 0o755);
+
+    const res = spawnSync("/bin/sh", ["Contents/Resources/bin/omnisynth", "--version"], {
+      cwd: join(tmpDir, "real"),
+      env: { PATH: "/usr/bin:/bin", CDPATH: join(tmpDir, "decoy") },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(res.status, 0, `Launcher failed under CDPATH: ${res.stderr}`);
+    assert.equal(res.stdout.trim(), "REAL_OK", "CDPATH must not divert bundled CLI launcher to decoy binary");
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

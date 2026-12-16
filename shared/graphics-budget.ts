@@ -96,6 +96,128 @@ const _NodeBaseUriGet =
   typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "baseURI")?.get : undefined;
 const _atob = typeof atob === "function" ? atob.bind(globalThis) : undefined;
 const _TextEncoder = typeof TextEncoder === "function" ? TextEncoder : undefined;
+const _structuredClone =
+  typeof structuredClone === "function" ? structuredClone : undefined;
+let activeStructuredCloneSanitizer: ((value: unknown, label: string) => unknown) | null = null;
+
+/**
+ * Clone and inspect a structured-cloneable payload (e.g. `AudioWorkletNode.processorOptions`)
+ * using the active graphics-budget clone guard so `ImageData`, `ImageBitmap`, and
+ * `OffscreenCanvas` surfaces cannot be cloned outside `graphicsBudget`.
+ */
+export function sanitizeUntrustedStructuredClone(value: unknown, label = "structuredClone"): unknown {
+  if (value === null || value === undefined) return value;
+  const t = typeof value;
+  if (t === "boolean" || t === "number" || t === "string" || t === "bigint") return value;
+  if (activeStructuredCloneSanitizer) {
+    return activeStructuredCloneSanitizer(value, label);
+  }
+  if (!_structuredClone) return value;
+  const cloned = _ReflectApply(_structuredClone, globalThis, [value]);
+  const MAX_SCAN = 65_536;
+  const visited = new _WeakSet<object>();
+  const stack: unknown[] = [cloned];
+  const imgDataProto = typeof ImageData === "function" ? ImageData.prototype : undefined;
+  const imgBitmapProto = typeof ImageBitmap === "function" ? ImageBitmap.prototype : undefined;
+  const offscreenProto = typeof OffscreenCanvas === "function" ? OffscreenCanvas.prototype : undefined;
+  const imgDataDataGet = imgDataProto ? _ObjectGetOwnPropertyDescriptor(imgDataProto, "data")?.get : undefined;
+  const imgBitmapWidthGet = imgBitmapProto ? _ObjectGetOwnPropertyDescriptor(imgBitmapProto, "width")?.get : undefined;
+  const imgBitmapClose = imgBitmapProto ? _ObjectGetOwnPropertyDescriptor(imgBitmapProto, "close")?.value : undefined;
+  const offscreenWidthGet = offscreenProto ? _ObjectGetOwnPropertyDescriptor(offscreenProto, "width")?.get : undefined;
+  const hasBrand = (obj: object, getter: ((this: unknown) => unknown) | undefined): boolean => {
+    if (!getter) return false;
+    try {
+      _ReflectApply(getter, obj, []);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  let nodes = 0;
+  let foundGraphics = false;
+  let overflow = false;
+  while (stack.length > 0) {
+    const cur = stack[stack.length - 1];
+    stack.length -= 1;
+    if (!cur || typeof cur !== "object") continue;
+    if (_ReflectApply(_WeakSetHas, visited, [cur])) continue;
+    _ReflectApply(_WeakSetAdd, visited, [cur]);
+    if (++nodes > MAX_SCAN) {
+      overflow = true;
+      break;
+    }
+    const isBitmap = hasBrand(cur, imgBitmapWidthGet);
+    if (isBitmap || hasBrand(cur, imgDataDataGet) || hasBrand(cur, offscreenWidthGet)) {
+      foundGraphics = true;
+      if (isBitmap && typeof imgBitmapClose === "function") {
+        try {
+          _ReflectApply(imgBitmapClose, cur, []);
+        } catch {
+          /* ignore */
+        }
+      }
+      continue;
+    }
+    if (_ArrayBufferIsView(cur)) continue;
+    if (_abByteLengthGet) {
+      try {
+        _ReflectApply(_abByteLengthGet, cur, []);
+        continue;
+      } catch {
+        /* not an ArrayBuffer */
+      }
+    }
+    if (_MapSizeGet) {
+      let isMap = false;
+      try {
+        _ReflectApply(_MapSizeGet, cur, []);
+        isMap = true;
+      } catch {
+        isMap = false;
+      }
+      if (isMap) {
+        const it = _ReflectApply(_MapEntries, cur, []) as IterableIterator<[unknown, unknown]>;
+        for (;;) {
+          const step = _ReflectApply(_MapEntriesIterNext, it, []) as IteratorResult<[unknown, unknown]>;
+          if (step.done) break;
+          stack[stack.length] = step.value[0];
+          stack[stack.length] = step.value[1];
+        }
+        continue;
+      }
+    }
+    if (typeof Set !== "undefined") {
+      let isSet = false;
+      try {
+        const it = _ReflectApply(_SetValues, cur, []) as IterableIterator<unknown>;
+        isSet = true;
+        for (;;) {
+          const step = _ReflectApply(_SetIterNext, it, []) as IteratorResult<unknown>;
+          if (step.done) break;
+          stack[stack.length] = step.value;
+        }
+      } catch {
+        isSet = false;
+      }
+      if (isSet) continue;
+    }
+    const isArr = _ArrayIsArray(cur);
+    const keys = _ObjectGetOwnPropertyNames(cur);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (isArr && k === "length") continue;
+      const val = (cur as Record<string, unknown>)[k];
+      if (val && typeof val === "object") stack[stack.length] = val;
+    }
+  }
+  if (foundGraphics) {
+    throw new _RangeError(`${label} cannot clone or transfer graphics surfaces outside the graphics memory budget.`);
+  }
+  if (overflow) {
+    throw new _RangeError(`${label} payload exceeds maximum inspectable object graph size (${MAX_SCAN}).`);
+  }
+  return cloned;
+}
 const _teEncode = _TextEncoder ? _ObjectGetOwnPropertyDescriptor(_TextEncoder.prototype, "encode")?.value : undefined;
 const _sharedTextEncoder = _TextEncoder ? new _TextEncoder() : undefined;
 const _TextDecoder = typeof TextDecoder === "function" ? TextDecoder : undefined;
@@ -3090,28 +3212,76 @@ export function decodeDataUrlBytes(
     if (c >= 0x61 && c <= 0x66) return c - 0x61 + 10;
     return -1;
   };
-  const out = new _Uint8Array(_MathMin(payload.length, maxBytes));
-  let length = 0;
+  // Per WHATWG URL & Fetch specs, non-base64 `data:` payloads UTF-8-encode raw non-ASCII code
+  // points (replacing unpaired surrogates with U+FFFD) before percent-decoding `%XX` octets.
+  // Pass 1 computes exact UTF-8-expanded output length and validates percent-escapes & `maxBytes`.
+  let byteLength = 0;
   for (let i = 0; i < payload.length; i++) {
     const c = _ReflectApply(_StringCharCodeAt, payload, [i]) as number;
-    let value = c;
     if (c === 0x25) {
       if (i + 2 >= payload.length) return { ok: false, reason: "invalid percent-encoding in data: image URL" };
       const high = hexValue(i + 1);
       const low = hexValue(i + 2);
       if (high < 0 || low < 0) return { ok: false, reason: "invalid percent-encoding in data: image URL" };
-      value = (high << 4) | low;
+      byteLength += 1;
       i += 2;
-    } else if (c > 0xff) {
-      return { ok: false, reason: "unsupported non-Latin-1 character in data: image URL" };
+    } else if (c < 0x80) {
+      byteLength += 1;
+    } else if (c < 0x800) {
+      byteLength += 2;
+    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < payload.length) {
+      const next = _ReflectApply(_StringCharCodeAt, payload, [i + 1]) as number;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        byteLength += 4;
+        i += 1;
+      } else {
+        byteLength += 3;
+      }
+    } else {
+      byteLength += 3;
     }
-    if (length >= maxBytes) {
+    if (byteLength > maxBytes) {
       return { ok: false, reason: `data: image exceeds maximum input size (${maxBytes} bytes)` };
     }
-    out[length++] = value;
   }
-  const bytes = new _Uint8Array(length);
-  for (let i = 0; i < length; i++) bytes[i] = out[i];
+  const bytes = new _Uint8Array(byteLength);
+  let outIdx = 0;
+  for (let i = 0; i < payload.length; i++) {
+    const c = _ReflectApply(_StringCharCodeAt, payload, [i]) as number;
+    if (c === 0x25) {
+      const high = hexValue(i + 1);
+      const low = hexValue(i + 2);
+      bytes[outIdx++] = (high << 4) | low;
+      i += 2;
+    } else if (c < 0x80) {
+      bytes[outIdx++] = c;
+    } else if (c < 0x800) {
+      bytes[outIdx++] = 0xc0 | (c >> 6);
+      bytes[outIdx++] = 0x80 | (c & 0x3f);
+    } else if (c >= 0xd800 && c <= 0xdbff) {
+      const next = i + 1 < payload.length ? (_ReflectApply(_StringCharCodeAt, payload, [i + 1]) as number) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        const cp = 0x10000 + ((c - 0xd800) << 10) + (next - 0xdc00);
+        bytes[outIdx++] = 0xf0 | (cp >> 18);
+        bytes[outIdx++] = 0x80 | ((cp >> 12) & 0x3f);
+        bytes[outIdx++] = 0x80 | ((cp >> 6) & 0x3f);
+        bytes[outIdx++] = 0x80 | (cp & 0x3f);
+        i += 1;
+      } else {
+        bytes[outIdx++] = 0xef;
+        bytes[outIdx++] = 0xbf;
+        bytes[outIdx++] = 0xbd;
+      }
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      bytes[outIdx++] = 0xef;
+      bytes[outIdx++] = 0xbf;
+      bytes[outIdx++] = 0xbd;
+    } else {
+      bytes[outIdx++] = 0xe0 | (c >> 12);
+      bytes[outIdx++] = 0x80 | ((c >> 6) & 0x3f);
+      bytes[outIdx++] = 0x80 | (c & 0x3f);
+    }
+  }
   return { ok: true, bytes, isSvgMime, isImageMime, isCssMime, mimeType: meta };
 }
 
@@ -5903,6 +6073,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       return { cloned, outTransfer: outBuffers };
     };
 
+    activeStructuredCloneSanitizer = (value: unknown, label: string): unknown =>
+      cloneAndValidateTransfer(value, undefined, label, false).cloned;
+
     const guardedStructuredClone = function structuredClone(value: unknown, options?: unknown): unknown {
       let safeTransfer: unknown[] | undefined;
       if (options !== undefined && options !== null) {
@@ -6191,10 +6364,52 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return "safe";
   };
 
+  const nativeEolIsCrlf = (() => {
+    try {
+      return _Blob ? new _Blob(["\n"], { endings: "native" }).size === 2 : false;
+    } catch {
+      return false;
+    }
+  })();
+
+  // W3C File API §3.1 "convert line endings to native": normalize CRLF, lone CR, and lone LF
+  // on string parts before UTF-8 inspection so `options.endings === "native"` cannot introduce a
+  // byte-length differential between inspected parts and the native Blob/File backing store.
+  const convertLineEndingsToNative = (s: string): string => {
+    const nativeEol = nativeEolIsCrlf ? "\r\n" : "\n";
+    let out = "";
+    let segStart = 0;
+    let changed = false;
+    for (let i = 0; i < s.length; i++) {
+      const c = _ReflectApply(_StringCharCodeAt, s, [i]) as number;
+      if (c === 0x0d) {
+        const hasLf = i + 1 < s.length && (_ReflectApply(_StringCharCodeAt, s, [i + 1]) as number) === 0x0a;
+        if (!nativeEolIsCrlf || !hasLf) {
+          changed = true;
+          if (i > segStart) out += _ReflectApply(_StringSlice, s, [segStart, i]) as string;
+          out += nativeEol;
+          if (hasLf) i++;
+          segStart = i + 1;
+        } else {
+          i++;
+        }
+      } else if (c === 0x0a && nativeEolIsCrlf) {
+        changed = true;
+        if (i > segStart) out += _ReflectApply(_StringSlice, s, [segStart, i]) as string;
+        out += nativeEol;
+        segStart = i + 1;
+      }
+    }
+    if (!changed) return s;
+    if (s.length > segStart) out += _ReflectApply(_StringSlice, s, [segStart]) as string;
+    return out;
+  };
+
   const classifyConstructedBlobParts = (
     rawParts: unknown,
     mimeType: string,
     copyBufferParts = false,
+    nativeEndings = false,
   ): {
     cleanParts: BlobPart[] | null;
     verdict: "safe" | "blocked" | "unverified";
@@ -6223,7 +6438,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         cleanParts[cleanParts.length] = item as BlobPart;
         encodedStrings[encodedStrings.length] = null;
       } else {
-        const str = _String(item);
+        const rawStr = _String(item);
+        const str = nativeEndings ? convertLineEndingsToNative(rawStr) : rawStr;
         cleanParts[cleanParts.length] = str;
         encodedStrings[encodedStrings.length] = encodeUtf8Bytes(str);
       }
@@ -6403,12 +6619,20 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           return b;
         }
         const { bag, mime } = argArray.length >= 2 ? sanitizeBlobBag(argArray[1]) : { bag: undefined, mime: "" };
-        const classified = classifyConstructedBlobParts(argArray[0], mime, nt !== target);
+        const nativeEndings = bag?.endings === "native";
+        const classified = classifyConstructedBlobParts(argArray[0], mime, nt !== target, nativeEndings);
         if (classified.cleanParts === null) {
           return _ReflectConstruct(target, bag !== undefined ? [argArray[0], bag] : [argArray[0]], nt) as Blob;
         }
+        let fwdBag = bag;
+        if (nativeEndings && bag) {
+          const bClean = _ObjectCreate(null) as Record<string, unknown>;
+          if (bag.type !== undefined) bClean.type = bag.type;
+          bClean.endings = "transparent";
+          fwdBag = bClean as BlobPropertyBag;
+        }
         const seq = makeSafeBlobPartSeq(classified.cleanParts);
-        const fwd = bag !== undefined ? [seq, bag] : [seq];
+        const fwd = fwdBag !== undefined ? [seq, fwdBag] : [seq];
         const b = _ReflectConstruct(target, fwd, nt) as Blob;
         applyBlobVerdict(b, classified.verdict);
         return b;
@@ -6493,12 +6717,21 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           if (rec.lastModified !== undefined) clean.lastModified = _Number(rec.lastModified);
           bag = clean as FilePropertyBag;
         }
-        const classified = classifyConstructedBlobParts(argArray[0], mime, nt !== target);
+        const nativeEndings = bag?.endings === "native";
+        const classified = classifyConstructedBlobParts(argArray[0], mime, nt !== target, nativeEndings);
         if (classified.cleanParts === null) {
           return _ReflectConstruct(target, bag !== undefined ? [argArray[0], fileName, bag] : [argArray[0], fileName], nt) as File;
         }
+        let fwdBag = bag;
+        if (nativeEndings && bag) {
+          const fClean = _ObjectCreate(null) as Record<string, unknown>;
+          if (bag.type !== undefined) fClean.type = bag.type;
+          if (bag.lastModified !== undefined) fClean.lastModified = bag.lastModified;
+          fClean.endings = "transparent";
+          fwdBag = fClean as FilePropertyBag;
+        }
         const seq = makeSafeBlobPartSeq(classified.cleanParts);
-        const fwd = bag !== undefined ? [seq, fileName, bag] : [seq, fileName];
+        const fwd = fwdBag !== undefined ? [seq, fileName, fwdBag] : [seq, fileName];
         const f = _ReflectConstruct(target, fwd, nt) as File;
         applyBlobVerdict(f, classified.verdict);
         return f;

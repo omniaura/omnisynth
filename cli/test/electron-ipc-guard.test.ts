@@ -13284,8 +13284,6 @@ test("Pass 49: MP4 stsd framing/hdlr/elst & Ogg Opus continuation parsers, UTF-8
   const frameUrl = pathToFileURL(resolve(process.cwd(), "shared", "frame-sandbox.ts")).href;
   const childScript = `
     import assert from "node:assert/strict";
-    // Settle Node's lazy undici WebAssembly init before installUntrustedFrameSandbox disables WebAssembly.
-    await Promise.resolve(globalThis.fetch);
 
     class FakeImageData {
       constructor(w, h) {
@@ -13354,6 +13352,12 @@ test("Pass 49: MP4 stsd framing/hdlr/elst & Ogg Opus continuation parsers, UTF-8
     const { installUntrustedFrameSandbox, installScopedEventListeners } = await import(${JSON.stringify(frameUrl)});
     const { installGraphicsAllocationGuards } = await import(${JSON.stringify(graphicsUrl)});
     const { installAudioAllocationGuards } = await import(${JSON.stringify(audioUrl)});
+    // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+    // installUntrustedFrameSandbox() deletes globalThis.WebAssembly.
+    if (typeof fetch === "function") {
+      try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 50));
 
     installUntrustedFrameSandbox({ label: "Pass49Frame" });
     installGraphicsAllocationGuards();

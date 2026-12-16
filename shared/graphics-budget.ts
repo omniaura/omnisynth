@@ -1206,7 +1206,15 @@ const SVG_LENGTH_RE = /^\s*[+-]?(\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*(px|pt|pc|
 const SVG_NUM_TOKEN_RE = /[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/gi;
 const SVG_NUM_LIST_RE = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?(?:[\s,]+[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)*\s*$/i;
 const SVG_CSS_DISALLOWED_SIZE_PROP_RE =
-  /(?:^|[;{\s])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|font-size|zoom)\s*:/i;
+  /(?:^|[;{\s])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|font-size|font|zoom|filter|backdrop-filter|-webkit-filter|transform|scale)\s*:/i;
+
+const SVG_SMIL_ANIMATION_TAGS = new _Set<string>([
+  "set",
+  "animate",
+  "animatetransform",
+  "animatemotion",
+  "animatecolor",
+]);
 
 function inspectSvgCssSizing(rawCss: string, label: string): { ok: true } | { ok: false; reason: string } {
   if (!rawCss) return { ok: true };
@@ -1423,6 +1431,16 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     if (localTag === "foreignobject") {
       return { ok: false, reason: "SVG payload contains disallowed <foreignObject> element" };
     }
+    if (_ReflectApply(_SetHas, SVG_SMIL_ANIMATION_TAGS, [localTag]) as boolean) {
+      return { ok: false, reason: `SVG payload contains disallowed SMIL animation element <${localTag}>` };
+    }
+    const rawElemStyles = attrs.style;
+    if (rawElemStyles) {
+      for (let sti = 0; sti < rawElemStyles.length; sti++) {
+        const cssCheck = inspectSvgCssSizing(decodeXmlAttrEntities(rawElemStyles[sti]), `SVG <${localTag}> style attribute`);
+        if (!cssCheck.ok) return cssCheck;
+      }
+    }
 
     if (localTag === "style" && !selfClosing) {
       // Inspect raw CSS inside `<style>...</style>` (including CDATA bodies) so CSS rules cannot
@@ -1540,6 +1558,13 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           if (wLen.kind === "invalid") {
             return { ok: false, reason: "SVG width uses unsupported or invalid length syntax" };
           }
+          if (wLen.kind === "percent") {
+            if (!_isFinite(wLen.value) || wLen.value > 400) {
+              return { ok: false, reason: "SVG percentage width exceeds safety limit" };
+            }
+            const pctPx = (wLen.value / 100) * MAX_SURFACE_DIM;
+            maxWPx = maxWPx === null ? pctPx : _MathMax(maxWPx, pctPx);
+          }
           if (wLen.kind === "px") {
             if (!_isFinite(wLen.value) || wLen.value > MAX_SVG_SINGLE_DIM) {
               return { ok: false, reason: `SVG dimensions exceed maximum surface dimension (${MAX_SVG_SINGLE_DIM})` };
@@ -1555,6 +1580,13 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           if (hLen.kind === "invalid") {
             return { ok: false, reason: "SVG height uses unsupported or invalid length syntax" };
           }
+          if (hLen.kind === "percent") {
+            if (!_isFinite(hLen.value) || hLen.value > 400) {
+              return { ok: false, reason: "SVG percentage height exceeds safety limit" };
+            }
+            const pctPx = (hLen.value / 100) * MAX_SURFACE_DIM;
+            maxHPx = maxHPx === null ? pctPx : _MathMax(maxHPx, pctPx);
+          }
           if (hLen.kind === "px") {
             if (!_isFinite(hLen.value) || hLen.value > MAX_SVG_SINGLE_DIM) {
               return { ok: false, reason: `SVG dimensions exceed maximum surface dimension (${MAX_SVG_SINGLE_DIM})` };
@@ -1565,13 +1597,6 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       }
       if ((maxWPx !== null || maxHPx !== null) && (maxWPx ?? 300) * (maxHPx ?? 150) > MAX_SVG_AREA) {
         return { ok: false, reason: "SVG pixel area exceeds maximum surface limit" };
-      }
-      const rawSvgStyles = attrs.style;
-      if (rawSvgStyles) {
-        for (let sti = 0; sti < rawSvgStyles.length; sti++) {
-          const cssCheck = inspectSvgCssSizing(decodeXmlAttrEntities(rawSvgStyles[sti]), "SVG style attribute");
-          if (!cssCheck.ok) return cssCheck;
-        }
       }
       const rawViewBoxes = attrs.viewbox;
       if (rawViewBoxes) {
@@ -1588,6 +1613,30 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             }
             if ((maxWPx === null || maxHPx === null) && (vbW > MAX_SVG_SINGLE_DIM || vbH > MAX_SVG_SINGLE_DIM || vbW * vbH > MAX_SVG_AREA)) {
               return { ok: false, reason: "SVG viewBox pixel area exceeds maximum surface limit" };
+            }
+            // When one `<svg>` axis is omitted or `auto`/`%`, Blink derives it via `viewBox` aspect
+            // ratio (`known * vbOther / vbKnown`), so a skewed ratio like `width="8000" viewBox="0 0 1 10"`
+            // resolves to 8000 x 80000 (640M px). Validate the aspect-ratio-resolved pair as well.
+            if (maxWPx !== null && maxHPx === null) {
+              if (vbW <= 0 && vbH > 0) {
+                return { ok: false, reason: "SVG viewBox has degenerate zero width with positive height" };
+              }
+              if (vbW > 0 && vbH > 0) {
+                const derivedH = (maxWPx * vbH) / vbW;
+                if (!_isFinite(derivedH) || derivedH > MAX_SVG_SINGLE_DIM || maxWPx * derivedH > MAX_SVG_AREA) {
+                  return { ok: false, reason: "SVG viewBox-derived dimensions exceed maximum surface limit" };
+                }
+              }
+            } else if (maxHPx !== null && maxWPx === null) {
+              if (vbH <= 0 && vbW > 0) {
+                return { ok: false, reason: "SVG viewBox has degenerate zero height with positive width" };
+              }
+              if (vbW > 0 && vbH > 0) {
+                const derivedW = (maxHPx * vbW) / vbH;
+                if (!_isFinite(derivedW) || derivedW > MAX_SVG_SINGLE_DIM || derivedW * maxHPx > MAX_SVG_AREA) {
+                  return { ok: false, reason: "SVG viewBox-derived dimensions exceed maximum surface limit" };
+                }
+              }
             }
           }
         }
@@ -3728,7 +3777,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   const origCanvasHeightGet = origCanvasHeightDesc?.get;
   const transferredCanvases = new _WeakSet<object>();
   const drawingBufferTokens = new _WeakMap<object, object>();
-  const drawingBufferMeta = new _WeakMap<object, { antialias: boolean; depthOrStencil: boolean }>();
+  const drawingBufferMeta = new _WeakMap<object, CanvasBackingInfo>();
   type CanvasBackingInfo = {
     colorBpp: number;
     webglBpp: number;
@@ -3785,7 +3834,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       return gfxUpdate;
     }
     try {
-      const glUpdate = webglBudget.prepareObjectUpdate(info.webglToken, pixels * info.webglBpp, `${label} WebGL drawingBuffer`);
+      const glBytes = pixels * info.webglBpp;
+      if (info.colorBpp > 4 && (!_isFinite(glBytes) || glBytes > MAX_WEBGL_SINGLE_ALLOC_BYTES)) {
+        throw new _RangeError(`${label} WebGL drawingBuffer (${glBytes} bytes) exceeds per-surface limit.`);
+      }
+      const glUpdate = webglBudget.prepareObjectUpdate(info.webglToken, glBytes, `${label} WebGL drawingBuffer`);
       return {
         commit() {
           gfxUpdate.commit();
@@ -3901,10 +3954,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               }
               if (nextInfo.webglToken && typeof ctx === "object") {
                 _ReflectApply(_WeakMapSet, drawingBufferTokens, [ctx as object, nextInfo.webglToken]);
-                _ReflectApply(_WeakMapSet, drawingBufferMeta, [
-                  ctx as object,
-                  { antialias: nextInfo.antialias, depthOrStencil: nextInfo.depthOrStencil },
-                ]);
+                _ReflectApply(_WeakMapSet, drawingBufferMeta, [ctx as object, nextInfo]);
               }
               update.commit();
             } else {
@@ -4033,10 +4083,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               }
               if (nextInfo.webglToken && typeof ctx === "object") {
                 _ReflectApply(_WeakMapSet, drawingBufferTokens, [ctx as object, nextInfo.webglToken]);
-                _ReflectApply(_WeakMapSet, drawingBufferMeta, [
-                  ctx as object,
-                  { antialias: nextInfo.antialias, depthOrStencil: nextInfo.depthOrStencil },
-                ]);
+                _ReflectApply(_WeakMapSet, drawingBufferMeta, [ctx as object, nextInfo]);
               }
               update.commit();
             } else {
@@ -10121,9 +10168,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         const meta =
           this && typeof this === "object"
-            ? (_ReflectApply(_WeakMapGet, drawingBufferMeta, [this as object]) as
-                | { antialias: boolean; depthOrStencil: boolean }
-                | undefined)
+            ? (_ReflectApply(_WeakMapGet, drawingBufferMeta, [this as object]) as CanvasBackingInfo | undefined)
             : undefined;
         const samples = meta?.antialias ? 4 : 1;
         const effBpp = meta
@@ -10149,15 +10194,28 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             : { commit() {}, rollback() {} };
         try {
           const res = _ReflectApply(orig, this, [sizedFormat, w, h]);
+          let formatVerified = false;
+          if (origDrawingBufferFormatGet) {
+            try {
+              formatVerified = _Number(_ReflectApply(origDrawingBufferFormatGet, this, [])) === sizedFormat;
+            } catch {
+              formatVerified = false;
+            }
+          }
+          // Persist format upgrades onto the shared CanvasBackingInfo record so subsequent
+          // `canvas.width`/`height` resizes bill the upgraded BPP (e.g. RGBA16F = 8 BPP)
+          // instead of falling back to the initial RGBA8 (4 BPP) estimate.
+          if (meta) {
+            if (colorBpp >= meta.colorBpp || formatVerified) {
+              meta.colorBpp = colorBpp;
+              meta.webglBpp = effBpp;
+            }
+          }
           if (isShrink && token && origDrawingBufferWidthGet && origDrawingBufferHeightGet) {
             try {
               const actualW = _Number(_ReflectApply(origDrawingBufferWidthGet, this, []));
               const actualH = _Number(_ReflectApply(origDrawingBufferHeightGet, this, []));
-              const formatMatches =
-                w === 0 ||
-                h === 0 ||
-                (origDrawingBufferFormatGet != null &&
-                  _Number(_ReflectApply(origDrawingBufferFormatGet, this, [])) === sizedFormat);
+              const formatMatches = w === 0 || h === 0 || formatVerified;
               if (actualW === w && actualH === h && formatMatches) {
                 webglBudget.prepareObjectUpdate(token, bytes, "WebGL drawingBufferStorage").commit();
               }

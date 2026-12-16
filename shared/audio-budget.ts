@@ -23,6 +23,7 @@ export const AUDIOPARAM_SCALAR_EVENT_BLOCK = 64;
 export const AUDIO_WORKLET_NODE_SAMPLES_PER_CHANNEL = 4096;
 export const MAX_AUDIO_WORKLET_NODE_BUSES = 32;
 export const MAX_LIVE_AUDIO_CONTEXTS = 8;
+export const MAX_LIVE_OFFLINE_AUDIO_CONTEXTS = 16;
 
 // Capture primordials at module load before any untrusted Strudel code can tamper with globals or prototypes.
 const _Number = Number;
@@ -1669,6 +1670,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     isVideoHdlr: boolean;
     isExplicitNonAudio: boolean;
     hasAudioIndicators: boolean;
+    visualAudioSmuggle: boolean;
     hasUnsafeNonAudioEntry: boolean;
     mdhdTimescale: number;
     mdhdDuration: number;
@@ -1795,6 +1797,77 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     match4(b, o, 0x72, 0x74, 0x70, 0x20) || // rtp 
     match4(b, o, 0x73, 0x64, 0x70, 0x20); // sdp 
 
+  const isVideoEsdsOti = (oti: number): boolean =>
+    oti === 0x20 || // MPEG-4 Visual
+    oti === 0x21 || // H.264 / AVC
+    oti === 0x23 || // HEVC / H.265
+    (oti >= 0x60 && oti <= 0x65) || // MPEG-2 Video
+    oti === 0x6a || // MPEG-1 Video
+    oti === 0x6c || // JPEG
+    oti === 0x6d || // PNG
+    oti === 0x6e || // JPEG 2000
+    oti === 0xa3 || // VC-1
+    oti === 0xa4 || // Dirac
+    oti === 0xb1; // VP9
+
+  // Inspect an `esds` box inside a VisualSampleEntry (+86) to distinguish legitimate video
+  // descriptors (e.g. mp4v OTI=0x20) from audio-smuggling descriptors (e.g. OTI=0x6b MP3 / 0x40 AAC)
+  // that FFmpeg's mov demuxer promotes to AVMEDIA_TYPE_AUDIO even on hdlr="vide" tracks.
+  const isPureVideoEsds = (bodyStart: number, bodyEnd: number): boolean => {
+    let p = bodyStart;
+    if (p + 4 > bodyEnd) return false;
+    if (b[p] === 0 && b[p + 1] === 0 && b[p + 2] === 0 && b[p + 3] === 0) p += 4;
+    let foundDecConfig = false;
+    let validVideoOti = false;
+    const readLenLocal = (off: number, lim: number): { len: number; next: number } | null => {
+      let len = 0;
+      let count = 0;
+      while (off < lim && count < 4) {
+        const byte = b[off++];
+        len = (len << 7) | (byte & 0x7f);
+        count++;
+        if ((byte & 0x80) === 0) return { len, next: off };
+      }
+      return null;
+    };
+    const scan = (from: number, lim: number, depth: number): boolean => {
+      if (depth > 4) return false;
+      let cur = from;
+      while (cur < lim && b[cur] === 0) cur++;
+      while (cur + 2 <= lim) {
+        const tag = b[cur++];
+        const sz = readLenLocal(cur, lim);
+        if (!sz) return false;
+        const dStart = sz.next;
+        const dEnd = _MathMin(lim, dStart + sz.len);
+        if (tag === 0x03) {
+          if (dStart + 3 > dEnd) return false;
+          let off = dStart + 2;
+          const flags = b[off++];
+          if ((flags & 0x80) !== 0) off += 2;
+          if ((flags & 0x40) !== 0) {
+            if (off >= dEnd) return false;
+            off += 1 + b[off];
+          }
+          if ((flags & 0x20) !== 0) off += 2;
+          if (off > dEnd) return false;
+          if (off < dEnd && !scan(off, dEnd, depth + 1)) return false;
+        } else if (tag === 0x04) {
+          if (foundDecConfig || dStart + 13 > dEnd) return false;
+          foundDecConfig = true;
+          const oti = b[dStart];
+          if (!isVideoEsdsOti(oti)) return false;
+          validVideoOti = true;
+          if (!scan(dStart + 13, dEnd, depth + 1)) return false;
+        }
+        cur = dEnd;
+        while (cur < lim && b[cur] === 0) cur++;
+      }
+      return true;
+    };
+    return scan(p, bodyEnd, 0) && validVideoOti;
+  };
+
   const walkBoxes = (start: number, end: number, depth: number, track: TrackInfo | null): boolean => {
     if (depth > 16) return false;
     let pos = start;
@@ -1830,6 +1903,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           isVideoHdlr: false,
           isExplicitNonAudio: false,
           hasAudioIndicators: false,
+          visualAudioSmuggle: false,
           hasUnsafeNonAudioEntry: false,
           mdhdTimescale: 0,
           mdhdDuration: 0,
@@ -1866,6 +1940,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         if (!walkBoxes(bodyStart, bodyEnd, depth + 1, curTrack)) return false;
         if (
           curTrack.isAudio ||
+          curTrack.visualAudioSmuggle ||
           (!curTrack.isVideoHdlr &&
             (curTrack.hasAudioIndicators ||
               curTrack.hasUnsafeNonAudioEntry ||
@@ -1894,8 +1969,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           track.mdhdDuration = u64be(b, bodyStart + 24);
         }
       } else if (track && match4(b, pos + 4, 0x73, 0x6d, 0x68, 0x64)) {
-        // Sound Media Header Box (smhd) indicates an audio track even if hdlr is absent or non-standard.
+        // Sound Media Header Box (smhd) indicates an audio track even if hdlr is absent or set to "vide".
         track.hasAudioIndicators = true;
+        track.visualAudioSmuggle = true;
       } else if (track && match4(b, pos + 4, 0x68, 0x64, 0x6c, 0x72) && bodyStart + 12 <= bodyEnd) {
         track.hasHdlr = true;
         if (match4(b, bodyStart + 8, 0x73, 0x6f, 0x75, 0x6e)) {
@@ -2018,6 +2094,55 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             const isMp3 = match4(b, entryPos + 4, 0x2e, 0x6d, 0x70, 0x33); // .mp3
             if (pcmBps > 0 || isMp4a || isOpus || isFlac || isAlac || isAc3 || isMp3) {
               track.hasAudioIndicators = true;
+            }
+
+            // Also inspect VisualSampleEntry child boxes at offset +86: FFmpeg's mov demuxer
+            // reads `esds` (and codec boxes) at +86 for `hdlr="vide"` tracks regardless of fourcc
+            // and promotes the stream to AVMEDIA_TYPE_AUDIO when `esds` carries an audio OTI.
+            if (entryPos + 86 <= entryEnd) {
+              let vPos = entryPos + 86;
+              let visualAudioSmuggle = false;
+              while (vPos + 8 <= entryEnd) {
+                if (++boxCount > 4096) {
+                  visualAudioSmuggle = true;
+                  break;
+                }
+                let vSize = u32be(b, vPos);
+                let vHdrLen = 8;
+                if (vSize === 1) {
+                  if (vPos + 16 > entryEnd) break;
+                  vSize = u64be(b, vPos + 8);
+                  vHdrLen = 16;
+                } else if (vSize === 0) {
+                  break;
+                }
+                if (vSize < vHdrLen || vPos + vSize > entryEnd) break;
+                const vBodyStart = vPos + vHdrLen;
+                const vBodyEnd = vPos + vSize;
+                if (match4(b, vPos + 4, 0x65, 0x73, 0x64, 0x73)) {
+                  if (!isPureVideoEsds(vBodyStart, vBodyEnd)) {
+                    visualAudioSmuggle = true;
+                    break;
+                  }
+                } else if (
+                  match4(b, vPos + 4, 0x64, 0x4f, 0x70, 0x73) || // dOps
+                  match4(b, vPos + 4, 0x64, 0x66, 0x4c, 0x61) || // dfLa
+                  match4(b, vPos + 4, 0x61, 0x6c, 0x61, 0x63) || // alac
+                  match4(b, vPos + 4, 0x77, 0x61, 0x76, 0x65) || // wave
+                  match4(b, vPos + 4, 0x64, 0x61, 0x63, 0x33) || // dac3
+                  match4(b, vPos + 4, 0x64, 0x65, 0x63, 0x33) // dec3
+                ) {
+                  visualAudioSmuggle = true;
+                  break;
+                }
+                vPos = vBodyEnd;
+              }
+              if (visualAudioSmuggle) {
+                track.hasAudioIndicators = true;
+                track.visualAudioSmuggle = true;
+                track.stsdInvalid = true;
+                break;
+              }
             }
 
             let codecHasExplicitCh = false;
@@ -2695,6 +2820,7 @@ export interface InstallAudioGuardOptions {
   maxParamCurveEvents?: number;
   maxParamTimelineEvents?: number;
   maxLiveAudioContexts?: number;
+  maxLiveOfflineAudioContexts?: number;
   /** Resolve null via success callback when decodeAudioData fails with no error callback (matches @strudel/soundfonts). */
   soundfontNullOnError?: boolean;
   /** Pass pre-captured native OfflineAudioContext when caller needs to retain an internal bypass reference. */
@@ -2705,6 +2831,10 @@ export interface InstallAudioGuardOptions {
   blockedWorkletProcessors?: readonly string[];
   /** Optional host hook invoked whenever a new AudioContext is constructed. */
   onAudioContextCreated?: (ctx: AudioContext) => void;
+  /** Optional host hook invoked whenever a new OfflineAudioContext is constructed. */
+  onOfflineAudioContextCreated?: (ctx: OfflineAudioContext) => void;
+  /** Optional host predicate gating untrusted AudioContext / OfflineAudioContext construction. */
+  allowUntrustedContext?: () => boolean;
 }
 
 /**
@@ -2730,8 +2860,11 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const maxParamCurveEvents = opts.maxParamCurveEvents ?? MAX_AUDIOPARAM_CURVE_EVENTS;
   const maxParamTimelineEvents = opts.maxParamTimelineEvents ?? MAX_AUDIOPARAM_TIMELINE_EVENTS;
   const maxLiveAudioContexts = opts.maxLiveAudioContexts ?? MAX_LIVE_AUDIO_CONTEXTS;
+  const maxLiveOfflineAudioContexts = opts.maxLiveOfflineAudioContexts ?? MAX_LIVE_OFFLINE_AUDIO_CONTEXTS;
   const onConvolverBufferSet = opts.onConvolverBufferSet;
   const onAudioContextCreated = opts.onAudioContextCreated;
+  const onOfflineAudioContextCreated = opts.onOfflineAudioContextCreated;
+  const allowUntrustedContext = opts.allowUntrustedContext;
   const blockedWorkletSet = opts.blockedWorkletProcessors?.length ? new _Set<string>(opts.blockedWorkletProcessors) : null;
   const soundfontNullOnError = _Boolean(opts.soundfontNullOnError);
   const budget = createAudioSampleBudget({ maxSamples });
@@ -2945,7 +3078,43 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         ? ((globalThis as Record<string, unknown>).webkitOfflineAudioContext as typeof OfflineAudioContext)
         : undefined);
   if (NativeOfflineAudioContext) {
-    const oacRecords = new _WeakMap<object, { samples: number; token: object; transferred: boolean }>();
+    let liveOfflineContexts = 0;
+    type OacRecord = { samples: number; token: object; transferred: boolean; slotToken: object; slotReleased: boolean };
+    const oacRecords = new _WeakMap<object, OacRecord>();
+    const oacRegistry = _FinalizationRegistry
+      ? new _FinalizationRegistry<number>(() => {
+          liveOfflineContexts = _MathMax(0, liveOfflineContexts - 1);
+        })
+      : null;
+    const releaseOfflineSlot = (rec: OacRecord | undefined): void => {
+      if (!rec || rec.slotReleased) return;
+      rec.slotReleased = true;
+      if (oacRegistry && _frUnregister) {
+        try {
+          _ReflectApply(_frUnregister, oacRegistry, [rec.slotToken]);
+        } catch {
+          /* ignore */
+        }
+      }
+      liveOfflineContexts = _MathMax(0, liveOfflineContexts - 1);
+    };
+    const registerOfflineContext = (ctx: OfflineAudioContext, samples: number, rollback: () => void): OfflineAudioContext => {
+      const token = _ObjectCreate(null) as object;
+      const slotToken = _ObjectCreate(null) as object;
+      budget.commit(ctx, samples, rollback, token);
+      if (oacRegistry && _frRegister) {
+        _ReflectApply(_frRegister, oacRegistry, [ctx, 1, slotToken]);
+      }
+      _ReflectApply(_WeakMapSet, oacRecords, [ctx, { samples, token, transferred: false, slotToken, slotReleased: false }]);
+      if (onOfflineAudioContextCreated) {
+        try {
+          onOfflineAudioContextCreated(ctx);
+        } catch {
+          /* ignore host callback error */
+        }
+      }
+      return ctx;
+    };
     const srDesc = _ObjectGetOwnPropertyDescriptor(NativeOfflineAudioContext.prototype, "startRendering");
     if (srDesc && typeof srDesc.value === "function") {
       const origStartRendering = srDesc.value as (this: OfflineAudioContext) => Promise<AudioBuffer>;
@@ -2954,12 +3123,13 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         writable: false,
         enumerable: srDesc.enumerable ?? true,
         value(this: OfflineAudioContext) {
-          const rec = _ReflectApply(_WeakMapGet, oacRecords, [this]) as { samples: number; token: object; transferred: boolean } | undefined;
+          const rec = _ReflectApply(_WeakMapGet, oacRecords, [this]) as OacRecord | undefined;
           const transferRendered = (buf: unknown): void => {
             if (rec && buf && typeof buf === "object" && !rec.transferred) {
               rec.transferred = true;
               budget.transfer(rec.token, buf, rec.samples);
             }
+            releaseOfflineSlot(rec);
           };
           // Register a native one-shot `complete` listener BEFORE calling `origStartRendering` so
           // even if Promise[Symbol.species] or Promise.prototype.then is poisoned, `oncomplete`
@@ -3004,6 +3174,10 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
                 transferRendered(buf);
                 return buf;
               },
+              (err: unknown) => {
+                releaseOfflineSlot(rec);
+                throw err;
+              },
             ]) as Promise<AudioBuffer>;
           } finally {
             if (shadowed) {
@@ -3021,6 +3195,14 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     const CappedOfflineAudioContext: typeof OfflineAudioContext = new _Proxy(NativeOfflineAudioContext, {
       construct(target, argArray, newTarget): OfflineAudioContext {
         const nt = newTarget === CappedOfflineAudioContext ? target : newTarget;
+        if (allowUntrustedContext && !allowUntrustedContext()) {
+          throw new _Error("OfflineAudioContext creation is disabled while no evaluation is active.");
+        }
+        if (liveOfflineContexts >= maxLiveOfflineAudioContexts) {
+          throw new _RangeError(
+            `Active OfflineAudioContext limit exceeded (maximum ${maxLiveOfflineAudioContexts} open contexts).`,
+          );
+        }
         if (argArray.length === 1 && isWebIdlObject(argArray[0])) {
           const rec = argArray[0] as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
@@ -3033,13 +3215,12 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           if (hasCh) clean.numberOfChannels = ch;
           clean.length = len;
           clean.sampleRate = sr;
+          liveOfflineContexts++;
           try {
             const ctx = _ReflectConstruct(target, [clean], nt) as OfflineAudioContext;
-            const token = _ObjectCreate(null) as object;
-            budget.commit(ctx, samples, rollback, token);
-            _ReflectApply(_WeakMapSet, oacRecords, [ctx, { samples, token, transferred: false }]);
-            return ctx;
+            return registerOfflineContext(ctx, samples, rollback);
           } catch (err) {
+            liveOfflineContexts = _MathMax(0, liveOfflineContexts - 1);
             rollback();
             throw err;
           }
@@ -3050,13 +3231,12 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           const sr = _Number(argArray[2]);
           const samples = computeAudioSampleCount(ch, len);
           const rollback = budget.reserve(samples, "OfflineAudioContext");
+          liveOfflineContexts++;
           try {
             const ctx = _ReflectConstruct(target, [ch, len, sr], nt) as OfflineAudioContext;
-            const token = _ObjectCreate(null) as object;
-            budget.commit(ctx, samples, rollback, token);
-            _ReflectApply(_WeakMapSet, oacRecords, [ctx, { samples, token, transferred: false }]);
-            return ctx;
+            return registerOfflineContext(ctx, samples, rollback);
           } catch (err) {
+            liveOfflineContexts = _MathMax(0, liveOfflineContexts - 1);
             rollback();
             throw err;
           }
@@ -4630,6 +4810,9 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     const CappedAudioContext: typeof AudioContext = new _Proxy(NativeAudioContext, {
       construct(target, argArray, newTarget): AudioContext {
         const nt = newTarget === CappedAudioContext ? target : newTarget;
+        if (allowUntrustedContext && !allowUntrustedContext()) {
+          throw new _Error("AudioContext creation is disabled while no evaluation is active.");
+        }
         if (liveContexts >= maxLiveAudioContexts) {
           throw new _RangeError(`Active AudioContext limit exceeded (maximum ${maxLiveAudioContexts} open contexts).`);
         }

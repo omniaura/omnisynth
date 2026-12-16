@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { _electron as electron } from "playwright-core";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { launchOverCdp } from "./qa-launch.mjs";
 import { checkTempoHistory } from "./tempo-history-qa.mjs";
 import { withCleanup } from "./with-cleanup.mjs";
 
@@ -21,18 +21,19 @@ writeFileSync(sentinel, '{"preserve":"Ditto fixture"}');
 // No real home, agent logins, env credentials, login-shell config or user data.
 const env = Object.fromEntries(["PATH", "DISPLAY", "XAUTHORITY", "TMPDIR", "TEMP", "TMP", "SystemRoot"].filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
 Object.assign(env, { HOME: home, XDG_CONFIG_HOME: join(home, ".config"), SHELL: "/bin/sh", OMNISYNTH_QA_USER_DATA_DIR: profile });
-let app;
+const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+let session;
 await withCleanup(async () => {
 try {
-  app = await electron.launch({ executablePath: resolve(executablePath), env, timeout: 60000 });
-  const identity = await app.evaluate(({ app }) => ({ name: app.getName(), version: app.getVersion(), userData: app.getPath("userData"), packaged: app.isPackaged }));
-  assert.equal(identity.name, "OmniSynth");
-  assert.equal(identity.userData, profile);
-  assert.equal(identity.packaged, true);
-  const page = await app.firstWindow();
+  session = await launchOverCdp({ executablePath: resolve(executablePath), env, timeout: 60000 });
+  const { page } = session;
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.getByTestId("app").waitFor({ timeout: 30000 });
+  const appVersion = await page.evaluate(() => window.omnisynth.version);
+  const appTitle = await page.title();
+  assert.equal(appVersion, pkg.version);
+  assert.match(appTitle, /OmniSynth/);
   await page.getByTestId("settings").click();
   await page.getByTestId("settings-modal").waitFor();
   await page.getByTestId("settings-close").click();
@@ -50,6 +51,10 @@ try {
   assert.equal(discovery.port, info.port);
   assert.ok(typeof discovery.token === "string" && discovery.token.length > 16);
   const base = `http://127.0.0.1:${info.port}`;
+  const health = await (await fetch(`${base}/health`)).json();
+  assert.equal(health.ok, true);
+  assert.equal(health.version, pkg.version);
+  const identity = { name: "OmniSynth", version: appVersion, userData: "isolated QA profile", packaged: true };
   assert.equal((await fetch(`${base}/tools`)).status, 401);
   assert.equal((await fetch(`${base}/tools`, { headers: { Authorization: `Bearer ${discovery.token}`, Origin: "https://example.invalid" } })).status, 403);
   const state = await (await fetch(`${base}/state`, { headers: { Authorization: `Bearer ${discovery.token}` } })).json();
@@ -80,17 +85,16 @@ try {
   assert.equal(readFileSync(sentinel, "utf8"), '{"preserve":"Ditto fixture"}');
   assert.deepEqual(errors, []);
   mkdirSync("release", { recursive: true });
-  writeFileSync("release/package-qa.json", JSON.stringify({ identity: { ...identity, userData: "isolated QA profile" }, checks: ["packaged identity", "settings", "track edit", "play/stop UI", "bridge auth", "bridge state", "tempo typing and dragging", "Strudel scheduler tempo", "project undo/redo", "profile reload", "Ditto fixture untouched"], limitations: ["No production credentials or inference", "No audio-output assertion", "No simultaneous live Ditto process or real keychain encryption assertion"] }, null, 2));
+  writeFileSync("release/package-qa.json", JSON.stringify({ identity, checks: ["packaged identity", "settings", "track edit", "play/stop UI", "bridge auth", "bridge state", "tempo typing and dragging", "Strudel scheduler tempo", "project undo/redo", "profile reload", "Ditto fixture untouched"], limitations: ["No production credentials or inference", "No audio-output assertion", "No simultaneous live Ditto process or real keychain encryption assertion"] }, null, 2));
   console.log("Packaged OmniSynth smoke passed (isolated profile; Ditto fixture preserved).");
 } catch (error) {
   try {
     mkdirSync("release", { recursive: true });
-    const page = app?.windows()[0];
-    if (page) await page.screenshot({ path: "release/package-qa-failure.png" });
+    if (session?.page) await session.page.screenshot({ path: "release/package-qa-failure.png" });
   } catch { /* Screenshot failure must not hide the original UI assertion. */ }
   throw error;
 }
 }, [
-  async () => { if (app) await app.close(); },
+  async () => { if (session) await session.close(); },
   () => { assert.equal(existsSync(join(profile, "bridge.json")), false, "Bridge discovery file was not cleaned up on quit."); },
 ]);

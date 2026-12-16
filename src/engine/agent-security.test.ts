@@ -502,4 +502,28 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       engine.init = origInit;
     }
   });
+
+  test("Pass 44: describeCall caps oversized tool args, perceive tolerates empty/invalid audio base64, and Feedback mounts at App root with per-run cap", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const { describeCall } = await import("../agent/orchestrate");
+
+    const huge = "A".repeat(20_000);
+    const desc1 = describeCall("set_arrangement", { sections: huge });
+    assert.ok(desc1.length <= 401, `describeCall must cap output length (got ${desc1.length})`);
+    const desc2 = describeCall("set_visuals", { note: huge });
+    assert.ok(desc2.length <= 401, `describeCall must cap note length (got ${desc2.length})`);
+
+    const perceiveSrc = readFileSync(resolve(process.cwd(), "src/agent/perceive.ts"), "utf8");
+    assert.match(perceiveSrc, /try\s*\{\s*const part = audioPart\(a\.mime, a\.data\);/);
+
+    const orchestrateSrc = readFileSync(resolve(process.cwd(), "src/agent/orchestrate.ts"), "utf8");
+    assert.match(orchestrateSrc, /feedbackOpenedThisRun/);
+    assert.doesNotMatch(orchestrateSrc, /tool:\s*name,\s*args\s*\}/);
+
+    const appSrc = readFileSync(resolve(process.cwd(), "src/App.tsx"), "utf8");
+    const composerSrc = readFileSync(resolve(process.cwd(), "src/components/Composer.tsx"), "utf8");
+    assert.match(appSrc, /<Show when=\{showFeedback\(\)\}><Feedback \/><\/Show>/);
+    assert.doesNotMatch(composerSrc, /<Feedback\s*\/>/);
+  });
 });

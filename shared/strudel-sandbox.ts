@@ -793,6 +793,19 @@ const capturedStrudelScopes = new _WeakMap<object, Record<string, unknown>>();
  * mirror object, lock `globalThis.strudelScope` to `undefined`, and lock dangerous
  * `Pattern.prototype` methods.
  */
+const deepFreezePlain = (val: unknown, depth = 0): void => {
+  if (!val || typeof val !== "object" || depth > 4) return;
+  try {
+    _ObjectFreeze(val);
+  } catch {
+    return;
+  }
+  const keys = _ObjectKeys(val as Record<string, unknown>);
+  for (let i = 0; i < keys.length; i++) {
+    deepFreezePlain((val as Record<string, unknown>)[keys[i]], depth + 1);
+  }
+};
+
 export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
   const target = opts.target ?? (globalThis as Record<string, unknown>);
   const rawScopeObj = target.strudelScope;
@@ -824,11 +837,7 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
     for (const frozenExport of ["StartRules", "soundfontList"] as const) {
       const val = container[frozenExport];
       if (val && typeof val === "object") {
-        try {
-          _ObjectFreeze(val);
-        } catch {
-          /* ignore */
-        }
+        deepFreezePlain(val);
       }
     }
   }
@@ -1291,7 +1300,15 @@ function sanitizeModulatorBlock(
   return cleanIds.length > 0 ? block : undefined;
 }
 
-function sanitizeFxEntry(raw: unknown, fxCount: number, opts?: SanitizeStrudelHapOptions): Record<string, unknown> | null {
+const MAX_STRUDEL_FX_REVERB_STAGES = 2;
+const MAX_STRUDEL_FX_REVERB_SECONDS = 4;
+
+function sanitizeFxEntry(
+  raw: unknown,
+  fxCount: number,
+  opts?: SanitizeStrudelHapOptions,
+  reverbBudget?: { remaining: number },
+): Record<string, unknown> | null {
   if (!raw || typeof raw !== "object" || _ArrayIsArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
   const entry: Record<string, unknown> = {};
@@ -1315,8 +1332,19 @@ function sanitizeFxEntry(raw: unknown, fxCount: number, opts?: SanitizeStrudelHa
       shadowUndefined(entry, modKey);
     }
   }
+  const rawRoom = _ObjectHasOwn(entry, "room") ? _Number(entry.room) : 0;
+  const hasActiveRoom = _isFinite(rawRoom) && rawRoom > 0;
+  if (hasActiveRoom && reverbBudget) {
+    if (reverbBudget.remaining <= 0) {
+      for (const rk of ["room", "roomsize", "roomfade", "roomlp", "roomdim", "ir", "irspeed", "irbegin"] as const) {
+        deleteAndShadow(entry, rk);
+      }
+    } else {
+      reverbBudget.remaining--;
+    }
+  }
   if (_ObjectHasOwn(entry, "roomsize") && entry.roomsize !== undefined) {
-    entry.roomsize = clampFinite(entry.roomsize, 0.01, 20, 2);
+    entry.roomsize = clampFinite(entry.roomsize, 0.01, MAX_STRUDEL_FX_REVERB_SECONDS, 2);
   } else {
     shadowUndefined(entry, "roomsize");
   }
@@ -1478,8 +1506,9 @@ export function sanitizeStrudelHapValue(
       }
       fxCount = validRawFx.length;
       const cleanFx: Record<string, unknown>[] = [];
+      const reverbBudget = { remaining: MAX_STRUDEL_FX_REVERB_STAGES };
       for (let i = 0; i < validRawFx.length; i++) {
-        const entry = sanitizeFxEntry(validRawFx[i], fxCount, opts);
+        const entry = sanitizeFxEntry(validRawFx[i], fxCount, opts, reverbBudget);
         if (entry) cleanFx[cleanFx.length] = entry;
       }
       fxCount = cleanFx.length;

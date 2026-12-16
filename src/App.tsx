@@ -7,6 +7,8 @@ import Arrangement from "./components/Arrangement";
 import ModPanel from "./components/ModPanel";
 import Composer from "./components/Composer";
 import Settings from "./components/Settings";
+import Feedback from "./components/Feedback";
+import { showFeedback } from "./lib/feedback";
 import CodeEditor from "./components/CodeEditor";
 import StrudelPanel from "./components/StrudelPanel";
 import { strudel } from "./engine/strudel";
@@ -203,6 +205,7 @@ export default function App() {
         </div>
       </Show>
       <Settings />
+      <Show when={showFeedback()}><Feedback /></Show>
       <Show when={store.toast()}>
         <div class="toast" data-testid="toast">
           {store.toast()}

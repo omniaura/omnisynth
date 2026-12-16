@@ -134,7 +134,14 @@ export const conversation = createRoot(() => {
   function event(event: RunEvent): void {
     // Status lines only drive the live status bar; nothing reads them from history.
     if (!active || event.type === "status") return;
-    const events = [...active.events, event];
+    // Strip raw unbounded tool arguments before persisting into IndexedDB.
+    const stored: RunEvent = {
+      type: event.type,
+      text: event.text,
+      ...(event.tool !== undefined ? { tool: event.tool } : {}),
+      ...(event.ok !== undefined ? { ok: event.ok } : {}),
+    };
+    const events = [...active.events, stored];
     // Bound a turn's stored history: keep every reply, drop the oldest tool activity.
     let excess = events.filter(isToolEvent).length - MAX_TOOL_EVENTS;
     active.events = excess > 0 ? events.filter((e) => !(isToolEvent(e) && excess-- > 0)) : events;

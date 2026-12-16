@@ -1,9 +1,10 @@
 import { feed } from "./semantic-release.mjs";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
 import { resolve, join } from "node:path";
+import { findFreePort } from "./qa-launch.mjs";
 import { withCleanup } from "./with-cleanup.mjs";
 
 if (process.platform !== "darwin") throw new Error("macOS artifact verification requires a Mac.");
@@ -118,6 +119,17 @@ await withCleanup(async () => {
     });
     assert.equal((nodeOptProbe.stderr || "").includes("NODE_OPTIONS_BYPASS"), false, "NODE_OPTIONS must not inject code into packaged OmniSynth");
     assert.equal(nodeOptProbe.stdout.trim(), pkg.version);
+    // Electron fuse: enableNodeCliInspectArguments=false must prevent --inspect / --inspect-brk from opening V8 Inspector.
+    for (const inspectFlag of ["--inspect=0", "--inspect-brk=0"]) {
+      const inspectProbe = spawnSync(appBinary, [inspectFlag, "--omnisynth-cli", "--version"], {
+        encoding: "utf8",
+        env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME ?? "/tmp" },
+        timeout: 30000,
+      });
+      assert.equal(inspectProbe.status, 0, `With enableNodeCliInspectArguments=false, ${inspectFlag} must be ignored (stderr: ${inspectProbe.stderr})`);
+      assert.equal((inspectProbe.stderr || "").includes("Debugger listening on"), false, `${inspectFlag} must not start a V8 Inspector in packaged OmniSynth`);
+      assert.equal(inspectProbe.stdout.trim(), pkg.version, `${inspectFlag} must not divert or pause packaged OmniSynth`);
+    }
     if (signed) {
       run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", app]);
       const details = spawnSync("/usr/bin/codesign", ["-dv", "--verbose=4", app], { encoding: "utf8" });
@@ -127,6 +139,49 @@ await withCleanup(async () => {
       assert.match(details.stderr, /flags=.*runtime/);
       run("/usr/sbin/spctl", ["--assess", "--type", "execute", "--verbose=2", app]);
       run("/usr/bin/xcrun", ["stapler", "validate", app]);
+    }
+  }
+  // Verify direct-argv --remote-debugging-port is stripped on packaged launches (non-disposable profile with secrets.json).
+  const blockedCdpPort = await findFreePort();
+  const cdpProbeHome = mkdtempSync(join(root, "cdp-probe-home-"));
+  const cdpProbeProfile = join(cdpProbeHome, "non-disposable-profile");
+  mkdirSync(cdpProbeProfile, { recursive: true });
+  writeFileSync(join(cdpProbeProfile, "secrets.json"), "{}");
+  const cdpChild = spawn(join(mount, "OmniSynth.app/Contents/MacOS/OmniSynth"), [`--remote-debugging-port=${blockedCdpPort}`], {
+    env: { PATH: "/usr/bin:/bin", HOME: cdpProbeHome, SHELL: "/bin/sh", OMNISYNTH_QA_USER_DATA_DIR: cdpProbeProfile },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  try {
+    let cdpOpened = false;
+    const probePortFile = join(cdpProbeProfile, "DevToolsActivePort");
+    const probeDeadline = Date.now() + 3000;
+    while (Date.now() < probeDeadline && cdpChild.exitCode === null) {
+      if (existsSync(probePortFile)) {
+        cdpOpened = true;
+        break;
+      }
+      try {
+        const res = await fetch(`http://127.0.0.1:${blockedCdpPort}/json/version`, { signal: AbortSignal.timeout(400) });
+        if (res.ok) {
+          const meta = await res.json().catch(() => null);
+          if (meta && typeof meta.Browser === "string" && /OmniSynth|Electron/i.test(meta.Browser)) {
+            cdpOpened = true;
+            break;
+          }
+        }
+      } catch { /* expected: port stays closed */ }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.equal(cdpChild.exitCode, null, `Packaged OmniSynth exited before the CDP probe completed (code ${cdpChild.exitCode})`);
+    assert.equal(cdpOpened, false, "Packaged OmniSynth must strip direct-argv --remote-debugging-port");
+  } finally {
+    if (cdpChild.exitCode === null) {
+      try { cdpChild.kill("SIGTERM"); } catch {}
+      await Promise.race([
+        new Promise((r) => cdpChild.once("exit", r)),
+        new Promise((r) => setTimeout(r, 4000)),
+      ]);
+      if (cdpChild.exitCode === null) { try { cdpChild.kill("SIGKILL"); } catch {} }
     }
   }
   execFileSync(process.execPath, ["scripts/package-smoke.mjs", join(mount, "OmniSynth.app/Contents/MacOS/OmniSynth")], { stdio: "inherit" });

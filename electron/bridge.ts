@@ -452,10 +452,30 @@ export class Bridge {
         const detail = kind === "image" ? "unsupported image MIME type (allowed: png, jpeg, webp, gif)" : "unsupported audio MIME type";
         throw new BridgeAttachmentBlockedError(detail);
       }
-      const decodedBytes = computeInlineAttachmentBytes(kind, item.data);
       const rawBytes = Buffer.byteLength(item.data, "utf8");
       const maxEncodedBytes = kind === "text" ? MAX_BRIDGE_INLINE_ATTACHMENT_BYTES : Math.ceil((MAX_BRIDGE_INLINE_ATTACHMENT_BYTES * 4) / 3) + 1024;
-      if (decodedBytes > MAX_BRIDGE_INLINE_ATTACHMENT_BYTES || rawBytes > maxEncodedBytes) {
+      if (rawBytes > maxEncodedBytes) {
+        throw new BridgeAttachmentBlockedError(
+          `inline attachment exceeds maximum size of ${Math.round(MAX_BRIDGE_INLINE_ATTACHMENT_BYTES / (1024 * 1024))} MiB`,
+        );
+      }
+      let normalizedData = item.data;
+      if (kind !== "text") {
+        // Normalize whitespace-wrapped RFC 2045 base64 and require strict non-empty canonical base64
+        // so downstream multimodal builders (e.g. `@heyditto/sdk` `audioPart`) never throw on bad input.
+        const stripped = item.data.replace(/\s+/g, "");
+        if (!stripped || stripped.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(stripped)) {
+          throw new BridgeAttachmentBlockedError(`inline ${kind} attachment must be non-empty valid base64`);
+        }
+        const pad = (4 - (stripped.length % 4)) % 4;
+        const padded = pad ? stripped + "=".repeat(pad) : stripped;
+        if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(padded)) {
+          throw new BridgeAttachmentBlockedError(`inline ${kind} attachment must be non-empty valid base64`);
+        }
+        normalizedData = padded;
+      }
+      const decodedBytes = computeInlineAttachmentBytes(kind, normalizedData);
+      if (decodedBytes > MAX_BRIDGE_INLINE_ATTACHMENT_BYTES) {
         throw new BridgeAttachmentBlockedError(
           `inline attachment exceeds maximum size of ${Math.round(MAX_BRIDGE_INLINE_ATTACHMENT_BYTES / (1024 * 1024))} MiB`,
         );
@@ -472,7 +492,7 @@ export class Bridge {
         kind,
         name: typeof item.name === "string" && item.name.trim() ? item.name.trim().slice(0, 120) : "attachment",
         mime: safeMime,
-        data: item.data,
+        data: normalizedData,
         size: decodedBytes,
       });
     }

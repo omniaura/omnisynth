@@ -1,4 +1,4 @@
-import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById } from "@strudel/web";
+import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById, resetGlobalEffects } from "@strudel/web";
 import { createLiveCycleOnsetTracker, installAudioAllocationGuards, lockWebAudioPrototypes } from "../shared/audio-budget.ts";
 import {
   REUSED_FRAME_BLOCKED_OBSERVERS,
@@ -129,9 +129,10 @@ const untrustedAudioContexts = new _Set<AudioContext>();
 installGraphicsAllocationGuards();
 installAudioAllocationGuards({
   blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS,
+  allowUntrustedContext: () => !trackUntrustedAudioContexts || isFrameActive(),
   onAudioContextCreated: (ctx) => {
     if (trackUntrustedAudioContexts && ctx !== hostAudioContext) {
-      if (settlingEvalEpoch !== null && activeEvalTicket === null) {
+      if (!isFrameActive()) {
         if (_AudioContextClose) {
           try {
             const p = _ReflectApply(_AudioContextClose, ctx, []) as Promise<void> | undefined;
@@ -266,7 +267,7 @@ const scopedListeners = installScopedEventListeners({
   maxListeners: 128,
   initialBypass: true,
   pruneAddedDomNodes: true,
-  allowUntrustedRegistration: () => !(settlingEvalEpoch !== null && activeEvalTicket === null),
+  allowUntrustedRegistration: () => isFrameActive(),
   allowAudioNodeEnded: (receiver) => {
     if (typeof AudioNode !== "function" || !(receiver instanceof AudioNode)) return false;
     if (!hostAudioContext || !_AudioNodeContextGet) return false;
@@ -601,9 +602,11 @@ let pendingEvalRafs = 0;
 let evalEpoch = 0;
 let activeEvalEpoch = 0;
 let settlingEvalEpoch: number | null = null;
+let frameStopped = false;
 const mapSize = (map: Map<unknown, number>): number =>
   _MapSizeGet ? (_ReflectApply(_MapSizeGet, map, []) as number) : map.size;
 const isActiveCurrentEval = (): boolean => activeEvalTicket !== null && activeEvalTicket === generation;
+const isFrameActive = (): boolean => !frameStopped && !(settlingEvalEpoch !== null && activeEvalTicket === null);
 
 function closeUntrustedAudioContexts(): void {
   const iter = _ReflectApply(_SetValues, untrustedAudioContexts, []) as IterableIterator<AudioContext>;
@@ -687,8 +690,8 @@ function installEvalTimers(): void {
   };
   defineTimer("setTimeout", function setTimeout(cb: unknown, delay?: unknown, ...rest: unknown[]) {
     if (typeof cb !== "function") throw new _Error("Strudel setTimeout() requires a function callback.");
-    if (settlingEvalEpoch !== null && activeEvalTicket === null) {
-      throw new _Error("Strudel setTimeout() is disabled while a stopped evaluation is settling.");
+    if (!isFrameActive()) {
+      throw new _Error("Strudel setTimeout() is disabled while playback is stopped.");
     }
     // Coerce delay BEFORE checking capacity so re-entrant `delay.valueOf()` cannot bypass MAX_EVAL_TIMERS.
     const safeDelay = delay === undefined ? 0 : _Number(delay);
@@ -741,8 +744,8 @@ function installEvalTimers(): void {
   });
   defineTimer("setInterval", function setInterval(cb: unknown, delay?: unknown, ...rest: unknown[]) {
     if (typeof cb !== "function") throw new _Error("Strudel setInterval() requires a function callback.");
-    if (settlingEvalEpoch !== null && activeEvalTicket === null) {
-      throw new _Error("Strudel setInterval() is disabled while a stopped evaluation is settling.");
+    if (!isFrameActive()) {
+      throw new _Error("Strudel setInterval() is disabled while playback is stopped.");
     }
     const safeDelay = delay === undefined ? 0 : _Number(delay);
     if (mapSize(evalIntervals) + pendingEvalIntervals >= MAX_EVAL_TIMERS) {
@@ -781,8 +784,8 @@ function installEvalTimers(): void {
   if (_requestAnimationFrame && _cancelAnimationFrame) {
     defineTimer("requestAnimationFrame", function requestAnimationFrame(cb: unknown) {
       if (typeof cb !== "function") throw new _Error("Strudel requestAnimationFrame() requires a function callback.");
-      if (settlingEvalEpoch !== null && activeEvalTicket === null) {
-        throw new _Error("Strudel requestAnimationFrame() is disabled while a stopped evaluation is settling.");
+      if (!isFrameActive()) {
+        throw new _Error("Strudel requestAnimationFrame() is disabled while playback is stopped.");
       }
       if (mapSize(evalRafs as Map<unknown, number>) + pendingEvalRafs >= MAX_EVAL_TIMERS) {
         throw new _Error("Strudel requestAnimationFrame() active callback limit exceeded.");
@@ -1073,8 +1076,11 @@ let disposal: Promise<void> | undefined;
 function dispose(): Promise<void> {
   return disposal ??= (async () => {
     generation = Number.MAX_SAFE_INTEGER;
+    activeEvalTicket = null;
+    frameStopped = true;
     clearEvalEffects("all");
     try { hush(); } catch { /* Initialization may still be pending. */ }
+    try { resetGlobalEffects(); } catch { /* Initialization may still be pending. */ }
     playing = false;
     await getAudioContext().close();
   })();
@@ -1134,8 +1140,10 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
     if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
     if (action === "stop") {
       activeEvalTicket = null;
+      frameStopped = true;
       clearEvalEffects(evalInFlight > 0 ? "prior-only" : "all");
       hush();
+      try { resetGlobalEffects(); } catch { /* ignore */ }
       playing = false;
     } else if (action === "tempo") {
       if (cps !== null && !validTempo(cps)) throw new _Error("Strudel tempo is outside the scheduler limits.");
@@ -1145,11 +1153,14 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       if (typeof code !== "string" || !code.trim() || code.length > 32000) throw new Error("Use 1–32,000 characters of Strudel code.");
       if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
       error = null;
-      // Stop any running scheduler, clear timers/listeners from earlier evaluations, and reset tempo
-      // before untrusted code evaluates so runaway patterns or callbacks never persist across songs.
+      frameStopped = false;
+      // Stop any running scheduler, clear timers/listeners from earlier evaluations, reset global
+      // Superdough orbits/buses (releasing persistent reverb/delay ConvolverNodes & DJF filters),
+      // and reset tempo before untrusted code evaluates so nothing persists across songs.
       clearEvalEffects("all");
       activeEvalEpoch = evalEpoch;
       hush();
+      try { resetGlobalEffects(); } catch { /* ignore */ }
       playing = false;
       lastRejectedCps = null;
       const prevTempoOverride = tempoOverride;

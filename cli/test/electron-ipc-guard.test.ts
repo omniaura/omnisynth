@@ -11198,3 +11198,238 @@ test("Pass 43: bare addEventListener/body.onmessage/aux-timers/re-entrant delay,
     "useEndpoint() must validate symmetric Ditto origins before contacting management API",
   );
 });
+
+test("Pass 44: MP4 vide-track audio esds, SVG aspect/SMIL/%/CSS & live createElementNS, WebGL2 drawingBufferStorage resize, OfflineAudioContext cap, and reused-frame epoch isolation", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const { spawnSync } = await import("node:child_process");
+  const { estimateEncodedAudioSamples } = await import("../../shared/audio-budget.ts");
+  const { inspectSvgPayload } = await import("../../shared/graphics-budget.ts");
+  const { isBlockedSandboxSvgTag, REUSED_FRAME_BLOCKED_OBSERVERS } = await import("../../shared/frame-sandbox.ts");
+
+  const ascii = (s: string) => new TextEncoder().encode(s);
+  const u32 = (n: number) => new Uint8Array([(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]);
+  const concat = (...parts: Uint8Array[]) => {
+    const out = new Uint8Array(parts.reduce((acc, p) => acc + p.length, 0));
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  };
+  const box = (type: string, body: Uint8Array) => concat(u32(8 + body.length), ascii(type), body);
+
+  // 1. MP4 hdlr="vide" track smuggling audio esds (OTI=0x6b MP3) in VisualSampleEntry (+86) must fail closed,
+  // while legitimate hdlr="vide" (mp4v OTI=0x20) + hdlr="soun" (sowt) passes.
+  const buildEsdsBox = (oti: number) => {
+    const decCfg = new Uint8Array([0x04, 13, oti, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    const esDescr = concat(new Uint8Array([0x03, 3 + decCfg.length, 0, 1, 0]), decCfg);
+    return box("esds", concat(new Uint8Array(4), esDescr));
+  };
+  const buildVideTrak = (fourcc: string, childBox: Uint8Array) => {
+    const visualHeader = new Uint8Array(78); // 86 total with 8B box hdr
+    const sampleEntry = box(fourcc, concat(visualHeader, childBox));
+    const stsd = box("stsd", concat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), sampleEntry));
+    const hdlr = box("hdlr", concat(new Uint8Array(8), ascii("vide"), new Uint8Array(12)));
+    const stbl = box("stbl", stsd);
+    const minf = box("minf", stbl);
+    const mdia = box("mdia", concat(hdlr, minf));
+    return box("trak", mdia);
+  };
+  const buildSmallSounTrak = () => {
+    const soundBody = new Uint8Array(28);
+    soundBody[16] = 0; soundBody[17] = 2; // 2 channels
+    soundBody[24] = 0xbb; soundBody[25] = 0x80; // 48000 Hz
+    const sampleEntry = box("sowt", soundBody);
+    const stsd = box("stsd", concat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), sampleEntry));
+    const stts = box("stts", concat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), u32(16), u32(1)));
+    const stsz = box("stsz", concat(new Uint8Array([0, 0, 0, 0]), u32(4), u32(16)));
+    const hdlr = box("hdlr", concat(new Uint8Array(8), ascii("soun"), new Uint8Array(12)));
+    const mdhd = box("mdhd", concat(new Uint8Array(12), u32(48000), u32(16), new Uint8Array(4)));
+    return box("trak", box("mdia", concat(mdhd, hdlr, box("minf", box("stbl", concat(stsd, stts, stsz))))));
+  };
+  const ftyp = box("ftyp", concat(ascii("isom"), u32(0), ascii("isom")));
+  const attackMp4 = concat(ftyp, box("moov", concat(buildVideTrak("mp4v", buildEsdsBox(0x6b)), buildSmallSounTrak())));
+  assert.equal(
+    estimateEncodedAudioSamples(attackMp4, 1_000_000).ok,
+    false,
+    "MP4 hdlr='vide' track containing audio OTI esds at VisualSampleEntry +86 must fail closed",
+  );
+  const legitVideoAudioMp4 = concat(ftyp, box("moov", concat(buildVideTrak("mp4v", buildEsdsBox(0x20)), buildSmallSounTrak())));
+  const legitRes = estimateEncodedAudioSamples(legitVideoAudioMp4, 1_000_000);
+  assert.equal(legitRes.ok, true, "legitimate video (mp4v OTI=0x20) + audio (soun) MP4 must remain allowed");
+
+  // 2. SVG pre-decode bypasses: aspect-ratio multiplication, SMIL animation elements, % sizing, and CSS filter/font/transform.
+  assert.equal(
+    inspectSvgPayload(ascii('<svg xmlns="http://www.w3.org/2000/svg" width="8000" viewBox="0 0 1 10"/>'), "image/svg+xml").ok,
+    false,
+    "SVG viewBox aspect-ratio multiplication (8000x80000) must be rejected",
+  );
+  assert.equal(
+    inspectSvgPayload(ascii('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><set attributeName="width" to="5000" begin="0s"/></svg>'), "image/svg+xml").ok,
+    false,
+    "SVG SMIL <set> animation element must be rejected",
+  );
+  assert.equal(
+    inspectSvgPayload(ascii('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><animate attributeName="height" to="5000" dur="1s"/></svg>'), "image/svg+xml").ok,
+    false,
+    "SVG SMIL <animate> element must be rejected",
+  );
+  assert.equal(
+    inspectSvgPayload(ascii('<svg xmlns="http://www.w3.org/2000/svg" width="100000%" height="100000%"/>'), "image/svg+xml").ok,
+    false,
+    "SVG unbounded percentage width/height must be rejected",
+  );
+  assert.equal(
+    inspectSvgPayload(ascii('<svg xmlns="http://www.w3.org/2000/svg" width="400%" height="400%"/>'), "image/svg+xml").ok,
+    false,
+    "SVG 400% x 400% percentage dimensions exceeding max surface area must be rejected",
+  );
+  assert.equal(
+    inspectSvgPayload(ascii('<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 64 64"/>'), "image/svg+xml").ok,
+    true,
+    "responsive SVG with 100% x 100% dimensions within max surface area must remain allowed",
+  );
+  assert.equal(
+    inspectSvgPayload(ascii('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" style="filter:blur(500px)"/></svg>'), "image/svg+xml").ok,
+    false,
+    "SVG inline style CSS filter on child elements must be rejected",
+  );
+  assert.equal(
+    inspectSvgPayload(ascii('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" style="fill:#0f0"/></svg>'), "image/svg+xml").ok,
+    true,
+    "normal bounded SVG with viewBox and fill style must remain allowed",
+  );
+
+  // 3. Live DOM SVG createElementNS & DOMImplementation.createDocument blocking.
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  for (const tag of ["use", "filter", "feGaussianBlur", "feMorphology", "foreignObject", "set", "animate", "animateTransform", "svg:use"]) {
+    assert.equal(isBlockedSandboxSvgTag(SVG_NS, tag), true, `SVG <${tag}> must be blocked in createElementNS`);
+  }
+  assert.equal(isBlockedSandboxSvgTag(SVG_NS, "rect"), false, "benign SVG <rect> remains allowed");
+  assert.equal(isBlockedSandboxSvgTag("http://www.w3.org/1999/xhtml", "use"), false, "non-SVG namespace is unaffected");
+  assert.ok(REUSED_FRAME_BLOCKED_OBSERVERS.includes("FileReader"), "FileReader must be blocked in reused frames");
+
+  // 4. Child-process runtime tests for OfflineAudioContext concurrency cap, WebGL2 drawingBufferStorage
+  // BPP persistence across canvas resizes, and reused-frame epoch isolation (documentElement, adoptedStyleSheets, non-DOM on*).
+  const audioBudgetUrl = pathToFileURL(resolve(process.cwd(), "shared", "audio-budget.ts")).href;
+  const graphicsBudgetUrl = pathToFileURL(resolve(process.cwd(), "shared", "graphics-budget.ts")).href;
+  const frameSandboxUrl = pathToFileURL(resolve(process.cwd(), "shared", "frame-sandbox.ts")).href;
+  const childScript = `
+    import assert from "node:assert/strict";
+    import { installAudioAllocationGuards, MAX_LIVE_OFFLINE_AUDIO_CONTEXTS } from ${JSON.stringify(audioBudgetUrl)};
+    import { installGraphicsAllocationGuards } from ${JSON.stringify(graphicsBudgetUrl)};
+    import { installScopedEventListeners } from ${JSON.stringify(frameSandboxUrl)};
+
+    // A. OfflineAudioContext concurrency cap & release on startRendering completion.
+    class FakeOac {
+      constructor(ch, len, sr) { this.numberOfChannels = ch; this.length = len; this.sampleRate = sr; }
+      startRendering() { return Promise.resolve({ numberOfChannels: this.numberOfChannels, length: this.length, sampleRate: this.sampleRate }); }
+    }
+    let allowCtx = true;
+    installAudioAllocationGuards({
+      OfflineAudioContextCtor: FakeOac,
+      maxLiveOfflineAudioContexts: 2,
+      allowUntrustedContext: () => allowCtx,
+    });
+    assert.equal(MAX_LIVE_OFFLINE_AUDIO_CONTEXTS, 16);
+    const o1 = new globalThis.OfflineAudioContext(1, 128, 48000);
+    const o2 = new globalThis.OfflineAudioContext(1, 128, 48000);
+    assert.throws(() => new globalThis.OfflineAudioContext(1, 128, 48000), /Active OfflineAudioContext limit exceeded/);
+    await o1.startRendering();
+    const o3 = new globalThis.OfflineAudioContext(1, 128, 48000);
+    assert.ok(o3);
+    allowCtx = false;
+    assert.throws(() => new globalThis.OfflineAudioContext(1, 128, 48000), /disabled while no evaluation is active/);
+    await o2.startRendering();
+    await o3.startRendering();
+
+    // B. WebGL2 drawingBufferStorage format upgrade persists across canvas.width/height resizes.
+    class FakeWebGL2 {
+      constructor() { this.drawingBufferWidth = 100; this.drawingBufferHeight = 100; this.drawingBufferFormat = 0x8058; }
+      drawingBufferStorage(fmt, w, h) { this.drawingBufferFormat = fmt; this.drawingBufferWidth = w; this.drawingBufferHeight = h; }
+    }
+    class FakeCanvas {
+      constructor() { this._w = 100; this._h = 100; this._ctx = null; }
+      get width() { return this._w; }
+      set width(v) { this._w = v; }
+      get height() { return this._h; }
+      set height(v) { this._h = v; }
+      getContext() { return (this._ctx ??= new FakeWebGL2()); }
+    }
+    globalThis.WebGL2RenderingContext = FakeWebGL2;
+    globalThis.HTMLCanvasElement = FakeCanvas;
+    installGraphicsAllocationGuards();
+    const c = new FakeCanvas();
+    const gl = c.getContext("webgl2", { antialias: false, depth: false });
+    gl.drawingBufferStorage(0x881a /* RGBA16F */, 2, 2);
+    // 4096 x 4096 x 8 BPP (RGBA16F) = 128 MiB > 64 MiB single-alloc cap must now throw on resize!
+    c.width = 4096;
+    assert.throws(() => { c.height = 4096; }, /per-surface limit|limit exceeded/i);
+
+    // C. Reused-frame epoch isolation: documentElement pruning, adoptedStyleSheets clearing, and unconditional on* epoch wrapping.
+    class FakeNode {
+      constructor(name) { this.name = name; this.children = []; this._onclick = null; }
+      get firstChild() { return this.children[0] ?? null; }
+      get nextSibling() {
+        if (!this.parent) return null;
+        const idx = this.parent.children.indexOf(this);
+        return idx >= 0 ? (this.parent.children[idx + 1] ?? null) : null;
+      }
+      appendChild(n) { n.parent = this; this.children.push(n); return n; }
+      removeChild(n) { const i = this.children.indexOf(n); if (i >= 0) this.children.splice(i, 1); n.parent = null; }
+    }
+    class FakeMsgPort {
+      constructor() { this._onmessage = null; }
+      get onmessage() { return this._onmessage; }
+      set onmessage(fn) { this._onmessage = fn; }
+    }
+    const baseHead = new FakeNode("head");
+    const baseBody = new FakeNode("body");
+    const baseCanvas = new FakeNode("canvas");
+    baseBody.appendChild(baseCanvas);
+    const docEl = new FakeNode("html");
+    docEl.appendChild(baseHead);
+    docEl.appendChild(baseBody);
+    const fakeDoc = { documentElement: docEl, head: baseHead, body: baseBody, adoptedStyleSheets: ["evil-sheet"] };
+    class FakeET { addEventListener() {} removeEventListener() {} }
+    const fakeWin = {
+      EventTarget: FakeET,
+      Node: FakeNode,
+      MessagePort: FakeMsgPort,
+      document: fakeDoc,
+      onclick: null,
+    };
+    const scoped = installScopedEventListeners({ target: fakeWin, label: "EpochTest", pruneAddedDomNodes: true });
+    const injectedOnDocEl = new FakeNode("style");
+    docEl.appendChild(injectedOnDocEl);
+    let portFired = 0;
+    const port = new FakeMsgPort();
+    port.onmessage = () => { portFired++; };
+    port.onmessage({});
+    assert.equal(portFired, 1, "MessagePort.onmessage must fire in its owning epoch");
+    scoped.resetEpoch();
+    assert.equal(docEl.children.includes(injectedOnDocEl), false, "nodes appended to documentElement must be pruned on resetEpoch");
+    assert.deepEqual(fakeDoc.adoptedStyleSheets, [], "document.adoptedStyleSheets must be cleared on resetEpoch");
+    port.onmessage({});
+    assert.equal(portFired, 1, "MessagePort.onmessage from prior epoch must be a no-op after resetEpoch");
+    console.log("PASS44_SANDBOX_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", childScript], { encoding: "utf8", timeout: 15000 });
+  assert.equal(run.status, 0, `Pass 44 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /PASS44_SANDBOX_OK/);
+
+  // 5. Verify direct-argv CDP switch stripping, inference response error redaction, and bridge inline base64 validation.
+  const mainSrc = readFileSync(resolve(process.cwd(), "electron", "main.ts"), "utf8");
+  assert.match(mainSrc, /app\.commandLine\.removeSwitch\("remote-debugging-port"\)/);
+  assert.match(mainSrc, /app\.commandLine\.removeSwitch\("remote-debugging-pipe"\)/);
+  assert.match(mainSrc, /app\.commandLine\.removeSwitch\("remote-allow-origins"\)/);
+  assert.match(mainSrc, /if \(!e\.sender\.isDestroyed\(\)\) e\.sender\.send\(IPC\.dittoLoginCode, code\)/);
+  const inferenceSrc = readFileSync(resolve(process.cwd(), "electron", "inference.ts"), "utf8");
+  assert.match(inferenceSrc, /readRedactedResponseText\(res, MAX_CHAT_RESPONSE_BYTES, provider\.apiKey\)/);
+  assert.match(inferenceSrc, /readRedactedResponseText\(res, MAX_MODELS_RESPONSE_BYTES, provider\.apiKey\)/);
+  const bridgeSrc = readFileSync(resolve(process.cwd(), "electron", "bridge.ts"), "utf8");
+  assert.match(bridgeSrc, /inline \$\{kind\} attachment must be non-empty valid base64/);
+});

@@ -53,6 +53,7 @@ test("OmniSynth's bundle, protocol and artifact identity cannot overwrite Ditto"
   assert.equal(config.mac.hardenedRuntime, true);
   assert.equal(config.electronFuses.runAsNode, false);
   assert.equal(config.electronFuses.enableNodeOptionsEnvironmentVariable, false);
+  assert.equal(config.electronFuses.enableNodeCliInspectArguments, false);
   assert.equal(config.electronFuses.enableEmbeddedAsarIntegrityValidation, true);
   assert.equal(config.electronFuses.onlyLoadAppFromAsar, true);
   assert.equal(config.electronFuses.resetAdHocDarwinSignature, true);

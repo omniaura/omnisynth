@@ -110,7 +110,7 @@ app codesign, the Omni Aura Developer ID team
 `HS4W876DT9`, hardened runtime, Gatekeeper acceptance and a stapled ticket
 on all three app copies. SHA256SUMS covers both distributables.
 
-The UI smoke uses a disposable home/profile and no inference credentials. It
+The UI smoke uses a disposable home/profile and no inference credentials, attaching over CDP (`OMNISYNTH_QA_PORT`) rather than Node Inspector so packaged builds keep `enableNodeCliInspectArguments: false` and strip direct-argv `--remote-debugging-*` flags. It
 exercises Settings, track editing, play/stop controls, bridge state, denial of
 unauthenticated/browser-origin bridge requests, and profile persistence after
 reload. A neighboring Ditto state fixture must remain byte-for-byte intact.

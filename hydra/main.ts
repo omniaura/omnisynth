@@ -76,6 +76,12 @@ const _MessageEventOriginGet =
   typeof MessageEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "origin")?.get : undefined;
 const _MessageEventDataGet =
   typeof MessageEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "data")?.get : undefined;
+const _NodeAppendChild = typeof Node !== "undefined" ? Node.prototype.appendChild : undefined;
+const _NodeIsConnectedGet =
+  typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "isConnected")?.get : undefined;
+const _ElementRemoveAttribute = typeof Element !== "undefined" ? Element.prototype.removeAttribute : undefined;
+const _EventTargetAddListener =
+  typeof EventTarget !== "undefined" ? EventTarget.prototype.addEventListener : undefined;
 const _postMessage = parent.postMessage.bind(parent);
 // Unguessable per-frame capability token generated before any untrusted Hydra sketch runs.
 // Authenticates frame -> parent control messages so untrusted sketches cannot spoof `ready` or `result`.
@@ -135,6 +141,33 @@ interface HydraSynth {
 }
 
 const canvas = document.getElementById("hydra") as HTMLCanvasElement;
+const hostStyleNode = document.head?.querySelector("style") ?? null;
+// Filter synthetic (untrusted) `webglcontextlost`/`webglcontextrestored` events on `#hydra` before
+// `new Hydra(...)` initializes `regl`, so an untrusted sketch cannot call
+// `canvas.dispatchEvent(new Event("webglcontextlost"))` to permanently brick subsequent sketches
+// or leak VRAM via repeated `webglcontextrestored` events.
+if (_EventTargetAddListener && canvas) {
+  const origCanvasAdd = _EventTargetAddListener;
+  _ObjectDefineProperty(canvas, "addEventListener", {
+    configurable: true,
+    writable: true,
+    enumerable: true,
+    value(this: EventTarget, type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions) {
+      if ((type === "webglcontextlost" || type === "webglcontextrestored") && listener) {
+        const wrapped: EventListener = (ev: Event) => {
+          if (!isTrustedEvent(ev)) return;
+          if (typeof listener === "function") {
+            _ReflectApply(listener, this, [ev]);
+          } else if (typeof listener.handleEvent === "function") {
+            _ReflectApply(listener.handleEvent, listener, [ev]);
+          }
+        };
+        return _ReflectApply(origCanvasAdd, this, [type, wrapped, options]);
+      }
+      return _ReflectApply(origCanvasAdd, this, [type, listener, options]);
+    },
+  });
+}
 canvas.width = capDim(window.innerWidth, 1);
 canvas.height = capDim(window.innerHeight, 1);
 // Hydra draws full-screen quads with depth disabled and FBOs without depthStencil;
@@ -150,6 +183,9 @@ const hydra = new Hydra({
   numOutputs: 4,
   precision: "mediump",
 });
+// Remove the temporary per-instance `addEventListener` override so `EventTarget.prototype.addEventListener`
+// (wrapped by `installScopedEventListeners` below) governs all subsequent untrusted calls on `#hydra`.
+delete (canvas as { addEventListener?: unknown }).addEventListener;
 // Once Hydra/regl owns its WebGL context, block all subsequent WebGL getContext() calls (preventing
 // sketches from retrieving `#hydra`'s live WebGLRenderingContext or compiling unvalidated shaders)
 // and seal WebGLRenderingContext.prototype / WebGL2RenderingContext.prototype / hostGl so sketches
@@ -249,6 +285,40 @@ for (let i = 0; i < 4; i++) {
   capResize(synth[`s${i}`] as object | undefined, false);
 }
 const { resetSketch, tickFrame } = hardenHydraRuntime(hydraRec, synth as unknown as Record<string, unknown>);
+const hostSetResolution =
+  typeof hydra.setResolution === "function"
+    ? (_ReflectApply(_FunctionBind, hydra.setResolution, [hydra]) as (w: number, h: number) => unknown)
+    : null;
+const restoreHydraSurface = (): void => {
+  try {
+    if (hostStyleNode && document.head && _NodeAppendChild) {
+      const styleConnected = _NodeIsConnectedGet ? Boolean(_ReflectApply(_NodeIsConnectedGet, hostStyleNode, [])) : hostStyleNode.isConnected;
+      if (!styleConnected) _ReflectApply(_NodeAppendChild, document.head, [hostStyleNode]);
+    }
+    if (canvas && document.body && _NodeAppendChild) {
+      const canvasConnected = _NodeIsConnectedGet ? Boolean(_ReflectApply(_NodeIsConnectedGet, canvas, [])) : canvas.isConnected;
+      if (!canvasConnected) _ReflectApply(_NodeAppendChild, document.body, [canvas]);
+    }
+    if (_ElementRemoveAttribute) {
+      for (const el of [document.documentElement, document.body, canvas]) {
+        if (el) {
+          try {
+            _ReflectApply(_ElementRemoveAttribute, el, ["style"]);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+    const w = capDim(window.innerWidth, 1);
+    const h = capDim(window.innerHeight, 1);
+    canvas.width = w;
+    canvas.height = h;
+    hostSetResolution?.(w, h);
+  } catch {
+    /* ignore surface restoration failure */
+  }
+};
 // Drive Hydra's render loop via the host-only `tickFrame` capability so `o0..o3.getCurrent()`,
 // `o0..o3.getTexture()`, and `o0..o3.{fbos,positionBuffer,attributes}` stay hidden from sketches.
 let lastFrameTime = _performanceNow();
@@ -324,9 +394,11 @@ function clearSketchTimers(): void {
 }
 
 function evaluate(code: string): void {
-  // Clear prior sketch timers, listeners, and outputs first so a stale chain never keeps rendering under (or instead of) the new sketch.
+  // Clear prior sketch timers, listeners, DOM/style/resolution mutations, and outputs first
+  // so a stale chain never keeps rendering under (or instead of) the new sketch.
   clearSketchTimers();
   resetSketch();
+  restoreHydraSurface();
   if (!(_ReflectApply(_StringTrim, code, []) as string)) return;
   new _Function("__omnisynthHydraScope", `with (__omnisynthHydraScope) {\n${code}\n}`)(scope);
 }

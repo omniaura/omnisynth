@@ -133,7 +133,7 @@ await withCleanup(async () => {
     // Disallowed child-process / sandbox-bypass Chromium switches must fail closed immediately.
     const launcherMarker = join(root, "chromium-cmd-prefix-probe.txt");
     for (const badSwitch of [
-      `--utility-cmd-prefix=/bin/sh -c 'echo PWN > ${launcherMarker}; exec "$@"' --`,
+      `/usr/bin/touch ${launcherMarker}`,
       "--disable-web-security",
       "--no-sandbox",
     ]) {

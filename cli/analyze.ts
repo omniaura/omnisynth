@@ -292,7 +292,7 @@ function runFfmpeg(file: string, args: string[], tmp: string): void {
   try {
     execFileSync(
       process.env.OMNISYNTH_FFMPEG || "ffmpeg",
-      ["-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-format_whitelist", FFMPEG_ALLOWED_INPUT_FORMATS, "-i", resolve(file), "-map", "0:a:0", ...args, "-c:a", "pcm_f32le", "-rf64", "auto", tmp],
+      ["-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-format_whitelist", FFMPEG_ALLOWED_INPUT_FORMATS, "-i", resolve(file), "-map", "0:a:0", "-map_metadata", "-1", ...args, "-c:a", "pcm_f32le", "-rf64", "auto", tmp],
       { stdio: ["ignore", "ignore", "pipe"], maxBuffer: 64 * 1024 * 1024, timeout, killSignal: "SIGKILL", env: sanitizedChildEnv() },
     );
   } catch (error) {
@@ -388,7 +388,7 @@ export function decodeAudioFile(file: string, opts: DecodeOptions = {}): Decoded
     if (maxFrames < 2) throw tooLarge(file, 2 * 2 * 4, byteLimit);
     const capFrames = Math.min(Math.floor(limitSeconds * ANALYSIS_RATE), maxFrames - 1);
     // One frame more than we keep: receiving it is the evidence that the input is longer.
-    runFfmpeg(file, ["-ac", "2", "-ar", String(ANALYSIS_RATE), "-t", ((capFrames + 1) / ANALYSIS_RATE).toFixed(6)], tmp);
+    runFfmpeg(file, ["-ac", "2", "-ar", String(ANALYSIS_RATE), "-t", ((capFrames + 1) / ANALYSIS_RATE).toFixed(6), "-fs", String(byteLimit + 65536)], tmp);
     const out = readBoundedFile(tmp, byteLimit + 65536, (sz) => tooLarge(file, sz, byteLimit));
     const wav = decodeWav(fixStreamedWav(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)), byteLimit);
     const frames = wav.channels[0]?.length ?? 0;

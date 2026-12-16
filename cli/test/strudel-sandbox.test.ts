@@ -378,7 +378,7 @@ test("sanitizeStrudelHapValue blocks source context leak, recursively sanitizes 
   assert.equal(fxList.length, MAX_STRUDEL_FX_CHAIN);
   assert.equal(fxList[0].workletSrc, undefined);
   assert.equal(fxList[0].source, undefined);
-  assert.equal(fxList[0].roomsize, 20);
+  assert.equal(fxList[0].roomsize, 4);
   assert.equal(fxList[0].roomfade, 10);
   assert.equal(((fxList[0].lfo as { __ids: unknown[] }).__ids).length, MAX_STRUDEL_MODULATORS_PER_FX);
 
@@ -2434,7 +2434,47 @@ test("Pass 43: Strudel blocks getDefaultValue and freezes default channels, scop
   assert.match(mainSrc, /_ReflectApply\(_AudioNodeContextGet,\s*receiver,\s*\[\]\)\s*===\s*hostAudioContext/);
   assert.match(mainSrc, /pruneAddedDomNodes:\s*true/);
   assert.match(mainSrc, /settlingEvalEpoch\s*=\s*activeEvalEpoch;/);
-  assert.match(mainSrc, /allowUntrustedRegistration:\s*\(\)\s*=>\s*!\(settlingEvalEpoch !== null && activeEvalTicket === null\)/);
+  assert.match(mainSrc, /allowUntrustedRegistration:\s*\(\)\s*=>\s*isFrameActive\(\)/);
   assert.match(mainSrc, /if \(isSettling\) \{\s*scopedListeners\.resetEpoch\(\);\s*closeUntrustedAudioContexts\(\);/);
   assert.match(mainSrc, /const safeDelay = delay === undefined \? 0 : _Number\(delay\);/);
+});
+
+test("Pass 44: Strudel resets global orbits on stop/evaluate, gates post-stop context/timers, bounds FX reverb stages, deep-freezes soundfontList, and caps CLI render logs", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { lockdownStrudelScope, sanitizeStrudelHapValue } = await import("../../shared/strudel-sandbox.ts");
+
+  // 1. Deep-freeze soundfontList nested collections.
+  const nestedSf = { instruments: ["piano"], drums: { bd: ["kick"] } };
+  const fakeTarget: Record<string, unknown> = { soundfontList: nestedSf };
+  lockdownStrudelScope({ target: fakeTarget });
+  assert.equal(Object.isFrozen(nestedSf), true);
+  assert.equal(Object.isFrozen(nestedSf.instruments), true);
+  assert.equal(Object.isFrozen(nestedSf.drums), true);
+  assert.equal(Object.isFrozen(nestedSf.drums.bd), true);
+
+  // 2. Per-hap FX[] caps active reverb stages to 2 and clamps FX roomsize to <= 4s.
+  const rawFx = Array.from({ length: 10 }, () => ({ room: 1, roomsize: 20, roomfade: 5 }));
+  const sanitized = sanitizeStrudelHapValue({ s: "sine", FX: rawFx });
+  const fx = sanitized.FX as Array<Record<string, unknown>>;
+  assert.equal(fx.length, 10);
+  const activeReverbs = fx.filter((stage) => typeof stage.room === "number" && stage.room > 0);
+  assert.equal(activeReverbs.length, 2, "at most 2 uncached per-hap FX reverb stages may remain active");
+  for (const stage of activeReverbs) {
+    assert.equal(stage.roomsize, 4, "per-hap FX roomsize must be clamped to 4s");
+  }
+  for (let i = 2; i < fx.length; i++) {
+    assert.equal(fx[i].room, undefined, `excess FX stage ${i} must have room stripped`);
+  }
+
+  // 3. Desktop Strudel resets global Superdough orbits and gates post-stop AudioContext/OfflineAudioContext/timers.
+  const mainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(mainSrc, /import \{[^}]*resetGlobalEffects[^}]*\} from "@strudel\/web"/);
+  assert.match(mainSrc, /allowUntrustedContext:\s*\(\)\s*=>\s*!trackUntrustedAudioContexts \|\| isFrameActive\(\)/);
+  const resetCalls = mainSrc.match(/resetGlobalEffects\(\)/g) ?? [];
+  assert.ok(resetCalls.length >= 3, "strudel/main.ts must call resetGlobalEffects() in stop, evaluate, and dispose");
+
+  // 4. CLI render-page truncates oversized log entries.
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /MAX_LOG_ENTRY_CHARS\s*=\s*2048/);
 });

@@ -2087,10 +2087,20 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     });
     const r1Stop = await stopStrudel();
     assert.equal(r1Stop.ok, true, r1Stop.error ?? "");
-    // Drain any in-flight superdough microtask/callback triggered just before hush().
-    await strudelFrame!.evaluate(async () => {
-      await new Promise((r) => setTimeout(r, 50));
+    // Verify post-stop lockdown: timers and new AudioContext/OfflineAudioContext are blocked while stopped.
+    const postStopLocked = await strudelFrame!.evaluate(() => {
+      let timerBlocked = false;
+      let oacBlocked = false;
+      try { setTimeout(() => {}, 10); } catch { timerBlocked = true; }
+      try { new OfflineAudioContext(1, 128, 44100); } catch { oacBlocked = true; }
+      return { timerBlocked, oacBlocked };
     });
+    assert.deepEqual(postStopLocked, { timerBlocked: true, oacBlocked: true }, "stopped Strudel frame must block timers and new AudioContexts");
+    // Activate a clean silent evaluation before exercising the live sample budget inside the frame.
+    const rSilence = await evalStrudel(2, "silence");
+    assert.equal(rSilence.ok, true, rSilence.error ?? "");
+    // Drain any in-flight superdough microtask/callback triggered just before hush().
+    await new Promise((r) => setTimeout(r, 50));
 
     // 1b. Verify cumulative live sample budget, rollback on native failure, GC release, and pre-decode decodeAudioData bounds inside the Strudel frame.
     // Strudel runs cross-origin (OOPIF), so attach CDP to the iframe target itself to trigger V8 GC in its isolate.

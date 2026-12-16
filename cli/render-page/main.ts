@@ -195,8 +195,12 @@ function lookupKnown<T>(map: Record<string, T> | null | undefined, name: string)
 const results = new _Map<string, Rendered>();
 let storedFrames = 0;
 const logs: string[] = [];
+const MAX_LOG_ENTRY_CHARS = 2048;
 const pushLog = (message: string) => {
-  if (logs.length < 500) _ReflectApply(_arrayPush, logs, [message]);
+  if (logs.length >= 500) return;
+  const str = typeof message === "string" ? message : String(message);
+  const bounded = str.length > MAX_LOG_ENTRY_CHARS ? `${str.slice(0, MAX_LOG_ENTRY_CHARS)}…` : str;
+  _ReflectApply(_arrayPush, logs, [bounded]);
 };
 document.addEventListener("strudel.log", (event) => {
   const detail = (event as CustomEvent<{ message?: string; type?: string }>).detail;

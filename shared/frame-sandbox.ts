@@ -62,6 +62,28 @@ export const BLOCKED_SANDBOX_TAGS: ReadonlySet<string> = new Set([
   "fencedframe",
 ]);
 
+export const BLOCKED_SANDBOX_SVG_TAGS: ReadonlySet<string> = new Set([
+  "use",
+  "filter",
+  "foreignobject",
+  "set",
+  "animate",
+  "animatetransform",
+  "animatemotion",
+  "animatecolor",
+]);
+
+const SVG_NS_URI = "http://www.w3.org/2000/svg";
+
+export function isBlockedSandboxSvgTag(ns: string | null, name: string): boolean {
+  if (ns !== SVG_NS_URI) return false;
+  const lower = _ReflectApply(_StringToLowerCase, name, []);
+  const colon = _ReflectApply(_StringLastIndexOf, lower, [":"]);
+  const local = colon >= 0 ? _ReflectApply(_StringSlice, lower, [colon + 1]) : lower;
+  if (_ReflectApply(_SetHas, BLOCKED_SANDBOX_SVG_TAGS, [local])) return true;
+  return local.length > 2 && _ReflectApply(_StringStartsWith, local, ["fe"]);
+}
+
 // Also block DOM insertion of `<link>` elements (which trigger dns-prefetch/preconnect resource hints
 // outside CSP and Fetch/route interception) while allowing Vite's modulepreload feature-detect
 // `document.createElement("link").relList.supports("modulepreload")` to succeed without insertion.
@@ -165,6 +187,8 @@ export const REUSED_FRAME_BLOCKED_OBSERVERS: readonly string[] = [
   "TaskSignal",
   "Animation",
   "DocumentTimeline",
+  "FileReader",
+  "FileReaderSync",
 ];
 
 export const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
@@ -737,7 +761,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         value(this: Document, ns: string | null, qualifiedName: string, options?: ElementCreationOptions) {
           const nsStr = ns == null ? null : _String(ns);
           const nameStr = _String(qualifiedName);
-          if (isBlockedSandboxTag(nameStr)) {
+          if (isBlockedSandboxTag(nameStr) || isBlockedSandboxSvgTag(nsStr, nameStr)) {
             throw new _Error(`Creating <${nameStr}> elements is disabled in ${label}.`);
           }
           return options === undefined
@@ -765,7 +789,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         value(this: DOMImplementation, ns: string | null, qualifiedName: string | null, doctype?: DocumentType | null) {
           const nsStr = ns == null ? null : _String(ns);
           const nameStr = qualifiedName == null ? null : _String(qualifiedName);
-          if (nameStr && isBlockedSandboxTag(nameStr)) {
+          if (nameStr && (isBlockedSandboxTag(nameStr) || isBlockedSandboxSvgTag(nsStr, nameStr))) {
             throw new _Error(`Creating <${nameStr}> elements is disabled in ${label}.`);
           }
           return arguments.length >= 3
@@ -2084,7 +2108,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     if (!pruneAddedDomNodes || !nodeFirstChildGet || !nodeNextSiblingGet) return;
     const doc = target.document && typeof target.document === "object" ? (target.document as Record<string, unknown>) : null;
     if (!doc) return;
-    for (const container of [doc.head, doc.body]) {
+    for (const container of [doc.documentElement, doc.head, doc.body]) {
       if (!container || typeof container !== "object") continue;
       if (_ReflectApply(_WeakSetHas, capturedDomContainers, [container]) as boolean) continue;
       let child: unknown;
@@ -2108,6 +2132,29 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       }
     }
   };
+  const inlineEventHostProtos = (): unknown[] => [
+    target,
+    typeof target.Window === "function" ? (target.Window as { prototype?: unknown }).prototype : null,
+    typeof target.Document === "function" ? (target.Document as { prototype?: unknown }).prototype : null,
+    typeof target.HTMLElement === "function" ? (target.HTMLElement as { prototype?: unknown }).prototype : null,
+    typeof target.Element === "function" ? (target.Element as { prototype?: unknown }).prototype : null,
+    typeof target.SVGElement === "function" ? (target.SVGElement as { prototype?: unknown }).prototype : null,
+    typeof target.HTMLBodyElement === "function" ? (target.HTMLBodyElement as { prototype?: unknown }).prototype : null,
+    typeof target.HTMLFrameSetElement === "function" ? (target.HTMLFrameSetElement as { prototype?: unknown }).prototype : null,
+    typeof target.BaseAudioContext === "function" ? (target.BaseAudioContext as { prototype?: unknown }).prototype : null,
+    typeof target.AudioContext === "function" ? (target.AudioContext as { prototype?: unknown }).prototype : null,
+    typeof target.OfflineAudioContext === "function" ? (target.OfflineAudioContext as { prototype?: unknown }).prototype : null,
+    typeof target.AudioScheduledSourceNode === "function" ? (target.AudioScheduledSourceNode as { prototype?: unknown }).prototype : null,
+    typeof target.ScriptProcessorNode === "function" ? (target.ScriptProcessorNode as { prototype?: unknown }).prototype : null,
+    typeof target.AudioWorkletNode === "function" ? (target.AudioWorkletNode as { prototype?: unknown }).prototype : null,
+    typeof target.XMLHttpRequestEventTarget === "function" ? (target.XMLHttpRequestEventTarget as { prototype?: unknown }).prototype : null,
+    typeof target.XMLHttpRequest === "function" ? (target.XMLHttpRequest as { prototype?: unknown }).prototype : null,
+    typeof target.HTMLMediaElement === "function" ? (target.HTMLMediaElement as { prototype?: unknown }).prototype : null,
+    typeof target.MediaQueryList === "function" ? (target.MediaQueryList as { prototype?: unknown }).prototype : null,
+    typeof target.VisualViewport === "function" ? (target.VisualViewport as { prototype?: unknown }).prototype : null,
+    typeof target.FileReader === "function" ? (target.FileReader as { prototype?: unknown }).prototype : null,
+    typeof target.AbortSignal === "function" ? (target.AbortSignal as { prototype?: unknown }).prototype : null,
+  ];
   const allResettableHandlerProps: string[] = [];
   (() => {
     const seen = new _Set<string>();
@@ -2120,14 +2167,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     for (let i = 0; i < RESETTABLE_EVENT_HANDLER_PROPS.length; i++) {
       addProp(RESETTABLE_EVENT_HANDLER_PROPS[i]);
     }
-    const hosts: unknown[] = [
-      target,
-      typeof target.Window === "function" ? (target.Window as { prototype?: unknown }).prototype : null,
-      typeof target.Document === "function" ? (target.Document as { prototype?: unknown }).prototype : null,
-      typeof target.HTMLElement === "function" ? (target.HTMLElement as { prototype?: unknown }).prototype : null,
-      typeof target.Element === "function" ? (target.Element as { prototype?: unknown }).prototype : null,
-      typeof target.SVGElement === "function" ? (target.SVGElement as { prototype?: unknown }).prototype : null,
-    ];
+    const hosts = inlineEventHostProtos();
     for (let hi = 0; hi < hosts.length; hi++) {
       const h = hosts[hi];
       if (!h || typeof h !== "object") continue;
@@ -2334,68 +2374,98 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         }
       }
     }
-    if (allowUntrustedRegistration) {
-      // Guard inline `on*` event handler setters across Window and DOM prototypes so a settling
-      // stopped evaluation cannot bypass `allowUntrustedRegistration()` via e.g. `window.onclick = fn`.
-      const inlineHosts: unknown[] = [
-        target,
-        windowProto,
-        docProtoForAnim,
-        typeof target.HTMLElement === "function" ? (target.HTMLElement as { prototype?: unknown }).prototype : null,
-        elementProto,
-        typeof target.SVGElement === "function" ? (target.SVGElement as { prototype?: unknown }).prototype : null,
-      ];
-      for (let hi = 0; hi < inlineHosts.length; hi++) {
-        const host = inlineHosts[hi];
-        if (!host || typeof host !== "object") continue;
-        const isTargetObj = host === target;
-        for (let pi = 0; pi < allResettableHandlerProps.length; pi++) {
-          const prop = allResettableHandlerProps[pi];
-          const desc = _ObjectGetOwnPropertyDescriptor(host, prop);
-          if (!desc || desc.configurable === false) continue;
-          if (typeof desc.set === "function") {
-            const origGet = desc.get;
-            const origSet = desc.set;
-            try {
-              _ObjectDefineProperty(host, prop, {
-                configurable: false,
-                enumerable: desc.enumerable ?? true,
-                get: origGet,
-                set(this: unknown, value: unknown) {
-                  if (active && value != null && !allowUntrustedRegistration()) {
-                    throw new _Error(`${label} cannot assign ${prop} while a stopped evaluation is settling.`);
-                  }
-                  return _ReflectApply(origSet, this, [value]);
-                },
-              });
-            } catch {
-              /* ignore non-redefinable host property */
-            }
-          } else if (isTargetObj && "value" in desc && desc.writable !== false) {
-            let slot = desc.value;
-            try {
-              _ObjectDefineProperty(host, prop, {
-                configurable: false,
-                enumerable: desc.enumerable ?? true,
-                get() {
-                  return slot;
-                },
-                set(value: unknown) {
-                  if (active && value != null && !allowUntrustedRegistration()) {
-                    throw new _Error(`${label} cannot assign ${prop} while a stopped evaluation is settling.`);
-                  }
-                  slot = value;
-                },
-              });
-            } catch {
-              /* ignore */
-            }
-          }
+    captureDomBaseline();
+  };
+
+  // Epoch-wrap inline `on*` event handler setters immediately (BEFORE `lockWebAudioPrototypes()`
+  // seals Web Audio / MessagePort prototypes) across Window, DOM, and non-DOM EventTarget
+  // prototypes. When `!active` (e.g. during initial host bootstrap), assignments pass through
+  // untouched; once active, assigned functions are bound to the current `epoch` so callbacks from
+  // prior evaluations become silent no-ops after `resetEpoch()`, and `allowUntrustedRegistration`
+  // blocks late assignments during settlement/stopped states.
+  const wrapInlineHandlerProps = (host: unknown, props: readonly string[]): void => {
+    if (!host || typeof host !== "object") return;
+    const isTargetObj = host === target;
+    for (let pi = 0; pi < props.length; pi++) {
+      const prop = props[pi];
+      const desc = _ObjectGetOwnPropertyDescriptor(host, prop);
+      if (!desc || desc.configurable === false) continue;
+      if (typeof desc.set === "function") {
+        const origGet = desc.get;
+        const origSet = desc.set;
+        try {
+          _ObjectDefineProperty(host, prop, {
+            configurable: false,
+            enumerable: desc.enumerable ?? true,
+            get: origGet,
+            set(this: unknown, value: unknown) {
+              if (!active) {
+                return _ReflectApply(origSet, this, [value]);
+              }
+              if (value != null && allowUntrustedRegistration && !allowUntrustedRegistration()) {
+                throw new _Error(`${label} cannot assign ${prop} while a stopped evaluation is settling.`);
+              }
+              if (typeof value === "function") {
+                const ownerEpoch = epoch;
+                const wrapped = function (this: unknown, ...args: unknown[]) {
+                  if (ownerEpoch !== epoch) return;
+                  return _ReflectApply(value as (...a: unknown[]) => unknown, this, args);
+                };
+                return _ReflectApply(origSet, this, [wrapped]);
+              }
+              return _ReflectApply(origSet, this, [value]);
+            },
+          });
+        } catch {
+          /* ignore non-redefinable host property */
+        }
+      } else if (isTargetObj && "value" in desc && desc.writable !== false) {
+        let slot = desc.value;
+        try {
+          _ObjectDefineProperty(host, prop, {
+            configurable: false,
+            enumerable: desc.enumerable ?? true,
+            get() {
+              return slot;
+            },
+            set(value: unknown) {
+              if (!active) {
+                slot = value;
+                return;
+              }
+              if (value != null && allowUntrustedRegistration && !allowUntrustedRegistration()) {
+                throw new _Error(`${label} cannot assign ${prop} while a stopped evaluation is settling.`);
+              }
+              if (typeof value === "function") {
+                const ownerEpoch = epoch;
+                slot = function (this: unknown, ...args: unknown[]) {
+                  if (ownerEpoch !== epoch) return;
+                  return _ReflectApply(value as (...a: unknown[]) => unknown, this, args);
+                };
+              } else {
+                slot = value;
+              }
+            },
+          });
+        } catch {
+          /* ignore */
         }
       }
     }
-    captureDomBaseline();
   };
+  {
+    const inlineHosts = inlineEventHostProtos();
+    for (let hi = 0; hi < inlineHosts.length; hi++) {
+      wrapInlineHandlerProps(inlineHosts[hi], allResettableHandlerProps);
+    }
+    const msgPortProto =
+      typeof target.MessagePort === "function"
+        ? (target.MessagePort as { prototype?: unknown }).prototype
+        : null;
+    if (msgPortProto) {
+      wrapInlineHandlerProps(msgPortProto, ["onmessage", "onmessageerror"]);
+    }
+  }
 
   if (etProto && origAdd && origRemove) {
     // Disable Chromium's Observable `EventTarget.prototype.when(type)` before `lockWebAudioPrototypes()`
@@ -2619,8 +2689,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     const doc = target.document && typeof target.document === "object" ? (target.document as Record<string, unknown>) : null;
     const docEl = doc && doc.documentElement && typeof doc.documentElement === "object" ? (doc.documentElement as Record<string, unknown>) : null;
     const bodyEl = doc && doc.body && typeof doc.body === "object" ? (doc.body as Record<string, unknown>) : null;
-    for (const host of [target, doc, docEl, bodyEl]) {
-      if (!host) continue;
+    const clearHostProps = (host: Record<string, unknown>) => {
       for (let i = 0; i < allResettableHandlerProps.length; i++) {
         const prop = allResettableHandlerProps[i];
         try {
@@ -2628,6 +2697,19 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         } catch {
           /* ignore non-writable handler slot */
         }
+      }
+    };
+    for (const host of [target, doc, docEl, bodyEl]) {
+      if (!host) continue;
+      clearHostProps(host);
+    }
+    if (doc) {
+      try {
+        if ("adoptedStyleSheets" in doc && Array.isArray(doc.adoptedStyleSheets) && doc.adoptedStyleSheets.length > 0) {
+          doc.adoptedStyleSheets = [];
+        }
+      } catch {
+        /* ignore non-writable adoptedStyleSheets */
       }
     }
     if (doc && origDocGetAnimations) {
@@ -2647,7 +2729,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       }
     }
     if (pruneAddedDomNodes && doc && nodeFirstChildGet && nodeNextSiblingGet && nodeRemoveChild) {
-      for (const container of [doc.head, doc.body]) {
+      for (const container of [doc.documentElement, doc.head, doc.body]) {
         if (!container || typeof container !== "object") continue;
         // Only prune containers whose initial baseline was completely captured.
         if (!(_ReflectApply(_WeakSetHas, capturedDomContainers, [container]) as boolean)) continue;
@@ -2670,6 +2752,8 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
             } catch {
               /* ignore */
             }
+          } else {
+            clearHostProps(child as Record<string, unknown>);
           }
           child = next;
         }

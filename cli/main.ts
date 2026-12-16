@@ -716,15 +716,24 @@ async function run(argv: string[]): Promise<number> {
       const keyFile = str(flags, "key-file") ? needFile(str(flags, "key-file"), "--key-file") : undefined;
       const maxSeconds = num(flags, "max-seconds") ?? 600;
       if (!(maxSeconds > 0)) throw new ArgError("--max-seconds must be positive");
-      const audio = decodeAudioFile(file);
-      const dur = audio.channels[0].length / audio.sampleRate;
-      const clips: Clip[] = [{ label: "A", description: `the track${dur > maxSeconds ? ` (first ${maxSeconds} s)` : ""}`, ...encodeClip(audio.channels, audio.sampleRate, maxSeconds) }];
+      const totalPcmBudget = maxDecodedBytes();
+      const clips: Clip[] = [];
+      let dur: number;
+      {
+        const audio = decodeAudioFile(file, { maxBytes: totalPcmBudget });
+        dur = audio.channels[0].length / audio.sampleRate;
+        clips.push({ label: "A", description: `the track${dur > maxSeconds ? ` (first ${maxSeconds} s)` : ""}`, ...encodeClip(audio.channels, audio.sampleRate, maxSeconds) });
+        if (bool(flags, "with-phone") || focus === "phone") {
+          clips.push({ label: String.fromCharCode(65 + clips.length + (str(flags, "compare") ? 1 : 0)), description: `Clip A played through a simulated ${profile} speaker (mono, nothing below ~300 Hz, 2–4 kHz resonance, small-driver compression)`, ...phoneClip(audio.channels, audio.sampleRate, profile, maxSeconds) });
+        }
+      }
       if (str(flags, "compare")) {
         const other = needFile(str(flags, "compare"), "--compare file");
-        const b = decodeAudioFile(other);
-        clips.push({ label: "B", description: `another version to compare (${basename(other)})`, ...encodeClip(b.channels, b.sampleRate, maxSeconds) });
+        const b = decodeAudioFile(other, { maxBytes: totalPcmBudget });
+        const compareClip = { label: "B", description: `another version to compare (${basename(other)})`, ...encodeClip(b.channels, b.sampleRate, maxSeconds) };
+        if (clips.length === 2) clips.splice(1, 0, compareClip);
+        else clips.push(compareClip);
       }
-      if (bool(flags, "with-phone") || focus === "phone") clips.push({ label: String.fromCharCode(65 + clips.length), description: `Clip A played through a simulated ${profile} speaker (mono, nothing below ~300 Hz, 2–4 kHz resonance, small-driver compression)`, ...phoneClip(audio.channels, audio.sampleRate, profile, maxSeconds) });
       const report = await listen({ file, durationSec: Math.min(dur, maxSeconds), clips, brief: str(flags, "brief"), focus, model: str(flags, "model"), via, keyFile, log });
       if (str(flags, "save")) writeOutputFileAtomic(resolve(str(flags, "save")!), `# Listening notes: ${basename(file)} (${report.model} via ${report.via})\n\n${formatListen(report)}\n`);
       out(json, report, () => formatListen(report));

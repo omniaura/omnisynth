@@ -2484,3 +2484,102 @@ test("Pass 43: Hydra rejects GLSL backslash line-continuations/NUL inside commen
   assert.match(hydraMainSrc, /sealWebglPrototypes\(hostGl\);/);
   assert.match(hydraMainSrc, /pruneAddedDomNodes:\s*true/);
 });
+
+test("Pass 44: Hydra blocks s0.init NDArray/mipmap/cyclic-array OOM, GLSL builtin fan-out, o0.draw leaks, mouse.enabled detach, synthetic webglcontextlost, and CLI analyze/listen bounds", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { pathToFileURL } = await import("node:url");
+  const { spawnSync } = await import("node:child_process");
+  const ROOT = process.cwd();
+
+  const hardeningUrl = pathToFileURL(join(ROOT, "hydra/hardening.ts")).href;
+  const childScript = `
+    import assert from "node:assert/strict";
+    import { hardenHydraRuntime } from ${JSON.stringify(hardeningUrl)};
+
+    // Build minimal Hydra fixture with non-configurable mouse.enabled (matching real hydra-synth/src/lib/mouse.js).
+    let listenersDetached = false;
+    const rawMods = { shift: false, control: false, alt: false, meta: false };
+    const realMouse = { element: {} };
+    Object.defineProperties(realMouse, {
+      enabled: { get: () => !listenersDetached, set: (v) => { if (!v) listenersDetached = true; }, enumerable: true },
+      x: { get: () => 42, enumerable: true },
+      y: { get: () => 84, enumerable: true },
+      buttons: { get: () => 0, enumerable: true },
+      mods: { get: () => rawMods, enumerable: true },
+    });
+
+    class FakeSource {
+      init() {}
+      clear() {}
+      tick() {}
+      getTexture() { return {}; }
+    }
+    class FakeOutput {
+      constructor() {
+        this.draw = () => {};
+        this.regl = () => (() => {});
+        this.uniforms = {};
+      }
+      render(passes) { this.draw = this.regl(passes); }
+      tick() {}
+      resize() {}
+      getCurrent() { return {}; }
+      getTexture() { return {}; }
+    }
+    const sources = Array.from({ length: 4 }, () => Object.assign(new FakeSource(), {
+      regl: { texture: () => ({ destroy() {} }) },
+    }));
+    const outputs = Array.from({ length: 4 }, () => new FakeOutput());
+    const gen = {
+      glslTransforms: {},
+      generators: {},
+      setFunction(cfg) { this.glslTransforms[cfg.name] = cfg; },
+      _addMethod() {},
+    };
+    const synth = {
+      mouse: realMouse,
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      setFunction(cfg) { gen.setFunction(cfg); },
+      render() {},
+      hush() {},
+    };
+    const hydra = { generator: gen, synth, tick() {}, s: sources, o: outputs };
+    hardenHydraRuntime(hydra, synth);
+
+    // 1. s0.init() rejects NDArray-like descriptors, cyclic arrays, and params.mipmap.
+    assert.throws(() => sources[0].init({ src: { data: [0], shape: [4096, 4096, 4], stride: [0, 0, 0] } }), /NDArray|mipmap/);
+    const cyclic = [];
+    cyclic[0] = cyclic;
+    assert.throws(() => sources[0].init({ src: cyclic }), /canvas|TypedArray/);
+    assert.throws(() => sources[0].init({ src: null }, { mipmap: [{ data: [0], shape: [16, 16, 4] }] }), /parameter "mipmap" is not allowed/);
+
+    // 2. o0.draw getter is hidden outside tickFrame (hostOutputResourceDepth <= 0).
+    assert.equal(outputs[0].draw, undefined, "o0.draw must not expose raw REGLCommand to untrusted sketches");
+
+    // 3. Built-in GLSL fan-out (_noise / voronoi) is bounded in setFunction().
+    const heavyNoise = Array.from({ length: 20 }, () => "_noise(vec3(st, 0.0))").join(" + ");
+    assert.throws(() => synth.setFunction({ name: "heavyFn", type: "src", glsl: "return vec4(" + heavyNoise + ", 0.0, 0.0, 1.0);" }), /operation cost exceeds limit/);
+    synth.setFunction({ name: "mildFn", type: "src", glsl: "return vec4(_noise(vec3(st, 0.0)), 0.0, 0.0, 1.0);" });
+
+    // 4. synth.mouse facade prevents mouse.enabled = false from detaching listeners and freezes mods.
+    synth.mouse.enabled = false;
+    assert.equal(listenersDetached, false, "mouse.enabled = false must not detach host listeners");
+    assert.equal(synth.mouse.x, 42);
+    assert.equal(synth.mouse.y, 84);
+    assert.equal(Object.isFrozen(synth.mouse.mods), true);
+    assert.equal("element" in synth.mouse, false);
+    console.log("HYDRA_PASS44_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", childScript], { encoding: "utf8", timeout: 15000 });
+  assert.equal(run.status, 0, `Hydra Pass 44 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS44_OK/);
+
+  const hydraMainSrc = readFileSync(join(ROOT, "hydra/main.ts"), "utf8");
+  assert.match(hydraMainSrc, /type === "webglcontextlost" \|\| type === "webglcontextrestored"/);
+  assert.match(hydraMainSrc, /restoreHydraSurface\(\)/);
+
+  const analyzeSrc = readFileSync(join(ROOT, "cli/analyze.ts"), "utf8");
+  assert.match(analyzeSrc, /"-map_metadata", "-1"/);
+  assert.match(analyzeSrc, /"-t", \(\(capFrames \+ 1\) \/ ANALYSIS_RATE\)\.toFixed\(6\), "-fs", String\(byteLimit \+ 65536\)/);
+});

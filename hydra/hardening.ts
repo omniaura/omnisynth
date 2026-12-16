@@ -49,6 +49,43 @@ const _isFinite = Number.isFinite;
 
 const HYDRA_BLOCKED_GLSL_LOOP_WORDS = new _Set(["for", "while", "do"]);
 const MAX_HYDRA_CUSTOM_CALL_WEIGHT = 32;
+const MAX_HYDRA_CUSTOM_BUILTIN_COST = 96;
+const MAX_HYDRA_RENDER_SHADER_COST = 4096;
+// Static per-invocation cost weights for expensive built-in GLSL helpers (Hydra's 3D simplex
+// `_noise`, nested-loop `voronoi`, texture fetches, and transcendental math) so loop-free
+// custom functions cannot fan out millions of heavy operations per pixel per frame.
+const HYDRA_BUILTIN_GLSL_COSTS = new _Map<string, number>([
+  ["voronoi", 24],
+  ["_noise", 16],
+  ["noise", 16],
+  ["texture2D", 4],
+  ["texture", 4],
+  ["pow", 2],
+  ["sin", 1],
+  ["cos", 1],
+  ["tan", 1],
+  ["atan", 2],
+  ["exp", 2],
+  ["log", 2],
+  ["sqrt", 1],
+  ["inversesqrt", 1],
+]);
+
+const ALLOWED_HYDRA_SOURCE_INIT_PARAMS = new _Set<string>([
+  "min",
+  "mag",
+  "wrapS",
+  "wrapT",
+  "wrap",
+  "flipY",
+  "premultiplyAlpha",
+  "format",
+  "type",
+  "width",
+  "height",
+]);
+const MAX_HYDRA_SOURCE_DIM = 4096;
+const MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES = 64 * 1024 * 1024;
 
 function assertSafeHydraGlsl(
   glsl: unknown,
@@ -425,10 +462,38 @@ export function hardenHydraRuntime(
     lockExistingMethod(synth, "stats");
   }
 
-  // Lock `synth.mouse` (`x`, `y`) behind private numeric slots so untrusted sketches cannot
-  // install persistent getters/setters that execute on every mousemove across `resetSketch()`.
+  // Lock `synth.mouse` (`x`, `y`, `enabled`, `element`, `mods`) so untrusted sketches cannot
+  // install persistent getters/setters, disable Hydra's mouse listeners across resets, mutate
+  // `mouse.mods`, or hijack `mouse.element`.
   const mouseObj = synth.mouse;
   if (mouseObj && typeof mouseObj === "object") {
+    const mouseRec = mouseObj as Record<string, unknown>;
+    const rawMods = mouseRec.mods;
+    if (rawMods && typeof rawMods === "object") {
+      try {
+        _ObjectFreeze(rawMods);
+      } catch {
+        /* ignore */
+      }
+    }
+    const enabledDesc = _ObjectGetOwnPropertyDescriptor(mouseObj, "enabled");
+    const hasNonConfigurableEnabledSetter = Boolean(
+      enabledDesc && enabledDesc.configurable === false && typeof enabledDesc.set === "function",
+    );
+    if (enabledDesc && enabledDesc.configurable !== false) {
+      const origEnabledGet = enabledDesc.get;
+      _ObjectDefineProperty(mouseObj, "enabled", {
+        configurable: false,
+        enumerable: enabledDesc.enumerable ?? true,
+        get() {
+          return origEnabledGet ? _ReflectApply(origEnabledGet, mouseObj, []) : true;
+        },
+        set() {
+          /* ignore untrusted attempts to detach host mouse listeners */
+        },
+      });
+    }
+    lockExistingMethod(mouseObj, "element");
     let mouseX = typeof (mouseObj as { x?: unknown }).x === "number" ? (mouseObj as { x: number }).x : 0;
     let mouseY = typeof (mouseObj as { y?: unknown }).y === "number" ? (mouseObj as { y: number }).y : 0;
     for (const [axis, getVal, setVal] of [
@@ -449,7 +514,77 @@ export function hardenHydraRuntime(
       }
     }
     _ObjectPreventExtensions(mouseObj);
-    lockExistingMethod(synth, "mouse");
+    if (hasNonConfigurableEnabledSetter) {
+      // `hydra-synth`'s `mouse.js` defines `enabled` as a non-configurable accessor whose setter
+      // detaches DOM mouse/key listeners permanently (`mouse.enabled = false`). Replace `synth.mouse`
+      // with a locked read-only facade backed by `mouseObj` so live `x`/`y`/`buttons`/`mods` stay
+      // readable while `enabled` and `element` cannot be tampered with across sketches.
+      const xDesc = _ObjectGetOwnPropertyDescriptor(mouseObj, "x");
+      const yDesc = _ObjectGetOwnPropertyDescriptor(mouseObj, "y");
+      const buttonsDesc = _ObjectGetOwnPropertyDescriptor(mouseObj, "buttons");
+      const modsDesc = _ObjectGetOwnPropertyDescriptor(mouseObj, "mods");
+      const safeMouse: Record<string, unknown> = {};
+      _ObjectDefineProperty(safeMouse, "x", {
+        configurable: false,
+        enumerable: true,
+        get: () => {
+          const v = xDesc?.get ? _ReflectApply(xDesc.get, mouseObj, []) : mouseRec.x;
+          return typeof v === "number" && _isFinite(v) ? v : 0;
+        },
+      });
+      _ObjectDefineProperty(safeMouse, "y", {
+        configurable: false,
+        enumerable: true,
+        get: () => {
+          const v = yDesc?.get ? _ReflectApply(yDesc.get, mouseObj, []) : mouseRec.y;
+          return typeof v === "number" && _isFinite(v) ? v : 0;
+        },
+      });
+      _ObjectDefineProperty(safeMouse, "buttons", {
+        configurable: false,
+        enumerable: true,
+        get: () => {
+          const v = buttonsDesc?.get ? _ReflectApply(buttonsDesc.get, mouseObj, []) : mouseRec.buttons;
+          return typeof v === "number" && _isFinite(v) ? v : 0;
+        },
+      });
+      _ObjectDefineProperty(safeMouse, "enabled", {
+        configurable: false,
+        enumerable: true,
+        get: () => true,
+        set: () => {
+          /* ignore untrusted attempts to detach host mouse listeners */
+        },
+      });
+      _ObjectDefineProperty(safeMouse, "mods", {
+        configurable: false,
+        enumerable: true,
+        get: () => {
+          const m = (modsDesc?.get ? _ReflectApply(modsDesc.get, mouseObj, []) : mouseRec.mods) as
+            | Record<string, unknown>
+            | null
+            | undefined;
+          return _ObjectFreeze({
+            shift: Boolean(m?.shift),
+            control: Boolean(m?.control),
+            alt: Boolean(m?.alt),
+            meta: Boolean(m?.meta),
+          });
+        },
+      });
+      _ObjectPreventExtensions(safeMouse);
+      const synthMouseDesc = _ObjectGetOwnPropertyDescriptor(synth, "mouse");
+      if (!synthMouseDesc || synthMouseDesc.configurable !== false) {
+        _ObjectDefineProperty(synth, "mouse", {
+          value: safeMouse,
+          writable: false,
+          configurable: false,
+          enumerable: synthMouseDesc?.enumerable ?? true,
+        });
+      }
+    } else {
+      lockExistingMethod(synth, "mouse");
+    }
   }
 
   // Lock scalar Hydra runtime properties (`time`, `speed`, `bpm`, `width`, `height`, `fps`) behind
@@ -817,13 +952,60 @@ export function hardenHydraRuntime(
             const srcVal = hasSrc ? optsRec.src : undefined;
             const hasDynamic = "dynamic" in optsRec;
             const dynamicVal = hasDynamic ? Boolean(optsRec.dynamic) : undefined;
+            if (hasSrc && srcVal !== null && srcVal !== undefined) {
+              // Reject JS arrays (cyclic RectArray causes infinite loop in regl/lib/util/flatten.js)
+              // and NDArray-like descriptors ({ data, shape, stride }) that allocate up to 256 MiB
+              // per mipmap level in regl's pre-GL pool before graphics-budget WebGL guards execute.
+              if (_isArray(srcVal) || typeof srcVal !== "object") {
+                throw new _TypeError("Hydra source.init() src must be a canvas, image, video, ImageBitmap, ImageData, or bounded TypedArray.");
+              }
+              if (_isArrayBufferView(srcVal)) {
+                if (srcVal.byteLength > MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES) {
+                  throw new _RangeError("Hydra source.init() TypedArray exceeds maximum texture byte limit.");
+                }
+              } else {
+                const srcRec = srcVal as Record<string, unknown>;
+                if ("data" in srcRec || "shape" in srcRec || "stride" in srcRec || "mipmap" in srcRec) {
+                  throw new _TypeError("Hydra source.init() does not allow NDArray/mipmap descriptors.");
+                }
+                const inBrowserDom = typeof HTMLCanvasElement === "function";
+                if (inBrowserDom) {
+                  const isAllowedElement =
+                    srcVal instanceof HTMLCanvasElement ||
+                    (typeof OffscreenCanvas === "function" && srcVal instanceof OffscreenCanvas) ||
+                    (typeof ImageBitmap === "function" && srcVal instanceof ImageBitmap) ||
+                    (typeof HTMLImageElement === "function" && srcVal instanceof HTMLImageElement) ||
+                    (typeof HTMLVideoElement === "function" && srcVal instanceof HTMLVideoElement) ||
+                    (typeof ImageData === "function" && srcVal instanceof ImageData);
+                  if (!isAllowedElement) {
+                    throw new _TypeError("Hydra source.init() src must be a valid media/canvas/ImageData element or bounded TypedArray.");
+                  }
+                }
+              }
+            }
             const cleanParams: Record<string, unknown> = {};
-            if (params && typeof params === "object" && !_isArray(params)) {
+            if (params !== undefined && params !== null) {
+              if (typeof params !== "object" || _isArray(params)) {
+                throw new _TypeError("Hydra source.init() params must be a plain object.");
+              }
               const pKeys = _ObjectKeys(params as Record<string, unknown>);
               for (let pi = 0; pi < pKeys.length; pi++) {
                 const pk = pKeys[pi];
-                if (_ReflectApply(_SetHas, UNSAFE_HYDRA_KEYS, [pk]) as boolean) continue;
-                cleanParams[pk] = (params as Record<string, unknown>)[pk];
+                if (!(_ReflectApply(_SetHas, ALLOWED_HYDRA_SOURCE_INIT_PARAMS, [pk]) as boolean)) {
+                  throw new _TypeError(`Hydra source.init() parameter "${pk}" is not allowed in this sandboxed frame.`);
+                }
+                const pv = (params as Record<string, unknown>)[pk];
+                if (pk === "width" || pk === "height") {
+                  const dim = _Number(pv);
+                  if (!_isFinite(dim) || dim < 1 || dim > MAX_HYDRA_SOURCE_DIM || dim % 1 !== 0) {
+                    throw new _RangeError(`Hydra source.init() ${pk} must be an integer between 1 and ${MAX_HYDRA_SOURCE_DIM}.`);
+                  }
+                  cleanParams[pk] = dim;
+                } else if (typeof pv === "string" || typeof pv === "number" || typeof pv === "boolean") {
+                  cleanParams[pk] = pv;
+                } else {
+                  throw new _TypeError(`Hydra source.init() parameter "${pk}" must be a primitive value.`);
+                }
               }
             }
             if (hasSrc) {
@@ -1093,6 +1275,7 @@ export function hardenHydraRuntime(
         configurable: false,
         enumerable: true,
         get(this: object) {
+          if (hostOutputResourceDepth <= 0) return undefined;
           return _ReflectApply(_WeakMapGet, outputDrawFns, [this]);
         },
         set(this: object, fn: unknown) {
@@ -1253,6 +1436,10 @@ export function hardenHydraRuntime(
     }
     throw new _TypeError("Hydra output.render() uniform value is not allowed in this sandboxed frame.");
   };
+  const registeredCustomFns = new _Set<string>();
+  const customFnCallCounts = new _Map<string, Map<string, number>>();
+  const customFnExpandedCost = new _Map<string, number>();
+
   let wrappedOutRender: ((this: object, passes: unknown) => unknown) | null = null;
   if (outputProto && outputProto !== Object.prototype) {
     lockDisabledMethod(outputProto, "init");
@@ -1278,12 +1465,33 @@ export function hardenHydraRuntime(
             throw new _TypeError("Hydra output.render() pass must be an object.");
           }
           const passRec = rawPass as Record<string, unknown>;
+          const passCalls = new _Map<string, number>();
           const frag = assertSafeHydraGlsl(
             passRec.frag,
             "Hydra output.render() shader",
             MAX_HYDRA_RENDER_GLSL_CHARS,
-            { allowLoops: true, requireBalancedBody: true },
+            { allowLoops: true, requireBalancedBody: true, callCounts: passCalls },
           );
+          // Bound aggregate per-pixel GPU cost across all built-in and expanded custom GLSL calls
+          // so chained custom transforms cannot fan out millions of `_noise`/`voronoi` evaluations.
+          let totalRenderCost = 0;
+          const pIter = _ReflectApply(_MapEntries, passCalls, []) as IterableIterator<[string, number]>;
+          for (;;) {
+            const pStep = _ReflectApply(_MapIterNext, pIter, []) as IteratorResult<[string, number]>;
+            if (pStep.done) break;
+            const [callee, mult] = pStep.value;
+            const unitCost = _ReflectApply(_MapHas, customFnExpandedCost, [callee])
+              ? (_ReflectApply(_MapGet, customFnExpandedCost, [callee]) as number)
+              : ((_ReflectApply(_MapGet, HYDRA_BUILTIN_GLSL_COSTS, [callee]) as number | undefined) ?? 0);
+            if (unitCost > 0) {
+              totalRenderCost += mult * unitCost;
+              if (totalRenderCost > MAX_HYDRA_RENDER_SHADER_COST) {
+                throw new _RangeError(
+                  `Hydra output.render() shader complexity exceeds per-pixel safety limit (${MAX_HYDRA_RENDER_SHADER_COST}).`,
+                );
+              }
+            }
+          }
           const cleanUniforms: Record<string, unknown> = {};
           const rawUniforms = passRec.uniforms;
           if (rawUniforms !== undefined && rawUniforms !== null) {
@@ -1944,13 +2152,12 @@ export function hardenHydraRuntime(
   // Wrap synth.setFunction AND the underlying GeneratorFactory (`solid().synth`) so untrusted
   // sketches cannot bypass setFunction validation, overwrite built-in/reserved/inherited methods,
   // invoke `_addMethod`/`init` directly, or inject arbitrary GLSL.
-  const registeredCustomFns = new _Set<string>();
-  const customFnCallCounts = new _Map<string, Map<string, number>>();
-  const assertSafeCustomCallGraph = (candidateName: string, candidateCalls: Map<string, number>): void => {
+  const assertSafeCustomCallGraph = (candidateName: string, candidateCalls: Map<string, number>): Map<string, number> => {
     if (_ReflectApply(_MapHas, candidateCalls, [candidateName]) as boolean) {
       throw new _Error(`Hydra setFunction() glsl cannot recursively call itself (${candidateName}).`);
     }
-    const memo = new _Map<string, number>();
+    const memoWeight = new _Map<string, number>();
+    const memoCost = new _Map<string, number>();
     const visiting = new _Set<string>();
     const hasCustomFn = (fnName: string): boolean =>
       fnName === candidateName || (_ReflectApply(_SetHas, registeredCustomFns, [fnName]) as boolean);
@@ -1958,14 +2165,18 @@ export function hardenHydraRuntime(
       fnName === candidateName
         ? candidateCalls
         : (_ReflectApply(_MapGet, customFnCallCounts, [fnName]) as Map<string, number> | undefined);
-    const evalWeight = (fnName: string): number => {
+    const evalMetrics = (fnName: string): { weight: number; cost: number } => {
       if (_ReflectApply(_SetHas, visiting, [fnName]) as boolean) {
         throw new _Error(`Hydra setFunction() glsl contains cyclic custom function calls involving "${fnName}".`);
       }
-      const cached = _ReflectApply(_MapGet, memo, [fnName]) as number | undefined;
-      if (cached !== undefined) return cached;
+      const cachedWeight = _ReflectApply(_MapGet, memoWeight, [fnName]) as number | undefined;
+      const cachedCost = _ReflectApply(_MapGet, memoCost, [fnName]) as number | undefined;
+      if (cachedWeight !== undefined && cachedCost !== undefined) {
+        return { weight: cachedWeight, cost: cachedCost };
+      }
       _ReflectApply(_SetAdd, visiting, [fnName]);
       let weight = 1;
+      let cost = 1;
       const calls = getCalls(fnName);
       if (calls) {
         const iter = _ReflectApply(_MapEntries, calls, []) as IterableIterator<[string, number]>;
@@ -1973,28 +2184,41 @@ export function hardenHydraRuntime(
           const step = _ReflectApply(_MapIterNext, iter, []) as IteratorResult<[string, number]>;
           if (step.done) break;
           const [callee, mult] = step.value;
-          if (!hasCustomFn(callee)) continue;
-          const subWeight = evalWeight(callee);
-          weight += mult * subWeight;
+          if (hasCustomFn(callee)) {
+            const sub = evalMetrics(callee);
+            weight += mult * sub.weight;
+            cost += mult * sub.cost;
+          } else {
+            const builtinCost = (_ReflectApply(_MapGet, HYDRA_BUILTIN_GLSL_COSTS, [callee]) as number | undefined) ?? 0;
+            cost += mult * builtinCost;
+          }
           if (weight > MAX_HYDRA_CUSTOM_CALL_WEIGHT) {
             _ReflectApply(_SetDelete, visiting, [fnName]);
             throw new _RangeError(
               `Hydra setFunction() custom GLSL call-graph expansion exceeds limit (${MAX_HYDRA_CUSTOM_CALL_WEIGHT}).`,
             );
           }
+          if (cost > MAX_HYDRA_CUSTOM_BUILTIN_COST) {
+            _ReflectApply(_SetDelete, visiting, [fnName]);
+            throw new _RangeError(
+              `Hydra setFunction() GLSL operation cost exceeds limit (${MAX_HYDRA_CUSTOM_BUILTIN_COST}).`,
+            );
+          }
         }
       }
       _ReflectApply(_SetDelete, visiting, [fnName]);
-      _ReflectApply(_MapSet, memo, [fnName, weight]);
-      return weight;
+      _ReflectApply(_MapSet, memoWeight, [fnName, weight]);
+      _ReflectApply(_MapSet, memoCost, [fnName, cost]);
+      return { weight, cost };
     };
-    evalWeight(candidateName);
+    evalMetrics(candidateName);
     const regIter = _ReflectApply(_SetValues, registeredCustomFns, []) as IterableIterator<string>;
     for (;;) {
       const step = _ReflectApply(_SetIterNext, regIter, []) as IteratorResult<string>;
       if (step.done) break;
-      evalWeight(step.value);
+      evalMetrics(step.value);
     }
+    return memoCost;
   };
   const origSetFunction = synth.setFunction;
   if (typeof origSetFunction === "function") {
@@ -2131,7 +2355,7 @@ export function hardenHydraRuntime(
         requireBalancedBody: true,
         callCounts: candidateCalls,
       });
-      assertSafeCustomCallGraph(name, candidateCalls);
+      const updatedCosts = assertSafeCustomCallGraph(name, candidateCalls);
       const cleanInputs: Array<Record<string, unknown>> = [];
       if (rawInputs !== undefined) {
         if (!_isArray(rawInputs) || rawInputs.length > MAX_HYDRA_FUNCTION_INPUTS) {
@@ -2207,6 +2431,12 @@ export function hardenHydraRuntime(
       }
       _ReflectApply(_SetAdd, registeredCustomFns, [name]);
       _ReflectApply(_MapSet, customFnCallCounts, [name, candidateCalls]);
+      const costIter = _ReflectApply(_MapEntries, updatedCosts, []) as IterableIterator<[string, number]>;
+      for (;;) {
+        const cStep = _ReflectApply(_MapIterNext, costIter, []) as IteratorResult<[string, number]>;
+        if (cStep.done) break;
+        _ReflectApply(_MapSet, customFnExpandedCost, [cStep.value[0], cStep.value[1]]);
+      }
       return res;
     };
     _ObjectDefineProperty(synth, "setFunction", {
@@ -2470,6 +2700,7 @@ export function hardenHydraRuntime(
     }
     _ReflectApply(_SetClear, registeredCustomFns, []);
     _ReflectApply(_MapClear, customFnCallCounts, []);
+    _ReflectApply(_MapClear, customFnExpandedCost, []);
     customTrustedTransforms = new _WeakSet<object>();
     synthSpeed = 1;
     synthBpm = 30;

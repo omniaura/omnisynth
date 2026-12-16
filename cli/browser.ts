@@ -368,6 +368,8 @@ export function initScript(seed: number): string {
   // Block child-frame creation (about:blank iframes regain unpatched realms), DOM insertion of <link>
   // resource hints (dns-prefetch/preconnect bypass CSP and route() interception), and raw HTML injection APIs.
   const BLOCKED_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe"]);
+  const BLOCKED_SVG_TAGS = new Set(["use", "filter", "foreignobject", "set", "animate", "animatetransform", "animatemotion", "animatecolor"]);
+  const SVG_NS_URI = "http://www.w3.org/2000/svg";
   const BLOCKED_INSERT_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe", "link"]);
   const BLOCKED_SEL = "iframe,frame,object,embed,portal,fencedframe,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,LINK";
   const isBlockedTag = (name) => {
@@ -375,6 +377,14 @@ export function initScript(seed: number): string {
     const colon = _reflectApply(_lastIndexOf, lower, [":"]);
     const local = colon >= 0 ? _reflectApply(_slice, lower, [colon + 1]) : lower;
     return _reflectApply(_setHas, BLOCKED_TAGS, [local]);
+  };
+  const isBlockedSvgTag = (ns, name) => {
+    if (ns !== SVG_NS_URI) return false;
+    const lower = _reflectApply(_toLower, name, []);
+    const colon = _reflectApply(_lastIndexOf, lower, [":"]);
+    const local = colon >= 0 ? _reflectApply(_slice, lower, [colon + 1]) : lower;
+    if (_reflectApply(_setHas, BLOCKED_SVG_TAGS, [local])) return true;
+    return local.length > 2 && _reflectApply(_slice, local, [0, 2]) === "fe";
   };
   const isBlockedInsertTag = (name) => {
     const lower = _reflectApply(_toLower, name, []);
@@ -465,7 +475,7 @@ export function initScript(seed: number): string {
         value(ns, qualifiedName, options) {
           const nsStr = ns == null ? null : _String(ns);
           const nameStr = _String(qualifiedName);
-          if (isBlockedTag(nameStr)) throw new Error("Creating <" + nameStr + "> elements is disabled in the render host.");
+          if (isBlockedTag(nameStr) || isBlockedSvgTag(nsStr, nameStr)) throw new Error("Creating <" + nameStr + "> elements is disabled in the render host.");
           return options === undefined ? _reflectApply(origCreateElementNS, this, [nsStr, nameStr]) : _reflectApply(origCreateElementNS, this, [nsStr, nameStr, options]);
         },
       });
@@ -482,7 +492,7 @@ export function initScript(seed: number): string {
         value(ns, qualifiedName, doctype) {
           const nsStr = ns == null ? null : _String(ns);
           const nameStr = qualifiedName == null ? null : _String(qualifiedName);
-          if (nameStr && isBlockedTag(nameStr)) throw new Error("Creating <" + nameStr + "> elements is disabled in the render host.");
+          if (nameStr && (isBlockedTag(nameStr) || isBlockedSvgTag(nsStr, nameStr))) throw new Error("Creating <" + nameStr + "> elements is disabled in the render host.");
           return arguments.length >= 3 ? _reflectApply(origCreateDoc, this, [nsStr, nameStr, doctype]) : _reflectApply(origCreateDoc, this, [nsStr, nameStr]);
         },
       });

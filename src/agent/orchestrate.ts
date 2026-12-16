@@ -146,6 +146,7 @@ export async function orchestrate(opts: {
   let noToolTurns = 0;
   /** A tool that edits the song succeeded this run; prose alone no longer ends it without `done`. */
   let changedSong = false;
+  let feedbackOpenedThisRun = false;
 
   for (let turn = 0; turn < maxTurns; turn++) {
     if (handle.cancelled) throw new Error("cancelled");
@@ -215,7 +216,7 @@ export async function orchestrate(opts: {
         const result = opts.allowHistory === false
           ? "Error: This tool is unavailable in an external song job."
           : "Error: Unknown tool.";
-        onEvent({ type: "tool_call", text: describeCall(name, args), tool: name, args });
+        onEvent({ type: "tool_call", text: describeCall(name, args), tool: name });
         onEvent({ type: "tool_result", text: result, tool: name, ok: false });
         messages.push({ role: "tool", tool_call_id: call.id, name, content: result });
         checkpoint();
@@ -223,13 +224,22 @@ export async function orchestrate(opts: {
         continue;
       }
       const args = parseArgs(call);
-      onEvent({ type: "tool_call", text: describeCall(name, args), tool: name, args });
+      onEvent({ type: "tool_call", text: describeCall(name, args), tool: name });
       let result: string;
       let ok = true;
       try {
-        result = "__parse_error" in args ? `Error: arguments were not valid JSON: ${String(args.__parse_error).slice(0, 200)}`
-          : name === feedback.definition.function.name ? feedback.execute(args)
-          : await executeTool(name, args, opts.ctx);
+        if ("__parse_error" in args) {
+          result = `Error: arguments were not valid JSON: ${String(args.__parse_error).slice(0, 200)}`;
+        } else if (name === feedback.definition.function.name) {
+          if (feedbackOpenedThisRun) {
+            result = "Error: Feedback form was already opened during this run.";
+          } else {
+            result = feedback.execute(args);
+            feedbackOpenedThisRun = true;
+          }
+        } else {
+          result = await executeTool(name, args, opts.ctx);
+        }
         ok = !result.startsWith("Error");
       } catch (err) {
         result = `Error: ${errorMessage(err)}`;
@@ -258,43 +268,48 @@ export async function orchestrate(opts: {
   return "Reached the turn limit; the song may be incomplete.";
 }
 
+const MAX_DESCRIBE_CALL_CHARS = 400;
+
 export function describeCall(name: string, args: Record<string, unknown>): string {
-  switch (name) {
-    case "add_track":
-      return `add_track ${args.id} · ${args.instrument}`;
-    case "update_track":
-      return `update_track ${args.id}${args.instrument ? ` → ${args.instrument}` : ""}`;
-    case "create_patch":
-      return `create_patch ${args.id} (${args.type})`;
-    case "set_bpm":
-      return `set_bpm ${args.bpm}`;
-    case "set_key":
-      return `set_key ${args.key} ${args.scale}`;
-    case "create_section":
-      return `create_section ${args.id} · ${args.bars} bars`;
-    case "set_section_pattern":
-      return `set_section_pattern ${args.section_id}/${args.track_id}`;
-    case "set_arrangement":
-      return `set_arrangement ${typeof args.sections === "string" ? args.sections : JSON.stringify(args.sections)}`;
-    case "mutate_pattern":
-      return `mutate_pattern ${args.track_id} · ${args.mutation}`;
-    case "generate_pattern":
-      return `generate_pattern ${args.type}`;
-    case "set_visuals":
-      return `set_visuals${args.note ? ` · ${args.note}` : ""}`;
-    case "add_modulation":
-      return `add_modulation ${args.id} → ${args.target}`;
-    case "automate_param":
-      return `automate ${args.path} ${args.from}→${args.to} /${args.bars}b`;
-    case "set_param":
-      return `set_param ${args.path} = ${args.value}`;
-    case "set_evolution":
-      return `set_evolution ${args.track_id}`;
-    case "set_track_fx":
-      return `set_track_fx ${args.id}`;
-    case "set_master_fx":
-      return "set_master_fx";
-    default:
-      return name;
-  }
+  const raw = (() => {
+    switch (name) {
+      case "add_track":
+        return `add_track ${args.id} · ${args.instrument}`;
+      case "update_track":
+        return `update_track ${args.id}${args.instrument ? ` → ${args.instrument}` : ""}`;
+      case "create_patch":
+        return `create_patch ${args.id} (${args.type})`;
+      case "set_bpm":
+        return `set_bpm ${args.bpm}`;
+      case "set_key":
+        return `set_key ${args.key} ${args.scale}`;
+      case "create_section":
+        return `create_section ${args.id} · ${args.bars} bars`;
+      case "set_section_pattern":
+        return `set_section_pattern ${args.section_id}/${args.track_id}`;
+      case "set_arrangement":
+        return `set_arrangement ${typeof args.sections === "string" ? args.sections.slice(0, MAX_DESCRIBE_CALL_CHARS) : JSON.stringify(args.sections)?.slice(0, MAX_DESCRIBE_CALL_CHARS)}`;
+      case "mutate_pattern":
+        return `mutate_pattern ${args.track_id} · ${args.mutation}`;
+      case "generate_pattern":
+        return `generate_pattern ${args.type}`;
+      case "set_visuals":
+        return `set_visuals${args.note ? ` · ${args.note}` : ""}`;
+      case "add_modulation":
+        return `add_modulation ${args.id} → ${args.target}`;
+      case "automate_param":
+        return `automate ${args.path} ${args.from}→${args.to} /${args.bars}b`;
+      case "set_param":
+        return `set_param ${args.path} = ${args.value}`;
+      case "set_evolution":
+        return `set_evolution ${args.track_id}`;
+      case "set_track_fx":
+        return `set_track_fx ${args.id}`;
+      case "set_master_fx":
+        return "set_master_fx";
+      default:
+        return name;
+    }
+  })();
+  return raw.length > MAX_DESCRIBE_CALL_CHARS ? `${raw.slice(0, MAX_DESCRIBE_CALL_CHARS)}…` : raw;
 }

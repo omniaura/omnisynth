@@ -6,8 +6,7 @@ import { bridge } from "../agent/client";
 import { cancelRun, runGenerate, resolveModel } from "../lib/run";
 import type { Brief } from "../agent/perceive";
 import Microphone from "./Microphone";
-import Feedback from "./Feedback";
-import { showFeedback, setShowFeedback } from "../lib/feedback";
+import { setShowFeedback } from "../lib/feedback";
 import Conversation from "./Conversation";
 
 /**
@@ -187,7 +186,6 @@ export default function Composer() {
         <h2>Producer</h2>
         <div class="spacer" />
         <button class="btn-ghost small" onClick={() => setShowFeedback(true)}>Feedback</button>
-        <Show when={showFeedback()}><Feedback /></Show>
         <button class="btn-ghost small" onClick={() => store.setComposerOpen(false)} title="Hide">
           ›
         </button>

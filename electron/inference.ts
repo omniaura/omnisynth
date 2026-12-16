@@ -48,6 +48,16 @@ async function post(id: ProviderId, provider: Awaited<ReturnType<typeof resolveP
   }
 }
 
+async function readRedactedResponseText(res: Response, maxBytes: number, secret?: string): Promise<string> {
+  try {
+    return await readBoundedResponseText(res, maxBytes);
+  } catch (err) {
+    const wrapped = new Error(redactSecrets(errorMessage(err), secret));
+    if (err instanceof Error && err.name) wrapped.name = err.name;
+    throw wrapped;
+  }
+}
+
 export async function chat(req: ChatRequest): Promise<ChatResponse> {
   const { body, serialized } = buildBoundedChatBody(req);
   const controller = new AbortController();
@@ -66,13 +76,13 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
 
   try {
     let res = await post(req.provider, provider, serialized, controller.signal);
-    let text = await readBoundedResponseText(res, MAX_CHAT_RESPONSE_BYTES);
+    let text = await readRedactedResponseText(res, MAX_CHAT_RESPONSE_BYTES, provider.apiKey);
     // Retry once without sampling params when the model rejects them.
     if (res.status === 400 && /(?:temperature|top_p).{0,80}(?:unsupported|not supported|does not support|not allowed|unrecognized|unknown)|(?:unsupported|not supported|does not support|not allowed|unrecognized|unknown).{0,80}(?:temperature|top_p)/i.test(text) && "temperature" in body) {
       delete body.temperature;
       delete body.top_p;
       res = await post(req.provider, provider, JSON.stringify(body), controller.signal);
-      text = await readBoundedResponseText(res, MAX_CHAT_RESPONSE_BYTES);
+      text = await readRedactedResponseText(res, MAX_CHAT_RESPONSE_BYTES, provider.apiKey);
     }
     if (!res.ok) {
       let detail = text;
@@ -123,7 +133,7 @@ export async function listModels(providerId: ProviderId): Promise<ModelInfo[]> {
     throw new Error(`${providerId} /models failed: ${redactSecrets(errorMessage(err), provider.apiKey)}`);
   }
   if (!res.ok) throw new Error(`${providerId} /models: HTTP ${res.status}`);
-  const text = await readBoundedResponseText(res, MAX_MODELS_RESPONSE_BYTES);
+  const text = await readRedactedResponseText(res, MAX_MODELS_RESPONSE_BYTES, provider.apiKey);
   let data: unknown;
   try {
     data = JSON.parse(text);

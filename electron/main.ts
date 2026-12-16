@@ -59,6 +59,8 @@ const defaultUserData = app.getPath("userData");
 const qaUserData = process.env.OMNISYNTH_QA_USER_DATA_DIR;
 const qaConsentAllowed = Boolean(qaUserData && isDisposableQaProfileDir(qaUserData, defaultUserData));
 if (qaConsentAllowed) setQaCredentialsIsolated(true);
+// Keep isolated QA profiles off the real macOS Keychain (and avoid modal Keychain prompts on unsigned QA builds).
+if (qaConsentAllowed) app.commandLine.appendSwitch("use-mock-keychain");
 if (qaUserData) app.setPath("userData", qaUserData);
 
 // `OmniSynth --omnisynth-cli <args>` is the bundled `omnisynth` command
@@ -82,6 +84,14 @@ if (cliMode) {
       process.stderr.write(`omnisynth: could not start the bundled CLI at ${entry}: ${errorMessage(err)}\n`);
       app.exit(1);
     });
+}
+
+// Strip any user-supplied Chromium debugging switches on packaged or CLI launches before
+// conditionally re-enabling OMNISYNTH_QA_PORT only on verified disposable QA profiles.
+if (app.isPackaged || cliMode) {
+  app.commandLine.removeSwitch("remote-debugging-port");
+  app.commandLine.removeSwitch("remote-debugging-pipe");
+  app.commandLine.removeSwitch("remote-allow-origins");
 }
 
 // QA automation: OMNISYNTH_QA_PORT exposes the Chrome DevTools protocol so a
@@ -469,7 +479,7 @@ function registerIpc(): void {
     assertMainFrame(e);
     try {
       await deviceLogin((code) => {
-        e.sender.send(IPC.dittoLoginCode, code);
+        if (!e.sender.isDestroyed()) e.sender.send(IPC.dittoLoginCode, code);
         // Only open a credential-free https verification page; never another scheme from a network response.
         try {
           const v = new URL(code.verification_url);
@@ -806,4 +816,7 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 app.on("before-quit", () => bridge.stop());
+if (!cliMode) {
+  process.once("SIGTERM", () => app.quit());
+}
 }

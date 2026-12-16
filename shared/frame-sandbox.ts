@@ -2088,7 +2088,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const initialDomNodes = new _WeakSet<object>();
   const capturedDomContainers = new _WeakSet<object>();
   const capturedDomRoots: object[] = [];
-  const capturedStyleSnapshots: Array<{ node: object; text: string; disabled?: boolean; media?: string }> = [];
+  const capturedStyleSnapshots: Array<{ node: object; text: string; disabled?: boolean; media?: string; typeAttr?: string | null }> = [];
   const nodeProto =
     typeof target.Node === "function"
       ? ((target.Node as { prototype?: Record<string, unknown> }).prototype ?? null)
@@ -2135,6 +2135,36 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       : undefined;
   const styleMediaGet = styleMediaDesc?.get;
   const styleMediaSet = styleMediaDesc?.set;
+  const elemProtoForStyle =
+    typeof target.Element === "function"
+      ? ((target.Element as { prototype?: Record<string, unknown> }).prototype ?? null)
+      : null;
+  const elemGetAttr =
+    elemProtoForStyle && typeof _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "getAttribute")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "getAttribute")!.value as (this: unknown, name: string) => string | null)
+      : undefined;
+  const elemSetAttr =
+    elemProtoForStyle && typeof _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "setAttribute")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "setAttribute")!.value as (this: unknown, name: string, value: string) => void)
+      : undefined;
+  const elemRemoveAttr =
+    elemProtoForStyle && typeof _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "removeAttribute")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "removeAttribute")!.value as (this: unknown, name: string) => void)
+      : undefined;
+  let capturedScreenOrientation: Record<string, unknown> | null = null;
+  let capturedNavConnection: Record<string, unknown> | null = null;
+  try {
+    const scr = target.screen as Record<string, unknown> | undefined;
+    if (scr && typeof scr === "object" && scr.orientation && typeof scr.orientation === "object") {
+      capturedScreenOrientation = scr.orientation as Record<string, unknown>;
+    }
+  } catch { /* ignore */ }
+  try {
+    const nav = target.navigator as Record<string, unknown> | undefined;
+    if (nav && typeof nav === "object" && nav.connection && typeof nav.connection === "object") {
+      capturedNavConnection = nav.connection as Record<string, unknown>;
+    }
+  } catch { /* ignore */ }
   const origDocGetAnimations =
     docProtoForAnim && typeof _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getAnimations")?.value === "function"
       ? (_ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getAnimations")!.value as (this: unknown) => unknown[])
@@ -2184,7 +2214,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           if (typeof nName === "string" && _ReflectApply(_StringToLowerCase, nName, []) === "style") {
             const text = _ReflectApply(nodeTextContentGet, child, []);
             if (typeof text === "string") {
-              const snap: { node: object; text: string; disabled?: boolean; media?: string } = { node: child, text };
+              const snap: { node: object; text: string; disabled?: boolean; media?: string; typeAttr?: string | null } = { node: child, text };
               if (styleDisabledGet) {
                 try {
                   const d = _ReflectApply(styleDisabledGet, child, []);
@@ -2195,6 +2225,12 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
                 try {
                   const m = _ReflectApply(styleMediaGet, child, []);
                   if (typeof m === "string") snap.media = m;
+                } catch { /* ignore */ }
+              }
+              if (elemGetAttr) {
+                try {
+                  const t = _ReflectApply(elemGetAttr, child, ["type"]);
+                  if (t === null || typeof t === "string") snap.typeAttr = t;
                 } catch { /* ignore */ }
               }
               capturedStyleSnapshots[capturedStyleSnapshots.length] = snap;
@@ -2257,8 +2293,13 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     typeof target.XMLHttpRequestEventTarget === "function" ? (target.XMLHttpRequestEventTarget as { prototype?: unknown }).prototype : null,
     typeof target.XMLHttpRequest === "function" ? (target.XMLHttpRequest as { prototype?: unknown }).prototype : null,
     typeof target.HTMLMediaElement === "function" ? (target.HTMLMediaElement as { prototype?: unknown }).prototype : null,
+    typeof target.HTMLVideoElement === "function" ? (target.HTMLVideoElement as { prototype?: unknown }).prototype : null,
+    typeof target.OffscreenCanvas === "function" ? (target.OffscreenCanvas as { prototype?: unknown }).prototype : null,
     typeof target.MediaQueryList === "function" ? (target.MediaQueryList as { prototype?: unknown }).prototype : null,
     typeof target.VisualViewport === "function" ? (target.VisualViewport as { prototype?: unknown }).prototype : null,
+    typeof target.ScreenOrientation === "function" ? (target.ScreenOrientation as { prototype?: unknown }).prototype : null,
+    typeof target.NetworkInformation === "function" ? (target.NetworkInformation as { prototype?: unknown }).prototype : null,
+    typeof target.PermissionStatus === "function" ? (target.PermissionStatus as { prototype?: unknown }).prototype : null,
     typeof target.FileReader === "function" ? (target.FileReader as { prototype?: unknown }).prototype : null,
     typeof target.AbortSignal === "function" ? (target.AbortSignal as { prototype?: unknown }).prototype : null,
   ];
@@ -2893,7 +2934,18 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       }
     };
     const seenHosts = new _WeakSet<object>();
-    for (const host of [target, doc, capturedDocEl, capturedHeadEl, capturedBodyEl, liveDocElObj, liveHeadElObj, liveBodyElObj]) {
+    for (const host of [
+      target,
+      doc,
+      capturedDocEl,
+      capturedHeadEl,
+      capturedBodyEl,
+      liveDocElObj,
+      liveHeadElObj,
+      liveBodyElObj,
+      capturedScreenOrientation,
+      capturedNavConnection,
+    ]) {
       if (!host || (_ReflectApply(_WeakSetHas, seenHosts, [host]) as boolean)) continue;
       _ReflectApply(_WeakSetAdd, seenHosts, [host]);
       clearHostProps(host);
@@ -2988,10 +3040,25 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       for (let si = 0; si < capturedStyleSnapshots.length; si++) {
         const snap = capturedStyleSnapshots[si];
         try {
-          if (nodeTextContentGet && nodeTextContentSet) {
-            if (_ReflectApply(nodeTextContentGet, snap.node, []) !== snap.text) {
-              _ReflectApply(nodeTextContentSet, snap.node, [snap.text]);
-            }
+          // Restore `type` before rewriting textContent so Blink re-parses the stylesheet
+          // even if untrusted code disabled it via `style.setAttribute("type", "text/plain")`.
+          if (snap.typeAttr !== undefined) {
+            try {
+              if (snap.typeAttr === null && elemRemoveAttr) {
+                _ReflectApply(elemRemoveAttr, snap.node, ["type"]);
+              } else if (typeof snap.typeAttr === "string" && elemSetAttr) {
+                _ReflectApply(elemSetAttr, snap.node, ["type", snap.typeAttr]);
+              }
+            } catch { /* ignore */ }
+          }
+          // Always rebuild the `<style>` block in O(1) via a two-step `textContent` toggle so
+          // CSSOM mutations (`sheet.insertRule`/`deleteRule`) that leave `textContent` unchanged
+          // (including an arbitrary number of rules inserted into an initially empty `<style>`)
+          // are discarded by HTML's "update a style block" algorithm in constant time without
+          // looping over `deleteRule(0)`.
+          if (nodeTextContentSet) {
+            _ReflectApply(nodeTextContentSet, snap.node, [snap.text === "" ? " " : ""]);
+            _ReflectApply(nodeTextContentSet, snap.node, [snap.text]);
           }
           if (styleDisabledSet && snap.disabled !== undefined) {
             try { _ReflectApply(styleDisabledSet, snap.node, [snap.disabled]); } catch { /* ignore */ }

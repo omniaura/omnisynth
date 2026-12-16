@@ -107,10 +107,19 @@ export class Bridge {
   private bodyBudget = createBridgeBodyBudget(MAX_CONCURRENT_BODY_READS, MAX_INFLIGHT_BODY_BYTES);
   private windowProvider: () => BrowserWindow | null;
   private readAttachments: (paths: string[]) => Attachment[];
+  private dataDir: string | undefined;
+  private blockFilePathAttachments: boolean;
 
-  constructor(opts: { window: () => BrowserWindow | null; readAttachments: (paths: string[]) => Attachment[] }) {
+  constructor(opts: {
+    window: () => BrowserWindow | null;
+    readAttachments: (paths: string[]) => Attachment[];
+    dataDir?: string;
+    blockFilePathAttachments?: boolean;
+  }) {
     this.windowProvider = opts.window;
     this.readAttachments = opts.readAttachments;
+    this.dataDir = opts.dataDir;
+    this.blockFilePathAttachments = Boolean(opts.blockFilePathAttachments);
   }
 
   get current(): BridgeInfo | null {
@@ -128,7 +137,7 @@ export class Bridge {
     return {
       home: homedir(),
       userDataDir: app.getPath("userData"),
-      bridgeDataDir: bridgeDir(),
+      bridgeDataDir: bridgeDir(this.dataDir),
       xdgConfigHome: process.env.XDG_CONFIG_HOME,
       dittoConfigDir: process.env.DITTO_CONFIG_DIR,
       dittoHomeDirs: [process.env.DITTO_DESKTOP_HOME, process.env.DITTO_HOME, process.env.T3CODE_HOME],
@@ -137,6 +146,10 @@ export class Bridge {
 
   /** Consume a one-time generate attachment grant and read its paths after user consent. */
   consumeAttachmentGrant(grantId: string): Attachment[] {
+    if (this.blockFilePathAttachments) {
+      this.attachmentGrants.delete(grantId);
+      return [];
+    }
     const now = Date.now();
     for (const [id, entry] of this.attachmentGrants) {
       if (entry.expiresAt < now) this.attachmentGrants.delete(id);
@@ -182,10 +195,10 @@ export class Bridge {
     this.server = server;
     this.info = { port, token, pid: process.pid, version: app.getVersion(), appPath: app.getPath("exe"), startedAt: new Date().toISOString(), protocol: 1 };
     try {
-      const dir = bridgeDir();
+      const dir = bridgeDir(this.dataDir);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       chmodSync(dir, 0o700);
-      const path = discoveryPath();
+      const path = discoveryPath(this.dataDir);
       const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
       try {
         writeFileSync(tmp, JSON.stringify(this.info, null, 2), { mode: 0o600, flag: "wx" });
@@ -210,7 +223,7 @@ export class Bridge {
     const owned = this.info;
     if (owned) {
       try {
-        const path = discoveryPath();
+        const path = discoveryPath(this.dataDir);
         const raw = readRegularFileBounded(path, 64 * 1024, { noFollow: true }).toString("utf-8");
         const parsed = JSON.parse(raw) as { pid?: unknown; token?: unknown };
         if (parsed && parsed.pid === owned.pid && parsed.token === owned.token) {
@@ -500,6 +513,9 @@ export class Bridge {
     const seenPaths = new Set<string>();
     const policyOpts = this.attachmentPolicyOpts();
     if (rawPaths.length > 64) throw new BridgeAttachmentBlockedError("too many file-path attachments (maximum 64)");
+    if (rawPaths.length > 0 && this.blockFilePathAttachments) {
+      throw new BridgeAttachmentBlockedError("file-path attachments are disabled in packaged QA sessions");
+    }
     for (const p of rawPaths) {
       const check = resolveAllowedBridgeAttachmentPath(p, policyOpts);
       if (!check.ok) throw new BridgeAttachmentBlockedError(check.reason);

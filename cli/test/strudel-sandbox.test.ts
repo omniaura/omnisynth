@@ -1562,7 +1562,7 @@ test("materializeGuardedStrudelHaps defeats custom Hap accessor/ensureObjectValu
   assert.equal(val.s, "sine");
   assert.equal(val.source, undefined);
   assert.equal(val.workletSrc, undefined);
-  assert.equal(val.roomsize, 20);
+  assert.equal(val.roomsize, 10);
   assert.equal(val.cps, 2);
   assert.throws(() => {
     (hap as unknown as Record<string, unknown>).value = { source: () => "tamper" };
@@ -2587,4 +2587,130 @@ test("Pass 45: Strudel blocks FX[].room TOCTOU/Infinity, freezes ES module names
   assert.equal(/[\x00-\x1f\x7f-\x9f]/.test(formatted), false, "host logs must strip C0/C1/ESC control characters");
   assert.ok(formatted.startsWith("page error: "), "prefix preserved");
   assert.ok(formatted.length <= "page error: ".length + 65, "host log line must be bounded");
+});
+
+test("Pass 46: Strudel clamps top-level roomlp/roomdim/roomsize, caps per-hap FX[] modulators/worklets, rate-limits reverb regeneration, and clears awaitingIR on ConvolverNode errors", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  // 1. Top-level reverb params clamped (`roomlp: 0` cannot bypass applyGradualLowpass into synchronous main-thread Math.pow storm).
+  const revHap = sanitizeStrudelHapValue({
+    s: "sine",
+    room: 0.5,
+    roomsize: 20,
+    roomlp: 0,
+    roomdim: -50,
+    irspeed: 999,
+    irbegin: 5,
+  });
+  assert.equal(revHap.roomsize, 10, "top-level roomsize must clamp to 10s");
+  assert.equal(revHap.roomlp, 20, "top-level roomlp=0 must clamp to >=20 Hz");
+  assert.equal(revHap.roomdim, 20, "top-level roomdim must clamp to >=20 Hz");
+  assert.equal(revHap.irspeed, 16, "top-level irspeed must clamp to <=16");
+  assert.equal(revHap.irbegin, 1, "top-level irbegin must clamp to <=1");
+
+  // 2. Per-hap FX[] + main modulator and AudioWorkletNode fan-out is bounded by shared hap budgets.
+  const heavyStage = () => ({
+    ftype: "ladder",
+    stretch: 1,
+    transient: 0.5,
+    coarse: 2,
+    crush: 4,
+    shape: 0.5,
+    distort: 0.5,
+    tremolo: 4,
+    phaserrate: 2,
+    cutoff: 800,
+    lprate: 2,
+    hcutoff: 200,
+    hprate: 2,
+    bandf: 500,
+    bprate: 2,
+    lfo: {
+      __ids: [1, 2, 3, 4, 5, 6, 7, 8],
+      1: { control: "gain" }, 2: { control: "gain" }, 3: { control: "gain" }, 4: { control: "gain" },
+      5: { control: "gain" }, 6: { control: "gain" }, 7: { control: "gain" }, 8: { control: "gain" },
+    },
+    env: {
+      __ids: [1, 2, 3, 4, 5, 6, 7, 8],
+      1: { control: "gain" }, 2: { control: "gain" }, 3: { control: "gain" }, 4: { control: "gain" },
+      5: { control: "gain" }, 6: { control: "gain" }, 7: { control: "gain" }, 8: { control: "gain" },
+    },
+  });
+  const fanoutHap = sanitizeStrudelHapValue({
+    s: "sine",
+    ...heavyStage(),
+    FX: Array.from({ length: 16 }, () => heavyStage()),
+  });
+  const stages = [...(fanoutHap.FX as Record<string, unknown>[]), fanoutHap];
+  let totalMods = 0;
+  let totalWorklets = 0;
+  for (const st of stages) {
+    for (const mk of ["lfo", "env", "bmod"] as const) {
+      const blk = st[mk] as { __ids?: unknown[] } | undefined;
+      if (blk?.__ids) totalMods += blk.__ids.length;
+    }
+    for (const wk of ["stretch", "transient", "coarse", "crush", "shape", "distort", "lprate", "hprate", "bprate", "tremolo", "phaserrate"] as const) {
+      if (st[wk]) totalWorklets++;
+    }
+    if (st.ftype === "ladder") {
+      if (st.cutoff) totalWorklets++;
+      if (st.hcutoff) totalWorklets++;
+      if (st.bandf) totalWorklets++;
+    }
+  }
+  assert.ok(totalMods <= 16, `total modulators per hap must be <= 16, got ${totalMods}`);
+  assert.ok(totalWorklets <= 16, `total worklet FX per hap must be <= 16, got ${totalWorklets}`);
+
+  // 3. ConvolverNode.buffer setter error triggers onConvolverBufferError so CLI awaitingIR never hangs 30s.
+  const childScript = `
+    import assert from "node:assert/strict";
+    import { installAudioAllocationGuards } from "./shared/audio-budget.ts";
+
+    class FakeAudioBuffer {
+      constructor(length, numberOfChannels) {
+        this._length = length;
+        this._ch = numberOfChannels;
+      }
+      get length() { return this._length; }
+      get numberOfChannels() { return this._ch; }
+      get sampleRate() { return 48000; }
+    }
+    class FakeConvolverNode {
+      constructor() { this._buf = null; }
+      get buffer() { return this._buf; }
+      set buffer(v) { this._buf = v; }
+    }
+    globalThis.AudioBuffer = FakeAudioBuffer;
+    globalThis.ConvolverNode = FakeConvolverNode;
+
+    const errored = [];
+    installAudioAllocationGuards({
+      maxSamples: 1000,
+      onConvolverBufferError(node) { errored.push(node); },
+    });
+    const conv = new FakeConvolverNode();
+    assert.throws(() => { conv.buffer = new FakeAudioBuffer(5000, 2); }, RangeError);
+    assert.equal(errored.length, 1);
+    assert.equal(errored[0], conv);
+    console.log("PASS46_CONVOLVER_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", childScript], { encoding: "utf8", timeout: 15000 });
+  assert.equal(run.status, 0, `Pass 46 convolver child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /PASS46_CONVOLVER_OK/);
+
+  // 4. Verify reverb regeneration rate limits (unconditional on convolver.buffer, with per-convolver +
+  //    per-eval/render caps) and awaitingIR error cleanup in strudel/main.ts & cli/render-page/main.ts.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /MAX_EVAL_REVERB_GENERATIONS/);
+  assert.match(strudelMainSrc, /MAX_CONVOLVER_REVERB_GENERATIONS/);
+  assert.match(strudelMainSrc, /convolverGenerations >= MAX_CONVOLVER_REVERB_GENERATIONS \|\|\s*evalReverbGenerations >= MAX_EVAL_REVERB_GENERATIONS/);
+  assert.equal(strudelMainSrc.includes("evalReverbGenerations >= MAX_EVAL_REVERB_GENERATIONS && convolver.buffer"), false);
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /onConvolverBufferError\(node\)/);
+  assert.match(renderPageSrc, /MAX_RENDER_REVERB_GENERATIONS/);
+  assert.match(renderPageSrc, /MAX_CONVOLVER_REVERB_GENERATIONS/);
+  assert.match(renderPageSrc, /convolverGenerations >= MAX_CONVOLVER_REVERB_GENERATIONS \|\|\s*renderReverbGenerations >= MAX_RENDER_REVERB_GENERATIONS/);
+  assert.equal(renderPageSrc.includes("renderReverbGenerations >= MAX_RENDER_REVERB_GENERATIONS && convolver.buffer"), false);
+  assert.match(renderPageSrc, /renderReverbGenerations = 0;/);
 });

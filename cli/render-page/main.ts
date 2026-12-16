@@ -164,6 +164,9 @@ installAudioAllocationGuards({
   onConvolverBufferSet(node, value) {
     if (value) _ReflectApply(_SetDelete, awaitingIR, [node]);
   },
+  onConvolverBufferError(node) {
+    _ReflectApply(_SetDelete, awaitingIR, [node]);
+  },
 });
 // `lockSandboxBuiltins()` inside `init()` installs override-safe `Object.prototype.then` /
 // `Array.prototype.then` locks before evaluating any untrusted Strudel code.
@@ -929,8 +932,11 @@ let deferEnded = false;
  * their IR so a render starts only once every IR is in place (otherwise the
  * reverb switches on at an arbitrary frame).
  */
-const MAX_REVERB_SECONDS = 20;
+const MAX_REVERB_SECONDS = 10;
 const MAX_REVERB_FADE_SECONDS = 10;
+const MAX_RENDER_REVERB_GENERATIONS = 24;
+const MAX_CONVOLVER_REVERB_GENERATIONS = 8;
+let renderReverbGenerations = 0;
 const clampReverbDuration = (d: unknown): unknown => {
   if (d === undefined) return undefined;
   const n = _Number(d);
@@ -940,6 +946,11 @@ const clampReverbFade = (f: unknown): unknown => {
   if (f === undefined) return undefined;
   const n = _Number(f);
   return _isFinite(n) ? _MathMax(0, _MathMin(MAX_REVERB_FADE_SECONDS, n)) : 0.1;
+};
+const clampReverbFreq = (hz: unknown, fallback: number): unknown => {
+  if (hz === undefined) return undefined;
+  const n = _Number(hz);
+  return _isFinite(n) ? _MathMax(20, _MathMin(24000, n)) : fallback;
 };
 
 let activeRenderContext: BaseAudioContext | null = null;
@@ -958,22 +969,40 @@ let activeRenderContext: BaseAudioContext | null = null;
       const rawFade = args[1];
       args[0] = clampReverbDuration(rawDuration);
       args[1] = clampReverbFade(rawFade);
+      if (args.length > 2 && args[2] !== undefined) args[2] = clampReverbFreq(args[2], 10000);
+      if (args.length > 3 && args[3] !== undefined) args[3] = clampReverbFreq(args[3], 5000);
       const isHostContext = this === activeRenderContext;
       const convolver = _ReflectApply(create, this, args);
       if (rawDuration !== undefined) convolver.duration = args[0];
       if (rawFade !== undefined) convolver.fade = args[1];
       if (isHostContext && !args[4] && !convolver.buffer) _ReflectApply(_SetAdd, awaitingIR, [convolver]);
       const generate = convolver.generate;
+      let convolverGenerations = 0;
       if (typeof generate === "function") {
         _ObjectDefineProperty(convolver, "generate", {
           configurable: false,
           writable: false,
           enumerable: true,
           value(...g: unknown[]) {
+            // Unconditionally enforce per-convolver and per-render IR regeneration caps
+            // (even when prior `convolver.buffer` assignments were rejected and left `buffer === null`)
+            // so per-hap parameter churn or repeated budget failures cannot trigger CPU/OfflineAudioContext storms.
+            // The per-convolver cap preserves headroom for other orbits' initial IR generation.
+            if (
+              convolverGenerations >= MAX_CONVOLVER_REVERB_GENERATIONS ||
+              renderReverbGenerations >= MAX_RENDER_REVERB_GENERATIONS
+            ) {
+              if (isHostContext) _ReflectApply(_SetDelete, awaitingIR, [convolver]);
+              return;
+            }
+            convolverGenerations++;
+            renderReverbGenerations++;
             const gDur = g[0];
             const gFade = g[1];
             g[0] = clampReverbDuration(gDur);
             g[1] = clampReverbFade(gFade);
+            if (g.length > 2 && g[2] !== undefined) g[2] = clampReverbFreq(g[2], 10000);
+            if (g.length > 3 && g[3] !== undefined) g[3] = clampReverbFreq(g[3], 5000);
             const trackIR = isHostContext && !g[4];
             if (trackIR) _ReflectApply(_SetAdd, awaitingIR, [convolver]);
             try {
@@ -1112,6 +1141,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   const frames = _MathMax(1, _MathCeil(duration * o.sampleRate));
   const context = new _OfflineAudioContext(2, frames, o.sampleRate);
   activeRenderContext = context;
+  renderReverbGenerations = 0;
   _ReflectApply(_SetClear, awaitingIR, []);
   try {
   webaudio.setAudioContext(context);

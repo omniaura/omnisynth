@@ -54,6 +54,10 @@ const HYDRA_BLOCKED_GLSL_LOOP_WORDS = new _Set(["for", "while", "do"]);
 const MAX_HYDRA_CUSTOM_CALL_WEIGHT = 32;
 const MAX_HYDRA_CUSTOM_BUILTIN_COST = 96;
 const MAX_HYDRA_RENDER_SHADER_COST = 4096;
+// Price non-whitespace GLSL body tokens/operators so loop-free arithmetic/matrix chains
+// (e.g. `mat4 * vec4` repeated 1,400 times with zero priced calls) cannot fan out millions
+// of GPU ALU operations per pixel per frame.
+const HYDRA_GLSL_BODY_COST_UNIT_CHARS = 64;
 // Static per-invocation cost weights for built-in GLSL helpers (Hydra's 3D simplex
 // `_noise`, nested-loop `voronoi`, texture fetches, Hydra shader helpers, and GLSL ES
 // transcendental/vector math) so loop-free custom functions cannot fan out millions of
@@ -206,8 +210,10 @@ function assertSafeRenderFragCost(frag: string): void {
     }
     return p;
   };
-  const scanBodyCalls = (bodyStart: number, bodyEnd: number): Map<string, number> => {
+  const scanBodyMetrics = (bodyStart: number, bodyEnd: number): { calls: Map<string, number>; baseCost: number } => {
     const counts = new _Map<string, number>();
+    let nonWsChars = 0;
+    let ops = 0;
     let p = bodyStart;
     while (p < bodyEnd) {
       p = skipWsAndComments(p);
@@ -217,6 +223,7 @@ function assertSafeRenderFragCost(frag: string): void {
         const s = p;
         p++;
         while (p < bodyEnd && isIdentCont(_ReflectApply(_StringCharCodeAt, frag, [p]) as number)) p++;
+        nonWsChars += p - s;
         const word = _ReflectApply(_StringSlice, frag, [s, p]) as string;
         const after = skipWsAndComments(p);
         if (after < bodyEnd && (_ReflectApply(_StringCharCodeAt, frag, [after]) as number) === 0x28 /* ( */) {
@@ -225,12 +232,24 @@ function assertSafeRenderFragCost(frag: string): void {
         }
         continue;
       }
+      nonWsChars++;
+      if (
+        ch === 0x2a /* * */ ||
+        ch === 0x2f /* / */ ||
+        ch === 0x2b /* + */ ||
+        ch === 0x2d /* - */ ||
+        ch === 0x3b /* ; */
+      ) {
+        ops++;
+      }
       p++;
     }
-    return counts;
+    const baseCost = 1 + _MathMax(_MathFloor(nonWsChars / HYDRA_GLSL_BODY_COST_UNIT_CHARS), _MathFloor(ops / 8));
+    return { calls: counts, baseCost };
   };
 
   const fnBodies = new _Map<string, Map<string, number>>();
+  const fnBaseCosts = new _Map<string, number>();
   let i = 0;
   let lastWord = "";
   let prevWord = "";
@@ -271,7 +290,10 @@ function assertSafeRenderFragCost(frag: string): void {
           else if (bc === 0x7d) bDepth--;
           bp++;
         }
-        const bodyCalls = scanBodyCalls(afterParams + 1, bp > afterParams + 1 ? bp - 1 : afterParams + 1);
+        const metrics = scanBodyMetrics(afterParams + 1, bp > afterParams + 1 ? bp - 1 : afterParams + 1);
+        const bodyCalls = metrics.calls;
+        const prevBase = (_ReflectApply(_MapGet, fnBaseCosts, [fnName]) as number | undefined) ?? 0;
+        _ReflectApply(_MapSet, fnBaseCosts, [fnName, prevBase + metrics.baseCost]);
         const existing = _ReflectApply(_MapGet, fnBodies, [fnName]) as Map<string, number> | undefined;
         if (existing) {
           const eIter = _ReflectApply(_MapEntries, bodyCalls, []) as IterableIterator<[string, number]>;
@@ -302,9 +324,6 @@ function assertSafeRenderFragCost(frag: string): void {
   const memoCost = new _Map<string, number>();
   const visiting = new _Set<string>();
   const computeCost = (fnName: string): number => {
-    if (fnName !== "main" && (_ReflectApply(_MapHas, HYDRA_BUILTIN_GLSL_COSTS, [fnName]) as boolean)) {
-      return _ReflectApply(_MapGet, HYDRA_BUILTIN_GLSL_COSTS, [fnName]) as number;
-    }
     const cached = _ReflectApply(_MapGet, memoCost, [fnName]) as number | undefined;
     if (cached !== undefined) return cached;
     if (_ReflectApply(_SetHas, visiting, [fnName]) as boolean) {
@@ -313,16 +332,27 @@ function assertSafeRenderFragCost(frag: string): void {
     const calls = _ReflectApply(_MapGet, fnBodies, [fnName]) as Map<string, number> | undefined;
     if (!calls) return getBuiltinGlslCallCost(fnName);
     _ReflectApply(_SetAdd, visiting, [fnName]);
-    let cost = fnName === "main" ? 0 : 1;
+    // Always inspect emitted `fnBodies` first (even if `fnName` matches a built-in GLSL name via
+    // overload or Hydra helper), and include its non-whitespace/operator `baseCost`.
+    const builtinBase =
+      fnName !== "main" && (_ReflectApply(_MapHas, HYDRA_BUILTIN_GLSL_COSTS, [fnName]) as boolean)
+        ? (_ReflectApply(_MapGet, HYDRA_BUILTIN_GLSL_COSTS, [fnName]) as number)
+        : 0;
+    const rawBase = (_ReflectApply(_MapGet, fnBaseCosts, [fnName]) as number | undefined) ?? 1;
+    let cost = fnName === "main" ? rawBase - 1 : _MathMax(builtinBase, rawBase);
+    if (cost > MAX_HYDRA_RENDER_SHADER_COST) {
+      _ReflectApply(_SetDelete, visiting, [fnName]);
+      throw new _RangeError(
+        `Hydra output.render() shader complexity exceeds per-pixel safety limit (${MAX_HYDRA_RENDER_SHADER_COST}).`,
+      );
+    }
     const cIter = _ReflectApply(_MapEntries, calls, []) as IterableIterator<[string, number]>;
     for (;;) {
       const cStep = _ReflectApply(_MapIterNext, cIter, []) as IteratorResult<[string, number]>;
       if (cStep.done) break;
       const [callee, mult] = cStep.value;
       const unitCost =
-        callee !== "main" &&
-        !(_ReflectApply(_MapHas, HYDRA_BUILTIN_GLSL_COSTS, [callee]) as boolean) &&
-        (_ReflectApply(_MapHas, fnBodies, [callee]) as boolean)
+        callee !== "main" && (_ReflectApply(_MapHas, fnBodies, [callee]) as boolean)
           ? computeCost(callee)
           : getBuiltinGlslCallCost(callee);
       if (unitCost > 0) {
@@ -364,7 +394,7 @@ function assertSafeHydraGlsl(
   glsl: unknown,
   label: string,
   maxChars: number,
-  opts: { allowLoops: boolean; requireBalancedBody: boolean; callCounts?: Map<string, number> },
+  opts: { allowLoops: boolean; requireBalancedBody: boolean; callCounts?: Map<string, number>; bodyStats?: { baseCost: number } },
 ): string {
   if (typeof glsl !== "string") {
     throw new _RangeError(`${label} must be a string up to ${maxChars} characters.`);
@@ -387,6 +417,8 @@ function assertSafeHydraGlsl(
   }
   let braceDepth = 0;
   let i = 0;
+  let nonWsChars = 0;
+  let ops = 0;
   const isIdentStart = (c: number) =>
     (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f;
   const isIdentCont = (c: number) => isIdentStart(c) || (c >= 0x30 && c <= 0x39);
@@ -487,10 +519,11 @@ function assertSafeHydraGlsl(
       i++;
       continue;
     }
-    if ((!opts.allowLoops || opts.callCounts) && isIdentStart(c)) {
+    if ((!opts.allowLoops || opts.callCounts || opts.bodyStats) && isIdentStart(c)) {
       const start = i;
       i++;
       while (i < len && isIdentCont(_ReflectApply(_StringCharCodeAt, glsl, [i]) as number)) i++;
+      nonWsChars += i - start;
       const word = _ReflectApply(_StringSlice, glsl, [start, i]) as string;
       if (!opts.allowLoops && (_ReflectApply(_SetHas, HYDRA_BLOCKED_GLSL_LOOP_WORDS, [word]) as boolean)) {
         throw new _Error(`${label} cannot contain GLSL loop statements (${word}).`);
@@ -504,10 +537,25 @@ function assertSafeHydraGlsl(
       }
       continue;
     }
+    if (!isWs(c)) {
+      nonWsChars++;
+      if (
+        c === 0x2a /* * */ ||
+        c === 0x2f /* / */ ||
+        c === 0x2b /* + */ ||
+        c === 0x2d /* - */ ||
+        c === 0x3b /* ; */
+      ) {
+        ops++;
+      }
+    }
     i++;
   }
   if (opts.requireBalancedBody && braceDepth !== 0) {
     throw new _Error(`${label} contains unbalanced braces.`);
+  }
+  if (opts.bodyStats) {
+    opts.bodyStats.baseCost = 1 + _MathMax(_MathFloor(nonWsChars / HYDRA_GLSL_BODY_COST_UNIT_CHARS), _MathFloor(ops / 8));
   }
   return glsl;
 }
@@ -1714,6 +1762,7 @@ export function hardenHydraRuntime(
   };
   const registeredCustomFns = new _Set<string>();
   const customFnCallCounts = new _Map<string, Map<string, number>>();
+  const customFnBaseCost = new _Map<string, number>();
   const customFnExpandedCost = new _Map<string, number>();
 
   let wrappedOutRender: ((this: object, passes: unknown) => unknown) | null = null;
@@ -2432,7 +2481,11 @@ export function hardenHydraRuntime(
   // Wrap synth.setFunction AND the underlying GeneratorFactory (`solid().synth`) so untrusted
   // sketches cannot bypass setFunction validation, overwrite built-in/reserved/inherited methods,
   // invoke `_addMethod`/`init` directly, or inject arbitrary GLSL.
-  const assertSafeCustomCallGraph = (candidateName: string, candidateCalls: Map<string, number>): Map<string, number> => {
+  const assertSafeCustomCallGraph = (
+    candidateName: string,
+    candidateCalls: Map<string, number>,
+    candidateBaseCost: number,
+  ): Map<string, number> => {
     if (_ReflectApply(_MapHas, candidateCalls, [candidateName]) as boolean) {
       throw new _Error(`Hydra setFunction() glsl cannot recursively call itself (${candidateName}).`);
     }
@@ -2445,6 +2498,10 @@ export function hardenHydraRuntime(
       fnName === candidateName
         ? candidateCalls
         : (_ReflectApply(_MapGet, customFnCallCounts, [fnName]) as Map<string, number> | undefined);
+    const getBaseCost = (fnName: string): number =>
+      fnName === candidateName
+        ? candidateBaseCost
+        : ((_ReflectApply(_MapGet, customFnBaseCost, [fnName]) as number | undefined) ?? 1);
     const evalMetrics = (fnName: string): { weight: number; cost: number } => {
       if (_ReflectApply(_SetHas, visiting, [fnName]) as boolean) {
         throw new _Error(`Hydra setFunction() glsl contains cyclic custom function calls involving "${fnName}".`);
@@ -2456,7 +2513,13 @@ export function hardenHydraRuntime(
       }
       _ReflectApply(_SetAdd, visiting, [fnName]);
       let weight = 1;
-      let cost = 1;
+      let cost = getBaseCost(fnName);
+      if (cost > MAX_HYDRA_CUSTOM_BUILTIN_COST) {
+        _ReflectApply(_SetDelete, visiting, [fnName]);
+        throw new _RangeError(
+          `Hydra setFunction() GLSL operation cost exceeds limit (${MAX_HYDRA_CUSTOM_BUILTIN_COST}).`,
+        );
+      }
       const calls = getCalls(fnName);
       if (calls) {
         const iter = _ReflectApply(_MapEntries, calls, []) as IterableIterator<[string, number]>;
@@ -2616,7 +2679,10 @@ export function hardenHydraRuntime(
         (_ReflectApply(_SetHas, UNSAFE_HYDRA_KEYS, [name]) as boolean) ||
         (_ReflectApply(_SetHas, BLOCKED_SYNTH_KEYS, [name]) as boolean) ||
         (_ReflectApply(_SetHas, reservedSynthKeys, [name]) as boolean) ||
-        (_ReflectApply(_SetHas, reservedSourceProtoKeys, [name]) as boolean)
+        (_ReflectApply(_SetHas, reservedSourceProtoKeys, [name]) as boolean) ||
+        (_ReflectApply(_MapHas, HYDRA_BUILTIN_GLSL_COSTS, [name]) as boolean) ||
+        (_ReflectApply(_SetHas, GLSL_ZERO_COST_CALL_IDENTIFIERS, [name]) as boolean) ||
+        name === "main"
       ) {
         throw new _Error(`Hydra setFunction() name "${_String(name)}" is invalid or reserved.`);
       }
@@ -2630,12 +2696,14 @@ export function hardenHydraRuntime(
         throw new _RangeError(`Hydra setFunction() exceeds maximum ${MAX_HYDRA_CUSTOM_FUNCTIONS} custom functions.`);
       }
       const candidateCalls = new _Map<string, number>();
+      const candidateBodyStats = { baseCost: 1 };
       assertSafeHydraGlsl(glsl, "Hydra setFunction() glsl", MAX_HYDRA_GLSL_CHARS, {
         allowLoops: false,
         requireBalancedBody: true,
         callCounts: candidateCalls,
+        bodyStats: candidateBodyStats,
       });
-      const updatedCosts = assertSafeCustomCallGraph(name, candidateCalls);
+      const updatedCosts = assertSafeCustomCallGraph(name, candidateCalls, candidateBodyStats.baseCost);
       const cleanInputs: Array<Record<string, unknown>> = [];
       if (rawInputs !== undefined) {
         if (!_isArray(rawInputs) || rawInputs.length > MAX_HYDRA_FUNCTION_INPUTS) {
@@ -2711,6 +2779,7 @@ export function hardenHydraRuntime(
       }
       _ReflectApply(_SetAdd, registeredCustomFns, [name]);
       _ReflectApply(_MapSet, customFnCallCounts, [name, candidateCalls]);
+      _ReflectApply(_MapSet, customFnBaseCost, [name, candidateBodyStats.baseCost]);
       const costIter = _ReflectApply(_MapEntries, updatedCosts, []) as IterableIterator<[string, number]>;
       for (;;) {
         const cStep = _ReflectApply(_MapIterNext, costIter, []) as IteratorResult<[string, number]>;
@@ -2980,6 +3049,7 @@ export function hardenHydraRuntime(
     }
     _ReflectApply(_SetClear, registeredCustomFns, []);
     _ReflectApply(_MapClear, customFnCallCounts, []);
+    _ReflectApply(_MapClear, customFnBaseCost, []);
     _ReflectApply(_MapClear, customFnExpandedCost, []);
     _ReflectApply(_MapClear, activeCustomTransforms, []);
     synthSpeed = 1;

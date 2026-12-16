@@ -1233,6 +1233,7 @@ function sanitizeModulatorBlock(
   raw: unknown,
   modKind: "lfo" | "env" | "bmod",
   fxCount: number,
+  modBudget?: { remaining: number },
 ): Record<string, unknown> | undefined {
   if (!raw || typeof raw !== "object" || _ArrayIsArray(raw)) return undefined;
   const rec = raw as Record<string, unknown>;
@@ -1243,6 +1244,7 @@ function sanitizeModulatorBlock(
   const block: Record<string, unknown> = { __ids: cleanIds };
   const limit = _MathMin(rawIds.length, MAX_STRUDEL_MODULATORS_PER_FX);
   for (let i = 0; i < limit; i++) {
+    if (modBudget && modBudget.remaining <= 0) break;
     const id = rawIds[i];
     if (typeof id !== "string" && (typeof id !== "number" || !_isFinite(id))) continue;
     const idKey = _String(id);
@@ -1297,6 +1299,7 @@ function sanitizeModulatorBlock(
     for (let j = 0; j < BLOCKED_STRUDEL_HAP_KEYS.length; j++) {
       shadowUndefined(cleanParams, BLOCKED_STRUDEL_HAP_KEYS[j]);
     }
+    if (modBudget) modBudget.remaining--;
     cleanIds[cleanIds.length] = id;
     block[idKey] = cleanParams;
   }
@@ -1305,12 +1308,72 @@ function sanitizeModulatorBlock(
 
 const MAX_STRUDEL_FX_REVERB_STAGES = 2;
 const MAX_STRUDEL_FX_REVERB_SECONDS = 4;
+const MAX_STRUDEL_HAP_MODULATORS = 16;
+const MAX_STRUDEL_HAP_WORKLETS = 16;
+
+const SINGLE_WORKLET_FX_KEYS = ["stretch", "transient", "coarse", "crush", "shape", "distort", "lprate", "hprate", "bprate"] as const;
+const WORKLET_FX_GROUPS: ReadonlyArray<readonly string[]> = [
+  ["tremolo", "tremolosync", "tremolodepth", "tremoloskew", "tremolophase", "tremoloshape"],
+  ["phaser", "phaserrate", "phaserdepth", "phasersweep", "phasercenter"],
+];
+
+function applyHapWorkletBudget(target: Record<string, unknown>, workletBudget: { remaining: number }): void {
+  const hasTruthyVal = (k: string): boolean => {
+    if (!_ObjectHasOwn(target, k)) return false;
+    const v = target[k];
+    return v !== undefined && v !== null && v !== false && v !== 0;
+  };
+  for (let i = 0; i < SINGLE_WORKLET_FX_KEYS.length; i++) {
+    const k = SINGLE_WORKLET_FX_KEYS[i];
+    if (!hasTruthyVal(k)) continue;
+    if (workletBudget.remaining > 0) {
+      workletBudget.remaining--;
+    } else {
+      deleteAndShadow(target, k);
+    }
+  }
+  for (let gi = 0; gi < WORKLET_FX_GROUPS.length; gi++) {
+    const group = WORKLET_FX_GROUPS[gi];
+    let present = false;
+    for (let ki = 0; ki < group.length; ki++) {
+      if (hasTruthyVal(group[ki])) {
+        present = true;
+        break;
+      }
+    }
+    if (!present) continue;
+    if (workletBudget.remaining > 0) {
+      workletBudget.remaining--;
+    } else {
+      for (let ki = 0; ki < group.length; ki++) {
+        if (_ObjectHasOwn(target, group[ki])) deleteAndShadow(target, group[ki]);
+      }
+    }
+  }
+  // Ladder filter instantiates AudioWorkletNode(s) per active filter band (lpf/hpf/bpf).
+  const rawFtype = _ObjectHasOwn(target, "ftype") ? target.ftype : undefined;
+  if (rawFtype === "ladder" || rawFtype === 2) {
+    let needed = 0;
+    if (hasTruthyVal("cutoff") || hasTruthyVal("lpf")) needed++;
+    if (hasTruthyVal("hcutoff") || hasTruthyVal("hpf")) needed++;
+    if (hasTruthyVal("bandf") || hasTruthyVal("bpf")) needed++;
+    if (needed > 0) {
+      if (workletBudget.remaining >= needed) {
+        workletBudget.remaining -= needed;
+      } else {
+        target.ftype = "12db";
+      }
+    }
+  }
+}
 
 function sanitizeFxEntry(
   raw: unknown,
   fxCount: number,
   opts?: SanitizeStrudelHapOptions,
   reverbBudget?: { remaining: number },
+  modBudget?: { remaining: number },
+  workletBudget?: { remaining: number },
 ): Record<string, unknown> | null {
   if (!raw || typeof raw !== "object" || _ArrayIsArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
@@ -1328,12 +1391,15 @@ function sanitizeFxEntry(
   }
   for (const modKey of ["lfo", "env", "bmod"] as const) {
     if (_ObjectHasOwn(entry, modKey)) {
-      const cleanMod = sanitizeModulatorBlock(entry[modKey], modKey, fxCount);
+      const cleanMod = sanitizeModulatorBlock(entry[modKey], modKey, fxCount, modBudget);
       if (cleanMod) entry[modKey] = cleanMod;
       else deleteAndShadow(entry, modKey);
     } else {
       shadowUndefined(entry, modKey);
     }
+  }
+  if (workletBudget) {
+    applyHapWorkletBudget(entry, workletBudget);
   }
   if (_ObjectHasOwn(entry, "room") && entry.room !== undefined) {
     const rawRoom = _Number(entry.room);
@@ -1527,6 +1593,8 @@ export function sanitizeStrudelHapValue(
   }
 
   let fxCount = 0;
+  const hapModBudget = { remaining: MAX_STRUDEL_HAP_MODULATORS };
+  const hapWorkletBudget = { remaining: MAX_STRUDEL_HAP_WORKLETS };
   if (_ObjectHasOwn(out, "FX")) {
     const rawFx = out.FX;
     if (_ArrayIsArray(rawFx)) {
@@ -1541,7 +1609,7 @@ export function sanitizeStrudelHapValue(
       const cleanFx: Record<string, unknown>[] = [];
       const reverbBudget = { remaining: MAX_STRUDEL_FX_REVERB_STAGES };
       for (let i = 0; i < validRawFx.length; i++) {
-        const entry = sanitizeFxEntry(validRawFx[i], fxCount, opts, reverbBudget);
+        const entry = sanitizeFxEntry(validRawFx[i], fxCount, opts, reverbBudget, hapModBudget, hapWorkletBudget);
         if (entry) cleanFx[cleanFx.length] = entry;
       }
       fxCount = cleanFx.length;
@@ -1552,11 +1620,12 @@ export function sanitizeStrudelHapValue(
   }
   for (const modKey of ["lfo", "env", "bmod"] as const) {
     if (_ObjectHasOwn(out, modKey)) {
-      const cleanMod = sanitizeModulatorBlock(out[modKey], modKey, fxCount);
+      const cleanMod = sanitizeModulatorBlock(out[modKey], modKey, fxCount, hapModBudget);
       if (cleanMod) out[modKey] = cleanMod;
       else deleteAndShadow(out, modKey);
     }
   }
+  applyHapWorkletBudget(out, hapWorkletBudget);
 
   if (_ObjectHasOwn(out, "duckorbit") && out.duckorbit !== undefined) {
     const cleanDuck = sanitizeDuckOrbit(out.duckorbit);
@@ -1657,10 +1726,22 @@ export function sanitizeStrudelHapValue(
     out.fft = _isFinite(n) ? _MathMax(0, _MathMin(MAX_STRUDEL_FFT, _MathTrunc(n))) : 5;
   }
   if (_ObjectHasOwn(out, "roomsize") && out.roomsize !== undefined) {
-    out.roomsize = clampFinite(out.roomsize, 0.01, 20, 2);
+    out.roomsize = clampFinite(out.roomsize, 0.01, 10, 2);
   }
   if (_ObjectHasOwn(out, "roomfade") && out.roomfade !== undefined) {
     out.roomfade = clampFinite(out.roomfade, 0, 10, 0.1);
+  }
+  if (_ObjectHasOwn(out, "roomlp") && out.roomlp !== undefined) {
+    out.roomlp = clampFinite(out.roomlp, 20, 24000, 10000);
+  }
+  if (_ObjectHasOwn(out, "roomdim") && out.roomdim !== undefined) {
+    out.roomdim = clampFinite(out.roomdim, 20, 24000, 5000);
+  }
+  if (_ObjectHasOwn(out, "irspeed") && out.irspeed !== undefined) {
+    out.irspeed = clampFinite(out.irspeed, 0.05, 16, 1);
+  }
+  if (_ObjectHasOwn(out, "irbegin") && out.irbegin !== undefined) {
+    out.irbegin = clampFinite(out.irbegin, 0, 1, 0);
   }
 
   const sm = opts?.getSoundMap?.();

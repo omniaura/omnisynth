@@ -490,7 +490,8 @@ export async function createEndpoint(model = DEFAULT_ENDPOINT_MODEL): Promise<Di
   const issuingApiOrigin = new URL(session.apiBaseUrl ?? dittoApiBase()).origin;
   const targetRouterOrigin = new URL(dittoRouterBase()).origin;
   assertMatchingDittoOrigins(issuingApiOrigin, targetRouterOrigin);
-  const owned = session.endpoint;
+  const owned =
+    (session.endpointApiOrigin ?? DEFAULT_DITTO_API_ORIGIN) === issuingApiOrigin ? session.endpoint : undefined;
   const matched = selectPrivateOmnisynthEndpoint(await fetchEndpointRecords(), model, owned);
   let endpoint: DittoEndpoint | undefined = matched ? { id: matched.id, slug: matched.slug, name: matched.name, model: matched.model } : undefined;
   if (!endpoint) {
@@ -527,7 +528,9 @@ export async function useEndpoint(id: string): Promise<DittoEndpoint> {
   assertMatchingDittoOrigins(issuingApiOrigin, targetRouterOrigin);
   const rec = (await fetchEndpointRecords()).find((e) => e.id === id || e.slug === id);
   if (!rec) throw new Error(`no endpoint "${id}"`);
-  if (!isPrivateOmnisynthEndpoint(rec, readDittoSession().endpoint)) {
+  const owned =
+    (session.endpointApiOrigin ?? DEFAULT_DITTO_API_ORIGIN) === issuingApiOrigin ? session.endpoint : undefined;
+  if (!isPrivateOmnisynthEndpoint(rec, owned)) {
     throw new Error(`endpoint "${rec.slug || rec.id}" cannot be used by OmniSynth: requires passthrough mode with recording disabled`);
   }
   const endpoint: DittoEndpoint = { id: rec.id, slug: rec.slug, name: rec.name, model: rec.model };

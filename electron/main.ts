@@ -28,6 +28,7 @@ import {
   isBlockedDesktopSessionRequest,
   isDisposableQaProfileDir,
   isPackagedQaCapabilityBlocked,
+  isPackagedQaFileReadBlocked,
   isSafeExternalUrl,
   isTrustedAppUrl,
   isValidProviderId,
@@ -61,6 +62,14 @@ const rawQaUserData = process.env.OMNISYNTH_QA_USER_DATA_DIR;
 const qaConsentAllowed = Boolean(rawQaUserData && isDisposableQaProfileDir(rawQaUserData, defaultUserData));
 const qaUserData = qaConsentAllowed ? rawQaUserData!.trim() : undefined;
 if (qaConsentAllowed) setQaCredentialsIsolated(true);
+if (qaConsentAllowed) {
+  // Keep `OMNISYNTH_QA_USER_DATA_DIR` normalized to the validated path.
+  process.env.OMNISYNTH_QA_USER_DATA_DIR = qaUserData;
+} else if (rawQaUserData !== undefined) {
+  // Scrub rejected QA user-data paths so `bridgeDir()` and child helpers never chmod or write
+  // the real profile's `bridge.json` into an untrusted or non-disposable directory.
+  delete process.env.OMNISYNTH_QA_USER_DATA_DIR;
+}
 // Keep isolated QA profiles off the real macOS Keychain (and avoid modal Keychain prompts on unsigned QA builds).
 if (qaConsentAllowed) app.commandLine.appendSwitch("use-mock-keychain");
 if (qaUserData) app.setPath("userData", qaUserData);
@@ -115,6 +124,12 @@ app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 let win: BrowserWindow | null = null;
 const bridge = new Bridge({
   window: () => win,
+  dataDir: qaUserData,
+  blockFilePathAttachments: isPackagedQaFileReadBlocked({
+    isPackaged: app.isPackaged,
+    qaPort,
+    qaConsentAllowed,
+  }),
   readAttachments: (paths) => {
     const out: Attachment[] = [];
     const skipped: string[] = [];
@@ -266,6 +281,7 @@ function createWindow(): void {
         bridgeOrigin,
         appIndexUrl: APP_URL_OPTS.appIndexUrl,
         devUrl: APP_URL_OPTS.devUrl,
+        packagedQaBlocked: isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort }),
       })
     ) {
       void shell.openExternal(url);
@@ -470,6 +486,7 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.bridgeReadAttachments, (e, grantId: unknown) => {
     assertMainFrame(e);
+    if (isPackagedQaFileReadBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return [];
     if (typeof grantId !== "string" || !grantId) return [];
     return bridge.consumeAttachmentGrant(grantId);
   });
@@ -485,7 +502,14 @@ function registerIpc(): void {
         // Only open a credential-free https verification page; never another scheme from a network response.
         try {
           const v = new URL(code.verification_url);
-          if (v.protocol === "https:" && !v.username && !v.password) void shell.openExternal(code.verification_url);
+          if (
+            !isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort }) &&
+            v.protocol === "https:" &&
+            !v.username &&
+            !v.password
+          ) {
+            void shell.openExternal(code.verification_url);
+          }
         } catch {
           /* malformed URL: the code is still shown in Settings */
         }

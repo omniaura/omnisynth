@@ -51,6 +51,23 @@ const _WeakSetHas = WeakSet.prototype.has;
 const _ArrayIsArray = Array.isArray;
 const _URL = typeof URL === "function" ? URL : undefined;
 
+// Capture Animation / RemotePlayback prototypes & methods at module load (before
+// `installUntrustedFrameSandbox()` deletes their global constructors) so reused-frame
+// epoch isolation can still wrap their `on*` inline handlers and cancel animations
+// using primordial methods.
+let _capturedAnimationProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { Animation?: { prototype?: Record<string, unknown> } }).Animation === "function"
+    ? ((globalThis as unknown as { Animation: { prototype?: Record<string, unknown> } }).Animation.prototype ?? null)
+    : null;
+let _capturedAnimationCancel: ((this: unknown) => unknown) | null =
+  _capturedAnimationProto && typeof _ObjectGetOwnPropertyDescriptor(_capturedAnimationProto, "cancel")?.value === "function"
+    ? (_ObjectGetOwnPropertyDescriptor(_capturedAnimationProto, "cancel")!.value as (this: unknown) => unknown)
+    : null;
+let _capturedRemotePlaybackProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { RemotePlayback?: { prototype?: Record<string, unknown> } }).RemotePlayback === "function"
+    ? ((globalThis as unknown as { RemotePlayback: { prototype?: Record<string, unknown> } }).RemotePlayback.prototype ?? null)
+    : null;
+
 const HTML_INJECTION_METHOD_RE =
   /^(?:parse|set|append|prepend|before|after|replaceWith|insertAdjacent|stream).*HTML(?:Unsafe)?$/;
 
@@ -197,6 +214,8 @@ export const REUSED_FRAME_BLOCKED_OBSERVERS: readonly string[] = [
   "TaskController",
   "TaskSignal",
   "Animation",
+  "CSSAnimation",
+  "CSSTransition",
   "DocumentTimeline",
   "FileReader",
   "FileReaderSync",
@@ -268,14 +287,66 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     }
   };
 
-  // Capture Worklet / AudioWorklet prototypes BEFORE disabling `extraBlockedGlobals`
-  // so frames that block `Worklet` (e.g. Hydra) still lock `Worklet.prototype.addModule`
-  // instead of leaving it unwrapped via non-global entry points (e.g. `CSS.paintWorklet`).
+  // Capture Worklet / AudioWorklet, Animation, and RemotePlayback prototypes BEFORE disabling
+  // globals so reused frames and non-global entry points (e.g. `CSS.paintWorklet`,
+  // `HTMLMediaElement.prototype.remote`, `Element.prototype.animate`) remain locked even when
+  // their global constructors are deleted.
   let workletBlockedByExtra = false;
+  let animationBlockedByExtra = false;
   for (let i = 0; i < extra.length; i++) {
-    if (extra[i] === "Worklet") {
-      workletBlockedByExtra = true;
-      break;
+    if (extra[i] === "Worklet") workletBlockedByExtra = true;
+    if (extra[i] === "Animation") animationBlockedByExtra = true;
+  }
+  if (typeof (globalThis as unknown as { Animation?: { prototype?: Record<string, unknown> } }).Animation === "function") {
+    const proto = (globalThis as unknown as { Animation: { prototype?: Record<string, unknown> } }).Animation.prototype ?? null;
+    if (proto) {
+      _capturedAnimationProto = proto;
+      const cancelDesc = _ObjectGetOwnPropertyDescriptor(proto, "cancel");
+      if (cancelDesc && typeof cancelDesc.value === "function") {
+        _capturedAnimationCancel = cancelDesc.value as (this: unknown) => unknown;
+      }
+    }
+  }
+  if (typeof (globalThis as unknown as { RemotePlayback?: { prototype?: Record<string, unknown> } }).RemotePlayback === "function") {
+    const proto = (globalThis as unknown as { RemotePlayback: { prototype?: Record<string, unknown> } }).RemotePlayback.prototype ?? null;
+    if (proto) _capturedRemotePlaybackProto = proto;
+  }
+  if (_capturedRemotePlaybackProto) {
+    for (const rpMethod of ["watchAvailability", "cancelWatchAvailability", "prompt"] as const) {
+      const rpDesc = _ObjectGetOwnPropertyDescriptor(_capturedRemotePlaybackProto, rpMethod);
+      if (rpDesc && typeof rpDesc.value === "function" && rpDesc.configurable !== false) {
+        try {
+          _ObjectDefineProperty(_capturedRemotePlaybackProto, rpMethod, {
+            configurable: false,
+            writable: false,
+            enumerable: rpDesc.enumerable ?? true,
+            value() {
+              throw new _Error(`RemotePlayback.${rpMethod} is disabled in ${label}.`);
+            },
+          });
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+  if (animationBlockedByExtra && typeof Element !== "undefined") {
+    // Disable Element.prototype.animate BEFORE installGraphicsAllocationGuards() runs so the
+    // graphics wrapper cannot claim the property non-configurably ahead of reused-frame teardown.
+    const animDesc = _ObjectGetOwnPropertyDescriptor(Element.prototype, "animate");
+    if (animDesc && animDesc.configurable !== false) {
+      try {
+        _ObjectDefineProperty(Element.prototype, "animate", {
+          configurable: false,
+          writable: false,
+          enumerable: animDesc.enumerable ?? true,
+          value() {
+            throw new _Error(`Element.prototype.animate() is disabled in ${label}.`);
+          },
+        });
+      } catch {
+        /* ignore */
+      }
     }
   }
   const workletProtoBeforeDisable =
@@ -827,6 +898,16 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   }
   if (typeof HTMLMediaElement !== "undefined") {
     disableMethod(HTMLMediaElement.prototype, "captureStream", "HTMLMediaElement.captureStream");
+    const remoteDesc = _ObjectGetOwnPropertyDescriptor(HTMLMediaElement.prototype, "remote");
+    if (remoteDesc && remoteDesc.configurable !== false) {
+      _ObjectDefineProperty(HTMLMediaElement.prototype, "remote", {
+        configurable: false,
+        enumerable: remoteDesc.enumerable ?? true,
+        get() {
+          return undefined;
+        },
+      });
+    }
   }
   if (typeof FontFaceSet !== "undefined") {
     disableMethod(FontFaceSet.prototype, "add", "FontFaceSet.add");
@@ -2188,11 +2269,15 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const animProto =
     typeof target.Animation === "function"
       ? ((target.Animation as { prototype?: Record<string, unknown> }).prototype ?? null)
-      : null;
+      : target === globalThis
+        ? _capturedAnimationProto
+        : null;
   const origAnimCancel =
     animProto && typeof _ObjectGetOwnPropertyDescriptor(animProto, "cancel")?.value === "function"
       ? (_ObjectGetOwnPropertyDescriptor(animProto, "cancel")!.value as (this: unknown) => unknown)
-      : null;
+      : target === globalThis
+        ? _capturedAnimationCancel
+        : null;
   const capturedDoc =
     target.document && typeof target.document === "object" ? (target.document as Record<string, unknown>) : null;
   const readDocProp = (
@@ -2306,7 +2391,11 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       typeof target.MathMLElement === "function" ? (target.MathMLElement as { prototype?: unknown }).prototype : null,
       typeof target.HTMLBodyElement === "function" ? (target.HTMLBodyElement as { prototype?: unknown }).prototype : null,
       typeof target.HTMLFrameSetElement === "function" ? (target.HTMLFrameSetElement as { prototype?: unknown }).prototype : null,
-      typeof target.Animation === "function" ? (target.Animation as { prototype?: unknown }).prototype : null,
+      typeof target.Animation === "function"
+        ? (target.Animation as { prototype?: unknown }).prototype
+        : target === globalThis
+          ? _capturedAnimationProto
+          : null,
       typeof target.FontFaceSet === "function" ? (target.FontFaceSet as { prototype?: unknown }).prototype : null,
       typeof target.Performance === "function" ? (target.Performance as { prototype?: unknown }).prototype : null,
       typeof target.BaseAudioContext === "function" ? (target.BaseAudioContext as { prototype?: unknown }).prototype : null,
@@ -2334,7 +2423,11 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       typeof target.CloseWatcher === "function" ? (target.CloseWatcher as { prototype?: unknown }).prototype : null,
       typeof target.WindowControlsOverlay === "function" ? (target.WindowControlsOverlay as { prototype?: unknown }).prototype : null,
       typeof target.EditContext === "function" ? (target.EditContext as { prototype?: unknown }).prototype : null,
-      typeof target.RemotePlayback === "function" ? (target.RemotePlayback as { prototype?: unknown }).prototype : null,
+      typeof target.RemotePlayback === "function"
+        ? (target.RemotePlayback as { prototype?: unknown }).prototype
+        : target === globalThis
+          ? _capturedRemotePlaybackProto
+          : null,
       typeof target.SpeechRecognition === "function" ? (target.SpeechRecognition as { prototype?: unknown }).prototype : null,
       typeof target.webkitSpeechRecognition === "function" ? (target.webkitSpeechRecognition as { prototype?: unknown }).prototype : null,
     ];
@@ -2361,14 +2454,18 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           if (!proto || proto === msgPortPrototype) continue;
           let cur: unknown = proto;
           let inheritsEt = false;
+          const chain: object[] = [];
           for (let hops = 0; cur && typeof cur === "object" && hops < 16; hops++) {
             if (cur === etPrototype) {
               inheritsEt = true;
               break;
             }
+            if (cur !== msgPortPrototype) chain[chain.length] = cur;
             cur = _ObjectGetPrototypeOf(cur);
           }
-          if (inheritsEt) addHost(proto);
+          if (inheritsEt) {
+            for (let ci = 0; ci < chain.length; ci++) addHost(chain[ci]);
+          }
         }
       } catch {
         /* ignore host enumeration errors */

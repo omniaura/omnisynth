@@ -3223,39 +3223,30 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
           : true;
 
       const animEl = document.createElement("div");
+      // Pass 48: Reused desktop frames disable Element.prototype.animate(), CSSAnimation/CSSTransition,
+      // and HTMLMediaElement.prototype.remote outright so animations/RemotePlayback cannot persist across evals.
+      const animateDisabled = mustThrow(() => {
+        animEl.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 10 });
+      });
       const animateArrayBlocked = mustThrow(() => {
         animEl.animate([{ backgroundImage: `url("${hugeUrl}")` }], { duration: 10 });
       });
       const animateObjBlocked = mustThrow(() => {
         animEl.animate({ backgroundImage: [`url("${hugeUrl}")`, "none"] }, { duration: 10 });
       });
-      // Tampered Array.prototype[Symbol.iterator] must not swap sanitized keyframes inside native Element.animate.
-      const origArrIter = Array.prototype[Symbol.iterator];
-      let animateTamperSafe = false;
-      try {
-        let iterCalls = 0;
-        Array.prototype[Symbol.iterator] = (function* () {
-          iterCalls++;
-          yield { backgroundImage: `url("${hugeUrl}")` };
-        }) as unknown as typeof Array.prototype[typeof Symbol.iterator];
-        const anim = animEl.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 10 });
-        anim.cancel();
-        animateTamperSafe = iterCalls === 0;
-      } finally {
-        Array.prototype[Symbol.iterator] = origArrIter;
-      }
+      const cssAnimationBlocked =
+        typeof (globalThis as { Animation?: unknown }).Animation === "undefined" &&
+        typeof (globalThis as { CSSAnimation?: unknown }).CSSAnimation === "undefined" &&
+        typeof (globalThis as { CSSTransition?: unknown }).CSSTransition === "undefined";
+      const mediaRemoteDisabled = (document.createElement("video") as unknown as { remote?: unknown }).remote === undefined;
       const kfCtorBlocked = mustThrow(() => {
         new KeyframeEffect(animEl, [{ backgroundImage: `url("${hugeUrl}")` }], { duration: 10 });
       });
       const kfObj = new KeyframeEffect(animEl, [{ opacity: 0 }, { opacity: 1 }], { duration: 10 });
+      kfObj.setKeyframes([{ backgroundImage: `url("${smallUrl}")`, offset: 0 }, { backgroundImage: "none", offset: 1 }]);
       const kfSetBlocked = mustThrow(() => {
         kfObj.setKeyframes({ backgroundImage: `url("${hugeUrl}")` });
       });
-      const validAnimateOk = (() => {
-        const a = animEl.animate([{ backgroundImage: `url("${smallUrl}")`, offset: 0 }, { backgroundImage: "none", offset: 1 }], { duration: 10 });
-        a.cancel();
-        return true;
-      })();
 
       // Range <style> mutation guards: insertNode mid-text splice, deleteContents, extractContents, surroundContents.
       const st1 = document.createElement("style");
@@ -3418,12 +3409,13 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         addRuleBlocked,
         kfRuleBlocked,
         regPropBlocked,
+        animateDisabled,
         animateArrayBlocked,
         animateObjBlocked,
-        animateTamperSafe,
+        cssAnimationBlocked,
+        mediaRemoteDisabled,
         kfCtorBlocked,
         kfSetBlocked,
-        validAnimateOk,
         rangeInsertSpliceBlocked,
         rangeDeleteBlocked,
         rangeExtractBlocked,
@@ -3450,12 +3442,13 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       addRuleBlocked: true,
       kfRuleBlocked: true,
       regPropBlocked: true,
+      animateDisabled: true,
       animateArrayBlocked: true,
       animateObjBlocked: true,
-      animateTamperSafe: true,
+      cssAnimationBlocked: true,
+      mediaRemoteDisabled: true,
       kfCtorBlocked: true,
       kfSetBlocked: true,
-      validAnimateOk: true,
       rangeInsertSpliceBlocked: true,
       rangeDeleteBlocked: true,
       rangeExtractBlocked: true,

@@ -81,11 +81,17 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   ses.setDevicePermissionHandler(() => false);
   ses.setDisplayMediaRequestHandler((_request, callback) => callback({}));
   ses.setBluetoothPairingHandler?.((_details, callback) => callback({ confirmed: false }));
+  let hostEventLogs = 0;
+  const logBoundedEvent = (prefix: string, raw: unknown) => {
+    if (hostEventLogs >= 50) return;
+    hostEventLogs++;
+    log(formatBoundedHostLog(prefix, raw));
+  };
   const onWillDownload = (event: Electron.Event, item: Electron.DownloadItem) => {
     event.preventDefault();
     item.cancel();
     recordFailure(`${item.getURL()} (blocked: downloads are not allowed in the render host)`);
-    log(`download blocked: ${item.getFilename()}`);
+    logBoundedEvent("download blocked: ", item.getFilename());
   };
   ses.on("will-download", onWillDownload);
   // Defense in depth beside the render page's CSP: allow only explicit http(s)/data/blob/about schemes.
@@ -99,7 +105,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     }
     if (!isAllowedRenderRequestUrl(details.url)) {
       recordFailure(`${details.url} (blocked: protocol is not allowed in the render host)`);
-      log(`request blocked: ${details.url}`);
+      logBoundedEvent("request blocked: ", details.url);
       callback({ cancel: true });
       return;
     }
@@ -120,7 +126,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     const blocked = allowUrl(url);
     if (blocked) {
       recordFailure(`${url} (blocked: ${blocked})`);
-      log(`asset blocked: ${url} (${blocked})`);
+      logBoundedEvent("asset blocked: ", `${url} (${blocked})`);
       return Response.error();
     }
     try {
@@ -145,7 +151,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
         request.signal,
       );
     } catch (error) {
-      log(`asset unavailable: ${(error as Error).message}`);
+      logBoundedEvent("asset unavailable: ", (error as Error).message);
       return Response.error();
     }
   };

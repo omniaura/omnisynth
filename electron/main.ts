@@ -1,10 +1,10 @@
 import { createUpdates } from "./updates";
 import { app, autoUpdater, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
 import { readFileSync, existsSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { applyCliLink, planCliLink } from "./cli-link";
+import { dittoApiBase, dittoRouterBase } from "../shared/ditto-cli-login";
 import { errorMessage } from "../shared/errors";
 import type { Attachment, ChatRequest, ProviderId } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
@@ -30,6 +30,7 @@ import {
   isLaunchServicesManagedProcess,
   isLoopbackServiceUrl,
   isPackagedQaCapabilityBlocked,
+  isPackagedQaDittoAllowed,
   isPackagedQaFileReadBlocked,
   isSafeExternalUrl,
   isTrustedAppUrl,
@@ -42,6 +43,7 @@ import {
   readRegularFileBounded,
   resolveTrustedDevServerUrl,
   resolveTrustedQaPort,
+  resolveTrustedUserHome,
   sanitizeSuggestedFilename,
   setQaCredentialsIsolated,
   shouldExposeQaDebugHandle,
@@ -147,9 +149,11 @@ if (qaPort) {
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 
 let win: BrowserWindow | null = null;
+// Pin the bridge discovery directory to the validated OS userData path (never falling back to
+// caller-spoofable process.env.HOME via bridgeDir(undefined)).
 const bridge = new Bridge({
   window: () => win,
-  dataDir: qaUserData,
+  dataDir: qaUserData ?? defaultUserData,
   blockFilePathAttachments: isPackagedQaFileReadBlocked({
     isPackaged: app.isPackaged,
     qaPort,
@@ -507,8 +511,53 @@ function registerIpc(): void {
     assertMainFrame(e);
     return dittoStatus();
   });
+  const assertPackagedQaDittoAllowed = (opts: { requireApi?: boolean; requireRouter?: boolean } = {}) => {
+    let apiBase: string | undefined;
+    let routerBase: string | undefined;
+    try {
+      apiBase = dittoApiBase();
+    } catch {
+      apiBase = undefined;
+    }
+    try {
+      routerBase = dittoRouterBase();
+    } catch {
+      routerBase = undefined;
+    }
+    if (
+      !isPackagedQaDittoAllowed({
+        isPackaged: app.isPackaged,
+        qaPort,
+        qaConsentAllowed,
+        apiBase,
+        routerBase,
+        requireApi: opts.requireApi,
+        requireRouter: opts.requireRouter,
+      })
+    ) {
+      throw new Error("External Ditto requests are disabled in packaged QA sessions.");
+    }
+  };
   ipcMain.handle(IPC.dittoCredits, async (e) => {
     assertMainFrame(e);
+    let routerBase: string | undefined;
+    try {
+      routerBase = dittoRouterBase();
+    } catch {
+      routerBase = undefined;
+    }
+    if (
+      !isPackagedQaDittoAllowed({
+        isPackaged: app.isPackaged,
+        qaPort,
+        qaConsentAllowed,
+        routerBase,
+        requireApi: false,
+        requireRouter: true,
+      })
+    ) {
+      return null;
+    }
     // Router keys only: an account key (above all a Ditto Desktop one) never goes to the router.
     const key = routerKey(readDittoSession(), loginEnv());
     if (!key) return null;
@@ -535,6 +584,7 @@ function registerIpc(): void {
   ipcMain.handle(IPC.dittoLogin, async (e) => {
     assertMainFrame(e);
     try {
+      assertPackagedQaDittoAllowed();
       await deviceLogin((code) => {
         if (!e.sender.isDestroyed()) e.sender.send(IPC.dittoLoginCode, code);
         // Only open a credential-free https verification page; never another scheme from a network response.
@@ -559,14 +609,17 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.dittoLogout, (e) => {
     assertMainFrame(e);
+    assertPackagedQaDittoAllowed();
     return logout();
   });
   ipcMain.handle(IPC.dittoListEndpoints, (e) => {
     assertMainFrame(e);
+    assertPackagedQaDittoAllowed();
     return listEndpoints();
   });
   ipcMain.handle(IPC.dittoCreateEndpoint, (e, model?: string) => {
     assertMainFrame(e);
+    assertPackagedQaDittoAllowed();
     if (model !== undefined && (typeof model !== "string" || model.length > MAX_IPC_IDENTIFIER_CHARS)) {
       throw new Error(`model must be a string up to ${MAX_IPC_IDENTIFIER_CHARS} characters`);
     }
@@ -574,6 +627,7 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.dittoUseEndpoint, (e, id: string) => {
     assertMainFrame(e);
+    assertPackagedQaDittoAllowed();
     if (typeof id !== "string" || !id.trim() || id.length > MAX_IPC_IDENTIFIER_CHARS) {
       throw new Error(`endpoint id must be a non-empty string up to ${MAX_IPC_IDENTIFIER_CHARS} characters`);
     }
@@ -671,7 +725,7 @@ async function installCliCommand(): Promise<void> {
     return;
   }
   const shellPath = loginEnv().PATH ?? process.env.PATH ?? "";
-  const plan = planCliLink(launcher, { home: homedir(), path: shellPath });
+  const plan = planCliLink(launcher, { home: resolveTrustedUserHome(), path: shellPath });
   if (!plan) {
     await dialog.showMessageBox({ type: "error", message: "No writable directory for the omnisynth command.", detail: `Link it yourself:\n  ln -s "${launcher}" /usr/local/bin/omnisynth` });
     return;

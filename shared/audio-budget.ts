@@ -2084,21 +2084,17 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               break;
             }
             const entryEnd = entryPos + entrySize;
-            if (isSafeNonAudioFourcc(entryPos + 4)) {
-              // Legitimate subtitle/metadata/timecode/hint entry (e.g. tx3g/mebx/tmcd):
-              // skip audio sample-entry offset checks, but keep hasUnknownFourcc for `soun` tracks.
-              track.hasUnknownFourcc = true;
-              entryPos = entryEnd;
-              continue;
-            }
-            const pcmBps = isPcmFourcc(entryPos + 4);
-            const isRawFourcc = match4(b, entryPos + 4, 0x72, 0x61, 0x77, 0x20); // "raw " (also valid video fourcc)
-            const isMp4a = match4(b, entryPos + 4, 0x6d, 0x70, 0x34, 0x61); // mp4a
-            const isOpus = match4(b, entryPos + 4, 0x4f, 0x70, 0x75, 0x73); // Opus
-            const isFlac = match4(b, entryPos + 4, 0x66, 0x4c, 0x61, 0x43); // fLaC
-            const isAlac = match4(b, entryPos + 4, 0x61, 0x6c, 0x61, 0x63); // alac
-            const isAc3 = match4(b, entryPos + 4, 0x61, 0x63, 0x2d, 0x33) || match4(b, entryPos + 4, 0x65, 0x63, 0x2d, 0x33);
-            const isMp3 = match4(b, entryPos + 4, 0x2e, 0x6d, 0x70, 0x33); // .mp3
+            const isSafeNonAudio = isSafeNonAudioFourcc(entryPos + 4);
+            const pcmBps = isSafeNonAudio ? 0 : isPcmFourcc(entryPos + 4);
+            const isRawFourcc = !isSafeNonAudio && match4(b, entryPos + 4, 0x72, 0x61, 0x77, 0x20); // "raw " (also valid video fourcc)
+            const isMp4a = !isSafeNonAudio && match4(b, entryPos + 4, 0x6d, 0x70, 0x34, 0x61); // mp4a
+            const isOpus = !isSafeNonAudio && match4(b, entryPos + 4, 0x4f, 0x70, 0x75, 0x73); // Opus
+            const isFlac = !isSafeNonAudio && match4(b, entryPos + 4, 0x66, 0x4c, 0x61, 0x43); // fLaC
+            const isAlac = !isSafeNonAudio && match4(b, entryPos + 4, 0x61, 0x6c, 0x61, 0x63); // alac
+            const isAc3 =
+              !isSafeNonAudio &&
+              (match4(b, entryPos + 4, 0x61, 0x63, 0x2d, 0x33) || match4(b, entryPos + 4, 0x65, 0x63, 0x2d, 0x33));
+            const isMp3 = !isSafeNonAudio && match4(b, entryPos + 4, 0x2e, 0x6d, 0x70, 0x33); // .mp3
             const isAudioExclusiveFourcc =
               (pcmBps > 0 && !isRawFourcc) || isMp4a || isOpus || isFlac || isAlac || isAc3 || isMp3;
             if (pcmBps > 0 || isAudioExclusiveFourcc) {
@@ -2107,11 +2103,13 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             if (isAudioExclusiveFourcc) {
               track.videoAudioFourcc = true;
             }
-            // Inspect VisualSampleEntry child boxes at offset +86 recursively BEFORE AudioSampleEntry
-            // qtVer/ch/sr checks (whose offsets overlap VisualSampleEntry width/height and can
-            // break early on normal widths < 1000). Skip on known audio-exclusive fourccs whose
-            // AudioSampleEntry layout places child boxes before +86.
-            if (!isAudioExclusiveFourcc && entryPos + 86 <= entryEnd) {
+            // Inspect VisualSampleEntry child boxes at offset +86 recursively BEFORE
+            // isSafeNonAudioFourcc skipping (FFmpeg dispatches VisualSampleEntry on hdlr="vide"
+            // regardless of fourcc, so tx3g/mebx/tmcd on a vide track still parses +86 child boxes)
+            // and BEFORE AudioSampleEntry qtVer/ch/sr checks (whose offsets overlap VisualSampleEntry
+            // width/height). Skip on known audio-exclusive fourccs whose AudioSampleEntry layout
+            // places child boxes before +86, and skip isSafeNonAudio entries on explicit non-video tracks.
+            if (!isAudioExclusiveFourcc && (!isSafeNonAudio || track.isVideoHdlr || !track.hasHdlr) && entryPos + 86 <= entryEnd) {
               let visualAudioSmuggle = false;
               const scanVisualChildren = (vFrom: number, vLim: number, vDepth: number, vInMetadata = false): void => {
                 if (visualAudioSmuggle) return;
@@ -2196,9 +2194,17 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 break;
               }
             }
+            if (isSafeNonAudio) {
+              // Legitimate subtitle/metadata/timecode/hint entry (e.g. tx3g/mebx/tmcd):
+              // skip audio sample-entry offset checks, but keep hasUnknownFourcc for `soun` tracks.
+              track.hasUnknownFourcc = true;
+              entryPos = entryEnd;
+              continue;
+            }
             if (entrySize < 36 || entryPos + 36 > bodyEnd) {
               track.stsdInvalid = true;
-              break;
+              entryPos = entryEnd;
+              continue;
             }
             track.hasUnsafeNonAudioEntry = true;
             const isMp4v = match4(b, entryPos + 4, 0x6d, 0x70, 0x34, 0x76); // mp4v
@@ -2212,7 +2218,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             if (qtVer === 1) {
               if (entryPos + 52 > entryEnd) {
                 track.stsdInvalid = true;
-                break;
+                entryPos = entryEnd;
+                continue;
               }
               const v1Spp = u32be(b, entryPos + 36);
               const v1Bpp = u32be(b, entryPos + 40);
@@ -2224,14 +2231,16 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             } else if (qtVer === 2) {
               if (entryPos + 72 > entryEnd) {
                 track.stsdInvalid = true;
-                break;
+                entryPos = entryEnd;
+                continue;
               }
               // QuickTime SoundSampleDescriptionV2: +36..39 is sizeOfStructOnly,
               // +40..47 is float64 audioSampleRate, +48..51 is uint32 numAudioChannels.
               const fSr = readF64Be(entryPos + 40);
               if (fSr !== 0 && (!_isFinite(fSr) || fSr < 1000 || fSr > 384000)) {
                 track.stsdInvalid = true;
-                break;
+                entryPos = entryEnd;
+                continue;
               }
               sr = fSr;
               ch = u32be(b, entryPos + 48);
@@ -2242,17 +2251,20 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               childStart = entryPos + 72;
             } else if (qtVer > 2) {
               track.stsdInvalid = true;
-              break;
+              entryPos = entryEnd;
+              continue;
             }
             if (ch > 32) {
               track.stsdInvalid = true;
-              break;
+              entryPos = entryEnd;
+              continue;
             }
             if (ch >= 1) track.channels = _MathMax(track.channels, ch);
             if (sr > 0) {
               if (sr < 1000 || sr > 384000) {
                 track.stsdInvalid = true;
-                break;
+                entryPos = entryEnd;
+                continue;
               }
               track.sampleRate = track.sampleRate > 0 ? _MathMin(track.sampleRate, sr) : sr;
             }
@@ -2381,7 +2393,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             };
             if (!scanStsdChildren(childStart, entryEnd, 0)) {
               track.stsdInvalid = true;
-              break;
+              entryPos = entryEnd;
+              continue;
             }
 
             if (pcmBps > 0) {
@@ -2392,7 +2405,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               if (isLpcm && qtVer === 2 && qtBitsPerChannel > 0) {
                 if (qtBitsPerChannel > 64) {
                   track.stsdInvalid = true;
-                  break;
+                  entryPos = entryEnd;
+                  continue;
                 }
                 effBps = _MathMin(8, _MathMax(1, _MathFloor(qtBitsPerChannel / 8)));
               }
@@ -2430,7 +2444,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               track.hasNonStreamParsedCodec = true;
               if (!entryHasAlacConfig) {
                 track.stsdInvalid = true;
-                break;
+                entryPos = entryEnd;
+                continue;
               }
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 4096);
               if (!codecHasExplicitCh) {

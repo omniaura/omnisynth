@@ -21,6 +21,7 @@ import {
   parseQaPort,
   readRegularFileBounded,
   resolveAllowedBridgeAttachmentPath,
+  resolveTrustedUserHome,
 } from "./ipc-guard";
 import { serveFrame } from "./strudel-assets";
 import { errorMessage } from "../shared/errors";
@@ -134,8 +135,11 @@ export class Bridge {
   }
 
   private attachmentPolicyOpts() {
+    const trustedHome = resolveTrustedUserHome();
+    const envHome = homedir();
     return {
-      home: homedir(),
+      home: trustedHome,
+      additionalHomes: envHome !== trustedHome ? [envHome] : undefined,
       userDataDir: app.getPath("userData"),
       bridgeDataDir: bridgeDir(this.dataDir),
       xdgConfigHome: process.env.XDG_CONFIG_HOME,

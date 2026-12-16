@@ -2117,7 +2117,6 @@ export const FATAL_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   "disable-seccomp-filter-sandbox",
   "disable-web-security",
   "disable-site-isolation-trials",
-  "allow-file-access-from-files",
   "allow-universal-access-from-files",
   "unsafely-treat-insecure-origin-as-secure",
   "allow-running-insecure-content",

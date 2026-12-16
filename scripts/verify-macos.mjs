@@ -133,7 +133,7 @@ await withCleanup(async () => {
     // Disallowed child-process / sandbox-bypass Chromium switches must fail closed immediately.
     const launcherMarker = join(root, "chromium-cmd-prefix-probe.txt");
     for (const badSwitch of [
-      `/usr/bin/touch ${launcherMarker}`,
+      `--utility-cmd-prefix=/usr/bin/touch ${launcherMarker}`,
       "--disable-web-security",
       "--no-sandbox",
     ]) {
@@ -143,6 +143,7 @@ await withCleanup(async () => {
         timeout: 30000,
       });
       assert.notEqual(badProbe.status, 0, `Packaged OmniSynth must reject disallowed switch ${badSwitch}`);
+      assert.match(badProbe.stderr || "", /refusing disallowed Chromium switch/, `Expected disallowed-switch rejection for ${badSwitch}`);
       assert.equal(existsSync(launcherMarker), false, `Disallowed switch ${badSwitch} must not execute child launcher commands`);
     }
     if (signed) {

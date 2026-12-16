@@ -2046,3 +2046,96 @@ test("Pass 45: Hydra blocks setFunction redefinition shader explosion, prices bu
   assert.match(hydraMainSrc, /hostStyleInitialText/);
   assert.match(hydraMainSrc, /for \(const attr of \["style", "hidden", "class"\] as const\)/);
 });
+
+test("Pass 46: Hydra blocks zero-cost GLSL body/ALU amplification, builtin name overloads, and locks viewport/canvas accessors and DOM parent chain", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const hydraHardeningUrl = pathToFileURL(join(ROOT, "hydra/hardening.ts")).href;
+  const genFactoryUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href;
+  const outputUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href;
+  const sourceUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import { hardenHydraRuntime } from ${JSON.stringify(hydraHardeningUrl)};
+    import GeneratorFactory from ${JSON.stringify(genFactoryUrl)};
+    import Output from ${JSON.stringify(outputUrl)};
+    import HydraSource from ${JSON.stringify(sourceUrl)};
+
+    const fakeRegl = Object.assign((cfg) => {
+      const drawFn = () => {};
+      drawFn._cfg = cfg;
+      return drawFn;
+    }, {
+      framebuffer: () => ({ destroy() {}, color: [{ destroy() {}, subimage() {} }] }),
+      buffer: () => ({ destroy() {}, subdata() {} }),
+      texture: () => ({ width: 1, height: 1, destroy() {}, resize() {}, subimage() {} }),
+      prop: (k) => ({ prop: k }),
+      this: (k) => ({ this: k }),
+      destroy() {}, frame() {}, on() {},
+    });
+    const fakeCanvas = { width: 64, height: 64 };
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const synth = {
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      render() {}, hush() {}, update: () => {}, afterUpdate: () => {},
+    };
+    const gen = new GeneratorFactory({
+      defaultOutput: outputs[0],
+      defaultUniforms: { time: fakeRegl.prop("time"), resolution: fakeRegl.prop("resolution") },
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    hydraObj.generator = gen;
+    hydraObj.synth = synth;
+    synth.setFunction = gen.setFunction.bind(gen);
+    const { resetSketch } = hardenHydraRuntime(hydraObj, synth);
+
+    // 1. Massive loop-free mat4 * vec4 arithmetic body (0 priced calls) must be rejected by body complexity pricing.
+    const heavyBody = "vec4 v = _c0; mat4 m = mat4(v, v.yzwx, v.zwxy, v.wxyz); " +
+      "v = m * v; ".repeat(1400) + "return v;";
+    assert.throws(() => {
+      synth.setFunction({ name: "aluBomb", type: "color", inputs: [], glsl: heavyBody });
+    }, /operation cost exceeds limit/i);
+
+    // 2. Medium arithmetic helper fanned out across a second wrapper + chain must also hit cost caps.
+    const mediumBody = "vec4 v = _c0; mat4 m = mat4(v, v.yzwx, v.zwxy, v.wxyz); " +
+      "v = m * v; ".repeat(60) + "return v;";
+    synth.setFunction({ name: "medAlu", type: "color", inputs: [], glsl: mediumBody });
+    assert.throws(() => {
+      synth.setFunction({
+        name: "medFanout",
+        type: "color",
+        inputs: [],
+        glsl: "vec4 v = _c0; " + "v = medAlu(v); ".repeat(15) + "return v;",
+      });
+    }, /operation cost exceeds limit/i);
+
+    // 3. Overloading GLSL built-in or type constructor names via setFunction() must be rejected.
+    for (const reserved of ["sin", "cos", "pow", "dFdx", "_luminance", "vec4", "mat4", "main"]) {
+      assert.throws(() => {
+        synth.setFunction({ name: reserved, type: "color", inputs: [], glsl: "return _c0;" });
+      }, /invalid or reserved/i, "setFunction must reject built-in name " + reserved);
+    }
+
+    resetSketch();
+    console.log("HYDRA_PASS46_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 46 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS46_OK/);
+
+  // 4. Verify hydra/main.ts locks window.innerWidth/innerHeight, locks #hydra width/height,
+  //    checks isTrustedEvent on resize, restores exact parent chain, and strips <style type> / rewrites CSSOM unconditionally.
+  const hydraMainSrc = read("hydra/main.ts");
+  assert.match(hydraMainSrc, /_ObjectDefineProperty\(window, "innerWidth"/);
+  assert.match(hydraMainSrc, /_ObjectDefineProperty\(window, "innerHeight"/);
+  assert.match(hydraMainSrc, /_ObjectDefineProperty\(canvas, "width"/);
+  assert.match(hydraMainSrc, /_ObjectDefineProperty\(canvas, "height"/);
+  assert.match(hydraMainSrc, /window\.addEventListener\("resize", \(event\) => \{\s*if \(!isTrustedEvent\(event\)\) return;/);
+  assert.match(hydraMainSrc, /ensureParent\(hostDocEl, document\);/);
+  assert.match(hydraMainSrc, /ensureParent\(canvas, hostBody\);/);
+  assert.match(hydraMainSrc, /for \(const attr of \["type", "media", "disabled", "hidden", "style", "class"\] as const\)/);
+  assert.equal(hydraMainSrc.includes("!== hostStyleInitialText"), false, "restoreHydraSurface must rewrite hostStyleNode textContent unconditionally to wipe CSSOM mutations");
+});

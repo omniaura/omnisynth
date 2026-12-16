@@ -966,6 +966,20 @@ export function isPackagedQaCapabilityBlocked(opts: { isPackaged: boolean; qaPor
 }
 
 /**
+ * In packaged builds, block bridge file-path attachment reads (`POST /generate` `{ path }`
+ * entries and `IPC.bridgeReadAttachments`) whenever CDP (`qaPort`) OR disposable QA auto-consent
+ * (`qaConsentAllowed`) is active, so an unprivileged local process cannot abuse signed
+ * `OmniSynth.app`'s macOS TCC grants (Documents/Desktop/Downloads/Volumes) without user consent.
+ */
+export function isPackagedQaFileReadBlocked(opts: {
+  isPackaged: boolean;
+  qaPort: string | null;
+  qaConsentAllowed: boolean;
+}): boolean {
+  return opts.isPackaged && (Boolean(opts.qaPort) || opts.qaConsentAllowed);
+}
+
+/**
  * Resolve `OMNISYNTH_QA_PORT` safely:
  * - Never enabled in bundled CLI mode.
  * - In packaged builds, permitted ONLY alongside a verified disposable QA profile (`qaConsentAllowed`)
@@ -1827,8 +1841,9 @@ export function isAllowedDesktopFrameNavigation(ctx: DesktopFrameNavigationConte
 export function isAllowedDesktopWindowOpen(
   url: unknown,
   referrerUrl: string | undefined,
-  opts: { bridgeOrigin?: string; appIndexUrl: string; devUrl?: string },
+  opts: { bridgeOrigin?: string; appIndexUrl: string; devUrl?: string; packagedQaBlocked?: boolean },
 ): boolean {
+  if (opts.packagedQaBlocked) return false;
   if (!isSafeExternalUrl(url)) return false;
   if (!referrerUrl) return false;
   if (opts.bridgeOrigin && (referrerUrl.startsWith(`${opts.bridgeOrigin}/strudel/`) || referrerUrl.startsWith(`${opts.bridgeOrigin}/hydra/`))) {

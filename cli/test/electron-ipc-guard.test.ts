@@ -8629,7 +8629,7 @@ test("worklet guard rewrites hashbang+U+2028/U+2029 imports, audio-budget enforc
   const dittoSrc = readFileSync(resolve(process.cwd(), "electron", "ditto.ts"), "utf8");
   const useEndpointBlock = dittoSrc.slice(dittoSrc.indexOf("export async function useEndpoint"));
   assert.match(useEndpointBlock, /fetchEndpointRecords\(\)/);
-  assert.match(useEndpointBlock, /isPrivateOmnisynthEndpoint\(rec,\s*readDittoSession\(\)\.endpoint\)/);
+  assert.match(useEndpointBlock, /isPrivateOmnisynthEndpoint\(rec,\s*owned\)/);
   const { isPrivateOmnisynthEndpoint } = await import("../../electron/ipc-guard.ts");
   const owned = { id: "ep-1", slug: "omnisynth-abcd" };
   assert.equal(isPrivateOmnisynthEndpoint({ id: "ep-1", slug: "omnisynth-abcd", name: "O", model: "m" }, owned), true, "owned endpoint with omitted flags must be allowed");
@@ -11744,4 +11744,372 @@ test("Pass 45: MP4 VisualSampleEntry/PCM/esds, SVG % viewBox & CSS Nesting, Canv
   assert.match(convSrc, /turn\.id !== active\?\.id && !turn\.external/);
   const runSrc = readFileSync(resolve(process.cwd(), "src", "lib", "run.ts"), "utf8");
   assert.match(runSrc, /conversation\.begin\(prompt, attachments, input \? \{ external: true, source: input\.source \} : undefined\)/);
+});
+
+test("Pass 46: MP4 container-box recursion, SVG CDATA/viewBox/filter/CSS, frame CSSOM & singleton EventTargets, and packaged QA TCC/bridge/Ditto/conversation isolation", async () => {
+  const { isPackagedQaFileReadBlocked } = await import("../../electron/ipc-guard.ts");
+  const { bridgeDir, discoveryPath } = await import("../../shared/bridge-discovery.ts");
+
+  const box = (type: string, body: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(8 + body.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, out.length, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(body, 8);
+    return out;
+  };
+  const concatU8 = (...parts: Uint8Array[]): Uint8Array => {
+    const total = parts.reduce((s, p) => s + p.length, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  };
+  const ftyp = box("ftyp", new Uint8Array([0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0]));
+  const mvhd = new Uint8Array(20);
+  new DataView(mvhd.buffer).setUint32(12, 48000, false);
+  new DataView(mvhd.buffer).setUint32(16, 48000, false);
+  const mdhd = new Uint8Array(20);
+  new DataView(mdhd.buffer).setUint32(12, 48000, false);
+  new DataView(mdhd.buffer).setUint32(16, 48000, false);
+  const makeHdlr = (fourcc: string) => {
+    const h = new Uint8Array(12);
+    for (let i = 0; i < 4; i++) h[8 + i] = fourcc.charCodeAt(i);
+    return box("hdlr", h);
+  };
+  const makeStts = (count: number, delta: number) => {
+    const b = new Uint8Array(16);
+    const dv = new DataView(b.buffer);
+    dv.setUint32(4, 1, false);
+    dv.setUint32(8, count, false);
+    dv.setUint32(12, delta, false);
+    return box("stts", b);
+  };
+  const makeStsz = (sizes: number[]) => {
+    const b = new Uint8Array(12 + sizes.length * 4);
+    const dv = new DataView(b.buffer);
+    dv.setUint32(8, sizes.length, false);
+    for (let i = 0; i < sizes.length; i++) dv.setUint32(12 + i * 4, sizes[i], false);
+    return box("stsz", b);
+  };
+  // ESDS with AAC-LC 48kHz mono (OTI=0x40, ASC=0x11 0x88) and MP3 (OTI=0x6b).
+  const aacEsds = box("esds", new Uint8Array([
+    0, 0, 0, 0,
+    0x03, 23, 0, 1, 0,
+    0x04, 15, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x05, 2, 0x11, 0x88,
+  ]));
+  const mp3Esds = box("esds", new Uint8Array([
+    0, 0, 0, 0,
+    0x03, 19, 0, 1, 0,
+    0x04, 13, 0x6b, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  ]));
+
+  // 1a. MP4 Vector A: `soun` `mp4a` with decoy AAC `esds` + `sinf(esds[OTI=0x6b MP3])` must fail closed.
+  const makeMp4aEntry = (...children: Uint8Array[]) => {
+    const hdr = new Uint8Array(36);
+    const dv = new DataView(hdr.buffer);
+    for (let i = 0; i < 4; i++) hdr[4 + i] = "mp4a".charCodeAt(i);
+    dv.setUint16(24, 1, false);
+    dv.setUint16(32, 48000, false);
+    const full = concatU8(hdr, ...children);
+    new DataView(full.buffer).setUint32(0, full.length, false);
+    const stsdBody = new Uint8Array(8 + full.length);
+    new DataView(stsdBody.buffer).setUint32(4, 1, false);
+    stsdBody.set(full, 8);
+    return box("stsd", stsdBody);
+  };
+  for (const wrapper of ["sinf", "schi", "dinf", "udta", "tref"] as const) {
+    const mp4SmuggledEsds = concatU8(
+      ftyp,
+      box("moov", concatU8(
+        box("mvhd", mvhd),
+        box("trak", box("mdia", concatU8(
+          box("mdhd", mdhd),
+          makeHdlr("soun"),
+          box("minf", box("stbl", concatU8(
+            makeMp4aEntry(aacEsds, box(wrapper, mp3Esds)),
+            makeStts(1, 1024),
+            makeStsz([360_000]),
+          ))),
+        ))),
+      )),
+    );
+    assert.equal(
+      estimateEncodedAudioSamples(mp4SmuggledEsds, MAX_UNTRUSTED_AUDIO_SAMPLES, 48000).ok,
+      false,
+      `MP4 mp4a decoy esds + ${wrapper}(esds[MP3]) must fail closed`,
+    );
+  }
+
+  // 1b. MP4 Vector B: `vide` `avc1` (width=640) + `sinf(esds[MP3])` at VisualSampleEntry +86 must fail closed.
+  const avc1Hdr = new Uint8Array(86);
+  const avcDv = new DataView(avc1Hdr.buffer);
+  for (let i = 0; i < 4; i++) avc1Hdr[4 + i] = "avc1".charCodeAt(i);
+  avcDv.setUint16(24, 640, false);
+  avcDv.setUint16(26, 480, false);
+  for (const wrapper of ["sinf", "schi", "dinf", "udta"] as const) {
+    const avc1Entry = concatU8(avc1Hdr, box(wrapper, mp3Esds));
+    new DataView(avc1Entry.buffer).setUint32(0, avc1Entry.length, false);
+    const stsdBody = new Uint8Array(8 + avc1Entry.length);
+    new DataView(stsdBody.buffer).setUint32(4, 1, false);
+    stsdBody.set(avc1Entry, 8);
+    const mp4VisualWrap = concatU8(
+      ftyp,
+      box("moov", concatU8(
+        box("mvhd", mvhd),
+        box("trak", box("mdia", concatU8(
+          box("mdhd", mdhd),
+          makeHdlr("vide"),
+          box("minf", box("stbl", concatU8(box("stsd", stsdBody), makeStts(1, 1024), makeStsz([360_000])))),
+        ))),
+      )),
+    );
+    assert.equal(
+      estimateEncodedAudioSamples(mp4VisualWrap, MAX_UNTRUSTED_AUDIO_SAMPLES, 48000).ok,
+      false,
+      `MP4 vide avc1 + ${wrapper}(esds[MP3]) must fail closed`,
+    );
+  }
+
+  // 1c. MP4 Vector C: `trak -> sinf/dinf/udta -> elst` replay bomb must be accounted and rejected.
+  const pcmHdr = new Uint8Array(36);
+  const pcmDv = new DataView(pcmHdr.buffer);
+  pcmDv.setUint32(0, 36, false);
+  for (let i = 0; i < 4; i++) pcmHdr[4 + i] = "sowt".charCodeAt(i);
+  pcmDv.setUint16(24, 1, false);
+  pcmDv.setUint16(32, 48000, false);
+  const pcmStsdBody = new Uint8Array(8 + 36);
+  new DataView(pcmStsdBody.buffer).setUint32(4, 1, false);
+  pcmStsdBody.set(pcmHdr, 8);
+  const elstEntries = 40_000;
+  const elstBody = new Uint8Array(8 + elstEntries * 12);
+  const elstDv = new DataView(elstBody.buffer);
+  elstDv.setUint32(4, elstEntries, false);
+  for (let e = 0; e < elstEntries; e++) {
+    elstDv.setUint32(8 + e * 12, 1024, false);
+    elstDv.setInt32(8 + e * 12 + 4, 0, false);
+    elstDv.setUint32(8 + e * 12 + 8, 0x00010000, false);
+  }
+  const elstBox = box("elst", elstBody);
+  for (const wrapper of ["sinf", "dinf", "udta"] as const) {
+    const mp4WrappedElst = concatU8(
+      ftyp,
+      box("moov", concatU8(
+        box("mvhd", mvhd),
+        box("trak", concatU8(
+          box(wrapper, elstBox),
+          box("mdia", concatU8(
+            box("mdhd", mdhd),
+            makeHdlr("soun"),
+            box("minf", box("stbl", concatU8(box("stsd", pcmStsdBody), makeStts(1, 1024), makeStsz([2048])))),
+          )),
+        )),
+      )),
+    );
+    assert.equal(
+      estimateEncodedAudioSamples(mp4WrappedElst, MAX_UNTRUSTED_AUDIO_SAMPLES, 48000).ok,
+      false,
+      `MP4 trak -> ${wrapper} -> elst replay bomb must be rejected`,
+    );
+  }
+
+  // 2. SVG: CDATA entity-decoding differential, dimensionless viewBox extreme ratio, presentation filter attr, -webkit-transform.
+  const enc = new TextEncoder();
+  const svgVectors = [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><style><![CDATA[.a{--x:&#x2f;*}svg{width:99999px;height:99999px;filter:blur(99999px)}.b{--y:*&#x2f;}]]></style><rect width="100" height="100"/></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1e-9 1000"><rect width="1" height="1000"/></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1e-9"><rect width="1000" height="1"/></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" filter="blur(99999px)"/></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" style="-webkit-transform:scale(99999)"><rect width="100" height="100"/></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" style="-webkit-backdrop-filter:blur(99999px)"><rect width="100" height="100"/></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" style="translate:100px 200px"><rect width="100" height="100"/></svg>`,
+  ];
+  for (const svg of svgVectors) {
+    assert.equal(inspectSvgPayload(enc.encode(svg)).ok, false, `must reject SVG vector: ${svg}`);
+  }
+  const benignFilterSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><filter id="f1"><feGaussianBlur stdDeviation="2"/></filter></defs><rect width="100" height="100" filter="url(#f1)"/></svg>`;
+  assert.equal(inspectSvgPayload(enc.encode(benignFilterSvg)).ok, true, "benign local url(#id) filter and normal viewBox must remain allowed");
+
+  // 3. Frame sandbox: unconditional <style> CSSOM & type-attr restoration + ScreenOrientation / NetworkInformation / PermissionStatus inline handlers.
+  const childScript = `
+    import assert from "node:assert/strict";
+    import { installScopedEventListeners } from "./shared/frame-sandbox.ts";
+
+    class FakeNode {
+      constructor(name) {
+        this._nodeName = name;
+        this.parentNode = null;
+        this.children = [];
+        this._text = "";
+        this._attrs = new Map();
+        this._sheetRules = [];
+      }
+      appendChild(c) {
+        c.parentNode = this;
+        this.children.push(c);
+        return c;
+      }
+      get nodeName() { return this._nodeName; }
+      get firstChild() { return this.children[0] ?? null; }
+      get nextSibling() {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.children.indexOf(this);
+        return idx >= 0 ? (this.parentNode.children[idx + 1] ?? null) : null;
+      }
+      get textContent() { return this._text; }
+      set textContent(v) {
+        this._text = String(v);
+        this._sheetRules = this._text ? [this._text] : [];
+      }
+      removeChild(c) {
+        this.children = this.children.filter((x) => x !== c);
+        if (c.parentNode === this) c.parentNode = null;
+      }
+    }
+    class FakeElement extends FakeNode {
+      getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; }
+      setAttribute(k, v) { this._attrs.set(k, String(v)); }
+      removeAttribute(k) { this._attrs.delete(k); }
+    }
+    class FakeCSSStyleSheet {
+      constructor(node) { this._node = node; }
+      get cssRules() { return this._node._sheetRules; }
+      insertRule(rule, idx = 0) { this._node._sheetRules.splice(idx, 0, rule); }
+      deleteRule(idx) { this._node._sheetRules.splice(idx, 1); }
+    }
+    class FakeHTMLStyleElement extends FakeElement {
+      constructor(text) {
+        super("STYLE");
+        this._text = text;
+        this._sheetRules = text ? [text] : [];
+        this._sheet = new FakeCSSStyleSheet(this);
+        this._disabled = false;
+        this._media = "";
+      }
+      get sheet() { return this._sheet; }
+      get disabled() { return this._disabled; }
+      set disabled(v) { this._disabled = Boolean(v); }
+      get media() { return this._media; }
+      set media(v) { this._media = String(v); }
+    }
+    class FakeScreenOrientation {
+      constructor() { this._onchange = null; }
+      get onchange() { return this._onchange; }
+      set onchange(v) { this._onchange = v; }
+    }
+    class FakeNetworkInformation {
+      constructor() { this._onchange = null; }
+      get onchange() { return this._onchange; }
+      set onchange(v) { this._onchange = v; }
+    }
+    class FakePermissionStatus {
+      constructor() { this._onchange = null; }
+      get onchange() { return this._onchange; }
+      set onchange(v) { this._onchange = v; }
+    }
+
+    const baseStyle = new FakeHTMLStyleElement("canvas{width:100%}");
+    const emptyStyle = new FakeHTMLStyleElement("");
+    const head = new FakeElement("HEAD");
+    head.appendChild(baseStyle);
+    head.appendChild(emptyStyle);
+    const body = new FakeElement("BODY");
+    const docEl = new FakeElement("HTML");
+    docEl.appendChild(head);
+    docEl.appendChild(body);
+    const doc = { documentElement: docEl, head, body };
+    const orientation = new FakeScreenOrientation();
+    const connection = new FakeNetworkInformation();
+    const perm = new FakePermissionStatus();
+
+    const target = {
+      document: doc,
+      Node: FakeNode,
+      Element: FakeElement,
+      HTMLStyleElement: FakeHTMLStyleElement,
+      CSSStyleSheet: FakeCSSStyleSheet,
+      ScreenOrientation: FakeScreenOrientation,
+      NetworkInformation: FakeNetworkInformation,
+      PermissionStatus: FakePermissionStatus,
+      screen: { orientation },
+      navigator: { connection },
+    };
+
+    const scoped = installScopedEventListeners({ target, pruneAddedDomNodes: true });
+    // Mutate stylesheets via CSSOM (leaving textContent identical) and disable via type attr.
+    baseStyle.sheet.insertRule("canvas{display:none!important}", 0);
+    baseStyle.setAttribute("type", "text/plain");
+    emptyStyle.sheet.insertRule("body{visibility:hidden}", 0);
+    assert.equal(baseStyle.sheet.cssRules.length, 2);
+    assert.equal(emptyStyle.sheet.cssRules.length, 1);
+
+    let staleHits = 0;
+    orientation.onchange = () => { staleHits++; };
+    connection.onchange = () => { staleHits++; };
+    perm.onchange = () => { staleHits++; };
+    const capturedPermHandler = perm.onchange;
+
+    scoped.resetEpoch();
+    assert.deepEqual(baseStyle.sheet.cssRules, ["canvas{width:100%}"], "CSSOM mutation on baseline <style> must be wiped even when textContent matched");
+    assert.equal(baseStyle.getAttribute("type"), null, "baseline <style type> attribute tampering must be removed");
+    assert.deepEqual(emptyStyle.sheet.cssRules, [], "CSSOM mutation on empty baseline <style> must be cleared");
+    assert.equal(orientation.onchange, null, "screen.orientation.onchange must be cleared on resetEpoch");
+    assert.equal(connection.onchange, null, "navigator.connection.onchange must be cleared on resetEpoch");
+    capturedPermHandler?.({});
+    assert.equal(staleHits, 0, "prior-epoch PermissionStatus.onchange must be inert after resetEpoch");
+    console.log("PASS46_SANDBOX_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", childScript], { encoding: "utf8", timeout: 15000 });
+  assert.equal(run.status, 0, `Pass 46 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /PASS46_SANDBOX_OK/);
+
+  // 4. Packaged QA file-read blocking, window.open blocking, bridgeDir override, and Electron/conversation wiring.
+  assert.equal(isPackagedQaFileReadBlocked({ isPackaged: true, qaPort: "9333", qaConsentAllowed: false }), true);
+  assert.equal(isPackagedQaFileReadBlocked({ isPackaged: true, qaPort: null, qaConsentAllowed: true }), true);
+  assert.equal(isPackagedQaFileReadBlocked({ isPackaged: true, qaPort: null, qaConsentAllowed: false }), false);
+  assert.equal(isPackagedQaFileReadBlocked({ isPackaged: false, qaPort: "9333", qaConsentAllowed: true }), false);
+
+  assert.equal(
+    isAllowedDesktopWindowOpen("https://example.com", "file:///app/dist/index.html", {
+      appIndexUrl: "file:///app/dist/index.html",
+      packagedQaBlocked: true,
+    }),
+    false,
+    "packaged CDP mode must block window.open -> shell.openExternal",
+  );
+  assert.equal(
+    isAllowedDesktopWindowOpen("https://example.com", "file:///app/dist/index.html", {
+      appIndexUrl: "file:///app/dist/index.html",
+      packagedQaBlocked: false,
+    }),
+    true,
+  );
+  assert.equal(bridgeDir(" /tmp/explicit-dir "), "/tmp/explicit-dir");
+  assert.equal(discoveryPath("/tmp/explicit-dir"), join("/tmp/explicit-dir", "bridge.json"));
+
+  const mainSrc = readFileSync(resolve(process.cwd(), "electron", "main.ts"), "utf8");
+  assert.match(mainSrc, /delete process\.env\.OMNISYNTH_QA_USER_DATA_DIR;/);
+  assert.match(mainSrc, /blockFilePathAttachments:\s*isPackagedQaFileReadBlocked\(/);
+  assert.match(mainSrc, /if \(isPackagedQaFileReadBlocked\(\{ isPackaged: app\.isPackaged, qaPort, qaConsentAllowed \}\)\) return \[\];/);
+  assert.match(mainSrc, /packagedQaBlocked:\s*isPackagedQaCapabilityBlocked\(/);
+  assert.match(mainSrc, /!isPackagedQaCapabilityBlocked\(\{ isPackaged: app\.isPackaged, qaPort \}\) &&\s*v\.protocol === "https:"/);
+
+  const bridgeSrc = readFileSync(resolve(process.cwd(), "electron", "bridge.ts"), "utf8");
+  assert.match(bridgeSrc, /if \(this\.blockFilePathAttachments\)/);
+  assert.match(bridgeSrc, /if \(rawPaths\.length > 0 && this\.blockFilePathAttachments\)/);
+  assert.match(bridgeSrc, /bridgeDir\(this\.dataDir\)/);
+
+  const providersSrc = readFileSync(resolve(process.cwd(), "electron", "providers.ts"), "utf8");
+  assert.match(providersSrc, /async function ollamaProvider\(\)[\s\S]*?if \(isQaCredentialsIsolated\(\)\)/);
+
+  const dittoSrc = readFileSync(resolve(process.cwd(), "electron", "ditto.ts"), "utf8");
+  assert.match(dittoSrc, /\(session\.endpointApiOrigin \?\? DEFAULT_DITTO_API_ORIGIN\) === issuingApiOrigin \? session\.endpoint : undefined/);
+
+  const convSrc = readFileSync(resolve(process.cwd(), "src", "lib", "conversation.ts"), "utf8");
+  assert.match(convSrc, /turn\.id !== active\?\.id && !turn\.external && words\.every/);
+  assert.match(convSrc, /if \(!turn \|\| turn\.external\) return "No conversation turn with that id\.";/);
 });

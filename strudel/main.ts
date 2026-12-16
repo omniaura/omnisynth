@@ -27,8 +27,10 @@ type Pattern = { analyze(id: number): Pattern; queryArc(start: number, end: numb
 const MAX_STRUDEL_CYCLE_EVENTS = 4096;
 const MAX_STRUDEL_CPS = 32;
 const MAX_STRUDEL_SPAN_CYCLES = 16_384;
-const MAX_REVERB_SECONDS = 20;
+const MAX_REVERB_SECONDS = 10;
 const MAX_REVERB_FADE_SECONDS = 10;
+const MAX_EVAL_REVERB_GENERATIONS = 16;
+let evalReverbGenerations = 0;
 const BAND_RANGES: ReadonlyArray<readonly [number, number]> = [[1, 6], [6, 24], [24, 80], [80, 200]];
 // Capture primordials and lock down realm, graphics/WebGL/WASM, and Web Audio surfaces before untrusted Strudel code runs.
 const _Number = Number;
@@ -242,6 +244,11 @@ let inBoundedQuery = false;
     const n = _Number(f);
     return _isFinite(n) ? _MathMax(0, _MathMin(MAX_REVERB_FADE_SECONDS, n)) : 0.1;
   };
+  const clampFreq = (hz: unknown, fallback: number): unknown => {
+    if (hz === undefined) return undefined;
+    const n = _Number(hz);
+    return _isFinite(n) ? _MathMax(20, _MathMin(24000, n)) : fallback;
+  };
   _ObjectDefineProperty(proto, "createReverb", {
     configurable: false,
     writable: false,
@@ -251,6 +258,8 @@ let inBoundedQuery = false;
       const rawFade = args[1];
       args[0] = clampDuration(rawDuration);
       args[1] = clampFade(rawFade);
+      if (args.length > 2 && args[2] !== undefined) args[2] = clampFreq(args[2], 10000);
+      if (args.length > 3 && args[3] !== undefined) args[3] = clampFreq(args[3], 5000);
       const convolver = _ReflectApply(origCreate, this, args);
       if (rawDuration !== undefined) convolver.duration = args[0];
       if (rawFade !== undefined) convolver.fade = args[1];
@@ -261,10 +270,18 @@ let inBoundedQuery = false;
           writable: false,
           enumerable: true,
           value(...g: unknown[]) {
+            // Rate-limit per-eval reverb IR regeneration so varying roomdim/roomsize/roomlp
+            // on every hap cannot trigger synchronous main-thread Math.pow() storms.
+            if (evalReverbGenerations >= MAX_EVAL_REVERB_GENERATIONS && convolver.buffer) {
+              return;
+            }
+            evalReverbGenerations++;
             const gDur = g[0];
             const gFade = g[1];
             g[0] = clampDuration(gDur);
             g[1] = clampFade(gFade);
+            if (g.length > 2 && g[2] !== undefined) g[2] = clampFreq(g[2], 10000);
+            if (g.length > 3 && g[3] !== undefined) g[3] = clampFreq(g[3], 5000);
             _ReflectApply(origGenerate, convolver, g);
             if (gDur !== undefined) convolver.duration = g[0];
             if (gFade !== undefined) convolver.fade = g[1];
@@ -696,6 +713,7 @@ function clearEvalEffects(mode: "all" | "prior-only" = "all"): void {
   if (_cancelAnimationFrame) {
     drainTimers(evalRafs as Map<unknown, number>, (id) => _cancelAnimationFrame(id as number), null);
   }
+  evalReverbGenerations = 0;
   scopedListeners.resetEpoch();
   closeUntrustedAudioContexts();
 }
@@ -735,12 +753,14 @@ function installEvalTimers(): void {
           if (isSettling) {
             scopedListeners.resetEpoch();
             closeUntrustedAudioContexts();
+            evalReverbGenerations = 0;
             // Also prune any effects created by immediate async promise continuations resumed by `cb`.
             _ReflectApply(_PromiseThen, _PromiseResolve(), [
               () => {
                 if (settlingEvalEpoch === ownerEpoch && activeEvalTicket === null) {
                   scopedListeners.resetEpoch();
                   closeUntrustedAudioContexts();
+                  evalReverbGenerations = 0;
                 }
               },
             ]);

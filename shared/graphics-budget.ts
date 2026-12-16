@@ -1206,7 +1206,11 @@ const SVG_LENGTH_RE = /^\s*[+-]?(\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*(px|pt|pc|
 const SVG_NUM_TOKEN_RE = /[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/gi;
 const SVG_NUM_LIST_RE = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?(?:[\s,]+[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)*\s*$/i;
 const SVG_CSS_DISALLOWED_SIZE_PROP_RE =
-  /(?:^|[;{}\s)/])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|aspect-ratio|contain-intrinsic-size|contain-intrinsic-width|contain-intrinsic-height|contain-intrinsic-block-size|contain-intrinsic-inline-size|font-size|font|zoom|filter|backdrop-filter|-webkit-filter|transform|scale)\s*:/i;
+  /(?:^|[;{}\s)/])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|aspect-ratio|contain-intrinsic-size|contain-intrinsic-width|contain-intrinsic-height|contain-intrinsic-block-size|contain-intrinsic-inline-size|font-size|font|zoom|filter|backdrop-filter|-webkit-filter|-webkit-backdrop-filter|transform|-webkit-transform|scale|translate|rotate)\s*:/i;
+// Allow only explicit keyword values or a single local `#id` reference in SVG2 presentation `filter` attributes;
+// reject CSS filter functions like `blur(99999px)` or `drop-shadow(...)` that bypass `<filter>` complexity caps.
+const SVG_SAFE_FILTER_ATTR_RE =
+  /^(?:none|inherit|initial|unset|revert|url\(\s*(?:"#[A-Za-z0-9_.:-]+"|'#[A-Za-z0-9_.:-]+'|#[A-Za-z0-9_.:-]+)\s*\))$/i;
 
 const SVG_SMIL_ANIMATION_TAGS = new _Set<string>([
   "set",
@@ -1441,17 +1445,27 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         if (!cssCheck.ok) return cssCheck;
       }
     }
+    const rawElemFilters = attrs.filter;
+    if (rawElemFilters) {
+      for (let fi = 0; fi < rawElemFilters.length; fi++) {
+        const decodedFilter = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawElemFilters[fi]), []) as string;
+        if (decodedFilter && _ReflectApply(_RegExpExec, SVG_SAFE_FILTER_ATTR_RE, [decodedFilter]) === null) {
+          return { ok: false, reason: `SVG <${localTag}> filter attribute uses disallowed filter syntax` };
+        }
+      }
+    }
 
     if (localTag === "style" && !selfClosing) {
       // Inspect raw CSS inside `<style>...</style>` (including CDATA bodies) so CSS rules cannot
-      // override `<svg>`/`<filter>` dimensions or `:root` font-size.
+      // override `<svg>`/`<filter>` dimensions or `:root` font-size. Per XML 1.0 §2.7, decode
+      // character references only on non-CDATA text segments; CDATA content is literal CSS.
       let sPos = i;
       let cssContent = "";
       let closedStyle = false;
       while (sPos < len) {
         const nextLt = _ReflectApply(_StringIndexOf, text, ["<", sPos]) as number;
         if (nextLt < 0) break;
-        cssContent += _ReflectApply(_StringSlice, text, [sPos, nextLt]) as string;
+        cssContent += decodeXmlAttrEntities(_ReflectApply(_StringSlice, text, [sPos, nextLt]) as string);
         if ((_ReflectApply(_StringSlice, text, [nextLt, nextLt + 9]) as string) === "<![CDATA[") {
           const cEnd = _ReflectApply(_StringIndexOf, text, ["]]>", nextLt + 9]) as number;
           if (cEnd < 0) return { ok: false, reason: "SVG <style> contains unterminated CDATA section" };
@@ -1488,7 +1502,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       if (!closedStyle) {
         return { ok: false, reason: "SVG <style> element is unterminated" };
       }
-      const cssCheck = inspectSvgCssSizing(decodeXmlAttrEntities(cssContent), "SVG <style>");
+      const cssCheck = inspectSvgCssSizing(cssContent, "SVG <style>");
       if (!cssCheck.ok) return cssCheck;
       continue;
     }
@@ -1648,6 +1662,26 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
                 if (!_isFinite(derivedW) || derivedW > MAX_SVG_SINGLE_DIM || derivedW * maxHPx > MAX_SVG_AREA) {
                   return { ok: false, reason: "SVG viewBox-derived dimensions exceed maximum surface limit" };
                 }
+              }
+            }
+            // Even when both width and height are omitted/auto, Blink derives replaced-element
+            // dimensions from the intrinsic `viewBox` aspect ratio (e.g. default 300px width
+            // times `vbH / vbW`, or a sized container axis). Reject extreme ratios fail-closed.
+            if (maxWPx === null && maxHPx === null && vbW > 0 && vbH > 0) {
+              const defaultDerivedH = (300 * vbH) / vbW;
+              const defaultDerivedW = (150 * vbW) / vbH;
+              const aspectRatio = _MathMax(vbW / vbH, vbH / vbW);
+              if (
+                !_isFinite(defaultDerivedH) ||
+                !_isFinite(defaultDerivedW) ||
+                !_isFinite(aspectRatio) ||
+                defaultDerivedH > MAX_SVG_SINGLE_DIM ||
+                defaultDerivedW > MAX_SVG_SINGLE_DIM ||
+                300 * defaultDerivedH > MAX_SVG_AREA ||
+                defaultDerivedW * 150 > MAX_SVG_AREA ||
+                aspectRatio > MAX_SURFACE_DIM
+              ) {
+                return { ok: false, reason: "SVG viewBox aspect ratio exceeds maximum surface limit" };
               }
             }
           }

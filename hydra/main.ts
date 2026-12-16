@@ -77,8 +77,6 @@ const _MessageEventOriginGet =
 const _MessageEventDataGet =
   typeof MessageEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "data")?.get : undefined;
 const _NodeAppendChild = typeof Node !== "undefined" ? Node.prototype.appendChild : undefined;
-const _NodeIsConnectedGet =
-  typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "isConnected")?.get : undefined;
 const _NodeTextContentDesc =
   typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "textContent") : undefined;
 const _NodeTextContentGet = _NodeTextContentDesc?.get;
@@ -92,6 +90,10 @@ const _StyleMediaSet =
   typeof HTMLStyleElement !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(HTMLStyleElement.prototype, "media")?.set
     : undefined;
+const _NodeParentNodeGet =
+  typeof Node !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "parentNode")?.get
+    : undefined;
 const _WindowInnerWidthGet =
   _ObjectGetOwnPropertyDescriptor(window, "innerWidth")?.get ??
   (typeof Window !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Window.prototype, "innerWidth")?.get : undefined);
@@ -102,8 +104,8 @@ const _EventTargetAddListener =
   typeof EventTarget !== "undefined" ? EventTarget.prototype.addEventListener : undefined;
 const _parent = parent;
 const _postMessage = _parent.postMessage.bind(_parent);
-// Lock [Replaceable] window.parent so untrusted sketches cannot shadow it with a getter
-// that executes on every 30 Hz audio postMessage across sketch resets.
+// Lock [Replaceable] window.parent, window.innerWidth, and window.innerHeight so untrusted sketches
+// cannot shadow them with persistent getters that execute on postMessage or resize across resets.
 try {
   const parentDesc = _ObjectGetOwnPropertyDescriptor(window, "parent");
   if (!parentDesc || parentDesc.configurable !== false) {
@@ -115,6 +117,34 @@ try {
   }
 } catch {
   /* ignore if host prevents redefining window.parent */
+}
+if (typeof _WindowInnerWidthGet === "function") {
+  try {
+    const iwDesc = _ObjectGetOwnPropertyDescriptor(window, "innerWidth");
+    if (!iwDesc || iwDesc.configurable !== false) {
+      _ObjectDefineProperty(window, "innerWidth", {
+        configurable: false,
+        enumerable: iwDesc?.enumerable ?? true,
+        get: () => _ReflectApply(_WindowInnerWidthGet, window, []),
+      });
+    }
+  } catch {
+    /* ignore if host prevents redefining window.innerWidth */
+  }
+}
+if (typeof _WindowInnerHeightGet === "function") {
+  try {
+    const ihDesc = _ObjectGetOwnPropertyDescriptor(window, "innerHeight");
+    if (!ihDesc || ihDesc.configurable !== false) {
+      _ObjectDefineProperty(window, "innerHeight", {
+        configurable: false,
+        enumerable: ihDesc?.enumerable ?? true,
+        get: () => _ReflectApply(_WindowInnerHeightGet, window, []),
+      });
+    }
+  } catch {
+    /* ignore if host prevents redefining window.innerHeight */
+  }
 }
 // Unguessable per-frame capability token generated before any untrusted Hydra sketch runs.
 // Authenticates frame -> parent control messages so untrusted sketches cannot spoof `ready` or `result`.
@@ -152,6 +182,21 @@ installGraphicsAllocationGuards({
   maxDim: MAX_HYDRA_DIM,
   allowWebglContext: () => allowHostWebglContext,
 });
+// Capture budget-guarded HTMLCanvasElement.prototype.{width,height} accessors AFTER
+// `installGraphicsAllocationGuards()` so host resize/reset paths cannot be intercepted by
+// own non-configurable accessors installed on `#hydra` by an untrusted sketch.
+const _CanvasWidthDesc =
+  typeof HTMLCanvasElement !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(HTMLCanvasElement.prototype, "width")
+    : undefined;
+const _CanvasHeightDesc =
+  typeof HTMLCanvasElement !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(HTMLCanvasElement.prototype, "height")
+    : undefined;
+const _CanvasWidthGet = _CanvasWidthDesc?.get;
+const _CanvasWidthSet = _CanvasWidthDesc?.set;
+const _CanvasHeightGet = _CanvasHeightDesc?.get;
+const _CanvasHeightSet = _CanvasHeightDesc?.set;
 // Only the app may drive this frame: its file:// window in production or the
 // Vite dev server. The asset server's CSP frame-ancestors allows the same set.
 const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420"]);
@@ -190,6 +235,45 @@ const readInnerHeight = (): number =>
   typeof _WindowInnerHeightGet === "function"
     ? (_ReflectApply(_WindowInnerHeightGet, window, []) as number)
     : window.innerHeight;
+const readCanvasWidth = (): number =>
+  canvas && typeof _CanvasWidthGet === "function"
+    ? (_ReflectApply(_CanvasWidthGet, canvas, []) as number)
+    : canvas.width;
+const readCanvasHeight = (): number =>
+  canvas && typeof _CanvasHeightGet === "function"
+    ? (_ReflectApply(_CanvasHeightGet, canvas, []) as number)
+    : canvas.height;
+const writeCanvasDimensions = (w: number, h: number): void => {
+  if (!canvas) return;
+  if (typeof _CanvasWidthSet === "function") _ReflectApply(_CanvasWidthSet, canvas, [w]);
+  else canvas.width = w;
+  if (typeof _CanvasHeightSet === "function") _ReflectApply(_CanvasHeightSet, canvas, [h]);
+  else canvas.height = h;
+};
+// Lock `width` and `height` as non-configurable delegating accessors directly on `#hydra`
+// so untrusted sketches cannot install persistent own getters/setters that survive sketch resets.
+if (canvas) {
+  if (typeof _CanvasWidthGet === "function" && typeof _CanvasWidthSet === "function") {
+    try {
+      _ObjectDefineProperty(canvas, "width", {
+        configurable: false,
+        enumerable: true,
+        get() { return _ReflectApply(_CanvasWidthGet, canvas, []); },
+        set(v: number) { _ReflectApply(_CanvasWidthSet, canvas, [v]); },
+      });
+    } catch { /* ignore */ }
+  }
+  if (typeof _CanvasHeightGet === "function" && typeof _CanvasHeightSet === "function") {
+    try {
+      _ObjectDefineProperty(canvas, "height", {
+        configurable: false,
+        enumerable: true,
+        get() { return _ReflectApply(_CanvasHeightGet, canvas, []); },
+        set(v: number) { _ReflectApply(_CanvasHeightSet, canvas, [v]); },
+      });
+    } catch { /* ignore */ }
+  }
+}
 // Filter synthetic (untrusted) `webglcontextlost`/`webglcontextrestored` events on `#hydra` before
 // `new Hydra(...)` initializes `regl`, so an untrusted sketch cannot call
 // `canvas.dispatchEvent(new Event("webglcontextlost"))` to permanently brick subsequent sketches
@@ -240,10 +324,13 @@ delete (canvas as { addEventListener?: unknown }).addEventListener;
 // cannot hook `gl.drawArrays` to execute during `tickFrame()` with `hostOutputResourceDepth === 1`.
 allowHostWebglContext = false;
 sealWebglPrototypes(hostGl);
-window.addEventListener("resize", () => {
-  canvas.width = capDim(window.innerWidth, 1);
-  canvas.height = capDim(window.innerHeight, 1);
-  hydra.setResolution(canvas.width, canvas.height);
+let hostSetResolution: ((w: number, h: number) => unknown) | null = null;
+window.addEventListener("resize", (event) => {
+  if (!isTrustedEvent(event)) return;
+  const w = capDim(readInnerWidth(), 1);
+  const h = capDim(readInnerHeight(), 1);
+  writeCanvasDimensions(w, h);
+  hostSetResolution?.(w, h);
 });
 
 // Standard sketches call a.setBins()/a.setSmooth()/a.show(); our bands are fixed, so these are no-ops.
@@ -293,7 +380,7 @@ const wrapMethodCapped = (target: object, method: "resize" | "setResolution", lo
     writable: false,
     enumerable: desc.enumerable ?? false,
     value(this: unknown, w: unknown, h: unknown) {
-      return _ReflectApply(orig, this, [capDim(w, canvas.width), capDim(h, canvas.height)]);
+      return _ReflectApply(orig, this, [capDim(w, readCanvasWidth()), capDim(h, readCanvasHeight())]);
     },
   });
   if (!seen) {
@@ -333,19 +420,36 @@ for (let i = 0; i < 4; i++) {
   capResize(synth[`s${i}`] as object | undefined, false);
 }
 const { resetSketch, tickFrame } = hardenHydraRuntime(hydraRec, synth as unknown as Record<string, unknown>);
-const hostSetResolution =
+hostSetResolution =
   typeof hydra.setResolution === "function"
     ? (_ReflectApply(_FunctionBind, hydra.setResolution, [hydra]) as (w: number, h: number) => unknown)
     : null;
+const ensureParent = (child: Node | null | undefined, expectedParent: Node | null | undefined): void => {
+  if (!child || !expectedParent || !_NodeAppendChild) return;
+  const currentParent = _NodeParentNodeGet ? _ReflectApply(_NodeParentNodeGet, child, []) : child.parentNode;
+  if (currentParent !== expectedParent) {
+    _ReflectApply(_NodeAppendChild, expectedParent, [child]);
+  }
+};
 const restoreHydraSurface = (): void => {
   try {
-    if (hostStyleNode && hostHead && _NodeAppendChild) {
-      const styleConnected = _NodeIsConnectedGet ? Boolean(_ReflectApply(_NodeIsConnectedGet, hostStyleNode, [])) : hostStyleNode.isConnected;
-      if (!styleConnected) _ReflectApply(_NodeAppendChild, hostHead, [hostStyleNode]);
-      if (_NodeTextContentGet && _NodeTextContentSet) {
-        if (_ReflectApply(_NodeTextContentGet, hostStyleNode, []) !== hostStyleInitialText) {
-          _ReflectApply(_NodeTextContentSet, hostStyleNode, [hostStyleInitialText]);
+    // Restore the exact DOM ancestor chain (`document -> html -> head/body`, `head -> style`,
+    // `body -> #hydra`) so reparenting `#hydra` into `<head>` or detaching `<body>`/`<head>`/`<html>`
+    // cannot permanently blank visuals across sketch resets.
+    ensureParent(hostDocEl, document);
+    ensureParent(hostHead, hostDocEl);
+    ensureParent(hostBody, hostDocEl);
+    if (hostStyleNode && hostHead) {
+      ensureParent(hostStyleNode, hostHead);
+      if (_ElementRemoveAttribute) {
+        for (const attr of ["type", "media", "disabled", "hidden", "style", "class"] as const) {
+          try { _ReflectApply(_ElementRemoveAttribute, hostStyleNode, [attr]); } catch { /* ignore */ }
         }
+      }
+      // Unconditionally rewrite textContent so CSSOM mutations (`sheet.insertRule`/`deleteRule`)
+      // that leave `textContent` unchanged are wiped and the stylesheet is rebuilt cleanly.
+      if (_NodeTextContentSet) {
+        _ReflectApply(_NodeTextContentSet, hostStyleNode, [hostStyleInitialText]);
       }
       if (_StyleDisabledSet) {
         try { _ReflectApply(_StyleDisabledSet, hostStyleNode, [false]); } catch { /* ignore */ }
@@ -354,12 +458,9 @@ const restoreHydraSurface = (): void => {
         try { _ReflectApply(_StyleMediaSet, hostStyleNode, [""]); } catch { /* ignore */ }
       }
     }
-    if (canvas && hostBody && _NodeAppendChild) {
-      const canvasConnected = _NodeIsConnectedGet ? Boolean(_ReflectApply(_NodeIsConnectedGet, canvas, [])) : canvas.isConnected;
-      if (!canvasConnected) _ReflectApply(_NodeAppendChild, hostBody, [canvas]);
-    }
+    ensureParent(canvas, hostBody);
     if (_ElementRemoveAttribute) {
-      for (const el of [hostDocEl, hostBody, canvas]) {
+      for (const el of [hostDocEl, hostHead, hostBody, canvas]) {
         if (el) {
           for (const attr of ["style", "hidden", "class"] as const) {
             try {
@@ -373,8 +474,7 @@ const restoreHydraSurface = (): void => {
     }
     const w = capDim(readInnerWidth(), 1);
     const h = capDim(readInnerHeight(), 1);
-    canvas.width = w;
-    canvas.height = h;
+    writeCanvasDimensions(w, h);
     hostSetResolution?.(w, h);
   } catch {
     /* ignore surface restoration failure */

@@ -217,6 +217,9 @@ function opencodeProvider(): ProviderInfo {
 }
 
 async function ollamaProvider(): Promise<ProviderInfo> {
+  if (isQaCredentialsIsolated()) {
+    return { id: "ollama", label: "Ollama (local)", baseUrl: OLLAMA_URL, authenticated: false, note: "Isolated QA profile" };
+  }
   try {
     const res = await fetch("http://127.0.0.1:11434/api/tags", { redirect: "error", signal: AbortSignal.timeout(800) });
     if (res.ok) {

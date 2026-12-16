@@ -221,7 +221,7 @@ export const conversation = createRoot(() => {
         scanned++;
         lastAt = turn.at;
         const text = JSON.stringify([turn.prompt, turn.messages]).toLowerCase();
-        if (turn.id !== active?.id && words.every((word) => text.includes(word))) matches.push(turn);
+        if (turn.id !== active?.id && !turn.external && words.every((word) => text.includes(word))) matches.push(turn);
         cursor.continue();
       };
       request.onerror = () => reject(request.error);
@@ -237,7 +237,7 @@ export const conversation = createRoot(() => {
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
-    if (!turn) return "No conversation turn with that id.";
+    if (!turn || turn.external) return "No conversation turn with that id.";
     const full = JSON.stringify({ prompt: turn.prompt, messages: turn.messages, outcome: turn.outcome });
     let start = Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : 0;
     if (start > 0 && start < full.length && full.charCodeAt(start - 1) >= 0xd800 && full.charCodeAt(start - 1) <= 0xdbff && full.charCodeAt(start) >= 0xdc00 && full.charCodeAt(start) <= 0xdfff) start++;

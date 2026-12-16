@@ -256,9 +256,9 @@ test("Math/chord global clobbering cannot bypass cycle/frame caps and extreme ro
       const afterBareGenerate = { duration: node?.duration, fade: node?.fade };
       return { afterCreate, afterBareGenerate };
     });
-    assert.equal(metaCheck.afterCreate.duration, 20);
+    assert.equal(metaCheck.afterCreate.duration, 10);
     assert.equal(metaCheck.afterCreate.fade, 10);
-    assert.ok((metaCheck.afterBareGenerate.duration ?? 999) <= 20);
+    assert.ok((metaCheck.afterBareGenerate.duration ?? 999) <= 10);
     assert.ok((metaCheck.afterBareGenerate.fade ?? 999) <= 10);
   } finally {
     await host.close();

@@ -11547,6 +11547,16 @@ test("Pass 45: MP4 VisualSampleEntry/PCM/esds, SVG % viewBox & CSS Nesting, Canv
       "width=4096 + height=1% + skewed viewBox must fail aspect-ratio derivation",
     );
     assert.equal(
+      inspectSvgPayload(enc('<svg xmlns="http://www.w3.org/2000/svg" width="400%" viewBox="0 0 1 1000"></svg>')).ok,
+      false,
+      "width=400% + omitted height + skewed viewBox must fail aspect-ratio derivation",
+    );
+    assert.equal(
+      inspectSvgPayload(enc('<svg xmlns="http://www.w3.org/2000/svg" height="400%" viewBox="0 0 1000 1"></svg>')).ok,
+      false,
+      "height=400% + omitted width + skewed viewBox must fail aspect-ratio derivation",
+    );
+    assert.equal(
       inspectSvgPayload(enc('<svg xmlns="http://www.w3.org/2000/svg" width="1%" height="1%" viewBox="0 0 65536 65536"></svg>')).ok,
       false,
       "percentage width/height must still enforce viewBox area cap",
@@ -11613,8 +11623,19 @@ test("Pass 45: MP4 VisualSampleEntry/PCM/esds, SVG % viewBox & CSS Nesting, Canv
       set oncancel(fn) { this._oncancel = fn; }
       cancel() { cancelCalls++; if (this._oncancel) this._oncancel({}); }
     }
+    class FakeStyle extends FakeNode {
+      constructor(text, disabled = false, media = "") {
+        super("STYLE", text);
+        this._disabled = disabled;
+        this._media = media;
+      }
+      get disabled() { return this._disabled; }
+      set disabled(v) { this._disabled = Boolean(v); }
+      get media() { return this._media; }
+      set media(v) { this._media = String(v); }
+    }
     const baseHead = new FakeNode("HEAD");
-    const baseStyle = new FakeNode("STYLE", "canvas{width:100%}");
+    const baseStyle = new FakeStyle("canvas{width:100%}", true, "print");
     baseHead.appendChild(baseStyle);
     const baseBody = new FakeNode("BODY");
     const baseCanvas = new FakeNode("CANVAS");
@@ -11624,10 +11645,10 @@ test("Pass 45: MP4 VisualSampleEntry/PCM/esds, SVG % viewBox & CSS Nesting, Canv
     docEl.appendChild(baseBody);
     const anim = new FakeAnimation();
     class FakeDoc {
-      constructor() { this._sheets = []; }
-      get documentElement() { return docEl; }
-      get head() { return baseHead; }
-      get body() { return baseBody; }
+      constructor() { this._sheets = []; this._docEl = docEl; this._head = baseHead; this._body = baseBody; }
+      get documentElement() { return this._docEl; }
+      get head() { return this._head; }
+      get body() { return this._body; }
       get adoptedStyleSheets() { return this._sheets; }
       set adoptedStyleSheets(v) { this._sheets = v; }
       getAnimations() { return [anim]; }
@@ -11639,17 +11660,26 @@ test("Pass 45: MP4 VisualSampleEntry/PCM/esds, SVG % viewBox & CSS Nesting, Canv
       EventTarget: FakeET,
       Node: FakeNode,
       Element: FakeElement,
+      HTMLStyleElement: FakeStyle,
       Document: FakeDoc,
       Animation: FakeAnimation,
       MediaQueryList: FakeMQL,
       document: doc,
     };
     const scoped = installScopedEventListeners({ target: fakeWin, label: "Pass45Test", pruneAddedDomNodes: true });
-    // Attacker mutates baseline <style>, injects nested node inside baseCanvas, poisons Animation.cancel & oncancel,
-    // adds adoptedStyleSheets, and shadows document.body / document.adoptedStyleSheets with non-configurable own props!
+    // Attacker mutates baseline <style> (text, disabled, media), injects nested node inside baseCanvas,
+    // replaces document.body with an attacker root containing an injected <style> & inline handler,
+    // poisons Animation.cancel & oncancel, adds adoptedStyleSheets, and shadows document.body / adoptedStyleSheets.
     baseStyle.textContent = "canvas{display:none!important}";
+    baseStyle.disabled = false;
+    baseStyle.media = "all";
     const nestedEvil = new FakeNode("STYLE", "evil");
     baseCanvas.appendChild(nestedEvil);
+    const replacementBody = new FakeNode("BODY");
+    const replacementEvilStyle = new FakeNode("STYLE", "body{display:none}");
+    replacementBody.appendChild(replacementEvilStyle);
+    replacementBody.onclick = () => {};
+    doc._body = replacementBody;
     doc.adoptedStyleSheets = ["evil-sheet"];
     let oncancelRanInNewEpoch = false;
     anim.oncancel = () => { oncancelRanInNewEpoch = true; };
@@ -11662,7 +11692,11 @@ test("Pass 45: MP4 VisualSampleEntry/PCM/esds, SVG % viewBox & CSS Nesting, Canv
 
     scoped.resetEpoch();
     assert.equal(baseCanvas.children.includes(nestedEvil), false, "nested descendant inside baseline node must be pruned");
+    assert.equal(replacementBody.children.includes(replacementEvilStyle), false, "injected node inside replacement document root must be pruned");
+    assert.equal(replacementBody.onclick, null, "inline handler on replacement document root must be cleared");
     assert.equal(baseStyle.textContent, "canvas{width:100%}", "baseline <style> textContent must be restored");
+    assert.equal(baseStyle.disabled, true, "baseline <style> original disabled state must be preserved");
+    assert.equal(baseStyle.media, "print", "baseline <style> original media state must be preserved");
     assert.deepEqual(doc._sheets, [], "real adoptedStyleSheets must be cleared despite own-property shadowing");
     assert.equal(cancelCalls, 1, "native Animation.prototype.cancel must be called despite instance shadowing");
     assert.equal(oncancelRanInNewEpoch, false, "prior-epoch Animation.oncancel must not run inside new epoch");

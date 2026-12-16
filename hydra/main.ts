@@ -92,8 +92,12 @@ const _StyleMediaSet =
   typeof HTMLStyleElement !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(HTMLStyleElement.prototype, "media")?.set
     : undefined;
-const _WindowInnerWidthGet = _ObjectGetOwnPropertyDescriptor(Window.prototype, "innerWidth")?.get;
-const _WindowInnerHeightGet = _ObjectGetOwnPropertyDescriptor(Window.prototype, "innerHeight")?.get;
+const _WindowInnerWidthGet =
+  _ObjectGetOwnPropertyDescriptor(window, "innerWidth")?.get ??
+  (typeof Window !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Window.prototype, "innerWidth")?.get : undefined);
+const _WindowInnerHeightGet =
+  _ObjectGetOwnPropertyDescriptor(window, "innerHeight")?.get ??
+  (typeof Window !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Window.prototype, "innerHeight")?.get : undefined);
 const _EventTargetAddListener =
   typeof EventTarget !== "undefined" ? EventTarget.prototype.addEventListener : undefined;
 const _parent = parent;

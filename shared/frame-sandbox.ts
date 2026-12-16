@@ -2088,7 +2088,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const initialDomNodes = new _WeakSet<object>();
   const capturedDomContainers = new _WeakSet<object>();
   const capturedDomRoots: object[] = [];
-  const capturedStyleSnapshots: Array<{ node: object; text: string }> = [];
+  const capturedStyleSnapshots: Array<{ node: object; text: string; disabled?: boolean; media?: string }> = [];
   const nodeProto =
     typeof target.Node === "function"
       ? ((target.Node as { prototype?: Record<string, unknown> }).prototype ?? null)
@@ -2115,22 +2115,26 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     : undefined;
   const docAdoptedSheetsGet = docAdoptedSheetsDesc?.get;
   const docAdoptedSheetsSet = docAdoptedSheetsDesc?.set;
-  const styleDisabledSet =
+  const styleDisabledDesc =
     typeof target.HTMLStyleElement === "function" &&
     (target.HTMLStyleElement as { prototype?: Record<string, unknown> }).prototype
       ? _ObjectGetOwnPropertyDescriptor(
           (target.HTMLStyleElement as { prototype: Record<string, unknown> }).prototype,
           "disabled",
-        )?.set
+        )
       : undefined;
-  const styleMediaSet =
+  const styleDisabledGet = styleDisabledDesc?.get;
+  const styleDisabledSet = styleDisabledDesc?.set;
+  const styleMediaDesc =
     typeof target.HTMLStyleElement === "function" &&
     (target.HTMLStyleElement as { prototype?: Record<string, unknown> }).prototype
       ? _ObjectGetOwnPropertyDescriptor(
           (target.HTMLStyleElement as { prototype: Record<string, unknown> }).prototype,
           "media",
-        )?.set
+        )
       : undefined;
+  const styleMediaGet = styleMediaDesc?.get;
+  const styleMediaSet = styleMediaDesc?.set;
   const origDocGetAnimations =
     docProtoForAnim && typeof _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getAnimations")?.value === "function"
       ? (_ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getAnimations")!.value as (this: unknown) => unknown[])
@@ -2180,7 +2184,20 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           if (typeof nName === "string" && _ReflectApply(_StringToLowerCase, nName, []) === "style") {
             const text = _ReflectApply(nodeTextContentGet, child, []);
             if (typeof text === "string") {
-              capturedStyleSnapshots[capturedStyleSnapshots.length] = { node: child, text };
+              const snap: { node: object; text: string; disabled?: boolean; media?: string } = { node: child, text };
+              if (styleDisabledGet) {
+                try {
+                  const d = _ReflectApply(styleDisabledGet, child, []);
+                  if (typeof d === "boolean") snap.disabled = d;
+                } catch { /* ignore */ }
+              }
+              if (styleMediaGet) {
+                try {
+                  const m = _ReflectApply(styleMediaGet, child, []);
+                  if (typeof m === "string") snap.media = m;
+                } catch { /* ignore */ }
+              }
+              capturedStyleSnapshots[capturedStyleSnapshots.length] = snap;
             }
           }
         } catch {
@@ -2862,9 +2879,9 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     const liveDocEl = readDocProp(doc, docElementGet, "documentElement");
     const liveHeadEl = readDocProp(doc, docHeadGet, "head");
     const liveBodyEl = readDocProp(doc, docBodyGet, "body");
-    const docEl = capturedDocEl ?? (liveDocEl && typeof liveDocEl === "object" ? (liveDocEl as Record<string, unknown>) : null);
-    const headEl = capturedHeadEl ?? (liveHeadEl && typeof liveHeadEl === "object" ? (liveHeadEl as Record<string, unknown>) : null);
-    const bodyEl = capturedBodyEl ?? (liveBodyEl && typeof liveBodyEl === "object" ? (liveBodyEl as Record<string, unknown>) : null);
+    const liveDocElObj = liveDocEl && typeof liveDocEl === "object" ? (liveDocEl as Record<string, unknown>) : null;
+    const liveHeadElObj = liveHeadEl && typeof liveHeadEl === "object" ? (liveHeadEl as Record<string, unknown>) : null;
+    const liveBodyElObj = liveBodyEl && typeof liveBodyEl === "object" ? (liveBodyEl as Record<string, unknown>) : null;
     const clearHostProps = (host: Record<string, unknown>) => {
       for (let i = 0; i < allResettableHandlerProps.length; i++) {
         const prop = allResettableHandlerProps[i];
@@ -2875,8 +2892,10 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         }
       }
     };
-    for (const host of [target, doc, docEl, headEl, bodyEl]) {
-      if (!host) continue;
+    const seenHosts = new _WeakSet<object>();
+    for (const host of [target, doc, capturedDocEl, capturedHeadEl, capturedBodyEl, liveDocElObj, liveHeadElObj, liveBodyElObj]) {
+      if (!host || (_ReflectApply(_WeakSetHas, seenHosts, [host]) as boolean)) continue;
+      _ReflectApply(_WeakSetAdd, seenHosts, [host]);
       clearHostProps(host);
     }
     if (doc) {
@@ -2944,8 +2963,27 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           child = next;
         }
       };
+      const seenPruneRoots = new _WeakSet<object>();
+      const pruneIfNew = (root: object | null) => {
+        if (!root || (_ReflectApply(_WeakSetHas, seenPruneRoots, [root]) as boolean)) return;
+        _ReflectApply(_WeakSetAdd, seenPruneRoots, [root]);
+        pruneSubtree(root, 0);
+      };
       for (let ri = 0; ri < capturedDomRoots.length; ri++) {
-        pruneSubtree(capturedDomRoots[ri], 0);
+        pruneIfNew(capturedDomRoots[ri]);
+      }
+      // Also prune any replacement live document roots (when the corresponding baseline root was
+      // cleanly captured and untrusted code later swapped documentElement/head/body) so added
+      // nodes/styles inside the replacement tree cannot survive epoch reset, while never pruning
+      // containers whose initial baseline was never captured.
+      if (capturedDocEl && liveDocElObj && liveDocElObj !== capturedDocEl && (_ReflectApply(_WeakSetHas, capturedDomContainers, [capturedDocEl]) as boolean)) {
+        pruneIfNew(liveDocElObj);
+      }
+      if (capturedHeadEl && liveHeadElObj && liveHeadElObj !== capturedHeadEl && (_ReflectApply(_WeakSetHas, capturedDomContainers, [capturedHeadEl]) as boolean)) {
+        pruneIfNew(liveHeadElObj);
+      }
+      if (capturedBodyEl && liveBodyElObj && liveBodyElObj !== capturedBodyEl && (_ReflectApply(_WeakSetHas, capturedDomContainers, [capturedBodyEl]) as boolean)) {
+        pruneIfNew(liveBodyElObj);
       }
       for (let si = 0; si < capturedStyleSnapshots.length; si++) {
         const snap = capturedStyleSnapshots[si];
@@ -2955,11 +2993,11 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
               _ReflectApply(nodeTextContentSet, snap.node, [snap.text]);
             }
           }
-          if (styleDisabledSet) {
-            try { _ReflectApply(styleDisabledSet, snap.node, [false]); } catch { /* ignore */ }
+          if (styleDisabledSet && snap.disabled !== undefined) {
+            try { _ReflectApply(styleDisabledSet, snap.node, [snap.disabled]); } catch { /* ignore */ }
           }
-          if (styleMediaSet) {
-            try { _ReflectApply(styleMediaSet, snap.node, [""]); } catch { /* ignore */ }
+          if (styleMediaSet && snap.media !== undefined) {
+            try { _ReflectApply(styleMediaSet, snap.node, [snap.media]); } catch { /* ignore */ }
           }
         } catch {
           /* ignore */

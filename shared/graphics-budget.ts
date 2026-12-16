@@ -1626,25 +1626,26 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             }
             // When one `<svg>` axis is omitted or `auto`/`%`, Blink derives it via `viewBox` aspect
             // ratio (`known * vbOther / vbKnown`), so a skewed ratio like `width="8000" height="1%" viewBox="0 0 1 10"`
-            // resolves to 8000 x 80000 (640M px). Validate the aspect-ratio-resolved pair as well.
-            if (fixedWPx !== null && heightUnfixed) {
+            // or `width="400%" viewBox="0 0 1 1000"` resolves past MAX_SVG_SINGLE_DIM / MAX_SVG_AREA.
+            // Use the bounded resolved axis (`maxWPx`/`maxHPx`, covering both fixed px and `%` widths/heights).
+            if (maxWPx !== null && heightUnfixed) {
               if (vbW <= 0 && vbH > 0) {
                 return { ok: false, reason: "SVG viewBox has degenerate zero width with positive height" };
               }
               if (vbW > 0 && vbH > 0) {
-                const derivedH = (fixedWPx * vbH) / vbW;
-                if (!_isFinite(derivedH) || derivedH > MAX_SVG_SINGLE_DIM || fixedWPx * derivedH > MAX_SVG_AREA) {
+                const derivedH = (maxWPx * vbH) / vbW;
+                if (!_isFinite(derivedH) || derivedH > MAX_SVG_SINGLE_DIM || maxWPx * derivedH > MAX_SVG_AREA) {
                   return { ok: false, reason: "SVG viewBox-derived dimensions exceed maximum surface limit" };
                 }
               }
             }
-            if (fixedHPx !== null && widthUnfixed) {
+            if (maxHPx !== null && widthUnfixed) {
               if (vbH <= 0 && vbW > 0) {
                 return { ok: false, reason: "SVG viewBox has degenerate zero height with positive width" };
               }
               if (vbW > 0 && vbH > 0) {
-                const derivedW = (fixedHPx * vbW) / vbH;
-                if (!_isFinite(derivedW) || derivedW > MAX_SVG_SINGLE_DIM || derivedW * fixedHPx > MAX_SVG_AREA) {
+                const derivedW = (maxHPx * vbW) / vbH;
+                if (!_isFinite(derivedW) || derivedW > MAX_SVG_SINGLE_DIM || derivedW * maxHPx > MAX_SVG_AREA) {
                   return { ok: false, reason: "SVG viewBox-derived dimensions exceed maximum surface limit" };
                 }
               }

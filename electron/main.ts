@@ -27,6 +27,7 @@ import {
   isAllowedSecretProvider,
   isBlockedDesktopSessionRequest,
   isDisposableQaProfileDir,
+  isPackagedQaCapabilityBlocked,
   isSafeExternalUrl,
   isTrustedAppUrl,
   isValidProviderId,
@@ -56,8 +57,9 @@ const APP_URL_OPTS = { appIndexUrl: pathToFileURL(APP_INDEX_PATH).href, devUrl: 
 // Ditto and of the Electron executable used during development.
 app.setName("OmniSynth");
 const defaultUserData = app.getPath("userData");
-const qaUserData = process.env.OMNISYNTH_QA_USER_DATA_DIR;
-const qaConsentAllowed = Boolean(qaUserData && isDisposableQaProfileDir(qaUserData, defaultUserData));
+const rawQaUserData = process.env.OMNISYNTH_QA_USER_DATA_DIR;
+const qaConsentAllowed = Boolean(rawQaUserData && isDisposableQaProfileDir(rawQaUserData, defaultUserData));
+const qaUserData = qaConsentAllowed ? rawQaUserData!.trim() : undefined;
 if (qaConsentAllowed) setQaCredentialsIsolated(true);
 // Keep isolated QA profiles off the real macOS Keychain (and avoid modal Keychain prompts on unsigned QA builds).
 if (qaConsentAllowed) app.commandLine.appendSwitch("use-mock-keychain");
@@ -518,6 +520,7 @@ function registerIpc(): void {
 
   ipcMain.handle(IPC.filesPick, async (e, kinds: Array<"image" | "audio" | "text">) => {
     assertMainFrame(e);
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return [];
     const list = Array.isArray(kinds) ? kinds : [];
     const filters = [];
     if (list.includes("image")) filters.push({ name: "Images", extensions: [...IMAGE_EXT].map((x) => x.slice(1)) });
@@ -535,6 +538,7 @@ function registerIpc(): void {
   const MAX_SONG_JSON_BYTES = 16 * 1024 * 1024;
   ipcMain.handle(IPC.filesGrantDropped, (e, paths: unknown) => {
     if (!isMainFrameSender(e) || !Array.isArray(paths)) return;
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return;
     const now = Date.now();
     const expires = now + 60_000;
     for (const [path, until] of dropped) if (until < now) dropped.delete(path);
@@ -549,6 +553,7 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.filesReadPaths, (e, paths: unknown) => {
     if (!isMainFrameSender(e) || !Array.isArray(paths)) return [];
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return [];
     // Claim each one-time drop grant immediately so duplicates in the same call cannot replay it.
     const allowed = claimDroppedGrants(dropped, paths, Date.now(), 64);
     const read = readAttachmentsReportingSkips(allowed.filter((p): p is string => p !== null));
@@ -557,6 +562,7 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.filesSaveJson, async (e, suggestedName: string, json: string) => {
     assertMainFrame(e);
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return null;
     if (typeof json !== "string") throw new Error("song JSON must be a string");
     if (Buffer.byteLength(json, "utf-8") > MAX_SONG_JSON_BYTES) {
       throw new Error(`song file exceeds maximum size of ${MAX_SONG_JSON_BYTES / 1024 / 1024} MB`);
@@ -569,6 +575,7 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.filesOpenJson, async (e) => {
     assertMainFrame(e);
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return null;
     const result = await dialog.showOpenDialog(win!, { properties: ["openFile"], filters: [{ name: "OmniSynth song", extensions: ["json"] }] });
     if (result.canceled || !result.filePaths[0]) return null;
     const filePath = result.filePaths[0];
@@ -584,6 +591,7 @@ function registerIpc(): void {
 
   ipcMain.handle(IPC.shellOpenExternal, (e, url: string) => {
     assertMainFrame(e);
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return Promise.resolve();
     if (isSafeExternalUrl(url)) return shell.openExternal(url);
     return Promise.resolve();
   });
@@ -700,15 +708,18 @@ if (hasSingleInstanceLock) {
 app.whenReady().then(async () => {
   if (cliMode) return;
   // Deny browser permission, hardware device, display-capture, and Bluetooth prompts by default.
+  // Also deny microphone access whenever a CDP QA port is exposed so an unprivileged local process
+  // cannot inherit macOS microphone TCC grants from signed OmniSynth.app over loopback CDP.
   const studioFrame = (wc: Electron.WebContents | null, main: boolean, url?: string) =>
     !!win && !win.isDestroyed() && wc === win.webContents && main && !!url && isTrustedAppUrl(url, APP_URL_OPTS);
+  const allowMicrophone = !qaPort;
   session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
     const types = (details as Electron.MediaAccessPermissionRequest).mediaTypes;
-    callback(permission === "media" && types?.length === 1 && types[0] === "audio" &&
+    callback(allowMicrophone && permission === "media" && types?.length === 1 && types[0] === "audio" &&
       studioFrame(wc, details.isMainFrame, details.requestingUrl));
   });
   session.defaultSession.setPermissionCheckHandler((wc, permission, _origin, details) =>
-    permission === "media" && details.mediaType === "audio" && studioFrame(wc, details.isMainFrame, details.requestingUrl));
+    allowMicrophone && permission === "media" && details.mediaType === "audio" && studioFrame(wc, details.isMainFrame, details.requestingUrl));
   session.defaultSession.setDevicePermissionHandler(() => false);
   session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => callback({}));
   session.defaultSession.setBluetoothPairingHandler?.((_details, callback) => callback({ confirmed: false }));

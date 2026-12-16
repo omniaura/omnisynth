@@ -793,16 +793,19 @@ const capturedStrudelScopes = new _WeakMap<object, Record<string, unknown>>();
  * mirror object, lock `globalThis.strudelScope` to `undefined`, and lock dangerous
  * `Pattern.prototype` methods.
  */
-const deepFreezePlain = (val: unknown, depth = 0): void => {
+const deepFreezePlain = (val: unknown, depth = 0, seen = new _WeakSet<object>()): void => {
   if (!val || typeof val !== "object" || depth > 4) return;
+  if (_ReflectApply(_WeakSetHas, seen, [val])) return;
+  _ReflectApply(_WeakSetAdd, seen, [val]);
   try {
     _ObjectFreeze(val);
   } catch {
-    return;
+    // ES Module Namespace exotic objects (e.g. `import * as soundfontList`) throw TypeError
+    // on `Object.freeze()`; continue recursing so their exported arrays/objects are still frozen.
   }
   const keys = _ObjectKeys(val as Record<string, unknown>);
   for (let i = 0; i < keys.length; i++) {
-    deepFreezePlain((val as Record<string, unknown>)[keys[i]], depth + 1);
+    deepFreezePlain((val as Record<string, unknown>)[keys[i]], depth + 1, seen);
   }
 };
 
@@ -1332,16 +1335,22 @@ function sanitizeFxEntry(
       shadowUndefined(entry, modKey);
     }
   }
-  const rawRoom = _ObjectHasOwn(entry, "room") ? _Number(entry.room) : 0;
-  const hasActiveRoom = _isFinite(rawRoom) && rawRoom > 0;
-  if (hasActiveRoom && reverbBudget) {
-    if (reverbBudget.remaining <= 0) {
-      for (const rk of ["room", "roomsize", "roomfade", "roomlp", "roomdim", "ir", "irspeed", "irbegin"] as const) {
-        deleteAndShadow(entry, rk);
+  if (_ObjectHasOwn(entry, "room") && entry.room !== undefined) {
+    const rawRoom = _Number(entry.room);
+    if (_isFinite(rawRoom) && rawRoom > 0) {
+      if (reverbBudget && reverbBudget.remaining <= 0) {
+        for (const rk of ["room", "roomsize", "roomfade", "roomlp", "roomdim", "ir", "irspeed", "irbegin"] as const) {
+          deleteAndShadow(entry, rk);
+        }
+      } else {
+        if (reverbBudget) reverbBudget.remaining--;
+        entry.room = clampFinite(rawRoom, 0, 10, 0);
       }
     } else {
-      reverbBudget.remaining--;
+      deleteAndShadow(entry, "room");
     }
+  } else {
+    shadowUndefined(entry, "room");
   }
   if (_ObjectHasOwn(entry, "roomsize") && entry.roomsize !== undefined) {
     entry.roomsize = clampFinite(entry.roomsize, 0.01, MAX_STRUDEL_FX_REVERB_SECONDS, 2);
@@ -1352,6 +1361,30 @@ function sanitizeFxEntry(
     entry.roomfade = clampFinite(entry.roomfade, 0, 10, 0.1);
   } else {
     shadowUndefined(entry, "roomfade");
+  }
+  if (_ObjectHasOwn(entry, "roomlp") && entry.roomlp !== undefined) {
+    entry.roomlp = clampFinite(entry.roomlp, 20, 24000, 10000);
+  }
+  if (_ObjectHasOwn(entry, "roomdim") && entry.roomdim !== undefined) {
+    entry.roomdim = clampFinite(entry.roomdim, 20, 24000, 5000);
+  }
+  if (_ObjectHasOwn(entry, "irspeed") && entry.irspeed !== undefined) {
+    entry.irspeed = clampFinite(entry.irspeed, 0.05, 16, 1);
+  }
+  if (_ObjectHasOwn(entry, "irbegin") && entry.irbegin !== undefined) {
+    entry.irbegin = clampFinite(entry.irbegin, 0, 1, 0);
+  }
+  if (_ObjectHasOwn(entry, "delay") && entry.delay !== undefined) {
+    entry.delay = clampFinite(entry.delay, 0, 10, 0);
+  }
+  if (_ObjectHasOwn(entry, "delaytime") && entry.delaytime !== undefined) {
+    entry.delaytime = clampFinite(entry.delaytime, 0, 4, 0.25);
+  }
+  if (_ObjectHasOwn(entry, "delayfeedback") && entry.delayfeedback !== undefined) {
+    entry.delayfeedback = clampFinite(entry.delayfeedback, 0, 0.99, 0.5);
+  }
+  if (_ObjectHasOwn(entry, "dry") && entry.dry !== undefined) {
+    entry.dry = clampFinite(entry.dry, 0, 10, 1);
   }
   if (_ObjectHasOwn(entry, "release") && entry.release !== undefined) {
     entry.release = clampFinite(entry.release, 0, MAX_STRUDEL_RELEASE_SECONDS, 0.1);
@@ -2412,8 +2445,8 @@ export interface StrudelLoaderWrapperOptions {
   getSoundMap?: () => SuperdoughSoundMapLike | null | undefined;
   /** Optional hap-sanitization options forwarded to `hardenSuperdoughSoundMap` after loads complete. */
   hapOptions?: SanitizeStrudelHapOptions;
-  /** Optional call-rate guard executed before forwarding the call (throw to reject). */
-  beforeCall?: () => void;
+  /** Optional call-rate guard executed before forwarding the call (throw to reject; may return a per-call validity predicate checked before committing async loads). */
+  beforeCall?: () => (() => boolean) | void;
   /** Optional promise tracker (e.g. CLI render page `pendingLoads`). */
   trackPromise?: <T>(promise: Promise<T>) => Promise<T>;
   /** Fetch and validate remote `aliasBank(url)` JSON with byte & expansion caps before invoking Superdough. */
@@ -2762,7 +2795,7 @@ export function wrapStrudelSamples(
   opts: StrudelLoaderWrapperOptions = {},
 ): (...args: unknown[]) => Promise<unknown> {
   return function samples(sampleMap: unknown, baseUrl?: unknown, options?: unknown): Promise<unknown> {
-    opts.beforeCall?.();
+    const isStillValid = opts.beforeCall?.();
     const existingKeys = snapshotSoundMapKeys(opts.getSoundMap);
     const existingCount = existingKeys.length;
     if (existingCount >= MAX_STRUDEL_SOUNDMAP_ENTRIES) {
@@ -2821,6 +2854,9 @@ export function wrapStrudelSamples(
       cleanOpts !== undefined ? [arg0, base, cleanOpts] : base !== undefined ? [arg0, base] : [arg0];
 
     const pending = serializeSoundMapLoad(opts.getSoundMap, () => {
+      if (typeof isStillValid === "function" && !isStillValid()) {
+        return _PromiseResolve(undefined);
+      }
       const liveKeys = snapshotSoundMapKeys(opts.getSoundMap);
       const liveKeySet = new _Set<string>(liveKeys);
       let projectedCount = liveKeys.length;
@@ -2840,6 +2876,9 @@ export function wrapStrudelSamples(
         const resolved = remoteResolved;
         invokePromise = _ReflectApply(_PromiseThen, fetchBoundedRemoteJson(resolved.fetchUrl, MAX_REMOTE_SAMPLE_MAP_BYTES), [
           (parsed: unknown) => {
+            if (typeof isStillValid === "function" && !isStillValid()) {
+              return undefined;
+            }
             if (!parsed || typeof parsed !== "object" || _ArrayIsArray(parsed)) {
               throw new _TypeError("samples() remote JSON must be a plain object.");
             }
@@ -2972,7 +3011,7 @@ export function wrapStrudelAliasBank(
   opts: StrudelLoaderWrapperOptions = {},
 ): (...args: unknown[]) => Promise<unknown> {
   return function aliasBank(...args: unknown[]): Promise<unknown> {
-    opts.beforeCall?.();
+    const isStillValid = opts.beforeCall?.();
     if (args.length !== 1 && args.length !== 2) {
       throw new _Error(`aliasBank expects 1 or 2 arguments, received ${args.length}`);
     }
@@ -3021,6 +3060,9 @@ export function wrapStrudelAliasBank(
     }
 
     const pending = serializeSoundMapLoad(opts.getSoundMap, () => {
+      if (typeof isStillValid === "function" && !isStillValid()) {
+        return _PromiseResolve(undefined);
+      }
       const liveKeys = snapshotSoundMapKeys(opts.getSoundMap);
       if (liveKeys.length >= MAX_STRUDEL_SOUNDMAP_ENTRIES) {
         throw new _RangeError(`soundMap exceeds maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`);
@@ -3031,6 +3073,9 @@ export function wrapStrudelAliasBank(
         if (opts.fetchRemoteAliasJson) {
           callPromise = _ReflectApply(_PromiseThen, fetchBoundedRemoteJson(remoteUrl, MAX_REMOTE_ALIAS_JSON_BYTES), [
             (parsed: unknown) => {
+              if (typeof isStillValid === "function" && !isStillValid()) {
+                return undefined;
+              }
               if (!parsed || typeof parsed !== "object" || _ArrayIsArray(parsed)) {
                 throw new _TypeError("aliasBank() remote JSON must be a plain object.");
               }

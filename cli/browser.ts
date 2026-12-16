@@ -1665,6 +1665,17 @@ export function playwrightChromium(): { version: string | null; revision: string
 }
 
 /** True only for credential-free navigations targeting the local render page itself. */
+const MAX_HOST_LOG_CHARS = 1024;
+const MAX_HOST_PAGE_ERROR_LOGS = 50;
+// Strip C0/C1 control sequences (including ESC/BEL/OSC/CSI) and collapse CR/LF so untrusted
+// pageerror / console-message text cannot inject terminal escape sequences or forge log lines.
+export function formatBoundedHostLog(prefix: string, raw: unknown, maxChars = MAX_HOST_LOG_CHARS): string {
+  const str = typeof raw === "string" ? raw : String(raw ?? "");
+  const cleaned = str.replace(/[\r\n]+/g, " ").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+  const body = cleaned.length > maxChars ? `${cleaned.slice(0, maxChars)}…` : cleaned;
+  return `${prefix}${body}`;
+}
+
 export function isAllowedRenderNavUrl(rawUrl: string, origin: string): boolean {
   const u = URL.parse(rawUrl);
   if (!u || u.username || u.password || u.origin !== origin) return false;
@@ -1844,12 +1855,17 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
       let initialLoadSeen = false;
       page.on("dialog", (dialog) => void dialog.dismiss().catch(() => {}));
       page.on("popup", (popup) => void popup.close().catch(() => {}));
+      let pageErrorLogs = 0;
       page.on("download", (download) => {
         recordFailure(`${download.url()} (blocked: downloads are not allowed in the render host)`);
-        log(`download blocked: ${download.suggestedFilename()}`);
+        log(formatBoundedHostLog("download blocked: ", download.suggestedFilename()));
         void download.cancel().catch(() => {});
       });
-      page.on("pageerror", (error) => log(`page error: ${error.message}`));
+      page.on("pageerror", (error) => {
+        if (pageErrorLogs >= MAX_HOST_PAGE_ERROR_LOGS) return;
+        pageErrorLogs++;
+        log(formatBoundedHostLog("page error: ", error.message));
+      });
       // Playwright's context.route() uses CDP Fetch and does not intercept blob:/data: top-level
       // navigations; immediately revoke the host token and tear down the page if untrusted code
       // navigates away (or reloads/navigates again after initial render-page load).

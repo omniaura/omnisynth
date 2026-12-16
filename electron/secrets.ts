@@ -33,7 +33,13 @@ function readRaw(): Record<string, string> | null {
 }
 
 function writeRaw(raw: Record<string, string>): void {
-  mkdirSync(app.getPath("userData"), { recursive: true, mode: 0o700 });
+  const dir = app.getPath("userData");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    /* ignore platforms/filesystems that reject chmod */
+  }
   const path = filePath();
   const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
@@ -54,6 +60,7 @@ function load(): SecretMap {
   const raw = readRaw();
   const out = Object.create(null) as SecretMap;
   if (!raw) return out;
+  let hasLegacyPlaintext = false;
   for (const [k, v] of Object.entries(raw)) {
     if (typeof v !== "string") continue;
     if (v.startsWith("enc:")) {
@@ -67,6 +74,14 @@ function load(): SecretMap {
       }
     } else if (v.startsWith("raw:")) {
       out[k] = v.slice(4);
+      hasLegacyPlaintext = true;
+    }
+  }
+  if (hasLegacyPlaintext && safeStorage.isEncryptionAvailable()) {
+    try {
+      save(out, raw);
+    } catch {
+      /* best-effort automatic migration from legacy plaintext to OS keychain encryption */
     }
   }
   return out;

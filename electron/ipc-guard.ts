@@ -9,7 +9,7 @@ import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, ope
 import type { IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
-import { basename, isAbsolute, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { ChatRequest, ProviderId } from "../shared/ipc";
 import { validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
 import {
@@ -899,9 +899,36 @@ export function resolveTrustedDevServerUrl(raw: unknown, isPackaged: boolean): s
 }
 
 /**
+ * Canonicalize a path even if trailing segments do not yet exist on disk by walking up to
+ * the nearest existing ancestor, resolving symlinks with `realpathSync`, and re-appending
+ * the non-existent suffix segments.
+ */
+function canonicalizePathOrAncestor(targetPath: string): string {
+  const abs = resolve(targetPath);
+  try {
+    return realpathSync(abs);
+  } catch {
+    const suffix: string[] = [];
+    let cur = abs;
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      suffix.unshift(basename(cur));
+      cur = parent;
+      try {
+        return join(realpathSync(cur), ...suffix);
+      } catch {
+        /* keep walking up */
+      }
+    }
+  }
+}
+
+/**
  * Validate that `OMNISYNTH_QA_USER_DATA_DIR` refers to a genuinely disposable profile directory
- * (never the default OS `userData` directory or an ancestor/descendant of it, and never a profile
- * that already contains `secrets.json`) before allowing QA consent auto-approval.
+ * (never the default OS `userData` directory or an ancestor/descendant of it — including through
+ * symlinks on existing ancestors of a not-yet-created path — and never a profile that already
+ * contains `secrets.json`) before allowing QA profile redirection or consent auto-approval.
  */
 export function isDisposableQaProfileDir(
   rawQaDir: unknown,
@@ -910,13 +937,7 @@ export function isDisposableQaProfileDir(
 ): boolean {
   if (typeof rawQaDir !== "string" || !rawQaDir.trim() || /[\u0000-\u001f\u007f]/.test(rawQaDir)) return false;
   if (!defaultUserDataDir || !defaultUserDataDir.trim()) return false;
-  const resolveReal = opts.resolveReal ?? ((p: string) => {
-    try {
-      return realpathSync(p);
-    } catch {
-      return resolve(p);
-    }
-  });
+  const resolveReal = opts.resolveReal ?? canonicalizePathOrAncestor;
   const qaResolved = resolve(rawQaDir.trim());
   const defaultResolved = resolve(defaultUserDataDir.trim());
   const qaReal = resolveReal(qaResolved);
@@ -932,6 +953,16 @@ export function isDisposableQaProfileDir(
   const hasSecrets = opts.hasSecretsFile ?? ((dir: string) => existsSync(resolve(dir, "secrets.json")));
   if (hasSecrets(qaResolved) || (qaReal !== qaResolved && hasSecrets(qaReal))) return false;
   return true;
+}
+
+/**
+ * When a packaged build runs with an active CDP QA port (`OMNISYNTH_QA_PORT`), restrict
+ * privileged OS/TCC capabilities (microphone capture, drop-file reads, native file dialogs,
+ * and `shell.openExternal`) so a local unprivileged process cannot inherit OmniSynth.app's
+ * macOS TCC grants over unauthenticated loopback CDP.
+ */
+export function isPackagedQaCapabilityBlocked(opts: { isPackaged: boolean; qaPort: string | null }): boolean {
+  return opts.isPackaged && Boolean(opts.qaPort);
 }
 
 /**

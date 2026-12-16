@@ -100,7 +100,7 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
   try {
     await engine.init();
     await refreshProviders().catch(() => undefined);
-    await conversation.begin(prompt, attachments);
+    await conversation.begin(prompt, attachments, input ? { external: true, source: input.source } : undefined);
     if (!input) {
       if (store.promptRevision() === revision) store.setPrompt("");
       store.setAttachments(store.attachments().filter((attachment) => !attachments.includes(attachment)));

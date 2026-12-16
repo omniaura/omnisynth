@@ -7,7 +7,7 @@ import type { ProviderId, ProviderInfo } from "../shared/ipc";
 import { readBoundedResponseJson } from "../shared/http";
 import { buildLoginEnvCommand, isQaCredentialsIsolated, isValidProviderId, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveClaudeCodeGateway, resolveCodexEnvKeyName, resolveSafeLoginShell, validateCustomBaseUrl } from "./ipc-guard";
 import { getSecret } from "./secrets";
-import { dittoRouterBaseUrl, readDittoSession, routerKey } from "./ditto";
+import { dittoRouterBaseUrl, hasMatchingEndpointKey, readDittoSession, routerKey } from "./ditto";
 
 export const OPENROUTER_URL = "https://openrouter.ai/api/v1";
 export const OLLAMA_URL = "http://127.0.0.1:11434/v1";
@@ -234,7 +234,7 @@ async function ollamaProvider(): Promise<ProviderInfo> {
 
 function dittoProvider(): ProviderInfo {
   const session = readDittoSession();
-  if (session.endpointKey) {
+  if (hasMatchingEndpointKey(session)) {
     return {
       id: "ditto",
       label: `Ditto Router (${session.endpoint?.slug ?? "endpoint"})`,
@@ -262,7 +262,11 @@ function dittoProvider(): ProviderInfo {
     // Resolved at call time: providers.ts and ditto.ts import each other.
     baseUrl: dittoRouterBaseUrl(),
     authenticated: false,
-    note: session.loggedIn ? "Signed in — create an endpoint to start" : "Sign in with Ditto to use your account's inference",
+    note: session.endpointKey
+      ? "Stored endpoint key is bound to a different Ditto Router origin"
+      : session.loggedIn
+        ? "Signed in — create an endpoint to start"
+        : "Sign in with Ditto to use your account's inference",
   };
 }
 
@@ -352,7 +356,11 @@ export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider>
   const env = loginEnv();
   switch (id) {
     case "ditto": {
-      return { baseUrl: info.baseUrl, apiKey: routerKey(readDittoSession(), env) };
+      const apiKey = routerKey(readDittoSession(), env);
+      if (!apiKey) {
+        throw new Error("Ditto Router credentials do not match the configured DITTO_ROUTER_BASE origin");
+      }
+      return { baseUrl: info.baseUrl, apiKey };
     }
     case "openrouter":
       return {

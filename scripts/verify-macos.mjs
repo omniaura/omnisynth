@@ -153,10 +153,13 @@ await withCleanup(async () => {
   });
   try {
     let cdpOpened = false;
-    const probePortFile = join(cdpProbeProfile, "DevToolsActivePort");
+    const probePortFiles = [
+      join(cdpProbeProfile, "DevToolsActivePort"),
+      join(cdpProbeHome, "Library", "Application Support", "OmniSynth", "DevToolsActivePort"),
+    ];
     const probeDeadline = Date.now() + 3000;
     while (Date.now() < probeDeadline && cdpChild.exitCode === null) {
-      if (existsSync(probePortFile)) {
+      if (probePortFiles.some((f) => existsSync(f))) {
         cdpOpened = true;
         break;
       }

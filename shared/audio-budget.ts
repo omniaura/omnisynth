@@ -1507,7 +1507,7 @@ function parseEsdsAudioConfig(
     return true;
   };
 
-  if (!scanDescriptors(p, end, 0)) return { ok: false };
+  if (!scanDescriptors(p, end, 0) || seenDecConfig !== 1) return { ok: false };
   return {
     ok: true,
     channels: parsedChannels,
@@ -1671,6 +1671,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     isExplicitNonAudio: boolean;
     hasAudioIndicators: boolean;
     visualAudioSmuggle: boolean;
+    videoAudioFourcc: boolean;
+    uninspectedStsdOverflow: boolean;
     hasUnsafeNonAudioEntry: boolean;
     mdhdTimescale: number;
     mdhdDuration: number;
@@ -1904,6 +1906,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           isExplicitNonAudio: false,
           hasAudioIndicators: false,
           visualAudioSmuggle: false,
+          videoAudioFourcc: false,
+          uninspectedStsdOverflow: false,
           hasUnsafeNonAudioEntry: false,
           mdhdTimescale: 0,
           mdhdDuration: 0,
@@ -1938,9 +1942,17 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           hasUnknownFourcc: false,
         };
         if (!walkBoxes(bodyStart, bodyEnd, depth + 1, curTrack)) return false;
+        const hasTrackSamples =
+          curTrack.stszPackets > 0 ||
+          curTrack.sttsPackets > 0 ||
+          (curTrack.chunkOffsets !== null && curTrack.chunkOffsets.length > 0) ||
+          curTrack.elstNonEmptyEntries > 0;
         if (
           curTrack.isAudio ||
           curTrack.visualAudioSmuggle ||
+          (curTrack.isVideoHdlr &&
+            hasTrackSamples &&
+            (curTrack.videoAudioFourcc || curTrack.uninspectedStsdOverflow)) ||
           (!curTrack.isVideoHdlr &&
             (curTrack.hasAudioIndicators ||
               curTrack.hasUnsafeNonAudioEntry ||
@@ -2024,6 +2036,83 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               entryPos = entryEnd;
               continue;
             }
+            const pcmBps = isPcmFourcc(entryPos + 4);
+            const isRawFourcc = match4(b, entryPos + 4, 0x72, 0x61, 0x77, 0x20); // "raw " (also valid video fourcc)
+            const isMp4a = match4(b, entryPos + 4, 0x6d, 0x70, 0x34, 0x61); // mp4a
+            const isOpus = match4(b, entryPos + 4, 0x4f, 0x70, 0x75, 0x73); // Opus
+            const isFlac = match4(b, entryPos + 4, 0x66, 0x4c, 0x61, 0x43); // fLaC
+            const isAlac = match4(b, entryPos + 4, 0x61, 0x6c, 0x61, 0x63); // alac
+            const isAc3 = match4(b, entryPos + 4, 0x61, 0x63, 0x2d, 0x33) || match4(b, entryPos + 4, 0x65, 0x63, 0x2d, 0x33);
+            const isMp3 = match4(b, entryPos + 4, 0x2e, 0x6d, 0x70, 0x33); // .mp3
+            const isAudioExclusiveFourcc =
+              (pcmBps > 0 && !isRawFourcc) || isMp4a || isOpus || isFlac || isAlac || isAc3 || isMp3;
+            if (pcmBps > 0 || isAudioExclusiveFourcc) {
+              track.hasAudioIndicators = true;
+            }
+            if (isAudioExclusiveFourcc) {
+              track.videoAudioFourcc = true;
+            }
+            // Inspect VisualSampleEntry child boxes at offset +86 BEFORE AudioSampleEntry
+            // qtVer/ch/sr checks (whose offsets overlap VisualSampleEntry width/height and can
+            // break early on normal widths < 1000). Skip on known audio-exclusive fourccs whose
+            // AudioSampleEntry layout places child boxes before +86.
+            if (!isAudioExclusiveFourcc && entryPos + 86 <= entryEnd) {
+              let vPos = entryPos + 86;
+              let visualAudioSmuggle = false;
+              while (vPos + 8 <= entryEnd) {
+                if (++boxCount > 4096) {
+                  visualAudioSmuggle = true;
+                  break;
+                }
+                let vSize = u32be(b, vPos);
+                let vHdrLen = 8;
+                if (vSize === 1) {
+                  if (vPos + 16 > entryEnd) {
+                    visualAudioSmuggle = true;
+                    break;
+                  }
+                  vSize = u64be(b, vPos + 8);
+                  vHdrLen = 16;
+                } else if (vSize === 0) {
+                  let allZero = true;
+                  for (let z = vPos; z < entryEnd; z++) {
+                    if (b[z] !== 0) {
+                      allZero = false;
+                      break;
+                    }
+                  }
+                  if (allZero) break;
+                  // ISO BMFF / FFmpeg mov_read_default: size === 0 extends to the end of entryEnd.
+                  vSize = entryEnd - vPos;
+                }
+                if (vSize < vHdrLen || vPos + vSize > entryEnd) break;
+                const vBodyStart = vPos + vHdrLen;
+                const vBodyEnd = vPos + vSize;
+                if (match4(b, vPos + 4, 0x65, 0x73, 0x64, 0x73)) {
+                  if (!isPureVideoEsds(vBodyStart, vBodyEnd)) {
+                    visualAudioSmuggle = true;
+                    break;
+                  }
+                } else if (
+                  match4(b, vPos + 4, 0x64, 0x4f, 0x70, 0x73) || // dOps
+                  match4(b, vPos + 4, 0x64, 0x66, 0x4c, 0x61) || // dfLa
+                  match4(b, vPos + 4, 0x61, 0x6c, 0x61, 0x63) || // alac
+                  match4(b, vPos + 4, 0x77, 0x61, 0x76, 0x65) || // wave
+                  match4(b, vPos + 4, 0x64, 0x61, 0x63, 0x33) || // dac3
+                  match4(b, vPos + 4, 0x64, 0x65, 0x63, 0x33) // dec3
+                ) {
+                  visualAudioSmuggle = true;
+                  break;
+                }
+                vPos = vBodyEnd;
+              }
+              if (visualAudioSmuggle) {
+                track.hasAudioIndicators = true;
+                track.visualAudioSmuggle = true;
+                track.stsdInvalid = true;
+                break;
+              }
+            }
             if (entrySize < 36 || entryPos + 36 > bodyEnd) {
               track.stsdInvalid = true;
               break;
@@ -2063,10 +2152,6 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               }
               sr = fSr;
               ch = u32be(b, entryPos + 48);
-              if (ch > 32) {
-                track.stsdInvalid = true;
-                break;
-              }
               qtBitsPerChannel = u32be(b, entryPos + 56);
               qtBytesPerPacket = u32be(b, entryPos + 64);
               const v2FramesPerPkt = u32be(b, entryPos + 68);
@@ -2076,73 +2161,17 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               track.stsdInvalid = true;
               break;
             }
-            if (ch >= 1 && ch <= 32) track.channels = _MathMax(track.channels, ch);
+            if (ch > 32) {
+              track.stsdInvalid = true;
+              break;
+            }
+            if (ch >= 1) track.channels = _MathMax(track.channels, ch);
             if (sr > 0) {
               if (sr < 1000 || sr > 384000) {
                 track.stsdInvalid = true;
                 break;
               }
               track.sampleRate = track.sampleRate > 0 ? _MathMin(track.sampleRate, sr) : sr;
-            }
-
-            const pcmBps = isPcmFourcc(entryPos + 4);
-            const isMp4a = match4(b, entryPos + 4, 0x6d, 0x70, 0x34, 0x61); // mp4a
-            const isOpus = match4(b, entryPos + 4, 0x4f, 0x70, 0x75, 0x73); // Opus
-            const isFlac = match4(b, entryPos + 4, 0x66, 0x4c, 0x61, 0x43); // fLaC
-            const isAlac = match4(b, entryPos + 4, 0x61, 0x6c, 0x61, 0x63); // alac
-            const isAc3 = match4(b, entryPos + 4, 0x61, 0x63, 0x2d, 0x33) || match4(b, entryPos + 4, 0x65, 0x63, 0x2d, 0x33);
-            const isMp3 = match4(b, entryPos + 4, 0x2e, 0x6d, 0x70, 0x33); // .mp3
-            if (pcmBps > 0 || isMp4a || isOpus || isFlac || isAlac || isAc3 || isMp3) {
-              track.hasAudioIndicators = true;
-            }
-
-            // Also inspect VisualSampleEntry child boxes at offset +86: FFmpeg's mov demuxer
-            // reads `esds` (and codec boxes) at +86 for `hdlr="vide"` tracks regardless of fourcc
-            // and promotes the stream to AVMEDIA_TYPE_AUDIO when `esds` carries an audio OTI.
-            if (entryPos + 86 <= entryEnd) {
-              let vPos = entryPos + 86;
-              let visualAudioSmuggle = false;
-              while (vPos + 8 <= entryEnd) {
-                if (++boxCount > 4096) {
-                  visualAudioSmuggle = true;
-                  break;
-                }
-                let vSize = u32be(b, vPos);
-                let vHdrLen = 8;
-                if (vSize === 1) {
-                  if (vPos + 16 > entryEnd) break;
-                  vSize = u64be(b, vPos + 8);
-                  vHdrLen = 16;
-                } else if (vSize === 0) {
-                  break;
-                }
-                if (vSize < vHdrLen || vPos + vSize > entryEnd) break;
-                const vBodyStart = vPos + vHdrLen;
-                const vBodyEnd = vPos + vSize;
-                if (match4(b, vPos + 4, 0x65, 0x73, 0x64, 0x73)) {
-                  if (!isPureVideoEsds(vBodyStart, vBodyEnd)) {
-                    visualAudioSmuggle = true;
-                    break;
-                  }
-                } else if (
-                  match4(b, vPos + 4, 0x64, 0x4f, 0x70, 0x73) || // dOps
-                  match4(b, vPos + 4, 0x64, 0x66, 0x4c, 0x61) || // dfLa
-                  match4(b, vPos + 4, 0x61, 0x6c, 0x61, 0x63) || // alac
-                  match4(b, vPos + 4, 0x77, 0x61, 0x76, 0x65) || // wave
-                  match4(b, vPos + 4, 0x64, 0x61, 0x63, 0x33) || // dac3
-                  match4(b, vPos + 4, 0x64, 0x65, 0x63, 0x33) // dec3
-                ) {
-                  visualAudioSmuggle = true;
-                  break;
-                }
-                vPos = vBodyEnd;
-              }
-              if (visualAudioSmuggle) {
-                track.hasAudioIndicators = true;
-                track.visualAudioSmuggle = true;
-                track.stsdInvalid = true;
-                break;
-              }
             }
 
             let codecHasExplicitCh = false;
@@ -2340,6 +2369,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               }
             }
             entryPos = entryEnd;
+          }
+          if (rawCount > MAX_STSD_ENTRIES && entryPos + 8 <= bodyEnd) {
+            track.uninspectedStsdOverflow = true;
           }
         }
       } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x74, 0x73) && bodyStart + 8 <= bodyEnd) {

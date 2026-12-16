@@ -14,6 +14,10 @@ export interface ConversationTurn {
   events: RunEvent[];
   messages: ChatMessage[];
   outcome: "running" | "complete" | "cancelled" | "error";
+  /** True for prompts initiated over the local bridge or omnisynth:// deep links. */
+  external?: boolean;
+  /** Optional origin label for external bridge/deep-link runs. */
+  source?: string;
 }
 
 let database: Promise<IDBDatabase> | undefined;
@@ -118,9 +122,19 @@ export const conversation = createRoot(() => {
     setHasOlder(all.length === 40);
   }
 
-  async function begin(prompt: string, attachments: Attachment[]): Promise<void> {
+  async function begin(prompt: string, attachments: Attachment[], opts?: { external?: boolean; source?: string }): Promise<void> {
     await load();
-    const turn: ConversationTurn = { id: crypto.randomUUID(), at: Math.max(Date.now(), (turns().at(-1)?.at ?? 0) + 1), prompt, attachments: attachments.map(({ name, kind }) => ({ name, kind })), events: [], messages: [{ role: "user", content: prompt }], outcome: "running" };
+    const turn: ConversationTurn = {
+      id: crypto.randomUUID(),
+      at: Math.max(Date.now(), (turns().at(-1)?.at ?? 0) + 1),
+      prompt,
+      attachments: attachments.map(({ name, kind }) => ({ name, kind })),
+      events: [],
+      messages: [{ role: "user", content: prompt }],
+      outcome: "running",
+      ...(opts?.external ? { external: true } : {}),
+      ...(opts?.source ? { source: opts.source.slice(0, 80) } : {}),
+    };
     // Save the artist's input before any inference or clearing the draft.
     await write(turn).catch((cause) => {
       setError("Your message could not be saved. Free some storage and try again; your draft is still here.");
@@ -171,7 +185,9 @@ export const conversation = createRoot(() => {
       setError((current) => current || "Recent conversation history could not be loaded; continuing without it.");
       return [];
     });
-    const groups = all.filter((turn) => turn.id !== active?.id).map((turn) => {
+    // Exclude the active turn AND external bridge/deep-link turns so untrusted external prompts
+    // that ran with allowHistory: false are never replayed as trusted user turns in later local chats.
+    const groups = all.filter((turn) => turn.id !== active?.id && !turn.external).map((turn) => {
       const messages = completeMessages(turn.messages.map((message) => ({ ...message, content: message.role === "tool" && typeof message.content === "string" && message.content.length > 4000 ? message.content.slice(0, 4000) + "\n[Long result retained in local history.]" : message.content })));
       if (JSON.stringify(messages).length <= 30000) return messages;
       const response = turn.events.filter((event) => event.type === "done" || event.type === "assistant").map((event) => event.text).join("\n");

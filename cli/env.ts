@@ -99,9 +99,12 @@ function isTrustedBinaryDirectory(dirPath: string): boolean {
   try {
     const st = statSync(dirPath);
     if (!st.isDirectory()) return false;
-    // Reject world-writable directories; allow root (uid 0) or current user ownership only
-    // (preserving standard macOS Homebrew `/opt/homebrew/bin` owned by the user with group `admin`).
-    if ((st.mode & 0o022) !== 0) return false;
+    // Always reject world-writable directories.
+    if ((st.mode & 0o002) !== 0) return false;
+    // Reject group-writable directories except macOS `wheel` (gid 0) / `admin` (gid 80)
+    // directories (standard Apple Silicon Homebrew `/opt/homebrew/bin` is mode 0775 `user:admin`).
+    const isDarwinPrivilegedAdminGroup = process.platform === "darwin" && (st.gid === 0 || st.gid === 80);
+    if ((st.mode & 0o020) !== 0 && !isDarwinPrivilegedAdminGroup) return false;
     if (typeof process.getuid === "function") {
       const uid = process.getuid();
       if (st.uid !== 0 && st.uid !== uid) return false;

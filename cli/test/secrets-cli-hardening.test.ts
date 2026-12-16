@@ -1176,6 +1176,14 @@ test("Pass 47: bundled packaged CLI blocks OMNISYNTH_FFMPEG/HEYDITTO_BIN/PATH hi
       trustedRealPrefixes: [join(tmpRoot, "ww")],
     });
     assert.equal(rejectedWwDir, null, "packaged CLI must reject binaries in world-writable directories");
+    chmodSync(worldWritableDir, 0o775);
+    const rejectedGwDir = resolveTrustedCliBinary("ffmpeg", "OMNISYNTH_FFMPEG", {
+      packagedCli: true,
+      env: {},
+      trustedDirs: [worldWritableDir],
+      trustedRealPrefixes: [join(tmpRoot, "ww")],
+    });
+    assert.equal(rejectedGwDir, null, "packaged CLI must reject binaries in non-admin group-writable directories");
     chmodSync(worldWritableDir, 0o755);
 
     // 3. Standalone (non-packaged) CLI continues to honor env overrides for user/test workflows.

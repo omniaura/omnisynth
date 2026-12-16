@@ -161,6 +161,7 @@ await withCleanup(async () => {
       } catch { /* expected: port stays closed */ }
       await new Promise((r) => setTimeout(r, 150));
     }
+    assert.equal(cdpChild.exitCode, null, `Packaged OmniSynth exited before the CDP probe completed (code ${cdpChild.exitCode})`);
     assert.equal(cdpOpened, false, "Packaged OmniSynth must strip direct-argv --remote-debugging-port");
   } finally {
     if (cdpChild.exitCode === null) {

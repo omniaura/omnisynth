@@ -468,14 +468,7 @@ export function hardenHydraRuntime(
   const mouseObj = synth.mouse;
   if (mouseObj && typeof mouseObj === "object") {
     const mouseRec = mouseObj as Record<string, unknown>;
-    const rawMods = mouseRec.mods;
-    if (rawMods && typeof rawMods === "object") {
-      try {
-        _ObjectFreeze(rawMods);
-      } catch {
-        /* ignore */
-      }
-    }
+    // Keep the host-owned mods object mutable; the facade below returns frozen snapshots.
     const enabledDesc = _ObjectGetOwnPropertyDescriptor(mouseObj, "enabled");
     const hasNonConfigurableEnabledSetter = Boolean(
       enabledDesc && enabledDesc.configurable === false && typeof enabledDesc.set === "function",

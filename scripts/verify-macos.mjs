@@ -153,11 +153,22 @@ await withCleanup(async () => {
   });
   try {
     let cdpOpened = false;
+    const probePortFile = join(cdpProbeProfile, "DevToolsActivePort");
     const probeDeadline = Date.now() + 3000;
     while (Date.now() < probeDeadline && cdpChild.exitCode === null) {
+      if (existsSync(probePortFile)) {
+        cdpOpened = true;
+        break;
+      }
       try {
         const res = await fetch(`http://127.0.0.1:${blockedCdpPort}/json/version`, { signal: AbortSignal.timeout(400) });
-        if (res.ok) { cdpOpened = true; break; }
+        if (res.ok) {
+          const meta = await res.json().catch(() => null);
+          if (meta && typeof meta.Browser === "string" && /OmniSynth|Electron/i.test(meta.Browser)) {
+            cdpOpened = true;
+            break;
+          }
+        }
       } catch { /* expected: port stays closed */ }
       await new Promise((r) => setTimeout(r, 150));
     }

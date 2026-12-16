@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { join } from "node:path";
 import { chromium } from "playwright-core";
 
 export function findFreePort() {
@@ -73,15 +75,30 @@ export async function launchOverCdp({ executablePath, args = [], env = {}, timeo
 
   try {
     const deadline = Date.now() + timeout;
+    const qaProfile = env.OMNISYNTH_QA_USER_DATA_DIR;
+    const activePortFile = qaProfile ? join(qaProfile, "DevToolsActivePort") : null;
     while (Date.now() < deadline) {
       if (exited) {
         throw new Error(`OmniSynth exited before CDP became ready (${exitInfo}).\nstdout: ${stdoutTail}\nstderr: ${stderrTail}`);
       }
-      try {
-        const res = await fetch(`${cdpBase}/json/version`, { signal: AbortSignal.timeout(1000) });
-        if (res.ok) break;
-      } catch {
-        /* still starting */
+      // When a disposable QA profile is provided, wait for Chromium's DevToolsActivePort file to
+      // confirm this specific process bound the requested port before connecting over CDP.
+      let portOwned = !activePortFile;
+      if (activePortFile) {
+        try {
+          const firstLine = readFileSync(activePortFile, "utf8").split(/\r?\n/, 1)[0]?.trim();
+          portOwned = firstLine === String(cdpPort);
+        } catch {
+          portOwned = false;
+        }
+      }
+      if (portOwned) {
+        try {
+          const res = await fetch(`${cdpBase}/json/version`, { signal: AbortSignal.timeout(1000) });
+          if (res.ok) break;
+        } catch {
+          /* still starting */
+        }
       }
       await new Promise((resolve) => setTimeout(resolve, 100));
     }

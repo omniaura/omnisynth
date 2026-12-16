@@ -11283,6 +11283,16 @@ test("Pass 44: MP4 vide-track audio esds, SVG aspect/SMIL/%/CSS & live createEle
     "SVG unbounded percentage width/height must be rejected",
   );
   assert.equal(
+    inspectSvgPayload(ascii('<svg xmlns="http://www.w3.org/2000/svg" width="400%" height="400%"/>'), "image/svg+xml").ok,
+    false,
+    "SVG 400% x 400% percentage dimensions exceeding max surface area must be rejected",
+  );
+  assert.equal(
+    inspectSvgPayload(ascii('<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 64 64"/>'), "image/svg+xml").ok,
+    true,
+    "responsive SVG with 100% x 100% dimensions within max surface area must remain allowed",
+  );
+  assert.equal(
     inspectSvgPayload(ascii('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" style="filter:blur(500px)"/></svg>'), "image/svg+xml").ok,
     false,
     "SVG inline style CSS filter on child elements must be rejected",

@@ -1558,8 +1558,12 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           if (wLen.kind === "invalid") {
             return { ok: false, reason: "SVG width uses unsupported or invalid length syntax" };
           }
-          if (wLen.kind === "percent" && (!_isFinite(wLen.value) || wLen.value > 400)) {
-            return { ok: false, reason: "SVG percentage width exceeds safety limit" };
+          if (wLen.kind === "percent") {
+            if (!_isFinite(wLen.value) || wLen.value > 400) {
+              return { ok: false, reason: "SVG percentage width exceeds safety limit" };
+            }
+            const pctPx = (wLen.value / 100) * MAX_SURFACE_DIM;
+            maxWPx = maxWPx === null ? pctPx : _MathMax(maxWPx, pctPx);
           }
           if (wLen.kind === "px") {
             if (!_isFinite(wLen.value) || wLen.value > MAX_SVG_SINGLE_DIM) {
@@ -1576,8 +1580,12 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           if (hLen.kind === "invalid") {
             return { ok: false, reason: "SVG height uses unsupported or invalid length syntax" };
           }
-          if (hLen.kind === "percent" && (!_isFinite(hLen.value) || hLen.value > 400)) {
-            return { ok: false, reason: "SVG percentage height exceeds safety limit" };
+          if (hLen.kind === "percent") {
+            if (!_isFinite(hLen.value) || hLen.value > 400) {
+              return { ok: false, reason: "SVG percentage height exceeds safety limit" };
+            }
+            const pctPx = (hLen.value / 100) * MAX_SURFACE_DIM;
+            maxHPx = maxHPx === null ? pctPx : _MathMax(maxHPx, pctPx);
           }
           if (hLen.kind === "px") {
             if (!_isFinite(hLen.value) || hLen.value > MAX_SVG_SINGLE_DIM) {

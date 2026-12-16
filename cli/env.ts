@@ -101,7 +101,7 @@ function isTrustedBinaryDirectory(dirPath: string): boolean {
     if (!st.isDirectory()) return false;
     // Reject world-writable directories; allow root (uid 0) or current user ownership only
     // (preserving standard macOS Homebrew `/opt/homebrew/bin` owned by the user with group `admin`).
-    if ((st.mode & 0o002) !== 0) return false;
+    if ((st.mode & 0o022) !== 0) return false;
     if (typeof process.getuid === "function") {
       const uid = process.getuid();
       if (st.uid !== 0 && st.uid !== uid) return false;

@@ -2814,3 +2814,89 @@ test("Pass 47: Strudel enforces zero-valued/filter-LFO/24db-doubled worklet budg
   assert.match(renderPageSrc, /renderReverbGenerations\+\+;\s*const convolver = _ReflectApply\(create, this, args\);/);
   assert.match(renderPageSrc, /let convolverGenerations = 1;/);
 });
+
+test("Pass 48: phaserdepth valueOf() TOCTOU and wavetable/aliased-wt LFO worklets stay within MAX_STRUDEL_HAP_WORKLETS", () => {
+  // 1. Stateful phaserdepth valueOf() returning 0 during sanitization and 1 during playback must not bypass budget.
+  const makeStatefulDepth = () => {
+    let calls = 0;
+    return {
+      valueOf() {
+        return ++calls <= 1 ? 0 : 1;
+      },
+    };
+  };
+  const phaserToctouHap = sanitizeStrudelHapValue({
+    s: "sine",
+    phaserrate: 1,
+    phaserdepth: makeStatefulDepth(),
+    FX: Array.from({ length: 16 }, () => ({
+      shape: 1,
+      phaserrate: 1,
+      phaserdepth: makeStatefulDepth(),
+    })),
+  });
+  const fxList = phaserToctouHap.FX as Record<string, unknown>[];
+  assert.equal(phaserToctouHap.phaserrate, undefined, "main phaserrate must be stripped when depth coerces to 0 or budget exhausted");
+  assert.equal(typeof phaserToctouHap.phaserdepth, "undefined", "main stateful phaserdepth object must not survive");
+  let activePhasers = 0;
+  let activeShapes = 0;
+  for (const st of fxList) {
+    if (st.shape !== undefined) activeShapes++;
+    if (st.phaserrate !== undefined) activePhasers++;
+    assert.notEqual(typeof st.phaserdepth, "object", "FX stage phaserdepth must never remain a mutable valueOf object");
+  }
+  assert.equal(activePhasers, 0, "stateful phaserdepth<=0 must strip phaser keys so Superdough cannot re-invoke valueOf()");
+  assert.ok(activeShapes + activePhasers <= 16, `total worklets must stay <= 16, got ${activeShapes + activePhasers}`);
+
+  // Positive phaserdepth on a saturated hap also respects the 16-worklet cap and coerces phaserdepth to a primitive.
+  const posDepthHap = sanitizeStrudelHapValue({
+    s: "sine",
+    phaserrate: 1,
+    phaserdepth: { valueOf: () => 0.5 },
+    FX: Array.from({ length: 16 }, () => ({ shape: 1 })),
+  });
+  assert.equal(posDepthHap.phaserrate, undefined, "exhausted budget must strip main phaserrate");
+  const withinBudgetPhaser = sanitizeStrudelHapValue({
+    s: "sine",
+    phaserrate: 1,
+    phaserdepth: { valueOf: () => 0.5 },
+  });
+  assert.equal(withinBudgetPhaser.phaserdepth, 0.5, "phaserdepth must be written back as a primitive number");
+
+  // 2. Wavetable wt_* position and warp LFOs share the 16-worklet hap budget (1 osc + 2 LFOs = 3 worklets).
+  const wtDirectHap = sanitizeStrudelHapValue({
+    s: "wt_test",
+    wtrate: 2,
+    warprate: 2,
+    FX: Array.from({ length: 16 }, () => ({ shape: 1 })),
+  });
+  const wtDirectShapes = (wtDirectHap.FX as Record<string, unknown>[]).filter((st) => st.shape !== undefined).length;
+  assert.equal(wtDirectHap.wtrate, 2);
+  assert.equal(wtDirectHap.warprate, 2);
+  assert.equal(wtDirectShapes, 13, `wt_test (1) + wtrate (1) + warprate (1) must leave at most 13 FX worklets, got ${wtDirectShapes}`);
+
+  // 3. Aliased wavetable (e.g. via aliasBank("wt", "x") -> x_test with data.type === "wavetable") is also charged 3 worklets.
+  const entries: Record<string, unknown> = Object.assign(Object.create(null), {
+    wt_test: { data: { type: "wavetable", tables: [[0, 1]] }, onTrigger: () => {} },
+    x_test: { data: { type: "wavetable", tables: [[0, 1]] }, onTrigger: () => {} },
+  });
+  const fakeSm = {
+    get: () => entries,
+    set: () => {},
+    setKey: (k: string, v: unknown) => {
+      entries[k] = v;
+    },
+  };
+  const wtAliasedHap = sanitizeStrudelHapValue(
+    {
+      s: "x_test",
+      wtrate: 2,
+      warprate: 2,
+      FX: Array.from({ length: 16 }, () => ({ shape: 1 })),
+    },
+    undefined,
+    { getSoundMap: () => fakeSm },
+  );
+  const wtAliasedShapes = (wtAliasedHap.FX as Record<string, unknown>[]).filter((st) => st.shape !== undefined).length;
+  assert.equal(wtAliasedShapes, 13, `aliased wavetable x_test (1) + wtrate (1) + warprate (1) must leave at most 13 FX worklets, got ${wtAliasedShapes}`);
+});

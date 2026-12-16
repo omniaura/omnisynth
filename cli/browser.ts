@@ -196,6 +196,23 @@ export function initScript(seed: number): string {
   const _reTest = RegExp.prototype.test;
   const _setHas = Set.prototype.has;
   const HTML_INJECTION_RE = /^(?:parse|set|append|prepend|before|after|replaceWith|insertAdjacent|stream).*HTML(?:Unsafe)?$/;
+  // Disable RemotePlayback methods BEFORE deleting globalThis.RemotePlayback so instances
+  // cannot expose watchAvailability() or prompt() if ever obtained via another path.
+  if (typeof RemotePlayback !== "undefined" && RemotePlayback.prototype) {
+    for (const rpMethod of ["watchAvailability", "cancelWatchAvailability", "prompt"]) {
+      const rpDesc = _getOwnProp(RemotePlayback.prototype, rpMethod);
+      if (rpDesc && typeof rpDesc.value === "function" && rpDesc.configurable !== false) {
+        try {
+          _defineProperty(RemotePlayback.prototype, rpMethod, {
+            configurable: false,
+            writable: false,
+            enumerable: rpDesc.enumerable !== undefined ? rpDesc.enumerable : true,
+            value() { throw new Error("RemotePlayback." + rpMethod + " is disabled in the render host."); },
+          });
+        } catch {}
+      }
+    }
+  }
   // Disable WebRTC, Worker, WebAssembly, WebCodecs, network transports, persistent storage, and picker constructors
   // before untrusted scripts execute so code cannot bypass --offline, CSP, OOM caps, or route()/protocol handlers.
   for (const key of ${JSON.stringify(DEFAULT_BLOCKED_GLOBALS)}) {
@@ -513,6 +530,14 @@ export function initScript(seed: number): string {
   }
   if (typeof HTMLMediaElement !== "undefined") {
     lockDisabledMethod(HTMLMediaElement.prototype, "captureStream", "HTMLMediaElement.captureStream");
+    const remoteDesc = _getOwnProp(HTMLMediaElement.prototype, "remote");
+    if (remoteDesc && remoteDesc.configurable !== false) {
+      _defineProperty(HTMLMediaElement.prototype, "remote", {
+        configurable: false,
+        enumerable: remoteDesc.enumerable !== undefined ? remoteDesc.enumerable : true,
+        get() { return undefined; },
+      });
+    }
   }
   if (typeof FontFaceSet !== "undefined") {
     lockDisabledMethod(FontFaceSet.prototype, "add", "FontFaceSet.add");
@@ -1806,12 +1831,18 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     const recordFailure = (msg: string) => {
       if (stats.failures.length < MAX_CACHE_STATS_ENTRIES) stats.failures.push(msg);
     };
+    let hostEventLogs = 0;
+    const logBoundedEvent = (prefix: string, raw: unknown) => {
+      if (hostEventLogs >= MAX_HOST_PAGE_ERROR_LOGS) return;
+      hostEventLogs++;
+      log(formatBoundedHostLog(prefix, raw));
+    };
     const wireContext = async (ctx: Awaited<ReturnType<Browser["newContext"]>>) => {
       await ctx.addInitScript({ content: initScript(opts.seed ?? 0) });
       // Defense in depth beside the render page's CSP: block WebSockets so untrusted code cannot bypass route() or --offline.
       await ctx.routeWebSocket("**/*", (ws) => {
         recordFailure(`${ws.url()} (blocked: WebSockets are not allowed in the render host)`);
-        log(`websocket blocked: ${ws.url()}`);
+        logBoundedEvent("websocket blocked: ", ws.url());
         void ws.close({ code: 1008, reason: "WebSockets are blocked in the render host" });
       });
       await ctx.route("**/*", async (route) => {
@@ -1823,7 +1854,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
         const blocked = allowUrl(url);
         if (blocked) {
           recordFailure(`${url} (blocked: ${blocked})`);
-          log(`asset blocked: ${url} (${blocked})`);
+          logBoundedEvent("asset blocked: ", `${url} (${blocked})`);
           return route.abort("blockedbyclient");
         }
         try {
@@ -1844,7 +1875,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
             entry.release?.();
           }
         } catch (error) {
-          log(`asset unavailable: ${(error as Error).message}`);
+          logBoundedEvent("asset unavailable: ", (error as Error).message);
           await route.abort("internetdisconnected");
         }
       });
@@ -1858,7 +1889,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
       let pageErrorLogs = 0;
       page.on("download", (download) => {
         recordFailure(`${download.url()} (blocked: downloads are not allowed in the render host)`);
-        log(formatBoundedHostLog("download blocked: ", download.suggestedFilename()));
+        logBoundedEvent("download blocked: ", download.suggestedFilename());
         void download.cancel().catch(() => {});
       });
       page.on("pageerror", (error) => {
@@ -1878,7 +1909,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
         }
         revokeRenderPageToken(page);
         recordFailure(`${navUrl} (blocked: navigation is not allowed in the render host)`);
-        log(`navigation blocked: ${navUrl}`);
+        logBoundedEvent("navigation blocked: ", navUrl);
         void page.close({ runBeforeUnload: false }).catch(() => {});
       });
       await page.goto(`${origin}/index.html`);

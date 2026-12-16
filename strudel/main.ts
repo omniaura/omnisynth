@@ -144,7 +144,7 @@ installUntrustedFrameSandbox({
 let hostAudioContext: BaseAudioContext | null = null;
 let trackUntrustedAudioContexts = false;
 const untrustedAudioContexts = new _Set<AudioContext>();
-installGraphicsAllocationGuards();
+installGraphicsAllocationGuards({ disableElementAnimate: true });
 installAudioAllocationGuards({
   blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   allowUntrustedContext: () => !trackUntrustedAudioContexts || isFrameActive(),

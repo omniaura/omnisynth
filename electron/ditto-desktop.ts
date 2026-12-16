@@ -1,7 +1,6 @@
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
-import { readRegularFileBounded } from "./ipc-guard.ts";
+import { readRegularFileBounded, resolveTrustedUserHome } from "./ipc-guard.ts";
 
 const MAX_DITTO_ACCOUNT_BYTES = 64 * 1024;
 
@@ -31,22 +30,24 @@ export interface DittoDesktopInstall {
 
 function candidateHomes(): string[] {
   const out = new Set<string>();
+  const home = resolveTrustedUserHome();
   for (const v of [process.env.DITTO_DESKTOP_HOME, process.env.DITTO_HOME, process.env.T3CODE_HOME]) if (v) out.add(v);
-  out.add(join(homedir(), ".t3"));
-  out.add(join(homedir(), ".ditto"));
+  out.add(join(home, ".t3"));
+  out.add(join(home, ".ditto"));
   return [...out];
 }
 
 function candidateApps(): string[] {
+  const home = resolveTrustedUserHome();
   switch (process.platform) {
     case "darwin":
-      return ["/Applications/Ditto.app", "/Applications/Ditto Desktop.app", join(homedir(), "Applications", "Ditto.app"), "/Applications/T3 Code.app"];
+      return ["/Applications/Ditto.app", "/Applications/Ditto Desktop.app", join(home, "Applications", "Ditto.app"), "/Applications/T3 Code.app"];
     case "win32": {
-      const local = process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
+      const local = process.env.LOCALAPPDATA || join(home, "AppData", "Local");
       return [join(local, "Programs", "Ditto", "Ditto.exe"), join(local, "Programs", "T3 Code", "T3 Code.exe")];
     }
     default:
-      return ["/usr/bin/ditto-desktop", "/opt/Ditto/ditto", join(homedir(), ".local", "bin", "ditto-desktop")];
+      return ["/usr/bin/ditto-desktop", "/opt/Ditto/ditto", join(home, ".local", "bin", "ditto-desktop")];
   }
 }
 

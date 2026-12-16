@@ -34,6 +34,7 @@ export const PATH2D_BUDGET_BLOCK = 4096;
 const _Number = Number;
 const _String = String;
 const _Boolean = Boolean;
+const _Error = Error;
 const _RangeError = RangeError;
 const _TypeError = TypeError;
 const _isFinite = Number.isFinite;
@@ -100,6 +101,7 @@ const _sharedTextEncoder = _TextEncoder ? new _TextEncoder() : undefined;
 const _TextDecoder = typeof TextDecoder === "function" ? TextDecoder : undefined;
 const _tdDecode = _TextDecoder ? _ObjectGetOwnPropertyDescriptor(_TextDecoder.prototype, "decode")?.value : undefined;
 const _sharedUtf8Decoder = _TextDecoder ? new _TextDecoder("utf-8") : undefined;
+const _sharedUtf8FatalDecoder = _TextDecoder ? new _TextDecoder("utf-8", { fatal: true }) : undefined;
 const _sharedUtf16LeDecoder = _TextDecoder
   ? (() => {
       try {
@@ -913,32 +915,85 @@ const ALLOWED_SVG_CHARSETS: Record<string, true> = (() => {
 function extractMimeCharset(mimeOrMeta: string | null | undefined): string | null {
   if (typeof mimeOrMeta !== "string" || !mimeOrMeta) return null;
   let pos = _ReflectApply(_StringIndexOf, mimeOrMeta, [";"]) as number;
-  while (pos >= 0 && pos < mimeOrMeta.length) {
-    let end = _ReflectApply(_StringIndexOf, mimeOrMeta, [";", pos + 1]) as number;
-    if (end < 0) end = mimeOrMeta.length;
-    const part = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, mimeOrMeta, [pos + 1, end]), []) as string;
-    const eq = _ReflectApply(_StringIndexOf, part, ["="]) as number;
-    if (eq > 0) {
-      const key = _ReflectApply(
-        _StringToLowerCase,
-        _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, part, [0, eq]), []),
-        [],
-      ) as string;
-      if (key === "charset") {
-        let val = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, part, [eq + 1]), []) as string;
-        if (val.length >= 2) {
-          const first = _ReflectApply(_StringCharCodeAt, val, [0]) as number;
-          const last = _ReflectApply(_StringCharCodeAt, val, [val.length - 1]) as number;
-          if ((first === 0x22 && last === 0x22) || (first === 0x27 && last === 0x27)) {
-            val = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, val, [1, val.length - 1]), []) as string;
-          }
-        }
-        return _ReflectApply(_StringToLowerCase, val, []) as string;
-      }
+  if (pos < 0) return null;
+  const len = mimeOrMeta.length;
+  const isHttpWs = (c: number) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d;
+  let foundCharset: string | null = null;
+  while (pos >= 0 && pos < len) {
+    let i = pos + 1;
+    while (i < len && isHttpWs(_ReflectApply(_StringCharCodeAt, mimeOrMeta, [i]) as number)) i++;
+    if (i >= len) break;
+    const nameStart = i;
+    while (i < len) {
+      const c = _ReflectApply(_StringCharCodeAt, mimeOrMeta, [i]) as number;
+      if (c === 0x3d /* = */ || c === 0x3b /* ; */) break;
+      i++;
     }
-    pos = end < mimeOrMeta.length ? end : -1;
+    if (i >= len) break;
+    const sep = _ReflectApply(_StringCharCodeAt, mimeOrMeta, [i]) as number;
+    if (sep === 0x3b /* ; */) {
+      pos = i;
+      continue;
+    }
+    const rawKey = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, mimeOrMeta, [nameStart, i]), []) as string;
+    const key = _ReflectApply(_StringToLowerCase, rawKey, []) as string;
+    i++; // skip '='
+    while (i < len && isHttpWs(_ReflectApply(_StringCharCodeAt, mimeOrMeta, [i]) as number)) i++;
+    let val = "";
+    if (i < len && (_ReflectApply(_StringCharCodeAt, mimeOrMeta, [i]) as number) === 0x22 /* " */) {
+      // Quoted-string parameter value (WHATWG MIME Sniffing §4.4 / RFC 9110):
+      // semicolons inside quotes do not terminate the parameter.
+      i++;
+      let closed = false;
+      while (i < len) {
+        const c = _ReflectApply(_StringCharCodeAt, mimeOrMeta, [i]) as number;
+        if (c === 0x5c /* \ */) {
+          if (i + 1 >= len) return "__invalid__";
+          val += _ReflectApply(_StringSlice, mimeOrMeta, [i + 1, i + 2]) as string;
+          i += 2;
+          continue;
+        }
+        if (c === 0x22 /* " */) {
+          closed = true;
+          i++;
+          break;
+        }
+        val += _ReflectApply(_StringSlice, mimeOrMeta, [i, i + 1]) as string;
+        i++;
+      }
+      if (!closed) return "__invalid__";
+      while (i < len && isHttpWs(_ReflectApply(_StringCharCodeAt, mimeOrMeta, [i]) as number)) i++;
+      if (i < len && (_ReflectApply(_StringCharCodeAt, mimeOrMeta, [i]) as number) !== 0x3b /* ; */) {
+        if (key === "charset") return "__invalid__";
+        const nextSemi = _ReflectApply(_StringIndexOf, mimeOrMeta, [";", i]) as number;
+        pos = nextSemi;
+      } else {
+        pos = i < len ? i : -1;
+      }
+    } else {
+      const valStart = i;
+      const nextSemi = _ReflectApply(_StringIndexOf, mimeOrMeta, [";", i]) as number;
+      const valEnd = nextSemi < 0 ? len : nextSemi;
+      val = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, mimeOrMeta, [valStart, valEnd]), []) as string;
+      if (val.length >= 2) {
+        const first = _ReflectApply(_StringCharCodeAt, val, [0]) as number;
+        const last = _ReflectApply(_StringCharCodeAt, val, [val.length - 1]) as number;
+        if (first === 0x27 && last === 0x27) {
+          val = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, val, [1, val.length - 1]), []) as string;
+        }
+      }
+      pos = nextSemi;
+    }
+    if (key === "charset") {
+      const lowerVal = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, val, []), []) as string;
+      if (!lowerVal) return "";
+      if (foundCharset !== null && foundCharset !== lowerVal) {
+        return "__conflicting__";
+      }
+      foundCharset = lowerVal;
+    }
   }
-  return null;
+  return foundCharset;
 }
 
 function inspectXmlDeclaredEncoding(text: string): { ok: true } | { ok: false; reason: string } {
@@ -987,6 +1042,17 @@ function inspectXmlDeclaredEncoding(text: string): { ok: true } | { ok: false; r
     return { ok: false, reason: `SVG payload declares unsupported XML encoding (${enc || "empty"})` };
   }
   return { ok: true };
+}
+
+function decodeSvgBytesStrictUtf8(bytes: Uint8Array): string | null {
+  if (_sharedUtf8FatalDecoder && _tdDecode) {
+    try {
+      return _ReflectApply(_tdDecode, _sharedUtf8FatalDecoder, [bytes]) as string;
+    } catch {
+      return null;
+    }
+  }
+  return decodeSvgBytes(bytes, "utf8");
 }
 
 function decodeSvgBytes(bytes: Uint8Array, mode: "utf8" | "utf16le" | "utf16be"): string {
@@ -1691,6 +1757,45 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       if (++filterCount > MAX_SVG_FILTERS) {
         return { ok: false, reason: `SVG payload exceeds maximum <filter> count (${MAX_SVG_FILTERS})` };
       }
+      // Per SVG 1.1 §15.3, <filter> defaults to filterUnits="objectBoundingBox", where user-unit
+      // (unitless or px) width/height values are fractions of the bounding box (1.0 == 100%).
+      // Enforce the stricter objectBoundingBox cap (<= 4.0, matching 400%) unless every declared
+      // filterUnits attribute explicitly specifies "userSpaceOnUse".
+      let filterUsesObjectBoundingBox = true;
+      const rawFilterUnits = attrs.filterunits;
+      if (rawFilterUnits && rawFilterUnits.length > 0) {
+        let allUserSpace = true;
+        for (let fui = 0; fui < rawFilterUnits.length; fui++) {
+          const fu = _ReflectApply(
+            _StringToLowerCase,
+            _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawFilterUnits[fui]), []),
+            [],
+          ) as string;
+          if (fu === "userspaceonuse") continue;
+          if (fu === "objectboundingbox") {
+            allUserSpace = false;
+            continue;
+          }
+          return { ok: false, reason: "SVG <filter> uses unsupported filterUnits value" };
+        }
+        filterUsesObjectBoundingBox = !allUserSpace;
+      }
+      // Reject primitiveUnits="objectBoundingBox" (or unknown values) because it scales
+      // stdDeviation/radius/primitive subregions by the filtered element's bounding box dimensions.
+      const rawPrimUnits = attrs.primitiveunits;
+      if (rawPrimUnits && rawPrimUnits.length > 0) {
+        for (let pui = 0; pui < rawPrimUnits.length; pui++) {
+          const pu = _ReflectApply(
+            _StringToLowerCase,
+            _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawPrimUnits[pui]), []),
+            [],
+          ) as string;
+          if (pu !== "userspaceonuse") {
+            return { ok: false, reason: "SVG <filter> primitiveUnits must be userSpaceOnUse" };
+          }
+        }
+      }
+      const maxFilterUserUnitDim = filterUsesObjectBoundingBox ? 4 : MAX_SURFACE_DIM;
       for (const dimAttr of ["width", "height"] as const) {
         const rawDims = attrs[dimAttr];
         if (rawDims) {
@@ -1702,8 +1807,8 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             if (parsed.kind === "percent" && (!_isFinite(parsed.value) || parsed.value > 400)) {
               return { ok: false, reason: "SVG <filter> percentage region exceeds safety limit" };
             }
-            if (parsed.kind === "px" && (!_isFinite(parsed.value) || parsed.value > MAX_SURFACE_DIM)) {
-              return { ok: false, reason: "SVG <filter> pixel region exceeds safety limit" };
+            if (parsed.kind === "px" && (!_isFinite(parsed.value) || parsed.value > maxFilterUserUnitDim)) {
+              return { ok: false, reason: "SVG <filter> region exceeds safety limit" };
             }
           }
         }
@@ -1718,6 +1823,23 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     } else if ((_ReflectApply(_StringStartsWith, localTag, ["fe"]) as boolean) && localTag.length > 2) {
       if (++filterPrimCount > MAX_SVG_FILTER_PRIMITIVES) {
         return { ok: false, reason: `SVG payload exceeds maximum filter primitive count (${MAX_SVG_FILTER_PRIMITIVES})` };
+      }
+      for (const dimAttr of ["width", "height"] as const) {
+        const rawDims = attrs[dimAttr];
+        if (rawDims) {
+          for (let di = 0; di < rawDims.length; di++) {
+            const parsed = parseSvgLengthPx(rawDims[di]);
+            if (parsed.kind === "invalid") {
+              return { ok: false, reason: `SVG <${localTag}> ${dimAttr} uses unsupported or invalid length syntax` };
+            }
+            if (parsed.kind === "percent" && (!_isFinite(parsed.value) || parsed.value > 400)) {
+              return { ok: false, reason: `SVG <${localTag}> percentage region exceeds safety limit` };
+            }
+            if (parsed.kind === "px" && (!_isFinite(parsed.value) || parsed.value > MAX_SURFACE_DIM)) {
+              return { ok: false, reason: `SVG <${localTag}> pixel region exceeds safety limit` };
+            }
+          }
+        }
       }
       if (localTag === "fegaussianblur" || localTag === "fedropshadow") {
         const rawDevs = attrs.stddeviation;
@@ -1901,7 +2023,22 @@ export function inspectSvgPayload(bytes: Uint8Array, mimeType?: string): { ok: t
     }
   }
   const primaryMode: "utf8" | "utf16le" | "utf16be" = utf16 ?? "utf8";
-  const primaryRes = inspectDecodedSvgText(decodeSvgBytes(bytes, primaryMode));
+  let primaryText: string;
+  if (
+    primaryMode === "utf8" &&
+    mimeCharset !== "utf-16" &&
+    mimeCharset !== "utf-16le" &&
+    mimeCharset !== "utf-16be"
+  ) {
+    const strictUtf8 = decodeSvgBytesStrictUtf8(bytes);
+    if (strictUtf8 === null) {
+      return { ok: false, reason: "SVG payload contains invalid UTF-8 byte sequence" };
+    }
+    primaryText = strictUtf8;
+  } else {
+    primaryText = decodeSvgBytes(bytes, primaryMode);
+  }
+  const primaryRes = inspectDecodedSvgText(primaryText);
   if (!primaryRes.ok) return primaryRes;
   if (mimeCharset === "utf-16le" && primaryMode !== "utf16le") {
     const altRes = inspectDecodedSvgText(decodeSvgBytes(bytes, "utf16le"));
@@ -3749,6 +3886,8 @@ export interface InstallGraphicsGuardOptions {
   imageInspectTimeoutMs?: number;
   /** Optional gate controlling whether `getContext("webgl"|"webgl2"|"experimental-webgl")` is allowed. */
   allowWebglContext?: () => boolean;
+  /** Disable `Element.prototype.animate()` outright (used by reused desktop frames). */
+  disableElementAnimate?: boolean;
 }
 
 export interface GraphicsGuardBudgets {
@@ -6027,7 +6166,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       const b = bytes[i];
       if (b === 0x00 || b === 0x1b) return { ok: false };
     }
-    const text = decodeSvgBytes(bytes, "utf8");
+    const text = decodeSvgBytesStrictUtf8(bytes);
+    if (text === null) return { ok: false };
     try {
       assertSafeCssDataImages(text, "CSS Blob", maxDim);
       return { ok: true };
@@ -8522,18 +8662,29 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   if (typeof Element !== "undefined") {
     const animDesc = _ObjectGetOwnPropertyDescriptor(Element.prototype, "animate");
     if (animDesc && typeof animDesc.value === "function" && animDesc.configurable !== false) {
-      const origAnimate = animDesc.value as (...args: unknown[]) => unknown;
-      _ObjectDefineProperty(Element.prototype, "animate", {
-        configurable: false,
-        writable: false,
-        enumerable: animDesc.enumerable ?? true,
-        value(this: Element, keyframes: unknown) {
-          const cleanKf = sanitizeAnimationKeyframes(keyframes, "Element.animate");
-          const fwd: unknown[] = [cleanKf];
-          for (let i = 1; i < arguments.length; i++) fwd[i] = arguments[i];
-          return _ReflectApply(origAnimate, this, fwd);
-        },
-      });
+      if (opts.disableElementAnimate) {
+        _ObjectDefineProperty(Element.prototype, "animate", {
+          configurable: false,
+          writable: false,
+          enumerable: animDesc.enumerable ?? true,
+          value() {
+            throw new _Error("Element.prototype.animate() is disabled in this sandbox.");
+          },
+        });
+      } else {
+        const origAnimate = animDesc.value as (...args: unknown[]) => unknown;
+        _ObjectDefineProperty(Element.prototype, "animate", {
+          configurable: false,
+          writable: false,
+          enumerable: animDesc.enumerable ?? true,
+          value(this: Element, keyframes: unknown) {
+            const cleanKf = sanitizeAnimationKeyframes(keyframes, "Element.animate");
+            const fwd: unknown[] = [cleanKf];
+            for (let i = 1; i < arguments.length; i++) fwd[i] = arguments[i];
+            return _ReflectApply(origAnimate, this, fwd);
+          },
+        });
+      }
     }
   }
 

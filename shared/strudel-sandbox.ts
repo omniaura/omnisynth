@@ -1339,6 +1339,8 @@ const TREMOLO_WORKLET_KEYS = [
   "tremoloshape",
 ] as const;
 const PHASER_WORKLET_KEYS = ["phaser", "phaserrate", "phaserdepth", "phasersweep", "phasercenter"] as const;
+const WT_POS_LFO_WORKLET_KEYS = ["wtrate", "wtsync", "wtdepth", "wtshape", "wtskew"] as const;
+const WT_WARP_LFO_WORKLET_KEYS = ["warprate", "warpsync", "warpdepth", "warpshape", "warpskew"] as const;
 // Each active filter band (`cutoff`/`lpf`, `hcutoff`/`hpf`, `bandf`/`bpf`) instantiates an
 // `lfo-processor` AudioWorkletNode in `createFilter()` whenever any of its 6 LFO params is defined,
 // and a `ladder-processor` AudioWorkletNode when `ftype` resolves to `"ladder"`. Both are doubled
@@ -1395,10 +1397,14 @@ function applyHapWorkletBudget(
   }
 
   // Phaser instantiates an `lfo-processor` whenever `phaserrate !== undefined` and `phaserdepth > 0`
-  // (default `phaserdepth` is `0.75`).
+  // (default `phaserdepth` is `0.75`). Coerce `phaserdepth` once and write back the primitive so
+  // a stateful `valueOf()` object cannot return 0 during sanitization and > 0 inside Superdough.
   if (hasDefinedVal("phaserrate")) {
     const rawDepth = _ObjectHasOwn(target, "phaserdepth") ? target.phaserdepth : undefined;
     const depthNum = rawDepth === undefined ? 0.75 : _Number(rawDepth);
+    if (rawDepth !== undefined) {
+      target.phaserdepth = _isFinite(depthNum) ? depthNum : 0.75;
+    }
     if (!_isFinite(depthNum) || depthNum > 0) {
       if (workletBudget.remaining > 0) {
         workletBudget.remaining--;
@@ -1406,6 +1412,10 @@ function applyHapWorkletBudget(
         for (let ki = 0; ki < PHASER_WORKLET_KEYS.length; ki++) {
           if (_ObjectHasOwn(target, PHASER_WORKLET_KEYS[ki])) deleteAndShadow(target, PHASER_WORKLET_KEYS[ki]);
         }
+      }
+    } else {
+      for (let ki = 0; ki < PHASER_WORKLET_KEYS.length; ki++) {
+        if (_ObjectHasOwn(target, PHASER_WORKLET_KEYS[ki])) deleteAndShadow(target, PHASER_WORKLET_KEYS[ki]);
       }
     }
   }
@@ -1703,12 +1713,54 @@ export function sanitizeStrudelHapValue(
           ? out.sound
           : "";
   const rawBank = _ObjectHasOwn(out, "bank") && typeof out.bank === "string" && out.bank ? `${out.bank}_` : "";
-  const effectiveSoundLower = rawSoundName
-    ? (_ReflectApply(_StringToLowerCase, rawBank ? `${rawBank}${rawSoundName}` : rawSoundName, []) as string)
+  const effectiveSoundKey = rawSoundName ? (rawBank ? `${rawBank}${rawSoundName}` : rawSoundName) : "";
+  const effectiveSoundLower = effectiveSoundKey
+    ? (_ReflectApply(_StringToLowerCase, effectiveSoundKey, []) as string)
     : "";
-  // Charge worklet-backed synth sources (`supersaw`, `pulse`, `wt_*`) and orbit `djf` against the shared hap budget.
-  if (effectiveSoundLower === "supersaw" || (_ReflectApply(_StringStartsWith, effectiveSoundLower, ["wt_"]) as boolean)) {
+  let isWavetableSound = _ReflectApply(_StringStartsWith, effectiveSoundLower, ["wt_"]) as boolean;
+  if (!isWavetableSound && effectiveSoundKey) {
+    const smMap = opts?.getSoundMap?.()?.get?.();
+    if (smMap && typeof smMap === "object") {
+      const entry =
+        (_ObjectHasOwn(smMap, effectiveSoundKey) ? smMap[effectiveSoundKey] : undefined) ??
+        (_ObjectHasOwn(smMap, effectiveSoundLower) ? smMap[effectiveSoundLower] : undefined);
+      if (
+        entry &&
+        typeof entry === "object" &&
+        _ObjectHasOwn(entry, "data") &&
+        (entry as { data?: unknown }).data &&
+        typeof (entry as { data?: unknown }).data === "object" &&
+        _ObjectHasOwn((entry as { data: Record<string, unknown> }).data, "type") &&
+        (entry as { data: Record<string, unknown> }).data.type === "wavetable"
+      ) {
+        isWavetableSound = true;
+      }
+    }
+  }
+  // Charge worklet-backed synth sources (`supersaw`, `pulse`, `wt_*` and aliased wavetable entries)
+  // plus wavetable position/warp LFOs and orbit `djf` against the shared hap budget.
+  if (effectiveSoundLower === "supersaw") {
     hapWorkletBudget.remaining = _MathMax(0, hapWorkletBudget.remaining - 1);
+  } else if (isWavetableSound) {
+    hapWorkletBudget.remaining = _MathMax(0, hapWorkletBudget.remaining - 1);
+    for (const wtLfoGroup of [WT_POS_LFO_WORKLET_KEYS, WT_WARP_LFO_WORKLET_KEYS] as const) {
+      let groupActive = false;
+      for (let ki = 0; ki < wtLfoGroup.length; ki++) {
+        const k = wtLfoGroup[ki];
+        if (_ObjectHasOwn(out, k) && out[k] !== undefined && out[k] !== null) {
+          groupActive = true;
+          break;
+        }
+      }
+      if (!groupActive) continue;
+      if (hapWorkletBudget.remaining > 0) {
+        hapWorkletBudget.remaining--;
+      } else {
+        for (let ki = 0; ki < wtLfoGroup.length; ki++) {
+          if (_ObjectHasOwn(out, wtLfoGroup[ki])) deleteAndShadow(out, wtLfoGroup[ki]);
+        }
+      }
+    }
   } else if (effectiveSoundLower === "pulse") {
     const pulseCost =
       (_ObjectHasOwn(out, "pwrate") && out.pwrate !== undefined) ||

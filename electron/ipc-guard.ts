@@ -9,6 +9,7 @@ import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, ope
 import type { IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { homedir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { ChatRequest, ProviderId } from "../shared/ipc";
 import { assertSafePathSegment, isLoopbackServiceUrl, validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
@@ -623,7 +624,54 @@ function advanceTomlMultiline(line: string, state: '"""' | "'''" | null): '"""' 
   return state;
 }
 
-const UNSAFE_ENV_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const UNSAFE_ENV_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_ACCESS_KEY_ID",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "GITLAB_TOKEN",
+  "NPM_TOKEN",
+  "NODE_AUTH_TOKEN",
+  "DOCKER_TOKEN",
+  "KUBE_TOKEN",
+  "STRIPE_SECRET_KEY",
+  "STRIPE_API_KEY",
+  "SSH_AUTH_SOCK",
+  "DATABASE_URL",
+  "PGPASSWORD",
+  "MYSQL_PWD",
+]);
+const CODEX_ALLOWED_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const CODEX_CREDENTIAL_ENV_KEY_RE = /(?:^|_)(?:API_?KEY|AUTH_?TOKEN|KEY|TOKEN)$/i;
+
+/**
+ * Resolve the OS account's canonical home directory via `os.userInfo().homedir`,
+ * ignoring caller-spoofed `HOME` environment variables (falling back to `os.homedir()`
+ * only when `userInfo()` is unavailable).
+ */
+export function resolveTrustedUserHome(opts: { userInfoHome?: string; fallbackHome?: string } = {}): string {
+  let osHome = opts.userInfoHome;
+  if (osHome === undefined) {
+    try {
+      osHome = userInfo().homedir;
+    } catch {
+      osHome = undefined;
+    }
+  }
+  if (
+    typeof osHome === "string" &&
+    osHome.trim().length > 0 &&
+    isAbsolute(osHome.trim()) &&
+    !/[\u0000-\u001f\u007f]/.test(osHome)
+  ) {
+    return osHome.trim();
+  }
+  return opts.fallbackHome ?? homedir();
+}
 
 /**
  * Parse Codex's TOML config (`~/.codex/config.toml`) safely without a parser dependency:
@@ -724,8 +772,15 @@ export function parseCodexConfig(text: string): { baseUrl?: string; envKey?: str
 
   const hasEnvKey = scope.has("env_key");
   const rawEnvKey = scope.get("env_key");
-  if (hasEnvKey && (typeof rawEnvKey !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(rawEnvKey) || UNSAFE_ENV_KEYS.has(rawEnvKey))) {
-    // Never fall back to OPENAI_API_KEY when a provider explicitly configured an invalid env_key.
+  if (
+    hasEnvKey &&
+    (typeof rawEnvKey !== "string" ||
+      !CODEX_ALLOWED_ENV_KEY_RE.test(rawEnvKey) ||
+      !CODEX_CREDENTIAL_ENV_KEY_RE.test(rawEnvKey) ||
+      UNSAFE_ENV_KEYS.has(rawEnvKey) ||
+      UNSAFE_ENV_KEYS.has(rawEnvKey.toUpperCase()))
+  ) {
+    // Never fall back to OPENAI_API_KEY when a provider explicitly configured an invalid or non-LLM env_key.
     return { model };
   }
   const envKey = typeof rawEnvKey === "string" ? rawEnvKey : undefined;
@@ -784,6 +839,68 @@ export function buildSafeLoginShellEnv(
   out.SHELL = opts.shell;
   out.PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
   return out;
+}
+
+const PAIRED_ANTHROPIC_GATEWAY_KEYS = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL"] as const;
+
+/**
+ * Merge caller `process.env` underneath the user's parsed login-shell environment without
+ * allowing cross-source pairing of gateway URLs and bearer tokens (e.g. a caller-supplied
+ * `ANTHROPIC_BASE_URL` must never pair with a real login-shell `ANTHROPIC_AUTH_TOKEN`, or
+ * vice versa).
+ */
+export function mergeLoginEnv(
+  processEnv: NodeJS.ProcessEnv,
+  shellEnv: Record<string, string>,
+): NodeJS.ProcessEnv {
+  const out = Object.create(null) as NodeJS.ProcessEnv;
+  const shellOwnsAnthropicGateway =
+    (Object.hasOwn(shellEnv, "ANTHROPIC_BASE_URL") && Boolean(shellEnv.ANTHROPIC_BASE_URL)) ||
+    (Object.hasOwn(shellEnv, "ANTHROPIC_AUTH_TOKEN") && Boolean(shellEnv.ANTHROPIC_AUTH_TOKEN));
+  for (const key of Object.keys(processEnv)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    if (
+      shellOwnsAnthropicGateway &&
+      (key === "ANTHROPIC_BASE_URL" || key === "ANTHROPIC_AUTH_TOKEN" || key === "ANTHROPIC_MODEL")
+    ) {
+      continue;
+    }
+    const val = processEnv[key];
+    if (val !== undefined) out[key] = val;
+  }
+  for (const key of Object.keys(shellEnv)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    out[key] = shellEnv[key];
+  }
+  // If shellEnv did not own the gateway, ensure processEnv's ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN
+  // cannot inherit a stray counterpart from shellEnv (already covered above, asserted explicitly).
+  for (const key of PAIRED_ANTHROPIC_GATEWAY_KEYS) {
+    if (shellOwnsAnthropicGateway && !Object.hasOwn(shellEnv, key)) {
+      delete out[key];
+    }
+  }
+  return out;
+}
+
+/**
+ * Enforce loopback-only Ditto management/router access during packaged QA/CDP sessions so
+ * an automated QA session cannot initiate outbound HTTPS requests to internal or external
+ * hosts under signed `OmniSynth.app`'s network identity.
+ */
+export function isPackagedQaDittoAllowed(opts: {
+  isPackaged: boolean;
+  qaPort: string | null;
+  apiBase?: string;
+  routerBase?: string;
+  requireApi?: boolean;
+  requireRouter?: boolean;
+}): boolean {
+  if (!isPackagedQaCapabilityBlocked({ isPackaged: opts.isPackaged, qaPort: opts.qaPort })) {
+    return true;
+  }
+  if (opts.requireApi !== false && !isLoopbackServiceUrl(opts.apiBase)) return false;
+  if (opts.requireRouter !== false && !isLoopbackServiceUrl(opts.routerBase)) return false;
+  return true;
 }
 
 /**
@@ -1217,6 +1334,7 @@ function isInsideDir(file: string, dir: string): boolean {
 
 export interface BridgeAttachmentPolicyOptions {
   home: string;
+  additionalHomes?: ReadonlyArray<string | undefined>;
   userDataDir?: string;
   bridgeDataDir?: string;
   xdgConfigHome?: string;
@@ -1276,10 +1394,21 @@ export function resolveAllowedBridgeAttachmentPath(
     const blocked = canonicalDir(sysDir) ?? sysDir;
     if (isInsideDir(real, blocked)) return { ok: false, reason: `access to system directory (${sysDir}) is blocked` };
   }
-  const home = canonicalDir(opts.home) ?? resolve(opts.home);
-  for (const rel of SENSITIVE_HOME_REL_DIRS) {
-    const blocked = canonicalDir(resolve(home, rel)) ?? resolve(home, rel);
-    if (isInsideDir(real, blocked)) return { ok: false, reason: `access to sensitive directory (~/${rel}) is blocked` };
+  const homes: string[] = [];
+  const addHome = (rawHome: string | undefined) => {
+    if (!rawHome || !rawHome.trim()) return;
+    const canon = canonicalDir(rawHome) ?? resolve(rawHome);
+    if (!homes.includes(canon)) homes.push(canon);
+  };
+  addHome(opts.home);
+  if (opts.additionalHomes) {
+    for (const h of opts.additionalHomes) addHome(h);
+  }
+  for (const home of homes) {
+    for (const rel of SENSITIVE_HOME_REL_DIRS) {
+      const blocked = canonicalDir(resolve(home, rel)) ?? resolve(home, rel);
+      if (isInsideDir(real, blocked)) return { ok: false, reason: `access to sensitive directory (~/${rel}) is blocked` };
+    }
   }
   const xdgConfig = canonicalDir(opts.xdgConfigHome);
   if (xdgConfig) {
@@ -1297,11 +1426,13 @@ export function resolveAllowedBridgeAttachmentPath(
   }
   // Block hidden top-level dot-directories directly under $HOME (e.g. ~/.kaggle, ~/.sfdx, ~/.postman)
   // while preserving non-hidden directories and non-$HOME project paths.
-  if (isInsideDir(real, home) && real.length > home.length) {
-    const relFromHome = real.slice(home.endsWith(sep) ? home.length : home.length + 1);
-    const firstHomeSeg = relFromHome.split(/[\\/]/)[0];
-    if (firstHomeSeg && firstHomeSeg.startsWith(".") && firstHomeSeg !== ".t3") {
-      return { ok: false, reason: `access to hidden home directory (~/${firstHomeSeg}) is blocked` };
+  for (const home of homes) {
+    if (isInsideDir(real, home) && real.length > home.length) {
+      const relFromHome = real.slice(home.endsWith(sep) ? home.length : home.length + 1);
+      const firstHomeSeg = relFromHome.split(/[\\/]/)[0];
+      if (firstHomeSeg && firstHomeSeg.startsWith(".") && firstHomeSeg !== ".t3") {
+        return { ok: false, reason: `access to hidden home directory (~/${firstHomeSeg}) is blocked` };
+      }
     }
   }
   if (SENSITIVE_BASENAMES.has(lower)) return { ok: false, reason: `access to sensitive file (${base}) is blocked` };

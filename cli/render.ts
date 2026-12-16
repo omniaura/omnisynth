@@ -607,7 +607,12 @@ function sanitizeStringList(value: unknown, maxItems = 500, maxChars = 2000): st
   const out: string[] = [];
   for (const item of value) {
     if (out.length >= maxItems) break;
-    if (typeof item === "string") out.push(item.slice(0, maxChars));
+    if (typeof item === "string") {
+      // Strip C0/C1 control characters (ESC/BEL/OSC/CSI) and collapse CR/LF so untrusted render-page
+      // logs cannot inject terminal escape sequences or forge CLI output lines.
+      const cleaned = item.replace(/[\r\n]+/g, " ").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+      out.push(cleaned.slice(0, maxChars));
+    }
   }
   return out;
 }

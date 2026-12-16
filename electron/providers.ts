@@ -1,11 +1,11 @@
 import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { homedir, userInfo } from "node:os";
+import { userInfo } from "node:os";
 import { delimiter, join } from "node:path";
 import { execFile } from "node:child_process";
 import type { ProviderId, ProviderInfo } from "../shared/ipc";
 import { readBoundedResponseJson } from "../shared/http";
-import { buildLoginEnvCommand, buildSafeLoginShellEnv, isQaCredentialsIsolated, isValidProviderId, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveClaudeCodeGateway, resolveCodexEnvKeyName, resolveSafeLoginShell, validateCustomBaseUrl } from "./ipc-guard";
+import { buildLoginEnvCommand, buildSafeLoginShellEnv, isQaCredentialsIsolated, isValidProviderId, mergeLoginEnv, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveClaudeCodeGateway, resolveCodexEnvKeyName, resolveSafeLoginShell, resolveTrustedUserHome, validateCustomBaseUrl } from "./ipc-guard";
 import { getSecret } from "./secrets";
 import { dittoRouterBaseUrl, hasMatchingEndpointKey, readDittoSession, routerKey } from "./ditto";
 
@@ -110,8 +110,7 @@ export function warmLoginEnv(): Promise<void> {
         if (!parsed) {
           loginEnvFailedAt = Date.now();
         } else {
-          const env = Object.assign(Object.create(null), process.env, parsed) as NodeJS.ProcessEnv;
-          cachedLoginEnv = env;
+          cachedLoginEnv = mergeLoginEnv(process.env, parsed);
         }
       } else if (error) loginEnvFailedAt = Date.now();
       warming = null;
@@ -143,7 +142,7 @@ function claudeCodeProvider(): ProviderInfo {
     return { id: "claude-code", label: "Claude Code", baseUrl: "", authenticated: false, note: "external credentials disabled in disposable QA profile" };
   }
   const env = loginEnv();
-  const settings = readJson(join(homedir(), ".claude", "settings.json"));
+  const settings = readJson(join(resolveTrustedUserHome(), ".claude", "settings.json"));
   const settingsEnv = asRecord(settings?.env);
   const { baseUrl, token, defaultModel } = resolveClaudeCodeGateway(env, settingsEnv);
   // A configured gateway works without the claude CLI; the CLI only refines the note.
@@ -194,7 +193,7 @@ function codexProvider(): ProviderInfo {
   if (isQaCredentialsIsolated()) {
     return { id: "codex", label: "Codex", baseUrl: "", authenticated: false, note: "external credentials disabled in disposable QA profile" };
   }
-  const cfg = join(homedir(), ".codex", "config.toml");
+  const cfg = join(resolveTrustedUserHome(), ".codex", "config.toml");
   if (!which("codex") && !existsSync(cfg)) {
     return { id: "codex", label: "Codex", baseUrl: "", authenticated: false, note: "codex CLI not found" };
   }
@@ -212,7 +211,7 @@ function opencodeProvider(): ProviderInfo {
   if (isQaCredentialsIsolated()) {
     return { id: "opencode", label: "OpenCode", baseUrl: "", authenticated: false, note: "external credentials disabled in disposable QA profile" };
   }
-  const auth = readJson(join(homedir(), ".local", "share", "opencode", "auth.json"));
+  const auth = readJson(join(resolveTrustedUserHome(), ".local", "share", "opencode", "auth.json"));
   if (!which("opencode") && !auth) {
     return { id: "opencode", label: "OpenCode", baseUrl: "", authenticated: false, note: "opencode CLI not found" };
   }
@@ -380,7 +379,7 @@ export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider>
       };
     case "claude-code": {
       // Host and token from a single source/read so an edit between detection and resolution cannot pair them wrongly.
-      const settings = readJson(join(homedir(), ".claude", "settings.json"));
+      const settings = readJson(join(resolveTrustedUserHome(), ".claude", "settings.json"));
       const settingsEnv = asRecord(settings?.env);
       const { baseUrl, token } = resolveClaudeCodeGateway(env, settingsEnv);
       if (!baseUrl || !token) throw new Error("Claude Code configuration changed while resolving the provider; try again");
@@ -392,14 +391,14 @@ export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider>
     }
     case "codex": {
       // Host and key from one read of the config, so an edit between detection and here cannot pair them wrongly.
-      const { baseUrl, envKey } = codexConfig(join(homedir(), ".codex", "config.toml"));
+      const { baseUrl, envKey } = codexConfig(join(resolveTrustedUserHome(), ".codex", "config.toml"));
       const envKeyName = resolveCodexEnvKeyName(baseUrl, envKey);
       const apiKey = envKeyName && Object.hasOwn(env, envKeyName) ? env[envKeyName] : undefined;
       if (!baseUrl || !apiKey) throw new Error("Codex configuration changed while resolving the provider; try again");
       return { baseUrl, apiKey };
     }
     case "opencode": {
-      const auth = readJson(join(homedir(), ".local", "share", "opencode", "auth.json"));
+      const auth = readJson(join(resolveTrustedUserHome(), ".local", "share", "opencode", "auth.json"));
       return { baseUrl: info.baseUrl, apiKey: ownString(asRecord(auth?.openrouter), "key") };
     }
     case "ollama":

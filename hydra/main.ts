@@ -186,6 +186,7 @@ let allowHostWebglContext = true;
 installGraphicsAllocationGuards({
   maxDim: MAX_HYDRA_DIM,
   allowWebglContext: () => allowHostWebglContext,
+  disableElementAnimate: true,
 });
 // Capture budget-guarded HTMLCanvasElement.prototype.{width,height} accessors AFTER
 // `installGraphicsAllocationGuards()` so host resize/reset paths cannot be intercepted by

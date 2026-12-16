@@ -528,6 +528,7 @@ function registerIpc(): void {
       !isPackagedQaDittoAllowed({
         isPackaged: app.isPackaged,
         qaPort,
+        qaConsentAllowed,
         apiBase,
         routerBase,
         requireApi: opts.requireApi,
@@ -549,6 +550,7 @@ function registerIpc(): void {
       !isPackagedQaDittoAllowed({
         isPackaged: app.isPackaged,
         qaPort,
+        qaConsentAllowed,
         routerBase,
         requireApi: false,
         requireRouter: true,

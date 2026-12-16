@@ -13007,6 +13007,27 @@ test("Pass 48: MP4 vide multi-entry stsd & tx3g VisualSampleEntry child scan, SV
     isPackagedQaDittoAllowed({
       isPackaged: true,
       qaPort: null,
+      qaConsentAllowed: true,
+      apiBase: "https://api.heyditto.ai",
+      routerBase: "https://router.heyditto.ai",
+    }),
+    false,
+  );
+  assert.equal(
+    isPackagedQaDittoAllowed({
+      isPackaged: true,
+      qaPort: null,
+      qaConsentAllowed: true,
+      apiBase: "http://127.0.0.1:4320",
+      routerBase: "http://127.0.0.1:4321",
+    }),
+    true,
+  );
+  assert.equal(
+    isPackagedQaDittoAllowed({
+      isPackaged: true,
+      qaPort: null,
+      qaConsentAllowed: false,
       apiBase: "https://api.heyditto.ai",
       routerBase: "https://router.heyditto.ai",
     }),

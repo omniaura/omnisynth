@@ -890,12 +890,13 @@ export function mergeLoginEnv(
 export function isPackagedQaDittoAllowed(opts: {
   isPackaged: boolean;
   qaPort: string | null;
+  qaConsentAllowed?: boolean;
   apiBase?: string;
   routerBase?: string;
   requireApi?: boolean;
   requireRouter?: boolean;
 }): boolean {
-  if (!isPackagedQaCapabilityBlocked({ isPackaged: opts.isPackaged, qaPort: opts.qaPort })) {
+  if (!isPackagedQaFileReadBlocked({ isPackaged: opts.isPackaged, qaPort: opts.qaPort, qaConsentAllowed: Boolean(opts.qaConsentAllowed) })) {
     return true;
   }
   if (opts.requireApi !== false && !isLoopbackServiceUrl(opts.apiBase)) return false;

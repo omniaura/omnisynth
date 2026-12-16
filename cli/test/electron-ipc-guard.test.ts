@@ -12508,6 +12508,9 @@ test("Pass 47: MP4 traf/meta/VisualSampleEntry clamping, hyphenless webkit-* CSS
   for (const forbidden of ["ZDOTDIR", "BASH_ENV", "ENV", "CDPATH", "FPATH", "SHELLOPTS", "PROMPT_COMMAND", "DYLD_INSERT_LIBRARIES", "NODE_OPTIONS", "OPENAI_API_KEY"]) {
     assert.equal(Object.hasOwn(safeShellEnv, forbidden), false, `buildSafeLoginShellEnv must strip ${forbidden}`);
   }
+  // When userInfo().homedir is unavailable (homeDir undefined), never fall back to caller-supplied baseEnv.HOME.
+  const noHomeEnv = buildSafeLoginShellEnv({ HOME: "/tmp/attacker-home", USER: "alice" }, { shell: "/bin/zsh" });
+  assert.equal(Object.hasOwn(noHomeEnv, "HOME"), false, "buildSafeLoginShellEnv must omit HOME when homeDir is unset");
   const cmd = buildLoginEnvCommand("__MARKER_47__");
   assert.match(cmd, /^\/usr\/bin\/env PATH=\/usr\/bin:\/bin awk /);
   if (process.platform === "darwin" || process.platform === "linux") {

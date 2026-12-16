@@ -1,5 +1,5 @@
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
-import { delimiter, isAbsolute, join, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join, sep } from "node:path";
 
 /**
  * Strip API keys, tokens, secrets, passwords, credentialed connection URLs,
@@ -83,11 +83,30 @@ export function isPackagedBundledCli(): boolean {
   return (globalThis as Record<PropertyKey, unknown>)[PACKAGED_CLI_SYMBOL] === true;
 }
 
-function isExecutableRegularFile(filePath: string): boolean {
+function isExecutableRegularFile(filePath: string, opts: { rejectGroupWritable?: boolean } = {}): boolean {
   try {
     accessSync(filePath, constants.X_OK);
     const st = statSync(filePath);
-    return st.isFile() && (st.mode & 0o002) === 0;
+    if (!st.isFile()) return false;
+    const forbiddenBits = opts.rejectGroupWritable ? 0o022 : 0o002;
+    return (st.mode & forbiddenBits) === 0;
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedBinaryDirectory(dirPath: string): boolean {
+  try {
+    const st = statSync(dirPath);
+    if (!st.isDirectory()) return false;
+    // Reject world-writable directories; allow root (uid 0) or current user ownership only
+    // (preserving standard macOS Homebrew `/opt/homebrew/bin` owned by the user with group `admin`).
+    if ((st.mode & 0o002) !== 0) return false;
+    if (typeof process.getuid === "function") {
+      const uid = process.getuid();
+      if (st.uid !== 0 && st.uid !== uid) return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -148,15 +167,17 @@ export function resolveTrustedCliBinary(
       return resolved.endsWith(sep) ? resolved : `${resolved}${sep}`;
     });
     for (const dir of dirs) {
+      if (!isTrustedBinaryDirectory(dir)) continue;
       const candidate = join(dir, binaryName);
-      if (!isExecutableRegularFile(candidate)) continue;
+      if (!isExecutableRegularFile(candidate, { rejectGroupWritable: true })) continue;
       let canonical: string;
       try {
         canonical = realpathSync(candidate);
       } catch {
         continue;
       }
-      if (!isExecutableRegularFile(canonical)) continue;
+      if (!isTrustedBinaryDirectory(dirname(canonical))) continue;
+      if (!isExecutableRegularFile(canonical, { rejectGroupWritable: true })) continue;
       if (realPrefixes.some((normalized) => canonical.startsWith(normalized))) return candidate;
     }
     return null;

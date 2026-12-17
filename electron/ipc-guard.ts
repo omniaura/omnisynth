@@ -2269,12 +2269,21 @@ export const FATAL_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   "allow-insecure-localhost",
   "ignore-certificate-errors",
   "ignore-certificate-errors-spki-list",
+  "ignore-urlfetcher-cert-requests",
   "proxy-server",
   "proxy-pac-url",
   "proxy-bypass-list",
   "proxy-auto-detect",
+  "no-proxy-server",
   "host-rules",
   "host-resolver-rules",
+  "explicitly-allowed-ports",
+  "origin-to-force-quic-on",
+  "force-quic-on",
+  "auth-server-allowlist",
+  "auth-negotiate-delegate-allowlist",
+  "auth-server-whitelist",
+  "auth-negotiate-delegate-whitelist",
   "disk-cache-dir",
   "use-mock-keychain",
   "password-store",
@@ -2282,20 +2291,34 @@ export const FATAL_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   "disable-features",
   "enable-blink-features",
   "disable-blink-features",
+  "enable-blink-test-features",
+  "enable-experimental-web-platform-features",
+  "expose-internals-for-testing",
   "force-fieldtrials",
   "force-fieldtrial-params",
   "custom-devtools-frontend",
   "use-fake-device-for-media-stream",
+  "use-fake-ui-for-media-stream",
   "use-file-for-fake-audio-capture",
+  "use-file-for-fake-video-capture",
   "ssl-key-log-file",
   "enable-logging",
   "log-file",
   "log-net-log",
+  "enable-tracing",
+  "enable-tracing-output",
   "trace-startup",
   "trace-startup-file",
   "trace-to-file",
+  "trace-to-file-name",
   "trace-config-file",
   "crash-dumps-dir",
+  "disable-ipc-flooding-protection",
+  "disable-gpu-watchdog",
+  "disable-domain-blocking-for-3d-apis",
+  "disable-gpu-process-crash-limit",
+  "allow-no-sandbox-job",
+  "no-sandbox-and-elevated",
   "remote-debugging-pipe",
   "remote-debugging-address",
   "auto-open-devtools-for-tabs",
@@ -2314,11 +2337,14 @@ export const DANGEROUS_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
 ];
 
 /**
- * Environment variables that downgrade Node TLS verification, inject untrusted CAs before JS
- * runs, force Node `fetch()` through an attacker-supplied proxy (`NODE_USE_ENV_PROXY`), dump
- * Chromium TLS session keys (`SSLKEYLOGFILE`), or redirect early Chromium/Electron log files
- * (`CHROME_LOG_FILE`, `ELECTRON_ENABLE_LOGGING`, `ELECTRON_LOG_FILE`) before main JS executes.
- * Packaged and bundled-CLI launches fail closed (`app.exit(1)`) if any are active.
+ * Environment variables that downgrade Node/OpenSSL TLS verification, inject untrusted CAs or
+ * OpenSSL config before JS runs, force Node `fetch()` through an attacker-supplied proxy
+ * (`NODE_USE_ENV_PROXY`), dump Chromium TLS session keys (`SSLKEYLOGFILE`), disable Electron's
+ * sandbox or ASAR enforcement (`ELECTRON_DISABLE_SANDBOX`, `ELECTRON_NO_ASAR`), or redirect early
+ * Chromium/Electron log files (`CHROME_LOG_FILE`, `ELECTRON_ENABLE_LOGGING`, `ELECTRON_LOG_FILE`)
+ * before main JS executes. Note: Electron C++ checks `HasVar` (presence, even `""` or `"0"`) for
+ * `ELECTRON_ENABLE_LOGGING`, `ELECTRON_DISABLE_SANDBOX`, and `ELECTRON_NO_ASAR`.
+ * Packaged and bundled-CLI launches fail closed (`process.exit(1)`) if any are active.
  */
 export function findFatalPackagedEnvVars(
   env: Readonly<Record<string, string | undefined>>,
@@ -2343,26 +2369,39 @@ export function findFatalPackagedEnvVars(
   if (typeof env.CHROME_LOG_FILE === "string" && env.CHROME_LOG_FILE.trim().length > 0) {
     found.push("CHROME_LOG_FILE");
   }
-  if (
-    typeof env.ELECTRON_ENABLE_LOGGING === "string" &&
-    env.ELECTRON_ENABLE_LOGGING.trim().length > 0 &&
-    env.ELECTRON_ENABLE_LOGGING.trim() !== "0" &&
-    env.ELECTRON_ENABLE_LOGGING.trim().toLowerCase() !== "false"
-  ) {
+  // Electron's C++ logging/sandbox/ASAR checks test `env->HasVar(...)` (presence, including "" / "0" / "false").
+  if (Object.hasOwn(env, "ELECTRON_ENABLE_LOGGING") && env.ELECTRON_ENABLE_LOGGING !== undefined) {
     found.push("ELECTRON_ENABLE_LOGGING");
   }
   if (typeof env.ELECTRON_LOG_FILE === "string" && env.ELECTRON_LOG_FILE.trim().length > 0) {
     found.push("ELECTRON_LOG_FILE");
   }
+  if (Object.hasOwn(env, "ELECTRON_DISABLE_SANDBOX") && env.ELECTRON_DISABLE_SANDBOX !== undefined) {
+    found.push("ELECTRON_DISABLE_SANDBOX");
+  }
+  if (Object.hasOwn(env, "ELECTRON_NO_ASAR") && env.ELECTRON_NO_ASAR !== undefined) {
+    found.push("ELECTRON_NO_ASAR");
+  }
+  for (const key of ["SSL_CERT_FILE", "SSL_CERT_DIR", "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES"] as const) {
+    if (typeof env[key] === "string" && env[key].trim().length > 0) {
+      found.push(key);
+    }
+  }
   return found;
 }
 
-/** Auxiliary Chromium/Electron logging and ASAR-bypass env vars scrubbed on packaged/CLI startup. */
+/** Auxiliary Chromium/Electron logging, sandbox, OpenSSL, and ASAR-bypass env vars scrubbed on packaged/CLI startup. */
 export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "CHROME_LOG_FILE",
   "ELECTRON_ENABLE_LOGGING",
   "ELECTRON_LOG_FILE",
+  "ELECTRON_DISABLE_SANDBOX",
   "ELECTRON_NO_ASAR",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "OPENSSL_CONF",
+  "OPENSSL_MODULES",
+  "OPENSSL_ENGINES",
 ];
 
 const FATAL_PACKAGED_SWITCH_SET = new Set(FATAL_PACKAGED_CHROMIUM_SWITCHES);

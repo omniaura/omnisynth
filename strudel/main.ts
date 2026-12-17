@@ -1,4 +1,4 @@
-import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById, resetGlobalEffects, reset_timelines } from "@strudel/web";
+import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById, resetGlobalEffects as rawResetGlobalEffects, reset_timelines } from "@strudel/web";
 import { createLiveCycleOnsetTracker, installAudioAllocationGuards, lockWebAudioPrototypes } from "../shared/audio-budget.ts";
 import {
   REUSED_FRAME_BLOCKED_OBSERVERS,
@@ -93,9 +93,25 @@ const _MapSizeGet = _ObjectGetOwnPropertyDescriptor(Map.prototype, "size")?.get;
 const _MapIterNext = (_ObjectGetPrototypeOf(new _Map().entries()) as { next: () => IteratorResult<[unknown, unknown]> }).next;
 const _AudioNodeContextGet =
   typeof AudioNode !== "undefined" ? _ObjectGetOwnPropertyDescriptor(AudioNode.prototype, "context")?.get : undefined;
+const _AudioNodeDisconnect =
+  typeof AudioNode !== "undefined" && typeof AudioNode.prototype.disconnect === "function"
+    ? AudioNode.prototype.disconnect
+    : undefined;
 const _AudioContextClose =
   typeof AudioContext !== "undefined" && typeof AudioContext.prototype.close === "function"
     ? AudioContext.prototype.close
+    : undefined;
+const _AudioContextResume =
+  typeof AudioContext !== "undefined" && typeof AudioContext.prototype.resume === "function"
+    ? AudioContext.prototype.resume
+    : undefined;
+const _AudioWorkletNodePortGet =
+  typeof AudioWorkletNode !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(AudioWorkletNode.prototype, "port")?.get
+    : undefined;
+const _MessagePortPostMessage =
+  typeof MessagePort !== "undefined" && typeof MessagePort.prototype.postMessage === "function"
+    ? MessagePort.prototype.postMessage
     : undefined;
 // Capture the native brand-checked Event `isTrusted` getter at module load (checking Event.prototype
 // first, then a fresh `new Event("x")` instance where Chromium exposes [LegacyUnforgeable] `isTrusted`).
@@ -156,22 +172,24 @@ const FRAME_TOKEN = (() => {
   return hex;
 })();
 
-installUntrustedFrameSandbox({
-  label: "the Strudel frame",
-  extraBlockedGlobals: ["initStrudel", ...REUSED_FRAME_BLOCKED_OBSERVERS],
-});
 let evalEpoch = 0;
 let activeEvalEpoch = 0;
 let settlingEvalEpoch: number | null = null;
 let frameStopped = false;
 let hostAudioContext: BaseAudioContext | null = null;
 let trackUntrustedAudioContexts = false;
-const untrustedAudioContexts = new _Set<AudioContext>();
+const untrustedAudioContexts = new _Map<AudioContext, (() => void) | undefined>();
+const activeDjfNodes = new _Set<AudioWorkletNode>();
 const isLiveFrameActive = (): boolean => !frameStopped && !(settlingEvalEpoch !== null && activeEvalTicket === null);
 const liveAsyncEpoch = {
   getEpoch: () => evalEpoch,
   isActive: isLiveFrameActive,
 };
+installUntrustedFrameSandbox({
+  label: "the Strudel frame",
+  extraBlockedGlobals: ["initStrudel", ...REUSED_FRAME_BLOCKED_OBSERVERS],
+  asyncEpoch: liveAsyncEpoch,
+});
 installGraphicsAllocationGuards({
   disableElementAnimate: true,
   asyncEpoch: liveAsyncEpoch,
@@ -180,7 +198,12 @@ installAudioAllocationGuards({
   blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   allowUntrustedContext: () => !trackUntrustedAudioContexts || isFrameActive(),
   asyncEpoch: liveAsyncEpoch,
-  onAudioContextCreated: (ctx) => {
+  onWorkletNodeCreated: (name, node) => {
+    if (name === "djf-processor") {
+      _ReflectApply(_SetAdd, activeDjfNodes, [node]);
+    }
+  },
+  onAudioContextCreated: (ctx, releaseSlot) => {
     if (trackUntrustedAudioContexts && ctx !== hostAudioContext) {
       if (!isFrameActive()) {
         if (_AudioContextClose) {
@@ -191,9 +214,14 @@ installAudioAllocationGuards({
             /* ignore */
           }
         }
+        try {
+          releaseSlot?.();
+        } catch {
+          /* ignore */
+        }
         return;
       }
-      _ReflectApply(_SetAdd, untrustedAudioContexts, [ctx]);
+      _ReflectApply(_MapSet, untrustedAudioContexts, [ctx, releaseSlot]);
     }
   },
 });
@@ -873,12 +901,44 @@ const mapSize = (map: Map<unknown, number>): number =>
 const isActiveCurrentEval = (): boolean => activeEvalTicket !== null && activeEvalTicket === generation;
 const isFrameActive = isLiveFrameActive;
 
-function closeUntrustedAudioContexts(): void {
-  const iter = _ReflectApply(_SetValues, untrustedAudioContexts, []) as IterableIterator<AudioContext>;
+function stopAndClearDjfNodes(): void {
+  const iter = _ReflectApply(_SetValues, activeDjfNodes, []) as IterableIterator<AudioWorkletNode>;
   for (;;) {
-    const step = _ReflectApply(_SetIterNext, iter, []) as IteratorResult<AudioContext>;
+    const step = _ReflectApply(_SetIterNext, iter, []) as IteratorResult<AudioWorkletNode>;
     if (step.done) break;
-    const ctx = step.value;
+    const node = step.value;
+    if (!node) continue;
+    try {
+      if (_AudioNodeDisconnect) _ReflectApply(_AudioNodeDisconnect, node, []);
+    } catch {
+      /* ignore */
+    }
+    try {
+      const port = _AudioWorkletNodePortGet ? (_ReflectApply(_AudioWorkletNodePortGet, node, []) as MessagePort | undefined) : undefined;
+      if (port && _MessagePortPostMessage) {
+        _ReflectApply(_MessagePortPostMessage, port, ["__omnisynth_stop__"]);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  _ReflectApply(_SetClear, activeDjfNodes, []);
+}
+
+function resetGlobalEffects(): void {
+  try {
+    rawResetGlobalEffects();
+  } finally {
+    stopAndClearDjfNodes();
+  }
+}
+
+function closeUntrustedAudioContexts(): void {
+  const iter = _ReflectApply(_MapEntries, untrustedAudioContexts, []) as IterableIterator<[AudioContext, (() => void) | undefined]>;
+  for (;;) {
+    const step = _ReflectApply(_MapIterNext, iter, []) as IteratorResult<[AudioContext, (() => void) | undefined]>;
+    if (step.done) break;
+    const [ctx, releaseSlot] = step.value;
     if (ctx && ctx !== hostAudioContext && _AudioContextClose) {
       try {
         const p = _ReflectApply(_AudioContextClose, ctx, []) as Promise<void> | undefined;
@@ -889,8 +949,13 @@ function closeUntrustedAudioContexts(): void {
         /* ignore already-closed context */
       }
     }
+    try {
+      releaseSlot?.();
+    } catch {
+      /* ignore */
+    }
   }
-  _ReflectApply(_SetClear, untrustedAudioContexts, []);
+  _ReflectApply(_MapClear, untrustedAudioContexts, []);
 }
 
 function clearEvalEffects(mode: "all" | "prior-only" = "all"): void {
@@ -1377,7 +1442,9 @@ function dispose(): Promise<void> {
     try { resetGlobalEffects(); } catch { /* Initialization may still be pending. */ }
     resetStrudelTimelines();
     playing = false;
-    await getAudioContext().close();
+    const ac = getAudioContext();
+    if (_AudioContextClose) await (_ReflectApply(_AudioContextClose, ac, []) as Promise<void>);
+    else await ac.close();
   })();
 }
 // A pagehide that will be restored from the back-forward cache must keep the engine alive.
@@ -1485,7 +1552,9 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
         resetStrudelSoundMapToBaseline(capturedSoundMap);
         playing = false;
       };
-      await getAudioContext().resume();
+      const ac = getAudioContext();
+      if (_AudioContextResume) await (_ReflectApply(_AudioContextResume, ac, []) as Promise<void>);
+      else await ac.resume();
       if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
       if (evalInFlight > 0) {
         throw new PatternSafetyError("Previous pattern evaluation timed out and is still settling.");

@@ -88,6 +88,10 @@ const _NodeTextContentDesc =
 const _NodeTextContentGet = _NodeTextContentDesc?.get;
 const _NodeTextContentSet = _NodeTextContentDesc?.set;
 const _ElementRemoveAttribute = typeof Element !== "undefined" ? Element.prototype.removeAttribute : undefined;
+const _ElementAttributesGet =
+  typeof Element !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Element.prototype, "attributes")?.get : undefined;
+const _AttrNameGet =
+  typeof Attr !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Attr.prototype, "name")?.get : undefined;
 const _StyleDisabledSet =
   typeof HTMLStyleElement !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(HTMLStyleElement.prototype, "disabled")?.set
@@ -455,10 +459,49 @@ const restoreHydraSurface = (): void => {
     ensureParent(hostDocEl, document);
     ensureParent(hostHead, hostDocEl);
     ensureParent(hostBody, hostDocEl);
+    const stripNonBaselineAttrs = (el: Element | null | undefined, keep: readonly string[]): void => {
+      if (!el || !_ElementRemoveAttribute) return;
+      const toRemove: string[] = [];
+      if (_ElementAttributesGet) {
+        try {
+          const attrs = _ReflectApply(_ElementAttributesGet, el, []) as NamedNodeMap | null | undefined;
+          if (attrs && typeof attrs.length === "number") {
+            for (let ai = 0; ai < attrs.length; ai++) {
+              const attrNode = attrs[ai];
+              const rawName = attrNode
+                ? (_AttrNameGet ? (_ReflectApply(_AttrNameGet, attrNode, []) as string) : attrNode.name)
+                : "";
+              if (!rawName) continue;
+              let allowed = false;
+              for (let ki = 0; ki < keep.length; ki++) {
+                if (rawName === keep[ki]) {
+                  allowed = true;
+                  break;
+                }
+              }
+              if (!allowed) toRemove[toRemove.length] = rawName;
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      for (const fallbackAttr of ["style", "hidden", "class", "popover", "inert"] as const) {
+        toRemove[toRemove.length] = fallbackAttr;
+      }
+      for (let ri = 0; ri < toRemove.length; ri++) {
+        try {
+          _ReflectApply(_ElementRemoveAttribute, el, [toRemove[ri]]);
+        } catch {
+          /* ignore */
+        }
+      }
+    };
     if (hostStyleNode && hostHead) {
       ensureParent(hostStyleNode, hostHead);
+      stripNonBaselineAttrs(hostStyleNode, []);
       if (_ElementRemoveAttribute) {
-        for (const attr of ["type", "media", "disabled", "hidden", "style", "class"] as const) {
+        for (const attr of ["type", "media", "disabled"] as const) {
           try { _ReflectApply(_ElementRemoveAttribute, hostStyleNode, [attr]); } catch { /* ignore */ }
         }
       }
@@ -475,19 +518,10 @@ const restoreHydraSurface = (): void => {
       }
     }
     ensureParent(canvas, hostBody);
-    if (_ElementRemoveAttribute) {
-      for (const el of [hostDocEl, hostHead, hostBody, canvas]) {
-        if (el) {
-          for (const attr of ["style", "hidden", "class"] as const) {
-            try {
-              _ReflectApply(_ElementRemoveAttribute, el, [attr]);
-            } catch {
-              /* ignore */
-            }
-          }
-        }
-      }
-    }
+    stripNonBaselineAttrs(hostDocEl, ["lang"]);
+    stripNonBaselineAttrs(hostHead, []);
+    stripNonBaselineAttrs(hostBody, []);
+    stripNonBaselineAttrs(canvas, ["id", "width", "height"]);
     const w = capDim(readInnerWidth(), 1);
     const h = capDim(readInnerHeight(), 1);
     writeCanvasDimensions(w, h);

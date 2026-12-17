@@ -2044,7 +2044,7 @@ test("Pass 45: Hydra blocks setFunction redefinition shader explosion, prices bu
   assert.match(hydraMainSrc, /const _parent = parent;/);
   assert.match(hydraMainSrc, /_ObjectDefineProperty\(window, "parent"/);
   assert.match(hydraMainSrc, /hostStyleInitialText/);
-  assert.match(hydraMainSrc, /for \(const attr of \["style", "hidden", "class"\] as const\)/);
+  assert.match(hydraMainSrc, /for \(const fallbackAttr of \["style", "hidden", "class", "popover", "inert"\] as const\)/);
 });
 
 test("Pass 46: Hydra blocks zero-cost GLSL body/ALU amplification, builtin name overloads, and locks viewport/canvas accessors and DOM parent chain", async () => {
@@ -2101,7 +2101,7 @@ test("Pass 46: Hydra blocks zero-cost GLSL body/ALU amplification, builtin name 
 
     // 2. Medium arithmetic helper fanned out across a second wrapper + chain must also hit cost caps.
     const mediumBody = "vec4 v = _c0; mat4 m = mat4(v, v.yzwx, v.zwxy, v.wxyz); " +
-      "v = m * v; ".repeat(60) + "return v;";
+      "v = m * v; ".repeat(15) + "return v;";
     synth.setFunction({ name: "medAlu", type: "color", inputs: [], glsl: mediumBody });
     assert.throws(() => {
       synth.setFunction({
@@ -2136,7 +2136,8 @@ test("Pass 46: Hydra blocks zero-cost GLSL body/ALU amplification, builtin name 
   assert.match(hydraMainSrc, /window\.addEventListener\("resize", \(event\) => \{\s*if \(!isTrustedEvent\(event\)\) return;/);
   assert.match(hydraMainSrc, /ensureParent\(hostDocEl, document\);/);
   assert.match(hydraMainSrc, /ensureParent\(canvas, hostBody\);/);
-  assert.match(hydraMainSrc, /for \(const attr of \["type", "media", "disabled", "hidden", "style", "class"\] as const\)/);
+  assert.match(hydraMainSrc, /stripNonBaselineAttrs\(hostStyleNode,\s*\[\]\)/);
+  assert.match(hydraMainSrc, /for \(const attr of \["type", "media", "disabled"\] as const\)/);
   assert.equal(hydraMainSrc.includes("!== hostStyleInitialText"), false, "restoreHydraSurface must rewrite hostStyleNode textContent unconditionally to wipe CSSOM mutations");
 });
 
@@ -2218,4 +2219,70 @@ test("Pass 52: Hydra frame wires reused-frame asyncEpoch and installReusedFrameA
   const hydraMainSrc = read("hydra/main.ts");
   assert.match(hydraMainSrc, /asyncEpoch:\s*\{\s*getEpoch:\s*\(\)\s*=>\s*scopedTimers\.getEpoch\(\)/);
   assert.match(hydraMainSrc, /installReusedFrameAsyncGuards\(\{\s*label:\s*"Hydra",\s*getEpoch:\s*\(\)\s*=>\s*scopedTimers\.getEpoch\(\),\s*scopeFetch:\s*true/);
+});
+
+test("Pass 53: Hydra prices mat4/mat3 GLSL chains against GPU ALU DoS and strips popover/non-baseline attributes on reset", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const script = `
+    import assert from "node:assert/strict";
+    import { hardenHydraRuntime } from ${JSON.stringify(pathToFileURL(join(ROOT, "hydra/hardening.ts")).href)};
+    import Output from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href)};
+    import HydraSource from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href)};
+    import GeneratorFactory from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href)};
+
+    const fakeRegl = Object.assign(() => () => {}, {
+      buffer: () => Object.assign(() => {}, { destroy() {}, subdata() {} }),
+      texture: () => Object.assign(() => {}, { destroy() {}, subimage() {}, resize() {}, width: 64, height: 64 }),
+      framebuffer: (opts) => Object.assign(() => {}, { color: [opts.color], destroy() {}, use() {}, resize() {} }),
+      prop: (k) => ({ __prop: k }),
+      clear() {},
+      frame() { return { cancel() {} }; },
+      destroy() {},
+      on() {},
+    });
+    const fakeCanvas = { width: 64, height: 64 };
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const synth = {
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      render() {}, hush() {}, update: () => {}, afterUpdate: () => {},
+    };
+    const gen = new GeneratorFactory({
+      defaultOutput: outputs[0],
+      defaultUniforms: outputs[0].uniforms,
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    hydraObj.generator = gen;
+    hydraObj.synth = synth;
+    synth.setFunction = gen.setFunction.bind(gen);
+    hardenHydraRuntime(hydraObj, synth);
+
+    // 100 chained mat4 * mat4 multiplications in one custom function must exceed MAX_HYDRA_CUSTOM_BUILTIN_COST.
+    const mat4Body = "mat4 m = mat4(_c0.x);\\n" + "m = m * m;\\n".repeat(100) + "return m * _c0;";
+    assert.throws(
+      () => synth.setFunction({ name: "m4bomb", type: "color", inputs: [], glsl: mat4Body }),
+      /cost|limit|expensive/i,
+      "heavy mat4*mat4 chain must be rejected by custom function cost cap",
+    );
+
+    // Benign small mat2 transform remains allowed.
+    synth.setFunction({
+      name: "smallRot",
+      type: "coord",
+      inputs: [{ name: "a", type: "float", default: 0.5 }],
+      glsl: "return mat2(cos(a), -sin(a), sin(a), cos(a)) * _st;",
+    });
+    console.log("HYDRA_PASS53_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 53 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS53_OK/);
+
+  const hydraMainSrc = read("hydra/main.ts");
+  assert.match(hydraMainSrc, /stripNonBaselineAttrs\(hostBody,\s*\[\]\)/);
+  assert.match(hydraMainSrc, /stripNonBaselineAttrs\(hostDocEl,\s*\["lang"\]\)/);
+  assert.match(hydraMainSrc, /"popover"/);
 });

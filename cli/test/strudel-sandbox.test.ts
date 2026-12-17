@@ -3200,3 +3200,87 @@ test("Pass 52: Strudel phases Proxy/density sanitization, PeriodicWave harmonic 
   assert.match(strudelMainSrc, /installReusedFrameAsyncGuards\(/);
   assert.match(strudelMainSrc, /asyncEpoch:\s*liveAsyncEpoch/);
 });
+
+test("Pass 53: s('one') ended/release patching, per-hap FX delay stage cap, inline samples() URL scheme blocking, and stoppable DJFProcessor + liveContexts cleanup", async () => {
+  const { MAX_STRUDEL_FX_DELAY_STAGES } = await import("../../shared/strudel-sandbox.ts");
+  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
+
+  // 1. Per-hap FX[] delay stages are capped at MAX_STRUDEL_FX_DELAY_STAGES (2), stripping excess delay keys.
+  const fxList = Array.from({ length: 16 }, () => ({ delay: 0.5, delaytime: 1, delayfeedback: 0.9 }));
+  const sanitized = sanitizeStrudelHapValue({ s: "one", FX: fxList });
+  const cleanFx = sanitized.FX as Array<Record<string, unknown>>;
+  assert.equal(cleanFx.length, 16);
+  const activeDelays = cleanFx.filter((e) => typeof e.delay === "number" && e.delay > 0);
+  assert.equal(activeDelays.length, MAX_STRUDEL_FX_DELAY_STAGES, "FX delay stages must be capped at 2");
+  for (let i = MAX_STRUDEL_FX_DELAY_STAGES; i < cleanFx.length; i++) {
+    assert.equal(cleanFx[i].delay, undefined);
+    assert.equal(cleanFx[i].delaytime, undefined);
+    assert.equal(cleanFx[i].delayfeedback, undefined);
+  }
+
+  // 2. s('one') trigger wrapper attaches a one-shot 'ended' listener to ConstantSourceNode so onended/onDone/disconnect fire.
+  let sourceDisconnected = 0;
+  let nodeDisconnected = 0;
+  let onendedCalled = 0;
+  let onDoneCalled = 0;
+  class FakeConstantSource extends EventTarget {
+    disconnect() {
+      sourceDisconnected++;
+    }
+  }
+  const fakeSource = new FakeConstantSource();
+  let store: Record<string, unknown> = {
+    one: {
+      data: { type: "synth" },
+      onTrigger: () => ({
+        node: { disconnect() { nodeDisconnected++; } },
+        nodes: { source: fakeSource },
+        stop() {},
+      }),
+    },
+  };
+  const sm = {
+    lc: 0,
+    get: () => store,
+    set: (next: Record<string, unknown>) => { store = next; },
+    setKey: (k: string, v: unknown) => { store[k] = v; },
+  };
+  hardenSuperdoughSoundMap(sm, {
+    beforeVoiceTrigger: () => ({
+      onDone: () => { onDoneCalled++; },
+    }),
+  });
+  (sm.get().one as { onTrigger: (...a: unknown[]) => unknown }).onTrigger(0, { s: "one" }, () => { onendedCalled++; }, 1);
+  fakeSource.dispatchEvent(new Event("ended"));
+  assert.equal(sourceDisconnected, 1);
+  assert.equal(nodeDisconnected, 1);
+  assert.equal(onendedCalled, 1);
+  assert.equal(onDoneCalled, 1);
+
+  // 3. Inline samples() maps reject blob:, data:, local:, file:, and javascript: URLs while allowing https/http/relative URLs.
+  const wrappedSamples = wrapStrudelSamples(async () => {});
+  for (const badArg of [
+    { a: "blob:http://127.0.0.1:9999/abc" },
+    { wt_a: ["data:audio/wav;base64,UklGRg=="] },
+    { a: { c3: "blob:null/123" } },
+    { a: { c3: ["  DATA:audio/wav;base64,AAAA"] } },
+    { _base: "blob:http://127.0.0.1/", a: "x.wav" },
+    { a: "file:///etc/passwd" },
+    { a: "javascript:alert(1)" },
+  ]) {
+    assert.throws(() => wrappedSamples(badArg), /scheme.*disabled/i, `samples() must reject ${JSON.stringify(badArg)}`);
+  }
+  assert.throws(() => wrappedSamples({ a: "x.wav" }, "blob:http://127.0.0.1/"), /scheme.*disabled/i);
+  assert.throws(() => wrappedSamples({ a: "x.wav" }, "data:text/plain,x"), /scheme.*disabled/i);
+  await wrappedSamples({ _base: "https://example.test/samples/", a: ["kick.wav"], b: "https://example.test/snare.wav" });
+
+  // 4. WORKLET_LOCKDOWN_PRELUDE wraps 'djf-processor' so '__omnisynth_stop__' makes process() return false,
+  //    and strudel/main.ts plumbs asyncEpoch to installUntrustedFrameSandbox, stops djf-processor on reset, and releases liveContexts slots.
+  assert.match(WORKLET_LOCKDOWN_PRELUDE, /djf-processor/);
+  assert.match(WORKLET_LOCKDOWN_PRELUDE, /__omnisynth_stop__/);
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /installUntrustedFrameSandbox\(\{[\s\S]*?asyncEpoch:\s*liveAsyncEpoch/);
+  assert.match(strudelMainSrc, /onWorkletNodeCreated:/);
+  assert.match(strudelMainSrc, /stopAndClearDjfNodes\(\)/);
+  assert.match(strudelMainSrc, /releaseSlot\?\.\(\)/);
+});

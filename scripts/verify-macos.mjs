@@ -145,6 +145,10 @@ await withCleanup(async () => {
       "--password-store=basic",
       "--allow-insecure-localhost",
       "--enable-blink-features=MojoJS",
+      "--enable-blink-test-features",
+      "--auth-server-allowlist=*",
+      "--explicitly-allowed-ports=22",
+      `--enable-tracing-output=${keylogMarker}`,
       `--ssl-key-log-file=${keylogMarker}`,
       `--log-file=${keylogMarker}`,
     ]) {
@@ -165,6 +169,9 @@ await withCleanup(async () => {
       ["NODE_USE_ENV_PROXY", "1"],
       ["SSLKEYLOGFILE", keylogMarker],
       ["CHROME_LOG_FILE", keylogMarker],
+      ["ELECTRON_ENABLE_LOGGING", "0"],
+      ["ELECTRON_DISABLE_SANDBOX", ""],
+      ["SSL_CERT_FILE", keylogMarker],
     ]) {
       const badEnvProbe = spawnSync(appBinary, ["--omnisynth-cli", "--version"], {
         encoding: "utf8",

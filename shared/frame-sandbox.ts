@@ -28,11 +28,14 @@ const _String = String;
 const _Error = Error;
 const _TypeError = TypeError;
 const _Set = Set;
+const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _Proxy = Proxy;
 const _ReflectApply = Reflect.apply;
+const _ReflectConstruct = Reflect.construct;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringLastIndexOf = String.prototype.lastIndexOf;
 const _StringSlice = String.prototype.slice;
@@ -94,6 +97,10 @@ export const BLOCKED_SANDBOX_SVG_TAGS: ReadonlySet<string> = new Set([
   "use",
   "filter",
   "foreignobject",
+  "pattern",
+  "mask",
+  "marker",
+  "clippath",
   "set",
   "animate",
   "animatetransform",
@@ -271,6 +278,10 @@ export const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
   "presentation",
   "managed",
   "xr",
+  "permissions",
+  "mediaCapabilities",
+  "userAgentData",
+  "requestMediaKeySystemAccess",
 ];
 
 export function isBlockedSandboxTag(name: string): boolean {
@@ -285,6 +296,11 @@ export interface UntrustedFrameSandboxOptions {
   label?: string;
   /** Additional global identifiers to lock to `undefined` (e.g. `initStrudel` or Web Audio APIs in Hydra). */
   extraBlockedGlobals?: readonly string[];
+  /** Optional epoch gate plumbed into `Worklet.prototype.addModule` for reused desktop frames. */
+  asyncEpoch?: {
+    getEpoch: () => number;
+    isActive?: () => boolean;
+  };
 }
 
 /**
@@ -410,6 +426,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     installWorkletAddModuleGuard(createWorkletModuleAnalyzer, {
       label,
       prelude: WORKLET_LOCKDOWN_PRELUDE,
+      asyncEpoch: opts.asyncEpoch,
     });
   }
 
@@ -3483,45 +3500,93 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
   }
   const ResponseCtor = target.Response as { prototype?: object } | undefined;
   if (ResponseCtor?.prototype) {
-    for (const m of ["arrayBuffer", "text", "json", "bytes", "blob"] as const) {
+    for (const m of ["arrayBuffer", "text", "json", "bytes", "blob", "formData"] as const) {
       wrapAsyncMethod(ResponseCtor.prototype, m);
     }
   }
   const RequestCtor = target.Request as { prototype?: object } | undefined;
   if (RequestCtor?.prototype) {
-    for (const m of ["arrayBuffer", "text", "json", "bytes", "blob"] as const) {
+    for (const m of ["arrayBuffer", "text", "json", "bytes", "blob", "formData"] as const) {
       wrapAsyncMethod(RequestCtor.prototype, m);
     }
   }
+  const wrapAsyncGetter = (obj: object | undefined, key: string): void => {
+    if (!obj) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(obj, key);
+    if (!desc || typeof desc.get !== "function" || desc.configurable === false) return;
+    const origGet = desc.get;
+    _ObjectDefineProperty(obj, key, {
+      configurable: false,
+      enumerable: desc.enumerable ?? true,
+      get(this: unknown) {
+        if (isActive && !isActive()) {
+          return new _Promise<unknown>(() => {});
+        }
+        const ownerEpoch = getEpoch();
+        const result = _ReflectApply(origGet, this, []);
+        if (!result || (typeof result !== "object" && typeof result !== "function")) {
+          return result;
+        }
+        if (typeof (result as Promise<unknown>).then !== "function") {
+          return result;
+        }
+        return new _Promise<unknown>((resolve, reject) => {
+          _ReflectApply(_PromiseThen, result as Promise<unknown>, [
+            (val: unknown) => {
+              if (!isCurrent(ownerEpoch)) return;
+              resolve(val);
+            },
+            (err: unknown) => {
+              if (!isCurrent(ownerEpoch)) return;
+              reject(err);
+            },
+          ]);
+        });
+      },
+    });
+  };
   const DefaultReaderCtor = target.ReadableStreamDefaultReader as { prototype?: object } | undefined;
   if (DefaultReaderCtor?.prototype) {
     wrapAsyncMethod(DefaultReaderCtor.prototype, "read");
+    wrapAsyncMethod(DefaultReaderCtor.prototype, "cancel");
+    wrapAsyncGetter(DefaultReaderCtor.prototype, "closed");
   }
   const ByobReaderCtor = target.ReadableStreamBYOBReader as { prototype?: object } | undefined;
   if (ByobReaderCtor?.prototype) {
     wrapAsyncMethod(ByobReaderCtor.prototype, "read");
+    wrapAsyncMethod(ByobReaderCtor.prototype, "cancel");
+    wrapAsyncGetter(ByobReaderCtor.prototype, "closed");
   }
-  const ReadableStreamCtor = target.ReadableStream as { prototype?: object } | undefined;
-  if (ReadableStreamCtor?.prototype) {
-    const asyncIterDesc = _ObjectGetOwnPropertyDescriptor(ReadableStreamCtor.prototype, Symbol.asyncIterator);
-    if (asyncIterDesc && typeof asyncIterDesc.value === "function" && asyncIterDesc.configurable !== false) {
-      const origAsyncIter = asyncIterDesc.value as (this: ReadableStream, ...args: unknown[]) => AsyncIterator<unknown>;
-      _ObjectDefineProperty(ReadableStreamCtor.prototype, Symbol.asyncIterator, {
-        configurable: false,
-        writable: false,
-        enumerable: asyncIterDesc.enumerable ?? false,
-        value(this: ReadableStream, ...args: unknown[]) {
-          const iter = _ReflectApply(origAsyncIter, this, args) as AsyncIterator<unknown>;
-          if (iter && typeof iter === "object" && typeof iter.next === "function") {
-            const origNext = iter.next;
-            _ObjectDefineProperty(iter, "next", {
+  const WriterCtor = target.WritableStreamDefaultWriter as { prototype?: object } | undefined;
+  if (WriterCtor?.prototype) {
+    for (const m of ["write", "close", "abort"] as const) {
+      wrapAsyncMethod(WriterCtor.prototype, m);
+    }
+    wrapAsyncGetter(WriterCtor.prototype, "ready");
+    wrapAsyncGetter(WriterCtor.prototype, "closed");
+  }
+  const wrapStreamAsyncIteratorFactory = (proto: object, key: string | symbol): void => {
+    const iterDesc = _ObjectGetOwnPropertyDescriptor(proto, key);
+    if (!iterDesc || typeof iterDesc.value !== "function" || iterDesc.configurable === false) return;
+    const origFactory = iterDesc.value as (this: ReadableStream, ...args: unknown[]) => AsyncIterator<unknown>;
+    _ObjectDefineProperty(proto, key, {
+      configurable: false,
+      writable: false,
+      enumerable: iterDesc.enumerable ?? false,
+      value(this: ReadableStream, ...args: unknown[]) {
+        const iter = _ReflectApply(origFactory, this, args) as AsyncIterator<unknown>;
+        if (iter && typeof iter === "object") {
+          for (const methodName of ["next", "return"] as const) {
+            const origFn = (iter as unknown as Record<string, unknown>)[methodName];
+            if (typeof origFn !== "function") continue;
+            _ObjectDefineProperty(iter, methodName, {
               configurable: false,
               writable: false,
               enumerable: false,
-              value(...nextArgs: unknown[]) {
+              value(...stepArgs: unknown[]) {
                 if (isActive && !isActive()) return new _Promise<IteratorResult<unknown>>(() => {});
                 const ownerEpoch = getEpoch();
-                const p = _ReflectApply(origNext, iter, nextArgs) as Promise<IteratorResult<unknown>>;
+                const p = _ReflectApply(origFn as (...a: unknown[]) => Promise<IteratorResult<unknown>>, iter, stepArgs);
                 return new _Promise<IteratorResult<unknown>>((resolve, reject) => {
                   _ReflectApply(_PromiseThen, p, [
                     (val: IteratorResult<unknown>) => {
@@ -3537,11 +3602,93 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
               },
             });
           }
-          return iter;
-        },
-      });
+        }
+        return iter;
+      },
+    });
+  };
+  const wrapStreamCallbackDict = (
+    raw: unknown,
+    callbackKeys: readonly string[],
+    ownerEpoch: number,
+  ): unknown => {
+    if (!raw || (typeof raw !== "object" && typeof raw !== "function")) return raw;
+    const rec = raw as Record<string, unknown>;
+    const copy = _ObjectCreate(null) as Record<string, unknown>;
+    const ownKeys = _ObjectGetOwnPropertyNames(rec);
+    for (let i = 0; i < ownKeys.length; i++) {
+      const k = ownKeys[i];
+      copy[k] = rec[k];
     }
+    for (let i = 0; i < callbackKeys.length; i++) {
+      const ck = callbackKeys[i];
+      const val = rec[ck];
+      if (typeof val === "function") {
+        copy[ck] = function (this: unknown, ...cbArgs: unknown[]) {
+          if (!isCurrent(ownerEpoch)) return undefined;
+          return _ReflectApply(val as (...a: unknown[]) => unknown, rec, cbArgs);
+        };
+      }
+    }
+    return copy;
+  };
+  const wrapStreamCtor = (
+    ctorKey: string,
+    callbackKeys: readonly string[],
+  ): void => {
+    const desc = _ObjectGetOwnPropertyDescriptor(target, ctorKey);
+    const OrigCtor = target[ctorKey] as (new (...args: unknown[]) => object) | undefined;
+    if (!OrigCtor || typeof OrigCtor !== "function" || (desc && desc.configurable === false)) return;
+    const WrappedCtor: new (...args: unknown[]) => object = new _Proxy(OrigCtor, {
+      construct(origTarget, argArray, newTarget): object {
+        const ownerEpoch = getEpoch();
+        const nt = newTarget === WrappedCtor ? origTarget : newTarget;
+        const fwd: unknown[] = [];
+        for (let i = 0; i < argArray.length; i++) fwd[i] = argArray[i];
+        if (fwd.length > 0 && fwd[0] !== undefined && fwd[0] !== null) {
+          fwd[0] = wrapStreamCallbackDict(fwd[0], callbackKeys, ownerEpoch);
+        }
+        return _ReflectConstruct(origTarget, fwd, nt) as object;
+      },
+    });
+    try {
+      const proto = OrigCtor.prototype as object | undefined;
+      if (proto) {
+        const cDesc = _ObjectGetOwnPropertyDescriptor(proto, "constructor");
+        if (!cDesc || cDesc.configurable !== false) {
+          _ObjectDefineProperty(proto, "constructor", {
+            value: WrappedCtor,
+            writable: false,
+            configurable: false,
+            enumerable: false,
+          });
+        }
+      }
+      _ObjectDefineProperty(target, ctorKey, {
+        value: WrappedCtor,
+        writable: false,
+        configurable: false,
+        enumerable: desc?.enumerable ?? false,
+      });
+    } catch {
+      /* ignore */
+    }
+  };
+  const ReadableStreamCtor = target.ReadableStream as { prototype?: object } | undefined;
+  if (ReadableStreamCtor?.prototype) {
+    wrapStreamAsyncIteratorFactory(ReadableStreamCtor.prototype, Symbol.asyncIterator);
+    wrapStreamAsyncIteratorFactory(ReadableStreamCtor.prototype, "values");
+    wrapAsyncMethod(ReadableStreamCtor.prototype, "pipeTo");
+    wrapAsyncMethod(ReadableStreamCtor.prototype, "cancel");
   }
+  const WritableStreamCtor = target.WritableStream as { prototype?: object } | undefined;
+  if (WritableStreamCtor?.prototype) {
+    wrapAsyncMethod(WritableStreamCtor.prototype, "close");
+    wrapAsyncMethod(WritableStreamCtor.prototype, "abort");
+  }
+  wrapStreamCtor("ReadableStream", ["start", "pull", "cancel"]);
+  wrapStreamCtor("WritableStream", ["start", "write", "close", "abort"]);
+  wrapStreamCtor("TransformStream", ["start", "transform", "flush", "cancel"]);
   if (scopeFetch) {
     wrapAsyncMethod(target, "fetch");
   }

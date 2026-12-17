@@ -134,6 +134,9 @@ const HYDRA_BUILTIN_GLSL_COSTS = new _Map<string, number>([
   ["dFdx", 2],
   ["dFdy", 2],
   ["fwidth", 2],
+  ["mat2", 1],
+  ["mat3", 4],
+  ["mat4", 8],
 ]);
 const GLSL_ZERO_COST_CALL_IDENTIFIERS = new _Set<string>([
   "if",
@@ -149,9 +152,6 @@ const GLSL_ZERO_COST_CALL_IDENTIFIERS = new _Set<string>([
   "bvec2",
   "bvec3",
   "bvec4",
-  "mat2",
-  "mat3",
-  "mat4",
   "float",
   "int",
   "bool",
@@ -215,6 +215,9 @@ function assertSafeRenderFragCost(frag: string): void {
     const counts = new _Map<string, number>();
     let nonWsChars = 0;
     let ops = 0;
+    let mulOps = 0;
+    let hasMat3 = false;
+    let hasMat4 = false;
     let p = bodyStart;
     while (p < bodyEnd) {
       p = skipWsAndComments(p);
@@ -226,6 +229,8 @@ function assertSafeRenderFragCost(frag: string): void {
         while (p < bodyEnd && isIdentCont(_ReflectApply(_StringCharCodeAt, frag, [p]) as number)) p++;
         nonWsChars += p - s;
         const word = _ReflectApply(_StringSlice, frag, [s, p]) as string;
+        if (word === "mat4") hasMat4 = true;
+        else if (word === "mat3") hasMat3 = true;
         const after = skipWsAndComments(p);
         if (after < bodyEnd && (_ReflectApply(_StringCharCodeAt, frag, [after]) as number) === 0x28 /* ( */) {
           const prev = (_ReflectApply(_MapGet, counts, [word]) as number | undefined) ?? 0;
@@ -234,8 +239,10 @@ function assertSafeRenderFragCost(frag: string): void {
         continue;
       }
       nonWsChars++;
-      if (
-        ch === 0x2a /* * */ ||
+      if (ch === 0x2a /* * */) {
+        ops++;
+        mulOps++;
+      } else if (
         ch === 0x2f /* / */ ||
         ch === 0x2b /* + */ ||
         ch === 0x2d /* - */ ||
@@ -245,7 +252,8 @@ function assertSafeRenderFragCost(frag: string): void {
       }
       p++;
     }
-    const baseCost = 1 + _MathMax(_MathFloor(nonWsChars / HYDRA_GLSL_BODY_COST_UNIT_CHARS), _MathFloor(ops / 8));
+    const weightedOps = ops + (hasMat4 ? mulOps * 11 : hasMat3 ? mulOps * 5 : 0);
+    const baseCost = 1 + _MathMax(_MathFloor(nonWsChars / HYDRA_GLSL_BODY_COST_UNIT_CHARS), _MathFloor(weightedOps / 8));
     return { calls: counts, baseCost };
   };
 
@@ -420,6 +428,9 @@ function assertSafeHydraGlsl(
   let i = 0;
   let nonWsChars = 0;
   let ops = 0;
+  let mulOps = 0;
+  let hasMat3 = false;
+  let hasMat4 = false;
   const isIdentStart = (c: number) =>
     (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f;
   const isIdentCont = (c: number) => isIdentStart(c) || (c >= 0x30 && c <= 0x39);
@@ -529,6 +540,8 @@ function assertSafeHydraGlsl(
       if (!opts.allowLoops && (_ReflectApply(_SetHas, HYDRA_BLOCKED_GLSL_LOOP_WORDS, [word]) as boolean)) {
         throw new _Error(`${label} cannot contain GLSL loop statements (${word}).`);
       }
+      if (word === "mat4") hasMat4 = true;
+      else if (word === "mat3") hasMat3 = true;
       if (opts.callCounts) {
         const afterWs = skipWsAndComments(i);
         if (afterWs < len && (_ReflectApply(_StringCharCodeAt, glsl, [afterWs]) as number) === 0x28 /* ( */) {
@@ -540,8 +553,10 @@ function assertSafeHydraGlsl(
     }
     if (!isWs(c)) {
       nonWsChars++;
-      if (
-        c === 0x2a /* * */ ||
+      if (c === 0x2a /* * */) {
+        ops++;
+        mulOps++;
+      } else if (
         c === 0x2f /* / */ ||
         c === 0x2b /* + */ ||
         c === 0x2d /* - */ ||
@@ -556,7 +571,8 @@ function assertSafeHydraGlsl(
     throw new _Error(`${label} contains unbalanced braces.`);
   }
   if (opts.bodyStats) {
-    opts.bodyStats.baseCost = 1 + _MathMax(_MathFloor(nonWsChars / HYDRA_GLSL_BODY_COST_UNIT_CHARS), _MathFloor(ops / 8));
+    const weightedOps = ops + (hasMat4 ? mulOps * 11 : hasMat3 ? mulOps * 5 : 0);
+    opts.bodyStats.baseCost = 1 + _MathMax(_MathFloor(nonWsChars / HYDRA_GLSL_BODY_COST_UNIT_CHARS), _MathFloor(weightedOps / 8));
   }
   return glsl;
 }

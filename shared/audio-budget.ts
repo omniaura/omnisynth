@@ -1172,11 +1172,22 @@ function inspectAacInBandPce(b: Uint8Array, start: number, end: number): "pce" |
         }
       }
     }
-    // pulse_data_present, tns_data_present, gain_control_data_present: stop if any is 1.
+    // pulse_data_present, tns_data_present, gain_control_data_present: stop on non-empty tools,
+    // while cleanly skipping trivial `tns_data_present === 1` with `n_filt === 0` across all windows
+    // so an attacker cannot insert a 5-byte dummy ICS to hide a trailing `ID_PCE`.
     const pulse = readBits(1);
     const tns = readBits(1);
+    if (pulse !== 0 || tns < 0) return false;
+    if (tns === 1) {
+      const numWindows = windowSequence === 2 ? 8 : 1;
+      const nFiltBits = windowSequence === 2 ? 1 : 2;
+      for (let w = 0; w < numWindows; w++) {
+        const nFilt = readBits(nFiltBits);
+        if (nFilt !== 0) return false;
+      }
+    }
     const gain = readBits(1);
-    if (pulse !== 0 || tns !== 0 || gain !== 0) return false;
+    if (gain !== 0) return false;
     return true;
   };
 
@@ -1432,17 +1443,16 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
             }
           }
           const scale = resampleScale(hdr.sampleRate, targetSampleRate);
-          const payloadBytes = hdr.frameSize - hdr.headerSize;
-          const isOversizedAdts = payloadBytes > 768 * _MathMax(1, hdr.channels);
-          // Multi-block ADTS frames (`number_of_raw_data_blocks_in_frame > 0`) or oversized opaque
-          // frames can embed an in-band ID_PCE after non-silent spectral data; bill worst-case PCE channels.
+          // Multi-block ADTS frames (`number_of_raw_data_blocks_in_frame > 0`) or any stream
+          // containing an opaque frame (which may hide an in-band ID_PCE reconfiguring subsequent
+          // concatenated 4-byte raw_data_blocks to up to 51 channels) must bill the full multi-block
+          // `hdr.samplesPerFrame` at `MAX_AAC_PCE_CHANNELS` regardless of frame size (`<= 768 B/ch`).
           const effectiveChannels =
-            hdr.blocks > 1 || (pceStatus === "opaque" && isOversizedAdts)
+            hdr.blocks > 1 || hasOpaqueAdtsFrame
               ? _MathMax(MAX_AAC_PCE_CHANNELS, hdr.channels)
               : hdr.channels;
           totalSamples += _MathCeil(hdr.samplesPerFrame * effectiveChannels * scale);
-          const blockSamples = hdr.sampleRate <= 24000 ? 2048 : 1024;
-          totalOpaqueFrameSamples += _MathCeil(hdr.blocks * blockSamples * _MathMax(MAX_AAC_PCE_CHANNELS, hdr.channels) * scale);
+          totalOpaqueFrameSamples += _MathCeil(hdr.samplesPerFrame * _MathMax(MAX_AAC_PCE_CHANNELS, hdr.channels) * scale);
           const worstSamples = hasOpaqueAdtsFrame ? _MathMax(totalSamples, totalOpaqueFrameSamples) : totalSamples;
           if (!_isFinite(worstSamples) || worstSamples > maxSamples) {
             return { ok: false, reason: `decoded AAC audio exceeds maximum audio sample budget (${maxSamples} samples)` };
@@ -1902,6 +1912,7 @@ function scanAc3FramesInRanges(
 }
 
 function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number): { ok: true; samples: number } | { ok: false; reason: string } {
+  let hasMvhd = false;
   let mvhdTimescale = 0;
   let mvhdDuration = 0;
   let boxCount = 0;
@@ -1921,6 +1932,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     videoAudioFourcc: boolean;
     uninspectedStsdOverflow: boolean;
     hasUnsafeNonAudioEntry: boolean;
+    hasMdhd: boolean;
     mdhdTimescale: number;
     mdhdDuration: number;
     sttsTicks: number;
@@ -2255,6 +2267,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           videoAudioFourcc: false,
           uninspectedStsdOverflow: false,
           hasUnsafeNonAudioEntry: false,
+          hasMdhd: false,
           mdhdTimescale: 0,
           mdhdDuration: 0,
           sttsTicks: 0,
@@ -2312,7 +2325,18 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         ) {
           tracks[tracks.length] = curTrack;
         }
+      } else if (
+        inMetadata &&
+        (isForbiddenStsdNestedBoxFourcc(pos + 4) ||
+          isDisallowedStsdHdlr(pos + 4, bodyStart, bodyEnd, true))
+      ) {
+        // Reject structural movie/track/sample-table boxes (mvhd/mdhd/smhd/stsd/stts/stsz/stz2/stsc/stco/co64/elst)
+        // and non-metadata hdlr boxes smuggled inside auxiliary/metadata containers (gmhd/ipco/strk/rmra/rmda/udta/meta)
+        // where FFmpeg ignores them or dispatches them differently.
+        return false;
       } else if (match4(b, pos + 4, 0x6d, 0x76, 0x68, 0x64) && bodyStart + 20 <= bodyEnd) {
+        if (hasMvhd) return false;
+        hasMvhd = true;
         const ver = b[bodyStart];
         if (ver === 0 && bodyStart + 20 <= bodyEnd) {
           mvhdTimescale = u32be(b, bodyStart + 12);
@@ -2322,6 +2346,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           mvhdDuration = u64be(b, bodyStart + 24);
         }
       } else if (track && match4(b, pos + 4, 0x6d, 0x64, 0x68, 0x64) && bodyStart + 20 <= bodyEnd) {
+        if (track.hasMdhd) return false;
+        track.hasMdhd = true;
         const ver = b[bodyStart];
         if (ver === 0 && bodyStart + 20 <= bodyEnd) {
           track.mdhdTimescale = u32be(b, bodyStart + 12);
@@ -2335,6 +2361,12 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         track.hasAudioIndicators = true;
         track.visualAudioSmuggle = true;
       } else if (track && match4(b, pos + 4, 0x68, 0x64, 0x6c, 0x72) && bodyStart + 12 <= bodyEnd) {
+        if (inMetadata) {
+          // Benign metadata handler (`mdir`/`mdta`) inside `meta`/`udta` does not define the track handler.
+          pos = bodyEnd;
+          continue;
+        }
+        if (track.hasHdlr) return false;
         track.hasHdlr = true;
         if (match4(b, bodyStart + 8, 0x73, 0x6f, 0x75, 0x6e)) {
           track.isAudio = true; // "soun"
@@ -2420,8 +2452,36 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               !isSafeNonAudio &&
               (match4(b, entryPos + 4, 0x61, 0x63, 0x2d, 0x33) || match4(b, entryPos + 4, 0x65, 0x63, 0x2d, 0x33));
             const isMp3 = !isSafeNonAudio && match4(b, entryPos + 4, 0x2e, 0x6d, 0x70, 0x33); // .mp3
+            // Additional FFmpeg movaudio/wav audio-only fourccs (e.g. `ms\0\x55` MP3, `ms\0\x50` MP2,
+            // `ms\0\x01`/`NONE` PCM, `ms\0\x06`/`ms\0\x07` alaw/ulaw, `ms\0\x11`/`ima4` ADPCM, `mp3 `,
+            // AMR, QDesign, MACE, DTS, MLP, Vorbis, Speex) that FFmpeg promotes to AVMEDIA_TYPE_AUDIO
+            // even on tracks without `hdlr="soun"` or with `hdlr="vide"`.
+            const isExtraAudioFourcc =
+              !isSafeNonAudio &&
+              ((b[entryPos + 4] === 0x6d && b[entryPos + 5] === 0x73 && b[entryPos + 6] === 0x00) || // ms\0*
+                (b[entryPos + 4] === 0x54 && b[entryPos + 5] === 0x53 && b[entryPos + 6] === 0x00) || // TS\0*
+                match4(b, entryPos + 4, 0x4e, 0x4f, 0x4e, 0x45) || // NONE
+                match4(b, entryPos + 4, 0x69, 0x6d, 0x61, 0x34) || // ima4
+                match4(b, entryPos + 4, 0x6d, 0x70, 0x33, 0x20) || // "mp3 "
+                match4(b, entryPos + 4, 0x73, 0x61, 0x6d, 0x72) || // samr
+                match4(b, entryPos + 4, 0x73, 0x61, 0x77, 0x62) || // sawb
+                match4(b, entryPos + 4, 0x51, 0x44, 0x4d, 0x32) || // QDM2
+                match4(b, entryPos + 4, 0x51, 0x44, 0x4d, 0x43) || // QDMC
+                match4(b, entryPos + 4, 0x4d, 0x41, 0x43, 0x33) || // MAC3
+                match4(b, entryPos + 4, 0x4d, 0x41, 0x43, 0x36) || // MAC6
+                match4(b, entryPos + 4, 0x61, 0x67, 0x73, 0x6d) || // agsm
+                match4(b, entryPos + 4, 0x76, 0x64, 0x76, 0x61) || // vdva
+                match4(b, entryPos + 4, 0x64, 0x76, 0x63, 0x61) || // dvca
+                match4(b, entryPos + 4, 0x64, 0x74, 0x73, 0x63) || // dtsc
+                match4(b, entryPos + 4, 0x64, 0x74, 0x73, 0x65) || // dtse
+                match4(b, entryPos + 4, 0x64, 0x74, 0x73, 0x68) || // dtsh
+                match4(b, entryPos + 4, 0x64, 0x74, 0x73, 0x6c) || // dtsl
+                match4(b, entryPos + 4, 0x6d, 0x6c, 0x70, 0x61) || // mlpa
+                match4(b, entryPos + 4, 0x76, 0x6f, 0x72, 0x62) || // vorb
+                match4(b, entryPos + 4, 0x73, 0x70, 0x65, 0x78) || // spex
+                match4(b, entryPos + 4, 0x73, 0x70, 0x78, 0x20)); // "spx "
             const isAudioExclusiveFourcc =
-              (pcmBps > 0 && !isRawFourcc) || isMp4a || isOpus || isFlac || isAlac || isAc3 || isMp3;
+              (pcmBps > 0 && !isRawFourcc) || isMp4a || isOpus || isFlac || isAlac || isAc3 || isMp3 || isExtraAudioFourcc;
             if (pcmBps > 0 || isAudioExclusiveFourcc) {
               track.hasAudioIndicators = true;
             }
@@ -3175,11 +3235,13 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     // Enforce byte-density multi-frame AAC bounds whenever the track carries decodable chunk
     // mappings (`stco`/`co64`/`stsc`, which FFmpeg requires to read any sample bytes) or an
     // oversized single `stsz` sample exceeding the ISO 14496-3 768 B/ch AAC bit-reservoir ceiling.
+    // Whenever ANY sample is opaque (may embed an in-band ID_PCE after non-zero spectral data),
+    // bill the full multi-block byte-density bound at `MAX_AAC_PCE_CHANNELS` unconditionally,
+    // because subsequent `<= 768 B/ch` packets can still pack ~192 concatenated 4-byte blocks each.
     const aacOversizedSample = curTrack.stszMaxSampleBytes > 768 * _MathMax(1, curTrack.channels);
-    const aacRawChannels =
-      hasOpaqueAacSample && aacOversizedSample
-        ? _MathMax(MAX_AAC_PCE_CHANNELS, curTrack.channels)
-        : curTrack.channels;
+    const aacRawChannels = hasOpaqueAacSample
+      ? _MathMax(MAX_AAC_PCE_CHANNELS, curTrack.channels)
+      : curTrack.channels;
     const fromAacRawBytes =
       curTrack.isAac && curTrack.stszBytes > 0 && (aacHasChunkTable || aacOversizedSample)
         ? _MathCeil(_MathFloor(curTrack.stszBytes / 4) * spp * aacRawChannels * scale)
@@ -3451,9 +3513,11 @@ export interface InstallAudioGuardOptions {
   /** AudioWorklet processor names blocked from instantiation via `new AudioWorkletNode(ctx, name, ...)`. */
   blockedWorkletProcessors?: readonly string[];
   /** Optional host hook invoked whenever a new AudioContext is constructed. */
-  onAudioContextCreated?: (ctx: AudioContext) => void;
+  onAudioContextCreated?: (ctx: AudioContext, releaseSlot?: () => void) => void;
   /** Optional host hook invoked whenever a new OfflineAudioContext is constructed. */
   onOfflineAudioContextCreated?: (ctx: OfflineAudioContext) => void;
+  /** Optional host hook invoked whenever a new AudioWorkletNode is constructed. */
+  onWorkletNodeCreated?: (name: string, node: AudioWorkletNode) => void;
   /** Optional host predicate gating untrusted AudioContext / OfflineAudioContext construction. */
   allowUntrustedContext?: () => boolean;
   /**
@@ -3495,6 +3559,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const onConvolverBufferError = opts.onConvolverBufferError;
   const onAudioContextCreated = opts.onAudioContextCreated;
   const onOfflineAudioContextCreated = opts.onOfflineAudioContextCreated;
+  const onWorkletNodeCreated = opts.onWorkletNodeCreated;
   const allowUntrustedContext = opts.allowUntrustedContext;
   const asyncEpoch = opts.asyncEpoch;
   const isAsyncEpochCurrent = (ownerEpoch: number): boolean =>
@@ -3739,7 +3804,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         : undefined);
   if (NativeOfflineAudioContext) {
     let liveOfflineContexts = 0;
-    type OacRecord = { samples: number; token: object; transferred: boolean; slotToken: object; slotReleased: boolean };
+    type OacRecord = { samples: number; token: object; transferred: boolean; started: boolean; slotToken: object; slotReleased: boolean };
     const oacRecords = new _WeakMap<object, OacRecord>();
     const oacRegistry = _FinalizationRegistry
       ? new _FinalizationRegistry<number>(() => {
@@ -3765,7 +3830,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       if (oacRegistry && _frRegister) {
         _ReflectApply(_frRegister, oacRegistry, [ctx, 1, slotToken]);
       }
-      _ReflectApply(_WeakMapSet, oacRecords, [ctx, { samples, token, transferred: false, slotToken, slotReleased: false }]);
+      _ReflectApply(_WeakMapSet, oacRecords, [ctx, { samples, token, transferred: false, started: false, slotToken, slotReleased: false }]);
       if (onOfflineAudioContextCreated) {
         try {
           onOfflineAudioContextCreated(ctx);
@@ -3788,6 +3853,13 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           }
           const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
           const rec = _ReflectApply(_WeakMapGet, oacRecords, [this]) as OacRecord | undefined;
+          // Duplicate `startRendering()` calls on an already-started OfflineAudioContext reject natively
+          // with `InvalidStateError`; never let a duplicate rejection release the live concurrency slot
+          // while the initial render remains active or suspended.
+          if (rec && rec.started) {
+            return gateEpochPromise(_ReflectApply(origStartRendering, this, []) as Promise<AudioBuffer>, ownerEpoch);
+          }
+          if (rec) rec.started = true;
           const transferRendered = (buf: unknown): void => {
             if (rec && buf && typeof buf === "object" && !rec.transferred) {
               rec.transferred = true;
@@ -3855,6 +3927,27 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           }
         },
       });
+    }
+    if (asyncEpoch) {
+      for (const methodName of ["suspend", "resume"] as const) {
+        const mDesc = _ObjectGetOwnPropertyDescriptor(NativeOfflineAudioContext.prototype, methodName);
+        if (mDesc && typeof mDesc.value === "function" && mDesc.configurable !== false) {
+          const origMethod = mDesc.value as (this: OfflineAudioContext, ...args: unknown[]) => Promise<void>;
+          _ObjectDefineProperty(NativeOfflineAudioContext.prototype, methodName, {
+            configurable: false,
+            writable: false,
+            enumerable: mDesc.enumerable ?? true,
+            value(this: OfflineAudioContext, ...args: unknown[]) {
+              if (asyncEpoch.isActive && !asyncEpoch.isActive()) {
+                return new _Promise<void>(() => {});
+              }
+              const ownerEpoch = asyncEpoch.getEpoch();
+              const p = _ReflectApply(origMethod, this, args) as Promise<void>;
+              return gateEpochPromise(p, ownerEpoch);
+            },
+          });
+        }
+      }
     }
 
     const CappedOfflineAudioContext: typeof OfflineAudioContext = new _Proxy(NativeOfflineAudioContext, {
@@ -5412,6 +5505,13 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         try {
           const node = _ReflectConstruct(target, fwd, nt) as AudioWorkletNode;
           budget.commitObject(node, samples, rollback);
+          if (onWorkletNodeCreated) {
+            try {
+              onWorkletNodeCreated(name, node);
+            } catch {
+              /* ignore host callback error */
+            }
+          }
           return node;
         } catch (err) {
           rollback();
@@ -5473,16 +5573,43 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         writable: false,
         enumerable: closeDesc.enumerable ?? true,
         value(this: AudioContext) {
+          if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
+            return new _Promise<void>(() => {});
+          }
+          const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
           const p = _ReflectApply(origClose, this, []) as Promise<void>;
           const rec = _ReflectApply(_WeakMapGet, ctxRecords, [this]) as { token: object; closed: boolean } | undefined;
-          if (!rec) return p;
-          return _ReflectApply(_PromiseThen, p, [
-            () => {
-              releaseContext(this);
-            },
-          ]) as Promise<void>;
+          const settled = rec
+            ? (_ReflectApply(_PromiseThen, p, [
+                () => {
+                  releaseContext(this);
+                },
+              ]) as Promise<void>)
+            : p;
+          return gateEpochPromise(settled, ownerEpoch);
         },
       });
+    }
+    if (asyncEpoch) {
+      for (const methodName of ["suspend", "resume"] as const) {
+        const mDesc = _ObjectGetOwnPropertyDescriptor(NativeAudioContext.prototype, methodName);
+        if (mDesc && typeof mDesc.value === "function" && mDesc.configurable !== false) {
+          const origMethod = mDesc.value as (this: AudioContext, ...args: unknown[]) => Promise<void>;
+          _ObjectDefineProperty(NativeAudioContext.prototype, methodName, {
+            configurable: false,
+            writable: false,
+            enumerable: mDesc.enumerable ?? true,
+            value(this: AudioContext, ...args: unknown[]) {
+              if (asyncEpoch.isActive && !asyncEpoch.isActive()) {
+                return new _Promise<void>(() => {});
+              }
+              const ownerEpoch = asyncEpoch.getEpoch();
+              const p = _ReflectApply(origMethod, this, args) as Promise<void>;
+              return gateEpochPromise(p, ownerEpoch);
+            },
+          });
+        }
+      }
     }
 
     const CappedAudioContext: typeof AudioContext = new _Proxy(NativeAudioContext, {
@@ -5516,7 +5643,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           _ReflectApply(_WeakMapSet, ctxRecords, [ctx, { token, closed: false }]);
           if (onAudioContextCreated) {
             try {
-              onAudioContextCreated(ctx);
+              onAudioContextCreated(ctx, () => releaseContext(ctx));
             } catch {
               /* ignore host callback error */
             }

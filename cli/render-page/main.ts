@@ -1211,7 +1211,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   const active: Array<{ end: number; handle: { node?: { gain?: AudioParam }; stop?: (t: number) => void } }> = [];
   let next = 0;
   const effectiveMaxPolyphony = o.maxPolyphony ?? MAX_OFFLINE_RENDER_POLYPHONY;
-  const trackStolen = o.maxPolyphony !== undefined;
+  const trackStolen = effectiveMaxPolyphony > 0;
   let stolen = 0;
   let skipped = 0;
   const schedule = async (until: number) => {

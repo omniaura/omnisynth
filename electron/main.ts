@@ -73,7 +73,7 @@ if (app.isPackaged || cliMode) {
     process.stderr.write(
       "omnisynth: refusing to run bundled CLI under LaunchServices; invoke Contents/Resources/bin/omnisynth directly.\n",
     );
-    app.exit(1);
+    process.exit(1);
   }
   // Fail closed if TLS verification was downgraded, an untrusted CA was preloaded, Node env-proxy
   // routing was forced, or TLS key logging was requested on a packaged or bundled-CLI launch.

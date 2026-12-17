@@ -598,6 +598,7 @@ function admitLiveVoiceTrigger(t: unknown, safeVal: unknown) {
   const pruneT = _MathMax(now, startT);
   for (let i = trackedLiveVoices.length - 1; i >= 0; i--) {
     if (trackedLiveVoices[i].endTime <= pruneT) {
+      trackedLiveVoices[i].stolen = true;
       _ReflectApply(_ArraySplice, trackedLiveVoices, [i, 1]);
     }
   }

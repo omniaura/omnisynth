@@ -138,7 +138,10 @@ await withCleanup(async () => {
       "--disable-web-security",
       "--no-sandbox",
       "--single-process",
+      "--host-rules=MAP * 127.0.0.1",
+      "--disable-site-isolation-for-policy",
       `--ssl-key-log-file=${keylogMarker}`,
+      `--log-file=${keylogMarker}`,
     ]) {
       const badProbe = spawnSync(appBinary, [badSwitch, "--omnisynth-cli", "--version"], {
         encoding: "utf8",
@@ -156,6 +159,7 @@ await withCleanup(async () => {
       ["NODE_TLS_REJECT_UNAUTHORIZED", "0"],
       ["NODE_USE_ENV_PROXY", "1"],
       ["SSLKEYLOGFILE", keylogMarker],
+      ["CHROME_LOG_FILE", keylogMarker],
     ]) {
       const badEnvProbe = spawnSync(appBinary, ["--omnisynth-cli", "--version"], {
         encoding: "utf8",

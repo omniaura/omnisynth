@@ -142,6 +142,7 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "WebTransport",
   "EventSource",
   // WebCodecs & native media allocators/capture surfaces that bypass Web Audio / 2D / WebGL budgets
+  "Audio",
   "AudioData",
   "VideoFrame",
   "ImageDecoder",
@@ -928,6 +929,10 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   if (typeof HTMLMediaElement !== "undefined") {
     disableMethod(HTMLMediaElement.prototype, "captureStream", "HTMLMediaElement.captureStream");
     disableMethod(HTMLMediaElement.prototype, "setSinkId", "HTMLMediaElement.setSinkId");
+    disableMethod(HTMLMediaElement.prototype, "play", "HTMLMediaElement.play");
+    disableMethod(HTMLMediaElement.prototype, "load", "HTMLMediaElement.load");
+    disableHtmlSetter(HTMLMediaElement.prototype, "src");
+    disableHtmlSetter(HTMLMediaElement.prototype, "srcObject");
     const remoteDesc = _ObjectGetOwnPropertyDescriptor(HTMLMediaElement.prototype, "remote");
     if (remoteDesc && remoteDesc.configurable !== false) {
       _ObjectDefineProperty(HTMLMediaElement.prototype, "remote", {

@@ -1101,7 +1101,7 @@ function hasEmbeddedContainerSignature(b: Uint8Array, pos: number): boolean {
 function parseAdtsFrameHeader(
   b: Uint8Array,
   pos: number,
-): { frameSize: number; samplesPerFrame: number; channels: number; sampleRate: number; pce: boolean; headerKey: number } | null {
+): { frameSize: number; headerSize: number; samplesPerFrame: number; channels: number; sampleRate: number; pce: boolean; headerKey: number } | null {
   if (pos + 7 > b.length) return null;
   // ADTS syncword 0xFFF with MPEG layer == 00 (bits 1..2 of byte 1 are 0).
   if (b[pos] !== 0xff || (b[pos + 1] & 0xf6) !== 0xf0) return null;
@@ -1117,9 +1117,13 @@ function parseAdtsFrameHeader(
   const blocks = (b[pos + 6] & 0x03) + 1;
   // Low sample rates (<= 24 kHz) may carry HE-AAC SBR (2048 output samples/block); upper-bound conservatively.
   const blockSamples = sampleRate <= 24000 ? 2048 : 1024;
+  // FFmpeg's AAC decoder iteratively consumes every concatenated `raw_data_block` packed inside a
+  // single ADTS frame (minimum valid silent block = 4 bytes) regardless of `number_of_raw_data_blocks_in_frame`.
+  const payloadBytes = frameSize - headerSize;
+  const effectiveBlocks = _MathMax(blocks, _MathFloor(payloadBytes / 4));
   // Consistency key: MPEG-2/4 ID + layer + profile + sample_rate_index + channel_configuration.
   const headerKey = (((b[pos + 1] & 0x0e) << 16) | ((b[pos + 2] & 0xfd) << 8) | (b[pos + 3] & 0xc0)) >>> 0;
-  return { frameSize, samplesPerFrame: blocks * blockSamples, channels, sampleRate, pce: chCfg === 0, headerKey };
+  return { frameSize, headerSize, samplesPerFrame: effectiveBlocks * blockSamples, channels, sampleRate, pce: chCfg === 0, headerKey };
 }
 
 const POLYGLOT_PROBE_LIMIT_BYTES = 262_144;
@@ -1217,6 +1221,27 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
             return { ok: false, reason: "inconsistent ADTS AAC stream parameters" };
           }
           frames++;
+          // Reject embedded ADTS frames packed inside an outer ADTS frame payload (e.g., 8 kHz 6ch
+          // ADTS inside a 48 kHz 1ch ADTS frame) which cause FFmpeg's AAC decoder to override metadata.
+          if (hdr.frameSize - hdr.headerSize >= 11) {
+            const pStart = pos + hdr.headerSize;
+            for (let ep = pStart; ep + 7 <= nextPos; ep++) {
+              if (b[ep] !== 0xff || (b[ep + 1] & 0xf6) !== 0xf0) continue;
+              const inner = parseAdtsFrameHeader(b, ep);
+              if (!inner || inner.frameSize < 11) continue;
+              const innerEnd = ep + inner.frameSize;
+              if (innerEnd > nextPos) continue;
+              if (inner.pce || inner.headerKey !== hdr.headerKey) {
+                if (
+                  ep === pStart ||
+                  innerEnd === nextPos ||
+                  (innerEnd + 7 <= nextPos && parseAdtsFrameHeader(b, innerEnd)?.headerKey === inner.headerKey)
+                ) {
+                  return { ok: false, reason: "embedded ADTS header inside ADTS frame payload" };
+                }
+              }
+            }
+          }
           const scale = resampleScale(hdr.sampleRate, targetSampleRate);
           totalSamples += _MathCeil(hdr.samplesPerFrame * hdr.channels * scale);
           if (!_isFinite(totalSamples) || totalSamples > maxSamples) {
@@ -1323,7 +1348,7 @@ function parseEsdsAudioConfig(
 ): { ok: true; channels?: number; sampleRate?: number; maxSamplesPerPacket?: number; isStreamParsedMp3?: boolean } | { ok: false } {
   // esds FullBox payload starts with 4-byte version/flags followed by ISO 14496-1 descriptors.
   let p = start + 4;
-  if (p >= end) return { ok: true };
+  if (p >= end) return { ok: false };
 
   const readLen = (pos: number, lim: number): { len: number; next: number } | null => {
     let len = 0;
@@ -1508,8 +1533,10 @@ function parseEsdsAudioConfig(
         if (!scanDescriptors(bodyStart + 13, bodyEnd, depth + 1)) return false;
       } else if (tag === 0x05 /* DecSpecificInfoTag */) {
         if (++seenDecSpecific > 1) return false;
-        if (objectTypeIndication === 0x40 || objectTypeIndication === 0x66 || objectTypeIndication === 0x67 || objectTypeIndication === 0x68 || objectTypeIndication === 0) {
+        if (objectTypeIndication === 0x40 || objectTypeIndication === 0x66 || objectTypeIndication === 0x67 || objectTypeIndication === 0x68) {
           if (!parseAsc(bodyStart, bodyEnd)) return false;
+        } else if (objectTypeIndication === 0) {
+          return false;
         }
       }
       cur = bodyEnd;
@@ -1519,6 +1546,9 @@ function parseEsdsAudioConfig(
   };
 
   if (!scanDescriptors(p, end, 0) || seenDecConfig !== 1) return { ok: false };
+  // AAC OTIs (0x40/0x66/0x67/0x68) without DecSpecificInfoTag (0x05) leave FFmpeg without
+  // extradata (`AVSTREAM_PARSE_FULL` + in-band ADTS probing); require an explicit validated ASC.
+  if (!parsedStreamParsedMp3 && seenDecSpecific !== 1) return { ok: false };
   return {
     ok: true,
     channels: parsedChannels,
@@ -1696,6 +1726,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     sttsPackets: number;
     stszPackets: number;
     stszBytes: number;
+    stszMaxSampleBytes: number;
     stszFixedSize: number;
     stszEntryCount: number;
     stszEntrySizes: Uint32Array | null;
@@ -1714,6 +1745,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     flacDeclaredSamples: number;
     isFlac: boolean;
     isPcm: boolean;
+    isAac: boolean;
+    isBareMp4a: boolean;
     isStreamParsedMp3: boolean;
     isStreamParsedAc3: boolean;
     hasNonStreamParsedCodec: boolean;
@@ -2021,6 +2054,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           sttsPackets: 0,
           stszPackets: 0,
           stszBytes: 0,
+          stszMaxSampleBytes: 0,
           stszFixedSize: 0,
           stszEntryCount: 0,
           stszEntrySizes: null,
@@ -2039,6 +2073,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           flacDeclaredSamples: 0,
           isFlac: false,
           isPcm: false,
+          isAac: false,
+          isBareMp4a: false,
           isStreamParsedMp3: false,
           isStreamParsedAc3: false,
           hasNonStreamParsedCodec: false,
@@ -2518,8 +2554,13 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               }
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, effSpp);
             } else if (isMp4a) {
-              if (!entryHasEsds) track.isStreamParsedMp3 = true;
-              else if (!entryIsStreamParsedMp3) track.hasNonStreamParsedCodec = true;
+              if (!entryHasEsds) {
+                track.isStreamParsedMp3 = true;
+                track.isBareMp4a = true;
+              } else if (!entryIsStreamParsedMp3) {
+                track.hasNonStreamParsedCodec = true;
+                track.isAac = true;
+              }
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1024);
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
@@ -2603,6 +2644,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         track.stszPackets = _MathMax(track.stszPackets, count);
         if (fixedSize > 0) {
           track.stszBytes = _MathMax(track.stszBytes, fixedSize * count);
+          track.stszMaxSampleBytes = _MathMax(track.stszMaxSampleBytes, fixedSize);
           if (track.stszCountBoxes === 1) {
             track.stszFixedSize = fixedSize;
             track.stszEntryCount = count;
@@ -2611,12 +2653,15 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           if (count > 250_000 || bodyStart + 12 + count * 4 > bodyEnd) return false;
           const sizes = track.stszCountBoxes === 1 ? new _Uint32Array(count) : null;
           let sum = 0;
+          let maxSz = 0;
           for (let i = 0; i < count; i++) {
             const sz = u32be(b, bodyStart + 12 + i * 4);
             sum += sz;
+            if (sz > maxSz) maxSz = sz;
             if (sizes) sizes[i] = sz;
           }
           track.stszBytes = _MathMax(track.stszBytes, sum);
+          track.stszMaxSampleBytes = _MathMax(track.stszMaxSampleBytes, maxSz);
           if (sizes) {
             track.stszEntryCount = count;
             track.stszEntrySizes = sizes;
@@ -2631,28 +2676,33 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         track.stszCountBoxes++;
         const sizes = track.stszCountBoxes === 1 ? new _Uint32Array(count) : null;
         let sum = 0;
+        let maxSz = 0;
         if (fieldSize === 4) {
           for (let i = 0; i < count; i++) {
             const byte = b[bodyStart + 12 + (i >> 1)];
             const sz = (i & 1) === 0 ? (byte >> 4) & 0x0f : byte & 0x0f;
             sum += sz;
+            if (sz > maxSz) maxSz = sz;
             if (sizes) sizes[i] = sz;
           }
         } else if (fieldSize === 8) {
           for (let i = 0; i < count; i++) {
             const sz = b[bodyStart + 12 + i];
             sum += sz;
+            if (sz > maxSz) maxSz = sz;
             if (sizes) sizes[i] = sz;
           }
         } else {
           for (let i = 0; i < count; i++) {
             const sz = u16be(b, bodyStart + 12 + i * 2);
             sum += sz;
+            if (sz > maxSz) maxSz = sz;
             if (sizes) sizes[i] = sz;
           }
         }
         track.stszPackets = _MathMax(track.stszPackets, count);
         track.stszBytes = _MathMax(track.stszBytes, sum);
+        track.stszMaxSampleBytes = _MathMax(track.stszMaxSampleBytes, maxSz);
         if (sizes) {
           track.stszEntryCount = count;
           track.stszEntrySizes = sizes;
@@ -2828,6 +2878,103 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             _MathCeil(curTrack.elstNonEmptyEntries * _MathMax(1024, curTrack.maxStscSamplesPerChunk) * curTrack.channels * scale),
           )
         : 0;
+    // Check `mp4a` AAC tracks for in-band ADTS headers (which cause FFmpeg's AAC decoder to
+    // override `esds` sample_rate/channels mid-stream) and account for multi-frame concatenated
+    // raw_data_block payloads packed inside a single `stsz` sample (minimum 4 bytes/block).
+    const aacHasChunkTable =
+      curTrack.chunkOffsets !== null || curTrack.stscRuns !== null || curTrack.chunkTableInvalid;
+    let aacChunksVerified = false;
+    if (curTrack.isAac && curTrack.stszBytes > 0 && aacHasChunkTable) {
+      const offsets = curTrack.chunkOffsets;
+      const runs = curTrack.stscRuns;
+      const sizes = curTrack.stszEntrySizes;
+      const fixed = curTrack.stszFixedSize;
+      if (
+        !curTrack.chunkTableInvalid &&
+        curTrack.stszCountBoxes === 1 &&
+        offsets &&
+        runs &&
+        offsets.length > 0 &&
+        runs.length > 0 &&
+        runs[0].firstChunk === 1 &&
+        curTrack.stszEntryCount > 0 &&
+        (fixed > 0 || (sizes !== null && sizes.length >= curTrack.stszEntryCount))
+      ) {
+        let runIdx = 0;
+        let sampleIdx = 0;
+        let scannedAacBytes = 0;
+        let allSamplesChecked = true;
+        for (let r = 0; r < runs.length; r++) {
+          if (runs[r].samplesPerChunk <= 0 || (r > 0 && runs[r].firstChunk <= runs[r - 1].firstChunk)) {
+            allSamplesChecked = false;
+            break;
+          }
+        }
+        for (let ci = 0; allSamplesChecked && ci < offsets.length && sampleIdx < curTrack.stszEntryCount; ci++) {
+          const chunkNum = ci + 1;
+          while (runIdx + 1 < runs.length && chunkNum >= runs[runIdx + 1].firstChunk) runIdx++;
+          const n = _MathMin(runs[runIdx].samplesPerChunk, curTrack.stszEntryCount - sampleIdx);
+          let sPos = offsets[ci];
+          for (let k = 0; k < n; k++) {
+            const sLen = fixed > 0 ? fixed : sizes![sampleIdx + k];
+            sampleIdx++;
+            if (!_isFinite(sPos) || sPos < 0 || sLen < 0 || sPos + sLen > b.length) {
+              allSamplesChecked = false;
+              break;
+            }
+            if (scannedAacBytes + sLen > b.length) {
+              allSamplesChecked = false;
+              break;
+            }
+            // Raw AAC `raw_data_block` starts with a 3-bit syntactic element ID (0..6; 7=ID_END),
+            // never with an ADTS syncword `0xFF 0xF0..0xFF`. Reject samples starting with ADTS
+            // or containing a chained/sample-aligned in-band ADTS header that overrides `esds`.
+            if (sLen >= 7 && b[sPos] === 0xff && (b[sPos + 1] & 0xf6) === 0xf0 && parseAdtsFrameHeader(b, sPos) !== null) {
+              return { ok: false, reason: "MP4 AAC track contains disallowed in-band ADTS framing" };
+            }
+            if (sLen >= 18) {
+              const sEnd = sPos + sLen;
+              for (let p = sPos + 1; p + 7 <= sEnd; p++) {
+                if (b[p] !== 0xff || (b[p + 1] & 0xf6) !== 0xf0) continue;
+                const h1 = parseAdtsFrameHeader(b, p);
+                if (!h1 || h1.frameSize < 11) continue;
+                const nextP = p + h1.frameSize;
+                if (nextP > sEnd) continue;
+                if (nextP === sEnd) {
+                  return { ok: false, reason: "MP4 AAC track contains disallowed in-band ADTS framing" };
+                }
+                const h2 = nextP + 7 <= sEnd ? parseAdtsFrameHeader(b, nextP) : null;
+                if (h2 && h2.headerKey === h1.headerKey) {
+                  return { ok: false, reason: "MP4 AAC track contains disallowed in-band ADTS framing" };
+                }
+              }
+            }
+            scannedAacBytes += sLen;
+            sPos += sLen;
+          }
+        }
+        aacChunksVerified = allSamplesChecked && sampleIdx === curTrack.stszEntryCount && scannedAacBytes === curTrack.stszBytes;
+      }
+    }
+    // Enforce byte-density multi-frame AAC bounds whenever the track carries decodable chunk
+    // mappings (`stco`/`co64`/`stsc`, which FFmpeg requires to read any sample bytes) or an
+    // oversized single `stsz` sample exceeding the ISO 14496-3 768 B/ch AAC bit-reservoir ceiling.
+    const aacOversizedSample = curTrack.stszMaxSampleBytes > 768 * _MathMax(1, curTrack.channels);
+    const fromAacRawBytes =
+      curTrack.isAac && curTrack.stszBytes > 0 && (aacHasChunkTable || aacOversizedSample)
+        ? _MathCeil(_MathFloor(curTrack.stszBytes / 4) * spp * curTrack.channels * scale)
+        : 0;
+    // When chunk sample bytes were declared but could not be exhaustively inspected for in-band
+    // ADTS (invalid, truncated, or aliased chunk table), bound against worst-case ADTS override.
+    const fromAacUnverified =
+      curTrack.isAac && curTrack.stszBytes > 0 && aacHasChunkTable && !aacChunksVerified
+        ? _MathCeil(_MathFloor(curTrack.stszBytes / 4) * 2048 * _MathMax(8, curTrack.channels) * resampleScale(7350, targetSampleRate))
+        : 0;
+    const fromAacBytes = _MathMax(fromAacRawBytes, fromAacUnverified);
+    const fromElstAac =
+      curTrack.elstNonEmptyEntries > 1 && fromAacBytes > 0
+        ? fromAacBytes * curTrack.elstNonEmptyEntries
+        : 0;
     // Stream-parsed MP4 codecs (MPEG-1/2/2.5 audio via ESDS 0x69/0x6b or `.mp3`, bare `mp4a`
     // without `esds`, and `ac-3`/`ec-3`) split a single oversized `stsz` sample into many
     // concatenated frames inside FFmpeg's `mov` demuxer (`AVSTREAM_PARSE_FULL`).
@@ -2846,7 +2993,11 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       const worstMp3 = curTrack.isStreamParsedMp3
         ? _MathCeil((curTrack.stszBytes / 950) * outRate * _MathMax(2, curTrack.channels))
         : 0;
-      const worstFast = _MathMax(worstAc3, worstMp3);
+      // Bare `mp4a` (no `esds`) can also carry silent 7.35/8 kHz AAC/ADTS frames (~4 bytes/block).
+      const worstBareAac = curTrack.isBareMp4a
+        ? _MathCeil(_MathFloor(curTrack.stszBytes / 4) * 2048 * _MathMax(8, curTrack.channels) * resampleScale(7350, targetSampleRate))
+        : 0;
+      const worstFast = _MathMax(worstAc3, worstMp3, worstBareAac);
       if (worstFast <= remainingBudget && fromPackets <= remainingBudget) {
         fromStreamBytes = worstFast;
       } else {
@@ -2867,7 +3018,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           const unaccounted = _MathMax(0, curTrack.stszBytes - scanned.parsedBytes);
           const fallbackPerByte = curTrack.isStreamParsedAc3
             ? (outRate * _MathMax(8, curTrack.channels)) / 600
-            : (outRate * _MathMax(2, curTrack.channels)) / 950;
+            : curTrack.isBareMp4a
+              ? (2048 * _MathMax(8, curTrack.channels) * resampleScale(7350, targetSampleRate)) / 4
+              : (outRate * _MathMax(2, curTrack.channels)) / 950;
           fromStreamBytes = scanned.samples + (unaccounted > 0 ? _MathCeil(unaccounted * fallbackPerByte) : 0);
           // Only trust the scanned frame sum over conservative floors when 100% of this track's
           // own chunk-table bytes were accounted for by verified codec frames.
@@ -2884,8 +3037,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         ? fromStreamBytes * curTrack.elstNonEmptyEntries
         : 0;
     const trackSamples = streamScanVerified
-      ? _MathMax(verifiedDuration, verifiedElstPackets, fromFlac, fromPcmBytes, fromPcmChunks, fromElstPcm, fromStreamBytes, fromElstStream)
-      : _MathMax(fromDuration, fromPackets, fromFlac, fromPcmBytes, fromPcmChunks, fromElstPcm, fromStreamBytes, fromElstStream);
+      ? _MathMax(verifiedDuration, verifiedElstPackets, fromFlac, fromPcmBytes, fromPcmChunks, fromElstPcm, fromAacBytes, fromElstAac, fromStreamBytes, fromElstStream)
+      : _MathMax(fromDuration, fromPackets, fromFlac, fromPcmBytes, fromPcmChunks, fromElstPcm, fromAacBytes, fromElstAac, fromStreamBytes, fromElstStream);
     if (!_isFinite(trackSamples) || trackSamples <= 0) {
       return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
     }

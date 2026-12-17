@@ -3021,3 +3021,83 @@ test("Pass 50: Strudel caps 8x8 FM matrix edges & fm* params and enforces synchr
   assert.match(renderPageSrc, /const MAX_OFFLINE_RENDER_POLYPHONY = 512;/);
   assert.match(renderPageSrc, /const effectiveMaxPolyphony = o\.maxPolyphony \?\? MAX_OFFLINE_RENDER_POLYPHONY;/);
 });
+
+test("Pass 51: ZZFX cumulative synthesis budget, real stop() patching for ZZFX/soundfont voices, and reset_timelines cross-sketch isolation", async () => {
+  const { estimateZzfxDurationSeconds, MAX_STRUDEL_CUMULATIVE_ZZFX_SECONDS } = await import("../../shared/strudel-sandbox.ts");
+  assert.equal(estimateZzfxDurationSeconds({ release: 20 }), 20);
+  assert.equal(estimateZzfxDurationSeconds({ zzfx: [1, 0, 440, 5, 10, 5] }), 20);
+  assert.ok(estimateZzfxDurationSeconds({}) <= 1);
+
+  // 1. Cumulative ZZFX budget blocks excess triggers BEFORE orig onTrigger (buildSamples) runs,
+  //    and patches no-op stop() on ZZFX and soundfont handles to stop their AudioScheduledSourceNodes.
+  let zzfxCalls = 0;
+  let zzfxUsed = 0;
+  const stoppedTimes: number[] = [];
+  let currentMap: Record<string, unknown> = {
+    z_sine: {
+      data: { type: "synth" },
+      onTrigger: () => {
+        zzfxCalls++;
+        return {
+          node: {},
+          nodes: { source: [{ stop: (when: number) => stoppedTimes.push(when) }] },
+          stop: () => {}, // Superdough zzfx.mjs no-op stop
+        };
+      },
+    },
+    gm_piano: {
+      data: { type: "soundfont" },
+      onTrigger: async () => ({
+        node: {},
+        nodes: { source: [{ stop: (when: number) => stoppedTimes.push(when) }] },
+        stop: () => {}, // @strudel/soundfonts no-op stop
+      }),
+    },
+  };
+  const sm = {
+    lc: 0,
+    get: () => currentMap,
+    set: (next: Record<string, unknown>) => {
+      currentMap = next;
+    },
+    setKey: (k: string, v: unknown) => {
+      currentMap[k] = v;
+    },
+  };
+  hardenSuperdoughSoundMap(sm, {
+    consumeZzfxSeconds: (sec) => {
+      if (zzfxUsed + sec > MAX_STRUDEL_CUMULATIVE_ZZFX_SECONDS) return false;
+      zzfxUsed += sec;
+      return true;
+    },
+  });
+  // Re-hardening without consumeZzfxSeconds must preserve the budget hook.
+  hardenSuperdoughSoundMap(sm, {});
+
+  const wrappedZzfx = (sm.get().z_sine as { onTrigger: (t: number, v: Record<string, unknown>, onended: () => void, cps: number) => { stop: (t: number) => void } }).onTrigger;
+  const firstHandle = wrappedZzfx(0, { s: "z_sine", release: 20 }, () => {}, 1);
+  firstHandle.stop(1.25);
+  assert.deepEqual(stoppedTimes, [1.25], "ZZFX handle stop() must invoke underlying source.stop()");
+  for (let i = 1; i < 6; i++) {
+    wrappedZzfx(i, { s: "z_sine", release: 20 }, () => {}, 1);
+  }
+  assert.equal(zzfxCalls, 6);
+  // 7th 20s hit exceeds 120s cumulative cap and throws BEFORE orig onTrigger executes.
+  assert.throws(() => wrappedZzfx(6, { s: "z_sine", release: 20 }, () => {}, 1), RangeError);
+  assert.equal(zzfxCalls, 6, "rejected ZZFX trigger must never invoke underlying buildSamples()");
+
+  // Async soundfont handle also gets a real source-stopping stop().
+  const wrappedSf = (sm.get().gm_piano as { onTrigger: (t: number, v: Record<string, unknown>, onended: () => void, cps: number) => Promise<{ stop: (t: number) => void }> }).onTrigger;
+  const sfHandle = await wrappedSf(0, { s: "gm_piano" }, () => {}, 1);
+  sfHandle.stop(2.5);
+  assert.deepEqual(stoppedTimes, [1.25, 2.5], "soundfont handle stop() must invoke underlying source.stop()");
+
+  // 2. Verify reset_timelines and ZZFX/sbd budget wiring in strudel/main.ts and cli/render-page/main.ts.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /reset_timelines/);
+  assert.ok((strudelMainSrc.match(/resetStrudelTimelines\(\)/g) ?? []).length >= 5, "strudel/main.ts must reset timelines on evaluate, stop, dispose, trip, and abort");
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /reset_timelines/);
+  assert.match(renderPageSrc, /consumeZzfxSeconds:/);
+  assert.match(renderPageSrc, /MAX_RENDER_SBD_TRIGGERS/);
+});

@@ -15928,7 +15928,8 @@ test("Pass 56: Promise[Symbol.species] decode/epoch guards, ADTS/MP3 APETAGEX/TA
       class EvilPromise {
         constructor(exec) {
           const stack = String(new Error().stack ?? "");
-          if (!stack.includes("node:internal/")) {
+          const topFrames = stack.split("\\n").slice(0, 6).join("\\n");
+          if (/shared\\/(?:audio-budget|graphics-budget|worklet-guard|frame-sandbox)\\.ts/.test(topFrames)) {
             guardSpeciesTriggered++;
           }
           exec((v) => {

@@ -1936,7 +1936,20 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       match4(b, off, 0x6d, 0x6f, 0x6f, 0x66) || // moof
       match4(b, off, 0x6d, 0x76, 0x65, 0x78) || // mvex
       match4(b, off, 0x74, 0x72, 0x61, 0x66) || // traf (Track Fragment Box; mov_read_traf recurses via mov_read_default)
-      match4(b, off, 0x63, 0x6d, 0x6f, 0x76); // cmov
+      match4(b, off, 0x63, 0x6d, 0x6f, 0x76) || // cmov
+      match4(b, off, 0x77, 0x66, 0x65, 0x78); // wfex (WAVEFORMATEX can hijack codec/rate/channels or promote vide tracks)
+    // Codec configuration / sample-rate boxes that belong strictly inside `stsd` sample entries;
+    // FFmpeg's `mov_read_default` dispatches them at any level (`stbl`/`minf`/`mdia`/`trak`/`moov`).
+    const isStsdOnlyCodecConfigFourcc = (off: number): boolean =>
+      match4(b, off, 0x65, 0x73, 0x64, 0x73) || // esds
+      match4(b, off, 0x64, 0x4f, 0x70, 0x73) || // dOps
+      match4(b, off, 0x64, 0x66, 0x4c, 0x61) || // dfLa
+      match4(b, off, 0x61, 0x6c, 0x61, 0x63) || // alac
+      match4(b, off, 0x64, 0x61, 0x63, 0x33) || // dac3
+      match4(b, off, 0x64, 0x65, 0x63, 0x33) || // dec3
+      match4(b, off, 0x67, 0x6c, 0x62, 0x6c) || // glbl
+      match4(b, off, 0x70, 0x63, 0x6d, 0x43) || // pcmC
+      match4(b, off, 0x73, 0x72, 0x61, 0x74); // srat
     // Track/movie-level boxes that FFmpeg's `mov_read_default` dispatches even when smuggled inside
     // an `AudioSampleEntry` or `VisualSampleEntry` (+36/+52/+72/+86). None belong inside `stsd`.
     const isForbiddenStsdNestedBoxFourcc = (off: number): boolean =>
@@ -1979,8 +1992,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       const bodyStart = pos + hdrLen;
       const bodyEnd = pos + size;
 
-      // Reject fragmented (moof/mvex) and compressed-moov (cmov) MP4s fail-closed since sample metadata is hidden.
-      if (isRejectedDynamicMp4Fourcc(pos + 4)) {
+      // Reject fragmented (moof/mvex/traf), compressed-moov (cmov), wfex, and out-of-stsd codec
+      // config / srat boxes fail-closed so FFmpeg's mov_read_default cannot mutate codec/rate outside stsd.
+      if (isRejectedDynamicMp4Fourcc(pos + 4) || isStsdOnlyCodecConfigFourcc(pos + 4)) {
         return false;
       }
       if (isMp4ContainerFourcc(pos + 4)) {
@@ -2233,7 +2247,10 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                     match4(b, vPos + 4, 0x61, 0x6c, 0x61, 0x63) || // alac
                     match4(b, vPos + 4, 0x77, 0x61, 0x76, 0x65) || // wave
                     match4(b, vPos + 4, 0x64, 0x61, 0x63, 0x33) || // dac3
-                    match4(b, vPos + 4, 0x64, 0x65, 0x63, 0x33) // dec3
+                    match4(b, vPos + 4, 0x64, 0x65, 0x63, 0x33) || // dec3
+                    match4(b, vPos + 4, 0x67, 0x6c, 0x62, 0x6c) || // glbl
+                    match4(b, vPos + 4, 0x70, 0x63, 0x6d, 0x43) || // pcmC
+                    match4(b, vPos + 4, 0x73, 0x72, 0x61, 0x74) // srat
                   ) {
                     visualAudioSmuggle = true;
                     return;
@@ -2369,9 +2386,19 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 if (
                   isRejectedDynamicMp4Fourcc(cPos + 4) ||
                   isForbiddenStsdNestedBoxFourcc(cPos + 4) ||
-                  isDisallowedStsdHdlr(cPos + 4, cBodyStart, cBodyEnd, cInMetadata)
+                  isDisallowedStsdHdlr(cPos + 4, cBodyStart, cBodyEnd, cInMetadata) ||
+                  match4(b, cPos + 4, 0x67, 0x6c, 0x62, 0x6c) || // glbl
+                  match4(b, cPos + 4, 0x70, 0x63, 0x6d, 0x43) // pcmC
                 ) {
                   return false;
+                } else if (match4(b, cPos + 4, 0x73, 0x72, 0x61, 0x74)) {
+                  // SamplingRateBox (srat, ISO 14496-12 §12.2.3.2): 4B version/flags + u32be sampling_rate.
+                  // FFmpeg mov_read_srat unconditionally overrides st->codecpar->sample_rate.
+                  if (cBodyStart + 8 > cBodyEnd) return false;
+                  const srat = u32be(b, cBodyStart + 4);
+                  if (srat < 1000 || srat > 384000) return false;
+                  track.hasAudioIndicators = true;
+                  track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, srat) : srat;
                 } else if (match4(b, cPos + 4, 0x65, 0x73, 0x64, 0x73)) {
                   if (!isMp4v) track.hasAudioIndicators = true;
                   // Reject duplicate `esds` boxes inside the same sample entry fail-closed so a

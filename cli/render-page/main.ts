@@ -1152,6 +1152,9 @@ const orbitOf = (hap: Hap) => {
  * from --max-polyphony or setMaxPolyphony() is applied here against the
  * voices actually sounding at each onset.
  */
+/** Internal safety ceiling on simultaneous voices during offline CLI rendering when user polyphony is unset. */
+const MAX_OFFLINE_RENDER_POLYPHONY = 512;
+
 async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { scheduled: number; stolen: number; skipped: number }> {
   _reseed?.(o.seed);
   const duration = o.seconds + o.tail;
@@ -1207,6 +1210,8 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   for (let oi = 0; oi < sortedOrbits.length; oi++) controller?.getOrbit(sortedOrbits[oi], [0, 1]);
   const active: Array<{ end: number; handle: { node?: { gain?: AudioParam }; stop?: (t: number) => void } }> = [];
   let next = 0;
+  const effectiveMaxPolyphony = o.maxPolyphony ?? MAX_OFFLINE_RENDER_POLYPHONY;
+  const trackStolen = o.maxPolyphony !== undefined;
   let stolen = 0;
   let skipped = 0;
   const schedule = async (until: number) => {
@@ -1223,9 +1228,9 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
       // Each voice draws from its own random stream (seed, voice index), so voices that use
       // randomness (noise, crackle) do not depend on how async work interleaves.
       _reseed?.(_MathImul(o.seed + 1, 0x9e3779b1) ^ _MathImul(index, 0x85ebca6b));
-      if (o.maxPolyphony) {
+      if (effectiveMaxPolyphony > 0) {
         for (let i = active.length - 1; i >= 0; i--) if (active[i].end <= onset) _ReflectApply(_arraySplice, active, [i, 1]);
-        while (active.length >= o.maxPolyphony) {
+        while (active.length >= effectiveMaxPolyphony) {
           const victim = _ReflectApply(_arrayShift, active, []) as (typeof active)[number];
           const gain = victim.handle.node?.gain;
           try {
@@ -1235,11 +1240,11 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
           } catch {
             /* already stopped */
           }
-          stolen++;
+          if (trackStolen) stolen++;
         }
       }
       const captured: unknown[] = [];
-      if (o.maxPolyphony) {
+      if (effectiveMaxPolyphony > 0) {
         activeVoiceHandleCapture = captured;
       }
       const rawVoiceDur = hap.duration.valueOf() / o.tempo;
@@ -1261,7 +1266,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
       } finally {
         activeVoiceHandleCapture = null;
       }
-      if (o.maxPolyphony) {
+      if (effectiveMaxPolyphony > 0) {
         _ReflectApply(_arrayReverse, captured, []);
         const handle = _ReflectApply(_arrayFind, captured, [(c: unknown) => c && typeof c === "object" && ("node" in c || "stop" in c)]) as
           | ((typeof active)[number]["handle"] & {

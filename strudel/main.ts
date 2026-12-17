@@ -58,6 +58,9 @@ const _setInterval = setInterval.bind(globalThis);
 const _clearInterval = clearInterval.bind(globalThis);
 const _requestAnimationFrame = typeof requestAnimationFrame === "function" ? requestAnimationFrame.bind(globalThis) : null;
 const _cancelAnimationFrame = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame.bind(globalThis) : null;
+const _ArrayPush = Array.prototype.push;
+const _ArrayIndexOf = Array.prototype.indexOf;
+const _ArraySplice = Array.prototype.splice;
 const _Set = Set;
 const _SetAdd = Set.prototype.add;
 const _SetHas = Set.prototype.has;
@@ -500,9 +503,9 @@ function guardLivePattern(pattern: Pattern): Pattern {
           const startNum = _Number(start);
           const endNum = _Number(end);
           const sliceSpan = _isFinite(startNum) && _isFinite(endNum) && endNum > startNum ? endNum - startNum : 0;
-          // Bound per-tick onset density proportional to slice length so a dense cycle-1 explosion
-          // trips BEFORE its first tick can hand thousands of voices to superdough.
-          const maxTickOnsets = _MathMin(MAX_STRUDEL_CYCLE_EVENTS, _MathMax(256, _MathCeil(sliceSpan * MAX_STRUDEL_CYCLE_EVENTS * 1.5)));
+          // Bound per-tick onset density proportional to slice length (and hard-cap at 512) so a dense
+          // high-CPS tick cannot flood superdough before synchronous voice admission runs.
+          const maxTickOnsets = _MathMin(512, _MathMax(256, _MathCeil(sliceSpan * MAX_STRUDEL_CYCLE_EVENTS * 1.5)));
           if (!onsetTracker.recordTick(startNum, haps, maxTickOnsets, endNum)) {
             return trip(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
           }
@@ -547,6 +550,111 @@ const origPatternAnalyze = (StrudelPatternCtor?.prototype as { analyze?: (id: nu
 const MAX_STRUDEL_POLYPHONY = 256;
 const DEFAULT_STRUDEL_POLYPHONY = 128;
 const MAX_STRUDEL_LOADER_CALLS_PER_EVAL = 64;
+
+type TrackedLiveVoiceHandle = {
+  node?: { gain?: { linearRampToValueAtTime?: (v: number, t: number) => void } };
+  stop?: (t: number) => void;
+};
+type TrackedLiveVoiceSlot = {
+  epoch: number;
+  endTime: number;
+  handle: TrackedLiveVoiceHandle | null;
+  stolen: boolean;
+};
+const trackedLiveVoices: TrackedLiveVoiceSlot[] = [];
+
+function stopTrackedVoiceHandle(handle: TrackedLiveVoiceHandle | null, atTime: number): void {
+  if (!handle) return;
+  try {
+    handle.node?.gain?.linearRampToValueAtTime?.(0, atTime);
+  } catch {
+    /* ignore */
+  }
+  try {
+    handle.stop?.(atTime);
+  } catch {
+    /* ignore */
+  }
+}
+
+function clearTrackedLiveVoices(): void {
+  const now = hostAudioContext ? hostAudioContext.currentTime : 0;
+  for (let i = 0; i < trackedLiveVoices.length; i++) {
+    trackedLiveVoices[i].stolen = true;
+    stopTrackedVoiceHandle(trackedLiveVoices[i].handle, now + 0.05);
+  }
+  trackedLiveVoices.length = 0;
+}
+
+/**
+ * Synchronous voice admission guard invoked before Superdough's `onTrigger`:
+ * closes the `superdough()` microtask race where hundreds/thousands of haps dispatched in the
+ * same `Cyclist` tick all observe a stale pre-`await` `activeSoundSources.size` and bypass `maxPolyphony`.
+ */
+function admitLiveVoiceTrigger(t: unknown, safeVal: unknown) {
+  if (frameStopped) return false;
+  const now = hostAudioContext ? hostAudioContext.currentTime : 0;
+  const startT = typeof t === "number" && _isFinite(t) ? t : now;
+  const pruneT = _MathMax(now, startT);
+  for (let i = trackedLiveVoices.length - 1; i >= 0; i--) {
+    if (trackedLiveVoices[i].endTime <= pruneT) {
+      _ReflectApply(_ArraySplice, trackedLiveVoices, [i, 1]);
+    }
+  }
+  // Steal already-resolved older voices when at polyphony capacity; if `currentMaxPolyphony`
+  // voices are already in-flight synchronously in this tick, drop the excess voice before
+  // allocating any Web Audio nodes.
+  let stealIdx = 0;
+  while (trackedLiveVoices.length >= currentMaxPolyphony && stealIdx < trackedLiveVoices.length) {
+    const candidate = trackedLiveVoices[stealIdx];
+    if (candidate.handle !== null) {
+      _ReflectApply(_ArraySplice, trackedLiveVoices, [stealIdx, 1]);
+      candidate.stolen = true;
+      stopTrackedVoiceHandle(candidate.handle, startT + 0.25);
+    } else {
+      stealIdx++;
+    }
+  }
+  if (trackedLiveVoices.length >= currentMaxPolyphony) {
+    return false;
+  }
+  const valRec = safeVal && typeof safeVal === "object" ? (safeVal as Record<string, unknown>) : null;
+  const numOpt = (k: string, fb: number): number => {
+    const raw = valRec?.[k];
+    if (raw === undefined || raw === null) return fb;
+    const n = _Number(raw);
+    return _isFinite(n) && n >= 0 ? _MathMin(MAX_STRUDEL_VOICE_DURATION_SECONDS, n) : fb;
+  };
+  const dur = numOpt("duration", 0.5);
+  const envSpan = numOpt("attack", 0) + numOpt("hold", 0) + numOpt("decay", 0);
+  const rel = numOpt("release", 0.1) + numOpt("FXrelease", 0);
+  const slot: TrackedLiveVoiceSlot = {
+    epoch: evalEpoch,
+    endTime: startT + _MathMax(dur, envSpan) + rel + 0.05,
+    handle: null,
+    stolen: false,
+  };
+  _ReflectApply(_ArrayPush, trackedLiveVoices, [slot]);
+  const removeSlot = () => {
+    const idx = _ReflectApply(_ArrayIndexOf, trackedLiveVoices, [slot]) as number;
+    if (idx >= 0) _ReflectApply(_ArraySplice, trackedLiveVoices, [idx, 1]);
+  };
+  return {
+    onHandle(handle: unknown) {
+      const h = handle && typeof handle === "object" ? (handle as TrackedLiveVoiceHandle) : null;
+      if (slot.stolen || frameStopped || slot.epoch !== evalEpoch) {
+        removeSlot();
+        const curNow = hostAudioContext ? hostAudioContext.currentTime : 0;
+        stopTrackedVoiceHandle(h, curNow + 0.05);
+        return;
+      }
+      slot.handle = h;
+    },
+    onDone() {
+      removeSlot();
+    },
+  };
+}
 
 let capturedSoundMap: SuperdoughSoundMapLike | null = null;
 let capturedSetMaxPolyphony: ((x: number) => unknown) | null = null;
@@ -699,6 +807,7 @@ function clearEvalEffects(mode: "all" | "prior-only" = "all"): void {
   if (mode === "all") {
     settlingEvalEpoch = null;
     evalEpoch++;
+    clearTrackedLiveVoices();
   } else {
     // `stop` arrived while an async evaluation is settling: allow already-pending `setTimeout`s
     // from `activeEvalEpoch` to fire once so `await new Promise(r => setTimeout(r, ...))` settles
@@ -1025,7 +1134,11 @@ const initialization = initializationRaw.then(async (repl) => {
     extraSealedProtos: [TimeSpan?.prototype],
     lockScopeGlobals: true,
   });
-  hardenSuperdoughSoundMap(capturedSoundMap, { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap });
+  hardenSuperdoughSoundMap(capturedSoundMap, {
+    allowMeterAnalyze: true,
+    getSoundMap: () => capturedSoundMap,
+    beforeVoiceTrigger: admitLiveVoiceTrigger,
+  });
   captureStrudelSoundMapBaseline(capturedSoundMap);
   // Activate untrusted listener restrictions and epoch-scoped timers AFTER initStrudel() so
   // Capture the host AudioContext before activating untrusted listener/AudioContext tracking so

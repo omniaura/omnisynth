@@ -12547,7 +12547,7 @@ test("Pass 47: MP4 traf/meta/VisualSampleEntry clamping, hyphenless webkit-* CSS
 
   // 7. Source wiring verification across electron/main.ts, electron/providers.ts, electron/ditto.ts, cli/ditto.ts.
   const mainSrc = readFileSync(resolve(process.cwd(), "electron", "main.ts"), "utf8");
-  assert.match(mainSrc, /const defaultUserData = join\(app\.getPath\("appData"\), "OmniSynth"\);/);
+  assert.match(mainSrc, /const defaultUserData = resolveTrustedDefaultUserDataDir\(\{ appDataPath: app\.getPath\("appData"\) \}\);/);
   assert.match(mainSrc, /const launchServicesManaged = isLaunchServicesManagedProcess\(\);/);
   assert.match(mainSrc, /if \(app\.isPackaged\) app\.commandLine\.removeSwitch\("user-data-dir"\);/);
   assert.match(mainSrc, /else if \(app\.isPackaged\) app\.setPath\("userData", defaultUserData\);/);
@@ -13484,4 +13484,296 @@ test("Pass 49: MP4 stsd framing/hdlr/elst & Ogg Opus continuation parsers, UTF-8
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("Pass 50: MP4 wfex/out-of-stsd codec boxes & srat resampling, SecureContext sandbox APIs, packaged CLI LaunchServices/TLS-env/Chromium switches, and canonical defaultUserData", async () => {
+  const {
+    DANGEROUS_PACKAGED_CHROMIUM_SWITCHES,
+    FATAL_PACKAGED_CHROMIUM_SWITCHES,
+    findFatalPackagedChromiumSwitches,
+    findFatalPackagedEnvVars,
+    isBlockedPackagedCliLaunch,
+    resolveTrustedDefaultUserDataDir,
+    SCRUBBED_PACKAGED_ENV_VARS,
+  } = await import("../../electron/ipc-guard.ts");
+
+  const u32 = (n: number) => Buffer.from([(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]);
+  const box = (type: string, ...parts: Buffer[]) => {
+    const body = Buffer.concat(parts);
+    return Buffer.concat([u32(8 + body.length), Buffer.from(type, "ascii"), body]);
+  };
+  const fullBox = (type: string, verFlags: number, ...parts: Buffer[]) => box(type, u32(verFlags), ...parts);
+  const ftyp = box("ftyp", Buffer.from("isom\x00\x00\x02\x00isommp41", "latin1"));
+  const mvhd = fullBox("mvhd", 0, Buffer.alloc(8), u32(1000), u32(1000), Buffer.alloc(80));
+  const mdhd = fullBox("mdhd", 0, Buffer.alloc(8), u32(48000), u32(48000), Buffer.alloc(4));
+  const hdlr = (h: string) => fullBox("hdlr", 0, Buffer.alloc(4), Buffer.from(h, "ascii"), Buffer.alloc(13));
+  const stts = fullBox("stts", 0, u32(1), u32(100), u32(1024));
+  const stsc = fullBox("stsc", 0, u32(1), u32(1), u32(100), u32(1));
+  const stsz = fullBox("stsz", 0, u32(72), u32(100));
+  const stco = fullBox("stco", 0, u32(1), u32(4096));
+  const visualHeader = () => {
+    const buf = Buffer.alloc(78);
+    buf.writeUInt16BE(1, 6);
+    buf.writeUInt16BE(640, 24);
+    buf.writeUInt16BE(480, 26);
+    return buf;
+  };
+  const sowtHeader = (ch = 2, sr = 48000) =>
+    Buffer.from([
+      0, 0, 0, 0, 0, 0, 0, 1,
+      0, 0, 0, 0, 0, 0, 0, 0,
+      (ch >>> 8) & 0xff, ch & 0xff, 0, 16, 0, 0, 0, 0,
+      (sr >>> 8) & 0xff, sr & 0xff, 0, 0,
+    ]);
+  // WAVEFORMATEX payload (tag=0x0055 MP3, ch=2, sr=8000)
+  const wfexBox = box(
+    "wfex",
+    Buffer.from([
+      0x55, 0x00, 0x02, 0x00, 0x40, 0x1f, 0x00, 0x00,
+      0x00, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+      0x00, 0x00,
+    ]),
+  );
+  const audioEsdsMp3 = fullBox(
+    "esds",
+    0,
+    Buffer.from([0x03, 0x10, 0x00, 0x01, 0x00, 0x04, 0x08, 0x6b, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x01, 0x02]),
+  );
+  const benignSounStsd = fullBox("stsd", 0, u32(1), box("sowt", sowtHeader(1, 48000)));
+  const benignSounTrak = box(
+    "trak",
+    box(
+      "mdia",
+      mdhd,
+      hdlr("soun"),
+      box("minf", box("stbl", benignSounStsd, fullBox("stts", 0, u32(1), u32(16), u32(1)), fullBox("stsc", 0, u32(1), u32(1), u32(16), u32(1)), fullBox("stsz", 0, u32(2), u32(16)), stco)),
+    ),
+  );
+
+  // 1a. MP4 wfex inside VisualSampleEntry (+86), AudioSampleEntry, and stbl must all fail closed.
+  const videWfexMp4 = Buffer.concat([
+    ftyp,
+    box("moov", mvhd, box("trak", box("mdia", mdhd, hdlr("vide"), box("minf", box("stbl", fullBox("stsd", 0, u32(1), box("avc1", visualHeader(), wfexBox)), stts, stsc, stsz, stco)))), benignSounTrak),
+  ]);
+  assert.equal(estimateEncodedAudioSamples(videWfexMp4, 32_000_000, 48000).ok, false, "vide + avc1 + wfex must be rejected");
+
+  const sounWfexStsdMp4 = Buffer.concat([
+    ftyp,
+    box("moov", mvhd, box("trak", box("mdia", mdhd, hdlr("soun"), box("minf", box("stbl", fullBox("stsd", 0, u32(1), box("sowt", sowtHeader(2, 48000), wfexBox)), stts, stsc, stsz, stco))))),
+  ]);
+  assert.equal(estimateEncodedAudioSamples(sounWfexStsdMp4, 32_000_000, 48000).ok, false, "soun + sowt + wfex in stsd must be rejected");
+
+  const sounWfexStblMp4 = Buffer.concat([
+    ftyp,
+    box("moov", mvhd, box("trak", box("mdia", mdhd, hdlr("soun"), box("minf", box("stbl", benignSounStsd, wfexBox, stts, stsc, stsz, stco))))),
+  ]);
+  assert.equal(estimateEncodedAudioSamples(sounWfexStblMp4, 32_000_000, 48000).ok, false, "wfex in stbl must be rejected");
+
+  // 1b. Codec descriptor / config boxes (esds, dOps, dfLa, alac, dac3, dec3, glbl, pcmC, srat) outside stsd must fail closed.
+  for (const [label, extraBox] of [
+    ["esds", audioEsdsMp3],
+    ["dOps", box("dOps", Buffer.alloc(11))],
+    ["dfLa", fullBox("dfLa", 0, Buffer.alloc(38))],
+    ["alac", fullBox("alac", 0, Buffer.alloc(24))],
+    ["dac3", box("dac3", Buffer.alloc(3))],
+    ["dec3", box("dec3", Buffer.alloc(4))],
+    ["glbl", box("glbl", Buffer.alloc(8))],
+    ["pcmC", fullBox("pcmC", 0, Buffer.from([0x01, 0x10]))],
+    ["srat", fullBox("srat", 0, u32(3000))],
+  ] as const) {
+    const outOfStsdMp4 = Buffer.concat([
+      ftyp,
+      box("moov", mvhd, box("trak", box("mdia", mdhd, hdlr("soun"), box("minf", box("stbl", benignSounStsd, extraBox, stts, stsc, stsz, stco))))),
+    ]);
+    assert.equal(estimateEncodedAudioSamples(outOfStsdMp4, 32_000_000, 48000).ok, false, `${label} placed in stbl outside stsd must be rejected`);
+  }
+
+  // 1c. srat inside AudioSampleEntry applies resampling amplification and rejects invalid/out-of-range rates; srat in VisualSampleEntry fails closed.
+  const makeSowtWithSrat = (sratHz: number, chunkCount: number, samplesPerChunk: number) => {
+    const offsets: Buffer[] = [];
+    for (let i = 0; i < chunkCount; i++) offsets.push(u32(4096));
+    const stcoMany = fullBox("stco", 0, u32(chunkCount), ...offsets);
+    const stscMany = fullBox("stsc", 0, u32(1), u32(1), u32(samplesPerChunk), u32(1));
+    const totalFrames = chunkCount * samplesPerChunk;
+    const sttsMany = fullBox("stts", 0, u32(1), u32(totalFrames), u32(1));
+    const stszMany = fullBox("stsz", 0, u32(4), u32(totalFrames));
+    return Buffer.concat([
+      ftyp,
+      box(
+        "moov",
+        mvhd,
+        box(
+          "trak",
+          box(
+            "mdia",
+            mdhd,
+            hdlr("soun"),
+            box("minf", box("stbl", fullBox("stsd", 0, u32(1), box("sowt", sowtHeader(2, 48000), fullBox("srat", 0, u32(sratHz)))), sttsMany, stscMany, stszMany, stcoMany)),
+          ),
+        ),
+      ),
+    ]);
+  };
+  const sratSmall = estimateEncodedAudioSamples(makeSowtWithSrat(3000, 1, 1000), 32_000_000, 48000);
+  assert.equal(sratSmall.ok, true);
+  if (sratSmall.ok) {
+    assert.ok(sratSmall.samples >= 32_000, `srat=3000 on 1000 stereo frames must account for 16x resampling (got ${sratSmall.samples})`);
+  }
+  const sratBlowup = estimateEncodedAudioSamples(makeSowtWithSrat(3000, 1500, 1000), 32_000_000, 48000);
+  assert.equal(sratBlowup.ok, false, "srat=3000 amplifying 1.5M stereo frames to 48M resampled samples must exceed 32M budget");
+  assert.equal(estimateEncodedAudioSamples(makeSowtWithSrat(100, 1, 100), 32_000_000, 48000).ok, false, "srat < 1000 Hz must be rejected");
+  assert.equal(estimateEncodedAudioSamples(makeSowtWithSrat(500_000, 1, 100), 32_000_000, 48000).ok, false, "srat > 384000 Hz must be rejected");
+  const videSratMp4 = Buffer.concat([
+    ftyp,
+    box("moov", mvhd, box("trak", box("mdia", mdhd, hdlr("vide"), box("minf", box("stbl", fullBox("stsd", 0, u32(1), box("avc1", visualHeader(), fullBox("srat", 0, u32(3000)))), stts, stsc, stsz, stco)))), benignSounTrak),
+  ]);
+  assert.equal(estimateEncodedAudioSamples(videSratMp4, 32_000_000, 48000).ok, false, "vide + srat must be rejected");
+
+  // 2. SecureContext sandbox APIs blocked across shared/frame-sandbox.ts and cli/browser.ts initScript().
+  for (const key of [
+    "documentPictureInPicture",
+    "DocumentPictureInPicture",
+    "queryLocalFonts",
+    "getScreenDetails",
+    "PressureObserver",
+    "FileSystemObserver",
+  ]) {
+    assert.ok(DEFAULT_BLOCKED_GLOBALS.includes(key), `Expected ${key} in DEFAULT_BLOCKED_GLOBALS`);
+  }
+  const cliInit = initScript(1);
+  assert.match(cliInit, /HTMLMediaElement\.prototype,\s*"setSinkId"/);
+  assert.match(cliInit, /AudioContext\.prototype,\s*"setSinkId"/);
+  const childScript = `
+    import assert from "node:assert/strict";
+    import { installUntrustedFrameSandbox } from ${JSON.stringify(pathToFileURL(resolve(process.cwd(), "shared", "frame-sandbox.ts")).href)};
+    globalThis.documentPictureInPicture = { requestWindow() { return {}; } };
+    globalThis.DocumentPictureInPicture = class {};
+    globalThis.queryLocalFonts = async () => [];
+    globalThis.getScreenDetails = async () => ({});
+    globalThis.PressureObserver = class {};
+    globalThis.FileSystemObserver = class {};
+    class FakeMedia { captureStream() {} setSinkId() {} get remote() { return {}; } }
+    class FakeAudioCtx { createMediaStreamDestination() {} createMediaStreamSource() {} createMediaStreamTrackSource() {} setSinkId() {} }
+    globalThis.HTMLMediaElement = FakeMedia;
+    globalThis.AudioContext = FakeAudioCtx;
+    installUntrustedFrameSandbox({ label: "Pass50Frame" });
+    for (const k of ["documentPictureInPicture", "DocumentPictureInPicture", "queryLocalFonts", "getScreenDetails", "PressureObserver", "FileSystemObserver"]) {
+      assert.equal(globalThis[k], undefined, k + " must be disabled");
+    }
+    assert.throws(() => new FakeMedia().setSinkId("dev"), /disabled in Pass50Frame/);
+    assert.throws(() => new FakeAudioCtx().setSinkId("dev"), /disabled in Pass50Frame/);
+    console.log("PASS50_SANDBOX_OK");
+  `;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", childScript], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(child.status, 0, `Pass 50 sandbox child test failed:\n${child.stderr}`);
+  assert.match(child.stdout, /PASS50_SANDBOX_OK/);
+
+  // 3. Bundled CLI LaunchServices TCC guard.
+  assert.equal(isBlockedPackagedCliLaunch({ isPackaged: true, cliMode: true, platform: "darwin", ppid: 1 }), true);
+  assert.equal(isBlockedPackagedCliLaunch({ isPackaged: true, cliMode: true, platform: "darwin", ppid: 4242 }), false);
+  assert.equal(isBlockedPackagedCliLaunch({ isPackaged: false, cliMode: true, platform: "darwin", ppid: 1 }), false);
+  assert.equal(isBlockedPackagedCliLaunch({ isPackaged: true, cliMode: false, platform: "darwin", ppid: 1 }), false);
+  assert.equal(isBlockedPackagedCliLaunch({ isPackaged: true, cliMode: true, platform: "linux", ppid: 1 }), false);
+
+  // 4. Packaged TLS / proxy / keylog env var detection & bundled CLI launcher scrubbing.
+  assert.deepEqual(findFatalPackagedEnvVars({}), []);
+  assert.deepEqual(findFatalPackagedEnvVars({ NODE_TLS_REJECT_UNAUTHORIZED: "1", NODE_USE_ENV_PROXY: "0" }), []);
+  assert.deepEqual(
+    findFatalPackagedEnvVars({
+      NODE_TLS_REJECT_UNAUTHORIZED: "0",
+      NODE_EXTRA_CA_CERTS: "/tmp/rogue.pem",
+      NODE_USE_ENV_PROXY: "1",
+      SSLKEYLOGFILE: "/tmp/keys.log",
+    }),
+    ["NODE_TLS_REJECT_UNAUTHORIZED", "NODE_EXTRA_CA_CERTS", "NODE_USE_ENV_PROXY", "SSLKEYLOGFILE"],
+  );
+  for (const k of ["CHROME_LOG_FILE", "ELECTRON_ENABLE_LOGGING", "ELECTRON_LOG_FILE", "ELECTRON_NO_ASAR"]) {
+    assert.ok(SCRUBBED_PACKAGED_ENV_VARS.includes(k), `Expected ${k} in SCRUBBED_PACKAGED_ENV_VARS`);
+  }
+  const launcherSrc = readFileSync(resolve(process.cwd(), "build", "bin", "omnisynth"), "utf8");
+  for (const k of [
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_USE_ENV_PROXY",
+    "SSLKEYLOGFILE",
+    "CHROME_LOG_FILE",
+    "ELECTRON_ENABLE_LOGGING",
+    "ELECTRON_LOG_FILE",
+    "ELECTRON_NO_ASAR",
+  ]) {
+    assert.ok(launcherSrc.includes(k), `build/bin/omnisynth must unset ${k}`);
+  }
+
+  // 5. Expanded fatal packaged Chromium switches (and allow-file-access-from-files remains permitted).
+  for (const sw of [
+    "single-process",
+    "in-process-gpu",
+    "no-zygote",
+    "zygote-cmd-prefix",
+    "ssl-key-log-file",
+    "trace-startup",
+    "trace-startup-file",
+    "trace-to-file",
+    "trace-config-file",
+    "crash-dumps-dir",
+    "remote-debugging-pipe",
+    "remote-debugging-address",
+    "auto-open-devtools-for-tabs",
+  ]) {
+    assert.ok(FATAL_PACKAGED_CHROMIUM_SWITCHES.includes(sw), `Expected ${sw} in FATAL_PACKAGED_CHROMIUM_SWITCHES`);
+    assert.ok(DANGEROUS_PACKAGED_CHROMIUM_SWITCHES.includes(sw), `Expected ${sw} in DANGEROUS_PACKAGED_CHROMIUM_SWITCHES`);
+  }
+  assert.equal(FATAL_PACKAGED_CHROMIUM_SWITCHES.includes("allow-file-access-from-files"), false);
+  assert.deepEqual(
+    findFatalPackagedChromiumSwitches(["/app/OmniSynth", "--single-process", "--ssl-key-log-file=/tmp/k.log", "--remote-debugging-pipe"]),
+    ["single-process", "ssl-key-log-file", "remote-debugging-pipe"],
+  );
+
+  // 6. Canonical defaultUserData resists XDG_CONFIG_HOME / HOME spoofing and protects both default profiles.
+  const linuxTrusted = resolveTrustedDefaultUserDataDir({
+    platform: "linux",
+    trustedHome: "/home/alice",
+    appDataPath: "/tmp/spoofed-xdg",
+  });
+  assert.equal(linuxTrusted, "/home/alice/.config/OmniSynth");
+  const macTrusted = resolveTrustedDefaultUserDataDir({
+    platform: "darwin",
+    trustedHome: "/Users/alice",
+    appDataPath: "/tmp/spoofed-appdata",
+  });
+  assert.equal(macTrusted, "/Users/alice/Library/Application Support/OmniSynth");
+  assert.equal(
+    isDisposableQaProfileDir("/home/alice/.config/OmniSynth", [linuxTrusted, "/tmp/spoofed-xdg/OmniSynth"], {
+      resolveReal: (p) => p,
+      hasSecretsFile: () => false,
+    }),
+    false,
+    "spoofed XDG_CONFIG_HOME must not allow OMNISYNTH_QA_USER_DATA_DIR to target the real ~/.config/OmniSynth profile",
+  );
+  assert.equal(
+    isDisposableQaProfileDir("/tmp/spoofed-xdg/OmniSynth", [linuxTrusted, "/tmp/spoofed-xdg/OmniSynth"], {
+      resolveReal: (p) => p,
+      hasSecretsFile: () => false,
+    }),
+    false,
+    "appData default profile must remain protected alongside trusted-home default profile",
+  );
+  assert.equal(
+    isDisposableQaProfileDir("/tmp/qa-isolated-profile", [linuxTrusted, "/tmp/spoofed-xdg/OmniSynth"], {
+      resolveReal: (p) => p,
+      hasSecretsFile: () => false,
+    }),
+    true,
+  );
+
+  // 7. formatGenerateConsent explicitly surfaces hidden character count on truncated prompts.
+  const longConsent = formatGenerateConsent({ prompt: "Make a chill beat " + "x".repeat(400) }, "deep link", false);
+  assert.match(longConsent, /… \(418 chars total\) \[118 chars not shown\]/);
+
+  // 8. electron/main.ts wires all Pass 50 startup guards.
+  const mainSrc = readFileSync(resolve(process.cwd(), "electron", "main.ts"), "utf8");
+  assert.match(mainSrc, /isBlockedPackagedCliLaunch\(\{ isPackaged: app\.isPackaged, cliMode \}\)/);
+  assert.match(mainSrc, /findFatalPackagedEnvVars\(process\.env\)/);
+  assert.match(mainSrc, /for \(const key of SCRUBBED_PACKAGED_ENV_VARS\)/);
+  assert.match(mainSrc, /resolveTrustedDefaultUserDataDir\(\{ appDataPath: app\.getPath\("appData"\) \}\)/);
 });

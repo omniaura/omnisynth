@@ -130,12 +130,15 @@ await withCleanup(async () => {
       assert.equal((inspectProbe.stderr || "").includes("Debugger listening on"), false, `${inspectFlag} must not start a V8 Inspector in packaged OmniSynth`);
       assert.equal(inspectProbe.stdout.trim(), pkg.version, `${inspectFlag} must not divert or pause packaged OmniSynth`);
     }
-    // Disallowed child-process / sandbox-bypass Chromium switches must fail closed immediately.
+    // Disallowed child-process / sandbox-bypass / keylog Chromium switches must fail closed immediately.
     const launcherMarker = join(root, "chromium-cmd-prefix-probe.txt");
+    const keylogMarker = join(root, "ssl-keylog-probe.txt");
     for (const badSwitch of [
       `--utility-cmd-prefix=/usr/bin/touch ${launcherMarker}`,
       "--disable-web-security",
       "--no-sandbox",
+      "--single-process",
+      `--ssl-key-log-file=${keylogMarker}`,
     ]) {
       const badProbe = spawnSync(appBinary, [badSwitch, "--omnisynth-cli", "--version"], {
         encoding: "utf8",
@@ -145,6 +148,29 @@ await withCleanup(async () => {
       assert.notEqual(badProbe.status, 0, `Packaged OmniSynth must reject disallowed switch ${badSwitch}`);
       assert.match(badProbe.stderr || "", /refusing disallowed Chromium switch/, `Expected disallowed-switch rejection for ${badSwitch}`);
       assert.equal(existsSync(launcherMarker), false, `Disallowed switch ${badSwitch} must not execute child launcher commands`);
+      assert.equal(existsSync(keylogMarker), false, `Disallowed switch ${badSwitch} must not create keylog files`);
+    }
+    // Disallowed TLS-downgrade / env-proxy / keylog environment variables must fail closed on direct binary launches
+    // and be stripped cleanly by the bundled CLI launcher.
+    for (const [envName, envVal] of [
+      ["NODE_TLS_REJECT_UNAUTHORIZED", "0"],
+      ["NODE_USE_ENV_PROXY", "1"],
+      ["SSLKEYLOGFILE", keylogMarker],
+    ]) {
+      const badEnvProbe = spawnSync(appBinary, ["--omnisynth-cli", "--version"], {
+        encoding: "utf8",
+        env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME ?? "/tmp", [envName]: envVal },
+        timeout: 30000,
+      });
+      assert.notEqual(badEnvProbe.status, 0, `Packaged OmniSynth must reject ${envName}`);
+      assert.match(badEnvProbe.stderr || "", /refusing disallowed TLS\/proxy environment variable/, `Expected env rejection for ${envName}`);
+      const launcherClean = spawnSync(launcher, ["--version"], {
+        encoding: "utf8",
+        env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME ?? "/tmp", [envName]: envVal },
+        timeout: 30000,
+      });
+      assert.equal(launcherClean.status, 0, `Bundled launcher must scrub ${envName} (stderr: ${launcherClean.stderr})`);
+      assert.equal(launcherClean.stdout.trim(), pkg.version);
     }
     if (signed) {
       run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", app]);

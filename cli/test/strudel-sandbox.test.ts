@@ -1,5 +1,7 @@
 // Unit tests for shared Strudel / Superdough / Soundfonts scope lockdown.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import {
@@ -2899,4 +2901,123 @@ test("Pass 48: phaserdepth valueOf() TOCTOU and wavetable/aliased-wt LFO worklet
   );
   const wtAliasedShapes = (wtAliasedHap.FX as Record<string, unknown>[]).filter((st) => st.shape !== undefined).length;
   assert.equal(wtAliasedShapes, 13, `aliased wavetable x_test (1) + wtrate (1) + warprate (1) must leave at most 13 FX worklets, got ${wtAliasedShapes}`);
+});
+
+test("Pass 50: Strudel caps 8x8 FM matrix edges & fm* params and enforces synchronous beforeVoiceTrigger polyphony admission", async () => {
+  const { MAX_STRUDEL_FM_MATRIX_EDGES } = await import("../../shared/strudel-sandbox.ts");
+  assert.equal(MAX_STRUDEL_FM_MATRIX_EDGES, 8);
+
+  // 1. 72-edge FM matrix hap is capped at MAX_STRUDEL_FM_MATRIX_EDGES (8), prioritizing standard serial chain.
+  const fmHap: Record<string, unknown> = {
+    s: "sine",
+    fmattack: 9999,
+    fmdecay2: 9999,
+    fmrelease3: 9999,
+    fmsustain: 42,
+    fmh: 99999,
+    fmwave: "crackle",
+    fmwave2: "sine",
+    fmwave3: "bogus",
+  };
+  for (let i = 1; i <= 8; i++) {
+    for (let j = 0; j <= 8; j++) {
+      const key = i === j + 1 ? (i === 1 ? "fmi" : `fmi${i}`) : `fmi${i}${j}`;
+      fmHap[key] = 5000;
+    }
+  }
+  const cleanFm = sanitizeStrudelHapValue(fmHap);
+  let activeEdges = 0;
+  for (let i = 1; i <= 8; i++) {
+    for (let j = 0; j <= 8; j++) {
+      const key = i === j + 1 ? (i === 1 ? "fmi" : `fmi${i}`) : `fmi${i}${j}`;
+      if (cleanFm[key] !== undefined) {
+        activeEdges++;
+        assert.equal(cleanFm[key], 1000, `${key} must be clamped to 1000`);
+      }
+    }
+  }
+  assert.equal(activeEdges, MAX_STRUDEL_FM_MATRIX_EDGES, `FM matrix must cap active edges at ${MAX_STRUDEL_FM_MATRIX_EDGES}, got ${activeEdges}`);
+  assert.equal(cleanFm.fmi, 1000, "serial fmi must be preserved");
+  assert.equal(cleanFm.fmi8, 1000, "serial fmi8 must be preserved");
+  assert.equal(cleanFm.fmi10, undefined, "cross-matrix excess edge must be stripped");
+  assert.equal(cleanFm.fmattack, 60);
+  assert.equal(cleanFm.fmdecay2, 60);
+  assert.equal(cleanFm.fmrelease3, 60);
+  assert.equal(cleanFm.fmsustain, 1);
+  assert.equal(cleanFm.fmh, 1000);
+  assert.equal(cleanFm.fmwave, undefined, "crackle must be stripped from fmwave");
+  assert.equal(cleanFm.fmwave2, "sine", "valid oscillator fmwave must be preserved");
+  assert.equal(cleanFm.fmwave3, undefined, "invalid fmwave must be stripped");
+
+  // 2. Synchronous beforeVoiceTrigger stops microtask-race bursts before await yields and releases slots on onended/rejection.
+  let triggered = 0;
+  let activeSlots = 0;
+  const maxSlots = 3;
+  const onEndedCallbacks: Array<() => void> = [];
+  const entries: Record<string, unknown> = Object.assign(Object.create(null), {
+    sine: {
+      data: { type: "synth" },
+      onTrigger: (_t: unknown, _val: unknown, onended: () => void) => {
+        triggered++;
+        onEndedCallbacks.push(onended);
+        return Promise.resolve({ node: {}, stop: () => {} });
+      },
+    },
+    failing: {
+      data: { type: "synth" },
+      onTrigger: () => Promise.reject(new Error("boom")),
+    },
+  });
+  let currentMap = entries;
+  const sm = {
+    get: () => currentMap,
+    set: (next: Record<string, unknown>) => {
+      currentMap = next;
+    },
+    setKey: (k: string, v: unknown) => {
+      currentMap[k] = v;
+    },
+  };
+  hardenSuperdoughSoundMap(sm, {
+    beforeVoiceTrigger: () => {
+      if (activeSlots >= maxSlots) return false;
+      activeSlots++;
+      return {
+        onDone: () => {
+          activeSlots--;
+        },
+      };
+    },
+  });
+  // Fire 10 simultaneous voices in the same tick before any Promise settles.
+  const wrappedSine = (sm.get().sine as { onTrigger: (t: number, v: Record<string, unknown>, onended: () => void, cps: number) => unknown }).onTrigger;
+  const results = Array.from({ length: 10 }, () => wrappedSine(0, { s: "sine" }, () => {}, 1));
+  assert.equal(triggered, 3, "only 3 simultaneous in-flight voices may enter onTrigger before await settles");
+  assert.equal(results.filter((r) => r === undefined).length, 7, "excess 7 burst voices must be skipped synchronously");
+  await Promise.all(results.filter(Boolean));
+  assert.equal(activeSlots, 3);
+  // Ending one voice frees a slot; a rejected async trigger also releases its slot cleanly.
+  onEndedCallbacks[0]();
+  assert.equal(activeSlots, 2);
+  const wrappedFailing = (sm.get().failing as { onTrigger: (t: number, v: Record<string, unknown>, onended: () => void, cps: number) => Promise<unknown> }).onTrigger;
+  await assert.rejects(() => wrappedFailing(0, { s: "failing" }, () => {}, 1), /boom/);
+  assert.equal(activeSlots, 2, "rejected onTrigger must release its reserved slot");
+
+  // Re-hardening without beforeVoiceTrigger (e.g. bank load) must preserve the registered admission guard.
+  hardenSuperdoughSoundMap(sm, {});
+  onEndedCallbacks[1]();
+  onEndedCallbacks[2]();
+  assert.equal(activeSlots, 0);
+  const wrappedSineAfter = (sm.get().sine as { onTrigger: (t: number, v: Record<string, unknown>, onended: () => void, cps: number) => unknown }).onTrigger;
+  const burst2 = Array.from({ length: 6 }, () => wrappedSineAfter(0, { s: "sine" }, () => {}, 1));
+  assert.equal(burst2.filter((r) => r === undefined).length, 3, "re-hardening must preserve beforeVoiceTrigger");
+  await Promise.all(burst2.filter(Boolean));
+
+  // 3. Static wiring verification in strudel/main.ts and cli/render-page/main.ts.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /beforeVoiceTrigger:\s*admitLiveVoiceTrigger/);
+  assert.match(strudelMainSrc, /const maxTickOnsets = _MathMin\(512,/);
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /const MAX_OFFLINE_RENDER_POLYPHONY = 512;/);
+  assert.match(renderPageSrc, /const effectiveMaxPolyphony = o\.maxPolyphony \?\? MAX_OFFLINE_RENDER_POLYPHONY;/);
 });

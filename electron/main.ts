@@ -24,10 +24,12 @@ import {
   fetchPinnedPublicHttps,
   FileTooLargeError,
   findFatalPackagedChromiumSwitches,
+  findFatalPackagedEnvVars,
   isAllowedDesktopFrameNavigation,
   isAllowedDesktopWindowOpen,
   isAllowedSecretProvider,
   isBlockedDesktopSessionRequest,
+  isBlockedPackagedCliLaunch,
   isDisposableQaProfileDir,
   isLaunchServicesManagedProcess,
   isLoopbackServiceUrl,
@@ -43,10 +45,12 @@ import {
   MAX_TOTAL_ATTACHMENT_BYTES,
   parseGenerateDeepLink,
   readRegularFileBounded,
+  resolveTrustedDefaultUserDataDir,
   resolveTrustedDevServerUrl,
   resolveTrustedQaPort,
   resolveTrustedUserHome,
   sanitizeSuggestedFilename,
+  SCRUBBED_PACKAGED_ENV_VARS,
   setQaCredentialsIsolated,
   shouldExposeQaDebugHandle,
   validateCustomBaseUrl,
@@ -63,6 +67,26 @@ const APP_URL_OPTS = { appIndexUrl: pathToFileURL(APP_INDEX_PATH).href, devUrl: 
 const CLI_FLAG = "--omnisynth-cli";
 const cliMode = process.argv.includes(CLI_FLAG);
 if (app.isPackaged || cliMode) {
+  // Refuse bundled CLI mode under macOS LaunchServices (ppid === 1), where OmniSynth.app would
+  // become its own macOS TCC responsible process for silent headless file reads/writes.
+  if (isBlockedPackagedCliLaunch({ isPackaged: app.isPackaged, cliMode })) {
+    process.stderr.write(
+      "omnisynth: refusing to run bundled CLI under LaunchServices; invoke Contents/Resources/bin/omnisynth directly.\n",
+    );
+    app.exit(1);
+  }
+  // Fail closed if TLS verification was downgraded, an untrusted CA was preloaded, Node env-proxy
+  // routing was forced, or TLS key logging was requested on a packaged or bundled-CLI launch.
+  const fatalEnvVars = findFatalPackagedEnvVars(process.env);
+  if (fatalEnvVars.length > 0) {
+    process.stderr.write(
+      `omnisynth: refusing disallowed TLS/proxy environment variable(s): ${fatalEnvVars.join(", ")}\n`,
+    );
+    app.exit(1);
+  }
+  for (const key of SCRUBBED_PACKAGED_ENV_VARS) {
+    delete process.env[key];
+  }
   // Reject child-process launcher, extension, V8, and sandbox/SOP-weakening Chromium flags
   // fail-closed before any browser/utility/renderer child process or profile state initializes.
   const fatalSwitches = findFatalPackagedChromiumSwitches(process.argv, app.commandLine);
@@ -80,16 +104,19 @@ if (app.isPackaged || cliMode) {
 // Keep the keychain service, Chromium profile and instance lock independent of
 // Ditto and of the Electron executable used during development.
 app.setName("OmniSynth");
-// Derive the canonical OS default profile path from `appData` rather than `app.getPath("userData")`
-// so a caller-supplied `--user-data-dir=/tmp/decoy` switch cannot spoof `defaultUserData` to bypass
-// `isDisposableQaProfileDir` or split `requestSingleInstanceLock()` in packaged builds.
-const defaultUserData = join(app.getPath("appData"), "OmniSynth");
+// Derive the canonical OS default profile path from `os.userInfo().homedir` (and also protect
+// `app.getPath("appData")`) so caller-supplied `--user-data-dir`, `XDG_CONFIG_HOME`, or `HOME`
+// cannot spoof `defaultUserData` to bypass `isDisposableQaProfileDir` or split `requestSingleInstanceLock()`.
+const appDataDefaultUserData = join(app.getPath("appData"), "OmniSynth");
+const defaultUserData = resolveTrustedDefaultUserDataDir({ appDataPath: app.getPath("appData") });
+const protectedDefaultUserDataDirs =
+  appDataDefaultUserData === defaultUserData ? [defaultUserData] : [defaultUserData, appDataDefaultUserData];
 const launchServicesManaged = isLaunchServicesManagedProcess();
 const rawQaUserData = process.env.OMNISYNTH_QA_USER_DATA_DIR;
 const qaConsentAllowed = Boolean(
   (!app.isPackaged || !launchServicesManaged) &&
   rawQaUserData &&
-  isDisposableQaProfileDir(rawQaUserData, defaultUserData),
+  isDisposableQaProfileDir(rawQaUserData, protectedDefaultUserDataDirs),
 );
 const qaUserData = qaConsentAllowed ? rawQaUserData!.trim() : undefined;
 if (qaConsentAllowed) setQaCredentialsIsolated(true);
@@ -130,7 +157,7 @@ if (cliMode) {
   app.dock?.hide();
   app.commandLine.appendSwitch("log-level", "3");
   // A separate profile so the CLI never contends with the running app's.
-  if (!qaUserData) app.setPath("userData", join(app.getPath("appData"), "OmniSynth", "cli-profile"));
+  if (!qaUserData) app.setPath("userData", join(defaultUserData, "cli-profile"));
   const args = extractBundledCliArgs(process.argv, process.env, CLI_FLAG);
   const entry = join(cliRoot, "cli", "omnisynth.mjs");
   import(pathToFileURL(entry).href)

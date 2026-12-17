@@ -202,6 +202,13 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "CompressionStream",
   "DecompressionStream",
   "FontFace",
+  // SecureContext PiP, local font/display enumeration, and compute/FS observers
+  "documentPictureInPicture",
+  "DocumentPictureInPicture",
+  "queryLocalFonts",
+  "getScreenDetails",
+  "PressureObserver",
+  "FileSystemObserver",
 ];
 
 /**
@@ -920,6 +927,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   }
   if (typeof HTMLMediaElement !== "undefined") {
     disableMethod(HTMLMediaElement.prototype, "captureStream", "HTMLMediaElement.captureStream");
+    disableMethod(HTMLMediaElement.prototype, "setSinkId", "HTMLMediaElement.setSinkId");
     const remoteDesc = _ObjectGetOwnPropertyDescriptor(HTMLMediaElement.prototype, "remote");
     if (remoteDesc && remoteDesc.configurable !== false) {
       _ObjectDefineProperty(HTMLMediaElement.prototype, "remote", {
@@ -935,6 +943,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     disableMethod(AudioContext.prototype, "createMediaStreamDestination", "AudioContext.createMediaStreamDestination");
     disableMethod(AudioContext.prototype, "createMediaStreamSource", "AudioContext.createMediaStreamSource");
     disableMethod(AudioContext.prototype, "createMediaStreamTrackSource", "AudioContext.createMediaStreamTrackSource");
+    disableMethod(AudioContext.prototype, "setSinkId", "AudioContext.setSinkId");
   }
   if (typeof FontFaceSet !== "undefined") {
     disableMethod(FontFaceSet.prototype, "add", "FontFaceSet.add");

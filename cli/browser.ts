@@ -530,6 +530,7 @@ export function initScript(seed: number): string {
   }
   if (typeof HTMLMediaElement !== "undefined") {
     lockDisabledMethod(HTMLMediaElement.prototype, "captureStream", "HTMLMediaElement.captureStream");
+    lockDisabledMethod(HTMLMediaElement.prototype, "setSinkId", "HTMLMediaElement.setSinkId");
     const remoteDesc = _getOwnProp(HTMLMediaElement.prototype, "remote");
     if (remoteDesc && remoteDesc.configurable !== false) {
       _defineProperty(HTMLMediaElement.prototype, "remote", {
@@ -543,6 +544,7 @@ export function initScript(seed: number): string {
     lockDisabledMethod(AudioContext.prototype, "createMediaStreamDestination", "AudioContext.createMediaStreamDestination");
     lockDisabledMethod(AudioContext.prototype, "createMediaStreamSource", "AudioContext.createMediaStreamSource");
     lockDisabledMethod(AudioContext.prototype, "createMediaStreamTrackSource", "AudioContext.createMediaStreamTrackSource");
+    lockDisabledMethod(AudioContext.prototype, "setSinkId", "AudioContext.setSinkId");
   }
   if (typeof FontFaceSet !== "undefined") {
     lockDisabledMethod(FontFaceSet.prototype, "add", "FontFaceSet.add");

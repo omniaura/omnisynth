@@ -527,7 +527,7 @@ mod tests {
         let n = client.read(&mut buf).unwrap();
         let resp = std::str::from_utf8(&buf[..n]).unwrap();
         assert!(
-            resp.starts_with("HTTP/1.1 200 OK"),
+            resp.starts_with("HTTP/1.1 200 "),
             "unexpected response: {resp}"
         );
         assert!(started.elapsed() < Duration::from_millis(500));

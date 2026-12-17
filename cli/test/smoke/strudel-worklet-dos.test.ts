@@ -14,6 +14,20 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
   const runStrudel = (opts: Record<string, unknown>) => invokeRender<RenderRes>(host.page, "renderStrudel", opts);
   const runTone = (opts: Record<string, unknown>) => invokeRender<RenderRes>(host.page, "renderTone", opts);
   try {
+    // 0. Whitespace-padded SVG Blobs (>32B and >4096B) are rejected in real Chromium for both Blob and Response.blob().
+    const svgBlobBlocked = await host.page.evaluate(async () => {
+      const evilSvg = '<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA//8AAP//"/></svg>';
+      let svgBlocked = 0;
+      for (const pad of [64, 5000]) {
+        const text = " ".repeat(pad) + evilSvg;
+        try { URL.createObjectURL(new Blob([text], { type: "text/plain" })); } catch { svgBlocked++; }
+        const rb = await new Response(text, { headers: { "content-type": "text/plain" } }).blob();
+        try { URL.createObjectURL(rb); } catch { svgBlocked++; }
+      }
+      return svgBlocked;
+    });
+    assert.equal(svgBlobBlocked, 4, "whitespace-padded SVG Blobs must be blocked in both Blob and Response.blob()");
+
     // 1. Dynamic worklet & persistent default mutator globals and Pattern.prototype methods are locked.
     await runCheck({ code: "s('sine')", cycles: 1, banks: [] });
     const locked = await host.page.evaluate(() => {
@@ -578,24 +592,29 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
       banks: [],
     });
     assert.equal(renderApiBlocked.error, null, `sealed render API sync check failed: ${renderApiBlocked.error ?? ""}`);
-    const asyncApiBlocked = await host.page.evaluate(async () => {
+    const asyncApiBlocked = await host.page.evaluate(() => {
       let blocked = 0;
       try { window.omnisynthRender.renderTone({ id: "pwn", song: {} as never, seconds: 100, sampleRate: 48000, seed: 1 }); } catch { blocked++; }
       try { window.omnisynthRender.check({ code: "s('sine')", cycles: 1 }); } catch { blocked++; }
       try { window.omnisynthRender.invoke("forged", "toneInstruments", []); } catch { blocked++; }
-      // Also verify whitespace-padded SVG Blobs (>32B and >4096B) are rejected in real Chromium for both Blob and Response.blob().
-      const evilSvg = '<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA//8AAP//"/></svg>';
-      let svgBlocked = 0;
-      for (const pad of [64, 5000]) {
-        const text = " ".repeat(pad) + evilSvg;
-        try { URL.createObjectURL(new Blob([text], { type: "text/plain" })); } catch { svgBlocked++; }
-        const rb = await new Response(text, { headers: { "content-type": "text/plain" } }).blob();
-        try { URL.createObjectURL(rb); } catch { svgBlocked++; }
+      let stoppedStreamBlocked = false;
+      try {
+        new ReadableStream();
+      } catch (err) {
+        stoppedStreamBlocked = /disabled while stopped/i.test(String(err));
       }
-      return { blocked, svgBlocked };
+      if (stoppedStreamBlocked && typeof (ReadableStream as unknown as { from?: unknown }).from === "function") {
+        stoppedStreamBlocked = false;
+        try {
+          (ReadableStream as unknown as { from: (x: unknown) => unknown }).from(["x"]);
+        } catch (err) {
+          stoppedStreamBlocked = /disabled while stopped/i.test(String(err));
+        }
+      }
+      return { blocked, stoppedStreamBlocked };
     });
     assert.equal(asyncApiBlocked.blocked, 3, "window.omnisynthRender must remain sealed against async/post-eval calls from page code");
-    assert.equal(asyncApiBlocked.svgBlocked, 4, "whitespace-padded SVG Blobs must be blocked in both Blob and Response.blob()");
+    assert.equal(asyncApiBlocked.stoppedStreamBlocked, true, "ReadableStream.from() must be disabled while the render host is idle/stopped");
 
     // 13. Pass 56: CLI render host enforces reused-frame async/stream epoch isolation and AudioScheduledSourceNode listener scoping.
     await host.page.evaluate(() => {

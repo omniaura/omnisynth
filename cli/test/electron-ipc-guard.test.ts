@@ -15836,6 +15836,31 @@ test("Pass 56: Promise[Symbol.species] decode/epoch guards, ADTS/MP3 APETAGEX/TA
     </svg>`;
     const r4 = inspectSvgPayload(new TextEncoder().encode(benignInherited), "image/svg+xml");
     assert.equal(r4.ok, true, `benign inherited <pattern> must pass (got ${!r4.ok ? r4.reason : "ok"})`);
+
+    // Acyclic <pattern href> diamond DAG with many repeated/branching targets must not expand exponentially.
+    const diamondLayers = Array.from({ length: 15 }, (_, i) =>
+      i === 14
+        ? `<pattern id="p${i}" patternUnits="userSpaceOnUse" width="16" height="16"><rect width="16" height="16" fill="red"/></pattern>`
+        : `<pattern id="p${i}" href="#p${i + 1}" xlink:href="#p${i + 1}" a:href="#p${i + 1}" b:href="#p${i + 1}"/>`,
+    ).join("");
+    const diamondDistinctLayers = Array.from({ length: 8 }, (_, i) =>
+      i === 7
+        ? `<pattern id="d${i}a" patternUnits="userSpaceOnUse" width="16" height="16"/><pattern id="d${i}b" patternUnits="userSpaceOnUse" width="16" height="16"/>`
+        : `<pattern id="d${i}a" href="#d${i + 1}a" xlink:href="#d${i + 1}b"/><pattern id="d${i}b" href="#d${i + 1}a" xlink:href="#d${i + 1}b"/>`,
+    ).join("");
+    const tDiamond = performance.now();
+    const rDiamondDup = inspectSvgPayload(
+      new TextEncoder().encode(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:a="urn:a" xmlns:b="urn:b" width="64" height="64"><defs>${diamondLayers}</defs><rect width="64" height="64" fill="url(#p0)"/></svg>`),
+      "image/svg+xml",
+    );
+    const rDiamondDist = inspectSvgPayload(
+      new TextEncoder().encode(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="64" height="64"><defs>${diamondDistinctLayers}</defs><rect width="64" height="64" fill="url(#d0a)"/></svg>`),
+      "image/svg+xml",
+    );
+    assert.ok(performance.now() - tDiamond < 500, "acyclic <pattern href> DAG inspection must stay fast");
+    assert.equal(rDiamondDup.ok, true, `deduplicated repeated href to same pattern resolves cleanly (got ${!rDiamondDup.ok ? rDiamondDup.reason : "ok"})`);
+    assert.equal(rDiamondDist.ok, false, "exponential multi-branch <pattern href> DAG must be rejected by walk budget");
+    assert.match(rDiamondDist.reason, /href inheritance graph exceeds safety limit/i);
   }
 
   // 3. Promise[Symbol.species] cannot short-circuit HTMLImageElement.decode, steal untracked AudioBuffer from decodeAudioData,
@@ -16194,11 +16219,15 @@ test("Pass 56: Promise[Symbol.species] decode/epoch guards, ADTS/MP3 APETAGEX/TA
     const hydraMainSrc = readFileSync(join(process.cwd(), "hydra", "main.ts"), "utf8");
     assert.match(hydraMainSrc, /function scrubUntrustedGlobals\(\)/);
     assert.match(hydraMainSrc, /scrubUntrustedGlobals\(\);/);
+    assert.match(hydraMainSrc, /blockNonConfigurableGlobalDefines = true/);
+    assert.match(hydraMainSrc, /Defining non-configurable properties on globalThis is disabled/);
+    assert.match(hydraMainSrc, /staleGlobalKeys/);
 
     const renderPageSrc = readFileSync(join(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
     assert.match(renderPageSrc, /installReusedFrameAsyncGuards\(/);
     assert.match(renderPageSrc, /pruneAddedDomNodes:\s*true/);
     assert.match(renderPageSrc, /scopedAddEventListener = EventTarget\.prototype\.addEventListener/);
     assert.match(renderPageSrc, /isAudioScheduledSourceNode\(/);
+    assert.match(renderPageSrc, /evalActive = false;/);
   }
 });

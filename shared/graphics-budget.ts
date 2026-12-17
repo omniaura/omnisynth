@@ -2368,6 +2368,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         }
       }
       const patHrefTargets: string[] = [];
+      const seenPatHrefs = new _Set<string>();
       const rawPatHrefs = attrs.href;
       if (rawPatHrefs) {
         for (let hi = 0; hi < rawPatHrefs.length; hi++) {
@@ -2375,7 +2376,11 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           const hashIdx = _ReflectApply(_StringIndexOf, decodedHref, ["#"]) as number;
           if (hashIdx >= 0) {
             const tid = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]), []) as string;
-            if (tid) {
+            if (tid && !(_ReflectApply(_SetHas, seenPatHrefs, [tid]) as boolean)) {
+              if (patHrefTargets.length >= 4) {
+                return { ok: false, reason: "SVG <pattern> declares too many href targets" };
+              }
+              _ReflectApply(_SetAdd, seenPatHrefs, [tid]);
               patHrefTargets[patHrefTargets.length] = tid;
               recordIdRef(tid, elemIds, nextCumScale, nextMinScale, 1, 1, true);
             }
@@ -3174,6 +3179,8 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       return { ok: true };
     };
 
+    const MAX_PATTERN_HREF_WALK_STEPS = 256;
+    let patternHrefWalkSteps = 0;
     for (let pi = 0; pi < patternDecls.length; pi++) {
       const pat = patternDecls[pi];
       if (pat.hrefTargets.length === 0) {
@@ -3201,6 +3208,9 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         curPatMinTf: number,
         curPatMaxTf: number,
       ): { ok: true } | { ok: false; reason: string } => {
+        if (++patternHrefWalkSteps > MAX_PATTERN_HREF_WALK_STEPS) {
+          return { ok: false, reason: "SVG <pattern> href inheritance graph exceeds safety limit" };
+        }
         if (_ReflectApply(_SetHas, visited, [targetId]) as boolean) {
           return { ok: false, reason: "SVG payload contains cyclic reference" };
         }

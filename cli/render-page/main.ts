@@ -359,6 +359,7 @@ function resetCliEvalIsolation(): void {
   scopedListeners.resetEpoch();
   evalEpoch++;
   evalExecutionActive = false;
+  evalActive = false;
   drainCliEvalTimers();
   closeUntrustedCliContexts();
   scrubUntrustedCliGlobals();
@@ -1180,16 +1181,21 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
   if (unknownChords.length) warnings.push(`chord symbols the voicing dictionary does not know (they voice to nothing): ${unknownChords.join(", ")}. Use iReal spellings such as C^7, Cm9, C7sus, C9sus, C13sus, C7#9, C7b13, C^7#11, C7alt, Cm7b5, Co7`);
   // Soundfont zones that do not decode are played from another font variant by render; say so here.
   if (fontChecks.size && !truncatedByEventCap) {
-    const ac = new _OfflineAudioContext(1, 128, 44100);
-    for (const { name, note, n } of fontChecks.values()) {
-      const fonts = lookupKnown(known, name)?.data?.fonts ?? [];
-      const font = fonts[positiveIndex(n, fonts.length)];
-      if (!font || note === undefined) continue;
-      try {
-        await soundfonts.getFontBufferSource(font, { note }, ac);
-      } catch {
-        warnings.push(`${name} note ${String(note)} does not decode in font variant n=${n} (${font}); render plays it from the next font variant (set .n() to choose one)`);
+    evalActive = true;
+    try {
+      const ac = new _OfflineAudioContext(1, 128, 44100);
+      for (const { name, note, n } of fontChecks.values()) {
+        const fonts = lookupKnown(known, name)?.data?.fonts ?? [];
+        const font = fonts[positiveIndex(n, fonts.length)];
+        if (!font || note === undefined) continue;
+        try {
+          await soundfonts.getFontBufferSource(font, { note }, ac);
+        } catch {
+          warnings.push(`${name} note ${String(note)} does not decode in font variant n=${n} (${font}); render plays it from the next font variant (set .n() to choose one)`);
+        }
       }
+    } finally {
+      evalActive = false;
     }
   }
   const soundsRecord: Record<string, { events: number; type: string }> = {};
@@ -1823,6 +1829,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   webaudio.resetGlobalEffects();
   return nullProto({ channels: [buffer.getChannelData(0), buffer.getChannelData(1)], sampleRate: buffer.sampleRate, scheduled: next, stolen, skipped });
   } finally {
+    evalActive = false;
     activeRenderContext = null;
     _ReflectApply(_SetClear, awaitingIR, []);
   }

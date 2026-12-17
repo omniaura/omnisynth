@@ -4065,7 +4065,9 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
     if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return false;
     if (_ReflectApply(_SetHas, blockedGlobalProtos, [obj as object])) return true;
     let curProto = _ObjectGetPrototypeOf(target) as object | null;
+    let depth = 0;
     while (curProto && curProto !== targetObjectProto && curProto !== _ObjectProto) {
+      if (++depth > 64) return true;
       if (curProto === obj) return true;
       curProto = _ObjectGetPrototypeOf(curProto) as object | null;
     }

@@ -2746,8 +2746,8 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             // Also record `<svg id="..." viewBox="...">` into `symbolViewBoxes` because SVG 2 §5.6
             // `<use width="..." height="..." href="#svgId">` overrides `<svg>` dimensions just like `<symbol>`.
             if (vbW > 0 && vbH > 0) {
-              const effW = maxWPx ?? MAX_SURFACE_DIM;
-              const effH = maxHPx ?? MAX_SURFACE_DIM;
+              const effW = maxWPx ?? (openStack.length === 0 ? 300 : MAX_SURFACE_DIM);
+              const effH = maxHPx ?? (openStack.length === 0 ? 150 : MAX_SURFACE_DIM);
               const vbMagScale = _MathMax(1, effW / vbW, effH / vbH);
               if (openStack.length === 0) {
                 rootSvgVbScale = _MathMax(rootSvgVbScale, vbMagScale);

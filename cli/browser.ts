@@ -732,10 +732,8 @@ export function initScript(seed: number): string {
     if (_reflectApply(_indexOf, normalized, ["data:"]) >= 0 || _reflectApply(_indexOf, stripC0(lower), ["data:"]) >= 0) {
       throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
     }
-    // CSS escapes must be rejected before scanning: Blink decodes them before URL parsing.
-    if (_reflectApply(_indexOf, cssText, ["\\"]) >= 0) {
-      throw new Error("CSS escapes inside <style> are disabled in the render host.");
-    }
+    // Line 625 already rejected any single backslash (written as four backslashes in this template literal),
+    // so CSS escapes cannot reach this scan. Reject blob: URLs with #fragment identifiers (e.g. #svgView(...)).
     let blobFragPos = _reflectApply(_indexOf, normalized, ["blob:", 0]);
     while (blobFragPos >= 0) {
       let scan = blobFragPos + 5;

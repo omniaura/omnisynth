@@ -2430,8 +2430,16 @@ export function isBlockedLoopbackPortUrl(
   if (typeof raw !== "string" || !raw.trim()) return false;
   const u = URL.parse(raw.trim());
   if (!u) return false;
-  const host = u.hostname.toLowerCase();
-  if (host !== "localhost" && host !== "127.0.0.1" && host !== "[::1]" && host !== "[::ffff:7f00:1]") return false;
+  const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+  const isLocalHost =
+    host === "localhost" ||
+    host === "0.0.0.0" ||
+    host === "[::]" ||
+    host === "[::1]" ||
+    host === "[::ffff:0:0]" ||
+    /^127(?:\.\d{1,3}){3}$/.test(host) ||
+    /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host);
+  if (!isLocalHost) return false;
   const effectivePort = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : u.protocol === "http:" ? 80 : NaN;
   if (!Number.isInteger(effectivePort) || effectivePort < 1 || effectivePort > 65535) return false;
   for (const p of blockedPorts) {

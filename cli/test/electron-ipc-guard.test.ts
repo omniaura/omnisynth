@@ -15526,6 +15526,8 @@ test("Pass 55: SVG CSS escape bypass, <use> on <svg viewBox>, <marker> strokeWid
   assert.equal(inspectSvgPayload(enc.encode(useSvgVbBomb)).ok, false, "<use> overriding <svg viewBox> magnification must be rejected");
   const omittedRootVbBomb = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1"/></svg>`;
   assert.equal(inspectSvgPayload(enc.encode(omittedRootVbBomb)).ok, false, "omitted-dimension root <svg viewBox='0 0 1 1'> must be rejected");
+  const benignOmittedRootIcon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0 L24 24"/></svg>`;
+  assert.equal(inspectSvgPayload(enc.encode(benignOmittedRootIcon)).ok, true, "benign dimensionless root <svg viewBox='0 0 24 24'> must remain allowed");
 
   // 3. <marker markerUnits="strokeWidth"> scale (direct & inherited) and marker-mid multi-vertex fan-out.
   const markerStrokeBomb = `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><defs><marker id="m" markerWidth="4" markerHeight="4" viewBox="0 0 4 4"><rect width="4" height="4"/></marker></defs><path d="M0 0 L10 10" stroke-width="5000" marker-end="url(#m)"/></svg>`;
@@ -15638,15 +15640,71 @@ test("Pass 55: SVG CSS escape bypass, <use> on <svg viewBox>, <marker> strokeWid
   assert.equal(run.status, 0, `Pass 55 runtime child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /PASS55_RUNTIME_OK/);
 
-  // 5. CLI initScript blocks blob:#fragment inside <style>, and Strudel/CLI disable WebGL & wire reused-frame isolation.
+  // 5. CLI initScript compiles cleanly, blocks blob:#fragment and CSS-escaped \62 lob:#fragment inside <style>,
+  //    and Strudel/CLI disable WebGL & wire reused-frame isolation.
   const initJs = initScript(1);
+  assert.doesNotThrow(() => new Function(initJs), "initScript(1) must compile as valid JavaScript without template-escape syntax errors");
   assert.match(initJs, /blob: URLs with #fragment identifiers inside <style> are disabled/);
   assert.match(initJs, /claimControlGlobal: "__omnisynthClaimWorkletControl"/);
+  // Execute generated initScript in a minimal vm sandbox to verify CSS-escaped blob fragment rejection at runtime.
+  {
+    let textContentVal = "";
+    class FakeNode {
+      get textContent() { return textContentVal; }
+      set textContent(v: string) { textContentVal = v; }
+      get parentElement() { return null; }
+      get parentNode() { return null; }
+      get firstChild() { return null; }
+      get nextSibling() { return null; }
+      get nodeType() { return 1; }
+    }
+    class FakeElement extends FakeNode {
+      get tagName() { return "STYLE"; }
+      get localName() { return "style"; }
+    }
+    class FakeHtmlElement extends FakeElement {}
+    class FakeStyleElement extends FakeHtmlElement {}
+    const sandboxGlobal: Record<string, unknown> = {
+      Node: FakeNode,
+      Element: FakeElement,
+      HTMLElement: FakeHtmlElement,
+      HTMLStyleElement: FakeStyleElement,
+      Math,
+      Object,
+      Array,
+      String,
+      Number,
+      Reflect,
+      Error,
+      TypeError,
+      RegExp,
+      Set,
+      Map,
+      WeakSet,
+      WeakMap,
+      Promise,
+      Symbol,
+    };
+    sandboxGlobal.globalThis = sandboxGlobal;
+    sandboxGlobal.window = sandboxGlobal;
+    sandboxGlobal.self = sandboxGlobal;
+    vm.runInNewContext(initJs, sandboxGlobal);
+    const styleEl = new FakeStyleElement();
+    assert.throws(
+      () => { styleEl.textContent = 'div { background: url("blob:http://127.0.0.1/x#svgView(viewBox(0,0,1,1))"); }'; },
+      /#fragment/i,
+    );
+    assert.throws(
+      () => { styleEl.textContent = 'div { background: url(\\62 lob:http://127.0.0.1/x#svgView(viewBox(0,0,1,1))); }'; },
+      /CSS escapes/i,
+    );
+  }
   const strudelMainSrc = readFileSync(join(process.cwd(), "strudel", "main.ts"), "utf8");
   assert.match(strudelMainSrc, /allowWebglContext:\s*\(\)\s*=>\s*false/);
   assert.match(strudelMainSrc, /disableOfflineSuspend:\s*true/);
   assert.match(strudelMainSrc, /onOfflineAudioContextCreated:/);
-  assert.match(strudelMainSrc, /scrubUntrustedGlobals\(\)/);
+  assert.match(strudelMainSrc, /pendingGlobalScrub = true/);
+  assert.match(strudelMainSrc, /onEvalSettled/);
   const renderPageSrc = readFileSync(join(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
   assert.match(renderPageSrc, /allowWebglContext:\s*\(\)\s*=>\s*false/);
   assert.match(renderPageSrc, /disableOfflineSuspend:\s*true/);
@@ -15678,6 +15736,10 @@ test("Pass 55: SVG CSS escape bypass, <use> on <svg viewBox>, <marker> strokeWid
   assert.equal(isBlockedLoopbackPortUrl("http://127.0.0.1:41234/v1", [41234, 9222]), true);
   assert.equal(isBlockedLoopbackPortUrl("https://localhost:9222/v1", [41234, 9222]), true);
   assert.equal(isBlockedLoopbackPortUrl("http://[::1]:41234/v1", [41234]), true);
+  assert.equal(isBlockedLoopbackPortUrl("http://[::ffff:127.0.0.1]:41234/v1", [41234]), true);
+  assert.equal(isBlockedLoopbackPortUrl("http://127.0.0.2:41234/v1", [41234]), true);
+  assert.equal(isBlockedLoopbackPortUrl("http://0.0.0.0:41234/v1", [41234]), true);
+  assert.equal(isBlockedLoopbackPortUrl("http://[::]:41234/v1", [41234]), true);
   assert.equal(isBlockedLoopbackPortUrl("http://127.0.0.1:11434/v1", [41234, 9222]), false);
   assert.equal(isBlockedLoopbackPortUrl("https://api.example.com:41234/v1", [41234]), false);
 

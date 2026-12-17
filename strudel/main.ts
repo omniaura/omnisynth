@@ -189,6 +189,7 @@ let trackUntrustedAudioContexts = false;
 const untrustedAudioContexts = new _Map<AudioContext, (() => void) | undefined>();
 const untrustedOfflineDrains = new _Map<OfflineAudioContext, () => void>();
 let initialGlobalKeys: Set<PropertyKey> | null = null;
+let pendingGlobalScrub = false;
 const activeDjfNodes = new _Set<AudioWorkletNode>();
 const isLiveFrameActive = (): boolean => !frameStopped && !(settlingEvalEpoch !== null && activeEvalTicket === null);
 const liveAsyncEpoch = {
@@ -1070,7 +1071,13 @@ function clearEvalEffects(mode: "all" | "prior-only" = "all"): void {
   }
   evalReverbGenerations = 0;
   closeUntrustedAudioContexts();
-  scrubUntrustedGlobals();
+  if (mode === "all") {
+    pendingGlobalScrub = false;
+    scrubUntrustedGlobals();
+  } else {
+    // Defer global scrubbing until retained prior-only timeout continuations settle cleanly.
+    pendingGlobalScrub = true;
+  }
 }
 
 function installEvalTimers(): void {
@@ -1644,10 +1651,14 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       activeEvalTicket = ticket;
       evalInFlight++;
       const evalPromise = evaluate(code, false);
-      _ReflectApply(_PromiseThen, evalPromise, [
-        () => { evalInFlight = _MathMax(0, evalInFlight - 1); },
-        () => { evalInFlight = _MathMax(0, evalInFlight - 1); },
-      ]);
+      const onEvalSettled = () => {
+        evalInFlight = _MathMax(0, evalInFlight - 1);
+        if (evalInFlight === 0 && pendingGlobalScrub) {
+          pendingGlobalScrub = false;
+          scrubUntrustedGlobals();
+        }
+      };
+      _ReflectApply(_PromiseThen, evalPromise, [onEvalSettled, onEvalSettled]);
       // Exceeds the parent's 15 s request timeout so normal desktop timeouts dispose and replace
       // the frame cleanly, while still preventing a standalone caller's queue from wedging forever.
       const EVAL_TIMEOUT_MS = 20_000;

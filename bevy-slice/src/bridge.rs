@@ -504,7 +504,8 @@ mod tests {
         let dir = base.join("profile");
         let (_engine, control) = crate::engine::Engine::new(48000);
         let bridge = Bridge::start(control, &dir).unwrap();
-        let discovery: Value = serde_json::from_str(&fs::read_to_string(&bridge.path).unwrap()).unwrap();
+        let discovery: Value =
+            serde_json::from_str(&fs::read_to_string(&bridge.path).unwrap()).unwrap();
         let port = discovery["port"].as_u64().unwrap() as u16;
         let token = discovery["token"].as_str().unwrap().to_string();
 
@@ -515,7 +516,9 @@ mod tests {
         // An authenticated request must still complete immediately without waiting for the 4s Slowloris timeout.
         let started = Instant::now();
         let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
         let req = format!(
             "GET /state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
         );
@@ -523,7 +526,10 @@ mod tests {
         let mut buf = [0_u8; 1024];
         let n = client.read(&mut buf).unwrap();
         let resp = std::str::from_utf8(&buf[..n]).unwrap();
-        assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected response: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {resp}"
+        );
         assert!(started.elapsed() < Duration::from_millis(500));
 
         // Dropping the bridge must also finish promptly even while the stalled client holds its socket open.

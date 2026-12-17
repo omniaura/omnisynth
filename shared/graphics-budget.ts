@@ -2313,8 +2313,9 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             // viewBox="0 0 0.001 0.001" yielding 4e6x scale on filter primitives) and fold viewBox
             // downscale into `nextMinScale` so huge viewBoxes cannot shrink `<pattern>` tiles to sub-pixel.
             if (vbW > 0 && vbH > 0) {
-              const effW = maxWPx ?? 300;
-              const effH = maxHPx ?? 150;
+              const isRootSvg = openStack.length === 0;
+              const effW = maxWPx ?? (isRootSvg ? 300 : MAX_SURFACE_DIM);
+              const effH = maxHPx ?? (isRootSvg ? 150 : MAX_SURFACE_DIM);
               const vbMagScale = _MathMax(1, effW / vbW, effH / vbH);
               nextCumScale *= vbMagScale;
               if (!_isFinite(nextCumScale) || nextCumScale > MAX_SVG_TRANSFORM_SCALE) {

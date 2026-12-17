@@ -3101,3 +3101,102 @@ test("Pass 51: ZZFX cumulative synthesis budget, real stop() patching for ZZFX/s
   assert.match(renderPageSrc, /consumeZzfxSeconds:/);
   assert.match(renderPageSrc, /MAX_RENDER_SBD_TRIGGERS/);
 });
+
+test("Pass 52: Strudel phases Proxy/density sanitization, PeriodicWave harmonic & crackle/reverseBuffer/live-ZZFX budgets, and reused-frame asyncEpoch wiring", async () => {
+  const {
+    MAX_STRUDEL_SYNTH_PARTIALS,
+    MAX_STRUDEL_CRACKLE_TRIGGERS,
+    MAX_STRUDEL_PERIODIC_WAVE_HARMONICS,
+    MAX_STRUDEL_REVERSED_SAMPLE_TRIGGERS,
+    countStrudelPeriodicWaveHarmonics,
+  } = await import("../../shared/strudel-sandbox.ts");
+
+  assert.equal(MAX_STRUDEL_SYNTH_PARTIALS, 512, "MAX_STRUDEL_SYNTH_PARTIALS must be capped at 512");
+  assert.ok(MAX_STRUDEL_CRACKLE_TRIGGERS <= 512);
+  assert.ok(MAX_STRUDEL_PERIODIC_WAVE_HARMONICS <= 512_000);
+  assert.ok(MAX_STRUDEL_REVERSED_SAMPLE_TRIGGERS <= 1024);
+
+  // 1. phases Proxy is snapshotted into a plain bounded number[] synchronously in sanitizeStrudelHapValue,
+  //    so untrusted getters never execute inside onTrigger/waveformN, and density is clamped to [0, 100].
+  let proxyGets = 0;
+  const evilPhases = new Proxy(
+    { length: 100_000 },
+    {
+      get(target, prop) {
+        if (prop === "length") return target.length;
+        proxyGets++;
+        return prop === "0" ? 0.25 : Number.POSITIVE_INFINITY;
+      },
+    },
+  );
+  const sanitized = sanitizeStrudelHapValue({
+    s: "sawtooth",
+    partials: 10_000,
+    phases: evilPhases,
+    density: 999_999,
+  });
+  assert.equal(sanitized.partials, MAX_STRUDEL_SYNTH_PARTIALS);
+  assert.ok(Array.isArray(sanitized.phases), "phases must be copied into a plain array");
+  assert.equal((sanitized.phases as number[]).length, MAX_STRUDEL_SYNTH_PARTIALS);
+  assert.equal((sanitized.phases as number[])[0], 0.25);
+  assert.equal((sanitized.phases as number[])[1], 0, "non-finite phase values must be replaced with 0");
+  assert.equal(sanitized.density, 100, "density must be clamped to [0, 100]");
+  const getsAfterSanitize = proxyGets;
+  // Reading from the sanitized phases array inside onTrigger must not touch the untrusted Proxy again.
+  assert.equal((sanitized.phases as number[])[0], 0.25);
+  assert.equal(proxyGets, getsAfterSanitize, "sanitized phases array must be detached from untrusted Proxy");
+  assert.equal(sanitizeStrudelHapValue({ s: "crackle", density: -50 }).density, 0);
+  assert.equal(sanitizeStrudelHapValue({ s: "sawtooth", phases: "not-an-array" }).phases, undefined);
+
+  // 2. countStrudelPeriodicWaveHarmonics counts additive synth harmonics accurately and ignores stock sine/samples.
+  assert.equal(countStrudelPeriodicWaveHarmonics({ partials: 256 }, "sawtooth"), 256);
+  assert.equal(countStrudelPeriodicWaveHarmonics({ partials: [1, 0.5, 0.25] }, "user"), 3);
+  assert.equal(countStrudelPeriodicWaveHarmonics({ n: 128 }, "square"), 128);
+  assert.equal(countStrudelPeriodicWaveHarmonics({ partials: 256 }, "sine"), 0);
+  assert.equal(countStrudelPeriodicWaveHarmonics({ n: 3 }, "bd"), 0);
+
+  // 3. beforeVoiceTrigger receives meta.isSample accurately for sample entries vs synth entries.
+  const observedMeta: Array<{ sound: string; isSample: boolean }> = [];
+  let store: Record<string, unknown> = {
+    bd: { data: { samples: ["https://example.com/bd.wav"] }, onTrigger: () => ({ stop: () => {} }) },
+    crackle: { data: { type: "synth" }, onTrigger: () => ({ stop: () => {} }) },
+  };
+  const sm = {
+    lc: 0,
+    get: () => store,
+    set: (next: Record<string, unknown>) => {
+      store = next;
+    },
+    setKey: (k: string, v: unknown) => {
+      store[k] = v;
+    },
+  };
+  hardenSuperdoughSoundMap(sm, {
+    beforeVoiceTrigger: (_t, _val, sound, meta) => {
+      observedMeta.push({ sound, isSample: Boolean(meta?.isSample) });
+    },
+  });
+  (sm.get().bd as { onTrigger: (...a: unknown[]) => unknown }).onTrigger(0, { s: "bd", speed: -1 }, () => {}, 1);
+  (sm.get().crackle as { onTrigger: (...a: unknown[]) => unknown }).onTrigger(0, { s: "crackle" }, () => {}, 1);
+  assert.deepEqual(observedMeta, [
+    { sound: "bd", isSample: true },
+    { sound: "crackle", isSample: false },
+  ]);
+
+  // 4. Verify CLI render-page and desktop Strudel frame wire crackle, PeriodicWave, reversed-sample,
+  //    live ZZFX rate limits, and reused-frame asyncEpoch guards.
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /MAX_STRUDEL_CRACKLE_TRIGGERS/);
+  assert.match(renderPageSrc, /MAX_STRUDEL_PERIODIC_WAVE_HARMONICS/);
+  assert.match(renderPageSrc, /MAX_STRUDEL_REVERSED_SAMPLE_TRIGGERS/);
+  assert.match(renderPageSrc, /countStrudelPeriodicWaveHarmonics/);
+
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /consumeZzfxSeconds:\s*consumeLiveZzfxSeconds/);
+  assert.match(strudelMainSrc, /MAX_LIVE_CRACKLE_PER_SEC/);
+  assert.match(strudelMainSrc, /MAX_LIVE_SBD_PER_SEC/);
+  assert.match(strudelMainSrc, /MAX_LIVE_PERIODIC_WAVE_HARMONICS_PER_SEC/);
+  assert.match(strudelMainSrc, /MAX_LIVE_REVERSED_SAMPLES_PER_SEC/);
+  assert.match(strudelMainSrc, /installReusedFrameAsyncGuards\(/);
+  assert.match(strudelMainSrc, /asyncEpoch:\s*liveAsyncEpoch/);
+});

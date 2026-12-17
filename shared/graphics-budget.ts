@@ -1396,7 +1396,16 @@ const SVG_LENGTH_RE = /^\s*[+-]?(\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*(px|pt|pc|
 const SVG_NUM_TOKEN_RE = /[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/gi;
 const SVG_NUM_LIST_RE = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?(?:[\s,]+[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)*\s*$/i;
 const SVG_CSS_DISALLOWED_SIZE_PROP_RE =
-  /(?:^|[;{}\s)/])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|aspect-ratio|contain-intrinsic-size|contain-intrinsic-width|contain-intrinsic-height|contain-intrinsic-block-size|contain-intrinsic-inline-size|font-size|font|zoom|filter|backdrop-filter|-webkit-filter|-webkit-backdrop-filter|transform|-webkit-transform|scale|translate|rotate)\s*:/i;
+  /(?:^|[;{}\s)/])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|aspect-ratio|contain-intrinsic-size|contain-intrinsic-width|contain-intrinsic-height|contain-intrinsic-block-size|contain-intrinsic-inline-size|font-size|font|zoom|filter|backdrop-filter|-webkit-filter|-webkit-backdrop-filter|transform|-webkit-transform|scale|translate|rotate|r|rx|ry|cx|cy|x|y|d|stroke-width|letter-spacing|word-spacing)\s*:/i;
+const SVG_LOCAL_URL_REF_RE = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s'"]+))\s*\)/gi;
+const MAX_SVG_PATTERN_ELEMENTS = 16;
+const MAX_SVG_MASK_ELEMENTS = 16;
+const MAX_SVG_MARKER_ELEMENTS = 16;
+const MAX_SVG_FEIMAGE_ELEMENTS = 16;
+const MIN_SVG_PATTERN_USER_DIM = 4;
+const MIN_SVG_PATTERN_USER_AREA = 64;
+const MIN_SVG_PATTERN_BBOX_FRACTION = 0.05;
+const MIN_SVG_PATTERN_BBOX_PERCENT = 5;
 // Allow only explicit keyword values or a single local `#id` reference in SVG2 presentation `filter` attributes;
 // reject CSS filter functions like `blur(99999px)` or `drop-shadow(...)` that bypass `<filter>` complexity caps.
 const SVG_SAFE_FILTER_ATTR_RE =
@@ -1476,11 +1485,11 @@ const MAX_SVG_KERNEL_UNIT_LENGTH = 256;
 const MAX_SVG_FILTERED_GEOM_COORD = MAX_SURFACE_DIM * 2;
 const SVG_TRANSFORM_FUNC_RE = /([a-zA-Z]+)\s*\(([^)]*)\)/g;
 
-function inspectSvgTransformAttr(raw: string, label: string): { ok: true } | { ok: false; reason: string } {
+function inspectSvgTransformAttr(raw: string, label: string): { ok: true; scale: number } | { ok: false; reason: string } {
   const decoded = decodeXmlAttrEntities(raw);
   const trimmed = _ReflectApply(_StringTrim, decoded, []) as string;
-  if (!trimmed) return { ok: true };
-  if ((_ReflectApply(_StringToLowerCase, trimmed, []) as string) === "none") return { ok: true };
+  if (!trimmed) return { ok: true, scale: 1 };
+  if ((_ReflectApply(_StringToLowerCase, trimmed, []) as string) === "none") return { ok: true, scale: 1 };
   SVG_TRANSFORM_FUNC_RE.lastIndex = 0;
   let pos = 0;
   let funcCount = 0;
@@ -1557,20 +1566,71 @@ function inspectSvgTransformAttr(raw: string, label: string): { ok: true } | { o
   if (tail || funcCount === 0) {
     return { ok: false, reason: `${label} uses unsupported transform syntax` };
   }
-  return { ok: true };
+  return { ok: true, scale: cumScale };
 }
 
 function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false; reason: string } {
   const len = text.length;
   let i = 0;
   let useCount = 0;
+  let patternCount = 0;
+  let maskCount = 0;
+  let markerCount = 0;
+  let feImageCount = 0;
   let filterCount = 0;
   let filterPrimCount = 0;
   let hasFilterRef = false;
   let hasOversizedGeom = false;
-  const openStack: Array<{ tag: string; ids: string[] }> = [];
+  const openStack: Array<{ tag: string; ids: string[]; cumScale: number }> = [];
   const edges = new _Map<string, string[]>();
+  const idScale = new _Map<string, number>();
   const topUseTargets: string[] = [];
+  let hasRefEdges = false;
+
+  const recordIdRef = (targetId: string, curElemIds: string[]) => {
+    if (!targetId) return;
+    hasRefEdges = true;
+    let hasOwnerId = false;
+    for (let s = 0; s < openStack.length; s++) {
+      const ancIds = openStack[s].ids;
+      for (let ai = 0; ai < ancIds.length; ai++) {
+        const ancId = ancIds[ai];
+        hasOwnerId = true;
+        let list = _ReflectApply(_MapGet, edges, [ancId]) as string[] | undefined;
+        if (!list) {
+          list = [];
+          _ReflectApply(_MapSet, edges, [ancId, list]);
+        }
+        list[list.length] = targetId;
+      }
+    }
+    for (let ei = 0; ei < curElemIds.length; ei++) {
+      const elemId = curElemIds[ei];
+      hasOwnerId = true;
+      let list = _ReflectApply(_MapGet, edges, [elemId]) as string[] | undefined;
+      if (!list) {
+        list = [];
+        _ReflectApply(_MapSet, edges, [elemId, list]);
+      }
+      list[list.length] = targetId;
+    }
+    if (!hasOwnerId) {
+      topUseTargets[topUseTargets.length] = targetId;
+    }
+  };
+
+  const recordUrlRefsFromText = (rawVal: string, curElemIds: string[]) => {
+    SVG_LOCAL_URL_REF_RE.lastIndex = 0;
+    let um: RegExpExecArray | null;
+    while ((um = _ReflectApply(_RegExpExec, SVG_LOCAL_URL_REF_RE, [rawVal]) as RegExpExecArray | null) !== null) {
+      const refRaw = um[1] ?? um[2] ?? um[3] ?? "";
+      const hashIdx = _ReflectApply(_StringIndexOf, refRaw, ["#"]) as number;
+      if (hashIdx >= 0) {
+        const tid = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, refRaw, [hashIdx + 1]), []) as string;
+        if (tid) recordIdRef(tid, curElemIds);
+      }
+    }
+  };
 
   const isWs = (c: number) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d;
   const isNameChar = (c: number) =>
@@ -1746,17 +1806,46 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         }
       }
     }
+    const parentCumScale = openStack.length > 0 ? openStack[openStack.length - 1].cumScale : 1;
+    let elemTransformScale = 1;
     for (const tfAttr of ["transform", "gradienttransform", "patterntransform"] as const) {
       const rawTransforms = attrs[tfAttr];
       if (rawTransforms) {
         for (let tfi = 0; tfi < rawTransforms.length; tfi++) {
           const tfCheck = inspectSvgTransformAttr(rawTransforms[tfi], `SVG <${localTag}> ${tfAttr} attribute`);
           if (!tfCheck.ok) return tfCheck;
+          elemTransformScale = _MathMax(elemTransformScale, tfCheck.scale);
         }
       }
     }
+    const nextCumScale = parentCumScale * elemTransformScale;
+    if (!_isFinite(nextCumScale) || nextCumScale > MAX_SVG_TRANSFORM_SCALE) {
+      return {
+        ok: false,
+        reason: `SVG <${localTag}> cumulative nested transform scale exceeds safety limit (${MAX_SVG_TRANSFORM_SCALE})`,
+      };
+    }
     if (!hasOversizedGeom && localTag !== "svg" && localTag !== "filter" && !(_ReflectApply(_StringStartsWith, localTag, ["fe"]) as boolean)) {
-      for (const geomAttr of ["width", "height", "r", "rx", "ry", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "stroke-width", "font-size"] as const) {
+      for (const geomAttr of [
+        "width",
+        "height",
+        "r",
+        "rx",
+        "ry",
+        "x",
+        "y",
+        "x1",
+        "y1",
+        "x2",
+        "y2",
+        "cx",
+        "cy",
+        "stroke-width",
+        "font-size",
+        "textlength",
+        "letter-spacing",
+        "word-spacing",
+      ] as const) {
         const rawVals = attrs[geomAttr];
         if (!rawVals) continue;
         for (let gi = 0; gi < rawVals.length; gi++) {
@@ -1771,6 +1860,48 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           }
         }
         if (hasOversizedGeom) break;
+      }
+      if (!hasOversizedGeom) {
+        for (const listAttr of ["dx", "dy"] as const) {
+          const rawLists = attrs[listAttr];
+          if (!rawLists) continue;
+          for (let li = 0; li < rawLists.length && !hasOversizedGeom; li++) {
+            const decodedList = decodeXmlAttrEntities(rawLists[li]);
+            // Split on whitespace/commas and validate each length token in dx/dy lists.
+            let tPos = 0;
+            let tokenCount = 0;
+            const dLen = decodedList.length;
+            while (tPos < dLen && !hasOversizedGeom) {
+              while (
+                tPos < dLen &&
+                (isWs(_ReflectApply(_StringCharCodeAt, decodedList, [tPos]) as number) ||
+                  (_ReflectApply(_StringCharCodeAt, decodedList, [tPos]) as number) === 0x2c)
+              ) {
+                tPos++;
+              }
+              if (tPos >= dLen) break;
+              const tStart = tPos;
+              while (
+                tPos < dLen &&
+                !isWs(_ReflectApply(_StringCharCodeAt, decodedList, [tPos]) as number) &&
+                (_ReflectApply(_StringCharCodeAt, decodedList, [tPos]) as number) !== 0x2c
+              ) {
+                tPos++;
+              }
+              const tok = _ReflectApply(_StringSlice, decodedList, [tStart, tPos]) as string;
+              const parsedTok = parseSvgLengthPx(tok);
+              if (
+                ++tokenCount > 512 ||
+                parsedTok.kind === "invalid" ||
+                (parsedTok.kind === "px" && (!_isFinite(parsedTok.value) || parsedTok.value > MAX_SVG_FILTERED_GEOM_COORD)) ||
+                (parsedTok.kind === "percent" && (!_isFinite(parsedTok.value) || parsedTok.value > 400))
+              ) {
+                hasOversizedGeom = true;
+                break;
+              }
+            }
+          }
+        }
       }
       if (!hasOversizedGeom) {
         for (const pathAttr of ["d", "points"] as const) {
@@ -1846,6 +1977,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       }
       const cssCheck = inspectSvgCssSizing(cssContent, "SVG <style>");
       if (!cssCheck.ok) return cssCheck;
+      recordUrlRefsFromText(stripCssComments(cssContent), []);
       continue;
     }
 
@@ -1854,7 +1986,122 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     if (rawIds) {
       for (let idi = 0; idi < rawIds.length; idi++) {
         const decodedId = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawIds[idi]), []) as string;
-        if (decodedId) elemIds[elemIds.length] = decodedId;
+        if (decodedId) {
+          elemIds[elemIds.length] = decodedId;
+          const prevSc = (_ReflectApply(_MapGet, idScale, [decodedId]) as number | undefined) ?? 1;
+          _ReflectApply(_MapSet, idScale, [decodedId, _MathMax(prevSc, nextCumScale)]);
+        }
+      }
+    }
+
+    // Record local `url(#id)` references across paint/mask/clip/marker/filter/style attributes so
+    // chained `<pattern>`, `<mask>`, `<marker>`, and `<feImage>` billion-laughs DAGs are bounded.
+    for (const refAttr of [
+      "fill",
+      "stroke",
+      "mask",
+      "clip-path",
+      "marker",
+      "marker-start",
+      "marker-mid",
+      "marker-end",
+      "filter",
+      "style",
+    ] as const) {
+      const rawRefs = attrs[refAttr];
+      if (!rawRefs) continue;
+      for (let ri = 0; ri < rawRefs.length; ri++) {
+        recordUrlRefsFromText(decodeXmlAttrEntities(rawRefs[ri]), elemIds);
+      }
+    }
+
+    if (localTag === "pattern") {
+      if (++patternCount > MAX_SVG_PATTERN_ELEMENTS) {
+        return { ok: false, reason: `SVG payload exceeds maximum <pattern> element count (${MAX_SVG_PATTERN_ELEMENTS})` };
+      }
+      // Bound `<pattern>` tile dimensions against micro-tile explosion (e.g. width="1" height="1" on 4096x4096).
+      let isUserSpace = false;
+      const rawUnits = attrs.patternunits;
+      if (rawUnits) {
+        for (let ui = 0; ui < rawUnits.length; ui++) {
+          const u = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawUnits[ui]), []), []) as string;
+          if (u === "userspaceonuse") isUserSpace = true;
+          else if (u && u !== "objectboundingbox") {
+            return { ok: false, reason: "SVG <pattern> uses unsupported patternUnits" };
+          }
+        }
+      }
+      let patW: number | null = null;
+      let patH: number | null = null;
+      for (const dimAttr of ["width", "height"] as const) {
+        const rawDims = attrs[dimAttr];
+        if (!rawDims) continue;
+        for (let di = 0; di < rawDims.length; di++) {
+          const parsed = parseSvgLengthPx(rawDims[di]);
+          if (parsed.kind === "invalid") {
+            return { ok: false, reason: `SVG <pattern> ${dimAttr} uses invalid syntax` };
+          }
+          if (isUserSpace) {
+            if (parsed.kind === "px") {
+              if (!_isFinite(parsed.value) || parsed.value < MIN_SVG_PATTERN_USER_DIM || parsed.value > MAX_SVG_FILTERED_GEOM_COORD) {
+                return { ok: false, reason: `SVG <pattern> userSpaceOnUse ${dimAttr} is outside safety bounds` };
+              }
+              if (dimAttr === "width") patW = patW === null ? parsed.value : _MathMin(patW, parsed.value);
+              else patH = patH === null ? parsed.value : _MathMin(patH, parsed.value);
+            } else if (parsed.kind === "percent") {
+              if (!_isFinite(parsed.value) || parsed.value < MIN_SVG_PATTERN_BBOX_PERCENT || parsed.value > 400) {
+                return { ok: false, reason: `SVG <pattern> ${dimAttr} percentage is outside safety bounds` };
+              }
+            }
+          } else {
+            if (parsed.kind === "px") {
+              if (!_isFinite(parsed.value) || parsed.value < MIN_SVG_PATTERN_BBOX_FRACTION || parsed.value > 4) {
+                return { ok: false, reason: `SVG <pattern> objectBoundingBox ${dimAttr} is outside safety bounds` };
+              }
+            } else if (parsed.kind === "percent") {
+              if (!_isFinite(parsed.value) || parsed.value < MIN_SVG_PATTERN_BBOX_PERCENT || parsed.value > 400) {
+                return { ok: false, reason: `SVG <pattern> ${dimAttr} percentage is outside safety bounds` };
+              }
+            }
+          }
+        }
+      }
+      if (isUserSpace && patW !== null && patH !== null && patW * patH < MIN_SVG_PATTERN_USER_AREA) {
+        return { ok: false, reason: `SVG <pattern> tile area is below minimum safety limit (${MIN_SVG_PATTERN_USER_AREA} px^2)` };
+      }
+      const rawPatHrefs = attrs.href;
+      if (rawPatHrefs) {
+        for (let hi = 0; hi < rawPatHrefs.length; hi++) {
+          const decodedHref = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawPatHrefs[hi]), []) as string;
+          const hashIdx = _ReflectApply(_StringIndexOf, decodedHref, ["#"]) as number;
+          if (hashIdx >= 0) {
+            recordIdRef(_ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string, elemIds);
+          }
+        }
+      }
+    } else if (localTag === "mask") {
+      if (++maskCount > MAX_SVG_MASK_ELEMENTS) {
+        return { ok: false, reason: `SVG payload exceeds maximum <mask> element count (${MAX_SVG_MASK_ELEMENTS})` };
+      }
+    } else if (localTag === "marker") {
+      if (++markerCount > MAX_SVG_MARKER_ELEMENTS) {
+        return { ok: false, reason: `SVG payload exceeds maximum <marker> element count (${MAX_SVG_MARKER_ELEMENTS})` };
+      }
+    }
+
+    if (localTag === "feimage") {
+      if (++feImageCount > MAX_SVG_FEIMAGE_ELEMENTS) {
+        return { ok: false, reason: `SVG payload exceeds maximum <feImage> element count (${MAX_SVG_FEIMAGE_ELEMENTS})` };
+      }
+      const rawFeHrefs = attrs.href;
+      if (rawFeHrefs) {
+        for (let hi = 0; hi < rawFeHrefs.length; hi++) {
+          const decodedHref = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawFeHrefs[hi]), []) as string;
+          const hashIdx = _ReflectApply(_StringIndexOf, decodedHref, ["#"]) as number;
+          if (hashIdx >= 0) {
+            recordIdRef(_ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string, elemIds);
+          }
+        }
       }
     }
 
@@ -1871,33 +2118,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           if (hashIdx >= 0) {
             const targetId = _ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string;
             if (targetId) {
-              let hasAncestorId = false;
-              for (let s = 0; s < openStack.length; s++) {
-                const ancIds = openStack[s].ids;
-                for (let ai = 0; ai < ancIds.length; ai++) {
-                  const ancId = ancIds[ai];
-                  hasAncestorId = true;
-                  let list = _ReflectApply(_MapGet, edges, [ancId]) as string[] | undefined;
-                  if (!list) {
-                    list = [];
-                    _ReflectApply(_MapSet, edges, [ancId, list]);
-                  }
-                  list[list.length] = targetId;
-                }
-              }
-              for (let ei = 0; ei < elemIds.length; ei++) {
-                const elemId = elemIds[ei];
-                hasAncestorId = true;
-                let list = _ReflectApply(_MapGet, edges, [elemId]) as string[] | undefined;
-                if (!list) {
-                  list = [];
-                  _ReflectApply(_MapSet, edges, [elemId, list]);
-                }
-                list[list.length] = targetId;
-              }
-              if (!hasAncestorId) {
-                topUseTargets[topUseTargets.length] = targetId;
-              }
+              recordIdRef(targetId, elemIds);
             }
           }
         }
@@ -2238,7 +2459,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       if (openStack.length >= 512) {
         return { ok: false, reason: "SVG payload nesting depth exceeds inspection limit (512)" };
       }
-      openStack[openStack.length] = { tag: localTag, ids: elemIds };
+      openStack[openStack.length] = { tag: localTag, ids: elemIds, cumScale: nextCumScale };
     }
   }
 
@@ -2246,9 +2467,11 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     return { ok: false, reason: "SVG filtered element geometry exceeds safety limit" };
   }
 
-  // Evaluate transitive <use> shadow-tree expansion across all referenced IDs (blocks DAG & cyclic bombs).
-  if (useCount > 0) {
+  // Evaluate transitive `#id` reference expansion & transform scale across `<use>`, `<pattern>`,
+  // `<mask>`, `<marker>`, and `<feImage>` (blocks cyclic references, DAG billion-laughs, and chained scale bombs).
+  if (hasRefEdges) {
     const memo = new _Map<string, number>();
+    const scaleMemo = new _Map<string, number>();
     const visiting = new _Set<string>();
     const evalExpansion = (id: string): number => {
       if (_ReflectApply(_SetHas, visiting, [id]) as boolean) return -1;
@@ -2272,23 +2495,53 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       _ReflectApply(_MapSet, memo, [id, total]);
       return total;
     };
+    const evalTransitiveScale = (id: string): number => {
+      if (_ReflectApply(_SetHas, visiting, [id]) as boolean) return -1;
+      const cached = _ReflectApply(_MapGet, scaleMemo, [id]) as number | undefined;
+      if (cached !== undefined) return cached;
+      _ReflectApply(_SetAdd, visiting, [id]);
+      const selfScale = (_ReflectApply(_MapGet, idScale, [id]) as number | undefined) ?? 1;
+      let maxSub = 1;
+      const targets = _ReflectApply(_MapGet, edges, [id]) as string[] | undefined;
+      if (targets) {
+        for (let ti = 0; ti < targets.length; ti++) {
+          const sub = evalTransitiveScale(targets[ti]);
+          if (sub < 0) return -1;
+          if (sub > maxSub) maxSub = sub;
+        }
+      }
+      _ReflectApply(_SetDelete, visiting, [id]);
+      const combined = selfScale * maxSub;
+      const clamped = !_isFinite(combined) || combined > MAX_SVG_TRANSFORM_SCALE ? MAX_SVG_TRANSFORM_SCALE + 1 : combined;
+      _ReflectApply(_MapSet, scaleMemo, [id, clamped]);
+      return clamped;
+    };
     const keyIter = _ReflectApply(_MapKeys, edges, []) as IterableIterator<string>;
     for (;;) {
       const step = _ReflectApply(_MapIterNext, keyIter, []) as IteratorResult<string>;
       if (step.done) break;
       const count = evalExpansion(step.value);
-      if (count < 0) return { ok: false, reason: "SVG payload contains cyclic <use> reference" };
+      if (count < 0) return { ok: false, reason: "SVG payload contains cyclic reference" };
       if (count > MAX_SVG_USE_EXPANSION) {
-        return { ok: false, reason: `SVG payload exceeds maximum <use> expansion limit (${MAX_SVG_USE_EXPANSION})` };
+        return { ok: false, reason: `SVG payload exceeds maximum reference expansion limit (${MAX_SVG_USE_EXPANSION})` };
+      }
+      const sc = evalTransitiveScale(step.value);
+      if (sc < 0) return { ok: false, reason: "SVG payload contains cyclic reference" };
+      if (sc > MAX_SVG_TRANSFORM_SCALE) {
+        return { ok: false, reason: `SVG payload exceeds maximum transitive transform scale (${MAX_SVG_TRANSFORM_SCALE})` };
       }
     }
     let totalTopExpanded = 0;
     for (let ti = 0; ti < topUseTargets.length; ti++) {
       const count = evalExpansion(topUseTargets[ti]);
-      if (count < 0) return { ok: false, reason: "SVG payload contains cyclic <use> reference" };
+      if (count < 0) return { ok: false, reason: "SVG payload contains cyclic reference" };
       totalTopExpanded += count;
       if (totalTopExpanded > MAX_SVG_USE_EXPANSION) {
-        return { ok: false, reason: `SVG payload exceeds maximum <use> expansion limit (${MAX_SVG_USE_EXPANSION})` };
+        return { ok: false, reason: `SVG payload exceeds maximum reference expansion limit (${MAX_SVG_USE_EXPANSION})` };
+      }
+      const sc = evalTransitiveScale(topUseTargets[ti]);
+      if (sc < 0 || sc > MAX_SVG_TRANSFORM_SCALE) {
+        return { ok: false, reason: `SVG payload exceeds maximum transitive transform scale (${MAX_SVG_TRANSFORM_SCALE})` };
       }
     }
   }
@@ -4272,6 +4525,15 @@ export interface InstallGraphicsGuardOptions {
   allowWebglContext?: () => boolean;
   /** Disable `Element.prototype.animate()` outright (used by reused desktop frames). */
   disableElementAnimate?: boolean;
+  /**
+   * Optional epoch gate for reused desktop frames (`hydra/main.ts`, `strudel/main.ts`) so
+   * async graphics APIs (`toBlob`, `convertToBlob`, `createImageBitmap`, `HTMLImageElement.decode`)
+   * cannot deliver callbacks or settle Promises after `resetEpoch()` or `stop`.
+   */
+  asyncEpoch?: {
+    getEpoch: () => number;
+    isActive?: () => boolean;
+  };
 }
 
 export interface GraphicsGuardBudgets {
@@ -4293,6 +4555,37 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         ? rawTimeout
         : MAX_IMAGE_INSPECT_TIMEOUT_MS;
   const allowWebglContext = opts.allowWebglContext;
+  const asyncEpoch = opts.asyncEpoch;
+  const isAsyncEpochCurrent = (ownerEpoch: number): boolean =>
+    !asyncEpoch || (asyncEpoch.getEpoch() === ownerEpoch && (asyncEpoch.isActive ? asyncEpoch.isActive() : true));
+  const gateEpochPromise = <T>(
+    promise: Promise<T>,
+    ownerEpoch: number,
+    onStaleResolve?: (val: T) => void,
+  ): Promise<T> => {
+    if (!asyncEpoch) return promise;
+    return new _Promise<T>((resolve, reject) => {
+      _ReflectApply(_PromiseThen, promise, [
+        (val: T) => {
+          if (!isAsyncEpochCurrent(ownerEpoch)) {
+            if (onStaleResolve) {
+              try {
+                onStaleResolve(val);
+              } catch {
+                /* ignore */
+              }
+            }
+            return;
+          }
+          resolve(val);
+        },
+        (err: unknown) => {
+          if (!isAsyncEpochCurrent(ownerEpoch)) return;
+          reject(err);
+        },
+      ]);
+    });
+  };
   const isWebglContextId = (id: string): boolean => {
     const lower = _ReflectApply(_StringToLowerCase, id, []);
     return lower === "webgl" || lower === "webgl2" || lower === "experimental-webgl" || lower === "webgl2-compute";
@@ -5240,8 +5533,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           if (typeof callback !== "function") {
             return _ReflectApply(origToBlob, this, arguments);
           }
+          if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
+            return;
+          }
+          const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
           const wrappedCb: BlobCallback = (b: Blob | null) => {
             if (b && typeof b === "object") _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
+            if (!isAsyncEpochCurrent(ownerEpoch)) return;
             return _ReflectApply(callback, undefined, [b]);
           };
           const fwd: unknown[] = [wrappedCb];
@@ -5260,13 +5558,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         writable: false,
         enumerable: ctbDesc.enumerable ?? true,
         value(this: OffscreenCanvas, ...args: unknown[]) {
+          if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
+            return new _Promise<Blob>(() => {});
+          }
+          const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
           const p = _ReflectApply(origConvertToBlob, this, args) as Promise<Blob>;
-          return _ReflectApply(_PromiseThen, p, [
+          const tracked = _ReflectApply(_PromiseThen, p, [
             (b: Blob) => {
               if (b && typeof b === "object") _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
               return b;
             },
           ]) as Promise<Blob>;
+          return gateEpochPromise(tracked, ownerEpoch);
         },
       });
     }
@@ -5490,7 +5793,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       return w > 0 && h > 0 ? _MathMin(w, maxDim) * _MathMin(h, maxDim) * 4 : 0;
     };
 
-    const runBudgetedBitmap = (callArgs: unknown[], estBytes: number): Promise<ImageBitmap> => {
+    const runBudgetedBitmap = (callArgs: unknown[], estBytes: number, ownerEpoch: number): Promise<ImageBitmap> => {
+      if (asyncEpoch && !isAsyncEpochCurrent(ownerEpoch)) {
+        return new _Promise<ImageBitmap>(() => {});
+      }
       const rollback = graphicsBudget.reserve(estBytes, "createImageBitmap");
       let promise: Promise<ImageBitmap>;
       try {
@@ -5499,9 +5805,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         rollback();
         throw err;
       }
-      return _ReflectApply(_PromiseThen, promise, [
+      const tracked = _ReflectApply(_PromiseThen, promise, [
         (bm: ImageBitmap) => {
           rollback();
+          if (!isAsyncEpochCurrent(ownerEpoch)) {
+            try {
+              bm.close();
+            } catch {
+              /* ignore */
+            }
+            return bm;
+          }
           const actualDims = readDimPair(bm, origImageBitmapWidthGet, origImageBitmapHeightGet);
           const actualBytes = actualDims ? actualDims[0] * actualDims[1] * 4 : estBytes;
           try {
@@ -5522,6 +5836,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           throw err;
         },
       ]) as Promise<ImageBitmap>;
+      return gateEpochPromise(tracked, ownerEpoch, (bm) => {
+        try {
+          bm.close();
+        } catch {
+          /* ignore */
+        }
+      });
     };
 
     const isNativeBlob = (value: unknown): value is Blob => {
@@ -5573,7 +5894,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       return snap;
     };
 
-    const createImageBitmapFromBlob = (blob: Blob, args: unknown[]): Promise<ImageBitmap> => {
+    const createImageBitmapFromBlob = (blob: Blob, args: unknown[], ownerEpoch: number): Promise<ImageBitmap> => {
+      if (asyncEpoch && !isAsyncEpochCurrent(ownerEpoch)) {
+        return new _Promise<ImageBitmap>(() => {});
+      }
       if (!_Blob || !_blobSizeGet || !_blobArrayBuffer) {
         return _PromiseReject(new _RangeError("createImageBitmap Blob inspection is unavailable."));
       }
@@ -5612,8 +5936,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         return _PromiseReject(err);
       }
       const bytesP = readBoundedBlobForInspect(blob, MAX_IMAGE_BLOB_BYTES, "createImageBitmap");
-      return _ReflectApply(_PromiseThen, bytesP, [
+      const chained = _ReflectApply(_PromiseThen, bytesP, [
         (bytes: Uint8Array) => {
+          if (!isAsyncEpochCurrent(ownerEpoch)) {
+            return new _Promise<ImageBitmap>(() => {});
+          }
           const inspected = inspectEncodedImageDimensions(bytes, MAX_IMAGE_BLOB_BYTES);
           if (!inspected.ok) {
             throw new _RangeError(`createImageBitmap Blob rejected: ${inspected.reason}.`);
@@ -5625,7 +5952,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             const callArgs = hasOpts
               ? [immutableBlob, sx, sy, sw, sh, cropCleanOpts]
               : [immutableBlob, sx, sy, sw, sh];
-            return runBudgetedBitmap(callArgs, estimateOutputBytes(cropDims, cropCleanOpts));
+            return runBudgetedBitmap(callArgs, estimateOutputBytes(cropDims, cropCleanOpts), ownerEpoch);
           }
           const cleanOpts = hasOpts ? sanitizeBitmapOptions(rawOptsSnap, srcDims) : undefined;
           const hasResize = cleanOpts?.resizeWidth !== undefined || cleanOpts?.resizeHeight !== undefined;
@@ -5633,14 +5960,25 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             throw new _RangeError(`createImageBitmap source must not exceed ${maxDim}.`);
           }
           const callArgs = hasOpts ? [immutableBlob, cleanOpts] : [immutableBlob];
-          return runBudgetedBitmap(callArgs, estimateOutputBytes(srcDims, cleanOpts));
+          return runBudgetedBitmap(callArgs, estimateOutputBytes(srcDims, cleanOpts), ownerEpoch);
         },
       ]) as Promise<ImageBitmap>;
+      return gateEpochPromise(chained, ownerEpoch, (bm) => {
+        try {
+          bm.close();
+        } catch {
+          /* ignore */
+        }
+      });
     };
 
     const cappedCreateImageBitmap = function (this: unknown, ...args: unknown[]) {
+      if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
+        return new _Promise<ImageBitmap>(() => {});
+      }
+      const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
       if (args.length >= 1 && isNativeBlob(args[0])) {
-        return createImageBitmapFromBlob(args[0], args);
+        return createImageBitmapFromBlob(args[0], args, ownerEpoch);
       }
       if (args.length >= 5) {
         const image = args[0];
@@ -5653,9 +5991,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           _isFinite(sw) && _isFinite(sh) && sw !== 0 && sh !== 0 ? [_MathAbs(sw), _MathAbs(sh)] : null;
         if (args.length >= 6 && args[5] !== undefined) {
           const cleanOpts = sanitizeBitmapOptions(args[5], cropDims);
-          return runBudgetedBitmap([image, sx, sy, sw, sh, cleanOpts], estimateOutputBytes(cropDims, cleanOpts));
+          return runBudgetedBitmap([image, sx, sy, sw, sh, cleanOpts], estimateOutputBytes(cropDims, cleanOpts), ownerEpoch);
         }
-        return runBudgetedBitmap([image, sx, sy, sw, sh], estimateOutputBytes(cropDims));
+        return runBudgetedBitmap([image, sx, sy, sw, sh], estimateOutputBytes(cropDims), ownerEpoch);
       }
       if (args.length === 2 && args[1] !== undefined) {
         const image = args[0];
@@ -5672,7 +6010,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             "createImageBitmap requires explicit resizeWidth and resizeHeight when source dimensions are unavailable.",
           );
         }
-        return runBudgetedBitmap([image, bitmapOptions], estimateOutputBytes(srcDims, bitmapOptions));
+        return runBudgetedBitmap([image, bitmapOptions], estimateOutputBytes(srcDims, bitmapOptions), ownerEpoch);
       }
       if (args.length === 1 || (args.length === 2 && args[1] === undefined)) {
         const image = args[0];
@@ -5687,9 +6025,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             "createImageBitmap requires explicit resizeWidth and resizeHeight when source dimensions are unavailable.",
           );
         }
-        return runBudgetedBitmap(args, estimateOutputBytes(srcDims));
+        return runBudgetedBitmap(args, estimateOutputBytes(srcDims), ownerEpoch);
       }
-      return _ReflectApply(origCreateImageBitmap, this, args);
+      return gateEpochPromise(_ReflectApply(origCreateImageBitmap, this, args) as Promise<ImageBitmap>, ownerEpoch);
     };
 
     const gDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "createImageBitmap");
@@ -7404,7 +7742,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       };
       const inFlightImgDecodes = new _WeakMap<
         object,
-        { src: string; currentSrc: string; srcset: string; pictureKey: string; promise: Promise<void> }
+        { src: string; currentSrc: string; srcset: string; pictureKey: string; epoch: number; promise: Promise<void> }
       >();
       const inspectBoundedBackingBlob = (backing: Blob, maxBytes: number): Promise<number> => {
         const bytesP = readBoundedBlobForInspect(backing, maxBytes, "HTMLImageElement.decode");
@@ -7736,8 +8074,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         writable: false,
         enumerable: decodeDesc.enumerable ?? true,
         value(this: HTMLImageElement): Promise<void> {
+          if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
+            return new _Promise<void>(() => {});
+          }
+          const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
+          const gate = (p: Promise<void>) => gateEpochPromise(p, ownerEpoch);
           if (!this || typeof this !== "object") {
-            return _ReflectApply(origDecode, this, []) as Promise<void>;
+            return gate(_ReflectApply(origDecode, this, []) as Promise<void>);
           }
           let initial: {
             src: string;
@@ -7752,18 +8095,19 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           try {
             initial = readImgSourceState(this);
           } catch {
-            return _ReflectApply(origDecode, this, []) as Promise<void>;
+            return gate(_ReflectApply(origDecode, this, []) as Promise<void>);
           }
           if (!initial.pictureOk) {
-            return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect <picture> source candidates."));
+            return gate(_PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect <picture> source candidates.")));
           }
           // Coalesce concurrent decode() calls on the same image while its source state is unchanged
           // (entry is cleared immediately on settle so later calls always re-validate fresh bytes).
           const existingDecode = _ReflectApply(_WeakMapGet, inFlightImgDecodes, [this]) as
-            | { src: string; currentSrc: string; srcset: string; pictureKey: string; promise: Promise<void> }
+            | { src: string; currentSrc: string; srcset: string; pictureKey: string; epoch: number; promise: Promise<void> }
             | undefined;
           if (
             existingDecode &&
+            existingDecode.epoch === ownerEpoch &&
             existingDecode.src === initial.src &&
             existingDecode.currentSrc === initial.currentSrc &&
             existingDecode.srcset === initial.srcset &&
@@ -7774,7 +8118,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
           const primaryUrl = initial.targetUrl;
           if (!primaryUrl && !initial.srcset && initial.pictureSrcsets.length === 0) {
-            return _ReflectApply(origDecode, this, []) as Promise<void>;
+            return gate(_ReflectApply(origDecode, this, []) as Promise<void>);
           }
           // For already-loaded non-data/non-blob images with known intrinsic dimensions and matching src/currentSrc,
           // validate intrinsic dimensions synchronously; pending images (0x0 / !complete) MUST fetch & inspect headers first.
@@ -7794,9 +8138,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                 try {
                   assertSourceAreaWithinLimit(this, "HTMLImageElement.decode", loadedDims);
                 } catch (err) {
-                  return _PromiseReject(err);
+                  return gate(_PromiseReject(err));
                 }
-                return _ReflectApply(origDecode, this, []) as Promise<void>;
+                return gate(_ReflectApply(origDecode, this, []) as Promise<void>);
               }
             }
           }
@@ -7837,7 +8181,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             }
           }
           if (urlsToInspect.length === 0) {
-            return _ReflectApply(origDecode, this, []) as Promise<void>;
+            return gate(_ReflectApply(origDecode, this, []) as Promise<void>);
           }
 
           // Inspect candidate URLs sequentially under a single shared aggregate byte budget (MAX_IMAGE_BLOB_BYTES)
@@ -7905,7 +8249,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
           const inspectChain = runFrom(0);
           if (!inspectChain) {
-            return _ReflectApply(origDecode, this, []) as Promise<void>;
+            return gate(_ReflectApply(origDecode, this, []) as Promise<void>);
           }
           const finalPromise = _ReflectApply(_PromiseThen, inspectChain, [
             () => {
@@ -7914,12 +8258,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               return _ReflectApply(origDecode, this, []);
             },
           ]) as Promise<void>;
+          const gatedFinalPromise = gate(finalPromise);
           const inFlightEntry = {
             src: initial.src,
             currentSrc: initial.currentSrc,
             srcset: initial.srcset,
             pictureKey: initial.pictureKey,
-            promise: finalPromise,
+            epoch: ownerEpoch,
+            promise: gatedFinalPromise,
           };
           _ReflectApply(_WeakMapSet, inFlightImgDecodes, [this, inFlightEntry]);
           const clearInFlight = (): void => {
@@ -7928,7 +8274,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             }
           };
           _ReflectApply(_PromiseThen, finalPromise, [clearInFlight, clearInFlight]);
-          return finalPromise;
+          return gatedFinalPromise;
         },
       });
     }

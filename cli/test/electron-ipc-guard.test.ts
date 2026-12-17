@@ -14036,3 +14036,401 @@ test("Pass 51: MP4 multi-frame/ADTS-in-mp4a & ADTS subframe amplification, SVG t
   assert.deepEqual(findFatalPackagedEnvVars({ ELECTRON_ENABLE_LOGGING: "0" }), []);
   assert.deepEqual(findFatalPackagedEnvVars({ ELECTRON_ENABLE_LOGGING: "false" }), []);
 });
+
+test("Pass 52: MP4 isPureVideoEsds FullBox differential, AAC in-band ID_PCE & stsz indexing, SVG CSS/CTM/pattern DAGs, reused-frame async epochs, Electron keychain/feature switches, and bridge attachment ancestor-symlink/inode TOCTOU", async () => {
+  const { estimateEncodedAudioSamples, installAudioAllocationGuards } = await import("../../shared/audio-budget.ts");
+  const { inspectSvgPayload, installGraphicsAllocationGuards } = await import("../../shared/graphics-budget.ts");
+  const { installReusedFrameAsyncGuards } = await import("../../shared/frame-sandbox.ts");
+  const {
+    DANGEROUS_PACKAGED_CHROMIUM_SWITCHES,
+    FATAL_PACKAGED_CHROMIUM_SWITCHES,
+    findFatalPackagedChromiumSwitches,
+    readRegularFileBounded,
+  } = await import("../../electron/ipc-guard.ts");
+
+  const u32 = (n: number) => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32BE(n >>> 0, 0);
+    return b;
+  };
+  const u16 = (n: number) => {
+    const b = Buffer.alloc(2);
+    b.writeUInt16BE(n & 0xffff, 0);
+    return b;
+  };
+  const box = (type: string, ...parts: Buffer[]) => {
+    const body = Buffer.concat(parts);
+    return Buffer.concat([u32(8 + body.length), Buffer.from(type, "ascii"), body]);
+  };
+  const fullBox = (type: string, verFlags: number, ...parts: Buffer[]) => box(type, u32(verFlags), ...parts);
+  const ftyp = box("ftyp", Buffer.from("isom\x00\x00\x02\x00isommp41", "latin1"));
+
+  // 1. MP4 isPureVideoEsds() 4-byte FullBox offset differential: non-zero version/flags hiding an
+  //    audio OTI=0x6b (MP3) inside a hdlr="vide" mp4v VisualSampleEntry must NOT be skipped as pure video.
+  {
+    const craftedEsdsPayload = Buffer.from([
+      0x04, 0x0d, 0x20, 0x00, // fake video DecConfigDescr at offset 0 (actually FullBox version+flags!)
+      0x03, 0x12, 0x00, 0x01, 0x00, // real ES_DescrTag at offset 4 (where FFmpeg starts)
+      0x04, 0x0d, 0x6b, 0x15, 0x00, 0x00, // real MP3 audio DecConfigDescr (OTI=0x6b)
+      0x06, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    const esds = box("esds", craftedEsdsPayload);
+    const visualBody = Buffer.concat([Buffer.alloc(78), esds]); // 8 + 78 = +86 child offset
+    const mp4v = box("mp4v", visualBody);
+    const videStsd = fullBox("stsd", 0, u32(1), mp4v);
+    const videStts = fullBox("stts", 0, u32(1), u32(100_000), u32(1152));
+    const videStsz = fullBox("stsz", 0, u32(72), u32(100_000));
+    const videHdlr = fullBox("hdlr", 0, u32(0), Buffer.from("vide", "ascii"), Buffer.alloc(13));
+    const videMdhd = fullBox("mdhd", 0, u32(0), u32(0), u32(8000), u32(100_000 * 1152), Buffer.alloc(4));
+    const videTrak = box("trak", box("mdia", videMdhd, videHdlr, box("minf", box("stbl", videStsd, videStts, videStsz))));
+    // Decoy 1-sample PCM audio track
+    const rawEntry = box("raw ", Buffer.alloc(6), u16(1), Buffer.alloc(8), u16(1), u16(8), u32(0), u16(48000), u16(0));
+    const sounStsd = fullBox("stsd", 0, u32(1), rawEntry);
+    const sounStts = fullBox("stts", 0, u32(1), u32(1), u32(1));
+    const sounStsz = fullBox("stsz", 0, u32(1), u32(1));
+    const sounHdlr = fullBox("hdlr", 0, u32(0), Buffer.from("soun", "ascii"), Buffer.alloc(13));
+    const sounMdhd = fullBox("mdhd", 0, u32(0), u32(0), u32(48000), u32(1), Buffer.alloc(4));
+    const sounTrak = box("trak", box("mdia", sounMdhd, sounHdlr, box("minf", box("stbl", sounStsd, sounStts, sounStsz))));
+    const mvhd = fullBox("mvhd", 0, u32(0), u32(0), u32(48000), u32(1), Buffer.alloc(80));
+    const mp4 = Buffer.concat([ftyp, box("moov", mvhd, videTrak, sounTrak)]);
+    assert.equal(
+      estimateEncodedAudioSamples(mp4, 32_000_000, 48_000).ok,
+      false,
+      "hdlr=vide mp4v esds with non-zero FullBox version/flags hiding MP3 audio must fail closed",
+    );
+  }
+
+  // 2. In-band AAC ID_PCE channel-count hijack in MP4 mp4a & raw ADTS (leading, after DSE/FIL,
+  //    after silent SCE, and in a second concatenated raw_data_block) plus variable-stsz multi-sample chunk fix.
+  {
+    const bitsToBytes = (bits: string) => {
+      let s = bits;
+      while (s.length % 8) s += "0";
+      const out = Buffer.alloc(s.length / 8);
+      for (let i = 0; i < out.length; i++) out[i] = parseInt(s.slice(i * 8, i * 8 + 8), 2);
+      return out;
+    };
+    const bstr = (v: number, n: number) => v.toString(2).padStart(n, "0");
+    const buildPceBits = (prefix: string) => {
+      let s = prefix + bstr(5, 3) + bstr(0, 4) + bstr(1, 2) + bstr(3, 4);
+      s += bstr(15, 4) + bstr(1, 4) + bstr(0, 4) + bstr(0, 2) + bstr(0, 3) + bstr(0, 4) + "000";
+      for (let i = 0; i < 15; i++) s += "1" + bstr(i, 4);
+      s += "1" + bstr(15, 4);
+      while (s.length % 8) s += "0";
+      s += bstr(0, 8);
+      return s;
+    };
+    const silentSce = bstr(0, 3) + bstr(0, 4) + bstr(0, 8) + "0" + "00" + "0" + bstr(0, 6) + "0" + "0" + "0" + "0";
+    const idEnd = bstr(7, 3);
+    const silentBlock = bitsToBytes(silentSce + idEnd);
+    const pceFirst = bitsToBytes(buildPceBits("") + silentSce + idEnd);
+    const dsePce = bitsToBytes(buildPceBits(bstr(4, 3) + bstr(0, 4) + "0" + bstr(1, 8) + bstr(0, 8)) + silentSce + idEnd);
+    const filPce = bitsToBytes(buildPceBits(bstr(6, 3) + bstr(1, 4) + bstr(0, 8)) + silentSce + idEnd);
+    const scePce = bitsToBytes(buildPceBits(silentSce) + idEnd);
+    const block2Pce = Buffer.concat([silentBlock, pceFirst]);
+
+    const makeAdts = (payload: Buffer, blocks = 1) => {
+      const frameLen = 7 + payload.length;
+      const h = Buffer.alloc(7);
+      h[0] = 0xff;
+      h[1] = 0xf1;
+      h[2] = (1 << 6) | (3 << 2);
+      h[3] = (1 << 6) | ((frameLen >> 11) & 0x03);
+      h[4] = (frameLen >> 3) & 0xff;
+      h[5] = ((frameLen & 0x07) << 5) | 0x1f;
+      h[6] = 0xfc | ((blocks - 1) & 0x03);
+      return Buffer.concat([h, payload]);
+    };
+    const makeAacMp4 = (samples: Buffer[]) => {
+      const asc = Buffer.from([0x11, 0x88]); // AAC-LC 48kHz 1ch
+      const decSpec = Buffer.concat([Buffer.from([0x05, asc.length]), asc]);
+      const decCfg = Buffer.concat([Buffer.from([0x04, 13 + decSpec.length, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), decSpec]);
+      const esBody = Buffer.concat([Buffer.from([0x00, 0x01, 0x00]), decCfg, Buffer.from([0x06, 0x01, 0x02])]);
+      const esds = fullBox("esds", 0, Buffer.from([0x03, esBody.length]), esBody);
+      const mp4a = box("mp4a", Buffer.alloc(6), u16(1), Buffer.alloc(8), u16(1), u16(16), u32(0), u16(48000), u16(0), esds);
+      const stsd = fullBox("stsd", 0, u32(1), mp4a);
+      const stts = fullBox("stts", 0, u32(1), u32(samples.length), u32(1024));
+      const stsc = fullBox("stsc", 0, u32(1), u32(1), u32(samples.length), u32(1));
+      const stsz = fullBox("stsz", 0, u32(0), u32(samples.length), ...samples.map((s) => u32(s.length)));
+      const mvhd = fullBox("mvhd", 0, u32(0), u32(0), u32(48000), u32(samples.length * 1024), Buffer.alloc(80));
+      const mdhd = fullBox("mdhd", 0, u32(0), u32(0), u32(48000), u32(samples.length * 1024), Buffer.alloc(4));
+      const hdlr = fullBox("hdlr", 0, u32(0), Buffer.from("soun", "ascii"), Buffer.alloc(13));
+      const payload = Buffer.concat(samples);
+      const build = (off: number) => {
+        const stco = fullBox("stco", 0, u32(1), u32(off));
+        const stbl = box("stbl", stsd, stts, stsc, stsz, stco);
+        return Buffer.concat([ftyp, box("moov", mvhd, box("trak", box("mdia", mdhd, hdlr, box("minf", stbl)))), box("mdat", payload)]);
+      };
+      const probe = build(0);
+      return build(probe.length - payload.length);
+    };
+
+    for (const [label, payload] of [
+      ["leading ID_PCE", pceFirst],
+      ["ID_DSE + ID_PCE", dsePce],
+      ["ID_FIL + ID_PCE", filPce],
+      ["silent ID_SCE + ID_PCE", scePce],
+      ["block2 ID_PCE after ID_END", block2Pce],
+    ] as const) {
+      assert.equal(
+        estimateEncodedAudioSamples(makeAdts(payload), 32_000_000, 48_000).ok,
+        false,
+        `raw ADTS with ${label} must fail closed`,
+      );
+      assert.equal(
+        estimateEncodedAudioSamples(makeAacMp4([payload, silentBlock, silentBlock]), 32_000_000, 48_000).ok,
+        false,
+        `MP4 mp4a with ${label} must fail closed`,
+      );
+      // Also verify ID_PCE in sample index 2 of a single multi-sample variable-stsz chunk (regression for sizes[sampleIdx + k] bug).
+      assert.equal(
+        estimateEncodedAudioSamples(makeAacMp4([silentBlock, silentBlock, payload]), 32_000_000, 48_000).ok,
+        false,
+        `MP4 mp4a with ${label} at sample 2 in multi-sample chunk must fail closed`,
+      );
+    }
+    // Benign multi-sample variable-stsz chunk with clean silent AAC blocks succeeds cleanly.
+    const benignMultiSampleMp4 = makeAacMp4([silentBlock, silentBlock, silentBlock, silentBlock]);
+    const benignEst = estimateEncodedAudioSamples(benignMultiSampleMp4, 32_000_000, 48_000);
+    assert.equal(benignEst.ok, true, "benign multi-sample variable-stsz AAC MP4 must remain allowed");
+    if (benignEst.ok) {
+      assert.ok(benignEst.samples < 100_000, `benign 4-sample AAC MP4 must not falsely trip unverified PCE fallback, got ${benignEst.samples}`);
+    }
+  }
+
+  // 3. SVG CSS geometry properties, <text> geometry attributes, nested CTM scale accumulation,
+  //    and <pattern>/<feImage>/<mask>/<marker> billion-laughs DAG & micro-tile bounds.
+  {
+    const svgBuf = (s: string) => Buffer.from(s, "utf8");
+    const chainedPatterns = Array.from({ length: 20 }, (_, idx) =>
+      idx === 19
+        ? `<pattern id="p19" width="0.5" height="0.5"><rect width="10" height="10"/></pattern>`
+        : `<pattern id="p${idx}" width="0.5" height="0.5"><rect width="10" height="10" fill="url(#p${idx + 1})"/><rect width="10" height="10" fill="url(#p${idx + 1})"/></pattern>`,
+    ).join("");
+    for (const [label, svg] of [
+      [
+        "CSS path d + stroke-width",
+        '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><defs><filter id="f" width="4" height="4"><feGaussianBlur stdDeviation="8"/></filter></defs><style>path{d:path("M0 0 L1000000 1000000");stroke-width:1000000px}</style><path filter="url(#f)"/></svg>',
+      ],
+      [
+        "inline style r + stroke-width",
+        '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><defs><filter id="f"><feGaussianBlur stdDeviation="4"/></filter></defs><circle filter="url(#f)" style="r:1000000px;stroke-width:500000px"/></svg>',
+      ],
+      [
+        "filtered text textLength/dx/letter-spacing",
+        '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><defs><filter id="f"><feGaussianBlur stdDeviation="4"/></filter></defs><text filter="url(#f)" textLength="1000000" letter-spacing="500000" dx="1000000" y="10">AAAA</text></svg>',
+      ],
+      [
+        "nested g transform scale accumulation",
+        '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><g transform="scale(16)"><g transform="scale(16)"><rect width="10" height="10"/></g></g></svg>',
+      ],
+      [
+        "chained pattern billion-laughs DAG",
+        `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><defs>${chainedPatterns}</defs><rect width="64" height="64" fill="url(#p0)"/></svg>`,
+      ],
+      [
+        "pattern userSpaceOnUse micro-tile",
+        '<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="1" height="1"><rect width="1" height="1"/></pattern></defs><rect width="4096" height="4096" fill="url(#p)"/></svg>',
+      ],
+      [
+        "pattern objectBoundingBox micro-tile",
+        '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><defs><pattern id="p" width="0.0001" height="0.0001"><rect width="1" height="1"/></pattern></defs><rect width="64" height="64" fill="url(#p)"/></svg>',
+      ],
+      [
+        "cyclic feImage reference",
+        '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><g id="a"><filter id="f"><feImage href="#a"/></filter><rect width="10" height="10" filter="url(#f)"/></g></svg>',
+      ],
+    ] as const) {
+      assert.equal(inspectSvgPayload(svgBuf(svg)).ok, false, `SVG ${label} must be rejected`);
+    }
+    // Normal small pattern with valid tile size & modest transform remains allowed.
+    const benignPatternSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="16" height="16"><rect width="8" height="8"/></pattern></defs><g transform="scale(2)"><g transform="scale(2)"><rect width="64" height="64" fill="url(#p)"/></g></g></svg>';
+    assert.equal(inspectSvgPayload(svgBuf(benignPatternSvg)).ok, true, "benign SVG pattern & 4x nested transform must remain allowed");
+  }
+
+  // 4. Reused-frame cross-epoch async execution persistence guards (Blob/Response/Request/fetch/crypto.subtle,
+  //    HTMLCanvasElement.toBlob, OffscreenCanvas.convertToBlob, createImageBitmap, and OfflineAudioContext.startRendering).
+  {
+    let epoch = 1;
+    let active = true;
+    const cryptoObj: Record<string, unknown> = { subtle: { digest: async () => new ArrayBuffer(0) } };
+    let resolveBlob!: (v: string) => void;
+    let resolveFetch!: (v: string) => void;
+    class FakeBlob {
+      text() {
+        return new Promise<string>((r) => {
+          resolveBlob = r;
+        });
+      }
+      arrayBuffer() {
+        return Promise.resolve(new ArrayBuffer(1));
+      }
+      bytes() {
+        return Promise.resolve(new Uint8Array(1));
+      }
+    }
+    class FakeResponse {
+      text() {
+        return Promise.resolve("ok");
+      }
+      arrayBuffer() {
+        return Promise.resolve(new ArrayBuffer(1));
+      }
+      json() {
+        return Promise.resolve({});
+      }
+      bytes() {
+        return Promise.resolve(new Uint8Array(1));
+      }
+      blob() {
+        return Promise.resolve(new FakeBlob());
+      }
+    }
+    const fakeTarget: Record<string, unknown> = {
+      SubtleCrypto: class {},
+      Crypto: class {},
+      crypto: cryptoObj,
+      Blob: FakeBlob,
+      Response: FakeResponse,
+      Request: FakeResponse,
+      fetch: () =>
+        new Promise<string>((r) => {
+          resolveFetch = r;
+        }),
+    };
+    installReusedFrameAsyncGuards({
+      label: "Test",
+      getEpoch: () => epoch,
+      isActive: () => active,
+      scopeFetch: true,
+      target: fakeTarget,
+    });
+    assert.equal(fakeTarget.SubtleCrypto, undefined, "SubtleCrypto must be disabled in reused frames");
+    assert.equal(cryptoObj.subtle, undefined, "crypto.subtle must be disabled in reused frames");
+    // Same-epoch call resolves normally.
+    assert.equal(await new FakeResponse().text(), "ok");
+    // Stale-epoch Blob.text() and fetch() must NEVER settle (.then/.catch/.finally stay silent).
+    let staleSettled = 0;
+    const staleBlobP = new FakeBlob().text().then(
+      () => { staleSettled++; },
+      () => { staleSettled++; },
+    );
+    const staleFetchP = (fakeTarget.fetch as () => Promise<string>)().then(
+      () => { staleSettled++; },
+      () => { staleSettled++; },
+    );
+    epoch = 2; // epoch advanced before native promises resolved
+    resolveBlob("stale");
+    resolveFetch("stale");
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(staleSettled, 0, "stale-epoch Blob.text() and fetch() must never fire callbacks in Epoch 2");
+    void staleBlobP;
+    void staleFetchP;
+    // Inactive (stopped) calls also stay pending.
+    active = false;
+    let stoppedSettled = 0;
+    void new FakeResponse().text().then(() => { stoppedSettled++; });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(stoppedSettled, 0, "stopped-frame Response.text() must never resolve");
+    // Ensure graphics & audio guard helpers accept asyncEpoch cleanly in isolated child checks.
+    assert.equal(typeof installGraphicsAllocationGuards, "function");
+    assert.equal(typeof installAudioAllocationGuards, "function");
+  }
+
+  // 5. Electron packaged fatal switches: keychain downgrade, disable-features, Blink features, localhost/TLS/proxy switches.
+  for (const sw of [
+    "use-mock-keychain",
+    "password-store",
+    "disable-features",
+    "allow-insecure-localhost",
+    "enable-blink-features",
+    "disable-blink-features",
+    "ignore-certificate-errors",
+    "ignore-certificate-errors-spki-list",
+    "proxy-server",
+    "proxy-pac-url",
+    "proxy-bypass-list",
+    "host-resolver-rules",
+    "disk-cache-dir",
+  ]) {
+    assert.ok(FATAL_PACKAGED_CHROMIUM_SWITCHES.includes(sw), `Expected ${sw} in FATAL_PACKAGED_CHROMIUM_SWITCHES`);
+    assert.ok(DANGEROUS_PACKAGED_CHROMIUM_SWITCHES.includes(sw), `Expected ${sw} in DANGEROUS_PACKAGED_CHROMIUM_SWITCHES`);
+  }
+  assert.deepEqual(
+    findFatalPackagedChromiumSwitches([
+      "/app/OmniSynth",
+      "--use-mock-keychain",
+      "--password-store=basic",
+      "--disable-features=SitePerProcess",
+      "--allow-insecure-localhost",
+      "--enable-blink-features=MojoJS",
+    ]),
+    ["use-mock-keychain", "password-store", "disable-features", "allow-insecure-localhost", "enable-blink-features"],
+  );
+
+  // 6. readRegularFileBounded rejects parent-directory symlink swaps and post-consent (dev, ino) file swaps,
+  //    and electron/bridge.ts + electron/main.ts re-verify each grant entry individually with (dev, ino).
+  {
+    const { statSync } = await import("node:fs");
+    const root = mkdtempSync(join(tmpdir(), "omnisynth-toctou-"));
+    try {
+      const realDir = join(root, "real");
+      const decoyDir = join(root, "decoy");
+      mkdirSync(realDir);
+      mkdirSync(decoyDir);
+      const benign = join(realDir, "note.txt");
+      const secret = join(decoyDir, "note.txt");
+      writeFileSync(benign, "hello");
+      writeFileSync(secret, "SECRET_TOKEN");
+      const stBenign = statSync(benign);
+      const stSecret = statSync(secret);
+
+      // Normal consented read with matching (dev, ino) and non-symlink ancestors succeeds.
+      const realBenign = realpathSync(benign);
+      assert.equal(
+        readRegularFileBounded(realBenign, 1024, {
+          noFollow: true,
+          noFollowAncestors: true,
+          expectedDev: stBenign.dev,
+          expectedIno: stBenign.ino,
+        }).toString("utf8"),
+        "hello",
+      );
+
+      // Swapped file identity (different inode at same path) is rejected fail-closed.
+      assert.throws(
+        () =>
+          readRegularFileBounded(realBenign, 1024, {
+            noFollow: true,
+            noFollowAncestors: true,
+            expectedDev: stSecret.dev,
+            expectedIno: stSecret.ino,
+          }),
+        /file identity changed/,
+      );
+
+      // Parent-directory symlink pointing to decoyDir is rejected even though final basename is a regular file.
+      const linkParent = join(root, "stage-dir");
+      symlinkSync(decoyDir, linkParent);
+      assert.throws(
+        () =>
+          readRegularFileBounded(join(linkParent, "note.txt"), 1024, {
+            noFollow: true,
+            noFollowAncestors: true,
+          }),
+        /symlinked ancestor directory/,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bridgeSrc = readFileSync(join(process.cwd(), "electron", "bridge.ts"), "utf8");
+    const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
+    assert.match(bridgeSrc, /entries\.push\(\{\s*realPath:\s*check\.realPath,\s*dev:\s*st\.dev,\s*ino:\s*st\.ino\s*\}\)/);
+    assert.match(bridgeSrc, /this\.readAttachments\(grant\.entries,\s*reverifyEntry\)/);
+    assert.match(mainSrc, /noFollowAncestors:\s*true/);
+    assert.match(mainSrc, /expectedDev:\s*entry\.dev/);
+    assert.match(mainSrc, /expectedIno:\s*entry\.ino/);
+    assert.match(mainSrc, /reverify\?\.\(entry\)/);
+  }
+});

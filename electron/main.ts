@@ -195,26 +195,35 @@ const bridge = new Bridge({
     qaPort,
     qaConsentAllowed,
   }),
-  readAttachments: (paths) => {
+  readAttachments: (entries, reverify) => {
     const out: Attachment[] = [];
     const skipped: string[] = [];
     let remaining = MAX_TOTAL_ATTACHMENT_BYTES;
-    for (const p of paths) {
+    for (const entry of entries) {
+      const p = entry.realPath;
       if (remaining <= 0) {
         skipped.push(
           `${basename(p)}: total attachment size exceeds ${Math.round(MAX_TOTAL_ATTACHMENT_BYTES / 1024 / 1024)} MB`,
         );
         continue;
       }
+      // Re-verify canonical policy right before opening this individual file (not upfront in a batch)
+      // and enforce ancestor symlink rejection + consented (dev, ino) file identity on the open fd.
+      reverify?.(entry);
       try {
-        // Bridge grants always hold canonical realPath values re-verified right before read;
-        // refuse symlinks here to close any TOCTOU swap window between consent and openSync.
-        const a = readAttachment(p, { noFollow: true, maxBytes: Math.min(MAX_ATTACHMENT_BYTES, remaining) });
+        const a = readAttachment(p, {
+          noFollow: true,
+          noFollowAncestors: true,
+          expectedDev: entry.dev,
+          expectedIno: entry.ino,
+          maxBytes: Math.min(MAX_ATTACHMENT_BYTES, remaining),
+        });
         if (a) {
           remaining = Math.max(0, remaining - a.size);
           out.push(a);
         }
       } catch (error) {
+        if (error instanceof AttachmentChangedError) throw error;
         skipped.push(errorMessage(error));
       }
     }
@@ -426,7 +435,23 @@ function readAttachmentsReportingSkips(paths: string[]): Array<Attachment | null
   return out;
 }
 
-function readAttachment(path: string, opts: { noFollow?: boolean; maxBytes?: number } = {}): Attachment | null {
+class AttachmentChangedError extends Error {
+  constructor() {
+    super("An attachment changed or became unavailable after consent; please retry.");
+    this.name = "AttachmentChangedError";
+  }
+}
+
+function readAttachment(
+  path: string,
+  opts: {
+    noFollow?: boolean;
+    noFollowAncestors?: boolean;
+    expectedDev?: number;
+    expectedIno?: number;
+    maxBytes?: number;
+  } = {},
+): Attachment | null {
   const ext = extname(path).toLowerCase();
   const kind: Attachment["kind"] | null = IMAGE_EXT.has(ext) ? "image" : AUDIO_EXT.has(ext) ? "audio" : TEXT_EXT.has(ext) ? "text" : null;
   if (!kind) return null;
@@ -440,6 +465,9 @@ function readAttachment(path: string, opts: { noFollow?: boolean; maxBytes?: num
         throw new Error(`${basename(path)}: total attachment size exceeds ${Math.round(MAX_TOTAL_ATTACHMENT_BYTES / 1024 / 1024)} MB`);
       }
       throw new Error(`${basename(path)} is ${Math.round(err.actualBytes / 1024 / 1024)} MB; attachments are limited to ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB`);
+    }
+    if (opts.expectedDev !== undefined || opts.expectedIno !== undefined) {
+      throw new AttachmentChangedError();
     }
     return null; // vanished, unreadable, or non-regular file: skip it, keep the others
   }

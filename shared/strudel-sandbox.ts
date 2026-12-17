@@ -96,11 +96,17 @@ const _WeakSetHas = WeakSet.prototype.has;
 const _WeakSetAdd = WeakSet.prototype.add;
 
 /** Maximum additive harmonic partial count allowed for Strudel synth waveforms before `waveformN` allocation. */
-export const MAX_STRUDEL_SYNTH_PARTIALS = 4096;
-/** Maximum total duration (seconds) synthesized in JS by Superdough ZZFX `buildSamples` before `createBuffer`. */
+export const MAX_STRUDEL_SYNTH_PARTIALS = 512;
+/** Maximum cumulative duration (seconds) synthesized in JS by Superdough ZZFX `buildSamples` before `createBuffer`. */
 export const MAX_STRUDEL_ZZFX_SECONDS = 20;
 /** Maximum cumulative duration (seconds) synthesized via Superdough ZZFX per render or evaluation. */
 export const MAX_STRUDEL_CUMULATIVE_ZZFX_SECONDS = 120;
+/** Maximum uncached `s("crackle")` 2-second AudioBuffer triggers allowed per offline render. */
+export const MAX_STRUDEL_CRACKLE_TRIGGERS = 256;
+/** Maximum cumulative additive-synth `waveformN` / `createPeriodicWave` harmonics allowed per offline render. */
+export const MAX_STRUDEL_PERIODIC_WAVE_HARMONICS = 262_144;
+/** Maximum uncached reversed sample (`speed < 0`) `AudioBuffer` clones allowed per offline render. */
+export const MAX_STRUDEL_REVERSED_SAMPLE_TRIGGERS = 512;
 /** Maximum chained FX stages allowed per hap in `hap.value.FX`. */
 export const MAX_STRUDEL_FX_CHAIN = 16;
 /** Maximum modulator IDs (`lfo.__ids`, `env.__ids`, `bmod.__ids`) allowed per FX stage. */
@@ -203,6 +209,8 @@ const SHADOWED_STRUDEL_CONTROL_KEYS: readonly string[] = [
   "roomsize",
   "roomfade",
   "partials",
+  "phases",
+  "density",
   "zzfx",
   "cps",
 ];
@@ -1098,6 +1106,39 @@ function clampPartialsValue(raw: unknown): unknown {
   return _MathMin(MAX_STRUDEL_SYNTH_PARTIALS, _MathTrunc(n));
 }
 
+function sanitizePhasesValue(raw: unknown): number[] | undefined {
+  if (raw === undefined || raw === null || typeof raw !== "object") return undefined;
+  const rawLen = _Number((raw as { length?: unknown }).length);
+  if (!_isFinite(rawLen) || rawLen <= 0) return [];
+  const len = _MathMin(MAX_STRUDEL_SYNTH_PARTIALS, _MathTrunc(rawLen));
+  const copy: number[] = new Array(len);
+  for (let i = 0; i < len; i++) {
+    const v = _Number((raw as Record<number, unknown>)[i]);
+    copy[i] = _isFinite(v) ? _MathMax(-1e6, _MathMin(1e6, v)) : 0;
+  }
+  return copy;
+}
+
+/**
+ * Count the number of additive harmonics `waveformN()` will synthesize for a sanitized
+ * hap value (returns `0` when stock oscillators are used instead of `createPeriodicWave`).
+ */
+export function countStrudelPeriodicWaveHarmonics(val: unknown, soundName: string): number {
+  if (!val || typeof val !== "object") return 0;
+  if (!_ReflectApply(_SetHas, SYNTH_PARTIAL_SOUNDS, [soundName]) || soundName === "sine") return 0;
+  const rec = val as Record<string, unknown>;
+  const partials = rec.partials !== undefined && rec.partials !== null ? rec.partials : rec.n;
+  if (!partials) return 0;
+  if (typeof partials === "number") {
+    return _isFinite(partials) && partials > 0 ? _MathMin(MAX_STRUDEL_SYNTH_PARTIALS, _MathTrunc(partials)) : 0;
+  }
+  if (typeof partials === "object") {
+    const len = _Number((partials as { length?: unknown }).length);
+    return _isFinite(len) && len > 0 ? _MathMin(MAX_STRUDEL_SYNTH_PARTIALS, _MathTrunc(len)) : 0;
+  }
+  return 0;
+}
+
 function clampZzfxParamsArray(raw: unknown): Array<number | undefined> | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const rawLen = _Number((raw as { length?: unknown }).length);
@@ -1722,6 +1763,11 @@ export interface StrudelVoiceAdmissionHooks {
   onDone?: () => void;
 }
 
+export interface StrudelVoiceTriggerMeta {
+  /** True when the soundMap entry is a sample bank entry (can invoke `reverseBuffer()` when `speed < 0`). */
+  readonly isSample: boolean;
+}
+
 export interface SanitizeStrudelHapOptions {
   /** Allow `analyze: 1` for the desktop Strudel frame's built-in level meter; all other analyser IDs are stripped. */
   allowMeterAnalyze?: boolean;
@@ -1731,7 +1777,12 @@ export interface SanitizeStrudelHapOptions {
    * Optional trusted callback invoked synchronously before Superdough `onTrigger`.
    * Returning `false` skips the voice; returning lifecycle hooks binds handle/completion callbacks to that exact trigger.
    */
-  beforeVoiceTrigger?: (t: unknown, val: unknown, soundName: string) => boolean | StrudelVoiceAdmissionHooks | void;
+  beforeVoiceTrigger?: (
+    t: unknown,
+    val: unknown,
+    soundName: string,
+    meta?: StrudelVoiceTriggerMeta,
+  ) => boolean | StrudelVoiceAdmissionHooks | void;
   /** Optional trusted callback invoked before Superdough ZZFX `buildSamples()` to enforce a cumulative synthesis budget. */
   consumeZzfxSeconds?: (seconds: number) => boolean;
   /** Optional trusted callback notified with genuine voice handles returned by Superdough `onTrigger` calls. */
@@ -2025,6 +2076,17 @@ export function sanitizeStrudelHapValue(
   const effectiveSound = resolveEffectiveSoundName(out, explicitSoundName);
   if (_ObjectHasOwn(out, "partials") && out.partials !== undefined) {
     out.partials = clampPartialsValue(out.partials);
+  }
+  if (_ObjectHasOwn(out, "phases") && out.phases !== undefined) {
+    const cleanPhases = sanitizePhasesValue(out.phases);
+    if (cleanPhases === undefined) {
+      deleteAndShadow(out, "phases");
+    } else {
+      out.phases = cleanPhases;
+    }
+  }
+  if (_ObjectHasOwn(out, "density") && out.density !== undefined) {
+    out.density = clampFinite(out.density, 0, 100, 0.02);
   }
   if (effectiveSound === "bus") {
     const bn = _ObjectHasOwn(out, "n") && out.n !== undefined ? _Number(out.n) : 0;
@@ -2562,7 +2624,7 @@ function sanitizeSoundMapEntry(
           }
         }
         const beforeTrigger = curOpts?.beforeVoiceTrigger;
-        const admission = beforeTrigger ? beforeTrigger(t, safeVal, lower) : undefined;
+        const admission = beforeTrigger ? beforeTrigger(t, safeVal, lower, { isSample: isSampleEntry }) : undefined;
         if (admission === false) {
           return undefined;
         }

@@ -140,6 +140,11 @@ await withCleanup(async () => {
       "--single-process",
       "--host-rules=MAP * 127.0.0.1",
       "--disable-site-isolation-for-policy",
+      "--disable-features=SitePerProcess,NetworkServiceSandbox",
+      "--use-mock-keychain",
+      "--password-store=basic",
+      "--allow-insecure-localhost",
+      "--enable-blink-features=MojoJS",
       `--ssl-key-log-file=${keylogMarker}`,
       `--log-file=${keylogMarker}`,
     ]) {

@@ -67,6 +67,7 @@ const _ArrayBufferProto = ArrayBuffer.prototype;
 const _abByteLengthGet = _ObjectGetOwnPropertyDescriptor(_ArrayBufferProto, "byteLength")?.get;
 const _typedArrayProto = typeof Uint8Array !== "undefined" ? (_ObjectGetPrototypeOf(Uint8Array.prototype) as object | null) : null;
 const _typedArrayLenGet = _typedArrayProto ? _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "length")?.get : undefined;
+const _Promise = Promise;
 const _PromiseReject = Promise.reject.bind(Promise);
 const _PromiseResolve = Promise.resolve.bind(Promise);
 const _PromiseThen = Promise.prototype.then;
@@ -1098,10 +1099,191 @@ function hasEmbeddedContainerSignature(b: Uint8Array, pos: number): boolean {
   );
 }
 
+// Maximum channels an in-band AAC Program Config Element (ID_PCE) can declare in FFmpeg
+// (16 CPEs + 16 SCEs + 3 LFEs = 51; Chromium AudioBuffer caps at 32).
+const MAX_AAC_PCE_CHANNELS = 51;
+
+/**
+ * Inspect an AAC `raw_data_block` payload `[start, end)` from bit 0 for disallowed in-band
+ * `ID_PCE` (`id_syn_ele === 5`) syntactic elements that dynamically hijack channel count
+ * (up to 32–51 channels) even when `esds` or ADTS declares `channel_configuration != 0`.
+ * Walks leading `ID_DSE` (`4`), `ID_FIL` (`6`), zero-spectral-data `ID_SCE` (`0`) / `ID_CPE` (`1`),
+ * and byte-aligned concatenated blocks after `ID_END` (`7`) with zero false positives on normal AAC.
+ */
+function inspectAacInBandPce(b: Uint8Array, start: number, end: number): "pce" | "clean" | "opaque" {
+  const byteLen = end - start;
+  if (byteLen <= 0) return "clean";
+  const bitLen = byteLen * 8;
+  let bitPos = 0;
+
+  const readBits = (n: number): number => {
+    if (n <= 0) return 0;
+    if (bitPos + n > bitLen) return -1;
+    let val = 0;
+    for (let i = 0; i < n; i++) {
+      const byteIdx = start + (bitPos >> 3);
+      const bitIdx = 7 - (bitPos & 7);
+      val = (val << 1) | ((b[byteIdx] >> bitIdx) & 1);
+      bitPos++;
+    }
+    return val;
+  };
+
+  // Skip an `ics_info()` + zero-spectral `section_data()` / flags when an ICS carries no
+  // non-zero Huffman bands (covers silent `ID_SCE`/`ID_CPE` preambles before an in-band `ID_PCE`).
+  const trySkipZeroSpectralIcs = (
+    sharedIcs: { windowSequence: number; maxSfb: number; numWindowGroups: number } | null,
+  ): boolean => {
+    // global_gain (8 bits)
+    if (readBits(8) < 0) return false;
+    let windowSequence = 0;
+    let maxSfb = 0;
+    let numWindowGroups = 1;
+    if (sharedIcs) {
+      windowSequence = sharedIcs.windowSequence;
+      maxSfb = sharedIcs.maxSfb;
+      numWindowGroups = sharedIcs.numWindowGroups;
+    } else {
+      const ics = parseIcsInfo();
+      if (!ics) return false;
+      windowSequence = ics.windowSequence;
+      maxSfb = ics.maxSfb;
+      numWindowGroups = ics.numWindowGroups;
+    }
+    // section_data(): only skip when every band uses ZERO_HCB (0), which has 0 scale_factor & spectral bits.
+    if (maxSfb > 0) {
+      const sectBits = windowSequence === 2 ? 3 : 5;
+      const sectEsc = (1 << sectBits) - 1;
+      for (let g = 0; g < numWindowGroups; g++) {
+        let k = 0;
+        while (k < maxSfb) {
+          const cb = readBits(4);
+          if (cb !== 0) return false;
+          let sectLen = 0;
+          for (;;) {
+            const incr = readBits(sectBits);
+            if (incr < 0) return false;
+            sectLen += incr;
+            if (incr < sectEsc) break;
+            if (sectLen > maxSfb) return false;
+          }
+          if (sectLen <= 0 || k + sectLen > maxSfb) return false;
+          k += sectLen;
+        }
+      }
+    }
+    // pulse_data_present, tns_data_present, gain_control_data_present: stop if any is 1.
+    const pulse = readBits(1);
+    const tns = readBits(1);
+    const gain = readBits(1);
+    if (pulse !== 0 || tns !== 0 || gain !== 0) return false;
+    return true;
+  };
+
+  const parseIcsInfo = (): { windowSequence: number; maxSfb: number; numWindowGroups: number } | null => {
+    const reserved = readBits(1);
+    const windowSequence = readBits(2);
+    const windowShape = readBits(1);
+    if (reserved < 0 || windowSequence < 0 || windowShape < 0) return null;
+    if (windowSequence === 2) {
+      const maxSfb = readBits(4);
+      const grouping = readBits(7);
+      if (maxSfb < 0 || grouping < 0) return null;
+      let numWindowGroups = 1;
+      for (let i = 0; i < 7; i++) {
+        if (((grouping >> (6 - i)) & 1) === 0) numWindowGroups++;
+      }
+      return { windowSequence, maxSfb, numWindowGroups };
+    }
+    const maxSfb = readBits(6);
+    const predictor = readBits(1);
+    if (maxSfb < 0 || predictor !== 0) return null;
+    return { windowSequence, maxSfb, numWindowGroups: 1 };
+  };
+
+  const maxSteps = _MathMin(4096, byteLen + 64);
+  for (let step = 0; step < maxSteps && bitPos + 3 <= bitLen; step++) {
+    const elemId = readBits(3);
+    if (elemId < 0) return "clean";
+    if (elemId === 5) {
+      // ID_PCE: Program Config Element — can override declared channel layout up to 51 channels.
+      return "pce";
+    }
+    if (elemId === 7) {
+      // ID_END: byte-align and inspect any concatenated subsequent raw_data_block in the same packet.
+      bitPos = (bitPos + 7) & ~7;
+      continue;
+    }
+    if (elemId === 4) {
+      // ID_DSE: 4-bit tag, 1-bit byte_align_flag, 8-bit count (+ 8-bit esc if 255), payload bytes.
+      const tag = readBits(4);
+      const alignFlag = readBits(1);
+      let cnt = readBits(8);
+      if (tag < 0 || alignFlag < 0 || cnt < 0) return "opaque";
+      if (cnt === 255) {
+        const esc = readBits(8);
+        if (esc < 0) return "opaque";
+        cnt += esc;
+      }
+      if (alignFlag === 1) bitPos = (bitPos + 7) & ~7;
+      bitPos += cnt * 8;
+      if (bitPos > bitLen) return "opaque";
+      continue;
+    }
+    if (elemId === 6) {
+      // ID_FIL: 4-bit count (+ 8-bit esc - 1 if 15), payload bytes.
+      let cnt = readBits(4);
+      if (cnt < 0) return "opaque";
+      if (cnt === 15) {
+        const esc = readBits(8);
+        if (esc < 0) return "opaque";
+        cnt += esc - 1;
+      }
+      bitPos += cnt * 8;
+      if (bitPos > bitLen) return "opaque";
+      continue;
+    }
+    if (elemId === 0) {
+      // ID_SCE: 4-bit tag + single ICS
+      if (readBits(4) < 0) return "opaque";
+      if (!trySkipZeroSpectralIcs(null)) return byteLen >= 10 ? "opaque" : "clean";
+      continue;
+    }
+    if (elemId === 1) {
+      // ID_CPE: 4-bit tag + 1-bit common_window + two ICS streams
+      const tag = readBits(4);
+      const commonWindow = readBits(1);
+      if (tag < 0 || commonWindow < 0) return "opaque";
+      if (commonWindow === 1) {
+        const sharedIcs = parseIcsInfo();
+        if (!sharedIcs) return byteLen >= 10 ? "opaque" : "clean";
+        const msMask = readBits(2);
+        if (msMask < 0 || msMask === 3) return byteLen >= 10 ? "opaque" : "clean";
+        if (msMask === 1) {
+          const maskBits = sharedIcs.numWindowGroups * sharedIcs.maxSfb;
+          bitPos += maskBits;
+          if (bitPos > bitLen) return byteLen >= 10 ? "opaque" : "clean";
+        }
+        if (!trySkipZeroSpectralIcs(sharedIcs) || !trySkipZeroSpectralIcs(sharedIcs)) {
+          return byteLen >= 10 ? "opaque" : "clean";
+        }
+      } else {
+        if (!trySkipZeroSpectralIcs(null) || !trySkipZeroSpectralIcs(null)) {
+          return byteLen >= 10 ? "opaque" : "clean";
+        }
+      }
+      continue;
+    }
+    // ID_CCE (2) or ID_LFE (3): stop walking this block.
+    return byteLen >= 10 ? "opaque" : "clean";
+  }
+  return bitPos + 3 <= bitLen ? "opaque" : "clean";
+}
+
 function parseAdtsFrameHeader(
   b: Uint8Array,
   pos: number,
-): { frameSize: number; headerSize: number; samplesPerFrame: number; channels: number; sampleRate: number; pce: boolean; headerKey: number } | null {
+): { frameSize: number; headerSize: number; blocks: number; samplesPerFrame: number; channels: number; sampleRate: number; pce: boolean; headerKey: number } | null {
   if (pos + 7 > b.length) return null;
   // ADTS syncword 0xFFF with MPEG layer == 00 (bits 1..2 of byte 1 are 0).
   if (b[pos] !== 0xff || (b[pos + 1] & 0xf6) !== 0xf0) return null;
@@ -1123,7 +1305,7 @@ function parseAdtsFrameHeader(
   const effectiveBlocks = _MathMax(blocks, _MathFloor(payloadBytes / 4));
   // Consistency key: MPEG-2/4 ID + layer + profile + sample_rate_index + channel_configuration.
   const headerKey = (((b[pos + 1] & 0x0e) << 16) | ((b[pos + 2] & 0xfd) << 8) | (b[pos + 3] & 0xc0)) >>> 0;
-  return { frameSize, headerSize, samplesPerFrame: effectiveBlocks * blockSamples, channels, sampleRate, pce: chCfg === 0, headerKey };
+  return { frameSize, headerSize, blocks, samplesPerFrame: effectiveBlocks * blockSamples, channels, sampleRate, pce: chCfg === 0, headerKey };
 }
 
 const POLYGLOT_PROBE_LIMIT_BYTES = 262_144;
@@ -1192,6 +1374,8 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
   const startPos = id3.pos;
   let pos = startPos;
   let totalSamples = 0;
+  let totalOpaqueFrameSamples = 0;
+  let hasOpaqueAdtsFrame = false;
   let frames = 0;
   let totalSkipped = 0;
   let expectedHeaderKey = -1;
@@ -1221,10 +1405,15 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
             return { ok: false, reason: "inconsistent ADTS AAC stream parameters" };
           }
           frames++;
+          const pStart = pos + hdr.headerSize;
+          const pceStatus = inspectAacInBandPce(b, pStart, nextPos);
+          if (pceStatus === "pce") {
+            return { ok: false, reason: "ADTS AAC frame contains disallowed in-band PCE element" };
+          }
+          if (pceStatus === "opaque") hasOpaqueAdtsFrame = true;
           // Reject embedded ADTS frames packed inside an outer ADTS frame payload (e.g., 8 kHz 6ch
           // ADTS inside a 48 kHz 1ch ADTS frame) which cause FFmpeg's AAC decoder to override metadata.
           if (hdr.frameSize - hdr.headerSize >= 11) {
-            const pStart = pos + hdr.headerSize;
             for (let ep = pStart; ep + 7 <= nextPos; ep++) {
               if (b[ep] !== 0xff || (b[ep + 1] & 0xf6) !== 0xf0) continue;
               const inner = parseAdtsFrameHeader(b, ep);
@@ -1243,8 +1432,19 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
             }
           }
           const scale = resampleScale(hdr.sampleRate, targetSampleRate);
-          totalSamples += _MathCeil(hdr.samplesPerFrame * hdr.channels * scale);
-          if (!_isFinite(totalSamples) || totalSamples > maxSamples) {
+          const payloadBytes = hdr.frameSize - hdr.headerSize;
+          const isOversizedAdts = payloadBytes > 768 * _MathMax(1, hdr.channels);
+          // Multi-block ADTS frames (`number_of_raw_data_blocks_in_frame > 0`) or oversized opaque
+          // frames can embed an in-band ID_PCE after non-silent spectral data; bill worst-case PCE channels.
+          const effectiveChannels =
+            hdr.blocks > 1 || (pceStatus === "opaque" && isOversizedAdts)
+              ? _MathMax(MAX_AAC_PCE_CHANNELS, hdr.channels)
+              : hdr.channels;
+          totalSamples += _MathCeil(hdr.samplesPerFrame * effectiveChannels * scale);
+          const blockSamples = hdr.sampleRate <= 24000 ? 2048 : 1024;
+          totalOpaqueFrameSamples += _MathCeil(hdr.blocks * blockSamples * _MathMax(MAX_AAC_PCE_CHANNELS, hdr.channels) * scale);
+          const worstSamples = hasOpaqueAdtsFrame ? _MathMax(totalSamples, totalOpaqueFrameSamples) : totalSamples;
+          if (!_isFinite(worstSamples) || worstSamples > maxSamples) {
             return { ok: false, reason: `decoded AAC audio exceeds maximum audio sample budget (${maxSamples} samples)` };
           }
           pos = nextPos;
@@ -1271,7 +1471,8 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
   // Bound against CRC-8-validated FLAC frames across the payload (with a conservative 8 kHz floor).
   const flacScan = scanFlacFrameSamples(b, startPos, b.length, 8000, maxSamples, targetSampleRate);
   if (!flacScan.ok) return flacScan;
-  return { ok: true, samples: _MathMax(totalSamples, flacScan.samples) };
+  const finalSamples = hasOpaqueAdtsFrame ? _MathMax(totalSamples, totalOpaqueFrameSamples) : totalSamples;
+  return { ok: true, samples: _MathMax(finalSamples, flacScan.samples) };
 }
 
 function estimateMp3(
@@ -1866,9 +2067,14 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
   // descriptors (e.g. mp4v OTI=0x20) from audio-smuggling descriptors (e.g. OTI=0x6b MP3 / 0x40 AAC)
   // that FFmpeg's mov demuxer promotes to AVMEDIA_TYPE_AUDIO even on hdlr="vide" tracks.
   const isPureVideoEsds = (bodyStart: number, bodyEnd: number): boolean => {
-    let p = bodyStart;
-    if (p + 4 > bodyEnd) return false;
-    if (b[p] === 0 && b[p + 1] === 0 && b[p + 2] === 0 && b[p + 3] === 0) p += 4;
+    // ISO/IEC 14496-12 `esds` is always a FullBox with a mandatory 4-byte version+flags header
+    // that FFmpeg's `ff_mov_read_esds()` skips unconditionally. Fail closed on non-zero version/flags
+    // so crafted bytes 0..3 cannot create a 4-byte parser offset differential hiding an audio OTI.
+    if (bodyStart + 4 >= bodyEnd) return false;
+    if (b[bodyStart] !== 0 || b[bodyStart + 1] !== 0 || b[bodyStart + 2] !== 0 || b[bodyStart + 3] !== 0) {
+      return false;
+    }
+    const p = bodyStart + 4;
     let foundDecConfig = false;
     let validVideoOti = false;
     const readLenLocal = (off: number, lim: number): { len: number; next: number } | null => {
@@ -1891,7 +2097,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         const sz = readLenLocal(cur, lim);
         if (!sz) return false;
         const dStart = sz.next;
-        const dEnd = _MathMin(lim, dStart + sz.len);
+        if (dStart + sz.len > lim) return false;
+        const dEnd = dStart + sz.len;
         if (tag === 0x03) {
           if (dStart + 3 > dEnd) return false;
           let off = dStart + 2;
@@ -1915,7 +2122,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         cur = dEnd;
         while (cur < lim && b[cur] === 0) cur++;
       }
-      return true;
+      return cur === lim;
     };
     return scan(p, bodyEnd, 0) && validVideoOti;
   };
@@ -2884,6 +3091,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     const aacHasChunkTable =
       curTrack.chunkOffsets !== null || curTrack.stscRuns !== null || curTrack.chunkTableInvalid;
     let aacChunksVerified = false;
+    let hasOpaqueAacSample = false;
     if (curTrack.isAac && curTrack.stszBytes > 0 && aacHasChunkTable) {
       const offsets = curTrack.chunkOffsets;
       const runs = curTrack.stscRuns;
@@ -2916,7 +3124,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           const n = _MathMin(runs[runIdx].samplesPerChunk, curTrack.stszEntryCount - sampleIdx);
           let sPos = offsets[ci];
           for (let k = 0; k < n; k++) {
-            const sLen = fixed > 0 ? fixed : sizes![sampleIdx + k];
+            const sLen = fixed > 0 ? fixed : sizes![sampleIdx];
             sampleIdx++;
             if (!_isFinite(sPos) || sPos < 0 || sLen < 0 || sPos + sLen > b.length) {
               allSamplesChecked = false;
@@ -2925,6 +3133,14 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             if (scannedAacBytes + sLen > b.length) {
               allSamplesChecked = false;
               break;
+            }
+            // Reject in-band AAC ID_PCE elements (which dynamically reconfigure output layout up to 32-51 channels).
+            if (sLen > 0) {
+              const pceStatus = inspectAacInBandPce(b, sPos, sPos + sLen);
+              if (pceStatus === "pce") {
+                return { ok: false, reason: "MP4 AAC track contains disallowed in-band PCE element" };
+              }
+              if (pceStatus === "opaque") hasOpaqueAacSample = true;
             }
             // Raw AAC `raw_data_block` starts with a 3-bit syntactic element ID (0..6; 7=ID_END),
             // never with an ADTS syncword `0xFF 0xF0..0xFF`. Reject samples starting with ADTS
@@ -2960,17 +3176,27 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     // mappings (`stco`/`co64`/`stsc`, which FFmpeg requires to read any sample bytes) or an
     // oversized single `stsz` sample exceeding the ISO 14496-3 768 B/ch AAC bit-reservoir ceiling.
     const aacOversizedSample = curTrack.stszMaxSampleBytes > 768 * _MathMax(1, curTrack.channels);
+    const aacRawChannels =
+      hasOpaqueAacSample && aacOversizedSample
+        ? _MathMax(MAX_AAC_PCE_CHANNELS, curTrack.channels)
+        : curTrack.channels;
     const fromAacRawBytes =
       curTrack.isAac && curTrack.stszBytes > 0 && (aacHasChunkTable || aacOversizedSample)
-        ? _MathCeil(_MathFloor(curTrack.stszBytes / 4) * spp * curTrack.channels * scale)
+        ? _MathCeil(_MathFloor(curTrack.stszBytes / 4) * spp * aacRawChannels * scale)
+        : 0;
+    // When any sample contains non-zero Huffman spectral data that could precede an in-band ID_PCE,
+    // bound per-packet output against worst-case PCE channel expansion.
+    const fromAacOpaquePackets =
+      curTrack.isAac && hasOpaqueAacSample && curTrack.stszEntryCount > 0
+        ? _MathCeil(curTrack.stszEntryCount * spp * _MathMax(MAX_AAC_PCE_CHANNELS, curTrack.channels) * scale)
         : 0;
     // When chunk sample bytes were declared but could not be exhaustively inspected for in-band
-    // ADTS (invalid, truncated, or aliased chunk table), bound against worst-case ADTS override.
+    // ADTS or ID_PCE (invalid, truncated, or aliased chunk table), bound against worst-case override.
     const fromAacUnverified =
       curTrack.isAac && curTrack.stszBytes > 0 && aacHasChunkTable && !aacChunksVerified
-        ? _MathCeil(_MathFloor(curTrack.stszBytes / 4) * 2048 * _MathMax(8, curTrack.channels) * resampleScale(7350, targetSampleRate))
+        ? _MathCeil(_MathFloor(curTrack.stszBytes / 4) * 2048 * _MathMax(MAX_AAC_PCE_CHANNELS, curTrack.channels) * resampleScale(7350, targetSampleRate))
         : 0;
-    const fromAacBytes = _MathMax(fromAacRawBytes, fromAacUnverified);
+    const fromAacBytes = _MathMax(fromAacRawBytes, fromAacOpaquePackets, fromAacUnverified);
     const fromElstAac =
       curTrack.elstNonEmptyEntries > 1 && fromAacBytes > 0
         ? fromAacBytes * curTrack.elstNonEmptyEntries
@@ -2993,9 +3219,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       const worstMp3 = curTrack.isStreamParsedMp3
         ? _MathCeil((curTrack.stszBytes / 950) * outRate * _MathMax(2, curTrack.channels))
         : 0;
-      // Bare `mp4a` (no `esds`) can also carry silent 7.35/8 kHz AAC/ADTS frames (~4 bytes/block).
+      // Bare `mp4a` (no `esds`) can also carry silent 7.35/8 kHz AAC/ADTS frames (~4 bytes/block) with ID_PCE.
       const worstBareAac = curTrack.isBareMp4a
-        ? _MathCeil(_MathFloor(curTrack.stszBytes / 4) * 2048 * _MathMax(8, curTrack.channels) * resampleScale(7350, targetSampleRate))
+        ? _MathCeil(_MathFloor(curTrack.stszBytes / 4) * 2048 * _MathMax(MAX_AAC_PCE_CHANNELS, curTrack.channels) * resampleScale(7350, targetSampleRate))
         : 0;
       const worstFast = _MathMax(worstAc3, worstMp3, worstBareAac);
       if (worstFast <= remainingBudget && fromPackets <= remainingBudget) {
@@ -3230,6 +3456,15 @@ export interface InstallAudioGuardOptions {
   onOfflineAudioContextCreated?: (ctx: OfflineAudioContext) => void;
   /** Optional host predicate gating untrusted AudioContext / OfflineAudioContext construction. */
   allowUntrustedContext?: () => boolean;
+  /**
+   * Optional epoch gate for reused desktop frames (`strudel/main.ts`) so `decodeAudioData()`
+   * and `OfflineAudioContext.prototype.startRendering()` cannot deliver callbacks or settle
+   * Promises after `resetEpoch()` or `stop`.
+   */
+  asyncEpoch?: {
+    getEpoch: () => number;
+    isActive?: () => boolean;
+  };
 }
 
 /**
@@ -3261,6 +3496,24 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const onAudioContextCreated = opts.onAudioContextCreated;
   const onOfflineAudioContextCreated = opts.onOfflineAudioContextCreated;
   const allowUntrustedContext = opts.allowUntrustedContext;
+  const asyncEpoch = opts.asyncEpoch;
+  const isAsyncEpochCurrent = (ownerEpoch: number): boolean =>
+    !asyncEpoch || (asyncEpoch.getEpoch() === ownerEpoch && (asyncEpoch.isActive ? asyncEpoch.isActive() : true));
+  const gateEpochPromise = <T>(promise: Promise<T>, ownerEpoch: number): Promise<T> => {
+    if (!asyncEpoch) return promise;
+    return new _Promise<T>((resolve, reject) => {
+      _ReflectApply(_PromiseThen, promise, [
+        (val: T) => {
+          if (!isAsyncEpochCurrent(ownerEpoch)) return;
+          resolve(val);
+        },
+        (err: unknown) => {
+          if (!isAsyncEpochCurrent(ownerEpoch)) return;
+          reject(err);
+        },
+      ]);
+    });
+  };
   const blockedWorkletSet = opts.blockedWorkletProcessors?.length ? new _Set<string>(opts.blockedWorkletProcessors) : null;
   const soundfontNullOnError = _Boolean(opts.soundfontNullOnError);
   const budget = createAudioSampleBudget({ maxSamples });
@@ -3320,7 +3573,12 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           success?: DecodeSuccessCallback | null,
           failure?: DecodeErrorCallback | null,
         ): Promise<AudioBuffer> {
+          if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
+            return new _Promise<AudioBuffer>(() => {});
+          }
+          const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
           const rejectDecode = (err: Error): Promise<AudioBuffer> => {
+            if (!isAsyncEpochCurrent(ownerEpoch)) return new _Promise<AudioBuffer>(() => {});
             if (typeof failure === "function") {
               try {
                 failure(err as unknown as DOMException);
@@ -3388,6 +3646,9 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           const settled = _ReflectApply(_PromiseThen, nativePromise, [
             (decoded: AudioBuffer) => {
               rollback();
+              if (!isAsyncEpochCurrent(ownerEpoch)) {
+                return decoded;
+              }
               let actualSamples = est.samples;
               if (decoded && typeof decoded === "object" && audioBufChannelsGet && audioBufLengthGet) {
                 const ch = _ReflectApply(audioBufChannelsGet, decoded, []) as number;
@@ -3405,6 +3666,9 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             },
             (err: DOMException) => {
               rollback();
+              if (!isAsyncEpochCurrent(ownerEpoch)) {
+                throw err;
+              }
               if (typeof failure === "function") {
                 failure(err);
                 throw err;
@@ -3416,7 +3680,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               throw err;
             },
           ]) as Promise<AudioBuffer>;
-          return settled;
+          return gateEpochPromise(settled, ownerEpoch);
         },
       });
     }
@@ -3519,6 +3783,10 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         writable: false,
         enumerable: srDesc.enumerable ?? true,
         value(this: OfflineAudioContext) {
+          if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
+            return new _Promise<AudioBuffer>(() => {});
+          }
+          const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
           const rec = _ReflectApply(_WeakMapGet, oacRecords, [this]) as OacRecord | undefined;
           const transferRendered = (buf: unknown): void => {
             if (rec && buf && typeof buf === "object" && !rec.transferred) {
@@ -3550,7 +3818,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             }
           }
           const promise = _ReflectApply(origStartRendering, this, []) as Promise<AudioBuffer>;
-          if (!rec) return promise;
+          if (!rec) return gateEpochPromise(promise, ownerEpoch);
           // Temporarily shadow own `constructor: undefined` on `promise` so ECMA-262
           // `SpeciesConstructor(promise, %Promise%)` returns `%Promise%` directly without
           // reading `Promise[Symbol.species]` or `Promise.prototype.constructor`.
@@ -3565,7 +3833,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               });
               shadowed = true;
             }
-            return _ReflectApply(_PromiseThen, promise, [
+            const tracked = _ReflectApply(_PromiseThen, promise, [
               (buf: AudioBuffer) => {
                 transferRendered(buf);
                 return buf;
@@ -3575,6 +3843,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
                 throw err;
               },
             ]) as Promise<AudioBuffer>;
+            return gateEpochPromise(tracked, ownerEpoch);
           } finally {
             if (shadowed) {
               try {

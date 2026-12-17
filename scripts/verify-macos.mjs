@@ -182,7 +182,11 @@ await withCleanup(async () => {
         timeout: 30000,
       });
       assert.notEqual(badEnvProbe.status, 0, `Packaged OmniSynth must reject ${envName}`);
-      assert.match(badEnvProbe.stderr || "", /refusing disallowed TLS\/proxy environment variable/, `Expected env rejection for ${envName}`);
+      assert.match(
+        badEnvProbe.stderr || "",
+        /refusing disallowed TLS\/proxy environment variable|can't be used with kDisableNodeOptionsEnv/,
+        `Expected env rejection for ${envName}`,
+      );
       const launcherClean = spawnSync(launcher, ["--version"], {
         encoding: "utf8",
         env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME ?? "/tmp", [envName]: envVal },

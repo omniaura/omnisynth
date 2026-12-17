@@ -3973,6 +3973,13 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "MessageEvent",
   "CustomEvent",
   "PageTransitionEvent",
+  "Window",
+  "CanvasRenderingContext2D",
+  "OffscreenCanvasRenderingContext2D",
+  "Path2D",
+  "CanvasGradient",
+  "CanvasPattern",
+  "ImageData",
 ];
 
 const ERROR_BUILTIN_NAMES = new _Set<string>([
@@ -4115,6 +4122,13 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
   };
 
   if (objectProto) _ReflectApply(_SetAdd, lockedProtos, [objectProto]);
+  // Also seal `target`'s own prototype chain (e.g. `Window.prototype` -> `WindowProperties` ->
+  // `EventTarget.prototype`) so untrusted code cannot define persistent getters/setters on
+  // `Window.prototype` that bypass `scrubUntrustedGlobals()` and `installGlobalDefineGuard()`.
+  const targetProto = _ObjectGetPrototypeOf(target);
+  if (targetProto && targetProto !== objectProto) {
+    addProtoChain(targetProto);
+  }
 
   const ctorsToSeal = new _Set<object>();
   const addCtor = (ctor: object) => {
@@ -4292,7 +4306,11 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
         lockBuiltinDescriptor(proto, k);
       }
     }
-    _ObjectPreventExtensions(proto);
+    try {
+      if (_ObjectIsExtensible(proto)) _ObjectPreventExtensions(proto);
+    } catch {
+      /* ignore exotic host prototypes (e.g. WindowProperties) that disallow preventExtensions */
+    }
   }
 
   // Lock global `fetch`, browser scheduler/clock globals, and global JS coercion/encoding helpers
@@ -4411,6 +4429,10 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     for (let j = 0; j < keys.length; j++) {
       lockBuiltinDescriptor(ctor, keys[j]);
     }
-    _ObjectPreventExtensions(ctor);
+    try {
+      if (_ObjectIsExtensible(ctor)) _ObjectPreventExtensions(ctor);
+    } catch {
+      /* ignore exotic host constructors */
+    }
   }
 }

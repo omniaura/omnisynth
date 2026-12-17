@@ -13,6 +13,7 @@ import Hydra from "hydra-synth";
 import { lockWebAudioPrototypes } from "../shared/audio-budget.ts";
 import {
   REUSED_FRAME_BLOCKED_OBSERVERS,
+  installGlobalDefineGuard,
   installReusedFrameAsyncGuards,
   installScopedEventListeners,
   installScopedTimers,
@@ -45,9 +46,6 @@ const _MathMax = Math.max;
 const _MathMin = Math.min;
 const _MathFloor = Math.floor;
 const _Function = Function;
-const _TypeError = TypeError;
-const _ObjectDefineProperties = Object.defineProperties;
-const _ReflectDefineProperty = Reflect.defineProperty;
 const _ReflectApply = Reflect.apply;
 const _ReflectDeleteProperty = Reflect.deleteProperty;
 const _requestAnimationFrame = requestAnimationFrame.bind(globalThis);
@@ -564,95 +562,13 @@ installReusedFrameAsyncGuards({
 // EventTarget.prototype (via lockWebAudioPrototypes), and collection iterators so untrusted
 // Hydra sketches cannot tamper with origin checks, DOM events, or frame control.
 lockWebAudioPrototypes();
-// Prevent untrusted sketches from creating persistent non-configurable properties on `globalThis`
-// (which `Reflect.deleteProperty` cannot remove during `scrubUntrustedGlobals()`). Wrapped right
-// before `lockSandboxBuiltins()` so `Object`/`Reflect` seal these guards non-configurably.
-let blockNonConfigurableGlobalDefines = false;
-{
-  const snapshotSafeGlobalDescriptor = (
-    prop: PropertyKey,
-    rawDesc: unknown,
-  ): { ok: true; desc: PropertyDescriptor } | { ok: false } => {
-    if (!rawDesc || (typeof rawDesc !== "object" && typeof rawDesc !== "function")) {
-      return { ok: true, desc: rawDesc as PropertyDescriptor };
-    }
-    const src = rawDesc as Record<string, unknown>;
-    const snap = _ObjectCreate(null) as PropertyDescriptor;
-    if ("enumerable" in src) snap.enumerable = Boolean(src.enumerable);
-    if ("configurable" in src) snap.configurable = Boolean(src.configurable);
-    if ("value" in src) snap.value = src.value;
-    if ("writable" in src) snap.writable = Boolean(src.writable);
-    if ("get" in src) snap.get = src.get as PropertyDescriptor["get"];
-    if ("set" in src) snap.set = src.set as PropertyDescriptor["set"];
-    const existing = _ObjectGetOwnPropertyDescriptor(globalThis, prop);
-    if (existing === undefined ? snap.configurable !== true : snap.configurable === false) {
-      return { ok: false };
-    }
-    return { ok: true, desc: snap };
-  };
-  const defPropDesc = _ObjectGetOwnPropertyDescriptor(Object, "defineProperty");
-  if (defPropDesc && defPropDesc.configurable !== false) {
-    _ObjectDefineProperty(Object, "defineProperty", {
-      configurable: true,
-      writable: true,
-      enumerable: defPropDesc.enumerable ?? false,
-      value(obj: unknown, prop: PropertyKey, descriptor: PropertyDescriptor) {
-        if (blockNonConfigurableGlobalDefines && obj === globalThis) {
-          const check = snapshotSafeGlobalDescriptor(prop, descriptor);
-          if (!check.ok) {
-            throw new _TypeError("Defining non-configurable properties on globalThis is disabled in Hydra sketches.");
-          }
-          return _ObjectDefineProperty(obj as object, prop, check.desc);
-        }
-        return _ObjectDefineProperty(obj as object, prop, descriptor);
-      },
-    });
-  }
-  const defPropsDesc = _ObjectGetOwnPropertyDescriptor(Object, "defineProperties");
-  if (defPropsDesc && defPropsDesc.configurable !== false) {
-    _ObjectDefineProperty(Object, "defineProperties", {
-      configurable: true,
-      writable: true,
-      enumerable: defPropsDesc.enumerable ?? false,
-      value(obj: unknown, props: PropertyDescriptorMap & ThisType<unknown>) {
-        if (blockNonConfigurableGlobalDefines && obj === globalThis && props && typeof props === "object") {
-          const safeMap = _ObjectCreate(null) as PropertyDescriptorMap;
-          const keys = _ReflectOwnKeys(props);
-          for (let i = 0; i < keys.length; i++) {
-            const k = keys[i];
-            const pd = _ObjectGetOwnPropertyDescriptor(props, k);
-            if (!pd || !pd.enumerable) continue;
-            const check = snapshotSafeGlobalDescriptor(k, (props as Record<PropertyKey, unknown>)[k]);
-            if (!check.ok) {
-              throw new _TypeError("Defining non-configurable properties on globalThis is disabled in Hydra sketches.");
-            }
-            safeMap[k as string] = check.desc;
-          }
-          return _ObjectDefineProperties(obj as object, safeMap);
-        }
-        return _ObjectDefineProperties(obj as object, props);
-      },
-    });
-  }
-  const refDefDesc = _ObjectGetOwnPropertyDescriptor(Reflect, "defineProperty");
-  if (refDefDesc && refDefDesc.configurable !== false) {
-    _ObjectDefineProperty(Reflect, "defineProperty", {
-      configurable: true,
-      writable: true,
-      enumerable: refDefDesc.enumerable ?? false,
-      value(obj: object, prop: PropertyKey, descriptor: PropertyDescriptor) {
-        if (blockNonConfigurableGlobalDefines && obj === globalThis) {
-          const check = snapshotSafeGlobalDescriptor(prop, descriptor);
-          if (!check.ok) return false;
-          return _ReflectDefineProperty(obj, prop, check.desc);
-        }
-        return _ReflectDefineProperty(obj, prop, descriptor);
-      },
-    });
-  }
-}
+// Prevent untrusted sketches from creating persistent non-configurable properties on `globalThis`,
+// sealing/freezing `globalThis`, or defining properties on global prototypes (`Window.prototype` /
+// `WindowProperties`). Wrapped right before `lockSandboxBuiltins()` so `Object`/`Reflect` seal
+// these guards non-configurably.
+const globalDefineGuard = installGlobalDefineGuard({ label: "Hydra sketches" });
 lockSandboxBuiltins();
-blockNonConfigurableGlobalDefines = true;
+globalDefineGuard.enable();
 // Sketches run inside `with (scope)`: Hydra sources/outputs are bound to the
 // synth, while `time`, `bpm`, `a` and `level` resolve live on every frame so
 // `() => Math.sin(time)` keeps working after evaluation.

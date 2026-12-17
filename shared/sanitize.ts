@@ -40,3 +40,11 @@ export function isSafeCssColor(raw: unknown): raw is string {
   if (s.length === 0 || s.length > 64) return false;
   return SAFE_HEX_COLOR.test(s) || SAFE_FUNC_COLOR.test(s);
 }
+
+/** Strip C0/C1 terminal control characters and collapse CR/LF so untrusted outputs cannot forge terminal lines or escape sequences. */
+export function sanitizeCliText(value: string, maxChars = 4000): string {
+  return value
+    .replace(/[\r\n]+/g, " ")
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
+    .slice(0, maxChars);
+}

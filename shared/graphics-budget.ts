@@ -1444,6 +1444,103 @@ function decodeXmlAttrEntities(raw: string): string {
 const SVG_LENGTH_RE = /^\s*[+-]?(\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*(px|pt|pc|in|cm|mm|q|%)?\s*$/i;
 const SVG_NUM_TOKEN_RE = /[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/gi;
 const SVG_NUM_LIST_RE = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?(?:[\s,]+[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)*\s*$/i;
+
+/**
+ * Linear-time SVG 1.1 §8.3.9 path tokenizer supporting uppercase/lowercase exponents (`e`/`E`),
+ * adjacent decimal-point numbers (`.1.1`), and compact 1-character elliptical-arc flags
+ * (`A`/`a` large-arc-flag and sweep-flag at argument positions 3 and 4 mod 7).
+ * Return `false` from `onToken` to stop scanning early.
+ */
+function scanSvgPathData(
+  d: string,
+  onToken: (kind: "cmd" | "num", token: string, curCmd: string, argIdx: number) => boolean | void,
+): void {
+  const len = d.length;
+  let i = 0;
+  let curCmd = "";
+  let argIdx = 0;
+  while (i < len) {
+    const c = _ReflectApply(_StringCharCodeAt, d, [i]) as number;
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0c || c === 0x2c) {
+      i++;
+      continue;
+    }
+    if (
+      c === 0x4d || c === 0x6d || c === 0x4c || c === 0x6c || c === 0x48 || c === 0x68 ||
+      c === 0x56 || c === 0x76 || c === 0x43 || c === 0x63 || c === 0x53 || c === 0x73 ||
+      c === 0x51 || c === 0x71 || c === 0x54 || c === 0x74 || c === 0x41 || c === 0x61 ||
+      c === 0x5a || c === 0x7a
+    ) {
+      const cmd = _ReflectApply(_StringSlice, d, [i, i + 1]) as string;
+      curCmd = cmd;
+      argIdx = 0;
+      i++;
+      if (onToken("cmd", cmd, curCmd, 0) === false) return;
+      continue;
+    }
+    if ((curCmd === "A" || curCmd === "a") && (argIdx % 7 === 3 || argIdx % 7 === 4) && (c === 0x30 || c === 0x31)) {
+      const flag = c === 0x30 ? "0" : "1";
+      const idx = argIdx++;
+      i++;
+      if (onToken("num", flag, curCmd, idx) === false) return;
+      continue;
+    }
+    const start = i;
+    let p = i;
+    if (c === 0x2b || c === 0x2d) p++;
+    let hasDigits = false;
+    while (p < len) {
+      const dc = _ReflectApply(_StringCharCodeAt, d, [p]) as number;
+      if (dc >= 0x30 && dc <= 0x39) {
+        hasDigits = true;
+        p++;
+      } else {
+        break;
+      }
+    }
+    if (p < len && (_ReflectApply(_StringCharCodeAt, d, [p]) as number) === 0x2e) {
+      p++;
+      while (p < len) {
+        const dc = _ReflectApply(_StringCharCodeAt, d, [p]) as number;
+        if (dc >= 0x30 && dc <= 0x39) {
+          hasDigits = true;
+          p++;
+        } else {
+          break;
+        }
+      }
+    }
+    if (hasDigits) {
+      if (p < len) {
+        const ec = _ReflectApply(_StringCharCodeAt, d, [p]) as number;
+        if (ec === 0x65 || ec === 0x45) {
+          let ep = p + 1;
+          if (ep < len) {
+            const sc = _ReflectApply(_StringCharCodeAt, d, [ep]) as number;
+            if (sc === 0x2b || sc === 0x2d) ep++;
+          }
+          let expDigits = false;
+          while (ep < len) {
+            const dc = _ReflectApply(_StringCharCodeAt, d, [ep]) as number;
+            if (dc >= 0x30 && dc <= 0x39) {
+              expDigits = true;
+              ep++;
+            } else {
+              break;
+            }
+          }
+          if (expDigits) p = ep;
+        }
+      }
+      const numStr = _ReflectApply(_StringSlice, d, [start, p]) as string;
+      const idx = argIdx++;
+      i = p;
+      if (onToken("num", numStr, curCmd, idx) === false) return;
+      continue;
+    }
+    i++;
+  }
+}
 const SVG_CSS_DISALLOWED_SIZE_PROP_RE =
   /(?:^|[;{}\s)/])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|aspect-ratio|contain-intrinsic-size|contain-intrinsic-width|contain-intrinsic-height|contain-intrinsic-block-size|contain-intrinsic-inline-size|font-size|font-size-adjust|font|zoom|filter|backdrop-filter|-webkit-filter|-webkit-backdrop-filter|transform|-webkit-transform|scale|translate|rotate|r|rx|ry|cx|cy|x|y|d|stroke-width|stroke-miterlimit|letter-spacing|word-spacing)\s*:/i;
 const SVG_CSS_URL_FUNC_RE = /\burl\s*\(/i;
@@ -2017,27 +2114,18 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     // Count shape vertices for `marker`/`marker-mid` fan-out accounting even if `hasOversizedGeom` is already set.
     let elemMarkerVertexWeight = 1;
     if (attrs.marker || attrs["marker-mid"] || attrs.style) {
-      const SVG_PATH_VTX_RE = /[AaCcHhLlMmQqSsTtVvZz]|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/g;
       const rawD = attrs.d;
       if (rawD) {
         for (let di = 0; di < rawD.length; di++) {
           const decodedD = decodeXmlAttrEntities(rawD[di]);
-          SVG_PATH_VTX_RE.lastIndex = 0;
-          let dm: RegExpExecArray | null;
-          let curCmd = "";
           let hvCount = 0;
           let otherNumCount = 0;
-          while ((dm = _ReflectApply(_RegExpExec, SVG_PATH_VTX_RE, [decodedD]) as RegExpExecArray | null) !== null) {
-            const tok = dm[0];
-            const c0 = _ReflectApply(_StringCharCodeAt, tok, [0]) as number;
-            if ((c0 >= 0x41 && c0 <= 0x5a) || (c0 >= 0x61 && c0 <= 0x7a)) {
-              curCmd = tok;
-              continue;
-            }
+          scanSvgPathData(decodedD, (kind, _tok, curCmd) => {
+            if (kind !== "num") return;
             if (curCmd === "H" || curCmd === "h" || curCmd === "V" || curCmd === "v") hvCount++;
             else otherNumCount++;
-            if (hvCount + _MathCeil(otherNumCount / 2) > MAX_SVG_USE_EXPANSION + 1) break;
-          }
+            if (hvCount + _MathCeil(otherNumCount / 2) > MAX_SVG_USE_EXPANSION + 1) return false;
+          });
           elemMarkerVertexWeight = _MathMax(elemMarkerVertexWeight, hvCount + _MathCeil(otherNumCount / 2));
         }
       }
@@ -2143,50 +2231,38 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         }
       }
       if (!hasOversizedGeom) {
-        const SVG_PATH_TOKEN_RE = /[AaCcHhLlMmQqSsTtVvZz]|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/g;
         for (const pathAttr of ["d", "points"] as const) {
           const rawPaths = attrs[pathAttr];
           if (!rawPaths) continue;
           for (let pi = 0; pi < rawPaths.length && !hasOversizedGeom; pi++) {
             const decodedPath = decodeXmlAttrEntities(rawPaths[pi]);
             if (pathAttr === "d") {
-              SVG_PATH_TOKEN_RE.lastIndex = 0;
-              let pm: RegExpExecArray | null;
               let scannedNums = 0;
               let sumAbsTravel = 0;
-              let curCmd = "";
-              let arcArgIdx = 0;
-              while ((pm = _ReflectApply(_RegExpExec, SVG_PATH_TOKEN_RE, [decodedPath]) as RegExpExecArray | null) !== null) {
-                const tok = pm[0];
-                const c0 = _ReflectApply(_StringCharCodeAt, tok, [0]) as number;
-                if ((c0 >= 0x41 && c0 <= 0x5a) || (c0 >= 0x61 && c0 <= 0x7a)) {
-                  curCmd = tok;
-                  arcArgIdx = 0;
-                  continue;
-                }
+              scanSvgPathData(decodedPath, (kind, tok, curCmd, argIdx) => {
+                if (kind !== "num") return;
                 const nv = _Number(tok);
                 const absNv = _MathAbs(nv);
                 if (!_isFinite(nv) || absNv > MAX_SVG_FILTERED_GEOM_COORD) {
                   hasOversizedGeom = true;
-                  break;
+                  return false;
                 }
                 // For elliptical arcs (`A`/`a`: rx ry x-axis-rotation large-arc-flag sweep-flag x y),
                 // only charge endpoint travel (`x`, `y` at arg indices 5 & 6 mod 7) against cumulative
                 // travel so an in-bounds single arc like `M 0 0 a 8192 8192 0 1 1 8192 8192` is allowed.
-                const isArcNonEndpoint = (curCmd === "a" || curCmd === "A") && arcArgIdx % 7 < 5;
-                if (curCmd === "a" || curCmd === "A") arcArgIdx++;
+                const isArcNonEndpoint = (curCmd === "a" || curCmd === "A") && argIdx % 7 < 5;
                 if (!isArcNonEndpoint) {
                   sumAbsTravel += absNv;
                   if (sumAbsTravel > MAX_SVG_FILTERED_GEOM_COORD * 4) {
                     hasOversizedGeom = true;
-                    break;
+                    return false;
                   }
                 }
                 if (++scannedNums > 4096) {
                   hasOversizedGeom = true;
-                  break;
+                  return false;
                 }
-              }
+              });
             } else {
               SVG_NUM_TOKEN_RE.lastIndex = 0;
               let pm: RegExpExecArray | null;
@@ -10544,28 +10620,31 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       throw new _RangeError(`Path2D SVG path data exceeds maximum length (${MAX_PATH2D_SVG_STRING_CHARS} chars).`);
     }
     let cmds = 0;
-    let nums = 0;
-    let inNum = false;
-    for (let i = 0; i < d.length; i++) {
-      const c = _ReflectApply(_StringCharCodeAt, d, [i]) as number;
-      if ((c >= 0x30 && c <= 0x39) || c === 0x2e) {
-        if (!inNum) {
-          inNum = true;
-          nums++;
-        }
-      } else {
-        inNum = false;
-        if (
-          c === 0x4d || c === 0x6d || c === 0x4c || c === 0x6c || c === 0x48 || c === 0x68 ||
-          c === 0x56 || c === 0x76 || c === 0x43 || c === 0x63 || c === 0x53 || c === 0x73 ||
-          c === 0x51 || c === 0x71 || c === 0x54 || c === 0x74 || c === 0x41 || c === 0x61 ||
-          c === 0x5a || c === 0x7a
-        ) {
-          cmds++;
-        }
+    let segments = 0;
+    scanSvgPathData(d, (kind, tok, curCmd, argIdx) => {
+      if (kind === "cmd") {
+        cmds++;
+        if (tok === "Z" || tok === "z") segments++;
+        if (segments > MAX_PATH2D_SEGMENTS || cmds > MAX_PATH2D_SEGMENTS) return false;
+        return;
       }
-    }
-    const est = _MathMax(cmds, _MathCeil(nums / 2));
+      if (curCmd === "H" || curCmd === "h" || curCmd === "V" || curCmd === "v" || curCmd === "") {
+        segments++;
+      } else if (curCmd === "M" || curCmd === "m" || curCmd === "L" || curCmd === "l" || curCmd === "T" || curCmd === "t") {
+        if (argIdx % 2 === 0) segments++;
+      } else if (curCmd === "Q" || curCmd === "q" || curCmd === "S" || curCmd === "s") {
+        if (argIdx % 4 === 0) segments++;
+      } else if (curCmd === "C" || curCmd === "c") {
+        if (argIdx % 6 === 0) segments++;
+      } else if (curCmd === "A" || curCmd === "a") {
+        // Blink decomposes an elliptical arc into up to 4 cubic Bezier segments in Skia.
+        if (argIdx % 7 === 0) segments += 4;
+      } else {
+        segments++;
+      }
+      if (segments > MAX_PATH2D_SEGMENTS) return false;
+    });
+    const est = _MathMax(cmds, segments);
     if (est > MAX_PATH2D_SEGMENTS) {
       throw new _RangeError(`Path2D segment count (${est}) exceeds maximum ${MAX_PATH2D_SEGMENTS}.`);
     }

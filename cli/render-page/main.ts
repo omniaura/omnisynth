@@ -27,6 +27,7 @@ import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS } from "../../src/engine/preset
 import { installAudioAllocationGuards, lockWebAudioPrototypes } from "../../shared/audio-budget.ts";
 import {
   REUSED_FRAME_BLOCKED_OBSERVERS,
+  installGlobalDefineGuard,
   installReusedFrameAsyncGuards,
   installScopedEventListeners,
   installUntrustedFrameSandbox,
@@ -214,6 +215,7 @@ const awaitingIR = new _Set<ConvolverNode>();
 let evalEpoch = 0;
 let evalActive = true;
 let evalExecutionActive = false;
+let inQueryArcDepth = 0;
 let trackUntrustedContexts = false;
 const untrustedAudioContexts = new _Map<AudioContext, (() => void) | undefined>();
 const untrustedOfflineDrains = new _Map<OfflineAudioContext, () => void>();
@@ -250,6 +252,7 @@ installAudioAllocationGuards({
   soundfontNullOnError: true,
   OfflineAudioContextCtor: _OfflineAudioContext,
   blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS,
+  allowUntrustedContext: () => inQueryArcDepth === 0,
   disableOfflineSuspend: true,
   asyncEpoch: cliAsyncEpoch,
   onAudioContextCreated: (ctx, releaseSlot) => {
@@ -285,7 +288,7 @@ _ReflectApply(_EventTargetAddEventListener, document, [
     if (detail?.message && (detail.type === "error" || detail.type === "warning" || /error|not found|failed/i.test(detail.message))) pushLog(detail.message);
   },
 ]);
-let scopedListeners: { resetEpoch: () => void } = { resetEpoch: () => {} };
+let scopedListeners: { activate: () => void; resetEpoch: () => void } = { activate: () => {}, resetEpoch: () => {} };
 
 function closeUntrustedCliContexts(): void {
   const iter = _ReflectApply(_MapEntries, untrustedAudioContexts, []) as IterableIterator<[AudioContext, (() => void) | undefined]>;
@@ -378,6 +381,9 @@ function installCliEvalTimers(): void {
   };
   defineTimer("setTimeout", function setTimeout(cb: unknown, delay?: unknown, ...rest: unknown[]) {
     if (typeof cb !== "function") throw new _Error("Render host setTimeout() requires a function callback.");
+    if (inQueryArcDepth > 0) {
+      throw new _Error("Render host setTimeout() is disabled during pattern queries.");
+    }
     const msRaw = _Number(delay ?? 0);
     const ms = _isFinite(msRaw) && msRaw > 0 ? _MathMin(msRaw, 60_000) : 0;
     if (_mapSize(evalTimeouts) + pendingEvalTimeouts >= MAX_EVAL_TIMERS) {
@@ -389,7 +395,7 @@ function installCliEvalTimers(): void {
     try {
       handle = _setTimeout(() => {
         _ReflectApply(_MapDelete, evalTimeouts, [handle]);
-        if (ownerEpoch !== evalEpoch) return;
+        if (ownerEpoch !== evalEpoch || inQueryArcDepth > 0) return;
         _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
       }, ms) as unknown as number;
     } finally {
@@ -407,6 +413,9 @@ function installCliEvalTimers(): void {
   });
   defineTimer("setInterval", function setInterval(cb: unknown, delay?: unknown, ...rest: unknown[]) {
     if (typeof cb !== "function") throw new _Error("Render host setInterval() requires a function callback.");
+    if (inQueryArcDepth > 0) {
+      throw new _Error("Render host setInterval() is disabled during pattern queries.");
+    }
     const msRaw = _Number(delay ?? 0);
     const ms = _isFinite(msRaw) && msRaw > 0 ? _MathMax(16, _MathMin(msRaw, 60_000)) : 16;
     if (_mapSize(evalIntervals) + pendingEvalIntervals >= MAX_EVAL_TIMERS) {
@@ -417,7 +426,7 @@ function installCliEvalTimers(): void {
     pendingEvalIntervals++;
     try {
       handle = _setInterval(() => {
-        if (ownerEpoch !== evalEpoch) {
+        if (ownerEpoch !== evalEpoch || inQueryArcDepth > 0) {
           _ReflectApply(_MapDelete, evalIntervals, [handle]);
           _clearInterval(handle);
           return;
@@ -440,6 +449,9 @@ function installCliEvalTimers(): void {
   if (_requestAnimationFrame && _cancelAnimationFrame) {
     const scopedRaf = function requestAnimationFrame(cb: unknown) {
       if (typeof cb !== "function") throw new _Error("Render host requestAnimationFrame() requires a function callback.");
+      if (inQueryArcDepth > 0) {
+        throw new _Error("Render host requestAnimationFrame() is disabled during pattern queries.");
+      }
       if (_mapSize(evalRafs) + pendingEvalRafs >= MAX_EVAL_TIMERS) {
         throw new _Error("Render host requestAnimationFrame() active callback limit exceeded.");
       }
@@ -449,7 +461,7 @@ function installCliEvalTimers(): void {
       try {
         handle = _requestAnimationFrame((ts: number) => {
           _ReflectApply(_MapDelete, evalRafs, [handle]);
-          if (ownerEpoch !== evalEpoch) return;
+          if (ownerEpoch !== evalEpoch || inQueryArcDepth > 0) return;
           _ReflectApply(cb as (t: number) => unknown, undefined, [ts]);
         });
       } finally {
@@ -787,6 +799,8 @@ function init(): Promise<void> {
       scopeFetch: true,
     });
     installCliEvalTimers();
+    scopedListeners.activate();
+    const globalDefineGuard = installGlobalDefineGuard({ label: "the render host" });
     lockSandboxBuiltins();
     const baselineKeys = new _Set<PropertyKey>();
     const currentOwn = _ReflectOwnKeys(globalThis);
@@ -794,6 +808,7 @@ function init(): Promise<void> {
       _ReflectApply(_SetAdd, baselineKeys, [currentOwn[i]]);
     }
     initialGlobalKeys = baselineKeys;
+    globalDefineGuard.enable();
     trackUntrustedContexts = true;
   })().catch((error) => {
     // A failed setup must not poison later calls: let the next init() retry.
@@ -981,6 +996,7 @@ function onsetHapsBounded(pattern: StrudelPattern, begin: number, end: number, c
   activeSpanBudget = _MathMax(65_536, maxHaps * 16);
   activeOpBudget = _MathMax(250_000, maxHaps * 32);
   activeBudgetError = null;
+  inQueryArcDepth++;
   try {
     for (let c = begin; c < end; ) {
       const next = _MathMin(end, c + 1);
@@ -1020,6 +1036,7 @@ function onsetHapsBounded(pattern: StrudelPattern, begin: number, end: number, c
       c = next;
     }
   } finally {
+    inQueryArcDepth--;
     activeCapMaxHaps = prevCapMax;
     activeSingleSpanCap = prevSingleCap;
     activeSpanBudget = prevSpanBudget;
@@ -1179,6 +1196,9 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
     }
   }
   if (unknownChords.length) warnings.push(`chord symbols the voicing dictionary does not know (they voice to nothing): ${unknownChords.join(", ")}. Use iReal spellings such as C^7, Cm9, C7sus, C9sus, C13sus, C7#9, C7b13, C^7#11, C7alt, Cm7b5, Co7`);
+  // Scrub any globals, DOM mutations, or queued side effects left by untrusted Pattern queryArc callbacks
+  // before `fontChecks` flips `evalActive = true` for async soundfont decoding.
+  resetCliEvalIsolation();
   // Soundfont zones that do not decode are played from another font variant by render; say so here.
   if (fontChecks.size && !truncatedByEventCap) {
     evalActive = true;
@@ -1501,7 +1521,9 @@ let activeToneContext: OfflineAudioContext | null = null;
 // onended/addEventListener hooks and before lockWebAudioPrototypes() seals EventTarget.prototype.
 scopedListeners = installScopedEventListeners({
   label: "the render host",
+  initialBypass: true,
   pruneAddedDomNodes: true,
+  allowUntrustedRegistration: () => inQueryArcDepth === 0,
   allowAudioNodeEnded: (receiver) => {
     if (!receiver || typeof receiver !== "object" || !_AudioNodeContextGet) return false;
     try {
@@ -1944,8 +1966,12 @@ async function renderStrudel(opts: {
   try {
     haps = onsetHapsBounded(pattern, 0, endCycle, tempo, MAX_PAGE_HAPS);
   } catch (err) {
+    resetCliEvalIsolation();
     return nullProto({ ok: false, error: err instanceof Error ? err.message : String(err), logs: [...logs] });
   }
+  // Scrub any globals, DOM mutations, or queued side effects left by untrusted Pattern queryArc callbacks
+  // before `renderVoices()` flips `evalActive = true` and runs host OfflineAudioContext rendering.
+  resetCliEvalIsolation();
   if (haps.length > MAX_PAGE_HAPS) {
     return nullProto({ ok: false, error: `pattern produced ${haps.length} events, exceeding limit of ${MAX_PAGE_HAPS}`, logs: [...logs] });
   }

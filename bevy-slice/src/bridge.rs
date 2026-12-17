@@ -7,8 +7,8 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -21,13 +21,41 @@ struct Request {
     headers: HashMap<String, String>,
     body: Vec<u8>,
 }
-fn receive(mut stream: TcpStream) -> Result<Request, (TcpStream, u16)> {
+const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+
+struct ActiveConnectionGuard(Arc<AtomicUsize>);
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_slot(active: &Arc<AtomicUsize>) -> Option<ActiveConnectionGuard> {
+    let mut cur = active.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_CONCURRENT_CONNECTIONS {
+            return None;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(ActiveConnectionGuard(active.clone())),
+            Err(next) => cur = next,
+        }
+    }
+}
+
+fn receive_with_stop(
+    mut stream: TcpStream,
+    stop: Option<&AtomicBool>,
+) -> Result<Request, (TcpStream, u16)> {
     // BSD and Linux differ in accepted-socket flag inheritance. The listener
     // polls nonblocking; each accepted connection needs blocking, timed I/O.
+    let read_slice = if stop.is_some() {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_secs(1)
+    };
     if stream.set_nonblocking(false).is_err()
-        || stream
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .is_err()
+        || stream.set_read_timeout(Some(read_slice)).is_err()
         || stream
             .set_write_timeout(Some(Duration::from_secs(1)))
             .is_err()
@@ -35,6 +63,7 @@ fn receive(mut stream: TcpStream) -> Result<Request, (TcpStream, u16)> {
         return Err((stream, 500));
     }
     let deadline = Instant::now() + Duration::from_secs(4);
+    let mut idle_deadline = Instant::now() + Duration::from_secs(1);
     let mut bytes = Vec::with_capacity(1024);
     let end = loop {
         if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -43,13 +72,31 @@ fn receive(mut stream: TcpStream) -> Result<Request, (TcpStream, u16)> {
         if bytes.len() >= 8192 {
             return Err((stream, 413));
         }
-        if Instant::now() > deadline {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err((stream, 503));
+        }
+        let now = Instant::now();
+        if now > deadline || now > idle_deadline {
             return Err((stream, 408));
         }
         let mut chunk = [0; 1024];
         match stream.read(&mut chunk) {
             Ok(0) => return Err((stream, 400)),
-            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                idle_deadline = Instant::now() + Duration::from_secs(1);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    return Err((stream, 503));
+                }
+                if Instant::now() > idle_deadline {
+                    return Err((stream, 408));
+                }
+            }
             Err(_) => return Err((stream, 408)),
         }
     };
@@ -87,14 +134,32 @@ fn receive(mut stream: TcpStream) -> Result<Request, (TcpStream, u16)> {
         None => return Err((stream, 411)),
     };
     while bytes.len() < end + length {
-        if Instant::now() > deadline {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err((stream, 503));
+        }
+        let now = Instant::now();
+        if now > deadline || now > idle_deadline {
             return Err((stream, 408));
         }
         let mut chunk = [0; 1024];
         let remaining = (end + length - bytes.len()).min(chunk.len());
         match stream.read(&mut chunk[..remaining]) {
             Ok(0) => return Err((stream, 400)),
-            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                idle_deadline = Instant::now() + Duration::from_secs(1);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    return Err((stream, 503));
+                }
+                if Instant::now() > idle_deadline {
+                    return Err((stream, 408));
+                }
+            }
             Err(_) => return Err((stream, 408)),
         }
     }
@@ -107,11 +172,17 @@ fn receive(mut stream: TcpStream) -> Result<Request, (TcpStream, u16)> {
     })
 }
 
+#[cfg(test)]
+fn receive(stream: TcpStream) -> Result<Request, (TcpStream, u16)> {
+    receive_with_stop(stream, None)
+}
+
 pub const APP_ID: &str = "com.omniaura.omnisynth.bevy-slice";
 pub struct Bridge {
     pub path: PathBuf,
     token: String,
     stopping: Arc<AtomicBool>,
+    shutdown_gate: Arc<RwLock<bool>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -318,18 +389,58 @@ impl Bridge {
         }
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
-        let auth = token.clone();
+        let shutdown_gate = Arc::new(RwLock::new(false));
+        let gate = shutdown_gate.clone();
+        let auth = Arc::new(token.clone());
+        let active = Arc::new(AtomicUsize::new(0));
         let thread = thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
+            while !stop.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((stream, _)) => match receive(stream) {
-                        Ok(request) => handle(request, &auth, port, &control),
-                        Err((stream, status)) => respond(
-                            stream,
-                            status,
-                            json!({"error":"Invalid or timed out HTTP request"}),
-                        ),
-                    },
+                    Ok((stream, _)) => {
+                        let Some(guard) = try_acquire_slot(&active) else {
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                            respond(
+                                stream,
+                                503,
+                                json!({"error":"Bridge busy: too many concurrent connections"}),
+                            );
+                            continue;
+                        };
+                        let auth = auth.clone();
+                        let control = control.clone();
+                        let worker_stop = stop.clone();
+                        let worker_gate = gate.clone();
+                        if thread::Builder::new()
+                            .name("omnisynth-bridge-conn".into())
+                            .spawn(move || {
+                                let _guard = guard;
+                                match receive_with_stop(stream, Some(&worker_stop)) {
+                                    Ok(request) => {
+                                        let stopped = worker_gate
+                                            .read()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        if *stopped {
+                                            respond(
+                                                request.stream,
+                                                503,
+                                                json!({"error":"Bridge shutting down"}),
+                                            );
+                                            return;
+                                        }
+                                        handle(request, &auth, port, &control);
+                                    }
+                                    Err((stream, status)) => respond(
+                                        stream,
+                                        status,
+                                        json!({"error":"Invalid or timed out HTTP request"}),
+                                    ),
+                                }
+                            })
+                            .is_err()
+                        {
+                            // Slot guard drops automatically if thread spawn fails.
+                        }
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10))
                     }
@@ -341,13 +452,21 @@ impl Bridge {
             path,
             token,
             stopping,
+            shutdown_gate,
             thread: Some(thread),
         })
     }
 }
 impl Drop for Bridge {
     fn drop(&mut self) {
-        self.stopping.store(true, Ordering::Relaxed);
+        self.stopping.store(true, Ordering::Release);
+        {
+            let mut stopped = self
+                .shutdown_gate
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *stopped = true;
+        }
         // Every request has a bounded read deadline and write timeout.
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -431,7 +550,7 @@ mod tests {
             std::process::id()
         ));
         let dir = base.join("profile");
-        let (_engine, control) = crate::engine::Engine::new(48000);
+        let (mut engine, control) = crate::engine::Engine::new(48000);
         let bridge = Bridge::start(control, &dir).unwrap();
         assert!(bridge.path.exists());
         #[cfg(unix)]
@@ -445,6 +564,75 @@ mod tests {
         let path = bridge.path.clone();
         drop(bridge);
         assert!(!path.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn slowloris_connection_does_not_block_authenticated_requests_or_shutdown() {
+        let mut suffix = [0_u8; 8];
+        getrandom::fill(&mut suffix).unwrap();
+        let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let base = std::env::temp_dir().join(format!(
+            "omnisynth-bevy-slowloris-test-{}-{hex}",
+            std::process::id()
+        ));
+        let dir = base.join("profile");
+        let (mut engine, control) = crate::engine::Engine::new(48000);
+        let bridge = Bridge::start(control, &dir).unwrap();
+        let discovery: Value =
+            serde_json::from_str(&fs::read_to_string(&bridge.path).unwrap()).unwrap();
+        let port = discovery["port"].as_u64().unwrap() as u16;
+        let token = discovery["token"].as_str().unwrap().to_string();
+
+        // Open an unauthenticated stalled Slowloris socket that sends partial POST /mcp headers and never finishes.
+        let mut stalled = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stalled.write_all(b"POST /mcp HTTP/1.1\r\n").unwrap();
+
+        // An authenticated request must still complete immediately without waiting for the 4s Slowloris timeout.
+        let started = Instant::now();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let req = format!(
+            "GET /state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        let mut buf = [0_u8; 1024];
+        let n = client.read(&mut buf).unwrap();
+        let resp = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 200 "),
+            "unexpected response: {resp}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // Dropping the bridge must also finish promptly even while the stalled client holds its socket open.
+        let drop_started = Instant::now();
+        drop(bridge);
+        assert!(drop_started.elapsed() < Duration::from_millis(500));
+
+        // Completing an authenticated command on a socket opened before drop must NOT execute after shutdown.
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"set_transport","arguments":{"playing":true}}}"#;
+        let _ = stalled.write_all(
+            format!(
+                "Host: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        let _ = stalled.set_read_timeout(Some(Duration::from_secs(1)));
+        let mut stalled_buf = [0_u8; 1024];
+        if let Ok(sn) = stalled.read(&mut stalled_buf) {
+            let stalled_resp = std::str::from_utf8(&stalled_buf[..sn]).unwrap_or("");
+            assert!(
+                !stalled_resp.starts_with("HTTP/1.1 200 "),
+                "post-shutdown request unexpectedly succeeded: {stalled_resp}"
+            );
+        }
+        engine.render(&mut [0.0; 2]);
+        assert!(!engine.meter().snapshot().playing);
+        assert_eq!(engine.meter().snapshot().applied_revision, 0);
+        drop(stalled);
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -88,3 +88,27 @@ test("Pass 39: prepareSource blocks symlinks into excluded ancestor directories 
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("Pass 57: prepareSource excludes uppercase and mixed-case secret/config filenames on case-insensitive hosts", () => {
+  const root = mkdtempSync(join(tmpdir(), "omnisynth-source-p57-"));
+  const write = (path, value) => { mkdirSync(join(root, path, ".."), { recursive: true }); writeFileSync(join(root, path), value); };
+  try {
+    write("LICENSE", "Application AGPL fixture");
+    write("third-party/midi-gen-MIT.txt", "Original MIT fixture");
+    write("package.json", JSON.stringify({ dependencies: { synth: "1" } }));
+    write("src/main.ts", "ok");
+    write("src/.ENV", "UPPERCASE_SECRET=1");
+    write("src/.Env.local", "MIXED_SECRET=1");
+    write("src/.NETRC", "machine example login a password b");
+    write("node_modules/synth/package.json", JSON.stringify({ name: "synth", version: "1", license: "MIT" }));
+    write("node_modules/synth/index.js", "ok");
+    write("node_modules/synth/.NPMRC", "//registry.npmjs.org/:_authToken=FAKE_TOKEN");
+    const out = join(root, ".tmp", "bundle");
+    prepareSource(out, root);
+    assert.equal(existsSync(join(out, "source/src/main.ts")), true);
+    assert.equal(existsSync(join(out, "source/src/.ENV")), false);
+    assert.equal(existsSync(join(out, "source/src/.Env.local")), false);
+    assert.equal(existsSync(join(out, "source/src/.NETRC")), false);
+    assert.equal(existsSync(join(out, "source/dependencies/synth@1/.NPMRC")), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

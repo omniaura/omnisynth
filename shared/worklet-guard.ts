@@ -2033,354 +2033,490 @@ export function installWorkletAddModuleGuard(
   let loadedWorklets = 0;
   let activeWorkletLoads = 0;
 
-  const runGuardedAddModule = async function (
+  const runGuardedAddModule = function (
     this: unknown,
     url: unknown,
     options: WorkletOptions | undefined,
     ownerEpoch: number,
     trusted: boolean,
   ): Promise<void> {
-    for (let i = 0; i < blockedCssWorklets.length; i++) {
-      if (this === blockedCssWorklets[i]) {
-        throw new _Error(`Non-AudioWorklet loading is disabled in ${label}.`);
-      }
-    }
-    if (audioWorkletProto) {
-      if (!this || typeof this !== "object" || !(_ReflectApply(_ObjectIsPrototypeOf, audioWorkletProto, [this]) as boolean)) {
-        throw new _Error(`Non-AudioWorklet loading is disabled in ${label}.`);
-      }
-      if (audioWorkletPortGet) {
-        try {
-          _ReflectApply(audioWorkletPortGet, this, []);
-        } catch {
-          throw new _Error(`Non-AudioWorklet loading is disabled in ${label}.`);
+    // Use an explicit primordial `_Promise` + `safePromiseThen` state machine instead of
+    // `async`/`await` so mutating `Promise.prototype.constructor` or `Promise.prototype.then`
+    // cannot short-circuit `addPromise` settlement, prematurely decrement `activeWorkletLoads`,
+    // or revoke internal blob URLs while Chromium's native worklet load is still in flight.
+    const self = this;
+    return new _Promise<void>((resolve, reject) => {
+      for (let i = 0; i < blockedCssWorklets.length; i++) {
+        if (self === blockedCssWorklets[i]) {
+          reject(new _Error(`Non-AudioWorklet loading is disabled in ${label}.`));
+          return;
         }
       }
-    }
-    const urlStr = _String(url);
-    if (!_URL || !_fetch || !_Blob || !_TextDecoder || !_TextDecoderDecode || !_createObjectURL || !_revokeObjectURL) {
-      throw new _Error(`Worklet loading is unavailable in ${label}.`);
-    }
-    let parsedEntry: URL;
-    try {
-      parsedEntry = pageHref ? new _URL(urlStr, pageHref) : new _URL(urlStr);
-    } catch {
-      throw new _Error(`Invalid worklet module URL in ${label}.`);
-    }
-    const entry = inspectUrl(parsedEntry);
-    if (!isAllowedUrl(entry)) {
-      throw new _Error(`Worklet module origin/scheme is blocked in ${label}.`);
-    }
-    // Validate & capture WorkletOptions.credentials once so source fetches match native behavior.
-    const fetchOpts = _ObjectCreate(null) as RequestInit;
-    _ObjectDefineProperty(fetchOpts, "redirect", { value: "error", enumerable: true });
-    let forwardOptions: WorkletOptions | undefined = undefined;
-    if (options !== undefined && options !== null) {
-      const rawCreds = (options as WorkletOptions).credentials;
-      if (rawCreds !== undefined) {
-        const credsStr = _String(rawCreds);
-        if (credsStr !== "omit" && credsStr !== "same-origin" && credsStr !== "include") {
-          throw new _TypeError(`Invalid WorkletOptions.credentials "${credsStr}" in ${label}.`);
+      if (audioWorkletProto) {
+        if (!self || typeof self !== "object" || !(_ReflectApply(_ObjectIsPrototypeOf, audioWorkletProto, [self]) as boolean)) {
+          reject(new _Error(`Non-AudioWorklet loading is disabled in ${label}.`));
+          return;
         }
-        _ObjectDefineProperty(fetchOpts, "credentials", { value: credsStr, enumerable: true });
-        forwardOptions = _ObjectCreate(null) as WorkletOptions;
-        _ObjectDefineProperty(forwardOptions, "credentials", { value: credsStr, enumerable: true });
+        if (audioWorkletPortGet) {
+          try {
+            _ReflectApply(audioWorkletPortGet, self, []);
+          } catch {
+            reject(new _Error(`Non-AudioWorklet loading is disabled in ${label}.`));
+            return;
+          }
+        }
       }
-    }
-    if (activeWorkletLoads >= maxConcurrent) {
-      throw new _Error(`Too many concurrent worklet loads in ${label}.`);
-    }
-    if (!trusted && loadedWorklets >= maxModules) {
-      throw new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`);
-    }
+      const urlStr = _String(url);
+      if (!_URL || !_fetch || !_Blob || !_TextDecoder || !_TextDecoderDecode || !_createObjectURL || !_revokeObjectURL) {
+        reject(new _Error(`Worklet loading is unavailable in ${label}.`));
+        return;
+      }
+      let parsedEntry: URL;
+      try {
+        parsedEntry = pageHref ? new _URL(urlStr, pageHref) : new _URL(urlStr);
+      } catch {
+        reject(new _Error(`Invalid worklet module URL in ${label}.`));
+        return;
+      }
+      const entry = inspectUrl(parsedEntry);
+      if (!isAllowedUrl(entry)) {
+        reject(new _Error(`Worklet module origin/scheme is blocked in ${label}.`));
+        return;
+      }
+      // Validate & capture WorkletOptions.credentials once so source fetches match native behavior.
+      const fetchOpts = _ObjectCreate(null) as RequestInit;
+      _ObjectDefineProperty(fetchOpts, "redirect", { value: "error", enumerable: true });
+      let forwardOptions: WorkletOptions | undefined = undefined;
+      if (options !== undefined && options !== null) {
+        const rawCreds = (options as WorkletOptions).credentials;
+        if (rawCreds !== undefined) {
+          const credsStr = _String(rawCreds);
+          if (credsStr !== "omit" && credsStr !== "same-origin" && credsStr !== "include") {
+            reject(new _TypeError(`Invalid WorkletOptions.credentials "${credsStr}" in ${label}.`));
+            return;
+          }
+          _ObjectDefineProperty(fetchOpts, "credentials", { value: credsStr, enumerable: true });
+          forwardOptions = _ObjectCreate(null) as WorkletOptions;
+          _ObjectDefineProperty(forwardOptions, "credentials", { value: credsStr, enumerable: true });
+        }
+      }
+      if (activeWorkletLoads >= maxConcurrent) {
+        reject(new _Error(`Too many concurrent worklet loads in ${label}.`));
+        return;
+      }
+      if (!trusted && loadedWorklets >= maxModules) {
+        reject(new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`));
+        return;
+      }
 
-    activeWorkletLoads++;
-    let reservedModules = 0;
-    let trustedGraphModules = 0;
-    let committed = false;
-    const createdBlobUrls: Record<number, string> = _ObjectCreate(null);
-    let createdBlobCount = 0;
-    const makeJsBlobUrl = (src: string): string => {
-      const parts = _ObjectCreate(null) as Record<number, BlobPart>;
-      parts[0] = src;
-      const u = _createObjectURL(new _Blob(safeBlobSequence(parts, 1), _jsBlobOpts));
-      createdBlobUrls[createdBlobCount++] = u;
-      return u;
-    };
+      activeWorkletLoads++;
+      let reservedModules = 0;
+      let trustedGraphModules = 0;
+      let committed = false;
+      let cleanedUp = false;
+      const createdBlobUrls: Record<number, string> = _ObjectCreate(null);
+      let createdBlobCount = 0;
+      const cleanup = (): void => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        activeWorkletLoads--;
+        if (!committed && !trusted) {
+          loadedWorklets -= reservedModules;
+        }
+        for (let i = 0; i < createdBlobCount; i++) {
+          _revokeObjectURL(createdBlobUrls[i]);
+        }
+      };
+      const fail = (err: unknown): void => {
+        cleanup();
+        reject(err);
+      };
+      const succeed = (): void => {
+        cleanup();
+        resolve(undefined);
+      };
+      const makeJsBlobUrl = (src: string): string => {
+        const parts = _ObjectCreate(null) as Record<number, BlobPart>;
+        parts[0] = src;
+        const u = _createObjectURL(new _Blob(safeBlobSequence(parts, 1), _jsBlobOpts));
+        createdBlobUrls[createdBlobCount++] = u;
+        return u;
+      };
 
-    try {
       // Single-fetch walk over the entire transitive static ES module graph.
       const nodes = new _Map<string, GraphNode>();
       const queue: Record<number, ParsedWorkletUrl> = _ObjectCreate(null);
       let qHead = 0;
       let qTail = 0;
       queue[qTail++] = entry;
-
       let totalBytes = 0;
 
-      while (qHead < qTail) {
-        const cur = queue[qHead++];
-        if (_ReflectApply(_MapHas, nodes, [cur.href])) continue;
+      const finishGraph = (): void => {
+        try {
+          // Materialize the validated DAG in post-order (dependencies before importers) so native
+          // execution runs the exact fetched & validated bytes with zero second network fetch (no TOCTOU),
+          // while preserving relative dependency links, diamond singletons, and exact `import.meta.url`.
+          const blobUrls = new _Map<string, string>();
+          const visiting = new _Set<string>();
 
-        if (trusted) {
-          if (++trustedGraphModules > maxModules) {
-            throw new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`);
-          }
-        } else {
-          if (loadedWorklets >= maxModules) {
-            throw new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`);
-          }
-          loadedWorklets++;
-          reservedModules++;
-        }
+          const materialize = (href: string): string => {
+            const existing = _ReflectApply(_MapGet, blobUrls, [href]) as string | undefined;
+            if (existing !== undefined) return existing;
+            if (_ReflectApply(_SetHas, visiting, [href])) {
+              throw new _Error(`Cyclic worklet module imports are not supported in ${label}.`);
+            }
+            _ReflectApply(_SetAdd, visiting, [href]);
+            const node = _ReflectApply(_MapGet, nodes, [href]) as GraphNode;
+            for (let d = 0; d < node.depCount; d++) {
+              materialize(node.deps[d].depHref);
+            }
 
-        const res = await _fetch(cur.href, fetchOpts);
-        const ok = _ResponseOkGet ? Boolean(_ReflectApply(_ResponseOkGet, res, [])) : res.ok;
-        const status = _ResponseStatusGet ? _Number(_ReflectApply(_ResponseStatusGet, res, [])) : res.status;
-        if (!ok) throw new _Error(`Worklet fetch failed (HTTP ${status}) in ${label}.`);
-
-        const hdrs = _ResponseHeadersGet ? (_ReflectApply(_ResponseHeadersGet, res, []) as Headers) : res.headers;
-        const ctRaw = hdrs && _HeadersGet ? (_ReflectApply(_HeadersGet, hdrs, ["content-type"]) as string | null) : null;
-        if (!isJavaScriptMimeType(ctRaw)) {
-          throw new _Error(`Worklet module has non-JavaScript MIME type (${_String(ctRaw ?? "missing")}) in ${label}.`);
-        }
-        const clRaw = hdrs && _HeadersGet ? _ReflectApply(_HeadersGet, hdrs, ["content-length"]) : null;
-        const declaredLen = clRaw != null ? _Number(clRaw) : NaN;
-        if (_isFinite(declaredLen) && totalBytes + declaredLen > maxBytes) {
-          throw new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`);
-        }
-
-        const decoder = new _TextDecoder("utf-8");
-        let sourceText = "";
-        const body = _ResponseBodyGet ? (_ReflectApply(_ResponseBodyGet, res, []) as ReadableStream<Uint8Array> | null) : res.body;
-        if (body && _ReadableStreamGetReader && _ReaderRead) {
-          const reader = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
-          try {
-            for (;;) {
-              const step = (await _ReflectApply(_ReaderRead, reader, [])) as { done: boolean; value?: Uint8Array };
-              if (step.done) break;
-              const val = step.value;
-              const len = val && _u8ByteLengthGet ? _Number(_ReflectApply(_u8ByteLengthGet, val, [])) : (val?.byteLength ?? 0);
-              totalBytes += len;
-              if (totalBytes > maxBytes) {
-                try {
-                  if (_ReaderCancel) await _ReflectApply(_ReaderCancel, reader, []);
-                } catch {
-                  /* ignore */
+            // Merge the two already-sorted, non-overlapping edit lists (`deps` and `importMetas`) in O(n).
+            // Hoist `import.meta` into a single frozen null-prototype constant per module so a large
+            // `data:` entry URL repeating `import.meta;` cannot amplify quadratically into a multi-GiB string.
+            const src = node.sourceText;
+            let metaIdent = "";
+            let metaDecl = "";
+            if (node.importMetas.length > 0) {
+              const baseIdent = "__omnisynthImportMeta";
+              const baseLen = baseIdent.length;
+              let baseUsed = false;
+              const rawSuffixes: string[] = [];
+              let scanPos = 0;
+              while (scanPos < src.length) {
+                const found = _ReflectApply(_StringIndexOf, src, [baseIdent, scanPos]) as number;
+                if (found < 0) break;
+                baseUsed = true;
+                const afterBase = found + baseLen;
+                if (afterBase < src.length && (_ReflectApply(_StringCharCodeAt, src, [afterBase]) as number) === 95 /* _ */) {
+                  let endIdx = afterBase + 1;
+                  while (endIdx < src.length) {
+                    const dc = _ReflectApply(_StringCharCodeAt, src, [endIdx]) as number;
+                    if (dc >= 48 && dc <= 57) endIdx++;
+                    else break;
+                  }
+                  if (endIdx > afterBase + 1) {
+                    rawSuffixes[rawSuffixes.length] = _ReflectApply(_StringSlice, src, [afterBase + 1, endIdx]) as string;
+                  }
                 }
-                throw new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`);
+                scanPos = afterBase;
               }
-              if (val) {
-                sourceText += _String(_ReflectApply(_TextDecoderDecode, decoder, [val, _streamDecodeOpts]));
+              let candidate = baseIdent;
+              if (baseUsed) {
+                const k = rawSuffixes.length;
+                let digits = 1;
+                let startNum = 1;
+                while (9 * startNum <= k) {
+                  digits++;
+                  startNum *= 10;
+                }
+                const blocked = new _Set<string>();
+                for (let si = 0; si < k; si++) {
+                  const s = rawSuffixes[si];
+                  if (s.length >= digits) {
+                    _ReflectApply(_SetAdd, blocked, [_ReflectApply(_StringSlice, s, [0, digits]) as string]);
+                  }
+                }
+                let suffix = startNum;
+                while (_ReflectApply(_SetHas, blocked, [_String(suffix)])) suffix++;
+                candidate = `${baseIdent}_${suffix}`;
               }
+              metaIdent = candidate;
+              metaDecl = `const ${metaIdent}=Object.freeze({__proto__:null,url:${_JSONStringify(node.href)}});\n`;
             }
-            sourceText += _String(_ReflectApply(_TextDecoderDecode, decoder, []));
-          } finally {
-            try {
-              if (_ReaderReleaseLock) _ReflectApply(_ReaderReleaseLock, reader, []);
-            } catch {
-              /* ignore */
-            }
-          }
-        } else if (_ResponseArrayBuffer) {
-          const ab = (await _ReflectApply(_ResponseArrayBuffer, res, [])) as ArrayBuffer;
-          const len = _abByteLengthGet ? _Number(_ReflectApply(_abByteLengthGet, ab, [])) : ab.byteLength;
-          totalBytes += len;
-          if (totalBytes > maxBytes) {
-            throw new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`);
-          }
-          sourceText = _String(_ReflectApply(_TextDecoderDecode, decoder, [ab]));
-        }
-
-        const analysis = analyzeModule(sourceText);
-        const deps: Record<number, GraphDep> = _ObjectCreate(null);
-        let depCount = 0;
-        for (let d = 0; d < analysis.specifiers.length; d++) {
-          const sp = analysis.specifiers[d];
-          if (sp.hasAttributes) {
-            throw new _Error(`Worklet import attributes are not supported in ${label}.`);
-          }
-          const depInfo = resolveDependencyUrl(sp.value, cur);
-          const gd = _ObjectCreate(null) as GraphDep;
-          gd.depHref = depInfo.href;
-          gd.start = sp.start;
-          gd.end = sp.end;
-          deps[depCount++] = gd;
-          if (!_ReflectApply(_MapHas, nodes, [depInfo.href])) {
-            queue[qTail++] = depInfo;
-          }
-        }
-
-        const node = _ObjectCreate(null) as GraphNode;
-        node.href = cur.href;
-        node.sourceText = sourceText;
-        node.deps = deps;
-        node.depCount = depCount;
-        node.importMetas = analysis.importMetas;
-        _ReflectApply(_MapSet, nodes, [cur.href, node]);
-      }
-
-      // Materialize the validated DAG in post-order (dependencies before importers) so native
-      // execution runs the exact fetched & validated bytes with zero second network fetch (no TOCTOU),
-      // while preserving relative dependency links, diamond singletons, and exact `import.meta.url`.
-      const blobUrls = new _Map<string, string>();
-      const visiting = new _Set<string>();
-
-      const materialize = (href: string): string => {
-        const existing = _ReflectApply(_MapGet, blobUrls, [href]) as string | undefined;
-        if (existing !== undefined) return existing;
-        if (_ReflectApply(_SetHas, visiting, [href])) {
-          throw new _Error(`Cyclic worklet module imports are not supported in ${label}.`);
-        }
-        _ReflectApply(_SetAdd, visiting, [href]);
-        const node = _ReflectApply(_MapGet, nodes, [href]) as GraphNode;
-        for (let d = 0; d < node.depCount; d++) {
-          materialize(node.deps[d].depHref);
-        }
-
-        // Merge the two already-sorted, non-overlapping edit lists (`deps` and `importMetas`) in O(n).
-        // Hoist `import.meta` into a single frozen null-prototype constant per module so a large
-        // `data:` entry URL repeating `import.meta;` cannot amplify quadratically into a multi-GiB string.
-        const src = node.sourceText;
-        let metaIdent = "";
-        let metaDecl = "";
-        if (node.importMetas.length > 0) {
-          const baseIdent = "__omnisynthImportMeta";
-          const baseLen = baseIdent.length;
-          let baseUsed = false;
-          const rawSuffixes: string[] = [];
-          let scanPos = 0;
-          while (scanPos < src.length) {
-            const found = _ReflectApply(_StringIndexOf, src, [baseIdent, scanPos]) as number;
-            if (found < 0) break;
-            baseUsed = true;
-            const afterBase = found + baseLen;
-            if (afterBase < src.length && (_ReflectApply(_StringCharCodeAt, src, [afterBase]) as number) === 95 /* _ */) {
-              let endIdx = afterBase + 1;
-              while (endIdx < src.length) {
-                const dc = _ReflectApply(_StringCharCodeAt, src, [endIdx]) as number;
-                if (dc >= 48 && dc <= 57) endIdx++;
-                else break;
+            const maxRewrittenChars = maxBytes * 2;
+            let di = 0;
+            let mi = 0;
+            let pos = 0;
+            let rewritten = "";
+            if (metaDecl) {
+              // Preserve any leading shebang (`#!...`) on line 1 before hoisting the binding.
+              // Match ECMA-262 §12.5 HashbangComment across all four LineTerminator characters
+              // (\n, \r, \u2028, \u2029) so U+2028/U+2029 never skip over static imports or import.meta.
+              if (src.length >= 2 && src[0] === "#" && src[1] === "!") {
+                let nl = _ReflectApply(_StringIndexOf, src, ["\n"]) as number;
+                const cr = _ReflectApply(_StringIndexOf, src, ["\r"]) as number;
+                if (cr >= 0 && (nl < 0 || cr < nl)) nl = cr;
+                const ls = _ReflectApply(_StringIndexOf, src, ["\u2028"]) as number;
+                if (ls >= 0 && (nl < 0 || ls < nl)) nl = ls;
+                const ps = _ReflectApply(_StringIndexOf, src, ["\u2029"]) as number;
+                if (ps >= 0 && (nl < 0 || ps < nl)) nl = ps;
+                const lineEnd =
+                  nl >= 0 ? (src[nl] === "\r" && src[nl + 1] === "\n" ? nl + 2 : nl + 1) : src.length;
+                rewritten = (_ReflectApply(_StringSlice, src, [0, lineEnd]) as string) + (nl >= 0 ? "" : "\n") + metaDecl;
+                pos = lineEnd;
+              } else {
+                rewritten = metaDecl;
               }
-              if (endIdx > afterBase + 1) {
-                rawSuffixes[rawSuffixes.length] = _ReflectApply(_StringSlice, src, [afterBase + 1, endIdx]) as string;
+              if (rewritten.length > maxRewrittenChars) {
+                throw new _Error(`Rewritten worklet module exceeds maximum size (${maxRewrittenChars} chars) in ${label}.`);
               }
             }
-            scanPos = afterBase;
-          }
-          let candidate = baseIdent;
-          if (baseUsed) {
-            const k = rawSuffixes.length;
-            let digits = 1;
-            let startNum = 1;
-            while (9 * startNum <= k) {
-              digits++;
-              startNum *= 10;
-            }
-            const blocked = new _Set<string>();
-            for (let si = 0; si < k; si++) {
-              const s = rawSuffixes[si];
-              if (s.length >= digits) {
-                _ReflectApply(_SetAdd, blocked, [_ReflectApply(_StringSlice, s, [0, digits]) as string]);
+            while (di < node.depCount || mi < node.importMetas.length) {
+              const useDep =
+                di < node.depCount &&
+                (mi >= node.importMetas.length || node.deps[di].start < node.importMetas[mi].start);
+              if (useDep) {
+                const dep = node.deps[di++];
+                if (dep.start < pos) {
+                  throw new _Error(`Invalid worklet module rewrite offset in ${label}.`);
+                }
+                const depBlob = _ReflectApply(_MapGet, blobUrls, [dep.depHref]) as string;
+                rewritten += _ReflectApply(_StringSlice, src, [pos, dep.start]) + _JSONStringify(depBlob);
+                pos = dep.end;
+              } else {
+                const meta = node.importMetas[mi++];
+                if (meta.start < pos) {
+                  throw new _Error(`Invalid worklet module rewrite offset in ${label}.`);
+                }
+                rewritten += _ReflectApply(_StringSlice, src, [pos, meta.start]) + metaIdent;
+                pos = meta.end;
+              }
+              if (rewritten.length > maxRewrittenChars) {
+                throw new _Error(`Rewritten worklet module exceeds maximum size (${maxRewrittenChars} chars) in ${label}.`);
               }
             }
-            let suffix = startNum;
-            while (_ReflectApply(_SetHas, blocked, [_String(suffix)])) suffix++;
-            candidate = `${baseIdent}_${suffix}`;
-          }
-          metaIdent = candidate;
-          metaDecl = `const ${metaIdent}=Object.freeze({__proto__:null,url:${_JSONStringify(node.href)}});\n`;
-        }
-        const maxRewrittenChars = maxBytes * 2;
-        let di = 0;
-        let mi = 0;
-        let pos = 0;
-        let rewritten = "";
-        if (metaDecl) {
-          // Preserve any leading shebang (`#!...`) on line 1 before hoisting the binding.
-          // Match ECMA-262 §12.5 HashbangComment across all four LineTerminator characters
-          // (\n, \r, \u2028, \u2029) so U+2028/U+2029 never skip over static imports or import.meta.
-          if (src.length >= 2 && src[0] === "#" && src[1] === "!") {
-            let nl = _ReflectApply(_StringIndexOf, src, ["\n"]) as number;
-            const cr = _ReflectApply(_StringIndexOf, src, ["\r"]) as number;
-            if (cr >= 0 && (nl < 0 || cr < nl)) nl = cr;
-            const ls = _ReflectApply(_StringIndexOf, src, ["\u2028"]) as number;
-            if (ls >= 0 && (nl < 0 || ls < nl)) nl = ls;
-            const ps = _ReflectApply(_StringIndexOf, src, ["\u2029"]) as number;
-            if (ps >= 0 && (nl < 0 || ps < nl)) nl = ps;
-            const lineEnd =
-              nl >= 0 ? (src[nl] === "\r" && src[nl + 1] === "\n" ? nl + 2 : nl + 1) : src.length;
-            rewritten = (_ReflectApply(_StringSlice, src, [0, lineEnd]) as string) + (nl >= 0 ? "" : "\n") + metaDecl;
-            pos = lineEnd;
-          } else {
-            rewritten = metaDecl;
-          }
-          if (rewritten.length > maxRewrittenChars) {
-            throw new _Error(`Rewritten worklet module exceeds maximum size (${maxRewrittenChars} chars) in ${label}.`);
-          }
-        }
-        while (di < node.depCount || mi < node.importMetas.length) {
-          const useDep =
-            di < node.depCount &&
-            (mi >= node.importMetas.length || node.deps[di].start < node.importMetas[mi].start);
-          if (useDep) {
-            const dep = node.deps[di++];
-            if (dep.start < pos) {
-              throw new _Error(`Invalid worklet module rewrite offset in ${label}.`);
+            rewritten += _ReflectApply(_StringSlice, src, [pos, src.length]);
+            if (rewritten.length > maxRewrittenChars) {
+              throw new _Error(`Rewritten worklet module exceeds maximum size (${maxRewrittenChars} chars) in ${label}.`);
             }
-            const depBlob = _ReflectApply(_MapGet, blobUrls, [dep.depHref]) as string;
-            rewritten += _ReflectApply(_StringSlice, src, [pos, dep.start]) + _JSONStringify(depBlob);
-            pos = dep.end;
-          } else {
-            const meta = node.importMetas[mi++];
-            if (meta.start < pos) {
-              throw new _Error(`Invalid worklet module rewrite offset in ${label}.`);
-            }
-            rewritten += _ReflectApply(_StringSlice, src, [pos, meta.start]) + metaIdent;
-            pos = meta.end;
-          }
-          if (rewritten.length > maxRewrittenChars) {
-            throw new _Error(`Rewritten worklet module exceeds maximum size (${maxRewrittenChars} chars) in ${label}.`);
-          }
-        }
-        rewritten += _ReflectApply(_StringSlice, src, [pos, src.length]);
-        if (rewritten.length > maxRewrittenChars) {
-          throw new _Error(`Rewritten worklet module exceeds maximum size (${maxRewrittenChars} chars) in ${label}.`);
-        }
 
-        const blobUrl = makeJsBlobUrl(rewritten);
-        _ReflectApply(_SetDelete, visiting, [href]);
-        _ReflectApply(_MapSet, blobUrls, [href, blobUrl]);
-        return blobUrl;
+            const blobUrl = makeJsBlobUrl(rewritten);
+            _ReflectApply(_SetDelete, visiting, [href]);
+            _ReflectApply(_MapSet, blobUrls, [href, blobUrl]);
+            return blobUrl;
+          };
+
+          const entryBlobUrl = materialize(entry.href);
+          const preludeUrl = makeJsBlobUrl(preludeSource);
+          const shimUrl = makeJsBlobUrl(`import ${_JSONStringify(preludeUrl)};\nimport ${_JSONStringify(entryBlobUrl)};\n`);
+
+          if (!trusted && !isEpochCurrent(ownerEpoch)) {
+            succeed();
+            return;
+          }
+
+          // Commit `reservedModules` as soon as native `addModule()` is invoked: once Chromium begins
+          // evaluating the shim/graph, dependencies or top-level code may already have registered
+          // processors or retained worklet memory even if the module later throws and rejects, and
+          // hostile Promise.prototype interception cannot roll the counter back. Pre-invocation
+          // failures (fetch/size/MIME/analysis errors) still refund `reservedModules` in `cleanup()`.
+          const addPromise = (forwardOptions === undefined
+            ? _ReflectApply(origAdd, self, [shimUrl])
+            : _ReflectApply(origAdd, self, [shimUrl, forwardOptions])) as Promise<void>;
+          committed = true;
+          safePromiseThen(
+            addPromise,
+            () => {
+              succeed();
+            },
+            (err: unknown) => {
+              fail(err);
+            },
+          );
+        } catch (err) {
+          fail(err);
+        }
       };
 
-      const entryBlobUrl = materialize(entry.href);
-      const preludeUrl = makeJsBlobUrl(preludeSource);
-      const shimUrl = makeJsBlobUrl(`import ${_JSONStringify(preludeUrl)};\nimport ${_JSONStringify(entryBlobUrl)};\n`);
+      const finishNode = (cur: ParsedWorkletUrl, sourceText: string): void => {
+        try {
+          const analysis = analyzeModule(sourceText);
+          const deps: Record<number, GraphDep> = _ObjectCreate(null);
+          let depCount = 0;
+          for (let d = 0; d < analysis.specifiers.length; d++) {
+            const sp = analysis.specifiers[d];
+            if (sp.hasAttributes) {
+              throw new _Error(`Worklet import attributes are not supported in ${label}.`);
+            }
+            const depInfo = resolveDependencyUrl(sp.value, cur);
+            const gd = _ObjectCreate(null) as GraphDep;
+            gd.depHref = depInfo.href;
+            gd.start = sp.start;
+            gd.end = sp.end;
+            deps[depCount++] = gd;
+            if (!_ReflectApply(_MapHas, nodes, [depInfo.href])) {
+              queue[qTail++] = depInfo;
+            }
+          }
 
-      if (!trusted && !isEpochCurrent(ownerEpoch)) {
-        return;
-      }
+          const node = _ObjectCreate(null) as GraphNode;
+          node.href = cur.href;
+          node.sourceText = sourceText;
+          node.deps = deps;
+          node.depCount = depCount;
+          node.importMetas = analysis.importMetas;
+          _ReflectApply(_MapSet, nodes, [cur.href, node]);
+          processNextNode();
+        } catch (err) {
+          fail(err);
+        }
+      };
 
-      // Commit `reservedModules` as soon as native `addModule()` is invoked: once Chromium begins
-      // evaluating the shim/graph, dependencies or top-level code may already have registered
-      // processors or retained worklet memory even if the module later throws and rejects, and
-      // hostile Promise.prototype interception cannot roll the counter back. Pre-invocation
-      // failures (fetch/size/MIME/analysis errors) still refund `reservedModules` in `finally`.
-      const addPromise = forwardOptions === undefined
-        ? _ReflectApply(origAdd, this, [shimUrl])
-        : _ReflectApply(origAdd, this, [shimUrl, forwardOptions]);
-      committed = true;
-      return await addPromise;
-    } finally {
-      activeWorkletLoads--;
-      if (!committed && !trusted) {
-        loadedWorklets -= reservedModules;
-      }
-      for (let i = 0; i < createdBlobCount; i++) {
-        _revokeObjectURL(createdBlobUrls[i]);
-      }
-    }
+      const processNextNode = (): void => {
+        try {
+          let cur: ParsedWorkletUrl | undefined;
+          while (qHead < qTail) {
+            const candidate = queue[qHead++];
+            if (!_ReflectApply(_MapHas, nodes, [candidate.href])) {
+              cur = candidate;
+              break;
+            }
+          }
+          if (!cur) {
+            finishGraph();
+            return;
+          }
+          const activeNode = cur;
+
+          if (trusted) {
+            if (++trustedGraphModules > maxModules) {
+              throw new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`);
+            }
+          } else {
+            if (loadedWorklets >= maxModules) {
+              throw new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`);
+            }
+            loadedWorklets++;
+            reservedModules++;
+          }
+
+          const fetchPromise = _fetch(activeNode.href, fetchOpts);
+          safePromiseThen(
+            fetchPromise,
+            (res: Response) => {
+              try {
+                const ok = _ResponseOkGet ? Boolean(_ReflectApply(_ResponseOkGet, res, [])) : res.ok;
+                const status = _ResponseStatusGet ? _Number(_ReflectApply(_ResponseStatusGet, res, [])) : res.status;
+                if (!ok) {
+                  fail(new _Error(`Worklet fetch failed (HTTP ${status}) in ${label}.`));
+                  return;
+                }
+
+                const hdrs = _ResponseHeadersGet ? (_ReflectApply(_ResponseHeadersGet, res, []) as Headers) : res.headers;
+                const ctRaw = hdrs && _HeadersGet ? (_ReflectApply(_HeadersGet, hdrs, ["content-type"]) as string | null) : null;
+                if (!isJavaScriptMimeType(ctRaw)) {
+                  fail(new _Error(`Worklet module has non-JavaScript MIME type (${_String(ctRaw ?? "missing")}) in ${label}.`));
+                  return;
+                }
+                const clRaw = hdrs && _HeadersGet ? _ReflectApply(_HeadersGet, hdrs, ["content-length"]) : null;
+                const declaredLen = clRaw != null ? _Number(clRaw) : NaN;
+                if (_isFinite(declaredLen) && totalBytes + declaredLen > maxBytes) {
+                  fail(new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`));
+                  return;
+                }
+
+                const decoder = new _TextDecoder("utf-8");
+                let sourceText = "";
+                const body = _ResponseBodyGet ? (_ReflectApply(_ResponseBodyGet, res, []) as ReadableStream<Uint8Array> | null) : res.body;
+                if (body && _ReadableStreamGetReader && _ReaderRead) {
+                  const reader = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
+                  const releaseReader = (): void => {
+                    try {
+                      if (_ReaderReleaseLock) _ReflectApply(_ReaderReleaseLock, reader, []);
+                    } catch {
+                      /* ignore */
+                    }
+                  };
+                  const readNextChunk = (): void => {
+                    let readPromise: Promise<{ done: boolean; value?: Uint8Array }>;
+                    try {
+                      readPromise = _ReflectApply(_ReaderRead, reader, []) as Promise<{ done: boolean; value?: Uint8Array }>;
+                    } catch (err) {
+                      releaseReader();
+                      fail(err);
+                      return;
+                    }
+                    safePromiseThen(
+                      readPromise,
+                      (step: { done: boolean; value?: Uint8Array }) => {
+                        try {
+                          if (step.done) {
+                            sourceText += _String(_ReflectApply(_TextDecoderDecode, decoder, []));
+                            releaseReader();
+                            finishNode(activeNode, sourceText);
+                            return;
+                          }
+                          const val = step.value;
+                          const len = val && _u8ByteLengthGet ? _Number(_ReflectApply(_u8ByteLengthGet, val, [])) : (val?.byteLength ?? 0);
+                          totalBytes += len;
+                          if (totalBytes > maxBytes) {
+                            const sizeErr = new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`);
+                            if (_ReaderCancel) {
+                              try {
+                                const cancelPromise = _ReflectApply(_ReaderCancel, reader, []) as Promise<void>;
+                                safePromiseThen(
+                                  cancelPromise,
+                                  () => {
+                                    releaseReader();
+                                    fail(sizeErr);
+                                  },
+                                  () => {
+                                    releaseReader();
+                                    fail(sizeErr);
+                                  },
+                                );
+                                return;
+                              } catch {
+                                /* fall through */
+                              }
+                            }
+                            releaseReader();
+                            fail(sizeErr);
+                            return;
+                          }
+                          if (val) {
+                            sourceText += _String(_ReflectApply(_TextDecoderDecode, decoder, [val, _streamDecodeOpts]));
+                          }
+                          readNextChunk();
+                        } catch (err) {
+                          releaseReader();
+                          fail(err);
+                        }
+                      },
+                      (err: unknown) => {
+                        releaseReader();
+                        fail(err);
+                      },
+                    );
+                  };
+                  readNextChunk();
+                } else if (_ResponseArrayBuffer) {
+                  const abPromise = _ReflectApply(_ResponseArrayBuffer, res, []) as Promise<ArrayBuffer>;
+                  safePromiseThen(
+                    abPromise,
+                    (ab: ArrayBuffer) => {
+                      try {
+                        const len = _abByteLengthGet ? _Number(_ReflectApply(_abByteLengthGet, ab, [])) : ab.byteLength;
+                        totalBytes += len;
+                        if (totalBytes > maxBytes) {
+                          fail(new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`));
+                          return;
+                        }
+                        sourceText = _String(_ReflectApply(_TextDecoderDecode, decoder, [ab]));
+                        finishNode(activeNode, sourceText);
+                      } catch (err) {
+                        fail(err);
+                      }
+                    },
+                    fail,
+                  );
+                } else {
+                  finishNode(activeNode, sourceText);
+                }
+              } catch (err) {
+                fail(err);
+              }
+            },
+            fail,
+          );
+        } catch (err) {
+          fail(err);
+        }
+      };
+
+      processNextNode();
+    });
   };
 
   const guardedAddModule = function (this: unknown, url: unknown, options?: WorkletOptions): Promise<void> {

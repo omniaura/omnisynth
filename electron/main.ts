@@ -67,30 +67,32 @@ const APP_URL_OPTS = { appIndexUrl: pathToFileURL(APP_INDEX_PATH).href, devUrl: 
 const CLI_FLAG = "--omnisynth-cli";
 const cliMode = process.argv.includes(CLI_FLAG);
 if (app.isPackaged || cliMode) {
-  // Refuse bundled CLI mode under macOS LaunchServices (ppid === 1), where OmniSynth.app would
-  // become its own macOS TCC responsible process for silent headless file reads/writes.
-  if (isBlockedPackagedCliLaunch({ isPackaged: app.isPackaged, cliMode })) {
-    process.stderr.write(
-      "omnisynth: refusing to run bundled CLI under LaunchServices; invoke Contents/Resources/bin/omnisynth directly.\n",
-    );
-    process.exit(1);
-  }
-  // Fail closed if TLS verification was downgraded, an untrusted CA was preloaded, Node env-proxy
-  // routing was forced, or TLS key logging was requested on a packaged or bundled-CLI launch.
+  // Fail closed FIRST if TLS verification was downgraded, an untrusted CA was preloaded, Node
+  // env-proxy routing was forced, or diagnostic/keylog/coverage/compile-cache env vars were set
+  // on a packaged or bundled-CLI launch — before any other early-exit guard can run `process.exit(1)`
+  // and trigger Node atexit disk flushes (such as V8 coverage or compile cache persistence).
   const fatalEnvVars = findFatalPackagedEnvVars(process.env);
   if (fatalEnvVars.length > 0) {
     writeSync(
       2,
       `omnisynth: refusing disallowed TLS/proxy environment variable(s): ${fatalEnvVars.join(", ")}\n`,
     );
-    if (fatalEnvVars.includes("NODE_V8_COVERAGE")) {
-      // Terminate immediately without running Node's atexit V8 coverage JSON flush.
+    if (fatalEnvVars.includes("NODE_V8_COVERAGE") || fatalEnvVars.includes("NODE_COMPILE_CACHE")) {
+      // Terminate immediately without running Node's atexit V8 coverage or compile-cache flushes.
       try {
         process.kill(process.pid, "SIGKILL");
       } catch {
         /* fall through to process.exit(1) */
       }
     }
+    process.exit(1);
+  }
+  // Refuse bundled CLI mode under macOS LaunchServices (ppid === 1), where OmniSynth.app would
+  // become its own macOS TCC responsible process for silent headless file reads/writes.
+  if (isBlockedPackagedCliLaunch({ isPackaged: app.isPackaged, cliMode })) {
+    process.stderr.write(
+      "omnisynth: refusing to run bundled CLI under LaunchServices; invoke Contents/Resources/bin/omnisynth directly.\n",
+    );
     process.exit(1);
   }
   for (const key of SCRUBBED_PACKAGED_ENV_VARS) {

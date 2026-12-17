@@ -16,7 +16,7 @@ import { inElectronMain, installPlaywrightChromium, invokeRender, openRenderHost
 import { doctorReport, formatDoctor } from "./doctor.ts";
 import { compose } from "./compose.ts";
 import { saveMemory } from "./ditto.ts";
-import { checkStrudel, loadInput, renderInput, songLength, validateSong, withSongMeter, withSongTempo, withWatchdog } from "./render.ts";
+import { checkStrudel, loadInput, renderInput, sanitizeCliText, songLength, validateSong, withSongMeter, withSongTempo, withWatchdog } from "./render.ts";
 import { BANK_PRESETS, cacheDir, renderUrlPolicy, resolveBanks } from "./samples.ts";
 import type { BitDepth } from "./wav.ts";
 import { formatMixcheck, MAX_STEMS, mixcheck, parseLabels, parseRoles, stemPaths, type Target } from "./mixcheck.ts";
@@ -770,14 +770,18 @@ async function run(argv: string[]): Promise<number> {
           effects: string[];
         };
         const match = (n: string) => !filter || n.toLowerCase().includes(filter);
+        const safeSoundName = (n: unknown) => sanitizeCliText(String(n ?? ""), 128);
         const groups: Record<string, string[]> = {
-          synth: r.groups.synth.map((s) => s.name).filter(match),
-          soundfont: r.groups.soundfont.map((s) => s.name).filter(match),
+          synth: r.groups.synth.map((s) => safeSoundName(s.name)).filter(match),
+          soundfont: r.groups.soundfont.map((s) => safeSoundName(s.name)).filter(match),
           sample: (banks.length ? r.groups.sample.filter((s) => r.fromBanks.includes(s.name)) : r.groups.sample)
             .filter((s) => !s.name.startsWith("_") && match(s.name))
-            .map((s) => (s.variants && s.variants > 1 ? `${s.name}(${s.variants})` : s.name)),
-          tone: r.tone.all.filter(match),
-          effects: r.effects.filter(match),
+            .map((s) => {
+              const safe = safeSoundName(s.name);
+              return s.variants && s.variants > 1 ? `${safe}(${s.variants})` : safe;
+            }),
+          tone: r.tone.all.map(safeSoundName).filter(match),
+          effects: r.effects.map(safeSoundName).filter(match),
         };
         const pick = type ? (Object.hasOwn(groups, type) ? { [type]: groups[type] } : null) : groups;
         if (!pick) throw new ArgError("--type must be synth, soundfont, sample, tone, effects or banks");
@@ -860,7 +864,13 @@ async function run(argv: string[]): Promise<number> {
       let facts = "";
       if (file.endsWith(".strudel") || file.endsWith(".js") || file.endsWith(".omnisynth.json")) {
         const input = loadInput(file);
-        facts = input.kind === "tone" ? `Tone song, ${input.song.bpm} BPM, ${input.song.timeSignature?.join("/")}, key ${input.song.key} ${input.song.scale}` : `Strudel code (${input.code.split("\n")[0].replace(/^\/\/\s*/, "").slice(0, 80)})`;
+        facts =
+          input.kind === "tone"
+            ? sanitizeCliText(
+                `Tone song, ${String(input.song.bpm)} BPM, ${Array.isArray(input.song.timeSignature) ? input.song.timeSignature.join("/") : ""}, key ${String(input.song.key ?? "")} ${String(input.song.scale ?? "")}`,
+                256,
+              )
+            : `Strudel code (${sanitizeCliText(input.code.split("\n")[0].replace(/^\/\/\s*/, ""), 80)})`;
       } else {
         const a = analyzeFile(file);
         facts = `${a.durationSec}s, ${a.bpm === null ? "tempo unavailable" : `≈${a.bpm} BPM`}, ${a.lufs} LUFS`;
@@ -947,13 +957,17 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   } catch (error) {
     const usage = error instanceof ArgError;
     const message = (error as Error).message;
+    const safeStderr = (v: unknown) =>
+      String(v ?? "")
+        .replace(/\r\n?/g, "\n")
+        .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
     if (json) process.stdout.write(JSON.stringify({ ok: false, error: message, ...(error instanceof Fail && error.payload && typeof error.payload === "object" ? { detail: error.payload } : {}) }, null, 2) + "\n");
-    process.stderr.write(`omnisynth: ${message}\n${usage ? "Run `omnisynth --help` or `omnisynth <command> --help`.\n" : ""}`);
+    process.stderr.write(`omnisynth: ${safeStderr(message)}\n${usage ? "Run `omnisynth --help` or `omnisynth <command> --help`.\n" : ""}`);
     const detail = error instanceof Fail ? (error.payload as { errors?: unknown; logs?: unknown } | undefined) : undefined;
     if (!json && detail) {
       const errors = Array.isArray(detail.errors) ? detail.errors.slice(1) : [];
-      for (const e of errors) process.stderr.write(`  error: ${String(e)}\n`);
-      for (const l of Array.isArray(detail.logs) ? detail.logs.slice(0, 10) : []) process.stderr.write(`  log: ${String(l)}\n`);
+      for (const e of errors) process.stderr.write(`  error: ${safeStderr(e)}\n`);
+      for (const l of Array.isArray(detail.logs) ? detail.logs.slice(0, 10) : []) process.stderr.write(`  log: ${safeStderr(l)}\n`);
     }
     return usage ? 2 : 1;
   }

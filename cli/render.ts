@@ -183,7 +183,7 @@ export function secondsPerBar(bpm: number, meter: [number, number]): number {
 export function songLength(song: SongFile, fallbackBars = 8): { seconds: number; bars: number; sections: Array<{ id: string; bars: number; meter: [number, number]; bpm: number; start: number; seconds: number }> } {
   const bpm = song.bpm ?? 120;
   if (!isValidToneBpm(bpm)) {
-    throw new Error(`song.bpm must be between ${MIN_TONE_BPM} and ${MAX_TONE_BPM} (got ${String(bpm)})`);
+    throw new Error(`song.bpm must be between ${MIN_TONE_BPM} and ${MAX_TONE_BPM} (got ${sanitizeCliText(String(bpm), 64)})`);
   }
   const meter = song.timeSignature ?? [4, 4];
   const songMeterErr = meterError(meter, "song");
@@ -1120,7 +1120,7 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
     known.add(id);
     patchFxMap.set(id, { effects: rec.effects, type });
   });
-  if (!isValidToneBpm(song.bpm)) errors.push(`bpm must be ${MIN_TONE_BPM}..${MAX_TONE_BPM}, got ${song.bpm}`);
+  if (!isValidToneBpm(song.bpm)) errors.push(`bpm must be ${MIN_TONE_BPM}..${MAX_TONE_BPM}, got ${sanitizeCliText(String(song.bpm), 64)}`);
   const m = meterError(song.timeSignature, "song");
   if (m) errors.push(m);
   if (!Array.isArray(song.tracks) || !song.tracks.length) errors.push("tracks must be a non-empty array");

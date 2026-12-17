@@ -640,6 +640,78 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
     await new Promise((r) => setTimeout(r, 80));
     const staleBlobRan = await host.page.evaluate(() => Boolean((globalThis as Record<string, unknown>).__staleBlobRan));
     assert.equal(staleBlobRan, false, "untrusted Blob.arrayBuffer() from evaluateCode must never resolve after resetCliEvalIsolation()");
+
+    // 14. Pass 57: Global define guards (including function-object defineProperties & TOCTOU), sealed Window.prototype /
+    //     WindowProperties / CanvasRenderingContext2D.prototype, Path2D decimal tokenizer, synthetic OfflineAudioCompletionEvent,
+    //     and queryArc timer isolation in real Chromium.
+    const pass57Res = await runCheck({
+      code: `
+        // Global non-configurable defines (direct, function-object defineProperties, TOCTOU, Window.prototype, WindowProperties, Canvas2D) must all fail.
+        let blockedDirect = false;
+        try { Object.defineProperty(globalThis, '__p57_direct', { configurable: false, value: 1 }); } catch { blockedDirect = true; }
+        if (!blockedDirect) throw new Error('DIRECT_GLOBAL_DEFINE_ALLOWED');
+
+        let blockedFnProps = false;
+        try {
+          const fn = () => {};
+          fn.__p57_fn = { configurable: false, value: 1 };
+          Object.defineProperties(globalThis, fn);
+        } catch { blockedFnProps = true; }
+        if (!blockedFnProps) throw new Error('FN_DEFINE_PROPERTIES_ALLOWED');
+
+        let blockedWinProto = false;
+        try { Object.defineProperty(Window.prototype, '__p57_wp', { configurable: false, value: 1 }); } catch { blockedWinProto = true; }
+        if (!blockedWinProto) throw new Error('WINDOW_PROTO_DEFINE_ALLOWED');
+
+        let blockedWinPropsSym = false;
+        try {
+          const wp = Object.getPrototypeOf(Window.prototype);
+          Object.defineProperty(wp, Symbol('p57'), { configurable: false, value: 1 });
+        } catch { blockedWinPropsSym = true; }
+        if (!blockedWinPropsSym) throw new Error('WINDOW_PROPS_SYM_ALLOWED');
+
+        let blockedCanvas2d = false;
+        try { Object.defineProperty(CanvasRenderingContext2D.prototype, 'clearRect', { configurable: false, value: () => {} }); } catch { blockedCanvas2d = true; }
+        if (!blockedCanvas2d) throw new Error('CANVAS2D_PROTO_MUTATION_ALLOWED');
+
+        let blockedGlobalProxy = false;
+        try { Object.defineProperty(new Proxy(globalThis, {}), '__p57_proxy', { configurable: false, value: 1 }); } catch { blockedGlobalProxy = true; }
+        if (!blockedGlobalProxy) throw new Error('PROXY_GLOBAL_DEFINE_ALLOWED');
+
+        let blockedRevocableProxy = false;
+        try { Proxy.revocable(globalThis, {}); } catch { blockedRevocableProxy = true; }
+        if (!blockedRevocableProxy) throw new Error('PROXY_REVOCABLE_GLOBAL_ALLOWED');
+
+        // Path2D dense decimal string + addPath doubling must be bounded.
+        let blockedPath2D = false;
+        try {
+          const p = new Path2D('M0 0h' + '.1'.repeat(131000));
+          p.addPath(p);
+          p.addPath(p);
+          p.addPath(p);
+        } catch { blockedPath2D = true; }
+        if (!blockedPath2D) throw new Error('PATH2D_DECIMAL_BYPASS');
+
+        // Query callback must NOT be able to schedule setTimeout during onsetHaps / queryArc.
+        let queryTimerThrew = false;
+        const base = s('sine');
+        new Pattern((state) => {
+          try {
+            setTimeout(() => { globalThis.__p57_queryTimerRan = true; }, 0);
+          } catch {
+            queryTimerThrew = true;
+          }
+          if (!queryTimerThrew) throw new Error('QUERY_ARC_TIMER_ALLOWED');
+          return base.query(state);
+        })
+      `,
+      cycles: 1,
+      banks: [],
+    });
+    assert.equal(pass57Res.ok, true, `Pass 57 real Chromium sandbox check failed: ${pass57Res.error ?? ""}`);
+    await new Promise((r) => setTimeout(r, 60));
+    const p57TimerRan = await host.page.evaluate(() => Boolean((globalThis as Record<string, unknown>).__p57_queryTimerRan));
+    assert.equal(p57TimerRan, false, "untrusted queryArc callback timer must never fire");
   } finally {
     await host.close();
   }

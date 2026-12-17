@@ -4044,23 +4044,28 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
     const snap = _ObjectCreate(null) as PropertyDescriptor;
     if ("enumerable" in src) snap.enumerable = Boolean(src.enumerable);
     if ("configurable" in src) snap.configurable = Boolean(src.configurable);
+    else snap.configurable = true;
     if ("value" in src) snap.value = src.value;
     if ("writable" in src) snap.writable = Boolean(src.writable);
     if ("get" in src) snap.get = src.get as PropertyDescriptor["get"];
     if ("set" in src) snap.set = src.set as PropertyDescriptor["set"];
-    const existing = _ObjectGetOwnPropertyDescriptor(target, key);
-    if (existing === undefined ? snap.configurable !== true : snap.configurable === false) {
+    if (!("configurable" in src)) snap.configurable = true;
+    if (snap.configurable !== true) {
       return { ok: false };
     }
     return { ok: true, desc: snap };
   };
 
-  const isBlockedProtoTarget = (obj: unknown): boolean =>
-    Boolean(
-      obj &&
-        (typeof obj === "object" || typeof obj === "function") &&
-        _ReflectApply(_SetHas, blockedGlobalProtos, [obj as object]),
-    );
+  const isBlockedProtoTarget = (obj: unknown): boolean => {
+    if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return false;
+    if (_ReflectApply(_SetHas, blockedGlobalProtos, [obj as object])) return true;
+    let curProto = _ObjectGetPrototypeOf(target) as object | null;
+    while (curProto && curProto !== targetObjectProto && curProto !== _ObjectProto) {
+      if (curProto === obj) return true;
+      curProto = _ObjectGetPrototypeOf(curProto) as object | null;
+    }
+    return false;
+  };
 
   const wrapMethod = (host: object, name: string, fn: (...args: never[]) => unknown) => {
     const desc = _ObjectGetOwnPropertyDescriptor(host, name);

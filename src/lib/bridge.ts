@@ -26,6 +26,7 @@ function hasExistingSongState(): boolean {
   return (
     engine.tracks.size > 0 ||
     strudel.status().playing ||
+    strudel.captureProject().tempo != null ||
     strudel.code().trim() !== DEFAULT_STRUDEL.trim() ||
     store.visuals().trim() !== DEFAULT_VISUALS.trim()
   );

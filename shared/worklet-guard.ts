@@ -29,7 +29,7 @@ export const MAX_CONCURRENT_WORKLET_LOADS = 16;
  * static `import` graphs — cannot regain `WebAssembly` or `SharedArrayBuffer`.
  */
 export const WORKLET_LOCKDOWN_PRELUDE =
-  '(()=>{const d=Object.defineProperty;for(const k of ["WebAssembly","SharedArrayBuffer"]){try{d(globalThis,k,{value:undefined,writable:false,configurable:false,enumerable:false});}catch{}}})();';
+  '(()=>{const d=Object.defineProperty;for(const k of ["WebAssembly","SharedArrayBuffer"]){try{d(globalThis,k,{value:undefined,writable:false,configurable:false,enumerable:false});}catch{}}if(typeof registerProcessor==="function"&&!globalThis.__omnisynthDjfHooked){try{d(globalThis,"__omnisynthDjfHooked",{value:true,writable:false,configurable:false,enumerable:false});const origReg=registerProcessor;d(globalThis,"registerProcessor",{value:function registerProcessor(name,ctor){if(name==="djf-processor"&&typeof ctor==="function"){class StoppableDjf extends ctor{constructor(...a){super(...a);this.__omnisynthStopped=false;try{this.port.addEventListener("message",(ev)=>{if(ev&&ev.data==="__omnisynth_stop__")this.__omnisynthStopped=true;});if(typeof this.port.start==="function")this.port.start();}catch{}}process(inputs,outputs,params){if(this.__omnisynthStopped)return false;return super.process(inputs,outputs,params);}}return origReg.call(this,name,StoppableDjf);}return origReg.call(this,name,ctor);},writable:false,configurable:false,enumerable:true});}catch{}}})();';
 
 export interface WorkletGuardOptions {
   label?: string;
@@ -37,6 +37,10 @@ export interface WorkletGuardOptions {
   maxBytes?: number;
   maxModules?: number;
   maxConcurrent?: number;
+  asyncEpoch?: {
+    getEpoch: () => number;
+    isActive?: () => boolean;
+  };
 }
 
 export interface WorkletSpecifierSpan {
@@ -1717,6 +1721,8 @@ export function installWorkletAddModuleGuard(
   if (!addDesc || typeof addDesc.value !== "function" || addDesc.configurable === false) return;
 
   const _ReflectApply = Reflect.apply;
+  const _Promise = Promise;
+  const _PromiseThen = Promise.prototype.then;
   const _SymbolIterator = Symbol.iterator;
   const _Set = Set;
   const _SetHas = Set.prototype.has;
@@ -1815,6 +1821,9 @@ export function installWorkletAddModuleGuard(
   const maxBytes = opts.maxBytes ?? 2 * 1024 * 1024;
   const maxModules = opts.maxModules ?? 256;
   const maxConcurrent = opts.maxConcurrent ?? 16;
+  const asyncEpoch = opts.asyncEpoch;
+  const isEpochCurrent = (ownerEpoch: number): boolean =>
+    !asyncEpoch || (asyncEpoch.getEpoch() === ownerEpoch && (asyncEpoch.isActive ? asyncEpoch.isActive() : true));
 
   const analyzeModule = createAnalyzer();
   const pageHref = typeof location !== "undefined" && typeof location.href === "string" ? location.href : "";
@@ -1925,7 +1934,12 @@ export function installWorkletAddModuleGuard(
   let loadedWorklets = 0;
   let activeWorkletLoads = 0;
 
-  const guardedAddModule = async function (this: unknown, url: unknown, options?: WorkletOptions): Promise<void> {
+  const runGuardedAddModule = async function (
+    this: unknown,
+    url: unknown,
+    options: WorkletOptions | undefined,
+    ownerEpoch: number,
+  ): Promise<void> {
     for (let i = 0; i < blockedCssWorklets.length; i++) {
       if (this === blockedCssWorklets[i]) {
         throw new _Error(`Non-AudioWorklet loading is disabled in ${label}.`);
@@ -2237,6 +2251,10 @@ export function installWorkletAddModuleGuard(
       const preludeUrl = makeJsBlobUrl(preludeSource);
       const shimUrl = makeJsBlobUrl(`import ${_JSONStringify(preludeUrl)};\nimport ${_JSONStringify(entryBlobUrl)};\n`);
 
+      if (!isEpochCurrent(ownerEpoch)) {
+        return;
+      }
+
       // Commit `reservedModules` as soon as native `addModule()` is invoked: once Chromium begins
       // evaluating the shim/graph, dependencies or top-level code may already have registered
       // processors or retained worklet memory even if the module later throws and rejects, and
@@ -2256,6 +2274,27 @@ export function installWorkletAddModuleGuard(
         _revokeObjectURL(createdBlobUrls[i]);
       }
     }
+  };
+
+  const guardedAddModule = function (this: unknown, url: unknown, options?: WorkletOptions): Promise<void> {
+    if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
+      return new _Promise<void>(() => {});
+    }
+    const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
+    const p = _ReflectApply(runGuardedAddModule, this, [url, options, ownerEpoch]) as Promise<void>;
+    if (!asyncEpoch) return p;
+    return new _Promise<void>((resolve, reject) => {
+      _ReflectApply(_PromiseThen, p, [
+        (val: void) => {
+          if (!isEpochCurrent(ownerEpoch)) return;
+          resolve(val);
+        },
+        (err: unknown) => {
+          if (!isEpochCurrent(ownerEpoch)) return;
+          reject(err);
+        },
+      ]);
+    });
   };
 
   const lockAdd = (target: object | undefined) => {

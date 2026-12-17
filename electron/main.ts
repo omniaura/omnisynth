@@ -82,7 +82,7 @@ if (app.isPackaged || cliMode) {
     process.stderr.write(
       `omnisynth: refusing disallowed TLS/proxy environment variable(s): ${fatalEnvVars.join(", ")}\n`,
     );
-    app.exit(1);
+    process.exit(1);
   }
   for (const key of SCRUBBED_PACKAGED_ENV_VARS) {
     delete process.env[key];
@@ -94,7 +94,7 @@ if (app.isPackaged || cliMode) {
     process.stderr.write(
       `omnisynth: refusing disallowed Chromium switch(es): ${fatalSwitches.map((s) => `--${s}`).join(", ")}\n`,
     );
-    app.exit(1);
+    process.exit(1);
   }
   for (const sw of DANGEROUS_PACKAGED_CHROMIUM_SWITCHES) {
     app.commandLine.removeSwitch(sw);

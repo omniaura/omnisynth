@@ -47,6 +47,7 @@ const _MathCeil = Math.ceil;
 const _MathTrunc = Math.trunc;
 const _MathAbs = Math.abs;
 const _MathTan = Math.tan;
+const _MathSqrt = Math.sqrt;
 const _MathPI = Math.PI;
 const _Uint8Array = Uint8Array;
 const _u8Set = Uint8Array.prototype.set;
@@ -1396,7 +1397,8 @@ const SVG_LENGTH_RE = /^\s*[+-]?(\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*(px|pt|pc|
 const SVG_NUM_TOKEN_RE = /[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/gi;
 const SVG_NUM_LIST_RE = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?(?:[\s,]+[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)*\s*$/i;
 const SVG_CSS_DISALLOWED_SIZE_PROP_RE =
-  /(?:^|[;{}\s)/])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|aspect-ratio|contain-intrinsic-size|contain-intrinsic-width|contain-intrinsic-height|contain-intrinsic-block-size|contain-intrinsic-inline-size|font-size|font|zoom|filter|backdrop-filter|-webkit-filter|-webkit-backdrop-filter|transform|-webkit-transform|scale|translate|rotate|r|rx|ry|cx|cy|x|y|d|stroke-width|letter-spacing|word-spacing)\s*:/i;
+  /(?:^|[;{}\s)/])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|aspect-ratio|contain-intrinsic-size|contain-intrinsic-width|contain-intrinsic-height|contain-intrinsic-block-size|contain-intrinsic-inline-size|font-size|font-size-adjust|font|zoom|filter|backdrop-filter|-webkit-filter|-webkit-backdrop-filter|transform|-webkit-transform|scale|translate|rotate|r|rx|ry|cx|cy|x|y|d|stroke-width|stroke-miterlimit|letter-spacing|word-spacing)\s*:/i;
+const SVG_CSS_URL_FUNC_RE = /\burl\s*\(/i;
 const SVG_LOCAL_URL_REF_RE = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s'"]+))\s*\)/gi;
 const MAX_SVG_PATTERN_ELEMENTS = 16;
 const MAX_SVG_MASK_ELEMENTS = 16;
@@ -1419,7 +1421,11 @@ const SVG_SMIL_ANIMATION_TAGS = new _Set<string>([
   "animatecolor",
 ]);
 
-function inspectSvgCssSizing(rawCss: string, label: string): { ok: true } | { ok: false; reason: string } {
+function inspectSvgCssSizing(
+  rawCss: string,
+  label: string,
+  opts?: { disallowUrl?: boolean },
+): { ok: true } | { ok: false; reason: string } {
   if (!rawCss) return { ok: true };
   // Reject CSS backslash escapes (e.g. `w\69 dth:65536px`) so property names cannot be obfuscated.
   if ((_ReflectApply(_StringIndexOf, rawCss, ["\\"]) as number) >= 0) {
@@ -1428,6 +1434,9 @@ function inspectSvgCssSizing(rawCss: string, label: string): { ok: true } | { ok
   const stripped = stripCssComments(rawCss);
   if (_ReflectApply(_RegExpExec, SVG_CSS_DISALLOWED_SIZE_PROP_RE, [stripped]) !== null) {
     return { ok: false, reason: `${label} contains disallowed CSS sizing or font-size declaration` };
+  }
+  if (opts?.disallowUrl && _ReflectApply(_RegExpExec, SVG_CSS_URL_FUNC_RE, [stripped]) !== null) {
+    return { ok: false, reason: `${label} contains disallowed CSS url() reference` };
   }
   return { ok: true };
 }
@@ -1485,15 +1494,19 @@ const MAX_SVG_KERNEL_UNIT_LENGTH = 256;
 const MAX_SVG_FILTERED_GEOM_COORD = MAX_SURFACE_DIM * 2;
 const SVG_TRANSFORM_FUNC_RE = /([a-zA-Z]+)\s*\(([^)]*)\)/g;
 
-function inspectSvgTransformAttr(raw: string, label: string): { ok: true; scale: number } | { ok: false; reason: string } {
+function inspectSvgTransformAttr(
+  raw: string,
+  label: string,
+): { ok: true; scale: number; minScale: number } | { ok: false; reason: string } {
   const decoded = decodeXmlAttrEntities(raw);
   const trimmed = _ReflectApply(_StringTrim, decoded, []) as string;
-  if (!trimmed) return { ok: true, scale: 1 };
-  if ((_ReflectApply(_StringToLowerCase, trimmed, []) as string) === "none") return { ok: true, scale: 1 };
+  if (!trimmed) return { ok: true, scale: 1, minScale: 1 };
+  if ((_ReflectApply(_StringToLowerCase, trimmed, []) as string) === "none") return { ok: true, scale: 1, minScale: 1 };
   SVG_TRANSFORM_FUNC_RE.lastIndex = 0;
   let pos = 0;
   let funcCount = 0;
   let cumScale = 1;
+  let cumMinScale = 1;
   let m: RegExpExecArray | null;
   while ((m = _ReflectApply(_RegExpExec, SVG_TRANSFORM_FUNC_RE, [trimmed]) as RegExpExecArray | null) !== null) {
     const gap = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, trimmed, [pos, m.index]), []) as string;
@@ -1524,6 +1537,7 @@ function inspectSvgTransformAttr(raw: string, label: string): { ok: true; scale:
         return { ok: false, reason: `${label} scale() exceeds safety limit (${MAX_SVG_TRANSFORM_SCALE})` };
       }
       cumScale *= _MathMax(1, factor);
+      cumMinScale *= _MathMin(1, _MathMin(sx, sy));
     } else if (fn === "matrix") {
       if (nums.length !== 6) return { ok: false, reason: `${label} matrix() requires 6 arguments` };
       const sx = _MathAbs(nums[0]) + _MathAbs(nums[1]);
@@ -1536,6 +1550,12 @@ function inspectSvgTransformAttr(raw: string, label: string): { ok: true; scale:
         return { ok: false, reason: `${label} matrix() translation exceeds safety limit` };
       }
       cumScale *= _MathMax(1, factor);
+      const col1 = _MathSqrt(nums[0] * nums[0] + nums[1] * nums[1]);
+      const col2 = _MathSqrt(nums[2] * nums[2] + nums[3] * nums[3]);
+      const maxCol = _MathMax(col1, col2);
+      const det = _MathAbs(nums[0] * nums[3] - nums[1] * nums[2]);
+      const sMin = maxCol > 0 ? det / maxCol : 0;
+      cumMinScale *= _MathMin(1, sMin);
     } else if (fn === "translate") {
       if (nums.length > 2) return { ok: false, reason: `${label} translate() has too many arguments` };
       if (_MathAbs(nums[0]) > MAX_SVG_TRANSFORM_TRANSLATE || (nums.length >= 2 && _MathAbs(nums[1]) > MAX_SVG_TRANSFORM_TRANSLATE)) {
@@ -1566,7 +1586,7 @@ function inspectSvgTransformAttr(raw: string, label: string): { ok: true; scale:
   if (tail || funcCount === 0) {
     return { ok: false, reason: `${label} uses unsupported transform syntax` };
   }
-  return { ok: true, scale: cumScale };
+  return { ok: true, scale: cumScale, minScale: cumMinScale };
 }
 
 function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false; reason: string } {
@@ -1581,45 +1601,47 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
   let filterPrimCount = 0;
   let hasFilterRef = false;
   let hasOversizedGeom = false;
-  const openStack: Array<{ tag: string; ids: string[]; cumScale: number }> = [];
-  const edges = new _Map<string, string[]>();
+  const openStack: Array<{ tag: string; ids: string[]; cumScale: number; minScale: number }> = [];
+  const edges = new _Map<string, Array<{ targetId: string; edgeScale: number }>>();
   const idScale = new _Map<string, number>();
-  const topUseTargets: string[] = [];
+  const topUseTargets: Array<{ targetId: string; callerScale: number }> = [];
   let hasRefEdges = false;
 
-  const recordIdRef = (targetId: string, curElemIds: string[]) => {
+  const recordIdRef = (targetId: string, curElemIds: string[], curCumScale: number) => {
     if (!targetId) return;
     hasRefEdges = true;
     let hasOwnerId = false;
     for (let s = 0; s < openStack.length; s++) {
       const ancIds = openStack[s].ids;
+      const ancScale = openStack[s].cumScale > 0 ? openStack[s].cumScale : 1;
+      const edgeScale = _MathMax(1, curCumScale / ancScale);
       for (let ai = 0; ai < ancIds.length; ai++) {
         const ancId = ancIds[ai];
         hasOwnerId = true;
-        let list = _ReflectApply(_MapGet, edges, [ancId]) as string[] | undefined;
+        let list = _ReflectApply(_MapGet, edges, [ancId]) as Array<{ targetId: string; edgeScale: number }> | undefined;
         if (!list) {
           list = [];
           _ReflectApply(_MapSet, edges, [ancId, list]);
         }
-        list[list.length] = targetId;
+        list[list.length] = { targetId, edgeScale };
       }
     }
     for (let ei = 0; ei < curElemIds.length; ei++) {
       const elemId = curElemIds[ei];
       hasOwnerId = true;
-      let list = _ReflectApply(_MapGet, edges, [elemId]) as string[] | undefined;
+      let list = _ReflectApply(_MapGet, edges, [elemId]) as Array<{ targetId: string; edgeScale: number }> | undefined;
       if (!list) {
         list = [];
         _ReflectApply(_MapSet, edges, [elemId, list]);
       }
-      list[list.length] = targetId;
+      list[list.length] = { targetId, edgeScale: 1 };
     }
     if (!hasOwnerId) {
-      topUseTargets[topUseTargets.length] = targetId;
+      topUseTargets[topUseTargets.length] = { targetId, callerScale: _MathMax(1, curCumScale) };
     }
   };
 
-  const recordUrlRefsFromText = (rawVal: string, curElemIds: string[]) => {
+  const recordUrlRefsFromText = (rawVal: string, curElemIds: string[], curCumScale: number) => {
     SVG_LOCAL_URL_REF_RE.lastIndex = 0;
     let um: RegExpExecArray | null;
     while ((um = _ReflectApply(_RegExpExec, SVG_LOCAL_URL_REF_RE, [rawVal]) as RegExpExecArray | null) !== null) {
@@ -1627,7 +1649,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       const hashIdx = _ReflectApply(_StringIndexOf, refRaw, ["#"]) as number;
       if (hashIdx >= 0) {
         const tid = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, refRaw, [hashIdx + 1]), []) as string;
-        if (tid) recordIdRef(tid, curElemIds);
+        if (tid) recordIdRef(tid, curElemIds, curCumScale);
       }
     }
   };
@@ -1807,7 +1829,10 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       }
     }
     const parentCumScale = openStack.length > 0 ? openStack[openStack.length - 1].cumScale : 1;
+    const parentMinScale = openStack.length > 0 ? openStack[openStack.length - 1].minScale : 1;
     let elemTransformScale = 1;
+    let elemMinScale = 1;
+    let patMinTransformScale = 1;
     for (const tfAttr of ["transform", "gradienttransform", "patterntransform"] as const) {
       const rawTransforms = attrs[tfAttr];
       if (rawTransforms) {
@@ -1815,10 +1840,15 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           const tfCheck = inspectSvgTransformAttr(rawTransforms[tfi], `SVG <${localTag}> ${tfAttr} attribute`);
           if (!tfCheck.ok) return tfCheck;
           elemTransformScale = _MathMax(elemTransformScale, tfCheck.scale);
+          elemMinScale = _MathMin(elemMinScale, tfCheck.minScale);
+          if (tfAttr === "patterntransform") {
+            patMinTransformScale = _MathMin(patMinTransformScale, tfCheck.minScale);
+          }
         }
       }
     }
-    const nextCumScale = parentCumScale * elemTransformScale;
+    let nextCumScale = parentCumScale * elemTransformScale;
+    let nextMinScale = parentMinScale * elemMinScale;
     if (!_isFinite(nextCumScale) || nextCumScale > MAX_SVG_TRANSFORM_SCALE) {
       return {
         ok: false,
@@ -1904,23 +1934,64 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         }
       }
       if (!hasOversizedGeom) {
+        const SVG_PATH_TOKEN_RE = /[AaCcHhLlMmQqSsTtVvZz]|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/g;
         for (const pathAttr of ["d", "points"] as const) {
           const rawPaths = attrs[pathAttr];
           if (!rawPaths) continue;
           for (let pi = 0; pi < rawPaths.length && !hasOversizedGeom; pi++) {
             const decodedPath = decodeXmlAttrEntities(rawPaths[pi]);
-            SVG_NUM_TOKEN_RE.lastIndex = 0;
-            let pm: RegExpExecArray | null;
-            let scannedNums = 0;
-            while ((pm = _ReflectApply(_RegExpExec, SVG_NUM_TOKEN_RE, [decodedPath]) as RegExpExecArray | null) !== null) {
-              const nv = _Number(pm[0]);
-              if (!_isFinite(nv) || _MathAbs(nv) > MAX_SVG_FILTERED_GEOM_COORD) {
-                hasOversizedGeom = true;
-                break;
+            if (pathAttr === "d") {
+              SVG_PATH_TOKEN_RE.lastIndex = 0;
+              let pm: RegExpExecArray | null;
+              let scannedNums = 0;
+              let sumAbsTravel = 0;
+              let curCmd = "";
+              let arcArgIdx = 0;
+              while ((pm = _ReflectApply(_RegExpExec, SVG_PATH_TOKEN_RE, [decodedPath]) as RegExpExecArray | null) !== null) {
+                const tok = pm[0];
+                const c0 = _ReflectApply(_StringCharCodeAt, tok, [0]) as number;
+                if ((c0 >= 0x41 && c0 <= 0x5a) || (c0 >= 0x61 && c0 <= 0x7a)) {
+                  curCmd = tok;
+                  arcArgIdx = 0;
+                  continue;
+                }
+                const nv = _Number(tok);
+                const absNv = _MathAbs(nv);
+                if (!_isFinite(nv) || absNv > MAX_SVG_FILTERED_GEOM_COORD) {
+                  hasOversizedGeom = true;
+                  break;
+                }
+                // For elliptical arcs (`A`/`a`: rx ry x-axis-rotation large-arc-flag sweep-flag x y),
+                // only charge endpoint travel (`x`, `y` at arg indices 5 & 6 mod 7) against cumulative
+                // travel so an in-bounds single arc like `M 0 0 a 8192 8192 0 1 1 8192 8192` is allowed.
+                const isArcNonEndpoint = (curCmd === "a" || curCmd === "A") && arcArgIdx % 7 < 5;
+                if (curCmd === "a" || curCmd === "A") arcArgIdx++;
+                if (!isArcNonEndpoint) {
+                  sumAbsTravel += absNv;
+                  if (sumAbsTravel > MAX_SVG_FILTERED_GEOM_COORD * 4) {
+                    hasOversizedGeom = true;
+                    break;
+                  }
+                }
+                if (++scannedNums > 4096) {
+                  hasOversizedGeom = true;
+                  break;
+                }
               }
-              if (++scannedNums > 4096) {
-                hasOversizedGeom = true;
-                break;
+            } else {
+              SVG_NUM_TOKEN_RE.lastIndex = 0;
+              let pm: RegExpExecArray | null;
+              let scannedNums = 0;
+              while ((pm = _ReflectApply(_RegExpExec, SVG_NUM_TOKEN_RE, [decodedPath]) as RegExpExecArray | null) !== null) {
+                const nv = _Number(pm[0]);
+                if (!_isFinite(nv) || _MathAbs(nv) > MAX_SVG_FILTERED_GEOM_COORD) {
+                  hasOversizedGeom = true;
+                  break;
+                }
+                if (++scannedNums > 4096) {
+                  hasOversizedGeom = true;
+                  break;
+                }
               }
             }
           }
@@ -1975,9 +2046,8 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       if (!closedStyle) {
         return { ok: false, reason: "SVG <style> element is unterminated" };
       }
-      const cssCheck = inspectSvgCssSizing(cssContent, "SVG <style>");
+      const cssCheck = inspectSvgCssSizing(cssContent, "SVG <style>", { disallowUrl: true });
       if (!cssCheck.ok) return cssCheck;
-      recordUrlRefsFromText(stripCssComments(cssContent), []);
       continue;
     }
 
@@ -2011,7 +2081,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       const rawRefs = attrs[refAttr];
       if (!rawRefs) continue;
       for (let ri = 0; ri < rawRefs.length; ri++) {
-        recordUrlRefsFromText(decodeXmlAttrEntities(rawRefs[ri]), elemIds);
+        recordUrlRefsFromText(stripCssComments(decodeXmlAttrEntities(rawRefs[ri])), elemIds, nextCumScale);
       }
     }
 
@@ -2033,6 +2103,14 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       }
       let patW: number | null = null;
       let patH: number | null = null;
+      let patBboxFracW: number | null = null;
+      let patBboxFracH: number | null = null;
+      let patPctW: number | null = null;
+      let patPctH: number | null = null;
+      const effectivePatScale = parentMinScale * patMinTransformScale;
+      if (!_isFinite(patMinTransformScale) || patMinTransformScale <= 0) {
+        return { ok: false, reason: "SVG <pattern> patternTransform scale is degenerate" };
+      }
       for (const dimAttr of ["width", "height"] as const) {
         const rawDims = attrs[dimAttr];
         if (!rawDims) continue;
@@ -2043,25 +2121,40 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           }
           if (isUserSpace) {
             if (parsed.kind === "px") {
-              if (!_isFinite(parsed.value) || parsed.value < MIN_SVG_PATTERN_USER_DIM || parsed.value > MAX_SVG_FILTERED_GEOM_COORD) {
+              const effDim = parsed.value * effectivePatScale;
+              if (
+                !_isFinite(parsed.value) ||
+                !_isFinite(effDim) ||
+                effDim < MIN_SVG_PATTERN_USER_DIM ||
+                parsed.value > MAX_SVG_FILTERED_GEOM_COORD
+              ) {
                 return { ok: false, reason: `SVG <pattern> userSpaceOnUse ${dimAttr} is outside safety bounds` };
               }
-              if (dimAttr === "width") patW = patW === null ? parsed.value : _MathMin(patW, parsed.value);
-              else patH = patH === null ? parsed.value : _MathMin(patH, parsed.value);
+              if (dimAttr === "width") patW = patW === null ? effDim : _MathMin(patW, effDim);
+              else patH = patH === null ? effDim : _MathMin(patH, effDim);
             } else if (parsed.kind === "percent") {
-              if (!_isFinite(parsed.value) || parsed.value < MIN_SVG_PATTERN_BBOX_PERCENT || parsed.value > 400) {
+              const effPct = parsed.value * patMinTransformScale;
+              if (!_isFinite(parsed.value) || !_isFinite(effPct) || effPct < MIN_SVG_PATTERN_BBOX_PERCENT || parsed.value > 400) {
                 return { ok: false, reason: `SVG <pattern> ${dimAttr} percentage is outside safety bounds` };
               }
+              if (dimAttr === "width") patPctW = patPctW === null ? effPct : _MathMin(patPctW, effPct);
+              else patPctH = patPctH === null ? effPct : _MathMin(patPctH, effPct);
             }
           } else {
             if (parsed.kind === "px") {
-              if (!_isFinite(parsed.value) || parsed.value < MIN_SVG_PATTERN_BBOX_FRACTION || parsed.value > 4) {
+              const effFrac = parsed.value * patMinTransformScale;
+              if (!_isFinite(parsed.value) || !_isFinite(effFrac) || effFrac < MIN_SVG_PATTERN_BBOX_FRACTION || parsed.value > 4) {
                 return { ok: false, reason: `SVG <pattern> objectBoundingBox ${dimAttr} is outside safety bounds` };
               }
+              if (dimAttr === "width") patBboxFracW = patBboxFracW === null ? effFrac : _MathMin(patBboxFracW, effFrac);
+              else patBboxFracH = patBboxFracH === null ? effFrac : _MathMin(patBboxFracH, effFrac);
             } else if (parsed.kind === "percent") {
-              if (!_isFinite(parsed.value) || parsed.value < MIN_SVG_PATTERN_BBOX_PERCENT || parsed.value > 400) {
+              const effPct = parsed.value * patMinTransformScale;
+              if (!_isFinite(parsed.value) || !_isFinite(effPct) || effPct < MIN_SVG_PATTERN_BBOX_PERCENT || parsed.value > 400) {
                 return { ok: false, reason: `SVG <pattern> ${dimAttr} percentage is outside safety bounds` };
               }
+              if (dimAttr === "width") patPctW = patPctW === null ? effPct : _MathMin(patPctW, effPct);
+              else patPctH = patPctH === null ? effPct : _MathMin(patPctH, effPct);
             }
           }
         }
@@ -2069,13 +2162,16 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       if (isUserSpace && patW !== null && patH !== null && patW * patH < MIN_SVG_PATTERN_USER_AREA) {
         return { ok: false, reason: `SVG <pattern> tile area is below minimum safety limit (${MIN_SVG_PATTERN_USER_AREA} px^2)` };
       }
+      if (!isUserSpace && patBboxFracW === null && patBboxFracH === null && patPctW === null && patPctH === null && patMinTransformScale < MIN_SVG_PATTERN_BBOX_FRACTION) {
+        return { ok: false, reason: "SVG <pattern> patternTransform downscale exceeds safety limit" };
+      }
       const rawPatHrefs = attrs.href;
       if (rawPatHrefs) {
         for (let hi = 0; hi < rawPatHrefs.length; hi++) {
           const decodedHref = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawPatHrefs[hi]), []) as string;
           const hashIdx = _ReflectApply(_StringIndexOf, decodedHref, ["#"]) as number;
           if (hashIdx >= 0) {
-            recordIdRef(_ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string, elemIds);
+            recordIdRef(_ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string, elemIds, nextCumScale);
           }
         }
       }
@@ -2099,7 +2195,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           const decodedHref = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawFeHrefs[hi]), []) as string;
           const hashIdx = _ReflectApply(_StringIndexOf, decodedHref, ["#"]) as number;
           if (hashIdx >= 0) {
-            recordIdRef(_ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string, elemIds);
+            recordIdRef(_ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string, elemIds, nextCumScale);
           }
         }
       }
@@ -2118,7 +2214,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           if (hashIdx >= 0) {
             const targetId = _ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string;
             if (targetId) {
-              recordIdRef(targetId, elemIds);
+              recordIdRef(targetId, elemIds, nextCumScale);
             }
           }
         }
@@ -2246,6 +2342,24 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
               ) {
                 return { ok: false, reason: "SVG viewBox aspect ratio exceeds maximum surface limit" };
               }
+            }
+            // Bound implicit viewBox-to-viewport CTM magnification (e.g. width="4096" height="4096"
+            // viewBox="0 0 0.001 0.001" yielding 4e6x scale on filter primitives) and fold viewBox
+            // downscale into `nextMinScale` so huge viewBoxes cannot shrink `<pattern>` tiles to sub-pixel.
+            if (vbW > 0 && vbH > 0) {
+              const isRootSvg = openStack.length === 0;
+              const effW = maxWPx ?? (isRootSvg ? 300 : MAX_SURFACE_DIM);
+              const effH = maxHPx ?? (isRootSvg ? 150 : MAX_SURFACE_DIM);
+              const vbMagScale = _MathMax(1, effW / vbW, effH / vbH);
+              nextCumScale *= vbMagScale;
+              if (!_isFinite(nextCumScale) || nextCumScale > MAX_SVG_TRANSFORM_SCALE) {
+                return {
+                  ok: false,
+                  reason: `SVG viewBox magnification scale exceeds safety limit (${MAX_SVG_TRANSFORM_SCALE})`,
+                };
+              }
+              const vbMinScale = _MathMin(1, effW / vbW, effH / vbH);
+              nextMinScale *= vbMinScale;
             }
           }
         }
@@ -2459,7 +2573,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       if (openStack.length >= 512) {
         return { ok: false, reason: "SVG payload nesting depth exceeds inspection limit (512)" };
       }
-      openStack[openStack.length] = { tag: localTag, ids: elemIds, cumScale: nextCumScale };
+      openStack[openStack.length] = { tag: localTag, ids: elemIds, cumScale: nextCumScale, minScale: nextMinScale };
     }
   }
 
@@ -2478,11 +2592,11 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       const cached = _ReflectApply(_MapGet, memo, [id]) as number | undefined;
       if (cached !== undefined) return cached;
       _ReflectApply(_SetAdd, visiting, [id]);
-      const targets = _ReflectApply(_MapGet, edges, [id]) as string[] | undefined;
+      const targets = _ReflectApply(_MapGet, edges, [id]) as Array<{ targetId: string; edgeScale: number }> | undefined;
       let total = 1;
       if (targets) {
         for (let ti = 0; ti < targets.length; ti++) {
-          const sub = evalExpansion(targets[ti]);
+          const sub = evalExpansion(targets[ti].targetId);
           if (sub < 0) return -1;
           total += sub;
           if (total > MAX_SVG_USE_EXPANSION) {
@@ -2502,12 +2616,13 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       _ReflectApply(_SetAdd, visiting, [id]);
       const selfScale = (_ReflectApply(_MapGet, idScale, [id]) as number | undefined) ?? 1;
       let maxSub = 1;
-      const targets = _ReflectApply(_MapGet, edges, [id]) as string[] | undefined;
+      const targets = _ReflectApply(_MapGet, edges, [id]) as Array<{ targetId: string; edgeScale: number }> | undefined;
       if (targets) {
         for (let ti = 0; ti < targets.length; ti++) {
-          const sub = evalTransitiveScale(targets[ti]);
+          const sub = evalTransitiveScale(targets[ti].targetId);
           if (sub < 0) return -1;
-          if (sub > maxSub) maxSub = sub;
+          const scaledSub = targets[ti].edgeScale * sub;
+          if (scaledSub > maxSub) maxSub = scaledSub;
         }
       }
       _ReflectApply(_SetDelete, visiting, [id]);
@@ -2533,14 +2648,16 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     }
     let totalTopExpanded = 0;
     for (let ti = 0; ti < topUseTargets.length; ti++) {
-      const count = evalExpansion(topUseTargets[ti]);
+      const entry = topUseTargets[ti];
+      const count = evalExpansion(entry.targetId);
       if (count < 0) return { ok: false, reason: "SVG payload contains cyclic reference" };
       totalTopExpanded += count;
       if (totalTopExpanded > MAX_SVG_USE_EXPANSION) {
         return { ok: false, reason: `SVG payload exceeds maximum reference expansion limit (${MAX_SVG_USE_EXPANSION})` };
       }
-      const sc = evalTransitiveScale(topUseTargets[ti]);
-      if (sc < 0 || sc > MAX_SVG_TRANSFORM_SCALE) {
+      const sc = evalTransitiveScale(entry.targetId);
+      const totalSc = sc < 0 ? -1 : entry.callerScale * sc;
+      if (totalSc < 0 || !_isFinite(totalSc) || totalSc > MAX_SVG_TRANSFORM_SCALE) {
         return { ok: false, reason: `SVG payload exceeds maximum transitive transform scale (${MAX_SVG_TRANSFORM_SCALE})` };
       }
     }
@@ -7319,8 +7436,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       writable: false,
       enumerable: desc.enumerable ?? true,
       value(this: unknown) {
+        if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
+          return new _Promise<Blob>(() => {});
+        }
+        const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
         const p = _ReflectApply(origBlob, this, []) as Promise<Blob>;
-        return _ReflectApply(_PromiseThen, p, [
+        const inspected = _ReflectApply(_PromiseThen, p, [
           (b: Blob) => {
             if (!isNativeBlobObj(b)) return b;
             const sz = _Number(_ReflectApply(_blobSizeGet, b, []));
@@ -7378,6 +7499,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             ]);
           },
         ]) as Promise<Blob>;
+        return gateEpochPromise(inspected, ownerEpoch);
       },
     });
   };
@@ -9255,16 +9377,21 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         writable: false,
         enumerable: desc.enumerable ?? true,
         value(this: CSSStyleSheet, ruleOrText: unknown) {
+          if (method === "replace" && asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
+            return new _Promise<CSSStyleSheet>(() => {});
+          }
+          const ownerEpoch = method === "replace" && asyncEpoch ? asyncEpoch.getEpoch() : 0;
           const cssStr = _String(ruleOrText);
           try {
             assertSafeCssDataImages(cssStr, `CSSStyleSheet.${method}`, maxDim);
           } catch (err) {
-            if (method === "replace") return _PromiseReject(err);
+            if (method === "replace") return gateEpochPromise(_PromiseReject(err), ownerEpoch);
             throw err;
           }
           const fwd: unknown[] = [cssStr];
           for (let i = 1; i < arguments.length; i++) fwd[i] = arguments[i];
-          return _ReflectApply(orig, this, fwd);
+          const res = _ReflectApply(orig, this, fwd);
+          return method === "replace" ? gateEpochPromise(res as Promise<CSSStyleSheet>, ownerEpoch) : res;
         },
       });
     }

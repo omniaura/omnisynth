@@ -94,6 +94,19 @@ const _WeakMapSet = WeakMap.prototype.set;
 const _WeakSet = WeakSet;
 const _WeakSetHas = WeakSet.prototype.has;
 const _WeakSetAdd = WeakSet.prototype.add;
+const _EventTargetAddEventListener =
+  typeof EventTarget !== "undefined" && typeof EventTarget.prototype.addEventListener === "function"
+    ? EventTarget.prototype.addEventListener
+    : undefined;
+const _AudioNodeDisconnect =
+  typeof AudioNode !== "undefined" && typeof AudioNode.prototype.disconnect === "function"
+    ? AudioNode.prototype.disconnect
+    : undefined;
+const _StringTrim = String.prototype.trim;
+const SAMPLE_URL_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
+
+/** Maximum per-hap `FX[]` delay stages allowed in a single Strudel hap. */
+export const MAX_STRUDEL_FX_DELAY_STAGES = 2;
 
 /** Maximum additive harmonic partial count allowed for Strudel synth waveforms before `waveformN` allocation. */
 export const MAX_STRUDEL_SYNTH_PARTIALS = 512;
@@ -1549,6 +1562,7 @@ function sanitizeFxEntry(
   modBudget?: { remaining: number },
   workletBudget?: { remaining: number },
   topIs24db = false,
+  delayBudget?: { remaining: number },
 ): Record<string, unknown> | null {
   if (!raw || typeof raw !== "object" || _ArrayIsArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
@@ -1616,7 +1630,21 @@ function sanitizeFxEntry(
     entry.irbegin = clampFinite(entry.irbegin, 0, 1, 0);
   }
   if (_ObjectHasOwn(entry, "delay") && entry.delay !== undefined) {
-    entry.delay = clampFinite(entry.delay, 0, 10, 0);
+    const rawDelay = _Number(entry.delay);
+    if (_isFinite(rawDelay) && rawDelay > 0) {
+      if (delayBudget && delayBudget.remaining <= 0) {
+        for (const dk of ["delay", "delaytime", "delayfeedback"] as const) {
+          deleteAndShadow(entry, dk);
+        }
+      } else {
+        if (delayBudget) delayBudget.remaining--;
+        entry.delay = clampFinite(rawDelay, 0, 10, 0);
+      }
+    } else {
+      deleteAndShadow(entry, "delay");
+    }
+  } else {
+    shadowUndefined(entry, "delay");
   }
   if (_ObjectHasOwn(entry, "delaytime") && entry.delaytime !== undefined) {
     entry.delaytime = clampFinite(entry.delaytime, 0, 4, 0.25);
@@ -1905,8 +1933,18 @@ export function sanitizeStrudelHapValue(
       fxCount = validRawFx.length;
       const cleanFx: Record<string, unknown>[] = [];
       const reverbBudget = { remaining: MAX_STRUDEL_FX_REVERB_STAGES };
+      const delayBudget = { remaining: MAX_STRUDEL_FX_DELAY_STAGES };
       for (let i = 0; i < validRawFx.length; i++) {
-        const entry = sanitizeFxEntry(validRawFx[i], fxCount, opts, reverbBudget, hapModBudget, hapWorkletBudget, topIs24db);
+        const entry = sanitizeFxEntry(
+          validRawFx[i],
+          fxCount,
+          opts,
+          reverbBudget,
+          hapModBudget,
+          hapWorkletBudget,
+          topIs24db,
+          delayBudget,
+        );
         if (entry) cleanFx[cleanFx.length] = entry;
       }
       fxCount = cleanFx.length;
@@ -2533,6 +2571,7 @@ function sanitizeSoundMapEntry(
   const isSampleEntry = Boolean(entryData && typeof entryData === "object" && entryData.samples !== undefined);
   const isZzfxEntry = Boolean(_ReflectApply(_SetHas, ZZFX_SOUNDS, [lower]));
   const isSoundfontEntry = entryType === "soundfont";
+  const isOneEntry = lower === "one";
   const needsTriggerWrap =
     entry &&
     typeof entry === "object" &&
@@ -2540,6 +2579,7 @@ function sanitizeSoundMapEntry(
       isSampleEntry ||
       isZzfxEntry ||
       isSoundfontEntry ||
+      isOneEntry ||
       lower === "bus" ||
       _ReflectApply(_SetHas, SYNTH_PARTIAL_SOUNDS, [lower]) ||
       entryType === "wavetable" ||
@@ -2581,6 +2621,58 @@ function sanitizeSoundMapEntry(
             }
           }
         };
+      };
+      // Superdough's `s("one")` (`synth.mjs:512-520`) starts a `ConstantSourceNode` without
+      // attaching `onceEnded`, so `onended` / `chain.releaseNodes()` never fire and per-hap FX
+      // nodes stay permanently connected to the orbit bus. Attach a one-shot `ended` listener
+      // on `handle.nodes.source` to release the node and invoke `onended` cleanly.
+      const patchOneSourceEnded = (h: unknown, onEndedCb: unknown): void => {
+        if (!isOneEntry || !h || typeof h !== "object") return;
+        const handleRec = h as {
+          node?: unknown;
+          nodes?: { source?: EventTarget & { disconnect?: () => void } };
+        };
+        const src = handleRec.nodes?.source;
+        if (!src || typeof src !== "object") return;
+        let endedFired = false;
+        const handleEnded = () => {
+          if (endedFired) return;
+          endedFired = true;
+          try {
+            if (_AudioNodeDisconnect) _ReflectApply(_AudioNodeDisconnect, src, []);
+            else if (typeof src.disconnect === "function") src.disconnect();
+          } catch {
+            /* ignore */
+          }
+          if (handleRec.node && handleRec.node !== src && typeof handleRec.node === "object") {
+            try {
+              if (_AudioNodeDisconnect) _ReflectApply(_AudioNodeDisconnect, handleRec.node, []);
+              else if (typeof (handleRec.node as { disconnect?: () => void }).disconnect === "function") {
+                (handleRec.node as { disconnect: () => void }).disconnect();
+              }
+            } catch {
+              /* ignore */
+            }
+          }
+          if (typeof onEndedCb === "function") {
+            try {
+              _ReflectApply(onEndedCb as () => unknown, undefined, []);
+            } catch {
+              /* ignore */
+            }
+          }
+        };
+        try {
+          const listenOpts = _ObjectCreate(null) as AddEventListenerOptions;
+          listenOpts.once = true;
+          if (_EventTargetAddEventListener) {
+            _ReflectApply(_EventTargetAddEventListener, src, ["ended", handleEnded, listenOpts]);
+          } else if (typeof src.addEventListener === "function") {
+            src.addEventListener("ended", handleEnded, listenOpts);
+          }
+        } catch {
+          /* ignore */
+        }
       };
       const capSampleHandleStop = (h: unknown, t: unknown, safeVal: unknown): void => {
         if (!isSampleEntry || !h || typeof h !== "object" || !safeVal || typeof safeVal !== "object") return;
@@ -2664,6 +2756,7 @@ function sanitizeSoundMapEntry(
                 return h;
               }
               patchNoopSourceStop(h);
+              patchOneSourceEnded(h, wrappedOnEnded);
               capSampleHandleStop(h, t, safeVal);
               if (onAdmissionHandle) onAdmissionHandle(h);
               if (onHandle) onHandle(h);
@@ -2680,6 +2773,7 @@ function sanitizeSoundMapEntry(
           return res;
         }
         patchNoopSourceStop(res);
+        patchOneSourceEnded(res, wrappedOnEnded);
         capSampleHandleStop(res, t, safeVal);
         if (onAdmissionHandle) onAdmissionHandle(res);
         if (onHandle) onHandle(res);
@@ -3209,6 +3303,24 @@ function resolveRemoteSampleMapUrl(raw: string): { fetchUrl: string; defaultBase
   return { fetchUrl, defaultBase };
 }
 
+function assertSafeSampleUrl(rawUrl: string, label: string): string {
+  const trimmed = _ReflectApply(_StringTrim, rawUrl, []) as string;
+  // Strip ASCII control characters before scheme detection to match WHATWG URL parsing.
+  let cleaned = "";
+  for (let i = 0; i < trimmed.length; i++) {
+    const c = trimmed.charCodeAt(i);
+    if (c > 0x20 && c !== 0x7f) cleaned += trimmed[i];
+  }
+  const schemeMatch = SAMPLE_URL_SCHEME_RE.exec(cleaned);
+  if (schemeMatch) {
+    const scheme = _ReflectApply(_StringToLowerCase, schemeMatch[1], []) as string;
+    if (scheme !== "http" && scheme !== "https") {
+      throw new _TypeError(`${label} scheme "${scheme}:" is disabled in untrusted audio sandboxes.`);
+    }
+  }
+  return rawUrl;
+}
+
 function sanitizeSampleMapObject(
   rec: Record<string, unknown>,
   maxKeys: number,
@@ -3228,10 +3340,7 @@ function sanitizeSampleMapObject(
       if (typeof b !== "string" || b.length > MAX_SAMPLE_URL_LENGTH) {
         throw new _TypeError("samples() _base must be a bounded string.");
       }
-      if (_ReflectApply(_StringStartsWith, b, ["local:"])) {
-        throw new _TypeError("samples() _base local: URLs are disabled in untrusted audio sandboxes.");
-      }
-      cleanMap._base = b;
+      cleanMap._base = assertSafeSampleUrl(b, "samples() _base");
       continue;
     }
     const lower = _ReflectApply(_StringToLowerCase, k, []) as string;
@@ -3250,7 +3359,7 @@ function sanitizeSampleVariantValue(raw: unknown): unknown {
     if (raw.length > MAX_SAMPLE_URL_LENGTH) {
       throw new _RangeError(`samples() URL entry exceeds ${MAX_SAMPLE_URL_LENGTH} characters.`);
     }
-    return raw;
+    return assertSafeSampleUrl(raw, "samples() URL");
   }
   if (_ArrayIsArray(raw)) {
     if (raw.length > MAX_STRUDEL_SAMPLE_VARIANTS) {
@@ -3262,7 +3371,7 @@ function sanitizeSampleVariantValue(raw: unknown): unknown {
       if (typeof item !== "string" || item.length > MAX_SAMPLE_URL_LENGTH) {
         throw new _TypeError("samples() array variants must be bounded URL strings.");
       }
-      out[out.length] = item;
+      out[out.length] = assertSafeSampleUrl(item, "samples() URL");
     }
     return out;
   }
@@ -3286,7 +3395,7 @@ function sanitizeSampleVariantValue(raw: unknown): unknown {
         if (totalUrls > MAX_STRUDEL_NOTE_MAP_TOTAL_URLS) {
           throw new _RangeError(`samples() note map exceeds maximum ${MAX_STRUDEL_NOTE_MAP_TOTAL_URLS} total URLs.`);
         }
-        out[k] = v;
+        out[k] = assertSafeSampleUrl(v, "samples() URL");
       } else if (_ArrayIsArray(v)) {
         if (v.length > MAX_STRUDEL_NOTE_MAP_ARRAY_VARIANTS) {
           throw new _RangeError(`samples() note-map array exceeds maximum ${MAX_STRUDEL_NOTE_MAP_ARRAY_VARIANTS} variants.`);
@@ -3296,7 +3405,7 @@ function sanitizeSampleVariantValue(raw: unknown): unknown {
           if (typeof v[j] !== "string" || (v[j] as string).length > MAX_SAMPLE_URL_LENGTH) {
             throw new _TypeError("samples() note-map array entries must be bounded URL strings.");
           }
-          arr[arr.length] = v[j] as string;
+          arr[arr.length] = assertSafeSampleUrl(v[j] as string, "samples() URL");
         }
         totalUrls += arr.length;
         if (totalUrls > MAX_STRUDEL_NOTE_MAP_TOTAL_URLS) {
@@ -3332,10 +3441,7 @@ export function wrapStrudelSamples(
       if (typeof baseUrl !== "string" || baseUrl.length > MAX_SAMPLE_URL_LENGTH) {
         throw new _TypeError("samples() baseUrl must be a bounded string.");
       }
-      if (_ReflectApply(_StringStartsWith, baseUrl, ["local:"])) {
-        throw new _TypeError("samples() baseUrl local: URLs are disabled in untrusted audio sandboxes.");
-      }
-      cleanBase = baseUrl;
+      cleanBase = assertSafeSampleUrl(baseUrl, "samples() baseUrl");
     }
     let cleanOpts: Record<string, unknown> | undefined;
     if (options !== undefined) {

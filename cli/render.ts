@@ -205,7 +205,9 @@ export function songLength(song: SongFile, fallbackBars = 8): { seconds: number;
   const arrangement = song.arrangement ?? [];
   if (arrangement.length > MAX_ARRANGEMENT_SECTIONS) throw new Error(`arrangement exceeds maximum of ${MAX_ARRANGEMENT_SECTIONS} entries`);
   const unknown = arrangement.filter((id) => !byId.has(id));
-  if (unknown.length) throw new Error(`arrangement references unknown section(s): ${unknown.join(", ")}`);
+  if (unknown.length) {
+    throw new Error(`arrangement references unknown section(s): ${unknown.slice(0, 16).map((id) => sanitizeCliText(String(id), 128)).join(", ")}`);
+  }
   const order = arrangement;
   if (!order.length) {
     const seconds = fallbackBars * secondsPerBar(bpm, meter);
@@ -216,21 +218,22 @@ export function songLength(song: SongFile, fallbackBars = 8): { seconds: number;
   let bars = 0;
   const sections = order.map((id) => {
     const s = byId.get(id)!;
+    const safeId = sanitizeCliText(id, 128);
     if (!Number.isInteger(s.bars) || s.bars < 1 || s.bars > MAX_SECTION_BARS) {
-      throw new Error(`section "${id}" bars must be an integer between 1 and ${MAX_SECTION_BARS} (got ${JSON.stringify(s.bars)})`);
+      throw new Error(`section "${safeId}" bars must be an integer between 1 and ${MAX_SECTION_BARS} (got ${JSON.stringify(s.bars)})`);
     }
     const m = s.timeSignature ?? meter;
-    const secMeterErr = meterError(m, `section "${id}"`);
+    const secMeterErr = meterError(m, `section "${safeId}"`);
     if (secMeterErr) throw new Error(secMeterErr);
     const b = s.bpm ?? bpm;
     if (!isValidToneBpm(b)) {
-      throw new Error(`section "${id}" bpm must be between ${MIN_TONE_BPM} and ${MAX_TONE_BPM} (got ${String(b)})`);
+      throw new Error(`section "${safeId}" bpm must be between ${MIN_TONE_BPM} and ${MAX_TONE_BPM} (got ${sanitizeCliText(String(b), 64)})`);
     }
     const seconds = s.bars * secondsPerBar(b, m);
     t += seconds;
     if (!Number.isFinite(t) || t > MAX_RENDER_SECONDS) throw new Error(`song length exceeds maximum of ${MAX_RENDER_SECONDS} s`);
     bars += s.bars;
-    return { id, bars: s.bars, meter: m, bpm: b, start: round(t - seconds, 3), seconds: round(seconds, 3) };
+    return { id: safeId, bars: s.bars, meter: m, bpm: b, start: round(t - seconds, 3), seconds: round(seconds, 3) };
   });
   return { seconds: t, bars, sections };
 }
@@ -290,7 +293,7 @@ export function lintStrudel(code: string): string[] {
   if (/\.nudge\(/.test(code)) hints.push(".nudge() shifts samples only (superdough's sampler), not synths or soundfonts; use .late()/.early() with a number or stepwise pattern for timing");
   if (/\.(late|early)\(\s*(rand|perlin|sine|cosine|saw|square|tri|irand)\b/.test(code)) hints.push(".late/.early with a continuous signal (rand, perlin…) is sampled per query, not per note, so offline renders shift whole spans by one value; use a stepwise pattern such as .late(\"<0 0.01 0.005>\") for humanized timing");
   const quoted = QUOTED_STRING_METHOD.exec(code);
-  if (quoted) hints.push(`${quoted[0].trim()}…: double-quoted strings are mini-notation patterns in Strudel, not JS strings, so .${quoted[1]} fails at runtime ("pat.${quoted[1]} is not a function"). Use single quotes for plain strings in helpers (backticks are mini-notation too): 'a b'.${quoted[1]}(…)`);
+  if (quoted) hints.push(`${sanitizeCliText(quoted[0].trim(), 120)}…: double-quoted strings are mini-notation patterns in Strudel, not JS strings, so .${quoted[1]} fails at runtime ("pat.${quoted[1]} is not a function"). Use single quotes for plain strings in helpers (backticks are mini-notation too): 'a b'.${quoted[1]}(…)`);
   return hints;
 }
 
@@ -602,16 +605,21 @@ function maxRenderFrames(sampleRate: number): number {
   );
 }
 
+/** Strip C0/C1 terminal control characters and collapse CR/LF so untrusted outputs cannot forge terminal lines or escape sequences. */
+export function sanitizeCliText(value: string, maxChars = 4000): string {
+  return value
+    .replace(/[\r\n]+/g, " ")
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
+    .slice(0, maxChars);
+}
+
 function sanitizeStringList(value: unknown, maxItems = 500, maxChars = 2000): string[] {
   if (!Array.isArray(value)) return [];
   const out: string[] = [];
   for (const item of value) {
     if (out.length >= maxItems) break;
     if (typeof item === "string") {
-      // Strip C0/C1 control characters (ESC/BEL/OSC/CSI) and collapse CR/LF so untrusted render-page
-      // logs cannot inject terminal escape sequences or forge CLI output lines.
-      const cleaned = item.replace(/[\r\n]+/g, " ").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
-      out.push(cleaned.slice(0, maxChars));
+      out.push(sanitizeCliText(item, maxChars));
     }
   }
   return out;
@@ -638,7 +646,12 @@ export function validateCheckReport(raw: unknown): CheckReport {
   }
   const r = raw as Record<string, unknown>;
   if (typeof r.ok !== "boolean") throw new Error("check: render page returned non-boolean ok");
-  const error = typeof r.error === "string" ? r.error.slice(0, 4000) : r.error === null || r.error === undefined ? null : String(r.error).slice(0, 4000);
+  const error =
+    typeof r.error === "string"
+      ? sanitizeCliText(r.error, 4000)
+      : r.error === null || r.error === undefined
+        ? null
+        : sanitizeCliText(String(r.error), 4000);
   const out: CheckReport = {
     ok: r.ok,
     error,
@@ -669,8 +682,10 @@ export function validateCheckReport(raw: unknown): CheckReport {
       if (UNSAFE_KEYS.has(k) || !v || typeof v !== "object" || Array.isArray(v)) continue;
       const entry = v as Record<string, unknown>;
       const events = typeof entry.events === "number" && Number.isInteger(entry.events) && entry.events >= 0 ? entry.events : 0;
-      const type = typeof entry.type === "string" ? entry.type.slice(0, 64) : "unknown";
-      sounds[k.slice(0, 128)] = { events, type };
+      const type = typeof entry.type === "string" ? sanitizeCliText(entry.type, 64) : "unknown";
+      const safeKey = sanitizeCliText(k, 128);
+      if (!safeKey || UNSAFE_KEYS.has(safeKey)) continue;
+      sounds[safeKey] = { events, type };
       count++;
     }
     out.sounds = sounds;
@@ -686,7 +701,12 @@ export function validateStrudelResult(raw: unknown, sampleRate: number): Strudel
   if (typeof r.ok !== "boolean") throw new Error("render page returned non-boolean ok");
   const logs = sanitizeStringList(r.logs);
   if (!r.ok) {
-    const error = typeof r.error === "string" ? r.error.slice(0, 4000) : r.error === null || r.error === undefined ? "render failed" : String(r.error).slice(0, 4000);
+    const error =
+      typeof r.error === "string"
+        ? sanitizeCliText(r.error, 4000)
+        : r.error === null || r.error === undefined
+          ? "render failed"
+          : sanitizeCliText(String(r.error), 4000);
     return { ok: false, error, cps: 0, seconds: 0, start: 0, cycles: 0, events: 0, orbits: [], maxPolyphony: null, stolenVoices: 0, skippedVoices: 0, frames: 0, logs };
   }
   const maxFrames = maxRenderFrames(sampleRate);
@@ -738,7 +758,12 @@ export function validateToneResult(raw: unknown, sampleRate: number): { ok: bool
   if (typeof r.ok !== "boolean") throw new Error("render page returned non-boolean ok");
   const logs = sanitizeStringList(r.logs);
   if (!r.ok) {
-    const error = typeof r.error === "string" ? r.error.slice(0, 4000) : r.error === null || r.error === undefined ? "Tone render failed" : String(r.error).slice(0, 4000);
+    const error =
+      typeof r.error === "string"
+        ? sanitizeCliText(r.error, 4000)
+        : r.error === null || r.error === undefined
+          ? "Tone render failed"
+          : sanitizeCliText(String(r.error), 4000);
     return { ok: false, error, frames: 0, logs };
   }
   const maxFrames = maxRenderFrames(sampleRate);
@@ -1060,11 +1085,11 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
       return;
     }
     if (BUILTIN_INSTRUMENT_SET.has(id)) {
-      errors.push(`customPatches[${i}] (${id}): cannot override built-in instrument`);
+      errors.push(`customPatches[${i}] (${sanitizeCliText(id, 128)}): cannot override built-in instrument`);
       return;
     }
     if (!ALLOWED_SYNTH_TYPES.has(type)) {
-      errors.push(`customPatches[${i}] (${id}): unsupported synth type "${type}"`);
+      errors.push(`customPatches[${i}] (${sanitizeCliText(id, 128)}): unsupported synth type "${sanitizeCliText(type, 64)}"`);
       return;
     }
     known.add(id);
@@ -1078,11 +1103,11 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
   const ids = new Set<string>();
   const fxUsage = countSongFxUsage(song.masterFx);
   for (const [i, t] of (Array.isArray(song.tracks) ? song.tracks.slice(0, MAX_TRACKS) : []).entries()) {
-    const where = `tracks[${i}]${t?.id ? ` (${t.id})` : ""}`;
+    const where = `tracks[${i}]${typeof t?.id === "string" && t.id ? ` (${sanitizeCliText(t.id, 128)})` : ""}`;
     if (!t?.id || typeof t.id !== "string" || UNSAFE_KEYS.has(t.id)) errors.push(`${where}: id is required`);
     else if (ids.has(t.id)) errors.push(`${where}: duplicate id`);
     else ids.add(t.id);
-    if (!known.has(t?.instrument)) errors.push(`${where}: unknown instrument "${t?.instrument}"`);
+    if (!known.has(t?.instrument)) errors.push(`${where}: unknown instrument "${sanitizeCliText(String(t?.instrument ?? ""), 128)}"`);
     if (!t?.pattern || !Array.isArray(t.pattern.notes)) errors.push(`${where}: pattern.notes must be an array`);
     else if (!t.pattern.notes.length) warnings.push(`${where}: empty pattern`);
     if (t?.pattern?.subdivision && !SUBDIVISIONS.has(t.pattern.subdivision)) errors.push(`${where}: subdivision must be 4n, 8n, 16n or 32n`);
@@ -1120,7 +1145,7 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
       errors.push(`sections[${i}]: section must be an object`);
       continue;
     }
-    const where = `sections[${i}]${s.id ? ` (${s.id})` : ""}`;
+    const where = `sections[${i}]${typeof s.id === "string" && s.id ? ` (${sanitizeCliText(s.id, 128)})` : ""}`;
     if (!s.id || typeof s.id !== "string") errors.push(`${where}: id is required`);
     else if (sectionIds.has(s.id)) errors.push(`${where}: duplicate id`);
     else sectionIds.add(s.id);
@@ -1134,7 +1159,7 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
         errors.push(`${where}: trackPatterns exceeds maximum of ${MAX_TRACKS * 2} entries`);
       }
       for (const key of patternKeys.slice(0, MAX_TRACKS * 2)) {
-        if (!ids.has(key)) warnings.push(`${where}: trackPatterns has unknown track "${key}"`);
+        if (!ids.has(key)) warnings.push(`${where}: trackPatterns has unknown track "${sanitizeCliText(key, 128)}"`);
         else if (Array.isArray(s.trackPatterns[key])) totalSectionSteps += s.trackPatterns[key].length;
       }
     }
@@ -1145,7 +1170,9 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
   const arrangementIds = Array.isArray(song.arrangement) ? song.arrangement : [];
   if (song.arrangement != null && !Array.isArray(song.arrangement)) errors.push("arrangement must be an array");
   if (arrangementIds.length > MAX_ARRANGEMENT_SECTIONS) errors.push(`arrangement exceeds maximum of ${MAX_ARRANGEMENT_SECTIONS} entries`);
-  for (const id of arrangementIds.slice(0, MAX_ARRANGEMENT_SECTIONS)) if (!sectionIds.has(id)) errors.push(`arrangement references unknown section "${id}"`);
+  for (const id of arrangementIds.slice(0, MAX_ARRANGEMENT_SECTIONS)) {
+    if (!sectionIds.has(id)) errors.push(`arrangement references unknown section "${sanitizeCliText(String(id), 128)}"`);
+  }
   if (sections.length && !(song.arrangement ?? []).length) warnings.push("sections exist but arrangement is empty; only the main patterns play");
   let length: ReturnType<typeof songLength> = { seconds: 0, bars: 0, sections: [] };
   if (!errors.length) {

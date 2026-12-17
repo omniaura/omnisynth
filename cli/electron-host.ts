@@ -46,7 +46,14 @@ function evaluator(win: ElectronWindow): RenderPage {
     if (win.isDestroyed()) throw new Error("render page was closed");
     const script = buildEvaluatorScript(fn, arg);
     const r = (await win.webContents.executeJavaScript(script, true)) as { ok: boolean; value?: unknown; error?: string };
-    if (!r || !r.ok) throw new Error(r?.error ?? "page evaluation failed");
+    if (!r || !r.ok) {
+      const rawErr = typeof r?.error === "string" ? r.error : "page evaluation failed";
+      const safeErr = rawErr
+        .replace(/[\r\n]+/g, " ")
+        .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
+        .slice(0, 4000);
+      throw new Error(safeErr || "page evaluation failed");
+    }
     return r.value;
   };
   const url = () => (win.isDestroyed() ? "" : win.webContents.getURL());

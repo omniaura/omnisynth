@@ -222,7 +222,13 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
       const toolCalls = filterToolCalls(msg.tool_calls);
       messages.push({ role: "assistant", content: msg.content ?? null, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) });
       if (!toolCalls.length) {
-        if (msg.content) opts.log(`producer: ${msg.content.slice(0, 200)}`);
+        if (msg.content) {
+          const safeContent = msg.content
+            .replace(/[\r\n]+/g, " ")
+            .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
+            .slice(0, 200);
+          opts.log(`producer: ${safeContent}`);
+        }
         messages.push({ role: "user", content: "Continue with tool calls only: check your code, then call submit." });
         continue;
       }

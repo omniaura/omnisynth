@@ -3321,31 +3321,55 @@ function assertSafeSampleUrl(rawUrl: string, label: string): string {
   return rawUrl;
 }
 
+function assertSafeCombinedSampleUrl(baseUrl: string, entry: string, label: string): string {
+  assertSafeSampleUrl(entry, label);
+  if (baseUrl) {
+    const combined = baseUrl + entry;
+    if (combined.length > MAX_SAMPLE_URL_LENGTH) {
+      throw new _RangeError(`${label} exceeds ${MAX_SAMPLE_URL_LENGTH} characters.`);
+    }
+    assertSafeSampleUrl(combined, label);
+  }
+  return entry;
+}
+
 function sanitizeSampleMapObject(
   rec: Record<string, unknown>,
   maxKeys: number,
   existingCount: number,
+  explicitBase?: string,
 ): { cleanMap: Record<string, unknown>; soundKeys: number } {
   const keys = _ObjectKeys(rec);
   if (keys.length > maxKeys) {
     throw new _RangeError(`samples() map exceeds maximum ${maxKeys} entries.`);
   }
   const cleanMap: Record<string, unknown> = {};
+  // Inspect top-level `_base` before iterating entries: Superdough's `processSampleMap`
+  // evaluates `sampleMap._base` before `Object.entries(sampleMap)` regardless of key order.
+  let topBase = "";
+  if (_ObjectHasOwn(rec, "_base")) {
+    const b = rec._base;
+    if (typeof b !== "string" || b.length > MAX_SAMPLE_URL_LENGTH) {
+      throw new _TypeError("samples() _base must be a bounded string.");
+    }
+    cleanMap._base = assertSafeSampleUrl(b, "samples() _base");
+    topBase = b;
+  }
+  let runningBase = topBase || explicitBase || "";
+  // When both top-level `_base` and an explicit `baseUrl` are provided and differ, validate entries
+  // before any nested `_base` override against BOTH bases so neither runtime precedence can split a scheme.
+  let altBase = topBase && explicitBase && topBase !== explicitBase ? explicitBase : "";
   let soundKeys = 0;
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
     if (_ReflectApply(_SetHas, UNSAFE_OBJECT_KEYS, [k])) continue;
-    if (k === "_base") {
-      const b = rec._base;
-      if (typeof b !== "string" || b.length > MAX_SAMPLE_URL_LENGTH) {
-        throw new _TypeError("samples() _base must be a bounded string.");
-      }
-      cleanMap._base = assertSafeSampleUrl(b, "samples() _base");
-      continue;
-    }
+    if (k === "_base") continue;
     const lower = _ReflectApply(_StringToLowerCase, k, []) as string;
     if (lower === "bytebeat" || k.length > MAX_ALIAS_NAME_LENGTH) continue;
-    cleanMap[k] = sanitizeSampleVariantValue(rec[k]);
+    const sanitized = sanitizeSampleVariantValue(rec[k], runningBase, altBase);
+    cleanMap[k] = sanitized.value;
+    runningBase = sanitized.nextBase;
+    if (sanitized.overrodeBase) altBase = "";
     soundKeys++;
   }
   if (existingCount + soundKeys > MAX_STRUDEL_SOUNDMAP_ENTRIES) {
@@ -3354,12 +3378,21 @@ function sanitizeSampleMapObject(
   return { cleanMap, soundKeys };
 }
 
-function sanitizeSampleVariantValue(raw: unknown): unknown {
+function sanitizeSampleVariantValue(
+  raw: unknown,
+  runningBase: string,
+  altBase = "",
+): { value: unknown; nextBase: string; overrodeBase: boolean } {
+  const validateEntry = (entry: string): string => {
+    assertSafeCombinedSampleUrl(runningBase, entry, "samples() URL");
+    if (altBase) assertSafeCombinedSampleUrl(altBase, entry, "samples() URL");
+    return entry;
+  };
   if (typeof raw === "string") {
     if (raw.length > MAX_SAMPLE_URL_LENGTH) {
       throw new _RangeError(`samples() URL entry exceeds ${MAX_SAMPLE_URL_LENGTH} characters.`);
     }
-    return assertSafeSampleUrl(raw, "samples() URL");
+    return { value: validateEntry(raw), nextBase: runningBase, overrodeBase: false };
   }
   if (_ArrayIsArray(raw)) {
     if (raw.length > MAX_STRUDEL_SAMPLE_VARIANTS) {
@@ -3371,9 +3404,9 @@ function sanitizeSampleVariantValue(raw: unknown): unknown {
       if (typeof item !== "string" || item.length > MAX_SAMPLE_URL_LENGTH) {
         throw new _TypeError("samples() array variants must be bounded URL strings.");
       }
-      out[out.length] = assertSafeSampleUrl(item, "samples() URL");
+      out[out.length] = validateEntry(item);
     }
-    return out;
+    return { value: out, nextBase: runningBase, overrodeBase: false };
   }
   if (raw && typeof raw === "object") {
     const rec = raw as Record<string, unknown>;
@@ -3382,10 +3415,34 @@ function sanitizeSampleVariantValue(raw: unknown): unknown {
       throw new _RangeError(`samples() note map exceeds maximum ${MAX_STRUDEL_SAMPLE_VARIANTS} entries.`);
     }
     const out: Record<string, unknown> = {};
+    // Superdough's `processSampleMap` updates its mutable `baseUrl = value._base || baseUrl`
+    // for the current note-map object and all subsequent top-level entries.
+    let effectiveBase = runningBase;
+    let effectiveAltBase = altBase;
+    let overrodeBase = false;
+    if (_ObjectHasOwn(rec, "_base")) {
+      const nb = rec._base;
+      if (typeof nb !== "string" || nb.length > MAX_SAMPLE_URL_LENGTH) {
+        throw new _TypeError("samples() _base must be a bounded string.");
+      }
+      assertSafeSampleUrl(nb, "samples() _base");
+      if (nb) {
+        effectiveBase = nb;
+        effectiveAltBase = "";
+        overrodeBase = true;
+      }
+      out._base = nb;
+    }
+    const validateNoteEntry = (entry: string): string => {
+      assertSafeCombinedSampleUrl(effectiveBase, entry, "samples() URL");
+      if (effectiveAltBase) assertSafeCombinedSampleUrl(effectiveAltBase, entry, "samples() URL");
+      return entry;
+    };
     let totalUrls = 0;
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
       if (_ReflectApply(_SetHas, UNSAFE_OBJECT_KEYS, [k])) continue;
+      if (k === "_base") continue;
       const v = rec[k];
       if (typeof v === "string") {
         if (v.length > MAX_SAMPLE_URL_LENGTH) {
@@ -3395,7 +3452,7 @@ function sanitizeSampleVariantValue(raw: unknown): unknown {
         if (totalUrls > MAX_STRUDEL_NOTE_MAP_TOTAL_URLS) {
           throw new _RangeError(`samples() note map exceeds maximum ${MAX_STRUDEL_NOTE_MAP_TOTAL_URLS} total URLs.`);
         }
-        out[k] = assertSafeSampleUrl(v, "samples() URL");
+        out[k] = validateNoteEntry(v);
       } else if (_ArrayIsArray(v)) {
         if (v.length > MAX_STRUDEL_NOTE_MAP_ARRAY_VARIANTS) {
           throw new _RangeError(`samples() note-map array exceeds maximum ${MAX_STRUDEL_NOTE_MAP_ARRAY_VARIANTS} variants.`);
@@ -3405,7 +3462,7 @@ function sanitizeSampleVariantValue(raw: unknown): unknown {
           if (typeof v[j] !== "string" || (v[j] as string).length > MAX_SAMPLE_URL_LENGTH) {
             throw new _TypeError("samples() note-map array entries must be bounded URL strings.");
           }
-          arr[arr.length] = assertSafeSampleUrl(v[j] as string, "samples() URL");
+          arr[arr.length] = validateNoteEntry(v[j] as string);
         }
         totalUrls += arr.length;
         if (totalUrls > MAX_STRUDEL_NOTE_MAP_TOTAL_URLS) {
@@ -3416,7 +3473,7 @@ function sanitizeSampleVariantValue(raw: unknown): unknown {
         throw new _TypeError("samples() note-map entries must be URL strings or arrays.");
       }
     }
-    return out;
+    return { value: out, nextBase: effectiveBase, overrodeBase };
   }
   throw new _TypeError("samples() map values must be URL strings, arrays, or note-map objects.");
 }
@@ -3476,6 +3533,7 @@ export function wrapStrudelSamples(
         sampleMap as Record<string, unknown>,
         MAX_STRUDEL_SAMPLE_KEYS,
         existingCount,
+        cleanBase,
       );
       fwdArg0 = cleanMap;
     } else {
@@ -3516,10 +3574,15 @@ export function wrapStrudelSamples(
             }
             const currentKeys = snapshotSoundMapKeys(opts.getSoundMap);
             const currentKeySet = new _Set<string>(currentKeys);
+            const parsedRec = parsed as Record<string, unknown>;
+            const remoteExplicitBase =
+              cleanBase ||
+              (typeof parsedRec._base === "string" && parsedRec._base ? parsedRec._base : resolved.defaultBase);
             const { cleanMap } = sanitizeSampleMapObject(
-              parsed as Record<string, unknown>,
+              parsedRec,
               MAX_STRUDEL_SOUNDMAP_ENTRIES,
               0,
+              remoteExplicitBase,
             );
             let additions = 0;
             const mapKeys = _ObjectKeys(cleanMap);

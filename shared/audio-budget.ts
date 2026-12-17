@@ -1675,20 +1675,72 @@ function parseEsdsAudioConfig(
     let effCh = aot === 29 && chCfg === 1 ? 2 : chCfg === 7 ? 8 : chCfg;
     // HE-AAC SBR/PS (AOT 5/29) or low base rate (<= 24 kHz, may carry implicit/explicit SBR) can output 2048 samples/frame.
     let effSpp = aot === 5 || aot === 29 || sr <= 24000 ? 2048 : 1024;
-    // Backward-compatible explicit SBR/PS sync extensions (0x2b7 / 0x548) follow the 3-bit
-    // GASpecificConfig footer in AudioSpecificConfig. If extra non-zero bits remain beyond
-    // standard 3-bit GASpecificConfig, assume SBR/PS expansion conservatively.
-    if (bitLen > bitPos + 3) {
-      let hasTrailingBits = false;
-      for (let bp = bitPos + 3; bp < bitLen; bp++) {
-        if (((b[ascStart + (bp >> 3)] >> (7 - (bp & 7))) & 1) !== 0) {
-          hasTrailingBits = true;
-          break;
-        }
+    // Parse ISO/IEC 14496-3 GASpecificConfig (frameLengthFlag, dependsOnCoreCoder [+14b delay], extensionFlag)
+    // followed by any backward-compatible explicit SBR/PS sync extensions (0x2b7 / 0x548).
+    if (bitPos + 3 <= bitLen) {
+      readBits(1); // frameLengthFlag (keep conservative >= 1024 spp)
+      const dependsOnCoreCoder = readBits(1);
+      if (dependsOnCoreCoder === 1) {
+        if (readBits(14) < 0) return false;
       }
-      if (hasTrailingBits) {
-        effSpp = 2048;
-        if (effCh === 1) effCh = 2;
+      const extensionFlag = readBits(1);
+      if (extensionFlag !== 0) {
+        // Fail closed on ER/scalable/unknown GA extensions.
+        return false;
+      }
+    }
+    if (aot !== 5 && aot !== 29 && bitLen - bitPos >= 11) {
+      const syncExt = readBits(11);
+      if (syncExt === 0x2b7) {
+        let extAot = readBits(5);
+        if (extAot < 0) return false;
+        if (extAot === 31) {
+          const ext = readBits(6);
+          if (ext < 0) return false;
+          extAot = 32 + ext;
+        }
+        if (extAot !== 5) {
+          // Fail closed on AOT_ER_BSAC (22, extensionChannelConfiguration) and any non-SBR extension.
+          return false;
+        }
+        const sbrPresent = readBits(1);
+        if (sbrPresent < 0) return false;
+        if (sbrPresent === 1) {
+          const extSrIdx = readBits(4);
+          if (extSrIdx < 0) return false;
+          let extSr = 0;
+          if (extSrIdx === 15) {
+            const explicitExtSr = readBits(24);
+            if (explicitExtSr < 1000 || explicitExtSr > 384000) return false;
+            extSr = explicitExtSr;
+          } else if (extSrIdx < ADTS_SAMPLE_RATES.length) {
+            extSr = ADTS_SAMPLE_RATES[extSrIdx];
+          } else {
+            return false;
+          }
+          // Keep the smaller of core/extension sample rates so resampling to targetSampleRate never undercounts.
+          sr = _MathMin(sr, extSr);
+          effSpp = 2048;
+          if (bitLen - bitPos >= 12) {
+            const psSync = readBits(11);
+            if (psSync === 0x548) {
+              const psPresent = readBits(1);
+              if (psPresent < 0) return false;
+              if (psPresent === 1 && effCh === 1) effCh = 2;
+            } else if (psSync !== 0) {
+              return false;
+            }
+          }
+        }
+      } else if (syncExt !== 0) {
+        // Fail closed on unknown sync extensions / non-zero trailing payload.
+        return false;
+      }
+    }
+    // Fail closed if any non-zero trailing bits remain unparsed after GASpecificConfig / sync extensions.
+    for (let bp = bitPos; bp < bitLen; bp++) {
+      if (((b[ascStart + (bp >> 3)] >> (7 - (bp & 7))) & 1) !== 0) {
+        return false;
       }
     }
     parsedChannels = _MathMax(parsedChannels ?? 0, effCh);
@@ -1967,6 +2019,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     stsdOverflow: boolean;
     stsdInvalid: boolean;
     stsdFramingInvalid: boolean;
+    stsdBeforeHdlr: boolean;
+    videoShortStsdEntry: boolean;
     hasUnknownFourcc: boolean;
   };
   const tracks: TrackInfo[] = [];
@@ -2041,9 +2095,16 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     if (match4(b, o, 0x72, 0x61, 0x77, 0x20) || match4(b, o, 0x61, 0x6c, 0x61, 0x77) || match4(b, o, 0x75, 0x6c, 0x61, 0x77)) return 1; // raw / alaw / ulaw
     if (match4(b, o, 0x74, 0x77, 0x6f, 0x73) || match4(b, o, 0x73, 0x6f, 0x77, 0x74)) return 2; // twos / sowt
     if (match4(b, o, 0x69, 0x6e, 0x32, 0x34)) return 3; // in24
-    if (match4(b, o, 0x69, 0x6e, 0x33, 0x32) || match4(b, o, 0x66, 0x6c, 0x33, 0x32)) return 4; // in32 / fl32
+    if (
+      match4(b, o, 0x69, 0x6e, 0x33, 0x32) ||
+      match4(b, o, 0x66, 0x6c, 0x33, 0x32) ||
+      match4(b, o, 0x66, 0x70, 0x63, 0x6d) // fpcm (ISO/IEC 23003-5 float PCM)
+    ) return 4; // in32 / fl32 / fpcm
     if (match4(b, o, 0x66, 0x6c, 0x36, 0x34)) return 8; // fl64
-    if (match4(b, o, 0x6c, 0x70, 0x63, 0x6d)) return 1; // lpcm (conservative 1 byte/sample floor)
+    if (
+      match4(b, o, 0x6c, 0x70, 0x63, 0x6d) || // lpcm (conservative 1 byte/sample floor)
+      match4(b, o, 0x69, 0x70, 0x63, 0x6d) // ipcm (ISO/IEC 23003-5 integer PCM, conservative 1 byte/sample floor)
+    ) return 1;
     return 0;
   };
 
@@ -2201,7 +2262,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       match4(b, off, 0x64, 0x65, 0x63, 0x33) || // dec3
       match4(b, off, 0x67, 0x6c, 0x62, 0x6c) || // glbl
       match4(b, off, 0x70, 0x63, 0x6d, 0x43) || // pcmC
-      match4(b, off, 0x73, 0x72, 0x61, 0x74); // srat
+      match4(b, off, 0x73, 0x72, 0x61, 0x74) || // srat
+      match4(b, off, 0x63, 0x68, 0x61, 0x6e) || // chan
+      match4(b, off, 0x63, 0x68, 0x6e, 0x6c); // chnl
     // Track/movie-level boxes that FFmpeg's `mov_read_default` dispatches even when smuggled inside
     // an `AudioSampleEntry` or `VisualSampleEntry` (+36/+52/+72/+86). None belong inside `stsd`.
     const isForbiddenStsdNestedBoxFourcc = (off: number): boolean =>
@@ -2302,6 +2365,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           stsdOverflow: false,
           stsdInvalid: false,
           stsdFramingInvalid: false,
+          stsdBeforeHdlr: false,
+          videoShortStsdEntry: false,
           hasUnknownFourcc: false,
         };
         if (!walkBoxes(bodyStart, bodyEnd, depth + 1, curTrack)) return false;
@@ -2315,7 +2380,11 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           curTrack.visualAudioSmuggle ||
           (curTrack.isVideoHdlr &&
             hasTrackSamples &&
-            (curTrack.videoAudioFourcc || curTrack.uninspectedStsdOverflow || curTrack.stsdFramingInvalid)) ||
+            (curTrack.videoAudioFourcc ||
+              curTrack.uninspectedStsdOverflow ||
+              curTrack.stsdFramingInvalid ||
+              curTrack.stsdBeforeHdlr ||
+              curTrack.videoShortStsdEntry)) ||
           (!curTrack.isVideoHdlr &&
             (curTrack.hasAudioIndicators ||
               curTrack.hasUnsafeNonAudioEntry ||
@@ -2388,6 +2457,11 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           track.isExplicitNonAudio = true;
         }
       } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x73, 0x64)) {
+        if (!track.hasHdlr) {
+          // FFmpeg reads `mdia` boxes in file order: `minf`/`stsd` before `hdlr="vide"` lets
+          // `ff_mov_read_stsd_entries` promote `codec_type` from UNKNOWN to AUDIO before `hdlr` runs.
+          track.stsdBeforeHdlr = true;
+        }
         if (bodyStart + 8 > bodyEnd) {
           track.stsdInvalid = true;
           track.stsdFramingInvalid = true;
@@ -2463,6 +2537,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 match4(b, entryPos + 4, 0x4e, 0x4f, 0x4e, 0x45) || // NONE
                 match4(b, entryPos + 4, 0x69, 0x6d, 0x61, 0x34) || // ima4
                 match4(b, entryPos + 4, 0x6d, 0x70, 0x33, 0x20) || // "mp3 "
+                match4(b, entryPos + 4, 0x2e, 0x6d, 0x70, 0x31) || // ".mp1"
+                match4(b, entryPos + 4, 0x2e, 0x6d, 0x70, 0x32) || // ".mp2"
                 match4(b, entryPos + 4, 0x73, 0x61, 0x6d, 0x72) || // samr
                 match4(b, entryPos + 4, 0x73, 0x61, 0x77, 0x62) || // sawb
                 match4(b, entryPos + 4, 0x51, 0x44, 0x4d, 0x32) || // QDM2
@@ -2487,6 +2563,11 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             }
             if (isAudioExclusiveFourcc) {
               track.videoAudioFourcc = true;
+            }
+            if (!isSafeNonAudio && entrySize < 86) {
+              // Every ISO BMFF VisualSampleEntry is >= 86 bytes; shorter entries on `vide` tracks
+              // cannot be valid video entries and would bypass +86 visual child inspection.
+              track.videoShortStsdEntry = true;
             }
             // Inspect VisualSampleEntry child boxes at offset +86 recursively BEFORE
             // isSafeNonAudioFourcc skipping (FFmpeg dispatches VisualSampleEntry on hdlr="vide"
@@ -2553,7 +2634,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                     match4(b, vPos + 4, 0x64, 0x65, 0x63, 0x33) || // dec3
                     match4(b, vPos + 4, 0x67, 0x6c, 0x62, 0x6c) || // glbl
                     match4(b, vPos + 4, 0x70, 0x63, 0x6d, 0x43) || // pcmC
-                    match4(b, vPos + 4, 0x73, 0x72, 0x61, 0x74) // srat
+                    match4(b, vPos + 4, 0x73, 0x72, 0x61, 0x74) || // srat
+                    match4(b, vPos + 4, 0x63, 0x68, 0x61, 0x6e) || // chan
+                    match4(b, vPos + 4, 0x63, 0x68, 0x6e, 0x6c) // chnl
                   ) {
                     visualAudioSmuggle = true;
                     return;
@@ -2702,6 +2785,80 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   if (srat < 1000 || srat > 384000) return false;
                   track.hasAudioIndicators = true;
                   track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, srat) : srat;
+                } else if (match4(b, cPos + 4, 0x63, 0x68, 0x61, 0x6e)) {
+                  // QuickTime Channel Layout Box (`chan`): 4B FullBox + u32be tag + u32be bitmap + u32be numDescriptions.
+                  if (cBodyStart + 16 > cBodyEnd) return false;
+                  const layoutTag = u32be(b, cBodyStart + 4);
+                  const bitmap = u32be(b, cBodyStart + 8);
+                  const numDesc = u32be(b, cBodyStart + 12);
+                  let chanCh = 0;
+                  if (layoutTag === 0) {
+                    if (numDesc < 1 || numDesc > 32 || cBodyStart + 16 + numDesc * 20 > cBodyEnd) return false;
+                    chanCh = numDesc;
+                  } else if (layoutTag === 0x00010000) {
+                    let bits = bitmap >>> 0;
+                    while (bits !== 0) {
+                      chanCh += bits & 1;
+                      bits >>>= 1;
+                    }
+                    if (chanCh < 1 || chanCh > 32) return false;
+                  } else {
+                    chanCh = layoutTag & 0xffff;
+                    if (chanCh > 32) return false;
+                    if (chanCh === 0 && (numDesc !== 0 || bitmap !== 0)) return false;
+                  }
+                  if (chanCh >= 1) {
+                    track.hasAudioIndicators = true;
+                    track.channels = _MathMax(track.channels, chanCh);
+                    codecHasExplicitCh = true;
+                  }
+                } else if (match4(b, cPos + 4, 0x63, 0x68, 0x6e, 0x6c)) {
+                  // ISO/IEC 14496-12 ChannelLayout Box (`chnl`): 4B FullBox (version 0) + u8 stream_structure.
+                  if (cBodyStart + 5 > cBodyEnd || b[cBodyStart] !== 0) return false;
+                  const streamStruct = b[cBodyStart + 4];
+                  if ((streamStruct & ~3) !== 0) return false;
+                  let chnlPos = cBodyStart + 5;
+                  let chnlCh = 0;
+                  if ((streamStruct & 1) !== 0) {
+                    if (chnlPos >= cBodyEnd) return false;
+                    const definedLayout = b[chnlPos++];
+                    if (definedLayout === 0) {
+                      if (ch < 1 || ch > 32 || chnlPos + ch > cBodyEnd) return false;
+                      chnlCh = ch;
+                      chnlPos += ch;
+                    } else {
+                      if (chnlPos + 8 > cBodyEnd) return false;
+                      chnlPos += 8;
+                      // ISO/IEC 23091-3 Table 4 CICP channel layout counts (omitted channels not subtracted).
+                      let mapped = 0;
+                      switch (definedLayout) {
+                        case 1: mapped = 1; break;
+                        case 2: mapped = 2; break;
+                        case 3: case 9: mapped = 3; break;
+                        case 4: case 10: mapped = 4; break;
+                        case 5: mapped = 5; break;
+                        case 6: mapped = 6; break;
+                        case 11: mapped = 7; break;
+                        case 7: case 12: case 14: mapped = 8; break;
+                        case 16: mapped = 10; break;
+                        case 15: case 17: case 19: mapped = 12; break;
+                        case 18: case 20: mapped = 14; break;
+                        case 13: mapped = 24; break;
+                      }
+                      if (!mapped) return false;
+                      chnlCh = mapped;
+                    }
+                  }
+                  if ((streamStruct & 2) !== 0) {
+                    if (chnlPos >= cBodyEnd) return false;
+                    chnlCh += b[chnlPos++];
+                  }
+                  if (chnlCh > 32) return false;
+                  if (chnlCh >= 1) {
+                    track.hasAudioIndicators = true;
+                    track.channels = _MathMax(track.channels, chnlCh);
+                    codecHasExplicitCh = true;
+                  }
                 } else if (match4(b, cPos + 4, 0x65, 0x73, 0x64, 0x73)) {
                   if (!isMp4v) track.hasAudioIndicators = true;
                   // Reject duplicate `esds` boxes inside the same sample entry fail-closed so a
@@ -2800,6 +2957,11 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             }
 
             if (pcmBps > 0) {
+              if (ch === 0 && !codecHasExplicitCh) {
+                track.stsdInvalid = true;
+                entryPos = entryEnd;
+                continue;
+              }
               track.isPcm = true;
               track.hasNonStreamParsedCodec = true;
               const isLpcm = match4(b, entryPos + 4, 0x6c, 0x70, 0x63, 0x6d); // lpcm
@@ -2816,7 +2978,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 track.pcmBytesPerSample > 0 ? _MathMin(track.pcmBytesPerSample, effBps) : effBps;
               let effSpp = qtPcmSpp;
               if ((qtVer === 1 || qtVer === 2) && qtBytesPerPacket > 0) {
-                const effCh = ch >= 1 && ch <= 32 ? ch : 1;
+                const effCh = ch >= 1 && ch <= 32 ? ch : _MathMax(1, track.channels);
                 effSpp = _MathMax(effSpp, _MathCeil(qtBytesPerPacket / _MathMax(1, effCh * effBps)));
               }
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, effSpp);
@@ -3276,7 +3438,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     let streamVerifiedChannels = curTrack.channels;
     if (curTrack.stszBytes > 0 && (curTrack.isStreamParsedAc3 || curTrack.isStreamParsedMp3)) {
       const worstAc3 = curTrack.isStreamParsedAc3
-        ? _MathCeil((curTrack.stszBytes / 600) * outRate * _MathMax(8, curTrack.channels))
+        ? _MathCeil((curTrack.stszBytes / 80) * outRate * _MathMax(8, curTrack.channels))
         : 0;
       const worstMp3 = curTrack.isStreamParsedMp3
         ? _MathCeil((curTrack.stszBytes / 950) * outRate * _MathMax(2, curTrack.channels))
@@ -3305,7 +3467,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           if (!scanned.ok) return scanned;
           const unaccounted = _MathMax(0, curTrack.stszBytes - scanned.parsedBytes);
           const fallbackPerByte = curTrack.isStreamParsedAc3
-            ? (outRate * _MathMax(8, curTrack.channels)) / 600
+            ? (outRate * _MathMax(8, curTrack.channels)) / 80
             : curTrack.isBareMp4a
               ? (2048 * _MathMax(8, curTrack.channels) * resampleScale(7350, targetSampleRate)) / 4
               : (outRate * _MathMax(2, curTrack.channels)) / 950;

@@ -14,10 +14,12 @@ export function prepareSource(destination, root = process.cwd()) {
   const entries = ["src", "electron", "shared", "strudel", "vite.strudel.config.ts", "hydra", "vite.hydra.config.ts", "cli", "vite.cli-render.config.ts", "packaging", "docs", "scripts", "build", "assets", "public", ".github", "index.html",
     "LICENSE", "README.md", "third-party", "package.json", "bun.lock", "tsconfig.json",
     "tsconfig.node.json", "vite.config.ts", "electron-builder.json"];
-  const excluded = new Set([".git", "node_modules", ".tmp", ".env", ".npmrc", ".yarnrc", ".pypirc", ".netrc", ".DS_Store"]);
+  const excluded = new Set([".git", "node_modules", ".tmp", ".env", ".npmrc", ".yarnrc", ".pypirc", ".netrc", ".ds_store"]);
   const sensitiveExt = /\.(p8|p12|pem|key|mobileprovision|cer|crt|jks|keystore)$/i;
-  const isExcludedName = (entryName) =>
-    excluded.has(entryName) || entryName.startsWith(".env.") || sensitiveExt.test(entryName);
+  const isExcludedName = (entryName) => {
+    const lower = entryName.toLowerCase();
+    return excluded.has(lower) || lower.startsWith(".env.") || sensitiveExt.test(entryName);
+  };
   const hasExcludedSegment = (relPath) => {
     if (!relPath || relPath === ".") return false;
     return relPath.split(/[\\/]/).some((seg) => seg !== "" && isExcludedName(seg));

@@ -2,6 +2,7 @@ import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, g
 import { createLiveCycleOnsetTracker, installAudioAllocationGuards, lockWebAudioPrototypes } from "../shared/audio-budget.ts";
 import {
   REUSED_FRAME_BLOCKED_OBSERVERS,
+  installGlobalDefineGuard,
   installReusedFrameAsyncGuards,
   installScopedEventListeners,
   installUntrustedFrameSandbox,
@@ -1386,6 +1387,8 @@ const initialization = initializationRaw.then(async (repl) => {
   // Seal JS built-in constructors, prototypes (including String.prototype after initStrudel's
   // miniAllStrings(), Object/Array/Map/Set/WeakRef/Promise/Function/Number/RegExp/Math/JSON/Error/TypedArray),
   // and iterator prototypes before ready is signaled or any untrusted Strudel code executes.
+  // Wrap Object/Reflect global define/seal guards right before lockSandboxBuiltins() seals them.
+  const globalDefineGuard = installGlobalDefineGuard({ label: "Strudel" });
   lockSandboxBuiltins();
   // Guard scheduler.cps against runaway or near-zero tempo from both setcps() and per-hap .cps() values,
   // and reject untrusted cps writes outside an active current evaluation (preventing deferred tempo hijack
@@ -1423,6 +1426,7 @@ const initialization = initializationRaw.then(async (repl) => {
     _ReflectApply(_SetAdd, baselineKeys, [currentOwn[i]]);
   }
   initialGlobalKeys = baselineKeys;
+  globalDefineGuard.enable();
   ready = true;
   message({ type: "ready" });
 });

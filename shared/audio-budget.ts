@@ -125,6 +125,35 @@ const _EventTargetAddListener =
         | ((type: string, listener: EventListenerOrEventListenerObject, options?: AddEventListenerOptions) => void)
         | undefined)
     : undefined;
+const _EventTargetRemoveListener =
+  typeof EventTarget !== "undefined"
+    ? (_ObjectGetOwnPropertyDescriptor(EventTarget.prototype, "removeEventListener")?.value as
+        | ((type: string, listener: EventListenerOrEventListenerObject, options?: EventListenerOptions) => void)
+        | undefined)
+    : undefined;
+const _EventIsTrustedGet: ((this: Event) => boolean) | null = (() => {
+  if (typeof Event === "undefined") return null;
+  const protoGet = _ObjectGetOwnPropertyDescriptor(Event.prototype, "isTrusted")?.get;
+  if (typeof protoGet === "function") return protoGet as (this: Event) => boolean;
+  try {
+    const instGet = _ObjectGetOwnPropertyDescriptor(new Event("x"), "isTrusted")?.get;
+    if (typeof instGet === "function") return instGet as (this: Event) => boolean;
+  } catch {
+    /* ignore */
+  }
+  return null;
+})();
+const isTrustedAudioEvent = (ev: unknown): boolean => {
+  if (!ev || typeof ev !== "object") return false;
+  if (_EventIsTrustedGet) {
+    try {
+      return _ReflectApply(_EventIsTrustedGet, ev, []) === true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+};
 const _OacRenderedBufferGet =
   typeof OfflineAudioCompletionEvent !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(OfflineAudioCompletionEvent.prototype, "renderedBuffer")?.get
@@ -4141,32 +4170,50 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             return gateEpochPromise(_ReflectApply(origStartRendering, this, []) as Promise<AudioBuffer>, ownerEpoch);
           }
           if (rec) rec.started = true;
+          let completeListener: ((ev: Event) => void) | null = null;
+          const detachCompleteListener = (): void => {
+            if (!completeListener || !_EventTargetRemoveListener) return;
+            const fn = completeListener;
+            completeListener = null;
+            try {
+              _ReflectApply(_EventTargetRemoveListener, this, ["complete", fn]);
+            } catch {
+              /* ignore */
+            }
+          };
           const transferRendered = (buf: unknown): void => {
+            detachCompleteListener();
             if (rec && buf && typeof buf === "object" && !rec.transferred) {
               rec.transferred = true;
               budget.transfer(rec.token, buf, rec.samples);
             }
             releaseOfflineSlot(rec);
           };
-          // Register a native one-shot `complete` listener BEFORE calling `origStartRendering` so
+          // Register a persistent native `complete` listener BEFORE calling `origStartRendering` so
           // even if Promise[Symbol.species] or Promise.prototype.then is poisoned, `oncomplete`
-          // cannot receive an untracked `renderedBuffer` after `oac` is GC'd.
+          // cannot receive an untracked `renderedBuffer` after `oac` is GC'd. Require `isTrusted`
+          // (via the native `[LegacyUnforgeable]` getter) and avoid `{ once: true }` so untrusted
+          // `dispatchEvent(new OfflineAudioCompletionEvent("complete", ...))` or `new Event("complete")`
+          // cannot prematurely release the live slot, transfer the budget to a throwaway buffer,
+          // or strip the listener before the real render finishes.
           if (rec && _EventTargetAddListener) {
             try {
-              const listenerOpts = _ObjectCreate(null) as AddEventListenerOptions;
-              listenerOpts.once = true;
-              _ReflectApply(_EventTargetAddListener, this, [
-                "complete",
-                (ev: Event) => {
-                  const buf =
-                    _OacRenderedBufferGet
-                      ? _ReflectApply(_OacRenderedBufferGet, ev, [])
-                      : (ev as { renderedBuffer?: unknown }).renderedBuffer;
-                  transferRendered(buf);
-                },
-                listenerOpts,
-              ]);
+              const onComplete = (ev: Event) => {
+                if (!isTrustedAudioEvent(ev)) return;
+                let buf: unknown;
+                try {
+                  buf = _OacRenderedBufferGet
+                    ? _ReflectApply(_OacRenderedBufferGet, ev, [])
+                    : (ev as { renderedBuffer?: unknown }).renderedBuffer;
+                } catch {
+                  return;
+                }
+                transferRendered(buf);
+              };
+              completeListener = onComplete;
+              _ReflectApply(_EventTargetAddListener, this, ["complete", onComplete]);
             } catch {
+              completeListener = null;
               /* non-EventTarget mock */
             }
           }
@@ -4179,6 +4226,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               return buf;
             },
             (err: unknown) => {
+              detachCompleteListener();
               releaseOfflineSlot(rec);
               throw err;
             },

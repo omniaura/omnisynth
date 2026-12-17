@@ -32,14 +32,24 @@ const _SymbolAsyncIterator = Symbol.asyncIterator;
 const _SymbolIterator = Symbol.iterator;
 const _PromiseResolve = Promise.resolve;
 const _ObjectCreate = Object.create;
+const _ObjectDefineProperties = Object.defineProperties;
 const _ObjectDefineProperty = Object.defineProperty;
+const _ObjectFreeze = Object.freeze;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectPreventExtensions = Object.preventExtensions;
+const _ObjectProto = Object.prototype;
+const _ObjectSeal = Object.seal;
+const _ObjectSetPrototypeOf = Object.setPrototypeOf;
 const _Proxy = Proxy;
 const _ReflectApply = Reflect.apply;
 const _ReflectConstruct = Reflect.construct;
+const _ReflectDefineProperty = Reflect.defineProperty;
 const _ReflectDeleteProperty = Reflect.deleteProperty;
+const _ReflectOwnKeys = Reflect.ownKeys;
+const _ReflectPreventExtensions = Reflect.preventExtensions;
+const _ReflectSetPrototypeOf = Reflect.setPrototypeOf;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringLastIndexOf = String.prototype.lastIndexOf;
 const _StringSlice = String.prototype.slice;
@@ -3959,4 +3969,222 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
   if (scopeFetch) {
     wrapAsyncMethod(target, "fetch");
   }
+}
+
+export interface InstallGlobalDefineGuardOptions {
+  target?: Record<string, unknown>;
+  label: string;
+}
+
+export interface GlobalDefineGuardController {
+  enable(): void;
+}
+
+/**
+ * Prevent untrusted scripts in reused frames from installing persistent non-configurable
+ * properties on `globalThis`, sealing/freezing `globalThis`, or defining properties on
+ * exotic global prototypes (`Window.prototype` / `WindowProperties`) that survive
+ * `scrubUntrustedGlobals()`.
+ *
+ * Call BEFORE `lockSandboxBuiltins()` so `Object` and `Reflect` seal these wrappers
+ * non-configurably, then invoke `enable()` once host bootstrap finishes.
+ */
+export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions): GlobalDefineGuardController {
+  const target = (opts.target ?? globalThis) as object & Record<string, unknown>;
+  const label = opts.label;
+  const targetObject = (target.Object as typeof Object | undefined) ?? Object;
+  const targetReflect = (target.Reflect as typeof Reflect | undefined) ?? Reflect;
+  const targetObjectProto = targetObject.prototype ?? _ObjectProto;
+  const origDefineProperty = targetObject.defineProperty ?? _ObjectDefineProperty;
+  const origDefineProperties = targetObject.defineProperties ?? _ObjectDefineProperties;
+  const origSeal = targetObject.seal ?? _ObjectSeal;
+  const origFreeze = targetObject.freeze ?? _ObjectFreeze;
+  const origPreventExtensions = targetObject.preventExtensions ?? _ObjectPreventExtensions;
+  const origSetPrototypeOf = targetObject.setPrototypeOf ?? _ObjectSetPrototypeOf;
+  const origReflectDefineProperty = targetReflect.defineProperty ?? _ReflectDefineProperty;
+  const origReflectPreventExtensions = targetReflect.preventExtensions ?? _ReflectPreventExtensions;
+  const origReflectSetPrototypeOf = targetReflect.setPrototypeOf ?? _ReflectSetPrototypeOf;
+
+  // Track every prototype in `target`'s chain below `Object.prototype` (e.g. `Window.prototype`,
+  // `WindowProperties`, `EventTarget.prototype`). In Chromium, `WindowProperties` rejects
+  // `Object.preventExtensions` yet still permits defining Symbol properties unless guarded here.
+  const blockedGlobalProtos = new _Set<object>();
+  let curProto = _ObjectGetPrototypeOf(target) as object | null;
+  while (curProto && curProto !== targetObjectProto && curProto !== _ObjectProto) {
+    if (_ReflectApply(_SetHas, blockedGlobalProtos, [curProto])) break;
+    _ReflectApply(_SetAdd, blockedGlobalProtos, [curProto]);
+    curProto = _ObjectGetPrototypeOf(curProto) as object | null;
+  }
+
+  let enabled = false;
+
+  // Coerce `prop` via spec-exact `ToPropertyKey` ONCE so a stateful `toString()` /
+  // `[Symbol.toPrimitive]()` key cannot return a configurable existing key on the
+  // check read and a fresh key (defaulting to `configurable: false`) on the define.
+  const toPropertyKeyOnce = (prop: unknown): PropertyKey => {
+    if (typeof prop === "string" || typeof prop === "symbol") return prop;
+    const tmp = _ObjectCreate(null) as object;
+    _ObjectDefineProperty(tmp, prop as PropertyKey, {
+      value: 1,
+      configurable: true,
+      enumerable: true,
+    });
+    const keys = _ReflectOwnKeys(tmp);
+    return keys[0];
+  };
+
+  const snapshotSafeGlobalDescriptor = (
+    key: PropertyKey,
+    rawDesc: unknown,
+  ): { ok: true; desc: PropertyDescriptor } | { ok: false } => {
+    if (!rawDesc || (typeof rawDesc !== "object" && typeof rawDesc !== "function")) {
+      return { ok: true, desc: rawDesc as PropertyDescriptor };
+    }
+    const src = rawDesc as Record<string, unknown>;
+    const snap = _ObjectCreate(null) as PropertyDescriptor;
+    if ("enumerable" in src) snap.enumerable = Boolean(src.enumerable);
+    if ("configurable" in src) snap.configurable = Boolean(src.configurable);
+    if ("value" in src) snap.value = src.value;
+    if ("writable" in src) snap.writable = Boolean(src.writable);
+    if ("get" in src) snap.get = src.get as PropertyDescriptor["get"];
+    if ("set" in src) snap.set = src.set as PropertyDescriptor["set"];
+    const existing = _ObjectGetOwnPropertyDescriptor(target, key);
+    if (existing === undefined ? snap.configurable !== true : snap.configurable === false) {
+      return { ok: false };
+    }
+    return { ok: true, desc: snap };
+  };
+
+  const isBlockedProtoTarget = (obj: unknown): boolean =>
+    Boolean(
+      obj &&
+        (typeof obj === "object" || typeof obj === "function") &&
+        _ReflectApply(_SetHas, blockedGlobalProtos, [obj as object]),
+    );
+
+  const wrapMethod = (host: object, name: string, fn: (...args: never[]) => unknown) => {
+    const desc = _ObjectGetOwnPropertyDescriptor(host, name);
+    if (!desc || desc.configurable === false) return;
+    _ObjectDefineProperty(host, name, {
+      configurable: true,
+      writable: true,
+      enumerable: desc.enumerable ?? false,
+      value: fn,
+    });
+  };
+
+  wrapMethod(
+    targetObject,
+    "defineProperty",
+    function defineProperty(obj: unknown, prop: PropertyKey, descriptor: PropertyDescriptor) {
+      if (enabled) {
+        if (isBlockedProtoTarget(obj)) {
+          throw new _TypeError(`Defining properties on global prototypes is disabled in ${label}.`);
+        }
+        if (obj === target) {
+          const key = toPropertyKeyOnce(prop);
+          const check = snapshotSafeGlobalDescriptor(key, descriptor);
+          if (!check.ok) {
+            throw new _TypeError(`Defining non-configurable properties on globalThis is disabled in ${label}.`);
+          }
+          return _ReflectApply(origDefineProperty, targetObject, [obj, key, check.desc]);
+        }
+      }
+      return _ReflectApply(origDefineProperty, targetObject, [obj as object, prop, descriptor]);
+    },
+  );
+
+  wrapMethod(
+    targetObject,
+    "defineProperties",
+    function defineProperties(obj: unknown, props: PropertyDescriptorMap & ThisType<unknown>) {
+      if (enabled) {
+        if (isBlockedProtoTarget(obj)) {
+          throw new _TypeError(`Defining properties on global prototypes is disabled in ${label}.`);
+        }
+        if (obj === target && props != null && (typeof props === "object" || typeof props === "function")) {
+          const safeMap = _ObjectCreate(null) as PropertyDescriptorMap;
+          const keys = _ReflectOwnKeys(props);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            const pd = _ObjectGetOwnPropertyDescriptor(props, k);
+            if (!pd || !pd.enumerable) continue;
+            const check = snapshotSafeGlobalDescriptor(k, (props as Record<PropertyKey, unknown>)[k]);
+            if (!check.ok) {
+              throw new _TypeError(`Defining non-configurable properties on globalThis is disabled in ${label}.`);
+            }
+            _ObjectDefineProperty(safeMap, k, {
+              value: check.desc,
+              enumerable: true,
+              configurable: true,
+              writable: true,
+            });
+          }
+          return _ReflectApply(origDefineProperties, targetObject, [obj, safeMap]);
+        }
+      }
+      return _ReflectApply(origDefineProperties, targetObject, [obj as object, props]);
+    },
+  );
+
+  wrapMethod(
+    targetReflect,
+    "defineProperty",
+    function defineProperty(obj: object, prop: PropertyKey, descriptor: PropertyDescriptor) {
+      if (enabled) {
+        if (isBlockedProtoTarget(obj)) return false;
+        if (obj === target) {
+          const key = toPropertyKeyOnce(prop);
+          const check = snapshotSafeGlobalDescriptor(key, descriptor);
+          if (!check.ok) return false;
+          return _ReflectApply(origReflectDefineProperty, targetReflect, [obj, key, check.desc]);
+        }
+      }
+      return _ReflectApply(origReflectDefineProperty, targetReflect, [obj, prop, descriptor]);
+    },
+  );
+
+  wrapMethod(targetObject, "seal", function seal(obj: unknown) {
+    if (enabled && (obj === target || isBlockedProtoTarget(obj))) {
+      throw new _TypeError(`Sealing globalThis or its prototypes is disabled in ${label}.`);
+    }
+    return _ReflectApply(origSeal, targetObject, [obj]);
+  });
+
+  wrapMethod(targetObject, "freeze", function freeze(obj: unknown) {
+    if (enabled && (obj === target || isBlockedProtoTarget(obj))) {
+      throw new _TypeError(`Freezing globalThis or its prototypes is disabled in ${label}.`);
+    }
+    return _ReflectApply(origFreeze, targetObject, [obj]);
+  });
+
+  wrapMethod(targetObject, "preventExtensions", function preventExtensions(obj: unknown) {
+    if (enabled && (obj === target || isBlockedProtoTarget(obj))) {
+      throw new _TypeError(`Preventing extensions on globalThis or its prototypes is disabled in ${label}.`);
+    }
+    return _ReflectApply(origPreventExtensions, targetObject, [obj]);
+  });
+
+  wrapMethod(targetReflect, "preventExtensions", function preventExtensions(obj: object) {
+    if (enabled && (obj === target || isBlockedProtoTarget(obj))) return false;
+    return _ReflectApply(origReflectPreventExtensions, targetReflect, [obj]);
+  });
+
+  wrapMethod(targetObject, "setPrototypeOf", function setPrototypeOf(obj: unknown, proto: object | null) {
+    if (enabled && (obj === target || isBlockedProtoTarget(obj))) {
+      throw new _TypeError(`Changing the prototype of globalThis or its prototypes is disabled in ${label}.`);
+    }
+    return _ReflectApply(origSetPrototypeOf, targetObject, [obj, proto]);
+  });
+
+  wrapMethod(targetReflect, "setPrototypeOf", function setPrototypeOf(obj: object, proto: object | null) {
+    if (enabled && (obj === target || isBlockedProtoTarget(obj))) return false;
+    return _ReflectApply(origReflectSetPrototypeOf, targetReflect, [obj, proto]);
+  });
+
+  return {
+    enable() {
+      enabled = true;
+    },
+  };
 }

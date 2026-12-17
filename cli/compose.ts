@@ -26,7 +26,7 @@ export const MAX_COMPOSE_NOTES_CHARS = 600;
  */
 export function sanitizeComposeHeaderField(value: unknown, maxChars: number, fallback = ""): string {
   const cleaned = String(value ?? "")
-    .replace(/[\r\n\u2028\u2029\x00-\x1f\x7f]+/g, " ")
+    .replace(/[\r\n\u2028\u2029\x00-\x1f\x7f-\x9f]+/g, " ")
     // Neutralize comment delimiters so inline `// @mix` or `/* @mix ... */` cannot appear inside a header line.
     .replace(/\/\/|\/\*|\*\//g, " ")
     .replace(/\s+/g, " ")

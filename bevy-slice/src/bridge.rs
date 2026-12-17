@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -21,6 +21,28 @@ struct Request {
     headers: HashMap<String, String>,
     body: Vec<u8>,
 }
+const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+
+struct ActiveConnectionGuard(Arc<AtomicUsize>);
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_slot(active: &Arc<AtomicUsize>) -> Option<ActiveConnectionGuard> {
+    let mut cur = active.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_CONCURRENT_CONNECTIONS {
+            return None;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(ActiveConnectionGuard(active.clone())),
+            Err(next) => cur = next,
+        }
+    }
+}
+
 fn receive(mut stream: TcpStream) -> Result<Request, (TcpStream, u16)> {
     // BSD and Linux differ in accepted-socket flag inheritance. The listener
     // polls nonblocking; each accepted connection needs blocking, timed I/O.
@@ -318,18 +340,41 @@ impl Bridge {
         }
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
-        let auth = token.clone();
+        let auth = Arc::new(token.clone());
+        let active = Arc::new(AtomicUsize::new(0));
         let thread = thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => match receive(stream) {
-                        Ok(request) => handle(request, &auth, port, &control),
-                        Err((stream, status)) => respond(
-                            stream,
-                            status,
-                            json!({"error":"Invalid or timed out HTTP request"}),
-                        ),
-                    },
+                    Ok((stream, _)) => {
+                        let Some(guard) = try_acquire_slot(&active) else {
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                            respond(
+                                stream,
+                                503,
+                                json!({"error":"Bridge busy: too many concurrent connections"}),
+                            );
+                            continue;
+                        };
+                        let auth = auth.clone();
+                        let control = control.clone();
+                        if thread::Builder::new()
+                            .name("omnisynth-bridge-conn".into())
+                            .spawn(move || {
+                                let _guard = guard;
+                                match receive(stream) {
+                                    Ok(request) => handle(request, &auth, port, &control),
+                                    Err((stream, status)) => respond(
+                                        stream,
+                                        status,
+                                        json!({"error":"Invalid or timed out HTTP request"}),
+                                    ),
+                                }
+                            })
+                            .is_err()
+                        {
+                            // Slot guard drops automatically if thread spawn fails.
+                        }
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10))
                     }
@@ -445,6 +490,47 @@ mod tests {
         let path = bridge.path.clone();
         drop(bridge);
         assert!(!path.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn slowloris_connection_does_not_block_authenticated_requests_or_shutdown() {
+        let mut suffix = [0_u8; 8];
+        getrandom::fill(&mut suffix).unwrap();
+        let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let base = std::env::temp_dir().join(format!(
+            "omnisynth-bevy-slowloris-test-{}-{hex}",
+            std::process::id()
+        ));
+        let dir = base.join("profile");
+        let (_engine, control) = crate::engine::Engine::new(48000);
+        let bridge = Bridge::start(control, &dir).unwrap();
+        let discovery: Value = serde_json::from_str(&fs::read_to_string(&bridge.path).unwrap()).unwrap();
+        let port = discovery["port"].as_u64().unwrap() as u16;
+        let token = discovery["token"].as_str().unwrap().to_string();
+
+        // Open an unauthenticated stalled Slowloris socket that sends partial headers and never finishes.
+        let mut stalled = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stalled.write_all(b"GET /state HTTP/1.1\r\n").unwrap();
+
+        // An authenticated request must still complete immediately without waiting for the 4s Slowloris timeout.
+        let started = Instant::now();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let req = format!(
+            "GET /state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        let mut buf = [0_u8; 1024];
+        let n = client.read(&mut buf).unwrap();
+        let resp = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected response: {resp}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // Dropping the bridge must also finish promptly even while the stalled client holds its socket open.
+        let drop_started = Instant::now();
+        drop(bridge);
+        assert!(drop_started.elapsed() < Duration::from_millis(500));
+        drop(stalled);
         let _ = fs::remove_dir_all(&base);
     }
 }

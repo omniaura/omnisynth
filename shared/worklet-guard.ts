@@ -1733,6 +1733,47 @@ export function installWorkletAddModuleGuard(
   const _ReflectDeleteProperty = Reflect.deleteProperty;
   const _Promise = Promise;
   const _PromiseThen = Promise.prototype.then;
+  const safePromiseThen = <T, R1 = T, R2 = never>(
+    promise: PromiseLike<T>,
+    onFulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null,
+    onRejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null,
+  ): Promise<R1 | R2> => {
+    let shadowed = false;
+    let prevDesc: PropertyDescriptor | undefined;
+    let hadOwn = false;
+    try {
+      if (promise && typeof promise === "object") {
+        prevDesc = _ObjectGetOwnPropertyDescriptor(promise, "constructor");
+        hadOwn = prevDesc !== undefined;
+        if (!prevDesc || prevDesc.configurable !== false) {
+          try {
+            _ObjectDefineProperty(promise, "constructor", {
+              value: undefined,
+              configurable: true,
+              writable: true,
+              enumerable: false,
+            });
+            shadowed = true;
+          } catch {
+            /* non-extensible promise */
+          }
+        }
+      }
+      return _ReflectApply(_PromiseThen, promise, [onFulfilled, onRejected]) as Promise<R1 | R2>;
+    } finally {
+      if (shadowed) {
+        try {
+          if (hadOwn && prevDesc) {
+            _ObjectDefineProperty(promise, "constructor", prevDesc);
+          } else {
+            _ReflectDeleteProperty(promise, "constructor");
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  };
   const _SymbolIterator = Symbol.iterator;
   const _Set = Set;
   const _SetHas = Set.prototype.has;
@@ -2351,7 +2392,8 @@ export function installWorkletAddModuleGuard(
     const p = _ReflectApply(runGuardedAddModule, this, [url, options, ownerEpoch, trusted]) as Promise<void>;
     if (trusted || !asyncEpoch) return p;
     return new _Promise<void>((resolve, reject) => {
-      _ReflectApply(_PromiseThen, p, [
+      safePromiseThen(
+        p,
         (val: void) => {
           if (!isEpochCurrent(ownerEpoch)) return;
           resolve(val);
@@ -2360,7 +2402,7 @@ export function installWorkletAddModuleGuard(
           if (!isEpochCurrent(ownerEpoch)) return;
           reject(err);
         },
-      ]);
+      );
     });
   };
 

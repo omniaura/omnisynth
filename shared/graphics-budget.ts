@@ -79,6 +79,7 @@ const _BigIntValueOf = typeof BigInt !== "undefined" ? BigInt.prototype.valueOf 
 const _Proxy = Proxy;
 const _ReflectApply = Reflect.apply;
 const _ReflectConstruct = Reflect.construct;
+const _ReflectDeleteProperty = Reflect.deleteProperty;
 const _SymbolIterator = Symbol.iterator;
 const _StringFromCharCode = String.fromCharCode;
 const _StringFromCodePoint = String.fromCodePoint;
@@ -93,6 +94,53 @@ const _RegExpExec = RegExp.prototype.exec;
 const _Promise = Promise;
 const _PromiseThen = Promise.prototype.then;
 const _PromiseReject = Promise.reject.bind(Promise);
+
+/**
+ * Invoke native `Promise.prototype.then` while temporarily shadowing own `constructor: undefined`
+ * so ECMA-262 `SpeciesConstructor(promise, %Promise%)` returns `%Promise%` directly without
+ * reading `Promise[Symbol.species]` or `Promise.prototype.constructor`.
+ */
+function safePromiseThen<T, R1 = T, R2 = never>(
+  promise: PromiseLike<T>,
+  onFulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null,
+  onRejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null,
+): Promise<R1 | R2> {
+  let shadowed = false;
+  let prevDesc: PropertyDescriptor | undefined;
+  let hadOwn = false;
+  try {
+    if (promise && typeof promise === "object") {
+      prevDesc = _ObjectGetOwnPropertyDescriptor(promise, "constructor");
+      hadOwn = prevDesc !== undefined;
+      if (!prevDesc || prevDesc.configurable !== false) {
+        try {
+          _ObjectDefineProperty(promise, "constructor", {
+            value: undefined,
+            configurable: true,
+            writable: true,
+            enumerable: false,
+          });
+          shadowed = true;
+        } catch {
+          /* non-extensible promise */
+        }
+      }
+    }
+    return _ReflectApply(_PromiseThen, promise, [onFulfilled, onRejected]) as Promise<R1 | R2>;
+  } finally {
+    if (shadowed) {
+      try {
+        if (hadOwn && prevDesc) {
+          _ObjectDefineProperty(promise, "constructor", prevDesc);
+        } else {
+          _ReflectDeleteProperty(promise, "constructor");
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
 const _URL = typeof URL === "function" ? URL : undefined;
 const _URLHrefGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "href")?.get : undefined;
 const _NodeBaseUriGet =
@@ -1609,7 +1657,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
   const openStack: Array<{ tag: string; ids: string[]; cumScale: number; minScale: number; strokeWidth: number }> = [];
   const edges = new _Map<
     string,
-    Array<{ targetId: string; edgeScale: number; edgeMinScale: number; weight: number; markerStrokeScale: number }>
+    Array<{ targetId: string; edgeScale: number; edgeMinScale: number; weight: number; markerStrokeScale: number; isPatternHref?: boolean }>
   >();
   const idScale = new _Map<string, number>();
   const directRefMinScale = new _Map<string, number>();
@@ -1622,10 +1670,28 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     callerScale: number;
     ownerIds: string[];
   }> = [];
+  interface PatternDecl {
+    ids: string[];
+    hrefTargets: string[];
+    ownUnits: "userSpaceOnUse" | "objectBoundingBox" | null;
+    ownWidth: string[] | null;
+    ownHeight: string[] | null;
+    ownViewBoxes: Array<{ vbW: number; vbH: number }> | null;
+    hasOwnPatTransform: boolean;
+    ownPatMinTransformScale: number;
+    ownPatMaxTransformScale: number;
+    parentCumScale: number;
+    parentMinScale: number;
+    baseCumScale: number;
+  }
+  const patternDecls: PatternDecl[] = [];
+  const patternById = new _Map<string, PatternDecl>();
   const userSpacePatterns: Array<{
     ids: string[];
     w: number | null;
     h: number | null;
+    pctW: number | null;
+    pctH: number | null;
     patMinTransformScale: number;
   }> = [];
   const topUseTargets: Array<{
@@ -1644,6 +1710,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     curMinScale: number,
     weight = 1,
     markerStrokeScale = 1,
+    isPatternHref = false,
   ) => {
     if (!targetId) return;
     hasRefEdges = true;
@@ -1665,26 +1732,26 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         const ancId = ancIds[ai];
         hasOwnerId = true;
         let list = _ReflectApply(_MapGet, edges, [ancId]) as
-          | Array<{ targetId: string; edgeScale: number; edgeMinScale: number; weight: number; markerStrokeScale: number }>
+          | Array<{ targetId: string; edgeScale: number; edgeMinScale: number; weight: number; markerStrokeScale: number; isPatternHref?: boolean }>
           | undefined;
         if (!list) {
           list = [];
           _ReflectApply(_MapSet, edges, [ancId, list]);
         }
-        list[list.length] = { targetId, edgeScale, edgeMinScale, weight: safeWeight, markerStrokeScale: safeMarkerStroke };
+        list[list.length] = { targetId, edgeScale, edgeMinScale, weight: safeWeight, markerStrokeScale: safeMarkerStroke, isPatternHref };
       }
     }
     for (let ei = 0; ei < curElemIds.length; ei++) {
       const elemId = curElemIds[ei];
       hasOwnerId = true;
       let list = _ReflectApply(_MapGet, edges, [elemId]) as
-        | Array<{ targetId: string; edgeScale: number; edgeMinScale: number; weight: number; markerStrokeScale: number }>
+        | Array<{ targetId: string; edgeScale: number; edgeMinScale: number; weight: number; markerStrokeScale: number; isPatternHref?: boolean }>
         | undefined;
       if (!list) {
         list = [];
         _ReflectApply(_MapSet, edges, [elemId, list]);
       }
-      list[list.length] = { targetId, edgeScale: 1, edgeMinScale: 1, weight: safeWeight, markerStrokeScale: safeMarkerStroke };
+      list[list.length] = { targetId, edgeScale: 1, edgeMinScale: 1, weight: safeWeight, markerStrokeScale: safeMarkerStroke, isPatternHref };
     }
     if (!hasOwnerId) {
       topUseTargets[topUseTargets.length] = {
@@ -1899,6 +1966,8 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     let elemTransformScale = 1;
     let elemMinScale = 1;
     let patMinTransformScale = 1;
+    let patMaxTransformScale = 1;
+    let hasOwnPatTransform = false;
     for (const tfAttr of ["transform", "gradienttransform", "patterntransform"] as const) {
       const rawTransforms = attrs[tfAttr];
       if (rawTransforms) {
@@ -1908,7 +1977,9 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           elemTransformScale = _MathMax(elemTransformScale, tfCheck.scale);
           elemMinScale = _MathMin(elemMinScale, tfCheck.minScale);
           if (tfAttr === "patterntransform") {
+            hasOwnPatTransform = true;
             patMinTransformScale = _MathMin(patMinTransformScale, tfCheck.minScale);
+            patMaxTransformScale = _MathMax(patMaxTransformScale, tfCheck.scale);
           }
         }
       }
@@ -2251,31 +2322,21 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       if (++patternCount > MAX_SVG_PATTERN_ELEMENTS) {
         return { ok: false, reason: `SVG payload exceeds maximum <pattern> element count (${MAX_SVG_PATTERN_ELEMENTS})` };
       }
-      // Bound `<pattern>` tile dimensions against micro-tile explosion (e.g. width="1" height="1" on 4096x4096).
-      let isUserSpace = false;
+      if (!_isFinite(patMinTransformScale) || patMinTransformScale <= 0) {
+        return { ok: false, reason: "SVG <pattern> patternTransform scale is degenerate" };
+      }
+      let ownUnits: "userSpaceOnUse" | "objectBoundingBox" | null = null;
       const rawUnits = attrs.patternunits;
       if (rawUnits) {
         for (let ui = 0; ui < rawUnits.length; ui++) {
           const u = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawUnits[ui]), []), []) as string;
-          if (u === "userspaceonuse") isUserSpace = true;
-          else if (u && u !== "objectboundingbox") {
+          if (u === "userspaceonuse") ownUnits = "userSpaceOnUse";
+          else if (u === "objectboundingbox") {
+            if (ownUnits !== "userSpaceOnUse") ownUnits = "objectBoundingBox";
+          } else if (u) {
             return { ok: false, reason: "SVG <pattern> uses unsupported patternUnits" };
           }
         }
-      }
-      let patW: number | null = null;
-      let patH: number | null = null;
-      let rawPatMinW: number | null = null;
-      let rawPatMinH: number | null = null;
-      let rawPatMaxW: number | null = null;
-      let rawPatMaxH: number | null = null;
-      let patBboxFracW: number | null = null;
-      let patBboxFracH: number | null = null;
-      let patPctW: number | null = null;
-      let patPctH: number | null = null;
-      const effectivePatScale = parentMinScale * patMinTransformScale;
-      if (!_isFinite(patMinTransformScale) || patMinTransformScale <= 0) {
-        return { ok: false, reason: "SVG <pattern> patternTransform scale is degenerate" };
       }
       for (const dimAttr of ["width", "height"] as const) {
         const rawDims = attrs[dimAttr];
@@ -2285,67 +2346,9 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           if (parsed.kind === "invalid") {
             return { ok: false, reason: `SVG <pattern> ${dimAttr} uses invalid syntax` };
           }
-          if (isUserSpace) {
-            if (parsed.kind === "px") {
-              const effDim = parsed.value * effectivePatScale;
-              if (
-                !_isFinite(parsed.value) ||
-                !_isFinite(effDim) ||
-                effDim < MIN_SVG_PATTERN_USER_DIM ||
-                parsed.value > MAX_SVG_FILTERED_GEOM_COORD
-              ) {
-                return { ok: false, reason: `SVG <pattern> userSpaceOnUse ${dimAttr} is outside safety bounds` };
-              }
-              if (dimAttr === "width") {
-                patW = patW === null ? effDim : _MathMin(patW, effDim);
-                rawPatMinW = rawPatMinW === null ? parsed.value : _MathMin(rawPatMinW, parsed.value);
-                rawPatMaxW = rawPatMaxW === null ? parsed.value : _MathMax(rawPatMaxW, parsed.value);
-              } else {
-                patH = patH === null ? effDim : _MathMin(patH, effDim);
-                rawPatMinH = rawPatMinH === null ? parsed.value : _MathMin(rawPatMinH, parsed.value);
-                rawPatMaxH = rawPatMaxH === null ? parsed.value : _MathMax(rawPatMaxH, parsed.value);
-              }
-            } else if (parsed.kind === "percent") {
-              const effPct = parsed.value * patMinTransformScale;
-              if (!_isFinite(parsed.value) || !_isFinite(effPct) || effPct < MIN_SVG_PATTERN_BBOX_PERCENT || parsed.value > 400) {
-                return { ok: false, reason: `SVG <pattern> ${dimAttr} percentage is outside safety bounds` };
-              }
-              if (dimAttr === "width") patPctW = patPctW === null ? effPct : _MathMin(patPctW, effPct);
-              else patPctH = patPctH === null ? effPct : _MathMin(patPctH, effPct);
-            }
-          } else {
-            if (parsed.kind === "px") {
-              const effFrac = parsed.value * patMinTransformScale;
-              if (!_isFinite(parsed.value) || !_isFinite(effFrac) || effFrac < MIN_SVG_PATTERN_BBOX_FRACTION || parsed.value > 4) {
-                return { ok: false, reason: `SVG <pattern> objectBoundingBox ${dimAttr} is outside safety bounds` };
-              }
-              if (dimAttr === "width") patBboxFracW = patBboxFracW === null ? effFrac : _MathMin(patBboxFracW, effFrac);
-              else patBboxFracH = patBboxFracH === null ? effFrac : _MathMin(patBboxFracH, effFrac);
-            } else if (parsed.kind === "percent") {
-              const effPct = parsed.value * patMinTransformScale;
-              if (!_isFinite(parsed.value) || !_isFinite(effPct) || effPct < MIN_SVG_PATTERN_BBOX_PERCENT || parsed.value > 400) {
-                return { ok: false, reason: `SVG <pattern> ${dimAttr} percentage is outside safety bounds` };
-              }
-              if (dimAttr === "width") patPctW = patPctW === null ? effPct : _MathMin(patPctW, effPct);
-              else patPctH = patPctH === null ? effPct : _MathMin(patPctH, effPct);
-            }
-          }
         }
       }
-      if (isUserSpace && patW !== null && patH !== null && patW * patH < MIN_SVG_PATTERN_USER_AREA) {
-        return { ok: false, reason: `SVG <pattern> tile area is below minimum safety limit (${MIN_SVG_PATTERN_USER_AREA} px^2)` };
-      }
-      if (!isUserSpace && patBboxFracW === null && patBboxFracH === null && patPctW === null && patPctH === null && patMinTransformScale < MIN_SVG_PATTERN_BBOX_FRACTION) {
-        return { ok: false, reason: "SVG <pattern> patternTransform downscale exceeds safety limit" };
-      }
-      if (isUserSpace) {
-        userSpacePatterns[userSpacePatterns.length] = {
-          ids: elemIds,
-          w: rawPatMinW,
-          h: rawPatMinH,
-          patMinTransformScale,
-        };
-      }
+      let ownViewBoxes: Array<{ vbW: number; vbH: number }> | null = null;
       const rawPatViewBoxes = attrs.viewbox;
       if (rawPatViewBoxes) {
         for (let vi = 0; vi < rawPatViewBoxes.length; vi++) {
@@ -2359,32 +2362,44 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             if (!_isFinite(vbW) || !_isFinite(vbH) || vbW <= 0 || vbH <= 0 || vbW > MAX_SVG_SINGLE_DIM_LOCAL * 4 || vbH > MAX_SVG_SINGLE_DIM_LOCAL * 4) {
               return { ok: false, reason: "SVG <pattern> viewBox is outside safety bounds" };
             }
-            const effPatW = isUserSpace && rawPatMaxW !== null ? rawPatMaxW : MAX_SURFACE_DIM;
-            const effPatH = isUserSpace && rawPatMaxH !== null ? rawPatMaxH : MAX_SURFACE_DIM;
-            const vbMagScale = _MathMax(1, effPatW / vbW, effPatH / vbH);
-            nextCumScale *= vbMagScale;
-            if (!_isFinite(nextCumScale) || nextCumScale > MAX_SVG_TRANSFORM_SCALE) {
-              return {
-                ok: false,
-                reason: `SVG <pattern> viewBox magnification scale exceeds safety limit (${MAX_SVG_TRANSFORM_SCALE})`,
-              };
-            }
-            nextMinScale *= _MathMin(1, effPatW / vbW, effPatH / vbH);
-            for (let idi = 0; idi < elemIds.length; idi++) {
-              const prevSc = (_ReflectApply(_MapGet, idScale, [elemIds[idi]]) as number | undefined) ?? 1;
-              _ReflectApply(_MapSet, idScale, [elemIds[idi], _MathMax(prevSc, nextCumScale)]);
-            }
+            if (!ownViewBoxes) ownViewBoxes = [];
+            ownViewBoxes[ownViewBoxes.length] = { vbW, vbH };
           }
         }
       }
+      const patHrefTargets: string[] = [];
       const rawPatHrefs = attrs.href;
       if (rawPatHrefs) {
         for (let hi = 0; hi < rawPatHrefs.length; hi++) {
           const decodedHref = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawPatHrefs[hi]), []) as string;
           const hashIdx = _ReflectApply(_StringIndexOf, decodedHref, ["#"]) as number;
           if (hashIdx >= 0) {
-            recordIdRef(_ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string, elemIds, nextCumScale, nextMinScale);
+            const tid = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]), []) as string;
+            if (tid) {
+              patHrefTargets[patHrefTargets.length] = tid;
+              recordIdRef(tid, elemIds, nextCumScale, nextMinScale, 1, 1, true);
+            }
           }
+        }
+      }
+      const decl: PatternDecl = {
+        ids: elemIds,
+        hrefTargets: patHrefTargets,
+        ownUnits,
+        ownWidth: attrs.width ?? null,
+        ownHeight: attrs.height ?? null,
+        ownViewBoxes,
+        hasOwnPatTransform,
+        ownPatMinTransformScale: patMinTransformScale,
+        ownPatMaxTransformScale: patMaxTransformScale,
+        parentCumScale,
+        parentMinScale,
+        baseCumScale: nextCumScale,
+      };
+      patternDecls[patternDecls.length] = decl;
+      for (let idi = 0; idi < elemIds.length; idi++) {
+        if (_ReflectApply(_MapGet, patternById, [elemIds[idi]]) === undefined) {
+          _ReflectApply(_MapSet, patternById, [elemIds[idi], decl]);
         }
       }
     } else if (localTag === "mask") {
@@ -3024,6 +3039,231 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     _ReflectApply(_MapSet, idScale, [u.targetId, _MathMax(prevSymSc, symScale)]);
   }
 
+  // Resolve transitive `<pattern href="#base">` / `xlink:href="#base"` attribute inheritance
+  // (SVG 1.1 §13.3 / SVG 2 §14.3) before enforcing micro-tile, viewBox magnification, and
+  // referencing-transform bounds so omitted `patternUnits`, `width`, `height`, `viewBox`,
+  // or `patternTransform` cannot bypass limits via template inheritance.
+  if (patternDecls.length > 0) {
+    const validateResolvedPattern = (
+      pat: PatternDecl,
+      effUnits: "userSpaceOnUse" | "objectBoundingBox" | null,
+      effWidth: string[] | null,
+      effHeight: string[] | null,
+      effViewBoxes: Array<{ vbW: number; vbH: number }> | null,
+      effPatMinTf: number,
+      effPatMaxTf: number,
+    ): { ok: true } | { ok: false; reason: string } => {
+      const isUserSpace = effUnits === "userSpaceOnUse";
+      let patW: number | null = null;
+      let patH: number | null = null;
+      let rawPatMinW: number | null = null;
+      let rawPatMinH: number | null = null;
+      let rawPatMaxW: number | null = null;
+      let rawPatMaxH: number | null = null;
+      let rawPatMinPctW: number | null = null;
+      let rawPatMinPctH: number | null = null;
+      let patBboxFracW: number | null = null;
+      let patBboxFracH: number | null = null;
+      let patPctW: number | null = null;
+      let patPctH: number | null = null;
+      const effectivePatScale = pat.parentMinScale * effPatMinTf;
+      for (const dimAttr of ["width", "height"] as const) {
+        const rawDims = dimAttr === "width" ? effWidth : effHeight;
+        if (!rawDims) continue;
+        for (let di = 0; di < rawDims.length; di++) {
+          const parsed = parseSvgLengthPx(rawDims[di]);
+          if (parsed.kind === "invalid") {
+            return { ok: false, reason: `SVG <pattern> ${dimAttr} uses invalid syntax` };
+          }
+          if (isUserSpace) {
+            if (parsed.kind === "px") {
+              const effDim = parsed.value * effectivePatScale;
+              if (
+                !_isFinite(parsed.value) ||
+                !_isFinite(effDim) ||
+                effDim < MIN_SVG_PATTERN_USER_DIM ||
+                parsed.value > MAX_SVG_FILTERED_GEOM_COORD
+              ) {
+                return { ok: false, reason: `SVG <pattern> userSpaceOnUse ${dimAttr} is outside safety bounds` };
+              }
+              if (dimAttr === "width") {
+                patW = patW === null ? effDim : _MathMin(patW, effDim);
+                rawPatMinW = rawPatMinW === null ? parsed.value : _MathMin(rawPatMinW, parsed.value);
+                rawPatMaxW = rawPatMaxW === null ? parsed.value : _MathMax(rawPatMaxW, parsed.value);
+              } else {
+                patH = patH === null ? effDim : _MathMin(patH, effDim);
+                rawPatMinH = rawPatMinH === null ? parsed.value : _MathMin(rawPatMinH, parsed.value);
+                rawPatMaxH = rawPatMaxH === null ? parsed.value : _MathMax(rawPatMaxH, parsed.value);
+              }
+            } else if (parsed.kind === "percent") {
+              const effPct = parsed.value * effPatMinTf;
+              if (!_isFinite(parsed.value) || !_isFinite(effPct) || effPct < MIN_SVG_PATTERN_BBOX_PERCENT || parsed.value > 400) {
+                return { ok: false, reason: `SVG <pattern> ${dimAttr} percentage is outside safety bounds` };
+              }
+              if (dimAttr === "width") {
+                patPctW = patPctW === null ? effPct : _MathMin(patPctW, effPct);
+                rawPatMinPctW = rawPatMinPctW === null ? parsed.value : _MathMin(rawPatMinPctW, parsed.value);
+              } else {
+                patPctH = patPctH === null ? effPct : _MathMin(patPctH, effPct);
+                rawPatMinPctH = rawPatMinPctH === null ? parsed.value : _MathMin(rawPatMinPctH, parsed.value);
+              }
+            }
+          } else {
+            if (parsed.kind === "px") {
+              const effFrac = parsed.value * effPatMinTf;
+              if (!_isFinite(parsed.value) || !_isFinite(effFrac) || effFrac < MIN_SVG_PATTERN_BBOX_FRACTION || parsed.value > 4) {
+                return { ok: false, reason: `SVG <pattern> objectBoundingBox ${dimAttr} is outside safety bounds` };
+              }
+              if (dimAttr === "width") patBboxFracW = patBboxFracW === null ? effFrac : _MathMin(patBboxFracW, effFrac);
+              else patBboxFracH = patBboxFracH === null ? effFrac : _MathMin(patBboxFracH, effFrac);
+            } else if (parsed.kind === "percent") {
+              const effPct = parsed.value * effPatMinTf;
+              if (!_isFinite(parsed.value) || !_isFinite(effPct) || effPct < MIN_SVG_PATTERN_BBOX_PERCENT || parsed.value > 400) {
+                return { ok: false, reason: `SVG <pattern> ${dimAttr} percentage is outside safety bounds` };
+              }
+              if (dimAttr === "width") patPctW = patPctW === null ? effPct : _MathMin(patPctW, effPct);
+              else patPctH = patPctH === null ? effPct : _MathMin(patPctH, effPct);
+            }
+          }
+        }
+      }
+      if (isUserSpace && patW !== null && patH !== null && patW * patH < MIN_SVG_PATTERN_USER_AREA) {
+        return { ok: false, reason: `SVG <pattern> tile area is below minimum safety limit (${MIN_SVG_PATTERN_USER_AREA} px^2)` };
+      }
+      if (
+        !isUserSpace &&
+        patBboxFracW === null &&
+        patBboxFracH === null &&
+        patPctW === null &&
+        patPctH === null &&
+        effPatMinTf < MIN_SVG_PATTERN_BBOX_FRACTION
+      ) {
+        return { ok: false, reason: "SVG <pattern> patternTransform downscale exceeds safety limit" };
+      }
+      if (isUserSpace) {
+        userSpacePatterns[userSpacePatterns.length] = {
+          ids: pat.ids,
+          w: rawPatMinW,
+          h: rawPatMinH,
+          pctW: rawPatMinPctW,
+          pctH: rawPatMinPctH,
+          patMinTransformScale: effPatMinTf,
+        };
+      }
+      if (effViewBoxes) {
+        const baseScale = pat.hasOwnPatTransform ? pat.baseCumScale : pat.parentCumScale * effPatMaxTf;
+        let patCumScale = baseScale;
+        for (let vi = 0; vi < effViewBoxes.length; vi++) {
+          const { vbW, vbH } = effViewBoxes[vi];
+          const effPatW = isUserSpace && rawPatMaxW !== null ? rawPatMaxW : MAX_SURFACE_DIM;
+          const effPatH = isUserSpace && rawPatMaxH !== null ? rawPatMaxH : MAX_SURFACE_DIM;
+          const vbMagScale = _MathMax(1, effPatW / vbW, effPatH / vbH);
+          patCumScale *= vbMagScale;
+          if (!_isFinite(patCumScale) || patCumScale > MAX_SVG_TRANSFORM_SCALE) {
+            return {
+              ok: false,
+              reason: `SVG <pattern> viewBox magnification scale exceeds safety limit (${MAX_SVG_TRANSFORM_SCALE})`,
+            };
+          }
+          for (let idi = 0; idi < pat.ids.length; idi++) {
+            const prevSc = (_ReflectApply(_MapGet, idScale, [pat.ids[idi]]) as number | undefined) ?? 1;
+            _ReflectApply(_MapSet, idScale, [pat.ids[idi], _MathMax(prevSc, patCumScale)]);
+          }
+        }
+      }
+      return { ok: true };
+    };
+
+    for (let pi = 0; pi < patternDecls.length; pi++) {
+      const pat = patternDecls[pi];
+      if (pat.hrefTargets.length === 0) {
+        const res = validateResolvedPattern(
+          pat,
+          pat.ownUnits,
+          pat.ownWidth,
+          pat.ownHeight,
+          pat.ownViewBoxes,
+          pat.ownPatMinTransformScale,
+          pat.ownPatMaxTransformScale,
+        );
+        if (!res.ok) return res;
+        continue;
+      }
+      const walkPatternChain = (
+        targetId: string,
+        visited: Set<string>,
+        depth: number,
+        curUnits: "userSpaceOnUse" | "objectBoundingBox" | null,
+        curWidth: string[] | null,
+        curHeight: string[] | null,
+        curViewBoxes: Array<{ vbW: number; vbH: number }> | null,
+        curHasPatTf: boolean,
+        curPatMinTf: number,
+        curPatMaxTf: number,
+      ): { ok: true } | { ok: false; reason: string } => {
+        if (_ReflectApply(_SetHas, visited, [targetId]) as boolean) {
+          return { ok: false, reason: "SVG payload contains cyclic reference" };
+        }
+        if (depth > 32) {
+          return { ok: false, reason: "SVG <pattern> href inheritance chain exceeds safety limit" };
+        }
+        const anc = _ReflectApply(_MapGet, patternById, [targetId]) as PatternDecl | undefined;
+        if (!anc) {
+          return validateResolvedPattern(pat, curUnits, curWidth, curHeight, curViewBoxes, curPatMinTf, curPatMaxTf);
+        }
+        const nextUnits = curUnits ?? anc.ownUnits;
+        const nextWidth = curWidth ?? anc.ownWidth;
+        const nextHeight = curHeight ?? anc.ownHeight;
+        const nextViewBoxes = curViewBoxes ?? anc.ownViewBoxes;
+        const nextHasPatTf = curHasPatTf || anc.hasOwnPatTransform;
+        const nextPatMinTf = curHasPatTf ? curPatMinTf : anc.hasOwnPatTransform ? anc.ownPatMinTransformScale : curPatMinTf;
+        const nextPatMaxTf = curHasPatTf ? curPatMaxTf : anc.hasOwnPatTransform ? anc.ownPatMaxTransformScale : curPatMaxTf;
+        if (anc.hrefTargets.length === 0) {
+          return validateResolvedPattern(pat, nextUnits, nextWidth, nextHeight, nextViewBoxes, nextPatMinTf, nextPatMaxTf);
+        }
+        _ReflectApply(_SetAdd, visited, [targetId]);
+        for (let hi = 0; hi < anc.hrefTargets.length; hi++) {
+          const branchRes = walkPatternChain(
+            anc.hrefTargets[hi],
+            visited,
+            depth + 1,
+            nextUnits,
+            nextWidth,
+            nextHeight,
+            nextViewBoxes,
+            nextHasPatTf,
+            nextPatMinTf,
+            nextPatMaxTf,
+          );
+          if (!branchRes.ok) {
+            _ReflectApply(_SetDelete, visited, [targetId]);
+            return branchRes;
+          }
+        }
+        _ReflectApply(_SetDelete, visited, [targetId]);
+        return { ok: true };
+      };
+
+      const visited = new _Set<string>();
+      for (let idi = 0; idi < pat.ids.length; idi++) _ReflectApply(_SetAdd, visited, [pat.ids[idi]]);
+      for (let hi = 0; hi < pat.hrefTargets.length; hi++) {
+        const res = walkPatternChain(
+          pat.hrefTargets[hi],
+          visited,
+          1,
+          pat.ownUnits,
+          pat.ownWidth,
+          pat.ownHeight,
+          pat.ownViewBoxes,
+          pat.hasOwnPatTransform,
+          pat.ownPatMinTransformScale,
+          pat.ownPatMaxTransformScale,
+        );
+        if (!res.ok) return res;
+      }
+    }
+  }
+
   // Evaluate transitive `#id` reference expansion & transform scale across `<use>`, `<pattern>`,
   // `<mask>`, `<marker>`, and `<feImage>` (blocks cyclic references, DAG billion-laughs, and chained scale bombs).
   if (hasRefEdges) {
@@ -3054,31 +3294,33 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       _ReflectApply(_MapSet, memo, [id, total]);
       return total;
     };
-    const evalTransitiveScale = (id: string): number => {
+    const evalTransitiveScale = (id: string, skipSelfScale = false): number => {
       if (_ReflectApply(_SetHas, visiting, [id]) as boolean) return -1;
-      const cached = _ReflectApply(_MapGet, scaleMemo, [id]) as number | undefined;
+      const cacheKey = skipSelfScale ? `\u0000${id}` : id;
+      const cached = _ReflectApply(_MapGet, scaleMemo, [cacheKey]) as number | undefined;
       if (cached !== undefined) return cached;
       _ReflectApply(_SetAdd, visiting, [id]);
-      const selfScale = (_ReflectApply(_MapGet, idScale, [id]) as number | undefined) ?? 1;
+      const selfScale = skipSelfScale ? 1 : ((_ReflectApply(_MapGet, idScale, [id]) as number | undefined) ?? 1);
       let maxSub = 1;
       const targets = _ReflectApply(_MapGet, edges, [id]) as
-        | Array<{ targetId: string; edgeScale: number; edgeMinScale: number; weight: number; markerStrokeScale: number }>
+        | Array<{ targetId: string; edgeScale: number; edgeMinScale: number; weight: number; markerStrokeScale: number; isPatternHref?: boolean }>
         | undefined;
       if (targets) {
         for (let ti = 0; ti < targets.length; ti++) {
-          const sub = evalTransitiveScale(targets[ti].targetId);
+          const edge = targets[ti];
+          const sub = evalTransitiveScale(edge.targetId, Boolean(edge.isPatternHref));
           if (sub < 0) return -1;
-          const mScale = (_ReflectApply(_MapGet, markerStrokeUnits, [targets[ti].targetId]) as boolean | undefined)
-            ? targets[ti].markerStrokeScale
+          const mScale = (_ReflectApply(_MapGet, markerStrokeUnits, [edge.targetId]) as boolean | undefined)
+            ? edge.markerStrokeScale
             : 1;
-          const scaledSub = targets[ti].edgeScale * mScale * sub;
+          const scaledSub = edge.edgeScale * mScale * sub;
           if (scaledSub > maxSub) maxSub = scaledSub;
         }
       }
       _ReflectApply(_SetDelete, visiting, [id]);
       const combined = selfScale * maxSub;
       const clamped = !_isFinite(combined) || combined > MAX_SVG_TRANSFORM_SCALE ? MAX_SVG_TRANSFORM_SCALE + 1 : combined;
-      _ReflectApply(_MapSet, scaleMemo, [id, clamped]);
+      _ReflectApply(_MapSet, scaleMemo, [cacheKey, clamped]);
       return clamped;
     };
     const keyIter = _ReflectApply(_MapKeys, edges, []) as IterableIterator<string>;
@@ -3162,6 +3404,14 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       }
       if (effW !== null && effH !== null && effW * effH < MIN_SVG_PATTERN_USER_AREA) {
         return { ok: false, reason: `SVG <pattern> tile area under referencing transform is below minimum safety limit (${MIN_SVG_PATTERN_USER_AREA} px^2)` };
+      }
+      const effPctW = pat.pctW !== null ? pat.pctW * effScale : null;
+      const effPctH = pat.pctH !== null ? pat.pctH * effScale : null;
+      if (
+        (effPctW !== null && (!_isFinite(effPctW) || effPctW < MIN_SVG_PATTERN_BBOX_PERCENT)) ||
+        (effPctH !== null && (!_isFinite(effPctH) || effPctH < MIN_SVG_PATTERN_BBOX_PERCENT))
+      ) {
+        return { ok: false, reason: "SVG <pattern> userSpaceOnUse percentage tile size under referencing transform is below safety bounds" };
       }
     }
   }
@@ -5228,7 +5478,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   ): Promise<T> => {
     if (!asyncEpoch) return promise;
     return new _Promise<T>((resolve, reject) => {
-      _ReflectApply(_PromiseThen, promise, [
+      safePromiseThen(
+        promise,
         (val: T) => {
           if (!isAsyncEpochCurrent(ownerEpoch)) {
             if (onStaleResolve) {
@@ -5246,7 +5497,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           if (!isAsyncEpochCurrent(ownerEpoch)) return;
           reject(err);
         },
-      ]);
+      );
     });
   };
   const isWebglContextId = (id: string): boolean => {
@@ -6079,7 +6330,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       release();
       return _PromiseReject(err);
     }
-    return _ReflectApply(_PromiseThen, abP, [
+    return safePromiseThen(
+      abP,
       (ab: ArrayBuffer) => {
         try {
           const abLen = _abByteLengthGet ? (_ReflectApply(_abByteLengthGet, ab, []) as number) : ab.byteLength;
@@ -6097,7 +6349,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         release();
         throw err;
       },
-    ]) as Promise<Uint8Array>;
+    ) as Promise<Uint8Array>;
   };
 
   const origLinkRelGet =
@@ -6235,12 +6487,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           }
           const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
           const p = _ReflectApply(origConvertToBlob, this, args) as Promise<Blob>;
-          const tracked = _ReflectApply(_PromiseThen, p, [
-            (b: Blob) => {
-              if (b && typeof b === "object") _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
-              return b;
-            },
-          ]) as Promise<Blob>;
+          const tracked = safePromiseThen(p, (b: Blob) => {
+            if (b && typeof b === "object") _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
+            return b;
+          }) as Promise<Blob>;
           return gateEpochPromise(tracked, ownerEpoch);
         },
       });
@@ -6477,7 +6727,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         rollback();
         throw err;
       }
-      const tracked = _ReflectApply(_PromiseThen, promise, [
+      const tracked = safePromiseThen(
+        promise,
         (bm: ImageBitmap) => {
           rollback();
           if (!isAsyncEpochCurrent(ownerEpoch)) {
@@ -6486,7 +6737,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             } catch {
               /* ignore */
             }
-            return bm;
+            return undefined as unknown as ImageBitmap;
           }
           const actualDims = readDimPair(bm, origImageBitmapWidthGet, origImageBitmapHeightGet);
           const actualBytes = actualDims ? actualDims[0] * actualDims[1] * 4 : estBytes;
@@ -6507,7 +6758,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           rollback();
           throw err;
         },
-      ]) as Promise<ImageBitmap>;
+      ) as Promise<ImageBitmap>;
       return gateEpochPromise(tracked, ownerEpoch, (bm) => {
         try {
           bm.close();
@@ -6608,33 +6859,31 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         return _PromiseReject(err);
       }
       const bytesP = readBoundedBlobForInspect(blob, MAX_IMAGE_BLOB_BYTES, "createImageBitmap");
-      const chained = _ReflectApply(_PromiseThen, bytesP, [
-        (bytes: Uint8Array) => {
-          if (!isAsyncEpochCurrent(ownerEpoch)) {
-            return new _Promise<ImageBitmap>(() => {});
-          }
-          const inspected = inspectEncodedImageDimensions(bytes, MAX_IMAGE_BLOB_BYTES);
-          if (!inspected.ok) {
-            throw new _RangeError(`createImageBitmap Blob rejected: ${inspected.reason}.`);
-          }
-          const srcDims: [number, number] = [inspected.width, inspected.height];
-          assertSourceAreaWithinLimit(blob, "createImageBitmap", srcDims);
-          const immutableBlob = makeSafeBlob(bytes, mimeType);
-          if (isCrop) {
-            const callArgs = hasOpts
-              ? [immutableBlob, sx, sy, sw, sh, cropCleanOpts]
-              : [immutableBlob, sx, sy, sw, sh];
-            return runBudgetedBitmap(callArgs, estimateOutputBytes(cropDims, cropCleanOpts), ownerEpoch);
-          }
-          const cleanOpts = hasOpts ? sanitizeBitmapOptions(rawOptsSnap, srcDims) : undefined;
-          const hasResize = cleanOpts?.resizeWidth !== undefined || cleanOpts?.resizeHeight !== undefined;
-          if ((srcDims[0] > maxDim || srcDims[1] > maxDim) && !hasResize) {
-            throw new _RangeError(`createImageBitmap source must not exceed ${maxDim}.`);
-          }
-          const callArgs = hasOpts ? [immutableBlob, cleanOpts] : [immutableBlob];
-          return runBudgetedBitmap(callArgs, estimateOutputBytes(srcDims, cleanOpts), ownerEpoch);
-        },
-      ]) as Promise<ImageBitmap>;
+      const chained = safePromiseThen(bytesP, (bytes: Uint8Array) => {
+        if (!isAsyncEpochCurrent(ownerEpoch)) {
+          return new _Promise<ImageBitmap>(() => {});
+        }
+        const inspected = inspectEncodedImageDimensions(bytes, MAX_IMAGE_BLOB_BYTES);
+        if (!inspected.ok) {
+          throw new _RangeError(`createImageBitmap Blob rejected: ${inspected.reason}.`);
+        }
+        const srcDims: [number, number] = [inspected.width, inspected.height];
+        assertSourceAreaWithinLimit(blob, "createImageBitmap", srcDims);
+        const immutableBlob = makeSafeBlob(bytes, mimeType);
+        if (isCrop) {
+          const callArgs = hasOpts
+            ? [immutableBlob, sx, sy, sw, sh, cropCleanOpts]
+            : [immutableBlob, sx, sy, sw, sh];
+          return runBudgetedBitmap(callArgs, estimateOutputBytes(cropDims, cropCleanOpts), ownerEpoch);
+        }
+        const cleanOpts = hasOpts ? sanitizeBitmapOptions(rawOptsSnap, srcDims) : undefined;
+        const hasResize = cleanOpts?.resizeWidth !== undefined || cleanOpts?.resizeHeight !== undefined;
+        if ((srcDims[0] > maxDim || srcDims[1] > maxDim) && !hasResize) {
+          throw new _RangeError(`createImageBitmap source must not exceed ${maxDim}.`);
+        }
+        const callArgs = hasOpts ? [immutableBlob, cleanOpts] : [immutableBlob];
+        return runBudgetedBitmap(callArgs, estimateOutputBytes(srcDims, cleanOpts), ownerEpoch);
+      }) as Promise<ImageBitmap>;
       return gateEpochPromise(chained, ownerEpoch, (bm) => {
         try {
           bm.close();
@@ -7996,51 +8245,35 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
         const p = _ReflectApply(origBlob, this, []) as Promise<Blob>;
-        const inspected = _ReflectApply(_PromiseThen, p, [
-          (b: Blob) => {
-            if (!isNativeBlobObj(b)) return b;
-            const sz = _Number(_ReflectApply(_blobSizeGet, b, []));
-            if (!_isFinite(sz) || sz === 0) {
-              _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
-              return b;
-            }
-            const mime = _blobTypeGet ? _String(_ReflectApply(_blobTypeGet, b, [])) : "";
-            const headBlob = _ReflectApply(_blobSlice, b, [0, _MathMin(SVG_PROBE_BYTES, sz)]) as Blob;
-            const headP = _ReflectApply(_blobArrayBuffer, headBlob, []) as Promise<ArrayBuffer>;
-            return _ReflectApply(_PromiseThen, headP, [
-              (headAb: ArrayBuffer) => {
-                const headBytes = new _Uint8Array(headAb);
-                const headKind = classifyBlobHead(headBytes, mime);
-                if (headKind === "safe") {
-                  _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
-                  return b;
-                }
-                if (headKind === "svg" || headKind === "css") {
-                  if (sz > MAX_SVG_INSPECT_BYTES) {
-                    _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
-                    return b;
-                  }
-                  const fullP = readBoundedBlobForInspect(b, MAX_SVG_INSPECT_BYTES, label);
-                  return _ReflectApply(_PromiseThen, fullP, [
-                    (fullBytes: Uint8Array) => {
-                      const check = headKind === "css" ? inspectCssBlobPayload(fullBytes, mime) : inspectSvgPayload(fullBytes, mime);
-                      applyBlobVerdict(b, check.ok ? "safe" : "blocked");
-                      return b;
-                    },
-                    () => {
-                      _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
-                      return b;
-                    },
-                  ]) as Promise<Blob>;
-                }
-                if (sz > MAX_IMAGE_BLOB_BYTES) {
+        const inspected = safePromiseThen(p, (b: Blob) => {
+          if (!isNativeBlobObj(b)) return b;
+          const sz = _Number(_ReflectApply(_blobSizeGet, b, []));
+          if (!_isFinite(sz) || sz === 0) {
+            _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
+            return b;
+          }
+          const mime = _blobTypeGet ? _String(_ReflectApply(_blobTypeGet, b, [])) : "";
+          const headBlob = _ReflectApply(_blobSlice, b, [0, _MathMin(SVG_PROBE_BYTES, sz)]) as Blob;
+          const headP = _ReflectApply(_blobArrayBuffer, headBlob, []) as Promise<ArrayBuffer>;
+          return safePromiseThen(
+            headP,
+            (headAb: ArrayBuffer) => {
+              const headBytes = new _Uint8Array(headAb);
+              const headKind = classifyBlobHead(headBytes, mime);
+              if (headKind === "safe") {
+                _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
+                return b;
+              }
+              if (headKind === "svg" || headKind === "css") {
+                if (sz > MAX_SVG_INSPECT_BYTES) {
                   _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
                   return b;
                 }
-                const fullP = readBoundedBlobForInspect(b, MAX_IMAGE_BLOB_BYTES, label);
-                return _ReflectApply(_PromiseThen, fullP, [
+                const fullP = readBoundedBlobForInspect(b, MAX_SVG_INSPECT_BYTES, label);
+                return safePromiseThen(
+                  fullP,
                   (fullBytes: Uint8Array) => {
-                    const check = isRasterBytesWithinLimit(fullBytes, false);
+                    const check = headKind === "css" ? inspectCssBlobPayload(fullBytes, mime) : inspectSvgPayload(fullBytes, mime);
                     applyBlobVerdict(b, check.ok ? "safe" : "blocked");
                     return b;
                   },
@@ -8048,12 +8281,29 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                     _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
                     return b;
                   },
-                ]);
-              },
-              () => b,
-            ]);
-          },
-        ]) as Promise<Blob>;
+                ) as Promise<Blob>;
+              }
+              if (sz > MAX_IMAGE_BLOB_BYTES) {
+                _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
+                return b;
+              }
+              const fullP = readBoundedBlobForInspect(b, MAX_IMAGE_BLOB_BYTES, label);
+              return safePromiseThen(
+                fullP,
+                (fullBytes: Uint8Array) => {
+                  const check = isRasterBytesWithinLimit(fullBytes, false);
+                  applyBlobVerdict(b, check.ok ? "safe" : "blocked");
+                  return b;
+                },
+                () => {
+                  _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
+                  return b;
+                },
+              );
+            },
+            () => b,
+          );
+        }) as Promise<Blob>;
         return gateEpochPromise(inspected, ownerEpoch);
       },
     });
@@ -8425,12 +8675,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       >();
       const inspectBoundedBackingBlob = (backing: Blob, maxBytes: number): Promise<number> => {
         const bytesP = readBoundedBlobForInspect(backing, maxBytes, "HTMLImageElement.decode");
-        return _ReflectApply(_PromiseThen, bytesP, [
-          (bytes: Uint8Array) => {
-            validateDecodedRasterBytes(bytes);
-            return bytes.length;
-          },
-        ]) as Promise<number>;
+        return safePromiseThen(bytesP, (bytes: Uint8Array) => {
+          validateDecodedRasterBytes(bytes);
+          return bytes.length;
+        }) as Promise<number>;
       };
       const inspectBoundedFetchBytes = (url: string, maxBytes: number, isBlobUrl: boolean): Promise<number> => {
         if (!_fetch || !_ResponseOkGet) {
@@ -8502,7 +8750,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               if (activeReader && _ReaderCancel) {
                 try {
                   const cp = _ReflectApply(_ReaderCancel, activeReader, []) as Promise<void>;
-                  if (cp && typeof cp === "object") _ReflectApply(_PromiseThen, cp, [undefined, () => {}]);
+                  if (cp && typeof cp === "object") safePromiseThen(cp, undefined, () => {});
                 } catch {
                   /* ignore */
                 }
@@ -8521,14 +8769,15 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             reject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
             return;
           }
-          const readP = _ReflectApply(_PromiseThen, resP, [
+          const readP = safePromiseThen(
+            resP,
             (res: Response) => {
               const cancelBody = (body: unknown): void => {
                 if (!body || typeof body !== "object" || !_ReadableStreamGetReader || !_ReaderCancel) return;
                 try {
                   const rdr = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
                   const cp = _ReflectApply(_ReaderCancel, rdr, []) as Promise<void>;
-                  if (cp && typeof cp === "object") _ReflectApply(_PromiseThen, cp, [undefined, () => {}]);
+                  if (cp && typeof cp === "object") safePromiseThen(cp, undefined, () => {});
                 } catch {
                   /* ignore */
                 }
@@ -8568,78 +8817,74 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                 let total = 0;
                 const pump = (): Promise<Uint8Array> => {
                   const stepP = _ReflectApply(_ReaderRead, reader, []) as Promise<ReadableStreamReadResult<Uint8Array>>;
-                  return _ReflectApply(_PromiseThen, stepP, [
-                    (step: ReadableStreamReadResult<Uint8Array>) => {
-                      if (timedOut) {
-                        throw new _RangeError("HTMLImageElement.decode inspection timed out.");
+                  return safePromiseThen(stepP, (step: ReadableStreamReadResult<Uint8Array>) => {
+                    if (timedOut) {
+                      throw new _RangeError("HTMLImageElement.decode inspection timed out.");
+                    }
+                    if (step.done) {
+                      const out = new _Uint8Array(total);
+                      let off = 0;
+                      for (let i = 0; i < chunks.length; i++) {
+                        _ReflectApply(_u8Set, out, [chunks[i], off]);
+                        off += chunkLens[i];
                       }
-                      if (step.done) {
-                        const out = new _Uint8Array(total);
-                        let off = 0;
-                        for (let i = 0; i < chunks.length; i++) {
-                          _ReflectApply(_u8Set, out, [chunks[i], off]);
-                          off += chunkLens[i];
-                        }
-                        return out;
-                      }
-                      const chunk = step.value as ArrayBufferView | undefined;
-                      if (chunk && _ArrayBufferIsView(chunk)) {
-                        const len = _typedArrayByteLengthGet
-                          ? (_ReflectApply(_typedArrayByteLengthGet, chunk, []) as number)
-                          : chunk.byteLength;
-                        if (len > 0) {
-                          const u8 =
-                            chunk instanceof _Uint8Array
-                              ? chunk
-                              : new _Uint8Array(
-                                  _typedArrayBufferGet ? (_ReflectApply(_typedArrayBufferGet, chunk, []) as ArrayBuffer) : chunk.buffer,
-                                  _typedArrayByteOffsetGet ? (_ReflectApply(_typedArrayByteOffsetGet, chunk, []) as number) : chunk.byteOffset,
-                                  len,
-                                );
-                          if (total + len > maxBytes || liveImageInspectBytes + len > MAX_IMAGE_BLOB_BYTES) {
-                            if (_ReaderCancel) {
-                              try {
-                                const cp = _ReflectApply(_ReaderCancel, reader, []) as Promise<void>;
-                                if (cp && typeof cp === "object") _ReflectApply(_PromiseThen, cp, [undefined, () => {}]);
-                              } catch {
-                                /* ignore */
-                              }
+                      return out;
+                    }
+                    const chunk = step.value as ArrayBufferView | undefined;
+                    if (chunk && _ArrayBufferIsView(chunk)) {
+                      const len = _typedArrayByteLengthGet
+                        ? (_ReflectApply(_typedArrayByteLengthGet, chunk, []) as number)
+                        : chunk.byteLength;
+                      if (len > 0) {
+                        const u8 =
+                          chunk instanceof _Uint8Array
+                            ? chunk
+                            : new _Uint8Array(
+                                _typedArrayBufferGet ? (_ReflectApply(_typedArrayBufferGet, chunk, []) as ArrayBuffer) : chunk.buffer,
+                                _typedArrayByteOffsetGet ? (_ReflectApply(_typedArrayByteOffsetGet, chunk, []) as number) : chunk.byteOffset,
+                                len,
+                              );
+                        if (total + len > maxBytes || liveImageInspectBytes + len > MAX_IMAGE_BLOB_BYTES) {
+                          if (_ReaderCancel) {
+                            try {
+                              const cp = _ReflectApply(_ReaderCancel, reader, []) as Promise<void>;
+                              if (cp && typeof cp === "object") safePromiseThen(cp, undefined, () => {});
+                            } catch {
+                              /* ignore */
                             }
-                            throw new _RangeError(
-                              `HTMLImageElement.decode source exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
-                            );
                           }
-                          total += len;
-                          chargedBytes += len;
-                          liveImageInspectBytes += len;
-                          chunks[chunks.length] = u8;
-                          chunkLens[chunkLens.length] = len;
+                          throw new _RangeError(
+                            `HTMLImageElement.decode source exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
+                          );
                         }
+                        total += len;
+                        chargedBytes += len;
+                        liveImageInspectBytes += len;
+                        chunks[chunks.length] = u8;
+                        chunkLens[chunkLens.length] = len;
                       }
-                      return pump();
-                    },
-                  ]) as Promise<Uint8Array>;
+                    }
+                    return pump();
+                  }) as Promise<Uint8Array>;
                 };
                 return pump();
               }
               if (_ResponseArrayBuffer) {
                 const abP = _ReflectApply(_ResponseArrayBuffer, res, []) as Promise<ArrayBuffer>;
-                return _ReflectApply(_PromiseThen, abP, [
-                  (ab: ArrayBuffer) => {
-                    if (timedOut) {
-                      throw new _RangeError("HTMLImageElement.decode inspection timed out.");
-                    }
-                    const abLen = _abByteLengthGet ? (_ReflectApply(_abByteLengthGet, ab, []) as number) : ab.byteLength;
-                    if (abLen > maxBytes || liveImageInspectBytes + abLen > MAX_IMAGE_BLOB_BYTES) {
-                      throw new _RangeError(
-                        `HTMLImageElement.decode source exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
-                      );
-                    }
-                    chargedBytes += abLen;
-                    liveImageInspectBytes += abLen;
-                    return new _Uint8Array(ab);
-                  },
-                ]) as Promise<Uint8Array>;
+                return safePromiseThen(abP, (ab: ArrayBuffer) => {
+                  if (timedOut) {
+                    throw new _RangeError("HTMLImageElement.decode inspection timed out.");
+                  }
+                  const abLen = _abByteLengthGet ? (_ReflectApply(_abByteLengthGet, ab, []) as number) : ab.byteLength;
+                  if (abLen > maxBytes || liveImageInspectBytes + abLen > MAX_IMAGE_BLOB_BYTES) {
+                    throw new _RangeError(
+                      `HTMLImageElement.decode source exceeds maximum input size (${_MathMin(maxBytes, MAX_IMAGE_BLOB_BYTES)} bytes).`,
+                    );
+                  }
+                  chargedBytes += abLen;
+                  liveImageInspectBytes += abLen;
+                  return new _Uint8Array(ab);
+                }) as Promise<Uint8Array>;
               }
               throw new _RangeError("HTMLImageElement.decode could not inspect image source.");
             },
@@ -8650,8 +8895,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                   : "HTMLImageElement.decode could not inspect image source.",
               );
             },
-          ]) as Promise<Uint8Array>;
-          _ReflectApply(_PromiseThen, readP, [
+          ) as Promise<Uint8Array>;
+          safePromiseThen(
+            readP,
             (bytes: Uint8Array) => {
               try {
                 if (timedOut) {
@@ -8669,7 +8915,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               release();
               reject(err);
             },
-          ]);
+          );
         });
       };
       const parseSrcsetCandidates = (srcset: string, baseUrl: string): string[] | null => {
@@ -8897,17 +9143,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                 backing && _blobSizeGet && _blobArrayBuffer
                   ? inspectBoundedBackingBlob(backing, remainingDecodeBytes)
                   : inspectBoundedFetchBytes(normUrl, remainingDecodeBytes, true);
-              return _ReflectApply(_PromiseThen, lenP, [
-                (byteLen: number) => {
-                  remainingDecodeBytes -= byteLen;
-                },
-              ]) as Promise<void>;
-            }
-            return _ReflectApply(_PromiseThen, inspectBoundedFetchBytes(url, remainingDecodeBytes, false), [
-              (byteLen: number) => {
+              return safePromiseThen(lenP, (byteLen: number) => {
                 remainingDecodeBytes -= byteLen;
-              },
-            ]) as Promise<void>;
+              }) as Promise<void>;
+            }
+            return safePromiseThen(inspectBoundedFetchBytes(url, remainingDecodeBytes, false), (byteLen: number) => {
+              remainingDecodeBytes -= byteLen;
+            }) as Promise<void>;
           };
 
           const runFrom = (idx: number): Promise<void> | null => {
@@ -8915,12 +9157,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               const stepP = inspectOneUrl(urlsToInspect[i]);
               if (stepP) {
                 const nextIdx = i + 1;
-                return _ReflectApply(_PromiseThen, stepP, [
-                  () => {
-                    assertImgSourceUnchanged(this, initial, urlsToInspect);
-                    return runFrom(nextIdx);
-                  },
-                ]) as Promise<void>;
+                return safePromiseThen(stepP, () => {
+                  assertImgSourceUnchanged(this, initial, urlsToInspect);
+                  return runFrom(nextIdx);
+                }) as Promise<void>;
               }
             }
             return null;
@@ -8930,13 +9170,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           if (!inspectChain) {
             return gate(_ReflectApply(origDecode, this, []) as Promise<void>);
           }
-          const finalPromise = _ReflectApply(_PromiseThen, inspectChain, [
-            () => {
-              assertImgSourceUnchanged(this, initial, urlsToInspect);
-              assertSourceAreaWithinLimit(this, "HTMLImageElement.decode");
-              return _ReflectApply(origDecode, this, []);
-            },
-          ]) as Promise<void>;
+          const finalPromise = safePromiseThen(inspectChain, () => {
+            assertImgSourceUnchanged(this, initial, urlsToInspect);
+            assertSourceAreaWithinLimit(this, "HTMLImageElement.decode");
+            return _ReflectApply(origDecode, this, []);
+          }) as Promise<void>;
           const gatedFinalPromise = gate(finalPromise);
           const inFlightEntry = {
             src: initial.src,
@@ -8952,7 +9190,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               _ReflectApply(_WeakMapDelete, inFlightImgDecodes, [this]);
             }
           };
-          _ReflectApply(_PromiseThen, finalPromise, [clearInFlight, clearInFlight]);
+          safePromiseThen(finalPromise, clearInFlight, clearInFlight);
           return gatedFinalPromise;
         },
       });

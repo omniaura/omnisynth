@@ -596,6 +596,31 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
     });
     assert.equal(asyncApiBlocked.blocked, 3, "window.omnisynthRender must remain sealed against async/post-eval calls from page code");
     assert.equal(asyncApiBlocked.svgBlocked, 4, "whitespace-padded SVG Blobs must be blocked in both Blob and Response.blob()");
+
+    // 13. Pass 56: CLI render host enforces reused-frame async/stream epoch isolation and AudioScheduledSourceNode listener scoping.
+    await host.page.evaluate(() => {
+      (globalThis as Record<string, unknown>).__staleBlobRan = false;
+    });
+    const staleEvalRes = await runCheck({
+      code: `
+        new Blob(['x']).arrayBuffer().then(() => { globalThis.__staleBlobRan = true; });
+        let winMsgBlocked = false;
+        try {
+          AudioScheduledSourceNode.prototype.addEventListener.call(window, 'message', () => {});
+        } catch {
+          winMsgBlocked = true;
+        }
+        if (!winMsgBlocked) throw new Error('AUDIO_NODE_ADD_LISTENER_BYPASS');
+        if (typeof SubtleCrypto !== 'undefined' || crypto.subtle !== undefined) throw new Error('SUBTLE_CRYPTO_EXPOSED');
+        s('sine')
+      `,
+      cycles: 1,
+      banks: [],
+    });
+    assert.equal(staleEvalRes.ok, true, `Pass 56 CLI render-page isolation check failed: ${staleEvalRes.error ?? ""}`);
+    await new Promise((r) => setTimeout(r, 80));
+    const staleBlobRan = await host.page.evaluate(() => Boolean((globalThis as Record<string, unknown>).__staleBlobRan));
+    assert.equal(staleBlobRan, false, "untrusted Blob.arrayBuffer() from evaluateCode must never resolve after resetCliEvalIsolation()");
   } finally {
     await host.close();
   }

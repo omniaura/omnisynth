@@ -72,6 +72,53 @@ const _PromiseReject = Promise.reject.bind(Promise);
 const _PromiseResolve = Promise.resolve.bind(Promise);
 const _PromiseThen = Promise.prototype.then;
 const _ReflectDeleteProperty = Reflect.deleteProperty;
+
+/**
+ * Invoke native `Promise.prototype.then` while temporarily shadowing own `constructor: undefined`
+ * so ECMA-262 `SpeciesConstructor(promise, %Promise%)` returns `%Promise%` directly without
+ * reading `Promise[Symbol.species]` or `Promise.prototype.constructor`.
+ */
+function safePromiseThen<T, R1 = T, R2 = never>(
+  promise: PromiseLike<T>,
+  onFulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null,
+  onRejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null,
+): Promise<R1 | R2> {
+  let shadowed = false;
+  let prevDesc: PropertyDescriptor | undefined;
+  let hadOwn = false;
+  try {
+    if (promise && typeof promise === "object") {
+      prevDesc = _ObjectGetOwnPropertyDescriptor(promise, "constructor");
+      hadOwn = prevDesc !== undefined;
+      if (!prevDesc || prevDesc.configurable !== false) {
+        try {
+          _ObjectDefineProperty(promise, "constructor", {
+            value: undefined,
+            configurable: true,
+            writable: true,
+            enumerable: false,
+          });
+          shadowed = true;
+        } catch {
+          /* non-extensible promise */
+        }
+      }
+    }
+    return _ReflectApply(_PromiseThen, promise, [onFulfilled, onRejected]) as Promise<R1 | R2>;
+  } finally {
+    if (shadowed) {
+      try {
+        if (hadOwn && prevDesc) {
+          _ObjectDefineProperty(promise, "constructor", prevDesc);
+        } else {
+          _ReflectDeleteProperty(promise, "constructor");
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
 const _EventTargetAddListener =
   typeof EventTarget !== "undefined"
     ? (_ObjectGetOwnPropertyDescriptor(EventTarget.prototype, "addEventListener")?.value as
@@ -1327,19 +1374,31 @@ function parseAdtsFrameHeader(
 const POLYGLOT_PROBE_LIMIT_BYTES = 262_144;
 const POLYGLOT_CHAIN_MIN_FRAMES = 4;
 
+function hasTailAudioSyncOrContainer(b: Uint8Array, start: number, end: number): boolean {
+  for (let p = start; p < end; p++) {
+    if (hasEmbeddedContainerSignature(b, p)) return true;
+    if (b[p] === 0xff) {
+      if (p + 7 <= end && (b[p + 1] & 0xf6) === 0xf0 && parseAdtsFrameHeader(b, p) !== null) return true;
+      if (p + 4 <= end && (b[p + 1] & 0xe0) === 0xe0 && parseMpegFrameHeader(b, p) !== null) return true;
+    }
+  }
+  return false;
+}
+
 function isTrailingAudioTagOrZero(b: Uint8Array, pos: number): boolean {
   if (pos >= b.length) return true;
   if (isAllZeroFrom(b, pos)) return true;
-  if (pos + 3 <= b.length && b[pos] === 0x54 && b[pos + 1] === 0x41 && b[pos + 2] === 0x47 && b.length - pos <= 256) {
-    return true;
+  const rem = b.length - pos;
+  if (pos + 3 <= b.length && b[pos] === 0x54 && b[pos + 1] === 0x41 && b[pos + 2] === 0x47 && rem <= 256) {
+    return !hasTailAudioSyncOrContainer(b, pos + 3, b.length);
   }
   if (
     pos + 8 <= b.length &&
     match4(b, pos, 0x41, 0x50, 0x45, 0x54) &&
     match4(b, pos + 4, 0x41, 0x47, 0x45, 0x58) &&
-    b.length - pos <= 1024
+    rem <= 1024
   ) {
-    return true;
+    return !hasTailAudioSyncOrContainer(b, pos + 8, b.length);
   }
   return false;
 }
@@ -3770,7 +3829,8 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const gateEpochPromise = <T>(promise: Promise<T>, ownerEpoch: number): Promise<T> => {
     if (!asyncEpoch) return promise;
     return new _Promise<T>((resolve, reject) => {
-      _ReflectApply(_PromiseThen, promise, [
+      safePromiseThen(
+        promise,
         (val: T) => {
           if (!isAsyncEpochCurrent(ownerEpoch)) return;
           resolve(val);
@@ -3779,7 +3839,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           if (!isAsyncEpochCurrent(ownerEpoch)) return;
           reject(err);
         },
-      ]);
+      );
     });
   };
   const blockedWorkletSet = opts.blockedWorkletProcessors?.length ? new _Set<string>(opts.blockedWorkletProcessors) : null;
@@ -3911,11 +3971,12 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             return rejectDecode(err instanceof Error ? err : new _RangeError("decodeAudioData failed."));
           }
 
-          const settled = _ReflectApply(_PromiseThen, nativePromise, [
+          const settled = safePromiseThen(
+            nativePromise,
             (decoded: AudioBuffer) => {
               rollback();
               if (!isAsyncEpochCurrent(ownerEpoch)) {
-                return decoded;
+                return undefined as unknown as AudioBuffer;
               }
               let actualSamples = est.samples;
               if (decoded && typeof decoded === "object" && audioBufChannelsGet && audioBufLengthGet) {
@@ -3932,13 +3993,13 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               if (typeof success === "function") success(decoded);
               return decoded;
             },
-            (err: DOMException) => {
+            (err: unknown) => {
               rollback();
               if (!isAsyncEpochCurrent(ownerEpoch)) {
                 throw err;
               }
               if (typeof failure === "function") {
-                failure(err);
+                failure(err as DOMException);
                 throw err;
               }
               if (soundfontNullOnError && typeof success === "function") {
@@ -3947,7 +4008,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               }
               throw err;
             },
-          ]) as Promise<AudioBuffer>;
+          ) as Promise<AudioBuffer>;
           return gateEpochPromise(settled, ownerEpoch);
         },
       });
@@ -4111,40 +4172,18 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           }
           const promise = _ReflectApply(origStartRendering, this, []) as Promise<AudioBuffer>;
           if (!rec) return gateEpochPromise(promise, ownerEpoch);
-          // Temporarily shadow own `constructor: undefined` on `promise` so ECMA-262
-          // `SpeciesConstructor(promise, %Promise%)` returns `%Promise%` directly without
-          // reading `Promise[Symbol.species]` or `Promise.prototype.constructor`.
-          let shadowed = false;
-          try {
-            if (promise && typeof promise === "object") {
-              _ObjectDefineProperty(promise, "constructor", {
-                value: undefined,
-                configurable: true,
-                writable: true,
-                enumerable: false,
-              });
-              shadowed = true;
-            }
-            const tracked = _ReflectApply(_PromiseThen, promise, [
-              (buf: AudioBuffer) => {
-                transferRendered(buf);
-                return buf;
-              },
-              (err: unknown) => {
-                releaseOfflineSlot(rec);
-                throw err;
-              },
-            ]) as Promise<AudioBuffer>;
-            return gateEpochPromise(tracked, ownerEpoch);
-          } finally {
-            if (shadowed) {
-              try {
-                _ReflectDeleteProperty(promise, "constructor");
-              } catch {
-                /* ignore */
-              }
-            }
-          }
+          const tracked = safePromiseThen(
+            promise,
+            (buf: AudioBuffer) => {
+              transferRendered(buf);
+              return buf;
+            },
+            (err: unknown) => {
+              releaseOfflineSlot(rec);
+              throw err;
+            },
+          ) as Promise<AudioBuffer>;
+          return gateEpochPromise(tracked, ownerEpoch);
         },
       });
     }
@@ -5811,11 +5850,9 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           const p = _ReflectApply(origClose, this, []) as Promise<void>;
           const rec = _ReflectApply(_WeakMapGet, ctxRecords, [this]) as { token: object; closed: boolean } | undefined;
           const settled = rec
-            ? (_ReflectApply(_PromiseThen, p, [
-                () => {
-                  releaseContext(this);
-                },
-              ]) as Promise<void>)
+            ? safePromiseThen(p, () => {
+                releaseContext(this);
+              })
             : p;
           if (inactive) {
             return new _Promise<void>(() => {});

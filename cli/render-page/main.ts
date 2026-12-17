@@ -27,6 +27,7 @@ import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS } from "../../src/engine/preset
 import { installAudioAllocationGuards, lockWebAudioPrototypes } from "../../shared/audio-budget.ts";
 import {
   REUSED_FRAME_BLOCKED_OBSERVERS,
+  installReusedFrameAsyncGuards,
   installScopedEventListeners,
   installUntrustedFrameSandbox,
 } from "../../shared/frame-sandbox.ts";
@@ -80,6 +81,7 @@ const _Number = Number;
 const _String = String;
 const _DateNow = Date.now;
 const _Error = Error;
+const _TypeError = TypeError;
 const _isInteger = Number.isInteger;
 const _isFinite = Number.isFinite;
 const _ArrayIsArray = Array.isArray;
@@ -138,7 +140,6 @@ const _SetSizeGet = _ObjectGetOwnPropertyDescriptor(Set.prototype, "size")?.get;
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
 const _WeakMapSet = WeakMap.prototype.set;
-const _WeakMapHas = WeakMap.prototype.has;
 const _WeakSet = WeakSet;
 const _WeakSetAdd = WeakSet.prototype.add;
 const _WeakSetHas = WeakSet.prototype.has;
@@ -778,6 +779,12 @@ function init(): Promise<void> {
     // Seal JS built-in constructors, prototypes (including String.prototype after miniAllStrings(),
     // Object/Array/Map/Set/WeakRef/Promise/Function/Number/RegExp/Math/JSON/Error/TypedArray),
     // and iterator prototypes before any untrusted Strudel code executes.
+    installReusedFrameAsyncGuards({
+      label: "the render host",
+      getEpoch: () => evalEpoch,
+      isActive: () => evalActive,
+      scopeFetch: true,
+    });
     installCliEvalTimers();
     lockSandboxBuiltins();
     const baselineKeys = new _Set<PropertyKey>();
@@ -816,6 +823,7 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
     cpsLocked = true;
   }
   pendingLoads.length = 0;
+  evalActive = true;
   evalExecutionActive = true;
   try {
     recording = true;
@@ -1240,20 +1248,26 @@ async function loadBanks(banks: string[]): Promise<void> {
   if (banks.length > MAX_PAGE_PENDING_LOADS) {
     throw new _Error(`too many sample banks (limit ${MAX_PAGE_PENDING_LOADS})`);
   }
-  let addedAny = false;
-  for (let i = 0; i < banks.length; i++) {
-    const spec = banks[i];
-    if (_ReflectApply(_SetHas, loadedBanks, [spec])) continue;
-    if (!addedAny) {
-      resetStrudelSoundMapToBaseline(webaudio.soundMap as SuperdoughSoundMapLike);
+  const prevActive = evalActive;
+  evalActive = true;
+  try {
+    let addedAny = false;
+    for (let i = 0; i < banks.length; i++) {
+      const spec = banks[i];
+      if (_ReflectApply(_SetHas, loadedBanks, [spec])) continue;
+      if (!addedAny) {
+        resetStrudelSoundMapToBaseline(webaudio.soundMap as SuperdoughSoundMapLike);
+      }
+      const isAlias = spec.startsWith("alias:");
+      const url = isAlias ? spec.slice(6) : spec;
+      if (isAlias) await loadBankAlias(url);
+      else await loadBankSamples(url);
+      _ReflectApply(_SetAdd, loadedBanks, [spec]);
+      addedAny = true;
+      captureStrudelSoundMapBaseline(webaudio.soundMap as SuperdoughSoundMapLike, { updateBaselineOnly: true });
     }
-    const isAlias = spec.startsWith("alias:");
-    const url = isAlias ? spec.slice(6) : spec;
-    if (isAlias) await loadBankAlias(url);
-    else await loadBankSamples(url);
-    _ReflectApply(_SetAdd, loadedBanks, [spec]);
-    addedAny = true;
-    captureStrudelSoundMapBaseline(webaudio.soundMap as SuperdoughSoundMapLike, { updateBaselineOnly: true });
+  } finally {
+    evalActive = prevActive;
   }
 }
 
@@ -1270,8 +1284,25 @@ async function loadBanks(banks: string[]): Promise<void> {
 const SUSPEND_EVERY_SECONDS = 0.1;
 const endedQueue: Array<() => void> = [];
 let deferEnded = false;
+// Populated immediately after `installScopedEventListeners()` runs below so
+// `AudioScheduledSourceNode.prototype.{addEventListener,onended}` routes all
+// non-host-node and non-`"ended"` registrations through the epoch-scoped guard.
+let scopedAddEventListener: typeof EventTarget.prototype.addEventListener = _EventTargetAddEventListener;
 (() => {
   const proto = AudioScheduledSourceNode.prototype;
+  const origOnendedGet = _ObjectGetOwnPropertyDescriptor(proto, "onended")?.get;
+  const isAudioScheduledSourceNode = (node: unknown): node is AudioScheduledSourceNode => {
+    if (!node || typeof node !== "object") return false;
+    if (origOnendedGet) {
+      try {
+        _ReflectApply(origOnendedGet, node, []);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return node instanceof AudioScheduledSourceNode;
+  };
   const isHostAudioNode = (node: unknown): boolean => {
     if (!node || typeof node !== "object" || !_AudioNodeContextGet) return false;
     try {
@@ -1290,37 +1321,48 @@ let deferEnded = false;
     writable: false,
     enumerable: true,
     value(this: AudioScheduledSourceNode, type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions) {
-      if (type !== "ended" || !listener) return _ReflectApply(_EventTargetAddEventListener, this, [type, listener, options]);
+      if (!isAudioScheduledSourceNode(this) || type !== "ended" || !listener) {
+        return _ReflectApply(scopedAddEventListener, this, [type, listener, options]);
+      }
       const trustedNode = isHostAudioNode(this);
       const ownerEpoch = evalEpoch;
       const wrapped = function (this: AudioScheduledSourceNode, event: Event) {
         if (!trustedNode && (ownerEpoch !== evalEpoch || !evalActive)) return;
         defer(() => (typeof listener === "function" ? _ReflectApply(listener, this, [event]) : listener.handleEvent(event)));
       };
-      return _ReflectApply(_EventTargetAddEventListener, this, [type, wrapped, options]);
+      const addFn = trustedNode ? _EventTargetAddEventListener : scopedAddEventListener;
+      return _ReflectApply(addFn, this, [type, wrapped, options]);
     },
   });
   const handlers = new _WeakMap<
     object,
-    { fn: ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null; epoch: number; trusted: boolean }
+    { fn: ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null; epoch: number; trusted: boolean; listenerEpoch: number }
   >();
   _ObjectDefineProperty(proto, "onended", {
     configurable: false,
     enumerable: true,
     get(this: AudioScheduledSourceNode) {
+      if (!isAudioScheduledSourceNode(this)) throw new _TypeError("Illegal invocation");
       const entry = _ReflectApply(_WeakMapGet, handlers, [this]) as
-        | { fn: ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null; epoch: number; trusted: boolean }
+        | { fn: ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null; epoch: number; trusted: boolean; listenerEpoch: number }
         | undefined;
       if (!entry || (!entry.trusted && entry.epoch !== evalEpoch)) return null;
       return entry.fn ?? null;
     },
     set(this: AudioScheduledSourceNode, fn: ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null) {
-      if (!_ReflectApply(_WeakMapHas, handlers, [this])) {
-        _ReflectApply(_EventTargetAddEventListener, this, [
+      if (!isAudioScheduledSourceNode(this)) throw new _TypeError("Illegal invocation");
+      const trusted = isHostAudioNode(this);
+      const prev = _ReflectApply(_WeakMapGet, handlers, [this]) as
+        | { fn: ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null; epoch: number; trusted: boolean; listenerEpoch: number }
+        | undefined;
+      const needsListener = !prev || (!trusted && prev.listenerEpoch !== evalEpoch);
+      if (needsListener) {
+        const addFn = trusted ? _EventTargetAddEventListener : scopedAddEventListener;
+        _ReflectApply(addFn, this, [
           "ended",
           (event: Event) => {
             const entry = _ReflectApply(_WeakMapGet, handlers, [this]) as
-              | { fn: ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null; epoch: number; trusted: boolean }
+              | { fn: ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null; epoch: number; trusted: boolean; listenerEpoch: number }
               | undefined;
             if (!entry?.fn) return;
             if (!entry.trusted && (entry.epoch !== evalEpoch || !evalActive)) return;
@@ -1328,7 +1370,10 @@ let deferEnded = false;
           },
         ]);
       }
-      _ReflectApply(_WeakMapSet, handlers, [this, { fn: typeof fn === "function" ? fn : null, epoch: evalEpoch, trusted: isHostAudioNode(this) }]);
+      _ReflectApply(_WeakMapSet, handlers, [
+        this,
+        { fn: typeof fn === "function" ? fn : null, epoch: evalEpoch, trusted, listenerEpoch: evalEpoch },
+      ]);
     },
   });
 })();
@@ -1450,6 +1495,7 @@ let activeToneContext: OfflineAudioContext | null = null;
 // onended/addEventListener hooks and before lockWebAudioPrototypes() seals EventTarget.prototype.
 scopedListeners = installScopedEventListeners({
   label: "the render host",
+  pruneAddedDomNodes: true,
   allowAudioNodeEnded: (receiver) => {
     if (!receiver || typeof receiver !== "object" || !_AudioNodeContextGet) return false;
     try {
@@ -1460,6 +1506,7 @@ scopedListeners = installScopedEventListeners({
     }
   },
 });
+scopedAddEventListener = EventTarget.prototype.addEventListener;
 // Seal Web Audio constructors, prototypes, and EventTarget listener hooks after all host
 // wrappers (`installAudioAllocationGuards`, `onended`/`addEventListener`, `createReverb`) are installed.
 lockWebAudioPrototypes();
@@ -1586,6 +1633,7 @@ const MAX_OFFLINE_RENDER_POLYPHONY = 512;
 
 async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { scheduled: number; stolen: number; skipped: number }> {
   _reseed?.(o.seed);
+  evalActive = true;
   const duration = o.seconds + o.tail;
   const frames = _MathMax(1, _MathCeil(duration * o.sampleRate));
   const context = new _OfflineAudioContext(2, frames, o.sampleRate);

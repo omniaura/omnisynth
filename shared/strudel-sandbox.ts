@@ -3958,8 +3958,14 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "File",
   "TextDecoder",
   "TextEncoder",
+  "TextEncoderStream",
+  "TextDecoderStream",
   "ReadableStream",
   "ReadableStreamDefaultReader",
+  "ReadableStreamBYOBReader",
+  "WritableStream",
+  "WritableStreamDefaultWriter",
+  "TransformStream",
   "AbortController",
   "AbortSignal",
   "DOMException",
@@ -4220,6 +4226,15 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       }
     } catch {
       /* ignore non-iterable mock */
+    }
+    try {
+      const rsCtor = target.ReadableStream as (new () => { values?: () => unknown }) | undefined;
+      if (typeof rsCtor === "function") {
+        const rs = new rsCtor();
+        if (typeof rs?.values === "function") sampleIters[sampleIters.length] = rs.values();
+      }
+    } catch {
+      /* ignore non-constructible or stopped-epoch ReadableStream */
     }
     for (let i = 0; i < sampleIters.length; i++) {
       const iter = sampleIters[i];

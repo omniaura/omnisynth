@@ -43,6 +43,47 @@ export function formatComposeStrudelHeader(opts: { title: unknown; model: string
   return [`// title: ${safeTitle}`, `// omnisynth compose · Ditto Router (${safeModel})`, `// brief: ${safeBrief}`].join("\n");
 }
 
+const COMPOSED_TONE_SONG_ALLOWED_KEYS = [
+  "version",
+  "name",
+  "timestamp",
+  "bpm",
+  "timeSignature",
+  "key",
+  "scale",
+  "tracks",
+  "sections",
+  "arrangement",
+  "customPatches",
+  "masterFx",
+  "modulations",
+  "automations",
+  "macros",
+] as const;
+
+/**
+ * Strip non-Tone fields (especially executable `strudel` and Hydra `visuals` payloads) from
+ * untrusted model-generated Tone SongFile JSON before preview rendering or persisting to disk.
+ */
+export function sanitizeComposedToneSong(raw: unknown, fallbackTitle?: string): SongFile {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw as SongFile;
+  const src = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of COMPOSED_TONE_SONG_ALLOWED_KEYS) {
+    if (Object.hasOwn(src, key) && src[key] !== undefined) {
+      out[key] = src[key];
+    }
+  }
+  if (typeof out.name === "string") {
+    const safeName = sanitizeComposeHeaderField(out.name, MAX_COMPOSE_TITLE_CHARS, fallbackTitle ?? "");
+    if (safeName) out.name = safeName;
+    else delete out.name;
+  } else if (fallbackTitle !== undefined) {
+    out.name = sanitizeComposeHeaderField(fallbackTitle, MAX_COMPOSE_TITLE_CHARS, "Untitled");
+  }
+  return out as unknown as SongFile;
+}
+
 export interface ComposeOptions {
   brief: string;
   engine: "strudel" | "tone";
@@ -298,7 +339,7 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
             if (isStrudel) {
               input = { kind: "strudel" as const, code: stripDirectiveBanks(payload), source: "preview" };
             } else {
-              const song = JSON.parse(payload) as SongFile;
+              const song = sanitizeComposedToneSong(JSON.parse(payload));
               const v = validateSong(song, tone!.all);
               if (!v.ok) return JSON.stringify({ ok: false, errors: v.errors });
               input = { kind: "tone" as const, song, source: "preview" };
@@ -339,8 +380,8 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
       written = `${banks}${header}\n${stripDirectiveBanks(text).trim()}\n`;
       writeOutputFileAtomic(opts.out, written);
     } else {
-      const song = JSON.parse(text) as SongFile;
-      written = JSON.stringify({ ...song, name: song.name || title }, null, 2) + "\n";
+      const song = sanitizeComposedToneSong(JSON.parse(text), title);
+      written = JSON.stringify(song, null, 2) + "\n";
       writeOutputFileAtomic(opts.out, written);
     }
     report.out = opts.out;
@@ -391,7 +432,7 @@ export const CHECK_RENDER_SECONDS = 180;
 export async function checkSongJson(json: string, host: RenderHost, seed: number): Promise<Record<string, unknown> & { ok: boolean; errors: string[] }> {
   let song: SongFile;
   try {
-    song = JSON.parse(json) as SongFile;
+    song = sanitizeComposedToneSong(JSON.parse(json));
   } catch (error) {
     return { ok: false, errors: [`invalid JSON: ${(error as Error).message}`] };
   }

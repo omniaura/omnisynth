@@ -46,6 +46,7 @@ const _MathMin = Math.min;
 const _MathFloor = Math.floor;
 const _Function = Function;
 const _ReflectApply = Reflect.apply;
+const _ReflectDeleteProperty = Reflect.deleteProperty;
 const _requestAnimationFrame = requestAnimationFrame.bind(globalThis);
 const _performanceNow = performance.now.bind(performance);
 // Capture the native brand-checked Event `isTrusted` getter at module load (checking Event.prototype
@@ -604,17 +605,39 @@ const scope = new Proxy(_ObjectFreeze(_ObjectCreate(null)) as Record<string, unk
   ownKeys: () => [],
 });
 
+const initialOwnGlobalKeys = new _Set<PropertyKey>();
+{
+  const ownKeys = _ReflectOwnKeys(globalThis);
+  for (let i = 0; i < ownKeys.length; i++) {
+    _ReflectApply(_SetAdd, initialOwnGlobalKeys, [ownKeys[i]]);
+  }
+}
+
+function scrubUntrustedGlobals(): void {
+  const keys = _ReflectOwnKeys(globalThis);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (_ReflectApply(_SetHas, initialOwnGlobalKeys, [k]) as boolean) continue;
+    try {
+      _ReflectDeleteProperty(globalThis, k);
+    } catch {
+      /* ignore non-configurable host/browser properties */
+    }
+  }
+}
+
 function clearSketchTimers(): void {
   scopedListeners.resetEpoch();
   scopedTimers.resetEpoch();
 }
 
 function evaluate(code: string): void {
-  // Clear prior sketch timers, listeners, DOM/style/resolution mutations, and outputs first
+  // Clear prior sketch timers, listeners, DOM/style/resolution mutations, added globals, and outputs first
   // so a stale chain never keeps rendering under (or instead of) the new sketch.
   clearSketchTimers();
   resetSketch();
   restoreHydraSurface();
+  scrubUntrustedGlobals();
   if (!(_ReflectApply(_StringTrim, code, []) as string)) return;
   new _Function("__omnisynthHydraScope", `with (__omnisynthHydraScope) {\n${code}\n}`)(scope);
 }

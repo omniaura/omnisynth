@@ -508,8 +508,11 @@ test("cachedFetch enforces per-session request/byte/negative-write caps and glob
 test("renderPageCsp omits unsafe-inline by default, invokeRender blocks blob: navigation token capture, and resolveBanks redacts @ in passwords", async () => {
   const defaultCsp = renderPageCsp();
   assert.doesNotMatch(defaultCsp, /script-src[^;]*'unsafe-inline'/, "Playwright renderPageCsp must omit 'unsafe-inline' from script-src");
-  const inlineCsp = renderPageCsp([], { allowInlineScript: true });
-  assert.match(inlineCsp, /script-src[^;]*'unsafe-inline'/, "headScript inline mode may opt into 'unsafe-inline'");
+  const nonceCsp = renderPageCsp([], { scriptNonce: "ABCDEFGHIJKLMNOPQRSTUV==" });
+  assert.doesNotMatch(nonceCsp, /script-src[^;]*'unsafe-inline'/, "nonce renderPageCsp must never emit 'unsafe-inline' in script-src");
+  assert.match(nonceCsp, /script-src[^;]*'nonce-ABCDEFGHIJKLMNOPQRSTUV=='/, "nonce renderPageCsp must allow only the per-server nonce");
+  const badNonceCsp = renderPageCsp([], { scriptNonce: "bad' ; script-src *" });
+  assert.doesNotMatch(badNonceCsp, /nonce-/, "renderPageCsp must reject malformed scriptNonce values");
 
   // invokeRender rejects missing/revoked tokens and rejects pages that navigated to a blob: URL before invoking page.evaluate().
   const origin = "http://127.0.0.1:45678";

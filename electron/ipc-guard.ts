@@ -1076,6 +1076,29 @@ function canonicalizePathOrAncestor(targetPath: string): string {
 }
 
 /**
+ * Compute the OS account's canonical default `userData` directory from `resolveTrustedUserHome()`
+ * (`os.userInfo().homedir`) so caller-spoofed `XDG_CONFIG_HOME` / `HOME` (Linux) cannot redirect
+ * `defaultUserData`, bypass `isDisposableQaProfileDir()`, or split `requestSingleInstanceLock()`.
+ */
+export function resolveTrustedDefaultUserDataDir(opts: {
+  platform?: NodeJS.Platform;
+  trustedHome?: string;
+  appDataPath: string;
+  appName?: string;
+}): string {
+  const platform = opts.platform ?? process.platform;
+  const appName = opts.appName ?? "OmniSynth";
+  const home = opts.trustedHome ?? resolveTrustedUserHome();
+  if (platform === "darwin") {
+    return join(home, "Library", "Application Support", appName);
+  }
+  if (platform === "linux") {
+    return join(home, ".config", appName);
+  }
+  return join(opts.appDataPath, appName);
+}
+
+/**
  * Validate that `OMNISYNTH_QA_USER_DATA_DIR` refers to a genuinely disposable profile directory
  * (never the default OS `userData` directory or an ancestor/descendant of it — including through
  * symlinks on existing ancestors of a not-yet-created path — and never a profile that already
@@ -1083,23 +1106,28 @@ function canonicalizePathOrAncestor(targetPath: string): string {
  */
 export function isDisposableQaProfileDir(
   rawQaDir: unknown,
-  defaultUserDataDir: string,
+  defaultUserDataDir: string | readonly string[],
   opts: { resolveReal?: (p: string) => string; hasSecretsFile?: (dir: string) => boolean } = {},
 ): boolean {
   if (typeof rawQaDir !== "string" || !rawQaDir.trim() || /[\u0000-\u001f\u007f]/.test(rawQaDir)) return false;
-  if (!defaultUserDataDir || !defaultUserDataDir.trim()) return false;
+  const defaultDirs = (Array.isArray(defaultUserDataDir) ? defaultUserDataDir : [defaultUserDataDir]).filter(
+    (d): d is string => typeof d === "string" && d.trim().length > 0,
+  );
+  if (defaultDirs.length === 0) return false;
   const resolveReal = opts.resolveReal ?? canonicalizePathOrAncestor;
   const qaResolved = resolve(rawQaDir.trim());
-  const defaultResolved = resolve(defaultUserDataDir.trim());
   const qaReal = resolveReal(qaResolved);
-  const defaultReal = resolveReal(defaultResolved);
-  if (
-    isInsideDir(qaResolved, defaultResolved) ||
-    isInsideDir(defaultResolved, qaResolved) ||
-    isInsideDir(qaReal, defaultReal) ||
-    isInsideDir(defaultReal, qaReal)
-  ) {
-    return false;
+  for (const dir of defaultDirs) {
+    const defaultResolved = resolve(dir.trim());
+    const defaultReal = resolveReal(defaultResolved);
+    if (
+      isInsideDir(qaResolved, defaultResolved) ||
+      isInsideDir(defaultResolved, qaResolved) ||
+      isInsideDir(qaReal, defaultReal) ||
+      isInsideDir(defaultReal, qaReal)
+    ) {
+      return false;
+    }
   }
   const hasSecrets = opts.hasSecretsFile ?? ((dir: string) => existsSync(resolve(dir, "secrets.json")));
   if (hasSecrets(qaResolved) || (qaReal !== qaResolved && hasSecrets(qaReal))) return false;
@@ -1146,6 +1174,21 @@ export function isLaunchServicesManagedProcess(opts: {
   const platform = opts.platform ?? process.platform;
   const ppid = opts.ppid ?? process.ppid;
   return platform === "darwin" && ppid === 1;
+}
+
+/**
+ * Refuse packaged bundled-CLI mode (`--omnisynth-cli`) when launched under macOS LaunchServices
+ * (`ppid === 1`, e.g. `open -n -a OmniSynth.app --args --omnisynth-cli ...`), where macOS
+ * assigns TCC Files & Folders responsibility to `OmniSynth.app` rather than the calling process.
+ * Legitimate CLI usage invokes `Contents/Resources/bin/omnisynth` directly (`ppid > 1`).
+ */
+export function isBlockedPackagedCliLaunch(opts: {
+  isPackaged: boolean;
+  cliMode: boolean;
+  platform?: NodeJS.Platform;
+  ppid?: number;
+}): boolean {
+  return opts.isPackaged && opts.cliMode && isLaunchServicesManagedProcess(opts);
 }
 
 /**
@@ -2104,6 +2147,7 @@ export const FATAL_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   "gpu-launcher",
   "utility-cmd-prefix",
   "renderer-cmd-prefix",
+  "zygote-cmd-prefix",
   "browser-subprocess-path",
   "ppapi-plugin-launcher",
   "nacl-loader-cmd-prefix",
@@ -2111,6 +2155,9 @@ export const FATAL_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   "load-extension",
   "disable-extensions-except",
   "no-sandbox",
+  "single-process",
+  "in-process-gpu",
+  "no-zygote",
   "disable-gpu-sandbox",
   "disable-setuid-sandbox",
   "disable-namespace-sandbox",
@@ -2120,6 +2167,15 @@ export const FATAL_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   "allow-universal-access-from-files",
   "unsafely-treat-insecure-origin-as-secure",
   "allow-running-insecure-content",
+  "ssl-key-log-file",
+  "trace-startup",
+  "trace-startup-file",
+  "trace-to-file",
+  "trace-config-file",
+  "crash-dumps-dir",
+  "remote-debugging-pipe",
+  "remote-debugging-address",
+  "auto-open-devtools-for-tabs",
 ];
 
 /**
@@ -2129,7 +2185,6 @@ export const FATAL_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
 export const DANGEROUS_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   ...FATAL_PACKAGED_CHROMIUM_SWITCHES,
   "remote-debugging-port",
-  "remote-debugging-pipe",
   "remote-allow-origins",
   "user-data-dir",
   "disk-cache-dir",
@@ -2143,6 +2198,43 @@ export const DANGEROUS_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   "log-file",
   "log-net-log",
   "enable-logging",
+];
+
+/**
+ * Environment variables that downgrade Node TLS verification, inject untrusted CAs before JS
+ * runs, force Node `fetch()` through an attacker-supplied proxy (`NODE_USE_ENV_PROXY`), or dump
+ * Chromium TLS session keys to an attacker-chosen path (`SSLKEYLOGFILE`).
+ * Packaged and bundled-CLI launches fail closed (`app.exit(1)`) if any are active.
+ */
+export function findFatalPackagedEnvVars(
+  env: Readonly<Record<string, string | undefined>>,
+): string[] {
+  const found: string[] = [];
+  if (typeof env.NODE_TLS_REJECT_UNAUTHORIZED === "string" && env.NODE_TLS_REJECT_UNAUTHORIZED.trim() === "0") {
+    found.push("NODE_TLS_REJECT_UNAUTHORIZED");
+  }
+  if (typeof env.NODE_EXTRA_CA_CERTS === "string" && env.NODE_EXTRA_CA_CERTS.trim().length > 0) {
+    found.push("NODE_EXTRA_CA_CERTS");
+  }
+  if (
+    typeof env.NODE_USE_ENV_PROXY === "string" &&
+    env.NODE_USE_ENV_PROXY.trim().length > 0 &&
+    env.NODE_USE_ENV_PROXY.trim() !== "0"
+  ) {
+    found.push("NODE_USE_ENV_PROXY");
+  }
+  if (typeof env.SSLKEYLOGFILE === "string" && env.SSLKEYLOGFILE.trim().length > 0) {
+    found.push("SSLKEYLOGFILE");
+  }
+  return found;
+}
+
+/** Auxiliary Chromium/Electron logging and ASAR-bypass env vars scrubbed on packaged/CLI startup. */
+export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
+  "CHROME_LOG_FILE",
+  "ELECTRON_ENABLE_LOGGING",
+  "ELECTRON_LOG_FILE",
+  "ELECTRON_NO_ASAR",
 ];
 
 const FATAL_PACKAGED_SWITCH_SET = new Set(FATAL_PACKAGED_CHROMIUM_SWITCHES);

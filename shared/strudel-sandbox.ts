@@ -1662,11 +1662,51 @@ function sanitizeChannels(raw: unknown): number | number[] | undefined {
   return undefined;
 }
 
+/** Maximum active FM modulation edges (`fmi*`) permitted per hap in Superdough's 8x8 FM matrix. */
+export const MAX_STRUDEL_FM_MATRIX_EDGES = 8;
+
+const ALLOWED_STRUDEL_FM_WAVES = new _Set<string>([
+  "sine",
+  "triangle",
+  "sawtooth",
+  "square",
+  "white",
+  "pink",
+  "brown",
+]);
+
+const STRUDEL_FM_SUFFIXES: readonly string[] = ["", "2", "3", "4", "5", "6", "7", "8"];
+
+const STRUDEL_FM_EDGE_KEYS: readonly string[] = (() => {
+  const keys: string[] = [];
+  // Prioritize standard serial FM chain (fmi, fmi2..fmi8) before cross-matrix edges (fmi10..fmi88).
+  for (let i = 1; i <= 8; i++) {
+    keys[keys.length] = i === 1 ? "fmi" : `fmi${i}`;
+  }
+  for (let i = 1; i <= 8; i++) {
+    for (let j = 0; j <= 8; j++) {
+      if (i === j + 1) continue;
+      keys[keys.length] = `fmi${i}${j}`;
+    }
+  }
+  return keys;
+})();
+
+export interface StrudelVoiceAdmissionHooks {
+  onHandle?: (handle: unknown) => void;
+  onDone?: () => void;
+}
+
 export interface SanitizeStrudelHapOptions {
   /** Allow `analyze: 1` for the desktop Strudel frame's built-in level meter; all other analyser IDs are stripped. */
   allowMeterAnalyze?: boolean;
   /** Optional `soundMap` accessor used to reject prototype-inherited `s`/`ir` lookups as defense-in-depth. */
   getSoundMap?: () => SuperdoughSoundMapLike | null | undefined;
+  /**
+   * Optional trusted callback invoked synchronously before Superdough `onTrigger`.
+   * Returning `false` skips the voice; returning lifecycle hooks binds handle/completion callbacks to that exact trigger.
+   */
+  beforeVoiceTrigger?: (t: unknown, val: unknown, soundName: string) => boolean | StrudelVoiceAdmissionHooks | void;
   /** Optional trusted callback notified with genuine voice handles returned by Superdough `onTrigger` calls. */
   onVoiceHandle?: (handle: unknown) => void;
 }
@@ -1980,6 +2020,49 @@ export function sanitizeStrudelHapValue(
   }
   if (effectiveSound && _ReflectApply(_SetHas, ZZFX_SOUNDS, [effectiveSound])) {
     clampZzfxControlTimings(out);
+  }
+  // Bound Superdough's 8x8 FM matrix (`applyFM`) so a single hap cannot instantiate up to 304
+  // Oscillator/Gain nodes + 144 `ended` listeners or spawn `crackle` worklets via `fmwave*`.
+  let activeFmEdges = 0;
+  for (let i = 0; i < STRUDEL_FM_EDGE_KEYS.length; i++) {
+    const fmKey = STRUDEL_FM_EDGE_KEYS[i];
+    if (!_ObjectHasOwn(out, fmKey)) continue;
+    const rawAmt = out[fmKey];
+    if (rawAmt === undefined || rawAmt === null) {
+      deleteAndShadow(out, fmKey);
+      continue;
+    }
+    const amt = _Number(rawAmt);
+    if (!_isFinite(amt) || amt === 0 || activeFmEdges >= MAX_STRUDEL_FM_MATRIX_EDGES) {
+      deleteAndShadow(out, fmKey);
+      continue;
+    }
+    out[fmKey] = _MathMax(-1000, _MathMin(1000, amt));
+    activeFmEdges++;
+  }
+  for (let i = 0; i < STRUDEL_FM_SUFFIXES.length; i++) {
+    const sfx = STRUDEL_FM_SUFFIXES[i];
+    const hKey = `fmh${sfx}`;
+    if (_ObjectHasOwn(out, hKey) && out[hKey] !== undefined) {
+      out[hKey] = clampFinite(out[hKey], 0, 1000, 1);
+    }
+    const waveKey = `fmwave${sfx}`;
+    if (_ObjectHasOwn(out, waveKey) && out[waveKey] !== undefined) {
+      const w = out[waveKey];
+      if (typeof w !== "string" || !(_ReflectApply(_SetHas, ALLOWED_STRUDEL_FM_WAVES, [w]) as boolean)) {
+        deleteAndShadow(out, waveKey);
+      }
+    }
+    for (const envPart of ["attack", "decay", "release"] as const) {
+      const eKey = `fm${envPart}${sfx}`;
+      if (_ObjectHasOwn(out, eKey) && out[eKey] !== undefined) {
+        out[eKey] = clampFinite(out[eKey], 0, MAX_STRUDEL_VOICE_DURATION_SECONDS, 0);
+      }
+    }
+    const susKey = `fmsustain${sfx}`;
+    if (_ObjectHasOwn(out, susKey) && out[susKey] !== undefined) {
+      out[susKey] = clampFinite(out[susKey], 0, 1, 1);
+    }
   }
   // Shadow sensitive control keys that are absent from `out` if inherited from a poisoned prototype.
   for (let i = 0; i < SHADOWED_STRUDEL_CONTROL_KEYS.length; i++) {
@@ -2355,7 +2438,9 @@ function sanitizeSoundMapEntry(
       return { skip: true };
     }
   }
-  const wantVoiceCapture = typeof getHapOptions()?.onVoiceHandle === "function";
+  const curHapOpts = getHapOptions();
+  const wantVoiceCapture =
+    typeof curHapOpts?.onVoiceHandle === "function" || typeof curHapOpts?.beforeVoiceTrigger === "function";
   const isSampleEntry = Boolean(entryData && typeof entryData === "object" && entryData.samples !== undefined);
   const needsTriggerWrap =
     entry &&
@@ -2404,21 +2489,64 @@ function sanitizeSoundMapEntry(
           val && typeof val === "object"
             ? sanitizeStrudelHapValue(val as Record<string, unknown>, lower, curOpts)
             : val;
-        const res = _ReflectApply(orig, this, [t, safeVal, onended, cps]);
-        const onHandle = curOpts?.onVoiceHandle;
-        if ((onHandle || isSampleEntry) && res) {
-          if (typeof (res as PromiseLike<unknown>).then === "function") {
-            return _ReflectApply(_PromiseThen, res as Promise<unknown>, [
-              (h: unknown) => {
-                capSampleHandleStop(h, t, safeVal);
-                if (onHandle && h && typeof h === "object") onHandle(h);
-                return h;
-              },
-            ]);
-          }
-          capSampleHandleStop(res, t, safeVal);
-          if (onHandle && typeof res === "object") onHandle(res);
+        const beforeTrigger = curOpts?.beforeVoiceTrigger;
+        const admission = beforeTrigger ? beforeTrigger(t, safeVal, lower) : undefined;
+        if (admission === false) {
+          return undefined;
         }
+        const hooks =
+          admission && typeof admission === "object" ? (admission as StrudelVoiceAdmissionHooks) : undefined;
+        let doneCalled = false;
+        const finishAdmission = () => {
+          if (doneCalled) return;
+          doneCalled = true;
+          try {
+            hooks?.onDone?.();
+          } catch {
+            /* ignore */
+          }
+        };
+        const wrappedOnEnded =
+          hooks?.onDone && typeof onended === "function"
+            ? function (this: unknown, ...args: unknown[]) {
+                finishAdmission();
+                return _ReflectApply(onended as (...a: unknown[]) => unknown, this, args);
+              }
+            : onended;
+        let res: unknown;
+        try {
+          res = _ReflectApply(orig, this, [t, safeVal, wrappedOnEnded, cps]);
+        } catch (err) {
+          finishAdmission();
+          throw err;
+        }
+        const onHandle = curOpts?.onVoiceHandle;
+        const onAdmissionHandle = hooks?.onHandle;
+        if (res && typeof (res as PromiseLike<unknown>).then === "function") {
+          return _ReflectApply(_PromiseThen, res as Promise<unknown>, [
+            (h: unknown) => {
+              if (!h || typeof h !== "object") {
+                finishAdmission();
+                return h;
+              }
+              capSampleHandleStop(h, t, safeVal);
+              if (onAdmissionHandle) onAdmissionHandle(h);
+              if (onHandle) onHandle(h);
+              return h;
+            },
+            (err: unknown) => {
+              finishAdmission();
+              throw err;
+            },
+          ]);
+        }
+        if (!res || typeof res !== "object") {
+          finishAdmission();
+          return res;
+        }
+        capSampleHandleStop(res, t, safeVal);
+        if (onAdmissionHandle) onAdmissionHandle(res);
+        if (onHandle) onHandle(res);
         return res;
       };
       _ReflectApply(_WeakSetAdd, wrappedSoundTriggers, [wrapped]);
@@ -2620,11 +2748,12 @@ export function hardenSuperdoughSoundMap(
       });
     }
   } else if (hapOptions !== undefined) {
-    // Merge defensively so subsequent bank-load calls without `onVoiceHandle` cannot
-    // clobber an already-registered trusted voice-handle callback (polyphony enforcement).
+    // Merge defensively so subsequent bank-load calls without `onVoiceHandle` / `beforeVoiceTrigger`
+    // cannot clobber already-registered trusted polyphony hooks.
     state.hapOptions = {
       ...state.hapOptions,
       ...hapOptions,
+      beforeVoiceTrigger: hapOptions.beforeVoiceTrigger ?? state.hapOptions?.beforeVoiceTrigger,
       onVoiceHandle: hapOptions.onVoiceHandle ?? state.hapOptions?.onVoiceHandle,
     };
   }

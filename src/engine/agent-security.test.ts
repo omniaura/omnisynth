@@ -560,4 +560,23 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     assert.equal(msgs.at(-1)?.role, "user");
     assert.equal(msgs.at(-1)?.content, "Tighten the hi-hats");
   });
+
+  test("Pass 50: external orchestrate jobs withhold saved-song tools alongside private conversation history", async () => {
+    const { EXTERNAL_JOB_BLOCKED_TOOLS, orchestrateToolsForSession, buildOrchestrateMessages } = await import("../agent/orchestrate");
+    for (const blocked of ["search_conversation_history", "read_conversation_turn", "list_songs", "load_song", "save_song"]) {
+      assert.ok(EXTERNAL_JOB_BLOCKED_TOOLS.has(blocked), `Expected ${blocked} in EXTERNAL_JOB_BLOCKED_TOOLS`);
+    }
+    const externalNames = new Set(orchestrateToolsForSession(false).map((t) => t.function.name));
+    for (const blocked of EXTERNAL_JOB_BLOCKED_TOOLS) {
+      assert.equal(externalNames.has(blocked), false, `External jobs must not expose ${blocked}`);
+    }
+    assert.equal(externalNames.has("open_feedback"), false, "External jobs must not expose open_feedback");
+    assert.ok(externalNames.has("get_state"), "External jobs retain current-song tools");
+    const localNames = new Set(orchestrateToolsForSession(true).map((t) => t.function.name));
+    for (const tool of ["list_songs", "load_song", "save_song", "search_conversation_history", "read_conversation_turn"]) {
+      assert.ok(localNames.has(tool), `Local interactive chat must retain ${tool}`);
+    }
+    const extMsgs = buildOrchestrateMessages(null, "Make a beat", [], false);
+    assert.match(String(extMsgs[0].content), /private local chat history and saved songs are unavailable/);
+  });
 });

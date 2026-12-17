@@ -15281,6 +15281,8 @@ test("Pass 54: <script>/SVG <view> blocking, FontFaceSet/ReadableStream.from epo
         };
       },
     });
+    assert.equal(preResetStream.constructor, target.ReadableStream, "ReadableStream.from must not leak unwrapped constructor");
+    assert.equal(Object.getOwnPropertyDescriptor(preResetStream, "constructor"), undefined);
     epoch = 3;
     const preResetFirst = await preResetStream.getReader().read();
     assert.equal(preResetFirst.done, true, "ReadableStream.from must close when epoch resets before pull");

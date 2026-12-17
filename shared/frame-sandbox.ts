@@ -3682,9 +3682,13 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
       if (proto) {
         const cDesc = _ObjectGetOwnPropertyDescriptor(proto, "constructor");
         if (!cDesc || cDesc.configurable !== false) {
+          // Use a non-configurable accessor (no-op setter) instead of a read-only data property:
+          // Node 22's `createReadableStream` executes `stream.constructor = ReadableStream` in
+          // strict mode, which throws on a non-writable prototype property and would leak the
+          // unwrapped constructor onto `stream` if `writable: true` were used.
           _ObjectDefineProperty(proto, "constructor", {
-            value: WrappedCtor,
-            writable: false,
+            get: () => WrappedCtor,
+            set: () => {},
             configurable: false,
             enumerable: false,
           });

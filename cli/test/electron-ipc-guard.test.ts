@@ -15269,25 +15269,44 @@ test("Pass 54: <script>/SVG <view> blocking, FontFaceSet/ReadableStream.from epo
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(readySettled, false, "Stale FontFaceSet.ready must not settle after epoch reset");
 
-    // C. ReadableStream.from stops invoking asyncIterator.next after epoch reset.
-    let nextCalls = 0;
-    const stream = target.ReadableStream.from({
+    // C. ReadableStream.from stops invoking asyncIterator.next and suppresses in-flight chunks after epoch reset.
+    let staleNextCalls = 0;
+    const preResetStream = target.ReadableStream.from({
       [Symbol.asyncIterator]() {
         return {
           async next() {
-            nextCalls++;
-            return { value: nextCalls, done: false };
+            staleNextCalls++;
+            return { value: staleNextCalls, done: false };
           },
         };
       },
     });
-    const reader = stream.getReader();
-    const first = await reader.read();
-    assert.equal(first.value, 1);
     epoch = 3;
-    const second = await reader.read();
-    assert.equal(second.done, true);
-    assert.equal(nextCalls, 1, "ReadableStream.from iterator must not advance after epoch reset");
+    const preResetFirst = await preResetStream.getReader().read();
+    assert.equal(preResetFirst.done, true, "ReadableStream.from must close when epoch resets before pull");
+    assert.equal(staleNextCalls, 0, "ReadableStream.from must not invoke next() after epoch reset");
+
+    let inflightCalls = 0;
+    let resolveInflight;
+    const inflightStream = target.ReadableStream.from({
+      [Symbol.asyncIterator]() {
+        return {
+          next() {
+            inflightCalls++;
+            return new Promise((r) => { resolveInflight = r; });
+          },
+        };
+      },
+    });
+    const inflightReader = inflightStream.getReader();
+    const pendingRead = inflightReader.read();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(inflightCalls, 1);
+    epoch = 4;
+    resolveInflight({ value: "stale-chunk", done: false });
+    const afterReset = await pendingRead;
+    assert.equal(afterReset.done, true, "ReadableStream.from must suppress in-flight chunk after epoch reset");
+    assert.equal(inflightCalls, 1, "ReadableStream.from must not advance iterator after epoch reset");
     active = false;
     assert.throws(() => target.ReadableStream.from([1, 2]), /stopped/i);
     console.log("PASS54_RUNTIME_OK");

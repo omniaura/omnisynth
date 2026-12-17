@@ -550,7 +550,7 @@ mod tests {
             std::process::id()
         ));
         let dir = base.join("profile");
-        let (_engine, control) = crate::engine::Engine::new(48000);
+        let (mut engine, control) = crate::engine::Engine::new(48000);
         let bridge = Bridge::start(control, &dir).unwrap();
         assert!(bridge.path.exists());
         #[cfg(unix)]
@@ -576,7 +576,7 @@ mod tests {
             std::process::id()
         ));
         let dir = base.join("profile");
-        let (_engine, control) = crate::engine::Engine::new(48000);
+        let (mut engine, control) = crate::engine::Engine::new(48000);
         let bridge = Bridge::start(control, &dir).unwrap();
         let discovery: Value =
             serde_json::from_str(&fs::read_to_string(&bridge.path).unwrap()).unwrap();
@@ -620,8 +620,18 @@ mod tests {
             )
             .as_bytes(),
         );
-        thread::sleep(Duration::from_millis(50));
-        assert!(!_engine.meter().snapshot().playing);
+        let _ = stalled.set_read_timeout(Some(Duration::from_secs(1)));
+        let mut stalled_buf = [0_u8; 1024];
+        if let Ok(sn) = stalled.read(&mut stalled_buf) {
+            let stalled_resp = std::str::from_utf8(&stalled_buf[..sn]).unwrap_or("");
+            assert!(
+                !stalled_resp.starts_with("HTTP/1.1 200 "),
+                "post-shutdown request unexpectedly succeeded: {stalled_resp}"
+            );
+        }
+        engine.render(&mut [0.0; 2]);
+        assert!(!engine.meter().snapshot().playing);
+        assert_eq!(engine.meter().snapshot().applied_revision, 0);
         drop(stalled);
         let _ = fs::remove_dir_all(&base);
     }

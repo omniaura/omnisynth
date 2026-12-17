@@ -39,6 +39,7 @@ const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _Proxy = Proxy;
 const _ReflectApply = Reflect.apply;
 const _ReflectConstruct = Reflect.construct;
+const _ReflectDeleteProperty = Reflect.deleteProperty;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringLastIndexOf = String.prototype.lastIndexOf;
 const _StringSlice = String.prototype.slice;
@@ -57,6 +58,53 @@ const _WeakSetHas = WeakSet.prototype.has;
 const _ArrayIsArray = Array.isArray;
 const _Promise = Promise;
 const _PromiseThen = Promise.prototype.then;
+
+/**
+ * Invoke native `Promise.prototype.then` while temporarily shadowing own `constructor: undefined`
+ * so ECMA-262 `SpeciesConstructor(promise, %Promise%)` returns `%Promise%` directly without
+ * reading `Promise[Symbol.species]` or `Promise.prototype.constructor`.
+ */
+function safePromiseThen<T, R1 = T, R2 = never>(
+  promise: PromiseLike<T>,
+  onFulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null,
+  onRejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null,
+): Promise<R1 | R2> {
+  let shadowed = false;
+  let prevDesc: PropertyDescriptor | undefined;
+  let hadOwn = false;
+  try {
+    if (promise && typeof promise === "object") {
+      prevDesc = _ObjectGetOwnPropertyDescriptor(promise, "constructor");
+      hadOwn = prevDesc !== undefined;
+      if (!prevDesc || prevDesc.configurable !== false) {
+        try {
+          _ObjectDefineProperty(promise, "constructor", {
+            value: undefined,
+            configurable: true,
+            writable: true,
+            enumerable: false,
+          });
+          shadowed = true;
+        } catch {
+          /* non-extensible promise */
+        }
+      }
+    }
+    return _ReflectApply(_PromiseThen, promise, [onFulfilled, onRejected]) as Promise<R1 | R2>;
+  } finally {
+    if (shadowed) {
+      try {
+        if (hadOwn && prevDesc) {
+          _ObjectDefineProperty(promise, "constructor", prevDesc);
+        } else {
+          _ReflectDeleteProperty(promise, "constructor");
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
 const _URL = typeof URL === "function" ? URL : undefined;
 
 // Capture Animation / RemotePlayback prototypes & methods at module load (before
@@ -3447,7 +3495,8 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
           return result;
         }
         return new _Promise<unknown>((resolve, reject) => {
-          _ReflectApply(_PromiseThen, result as Promise<unknown>, [
+          safePromiseThen(
+            result as Promise<unknown>,
             (val: unknown) => {
               if (!isCurrent(ownerEpoch)) return;
               resolve(val);
@@ -3456,7 +3505,7 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
               if (!isCurrent(ownerEpoch)) return;
               reject(err);
             },
-          ]);
+          );
         });
       },
     });
@@ -3547,7 +3596,8 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
           return result;
         }
         return new _Promise<unknown>((resolve, reject) => {
-          _ReflectApply(_PromiseThen, result as Promise<unknown>, [
+          safePromiseThen(
+            result as Promise<unknown>,
             (val: unknown) => {
               if (!isCurrent(ownerEpoch)) return;
               resolve(val);
@@ -3556,7 +3606,7 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
               if (!isCurrent(ownerEpoch)) return;
               reject(err);
             },
-          ]);
+          );
         });
       },
     });
@@ -3586,6 +3636,47 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
     wrapAsyncGetter(WriterCtor.prototype, "ready");
     wrapAsyncGetter(WriterCtor.prototype, "closed");
   }
+  const wrappedAsyncIterProtos = new _WeakSet<object>();
+  const wrapStreamAsyncIteratorProto = (iterProto: object | null | undefined): void => {
+    if (!iterProto || typeof iterProto !== "object") return;
+    if (_ReflectApply(_WeakSetHas, wrappedAsyncIterProtos, [iterProto]) as boolean) return;
+    let wrappedAny = false;
+    for (const methodName of ["next", "return"] as const) {
+      const mDesc = _ObjectGetOwnPropertyDescriptor(iterProto, methodName);
+      if (!mDesc || typeof mDesc.value !== "function" || mDesc.configurable === false) continue;
+      const origProtoFn = mDesc.value as (...a: unknown[]) => Promise<IteratorResult<unknown>>;
+      _ObjectDefineProperty(iterProto, methodName, {
+        configurable: false,
+        writable: false,
+        enumerable: mDesc.enumerable ?? false,
+        value(this: unknown, ...stepArgs: unknown[]) {
+          if (isActive && !isActive()) return new _Promise<IteratorResult<unknown>>(() => {});
+          const ownerEpoch = getEpoch();
+          const p = _ReflectApply(origProtoFn, this, stepArgs);
+          if (!p || (typeof p !== "object" && typeof p !== "function") || typeof (p as Promise<unknown>).then !== "function") {
+            return p;
+          }
+          return new _Promise<IteratorResult<unknown>>((resolve, reject) => {
+            safePromiseThen(
+              p,
+              (val: IteratorResult<unknown>) => {
+                if (!isCurrent(ownerEpoch)) return;
+                resolve(val);
+              },
+              (err: unknown) => {
+                if (!isCurrent(ownerEpoch)) return;
+                reject(err);
+              },
+            );
+          });
+        },
+      });
+      wrappedAny = true;
+    }
+    if (wrappedAny) {
+      _ReflectApply(_WeakSetAdd, wrappedAsyncIterProtos, [iterProto]);
+    }
+  };
   const wrapStreamAsyncIteratorFactory = (proto: object, key: string | symbol): void => {
     const iterDesc = _ObjectGetOwnPropertyDescriptor(proto, key);
     if (!iterDesc || typeof iterDesc.value !== "function" || iterDesc.configurable === false) return;
@@ -3597,7 +3688,17 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
       value(this: ReadableStream, ...args: unknown[]) {
         const iter = _ReflectApply(origFactory, this, args) as AsyncIterator<unknown>;
         if (iter && typeof iter === "object") {
+          const iterProto = _ObjectGetPrototypeOf(iter);
+          if (iterProto && iterProto !== Object.prototype) {
+            wrapStreamAsyncIteratorProto(iterProto);
+          }
           for (const methodName of ["next", "return"] as const) {
+            const ownDesc = _ObjectGetOwnPropertyDescriptor(iter, methodName);
+            // If the prototype already provides our locked epoch-gated wrapper and `iter` has no
+            // own override, no own property is needed; otherwise wrap own methods too.
+            if (!ownDesc && iterProto && (_ReflectApply(_WeakSetHas, wrappedAsyncIterProtos, [iterProto]) as boolean)) {
+              continue;
+            }
             const origFn = (iter as unknown as Record<string, unknown>)[methodName];
             if (typeof origFn !== "function") continue;
             _ObjectDefineProperty(iter, methodName, {
@@ -3609,7 +3710,8 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
                 const ownerEpoch = getEpoch();
                 const p = _ReflectApply(origFn as (...a: unknown[]) => Promise<IteratorResult<unknown>>, iter, stepArgs);
                 return new _Promise<IteratorResult<unknown>>((resolve, reject) => {
-                  _ReflectApply(_PromiseThen, p, [
+                  safePromiseThen(
+                    p,
                     (val: IteratorResult<unknown>) => {
                       if (!isCurrent(ownerEpoch)) return;
                       resolve(val);
@@ -3618,7 +3720,7 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
                       if (!isCurrent(ownerEpoch)) return;
                       reject(err);
                     },
-                  ]);
+                  );
                 });
               },
             });
@@ -3723,7 +3825,32 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
       /* ignore */
     }
   };
-  const ReadableStreamCtor = target.ReadableStream as ({ prototype?: object; from?: unknown } & Record<string, unknown>) | undefined;
+  const ReadableStreamCtor = target.ReadableStream as (
+    (new () => { values?: () => unknown; [_SymbolAsyncIterator]?: () => unknown }) &
+    { prototype?: object; from?: unknown } &
+    Record<string, unknown>
+  ) | undefined;
+  if (typeof ReadableStreamCtor === "function") {
+    // Proactively obtain and lock `%ReadableStreamAsyncIteratorPrototype%.{next,return}` before
+    // untrusted code can extract raw prototype methods via `Object.getPrototypeOf(stream.values()).next`.
+    try {
+      const probeStream = new ReadableStreamCtor();
+      const probeIter =
+        typeof probeStream.values === "function"
+          ? probeStream.values()
+          : typeof probeStream[_SymbolAsyncIterator] === "function"
+            ? probeStream[_SymbolAsyncIterator]()
+            : null;
+      if (probeIter && typeof probeIter === "object") {
+        const probeProto = _ObjectGetPrototypeOf(probeIter);
+        if (probeProto && probeProto !== Object.prototype) {
+          wrapStreamAsyncIteratorProto(probeProto);
+        }
+      }
+    } catch {
+      /* ignore non-constructible mock */
+    }
+  }
   if (ReadableStreamCtor?.prototype) {
     wrapStreamAsyncIteratorFactory(ReadableStreamCtor.prototype, _SymbolAsyncIterator);
     wrapStreamAsyncIteratorFactory(ReadableStreamCtor.prototype, "values");
@@ -3750,7 +3877,8 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
               if (!isAsync || !res || (typeof res !== "object" && typeof res !== "function")) return res;
               if (typeof (res as Promise<unknown>).then !== "function") return res;
               return new _Promise<unknown>((resolve, reject) => {
-                _ReflectApply(_PromiseThen, res as Promise<unknown>, [
+                safePromiseThen(
+                  res as Promise<unknown>,
                   (val: unknown) => {
                     if (!isCurrent(ownerEpoch)) {
                       resolve({ value: undefined, done: true });
@@ -3765,7 +3893,7 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
                     }
                     reject(err);
                   },
-                ]);
+                );
               });
             };
           }
@@ -3808,6 +3936,11 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
                   return it && typeof it === "object" ? wrapIterObj(it, ownerEpoch, false) : it;
                 },
               };
+            } else {
+              // Fail closed instead of passing the raw object to native `origFrom`: a stateful
+              // `[Symbol.asyncIterator]` / `[Symbol.iterator]` getter could return `undefined` on
+              // the first read and a raw unwrapped iterator factory on native `origFrom`'s second read.
+              throw new _TypeError("ReadableStream.from requires an iterable or async iterable.");
             }
           }
           return _ReflectApply(origFrom, this === target.ReadableStream ? ReadableStreamCtor : this, [wrappedIterable]);

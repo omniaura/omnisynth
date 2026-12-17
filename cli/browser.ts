@@ -80,21 +80,24 @@ export function sanitizedBrowserEnv(base: NodeJS.ProcessEnv = process.env): Reco
 }
 
 /** Build the Content-Security-Policy for the headless render page (no ws:/wss:, no frames/objects, https + explicit --samples http origins only). */
-export function renderPageCsp(allowHttpOrigins: string[] = [], opts: { allowInlineScript?: boolean } = {}): string {
+export function renderPageCsp(allowHttpOrigins: string[] = [], opts: { scriptNonce?: string } = {}): string {
   const extraHttp = allowHttpOrigins.filter((o) => /^http:\/\/[^\s;,'"<>]+$/i.test(o)).join(" ");
   const net = ["'self'", "https:", ...(extraHttp ? [extraHttp] : []), "data:", "blob:"].join(" ");
-  const scriptSrc = opts.allowInlineScript ? "'self' 'unsafe-inline' 'unsafe-eval' blob:" : "'self' 'unsafe-eval' blob:";
+  const nonceToken =
+    opts.scriptNonce && /^[A-Za-z0-9+/=_-]{16,128}$/.test(opts.scriptNonce) ? `'nonce-${opts.scriptNonce}'` : "";
+  const scriptSrc = ["'self'", ...(nonceToken ? [nonceToken] : []), "'unsafe-eval'", "blob:"].join(" ");
   return `default-src 'none'; script-src ${scriptSrc}; worker-src blob:; connect-src ${net}; media-src 'none'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
 }
 
 /**
  * Serve the built render page on 127.0.0.1. `headScript` is inlined as the
- * first script of index.html (hosts without an init-script API use it to seed
- * randomness before any page script runs).
+ * first script of index.html using a per-server CSP nonce (hosts without an
+ * init-script API use it to seed randomness before any page script runs).
  */
 export function serve(headScript?: string, opts: { allowHttpOrigins?: string[] } = {}): Promise<{ server: Server; origin: string }> {
   let expectedHost = "";
-  const csp = renderPageCsp(opts.allowHttpOrigins, { allowInlineScript: Boolean(headScript) });
+  const scriptNonce = headScript ? randomBytes(16).toString("base64") : undefined;
+  const csp = renderPageCsp(opts.allowHttpOrigins, scriptNonce ? { scriptNonce } : {});
   const server = createServer((req, res) => {
     if (expectedHost && req.headers.host !== expectedHost) {
       res.statusCode = 403;
@@ -155,7 +158,9 @@ export function serve(headScript?: string, opts: { allowHttpOrigins?: string[] }
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Content-Security-Policy", csp);
-    if (headScript && ext === ".html") body = body.toString("utf8").replace(/<head>/i, () => `<head><script>${headScript}</script>`);
+    if (headScript && scriptNonce && ext === ".html") {
+      body = body.toString("utf8").replace(/<head>/i, () => `<head><script nonce="${scriptNonce}">${headScript}</script>`);
+    }
     if (req.method === "HEAD") res.end();
     else res.end(body);
   });

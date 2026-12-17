@@ -2309,6 +2309,13 @@ export const FATAL_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   "enable-tracing-output",
   "trace-startup",
   "trace-startup-file",
+  "trace-startup-record-mode",
+  "trace-startup-format",
+  "trace-startup-duration",
+  "trace-startup-owner",
+  "trace-shutdown",
+  "trace-shutdown-file",
+  "trace-upload-url",
   "trace-to-file",
   "trace-to-file-name",
   "trace-config-file",
@@ -2353,7 +2360,9 @@ export function findFatalPackagedEnvVars(
   if (typeof env.NODE_TLS_REJECT_UNAUTHORIZED === "string" && env.NODE_TLS_REJECT_UNAUTHORIZED.trim() === "0") {
     found.push("NODE_TLS_REJECT_UNAUTHORIZED");
   }
-  if (typeof env.NODE_EXTRA_CA_CERTS === "string" && env.NODE_EXTRA_CA_CERTS.trim().length > 0) {
+  // Native Node/OpenSSL/BoringSSL/Chromium path loaders check raw non-emptiness (`*val != '\0'`),
+  // and whitespace-only paths like `" "` or `"\t"` are valid relative POSIX filenames, so do NOT `.trim()`.
+  if (typeof env.NODE_EXTRA_CA_CERTS === "string" && env.NODE_EXTRA_CA_CERTS.length > 0) {
     found.push("NODE_EXTRA_CA_CERTS");
   }
   if (
@@ -2363,17 +2372,17 @@ export function findFatalPackagedEnvVars(
   ) {
     found.push("NODE_USE_ENV_PROXY");
   }
-  if (typeof env.SSLKEYLOGFILE === "string" && env.SSLKEYLOGFILE.trim().length > 0) {
+  if (typeof env.SSLKEYLOGFILE === "string" && env.SSLKEYLOGFILE.length > 0) {
     found.push("SSLKEYLOGFILE");
   }
-  if (typeof env.CHROME_LOG_FILE === "string" && env.CHROME_LOG_FILE.trim().length > 0) {
+  if (typeof env.CHROME_LOG_FILE === "string" && env.CHROME_LOG_FILE.length > 0) {
     found.push("CHROME_LOG_FILE");
   }
   // Electron's C++ logging/sandbox/ASAR checks test `env->HasVar(...)` (presence, including "" / "0" / "false").
   if (Object.hasOwn(env, "ELECTRON_ENABLE_LOGGING") && env.ELECTRON_ENABLE_LOGGING !== undefined) {
     found.push("ELECTRON_ENABLE_LOGGING");
   }
-  if (typeof env.ELECTRON_LOG_FILE === "string" && env.ELECTRON_LOG_FILE.trim().length > 0) {
+  if (typeof env.ELECTRON_LOG_FILE === "string" && env.ELECTRON_LOG_FILE.length > 0) {
     found.push("ELECTRON_LOG_FILE");
   }
   if (Object.hasOwn(env, "ELECTRON_DISABLE_SANDBOX") && env.ELECTRON_DISABLE_SANDBOX !== undefined) {
@@ -2391,17 +2400,22 @@ export function findFatalPackagedEnvVars(
     "NODE_REDIRECT_WARNINGS",
     "NODE_V8_COVERAGE",
     "NODE_COMPILE_CACHE",
+    "NODE_COMPILE_CACHE_PORTABLE",
     "NODE_REPL_EXTERNAL_MODULE",
   ] as const) {
-    if (typeof env[key] === "string" && env[key].trim().length > 0) {
+    if (typeof env[key] === "string" && env[key].length > 0) {
       found.push(key);
     }
   }
   return found;
 }
 
-/** Auxiliary Chromium/Electron logging, sandbox, OpenSSL, Node file-write/cache, and ASAR-bypass env vars scrubbed on packaged/CLI startup. */
+/** Auxiliary Chromium/Electron logging, sandbox, OpenSSL, Node file-write/cache, FFmpeg, and ASAR-bypass env vars scrubbed on packaged/CLI startup. */
 export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
+  "NODE_TLS_REJECT_UNAUTHORIZED",
+  "NODE_EXTRA_CA_CERTS",
+  "NODE_USE_ENV_PROXY",
+  "SSLKEYLOGFILE",
   "CHROME_LOG_FILE",
   "ELECTRON_ENABLE_LOGGING",
   "ELECTRON_LOG_FILE",
@@ -2415,7 +2429,11 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "NODE_REDIRECT_WARNINGS",
   "NODE_V8_COVERAGE",
   "NODE_COMPILE_CACHE",
+  "NODE_COMPILE_CACHE_PORTABLE",
   "NODE_REPL_EXTERNAL_MODULE",
+  "FFREPORT",
+  "FFMPEG_DATADIR",
+  "AVCONV_DATADIR",
 ];
 
 /**
@@ -2433,12 +2451,14 @@ export function isBlockedLoopbackPortUrl(
   const host = u.hostname.toLowerCase().replace(/\.+$/, "");
   const isLocalHost =
     host === "localhost" ||
+    host.endsWith(".localhost") ||
     host === "0.0.0.0" ||
     host === "[::]" ||
     host === "[::1]" ||
     host === "[::ffff:0:0]" ||
     /^127(?:\.\d{1,3}){3}$/.test(host) ||
-    /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host);
+    /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host) ||
+    /^\[::7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host);
   if (!isLocalHost) return false;
   const effectivePort = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : u.protocol === "http:" ? 80 : NaN;
   if (!Number.isInteger(effectivePort) || effectivePort < 1 || effectivePort > 65535) return false;

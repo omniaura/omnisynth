@@ -150,6 +150,9 @@ await withCleanup(async () => {
       "--auth-server-allowlist=*",
       "--explicitly-allowed-ports=22",
       `--enable-tracing-output=${keylogMarker}`,
+      "--trace-shutdown",
+      `--trace-shutdown-file=${keylogMarker}`,
+      "--trace-upload-url=https://127.0.0.1/trace",
       `--ssl-key-log-file=${keylogMarker}`,
       `--log-file=${keylogMarker}`,
     ]) {
@@ -167,6 +170,7 @@ await withCleanup(async () => {
     // binary launches and be stripped cleanly (without creating side-effect paths) by the bundled CLI launcher.
     for (const [envName, envVal, checkLauncherNoCreate] of [
       ["NODE_TLS_REJECT_UNAUTHORIZED", "0", false],
+      ["SSL_CERT_FILE", " ", false],
       ["NODE_USE_ENV_PROXY", "1", false],
       ["SSLKEYLOGFILE", join(appProbeDir, "env-sslkeylog"), true],
       ["CHROME_LOG_FILE", join(appProbeDir, "env-chromelog"), true],

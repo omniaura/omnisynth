@@ -3287,3 +3287,57 @@ test("Pass 53: s('one') ended/release patching, per-hap FX delay stage cap, inli
   assert.match(strudelMainSrc, /releaseSlot\?\.\(\)/);
   assert.match(strudelMainSrc, /hostAudioContextReleases/);
 });
+
+test("Pass 54: samples() validates combined baseUrl/_base/nested-_base + entry URLs against scheme-split bypasses", async () => {
+  const received: Array<{ map: unknown; base: unknown }> = [];
+  const wrapped = wrapStrudelSamples(async (map, base) => {
+    received.push({ map, base });
+  });
+
+  // 1. Splitting blocked schemes across top-level `_base` (in either key order) or `baseUrl` + entry.
+  for (const [mapArg, baseArg] of [
+    [{ _base: "data", x: ":audio/wav;base64,UklGRiQAAABXQVZF" }, undefined],
+    [{ x: ":audio/wav;base64,UklGRiQAAABXQVZF", _base: "data" }, undefined],
+    [{ x: [":audio/wav;base64,UklGRiQAAABXQVZF"] }, "data"],
+    [{ _base: "blob", x: ":http://127.0.0.1/00000000-0000-0000-0000-000000000000" }, undefined],
+    [{ _base: "file", x: ":///etc/passwd" }, undefined],
+    [{ _base: "javascript", x: ":alert(1)" }, undefined],
+    [{ a: { _base: "data", c3: ":audio/wav;base64,AAAA" } }, undefined],
+    [{ a: { _base: "data", c3: [":audio/wav;base64,AAAA"] } }, undefined],
+    // Superdough mutates `baseUrl = value._base || baseUrl` across subsequent top-level entries.
+    [{ a: { _base: "data", c3: "/ok.wav" }, b: ":audio/wav;base64,AAAA" }, undefined],
+    [{ a: { _base: "blob", c3: "/ok.wav" }, b: ":http://127.0.0.1/uuid" }, "https://example.test/"],
+  ] as const) {
+    assert.throws(
+      () => wrapped(mapArg, baseArg),
+      /scheme.*disabled/i,
+      `samples() must reject scheme-split ${JSON.stringify({ mapArg, baseArg })}`,
+    );
+  }
+
+  // 2. Remote sample-map JSON with scheme-split `_base` / nested `_base` also fails closed.
+  const { createServer } = await import("node:http");
+  const srv = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ _base: "data", x: ":audio/wav;base64,UklGRg==" }));
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    const { port } = srv.address() as { port: number };
+    const remoteWrapped = wrapStrudelSamples(async () => {}, { fetchRemoteSampleMapJson: true });
+    await assert.rejects(
+      () => remoteWrapped(`http://127.0.0.1:${port}/bank/strudel.json`),
+      /scheme.*disabled/i,
+    );
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+
+  // 3. Legitimate https `_base` + relative/nested entries continue to work.
+  await wrapped({
+    _base: "https://example.test/bank/",
+    kick: "kick.wav",
+    piano: { _base: "https://example.test/piano/", c3: "c3.wav", c4: ["c4a.wav", "c4b.wav"] },
+  });
+  assert.equal(received.length, 1);
+});

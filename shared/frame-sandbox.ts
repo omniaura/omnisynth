@@ -28,6 +28,9 @@ const _String = String;
 const _Error = Error;
 const _TypeError = TypeError;
 const _Set = Set;
+const _SymbolAsyncIterator = Symbol.asyncIterator;
+const _SymbolIterator = Symbol.iterator;
+const _PromiseResolve = Promise.resolve;
 const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -91,6 +94,7 @@ export const BLOCKED_SANDBOX_TAGS: ReadonlySet<string> = new Set([
   "embed",
   "portal",
   "fencedframe",
+  "script",
 ]);
 
 export const BLOCKED_SANDBOX_SVG_TAGS: ReadonlySet<string> = new Set([
@@ -101,6 +105,7 @@ export const BLOCKED_SANDBOX_SVG_TAGS: ReadonlySet<string> = new Set([
   "mask",
   "marker",
   "clippath",
+  "view",
   "set",
   "animate",
   "animatetransform",
@@ -128,7 +133,7 @@ export const BLOCKED_SANDBOX_INSERTION_TAGS: ReadonlySet<string> = new Set([
 ]);
 
 const BLOCKED_TAG_SELECTOR =
-  "iframe,frame,object,embed,portal,fencedframe,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,LINK";
+  "iframe,frame,object,embed,portal,fencedframe,script,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,SCRIPT,LINK";
 
 export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "RTCPeerConnection",
@@ -971,6 +976,11 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   }
   if (typeof FontFaceSet !== "undefined") {
     disableMethod(FontFaceSet.prototype, "add", "FontFaceSet.add");
+    disableMethod(FontFaceSet.prototype, "load", "FontFaceSet.load");
+  }
+  if (typeof HTMLScriptElement !== "undefined") {
+    disableHtmlSetter(HTMLScriptElement.prototype, "src");
+    disableHtmlSetter(HTMLScriptElement.prototype, "text");
   }
   // Disable History API URL mutations & session navigation (`history.replaceState`, `pushState`,
   // `go`, `back`, `forward`) so untrusted frames cannot rewrite their committed frame URL.
@@ -1020,6 +1030,9 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     lockNullGetter(proto, "contentWindow");
     lockNullGetter(proto, "contentDocument");
     lockNullMethod(proto, "getSVGDocument");
+  }
+  if (typeof SVGScriptElement !== "undefined") {
+    lockNullGetter(SVGScriptElement.prototype, "href");
   }
 
   // Defense in depth: block inserting any blocked element (or fragment/subtree containing one) into the DOM
@@ -3545,6 +3558,11 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
       },
     });
   };
+  const FontFaceSetCtor = target.FontFaceSet as { prototype?: object } | undefined;
+  if (FontFaceSetCtor?.prototype) {
+    wrapAsyncMethod(FontFaceSetCtor.prototype, "load");
+    wrapAsyncGetter(FontFaceSetCtor.prototype, "ready");
+  }
   const DefaultReaderCtor = target.ReadableStreamDefaultReader as { prototype?: object } | undefined;
   if (DefaultReaderCtor?.prototype) {
     wrapAsyncMethod(DefaultReaderCtor.prototype, "read");
@@ -3682,12 +3700,97 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
       /* ignore */
     }
   };
-  const ReadableStreamCtor = target.ReadableStream as { prototype?: object } | undefined;
+  const ReadableStreamCtor = target.ReadableStream as ({ prototype?: object; from?: unknown } & Record<string, unknown>) | undefined;
   if (ReadableStreamCtor?.prototype) {
-    wrapStreamAsyncIteratorFactory(ReadableStreamCtor.prototype, Symbol.asyncIterator);
+    wrapStreamAsyncIteratorFactory(ReadableStreamCtor.prototype, _SymbolAsyncIterator);
     wrapStreamAsyncIteratorFactory(ReadableStreamCtor.prototype, "values");
     wrapAsyncMethod(ReadableStreamCtor.prototype, "pipeTo");
     wrapAsyncMethod(ReadableStreamCtor.prototype, "cancel");
+  }
+  if (ReadableStreamCtor && typeof ReadableStreamCtor.from === "function") {
+    const fromDesc = _ObjectGetOwnPropertyDescriptor(ReadableStreamCtor, "from");
+    if (fromDesc && typeof fromDesc.value === "function" && fromDesc.configurable !== false) {
+      const origFrom = fromDesc.value as (...args: unknown[]) => unknown;
+      const wrapIterObj = (iter: object, ownerEpoch: number, isAsync: boolean): object => {
+        const rec = iter as Record<string, unknown>;
+        const out = _ObjectCreate(null) as Record<PropertyKey, unknown>;
+        const doneResult = () =>
+          isAsync
+            ? _ReflectApply(_PromiseResolve, _Promise, [{ value: undefined, done: true }])
+            : { value: undefined, done: true };
+        for (const m of ["next", "return", "throw"] as const) {
+          const fn = rec[m];
+          if (typeof fn === "function") {
+            out[m] = function (this: unknown, ...mArgs: unknown[]) {
+              if (!isCurrent(ownerEpoch)) return doneResult();
+              const res = _ReflectApply(fn as (...a: unknown[]) => unknown, iter, mArgs);
+              if (!isAsync || !res || (typeof res !== "object" && typeof res !== "function")) return res;
+              if (typeof (res as Promise<unknown>).then !== "function") return res;
+              return new _Promise<unknown>((resolve, reject) => {
+                _ReflectApply(_PromiseThen, res as Promise<unknown>, [
+                  (val: unknown) => {
+                    if (!isCurrent(ownerEpoch)) {
+                      resolve({ value: undefined, done: true });
+                      return;
+                    }
+                    resolve(val);
+                  },
+                  (err: unknown) => {
+                    if (!isCurrent(ownerEpoch)) {
+                      resolve({ value: undefined, done: true });
+                      return;
+                    }
+                    reject(err);
+                  },
+                ]);
+              });
+            };
+          }
+        }
+        return out;
+      };
+      _ObjectDefineProperty(ReadableStreamCtor, "from", {
+        configurable: false,
+        writable: false,
+        enumerable: fromDesc.enumerable ?? true,
+        value(this: unknown, asyncIterable: unknown) {
+          if (isActive && !isActive()) {
+            throw new _TypeError("ReadableStream.from is disabled while stopped.");
+          }
+          const ownerEpoch = getEpoch();
+          let wrappedIterable = asyncIterable;
+          if (asyncIterable && (typeof asyncIterable === "object" || typeof asyncIterable === "function")) {
+            const src = asyncIterable as Record<PropertyKey, unknown>;
+            const asyncMethod = src[_SymbolAsyncIterator];
+            const syncMethod = src[_SymbolIterator];
+            if (typeof asyncMethod === "function") {
+              wrappedIterable = {
+                [_SymbolAsyncIterator]() {
+                  if (!isCurrent(ownerEpoch)) {
+                    return {
+                      next: () => _ReflectApply(_PromiseResolve, _Promise, [{ value: undefined, done: true }]),
+                    };
+                  }
+                  const it = _ReflectApply(asyncMethod as () => unknown, asyncIterable, []);
+                  return it && typeof it === "object" ? wrapIterObj(it, ownerEpoch, true) : it;
+                },
+              };
+            } else if (typeof syncMethod === "function") {
+              wrappedIterable = {
+                [_SymbolIterator]() {
+                  if (!isCurrent(ownerEpoch)) {
+                    return { next: () => ({ value: undefined, done: true }) };
+                  }
+                  const it = _ReflectApply(syncMethod as () => unknown, asyncIterable, []);
+                  return it && typeof it === "object" ? wrapIterObj(it, ownerEpoch, false) : it;
+                },
+              };
+            }
+          }
+          return _ReflectApply(origFrom, this === target.ReadableStream ? ReadableStreamCtor : this, [wrappedIterable]);
+        },
+      });
+    }
   }
   const WritableStreamCtor = target.WritableStream as { prototype?: object } | undefined;
   if (WritableStreamCtor?.prototype) {

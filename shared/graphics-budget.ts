@@ -1601,47 +1601,81 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
   let filterPrimCount = 0;
   let hasFilterRef = false;
   let hasOversizedGeom = false;
+  let hasStyleTag = false;
+  let rootSvgMaxW: number | null = null;
+  let rootSvgMaxH: number | null = null;
+  let globalMinElementScale = 1;
   const openStack: Array<{ tag: string; ids: string[]; cumScale: number; minScale: number }> = [];
-  const edges = new _Map<string, Array<{ targetId: string; edgeScale: number }>>();
+  const edges = new _Map<string, Array<{ targetId: string; edgeScale: number; edgeMinScale: number }>>();
   const idScale = new _Map<string, number>();
-  const topUseTargets: Array<{ targetId: string; callerScale: number }> = [];
+  const directRefMinScale = new _Map<string, number>();
+  const symbolViewBoxes = new _Map<string, { vbW: number; vbH: number; symW: number | null; symH: number | null }>();
+  const useTargetViewports: Array<{
+    targetId: string;
+    useW: number | null;
+    useH: number | null;
+    callerScale: number;
+    ownerIds: string[];
+  }> = [];
+  const userSpacePatterns: Array<{
+    ids: string[];
+    w: number | null;
+    h: number | null;
+    patMinTransformScale: number;
+  }> = [];
+  const topUseTargets: Array<{ targetId: string; callerScale: number; callerMinScale: number }> = [];
   let hasRefEdges = false;
 
-  const recordIdRef = (targetId: string, curElemIds: string[], curCumScale: number) => {
+  const recordIdRef = (targetId: string, curElemIds: string[], curCumScale: number, curMinScale: number) => {
     if (!targetId) return;
     hasRefEdges = true;
+    const prevMin = _ReflectApply(_MapGet, directRefMinScale, [targetId]) as number | undefined;
+    const safeCurMin = _MathMin(1, curMinScale);
+    if (prevMin === undefined || safeCurMin < prevMin) {
+      _ReflectApply(_MapSet, directRefMinScale, [targetId, safeCurMin]);
+    }
     let hasOwnerId = false;
     for (let s = 0; s < openStack.length; s++) {
       const ancIds = openStack[s].ids;
       const ancScale = openStack[s].cumScale > 0 ? openStack[s].cumScale : 1;
+      const ancMinScale = openStack[s].minScale > 0 ? openStack[s].minScale : 1;
       const edgeScale = _MathMax(1, curCumScale / ancScale);
+      const edgeMinScale = _MathMin(1, curMinScale / ancMinScale);
       for (let ai = 0; ai < ancIds.length; ai++) {
         const ancId = ancIds[ai];
         hasOwnerId = true;
-        let list = _ReflectApply(_MapGet, edges, [ancId]) as Array<{ targetId: string; edgeScale: number }> | undefined;
+        let list = _ReflectApply(_MapGet, edges, [ancId]) as
+          | Array<{ targetId: string; edgeScale: number; edgeMinScale: number }>
+          | undefined;
         if (!list) {
           list = [];
           _ReflectApply(_MapSet, edges, [ancId, list]);
         }
-        list[list.length] = { targetId, edgeScale };
+        list[list.length] = { targetId, edgeScale, edgeMinScale };
       }
     }
     for (let ei = 0; ei < curElemIds.length; ei++) {
       const elemId = curElemIds[ei];
       hasOwnerId = true;
-      let list = _ReflectApply(_MapGet, edges, [elemId]) as Array<{ targetId: string; edgeScale: number }> | undefined;
+      let list = _ReflectApply(_MapGet, edges, [elemId]) as
+        | Array<{ targetId: string; edgeScale: number; edgeMinScale: number }>
+        | undefined;
       if (!list) {
         list = [];
         _ReflectApply(_MapSet, edges, [elemId, list]);
       }
-      list[list.length] = { targetId, edgeScale: 1 };
+      list[list.length] = { targetId, edgeScale: 1, edgeMinScale: 1 };
     }
     if (!hasOwnerId) {
-      topUseTargets[topUseTargets.length] = { targetId, callerScale: _MathMax(1, curCumScale) };
+      topUseTargets[topUseTargets.length] = {
+        targetId,
+        callerScale: _MathMax(1, curCumScale),
+        callerMinScale: safeCurMin,
+      };
     }
   };
 
-  const recordUrlRefsFromText = (rawVal: string, curElemIds: string[], curCumScale: number) => {
+  const recordUrlRefsFromText = (rawVal: string, curElemIds: string[], curCumScale: number, curMinScale: number) => {
     SVG_LOCAL_URL_REF_RE.lastIndex = 0;
     let um: RegExpExecArray | null;
     while ((um = _ReflectApply(_RegExpExec, SVG_LOCAL_URL_REF_RE, [rawVal]) as RegExpExecArray | null) !== null) {
@@ -1649,7 +1683,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       const hashIdx = _ReflectApply(_StringIndexOf, refRaw, ["#"]) as number;
       if (hashIdx >= 0) {
         const tid = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, refRaw, [hashIdx + 1]), []) as string;
-        if (tid) recordIdRef(tid, curElemIds, curCumScale);
+        if (tid) recordIdRef(tid, curElemIds, curCumScale, curMinScale);
       }
     }
   };
@@ -1803,6 +1837,9 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     if (localTag === "foreignobject") {
       return { ok: false, reason: "SVG payload contains disallowed <foreignObject> element" };
     }
+    if (localTag === "view") {
+      return { ok: false, reason: "SVG payload contains disallowed <view> element" };
+    }
     if (_ReflectApply(_SetHas, SVG_SMIL_ANIMATION_TAGS, [localTag]) as boolean) {
       return { ok: false, reason: `SVG payload contains disallowed SMIL animation element <${localTag}>` };
     }
@@ -1849,6 +1886,9 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     }
     let nextCumScale = parentCumScale * elemTransformScale;
     let nextMinScale = parentMinScale * elemMinScale;
+    if (_isFinite(nextMinScale) && nextMinScale < globalMinElementScale) {
+      globalMinElementScale = nextMinScale;
+    }
     if (!_isFinite(nextCumScale) || nextCumScale > MAX_SVG_TRANSFORM_SCALE) {
       return {
         ok: false,
@@ -2000,6 +2040,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     }
 
     if (localTag === "style" && !selfClosing) {
+      hasStyleTag = true;
       // Inspect raw CSS inside `<style>...</style>` (including CDATA bodies) so CSS rules cannot
       // override `<svg>`/`<filter>` dimensions or `:root` font-size. Per XML 1.0 §2.7, decode
       // character references only on non-CDATA text segments; CDATA content is literal CSS.
@@ -2081,10 +2122,11 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       const rawRefs = attrs[refAttr];
       if (!rawRefs) continue;
       for (let ri = 0; ri < rawRefs.length; ri++) {
-        recordUrlRefsFromText(stripCssComments(decodeXmlAttrEntities(rawRefs[ri])), elemIds, nextCumScale);
+        recordUrlRefsFromText(stripCssComments(decodeXmlAttrEntities(rawRefs[ri])), elemIds, nextCumScale, nextMinScale);
       }
     }
 
+    const MAX_SVG_SINGLE_DIM_LOCAL = MAX_SURFACE_DIM * 4;
     if (localTag === "pattern") {
       if (++patternCount > MAX_SVG_PATTERN_ELEMENTS) {
         return { ok: false, reason: `SVG payload exceeds maximum <pattern> element count (${MAX_SVG_PATTERN_ELEMENTS})` };
@@ -2103,6 +2145,10 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       }
       let patW: number | null = null;
       let patH: number | null = null;
+      let rawPatMinW: number | null = null;
+      let rawPatMinH: number | null = null;
+      let rawPatMaxW: number | null = null;
+      let rawPatMaxH: number | null = null;
       let patBboxFracW: number | null = null;
       let patBboxFracH: number | null = null;
       let patPctW: number | null = null;
@@ -2130,8 +2176,15 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
               ) {
                 return { ok: false, reason: `SVG <pattern> userSpaceOnUse ${dimAttr} is outside safety bounds` };
               }
-              if (dimAttr === "width") patW = patW === null ? effDim : _MathMin(patW, effDim);
-              else patH = patH === null ? effDim : _MathMin(patH, effDim);
+              if (dimAttr === "width") {
+                patW = patW === null ? effDim : _MathMin(patW, effDim);
+                rawPatMinW = rawPatMinW === null ? parsed.value : _MathMin(rawPatMinW, parsed.value);
+                rawPatMaxW = rawPatMaxW === null ? parsed.value : _MathMax(rawPatMaxW, parsed.value);
+              } else {
+                patH = patH === null ? effDim : _MathMin(patH, effDim);
+                rawPatMinH = rawPatMinH === null ? parsed.value : _MathMin(rawPatMinH, parsed.value);
+                rawPatMaxH = rawPatMaxH === null ? parsed.value : _MathMax(rawPatMaxH, parsed.value);
+              }
             } else if (parsed.kind === "percent") {
               const effPct = parsed.value * patMinTransformScale;
               if (!_isFinite(parsed.value) || !_isFinite(effPct) || effPct < MIN_SVG_PATTERN_BBOX_PERCENT || parsed.value > 400) {
@@ -2165,13 +2218,52 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       if (!isUserSpace && patBboxFracW === null && patBboxFracH === null && patPctW === null && patPctH === null && patMinTransformScale < MIN_SVG_PATTERN_BBOX_FRACTION) {
         return { ok: false, reason: "SVG <pattern> patternTransform downscale exceeds safety limit" };
       }
+      if (isUserSpace) {
+        userSpacePatterns[userSpacePatterns.length] = {
+          ids: elemIds,
+          w: rawPatMinW,
+          h: rawPatMinH,
+          patMinTransformScale,
+        };
+      }
+      const rawPatViewBoxes = attrs.viewbox;
+      if (rawPatViewBoxes) {
+        for (let vi = 0; vi < rawPatViewBoxes.length; vi++) {
+          const parsedVb = parseSvgNumbersStrict(rawPatViewBoxes[vi], 5);
+          if (!parsedVb.ok || (parsedVb.nums.length > 0 && parsedVb.nums.length !== 4)) {
+            return { ok: false, reason: "SVG <pattern> viewBox uses unsupported or invalid numeric syntax" };
+          }
+          if (parsedVb.nums.length === 4) {
+            const vbW = _MathAbs(parsedVb.nums[2]);
+            const vbH = _MathAbs(parsedVb.nums[3]);
+            if (!_isFinite(vbW) || !_isFinite(vbH) || vbW <= 0 || vbH <= 0 || vbW > MAX_SVG_SINGLE_DIM_LOCAL * 4 || vbH > MAX_SVG_SINGLE_DIM_LOCAL * 4) {
+              return { ok: false, reason: "SVG <pattern> viewBox is outside safety bounds" };
+            }
+            const effPatW = isUserSpace && rawPatMaxW !== null ? rawPatMaxW : MAX_SURFACE_DIM;
+            const effPatH = isUserSpace && rawPatMaxH !== null ? rawPatMaxH : MAX_SURFACE_DIM;
+            const vbMagScale = _MathMax(1, effPatW / vbW, effPatH / vbH);
+            nextCumScale *= vbMagScale;
+            if (!_isFinite(nextCumScale) || nextCumScale > MAX_SVG_TRANSFORM_SCALE) {
+              return {
+                ok: false,
+                reason: `SVG <pattern> viewBox magnification scale exceeds safety limit (${MAX_SVG_TRANSFORM_SCALE})`,
+              };
+            }
+            nextMinScale *= _MathMin(1, effPatW / vbW, effPatH / vbH);
+            for (let idi = 0; idi < elemIds.length; idi++) {
+              const prevSc = (_ReflectApply(_MapGet, idScale, [elemIds[idi]]) as number | undefined) ?? 1;
+              _ReflectApply(_MapSet, idScale, [elemIds[idi], _MathMax(prevSc, nextCumScale)]);
+            }
+          }
+        }
+      }
       const rawPatHrefs = attrs.href;
       if (rawPatHrefs) {
         for (let hi = 0; hi < rawPatHrefs.length; hi++) {
           const decodedHref = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawPatHrefs[hi]), []) as string;
           const hashIdx = _ReflectApply(_StringIndexOf, decodedHref, ["#"]) as number;
           if (hashIdx >= 0) {
-            recordIdRef(_ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string, elemIds, nextCumScale);
+            recordIdRef(_ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string, elemIds, nextCumScale, nextMinScale);
           }
         }
       }
@@ -2182,6 +2274,139 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     } else if (localTag === "marker") {
       if (++markerCount > MAX_SVG_MARKER_ELEMENTS) {
         return { ok: false, reason: `SVG payload exceeds maximum <marker> element count (${MAX_SVG_MARKER_ELEMENTS})` };
+      }
+      const rawMUnits = attrs.markerunits;
+      if (rawMUnits) {
+        for (let ui = 0; ui < rawMUnits.length; ui++) {
+          const u = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawMUnits[ui]), []), []) as string;
+          if (u && u !== "strokewidth" && u !== "userspaceonuse") {
+            return { ok: false, reason: "SVG <marker> uses unsupported markerUnits" };
+          }
+        }
+      }
+      let markerW: number | null = null;
+      let markerH: number | null = null;
+      for (const mDim of ["markerwidth", "markerheight"] as const) {
+        const rawDims = attrs[mDim];
+        if (!rawDims) continue;
+        for (let di = 0; di < rawDims.length; di++) {
+          const parsed = parseSvgLengthPx(rawDims[di]);
+          if (parsed.kind === "invalid") {
+            return { ok: false, reason: `SVG <marker> ${mDim} uses invalid syntax` };
+          }
+          let pxVal = 3;
+          if (parsed.kind === "px") {
+            if (!_isFinite(parsed.value) || parsed.value > MAX_SVG_SINGLE_DIM_LOCAL) {
+              return { ok: false, reason: `SVG <marker> ${mDim} exceeds safety limit` };
+            }
+            pxVal = parsed.value;
+          } else if (parsed.kind === "percent") {
+            if (!_isFinite(parsed.value) || parsed.value > 400) {
+              return { ok: false, reason: `SVG <marker> ${mDim} percentage exceeds safety limit` };
+            }
+            pxVal = (parsed.value / 100) * MAX_SURFACE_DIM;
+          }
+          if (mDim === "markerwidth") markerW = markerW === null ? pxVal : _MathMax(markerW, pxVal);
+          else markerH = markerH === null ? pxVal : _MathMax(markerH, pxVal);
+        }
+      }
+      const rawMarkerViewBoxes = attrs.viewbox;
+      if (rawMarkerViewBoxes) {
+        for (let vi = 0; vi < rawMarkerViewBoxes.length; vi++) {
+          const parsedVb = parseSvgNumbersStrict(rawMarkerViewBoxes[vi], 5);
+          if (!parsedVb.ok || (parsedVb.nums.length > 0 && parsedVb.nums.length !== 4)) {
+            return { ok: false, reason: "SVG <marker> viewBox uses unsupported or invalid numeric syntax" };
+          }
+          if (parsedVb.nums.length === 4) {
+            const vbW = _MathAbs(parsedVb.nums[2]);
+            const vbH = _MathAbs(parsedVb.nums[3]);
+            if (!_isFinite(vbW) || !_isFinite(vbH) || vbW <= 0 || vbH <= 0 || vbW > MAX_SVG_SINGLE_DIM_LOCAL * 4 || vbH > MAX_SVG_SINGLE_DIM_LOCAL * 4) {
+              return { ok: false, reason: "SVG <marker> viewBox is outside safety bounds" };
+            }
+            const effMW = markerW ?? 3;
+            const effMH = markerH ?? 3;
+            const vbMagScale = _MathMax(1, effMW / vbW, effMH / vbH);
+            nextCumScale *= vbMagScale;
+            if (!_isFinite(nextCumScale) || nextCumScale > MAX_SVG_TRANSFORM_SCALE) {
+              return {
+                ok: false,
+                reason: `SVG <marker> viewBox magnification scale exceeds safety limit (${MAX_SVG_TRANSFORM_SCALE})`,
+              };
+            }
+            nextMinScale *= _MathMin(1, effMW / vbW, effMH / vbH);
+            for (let idi = 0; idi < elemIds.length; idi++) {
+              const prevSc = (_ReflectApply(_MapGet, idScale, [elemIds[idi]]) as number | undefined) ?? 1;
+              _ReflectApply(_MapSet, idScale, [elemIds[idi], _MathMax(prevSc, nextCumScale)]);
+            }
+          }
+        }
+      }
+    } else if (localTag === "symbol") {
+      let symW: number | null = null;
+      let symH: number | null = null;
+      for (const sDim of ["width", "height"] as const) {
+        const rawDims = attrs[sDim];
+        if (!rawDims) continue;
+        for (let di = 0; di < rawDims.length; di++) {
+          const parsed = parseSvgLengthPx(rawDims[di]);
+          if (parsed.kind === "invalid") {
+            return { ok: false, reason: `SVG <symbol> ${sDim} uses invalid syntax` };
+          }
+          let pxVal = 0;
+          if (parsed.kind === "px") {
+            if (!_isFinite(parsed.value) || parsed.value > MAX_SVG_SINGLE_DIM_LOCAL) {
+              return { ok: false, reason: `SVG <symbol> ${sDim} exceeds safety limit` };
+            }
+            pxVal = parsed.value;
+          } else if (parsed.kind === "percent") {
+            if (!_isFinite(parsed.value) || parsed.value > 400) {
+              return { ok: false, reason: `SVG <symbol> ${sDim} percentage exceeds safety limit` };
+            }
+            pxVal = (parsed.value / 100) * MAX_SURFACE_DIM;
+          }
+          if (sDim === "width") symW = symW === null ? pxVal : _MathMax(symW, pxVal);
+          else symH = symH === null ? pxVal : _MathMax(symH, pxVal);
+        }
+      }
+      const rawSymViewBoxes = attrs.viewbox;
+      if (rawSymViewBoxes) {
+        for (let vi = 0; vi < rawSymViewBoxes.length; vi++) {
+          const parsedVb = parseSvgNumbersStrict(rawSymViewBoxes[vi], 5);
+          if (!parsedVb.ok || (parsedVb.nums.length > 0 && parsedVb.nums.length !== 4)) {
+            return { ok: false, reason: "SVG <symbol> viewBox uses unsupported or invalid numeric syntax" };
+          }
+          if (parsedVb.nums.length === 4) {
+            const vbW = _MathAbs(parsedVb.nums[2]);
+            const vbH = _MathAbs(parsedVb.nums[3]);
+            if (!_isFinite(vbW) || !_isFinite(vbH) || vbW <= 0 || vbH <= 0 || vbW > MAX_SVG_SINGLE_DIM_LOCAL * 4 || vbH > MAX_SVG_SINGLE_DIM_LOCAL * 4) {
+              return { ok: false, reason: "SVG <symbol> viewBox is outside safety bounds" };
+            }
+            if (symW !== null || symH !== null) {
+              const directScale = _MathMax(1, (symW ?? 0) / vbW, (symH ?? 0) / vbH);
+              nextCumScale *= directScale;
+              if (!_isFinite(nextCumScale) || nextCumScale > MAX_SVG_TRANSFORM_SCALE) {
+                return {
+                  ok: false,
+                  reason: `SVG <symbol> viewBox magnification scale exceeds safety limit (${MAX_SVG_TRANSFORM_SCALE})`,
+                };
+              }
+            }
+            for (let idi = 0; idi < elemIds.length; idi++) {
+              const prev = _ReflectApply(_MapGet, symbolViewBoxes, [elemIds[idi]]) as
+                | { vbW: number; vbH: number; symW: number | null; symH: number | null }
+                | undefined;
+              _ReflectApply(_MapSet, symbolViewBoxes, [
+                elemIds[idi],
+                {
+                  vbW: prev ? _MathMin(prev.vbW, vbW) : vbW,
+                  vbH: prev ? _MathMin(prev.vbH, vbH) : vbH,
+                  symW: symW !== null ? (prev?.symW != null ? _MathMax(prev.symW, symW) : symW) : (prev?.symW ?? null),
+                  symH: symH !== null ? (prev?.symH != null ? _MathMax(prev.symH, symH) : symH) : (prev?.symH ?? null),
+                },
+              ]);
+            }
+          }
+        }
       }
     }
 
@@ -2195,7 +2420,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           const decodedHref = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawFeHrefs[hi]), []) as string;
           const hashIdx = _ReflectApply(_StringIndexOf, decodedHref, ["#"]) as number;
           if (hashIdx >= 0) {
-            recordIdRef(_ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string, elemIds, nextCumScale);
+            recordIdRef(_ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string, elemIds, nextCumScale, nextMinScale);
           }
         }
       }
@@ -2205,8 +2430,40 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       if (++useCount > MAX_SVG_USE_ELEMENTS) {
         return { ok: false, reason: `SVG payload exceeds maximum <use> element count (${MAX_SVG_USE_ELEMENTS})` };
       }
+      let useW: number | null = null;
+      let useH: number | null = null;
+      for (const uDim of ["width", "height"] as const) {
+        const rawDims = attrs[uDim];
+        if (!rawDims) continue;
+        for (let di = 0; di < rawDims.length; di++) {
+          const parsed = parseSvgLengthPx(rawDims[di]);
+          if (parsed.kind === "invalid") {
+            return { ok: false, reason: `SVG <use> ${uDim} uses invalid syntax` };
+          }
+          let pxVal = 0;
+          if (parsed.kind === "px") {
+            if (!_isFinite(parsed.value) || parsed.value > MAX_SVG_SINGLE_DIM_LOCAL) {
+              return { ok: false, reason: `SVG <use> ${uDim} exceeds safety limit` };
+            }
+            pxVal = parsed.value;
+          } else if (parsed.kind === "percent") {
+            if (!_isFinite(parsed.value) || parsed.value > 400) {
+              return { ok: false, reason: `SVG <use> ${uDim} percentage exceeds safety limit` };
+            }
+            pxVal = (parsed.value / 100) * MAX_SURFACE_DIM;
+          }
+          if (uDim === "width") useW = useW === null ? pxVal : _MathMax(useW, pxVal);
+          else useH = useH === null ? pxVal : _MathMax(useH, pxVal);
+        }
+      }
       const rawHrefs = attrs.href;
       if (rawHrefs) {
+        const ownerIds: string[] = [];
+        for (let s = 0; s < openStack.length; s++) {
+          const ancIds = openStack[s].ids;
+          for (let ai = 0; ai < ancIds.length; ai++) ownerIds[ownerIds.length] = ancIds[ai];
+        }
+        for (let ei = 0; ei < elemIds.length; ei++) ownerIds[ownerIds.length] = elemIds[ei];
         for (let hi = 0; hi < rawHrefs.length; hi++) {
           const decodedHref = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawHrefs[hi]), []) as string;
           if (!decodedHref) continue;
@@ -2214,7 +2471,14 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           if (hashIdx >= 0) {
             const targetId = _ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string;
             if (targetId) {
-              recordIdRef(targetId, elemIds, nextCumScale);
+              recordIdRef(targetId, elemIds, nextCumScale, nextMinScale);
+              useTargetViewports[useTargetViewports.length] = {
+                targetId,
+                useW,
+                useH,
+                callerScale: _MathMax(1, nextCumScale),
+                ownerIds,
+              };
             }
           }
         }
@@ -2278,6 +2542,10 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       }
       if ((maxWPx !== null || maxHPx !== null) && (maxWPx ?? 300) * (maxHPx ?? 150) > MAX_SVG_AREA) {
         return { ok: false, reason: "SVG pixel area exceeds maximum surface limit" };
+      }
+      if (openStack.length === 0) {
+        if (maxWPx !== null) rootSvgMaxW = rootSvgMaxW === null ? maxWPx : _MathMax(rootSvgMaxW, maxWPx);
+        if (maxHPx !== null) rootSvgMaxH = rootSvgMaxH === null ? maxHPx : _MathMax(rootSvgMaxH, maxHPx);
       }
       const rawViewBoxes = attrs.viewbox;
       if (rawViewBoxes) {
@@ -2577,8 +2845,30 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     }
   }
 
-  if (hasOversizedGeom && (filterCount > 0 || hasFilterRef)) {
-    return { ok: false, reason: "SVG filtered element geometry exceeds safety limit" };
+  if (hasOversizedGeom && (filterCount > 0 || hasFilterRef || patternCount > 0)) {
+    return { ok: false, reason: "SVG filtered or patterned element geometry exceeds safety limit" };
+  }
+
+  // Fold `<use>` -> `<symbol viewBox>` viewport-to-viewBox magnification into `idScale` / `edges`
+  // before evaluating transitive scale across the reference DAG.
+  for (let ui = 0; ui < useTargetViewports.length; ui++) {
+    const u = useTargetViewports[ui];
+    const sym = _ReflectApply(_MapGet, symbolViewBoxes, [u.targetId]) as
+      | { vbW: number; vbH: number; symW: number | null; symH: number | null }
+      | undefined;
+    if (!sym) continue;
+    const effW = u.useW ?? sym.symW ?? rootSvgMaxW ?? MAX_SURFACE_DIM;
+    const effH = u.useH ?? sym.symH ?? rootSvgMaxH ?? MAX_SURFACE_DIM;
+    const symScale = _MathMax(1, effW / sym.vbW, effH / sym.vbH);
+    const totalSymScale = u.callerScale * symScale;
+    if (!_isFinite(totalSymScale) || totalSymScale > MAX_SVG_TRANSFORM_SCALE) {
+      return {
+        ok: false,
+        reason: `SVG <symbol> viewBox magnification scale exceeds safety limit (${MAX_SVG_TRANSFORM_SCALE})`,
+      };
+    }
+    const prevSymSc = (_ReflectApply(_MapGet, idScale, [u.targetId]) as number | undefined) ?? 1;
+    _ReflectApply(_MapSet, idScale, [u.targetId, _MathMax(prevSymSc, symScale)]);
   }
 
   // Evaluate transitive `#id` reference expansion & transform scale across `<use>`, `<pattern>`,
@@ -2592,7 +2882,9 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       const cached = _ReflectApply(_MapGet, memo, [id]) as number | undefined;
       if (cached !== undefined) return cached;
       _ReflectApply(_SetAdd, visiting, [id]);
-      const targets = _ReflectApply(_MapGet, edges, [id]) as Array<{ targetId: string; edgeScale: number }> | undefined;
+      const targets = _ReflectApply(_MapGet, edges, [id]) as
+        | Array<{ targetId: string; edgeScale: number; edgeMinScale: number }>
+        | undefined;
       let total = 1;
       if (targets) {
         for (let ti = 0; ti < targets.length; ti++) {
@@ -2616,7 +2908,9 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       _ReflectApply(_SetAdd, visiting, [id]);
       const selfScale = (_ReflectApply(_MapGet, idScale, [id]) as number | undefined) ?? 1;
       let maxSub = 1;
-      const targets = _ReflectApply(_MapGet, edges, [id]) as Array<{ targetId: string; edgeScale: number }> | undefined;
+      const targets = _ReflectApply(_MapGet, edges, [id]) as
+        | Array<{ targetId: string; edgeScale: number; edgeMinScale: number }>
+        | undefined;
       if (targets) {
         for (let ti = 0; ti < targets.length; ti++) {
           const sub = evalTransitiveScale(targets[ti].targetId);
@@ -2659,6 +2953,56 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       const totalSc = sc < 0 ? -1 : entry.callerScale * sc;
       if (totalSc < 0 || !_isFinite(totalSc) || totalSc > MAX_SVG_TRANSFORM_SCALE) {
         return { ok: false, reason: `SVG payload exceeds maximum transitive transform scale (${MAX_SVG_TRANSFORM_SCALE})` };
+      }
+    }
+  }
+
+  // Enforce `<pattern patternUnits="userSpaceOnUse">` micro-tile bounds in the referencing
+  // element's coordinate system (per SVG 1.1 §13.3), including transitive `<use>`/`<g>` downscales.
+  if (userSpacePatterns.length > 0) {
+    const propagatedMinScale = new _Map<string, number>();
+    const propagateMin = (id: string, scale: number, depth: number) => {
+      if (depth > 32) return;
+      const prev = _ReflectApply(_MapGet, propagatedMinScale, [id]) as number | undefined;
+      if (prev !== undefined && scale >= prev) return;
+      _ReflectApply(_MapSet, propagatedMinScale, [id, scale]);
+      const targets = _ReflectApply(_MapGet, edges, [id]) as
+        | Array<{ targetId: string; edgeScale: number; edgeMinScale: number }>
+        | undefined;
+      if (targets) {
+        for (let ti = 0; ti < targets.length; ti++) {
+          propagateMin(targets[ti].targetId, scale * targets[ti].edgeMinScale, depth + 1);
+        }
+      }
+    };
+    const directIter = _ReflectApply(_MapKeys, directRefMinScale, []) as IterableIterator<string>;
+    for (;;) {
+      const step = _ReflectApply(_MapIterNext, directIter, []) as IteratorResult<string>;
+      if (step.done) break;
+      const s = _ReflectApply(_MapGet, directRefMinScale, [step.value]) as number | undefined;
+      if (s !== undefined) propagateMin(step.value, s, 0);
+    }
+    for (let ti = 0; ti < topUseTargets.length; ti++) {
+      propagateMin(topUseTargets[ti].targetId, topUseTargets[ti].callerMinScale, 0);
+    }
+    for (let pi = 0; pi < userSpacePatterns.length; pi++) {
+      const pat = userSpacePatterns[pi];
+      let refMin = hasStyleTag ? globalMinElementScale : 1;
+      for (let idi = 0; idi < pat.ids.length; idi++) {
+        const ms = _ReflectApply(_MapGet, propagatedMinScale, [pat.ids[idi]]) as number | undefined;
+        if (ms !== undefined && ms < refMin) refMin = ms;
+      }
+      const effScale = pat.patMinTransformScale * refMin;
+      const effW = pat.w !== null ? pat.w * effScale : null;
+      const effH = pat.h !== null ? pat.h * effScale : null;
+      if (
+        (effW !== null && (!_isFinite(effW) || effW < MIN_SVG_PATTERN_USER_DIM)) ||
+        (effH !== null && (!_isFinite(effH) || effH < MIN_SVG_PATTERN_USER_DIM))
+      ) {
+        return { ok: false, reason: "SVG <pattern> userSpaceOnUse tile size under referencing transform is below safety bounds" };
+      }
+      if (effW !== null && effH !== null && effW * effH < MIN_SVG_PATTERN_USER_AREA) {
+        return { ok: false, reason: `SVG <pattern> tile area under referencing transform is below minimum safety limit (${MIN_SVG_PATTERN_USER_AREA} px^2)` };
       }
     }
   }
@@ -3739,16 +4083,22 @@ export function decodeDataUrlBytes(
   url: string,
   maxBytes: number,
 ):
-  | { ok: true; bytes: Uint8Array; isSvgMime: boolean; isImageMime: boolean; isCssMime: boolean; mimeType: string }
+  | { ok: true; bytes: Uint8Array; isSvgMime: boolean; isImageMime: boolean; isCssMime: boolean; mimeType: string; hasFragment: boolean }
   | { ok: false; reason: string } {
   const normalized = stripWhatwgUrlControls(url);
   if (normalized.length < 6) return { ok: false, reason: "malformed data: image URL" };
   const prefixLower = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringSlice, normalized, [0, 5]), []) as string;
   if (prefixLower !== "data:") return { ok: false, reason: "malformed data: image URL" };
-  const comma = _ReflectApply(_StringIndexOf, normalized, [","]) as number;
+  // Per WHATWG URL & SVG 1.1 §17.3.2, `#fragment` terminates the `data:` payload and can apply
+  // `#svgView(viewBox(...);transform(...))` to an SVG document. Strip `#fragment` before decoding
+  // and expose `hasFragment` so SVG callers can fail closed.
+  const hashIdx = _ReflectApply(_StringIndexOf, normalized, ["#"]) as number;
+  const hasFragment = hashIdx >= 0;
+  const withoutFragment = hasFragment ? (_ReflectApply(_StringSlice, normalized, [0, hashIdx]) as string) : normalized;
+  const comma = _ReflectApply(_StringIndexOf, withoutFragment, [","]) as number;
   if (comma < 5) return { ok: false, reason: "malformed data: image URL" };
-  const meta = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringSlice, normalized, [5, comma]), []) as string;
-  const payload = _ReflectApply(_StringSlice, normalized, [comma + 1]) as string;
+  const meta = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringSlice, withoutFragment, [5, comma]), []) as string;
+  const payload = _ReflectApply(_StringSlice, withoutFragment, [comma + 1]) as string;
   const firstSemi = _ReflectApply(_StringIndexOf, meta, [";"]) as number;
   const rawEssence = firstSemi >= 0 ? (_ReflectApply(_StringSlice, meta, [0, firstSemi]) as string) : meta;
   const essence = _ReflectApply(_StringTrim, rawEssence, []) as string;
@@ -3781,7 +4131,7 @@ export function decodeDataUrlBytes(
       for (let i = 0; i < bin.length; i++) {
         out[i] = (_ReflectApply(_StringCharCodeAt, bin, [i]) as number) & 0xff;
       }
-      return { ok: true, bytes: out, isSvgMime, isImageMime, isCssMime, mimeType: meta };
+      return { ok: true, bytes: out, isSvgMime, isImageMime, isCssMime, mimeType: meta, hasFragment };
     } catch {
       return { ok: false, reason: "invalid base64 data: image URL" };
     }
@@ -3866,7 +4216,7 @@ export function decodeDataUrlBytes(
       bytes[outIdx++] = 0x80 | (c & 0x3f);
     }
   }
-  return { ok: true, bytes, isSvgMime, isImageMime, isCssMime, mimeType: meta };
+  return { ok: true, bytes, isSvgMime, isImageMime, isCssMime, mimeType: meta, hasFragment };
 }
 
 /** True when `bytes` begins with a supported raster image container signature (PNG/GIF/JPEG/WebP/BMP/ICO/AVIF/HEIF). */
@@ -4593,9 +4943,43 @@ function hasBlockedCssBlobImport(cssText: string): boolean {
  * `data:` image URLs or `@import` `blob:` stylesheet loads (blocking DOM/CSS rasterization
  * and SVG bombs before Blink decodes them).
  */
+function hasBlockedCssBlobFragmentUrl(cssText: string): boolean {
+  const decommented = stripCssComments(cssText);
+  const unescaped = (_ReflectApply(_StringIndexOf, decommented, ["\\"]) as number) >= 0 ? unescapeCssText(decommented) : decommented;
+  const lower = _ReflectApply(_StringToLowerCase, unescaped, []) as string;
+  // Strip C0 control characters (including \t/\n/\r) which WHATWG URL parsing ignores inside URLs.
+  let compact = "";
+  let segStart = 0;
+  for (let i = 0; i < lower.length; i++) {
+    const ch = _ReflectApply(_StringCharCodeAt, lower, [i]) as number;
+    if (ch <= 0x1f) {
+      if (i > segStart) compact += _ReflectApply(_StringSlice, lower, [segStart, i]) as string;
+      segStart = i + 1;
+    }
+  }
+  if (lower.length > segStart) compact += _ReflectApply(_StringSlice, lower, [segStart, lower.length]) as string;
+  let pos = _ReflectApply(_StringIndexOf, compact, ["blob:"]) as number;
+  while (pos >= 0) {
+    let scan = pos + 5;
+    while (scan < compact.length) {
+      const ch = _ReflectApply(_StringCharCodeAt, compact, [scan]) as number;
+      if (ch === 0x23 /* # */) return true;
+      if (ch === 0x22 || ch === 0x27 || ch === 0x29 /* ) */ || ch === 0x3b /* ; */ || ch === 0x7d /* } */ || ch === 0x20) {
+        break;
+      }
+      scan++;
+    }
+    pos = _ReflectApply(_StringIndexOf, compact, ["blob:", scan > pos + 5 ? scan : pos + 5]) as number;
+  }
+  return false;
+}
+
 export function assertSafeCssDataImages(cssText: string, label = "CSS image", maxDim = MAX_SURFACE_DIM): void {
   if (hasBlockedCssBlobImport(cssText)) {
     throw new _RangeError(`${label} rejected: @import with blob: URLs is not permitted.`);
+  }
+  if (hasBlockedCssBlobFragmentUrl(cssText)) {
+    throw new _RangeError(`${label} rejected: blob: URLs with #fragment identifiers are not permitted.`);
   }
   const urls = extractCssDataUrls(cssText);
   if (urls.length === 0) return;
@@ -4614,6 +4998,9 @@ export function assertSafeCssDataImages(cssText: string, label = "CSS image", ma
       const svgCheck = inspectSvgPayload(decoded.bytes, decoded.mimeType);
       if (!svgCheck.ok) {
         throw new _RangeError(`${label} rejected: ${svgCheck.reason}.`);
+      }
+      if (decoded.hasFragment) {
+        throw new _RangeError(`${label} rejected: SVG data: URLs with #fragment view specifications are not permitted.`);
       }
       continue;
     }
@@ -5561,6 +5948,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   const assertSafeDataImageUrl = (rawUrl: string, label: string): void => {
     const normalized = stripWhatwgUrlControls(rawUrl);
     const lower = _ReflectApply(_StringToLowerCase, normalized, []) as string;
+    if (_ReflectApply(_StringStartsWith, lower, ["blob:"]) as boolean) {
+      if ((_ReflectApply(_StringIndexOf, normalized, ["#"]) as number) >= 0) {
+        throw new _RangeError(`${label} rejected: blob: URLs with #fragment identifiers are not permitted.`);
+      }
+      return;
+    }
     if (!(_ReflectApply(_StringStartsWith, lower, ["data:"]) as boolean)) return;
     const decoded = decodeDataUrlBytes(normalized, MAX_IMAGE_BLOB_BYTES);
     if (!decoded.ok) {
@@ -5574,6 +5967,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       const svgCheck = inspectSvgPayload(decoded.bytes, decoded.mimeType);
       if (!svgCheck.ok) {
         throw new _RangeError(`${label} rejected: ${svgCheck.reason}.`);
+      }
+      if (decoded.hasFragment) {
+        throw new _RangeError(`${label} rejected: SVG data: URLs with #fragment view specifications are not permitted.`);
       }
       return;
     }
@@ -7559,9 +7955,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
   const recordImgBlobSrc = (img: object, rawUrl: string): void => {
     const trimmed = stripWhatwgUrlControls(rawUrl);
-    const tracked = _ReflectApply(_MapGet, blobUrlMap, [trimmed]) as WeakRef<Blob> | undefined;
+    const hashIdx = _ReflectApply(_StringIndexOf, trimmed, ["#"]) as number;
+    const lookupUrl = hashIdx >= 0 ? (_ReflectApply(_StringSlice, trimmed, [0, hashIdx]) as string) : trimmed;
+    const tracked = _ReflectApply(_MapGet, blobUrlMap, [lookupUrl]) as WeakRef<Blob> | undefined;
     if (tracked) {
-      _ReflectApply(_WeakMapSet, imgBackingBlob, [img, { url: trimmed, ref: tracked }]);
+      _ReflectApply(_WeakMapSet, imgBackingBlob, [img, { url: lookupUrl, ref: tracked }]);
     } else {
       _ReflectApply(_WeakMapDelete, imgBackingBlob, [img]);
     }

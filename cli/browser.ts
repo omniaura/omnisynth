@@ -622,8 +622,11 @@ export function initScript(seed: number): string {
   };
   const assertSafeCliStyleCss = (cssText) => {
     if (!cssText) return;
-    if (_reflectApply(_indexOf, cssText, ["\\\\"]) >= 0) {
-      throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
+    // Reject any single backslash (U+005C) before CSS/URL parsing so CSS escapes (e.g. \\62 lob: or \\64 ata:) cannot evade guards.
+    for (let bi = 0; bi < cssText.length; bi++) {
+      if (_reflectApply(_charCodeAt, cssText, [bi]) === 0x5c) {
+        throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
+      }
     }
     const stripC0 = (s) => {
       let hasC0 = false;
@@ -732,8 +735,8 @@ export function initScript(seed: number): string {
     if (_reflectApply(_indexOf, normalized, ["data:"]) >= 0 || _reflectApply(_indexOf, stripC0(lower), ["data:"]) >= 0) {
       throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
     }
-    // Line 625 already rejected any single backslash (written as four backslashes in this template literal),
-    // so CSS escapes cannot reach this scan. Reject blob: URLs with #fragment identifiers (e.g. #svgView(...)).
+    // Any single backslash (U+005C) was already rejected above, so CSS escapes cannot reach this scan.
+    // Reject blob: URLs with #fragment identifiers (e.g. #svgView(...)).
     let blobFragPos = _reflectApply(_indexOf, normalized, ["blob:", 0]);
     while (blobFragPos >= 0) {
       let scan = blobFragPos + 5;

@@ -15986,17 +15986,43 @@ test("Pass 56: Promise[Symbol.species] decode/epoch guards, ADTS/MP3 APETAGEX/TA
       }
 
       // (d) %ReadableStreamAsyncIteratorPrototype%.{next,return} + ReadableStream.from stateful-getter TOCTOU + lockSandboxBuiltins stream prototypes.
+      // First verify prototype-backed async iterators (Chromium / Node 24+) explicitly in an isolated synthetic target so Node 22 CI covers it too.
+      {
+        let pEpoch = 1;
+        let pActive = true;
+        const fakeIterProto = {
+          next() { return NativePromise.resolve({ value: "chunk", done: false }); },
+          return() { return NativePromise.resolve({ value: undefined, done: true }); },
+        };
+        class FakeProtoReadableStream {
+          values() { return Object.create(fakeIterProto); }
+          [Symbol.asyncIterator]() { return this.values(); }
+        }
+        const fakeTarget = { ReadableStream: FakeProtoReadableStream };
+        installReusedFrameAsyncGuards({ target: fakeTarget, label: "test", getEpoch: () => pEpoch, isActive: () => pActive, scopeFetch: false });
+        const pIter = new fakeTarget.ReadableStream().values();
+        const protoNext = Object.getPrototypeOf(pIter).next;
+        assert.equal(typeof protoNext, "function");
+        assert.equal(Object.getOwnPropertyDescriptor(fakeIterProto, "next")?.configurable, false);
+        pEpoch = 2;
+        pActive = false;
+        let protoLeaked = false;
+        protoNext.call(pIter).then(() => { protoLeaked = true; });
+        await new NativePromise((r) => setTimeout(r, 30));
+        assert.equal(protoLeaked, false, "%ReadableStreamAsyncIteratorPrototype%.next must be epoch-gated");
+      }
+
       let sEpoch = 1;
       let sActive = true;
       installReusedFrameAsyncGuards({ label: "test", getEpoch: () => sEpoch, isActive: () => sActive, scopeFetch: false });
       const iter = new Blob(["hello"]).stream().values();
-      const rawNext = Object.getPrototypeOf(iter).next;
+      const rawNext = typeof Object.getPrototypeOf(iter)?.next === "function" ? Object.getPrototypeOf(iter).next : iter.next;
       sEpoch = 2;
       sActive = false;
       let leakedAfterStop = false;
       rawNext.call(iter).then(() => { leakedAfterStop = true; });
       await new NativePromise((r) => setTimeout(r, 30));
-      assert.equal(leakedAfterStop, false, "%ReadableStreamAsyncIteratorPrototype%.next must be epoch-gated");
+      assert.equal(leakedAfterStop, false, "ReadableStream async iterator next must be epoch-gated");
 
       sEpoch = 3;
       sActive = true;

@@ -3640,7 +3640,7 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
   const wrapStreamAsyncIteratorProto = (iterProto: object | null | undefined): void => {
     if (!iterProto || typeof iterProto !== "object") return;
     if (_ReflectApply(_WeakSetHas, wrappedAsyncIterProtos, [iterProto]) as boolean) return;
-    _ReflectApply(_WeakSetAdd, wrappedAsyncIterProtos, [iterProto]);
+    let wrappedAny = false;
     for (const methodName of ["next", "return"] as const) {
       const mDesc = _ObjectGetOwnPropertyDescriptor(iterProto, methodName);
       if (!mDesc || typeof mDesc.value !== "function" || mDesc.configurable === false) continue;
@@ -3671,6 +3671,10 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
           });
         },
       });
+      wrappedAny = true;
+    }
+    if (wrappedAny) {
+      _ReflectApply(_WeakSetAdd, wrappedAsyncIterProtos, [iterProto]);
     }
   };
   const wrapStreamAsyncIteratorFactory = (proto: object, key: string | symbol): void => {

@@ -2213,3 +2213,9 @@ test("Pass 49: Hydra freezes regl DynamicVariable objects and prototypes in o0..
   assert.equal(run.status, 0, `Hydra Pass 49 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /HYDRA_PASS49_OK/);
 });
+
+test("Pass 52: Hydra frame wires reused-frame asyncEpoch and installReusedFrameAsyncGuards", () => {
+  const hydraMainSrc = read("hydra/main.ts");
+  assert.match(hydraMainSrc, /asyncEpoch:\s*\{\s*getEpoch:\s*\(\)\s*=>\s*scopedTimers\.getEpoch\(\)/);
+  assert.match(hydraMainSrc, /installReusedFrameAsyncGuards\(\{\s*label:\s*"Hydra",\s*getEpoch:\s*\(\)\s*=>\s*scopedTimers\.getEpoch\(\),\s*scopeFetch:\s*true/);
+});

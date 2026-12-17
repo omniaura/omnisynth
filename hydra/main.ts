@@ -13,6 +13,7 @@ import Hydra from "hydra-synth";
 import { lockWebAudioPrototypes } from "../shared/audio-budget.ts";
 import {
   REUSED_FRAME_BLOCKED_OBSERVERS,
+  installReusedFrameAsyncGuards,
   installScopedEventListeners,
   installScopedTimers,
   installUntrustedFrameSandbox,
@@ -187,6 +188,9 @@ installGraphicsAllocationGuards({
   maxDim: MAX_HYDRA_DIM,
   allowWebglContext: () => allowHostWebglContext,
   disableElementAnimate: true,
+  asyncEpoch: {
+    getEpoch: () => scopedTimers.getEpoch(),
+  },
 });
 // Capture budget-guarded HTMLCanvasElement.prototype.{width,height} accessors AFTER
 // `installGraphicsAllocationGuards()` so host resize/reset paths cannot be intercepted by
@@ -510,6 +514,11 @@ const scopedListeners = installScopedEventListeners({
   label: "Hydra",
   maxListeners: 128,
   pruneAddedDomNodes: true,
+});
+installReusedFrameAsyncGuards({
+  label: "Hydra",
+  getEpoch: () => scopedTimers.getEpoch(),
+  scopeFetch: true,
 });
 
 // Seal core JS built-in constructors, prototypes (including Object.prototype, Array.prototype

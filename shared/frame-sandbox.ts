@@ -49,6 +49,8 @@ const _WeakSet = WeakSet;
 const _WeakSetAdd = WeakSet.prototype.add;
 const _WeakSetHas = WeakSet.prototype.has;
 const _ArrayIsArray = Array.isArray;
+const _Promise = Promise;
+const _PromiseThen = Promise.prototype.then;
 const _URL = typeof URL === "function" ? URL : undefined;
 
 // Capture Animation / RemotePlayback prototypes & methods at module load (before
@@ -3355,4 +3357,192 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       return epoch;
     },
   };
+}
+
+export interface InstallReusedFrameAsyncGuardsOptions {
+  /** Human-readable context name (e.g. "Hydra" or "Strudel"). */
+  label: string;
+  /** Returns the current evaluation/sketch epoch; promises whose creation epoch no longer matches never settle. */
+  getEpoch: () => number;
+  /** Optional predicate returning false when the frame is stopped or settling. */
+  isActive?: () => boolean;
+  /** Also epoch-gate global `fetch()` (safe for Hydra and Strudel). Defaults to true. */
+  scopeFetch?: boolean;
+  /** Optional target object (defaults to `globalThis`) for unit testing. */
+  target?: Record<string, unknown>;
+}
+
+/**
+ * Epoch-gate native background-thread Promise/stream APIs and disable unused WebCrypto
+ * (`crypto.subtle` / `SubtleCrypto`) in long-lived reused desktop frames (`hydra/main.ts`,
+ * `strudel/main.ts`) so untrusted Epoch 1 code cannot schedule cross-epoch macrotasks via
+ * `Blob.prototype.{arrayBuffer,text,bytes,stream}`, `Response.prototype.{arrayBuffer,text,json,bytes,blob}`,
+ * `Request.prototype.{arrayBuffer,text,json,bytes,blob}`, `ReadableStream*Reader.prototype.read`,
+ * `fetch()`, or `crypto.subtle.*` that outlive `stop` or `resetEpoch()`.
+ *
+ * When a call's epoch becomes stale before completion, the returned Promise intentionally
+ * stays pending (never invoking `.then()`, `.catch()`, or `.finally()`).
+ */
+export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuardsOptions): void {
+  const target = opts.target ?? (globalThis as unknown as Record<string, unknown>);
+  const getEpoch = opts.getEpoch;
+  const isActive = opts.isActive;
+  const scopeFetch = opts.scopeFetch ?? true;
+
+  const isCurrent = (ownerEpoch: number): boolean =>
+    getEpoch() === ownerEpoch && (isActive ? isActive() : true);
+
+  const wrapAsyncMethod = (obj: object | undefined, key: string): void => {
+    if (!obj) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(obj, key);
+    if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+    const orig = desc.value as (...args: unknown[]) => unknown;
+    _ObjectDefineProperty(obj, key, {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable ?? true,
+      value(this: unknown, ...args: unknown[]) {
+        if (isActive && !isActive()) {
+          return new _Promise<unknown>(() => {});
+        }
+        const ownerEpoch = getEpoch();
+        const result = _ReflectApply(orig, this, args);
+        if (!result || (typeof result !== "object" && typeof result !== "function")) {
+          return result;
+        }
+        if (typeof (result as Promise<unknown>).then !== "function") {
+          return result;
+        }
+        return new _Promise<unknown>((resolve, reject) => {
+          _ReflectApply(_PromiseThen, result as Promise<unknown>, [
+            (val: unknown) => {
+              if (!isCurrent(ownerEpoch)) return;
+              resolve(val);
+            },
+            (err: unknown) => {
+              if (!isCurrent(ownerEpoch)) return;
+              reject(err);
+            },
+          ]);
+        });
+      },
+    });
+  };
+
+  // Disable unused WebCrypto (`SubtleCrypto` / `crypto.subtle`) — neither Hydra nor Strudel
+  // uses SubtleCrypto, and its background-thread Promises can drive cross-epoch loops.
+  try {
+    const subtleDesc = _ObjectGetOwnPropertyDescriptor(target, "SubtleCrypto");
+    if (!subtleDesc || subtleDesc.configurable !== false) {
+      _ObjectDefineProperty(target, "SubtleCrypto", {
+        value: undefined,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+  } catch {
+    /* ignore */
+  }
+  const CryptoCtor = target.Crypto as { prototype?: object } | undefined;
+  if (CryptoCtor?.prototype) {
+    try {
+      const desc = _ObjectGetOwnPropertyDescriptor(CryptoCtor.prototype, "subtle");
+      if (desc && desc.configurable !== false) {
+        _ObjectDefineProperty(CryptoCtor.prototype, "subtle", {
+          configurable: false,
+          enumerable: desc.enumerable ?? true,
+          get: () => undefined,
+        });
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  const cryptoObj = target.crypto as object | undefined;
+  if (cryptoObj && typeof cryptoObj === "object") {
+    try {
+      const ownDesc = _ObjectGetOwnPropertyDescriptor(cryptoObj, "subtle");
+      if (ownDesc && ownDesc.configurable !== false) {
+        _ObjectDefineProperty(cryptoObj, "subtle", {
+          configurable: false,
+          enumerable: ownDesc.enumerable ?? true,
+          get: () => undefined,
+        });
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const BlobCtor = target.Blob as { prototype?: object } | undefined;
+  if (BlobCtor?.prototype) {
+    for (const m of ["arrayBuffer", "text", "bytes"] as const) {
+      wrapAsyncMethod(BlobCtor.prototype, m);
+    }
+  }
+  const ResponseCtor = target.Response as { prototype?: object } | undefined;
+  if (ResponseCtor?.prototype) {
+    for (const m of ["arrayBuffer", "text", "json", "bytes", "blob"] as const) {
+      wrapAsyncMethod(ResponseCtor.prototype, m);
+    }
+  }
+  const RequestCtor = target.Request as { prototype?: object } | undefined;
+  if (RequestCtor?.prototype) {
+    for (const m of ["arrayBuffer", "text", "json", "bytes", "blob"] as const) {
+      wrapAsyncMethod(RequestCtor.prototype, m);
+    }
+  }
+  const DefaultReaderCtor = target.ReadableStreamDefaultReader as { prototype?: object } | undefined;
+  if (DefaultReaderCtor?.prototype) {
+    wrapAsyncMethod(DefaultReaderCtor.prototype, "read");
+  }
+  const ByobReaderCtor = target.ReadableStreamBYOBReader as { prototype?: object } | undefined;
+  if (ByobReaderCtor?.prototype) {
+    wrapAsyncMethod(ByobReaderCtor.prototype, "read");
+  }
+  const ReadableStreamCtor = target.ReadableStream as { prototype?: object } | undefined;
+  if (ReadableStreamCtor?.prototype) {
+    const asyncIterDesc = _ObjectGetOwnPropertyDescriptor(ReadableStreamCtor.prototype, Symbol.asyncIterator);
+    if (asyncIterDesc && typeof asyncIterDesc.value === "function" && asyncIterDesc.configurable !== false) {
+      const origAsyncIter = asyncIterDesc.value as (this: ReadableStream, ...args: unknown[]) => AsyncIterator<unknown>;
+      _ObjectDefineProperty(ReadableStreamCtor.prototype, Symbol.asyncIterator, {
+        configurable: false,
+        writable: false,
+        enumerable: asyncIterDesc.enumerable ?? false,
+        value(this: ReadableStream, ...args: unknown[]) {
+          const iter = _ReflectApply(origAsyncIter, this, args) as AsyncIterator<unknown>;
+          if (iter && typeof iter === "object" && typeof iter.next === "function") {
+            const origNext = iter.next;
+            _ObjectDefineProperty(iter, "next", {
+              configurable: false,
+              writable: false,
+              enumerable: false,
+              value(...nextArgs: unknown[]) {
+                if (isActive && !isActive()) return new _Promise<IteratorResult<unknown>>(() => {});
+                const ownerEpoch = getEpoch();
+                const p = _ReflectApply(origNext, iter, nextArgs) as Promise<IteratorResult<unknown>>;
+                return new _Promise<IteratorResult<unknown>>((resolve, reject) => {
+                  _ReflectApply(_PromiseThen, p, [
+                    (val: IteratorResult<unknown>) => {
+                      if (!isCurrent(ownerEpoch)) return;
+                      resolve(val);
+                    },
+                    (err: unknown) => {
+                      if (!isCurrent(ownerEpoch)) return;
+                      reject(err);
+                    },
+                  ]);
+                });
+              },
+            });
+          }
+          return iter;
+        },
+      });
+    }
+  }
+  if (scopeFetch) {
+    wrapAsyncMethod(target, "fetch");
+  }
 }

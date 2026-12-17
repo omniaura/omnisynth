@@ -2,6 +2,7 @@ import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, g
 import { createLiveCycleOnsetTracker, installAudioAllocationGuards, lockWebAudioPrototypes } from "../shared/audio-budget.ts";
 import {
   REUSED_FRAME_BLOCKED_OBSERVERS,
+  installReusedFrameAsyncGuards,
   installScopedEventListeners,
   installUntrustedFrameSandbox,
 } from "../shared/frame-sandbox.ts";
@@ -11,8 +12,10 @@ import {
   MAX_STRUDEL_VOICE_DURATION_SECONDS,
   MIN_STRUDEL_CPS,
   type GuardedStrudelHap,
+  type StrudelVoiceTriggerMeta,
   type SuperdoughSoundMapLike,
   captureStrudelSoundMapBaseline,
+  countStrudelPeriodicWaveHarmonics,
   hardenSuperdoughSoundMap,
   lockSandboxBuiltins,
   lockdownStrudelScope,
@@ -70,6 +73,10 @@ const _cancelAnimationFrame = typeof cancelAnimationFrame === "function" ? cance
 const _ArrayPush = Array.prototype.push;
 const _ArrayIndexOf = Array.prototype.indexOf;
 const _ArraySplice = Array.prototype.splice;
+const _performanceNow =
+  typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now.bind(performance)
+    : () => Date.now();
 const _Set = Set;
 const _SetAdd = Set.prototype.add;
 const _SetHas = Set.prototype.has;
@@ -153,13 +160,26 @@ installUntrustedFrameSandbox({
   label: "the Strudel frame",
   extraBlockedGlobals: ["initStrudel", ...REUSED_FRAME_BLOCKED_OBSERVERS],
 });
+let evalEpoch = 0;
+let activeEvalEpoch = 0;
+let settlingEvalEpoch: number | null = null;
+let frameStopped = false;
 let hostAudioContext: BaseAudioContext | null = null;
 let trackUntrustedAudioContexts = false;
 const untrustedAudioContexts = new _Set<AudioContext>();
-installGraphicsAllocationGuards({ disableElementAnimate: true });
+const isLiveFrameActive = (): boolean => !frameStopped && !(settlingEvalEpoch !== null && activeEvalTicket === null);
+const liveAsyncEpoch = {
+  getEpoch: () => evalEpoch,
+  isActive: isLiveFrameActive,
+};
+installGraphicsAllocationGuards({
+  disableElementAnimate: true,
+  asyncEpoch: liveAsyncEpoch,
+});
 installAudioAllocationGuards({
   blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   allowUntrustedContext: () => !trackUntrustedAudioContexts || isFrameActive(),
+  asyncEpoch: liveAsyncEpoch,
   onAudioContextCreated: (ctx) => {
     if (trackUntrustedAudioContexts && ctx !== hostAudioContext) {
       if (!isFrameActive()) {
@@ -601,8 +621,74 @@ function clearTrackedLiveVoices(): void {
  * closes the `superdough()` microtask race where hundreds/thousands of haps dispatched in the
  * same `Cyclist` tick all observe a stale pre-`await` `activeSoundSources.size` and bypass `maxPolyphony`.
  */
-function admitLiveVoiceTrigger(t: unknown, safeVal: unknown) {
+// Sliding-window rate limits (per 1s wall-clock window) for expensive per-trigger synth/buffer
+// allocations in live playback (crackle 2s AudioBuffers, sbd tanh waveshapers, custom PeriodicWave
+// FFTs, reversed sample clones, and ZZFX synchronous JS synthesis).
+const MAX_LIVE_CRACKLE_PER_SEC = 16;
+const MAX_LIVE_SBD_PER_SEC = 32;
+const MAX_LIVE_PERIODIC_WAVE_HARMONICS_PER_SEC = 4096;
+const MAX_LIVE_REVERSED_SAMPLES_PER_SEC = 16;
+const MAX_LIVE_ZZFX_SECONDS_PER_SEC = 8;
+let liveRateWindowStartMs = 0;
+let liveCrackleInWindow = 0;
+let liveSbdInWindow = 0;
+let liveHarmonicsInWindow = 0;
+let liveReversedSamplesInWindow = 0;
+let liveZzfxSecondsInWindow = 0;
+
+function resetLiveRateWindows(): void {
+  liveRateWindowStartMs = _performanceNow();
+  liveCrackleInWindow = 0;
+  liveSbdInWindow = 0;
+  liveHarmonicsInWindow = 0;
+  liveReversedSamplesInWindow = 0;
+  liveZzfxSecondsInWindow = 0;
+}
+
+function advanceLiveRateWindow(): void {
+  const nowMs = _performanceNow();
+  if (nowMs - liveRateWindowStartMs >= 1000 || nowMs < liveRateWindowStartMs) {
+    liveRateWindowStartMs = nowMs;
+    liveCrackleInWindow = 0;
+    liveSbdInWindow = 0;
+    liveHarmonicsInWindow = 0;
+    liveReversedSamplesInWindow = 0;
+    liveZzfxSecondsInWindow = 0;
+  }
+}
+
+function consumeLiveZzfxSeconds(sec: number): boolean {
+  if (frameStopped || !_isFinite(sec) || sec < 0) return false;
+  advanceLiveRateWindow();
+  if (liveZzfxSecondsInWindow + sec > MAX_LIVE_ZZFX_SECONDS_PER_SEC) {
+    return false;
+  }
+  liveZzfxSecondsInWindow += sec;
+  return true;
+}
+
+function admitLiveVoiceTrigger(t: unknown, safeVal: unknown, soundName: string, meta?: StrudelVoiceTriggerMeta) {
   if (frameStopped) return false;
+  advanceLiveRateWindow();
+  if (soundName === "crackle") {
+    if (liveCrackleInWindow >= MAX_LIVE_CRACKLE_PER_SEC) return false;
+    liveCrackleInWindow++;
+  } else if (soundName === "sbd") {
+    if (liveSbdInWindow >= MAX_LIVE_SBD_PER_SEC) return false;
+    liveSbdInWindow++;
+  }
+  const harmonics = countStrudelPeriodicWaveHarmonics(safeVal, soundName);
+  if (harmonics > 0) {
+    if (liveHarmonicsInWindow + harmonics > MAX_LIVE_PERIODIC_WAVE_HARMONICS_PER_SEC) return false;
+    liveHarmonicsInWindow += harmonics;
+  }
+  if (meta?.isSample && safeVal && typeof safeVal === "object") {
+    const speed = (safeVal as Record<string, unknown>).speed;
+    if (typeof speed === "number" && _isFinite(speed) && speed < 0) {
+      if (liveReversedSamplesInWindow >= MAX_LIVE_REVERSED_SAMPLES_PER_SEC) return false;
+      liveReversedSamplesInWindow++;
+    }
+  }
   const now = hostAudioContext ? hostAudioContext.currentTime : 0;
   const startT = typeof t === "number" && _isFinite(t) ? t : now;
   const pruneT = _MathMax(now, startT);
@@ -782,14 +868,10 @@ const evalRafs = new _Map<number, number>();
 let pendingEvalTimeouts = 0;
 let pendingEvalIntervals = 0;
 let pendingEvalRafs = 0;
-let evalEpoch = 0;
-let activeEvalEpoch = 0;
-let settlingEvalEpoch: number | null = null;
-let frameStopped = false;
 const mapSize = (map: Map<unknown, number>): number =>
   _MapSizeGet ? (_ReflectApply(_MapSizeGet, map, []) as number) : map.size;
 const isActiveCurrentEval = (): boolean => activeEvalTicket !== null && activeEvalTicket === generation;
-const isFrameActive = (): boolean => !frameStopped && !(settlingEvalEpoch !== null && activeEvalTicket === null);
+const isFrameActive = isLiveFrameActive;
 
 function closeUntrustedAudioContexts(): void {
   const iter = _ReflectApply(_SetValues, untrustedAudioContexts, []) as IterableIterator<AudioContext>;
@@ -819,6 +901,7 @@ function clearEvalEffects(mode: "all" | "prior-only" = "all"): void {
     settlingEvalEpoch = null;
     evalEpoch++;
     clearTrackedLiveVoices();
+    resetLiveRateWindows();
   } else {
     // `stop` arrived while an async evaluation is settling: allow already-pending `setTimeout`s
     // from `activeEvalEpoch` to fire once so `await new Promise(r => setTimeout(r, ...))` settles
@@ -1148,6 +1231,7 @@ const initialization = initializationRaw.then(async (repl) => {
   hardenSuperdoughSoundMap(capturedSoundMap, {
     allowMeterAnalyze: true,
     getSoundMap: () => capturedSoundMap,
+    consumeZzfxSeconds: consumeLiveZzfxSeconds,
     beforeVoiceTrigger: admitLiveVoiceTrigger,
   });
   captureStrudelSoundMapBaseline(capturedSoundMap);
@@ -1160,6 +1244,12 @@ const initialization = initializationRaw.then(async (repl) => {
   // pattern timers/listeners are revoked on every evaluation and stop.
   scopedListeners.activate();
   installEvalTimers();
+  installReusedFrameAsyncGuards({
+    label: "Strudel",
+    getEpoch: () => evalEpoch,
+    isActive: isFrameActive,
+    scopeFetch: true,
+  });
   // Seal JS built-in constructors, prototypes (including String.prototype after initStrudel's
   // miniAllStrings(), Object/Array/Map/Set/WeakRef/Promise/Function/Number/RegExp/Math/JSON/Error/TypedArray),
   // and iterator prototypes before ready is signaled or any untrusted Strudel code executes.

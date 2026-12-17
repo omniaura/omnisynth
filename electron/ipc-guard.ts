@@ -535,15 +535,68 @@ export function clampDeviceLoginTiming(expiresIn: unknown, interval: unknown): {
   };
 }
 
+export interface BoundedFileReadOptions {
+  /** Refuse symlinks on the final component (`lstatSync` + `O_NOFOLLOW`) and any ancestor directory (`noFollowAncestors`). */
+  noFollow?: boolean;
+  /** Refuse symlinks on any ancestor directory component of an absolute path (automatically enabled when `expectedDev`/`expectedIno` is set). */
+  noFollowAncestors?: boolean;
+  /** Expected `st.dev` captured at consent time; verified against `fstatSync(fd)` to defeat symlink/directory-swap TOCTOU races. */
+  expectedDev?: number;
+  /** Expected `st.ino` captured at consent time; verified against `fstatSync(fd)` to defeat symlink/directory-swap TOCTOU races. */
+  expectedIno?: number;
+}
+
+export interface FileIdentity {
+  realPath: string;
+  dev: number;
+  ino: number;
+}
+
+/**
+ * Verify that no ancestor directory component of `filePath` is a symlink (`lstatSync` per segment).
+ * Defeats parent-directory symlink swaps that POSIX `O_NOFOLLOW` on the final basename does not catch.
+ */
+function assertNoSymlinkAncestors(filePath: string): void {
+  const abs = resolve(filePath);
+  const parts = abs.split(sep);
+  let cur = abs.startsWith(sep) ? sep : parts[0] || "";
+  const startIdx = abs.startsWith(sep) ? 1 : 1;
+  // Walk strictly through ancestor directories (exclude the final basename handled by lstatSync/O_NOFOLLOW).
+  for (let i = startIdx; i < parts.length - 1; i++) {
+    const seg = parts[i];
+    if (!seg) continue;
+    cur = cur === sep ? `${sep}${seg}` : `${cur}${sep}${seg}`;
+    const st = lstatSync(cur);
+    if (st.isSymbolicLink()) {
+      throw new Error(`${basename(filePath)}: symlinked ancestor directory is not allowed`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`${basename(filePath)}: invalid ancestor path`);
+    }
+  }
+}
+
 /**
  * Safely read a regular file up to `maxBytes` without blocking on FIFOs/devices
  * or falling prey to a stat->read TOCTOU swap/growth race.
  * Pass `{ noFollow: true }` to refuse symlinks (`lstatSync` + `O_NOFOLLOW`).
+ * Pass `{ expectedDev, expectedIno }` to verify open-descriptor file identity against
+ * a previously consented regular file (closing parent-directory symlink TOCTOU windows).
  */
-export function readRegularFileBounded(filePath: string, maxBytes: number, opts: { noFollow?: boolean } = {}): Buffer {
+export function readRegularFileBounded(filePath: string, maxBytes: number, opts: BoundedFileReadOptions = {}): Buffer {
+  const checkIdentity = opts.expectedDev !== undefined || opts.expectedIno !== undefined;
+  if (opts.noFollowAncestors || checkIdentity) {
+    assertNoSymlinkAncestors(filePath);
+  }
   const pre = opts.noFollow ? lstatSync(filePath) : statSync(filePath);
   if (opts.noFollow && pre.isSymbolicLink()) throw new Error(`${basename(filePath)}: symlinks are not allowed`);
   if (!pre.isFile()) throw new Error(`${basename(filePath)}: not a regular file`);
+  if (opts.expectedDev !== undefined && pre.dev !== opts.expectedDev) {
+    throw new Error(`${basename(filePath)}: file identity changed after consent`);
+  }
+  if (opts.expectedIno !== undefined && pre.ino !== opts.expectedIno) {
+    throw new Error(`${basename(filePath)}: file identity changed after consent`);
+  }
   if (pre.size > maxBytes) throw new FileTooLargeError(filePath, pre.size, maxBytes);
   const flags =
     constants.O_RDONLY |
@@ -553,6 +606,12 @@ export function readRegularFileBounded(filePath: string, maxBytes: number, opts:
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) throw new Error(`${basename(filePath)}: not a regular file`);
+    if (opts.expectedDev !== undefined && st.dev !== opts.expectedDev) {
+      throw new Error(`${basename(filePath)}: file identity changed after consent`);
+    }
+    if (opts.expectedIno !== undefined && st.ino !== opts.expectedIno) {
+      throw new Error(`${basename(filePath)}: file identity changed after consent`);
+    }
     if (st.size > maxBytes) throw new FileTooLargeError(filePath, st.size, maxBytes);
     const chunks: Buffer[] = [];
     let total = 0;
@@ -2207,9 +2266,22 @@ export const FATAL_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   "allow-universal-access-from-files",
   "unsafely-treat-insecure-origin-as-secure",
   "allow-running-insecure-content",
-  "host-rules",
+  "allow-insecure-localhost",
+  "ignore-certificate-errors",
+  "ignore-certificate-errors-spki-list",
+  "proxy-server",
+  "proxy-pac-url",
+  "proxy-bypass-list",
   "proxy-auto-detect",
+  "host-rules",
+  "host-resolver-rules",
+  "disk-cache-dir",
+  "use-mock-keychain",
+  "password-store",
   "enable-features",
+  "disable-features",
+  "enable-blink-features",
+  "disable-blink-features",
   "force-fieldtrials",
   "force-fieldtrial-params",
   "custom-devtools-frontend",
@@ -2239,14 +2311,6 @@ export const DANGEROUS_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   "remote-allow-origins",
   "allow-file-access-from-files",
   "user-data-dir",
-  "disk-cache-dir",
-  "disable-features",
-  "ignore-certificate-errors",
-  "ignore-certificate-errors-spki-list",
-  "proxy-server",
-  "proxy-pac-url",
-  "proxy-bypass-list",
-  "host-resolver-rules",
 ];
 
 /**

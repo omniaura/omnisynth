@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { bridgeDir, discoveryPath } from "../shared/bridge-discovery";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { app, BrowserWindow } from "electron";
 import type { Attachment, RendererBridgeInfo } from "../shared/ipc";
@@ -13,6 +13,7 @@ import {
   BridgeBodyTooLargeError,
   computeInlineAttachmentBytes,
   createBridgeBodyBudget,
+  type FileIdentity,
   isAllowedBridgeHost,
   MAX_BRIDGE_ATTACHMENT_ID_CHARS,
   MAX_BRIDGE_INLINE_ATTACHMENT_BYTES,
@@ -104,16 +105,16 @@ export class Bridge {
   private server: Server | null = null;
   private info: BridgeInfo | null = null;
   private pending = new Map<string, { resolve: (r: RendererReply) => void; timer: ReturnType<typeof setTimeout> }>();
-  private attachmentGrants = new Map<string, { paths: string[]; expiresAt: number }>();
+  private attachmentGrants = new Map<string, { entries: FileIdentity[]; expiresAt: number }>();
   private bodyBudget = createBridgeBodyBudget(MAX_CONCURRENT_BODY_READS, MAX_INFLIGHT_BODY_BYTES);
   private windowProvider: () => BrowserWindow | null;
-  private readAttachments: (paths: string[]) => Attachment[];
+  private readAttachments: (entries: FileIdentity[], reverify?: (entry: FileIdentity) => void) => Attachment[];
   private dataDir: string | undefined;
   private blockFilePathAttachments: boolean;
 
   constructor(opts: {
     window: () => BrowserWindow | null;
-    readAttachments: (paths: string[]) => Attachment[];
+    readAttachments: (entries: FileIdentity[], reverify?: (entry: FileIdentity) => void) => Attachment[];
     dataDir?: string;
     blockFilePathAttachments?: boolean;
   }) {
@@ -161,15 +162,17 @@ export class Bridge {
     const grant = this.attachmentGrants.get(grantId);
     if (!grant) return [];
     this.attachmentGrants.delete(grantId);
-    // Re-verify each canonical path right before reading to defeat TOCTOU symlink swaps during consent.
+    // Re-verify each canonical path individually RIGHT BEFORE opening it (not in an upfront batch)
+    // and bind open-descriptor (dev, ino) to the consented file identity to defeat parent-directory
+    // symlink swap TOCTOU races even when earlier attachments take hundreds of milliseconds to read.
     const policyOpts = this.attachmentPolicyOpts();
-    const verifiedPaths: string[] = [];
-    for (const expectedRealPath of grant.paths) {
-      const check = resolveAllowedBridgeAttachmentPath(expectedRealPath, policyOpts);
-      if (!check.ok || check.realPath !== expectedRealPath) throw new Error("An attachment changed or became unavailable after consent; please retry.");
-      verifiedPaths.push(check.realPath);
-    }
-    return verifiedPaths.length ? this.readAttachments(verifiedPaths) : [];
+    const reverifyEntry = (entry: FileIdentity) => {
+      const check = resolveAllowedBridgeAttachmentPath(entry.realPath, policyOpts);
+      if (!check.ok || check.realPath !== entry.realPath) {
+        throw new Error("An attachment changed or became unavailable after consent; please retry.");
+      }
+    };
+    return grant.entries.length ? this.readAttachments(grant.entries, reverifyEntry) : [];
   }
 
   async start(): Promise<BridgeInfo> {
@@ -514,6 +517,7 @@ export class Bridge {
       });
     }
     const paths: string[] = [];
+    const entries: FileIdentity[] = [];
     const seenPaths = new Set<string>();
     const policyOpts = this.attachmentPolicyOpts();
     if (rawPaths.length > 64) throw new BridgeAttachmentBlockedError("too many file-path attachments (maximum 64)");
@@ -524,8 +528,16 @@ export class Bridge {
       const check = resolveAllowedBridgeAttachmentPath(p, policyOpts);
       if (!check.ok) throw new BridgeAttachmentBlockedError(check.reason);
       if (!seenPaths.has(check.realPath)) {
+        let st: ReturnType<typeof statSync>;
+        try {
+          st = statSync(check.realPath);
+        } catch {
+          throw new BridgeAttachmentBlockedError("attachment file became unavailable");
+        }
+        if (!st.isFile()) throw new BridgeAttachmentBlockedError("attachment must be a regular file");
         seenPaths.add(check.realPath);
         paths.push(check.realPath);
+        entries.push({ realPath: check.realPath, dev: st.dev, ino: st.ino });
       }
     }
     if (!paths.length) return { inline, paths: [] };
@@ -537,7 +549,7 @@ export class Bridge {
       throw new BridgeAttachmentBlockedError("too many pending attachment grants; complete or cancel existing requests first");
     }
     const grantId = randomBytes(16).toString("hex");
-    this.attachmentGrants.set(grantId, { paths, expiresAt: now + ATTACHMENT_GRANT_TTL_MS });
+    this.attachmentGrants.set(grantId, { entries, expiresAt: now + ATTACHMENT_GRANT_TTL_MS });
     return { inline, paths, grantId };
   }
 

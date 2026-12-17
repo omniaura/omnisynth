@@ -29,10 +29,14 @@ import { installUntrustedFrameSandbox } from "../../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts";
 import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
+  MAX_STRUDEL_CRACKLE_TRIGGERS,
   MAX_STRUDEL_CUMULATIVE_ZZFX_SECONDS,
   MAX_STRUDEL_DUCK_TARGETS,
+  MAX_STRUDEL_PERIODIC_WAVE_HARMONICS,
+  MAX_STRUDEL_REVERSED_SAMPLE_TRIGGERS,
   MAX_STRUDEL_VOICE_DURATION_SECONDS,
   MIN_STRUDEL_CPS,
+  countStrudelPeriodicWaveHarmonics,
   type GuardedStrudelHap,
   type SuperdoughSoundMapLike,
   captureStrudelSoundMapBaseline,
@@ -194,6 +198,9 @@ const METER_UNITS = new Set([1, 2, 4, 8, 16, 32]);
 const MAX_RENDER_SBD_TRIGGERS = 2048;
 let renderZzfxSecondsUsed = 0;
 let renderSbdTriggersUsed = 0;
+let renderCrackleTriggersUsed = 0;
+let renderPeriodicWaveHarmonicsUsed = 0;
+let renderReversedSampleTriggersUsed = 0;
 let resetCoreTimelines: () => void = () => {};
 
 function lookupKnown<T>(map: Record<string, T> | null | undefined, name: string): T | undefined {
@@ -408,10 +415,33 @@ function init(): Promise<void> {
         renderZzfxSecondsUsed += sec;
         return true;
       },
-      beforeVoiceTrigger: (_t, _val, soundName) => {
+      beforeVoiceTrigger: (_t, val, soundName, meta) => {
         if (soundName === "sbd") {
           if (++renderSbdTriggersUsed > MAX_RENDER_SBD_TRIGGERS) {
             throw new _Error(`sbd trigger count exceeds per-render safety limit (${MAX_RENDER_SBD_TRIGGERS}).`);
+          }
+        } else if (soundName === "crackle") {
+          if (++renderCrackleTriggersUsed > MAX_STRUDEL_CRACKLE_TRIGGERS) {
+            throw new _Error(`crackle trigger count exceeds per-render safety limit (${MAX_STRUDEL_CRACKLE_TRIGGERS}).`);
+          }
+        }
+        const harmonics = countStrudelPeriodicWaveHarmonics(val, soundName);
+        if (harmonics > 0) {
+          renderPeriodicWaveHarmonicsUsed += harmonics;
+          if (renderPeriodicWaveHarmonicsUsed > MAX_STRUDEL_PERIODIC_WAVE_HARMONICS) {
+            throw new _Error(
+              `custom waveform harmonic synthesis exceeds per-render safety limit (${MAX_STRUDEL_PERIODIC_WAVE_HARMONICS}).`,
+            );
+          }
+        }
+        if (meta?.isSample && val && typeof val === "object") {
+          const speed = (val as Record<string, unknown>).speed;
+          if (typeof speed === "number" && _isFinite(speed) && speed < 0) {
+            if (++renderReversedSampleTriggersUsed > MAX_STRUDEL_REVERSED_SAMPLE_TRIGGERS) {
+              throw new _Error(
+                `reversed sample trigger count exceeds per-render safety limit (${MAX_STRUDEL_REVERSED_SAMPLE_TRIGGERS}).`,
+              );
+            }
           }
         }
       },
@@ -454,6 +484,9 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
   resetCoreTimelines();
   renderZzfxSecondsUsed = 0;
   renderSbdTriggersUsed = 0;
+  renderCrackleTriggersUsed = 0;
+  renderPeriodicWaveHarmonicsUsed = 0;
+  renderReversedSampleTriggersUsed = 0;
   resetStrudelSoundMapToBaseline(webaudio.soundMap as SuperdoughSoundMapLike);
   resetScope();
   cps = 0.5;
@@ -1199,6 +1232,9 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   _ReflectApply(_SetClear, awaitingIR, []);
   renderZzfxSecondsUsed = 0;
   renderSbdTriggersUsed = 0;
+  renderCrackleTriggersUsed = 0;
+  renderPeriodicWaveHarmonicsUsed = 0;
+  renderReversedSampleTriggersUsed = 0;
   try {
   webaudio.setAudioContext(context);
   webaudio.setSuperdoughAudioController(null);

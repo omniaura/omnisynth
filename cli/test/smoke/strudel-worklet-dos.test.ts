@@ -674,6 +674,14 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
         try { Object.defineProperty(CanvasRenderingContext2D.prototype, 'clearRect', { configurable: false, value: () => {} }); } catch { blockedCanvas2d = true; }
         if (!blockedCanvas2d) throw new Error('CANVAS2D_PROTO_MUTATION_ALLOWED');
 
+        let blockedGlobalProxy = false;
+        try { Object.defineProperty(new Proxy(globalThis, {}), '__p57_proxy', { configurable: false, value: 1 }); } catch { blockedGlobalProxy = true; }
+        if (!blockedGlobalProxy) throw new Error('PROXY_GLOBAL_DEFINE_ALLOWED');
+
+        let blockedRevocableProxy = false;
+        try { Proxy.revocable(globalThis, {}); } catch { blockedRevocableProxy = true; }
+        if (!blockedRevocableProxy) throw new Error('PROXY_REVOCABLE_GLOBAL_ALLOWED');
+
         // Path2D dense decimal string + addPath doubling must be bounded.
         let blockedPath2D = false;
         try {

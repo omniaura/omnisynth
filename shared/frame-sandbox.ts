@@ -4042,16 +4042,21 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
     }
     const src = rawDesc as Record<string, unknown>;
     const snap = _ObjectCreate(null) as PropertyDescriptor;
+    const hasConfigurable = "configurable" in src;
     if ("enumerable" in src) snap.enumerable = Boolean(src.enumerable);
-    if ("configurable" in src) snap.configurable = Boolean(src.configurable);
-    else snap.configurable = true;
+    if (hasConfigurable) snap.configurable = Boolean(src.configurable);
     if ("value" in src) snap.value = src.value;
     if ("writable" in src) snap.writable = Boolean(src.writable);
     if ("get" in src) snap.get = src.get as PropertyDescriptor["get"];
     if ("set" in src) snap.set = src.set as PropertyDescriptor["set"];
-    if (!("configurable" in src)) snap.configurable = true;
-    if (snap.configurable !== true) {
-      return { ok: false };
+    const existing = _ObjectGetOwnPropertyDescriptor(target, key);
+    if (existing === undefined) {
+      if (snap.configurable !== true) return { ok: false };
+    } else {
+      if (snap.configurable === false) return { ok: false };
+      if (!hasConfigurable && existing.configurable === true) {
+        snap.configurable = true;
+      }
     }
     return { ok: true, desc: snap };
   };
@@ -4060,7 +4065,8 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
     if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return false;
     if (_ReflectApply(_SetHas, blockedGlobalProtos, [obj as object])) return true;
     let curProto = _ObjectGetPrototypeOf(target) as object | null;
-    while (curProto && curProto !== targetObjectProto && curProto !== _ObjectProto) {
+    let depth = 0;
+    while (curProto && curProto !== targetObjectProto && curProto !== _ObjectProto && depth++ < 64) {
       if (curProto === obj) return true;
       curProto = _ObjectGetPrototypeOf(curProto) as object | null;
     }
@@ -4186,6 +4192,38 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
     if (enabled && (obj === target || isBlockedProtoTarget(obj))) return false;
     return _ReflectApply(origReflectSetPrototypeOf, targetReflect, [obj, proto]);
   });
+
+  // Block creating a Proxy (or Proxy.revocable) targeting `globalThis` or any global prototype so
+  // untrusted code cannot forward `Object.defineProperty`/`Object.seal`/`Reflect.defineProperty`
+  // through a Proxy wrapper to bypass the identity checks above.
+  const targetProxy = target.Proxy as typeof Proxy | undefined;
+  const proxyGlobalDesc = _ObjectGetOwnPropertyDescriptor(target, "Proxy");
+  if (typeof targetProxy === "function" && (!proxyGlobalDesc || proxyGlobalDesc.configurable !== false)) {
+    const origRevocable = targetProxy.revocable;
+    if (typeof origRevocable === "function") {
+      wrapMethod(targetProxy, "revocable", function revocable(pTarget: object, handler: ProxyHandler<object>) {
+        if (enabled && (pTarget === target || isBlockedProtoTarget(pTarget))) {
+          throw new _TypeError(`Creating a Proxy around globalThis or its prototypes is disabled in ${label}.`);
+        }
+        return _ReflectApply(origRevocable, targetProxy, [pTarget, handler]);
+      });
+    }
+    const guardedProxy: typeof Proxy = new _Proxy(targetProxy, {
+      construct(ctor, argArray, newTarget): object {
+        const pTarget = argArray[0];
+        if (enabled && (pTarget === target || isBlockedProtoTarget(pTarget))) {
+          throw new _TypeError(`Creating a Proxy around globalThis or its prototypes is disabled in ${label}.`);
+        }
+        return _ReflectConstruct(ctor, argArray, newTarget === guardedProxy ? ctor : newTarget) as object;
+      },
+    });
+    _ObjectDefineProperty(target, "Proxy", {
+      configurable: true,
+      writable: true,
+      enumerable: proxyGlobalDesc?.enumerable ?? false,
+      value: guardedProxy,
+    });
+  }
 
   return {
     enable() {

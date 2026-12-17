@@ -16453,9 +16453,32 @@ test("Pass 57: synthetic OfflineAudioCompletionEvent, Path2D decimal/arc tokeniz
     };
     fakeGlobal.Object = fakeObject;
     fakeGlobal.Reflect = fakeReflect;
+    const fakeProxy = Object.assign(
+      function FakeProxy(t: object, h: ProxyHandler<object>) {
+        return new Proxy(t, h);
+      },
+      { revocable: Proxy.revocable },
+    );
+    fakeGlobal.Proxy = fakeProxy;
 
     const guard = installGlobalDefineGuard({ target: fakeGlobal, label: "Pass 57 test" });
     guard.enable();
+
+    // Proxy-wrapped globalThis and global prototypes must be rejected (both `new Proxy` and `Proxy.revocable`).
+    const GuardedProxy = fakeGlobal.Proxy as typeof Proxy;
+    assert.throws(() => new GuardedProxy(fakeGlobal, {}), /Creating a Proxy around globalThis/);
+    assert.throws(() => GuardedProxy.revocable(fakeGlobal, {}), /Creating a Proxy around globalThis/);
+    assert.throws(() => new GuardedProxy(fakeWindowProto, {}), /Creating a Proxy around globalThis/);
+    assert.throws(() => new GuardedProxy(fakeWindowProps, {}), /Creating a Proxy around globalThis/);
+    // Proxying ordinary objects must continue to work normally.
+    const normalProxy = new GuardedProxy({ ok: true }, {});
+    assert.equal(normalProxy.ok, true);
+
+    // Dynamically attached prototype in globalThis's chain (e.g. via __proto__) must also be blocked.
+    const lateProto = Object.create(Object.prototype) as Record<PropertyKey, unknown>;
+    Object.setPrototypeOf(fakeWindowProps, lateProto);
+    assert.throws(() => fakeObject.defineProperty(lateProto, "late", { value: 1, configurable: false }), /global prototypes/);
+    assert.throws(() => new GuardedProxy(lateProto, {}), /Creating a Proxy around globalThis/);
 
     // Bypass A: function object passed to Object.defineProperties
     const fnProps = Object.assign(() => {}, {

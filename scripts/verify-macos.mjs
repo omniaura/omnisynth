@@ -131,8 +131,9 @@ await withCleanup(async () => {
       assert.equal(inspectProbe.stdout.trim(), pkg.version, `${inspectFlag} must not divert or pause packaged OmniSynth`);
     }
     // Disallowed child-process / sandbox-bypass / keylog Chromium switches must fail closed immediately.
-    const launcherMarker = join(root, "chromium-cmd-prefix-probe.txt");
-    const keylogMarker = join(root, "ssl-keylog-probe.txt");
+    const appProbeDir = mkdtempSync(join(root, "app-probe-"));
+    const launcherMarker = join(appProbeDir, "chromium-cmd-prefix-probe.txt");
+    const keylogMarker = join(appProbeDir, "ssl-keylog-probe.txt");
     for (const badSwitch of [
       `--utility-cmd-prefix=/usr/bin/touch ${launcherMarker}`,
       "--disable-web-security",
@@ -162,16 +163,20 @@ await withCleanup(async () => {
       assert.equal(existsSync(launcherMarker), false, `Disallowed switch ${badSwitch} must not execute child launcher commands`);
       assert.equal(existsSync(keylogMarker), false, `Disallowed switch ${badSwitch} must not create keylog files`);
     }
-    // Disallowed TLS-downgrade / env-proxy / keylog environment variables must fail closed on direct binary launches
-    // and be stripped cleanly by the bundled CLI launcher.
-    for (const [envName, envVal] of [
-      ["NODE_TLS_REJECT_UNAUTHORIZED", "0"],
-      ["NODE_USE_ENV_PROXY", "1"],
-      ["SSLKEYLOGFILE", keylogMarker],
-      ["CHROME_LOG_FILE", keylogMarker],
-      ["ELECTRON_ENABLE_LOGGING", "0"],
-      ["ELECTRON_DISABLE_SANDBOX", ""],
-      ["SSL_CERT_FILE", keylogMarker],
+    // Disallowed TLS-downgrade / env-proxy / keylog / Node diagnostic environment variables must fail closed on direct
+    // binary launches and be stripped cleanly (without creating side-effect paths) by the bundled CLI launcher.
+    for (const [envName, envVal, checkLauncherNoCreate] of [
+      ["NODE_TLS_REJECT_UNAUTHORIZED", "0", false],
+      ["NODE_USE_ENV_PROXY", "1", false],
+      ["SSLKEYLOGFILE", join(appProbeDir, "env-sslkeylog"), true],
+      ["CHROME_LOG_FILE", join(appProbeDir, "env-chromelog"), true],
+      ["ELECTRON_ENABLE_LOGGING", "0", false],
+      ["ELECTRON_DISABLE_SANDBOX", "", false],
+      ["SSL_CERT_FILE", join(appProbeDir, "env-sslcert"), false],
+      ["NODE_REDIRECT_WARNINGS", join(appProbeDir, "env-warnings"), true],
+      ["NODE_COMPILE_CACHE", join(appProbeDir, "env-compile-cache"), true],
+      ["NODE_V8_COVERAGE", join(appProbeDir, "env-v8-coverage"), true],
+      ["NODE_REPL_EXTERNAL_MODULE", join(appProbeDir, "env-repl-module"), false],
     ]) {
       const badEnvProbe = spawnSync(appBinary, ["--omnisynth-cli", "--version"], {
         encoding: "utf8",
@@ -179,14 +184,22 @@ await withCleanup(async () => {
         timeout: 30000,
       });
       assert.notEqual(badEnvProbe.status, 0, `Packaged OmniSynth must reject ${envName}`);
-      assert.match(badEnvProbe.stderr || "", /refusing disallowed TLS\/proxy environment variable/, `Expected env rejection for ${envName}`);
+      assert.match(
+        badEnvProbe.stderr || "",
+        /refusing disallowed TLS\/proxy environment variable|can't be used with kDisableNodeOptionsEnv/,
+        `Expected env rejection for ${envName}`,
+      );
+      const launcherVal = checkLauncherNoCreate ? `${envVal}-launcher` : envVal;
       const launcherClean = spawnSync(launcher, ["--version"], {
         encoding: "utf8",
-        env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME ?? "/tmp", [envName]: envVal },
+        env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME ?? "/tmp", [envName]: launcherVal },
         timeout: 30000,
       });
       assert.equal(launcherClean.status, 0, `Bundled launcher must scrub ${envName} (stderr: ${launcherClean.stderr})`);
       assert.equal(launcherClean.stdout.trim(), pkg.version);
+      if (checkLauncherNoCreate) {
+        assert.equal(existsSync(launcherVal), false, `Bundled launcher must scrub ${envName} before Node/Electron creates ${launcherVal}`);
+      }
     }
     if (signed) {
       run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", app]);

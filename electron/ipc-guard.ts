@@ -2382,7 +2382,17 @@ export function findFatalPackagedEnvVars(
   if (Object.hasOwn(env, "ELECTRON_NO_ASAR") && env.ELECTRON_NO_ASAR !== undefined) {
     found.push("ELECTRON_NO_ASAR");
   }
-  for (const key of ["SSL_CERT_FILE", "SSL_CERT_DIR", "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES"] as const) {
+  for (const key of [
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "OPENSSL_CONF",
+    "OPENSSL_MODULES",
+    "OPENSSL_ENGINES",
+    "NODE_REDIRECT_WARNINGS",
+    "NODE_V8_COVERAGE",
+    "NODE_COMPILE_CACHE",
+    "NODE_REPL_EXTERNAL_MODULE",
+  ] as const) {
     if (typeof env[key] === "string" && env[key].trim().length > 0) {
       found.push(key);
     }
@@ -2390,7 +2400,7 @@ export function findFatalPackagedEnvVars(
   return found;
 }
 
-/** Auxiliary Chromium/Electron logging, sandbox, OpenSSL, and ASAR-bypass env vars scrubbed on packaged/CLI startup. */
+/** Auxiliary Chromium/Electron logging, sandbox, OpenSSL, Node file-write/cache, and ASAR-bypass env vars scrubbed on packaged/CLI startup. */
 export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "CHROME_LOG_FILE",
   "ELECTRON_ENABLE_LOGGING",
@@ -2402,7 +2412,41 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "OPENSSL_CONF",
   "OPENSSL_MODULES",
   "OPENSSL_ENGINES",
+  "NODE_REDIRECT_WARNINGS",
+  "NODE_V8_COVERAGE",
+  "NODE_COMPILE_CACHE",
+  "NODE_REPL_EXTERNAL_MODULE",
 ];
+
+/**
+ * True when `raw` is a loopback URL targeting one of OmniSynth's own internal ports
+ * (such as the local HTTP bridge or QA CDP port), so custom provider inference/model
+ * requests cannot probe OmniSynth's own privileged local servers.
+ */
+export function isBlockedLoopbackPortUrl(
+  raw: unknown,
+  blockedPorts: ReadonlyArray<number | null | undefined>,
+): boolean {
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  const u = URL.parse(raw.trim());
+  if (!u) return false;
+  const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+  const isLocalHost =
+    host === "localhost" ||
+    host === "0.0.0.0" ||
+    host === "[::]" ||
+    host === "[::1]" ||
+    host === "[::ffff:0:0]" ||
+    /^127(?:\.\d{1,3}){3}$/.test(host) ||
+    /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host);
+  if (!isLocalHost) return false;
+  const effectivePort = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : u.protocol === "http:" ? 80 : NaN;
+  if (!Number.isInteger(effectivePort) || effectivePort < 1 || effectivePort > 65535) return false;
+  for (const p of blockedPorts) {
+    if (typeof p === "number" && Number.isInteger(p) && p === effectivePort) return true;
+  }
+  return false;
+}
 
 const FATAL_PACKAGED_SWITCH_SET = new Set(FATAL_PACKAGED_CHROMIUM_SWITCHES);
 

@@ -50,6 +50,34 @@ const _StringSlice = String.prototype.slice;
 const _StringCharCodeAt = String.prototype.charCodeAt;
 const _Number = Number;
 const _isFinite = Number.isFinite;
+const _SymbolToStringTag = Symbol.toStringTag;
+const _ObjectToString = Object.prototype.toString;
+// Capture native WebIDL brand-checked getters at module load so `Proxy` wrappers and
+// forged prototype chains cannot masquerade as real media/canvas/ImageData elements.
+const _htmlCanvasWidthGet =
+  typeof HTMLCanvasElement === "function"
+    ? _ObjectGetOwnPropertyDescriptor(HTMLCanvasElement.prototype, "width")?.get
+    : undefined;
+const _offscreenCanvasWidthGet =
+  typeof OffscreenCanvas === "function"
+    ? _ObjectGetOwnPropertyDescriptor(OffscreenCanvas.prototype, "width")?.get
+    : undefined;
+const _imageBitmapWidthGet =
+  typeof ImageBitmap === "function"
+    ? _ObjectGetOwnPropertyDescriptor(ImageBitmap.prototype, "width")?.get
+    : undefined;
+const _htmlImageNaturalWidthGet =
+  typeof HTMLImageElement === "function"
+    ? _ObjectGetOwnPropertyDescriptor(HTMLImageElement.prototype, "naturalWidth")?.get
+    : undefined;
+const _htmlVideoWidthGet =
+  typeof HTMLVideoElement === "function"
+    ? _ObjectGetOwnPropertyDescriptor(HTMLVideoElement.prototype, "videoWidth")?.get
+    : undefined;
+const _imageDataDataGet =
+  typeof ImageData === "function"
+    ? _ObjectGetOwnPropertyDescriptor(ImageData.prototype, "data")?.get
+    : undefined;
 
 const HYDRA_BLOCKED_GLSL_LOOP_WORDS = new _Set(["for", "while", "do"]);
 const MAX_HYDRA_CUSTOM_CALL_WEIGHT = 32;
@@ -1247,6 +1275,15 @@ export function hardenHydraRuntime(
       });
     }
   }
+  const hasNativeBrand = (val: object, getter: ((this: unknown) => unknown) | undefined): boolean => {
+    if (typeof getter !== "function") return false;
+    try {
+      _ReflectApply(getter, val, []);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const assertSafeHydraSourceSrc = (srcVal: unknown, label: string): void => {
     if (srcVal === null || srcVal === undefined) return;
     // Reject JS arrays (cyclic RectArray causes infinite loop in regl/lib/util/flatten.js)
@@ -1259,23 +1296,70 @@ export function hardenHydraRuntime(
       if (srcVal.byteLength > MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES) {
         throw new _RangeError(`${label} TypedArray exceeds maximum texture byte limit.`);
       }
-    } else {
-      const srcRec = srcVal as Record<string, unknown>;
-      if ("data" in srcRec || "shape" in srcRec || "stride" in srcRec || "mipmap" in srcRec) {
-        throw new _TypeError(`${label} does not allow NDArray/mipmap descriptors.`);
+      return;
+    }
+    const srcRec = srcVal as Record<PropertyKey, unknown>;
+    const inBrowserDom = typeof HTMLCanvasElement === "function";
+    if (inBrowserDom) {
+      // Check native WebIDL internal slots via captured prototype getters so `Proxy` traps
+      // (`has: () => false`, `getPrototypeOf: () => HTMLCanvasElement.prototype`) cannot
+      // smuggle NDArray `{ shape, stride, offset, data }` descriptors into regl's pre-GL pool.
+      const isNativeImageData = hasNativeBrand(srcVal, _imageDataDataGet);
+      const isNativeMediaOrCanvas =
+        !isNativeImageData &&
+        (hasNativeBrand(srcVal, _htmlCanvasWidthGet) ||
+          hasNativeBrand(srcVal, _offscreenCanvasWidthGet) ||
+          hasNativeBrand(srcVal, _imageBitmapWidthGet) ||
+          hasNativeBrand(srcVal, _htmlImageNaturalWidthGet) ||
+          hasNativeBrand(srcVal, _htmlVideoWidthGet));
+      if (!isNativeImageData && !isNativeMediaOrCanvas) {
+        throw new _TypeError(`${label} must be a valid native media/canvas/ImageData element or bounded TypedArray.`);
       }
-      const inBrowserDom = typeof HTMLCanvasElement === "function";
-      if (inBrowserDom) {
-        const isAllowedElement =
-          srcVal instanceof HTMLCanvasElement ||
-          (typeof OffscreenCanvas === "function" && srcVal instanceof OffscreenCanvas) ||
-          (typeof ImageBitmap === "function" && srcVal instanceof ImageBitmap) ||
-          (typeof HTMLImageElement === "function" && srcVal instanceof HTMLImageElement) ||
-          (typeof HTMLVideoElement === "function" && srcVal instanceof HTMLVideoElement) ||
-          (typeof ImageData === "function" && srcVal instanceof ImageData);
-        if (!isAllowedElement) {
-          throw new _TypeError(`${label} must be a valid media/canvas/ImageData element or bounded TypedArray.`);
+      if (isNativeImageData && _imageDataDataGet) {
+        const pixels = _ReflectApply(_imageDataDataGet, srcVal, []) as Uint8ClampedArray | undefined;
+        if (!pixels || !_isArrayBufferView(pixels) || pixels.byteLength > MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES) {
+          throw new _RangeError(`${label} ImageData exceeds maximum texture byte limit.`);
         }
+      }
+      // Also guard real native elements against expando NDArray properties + `Symbol.toStringTag` spoofing.
+      if (
+        _ObjectHasOwn(srcRec, _SymbolToStringTag) ||
+        "shape" in srcRec ||
+        "stride" in srcRec ||
+        "mipmap" in srcRec ||
+        srcRec.shape !== undefined ||
+        srcRec.stride !== undefined ||
+        srcRec.mipmap !== undefined ||
+        (!isNativeImageData && ("data" in srcRec || srcRec.data !== undefined))
+      ) {
+        throw new _TypeError(`${label} does not allow NDArray/mipmap descriptors or spoofed Symbol.toStringTag.`);
+      }
+      const tag = _ReflectApply(_ObjectToString, srcVal, []) as string;
+      if (
+        tag !== "[object HTMLCanvasElement]" &&
+        tag !== "[object OffscreenCanvas]" &&
+        tag !== "[object ImageBitmap]" &&
+        tag !== "[object HTMLImageElement]" &&
+        tag !== "[object HTMLVideoElement]" &&
+        tag !== "[object ImageData]"
+      ) {
+        throw new _TypeError(`${label} must have a valid native media/canvas/ImageData tag.`);
+      }
+    } else {
+      // Non-DOM unit-test fallback: check both `in` and `[[Get]]` so a `Proxy` with a lying `has` trap
+      // cannot smuggle NDArray `{ shape, stride, offset, data }` descriptors.
+      if (
+        _ObjectHasOwn(srcRec, _SymbolToStringTag) ||
+        "data" in srcRec ||
+        "shape" in srcRec ||
+        "stride" in srcRec ||
+        "mipmap" in srcRec ||
+        srcRec.data !== undefined ||
+        srcRec.shape !== undefined ||
+        srcRec.stride !== undefined ||
+        srcRec.mipmap !== undefined
+      ) {
+        throw new _TypeError(`${label} does not allow NDArray/mipmap descriptors.`);
       }
     }
   };

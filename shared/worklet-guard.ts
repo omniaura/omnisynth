@@ -41,6 +41,15 @@ export interface WorkletGuardOptions {
     getEpoch: () => number;
     isActive?: () => boolean;
   };
+  /** Optional host predicate identifying trusted AudioWorklet instances exempt from untrusted lifetime module exhaustion. */
+  isTrustedWorklet?: (worklet: unknown) => boolean;
+  /** Optional global property name for a one-time host-claimable controller (`{ markTrustedWorklet, setAsyncEpoch }`), deleted on first claim. */
+  claimControlGlobal?: string;
+}
+
+export interface WorkletGuardController {
+  markTrustedWorklet(worklet: unknown): void;
+  setAsyncEpoch(epoch: { getEpoch: () => number; isActive?: () => boolean } | undefined): void;
 }
 
 export interface WorkletSpecifierSpan {
@@ -1721,6 +1730,7 @@ export function installWorkletAddModuleGuard(
   if (!addDesc || typeof addDesc.value !== "function" || addDesc.configurable === false) return;
 
   const _ReflectApply = Reflect.apply;
+  const _ReflectDeleteProperty = Reflect.deleteProperty;
   const _Promise = Promise;
   const _PromiseThen = Promise.prototype.then;
   const _SymbolIterator = Symbol.iterator;
@@ -1728,6 +1738,9 @@ export function installWorkletAddModuleGuard(
   const _SetHas = Set.prototype.has;
   const _SetAdd = Set.prototype.add;
   const _SetDelete = Set.prototype.delete;
+  const _WeakSet = WeakSet;
+  const _WeakSetHas = WeakSet.prototype.has;
+  const _WeakSetAdd = WeakSet.prototype.add;
   const _Map = Map;
   const _MapHas = Map.prototype.has;
   const _MapGet = Map.prototype.get;
@@ -1821,9 +1834,54 @@ export function installWorkletAddModuleGuard(
   const maxBytes = opts.maxBytes ?? 2 * 1024 * 1024;
   const maxModules = opts.maxModules ?? 256;
   const maxConcurrent = opts.maxConcurrent ?? 16;
-  const asyncEpoch = opts.asyncEpoch;
+  let asyncEpoch = opts.asyncEpoch;
+  const isTrustedWorkletOpt = opts.isTrustedWorklet;
+  const trustedWorklets = new _WeakSet<object>();
+  const isTrustedWorklet = (w: unknown): boolean => {
+    if (isTrustedWorkletOpt) {
+      try {
+        if (isTrustedWorkletOpt(w)) return true;
+      } catch {
+        /* ignore */
+      }
+    }
+    return Boolean(w && typeof w === "object" && _ReflectApply(_WeakSetHas, trustedWorklets, [w]));
+  };
   const isEpochCurrent = (ownerEpoch: number): boolean =>
     !asyncEpoch || (asyncEpoch.getEpoch() === ownerEpoch && (asyncEpoch.isActive ? asyncEpoch.isActive() : true));
+  if (typeof opts.claimControlGlobal === "string" && opts.claimControlGlobal.length > 0) {
+    const claimKey = opts.claimControlGlobal;
+    let claimed = false;
+    const claimController = (): WorkletGuardController | null => {
+      if (claimed) return null;
+      claimed = true;
+      try {
+        _ReflectDeleteProperty(globalThis, claimKey);
+      } catch {
+        /* ignore */
+      }
+      const ctrl = _ObjectCreate(null) as WorkletGuardController;
+      ctrl.markTrustedWorklet = (worklet: unknown) => {
+        if (worklet && typeof worklet === "object") {
+          _ReflectApply(_WeakSetAdd, trustedWorklets, [worklet]);
+        }
+      };
+      ctrl.setAsyncEpoch = (nextEpoch) => {
+        asyncEpoch = nextEpoch;
+      };
+      return ctrl;
+    };
+    try {
+      _ObjectDefineProperty(globalThis, claimKey, {
+        value: claimController,
+        writable: false,
+        configurable: true,
+        enumerable: false,
+      });
+    } catch {
+      /* ignore */
+    }
+  }
 
   const analyzeModule = createAnalyzer();
   const pageHref = typeof location !== "undefined" && typeof location.href === "string" ? location.href : "";
@@ -1939,6 +1997,7 @@ export function installWorkletAddModuleGuard(
     url: unknown,
     options: WorkletOptions | undefined,
     ownerEpoch: number,
+    trusted: boolean,
   ): Promise<void> {
     for (let i = 0; i < blockedCssWorklets.length; i++) {
       if (this === blockedCssWorklets[i]) {
@@ -1990,12 +2049,13 @@ export function installWorkletAddModuleGuard(
     if (activeWorkletLoads >= maxConcurrent) {
       throw new _Error(`Too many concurrent worklet loads in ${label}.`);
     }
-    if (loadedWorklets >= maxModules) {
+    if (!trusted && loadedWorklets >= maxModules) {
       throw new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`);
     }
 
     activeWorkletLoads++;
     let reservedModules = 0;
+    let trustedGraphModules = 0;
     let committed = false;
     const createdBlobUrls: Record<number, string> = _ObjectCreate(null);
     let createdBlobCount = 0;
@@ -2021,11 +2081,17 @@ export function installWorkletAddModuleGuard(
         const cur = queue[qHead++];
         if (_ReflectApply(_MapHas, nodes, [cur.href])) continue;
 
-        if (loadedWorklets >= maxModules) {
-          throw new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`);
+        if (trusted) {
+          if (++trustedGraphModules > maxModules) {
+            throw new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`);
+          }
+        } else {
+          if (loadedWorklets >= maxModules) {
+            throw new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`);
+          }
+          loadedWorklets++;
+          reservedModules++;
         }
-        loadedWorklets++;
-        reservedModules++;
 
         const res = await _fetch(cur.href, fetchOpts);
         const ok = _ResponseOkGet ? Boolean(_ReflectApply(_ResponseOkGet, res, [])) : res.ok;
@@ -2251,7 +2317,7 @@ export function installWorkletAddModuleGuard(
       const preludeUrl = makeJsBlobUrl(preludeSource);
       const shimUrl = makeJsBlobUrl(`import ${_JSONStringify(preludeUrl)};\nimport ${_JSONStringify(entryBlobUrl)};\n`);
 
-      if (!isEpochCurrent(ownerEpoch)) {
+      if (!trusted && !isEpochCurrent(ownerEpoch)) {
         return;
       }
 
@@ -2267,7 +2333,7 @@ export function installWorkletAddModuleGuard(
       return await addPromise;
     } finally {
       activeWorkletLoads--;
-      if (!committed) {
+      if (!committed && !trusted) {
         loadedWorklets -= reservedModules;
       }
       for (let i = 0; i < createdBlobCount; i++) {
@@ -2277,12 +2343,13 @@ export function installWorkletAddModuleGuard(
   };
 
   const guardedAddModule = function (this: unknown, url: unknown, options?: WorkletOptions): Promise<void> {
-    if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
+    const trusted = isTrustedWorklet(this);
+    if (!trusted && asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
       return new _Promise<void>(() => {});
     }
     const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
-    const p = _ReflectApply(runGuardedAddModule, this, [url, options, ownerEpoch]) as Promise<void>;
-    if (!asyncEpoch) return p;
+    const p = _ReflectApply(runGuardedAddModule, this, [url, options, ownerEpoch, trusted]) as Promise<void>;
+    if (trusted || !asyncEpoch) return p;
     return new _Promise<void>((resolve, reject) => {
       _ReflectApply(_PromiseThen, p, [
         (val: void) => {

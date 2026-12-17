@@ -3307,6 +3307,9 @@ test("Pass 54: samples() validates combined baseUrl/_base/nested-_base + entry U
     // Superdough mutates `baseUrl = value._base || baseUrl` across subsequent top-level entries.
     [{ a: { _base: "data", c3: "/ok.wav" }, b: ":audio/wav;base64,AAAA" }, undefined],
     [{ a: { _base: "blob", c3: "/ok.wav" }, b: ":http://127.0.0.1/uuid" }, "https://example.test/"],
+    // Conflicting top-level `_base` and explicit `baseUrl`: reject split scheme under either precedence.
+    [{ _base: "data", x: ":audio/wav;base64,AAAA" }, "https://example.test/"],
+    [{ _base: "https://example.test/", x: ":audio/wav;base64,AAAA" }, "data"],
   ] as const) {
     assert.throws(
       () => wrapped(mapArg, baseArg),
@@ -3333,11 +3336,12 @@ test("Pass 54: samples() validates combined baseUrl/_base/nested-_base + entry U
     await new Promise<void>((r) => srv.close(() => r()));
   }
 
-  // 3. Legitimate https `_base` + relative/nested entries continue to work.
+  // 3. Legitimate https `_base` + relative/nested entries (including nested `_base` > half MAX_SAMPLE_URL_LENGTH) continue to work.
+  const longNestedBase = `https://example.test/${"a".repeat(1200)}/`;
   await wrapped({
     _base: "https://example.test/bank/",
     kick: "kick.wav",
-    piano: { _base: "https://example.test/piano/", c3: "c3.wav", c4: ["c4a.wav", "c4b.wav"] },
+    piano: { _base: longNestedBase, c3: "c3.wav", c4: ["c4a.wav", "c4b.wav"] },
   });
   assert.equal(received.length, 1);
 });

@@ -14660,8 +14660,9 @@ test("Pass 53: MP4 metadata-box/fourcc & <=768B AAC PCE bounds, OfflineAudioCont
         suspend() { return new Promise((r) => { resolveSuspend = r; }); }
         resume() { return Promise.resolve(); }
       }
+      let nativeAcCloses = 0;
       class FakeAc {
-        close() { return Promise.resolve(); }
+        close() { nativeAcCloses++; return Promise.resolve(); }
         suspend() { return Promise.resolve(); }
         resume() { return new Promise((r) => { resolveAcResume = r; }); }
       }
@@ -14751,10 +14752,15 @@ test("Pass 53: MP4 metadata-box/fourcc & <=768B AAC PCE bounds, OfflineAudioCont
       void new Response().formData().then(() => staleCallbacks++, () => staleCallbacks++);
 
       let streamWriteFired = 0;
-      const ws = new WritableStream({ write() { streamWriteFired++; } });
-      const rs = new ReadableStream({
-        start(c) { c.enqueue("a"); c.close(); },
-      });
+      let strategySizeFired = 0;
+      const ws = new WritableStream(
+        { write() { streamWriteFired++; } },
+        { highWaterMark: 1, size() { strategySizeFired++; return 1; } },
+      );
+      const rs = new ReadableStream(
+        { start(c) { c.enqueue("a"); c.close(); } },
+        { highWaterMark: 1, size() { return 1; } },
+      );
       const valsIter = rs.values();
       void valsIter.next().then(() => staleCallbacks++, () => staleCallbacks++);
 
@@ -14770,13 +14776,22 @@ test("Pass 53: MP4 metadata-box/fourcc & <=768B AAC PCE bounds, OfflineAudioCont
         body: null,
         arrayBuffer: async () => new TextEncoder().encode("export const x = 1;").buffer,
       });
-      // Piping into an Epoch-1 WritableStream during Epoch 2 must not invoke Epoch-1 write callback.
+      // Piping into an Epoch-1 WritableStream during Epoch 2 must not invoke Epoch-1 write OR strategy size callbacks.
       const writer = ws.getWriter();
       await writer.write("late-chunk").catch(() => {});
+      // Inactive-frame AudioContext.close() must still invoke native close() and free the slot without settling to untrusted code.
+      active = false;
+      const closesBefore = nativeAcCloses;
+      void a3.close().then(() => staleCallbacks++, () => staleCallbacks++);
       await new Promise((r) => setTimeout(r, 35));
-      assert.equal(staleCallbacks, 0, "stale-epoch promises across blob/replace/suspend/resume/addModule/formData/values must never settle");
+      assert.equal(nativeAcCloses, closesBefore + 1, "inactive-epoch AudioContext.close() must still invoke native teardown");
+      active = true;
+      const a4 = new AudioContext();
+      assert.ok(a4, "AudioContext slot must be freed after inactive-epoch close()");
+      assert.equal(staleCallbacks, 0, "stale-epoch promises across blob/replace/suspend/resume/addModule/formData/values/close must never settle");
       assert.equal(origAddCalls, 0, "stale-epoch addModule must abort before invoking native origAdd");
       assert.equal(streamWriteFired, 0, "stale-epoch WritableStream write callback must never run in Epoch 2");
+      assert.equal(strategySizeFired, 0, "stale-epoch queuing-strategy size callback must never run in Epoch 2");
       console.log("PASS53_ASYNC_OK");
     `;
     const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
@@ -14823,6 +14838,8 @@ test("Pass 53: MP4 metadata-box/fourcc & <=768B AAC PCE bounds, OfflineAudioCont
       '</defs><rect width="4096" height="4096" fill="url(#p)"/></svg>';
     const tinyViewBoxMagnify =
       '<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096" viewBox="0 0 0.001 0.001"><rect width="1" height="1"/></svg>';
+    const nestedViewBoxMagnify =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096" viewBox="0 0 4096 4096"><svg viewBox="0 0 8 8"><rect width="8" height="8"/></svg></svg>';
     const hugeViewBoxPatternShrink =
       '<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096" viewBox="0 0 65536 65536"><defs>' +
       '<pattern id="p" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8"/></pattern>' +
@@ -14839,17 +14856,23 @@ test("Pass 53: MP4 metadata-box/fourcc & <=768B AAC PCE bounds, OfflineAudioCont
       ["patternTransform scale() downscale", patternDownscale],
       ["patternTransform matrix() downscale", patternMatrixDownscale],
       ["fixed-dim tiny viewBox magnification", tinyViewBoxMagnify],
+      ["nested SVG omitted-dim viewBox magnification", nestedViewBoxMagnify],
       ["fixed-dim huge viewBox pattern shrink", hugeViewBoxPatternShrink],
       ["CSS font-size-adjust", fontSizeAdjust],
       ["cumulative relative path d extent", cumulativePath],
     ] as const) {
       assert.equal(inspectSvgPayload(svgBuf(svg)).ok, false, `SVG ${label} must be rejected`);
     }
-    // Benign 256x256 icon with 24x24 viewBox (10.67x <= 64) remains allowed.
+    // Benign 256x256 icon with 24x24 viewBox (10.67x <= 64) and a single in-bounds arc remain allowed.
     assert.equal(
       inspectSvgPayload(svgBuf('<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 24 24"><path d="M2 2 L22 22"/></svg>')).ok,
       true,
       "benign icon SVG with 24x24 viewBox scaled to 256x256 must remain allowed",
+    );
+    assert.equal(
+      inspectSvgPayload(svgBuf('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><defs><filter id="f"><feGaussianBlur stdDeviation="2"/></filter></defs><path filter="url(#f)" d="M 0 0 a 8192 8192 0 1 1 8192 8192"/></svg>')).ok,
+      true,
+      "single in-bounds filtered SVG arc must not be rejected by cumulative travel budget",
     );
   }
 

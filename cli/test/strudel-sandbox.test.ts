@@ -3274,13 +3274,16 @@ test("Pass 53: s('one') ended/release patching, per-hap FX delay stage cap, inli
   assert.throws(() => wrappedSamples({ a: "x.wav" }, "data:text/plain,x"), /scheme.*disabled/i);
   await wrappedSamples({ _base: "https://example.test/samples/", a: ["kick.wav"], b: "https://example.test/snare.wav" });
 
-  // 4. WORKLET_LOCKDOWN_PRELUDE wraps 'djf-processor' so '__omnisynth_stop__' makes process() return false,
-  //    and strudel/main.ts plumbs asyncEpoch to installUntrustedFrameSandbox, stops djf-processor on reset, and releases liveContexts slots.
+  // 4. WORKLET_LOCKDOWN_PRELUDE wraps 'djf-processor' via addEventListener (preserving existing onmessage),
+  //    makes process() return false on '__omnisynth_stop__', and strudel/main.ts plumbs asyncEpoch, stops djf-processor,
+  //    and releases both untrusted and host AudioContext slots.
   assert.match(WORKLET_LOCKDOWN_PRELUDE, /djf-processor/);
+  assert.match(WORKLET_LOCKDOWN_PRELUDE, /addEventListener\("message"/);
   assert.match(WORKLET_LOCKDOWN_PRELUDE, /__omnisynth_stop__/);
   const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
   assert.match(strudelMainSrc, /installUntrustedFrameSandbox\(\{[\s\S]*?asyncEpoch:\s*liveAsyncEpoch/);
   assert.match(strudelMainSrc, /onWorkletNodeCreated:/);
   assert.match(strudelMainSrc, /stopAndClearDjfNodes\(\)/);
   assert.match(strudelMainSrc, /releaseSlot\?\.\(\)/);
+  assert.match(strudelMainSrc, /hostAudioContextReleases/);
 });

@@ -85,6 +85,7 @@ const _SetValues = Set.prototype.values;
 const _SetIterNext = (_ObjectGetPrototypeOf(new _Set().values()) as { next: () => IteratorResult<unknown> }).next;
 const _Map = Map;
 const _MapHas = Map.prototype.has;
+const _MapGet = Map.prototype.get;
 const _MapSet = Map.prototype.set;
 const _MapDelete = Map.prototype.delete;
 const _MapClear = Map.prototype.clear;
@@ -177,6 +178,7 @@ let activeEvalEpoch = 0;
 let settlingEvalEpoch: number | null = null;
 let frameStopped = false;
 let hostAudioContext: BaseAudioContext | null = null;
+const hostAudioContextReleases = new _Map<AudioContext, () => void>();
 let trackUntrustedAudioContexts = false;
 const untrustedAudioContexts = new _Map<AudioContext, (() => void) | undefined>();
 const activeDjfNodes = new _Set<AudioWorkletNode>();
@@ -204,25 +206,27 @@ installAudioAllocationGuards({
     }
   },
   onAudioContextCreated: (ctx, releaseSlot) => {
-    if (trackUntrustedAudioContexts && ctx !== hostAudioContext) {
-      if (!isFrameActive()) {
-        if (_AudioContextClose) {
-          try {
-            const p = _ReflectApply(_AudioContextClose, ctx, []) as Promise<void> | undefined;
-            if (p && typeof p === "object") _ReflectApply(_PromiseCatch, p, [() => {}]);
-          } catch {
-            /* ignore */
-          }
-        }
+    if (!trackUntrustedAudioContexts || ctx === hostAudioContext) {
+      if (releaseSlot) _ReflectApply(_MapSet, hostAudioContextReleases, [ctx, releaseSlot]);
+      return;
+    }
+    if (!isFrameActive()) {
+      if (_AudioContextClose) {
         try {
-          releaseSlot?.();
+          const p = _ReflectApply(_AudioContextClose, ctx, []) as Promise<void> | undefined;
+          if (p && typeof p === "object") _ReflectApply(_PromiseCatch, p, [() => {}]);
         } catch {
           /* ignore */
         }
-        return;
       }
-      _ReflectApply(_MapSet, untrustedAudioContexts, [ctx, releaseSlot]);
+      try {
+        releaseSlot?.();
+      } catch {
+        /* ignore */
+      }
+      return;
     }
+    _ReflectApply(_MapSet, untrustedAudioContexts, [ctx, releaseSlot]);
   },
 });
 // `lockSandboxBuiltins()` below installs override-safe `Object.prototype.then` / `Array.prototype.then`
@@ -1443,8 +1447,20 @@ function dispose(): Promise<void> {
     resetStrudelTimelines();
     playing = false;
     const ac = getAudioContext();
-    if (_AudioContextClose) await (_ReflectApply(_AudioContextClose, ac, []) as Promise<void>);
-    else await ac.close();
+    try {
+      if (_AudioContextClose) await (_ReflectApply(_AudioContextClose, ac, []) as Promise<void>);
+      else await ac.close();
+    } finally {
+      const releaseHost = _ReflectApply(_MapGet, hostAudioContextReleases, [ac as AudioContext]) as (() => void) | undefined;
+      if (releaseHost) {
+        _ReflectApply(_MapDelete, hostAudioContextReleases, [ac as AudioContext]);
+        try {
+          releaseHost();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
   })();
 }
 // A pagehide that will be restored from the back-forward cache must keep the engine alive.

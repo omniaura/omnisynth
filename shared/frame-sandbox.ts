@@ -3611,6 +3611,7 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
     raw: unknown,
     callbackKeys: readonly string[],
     ownerEpoch: number,
+    staleReturn: unknown = undefined,
   ): unknown => {
     if (!raw || (typeof raw !== "object" && typeof raw !== "function")) return raw;
     const rec = raw as Record<string, unknown>;
@@ -3625,7 +3626,7 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
       const val = rec[ck];
       if (typeof val === "function") {
         copy[ck] = function (this: unknown, ...cbArgs: unknown[]) {
-          if (!isCurrent(ownerEpoch)) return undefined;
+          if (!isCurrent(ownerEpoch)) return staleReturn;
           return _ReflectApply(val as (...a: unknown[]) => unknown, rec, cbArgs);
         };
       }
@@ -3635,6 +3636,7 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
   const wrapStreamCtor = (
     ctorKey: string,
     callbackKeys: readonly string[],
+    strategyArgIndices: readonly number[],
   ): void => {
     const desc = _ObjectGetOwnPropertyDescriptor(target, ctorKey);
     const OrigCtor = target[ctorKey] as (new (...args: unknown[]) => object) | undefined;
@@ -3647,6 +3649,12 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
         for (let i = 0; i < argArray.length; i++) fwd[i] = argArray[i];
         if (fwd.length > 0 && fwd[0] !== undefined && fwd[0] !== null) {
           fwd[0] = wrapStreamCallbackDict(fwd[0], callbackKeys, ownerEpoch);
+        }
+        for (let si = 0; si < strategyArgIndices.length; si++) {
+          const idx = strategyArgIndices[si];
+          if (fwd.length > idx && fwd[idx] !== undefined && fwd[idx] !== null) {
+            fwd[idx] = wrapStreamCallbackDict(fwd[idx], ["size"], ownerEpoch, 0);
+          }
         }
         return _ReflectConstruct(origTarget, fwd, nt) as object;
       },
@@ -3686,9 +3694,9 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
     wrapAsyncMethod(WritableStreamCtor.prototype, "close");
     wrapAsyncMethod(WritableStreamCtor.prototype, "abort");
   }
-  wrapStreamCtor("ReadableStream", ["start", "pull", "cancel"]);
-  wrapStreamCtor("WritableStream", ["start", "write", "close", "abort"]);
-  wrapStreamCtor("TransformStream", ["start", "transform", "flush", "cancel"]);
+  wrapStreamCtor("ReadableStream", ["start", "pull", "cancel"], [1]);
+  wrapStreamCtor("WritableStream", ["start", "write", "close", "abort"], [1]);
+  wrapStreamCtor("TransformStream", ["start", "transform", "flush", "cancel"], [1, 2]);
   if (scopeFetch) {
     wrapAsyncMethod(target, "fetch");
   }

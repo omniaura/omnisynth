@@ -5573,9 +5573,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         writable: false,
         enumerable: closeDesc.enumerable ?? true,
         value(this: AudioContext) {
-          if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
-            return new _Promise<void>(() => {});
-          }
+          const inactive = Boolean(asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive());
           const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
           const p = _ReflectApply(origClose, this, []) as Promise<void>;
           const rec = _ReflectApply(_WeakMapGet, ctxRecords, [this]) as { token: object; closed: boolean } | undefined;
@@ -5586,6 +5584,9 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
                 },
               ]) as Promise<void>)
             : p;
+          if (inactive) {
+            return new _Promise<void>(() => {});
+          }
           return gateEpochPromise(settled, ownerEpoch);
         },
       });

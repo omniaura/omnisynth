@@ -1934,30 +1934,64 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         }
       }
       if (!hasOversizedGeom) {
+        const SVG_PATH_TOKEN_RE = /[AaCcHhLlMmQqSsTtVvZz]|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/g;
         for (const pathAttr of ["d", "points"] as const) {
           const rawPaths = attrs[pathAttr];
           if (!rawPaths) continue;
           for (let pi = 0; pi < rawPaths.length && !hasOversizedGeom; pi++) {
             const decodedPath = decodeXmlAttrEntities(rawPaths[pi]);
-            SVG_NUM_TOKEN_RE.lastIndex = 0;
-            let pm: RegExpExecArray | null;
-            let scannedNums = 0;
-            let sumAbsPath = 0;
-            while ((pm = _ReflectApply(_RegExpExec, SVG_NUM_TOKEN_RE, [decodedPath]) as RegExpExecArray | null) !== null) {
-              const nv = _Number(pm[0]);
-              const absNv = _MathAbs(nv);
-              if (!_isFinite(nv) || absNv > MAX_SVG_FILTERED_GEOM_COORD) {
-                hasOversizedGeom = true;
-                break;
+            if (pathAttr === "d") {
+              SVG_PATH_TOKEN_RE.lastIndex = 0;
+              let pm: RegExpExecArray | null;
+              let scannedNums = 0;
+              let sumAbsTravel = 0;
+              let curCmd = "";
+              let arcArgIdx = 0;
+              while ((pm = _ReflectApply(_RegExpExec, SVG_PATH_TOKEN_RE, [decodedPath]) as RegExpExecArray | null) !== null) {
+                const tok = pm[0];
+                const c0 = _ReflectApply(_StringCharCodeAt, tok, [0]) as number;
+                if ((c0 >= 0x41 && c0 <= 0x5a) || (c0 >= 0x61 && c0 <= 0x7a)) {
+                  curCmd = tok;
+                  arcArgIdx = 0;
+                  continue;
+                }
+                const nv = _Number(tok);
+                const absNv = _MathAbs(nv);
+                if (!_isFinite(nv) || absNv > MAX_SVG_FILTERED_GEOM_COORD) {
+                  hasOversizedGeom = true;
+                  break;
+                }
+                // For elliptical arcs (`A`/`a`: rx ry x-axis-rotation large-arc-flag sweep-flag x y),
+                // only charge endpoint travel (`x`, `y` at arg indices 5 & 6 mod 7) against cumulative
+                // travel so an in-bounds single arc like `M 0 0 a 8192 8192 0 1 1 8192 8192` is allowed.
+                const isArcNonEndpoint = (curCmd === "a" || curCmd === "A") && arcArgIdx % 7 < 5;
+                if (curCmd === "a" || curCmd === "A") arcArgIdx++;
+                if (!isArcNonEndpoint) {
+                  sumAbsTravel += absNv;
+                  if (sumAbsTravel > MAX_SVG_FILTERED_GEOM_COORD * 4) {
+                    hasOversizedGeom = true;
+                    break;
+                  }
+                }
+                if (++scannedNums > 4096) {
+                  hasOversizedGeom = true;
+                  break;
+                }
               }
-              sumAbsPath += absNv;
-              if (pathAttr === "d" && sumAbsPath > MAX_SVG_FILTERED_GEOM_COORD * 4) {
-                hasOversizedGeom = true;
-                break;
-              }
-              if (++scannedNums > 4096) {
-                hasOversizedGeom = true;
-                break;
+            } else {
+              SVG_NUM_TOKEN_RE.lastIndex = 0;
+              let pm: RegExpExecArray | null;
+              let scannedNums = 0;
+              while ((pm = _ReflectApply(_RegExpExec, SVG_NUM_TOKEN_RE, [decodedPath]) as RegExpExecArray | null) !== null) {
+                const nv = _Number(pm[0]);
+                if (!_isFinite(nv) || _MathAbs(nv) > MAX_SVG_FILTERED_GEOM_COORD) {
+                  hasOversizedGeom = true;
+                  break;
+                }
+                if (++scannedNums > 4096) {
+                  hasOversizedGeom = true;
+                  break;
+                }
               }
             }
           }

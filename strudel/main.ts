@@ -59,6 +59,8 @@ const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ReflectApply = Reflect.apply;
+const _ReflectOwnKeys = Reflect.ownKeys;
+const _ReflectDeleteProperty = Reflect.deleteProperty;
 const _Promise = Promise;
 const _PromiseResolve = Promise.resolve.bind(Promise);
 const _PromiseRace = Promise.race.bind(Promise);
@@ -105,6 +107,10 @@ const _AudioContextClose =
 const _AudioContextResume =
   typeof AudioContext !== "undefined" && typeof AudioContext.prototype.resume === "function"
     ? AudioContext.prototype.resume
+    : undefined;
+const _BaseAudioContextWorkletGet =
+  typeof BaseAudioContext !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(BaseAudioContext.prototype, "audioWorklet")?.get
     : undefined;
 const _AudioWorkletNodePortGet =
   typeof AudioWorkletNode !== "undefined"
@@ -181,6 +187,8 @@ let hostAudioContext: BaseAudioContext | null = null;
 const hostAudioContextReleases = new _Map<AudioContext, () => void>();
 let trackUntrustedAudioContexts = false;
 const untrustedAudioContexts = new _Map<AudioContext, (() => void) | undefined>();
+const untrustedOfflineDrains = new _Map<OfflineAudioContext, () => void>();
+let initialGlobalKeys: Set<PropertyKey> | null = null;
 const activeDjfNodes = new _Set<AudioWorkletNode>();
 const isLiveFrameActive = (): boolean => !frameStopped && !(settlingEvalEpoch !== null && activeEvalTicket === null);
 const liveAsyncEpoch = {
@@ -191,19 +199,41 @@ installUntrustedFrameSandbox({
   label: "the Strudel frame",
   extraBlockedGlobals: ["initStrudel", ...REUSED_FRAME_BLOCKED_OBSERVERS],
   asyncEpoch: liveAsyncEpoch,
+  isTrustedWorklet: (w) => {
+    if (!hostAudioContext || !_BaseAudioContextWorkletGet) return false;
+    try {
+      return _ReflectApply(_BaseAudioContextWorkletGet, hostAudioContext, []) === w;
+    } catch {
+      return false;
+    }
+  },
 });
 installGraphicsAllocationGuards({
   disableElementAnimate: true,
+  allowWebglContext: () => false,
   asyncEpoch: liveAsyncEpoch,
 });
 installAudioAllocationGuards({
   blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   allowUntrustedContext: () => !trackUntrustedAudioContexts || isFrameActive(),
+  disableOfflineSuspend: true,
   asyncEpoch: liveAsyncEpoch,
   onWorkletNodeCreated: (name, node) => {
     if (name === "djf-processor") {
       _ReflectApply(_SetAdd, activeDjfNodes, [node]);
     }
+  },
+  onOfflineAudioContextCreated: (ctx, drainUntrusted) => {
+    if (!trackUntrustedAudioContexts || !drainUntrusted) return;
+    if (!isFrameActive()) {
+      try {
+        drainUntrusted();
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    _ReflectApply(_MapSet, untrustedOfflineDrains, [ctx, drainUntrusted]);
   },
   onAudioContextCreated: (ctx, releaseSlot) => {
     if (!trackUntrustedAudioContexts || ctx === hostAudioContext) {
@@ -960,6 +990,32 @@ function closeUntrustedAudioContexts(): void {
     }
   }
   _ReflectApply(_MapClear, untrustedAudioContexts, []);
+  const offIter = _ReflectApply(_MapEntries, untrustedOfflineDrains, []) as IterableIterator<[OfflineAudioContext, () => void]>;
+  for (;;) {
+    const step = _ReflectApply(_MapIterNext, offIter, []) as IteratorResult<[OfflineAudioContext, () => void]>;
+    if (step.done) break;
+    const [, drainUntrusted] = step.value;
+    try {
+      drainUntrusted();
+    } catch {
+      /* ignore */
+    }
+  }
+  _ReflectApply(_MapClear, untrustedOfflineDrains, []);
+}
+
+function scrubUntrustedGlobals(): void {
+  if (!initialGlobalKeys) return;
+  const keys = _ReflectOwnKeys(globalThis);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (_ReflectApply(_SetHas, initialGlobalKeys, [k]) as boolean) continue;
+    try {
+      _ReflectDeleteProperty(globalThis, k);
+    } catch {
+      /* ignore non-configurable host/browser properties */
+    }
+  }
 }
 
 function clearEvalEffects(mode: "all" | "prior-only" = "all"): void {
@@ -1014,6 +1070,7 @@ function clearEvalEffects(mode: "all" | "prior-only" = "all"): void {
   }
   evalReverbGenerations = 0;
   closeUntrustedAudioContexts();
+  scrubUntrustedGlobals();
 }
 
 function installEvalTimers(): void {
@@ -1353,6 +1410,12 @@ const initialization = initializationRaw.then(async (repl) => {
       },
     });
   }
+  const baselineKeys = new _Set<PropertyKey>();
+  const currentOwn = _ReflectOwnKeys(globalThis);
+  for (let i = 0; i < currentOwn.length; i++) {
+    _ReflectApply(_SetAdd, baselineKeys, [currentOwn[i]]);
+  }
+  initialGlobalKeys = baselineKeys;
   ready = true;
   message({ type: "ready" });
 });

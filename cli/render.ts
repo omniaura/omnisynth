@@ -338,10 +338,12 @@ export function chordSymbols(code: string): string[] {
   return [...symbols];
 }
 
-/** Meter from a `// @meter 11/8` directive comment. */
+/** Meter from a `// @meter 11/8` directive comment (validated against meterError bounds). */
 export function directiveMeter(code: string): [number, number] | undefined {
-  const m = /^[ \t]*\/\/[ \t]*@meter[ \t]+(\d+)[ \t]*\/[ \t]*(\d+)/m.exec(code);
-  return m ? [Number(m[1]), Number(m[2])] : undefined;
+  const m = /^[ \t]*\/\/[ \t]*@meter[ \t]+(\d{1,3})[ \t]*\/[ \t]*(\d{1,3})\b/m.exec(code);
+  if (!m) return undefined;
+  const candidate: [number, number] = [Number(m[1]), Number(m[2])];
+  return meterError(candidate, "@meter") === null ? candidate : undefined;
 }
 
 export interface CheckOptions {
@@ -793,9 +795,32 @@ export function stemManifestPath(out: string): string {
   return join(dirname(out), `${basename(out, ext)}.stems.json`);
 }
 
-/** `// @intent ratchets, swing` directives: deliberate choices mixcheck should not flag. */
+const MAX_DIRECTIVE_INTENTS = 64;
+const MAX_DIRECTIVE_INTENT_CHARS = 64;
+
+/** `// @intent ratchets, swing` directives: deliberate choices mixcheck should not flag (bounded to 64 unique entries). */
 export function directiveIntent(code: string): string[] {
-  return [...code.matchAll(/^[ \t]*\/\/[ \t]*@intent[ \t]+(.+)$/gm)].flatMap((m) => m[1].split(/[\s,]+/)).map((x) => x.trim().toLowerCase()).filter(Boolean);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const lineRe = /^[ \t]*\/\/[ \t]*@intent[ \t]+(.+)$/gm;
+  let lineMatch: RegExpExecArray | null;
+  while ((lineMatch = lineRe.exec(code)) !== null && out.length < MAX_DIRECTIVE_INTENTS) {
+    const raw = lineMatch[1];
+    let pos = 0;
+    const len = raw.length;
+    while (pos < len && out.length < MAX_DIRECTIVE_INTENTS) {
+      while (pos < len && /[\s,]/.test(raw[pos])) pos++;
+      if (pos >= len) break;
+      const start = pos;
+      while (pos < len && !/[\s,]/.test(raw[pos])) pos++;
+      const token = sanitizeCliText(raw.slice(start, pos), MAX_DIRECTIVE_INTENT_CHARS).trim().toLowerCase();
+      if (token && !seen.has(token)) {
+        seen.add(token);
+        out.push(token);
+      }
+    }
+  }
+  return out;
 }
 
 /**

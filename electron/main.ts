@@ -1,6 +1,6 @@
 import { createUpdates } from "./updates";
 import { app, autoUpdater, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
-import { readFileSync, existsSync, writeFileSync } from "node:fs";
+import { readFileSync, existsSync, writeFileSync, writeSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { applyCliLink, planCliLink } from "./cli-link";
@@ -15,7 +15,6 @@ import { deleteSecret, getSecret, setSecret } from "./secrets";
 import { Bridge } from "./bridge";
 import {
   buildBudgetedHttpsResponse,
-  claimDroppedGrants,
   classifyDesktopHttpsRequest,
   createDeepLinkRateLimiter,
   createPinnedHttpsBudget,
@@ -29,6 +28,7 @@ import {
   isAllowedDesktopWindowOpen,
   isAllowedSecretProvider,
   isBlockedDesktopSessionRequest,
+  isBlockedLoopbackPortUrl,
   isBlockedPackagedCliLaunch,
   isDisposableQaProfileDir,
   isLaunchServicesManagedProcess,
@@ -79,9 +79,18 @@ if (app.isPackaged || cliMode) {
   // routing was forced, or TLS key logging was requested on a packaged or bundled-CLI launch.
   const fatalEnvVars = findFatalPackagedEnvVars(process.env);
   if (fatalEnvVars.length > 0) {
-    process.stderr.write(
+    writeSync(
+      2,
       `omnisynth: refusing disallowed TLS/proxy environment variable(s): ${fatalEnvVars.join(", ")}\n`,
     );
+    if (fatalEnvVars.includes("NODE_V8_COVERAGE")) {
+      // Terminate immediately without running Node's atexit V8 coverage JSON flush.
+      try {
+        process.kill(process.pid, "SIGKILL");
+      } catch {
+        /* fall through to process.exit(1) */
+      }
+    }
     process.exit(1);
   }
   for (const key of SCRUBBED_PACKAGED_ENV_VARS) {
@@ -523,19 +532,24 @@ function registerIpc(): void {
   ipcMain.handle(IPC.providersSetCustom, (e, baseUrl: string, model: string) => {
     assertMainFrame(e);
     const validatedUrl = validateCustomBaseUrl(baseUrl);
+    if (isBlockedLoopbackPortUrl(validatedUrl, [bridge.current?.port, qaPort ? Number(qaPort) : null])) {
+      throw new Error("Custom provider URL cannot target OmniSynth's own local bridge or QA debugging port.");
+    }
     if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort }) && !isLoopbackServiceUrl(validatedUrl)) {
       throw new Error("Non-loopback custom provider URLs are disabled in packaged QA sessions.");
     }
     if (typeof model !== "string" || model.length > MAX_IPC_IDENTIFIER_CHARS) throw new Error(`custom model must be a string up to ${MAX_IPC_IDENTIFIER_CHARS} characters`);
     const prevBaseUrl = getSecret("custom.baseUrl");
     if (prevBaseUrl) {
-      let prevOrigin: string | null = null;
+      let prevNormalized: string | null = null;
       try {
-        prevOrigin = new URL(prevBaseUrl).origin;
+        prevNormalized = validateCustomBaseUrl(prevBaseUrl);
       } catch {
-        prevOrigin = null;
+        prevNormalized = null;
       }
-      if (prevOrigin !== new URL(validatedUrl).origin) {
+      // Clear stored custom API key on any base URL change (origin or path) so multi-tenant
+      // proxy path redirection cannot reuse credentials issued for another path or origin.
+      if (prevNormalized !== validatedUrl) {
         deleteSecret("custom.key");
       }
     }
@@ -546,6 +560,12 @@ function registerIpc(): void {
   ipcMain.handle(IPC.inferenceChat, (e, req: ChatRequest) => {
     assertMainFrame(e);
     if (!req || typeof req !== "object" || !isValidProviderId(req.provider)) throw new Error("invalid inference provider");
+    if (
+      req.provider === "custom" &&
+      isBlockedLoopbackPortUrl(getSecret("custom.baseUrl"), [bridge.current?.port, qaPort ? Number(qaPort) : null])
+    ) {
+      throw new Error("Custom provider URL cannot target OmniSynth's own local bridge or QA debugging port.");
+    }
     if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) {
       if (req.provider !== "custom" || !isLoopbackServiceUrl(getSecret("custom.baseUrl"))) {
         throw new Error("External inference providers are disabled in packaged QA sessions.");
@@ -563,6 +583,12 @@ function registerIpc(): void {
   ipcMain.handle(IPC.inferenceModels, (e, provider: ProviderId) => {
     assertMainFrame(e);
     if (!isValidProviderId(provider)) throw new Error("invalid inference provider");
+    if (
+      provider === "custom" &&
+      isBlockedLoopbackPortUrl(getSecret("custom.baseUrl"), [bridge.current?.port, qaPort ? Number(qaPort) : null])
+    ) {
+      throw new Error("Custom provider URL cannot target OmniSynth's own local bridge or QA debugging port.");
+    }
     if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) {
       if (provider !== "custom" || !isLoopbackServiceUrl(getSecret("custom.baseUrl"))) {
         throw new Error("External inference model listing is disabled in packaged QA sessions.");
@@ -710,36 +736,9 @@ function registerIpc(): void {
     if (result.canceled) return [];
     return readAttachmentsReportingSkips(result.filePaths).filter((a): a is Attachment => a !== null);
   });
-  // Paths the user dropped onto the window, recorded by the preload's capture-phase
-  // drop listener. Each grant is good for one read within a minute; anything else
-  // (a path the page made up) is refused.
-  const dropped = new Map<string, number>();
-  const MAX_DROPPED_GRANTS = 256;
+  // Dropped files are read directly from browser-granted File objects inside the sandboxed
+  // renderer (Composer.tsx) rather than accepting renderer-asserted paths in the main process.
   const MAX_SONG_JSON_BYTES = 16 * 1024 * 1024;
-  ipcMain.handle(IPC.filesGrantDropped, (e, paths: unknown) => {
-    if (!isMainFrameSender(e) || !Array.isArray(paths)) return;
-    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return;
-    const now = Date.now();
-    const expires = now + 60_000;
-    for (const [path, until] of dropped) if (until < now) dropped.delete(path);
-    for (const p of paths.slice(0, 64)) {
-      if (typeof p !== "string" || !p) continue;
-      if (dropped.size >= MAX_DROPPED_GRANTS && !dropped.has(p)) {
-        const oldest = dropped.keys().next().value;
-        if (oldest !== undefined) dropped.delete(oldest);
-      }
-      dropped.set(p, expires);
-    }
-  });
-  ipcMain.handle(IPC.filesReadPaths, (e, paths: unknown) => {
-    if (!isMainFrameSender(e) || !Array.isArray(paths)) return [];
-    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return [];
-    // Claim each one-time drop grant immediately so duplicates in the same call cannot replay it.
-    const allowed = claimDroppedGrants(dropped, paths, Date.now(), 64);
-    const read = readAttachmentsReportingSkips(allowed.filter((p): p is string => p !== null));
-    let next = 0;
-    return allowed.map((p) => (p ? read[next++] : null));
-  });
   ipcMain.handle(IPC.filesSaveJson, async (e, suggestedName: string, json: string) => {
     assertMainFrame(e);
     if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return null;

@@ -306,6 +306,8 @@ export interface UntrustedFrameSandboxOptions {
     getEpoch: () => number;
     isActive?: () => boolean;
   };
+  /** Optional host predicate identifying trusted AudioWorklets exempt from untrusted module-count exhaustion. */
+  isTrustedWorklet?: (worklet: unknown) => boolean;
 }
 
 /**
@@ -432,6 +434,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
       label,
       prelude: WORKLET_LOCKDOWN_PRELUDE,
       asyncEpoch: opts.asyncEpoch,
+      isTrustedWorklet: opts.isTrustedWorklet,
     });
   }
 
@@ -3630,21 +3633,33 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
     callbackKeys: readonly string[],
     ownerEpoch: number,
     staleReturn: unknown = undefined,
+    abortOnStaleKeys?: readonly string[],
   ): unknown => {
     if (!raw || (typeof raw !== "object" && typeof raw !== "function")) return raw;
     const rec = raw as Record<string, unknown>;
     const copy = _ObjectCreate(null) as Record<string, unknown>;
+    const seenOwn = new _Set<string>();
+    const abortSet = abortOnStaleKeys ? new _Set<string>(abortOnStaleKeys) : null;
     const ownKeys = _ObjectGetOwnPropertyNames(rec);
     for (let i = 0; i < ownKeys.length; i++) {
       const k = ownKeys[i];
       copy[k] = rec[k];
+      _ReflectApply(_SetAdd, seenOwn, [k]);
     }
     for (let i = 0; i < callbackKeys.length; i++) {
       const ck = callbackKeys[i];
-      const val = rec[ck];
+      // Read each property at most once: reuse the already-captured own value so a stateful
+      // getter cannot return a raw function on the first read and `undefined` on the second.
+      const val = (_ReflectApply(_SetHas, seenOwn, [ck]) as boolean) ? copy[ck] : rec[ck];
       if (typeof val === "function") {
+        const shouldThrowOnStale = Boolean(abortSet && (_ReflectApply(_SetHas, abortSet, [ck]) as boolean));
         copy[ck] = function (this: unknown, ...cbArgs: unknown[]) {
-          if (!isCurrent(ownerEpoch)) return staleReturn;
+          if (!isCurrent(ownerEpoch)) {
+            if (shouldThrowOnStale) {
+              throw new _Error("Stream from a prior evaluation is closed.");
+            }
+            return staleReturn;
+          }
           return _ReflectApply(val as (...a: unknown[]) => unknown, rec, cbArgs);
         };
       }
@@ -3655,18 +3670,22 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
     ctorKey: string,
     callbackKeys: readonly string[],
     strategyArgIndices: readonly number[],
+    abortOnStaleKeys?: readonly string[],
   ): void => {
     const desc = _ObjectGetOwnPropertyDescriptor(target, ctorKey);
     const OrigCtor = target[ctorKey] as (new (...args: unknown[]) => object) | undefined;
     if (!OrigCtor || typeof OrigCtor !== "function" || (desc && desc.configurable === false)) return;
     const WrappedCtor: new (...args: unknown[]) => object = new _Proxy(OrigCtor, {
       construct(origTarget, argArray, newTarget): object {
+        if (isActive && !isActive()) {
+          throw new _TypeError(`${ctorKey} construction is disabled while stopped.`);
+        }
         const ownerEpoch = getEpoch();
         const nt = newTarget === WrappedCtor ? origTarget : newTarget;
         const fwd: unknown[] = [];
         for (let i = 0; i < argArray.length; i++) fwd[i] = argArray[i];
         if (fwd.length > 0 && fwd[0] !== undefined && fwd[0] !== null) {
-          fwd[0] = wrapStreamCallbackDict(fwd[0], callbackKeys, ownerEpoch);
+          fwd[0] = wrapStreamCallbackDict(fwd[0], callbackKeys, ownerEpoch, undefined, abortOnStaleKeys);
         }
         for (let si = 0; si < strategyArgIndices.length; si++) {
           const idx = strategyArgIndices[si];
@@ -3801,9 +3820,9 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
     wrapAsyncMethod(WritableStreamCtor.prototype, "close");
     wrapAsyncMethod(WritableStreamCtor.prototype, "abort");
   }
-  wrapStreamCtor("ReadableStream", ["start", "pull", "cancel"], [1]);
-  wrapStreamCtor("WritableStream", ["start", "write", "close", "abort"], [1]);
-  wrapStreamCtor("TransformStream", ["start", "transform", "flush", "cancel"], [1, 2]);
+  wrapStreamCtor("ReadableStream", ["start", "pull", "cancel"], [1], ["pull"]);
+  wrapStreamCtor("WritableStream", ["start", "write", "close", "abort"], [1], ["write"]);
+  wrapStreamCtor("TransformStream", ["start", "transform", "flush", "cancel"], [1, 2], ["transform"]);
   if (scopeFetch) {
     wrapAsyncMethod(target, "fetch");
   }

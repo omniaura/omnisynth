@@ -1604,11 +1604,16 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
   let hasStyleTag = false;
   let rootSvgMaxW: number | null = null;
   let rootSvgMaxH: number | null = null;
+  let rootSvgVbScale = 1;
   let globalMinElementScale = 1;
-  const openStack: Array<{ tag: string; ids: string[]; cumScale: number; minScale: number }> = [];
-  const edges = new _Map<string, Array<{ targetId: string; edgeScale: number; edgeMinScale: number }>>();
+  const openStack: Array<{ tag: string; ids: string[]; cumScale: number; minScale: number; strokeWidth: number }> = [];
+  const edges = new _Map<
+    string,
+    Array<{ targetId: string; edgeScale: number; edgeMinScale: number; weight: number; markerStrokeScale: number }>
+  >();
   const idScale = new _Map<string, number>();
   const directRefMinScale = new _Map<string, number>();
+  const markerStrokeUnits = new _Map<string, boolean>();
   const symbolViewBoxes = new _Map<string, { vbW: number; vbH: number; symW: number | null; symH: number | null }>();
   const useTargetViewports: Array<{
     targetId: string;
@@ -1623,12 +1628,27 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     h: number | null;
     patMinTransformScale: number;
   }> = [];
-  const topUseTargets: Array<{ targetId: string; callerScale: number; callerMinScale: number }> = [];
+  const topUseTargets: Array<{
+    targetId: string;
+    callerScale: number;
+    callerMinScale: number;
+    weight: number;
+    markerStrokeScale: number;
+  }> = [];
   let hasRefEdges = false;
 
-  const recordIdRef = (targetId: string, curElemIds: string[], curCumScale: number, curMinScale: number) => {
+  const recordIdRef = (
+    targetId: string,
+    curElemIds: string[],
+    curCumScale: number,
+    curMinScale: number,
+    weight = 1,
+    markerStrokeScale = 1,
+  ) => {
     if (!targetId) return;
     hasRefEdges = true;
+    const safeWeight = _isFinite(weight) && weight > 1 ? _MathMin(weight, MAX_SVG_USE_EXPANSION + 1) : 1;
+    const safeMarkerStroke = _isFinite(markerStrokeScale) && markerStrokeScale > 1 ? markerStrokeScale : 1;
     const prevMin = _ReflectApply(_MapGet, directRefMinScale, [targetId]) as number | undefined;
     const safeCurMin = _MathMin(1, curMinScale);
     if (prevMin === undefined || safeCurMin < prevMin) {
@@ -1645,37 +1665,46 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         const ancId = ancIds[ai];
         hasOwnerId = true;
         let list = _ReflectApply(_MapGet, edges, [ancId]) as
-          | Array<{ targetId: string; edgeScale: number; edgeMinScale: number }>
+          | Array<{ targetId: string; edgeScale: number; edgeMinScale: number; weight: number; markerStrokeScale: number }>
           | undefined;
         if (!list) {
           list = [];
           _ReflectApply(_MapSet, edges, [ancId, list]);
         }
-        list[list.length] = { targetId, edgeScale, edgeMinScale };
+        list[list.length] = { targetId, edgeScale, edgeMinScale, weight: safeWeight, markerStrokeScale: safeMarkerStroke };
       }
     }
     for (let ei = 0; ei < curElemIds.length; ei++) {
       const elemId = curElemIds[ei];
       hasOwnerId = true;
       let list = _ReflectApply(_MapGet, edges, [elemId]) as
-        | Array<{ targetId: string; edgeScale: number; edgeMinScale: number }>
+        | Array<{ targetId: string; edgeScale: number; edgeMinScale: number; weight: number; markerStrokeScale: number }>
         | undefined;
       if (!list) {
         list = [];
         _ReflectApply(_MapSet, edges, [elemId, list]);
       }
-      list[list.length] = { targetId, edgeScale: 1, edgeMinScale: 1 };
+      list[list.length] = { targetId, edgeScale: 1, edgeMinScale: 1, weight: safeWeight, markerStrokeScale: safeMarkerStroke };
     }
     if (!hasOwnerId) {
       topUseTargets[topUseTargets.length] = {
         targetId,
         callerScale: _MathMax(1, curCumScale),
         callerMinScale: safeCurMin,
+        weight: safeWeight,
+        markerStrokeScale: safeMarkerStroke,
       };
     }
   };
 
-  const recordUrlRefsFromText = (rawVal: string, curElemIds: string[], curCumScale: number, curMinScale: number) => {
+  const recordUrlRefsFromText = (
+    rawVal: string,
+    curElemIds: string[],
+    curCumScale: number,
+    curMinScale: number,
+    weight = 1,
+    markerStrokeScale = 1,
+  ) => {
     SVG_LOCAL_URL_REF_RE.lastIndex = 0;
     let um: RegExpExecArray | null;
     while ((um = _ReflectApply(_RegExpExec, SVG_LOCAL_URL_REF_RE, [rawVal]) as RegExpExecArray | null) !== null) {
@@ -1683,7 +1712,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       const hashIdx = _ReflectApply(_StringIndexOf, refRaw, ["#"]) as number;
       if (hashIdx >= 0) {
         const tid = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, refRaw, [hashIdx + 1]), []) as string;
-        if (tid) recordIdRef(tid, curElemIds, curCumScale, curMinScale);
+        if (tid) recordIdRef(tid, curElemIds, curCumScale, curMinScale, weight, markerStrokeScale);
       }
     }
   };
@@ -1886,6 +1915,75 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     }
     let nextCumScale = parentCumScale * elemTransformScale;
     let nextMinScale = parentMinScale * elemMinScale;
+    const parentStrokeWidth = openStack.length > 0 ? openStack[openStack.length - 1].strokeWidth : 1;
+    let nextStrokeWidth = parentStrokeWidth;
+    const rawStrokeWidths = attrs["stroke-width"];
+    if (rawStrokeWidths && rawStrokeWidths.length > 0) {
+      let maxSw = 0;
+      for (let swi = 0; swi < rawStrokeWidths.length; swi++) {
+        const parsedSw = parseSvgLengthPx(rawStrokeWidths[swi]);
+        if (parsedSw.kind === "invalid") {
+          hasOversizedGeom = true;
+          maxSw = MAX_SVG_TRANSFORM_SCALE + 1;
+        } else if (parsedSw.kind === "px") {
+          if (!_isFinite(parsedSw.value) || parsedSw.value > MAX_SVG_FILTERED_GEOM_COORD) {
+            hasOversizedGeom = true;
+            maxSw = MAX_SVG_TRANSFORM_SCALE + 1;
+          } else {
+            maxSw = _MathMax(maxSw, parsedSw.value);
+          }
+        } else if (parsedSw.kind === "percent") {
+          if (!_isFinite(parsedSw.value) || parsedSw.value > 400) {
+            hasOversizedGeom = true;
+            maxSw = MAX_SVG_TRANSFORM_SCALE + 1;
+          } else {
+            maxSw = _MathMax(maxSw, (parsedSw.value / 100) * MAX_SURFACE_DIM);
+          }
+        }
+      }
+      if (maxSw > 0) nextStrokeWidth = maxSw;
+    }
+    // Count shape vertices for `marker`/`marker-mid` fan-out accounting even if `hasOversizedGeom` is already set.
+    let elemMarkerVertexWeight = 1;
+    if (attrs.marker || attrs["marker-mid"] || attrs.style) {
+      const SVG_PATH_VTX_RE = /[AaCcHhLlMmQqSsTtVvZz]|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/g;
+      const rawD = attrs.d;
+      if (rawD) {
+        for (let di = 0; di < rawD.length; di++) {
+          const decodedD = decodeXmlAttrEntities(rawD[di]);
+          SVG_PATH_VTX_RE.lastIndex = 0;
+          let dm: RegExpExecArray | null;
+          let curCmd = "";
+          let hvCount = 0;
+          let otherNumCount = 0;
+          while ((dm = _ReflectApply(_RegExpExec, SVG_PATH_VTX_RE, [decodedD]) as RegExpExecArray | null) !== null) {
+            const tok = dm[0];
+            const c0 = _ReflectApply(_StringCharCodeAt, tok, [0]) as number;
+            if ((c0 >= 0x41 && c0 <= 0x5a) || (c0 >= 0x61 && c0 <= 0x7a)) {
+              curCmd = tok;
+              continue;
+            }
+            if (curCmd === "H" || curCmd === "h" || curCmd === "V" || curCmd === "v") hvCount++;
+            else otherNumCount++;
+            if (hvCount + _MathCeil(otherNumCount / 2) > MAX_SVG_USE_EXPANSION + 1) break;
+          }
+          elemMarkerVertexWeight = _MathMax(elemMarkerVertexWeight, hvCount + _MathCeil(otherNumCount / 2));
+        }
+      }
+      const rawPts = attrs.points;
+      if (rawPts) {
+        for (let pi = 0; pi < rawPts.length; pi++) {
+          const decodedPts = decodeXmlAttrEntities(rawPts[pi]);
+          SVG_NUM_TOKEN_RE.lastIndex = 0;
+          let numCount = 0;
+          while (_ReflectApply(_RegExpExec, SVG_NUM_TOKEN_RE, [decodedPts]) !== null) {
+            numCount++;
+            if (_MathCeil(numCount / 2) > MAX_SVG_USE_EXPANSION + 1) break;
+          }
+          elemMarkerVertexWeight = _MathMax(elemMarkerVertexWeight, _MathCeil(numCount / 2));
+        }
+      }
+    }
     if (_isFinite(nextMinScale) && nextMinScale < globalMinElementScale) {
       globalMinElementScale = nextMinScale;
     }
@@ -2095,18 +2193,24 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     const elemIds: string[] = [];
     const rawIds = attrs.id;
     if (rawIds) {
+      // Avoid squaring the root <svg>'s viewBox magnification when a descendant definition
+      // (e.g. <filter id="f1"> inside <defs>) is referenced from an element under the same root <svg>.
+      const defScale = openStack.length > 0 && rootSvgVbScale > 1 ? _MathMax(1, nextCumScale / rootSvgVbScale) : nextCumScale;
       for (let idi = 0; idi < rawIds.length; idi++) {
         const decodedId = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawIds[idi]), []) as string;
         if (decodedId) {
           elemIds[elemIds.length] = decodedId;
           const prevSc = (_ReflectApply(_MapGet, idScale, [decodedId]) as number | undefined) ?? 1;
-          _ReflectApply(_MapSet, idScale, [decodedId, _MathMax(prevSc, nextCumScale)]);
+          _ReflectApply(_MapSet, idScale, [decodedId, _MathMax(prevSc, defScale)]);
         }
       }
     }
 
     // Record local `url(#id)` references across paint/mask/clip/marker/filter/style attributes so
     // chained `<pattern>`, `<mask>`, `<marker>`, and `<feImage>` billion-laughs DAGs are bounded.
+    // Reject CSS backslash escapes (`\`) fail-closed because Blink parses SVG presentation attributes
+    // through its CSS Syntax Level 3 parser, where `\75 rl(#id)` or `url(#\70 1)` would otherwise evade
+    // literal `SVG_LOCAL_URL_REF_RE` extraction.
     for (const refAttr of [
       "fill",
       "stroke",
@@ -2121,8 +2225,24 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     ] as const) {
       const rawRefs = attrs[refAttr];
       if (!rawRefs) continue;
+      const isMarkerAttr =
+        refAttr === "marker" ||
+        refAttr === "marker-start" ||
+        refAttr === "marker-mid" ||
+        refAttr === "marker-end" ||
+        refAttr === "style";
+      const refWeight =
+        refAttr === "marker" || refAttr === "marker-mid" || refAttr === "style" ? elemMarkerVertexWeight : 1;
+      const refMarkerStroke = isMarkerAttr ? _MathMax(1, nextStrokeWidth) : 1;
       for (let ri = 0; ri < rawRefs.length; ri++) {
-        recordUrlRefsFromText(stripCssComments(decodeXmlAttrEntities(rawRefs[ri])), elemIds, nextCumScale, nextMinScale);
+        const decodedRef = decodeXmlAttrEntities(rawRefs[ri]);
+        if ((_ReflectApply(_StringIndexOf, decodedRef, ["\\"]) as number) >= 0) {
+          return {
+            ok: false,
+            reason: `SVG ${refAttr} attribute must not contain CSS backslash escapes`,
+          };
+        }
+        recordUrlRefsFromText(stripCssComments(decodedRef), elemIds, nextCumScale, nextMinScale, refWeight, refMarkerStroke);
       }
     }
 
@@ -2275,14 +2395,22 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       if (++markerCount > MAX_SVG_MARKER_ELEMENTS) {
         return { ok: false, reason: `SVG payload exceeds maximum <marker> element count (${MAX_SVG_MARKER_ELEMENTS})` };
       }
+      let markerUsesStrokeWidth = true;
       const rawMUnits = attrs.markerunits;
-      if (rawMUnits) {
+      if (rawMUnits && rawMUnits.length > 0) {
+        let allUserSpace = true;
         for (let ui = 0; ui < rawMUnits.length; ui++) {
           const u = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawMUnits[ui]), []), []) as string;
           if (u && u !== "strokewidth" && u !== "userspaceonuse") {
             return { ok: false, reason: "SVG <marker> uses unsupported markerUnits" };
           }
+          if (u !== "userspaceonuse") allUserSpace = false;
         }
+        markerUsesStrokeWidth = !allUserSpace;
+      }
+      for (let idi = 0; idi < elemIds.length; idi++) {
+        const prev = (_ReflectApply(_MapGet, markerStrokeUnits, [elemIds[idi]]) as boolean | undefined) ?? false;
+        _ReflectApply(_MapSet, markerStrokeUnits, [elemIds[idi], prev || markerUsesStrokeWidth]);
       }
       let markerW: number | null = null;
       let markerH: number | null = null;
@@ -2334,9 +2462,10 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
               };
             }
             nextMinScale *= _MathMin(1, effMW / vbW, effMH / vbH);
+            const markerDefScale = openStack.length > 0 && rootSvgVbScale > 1 ? _MathMax(1, nextCumScale / rootSvgVbScale) : nextCumScale;
             for (let idi = 0; idi < elemIds.length; idi++) {
               const prevSc = (_ReflectApply(_MapGet, idScale, [elemIds[idi]]) as number | undefined) ?? 1;
-              _ReflectApply(_MapSet, idScale, [elemIds[idi], _MathMax(prevSc, nextCumScale)]);
+              _ReflectApply(_MapSet, idScale, [elemIds[idi], _MathMax(prevSc, markerDefScale)]);
             }
           }
         }
@@ -2614,11 +2743,15 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             // Bound implicit viewBox-to-viewport CTM magnification (e.g. width="4096" height="4096"
             // viewBox="0 0 0.001 0.001" yielding 4e6x scale on filter primitives) and fold viewBox
             // downscale into `nextMinScale` so huge viewBoxes cannot shrink `<pattern>` tiles to sub-pixel.
+            // Also record `<svg id="..." viewBox="...">` into `symbolViewBoxes` because SVG 2 §5.6
+            // `<use width="..." height="..." href="#svgId">` overrides `<svg>` dimensions just like `<symbol>`.
             if (vbW > 0 && vbH > 0) {
-              const isRootSvg = openStack.length === 0;
-              const effW = maxWPx ?? (isRootSvg ? 300 : MAX_SURFACE_DIM);
-              const effH = maxHPx ?? (isRootSvg ? 150 : MAX_SURFACE_DIM);
+              const effW = maxWPx ?? MAX_SURFACE_DIM;
+              const effH = maxHPx ?? MAX_SURFACE_DIM;
               const vbMagScale = _MathMax(1, effW / vbW, effH / vbH);
+              if (openStack.length === 0) {
+                rootSvgVbScale = _MathMax(rootSvgVbScale, vbMagScale);
+              }
               nextCumScale *= vbMagScale;
               if (!_isFinite(nextCumScale) || nextCumScale > MAX_SVG_TRANSFORM_SCALE) {
                 return {
@@ -2628,6 +2761,20 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
               }
               const vbMinScale = _MathMin(1, effW / vbW, effH / vbH);
               nextMinScale *= vbMinScale;
+              for (let idi = 0; idi < elemIds.length; idi++) {
+                const prev = _ReflectApply(_MapGet, symbolViewBoxes, [elemIds[idi]]) as
+                  | { vbW: number; vbH: number; symW: number | null; symH: number | null }
+                  | undefined;
+                _ReflectApply(_MapSet, symbolViewBoxes, [
+                  elemIds[idi],
+                  {
+                    vbW: prev ? _MathMin(prev.vbW, vbW) : vbW,
+                    vbH: prev ? _MathMin(prev.vbH, vbH) : vbH,
+                    symW: maxWPx !== null ? (prev?.symW != null ? _MathMax(prev.symW, maxWPx) : maxWPx) : (prev?.symW ?? null),
+                    symH: maxHPx !== null ? (prev?.symH != null ? _MathMax(prev.symH, maxHPx) : maxHPx) : (prev?.symH ?? null),
+                  },
+                ]);
+              }
             }
           }
         }
@@ -2841,12 +2988,18 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       if (openStack.length >= 512) {
         return { ok: false, reason: "SVG payload nesting depth exceeds inspection limit (512)" };
       }
-      openStack[openStack.length] = { tag: localTag, ids: elemIds, cumScale: nextCumScale, minScale: nextMinScale };
+      openStack[openStack.length] = {
+        tag: localTag,
+        ids: elemIds,
+        cumScale: nextCumScale,
+        minScale: nextMinScale,
+        strokeWidth: nextStrokeWidth,
+      };
     }
   }
 
-  if (hasOversizedGeom && (filterCount > 0 || hasFilterRef || patternCount > 0)) {
-    return { ok: false, reason: "SVG filtered or patterned element geometry exceeds safety limit" };
+  if (hasOversizedGeom && (filterCount > 0 || hasFilterRef || patternCount > 0 || markerCount > 0)) {
+    return { ok: false, reason: "SVG filtered, patterned, or marker element geometry exceeds safety limit" };
   }
 
   // Fold `<use>` -> `<symbol viewBox>` viewport-to-viewBox magnification into `idScale` / `edges`
@@ -2883,14 +3036,14 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       if (cached !== undefined) return cached;
       _ReflectApply(_SetAdd, visiting, [id]);
       const targets = _ReflectApply(_MapGet, edges, [id]) as
-        | Array<{ targetId: string; edgeScale: number; edgeMinScale: number }>
+        | Array<{ targetId: string; edgeScale: number; edgeMinScale: number; weight: number; markerStrokeScale: number }>
         | undefined;
       let total = 1;
       if (targets) {
         for (let ti = 0; ti < targets.length; ti++) {
           const sub = evalExpansion(targets[ti].targetId);
           if (sub < 0) return -1;
-          total += sub;
+          total += targets[ti].weight * sub;
           if (total > MAX_SVG_USE_EXPANSION) {
             _ReflectApply(_SetDelete, visiting, [id]);
             return MAX_SVG_USE_EXPANSION + 1;
@@ -2909,13 +3062,16 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       const selfScale = (_ReflectApply(_MapGet, idScale, [id]) as number | undefined) ?? 1;
       let maxSub = 1;
       const targets = _ReflectApply(_MapGet, edges, [id]) as
-        | Array<{ targetId: string; edgeScale: number; edgeMinScale: number }>
+        | Array<{ targetId: string; edgeScale: number; edgeMinScale: number; weight: number; markerStrokeScale: number }>
         | undefined;
       if (targets) {
         for (let ti = 0; ti < targets.length; ti++) {
           const sub = evalTransitiveScale(targets[ti].targetId);
           if (sub < 0) return -1;
-          const scaledSub = targets[ti].edgeScale * sub;
+          const mScale = (_ReflectApply(_MapGet, markerStrokeUnits, [targets[ti].targetId]) as boolean | undefined)
+            ? targets[ti].markerStrokeScale
+            : 1;
+          const scaledSub = targets[ti].edgeScale * mScale * sub;
           if (scaledSub > maxSub) maxSub = scaledSub;
         }
       }
@@ -2945,12 +3101,15 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       const entry = topUseTargets[ti];
       const count = evalExpansion(entry.targetId);
       if (count < 0) return { ok: false, reason: "SVG payload contains cyclic reference" };
-      totalTopExpanded += count;
+      totalTopExpanded += entry.weight * count;
       if (totalTopExpanded > MAX_SVG_USE_EXPANSION) {
         return { ok: false, reason: `SVG payload exceeds maximum reference expansion limit (${MAX_SVG_USE_EXPANSION})` };
       }
       const sc = evalTransitiveScale(entry.targetId);
-      const totalSc = sc < 0 ? -1 : entry.callerScale * sc;
+      const mScale = (_ReflectApply(_MapGet, markerStrokeUnits, [entry.targetId]) as boolean | undefined)
+        ? entry.markerStrokeScale
+        : 1;
+      const totalSc = sc < 0 ? -1 : entry.callerScale * mScale * sc;
       if (totalSc < 0 || !_isFinite(totalSc) || totalSc > MAX_SVG_TRANSFORM_SCALE) {
         return { ok: false, reason: `SVG payload exceeds maximum transitive transform scale (${MAX_SVG_TRANSFORM_SCALE})` };
       }

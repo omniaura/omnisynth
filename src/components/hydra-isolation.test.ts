@@ -2286,3 +2286,69 @@ test("Pass 53: Hydra prices mat4/mat3 GLSL chains against GPU ALU DoS and strips
   assert.match(hydraMainSrc, /stripNonBaselineAttrs\(hostDocEl,\s*\["lang"\]\)/);
   assert.match(hydraMainSrc, /"popover"/);
 });
+
+test("Pass 55: Hydra assertSafeHydraSourceSrc blocks Proxy and expando Symbol.toStringTag NDArray smuggling", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const script = `
+    import assert from "node:assert/strict";
+    import { hardenHydraRuntime } from ${JSON.stringify(pathToFileURL(join(ROOT, "hydra/hardening.ts")).href)};
+    import Output from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href)};
+    import HydraSource from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href)};
+    import GeneratorFactory from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href)};
+
+    const fakeRegl = Object.assign(() => () => {}, {
+      buffer: () => Object.assign(() => {}, { destroy() {}, subdata() {} }),
+      texture: () => Object.assign(() => {}, { destroy() {}, subimage() {}, resize() {}, width: 64, height: 64 }),
+      framebuffer: (opts) => Object.assign(() => {}, { color: [opts.color], destroy() {}, use() {}, resize() {} }),
+      prop: (k) => ({ __prop: k }),
+      clear() {},
+      frame() { return { cancel() {} }; },
+      destroy() {},
+      on() {},
+    });
+    const fakeCanvas = { width: 64, height: 64 };
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const synth = {
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      render() {}, hush() {}, update: () => {}, afterUpdate: () => {},
+    };
+    const gen = new GeneratorFactory({
+      defaultOutput: outputs[0],
+      defaultUniforms: outputs[0].uniforms,
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    hydraObj.generator = gen;
+    hydraObj.synth = synth;
+    synth.setFunction = gen.setFunction.bind(gen);
+    hardenHydraRuntime(hydraObj, synth);
+
+    // Proxy whose \`has\` trap hides NDArray keys while \`get\` serves NDArray { shape, stride, offset, data }.
+    const proxyNdarray = new Proxy({}, {
+      has(_t, prop) {
+        if (prop === "data" || prop === "shape" || prop === "stride" || prop === "mipmap") return false;
+        return false;
+      },
+      get(_t, prop) {
+        if (prop === Symbol.toStringTag) return "Object";
+        if (prop === "shape") return [4096, 4096, 4];
+        if (prop === "stride") return [0, 0, 0];
+        if (prop === "offset") return 0;
+        if (prop === "data") return new Uint8Array(1);
+        return undefined;
+      },
+    });
+    assert.throws(() => synth.s0.init({ src: proxyNdarray }), /NDArray|valid|must be/i);
+    assert.throws(() => { synth.s0.src = proxyNdarray; }, /NDArray|valid|must be/i);
+
+    const tagSpoof = { [Symbol.toStringTag]: "Object" };
+    assert.throws(() => synth.s0.init({ src: tagSpoof }), /NDArray|valid|must be/i);
+    console.log("HYDRA_PASS55_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 55 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS55_OK/);
+});

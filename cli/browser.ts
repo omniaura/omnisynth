@@ -732,6 +732,22 @@ export function initScript(seed: number): string {
     if (_reflectApply(_indexOf, normalized, ["data:"]) >= 0 || _reflectApply(_indexOf, stripC0(lower), ["data:"]) >= 0) {
       throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
     }
+    // Reject blob: URLs with #fragment identifiers (e.g. #svgView(...)) matching shared/graphics-budget.ts hasBlockedCssBlobFragmentUrl().
+    let blobFragPos = _reflectApply(_indexOf, normalized, ["blob:", 0]);
+    while (blobFragPos >= 0) {
+      let scan = blobFragPos + 5;
+      while (scan < normalized.length) {
+        const ch = _reflectApply(_charCodeAt, normalized, [scan]);
+        if (ch === 0x23) {
+          throw new Error("blob: URLs with #fragment identifiers inside <style> are disabled in the render host.");
+        }
+        if (ch === 0x22 || ch === 0x27 || ch === 0x29 || ch === 0x3b || ch === 0x7d || ch === 0x20) {
+          break;
+        }
+        scan++;
+      }
+      blobFragPos = _reflectApply(_indexOf, normalized, ["blob:", scan > blobFragPos + 5 ? scan : blobFragPos + 5]);
+    }
     // Check every @import occurrence (matching shared/graphics-budget.ts hasBlockedCssBlobImport)
     // without skipping strings, using newline-aware bad-string termination on decommented CSS.
     let importPos = _reflectApply(_indexOf, decommented, ["@import", 0]);
@@ -1586,6 +1602,7 @@ export function initScript(seed: number): string {
   (${installWorkletAddModuleGuard.toString()})(${createWorkletModuleAnalyzer.toString()}, {
     label: "the render host",
     prelude: ${JSON.stringify(`${PRNG(seed)}\n${WORKLET_LOCKDOWN_PRELUDE}`)},
+    claimControlGlobal: "__omnisynthClaimWorkletControl",
   });
   if (typeof CSS !== "undefined" && CSS && (typeof CSS === "object" || typeof CSS === "function")) {
     for (const key of ["paintWorklet", "layoutWorklet", "animationWorklet"]) {

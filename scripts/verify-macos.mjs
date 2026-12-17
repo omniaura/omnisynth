@@ -172,6 +172,9 @@ await withCleanup(async () => {
       ["ELECTRON_ENABLE_LOGGING", "0"],
       ["ELECTRON_DISABLE_SANDBOX", ""],
       ["SSL_CERT_FILE", keylogMarker],
+      ["NODE_REDIRECT_WARNINGS", keylogMarker],
+      ["NODE_COMPILE_CACHE", keylogMarker],
+      ["NODE_REPL_EXTERNAL_MODULE", keylogMarker],
     ]) {
       const badEnvProbe = spawnSync(appBinary, ["--omnisynth-cli", "--version"], {
         encoding: "utf8",

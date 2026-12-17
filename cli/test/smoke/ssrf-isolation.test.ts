@@ -4198,13 +4198,14 @@ test("render host locks superdough/worklet/UI bypass globals and resists WeakRef
       id: "weakref-guard",
       code: `
             try { Object.defineProperty(globalThis, 'WeakRef', { value: function() { throw new Error('hijacked'); }, configurable: false, writable: false }); } catch {}
+            const origSetTimeout = globalThis.setTimeout;
             try { globalThis.setTimeout = () => 0; } catch {}
             try { Promise.allSettled = () => new Promise(() => {}); } catch {}
             try { performance.now = () => 0; } catch {}
             try { Array.prototype.find = () => undefined; } catch {}
             try { Array.prototype.includes = () => true; } catch {}
             try { Map.prototype.get = () => undefined; } catch {}
-            if (globalThis.setTimeout.toString().indexOf('native code') === -1) throw new Error('SET_TIMEOUT_MUTATED');
+            if (globalThis.setTimeout !== origSetTimeout) throw new Error('SET_TIMEOUT_MUTATED');
             if (performance.now.toString().indexOf('native code') === -1) throw new Error('PERF_NOW_MUTATED');
             if (Promise.allSettled.toString().indexOf('native code') === -1) throw new Error('PROMISE_ALLSETTLED_MUTATED');
             if (Array.prototype.find.toString().indexOf('native code') === -1) throw new Error('ARRAY_FIND_MUTATED');

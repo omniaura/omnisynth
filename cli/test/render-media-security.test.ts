@@ -1671,7 +1671,8 @@ test("parseCritique runs in linear time on unclosed code fences, and describePcm
   const mainSrc = readFileSync(resolve(process.cwd(), "electron", "main.ts"), "utf8");
   const bridgeSrc = readFileSync(resolve(process.cwd(), "electron", "bridge.ts"), "utf8");
   const cliMainSrc = readFileSync(resolve(process.cwd(), "cli", "main.ts"), "utf8");
-  assert.ok(mainSrc.includes("claimDroppedGrants("), "electron/main.ts must consume drop grants via claimDroppedGrants");
+  assert.equal(mainSrc.includes("IPC.filesGrantDropped"), false, "electron/main.ts must not expose renderer-callable files:grantDropped");
+  assert.equal(mainSrc.includes("IPC.filesReadPaths"), false, "electron/main.ts must not expose renderer-callable files:readPaths");
   assert.ok(mainSrc.includes("MAX_TOTAL_ATTACHMENT_BYTES"), "electron/main.ts must cap aggregate attachment bytes");
   assert.ok(bridgeSrc.includes("MAX_CONTROL_BODY_BYTES"), "electron/bridge.ts must enforce tighter body cap on /tools and /mcp");
   assert.ok(bridgeSrc.includes("MAX_CONCURRENT_BODY_READS") && bridgeSrc.includes("MAX_INFLIGHT_BODY_BYTES"), "electron/bridge.ts must bound concurrent body buffering");

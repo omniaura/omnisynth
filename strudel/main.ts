@@ -1,4 +1,4 @@
-import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById, resetGlobalEffects } from "@strudel/web";
+import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById, resetGlobalEffects, reset_timelines } from "@strudel/web";
 import { createLiveCycleOnsetTracker, installAudioAllocationGuards, lockWebAudioPrototypes } from "../shared/audio-budget.ts";
 import {
   REUSED_FRAME_BLOCKED_OBSERVERS,
@@ -32,6 +32,15 @@ const MAX_REVERB_FADE_SECONDS = 10;
 const MAX_EVAL_REVERB_GENERATIONS = 16;
 const MAX_CONVOLVER_REVERB_GENERATIONS = 6;
 let evalReverbGenerations = 0;
+const _resetTimelines = typeof reset_timelines === "function" ? reset_timelines : null;
+const resetStrudelTimelines = (): void => {
+  if (!_resetTimelines) return;
+  try {
+    _ReflectApply(_resetTimelines, undefined, []);
+  } catch {
+    /* ignore */
+  }
+};
 const BAND_RANGES: ReadonlyArray<readonly [number, number]> = [[1, 6], [6, 24], [24, 80], [80, 200]];
 // Capture primordials and lock down realm, graphics/WebGL/WASM, and Web Audio surfaces before untrusted Strudel code runs.
 const _Number = Number;
@@ -441,6 +450,7 @@ function guardLivePattern(pattern: Pattern): Pattern {
       } catch {
         /* ignore */
       }
+      resetStrudelTimelines();
       resetStrudelSoundMapToBaseline(capturedSoundMap);
     }, 0);
     return [];
@@ -1275,6 +1285,7 @@ function dispose(): Promise<void> {
     clearEvalEffects("all");
     try { hush(); } catch { /* Initialization may still be pending. */ }
     try { resetGlobalEffects(); } catch { /* Initialization may still be pending. */ }
+    resetStrudelTimelines();
     playing = false;
     await getAudioContext().close();
   })();
@@ -1338,6 +1349,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       clearEvalEffects(evalInFlight > 0 ? "prior-only" : "all");
       hush();
       try { resetGlobalEffects(); } catch { /* ignore */ }
+      resetStrudelTimelines();
       playing = false;
     } else if (action === "tempo") {
       if (cps !== null && !validTempo(cps)) throw new _Error("Strudel tempo is outside the scheduler limits.");
@@ -1360,6 +1372,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       activeEvalEpoch = evalEpoch;
       hush();
       try { resetGlobalEffects(); } catch { /* ignore */ }
+      resetStrudelTimelines();
       playing = false;
       lastRejectedCps = null;
       const prevTempoOverride = tempoOverride;
@@ -1378,6 +1391,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
         }
         hush();
         try { resetGlobalEffects(); } catch { /* ignore */ }
+        resetStrudelTimelines();
         resetStrudelSoundMapToBaseline(capturedSoundMap);
         playing = false;
       };

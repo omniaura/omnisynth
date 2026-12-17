@@ -2430,11 +2430,15 @@ export class AudioEngine {
   clear(): void {
     this.stop();
     this.mods.clear();
+    this.mods.macros.clear();
     [...this.tracks.keys()].forEach((id) => this.removeTrack(id, false));
     if (this.started) this.setMasterFx([]);
     else {
       this.masterFxConfig = [];
       this.masterFxBudget = { effects: 0, reverbs: 0, reverbSeconds: 0, worklets: 0 };
+    }
+    for (const [id, preset] of Object.entries(INSTRUMENT_PRESETS)) {
+      if (preset.custom) delete INSTRUMENT_PRESETS[id];
     }
     this.sections.clear();
     this.sectionSources.clear();

@@ -579,4 +579,33 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     const extMsgs = buildOrchestrateMessages(null, "Make a beat", [], false);
     assert.match(String(extMsgs[0].content), /private local chat history and saved songs are unavailable/);
   });
+
+  test("Pass 51: engine.clear() wipes macros and custom presets, and bridge mode:new resets Strudel/visuals with accurate consent", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const { AudioEngine } = await import("./engine.ts");
+    const { INSTRUMENT_PRESETS } = await import("./presets.ts");
+    const eng = new AudioEngine();
+    eng.mods.setMacro("secret_macro", 0.75);
+    INSTRUMENT_PRESETS["pass51_custom_patch"] = {
+      type: "Synth",
+      options: {},
+      effects: [],
+      custom: true,
+      name: "Secret Custom Patch",
+    };
+    try {
+      eng.clear();
+      assert.equal(eng.mods.macros.size, 0);
+      assert.equal(Object.hasOwn(INSTRUMENT_PRESETS, "pass51_custom_patch"), false);
+      // Built-in presets must remain intact after clear().
+      assert.equal(Object.hasOwn(INSTRUMENT_PRESETS, "kick"), true);
+    } finally {
+      delete INSTRUMENT_PRESETS["pass51_custom_patch"];
+    }
+    const bridgeSrc = readFileSync(resolve(process.cwd(), "src", "lib", "bridge.ts"), "utf8");
+    assert.match(bridgeSrc, /hasExistingSongState\(\)/);
+    assert.match(bridgeSrc, /await strudel\.reset\(\)/);
+    assert.match(bridgeSrc, /store\.setVisuals\(DEFAULT_VISUALS,\s*false\)/);
+  });
 });

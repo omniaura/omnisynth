@@ -84,7 +84,7 @@ export function renderPageCsp(allowHttpOrigins: string[] = [], opts: { allowInli
   const extraHttp = allowHttpOrigins.filter((o) => /^http:\/\/[^\s;,'"<>]+$/i.test(o)).join(" ");
   const net = ["'self'", "https:", ...(extraHttp ? [extraHttp] : []), "data:", "blob:"].join(" ");
   const scriptSrc = opts.allowInlineScript ? "'self' 'unsafe-inline' 'unsafe-eval' blob:" : "'self' 'unsafe-eval' blob:";
-  return `default-src 'none'; script-src ${scriptSrc}; worker-src blob:; connect-src ${net}; media-src ${net}; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
+  return `default-src 'none'; script-src ${scriptSrc}; worker-src blob:; connect-src ${net}; media-src 'none'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
 }
 
 /**
@@ -531,6 +531,10 @@ export function initScript(seed: number): string {
   if (typeof HTMLMediaElement !== "undefined") {
     lockDisabledMethod(HTMLMediaElement.prototype, "captureStream", "HTMLMediaElement.captureStream");
     lockDisabledMethod(HTMLMediaElement.prototype, "setSinkId", "HTMLMediaElement.setSinkId");
+    lockDisabledMethod(HTMLMediaElement.prototype, "play", "HTMLMediaElement.play");
+    lockDisabledMethod(HTMLMediaElement.prototype, "load", "HTMLMediaElement.load");
+    lockHtmlSetter(HTMLMediaElement.prototype, "src");
+    lockHtmlSetter(HTMLMediaElement.prototype, "srcObject");
     const remoteDesc = _getOwnProp(HTMLMediaElement.prototype, "remote");
     if (remoteDesc && remoteDesc.configurable !== false) {
       _defineProperty(HTMLMediaElement.prototype, "remote", {

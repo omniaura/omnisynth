@@ -3,7 +3,8 @@ import { formatGenerateConsent } from "../../shared/consent";
 import { bridge as desktopBridge } from "../agent/client";
 import { compactState, executeTool, toolDefinitions } from "../agent/tools";
 import { engine } from "../engine/engine";
-import { store } from "../stores/app";
+import { DEFAULT_STRUDEL, strudel } from "../engine/strudel";
+import { DEFAULT_VISUALS, store } from "../stores/app";
 import { runGenerate } from "./run";
 import { toolContext } from "./songs";
 
@@ -21,6 +22,16 @@ const privateHistoryTool = (name: string) => name === "search_conversation_histo
  * spends the user's provider credits, so the person at the window approves
  * each one. Only the disposable QA profile pre-approves (bridge.qaAutoConsent).
  */
+function hasExistingSongState(): boolean {
+  return (
+    engine.tracks.size > 0 ||
+    strudel.status().playing ||
+    strudel.captureProject().tempo != null ||
+    strudel.code().trim() !== DEFAULT_STRUDEL.trim() ||
+    store.visuals().trim() !== DEFAULT_VISUALS.trim()
+  );
+}
+
 function consent(args: BridgeGenerateArgs, via: "bridge" | "deep link"): boolean {
   // Disposable QA runs may auto-approve authenticated local bridge calls, never external deep links.
   if (via === "bridge" && desktopBridge()?.qaAutoConsent) return true;
@@ -34,7 +45,7 @@ function consent(args: BridgeGenerateArgs, via: "bridge" | "deep link"): boolean
         inlineAttachments: args.attachments,
       },
       via,
-      engine.tracks.size > 0,
+      hasExistingSongState(),
     ),
   );
 }
@@ -66,7 +77,9 @@ async function generate(args: BridgeGenerateArgs, via: "bridge" | "deep link"): 
   if (store.running() !== "idle") throw new Error("OmniSynth is already generating; try again when the current run finishes.");
   const attachments = [...grantedAttachments, ...(args.attachments ?? [])];
   if (args.mode === "new") {
+    await strudel.reset();
     engine.clear();
+    store.setVisuals(DEFAULT_VISUALS, false);
     store.setBrief(null);
   }
   const result = await runGenerate({ prompt: args.prompt, attachments, source: typeof args.source === "string" ? args.source : undefined });

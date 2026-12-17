@@ -11,4 +11,5 @@ declare module "@strudel/web" {
   export function getAudioContext(): AudioContext;
   export function getAnalyserById(id: number, fftSize?: number): AnalyserNode;
   export function resetGlobalEffects(): void;
+  export function reset_timelines(): void;
 }

@@ -46,6 +46,8 @@ const _MathFloor = Math.floor;
 const _MathCeil = Math.ceil;
 const _MathTrunc = Math.trunc;
 const _MathAbs = Math.abs;
+const _MathTan = Math.tan;
+const _MathPI = Math.PI;
 const _Uint8Array = Uint8Array;
 const _u8Set = Uint8Array.prototype.set;
 const _u8Subarray = Uint8Array.prototype.subarray;
@@ -1464,12 +1466,108 @@ function parseSvgNumbersStrict(raw: string, maxCount: number): { ok: true; nums:
   return { ok: true, nums: out };
 }
 
+const MAX_SVG_TRANSFORM_FUNCS = 16;
+const MAX_SVG_TRANSFORM_SCALE = 64;
+const MAX_SVG_TRANSFORM_TRANSLATE = MAX_SURFACE_DIM * 4;
+const MAX_SVG_DISPLACEMENT_SCALE = 256;
+const MAX_SVG_LIGHTING_SURFACE_SCALE = 256;
+const MIN_SVG_KERNEL_UNIT_LENGTH = 0.5;
+const MAX_SVG_KERNEL_UNIT_LENGTH = 256;
+const MAX_SVG_FILTERED_GEOM_COORD = MAX_SURFACE_DIM * 2;
+const SVG_TRANSFORM_FUNC_RE = /([a-zA-Z]+)\s*\(([^)]*)\)/g;
+
+function inspectSvgTransformAttr(raw: string, label: string): { ok: true } | { ok: false; reason: string } {
+  const decoded = decodeXmlAttrEntities(raw);
+  const trimmed = _ReflectApply(_StringTrim, decoded, []) as string;
+  if (!trimmed) return { ok: true };
+  if ((_ReflectApply(_StringToLowerCase, trimmed, []) as string) === "none") return { ok: true };
+  SVG_TRANSFORM_FUNC_RE.lastIndex = 0;
+  let pos = 0;
+  let funcCount = 0;
+  let cumScale = 1;
+  let m: RegExpExecArray | null;
+  while ((m = _ReflectApply(_RegExpExec, SVG_TRANSFORM_FUNC_RE, [trimmed]) as RegExpExecArray | null) !== null) {
+    const gap = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, trimmed, [pos, m.index]), []) as string;
+    if (gap && gap !== ",") {
+      return { ok: false, reason: `${label} uses unsupported transform syntax` };
+    }
+    pos = m.index + m[0].length;
+    if (++funcCount > MAX_SVG_TRANSFORM_FUNCS) {
+      return { ok: false, reason: `${label} exceeds maximum transform function count (${MAX_SVG_TRANSFORM_FUNCS})` };
+    }
+    const fn = _ReflectApply(_StringToLowerCase, m[1], []) as string;
+    const parsed = parseSvgNumbersStrict(m[2], 8);
+    if (!parsed.ok || parsed.nums.length === 0) {
+      return { ok: false, reason: `${label} uses invalid transform arguments` };
+    }
+    const nums = parsed.nums;
+    for (let ni = 0; ni < nums.length; ni++) {
+      if (!_isFinite(nums[ni])) {
+        return { ok: false, reason: `${label} uses non-finite transform argument` };
+      }
+    }
+    if (fn === "scale") {
+      if (nums.length > 2) return { ok: false, reason: `${label} scale() has too many arguments` };
+      const sx = _MathAbs(nums[0]);
+      const sy = nums.length >= 2 ? _MathAbs(nums[1]) : sx;
+      const factor = _MathMax(sx, sy);
+      if (factor > MAX_SVG_TRANSFORM_SCALE) {
+        return { ok: false, reason: `${label} scale() exceeds safety limit (${MAX_SVG_TRANSFORM_SCALE})` };
+      }
+      cumScale *= _MathMax(1, factor);
+    } else if (fn === "matrix") {
+      if (nums.length !== 6) return { ok: false, reason: `${label} matrix() requires 6 arguments` };
+      const sx = _MathAbs(nums[0]) + _MathAbs(nums[1]);
+      const sy = _MathAbs(nums[2]) + _MathAbs(nums[3]);
+      const factor = _MathMax(sx, sy);
+      if (factor > MAX_SVG_TRANSFORM_SCALE) {
+        return { ok: false, reason: `${label} matrix() scale exceeds safety limit (${MAX_SVG_TRANSFORM_SCALE})` };
+      }
+      if (_MathAbs(nums[4]) > MAX_SVG_TRANSFORM_TRANSLATE || _MathAbs(nums[5]) > MAX_SVG_TRANSFORM_TRANSLATE) {
+        return { ok: false, reason: `${label} matrix() translation exceeds safety limit` };
+      }
+      cumScale *= _MathMax(1, factor);
+    } else if (fn === "translate") {
+      if (nums.length > 2) return { ok: false, reason: `${label} translate() has too many arguments` };
+      if (_MathAbs(nums[0]) > MAX_SVG_TRANSFORM_TRANSLATE || (nums.length >= 2 && _MathAbs(nums[1]) > MAX_SVG_TRANSFORM_TRANSLATE)) {
+        return { ok: false, reason: `${label} translate() exceeds safety limit` };
+      }
+    } else if (fn === "rotate") {
+      if (nums.length !== 1 && nums.length !== 3) return { ok: false, reason: `${label} rotate() has invalid argument count` };
+      if (nums.length === 3 && (_MathAbs(nums[1]) > MAX_SVG_TRANSFORM_TRANSLATE || _MathAbs(nums[2]) > MAX_SVG_TRANSFORM_TRANSLATE)) {
+        return { ok: false, reason: `${label} rotate() pivot exceeds safety limit` };
+      }
+    } else if (fn === "skewx" || fn === "skewy") {
+      if (nums.length !== 1) return { ok: false, reason: `${label} ${fn}() requires 1 argument` };
+      const deg = _MathAbs(nums[0]) % 180;
+      const dist90 = _MathAbs(deg - 90);
+      if (dist90 < 1) {
+        return { ok: false, reason: `${label} ${fn}() angle near 90deg exceeds safety limit` };
+      }
+      // tan(89deg) ≈ 57.3; cap cumulative shear/scale conservatively.
+      cumScale *= _MathMax(1, _MathAbs(_MathTan((nums[0] * _MathPI) / 180)));
+    } else {
+      return { ok: false, reason: `${label} uses unsupported transform function ${fn}()` };
+    }
+    if (!_isFinite(cumScale) || cumScale > MAX_SVG_TRANSFORM_SCALE) {
+      return { ok: false, reason: `${label} cumulative transform scale exceeds safety limit (${MAX_SVG_TRANSFORM_SCALE})` };
+    }
+  }
+  const tail = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, trimmed, [pos]), []) as string;
+  if (tail || funcCount === 0) {
+    return { ok: false, reason: `${label} uses unsupported transform syntax` };
+  }
+  return { ok: true };
+}
+
 function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false; reason: string } {
   const len = text.length;
   let i = 0;
   let useCount = 0;
   let filterCount = 0;
   let filterPrimCount = 0;
+  let hasFilterRef = false;
+  let hasOversizedGeom = false;
   const openStack: Array<{ tag: string; ids: string[] }> = [];
   const edges = new _Map<string, string[]>();
   const topUseTargets: string[] = [];
@@ -1639,6 +1737,62 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         const decodedFilter = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawElemFilters[fi]), []) as string;
         if (decodedFilter && _ReflectApply(_RegExpExec, SVG_SAFE_FILTER_ATTR_RE, [decodedFilter]) === null) {
           return { ok: false, reason: `SVG <${localTag}> filter attribute uses disallowed filter syntax` };
+        }
+        if (decodedFilter) {
+          const flLower = _ReflectApply(_StringToLowerCase, decodedFilter, []) as string;
+          if (flLower !== "none" && flLower !== "inherit" && flLower !== "initial" && flLower !== "unset" && flLower !== "revert") {
+            hasFilterRef = true;
+          }
+        }
+      }
+    }
+    for (const tfAttr of ["transform", "gradienttransform", "patterntransform"] as const) {
+      const rawTransforms = attrs[tfAttr];
+      if (rawTransforms) {
+        for (let tfi = 0; tfi < rawTransforms.length; tfi++) {
+          const tfCheck = inspectSvgTransformAttr(rawTransforms[tfi], `SVG <${localTag}> ${tfAttr} attribute`);
+          if (!tfCheck.ok) return tfCheck;
+        }
+      }
+    }
+    if (!hasOversizedGeom && localTag !== "svg" && localTag !== "filter" && !(_ReflectApply(_StringStartsWith, localTag, ["fe"]) as boolean)) {
+      for (const geomAttr of ["width", "height", "r", "rx", "ry", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "stroke-width", "font-size"] as const) {
+        const rawVals = attrs[geomAttr];
+        if (!rawVals) continue;
+        for (let gi = 0; gi < rawVals.length; gi++) {
+          const parsedLen = parseSvgLengthPx(rawVals[gi]);
+          if (
+            parsedLen.kind === "invalid" ||
+            (parsedLen.kind === "px" && (!_isFinite(parsedLen.value) || parsedLen.value > MAX_SVG_FILTERED_GEOM_COORD)) ||
+            (parsedLen.kind === "percent" && (!_isFinite(parsedLen.value) || parsedLen.value > 400))
+          ) {
+            hasOversizedGeom = true;
+            break;
+          }
+        }
+        if (hasOversizedGeom) break;
+      }
+      if (!hasOversizedGeom) {
+        for (const pathAttr of ["d", "points"] as const) {
+          const rawPaths = attrs[pathAttr];
+          if (!rawPaths) continue;
+          for (let pi = 0; pi < rawPaths.length && !hasOversizedGeom; pi++) {
+            const decodedPath = decodeXmlAttrEntities(rawPaths[pi]);
+            SVG_NUM_TOKEN_RE.lastIndex = 0;
+            let pm: RegExpExecArray | null;
+            let scannedNums = 0;
+            while ((pm = _ReflectApply(_RegExpExec, SVG_NUM_TOKEN_RE, [decodedPath]) as RegExpExecArray | null) !== null) {
+              const nv = _Number(pm[0]);
+              if (!_isFinite(nv) || _MathAbs(nv) > MAX_SVG_FILTERED_GEOM_COORD) {
+                hasOversizedGeom = true;
+                break;
+              }
+              if (++scannedNums > 4096) {
+                hasOversizedGeom = true;
+                break;
+              }
+            }
+          }
         }
       }
     }
@@ -1993,6 +2147,62 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             }
           }
         }
+        const rawKul = attrs.kernelunitlength;
+        if (rawKul) {
+          for (let ki = 0; ki < rawKul.length; ki++) {
+            const parsed = parseSvgNumbersStrict(rawKul[ki], 2);
+            if (!parsed.ok || parsed.nums.length === 0) {
+              return { ok: false, reason: "SVG <feConvolveMatrix> kernelUnitLength uses invalid syntax" };
+            }
+            for (let ni = 0; ni < parsed.nums.length; ni++) {
+              const v = parsed.nums[ni];
+              if (!_isFinite(v) || v < MIN_SVG_KERNEL_UNIT_LENGTH || v > MAX_SVG_KERNEL_UNIT_LENGTH) {
+                return { ok: false, reason: "SVG <feConvolveMatrix> kernelUnitLength is outside safety bounds" };
+              }
+            }
+          }
+        }
+      } else if (localTag === "fedisplacementmap") {
+        const rawScales = attrs.scale;
+        if (rawScales) {
+          for (let si = 0; si < rawScales.length; si++) {
+            const parsed = parseSvgNumbersStrict(rawScales[si], 1);
+            if (!parsed.ok) {
+              return { ok: false, reason: "SVG <feDisplacementMap> scale uses invalid syntax" };
+            }
+            if (parsed.nums.length >= 1 && (!_isFinite(parsed.nums[0]) || _MathAbs(parsed.nums[0]) > MAX_SVG_DISPLACEMENT_SCALE)) {
+              return { ok: false, reason: `SVG <feDisplacementMap> scale exceeds safety limit (${MAX_SVG_DISPLACEMENT_SCALE})` };
+            }
+          }
+        }
+      } else if (localTag === "fediffuselighting" || localTag === "fespecularlighting") {
+        const rawSurf = attrs.surfacescale;
+        if (rawSurf) {
+          for (let si = 0; si < rawSurf.length; si++) {
+            const parsed = parseSvgNumbersStrict(rawSurf[si], 1);
+            if (!parsed.ok) {
+              return { ok: false, reason: `SVG <${localTag}> surfaceScale uses invalid syntax` };
+            }
+            if (parsed.nums.length >= 1 && (!_isFinite(parsed.nums[0]) || _MathAbs(parsed.nums[0]) > MAX_SVG_LIGHTING_SURFACE_SCALE)) {
+              return { ok: false, reason: `SVG <${localTag}> surfaceScale exceeds safety limit (${MAX_SVG_LIGHTING_SURFACE_SCALE})` };
+            }
+          }
+        }
+        const rawKul = attrs.kernelunitlength;
+        if (rawKul) {
+          for (let ki = 0; ki < rawKul.length; ki++) {
+            const parsed = parseSvgNumbersStrict(rawKul[ki], 2);
+            if (!parsed.ok || parsed.nums.length === 0) {
+              return { ok: false, reason: `SVG <${localTag}> kernelUnitLength uses invalid syntax` };
+            }
+            for (let ni = 0; ni < parsed.nums.length; ni++) {
+              const v = parsed.nums[ni];
+              if (!_isFinite(v) || v < MIN_SVG_KERNEL_UNIT_LENGTH || v > MAX_SVG_KERNEL_UNIT_LENGTH) {
+                return { ok: false, reason: `SVG <${localTag}> kernelUnitLength is outside safety bounds` };
+              }
+            }
+          }
+        }
       } else if (localTag === "femorphology") {
         const rawRadii = attrs.radius;
         if (rawRadii) {
@@ -2030,6 +2240,10 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       }
       openStack[openStack.length] = { tag: localTag, ids: elemIds };
     }
+  }
+
+  if (hasOversizedGeom && (filterCount > 0 || hasFilterRef)) {
+    return { ok: false, reason: "SVG filtered element geometry exceeds safety limit" };
   }
 
   // Evaluate transitive <use> shadow-tree expansion across all referenced IDs (blocks DAG & cyclic bombs).

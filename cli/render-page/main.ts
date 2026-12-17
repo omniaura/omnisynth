@@ -29,6 +29,7 @@ import { installUntrustedFrameSandbox } from "../../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts";
 import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
+  MAX_STRUDEL_CUMULATIVE_ZZFX_SECONDS,
   MAX_STRUDEL_DUCK_TARGETS,
   MAX_STRUDEL_VOICE_DURATION_SECONDS,
   MIN_STRUDEL_CPS,
@@ -190,6 +191,10 @@ const MAX_PAGE_STORED_RESULTS = 2;
 const MAX_PAGE_STORED_FRAMES = MAX_PAGE_STEREO_FRAMES;
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const METER_UNITS = new Set([1, 2, 4, 8, 16, 32]);
+const MAX_RENDER_SBD_TRIGGERS = 2048;
+let renderZzfxSecondsUsed = 0;
+let renderSbdTriggersUsed = 0;
+let resetCoreTimelines: () => void = () => {};
 
 function lookupKnown<T>(map: Record<string, T> | null | undefined, name: string): T | undefined {
   return map && _ObjectHasOwn(map, name) ? map[name] : undefined;
@@ -379,11 +384,37 @@ function init(): Promise<void> {
       return pat._fast(value / 60 / cps);
     });
     core.setTime(() => 0);
+    const _resetTimelines =
+      typeof (core as unknown as { reset_timelines?: () => void }).reset_timelines === "function"
+        ? (core as unknown as { reset_timelines: () => void }).reset_timelines
+        : null;
+    resetCoreTimelines = () => {
+      if (!_resetTimelines) return;
+      try {
+        _ReflectApply(_resetTimelines, undefined, []);
+      } catch {
+        /* ignore */
+      }
+    };
     webaudio.registerSynthSounds();
     webaudio.registerZZFXSounds?.();
     soundfonts.registerSoundfonts();
     hardenSuperdoughSoundMap(webaudio.soundMap as SuperdoughSoundMapLike, {
       getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+      consumeZzfxSeconds: (sec) => {
+        if (!_isFinite(sec) || sec < 0 || renderZzfxSecondsUsed + sec > MAX_STRUDEL_CUMULATIVE_ZZFX_SECONDS) {
+          return false;
+        }
+        renderZzfxSecondsUsed += sec;
+        return true;
+      },
+      beforeVoiceTrigger: (_t, _val, soundName) => {
+        if (soundName === "sbd") {
+          if (++renderSbdTriggersUsed > MAX_RENDER_SBD_TRIGGERS) {
+            throw new _Error(`sbd trigger count exceeds per-render safety limit (${MAX_RENDER_SBD_TRIGGERS}).`);
+          }
+        }
+      },
       onVoiceHandle: captureTrustedVoiceHandle,
     });
     captureStrudelSoundMapBaseline(webaudio.soundMap as SuperdoughSoundMapLike);
@@ -420,6 +451,9 @@ function init(): Promise<void> {
 
 async function evaluateCode(code: string, cpsOverride?: number): Promise<{ pattern: StrudelPattern | null; error: string | null; cps: number }> {
   await init();
+  resetCoreTimelines();
+  renderZzfxSecondsUsed = 0;
+  renderSbdTriggersUsed = 0;
   resetStrudelSoundMapToBaseline(webaudio.soundMap as SuperdoughSoundMapLike);
   resetScope();
   cps = 0.5;
@@ -1163,6 +1197,8 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   activeRenderContext = context;
   renderReverbGenerations = 0;
   _ReflectApply(_SetClear, awaitingIR, []);
+  renderZzfxSecondsUsed = 0;
+  renderSbdTriggersUsed = 0;
   try {
   webaudio.setAudioContext(context);
   webaudio.setSuperdoughAudioController(null);

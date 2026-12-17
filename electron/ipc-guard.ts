@@ -1050,6 +1050,20 @@ export function resolveTrustedDevServerUrl(raw: unknown, isPackaged: boolean): s
 }
 
 /**
+ * Strip macOS APFS firmlink data-volume prefixes (`/System/Volumes/Data/...` -> `/...`)
+ * so paths referencing firmlinked root directories (e.g. `/System/Volumes/Data/Users/...`
+ * or `/System/Volumes/Data/private/etc/...`) cannot evade directory containment checks.
+ */
+function stripMacosDataVolumePrefix(p: string): string {
+  let cur = p;
+  while (/^\/system\/volumes\/data(?:\/|$)/i.test(cur)) {
+    const rest = cur.slice("/System/Volumes/Data".length);
+    cur = rest.length === 0 ? "/" : rest;
+  }
+  return cur;
+}
+
+/**
  * Canonicalize a path even if trailing segments do not yet exist on disk by walking up to
  * the nearest existing ancestor, resolving symlinks with `realpathSync`, and re-appending
  * the non-existent suffix segments.
@@ -1117,20 +1131,33 @@ export function isDisposableQaProfileDir(
   const resolveReal = opts.resolveReal ?? canonicalizePathOrAncestor;
   const qaResolved = resolve(rawQaDir.trim());
   const qaReal = resolveReal(qaResolved);
+  // Reject macOS APFS volume paths (`/System/Volumes/...`, including `/System/Volumes/Data/...`
+  // firmlink aliases of `/Users/...` and `/private/...`) outright as QA profile directories.
+  if (isInsideDirRaw(qaResolved, "/System/Volumes") || isInsideDirRaw(qaReal, "/System/Volumes")) {
+    return false;
+  }
+  const qaNormResolved = stripMacosDataVolumePrefix(qaResolved);
+  const qaNormReal = stripMacosDataVolumePrefix(qaReal);
   for (const dir of defaultDirs) {
     const defaultResolved = resolve(dir.trim());
     const defaultReal = resolveReal(defaultResolved);
     if (
-      isInsideDir(qaResolved, defaultResolved) ||
-      isInsideDir(defaultResolved, qaResolved) ||
-      isInsideDir(qaReal, defaultReal) ||
-      isInsideDir(defaultReal, qaReal)
+      isInsideDir(qaNormResolved, defaultResolved) ||
+      isInsideDir(defaultResolved, qaNormResolved) ||
+      isInsideDir(qaNormReal, defaultReal) ||
+      isInsideDir(defaultReal, qaNormReal)
     ) {
       return false;
     }
   }
   const hasSecrets = opts.hasSecretsFile ?? ((dir: string) => existsSync(resolve(dir, "secrets.json")));
-  if (hasSecrets(qaResolved) || (qaReal !== qaResolved && hasSecrets(qaReal))) return false;
+  if (
+    hasSecrets(qaResolved) ||
+    (qaReal !== qaResolved && hasSecrets(qaReal)) ||
+    (qaNormReal !== qaReal && hasSecrets(qaNormReal))
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -1351,7 +1378,7 @@ const SENSITIVE_HOME_REL_DIRS = [
 ];
 
 const SENSITIVE_XDG_CONFIG_SUBDIRS = ["heyditto", "omnisynth", "gh", "gcloud", "opencode", "1Password"];
-const SENSITIVE_SYSTEM_DIRS = ["/etc", "/private/etc", "/var/db", "/private/var/db", "/dev", "/private/var/run", "/var/run", "/run", "/proc", "/sys"];
+const SENSITIVE_SYSTEM_DIRS = ["/etc", "/private/etc", "/var/db", "/private/var/db", "/dev", "/private/var/run", "/var/run", "/run", "/proc", "/sys", "/System/Volumes"];
 
 const SENSITIVE_BASENAMES = new Set([
   "secrets.json",
@@ -1369,11 +1396,21 @@ const SENSITIVE_BASENAMES = new Set([
   "id_dsa",
 ]);
 
-function isInsideDir(file: string, dir: string): boolean {
+function isInsideDirRaw(file: string, dir: string): boolean {
   const normFile = process.platform === "darwin" || process.platform === "win32" ? file.toLowerCase() : file;
   const normDir = process.platform === "darwin" || process.platform === "win32" ? dir.toLowerCase() : dir;
   const prefix = normDir.endsWith(sep) ? normDir : `${normDir}${sep}`;
   return normFile === normDir || normFile.startsWith(prefix);
+}
+
+function isInsideDir(file: string, dir: string): boolean {
+  if (isInsideDirRaw(file, dir)) return true;
+  const strippedFile = stripMacosDataVolumePrefix(file);
+  const strippedDir = stripMacosDataVolumePrefix(dir);
+  if (strippedFile !== file || strippedDir !== dir) {
+    return isInsideDirRaw(strippedFile, strippedDir);
+  }
+  return false;
 }
 
 export interface BridgeAttachmentPolicyOptions {
@@ -1470,9 +1507,11 @@ export function resolveAllowedBridgeAttachmentPath(
   }
   // Block hidden top-level dot-directories directly under $HOME (e.g. ~/.kaggle, ~/.sfdx, ~/.postman)
   // while preserving non-hidden directories and non-$HOME project paths.
+  const normRealForHome = stripMacosDataVolumePrefix(real);
   for (const home of homes) {
-    if (isInsideDir(real, home) && real.length > home.length) {
-      const relFromHome = real.slice(home.endsWith(sep) ? home.length : home.length + 1);
+    const normHome = stripMacosDataVolumePrefix(home);
+    if (isInsideDirRaw(normRealForHome, normHome) && normRealForHome.length > normHome.length) {
+      const relFromHome = normRealForHome.slice(normHome.endsWith(sep) ? normHome.length : normHome.length + 1);
       const firstHomeSeg = relFromHome.split(/[\\/]/)[0];
       if (firstHomeSeg && firstHomeSeg.startsWith(".") && firstHomeSeg !== ".t3") {
         return { ok: false, reason: `access to hidden home directory (~/${firstHomeSeg}) is blocked` };
@@ -2164,10 +2203,22 @@ export const FATAL_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   "disable-seccomp-filter-sandbox",
   "disable-web-security",
   "disable-site-isolation-trials",
+  "disable-site-isolation-for-policy",
   "allow-universal-access-from-files",
   "unsafely-treat-insecure-origin-as-secure",
   "allow-running-insecure-content",
+  "host-rules",
+  "proxy-auto-detect",
+  "enable-features",
+  "force-fieldtrials",
+  "force-fieldtrial-params",
+  "custom-devtools-frontend",
+  "use-fake-device-for-media-stream",
+  "use-file-for-fake-audio-capture",
   "ssl-key-log-file",
+  "enable-logging",
+  "log-file",
+  "log-net-log",
   "trace-startup",
   "trace-startup-file",
   "trace-to-file",
@@ -2186,6 +2237,7 @@ export const DANGEROUS_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   ...FATAL_PACKAGED_CHROMIUM_SWITCHES,
   "remote-debugging-port",
   "remote-allow-origins",
+  "allow-file-access-from-files",
   "user-data-dir",
   "disk-cache-dir",
   "disable-features",
@@ -2195,15 +2247,13 @@ export const DANGEROUS_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   "proxy-pac-url",
   "proxy-bypass-list",
   "host-resolver-rules",
-  "log-file",
-  "log-net-log",
-  "enable-logging",
 ];
 
 /**
  * Environment variables that downgrade Node TLS verification, inject untrusted CAs before JS
- * runs, force Node `fetch()` through an attacker-supplied proxy (`NODE_USE_ENV_PROXY`), or dump
- * Chromium TLS session keys to an attacker-chosen path (`SSLKEYLOGFILE`).
+ * runs, force Node `fetch()` through an attacker-supplied proxy (`NODE_USE_ENV_PROXY`), dump
+ * Chromium TLS session keys (`SSLKEYLOGFILE`), or redirect early Chromium/Electron log files
+ * (`CHROME_LOG_FILE`, `ELECTRON_ENABLE_LOGGING`, `ELECTRON_LOG_FILE`) before main JS executes.
  * Packaged and bundled-CLI launches fail closed (`app.exit(1)`) if any are active.
  */
 export function findFatalPackagedEnvVars(
@@ -2225,6 +2275,20 @@ export function findFatalPackagedEnvVars(
   }
   if (typeof env.SSLKEYLOGFILE === "string" && env.SSLKEYLOGFILE.trim().length > 0) {
     found.push("SSLKEYLOGFILE");
+  }
+  if (typeof env.CHROME_LOG_FILE === "string" && env.CHROME_LOG_FILE.trim().length > 0) {
+    found.push("CHROME_LOG_FILE");
+  }
+  if (
+    typeof env.ELECTRON_ENABLE_LOGGING === "string" &&
+    env.ELECTRON_ENABLE_LOGGING.trim().length > 0 &&
+    env.ELECTRON_ENABLE_LOGGING.trim() !== "0" &&
+    env.ELECTRON_ENABLE_LOGGING.trim().toLowerCase() !== "false"
+  ) {
+    found.push("ELECTRON_ENABLE_LOGGING");
+  }
+  if (typeof env.ELECTRON_LOG_FILE === "string" && env.ELECTRON_LOG_FILE.trim().length > 0) {
+    found.push("ELECTRON_LOG_FILE");
   }
   return found;
 }

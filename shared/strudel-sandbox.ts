@@ -99,6 +99,8 @@ const _WeakSetAdd = WeakSet.prototype.add;
 export const MAX_STRUDEL_SYNTH_PARTIALS = 4096;
 /** Maximum total duration (seconds) synthesized in JS by Superdough ZZFX `buildSamples` before `createBuffer`. */
 export const MAX_STRUDEL_ZZFX_SECONDS = 20;
+/** Maximum cumulative duration (seconds) synthesized via Superdough ZZFX per render or evaluation. */
+export const MAX_STRUDEL_CUMULATIVE_ZZFX_SECONDS = 120;
 /** Maximum chained FX stages allowed per hap in `hap.value.FX`. */
 export const MAX_STRUDEL_FX_CHAIN = 16;
 /** Maximum modulator IDs (`lfo.__ids`, `env.__ids`, `bmod.__ids`) allowed per FX stage. */
@@ -1170,6 +1172,29 @@ function clampZzfxControlTimings(out: Record<string, unknown>): void {
   if (hasDuration) out.duration = duration;
 }
 
+/** Estimate the total ZZFX synthesis duration (seconds) for a sanitized hap value before `buildSamples()` runs. */
+export function estimateZzfxDurationSeconds(val: unknown): number {
+  if (!val || typeof val !== "object") return 0.3;
+  const rec = val as Record<string, unknown>;
+  const zzfx = _ObjectHasOwn(rec, "zzfx") ? rec.zzfx : undefined;
+  if (_ArrayIsArray(zzfx)) {
+    let total = 0;
+    for (let i = 0; i < ZZFX_TIME_INDICES.length; i++) {
+      const [idx, fallback] = ZZFX_TIME_INDICES[i];
+      const raw = idx < zzfx.length ? zzfx[idx] : undefined;
+      const n = raw === undefined ? fallback : _Number(raw);
+      total += _isFinite(n) && n >= 0 ? _MathMin(MAX_STRUDEL_ZZFX_SECONDS, n) : fallback;
+    }
+    return _MathMin(MAX_STRUDEL_ZZFX_SECONDS, total);
+  }
+  const attack = _ObjectHasOwn(rec, "attack") && rec.attack !== undefined ? clampNonNegativeDuration(rec.attack, 0) : 0;
+  const decay = _ObjectHasOwn(rec, "decay") && rec.decay !== undefined ? clampNonNegativeDuration(rec.decay, 0) : 0;
+  const release = _ObjectHasOwn(rec, "release") && rec.release !== undefined ? clampNonNegativeDuration(rec.release, 0.1) : 0.1;
+  const zdelay = _ObjectHasOwn(rec, "zdelay") && rec.zdelay !== undefined ? clampNonNegativeDuration(rec.zdelay, 0) : 0;
+  const duration = _ObjectHasOwn(rec, "duration") && rec.duration !== undefined ? clampNonNegativeDuration(rec.duration, 0.2) : 0.2;
+  return _MathMin(MAX_STRUDEL_ZZFX_SECONDS, _MathMax(duration, attack + decay) + release + zdelay);
+}
+
 function shadowUndefined(obj: Record<string, unknown>, key: string): void {
   if (obj[key] !== undefined) {
     _ObjectDefineProperty(obj, key, {
@@ -1707,6 +1732,8 @@ export interface SanitizeStrudelHapOptions {
    * Returning `false` skips the voice; returning lifecycle hooks binds handle/completion callbacks to that exact trigger.
    */
   beforeVoiceTrigger?: (t: unknown, val: unknown, soundName: string) => boolean | StrudelVoiceAdmissionHooks | void;
+  /** Optional trusted callback invoked before Superdough ZZFX `buildSamples()` to enforce a cumulative synthesis budget. */
+  consumeZzfxSeconds?: (seconds: number) => boolean;
   /** Optional trusted callback notified with genuine voice handles returned by Superdough `onTrigger` calls. */
   onVoiceHandle?: (handle: unknown) => void;
 }
@@ -2442,13 +2469,16 @@ function sanitizeSoundMapEntry(
   const wantVoiceCapture =
     typeof curHapOpts?.onVoiceHandle === "function" || typeof curHapOpts?.beforeVoiceTrigger === "function";
   const isSampleEntry = Boolean(entryData && typeof entryData === "object" && entryData.samples !== undefined);
+  const isZzfxEntry = Boolean(_ReflectApply(_SetHas, ZZFX_SOUNDS, [lower]));
+  const isSoundfontEntry = entryType === "soundfont";
   const needsTriggerWrap =
     entry &&
     typeof entry === "object" &&
     (wantVoiceCapture ||
       isSampleEntry ||
+      isZzfxEntry ||
+      isSoundfontEntry ||
       lower === "bus" ||
-      _ReflectApply(_SetHas, ZZFX_SOUNDS, [lower]) ||
       _ReflectApply(_SetHas, SYNTH_PARTIAL_SOUNDS, [lower]) ||
       entryType === "wavetable" ||
       (_ReflectApply(_StringStartsWith, lower, ["wt_"]) as boolean));
@@ -2456,6 +2486,40 @@ function sanitizeSoundMapEntry(
     const rec = entry as { onTrigger?: (...args: unknown[]) => unknown; data?: unknown };
     const orig = rec.onTrigger;
     if (typeof orig === "function" && !_ReflectApply(_WeakSetHas, wrappedSoundTriggers, [orig])) {
+      // Superdough's ZZFX (`zzfx.mjs:94`) and `@strudel/soundfonts` (`fontloader.mjs:174`)
+      // return a no-op `stop: () => {}`, leaving stolen voices running until natural completion.
+      // Attach a real source-stopping `stop(endTime)` wrapper so voice stealing stops them cleanly.
+      const patchNoopSourceStop = (h: unknown): void => {
+        if ((!isZzfxEntry && !isSoundfontEntry) || !h || typeof h !== "object") return;
+        const handleRec = h as {
+          stop?: (endTime: number) => void;
+          nodes?: { source?: Array<{ stop?: (when?: number) => void }> };
+        };
+        const sources = handleRec.nodes?.source;
+        if (!_ArrayIsArray(sources) || sources.length === 0) return;
+        const origStop = typeof handleRec.stop === "function" ? handleRec.stop : undefined;
+        const capturedSources: Array<{ stop?: (when?: number) => void }> = [];
+        for (let si = 0; si < sources.length; si++) capturedSources[si] = sources[si];
+        handleRec.stop = (endTime: number) => {
+          if (origStop) {
+            try {
+              _ReflectApply(origStop, handleRec, [endTime]);
+            } catch {
+              /* ignore */
+            }
+          }
+          for (let si = 0; si < capturedSources.length; si++) {
+            const src = capturedSources[si];
+            if (src && typeof src.stop === "function") {
+              try {
+                src.stop(endTime);
+              } catch {
+                /* already stopped */
+              }
+            }
+          }
+        };
+      };
       const capSampleHandleStop = (h: unknown, t: unknown, safeVal: unknown): void => {
         if (!isSampleEntry || !h || typeof h !== "object" || !safeVal || typeof safeVal !== "object") return;
         const valRec = safeVal as Record<string, unknown>;
@@ -2489,6 +2553,14 @@ function sanitizeSoundMapEntry(
           val && typeof val === "object"
             ? sanitizeStrudelHapValue(val as Record<string, unknown>, lower, curOpts)
             : val;
+        if (isZzfxEntry && typeof curOpts?.consumeZzfxSeconds === "function") {
+          const estSec = estimateZzfxDurationSeconds(safeVal);
+          if (!curOpts.consumeZzfxSeconds(estSec)) {
+            throw new _RangeError(
+              `ZZFX synthesis exceeds cumulative duration budget (${MAX_STRUDEL_CUMULATIVE_ZZFX_SECONDS}s).`,
+            );
+          }
+        }
         const beforeTrigger = curOpts?.beforeVoiceTrigger;
         const admission = beforeTrigger ? beforeTrigger(t, safeVal, lower) : undefined;
         if (admission === false) {
@@ -2529,6 +2601,7 @@ function sanitizeSoundMapEntry(
                 finishAdmission();
                 return h;
               }
+              patchNoopSourceStop(h);
               capSampleHandleStop(h, t, safeVal);
               if (onAdmissionHandle) onAdmissionHandle(h);
               if (onHandle) onHandle(h);
@@ -2544,6 +2617,7 @@ function sanitizeSoundMapEntry(
           finishAdmission();
           return res;
         }
+        patchNoopSourceStop(res);
         capSampleHandleStop(res, t, safeVal);
         if (onAdmissionHandle) onAdmissionHandle(res);
         if (onHandle) onHandle(res);
@@ -2754,6 +2828,7 @@ export function hardenSuperdoughSoundMap(
       ...state.hapOptions,
       ...hapOptions,
       beforeVoiceTrigger: hapOptions.beforeVoiceTrigger ?? state.hapOptions?.beforeVoiceTrigger,
+      consumeZzfxSeconds: hapOptions.consumeZzfxSeconds ?? state.hapOptions?.consumeZzfxSeconds,
       onVoiceHandle: hapOptions.onVoiceHandle ?? state.hapOptions?.onVoiceHandle,
     };
   }

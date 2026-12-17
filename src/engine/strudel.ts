@@ -438,4 +438,14 @@ async function resumeAfterHistory(): Promise<void> {
 }
 
 export async function stopAll(): Promise<void> { engine.stop(); await stopStrudel(); }
-export const strudel = { code, selected, status, captureProject, restoreProject, resumeAfterHistory, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, play: playSelected, select: selectEngine };
+export async function resetStrudelDraft(): Promise<void> {
+  projectHistory.check();
+  await stopStrudel();
+  projectHistory.check();
+  const before = captureProject();
+  writeCode(DEFAULT_STRUDEL);
+  writeOverride(undefined);
+  setSourceTempo(undefined);
+  recordProject(before);
+}
+export const strudel = { code, selected, status, captureProject, restoreProject, resumeAfterHistory, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, reset: resetStrudelDraft, play: playSelected, select: selectEngine };

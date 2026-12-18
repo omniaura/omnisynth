@@ -217,6 +217,14 @@ fn same_secret(given: &str, expected: &str) -> bool {
     std::hint::black_box(diff) == 0
 }
 fn create_private_dir(directory: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(directory)
+        && !meta.file_type().is_dir()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing symlink or non-directory bridge data path",
+        ));
+    }
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -225,12 +233,65 @@ fn create_private_dir(directory: &Path) -> std::io::Result<()> {
         builder.mode(0o700);
     }
     builder.create(directory)?;
+    let meta = fs::symlink_metadata(directory)?;
+    if !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing symlink or non-directory bridge data path",
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+const MAX_BRIDGE_DISCOVERY_BYTES: u64 = 64 * 1024;
+
+fn read_bridge_discovery_bounded(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_BRIDGE_DISCOVERY_BYTES {
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x20000 | 0x0800); // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x0800); // O_NONBLOCK; (dev, ino) check below blocks symlink swaps
+    }
+    let file = options.open(path).ok()?;
+    let fd_meta = file.metadata().ok()?;
+    if !fd_meta.file_type().is_file() || fd_meta.len() > MAX_BRIDGE_DISCOVERY_BYTES {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fd_meta.dev() != meta.dev() || fd_meta.ino() != meta.ino() {
+            return None;
+        }
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_BRIDGE_DISCOVERY_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_BRIDGE_DISCOVERY_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 fn reply(request: Request, status: u16, body: Value) {
     respond(request.stream, status, body);
@@ -471,11 +532,10 @@ impl Drop for Bridge {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        if fs::read_to_string(&self.path)
-            .ok()
+        if read_bridge_discovery_bounded(&self.path)
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.get("token").cloned())
-            == Some(json!(self.token))
+            .and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_owned))
+            .is_some_and(|given| same_secret(&given, &self.token))
         {
             let _ = fs::remove_file(&self.path);
         }
@@ -633,6 +693,49 @@ mod tests {
         assert!(!engine.meter().snapshot().playing);
         assert_eq!(engine.meter().snapshot().applied_revision, 0);
         drop(stalled);
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn create_private_dir_refuses_symlink_and_bounded_reader_refuses_symlink_and_oversized() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mut suffix = [0_u8; 8];
+        getrandom::fill(&mut suffix).unwrap();
+        let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let base = std::env::temp_dir().join(format!(
+            "omnisynth-bevy-symlink-test-{}-{hex}",
+            std::process::id()
+        ));
+        let real_target = base.join("target");
+        fs::create_dir_all(&real_target).unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link_dir = base.join("link-dir");
+        symlink(&real_target, &link_dir).unwrap();
+
+        let err = create_private_dir(&link_dir).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        // Target directory permissions must remain untouched (0755, not chmod'd to 0700).
+        assert_eq!(
+            fs::metadata(&real_target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // read_bridge_discovery_bounded must reject symlinks and oversized files.
+        let real_file = real_target.join("real.json");
+        fs::write(&real_file, r#"{"token":"abc"}"#).unwrap();
+        let link_file = real_target.join("bridge-link.json");
+        symlink(&real_file, &link_file).unwrap();
+        assert!(read_bridge_discovery_bounded(&link_file).is_none());
+        assert!(read_bridge_discovery_bounded(&real_file).is_some());
+
+        let big_file = real_target.join("big.json");
+        fs::write(
+            &big_file,
+            vec![b'a'; (MAX_BRIDGE_DISCOVERY_BYTES + 16) as usize],
+        )
+        .unwrap();
+        assert!(read_bridge_discovery_bounded(&big_file).is_none());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

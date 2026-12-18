@@ -17502,3 +17502,551 @@ test("Pass 59: SVG #fragment canonicalization/EOF-url/symbol-downscale/skewX gua
     assert.match(composeSrc, /warnings:\s*r\.warnings\?\.slice\(0,\s*64\)\.map\(\(w\)\s*=>\s*sanitizeCliText\(w,\s*512\)\)/);
   }
 });
+
+test("Pass 60: AVIF uvlc desync, EXIF/irot createImageBitmap orientation, createFeedbackDelay/PannerNode HRTF caps, SVG root viewBox, Canvas2D filter/shadowBlur, CSSStyleSheet.replace instance .then, host singleton seals, SecureContext IPC Promise lockdown, WindowProperties, and notices.py ancestor checks", async () => {
+  const enc = new TextEncoder();
+
+  // 1. AVIF parseAv1SequenceHeader uvlc() terminating-1 bit consumption at leadingZeros === 32.
+  {
+    const { inspectEncodedImageDimensions } = await import("../../shared/graphics-budget.ts");
+    const bits: number[] = [];
+    const pushBits = (val: number, count: number) => {
+      for (let i = count - 1; i >= 0; i--) bits.push((val >>> i) & 1);
+    };
+    pushBits(0, 3); // seq_profile = 0
+    pushBits(1, 1); // still_picture = 1
+    pushBits(0, 1); // reduced_still_picture_header = 0
+    pushBits(1, 1); // timing_info_present_flag = 1
+    pushBits(1, 32); // num_units_in_display_tick
+    pushBits(1, 32); // time_scale
+    pushBits(1, 1); // equal_picture_interval = 1
+    for (let i = 0; i < 32; i++) bits.push(0); // 32 leading zeros
+    bits.push(1); // terminating 1 bit -> uvlc() = 0xFFFFFFFF
+    pushBits(0, 1); // decoder_model_info_present_flag = 0
+    pushBits(0, 1); // initial_display_delay_present_flag = 0
+    pushBits(0, 5); // operating_points_cnt_minus_1 = 0
+    pushBits(0, 12); // operating_point_idc = 0
+    pushBits(0, 5); // seq_level_idx = 0
+    pushBits(15, 4); // frame_width_bits_minus_1 = 15 (16 bits)
+    pushBits(15, 4); // frame_height_bits_minus_1 = 15 (16 bits)
+    pushBits(65534, 16); // max_frame_width_minus_1 -> 65535
+    pushBits(65534, 16); // max_frame_height_minus_1 -> 65535
+    // Pad trailing zero bytes (previously misparsed as 1x1 when terminating 1 bit was left unread).
+    for (let i = 0; i < 64; i++) bits.push(0);
+    const seqPayload = new Uint8Array(Math.ceil(bits.length / 8));
+    for (let i = 0; i < bits.length; i++) {
+      if (bits[i]) seqPayload[i >> 3] |= 1 << (7 - (i & 7));
+    }
+    const obu = new Uint8Array(2 + seqPayload.length);
+    obu[0] = 0x0a; // OBU_SEQUENCE_HEADER with obu_has_size_field = 1
+    obu[1] = seqPayload.length;
+    obu.set(seqPayload, 2);
+    const box = (type: string, body: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(8 + body.length);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(0, out.length, false);
+      for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+      out.set(body, 8);
+      return out;
+    };
+    const concat = (...arrs: Uint8Array[]): Uint8Array => {
+      const total = arrs.reduce((s, a) => s + a.length, 0);
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const a of arrs) {
+        out.set(a, off);
+        off += a.length;
+      }
+      return out;
+    };
+    const ftyp = box("ftyp", enc.encode("avif\0\0\0\0mif1avif"));
+    const ispeBody = new Uint8Array(12);
+    new DataView(ispeBody.buffer).setUint32(4, 1, false);
+    new DataView(ispeBody.buffer).setUint32(8, 1, false);
+    const av1cBody = concat(new Uint8Array([0x81, 0x00, 0x00, 0x00]), obu);
+    const irotBody = new Uint8Array([1]); // 90 deg rotation
+    const ipco = box("ipco", concat(box("ispe", ispeBody), box("av1C", av1cBody), box("irot", irotBody)));
+    const meta = box("meta", concat(new Uint8Array(4), box("iprp", ipco)));
+    const avif = concat(ftyp, meta);
+    const res = inspectEncodedImageDimensions(avif);
+    assert.equal(res.ok, true, "well-formed AVIF with 32-zero uvlc() must parse cleanly");
+    if (res.ok) {
+      assert.equal(res.width, 65535, "AV1 uvlc() with 32 leading zeros must report true 65535 width, not 1");
+      assert.equal(res.height, 65535, "AV1 uvlc() with 32 leading zeros must report true 65535 height, not 1");
+      assert.equal(res.swappedOrientation, true, "AVIF irot=1 (90 deg) must set swappedOrientation=true");
+    }
+  }
+
+  // 2. EXIF Orientation=6 JPEG inspection + createImageBitmap single-axis resize orientation clamping & actualDims > maxDim check.
+  {
+    const { inspectEncodedImageDimensions } = await import("../../shared/graphics-budget.ts");
+    // Build minimal 16384x16 JPEG with APP1 EXIF Orientation = 6 (90 deg CW).
+    const exifTiff = new Uint8Array([
+      0x49, 0x49, 0x2a, 0x00, // II, 42
+      0x08, 0x00, 0x00, 0x00, // IFD0 offset = 8
+      0x01, 0x00, // 1 entry
+      0x12, 0x01, // tag 0x0112 (Orientation)
+      0x03, 0x00, // type SHORT
+      0x01, 0x00, 0x00, 0x00, // count = 1
+      0x06, 0x00, 0x00, 0x00, // value = 6
+      0x00, 0x00, 0x00, 0x00, // next IFD = 0
+    ]);
+    const app1Len = 2 + 6 + exifTiff.length;
+    const jpeg = new Uint8Array([
+      0xff, 0xd8, // SOI
+      0xff, 0xe1, (app1Len >> 8) & 0xff, app1Len & 0xff, // APP1
+      0x45, 0x78, 0x69, 0x66, 0x00, 0x00, // Exif\0\0
+      ...exifTiff,
+      0xff, 0xc0, 0x00, 0x0b, 0x08, // SOF0
+      0x00, 0x10, // height = 16
+      0x40, 0x00, // width = 16384
+      0x01, 0x01, 0x11, 0x00,
+      0xff, 0xd9, // EOI
+    ]);
+    const info = inspectEncodedImageDimensions(jpeg);
+    assert.equal(info.ok, true);
+    if (info.ok) {
+      assert.equal(info.width, 16384);
+      assert.equal(info.height, 16);
+      assert.equal(info.swappedOrientation, true, "JPEG EXIF Orientation=6 must report swappedOrientation=true");
+    }
+
+    const res = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+        import assert from "node:assert/strict";
+        import { installGraphicsAllocationGuards } from "./shared/graphics-budget.ts";
+
+        let lastReceivedOpts = null;
+        let fakeOutDims = [4, 4096];
+        let closedCount = 0;
+        class FakeImageBitmap {
+          constructor(w, h) { this._w = w; this._h = h; }
+          get width() { return this._w; }
+          get height() { return this._h; }
+          close() { closedCount++; }
+        }
+        globalThis.ImageBitmap = FakeImageBitmap;
+        globalThis.createImageBitmap = async (_src, opts) => {
+          lastReceivedOpts = opts;
+          return new FakeImageBitmap(fakeOutDims[0], fakeOutDims[1]);
+        };
+        installGraphicsAllocationGuards({ maxSurfaceDim: 4096 });
+
+        const jpeg = new Uint8Array(${JSON.stringify([...jpeg])});
+        const blob = new Blob([jpeg], { type: "image/jpeg" });
+        const bm1 = await createImageBitmap(blob, { resizeWidth: 4096 });
+        assert.ok(lastReceivedOpts && lastReceivedOpts.resizeHeight === 4096, "rotated 16384x16 with resizeWidth=4096 must clamp resizeHeight to 4096");
+        assert.ok(lastReceivedOpts.resizeWidth <= 4, "rotated 16384x16 with resizeWidth=4096 must scale resizeWidth down to <= 4");
+        bm1.close();
+
+        // Ambiguous orientation metadata on a 5000x100 JPEG with { resizeWidth: 4000 } must keep
+        // the resize 1-dimensional (no forced resizeHeight=4096 distortion) while capping resizeWidth <= 81.
+        const ambigJpeg = new Uint8Array([
+          0xff, 0xd8,
+          0xff, 0xe1, 0x00, 0x0a, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x00, 0x00, // malformed EXIF -> maybeRotated
+          0xff, 0xc0, 0x00, 0x0b, 0x08,
+          0x00, 0x64, // height = 100
+          0x13, 0x88, // width = 5000
+          0x01, 0x01, 0x11, 0x00,
+          0xff, 0xd9,
+        ]);
+        const ambigBlob = new Blob([ambigJpeg], { type: "image/jpeg" });
+        lastReceivedOpts = null;
+        fakeOutDims = [81, 2];
+        const bmAmbig = await createImageBitmap(ambigBlob, { resizeWidth: 4000 });
+        assert.equal(lastReceivedOpts?.resizeHeight, undefined, "ambiguous orientation must keep resize 1-dimensional");
+        assert.ok(lastReceivedOpts && lastReceivedOpts.resizeWidth <= 82, "ambiguous orientation must cap resizeWidth for worst-case aspect");
+        bmAmbig.close();
+
+        // Even if native decoder returns an ImageBitmap exceeding maxSurfaceDim, runBudgetedBitmap must reject & close it.
+        fakeOutDims = [4096, 8192];
+        const prevClosed = closedCount;
+        await assert.rejects(
+          () => createImageBitmap(blob, { resizeWidth: 100, resizeHeight: 100 }),
+          /exceed maximum 4096/i,
+        );
+        assert.equal(closedCount, prevClosed + 1, "oversized resolved ImageBitmap must be closed before rejecting");
+        console.log("OK");
+        `,
+      ],
+      { encoding: "utf8", timeout: 10000 },
+    );
+    assert.equal(res.status, 0, `createImageBitmap orientation/maxDim test failed: ${res.stderr}`);
+    assert.equal(res.stdout.trim(), "OK");
+  }
+
+  // 3. Viewport-less root <svg viewBox> magnification with filters vs benign 24x24 icon.
+  {
+    const { inspectSvgPayload } = await import("../../shared/graphics-budget.ts");
+    const filterZoomBomb = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 5 5"><defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="5" height="5"><feGaussianBlur stdDeviation="64"/></filter></defs><rect width="5" height="5" filter="url(#f)"/></svg>`;
+    assert.equal(
+      inspectSvgPayload(enc.encode(filterZoomBomb)).ok,
+      false,
+      "viewport-less root <svg viewBox='0 0 5 5'> with filter must be rejected at MAX_SURFACE_DIM magnification",
+    );
+    const benignIcon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0 L24 24"/></svg>`;
+    assert.equal(
+      inspectSvgPayload(enc.encode(benignIcon)).ok,
+      true,
+      "benign filter-free dimensionless <svg viewBox='0 0 24 24'> icon must remain allowed",
+    );
+    const benignFiltered = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><filter id="f1"><feGaussianBlur stdDeviation="2"/></filter></defs><rect width="100" height="100" filter="url(#f1)"/></svg>`;
+    assert.equal(
+      inspectSvgPayload(enc.encode(benignFiltered)).ok,
+      true,
+      "benign filtered <svg viewBox='0 0 100 100'> (40.96x <= 64x) must remain allowed",
+    );
+  }
+
+  // 4. Canvas2D filter radius/chain/url/escape & shadowBlur bounds + CSSStyleSheet.replace instance .then & @import + CSS.registerProperty disabled in reused frames.
+  {
+    const res = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+        import assert from "node:assert/strict";
+        import { installGraphicsAllocationGuards } from "./shared/graphics-budget.ts";
+
+        class FakeCtx2D {
+          constructor() { this._filter = "none"; this._shadowBlur = 0; }
+          get filter() { return this._filter; }
+          set filter(v) { this._filter = v; }
+          get shadowBlur() { return this._shadowBlur; }
+          set shadowBlur(v) { this._shadowBlur = v; }
+        }
+        let nativeReplaceCalled = 0;
+        class FakeCSSStyleSheet {
+          replace(text) {
+            nativeReplaceCalled++;
+            return Promise.resolve(this);
+          }
+          replaceSync() {}
+          insertRule() {}
+          addRule() {}
+        }
+        let regPropCalled = 0;
+        globalThis.CanvasRenderingContext2D = FakeCtx2D;
+        globalThis.CSSStyleSheet = FakeCSSStyleSheet;
+        globalThis.CSS = { registerProperty() { regPropCalled++; } };
+
+        let epoch = 1;
+        installGraphicsAllocationGuards({
+          maxSurfaceDim: 4096,
+          asyncEpoch: { getEpoch: () => epoch, isActive: () => true },
+        });
+
+        const ctx = new FakeCtx2D();
+        ctx.filter = "blur(4px) drop-shadow(2px 4px 8px rgba(0, 0, 0, 0.5)) brightness(1.2)";
+        assert.ok(ctx.filter.includes("blur(4px)"));
+        ctx.shadowBlur = 16;
+        assert.equal(ctx.shadowBlur, 16);
+
+        assert.throws(() => { ctx.filter = "blur(1000px)"; }, /blur\\(\\) radius/i);
+        assert.throws(() => { ctx.filter = "blur(10em)"; }, /blur\\(\\) radius/i);
+        assert.throws(() => { ctx.filter = "drop-shadow(0 0 500px red)"; }, /blur radius/i);
+        assert.throws(() => { ctx.filter = "blur(20px) ".repeat(8); }, /cumulative blur/i);
+        assert.throws(() => { ctx.filter = "brightness(1) ".repeat(9); }, /maximum function chain/i);
+        assert.throws(() => { ctx.filter = "url(#f)"; }, /not allowed/i);
+        assert.throws(() => { ctx.filter = "blur(10\\\\70 x)"; }, /backslash/i);
+        assert.throws(() => { ctx.shadowBlur = 500; }, /shadowBlur/i);
+
+        // CSS.registerProperty disabled in reused frames.
+        assert.throws(() => { globalThis.CSS.registerProperty({ name: "--x", syntax: "*", inherits: false }); }, /disabled/i);
+        assert.equal(regPropCalled, 0);
+
+        // CSSStyleSheet.replace blocks @import and neutralizes instance .then getter before resolving.
+        const sheet1 = new FakeCSSStyleSheet();
+        let thenFired = false;
+        Object.defineProperty(sheet1, "then", {
+          configurable: true,
+          get() { thenFired = true; return undefined; },
+        });
+        await sheet1.replace("body { color: red; }");
+        assert.equal(thenFired, false, "CSSStyleSheet instance .then getter must never fire during replace()");
+        assert.equal(Object.getOwnPropertyDescriptor(sheet1, "then")?.configurable, false);
+
+        const sheet2 = new FakeCSSStyleSheet();
+        await assert.rejects(() => sheet2.replace('@import url("/index.html");'), /@import/i);
+        const sheet3 = new FakeCSSStyleSheet();
+        Object.defineProperty(sheet3, "then", { configurable: false, get() { thenFired = true; return undefined; } });
+        await assert.rejects(() => sheet3.replace("a{}"), /non-configurable own 'then'/i);
+        assert.equal(thenFired, false);
+        console.log("OK");
+        `,
+      ],
+      { encoding: "utf8", timeout: 10000 },
+    );
+    assert.equal(res.status, 0, `Canvas2D/CSSStyleSheet/CSS.registerProperty test failed: ${res.stderr}`);
+    assert.equal(res.stdout.trim(), "OK");
+  }
+
+  // 5. Audio budget: createFeedbackDelay().start() enforces AudioParam timeline cap, PannerNode HRTF & distinct sampleRate caps, and WindowProperties/document EventTarget lockdown.
+  {
+    const res = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+        import assert from "node:assert/strict";
+        import { installAudioAllocationGuards, lockWebAudioPrototypes, HRTF_PANNER_NODE_SAMPLES, HRTF_DATABASE_SAMPLES } from "./shared/audio-budget.ts";
+
+        let nativeSetValCalls = 0;
+        class FakeEventTarget {
+          addEventListener() {}
+          removeEventListener() {}
+          dispatchEvent() { return true; }
+          when() { return {}; }
+        }
+        class FakeAudioParam {
+          constructor() { this._v = 0; }
+          get value() { return this._v; }
+          set value(v) { this._v = v; }
+          setValueAtTime(v, t) { nativeSetValCalls++; return this; }
+          linearRampToValueAtTime() { return this; }
+          exponentialRampToValueAtTime() { return this; }
+          setTargetAtTime() { return this; }
+          setValueCurveAtTime() { return this; }
+          cancelScheduledValues() { return this; }
+          cancelAndHoldAtTime() { return this; }
+        }
+        class FakeAudioNode extends FakeEventTarget {
+          constructor(ctx) { super(); this._ctx = ctx; }
+          get context() { return this._ctx; }
+          connect(d) { return d; }
+          disconnect() {}
+        }
+        class FakeDelayNode extends FakeAudioNode {
+          constructor(ctx) { super(ctx); this.delayTime = new FakeAudioParam(); }
+        }
+        class FakeGainNode extends FakeAudioNode {
+          constructor(ctx) { super(ctx); this.gain = new FakeAudioParam(); }
+        }
+        class FakePannerNode extends FakeAudioNode {
+          constructor(ctx, opts = {}) {
+            super(ctx);
+            this._pm = opts.panningModel ?? "equalpower";
+          }
+          get panningModel() { return this._pm; }
+          set panningModel(v) { this._pm = v; }
+        }
+        class FakeBaseAudioContext extends FakeEventTarget {
+          constructor(sr = 48000) { super(); this._sr = sr; }
+          get sampleRate() { return this._sr; }
+          createDelay() { return new FakeDelayNode(this); }
+          createGain() { return new FakeGainNode(this); }
+          createFeedbackDelay() { return new FakeDelayNode(this); }
+          createPanner() { return new FakePannerNode(this); }
+        }
+        globalThis.EventTarget = FakeEventTarget;
+        globalThis.AudioParam = FakeAudioParam;
+        globalThis.AudioNode = FakeAudioNode;
+        globalThis.DelayNode = FakeDelayNode;
+        globalThis.GainNode = FakeGainNode;
+        globalThis.PannerNode = FakePannerNode;
+        globalThis.BaseAudioContext = FakeBaseAudioContext;
+
+        const budget = installAudioAllocationGuards({ maxParamTimelineEvents: 5, maxHrtfSampleRates: 2 });
+        const ctx1 = new FakeBaseAudioContext(44100);
+        const fd = ctx1.createFeedbackDelay(0.5, 0.25, 0.4);
+        for (let i = 0; i < 5; i++) fd.start(i);
+        assert.throws(() => fd.start(5), /maximum scheduled timeline events/i);
+        assert.equal(nativeSetValCalls, 5, "createFeedbackDelay.start() must invoke guarded AudioParam.setValueAtTime");
+
+        // PannerNode HRTF constructor & panningModel setter budget + distinct sampleRate cap.
+        const beforeHrtf = budget.liveSamples();
+        const p1 = new PannerNode(ctx1, { panningModel: "HRTF" });
+        assert.equal(budget.liveSamples() - beforeHrtf, HRTF_DATABASE_SAMPLES + HRTF_PANNER_NODE_SAMPLES);
+        p1.panningModel = "equalpower";
+        assert.equal(budget.liveSamples() - beforeHrtf, HRTF_DATABASE_SAMPLES);
+        const p2 = ctx1.createPanner();
+        p2.panningModel = "HRTF";
+        assert.equal(budget.liveSamples() - beforeHrtf, HRTF_DATABASE_SAMPLES + HRTF_PANNER_NODE_SAMPLES);
+        const ctx2 = new FakeBaseAudioContext(48000);
+        const p3 = new PannerNode(ctx2, { panningModel: "HRTF" });
+        assert.equal(p3.panningModel, "HRTF");
+        const ctx3 = new FakeBaseAudioContext(44101);
+        assert.throws(() => new PannerNode(ctx3, { panningModel: "HRTF" }), /HRTF distinct sample rate limit/i);
+
+        // lockWebAudioPrototypes must reject WindowProperties (no own constructor) & document assignment.
+        const fakeWindowProperties = Object.create(FakeEventTarget.prototype);
+        const fakeWinProto = Object.create(fakeWindowProperties);
+        const fakeDoc = Object.create(FakeEventTarget.prototype);
+        const fakeWinTarget = Object.create(fakeWinProto);
+        Object.assign(fakeWinTarget, {
+          EventTarget: FakeEventTarget,
+          AudioNode: FakeAudioNode,
+          BaseAudioContext: FakeBaseAudioContext,
+          document: fakeDoc,
+        });
+        lockWebAudioPrototypes({ target: fakeWinTarget });
+        assert.throws(() => { fakeWindowProperties.addEventListener = () => {}; }, TypeError);
+        assert.throws(() => { fakeWindowProperties.removeEventListener = () => {}; }, TypeError);
+        assert.throws(() => { fakeWindowProperties.when = () => {}; }, TypeError);
+        assert.throws(() => { fakeDoc.addEventListener = () => {}; }, TypeError);
+        assert.throws(() => { fakeWinTarget.addEventListener = () => {}; }, TypeError);
+        console.log("OK");
+        `,
+      ],
+      { encoding: "utf8", timeout: 10000 },
+    );
+    assert.equal(res.status, 0, `AudioBudget/PannerNode/WindowProperties test failed: ${res.stderr}`);
+    assert.equal(res.stdout.trim(), "OK");
+  }
+
+  // 6. Frame sandbox: SecureContext browser-IPC Promise APIs blocked, host singletons sealed, and performance/window.name/CSS.highlights cleared on resetEpoch.
+  {
+    const res = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+        import assert from "node:assert/strict";
+        import { installUntrustedFrameSandbox, installScopedEventListeners, DEFAULT_BLOCKED_GLOBALS, BLOCKED_NAVIGATOR_GETTERS } from "./shared/frame-sandbox.ts";
+        import { lockSandboxBuiltins } from "./shared/strudel-sandbox.ts";
+
+        for (const g of ["launchQueue", "LaunchQueue", "crashReport", "CrashReportContext", "Profiler", "Highlight", "HighlightRegistry"]) {
+          assert.ok(DEFAULT_BLOCKED_GLOBALS.includes(g), "DEFAULT_BLOCKED_GLOBALS must include " + g);
+        }
+        for (const p of ["login", "protectedAudience", "createAuctionNonce", "clearOriginJoinedAdInterestGroups", "joinAdInterestGroup", "leaveAdInterestGroup", "runAdAuction", "registerProtocolHandler"]) {
+          assert.ok(BLOCKED_NAVIGATOR_GETTERS.includes(p), "BLOCKED_NAVIGATOR_GETTERS must include " + p);
+        }
+
+        let marksCleared = 0, measuresCleared = 0, resCleared = 0, hlCleared = 0;
+        class FakePerf {
+          clearMarks() { marksCleared++; }
+          clearMeasures() { measuresCleared++; }
+          clearResourceTimings() { resCleared++; }
+        }
+        class FakeHighlights {
+          clear() { hlCleared++; }
+        }
+        const fakeDoc = {
+          documentElement: {},
+          head: {},
+          body: {},
+          fonts: {},
+        };
+        const fakeNav = { connection: {} };
+        const fakeScreen = { orientation: {} };
+        const fakeHistory = {};
+        const fakeVV = {};
+        const fakeCSS = { highlights: new FakeHighlights() };
+        const fakeWin = {
+          name: "epoch1-secret",
+          performance: new FakePerf(),
+          Performance: FakePerf,
+          document: fakeDoc,
+          navigator: fakeNav,
+          screen: fakeScreen,
+          history: fakeHistory,
+          visualViewport: fakeVV,
+          CSS: fakeCSS,
+        };
+        const scoped = installScopedEventListeners({ target: fakeWin, label: "Pass60Reset" });
+        scoped.resetEpoch();
+        assert.equal(marksCleared, 1, "resetEpoch must call performance.clearMarks()");
+        assert.equal(measuresCleared, 1, "resetEpoch must call performance.clearMeasures()");
+        assert.equal(resCleared, 1, "resetEpoch must call performance.clearResourceTimings()");
+        assert.equal(hlCleared, 1, "resetEpoch must clear CSS.highlights if present");
+        assert.equal(fakeWin.name, "", "resetEpoch must reset window.name");
+
+        // Shadowing own window.name over a prototype/own native accessor must also be cleared on resetEpoch.
+        let nativeBackingName = "initial";
+        class FakeWinWithProtoName {}
+        Object.defineProperty(FakeWinWithProtoName.prototype, "name", {
+          configurable: true,
+          enumerable: true,
+          get() { return nativeBackingName; },
+          set(v) { nativeBackingName = String(v); },
+        });
+        const protoWin = new FakeWinWithProtoName();
+        protoWin.Window = FakeWinWithProtoName;
+        const protoScoped = installScopedEventListeners({ target: protoWin, label: "Pass60ProtoName" });
+        Object.defineProperty(protoWin, "name", { value: "shadowed-secret", writable: true, configurable: true, enumerable: true });
+        protoScoped.resetEpoch();
+        assert.equal(protoWin.name, "", "resetEpoch must clear shadowed own window.name");
+        assert.equal(nativeBackingName, "", "resetEpoch must also invoke native window.name setter");
+
+        lockSandboxBuiltins({ target: fakeWin, includeIterators: false });
+        for (const [label, obj] of [
+          ["document", fakeDoc],
+          ["documentElement", fakeDoc.documentElement],
+          ["head", fakeDoc.head],
+          ["body", fakeDoc.body],
+          ["navigator", fakeNav],
+          ["navigator.connection", fakeNav.connection],
+          ["screen", fakeScreen],
+          ["screen.orientation", fakeScreen.orientation],
+          ["history", fakeHistory],
+          ["visualViewport", fakeVV],
+          ["CSS", fakeCSS],
+        ]) {
+          assert.equal(Object.isExtensible(obj), false, label + " must be non-extensible after lockSandboxBuiltins");
+        }
+        console.log("OK");
+        `,
+      ],
+      { encoding: "utf8", timeout: 10000 },
+    );
+    assert.equal(res.status, 0, `Frame sandbox / host singleton seal test failed: ${res.stderr}`);
+    assert.equal(res.stdout.trim(), "OK");
+  }
+
+  // 7. bevy-slice/scripts/notices.py safe_notice_file must reject excluded ancestor segments (.git/config, .env/secret.txt).
+  {
+    const noticesScript = join(process.cwd(), "bevy-slice", "scripts", "notices.py");
+    const tmpDir = mkdtempSync(join(tmpdir(), "omnisynth-notices-p60-"));
+    try {
+      const crateDir = join(tmpDir, "crate");
+      mkdirSync(join(crateDir, ".git"), { recursive: true });
+      mkdirSync(join(crateDir, ".env"), { recursive: true });
+      mkdirSync(join(crateDir, ".tmp"), { recursive: true });
+      writeFileSync(join(crateDir, "LICENSE"), "MIT OK");
+      writeFileSync(join(crateDir, ".git", "config"), "[remote]\nurl=https://user:pass@example.com");
+      writeFileSync(join(crateDir, ".env", "secret.txt"), "TOKEN=1");
+      writeFileSync(join(crateDir, ".tmp", "leak.txt"), "TMP=1");
+      symlinkSync(join(crateDir, ".git", "config"), join(crateDir, "NOTICE_GIT"));
+      symlinkSync(join(crateDir, ".env", "secret.txt"), join(crateDir, "LICENSE_ENV"));
+      const pyCheck = spawnSync(
+        "python3",
+        [
+          "-c",
+          `
+import ast, pathlib
+src = pathlib.Path(${JSON.stringify(noticesScript)}).read_text()
+tree = ast.parse(src)
+ns = {"Path": pathlib.Path}
+for node in tree.body:
+    if isinstance(node, (ast.Assign, ast.FunctionDef)):
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ("SENSITIVE_EXTS", "SENSITIVE_NAMES") for t in node.targets):
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "<notices>", "exec"), ns)
+        elif isinstance(node, ast.FunctionDef) and node.name == "safe_notice_file":
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "<notices>", "exec"), ns)
+fn = ns["safe_notice_file"]
+root = pathlib.Path(${JSON.stringify(crateDir)}).resolve(strict=True)
+assert fn(root / "LICENSE", root) == (root / "LICENSE")
+assert fn(root / ".git" / "config", root) is None
+assert fn(root / ".env" / "secret.txt", root) is None
+assert fn(root / ".tmp" / "leak.txt", root) is None
+assert fn(root / "NOTICE_GIT", root) is None
+assert fn(root / "LICENSE_ENV", root) is None
+print("OK")
+`,
+        ],
+        { encoding: "utf8", timeout: 5000 },
+      );
+      assert.equal(pyCheck.status, 0, `notices.py ancestor-segment check failed: ${pyCheck.stderr}`);
+      assert.equal(pyCheck.stdout.trim(), "OK");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+});

@@ -23,7 +23,7 @@ output.mkdir(parents=True, exist_ok=True)
 inventory = [{"name": p["name"], "version": p["version"], "license": p["license"], "repository": p["repository"]} for p in packages]
 (output / "dependency-licenses.json").write_text(json.dumps({"target": host, "packages": inventory}, indent=2))
 SENSITIVE_EXTS = {".p8", ".p12", ".pem", ".key", ".mobileprovision", ".cer", ".crt", ".jks", ".keystore"}
-SENSITIVE_NAMES = {".env", ".npmrc", ".yarnrc", ".pypirc", ".netrc"}
+SENSITIVE_NAMES = {".env", ".npmrc", ".yarnrc", ".pypirc", ".netrc", ".git", ".tmp", "node_modules", ".ds_store"}
 
 
 def safe_notice_file(candidate: Path, boundary: Path) -> Path | None:
@@ -34,9 +34,22 @@ def safe_notice_file(candidate: Path, boundary: Path) -> Path | None:
         return None
     if not resolved.is_relative_to(boundary) or not resolved.is_file():
         return None
-    for p in (candidate, resolved):
-        lower_name = p.name.lower()
-        if lower_name in SENSITIVE_NAMES or lower_name.startswith(".env.") or p.suffix.lower() in SENSITIVE_EXTS:
+
+    def is_sensitive_segment(segment: str) -> bool:
+        lower = segment.lower()
+        if lower in SENSITIVE_NAMES or lower.startswith(".env."):
+            return True
+        return Path(lower).suffix in SENSITIVE_EXTS
+
+    for part in resolved.relative_to(boundary).parts:
+        if is_sensitive_segment(part):
+            return None
+    try:
+        cand_rel_parts = candidate.relative_to(boundary).parts
+    except ValueError:
+        cand_rel_parts = (candidate.name,)
+    for part in cand_rel_parts:
+        if is_sensitive_segment(part):
             return None
     return resolved
 

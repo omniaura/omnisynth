@@ -314,11 +314,16 @@ export function initScript(seed: number): string {
     }
     for (const docMethod of [
       "hasStorageAccess",
+      "hasUnpartitionedCookieAccess",
       "requestStorageAccess",
       "requestStorageAccessFor",
       "exitFullscreen",
       "webkitExitFullscreen",
       "exitPointerLock",
+      "exitPictureInPicture",
+      "browsingTopics",
+      "hasPrivateToken",
+      "hasRedemptionRecord",
     ]) {
       const mDesc = _getOwnProp(Document.prototype, docMethod);
       if (mDesc && mDesc.configurable !== false) {
@@ -353,6 +358,20 @@ export function initScript(seed: number): string {
         enumerable: lockDesc.enumerable !== undefined ? lockDesc.enumerable : true,
         value() { throw new Error("ScreenOrientation.prototype.lock is disabled in the render host."); },
       });
+    }
+  }
+  if (typeof CSS !== "undefined" && CSS && (typeof CSS === "object" || typeof CSS === "function")) {
+    for (const key of ["paintWorklet", "layoutWorklet", "animationWorklet", "highlights"]) {
+      const cssDesc = _getOwnProp(CSS, key);
+      if (cssDesc && cssDesc.configurable === false) continue;
+      try {
+        _defineProperty(CSS, key, {
+          value: undefined,
+          writable: false,
+          configurable: false,
+          enumerable: false,
+        });
+      } catch {}
     }
   }
   const origNodeTypeGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "nodeType")?.get : undefined;

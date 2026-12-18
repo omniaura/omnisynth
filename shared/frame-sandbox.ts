@@ -4992,6 +4992,9 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
         }
         if (cn && typeof cn === "object" && typeof cn.length === "number" && cn.length > 0) {
           const n = cn.length;
+          if (n > MAX_HOST_DOM_NODES) {
+            throw new _Error(`Baseline DOM exceeds host-collection guard bounds in ${label}.`);
+          }
           for (let ci = 0; ci < n; ci++) {
             let child: unknown;
             try {

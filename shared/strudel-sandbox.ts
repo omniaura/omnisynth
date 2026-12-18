@@ -5019,6 +5019,9 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       const cn = rec.childNodes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
       if (cn && typeof cn === "object" && typeof cn.length === "number" && cn.length > 0) {
         const n = cn.length;
+        if (n > MAX_BASELINE_DOM_NODES - sealedDomCount) {
+          throw new _Error("Baseline DOM exceeds sandbox sealing bounds.");
+        }
         for (let ci = 0; ci < n; ci++) {
           const c = typeof cn.item === "function" ? cn.item(ci) : cn[ci];
           if (c && typeof c === "object") children[children.length] = c;

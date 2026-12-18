@@ -13776,6 +13776,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                             preMsaaMeta &&
                             preMsaaMeta.tex === attached &&
                             preMsaaMeta.samples > resolvedSamples &&
+                            actualSamples !== null &&
                             actualSamples !== requestedSamples
                           ) {
                             // Silent GL error on a sample-downgrade call: keep the higher existing retainer.

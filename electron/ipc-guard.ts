@@ -1202,7 +1202,20 @@ export function resolveTrustedDefaultUserDataDir(opts: {
 function assertNoSymlinkAncestorsForPrivateDir(absDir: string, opts: { allowMissing?: boolean } = {}): void {
   const parts = absDir.split(sep);
   let cur = absDir.startsWith(sep) ? sep : parts[0] || "";
-  for (let i = 1; i < parts.length - 1; i++) {
+  let first = 1;
+  if (process.platform === "win32" && parts[0] === "" && parts[1] === "") {
+    if (parts[2] === "?" && parts[3]?.toUpperCase() === "UNC") {
+      cur = parts.slice(0, 5).join(sep);
+      first = 5;
+    } else if (parts[2] === "?") {
+      cur = parts.slice(0, 4).join(sep);
+      first = 4;
+    } else {
+      cur = parts.slice(0, 3).join(sep);
+      first = 3;
+    }
+  }
+  for (let i = first; i < parts.length - 1; i++) {
     const seg = parts[i];
     if (!seg) continue;
     cur = cur === sep ? `${sep}${seg}` : `${cur}${sep}${seg}`;

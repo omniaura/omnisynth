@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import type { RequestOptions as HttpsRequestOptions } from "node:https";
 import { tmpdir } from "node:os";
@@ -11765,7 +11765,7 @@ test("Pass 45: MP4 VisualSampleEntry/PCM/esds, SVG % viewBox & CSS Nesting, Canv
   assert.match(providersSrc, /if \(hasMatchingEndpointKey\(session\)\)/);
   assert.match(providersSrc, /if \(!apiKey\)\s*\{\s*throw new Error\("Ditto Router credentials do not match/);
   const secretsSrc = readFileSync(resolve(process.cwd(), "electron", "secrets.ts"), "utf8");
-  assert.match(secretsSrc, /ensurePrivateDirNoFollow\(dir\)/);
+  assert.match(secretsSrc, /(?:ensurePrivateDirNoFollow\(dir\)|writePrivateFileAtomicNoFollow\()/);
   assert.match(secretsSrc, /hasLegacyPlaintext && safeStorage\.isEncryptionAvailable\(\)/);
   const convSrc = readFileSync(resolve(process.cwd(), "src", "lib", "conversation.ts"), "utf8");
   assert.match(convSrc, /turn\.id !== active\?\.id && !turn\.external/);
@@ -19068,9 +19068,9 @@ test("Pass 62: createImageBitmap/createPattern TOCTOU, multi-frame aspectUncerta
       assert.match(mainSrc, /resolveDisposableQaProfileDir\(rawQaUserData, protectedDefaultUserDataDirs\)/);
       assert.match(mainSrc, /if \(qaUserData && !isDisposableQaProfileDir\(qaUserData, protectedDefaultUserDataDirs\)\)/);
       const bridgeSrc = readFileSync(resolve(process.cwd(), "electron/bridge.ts"), "utf8");
-      assert.match(bridgeSrc, /ensurePrivateDirNoFollow\(dir\)/);
+      assert.match(bridgeSrc, /(?:ensurePrivateDirNoFollow\(dir\)|writePrivateFileAtomicNoFollow\()/);
       const secretsSrc = readFileSync(resolve(process.cwd(), "electron/secrets.ts"), "utf8");
-      assert.match(secretsSrc, /ensurePrivateDirNoFollow\(dir\)/);
+      assert.match(secretsSrc, /(?:ensurePrivateDirNoFollow\(dir\)|writePrivateFileAtomicNoFollow\()/);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -19570,5 +19570,273 @@ test("Pass 63: WebGL2/ImageData RAB TOCTOU, OCULUS_multiview MSAA billing, Audio
     assert.match(mainSrc, /appendSwitch\("dns-prefetch-disable"\)/);
     assert.match(mainSrc, /appendSwitch\("disable-background-networking"\)/);
     assert.match(mainSrc, /appendSwitch\("host-resolver-rules", "MAP \* ~NOTFOUND, EXCLUDE 127\.0\.0\.1"\)/);
+  }
+});
+
+test("Pass 64: OCULUS_multiview MSAA error/resize/samples=1 bypasses, CappedImageData newTarget.prototype RAB TOCTOU, <meta>/<base> CSP/refresh lockdown, global define writable:false lock-in, and Electron private dir/file symlink & external URL normalization", async () => {
+  // 1. OCULUS_multiview (3 vectors) + CappedImageData newTarget.prototype RAB TOCTOU.
+  {
+    const graphicsModUrl = pathToFileURL(resolve(process.cwd(), "shared/graphics-budget.ts")).href;
+    const script = `
+      import assert from "node:assert/strict";
+      import { installGraphicsAllocationGuards, MAX_WEBGL_SINGLE_ALLOC_BYTES } from ${JSON.stringify(graphicsModUrl)};
+
+      const boundTexs = new Map();
+      let boundFbo = null;
+      const fboAttachments = new Map();
+      const fboSamples = new Map();
+
+      class FakeWebGL2 {
+        bindTexture(target, tex) { boundTexs.set(target, tex); }
+        bindFramebuffer(_target, fb) { boundFbo = fb; }
+        getParameter(pname) {
+          if (pname === 0x8c1d) return boundTexs.get(0x8c1a) ?? null;
+          if (pname === 0x8ca6 || pname === 0x8ca9) return boundFbo;
+          return null;
+        }
+        getFramebufferAttachmentParameter(_target, attachment, pname) {
+          const att = fboAttachments.get(boundFbo)?.get(attachment) ?? null;
+          if (pname === 0x8cd0) return att ? 0x1702 : 0;
+          if (pname === 0x8cd1) return att;
+          if (pname === 0x8d6c) return fboSamples.get(boundFbo)?.get(attachment) ?? 0;
+          return null;
+        }
+        texStorage3D() {}
+        framebufferTexture2D(_target, attachment, _texTarget, tex, level) {
+          // Simulate GL_INVALID_VALUE on invalid mip level: existing attachment & MSAA stay intact.
+          if (level > 10) return;
+          if (boundFbo) {
+            let m = fboAttachments.get(boundFbo);
+            if (!m) { m = new Map(); fboAttachments.set(boundFbo, m); }
+            let sm = fboSamples.get(boundFbo);
+            if (!sm) { sm = new Map(); fboSamples.set(boundFbo, sm); }
+            if (tex) { m.set(attachment, tex); sm.set(attachment, 0); }
+            else { m.delete(attachment); sm.delete(attachment); }
+          }
+        }
+        deleteFramebuffer(fb) {
+          fboAttachments.delete(fb);
+          fboSamples.delete(fb);
+          if (boundFbo === fb) boundFbo = null;
+        }
+        deleteTexture() {}
+        getExtension(name) {
+          if (name.toLowerCase() === "oculus_multiview") {
+            return {
+              framebufferTextureMultisampleMultiviewOVR(_target, attachment, tex, level, samples) {
+                if (level > 10) return; // Silent GL_INVALID_VALUE no-op
+                if (boundFbo) {
+                  let m = fboAttachments.get(boundFbo);
+                  if (!m) { m = new Map(); fboAttachments.set(boundFbo, m); }
+                  let sm = fboSamples.get(boundFbo);
+                  if (!sm) { sm = new Map(); fboSamples.set(boundFbo, sm); }
+                  if (tex) {
+                    m.set(attachment, tex);
+                    sm.set(attachment, samples >= 1 ? Math.max(samples, 4) : 0);
+                  } else {
+                    m.delete(attachment);
+                    sm.delete(attachment);
+                  }
+                }
+              },
+            };
+          }
+          return null;
+        }
+      }
+      class FakeImageData {
+        constructor(data, sw, sh) {
+          this.data = data;
+          this.width = sw;
+          this.height = sh ?? Math.floor(data.length / (4 * sw));
+        }
+      }
+      globalThis.WebGL2RenderingContext = FakeWebGL2;
+      globalThis.ImageData = FakeImageData;
+
+      const { webgl: webglBudget, graphics: graphicsBudget } = installGraphicsAllocationGuards();
+      const gl = new globalThis.WebGL2RenderingContext();
+      const mvExt = gl.getExtension("OCULUS_multiview");
+
+      // 1a. Silent GL errors in framebufferTexture2D / framebufferTextureMultisampleMultiviewOVR
+      //     must NOT prematurely release live fbo:msaa:* retainers.
+      const t1 = { id: "t1" };
+      const fb1 = { id: "fb1" };
+      gl.bindTexture(0x8c1a, t1);
+      gl.texStorage3D(0x8c1a, 1, 0x8058 /* RGBA8 */, 1024, 1024, 2); // 8 MiB
+      gl.bindFramebuffer(0x8d40, fb1);
+      mvExt.framebufferTextureMultisampleMultiviewOVR(0x8d40, 0x8ce0, t1, 0, 4, 0, 2);
+      assert.equal(webglBudget.liveBytes(), 8 * 1024 * 1024 + 32 * 1024 * 1024);
+      gl.framebufferTexture2D(0x8d40, 0x8ce0, 0x0de1, t1, 999);
+      assert.equal(webglBudget.liveBytes(), 8 * 1024 * 1024 + 32 * 1024 * 1024, "silent GL error in framebufferTexture2D must not clear MSAA retainer");
+      mvExt.framebufferTextureMultisampleMultiviewOVR(0x8d40, 0x8ce0, t1, 999, 0, 0, 2);
+      assert.equal(webglBudget.liveBytes(), 8 * 1024 * 1024 + 32 * 1024 * 1024, "silent GL error in multiview samples=0 must not clear MSAA retainer");
+      // Genuine non-MSAA replacement (level=0, samples=0) DOES release the MSAA retainer.
+      gl.framebufferTexture2D(0x8d40, 0x8ce0, 0x0de1, t1, 0);
+      assert.equal(webglBudget.liveBytes(), 8 * 1024 * 1024, "valid non-MSAA replacement must release MSAA retainer");
+      gl.deleteFramebuffer(fb1);
+
+      // 1b. Attach-before-allocate: attaching a 0-byte texture with 8x MSAA and then allocating
+      //     must bill & cap the implicit MSAA VRAM (and reject > MAX_WEBGL_SINGLE_ALLOC_BYTES).
+      const t2 = { id: "t2" };
+      const fb2 = { id: "fb2" };
+      gl.bindFramebuffer(0x8d40, fb2);
+      mvExt.framebufferTextureMultisampleMultiviewOVR(0x8d40, 0x8ce0, t2, 0, 8, 0, 2);
+      gl.bindTexture(0x8c1a, t2);
+      assert.throws(() => {
+        // 16 MiB * 8x = 128 MiB > 64 MiB per-buffer cap
+        gl.texStorage3D(0x8c1a, 1, 0x8058, 1024, 1024, 4);
+      }, /implicit multiview MSAA allocation|per-buffer limit/i);
+      // Smaller 4 MiB allocation (4 MiB * 8x = 32 MiB <= 64 MiB) succeeds and bills both tex + MSAA.
+      const beforeT2 = webglBudget.liveBytes();
+      gl.texStorage3D(0x8c1a, 1, 0x8058, 512, 512, 4); // 4 MiB
+      assert.equal(webglBudget.liveBytes() - beforeT2, 4 * 1024 * 1024 + 32 * 1024 * 1024);
+      gl.deleteFramebuffer(fb2);
+      assert.equal(webglBudget.liveBytes() - beforeT2, 4 * 1024 * 1024);
+
+      // 1c. samples=1 rounds up to driver minimum 4x MSAA and must bill 4x (not 0).
+      const t3 = { id: "t3" };
+      const fb3 = { id: "fb3" };
+      gl.bindTexture(0x8c1a, t3);
+      gl.texStorage3D(0x8c1a, 1, 0x8058, 1024, 1024, 2); // 8 MiB
+      const before1c = webglBudget.liveBytes();
+      gl.bindFramebuffer(0x8d40, fb3);
+      mvExt.framebufferTextureMultisampleMultiviewOVR(0x8d40, 0x8ce0, t3, 0, 1, 0, 2);
+      assert.equal(webglBudget.liveBytes() - before1c, 32 * 1024 * 1024, "samples=1 must bill minimum 4x implicit MSAA");
+      gl.deleteFramebuffer(fb3);
+      assert.equal(webglBudget.liveBytes(), before1c);
+
+      // 1d. CappedImageData Reflect.construct newTarget.prototype getter RAB TOCTOU must be blocked.
+      const rab = new ArrayBuffer(4, { maxByteLength: 4 * 65536 });
+      const view = new Uint8ClampedArray(rab);
+      const nt = Object.defineProperty((function () {}).bind(null), "prototype", {
+        get() {
+          rab.resize(4 * 65536);
+          return globalThis.ImageData.prototype;
+        },
+      });
+      assert.throws(() => {
+        Reflect.construct(globalThis.ImageData, [view, 1], nt);
+      }, /height must not exceed/i);
+      assert.equal(graphicsBudget.liveBytes(), 0);
+      console.log("OK");
+    `;
+    const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+    assert.equal(res.status, 0, `Pass 64 graphics subprocess failed: ${res.stderr}`);
+    assert.equal(res.stdout.trim(), "OK");
+  }
+
+  // 2. <meta> / <base> blocked across frame-sandbox.ts & cli/browser.ts + global define writable:false lock-in.
+  {
+    const frameModUrl = pathToFileURL(resolve(process.cwd(), "shared/frame-sandbox.ts")).href;
+    const script = `
+      import assert from "node:assert/strict";
+      import {
+        BLOCKED_SANDBOX_TAGS,
+        BLOCKED_SANDBOX_INSERTION_TAGS,
+        installGlobalDefineGuard,
+        installScopedEventListeners,
+        installUntrustedFrameSandbox,
+      } from ${JSON.stringify(frameModUrl)};
+
+      assert.equal(BLOCKED_SANDBOX_TAGS.has("meta"), true);
+      assert.equal(BLOCKED_SANDBOX_TAGS.has("base"), true);
+      assert.equal(BLOCKED_SANDBOX_INSERTION_TAGS.has("meta"), true);
+      assert.equal(BLOCKED_SANDBOX_INSERTION_TAGS.has("base"), true);
+
+      // Mock HTMLMetaElement / HTMLBaseElement / Document to verify setter locks and pruning.
+      let metaRemoved = false;
+      const existingMeta = { parentNode: { removeChild(n) { if (n === existingMeta) metaRemoved = true; } } };
+      class FakeMeta {
+        get httpEquiv() { return ""; }
+        set httpEquiv(_v) {}
+        get content() { return ""; }
+        set content(_v) {}
+      }
+      class FakeBase {
+        get href() { return ""; }
+        set href(_v) {}
+      }
+      globalThis.HTMLMetaElement = FakeMeta;
+      globalThis.HTMLBaseElement = FakeBase;
+      globalThis.document = {
+        querySelectorAll(sel) { return /meta/i.test(sel) ? [existingMeta] : []; },
+      };
+      installUntrustedFrameSandbox({ label: "test-frame" });
+      assert.equal(metaRemoved, true, "existing <meta> must be pruned on sandbox install");
+      assert.throws(() => { new FakeMeta().httpEquiv = "Content-Security-Policy"; }, /disabled/i);
+      assert.throws(() => { new FakeMeta().content = "script-src 'none'"; }, /disabled/i);
+      assert.throws(() => { new FakeBase().href = "https://evil.example/"; }, /disabled/i);
+
+      // installGlobalDefineGuard must reject making an existing non-configurable writable global non-writable.
+      const fakeGlobal = {};
+      Object.defineProperty(fakeGlobal, "writableNonConfig", {
+        value: "safe",
+        writable: true,
+        configurable: false,
+        enumerable: true,
+      });
+      const guard = installGlobalDefineGuard({ target: fakeGlobal, label: "test-frame" });
+      guard.enable();
+      assert.throws(() => {
+        Object.defineProperty(fakeGlobal, "writableNonConfig", { value: "poison", writable: false });
+      }, /non-configurable/i);
+      assert.equal(Object.getOwnPropertyDescriptor(fakeGlobal, "writableNonConfig").writable, true);
+
+      // resetEpoch clears V8 legacy RegExp static accessors ($1, input, lastMatch).
+      const scoped = installScopedEventListeners({ target: fakeGlobal, label: "test-frame" });
+      /(SECRET_TOKEN)/.exec("SECRET_TOKEN");
+      assert.equal(RegExp.$1, "SECRET_TOKEN");
+      scoped.resetEpoch();
+      assert.equal(RegExp.$1, "", "RegExp.$1 must be cleared on resetEpoch()");
+      assert.equal(RegExp.input, "", "RegExp.input must be cleared on resetEpoch()");
+      console.log("OK");
+    `;
+    const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+    assert.equal(res.status, 0, `Pass 64 frame-sandbox subprocess failed: ${res.stderr}`);
+    assert.equal(res.stdout.trim(), "OK");
+
+    const browserSrc = readFileSync(resolve(process.cwd(), "cli/browser.ts"), "utf8");
+    assert.match(browserSrc, /BLOCKED_TAGS = new Set\(\[[^\]]*"meta"[^\]]*"base"/);
+    assert.match(browserSrc, /HTMLMetaElement\.prototype,\s*"httpEquiv"/);
+    assert.match(browserSrc, /HTMLBaseElement\.prototype,\s*"href"/);
+  }
+
+  // 3. Electron ensurePrivateDirNoFollow (ancestor symlinks + trailing / and /.),
+  //    writePrivateFileAtomicNoFollow, and normalizeSafeExternalUrl.
+  {
+    const { ensurePrivateDirNoFollow, writePrivateFileAtomicNoFollow, normalizeSafeExternalUrl } = await import(
+      "../../electron/ipc-guard.ts"
+    );
+    const base = mkdtempSync(join(tmpdir(), "omnisynth-p64-privdir-"));
+    try {
+      const realTarget = join(base, "real-target");
+      mkdirSync(realTarget, { mode: 0o755 });
+      const linkAnc = join(base, "link-anc");
+      symlinkSync(realTarget, linkAnc);
+
+      // Ancestor symlink must be refused before creating subdirectories.
+      assert.throws(() => ensurePrivateDirNoFollow(join(linkAnc, "sub")), /Refusing symlink/i);
+      assert.equal(existsSync(join(realTarget, "sub")), false);
+
+      // Trailing `/` and `/.` on a symlinked directory must be refused without chmodding target.
+      assert.throws(() => ensurePrivateDirNoFollow(`${linkAnc}/`), /Refusing symlink/i);
+      assert.throws(() => ensurePrivateDirNoFollow(`${linkAnc}/.`), /Refusing symlink/i);
+      assert.equal(statSync(realTarget).mode & 0o777, 0o755);
+
+      // writePrivateFileAtomicNoFollow refuses symlink ancestors and writes 0600 files in 0700 dirs.
+      assert.throws(() => writePrivateFileAtomicNoFollow(join(linkAnc, "bridge.json"), "{}"), /Refusing symlink/i);
+      const validFile = join(base, "safe-dir", "secrets.json");
+      writePrivateFileAtomicNoFollow(validFile, '{"ok":true}');
+      assert.equal(readFileSync(validFile, "utf8"), '{"ok":true}');
+      assert.equal(statSync(join(base, "safe-dir")).mode & 0o777, 0o700);
+      assert.equal(statSync(validFile).mode & 0o777, 0o600);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+
+    assert.equal(normalizeSafeExternalUrl("  https://example.com/path\t\n"), "https://example.com/path");
+    assert.equal(normalizeSafeExternalUrl("https://user:pass@example.com/"), null);
+    assert.equal(normalizeSafeExternalUrl("file:///etc/passwd"), null);
   }
 });

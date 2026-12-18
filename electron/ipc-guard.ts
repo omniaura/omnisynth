@@ -3,9 +3,27 @@
  * policies, and desktop session network filtering. Kept free of Electron runtime
  * imports so it can be unit-tested directly under Node/Bun.
  */
+import { randomBytes } from "node:crypto";
 import type { LookupAddress } from "node:dns";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { accessSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import {
+  accessSync,
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
@@ -1181,25 +1199,73 @@ export function resolveTrustedDefaultUserDataDir(opts: {
   return join(opts.appDataPath, appName);
 }
 
+function assertNoSymlinkAncestorsForPrivateDir(absDir: string, opts: { allowMissing?: boolean } = {}): void {
+  const parts = absDir.split(sep);
+  let cur = absDir.startsWith(sep) ? sep : parts[0] || "";
+  for (let i = 1; i < parts.length - 1; i++) {
+    const seg = parts[i];
+    if (!seg) continue;
+    cur = cur === sep ? `${sep}${seg}` : `${cur}${sep}${seg}`;
+    // Permit macOS top-level OS links (/tmp -> /private/tmp, /var -> /private/var, /etc -> /private/etc)
+    // so os.tmpdir() and standard macOS paths remain usable while still rejecting user symlink ancestors.
+    if (process.platform === "darwin" && (cur === "/tmp" || cur === "/var" || cur === "/etc")) {
+      continue;
+    }
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if (opts.allowMissing && (err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        break;
+      }
+      throw err;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Refusing symlink or non-directory ancestor path: ${absDir}`);
+    }
+  }
+}
+
 /**
  * Create a private `0700` directory and tighten its permissions without following symlinks
- * (rejecting symlinked leaf directories and using `O_NOFOLLOW | O_DIRECTORY` + `fchmodSync`
- * where supported so a path-based `chmod` race cannot retarget another directory).
+ * (normalizing trailing `/` and `/.`, rejecting symlinked ancestors and leaf directories,
+ * and using `O_NOFOLLOW | O_DIRECTORY` + open-fd ancestor/identity re-verification + `fchmodSync`
+ * where supported so neither a leaf nor an ancestor-symlink swap can retarget another directory).
  */
 export function ensurePrivateDirNoFollow(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const lstat = lstatSync(dir);
+  const abs = resolve(dir);
+  assertNoSymlinkAncestorsForPrivateDir(abs, { allowMissing: true });
+  try {
+    const pre = lstatSync(abs);
+    if (pre.isSymbolicLink() || !pre.isDirectory()) {
+      throw new Error(`Refusing symlink or non-directory private path: ${abs}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+  mkdirSync(abs, { recursive: true, mode: 0o700 });
+  assertNoSymlinkAncestorsForPrivateDir(abs, { allowMissing: false });
+  const lstat = lstatSync(abs);
   if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
-    throw new Error(`Refusing symlink or non-directory private path: ${dir}`);
+    throw new Error(`Refusing symlink or non-directory private path: ${abs}`);
   }
   const oNoFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
   const oDirectory = typeof constants.O_DIRECTORY === "number" ? constants.O_DIRECTORY : 0;
   if (oNoFollow && oDirectory) {
-    const fd = openSync(dir, constants.O_RDONLY | oNoFollow | oDirectory);
+    const fd = openSync(abs, constants.O_RDONLY | oNoFollow | oDirectory);
     try {
       const fdStat = fstatSync(fd);
       if (!fdStat.isDirectory() || fdStat.dev !== lstat.dev || fdStat.ino !== lstat.ino) {
-        throw new Error(`Refusing swapped private directory: ${dir}`);
+        throw new Error(`Refusing swapped private directory: ${abs}`);
+      }
+      // Re-verify ancestor symlinks and path->(dev, ino) binding while `fd` is open so an
+      // ancestor-symlink swap between the pre-check and `openSync()` cannot retarget `fchmodSync()`.
+      assertNoSymlinkAncestorsForPrivateDir(abs, { allowMissing: false });
+      const post = lstatSync(abs);
+      if (post.isSymbolicLink() || !post.isDirectory() || post.dev !== fdStat.dev || post.ino !== fdStat.ino) {
+        throw new Error(`Refusing swapped private directory: ${abs}`);
       }
       fchmodSync(fd, 0o700);
     } finally {
@@ -1207,7 +1273,44 @@ export function ensurePrivateDirNoFollow(dir: string): void {
     }
     return;
   }
-  chmodSync(dir, 0o700);
+  chmodSync(abs, 0o700);
+}
+
+/**
+ * Atomically write a private `0600` file inside a verified no-symlink `0700` directory using
+ * `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` + `fchmodSync(fd, 0o600)` (no path-based `chmod` race)
+ * and re-verifying ancestor symlinks before `renameSync()`.
+ */
+export function writePrivateFileAtomicNoFollow(filePath: string, data: string | Buffer): void {
+  const abs = resolve(filePath);
+  const parent = dirname(abs);
+  ensurePrivateDirNoFollow(parent);
+  const tmp = `${abs}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  const oNoFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+  let fd: number | null = null;
+  try {
+    fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | oNoFollow, 0o600);
+    writeFileSync(fd, data);
+    fchmodSync(fd, 0o600);
+    closeSync(fd);
+    fd = null;
+    assertNoSymlinkAncestorsForPrivateDir(abs, { allowMissing: false });
+    renameSync(tmp, abs);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
 }
 
 /**
@@ -1418,10 +1521,17 @@ export function isAllowedAppFileUrl(requestUrl: string, appIndexUrl: string): bo
 }
 
 /** Only credential-free http(s) URLs may be opened via shell.openExternal or window.open. */
-export function isSafeExternalUrl(raw: unknown): raw is string {
-  if (typeof raw !== "string") return false;
+export function normalizeSafeExternalUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
   const u = URL.parse(raw);
-  return Boolean(u && (u.protocol === "https:" || u.protocol === "http:") && !u.username && !u.password);
+  if (!u || (u.protocol !== "https:" && u.protocol !== "http:") || u.username || u.password) {
+    return null;
+  }
+  return u.href;
+}
+
+export function isSafeExternalUrl(raw: unknown): raw is string {
+  return normalizeSafeExternalUrl(raw) !== null;
 }
 
 /** Strip directory separators, traversal and control characters from a suggested Save As filename. */

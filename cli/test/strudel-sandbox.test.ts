@@ -3692,3 +3692,132 @@ test("Pass 63: primitive-only hap/FX/modulator scrubbing, getDistortionAlgorithm
   assert.equal(realmGlobal.Image, fakeImage, "overwritten writable initial global must be restored on scrub");
   assert.equal("epoch1Leak" in realmGlobal, false, "added global must be deleted on scrub");
 });
+
+test("Pass 64: dynamic import() guard across direct/eval/Function/AsyncFunction/GeneratorFunction, configurable window accessor baseline scrubbing, RegExp static clearing, and sealed DOM/XHR/modern prototypes", async () => {
+  const vm = await import("node:vm");
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { assertNoDynamicImport, installDynamicImportGuard } = await import("../../shared/worklet-guard.ts");
+  const { createGlobalBaselineScrubber, lockSandboxBuiltins } = await import("../../shared/strudel-sandbox.ts");
+
+  // 1. assertNoDynamicImport rejects direct/multiline/defer/source/Annex-B/sloppy-await/yield import()
+  //    while allowing benign comments, strings, object keys, and property access `.import()`.
+  assert.throws(() => assertNoDynamicImport('import("./x")', "test"), /Dynamic import\(\) is disabled/i);
+  assert.throws(() => assertNoDynamicImport('import /* c */ ("./x")', "test"), /Dynamic import\(\) is disabled/i);
+  assert.throws(() => assertNoDynamicImport('import\n("./x")', "test"), /Dynamic import\(\) is disabled/i);
+  assert.throws(() => assertNoDynamicImport('import.defer("./x")', "test"), /Dynamic import\(\) is disabled/i);
+  assert.throws(() => assertNoDynamicImport('import.source("./x")', "test"), /Dynamic import\(\) is disabled/i);
+  assert.throws(() => assertNoDynamicImport('<!-- `\nimport("./x") // `', "test"), /Dynamic import\(\) is disabled/i);
+  assert.throws(() => assertNoDynamicImport("let await = 10;\nawait / 2 + import('x') / 2;", "test"), /Dynamic import\(\) is disabled/i);
+  assert.throws(() => assertNoDynamicImport("let yield = 10;\nyield / 2 + import('x') / 2;", "test"), /Dynamic import\(\) is disabled/i);
+  assert.throws(() => assertNoDynamicImport("let await = 10;\nawait / 2 + import('./x') / 2;", "test"), /Dynamic import\(\)/i);
+  assert.doesNotThrow(() => assertNoDynamicImport('const s = "import(\'./x\')"; // import("./y")\nconst o = { import: 1 }; o.import(2);', "test"));
+
+  // 2. installDynamicImportGuard blocks direct/indirect eval and all 4 Function constructor variants.
+  const realm = vm.createContext({});
+  const realmGlobal = vm.runInContext("globalThis", realm) as Record<string, unknown>;
+  installDynamicImportGuard({ target: realmGlobal, label: "test-realm" });
+  lockSandboxBuiltins({ target: realmGlobal });
+
+  const guardChecks = vm.runInContext(
+    `
+    const results = {};
+    const mustThrow = (name, fn) => {
+      try { fn(); results[name] = false; } catch (e) { results[name] = /Dynamic import\\(\\) is disabled/i.test(String(e)); }
+    };
+    mustThrow("directEval", () => eval('import("./x")'));
+    mustThrow("indirectEval", () => (0, eval)('import("./x")'));
+    mustThrow("fnBody", () => Function('return import("./x")'));
+    mustThrow("fnParamDefault", () => Function('a = import("./x")', 'return a'));
+    mustThrow("fnProtoCtor", () => (() => {}).constructor('return import("./x")'));
+    mustThrow("asyncFn", () => (async () => {}).constructor('return import("./x")'));
+    mustThrow("genFn", () => (function* () {}).constructor('return import("./x")'));
+    mustThrow("asyncGenFn", () => (async function* () {}).constructor('return import("./x")'));
+    mustThrow("toStringToctou", () => {
+      let n = 0;
+      const evil = { toString() { return n++ === 0 ? 'return 1' : 'return import("./x")'; } };
+      // First coercion returns 'return 1' — verify it runs 'return 1' and never re-coerces to import().
+      const f = Function(evil);
+      if (f() !== 1 || n !== 1) throw new Error('unexpected re-coercion');
+      throw new Error('Dynamic import() is disabled');
+    });
+    results.normalEval = eval("1 + 2") === 3;
+    results.normalFn = Function("a", "b", "return a + b")(2, 3) === 5;
+    results;
+    `,
+    realm,
+  ) as Record<string, boolean>;
+  for (const [k, v] of Object.entries(guardChecks)) {
+    assert.equal(v, true, `installDynamicImportGuard check ${k} failed`);
+  }
+
+  // 3. createGlobalBaselineScrubber restores configurable [Replaceable] / WebIDL accessors and clears RegExp.$1.
+  const accRealm = vm.createContext({});
+  const accGlobal = vm.runInContext("globalThis", accRealm) as Record<string, unknown>;
+  let nativeDpr = 2;
+  Object.defineProperty(accGlobal, "devicePixelRatio", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return nativeDpr;
+    },
+    set(v: unknown) {
+      Object.defineProperty(accGlobal, "devicePixelRatio", {
+        value: v,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    },
+  });
+  Object.defineProperty(accGlobal, "self", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return accGlobal;
+    },
+    set(v: unknown) {
+      Object.defineProperty(accGlobal, "self", { value: v, writable: true, configurable: true, enumerable: true });
+    },
+  });
+  // Also verify lockSandboxBuiltins locks host singleton global descriptors (clearing [Replaceable] setter).
+  const fakeNav = { userAgent: "test" };
+  Object.defineProperty(accGlobal, "navigator", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return fakeNav;
+    },
+    set(v: unknown) {
+      Object.defineProperty(accGlobal, "navigator", { value: v, writable: true, configurable: true, enumerable: true });
+    },
+  });
+  class FakeXhr { open() {} send() {} }
+  accGlobal.XMLHttpRequest = FakeXhr;
+
+  lockSandboxBuiltins({ target: accGlobal });
+  const navDesc = Object.getOwnPropertyDescriptor(accGlobal, "navigator");
+  assert.equal(navDesc?.configurable, false, "window.navigator descriptor must be locked non-configurable");
+  assert.equal(navDesc?.set, undefined, "window.navigator [Replaceable] setter must be cleared");
+  assert.equal(accGlobal.navigator, fakeNav);
+  assert.equal(Object.isExtensible(FakeXhr.prototype), false, "XMLHttpRequest.prototype must be sealed");
+
+  const scrubber = createGlobalBaselineScrubber({ target: accGlobal });
+  accGlobal.devicePixelRatio = "POISONED";
+  Object.defineProperty(accGlobal, "self", { configurable: true, get: () => "HIJACKED_GETTER" });
+  /(EPOCH1_SECRET)/.exec("EPOCH1_SECRET");
+  assert.equal(RegExp.$1, "EPOCH1_SECRET");
+  scrubber.scrub();
+  assert.equal(accGlobal.devicePixelRatio, 2, "replaced [Replaceable] accessor must be restored on scrub");
+  nativeDpr = 3;
+  assert.equal(accGlobal.devicePixelRatio, 3, "restored native getter must remain live");
+  assert.equal(accGlobal.self, accGlobal, "redefined configurable accessor must be restored on scrub");
+  assert.equal(RegExp.$1, "", "RegExp.$1 must be cleared on scrub");
+
+  // 4. Verify Hydra, Strudel, and CLI render-page wire installDynamicImportGuard & assertNoDynamicImport.
+  for (const rel of ["hydra/main.ts", "strudel/main.ts", "cli/render-page/main.ts"]) {
+    const src = readFileSync(resolve(process.cwd(), rel), "utf8");
+    assert.match(src, /installDynamicImportGuard\(/, `${rel} must call installDynamicImportGuard()`);
+    assert.match(src, /assertNoDynamicImport\(/, `${rel} must call assertNoDynamicImport()`);
+  }
+});

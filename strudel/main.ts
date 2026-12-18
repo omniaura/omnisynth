@@ -8,6 +8,7 @@ import {
   installUntrustedFrameSandbox,
 } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../shared/graphics-budget.ts";
+import { assertNoDynamicImport, installDynamicImportGuard } from "../shared/worklet-guard.ts";
 import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   MAX_STRUDEL_VOICE_DURATION_SECONDS,
@@ -1444,6 +1445,7 @@ const initialization = initializationRaw.then(async (repl) => {
   // and iterator prototypes before ready is signaled or any untrusted Strudel code executes.
   // Wrap Object/Reflect global define/seal guards right before lockSandboxBuiltins() seals them.
   globalDefineGuard = installGlobalDefineGuard({ label: "Strudel" });
+  installDynamicImportGuard({ label: "Strudel" });
   lockSandboxBuiltins();
   // Guard scheduler.cps against runaway or near-zero tempo from both setcps() and per-hap .cps() values,
   // and reject untrusted cps writes outside an active current evaluation (preventing deferred tempo hijack
@@ -1702,6 +1704,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       lastEditedPattern = null;
       loaderCallsInEval = 0;
       resetStrudelSoundMapToBaseline(capturedSoundMap);
+      assertNoDynamicImport(code, "Strudel");
       activeEvalTicket = ticket;
       evalInFlight++;
       const evalPromise = evaluate(code, false);

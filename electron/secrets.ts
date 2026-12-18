@@ -1,8 +1,6 @@
 import { app, safeStorage } from "electron";
-import { randomBytes } from "node:crypto";
-import { chmodSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ensurePrivateDirNoFollow, readRegularFileBounded } from "./ipc-guard";
+import { readRegularFileBounded, writePrivateFileAtomicNoFollow } from "./ipc-guard";
 
 /**
  * Small encrypted key/value store for API keys and the Ditto session.
@@ -33,22 +31,7 @@ function readRaw(): Record<string, string> | null {
 }
 
 function writeRaw(raw: Record<string, string>): void {
-  const dir = app.getPath("userData");
-  ensurePrivateDirNoFollow(dir);
-  const path = filePath();
-  const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-  try {
-    writeFileSync(tmp, JSON.stringify(raw, null, 2), { mode: 0o600, flag: "wx" });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, path);
-  } catch (err) {
-    try {
-      rmSync(tmp, { force: true });
-    } catch {
-      /* ignore */
-    }
-    throw err;
-  }
+  writePrivateFileAtomicNoFollow(filePath(), JSON.stringify(raw, null, 2));
 }
 
 function load(): SecretMap {

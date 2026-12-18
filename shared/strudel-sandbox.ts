@@ -34,8 +34,11 @@ const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ObjectHasOwn = Object.hasOwn;
+const _ObjectIs = Object.is;
 const _ObjectIsExtensible = Object.isExtensible;
 const _ObjectIsFrozen = Object.isFrozen;
+const _RegExpExec = RegExp.prototype.exec;
+const _EMPTY_REGEXP = /(?:)/;
 const _ObjectKeys = Object.keys;
 const _ObjectPreventExtensions = Object.preventExtensions;
 const _ReflectApply = Reflect.apply;
@@ -4226,6 +4229,9 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "URIError",
   "EvalError",
   "AggregateError",
+  "SuppressedError",
+  "DisposableStack",
+  "AsyncDisposableStack",
   "ArrayBuffer",
   "DataView",
   "Int8Array",
@@ -4246,6 +4252,10 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "FormData",
   "URL",
   "URLSearchParams",
+  "URLPattern",
+  "XMLHttpRequest",
+  "XMLHttpRequestEventTarget",
+  "XMLHttpRequestUpload",
   "Blob",
   "File",
   "FontFaceSet",
@@ -4260,14 +4270,30 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "WritableStream",
   "WritableStreamDefaultWriter",
   "TransformStream",
+  "ByteLengthQueuingStrategy",
+  "CountQueuingStrategy",
   "AbortController",
   "AbortSignal",
   "DOMException",
   "Event",
   "MessageEvent",
   "CustomEvent",
+  "ErrorEvent",
+  "PromiseRejectionEvent",
+  "MouseEvent",
+  "KeyboardEvent",
+  "PointerEvent",
+  "UIEvent",
+  "ProgressEvent",
+  "SecurityPolicyViolationEvent",
+  "HashChangeEvent",
+  "PopStateEvent",
+  "FocusEvent",
+  "InputEvent",
   "PageTransitionEvent",
   "Window",
+  "Location",
+  "OffscreenCanvas",
   "CanvasRenderingContext2D",
   "OffscreenCanvasRenderingContext2D",
   "Path2D",
@@ -4275,12 +4301,29 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "CanvasPattern",
   "ImageData",
   "ImageBitmap",
+  "DOMMatrix",
+  "DOMMatrixReadOnly",
+  "DOMPoint",
+  "DOMPointReadOnly",
+  "DOMRect",
+  "DOMRectReadOnly",
+  "DOMQuad",
   "CSSStyleSheet",
   "CSSStyleDeclaration",
+  "CSSStyleProperties",
+  "CSSRule",
+  "CSSStyleRule",
+  "CSSRuleList",
+  "MediaList",
+  "StyleSheet",
+  "MediaQueryList",
   "StylePropertyMap",
   "StylePropertyMapReadOnly",
   "StyleSheetList",
   "Selection",
+  "Range",
+  "AbstractRange",
+  "StaticRange",
   "DOMImplementation",
   "DOMStringMap",
   "AnimationTimeline",
@@ -4293,8 +4336,15 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "HTMLAllCollection",
   "DOMTokenList",
   "Node",
+  "DocumentFragment",
+  "ShadowRoot",
+  "CharacterData",
+  "Text",
+  "Comment",
+  "DocumentType",
   "Element",
   "HTMLElement",
+  "SVGElement",
   "Document",
   "HTMLDocument",
   "HTMLHtmlElement",
@@ -4302,6 +4352,14 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "HTMLBodyElement",
   "HTMLCanvasElement",
   "HTMLStyleElement",
+  "HTMLImageElement",
+  "HTMLMediaElement",
+  "HTMLVideoElement",
+  "HTMLAudioElement",
+  "HTMLAnchorElement",
+  "HTMLTemplateElement",
+  "HTMLMetaElement",
+  "HTMLBaseElement",
   "ScreenOrientation",
   "NetworkInformation",
   "Navigator",
@@ -4328,6 +4386,7 @@ const ERROR_BUILTIN_NAMES = new _Set<string>([
   "URIError",
   "EvalError",
   "AggregateError",
+  "SuppressedError",
   "DOMException",
 ]);
 
@@ -5016,8 +5075,34 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       }
     } catch { /* ignore */ }
   }
+  const lockHostSingletonGlobal = (key: string): void => {
+    const desc = _ObjectGetOwnPropertyDescriptor(target, key);
+    if (!desc || desc.configurable === false) return;
+    try {
+      if ("value" in desc) {
+        _ObjectDefineProperty(target, key, {
+          value: desc.value,
+          writable: false,
+          configurable: false,
+          enumerable: desc.enumerable ?? true,
+        });
+      } else if (desc.get) {
+        // Clear any WebIDL `[Replaceable]` setter while preserving the native getter.
+        _ObjectDefineProperty(target, key, {
+          get: desc.get,
+          set: undefined,
+          configurable: false,
+          enumerable: desc.enumerable ?? true,
+        });
+      }
+    } catch {
+      /* ignore exotic host global descriptor */
+    }
+  };
   const navObj = target.navigator;
   if (navObj && typeof navObj === "object") {
+    lockHostSingletonGlobal("navigator");
+    lockHostSingletonGlobal("clientInformation");
     const navRec = navObj as Record<string, unknown>;
     for (const navSubKey of ["connection", "plugins", "mimeTypes", "userActivation", "scheduling"] as const) {
       try {
@@ -5044,6 +5129,7 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     try {
       const sub = target[winSingletonKey];
       if (sub && typeof sub === "object") {
+        lockHostSingletonGlobal(winSingletonKey);
         const subProto = _ObjectGetPrototypeOf(sub) as object | null;
         if (subProto && subProto !== objectProto) sealHostSingleton(subProto);
         sealHostSingleton(sub);
@@ -5052,13 +5138,21 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
   }
   const scrObj = target.screen;
   if (scrObj && typeof scrObj === "object") {
+    lockHostSingletonGlobal("screen");
     try { sealHostSingleton((scrObj as Record<string, unknown>).orientation); } catch { /* ignore */ }
     sealHostSingleton(scrObj);
   }
-  sealHostSingleton(target.history);
-  sealHostSingleton(target.visualViewport);
+  if (target.history && typeof target.history === "object") {
+    lockHostSingletonGlobal("history");
+    sealHostSingleton(target.history);
+  }
+  if (target.visualViewport && typeof target.visualViewport === "object") {
+    lockHostSingletonGlobal("visualViewport");
+    sealHostSingleton(target.visualViewport);
+  }
   const cssObj = target.CSS;
   if (cssObj && (typeof cssObj === "object" || typeof cssObj === "function")) {
+    lockHostSingletonGlobal("CSS");
     try { sealHostSingleton((cssObj as Record<string, unknown>).highlights); } catch { /* ignore */ }
     sealHostSingleton(cssObj);
   }
@@ -5081,10 +5175,10 @@ export interface GlobalBaselineScrubber {
 }
 
 /**
- * Snapshot all own keys on `globalThis` (and the initial values of every writable own data
- * property, such as writable DOM constructors `Image`/`Range`/`DOMMatrix`/`getComputedStyle`)
- * so `scrub()` both deletes untrusted additions AND restores any overwritten initial global
- * across reused-frame epoch resets.
+ * Snapshot all own keys on `globalThis` (including both data descriptors and configurable
+ * WebIDL `[Replaceable]` / accessor descriptors such as `self`, `frames`, `devicePixelRatio`,
+ * `origin`, `innerWidth`, `innerHeight`, etc.) so `scrub()` both deletes untrusted additions
+ * AND restores any overwritten, redefined, or deleted initial global across reused-frame resets.
  */
 export function createGlobalBaselineScrubber(opts?: {
   target?: Record<string, unknown>;
@@ -5093,23 +5187,41 @@ export function createGlobalBaselineScrubber(opts?: {
   const target = (opts?.target ?? globalThis) as Record<string, unknown>;
   const onUndeletable = opts?.onUndeletable;
   const initialKeys = new _Set<PropertyKey>();
-  const writableBaseline: Array<{
+  const dataBaseline: Array<{
     key: PropertyKey;
     value: unknown;
+    writable: boolean;
     enumerable: boolean;
     configurable: boolean;
+  }> = [];
+  const accessorBaseline: Array<{
+    key: PropertyKey;
+    get: (() => unknown) | undefined;
+    set: ((v: unknown) => void) | undefined;
+    enumerable: boolean;
   }> = [];
   const ownKeys = _ReflectOwnKeys(target);
   for (let i = 0; i < ownKeys.length; i++) {
     const k = ownKeys[i];
     _ReflectApply(_SetAdd, initialKeys, [k]);
     const desc = _ObjectGetOwnPropertyDescriptor(target, k);
-    if (desc && "value" in desc && desc.writable === true) {
-      writableBaseline[writableBaseline.length] = {
+    if (!desc) continue;
+    if ("value" in desc) {
+      if (desc.writable === true || desc.configurable === true) {
+        dataBaseline[dataBaseline.length] = {
+          key: k,
+          value: desc.value,
+          writable: desc.writable === true,
+          enumerable: desc.enumerable ?? true,
+          configurable: desc.configurable ?? true,
+        };
+      }
+    } else if (desc.configurable === true && ("get" in desc || "set" in desc)) {
+      accessorBaseline[accessorBaseline.length] = {
         key: k,
-        value: desc.value,
+        get: desc.get,
+        set: desc.set,
         enumerable: desc.enumerable ?? true,
-        configurable: desc.configurable ?? true,
       };
     }
   }
@@ -5129,17 +5241,24 @@ export function createGlobalBaselineScrubber(opts?: {
           onUndeletable(k);
         }
       }
-      for (let i = 0; i < writableBaseline.length; i++) {
-        const entry = writableBaseline[i];
+      for (let i = 0; i < dataBaseline.length; i++) {
+        const entry = dataBaseline[i];
         const cur = _ObjectGetOwnPropertyDescriptor(target, entry.key);
-        if (cur && "value" in cur && cur.value === entry.value && cur.writable === true) {
+        if (
+          cur &&
+          "value" in cur &&
+          _ObjectIs(cur.value, entry.value) &&
+          cur.writable === entry.writable &&
+          cur.enumerable === entry.enumerable &&
+          cur.configurable === entry.configurable
+        ) {
           continue;
         }
         try {
           if (!cur || cur.configurable !== false) {
             _ObjectDefineProperty(target, entry.key, {
               value: entry.value,
-              writable: true,
+              writable: entry.writable,
               enumerable: entry.enumerable,
               configurable: entry.configurable,
             });
@@ -5149,6 +5268,39 @@ export function createGlobalBaselineScrubber(opts?: {
         } catch {
           /* ignore exotic host property */
         }
+      }
+      for (let i = 0; i < accessorBaseline.length; i++) {
+        const entry = accessorBaseline[i];
+        const cur = _ObjectGetOwnPropertyDescriptor(target, entry.key);
+        if (
+          cur &&
+          !("value" in cur) &&
+          cur.get === entry.get &&
+          cur.set === entry.set &&
+          cur.enumerable === entry.enumerable &&
+          cur.configurable === true
+        ) {
+          continue;
+        }
+        try {
+          if (!cur || cur.configurable !== false) {
+            _ObjectDefineProperty(target, entry.key, {
+              get: entry.get,
+              set: entry.set,
+              enumerable: entry.enumerable,
+              configurable: true,
+            });
+          }
+        } catch {
+          /* ignore exotic host property */
+        }
+      }
+      // Clear V8's legacy `RegExp` static accessors (`$1`–`$9`, `input`, `lastMatch`, etc.)
+      // between reused-frame epochs.
+      try {
+        _ReflectApply(_RegExpExec, _EMPTY_REGEXP, [""]);
+      } catch {
+        /* ignore */
       }
     },
   };

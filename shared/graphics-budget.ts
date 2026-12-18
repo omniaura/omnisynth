@@ -79,6 +79,7 @@ const _ObjectPreventExtensions = Object.preventExtensions;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ReflectOwnKeys = Reflect.ownKeys;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectSetPrototypeOf = Object.setPrototypeOf;
 const _ObjectPrototype = Object.prototype;
 const _ObjectKeys = Object.keys;
 const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
@@ -6645,6 +6646,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const { settings: cleanSettings, bpp } = hasSettings
             ? sanitizeImageDataSettings(argArray[3])
             : { settings: undefined, bpp: 4 };
+          // Also resolve `nt.prototype` ONCE before measuring `data.length` / `byteLength` and
+          // reserving budget, then construct via `target` and apply the resolved prototype after
+          // so a hostile `newTarget.prototype` getter cannot resize a resizable ArrayBuffer
+          // between bounds validation and native construction (TOCTOU).
+          let customProto: object | null = null;
+          if (nt !== target) {
+            const rawProto = (nt as { prototype?: unknown }).prototype;
+            if (rawProto && (typeof rawProto === "object" || typeof rawProto === "function")) {
+              customProto = rawProto as object;
+            }
+          }
           if (!hasSh && _isFinite(sw) && sw >= 1 && _typedArrayLenGet) {
             let len = 0;
             try {
@@ -6668,7 +6680,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               : hasSettings
                 ? [data, sw, undefined, cleanSettings]
                 : [data, sw];
-            const id = _ReflectConstruct(target, fwd, nt) as ImageData;
+            const id = _ReflectConstruct(target, fwd, target) as ImageData;
+            if (customProto && customProto !== target.prototype) {
+              _ObjectSetPrototypeOf(id, customProto);
+            }
             graphicsBudget.commit(id, bytes, rollback);
             return id;
           } catch (err) {
@@ -10200,7 +10215,23 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       return false;
     }
   };
+  const isNativeMetaOrBaseElement = (el: unknown): boolean => {
+    if (!origElementLocalNameGet || !el || typeof el !== "object") return false;
+    try {
+      const local = _ReflectApply(
+        _StringToLowerCase,
+        _String(_ReflectApply(origElementLocalNameGet, el, [])),
+        [],
+      ) as string;
+      return local === "meta" || local === "base";
+    } catch {
+      return false;
+    }
+  };
   const validateElementAttrValue = (el: unknown, attrName: string, rawVal: unknown): string | null => {
+    if (isNativeMetaOrBaseElement(el)) {
+      throw new _Error("Mutating <meta> or <base> attributes is disabled in untrusted frames.");
+    }
     const lower = _ReflectApply(_StringToLowerCase, attrName, []) as string;
     const colonIdx = _ReflectApply(_StringLastIndexOf, lower, [":"]) as number;
     const localLower = colonIdx >= 0 ? (_ReflectApply(_StringSlice, lower, [colonIdx + 1]) as string) : lower;
@@ -10259,6 +10290,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     if (!origAttrValueDesc?.get) return;
     const meta = readNativeAttrMeta(attr);
     if (!meta) return;
+    if (isNativeMetaOrBaseElement(targetEl ?? meta.owner)) {
+      throw new _Error("Mutating <meta> or <base> attributes is disabled in untrusted frames.");
+    }
     const lower = _ReflectApply(_StringToLowerCase, meta.localName, []) as string;
     if (
       lower === "style" ||
@@ -12174,8 +12208,58 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     detachResourceFromContainer(container, res);
   };
 
+  type FboMsaaEntry = { tex: object; samples: number; retainer: object };
+  const fboMsaaMeta = new _WeakMap<object, Map<string, FboMsaaEntry>>();
+  const texMsaaFbos = new _WeakMap<object, Set<WeakRef<object>>>();
+
+  const getContainerSlot = (container: object | null, slotKey: string): object | null => {
+    if (!container) return null;
+    const slots = _ReflectApply(_WeakMapGet, containerSlots, [container]) as Map<string, object> | undefined;
+    if (!slots) return null;
+    return (_ReflectApply(_MapGet, slots, [slotKey]) as object | undefined) ?? null;
+  };
+
+  const getFboMsaaEntry = (fb: object | null, slotKey: string): FboMsaaEntry | null => {
+    if (!fb) return null;
+    const meta = _ReflectApply(_WeakMapGet, fboMsaaMeta, [fb]) as Map<string, FboMsaaEntry> | undefined;
+    if (!meta) return null;
+    return (_ReflectApply(_MapGet, meta, [slotKey]) as FboMsaaEntry | undefined) ?? null;
+  };
+
+  const clearFboMsaaSlot = (fb: object | null, slotKey: string): void => {
+    if (!fb) return;
+    const meta = _ReflectApply(_WeakMapGet, fboMsaaMeta, [fb]) as Map<string, FboMsaaEntry> | undefined;
+    if (meta) {
+      _ReflectApply(_MapDelete, meta, [slotKey]);
+    }
+    setContainerSlot(fb, slotKey, null);
+  };
+
+  const setFboMsaaSlot = (fb: object, slotKey: string, entry: FboMsaaEntry): void => {
+    let meta = _ReflectApply(_WeakMapGet, fboMsaaMeta, [fb]) as Map<string, FboMsaaEntry> | undefined;
+    if (!meta) {
+      meta = new _Map<string, FboMsaaEntry>();
+      _ReflectApply(_WeakMapSet, fboMsaaMeta, [fb, meta]);
+    }
+    _ReflectApply(_MapSet, meta, [slotKey, entry]);
+    const fbRef = getContainerRef(fb);
+    if (fbRef) {
+      let refs = _ReflectApply(_WeakMapGet, texMsaaFbos, [entry.tex]) as Set<WeakRef<object>> | undefined;
+      if (!refs) {
+        refs = new _Set<WeakRef<object>>();
+        _ReflectApply(_WeakMapSet, texMsaaFbos, [entry.tex, refs]);
+      }
+      _ReflectApply(_SetAdd, refs, [fbRef]);
+    }
+    setContainerSlot(fb, slotKey, entry.retainer);
+    // Mark synthetic MSAA retainer deleted AFTER attaching to the FBO slot so
+    // replacing the attachment or deleting the FBO immediately releases its VRAM.
+    _ReflectApply(_WeakSetAdd, deletedResources, [entry.retainer]);
+  };
+
   const releaseContainer = (container: unknown): void => {
     if (!container || typeof container !== "object") return;
+    _ReflectApply(_WeakMapDelete, fboMsaaMeta, [container]);
     const slots = _ReflectApply(_WeakMapGet, containerSlots, [container]) as Map<string, object> | undefined;
     if (!slots) return;
     const attached: object[] = [];
@@ -12243,7 +12327,62 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       total += step.value;
     }
     const nextTotal = _MathMax(0, total - prevSlot + effectiveSlotBytes);
+    // Re-validate and re-bill any active OCULUS_multiview implicit MSAA attachments referencing
+    // `tex` so attaching a 0-byte / small texture before allocating storage cannot bypass per-buffer
+    // or aggregate WebGL VRAM limits.
+    const pendingMsaaEntries: Array<{ retainer: object; nextBytes: number }> = [];
+    const msaaRefs = _ReflectApply(_WeakMapGet, texMsaaFbos, [tex]) as Set<WeakRef<object>> | undefined;
+    if (msaaRefs && _WeakRefDeref) {
+      const staleRefs: WeakRef<object>[] = [];
+      const refIter = _ReflectApply(_SetValues, msaaRefs, []) as IterableIterator<WeakRef<object>>;
+      for (;;) {
+        const step = _ReflectApply(_SetIterNext, refIter, []) as IteratorResult<WeakRef<object>>;
+        if (step.done) break;
+        const ref = step.value;
+        const fb = _ReflectApply(_WeakRefDeref, ref, []) as object | undefined;
+        if (!fb) {
+          pushArr(staleRefs, ref);
+          continue;
+        }
+        const meta = _ReflectApply(_WeakMapGet, fboMsaaMeta, [fb]) as Map<string, FboMsaaEntry> | undefined;
+        if (!meta) {
+          pushArr(staleRefs, ref);
+          continue;
+        }
+        let stillHasTex = false;
+        const mVals = _ReflectApply(_MapValues, meta, []) as IterableIterator<FboMsaaEntry>;
+        for (;;) {
+          const mStep = _ReflectApply(_MapIterNext, mVals, []) as IteratorResult<FboMsaaEntry>;
+          if (mStep.done) break;
+          const entry = mStep.value;
+          if (entry.tex !== tex) continue;
+          stillHasTex = true;
+          const nextMsaaBytes = nextTotal * entry.samples;
+          if (!_isFinite(nextMsaaBytes) || nextMsaaBytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
+            throw new _RangeError(
+              `${label} implicit multiview MSAA allocation (${nextMsaaBytes} bytes) exceeds per-buffer limit.`,
+            );
+          }
+          pushArr(pendingMsaaEntries, { retainer: entry.retainer, nextBytes: nextMsaaBytes });
+        }
+        if (!stillHasTex) pushArr(staleRefs, ref);
+      }
+      for (let i = 0; i < staleRefs.length; i++) {
+        _ReflectApply(_SetDelete, msaaRefs, [staleRefs[i]]);
+      }
+    }
     const update = webglBudget.prepareObjectUpdate(tex, nextTotal, label);
+    const msaaUpdates: Array<{ commit(): void; rollback(): void }> = [];
+    try {
+      for (let i = 0; i < pendingMsaaEntries.length; i++) {
+        const entry = pendingMsaaEntries[i];
+        pushArr(msaaUpdates, webglBudget.prepareObjectUpdate(entry.retainer, entry.nextBytes, label));
+      }
+    } catch (err) {
+      for (let i = msaaUpdates.length - 1; i >= 0; i--) msaaUpdates[i].rollback();
+      update.rollback();
+      throw err;
+    }
     return {
       commit() {
         _ReflectApply(_MapSet, slots!, [slotKey, effectiveSlotBytes]);
@@ -12257,8 +12396,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           _ReflectApply(_MapSet, extraSlots, [slotKey, _MathMax(prevExtra, mipExtraBytes)]);
         }
         update.commit();
+        for (let i = 0; i < msaaUpdates.length; i++) msaaUpdates[i].commit();
       },
       rollback() {
+        for (let i = msaaUpdates.length - 1; i >= 0; i--) msaaUpdates[i].rollback();
         update.rollback();
       },
     };
@@ -12351,24 +12492,58 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       }
     };
 
+    const readActualFbAttachmentSamples = (
+      ctx: unknown,
+      target: number,
+      singleAttachment: number,
+    ): number | null => {
+      if (!origGetFbAttachParam) return null;
+      try {
+        const raw = _ReflectApply(origGetFbAttachParam, ctx, [
+          target,
+          singleAttachment,
+          0x8d6c /* FRAMEBUFFER_ATTACHMENT_TEXTURE_SAMPLES_EXT */,
+        ]);
+        if (typeof raw === "number" && _isFinite(raw) && raw >= 0) {
+          return raw;
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    };
+
     // Sync container slot state against the actual WebGL framebuffer attachment without
     // calling getError() (so any pre-existing WebGL error remains observable to the caller,
-    // and failed attachment calls never leave phantom retainers).
+    // and failed attachment calls never leave phantom retainers or drop live MSAA retainers).
+    const syncSingleFramebufferAttachment = (
+      ctx: unknown,
+      fb: object,
+      target: number,
+      singleAtt: number,
+      clearMsaaSlot: boolean,
+    ): void => {
+      const prevObj = getContainerSlot(fb, `fbo:${singleAtt}`);
+      const nextObj = readActualFbAttachment(ctx, target, singleAtt);
+      setContainerSlot(fb, `fbo:${singleAtt}`, nextObj);
+      if (clearMsaaSlot) {
+        // Only drop an existing implicit MSAA retainer when the attachment actually changed
+        // (detached or replaced by a different object) or GL confirms sample count is 0.
+        // Silent GL error no-ops leave `nextObj === prevObj` intact in VRAM.
+        if (nextObj !== prevObj || nextObj === null || readActualFbAttachmentSamples(ctx, target, singleAtt) === 0) {
+          clearFboMsaaSlot(fb, `fbo:msaa:${singleAtt}`);
+        }
+      }
+    };
+
     const syncFramebufferAttachment = (ctx: unknown, target: number, attachment: number, clearMsaaSlot = true): void => {
       const fb = getBound(ctx, fboBindingForTarget(target, isWebGL2));
       if (!fb || !origGetFbAttachParam || !isQueryValidFbAttachment(ctx, attachment)) return;
       if (attachment === 0x821a /* DEPTH_STENCIL_ATTACHMENT */) {
-        setContainerSlot(fb, `fbo:${0x8d00}`, readActualFbAttachment(ctx, target, 0x8d00));
-        setContainerSlot(fb, `fbo:${0x8d20}`, readActualFbAttachment(ctx, target, 0x8d20));
-        if (clearMsaaSlot) {
-          setContainerSlot(fb, `fbo:msaa:${0x8d00}`, null);
-          setContainerSlot(fb, `fbo:msaa:${0x8d20}`, null);
-        }
+        syncSingleFramebufferAttachment(ctx, fb, target, 0x8d00, clearMsaaSlot);
+        syncSingleFramebufferAttachment(ctx, fb, target, 0x8d20, clearMsaaSlot);
       } else {
-        setContainerSlot(fb, `fbo:${attachment}`, readActualFbAttachment(ctx, target, attachment));
-        if (clearMsaaSlot) {
-          setContainerSlot(fb, `fbo:msaa:${attachment}`, null);
-        }
+        syncSingleFramebufferAttachment(ctx, fb, target, attachment, clearMsaaSlot);
       }
     };
 
@@ -13526,9 +13701,21 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                     }
                     let msaaRetainer: object | null = null;
                     let msaaUpdate: { commit(): void; rollback(): void } = { commit() {}, rollback() {} };
+                    let effectiveMsaaSamples = 0;
+                    let requestedSamples = 0;
+                    const queryAtt = attachment === 0x821a /* DEPTH_STENCIL_ATTACHMENT */ ? 0x8d00 : attachment;
+                    const preFb =
+                      ownerCtx && isQueryValidFbAttachment(ownerCtx, attachment)
+                        ? getBound(ownerCtx, fboBindingForTarget(fbTarget, isWebGL2))
+                        : null;
+                    const preAttached = preFb ? getContainerSlot(preFb, `fbo:${queryAtt}`) : null;
+                    const preStencilAttached =
+                      preFb && attachment === 0x821a ? getContainerSlot(preFb, `fbo:${0x8d20}`) : null;
+                    const preMsaaMeta = preFb ? getFboMsaaEntry(preFb, `fbo:msaa:${queryAtt}`) : null;
                     if (mvMethod === "framebufferTextureMultisampleMultiviewOVR") {
                       const samples = fwdArgs.length >= 5 ? (fwdArgs[4] as number) : 0;
                       const numViews = fwdArgs.length >= 7 ? (fwdArgs[6] as number) : 0;
+                      requestedSamples = samples;
                       if (
                         !_isFinite(samples) ||
                         samples < 0 ||
@@ -13541,22 +13728,28 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                           `WebGL framebufferTextureMultisampleMultiviewOVR (${samples}x, ${numViews} views) exceeds safety limits.`,
                         );
                       }
+                      // Per OpenGL ES 3.0 §4.4.2.1 / OVR_multiview_multisampled_render_to_texture,
+                      // any non-zero `samples` rounds UP to the driver's minimum MSAA sample count
+                      // (typically 4x on ANGLE/Metal/D3D/Vulkan). Bill at least 4x for samples >= 1.
+                      effectiveMsaaSamples = samples >= 1 ? _MathMax(samples, 4) : 0;
                       const tex = fwdArgs[2];
                       const texBytes = tex && typeof tex === "object" ? webglBudget.objectBytes(tex as object) : 0;
-                      const implicitMsaaBytes = tex && samples > 1 && texBytes > 0 ? texBytes * samples : 0;
+                      const implicitMsaaBytes =
+                        tex && effectiveMsaaSamples > 0 && texBytes > 0 ? texBytes * effectiveMsaaSamples : 0;
                       if (!_isFinite(implicitMsaaBytes) || implicitMsaaBytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
                         throw new _RangeError(
                           `WebGL framebufferTextureMultisampleMultiviewOVR implicit MSAA allocation (${implicitMsaaBytes} bytes) exceeds per-buffer limit.`,
                         );
                       }
-                      const fb = ownerCtx ? getBound(ownerCtx, fboBindingForTarget(fbTarget, isWebGL2)) : null;
-                      if (fb && implicitMsaaBytes > 0) {
+                      if (preFb && tex && typeof tex === "object" && effectiveMsaaSamples > 0) {
                         msaaRetainer = _ObjectCreate(null) as object;
-                        msaaUpdate = webglBudget.prepareObjectUpdate(
-                          msaaRetainer,
-                          implicitMsaaBytes,
-                          "WebGL framebufferTextureMultisampleMultiviewOVR",
-                        );
+                        if (implicitMsaaBytes > 0) {
+                          msaaUpdate = webglBudget.prepareObjectUpdate(
+                            msaaRetainer,
+                            implicitMsaaBytes,
+                            "WebGL framebufferTextureMultisampleMultiviewOVR",
+                          );
+                        }
                       }
                     }
                     let res: unknown;
@@ -13570,19 +13763,76 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                     if (mvMethod === "framebufferTextureMultisampleMultiviewOVR" && ownerCtx) {
                       syncFramebufferAttachment(ownerCtx, fbTarget, attachment, false);
                       const fb = getBound(ownerCtx, fboBindingForTarget(fbTarget, isWebGL2));
-                      const queryAtt = attachment === 0x821a /* DEPTH_STENCIL_ATTACHMENT */ ? 0x8d00 : attachment;
+                      const tex = fwdArgs[2];
                       if (fb && isQueryValidFbAttachment(ownerCtx, attachment)) {
                         const attached = readActualFbAttachment(ownerCtx, fbTarget, queryAtt);
-                        if (attached && msaaRetainer) {
-                          setContainerSlot(fb, `fbo:msaa:${queryAtt}`, msaaRetainer);
-                          if (attachment === 0x821a) setContainerSlot(fb, `fbo:msaa:${0x8d20}`, null);
-                          // Mark synthetic MSAA retainer deleted AFTER attaching to the FBO slot so
-                          // replacing the attachment or deleting the FBO immediately releases its VRAM.
-                          _ReflectApply(_WeakSetAdd, deletedResources, [msaaRetainer]);
+                        const actualSamples = readActualFbAttachmentSamples(ownerCtx, fbTarget, queryAtt);
+                        if (attached && tex && attached === tex && msaaRetainer && effectiveMsaaSamples > 0) {
+                          const resolvedSamples =
+                            actualSamples !== null && actualSamples > effectiveMsaaSamples
+                              ? actualSamples
+                              : effectiveMsaaSamples;
+                          if (
+                            preMsaaMeta &&
+                            preMsaaMeta.tex === attached &&
+                            preMsaaMeta.samples > resolvedSamples &&
+                            actualSamples !== requestedSamples
+                          ) {
+                            // Silent GL error on a sample-downgrade call: keep the higher existing retainer.
+                            webglBudget.releaseObject(msaaRetainer);
+                          } else {
+                            if (resolvedSamples > effectiveMsaaSamples) {
+                              const curTexBytes = webglBudget.objectBytes(attached);
+                              const actualMsaaBytes = curTexBytes * resolvedSamples;
+                              if (!_isFinite(actualMsaaBytes) || actualMsaaBytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
+                                webglBudget.releaseObject(msaaRetainer);
+                                throw new _RangeError(
+                                  `WebGL framebufferTextureMultisampleMultiviewOVR actual MSAA allocation (${resolvedSamples}x, ${actualMsaaBytes} bytes) exceeds per-buffer limit.`,
+                                );
+                              }
+                              if (actualMsaaBytes > 0) {
+                                webglBudget
+                                  .prepareObjectUpdate(
+                                    msaaRetainer,
+                                    actualMsaaBytes,
+                                    "WebGL framebufferTextureMultisampleMultiviewOVR",
+                                  )
+                                  .commit();
+                              }
+                            }
+                            setFboMsaaSlot(fb, `fbo:msaa:${queryAtt}`, {
+                              tex: attached,
+                              samples: resolvedSamples,
+                              retainer: msaaRetainer,
+                            });
+                            if (attachment === 0x821a) {
+                              const nextStencil = readActualFbAttachment(ownerCtx, fbTarget, 0x8d20);
+                              if (
+                                nextStencil !== preStencilAttached ||
+                                nextStencil === null ||
+                                readActualFbAttachmentSamples(ownerCtx, fbTarget, 0x8d20) === 0
+                              ) {
+                                clearFboMsaaSlot(fb, `fbo:msaa:${0x8d20}`);
+                              }
+                            }
+                          }
                         } else {
                           if (msaaRetainer) webglBudget.releaseObject(msaaRetainer);
-                          setContainerSlot(fb, `fbo:msaa:${queryAtt}`, null);
-                          if (attachment === 0x821a) setContainerSlot(fb, `fbo:msaa:${0x8d20}`, null);
+                          // Only drop an existing implicit MSAA retainer when the attachment actually
+                          // detached/changed or GL confirms non-multisampled (0 samples).
+                          if (attached !== preAttached || attached === null || actualSamples === 0) {
+                            clearFboMsaaSlot(fb, `fbo:msaa:${queryAtt}`);
+                          }
+                          if (attachment === 0x821a) {
+                            const nextStencil = readActualFbAttachment(ownerCtx, fbTarget, 0x8d20);
+                            if (
+                              nextStencil !== preStencilAttached ||
+                              nextStencil === null ||
+                              readActualFbAttachmentSamples(ownerCtx, fbTarget, 0x8d20) === 0
+                            ) {
+                              clearFboMsaaSlot(fb, `fbo:msaa:${0x8d20}`);
+                            }
+                          }
                         }
                       } else if (msaaRetainer) {
                         webglBudget.releaseObject(msaaRetainer);

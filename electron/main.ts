@@ -37,7 +37,7 @@ import {
   isPackagedQaCapabilityBlocked,
   isPackagedQaDittoAllowed,
   isPackagedQaFileReadBlocked,
-  isSafeExternalUrl,
+  normalizeSafeExternalUrl,
   isTrustedAppUrl,
   isValidProviderId,
   MAX_IPC_IDENTIFIER_CHARS,
@@ -780,7 +780,8 @@ function registerIpc(): void {
   ipcMain.handle(IPC.shellOpenExternal, (e, url: string) => {
     assertMainFrame(e);
     if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return Promise.resolve();
-    if (isSafeExternalUrl(url)) return shell.openExternal(url);
+    const safeUrl = normalizeSafeExternalUrl(url);
+    if (safeUrl) return shell.openExternal(safeUrl);
     return Promise.resolve();
   });
 }

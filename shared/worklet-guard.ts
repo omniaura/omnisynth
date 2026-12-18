@@ -584,7 +584,10 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           (forceRegexOffsets !== null && Boolean(forceRegexOffsets[i])));
       if (c === 47 && allowRegex) {
         const start = i;
-        if (regexViaVarDecl && recordAmbiguousDiv !== null) {
+        if (
+          (regexViaVarDecl || (prevKind === "ident" && (prevValue === "await" || prevValue === "yield"))) &&
+          recordAmbiguousDiv !== null
+        ) {
           setArrElem(recordAmbiguousDiv, recordAmbiguousDiv.length, start);
         }
         i++;
@@ -2560,4 +2563,185 @@ export function installWorkletAddModuleGuard(
   };
   lockAdd(workletProto);
   lockAdd(audioWorkletProto);
+}
+
+const _wgString = String;
+const _wgError = Error;
+const _wgProxy = Proxy;
+const _wgReflectApply = Reflect.apply;
+const _wgReflectConstruct = Reflect.construct;
+const _wgObjectDefineProperty = Object.defineProperty;
+const _wgObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _wgObjectGetPrototypeOf = Object.getPrototypeOf;
+const _wgStringIndexOf = String.prototype.indexOf;
+
+/**
+ * Reject dynamic `import(...)` / `import.*` expressions (and any static import/re-export
+ * syntax) in untrusted script code evaluated inside reused sandbox frames (`hydra/main.ts`,
+ * `strudel/main.ts`, `cli/render-page/main.ts`, and wrapped `eval`/`Function` constructors).
+ * Dynamic `import()` returns a native macrotask Promise outside timer/fetch/listener epoch
+ * guards and would otherwise allow unkillable cross-epoch execution loops.
+ */
+export function assertNoDynamicImport(source: string, label = "sandbox"): void {
+  if (typeof source !== "string") return;
+  // Fast path: ECMAScript forbids Unicode escapes in keywords, so any valid `import(...)`
+  // or `import.*` expression must contain the literal ASCII substring `"import"`.
+  if ((_wgReflectApply(_wgStringIndexOf, source, ["import"]) as number) === -1) return;
+  // Annex B HTML comments (`<!--` / `-->`) are valid single-line comments in sloppy-mode
+  // scripts and could hide string/template delimiters from an ES module lexer; fail closed
+  // whenever they co-occur with `"import"`.
+  if (
+    (_wgReflectApply(_wgStringIndexOf, source, ["<!--"]) as number) !== -1 ||
+    (_wgReflectApply(_wgStringIndexOf, source, ["-->"]) as number) !== -1
+  ) {
+    throw new _wgError(`Dynamic import() is disabled in ${label}.`);
+  }
+  let res: WorkletModuleAnalysis;
+  try {
+    res = defaultAnalyzer(source);
+  } catch (err) {
+    const msg = err instanceof _wgError ? err.message : _wgString(err);
+    if (
+      (_wgReflectApply(_wgStringIndexOf, msg, ["Dynamic import()"]) as number) !== -1 ||
+      (_wgReflectApply(_wgStringIndexOf, msg, ["Unsupported import meta property"]) as number) !== -1
+    ) {
+      throw new _wgError(`Dynamic import() is disabled in ${label}.`);
+    }
+    throw new _wgError(`Dynamic import() validation failed in ${label}: ${msg}`);
+  }
+  if (res.specifiers.length > 0 || res.importMetas.length > 0) {
+    throw new _wgError(`Dynamic import() is disabled in ${label}.`);
+  }
+}
+
+export interface InstallDynamicImportGuardOptions {
+  target?: Record<string, unknown>;
+  label?: string;
+}
+
+/**
+ * Wrap `eval`, `Function`, `AsyncFunction`, `GeneratorFunction`, and `AsyncGeneratorFunction`
+ * on `target` (and their respective `.prototype.constructor` properties) so untrusted code
+ * cannot synthesize a dynamic `import(...)` call via direct/indirect `eval` or any Function
+ * constructor variant. Call BEFORE `lockSandboxBuiltins()`.
+ */
+export function installDynamicImportGuard(opts: InstallDynamicImportGuardOptions = {}): void {
+  const target = opts.target ?? (globalThis as Record<string, unknown>);
+  const label = opts.label ?? "sandbox";
+
+  const origEval = target.eval;
+  if (typeof origEval === "function") {
+    const evalDesc = _wgObjectGetOwnPropertyDescriptor(target, "eval");
+    if (!evalDesc || evalDesc.configurable !== false) {
+      const guardedEval = function guardedEval(this: unknown, code: unknown): unknown {
+        if (typeof code !== "string") return code;
+        assertNoDynamicImport(code, label);
+        return _wgReflectApply(origEval as (s: string) => unknown, undefined, [code]);
+      };
+      _wgObjectDefineProperty(target, "eval", {
+        value: guardedEval,
+        writable: false,
+        configurable: false,
+        enumerable: evalDesc?.enumerable ?? false,
+      });
+    }
+  }
+
+  const wrapFunctionCtor = (
+    nativeCtor: unknown,
+    proto: object | null,
+    headerPrefix: string,
+    installGlobalKey?: string,
+  ): void => {
+    if (typeof nativeCtor !== "function") return;
+    const validateAndCoerceArgs = (argArray: ArrayLike<unknown>): string[] => {
+      const coerced: string[] = [];
+      const len = argArray.length;
+      for (let i = 0; i < len; i++) {
+        _wgObjectDefineProperty(coerced, i, {
+          value: _wgString(argArray[i]),
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+      if (len > 0) {
+        const body = coerced[len - 1];
+        if (len > 1) {
+          let params = coerced[0];
+          for (let i = 1; i < len - 1; i++) params += "," + coerced[i];
+          assertNoDynamicImport(`${headerPrefix}(${params}\n){}`, label);
+        }
+        assertNoDynamicImport(`${headerPrefix}(){\n${body}\n}`, label);
+      }
+      return coerced;
+    };
+
+    const GuardedCtor: (...args: string[]) => unknown = new _wgProxy(nativeCtor as (...args: string[]) => unknown, {
+      apply(ctorTarget, thisArg, argArray) {
+        const coerced = validateAndCoerceArgs(argArray);
+        return _wgReflectApply(ctorTarget, thisArg, coerced);
+      },
+      construct(ctorTarget, argArray, newTarget): object {
+        const coerced = validateAndCoerceArgs(argArray);
+        const nt: Function = newTarget === GuardedCtor ? ctorTarget : newTarget;
+        return _wgReflectConstruct(ctorTarget, coerced, nt) as object;
+      },
+    });
+
+    if (proto) {
+      const ctorDesc = _wgObjectGetOwnPropertyDescriptor(proto, "constructor");
+      if (!ctorDesc || ctorDesc.configurable !== false) {
+        _wgObjectDefineProperty(proto, "constructor", {
+          value: GuardedCtor,
+          writable: true,
+          configurable: true,
+          enumerable: ctorDesc?.enumerable ?? false,
+        });
+      }
+    }
+    if (installGlobalKey) {
+      const gDesc = _wgObjectGetOwnPropertyDescriptor(target, installGlobalKey);
+      if (!gDesc || gDesc.configurable !== false) {
+        _wgObjectDefineProperty(target, installGlobalKey, {
+          value: GuardedCtor,
+          writable: false,
+          configurable: false,
+          enumerable: gDesc?.enumerable ?? false,
+        });
+      }
+    }
+  };
+
+  const nativeFn = target.Function;
+  if (typeof nativeFn === "function") {
+    const fnProto = (nativeFn as { prototype?: object }).prototype ?? null;
+    wrapFunctionCtor(nativeFn, fnProto, "function", "Function");
+  }
+
+  // Wrap AsyncFunction, GeneratorFunction, and AsyncGeneratorFunction constructors.
+  const wrapDerivedFnSample = (sample: unknown, headerPrefix: string): void => {
+    if (typeof sample !== "function") return;
+    const proto = _wgObjectGetPrototypeOf(sample) as (object & { constructor?: unknown }) | null;
+    if (!proto || typeof proto.constructor !== "function") return;
+    wrapFunctionCtor(proto.constructor, proto, headerPrefix);
+  };
+  if (target === (globalThis as Record<string, unknown>)) {
+    wrapDerivedFnSample(async () => {}, "async function");
+    wrapDerivedFnSample(function* () {}, "function*");
+    wrapDerivedFnSample(async function* () {}, "async function*");
+  } else if (typeof nativeFn === "function") {
+    try {
+      const samples = new (nativeFn as unknown as new (body: string) => () => [unknown, unknown, unknown])(
+        "return [async () => {}, function* () {}, async function* () {}];",
+      )();
+      if (samples && typeof samples === "object") {
+        wrapDerivedFnSample(samples[0], "async function");
+        wrapDerivedFnSample(samples[1], "function*");
+        wrapDerivedFnSample(samples[2], "async function*");
+      }
+    } catch {
+      /* ignore non-constructible Function mock */
+    }
+  }
 }

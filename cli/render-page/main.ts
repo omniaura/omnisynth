@@ -33,7 +33,11 @@ import {
   installUntrustedFrameSandbox,
 } from "../../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts";
-import type { WorkletGuardController } from "../../shared/worklet-guard.ts";
+import {
+  type WorkletGuardController,
+  assertNoDynamicImport,
+  installDynamicImportGuard,
+} from "../../shared/worklet-guard.ts";
 import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   MAX_STRUDEL_CRACKLE_TRIGGERS,
@@ -805,6 +809,7 @@ function init(): Promise<void> {
     installCliEvalTimers();
     scopedListeners.activate();
     globalDefineGuard = installGlobalDefineGuard({ label: "the render host" });
+    installDynamicImportGuard({ label: "the render host" });
     lockSandboxBuiltins();
     globalBaselineScrubber = createGlobalBaselineScrubber();
     globalDefineGuard.enable();
@@ -844,6 +849,7 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
     recording = true;
     let pattern: StrudelPattern;
     try {
+      assertNoDynamicImport(code, "the render host");
       ({ pattern } = (await core.evaluate(code, transpilerModule.transpiler)) as { pattern: StrudelPattern });
     } finally {
       recording = false;

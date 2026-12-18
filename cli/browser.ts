@@ -560,11 +560,11 @@ export function initScript(seed: number): string {
   }
   // Block child-frame creation (about:blank iframes regain unpatched realms), DOM insertion of <link>
   // resource hints (dns-prefetch/preconnect bypass CSP and route() interception), and raw HTML injection APIs.
-  const BLOCKED_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe", "script"]);
+  const BLOCKED_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe", "script", "meta", "base"]);
   const BLOCKED_SVG_TAGS = new Set(["use", "filter", "foreignobject", "pattern", "mask", "marker", "clippath", "view", "set", "animate", "animatetransform", "animatemotion", "animatecolor"]);
   const SVG_NS_URI = "http://www.w3.org/2000/svg";
-  const BLOCKED_INSERT_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe", "script", "link"]);
-  const BLOCKED_SEL = "iframe,frame,object,embed,portal,fencedframe,script,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,SCRIPT,LINK";
+  const BLOCKED_INSERT_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe", "script", "meta", "base", "link"]);
+  const BLOCKED_SEL = "iframe,frame,object,embed,portal,fencedframe,script,meta,base,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,SCRIPT,META,BASE,LINK";
   const isBlockedTag = (name) => {
     const lower = _reflectApply(_toLower, name, []);
     const colon = _reflectApply(_lastIndexOf, lower, [":"]);
@@ -700,6 +700,17 @@ export function initScript(seed: number): string {
   }
   if (typeof HTMLFencedFrameElement !== "undefined") {
     lockHtmlSetter(HTMLFencedFrameElement.prototype, "config");
+  }
+  if (typeof HTMLMetaElement !== "undefined") {
+    lockHtmlSetter(HTMLMetaElement.prototype, "httpEquiv");
+    lockHtmlSetter(HTMLMetaElement.prototype, "content");
+    lockHtmlSetter(HTMLMetaElement.prototype, "name");
+    lockHtmlSetter(HTMLMetaElement.prototype, "scheme");
+    lockHtmlSetter(HTMLMetaElement.prototype, "media");
+  }
+  if (typeof HTMLBaseElement !== "undefined") {
+    lockHtmlSetter(HTMLBaseElement.prototype, "href");
+    lockHtmlSetter(HTMLBaseElement.prototype, "target");
   }
   if (typeof HTMLCanvasElement !== "undefined") {
     lockDisabledMethod(HTMLCanvasElement.prototype, "captureStream", "HTMLCanvasElement.captureStream");

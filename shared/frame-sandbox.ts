@@ -40,6 +40,8 @@ const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ObjectIsExtensible = Object.isExtensible;
+const _RegExpExec = RegExp.prototype.exec;
+const _EMPTY_REGEXP = /(?:)/;
 const _ObjectPreventExtensions = Object.preventExtensions;
 const _ObjectProto = Object.prototype;
 const _ObjectSeal = Object.seal;
@@ -182,6 +184,8 @@ export const BLOCKED_SANDBOX_TAGS: ReadonlySet<string> = new Set([
   "portal",
   "fencedframe",
   "script",
+  "meta",
+  "base",
 ]);
 
 export const BLOCKED_SANDBOX_SVG_TAGS: ReadonlySet<string> = new Set([
@@ -220,7 +224,7 @@ export const BLOCKED_SANDBOX_INSERTION_TAGS: ReadonlySet<string> = new Set([
 ]);
 
 const BLOCKED_TAG_SELECTOR =
-  "iframe,frame,object,embed,portal,fencedframe,script,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,SCRIPT,LINK";
+  "iframe,frame,object,embed,portal,fencedframe,script,meta,base,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,SCRIPT,META,BASE,LINK";
 
 export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "RTCPeerConnection",
@@ -1349,6 +1353,35 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   const FencedFrameCtor = (globalThis as { HTMLFencedFrameElement?: { prototype?: object } }).HTMLFencedFrameElement;
   if (FencedFrameCtor?.prototype) {
     disableHtmlSetter(FencedFrameCtor.prototype, "config");
+  }
+  const MetaCtor = (globalThis as { HTMLMetaElement?: { prototype?: object } }).HTMLMetaElement;
+  if (MetaCtor?.prototype) {
+    disableHtmlSetter(MetaCtor.prototype, "httpEquiv");
+    disableHtmlSetter(MetaCtor.prototype, "content");
+    disableHtmlSetter(MetaCtor.prototype, "name");
+    disableHtmlSetter(MetaCtor.prototype, "scheme");
+    disableHtmlSetter(MetaCtor.prototype, "media");
+  }
+  const BaseCtor = (globalThis as { HTMLBaseElement?: { prototype?: object } }).HTMLBaseElement;
+  if (BaseCtor?.prototype) {
+    disableHtmlSetter(BaseCtor.prototype, "href");
+    disableHtmlSetter(BaseCtor.prototype, "target");
+  }
+  // Remove static `<meta>` / `<base>` tags already parsed from the frame HTML (e.g. `<meta charset="utf-8">`,
+  // whose character encoding is already applied at parse time) so untrusted code cannot mutate a connected
+  // `<meta>` element into a permanent CSP brick or delayed `<meta http-equiv="refresh">` navigation bomb.
+  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+    try {
+      const existingMetaOrBase = document.querySelectorAll("meta,base,META,BASE");
+      for (let mi = existingMetaOrBase.length - 1; mi >= 0; mi--) {
+        const el = existingMetaOrBase[mi];
+        if (el && el.parentNode) {
+          el.parentNode.removeChild(el);
+        }
+      }
+    } catch {
+      /* ignore non-DOM test mocks */
+    }
   }
   if (typeof HTMLCanvasElement !== "undefined") {
     disableMethod(HTMLCanvasElement.prototype, "captureStream", "HTMLCanvasElement.captureStream");
@@ -4170,6 +4203,11 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         }
       } catch { /* ignore */ }
     }
+    // Clear V8's legacy `RegExp` static accessors (`$1`–`$9`, `input`, `lastMatch`, etc.)
+    // so strings matched in Epoch 1 cannot persist into Epoch 2+.
+    try {
+      _ReflectApply(_RegExpExec, _EMPTY_REGEXP, [""]);
+    } catch { /* ignore */ }
   };
 
   return {
@@ -4910,6 +4948,7 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
       if (snap.configurable !== true) return { ok: false };
     } else {
       if (snap.configurable === false) return { ok: false };
+      if (existing.configurable === false && snap.writable === false) return { ok: false };
       if (!hasConfigurable && existing.configurable === true) {
         snap.configurable = true;
       }

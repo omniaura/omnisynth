@@ -21,6 +21,7 @@ import {
 } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards, MAX_SURFACE_DIM, sealWebglPrototypes } from "../shared/graphics-budget.ts";
 import { createGlobalBaselineScrubber, lockSandboxBuiltins } from "../shared/strudel-sandbox.ts";
+import { assertNoDynamicImport, installDynamicImportGuard } from "../shared/worklet-guard.ts";
 import { BLOCKED_SYNTH_KEYS, hardenHydraRuntime } from "./hardening.ts";
 
 const CHANNEL = "omnisynth-hydra";
@@ -599,6 +600,7 @@ lockWebAudioPrototypes();
 // `WindowProperties`). Wrapped right before `lockSandboxBuiltins()` so `Object`/`Reflect` seal
 // these guards non-configurably.
 const globalDefineGuard = installGlobalDefineGuard({ label: "Hydra sketches" });
+installDynamicImportGuard({ label: "Hydra sketches" });
 lockSandboxBuiltins();
 // Seal the persistent `#hydra` canvas, baseline `<style>` element, and their sub-singletons
 // (`style`, `classList`, `dataset`, `attributes`) so untrusted sketches cannot attach cross-epoch
@@ -719,6 +721,7 @@ function evaluate(code: string): void {
   scrubUntrustedGlobals();
   graphicsGuards.revokeTrackedBlobUrls();
   if (!(_ReflectApply(_StringTrim, code, []) as string)) return;
+  assertNoDynamicImport(code, "Hydra sketches");
   new _Function("__omnisynthHydraScope", `with (__omnisynthHydraScope) {\n${code}\n}`)(scope);
 }
 

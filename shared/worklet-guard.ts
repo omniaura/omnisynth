@@ -280,8 +280,12 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     // Record `parenLen + bracketDepth` at each `{` push so nested `(` / `[` inside an
     // object literal do not inherit object-literal `,` / `:` semantics.
     const braceContainerDepth: Record<number, number> = _ObjectCreate(null);
+    // Marks `{` frames opened after `await` + LineTerminator (object literal / fn-expr / class-expr
+    // in async/module context, or block / declaration in non-async script context) so a same-line `/`
+    // immediately following the matching `}` is dual-verified as both division and RegExp literal.
+    const braceAmbiguousClose: Record<number, boolean> = _ObjectCreate(null);
     let braceLen = 0;
-    // Paren stack entries: "control" | "for" | "block-header" | "fn-expr-params" | "expr"
+    // Paren stack entries: "control" | "for" | "block-header" | "fn-expr-params" | "fn-expr-params-ambig" | "expr"
     const parenStack: Record<number, string> = _ObjectCreate(null);
     let parenLen = 0;
     const forCanBeOf: Record<number, boolean> = _ObjectCreate(null);
@@ -292,6 +296,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     const forAwaitUsingState: Record<number, number> = _ObjectCreate(null);
     // Depths of pending `ClassExpression` headers whose opening `{` begins an expression class body.
     const classExprStack: Record<number, number> = _ObjectCreate(null);
+    const classExprAmbigStack: Record<number, boolean> = _ObjectCreate(null);
     let classExprLen = 0;
     let bracketDepth = 0;
     // Track pending `?` ternary count per nesting depth so ternary colons
@@ -306,6 +311,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let prevColonWasExpr = false;
     let prevWasObjKw = false;
     let prevWasAsiExprKw = false;
+    let prevWasAwait = false;
     let prevWasBreakContinue = false;
     let prevWasMemberIdent = false;
     let prevWasExport = false;
@@ -313,7 +319,10 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let prevWasFor = false;
     let prevWasForAwait = false;
     let prevAsyncWasExpr = false;
+    let prevAsyncFromAwaitNl = false;
     let prevParenWasFnExpr = false;
+    let prevParenWasAmbigFnExpr = false;
+    let prevClosedAmbiguousBrace = false;
     let prevWasModuleSpec = false;
     let prevWasPrefixUpdate = false;
     // Track `var` / `let` declarations so ASI-terminated uninitialized bindings
@@ -326,10 +335,12 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let varDeclDepth = 0;
     let varDeclCanEnd = false;
     let varDeclMultilineInit = false;
+    let varDeclAmbiguous = false;
     const varDeclStateStack: Record<number, number> = _ObjectCreate(null);
     const varDeclDepthStack: Record<number, number> = _ObjectCreate(null);
     const varDeclCanEndStack: Record<number, boolean> = _ObjectCreate(null);
     const varDeclMultilineInitStack: Record<number, boolean> = _ObjectCreate(null);
+    const varDeclAmbiguousStack: Record<number, boolean> = _ObjectCreate(null);
     // Exact top-level `import` / `export ... from` module-specifier state machine (`curDepth === 0`):
     // 0  = idle
     // 1  = saw `import` (next: string spec | `*` | `{` | `defer` | `source` | default ident)
@@ -349,11 +360,13 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     // State machine for `FunctionExpression` headers between `function` and `(`:
     // 0 = none, 1 = saw `function`, 2 = saw `*`, 3 = saw optional name.
     let fnExprHeader = 0;
+    let fnExprFromAwaitNl = false;
     let sawLineTerm = false;
 
     const resetTransientState = () => {
       prevWasObjKw = false;
       prevWasAsiExprKw = false;
+      prevWasAwait = false;
       prevWasBreakContinue = false;
       prevWasMemberIdent = false;
       prevWasExport = false;
@@ -361,10 +374,14 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       prevWasFor = false;
       prevWasForAwait = false;
       prevAsyncWasExpr = false;
+      prevAsyncFromAwaitNl = false;
       prevParenWasFnExpr = false;
+      prevParenWasAmbigFnExpr = false;
+      prevClosedAmbiguousBrace = false;
       prevWasModuleSpec = false;
       prevWasPrefixUpdate = false;
       fnExprHeader = 0;
+      fnExprFromAwaitNl = false;
       sawLineTerm = false;
     };
 
@@ -574,7 +591,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         varDeclState === 2 &&
         curDepth === varDeclDepth &&
         sawLineTerm &&
-        varDeclMultilineInit;
+        (varDeclMultilineInit || varDeclAmbiguous);
       const forcedDiv = forceDivisionOffsets !== null && Boolean(forceDivisionOffsets[i]);
       const allowRegex =
         !forcedDiv &&
@@ -627,7 +644,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         prevValue = "/re/";
         continue;
       }
-      if (c === 47 && sawLineTerm && recordAmbiguous !== null && canCloseRegexOnSameLine(i)) {
+      if (c === 47 && (sawLineTerm || prevClosedAmbiguousBrace) && recordAmbiguous !== null && canCloseRegexOnSameLine(i)) {
         setArrElem(recordAmbiguous, recordAmbiguous.length, i);
       }
 
@@ -866,14 +883,22 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           forCanBeOf[parenLen - 1] = false;
         }
         const isExportDefault = !prevWasMember && word === "default" && prevWasExport;
+        const isAwaitNlLead = prevKind === "ident" && prevWasAwait && sawLineTerm;
         const isFnExpr =
           !prevWasMember &&
           word === "function" &&
           (prevKind === "ident" && prevValue === "async" && !sawLineTerm
             ? prevAsyncWasExpr
             : isExprPosForFnClass());
+        const isFnExprFromAwaitNl =
+          isFnExpr &&
+          (prevKind === "ident" && prevValue === "async" && !sawLineTerm
+            ? prevAsyncFromAwaitNl
+            : isAwaitNlLead);
         const isClassExpr = !prevWasMember && word === "class" && isExprPosForFnClass();
+        const isClassExprFromAwaitNl = isClassExpr && isAwaitNlLead;
         const nextAsyncWasExpr = !prevWasMember && word === "async" && isExprPosForFnClass();
+        const nextAsyncFromAwaitNl = nextAsyncWasExpr && isAwaitNlLead;
         const nextForAwait = !prevWasMember && decodedWord === "await" && prevWasFor;
         const isBreakContinueLabel = !prevWasMember && prevWasBreakContinue && !sawLineTerm;
         const nextBreakContinue = !prevWasMember && (word === "break" || word === "continue");
@@ -882,6 +907,11 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           : fnExprHeader === 1 || fnExprHeader === 2
             ? 3
             : 0;
+        const nextFnFromAwaitNl: boolean = isFnExpr
+          ? isFnExprFromAwaitNl
+          : nextFnHeader !== 0
+            ? fnExprFromAwaitNl
+            : false;
         if (curDepth === 0) {
           if (!prevWasMember && word === "import") {
             moduleDeclState = 1;
@@ -934,20 +964,39 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             ? parenLen === 0 && bracketDepth === 0
             : (braceStack[braceLen - 1] === "block" || braceStack[braceLen - 1] === "expr-block") &&
               braceContainerDepth[braceLen - 1] === parenLen + bracketDepth;
+        // Per ECMA-262, `LexicalDeclaration` (`let`) is only valid in a `StatementList`
+        // (start of input, after `;`, block `{`, block `}`, `export`, `case`/`default` `:`, or
+        // ASI-terminated previous statement where `!exprAllowed`), NEVER after expression operators
+        // (`!let`, `0 + let`) or single-statement headers (`if (0) let`, `else let`, `while (0) let`,
+        // `for (...) let`, `with (1) let`, label `L: let`) where sloppy mode parses `let` as an
+        // IdentifierReference. `var` is a reserved word and also valid in single-statement bodies.
+        const isStmtListBoundary =
+          prevKind === "none" ||
+          prevWasExport ||
+          (prevKind === "punct" && (prevValue === ";" || prevValue === "{" || (prevValue === "}" && exprAllowed))) ||
+          (sawLineTerm && !exprAllowed);
+        const isNonExprColon = prevKind === "punct" && prevValue === ":" && !prevColonWasExpr;
+        const isSingleStmtHeader =
+          (prevKind === "punct" && prevValue === ")" && exprAllowed) ||
+          (prevKind === "ident" && !prevWasMemberIdent && (prevValue === "else" || prevValue === "do"));
         if (
           varDeclState === 0 &&
           !prevWasMember &&
-          (word === "var" || word === "let") &&
-          (exprAllowed || prevWasExport || sawLineTerm) &&
           inStatementBlock &&
-          moduleDeclState !== 11
+          moduleDeclState !== 11 &&
+          ((word === "var" && (isStmtListBoundary || isNonExprColon || isSingleStmtHeader)) ||
+            (word === "let" && (isStmtListBoundary || isNonExprColon)))
         ) {
           varDeclState = 1;
           varDeclDepth = curDepth;
           varDeclCanEnd = false;
           varDeclMultilineInit = false;
+          // `:` outside an object literal may be either `case 0:` (StatementList) or a label `L:`
+          // (single-statement context where sloppy `let` is an identifier); dual-verify newline `/`.
+          varDeclAmbiguous = word === "let" && isNonExprColon;
         }
         if (isClassExpr) {
+          classExprAmbigStack[classExprLen] = isClassExprFromAwaitNl;
           classExprStack[classExprLen++] = curDepth;
         }
         resetTransientState();
@@ -955,6 +1004,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           (!prevWasMember && Boolean(EXPR_KEYWORDS[word])) || isForOf || isExportDefault || isBreakContinueLabel;
         prevWasObjKw = (!prevWasMember && Boolean(OBJ_KEYWORDS[word])) || isForOf || isExportDefault;
         prevWasAsiExprKw = !prevWasMember && (word === "return" || word === "yield");
+        prevWasAwait = !prevWasMember && word === "await";
         prevWasBreakContinue = nextBreakContinue;
         prevWasMemberIdent = prevWasMember;
         prevWasExport = !prevWasMember && word === "export";
@@ -962,7 +1012,9 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         prevWasFor = !prevWasMember && word === "for";
         prevWasForAwait = nextForAwait;
         prevAsyncWasExpr = nextAsyncWasExpr;
+        prevAsyncFromAwaitNl = nextAsyncFromAwaitNl;
         fnExprHeader = nextFnHeader;
+        fnExprFromAwaitNl = nextFnFromAwaitNl;
         prevKind = "ident";
         prevValue = word;
         continue;
@@ -982,14 +1034,19 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
                   ? isInForHeader()
                   : prevValue === "${" || Boolean(OBJ_PUNCT[prevValue]))) ||
           (prevKind === "ident" && prevWasObjKw && !(prevWasAsiExprKw && sawLineTerm));
+        const isAwaitNlObjBrace = prevKind === "ident" && prevWasAwait && sawLineTerm;
         let braceKind = "block";
+        let isAmbiguousClose = false;
         if (isObjBrace) {
           braceKind = "expr";
+          isAmbiguousClose = isAwaitNlObjBrace;
         } else if (prevParenWasFnExpr) {
           braceKind = "expr-block";
+          isAmbiguousClose = prevParenWasAmbigFnExpr;
         } else if (classExprLen > 0 && classExprStack[classExprLen - 1] === curDepth) {
           classExprLen--;
           braceKind = "expr-block";
+          isAmbiguousClose = Boolean(classExprAmbigStack[classExprLen]);
         }
         if (curDepth === 0) {
           if (moduleDeclState === 1 || moduleDeclState === 4 || moduleDeclState === 14) {
@@ -1013,13 +1070,16 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         varDeclDepthStack[braceLen] = varDeclDepth;
         varDeclCanEndStack[braceLen] = varDeclCanEnd;
         varDeclMultilineInitStack[braceLen] = varDeclMultilineInit;
+        varDeclAmbiguousStack[braceLen] = varDeclAmbiguous;
         if (braceKind === "block" || braceKind === "expr-block") {
           varDeclState = 0;
           varDeclDepth = curDepth + 1;
           varDeclCanEnd = false;
           varDeclMultilineInit = false;
+          varDeclAmbiguous = false;
         }
         braceContainerDepth[braceLen] = parenLen + bracketDepth;
+        braceAmbiguousClose[braceLen] = isAmbiguousClose;
         braceStack[braceLen++] = braceKind;
         ternaryStack[braceLen + parenLen + bracketDepth] = 0;
         i++;
@@ -1034,6 +1094,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         i++;
         const hadBrace = braceLen > 0;
         const closedKind = hadBrace ? braceStack[--braceLen] : "block";
+        const closedAmbiguous = hadBrace ? Boolean(braceAmbiguousClose[braceLen]) : false;
         const nextDepth = braceLen + parenLen + bracketDepth;
         pruneClassExprDepth(nextDepth);
         if (closedKind === "template") {
@@ -1045,6 +1106,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           varDeclDepth = varDeclDepthStack[braceLen] ?? 0;
           varDeclCanEnd = varDeclCanEndStack[braceLen] ?? false;
           varDeclMultilineInit = varDeclMultilineInitStack[braceLen] ?? false;
+          varDeclAmbiguous = varDeclAmbiguousStack[braceLen] ?? false;
         }
         if (nextDepth === 0) {
           moduleDeclState = moduleDeclState === 11 ? 20 : 0;
@@ -1060,6 +1122,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         pushTok("punct", "}", nextDepth, start, i);
         resetTransientState();
         exprAllowed = closedKind === "block";
+        prevClosedAmbiguousBrace = closedAmbiguous;
         prevKind = "punct";
         prevValue = "}";
         continue;
@@ -1080,7 +1143,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         pushTok("punct", "(", curDepth, start, start + 1);
         let pKind = "expr";
         if (fnExprHeader > 0) {
-          pKind = "fn-expr-params";
+          pKind = fnExprFromAwaitNl ? "fn-expr-params-ambig" : "fn-expr-params";
         } else if (prevKind === "ident" && !prevWasMemberIdent) {
           if (prevWasFor || prevWasForAwait) {
             pKind = "for";
@@ -1119,7 +1182,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         pushTok("punct", ")", nextDepth, start, i);
         resetTransientState();
         exprAllowed = closedParen === "control" || closedParen === "for";
-        prevParenWasFnExpr = closedParen === "fn-expr-params";
+        prevParenWasFnExpr = closedParen === "fn-expr-params" || closedParen === "fn-expr-params-ambig";
+        prevParenWasAmbigFnExpr = closedParen === "fn-expr-params-ambig";
         prevKind = "punct";
         prevValue = ")";
         continue;
@@ -1337,6 +1401,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         forCanBeOf[parenLen - 1] = false;
       }
       const nextFnHeader = c === 42 && fnExprHeader === 1 ? 2 : 0;
+      const nextFnFromAwaitNl = nextFnHeader !== 0 ? fnExprFromAwaitNl : false;
       if (c === 59) {
         pruneClassExprDepth(curDepth);
       } else if (c === 63) {
@@ -1356,6 +1421,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       }
       resetTransientState();
       fnExprHeader = nextFnHeader;
+      fnExprFromAwaitNl = nextFnFromAwaitNl;
       exprAllowed = Boolean(EXPR_PUNCT[p]);
       prevKind = "punct";
       prevValue = p;
@@ -2573,6 +2639,7 @@ const _wgReflectConstruct = Reflect.construct;
 const _wgObjectDefineProperty = Object.defineProperty;
 const _wgObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _wgObjectGetPrototypeOf = Object.getPrototypeOf;
+const _wgObjectSetPrototypeOf = Object.setPrototypeOf;
 const _wgStringIndexOf = String.prototype.indexOf;
 
 /**
@@ -2652,8 +2719,8 @@ export function installDynamicImportGuard(opts: InstallDynamicImportGuardOptions
     proto: object | null,
     headerPrefix: string,
     installGlobalKey?: string,
-  ): void => {
-    if (typeof nativeCtor !== "function") return;
+  ): ((...args: string[]) => unknown) | null => {
+    if (typeof nativeCtor !== "function") return null;
     const validateAndCoerceArgs = (argArray: ArrayLike<unknown>): string[] => {
       const coerced: string[] = [];
       const len = argArray.length;
@@ -2711,20 +2778,32 @@ export function installDynamicImportGuard(opts: InstallDynamicImportGuardOptions
         });
       }
     }
+    return GuardedCtor;
   };
 
   const nativeFn = target.Function;
+  let guardedFunction: ((...args: string[]) => unknown) | null = null;
   if (typeof nativeFn === "function") {
     const fnProto = (nativeFn as { prototype?: object }).prototype ?? null;
-    wrapFunctionCtor(nativeFn, fnProto, "function", "Function");
+    guardedFunction = wrapFunctionCtor(nativeFn, fnProto, "function", "Function");
   }
 
   // Wrap AsyncFunction, GeneratorFunction, and AsyncGeneratorFunction constructors.
+  // Reparent each derived constructor's `[[Prototype]]` from the raw `%Function%` intrinsic
+  // to `guardedFunction` before `lockSandboxBuiltins()` seals them so
+  // `Object.getPrototypeOf((async () => {}).constructor)` cannot recover the unwrapped native Function.
   const wrapDerivedFnSample = (sample: unknown, headerPrefix: string): void => {
     if (typeof sample !== "function") return;
     const proto = _wgObjectGetPrototypeOf(sample) as (object & { constructor?: unknown }) | null;
     if (!proto || typeof proto.constructor !== "function") return;
-    wrapFunctionCtor(proto.constructor, proto, headerPrefix);
+    const nativeDerivedCtor = proto.constructor;
+    if (guardedFunction && typeof nativeFn === "function" && _wgObjectGetPrototypeOf(nativeDerivedCtor) === nativeFn) {
+      _wgObjectSetPrototypeOf(nativeDerivedCtor, guardedFunction);
+      if (_wgObjectGetPrototypeOf(nativeDerivedCtor) !== guardedFunction) {
+        throw new _wgError(`Failed to reparent ${headerPrefix} constructor prototype in ${label}.`);
+      }
+    }
+    wrapFunctionCtor(nativeDerivedCtor, proto, headerPrefix);
   };
   if (target === (globalThis as Record<string, unknown>)) {
     wrapDerivedFnSample(async () => {}, "async function");

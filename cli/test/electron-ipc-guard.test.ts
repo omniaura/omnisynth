@@ -19861,3 +19861,231 @@ test("Pass 64: OCULUS_multiview MSAA error/resize/samples=1 bypasses, CappedImag
     assert.equal(normalizeSafeExternalUrl("file:///etc/passwd"), null);
   }
 });
+
+test("Pass 65: blocks PannerNode newTarget HRTF re-entrancy, OCULUS_multiview DEPTH_STENCIL_ATTACHMENT detach bypass, and Canvas2D clip()+beginPath() SkPath leak", () => {
+  const audioUrl = pathToFileURL(resolve(process.cwd(), "shared", "audio-budget.ts")).href;
+  const graphicsUrl = pathToFileURL(resolve(process.cwd(), "shared", "graphics-budget.ts")).href;
+
+  // 1. PannerNode newTarget.prototype re-entrancy must not reset hrtfSampleRates or refund HRTF_DATABASE_SAMPLES.
+  {
+    const script = `
+      import assert from "node:assert/strict";
+      class FakeBaseAudioContext {
+        constructor(sr) { this._sr = sr; }
+        get sampleRate() { return this._sr; }
+      }
+      class FakePannerNode {
+        constructor(_ctx, opts = {}) { this._pm = opts?.panningModel ?? "equalpower"; }
+        get panningModel() { return this._pm; }
+        set panningModel(v) { if (v === "equalpower" || v === "HRTF") this._pm = v; }
+      }
+      globalThis.BaseAudioContext = FakeBaseAudioContext;
+      globalThis.PannerNode = FakePannerNode;
+      const { installAudioAllocationGuards, HRTF_DATABASE_SAMPLES } = await import(${JSON.stringify(audioUrl)});
+      const budget = installAudioAllocationGuards({ maxHrtfSampleRates: 4, maxSamples: 32_000_000 });
+      const nodes = [];
+      for (let i = 0; i < 10; i++) {
+        const ctx = new FakeBaseAudioContext(44100 + i);
+        const nt = (function () {}).bind(null);
+        Object.defineProperty(nt, "prototype", {
+          get() {
+            nodes.push(new PannerNode(ctx, { panningModel: "HRTF" }));
+            throw new Error("abort-outer");
+          },
+        });
+        try {
+          Reflect.construct(PannerNode, [ctx, { panningModel: "HRTF" }], nt);
+        } catch {}
+      }
+      assert.equal(nodes.length, 4, "must cap distinct HRTF sample rates at maxHrtfSampleRates=4 despite re-entrant newTarget");
+      assert.ok(budget.liveSamples() >= 4 * HRTF_DATABASE_SAMPLES, "HRTF_DATABASE_SAMPLES must remain billed for all 4 rates");
+      // Switching all created panners to equalpower must keep the process-wide HRTF database samples billed.
+      for (const n of nodes) n.panningModel = "equalpower";
+      assert.equal(budget.liveSamples(), 4 * HRTF_DATABASE_SAMPLES);
+      // Custom subclass prototype via legitimate newTarget must still be applied.
+      const subProto = Object.create(PannerNode.prototype);
+      const subTarget = (function () {}).bind(null);
+      Object.defineProperty(subTarget, "prototype", { value: subProto });
+      const subNode = Reflect.construct(PannerNode, [new FakeBaseAudioContext(44100), { panningModel: "HRTF" }], subTarget);
+      assert.equal(Object.getPrototypeOf(subNode), subProto);
+      console.log("PANNER_REENTRANT_OK");
+    `;
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
+    assert.equal(run.status, 0, `Pass 65 PannerNode subprocess failed:\n${run.stderr}`);
+    assert.equal(run.stdout.trim(), "PANNER_REENTRANT_OK");
+  }
+
+  // 2. OCULUS_multiview DEPTH_STENCIL_ATTACHMENT retains MSAA billing until BOTH DEPTH and STENCIL are detached,
+  //    and Canvas2D/OffscreenCanvas2D clip()+beginPath() cannot bypass path segment / memory budgets.
+  {
+    const script = `
+      import assert from "node:assert/strict";
+      const DEPTH_ATTACHMENT = 0x8d00;
+      const STENCIL_ATTACHMENT = 0x8d20;
+      const DEPTH_STENCIL_ATTACHMENT = 0x821a;
+      const FRAMEBUFFER = 0x8d40;
+      const TEXTURE_2D_ARRAY = 0x8c1a;
+      const DEPTH24_STENCIL8 = 0x88f0;
+      const FRAMEBUFFER_BINDING = 0x8ca6;
+      const TEXTURE_BINDING_2D_ARRAY = 0x8c1d;
+      const FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE = 0x8cd0;
+      const FRAMEBUFFER_ATTACHMENT_OBJECT_NAME = 0x8cd1;
+      const FRAMEBUFFER_ATTACHMENT_TEXTURE_SAMPLES_EXT = 0x8d6c;
+      const GL_TEXTURE = 0x1702;
+
+      class FakeWebGL2 {
+        constructor() {
+          this._fb = null;
+          this._tex2dArr = null;
+          this._fbAtt = new Map();
+        }
+        createFramebuffer() { const fb = { kind: "fb" }; this._fbAtt.set(fb, new Map()); return fb; }
+        deleteFramebuffer(fb) { this._fbAtt.delete(fb); if (this._fb === fb) this._fb = null; }
+        bindFramebuffer(_t, fb) { this._fb = fb; }
+        createTexture() { return { kind: "tex" }; }
+        deleteTexture() {}
+        bindTexture(t, tex) { if (t === TEXTURE_2D_ARRAY) this._tex2dArr = tex; }
+        texStorage3D() {}
+        framebufferTexture2D(_t, att, _tt, tex) {
+          const m = this._fbAtt.get(this._fb);
+          if (!m) return;
+          if (att === DEPTH_STENCIL_ATTACHMENT) {
+            m.set(DEPTH_ATTACHMENT, { tex, samples: 0 });
+            m.set(STENCIL_ATTACHMENT, { tex, samples: 0 });
+          } else {
+            m.set(att, { tex, samples: 0 });
+          }
+        }
+        getParameter(p) {
+          if (p === FRAMEBUFFER_BINDING) return this._fb;
+          if (p === TEXTURE_BINDING_2D_ARRAY) return this._tex2dArr;
+          return null;
+        }
+        getFramebufferAttachmentParameter(_t, att, pname) {
+          const m = this._fbAtt.get(this._fb);
+          const rec = m?.get(att);
+          if (pname === FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) return rec?.tex ? GL_TEXTURE : 0;
+          if (pname === FRAMEBUFFER_ATTACHMENT_OBJECT_NAME) return rec?.tex ?? null;
+          if (pname === FRAMEBUFFER_ATTACHMENT_TEXTURE_SAMPLES_EXT) return rec?.samples ?? 0;
+          return 0;
+        }
+        getExtension(name) {
+          if (name !== "OCULUS_multiview") return null;
+          const gl = this;
+          return {
+            framebufferTextureMultisampleMultiviewOVR(_t, att, tex, _lvl, samples, _base, _views) {
+              const m = gl._fbAtt.get(gl._fb);
+              if (!m) return;
+              const eff = tex && samples > 0 ? Math.max(samples, 4) : 0;
+              if (att === DEPTH_STENCIL_ATTACHMENT) {
+                m.set(DEPTH_ATTACHMENT, { tex, samples: eff });
+                m.set(STENCIL_ATTACHMENT, { tex, samples: eff });
+              } else {
+                m.set(att, { tex, samples: eff });
+              }
+            },
+          };
+        }
+      }
+
+      class FakePath2D {
+        roundRect() {}
+        addPath() {}
+      }
+      class FakeCanvas2D {
+        beginPath() {}
+        roundRect() {}
+        clip() {}
+        save() {}
+        restore() {}
+        reset() {}
+      }
+      class FakeCanvas {
+        constructor(w = 1, h = 1) { this._w = w; this._h = h; this._ctx = null; }
+        get width() { return this._w; }
+        set width(v) { this._w = v; }
+        get height() { return this._h; }
+        set height(v) { this._h = v; }
+        getContext(id) { if (id === "2d") { this._ctx ??= new FakeCanvas2D(); return this._ctx; } return null; }
+      }
+
+      globalThis.WebGL2RenderingContext = FakeWebGL2;
+      globalThis.Path2D = FakePath2D;
+      globalThis.CanvasRenderingContext2D = FakeCanvas2D;
+      globalThis.OffscreenCanvasRenderingContext2D = class FakeOffscreen2D extends FakeCanvas2D {};
+      globalThis.HTMLCanvasElement = FakeCanvas;
+
+      const { installGraphicsAllocationGuards } = await import(${JSON.stringify(graphicsUrl)});
+      const budgets = installGraphicsAllocationGuards({
+        maxDim: 4096,
+        maxLiveGraphicsBytes: 64 * 1024 * 1024,
+        maxLiveWebglBytes: 128 * 1024 * 1024,
+      });
+
+      // (a) OCULUS_multiview DEPTH_STENCIL_ATTACHMENT + detach DEPTH_ATTACHMENT alone.
+      const gl = new FakeWebGL2();
+      const mv = gl.getExtension("OCULUS_multiview");
+      const fb = gl.createFramebuffer();
+      gl.bindFramebuffer(FRAMEBUFFER, fb);
+      const tex = gl.createTexture();
+      gl.bindTexture(TEXTURE_2D_ARRAY, tex);
+      // 1024 * 1024 * 2 views * 4 Bpp (DEPTH24_STENCIL8) = 8 MiB base; 4x MSAA = 32 MiB implicit retainer.
+      gl.texStorage3D(TEXTURE_2D_ARRAY, 1, DEPTH24_STENCIL8, 1024, 1024, 2);
+      const baseBytes = budgets.webgl.liveBytes();
+      assert.equal(baseBytes, 8 * 1024 * 1024);
+      mv.framebufferTextureMultisampleMultiviewOVR(FRAMEBUFFER, DEPTH_STENCIL_ATTACHMENT, tex, 0, 4, 0, 2);
+      const withMsaa = budgets.webgl.liveBytes();
+      assert.equal(withMsaa, baseBytes + 32 * 1024 * 1024, "DEPTH_STENCIL_ATTACHMENT must bill shared MSAA retainer once");
+
+      // Detaching DEPTH_ATTACHMENT alone must NOT release the live multisampled STENCIL_ATTACHMENT retainer.
+      gl.framebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, 0x0de1, null, 0);
+      assert.equal(budgets.webgl.liveBytes(), withMsaa, "detaching DEPTH alone must keep shared MSAA retainer billed");
+
+      // Re-allocating tex to 32 MiB while STENCIL_ATTACHMENT is still 4x MSAA (128 MiB > 64 MiB single cap) must throw!
+      assert.throws(
+        () => gl.texStorage3D(TEXTURE_2D_ARRAY, 1, DEPTH24_STENCIL8, 2048, 2048, 2),
+        /implicit multiview MSAA allocation.*exceeds per-buffer limit/i,
+      );
+
+      // Detaching STENCIL_ATTACHMENT too releases the MSAA retainer cleanly.
+      gl.framebufferTexture2D(FRAMEBUFFER, STENCIL_ATTACHMENT, 0x0de1, null, 0);
+      assert.equal(budgets.webgl.liveBytes(), baseBytes, "detaching both DEPTH and STENCIL must release MSAA retainer");
+
+      // (b) Canvas2D clip() + beginPath() retains clipped SkPath budget until restore() / reset() / canvas resize.
+      const cv = new FakeCanvas(1, 1);
+      const ctx = cv.getContext("2d");
+      ctx.save();
+      for (let i = 0; i < 60_000; i++) ctx.roundRect(0, 0, 1, 1, 0); // 540k segments
+      ctx.clip();
+      ctx.beginPath();
+      const liveAfterBeginPath = budgets.graphics.liveBytes();
+      assert.ok(liveAfterBeginPath >= 540_000 * 24, "beginPath() must not refund clipped SkPath segments");
+      // Second 540k clip exceeds MAX_PATH2D_SEGMENTS (1,000,000) and must throw.
+      for (let i = 0; i < 60_000; i++) ctx.roundRect(0, 0, 1, 1, 0);
+      assert.throws(() => ctx.clip(), /exceeds maximum retained clip path segments/i);
+      ctx.beginPath();
+      // restore() pops the saved clip frame and releases its retained charge.
+      ctx.restore();
+      assert.equal(budgets.graphics.liveBytes(), 4, "restore() must release popped clip frame charge");
+
+      // clip(Path2D) also bills and retains across Path2D release until reset() or canvas resize.
+      const p2d = new Path2D();
+      for (let i = 0; i < 60_000; i++) p2d.roundRect(0, 0, 1, 1, 0);
+      ctx.clip(p2d);
+      assert.throws(() => ctx.clip(p2d), /exceeds maximum retained clip path segments/i);
+      const beforeReset = budgets.graphics.liveBytes();
+      ctx.reset();
+      assert.ok(budgets.graphics.liveBytes() < beforeReset, "reset() must release clipped Path2D charge");
+
+      // Canvas resize resets 2D clip state cleanly.
+      ctx.clip(p2d);
+      const beforeResize = budgets.graphics.liveBytes();
+      cv.width = 1;
+      assert.ok(budgets.graphics.liveBytes() < beforeResize, "canvas.width resize must release clipped Path2D charge");
+      console.log("MULTIVIEW_CLIP_OK");
+    `;
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
+    assert.equal(run.status, 0, `Pass 65 graphics subprocess failed:\n${run.stderr}`);
+    assert.equal(run.stdout.trim(), "MULTIVIEW_CLIP_OK");
+  }
+});

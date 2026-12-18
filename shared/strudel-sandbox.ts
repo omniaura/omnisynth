@@ -950,8 +950,12 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
     }
   }
 
+  const frozenPlainSeen = new _WeakSet<object>();
   const deepFreezePlainObject = (obj: unknown, depth = 0): void => {
     if (!obj || typeof obj !== "object" || depth > 4) return;
+    if (obj === target || obj === scopeRec) return;
+    if (_ReflectApply(_WeakSetHas, frozenPlainSeen, [obj])) return;
+    _ReflectApply(_WeakSetAdd, frozenPlainSeen, [obj]);
     try {
       if (_ObjectIsFrozen(obj)) return;
     } catch {
@@ -962,8 +966,16 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
     const names = _ObjectGetOwnPropertyNames(obj);
     for (let i = 0; i < names.length; i++) {
       const d = _ObjectGetOwnPropertyDescriptor(obj, names[i]);
-      if (d && "value" in d && d.value && typeof d.value === "object") {
-        deepFreezePlainObject(d.value, depth + 1);
+      if (d && "value" in d) {
+        if (d.value && typeof d.value === "object") {
+          deepFreezePlainObject(d.value, depth + 1);
+        } else if (typeof d.value === "function") {
+          try {
+            if (_ObjectIsExtensible(d.value)) _ObjectPreventExtensions(d.value);
+          } catch {
+            /* ignore non-extensible function */
+          }
+        }
       }
     }
     try {
@@ -1062,6 +1074,11 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
               } catch {
                 /* ignore non-extensible or host function */
               }
+            } else if (desc.value && typeof desc.value === "object") {
+              // Deep-freeze plain objects/arrays exported into `strudelScope` (such as
+              // `plyWith`, `plyForEach`, `euclidLegato`, `euclidLegatoRot`) so Epoch 1
+              // cannot mutate them or attach persistent cross-epoch expandos.
+              deepFreezePlainObject(desc.value);
             }
             _ObjectDefineProperty(container, key, {
               configurable: false,
@@ -4956,24 +4973,119 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       /* ignore non-extensible or exotic host singleton */
     }
   };
+  const MAX_BASELINE_DOM_DEPTH = 64;
+  const MAX_BASELINE_DOM_NODES = 4096;
+  const sealedBaselineDomNodes = new _WeakSet<object>();
   const sealPersistentElement = (el: unknown): void => {
     if (!el || typeof el !== "object") return;
+    if (_ReflectApply(_WeakSetHas, sealedBaselineDomNodes, [el])) return;
+    _ReflectApply(_WeakSetAdd, sealedBaselineDomNodes, [el]);
     const rec = el as Record<string, unknown>;
     try { sealHostSingleton(rec.style); } catch { /* ignore */ }
     try { sealHostSingleton(rec.attributeStyleMap); } catch { /* ignore */ }
     try { sealHostSingleton(rec.classList); } catch { /* ignore */ }
     try { sealHostSingleton(rec.part); } catch { /* ignore */ }
     try { sealHostSingleton(rec.dataset); } catch { /* ignore */ }
-    try { sealHostSingleton(rec.attributes); } catch { /* ignore */ }
+    try {
+      const attrs = rec.attributes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+      if (attrs && typeof attrs === "object") {
+        const attrLen = typeof attrs.length === "number" && attrs.length > 0 ? attrs.length : 0;
+        for (let ai = 0; ai < attrLen; ai++) {
+          const attrNode = typeof attrs.item === "function" ? attrs.item(ai) : attrs[ai];
+          if (attrNode && typeof attrNode === "object") {
+            const attrProto = _ObjectGetPrototypeOf(attrNode) as object | null;
+            if (attrProto && attrProto !== objectProto) sealHostSingleton(attrProto);
+            sealHostSingleton(attrNode);
+          }
+        }
+        sealHostSingleton(attrs);
+      }
+    } catch { /* ignore */ }
     try { sealHostSingleton(rec.children); } catch { /* ignore */ }
     try { sealHostSingleton(rec.childNodes); } catch { /* ignore */ }
     sealHostSingleton(el);
+  };
+  let sealedDomCount = 0;
+  const sealBaselineDomSubtree = (root: unknown, depth = 0): void => {
+    if (!root || typeof root !== "object") return;
+    if (_ReflectApply(_WeakSetHas, sealedBaselineDomNodes, [root])) return;
+    if (depth > MAX_BASELINE_DOM_DEPTH || sealedDomCount >= MAX_BASELINE_DOM_NODES) {
+      throw new _Error("Baseline DOM exceeds sandbox sealing bounds.");
+    }
+    sealedDomCount++;
+    const rec = root as Record<string, unknown>;
+    let cn: { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+    try {
+      cn = rec.childNodes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+    } catch {
+      cn = undefined;
+    }
+    let children: unknown[] = [];
+    if (cn && typeof cn === "object" && typeof cn.length === "number" && cn.length > 0) {
+      const n = cn.length;
+      if (n > MAX_BASELINE_DOM_NODES - sealedDomCount) {
+        throw new _Error("Baseline DOM exceeds sandbox sealing bounds.");
+      }
+      try {
+        for (let ci = 0; ci < n; ci++) {
+          const c = typeof cn.item === "function" ? cn.item(ci) : cn[ci];
+          if (c && typeof c === "object") children[children.length] = c;
+        }
+      } catch {
+        children = [];
+      }
+    }
+    if (rec.nodeType === 1) {
+      sealPersistentElement(root);
+    } else {
+      _ReflectApply(_WeakSetAdd, sealedBaselineDomNodes, [root]);
+      sealHostSingleton(root);
+    }
+    for (let ci = 0; ci < children.length; ci++) {
+      sealBaselineDomSubtree(children[ci], depth + 1);
+    }
   };
   if (docObj && typeof docObj === "object") {
     const docRec = docObj as Record<string, unknown>;
     try { sealPersistentElement(docRec.documentElement); } catch { /* ignore */ }
     try { sealPersistentElement(docRec.head); } catch { /* ignore */ }
     try { sealPersistentElement(docRec.body); } catch { /* ignore */ }
+    // Recursively seal all baseline DOM nodes parsed from the frame HTML (e.g. `<script>`,
+    // `<title>`, baseline Text/Comment nodes, and `document.doctype`) so Epoch 1 cannot
+    // stash persistent cross-epoch expandos on surviving baseline nodes. Fails closed if
+    // baseline DOM depth/count bounds are exceeded.
+    try {
+      if (docRec.doctype && typeof docRec.doctype === "object") {
+        const dtProto = _ObjectGetPrototypeOf(docRec.doctype) as object | null;
+        if (dtProto && dtProto !== objectProto) sealHostSingleton(dtProto);
+        sealHostSingleton(docRec.doctype);
+      }
+    } catch { /* ignore */ }
+    const walkRoots = [docRec, docRec.head, docRec.body, docRec.documentElement];
+    for (let wi = 0; wi < walkRoots.length; wi++) {
+      const wr = walkRoots[wi] as { childNodes?: { length?: number; item?: (i: number) => unknown; [i: number]: unknown } } | undefined;
+      if (!wr || typeof wr !== "object") continue;
+      let cn: { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+      try {
+        cn = wr.childNodes;
+      } catch {
+        continue;
+      }
+      if (!cn || typeof cn !== "object" || typeof cn.length !== "number") continue;
+      const n = cn.length;
+      if (n > MAX_BASELINE_DOM_NODES - sealedDomCount) {
+        throw new _Error("Baseline DOM exceeds sandbox sealing bounds.");
+      }
+      for (let ci = 0; ci < n; ci++) {
+        let c: unknown;
+        try {
+          c = typeof cn.item === "function" ? cn.item(ci) : cn[ci];
+        } catch {
+          continue;
+        }
+        if (c && typeof c === "object") sealBaselineDomSubtree(c, 1);
+      }
+    }
     try { sealHostSingleton(docRec.implementation); } catch { /* ignore */ }
     try {
       const tl = docRec.timeline;
@@ -4998,7 +5110,20 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
         }
       }
     } catch { /* ignore */ }
-    for (const collKey of ["scripts", "links", "images", "forms", "embeds", "plugins", "all"] as const) {
+    for (const collKey of [
+      "children",
+      "childNodes",
+      "scripts",
+      "links",
+      "images",
+      "forms",
+      "embeds",
+      "plugins",
+      "all",
+      "featurePolicy",
+      "permissionsPolicy",
+      "fragmentDirective",
+    ] as const) {
       try {
         const coll = docRec[collKey];
         if (coll !== null && coll !== undefined) {
@@ -5104,7 +5229,14 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     lockHostSingletonGlobal("navigator");
     lockHostSingletonGlobal("clientInformation");
     const navRec = navObj as Record<string, unknown>;
-    for (const navSubKey of ["connection", "plugins", "mimeTypes", "userActivation", "scheduling"] as const) {
+    for (const navSubKey of [
+      "connection",
+      "plugins",
+      "mimeTypes",
+      "userActivation",
+      "scheduling",
+      "windowControlsOverlay",
+    ] as const) {
       try {
         const sub = navRec[navSubKey];
         if (sub && typeof sub === "object") {

@@ -6259,6 +6259,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return { colorBpp, webglBpp, webglToken: _ObjectCreate(null) as object, antialias, depthOrStencil };
   };
 
+  const canvas2dCtx = new _WeakMap<object, object>();
+  let onCanvas2dReset: ((ctx: object) => void) | undefined;
+
   const prepareCanvasBackingUpdate = (
     canvas: object,
     w: number,
@@ -6326,6 +6329,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         try {
           _ReflectApply(origSet, this, [clamped]);
           update.commit();
+          // Per HTML spec, assigning `canvas.width`/`height` resets any bound 2D context's
+          // current path and clip stack; release their tracked charges when the resize succeeds.
+          const ctx2d = _ReflectApply(_WeakMapGet, canvas2dCtx, [this]) as object | undefined;
+          if (ctx2d && onCanvas2dReset) onCanvas2dReset(ctx2d);
         } catch (err) {
           update.rollback();
           throw err;
@@ -6399,6 +6406,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               if (nextInfo.webglToken && typeof ctx === "object") {
                 _ReflectApply(_WeakMapSet, drawingBufferTokens, [ctx as object, nextInfo.webglToken]);
                 _ReflectApply(_WeakMapSet, drawingBufferMeta, [ctx as object, nextInfo]);
+              } else if (ctx && typeof ctx === "object" && (_ReflectApply(_StringToLowerCase, contextId, []) as string) === "2d") {
+                _ReflectApply(_WeakMapSet, canvas2dCtx, [this, ctx as object]);
               }
               update.commit();
             } else {
@@ -6528,6 +6537,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               if (nextInfo.webglToken && typeof ctx === "object") {
                 _ReflectApply(_WeakMapSet, drawingBufferTokens, [ctx as object, nextInfo.webglToken]);
                 _ReflectApply(_WeakMapSet, drawingBufferMeta, [ctx as object, nextInfo]);
+              } else if (ctx && typeof ctx === "object" && (_ReflectApply(_StringToLowerCase, contextId, []) as string) === "2d") {
+                _ReflectApply(_WeakMapSet, canvas2dCtx, [this, ctx as object]);
               }
               update.commit();
             } else {
@@ -11641,6 +11652,35 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     ["roundRect", 9],
   ];
 
+  const trackedPath2Ds = new _WeakSet<object>();
+  let isNativePath2DObject = (_v: unknown): _v is Path2D => false;
+  type CanvasClipState = { retainer: object; stack: number[]; totalSegs: number };
+  const ctxClipStates = new _WeakMap<object, CanvasClipState>();
+  const MAX_CANVAS_CLIP_STACK_DEPTH = 4096;
+  const getCtxClipState = (ctx: object): CanvasClipState => {
+    let st = _ReflectApply(_WeakMapGet, ctxClipStates, [ctx]) as CanvasClipState | undefined;
+    if (!st) {
+      const stack: number[] = [];
+      pushArr(stack, 0);
+      st = { retainer: _ObjectCreate(null) as object, stack, totalSegs: 0 };
+      _ReflectApply(_WeakMapSet, ctxClipStates, [ctx, st]);
+    }
+    return st;
+  };
+  const resetCtxClipState = (ctx: object): void => {
+    const st = _ReflectApply(_WeakMapGet, ctxClipStates, [ctx]) as CanvasClipState | undefined;
+    if (!st) return;
+    graphicsBudget.releaseObject(st.retainer);
+    st.stack.length = 0;
+    pushArr(st.stack, 0);
+    st.totalSegs = 0;
+  };
+  onCanvas2dReset = (ctx: object): void => {
+    _ReflectApply(_WeakMapSet, pathSegmentCounts, [ctx, 0]);
+    graphicsBudget.releaseObject(ctx);
+    resetCtxClipState(ctx);
+  };
+
   const wrapPathBuilderMethods = (proto: object | undefined, labelPrefix: string, isCanvas2D: boolean) => {
     if (!proto) return;
     if (isCanvas2D) {
@@ -11658,6 +11698,134 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               graphicsBudget.releaseObject(this);
             }
             return r;
+          },
+        });
+      }
+      // Track `clip()` / `save()` / `restore()` / `reset()` because Blink's `ClipList` retains
+      // clipped `SkPath` objects across `beginPath()` and `Path2D` GC until `restore()`/`reset()`.
+      const clipDesc = _ObjectGetOwnPropertyDescriptor(proto, "clip");
+      if (clipDesc && typeof clipDesc.value === "function" && clipDesc.configurable !== false) {
+        const origClip = clipDesc.value as (...args: unknown[]) => void;
+        _ObjectDefineProperty(proto, "clip", {
+          configurable: false,
+          writable: false,
+          enumerable: clipDesc.enumerable ?? true,
+          value(this: unknown) {
+            if (!this || typeof this !== "object") {
+              return _ReflectApply(origClip, this, arguments);
+            }
+            const argc = arguments.length;
+            const arg0 = argc >= 1 ? arguments[0] : undefined;
+            const isPath2dArg =
+              arg0 !== null &&
+              arg0 !== undefined &&
+              typeof arg0 === "object" &&
+              (_ReflectApply(_WeakSetHas, trackedPath2Ds, [arg0]) || isNativePath2DObject(arg0));
+            const fwd: unknown[] = [];
+            if (isPath2dArg) {
+              fwd[0] = arg0;
+              if (argc >= 2 && arguments[1] !== undefined) {
+                fwd[1] = _String(arguments[1]);
+              }
+            } else if (argc >= 1 && arg0 !== undefined) {
+              fwd[0] = _String(arg0);
+            }
+            const segCost = isPath2dArg
+              ? _ReflectApply(_WeakSetHas, trackedPath2Ds, [arg0 as object])
+                ? _MathMax(1, (_ReflectApply(_WeakMapGet, pathSegmentCounts, [arg0 as object]) as number | undefined) ?? 1)
+                : MAX_PATH2D_SEGMENTS
+              : _MathMax(1, (_ReflectApply(_WeakMapGet, pathSegmentCounts, [this]) as number | undefined) ?? 0);
+            const st = getCtxClipState(this);
+            const nextTotal = st.totalSegs + segCost;
+            if (!_isFinite(nextTotal) || nextTotal > MAX_PATH2D_SEGMENTS) {
+              throw new _RangeError(
+                `${labelPrefix}.clip exceeds maximum retained clip path segments (${MAX_PATH2D_SEGMENTS}).`,
+              );
+            }
+            const nextBytes = pathBudgetBlocks(nextTotal);
+            const update = graphicsBudget.prepareObjectUpdate(st.retainer, nextBytes, `${labelPrefix}.clip`);
+            try {
+              const res = _ReflectApply(origClip, this, fwd);
+              update.commit();
+              st.stack[st.stack.length - 1] = (st.stack[st.stack.length - 1] ?? 0) + segCost;
+              st.totalSegs = nextTotal;
+              return res;
+            } catch (err) {
+              update.rollback();
+              throw err;
+            }
+          },
+        });
+      }
+      const saveDesc = _ObjectGetOwnPropertyDescriptor(proto, "save");
+      if (saveDesc && typeof saveDesc.value === "function" && saveDesc.configurable !== false) {
+        const origSave = saveDesc.value as () => void;
+        _ObjectDefineProperty(proto, "save", {
+          configurable: false,
+          writable: false,
+          enumerable: saveDesc.enumerable ?? true,
+          value(this: unknown) {
+            if (!this || typeof this !== "object") {
+              return _ReflectApply(origSave, this, arguments);
+            }
+            const st = getCtxClipState(this);
+            if (st.stack.length >= MAX_CANVAS_CLIP_STACK_DEPTH) {
+              throw new _RangeError(
+                `${labelPrefix}.save exceeds maximum state stack depth (${MAX_CANVAS_CLIP_STACK_DEPTH}).`,
+              );
+            }
+            const res = _ReflectApply(origSave, this, []);
+            pushArr(st.stack, 0);
+            return res;
+          },
+        });
+      }
+      const restoreDesc = _ObjectGetOwnPropertyDescriptor(proto, "restore");
+      if (restoreDesc && typeof restoreDesc.value === "function" && restoreDesc.configurable !== false) {
+        const origRestore = restoreDesc.value as () => void;
+        _ObjectDefineProperty(proto, "restore", {
+          configurable: false,
+          writable: false,
+          enumerable: restoreDesc.enumerable ?? true,
+          value(this: unknown) {
+            const res = _ReflectApply(origRestore, this, []);
+            if (this && typeof this === "object") {
+              const st = _ReflectApply(_WeakMapGet, ctxClipStates, [this]) as CanvasClipState | undefined;
+              if (st && st.stack.length > 1) {
+                const popped = st.stack[st.stack.length - 1] ?? 0;
+                st.stack.length -= 1;
+                st.totalSegs = _MathMax(0, st.totalSegs - popped);
+                if (st.totalSegs === 0) {
+                  graphicsBudget.releaseObject(st.retainer);
+                } else {
+                  const shrink = graphicsBudget.prepareObjectUpdate(
+                    st.retainer,
+                    pathBudgetBlocks(st.totalSegs),
+                    `${labelPrefix}.restore`,
+                  );
+                  shrink.commit();
+                }
+              }
+            }
+            return res;
+          },
+        });
+      }
+      const resetDesc = _ObjectGetOwnPropertyDescriptor(proto, "reset");
+      if (resetDesc && typeof resetDesc.value === "function" && resetDesc.configurable !== false) {
+        const origReset = resetDesc.value as () => void;
+        _ObjectDefineProperty(proto, "reset", {
+          configurable: false,
+          writable: false,
+          enumerable: resetDesc.enumerable ?? true,
+          value(this: unknown) {
+            const res = _ReflectApply(origReset, this, []);
+            if (this && typeof this === "object") {
+              _ReflectApply(_WeakMapSet, pathSegmentCounts, [this, 0]);
+              graphicsBudget.releaseObject(this);
+              resetCtxClipState(this);
+            }
+            return res;
           },
         });
       }
@@ -11695,14 +11863,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
   const NativePath2D = typeof Path2D === "function" ? Path2D : undefined;
   if (NativePath2D) {
-    const trackedPath2Ds = new _WeakSet<object>();
     const apDesc = _ObjectGetOwnPropertyDescriptor(NativePath2D.prototype, "addPath");
     const origAddPathFn =
       apDesc && typeof apDesc.value === "function"
         ? (apDesc.value as (path: Path2D, transform?: DOMMatrix2DInit) => void)
         : undefined;
     const emptyNativePath2D = new NativePath2D();
-    const isNativePath2DObject = (v: unknown): v is Path2D => {
+    isNativePath2DObject = (v: unknown): v is Path2D => {
       if (!v || typeof v !== "object") return false;
       if (v instanceof NativePath2D) return true;
       if (origAddPathFn) {
@@ -12150,7 +12317,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     releaseIfDeletedAndUnretained(res);
   };
 
-  const setContainerSlot = (container: object | null, slotKey: string, nextRes: object | null): void => {
+  const setContainerSlot = (
+    container: object | null,
+    slotKey: string,
+    nextRes: object | null,
+    allowDeleted = false,
+  ): void => {
     if (!container) return;
     let slots = _ReflectApply(_WeakMapGet, containerSlots, [container]) as Map<string, object> | undefined;
     if (slots) {
@@ -12171,7 +12343,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (!stillInContainer) detachResourceFromContainer(container, prevRes);
       }
     }
-    if (nextRes && !_ReflectApply(_WeakSetHas, deletedResources, [nextRes])) {
+    if (nextRes && (allowDeleted || !_ReflectApply(_WeakSetHas, deletedResources, [nextRes]))) {
       if (!slots) {
         slots = new _Map<string, object>();
         _ReflectApply(_WeakMapSet, containerSlots, [container, slots]);
@@ -12251,7 +12423,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       }
       _ReflectApply(_SetAdd, refs, [fbRef]);
     }
-    setContainerSlot(fb, slotKey, entry.retainer);
+    setContainerSlot(fb, slotKey, entry.retainer, true);
     // Mark synthetic MSAA retainer deleted AFTER attaching to the FBO slot so
     // replacing the attachment or deleting the FBO immediately releases its VRAM.
     _ReflectApply(_WeakSetAdd, deletedResources, [entry.retainer]);
@@ -12331,6 +12503,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     // `tex` so attaching a 0-byte / small texture before allocating storage cannot bypass per-buffer
     // or aggregate WebGL VRAM limits.
     const pendingMsaaEntries: Array<{ retainer: object; nextBytes: number }> = [];
+    const seenMsaaRetainers = new _Set<object>();
     const msaaRefs = _ReflectApply(_WeakMapGet, texMsaaFbos, [tex]) as Set<WeakRef<object>> | undefined;
     if (msaaRefs && _WeakRefDeref) {
       const staleRefs: WeakRef<object>[] = [];
@@ -12363,7 +12536,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               `${label} implicit multiview MSAA allocation (${nextMsaaBytes} bytes) exceeds per-buffer limit.`,
             );
           }
-          pushArr(pendingMsaaEntries, { retainer: entry.retainer, nextBytes: nextMsaaBytes });
+          // Deduplicate shared retainers (e.g. DEPTH_STENCIL_ATTACHMENT tracked on both
+          // DEPTH_ATTACHMENT and STENCIL_ATTACHMENT slots) so we bill each retainer once.
+          if (!_ReflectApply(_SetHas, seenMsaaRetainers, [entry.retainer])) {
+            _ReflectApply(_SetAdd, seenMsaaRetainers, [entry.retainer]);
+            pushArr(pendingMsaaEntries, { retainer: entry.retainer, nextBytes: nextMsaaBytes });
+          }
         }
         if (!stillHasTex) pushArr(staleRefs, ref);
       }
@@ -13796,20 +13974,39 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                                   /* ignore detach failure */
                                 }
                                 const afterDetach = readActualFbAttachment(ownerCtx, fbTarget, queryAtt);
-                                if (afterDetach === null) {
+                                const afterDetachStencil =
+                                  attachment === 0x821a ? readActualFbAttachment(ownerCtx, fbTarget, 0x8d20) : null;
+                                if (afterDetach === null && afterDetachStencil === null) {
                                   webglBudget.releaseObject(msaaRetainer!);
                                   setContainerSlot(fb, `fbo:${queryAtt}`, null);
                                   clearFboMsaaSlot(fb, `fbo:msaa:${queryAtt}`);
                                   if (attachment === 0x821a) {
-                                    setContainerSlot(fb, `fbo:${0x8d20}`, readActualFbAttachment(ownerCtx, fbTarget, 0x8d20));
+                                    setContainerSlot(fb, `fbo:${0x8d20}`, null);
                                     clearFboMsaaSlot(fb, `fbo:msaa:${0x8d20}`);
                                   }
                                 } else {
-                                  setFboMsaaSlot(fb, `fbo:msaa:${queryAtt}`, {
-                                    tex: afterDetach,
-                                    samples: resolvedSamples,
-                                    retainer: msaaRetainer!,
-                                  });
+                                  if (afterDetach !== null) {
+                                    setFboMsaaSlot(fb, `fbo:msaa:${queryAtt}`, {
+                                      tex: afterDetach,
+                                      samples: resolvedSamples,
+                                      retainer: msaaRetainer!,
+                                    });
+                                  } else {
+                                    setContainerSlot(fb, `fbo:${queryAtt}`, null);
+                                    clearFboMsaaSlot(fb, `fbo:msaa:${queryAtt}`);
+                                  }
+                                  if (attachment === 0x821a) {
+                                    if (afterDetachStencil !== null) {
+                                      setFboMsaaSlot(fb, `fbo:msaa:${0x8d20}`, {
+                                        tex: afterDetachStencil,
+                                        samples: resolvedSamples,
+                                        retainer: msaaRetainer!,
+                                      });
+                                    } else {
+                                      setContainerSlot(fb, `fbo:${0x8d20}`, null);
+                                      clearFboMsaaSlot(fb, `fbo:msaa:${0x8d20}`);
+                                    }
+                                  }
                                 }
                                 throw limitErr;
                               };
@@ -13841,7 +14038,16 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                             });
                             if (attachment === 0x821a) {
                               const nextStencil = readActualFbAttachment(ownerCtx, fbTarget, 0x8d20);
-                              if (
+                              if (nextStencil === attached) {
+                                // Track the shared MSAA retainer on STENCIL_ATTACHMENT too so
+                                // detaching DEPTH_ATTACHMENT alone cannot release the live
+                                // multisampled stencil attachment or bypass resize re-billing.
+                                setFboMsaaSlot(fb, `fbo:msaa:${0x8d20}`, {
+                                  tex: attached,
+                                  samples: resolvedSamples,
+                                  retainer: msaaRetainer,
+                                });
+                              } else if (
                                 nextStencil !== preStencilAttached ||
                                 nextStencil === null ||
                                 readActualFbAttachmentSamples(ownerCtx, fbTarget, 0x8d20) === 0

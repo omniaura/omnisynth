@@ -77,6 +77,7 @@ const _WeakSet = WeakSet;
 const _WeakSetAdd = WeakSet.prototype.add;
 const _WeakSetHas = WeakSet.prototype.has;
 const _ArrayIsArray = Array.isArray;
+const _MathFloor = Math.floor;
 const _Promise = Promise;
 const _PromiseThen = Promise.prototype.then;
 
@@ -3934,13 +3935,34 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     }
     if (doc) {
       try {
+        const scrubAdoptedExpandos = (sheetsObj: unknown): void => {
+          if (!sheetsObj || typeof sheetsObj !== "object") return;
+          const keys = _ReflectOwnKeys(sheetsObj);
+          for (let ki = 0; ki < keys.length; ki++) {
+            const k = keys[ki];
+            if (k === "length") continue;
+            if (typeof k === "string") {
+              const n = _Number(k);
+              if (n >= 0 && n <= 0xfffffffe && _MathFloor(n) === n && _String(n) === k) continue;
+            }
+            try {
+              _ReflectDeleteProperty(sheetsObj, k);
+            } catch {
+              /* ignore non-configurable key */
+            }
+          }
+        };
         if (typeof docAdoptedSheetsGet === "function" && typeof docAdoptedSheetsSet === "function") {
           const sheets = _ReflectApply(docAdoptedSheetsGet, doc, []);
           if (_ArrayIsArray(sheets) && sheets.length > 0) {
             _ReflectApply(docAdoptedSheetsSet, doc, [[]]);
           }
-        } else if ("adoptedStyleSheets" in doc && _ArrayIsArray(doc.adoptedStyleSheets) && doc.adoptedStyleSheets.length > 0) {
-          doc.adoptedStyleSheets = [];
+          scrubAdoptedExpandos(sheets);
+        } else if ("adoptedStyleSheets" in doc && _ArrayIsArray(doc.adoptedStyleSheets)) {
+          if (doc.adoptedStyleSheets.length > 0) {
+            doc.adoptedStyleSheets = [];
+          }
+          scrubAdoptedExpandos(doc.adoptedStyleSheets);
         }
       } catch {
         /* ignore non-writable adoptedStyleSheets */
@@ -4887,6 +4909,126 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
   // `Object.preventExtensions` yet still permits defining Symbol properties unless guarded here.
   const blockedGlobalProtos = new _Set<object>();
   const initialBlockedProtoKeys = new _Map<object, Set<PropertyKey>>();
+  // Also track persistent Blink legacy platform objects (HTMLCollection, NodeList, NamedNodeMap,
+  // DOMTokenList, CSSStyleDeclaration, StyleSheetList, ObservableArray `adoptedStyleSheets`,
+  // PluginArray, MimeTypeArray, HTMLAllCollection) that reject `Object.preventExtensions()` per
+  // WebIDL §3.9.4 so untrusted code cannot pin non-configurable expandos or persist expandos
+  // across epochs.
+  const guardedHostCollections = new _Set<object>();
+  const initialHostCollectionKeys = new _Map<object, Set<PropertyKey>>();
+  const isCanonicalArrayIndex = (k: PropertyKey): boolean => {
+    if (typeof k !== "string") return false;
+    const n = _Number(k);
+    return n >= 0 && n <= 0xfffffffe && _MathFloor(n) === n && _String(n) === k;
+  };
+  const recordHostCollection = (obj: unknown): void => {
+    if (!obj || typeof obj !== "object") return;
+    if (obj === target || obj === targetObjectProto || obj === _ObjectProto) return;
+    try {
+      if (!_ObjectIsExtensible(obj)) return;
+    } catch {
+      return;
+    }
+    if (_ReflectApply(_SetHas, guardedHostCollections, [obj as object])) return;
+    _ReflectApply(_SetAdd, guardedHostCollections, [obj as object]);
+    const keySet = new _Set<PropertyKey>();
+    try {
+      const keys = _ReflectOwnKeys(obj);
+      for (let i = 0; i < keys.length; i++) {
+        _ReflectApply(_SetAdd, keySet, [keys[i]]);
+      }
+    } catch {
+      /* ignore */
+    }
+    _ReflectApply(_MapSet, initialHostCollectionKeys, [obj as object, keySet]);
+  };
+  const snapshotGuardedHostCollections = () => {
+    const doc = target.document as Record<string, unknown> | undefined;
+    if (doc && typeof doc === "object") {
+      for (const k of [
+        "children",
+        "childNodes",
+        "scripts",
+        "links",
+        "images",
+        "forms",
+        "embeds",
+        "plugins",
+        "all",
+        "styleSheets",
+        "adoptedStyleSheets",
+      ] as const) {
+        try {
+          recordHostCollection(doc[k]);
+        } catch {
+          /* ignore */
+        }
+      }
+      const MAX_HOST_DOM_DEPTH = 64;
+      const MAX_HOST_DOM_NODES = 4096;
+      const seenEls = new _WeakSet<object>();
+      let count = 0;
+      const walkEl = (node: unknown, depth: number): void => {
+        if (!node || typeof node !== "object") return;
+        if (_ReflectApply(_WeakSetHas, seenEls, [node as object])) return;
+        if (depth > MAX_HOST_DOM_DEPTH || count >= MAX_HOST_DOM_NODES) {
+          throw new _Error(`Baseline DOM exceeds host-collection guard bounds in ${label}.`);
+        }
+        _ReflectApply(_WeakSetAdd, seenEls, [node as object]);
+        count++;
+        const rec = node as Record<string, unknown>;
+        for (const ek of ["children", "childNodes", "attributes", "classList", "part", "style", "attributeStyleMap"] as const) {
+          try {
+            recordHostCollection(rec[ek]);
+          } catch {
+            /* ignore */
+          }
+        }
+        let cn: { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+        try {
+          cn = rec.childNodes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+        } catch {
+          return;
+        }
+        if (cn && typeof cn === "object" && typeof cn.length === "number" && cn.length > 0) {
+          const n = cn.length;
+          if (n > MAX_HOST_DOM_NODES) {
+            throw new _Error(`Baseline DOM exceeds host-collection guard bounds in ${label}.`);
+          }
+          for (let ci = 0; ci < n; ci++) {
+            let child: unknown;
+            try {
+              child = typeof cn.item === "function" ? cn.item(ci) : cn[ci];
+            } catch {
+              continue;
+            }
+            if (child && typeof child === "object" && (child as Record<string, unknown>).nodeType === 1) {
+              walkEl(child, depth + 1);
+            }
+          }
+        }
+      };
+      for (const rootKey of ["documentElement", "head", "body"] as const) {
+        let rootNode: unknown;
+        try {
+          rootNode = doc[rootKey];
+        } catch {
+          continue;
+        }
+        walkEl(rootNode, 0);
+      }
+    }
+    const nav = target.navigator as Record<string, unknown> | undefined;
+    if (nav && typeof nav === "object") {
+      for (const nk of ["plugins", "mimeTypes"] as const) {
+        try {
+          recordHostCollection(nav[nk]);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  };
   const snapshotBlockedProtos = () => {
     let curProto = _ObjectGetPrototypeOf(target) as object | null;
     let depth = 0;
@@ -4907,6 +5049,7 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
       _ReflectApply(_MapSet, initialBlockedProtoKeys, [curProto, keySet]);
       curProto = _ObjectGetPrototypeOf(curProto) as object | null;
     }
+    snapshotGuardedHostCollections();
   };
   snapshotBlockedProtos();
 
@@ -4927,7 +5070,8 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
     return keys[0];
   };
 
-  const snapshotSafeGlobalDescriptor = (
+  const snapshotSafeTargetDescriptor = (
+    hostObj: object,
     key: PropertyKey,
     rawDesc: unknown,
   ): { ok: true; desc: PropertyDescriptor } | { ok: false } => {
@@ -4943,7 +5087,7 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
     if ("writable" in src) snap.writable = Boolean(src.writable);
     if ("get" in src) snap.get = src.get as PropertyDescriptor["get"];
     if ("set" in src) snap.set = src.set as PropertyDescriptor["set"];
-    const existing = _ObjectGetOwnPropertyDescriptor(target, key);
+    const existing = _ObjectGetOwnPropertyDescriptor(hostObj, key);
     if (existing === undefined) {
       if (snap.configurable !== true) return { ok: false };
     } else {
@@ -4955,6 +5099,9 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
     }
     return { ok: true, desc: snap };
   };
+
+  const isGuardedHostCollection = (obj: unknown): boolean =>
+    Boolean(obj && typeof obj === "object" && _ReflectApply(_SetHas, guardedHostCollections, [obj as object]));
 
   const isBlockedProtoTarget = (obj: unknown): boolean => {
     if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return false;
@@ -4988,11 +5135,15 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
         if (isBlockedProtoTarget(obj)) {
           throw new _TypeError(`Defining properties on global prototypes is disabled in ${label}.`);
         }
-        if (obj === target) {
+        if (obj === target || isGuardedHostCollection(obj)) {
           const key = toPropertyKeyOnce(prop);
-          const check = snapshotSafeGlobalDescriptor(key, descriptor);
+          const check = snapshotSafeTargetDescriptor(obj as object, key, descriptor);
           if (!check.ok) {
-            throw new _TypeError(`Defining non-configurable properties on globalThis is disabled in ${label}.`);
+            throw new _TypeError(
+              obj === target
+                ? `Defining non-configurable properties on globalThis is disabled in ${label}.`
+                : `Defining non-configurable properties on host singletons is disabled in ${label}.`,
+            );
           }
           return _ReflectApply(origDefineProperty, targetObject, [obj, key, check.desc]);
         }
@@ -5009,16 +5160,20 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
         if (isBlockedProtoTarget(obj)) {
           throw new _TypeError(`Defining properties on global prototypes is disabled in ${label}.`);
         }
-        if (obj === target && props != null && (typeof props === "object" || typeof props === "function")) {
+        if ((obj === target || isGuardedHostCollection(obj)) && props != null && (typeof props === "object" || typeof props === "function")) {
           const safeMap = _ObjectCreate(null) as PropertyDescriptorMap;
           const keys = _ReflectOwnKeys(props);
           for (let i = 0; i < keys.length; i++) {
             const k = keys[i];
             const pd = _ObjectGetOwnPropertyDescriptor(props, k);
             if (!pd || !pd.enumerable) continue;
-            const check = snapshotSafeGlobalDescriptor(k, (props as Record<PropertyKey, unknown>)[k]);
+            const check = snapshotSafeTargetDescriptor(obj as object, k, (props as Record<PropertyKey, unknown>)[k]);
             if (!check.ok) {
-              throw new _TypeError(`Defining non-configurable properties on globalThis is disabled in ${label}.`);
+              throw new _TypeError(
+                obj === target
+                  ? `Defining non-configurable properties on globalThis is disabled in ${label}.`
+                  : `Defining non-configurable properties on host singletons is disabled in ${label}.`,
+              );
             }
             _ObjectDefineProperty(safeMap, k, {
               value: check.desc,
@@ -5040,9 +5195,9 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
     function defineProperty(obj: object, prop: PropertyKey, descriptor: PropertyDescriptor) {
       if (enabled) {
         if (isBlockedProtoTarget(obj)) return false;
-        if (obj === target) {
+        if (obj === target || isGuardedHostCollection(obj)) {
           const key = toPropertyKeyOnce(prop);
-          const check = snapshotSafeGlobalDescriptor(key, descriptor);
+          const check = snapshotSafeTargetDescriptor(obj, key, descriptor);
           if (!check.ok) return false;
           return _ReflectApply(origReflectDefineProperty, targetReflect, [obj, key, check.desc]);
         }
@@ -5137,7 +5292,7 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
     const origRevocable = targetProxy.revocable;
     if (typeof origRevocable === "function") {
       wrapMethod(targetProxy, "revocable", function revocable(pTarget: object, handler: ProxyHandler<object>) {
-        if (enabled && (pTarget === target || isBlockedProtoTarget(pTarget))) {
+        if (enabled && (pTarget === target || isBlockedProtoTarget(pTarget) || isGuardedHostCollection(pTarget))) {
           throw new _TypeError(`Creating a Proxy around globalThis or its prototypes is disabled in ${label}.`);
         }
         return _ReflectApply(origRevocable, targetProxy, [pTarget, handler]);
@@ -5146,7 +5301,7 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
     const guardedProxy: typeof Proxy = new _Proxy(targetProxy, {
       construct(ctor, argArray, newTarget): object {
         const pTarget = argArray[0];
-        if (enabled && (pTarget === target || isBlockedProtoTarget(pTarget))) {
+        if (enabled && (pTarget === target || isBlockedProtoTarget(pTarget) || isGuardedHostCollection(pTarget))) {
           throw new _TypeError(`Creating a Proxy around globalThis or its prototypes is disabled in ${label}.`);
         }
         return _ReflectConstruct(ctor, argArray, newTarget === guardedProxy ? ctor : newTarget) as object;
@@ -5179,6 +5334,28 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
             if (baseline && (_ReflectApply(_SetHas, baseline, [k]) as boolean)) continue;
             try {
               _ReflectDeleteProperty(proto, k);
+            } catch {
+              /* ignore non-configurable host properties */
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      const collIter = _ReflectApply(_SetValues, guardedHostCollections, []) as IterableIterator<object>;
+      for (;;) {
+        const step = _ReflectApply(_SetIterNext, collIter, []) as IteratorResult<object>;
+        if (step.done) break;
+        const coll = step.value;
+        const baseline = _ReflectApply(_MapGet, initialHostCollectionKeys, [coll]) as Set<PropertyKey> | undefined;
+        try {
+          const keys = _ReflectOwnKeys(coll);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            if (isCanonicalArrayIndex(k)) continue;
+            if (baseline && (_ReflectApply(_SetHas, baseline, [k]) as boolean)) continue;
+            try {
+              _ReflectDeleteProperty(coll, k);
             } catch {
               /* ignore non-configurable host properties */
             }

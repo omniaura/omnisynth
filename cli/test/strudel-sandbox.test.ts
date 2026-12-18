@@ -3837,3 +3837,205 @@ test("Pass 64: dynamic import() guard across direct/eval/Function/AsyncFunction/
     assert.match(src, /assertNoDynamicImport\(/, `${rel} must call assertNoDynamicImport()`);
   }
 });
+
+test("Pass 65: reparents derived Function constructors, blocks await/sloppy-let dynamic import() bypasses, and seals Strudel scope objects & baseline DOM singletons", async () => {
+  const vm = await import("node:vm");
+  const { assertNoDynamicImport, installDynamicImportGuard } = await import("../../shared/worklet-guard.ts");
+  const { lockdownStrudelScope, lockSandboxBuiltins } = await import("../../shared/strudel-sandbox.ts");
+  const { installScopedEventListeners } = await import("../../shared/frame-sandbox.ts");
+
+  // 1. Object.getPrototypeOf() on AsyncFunction / GeneratorFunction / AsyncGeneratorFunction must
+  //    return the guarded Function proxy (never the raw native %Function% intrinsic).
+  const realm = vm.createContext({});
+  const realmGlobal = vm.runInContext("globalThis", realm) as Record<string, unknown>;
+  installDynamicImportGuard({ target: realmGlobal, label: "p65-realm" });
+  lockSandboxBuiltins({ target: realmGlobal });
+
+  const protoChecks = vm.runInContext(
+    `
+    const res = {};
+    const derivedCtors = {
+      asyncFn: (async () => {}).constructor,
+      genFn: (function* () {}).constructor,
+      asyncGenFn: (async function* () {}).constructor,
+    };
+    for (const [name, ctor] of Object.entries(derivedCtors)) {
+      const parent = Object.getPrototypeOf(ctor);
+      res[name + "IsGuarded"] = parent === Function;
+      let blocked = false;
+      try {
+        parent('return import("data:text/javascript,")');
+      } catch (e) {
+        blocked = /Dynamic import\\(\\) is disabled/i.test(String(e));
+      }
+      res[name + "Blocked"] = blocked;
+    }
+    res;
+    `,
+    realm,
+  ) as Record<string, boolean>;
+  for (const [k, v] of Object.entries(protoChecks)) {
+    assert.equal(v, true, `Pass 65 derived Function [[Prototype]] check ${k} failed`);
+  }
+
+  // 2. assertNoDynamicImport blocks `await` + LineTerminator before `{}` / `function` / `class`
+  //    (non-async script ASI vs async expression) and sloppy-mode `let` identifier `varDeclState` bypasses.
+  const bypassCases = [
+    `var await = 1;\nawait\n{} /'/; import("data:text/javascript,"); //'`,
+    `var await = 1;\nawait\nfunction g() {} /'/; import("data:text/javascript,"); //'`,
+    `var await = 1;\nawait\nfunction* g() {} /'/; import("data:text/javascript,"); //'`,
+    `var await = 1;\nawait\nasync function g() {} /'/; import("data:text/javascript,"); //'`,
+    `var await = 1;\nawait\nclass C {} /'/; import("data:text/javascript,"); //'`,
+    `var await = 1;\nawait\nclass C extends Object {} /'/; import("data:text/javascript,"); //'`,
+    `async function f() { await\n{} / (import("data:text/javascript,"), 1) / 1; }`,
+    `var let = 1, x = 1;\n0 + let\nx\n/ (import("data:text/javascript,"), 1) / 1`,
+    `var let = 1, x = 1;\n!let\nx\n/ (import("data:text/javascript,"), 1) / 1`,
+    `var let = 1, x = 1;\nif (0)\nlet\nx\n/ (import("data:text/javascript,"), 1) / 1`,
+    `var let = 1, x = 1;\nwith (1)\nlet\nx\n/ (import("data:text/javascript,"), 1) / 1`,
+    `var let = 1, x = 1;\nL:\nlet\nx\n/ (import("data:text/javascript,"), 1) / 1`,
+  ];
+  for (const code of bypassCases) {
+    assert.throws(
+      () => assertNoDynamicImport(code, "p65"),
+      /Dynamic import\(\)/i,
+      `assertNoDynamicImport must reject: ${JSON.stringify(code)}`,
+    );
+  }
+  // Benign await / let snippets must still be allowed.
+  assert.doesNotThrow(() => assertNoDynamicImport("async function f() { return await\n{ a: 1 }; }", "p65"));
+  assert.doesNotThrow(() => assertNoDynamicImport("async function f() { return await\n{} / 2 / 3; }", "p65"));
+  assert.doesNotThrow(() => assertNoDynamicImport("let x\n/foo/g;", "p65"));
+
+  // 3. lockdownStrudelScope deep-freezes plain object exports (`plyWith`, `plyForEach`, `euclidLegato`, `euclidLegatoRot`).
+  const scopeObj: Record<string, unknown> = {
+    plyWith: { plyWith: () => {}, plywith: () => {} },
+    plyForEach: { plyForEach: () => {}, plyforeach: () => {} },
+    euclidLegato: { euclidLegato: () => {} },
+    euclidLegatoRot: { euclidLegatoRot: () => {} },
+  };
+  const scopeTarget: Record<string, unknown> = { ...scopeObj, strudelScope: scopeObj };
+  lockdownStrudelScope({ target: scopeTarget, lockScopeGlobals: true });
+  for (const k of ["plyWith", "plyForEach", "euclidLegato", "euclidLegatoRot"] as const) {
+    const obj = scopeTarget[k] as Record<string, unknown>;
+    assert.equal(Object.isFrozen(obj), true, `${k} must be frozen`);
+    assert.throws(() => {
+      obj.crossEpoch = "leaked";
+    }, TypeError);
+    for (const nested of Object.values(obj)) {
+      if (typeof nested === "function") {
+        assert.equal(Object.isExtensible(nested), false, `${k} nested helper must be non-extensible`);
+      }
+    }
+  }
+
+  // 4. lockSandboxBuiltins seals baseline DOM nodes, Attr objects, document collections/sub-singletons,
+  //    and navigator.windowControlsOverlay; resetEpoch scrubs document.adoptedStyleSheets expandos.
+  const domRealm = vm.createContext({});
+  const domGlobal = vm.runInContext("globalThis", domRealm) as Record<string, unknown>;
+  const langAttr = { name: "lang", value: "en" };
+  const titleText = { nodeType: 3, data: "OmniSynth" };
+  const titleEl = { nodeType: 1, childNodes: [titleText], attributes: [] };
+  const scriptEl = { nodeType: 1, childNodes: [], attributes: [{ name: "type", value: "module" }] };
+  const headEl = { nodeType: 1, childNodes: [titleEl, scriptEl], attributes: [] };
+  const bodyEl = { nodeType: 1, childNodes: [], attributes: [] };
+  const docEl = { nodeType: 1, childNodes: [headEl, bodyEl], attributes: [langAttr] };
+  const doctypeNode = { nodeType: 10, name: "html" };
+  const adoptedSheets = [] as unknown as unknown[] & Record<string, unknown>;
+  const fakeDoc: Record<string, unknown> = {
+    doctype: doctypeNode,
+    documentElement: docEl,
+    head: headEl,
+    body: bodyEl,
+    children: [docEl],
+    childNodes: [doctypeNode, docEl],
+    scripts: [scriptEl],
+    featurePolicy: { features: () => [] },
+    permissionsPolicy: { features: () => [] },
+    fragmentDirective: {},
+    adoptedStyleSheets: adoptedSheets,
+  };
+  const fakeNav = { windowControlsOverlay: { visible: false } };
+  domGlobal.document = fakeDoc;
+  domGlobal.navigator = fakeNav;
+  lockSandboxBuiltins({ target: domGlobal });
+
+  assert.equal(Object.isExtensible(doctypeNode), false, "document.doctype must be sealed");
+  assert.equal(Object.isExtensible(scriptEl), false, "baseline <script> element must be sealed");
+  assert.equal(Object.isExtensible(titleEl), false, "baseline <title> element must be sealed");
+  assert.equal(Object.isExtensible(titleText), false, "baseline <title> Text node must be sealed");
+  assert.equal(Object.isExtensible(langAttr), false, "baseline Attr node must be sealed");
+  assert.equal(Object.isExtensible(fakeDoc.children), false, "document.children must be sealed");
+  assert.equal(Object.isExtensible(fakeDoc.childNodes), false, "document.childNodes must be sealed");
+  assert.equal(Object.isExtensible(fakeDoc.featurePolicy), false, "document.featurePolicy must be sealed");
+  assert.equal(Object.isExtensible(fakeDoc.permissionsPolicy), false, "document.permissionsPolicy must be sealed");
+  assert.equal(Object.isExtensible(fakeDoc.fragmentDirective), false, "document.fragmentDirective must be sealed");
+  assert.equal(Object.isExtensible(fakeNav.windowControlsOverlay), false, "navigator.windowControlsOverlay must be sealed");
+
+  const scoped = installScopedEventListeners({ target: domGlobal, label: "p65-dom" });
+  const sym = Symbol("leak");
+  adoptedSheets.crossEpoch = "persisted";
+  (adoptedSheets as unknown as Record<PropertyKey, unknown>)[sym] = 123;
+  scoped.resetEpoch();
+  assert.equal(adoptedSheets.crossEpoch, undefined, "adoptedStyleSheets string expando must be scrubbed on resetEpoch");
+  assert.equal((adoptedSheets as unknown as Record<PropertyKey, unknown>)[sym], undefined, "adoptedStyleSheets symbol expando must be scrubbed on resetEpoch");
+
+  // 5. installGlobalDefineGuard scrubs configurable own `length` expandos on persistent host collections
+  //    while preserving prototype `length` getters, and lockSandboxBuiltins fails closed if baseline DOM exceeds bounds.
+  const { installGlobalDefineGuard } = await import("../../shared/frame-sandbox.ts");
+  const collRealm = vm.createContext({});
+  const collGlobal = vm.runInContext("globalThis", collRealm) as Record<string, unknown>;
+  const collProto = {
+    get length() {
+      return 1;
+    },
+  };
+  const fakeChildren = Object.create(collProto) as Record<string, unknown>;
+  collGlobal.document = { children: fakeChildren };
+  const defineGuard = installGlobalDefineGuard({ target: collGlobal, label: "p65-coll" });
+  defineGuard.enable();
+  Object.defineProperty(fakeChildren, "length", {
+    configurable: true,
+    get: () => 999,
+  });
+  assert.equal(fakeChildren.length, 999);
+  defineGuard.scrubBlockedProtos();
+  assert.equal(Object.prototype.hasOwnProperty.call(fakeChildren, "length"), false, "configurable own length expando must be deleted");
+  assert.equal(fakeChildren.length, 1, "prototype length getter must remain intact after scrub");
+
+  // Fail closed when baseline DOM depth exceeds MAX_BASELINE_DOM_DEPTH (64) or flat child count exceeds MAX_BASELINE_DOM_NODES (4096).
+  const deepRealm = vm.createContext({});
+  const deepGlobal = vm.runInContext("globalThis", deepRealm) as Record<string, unknown>;
+  let deepNode: Record<string, unknown> = { nodeType: 1, childNodes: [], attributes: [] };
+  for (let d = 0; d < 70; d++) {
+    deepNode = { nodeType: 1, childNodes: [deepNode], attributes: [] };
+  }
+  deepGlobal.document = { documentElement: deepNode, head: null, body: null };
+  assert.throws(
+    () => lockSandboxBuiltins({ target: deepGlobal }),
+    /Baseline DOM exceeds sandbox sealing bounds/i,
+    "lockSandboxBuiltins must fail closed when baseline DOM exceeds traversal depth bound",
+  );
+
+  const wideRealm = vm.createContext({});
+  const wideGlobal = vm.runInContext("globalThis", wideRealm) as Record<string, unknown>;
+  let wideReads = 0;
+  const wideChildNodes = {
+    length: 5000,
+    item() {
+      wideReads++;
+      return { nodeType: 1, childNodes: [], attributes: [] };
+    },
+  };
+  const wideContainer = { nodeType: 1, childNodes: wideChildNodes, attributes: [] };
+  wideGlobal.document = {
+    documentElement: { nodeType: 1, childNodes: [wideContainer], attributes: [] },
+    head: null,
+    body: null,
+  };
+  assert.throws(
+    () => lockSandboxBuiltins({ target: wideGlobal }),
+    /Baseline DOM exceeds sandbox sealing bounds/i,
+    "lockSandboxBuiltins must fail closed on oversized flat childNodes without swallowing the error",
+  );
+  assert.equal(wideReads, 0, "oversized flat childNodes must fail before iterating child items");
+});

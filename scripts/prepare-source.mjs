@@ -61,7 +61,7 @@ export function prepareSource(destination, root = process.cwd()) {
       throw new Error("Invalid package name in dependency closure");
     }
     let directory = resolve(from);
-    while (directory === root || directory.startsWith(rootPrefix)) {
+    while (directory === root || directory.startsWith(rootPrefix) || directory === dirname(realRootNodeModules) || directory.startsWith(rootNodeModulesPrefix)) {
       const nodeModulesDir = resolve(directory, "node_modules");
       const candidate = resolve(nodeModulesDir, name);
       if (!candidate.startsWith(nodeModulesDir + sep)) {

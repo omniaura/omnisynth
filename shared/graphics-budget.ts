@@ -9006,7 +9006,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             if (sz >= MAX_TRACKED_BLOB_URLS) {
               const keys = _ReflectApply(_MapKeys, blobUrlMap, []) as IterableIterator<string>;
               const oldest = _ReflectApply(_MapIterNext, keys, []) as IteratorResult<string>;
-              if (!oldest.done) forgetBlobUrl(oldest.value, true);
+              if (!oldest.done) forgetBlobUrl(oldest.value, false);
             }
             const prevSize = _ReflectApply(_MapGet, blobUrlSizes, [url]) as number | undefined;
             if (prevSize !== undefined) {

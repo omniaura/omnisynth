@@ -270,12 +270,19 @@ fn read_bridge_discovery_bounded(path: &Path) -> Option<String> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x20000 | 0x0800); // O_NOFOLLOW (0o400000) | O_NONBLOCK (0o4000) on arm64
+        options.custom_flags(0x0800); // O_NONBLOCK; (dev, ino) check below blocks symlink swaps
     }
     let file = options.open(path).ok()?;
     let fd_meta = file.metadata().ok()?;
     if !fd_meta.file_type().is_file() || fd_meta.len() > MAX_BRIDGE_DISCOVERY_BYTES {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fd_meta.dev() != meta.dev() || fd_meta.ino() != meta.ino() {
+            return None;
+        }
     }
     let mut buf = Vec::new();
     file.take(MAX_BRIDGE_DISCOVERY_BYTES + 1)

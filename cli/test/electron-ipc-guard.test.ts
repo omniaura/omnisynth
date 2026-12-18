@@ -19347,6 +19347,13 @@ test("Pass 63: WebGL2/ImageData RAB TOCTOU, OCULUS_multiview MSAA billing, Audio
       globalThis.sharedStorage = new FakeSharedStorage();
       globalThis.IdleDetector = FakeIdleDetector;
 
+      // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+      // installUntrustedFrameSandbox() deletes globalThis.WebAssembly.
+      if (typeof fetch === "function") {
+        try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+      }
+      await new Promise((r) => setTimeout(r, 50));
+
       installUntrustedFrameSandbox({ label: "test-pass63" });
       assert.equal(globalThis.SharedStorage, undefined);
       assert.equal(globalThis.sharedStorage, undefined);

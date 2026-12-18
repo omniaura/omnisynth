@@ -3978,4 +3978,41 @@ test("Pass 65: reparents derived Function constructors, blocks await/sloppy-let 
   scoped.resetEpoch();
   assert.equal(adoptedSheets.crossEpoch, undefined, "adoptedStyleSheets string expando must be scrubbed on resetEpoch");
   assert.equal((adoptedSheets as unknown as Record<PropertyKey, unknown>)[sym], undefined, "adoptedStyleSheets symbol expando must be scrubbed on resetEpoch");
+
+  // 5. installGlobalDefineGuard scrubs configurable own `length` expandos on persistent host collections
+  //    while preserving prototype `length` getters, and lockSandboxBuiltins fails closed if baseline DOM exceeds bounds.
+  const { installGlobalDefineGuard } = await import("../../shared/frame-sandbox.ts");
+  const collRealm = vm.createContext({});
+  const collGlobal = vm.runInContext("globalThis", collRealm) as Record<string, unknown>;
+  const collProto = {
+    get length() {
+      return 1;
+    },
+  };
+  const fakeChildren = Object.create(collProto) as Record<string, unknown>;
+  collGlobal.document = { children: fakeChildren };
+  const defineGuard = installGlobalDefineGuard({ target: collGlobal, label: "p65-coll" });
+  defineGuard.enable();
+  Object.defineProperty(fakeChildren, "length", {
+    configurable: true,
+    get: () => 999,
+  });
+  assert.equal(fakeChildren.length, 999);
+  defineGuard.scrubBlockedProtos();
+  assert.equal(Object.prototype.hasOwnProperty.call(fakeChildren, "length"), false, "configurable own length expando must be deleted");
+  assert.equal(fakeChildren.length, 1, "prototype length getter must remain intact after scrub");
+
+  // Fail closed when baseline DOM depth exceeds MAX_BASELINE_DOM_DEPTH (64).
+  const deepRealm = vm.createContext({});
+  const deepGlobal = vm.runInContext("globalThis", deepRealm) as Record<string, unknown>;
+  let deepNode: Record<string, unknown> = { nodeType: 1, childNodes: [], attributes: [] };
+  for (let d = 0; d < 70; d++) {
+    deepNode = { nodeType: 1, childNodes: [deepNode], attributes: [] };
+  }
+  deepGlobal.document = { documentElement: deepNode, head: null, body: null };
+  assert.throws(
+    () => lockSandboxBuiltins({ target: deepGlobal }),
+    /Baseline DOM exceeds sandbox sealing bounds/i,
+    "lockSandboxBuiltins must fail closed when baseline DOM exceeds traversal depth bound",
+  );
 });

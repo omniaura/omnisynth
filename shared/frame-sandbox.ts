@@ -4964,11 +4964,16 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
           /* ignore */
         }
       }
+      const MAX_HOST_DOM_DEPTH = 64;
+      const MAX_HOST_DOM_NODES = 4096;
       const seenEls = new _WeakSet<object>();
       let count = 0;
       const walkEl = (node: unknown, depth: number): void => {
-        if (!node || typeof node !== "object" || depth > 16 || count >= 512) return;
+        if (!node || typeof node !== "object") return;
         if (_ReflectApply(_WeakSetHas, seenEls, [node as object])) return;
+        if (depth > MAX_HOST_DOM_DEPTH || count >= MAX_HOST_DOM_NODES) {
+          throw new _Error(`Baseline DOM exceeds host-collection guard bounds in ${label}.`);
+        }
         _ReflectApply(_WeakSetAdd, seenEls, [node as object]);
         count++;
         const rec = node as Record<string, unknown>;
@@ -4979,27 +4984,35 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
             /* ignore */
           }
         }
+        let cn: { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
         try {
-          const cn = rec.childNodes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
-          if (cn && typeof cn === "object" && typeof cn.length === "number" && cn.length > 0) {
-            const n = cn.length > 256 ? 256 : cn.length;
-            for (let ci = 0; ci < n; ci++) {
-              const child = typeof cn.item === "function" ? cn.item(ci) : cn[ci];
-              if (child && typeof child === "object" && (child as Record<string, unknown>).nodeType === 1) {
-                walkEl(child, depth + 1);
-              }
+          cn = rec.childNodes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+        } catch {
+          return;
+        }
+        if (cn && typeof cn === "object" && typeof cn.length === "number" && cn.length > 0) {
+          const n = cn.length;
+          for (let ci = 0; ci < n; ci++) {
+            let child: unknown;
+            try {
+              child = typeof cn.item === "function" ? cn.item(ci) : cn[ci];
+            } catch {
+              continue;
+            }
+            if (child && typeof child === "object" && (child as Record<string, unknown>).nodeType === 1) {
+              walkEl(child, depth + 1);
             }
           }
-        } catch {
-          /* ignore */
         }
       };
       for (const rootKey of ["documentElement", "head", "body"] as const) {
+        let rootNode: unknown;
         try {
-          walkEl(doc[rootKey], 0);
+          rootNode = doc[rootKey];
         } catch {
-          /* ignore */
+          continue;
         }
+        walkEl(rootNode, 0);
       }
     }
     const nav = target.navigator as Record<string, unknown> | undefined;

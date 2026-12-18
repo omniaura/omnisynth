@@ -4973,6 +4973,8 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       /* ignore non-extensible or exotic host singleton */
     }
   };
+  const MAX_BASELINE_DOM_DEPTH = 64;
+  const MAX_BASELINE_DOM_NODES = 4096;
   const sealedBaselineDomNodes = new _WeakSet<object>();
   const sealPersistentElement = (el: unknown): void => {
     if (!el || typeof el !== "object") return;
@@ -4987,7 +4989,7 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     try {
       const attrs = rec.attributes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
       if (attrs && typeof attrs === "object") {
-        const attrLen = typeof attrs.length === "number" && attrs.length > 0 ? (attrs.length > 64 ? 64 : attrs.length) : 0;
+        const attrLen = typeof attrs.length === "number" && attrs.length > 0 ? attrs.length : 0;
         for (let ai = 0; ai < attrLen; ai++) {
           const attrNode = typeof attrs.item === "function" ? attrs.item(ai) : attrs[ai];
           if (attrNode && typeof attrNode === "object") {
@@ -5005,15 +5007,18 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
   };
   let sealedDomCount = 0;
   const sealBaselineDomSubtree = (root: unknown, depth = 0): void => {
-    if (!root || typeof root !== "object" || depth > 16 || sealedDomCount >= 512) return;
+    if (!root || typeof root !== "object") return;
     if (_ReflectApply(_WeakSetHas, sealedBaselineDomNodes, [root])) return;
+    if (depth > MAX_BASELINE_DOM_DEPTH || sealedDomCount >= MAX_BASELINE_DOM_NODES) {
+      throw new _Error("Baseline DOM exceeds sandbox sealing bounds.");
+    }
     sealedDomCount++;
     const rec = root as Record<string, unknown>;
     let children: unknown[] = [];
     try {
       const cn = rec.childNodes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
       if (cn && typeof cn === "object" && typeof cn.length === "number" && cn.length > 0) {
-        const n = cn.length > 256 ? 256 : cn.length;
+        const n = cn.length;
         for (let ci = 0; ci < n; ci++) {
           const c = typeof cn.item === "function" ? cn.item(ci) : cn[ci];
           if (c && typeof c === "object") children[children.length] = c;
@@ -5037,31 +5042,39 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     try { sealPersistentElement(docRec.documentElement); } catch { /* ignore */ }
     try { sealPersistentElement(docRec.head); } catch { /* ignore */ }
     try { sealPersistentElement(docRec.body); } catch { /* ignore */ }
+    // Recursively seal all baseline DOM nodes parsed from the frame HTML (e.g. `<script>`,
+    // `<title>`, baseline Text/Comment nodes, and `document.doctype`) so Epoch 1 cannot
+    // stash persistent cross-epoch expandos on surviving baseline nodes. Fails closed if
+    // baseline DOM depth/count bounds are exceeded.
     try {
-      // Recursively seal all baseline DOM nodes parsed from the frame HTML (e.g. `<script>`,
-      // `<title>`, baseline Text/Comment nodes, and `document.doctype`) so Epoch 1 cannot
-      // stash persistent cross-epoch expandos on surviving baseline nodes.
       if (docRec.doctype && typeof docRec.doctype === "object") {
         const dtProto = _ObjectGetPrototypeOf(docRec.doctype) as object | null;
         if (dtProto && dtProto !== objectProto) sealHostSingleton(dtProto);
         sealHostSingleton(docRec.doctype);
       }
-      const rootEl = docRec.documentElement as { childNodes?: { length?: number; [i: number]: unknown } } | undefined;
-      if (rootEl && typeof rootEl === "object") {
-        const walkRoots = [docRec.head, docRec.body, docRec.documentElement];
-        for (let wi = 0; wi < walkRoots.length; wi++) {
-          const wr = walkRoots[wi] as { childNodes?: { length?: number; item?: (i: number) => unknown; [i: number]: unknown } } | undefined;
-          if (!wr || typeof wr !== "object") continue;
-          const cn = wr.childNodes;
-          if (!cn || typeof cn !== "object" || typeof cn.length !== "number") continue;
-          const n = cn.length > 256 ? 256 : cn.length;
-          for (let ci = 0; ci < n; ci++) {
-            const c = typeof cn.item === "function" ? cn.item(ci) : cn[ci];
-            if (c && typeof c === "object") sealBaselineDomSubtree(c, 1);
-          }
-        }
-      }
     } catch { /* ignore */ }
+    const walkRoots = [docRec, docRec.head, docRec.body, docRec.documentElement];
+    for (let wi = 0; wi < walkRoots.length; wi++) {
+      const wr = walkRoots[wi] as { childNodes?: { length?: number; item?: (i: number) => unknown; [i: number]: unknown } } | undefined;
+      if (!wr || typeof wr !== "object") continue;
+      let cn: { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+      try {
+        cn = wr.childNodes;
+      } catch {
+        continue;
+      }
+      if (!cn || typeof cn !== "object" || typeof cn.length !== "number") continue;
+      const n = cn.length;
+      for (let ci = 0; ci < n; ci++) {
+        let c: unknown;
+        try {
+          c = typeof cn.item === "function" ? cn.item(ci) : cn[ci];
+        } catch {
+          continue;
+        }
+        if (c && typeof c === "object") sealBaselineDomSubtree(c, 1);
+      }
+    }
     try { sealHostSingleton(docRec.implementation); } catch { /* ignore */ }
     try {
       const tl = docRec.timeline;

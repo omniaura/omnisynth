@@ -5157,6 +5157,7 @@ test("Pass 65: real Chromium render host reparents derived Function constructors
           if (!nonConfigBlocked) throw new Error('non-configurable define on persistent legacy collection was allowed');
         }
         document.children.__p65Leak = 'epoch1';
+        Object.defineProperty(document.children, 'length', { configurable: true, get: () => 999 });
         document.childNodes.__p65Leak = 'epoch1';
         document.adoptedStyleSheets.__p65Leak = 'epoch1';
         document.documentElement.style.__p65Leak = 'epoch1';
@@ -5170,12 +5171,16 @@ test("Pass 65: real Chromium render host reparents derived Function constructors
 
     const postReset = await host.page.evaluate(() => ({
       childrenLeak: (document.children as unknown as Record<string, unknown>).__p65Leak,
+      childrenOwnLen: Object.prototype.hasOwnProperty.call(document.children, "length"),
+      childrenLen: document.children.length,
       childNodesLeak: (document.childNodes as unknown as Record<string, unknown>).__p65Leak,
       adoptedLeak: (document.adoptedStyleSheets as unknown as Record<string, unknown>).__p65Leak,
       styleLeak: (document.documentElement.style as unknown as Record<string, unknown>).__p65Leak,
       pluginsLeak: (navigator.plugins as unknown as Record<string, unknown>).__p65Leak,
     }));
     assert.equal(postReset.childrenLeak, undefined, "document.children expando must be scrubbed after eval");
+    assert.equal(postReset.childrenOwnLen, false, "configurable own length expando on document.children must be scrubbed");
+    assert.equal(postReset.childrenLen, 1, "native document.children.length must remain intact after scrub");
     assert.equal(postReset.childNodesLeak, undefined, "document.childNodes expando must be scrubbed after eval");
     assert.equal(postReset.adoptedLeak, undefined, "document.adoptedStyleSheets expando must be scrubbed after eval");
     assert.equal(postReset.styleLeak, undefined, "documentElement.style expando must be scrubbed after eval");

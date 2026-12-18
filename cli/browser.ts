@@ -311,6 +311,48 @@ export function initScript(seed: number): string {
         set() { throw new Error("Cookies are disabled in the render host."); },
       });
     }
+    for (const docMethod of [
+      "hasStorageAccess",
+      "requestStorageAccess",
+      "requestStorageAccessFor",
+      "exitFullscreen",
+      "webkitExitFullscreen",
+      "exitPointerLock",
+    ]) {
+      const mDesc = _getOwnProp(Document.prototype, docMethod);
+      if (mDesc && mDesc.configurable !== false) {
+        _defineProperty(Document.prototype, docMethod, {
+          configurable: false,
+          writable: false,
+          enumerable: mDesc.enumerable !== undefined ? mDesc.enumerable : true,
+          value() { throw new Error("Document.prototype." + docMethod + " is disabled in the render host."); },
+        });
+      }
+    }
+  }
+  if (typeof Element !== "undefined") {
+    for (const elMethod of ["requestFullscreen", "webkitRequestFullscreen", "requestPointerLock"]) {
+      const mDesc = _getOwnProp(Element.prototype, elMethod);
+      if (mDesc && mDesc.configurable !== false) {
+        _defineProperty(Element.prototype, elMethod, {
+          configurable: false,
+          writable: false,
+          enumerable: mDesc.enumerable !== undefined ? mDesc.enumerable : true,
+          value() { throw new Error("Element.prototype." + elMethod + " is disabled in the render host."); },
+        });
+      }
+    }
+  }
+  if (typeof ScreenOrientation !== "undefined") {
+    const lockDesc = _getOwnProp(ScreenOrientation.prototype, "lock");
+    if (lockDesc && lockDesc.configurable !== false) {
+      _defineProperty(ScreenOrientation.prototype, "lock", {
+        configurable: false,
+        writable: false,
+        enumerable: lockDesc.enumerable !== undefined ? lockDesc.enumerable : true,
+        value() { throw new Error("ScreenOrientation.prototype.lock is disabled in the render host."); },
+      });
+    }
   }
   const origNodeTypeGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "nodeType")?.get : undefined;
   const origNodeTextContentGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "textContent")?.get : undefined;

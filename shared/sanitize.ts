@@ -48,3 +48,11 @@ export function sanitizeCliText(value: string, maxChars = 4000): string {
     .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
     .slice(0, maxChars);
 }
+
+/** Strip C0/C1 terminal control characters while preserving multi-line LF/tab formatting for CLI stdout reports. */
+export function sanitizeCliBlock(value: string, maxChars?: number): string {
+  const cleaned = value
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+  return maxChars !== undefined ? cleaned.slice(0, maxChars) : cleaned;
+}

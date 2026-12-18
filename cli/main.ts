@@ -17,6 +17,7 @@ import { doctorReport, formatDoctor } from "./doctor.ts";
 import { compose } from "./compose.ts";
 import { saveMemory } from "./ditto.ts";
 import { checkStrudel, loadInput, renderInput, sanitizeCliText, songLength, validateSong, withSongMeter, withSongTempo, withWatchdog } from "./render.ts";
+import { sanitizeCliBlock } from "../shared/sanitize.ts";
 import { BANK_PRESETS, cacheDir, renderUrlPolicy, resolveBanks } from "./samples.ts";
 import type { BitDepth } from "./wav.ts";
 import { formatMixcheck, MAX_STEMS, mixcheck, parseLabels, parseRoles, stemPaths, type Target } from "./mixcheck.ts";
@@ -262,7 +263,7 @@ class Fail extends Error {
 }
 
 function out(json: boolean, value: unknown, text: () => string): void {
-  process.stdout.write(json ? JSON.stringify(value, null, 2) + "\n" : text() + "\n");
+  process.stdout.write(json ? JSON.stringify(value, null, 2) + "\n" : sanitizeCliBlock(text()) + "\n");
 }
 
 function needFile(path: string | undefined, what: string): string {
@@ -307,7 +308,7 @@ async function run(argv: string[]): Promise<number> {
   const json = bool(flags, "json");
   const quiet = bool(flags, "quiet");
   const log = (m: string) => {
-    if (!quiet) process.stderr.write(`omnisynth: ${m}\n`);
+    if (!quiet) process.stderr.write(`omnisynth: ${sanitizeCliText(m)}\n`);
   };
   const meter = str(flags, "meter") ? parseMeter(str(flags, "meter")!) : undefined;
   const seed = num(flags, "seed");
@@ -397,7 +398,7 @@ async function run(argv: string[]): Promise<number> {
       if (!report.ok) throw new Fail(`render failed: ${report.error}`, payload);
       const problems = (report.skippedVoices ?? 0) + report.cache.failures.length;
       if (bool(flags, "strict") && problems) {
-        out(json, { ...payload, ok: false, error: `--strict: ${report.skippedVoices ?? 0} notes dropped, ${report.cache.failures.length} samples failed` }, () => [`wrote ${report.output!.path}, but --strict failed:`, ...(report.dropped ?? []).map((d) => `  DROPPED ${d.count} × ${d.sound}: ${d.reason}`), ...report.cache.failures.map((f) => `  sample failed: ${f}`)].join("\n"));
+        out(json, { ...payload, ok: false, error: `--strict: ${report.skippedVoices ?? 0} notes dropped, ${report.cache.failures.length} samples failed` }, () => [`wrote ${sanitizeCliText(report.output!.path, 512)}, but --strict failed:`, ...(report.dropped ?? []).map((d) => `  DROPPED ${d.count} × ${sanitizeCliText(d.sound, 128)}: ${sanitizeCliText(d.reason, 256)}`), ...report.cache.failures.map((f) => `  sample failed: ${sanitizeCliText(f, 512)}`)].join("\n"));
         return 1;
       }
       out(json, payload, () => {
@@ -415,9 +416,9 @@ async function run(argv: string[]): Promise<number> {
           if (report.mix.master.length) lines.push(`  mix (${report.mix.source}) master: ${report.mix.master.join(" · ")}`);
         }
         lines.push(`  assets: ${report.cache.hits} cached, ${report.cache.misses} downloaded${report.cache.failures.length ? `, ${report.cache.failures.length} failed` : ""}${report.cache.cacheWarnings?.length ? `, ${report.cache.cacheWarnings.length} not cached (cache write failed)` : ""}`);
-        for (const l of (report.logs ?? []).filter((x) => !/^skipped an? /.test(x))) lines.push(`  log: ${l}`);
-        for (const d of report.dropped ?? []) lines.push(`  DROPPED ${d.count} × ${d.sound}: ${d.reason}`);
-        for (const f of report.cache.failures) lines.push(`  sample failed: ${f}`);
+        for (const l of (report.logs ?? []).filter((x) => !/^skipped an? /.test(x))) lines.push(`  log: ${sanitizeCliText(l, 512)}`);
+        for (const d of report.dropped ?? []) lines.push(`  DROPPED ${d.count} × ${sanitizeCliText(d.sound, 128)}: ${sanitizeCliText(d.reason, 256)}`);
+        for (const f of report.cache.failures) lines.push(`  sample failed: ${sanitizeCliText(f, 512)}`);
         if (analysis) lines.push(formatAnalyze(analysis));
         return lines.join("\n");
       });
@@ -576,7 +577,7 @@ async function run(argv: string[]): Promise<number> {
         writeMixcheckPng(png, mixAudio.channels, mixAudio.sampleRate, report);
       }
       const payload = { ...report, ...(png ? { png } : {}), ...(excluded.length ? { excluded: excluded.map((e) => e.name) } : {}) };
-      out(json, payload, () => (excluded.length ? `analyzing the music only: subtracted ${excluded.map((e) => e.name).join(", ")} from the mix\n` : "") + formatMixcheck(report, { verbose: bool(flags, "verbose") }) + (png ? `\n\nwrote spectrogram ${png}` : ""));
+      out(json, payload, () => (excluded.length ? `analyzing the music only: subtracted ${excluded.map((e) => sanitizeCliText(e.name, 128)).join(", ")} from the mix\n` : "") + formatMixcheck(report, { verbose: bool(flags, "verbose") }) + (png ? `\n\nwrote spectrogram ${sanitizeCliText(png, 512)}` : ""));
       const failOn = num(flags, "fail-on");
       return failOn !== undefined && Object.values(report.scores).some((v) => (v ?? 100) < failOn) ? 1 : 0;
     }
@@ -846,14 +847,14 @@ async function run(argv: string[]): Promise<number> {
       });
       if (!report.ok) throw new Fail(`compose failed: ${report.error}`, report);
       out(json, report, () => {
-        const lines = [`wrote ${report.out} — "${report.title}"`, `  ${report.notes ?? ""}`, `  ${report.turns} turns, ${report.checks} checks, ${report.repairs} repairs, ${report.previews} previews · ${report.model} via ${report.credential} · $${report.usage.costUsd.toFixed(4)}`];
-        if (report.credits?.balance != null) lines.push(`  Ditto credits before this run: ${report.credits.balance.toFixed(2)} ${report.credits.currency}`);
-        if (report.credentialWarning) lines.push(`  warning: ${report.credentialWarning}`);
-        if (report.taste) lines.push(`  taste: ${report.taste.memories} Ditto memories${report.taste.error ? ` (error: ${report.taste.error})` : ""}`);
+        const lines = [`wrote ${sanitizeCliText(report.out ?? "", 512)} — "${sanitizeCliText(report.title ?? "", 160)}"`, `  ${sanitizeCliText(report.notes ?? "", 800)}`, `  ${report.turns} turns, ${report.checks} checks, ${report.repairs} repairs, ${report.previews} previews · ${sanitizeCliText(report.model, 128)} via ${sanitizeCliText(report.credential, 128)} · $${report.usage.costUsd.toFixed(4)}`];
+        if (report.credits?.balance != null) lines.push(`  Ditto credits before this run: ${report.credits.balance.toFixed(2)} ${sanitizeCliText(report.credits.currency, 32)}`);
+        if (report.credentialWarning) lines.push(`  warning: ${sanitizeCliText(report.credentialWarning, 512)}`);
+        if (report.taste) lines.push(`  taste: ${report.taste.memories} Ditto memories${report.taste.error ? ` (error: ${sanitizeCliText(report.taste.error, 512)})` : ""}`);
         const r = report.render as { output?: { path: string; durationSec: number; lufs: number; peakDb: number } } | undefined;
-        if (r?.output) lines.push(`  rendered ${r.output.path}: ${r.output.durationSec}s, ${r.output.lufs} LUFS, peak ${r.output.peakDb} dBFS`);
+        if (r?.output) lines.push(`  rendered ${sanitizeCliText(r.output.path, 512)}: ${r.output.durationSec}s, ${r.output.lufs} LUFS, peak ${r.output.peakDb} dBFS`);
         if (report.analyze) lines.push(formatAnalyze(report.analyze as ReturnType<typeof analyzeFile>));
-        if (report.remembered) lines.push(report.remembered.error ? `  remember failed: ${report.remembered.error}` : `  saved to Ditto${report.remembered.id ? ` (${report.remembered.id})` : ""}`);
+        if (report.remembered) lines.push(report.remembered.error ? `  remember failed: ${sanitizeCliText(report.remembered.error, 512)}` : `  saved to Ditto${report.remembered.id ? ` (${sanitizeCliText(report.remembered.id, 128)})` : ""}`);
         return lines.join("\n");
       });
       return 0;
@@ -877,7 +878,7 @@ async function run(argv: string[]): Promise<number> {
       }
       const content = `Made with OmniSynth: ${basename(file)} (${facts}).${note ? ` ${note}` : ""}`;
       const saved = await saveMemory(content, { sourceContext: basename(file) });
-      out(json, { ok: true, content, ...saved }, () => `saved to Ditto${saved.id ? ` (${saved.id})` : ""}: ${content}`);
+      out(json, { ok: true, content, ...saved }, () => `saved to Ditto${saved.id ? ` (${sanitizeCliText(saved.id, 128)})` : ""}: ${sanitizeCliText(content, 1024)}`);
       return 0;
     }
     case "doctor": {

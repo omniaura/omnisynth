@@ -2813,7 +2813,7 @@ test("Pass 47: Strudel enforces zero-valued/filter-LFO/24db-doubled worklet budg
 
   const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
   assert.match(renderPageSrc, /if \(renderReverbGenerations >= MAX_RENDER_REVERB_GENERATIONS && typeof origCreateConvolver === "function"\)/);
-  assert.match(renderPageSrc, /renderReverbGenerations\+\+;\s*const convolver = _ReflectApply\(create, this, args\);/);
+  assert.match(renderPageSrc, /renderReverbGenerations\+\+;[\s\S]{0,120}convolver = _ReflectApply\(create, this, args\);/);
   assert.match(renderPageSrc, /let convolverGenerations = 1;/);
 });
 

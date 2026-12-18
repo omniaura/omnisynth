@@ -16,6 +16,7 @@ import { DEFAULT_COMPOSE_MODEL, TASTE_QUERIES, chat, credits, resolveRouterCrede
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { checkStrudel, renderInput, songLength, validateSong, withWatchdog, type CheckReport } from "./render.ts";
 import { BANK_PRESETS, directiveBanks, resolveBanks, stripDirectiveBanks, urlPolicy } from "./samples.ts";
+import { sanitizeCliText } from "../shared/sanitize.ts";
 
 export const MAX_COMPOSE_TITLE_CHARS = 80;
 export const MAX_COMPOSE_NOTES_CHARS = 600;
@@ -220,8 +221,9 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
         taste = tasteToText(found.memories);
         opts.log(`taste: ${found.memories.length} memories from Ditto`);
       } catch (error) {
-        report.taste = { command: "heyditto search … --output json", memories: 0, error: (error as Error).message };
-        opts.log(`taste lookup failed: ${(error as Error).message}`);
+        const safeErr = sanitizeCliText((error as Error).message, 512);
+        report.taste = { command: "heyditto search … --output json", memories: 0, error: safeErr };
+        opts.log(`taste lookup failed: ${safeErr}`);
       }
     }
     // The model writes the code: its assets may only come from known sample hosts or
@@ -408,9 +410,10 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
       const facts = [opts.engine === "strudel" ? "Strudel" : "Tone", meter, opts.bpm ? `${opts.bpm} BPM` : undefined, opts.key].filter(Boolean).join(", ");
       const content = `OmniSynth composed "${title}" (${facts}) from the brief: ${opts.brief}. ${notes}`.trim();
       try {
-        report.remembered = await saveMemory(content, { sourceContext: basename(opts.out) });
+        const saved = await saveMemory(content, { sourceContext: basename(opts.out) });
+        report.remembered = saved.id ? { id: sanitizeCliText(saved.id, 128) } : {};
       } catch (error) {
-        report.remembered = { error: (error as Error).message };
+        report.remembered = { error: sanitizeCliText((error as Error).message, 512) };
       }
     }
     return report;

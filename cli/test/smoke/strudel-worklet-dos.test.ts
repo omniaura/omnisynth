@@ -276,28 +276,29 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
         }
       });
     }
-    const workletAudit = await host.page.evaluate(() => {
-      const g = globalThis as Record<string, unknown>;
-      const protoCalled = Boolean(g.__sourceCalled);
-      const userAc = new OfflineAudioContext(1, 128, 44100);
-      const tryWorklet = (name: string) => {
-        try {
-          new AudioWorkletNode(userAc, name);
-          return "allowed";
-        } catch (err) {
-          return err instanceof Error ? err.message : String(err);
+    const protoCalled = await host.page.evaluate(() => Boolean((globalThis as Record<string, unknown>).__sourceCalled));
+    const workletBlockRes = (await invokeRender(host.page, "check", {
+      code: `
+        const userAc = new OfflineAudioContext(1, 128, 44100);
+        for (const name of ['byte-beat-processor', 'generic-processor']) {
+          let blocked = false;
+          try { new AudioWorkletNode(userAc, name); } catch (err) {
+            blocked = /blocked/i.test(err instanceof Error ? err.message : String(err));
+          }
+          if (!blocked) throw new Error('WORKLET_NOT_BLOCKED:' + name);
         }
-      };
-      return { protoCalled, bbErr: tryWorklet("byte-beat-processor"), gpErr: tryWorklet("generic-processor") };
-    });
+        s('sine')
+      `,
+      cycles: 1,
+      seed: 1,
+    })) as { ok: boolean; error: string | null };
     assert.equal(rOwn.error, null);
     assert.equal(sourceProtoSetup.ownCalled, false, "hap.value.source callback must never execute");
     assert.equal(sourceProtoSetup.protoThrew, true, "sealed Object.prototype must reject source pollution");
     assert.equal(sourceProtoSetup.hasOwnPolluted, false);
     assert.equal(rProto.error, null);
-    assert.equal(workletAudit.protoCalled, false, "Object.prototype.source callback must never execute");
-    assert.match(workletAudit.bbErr, /blocked/i);
-    assert.match(workletAudit.gpErr, /blocked/i);
+    assert.equal(protoCalled, false, "Object.prototype.source callback must never execute");
+    assert.equal(workletBlockRes.ok, true, workletBlockRes.error ?? "");
 
     // 8. Nested FX.workletSrc, oversized FX/lfo/duckorbit/channels amplification, and aliasBank/samples floods are bounded.
     const tFx = performance.now();
@@ -474,20 +475,28 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
       const obj: Record<string, unknown> = {};
       obj.toString = () => "safe-obj";
       const overrideOk = String(obj) === "safe-obj";
-      const ac = new OfflineAudioContext(1, 128, 44100) as OfflineAudioContext & {
-        adjustLength: (d: number, b: unknown, s?: number, o?: number) => AudioBuffer;
-        createReverb: (...args: unknown[]) => ConvolverNode;
-      };
-      const tiny = ac.createBuffer(1, 1, 44100);
-      const t0 = performance.now();
-      const adjusted = ac.adjustLength(1e9, tiny, 1, 0);
-      const adjustMs = Math.round(performance.now() - t0);
-      let fakeIrRejected = false;
-      try { ac.adjustLength(1, { sampleRate: 44100, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) }); } catch (e) { fakeIrRejected = e instanceof TypeError; }
-      let fakeReverbIrRejected = false;
-      try { ac.createReverb(2, 0.1, 15000, 1000, { sampleRate: 44100, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) }); } catch (e) { fakeReverbIrRejected = e instanceof TypeError; }
-      return { anyBuiltinMutated, overrideOk, adjustLen: adjusted.length, adjustMs, fakeIrRejected, fakeReverbIrRejected };
+      return { anyBuiltinMutated, overrideOk };
     });
+    const audioIrCheck = (await invokeRender(host.page, "check", {
+      code: `
+        const ac = new OfflineAudioContext(1, 128, 44100);
+        const tiny = ac.createBuffer(1, 1, 44100);
+        const t0 = performance.now();
+        const adjusted = ac.adjustLength(1e9, tiny, 1, 0);
+        const adjustMs = Math.round(performance.now() - t0);
+        if (adjusted.length !== 1) throw new Error('ADJUST_LEN:' + adjusted.length);
+        if (adjustMs >= 500) throw new Error('ADJUST_SLOW:' + adjustMs);
+        let fakeIrRejected = false;
+        try { ac.adjustLength(1, { sampleRate: 44100, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) }); } catch (e) { fakeIrRejected = e instanceof TypeError; }
+        if (!fakeIrRejected) throw new Error('FAKE_IR_NOT_REJECTED');
+        let fakeReverbIrRejected = false;
+        try { ac.createReverb(2, 0.1, 15000, 1000, { sampleRate: 44100, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) }); } catch (e) { fakeReverbIrRejected = e instanceof TypeError; }
+        if (!fakeReverbIrRejected) throw new Error('FAKE_REVERB_IR_NOT_REJECTED');
+        s('sine')
+      `,
+      cycles: 1,
+      seed: 1,
+    })) as { ok: boolean; error: string | null };
     const modRes = await runStrudel({
       id: "iso-mod-ok",
       code: `stack(s('sine').note('c3').fmi(2).orbit(2), s('bus').n(2))`,
@@ -498,10 +507,7 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
     });
     assert.equal(builtinsCheck.anyBuiltinMutated, false, "JS built-ins, WeakRef, Object.prototype, and iterators must be sealed");
     assert.equal(builtinsCheck.overrideOk, true, "override-safe own toString assignment must keep working");
-    assert.equal(builtinsCheck.adjustLen, 1);
-    assert.ok(builtinsCheck.adjustMs < 500, `clamped adjustLength must return immediately (took ${builtinsCheck.adjustMs}ms)`);
-    assert.equal(builtinsCheck.fakeIrRejected, true, "adjustLength must reject forged non-AudioBuffer IR objects");
-    assert.equal(builtinsCheck.fakeReverbIrRejected, true, "createReverb must reject forged non-AudioBuffer IR objects");
+    assert.equal(audioIrCheck.ok, true, audioIrCheck.error ?? "");
     assert.equal(modRes.error, null);
     assert.equal(modRes.skippedVoices, 0);
 

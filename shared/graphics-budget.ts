@@ -1542,7 +1542,7 @@ function scanSvgPathData(
   }
 }
 const SVG_CSS_DISALLOWED_SIZE_PROP_RE =
-  /(?:^|[;{}\s)/])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|aspect-ratio|contain-intrinsic-size|contain-intrinsic-width|contain-intrinsic-height|contain-intrinsic-block-size|contain-intrinsic-inline-size|font-size|font-size-adjust|font|zoom|filter|backdrop-filter|-webkit-filter|-webkit-backdrop-filter|transform|-webkit-transform|scale|translate|rotate|r|rx|ry|cx|cy|x|y|d|stroke-width|stroke-miterlimit|letter-spacing|word-spacing)\s*:/i;
+  /(?:^|[;{}\s)/])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|-webkit-logical-width|-webkit-logical-height|-webkit-min-logical-width|-webkit-min-logical-height|-webkit-max-logical-width|-webkit-max-logical-height|aspect-ratio|contain-intrinsic-size|contain-intrinsic-width|contain-intrinsic-height|contain-intrinsic-block-size|contain-intrinsic-inline-size|font-size|font-size-adjust|font|zoom|filter|backdrop-filter|-webkit-filter|-webkit-backdrop-filter|transform|-webkit-transform|scale|translate|rotate|r|rx|ry|cx|cy|x|y|d|stroke-width|stroke-miterlimit|letter-spacing|word-spacing)\s*:/i;
 const SVG_CSS_URL_FUNC_RE = /\burl\s*\(/i;
 const SVG_LOCAL_URL_REF_RE = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s'"]+))\s*\)/gi;
 const MAX_SVG_PATTERN_ELEMENTS = 16;
@@ -2414,6 +2414,22 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           }
         }
       }
+      // Reject patternContentUnits="objectBoundingBox" (or unknown values) because it scales
+      // the pattern's entire content subtree by the target element's bounding box dimensions,
+      // bypassing MAX_SVG_TRANSFORM_SCALE and amplifying nested filter primitives.
+      const rawPatContentUnits = attrs.patterncontentunits;
+      if (rawPatContentUnits && rawPatContentUnits.length > 0) {
+        for (let cui = 0; cui < rawPatContentUnits.length; cui++) {
+          const cu = _ReflectApply(
+            _StringToLowerCase,
+            _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawPatContentUnits[cui]), []),
+            [],
+          ) as string;
+          if (cu !== "userspaceonuse") {
+            return { ok: false, reason: "SVG <pattern> patternContentUnits must be userSpaceOnUse" };
+          }
+        }
+      }
       for (const dimAttr of ["width", "height"] as const) {
         const rawDims = attrs[dimAttr];
         if (!rawDims) continue;
@@ -2486,6 +2502,60 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     } else if (localTag === "mask") {
       if (++maskCount > MAX_SVG_MASK_ELEMENTS) {
         return { ok: false, reason: `SVG payload exceeds maximum <mask> element count (${MAX_SVG_MASK_ELEMENTS})` };
+      }
+      // Reject maskContentUnits="objectBoundingBox" (or unknown values) because it scales
+      // the mask's entire content subtree by the masked element's bounding box dimensions.
+      const rawMaskContentUnits = attrs.maskcontentunits;
+      if (rawMaskContentUnits && rawMaskContentUnits.length > 0) {
+        for (let cui = 0; cui < rawMaskContentUnits.length; cui++) {
+          const cu = _ReflectApply(
+            _StringToLowerCase,
+            _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawMaskContentUnits[cui]), []),
+            [],
+          ) as string;
+          if (cu !== "userspaceonuse") {
+            return { ok: false, reason: "SVG <mask> maskContentUnits must be userSpaceOnUse" };
+          }
+        }
+      }
+      // Per SVG 1.1 §14.4, <mask> defaults to maskUnits="objectBoundingBox". Mirror <filter>'s
+      // region bounds so oversized mask buffers cannot bypass MAX_SURFACE_DIM.
+      let maskUsesObjectBoundingBox = true;
+      const rawMaskUnits = attrs.maskunits;
+      if (rawMaskUnits && rawMaskUnits.length > 0) {
+        let allUserSpace = true;
+        for (let mui = 0; mui < rawMaskUnits.length; mui++) {
+          const mu = _ReflectApply(
+            _StringToLowerCase,
+            _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawMaskUnits[mui]), []),
+            [],
+          ) as string;
+          if (mu === "userspaceonuse") continue;
+          if (mu === "objectboundingbox") {
+            allUserSpace = false;
+            continue;
+          }
+          return { ok: false, reason: "SVG <mask> uses unsupported maskUnits value" };
+        }
+        maskUsesObjectBoundingBox = !allUserSpace;
+      }
+      const maxMaskUserUnitDim = maskUsesObjectBoundingBox ? 4 : MAX_SURFACE_DIM;
+      for (const dimAttr of ["width", "height"] as const) {
+        const rawDims = attrs[dimAttr];
+        if (rawDims) {
+          for (let di = 0; di < rawDims.length; di++) {
+            const parsed = parseSvgLengthPx(rawDims[di]);
+            if (parsed.kind === "invalid") {
+              return { ok: false, reason: `SVG <mask> ${dimAttr} uses unsupported or invalid length syntax` };
+            }
+            if (parsed.kind === "percent" && (!_isFinite(parsed.value) || parsed.value > 400)) {
+              return { ok: false, reason: "SVG <mask> percentage region exceeds safety limit" };
+            }
+            if (parsed.kind === "px" && (!_isFinite(parsed.value) || parsed.value > maxMaskUserUnitDim)) {
+              return { ok: false, reason: "SVG <mask> region exceeds safety limit" };
+            }
+          }
+        }
       }
     } else if (localTag === "marker") {
       if (++markerCount > MAX_SVG_MARKER_ELEMENTS) {
@@ -3094,8 +3164,8 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     }
   }
 
-  if (hasOversizedGeom && (filterCount > 0 || hasFilterRef || patternCount > 0 || markerCount > 0)) {
-    return { ok: false, reason: "SVG filtered, patterned, or marker element geometry exceeds safety limit" };
+  if (hasOversizedGeom && (filterCount > 0 || hasFilterRef || patternCount > 0 || markerCount > 0 || maskCount > 0)) {
+    return { ok: false, reason: "SVG filtered, patterned, masked, or marker element geometry exceeds safety limit" };
   }
 
   // Fold `<use>` -> `<symbol viewBox>` viewport-to-viewBox magnification into `idScale` / `edges`
@@ -6574,6 +6644,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
           const p = _ReflectApply(origConvertToBlob, this, args) as Promise<Blob>;
           const tracked = safePromiseThen(p, (b: Blob) => {
+            if (!isAsyncEpochCurrent(ownerEpoch)) return undefined as unknown as Blob;
             if (b && typeof b === "object") _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
             return b;
           }) as Promise<Blob>;
@@ -6729,6 +6800,40 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
   }
 
+  const sealPlatformObject = (obj: object | null | undefined) => {
+    if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
+    const keys = _ReflectOwnKeys(obj);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const desc = _ObjectGetOwnPropertyDescriptor(obj, key);
+      if (!desc || desc.configurable === false) continue;
+      try {
+        if ("get" in desc || "set" in desc) {
+          _ObjectDefineProperty(obj, key, {
+            configurable: false,
+            enumerable: desc.enumerable ?? false,
+            get: desc.get,
+            set: desc.set,
+          });
+        } else {
+          _ObjectDefineProperty(obj, key, {
+            configurable: false,
+            writable: false,
+            enumerable: desc.enumerable ?? false,
+            value: desc.value,
+          });
+        }
+      } catch {
+        /* ignore non-redefinable host property */
+      }
+    }
+    try {
+      if (_ObjectIsExtensible(obj)) _ObjectPreventExtensions(obj);
+    } catch {
+      /* ignore */
+    }
+  };
+
   let origImageBitmapClose: (() => void) | undefined;
   if (typeof ImageBitmap !== "undefined") {
     const closeDesc = _ObjectGetOwnPropertyDescriptor(ImageBitmap.prototype, "close");
@@ -6745,7 +6850,21 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         },
       });
     }
+    // Seal ImageBitmap and ImageBitmap.prototype so untrusted code cannot define
+    // `ImageBitmap.prototype.then` to intercept createImageBitmap() Promise resolution,
+    // steal live bitmaps, roll back budget accounting, or execute in a stale epoch.
+    sealPlatformObject(ImageBitmap.prototype);
+    sealPlatformObject(ImageBitmap);
   }
+  const closeBitmapSafe = (bm: ImageBitmap): void => {
+    try {
+      graphicsBudget.releaseObject(bm);
+      if (origImageBitmapClose) _ReflectApply(origImageBitmapClose, bm, []);
+      else bm.close();
+    } catch {
+      /* ignore */
+    }
+  };
 
   const origCreateImageBitmap = typeof createImageBitmap === "function" ? createImageBitmap : undefined;
   if (origCreateImageBitmap) {
@@ -6818,11 +6937,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         (bm: ImageBitmap) => {
           rollback();
           if (!isAsyncEpochCurrent(ownerEpoch)) {
-            try {
-              bm.close();
-            } catch {
-              /* ignore */
-            }
+            closeBitmapSafe(bm);
             return undefined as unknown as ImageBitmap;
           }
           const actualDims = readDimPair(bm, origImageBitmapWidthGet, origImageBitmapHeightGet);
@@ -6831,11 +6946,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             const actualRollback = graphicsBudget.reserve(actualBytes, "createImageBitmap");
             graphicsBudget.commit(bm, actualBytes, actualRollback);
           } catch (err) {
-            try {
-              bm.close();
-            } catch {
-              /* ignore */
-            }
+            closeBitmapSafe(bm);
             throw err;
           }
           return bm;
@@ -6846,11 +6957,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         },
       ) as Promise<ImageBitmap>;
       return gateEpochPromise(tracked, ownerEpoch, (bm) => {
-        try {
-          bm.close();
-        } catch {
-          /* ignore */
-        }
+        closeBitmapSafe(bm);
       });
     };
 
@@ -8332,6 +8439,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
         const p = _ReflectApply(origBlob, this, []) as Promise<Blob>;
         const inspected = safePromiseThen(p, (b: Blob) => {
+          if (!isAsyncEpochCurrent(ownerEpoch)) return undefined as unknown as Blob;
           if (!isNativeBlobObj(b)) return b;
           const sz = _Number(_ReflectApply(_blobSizeGet, b, []));
           if (!_isFinite(sz) || sz === 0) {
@@ -8344,6 +8452,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           return safePromiseThen(
             headP,
             (headAb: ArrayBuffer) => {
+              if (!isAsyncEpochCurrent(ownerEpoch)) return undefined as unknown as Blob;
               const headBytes = new _Uint8Array(headAb);
               const headKind = classifyBlobHead(headBytes, mime);
               if (headKind === "safe") {
@@ -8359,13 +8468,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                 return safePromiseThen(
                   fullP,
                   (fullBytes: Uint8Array) => {
+                    if (!isAsyncEpochCurrent(ownerEpoch)) return undefined as unknown as Blob;
                     const check = headKind === "css" ? inspectCssBlobPayload(fullBytes, mime) : inspectSvgPayload(fullBytes, mime);
                     applyBlobVerdict(b, check.ok ? "safe" : "blocked");
                     return b;
                   },
                   () => {
                     _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
-                    return b;
+                    return isAsyncEpochCurrent(ownerEpoch) ? b : (undefined as unknown as Blob);
                   },
                 ) as Promise<Blob>;
               }
@@ -8377,17 +8487,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               return safePromiseThen(
                 fullP,
                 (fullBytes: Uint8Array) => {
+                  if (!isAsyncEpochCurrent(ownerEpoch)) return undefined as unknown as Blob;
                   const check = isRasterBytesWithinLimit(fullBytes, false);
                   applyBlobVerdict(b, check.ok ? "safe" : "blocked");
                   return b;
                 },
                 () => {
                   _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
-                  return b;
+                  return isAsyncEpochCurrent(ownerEpoch) ? b : (undefined as unknown as Blob);
                 },
               );
             },
-            () => b,
+            () => (isAsyncEpochCurrent(ownerEpoch) ? b : (undefined as unknown as Blob)),
           );
         }) as Promise<Blob>;
         return gateEpochPromise(inspected, ownerEpoch);
@@ -10296,6 +10407,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         },
       });
     }
+    // Seal CSSStyleSheet and CSSStyleSheet.prototype so untrusted code cannot define
+    // `CSSStyleSheet.prototype.then` to intercept `sheet.replace()` Promise resolution
+    // across epoch resets.
+    sealPlatformObject(sheetProto);
+    sealPlatformObject(CSSStyleSheet);
   }
 
   if (typeof CSSGroupingRule !== "undefined") {
@@ -11196,6 +11312,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       getIndexedParamDesc && typeof getIndexedParamDesc.value === "function"
         ? (getIndexedParamDesc.value as (target: number, index: number) => unknown)
         : null;
+    const getTexParamDesc = _ObjectGetOwnPropertyDescriptor(proto, "getTexParameter");
+    const origGetTexParam =
+      getTexParamDesc && typeof getTexParamDesc.value === "function"
+        ? (getTexParamDesc.value as (target: number, pname: number) => unknown)
+        : null;
     const isTfDesc = isWebGL2 ? _ObjectGetOwnPropertyDescriptor(proto, "isTransformFeedback") : undefined;
     const origIsTransformFeedback =
       isTfDesc && typeof isTfDesc.value === "function" ? (isTfDesc.value as (tf: unknown) => boolean) : null;
@@ -11974,16 +12095,48 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const slots = _ReflectApply(_WeakMapGet, texLevelBytes, [tex]) as Map<string, number> | undefined;
           const hasStorage = slots ? (_ReflectApply(_MapGet, slots, ["storage"]) as number | undefined) !== undefined : false;
           if (slots && !hasStorage) {
+            let baseLevel = 0;
+            let baseLevelQueried = !isWebGL2;
+            if (isWebGL2 && origGetTexParam) {
+              try {
+                const rawBase = _Number(_ReflectApply(origGetTexParam, this, [target, 0x813c /* TEXTURE_BASE_LEVEL */]));
+                if (_isFinite(rawBase) && rawBase >= 0 && rawBase < MAX_WEBGL_MIP_LEVELS) {
+                  baseLevel = _MathFloor(rawBase);
+                  baseLevelQueried = true;
+                }
+              } catch {
+                baseLevelQueried = false;
+              }
+            }
             let baseBytes = 0;
             if (target === 0x8513 /* TEXTURE_CUBE_MAP */) {
               for (let face = 0x8515; face <= 0x851a; face++) {
-                baseBytes += (_ReflectApply(_MapGet, slots, [`${face}:0`]) as number | undefined) ?? 0;
+                let faceBytes = (_ReflectApply(_MapGet, slots, [`${face}:${baseLevel}`]) as number | undefined) ?? 0;
+                if (isWebGL2 && !baseLevelQueried && faceBytes === 0) {
+                  for (let lvl = 0; lvl < MAX_WEBGL_MIP_LEVELS; lvl++) {
+                    const lvlBytes = (_ReflectApply(_MapGet, slots, [`${face}:${lvl}`]) as number | undefined) ?? 0;
+                    if (lvlBytes > faceBytes) faceBytes = lvlBytes;
+                  }
+                }
+                baseBytes += faceBytes;
               }
             } else {
-              baseBytes = (_ReflectApply(_MapGet, slots, [`${target}:0`]) as number | undefined) ?? 0;
+              baseBytes = (_ReflectApply(_MapGet, slots, [`${target}:${baseLevel}`]) as number | undefined) ?? 0;
+              if (isWebGL2 && !baseLevelQueried && baseBytes === 0) {
+                for (let lvl = 0; lvl < MAX_WEBGL_MIP_LEVELS; lvl++) {
+                  const lvlBytes = (_ReflectApply(_MapGet, slots, [`${target}:${lvl}`]) as number | undefined) ?? 0;
+                  if (lvlBytes > baseBytes) baseBytes = lvlBytes;
+                }
+              }
             }
             if (baseBytes > 0) {
-              update = prepareTextureSlot(tex, `${target}:mipchain`, _MathCeil(baseBytes / 3), "WebGL generateMipmap");
+              const mipBytes = _MathCeil(baseBytes / 3);
+              if (baseBytes + mipBytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
+                throw new _RangeError(
+                  `WebGL generateMipmap total texture allocation (${baseBytes + mipBytes} bytes) exceeds per-texture limit.`,
+                );
+              }
+              update = prepareTextureSlot(tex, `${target}:mipchain`, mipBytes, "WebGL generateMipmap");
             }
           }
         }
@@ -12396,6 +12549,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         return function (this: unknown, obj: unknown) {
           const res = _ReflectApply(orig, this, arguments);
           if (obj && typeof obj === "object" && canDeleteOnContext(this, obj)) {
+            // Per WebGL 1.0 §5.14 / OpenGL ES 3.0 §5.1.2-5.1.3, deleting an already-deleted
+            // texture, renderbuffer, or buffer is a complete no-op and MUST NOT detach it from
+            // any currently bound container that still retains its VRAM.
+            if (_ReflectApply(_WeakSetHas, deletedResources, [obj])) {
+              return res;
+            }
             _ReflectApply(_WeakSetAdd, deletedResources, [obj]);
             // Per OpenGL ES spec, deleting an object detaches it from currently bound containers
             // on this context, but unbound FBOs/VAOs/TransformFeedbacks continue retaining its VRAM.

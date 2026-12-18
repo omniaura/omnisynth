@@ -215,11 +215,13 @@ const awaitingIR = new _Set<ConvolverNode>();
 let evalEpoch = 0;
 let evalActive = true;
 let evalExecutionActive = false;
+let inHostReverbCreate = 0;
 let inQueryArcDepth = 0;
 let trackUntrustedContexts = false;
 const untrustedAudioContexts = new _Map<AudioContext, (() => void) | undefined>();
 const untrustedOfflineDrains = new _Map<OfflineAudioContext, () => void>();
 let initialGlobalKeys: Set<PropertyKey> | null = null;
+let globalDefineGuard: { enable(): void; scrubBlockedProtos(): void } | null = null;
 const MAX_EVAL_TIMERS = 64;
 const evalTimeouts = new _Map<number, number>();
 const evalIntervals = new _Map<number, number>();
@@ -252,7 +254,7 @@ installAudioAllocationGuards({
   soundfontNullOnError: true,
   OfflineAudioContextCtor: _OfflineAudioContext,
   blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS,
-  allowUntrustedContext: () => inQueryArcDepth === 0,
+  allowUntrustedContext: () => (evalExecutionActive || inHostReverbCreate > 0 || activeToneContext !== null) && inQueryArcDepth === 0,
   disableOfflineSuspend: true,
   asyncEpoch: cliAsyncEpoch,
   onAudioContextCreated: (ctx, releaseSlot) => {
@@ -326,6 +328,7 @@ function closeUntrustedCliContexts(): void {
 }
 
 function scrubUntrustedCliGlobals(): void {
+  globalDefineGuard?.scrubBlockedProtos();
   if (!initialGlobalKeys) return;
   const keys = _ReflectOwnKeys(globalThis);
   for (let i = 0; i < keys.length; i++) {
@@ -381,8 +384,8 @@ function installCliEvalTimers(): void {
   };
   defineTimer("setTimeout", function setTimeout(cb: unknown, delay?: unknown, ...rest: unknown[]) {
     if (typeof cb !== "function") throw new _Error("Render host setTimeout() requires a function callback.");
-    if (inQueryArcDepth > 0) {
-      throw new _Error("Render host setTimeout() is disabled during pattern queries.");
+    if (inQueryArcDepth > 0 || (!evalExecutionActive && activeToneContext === null)) {
+      throw new _Error("Render host setTimeout() is disabled outside active evaluation.");
     }
     const msRaw = _Number(delay ?? 0);
     const ms = _isFinite(msRaw) && msRaw > 0 ? _MathMin(msRaw, 60_000) : 0;
@@ -395,7 +398,7 @@ function installCliEvalTimers(): void {
     try {
       handle = _setTimeout(() => {
         _ReflectApply(_MapDelete, evalTimeouts, [handle]);
-        if (ownerEpoch !== evalEpoch || inQueryArcDepth > 0) return;
+        if (ownerEpoch !== evalEpoch || inQueryArcDepth > 0 || (!evalExecutionActive && activeToneContext === null)) return;
         _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
       }, ms) as unknown as number;
     } finally {
@@ -413,8 +416,8 @@ function installCliEvalTimers(): void {
   });
   defineTimer("setInterval", function setInterval(cb: unknown, delay?: unknown, ...rest: unknown[]) {
     if (typeof cb !== "function") throw new _Error("Render host setInterval() requires a function callback.");
-    if (inQueryArcDepth > 0) {
-      throw new _Error("Render host setInterval() is disabled during pattern queries.");
+    if (inQueryArcDepth > 0 || (!evalExecutionActive && activeToneContext === null)) {
+      throw new _Error("Render host setInterval() is disabled outside active evaluation.");
     }
     const msRaw = _Number(delay ?? 0);
     const ms = _isFinite(msRaw) && msRaw > 0 ? _MathMax(16, _MathMin(msRaw, 60_000)) : 16;
@@ -426,7 +429,7 @@ function installCliEvalTimers(): void {
     pendingEvalIntervals++;
     try {
       handle = _setInterval(() => {
-        if (ownerEpoch !== evalEpoch || inQueryArcDepth > 0) {
+        if (ownerEpoch !== evalEpoch || inQueryArcDepth > 0 || (!evalExecutionActive && activeToneContext === null)) {
           _ReflectApply(_MapDelete, evalIntervals, [handle]);
           _clearInterval(handle);
           return;
@@ -449,8 +452,8 @@ function installCliEvalTimers(): void {
   if (_requestAnimationFrame && _cancelAnimationFrame) {
     const scopedRaf = function requestAnimationFrame(cb: unknown) {
       if (typeof cb !== "function") throw new _Error("Render host requestAnimationFrame() requires a function callback.");
-      if (inQueryArcDepth > 0) {
-        throw new _Error("Render host requestAnimationFrame() is disabled during pattern queries.");
+      if (inQueryArcDepth > 0 || (!evalExecutionActive && activeToneContext === null)) {
+        throw new _Error("Render host requestAnimationFrame() is disabled outside active evaluation.");
       }
       if (_mapSize(evalRafs) + pendingEvalRafs >= MAX_EVAL_TIMERS) {
         throw new _Error("Render host requestAnimationFrame() active callback limit exceeded.");
@@ -461,7 +464,7 @@ function installCliEvalTimers(): void {
       try {
         handle = _requestAnimationFrame((ts: number) => {
           _ReflectApply(_MapDelete, evalRafs, [handle]);
-          if (ownerEpoch !== evalEpoch || inQueryArcDepth > 0) return;
+          if (ownerEpoch !== evalEpoch || inQueryArcDepth > 0 || (!evalExecutionActive && activeToneContext === null)) return;
           _ReflectApply(cb as (t: number) => unknown, undefined, [ts]);
         });
       } finally {
@@ -800,7 +803,7 @@ function init(): Promise<void> {
     });
     installCliEvalTimers();
     scopedListeners.activate();
-    const globalDefineGuard = installGlobalDefineGuard({ label: "the render host" });
+    globalDefineGuard = installGlobalDefineGuard({ label: "the render host" });
     lockSandboxBuiltins();
     const baselineKeys = new _Set<PropertyKey>();
     const currentOwn = _ReflectOwnKeys(globalThis);
@@ -1468,7 +1471,13 @@ let activeToneContext: OfflineAudioContext | null = null;
         return silent;
       }
       renderReverbGenerations++;
-      const convolver = _ReflectApply(create, this, args);
+      if (isHostContext) inHostReverbCreate++;
+      let convolver: ReverbNode;
+      try {
+        convolver = _ReflectApply(create, this, args);
+      } finally {
+        if (isHostContext) inHostReverbCreate--;
+      }
       if (rawDuration !== undefined) convolver.duration = args[0];
       if (rawFade !== undefined) convolver.fade = args[1];
       if (isHostContext && !args[4] && !convolver.buffer) _ReflectApply(_SetAdd, awaitingIR, [convolver]);
@@ -1501,11 +1510,14 @@ let activeToneContext: OfflineAudioContext | null = null;
             if (g.length > 3 && g[3] !== undefined) g[3] = clampReverbFreq(g[3], 5000);
             const trackIR = isHostContext && !g[4];
             if (trackIR) _ReflectApply(_SetAdd, awaitingIR, [convolver]);
+            if (isHostContext) inHostReverbCreate++;
             try {
               _ReflectApply(generate, convolver, g);
             } catch (err) {
               if (trackIR) _ReflectApply(_SetDelete, awaitingIR, [convolver]);
               throw err;
+            } finally {
+              if (isHostContext) inHostReverbCreate--;
             }
             if (gDur !== undefined) convolver.duration = g[0];
             if (gFade !== undefined) convolver.fade = g[1];
@@ -1523,7 +1535,7 @@ scopedListeners = installScopedEventListeners({
   label: "the render host",
   initialBypass: true,
   pruneAddedDomNodes: true,
-  allowUntrustedRegistration: () => inQueryArcDepth === 0,
+  allowUntrustedRegistration: () => (evalExecutionActive || inHostReverbCreate > 0 || activeToneContext !== null) && inQueryArcDepth === 0,
   allowAudioNodeEnded: (receiver) => {
     if (!receiver || typeof receiver !== "object" || !_AudioNodeContextGet) return false;
     try {

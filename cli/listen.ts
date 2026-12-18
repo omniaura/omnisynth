@@ -425,7 +425,7 @@ export async function listen(o: ListenOptions): Promise<ListenReport> {
       const fallback = error instanceof MediaUnavailable || /^No Ditto credential/.test((error as Error).message);
       if (via === "router" || !fallback) throw error;
       fallbackReason = (error as Error).message;
-      log(`Ditto Router could not take the audio (${fallbackReason.slice(0, 160)}); falling back to the Gemini API`);
+      log(`Ditto Router could not take the audio (${sanitizeListenInline(fallbackReason).slice(0, 160)}); falling back to the Gemini API`);
     }
   }
   if (!reply) {

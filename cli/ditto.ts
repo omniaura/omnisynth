@@ -13,6 +13,7 @@ import { dirname, join } from "node:path";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../shared/ditto-cli-login.ts";
 import { assertMatchingDittoOrigins, assertSafePathSegment, DEFAULT_DITTO_API_ORIGIN, DEFAULT_DITTO_ROUTER_ORIGIN, readBoundedResponseJson, readBoundedResponseText, validateDittoExternalUrl } from "../shared/http.ts";
 import { redactSecrets } from "../shared/redact.ts";
+import { sanitizeCliText } from "../shared/sanitize.ts";
 
 export const DEFAULT_COMPOSE_MODEL = "anthropic/claude-sonnet-5.5";
 
@@ -322,7 +323,7 @@ async function revokeEndpointKey(accountKey: string, endpointId: string, keyId: 
     const safeKeyId = assertSafePathSegment(keyId, "endpoint key ID");
     await management(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys/${encodeURIComponent(safeKeyId)}`, undefined, "DELETE");
   } catch (error) {
-    log(`could not revoke previous OmniSynth CLI key (${redact((error as Error).message, accountKey)})`);
+    log(`could not revoke previous OmniSynth CLI key (${sanitizeCliText(redact((error as Error).message, accountKey), 512)})`);
   }
 }
 
@@ -402,7 +403,7 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
       contextCompaction: "off",
     });
     endpoint = "endpoint" in created ? created.endpoint : created;
-    log(`created Ditto endpoint ${endpoint.slug} (passthrough, memory recording off) for OmniSynth`);
+    log(`created Ditto endpoint ${sanitizeCliText(String(endpoint.slug ?? ""), 128)} (passthrough, memory recording off) for OmniSynth`);
   }
   const safeEndpointId = assertSafePathSegment(endpoint.id, "endpoint ID");
   const minted = await management<{ key?: string; id?: string }>(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys`, { name: `OmniSynth CLI on ${hostname().split(".")[0] || "this machine"}` });
@@ -426,10 +427,10 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
       writeEndpointCache(latest);
     });
     cachedNewKey = true;
-    log(`minted an OmniSynth CLI key on ${endpoint.slug}`);
+    log(`minted an OmniSynth CLI key on ${sanitizeCliText(String(endpoint.slug ?? ""), 128)}`);
   } catch (error) {
     // Still use the key just minted rather than discarding it for the account key.
-    log(`minted an OmniSynth CLI key on ${endpoint.slug} but could not cache it (${(error as Error).message}); the next run will mint another`);
+    log(`minted an OmniSynth CLI key on ${sanitizeCliText(String(endpoint.slug ?? ""), 128)} but could not cache it (${sanitizeCliText((error as Error).message, 512)}); the next run will mint another`);
   }
   // Best-effort revoke ONLY when replacing an invalid/stale cached key from this same API origin and model.
   if (

@@ -2527,7 +2527,9 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const origWindowNameDesc =
     _ObjectGetOwnPropertyDescriptor(target, "name") ??
     (winProtoForName ? _ObjectGetOwnPropertyDescriptor(winProtoForName, "name") : undefined);
+  const origWindowNameGet = origWindowNameDesc?.get;
   const origWindowNameSet = origWindowNameDesc?.set;
+  const origWindowNameIsOwn = _ObjectGetOwnPropertyDescriptor(target, "name") !== undefined;
   let capturedCssHighlights: object | null = null;
   let origCssHighlightsClear: ((this: unknown) => void) | undefined;
   try {
@@ -3636,18 +3638,34 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       try { _ReflectApply(origCssHighlightsClear, capturedCssHighlights, []); } catch { /* ignore */ }
     }
     const ownNameDesc = _ObjectGetOwnPropertyDescriptor(target, "name");
-    if (
-      ownNameDesc &&
-      (ownNameDesc.configurable !== false || ("value" in ownNameDesc && ownNameDesc.writable !== false))
-    ) {
-      try {
-        _ObjectDefineProperty(target, "name", {
-          value: "",
-          writable: "value" in ownNameDesc ? ownNameDesc.writable : true,
-          enumerable: ownNameDesc.enumerable,
-          configurable: ownNameDesc.configurable,
-        });
-      } catch { /* ignore */ }
+    if (ownNameDesc) {
+      const isNativeAccessor =
+        origWindowNameSet !== undefined &&
+        ownNameDesc.get === origWindowNameGet &&
+        ownNameDesc.set === origWindowNameSet;
+      if (!isNativeAccessor) {
+        if (origWindowNameSet && !origWindowNameIsOwn && ownNameDesc.configurable !== false) {
+          try { _ReflectDeleteProperty(target, "name"); } catch { /* ignore */ }
+        } else if (origWindowNameSet && origWindowNameIsOwn && ownNameDesc.configurable !== false) {
+          try {
+            _ObjectDefineProperty(target, "name", {
+              get: origWindowNameGet,
+              set: origWindowNameSet,
+              enumerable: origWindowNameDesc?.enumerable ?? true,
+              configurable: origWindowNameDesc?.configurable ?? true,
+            });
+          } catch { /* ignore */ }
+        } else if (ownNameDesc.configurable !== false || ("value" in ownNameDesc && ownNameDesc.writable !== false)) {
+          try {
+            _ObjectDefineProperty(target, "name", {
+              value: "",
+              writable: "value" in ownNameDesc ? ownNameDesc.writable : true,
+              enumerable: ownNameDesc.enumerable,
+              configurable: ownNameDesc.configurable,
+            });
+          } catch { /* ignore */ }
+        }
+      }
     }
     if (origWindowNameSet) {
       try { _ReflectApply(origWindowNameSet, target, [""]); } catch { /* ignore */ }

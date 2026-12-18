@@ -17643,6 +17643,25 @@ test("Pass 60: AVIF uvlc desync, EXIF/irot createImageBitmap orientation, create
         assert.ok(lastReceivedOpts.resizeWidth <= 4, "rotated 16384x16 with resizeWidth=4096 must scale resizeWidth down to <= 4");
         bm1.close();
 
+        // Ambiguous orientation metadata on a 5000x100 JPEG with { resizeWidth: 4000 } must keep
+        // the resize 1-dimensional (no forced resizeHeight=4096 distortion) while capping resizeWidth <= 81.
+        const ambigJpeg = new Uint8Array([
+          0xff, 0xd8,
+          0xff, 0xe1, 0x00, 0x0a, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x00, 0x00, // malformed EXIF -> maybeRotated
+          0xff, 0xc0, 0x00, 0x0b, 0x08,
+          0x00, 0x64, // height = 100
+          0x13, 0x88, // width = 5000
+          0x01, 0x01, 0x11, 0x00,
+          0xff, 0xd9,
+        ]);
+        const ambigBlob = new Blob([ambigJpeg], { type: "image/jpeg" });
+        lastReceivedOpts = null;
+        fakeOutDims = [81, 2];
+        const bmAmbig = await createImageBitmap(ambigBlob, { resizeWidth: 4000 });
+        assert.equal(lastReceivedOpts?.resizeHeight, undefined, "ambiguous orientation must keep resize 1-dimensional");
+        assert.ok(lastReceivedOpts && lastReceivedOpts.resizeWidth <= 82, "ambiguous orientation must cap resizeWidth for worst-case aspect");
+        bmAmbig.close();
+
         // Even if native decoder returns an ImageBitmap exceeding maxSurfaceDim, runBudgetedBitmap must reject & close it.
         fakeOutDims = [4096, 8192];
         const prevClosed = closedCount;
@@ -17938,6 +17957,23 @@ test("Pass 60: AVIF uvlc desync, EXIF/irot createImageBitmap orientation, create
         assert.equal(resCleared, 1, "resetEpoch must call performance.clearResourceTimings()");
         assert.equal(hlCleared, 1, "resetEpoch must clear CSS.highlights if present");
         assert.equal(fakeWin.name, "", "resetEpoch must reset window.name");
+
+        // Shadowing own window.name over a prototype/own native accessor must also be cleared on resetEpoch.
+        let nativeBackingName = "initial";
+        class FakeWinWithProtoName {}
+        Object.defineProperty(FakeWinWithProtoName.prototype, "name", {
+          configurable: true,
+          enumerable: true,
+          get() { return nativeBackingName; },
+          set(v) { nativeBackingName = String(v); },
+        });
+        const protoWin = new FakeWinWithProtoName();
+        protoWin.Window = FakeWinWithProtoName;
+        const protoScoped = installScopedEventListeners({ target: protoWin, label: "Pass60ProtoName" });
+        Object.defineProperty(protoWin, "name", { value: "shadowed-secret", writable: true, configurable: true, enumerable: true });
+        protoScoped.resetEpoch();
+        assert.equal(protoWin.name, "", "resetEpoch must clear shadowed own window.name");
+        assert.equal(nativeBackingName, "", "resetEpoch must also invoke native window.name setter");
 
         lockSandboxBuiltins({ target: fakeWin, includeIterators: false });
         for (const [label, obj] of [

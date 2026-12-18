@@ -7210,22 +7210,33 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (resizeW !== undefined) {
           const estHNormal = (resizeW * srcH) / srcW;
           const estHSwapped = allowSwapOrientation ? (resizeW * srcW) / srcH : 0;
-          if (estHNormal > maxDim || estHSwapped > maxDim) {
+          if (estHNormal > maxDim) {
             const useSwapped = allowSwapOrientation && estHSwapped > estHNormal;
-            const effSrcW = useSwapped ? srcH : srcW;
-            const effSrcH = useSwapped ? srcW : srcH;
-            resizeH = maxDim;
-            resizeW = capDim((maxDim * effSrcW) / effSrcH, 1);
+            if (useSwapped) {
+              // Orientation is ambiguous: cap width for worst-case orientation while keeping the
+              // resize 1-dimensional so neither normal nor swapped decoding distorts the aspect ratio.
+              resizeW = capDim((maxDim * srcH) / srcW, 1);
+            } else {
+              resizeH = maxDim;
+              resizeW = capDim((maxDim * srcW) / srcH, 1);
+            }
+          } else if (estHSwapped > maxDim) {
+            // Ambiguous orientation: keep 1-dimensional resizeWidth capped so swapped height <= maxDim.
+            resizeW = capDim((maxDim * srcH) / srcW, 1);
           }
         } else if (resizeH !== undefined) {
           const estWNormal = (resizeH * srcW) / srcH;
           const estWSwapped = allowSwapOrientation ? (resizeH * srcH) / srcW : 0;
-          if (estWNormal > maxDim || estWSwapped > maxDim) {
+          if (estWNormal > maxDim) {
             const useSwapped = allowSwapOrientation && estWSwapped > estWNormal;
-            const effSrcW = useSwapped ? srcH : srcW;
-            const effSrcH = useSwapped ? srcW : srcH;
-            resizeW = maxDim;
-            resizeH = capDim((maxDim * effSrcH) / effSrcW, 1);
+            if (useSwapped) {
+              resizeH = capDim((maxDim * srcW) / srcH, 1);
+            } else {
+              resizeW = maxDim;
+              resizeH = capDim((maxDim * srcH) / srcW, 1);
+            }
+          } else if (estWSwapped > maxDim) {
+            resizeH = capDim((maxDim * srcW) / srcH, 1);
           }
         }
       } else if (!srcDims && hasW !== hasH) {
@@ -7427,7 +7438,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           appliesOrientation && inspected.swappedOrientation && !inspected.maybeRotated
             ? [inspected.height, inspected.width]
             : srcDims;
-        const allowSwapOrientation = appliesOrientation && Boolean(inspected.maybeRotated || inspected.swappedOrientation);
+        const allowSwapOrientation = appliesOrientation && Boolean(inspected.maybeRotated);
         const cleanOpts = hasOpts ? sanitizeBitmapOptions(rawOptsSnap, effectiveSrcDims, allowSwapOrientation) : undefined;
         const hasResize = cleanOpts?.resizeWidth !== undefined || cleanOpts?.resizeHeight !== undefined;
         if ((srcDims[0] > maxDim || srcDims[1] > maxDim) && !hasResize) {

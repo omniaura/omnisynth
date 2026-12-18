@@ -156,6 +156,15 @@ test("Pass 60: prepareSource notices, copyVendorTreeSafe, and collectCliNotices 
     assert.equal(existsSync(join(vendorDest, "cert.pem")), false, "*.pem must be excluded from staged vendor tree");
     assert.equal(existsSync(join(vendorDest, ".git")), false, ".git must be excluded from staged vendor tree");
 
+    // Dangling symlink / uninspectable vendor entry must fail the build rather than silently omitting files.
+    symlinkSync(join(root, "does-not-exist-target"), join(vendorSrc, "broken-link.js"));
+    assert.throws(
+      () => copyVendorTreeSafe(vendorSrc, join(root, "vendor-staged-broken")),
+      /copyVendorTreeSafe: cannot inspect/,
+      "copyVendorTreeSafe must fail closed when a vendor entry cannot be inspected",
+    );
+    rmSync(join(vendorSrc, "broken-link.js"));
+
     // 3. collectCliNotices() must reject symlinks to .env or .git/config.
     const badNoticeDir = join(root, "bad-notice-pkg");
     mkdirSync(join(badNoticeDir, ".git"), { recursive: true });

@@ -270,7 +270,7 @@ fn read_bridge_discovery_bounded(path: &Path) -> Option<String> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x20000 | 0x0800); // O_NOFOLLOW | O_NONBLOCK
+        options.custom_flags(0x8000 | 0x0800); // O_NOFOLLOW (0o100000) | O_NONBLOCK (0o4000) on arm64
     }
     let file = options.open(path).ok()?;
     let fd_meta = file.metadata().ok()?;

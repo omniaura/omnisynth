@@ -14,6 +14,11 @@ const _Boolean = Boolean;
 const _Error = Error;
 const _RangeError = RangeError;
 const _TypeError = TypeError;
+const _SyntaxError = SyntaxError;
+const _ReferenceError = ReferenceError;
+const _URIError = URIError;
+const _EvalError = EvalError;
+const _AggregateError = typeof AggregateError === "function" ? AggregateError : undefined;
 const _isFinite = Number.isFinite;
 const _isInteger = Number.isInteger;
 const _ArrayIsArray = Array.isArray;
@@ -589,6 +594,12 @@ export const BLOCKED_STRUDEL_GLOBALS: readonly string[] = [
   "createParams",
   // Superdough reverbGen leaks a BiquadFilterNode (and its OfflineAudioContext) onto window.filterNode
   "filterNode",
+  // `@strudel/core` keyboard state helpers maintain a private module-level key map (`rt`) that
+  // is never cleared on epoch reset and attaches window keydown/keyup listeners only once.
+  "getCurrentKeyboardState",
+  "keyDown",
+  "_keyDown",
+  "whenKey",
 ];
 
 /**
@@ -631,6 +642,7 @@ export const BLOCKED_STRUDEL_PATTERN_METHODS: readonly string[] = [
   "pitchwheel",
   "_pitchwheel",
   "markcss",
+  "whenKey",
 ];
 
 /** Core Pattern.prototype methods locked non-writable/non-configurable so untrusted patterns cannot poison query/composition pipelines. */
@@ -738,9 +750,12 @@ function lockReadOnlySilentWrite(target: Record<string, unknown>, name: string):
   }
 }
 
+const FRACTION_INSTANCE_OVERRIDE_KEYS = new _Set<string>(["s", "n", "d"]);
+
 function sealPrototypeObject(
   proto: object | ((...args: never[]) => unknown) | null | undefined,
   silentWriteKeys?: Set<string>,
+  instanceOverrideKeys?: Set<string>,
 ): void {
   if (!proto || (typeof proto !== "object" && typeof proto !== "function")) return;
   const keys = _ReflectOwnKeys(proto);
@@ -753,6 +768,28 @@ function sealPrototypeObject(
       continue;
     }
     if ("value" in desc) {
+      if (typeof key === "string" && instanceOverrideKeys && _ReflectApply(_SetHas, instanceOverrideKeys, [key])) {
+        const defaultVal = desc.value;
+        _ObjectDefineProperty(proto, key, {
+          configurable: false,
+          enumerable: desc.enumerable ?? false,
+          get() {
+            return defaultVal;
+          },
+          set(this: unknown, nextVal: unknown) {
+            if (this === proto || !this || (typeof this !== "object" && typeof this !== "function")) {
+              throw new _TypeError(`Cannot modify sealed prototype property '${key}'.`);
+            }
+            _ObjectDefineProperty(this, key, {
+              value: nextVal,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          },
+        });
+        continue;
+      }
       _ObjectDefineProperty(proto, key, {
         configurable: false,
         writable: false,
@@ -1058,10 +1095,39 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
     }
     for (const coreCtorName of ["Pattern", "State", "Hap", "TimeSpan", "Fraction"] as const) {
       const ctor = target[coreCtorName] as unknown;
+      const protoOverrideKeys = coreCtorName === "Fraction" ? FRACTION_INSTANCE_OVERRIDE_KEYS : undefined;
       if (typeof ctor === "function") {
         const coreProto = (ctor as { prototype?: unknown }).prototype;
         if (coreProto && typeof coreProto === "object") {
-          sealPrototypeObject(coreProto);
+          sealPrototypeObject(coreProto, undefined, protoOverrideKeys);
+        }
+        // `@strudel/core`'s `Fraction` is an arrow factory (`const m = (t) => T(t); m._original = T;`)
+        // whose own `.prototype` is `undefined`, leaving `Fraction._original` and `Fraction._original.prototype`
+        // (`Object.getPrototypeOf(Fraction(0))`) extensible unless sealed explicitly.
+        const origCtor = (ctor as { _original?: unknown })._original;
+        if (typeof origCtor === "function") {
+          const origProto = (origCtor as { prototype?: unknown }).prototype;
+          if (origProto && typeof origProto === "object") {
+            sealPrototypeObject(origProto, undefined, protoOverrideKeys);
+          }
+          sealPrototypeObject(origCtor as (...args: never[]) => unknown);
+        }
+        if (coreCtorName === "Fraction") {
+          try {
+            const sample = _ReflectApply(ctor as (n: number) => unknown, undefined, [0]);
+            if (sample && typeof sample === "object") {
+              const sampleProto = _ObjectGetPrototypeOf(sample);
+              if (sampleProto && typeof sampleProto === "object" && sampleProto !== Object.prototype) {
+                sealPrototypeObject(sampleProto, undefined, FRACTION_INSTANCE_OVERRIDE_KEYS);
+                const sampleCtor = (sampleProto as { constructor?: unknown }).constructor;
+                if (typeof sampleCtor === "function" && sampleCtor !== Object) {
+                  sealPrototypeObject(sampleCtor as (...args: never[]) => unknown);
+                }
+              }
+            }
+          } catch {
+            /* ignore if Fraction(0) is unavailable in synthetic test scopes */
+          }
         }
         sealPrototypeObject(ctor as (...args: never[]) => unknown);
         const ctorDesc = _ObjectGetOwnPropertyDescriptor(target, coreCtorName);
@@ -4107,7 +4173,10 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "ImageBitmap",
   "CSSStyleSheet",
   "CSSStyleDeclaration",
+  "StylePropertyMap",
+  "StylePropertyMapReadOnly",
   "StyleSheetList",
+  "Selection",
   "DOMImplementation",
   "DOMStringMap",
   "AnimationTimeline",
@@ -4117,6 +4186,7 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "Attr",
   "NodeList",
   "HTMLCollection",
+  "HTMLAllCollection",
   "DOMTokenList",
   "Node",
   "Element",
@@ -4312,6 +4382,51 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       addProtoChain(proto);
       if (_ReflectApply(_SetHas, ERROR_BUILTIN_NAMES, [name])) {
         _ReflectApply(_SetAdd, errorProtos, [proto as object]);
+      }
+    }
+  }
+
+  // Seal native JS error intrinsics captured at module load (and probe native `%SyntaxError%` in
+  // foreign/VM targets) so libraries like `@strudel/mini` that overwrite `globalThis.SyntaxError`
+  // with Peggy's parser `SyntaxError` before `lockSandboxBuiltins()` cannot leave native
+  // `%SyntaxError%` and `%SyntaxError.prototype%` unsealed and extensible.
+  const sealNativeErrorCtor = (errCtor: unknown) => {
+    if (typeof errCtor !== "function") return;
+    addCtor(errCtor);
+    const errProto = (errCtor as { prototype?: unknown }).prototype;
+    if (errProto && typeof errProto === "object") {
+      addProtoChain(errProto);
+      _ReflectApply(_SetAdd, errorProtos, [errProto]);
+    }
+  };
+  if (target === (globalThis as Record<string, unknown>)) {
+    for (const nativeErr of [
+      _Error,
+      _TypeError,
+      _RangeError,
+      _SyntaxError,
+      _ReferenceError,
+      _URIError,
+      _EvalError,
+      _AggregateError,
+    ]) {
+      sealNativeErrorCtor(nativeErr);
+    }
+  } else {
+    try {
+      const jsonParse = (target.JSON as { parse?: (s: string) => unknown } | undefined)?.parse;
+      if (typeof jsonParse === "function") {
+        _ReflectApply(jsonParse, target.JSON, ["{"]);
+      }
+    } catch (err) {
+      if (err && typeof err === "object") {
+        const synProto = _ObjectGetPrototypeOf(err);
+        if (synProto && typeof synProto === "object" && synProto !== objectProto) {
+          addProtoChain(synProto);
+          _ReflectApply(_SetAdd, errorProtos, [synProto]);
+          const synCtor = (synProto as { constructor?: unknown }).constructor;
+          if (typeof synCtor === "function" && synCtor !== objectCtor) addCtor(synCtor);
+        }
       }
     }
   }
@@ -4646,9 +4761,13 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     if (!el || typeof el !== "object") return;
     const rec = el as Record<string, unknown>;
     try { sealHostSingleton(rec.style); } catch { /* ignore */ }
+    try { sealHostSingleton(rec.attributeStyleMap); } catch { /* ignore */ }
     try { sealHostSingleton(rec.classList); } catch { /* ignore */ }
+    try { sealHostSingleton(rec.part); } catch { /* ignore */ }
     try { sealHostSingleton(rec.dataset); } catch { /* ignore */ }
     try { sealHostSingleton(rec.attributes); } catch { /* ignore */ }
+    try { sealHostSingleton(rec.children); } catch { /* ignore */ }
+    try { sealHostSingleton(rec.childNodes); } catch { /* ignore */ }
     sealHostSingleton(el);
   };
   if (docObj && typeof docObj === "object") {
@@ -4669,6 +4788,27 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       }
     } catch { /* ignore */ }
     try { sealHostSingleton(docRec.styleSheets); } catch { /* ignore */ }
+    try {
+      const getSel = docRec.getSelection;
+      if (typeof getSel === "function") {
+        const sel = _ReflectApply(getSel as () => unknown, docObj, []);
+        if (sel && typeof sel === "object") {
+          const selProto = _ObjectGetPrototypeOf(sel) as object | null;
+          if (selProto && selProto !== objectProto) sealHostSingleton(selProto);
+          sealHostSingleton(sel);
+        }
+      }
+    } catch { /* ignore */ }
+    for (const collKey of ["scripts", "links", "images", "forms", "embeds", "plugins", "all"] as const) {
+      try {
+        const coll = docRec[collKey];
+        if (coll !== null && coll !== undefined) {
+          const collProto = _ObjectGetPrototypeOf(coll) as object | null;
+          if (collProto && collProto !== objectProto) sealHostSingleton(collProto);
+          sealHostSingleton(coll);
+        }
+      } catch { /* ignore */ }
+    }
     sealHostSingleton(docRec);
   }
   const cryptoObj = target.crypto;

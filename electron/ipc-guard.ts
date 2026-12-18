@@ -5,7 +5,7 @@
  */
 import type { LookupAddress } from "node:dns";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
@@ -1182,28 +1182,72 @@ export function resolveTrustedDefaultUserDataDir(opts: {
 }
 
 /**
- * Validate that `OMNISYNTH_QA_USER_DATA_DIR` refers to a genuinely disposable profile directory
- * (never the default OS `userData` directory or an ancestor/descendant of it — including through
- * symlinks on existing ancestors of a not-yet-created path — and never a profile that already
- * contains `secrets.json`) before allowing QA profile redirection or consent auto-approval.
+ * Create a private `0700` directory and tighten its permissions without following symlinks
+ * (rejecting symlinked leaf directories and using `O_NOFOLLOW | O_DIRECTORY` + `fchmodSync`
+ * where supported so a path-based `chmod` race cannot retarget another directory).
  */
-export function isDisposableQaProfileDir(
+export function ensurePrivateDirNoFollow(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const lstat = lstatSync(dir);
+  if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
+    throw new Error(`Refusing symlink or non-directory private path: ${dir}`);
+  }
+  const oNoFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+  const oDirectory = typeof constants.O_DIRECTORY === "number" ? constants.O_DIRECTORY : 0;
+  if (oNoFollow && oDirectory) {
+    const fd = openSync(dir, constants.O_RDONLY | oNoFollow | oDirectory);
+    try {
+      const fdStat = fstatSync(fd);
+      if (!fdStat.isDirectory() || fdStat.dev !== lstat.dev || fdStat.ino !== lstat.ino) {
+        throw new Error(`Refusing swapped private directory: ${dir}`);
+      }
+      fchmodSync(fd, 0o700);
+    } finally {
+      closeSync(fd);
+    }
+    return;
+  }
+  chmodSync(dir, 0o700);
+}
+
+/**
+ * Validate that `OMNISYNTH_QA_USER_DATA_DIR` refers to a genuinely disposable profile directory
+ * (never a symlink leaf, never the default OS `userData` directory or an ancestor/descendant of it
+ * — including through symlinks on existing ancestors of a not-yet-created path — and never a
+ * profile that already contains `secrets.json`), returning its canonicalized real path or `null`.
+ */
+export function resolveDisposableQaProfileDir(
   rawQaDir: unknown,
   defaultUserDataDir: string | readonly string[],
-  opts: { resolveReal?: (p: string) => string; hasSecretsFile?: (dir: string) => boolean } = {},
-): boolean {
-  if (typeof rawQaDir !== "string" || !rawQaDir.trim() || /[\u0000-\u001f\u007f]/.test(rawQaDir)) return false;
+  opts: {
+    resolveReal?: (p: string) => string;
+    hasSecretsFile?: (dir: string) => boolean;
+    isSymlink?: (p: string) => boolean;
+  } = {},
+): string | null {
+  if (typeof rawQaDir !== "string" || !rawQaDir.trim() || /[\u0000-\u001f\u007f]/.test(rawQaDir)) return null;
   const defaultDirs = (Array.isArray(defaultUserDataDir) ? defaultUserDataDir : [defaultUserDataDir]).filter(
     (d): d is string => typeof d === "string" && d.trim().length > 0,
   );
-  if (defaultDirs.length === 0) return false;
+  if (defaultDirs.length === 0) return null;
   const resolveReal = opts.resolveReal ?? canonicalizePathOrAncestor;
   const qaResolved = resolve(rawQaDir.trim());
+  const isSymlinkLeaf =
+    opts.isSymlink ??
+    ((p: string) => {
+      try {
+        return lstatSync(p).isSymbolicLink();
+      } catch {
+        return false;
+      }
+    });
+  if (isSymlinkLeaf(qaResolved)) return null;
   const qaReal = resolveReal(qaResolved);
+  if (qaReal !== qaResolved && isSymlinkLeaf(qaReal)) return null;
   // Reject macOS APFS volume paths (`/System/Volumes/...`, including `/System/Volumes/Data/...`
   // firmlink aliases of `/Users/...` and `/private/...`) outright as QA profile directories.
   if (isInsideDirRaw(qaResolved, "/System/Volumes") || isInsideDirRaw(qaReal, "/System/Volumes")) {
-    return false;
+    return null;
   }
   const qaNormResolved = stripMacosDataVolumePrefix(qaResolved);
   const qaNormReal = stripMacosDataVolumePrefix(qaReal);
@@ -1216,7 +1260,7 @@ export function isDisposableQaProfileDir(
       isInsideDir(qaNormReal, defaultReal) ||
       isInsideDir(defaultReal, qaNormReal)
     ) {
-      return false;
+      return null;
     }
   }
   const hasSecrets = opts.hasSecretsFile ?? ((dir: string) => existsSync(resolve(dir, "secrets.json")));
@@ -1225,9 +1269,21 @@ export function isDisposableQaProfileDir(
     (qaReal !== qaResolved && hasSecrets(qaReal)) ||
     (qaNormReal !== qaReal && hasSecrets(qaNormReal))
   ) {
-    return false;
+    return null;
   }
-  return true;
+  return qaReal;
+}
+
+export function isDisposableQaProfileDir(
+  rawQaDir: unknown,
+  defaultUserDataDir: string | readonly string[],
+  opts: {
+    resolveReal?: (p: string) => string;
+    hasSecretsFile?: (dir: string) => boolean;
+    isSymlink?: (p: string) => boolean;
+  } = {},
+): boolean {
+  return resolveDisposableQaProfileDir(rawQaDir, defaultUserDataDir, opts) !== null;
 }
 
 /**
@@ -2335,6 +2391,7 @@ export const FATAL_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   "single-process",
   "in-process-gpu",
   "no-zygote",
+  "no-zygote-sandbox",
   "disable-gpu-sandbox",
   "disable-setuid-sandbox",
   "disable-namespace-sandbox",
@@ -2373,6 +2430,11 @@ export const FATAL_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   "enable-blink-test-features",
   "enable-experimental-web-platform-features",
   "expose-internals-for-testing",
+  "enable-gpu-benchmarking",
+  "enable-skia-benchmarking",
+  "enable-memory-benchmarking",
+  "enable-stats-collection-bindings",
+  "origin-trial-public-key",
   "force-fieldtrials",
   "force-fieldtrial-params",
   "custom-devtools-frontend",

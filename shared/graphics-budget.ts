@@ -1559,7 +1559,7 @@ function scanSvgPathData(
   }
 }
 const SVG_CSS_DISALLOWED_SIZE_PROP_RE =
-  /(?:^|[;{}\s)/])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|-webkit-logical-width|-webkit-logical-height|-webkit-min-logical-width|-webkit-min-logical-height|-webkit-max-logical-width|-webkit-max-logical-height|aspect-ratio|contain-intrinsic-size|contain-intrinsic-width|contain-intrinsic-height|contain-intrinsic-block-size|contain-intrinsic-inline-size|font-size|font-size-adjust|font|zoom|filter|backdrop-filter|-webkit-filter|-webkit-backdrop-filter|transform|-webkit-transform|scale|translate|rotate|offset|offset-path|offset-distance|offset-position|offset-anchor|baseline-shift|r|rx|ry|cx|cy|x|y|d|stroke-width|stroke-miterlimit|letter-spacing|word-spacing)\s*:/i;
+  /(?:^|[;{}\s)/])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|-webkit-logical-width|-webkit-logical-height|-webkit-min-logical-width|-webkit-min-logical-height|-webkit-max-logical-width|-webkit-max-logical-height|aspect-ratio|contain-intrinsic-size|contain-intrinsic-width|contain-intrinsic-height|contain-intrinsic-block-size|contain-intrinsic-inline-size|font-size|font-size-adjust|font|zoom|filter|backdrop-filter|-webkit-filter|-webkit-backdrop-filter|text-shadow|box-shadow|-webkit-box-shadow|transform|-webkit-transform|scale|translate|rotate|offset|offset-path|offset-distance|offset-position|offset-anchor|baseline-shift|r|rx|ry|cx|cy|x|y|d|stroke-width|stroke-miterlimit|letter-spacing|word-spacing)\s*:/i;
 const SVG_CSS_URL_FUNC_RE = /\burl\s*\(/i;
 const SVG_LOCAL_URL_REF_RE = /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)\s'"]+))(?:\s*\)|\s*$)/gi;
 const MAX_SVG_PATTERN_ELEMENTS = 16;
@@ -2267,6 +2267,45 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           }
         }
         if (hasOversizedGeom) break;
+      }
+      if (!hasOversizedGeom && attrs["stroke-miterlimit"]) {
+        const miterVals = attrs["stroke-miterlimit"];
+        for (let mi = 0; mi < miterVals.length; mi++) {
+          const decoded = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, decodeXmlAttrEntities(miterVals[mi]), []), []) as string;
+          if (decoded === "inherit" || decoded === "initial" || decoded === "unset" || decoded === "revert") continue;
+          const num = _Number(decoded);
+          if (!_isFinite(num) || num < 0 || num > 64) {
+            hasOversizedGeom = true;
+            break;
+          }
+        }
+      }
+      if (!hasOversizedGeom && attrs["font-size-adjust"]) {
+        const fsaVals = attrs["font-size-adjust"];
+        for (let fi = 0; fi < fsaVals.length; fi++) {
+          const decoded = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, decodeXmlAttrEntities(fsaVals[fi]), []), []) as string;
+          if (
+            decoded === "none" ||
+            decoded === "inherit" ||
+            decoded === "initial" ||
+            decoded === "unset" ||
+            decoded === "revert"
+          ) {
+            continue;
+          }
+          // Allow optional CSS Fonts 4 metric keyword (`ex-height`, `cap-height`, `ch-width`, `ic-width`, `ic-height`)
+          // followed by a bounded non-negative finite number <= 4; reject `from-font` or oversized multipliers.
+          const spaceIdx = _ReflectApply(_StringIndexOf, decoded, [" "]) as number;
+          const numPart =
+            spaceIdx > 0
+              ? (_ReflectApply(_StringTrim, _ReflectApply(_StringSlice, decoded, [spaceIdx + 1]), []) as string)
+              : decoded;
+          const num = _Number(numPart);
+          if (!_isFinite(num) || num < 0 || num > 4) {
+            hasOversizedGeom = true;
+            break;
+          }
+        }
       }
       if (!hasOversizedGeom) {
         const listAttrs = ["dx", "dy"] as const;
@@ -3897,6 +3936,13 @@ export type EncodedImageInspectionResult =
       swappedOrientation?: boolean;
       /** True when orientation metadata is ambiguous/conflicting so both [w,h] and [h,w] must be bounded. */
       maybeRotated?: boolean;
+      /**
+       * True when multi-frame/multi-entry/crop containers (GIF sub-frames exceeding logical screen,
+       * multi-entry ICO, multi-box WebP/JPEG/AVIF, or AVIF `clap` crop) make `[width, height]` an
+       * upper bound rather than the exact decoded aspect ratio; single-axis `createImageBitmap`
+       * resizes must fail closed and require both `resizeWidth` and `resizeHeight`.
+       */
+      aspectUncertain?: boolean;
     }
   | { ok: false; isSvg?: boolean; reason: string };
 
@@ -4007,8 +4053,10 @@ export function inspectEncodedImageDimensions(
     (bytes[4] === 0x37 || bytes[4] === 0x39) &&
     bytes[5] === 0x61
   ) {
-    let maxW = imgU16le(bytes, 6);
-    let maxH = imgU16le(bytes, 8);
+    const lsW = imgU16le(bytes, 6);
+    const lsH = imgU16le(bytes, 8);
+    let maxW = lsW;
+    let maxH = lsH;
     // Bounded walk over GIF blocks so sub-frames larger than the declared logical screen are still bounded.
     if (bytes.length >= 13) {
       const packed = bytes[10];
@@ -4054,7 +4102,14 @@ export function inspectEncodedImageDimensions(
       }
     }
     if (maxW < 1 || maxH < 1) return { ok: false, reason: "invalid GIF dimensions" };
-    return { ok: true, width: maxW, height: maxH, format: "gif" };
+    const aspectUncertain = lsW < 1 || lsH < 1 || maxW !== lsW || maxH !== lsH;
+    return {
+      ok: true,
+      width: maxW,
+      height: maxH,
+      format: "gif",
+      ...(aspectUncertain ? { aspectUncertain: true } : {}),
+    };
   }
 
   // JPEG (SOI = FF D8)
@@ -4063,6 +4118,9 @@ export function inspectEncodedImageDimensions(
     let markers = 0;
     let maxW = 0;
     let maxH = 0;
+    let firstSofW = 0;
+    let firstSofH = 0;
+    let aspectUncertain = false;
     let swappedOrientation = false;
     let sawNormalOrientation = false;
     let maybeRotated = false;
@@ -4098,6 +4156,12 @@ export function inspectEncodedImageDimensions(
         const h = imgU16be(bytes, pos + 3);
         const w = imgU16be(bytes, pos + 5);
         if (w < 1 || h < 1) return { ok: false, reason: "invalid JPEG SOF dimensions" };
+        if (firstSofW === 0) {
+          firstSofW = w;
+          firstSofH = h;
+        } else if (w !== firstSofW || h !== firstSofH) {
+          aspectUncertain = true;
+        }
         maxW = _MathMax(maxW, w);
         maxH = _MathMax(maxH, h);
       }
@@ -4115,6 +4179,7 @@ export function inspectEncodedImageDimensions(
       format: "jpeg",
       ...(swappedOrientation ? { swappedOrientation: true } : {}),
       ...(maybeRotated ? { maybeRotated: true } : {}),
+      ...(aspectUncertain ? { aspectUncertain: true } : {}),
     };
   }
 
@@ -4124,6 +4189,23 @@ export function inspectEncodedImageDimensions(
     let chunks = 0;
     let maxW = 0;
     let maxH = 0;
+    let vp8xW = 0;
+    let vp8xH = 0;
+    let firstChunkW = 0;
+    let firstChunkH = 0;
+    let aspectUncertain = false;
+    const recordWebpDims = (w: number, h: number) => {
+      if (w > 0 && h > 0) {
+        if (firstChunkW === 0) {
+          firstChunkW = w;
+          firstChunkH = h;
+        } else if (w !== firstChunkW || h !== firstChunkH) {
+          aspectUncertain = true;
+        }
+      }
+      maxW = _MathMax(maxW, w);
+      maxH = _MathMax(maxH, h);
+    };
     let swappedOrientation = false;
     let sawNormalOrientation = false;
     let maybeRotated = false;
@@ -4135,28 +4217,32 @@ export function inspectEncodedImageDimensions(
       if (imgMatch4(bytes, pos, 0x56, 0x50, 0x38, 0x20) && size >= 10) {
         // VP8 lossy keyframe
         if (bytes[body + 3] === 0x9d && bytes[body + 4] === 0x01 && bytes[body + 5] === 0x2a) {
-          maxW = _MathMax(maxW, imgU16le(bytes, body + 6) & 0x3fff);
-          maxH = _MathMax(maxH, imgU16le(bytes, body + 8) & 0x3fff);
+          recordWebpDims(imgU16le(bytes, body + 6) & 0x3fff, imgU16le(bytes, body + 8) & 0x3fff);
         }
       } else if (imgMatch4(bytes, pos, 0x56, 0x50, 0x38, 0x4c) && size >= 5) {
         // VP8L lossless
         if (bytes[body] === 0x2f) {
           const bits = imgU32le(bytes, body + 1);
-          maxW = _MathMax(maxW, (bits & 0x3fff) + 1);
-          maxH = _MathMax(maxH, ((bits >>> 14) & 0x3fff) + 1);
+          recordWebpDims((bits & 0x3fff) + 1, ((bits >>> 14) & 0x3fff) + 1);
         }
       } else if (imgMatch4(bytes, pos, 0x56, 0x50, 0x38, 0x58) && size >= 10) {
         // VP8X extended header
-        maxW = _MathMax(maxW, imgU24le(bytes, body + 4) + 1);
-        maxH = _MathMax(maxH, imgU24le(bytes, body + 7) + 1);
+        const cw = imgU24le(bytes, body + 4) + 1;
+        const ch = imgU24le(bytes, body + 7) + 1;
+        if (vp8xW === 0) {
+          vp8xW = cw;
+          vp8xH = ch;
+        } else if (vp8xW !== cw || vp8xH !== ch) {
+          aspectUncertain = true;
+        }
+        recordWebpDims(cw, ch);
       } else if (imgMatch4(bytes, pos, 0x41, 0x4e, 0x4d, 0x46) && size >= 16) {
         // Animated WebP frame offset + dimensions
         const fx = imgU24le(bytes, body) * 2;
         const fy = imgU24le(bytes, body + 3) * 2;
         const fw = imgU24le(bytes, body + 6) + 1;
         const fh = imgU24le(bytes, body + 9) + 1;
-        maxW = _MathMax(maxW, fx + fw);
-        maxH = _MathMax(maxH, fy + fh);
+        recordWebpDims(fx + fw, fy + fh);
       } else if (imgMatch4(bytes, pos, 0x45, 0x58, 0x49, 0x46)) {
         // WebP EXIF chunk (raw TIFF header or optional `Exif\0\0` prefix)
         const tiffStart =
@@ -4176,6 +4262,7 @@ export function inspectEncodedImageDimensions(
       return { ok: false, reason: "WebP exceeds maximum chunk count" };
     }
     if (maxW < 1 || maxH < 1) return { ok: false, reason: "invalid WebP dimensions" };
+    if (vp8xW > 0 && (maxW !== vp8xW || maxH !== vp8xH)) aspectUncertain = true;
     if (swappedOrientation && sawNormalOrientation) maybeRotated = true;
     return {
       ok: true,
@@ -4184,6 +4271,7 @@ export function inspectEncodedImageDimensions(
       format: "webp",
       ...(swappedOrientation ? { swappedOrientation: true } : {}),
       ...(maybeRotated ? { maybeRotated: true } : {}),
+      ...(aspectUncertain ? { aspectUncertain: true } : {}),
     };
   }
 
@@ -4219,6 +4307,7 @@ export function inspectEncodedImageDimensions(
     }
     let maxW = 0;
     let maxH = 0;
+    let aspectUncertain = count > 1;
     for (let i = 0; i < count; i++) {
       const off = 6 + i * 16;
       const ew = bytes[off] === 0 ? 256 : bytes[off];
@@ -4228,23 +4317,34 @@ export function inspectEncodedImageDimensions(
       const imgOff = imgU32le(bytes, off + 12);
       if (imgOff + 12 <= bytes.length) {
         if (isPngSignatureAt(bytes, imgOff)) {
-          maxW = _MathMax(maxW, imgU32be(bytes, imgOff + 16));
-          maxH = _MathMax(maxH, imgU32be(bytes, imgOff + 20));
+          const pw = imgU32be(bytes, imgOff + 16);
+          const ph = imgU32be(bytes, imgOff + 20);
+          if (pw !== ew || ph !== eh) aspectUncertain = true;
+          maxW = _MathMax(maxW, pw);
+          maxH = _MathMax(maxH, ph);
         } else if (imgU32le(bytes, imgOff) >= 40) {
           const bw = imgI32le(bytes, imgOff + 4);
           const bh = _MathFloor(_MathAbs(imgI32le(bytes, imgOff + 8)) / 2);
+          if (bw !== ew || bh !== eh) aspectUncertain = true;
           if (bw > 0) maxW = _MathMax(maxW, bw);
           if (bh > 0) maxH = _MathMax(maxH, bh);
         } else if (imgU32le(bytes, imgOff) === 12) {
           const bw = imgU16le(bytes, imgOff + 4);
           const bh = _MathFloor(imgU16le(bytes, imgOff + 6) / 2);
+          if (bw !== ew || bh !== eh) aspectUncertain = true;
           if (bw > 0) maxW = _MathMax(maxW, bw);
           if (bh > 0) maxH = _MathMax(maxH, bh);
         }
       }
     }
     if (maxW < 1 || maxH < 1) return { ok: false, reason: "invalid ICO/CUR dimensions" };
-    return { ok: true, width: maxW, height: maxH, format: "ico" };
+    return {
+      ok: true,
+      width: maxW,
+      height: maxH,
+      format: "ico",
+      ...(aspectUncertain ? { aspectUncertain: true } : {}),
+    };
   }
 
   // AVIF / HEIF (ISOBMFF `ftyp` with avif/avis/mif1/msf1/heic/heix/mif2 brand)
@@ -4362,6 +4462,21 @@ export function inspectEncodedImageDimensions(
 
         let maxW = 0;
         let maxH = 0;
+        let firstAvifW = 0;
+        let firstAvifH = 0;
+        let avifAspectUncertain = false;
+        const recordAvifDims = (w: number, h: number) => {
+          if (w > 0 && h > 0) {
+            if (firstAvifW === 0) {
+              firstAvifW = w;
+              firstAvifH = h;
+            } else if (w !== firstAvifW || h !== firstAvifH) {
+              avifAspectUncertain = true;
+            }
+          }
+          maxW = _MathMax(maxW, w);
+          maxH = _MathMax(maxH, h);
+        };
         let avifSwappedOrientation = false;
         let avifMaybeRotated = false;
         let av1ConfigSeqCount = 0;
@@ -4437,8 +4552,7 @@ export function inspectEncodedImageDimensions(
             if (obuType === 1 /* OBU_SEQUENCE_HEADER */) {
               const seqDims = parseAv1SequenceHeader(buf, payloadStart, payloadEnd);
               if (!seqDims || seqDims.width < 1 || seqDims.height < 1) return -1;
-              maxW = _MathMax(maxW, seqDims.width);
-              maxH = _MathMax(maxH, seqDims.height);
+              recordAvifDims(seqDims.width, seqDims.height);
               found++;
             }
             p = payloadEnd;
@@ -4508,8 +4622,34 @@ export function inspectEncodedImageDimensions(
             ) {
               if (!walkAvif(bodyStart, bodyEnd, depth + 1, curTrack)) return false;
             } else if (imgMatch4(bytes, p + 4, 0x69, 0x73, 0x70, 0x65) && bodyStart + 12 <= bodyEnd) {
-              maxW = _MathMax(maxW, imgU32be(bytes, bodyStart + 4));
-              maxH = _MathMax(maxH, imgU32be(bytes, bodyStart + 8));
+              recordAvifDims(imgU32be(bytes, bodyStart + 4), imgU32be(bytes, bodyStart + 8));
+            } else if (imgMatch4(bytes, p + 4, 0x63, 0x6c, 0x61, 0x70)) {
+              // CleanApertureBox (`clap`, ISO/IEC 14496-12 §12.1.4): crops the displayed dimensions
+              // relative to `ispe`/AV1 sequence dims, altering the decoded aspect ratio.
+              avifAspectUncertain = true;
+            } else if (imgMatch4(bytes, p + 4, 0x74, 0x6b, 0x68, 0x64)) {
+              // TrackHeaderBox (`tkhd`, ISO/IEC 14496-12 §8.3.2): inspect 3x3 transformation matrix
+              // on animated AVIF (`avis`) tracks so 90°/270° rotated tracks cannot spoof aspect ratio.
+              if (bodyStart + 4 > bodyEnd) {
+                avifMaybeRotated = true;
+              } else {
+                const ver = bytes[bodyStart];
+                const matrixOff = ver === 1 ? bodyStart + 52 : ver === 0 ? bodyStart + 40 : -1;
+                if (matrixOff < 0 || matrixOff + 36 > bodyEnd) {
+                  avifMaybeRotated = true;
+                } else {
+                  const ma = imgU32be(bytes, matrixOff);
+                  const mb = imgU32be(bytes, matrixOff + 4);
+                  const mc = imgU32be(bytes, matrixOff + 12);
+                  const md = imgU32be(bytes, matrixOff + 16);
+                  if (mb !== 0 || mc !== 0 || ma !== md) {
+                    avifMaybeRotated = true;
+                    if (ma === 0 && md === 0 && mb !== 0 && mc !== 0) {
+                      avifSwappedOrientation = true;
+                    }
+                  }
+                }
+              }
             } else if (imgMatch4(bytes, p + 4, 0x69, 0x72, 0x6f, 0x74)) {
               // ImageRotation (`irot`, ISO/IEC 23008-12 §6.5.10): 1-byte angle (0=0°, 1=90°, 2=180°, 3=270°).
               // Because we do not resolve `pitm`/`ipma` item-property associations (an `irot` in `ipco`
@@ -4747,8 +4887,7 @@ export function inspectEncodedImageDimensions(
                 } else if (imgMatch4(bytes, entryTypeOff, 0x61, 0x76, 0x30, 0x31)) {
                   if (curTrack) curTrack.isAv1 = true;
                   // VisualSampleEntry stores width/height as u16be at +24/+26 after the box header, child boxes at +78.
-                  maxW = _MathMax(maxW, imgU16be(bytes, visualOff + 24));
-                  maxH = _MathMax(maxH, imgU16be(bytes, visualOff + 26));
+                  recordAvifDims(imgU16be(bytes, visualOff + 24), imgU16be(bytes, visualOff + 26));
                   if (visualOff + 78 <= ep + esz && !walkAvif(visualOff + 78, ep + esz, depth + 1, curTrack)) return false;
                 }
                 ep += esz;
@@ -4782,14 +4921,12 @@ export function inspectEncodedImageDimensions(
               const gw = imgU32be(buf, start + 4);
               const gh = imgU32be(buf, start + 8);
               if (gw < 1 || gh < 1) return false;
-              maxW = _MathMax(maxW, gw);
-              maxH = _MathMax(maxH, gh);
+              recordAvifDims(gw, gh);
             } else {
               const gw = imgU16be(buf, start + 4);
               const gh = imgU16be(buf, start + 6);
               if (gw < 1 || gh < 1) return false;
-              maxW = _MathMax(maxW, gw);
-              maxH = _MathMax(maxH, gh);
+              recordAvifDims(gw, gh);
             }
             return true;
           }
@@ -4803,14 +4940,12 @@ export function inspectEncodedImageDimensions(
             const ow = imgU32be(buf, start + 10);
             const oh = imgU32be(buf, start + 14);
             if (ow < 1 || oh < 1) return false;
-            maxW = _MathMax(maxW, ow);
-            maxH = _MathMax(maxH, oh);
+            recordAvifDims(ow, oh);
           } else {
             const ow = imgU16be(buf, start + 10);
             const oh = imgU16be(buf, start + 12);
             if (ow < 1 || oh < 1) return false;
-            maxW = _MathMax(maxW, ow);
-            maxH = _MathMax(maxH, oh);
+            recordAvifDims(ow, oh);
           }
           return true;
         };
@@ -4971,6 +5106,7 @@ export function inspectEncodedImageDimensions(
           format: "avif",
           ...(avifSwappedOrientation ? { swappedOrientation: true } : {}),
           ...(avifMaybeRotated ? { maybeRotated: true } : {}),
+          ...(avifAspectUncertain ? { aspectUncertain: true } : {}),
         };
       }
     }
@@ -7058,10 +7194,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       writable: false,
       enumerable: desc.enumerable ?? true,
       value(this: unknown, ...args: unknown[]) {
+        // Coerce numeric coordinate arguments BEFORE reading/validating source dimensions so
+        // valueOf()/toString() hooks cannot mutate the source backing store after the limit check.
+        const coerced: unknown[] = [];
         if (args.length >= 1) {
+          pushArr(coerced, args[0]);
+          for (let i = 1; i < args.length; i++) {
+            pushArr(coerced, _Number(args[i]));
+          }
           assertSourceAreaWithinLimit(args[0], "drawImage");
         }
-        return _ReflectApply(orig, this, args);
+        return _ReflectApply(orig, this, coerced);
       },
     });
   };
@@ -7075,11 +7218,20 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       writable: false,
       enumerable: desc.enumerable ?? true,
       value(this: unknown, ...args: unknown[]) {
-        const srcDims = args.length >= 1 ? assertSourceAreaWithinLimit(args[0], "createPattern") : null;
+        // Coerce WebIDL `[LegacyNullToEmptyString] DOMString repetition` BEFORE inspecting source
+        // dimensions and reserving budget so `repetition.toString()` cannot resize a 1x1 canvas
+        // to 4096x4096 after `graphicsBudget.reserve()` has already committed 4 bytes.
+        const coercedArgs: unknown[] = [];
+        if (args.length >= 1) pushArr(coercedArgs, args[0]);
+        if (args.length >= 2) {
+          const rep = args[1] === null ? "" : _String(args[1]);
+          pushArr(coercedArgs, rep);
+        }
+        const srcDims = coercedArgs.length >= 1 ? assertSourceAreaWithinLimit(coercedArgs[0], "createPattern") : null;
         const bytes = srcDims ? srcDims[0] * srcDims[1] * 4 : 0;
         const rollback = graphicsBudget.reserve(bytes, "createPattern");
         try {
-          const pattern = _ReflectApply(orig, this, args);
+          const pattern = _ReflectApply(orig, this, coercedArgs);
           if (pattern && typeof pattern === "object") {
             graphicsBudget.commit(pattern, bytes, rollback);
           } else {
@@ -7251,10 +7403,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       if (!isWebIdlObject(rawOpts)) return rawOpts as undefined;
       const optsObj = rawOpts as Record<string, unknown>;
       const clean = _ObjectCreate(null) as Record<string, unknown>;
-      if (optsObj.imageOrientation !== undefined) clean.imageOrientation = optsObj.imageOrientation;
-      if (optsObj.premultiplyAlpha !== undefined) clean.premultiplyAlpha = optsObj.premultiplyAlpha;
-      if (optsObj.colorSpaceConversion !== undefined) clean.colorSpaceConversion = optsObj.colorSpaceConversion;
-      if (optsObj.resizeQuality !== undefined) clean.resizeQuality = optsObj.resizeQuality;
+      // Read each WebIDL enum property once and coerce to primitive string immediately so
+      // hostile `toString()` / getter hooks cannot mutate the source image during native WebIDL
+      // conversion after `sanitizeBitmapOptions()` and `estimateOutputBytes()` have completed.
+      const rawOrientation = optsObj.imageOrientation;
+      if (rawOrientation !== undefined) clean.imageOrientation = _String(rawOrientation);
+      const rawPremultiply = optsObj.premultiplyAlpha;
+      if (rawPremultiply !== undefined) clean.premultiplyAlpha = _String(rawPremultiply);
+      const rawColorSpace = optsObj.colorSpaceConversion;
+      if (rawColorSpace !== undefined) clean.colorSpaceConversion = _String(rawColorSpace);
+      const rawQuality = optsObj.resizeQuality;
+      if (rawQuality !== undefined) clean.resizeQuality = _String(rawQuality);
       const rawW = optsObj.resizeWidth;
       const rawH = optsObj.resizeHeight;
       const hasW = rawW !== undefined;
@@ -7411,18 +7570,24 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       return new _Blob!(seq as unknown as BlobPart[], bag);
     };
 
-    // Snapshot raw ImageBitmapOptions properties synchronously in WebIDL order so user getters
-    // cannot mutate or observe re-evaluation after awaiting Blob.prototype.arrayBuffer().
+    // Snapshot raw ImageBitmapOptions properties synchronously in WebIDL order (reading each
+    // property exactly once) so user getters cannot mutate or observe re-evaluation.
     const snapshotRawBitmapOptions = (rawOpts: unknown): unknown => {
       if (!isWebIdlObject(rawOpts)) return rawOpts;
       const optsObj = rawOpts as Record<string, unknown>;
       const snap = _ObjectCreate(null) as Record<string, unknown>;
-      if (optsObj.imageOrientation !== undefined) snap.imageOrientation = _String(optsObj.imageOrientation);
-      if (optsObj.premultiplyAlpha !== undefined) snap.premultiplyAlpha = _String(optsObj.premultiplyAlpha);
-      if (optsObj.colorSpaceConversion !== undefined) snap.colorSpaceConversion = _String(optsObj.colorSpaceConversion);
-      if (optsObj.resizeQuality !== undefined) snap.resizeQuality = _String(optsObj.resizeQuality);
-      if (optsObj.resizeWidth !== undefined) snap.resizeWidth = _Number(optsObj.resizeWidth);
-      if (optsObj.resizeHeight !== undefined) snap.resizeHeight = _Number(optsObj.resizeHeight);
+      const rawOrientation = optsObj.imageOrientation;
+      if (rawOrientation !== undefined) snap.imageOrientation = _String(rawOrientation);
+      const rawPremultiply = optsObj.premultiplyAlpha;
+      if (rawPremultiply !== undefined) snap.premultiplyAlpha = _String(rawPremultiply);
+      const rawColorSpace = optsObj.colorSpaceConversion;
+      if (rawColorSpace !== undefined) snap.colorSpaceConversion = _String(rawColorSpace);
+      const rawQuality = optsObj.resizeQuality;
+      if (rawQuality !== undefined) snap.resizeQuality = _String(rawQuality);
+      const rawW = optsObj.resizeWidth;
+      if (rawW !== undefined) snap.resizeWidth = _Number(rawW);
+      const rawH = optsObj.resizeHeight;
+      if (rawH !== undefined) snap.resizeHeight = _Number(rawH);
       return snap;
     };
 
@@ -7495,7 +7660,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             ? [inspected.height, inspected.width]
             : srcDims;
         const allowSwapOrientation = appliesOrientation && Boolean(inspected.maybeRotated);
-        const cleanOpts = hasOpts ? sanitizeBitmapOptions(rawOptsSnap, effectiveSrcDims, allowSwapOrientation) : undefined;
+        // When `inspected.aspectUncertain` is true (e.g. GIF sub-frames larger than logical screen,
+        // multi-entry ICO, multi-box WebP/JPEG/AVIF, or AVIF `clap` crop), `[width, height]` is only
+        // a worst-case bounding box rather than the exact decoded aspect ratio; pass `null` to
+        // `sanitizeBitmapOptions` so single-axis resizes fail closed and require both axes.
+        const cleanOpts = hasOpts
+          ? sanitizeBitmapOptions(rawOptsSnap, inspected.aspectUncertain ? null : effectiveSrcDims, allowSwapOrientation)
+          : undefined;
         const hasResize = cleanOpts?.resizeWidth !== undefined || cleanOpts?.resizeHeight !== undefined;
         if ((srcDims[0] > maxDim || srcDims[1] > maxDim) && !hasResize) {
           throw new _RangeError(`createImageBitmap source must not exceed ${maxDim}.`);
@@ -7522,24 +7693,31 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       }
       if (args.length >= 5) {
         const image = args[0];
-        assertSourceAreaWithinLimit(image, "createImageBitmap");
+        // Coerce crop coordinates and snapshot options BEFORE reading/validating source dimensions
+        // so user getters/`valueOf()` cannot mutate `image` after `assertSourceAreaWithinLimit()`.
         const sx = _Number(args[1]);
         const sy = _Number(args[2]);
         const sw = clampSignedSpan(args[3]);
         const sh = clampSignedSpan(args[4]);
         const cropDims: [number, number] | null =
           _isFinite(sw) && _isFinite(sh) && sw !== 0 && sh !== 0 ? [_MathAbs(sw), _MathAbs(sh)] : null;
+        const rawOptsSnap = args.length >= 6 && args[5] !== undefined ? snapshotRawBitmapOptions(args[5]) : undefined;
+        assertSourceAreaWithinLimit(image, "createImageBitmap");
         if (args.length >= 6 && args[5] !== undefined) {
-          const cleanOpts = sanitizeBitmapOptions(args[5], cropDims);
+          const cleanOpts = sanitizeBitmapOptions(rawOptsSnap, cropDims);
           return runBudgetedBitmap([image, sx, sy, sw, sh, cleanOpts], estimateOutputBytes(cropDims, cleanOpts), ownerEpoch);
         }
         return runBudgetedBitmap([image, sx, sy, sw, sh], estimateOutputBytes(cropDims), ownerEpoch);
       }
       if (args.length === 2 && args[1] !== undefined) {
         const image = args[0];
+        // Snapshot and coerce `args[1]` (evaluating all option getters and enum `toString()` once)
+        // BEFORE reading `srcDims` so an option getter cannot shrink a canvas after `srcDims` was
+        // captured and trigger an unbounded single-axis aspect-ratio resize in native Chromium.
+        const rawOptsSnap = snapshotRawBitmapOptions(args[1]);
         const srcDims = readBitmapSourceDims(image);
         assertSourceAreaWithinLimit(image, "createImageBitmap", srcDims);
-        const bitmapOptions = sanitizeBitmapOptions(args[1], srcDims);
+        const bitmapOptions = sanitizeBitmapOptions(rawOptsSnap, srcDims);
         const hasResize = bitmapOptions?.resizeWidth !== undefined || bitmapOptions?.resizeHeight !== undefined;
         if (srcDims) {
           if ((srcDims[0] > maxDim || srcDims[1] > maxDim) && !hasResize) {
@@ -8392,12 +8570,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return essence === "text/html" || essence === "application/xhtml+xml";
   };
 
-  const isXmlMimeType = (lowerMime: string): boolean =>
-    (_ReflectApply(_StringStartsWith, lowerMime, ["image/svg"]) as boolean) ||
-    lowerMime === "application/xml" ||
-    lowerMime === "text/xml" ||
-    lowerMime === "application/xhtml+xml" ||
-    (_ReflectApply(_StringIndexOf, lowerMime, ["+xml"]) as number) >= 0;
+  const isXmlMimeType = (lowerMime: string): boolean => {
+    const semi = _ReflectApply(_StringIndexOf, lowerMime, [";"]) as number;
+    const essence = semi >= 0 ? (_ReflectApply(_StringTrim, _ReflectApply(_StringSlice, lowerMime, [0, semi]), []) as string) : lowerMime;
+    return (
+      (_ReflectApply(_StringStartsWith, essence, ["image/svg"]) as boolean) ||
+      essence === "application/xml" ||
+      essence === "text/xml" ||
+      essence === "application/xhtml+xml" ||
+      (_ReflectApply(_StringIndexOf, essence, ["+xml"]) as number) >= 0
+    );
+  };
 
   const isCssMimeType = (lowerMime: string): boolean => {
     const semi = _ReflectApply(_StringIndexOf, lowerMime, [";"]) as number;

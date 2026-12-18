@@ -41,7 +41,10 @@ const _Set = Set;
 const _SetAdd = Set.prototype.add;
 const _SetDelete = Set.prototype.delete;
 const _SetHas = Set.prototype.has;
+const _SetValues = Set.prototype.values;
+const _SetIterNext = (Object.getPrototypeOf(new Set().values()) as { next: () => IteratorResult<unknown> }).next;
 const _SetSizeGet = Object.getOwnPropertyDescriptor(Set.prototype, "size")?.get;
+const _StringIndexOf = String.prototype.indexOf;
 const _ObjectToString = Object.prototype.toString;
 const _isFinite = Number.isFinite;
 const _ArrayIsArray = Array.isArray;
@@ -51,6 +54,7 @@ const _MathMin = Math.min;
 const _MathAbs = Math.abs;
 const _MathCeil = Math.ceil;
 const _MathFloor = Math.floor;
+const _MathFround = Math.fround;
 const _MathPow = Math.pow;
 const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
@@ -171,7 +175,15 @@ const _MapSet = Map.prototype.set;
 const _MapDelete = Map.prototype.delete;
 const _MapKeys = Map.prototype.keys;
 const _MapEntries = Map.prototype.entries;
+const _MapIterNext = (Object.getPrototypeOf(new Map().entries()) as { next: () => IteratorResult<unknown> }).next;
 const _MapSizeGet = _ObjectGetOwnPropertyDescriptor(Map.prototype, "size")?.get;
+
+function pushArr<T>(arr: T[], value: T): void {
+  _ObjectDefineProperty(arr, arr.length, { value, writable: true, enumerable: true, configurable: true });
+}
+function setArrElem<T>(arr: T[], index: number, value: T): void {
+  _ObjectDefineProperty(arr, index, { value, writable: true, enumerable: true, configurable: true });
+}
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
 const _WeakMapSet = WeakMap.prototype.set;
@@ -521,7 +533,7 @@ function estimateWav(b: Uint8Array, maxSamples: number, targetSampleRate: number
       const sliceBytes = _MathMin(effectiveSize, remainingBytes);
       actualDataBytes += sliceBytes;
       if (sliceBytes > 0) {
-        dataSlices[dataSlices.length] = { start: dataPos, end: dataPos + sliceBytes };
+        pushArr(dataSlices, { start: dataPos, end: dataPos + sliceBytes });
       }
       if (isStreamingData) break;
     }
@@ -1067,7 +1079,10 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
   let total = completedSamples;
   const entries = _ReflectApply(_MapEntries, streams, []) as IterableIterator<[number, StreamState]>;
   let count = 0;
-  for (const [, st] of entries) {
+  for (;;) {
+    const step = _ReflectApply(_MapIterNext, entries, []) as IteratorResult<[number, StreamState]>;
+    if (step.done) break;
+    const st = step.value[1];
     count++;
     total += finalizeStream(st);
     if (!_isFinite(total) || total > maxSamples) {
@@ -2175,7 +2190,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         if (chunkBytes > 0) {
           mappedBytes += chunkBytes;
           if (mappedBytes > maxMappedBytes) return null;
-          ranges[ranges.length] = [cStart, cEnd];
+          pushArr(ranges, [cStart, cEnd]);
         }
       }
       if (sampleIdx !== curTrack.stszEntryCount || mappedBytes !== curTrack.stszBytes) return null;
@@ -2496,7 +2511,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               curTrack.stsdInvalid ||
               curTrack.stsdOverflow))
         ) {
-          tracks[tracks.length] = curTrack;
+          pushArr(tracks, curTrack);
         }
       } else if (
         inMetadata &&
@@ -3279,7 +3294,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           for (let i = 0; i < count; i++) {
             const off = bodyStart + 8 + i * 12;
             const spc = u32be(b, off + 4);
-            runs[i] = { firstChunk: u32be(b, off), samplesPerChunk: spc };
+            setArrElem(runs, i, { firstChunk: u32be(b, off), samplesPerChunk: spc });
             if (spc > track.maxStscSamplesPerChunk) track.maxStscSamplesPerChunk = spc;
           }
           track.stscRuns = runs;
@@ -3293,7 +3308,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           track.chunkTableInvalid = true;
         } else {
           const offsets: number[] = [];
-          for (let i = 0; i < count; i++) offsets[i] = u32be(b, bodyStart + 8 + i * 4);
+          for (let i = 0; i < count; i++) setArrElem(offsets, i, u32be(b, bodyStart + 8 + i * 4));
           track.chunkOffsets = offsets;
         }
       } else if (track && match4(b, pos + 4, 0x63, 0x6f, 0x36, 0x34) && bodyStart + 8 <= bodyEnd) {
@@ -3305,7 +3320,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           track.chunkTableInvalid = true;
         } else {
           const offsets: number[] = [];
-          for (let i = 0; i < count; i++) offsets[i] = u64be(b, bodyStart + 8 + i * 8);
+          for (let i = 0; i < count; i++) setArrElem(offsets, i, u64be(b, bodyStart + 8 + i * 8));
           track.chunkOffsets = offsets;
         }
       } else if (track && match4(b, pos + 4, 0x65, 0x6c, 0x73, 0x74) && bodyStart + 8 <= bodyEnd) {
@@ -3754,7 +3769,12 @@ export function estimateEncodedAudioSamples(
         const aac = estimateAdtsAac(payload, maxSamples, targetSampleRate);
         // Once consecutive ADTS frames (or an exact single-frame ADTS file) confirm ADTS, fail closed
         // on any framing/PCE/budget error instead of falling back to MP3 heuristics.
-        if (confirmedAdts || aac.ok || (!aac.reason.includes("framing") && !aac.reason.includes("no valid ADTS"))) {
+        if (
+          confirmedAdts ||
+          aac.ok ||
+          ((_ReflectApply(_StringIndexOf, aac.reason, ["framing"]) as number) < 0 &&
+            (_ReflectApply(_StringIndexOf, aac.reason, ["no valid ADTS"]) as number) < 0)
+        ) {
           return aac;
         }
         // Single unchained ADTS-looking prefix before MP3 frames: allow fallback ONLY if the rest
@@ -4444,11 +4464,15 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       return copy;
     }
     if (_ArrayIsArray(value)) {
-      if (value.length > maxLen) {
-        throw new _RangeError(`${label} length (${value.length}) exceeds maximum ${maxLen}.`);
+      // Read `.length` once so a Proxy/getter array cannot pass the cap check on the first read
+      // and return an oversized length on allocation or grow unboundedly during iteration.
+      const rawLen = _Number(value.length);
+      if (!_isFinite(rawLen) || rawLen < 0 || rawLen > maxLen) {
+        throw new _RangeError(`${label} length (${rawLen}) exceeds maximum ${maxLen}.`);
       }
-      const copy = new _Float32Array(value.length);
-      for (let i = 0; i < value.length; i++) copy[i] = _Number(value[i]);
+      const len = rawLen >>> 0;
+      const copy = new _Float32Array(len);
+      for (let i = 0; i < len; i++) copy[i] = _Number(value[i]);
       return copy;
     }
     if (isWebIdlObject(value)) {
@@ -4885,8 +4909,8 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             safeConnect(root, f);
             safeConnect(f, g);
             safeConnect(g, makeupGain);
-            filters[filters.length] = f;
-            gains[gains.length] = g;
+            pushArr(filters, f);
+            pushArr(gains, g);
           }
           setParamVal(readParam(makeupGain, origGainParamGet, "gain"), 8);
           _ObjectDefineProperty(root, "makeupGain", { value: makeupGain, writable: true, configurable: true, enumerable: true });
@@ -5088,7 +5112,10 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
 
   // --- PannerNode & PannerNode.prototype.panningModel (HRTF FFTConvolver & per-sampleRate HRTFDatabase caps) ---
   const reserveHrtfDatabase = (sampleRate: number, label: string): (() => void) => {
-    const srKey = _isFinite(sampleRate) && sampleRate > 0 ? _MathFloor(sampleRate) : 48_000;
+    // Key by WebIDL float32 (`Math.fround`) rather than `Math.floor` to match Blink's
+    // `HRTFDatabaseLoader::CreateAndLoadAsynchronouslyIfNecessary(float sample_rate)` LoaderMap,
+    // preventing fractional sample rates (e.g. 3000 + i/1024) from collapsing into one bucket.
+    const srKey = _isFinite(sampleRate) && sampleRate > 0 ? _MathFround(sampleRate) : 48_000;
     if (_ReflectApply(_SetHas, hrtfSampleRates, [srKey]) as boolean) {
       return () => {};
     }
@@ -5664,7 +5691,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
                 st = { curves: [], curveSamples: 0, scalarTimes: [] };
                 _ReflectApply(_WeakMapSet, paramSchedules, [this, st]);
               }
-              st.curves[st.curves.length] = { startTime: start, samples };
+              pushArr(st.curves, { startTime: start, samples });
               st.curveSamples += samples;
             }
             return ret;
@@ -5708,7 +5735,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           const ret = _ReflectApply(orig, this, fwd);
           update?.commit();
           if (st) {
-            st.scalarTimes[st.scalarTimes.length] = t;
+            pushArr(st.scalarTimes, t);
           } else {
             _ReflectApply(_WeakMapSet, paramSchedules, [
               this,
@@ -5761,7 +5788,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               for (let i = 0; i < st.curves.length; i++) {
                 const ev = st.curves[i];
                 if (!(ev.startTime > t)) {
-                  keptCurves[keptCurves.length] = ev;
+                  pushArr(keptCurves, ev);
                   remainingCurve += ev.samples;
                 }
               }
@@ -5769,7 +5796,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               for (let i = 0; i < st.scalarTimes.length; i++) {
                 const evTime = st.scalarTimes[i];
                 if (!(evTime > t)) {
-                  keptTimes[keptTimes.length] = evTime;
+                  pushArr(keptTimes, evTime);
                 }
               }
               // cancelAndHoldAtTime(t) truncates an active ramp or inserts a hold event at `t`
@@ -5792,7 +5819,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               const update = budget.prepareObjectUpdate(this, nextTotal, `AudioParam.${method}`);
               try {
                 const ret = _ReflectApply(origCancel, this, [t]);
-                if (!hasScalarAtT) keptTimes[keptTimes.length] = t;
+                if (!hasScalarAtT) pushArr(keptTimes, t);
                 st.curves = keptCurves;
                 st.curveSamples = remainingCurve;
                 st.scalarTimes = keptTimes;
@@ -5815,7 +5842,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
                 const ev = st.curves[i];
                 const cancelled = strictAfter ? ev.startTime > t : ev.startTime >= t;
                 if (!cancelled) {
-                  kept[kept.length] = ev;
+                  pushArr(kept, ev);
                   remainingCurve += ev.samples;
                 }
               }
@@ -5831,7 +5858,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
                 const evTime = st.scalarTimes[i];
                 const cancelled = strictAfter ? evTime > t : evTime >= t;
                 if (!cancelled) {
-                  keptTimes[keptTimes.length] = evTime;
+                  pushArr(keptTimes, evTime);
                 }
               }
               if (keptTimes.length !== st.scalarTimes.length) {
@@ -5921,7 +5948,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           throw new _RangeError(`AudioWorkletNode outputChannelCount entry (${n}) exceeds safety limits.`);
         }
         const u = n >>> 0;
-        list[list.length] = u;
+        pushArr(list, u);
         total += u;
       };
       const taLen = readTypedArrayLength(raw);
@@ -5936,12 +5963,14 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         return { list, total };
       }
       if (_ArrayIsArray(raw)) {
-        if (raw.length > MAX_AUDIO_WORKLET_NODE_BUSES) {
+        const rawLen = _Number(raw.length);
+        if (!_isFinite(rawLen) || rawLen < 0 || rawLen > MAX_AUDIO_WORKLET_NODE_BUSES) {
           throw new _RangeError(
-            `AudioWorkletNode outputChannelCount length (${raw.length}) exceeds maximum ${MAX_AUDIO_WORKLET_NODE_BUSES}.`,
+            `AudioWorkletNode outputChannelCount length (${rawLen}) exceeds maximum ${MAX_AUDIO_WORKLET_NODE_BUSES}.`,
           );
         }
-        for (let i = 0; i < raw.length; i++) pushCount(raw[i]);
+        const len = rawLen >>> 0;
+        for (let i = 0; i < len; i++) pushCount(raw[i]);
         return { list, total };
       }
       if (isWebIdlObject(raw)) {
@@ -6474,7 +6503,11 @@ export function lockWebAudioPrototypes(opts: LockWebAudioPrototypesOptions = {})
     lockPrototypeMethodAllowingInstanceOverride(scheduledProto, "stop", isConcreteAudioNodeInstance);
   }
 
-  for (const proto of lockedProtos) {
+  const lockedIter = _ReflectApply(_SetValues, lockedProtos, []) as IterableIterator<object>;
+  for (;;) {
+    const step = _ReflectApply(_SetIterNext, lockedIter, []) as IteratorResult<object>;
+    if (step.done) break;
+    const proto = step.value;
     const keys = _ReflectOwnKeys(proto);
     for (let i = 0; i < keys.length; i++) {
       lockOwnDescriptor(proto, keys[i]);
@@ -6573,10 +6606,16 @@ export function createLiveCycleOnsetTracker(maxCycleEvents: number) {
       }
 
       const tickEntries = _ReflectApply(_MapEntries, tickByCycle, []) as IterableIterator<[number, Map<number, number>]>;
-      for (const [c, onsetMap] of tickEntries) {
+      for (;;) {
+        const tickStep = _ReflectApply(_MapIterNext, tickEntries, []) as IteratorResult<[number, Map<number, number>]>;
+        if (tickStep.done) break;
+        const [c, onsetMap] = tickStep.value;
         const entry = getCycle(c);
         const onsetEntries = _ReflectApply(_MapEntries, onsetMap, []) as IterableIterator<[number, number]>;
-        for (const [onset, countInTick] of onsetEntries) {
+        for (;;) {
+          const onsetStep = _ReflectApply(_MapIterNext, onsetEntries, []) as IteratorResult<[number, number]>;
+          if (onsetStep.done) break;
+          const [onset, countInTick] = onsetStep.value;
           const prev = (_ReflectApply(_MapGet, entry.perOnset, [onset]) as number | undefined) ?? 0;
           if (countInTick > prev) {
             entry.total += countInTick - prev;
@@ -6592,7 +6631,10 @@ export function createLiveCycleOnsetTracker(maxCycleEvents: number) {
         const minKeep = startBucket - 2;
         const maxKeep = endBucket + 2;
         const keys = _ReflectApply(_MapKeys, cycles, []) as IterableIterator<number>;
-        for (const k of keys) {
+        for (;;) {
+          const keyStep = _ReflectApply(_MapIterNext, keys, []) as IteratorResult<number>;
+          if (keyStep.done) break;
+          const k = keyStep.value;
           if (k < minKeep || k > maxKeep) _ReflectApply(_MapDelete, cycles, [k]);
         }
       }

@@ -3428,3 +3428,122 @@ test("Pass 61: samples()/aliasBank() remote loads support AbortSignal, queue res
     await new Promise<void>((r) => srv.close(() => r()));
   }
 });
+
+test("Pass 62: Fraction._original.prototype, native %SyntaxError%, keyboard helpers, and persistent DOM singletons are sealed/blocked", () => {
+  // 1. Fraction arrow-factory (`m = t => T(t); m._original = T`) must seal `_original` and `Object.getPrototypeOf(Fraction(0))`
+  //    while allowing instances to assign `this.s`/`this.n`/`this.d` without triggering the JS override mistake.
+  class FakeFractionImpl {
+    declare s: bigint;
+    declare n: bigint;
+    declare d: bigint;
+    constructor(n: number) {
+      this.s = 1n;
+      this.n = BigInt(n);
+      this.d = 1n;
+    }
+    valueOf() {
+      return Number(this.n);
+    }
+  }
+  (FakeFractionImpl.prototype as unknown as Record<string, unknown>).s = 1n;
+  (FakeFractionImpl.prototype as unknown as Record<string, unknown>).n = 0n;
+  (FakeFractionImpl.prototype as unknown as Record<string, unknown>).d = 1n;
+  const FractionFactory = ((t: number) => new FakeFractionImpl(t)) as ((t: number) => FakeFractionImpl) & {
+    _original?: typeof FakeFractionImpl;
+  };
+  FractionFactory._original = FakeFractionImpl;
+  assert.equal((FractionFactory as unknown as { prototype?: unknown }).prototype, undefined);
+
+  const scopeTarget: Record<string, unknown> = {
+    Fraction: FractionFactory,
+    getCurrentKeyboardState: () => ({}),
+    keyDown: () => ({}),
+    _keyDown: () => ({}),
+    whenKey: () => ({}),
+  };
+  lockdownStrudelScope({ target: scopeTarget, sealPatternProto: true });
+  assert.equal(Object.isExtensible(FakeFractionImpl), false, "Fraction._original must be non-extensible");
+  assert.equal(Object.isExtensible(FakeFractionImpl.prototype), false, "Fraction._original.prototype must be non-extensible");
+  const valDesc = Object.getOwnPropertyDescriptor(FakeFractionImpl.prototype, "valueOf");
+  assert.equal(valDesc?.writable, false);
+  assert.equal(valDesc?.configurable, false);
+  assert.throws(() => {
+    (Object.getPrototypeOf(FractionFactory(0)) as Record<string, unknown>).valueOf = () => 999;
+  }, TypeError);
+  assert.throws(() => {
+    (FakeFractionImpl.prototype as unknown as Record<string, unknown>).s = 999n;
+  }, TypeError, "mutating sealed Fraction.prototype.s directly must throw");
+  const createdAfterSeal = FractionFactory(7);
+  assert.equal(createdAfterSeal.s, 1n);
+  assert.equal(createdAfterSeal.n, 7n);
+  assert.equal(createdAfterSeal.d, 1n);
+
+  // 2. `@strudel/core` keyboard state helpers are blocked.
+  for (const name of ["getCurrentKeyboardState", "keyDown", "_keyDown", "whenKey"] as const) {
+    assert.ok(BLOCKED_STRUDEL_GLOBALS.includes(name), `${name} must be in BLOCKED_STRUDEL_GLOBALS`);
+    assert.equal(scopeTarget[name], undefined);
+  }
+
+  // 3. Native `%SyntaxError%` & `%SyntaxError.prototype%` are sealed even when `target.SyntaxError`
+  //    was overwritten by Peggy's `@strudel/mini` `SyntaxError` before `lockSandboxBuiltins()`.
+  const realm = vm.createContext({});
+  const realmGlobal = vm.runInContext(
+    `
+    class PeggySyntaxError extends Error {}
+    globalThis.SyntaxError = PeggySyntaxError;
+    globalThis;
+    `,
+    realm,
+  ) as Record<string, unknown>;
+  // Also attach persistent DOM singletons (`getSelection()`, `attributeStyleMap`, `part`, `children`, `childNodes`, `scripts`).
+  const fakeSelProto = { removeAllRanges() {} };
+  const fakeSel = Object.create(fakeSelProto);
+  const fakeAttrStyleMap = {};
+  const fakePart = {};
+  const fakeChildren = {};
+  const fakeChildNodes = {};
+  const fakeScripts = {};
+  const fakeBody = {
+    style: {},
+    attributeStyleMap: fakeAttrStyleMap,
+    classList: {},
+    part: fakePart,
+    dataset: {},
+    attributes: {},
+    children: fakeChildren,
+    childNodes: fakeChildNodes,
+  };
+  realmGlobal.document = {
+    body: fakeBody,
+    getSelection: () => fakeSel,
+    scripts: fakeScripts,
+    links: {},
+    images: {},
+    forms: {},
+    embeds: {},
+    plugins: {},
+  };
+
+  lockSandboxBuiltins({ target: realmGlobal });
+
+  const nativeSynExtensible = vm.runInContext(
+    `
+    let proto;
+    try { JSON.parse("{"); } catch (e) { proto = Object.getPrototypeOf(e); }
+    ({ protoExt: Object.isExtensible(proto), ctorExt: Object.isExtensible(proto.constructor), peggyExt: Object.isExtensible(SyntaxError.prototype) })
+    `,
+    realm,
+  ) as { protoExt: boolean; ctorExt: boolean; peggyExt: boolean };
+  assert.equal(nativeSynExtensible.protoExt, false, "native %SyntaxError.prototype% must be sealed");
+  assert.equal(nativeSynExtensible.ctorExt, false, "native %SyntaxError% constructor must be sealed");
+  assert.equal(nativeSynExtensible.peggyExt, false, "Peggy SyntaxError.prototype must also be sealed");
+
+  // Persistent DOM singletons sealed.
+  assert.equal(Object.isExtensible(fakeSel), false, "document.getSelection() singleton must be sealed");
+  assert.equal(Object.isExtensible(fakeSelProto), false, "Selection prototype must be sealed");
+  assert.equal(Object.isExtensible(fakeAttrStyleMap), false, "el.attributeStyleMap must be sealed");
+  assert.equal(Object.isExtensible(fakePart), false, "el.part must be sealed");
+  assert.equal(Object.isExtensible(fakeChildren), false, "el.children must be sealed");
+  assert.equal(Object.isExtensible(fakeChildNodes), false, "el.childNodes must be sealed");
+  assert.equal(Object.isExtensible(fakeScripts), false, "document.scripts must be sealed");
+});

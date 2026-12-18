@@ -1,8 +1,8 @@
 import { app, safeStorage } from "electron";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { readRegularFileBounded } from "./ipc-guard";
+import { ensurePrivateDirNoFollow, readRegularFileBounded } from "./ipc-guard";
 
 /**
  * Small encrypted key/value store for API keys and the Ditto session.
@@ -34,12 +34,7 @@ function readRaw(): Record<string, string> | null {
 
 function writeRaw(raw: Record<string, string>): void {
   const dir = app.getPath("userData");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(dir, 0o700);
-  } catch {
-    /* ignore platforms/filesystems that reject chmod */
-  }
+  ensurePrivateDirNoFollow(dir);
   const path = filePath();
   const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {

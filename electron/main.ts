@@ -31,6 +31,7 @@ import {
   isBlockedLoopbackPortUrl,
   isBlockedPackagedCliLaunch,
   isDisposableQaProfileDir,
+  resolveDisposableQaProfileDir,
   isLaunchServicesManagedProcess,
   isLoopbackServiceUrl,
   isPackagedQaCapabilityBlocked,
@@ -124,15 +125,15 @@ const protectedDefaultUserDataDirs =
   appDataDefaultUserData === defaultUserData ? [defaultUserData] : [defaultUserData, appDataDefaultUserData];
 const launchServicesManaged = isLaunchServicesManagedProcess();
 const rawQaUserData = process.env.OMNISYNTH_QA_USER_DATA_DIR;
-const qaConsentAllowed = Boolean(
-  (!app.isPackaged || !launchServicesManaged) &&
-  rawQaUserData &&
-  isDisposableQaProfileDir(rawQaUserData, protectedDefaultUserDataDirs),
-);
-const qaUserData = qaConsentAllowed ? rawQaUserData!.trim() : undefined;
+const resolvedQaUserData =
+  (!app.isPackaged || !launchServicesManaged) && rawQaUserData
+    ? resolveDisposableQaProfileDir(rawQaUserData, protectedDefaultUserDataDirs)
+    : null;
+const qaConsentAllowed = resolvedQaUserData !== null;
+const qaUserData = resolvedQaUserData ?? undefined;
 if (qaConsentAllowed) setQaCredentialsIsolated(true);
 if (qaConsentAllowed) {
-  // Keep `OMNISYNTH_QA_USER_DATA_DIR` normalized to the validated path.
+  // Keep `OMNISYNTH_QA_USER_DATA_DIR` normalized to the validated canonical path.
   process.env.OMNISYNTH_QA_USER_DATA_DIR = qaUserData;
 } else if (rawQaUserData !== undefined) {
   // Scrub rejected QA user-data paths so `bridgeDir()` and child helpers never chmod or write
@@ -976,6 +977,13 @@ app.whenReady().then(async () => {
   });
   // Read the login-shell environment off the main thread before the first IPC needs it.
   void warmLoginEnv();
+  // Re-verify the disposable QA profile directory immediately before starting the bridge
+  // and opening the window so a post-startup symlink swap cannot mount the real user profile.
+  if (qaUserData && !isDisposableQaProfileDir(qaUserData, protectedDefaultUserDataDirs)) {
+    console.error("[omnisynth] refusing tampered or non-disposable QA user-data directory.");
+    app.quit();
+    return;
+  }
   installMenu();
   try {
     const info = await bridge.start();

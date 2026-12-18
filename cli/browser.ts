@@ -202,8 +202,34 @@ export function initScript(seed: number): string {
   const _reTest = RegExp.prototype.test;
   const _setHas = Set.prototype.has;
   const HTML_INJECTION_RE = /^(?:parse|set|append|prepend|before|after|replaceWith|insertAdjacent|stream).*HTML(?:Unsafe)?$/;
-  // Disable RemotePlayback methods BEFORE deleting globalThis.RemotePlayback so instances
-  // cannot expose watchAvailability() or prompt() if ever obtained via another path.
+  // Disable RemotePlayback, DataTransferItem, and TrustedTypePolicyFactory methods BEFORE
+  // deleting their globals so instances cannot expose untracked async queues or irrevocable policies.
+  if (typeof DataTransferItem !== "undefined" && DataTransferItem.prototype) {
+    const gasDesc = _getOwnProp(DataTransferItem.prototype, "getAsString");
+    if (gasDesc && gasDesc.configurable !== false) {
+      try {
+        _defineProperty(DataTransferItem.prototype, "getAsString", {
+          configurable: false,
+          writable: false,
+          enumerable: gasDesc.enumerable !== undefined ? gasDesc.enumerable : true,
+          value() { throw new Error("DataTransferItem.getAsString is disabled in the render host."); },
+        });
+      } catch {}
+    }
+  }
+  if (typeof TrustedTypePolicyFactory !== "undefined" && TrustedTypePolicyFactory.prototype) {
+    const cpDesc = _getOwnProp(TrustedTypePolicyFactory.prototype, "createPolicy");
+    if (cpDesc && cpDesc.configurable !== false) {
+      try {
+        _defineProperty(TrustedTypePolicyFactory.prototype, "createPolicy", {
+          configurable: false,
+          writable: false,
+          enumerable: cpDesc.enumerable !== undefined ? cpDesc.enumerable : true,
+          value() { throw new Error("TrustedTypePolicyFactory.createPolicy is disabled in the render host."); },
+        });
+      } catch {}
+    }
+  }
   if (typeof RemotePlayback !== "undefined" && RemotePlayback.prototype) {
     for (const rpMethod of ["watchAvailability", "cancelWatchAvailability", "prompt"]) {
       const rpDesc = _getOwnProp(RemotePlayback.prototype, rpMethod);

@@ -1,7 +1,7 @@
 use crate::engine::{Change, Controller, Pattern};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::{self, OpenOptions},
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -23,6 +23,7 @@ struct Request {
 }
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 const MAX_PENDING_UNAUTH_CONNECTIONS: usize = 128;
+const MAX_ACCEPTS_PER_TICK: usize = 32;
 const UNAUTH_HEADER_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct ParsedHead {
@@ -431,7 +432,7 @@ fn read_bridge_discovery_bounded(path: &Path) -> Option<String> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x0800); // O_NONBLOCK; (dev, ino) check below blocks symlink swaps
+        options.custom_flags(0x8000 | 0x0800); // O_NOFOLLOW | O_NONBLOCK
     }
     let file = options.open(path).ok()?;
     let fd_meta = file.metadata().ok()?;
@@ -630,14 +631,24 @@ impl Bridge {
             stream: TcpStream,
             bytes: Vec<u8>,
             deadline: Instant,
+            probed: bool,
         }
         let thread = thread::spawn(move || {
-            let mut pending: Vec<PendingConn> = Vec::new();
+            let mut pending: VecDeque<PendingConn> = VecDeque::new();
             while !stop.load(Ordering::Acquire) {
                 let mut progressed = false;
-                loop {
+                let mut accepted = 0;
+                while accepted < MAX_ACCEPTS_PER_TICK && !stop.load(Ordering::Acquire) {
+                    // Never evict a newly accepted socket that has not yet had a nonblocking
+                    // read pass; wait until the read phase below drains ready connections.
+                    if pending.len() >= MAX_PENDING_UNAUTH_CONNECTIONS
+                        && !pending.front().is_some_and(|c| c.probed)
+                    {
+                        break;
+                    }
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            accepted += 1;
                             progressed = true;
                             if stream.set_nonblocking(true).is_err()
                                 || stream
@@ -646,18 +657,20 @@ impl Bridge {
                             {
                                 continue;
                             }
-                            if pending.len() >= MAX_PENDING_UNAUTH_CONNECTIONS {
-                                let oldest = pending.remove(0);
+                            if pending.len() >= MAX_PENDING_UNAUTH_CONNECTIONS
+                                && let Some(oldest) = pending.pop_front()
+                            {
                                 respond(
                                     oldest.stream,
                                     503,
                                     json!({"error":"Bridge busy: too many pending connections"}),
                                 );
                             }
-                            pending.push(PendingConn {
+                            pending.push_back(PendingConn {
                                 stream,
                                 bytes: Vec::with_capacity(512),
                                 deadline: Instant::now() + UNAUTH_HEADER_TIMEOUT,
+                                probed: false,
                             });
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -670,8 +683,9 @@ impl Bridge {
                     }
                 }
                 let now = Instant::now();
-                let mut next_pending = Vec::with_capacity(pending.len());
+                let mut next_pending = VecDeque::with_capacity(pending.len());
                 for mut conn in pending.drain(..) {
+                    conn.probed = true;
                     let mut eof = false;
                     let mut read_err = false;
                     loop {
@@ -779,7 +793,7 @@ impl Bridge {
                             json!({"error":"Invalid or timed out HTTP request"}),
                         );
                     } else {
-                        next_pending.push(conn);
+                        next_pending.push_back(conn);
                     }
                 }
                 pending = next_pending;
@@ -1129,6 +1143,68 @@ mod tests {
         assert!(crate::audio::render_wav(&wav_link, &control, &mut engine, 1).is_err());
         assert_eq!(fs::read(&victim).unwrap(), b"untouched");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn unauthenticated_flood_over_queue_cap_does_not_evict_ready_client_or_hang_drop() {
+        let mut suffix = [0_u8; 8];
+        getrandom::fill(&mut suffix).unwrap();
+        let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let base = std::env::temp_dir().join(format!(
+            "omnisynth-bevy-accept-flood-{}-{hex}",
+            std::process::id()
+        ));
+        let dir = base.join("profile");
+        let (_engine, control) = crate::engine::Engine::new(48000);
+        let bridge = Bridge::start(control, &dir).unwrap();
+        let discovery: Value =
+            serde_json::from_str(&fs::read_to_string(&bridge.path).unwrap()).unwrap();
+        let port = discovery["port"].as_u64().unwrap() as u16;
+        let token = discovery["token"].as_str().unwrap().to_string();
+
+        // Connect an authenticated client with complete buffered headers and immediately follow
+        // with > MAX_PENDING_UNAUTH_CONNECTIONS (150) silent unauthenticated connections.
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req = format!(
+            "GET /state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).unwrap();
+
+        let mut flood = Vec::with_capacity(150);
+        for _ in 0..150 {
+            if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
+                flood.push(s);
+            }
+        }
+
+        let mut buf = [0_u8; 1024];
+        let n = client.read(&mut buf).unwrap();
+        let resp = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 200 "),
+            "authenticated client was evicted before read by unauthenticated flood: {resp}"
+        );
+
+        // Continuous unauthenticated connect flood must not prevent Bridge::drop() from joining promptly.
+        let flood_stop = Arc::new(AtomicBool::new(false));
+        let flood_flag = flood_stop.clone();
+        let flooder = thread::spawn(move || {
+            while !flood_flag.load(Ordering::Relaxed) {
+                let _ = TcpStream::connect(("127.0.0.1", port));
+            }
+        });
+        let drop_start = Instant::now();
+        drop(bridge);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(2),
+            "Bridge::drop() stalled under continuous connection flood"
+        );
+        flood_stop.store(true, Ordering::Relaxed);
+        let _ = flooder.join();
+        drop(flood);
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -18437,6 +18437,13 @@ test("Pass 61: Array.prototype/iterator bypasses, WebGL1 bufferData, Canvas2D dr
         // After epoch revocation, budget is restored.
         const afterResetUrl = globalThis.URL.createObjectURL(bigBlob);
         assert.ok(afterResetUrl.startsWith("blob:"));
+        // Creating > MAX_TRACKED_BLOB_URLS (4096) tiny URLs must fail closed instead of evicting bigBlob's size accounting.
+        const tinyBlob = new Blob(["a"]);
+        for (let i = 1; i < 4096; i++) {
+          globalThis.URL.createObjectURL(tinyBlob);
+        }
+        assert.throws(() => globalThis.URL.createObjectURL(tinyBlob), /active Blob URL count exceeds maximum/i);
+        gfxGuards.revokeTrackedBlobUrls();
 
         // lockSandboxBuiltins seals Crypto, crypto, Intl, Intl.NumberFormat.prototype, document.timeline, implementation, styleSheets, body.style.
         lockSandboxBuiltins();

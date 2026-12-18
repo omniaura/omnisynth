@@ -8992,6 +8992,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             if (!_ReflectApply(_WeakSetHas, blobRasterSafe, [obj])) {
               throw new _RangeError("URL.createObjectURL rejected unverified Blob.");
             }
+            const sz = _MapSizeGet ? (_ReflectApply(_MapSizeGet, blobUrlMap, []) as number) : 0;
+            if (sz >= MAX_TRACKED_BLOB_URLS) {
+              throw new _RangeError(
+                `URL.createObjectURL active Blob URL count exceeds maximum ${MAX_TRACKED_BLOB_URLS}.`,
+              );
+            }
             const rawSize = _blobSizeGet ? _Number(_ReflectApply(_blobSizeGet, obj, [])) : 0;
             blobSize = _isFinite(rawSize) && rawSize > 0 ? rawSize : 0;
             if (blobSize > MAX_LIVE_BLOB_URL_BYTES || liveBlobUrlBytes + blobSize > MAX_LIVE_BLOB_URL_BYTES) {
@@ -9002,12 +9008,6 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           }
           const url = _String(_ReflectApply(origCreateObjectUrl, this, [obj]));
           if (nativeBlob) {
-            const sz = _MapSizeGet ? (_ReflectApply(_MapSizeGet, blobUrlMap, []) as number) : 0;
-            if (sz >= MAX_TRACKED_BLOB_URLS) {
-              const keys = _ReflectApply(_MapKeys, blobUrlMap, []) as IterableIterator<string>;
-              const oldest = _ReflectApply(_MapIterNext, keys, []) as IteratorResult<string>;
-              if (!oldest.done) forgetBlobUrl(oldest.value, false);
-            }
             const prevSize = _ReflectApply(_MapGet, blobUrlSizes, [url]) as number | undefined;
             if (prevSize !== undefined) {
               liveBlobUrlBytes = _MathMax(0, liveBlobUrlBytes - prevSize);

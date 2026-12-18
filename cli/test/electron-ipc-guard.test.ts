@@ -18322,6 +18322,15 @@ test("Pass 61: Array.prototype/iterator bypasses, WebGL1 bufferData, Canvas2D dr
         import { installGraphicsAllocationGuards, MAX_LIVE_BLOB_URL_BYTES } from "./shared/graphics-budget.ts";
         import { lockSandboxBuiltins } from "./shared/strudel-sandbox.ts";
 
+        // Materialize Node 22 lazy undici getters before installUntrustedFrameSandbox() disables WebAssembly.
+        void globalThis.fetch;
+        void globalThis.Response;
+        void globalThis.Request;
+        void globalThis.Headers;
+        void globalThis.FormData;
+        void globalThis.Blob;
+        void globalThis.File;
+
         class FakeFontFace {
           load() { return Promise.resolve(this); }
           get loaded() { return Promise.resolve(this); }

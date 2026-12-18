@@ -11,7 +11,7 @@ import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdi
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../shared/ditto-cli-login.ts";
-import { assertMatchingDittoOrigins, assertSafePathSegment, DEFAULT_DITTO_API_ORIGIN, DEFAULT_DITTO_ROUTER_ORIGIN, readBoundedResponseJson, readBoundedResponseText, validateDittoExternalUrl } from "../shared/http.ts";
+import { assertMatchingDittoOrigins, assertSafePathSegment, DEFAULT_DITTO_API_ORIGIN, DEFAULT_DITTO_ROUTER_ORIGIN, readBoundedResponseJson, readBoundedResponseText, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
 import { redactSecrets } from "../shared/redact.ts";
 import { sanitizeCliText } from "../shared/sanitize.ts";
 
@@ -580,37 +580,37 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
     }
     const text = await readBoundedResponseText(res, 16 * 1024 * 1024);
     if (res.status === 401 && cred.endpoint) {
-      // Best-effort revoke the rejected key only when its cached API and router origins match
-      // the active Ditto API and rejected router origins, preventing cross-origin revocation.
-      let credRouterOrigin = "";
-      let activeApiOrigin = "";
-      let activeRouterOrigin = "";
+      // Best-effort revoke the rejected key only when its cached API and router base URLs match
+      // the active Ditto API and rejected router base URLs, preventing cross-origin or cross-path revocation.
+      let credRouterBase = "";
+      let activeApiBase = "";
+      let activeRouterBase = "";
       try {
-        credRouterOrigin = new URL(cred.baseUrl).origin;
-        activeApiOrigin = new URL(dittoApiBase()).origin;
-        activeRouterOrigin = new URL(dittoRouterBase()).origin;
+        credRouterBase = validateServiceBaseUrl(cred.baseUrl, "router base URL").replace(/\/v1$/, "");
+        activeApiBase = dittoApiBase();
+        activeRouterBase = dittoRouterBase();
       } catch {
         /* ignore invalid URL */
       }
       const envKey = process.env.DITTO_API_KEY?.trim();
-      const cliKey = activeApiOrigin === DEFAULT_DITTO_API_ORIGIN ? readHeydittoCliConfig()?.apiKey : undefined;
+      const cliKey = activeApiBase === DEFAULT_DITTO_API_ORIGIN ? readHeydittoCliConfig()?.apiKey : undefined;
       const accountKey = envKey || cliKey;
-      if (accountKey && credRouterOrigin && activeApiOrigin) {
+      if (accountKey && credRouterBase && activeApiBase) {
         const cache = readEndpointCache(accountKey, fingerprint(accountKey));
         const rejected = isSafeModelKey(body.model) && Object.hasOwn(cache.byModel, body.model) ? cache.byModel[body.model] : undefined;
-        const rejectedApiOrigin = rejected ? (rejected.apiOrigin || DEFAULT_DITTO_API_ORIGIN) : undefined;
-        const rejectedRouterOrigin = rejected ? (rejected.routerOrigin || DEFAULT_DITTO_ROUTER_ORIGIN) : undefined;
+        const rejectedApiBase = rejected ? (rejected.apiOrigin || DEFAULT_DITTO_API_ORIGIN) : undefined;
+        const rejectedRouterBase = rejected ? (rejected.routerOrigin || DEFAULT_DITTO_ROUTER_ORIGIN) : undefined;
         if (
           rejected?.key === cred.apiKey &&
           rejected.endpointId &&
           rejected.keyId &&
-          rejectedApiOrigin === activeApiOrigin &&
-          rejectedRouterOrigin === credRouterOrigin
+          rejectedApiBase === activeApiBase &&
+          rejectedRouterBase === credRouterBase
         ) {
           await revokeEndpointKey(accountKey, rejected.endpointId, rejected.keyId, log);
         }
       }
-      if (credRouterOrigin && credRouterOrigin === activeRouterOrigin) {
+      if (credRouterBase && credRouterBase === activeRouterBase) {
         dropCachedEndpointKey(body.model);
         if (!credentialRetried && attempt < 2) {
           credentialRetried = true;

@@ -162,6 +162,14 @@ let _capturedAnimationTimelineProto: Record<string, unknown> | null =
   typeof (globalThis as unknown as { AnimationTimeline?: { prototype?: Record<string, unknown> } }).AnimationTimeline === "function"
     ? ((globalThis as unknown as { AnimationTimeline: { prototype?: Record<string, unknown> } }).AnimationTimeline.prototype ?? null)
     : null;
+let _capturedDataTransferItemProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { DataTransferItem?: { prototype?: Record<string, unknown> } }).DataTransferItem === "function"
+    ? ((globalThis as unknown as { DataTransferItem: { prototype?: Record<string, unknown> } }).DataTransferItem.prototype ?? null)
+    : null;
+let _capturedTrustedTypePolicyFactoryProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { TrustedTypePolicyFactory?: { prototype?: Record<string, unknown> } }).TrustedTypePolicyFactory === "function"
+    ? ((globalThis as unknown as { TrustedTypePolicyFactory: { prototype?: Record<string, unknown> } }).TrustedTypePolicyFactory.prototype ?? null)
+    : null;
 
 const HTML_INJECTION_METHOD_RE =
   /^(?:parse|set|append|prepend|before|after|replaceWith|insertAdjacent|stream).*HTML(?:Unsafe)?$/;
@@ -312,6 +320,15 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "Profiler",
   "Highlight",
   "HighlightRegistry",
+  // Untracked cross-epoch macrotask queue (`DataTransferItem.prototype.getAsString`), irrevocable
+  // document-wide Trusted Types default policies, and Chromium native benchmarking extensions
+  "DataTransfer",
+  "DataTransferItem",
+  "DataTransferItemList",
+  "trustedTypes",
+  "TrustedTypePolicyFactory",
+  "chrome",
+  "statsCollectionController",
 ];
 
 /**
@@ -595,6 +612,55 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   }
   sealCapturedProto(_capturedDocumentTimelineProto, true);
   sealCapturedProto(_capturedAnimationTimelineProto, false);
+  // Lock DataTransferItem.prototype.getAsString() (which queues an untracked browser macrotask
+  // bypassing epoch-scoped timers) and TrustedTypePolicyFactory.prototype.createPolicy() (which
+  // can install an irrevocable document-wide `"default"` policy) BEFORE deleting their globals.
+  const dtItemProto =
+    _capturedDataTransferItemProto ??
+    (typeof (globalThis as unknown as { DataTransferItem?: { prototype?: Record<string, unknown> } }).DataTransferItem === "function"
+      ? ((globalThis as unknown as { DataTransferItem: { prototype?: Record<string, unknown> } }).DataTransferItem.prototype ?? null)
+      : null);
+  if (dtItemProto) {
+    const gasDesc = _ObjectGetOwnPropertyDescriptor(dtItemProto, "getAsString");
+    if (gasDesc && gasDesc.configurable !== false) {
+      try {
+        _ObjectDefineProperty(dtItemProto, "getAsString", {
+          configurable: false,
+          writable: false,
+          enumerable: gasDesc.enumerable ?? true,
+          value() {
+            throw new _Error(`DataTransferItem.getAsString is disabled in ${label}.`);
+          },
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    sealCapturedProto(dtItemProto, true);
+  }
+  const ttFactoryProto =
+    _capturedTrustedTypePolicyFactoryProto ??
+    (typeof (globalThis as unknown as { TrustedTypePolicyFactory?: { prototype?: Record<string, unknown> } }).TrustedTypePolicyFactory === "function"
+      ? ((globalThis as unknown as { TrustedTypePolicyFactory: { prototype?: Record<string, unknown> } }).TrustedTypePolicyFactory.prototype ?? null)
+      : null);
+  if (ttFactoryProto) {
+    const cpDesc = _ObjectGetOwnPropertyDescriptor(ttFactoryProto, "createPolicy");
+    if (cpDesc && cpDesc.configurable !== false) {
+      try {
+        _ObjectDefineProperty(ttFactoryProto, "createPolicy", {
+          configurable: false,
+          writable: false,
+          enumerable: cpDesc.enumerable ?? true,
+          value() {
+            throw new _Error(`TrustedTypePolicyFactory.createPolicy is disabled in ${label}.`);
+          },
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    sealCapturedProto(ttFactoryProto, true);
+  }
   if (_capturedRemotePlaybackProto) {
     for (const rpMethod of ["watchAvailability", "cancelWatchAvailability", "prompt"] as const) {
       const rpDesc = _ObjectGetOwnPropertyDescriptor(_capturedRemotePlaybackProto, rpMethod);
@@ -2659,6 +2725,44 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const origWindowNameGet = origWindowNameDesc?.get;
   const origWindowNameSet = origWindowNameDesc?.set;
   const origWindowNameIsOwn = _ObjectGetOwnPropertyDescriptor(target, "name") !== undefined;
+  const origDocGetSelection =
+    docProtoForAnim && typeof _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getSelection")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getSelection")!.value as (this: unknown) => unknown)
+      : null;
+  const selProtoForReset =
+    typeof target.Selection === "function"
+      ? ((target.Selection as { prototype?: Record<string, unknown> }).prototype ?? null)
+      : null;
+  const origSelRemoveAllRanges =
+    selProtoForReset && typeof _ObjectGetOwnPropertyDescriptor(selProtoForReset, "removeAllRanges")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(selProtoForReset, "removeAllRanges")!.value as (this: unknown) => void)
+      : null;
+  const origDocDesignModeSet =
+    docProtoForAnim ? _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "designMode")?.set : undefined;
+  const origDocDirSet =
+    docProtoForAnim ? _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "dir")?.set : undefined;
+  const capturedHistory =
+    target.history && typeof target.history === "object" ? (target.history as Record<string, unknown>) : null;
+  const historyProtoForReset =
+    typeof target.History === "function"
+      ? ((target.History as { prototype?: Record<string, unknown> }).prototype ?? null)
+      : capturedHistory
+        ? (_ObjectGetPrototypeOf(capturedHistory) as Record<string, unknown> | null)
+        : null;
+  const origHistoryScrollRestorationSet =
+    historyProtoForReset ? _ObjectGetOwnPropertyDescriptor(historyProtoForReset, "scrollRestoration")?.set : undefined;
+  const capturedLocation =
+    target.location && typeof target.location === "object" ? (target.location as Record<string, unknown>) : null;
+  const locationHashDesc =
+    (capturedLocation ? _ObjectGetOwnPropertyDescriptor(capturedLocation, "hash") : undefined) ??
+    (typeof target.Location === "function"
+      ? _ObjectGetOwnPropertyDescriptor(
+          ((target.Location as { prototype?: Record<string, unknown> }).prototype ?? {}),
+          "hash",
+        )
+      : undefined);
+  const origLocationHashGet = locationHashDesc?.get;
+  const origLocationHashSet = locationHashDesc?.set;
   let capturedCssHighlights: object | null = null;
   let origCssHighlightsClear: ((this: unknown) => void) | undefined;
   try {
@@ -3799,6 +3903,36 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     if (origWindowNameSet) {
       try { _ReflectApply(origWindowNameSet, target, [""]); } catch { /* ignore */ }
     }
+    // Reset persistent Document/Selection/History/Location state (`Selection` ranges,
+    // `document.designMode`, `document.dir`, `history.scrollRestoration`, and same-document
+    // `location.hash`) so Epoch 1 mutations cannot persist across reused-frame evaluations.
+    if (doc) {
+      if (origDocGetSelection && origSelRemoveAllRanges) {
+        try {
+          const sel = _ReflectApply(origDocGetSelection, doc, []);
+          if (sel && typeof sel === "object") {
+            _ReflectApply(origSelRemoveAllRanges, sel, []);
+          }
+        } catch { /* ignore */ }
+      }
+      if (origDocDesignModeSet) {
+        try { _ReflectApply(origDocDesignModeSet, doc, ["off"]); } catch { /* ignore */ }
+      }
+      if (origDocDirSet) {
+        try { _ReflectApply(origDocDirSet, doc, [""]); } catch { /* ignore */ }
+      }
+    }
+    if (capturedHistory && origHistoryScrollRestorationSet) {
+      try { _ReflectApply(origHistoryScrollRestorationSet, capturedHistory, ["auto"]); } catch { /* ignore */ }
+    }
+    if (capturedLocation && origLocationHashGet && origLocationHashSet) {
+      try {
+        const curHash = _ReflectApply(origLocationHashGet, capturedLocation, []);
+        if (typeof curHash === "string" && curHash.length > 0) {
+          _ReflectApply(origLocationHashSet, capturedLocation, [""]);
+        }
+      } catch { /* ignore */ }
+    }
   };
 
   return {
@@ -4324,8 +4458,8 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
     const fromDesc = _ObjectGetOwnPropertyDescriptor(ReadableStreamCtor, "from");
     if (fromDesc && typeof fromDesc.value === "function" && fromDesc.configurable !== false) {
       const origFrom = fromDesc.value as (...args: unknown[]) => unknown;
-      const wrapIterObj = (iter: object, ownerEpoch: number, isAsync: boolean): object => {
-        const rec = iter as Record<string, unknown>;
+      const wrapIterObj = (iter: object | ((...args: never[]) => unknown), ownerEpoch: number, isAsync: boolean): object => {
+        const rec = iter as unknown as Record<string, unknown>;
         const out = _ObjectCreate(null) as Record<PropertyKey, unknown>;
         const doneResult = () =>
           isAsync
@@ -4386,7 +4520,9 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
                     };
                   }
                   const it = _ReflectApply(asyncMethod as () => unknown, asyncIterable, []);
-                  return it && typeof it === "object" ? wrapIterObj(it, ownerEpoch, true) : it;
+                  return it && (typeof it === "object" || typeof it === "function")
+                    ? wrapIterObj(it as object | ((...args: never[]) => unknown), ownerEpoch, true)
+                    : it;
                 },
               };
             } else if (typeof syncMethod === "function") {
@@ -4396,7 +4532,9 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
                     return { next: () => ({ value: undefined, done: true }) };
                   }
                   const it = _ReflectApply(syncMethod as () => unknown, asyncIterable, []);
-                  return it && typeof it === "object" ? wrapIterObj(it, ownerEpoch, false) : it;
+                  return it && (typeof it === "object" || typeof it === "function")
+                    ? wrapIterObj(it as object | ((...args: never[]) => unknown), ownerEpoch, false)
+                    : it;
                 },
               };
             } else {

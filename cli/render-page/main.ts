@@ -245,7 +245,7 @@ installUntrustedFrameSandbox({
   asyncEpoch: cliAsyncEpoch,
   isTrustedWorklet: (w) => Boolean(w && typeof w === "object" && _ReflectApply(_WeakSetHas, trustedRenderWorklets, [w])),
 });
-installGraphicsAllocationGuards({
+const graphicsGuards = installGraphicsAllocationGuards({
   disableElementAnimate: true,
   allowWebglContext: () => false,
   asyncEpoch: cliAsyncEpoch,
@@ -368,6 +368,7 @@ function resetCliEvalIsolation(): void {
   evalActive = false;
   drainCliEvalTimers();
   closeUntrustedCliContexts();
+  graphicsGuards.revokeTrackedBlobUrls();
   scrubUntrustedCliGlobals();
 }
 
@@ -774,6 +775,16 @@ function init(): Promise<void> {
         core.Hap?.prototype,
         core.TimeSpan?.prototype,
         core.Fraction?.prototype,
+        (core.Fraction as { _original?: { prototype?: unknown } } | undefined)?._original?.prototype,
+        (() => {
+          if (typeof core.Fraction !== "function") return undefined;
+          try {
+            const inst = (core.Fraction as (n: number) => unknown)(0);
+            return inst && typeof inst === "object" ? Object.getPrototypeOf(inst) : undefined;
+          } catch {
+            return undefined;
+          }
+        })(),
       ],
     });
     // Disable reused-frame observers/animation/idle APIs inside init() (after Playwright's

@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { bridgeDir, discoveryPath } from "../shared/bridge-discovery";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { app, BrowserWindow } from "electron";
 import type { Attachment, RendererBridgeInfo } from "../shared/ipc";
@@ -13,6 +13,7 @@ import {
   BridgeBodyTooLargeError,
   computeInlineAttachmentBytes,
   createBridgeBodyBudget,
+  ensurePrivateDirNoFollow,
   type FileIdentity,
   isAllowedBridgeHost,
   MAX_BRIDGE_ATTACHMENT_ID_CHARS,
@@ -210,8 +211,7 @@ export class Bridge {
     this.info = { port, token, pid: process.pid, version: app.getVersion(), appPath: app.getPath("exe"), startedAt: new Date().toISOString(), protocol: 1 };
     try {
       const dir = bridgeDir(this.dataDir);
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      chmodSync(dir, 0o700);
+      ensurePrivateDirNoFollow(dir);
       const path = discoveryPath(this.dataDir);
       const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
       try {

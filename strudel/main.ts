@@ -1412,7 +1412,19 @@ const initialization = initializationRaw.then(async (repl) => {
       "_cpm",
     ],
     silentWriteGlobals: ["all", "each", "hush", "cpm", "setCps", "setcps", "setCpm", "setcpm"],
-    extraSealedProtos: [TimeSpan?.prototype],
+    extraSealedProtos: [
+      TimeSpan?.prototype,
+      (() => {
+        const f = (globalThis as Record<string, unknown>).Fraction;
+        if (typeof f !== "function") return undefined;
+        try {
+          const inst = (f as (n: number) => unknown)(0);
+          return inst && typeof inst === "object" ? Object.getPrototypeOf(inst) : undefined;
+        } catch {
+          return undefined;
+        }
+      })(),
+    ],
     lockScopeGlobals: true,
   });
   hardenSuperdoughSoundMap(capturedSoundMap, {

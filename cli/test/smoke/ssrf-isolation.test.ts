@@ -4782,3 +4782,101 @@ test("Pass 60 real Chromium: sealed host singletons, SecureContext IPC Promise l
     await host.close();
   }
 });
+
+test("Pass 62 real Chromium: Fraction/native SyntaxError/DOM singleton seals, DataTransfer/TrustedTypes/keyboard lockdown, createImageBitmap/createPattern TOCTOU, fractional HRTF rates, and epoch state/blob reset", async () => {
+  const host = await openRenderHost({ seed: 42, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    const res = (await invokeRender(host.page, "check", {
+      code: `
+        // 1. Fraction._original.prototype sealed while Fraction(3) still works cleanly.
+        const f0 = Fraction(0);
+        const fProto = Object.getPrototypeOf(f0);
+        if (Object.isExtensible(fProto)) throw new Error('Fraction instance prototype is extensible');
+        const f3 = Fraction(3);
+        if (Number(f3.valueOf()) !== 3) throw new Error('Fraction(3) broken');
+        let fMutBlocked = false;
+        try { fProto.valueOf = () => 999; } catch { fMutBlocked = true; }
+        if (!fMutBlocked) throw new Error('Fraction.prototype.valueOf remained writable');
+
+        // 2. Native %SyntaxError.prototype% sealed despite @strudel/mini overwriting globalThis.SyntaxError.
+        let synProto = null;
+        try { JSON.parse('{'); } catch (e) { synProto = Object.getPrototypeOf(e); }
+        if (!synProto || Object.isExtensible(synProto)) throw new Error('native SyntaxError.prototype is extensible');
+
+        // 3. DataTransfer, TrustedTypes, chrome, statsCollectionController, and keyboard helpers are undefined.
+        for (const k of ['DataTransfer', 'DataTransferItem', 'DataTransferItemList', 'trustedTypes', 'TrustedTypePolicyFactory', 'chrome', 'statsCollectionController', 'getCurrentKeyboardState', 'keyDown', '_keyDown', 'whenKey']) {
+          if (globalThis[k] !== undefined) throw new Error(k + ' must be undefined');
+        }
+
+        // 4. Persistent DOM singletons (and WebIDL indexed-exotic prototypes) are sealed.
+        if (Object.isExtensible(document.getSelection())) throw new Error('Selection singleton is extensible');
+        if (document.body.attributeStyleMap && Object.isExtensible(document.body.attributeStyleMap)) throw new Error('attributeStyleMap is extensible');
+        if (document.body.part && Object.isExtensible(Object.getPrototypeOf(document.body.part))) throw new Error('DOMTokenList.prototype is extensible');
+        if (Object.isExtensible(Object.getPrototypeOf(document.body.children))) throw new Error('HTMLCollection.prototype is extensible');
+        if (Object.isExtensible(Object.getPrototypeOf(document.scripts))) throw new Error('document.scripts prototype is extensible');
+
+        // 5. Fractional float32 HRTF sample rates enforce MAX_HRTF_SAMPLE_RATES=4.
+        let hrtfErr = '';
+        for (const sr of [3000.0625, 3000.125, 3000.25, 3000.5, 3000.75]) {
+          try {
+            const oac = new OfflineAudioContext(1, 128, sr);
+            new PannerNode(oac, { panningModel: 'HRTF' });
+          } catch (e) {
+            hrtfErr = String(e && e.message ? e.message : e);
+            break;
+          }
+        }
+        if (!/HRTF distinct sample rate limit/i.test(hrtfErr)) throw new Error('expected fractional HRTF limit, got: ' + hrtfErr);
+
+        // 6. Canvas2D createPattern repetition.toString() TOCTOU reserves post-coercion backing store in Chromium.
+        {
+          const patHost = new OffscreenCanvas(16, 16).getContext('2d');
+          const patSrc = new OffscreenCanvas(1, 1);
+          const patterns = [];
+          let patBudgetErr = '';
+          for (let i = 0; i < 14; i++) {
+            try {
+              patterns.push(patHost.createPattern(patSrc, {
+                toString() {
+                  patSrc.width = 4096;
+                  patSrc.height = 4096;
+                  return 'repeat';
+                },
+              }));
+              patSrc.width = 1;
+              patSrc.height = 1;
+            } catch (e) {
+              patBudgetErr = String(e && e.message ? e.message : e);
+              break;
+            }
+          }
+          if (!/exceeds maximum budget/i.test(patBudgetErr)) {
+            throw new Error('expected createPattern TOCTOU budget rejection, got: ' + patBudgetErr);
+          }
+        }
+
+        // 7. Mutate document.designMode, document.dir, history.scrollRestoration, and allocate a Blob URL to verify post-eval reset.
+        document.designMode = 'on';
+        document.dir = 'rtl';
+        history.scrollRestoration = 'manual';
+        URL.createObjectURL(new Blob(['hello'], { type: 'text/plain' }));
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(res.ok, true, `Pass 62 real Chromium check failed: ${res.error ?? ""}`);
+
+    const postReset = await host.page.evaluate(() => ({
+      designMode: document.designMode,
+      dir: document.dir,
+      scrollRestoration: history.scrollRestoration,
+    }));
+    assert.equal(postReset.designMode, "off", "document.designMode must reset to off after eval");
+    assert.equal(postReset.dir, "", "document.dir must reset to empty after eval");
+    assert.equal(postReset.scrollRestoration, "auto", "history.scrollRestoration must reset to auto after eval");
+  } finally {
+    await host.close();
+  }
+});

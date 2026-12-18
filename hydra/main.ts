@@ -615,9 +615,13 @@ const sealHydraSingleton = (obj: unknown): void => {
 for (const persistentEl of [canvas, hostStyleNode] as Array<Record<string, unknown> | null | undefined>) {
   if (!persistentEl) continue;
   try { sealHydraSingleton(persistentEl.style); } catch { /* ignore */ }
+  try { sealHydraSingleton(persistentEl.attributeStyleMap); } catch { /* ignore */ }
   try { sealHydraSingleton(persistentEl.classList); } catch { /* ignore */ }
+  try { sealHydraSingleton(persistentEl.part); } catch { /* ignore */ }
   try { sealHydraSingleton(persistentEl.dataset); } catch { /* ignore */ }
   try { sealHydraSingleton(persistentEl.attributes); } catch { /* ignore */ }
+  try { sealHydraSingleton(persistentEl.children); } catch { /* ignore */ }
+  try { sealHydraSingleton(persistentEl.childNodes); } catch { /* ignore */ }
   sealHydraSingleton(persistentEl);
 }
 globalDefineGuard.enable();

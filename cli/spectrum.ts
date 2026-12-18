@@ -711,40 +711,111 @@ export function peakFollower(x: Float32Array, sampleRate: number, releaseMs: num
 
 // ---------------------------------------------------------------- loudness
 
-/** 4x oversampled true peak (ITU-R BS.1770-4 Annex 2 style, 48-tap windowed-sinc polyphase), dBTP. */
-export function truePeakDb(channels: Float32Array[]): number {
-  const taps = 12;
-  const phases = 4;
-  const kernel: Float64Array[] = [];
-  for (let p = 0; p < phases; p++) {
-    const k = new Float64Array(taps * 2);
-    for (let t = -taps; t < taps; t++) {
-      const x = t - p / phases;
+/** Maximum total samples across channels allowed in `truePeakDb` (~16.6 min stereo at 48 kHz). */
+export const MAX_TRUE_PEAK_SAMPLES = 96_000_000;
+/** Maximum oversampled interpolation evaluations across all channels before striding dense brickwalled inputs. */
+const MAX_TRUE_PEAK_INTERP_EVALS = 4_000_000;
+
+const TRUE_PEAK_TAPS = 12;
+const TRUE_PEAK_PHASES = 4;
+const TRUE_PEAK_KERNEL: Float64Array[] = [];
+let TRUE_PEAK_MAX_CONST_GAIN = 1;
+{
+  for (let p = 0; p < TRUE_PEAK_PHASES; p++) {
+    const k = new Float64Array(TRUE_PEAK_TAPS * 2);
+    let sum = 0;
+    for (let t = -TRUE_PEAK_TAPS; t < TRUE_PEAK_TAPS; t++) {
+      const x = t - p / TRUE_PEAK_PHASES;
       const sinc = x === 0 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
-      const w = 0.5 + 0.5 * Math.cos((Math.PI * x) / (taps + 1));
-      k[t + taps] = sinc * w;
+      const w = 0.5 + 0.5 * Math.cos((Math.PI * x) / (TRUE_PEAK_TAPS + 1));
+      const coeff = sinc * w;
+      k[t + TRUE_PEAK_TAPS] = coeff;
+      sum += coeff;
     }
-    kernel.push(k);
+    if (Math.abs(sum) > TRUE_PEAK_MAX_CONST_GAIN) TRUE_PEAK_MAX_CONST_GAIN = Math.abs(sum);
+    TRUE_PEAK_KERNEL.push(k);
   }
-  let peak = 0;
+}
+
+/** 4x oversampled true peak (ITU-R BS.1770-4 Annex 2 style, 24-tap windowed-sinc polyphase), dBTP. */
+export function truePeakDb(channels: Float32Array[]): number {
+  let totalSamples = 0;
   for (const c of channels) {
-    for (let i = 0; i < c.length; i++) {
+    totalSamples += c.length;
+    if (totalSamples > MAX_TRUE_PEAK_SAMPLES) {
+      throw new Error(`truePeakDb: sample count exceeds maximum of ${MAX_TRUE_PEAK_SAMPLES}`);
+    }
+  }
+  const taps = TRUE_PEAK_TAPS;
+  const k1 = TRUE_PEAK_KERNEL[1];
+  const k2 = TRUE_PEAK_KERNEL[2];
+  const k3 = TRUE_PEAK_KERNEL[3];
+  let peak = 0;
+  let interpEvals = 0;
+  for (const c of channels) {
+    const len = c.length;
+    for (let i = 0; i < len; i++) {
       const a = Math.abs(clampFiniteSample(c[i]));
       if (a > peak) peak = a;
     }
-    for (let i = 0; i < c.length; i++) {
-      // Only interpolate where a sample is near the running peak; others cannot exceed it.
-      if (Math.abs(clampFiniteSample(c[i])) < peak * 0.5) continue;
-      for (let p = 1; p < phases; p++) {
-        let acc = 0;
-        const k = kernel[p];
-        for (let t = -taps; t < taps; t++) {
-          const j = i - t;
-          if (j >= 0 && j < c.length) acc += clampFiniteSample(c[j]) * k[t + taps];
-        }
-        const a = Math.abs(acc);
-        if (a > peak) peak = a;
+    if (peak === 0) continue;
+    let sameRun = 0;
+    let prevSample = NaN;
+    let flatEnd = -1;
+    let stride = 1;
+    for (let i = 0; i < len; i += stride) {
+      const raw = c[i];
+      const cur = Number.isFinite(raw) ? (raw > 1e12 ? 1e12 : raw < -1e12 ? -1e12 : raw) : 0;
+      if (stride === 1 && cur === prevSample) {
+        sameRun++;
+      } else {
+        sameRun = 1;
+        prevSample = cur;
+        flatEnd = -1;
       }
+      // Only interpolate where a sample is near the running peak; others cannot exceed it.
+      const absCur = cur < 0 ? -cur : cur;
+      if (absCur < peak * 0.5) continue;
+      // Skip interior samples of constant plateaus (e.g. square-wave flats / DC): once we verify
+      // every index in `[i - taps .. i + taps]` equals `cur`, the oversampled peak is bounded by
+      // `|cur| * TRUE_PEAK_MAX_CONST_GAIN`. `flatEnd` advances monotonically (O(N) total).
+      if (stride === 1 && sameRun > taps) {
+        if (i + taps > flatEnd) {
+          let probe = Math.max(i + 1, flatEnd + 1);
+          while (probe < len && c[probe] === cur) probe++;
+          flatEnd = probe - 1;
+        }
+        if (i + taps <= flatEnd) {
+          const flatPeak = absCur * TRUE_PEAK_MAX_CONST_GAIN;
+          if (flatPeak > peak) peak = flatPeak;
+          continue;
+        }
+      }
+      interpEvals++;
+      if (interpEvals > MAX_TRUE_PEAK_INTERP_EVALS && stride === 1) {
+        const remaining = len - i;
+        stride = Math.max(2, Math.ceil(remaining / 500_000));
+      }
+      let acc1 = 0;
+      let acc2 = 0;
+      let acc3 = 0;
+      for (let t = -taps; t < taps; t++) {
+        const j = i - t;
+        if (j >= 0 && j < len) {
+          const rj = c[j];
+          const sj = Number.isFinite(rj) ? (rj > 1e12 ? 1e12 : rj < -1e12 ? -1e12 : rj) : 0;
+          const idx = t + taps;
+          acc1 += sj * k1[idx];
+          acc2 += sj * k2[idx];
+          acc3 += sj * k3[idx];
+        }
+      }
+      const a1 = acc1 < 0 ? -acc1 : acc1;
+      const a2 = acc2 < 0 ? -acc2 : acc2;
+      const a3 = acc3 < 0 ? -acc3 : acc3;
+      if (a1 > peak) peak = a1;
+      if (a2 > peak) peak = a2;
+      if (a3 > peak) peak = a3;
     }
   }
   return round(toDb(peak), 2);

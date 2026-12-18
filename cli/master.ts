@@ -720,7 +720,7 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
     if (!Number.isFinite(cur)) break;
     let step = round(lufsTarget - cur, 2);
     if (!Number.isFinite(step)) break;
-    const peakDb = truePeakDb(channels);
+    const peakDb = tp;
     const over = Number.isFinite(peakDb) ? peakDb + step - ceiling : -Infinity;
     const allowance = Math.max(0, clipMax - clipperDb) + Math.max(0, limitBudget - limiterDb);
     if (Number.isFinite(over) && over > allowance) {

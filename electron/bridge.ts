@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { bridgeDir, discoveryPath } from "../shared/bridge-discovery";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { app, BrowserWindow } from "electron";
 import type { Attachment, RendererBridgeInfo } from "../shared/ipc";
@@ -168,7 +168,14 @@ export class Bridge {
     const policyOpts = this.attachmentPolicyOpts();
     const reverifyEntry = (entry: FileIdentity) => {
       const check = resolveAllowedBridgeAttachmentPath(entry.realPath, policyOpts);
-      if (!check.ok || check.realPath !== entry.realPath) {
+      if (
+        !check.ok ||
+        check.realPath !== entry.realPath ||
+        check.dev === undefined ||
+        check.ino === undefined ||
+        check.dev !== entry.dev ||
+        check.ino !== entry.ino
+      ) {
         throw new Error("An attachment changed or became unavailable after consent; please retry.");
       }
     };
@@ -526,18 +533,15 @@ export class Bridge {
     }
     for (const p of rawPaths) {
       const check = resolveAllowedBridgeAttachmentPath(p, policyOpts);
-      if (!check.ok) throw new BridgeAttachmentBlockedError(check.reason);
+      if (!check.ok || check.dev === undefined || check.ino === undefined) {
+        // Return a uniform error without path names or missing/type/sensitive distinctions so
+        // pre-consent requests cannot be used as a local filesystem existence or TCC oracle.
+        throw new BridgeAttachmentBlockedError("attachment path is blocked or unavailable");
+      }
       if (!seenPaths.has(check.realPath)) {
-        let st: ReturnType<typeof statSync>;
-        try {
-          st = statSync(check.realPath);
-        } catch {
-          throw new BridgeAttachmentBlockedError("attachment file became unavailable");
-        }
-        if (!st.isFile()) throw new BridgeAttachmentBlockedError("attachment must be a regular file");
         seenPaths.add(check.realPath);
         paths.push(check.realPath);
-        entries.push({ realPath: check.realPath, dev: st.dev, ino: st.ino });
+        entries.push({ realPath: check.realPath, dev: check.dev, ino: check.ino });
       }
     }
     if (!paths.length) return { inline, paths: [] };

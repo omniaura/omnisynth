@@ -3345,3 +3345,86 @@ test("Pass 54: samples() validates combined baseUrl/_base/nested-_base + entry U
   });
   assert.equal(received.length, 1);
 });
+
+test("Pass 61: samples()/aliasBank() remote loads support AbortSignal, queue reset, stale rollback immunity, and epoch-gated trackPromise", async () => {
+  const { createServer } = await import("node:http");
+  const { resetStrudelSoundMapLoadQueue } = await import("../../shared/strudel-sandbox.ts");
+  let map: Record<string, unknown> = Object.assign(Object.create(null), { bd: { data: {} } });
+  const sm = {
+    get: () => map,
+    set: (next: Record<string, unknown>) => { map = next; },
+  };
+  hardenSuperdoughSoundMap(sm);
+
+  let releaseSlow!: () => void;
+  const slowGate = new Promise<void>((r) => { releaseSlow = r; });
+  const srv = createServer((req, res) => {
+    if (req.url === "/slow-oversized.json") {
+      void slowGate.then(() => {
+        if (!res.destroyed) {
+          res.writeHead(200, { "content-type": "application/json", "content-length": String(10 * 1024 * 1024) });
+          res.end("{}");
+        }
+      });
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ hh: "hh.wav" }));
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    const { port } = srv.address() as { port: number };
+    let epoch = 1;
+    let ctrl = new AbortController();
+    const rawSamples = async (obj: Record<string, unknown>) => {
+      for (const [k, v] of Object.entries(obj)) {
+        if (k !== "_base") map[k] = { data: v };
+      }
+    };
+    const gatedTrack = <T>(p: Promise<T>, isValid?: () => boolean): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        p.then(
+          (v) => { if (!isValid || isValid()) resolve(v); },
+          (e) => { if (!isValid || isValid()) reject(e); },
+        );
+      });
+    const wrapped = wrapStrudelSamples(rawSamples as (...args: unknown[]) => unknown, {
+      getSoundMap: () => sm,
+      fetchRemoteSampleMapJson: true,
+      getSignal: () => ctrl.signal,
+      trackPromise: gatedTrack,
+      beforeCall: () => {
+        const captured = epoch;
+        return () => epoch === captured;
+      },
+    });
+
+    // Epoch 1 starts a slow remote load that would fail with RangeError if it finishes late.
+    let epoch1Settled = false;
+    const p1 = wrapped(`http://127.0.0.1:${port}/slow-oversized.json`);
+    p1.then(
+      () => { epoch1Settled = true; },
+      () => { epoch1Settled = true; },
+    );
+
+    // Switch to Epoch 2: abort Epoch 1 fetch and reset the soundMap load queue.
+    epoch = 2;
+    ctrl.abort();
+    ctrl = new AbortController();
+    resetStrudelSoundMapLoadQueue(sm);
+
+    // Epoch 2 registers a sound immediately without being blocked by Epoch 1.
+    await wrapped(`http://127.0.0.1:${port}/fast.json`);
+    assert.ok(Object.hasOwn(sm.get()!, "hh"), "Epoch 2 samples() must succeed without waiting on stalled Epoch 1");
+
+    // Even if Epoch 1's server later responds with an oversized Content-Length, Epoch 1's promise
+    // stays unsettled and Epoch 2's soundMap entry is never rolled back.
+    releaseSlow();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(epoch1Settled, false, "stale Epoch 1 samples() promise must not settle into Epoch 2");
+    assert.ok(Object.hasOwn(sm.get()!, "hh"), "stale Epoch 1 error must not roll back Epoch 2 sounds");
+  } finally {
+    releaseSlow();
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});

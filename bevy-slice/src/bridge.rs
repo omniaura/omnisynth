@@ -22,6 +22,172 @@ struct Request {
     body: Vec<u8>,
 }
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+const MAX_PENDING_UNAUTH_CONNECTIONS: usize = 128;
+const UNAUTH_HEADER_TIMEOUT: Duration = Duration::from_millis(500);
+
+struct ParsedHead {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    content_length: usize,
+}
+
+/// Validate RFC 9110 §5.1 HTTP field-name token bytes (rejects whitespace/controls before `:`).
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn parse_http_head(head_bytes: &[u8]) -> Result<ParsedHead, u16> {
+    let Ok(head) = std::str::from_utf8(head_bytes) else {
+        return Err(400);
+    };
+    let mut lines = head.split("\r\n");
+    let first: Vec<_> = lines.next().unwrap_or("").split_whitespace().collect();
+    if first.len() != 3 || first[2] != "HTTP/1.1" {
+        return Err(400);
+    }
+    let method = first[0].to_string();
+    let path = first[1].to_string();
+    let mut headers = HashMap::new();
+    for line in lines.filter(|line| !line.is_empty()) {
+        let Some((key, value)) = line.split_once(':') else {
+            return Err(400);
+        };
+        if !is_valid_http_header_name(key) {
+            return Err(400);
+        }
+        if headers
+            .insert(key.to_ascii_lowercase(), value.trim().to_string())
+            .is_some()
+        {
+            return Err(400);
+        }
+    }
+    if headers.contains_key("transfer-encoding") {
+        return Err(400);
+    }
+    let content_length = match headers.get("content-length") {
+        Some(value) => match value.parse::<usize>() {
+            Ok(n) if n <= 8192 => n,
+            _ => return Err(413),
+        },
+        None if method == "GET" => 0,
+        None => return Err(411),
+    };
+    Ok(ParsedHead {
+        method,
+        path,
+        headers,
+        content_length,
+    })
+}
+
+fn check_request_auth(
+    headers: &HashMap<String, String>,
+    token: &str,
+    port: u16,
+) -> Result<(), (u16, &'static str)> {
+    let host = headers.get("host").map(String::as_str).unwrap_or("");
+    if headers.contains_key("origin")
+        || ![format!("127.0.0.1:{port}"), format!("localhost:{port}")].contains(&host.to_string())
+    {
+        return Err((
+            403,
+            "Browser origins and non-loopback hosts are not accepted",
+        ));
+    }
+    let expected = format!("Bearer {token}");
+    if !headers
+        .get("authorization")
+        .map(String::as_str)
+        .is_some_and(|given| same_secret(given, &expected))
+    {
+        return Err((401, "Authentication required"));
+    }
+    Ok(())
+}
+
+fn finish_body_with_stop(
+    mut stream: TcpStream,
+    head: ParsedHead,
+    mut bytes: Vec<u8>,
+    end: usize,
+    stop: Option<&AtomicBool>,
+    deadline: Instant,
+) -> Result<Request, (TcpStream, u16)> {
+    let read_slice = if stop.is_some() {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_secs(1)
+    };
+    if stream.set_nonblocking(false).is_err()
+        || stream.set_read_timeout(Some(read_slice)).is_err()
+        || stream
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .is_err()
+    {
+        return Err((stream, 500));
+    }
+    let mut idle_deadline = Instant::now() + Duration::from_secs(1);
+    let length = head.content_length;
+    while bytes.len() < end + length {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err((stream, 503));
+        }
+        let now = Instant::now();
+        if now > deadline || now > idle_deadline {
+            return Err((stream, 408));
+        }
+        let mut chunk = [0; 1024];
+        let remaining = (end + length - bytes.len()).min(chunk.len());
+        match stream.read(&mut chunk[..remaining]) {
+            Ok(0) => return Err((stream, 400)),
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                idle_deadline = Instant::now() + Duration::from_secs(1);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    return Err((stream, 503));
+                }
+                if Instant::now() > idle_deadline {
+                    return Err((stream, 408));
+                }
+            }
+            Err(_) => return Err((stream, 408)),
+        }
+    }
+    Ok(Request {
+        stream,
+        method: head.method,
+        path: head.path,
+        headers: head.headers,
+        body: bytes[end..end + length].to_vec(),
+    })
+}
 
 struct ActiveConnectionGuard(Arc<AtomicUsize>);
 impl Drop for ActiveConnectionGuard {
@@ -43,6 +209,7 @@ fn try_acquire_slot(active: &Arc<AtomicUsize>) -> Option<ActiveConnectionGuard> 
     }
 }
 
+#[cfg(test)]
 fn receive_with_stop(
     mut stream: TcpStream,
     stop: Option<&AtomicBool>,
@@ -100,76 +267,11 @@ fn receive_with_stop(
             Err(_) => return Err((stream, 408)),
         }
     };
-    let Ok(head) = std::str::from_utf8(&bytes[..end]) else {
-        return Err((stream, 400));
+    let head = match parse_http_head(&bytes[..end]) {
+        Ok(h) => h,
+        Err(status) => return Err((stream, status)),
     };
-    let mut lines = head.split("\r\n");
-    let first: Vec<_> = lines.next().unwrap_or("").split_whitespace().collect();
-    if first.len() != 3 || first[2] != "HTTP/1.1" {
-        return Err((stream, 400));
-    }
-    let method = first[0].to_string();
-    let path = first[1].to_string();
-    let mut headers = HashMap::new();
-    for line in lines.filter(|line| !line.is_empty()) {
-        let Some((key, value)) = line.split_once(':') else {
-            return Err((stream, 400));
-        };
-        if headers
-            .insert(key.to_ascii_lowercase(), value.trim().to_string())
-            .is_some()
-        {
-            return Err((stream, 400));
-        }
-    }
-    if headers.contains_key("transfer-encoding") {
-        return Err((stream, 400));
-    }
-    let length = match headers.get("content-length") {
-        Some(value) => match value.parse::<usize>() {
-            Ok(n) if n <= 8192 => n,
-            _ => return Err((stream, 413)),
-        },
-        None if method == "GET" => 0,
-        None => return Err((stream, 411)),
-    };
-    while bytes.len() < end + length {
-        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
-            return Err((stream, 503));
-        }
-        let now = Instant::now();
-        if now > deadline || now > idle_deadline {
-            return Err((stream, 408));
-        }
-        let mut chunk = [0; 1024];
-        let remaining = (end + length - bytes.len()).min(chunk.len());
-        match stream.read(&mut chunk[..remaining]) {
-            Ok(0) => return Err((stream, 400)),
-            Ok(n) => {
-                bytes.extend_from_slice(&chunk[..n]);
-                idle_deadline = Instant::now() + Duration::from_secs(1);
-            }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
-                    return Err((stream, 503));
-                }
-                if Instant::now() > idle_deadline {
-                    return Err((stream, 408));
-                }
-            }
-            Err(_) => return Err((stream, 408)),
-        }
-    }
-    Ok(Request {
-        stream,
-        method,
-        path,
-        headers,
-        body: bytes[end..end + length].to_vec(),
-    })
+    finish_body_with_stop(stream, head, bytes, end, stop, deadline)
 }
 
 #[cfg(test)]
@@ -181,6 +283,8 @@ pub const APP_ID: &str = "com.omniaura.omnisynth.bevy-slice";
 pub struct Bridge {
     pub path: PathBuf,
     token: String,
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
     stopping: Arc<AtomicBool>,
     shutdown_gate: Arc<RwLock<bool>>,
     thread: Option<thread::JoinHandle<()>>,
@@ -202,9 +306,6 @@ pub fn data_dir() -> PathBuf {
     }
 }
 
-fn header(request: &Request, name: &str) -> Option<String> {
-    request.headers.get(&name.to_ascii_lowercase()).cloned()
-}
 /// Constant-time comparison so response timing does not reveal bearer token bytes.
 fn same_secret(given: &str, expected: &str) -> bool {
     let a = given.as_bytes();
@@ -216,7 +317,46 @@ fn same_secret(given: &str, expected: &str) -> bool {
     }
     std::hint::black_box(diff) == 0
 }
+/// Reject symlinked ancestor components along `path` (permitting macOS top-level OS links
+/// `/tmp`, `/var`, and `/etc` so `std::env::temp_dir()` works on macOS).
+pub(crate) fn reject_symlink_ancestors(path: &Path) -> std::io::Result<()> {
+    let mut cur = PathBuf::new();
+    for component in path.components() {
+        cur.push(component.as_os_str());
+        if cur == path {
+            break;
+        }
+        if cfg!(target_os = "macos") && matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc")) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing symlink or non-directory ancestor path",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reject an output file path whose target or any ancestor is a symlink or non-regular file.
+pub(crate) fn reject_symlink_output_path(path: &Path) -> std::io::Result<()> {
+    reject_symlink_ancestors(path)?;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.file_type().is_file()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing symlink or non-regular output path",
+        ));
+    }
+    Ok(())
+}
+
 fn create_private_dir(directory: &Path) -> std::io::Result<()> {
+    reject_symlink_ancestors(directory)?;
     if let Ok(meta) = fs::symlink_metadata(directory)
         && !meta.file_type().is_dir()
     {
@@ -233,6 +373,7 @@ fn create_private_dir(directory: &Path) -> std::io::Result<()> {
         builder.mode(0o700);
     }
     builder.create(directory)?;
+    reject_symlink_ancestors(directory)?;
     let meta = fs::symlink_metadata(directory)?;
     if !meta.file_type().is_dir() {
         return Err(std::io::Error::new(
@@ -242,8 +383,28 @@ fn create_private_dir(directory: &Path) -> std::io::Result<()> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100 | 0x0010_0000); // O_NOFOLLOW | O_DIRECTORY
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        opts.custom_flags(0x20000 | 0x10000); // O_NOFOLLOW | O_DIRECTORY
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        opts.custom_flags(0x8000 | 0x4000); // O_NOFOLLOW | O_DIRECTORY
+        let dir_file = opts.open(directory)?;
+        let fd_meta = dir_file.metadata()?;
+        if !fd_meta.file_type().is_dir()
+            || fd_meta.dev() != meta.dev()
+            || fd_meta.ino() != meta.ino()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing symlink or swapped bridge data directory",
+            ));
+        }
+        // Uses fchmod(2) on the open O_NOFOLLOW|O_DIRECTORY descriptor (no path-based chmod race).
+        dir_file.set_permissions(fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
@@ -340,23 +501,8 @@ fn call(control: &Controller, name: &str, args: Value) -> Result<Value, String> 
     }
 }
 fn handle(request: Request, token: &str, port: u16, control: &Controller) {
-    let host = header(&request, "Host").unwrap_or_default();
-    if header(&request, "Origin").is_some()
-        || ![format!("127.0.0.1:{port}"), format!("localhost:{port}")].contains(&host)
-    {
-        reply(
-            request,
-            403,
-            json!({"error":"Browser origins and non-loopback hosts are not accepted"}),
-        );
-        return;
-    }
-    let expected = format!("Bearer {token}");
-    if !header(&request, "Authorization")
-        .as_deref()
-        .is_some_and(|given| same_secret(given, &expected))
-    {
-        reply(request, 401, json!({"error":"Authentication required"}));
+    if let Err((status, msg)) = check_request_auth(&request.headers, token, port) {
+        reply(request, status, json!({"error": msg}));
         return;
     }
     if request.method == "GET" && request.path == "/state" {
@@ -435,6 +581,10 @@ impl Bridge {
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         create_private_dir(directory).map_err(|e| e.to_string())?;
         let path = directory.join("bridge.json");
+        let mut tmp_nonce = [0_u8; 8];
+        getrandom::fill(&mut tmp_nonce).map_err(|e| e.to_string())?;
+        let nonce_hex: String = tmp_nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let tmp_path = directory.join(format!(".bridge.{}.{nonce_hex}.tmp", std::process::id()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -442,26 +592,133 @@ impl Bridge {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&path).map_err(|e| format!("Cannot claim {}: {e}. Another slice may be running; inspect a stale file before removing it.", path.display()))?;
+        let mut tmp_file = options.open(&tmp_path).map_err(|e| {
+            format!(
+                "Cannot create temporary discovery file {}: {e}",
+                tmp_path.display()
+            )
+        })?;
         let discovery = json!({"app_id":APP_ID,"version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"port":port,"token":token,"url":format!("http://127.0.0.1:{port}/mcp")});
-        if let Err(error) = file.write_all(discovery.to_string().as_bytes()) {
-            let _ = fs::remove_file(&path);
+        if let Err(error) = tmp_file.write_all(discovery.to_string().as_bytes()) {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
             return Err(error.to_string());
         }
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            tmp_file.metadata().ok().map(|m| (m.dev(), m.ino()))
+        };
+        drop(tmp_file);
+        // Atomically claim `bridge.json` without overwriting an existing file and without
+        // exposing a partially written file to concurrent readers.
+        if let Err(e) = fs::hard_link(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Cannot claim {}: {e}. Another slice may be running; inspect a stale file before removing it.",
+                path.display()
+            ));
+        }
+        let _ = fs::remove_file(&tmp_path);
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
         let shutdown_gate = Arc::new(RwLock::new(false));
         let gate = shutdown_gate.clone();
         let auth = Arc::new(token.clone());
         let active = Arc::new(AtomicUsize::new(0));
+        struct PendingConn {
+            stream: TcpStream,
+            bytes: Vec<u8>,
+            deadline: Instant,
+        }
         let thread = thread::spawn(move || {
+            let mut pending: Vec<PendingConn> = Vec::new();
             while !stop.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let Some(guard) = try_acquire_slot(&active) else {
-                            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-                            respond(
+                let mut progressed = false;
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            progressed = true;
+                            if stream.set_nonblocking(true).is_err()
+                                || stream
+                                    .set_write_timeout(Some(Duration::from_millis(200)))
+                                    .is_err()
+                            {
+                                continue;
+                            }
+                            if pending.len() >= MAX_PENDING_UNAUTH_CONNECTIONS {
+                                let oldest = pending.remove(0);
+                                respond(
+                                    oldest.stream,
+                                    503,
+                                    json!({"error":"Bridge busy: too many pending connections"}),
+                                );
+                            }
+                            pending.push(PendingConn {
                                 stream,
+                                bytes: Vec::with_capacity(512),
+                                deadline: Instant::now() + UNAUTH_HEADER_TIMEOUT,
+                            });
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            for conn in pending.drain(..) {
+                                respond(conn.stream, 503, json!({"error":"Bridge shutting down"}));
+                            }
+                            return;
+                        }
+                    }
+                }
+                let now = Instant::now();
+                let mut next_pending = Vec::with_capacity(pending.len());
+                for mut conn in pending.drain(..) {
+                    let mut eof = false;
+                    let mut read_err = false;
+                    loop {
+                        if conn.bytes.len() >= 8192
+                            || conn.bytes.windows(4).any(|w| w == b"\r\n\r\n")
+                        {
+                            break;
+                        }
+                        let mut chunk = [0_u8; 1024];
+                        let max_read = (8192 - conn.bytes.len()).min(chunk.len());
+                        match conn.stream.read(&mut chunk[..max_read]) {
+                            Ok(0) => {
+                                eof = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                progressed = true;
+                                conn.bytes.extend_from_slice(&chunk[..n]);
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(_) => {
+                                read_err = true;
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(pos) = conn.bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        progressed = true;
+                        let end = pos + 4;
+                        let head = match parse_http_head(&conn.bytes[..end]) {
+                            Ok(h) => h,
+                            Err(status) => {
+                                respond(
+                                    conn.stream,
+                                    status,
+                                    json!({"error":"Invalid HTTP request"}),
+                                );
+                                continue;
+                            }
+                        };
+                        if let Err((status, msg)) = check_request_auth(&head.headers, &auth, port) {
+                            respond(conn.stream, status, json!({"error": msg}));
+                            continue;
+                        }
+                        let Some(guard) = try_acquire_slot(&active) else {
+                            respond(
+                                conn.stream,
                                 503,
                                 json!({"error":"Bridge busy: too many concurrent connections"}),
                             );
@@ -471,11 +728,21 @@ impl Bridge {
                         let control = control.clone();
                         let worker_stop = stop.clone();
                         let worker_gate = gate.clone();
+                        let stream = conn.stream;
+                        let bytes = conn.bytes;
+                        let body_deadline = Instant::now() + Duration::from_secs(4);
                         if thread::Builder::new()
                             .name("omnisynth-bridge-conn".into())
                             .spawn(move || {
                                 let _guard = guard;
-                                match receive_with_stop(stream, Some(&worker_stop)) {
+                                match finish_body_with_stop(
+                                    stream,
+                                    head,
+                                    bytes,
+                                    end,
+                                    Some(&worker_stop),
+                                    body_deadline,
+                                ) {
                                     Ok(request) => {
                                         let stopped = worker_gate
                                             .read()
@@ -501,17 +768,34 @@ impl Bridge {
                         {
                             // Slot guard drops automatically if thread spawn fails.
                         }
+                    } else if conn.bytes.len() >= 8192 {
+                        respond(conn.stream, 413, json!({"error":"HTTP headers too large"}));
+                    } else if eof {
+                        respond(conn.stream, 400, json!({"error":"Incomplete HTTP request"}));
+                    } else if read_err || now > conn.deadline {
+                        respond(
+                            conn.stream,
+                            408,
+                            json!({"error":"Invalid or timed out HTTP request"}),
+                        );
+                    } else {
+                        next_pending.push(conn);
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10))
-                    }
-                    Err(_) => break,
                 }
+                pending = next_pending;
+                if !progressed {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            for conn in pending {
+                respond(conn.stream, 503, json!({"error":"Bridge shutting down"}));
             }
         });
         Ok(Self {
             path,
             token,
+            #[cfg(unix)]
+            identity,
             stopping,
             shutdown_gate,
             thread: Some(thread),
@@ -532,10 +816,26 @@ impl Drop for Bridge {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        if read_bridge_discovery_bounded(&self.path)
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_owned))
-            .is_some_and(|given| same_secret(&given, &self.token))
+        let identity_ok = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                self.identity.is_none_or(|(dev, ino)| {
+                    fs::symlink_metadata(&self.path).ok().is_some_and(|m| {
+                        m.file_type().is_file() && m.dev() == dev && m.ino() == ino
+                    })
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        };
+        if identity_ok
+            && read_bridge_discovery_bounded(&self.path)
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_owned))
+                .is_some_and(|given| same_secret(&given, &self.token))
         {
             let _ = fs::remove_file(&self.path);
         }
@@ -735,6 +1035,99 @@ mod tests {
         )
         .unwrap();
         assert!(read_bridge_discovery_bounded(&big_file).is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn malformed_header_names_with_whitespace_before_colon_are_rejected() {
+        assert!(!is_valid_http_header_name("Origin "));
+        assert!(!is_valid_http_header_name("Transfer-Encoding "));
+        assert!(!is_valid_http_header_name(" Host"));
+        assert!(!is_valid_http_header_name(""));
+        assert!(is_valid_http_header_name("Authorization"));
+        assert!(is_valid_http_header_name("Content-Length"));
+
+        let bad_origin =
+            b"GET /state HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nOrigin : https://evil.example\r\n\r\n";
+        assert_eq!(parse_http_head(bad_origin).err(), Some(400));
+        let bad_te = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nTransfer-Encoding : chunked\r\nContent-Length: 2\r\n\r\n";
+        assert_eq!(parse_http_head(bad_te).err(), Some(400));
+    }
+    #[test]
+    fn many_unauthenticated_slowloris_connections_do_not_starve_authenticated_client() {
+        let mut suffix = [0_u8; 8];
+        getrandom::fill(&mut suffix).unwrap();
+        let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let base = std::env::temp_dir().join(format!(
+            "omnisynth-bevy-slowloris-flood-{}-{hex}",
+            std::process::id()
+        ));
+        let dir = base.join("profile");
+        let (_engine, control) = crate::engine::Engine::new(48000);
+        let bridge = Bridge::start(control, &dir).unwrap();
+        let discovery: Value =
+            serde_json::from_str(&fs::read_to_string(&bridge.path).unwrap()).unwrap();
+        let port = discovery["port"].as_u64().unwrap() as u16;
+        let token = discovery["token"].as_str().unwrap().to_string();
+
+        // Open 32 concurrent unauthenticated Slowloris connections (2x worker pool size).
+        let mut stalled = Vec::new();
+        for _ in 0..32 {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let _ = s.write_all(b"GET /state HTTP/1.1\r\n");
+            stalled.push(s);
+        }
+
+        // An authenticated request must still complete immediately with 200 OK.
+        let started = Instant::now();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let req = format!(
+            "GET /state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        let mut buf = [0_u8; 1024];
+        let n = client.read(&mut buf).unwrap();
+        let resp = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 200 "),
+            "authenticated request starved by Slowloris: {resp}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        drop(stalled);
+        drop(bridge);
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn create_private_dir_and_render_wav_refuse_symlink_ancestors_and_targets() {
+        use std::os::unix::fs::symlink;
+        let mut suffix = [0_u8; 8];
+        getrandom::fill(&mut suffix).unwrap();
+        let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let base = std::env::temp_dir().join(format!(
+            "omnisynth-bevy-ancestor-test-{}-{hex}",
+            std::process::id()
+        ));
+        let real_parent = base.join("real");
+        fs::create_dir_all(&real_parent).unwrap();
+        let link_parent = base.join("link");
+        symlink(&real_parent, &link_parent).unwrap();
+
+        let err = create_private_dir(&link_parent.join("profile")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // render_wav must refuse overwriting a symlink target.
+        let victim = real_parent.join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+        let wav_link = real_parent.join("out.wav");
+        symlink(&victim, &wav_link).unwrap();
+        let (mut engine, control) = crate::engine::Engine::new(48000);
+        assert!(crate::audio::render_wav(&wav_link, &control, &mut engine, 1).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
 
         let _ = fs::remove_dir_all(&base);
     }

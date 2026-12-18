@@ -21,6 +21,7 @@ import {
   lockSandboxBuiltins,
   lockdownStrudelScope,
   materializeGuardedStrudelHaps,
+  resetStrudelSoundMapLoadQueue,
   resetStrudelSoundMapToBaseline,
   wrapStrudelAliasBank,
   wrapStrudelSamples,
@@ -67,6 +68,13 @@ const _PromiseResolve = Promise.resolve.bind(Promise);
 const _PromiseRace = Promise.race.bind(Promise);
 const _PromiseThen = Promise.prototype.then;
 const _PromiseCatch = Promise.prototype.catch;
+const _AbortController = typeof AbortController === "function" ? AbortController : null;
+const _AbortControllerAbort = _AbortController
+  ? Object.getOwnPropertyDescriptor(_AbortController.prototype, "abort")?.value
+  : undefined;
+const _AbortControllerSignalGet = _AbortController
+  ? Object.getOwnPropertyDescriptor(_AbortController.prototype, "signal")?.get
+  : undefined;
 const _setTimeout = setTimeout.bind(globalThis);
 const _clearTimeout = clearTimeout.bind(globalThis);
 const _setInterval = setInterval.bind(globalThis);
@@ -211,7 +219,7 @@ installUntrustedFrameSandbox({
     }
   },
 });
-installGraphicsAllocationGuards({
+const graphicsGuards = installGraphicsAllocationGuards({
   disableElementAnimate: true,
   allowWebglContext: () => false,
   asyncEpoch: liveAsyncEpoch,
@@ -1022,10 +1030,34 @@ function scrubUntrustedGlobals(): void {
   }
 }
 
+let evalLoaderAbortCtrl: AbortController | null = null;
+function currentEvalLoaderSignal(): AbortSignal | undefined {
+  if (!_AbortController) return undefined;
+  if (!evalLoaderAbortCtrl) evalLoaderAbortCtrl = new _AbortController();
+  return _AbortControllerSignalGet
+    ? (_ReflectApply(_AbortControllerSignalGet, evalLoaderAbortCtrl, []) as AbortSignal)
+    : evalLoaderAbortCtrl.signal;
+}
+function abortEvalLoaderFetches(): void {
+  const prev = evalLoaderAbortCtrl;
+  evalLoaderAbortCtrl = null;
+  if (prev) {
+    try {
+      if (_AbortControllerAbort) _ReflectApply(_AbortControllerAbort, prev, []);
+      else prev.abort();
+    } catch {
+      /* ignore */
+    }
+  }
+  resetStrudelSoundMapLoadQueue(capturedSoundMap);
+}
+
 function clearEvalEffects(mode: "all" | "prior-only" = "all"): void {
   // Prune untrusted DOM nodes and inline handlers BEFORE advancing `evalEpoch` and draining timers
   // so any browser lifecycle callback triggered during DOM removal cannot register into the new epoch.
   scopedListeners.resetEpoch();
+  abortEvalLoaderFetches();
+  graphicsGuards.revokeTrackedBlobUrls();
   if (mode === "all") {
     settlingEvalEpoch = null;
     evalEpoch++;
@@ -1272,12 +1304,29 @@ const initialization = initializationRaw.then(async (repl) => {
     });
     scopeOverrides.setMaxPolyphony = wrappedSetMaxPolyphony;
   }
+  const gateLoaderPromise = <T>(promise: Promise<T>, isStillValid?: () => boolean): Promise<T> => {
+    if (typeof isStillValid !== "function") return promise;
+    return new _Promise<T>((resolve, reject) => {
+      _ReflectApply(_PromiseThen, promise, [
+        (val: T) => {
+          if (!isStillValid()) return;
+          resolve(val);
+        },
+        (err: unknown) => {
+          if (!isStillValid()) return;
+          reject(err);
+        },
+      ]);
+    });
+  };
   const origSamples = (globalThis as Record<string, unknown>).samples;
   if (typeof origSamples === "function") {
     const wrappedSamples = wrapStrudelSamples(origSamples as (...args: unknown[]) => unknown, {
       getSoundMap: () => capturedSoundMap,
       hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
       fetchRemoteSampleMapJson: true,
+      getSignal: () => currentEvalLoaderSignal(),
+      trackPromise: gateLoaderPromise,
       beforeCall: () => {
         if (!isActiveCurrentEval()) {
           throw new _Error("samples() can only be called during active pattern evaluation.");
@@ -1305,6 +1354,8 @@ const initialization = initializationRaw.then(async (repl) => {
       getSoundMap: () => capturedSoundMap,
       hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
       fetchRemoteAliasJson: true,
+      getSignal: () => currentEvalLoaderSignal(),
+      trackPromise: gateLoaderPromise,
       beforeCall: () => {
         if (!isActiveCurrentEval()) {
           throw new _Error("aliasBank() can only be called during active pattern evaluation.");

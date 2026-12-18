@@ -150,6 +150,18 @@ let _capturedMediaStreamTrackProto: Record<string, unknown> | null =
   typeof (globalThis as unknown as { MediaStreamTrack?: { prototype?: Record<string, unknown> } }).MediaStreamTrack === "function"
     ? ((globalThis as unknown as { MediaStreamTrack: { prototype?: Record<string, unknown> } }).MediaStreamTrack.prototype ?? null)
     : null;
+let _capturedFontFaceProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { FontFace?: { prototype?: Record<string, unknown> } }).FontFace === "function"
+    ? ((globalThis as unknown as { FontFace: { prototype?: Record<string, unknown> } }).FontFace.prototype ?? null)
+    : null;
+let _capturedDocumentTimelineProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { DocumentTimeline?: { prototype?: Record<string, unknown> } }).DocumentTimeline === "function"
+    ? ((globalThis as unknown as { DocumentTimeline: { prototype?: Record<string, unknown> } }).DocumentTimeline.prototype ?? null)
+    : null;
+let _capturedAnimationTimelineProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { AnimationTimeline?: { prototype?: Record<string, unknown> } }).AnimationTimeline === "function"
+    ? ((globalThis as unknown as { AnimationTimeline: { prototype?: Record<string, unknown> } }).AnimationTimeline.prototype ?? null)
+    : null;
 
 const HTML_INJECTION_METHOD_RE =
   /^(?:parse|set|append|prepend|before|after|replaceWith|insertAdjacent|stream).*HTML(?:Unsafe)?$/;
@@ -466,6 +478,123 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     const proto = (globalThis as unknown as { MediaStreamTrack: { prototype?: Record<string, unknown> } }).MediaStreamTrack.prototype ?? null;
     if (proto) _capturedMediaStreamTrackProto = proto;
   }
+  if (typeof (globalThis as unknown as { FontFace?: { prototype?: Record<string, unknown> } }).FontFace === "function") {
+    const proto = (globalThis as unknown as { FontFace: { prototype?: Record<string, unknown> } }).FontFace.prototype ?? null;
+    if (proto) _capturedFontFaceProto = proto;
+  }
+  if (typeof (globalThis as unknown as { DocumentTimeline?: { prototype?: Record<string, unknown> } }).DocumentTimeline === "function") {
+    const proto = (globalThis as unknown as { DocumentTimeline: { prototype?: Record<string, unknown> } }).DocumentTimeline.prototype ?? null;
+    if (proto) _capturedDocumentTimelineProto = proto;
+  }
+  if (typeof (globalThis as unknown as { AnimationTimeline?: { prototype?: Record<string, unknown> } }).AnimationTimeline === "function") {
+    const proto = (globalThis as unknown as { AnimationTimeline: { prototype?: Record<string, unknown> } }).AnimationTimeline.prototype ?? null;
+    if (proto) _capturedAnimationTimelineProto = proto;
+  }
+  // Fallback: if `DocumentTimeline` was already removed from globalThis, capture its prototype
+  // from `document.timeline` before sealing.
+  if (!_capturedDocumentTimelineProto && typeof document !== "undefined" && document && typeof document === "object") {
+    try {
+      const tl = (document as unknown as { timeline?: unknown }).timeline;
+      if (tl && typeof tl === "object") {
+        const tlProto = _ObjectGetPrototypeOf(tl) as Record<string, unknown> | null;
+        if (tlProto && tlProto !== _ObjectProto) {
+          _capturedDocumentTimelineProto = tlProto;
+          const parentProto = _ObjectGetPrototypeOf(tlProto) as Record<string, unknown> | null;
+          if (!_capturedAnimationTimelineProto && parentProto && parentProto !== _ObjectProto) {
+            _capturedAnimationTimelineProto = parentProto;
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  // Lock FontFace.prototype BEFORE `DEFAULT_BLOCKED_GLOBALS` deletes `globalThis.FontFace` so
+  // CSS `@font-face` rules (which still populate `document.fonts`) cannot resurrect the FontFace
+  // constructor via `[...document.fonts][0].constructor`, invoke ungated `load()`/`loaded`
+  // Promises across epochs, or smuggle cross-epoch state on an unsealed `FontFace.prototype`.
+  const sealCapturedProto = (proto: Record<string, unknown> | null, scrubConstructor: boolean): void => {
+    if (!proto) return;
+    if (scrubConstructor) {
+      const ctorDesc = _ObjectGetOwnPropertyDescriptor(proto, "constructor");
+      if (!ctorDesc || ctorDesc.configurable !== false) {
+        try {
+          _ObjectDefineProperty(proto, "constructor", {
+            value: undefined,
+            writable: false,
+            configurable: false,
+            enumerable: false,
+          });
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    const keys = _ReflectOwnKeys(proto);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const d = _ObjectGetOwnPropertyDescriptor(proto, k);
+      if (!d || d.configurable === false) continue;
+      try {
+        if ("get" in d || "set" in d) {
+          _ObjectDefineProperty(proto, k, {
+            configurable: false,
+            enumerable: d.enumerable ?? false,
+            get: d.get,
+            set: d.set,
+          });
+        } else {
+          _ObjectDefineProperty(proto, k, {
+            configurable: false,
+            writable: false,
+            enumerable: d.enumerable ?? false,
+            value: d.value,
+          });
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      if (_ObjectIsExtensible(proto)) _ObjectPreventExtensions(proto);
+    } catch {
+      /* ignore */
+    }
+  };
+  if (_capturedFontFaceProto) {
+    const loadDesc = _ObjectGetOwnPropertyDescriptor(_capturedFontFaceProto, "load");
+    if (loadDesc && loadDesc.configurable !== false) {
+      try {
+        _ObjectDefineProperty(_capturedFontFaceProto, "load", {
+          configurable: false,
+          writable: false,
+          enumerable: loadDesc.enumerable ?? true,
+          value() {
+            throw new _Error(`FontFace.load is disabled in ${label}.`);
+          },
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    const loadedDesc = _ObjectGetOwnPropertyDescriptor(_capturedFontFaceProto, "loaded");
+    if (loadedDesc && loadedDesc.configurable !== false) {
+      try {
+        _ObjectDefineProperty(_capturedFontFaceProto, "loaded", {
+          configurable: false,
+          enumerable: loadedDesc.enumerable ?? true,
+          get() {
+            throw new _Error(`FontFace.loaded is disabled in ${label}.`);
+          },
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    sealCapturedProto(_capturedFontFaceProto, true);
+  }
+  sealCapturedProto(_capturedDocumentTimelineProto, true);
+  sealCapturedProto(_capturedAnimationTimelineProto, false);
   if (_capturedRemotePlaybackProto) {
     for (const rpMethod of ["watchAvailability", "cancelWatchAvailability", "prompt"] as const) {
       const rpDesc = _ObjectGetOwnPropertyDescriptor(_capturedRemotePlaybackProto, rpMethod);
@@ -3919,14 +4048,16 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
   sealAsyncResultType(target.FormData);
   sealAsyncResultType(target.FontFaceSet);
   sealAsyncResultType(target.FontFace);
-  const docForFonts = target.document as { fonts?: unknown } | undefined;
-  const fontsSingleton = docForFonts && typeof docForFonts === "object" ? docForFonts.fonts : undefined;
-  if (fontsSingleton && typeof fontsSingleton === "object") {
+  if (_capturedFontFaceProto) {
     try {
-      if (_ObjectIsExtensible(fontsSingleton)) _ObjectPreventExtensions(fontsSingleton);
+      if (_ObjectIsExtensible(_capturedFontFaceProto)) _ObjectPreventExtensions(_capturedFontFaceProto);
     } catch {
       /* ignore */
     }
+  }
+  const docForFonts = target.document as { fonts?: unknown } | undefined;
+  const fontsSingleton = docForFonts && typeof docForFonts === "object" ? docForFonts.fonts : undefined;
+  if (fontsSingleton && typeof fontsSingleton === "object") {
     try {
       if (_ObjectIsExtensible(fontsSingleton)) {
         const td = _ObjectGetOwnPropertyDescriptor(fontsSingleton, "then");
@@ -3939,6 +4070,11 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
           });
         }
       }
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (_ObjectIsExtensible(fontsSingleton)) _ObjectPreventExtensions(fontsSingleton);
     } catch {
       /* ignore */
     }

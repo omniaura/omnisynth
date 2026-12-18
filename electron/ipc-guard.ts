@@ -612,6 +612,16 @@ export function readRegularFileBounded(filePath: string, maxBytes: number, opts:
     if (opts.expectedIno !== undefined && st.ino !== opts.expectedIno) {
       throw new Error(`${basename(filePath)}: file identity changed after consent`);
     }
+    if (opts.noFollowAncestors || checkIdentity) {
+      // Re-verify ancestor symlinks and path->(dev, ino) binding while `fd` is open so an
+      // ancestor-directory symlink swap between `assertNoSymlinkAncestors()` and `openSync()`
+      // cannot open an unintended target without detection.
+      assertNoSymlinkAncestors(filePath);
+      const post = lstatSync(filePath);
+      if (post.isSymbolicLink() || !post.isFile() || post.dev !== st.dev || post.ino !== st.ino) {
+        throw new Error(`${basename(filePath)}: file identity changed after consent`);
+      }
+    }
     if (st.size > maxBytes) throw new FileTooLargeError(filePath, st.size, maxBytes);
     const chunks: Buffer[] = [];
     let total = 0;
@@ -1492,17 +1502,11 @@ export interface BridgeAttachmentPolicyOptions {
 export function resolveAllowedBridgeAttachmentPath(
   rawPath: unknown,
   opts: BridgeAttachmentPolicyOptions,
-): { ok: true; realPath: string } | { ok: false; reason: string } {
+): { ok: true; realPath: string; dev?: number; ino?: number } | { ok: false; reason: string } {
   if (typeof rawPath !== "string" || !rawPath.trim()) {
     return { ok: false, reason: "attachment path must be a non-empty string" };
   }
   const resolveReal = opts.resolveReal ?? ((p: string) => realpathSync(p));
-  let real: string;
-  try {
-    real = resolveReal(resolve(rawPath));
-  } catch {
-    return { ok: false, reason: `attachment is not readable: ${basename(rawPath)}` };
-  }
   const canonicalDir = (d: string | undefined): string | null => {
     if (!d) return null;
     try {
@@ -1511,82 +1515,157 @@ export function resolveAllowedBridgeAttachmentPath(
       return resolve(d);
     }
   };
-  for (const dir of [canonicalDir(opts.userDataDir), canonicalDir(opts.bridgeDataDir)]) {
-    if (dir && isInsideDir(real, dir)) return { ok: false, reason: "access to OmniSynth application data is blocked" };
-  }
+  const blockedAppDirs = [canonicalDir(opts.userDataDir), canonicalDir(opts.bridgeDataDir)].filter(
+    (d): d is string => Boolean(d),
+  );
   const dittoConfig = canonicalDir(opts.dittoConfigDir);
-  if (dittoConfig && isInsideDir(real, dittoConfig)) {
-    return { ok: false, reason: "access to Ditto CLI configuration is blocked" };
-  }
+  const blockedDittoDesktopDirs: string[] = [];
   if (opts.dittoHomeDirs) {
     for (const rawHome of opts.dittoHomeDirs) {
       const dir = canonicalDir(rawHome);
       if (!dir) continue;
       for (const sub of ["userdata", "secrets"]) {
-        const blocked = canonicalDir(resolve(dir, sub)) ?? resolve(dir, sub);
-        if (isInsideDir(real, blocked)) {
-          return { ok: false, reason: "access to Ditto Desktop data is blocked" };
-        }
+        blockedDittoDesktopDirs.push(canonicalDir(resolve(dir, sub)) ?? resolve(dir, sub));
       }
     }
   }
-  for (const sysDir of SENSITIVE_SYSTEM_DIRS) {
-    const blocked = canonicalDir(sysDir) ?? sysDir;
-    if (isInsideDir(real, blocked)) return { ok: false, reason: `access to system directory (${sysDir}) is blocked` };
-  }
+  const blockedSysDirs = SENSITIVE_SYSTEM_DIRS.map((sysDir) => ({
+    sysDir,
+    blocked: canonicalDir(sysDir) ?? sysDir,
+  }));
   const homes: string[] = [];
   const addHome = (rawHome: string | undefined) => {
     if (!rawHome || !rawHome.trim()) return;
     const canon = canonicalDir(rawHome) ?? resolve(rawHome);
     if (!homes.includes(canon)) homes.push(canon);
+    const lexical = resolve(rawHome);
+    if (!homes.includes(lexical)) homes.push(lexical);
   };
   addHome(opts.home);
   if (opts.additionalHomes) {
     for (const h of opts.additionalHomes) addHome(h);
   }
+  const blockedHomeRelDirs: Array<{ rel: string; blocked: string }> = [];
   for (const home of homes) {
     for (const rel of SENSITIVE_HOME_REL_DIRS) {
-      const blocked = canonicalDir(resolve(home, rel)) ?? resolve(home, rel);
-      if (isInsideDir(real, blocked)) return { ok: false, reason: `access to sensitive directory (~/${rel}) is blocked` };
-    }
-  }
-  const xdgConfig = canonicalDir(opts.xdgConfigHome);
-  if (xdgConfig) {
-    for (const sub of SENSITIVE_XDG_CONFIG_SUBDIRS) {
-      const blocked = canonicalDir(resolve(xdgConfig, sub)) ?? resolve(xdgConfig, sub);
-      if (isInsideDir(real, blocked)) return { ok: false, reason: `access to sensitive config directory (${sub}) is blocked` };
-    }
-  }
-  const base = basename(real);
-  const lower = base.toLowerCase();
-  if (base.startsWith(".")) return { ok: false, reason: `access to hidden dotfiles (${base}) is blocked` };
-  // Block VCS metadata directories anywhere in the path (e.g. .git/config may hold embedded credentials).
-  if (real.split(/[\\/]/).some((seg) => seg.toLowerCase() === ".git")) {
-    return { ok: false, reason: "access to .git directory is blocked" };
-  }
-  // Block hidden top-level dot-directories directly under $HOME (e.g. ~/.kaggle, ~/.sfdx, ~/.postman)
-  // while preserving non-hidden directories and non-$HOME project paths.
-  const normRealForHome = stripMacosDataVolumePrefix(real);
-  for (const home of homes) {
-    const normHome = stripMacosDataVolumePrefix(home);
-    if (isInsideDirRaw(normRealForHome, normHome) && normRealForHome.length > normHome.length) {
-      const relFromHome = normRealForHome.slice(normHome.endsWith(sep) ? normHome.length : normHome.length + 1);
-      const firstHomeSeg = relFromHome.split(/[\\/]/)[0];
-      if (firstHomeSeg && firstHomeSeg.startsWith(".") && firstHomeSeg !== ".t3") {
-        return { ok: false, reason: `access to hidden home directory (~/${firstHomeSeg}) is blocked` };
+      blockedHomeRelDirs.push({ rel, blocked: canonicalDir(resolve(home, rel)) ?? resolve(home, rel) });
+      const lexicalBlocked = resolve(home, rel);
+      if (lexicalBlocked !== blockedHomeRelDirs[blockedHomeRelDirs.length - 1].blocked) {
+        blockedHomeRelDirs.push({ rel, blocked: lexicalBlocked });
       }
     }
   }
-  if (SENSITIVE_BASENAMES.has(lower)) return { ok: false, reason: `access to sensitive file (${base}) is blocked` };
-  const checkRegular = opts.isRegularFile ?? ((p: string) => statSync(p).isFile());
-  let regular = false;
-  try {
-    regular = checkRegular(real);
-  } catch {
-    regular = false;
+  const xdgConfig = canonicalDir(opts.xdgConfigHome);
+  const blockedXdgDirs: Array<{ sub: string; blocked: string }> = [];
+  if (xdgConfig) {
+    for (const sub of SENSITIVE_XDG_CONFIG_SUBDIRS) {
+      blockedXdgDirs.push({ sub, blocked: canonicalDir(resolve(xdgConfig, sub)) ?? resolve(xdgConfig, sub) });
+    }
   }
-  if (!regular) return { ok: false, reason: `attachment must be a regular file (${base})` };
-  return { ok: true, realPath: real };
+
+  const checkPathPolicy = (candidate: string): string | null => {
+    for (const dir of blockedAppDirs) {
+      if (isInsideDir(candidate, dir)) return "access to OmniSynth application data is blocked";
+    }
+    if (dittoConfig && isInsideDir(candidate, dittoConfig)) {
+      return "access to Ditto CLI configuration is blocked";
+    }
+    for (const blocked of blockedDittoDesktopDirs) {
+      if (isInsideDir(candidate, blocked)) return "access to Ditto Desktop data is blocked";
+    }
+    for (const { sysDir, blocked } of blockedSysDirs) {
+      if (isInsideDir(candidate, blocked)) return `access to system directory (${sysDir}) is blocked`;
+    }
+    for (const { rel, blocked } of blockedHomeRelDirs) {
+      if (isInsideDir(candidate, blocked)) return `access to sensitive directory (~/${rel}) is blocked`;
+    }
+    for (const { sub, blocked } of blockedXdgDirs) {
+      if (isInsideDir(candidate, blocked)) return `access to sensitive config directory (${sub}) is blocked`;
+    }
+    const base = basename(candidate);
+    const lower = base.toLowerCase();
+    if (base.startsWith(".")) return `access to hidden dotfiles (${base}) is blocked`;
+    // Block VCS metadata directories anywhere in the path (e.g. .git/config may hold embedded credentials).
+    if (candidate.split(/[\\/]/).some((seg) => seg.toLowerCase() === ".git")) {
+      return "access to .git directory is blocked";
+    }
+    // Block hidden top-level dot-directories directly under $HOME (e.g. ~/.kaggle, ~/.sfdx, ~/.postman)
+    // while preserving non-hidden directories and non-$HOME project paths.
+    const normCandForHome = stripMacosDataVolumePrefix(candidate);
+    for (const home of homes) {
+      const normHome = stripMacosDataVolumePrefix(home);
+      if (isInsideDirRaw(normCandForHome, normHome) && normCandForHome.length > normHome.length) {
+        const relFromHome = normCandForHome.slice(normHome.endsWith(sep) ? normHome.length : normHome.length + 1);
+        const firstHomeSeg = relFromHome.split(/[\\/]/)[0];
+        if (firstHomeSeg && firstHomeSeg.startsWith(".") && firstHomeSeg !== ".t3") {
+          return `access to hidden home directory (~/${firstHomeSeg}) is blocked`;
+        }
+      }
+    }
+    if (SENSITIVE_BASENAMES.has(lower)) return `access to sensitive file (${base}) is blocked`;
+    return null;
+  };
+
+  // Run lexical policy checks BEFORE touching the filesystem (`realpathSync` / `openSync`) so
+  // probes inside blocked sensitive directories fail identically whether or not a target exists.
+  const lexicalTarget = resolve(rawPath);
+  const lexicalBlocked = checkPathPolicy(lexicalTarget);
+  if (lexicalBlocked) return { ok: false, reason: lexicalBlocked };
+
+  let real: string;
+  try {
+    real = resolveReal(lexicalTarget);
+  } catch {
+    return { ok: false, reason: `attachment is not readable: ${basename(rawPath)}` };
+  }
+  const realBlocked = checkPathPolicy(real);
+  if (realBlocked) return { ok: false, reason: realBlocked };
+
+  const base = basename(real);
+  if (opts.resolveReal || opts.isRegularFile) {
+    const checkRegular = opts.isRegularFile ?? ((p: string) => statSync(p).isFile());
+    let regular = false;
+    try {
+      regular = checkRegular(real);
+    } catch {
+      regular = false;
+    }
+    if (!regular) return { ok: false, reason: `attachment must be a regular file (${base})` };
+    return { ok: true, realPath: real };
+  }
+
+  // Real filesystem path: pin `(dev, ino)` via an `O_NOFOLLOW | O_NONBLOCK` open descriptor and
+  // re-verify ancestor symlinks + canonical path + `lstatSync` while `fd` is still open so an
+  // ancestor-directory symlink swap cannot poison `(dev, ino)` with a blocked file's identity.
+  const openFlags =
+    constants.O_RDONLY |
+    (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0) |
+    (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+  let fd = -1;
+  try {
+    fd = openSync(real, openFlags);
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { ok: false, reason: `attachment must be a regular file (${base})` };
+    assertNoSymlinkAncestors(real);
+    if (realpathSync(real) !== real) {
+      return { ok: false, reason: `attachment path changed during validation (${base})` };
+    }
+    const post = lstatSync(real);
+    if (post.isSymbolicLink() || !post.isFile() || post.dev !== st.dev || post.ino !== st.ino) {
+      return { ok: false, reason: `attachment path changed during validation (${base})` };
+    }
+    return { ok: true, realPath: real, dev: st.dev, ino: st.ino };
+  } catch {
+    return { ok: false, reason: `attachment is not readable: ${base}` };
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
 }
 
 /** Check whether a bridge attachment path is blocked; returns the block reason or null if permitted. */

@@ -233,7 +233,9 @@ fn update(
         .exit_after
         .map_or(3.0, |limit| (limit - 0.5).clamp(0.5, 3.0));
     if !capture.captured && time.elapsed_secs() > capture_at {
-        if let Some(path) = &capture.path {
+        if let Some(path) = &capture.path
+            && bridge::reject_symlink_output_path(path).is_ok()
+        {
             commands
                 .spawn(Screenshot::primary_window())
                 .observe(save_to_disk(path.clone()));
@@ -300,6 +302,9 @@ fn run() -> Result<(), String> {
     }
     if exit_after.is_some_and(|v| !v.is_finite() || v < 1.) {
         return Err("--exit-after must be finite and >=1".into());
+    }
+    if let Some(path) = &screenshot {
+        bridge::reject_symlink_output_path(path).map_err(|e| e.to_string())?;
     }
     if let Some(path) = wav {
         let (mut engine, control) = Engine::new(48000);

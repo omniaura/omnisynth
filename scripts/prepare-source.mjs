@@ -50,24 +50,36 @@ export function prepareSource(destination, root = process.cwd()) {
   };
   for (const entry of entries) if (existsSync(join(root, entry))) copy(join(root, entry), join(source, entry), root);
   cpSync(join(root, "LICENSE"), join(destination, "LICENSE"));
+  const rootPrefix = root.endsWith(sep) ? root : root + sep;
+  const rootNodeModules = resolve(root, "node_modules");
+  const realRootNodeModules = existsSync(rootNodeModules) ? realpathSync(rootNodeModules) : rootNodeModules;
+  const rootNodeModulesPrefix = realRootNodeModules.endsWith(sep) ? realRootNodeModules : realRootNodeModules + sep;
   const resolvePackage = (name, from) => {
     // Reject dot-only or leading-dot package/scope segments (`.`, `..`, `@scope/..`, `@../pkg`)
     // so dependency names cannot traverse out of `node_modules/`.
     if (!/^(@[a-z0-9_-][a-z0-9_.-]*\/)?[a-z0-9_-][a-z0-9_.-]*$/i.test(name)) {
       throw new Error("Invalid package name in dependency closure");
     }
-    let directory = from;
-    while (true) {
+    let directory = resolve(from);
+    while (directory === root || directory.startsWith(rootPrefix) || directory === dirname(realRootNodeModules) || directory.startsWith(rootNodeModulesPrefix)) {
       const nodeModulesDir = resolve(directory, "node_modules");
       const candidate = resolve(nodeModulesDir, name);
       if (!candidate.startsWith(nodeModulesDir + sep)) {
         throw new Error("Invalid package name in dependency closure");
       }
-      if (existsSync(join(candidate, "package.json"))) return realpathSync(candidate);
+      if (existsSync(join(candidate, "package.json"))) {
+        const resolved = realpathSync(candidate);
+        if (!resolved.startsWith(rootNodeModulesPrefix)) {
+          throw new Error("Refusing out-of-tree dependency target: " + name);
+        }
+        return resolved;
+      }
+      if (directory === root) return null;
       const parent = dirname(directory);
       if (parent === directory) return null;
       directory = parent;
     }
+    return null;
   };
   const rootPackage = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   if (rootPackage.dependencies?.["@strudel/web"]) {

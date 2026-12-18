@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { applyFades, integratedLoudness, limit, loudnessWeights, normalizeLoudness, samplePeak, toDb } from "../dsp.ts";
+import { MAX_TRUE_PEAK_SAMPLES, truePeakDb } from "../spectrum.ts";
 import { analyzePcm } from "../analyze.ts";
 import { chordSymbols, directiveMeter, secondsPerBar, songLength, withSongTempo } from "../render.ts";
 import { directiveBanks, resolveBanks } from "../samples.ts";
@@ -114,4 +115,19 @@ test("normalize reports silent input explicitly so callers can refuse it", () =>
   assert.equal(r.gainDb, 0);
   const tone = [Float32Array.from({ length: 48000 }, (_, i) => 0.1 * Math.sin((2 * Math.PI * 440 * i) / 48000))];
   assert.equal(normalizeLoudness(tone, 48000, -14).silent, false);
+});
+
+test("Pass 61: truePeakDb enforces sample-count cap and stays fast on constant-amplitude square waves", () => {
+  // Reject oversized sample totals before allocating/scanning.
+  const hugeStub = { length: MAX_TRUE_PEAK_SAMPLES + 1 } as unknown as Float32Array;
+  assert.throws(() => truePeakDb([hugeStub]), /exceeds maximum/);
+
+  // 2M samples of full-scale 1 kHz square wave (48 samples/period -> 24-sample plateaus) should complete quickly and accurately.
+  const sq = new Float32Array(2_000_000);
+  for (let i = 0; i < sq.length; i++) sq[i] = (i % 48) < 24 ? 1 : -1;
+  const started = performance.now();
+  const tp = truePeakDb([sq]);
+  const elapsedMs = performance.now() - started;
+  assert.ok(Number.isFinite(tp) && tp > 0 && tp < 3, `unexpected square-wave true peak: ${tp}`);
+  assert.ok(elapsedMs < 1500, `truePeakDb took too long on dense square wave: ${elapsedMs.toFixed(1)}ms`);
 });

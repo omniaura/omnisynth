@@ -4880,3 +4880,133 @@ test("Pass 62 real Chromium: Fraction/native SyntaxError/DOM singleton seals, Da
     await host.close();
   }
 });
+
+test("Pass 63: real Chromium FontFace.prototype seal, smuggled hap.value callback isolation, RAB TOCTOU, re-entrant AudioContext cap, and baseline attr/title/global restoration", async () => {
+  const host = await openRenderHost({ seed: 42, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    // 1. Check-mode assertions: FontFace.prototype via CSS @font-face, intrinsics, singletons,
+    //    SharedStorage/IdleDetector/Sensors, RAB TOCTOU, re-entrant AudioContext cap, and mutations to verify reset.
+    const checkRes = (await invokeRender(host.page, "check", {
+      code: `
+        // 1a. CSS @font-face populates document.fonts even though globalThis.FontFace is undefined;
+        //     its prototype must be sealed, constructor scrubbed, and load()/loaded disabled.
+        const st = document.createElement('style');
+        st.textContent = '@font-face { font-family: p63font; src: local(Arial); }';
+        document.head.appendChild(st);
+        const fonts = [...document.fonts];
+        if (fonts.length > 0) {
+          const ff = fonts[0];
+          const ffProto = Object.getPrototypeOf(ff);
+          if (Object.isExtensible(ffProto)) throw new Error('FontFace.prototype is extensible in CLI Chromium');
+          if (ff.constructor !== undefined) throw new Error('FontFace.prototype.constructor was resurrected');
+          let loadBlocked = false;
+          try { ff.load(); } catch { loadBlocked = true; }
+          if (!loadBlocked) throw new Error('FontFace.prototype.load() was not disabled');
+          let loadedBlocked = false;
+          try { void ff.loaded; } catch { loadedBlocked = true; }
+          if (!loadedBlocked) throw new Error('FontFace.prototype.loaded was not disabled');
+        }
+
+        // 1b. Blocked SecureContext globals and sealed JS/Chromium intrinsics & singletons.
+        for (const k of ['sharedStorage', 'SharedStorage', 'SharedStorageWorklet', 'IdleDetector', 'Sensor', 'Accelerometer', 'getDistortionAlgorithm']) {
+          if (globalThis[k] !== undefined) throw new Error(k + ' must be undefined');
+        }
+        if (Object.getOwnPropertyDescriptor(globalThis, 'eval')?.writable !== false) throw new Error('eval must be locked');
+        if (Object.isExtensible(Object.getPrototypeOf(''.matchAll(/a/g)))) throw new Error('RegExpStringIteratorPrototype is extensible');
+        if (typeof [].values().map === 'function' && Object.isExtensible(Object.getPrototypeOf([].values().map(x => x)))) {
+          throw new Error('IteratorHelperPrototype is extensible');
+        }
+        if (typeof Intl?.Segmenter === 'function') {
+          const segs = new Intl.Segmenter().segment('');
+          if (Object.isExtensible(Object.getPrototypeOf(segs))) throw new Error('Segments.prototype is extensible');
+          if (Object.isExtensible(Object.getPrototypeOf(segs[Symbol.iterator]()))) throw new Error('SegmentIterator prototype is extensible');
+        }
+        if (navigator.userActivation && Object.isExtensible(navigator.userActivation)) throw new Error('navigator.userActivation is extensible');
+        if (window.toolbar && Object.isExtensible(window.toolbar)) throw new Error('window.toolbar is extensible');
+        if (Object.isExtensible(s)) throw new Error('Strudel helper s must be non-extensible');
+
+        // 1c. ImageData RAB TOCTOU blocked in Chromium.
+        {
+          const rab = new ArrayBuffer(16, { maxByteLength: 16 * 1024 * 1024 });
+          const view = new Uint8ClampedArray(rab);
+          let imgErr = '';
+          try {
+            new ImageData(view, 1, undefined, {
+              get colorSpace() {
+                rab.resize(16 * 1024 * 1024);
+                return 'srgb';
+              },
+            });
+          } catch (e) {
+            imgErr = String(e && e.message ? e.message : e);
+          }
+          if (!/height must not exceed/i.test(imgErr)) throw new Error('expected ImageData RAB TOCTOU rejection, got: ' + imgErr);
+        }
+
+        // 1d. Re-entrant OfflineAudioContext valueOf() cannot exceed cap.
+        {
+          let created = 0;
+          let depth = 0;
+          let capHit = false;
+          function spawn() {
+            if (depth >= 24) return;
+            depth++;
+            try {
+              new OfflineAudioContext(1, { valueOf() { spawn(); return 128; } }, 48000);
+              created++;
+            } catch (e) {
+              if (/Active OfflineAudioContext limit exceeded/i.test(String(e))) capHit = true;
+            }
+          }
+          spawn();
+          if (!capHit || created > 16) throw new Error('re-entrant OfflineAudioContext bypassed cap: created=' + created);
+        }
+
+        // 1e. Mutate document.title, baseline attrs/style, and writable initial global (Image) to verify post-eval reset.
+        document.title = 'EPOCH1_TITLE_LEAK';
+        document.body.setAttribute('data-p63-leak', '1');
+        document.documentElement.style.setProperty('--p63-leak', '1');
+        globalThis.Image = () => 'HIJACKED';
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(checkRes.ok, true, `Pass 63 real Chromium check failed: ${checkRes.error ?? ""}`);
+
+    const postReset = await host.page.evaluate(() => ({
+      title: document.title,
+      bodyLeak: document.body.getAttribute("data-p63-leak"),
+      cssLeak: getComputedStyle(document.documentElement).getPropertyValue("--p63-leak"),
+      imageHijacked: typeof globalThis.Image === "function" && globalThis.Image.toString().includes("HIJACKED"),
+    }));
+    assert.equal(postReset.title, "omnisynth-render-ready", "document.title must restore to baseline after eval");
+    assert.equal(postReset.bodyLeak, null, "baseline body data-* attribute must be cleared after eval");
+    assert.equal(postReset.cssLeak.trim(), "", "baseline documentElement inline CSS var must be cleared after eval");
+    assert.equal(postReset.imageHijacked, false, "overwritten writable initial global Image must be restored after eval");
+
+    // 2. Render-mode assertion: smuggled non-primitive hap.value object must NOT execute valueOf() inside renderVoices().
+    const renderRes = (await invokeRender(host.page, "renderStrudel", {
+      id: "p63-smuggle",
+      code: `
+        s('sine').gain({
+          valueOf() {
+            globalThis.__p63SmuggledRan = true;
+            return 0.5;
+          },
+        })
+      `,
+      seconds: 0.5,
+      sampleRate: 44100,
+      seed: 42,
+    })) as { ok?: boolean; frames?: number; error?: string | null };
+    assert.equal(renderRes.ok, true, `renderStrudel should complete with stripped hostile gain: ${renderRes.error ?? ""}`);
+    assert.ok((renderRes.frames ?? 0) > 0, "renderStrudel should produce audio frames");
+    await invokeRender(host.page, "release", "p63-smuggle");
+    const smuggled = await host.page.evaluate(() => (globalThis as Record<string, unknown>).__p63SmuggledRan === true);
+    assert.equal(smuggled, false, "smuggled hap.value object callback must never execute inside renderVoices()");
+  } finally {
+    await host.close();
+  }
+});

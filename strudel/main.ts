@@ -13,10 +13,12 @@ import {
   MAX_STRUDEL_VOICE_DURATION_SECONDS,
   MIN_STRUDEL_CPS,
   type GuardedStrudelHap,
+  type GlobalBaselineScrubber,
   type StrudelVoiceTriggerMeta,
   type SuperdoughSoundMapLike,
   captureStrudelSoundMapBaseline,
   countStrudelPeriodicWaveHarmonics,
+  createGlobalBaselineScrubber,
   hardenSuperdoughSoundMap,
   lockSandboxBuiltins,
   lockdownStrudelScope,
@@ -61,8 +63,6 @@ const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ReflectApply = Reflect.apply;
-const _ReflectOwnKeys = Reflect.ownKeys;
-const _ReflectDeleteProperty = Reflect.deleteProperty;
 const _Promise = Promise;
 const _PromiseResolve = Promise.resolve.bind(Promise);
 const _PromiseRace = Promise.race.bind(Promise);
@@ -197,7 +197,8 @@ const hostAudioContextReleases = new _Map<AudioContext, () => void>();
 let trackUntrustedAudioContexts = false;
 const untrustedAudioContexts = new _Map<AudioContext, (() => void) | undefined>();
 const untrustedOfflineDrains = new _Map<OfflineAudioContext, () => void>();
-let initialGlobalKeys: Set<PropertyKey> | null = null;
+let globalBaselineScrubber: GlobalBaselineScrubber | null = null;
+let abortPendingEval: ((err: Error) => void) | null = null;
 let globalDefineGuard: { enable(): void; scrubBlockedProtos(): void } | null = null;
 let pendingGlobalScrub = false;
 const activeDjfNodes = new _Set<AudioWorkletNode>();
@@ -1017,17 +1018,7 @@ function closeUntrustedAudioContexts(): void {
 
 function scrubUntrustedGlobals(): void {
   globalDefineGuard?.scrubBlockedProtos();
-  if (!initialGlobalKeys) return;
-  const keys = _ReflectOwnKeys(globalThis);
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i];
-    if (_ReflectApply(_SetHas, initialGlobalKeys, [k]) as boolean) continue;
-    try {
-      _ReflectDeleteProperty(globalThis, k);
-    } catch {
-      /* ignore non-configurable host/browser properties */
-    }
-  }
+  globalBaselineScrubber?.scrub();
 }
 
 let evalLoaderAbortCtrl: AbortController | null = null;
@@ -1485,12 +1476,7 @@ const initialization = initializationRaw.then(async (repl) => {
       },
     });
   }
-  const baselineKeys = new _Set<PropertyKey>();
-  const currentOwn = _ReflectOwnKeys(globalThis);
-  for (let i = 0; i < currentOwn.length; i++) {
-    _ReflectApply(_SetAdd, baselineKeys, [currentOwn[i]]);
-  }
-  initialGlobalKeys = baselineKeys;
+  globalBaselineScrubber = createGlobalBaselineScrubber();
   globalDefineGuard.enable();
   ready = true;
   message({ type: "ready" });
@@ -1649,6 +1635,13 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
   if (operation < generation) { message({ type: "reply", id, ok: false, error: "Superseded command." }); return; }
   generation = operation;
   const ticket = operation;
+  // Unblock any in-flight `evaluate` race immediately when a stop or newer transport operation
+  // arrives so `commands` does not stall for the full 20-second timeout on a never-settling Promise.
+  if (abortPendingEval) {
+    const cancelRace = abortPendingEval;
+    abortPendingEval = null;
+    cancelRace(new _Error(action === "stop" ? "Stopped." : "Superseded by a newer transport command."));
+  }
   // Evaluations stay serialized so stale completion can hush its own result
   // before newer playback starts. Stop bypasses the queue to hush immediately.
   const run = async () => {
@@ -1663,6 +1656,10 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       try { resetGlobalEffects(); } catch { /* ignore */ }
       resetStrudelTimelines();
       playing = false;
+      // If an earlier untrusted evaluation is still settling (e.g. `await new Promise(() => {})`),
+      // tell the parent to tear down and recreate this iframe so future evaluations are not bricked.
+      message({ type: "reply", id, ok: true, state: state(), resetRequired: evalInFlight > 0 || undefined });
+      return;
     } else if (action === "tempo") {
       if (cps !== null && !validTempo(cps)) throw new _Error("Strudel tempo is outside the scheduler limits.");
       tempoOverride = cps ?? undefined;
@@ -1733,17 +1730,23 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       const EVAL_TIMEOUT_MS = 20_000;
       let evalTimer: ReturnType<typeof setTimeout> | undefined;
       let pattern: Pattern | undefined;
+      let localAbort: ((err: Error) => void) | null = null;
       try {
         pattern = (await _PromiseRace([
           evalPromise,
           new _Promise<never>((_, reject) => {
             evalTimer = _setTimeout(() => reject(new PatternSafetyError("Pattern evaluation exceeded the time budget.")), EVAL_TIMEOUT_MS);
           }),
+          new _Promise<never>((_, reject) => {
+            localAbort = reject;
+            abortPendingEval = reject;
+          }),
         ])) as Pattern | undefined;
       } catch (err) {
         abortFailedEval();
         throw err;
       } finally {
+        if (localAbort && abortPendingEval === localAbort) abortPendingEval = null;
         if (evalTimer !== undefined) _clearTimeout(evalTimer);
         if (activeEvalTicket === ticket) activeEvalTicket = null;
         if (ticket !== generation) clearEvalEffects("all");
@@ -1803,7 +1806,14 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
   } catch (value) {
     const failure = value instanceof _Error ? value.message : _String(value);
     if (ticket === generation) error = failure;
-    message({ type: "reply", id, ok: false, error: failure, state: ready ? state() : undefined });
+    message({
+      type: "reply",
+      id,
+      ok: false,
+      error: failure,
+      resetRequired: evalInFlight > 0 || undefined,
+      state: ready ? state() : undefined,
+    });
   }
   };
   if (action === "stop") void run();

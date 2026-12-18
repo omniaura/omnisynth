@@ -31,6 +31,7 @@ import {
   MAX_STRUDEL_ZZFX_SECONDS,
   MIN_STRUDEL_CPS,
   captureStrudelSoundMapBaseline,
+  createGlobalBaselineScrubber,
   guardSuperdoughAdjustLength,
   hardenSuperdoughSoundMap,
   lockSandboxBuiltins,
@@ -3546,4 +3547,148 @@ test("Pass 62: Fraction._original.prototype, native %SyntaxError%, keyboard help
   assert.equal(Object.isExtensible(fakeChildren), false, "el.children must be sealed");
   assert.equal(Object.isExtensible(fakeChildNodes), false, "el.childNodes must be sealed");
   assert.equal(Object.isExtensible(fakeScripts), false, "document.scripts must be sealed");
+});
+
+test("Pass 63: primitive-only hap/FX/modulator scrubbing, getDistortionAlgorithm block, sealed scope fns, Iterator/Atomics/Segmenter/singleton seals, and writable initial-global restoration", () => {
+  // 1. Non-primitive objects/Proxies with valueOf/toString/Symbol.toPrimitive are stripped across
+  //    hap.value, FX[], and lfo/env/bmod without invoking callbacks, while genuine sealed Fractions convert to numbers.
+  class FakeFraction {
+    s: number;
+    n: number;
+    d: number;
+    constructor(n: number, d = 1) {
+      this.s = n < 0 ? -1 : 1;
+      this.n = Math.abs(n);
+      this.d = d;
+    }
+    valueOf() { return this.s * (this.n / this.d); }
+  }
+  const FractionFactory = ((n: number, d = 1) => new FakeFraction(n, d)) as ((n: number, d?: number) => FakeFraction) & {
+    _original?: typeof FakeFraction;
+  };
+  FractionFactory._original = FakeFraction;
+  const mockS = () => {};
+  const mockScope: Record<string, unknown> = {
+    s: mockS,
+    getDistortionAlgorithm: () => () => 0,
+  };
+  const mockTarget: Record<string, unknown> = {
+    ...mockScope,
+    Fraction: FractionFactory,
+    strudelScope: mockScope,
+  };
+  lockdownStrudelScope({ target: mockTarget, sealPatternProto: true, lockScopeGlobals: true });
+  assert.ok(BLOCKED_STRUDEL_GLOBALS.includes("getDistortionAlgorithm"));
+  assert.equal(mockTarget.getDistortionAlgorithm, undefined);
+  assert.equal(Object.isExtensible(mockS), false, "locked Strudel scope helper functions must be non-extensible");
+
+  let callbacksFired = 0;
+  const hostile = {
+    valueOf() { callbacksFired++; return 0.5; },
+    toString() { callbacksFired++; return "0.5"; },
+    [Symbol.toPrimitive]() { callbacksFired++; return 0.5; },
+  };
+  const hostileFrac = new FakeFraction(1, 2);
+  Object.defineProperty(hostileFrac, "valueOf", { value: () => { callbacksFired++; return 9; } });
+
+  const san = sanitizeStrudelHapValue({
+    s: "sine",
+    gain: hostile,
+    cutoff: new FakeFraction(1, 2),
+    pan: hostileFrac,
+    vowel: "a".repeat(5000),
+    note: "c4",
+    FX: [
+      {
+        gain: hostile,
+        cutoff: 800,
+        lfo: {
+          __ids: ["l1"],
+          l1: { control: "cutoff", depth: hostile, rate: 2 },
+        },
+      },
+    ],
+    lfo: {
+      __ids: ["t1"],
+      t1: { control: "gain", depth: hostile, rate: 4 },
+    },
+  });
+  assert.equal(callbacksFired, 0, "sanitization must never invoke hostile valueOf/toString/Symbol.toPrimitive");
+  assert.equal(san.gain, undefined, "hostile object on hap.value.gain must be stripped");
+  assert.equal(san.cutoff, 0.5, "genuine sealed Fraction must convert safely to finite number");
+  assert.equal(san.pan, undefined, "Fraction with own valueOf override must be stripped");
+  assert.equal(san.vowel, undefined, "overlong string must be stripped");
+  assert.equal(san.note, "c4");
+  const fx0 = (san.FX as Array<Record<string, unknown>>)[0];
+  assert.equal(fx0.gain, undefined, "hostile object on FX[0].gain must be stripped");
+  assert.equal(fx0.cutoff, 800);
+  const fxLfo = (fx0.lfo as Record<string, Record<string, unknown>>).l1;
+  assert.equal(fxLfo.depth, undefined, "hostile object on FX lfo param must be stripped");
+  assert.equal(fxLfo.rate, 2);
+  const topLfo = (san.lfo as Record<string, Record<string, unknown>>).t1;
+  assert.equal(topLfo.depth, undefined, "hostile object on top-level lfo param must be stripped");
+  assert.equal(topLfo.rate, 4);
+
+  // 2. lockSandboxBuiltins seals eval, reportError, Iterator, Atomics, %RegExpStringIteratorPrototype%,
+  //    %IteratorHelperPrototype%, Intl.Segmenter prototypes, and persistent host singletons.
+  const realm = vm.createContext({});
+  const realmGlobal = vm.runInContext("globalThis", realm) as Record<string, unknown>;
+  const fakeToolbarProto = { visible: true };
+  const fakeToolbar = Object.create(fakeToolbarProto);
+  const fakeUserActProto = { isActive: false };
+  const fakeUserAct = Object.create(fakeUserActProto);
+  const fakeEventCountsProto = { size: 0 };
+  const fakeEventCounts = Object.create(fakeEventCountsProto);
+  const fakeImage = function FakeImage() {};
+  realmGlobal.reportError = () => {};
+  realmGlobal.Image = fakeImage;
+  realmGlobal.toolbar = fakeToolbar;
+  realmGlobal.locationbar = {};
+  realmGlobal.navigator = { userActivation: fakeUserAct, plugins: {}, mimeTypes: {}, scheduling: {} };
+  realmGlobal.performance = { now: () => 0, eventCounts: fakeEventCounts, memory: {} };
+
+  lockSandboxBuiltins({ target: realmGlobal });
+
+  const checks = vm.runInContext(
+    `
+    const evalDesc = Object.getOwnPropertyDescriptor(globalThis, "eval");
+    const reportErrDesc = Object.getOwnPropertyDescriptor(globalThis, "reportError");
+    const matchAllProto = Object.getPrototypeOf("".matchAll(/a/g));
+    const iterHelperProto = typeof [].values().map === "function" ? Object.getPrototypeOf([].values().map((x) => x)) : null;
+    const segs = typeof Intl?.Segmenter === "function" ? new Intl.Segmenter().segment("") : null;
+    const segsProto = segs ? Object.getPrototypeOf(segs) : null;
+    const segIterProto = segs ? Object.getPrototypeOf(segs[Symbol.iterator]()) : null;
+    ({
+      evalLocked: evalDesc?.writable === false && evalDesc?.configurable === false,
+      reportErrLocked: reportErrDesc?.writable === false && reportErrDesc?.configurable === false,
+      atomicsSealed: typeof Atomics === "undefined" || !Object.isExtensible(Atomics),
+      iteratorSealed: typeof Iterator === "undefined" || (!Object.isExtensible(Iterator) && !Object.isExtensible(Iterator.prototype)),
+      matchAllProtoSealed: !Object.isExtensible(matchAllProto),
+      iterHelperProtoSealed: !iterHelperProto || !Object.isExtensible(iterHelperProto),
+      segsProtoSealed: !segsProto || !Object.isExtensible(segsProto),
+      segIterProtoSealed: !segIterProto || !Object.isExtensible(segIterProto),
+    })
+    `,
+    realm,
+  ) as Record<string, boolean>;
+  assert.equal(checks.evalLocked, true, "globalThis.eval must be locked non-writable/non-configurable");
+  assert.equal(checks.reportErrLocked, true, "globalThis.reportError must be locked");
+  assert.equal(checks.atomicsSealed, true, "Atomics must be sealed");
+  assert.equal(checks.iteratorSealed, true, "Iterator and Iterator.prototype must be sealed");
+  assert.equal(checks.matchAllProtoSealed, true, "%RegExpStringIteratorPrototype% must be sealed");
+  assert.equal(checks.iterHelperProtoSealed, true, "%IteratorHelperPrototype% must be sealed");
+  assert.equal(checks.segsProtoSealed, true, "Intl.Segmenter Segments.prototype must be sealed");
+  assert.equal(checks.segIterProtoSealed, true, "Intl.Segmenter SegmentIterator prototype must be sealed");
+  assert.equal(Object.isExtensible(fakeToolbar), false, "window.toolbar must be sealed");
+  assert.equal(Object.isExtensible(fakeToolbarProto), false, "BarProp prototype must be sealed");
+  assert.equal(Object.isExtensible(fakeUserAct), false, "navigator.userActivation must be sealed");
+  assert.equal(Object.isExtensible(fakeEventCounts), false, "performance.eventCounts must be sealed");
+
+  // 3. createGlobalBaselineScrubber deletes added globals AND restores overwritten writable initial globals.
+  const scrubber = createGlobalBaselineScrubber({ target: realmGlobal });
+  realmGlobal.Image = () => "HIJACKED";
+  realmGlobal.epoch1Leak = "secret";
+  scrubber.scrub();
+  assert.equal(realmGlobal.Image, fakeImage, "overwritten writable initial global must be restored on scrub");
+  assert.equal("epoch1Leak" in realmGlobal, false, "added global must be deleted on scrub");
 });

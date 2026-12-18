@@ -10,7 +10,7 @@ import type { IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { homedir, userInfo } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import type { ChatRequest, ProviderId } from "../shared/ipc";
 import { assertSafePathSegment, isLoopbackServiceUrl, validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
 import {
@@ -1550,18 +1550,27 @@ export interface BridgeAttachmentPolicyOptions {
   isRegularFile?: (p: string) => boolean;
 }
 
-/**
- * Resolve a bridge attachment path (following symlinks) and check it against
- * sensitive/credential locations. Returns either `{ ok: true, realPath }` or
- * `{ ok: false, reason }`.
- */
-export function resolveAllowedBridgeAttachmentPath(
-  rawPath: unknown,
-  opts: BridgeAttachmentPolicyOptions,
-): { ok: true; realPath: string; dev?: number; ino?: number } | { ok: false; reason: string } {
-  if (typeof rawPath !== "string" || !rawPath.trim()) {
-    return { ok: false, reason: "attachment path must be a non-empty string" };
-  }
+export const SUPPORTED_BRIDGE_ATTACHMENT_EXTS: ReadonlySet<string> = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".gif",
+  ".wav",
+  ".mp3",
+  ".m4a",
+  ".aac",
+  ".ogg",
+  ".flac",
+  ".aif",
+  ".aiff",
+  ".txt",
+  ".md",
+  ".json",
+  ".lrc",
+]);
+
+function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): (candidate: string) => string | null {
   const resolveReal = opts.resolveReal ?? ((p: string) => realpathSync(p));
   const canonicalDir = (d: string | undefined): string | null => {
     if (!d) return null;
@@ -1619,7 +1628,7 @@ export function resolveAllowedBridgeAttachmentPath(
     }
   }
 
-  const checkPathPolicy = (candidate: string): string | null => {
+  return (candidate: string): string | null => {
     for (const dir of blockedAppDirs) {
       if (isInsideDir(candidate, dir)) return "access to OmniSynth application data is blocked";
     }
@@ -1661,6 +1670,72 @@ export function resolveAllowedBridgeAttachmentPath(
     if (SENSITIVE_BASENAMES.has(lower)) return `access to sensitive file (${base}) is blocked`;
     return null;
   };
+}
+
+/**
+ * Pure lexical pre-consent validation for bridge attachment paths. Performs NO filesystem I/O
+ * (`realpathSync`, `lstatSync`, `openSync`) on the user-supplied path so pre-consent bridge/MCP
+ * requests cannot act as a local filesystem existence or macOS TCC oracle.
+ */
+export function validateBridgeAttachmentPathLexical(
+  rawPath: unknown,
+  opts: BridgeAttachmentPolicyOptions,
+): { ok: true; lexicalPath: string } | { ok: false; reason: string } {
+  if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) {
+    return { ok: false, reason: "attachment path must be a non-empty string" };
+  }
+  const lexicalPath = resolve(rawPath);
+  const checkPathPolicy = buildBridgeAttachmentPolicyCheck(opts);
+  const blocked = checkPathPolicy(lexicalPath);
+  if (blocked) return { ok: false, reason: blocked };
+  const ext = extname(lexicalPath).toLowerCase();
+  if (!SUPPORTED_BRIDGE_ATTACHMENT_EXTS.has(ext)) {
+    return { ok: false, reason: `unsupported attachment extension (${ext || "none"})` };
+  }
+  return { ok: true, lexicalPath };
+}
+
+/**
+ * Verify that a post-consent canonical `realPath` refers to the exact same path shown in the
+ * consent dialog (`lexicalPath`), allowing only OS-level macOS `/System/Volumes/Data` firmlinks
+ * and `/tmp` -> `/private/tmp`, `/var` -> `/private/var` root symlinks. Any user-controlled
+ * symlink redirecting a consented path to another location is rejected.
+ */
+export function isSameConsentedAttachmentPath(
+  lexicalPath: string,
+  realPath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const normLex = stripMacosDataVolumePrefix(resolve(lexicalPath));
+  const normReal = stripMacosDataVolumePrefix(resolve(realPath));
+  if (normLex === normReal) return true;
+  if (platform === "darwin") {
+    for (const prefix of ["/tmp/", "/var/"] as const) {
+      if (normLex.startsWith(prefix) && `/private${normLex}` === normReal) {
+        return true;
+      }
+      if (normReal.startsWith(prefix) && `/private${normReal}` === normLex) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolve a bridge attachment path (following symlinks) and check it against
+ * sensitive/credential locations. Returns either `{ ok: true, realPath }` or
+ * `{ ok: false, reason }`.
+ */
+export function resolveAllowedBridgeAttachmentPath(
+  rawPath: unknown,
+  opts: BridgeAttachmentPolicyOptions,
+): { ok: true; realPath: string; dev?: number; ino?: number } | { ok: false; reason: string } {
+  if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) {
+    return { ok: false, reason: "attachment path must be a non-empty string" };
+  }
+  const resolveReal = opts.resolveReal ?? ((p: string) => realpathSync(p));
+  const checkPathPolicy = buildBridgeAttachmentPolicyCheck(opts);
 
   // Run lexical policy checks BEFORE touching the filesystem (`realpathSync` / `openSync`) so
   // probes inside blocked sensitive directories fail identically whether or not a target exists.

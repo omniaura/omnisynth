@@ -642,33 +642,53 @@ const MAX_HYDRA_GRAPH_VISITS = 256;
 const MAX_HYDRA_GRAPH_DEPTH = 16;
 const MAX_HYDRA_USER_ARGS = 32;
 const MAX_HYDRA_UNIFORM_ARRAY_LEN = 16;
+export const MAX_HYDRA_OUT_COMPILATIONS_PER_SKETCH = 32;
+export const MAX_HYDRA_TOTAL_OUT_COMPILATIONS = 256;
 
 export const BLOCKED_SYNTH_KEYS: ReadonlySet<string> = new _Set(["screencap", "loadScript", "tick"]);
 
 export interface HardenedHydraRuntime {
   resetSketch: () => void;
   tickFrame: (dt: number) => void;
+  needsFrameReset: () => boolean;
 }
+
+const sealPersistentFn = (val: unknown): void => {
+  if (typeof val === "function") {
+    try {
+      if (_ObjectIsExtensible(val)) _ObjectPreventExtensions(val);
+    } catch {
+      /* ignore non-extensible or host function */
+    }
+  }
+};
 
 const lockDisabledMethod = (target: object | null | undefined, method: string): void => {
   if (!target || (typeof target !== "object" && typeof target !== "function")) return;
   const desc = _ObjectGetOwnPropertyDescriptor(target, method);
-  if (desc && desc.configurable === false) return;
+  if (desc && desc.configurable === false) {
+    if ("value" in desc) sealPersistentFn(desc.value);
+    return;
+  }
   if (!desc && !_ObjectIsExtensible(target)) return;
+  const disabledFn = function () {
+    throw new _Error(`Hydra ${method}() is disabled in this sandboxed frame.`);
+  };
+  sealPersistentFn(disabledFn);
   _ObjectDefineProperty(target, method, {
     configurable: false,
     writable: false,
     enumerable: false,
-    value() {
-      throw new _Error(`Hydra ${method}() is disabled in this sandboxed frame.`);
-    },
+    value: disabledFn,
   });
 };
 
 const lockExistingMethod = (target: object | null | undefined, method: string): void => {
   if (!target || (typeof target !== "object" && typeof target !== "function")) return;
   const desc = _ObjectGetOwnPropertyDescriptor(target, method);
-  if (!desc || desc.configurable === false || !("value" in desc)) return;
+  if (!desc || !("value" in desc)) return;
+  sealPersistentFn(desc.value);
+  if (desc.configurable === false) return;
   _ObjectDefineProperty(target, method, {
     value: desc.value,
     writable: false,
@@ -697,9 +717,13 @@ const lockOwnOrInheritedMethod = (
 ): void => {
   if (!target || typeof target !== "object") return;
   const ownDesc = _ObjectGetOwnPropertyDescriptor(target, method);
-  if (ownDesc && ownDesc.configurable === false) return;
+  if (ownDesc && ownDesc.configurable === false) {
+    if ("value" in ownDesc) sealPersistentFn(ownDesc.value);
+    return;
+  }
   const resolved = ownDesc ?? resolvePrototypeDataDescriptor(fallbackProto ?? (_ObjectGetPrototypeOf(target) as object | null), method);
   if (!resolved || !("value" in resolved)) return;
+  sealPersistentFn(resolved.value);
   _ObjectDefineProperty(target, method, {
     value: resolved.value,
     writable: false,
@@ -765,6 +789,13 @@ export function hardenHydraRuntime(
   // uniform functions) zero this counter while executing so sketches can never obtain callable regl
   // FBO/buffer/texture handles.
   let hostOutputResourceDepth = 0;
+  // Separate depth counter for `tickFrame()` that is NOT zeroed inside `wrapUntrustedCallback`,
+  // so per-frame uniform/update callbacks cannot call `.out()` / `output.render()` at 60 Hz to
+  // thrash GPU shader compilation and permanently leak `regl` program/string caches.
+  let tickFrameDepth = 0;
+  let inHostResetSketch = false;
+  let sketchOutCompilations = 0;
+  let totalOutCompilations = 0;
   const wrapUntrustedCallback = (fn: (...args: unknown[]) => unknown): ((...args: unknown[]) => unknown) =>
     function wrappedHydraUserCallback(this: unknown, ...args: unknown[]) {
       const savedDepth = hostOutputResourceDepth;
@@ -1956,6 +1987,9 @@ export function hardenHydraRuntime(
     if (renderDesc && typeof renderDesc.value === "function" && renderDesc.configurable !== false) {
       const origOutRender = renderDesc.value as (this: object, passes: unknown) => unknown;
       wrappedOutRender = function render(this: object, passes: unknown) {
+        if (!inHostResetSketch && tickFrameDepth > 0) {
+          throw new _RangeError("Hydra output.render() cannot be called inside per-frame render callbacks.");
+        }
         if (allowedOutputTarget !== this) {
           throw new _Error("Hydra output.render() cannot be called directly in this sandboxed frame.");
         }
@@ -2456,6 +2490,23 @@ export function hardenHydraRuntime(
       : null;
   const guardedGlslOut = origGlslOut
     ? function out(this: object, output?: unknown) {
+        if (!inHostResetSketch) {
+          if (tickFrameDepth > 0) {
+            throw new _RangeError("Hydra .out() cannot be called inside per-frame render callbacks.");
+          }
+          if (sketchOutCompilations >= MAX_HYDRA_OUT_COMPILATIONS_PER_SKETCH) {
+            throw new _RangeError(
+              `Hydra sketch exceeded maximum ${MAX_HYDRA_OUT_COMPILATIONS_PER_SKETCH} .out() shader compilations.`,
+            );
+          }
+          if (totalOutCompilations >= MAX_HYDRA_TOTAL_OUT_COMPILATIONS) {
+            throw new _RangeError(
+              `Hydra frame reached maximum ${MAX_HYDRA_TOTAL_OUT_COMPILATIONS} cumulative shader compilations; resetting visuals frame.`,
+            );
+          }
+          sketchOutCompilations++;
+          totalOutCompilations++;
+        }
         const target =
           arguments.length > 0 && output !== undefined
             ? output
@@ -3236,6 +3287,7 @@ export function hardenHydraRuntime(
     _ReflectApply(_MapClear, customFnBaseCost, []);
     _ReflectApply(_MapClear, customFnExpandedCost, []);
     _ReflectApply(_MapClear, activeCustomTransforms, []);
+    sketchOutCompilations = 0;
     synthSpeed = 1;
     synthBpm = 30;
     synthFps = undefined;
@@ -3275,6 +3327,7 @@ export function hardenHydraRuntime(
       if (!outObj || typeof outObj !== "object") continue;
       _ReflectApply(_WeakMapSet, outputDrawFns, [outObj, () => {}]);
       if (origSolid) {
+        inHostResetSketch = true;
         try {
           const blank = origSolid(0, 0, 0, 0);
           if (guardedGlslOut) {
@@ -3284,6 +3337,8 @@ export function hardenHydraRuntime(
           }
         } catch {
           /* keep the no-op draw if output reset fails */
+        } finally {
+          inHostResetSketch = false;
         }
       }
     }
@@ -3303,13 +3358,19 @@ export function hardenHydraRuntime(
 
   function tickFrame(dt: number): void {
     if (!origHydraTick) return;
+    tickFrameDepth++;
     hostOutputResourceDepth++;
     try {
       origHydraTick(dt);
     } finally {
       hostOutputResourceDepth--;
+      tickFrameDepth--;
     }
   }
 
-  return { resetSketch, tickFrame };
+  function needsFrameReset(): boolean {
+    return totalOutCompilations >= MAX_HYDRA_TOTAL_OUT_COMPILATIONS;
+  }
+
+  return { resetSketch, tickFrame, needsFrameReset };
 }

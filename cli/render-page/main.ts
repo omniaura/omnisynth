@@ -44,9 +44,11 @@ import {
   MAX_STRUDEL_VOICE_DURATION_SECONDS,
   MIN_STRUDEL_CPS,
   countStrudelPeriodicWaveHarmonics,
+  type GlobalBaselineScrubber,
   type GuardedStrudelHap,
   type SuperdoughSoundMapLike,
   captureStrudelSoundMapBaseline,
+  createGlobalBaselineScrubber,
   hardenSuperdoughSoundMap,
   lockSandboxBuiltins,
   lockdownStrudelPatternPrototype,
@@ -106,8 +108,6 @@ const _ObjectEntries = Object.entries;
 const _ObjectValues = Object.values;
 const nullProto = <T extends Record<string, unknown>>(obj: T): T => _ObjectSetPrototypeOf(obj, null) as T;
 const _ReflectApply = Reflect.apply;
-const _ReflectOwnKeys = Reflect.ownKeys;
-const _ReflectDeleteProperty = Reflect.deleteProperty;
 const _Promise = Promise;
 const _PromiseAll = Promise.all.bind(Promise);
 const _PromiseAllSettled = Promise.allSettled.bind(Promise);
@@ -220,7 +220,7 @@ let inQueryArcDepth = 0;
 let trackUntrustedContexts = false;
 const untrustedAudioContexts = new _Map<AudioContext, (() => void) | undefined>();
 const untrustedOfflineDrains = new _Map<OfflineAudioContext, () => void>();
-let initialGlobalKeys: Set<PropertyKey> | null = null;
+let globalBaselineScrubber: GlobalBaselineScrubber | null = null;
 let globalDefineGuard: { enable(): void; scrubBlockedProtos(): void } | null = null;
 const MAX_EVAL_TIMERS = 64;
 const evalTimeouts = new _Map<number, number>();
@@ -329,17 +329,7 @@ function closeUntrustedCliContexts(): void {
 
 function scrubUntrustedCliGlobals(): void {
   globalDefineGuard?.scrubBlockedProtos();
-  if (!initialGlobalKeys) return;
-  const keys = _ReflectOwnKeys(globalThis);
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i];
-    if (_ReflectApply(_SetHas, initialGlobalKeys, [k]) as boolean) continue;
-    try {
-      _ReflectDeleteProperty(globalThis, k);
-    } catch {
-      /* ignore non-configurable host/browser properties */
-    }
-  }
+  globalBaselineScrubber?.scrub();
 }
 
 function drainCliEvalTimers(): void {
@@ -816,12 +806,7 @@ function init(): Promise<void> {
     scopedListeners.activate();
     globalDefineGuard = installGlobalDefineGuard({ label: "the render host" });
     lockSandboxBuiltins();
-    const baselineKeys = new _Set<PropertyKey>();
-    const currentOwn = _ReflectOwnKeys(globalThis);
-    for (let i = 0; i < currentOwn.length; i++) {
-      _ReflectApply(_SetAdd, baselineKeys, [currentOwn[i]]);
-    }
-    initialGlobalKeys = baselineKeys;
+    globalBaselineScrubber = createGlobalBaselineScrubber();
     globalDefineGuard.enable();
     trackUntrustedContexts = true;
   })().catch((error) => {

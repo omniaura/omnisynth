@@ -600,6 +600,8 @@ export const BLOCKED_STRUDEL_GLOBALS: readonly string[] = [
   "keyDown",
   "_keyDown",
   "whenKey",
+  // Internal Superdough helper returning shared distortion algorithm function singletons
+  "getDistortionAlgorithm",
 ];
 
 /**
@@ -1051,6 +1053,12 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
               } catch {
                 /* ignore */
               }
+            } else if (typeof desc.value === "function") {
+              try {
+                if (_ObjectIsExtensible(desc.value)) _ObjectPreventExtensions(desc.value);
+              } catch {
+                /* ignore non-extensible or host function */
+              }
             }
             _ObjectDefineProperty(container, key, {
               configurable: false,
@@ -1108,6 +1116,7 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
         if (typeof origCtor === "function") {
           const origProto = (origCtor as { prototype?: unknown }).prototype;
           if (origProto && typeof origProto === "object") {
+            if (coreCtorName === "Fraction") _ReflectApply(_WeakSetAdd, knownFractionProtos, [origProto]);
             sealPrototypeObject(origProto, undefined, protoOverrideKeys);
           }
           sealPrototypeObject(origCtor as (...args: never[]) => unknown);
@@ -1118,6 +1127,7 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
             if (sample && typeof sample === "object") {
               const sampleProto = _ObjectGetPrototypeOf(sample);
               if (sampleProto && typeof sampleProto === "object" && sampleProto !== Object.prototype) {
+                _ReflectApply(_WeakSetAdd, knownFractionProtos, [sampleProto]);
                 sealPrototypeObject(sampleProto, undefined, FRACTION_INSTANCE_OVERRIDE_KEYS);
                 const sampleCtor = (sampleProto as { constructor?: unknown }).constructor;
                 if (typeof sampleCtor === "function" && sampleCtor !== Object) {
@@ -1465,6 +1475,7 @@ function sanitizeModulatorBlock(
       shadowUndefined(cleanParams, "bus");
     }
     if (!_ObjectHasOwn(cleanParams, "dc")) shadowUndefined(cleanParams, "dc");
+    scrubNonPrimitiveValues(cleanParams);
     for (let j = 0; j < BLOCKED_STRUDEL_HAP_KEYS.length; j++) {
       shadowUndefined(cleanParams, BLOCKED_STRUDEL_HAP_KEYS[j]);
     }
@@ -1477,6 +1488,92 @@ function sanitizeModulatorBlock(
 }
 
 const MAX_STRUDEL_FX_REVERB_STAGES = 2;
+
+const _SymbolToPrimitive = Symbol.toPrimitive;
+const knownFractionProtos = new _WeakSet<object>();
+const INVALID_NOTE_OBJECT_SENTINEL: object = _ObjectFreeze(_ObjectCreate(null));
+const MAX_STRUDEL_HAP_STRING_LENGTH = 4096;
+const FX_STRUCTURED_KEYS = new _Set<string>(["lfo", "env", "bmod"]);
+const HAP_STRUCTURED_KEYS = new _Set<string>([
+  "FX",
+  "lfo",
+  "env",
+  "bmod",
+  "duckorbit",
+  "duckonset",
+  "duckattack",
+  "duckdepth",
+  "channels",
+  "partials",
+  "phases",
+  "zzfx",
+]);
+
+function extractSafeFractionNumber(v: object): number | undefined {
+  const proto = _ObjectGetPrototypeOf(v);
+  if (!proto || !(_ReflectApply(_WeakSetHas, knownFractionProtos, [proto]) as boolean)) return undefined;
+  if (_ObjectHasOwn(v, "valueOf") || _ObjectHasOwn(v, "toString") || _ObjectHasOwn(v, _SymbolToPrimitive)) {
+    return undefined;
+  }
+  const sDesc = _ObjectGetOwnPropertyDescriptor(v, "s");
+  const nDesc = _ObjectGetOwnPropertyDescriptor(v, "n");
+  const dDesc = _ObjectGetOwnPropertyDescriptor(v, "d");
+  if (!sDesc || !("value" in sDesc) || !nDesc || !("value" in nDesc) || !dDesc || !("value" in dDesc)) {
+    return undefined;
+  }
+  const s = sDesc.value;
+  const n = nDesc.value;
+  const d = dDesc.value;
+  if (typeof s !== "number" || typeof n !== "number" || typeof d !== "number") return undefined;
+  if (!_isFinite(s) || !_isFinite(n) || !_isFinite(d) || d === 0) return undefined;
+  const val = s * (n / d);
+  return _isFinite(val) ? val : undefined;
+}
+
+/**
+ * Strip any non-primitive property values (hostile objects/Proxies with `valueOf`/`toString`/
+ * `[Symbol.toPrimitive]`/`toJSON`, functions, symbols, bigints) and overlong strings from a
+ * sanitized hap/FX/modulator record so untrusted callbacks can never execute later inside
+ * `superdough()` or `renderVoices()` after `resetCliEvalIsolation()`.
+ */
+function scrubNonPrimitiveValues(
+  obj: Record<string, unknown>,
+  allowedStructuredKeys?: Set<string>,
+  preserveInvalidNoteObject = false,
+): void {
+  const keys = _ObjectKeys(obj);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (allowedStructuredKeys && (_ReflectApply(_SetHas, allowedStructuredKeys, [k]) as boolean)) {
+      continue;
+    }
+    const v = obj[k];
+    if (v === undefined || v === null || typeof v === "boolean") continue;
+    if (typeof v === "number") {
+      if (!_isFinite(v)) deleteAndShadow(obj, k);
+      continue;
+    }
+    if (typeof v === "string") {
+      if (v.length > MAX_STRUDEL_HAP_STRING_LENGTH) deleteAndShadow(obj, k);
+      continue;
+    }
+    if (typeof v === "object") {
+      const fracNum = extractSafeFractionNumber(v);
+      if (fracNum !== undefined) {
+        obj[k] = fracNum;
+        continue;
+      }
+      if (preserveInvalidNoteObject && k === "note") {
+        // Replace untrusted non-primitive `note` objects (e.g. `note(note("c3"))`) with a frozen
+        // callback-free null-prototype sentinel so `check()` still diagnoses `not a note: "object"`
+        // without ever executing attacker `valueOf`/`toString`/`[Symbol.toPrimitive]` hooks.
+        obj[k] = INVALID_NOTE_OBJECT_SENTINEL;
+        continue;
+      }
+    }
+    deleteAndShadow(obj, k);
+  }
+}
 const MAX_STRUDEL_FX_REVERB_SECONDS = 4;
 const MAX_STRUDEL_HAP_MODULATORS = 16;
 const MAX_STRUDEL_HAP_WORKLETS = 16;
@@ -1763,6 +1860,7 @@ function sanitizeFxEntry(
   } else {
     shadowUndefined(entry, "ir");
   }
+  scrubNonPrimitiveValues(entry, FX_STRUCTURED_KEYS);
   return entry;
 }
 
@@ -2277,6 +2375,10 @@ export function sanitizeStrudelHapValue(
       out[susKey] = clampFinite(out[susKey], 0, 1, 1);
     }
   }
+  // Strip any remaining non-primitive objects/Proxies/functions (which could fire untrusted
+  // `valueOf`/`toString`/`[Symbol.toPrimitive]`/`toJSON` inside `superdough()` or `renderVoices()`
+  // after `resetCliEvalIsolation()`) before shadowing absent sensitive control keys.
+  scrubNonPrimitiveValues(out, HAP_STRUCTURED_KEYS, true);
   // Shadow sensitive control keys that are absent from `out` if inherited from a poisoned prototype.
   for (let i = 0; i < SHADOWED_STRUDEL_CONTROL_KEYS.length; i++) {
     const k = SHADOWED_STRUDEL_CONTROL_KEYS[i];
@@ -4105,6 +4207,8 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "Function",
   "Reflect",
   "Proxy",
+  "Iterator",
+  "Atomics",
   "String",
   "Number",
   "Boolean",
@@ -4205,6 +4309,14 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "History",
   "VisualViewport",
   "Performance",
+  "BarProp",
+  "External",
+  "StyleMedia",
+  "PluginArray",
+  "MimeTypeArray",
+  "UserActivation",
+  "Scheduling",
+  "EventCounts",
 ];
 
 const ERROR_BUILTIN_NAMES = new _Set<string>([
@@ -4508,8 +4620,34 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       if (typeof strIterFn === "function") {
         sampleIters[sampleIters.length] = _ReflectApply(strIterFn as () => unknown, "", []);
       }
+      const matchAllFn = strCtor?.prototype?.matchAll;
+      const reCtor = target.RegExp as (new (p: string, f: string) => RegExp) | undefined;
+      if (typeof matchAllFn === "function" && typeof reCtor === "function") {
+        sampleIters[sampleIters.length] = _ReflectApply(matchAllFn as (re: RegExp) => unknown, "", [new reCtor("a", "g")]);
+      }
     } catch {
       /* ignore non-iterable mock */
+    }
+    try {
+      if (typeof arrayCtor === "function") {
+        const arrInst = new arrayCtor();
+        if (typeof arrInst?.values === "function") {
+          const arrIter = arrInst.values() as { map?: (fn: (x: unknown) => unknown) => unknown };
+          if (arrIter && typeof arrIter.map === "function") {
+            sampleIters[sampleIters.length] = arrIter.map((x) => x);
+          }
+        }
+      }
+    } catch {
+      /* ignore if Iterator helpers are unavailable */
+    }
+    try {
+      const iterCtor = target.Iterator as { from?: (o: unknown) => unknown } | undefined;
+      if (iterCtor && typeof iterCtor.from === "function") {
+        sampleIters[sampleIters.length] = iterCtor.from({ next: () => ({ done: true, value: undefined }) });
+      }
+    } catch {
+      /* ignore if Iterator.from is unavailable */
     }
     try {
       const rsCtor = target.ReadableStream as (new () => { values?: () => unknown }) | undefined;
@@ -4589,6 +4727,8 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
   // `performance.now()`, or override `parseInt`/`isNaN`/`atob` to bypass Superdough's
   // `setMaxPolyphony` cap or soundfont decoding.
   for (const gFn of [
+    "eval",
+    "reportError",
     "fetch",
     "setTimeout",
     "clearTimeout",
@@ -4833,17 +4973,82 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
         sealHostSingleton(sub);
       }
     }
+    try {
+      const segCtor = intlRec.Segmenter as (new () => { segment?: (s: string) => unknown }) | undefined;
+      if (typeof segCtor === "function") {
+        const segs = new segCtor().segment?.("");
+        if (segs && typeof segs === "object") {
+          const segsProto = _ObjectGetPrototypeOf(segs) as object | null;
+          if (segsProto && segsProto !== objectProto) sealHostSingleton(segsProto);
+          const segIterFn = (segs as Record<PropertyKey, unknown>)[_SymbolIterator];
+          if (typeof segIterFn === "function") {
+            const segIter = _ReflectApply(segIterFn as () => unknown, segs, []);
+            if (segIter && typeof segIter === "object") {
+              const segIterProto = _ObjectGetPrototypeOf(segIter) as object | null;
+              if (segIterProto && segIterProto !== objectProto) sealHostSingleton(segIterProto);
+            }
+          }
+        }
+      }
+    } catch {
+      /* ignore if Intl.Segmenter is unavailable */
+    }
     sealHostSingleton(intlObj);
   }
   if (perfObj && typeof perfObj === "object") {
     const perfRec = perfObj as Record<string, unknown>;
     try { sealHostSingleton(perfRec.timing); } catch { /* ignore */ }
     try { sealHostSingleton(perfRec.navigation); } catch { /* ignore */ }
+    try {
+      const ec = perfRec.eventCounts;
+      if (ec && typeof ec === "object") {
+        const ecProto = _ObjectGetPrototypeOf(ec) as object | null;
+        if (ecProto && ecProto !== objectProto) sealHostSingleton(ecProto);
+        sealHostSingleton(ec);
+      }
+    } catch { /* ignore */ }
+    try {
+      const mem = perfRec.memory;
+      if (mem && typeof mem === "object") {
+        const memProto = _ObjectGetPrototypeOf(mem) as object | null;
+        if (memProto && memProto !== objectProto) sealHostSingleton(memProto);
+        sealHostSingleton(mem);
+      }
+    } catch { /* ignore */ }
   }
   const navObj = target.navigator;
   if (navObj && typeof navObj === "object") {
-    try { sealHostSingleton((navObj as Record<string, unknown>).connection); } catch { /* ignore */ }
+    const navRec = navObj as Record<string, unknown>;
+    for (const navSubKey of ["connection", "plugins", "mimeTypes", "userActivation", "scheduling"] as const) {
+      try {
+        const sub = navRec[navSubKey];
+        if (sub && typeof sub === "object") {
+          const subProto = _ObjectGetPrototypeOf(sub) as object | null;
+          if (subProto && subProto !== objectProto) sealHostSingleton(subProto);
+          sealHostSingleton(sub);
+        }
+      } catch { /* ignore */ }
+    }
     sealHostSingleton(navObj);
+  }
+  for (const winSingletonKey of [
+    "locationbar",
+    "menubar",
+    "personalbar",
+    "scrollbars",
+    "statusbar",
+    "toolbar",
+    "external",
+    "styleMedia",
+  ] as const) {
+    try {
+      const sub = target[winSingletonKey];
+      if (sub && typeof sub === "object") {
+        const subProto = _ObjectGetPrototypeOf(sub) as object | null;
+        if (subProto && subProto !== objectProto) sealHostSingleton(subProto);
+        sealHostSingleton(sub);
+      }
+    } catch { /* ignore */ }
   }
   const scrObj = target.screen;
   if (scrObj && typeof scrObj === "object") {
@@ -4869,4 +5074,82 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       /* ignore exotic host constructors */
     }
   }
+}
+
+export interface GlobalBaselineScrubber {
+  scrub(): void;
+}
+
+/**
+ * Snapshot all own keys on `globalThis` (and the initial values of every writable own data
+ * property, such as writable DOM constructors `Image`/`Range`/`DOMMatrix`/`getComputedStyle`)
+ * so `scrub()` both deletes untrusted additions AND restores any overwritten initial global
+ * across reused-frame epoch resets.
+ */
+export function createGlobalBaselineScrubber(opts?: {
+  target?: Record<string, unknown>;
+  onUndeletable?: (key: PropertyKey) => void;
+}): GlobalBaselineScrubber {
+  const target = (opts?.target ?? globalThis) as Record<string, unknown>;
+  const onUndeletable = opts?.onUndeletable;
+  const initialKeys = new _Set<PropertyKey>();
+  const writableBaseline: Array<{
+    key: PropertyKey;
+    value: unknown;
+    enumerable: boolean;
+    configurable: boolean;
+  }> = [];
+  const ownKeys = _ReflectOwnKeys(target);
+  for (let i = 0; i < ownKeys.length; i++) {
+    const k = ownKeys[i];
+    _ReflectApply(_SetAdd, initialKeys, [k]);
+    const desc = _ObjectGetOwnPropertyDescriptor(target, k);
+    if (desc && "value" in desc && desc.writable === true) {
+      writableBaseline[writableBaseline.length] = {
+        key: k,
+        value: desc.value,
+        enumerable: desc.enumerable ?? true,
+        configurable: desc.configurable ?? true,
+      };
+    }
+  }
+  return {
+    scrub(): void {
+      const keys = _ReflectOwnKeys(target);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (_ReflectApply(_SetHas, initialKeys, [k]) as boolean) continue;
+        let deleted = false;
+        try {
+          deleted = _ReflectDeleteProperty(target, k);
+        } catch {
+          /* ignore non-configurable host/browser properties */
+        }
+        if (!deleted && onUndeletable) {
+          onUndeletable(k);
+        }
+      }
+      for (let i = 0; i < writableBaseline.length; i++) {
+        const entry = writableBaseline[i];
+        const cur = _ObjectGetOwnPropertyDescriptor(target, entry.key);
+        if (cur && "value" in cur && cur.value === entry.value && cur.writable === true) {
+          continue;
+        }
+        try {
+          if (!cur || cur.configurable !== false) {
+            _ObjectDefineProperty(target, entry.key, {
+              value: entry.value,
+              writable: true,
+              enumerable: entry.enumerable,
+              configurable: entry.configurable,
+            });
+          } else if ("value" in cur && cur.writable === true) {
+            target[entry.key as string] = entry.value;
+          }
+        } catch {
+          /* ignore exotic host property */
+        }
+      }
+    },
+  };
 }

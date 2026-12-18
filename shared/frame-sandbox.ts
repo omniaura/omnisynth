@@ -329,6 +329,20 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "TrustedTypePolicyFactory",
   "chrome",
   "statsCollectionController",
+  // SecureContext persistent storage, idle detection, and Generic Sensor EventTargets unused by Strudel/Hydra/Tone
+  "sharedStorage",
+  "SharedStorage",
+  "SharedStorageWorklet",
+  "IdleDetector",
+  "Sensor",
+  "Accelerometer",
+  "Gyroscope",
+  "Magnetometer",
+  "LinearAccelerationSensor",
+  "GravitySensor",
+  "AbsoluteOrientationSensor",
+  "RelativeOrientationSensor",
+  "AmbientLightSensor",
 ];
 
 /**
@@ -612,6 +626,42 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   }
   sealCapturedProto(_capturedDocumentTimelineProto, true);
   sealCapturedProto(_capturedAnimationTimelineProto, false);
+  // Lock & seal SharedStorage / IdleDetector / Generic Sensor prototypes before deleting their
+  // globals so instances or cached references cannot invoke browser-IPC Promises or hold expandos.
+  for (const blockedCtorName of [
+    "SharedStorage",
+    "SharedStorageWorklet",
+    "IdleDetector",
+    "Sensor",
+  ] as const) {
+    const blockedCtor = (globalThis as Record<string, unknown>)[blockedCtorName];
+    const blockedProto =
+      typeof blockedCtor === "function"
+        ? ((blockedCtor as { prototype?: Record<string, unknown> }).prototype ?? null)
+        : null;
+    if (blockedProto && typeof blockedProto === "object") {
+      const pKeys = _ReflectOwnKeys(blockedProto);
+      for (let pi = 0; pi < pKeys.length; pi++) {
+        const pk = pKeys[pi];
+        if (typeof pk !== "string" || pk === "constructor") continue;
+        const pd = _ObjectGetOwnPropertyDescriptor(blockedProto, pk);
+        if (!pd || pd.configurable === false || typeof pd.value !== "function") continue;
+        try {
+          _ObjectDefineProperty(blockedProto, pk, {
+            configurable: false,
+            writable: false,
+            enumerable: pd.enumerable ?? true,
+            value() {
+              throw new _Error(`${blockedCtorName}.${pk} is disabled in ${label}.`);
+            },
+          });
+        } catch {
+          /* ignore */
+        }
+      }
+      sealCapturedProto(blockedProto, true);
+    }
+  }
   // Lock DataTransferItem.prototype.getAsString() (which queues an untracked browser macrotask
   // bypassing epoch-scoped timers) and TrustedTypePolicyFactory.prototype.createPolicy() (which
   // can install an irrevocable document-wide `"default"` policy) BEFORE deleting their globals.
@@ -2674,6 +2724,50 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     elemProtoForStyle && typeof _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "removeAttribute")?.value === "function"
       ? (_ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "removeAttribute")!.value as (this: unknown, name: string) => void)
       : undefined;
+  const elemSetAttrNS =
+    elemProtoForStyle && typeof _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "setAttributeNS")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "setAttributeNS")!.value as (
+          this: unknown,
+          ns: string | null,
+          name: string,
+          value: string,
+        ) => void)
+      : undefined;
+  const elemRemoveAttrNS =
+    elemProtoForStyle && typeof _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "removeAttributeNS")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "removeAttributeNS")!.value as (
+          this: unknown,
+          ns: string | null,
+          localName: string,
+        ) => void)
+      : undefined;
+  const elemAttributesGet = elemProtoForStyle
+    ? _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "attributes")?.get
+    : undefined;
+  const namedNodeMapProto =
+    typeof target.NamedNodeMap === "function"
+      ? ((target.NamedNodeMap as { prototype?: Record<string, unknown> }).prototype ?? null)
+      : null;
+  const namedNodeMapLenGet = namedNodeMapProto
+    ? _ObjectGetOwnPropertyDescriptor(namedNodeMapProto, "length")?.get
+    : undefined;
+  const namedNodeMapItem =
+    namedNodeMapProto && typeof _ObjectGetOwnPropertyDescriptor(namedNodeMapProto, "item")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(namedNodeMapProto, "item")!.value as (this: unknown, idx: number) => unknown)
+      : undefined;
+  const attrProtoForReset =
+    typeof target.Attr === "function"
+      ? ((target.Attr as { prototype?: Record<string, unknown> }).prototype ?? null)
+      : null;
+  const attrNsGet = attrProtoForReset ? _ObjectGetOwnPropertyDescriptor(attrProtoForReset, "namespaceURI")?.get : undefined;
+  const attrNameGet = attrProtoForReset ? _ObjectGetOwnPropertyDescriptor(attrProtoForReset, "name")?.get : undefined;
+  const attrLocalNameGet = attrProtoForReset ? _ObjectGetOwnPropertyDescriptor(attrProtoForReset, "localName")?.get : undefined;
+  const attrValueGet = attrProtoForReset ? _ObjectGetOwnPropertyDescriptor(attrProtoForReset, "value")?.get : undefined;
+  const docTitleDesc = docProtoForAnim ? _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "title") : undefined;
+  const origDocTitleGet = docTitleDesc?.get;
+  const origDocTitleSet = docTitleDesc?.set;
+  let baselineDocTitle: string | undefined;
+  let hasBaselineDocTitle = false;
   let capturedScreenOrientation: Record<string, unknown> | null = null;
   let capturedNavConnection: Record<string, unknown> | null = null;
   try {
@@ -2725,6 +2819,10 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const origWindowNameGet = origWindowNameDesc?.get;
   const origWindowNameSet = origWindowNameDesc?.set;
   const origWindowNameIsOwn = _ObjectGetOwnPropertyDescriptor(target, "name") !== undefined;
+  const origWindowStatusDesc =
+    _ObjectGetOwnPropertyDescriptor(target, "status") ??
+    (winProtoForName ? _ObjectGetOwnPropertyDescriptor(winProtoForName, "status") : undefined);
+  const origWindowStatusSet = origWindowStatusDesc?.set;
   const origDocGetSelection =
     docProtoForAnim && typeof _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getSelection")?.value === "function"
       ? (_ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getSelection")!.value as (this: unknown) => unknown)
@@ -2817,6 +2915,70 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   let capturedDocEl: Record<string, unknown> | null = null;
   let capturedHeadEl: Record<string, unknown> | null = null;
   let capturedBodyEl: Record<string, unknown> | null = null;
+  type CapturedAttrEntry = { ns: string | null; name: string; localName: string; value: string };
+  const capturedBaselineAttrs: Array<{ node: object; attrs: CapturedAttrEntry[] }> = [];
+  const capturedBaselineAttrNodes = new _WeakSet<object>();
+  const readElementAttrs = (el: object): CapturedAttrEntry[] | null => {
+    try {
+      const map = elemAttributesGet
+        ? _ReflectApply(elemAttributesGet, el, [])
+        : (el as { attributes?: unknown }).attributes;
+      if (!map || typeof map !== "object") return null;
+      const rawLen = namedNodeMapLenGet
+        ? _ReflectApply(namedNodeMapLenGet, map, [])
+        : (map as { length?: unknown }).length;
+      if (typeof rawLen !== "number" || !Number.isFinite(rawLen) || rawLen < 0) return null;
+      const out: CapturedAttrEntry[] = [];
+      for (let i = 0; i < rawLen; i++) {
+        const attr = namedNodeMapItem
+          ? _ReflectApply(namedNodeMapItem, map, [i])
+          : (map as Record<number, unknown>)[i];
+        if (!attr || typeof attr !== "object") continue;
+        const nsVal = attrNsGet
+          ? _ReflectApply(attrNsGet, attr, [])
+          : (attr as { namespaceURI?: unknown }).namespaceURI;
+        const nameVal = attrNameGet
+          ? _ReflectApply(attrNameGet, attr, [])
+          : (attr as { name?: unknown }).name;
+        const localVal = attrLocalNameGet
+          ? _ReflectApply(attrLocalNameGet, attr, [])
+          : (attr as { localName?: unknown }).localName;
+        const valVal = attrValueGet
+          ? _ReflectApply(attrValueGet, attr, [])
+          : (attr as { value?: unknown }).value;
+        if (typeof nameVal !== "string" || typeof valVal !== "string") continue;
+        out[out.length] = {
+          ns: typeof nsVal === "string" ? nsVal : null,
+          name: nameVal,
+          localName: typeof localVal === "string" ? localVal : nameVal,
+          value: valVal,
+        };
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  };
+  const snapshotBaselineElementAttrs = (el: object): void => {
+    if (_ReflectApply(_WeakSetHas, capturedBaselineAttrNodes, [el]) as boolean) return;
+    const attrs = readElementAttrs(el);
+    if (!attrs) return;
+    _ReflectApply(_WeakSetAdd, capturedBaselineAttrNodes, [el]);
+    capturedBaselineAttrs[capturedBaselineAttrs.length] = { node: el, attrs };
+  };
+  const captureBaselineTitle = (): void => {
+    const doc = capturedDoc ?? (target.document && typeof target.document === "object" ? (target.document as Record<string, unknown>) : null);
+    if (!doc) return;
+    try {
+      const t = origDocTitleGet ? _ReflectApply(origDocTitleGet, doc, []) : doc.title;
+      if (typeof t === "string") {
+        baselineDocTitle = t;
+        hasBaselineDocTitle = true;
+      }
+    } catch {
+      /* ignore */
+    }
+  };
   const recordBaselineSubtree = (root: object, depth: number): boolean => {
     if (!nodeFirstChildGet || !nodeNextSiblingGet || depth > 64) return false;
     let child: unknown;
@@ -2828,6 +2990,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     let clean = true;
     while (child && typeof child === "object") {
       _ReflectApply(_WeakSetAdd, initialDomNodes, [child]);
+      snapshotBaselineElementAttrs(child);
       if (nodeNameGet && nodeTextContentGet) {
         try {
           const nName = _ReflectApply(nodeNameGet, child, []);
@@ -2873,12 +3036,16 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const captureDomBaseline = (): void => {
     const doc = capturedDoc ?? (target.document && typeof target.document === "object" ? (target.document as Record<string, unknown>) : null);
     if (!doc) return;
+    captureBaselineTitle();
     const docEl = readDocProp(doc, docElementGet, "documentElement");
     const headEl = readDocProp(doc, docHeadGet, "head");
     const bodyEl = readDocProp(doc, docBodyGet, "body");
     if (!capturedDocEl && docEl && typeof docEl === "object") capturedDocEl = docEl as Record<string, unknown>;
     if (!capturedHeadEl && headEl && typeof headEl === "object") capturedHeadEl = headEl as Record<string, unknown>;
     if (!capturedBodyEl && bodyEl && typeof bodyEl === "object") capturedBodyEl = bodyEl as Record<string, unknown>;
+    for (const container of [capturedDocEl, capturedHeadEl, capturedBodyEl]) {
+      if (container && typeof container === "object") snapshotBaselineElementAttrs(container);
+    }
     if (!pruneAddedDomNodes || !nodeFirstChildGet || !nodeNextSiblingGet) return;
     for (const container of [capturedDocEl, capturedHeadEl, capturedBodyEl]) {
       if (!container || typeof container !== "object") continue;
@@ -3853,6 +4020,64 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         }
       }
     }
+    // Restore baseline element attributes (removing untrusted `data-*`, `style`, `class`, etc.
+    // and restoring modified/removed baseline attributes) so persistent DOM nodes cannot carry
+    // cross-epoch state or CSS custom properties across reused-frame resets.
+    for (let bi = 0; bi < capturedBaselineAttrs.length; bi++) {
+      const snap = capturedBaselineAttrs[bi];
+      const current = readElementAttrs(snap.node);
+      if (!current) continue;
+      for (let ci = 0; ci < current.length; ci++) {
+        const cur = current[ci];
+        let keep = false;
+        for (let ai = 0; ai < snap.attrs.length; ai++) {
+          if (snap.attrs[ai].ns === cur.ns && snap.attrs[ai].localName === cur.localName) {
+            keep = true;
+            break;
+          }
+        }
+        if (!keep) {
+          try {
+            if (cur.ns !== null && elemRemoveAttrNS) {
+              _ReflectApply(elemRemoveAttrNS, snap.node, [cur.ns, cur.localName]);
+            } else if (elemRemoveAttr) {
+              _ReflectApply(elemRemoveAttr, snap.node, [cur.name]);
+            } else if (typeof (snap.node as { removeAttribute?: (n: string) => void }).removeAttribute === "function") {
+              (snap.node as { removeAttribute: (n: string) => void }).removeAttribute(cur.name);
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      for (let ai = 0; ai < snap.attrs.length; ai++) {
+        const expected = snap.attrs[ai];
+        let matched = false;
+        for (let ci = 0; ci < current.length; ci++) {
+          if (
+            current[ci].ns === expected.ns &&
+            current[ci].localName === expected.localName &&
+            current[ci].value === expected.value
+          ) {
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) {
+          try {
+            if (expected.ns !== null && elemSetAttrNS) {
+              _ReflectApply(elemSetAttrNS, snap.node, [expected.ns, expected.name, expected.value]);
+            } else if (elemSetAttr) {
+              _ReflectApply(elemSetAttr, snap.node, [expected.name, expected.value]);
+            } else if (typeof (snap.node as { setAttribute?: (n: string, v: string) => void }).setAttribute === "function") {
+              (snap.node as { setAttribute: (n: string, v: string) => void }).setAttribute(expected.name, expected.value);
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
     // Clear persistent browser timeline/state stores (`performance` marks/measures/resource timings,
     // `CSS.highlights`, and `window.name`) so closures, objects, and strings from Epoch 1 cannot
     // survive into Epoch 2 or accumulate unboundedly across reused-frame resets.
@@ -3903,10 +4128,22 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     if (origWindowNameSet) {
       try { _ReflectApply(origWindowNameSet, target, [""]); } catch { /* ignore */ }
     }
+    if (origWindowStatusSet) {
+      try { _ReflectApply(origWindowStatusSet, target, [""]); } catch { /* ignore */ }
+    }
     // Reset persistent Document/Selection/History/Location state (`Selection` ranges,
-    // `document.designMode`, `document.dir`, `history.scrollRestoration`, and same-document
-    // `location.hash`) so Epoch 1 mutations cannot persist across reused-frame evaluations.
+    // `document.title`, `document.designMode`, `document.dir`, `history.scrollRestoration`,
+    // and same-document `location.hash`) so Epoch 1 mutations cannot persist across reused-frame evaluations.
     if (doc) {
+      if (hasBaselineDocTitle && typeof baselineDocTitle === "string") {
+        try {
+          if (origDocTitleSet) {
+            _ReflectApply(origDocTitleSet, doc, [baselineDocTitle]);
+          } else {
+            doc.title = baselineDocTitle;
+          }
+        } catch { /* ignore */ }
+      }
       if (origDocGetSelection && origSelRemoveAllRanges) {
         try {
           const sel = _ReflectApply(origDocGetSelection, doc, []);
@@ -3939,6 +4176,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     activate() {
       if (active) return;
       active = true;
+      captureBaselineTitle();
       lockBlockedMessageHandlers();
     },
     resetEpoch() {
